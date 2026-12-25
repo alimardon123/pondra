@@ -962,7 +962,9 @@ pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, who: &cra
         let shown = crate::answer::schema_of(meta.columns().filter(|(c, _)| *c != "_deleted"))?; // (as `SELECT *` shows it)
         let row = crate::serve::lookup(lake, name, &meta, &parts).await?.map(|r| crate::query::conform(&r, &shown)).transpose()?; // (by name: a row from before an ADD COLUMN lacks it)
         let row = row.map(|r| meta.to_logical(&r).and_then(in_order)).transpose()?;
-        return Ok(row.into_iter().collect());
+        if row.is_some() || !crate::serve::spelled_otherwise(&meta, &parts) {
+            return Ok(row.into_iter().collect());
+        }
     }
     let on = meta.key.iter().zip(crate::serve::typed(&meta, &parts)?).map(|(c, v)| Expr::Column(datafusion::common::Column::from_name(c)).eq(lit(v))).reduce(Expr::and).expect("(a key has a column)");
     let ctx = lake.session_with(1);

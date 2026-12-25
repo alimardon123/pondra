@@ -9534,6 +9534,10 @@ mod tests {
                 "INSERT INTO ms VALUES ('it''s', 1)",
                 r#"CREATE TABLE oc (a BIGINT, "it's" TEXT, ts BIGINT, PRIMARY KEY (a, "it's")) WITH (order_by = 'ts')"#,
                 "INSERT INTO oc VALUES (1, 'x', 2), (1, 'y', 3)",
+                "CREATE TABLE fk (f DOUBLE PRIMARY KEY, v BIGINT)",
+                "INSERT INTO fk VALUES (CAST('-0' AS DOUBLE), 1), (2, 2)",
+                "CREATE TABLE ik (i INTERVAL PRIMARY KEY, v BIGINT)",
+                "INSERT INTO ik VALUES (INTERVAL '1 day', 1), (INTERVAL '2 days', 2)",
             ] {
                 run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
@@ -9544,6 +9548,9 @@ mod tests {
             assert_eq!(row("md", "2026-12-19").await.unwrap(), "2026-12-19 3", "a date key: its partial rows combined");
             assert_eq!(row("ms", "it's").await.unwrap(), "it's 1", "a quote in a text key");
             assert_eq!(row("oc", "1,x").await.unwrap(), "1 x 2", "an ordered table's two-part key: its row, not its neighbour's");
+            for (t, k, want) in [("fk", "0", "-0.0 1"), ("fk", "-0", "-0.0 1"), ("fk", "2.0", "2.0 2"), ("fk", "3", ""), ("ik", "24 hours", "1 days 1"), ("ik", "2 days", "2 days 2"), ("ik", "3 days", "")] {
+                assert_eq!(row(t, k).await.unwrap(), want, "{t} {k}: the row SQL's `=` finds, however the key is written");
+            }
             let e = row("oc", "1").await.expect_err("a key of one part of two");
             assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
             let e = row("md", "not a date").await.expect_err("a value its column's type can't read");

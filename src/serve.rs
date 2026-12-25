@@ -151,6 +151,12 @@ pub(crate) fn spelled_twice(meta: &TableMeta, key: &[String]) -> bool {
     meta.key.iter().zip(key).any(|(c, v)| v.parse::<f64>().is_ok_and(|x| x == 0.0 || x.is_nan()) && float(c))
 }
 
+/// May a key, its parts as they are written, equal a stored one that a lookup of it doesn't find: a float's zero or NaN
+/// (`spelled_twice`), or an interval ('24 hours' equals a stored '1 day')? SQL compares then.
+pub(crate) fn spelled_otherwise(meta: &TableMeta, key: &[String]) -> bool {
+    spelled_twice(meta, key) || meta.columns().any(|(n, t)| t.starts_with("Interval") && meta.key.iter().any(|k| k == n))
+}
+
 /// A key part typed by its column's type name, with no type parse and no cast: a whole number as digits, or a text, which
 /// is most keys. None for anything else, and for any step that fails (a sign alone, a number out of its type's range): the
 /// parse and the cast then decide, and say what they always said. Every value it types, they type the same.
