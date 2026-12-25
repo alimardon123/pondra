@@ -52,6 +52,8 @@ A connection to a node takes these options:
 | Option | Default | Meaning |
 |---|---|---|
 | `token` | none | sent as `Authorization: Bearer …`; the token's role decides what the connection may do |
+| `user`, `password` | none | sign in as one of the lake's [users](/pondra/sql/statements/#users-and-grants) instead of with a token |
+| `ca` | none | a PEM file of the certificates to trust for `https://` |
 | `producer` | random | the name `append` writes under, for exactly-once |
 | `timeout` | 300 | seconds to wait for an answer |
 | `headers` | none | extra headers for every request |
@@ -114,6 +116,7 @@ True True True []
 |---|---|
 | `db.sql(query, job=None, **names)` | a query as a frame, run when you ask for its rows. Other statements (writes, DDL, `CALL`, several at once) run now and give a `Result` or the outcome |
 | `db.table(name)` | a table or view as a frame |
+| `db.at(version=…)`, `db.at(timestamp=…)`, `db.at(offset=…)` | the lake [as it was](/pondra/guides/past/): its `.sql(query)` and `.table(name)` read every table there |
 | `db.run(file, job=None, wait=True, **params)` | a `.sql` file on this machine, or else a `.sql`, `.py` or notebook file of the lake's, run on the node (`CALL run`, [Run files as jobs](/pondra/guides/workspace/)); or SQL text itself. The last statement's rows or outcome. `wait=False` starts a lake file's run and gives its `Run` |
 | `db.from_arrow(data, name=None)` | rows of this machine as a frame: a pyarrow, pandas or Polars table, or a list of dicts. Also `from_pandas`, `from_polars`, `from_rows` |
 | `db.vars` | SQL's [variables](/pondra/sql/statements/#variables): `db.vars.day` (or `db.vars["day"]`) is `$day`, `db.vars.day = date(2026, 9, 30)` sets it, `del db.vars.day` forgets it, `dict(db.vars)` has them all. `db.vars.keys()`, `db.vars.items()`, a `for` loop, `len` and `in` work too. In a procedure or a file run, they are the run's own |
@@ -284,7 +287,7 @@ others read by name, and returns it as a frame. `query` is SQL or a frame.
 | `materialized=True` | keep it up to date with each new row (`CREATE MATERIALIZED VIEW`) instead of running the query when it is read |
 | `temporary=True` | the view is this connection's only, until `close()` |
 | `replace` | for a stored view, `False` refuses to replace one that exists |
-| `**options` | the options of a materialized view: `lateness`, `idle`, `emit`, `history`, `sequence_by`, `delete_when`, `join`, `time`, `within_secs`. See [table options](/pondra/sql/table-options/#materialized-views) |
+| `**options` | the options of a materialized view: `primary_key`, `scd`, `sequence_by`, `delete_when`, `track`, `lateness`, `idle`, `join`, `time`, `within_secs`. See [table options](/pondra/sql/table-options/#materialized-views) |
 
 ```python
 db.view("big_orders", "SELECT * FROM orders WHERE amount > 5")
@@ -293,6 +296,7 @@ print(spend.sort("item").rows())
 ```
 
 ```text
+how spend is kept: from each change: a write's rows are worked into it in the write's own commit; EXPLAIN CREATE MATERIALIZED VIEW shows how each step is kept
 [{'item': 'cake', 'qty': 1}, {'item': 'tea', 'qty': 3}]
 ```
 
@@ -375,8 +379,8 @@ hello-world
 ['2026-09-27: 1 item(s)']
 ```
 
-The first `2026-09-27: 1 item(s)` line is the notice, printed as it came back. Pass `echo=False` to
-`connect` to keep it in `db.notices` only.
+The first `2026-09-27: 1 item(s)` line is the notice, printed as it came back. To keep it in
+`db.notices` only, set `db.echo = False`, or pass `echo=False` to `connect` for a running node.
 
 `create_function` and `create_procedure` take code as a string:
 
@@ -432,6 +436,7 @@ procedure's `plpy.execute` runs SQL as its caller, with the caller's rights.
 | `plpy.Error`, `plpy.Fatal` | the exceptions `plpy.error` and `plpy.fatal` raise. `Fatal` is an `Error`, so `except plpy.Error` catches both. `plpy.SPIError` is there for code that names it; nothing here raises it |
 | `plpy.quote_literal(s)`, `plpy.quote_nullable(s)`, `plpy.quote_ident(s)` | a SQL literal, a literal or `NULL`, and a SQL identifier |
 | `plpy.GD` | a dict shared by every routine one worker runs |
+| `plpy.SD` | a dict of this routine's own, kept between its calls in one worker |
 
 `plpy.subtransaction()` raises `NotImplementedError`: a procedure's statements aren't nested.
 
@@ -528,8 +533,8 @@ has `rows()`, and so does a frame, which also has `item()` and `show()`. Tables 
 own writes, rolled back if the block raises ([Transactions](/pondra/guides/change-rows/#transactions)).
 
 An error from the node raises `pondra.PondraError` (a `RuntimeError`), whose `sqlstate` is
-Postgres's code for it: `"23514"` a `CHECK`, `"42P01"` no such table, `"40001"` a transaction
-another commit got to first (run it again). `status` is the HTTP status. For a syntax error, or a
+Postgres's code for it: `"23514"` a `CHECK`, `"42P01"` no such table, `"40001"` a `REPEATABLE READ`
+transaction another commit got to first (run it again). `status` is the HTTP status. For a syntax error, or a
 name that isn't there, `position` is where it stood in the text you sent, counting characters from 1,
 as Postgres does. It is `None` for an error that stood at no one spot.
 
@@ -540,7 +545,7 @@ try:
 except pondra.PondraError as e:
     print(e.sqlstate, e.position)
 try:
-    db.sql("SELECT sku FORM stock")
+    db.sql("SELECT sku FORM stock").rows()
 except pondra.PondraError as e:
     print(e.sqlstate, e.position)
 ```
@@ -552,16 +557,16 @@ except pondra.PondraError as e:
 
 ## Plan and apply a project folder
 
-`con.plan(folder)` shows what an apply of a project folder would change, and `con.apply(folder)` applies it, as
+`db.plan(folder)` shows what an apply of a project folder would change, and `db.apply(folder)` applies it, as
 `pondra apply` does. The folder holds `pondra.toml` and the `.sql` files under `objects/`, and at the top of
 `migrations/`, `seeds/` and `tests/`. The client reads it here, takes the commit from git where there is one, and
 sends `[secrets]`' values from this machine's environment. `apply` plans first and raises, applying nothing, when
 the plan refuses something. `test=True` runs `tests/` after.
 
 ```python norun
-plan = con.plan("sales", env="dev")
+plan = db.plan("sales", env="dev")
 print(plan["plan"]["steps"])                    # what an apply would do
-done = con.apply("sales", env="dev", test=True)
+done = db.apply("sales", env="dev", test=True)
 print(done["ok"], done.get("tests"))
 ```
 
@@ -595,8 +600,9 @@ it is, as `duckdb.sql` runs on DuckDB's default connection.
 | `pondra.vars` | the current connection's SQL variables: `pondra.vars.day` is `$day` |
 | `pondra.read_parquet`, `pondra.read_csv`, `pondra.read_json`, `pondra.read_delta`, `pondra.read_iceberg` | the connection's readers |
 | `pondra.scan_parquet`, `pondra.scan_csv`, `pondra.scan_delta`, `pondra.scan_iceberg`, `pondra.scan_ndjson`, `pondra.read_ndjson` | the same readers under Polars' names |
+| `pondra.plan`, `pondra.apply` | see [Plan and apply](#plan-and-apply-a-project-folder) |
 | `pondra.connect`, `pondra.current`, `pondra.binary` | see [Connect](#connect) |
-| `pondra.col`, `pondra.lit`, `pondra.when`, `pondra.coalesce`, `pondra.concat`, `pondra.concat_str`, `pondra.sql_expr`, `pondra.all`, `pondra.len`, `pondra.sum`, `pondra.mean`, `pondra.min`, `pondra.max`, `pondra.count`, `pondra.n_unique`, `pondra.median`, `pondra.first`, `pondra.last`, `pondra.fn` | the frame functions: see [frames](/pondra/reference/frames/#expressions) |
+| `pondra.col`, `pondra.lit`, `pondra.when`, `pondra.coalesce`, `pondra.concat`, `pondra.concat_str`, `pondra.sql_expr`, `pondra.all`, `pondra.len`, `pondra.sum`, `pondra.mean`, `pondra.min`, `pondra.max`, `pondra.count`, `pondra.n_unique`, `pondra.median`, `pondra.first`, `pondra.last`, `pondra.measure`, `pondra.fn` | the frame functions: see [frames](/pondra/reference/frames/#expressions) |
 | `pondra.Pondra`, `pondra.Frame`, `pondra.Expr`, `pondra.GroupBy`, `pondra.Result`, `pondra.Run`, `pondra.PondraError` | the classes: a connection, a frame, an expression, what `group_by` returns, a statement's rows, a started procedure, and an error from a node |
 | `pondra.__version__` | the package's version |
 
@@ -616,7 +622,7 @@ The module's functions work on the current connection. Aggregates and expression
 orders = db.table("orders")
 orders.select(pondra.mean("amount").alias("avg"), pondra.median("amount").alias("mid"),
               pondra.max("qty").alias("most")).show()
-orders.select(pondra.n_unique("item").alias("items"), pondra.first("item").alias("first_item"),
+orders.sort("id").select(pondra.n_unique("item").alias("items"), pondra.first("item").alias("first_item"),
               pondra.last("item").alias("last_item")).show()
 orders.select(pondra.col("id"), pondra.sql_expr("qty * 2").alias("twice"),
               pondra.coalesce(pondra.col("item"), pondra.lit("none")).alias("kind"),

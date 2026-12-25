@@ -60,6 +60,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           slides.rs (an aggregate that can't take a row back, over a frame whose first row moves);
           pairs.rs (corr, covar_samp, regr_slope and kin, over one too);
           modes.rs (the most frequent value: each value counted once for its group);
+          own_order.rs (a list that sorts its own rows, beside one that has them in order);
           keys_below.rs (a join's keys cut the rows an aggregate under it groups: invariant 437);
           reuse.rs (a subplan that appears more than once alike runs once: invariant 477);
           eager.rs (a grouping by a dimension's text columns groups the big table by its keys first: invariant 478);

@@ -30,9 +30,11 @@ pondra serve lake        # then open http://localhost:8080
   page works as the shell does (it reads this machine's files too).
 - **`pondra serve --lakes data`** serves each lake in a folder as a database, and its console
   lists them all. See [Many databases](/pondra/guides/server/).
-- **On another machine**, start the node with tokens (`--admin-token`) or make users (see
-  [Security](/pondra/guides/security/)). The console asks the first time: a user's name and password
-  (it then holds a session the node signs, 12 hours by default), or a token; your browser keeps it.
+- **On another machine**, start the node with `--admin-token`, or with no token: it then makes the user
+  `pondra` and prints its token once (see [Security](/pondra/guides/security/)). The console asks the first
+  time: a user's name and password (it then holds a session the node signs, 12 hours by default), a token,
+  or your company's account where the lake has [single sign-on](/pondra/guides/single-sign-on/); your
+  browser keeps it.
   **Sign in ▾** in the top bar signs in as someone else, or out.
 
 ## The page
@@ -426,8 +428,9 @@ tea   2     3
     new cell when a notebook is in front, else in a new SQL tab; or in Python), **Details and data
     profile**, **Watch it live** (a SQL tab of its rows, Live on), **Script as…**, **Insert rows…**, **Import rows from a file…** (a CSV,
     JSON or Parquet file from your computer, put in the lake's `imports/` folder and read in by
-    column name), **Download every row…**, **As a Kafka topic…**, **New ▸** (a view of it, a
-    materialized view counting it, a copy of it), **Add a column…**, **Rename…**, **Refresh**, **Copy
+    column name), **Download all rows…**, **As a Kafka topic…**, **New ▸** (a view of it, a
+    materialized view counting it, a copy of it), **Add a column…**, **Rename…**, **Share with another
+    company…** ([Share a table](/pondra/guides/sharing/)), **Refresh**, **Copy
     the name** (the whole name, `lake.schema.table`; **Copy the short name** as SQL here writes it; its
     column names; as Python), **Truncate…** and **Drop…**. **Script as** shows its `SELECT`, `INSERT`, upsert, `UPDATE`, `DELETE`, `MERGE`,
     loading a file, exporting, `CREATE` (from the catalog: its columns, key, partitioning, options)
@@ -508,8 +511,8 @@ $$;
 
 - The node needs Python: start it with `--python auto` (the Python that has the `pondra` package) or
   `--python /path/to/python`. `pondra.connect("lake")` does this for you.
-- A Python cell needs an admin token, since it runs code on the node. With no tokens set, the node
-  listens only on `127.0.0.1`, and anyone who can reach it is its admin.
+- A Python cell needs an admin token or a superuser, since it runs code on the node. With no tokens set, a
+  node takes `--python` only when it listens on `127.0.0.1`, and anyone who can reach it is its admin.
 - A notebook is a session, and its Python cells run on one Python worker kept for that session, in one
   namespace, like a notebook kernel; another notebook (or Python file) has a worker of its own. What one cell makes (variables, imports, functions, frames such
   as `orders = db.table("sales")`), the next cell sees. A cell that fails keeps what it did before the
@@ -615,7 +618,7 @@ SELECT region, sum(amount) AS total FROM sales GROUP BY region ORDER BY region;
 
 With **Live** on, an `INSERT` into `sales` from anywhere (another cell, psql, a Kafka producer, a
 program appending over HTTP) shows in the cell within a fraction of a second. The console uses
-[`/live`](/pondra/guides/query/), which any HTTP client can use too: every live cell of the page
+[`/live`](/pondra/reference/http/#read-and-follow), which any HTTP client can use too: every live cell of the page
 shares one connection to the node, so however many are on, the page's other requests (a Python cell,
 a query) never wait for them.
 
@@ -741,6 +744,9 @@ on('ran', (cell, answer) => console.log(cell.src, answer.kind));
 | `renderer({ id, match(answer), render(answer, cell), order })` | a view of an answer |
 | `action({ id, label or icon, title, run(), primary, menu, order })` | a button at the top, or an item of the top bar's ⋯ (shown once an extension adds one) |
 | `nav({ id, label, icon, run() })` | a place in a rail at the far left (it shows once one is added) |
+| `command({ id, title, run() })` | a command, found by name with **Ctrl+K** |
+| `objectKind({ id, title, icon, list(), item(x), menu(x), create() })` | a kind of object in the Data tree, a group under the lake |
+| `objectAction({ id, kinds, label, icon, run(object) })` | an item of the menu of the Data tree's objects of those kinds |
 | `key({ keys, title, run(cell), group })` | a key on a cell, listed under **?** |
 | `setting({ id, title, group, icon, about, rows(), order })` | a section of Settings: `rows()` gives `[name, what it does, its control]`, under the heading `group` |
 | `jobKind({ id, title, load(), item(x), empty, order })` | a section of Jobs: what `load()` gives, each drawn by `item` |

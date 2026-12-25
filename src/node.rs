@@ -2136,6 +2136,33 @@ mod tests {
         .await
     }
 
+    /// An answer is kept under a version no newer than what it read: a commit between the two, while a transaction's statement begins,
+    /// is in it, or in the next one asked for, whoever asks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_is_kept_under_no_newer_version_than_it_read() {
+        async {
+            let (app, marks) = lake_app().await;
+            let alone = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE a (v BIGINT)", "INSERT INTO a VALUES (1)"] {
+                run_sql(&app, &alone, sql).await.unwrap();
+            }
+            const N: &str = "SELECT count(*) AS n FROM a";
+            in_session(&app, "reads", "BEGIN").await.unwrap();
+            let writer = app.clone();
+            let commit: std::sync::Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync> = std::sync::Arc::new(move || {
+                let (app, by) = (writer.clone(), crate::auth::Principal::node());
+                // (as another client's: outside this task, whose session is in a transaction)
+                Box::pin(async move { drop(tokio::spawn(async move { run_sql(&app, &by, "INSERT INTO a VALUES (2)").await.unwrap() }).await.unwrap()) })
+            });
+            let (first, _) = crate::app::MEANWHILE.scope(commit, by_json(&app, "reads", N)).await;
+            let (next, kept) = by_json(&app, "alone", N).await;
+            assert!(next.contains("\"n\":2"), "both rows were committed before it asked: {next} (remembered: {kept}; the transaction's: {first})");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// No remembered answer misses a commit that was acknowledged before its statement, whoever made it: transactions that only
     /// read ask the count of a table again and again while rows go in, beside statements alone.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2937,6 +2964,39 @@ mod tests {
         .await
     }
 
+    /// A count and a number read with no plan are headed as a plan's are, by their own text (`headings`), in an answer's JSON and in the
+    /// columns a door announces before it (Flight's), by a key and by another column.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_with_no_plan_is_headed_as_it_was_written() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE o (id BIGINT PRIMARY KEY, customer INT)", "INSERT INTO o VALUES (1, 77), (2, 77), (3, 5)"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            for (sql, said, short) in [
+                ("SELECT COUNT(*) FROM o WHERE customer = 77", r#"[{"COUNT(*)":2}]"#, true),
+                ("SELECT Count( * ) FROM o WHERE customer = 5", r#"[{"Count(*)":1}]"#, true),
+                ("SELECT count(*) FROM o WHERE customer = 77", r#"[{"count(*)":2}]"#, true),
+                ("SELECT count(*) AS N FROM o WHERE customer = 77", r#"[{"n":2}]"#, true),
+                ("SELECT 1 FROM o WHERE customer = 5", r#"[{"1":1}]"#, true),
+                ("SELECT 1 FROM o WHERE id = 3", r#"[{"1":1}]"#, true),
+                ("SELECT 7 FROM o WHERE id = 3", r#"[{"7":7}]"#, true),
+                ("SELECT 1 AS one FROM o WHERE id = 3", r#"[{"one":1}]"#, true),
+                ("SELECT COUNT(*) FROM o WHERE customer + 0 = 77", r#"[{"COUNT(*)":2}]"#, false),
+                ("SELECT 1 FROM o WHERE id + 0 = 3", r#"[{"1":1}]"#, false),
+            ] {
+                assert_eq!(crate::serve::plan(&app.lake, sql, &node.scope).await.unwrap().is_some(), short, "{sql}: with no plan");
+                assert_eq!(by_json(&app, "heads", sql).await.0, said, "{sql}");
+                let Ok(crate::statement::Described::Rows(columns)) = crate::statement::describe(&app, sql, None, &node.scope).await else { panic!("{sql}: a query's columns") };
+                assert!(said.starts_with(&format!("[{{{:?}:", columns.field(0).name())), "{sql}: announced as {columns:?}");
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// A point by another column than a key (`serve::by_column`) answers what the plan answers, in every part of a keyed table:
     /// the log alone, one file, several files and the log, and files alone (a table all in files), with rows moved to another
     /// parent, deleted and written again in each part (`by_column::newest`). Each statement is answered the same at the table's
@@ -2956,6 +3016,8 @@ mod tests {
                     (format!("SELECT count(*) FROM {t} WHERE customer = 77"), true),
                     (format!("SELECT count(*) AS n FROM {t} WHERE customer = 5"), true),
                     (format!("SELECT count(*) FROM {t} WHERE customer = 999"), true),
+                    (format!("SELECT COUNT( * ) FROM {t} WHERE customer = 77"), true), // (headed as it is written: `COUNT(*)`, and `1`)
+                    (format!("SELECT 1 FROM {t} WHERE customer = 77 LIMIT 1"), true),
                     (format!("SELECT 1 AS one FROM {t} WHERE customer = 77 LIMIT 1"), true),
                     (format!("SELECT * FROM {t} WHERE customer = 5 ORDER BY id"), true),
                     (format!("SELECT id FROM {t} WHERE customer = 77 AND flag = true ORDER BY id"), true),
@@ -3008,7 +3070,7 @@ mod tests {
                             let short = crate::statement::unplanned(&app.lake, &sql, &[], &scope).await.unwrap();
                             assert_eq!(short.is_some(), expect, "{stage}: {sql}: answered by the point");
                             let Some(short) = short else { continue };
-                            let planned = app.query(&sql, Some("0"), &scope).await.unwrap();
+                            let planned = crate::app::answering(crate::headings::written(&sql), app.query(&sql, Some("0"), &scope)).await.unwrap();
                             assert_same(stage, &sql, &short, &planned);
                         }
                     }
@@ -3357,6 +3419,18 @@ mod tests {
             };
             assert!(got(ScalarValue::Int64(Some(77))).await, "a parameter's value: the point");
             assert!(!got(ScalarValue::Int64(None)).await, "a NULL parameter: SQL's");
+            // (rows that came straight into the table's files, or left them, after the commit it is read as of: a plan's to tell apart)
+            let p = crate::serve::point(&app.lake, sql, &node.scope).await.unwrap().unwrap();
+            let (upto, checks) = (app.lake.visible(), p.checks(&Default::default()).unwrap());
+            for (came, left) in [(0, 0), (1, 0), (0, 1)] {
+                let mut p = p.as_ref().clone();
+                let mut meta = p.meta.as_ref().clone();
+                meta.rows_at = meta.rows_at.max(came * (upto + 1));
+                meta.purges.extend((left > 0).then_some((upto + 1, 0)));
+                p.meta = std::sync::Arc::new(meta);
+                let read = crate::serve::by_column::rows(&app.lake, &p, &checks, (0, None), upto).await.unwrap();
+                assert_eq!(read.is_some(), came + left == 0, "files of a later commit: {came} {left}");
+            }
             // (inside a transaction: REPEATABLE READ is the plan's; READ COMMITTED is the point's until it changes the table)
             in_session(&app, "bc-rr", "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ").await.unwrap();
             let rr = crate::temp::SESSION.scope(inside("bc-rr"), crate::statement::unplanned(&app.lake, sql, &[], &node.scope)).await.unwrap();
@@ -12476,12 +12550,48 @@ mod tests {
                 let v = crate::views::VIEWS.all(&app.lake.cat).await.unwrap().into_iter().find(|(n, _)| n == view).unwrap().1;
                 let (before, s) = (app.lake.visible(), v.sessions.clone().unwrap());
                 let (n, reach) = crate::views::sessions(&app.lake, app.log().unwrap(), view, &v, &s, wm, 0, most).await.unwrap();
-                assert!(n > 300 && reach < wm, "{n} sessions of {view}");
+                assert!(n > 300 && reach.is_some_and(|r| r < wm), "{n} sessions of {view}");
                 took.push(app.lake.visible() - before);
             }
             assert!(took[0] == 1 && took[1] >= 20, "commits: {took:?}");
             let all = async |view: &str| run_sql(&app, &node, &format!("SELECT string_agg(concat_ws(' ', k, s, n), ',' ORDER BY k, s) FROM {view}")).await.unwrap();
             assert_eq!(all("steps").await, all("whole").await);
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// A session view's run that another one overtook (it was started elsewhere meanwhile, and emitted up to a time of its own) appends
+    /// nothing and hands on no bound: the sessions that ended since the other's time are the next run's to emit, and it reads from the
+    /// bound (`open_key`), so one of this run's would have left them behind it for good.
+    #[tokio::test]
+    async fn a_session_views_overtaken_run_moves_no_bound() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let made = "SELECT k, count(*) AS n FROM t GROUP BY k, SESSION(ts, INTERVAL '10 seconds') EMIT FINAL";
+            for sql in [
+                "CREATE TABLE t (k BIGINT, ts TIMESTAMP)".to_string(),
+                format!("CREATE MATERIALIZED VIEW s AS {made}"),
+                "INSERT INTO t SELECT i % 5, TIMESTAMP '2026-12-24 10:00:00' + i * INTERVAL '7 seconds' FROM generate_series(1, 1000) g(i)".into(),
+            ] {
+                run_sql(&app, &node, &sql).await.unwrap();
+            }
+            let wm: i64 = run_sql(&app, &node, "SELECT epoch_us(max(ts)) FROM t").await.unwrap().parse().unwrap();
+            let v = crate::views::VIEWS.all(&app.lake.cat).await.unwrap().into_iter().find(|(n, _)| n == "s").unwrap().1;
+            let (s, half) = (v.sessions.clone().unwrap(), wm - 3_500_000_000);
+            let run = async |wm: i64, done: u64| {
+                let ran = crate::views::sessions(&app.lake, app.log().unwrap(), "s", &v, &s, wm, done, u64::MAX).await.unwrap();
+                if let Some(reach) = ran.1 {
+                    app.lake.cat.commit(vec![(crate::views::open_key(crate::views::job_id("s", &v)), serde_json::to_vec(&reach).unwrap())], &[]).await.unwrap(); // (as `hand_out_away`)
+                }
+                ran
+            };
+            let (first, _) = run(half, 0).await;
+            assert_eq!(run(wm, 0).await, (0, None), "overtaken: the other emitted up to {half}");
+            let (rest, _) = run(wm, half as u64).await;
+            assert!(first > 400 && first + rest == 998, "{first} sessions, then {rest}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         }
@@ -16510,8 +16620,8 @@ mod tests {
                 let p = crate::serve::point(&app.lake, sql, &node.scope).await.unwrap().unwrap_or_else(|| panic!("{sql}: a point query"));
                 assert_eq!((p.table.as_str(), p.sought(&Default::default()).map(|s| s.keys[0].text.clone())), (table, Some(vec!["1".to_string()])), "{sql}");
             }
-            // (is there such a row, as Django's `exists` and Rails's `exists?` ask it: a number, under the name SQL gives it)
-            for (called, sql) in [("one", "SELECT 1 AS one FROM \"kv\" WHERE \"kv\".\"id\" = 1 LIMIT 1"), ("a", "SELECT 1 AS \"a\" FROM \"kv\" WHERE \"kv\".\"id\" = 2 LIMIT 1"), ("Int64(1)", "SELECT 1 FROM kv WHERE id = 1")] {
+            // (is there such a row, as Django's `exists` and Rails's `exists?` ask it: a number, headed by its AS or its own text)
+            for (called, sql) in [("one", "SELECT 1 AS one FROM \"kv\" WHERE \"kv\".\"id\" = 1 LIMIT 1"), ("a", "SELECT 1 AS \"a\" FROM \"kv\" WHERE \"kv\".\"id\" = 2 LIMIT 1"), ("1", "SELECT 1 FROM kv WHERE id = 1")] {
                 let p = crate::serve::point(&app.lake, sql, &node.scope).await.unwrap().unwrap_or_else(|| panic!("{sql}: a point query"));
                 assert_eq!((p.schema().unwrap().field(0).name().as_str(), p.names.len(), p.types().len()), (called, 0, 1), "{sql}");
             }

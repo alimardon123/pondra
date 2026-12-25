@@ -940,9 +940,10 @@ pub fn typed(v: &Value) -> Option<datafusion::scalar::ScalarValue> {
 
 /// Row `at` of `row` as a request's parameters, by position (`$1` is its first column, whatever its name: ADBC names them
 /// `0`, `1`, …), each value the JSON a client sends `POST /sql` for it (`param_value`), so it is bound as that one is, the one
-/// way (`typed` where it binds typed, else into the text: `bind_as`).
+/// way (`typed` where it binds typed, else into the text: `bind_as`). What they take comes off `room` as each is made: a
+/// dictionary's text is sent once, however many rows and lists hold it, and a copy here for each.
 #[cfg(feature = "doors")]
-pub fn arrow_params(row: &RecordBatch, at: usize) -> Result<HashMap<String, Value>> {
+pub fn arrow_params(row: &RecordBatch, at: usize, room: &mut usize) -> Result<HashMap<String, Value>> {
     use datafusion::arrow::datatypes::{DataType as T, IntervalUnit};
     let mut out = HashMap::new();
     for (i, column) in row.columns().iter().enumerate() {
@@ -952,7 +953,7 @@ pub fn arrow_params(row: &RecordBatch, at: usize) -> Result<HashMap<String, Valu
             _ => column.clone(),
         };
         let name = (i + 1).to_string();
-        let value = param_value(&datafusion::scalar::ScalarValue::try_from_array(&column, at)?, &name)?;
+        let value = param_value(&datafusion::scalar::ScalarValue::try_from_array(&column, at)?, &name, room)?;
         out.insert(name, value);
     }
     Ok(out)
@@ -966,26 +967,26 @@ pub fn arrow_params(row: &RecordBatch, at: usize) -> Result<HashMap<String, Valu
 /// (DataFusion writes its offset, then a cast to TIMESTAMP, which would drop it). One with no literal (a struct, a map) is
 /// refused as every door refuses a value it can't bind (`unbound`).
 #[cfg(feature = "doors")]
-fn param_value(v: &datafusion::scalar::ScalarValue, name: &str) -> Result<Value> {
+fn param_value(v: &datafusion::scalar::ScalarValue, name: &str, room: &mut usize) -> Result<Value> {
     use datafusion::arrow::array::Array as _;
     use datafusion::arrow::datatypes::{DataType as T, IntervalUnit};
     use datafusion::scalar::ScalarValue as S;
-    let listed = |values: &dyn datafusion::arrow::array::Array| -> Result<Value> {
+    let listed = |values: &dyn datafusion::arrow::array::Array, room: &mut usize| -> Result<Value> {
         let values = match values.data_type() {
             T::Duration(_) => datafusion::arrow::compute::cast(values, &T::Interval(IntervalUnit::MonthDayNano))?,
             T::Date64 => datafusion::arrow::compute::cast(values, &T::Date32)?,
             _ => datafusion::arrow::array::make_array(values.to_data()),
         };
-        Ok(Value::Array((0..values.len()).map(|i| param_value(&S::try_from_array(&values, i)?, name)).collect::<Result<_>>()?))
+        Ok(Value::Array((0..values.len()).map(|i| param_value(&S::try_from_array(&values, i)?, name, room)).collect::<Result<_>>()?))
     };
-    Ok(match v {
+    let made = match v {
         v if v.is_null() => Value::Null,
         S::Boolean(Some(b)) => Value::Bool(*b),
         S::Utf8(Some(s)) | S::LargeUtf8(Some(s)) | S::Utf8View(Some(s)) => Value::String(s.clone()),
-        S::Dictionary(_, inner) => param_value(inner, name)?,
-        S::List(a) => listed(a.value(0).as_ref())?,
-        S::LargeList(a) => listed(a.value(0).as_ref())?,
-        S::FixedSizeList(a) => listed(a.value(0).as_ref())?,
+        S::Dictionary(_, inner) => return param_value(inner, name, room),
+        S::List(a) => listed(a.value(0).as_ref(), room)?,
+        S::LargeList(a) => listed(a.value(0).as_ref(), room)?,
+        S::FixedSizeList(a) => listed(a.value(0).as_ref(), room)?,
         v if v.data_type().is_integer() => serde_json::from_str::<Value>(&v.to_string())?,
         v if v.data_type().is_floating() => match v.to_string().parse::<f64>().ok().and_then(serde_json::Number::from_f64) {
             Some(n) => Value::Number(n),
@@ -998,7 +999,12 @@ fn param_value(v: &datafusion::scalar::ScalarValue, name: &str) -> Result<Value>
             },
             Err(_) => return Err(unbound(&[format!("${name}")], Some(format!("a {} has no literal to bind it by: send it as text, and cast it in the statement", v.data_type())))),
         },
-    })
+    };
+    let text = made.as_str().or_else(|| made.get("sql")?.as_str()).map_or(0, str::len);
+    *room = room.checked_sub(size_of::<Value>() + text).ok_or_else(|| {
+        crate::codes::coded("54000", "the values bound take more memory than there is room for: bind fewer or shorter ones, or load them as a table and join it")
+    })?;
+    Ok(made)
 }
 
 /// Whether each placeholder of `sql` (`$1`, `$name`) stands where its value bound typed answers as it does bound into the
@@ -2524,7 +2530,7 @@ mod tests {
     fn a_row_of_arrow_values_binds_as_the_json_a_client_sends_for_it() {
         use datafusion::arrow::array::{self as a, ArrayRef};
         use datafusion::arrow::datatypes::DataType as T;
-        let one = |column: ArrayRef| arrow_params(&RecordBatch::try_from_iter([("0", column)]).unwrap(), 0).map(|p| p["1"].clone());
+        let one = |column: ArrayRef| arrow_params(&RecordBatch::try_from_iter([("0", column)]).unwrap(), 0, &mut 1_000).map(|p| p["1"].clone());
         assert_eq!(one(Arc::new(a::Int32Array::from(vec![3]))).unwrap(), j!(3));
         assert_eq!(typed(&one(Arc::new(a::Int32Array::from(vec![3]))).unwrap()), Some(datafusion::scalar::ScalarValue::Int64(Some(3))));
         assert_eq!(one(Arc::new(a::Float64Array::from(vec![1.5]))).unwrap(), j!(1.5));
@@ -2561,7 +2567,7 @@ mod tests {
         dictionary.append_value(evil);
         assert_eq!(one(Arc::new(dictionary.finish())).unwrap(), j!(evil));
         let two = RecordBatch::try_from_iter([("x", Arc::new(a::Int64Array::from(vec![1])) as ArrayRef), ("y", Arc::new(a::StringArray::from(vec!["b"])) as ArrayRef)]).unwrap();
-        assert_eq!(arrow_params(&two, 0).unwrap(), HashMap::from([("1".to_string(), j!(1)), ("2".to_string(), j!("b"))]), "by position, not by name");
+        assert_eq!(arrow_params(&two, 0, &mut 1_000).unwrap(), HashMap::from([("1".to_string(), j!(1)), ("2".to_string(), j!("b"))]), "by position, not by name");
     }
 
     /// A session's search path is written in by the door (`path::door`), and the door keeps its print's parse, so the
