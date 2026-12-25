@@ -72,10 +72,12 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           packed_sort.rs (a sort whose keys are packed into one number a row: invariant 573);
           range_join.rs (a join by a comparison, whose rows are looked up and not compared one by one);
           headings.rs (an answer's columns with no name, and those of a table made of a query, are headed as they were written);
+          star_names.rs (an item named as a column a `*` beside it gives: named apart once the planner refuses it);
           beside_rows.rs (an item beside an `unnest` that is named as a column: the query is said in two);
           windows_by_batch.rs (row_number, ranks, lag, lead, first_value and aggregates over frames of sorted rows, answered a batch at a time: invariant 574);
           windows_whole.rs (window functions that read whole groups, MATCH_RECOGNIZE's and ntile, answered many groups at a time);
           window_frames.rs (where each row's frame starts and ends, and the aggregate over it);
+          decimal_text.rs (a column of DECIMALs written as text in one buffer);
           moment_text.rs (a column of dates, timestamps or times written as text in one buffer, for every door);
           sets_once.rs (a ROLLUP's few groups found once, by all its keys, and those grouped by each set: invariant 579);
           moment_format.rs (strftime's codes and to_char's templates read once: a column written and texts read a digit at a time);

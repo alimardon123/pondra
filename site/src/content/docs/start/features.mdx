@@ -115,6 +115,23 @@ pondra serve s3://my-bucket/lake --addr 10.0.0.1:8080 --ack replicated
 pondra serve s3://my-bucket/lake --addr 10.0.0.3:8080 --reader
 ```
 
+### A node that runs only while used
+`--idle-exit` stops the node once nobody has used it for that many seconds, so a socket or an autoscaler can start it again for the next caller. [Deploy](/pondra/guides/deploy/#a-node-that-runs-only-while-used)
+
+```bash norun
+pondra serve lake --idle-exit 300
+```
+
+### In a web page, with no server
+The engine also builds for WebAssembly: a page runs SQL over dropped files, tables it keeps across reloads, and a lake's tables read over the web. [Pondra in a browser](/pondra/guides/browser/)
+
+```js norun
+import init, { Page } from './pondra_web.js';
+await init();
+const page = new Page();
+const answer = await page.request('POST', '/sql?format=csv', {}, 'SELECT 42 AS answer');
+```
+
 ### Containers, Helm and system services
 `pondra server install` keeps a node running on a machine: systemd, launchd or the Windows service manager starts it at boot and stops it cleanly. The same guide covers the container image and the Helm chart. [Deploy](/pondra/guides/deploy/)
 
@@ -360,6 +377,33 @@ SELECT _row_id, _version, user, amount FROM events ORDER BY _row_id;
 ```sql
 ALTER TABLE events SET (publish = iceberg);
 CHECKPOINT;
+```
+
+### Tables kept in Iceberg's own form
+`USING iceberg` keeps a table's truth in Iceberg metadata, for a table that other engines own as much as Pondra does. [Other engines](/pondra/guides/other-engines/)
+
+```sql
+CREATE TABLE shipments (id BIGINT, city VARCHAR) USING iceberg;
+INSERT INTO shipments VALUES (1, 'Oslo'), (2, 'Lima');
+SELECT city FROM shipments ORDER BY id;
+DROP TABLE shipments;
+```
+
+### Where a column comes from
+`pondra.lineage` says what each view is made of, down to the column, from the definitions themselves. [System tables](/pondra/sql/system-tables/)
+
+```sql
+CREATE TABLE fares (zone VARCHAR, amount DOUBLE);
+CREATE VIEW fares_by_zone AS SELECT zone, sum(amount) AS total FROM fares GROUP BY zone;
+SELECT DISTINCT source, target FROM pondra.lineage WHERE target LIKE 'fares_by_zone%' ORDER BY ALL;
+```
+
+### Is this table healthy?
+`pondra.health` puts what is known of a table now in one place, a row a fact: its size, its freshness, its checks. `pondra.anomalies` says what looks unusual. [System tables](/pondra/sql/system-tables/)
+
+```sql
+SELECT fact, name, ok FROM pondra.health WHERE table_name = 'fares' ORDER BY ALL;
+SELECT table_name, kind, what FROM pondra.anomalies;
 ```
 
 ### Finding tables and objects
@@ -851,6 +895,17 @@ SELECT count(*) AS n FROM ledger;
 ALTER TABLE ledger SET (retention = '2 hours');
 DROP TABLE ledger;
 UNDROP TABLE ledger;
+```
+
+### Undrop anything else
+Views, functions, tasks, schemas with all they held and whole databases come back the same way, and `pondra.dropped` lists each with the statement that brings it back. [A table's past](/pondra/guides/past/#bring-back-a-dropped-table)
+
+```sql
+CREATE SCHEMA attic;
+CREATE TABLE attic.boxes (id BIGINT);
+DROP SCHEMA attic CASCADE;
+UNDROP SCHEMA attic;
+SELECT count(*) AS n FROM attic.boxes;
 ```
 
 ## Streams and materialized views
@@ -1567,6 +1622,27 @@ with psycopg.connect("host=localhost port=5432 user=admin dbname=lake", autocomm
     print(conn.execute("SELECT count(*) FROM notes").fetchall())
 ```
 
+### SQLAlchemy
+`pip install pondra sqlalchemy` brings the `pondra` dialect: a lake in your program, or a node over HTTP or its Postgres port, with the ORM, pandas and Alembic. [dbt and BI tools](/pondra/guides/dbt-and-bi/)
+
+```python norun
+import sqlalchemy as sa
+engine = sa.create_engine("pondra+http://localhost:8080")
+with engine.connect() as c:
+    print(c.execute(sa.text("SELECT 42 AS answer")).scalar())
+```
+
+### dbt
+dbt runs through its Postgres adapter, or through Pondra's own, `dbt-pondra`, which keeps keys and layouts in model configs and leaves materialized views for Pondra to keep current. [dbt and BI tools](/pondra/guides/dbt-and-bi/)
+
+```yaml
+# ~/.dbt/profiles.yml
+shop:
+  target: dev
+  outputs:
+    dev: {type: pondra, host: localhost, port: 5432, user: admin, password: "{{ env_var('PONDRA_TOKEN') }}", dbname: lake, schema: analytics, threads: 1}
+```
+
 ### Arrow Flight SQL
 
 An ADBC Flight SQL driver runs SQL and reads the answer back as Arrow, from the node's Flight port. [Arrow Flight](/pondra/reference/flight/)
@@ -1608,6 +1684,13 @@ curl -s http://localhost:8080/v1/namespaces/default/tables
 
 ```bash
 curl -s -X POST http://localhost:8080/mcp -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query","arguments":{"sql":"SELECT count(*) AS n FROM notes"}}}'
+```
+
+### Answers made for agents
+`--format agent` (and the same over HTTP and MCP) names the columns once, keeps the answer within a size, and says how to go on. [AI agents](/pondra/guides/agents/)
+
+```bash
+pondra sql --dir lake --format agent "SELECT x AS id, x * 2 AS twice FROM generate_series(1, 3) t(x)"
 ```
 
 ### The console
@@ -1793,6 +1876,13 @@ CREATE ROLE analysts;
 GRANT SELECT (id, name) ON payroll TO analysts;
 CREATE ROLE clerks;
 GRANT SELECT ON payroll TO clerks WHERE pay < 5000;
+```
+
+### An agent held to a branch
+A role with `WRITES TO BRANCH` sends what its members write to a branch of their own, never to the lake; a superuser reviews and merges it. [Security](/pondra/guides/security/#quotas)
+
+```sql
+CREATE ROLE careful WRITES TO BRANCH MAX_ROWS 1000;
 ```
 
 ### Single sign-on

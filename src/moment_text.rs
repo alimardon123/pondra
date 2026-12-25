@@ -143,24 +143,37 @@ fn texts_of(a: &ArrayRef, other: &dyn Fn(usize) -> Result<String>, write: Writes
         DataType::Time32(_) => (cast(&cast(a, &DataType::Int32)?, &DataType::Int64)?, 1),
         _ => (cast(a, &DataType::Int64)?, 1),
     };
-    let counts = counts.as_primitive::<Int64Type>();
-    let mut text = Vec::with_capacity(a.len() * 27);
+    let counts = counts.as_primitive::<Int64Type>().values();
+    each(a, 27, |i, text| {
+        let count = counts[i];
+        if !write(text, count.div_euclid(second) * seconds_each, count.rem_euclid(second), places) {
+            text.extend_from_slice(other(i)?.as_bytes());
+        }
+        Ok(())
+    })
+    .map(Some)
+}
+
+/// A text for each value of `a` that is not NULL, as `write` adds it to those before; most take `width` bytes at most.
+pub(crate) fn each(a: &ArrayRef, width: usize, mut write: impl FnMut(usize, &mut Vec<u8>) -> Result<()>) -> Result<ArrayRef> {
+    let nulls = a.nulls().filter(|n| n.null_count() > 0);
+    let mut text = Vec::with_capacity(a.len() * width);
     let mut ends = Vec::with_capacity(a.len() + 1);
     ends.push(0i32);
-    for (i, &count) in counts.values().iter().enumerate() {
-        if a.is_valid(i) && !write(&mut text, count.div_euclid(second) * seconds_each, count.rem_euclid(second), places) {
-            text.extend_from_slice(other(i)?.as_bytes());
+    for i in 0..a.len() {
+        if nulls.is_none_or(|n| n.is_valid(i)) {
+            write(i, &mut text)?;
         }
         ends.push(i32::try_from(text.len()).map_err(|_| datafusion::common::exec_datafusion_err!("a batch's texts take more than 2 GB"))?);
     }
     let texts = StringArray::try_new(OffsetBuffer::new(ScalarBuffer::from(ends)), Buffer::from_vec(text), a.nulls().cloned())?;
-    Ok(Some(std::sync::Arc::new(texts)))
+    Ok(std::sync::Arc::new(texts))
 }
 
 /// The two digits of `n`, below 100.
 pub(crate) fn pair(out: &mut Vec<u8>, n: i64) { out.extend_from_slice(&two(n)); }
 
-fn two(n: i64) -> [u8; 2] { [b'0' + (n / 10) as u8, b'0' + (n % 10) as u8] }
+pub(crate) fn two(n: i64) -> [u8; 2] { [b'0' + (n / 10) as u8, b'0' + (n % 10) as u8] }
 
 /// Three numbers below 100 with a mark between them: a time, and a day after its century.
 fn three(a: i64, b: i64, c: i64, mark: u8) -> [u8; 8] {
@@ -195,8 +208,8 @@ fn dated(out: &mut Vec<u8>, days: i64, years: Years, rest: impl FnOnce(&mut Vec<
     if counted > 9999 {
         out.extend_from_slice((counted / 10_000).to_string().as_bytes());
     }
-    pair(out, counted / 100 % 100);
-    out.extend_from_slice(&three(counted % 100, month, day, b'-'));
+    let ([a, b], [c, d, e, f, g, h, i, j]) = (two(counted / 100 % 100), three(counted % 100, month, day, b'-'));
+    out.extend_from_slice(&[a, b, c, d, e, f, g, h, i, j]);
     rest(out);
     if year < 1 && matches!(years, Years::Postgres) {
         out.extend_from_slice(b" BC");
