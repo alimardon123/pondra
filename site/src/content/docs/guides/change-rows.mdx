@@ -765,8 +765,8 @@ second waited: True
 
 An `UPDATE`, `DELETE`, `MERGE` or `INSERT … ON CONFLICT` locks the rows it changes until its transaction
 ends. A plain `INSERT` into an append table locks nothing: new rows can't meet another transaction's.
-Two transactions that insert one new value into a `UNIQUE` column don't wait for each other: the second to
-commit is refused with `23505`.
+Two that give a `UNIQUE` column one new value wait for each other as two that change one row do: once the
+first commits, the second is refused with `23505` at its statement, where a savepoint can take that back.
 `SELECT … FOR UPDATE` locks the rows it returns. Over a join it locks the rows of each table, or of those
 that `OF` names: `… FROM orders JOIN customers … FOR UPDATE OF orders`. With `NOWAIT` it refuses at once
 with `55P03` instead of waiting, and with `SKIP LOCKED` it passes over the locked rows

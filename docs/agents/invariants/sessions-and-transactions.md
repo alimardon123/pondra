@@ -123,3 +123,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    another holds one it is refused (55P03) with nothing written, and its node runs it as a transaction of its own, which waits
    and works it out again (`write::by_leader`). Its job is one name on both ways, so a resend is a duplicate. More than
    `LOCK_MAX` rows take no locks. `cargo test --lib a_held_row_is_waited_for_whatever_its_table_is`; `harness.py waits`.
+650. **A new value of a UNIQUE is locked by who gives it** (`txn::value_keys`, `hold_values`, ADR-174): as an ON key beside the rows'
+   keys, so two that give one wait for each other and the second is refused at its statement (23505), or goes on where the first rolled
+   back. Where another holds it, the table is asked first: a value a committed row has is refused at once and never waited for, or two
+   transactions that each took such a refusal back would wait in a loop. The locks are a schedule: COMMIT checks every value (236).
+   `cargo test --lib two_that_give_a_unique_one_new_value_wait_for_each_other`.

@@ -49,8 +49,8 @@ sent again is still a duplicate.
   the rows as it did. A leader asked by a node from before, or by a task's own work, does so too.
 - A guest whose leader doesn't answer from here has no transactions, so its changes wait for none.
 
-What still takes no lock: the loading doors (Kafka, Flight, `COPY`, a bulk `INSERT`), and a plain `INSERT`, whose rows are new. Two
-`INSERT`s of one new `UNIQUE` value don't wait for each other: the second to commit is refused with 23505.
+What still takes no lock: the loading doors (Kafka, Flight, `COPY`, a bulk `INSERT`), and a plain `INSERT`, whose rows are new
+(two of one new `UNIQUE` value: ADR-174).
 
 ## Measured
 

@@ -22051,6 +22051,81 @@ mod tests {
         .await
     }
 
+    /// Two writers that give one new value to a UNIQUE wait for each other, as Postgres's do: the second is refused at its statement once
+    /// the first commits, and goes on where that rolls back. A value a committed row has is refused at once, even one that another
+    /// transaction asked for before and was refused (ADR-174, invariant 650).
+    #[tokio::test]
+    async fn two_that_give_a_unique_one_new_value_wait_for_each_other() {
+        async {
+            let (app, marks) = lake_app_from(1_000_000).await;
+            let app = &app;
+            // (what a write says: "ok", or its SQLSTATE)
+            let ask = |session: &'static str, sql: &'static str| async move { in_session_rows(app, session, sql).await.map_or_else(|e| crate::codes::of(&e), |_| "ok") };
+            for made in ["id BIGINT PRIMARY KEY, u TEXT, v BIGINT, UNIQUE (u)", "id BIGINT, u TEXT UNIQUE, v BIGINT", "id BIGINT PRIMARY KEY, v BIGINT, u TEXT, UNIQUE (v, u)"] {
+                in_session_rows(app, "a", &format!("CREATE TABLE t ({made})")).await.unwrap();
+                // (what gives the value; how it ends; the one that waits, and its answer; the rows with it then)
+                for (first, end, second, answer, then) in [
+                    ("INSERT INTO t (id, u, v) VALUES (5, 'n', 0)", "COMMIT", "INSERT INTO t (id, u, v) VALUES (6, 'n', 0)", "23505", "5 0"),
+                    ("INSERT INTO t (id, u, v) VALUES (5, 'n', 0)", "ROLLBACK", "INSERT INTO t (id, u, v) VALUES (6, 'n', 0)", "ok", "6 0"),
+                    ("UPDATE t SET u = 'n' WHERE id = 1", "COMMIT", "UPDATE t SET u = 'n' WHERE id = 2", "23505", "1 0"),
+                    ("UPDATE t SET u = 'n' WHERE id = 1", "ROLLBACK", "INSERT INTO t (id, u, v) SELECT 6, 'n', 0", "ok", "6 0"),
+                    ("INSERT INTO t (id, u, v) VALUES (5, 'n', 0)", "COMMIT", "INSERT INTO t (id, u, v) VALUES (6, 'n', 0) ON CONFLICT DO NOTHING", "ok", "5 0"),
+                    ("INSERT INTO t (id, u, v) VALUES (5, 'n', 0)", "ROLLBACK", "INSERT INTO t (id, u, v) VALUES (6, 'n', 0) ON CONFLICT DO NOTHING", "ok", "6 0"),
+                    ("INSERT INTO t (id, u, v) VALUES (5, 'n', 0)", "COMMIT", "MERGE INTO t USING (SELECT 6 AS id, 'n' AS u) s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, u, v) VALUES (s.id, s.u, 0)", "23505", "5 0"),
+                ] {
+                    for inside in [false, true] {
+                        let what = format!("{made}: {first}, {end}, {second}, inside {inside}");
+                        ask("a", "DELETE FROM t").await;
+                        assert_eq!(ask("a", "INSERT INTO t (id, u, v) VALUES (1, 'a', 0), (2, 'b', 0)").await, "ok", "{what}");
+                        ask("a", "BEGIN").await;
+                        assert_eq!(ask("a", first).await, "ok", "{what}");
+                        // (another value goes in meanwhile, and so does a NULL: it is no other's)
+                        assert_eq!(ask("c", "INSERT INTO t (id, u, v) VALUES (8, 'm', 0), (9, NULL, 0)").await, "ok", "{what}");
+                        ask("c", "SET lock_timeout = '40ms'").await;
+                        assert_eq!(ask("c", second).await, "55P03", "{what}");
+                        let began = crate::clock::Instant::now();
+                        let waits = async {
+                            if inside {
+                                ask("b", "BEGIN").await;
+                            }
+                            let out = (ask("b", second).await, began.elapsed());
+                            if inside {
+                                ask("b", "COMMIT").await;
+                            }
+                            out
+                        };
+                        let ends = async {
+                            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                            in_session_rows(app, "a", end).await.unwrap();
+                        };
+                        let ((said, took), ()) = tokio::join!(waits, ends);
+                        assert!(took.as_millis() >= 80 && said == answer, "{what}: after {took:?}, {said}");
+                        assert_eq!(in_session_rows(app, "a", "SELECT id, v FROM t WHERE u = 'n'").await.unwrap(), then, "{what}");
+                    }
+                }
+                // (each asks for a value that is there, takes the refusal back and goes on, as get_or_create does, the two in turns: none waits)
+                ask("a", "DELETE FROM t").await;
+                ask("a", "INSERT INTO t (id, u, v) VALUES (1, 'a', 0), (2, 'b', 0)").await;
+                for s in ["a", "b"] {
+                    ask(s, "SET lock_timeout = '40ms'").await;
+                    ask(s, "BEGIN").await;
+                    ask(s, "SAVEPOINT p").await;
+                }
+                for (s, sql) in [("a", "INSERT INTO t (id, u, v) VALUES (11, 'a', 0)"), ("b", "INSERT INTO t (id, u, v) VALUES (12, 'b', 0)"), ("a", "INSERT INTO t (id, u, v) VALUES (13, 'b', 0)"), ("b", "INSERT INTO t (id, u, v) VALUES (14, 'a', 0)")] {
+                    assert_eq!((ask(s, sql).await, ask(s, "ROLLBACK TO p").await), ("23505", "ok"), "{made}: {s}, {sql}");
+                }
+                assert_eq!(ask("c", "INSERT INTO t (id, u, v) VALUES (15, 'a', 0)").await, "23505", "{made}: outside a transaction");
+                for sql in ["COMMIT", "SET lock_timeout = 0"] {
+                    ask("a", sql).await;
+                    ask("b", sql).await;
+                }
+                ask("a", "DROP TABLE t").await;
+            }
+            marks.abort();
+        }
+        .await
+    }
+
     /// A row that a transaction changed or locked is waited for by any other write of it, whatever its table is: one with a UNIQUE, one
     /// without a key, both; from a transaction and from outside one. The writer works its change out again on what was committed, so none is
     /// lost and none refused (ADR-173, invariant 649).

@@ -97,10 +97,12 @@ impl Merge {
         }).collect()
     }
 
-    /// The columns an INSERT … ON CONFLICT into the table `meta` is on, when it is one (`Upsert::on`): its conflict target, whose
-    /// values the rows it writes lock on an append table (`txn::conflict_keys`).
-    pub fn on_columns<'a>(&'a self, meta: &'a TableMeta) -> Option<&'a [String]> {
-        self.upsert.as_ref().and_then(|u| u.on(&self.target, meta).ok()).filter(|on| !on.is_empty())
+    /// The sets of columns but the key that a conflict of an INSERT … ON CONFLICT into the table `meta` is on, when it is one
+    /// (`Upsert::conflicts`): the rows it writes lock their values (`txn::value_keys`).
+    pub fn conflict_sets(&self, meta: &TableMeta) -> Vec<Vec<String>> {
+        let mut sets = self.upsert.as_ref().and_then(|u| u.conflicts(meta, &self.target).ok()).unwrap_or_default();
+        sets.retain(|on| *on != meta.key);
+        sets
     }
 
     /// Does it set one of `columns`: a WHEN MATCHED … UPDATE SET's, or an upsert's DO UPDATE SET's (`txn::sets_key`)?
@@ -921,8 +923,8 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
     // (its rows' locks are its own as it is written, or it is refused where another holds one: it waits for that as a transaction. More
     // rows than are locked: none, as a transaction's)
     let few = old.iter().map(|b| b.num_rows()).sum::<usize>().max(new.iter().map(|b| b.num_rows()).sum()) <= crate::locks::LOCK_MAX;
-    let _writing = match !insert && few && WAITS.try_with(|w| *w).unwrap_or(false) {
-        true => Some(crate::locks::writing(lake, &table, &crate::txn::write_keys(&meta, &old, &new)?)?),
+    let _writing = match few && WAITS.try_with(|w| *w).unwrap_or(false) {
+        true => Some(crate::locks::writing(lake, &table, &crate::txn::held_keys(&meta, &stmt, &old, &new)?)?),
         false => None,
     };
     if takes_back {

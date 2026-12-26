@@ -4572,19 +4572,20 @@ async fn changing(l: &Locks<'_>, rules: &Arc<crate::rules::Table>, stmt: &Stmt, 
     let ((old, new), at, keys) = passes(l, snapshot, |at| async move {
         let (old, new) = crate::change::rows_of(lake, name, meta, rules, stmt, at, l.scope, l.most).await?;
         let mut keys = lock_keys(meta, &old, &new)?;
-        if let (true, Stmt::Merge(m)) = (meta.key.is_empty(), stmt) {
-            // (an INSERT … ON CONFLICT on an append table locks the values of its conflict target it writes: a second one for
-            // the same value waits for the first, and then reads its row)
-            if let Some(on) = m.on_columns(meta) {
-                keys.extend(conflict_keys(meta, on, &new)?);
-                keys.sort();
-                keys.dedup();
+        if let Stmt::Merge(m) = stmt {
+            // (an INSERT … ON CONFLICT locks the values of its conflict target it writes, where that isn't the key: a second one for the
+            // same value waits for the first, and then reads its row)
+            let values = value_keys(meta, m.conflict_sets(meta).iter(), &old, &new);
+            if keys.len() + values.len() <= LOCK_MAX {
+                keys.extend(values);
             }
         }
         Ok(((old, new), keys))
     })
     .await?;
-    Ok((old, new, at, keys))
+    // (a table without a key has its COMMIT look at the values again too; a UNIQUE's are looked at there as they are, in any table)
+    let rows = |keys: Keys| keys.into_iter().filter(|k| meta.key.is_empty() || !is_on(meta, k)).collect();
+    Ok((old, new, at, keys.map(rows)))
 }
 
 /// An UPDATE or a DELETE of the rows of one key, or of a few rows, from the serving path (ADR-036 §6), without planning: the rows as
@@ -5071,6 +5072,27 @@ async fn unique_values(lake: &Lake, name: &str, stored: &TableMeta, stmt: Option
     Ok(())
 }
 
+/// Locks the values a statement gives a table's UNIQUEs (`value_keys`) for its transaction, so two that give one new value wait for each
+/// other as two that change one row do (ADR-174): once the first commits, the second is refused at its statement (23505), and it goes
+/// on if the first rolled back. Whether it waited, so the values are to be looked for again. Where another holds one, the table is
+/// asked first: a value that a committed row has is refused at once, whoever else asked for it.
+async fn hold_values(l: &Locks<'_>, stored: &TableMeta, stmt: &Stmt, old: &[RecordBatch], new: &[RecordBatch]) -> Result<bool> {
+    let keys = value_keys(l.meta, given(l.meta, stmt), old, new);
+    if !l.locking || keys.is_empty() || keys.len() > LOCK_MAX {
+        return Ok(false);
+    }
+    mark_locked(); // (set first, as `locks::passes` does)
+    l.taken.store(true, Ordering::SeqCst);
+    let asked = crate::locks::resources(l.name, &keys);
+    match crate::locks::take_on(l.app, &l.owner, &asked, Some(Duration::ZERO), None).await {
+        Err(e) if crate::codes::of(&e) == "55P03" => {}
+        done => return done.map(|_| false),
+    }
+    unique_values(&l.app.lake, l.name, stored, Some(stmt), old, new).await?;
+    crate::locks::take_on(l.app, &l.owner, &asked, l.wait, None).await?;
+    Ok(true)
+}
+
 /// A merge table adds an inserted row to its key's rows as they are read (`TableMeta::merge`): a writer a filter on the
 /// table's rows holds (a grant's, step 6 piece 5b) could add to the rows of a key it may not read, so its INSERT is
 /// refused. Asked by a transaction's INSERT (`statement`) and by one outside a transaction (`write::on_node_listed`).
@@ -5239,8 +5261,9 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
             (changed, found)
         }
     };
+    let waited = stored.enforced() && Box::pin(hold_values(&l, &stored, stmt, &old, &new)).await?;
     // (where its refusal can be taken and the transaction go on: one of a statement's own, or a pipeline's, ends with it, and is checked there)
-    if stored.enforced() && with_txn(|t| !t.marks.is_empty() || (!t.alone && t.implicit.is_none())).unwrap_or(false) {
+    if waited || stored.enforced() && with_txn(|t| !t.marks.is_empty() || (!t.alone && t.implicit.is_none())).unwrap_or(false) {
         Box::pin(unique_values(lake, &name, &stored, Some(stmt), &old, &new)).await?;
     }
     // (a key this transaction keeps names it too: its entry isn't marked before COMMIT, so `kept_for` says nothing yet)
@@ -5638,7 +5661,7 @@ fn note(r: &mut Reads, keys: Option<Keys>, at: u64, c: Option<&Changes>, by: Opt
         }
     }
     let changed = |k: &[String]| {
-        is_on(k) // (a conflict target's value: which rows held it isn't kept, so it takes the floor)
+        (by.is_none() && k.len() > 1) // (a conflict target's value, as a row id's key is one part: which rows held it isn't kept, so it takes the floor)
             || match by {
                 Some(by) => by.kept(&[k.join(KEY_SEP)])[0].is_some(),
                 None => taken.contains(&k[0]),
@@ -7300,7 +7323,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         if let Some(turn) = turn.as_deref() {
             // (its checks read more of the table than its own rows' keys, which the commits in flight may write: a UNIQUE's
             // values, an ON CONFLICT's targets, a keyed COPY's rows)
-            if loading || stored.enforced() || c.reads.get(name).is_some_and(|r| r.keys.keys().any(|k| is_on(k))) {
+            if loading || stored.enforced() || c.reads.get(name).is_some_and(|r| r.keys.keys().any(|k| is_on(&meta, k))) {
                 turn.wait_table(name).await;
             }
         }
@@ -7337,7 +7360,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         // (an append table's conflict targets read by an INSERT … ON CONFLICT are checked here too: a row another writer put under
         // one outside a lock is caught at the commit, as a keyed table's rows are)
         if meta.key.is_empty() {
-            mine.extend(reads.keys.keys().filter(|k| is_on(k.as_slice())).cloned());
+            mine.extend(reads.keys.keys().filter(|k| is_on(&meta, k)).cloned());
         }
         if let Some(turn) = turn.as_deref() {
             turn.wait_rows(name, &mine).await; // (a row a commit in flight writes: checked once it has landed)
@@ -7352,7 +7375,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         if !defined.iter().any(|(n, _)| n == name) {
             forgotten(lake, name, &meta, &reads, &mine, &old[..old_rows], &new).await?;
         }
-        if !mine.is_empty() && (!append || mine.iter().any(|k| is_on(k))) {
+        if !mine.is_empty() && (!append || mine.iter().any(|k| is_on(&meta, k))) {
             read.insert(name.clone(), at);
             read_as.insert(name.clone(), there);
         }
@@ -7646,30 +7669,50 @@ fn lock_keys(meta: &TableMeta, old: &[RecordBatch], new: &[RecordBatch]) -> Resu
     write_keys(meta, old, new)
 }
 
-/// The keys an INSERT … ON CONFLICT takes on an append table (ADR-067 §3, N7): its conflict target's values in the rows it writes,
-/// each as `ON`, then each column and its value. A row id's key is one part and a keyed table's is its key's, so an ON key meets
-/// neither.
-fn conflict_keys(meta: &TableMeta, on: &[String], rows: &[RecordBatch]) -> Result<Keys> {
-    let mut keys: Keys = vec![];
-    for b in rows {
-        for values in keys_of(&meta.to_logical(b).unwrap_or_else(|_| b.clone()), on)? {
-            keys.push(on_key(on, &values));
-        }
+/// The UNIQUEs of a table that `stmt` may give a value to: their columns.
+fn given<'a>(meta: &'a TableMeta, stmt: &'a Stmt) -> impl Iterator<Item = &'a Vec<String>> {
+    meta.constraints.iter().filter(move |c| c.is_checked_unique() && gives(meta, stmt, &c.columns)).map(|c| &c.columns)
+}
+
+/// What a change its leader works out holds as it is written (`locks::writing`): its rows, and the values it gives.
+pub(crate) fn held_keys(meta: &TableMeta, stmt: &Stmt, old: &[RecordBatch], new: &[RecordBatch]) -> Result<Keys> {
+    let mut keys = write_keys(meta, old, new)?;
+    if let Stmt::Merge(m) = stmt {
+        keys.extend(value_keys(meta, m.conflict_sets(meta).iter(), old, new));
     }
-    keys.sort();
-    keys.dedup();
+    keys.extend(value_keys(meta, given(meta, stmt), old, new));
     Ok(keys)
 }
 
-/// One ON key (`conflict_keys`): `ON`, then each conflict column with its value.
-fn on_key(columns: &[String], values: &[String]) -> Vec<String> {
-    std::iter::once("ON".to_string()).chain(columns.iter().zip(values).flat_map(|(c, v)| [c.clone(), v.clone()])).collect()
+/// The values that a statement's `new` rows give each of `sets`, columns that no two rows may share, as keys to lock (`on_key`): a
+/// UNIQUE's (`hold_values`), an ON CONFLICT's target (ADR-067 §3, N7). Not one its `old` rows had, whose locks are the rows'; nor a
+/// NULL, which meets no other; nor a STRUCT, which has no text.
+fn value_keys<'a>(meta: &TableMeta, sets: impl Iterator<Item = &'a Vec<String>>, old: &[RecordBatch], new: &[RecordBatch]) -> Keys {
+    let mut keys: Keys = vec![];
+    for columns in sets {
+        let of = |b: &RecordBatch| keys_of(&valued(&picked(&meta.to_logical(b).unwrap_or_else(|_| b.clone()), columns, meta)?)?, columns);
+        let of = |rows: &[RecordBatch]| rows.iter().filter(|b| b.num_rows() > 0).map(of).collect::<Result<Vec<_>>>().map(|k| k.concat());
+        let (Ok(had), Ok(give)) = (of(old), of(new)) else { continue };
+        let had: HashSet<_> = had.into_iter().collect();
+        keys.extend(give.iter().filter(|v| !had.contains(*v)).map(|v| on_key(meta, columns, v)));
+    }
+    keys.sort();
+    keys.dedup();
+    keys
 }
 
-/// Is a key an ON key (`on_key`): `ON`, then pairs of a column and its value.
-fn is_on(key: &[String]) -> bool {
-    key.len() >= 3 && key.len() % 2 == 1 && key[0] == "ON"
+/// The key of a value of `columns` (`value_keys`): what says that it is one, then each column, by its name, with its value.
+fn on_key(meta: &TableMeta, columns: &[String], values: &[String]) -> Vec<String> {
+    let mut pairs: Vec<_> = columns.iter().zip(values).collect();
+    pairs.sort();
+    std::iter::once(on(meta).to_string()).chain(pairs.into_iter().flat_map(|(c, v)| [c.clone(), v.clone()])).collect()
 }
+
+/// The first part of an ON key: a table's without a key `ON`, as its rows' keys have one part; a keyed one's what no key's text starts with.
+fn on(meta: &TableMeta) -> &'static str { if meta.key.is_empty() { "ON" } else { "\0ON" } }
+
+/// Is a key of table `meta` an ON key (`on_key`)?
+fn is_on(meta: &TableMeta, key: &[String]) -> bool { key.len() >= 3 && key.len() % 2 == 1 && key[0] == on(meta) }
 
 /// The rows a transaction changed that a commit after the point it read them at changed too: 40001 (ADR-067 §6). A keyed
 /// table's row is its key; an append table's is its `_row_id`, changed by a change (the `{t}$deleted` rows) or taken out of
@@ -7687,17 +7730,16 @@ pub(crate) async fn conflicts(lake: &Lake, table: &str, meta: &TableMeta, reads:
         for b in crate::change::taken_out(lake, table, from, None).await? {
             changed.extend(ids_of(&b, true)?);
         }
-        // (an INSERT … ON CONFLICT's conflict targets: the log rows that hold one, each as the commit that wrote it)
-        for columns in targets(mine) {
-            for b in crate::query::tail(lake, table, from, None, true).await? {
-                for (values, n) in keys_of(&b, &columns)?.into_iter().zip(commits(&b, false)?) {
-                    changed.push((on_key(&columns, &values), n));
-                }
-            }
+    }
+    let targets = targets(meta, mine);
+    let rows = if meta.key.is_empty() && targets.is_empty() { vec![] } else { crate::query::tail(lake, table, from, None, true).await? };
+    for b in &rows {
+        if !meta.key.is_empty() {
+            changed.extend(keys_of(b, &meta.key)?.into_iter().zip(commits(b, false)?));
         }
-    } else {
-        for b in crate::query::tail(lake, table, from, None, true).await? {
-            changed.extend(keys_of(&b, &meta.key)?.into_iter().zip(commits(&b, false)?));
+        // (an INSERT … ON CONFLICT's conflict targets: the log rows that hold one, each as the commit that wrote it)
+        for columns in &targets {
+            changed.extend(keys_of(b, columns)?.iter().map(|values| on_key(meta, columns, values)).zip(commits(b, false)?));
         }
     }
     for (row, n) in changed {
@@ -7731,7 +7773,7 @@ pub(crate) async fn written_since(lake: &Lake, table: &str, meta: &TableMeta, at
 }
 
 /// The conflict targets' columns `mine`'s ON keys (`on_key`) name.
-fn targets(mine: &HashSet<Vec<String>>) -> HashSet<Vec<String>> { mine.iter().filter(|k| is_on(k.as_slice())).map(|k| k.iter().skip(1).step_by(2).cloned().collect()).collect() }
+fn targets(meta: &TableMeta, mine: &HashSet<Vec<String>>) -> HashSet<Vec<String>> { mine.iter().filter(|k| is_on(meta, k)).map(|k| k.iter().skip(1).step_by(2).cloned().collect()).collect() }
 
 /// Does the log still hold every change of `table` after commit `from`? It is kept a minute past its rows' move into files
 /// (`tier::expire`), and a transaction may stay open for longer. Asked once the log was read, so what it held then was all.
@@ -7775,12 +7817,12 @@ async fn forgotten_body(lake: &Lake, table: &str, meta: &TableMeta, reads: &Read
         now.extend(keys_of(b, &key)?.into_iter().zip(commits(b, true)?));
     }
     // (an ON CONFLICT's targets: the rows written since that hold one)
-    for columns in targets(mine) {
+    for columns in targets(meta, mine) {
         let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
         let cols = columns.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
         let sql = format!("SELECT {cols}, {v} FROM {} WHERE {v} > {from}", crate::write::sql_name(table), v = crate::text::VERSION);
         for b in crate::engine::sql(&crate::constraints::every_row(lake, &sql, at).await?, &sql).await?.collect().await? {
-            now.extend(keys_of(&b, &columns)?.iter().map(|values| on_key(&columns, values)).zip(commits(&b, true)?));
+            now.extend(keys_of(&b, &columns)?.iter().map(|values| on_key(meta, &columns, values)).zip(commits(&b, true)?));
         }
     }
     let changed = |k: &Vec<String>| now.get(k).map_or(was.contains(k), |v| *v > reads.point(k));
@@ -8959,10 +9001,14 @@ mod tests {
     #[test]
     fn an_on_key_is_never_a_row_ids() {
         // (an INSERT … ON CONFLICT's key is ON, then a column and its value: a row id's key is one part, and a keyed table's
-        // key is its key's, never named ON with its columns)
-        let key = on_key(&["id".to_string()], &["5".to_string()]);
-        assert_eq!(key, vec!["ON", "id", "5"]);
-        assert!(is_on(&key));
-        assert!(!is_on(&["5".to_string()]), "a row id's key is one part");
+        // key is its key's, which may be of three texts, the first of them ON)
+        let texts = |k: &[&str]| k.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        let (append, keyed) = (TableMeta::default(), TableMeta { key: texts(&["state", "city", "zip"]), ..Default::default() });
+        let key = on_key(&append, &texts(&["id"]), &texts(&["5"]));
+        assert_eq!(key, ["ON", "id", "5"]);
+        assert!(is_on(&append, &key) && !is_on(&append, &texts(&["5"])));
+        assert!(!is_on(&keyed, &texts(&["ON", "Toronto", "M4B"])), "a row of Ontario's");
+        let key = on_key(&keyed, &texts(&["u", "a"]), &texts(&["1", "2"]));
+        assert_eq!((is_on(&keyed, &key), &key[1..]), (true, &texts(&["a", "2", "u", "1"])[..]), "by its columns' names, in whichever order they are said");
     }
 }
