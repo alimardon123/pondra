@@ -24,6 +24,21 @@ SELECT * FROM read_csv('nohead.csv', header => true) ORDER BY 1
 2 y
 3 z
 
+# (as DuckDB writes an option)
+query IT
+SELECT * FROM read_csv('nohead.csv', header = true, delim=',') ORDER BY 1
+----
+2 y
+3 z
+
+query I
+SELECT count(*) FROM read_csv('nohead.csv', columns = {'id': 'BIGINT', 'v': 'VARCHAR'}, header := false)
+----
+3
+
+statement error 22023
+SELECT * FROM read_csv('nohead.csv', heading = true)
+
 query IT
 SELECT * FROM read_csv('nohead.csv', columns => {'id': 'BIGINT', 'v': 'VARCHAR'}) ORDER BY id
 ----

@@ -1,11 +1,13 @@
 //! A row with its parents' columns, answered with no plan: `SELECT … FROM a [alias] (JOIN | INNER JOIN | LEFT [OUTER] JOIN) b [alias]
-//! ON <b's key = columns of a> WHERE <a's condition>`, as an application's library sends for a row and its parent. A plan takes
+//! ON <b's key = columns of a> WHERE <a's condition>`, or `FROM a, b WHERE <both>`, as an application's library sends for a row and
+//! its parent. A plan takes
 //! 4.5 ms to answer it, nearly all of it planning, where a lookup by key takes 0.1 ms: so `a`'s rows are found as a point's are (by
 //! key, or by another column: `by_column`), and each other table's row by key, one batched lookup a table (`found_many`).
 //!
 //! It takes only what it can answer exactly as the plan would: an `ON` that is each key column of the table it joins, equal to a
-//! column of a table before it; a condition on `a` alone; items and sorts of the columns of the tables named. Anything else is a
-//! plan's (None). Its lookups follow one another, each of its table as it is by then: the caller keeps the answer only where none
+//! column of a table before it (a WHERE says it of tables named by commas, which are read in the order their keys can be: `reading_order`);
+//! a condition on `a` alone, or on a key column of another that is equal to one of `a`'s (`of_first`); items and sorts of the
+//! columns of the tables named. Anything else is a plan's (None). Its lookups follow one another, each of its table as it is by then: the caller keeps the answer only where none
 //! of the tables changed meanwhile (`statement::unplanned`, invariant 584).
 use super::*;
 use crate::history::Columns;
@@ -13,7 +15,7 @@ use crate::pg_types::{Places, Shape, Ty};
 use datafusion::arrow::array::{RecordBatch, UInt32Array};
 use datafusion::arrow::compute::{cast, take_record_batch};
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
-use datafusion::sql::sqlparser::ast::{Expr, Join, JoinConstraint, JoinOperator, Query, Select, SelectItem, SelectItemQualifiedWildcardKind};
+use datafusion::sql::sqlparser::ast::{BinaryOperator, Expr, Ident, Join, JoinConstraint, JoinOperator, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, TableWithJoins};
 use std::ops::ControlFlow;
 
 /// A join answered by key: its first table's rows (`first`: by its key or by another column, as a point's, with the page the
@@ -55,8 +57,9 @@ pub(super) fn taken(j: &Join) -> Option<(&Expr, bool)> {
     }
 }
 
-/// `Joined` for the statement `q` (`s`, its `WHERE` `filter`) reading `first` and then `joins`, or None where a plan answers it.
-pub(super) async fn of(lake: &Lake, first: Read, joins: &[Join], q: &Query, s: &Select, filter: &Expr) -> Result<Option<Joined>> {
+/// `Joined` for the statement `q` (`s`, its `WHERE` `filter`) reading `first`, then `joins`, then `more` after commas, or None where
+/// a plan answers it.
+pub(super) async fn of(lake: &Lake, first: Read, joins: &[Join], more: &[TableWithJoins], q: &Query, s: &Select, filter: &Expr) -> Result<Option<Joined>> {
     let mut reads = vec![first];
     let (mut inner, mut ons) = (vec![], vec![]);
     for j in joins {
@@ -66,6 +69,11 @@ pub(super) async fn of(lake: &Lake, first: Read, joins: &[Join], q: &Query, s: &
         inner.push(must);
         ons.push(on);
     }
+    for t in more {
+        let Some(r) = read_of(lake, &t.relation).await? else { return Ok(None) };
+        reads.push(r);
+        inner.push(true);
+    }
     if reads.iter().any(|r| !batched(&r.meta, 1)) {
         return Ok(None);
     }
@@ -74,23 +82,45 @@ pub(super) async fn of(lake: &Lake, first: Read, joins: &[Join], q: &Query, s: &
     if (1..last.len()).any(|i| last[..i].contains(&last[i])) {
         return Ok(None);
     }
+    // (tables that are all named by commas stand in no order: the first is the first whose condition names it, by key or not)
+    for first in 0..if joins.is_empty() { reads.len() } else { 1 } {
+        if let Some(joined) = read_from(&reads, first, &ons, &inner, q, s, filter)? {
+            return Ok(Some(joined));
+        }
+    }
+    Ok(None)
+}
+
+/// `of`, read from the table `first` on: `reads` as they are written, those joined by the `ons` (`inner`: a row must match) and those
+/// after commas.
+fn read_from(reads: &[Read], first: usize, ons: &[&Expr], inner: &[bool], q: &Query, s: &Select, filter: &Expr) -> Result<Option<Joined>> {
+    let conditions = all_of(filter);
+    let start = if ons.is_empty() { vec![first] } else { (0..=ons.len()).collect() };
+    let Some(order) = reading_order(reads, start, &conditions) else { return Ok(None) };
+    let reads: Vec<Read> = order.iter().map(|t| reads[*t].clone()).collect();
+    // (what the WHERE says of two tables' columns is how a table after a comma is joined, and every bit of it is asked there)
+    let (ties, rest): (Vec<&Expr>, Vec<&Expr>) = conditions.into_iter().partition(|e| pair(&reads, e).is_some());
     let mut steps_on = vec![];
     for k in 1..reads.len() {
-        let Some(on) = keys_on(&reads, k, ons[k - 1]) else { return Ok(None) };
+        let on = match ons.get(k - 1) {
+            Some(on) => all_of(on),
+            None => ties.iter().copied().filter(|e| pair(&reads, e).is_some_and(|(a, b)| a.0.max(b.0) == k)).collect(),
+        };
+        let Some(on) = keys_on(&reads, k, &on) else { return Ok(None) };
         steps_on.push(on);
     }
-    // (every column the condition names is the first table's: a bare name two tables have is SQL's to refuse)
-    let mut outside = false;
-    let _ = crate::walk::visit_expressions(filter, |e: &Expr| {
-        if matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) && place(&reads, e).is_none_or(|(t, _)| t != 0) {
-            outside = true;
-        }
-        ControlFlow::<()>::Continue(())
-    });
-    if outside {
+    if ties.iter().any(|e| pair(&reads, e).is_some_and(|(a, b)| a.0.max(b.0) <= ons.len())) {
         return Ok(None);
     }
-    let Some((gives, shown)) = answers(&reads, &s.projection) else { return Ok(None) };
+    let mut told = vec![];
+    for e in rest {
+        let Some(e) = of_first(&reads, &steps_on, inner, e) else { return Ok(None) };
+        told.push(e);
+    }
+    let Some(filter) = told.into_iter().reduce(|a, b| Expr::BinaryOp { left: Box::new(a), op: BinaryOperator::And, right: Box::new(b) }) else { return Ok(None) };
+    let filter = &filter;
+    let written: Vec<usize> = (0..reads.len()).filter_map(|t| order.iter().position(|o| *o == t)).collect();
+    let Some((gives, shown)) = answers(&reads, &written, &s.projection) else { return Ok(None) };
     let Some(order) = order_of(&reads[0].meta, q.order_by.as_ref(), |e| sort_of(&reads, &gives, &shown, e).filter(|(t, _)| *t == 0).map(|(_, c)| c)) else {
         return Ok(None);
     };
@@ -156,46 +186,94 @@ fn alike(a: &TableMeta, ac: &str, b: &TableMeta, bc: &str) -> bool {
     kind && uuid(a, ac) == uuid(b, bc)
 }
 
-/// The `ON` of table `k` (`reads[k]`): each of its key's columns once, equal to a column of a table before it, in any order and
-/// in brackets, each side either way round. For each of `meta.key`, the other side's column. None for anything else.
-fn keys_on(reads: &[Read], k: usize, on: &Expr) -> Option<Vec<(usize, String)>> {
-    use datafusion::sql::sqlparser::ast::BinaryOperator;
-    let mut found: Vec<Option<(usize, String)>> = vec![None; reads[k].meta.key.len()];
-    let mut stack = vec![on];
+/// The conditions an `ON` or a `WHERE` is all of, in brackets or not.
+fn all_of(e: &Expr) -> Vec<&Expr> {
+    let (mut all, mut stack) = (vec![], vec![e]);
     while let Some(e) = stack.pop() {
         match e {
             Expr::Nested(e) => stack.push(e.as_ref()),
-            Expr::BinaryOp { left, op: BinaryOperator::And, right } => stack.extend([left.as_ref(), right.as_ref()]),
-            Expr::BinaryOp { left, op: BinaryOperator::Eq, right } => {
-                let (a, b) = (place(reads, left)?, place(reads, right)?);
-                let (mine, other) = match (a.0 == k, b.0 == k) {
-                    (true, false) => (a, b),
-                    (false, true) => (b, a),
-                    _ => return None,
-                };
-                if other.0 >= k || !alike(&reads[k].meta, &mine.1, &reads[other.0].meta, &other.1) {
-                    return None;
-                }
-                let i = reads[k].meta.key.iter().position(|c| *c == mine.1)?;
-                if found[i].replace(other).is_some() {
-                    return None; // (a key column named twice)
-                }
-            }
-            _ => return None,
+            Expr::BinaryOp { left, op: BinaryOperator::And, right } => stack.extend([right.as_ref(), left.as_ref()]),
+            e => all.push(e),
+        }
+    }
+    all
+}
+
+/// The columns of two tables that `e` says are equal. None: anything else.
+fn pair(reads: &[Read], e: &Expr) -> Option<((usize, String), (usize, String))> {
+    let Expr::BinaryOp { left, op: BinaryOperator::Eq, right } = e else { return None };
+    let (a, b) = (place(reads, left)?, place(reads, right)?);
+    (a.0 != b.0).then_some((a, b))
+}
+
+/// The conditions `on` that join table `k` (`reads[k]`): each of its key's columns once, equal to a column of a table before it, in any
+/// order, each side either way round. For each of `meta.key`, the other side's column. None for anything else.
+fn keys_on(reads: &[Read], k: usize, on: &[&Expr]) -> Option<Vec<(usize, String)>> {
+    let mut found: Vec<Option<(usize, String)>> = vec![None; reads[k].meta.key.len()];
+    for e in on {
+        let (a, b) = pair(reads, e)?;
+        let (mine, other) = if a.0 == k { (a, b) } else { (b, a) };
+        if mine.0 != k || other.0 >= k || !alike(&reads[k].meta, &mine.1, &reads[other.0].meta, &other.1) {
+            return None;
+        }
+        let i = reads[k].meta.key.iter().position(|c| *c == mine.1)?;
+        if found[i].replace(other).is_some() {
+            return None; // (a key column named twice)
         }
     }
     found.into_iter().collect()
 }
 
+/// The order `reads` are read in: those of `start`, then each other one once every column of its key is equal to a column of one before
+/// it, as `conditions` say. None: one never is.
+fn reading_order(reads: &[Read], start: Vec<usize>, conditions: &[&Expr]) -> Option<Vec<usize>> {
+    let ties: Vec<_> = conditions.iter().filter_map(|e| pair(reads, e)).flat_map(|(a, b)| [(a.clone(), b.clone()), (b, a)]).collect();
+    let mut order = start;
+    while order.len() < reads.len() {
+        let known = |t: usize, c: &String| ties.iter().any(|(mine, other)| *mine == (t, c.clone()) && order.contains(&other.0));
+        let next = (0..reads.len()).find(|t| !order.contains(t) && reads[*t].meta.key.iter().all(|c| known(*t, c)))?;
+        order.push(next);
+    }
+    Some(order)
+}
+
+/// The condition `e` told of the first table's columns: one of a key column of a table that must match (`inner`) is one of the column
+/// it is equal to (`steps_on`), where the two are of one type, so a value is read the same. None: it names any other column, or a bare
+/// name two tables have, which is SQL's to refuse.
+fn of_first(reads: &[Read], steps_on: &[Vec<(usize, String)>], inner: &[bool], e: &Expr) -> Option<Expr> {
+    let type_of = |(t, c): &(usize, String)| reads[*t].meta.columns().find(|(n, _)| n == c).map(|(_, t)| t.to_string());
+    let first = |e: &Expr| {
+        let mut at = place(reads, e)?;
+        while at.0 > 0 {
+            let up = &steps_on[at.0 - 1][reads[at.0].meta.key.iter().position(|c| *c == at.1)?];
+            if !inner[at.0 - 1] || type_of(&at) != type_of(up) {
+                return None;
+            }
+            at = up.clone();
+        }
+        Some(at.1)
+    };
+    let mut told = e.clone();
+    let found = crate::walk::visit_expressions_mut(&mut told, |e: &mut Expr| {
+        if matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+            let Some(c) = first(e) else { return ControlFlow::Break(()) };
+            *e = Expr::Identifier(Ident::with_quote('"', c));
+        }
+        ControlFlow::Continue(())
+    });
+    found.is_continue().then_some(told)
+}
+
 /// The answer's columns of a join (`answered`): `*` and `t.*` are all of their table's (its columns but the deletion marker),
 /// and anything else a column of a table, bare or after the table's name, with an alias or none. Each one is its table and column,
 /// and the name it has. None for anything else, and for two with one name where either has an alias or both are of one table.
-fn answers(reads: &[Read], items: &[SelectItem]) -> Option<(Vec<(usize, String)>, Vec<String>)> {
+/// `written`: the tables in the order the statement names them, which `*` keeps.
+fn answers(reads: &[Read], written: &[usize], items: &[SelectItem]) -> Option<(Vec<(usize, String)>, Vec<String>)> {
     let mut gives: Vec<(usize, String, Option<String>)> = vec![];
     let all = |t: usize| reads[t].meta.columns().map(|(c, _)| c.to_string()).filter(|c| c != "_deleted").map(|c| (t, c, None)).collect::<Vec<_>>();
     for i in items {
         match i {
-            SelectItem::Wildcard(o) if o.to_string().is_empty() => (0..reads.len()).for_each(|t| gives.extend(all(t))),
+            SelectItem::Wildcard(o) if o.to_string().is_empty() => written.iter().for_each(|t| gives.extend(all(*t))),
             SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) if o.to_string().is_empty() => {
                 let by = parts(n)?;
                 let of: Vec<usize> = (0..reads.len()).filter(|t| reads[*t].from.ends_with(&by)).collect();
@@ -319,7 +397,7 @@ impl Joined {
     async fn first_rows(&self, lake: &Lake, values: &HashMap<String, serde_json::Value>, (skip, most): (usize, Option<usize>), upto: u64) -> Result<Option<RecordBatch>> {
         if self.first.by_column() {
             let Some(checks) = self.first.checks(values) else { return Ok(None) };
-            return by_column::rows(lake, &self.first, &checks, (skip, most), upto).await;
+            return by_column::rows(lake, &self.first, &checks, (skip, most), upto, None).await;
         }
         let Some(sought) = self.first.asked.sought(&self.first.meta, values) else { return Ok(None) };
         if sought.keys.is_empty() {

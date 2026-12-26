@@ -699,12 +699,13 @@ class SparkSession:
         query = re.sub(r":(\w+)\b", lambda m: f"${m.group(1)}" if m.group(1) in params else m.group(0), query)
         order = None
         from . import functions as F
-        if _client._is_query(query):
+        shows = re.match(r"(?i)(show|describe|desc|explain)\b", _client._code(query)) is not None
+        if _client._is_query(query) and not shows:
             query = _global_temp(self.con, query, names)
             order = trailing_order(re.sub(r"`([^`]*)`", r'"\1"', query))
             query = f"SELECT * FROM spark_sql({F._zoned(query)})"  # (the node runs it as the query itself, its sort included; in the session's zone)
         else:
-            # (a write, DDL or several statements: read as a Spark session reads them, in the session's zone, so an INSERT
+            # (a write, DDL, a SHOW or several statements: read as a Spark session reads them, in the session's zone, so an INSERT
             # reads TIMESTAMP '…' as its queries do; Pondra's own statements as written)
             frames = {k for k, v in names.items() if _client._data(v) or isinstance(v, Frame)}
             text = re.sub(r"\{(\w+)\}", lambda m: m.group(1) if m.group(1) in frames else m.group(0), query)  # (as `con.sql` reads them)
@@ -713,6 +714,9 @@ class SparkSession:
         while caller.f_globals.get("__name__") == errors.__name__:  # (past the wrapper that surfaces errors)
             caller = caller.f_back
         out = _sql_from(self.con, query, caller, names, params)
+        if shows and isinstance(out, Frame):  # (a command: run now, its rows a DataFrame's to go on from, as PySpark's are)
+            rows = out.collect()
+            return self.createDataFrame(rows if len(rows) else [], rows.column_names)
         if isinstance(out, Frame) and _ANSI_INTERVAL.search(query) and any(str(f.type).startswith("month_day_nano_interval") for f in out.schema):
             raise NotImplementedError("INTERVAL 1 YEAR as a column: Spark's literal is a year-month or day-time interval, shown as "
                                       "INTERVAL '1' YEAR, where the node's is a calendar interval (shown as 1 years); "

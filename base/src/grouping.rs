@@ -318,7 +318,7 @@ fn lambda(x: &mut ast::Expr, by_name: bool, moved: &mut bool) -> Option<*const a
 fn lambda_names(left: &ast::Expr) -> Option<Vec<String>> {
     use ast::Expr as X;
     let one = |e: &X| match e {
-        X::Identifier(n) => Some(n.value.clone()),
+        X::Identifier(n) => Some(crate::text::ident(n)),
         _ => None,
     };
     match left {
@@ -333,8 +333,8 @@ fn reads(e: &ast::Expr, names: &[String]) -> usize {
     let mut n = 0;
     let _ = crate::walk::visit_expressions(e, |e| {
         n += usize::from(match e {
-            ast::Expr::Identifier(i) => names.contains(&i.value),
-            ast::Expr::CompoundIdentifier(ids) => ids.first().is_some_and(|i| names.contains(&i.value)),
+            ast::Expr::Identifier(i) => names.contains(&crate::text::ident(i)),
+            ast::Expr::CompoundIdentifier(ids) => ids.first().is_some_and(|i| names.contains(&crate::text::ident(i))),
             _ => false,
         });
         ControlFlow::<()>::Continue(())
@@ -817,6 +817,7 @@ mod tests {
         assert!(matches!(text(lambda), Cow::Borrowed(_)), "a lambda's body is a column, never a key");
         assert!(matches!(text("SELECT list_transform(l, x -> 'p' || x) FROM t"), Cow::Borrowed(_)), "a lambda whose body uses its name");
         assert!(matches!(text("SELECT list_transform(l, x -> x * 2) FROM t"), Cow::Borrowed(_)));
+        assert!(matches!(text("SELECT COLUMNS(C -> c LIKE 'a%') FROM t"), Cow::Borrowed(_)), "its name, in other letters");
         assert_eq!(grouped("SELECT list_transform(l, x -> col || x) FROM t"), "SELECT list_transform(l, x -> col || x) FROM t", "a lambda whose body uses its name, with a column in it: as it was");
         // (its names in parentheses, or a field of its name, with a comparison in the body: each a lambda, as it was)
         for sql in ["SELECT list_filter(l, (x) -> x = 1) FROM t", "SELECT list_filter(l, (x, i) -> i % 2 = 1 AND x <> 'c') FROM t", "SELECT list_filter(l, x -> x.a = 1) FROM t", "SELECT list_filter(l, x -> x IS NULL) FROM t"] {

@@ -141,6 +141,31 @@ pub fn first_word(sql: &str) -> &str {
     }
 }
 
+/// `sql` with nothing around its statement: spaces where the comments before its first word stood, so each place in it is the
+/// one it was, and nothing where those after its last did. What reads a statement by its text reads this (the front, `write::parse`,
+/// `statement::plain_statement`, `routines::one`), so a comment beside it, as dbt and other tools put there, changes no answer; the history and an object's
+/// kept text have it as it was sent. (Only a text that ends as a comment may is walked to find where its code ends.)
+pub fn uncommented(sql: &str) -> std::borrow::Cow<'_, str> {
+    let (lead, mut s) = (sql.len() - first_word(sql).len(), sql.trim_end());
+    let (leads, trails) = (!sql[..lead].trim_start().is_empty(), s.ends_with("*/") || s.rsplit('\n').next().is_some_and(|line| line.contains("--")));
+    if lead == sql.len() || (leads || trails) && sql.contains("/*!") {
+        return sql.into(); // (no statement in it, or MySQL's `/*! … */`, whose words are code: refused by name, `hint`)
+    }
+    if trails {
+        let mut end = lead;
+        stretches(s, |stretch, r| match stretch {
+            Stretch::Quoted => end = r.end,
+            Stretch::Code if !s[r.clone()].trim().is_empty() => end = r.start + s[r].trim_end().len(),
+            Stretch::Code | Stretch::Comment => {}
+        });
+        s = &s[..end];
+    }
+    match leads {
+        false => s.into(),
+        true => sql[..lead].chars().map(|c| if c == '\n' { c } else { ' ' }).chain(s[lead..].chars()).collect::<String>().into(),
+    }
+}
+
 /// Where the comment `s` starts with ends: past the `*/` that closes its first `/*`, those between nesting (the text's
 /// end, when none does).
 fn comment_end(s: &str) -> usize {
@@ -285,7 +310,17 @@ pub fn text_held(stmts: &[Statement]) -> String {
 }
 
 /// A statement as SQL text: our copy of the parser (docs/adr-102) writes a tree so that it reads back as itself.
-pub fn sql(s: &Statement) -> String { s.to_string() }
+pub fn sql(s: &Statement) -> String {
+    use ast::{AlterTableOperation as Op, MySQLColumnPosition::After};
+    let Statement::AlterTable(t) = s else { return s.to_string() };
+    let mut t = t.clone();
+    for op in &mut t.operations {
+        if let Op::AddColumn { column_position: Some(After(c)), .. } | Op::ModifyColumn { column_position: Some(After(c)), .. } | Op::ChangeColumn { column_position: Some(After(c)), .. } = op {
+            *c = ast::Ident::new(c.to_string()); // (`AFTER "Total"`, which its own print writes without the quotes)
+        }
+    }
+    t.to_string()
+}
 
 /// A node as SQL text, as `sql` writes a statement.
 pub fn print(node: &impl Display) -> String { node.to_string() }
@@ -544,9 +579,9 @@ pub fn local_in(lake: &str, name: &str) -> Option<String> {
     }
 }
 
-/// A call's arguments as written: those by position, then those by name (`day => …`, or `day := …`),
-/// each name once. Every procedure and table function of Pondra's own reads its arguments through
-/// this, so `=>` means one thing everywhere.
+/// A call's arguments as written: those by position, then those by name (`day => …`, `day := …`, or DuckDB's `day = …`: no
+/// such call takes a comparison), each name once. Every procedure and table function of Pondra's own reads its arguments
+/// through this, so `=>` means one thing everywhere.
 pub struct Args<'a> {
     pub given: Vec<&'a Expr>,
     pub named: Vec<(String, &'a Expr)>,
@@ -556,18 +591,25 @@ pub struct Args<'a> {
 pub fn args<'a>(what: &str, args: &'a [FunctionArg]) -> Result<Args<'a>> {
     let mut out = Args { given: vec![], named: vec![] };
     for a in args {
-        match a {
-            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => {
-                ensure!(out.named.is_empty(), "{what}: arguments by position come before those by name");
-                out.given.push(e);
-            }
-            FunctionArg::Named { name, arg: FunctionArgExpr::Expr(e), .. } | FunctionArg::ExprNamed { name: Expr::Identifier(name), arg: FunctionArgExpr::Expr(e), .. } => {
-                let n = ident(name);
-                ensure!(!out.named.iter().any(|(m, _)| *m == n), "{what}: {n} given twice");
-                out.named.push((n, e));
-            }
+        let (name, e) = match a {
+            FunctionArg::Named { name, arg: FunctionArgExpr::Expr(e), .. } | FunctionArg::ExprNamed { name: Expr::Identifier(name), arg: FunctionArgExpr::Expr(e), .. } => (Some(name), e),
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => match e {
+                Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } => match &**left {
+                    Expr::Identifier(name) => (Some(name), &**right),
+                    _ => (None, e),
+                },
+                _ => (None, e),
+            },
             _ => bail!("{what}: an argument is an expression, or name => expression"),
-        }
+        };
+        let Some(name) = name else {
+            ensure!(out.named.is_empty(), "{what}: arguments by position come before those by name");
+            out.given.push(e);
+            continue;
+        };
+        let n = ident(name);
+        ensure!(!out.named.iter().any(|(m, _)| *m == n), "{what}: {n} given twice");
+        out.named.push((n, e));
     }
     Ok(out)
 }
@@ -1241,6 +1283,59 @@ pub fn numbered(sql: &str) -> Vec<(std::ops::Range<usize>, usize)> {
     out
 }
 
+/// `sql` with each name it writes without quotes in lower case, as `ident` reads it, every other letter at its place. A key of a
+/// struct (`{Key: 1}`, `struct_pack(Key := 1)`), a path after a colon (`doc:Items[0].Name`) and a parameter (`$Day`) stay as
+/// written. None: it has no such name, or the tokenizer refuses it.
+pub fn folded(sql: &str) -> Option<String> {
+    // (looked for by hand first: a bulk INSERT's rows are never tokenized for this)
+    let mut named = false;
+    stretches(sql, |s, r| named |= !named && s == Stretch::Code && has_capitals(&sql[r]));
+    let tokens = named.then(|| tokens(sql)).flatten()?;
+    let solid = tokens.solid();
+    let at = |i: usize| solid.get(i).map(|t| t.token);
+    // (each bracket still open: the token that opened it, and whether it stands in a path)
+    let (mut open, mut path, mut key, mut edits): (Vec<(usize, bool)>, _, _, _) = (vec![], false, false, vec![]);
+    for (i, t) in solid.iter().enumerate() {
+        match t.token {
+            Token::LParen | Token::LBrace | Token::LBracket => open.push((i, std::mem::take(&mut path))),
+            Token::RParen | Token::RBrace | Token::RBracket => path = open.pop().is_some_and(|(from, path)| path && at(from) == Some(&Token::LBracket)),
+            Token::Colon => path = !key && !slice(&solid, &open),
+            Token::Period => {}
+            Token::Word(w) => {
+                let first = |(from, _): &(usize, bool)| at(*from) == Some(&Token::LBrace) && (i == from + 1 || at(i - 1) == Some(&Token::Comma));
+                key = at(i + 1) == Some(&Token::Colon) && open.last().is_some_and(first);
+                let lower = w.value.to_lowercase();
+                if w.quote_style.is_none() && lower != w.value && lower.len() == t.end - t.start && !(path || key || at(i + 1) == Some(&Token::Assignment)) {
+                    edits.push((t.start, t.end, lower));
+                }
+                path &= matches!(at(i + 1), Some(Token::Period | Token::LBracket));
+                continue;
+            }
+            Token::SingleQuotedString(_) => {
+                key = true; // (`{'a': B}`)
+                continue;
+            }
+            _ => path = false,
+        }
+        key = false;
+    }
+    if edits.is_empty() { None } else { spliced(sql, edits) }
+}
+
+/// Whether a colon in the innermost of `open` parts a slice's places, `a[1:N]`: brackets after a value.
+fn slice(solid: &[Solid], open: &[(usize, bool)]) -> bool {
+    open.last().is_some_and(|(from, _)| *from > 0 && solid[*from].token == &Token::LBracket && matches!(solid[from - 1].token, Token::Word(_) | Token::RParen | Token::RBracket))
+}
+
+/// Whether `code` has a word with a capital that may be a name: none that only a statement's own syntax is written with.
+fn has_capitals(code: &str) -> bool {
+    const SYNTAX: &[&str] = &[
+        "SELECT", "FROM", "WHERE", "GROUP", "ORDER", "BY", "HAVING", "LIMIT", "AS", "ON", "AND", "OR", "NOT", "IN", "IS", "NULL", "JOIN", "LEFT", "INNER", "USING", "UNION", "ALL",
+        "DISTINCT", "CASE", "WHEN", "THEN", "ELSE", "END", "WITH", "VALUES", "INSERT", "INTO", "UPDATE", "SET", "DELETE", "CREATE", "TABLE", "ASC", "DESC", "BETWEEN", "LIKE", "OVER", "PARTITION",
+    ];
+    code.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w.starts_with(|c: char| !c.is_ascii_digit()) && w.chars().any(char::is_uppercase) && !SYNTAX.contains(&w))
+}
+
 /// `sql` with each edit `(start, end, with)` (byte ranges) made, two at one place in the order given; None when two overlap.
 /// Written once from its start: an INSERT's 60,000 parameters are as many edits, and one after another moved the rest of
 /// the text for each.
@@ -1392,6 +1487,21 @@ mod tests {
     use super::*;
 
     /// A view's name where a query may read it, and where it names something else: an alias, a column's table.
+    #[test]
+    fn a_name_without_quotes_is_put_in_lower_case() {
+        for (sql, want) in [
+            ("SELECT Id, \"Id\", 'Id' /* Id */ FROM T AS Año", "select id, \"Id\", 'Id' /* Id */ from t as año"),
+            ("SELECT {Key: Val, 'K': Val}, struct_pack(Key := Val), Doc:Customer.Name[Id], Val::INT, $Day", "select {Key: val, 'K': val}, struct_pack(Key := val), doc:Customer.Name[id], val::int, $Day"),
+            ("SELECT {A: Doc:X, B: Y}, Doc:Items[N].Name AS N, L[1:N], L[A:B], [Doc:X]", "select {A: doc:X, B: y}, doc:Items[n].Name as n, l[1:n], l[a:b], [doc:X]"),
+            ("SELECT E'A\\n', X'FF', 0xFF, 1E5, Id", "select E'A\\n', X'FF', 0xFF, 1E5, id"),
+        ] {
+            assert_eq!(super::folded(sql).as_deref(), Some(want));
+        }
+        for sql in ["SELECT a FROM t WHERE b = 'X' AND NOT c", "INSERT INTO t VALUES (1, 'It')", "select \"Id\"", "SELECT Id, 'unclosed"] {
+            assert_eq!(super::folded(sql), None, "{sql}");
+        }
+    }
+
     #[test]
     fn a_name_that_is_only_an_alias_reads_nothing() {
         for sql in ["SELECT * FROM v", "select v.a from public.V", "SELECT 1 FROM \"v\"", "TABLE v", "SELECT f('v')", "CREATE TABLE x AS TABLE v", "SELECT v.a FROM t AS v, v", "SELECT 1 FROM has v"] {
@@ -1625,6 +1735,23 @@ mod tests {
         assert_eq!(first_word("/**/SELECT 1"), "SELECT 1");
         assert_eq!(first_word("/* never closed SELECT 1"), "");
         assert_eq!(first_word("SELECT 1 /* a */"), "SELECT 1 /* a */");
+        // (`uncommented`: both ends, each place where it was, the comments inside kept)
+        for (sent, read) in [
+            ("SHOW TABLES", "SHOW TABLES"),
+            (" SHOW TABLES ;\n", " SHOW TABLES ;"),
+            ("-- \u{e9}\n/* b */ SHOW TABLES -- c", "    \n        SHOW TABLES"),
+            ("SELECT '-- x' /* a */ -- b\n/* c */", "SELECT '-- x'"),
+            ("SELECT 1 -- a\n+ 1", "SELECT 1 -- a\n+ 1"),
+            ("SELECT 1 -- a\n+ 1 -- b", "SELECT 1 -- a\n+ 1"),
+            ("SELECT '--'", "SELECT '--'"),
+            ("DO $$ -- in\n$$ /* out */", "DO $$ -- in\n$$"),
+            ("-- only this", "-- only this"),
+            ("SELECT 1 /*! ; DROP TABLE t */", "SELECT 1 /*! ; DROP TABLE t */"),
+            ("/*!40101 SET NAMES utf8 */;", "/*!40101 SET NAMES utf8 */;"),
+            ("", ""),
+        ] {
+            assert_eq!(uncommented(sent), read, "{sent}");
+        }
     }
 
     #[test]
@@ -1947,6 +2074,14 @@ mod tests {
     #[test]
     fn print_of_a_quoted_cte_name_holding_a_backslash_quote_reads_back() {
         assert_reads_back(one(r#"WITH "w\""v" AS (SELECT 1) SELECT * FROM "w\""v""#).unwrap());
+    }
+
+    #[test]
+    fn print_of_the_column_a_new_one_is_put_after_reads_back() {
+        for sql in [r#"ALTER TABLE t ADD COLUMN a INT DEFAULT 1 AFTER "Total", ADD COLUMN b INT AFTER total"#, r#"ALTER TABLE t MODIFY COLUMN a INT AFTER "Total""#, r#"ALTER TABLE t CHANGE COLUMN a b INT AFTER "Total""#] {
+            let stmts = datafusion::sql::sqlparser::parser::Parser::parse_sql(&GenericDialect {}, sql).unwrap();
+            assert_eq!(super::sql(&stmts[0]), sql);
+        }
     }
 
     #[test]
