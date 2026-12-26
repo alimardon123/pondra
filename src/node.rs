@@ -27686,6 +27686,101 @@ mod tests {
     }
 
     /// One view that doesn't fit a staged make, and the whole set is dropped first, as before: here one whose table publishes, one with
+    /// A write that comes between the look that the new views have read as far as the old ones (`ddl::read_as_far`) and the swap waits,
+    /// where the old view kept in each write's commit would show it and the new one, run after it, not: a table read through another view
+    /// of the set, and one the old view looks up (whose writes wait for the lake's lock too).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_view_set_holds_the_writes_of_what_its_old_views_read() {
+        async {
+            for (sets, write) in [
+                (["CREATE MATERIALIZED VIEW a AS SELECT g, v FROM t WHERE v > 0", "CREATE MATERIALIZED VIEW b AS SELECT g, count(*) AS n FROM a GROUP BY g",
+                    "CREATE MATERIALIZED VIEW a2 AS SELECT g, v FROM t WHERE v > 0", "CREATE MATERIALIZED VIEW b2 AS SELECT g, count(*) AS n, median(v) AS m FROM a2 GROUP BY g"], "INSERT INTO t VALUES (1, 7)"),
+                (["CREATE MATERIALIZED VIEW a AS SELECT g, v FROM t WHERE v > 0", "CREATE MATERIALIZED VIEW b AS SELECT t.g, count(*) AS n FROM t JOIN j ON t.g = j.g GROUP BY t.g",
+                    "CREATE MATERIALIZED VIEW a2 AS SELECT g, v FROM t WHERE v > 0", "CREATE MATERIALIZED VIEW b2 AS SELECT t.g, count(*) AS n, median(j.w) AS m FROM t JOIN j ON t.g = j.g GROUP BY t.g"], "INSERT INTO j VALUES (1, 7)"),
+            ] {
+                let (app, marks) = lake_app().await;
+                let node = crate::auth::Principal::node();
+                for sql in ["CREATE TABLE t (g BIGINT, v BIGINT)", "CREATE TABLE j (g BIGINT, w BIGINT)", "INSERT INTO t VALUES (1, 1), (2, 5)", "INSERT INTO j VALUES (1, 1), (2, 5)"].iter().chain(&sets) {
+                    run_sql(&app, &node, sql).await.unwrap();
+                }
+                let of = |v: &'static str| {
+                    let app = app.clone();
+                    async move { app.lake.cat.get::<crate::views::View>(&crate::views::view_key(v)).await.unwrap().unwrap() }
+                };
+                assert!(of("a").await.inline() && of("b").await.inline() && of("a2").await.inline() && of("b2").await.rerun.is_some(), "{write}");
+                assert_eq!(of("b").await.looks_up.is_empty(), write.contains("INTO t"));
+                let guard = app.lock.lock().await;
+                let held = crate::ddl::read_as_far(&app.lake, &[("a", "a2"), ("b", "b2")], app.lake.visible()).await.unwrap().expect("all are current");
+                assert!(held.is_some(), "the writes wait");
+                let writer = tokio::spawn({
+                    let (app, node) = (app.clone(), node.clone());
+                    async move { run_sql(&app, &node, write).await.unwrap() }
+                });
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                assert!(!writer.is_finished(), "{write} waits for the swap");
+                assert_eq!(run_sql(&app, &node, "SELECT sum(n) FROM b").await.unwrap(), "2", "{write}: b shows what b2 has read, no more");
+                drop((held, guard));
+                writer.await.unwrap();
+                assert_eq!(run_sql(&app, &node, "SELECT sum(n) FROM b").await.unwrap(), "3", "{write} went in after");
+                marks.abort();
+            }
+        }
+        .await
+    }
+
+    /// Views over a table that is written without a stop are swapped in all the same: the last try has the writes wait, for a few
+    /// seconds at most (`ddl::swapped_together`), and the new views' runs need no write that waits. The old one is kept in each write's
+    /// commit and the new ones run after it, so they are behind at every other try; a reader never sees a count fall.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_view_set_over_a_table_always_written_is_swapped_in() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE t (g BIGINT, v BIGINT)", "INSERT INTO t VALUES (1, 1), (2, 5)", "CREATE MATERIALIZED VIEW a AS SELECT g, v FROM t WHERE v > 0",
+                "CREATE MATERIALIZED VIEW b AS SELECT g, count(*) AS n FROM a GROUP BY g"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let going = |stop: &std::sync::Arc<std::sync::atomic::AtomicBool>| !stop.load(std::sync::atomic::Ordering::Relaxed);
+            let writers: Vec<_> = (0..4).map(|_| tokio::spawn({
+                let (app, node, stop) = (app.clone(), node.clone(), stop.clone());
+                async move {
+                    let mut wrote = 0;
+                    while going(&stop) {
+                        run_sql(&app, &node, "INSERT INTO t VALUES (1, 3)").await.unwrap();
+                        wrote += 1;
+                    }
+                    wrote
+                }
+            })).collect();
+            let reader = tokio::spawn({
+                let (app, node, stop) = (app.clone(), node.clone(), stop.clone());
+                async move {
+                    let mut most = 0i64;
+                    while going(&stop) {
+                        let n: i64 = run_sql(&app, &node, "SELECT max(n) FROM b WHERE g = 1").await.unwrap().parse().unwrap();
+                        assert!(n >= most, "b's count went from {most} to {n}");
+                        most = n;
+                    }
+                }
+            });
+            let set = ["CREATE OR REPLACE MATERIALIZED VIEW a AS SELECT g, v, 2 AS two FROM t WHERE v > 0", "CREATE OR REPLACE MATERIALIZED VIEW b AS SELECT g, count(*) AS n, median(v) AS m FROM a GROUP BY g"];
+            let done = remade(&app, &set).await;
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let mut wrote = 0;
+            for w in writers {
+                wrote += w.await.unwrap();
+            }
+            reader.await.unwrap();
+            assert!(done.unwrap()["dropped_first"].is_null(), "swapped in");
+            run_sql(&app, &node, "REFRESH MATERIALIZED VIEW b").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT sum(n) FROM b").await.unwrap(), (2 + wrote).to_string(), "every row, and once");
+            assert!(staged_keys(&app).await.is_empty(), "no $next- key is left");
+            marks.abort();
+        }
+        .await
+    }
+
     /// EMIT FINAL, one made plain, a query whose alias is a view's name, and a plain view outside the set between two of it. Its
     /// answers are the new ones all the same.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

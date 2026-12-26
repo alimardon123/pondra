@@ -5414,7 +5414,8 @@ async fn plain_beside(lake: &Lake, b: &Beside, by: &crate::auth::Principal) -> R
 /// is let go by `replace::drop_stale_staged`). False: the set doesn't fit (`fits_beside`), and nothing was changed.
 /// 1. Under the lake's lock, the checks and each new view under its staged name (`made_beside`). 2. Without it, their first runs.
 /// 3. Without it, the old ones' runs held, the new ones brought up to date; under it, the swap (`swap_all`), if each new one has read
-///    as far as the old one had (`read_as_far`): what a reader saw is never taken back. Else 3 again, a few times, then refused.
+///    as far as the old one had (`read_as_far`): what a reader saw is never taken back. Else 3 again, a few times, the last with the
+///    writes of what they read held from before the new ones' runs (`HELD_MOST`), then refused.
 async fn swapped_together(lake: &Lake, lock: &crate::lake_lock::LakeLock, views: &[Ddl], names: &[String], by: &crate::auth::Principal) -> Result<bool> {
     let job = crate::log::new_marks();
     let staged: Vec<String> = names.iter().map(|n| crate::sys::next(n, &job)).collect();
@@ -5432,23 +5433,32 @@ async fn swapped_together(lake: &Lake, lock: &crate::lake_lock::LakeLock, views:
         for (here, staged) in &pairs {
             staged_filled(lake, staged).await.with_context(|| here.to_string())?;
         }
-        for _ in 0..5 {
+        for last in [false, false, false, false, true] {
             let mut _runs = vec![];
             for (here, _) in &pairs {
                 if let Some((entry, view)) = materialized_entry(lake, here).await?.filter(|(_, v)| v.rerun.is_some()) {
                     _runs.push(crate::rerun::hold_runs(lake, &entry, crate::views::identity(&view)).await?);
                 }
             }
-            let since = lake.visible();
-            for (here, staged) in &pairs {
-                crate::rerun::refresh_here(lake, staged).await.with_context(|| here.to_string())?;
-            }
-            let guard = lock.lock().await;
+            // (a table written all the time is ahead again by the time the lock is taken, so on the last try its writes wait from here. Never
+            // for long: the new views' runs need the lock, whose holder may be a writer that waits for this. The runs' own commits, made
+            // under the lock, aren't held, and nor is a change of rows made under it: one that comes now refuses the set)
+            let caught_up = async {
+                let waits = if last { sources_held(lake, &pairs).await? } else { None };
+                let since = lake.visible();
+                for (here, staged) in &pairs {
+                    crate::rerun::refresh_here(lake, staged).await.with_context(|| here.to_string())?;
+                }
+                Ok::<_, anyhow::Error>((waits, since, lock.lock().await))
+            };
+            let most = if last { HELD_MOST } else { std::time::Duration::MAX };
+            let Ok(caught_up) = tokio::time::timeout(most, caught_up).await else { break };
+            let (waits, since, guard) = caught_up?;
             remakable(lake, names).await?;
             let same = self::there(lake, names).await? == there && fits_beside(lake, views, names, &by.scope).await?;
             ensure!(same, crate::codes::coded("40001", format!("one of the views {} was changed while they were made again: run it again", names.join(", "))));
             let Some(_sources) = read_as_far(lake, &pairs, since).await? else {
-                drop((guard, _runs));
+                drop((guard, waits, _runs));
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 continue;
             };
@@ -5487,6 +5497,9 @@ async fn there(lake: &Lake, names: &[String]) -> Result<Vec<Option<String>>> {
     for name in names {
         ids.push(match materialized_entry(lake, name).await? {
             Some((_, v)) => Some(crate::views::identity(&v).to_string()),
+/// The longest that writes wait for a set's new views to catch up (`swapped_together`).
+const HELD_MOST: std::time::Duration = std::time::Duration::from_secs(5);
+
             None => lake.cat.get::<StoredView>(&query_key(name)).await?.map(|v| v.sql),
         });
     }
@@ -5498,18 +5511,7 @@ async fn there(lake: &Lake, names: &[String]) -> Result<Vec<Option<String>>> {
 /// commit and now runs after it is behind at the next write, so the writes of the tables it reads wait.
 pub(crate) async fn read_as_far(lake: &Lake, pairs: &[(&str, &str)], since: u64) -> Result<Option<Option<crate::log::Hold>>> {
     let (olds, news): (Vec<&str>, Vec<&str>) = pairs.iter().copied().unzip();
-    let mut sources = vec![];
-    for (here, staged) in pairs {
-        if let (Some((_, old)), Some((_, new))) = (materialized_entry(lake, here).await?, materialized_entry(lake, staged).await?) {
-            if old.rerun.is_none() && new.rerun.is_some() {
-                sources.extend(crate::rerun::follows(&old).into_iter().filter(|t| !olds.contains(&t.as_str())));
-            }
-        }
-    }
-    let held = match (sources.is_empty(), lake.to.get()) {
-        (false, Some(crate::log::To::Local(seq))) => Some(seq.hold(&sources).await?),
-        _ => None,
-    };
+    let held = sources_held(lake, pairs).await?;
     let now = lake.visible();
     for (here, staged) in pairs {
         if materialized_entry(lake, here).await?.is_some() && read_to(lake, staged, &news, Some(since), now).await? < read_to(lake, here, &olds, None, now).await? {
@@ -5525,9 +5527,44 @@ pub(crate) async fn read_as_far(lake: &Lake, pairs: &[(&str, &str)], since: u64)
 /// reads) the least it has surely read; for the old ones (None) the most it can have.
 fn read_to<'a>(lake: &'a Lake, name: &'a str, among: &'a [&'a str], since: Option<u64>, now: u64) -> futures::future::BoxFuture<'a, Result<u64>> {
     Box::pin(async move {
+/// The writes held (`Sequencer::hold`) of the tables that the old views of `pairs` (`here`, `staged`) kept in each write's commit read,
+/// if a new one runs after it: a write now would show in the old one alone. None: nothing to hold.
+async fn sources_held(lake: &Lake, pairs: &[(&str, &str)]) -> Result<Option<crate::log::Hold>> {
+    let olds: Vec<&str> = pairs.iter().map(|(here, _)| *here).collect();
+    let (mut sources, mut later) = (std::collections::BTreeSet::new(), false);
+    for (here, staged) in pairs {
+        later |= materialized_entry(lake, staged).await?.is_some_and(|(_, v)| v.rerun.is_some());
+        if materialized_entry(lake, here).await?.is_some_and(|(_, v)| v.rerun.is_none()) {
+            sources.extend(read_outside(lake, here, &olds).await?);
+        }
+    }
+    match (later && !sources.is_empty(), lake.to.get()) {
+        (true, Some(crate::log::To::Local(seq))) => Ok(Some(seq.hold(&sources.into_iter().collect::<Vec<_>>()).await?)),
+        _ => Ok(None),
+    }
+}
+
+/// The tables a materialized view reads: those it follows, and those it looks up as each write arrives.
+fn tables_read(v: &crate::views::View) -> Vec<String> { crate::rerun::follows(v).into_iter().chain(v.looks_up.iter().cloned()).collect() }
+
+/// The tables outside the set `among` that view `name` of it reads, itself or through others of the set.
+async fn read_outside(lake: &Lake, name: &str, among: &[&str]) -> Result<Vec<String>> {
+    let (mut outside, mut walked, mut stack) = (vec![], std::collections::BTreeSet::new(), vec![name.to_string()]);
+    while let Some(n) = stack.pop() {
+        let Some((_, v)) = materialized_entry(lake, &n).await? else { continue };
+        for t in tables_read(&v) {
+            match among.contains(&t.as_str()) {
+                true if walked.insert(t.clone()) => stack.push(t),
+                true => {}
+                false => outside.push(t),
+            }
+        }
+    }
+    Ok(outside)
+}
+
         let Some((entry, v)) = materialized_entry(lake, name).await? else { return Ok(now) };
-        let mut tables = crate::rerun::follows(&v);
-        tables.extend(v.looks_up.iter().cloned());
+        let tables = tables_read(&v);
         let mut reach = vec![];
         for t in &tables {
             reach.push(match among.contains(&t.as_str()) {
