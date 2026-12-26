@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-179.
 
 //! String predicate kernels for Arrow arrays.
 //!
@@ -354,7 +355,7 @@ fn op_scalar<'a, T: StringArrayType<'a>>(
 ) -> Result<BooleanArray, ArrowError> {
     let r = match op {
         Op::Like(neg) => Predicate::like(r)?.evaluate_array(l, neg),
-        Op::ILike(neg) => Predicate::ilike(r, l.is_ascii())?.evaluate_array(l, neg),
+        Op::ILike(neg) => Predicate::ilike(r, || l.is_ascii())?.evaluate_array(l, neg),
         Op::Contains => Predicate::contains(r).evaluate_array(l, false),
         Op::EqIgnoreAsciiCase => Predicate::IEqAscii(r).evaluate_array(l, false),
         Op::StartsWith => Predicate::StartsWith(r).evaluate_array(l, false),
@@ -389,7 +390,7 @@ fn op_binary<'a>(
 ) -> Result<BooleanArray, ArrowError> {
     match op {
         Op::Like(neg) => binary_predicate(l, r, neg, Predicate::like),
-        Op::ILike(neg) => binary_predicate(l, r, neg, |s| Predicate::ilike(s, false)),
+        Op::ILike(neg) => binary_predicate(l, r, neg, |s| Predicate::ilike(s, || false)),
         Op::Contains => Ok(l.zip(r).map(|(l, r)| Some(str_contains(l?, r?))).collect()),
         Op::EqIgnoreAsciiCase => Ok(l
             .zip(r)
