@@ -781,6 +781,8 @@ fn noted(df: datafusion::dataframe::DataFrame) -> datafusion::dataframe::DataFra
 async fn planned_sql(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>, params: &Params, again: bool) -> anyhow::Result<datafusion::dataframe::DataFrame> {
     let (plan, state) = planned_with(ctx, sql, tree, again).await?;
     let plan = crate::bound::bound(plan, params)?;
+    #[cfg(feature = "lake")]
+    let plan = crate::linked::paged(ctx, plan)?;
     read_only().verify_plan(&plan)?;
     run_planned(ctx, plan, state).await
 }

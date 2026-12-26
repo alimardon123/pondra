@@ -4,14 +4,15 @@
 //!
 //! A LEFT JOIN hands up each row of its kept side, once or more. So where a sort that keeps its first `n` rows goes by the
 //! kept side's columns alone, those `n` are made of that side's first `n`: the same sort is put under the join too, down a
-//! chain of such joins. The one above stays, as a row may have met several. A RIGHT JOIN is one from its other side.
+//! chain of such joins. The one above stays, as a row may have met several. A RIGHT JOIN is one from its other side, and a
+//! JOIN by a FOREIGN KEY that Pondra enforces is one too (`linked.rs`).
 //!
 //! Only for a page (`MOST`), and not where the kept side is known to be hardly longer: every row would be sorted twice.
 
 use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::{Column, JoinType, Result};
 use datafusion::logical_expr::expr::Sort as SortExpr;
-use datafusion::logical_expr::{Expr, Join, LogicalPlan, Projection, Sort, SubqueryAlias};
+use datafusion::logical_expr::{Expr, Join, Limit, LogicalPlan, Projection, Sort, SubqueryAlias};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use std::sync::Arc;
 
@@ -45,11 +46,11 @@ impl OptimizerRule for PageFirst {
 fn cut(plan: &LogicalPlan, by: Vec<SortExpr>, n: usize) -> Result<Option<LogicalPlan>> {
     Ok(match plan {
         LogicalPlan::Projection(p) => {
-            let Some(by) = below(by, plan, |i| p.expr[i].clone().unalias().try_as_col().cloned()) else { return Ok(None) };
+            let Some(by) = below(by, plan) else { return Ok(None) };
             cut(&p.input, by, n)?.map(|input| Projection::try_new_with_schema(p.expr.clone(), Arc::new(input), Arc::clone(&p.schema))).transpose()?.map(LogicalPlan::Projection)
         }
         LogicalPlan::SubqueryAlias(a) => {
-            let Some(by) = below(by, plan, |i| Some(Column::from(a.input.schema().qualified_field(i)))) else { return Ok(None) };
+            let Some(by) = below(by, plan) else { return Ok(None) };
             cut(&a.input, by, n)?.map(|input| SubqueryAlias::try_new(Arc::new(input), a.alias.clone())).transpose()?.map(LogicalPlan::SubqueryAlias)
         }
         LogicalPlan::Join(j) if !crate::asof::marked(j) => {
@@ -70,15 +71,27 @@ fn cut(plan: &LogicalPlan, by: Vec<SortExpr>, n: usize) -> Result<Option<Logical
     })
 }
 
-/// `by`, keys that are columns of `plan`'s, as what `of` says each is under it, by its place; None where one isn't a column
-/// there, or is none here.
-fn below(by: Vec<SortExpr>, plan: &LogicalPlan, of: impl Fn(usize) -> Option<Column>) -> Option<Vec<SortExpr>> {
-    by.into_iter()
-        .map(|k| match &k.expr {
-            Expr::Column(c) => Some(SortExpr { expr: Expr::Column(of(plan.schema().maybe_index_of_column(c)?)?), ..k }),
-            _ => None,
-        })
-        .collect()
+/// `by`, keys that are columns of `plan`'s, as what each is under it (`under`); None where one is none.
+fn below(by: Vec<SortExpr>, plan: &LogicalPlan) -> Option<Vec<SortExpr>> {
+    by.into_iter().map(|k| Some(SortExpr { expr: Expr::Column(under(plan, k.expr.try_as_col()?)?), ..k })).collect()
+}
+
+/// What `c`, a column of `plan`'s, is under it, where `plan` gives columns their names; None where it isn't a column there, or is
+/// none here.
+pub(crate) fn under(plan: &LogicalPlan, c: &Column) -> Option<Column> {
+    let i = plan.schema().maybe_index_of_column(c)?;
+    match plan {
+        LogicalPlan::Projection(p) => p.expr[i].clone().unalias().try_as_col().cloned(),
+        LogicalPlan::SubqueryAlias(a) => Some(Column::from(a.input.schema().qualified_field(i))),
+        _ => None,
+    }
+}
+
+/// Whether a LIMIT keeps a page's rows, as far as it says how many.
+#[cfg(feature = "lake")]
+pub(crate) fn few(l: &Limit) -> bool {
+    use datafusion::logical_expr::{FetchType, SkipType};
+    matches!((l.get_skip_type(), l.get_fetch_type()), (Ok(SkipType::Literal(skip)), Ok(FetchType::Literal(Some(n)))) if skip.saturating_add(n) <= MOST)
 }
 
 #[cfg(test)]
