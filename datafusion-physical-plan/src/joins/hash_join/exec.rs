@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -39,7 +40,7 @@ use crate::joins::hash_join::shared_bounds::{
 use crate::joins::hash_join::stream::{
     BuildSide, BuildSideInitialState, HashJoinStream, HashJoinStreamState,
 };
-use crate::joins::join_hash_map::{JoinHashMapU32, JoinHashMapU64};
+use crate::joins::join_hash_map::{JoinHashMapU32, JoinHashMapU64, PackedRows};
 use crate::joins::utils::{
     OnceAsync, OnceFut, asymmetric_join_output_partitioning, reorder_output_after_swap,
     swap_join_projection, update_hash,
@@ -2321,10 +2322,10 @@ async fn collect_left_input(
             let fixed_size_u32 = size_of::<JoinHashMapU32>();
             let fixed_size_u64 = size_of::<JoinHashMapU64>();
 
-            // Use `u32` indices for the JoinHashMap when num_rows ≤ u32::MAX, otherwise use the
+            // Use `u32` indices for the JoinHashMap when num_rows ≤ PackedRows::MOST, otherwise use the
             // `u64` indice variant
             // Arc is used instead of Box to allow sharing with SharedBuildAccumulator for hash map pushdown
-            let mut hashmap: Box<dyn JoinHashMapType> = if num_rows > u32::MAX as usize {
+            let mut hashmap: Box<dyn JoinHashMapType> = if num_rows > PackedRows::MOST {
                 let estimated_hashtable_size =
                     estimate_memory_size::<(u64, u64)>(num_rows, fixed_size_u64)?;
                 reservation.try_grow(estimated_hashtable_size)?;
@@ -2332,7 +2333,7 @@ async fn collect_left_input(
                 Box::new(JoinHashMapU64::with_capacity(num_rows))
             } else {
                 let estimated_hashtable_size =
-                    estimate_memory_size::<(u32, u64)>(num_rows, fixed_size_u32)?;
+                    estimate_memory_size::<u64>(num_rows, fixed_size_u32)?;
                 reservation.try_grow(estimated_hashtable_size)?;
                 metrics.build_mem_used.add(estimated_hashtable_size);
                 Box::new(JoinHashMapU32::with_capacity(num_rows))
@@ -5070,7 +5071,6 @@ mod tests {
 
     #[test]
     fn join_with_hash_collisions_u32() -> Result<()> {
-        let mut hashmap_left = HashTable::with_capacity(4);
         let left = build_table_i32(
             ("a", &vec![10, 20]),
             ("x", &vec![100, 200]),
@@ -5081,12 +5081,11 @@ mod tests {
         let hashes_buff = &mut vec![0; left.num_rows()];
         let hashes = create_hashes([&left.columns()[0]], &random_state, hashes_buff)?;
 
-        hashmap_left.insert_unique(hashes[0], (hashes[0], 1u32), |(h, _)| *h);
-        hashmap_left.insert_unique(hashes[0], (hashes[0], 2u32), |(h, _)| *h);
-        hashmap_left.insert_unique(hashes[1], (hashes[1], 1u32), |(h, _)| *h);
-        hashmap_left.insert_unique(hashes[1], (hashes[1], 2u32), |(h, _)| *h);
-
-        let next: Vec<u32> = vec![2, 0];
+        // Both rows under either hash: the equality check will make sure only hashes[0] maps to 0 and hashes[1] maps to 1
+        let mut join_hash_map = JoinHashMapU32::with_capacity(4);
+        for hash in [hashes[0], hashes[1]] {
+            join_hash_map.update_from_last(&[hash, hash], None, 0);
+        }
 
         let right = build_table_i32(
             ("a", &vec![10, 20]),
@@ -5095,8 +5094,6 @@ mod tests {
         );
 
         let key_column: PhysicalExprRef = Arc::new(Column::new("a", 0)) as _;
-
-        let join_hash_map = JoinHashMapU32::new(hashmap_left, next);
 
         let left_keys_values = key_column.evaluate(&left)?.into_array(left.num_rows())?;
         let right_keys_values =
