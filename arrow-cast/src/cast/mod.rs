@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-176.
+
 //! Cast kernels to convert [`ArrayRef`]  between supported datatypes.
 //!
 //! See [`cast_with_options`] for more information on specific conversions.
@@ -55,7 +57,8 @@ pub use crate::cast::union::*;
 
 use arrow_buffer::IntervalMonthDayNano;
 use arrow_data::ByteView;
-use chrono::{NaiveTime, Offset, TimeZone, Utc};
+use chrono::{DateTime, NaiveDate, NaiveTime, Offset, TimeZone, Utc};
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -610,19 +613,45 @@ fn timestamp_to_date32<T: ArrowTimestampType>(
         ))
     };
 
+    // Whole numbers: the calendar isn't asked for a year, a month and a day that are counted as days again
+    let second: i64 = const {
+        match T::UNIT {
+            TimeUnit::Second => 1,
+            TimeUnit::Millisecond => MILLISECONDS,
+            TimeUnit::Microsecond => MICROSECONDS,
+            TimeUnit::Nanosecond => NANOSECONDS,
+        }
+    };
+    let (first, last) = [NaiveDate::MIN, NaiveDate::MAX]
+        .map(|d| Date32Type::from_naive_date(d) as i64)
+        .into();
+    let day = |day: i64| (first <= day && day <= last).then_some(day as i32);
     let array: Date32Array = match array.timezone() {
         Some(tz) => {
             let tz: Tz = tz.parse()?;
+            let offset = |second: i64| {
+                let at = DateTime::from_timestamp(second, 0)?;
+                let offset = tz.offset_from_utc_datetime(&at.naive_utc());
+                Some(offset.fix().local_minus_utc() as i64)
+            };
+            // The rows of one stretch of 2^16 seconds share its offset, where both its ends have the same one: no
+            // zone leaves an offset and comes back to it within a stretch
+            let last = Cell::new((i64::MIN, None));
             array.try_unary(|x| {
-                as_datetime_with_timezone::<T>(x, tz)
+                let at = x.div_euclid(second);
+                if at >> 16 != last.get().0 {
+                    let stretch = at >> 16;
+                    let ends = [stretch << 16, (stretch << 16) + 0xffff].map(offset);
+                    last.set((stretch, ends[0].filter(|_| ends[0] == ends[1])));
+                }
+                (last.get().1)
+                    .or_else(|| offset(at))
+                    .and_then(|east| day((at + east).div_euclid(SECONDS_IN_DAY)))
                     .ok_or_else(|| err(x))
-                    .map(|d| Date32Type::from_naive_date(d.date_naive()))
             })?
         }
         None => array.try_unary(|x| {
-            as_datetime::<T>(x)
-                .ok_or_else(|| err(x))
-                .map(|d| Date32Type::from_naive_date(d.date()))
+            day(x.div_euclid(second * SECONDS_IN_DAY)).ok_or_else(|| err(x))
         })?,
     };
     Ok(Arc::new(array))
@@ -6574,6 +6603,41 @@ mod tests {
         let c = b.as_primitive::<Date32Type>();
         assert_eq!(10000, c.value(0));
         assert_eq!(17890, c.value(1));
+    }
+
+    /// Each moment's day is the one chrono gives it in its zone; a moment past chrono's years is refused.
+    #[test]
+    fn a_moments_day_is_its_zones() {
+        fn asked<T: ArrowTimestampType>(moments: &[i64], zone: Option<&str>) {
+            let array = PrimitiveArray::<T>::from_iter_values(moments.iter().copied());
+            let array = array.with_timezone_opt(zone.map(Arc::<str>::from));
+            let days = cast(&array, &DataType::Date32).unwrap();
+            for (at, day) in moments.iter().zip(days.as_primitive::<Date32Type>().values()) {
+                let date = match zone {
+                    Some(zone) => {
+                        as_datetime_with_timezone::<T>(*at, zone.parse().unwrap()).map(|d| d.date_naive())
+                    }
+                    None => as_datetime::<T>(*at).map(|d| d.date()),
+                };
+                assert_eq!(*day, Date32Type::from_naive_date(date.unwrap()), "{at} in {zone:?}");
+            }
+        }
+        // (one moment in 40 minutes over 300 years, and each minute of the hours by a clock's change past midnight)
+        let far = (-2_900_000..1_000_000i64).step_by(97).map(|i| i * 2_417);
+        let near = (0..4_000).map(|i| 1_162_000_000 + i * 60);
+        let seconds: Vec<i64> = far.chain(near).collect();
+        let by = |each: i64| seconds.iter().map(|s| s * each + s.rem_euclid(each)).collect::<Vec<i64>>();
+        for zone in [None, Some("UTC"), Some("+05:45"), Some("America/St_Johns"), Some("Pacific/Apia")] {
+            asked::<TimestampSecondType>(&seconds, zone);
+            asked::<TimestampMillisecondType>(&by(1_000), zone);
+            asked::<TimestampMicrosecondType>(&by(1_000_000), zone);
+            asked::<TimestampNanosecondType>(&by(1_000_000_000), zone);
+        }
+        for zone in [None, Some("America/St_Johns".into())] {
+            let far = TimestampSecondArray::from(vec![1 << 60]).with_timezone_opt::<Arc<str>>(zone);
+            let refused = cast(&far, &DataType::Date32).unwrap_err().to_string();
+            assert!(refused.contains("to datetime"), "{refused}");
+        }
     }
 
     #[test]
