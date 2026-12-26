@@ -369,6 +369,10 @@ async fn own_body(lake: &Lake, sql: &str, scope: &Scope) -> Result<Own> {
         sql = std::borrow::Cow::Owned(s); // (`view_check('v')`: where a materialized view and its query differ, M3)
     }
     let sql = &*sql;
+    if crate::runs::execute_of(sql).is_some() {
+        // (`EXECUTE TASK s.t (n => 1)`: sqlparser reads a prepared statement `task` given the call `s.t(…)`, a dot call to `friendly`)
+        return Ok(Own::Answer(sql.to_string()));
+    }
     if let Some(q) = crate::routines::show(sql) {
         crate::set::may_show(lake, sql, scope).await?;
         return Ok(Own::Answer(q));

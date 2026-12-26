@@ -263,7 +263,7 @@ fn check(r: &Rest, from: usize, to: usize, view: &str, before: &[Expect]) -> Res
     let (mut k, mut name) = (from, None);
     if r.is(k, Keyword::CONSTRAINT) {
         name = Some(match r.token(k + 1) {
-            Token::Word(w) if w.quote_style.is_none() => w.value.to_lowercase(),
+            Token::Word(w) if w.quote_style.is_none() => w.value.to_ascii_lowercase(),
             Token::Word(w) => w.value.clone(),
             _ => bail!("CONSTRAINT <name> CHECK (…)"),
         });
