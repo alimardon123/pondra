@@ -210,7 +210,8 @@ A database keeps the environment its first apply names (`env`, or `dev` for a br
 - **Anything else that changed is replaced.** A materialized view is made again from the rows already
   there: the old one answers until the new one is filled, then one commit swaps them (one fed by a topic, or
   published for other engines, is dropped first). One that other materialized views follow is made again with
-  them: all of them, or none if one can't be made. If the
+  them: all of them, or none if one can't be made. These are dropped first, so each answers with no rows until it is
+  filled again: about a second for ten million rows. If the
   server stops in the middle, apply again. A view that follows it, a comment or a share made by hand, which
   no file of the project says, has to be made again then.
 - **Drift shows.** An object an apply made and someone changed by hand is listed, and the apply puts it
