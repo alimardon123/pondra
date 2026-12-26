@@ -294,7 +294,7 @@ fn readable(t: &str, meta: &TableMeta) -> Result<()> {
     if !meta.key.is_empty() && !crate::tier::keeps_past(meta) {
         return Err(crate::codes::coded("0A000", format!("{t} AT (…): a keyed table keeps only each key's newest version, so only append tables are read as they were")));
     }
-    ensure!(meta.history.is_none(), "{t} AT (…): a history view keeps every version already (__start_at, __end_at)");
+    ensure!(meta.history.is_none(), crate::codes::coded("42809", format!("{t} AT (…): a history view keeps every version already (__start_at, __end_at)")));
     Ok(())
 }
 
@@ -325,7 +325,7 @@ async fn was(lake: &Lake, t: &str, mut meta: Arc<TableMeta>, mut name: String, a
             if let Some(f) = meta.kept_by() {
                 return Err(crate::codes::coded("22023", format!("{t} AT (…): ALTER TABLE {t} SET USING {f} gave it to {f} at version {v} ({}), and its past before that is no longer kept (its retention passed)", stamp(ms))));
             }
-            bail!("{t} AT (…): CREATE OR REPLACE made {t} anew at version {v} ({}), and the table it replaced is no longer kept (it is kept for its retention, until UNDROP takes it back)", stamp(ms));
+            bail!(crate::codes::coded("22023", format!("{t} AT (…): CREATE OR REPLACE made {t} anew at version {v} ({}), and the table it replaced is no longer kept (it is kept for its retention, until UNDROP takes it back)", stamp(ms))));
         };
         name = crate::ddl::aside_name(&key).unwrap_or(&name).to_string();
         upto = Some(upto.map_or(v, |u| u.min(v)));
@@ -549,7 +549,7 @@ async fn when(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Result<
     });
     let b = planned?.collect().await.with_context(what)?;
     let v = b.first().filter(|b| b.num_rows() == 1).map(|b| datafusion::arrow::compute::cast(b.column(0), &ty)).transpose()?.filter(|c| c.is_valid(0));
-    let v = v.ok_or_else(|| anyhow!("{}: one value, not null", what()))?;
+    let v = v.ok_or_else(|| crate::codes::coded("22023", format!("{}: one value, not null", what())))?;
     Ok(match spec.at.as_str() {
         "version" => At::Version(v.as_primitive::<Int64Type>().value(0)),
         "offset" => At::Time(crate::log::now_ms() as i64 * 1000 + (v.as_primitive::<datafusion::arrow::datatypes::Float64Type>().value(0) * 1e6) as i64),
@@ -579,7 +579,7 @@ pub async fn restore(lake: &Lake, sql: &str) -> Result<Option<String>> {
     }
     let Some(c) = crate::past_names::RESTORE.captures(sql) else { return Ok(None) };
     let name = crate::text::object_of(&c[1]);
-    let t = crate::ddl::local(lake, &name).ok_or_else(|| anyhow!("RESTORE {name}: a table of this lake (run it on a node of {name}'s)"))?;
+    let t = crate::ddl::local(lake, &name).ok_or_else(|| crate::codes::coded("0A000", format!("RESTORE {name}: a table of this lake (run it on a node of {name}'s)")))?;
     let meta: TableMeta = lake.cat.get(&table_key(&t)).await?.ok_or_else(|| anyhow!("no table {name}"))?;
     if let Some(f) = meta.kept_by() {
         crate::table_formats::may(&name, f, crate::table_formats::Ability::Restore)?; // (I9f: a write of its past, which its format's entry doesn't take yet: by name, not as the MERGE below)
