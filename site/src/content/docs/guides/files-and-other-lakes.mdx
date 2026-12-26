@@ -294,7 +294,8 @@ SELECT * FROM secrets();
 catalog), `kafka`, `share` (a Delta Sharing server), `pondra`, `git` or `generic`. An `s3` secret's `KMS_KEY_ID` encrypts what is written to the bucket with that KMS key ([Security](/pondra/guides/security/#tls)). A secret's `SCOPE` is the URL it covers, with what follows it after a `/`, `?` or `#`, and a URL uses the secret
 with the longest matching scope. A URL no secret covers is refused, except to the program that started
 the node (the shell, or a lake's `connect()`), which reads it with the node's own environment (`AWS_*`, Google's and
-Azure's). Secrets are kept in the lake encrypted, with a key only the nodes hold (`PONDRA_SECRET_KEY`, or
+Azure's) or its cloud machine's role. With neither, it is read without keys, so a public bucket needs no setup:
+`SELECT * FROM 's3://a-public-bucket/file.parquet'`. Secrets are kept in the lake encrypted, with a key only the nodes hold (`PONDRA_SECRET_KEY`, or
 a file beside the node). SQL can list a secret's name, type and scope, and never its values.
 
 ```sql
