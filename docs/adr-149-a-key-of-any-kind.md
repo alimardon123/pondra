@@ -33,4 +33,17 @@ such a column in its key is read as before.
 
 ## What it gives
 
-TABLE
+Four cores, tables of 4 million rows held in memory, ms (CPU ms), the median of 40; the views by a text and a number are in ADR-148:
+
+| | key | nothing replaced: before | now | 1,000 rows replaced since: before | now |
+|---|---|---|---|---|---|
+| `sum(x)` | a text of 32 letters | 5.6 (13) | 3.7 (7) | 23.3 (78) | 13.7 (41) |
+| `sum(x) … GROUP BY g` | | 12.2 (33) | 7.6 (23) | 35.8 (101) | 19.0 (55) |
+| `sum(x) WHERE x < 5000` | | 5.4 (12) | 3.5 (7) | 7.4 (16) | 3.9 (8) |
+| one row by its key | | 9.0 (24) | 6.8 (18) | 10.0 (26) | 7.6 (20) |
+| `sum(x)` | a tenant and a number | 5.0 (12) | 3.6 (7) | 18.4 (55) | 11.2 (35) |
+| `sum(x) … GROUP BY g` | | 12.6 (34) | 9.7 (28) | 21.8 (72) | 16.2 (56) |
+| `sum(x) WHERE x < 5000` | | 5.3 (12) | 4.0 (8) | 7.9 (17) | 4.7 (10) |
+| one row by its key | | 0.55 | 0.43 | 0.46 | 0.36 |
+
+With the keys left out before the filter, and each row hashed, the two filters over the text's table took 20 and 21 ms: point 5 is why they don't.

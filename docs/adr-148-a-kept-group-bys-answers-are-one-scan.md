@@ -41,4 +41,13 @@ everything, whatever was asked. Folds and merges make fewer rows of them, but a 
 
 ## What it gives
 
-TABLE
+Four cores, views of 4 million rows by a million groups, held in memory, ms (CPU ms), the median of 40; `v` is grouped by a whole number, `w` by a text and a number (ADR-149):
+
+| | right after a fold: before | now | 1,000 groups changed since: before | now | the same by an UPDATE (markers): before | now |
+|---|---|---|---|---|---|---|
+| `count(*), sum(s)` of `v` | 39.8 (123) | 2.8 (4) | 35.9 (108) | 4.4 (8) | 32.8 (93) | 4.5 (8) |
+| `… ORDER BY s DESC LIMIT 10` of `v` | 40.2 (123) | 2.6 (3) | 33.1 (102) | 3.8 (6) | 32.8 (91) | 4.1 (7) |
+| `* … WHERE s < 5000` of `v` (many rows) | 105 (198) | 56 (54) | 103 (192) | 57 (59) | 91 (158) | 58 (61) |
+| `* … WHERE g = 777` of `v` | 3.3 (4.0) | 2.2 (2.8) | 3.3 (4.5) | 3.0 (3.5) | 6.1 (7.8) | 5.3 (11.8) |
+| `count(*), sum(s)` of `w` | 50.3 (158) | 2.8 (4) | 47.8 (156) | 8.3 (19) | 43.3 (124) | 7.5 (17) |
+| `… ORDER BY s DESC LIMIT 10` of `w` | 45.9 (148) | 2.5 (4) | 45.6 (145) | 6.2 (13) | 45.4 (133) | 6.4 (14) |
