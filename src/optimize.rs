@@ -1734,7 +1734,7 @@ impl OptimizerRule for GroupOnlyJoined {
                 let Some(leaf) = filtered_leaf(other, ok) else { continue };
                 let keys = LogicalPlanBuilder::from(leaf).project([Expr::Column(ok.clone())])?.alias(KEYS)?.build()?;
                 let key = Column::new(Some(KEYS), &ok.name);
-                if let Some(side) = only_keys(grouped, gk, &keys, &key)? {
+                if let Some(side) = only_keys(grouped, gk, &keys, &key, join.null_equality)? {
                     let (left, right) = if Arc::ptr_eq(grouped, &join.right) { (join.left.clone(), side) } else { (side, join.right.clone()) };
                     let j = Join::try_new(left, right, join.on.clone(), join.filter.clone(), join.join_type, join.join_constraint, join.null_equality, join.null_aware)?;
                     return Ok(Transformed::yes(LogicalPlan::Join(j)));
@@ -1760,23 +1760,24 @@ fn recursive(t: &datafusion::logical_expr::TableScan) -> bool {
 }
 
 /// `p` (through aliases, projections and HAVING filters, down to a grouping by `col`) with the
-/// grouping's input cut to the rows whose `col` is in `keys`.
-fn only_keys(p: &Arc<LogicalPlan>, col: &Column, keys: &LogicalPlan, key: &Column) -> Result<Option<Arc<LogicalPlan>>> {
+/// grouping's input cut to the rows whose `col` is in `keys`: a NULL too, where the join above matches one with another (`nulls`:
+/// `g.k IS NOT DISTINCT FROM t.k`), whose group is as wanted as the others.
+fn only_keys(p: &Arc<LogicalPlan>, col: &Column, keys: &LogicalPlan, key: &Column, nulls: NullEquality) -> Result<Option<Arc<LogicalPlan>>> {
     let at = |schema: &DFSchema| schema.index_of_column(col).ok();
     let new = match p.as_ref() {
         LogicalPlan::SubqueryAlias(a) => {
             let Some(i) = at(&a.schema) else { return Ok(None) };
             let inner = Column::from(a.input.schema().qualified_field(i));
-            let Some(input) = only_keys(&a.input, &inner, keys, key)? else { return Ok(None) };
+            let Some(input) = only_keys(&a.input, &inner, keys, key, nulls)? else { return Ok(None) };
             LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(input, a.alias.clone())?)
         }
         LogicalPlan::Projection(pr) => {
             let Some(Expr::Column(inner)) = at(&pr.schema).map(|i| pr.expr[i].clone().unalias()) else { return Ok(None) };
-            let Some(input) = only_keys(&pr.input, &inner, keys, key)? else { return Ok(None) };
+            let Some(input) = only_keys(&pr.input, &inner, keys, key, nulls)? else { return Ok(None) };
             LogicalPlan::Projection(Projection::try_new(pr.expr.clone(), input)?)
         }
         LogicalPlan::Filter(f) => {
-            let Some(input) = only_keys(&f.input, col, keys, key)? else { return Ok(None) };
+            let Some(input) = only_keys(&f.input, col, keys, key, nulls)? else { return Ok(None) };
             LogicalPlan::Filter(Filter::try_new(f.predicate.clone(), input)?)
         }
         LogicalPlan::Aggregate(a) => {
@@ -1785,7 +1786,7 @@ fn only_keys(p: &Arc<LogicalPlan>, col: &Column, keys: &LogicalPlan, key: &Colum
                 return Ok(None); // done already
             }
             let on = vec![(Expr::Column(key.clone()), Expr::Column(inner))];
-            let input = Join::try_new(Arc::new(keys.clone()), a.input.clone(), on, None, JoinType::RightSemi, JoinConstraint::On, NullEquality::NullEqualsNothing, false)?;
+            let input = Join::try_new(Arc::new(keys.clone()), a.input.clone(), on, None, JoinType::RightSemi, JoinConstraint::On, nulls, false)?;
             LogicalPlan::Aggregate(Aggregate::try_new(Arc::new(LogicalPlan::Join(input)), a.group_expr.clone(), a.aggr_expr.clone())?)
         }
         _ => return Ok(None),
