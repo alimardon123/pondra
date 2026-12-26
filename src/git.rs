@@ -14,7 +14,7 @@ use crate::answer::Answer;
 use crate::routines::Who;
 use crate::app::App;
 use crate::store::{missing, Changed, Lake};
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
 use datafusion::sql::sqlparser::ast::FunctionArg;
@@ -77,8 +77,8 @@ pub trait Host: Git {
 pub fn host(provider: &str, repository: &str, token: &str, http: reqwest::Client) -> Result<Box<dyn Host>> {
     match provider {
         "github" => Ok(Box::new(GitHub::new(repository, token, http)?)),
-        "gitlab" => bail!("GitLab isn't spoken to yet: PROVIDER 'github'"),
-        other => bail!("{other} isn't spoken to yet: PROVIDER 'github'"),
+        "gitlab" => bail!(crate::codes::coded("0A000", "GitLab isn't spoken to yet: use PROVIDER 'github'")),
+        other => bail!(crate::codes::coded("0A000", format!("{other} isn't spoken to yet: use PROVIDER 'github'"))),
     }
 }
 
@@ -132,7 +132,13 @@ impl GitHub {
 
 /// GitHub's refusal in its own words: `GitHub: 401 Bad credentials (reading main of acme/sales)`.
 fn refused(status: StatusCode, v: &Value, what: &str) -> anyhow::Error {
-    anyhow!("GitHub: {} {} ({what})", status.as_u16(), v["message"].as_str().or(status.canonical_reason()).unwrap_or("no answer"))
+    let code = match status.as_u16() {
+        401 | 403 => "42501", // (insufficient_privilege: the token's)
+        404 => "42704",
+        409 | 422 => "55000", // (a branch that moved, a pull request that is there)
+        _ => "58030",
+    };
+    crate::codes::coded(code, format!("GitHub: {} {} ({what})", status.as_u16(), v["message"].as_str().or(status.canonical_reason()).unwrap_or("no answer")))
 }
 
 impl Host for GitHub {
@@ -179,7 +185,7 @@ impl Git for GitHub {
         let what = format!("reading {commit} of {}", self.repo);
         let tree = self.tree_of(commit, &what).await?;
         let t = self.ok(&what, Method::GET, &format!("/git/trees/{tree}?recursive=1"), None).await?;
-        ensure!(t["truncated"] != true, "GitHub: {} is too big to list in one answer", self.repo);
+        ensure!(t["truncated"] != true, crate::codes::coded("54000", format!("GitHub: {} is too big to list in one answer", self.repo)));
         Ok(t["tree"].as_array().into_iter().flatten().filter(|e| e["type"] == "blob").filter_map(|e| Some((e["path"].as_str()?.to_string(), e["sha"].as_str()?.to_string()))).collect())
     }
 
@@ -244,7 +250,7 @@ fn api_of(url: &str) -> Result<(String, String)> {
     let named = |p: &&str| clean(p) && p.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
     ensure!(parts.len() == 2 && parts.iter().all(named) && site.chars().all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c)), "{url}: {usage}");
     let host = site.rsplit_once(':').filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit())).map_or(site, |(h, _)| h);
-    ensure!(scheme == "https" || (scheme == "http" && matches!(host, "127.0.0.1" | "localhost" | "[::1]")), "a git token goes over https only: {url}");
+    ensure!(scheme == "https" || (scheme == "http" && matches!(host, "127.0.0.1" | "localhost" | "[::1]")), crate::codes::coded("22023", format!("a git token goes over https only: {url}")));
     let api = match site {
         "github.com" => "https://api.github.com".to_string(),
         _ => format!("{scheme}://{site}/api/v3"),
@@ -268,20 +274,20 @@ pub async fn git_token(lake: &Lake, repository: &str, name: Option<&str>, scope:
     covering.order_by_key(|(_, len)| std::cmp::Reverse(*len));
     let name = match name {
         Some(n) => {
-            ensure!(covering.iter().any(|(m, _)| *m == n), "git secret {n} doesn't cover {repository} for you: its SCOPE must, and you need USAGE on it");
+            ensure!(covering.iter().any(|(m, _)| *m == n), crate::codes::coded("42501", format!("git secret {n} doesn't cover {repository} for you: its SCOPE must, and you need USAGE on it")));
             n.to_string()
         }
         None => {
             let Some(&(best, len)) = covering.first() else {
-                bail!("no git secret covers {repository}: an admin makes one (CREATE SECRET name (TYPE git, TOKEN '…', SCOPE '{repository}')) and grants USAGE on it");
+                bail!(crate::codes::coded("42704", format!("no git secret covers {repository}: an admin makes one (CREATE SECRET name (TYPE git, TOKEN '…', SCOPE '{repository}')) and grants USAGE on it")));
             };
             let tied: Vec<&String> = covering.iter().filter(|(_, l)| *l == len).map(|(n, _)| *n).collect();
-            ensure!(tied.len() == 1, "{} and {} cover {repository} alike: say which: secret => '…'", tied[0], tied[1]);
+            ensure!(tied.len() == 1, crate::codes::coded("22023", format!("{} and {} cover {repository} alike: say which: secret => '…'", tied[0], tied[1])));
             best.clone()
         }
     };
     let values = ext::reveal(lake, &name, scope).await?;
-    let token = values.get("token").cloned().with_context(|| format!("git secret {name} has no TOKEN"))?;
+    let token = values.get("token").cloned().ok_or_else(|| crate::codes::coded("42704", format!("git secret {name} has no TOKEN")))?;
     let provider = values.get("provider").cloned().unwrap_or_else(|| "github".into());
     Ok((name, token, provider))
 }
@@ -311,7 +317,7 @@ pub fn folder_of(name: &str) -> Result<String> {
     let raw = name.trim().trim_matches('/');
     ensure!(!raw.is_empty() && raw != "files" && clean(raw), "{name}: a folder of the workspace ('sales'), not the workspace itself");
     let folder = under_files(raw)?;
-    ensure!(![VERSIONS, APPLIES].iter().any(|d| format!("{folder}/").starts_with(d)), "{name}: the workspace keeps its own versions and deploys there");
+    ensure!(![VERSIONS, APPLIES].iter().any(|d| format!("{folder}/").starts_with(d)), crate::codes::coded("55000", format!("{name}: the workspace keeps its own versions and deploys there")));
     Ok(folder)
 }
 
@@ -354,7 +360,7 @@ async fn record_of(lake: &Lake, folder: &str) -> Result<Option<(Record, String)>
 }
 
 async fn need_record(lake: &Lake, folder: &str) -> Result<(Record, String)> {
-    record_of(lake, folder).await?.with_context(|| format!("{folder} is not a Git folder: CALL git_checkout('{}', repository => …, branch => …) first", short(folder)))
+    record_of(lake, folder).await?.ok_or_else(|| crate::codes::coded("55000", format!("{folder} is not a Git folder: CALL git_checkout('{}', repository => …, branch => …) first", short(folder))))
 }
 
 /// Which paths differ from the record (`added`, `modified`, `deleted`), by path.
@@ -455,7 +461,7 @@ async fn save_record(lake: &Lake, folder: &str, record: &Record, read_at: Option
         None => lake.put(&path, bytes.clone()).await,
     };
     if let Err(e) = &written {
-        ensure!(!e.is::<Changed>(), "{folder} changed while it was committed: try again");
+        ensure!(!e.is::<Changed>(), crate::codes::coded("40001", format!("{folder} changed while it was committed: try again")));
     }
     written?;
     kept(lake, &path, &bytes, by).await;
@@ -539,9 +545,9 @@ pub async fn call(app: &App, name: &str, args: &[FunctionArg], who: Who) -> Resu
     let a = crate::text::args(name, args)?;
     let given = &a.given;
     let message_second = verb == "git_commit";
-    ensure!(given.len() == 1 || (message_second && given.len() == 2), "{name}('sales'{}): the folder by position, the rest by name", if message_second { ", 'message'" } else { "" });
+    ensure!(given.len() == 1 || (message_second && given.len() == 2), crate::codes::coded("42601", format!("{name}('sales'{}): the folder by position, the rest by name", if message_second { ", 'message'" } else { "" })));
     if let Some((n, _)) = a.named.iter().find(|(n, _)| !named_by(verb).contains(&n.as_str())) {
-        bail!("{name} has no {n}: by name it takes {}", named_by(verb).join(", "));
+        bail!(crate::codes::coded("42601", format!("{name} has no {n}: by name it takes {}", named_by(verb).join(", "))));
     }
     let mut select = vec![format!("CAST(({}) AS VARCHAR) AS folder", crate::text::print(given[0]))];
     if given.len() == 2 {
@@ -601,10 +607,10 @@ async fn checkout(maker: &Maker<'_>, folder: &str, v: &Value, secret: Option<Str
     let (lake, by, scope) = (&maker.app.lake, maker.who.name(), &maker.who.scope);
     let repository = text(v, "repository").map(|r| normal(&r));
     let (branch, tag) = (text(v, "branch"), text(v, "tag"));
-    ensure!(branch.is_none() || tag.is_none(), "git_checkout('{}', …) takes a branch or a tag, not both", short(folder));
+    ensure!(branch.is_none() || tag.is_none(), crate::codes::coded("22023", format!("git_checkout('{}', …) takes a branch or a tag, not both", short(folder))));
     for (name, what) in [(&branch, "branch"), (&tag, "tag")] {
         if let Some(n) = name {
-            ensure!(branch_ok(n), "{n}: a {what}'s name is letters, digits and - _ . /");
+            ensure!(branch_ok(n), crate::codes::coded("22023", format!("{n}: a {what}'s name is letters, digits and - _ . /")));
         }
     }
     match record_of(lake, folder).await? {
@@ -618,15 +624,15 @@ async fn checkout(maker: &Maker<'_>, folder: &str, v: &Value, secret: Option<Str
 
 /// A tag's commit, or refused by its name.
 async fn tagged(host: &dyn Host, repository: &str, tag: &str) -> Result<String> {
-    host.tag(tag).await?.with_context(|| format!("{repository} has no tag {tag}"))
+    host.tag(tag).await?.ok_or_else(|| crate::codes::coded("42704", format!("{repository} has no tag {tag}")))
 }
 
 /// The first checkout: a branch's database (`branch_database`), the branch's files (or the tag's, the branch then the
 /// repository's default), then the record (written last).
 async fn first(maker: &Maker<'_>, folder: &str, repository: Option<String>, branch: Option<String>, tag: Option<String>, secret: Option<String>) -> Result<Value> {
     let (lake, by, scope) = (&maker.app.lake, maker.who.name(), &maker.who.scope);
-    let repository = repository.context("the first checkout names its repository: git_checkout('sales', repository => 'https://github.com/acme/sales')")?;
-    ensure!(listed(lake, folder).await?.is_empty(), "{folder} holds files already: check a repository out into an empty folder");
+    let repository = repository.ok_or_else(|| crate::codes::coded("22023", "the first checkout names its repository: git_checkout('sales', repository => 'https://github.com/acme/sales')"))?;
+    ensure!(listed(lake, folder).await?.is_empty(), crate::codes::coded("55000", format!("{folder} holds files already: check a repository out into an empty folder")));
     let host = host_for(lake, &repository, secret.as_deref(), scope).await?;
     let branch = match branch {
         Some(b) => b,
@@ -634,7 +640,7 @@ async fn first(maker: &Maker<'_>, folder: &str, repository: Option<String>, bran
     };
     let commit = match &tag {
         Some(t) => tagged(host.as_ref(), &repository, t).await?,
-        None => host.head(&branch).await?.with_context(|| format!("{repository} has no branch {branch}"))?,
+        None => host.head(&branch).await?.ok_or_else(|| crate::codes::coded("42704", format!("{repository} has no branch {branch}")))?,
     };
     let files = host.files(&commit).await?;
     let database = match tag {
@@ -656,7 +662,7 @@ async fn first(maker: &Maker<'_>, folder: &str, repository: Option<String>, bran
 #[allow(clippy::too_many_arguments)]
 async fn to_tag(lake: &Lake, folder: &str, mut record: Record, read_at: &str, repository: Option<String>, tag: String, secret: Option<String>, by: &str, scope: &crate::rights::Scope) -> Result<Value> {
     if let Some(r) = &repository {
-        ensure!(*r == record.repository, "{folder} is a Git folder of {}: check {r} out into another folder", record.repository);
+        ensure!(*r == record.repository, crate::codes::coded("55000", format!("{folder} is a Git folder of {}: check {r} out into another folder", record.repository)));
     }
     if record.tag.as_deref() == Some(tag.as_str()) {
         return Ok(json!({"folder": folder, "tag": tag, "unchanged": true}));
@@ -664,7 +670,7 @@ async fn to_tag(lake: &Lake, folder: &str, mut record: Record, read_at: &str, re
     let host = host_for(lake, &record.repository, secret.as_deref(), scope).await?;
     let commit = tagged(host.as_ref(), &record.repository, &tag).await?;
     let local = changes(&record.files, &ids_of(lake, folder).await?);
-    ensure!(local.is_empty(), "{folder} has changes not committed: {}: git_commit them or put them back first", names(&local));
+    ensure!(local.is_empty(), crate::codes::coded("55000", format!("{folder} has changes not committed: {}: git_commit them or put them back first", names(&local))));
     let files = host.files(&commit).await?;
     move_files(lake, host.as_ref(), folder, &record.files, &files, by, scope).await?;
     (record.files, record.commit, record.tag) = (files, commit, Some(tag));
@@ -675,7 +681,7 @@ async fn to_tag(lake: &Lake, folder: &str, mut record: Record, read_at: &str, re
 /// Refused on a folder checked out at a tag: to `what` (commit, pull) needs a branch, and a tag's commit never moves.
 fn on_branch(record: &Record, folder: &str, what: &str) -> Result<()> {
     match &record.tag {
-        Some(t) => bail!("{folder} is checked out at the tag {t}, not a branch: git_checkout('{}', branch => '…') to {what}", short(folder)),
+        Some(t) => bail!(crate::codes::coded("55000", format!("{folder} is checked out at the tag {t}, not a branch: git_checkout('{}', branch => '…') to {what}", short(folder)))),
         None => Ok(()),
     }
 }
@@ -687,7 +693,7 @@ fn on_branch(record: &Record, folder: &str, what: &str) -> Result<()> {
 async fn switch(maker: &Maker<'_>, folder: &str, mut record: Record, read_at: &str, repository: Option<String>, branch: Option<String>, secret: Option<String>) -> Result<Value> {
     let (lake, by, scope) = (&maker.app.lake, maker.who.name(), &maker.who.scope);
     if let Some(r) = &repository {
-        ensure!(*r == record.repository, "{folder} is a Git folder of {}: check {r} out into another folder", record.repository);
+        ensure!(*r == record.repository, crate::codes::coded("55000", format!("{folder} is a Git folder of {}: check {r} out into another folder", record.repository)));
     }
     let branch = branch.unwrap_or_else(|| record.branch.clone());
     if branch == record.branch && record.tag.is_none() {
@@ -697,7 +703,7 @@ async fn switch(maker: &Maker<'_>, folder: &str, mut record: Record, read_at: &s
     let (made, database) = match host.head(&branch).await? {
         Some(commit) => {
             let local = changes(&record.files, &ids_of(lake, folder).await?);
-            ensure!(local.is_empty(), "{folder} has changes not committed: {}: git_commit them or put them back first", names(&local));
+            ensure!(local.is_empty(), crate::codes::coded("55000", format!("{folder} has changes not committed: {}: git_commit them or put them back first", names(&local))));
             let files = host.files(&commit).await?;
             let database = maker.branch_database(folder, toml_of(host.as_ref(), &files).await?, &branch).await?;
             move_files(lake, host.as_ref(), folder, &record.files, &files, by, scope).await?;
@@ -733,14 +739,14 @@ async fn commit(lake: &Lake, folder: &str, v: &Value, secret: Option<String>, by
         None => local,
         Some(paths) => {
             if let Some(p) = paths.iter().find(|p| !local.iter().any(|(q, _)| q == *p)) {
-                bail!("{p} isn't changed in {folder}");
+                bail!(crate::codes::coded("22023", format!("{p} isn't changed in {folder}")));
             }
             local.into_iter().filter(|(q, _)| paths.contains(q)).collect()
         }
     };
-    ensure!(!picked.is_empty(), "nothing to commit in {folder}");
+    ensure!(!picked.is_empty(), crate::codes::coded("55000", format!("nothing to commit in {folder}")));
     let host = host_for(lake, &record.repository, secret.as_deref(), scope).await?;
-    let head = host.head(&record.branch).await?.with_context(|| format!("{} has no branch {}", record.repository, record.branch))?;
+    let head = host.head(&record.branch).await?.ok_or_else(|| crate::codes::coded("42704", format!("{} has no branch {}", record.repository, record.branch)))?;
     ensure!(head == record.commit, "{}", moved_on(&record, folder));
     let mut blobs = vec![];
     for (path, change) in picked {
@@ -770,7 +776,7 @@ async fn pull(lake: &Lake, folder: &str, secret: Option<String>, by: &str, scope
     let (mut record, read_at) = need_record(lake, folder).await?;
     on_branch(&record, folder, "pull")?;
     let host = host_for(lake, &record.repository, secret.as_deref(), scope).await?;
-    let head = host.head(&record.branch).await?.with_context(|| format!("{} has no branch {}", record.repository, record.branch))?;
+    let head = host.head(&record.branch).await?.ok_or_else(|| crate::codes::coded("42704", format!("{} has no branch {}", record.repository, record.branch)))?;
     if head == record.commit {
         return Ok(json!({"pulled": 0}));
     }
@@ -787,7 +793,7 @@ async fn pull(lake: &Lake, folder: &str, secret: Option<String>, by: &str, scope
             }
         }
     }
-    ensure!(clash.is_empty(), "changed here and on {}: {}: commit or undo one side, then pull", record.branch, clash.join(", "));
+    ensure!(clash.is_empty(), crate::codes::coded("55000", format!("changed here and on {}: {}: commit or undo one side, then pull", record.branch, clash.join(", "))));
     move_files(lake, host.as_ref(), folder, &record.files, &theirs, by, scope).await?;
     record.files = theirs;
     record.commit = head.clone();
@@ -798,11 +804,11 @@ async fn pull(lake: &Lake, folder: &str, secret: Option<String>, by: &str, scope
 /// `git_pull_request`: a pull request from the record's branch into `base` (the repository's default
 /// branch by default).
 async fn pull_request(lake: &Lake, folder: &str, v: &Value, secret: Option<String>, scope: &crate::rights::Scope) -> Result<Value> {
-    let title = text(v, "title").context("git_pull_request('sales', title => '…')")?;
+    let title = text(v, "title").ok_or_else(|| crate::codes::coded("42601", "git_pull_request('sales', title => '…')"))?;
     let (record, _) = need_record(lake, folder).await?;
     on_branch(&record, folder, "open a pull request")?;
     let host = host_for(lake, &record.repository, secret.as_deref(), scope).await?;
-    let extras = host.extras().with_context(|| format!("{}'s host opens no pull requests from here: open it on the host", record.repository))?;
+    let extras = host.extras().ok_or_else(|| crate::codes::coded("0A000", format!("{}'s host opens no pull requests from here: open it on the host", record.repository)))?;
     let base = match text(v, "base") {
         Some(b) => b,
         None => host.default_branch().await?,

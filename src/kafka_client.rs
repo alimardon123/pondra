@@ -103,7 +103,7 @@ impl Conn {
 
     #[cfg(not(target_arch = "wasm32"))]
     async fn stream(addr: &str, s: &Settings) -> Result<Box<dyn Stream>> {
-        let tcp = tokio::time::timeout(std::time::Duration::from_secs(10), tokio::net::TcpStream::connect(addr)).await.with_context(|| format!("reaching {addr}"))??;
+        let tcp = tokio::time::timeout(std::time::Duration::from_secs(10), tokio::net::TcpStream::connect(addr)).await.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())).with_context(|| format!("reaching {addr}"))?;
         tcp.set_nodelay(true)?;
         let io: Box<dyn Stream> = match s.tls {
             true => {
@@ -264,7 +264,7 @@ impl Client {
             }
             tokio::time::sleep(std::time::Duration::from_millis(300)).await; // (a topic just made: its leaders come a moment later)
         }
-        Err(last.context("no brokers")?)
+        Err(crate::codes::or("58030", last.context("no brokers")?)) // (none answered)
     }
 
     async fn metadata(&self, broker: &str, topic: &str, create: bool) -> Result<Vec<(i32, String)>> {
@@ -291,7 +291,7 @@ impl Client {
             if err == 3 && cluster.as_deref() == Some("pondra") {
                 return Err(NoTopic(name).into());
             }
-            ensure!(err != 3, "no topic {name} in the cluster");
+            ensure!(err != 3, crate::codes::coded("42704", format!("no topic {name} in the cluster")));
             ensure!(err == 0, "the cluster's metadata for {name}: error {err}");
             for _ in 0..r.len()? {
                 let (_, index, leader) = (r.i16()?, r.i32()?, r.i32()?);
@@ -305,7 +305,7 @@ impl Client {
             }
             r.i32()?; // authorized operations
         }
-        ensure!(!out.is_empty(), "no topic {topic} in the cluster");
+        ensure!(!out.is_empty(), crate::codes::coded("42704", format!("no topic {topic} in the cluster")));
         self.brokers.lock().await.extend(brokers);
         out.sort();
         Ok(out)

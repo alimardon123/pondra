@@ -163,7 +163,7 @@ impl Listed {
         crate::friendly::made_twice(rows)?; // (a name given twice goes to no one column)
         let probe = self.asks.over(format!("SELECT * FROM ({}) AS __by_name LIMIT 0", crate::text::print(&**rows)));
         if let Some(cols) = self.asks.ask(|| Ask::Columns(probe)) {
-            ensure!(!cols.is_empty(), "INSERT … BY NAME: the query has no columns to match by name");
+            ensure!(!cols.is_empty(), crate::codes::coded("42703", "INSERT … BY NAME: the query has no columns to match by name"));
             i.columns = cols.iter().map(|c| ObjectName::from(exact(&c.name))).collect();
             self.any = true;
         }

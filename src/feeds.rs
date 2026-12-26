@@ -34,14 +34,14 @@ pub const KEPT: crate::objects::KeptView = crate::objects::KeptView {
 
 /// Leader: make the view's table and its feed (`CREATE MATERIALIZED VIEW` over a topic).
 pub async fn create(lake: &Lake, name: &str, sql: &str, topic: &str, options: &std::collections::BTreeMap<String, String>) -> Result<()> {
-    ensure!(lake.cat.get::<TableMeta>(&table_key(name)).await?.is_none(), "table {name} already exists");
+    ensure!(lake.cat.get::<TableMeta>(&table_key(name)).await?.is_none(), crate::codes::coded("42P07", format!("table {name} already exists")));
     let start = options.get("start").map(|s| s.to_lowercase()).unwrap_or_else(|| "earliest".into());
-    ensure!(["earliest", "latest"].contains(&start.as_str()), "start = '{start}': earliest or latest");
-    ensure!(options.keys().all(|k| k == "start"), "a view over a topic takes one option: start = 'earliest' | 'latest'");
+    ensure!(["earliest", "latest"].contains(&start.as_str()), crate::codes::coded("22023", format!("start = '{start}': earliest or latest")));
+    ensure!(options.keys().all(|k| k == "start"), crate::codes::coded("22023", "a view over a topic takes one option: start = 'earliest' | 'latest'"));
     let feed = Feed { topic: topic.into(), sql: sql.into(), latest: start == "latest" };
     if let Some(had) = lake.cat.get::<Feed>(&feed_key(name)).await? {
         let same = crate::headings::same(&had.sql, &feed.sql) && (&had.topic, had.latest) == (&feed.topic, feed.latest);
-        ensure!(same, "view {name} already exists, with other SQL or options");
+        ensure!(same, crate::codes::coded("42P07", format!("view {name} already exists, with other SQL or options")));
         return Ok(());
     }
     let offsets = crate::ddl::feed_offsets(lake, name).await?; // (left by another feed of this name: the new one starts over)

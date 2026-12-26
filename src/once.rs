@@ -171,9 +171,9 @@ fn hop(s: &ast::Select, stmts: &[ast::Statement], written: &str) -> Result<Optio
 fn select(sql: &str) -> Result<(ast::Select, Vec<ast::Statement>)> {
     let stmts = crate::parsed::once(sql)?;
     let plain = "EMIT FINAL ends one SELECT … GROUP BY …";
-    let [ast::Statement::Query(q)] = &stmts[..] else { bail!(plain) };
-    let ast::SetExpr::Select(s) = q.body.as_ref() else { bail!(plain) };
-    ensure!(matches!(&s.group_by, ast::GroupByExpr::Expressions(by, _) if !by.is_empty()), "EMIT FINAL keeps each group once it's over: GROUP BY a time bucket, such as date_trunc('minute', ts) AS minute");
+    let [ast::Statement::Query(q)] = &stmts[..] else { bail!(crate::codes::coded("42P17", plain)) };
+    let ast::SetExpr::Select(s) = q.body.as_ref() else { bail!(crate::codes::coded("42P17", plain)) };
+    ensure!(matches!(&s.group_by, ast::GroupByExpr::Expressions(by, _) if !by.is_empty()), coded("42P17", "EMIT FINAL keeps each group once it's over: GROUP BY a time bucket, such as date_trunc('minute', ts) AS minute"));
     Ok((s.as_ref().clone(), stmts))
 }
 
@@ -312,7 +312,7 @@ fn grows(e: &ast::Expr) -> Grows {
 /// The GROUP BY's time bucket: the view's column it is, the source's timestamp column it grows
 /// with, and the expression over that column alone (written `"ts"`).
 fn window(s: &ast::Select, src: &TableMeta) -> Result<(String, String, String)> {
-    let ast::GroupByExpr::Expressions(by, _) = &s.group_by else { bail!("EMIT FINAL: GROUP BY a time bucket") };
+    let ast::GroupByExpr::Expressions(by, _) = &s.group_by else { bail!(coded("42P17", "EMIT FINAL: GROUP BY a time bucket")) };
     let timestamp = |c: &str| src.columns().any(|(n, t)| n == c && (t.starts_with("Timestamp") || t.starts_with("Date")));
     // (each GROUP BY item as the SELECT names it: an alias, a position, or the same expression)
     let projected: Vec<(Option<String>, ast::Expr)> = s.projection.iter().filter_map(|p| match p {
@@ -340,11 +340,11 @@ fn window(s: &ast::Select, src: &TableMeta) -> Result<(String, String, String)> 
     }
     let (column, time, mut e) = match found.len() {
         1 => found.remove(0),
-        0 if !repeats.is_empty() => bail!("EMIT FINAL: {} comes back round, so its groups are never over. Group by a time that only grows: date_trunc('hour', ts), date_bin(INTERVAL '5 minutes', ts), CAST(ts AS DATE)", repeats[0]),
-        0 => bail!("EMIT FINAL keeps each group once it's over: GROUP BY a time bucket of a timestamp column, such as date_trunc('minute', ts) AS minute"),
-        _ => bail!("EMIT FINAL: one time bucket in the GROUP BY, not {} and {}", found[0].2, found[1].2),
+        0 if !repeats.is_empty() => bail!(coded("42P17", format!("EMIT FINAL: {} comes back round, so its groups are never over. Group by a time that only grows: date_trunc('hour', ts), date_bin(INTERVAL '5 minutes', ts), CAST(ts AS DATE)", repeats[0]))),
+        0 => bail!(coded("42P17", "EMIT FINAL keeps each group once it's over: GROUP BY a time bucket of a timestamp column, such as date_trunc('minute', ts) AS minute")),
+        _ => bail!(coded("42P17", format!("EMIT FINAL: one time bucket in the GROUP BY, not {} and {}", found[0].2, found[1].2))),
     };
-    let column = column.with_context(|| format!("EMIT FINAL: name the window in the SELECT, as {e} AS window_start"))?;
+    let column = column.ok_or_else(|| coded("42P17", format!("EMIT FINAL: name the window in the SELECT, as {e} AS window_start")))?;
     // (over the time column alone, as `"ts"`: worked out for the watermark and each new row)
     let _ = crate::walk::visit_expressions_mut(&mut e, |x| {
         if matches!(x, ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_)) {

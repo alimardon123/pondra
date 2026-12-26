@@ -615,7 +615,7 @@ impl Upsert {
         if on.is_empty() && self.update.is_none() {
             sets.extend(meta.constraints.iter().filter(|c| c.is_checked_unique()).map(|c| c.columns.clone()));
         }
-        ensure!(!sets.is_empty() || self.update.is_none(), "INSERT … ON CONFLICT: name the columns a conflict is on (ON CONFLICT (id) …), or give {target} a PRIMARY KEY");
+        ensure!(!sets.is_empty() || self.update.is_none(), crate::codes::coded("42601", format!("INSERT … ON CONFLICT: name the columns a conflict is on (ON CONFLICT (id) …), or give {target} a PRIMARY KEY")));
         Ok(sets)
     }
 
@@ -857,8 +857,8 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
     let (other, table) = crate::ddl::resolve(lake, &stmt.table()).await?;
     if let Some(other) = other {
         let name = lake.attached.read().unwrap().iter().find(|(_, o)| std::sync::Arc::ptr_eq(o, &other)).map(|(n, _)| n.clone());
-        bail!("{} is in attached lake {}: UPDATE, DELETE and MERGE run on that lake's own node for now (pondra {}); INSERT works from here",
-              stmt.table(), name.unwrap_or_else(|| crate::ddl::lake_name(&other)), other.url);
+        bail!(crate::codes::coded("0A000", format!("{} is in attached lake {}: UPDATE, DELETE and MERGE run on that lake's own node for now (pondra {}); INSERT works from here",
+              stmt.table(), name.unwrap_or_else(|| crate::ddl::lake_name(&other)), other.url)));
     }
     // (the leader's own path, for an UPDATE, DELETE or MERGE sent straight here: a node checked it as it got it. An INSERT is
     // not checked again: a node rewrites an `INSERT INTO t (names)` to name every column (`whole_rows`), id among them, and
@@ -869,10 +869,10 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
     let stored = lake.cat.meta(&table_key(&table)).await?.with_context(|| format!("no table {table}"))?; // (as parsed once a version: `rules` is the memo)
     let meta = stored.logical_ref(); // (the change's SQL names columns as SQL knows them: ADR-022)
     let view = lake.cat.get::<crate::views::View>(&crate::views::view_key(&table)).await?;
-    ensure!(view.is_none(), "{table} is a view's: change the table it follows");
+    ensure!(view.is_none(), crate::codes::coded("42809", format!("{table} is a view's: change the table it follows")));
     if !meta.merge.is_empty() { return Err(crate::codes::coded("0A000", format!("{table} is a merge table: its rows add up as they're read, so UPDATE and DELETE aren't taken; insert rows that add up to the change"))); }
     let append = meta.key.is_empty();
-    ensure!(meta.ids || !append, "{table} was made before Pondra 0.19, and its rows have no row ids, which UPDATE, DELETE and MERGE need: copy it once (CREATE TABLE t2 AS SELECT * FROM {table}) and change the copy");
+    ensure!(meta.ids || !append, crate::codes::coded("0A000", format!("{table} was made before Pondra 0.19, and its rows have no row ids, which UPDATE, DELETE and MERGE need: copy it once (CREATE TABLE t2 AS SELECT * FROM {table}) and change the copy")));
     // (ADR-067 §7: autocommitted appends to this table land before this change reads it, or after it: never between)
     let _gate = crate::locks::close(lake, std::slice::from_ref(&table)).await?;
     let upto = lake.visible(); // (one snapshot for every query below: the lock keeps its files)
@@ -1088,8 +1088,8 @@ fn filter(cond: &Option<String>) -> String { cond.as_ref().map(|w| format!("WHER
 
 /// Refuses a SET of a column that `columns`, `table`'s, haven't (42703), and one of its delete marker or a system column.
 pub(crate) fn set_there(table: &str, columns: &[String], set: &[(String, String)], scope: &crate::rights::Scope) -> Result<()> {
-    ensure!(set.iter().all(|(c, _)| !crate::text::NAMES.contains(&c.as_str())), "system columns can't be set");
-    ensure!(set.iter().all(|(c, _)| c != "_deleted"), "UPDATE sets the table's own columns");
+    ensure!(set.iter().all(|(c, _)| !crate::text::NAMES.contains(&c.as_str())), crate::codes::coded("0A000", "system columns can't be set"));
+    ensure!(set.iter().all(|(c, _)| c != "_deleted"), crate::codes::coded("42703", "UPDATE sets the table's own columns"));
     set.iter().try_for_each(|(c, _)| crate::rules::rows::named(table, columns, std::slice::from_ref(c), scope))
 }
 
@@ -1282,7 +1282,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
     let twice = !m.semi && !upsert;
     let matched_twice = || match merge_stmt {
         true => crate::codes::coded("21000", "MERGE command cannot affect row a second time: ensure that not more than one source row matches any one target row"),
-        false => anyhow::anyhow!("{what}: a row of {table} matches more than one source row"),
+        false => crate::codes::coded("21000", format!("{what}: a row of {table} matches more than one source row")),
     };
     // An upsert whose writer a filter on the table's rows holds matched only the rows it reads. A key a row it doesn't read holds
     // conflicts all the same, as Postgres's does (its unique index sees every row): DO NOTHING skips that row, and DO UPDATE is
@@ -1459,13 +1459,13 @@ enum Writes<'c> {
 
 fn writes<'c>(meta: &TableMeta, what: &str, c: &'c Clause) -> Result<Writes<'c>> {
     match (&c.action, c.kind) {
-        (Action::Insert(..), Kind::Matched | Kind::NotMatchedBySource) => bail!("MERGE: INSERT goes with WHEN NOT MATCHED"),
-        (Action::Update(_) | Action::Delete, Kind::NotMatched) => bail!("MERGE: WHEN NOT MATCHED takes an INSERT"),
+        (Action::Insert(..), Kind::Matched | Kind::NotMatchedBySource) => bail!(crate::codes::coded("42601", "MERGE: INSERT goes with WHEN NOT MATCHED")),
+        (Action::Update(_) | Action::Delete, Kind::NotMatched) => bail!(crate::codes::coded("42601", "MERGE: WHEN NOT MATCHED takes an INSERT")),
         (Action::Update(set), _) => {
             if let Some((c, _)) = set.iter().find(|(c, _)| !meta.columns().any(|(n, _)| n == c)) {
                 return Err(crate::codes::coded("42703", format!("{what}: column \"{c}\" of its table does not exist")));
             }
-            ensure!(set.iter().all(|(c, _)| !crate::text::NAMES.contains(&c.as_str())), "{}: UPDATE sets the table's own columns", what);
+            ensure!(set.iter().all(|(c, _)| !crate::text::NAMES.contains(&c.as_str())), crate::codes::coded("42703", format!("{}: UPDATE sets the table's own columns", what)));
             Ok(Writes::Set(set))
         }
         (Action::Delete, _) => Ok(Writes::Delete),
@@ -1476,7 +1476,7 @@ fn writes<'c>(meta: &TableMeta, what: &str, c: &'c Clause) -> Result<Writes<'c>>
                 let what = if values.len() > given.len() { "INSERT has more expressions than target columns" } else { "INSERT has more target columns than expressions" };
                 return Err(crate::codes::coded("42601", format!("{what} (MERGE: INSERT gives {} values for {} columns)", values.len(), given.len())));
             }
-            ensure!(given.iter().all(|c| meta.columns().any(|(n, _)| n == c)), "MERGE: INSERT names the table's own columns");
+            ensure!(given.iter().all(|c| meta.columns().any(|(n, _)| n == c)), crate::codes::coded("42703", "MERGE: INSERT names the table's own columns"));
             // (a column the clause leaves out takes its default, as `select_as` gives it: NULL with none)
             Ok(Writes::Row(meta.columns().map(|(c, _)| given.iter().position(|g| g == c).map_or("DEFAULT".into(), |i| values[i].clone())).collect()))
         }

@@ -72,7 +72,9 @@ HTTP on 8080, Postgres on 5432, Kafka on 9092, Flight on 8815, and Python functi
   ```
   ````
   Use `norun` as little as you can. A reader trusts examples that run.
-- Output shown to readers goes in a `text` block after the example (never run).
+- Each block says its kind to the reader (`SQL`, `Python`, `PySpark`, `HTTP`, `CLI`…): `ec.config.mjs` reads it from
+  the block's language and its code, so there is nothing to write.
+- Output shown to readers goes in a `text` block after the example (never run). It is drawn as an answer.
 - Every page's examples start from an empty lake. Make what they need, or use `setup:`.
 
 ## The same thing in every language
@@ -99,11 +101,11 @@ Where a feature exists in SQL and in the clients, show it with synced tabs:
 
 A statement that runs the same on every door is written once, as `<Ways sql={`…`} />` (import it with
 `import Ways from '../../../components/Ways.astro';`, the path relative to the page). It shows the SQL,
-Python, JavaScript, Shell and HTTP tabs from `site/src/ways.json`, and `docs_check.py` runs all five.
+Python, JavaScript, CLI and HTTP tabs from `site/src/ways.json`, and `docs_check.py` runs all five.
 Write tabs by hand only where a door has its own call (frames, `append`, `write_table`, PySpark). Output
 still goes in a `text` block after it.
 
-Labels are always exactly `SQL`, `Python`, `Frames`, `PySpark`, `JavaScript`, `Shell`, `HTTP`, `psql`, in
+Labels are always exactly `SQL`, `Python`, `Frames`, `PySpark`, `JavaScript`, `CLI`, `HTTP`, `psql`, in
 that order, and only the ones that apply. The reader's choice is remembered across the site.
 
 ## Facts
