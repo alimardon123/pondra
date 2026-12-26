@@ -301,7 +301,8 @@ mod tests {
         let ctx = SessionContext::new_with_state(SessionStateBuilder::new_from_existing(ctx.state()).with_optimizer_rules(rules).build());
         for sql in [
             "CREATE TABLE sales AS SELECT v % 1000 AS item, v % 7 AS day, CAST(v % 13 AS INT) AS qty, CAST(v AS DECIMAL(12, 2)) / 100 AS price, \
-             CASE WHEN v % 11 = 0 THEN NULL ELSE v % 5 END AS maybe FROM generate_series(1, 50000) AS t(v)",
+             CASE WHEN v % 11 = 0 THEN NULL ELSE v % 5 END AS maybe, CASE WHEN v % 37 = 0 THEN CAST('NaN' AS REAL) ELSE CAST(v % 19 AS REAL) END AS real \
+             FROM generate_series(1, 50000) AS t(v)",
             "CREATE TABLE item AS SELECT v AS id, 'brand ' || (v % 17) AS brand, 'class ' || (v % 5) AS class FROM generate_series(0, 999) AS t(v)",
             "CREATE TABLE day AS SELECT v AS id, 2000 + v % 3 AS year FROM generate_series(0, 6) AS t(v)",
         ] {
@@ -319,14 +320,14 @@ mod tests {
 
     /// Grouped by a dimension's text columns, the sales are grouped by their item and year first, and every aggregate
     /// answers as it did: sums of decimals and integers, counts of rows and of values, least, greatest and averages,
-    /// under a ROLLUP as under a plain GROUP BY.
+    /// under a ROLLUP as under a plain GROUP BY. A NaN is a float's greatest value and never its least, as Postgres has it.
     #[tokio::test]
     async fn sales_are_grouped_by_their_keys_first() -> Result<()> {
         let (with, without) = (session(true).await?, session(false).await?);
         for grouping in ["brand, class, year", "ROLLUP (brand, class, year)"] {
             let sql = format!(
                 "SELECT brand, class, year, sum(price) AS p, sum(qty) AS q, count(*) AS n, count(maybe) AS m, min(price) AS lo, \
-                 max(qty) AS hi, avg(qty) AS a FROM sales, item, day WHERE sales.item = item.id AND sales.day = day.id \
+                 max(qty) AS hi, avg(qty) AS a, min(real) AS least, max(real) AS most FROM sales, item, day WHERE sales.item = item.id AND sales.day = day.id \
                  GROUP BY {grouping} ORDER BY brand, class, year"
             );
             let (got, plan) = answer(&with, &sql).await?;
@@ -334,6 +335,7 @@ mod tests {
             let (want, plan) = answer(&without, &sql).await?;
             assert!(!plan.contains("__eager"), "{plan}");
             assert_eq!(got, want, "{grouping}");
+            assert_eq!((got.matches(" 0.0 ").count(), got.matches(" NaN ").count()), (got.lines().count() - 4, got.lines().count() - 4), "{got}");
         }
         Ok(())
     }
