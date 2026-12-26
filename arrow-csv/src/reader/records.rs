@@ -43,6 +43,9 @@ pub struct RecordDecoder {
     /// Whether the spans are of records given already
     flushed: bool,
 
+    /// Whether `delimiter` read any of the records, whose fields have nothing between them
+    joined: bool,
+
     /// The expected number of fields per row
     num_columns: usize,
 
@@ -91,6 +94,7 @@ impl RecordDecoder {
             plain,
             doubled: vec![],
             flushed: false,
+            joined: false,
             within: true, // The first record goes to `delimiter`, which takes a byte order mark off
             num_columns,
             line_number: 1,
@@ -218,6 +222,7 @@ impl RecordDecoder {
                             &mut self.spans,
                         )?;
                         self.record_start = self.data_len;
+                        self.joined = true;
 
                         read += 1;
                         self.current_field = 0;
@@ -273,6 +278,15 @@ impl RecordDecoder {
         }
 
         // Need to truncate data t1o the actual amount of data read
+        let invalid = |idx: usize| {
+            let field = idx % self.num_columns + 1;
+            let line_offset = self.line_number - self.num_rows;
+            let line = line_offset + idx / self.num_columns;
+
+            ArrowError::CsvError(format!(
+                "Encountered invalid UTF-8 data for line {line} and field {field}"
+            ))
+        };
         let data = std::str::from_utf8(&self.data[..self.data_len]).map_err(|e| {
             let valid_up_to = e.valid_up_to();
 
@@ -282,15 +296,16 @@ impl RecordDecoder {
                 .iter()
                 .rposition(|x| x.start as usize <= valid_up_to)
                 .unwrap_or(0);
-
-            let field = idx % self.num_columns + 1;
-            let line_offset = self.line_number - self.num_rows;
-            let line = line_offset + idx / self.num_columns;
-
-            ArrowError::CsvError(format!(
-                "Encountered invalid UTF-8 data for line {line} and field {field}"
-            ))
+            invalid(idx)
         })?;
+        // `delimiter` writes fields with nothing between them, so half a character at the end of one and half at the
+        // start of the next are text together, though neither is
+        if std::mem::take(&mut self.joined) {
+            let cut = |x: &Span| !data.is_char_boundary(x.start as usize);
+            if let Some(idx) = self.spans.iter().position(cut) {
+                return Err(invalid(idx - 1));
+            }
+        }
 
         let num_rows = self.num_rows;
 
@@ -480,6 +495,24 @@ mod tests {
             );
         }
         plain::keep(&[1, 1], u32::MAX as usize - 1, &mut vec![]).unwrap();
+    }
+
+    /// Half a character at the end of a field and half at the start of the next are refused, whoever split them
+    #[test]
+    fn test_a_character_cut_by_a_delimiter_is_refused() {
+        for (data, plain) in [
+            (&b"a,b\n\"x\"\"\xc3\",\xa9y\n"[..], None),
+            (b"a,b\nx\xc3,\xa9y\n", None),
+            (b"a,b\nx\xc3,\xa9y\n", Some(Plain::new(b',', b'"'))),
+        ] {
+            let mut decoder = RecordDecoder::new(Reader::new(), plain, 2, false);
+            assert_eq!(decoder.decode(data, 2).unwrap(), (2, data.len()));
+            let err = decoder.flush().unwrap_err().to_string();
+            assert_eq!(
+                err,
+                "Csv error: Encountered invalid UTF-8 data for line 2 and field 1"
+            );
+        }
     }
 
     /// Made-up files, whole and cut in pieces: the same fields, or the same refusal, as `csv_core` alone reads
