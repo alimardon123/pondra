@@ -212,7 +212,7 @@ fn routine(p: &mut Parser, sql: &str, procedure: bool) -> Result<(String, Routin
             r.with.strict = false;
         } else if p.parse_keyword(Keyword::LEAKPROOF) || p.parse_keywords(&[Keyword::NOT, Keyword::LEAKPROOF]) {
         } else if p.parse_keyword(Keyword::SECURITY) {
-            ensure!(p.parse_keyword(Keyword::INVOKER), "SECURITY DEFINER: a routine runs with its caller's rights (SECURITY INVOKER)");
+            ensure!(p.parse_keyword(Keyword::INVOKER), crate::codes::coded("0A000", "SECURITY DEFINER: a routine runs with its caller's rights: write SECURITY INVOKER, or leave it out"));
         } else if p.parse_keyword(Keyword::PARALLEL) {
             p.parse_one_of_keywords(&[Keyword::SAFE, Keyword::RESTRICTED, Keyword::UNSAFE]).context("PARALLEL SAFE, RESTRICTED or UNSAFE")?;
         } else if p.parse_one_of_keywords(&[Keyword::COST, Keyword::ROWS]).is_some() {
@@ -298,7 +298,7 @@ pub async fn create(lake: &Lake, name: &str, r: Routine, replace: bool, scope: &
     clash(lake, &name, &r).await?;
     if let Some(old) = lake.cat.get::<Routine>(&key(&name)).await? {
         ensure!(replace, "{} {name} already exists (CREATE OR REPLACE {})", old.what(), r.what().to_uppercase());
-        ensure!((old.kind == Kind::Procedure) == (r.kind == Kind::Procedure), "{name} is a {}", old.what());
+        ensure!((old.kind == Kind::Procedure) == (r.kind == Kind::Procedure), crate::codes::coded("42809", format!("{name} is a {}", old.what())));
     }
     check(lake, &name, &r, scope).await?;
     lake.cat.commit(vec![(key(&name), json(&r))], &[]).await?;
@@ -375,7 +375,7 @@ fn plain(t: &DataType) -> DataType {
 /// A body that reads, parameters named once, and a function that hides none of SQL's own.
 async fn check(lake: &Lake, name: &str, r: &Routine, scope: &Scope) -> Result<()> {
     for (i, p) in r.params.iter().enumerate() {
-        ensure!(!r.params[..i].iter().any(|q| q.name == p.name), "{name}: two parameters called {}", p.name);
+        ensure!(!r.params[..i].iter().any(|q| q.name == p.name), crate::codes::coded("42P13", format!("{name}: two parameters called {}", p.name)));
     }
     let short = crate::text::split(name).1;
     let state = lake.session().state();
@@ -390,13 +390,13 @@ async fn check(lake: &Lake, name: &str, r: &Routine, scope: &Scope) -> Result<()
     }
     match r.kind {
         Kind::Macro => {
-            ensure!(!state.scalar_functions().contains_key(short) && !state.aggregate_functions().contains_key(short) && !state.window_functions().contains_key(short), "{short} is one of SQL's own functions: call yours something else");
+            ensure!(!state.scalar_functions().contains_key(short) && !state.aggregate_functions().contains_key(short) && !state.window_functions().contains_key(short), crate::codes::coded("42723", format!("{short} is one of SQL's own functions: call yours something else")));
             if !r.python() {
                 places(r, &mut scalar_body(&r.body)?)?;
             }
         }
         Kind::Table => {
-            ensure!(!state.table_functions().contains_key(short), "{short} is one of SQL's own table functions: call yours something else");
+            ensure!(!state.table_functions().contains_key(short), crate::codes::coded("42723", format!("{short} is one of SQL's own table functions: call yours something else")));
             if !r.python() {
                 places(r, &mut parse_query(query_text(&r.body))?)?;
             }
@@ -409,7 +409,7 @@ async fn check(lake: &Lake, name: &str, r: &Routine, scope: &Scope) -> Result<()
                     // (a block, a branch, a loop: what it uses is known, or set inside it)
                     let bound = crate::script::binds(&s);
                     if let Some(n) = crate::vars::names(&s).into_iter().find(|n| !known.contains_key(n) && !bound.contains(n)) {
-                        bail!("{name}: no value for ${n} (give it one, or declare it: DECLARE ${n} = …)");
+                        bail!(crate::codes::coded("42P02", format!("{name}: no value for ${n} (give it one, or declare it: DECLARE ${n} = …)")));
                     }
                     known.extend(bound.into_iter().map(|n| (n, Value::Null)));
                     continue;
@@ -457,13 +457,13 @@ fn places<T: ast::VisitMut>(r: &Routine, body: &mut T) -> Result<()> {
         }
         ControlFlow::<()>::Continue(())
     });
-    wrong.map_or(Ok(()), |p| bail!("there is no parameter {p} (a function sees only its own parameters: {})", if r.params.is_empty() { "it has none".into() } else { r.params.iter().map(|q| format!("${}", q.name)).collect::<Vec<_>>().join(", ") }))
+    wrong.map_or(Ok(()), |p| bail!(crate::codes::coded("42P02", format!("there is no parameter {p} (a function sees only its own parameters: {})", if r.params.is_empty() { "it has none".into() } else { r.params.iter().map(|q| format!("${}", q.name)).collect::<Vec<_>>().join(", ") }))))
 }
 
 /// Leader: `DROP MACRO`, `DROP FUNCTION`, `DROP PROCEDURE`. A user's drop refuses while a view, materialized view or streaming
 /// task calls it (`ddl::callers`).
 pub async fn drop(lake: &Lake, name: &str, if_exists: bool, removal: Removal<'_>) -> Result<Value> {
-    let name = crate::ddl::local(lake, name).with_context(|| format!("{name}: not this lake's"))?;
+    let name = crate::ddl::local(lake, name).ok_or_else(|| crate::codes::coded("0A000", format!("{name}: not this lake's")))?;
     let Some(r) = lake.cat.get::<Routine>(&key(&name)).await? else {
         ensure!(if_exists, "no function or procedure {name}");
         return Ok(j!({"dropped": false}));
@@ -848,7 +848,7 @@ fn named_as_written(stmts: &mut [Statement], uses: impl Fn(&Expr) -> bool) {
 pub fn data_type(t: &str) -> Result<ast::DataType> {
     let mut p = Parser::new(&GenericDialect {}).try_with_sql(t)?;
     let ty = p.parse_data_type()?;
-    ensure!(p.peek_token().token == Token::EOF, "{t}: not a type");
+    ensure!(p.peek_token().token == Token::EOF, crate::codes::coded("42704", format!("{t}: not a type")));
     Ok(ty)
 }
 
@@ -1348,7 +1348,7 @@ pub fn split(text: &str) -> Vec<String> {
 /// (`ext_host::answered`, step 15-5).
 #[cfg(feature = "wasm-host")]
 pub(crate) async fn deeper(app: &App, sql: &str, who: &Who, job: Option<String>) -> Result<Answer> {
-    ensure!(who.depth < 16, "statements answered with statements, 16 deep (a loop?)");
+    ensure!(who.depth < 16, crate::codes::coded("54001", "statements answered with statements, 16 deep (a loop?)"));
     one(app, sql, Who { depth: who.depth + 1, ..who.clone() }, job).await
 }
 
@@ -1508,7 +1508,7 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
         let r = match language.as_str() {
             "python" => Routine { object_id: Default::default(), kind: Kind::Procedure, params: vec![], language, body, returns: None, with: Options::default() },
             "sql" => Routine { object_id: Default::default(), kind: Kind::Procedure, params: vec![], language, body, returns: None, with: Options::default() },
-            l => bail!("DO LANGUAGE {l}: Pondra's code blocks are LANGUAGE python (a console's Python cell) or LANGUAGE sql"),
+            l => bail!(crate::codes::coded("0A000", format!("DO LANGUAGE {l}: write a code block in LANGUAGE python (a console's Python cell) or LANGUAGE sql"))),
         };
         let none = RecordBatch::try_new_with_options(Arc::new(datafusion::arrow::datatypes::Schema::empty()), vec![], &datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)))?;
         return Ok(Box::pin(run(app, "do".into(), r, none, who, job, None)).await?.kinded(crate::answer::Kind::new("DO"), None));
@@ -1678,7 +1678,7 @@ async fn skipped(app: &App, name: &str, who: &Who) -> Result<bool> {
 pub(crate) async fn defined(lake: &Lake, sql: &str, params: &HashMap<String, Value>, scope: &Scope) -> Result<Ddl> {
     match one_part(&prepare(lake, sql, params, &HashMap::new(), scope).await?)? {
         Stmt::Ddl(mut ds) if ds.len() == 1 => Ok(ds.remove(0)),
-        _ => bail!("{sql}: not one definition"),
+        _ => bail!(crate::codes::coded("42601", format!("{sql}: not one definition"))),
     }
 }
 
@@ -1686,10 +1686,10 @@ pub(crate) async fn defined(lake: &Lake, sql: &str, params: &HashMap<String, Val
 /// the code a refusal or a bad statement carries.
 fn one_part(part: &str) -> Result<Stmt> {
     match crate::write::parse(part) {
-        Some(Stmt::Invalid(why)) => Err(crate::codes::coded("42601", why)),
+        Some(Stmt::Invalid(why)) => Err(crate::write::unread(&why)),
         Some(Stmt::Refused(code, why)) => Err(crate::codes::coded(code, why)),
         Some(stmt) => Ok(stmt),
-        None => bail!("{part}: not taken as one statement: write it alone"),
+        None => bail!(crate::codes::coded("42601", format!("{part}: not taken as one statement: write it alone"))),
     }
 }
 
@@ -1885,7 +1885,7 @@ pub async fn explained_drop(lake: &Lake, sql: &str, scope: &Scope) -> Result<Opt
 /// The views that read or call `name` (`readers`: its labels, as `refusing_readers` or `callers` gives them), deepest first
 /// (each one's readers before it), with the notice a drop of each gives: `drop cascades to view v1`. `how` they use it: reads or calls.
 async fn views_reading(lake: &Lake, name: &str, readers: Vec<String>, how: &str, depth: usize, out: &mut Vec<(String, Option<String>)>) -> Result<()> {
-    ensure!(depth < 16, "{name}: views that read views that read it, 16 deep: drop them by hand");
+    ensure!(depth < 16, crate::codes::coded("54001", format!("{name}: views that read views that read it, 16 deep: drop them by hand")));
     for r in readers {
         if let Some((constraint, child)) = crate::ddl::link_of(&r) {
             // (a link: its child keeps its rows and loses the constraint, once; nothing below it)
@@ -2058,7 +2058,7 @@ pub fn do_of(sql: &str) -> Option<(String, String)> {
 /// A procedure and its arguments, worked out once, as the caller (`CALL p(now())`: one moment for
 /// every statement), cast to their parameters' types.
 async fn prepared(app: &App, name: &str, args: &[FunctionArg], who: Who) -> Result<(String, Routine, RecordBatch)> {
-    ensure!(who.depth < 16, "{name}: procedures calling procedures 16 deep (a loop?)");
+    ensure!(who.depth < 16, crate::codes::coded("54001", format!("{name}: procedures calling procedures 16 deep (a loop?)")));
     let missing = || crate::codes::coded("42883", format!("procedure {name} does not exist"));
     let local = crate::ddl::local(&app.lake, name).ok_or_else(missing)?;
     let r = listed(&app.lake).await?.get(&local).filter(|r| r.kind == Kind::Procedure).cloned().ok_or_else(missing)?;
@@ -2120,7 +2120,7 @@ fn start<'a>(app: &'a App, name: &'a str, args: &'a [FunctionArg], column: &'a s
     Box::pin(async move {
         // (an apply's statement can't start one: it would run after the apply ended, with the apply's
         // admin rights and no record of it: its `who` keeps both. `CALL` waits for it instead)
-        ensure!(!crate::protect::applying(), "an apply's statements don't start a procedure (pondra.start, START CALL): it would run after the apply ends, outside its record. CALL it, which waits for it");
+        ensure!(!crate::protect::applying(), crate::codes::coded("0A000", "an apply's statements don't start a procedure (pondra.start, START CALL): it would run after the apply ends, outside its record. CALL it, which waits for it"));
         let id = crate::runs::new_id();
         let (app2, id2) = (app.clone(), id.clone());
         if let Some((p, check)) = own_procedure(name).and_then(|p| p.start.map(|check| (p, check))) {
@@ -2173,7 +2173,7 @@ pub fn exact(col: &dyn datafusion::arrow::array::Array, i: usize) -> Result<Stri
             let parts = fields.iter().zip(col.as_struct().columns()).map(|(f, c)| Ok(format!("{}, {}", quote(f.name()), exact(c.as_ref(), i)?)));
             format!("named_struct({})", parts.collect::<Result<Vec<_>>>()?.join(", "))
         }
-        T::Map(..) | T::Union(..) | T::ListView(_) | T::LargeListView(_) | T::RunEndEncoded(..) => bail!("a {ty} can't be passed as a value yet"),
+        T::Map(..) | T::Union(..) | T::ListView(_) | T::LargeListView(_) | T::RunEndEncoded(..) => bail!(crate::codes::coded("0A000", format!("a {ty} can't be passed as a value yet: cast it to JSON"))),
         _ => quote(&shown()?),
     };
     Ok(format!("arrow_cast({value}, '{ty}')"))

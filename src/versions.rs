@@ -103,7 +103,7 @@ impl Fold {
     /// From `stored`, the view's open versions (its table's columns, then `_row_id`, `_created_at`, `_version`), for
     /// `answer`, the view's answer's columns, keyed as `n` says and tracking `track` (none: all).
     pub(crate) fn new(v: &Versions, answer: SchemaRef, n: &rerun::Newest, stored: &RecordBatch) -> Result<Fold> {
-        let at = |c: &String| answer.index_of(c).with_context(|| format!("{c}: not a column of the view's answer"));
+        let at = |c: &String| answer.index_of(c).map_err(|_| crate::codes::coded("42703", format!("{c}: not a column of the view's answer")));
         let key: Vec<usize> = n.key.iter().map(at).collect::<Result<_>>()?;
         let all: Vec<usize> = (0..answer.fields().len()).collect();
         let tracked = match (v.scd, v.track.is_empty()) {
