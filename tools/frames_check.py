@@ -735,18 +735,20 @@ def coalesce_(*xs):
 def addresses(con):
     """An address (INET) read into Python is its text, as every other answer gives it, not the 17 bytes Arrow carries it in; a
     table asked for as Arrow keeps the type, so it goes back into the lake as an INET."""
-    from pondra.dbapi import _tidy
+    from pondra import dbapi
     con.sql("CREATE TABLE hosts (id INT, ip INET)")
     con.sql("INSERT INTO hosts VALUES (1, '10.0.0.1'), (2, '::ffff:1.2.3.4'), (3, NULL), (4, '2001:db8::1')")
     want, hosts = ["10.0.0.1", "::ffff:1.2.3.4", None, "2001:db8::1"], con.table("hosts").sort("id")
     sent = hosts.to_arrow()
     con.sql("CREATE TABLE hosts_back AS SELECT * FROM sent")
+    cursor = dbapi.connect(con.url, con.owner).cursor()
+    cursor.execute("SELECT ip FROM hosts ORDER BY id")
     checks = {
         "an address is its text in rows()": [r["ip"] for r in hosts.rows()] == want,
         "an address is its text in item()": con.sql("SELECT ip FROM hosts WHERE id = 1").item() == want[0],
         "an address is its text in to_pandas()": [None if pd.isna(v) else v for v in hosts.to_pandas()["ip"]] == want,
         "an address is its text in to_polars()": hosts.to_polars()["ip"].to_list() == want,
-        "an address is its text in a cursor's rows": _tidy(sent).column("ip").to_pylist() == want,
+        "an address is its text in a cursor's rows": [ip for ip, in cursor.fetchall()] == want,
         "addresses in a list, a struct and a map are their text too": con.sql(
             "SELECT array_agg(ip ORDER BY id) AS all_of, {'a': min(ip), 'n': 1} AS one, MAP {'x': min(ip)} AS named FROM hosts").rows()
             == [{"all_of": want, "one": {"a": want[0], "n": 1}, "named": [("x", want[0])]}],

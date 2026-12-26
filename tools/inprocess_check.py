@@ -492,12 +492,12 @@ def child_rows():
         raise Half
 
     owner, t0 = borrowed(1_000_000)
-    ref, whole, inprocess._Body.table = weakref.ref(owner), inprocess._Body.table, half
+    ref, whole, inprocess._Body.answer = weakref.ref(owner), inprocess._Body.answer, half
     try:
         con.sql("SELECT * FROM t0", t0=t0).to_arrow()
     except Half:
         pass
-    inprocess._Body.table = whole
+    inprocess._Body.answer = whole
     del owner, t0
     cases.append((1_000_000, "SELECT *, let go after a piece", None, gone(ref)))
     changed = []  # (n, [SELECT *, cursor, CTAS, temporary table and append read back after a[:] = -1: their sums])
