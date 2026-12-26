@@ -4330,6 +4330,7 @@ version = "0.90.2"
 dependencies = [
  "aho-corasick",
  "anyhow",
+ "arrow",
  "arrow-flight",
  "arrow-ipc",
  "async-trait",
@@ -4456,6 +4457,7 @@ dependencies = [
  "futures",
  "http",
  "lru",
+ "memchr",
  "moka",
  "object_store 0.13.2",
  "object_store 0.14.2",
@@ -4463,6 +4465,7 @@ dependencies = [
  "pondra-base",
  "pondra-platform",
  "pondra-tokio-web",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
