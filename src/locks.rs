@@ -1912,7 +1912,7 @@ mod tests {
             tokio::task::yield_now().await;
             let refused = take(&node, &lake, "B", &["k".to_string()], Some(Duration::ZERO), None).await.expect_err("B is refused: A's append may still land");
             assert_eq!(crate::codes::of(&refused), "55P03");
-            answer.send(crate::log::Ack::default()).expect("it is waited for");
+            assert!(answer.send(crate::log::Ack::default()).is_ok(), "it is waited for");
             match append {
                 Some(append) => drop(append.await.expect("its answer")),
                 None => tokio::time::sleep(Duration::from_millis(20)).await,
