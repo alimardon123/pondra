@@ -21968,6 +21968,74 @@ mod tests {
         .await
     }
 
+    /// A locking read of a join locks the rows of each table it joins, or of those its `OF` names, as an ORM's
+    /// `select_for_update` sends it; and reads them as they are under the locks. A table with a key, and one without.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_joins_rows_are_locked_table_by_table() {
+        async {
+            let (app, marks) = lake_app_from(1_000_000).await;
+            for key in ["BIGINT PRIMARY KEY", "BIGINT"] {
+                let ask = |session: &'static str, sql: &'static str| {
+                    let app = &app;
+                    async move { in_session_rows(app, session, sql).await.map(|r| r.replace('\n', ", ")).unwrap_or_else(|e| crate::codes::of(&e).to_string()) }
+                };
+                for sql in [
+                    format!("CREATE TABLE c (id {key}, name TEXT)"),
+                    format!("CREATE TABLE o (id {key}, c BIGINT, v INT)"),
+                    "INSERT INTO c VALUES (1, 'a'), (2, 'b'), (3, 'c')".into(),
+                    "INSERT INTO o VALUES (10, 1, 0), (11, 1, 0), (12, 2, 0), (13, NULL, 0)".into(),
+                ] {
+                    in_session_rows(&app, "a", &sql).await.unwrap();
+                }
+                let held = |table: &'static str, id: i64| {
+                    let app = &app;
+                    async move {
+                        let one = format!("SELECT id FROM {table} WHERE id = {id} FOR UPDATE NOWAIT");
+                        in_session_rows(app, "b", &one).await.is_err_and(|e| crate::codes::of(&e) == "55P03")
+                    }
+                };
+                // (each table's rows, and no other's)
+                ask("a", "BEGIN").await;
+                assert_eq!(ask("a", "SELECT o.id, c.name FROM o JOIN c ON o.c = c.id WHERE o.id = 10 FOR UPDATE").await, "10 a", "{key}");
+                assert_eq!([held("o", 10).await, held("c", 1).await, held("o", 11).await, held("c", 2).await], [true, true, false, false], "{key}");
+                assert_eq!(ask("b", "SELECT o.id FROM o JOIN c ON o.c = c.id ORDER BY 1 FOR UPDATE NOWAIT").await, "55P03", "{key}");
+                assert_eq!(ask("b", "SELECT o.id FROM o JOIN c ON o.c = c.id ORDER BY 1 LIMIT 2 FOR UPDATE OF o SKIP LOCKED").await, "11, 12", "{key}");
+                ask("a", "ROLLBACK").await;
+                // (those OF names, on either side of an outer join; what isn't there has no row to lock)
+                ask("a", "BEGIN").await;
+                assert_eq!(ask("a", "SELECT x.id, y.name FROM o AS x LEFT JOIN c AS y ON x.c = y.id WHERE x.id > 11 ORDER BY 1 FOR UPDATE OF x").await, "12 b, 13 ", "{key}");
+                assert_eq!([held("o", 12).await, held("o", 13).await, held("c", 2).await, held("o", 11).await], [true, true, false, false], "{key}");
+                assert_eq!(ask("a", "SELECT c.id, o.id FROM c LEFT JOIN o ON o.c = c.id WHERE c.id > 1 ORDER BY 1 FOR UPDATE").await, "2 12, 3 ", "{key}");
+                assert_eq!([held("c", 2).await, held("c", 3).await, held("c", 1).await], [true, true, false], "{key}");
+                ask("a", "ROLLBACK").await;
+                // (one table under two names)
+                ask("a", "BEGIN").await;
+                assert_eq!(ask("a", "SELECT x.id, y.id FROM o AS x JOIN o AS y ON x.c = y.c AND x.id < y.id FOR UPDATE").await, "10 11", "{key}");
+                assert_eq!([held("o", 10).await, held("o", 11).await, held("o", 12).await], [true, true, false], "{key}");
+                ask("a", "ROLLBACK").await;
+                // (it waits for a row of either, and reads what its holder committed)
+                ask("a", "BEGIN").await;
+                ask("a", "UPDATE c SET name = 'A' WHERE id = 1").await;
+                let waits = ask("b", "SELECT o.id, c.name FROM o JOIN c ON o.c = c.id WHERE o.id = 11 FOR UPDATE");
+                let ends = async {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    ask("a", "COMMIT").await
+                };
+                assert_eq!(tokio::join!(waits, ends).0, "11 A", "{key}");
+                // (and a change a transaction's snapshot doesn't hold is refused)
+                ask("b", "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+                ask("b", "SELECT count(*) FROM o").await;
+                ask("a", "UPDATE c SET name = 'z' WHERE id = 2").await;
+                assert_eq!(ask("b", "SELECT o.id FROM o JOIN c ON o.c = c.id WHERE o.id = 12 FOR UPDATE").await, "40001", "{key}");
+                ask("b", "ROLLBACK").await;
+                ask("a", "DROP TABLE o").await;
+                ask("a", "DROP TABLE c").await;
+            }
+            marks.abort();
+        }
+        .await
+    }
+
     /// A write whose locks waited for longer than the log is kept works its rows out again, at the commit they were granted at
     /// (invariant 554): what the log forgot meanwhile may have changed them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
