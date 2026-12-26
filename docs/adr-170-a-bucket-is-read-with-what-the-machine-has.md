@@ -20,7 +20,9 @@ code of a node's own failing disk (`58030`), which another node may not have. Wh
 2. **Both answers stay true.** The environment is read at each statement, so a notebook that sets its keys after a refusal needs no new connection. The
    machine's service is asked once; where it gave no role, again beside the reads when that is over a minute old, so a role that comes late is used.
 3. **A bucket whose region nobody said is asked for it** (one request, kept): by no secret, no environment and no endpoint.
-4. **The first start of a node that fails is said at once in every form**, with no retry. A node that has served goes on being started again.
+4. **The first start of a node that fails is said at once in every form**, with no retry. A node that has served goes on being started again. What the retries
+   hid is mended where it is made: two programs that made one new lake at the same moment both wrote the catalog's first file, and the slower failed (1 in 30, of
+   six at once); it opens the lake again (`kv::slate::started`).
 5. **A place outside the lake that fails has a code of its own, which no client sends again** (`codes::outside`): `42501` where it refused, `58P01` where the
    bucket isn't there, `HV00N` where it couldn't be reached or answer. The node's own store has asked it again already, up to ten times. A lake's own bucket keeps `58030`.
 6. **What a bucket answered is told in one line** (`store_says.rs`), at every door: `https://b.s3.amazonaws.com/f.csv answered 403 Forbidden (InvalidAccessKeyId): …`.
