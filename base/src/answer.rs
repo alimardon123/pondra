@@ -1413,8 +1413,9 @@ pub fn all_owned(rows: &[RecordBatch]) -> Result<Vec<RecordBatch>> {
     rows.iter().map(|b| of_columns(b, copies.by_ref().take(b.num_columns()).collect())).collect()
 }
 
-/// The least bytes of a table whose copy is shared out over threads (`all_owned`): a thread's start costs what copying some 300 KB does.
-const OWNED_APART: usize = 4 << 20;
+/// The least bytes of a table whose copy is shared out over threads (`all_owned`, a load's `fit::joined`): a thread's start costs what copying
+/// some 300 KB does.
+pub const OWNED_APART: usize = 4 << 20;
 
 /// `b` with these columns, as many rows (also with no column).
 fn of_columns(b: &RecordBatch, columns: Vec<ArrayRef>) -> Result<RecordBatch> {

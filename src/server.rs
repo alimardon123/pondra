@@ -500,11 +500,17 @@ async fn create_table(State(app): State<App>, Path(name): Path<String>, headers:
     Ok(Json(crate::writer::define_table(&app, &name, &body, cluster_call(&app, &headers)).await?))
 }
 
-/// Body: NDJSON rows, or an Arrow IPC stream (content-type application/vnd.apache.arrow.stream).
-async fn append(State(app): State<App>, Path(name): Path<String>, Query(p): Query<AppendParams>, who: Option<axum::Extension<crate::auth::Principal>>, headers: HeaderMap, body: Body) -> Result<Json<Ack>, E> {
-    let arrow = headers.get("content-type").is_some_and(|v| v.as_bytes().starts_with(b"application/vnd.apache.arrow"));
-    let size = http_body::Body::size_hint(&body).lower();
-    let sent = Sent::read(body.into_data_stream(), size, arrow).await?;
+/// Body: NDJSON rows, or an Arrow IPC stream (content-type application/vnd.apache.arrow.stream); or none, with the rows beside it, from
+/// the program this node is in (`answer::Handed`).
+async fn append(State(app): State<App>, Path(name): Path<String>, Query(p): Query<AppendParams>, who: Option<axum::Extension<crate::auth::Principal>>, handed: Option<axum::Extension<std::sync::Arc<crate::answer::Handed>>>, headers: HeaderMap, body: Body) -> Result<Json<Ack>, E> {
+    let sent = match handed.as_ref().and_then(|h| h.tables.first()) {
+        Some(rows) => Sent::handed(rows)?,
+        None => {
+            let arrow = headers.get("content-type").is_some_and(|v| v.as_bytes().starts_with(b"application/vnd.apache.arrow"));
+            let size = http_body::Body::size_hint(&body).lower();
+            Sent::read(body.into_data_stream(), size, arrow).await?
+        }
+    };
     let who = who.map_or_else(|| crate::auth::Principal::of(crate::auth::Role::None), |w| w.0);
     Ok(Json(crate::writer::append(&app, &name, p, sent, &who).await.map_err(E)?)) // (the audit log's line and its words: `writer::append`)
 }

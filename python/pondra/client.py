@@ -867,7 +867,7 @@ class Pondra(Statements):
         """Append rows — a list of dicts, or a pandas / Polars / Arrow table — exactly once: sent
         again after a lost answer, on any node, it is recognised and not applied twice (for up to
         the connection's `retry_secs`)."""
-        body, ctype = _encode(data)
+        body, ctype = _encode(data, self._inproc)
         _, name, made, free = self._mine()
         # (a producer's batch numbered below its last one is taken for one sent again, so appends at once (from several
         # threads), which may reach the lake in any order, each have a producer of their own: its name, and its last number)
@@ -1543,7 +1543,9 @@ def _json_numbers(v):
     return [_json_numbers(x) for x in v] if isinstance(v, (list, tuple)) else v
 
 
-def _encode(data):
+def _encode(data, inproc=False):
+    """Rows as `/append` reads them, with their content type: a list of dicts as JSON, tables as an Arrow stream, or (`inproc`: the
+    node is in this process) as they lie in memory."""
     if isinstance(data, (list, tuple)):
         text = json.JSONEncoder(default=_json_value, allow_nan=False).encode
         try:
@@ -1553,6 +1555,8 @@ def _encode(data):
         return "\n".join(rows).encode(), "application/x-ndjson"
     import pyarrow as pa
     data = _arrow(data)
+    if inproc:
+        return _Rows(b"", [data]), "application/vnd.apache.arrow.stream"
     buf = io.BytesIO()
     with pa.ipc.new_stream(buf, data.schema) as w:
         w.write(data) if isinstance(data, pa.RecordBatch) else w.write_table(data)

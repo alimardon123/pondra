@@ -26,30 +26,36 @@ pub fn conform_with(b: &RecordBatch, s: &SchemaRef, mut made: impl FnMut(&str) -
     Ok(RecordBatch::try_new_with_options(s.clone(), columns.collect::<Result<Vec<_>>>()?, &options)?)
 }
 
-/// `batches` of `given`'s columns as one of `s`'s, as `conform` makes each. A column at a time: its pieces go once they are joined,
-/// so what a load sent is held once, and one column of it twice.
-pub fn joined(given: &SchemaRef, batches: Vec<RecordBatch>, s: &SchemaRef) -> Result<RecordBatch> {
+/// `batches` of `given`'s columns, `bytes` of rows, as one of `s`'s, as `conform` makes each. A column at a time: its pieces go once
+/// they are joined, so what a load sent is held once, and one column of it twice, on each core that the process has free
+/// (`spawns::helpers`).
+pub fn joined(given: &SchemaRef, batches: Vec<RecordBatch>, s: &SchemaRef, bytes: usize) -> Result<RecordBatch> {
     use datafusion::arrow::array::{new_empty_array, new_null_array, Array};
     let rows = batches.iter().map(|b| b.num_rows()).sum();
     let mut pieces: Vec<Vec<ArrayRef>> = given.fields().iter().map(|_| Vec::with_capacity(batches.len())).collect();
     for b in batches {
         pieces.iter_mut().zip(b.columns()).for_each(|(of, c)| of.push(c.clone()));
     }
-    let columns = s.fields().iter().map(|f| {
-        let Ok(i) = given.index_of(f.name()) else { return Ok(new_null_array(f.data_type(), rows)) };
-        let mut of = std::mem::take(&mut pieces[i]);
-        if given.field(i) != &**f {
-            for c in &mut of {
-                *c = strict_from(c, given.field(i), f)?;
+    let parts: Vec<_> = s.fields().iter().map(|f| given.index_of(f.name()).ok().map(|i| (given.field(i), std::mem::take(&mut pieces[i])))).collect();
+    let mut columns: Vec<Option<ArrayRef>> = vec![None; parts.len()];
+    let helpers = crate::spawns::helpers(if bytes < crate::answer::OWNED_APART { 0 } else { parts.len().saturating_sub(1) });
+    crate::spawns::share(1 + helpers.count, s.fields().iter().zip(parts).zip(&mut columns), bytes, |((f, part), column)| {
+        *column = Some(match part {
+            None => new_null_array(f.data_type(), rows),
+            Some((_, of)) if of.is_empty() => new_empty_array(f.data_type()),
+            Some((from, mut of)) => {
+                if from != &**f {
+                    for c in &mut of {
+                        *c = strict_from(c, from, f)?;
+                    }
+                }
+                datafusion::arrow::compute::concat(&of.iter().map(|c| &**c as &dyn Array).collect::<Vec<_>>())?
             }
-        }
-        Ok(match of.is_empty() {
-            true => new_empty_array(f.data_type()),
-            false => datafusion::arrow::compute::concat(&of.iter().map(|c| &**c as &dyn Array).collect::<Vec<_>>())?,
-        })
-    });
+        });
+        Ok(())
+    })?;
     let options = RecordBatchOptions::new().with_row_count(Some(rows));
-    Ok(RecordBatch::try_new_with_options(s.clone(), columns.collect::<Result<Vec<_>>>()?, &options)?)
+    Ok(RecordBatch::try_new_with_options(s.clone(), columns.into_iter().flatten().collect(), &options)?)
 }
 
 /// A column as type `t`, or an error saying which value wouldn't go (never a quiet NULL), each value and each part of a
@@ -445,7 +451,7 @@ mod tests {
         assert_eq!(broke.iter().collect::<Vec<_>>(), [Some(false), Some(true), Some(false), Some(true)]);
     }
 
-    /// The batches of one stream joined a column at a time are the rows `conform` makes of each, one after another: a column cast,
+    /// The batches of one stream joined a column at a time, on one thread or several, are the rows `conform` makes of each, one after another: a column cast,
     /// moved, left out or not the table's, and no batch at all; a value that won't go is refused in the same words.
     #[test]
     fn batches_joined_a_column_at_a_time_are_each_conformed() {
@@ -462,11 +468,13 @@ mod tests {
         let given = batch(0, 1).schema();
         for sent in [vec![], vec![batch(0, 9)], vec![batch(0, 40), batch(40, 0), batch(40, 3)]] {
             let each = sent.iter().map(|b| conform(b, &s).expect("conforms")).collect::<Vec<_>>();
-            assert_eq!(joined(&given, sent, &s).expect("joins"), datafusion::arrow::compute::concat_batches(&s, &each).expect("concat"));
+            for bytes in [0, crate::answer::OWNED_APART] { // (on this thread, and on as many as are free)
+                assert_eq!(joined(&given, sent.clone(), &s, bytes).expect("joins"), datafusion::arrow::compute::concat_batches(&s, &each).expect("concat"));
+            }
         }
         let wide = [batch(1, 3), batch(1 << 40, 3)];
         let one = conform(&wide[1], &s).expect_err("past an INTEGER").to_string();
-        assert_eq!(joined(&given, wide.to_vec(), &s).expect_err("past an INTEGER").to_string(), one);
+        assert_eq!(joined(&given, wide.to_vec(), &s, 0).expect_err("past an INTEGER").to_string(), one);
     }
 
     /// A float's zero is one value in a CHECK, an expectation, an upsert's condition and a DEFAULT, as in a query's WHERE:
