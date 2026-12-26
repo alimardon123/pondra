@@ -119,9 +119,10 @@ impl Opened {
     /// second open while one is open is refused by name.
     pub fn open(mut options: Options) -> anyhow::Result<Opened> {
         options.dir = crate::memory_lake::place(&options.dir); // (`:memory:`: a new lake in this process's memory)
-        let memory = crate::memory_lake::in_memory(&options.dir).then(|| options.dir.clone());
+        let dir = options.dir.clone();
+        let memory = crate::memory_lake::in_memory(&dir).then(|| dir.clone());
         if !options.dir.contains("://") {
-            crate::folders::make(&options.dir)?; // (one that can't be made is said now: the node would try to start for 15 s)
+            crate::folders::make(&options.dir)?; // (one that can't be made is said before a node starts)
         }
         // (the ports bound before the claim: a failed bind changes nothing, and needs no `release`)
         crate::node::Ports::bind(&mut options)?;
@@ -145,7 +146,7 @@ impl Opened {
         let opened = Opened { state, running, host, thread: Mutex::new(Some(thread)), owner: None, memory };
         match started.recv() {
             Ok(Ok(())) => Ok(opened),
-            Ok(Err(why)) => Err(anyhow::anyhow!(why)), // (`opened` dropped: closed)
+            Ok(Err(why)) => Err(anyhow::anyhow!("{dir}: {why}")), // (`opened` dropped: closed)
             Err(_) => Err(anyhow::anyhow!("the node's supervisor ended before the node started")),
         }
     }
