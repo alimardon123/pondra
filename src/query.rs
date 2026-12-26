@@ -359,7 +359,7 @@ impl Tail {
 
     /// Of its first `upto` rows, which are the newest of their `key`, a column's place, and their keys (`newest::Replaced`).
     pub(crate) fn newest(&self, key: usize, upto: usize) -> Result<(datafusion::arrow::buffer::BooleanBuffer, Arc<crate::left_out::Keys>)> {
-        self.replaced.newest(&self.rows, &self.ends, key, upto)
+        self.replaced.newest(&self.rows, self.ends.last().map_or(0, |e| e.1), key, upto)
     }
 
     /// Column `i`'s least and greatest value in its rows (`log_rows::Ranges`).

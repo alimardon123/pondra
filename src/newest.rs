@@ -62,8 +62,6 @@ struct State {
     next: Vec<u32>,
     /// Each key's last row, by its place. (NULL is a key as any other.)
     last: datafusion::common::HashMap<Option<i64>, u32>,
-    /// Its rows' last segment, and how many rows there are to its end: a log of other rows is told by it.
-    end: (u64, usize),
     keys: Option<(usize, Arc<Keys>)>, // (those of the first so many rows)
 }
 
@@ -73,24 +71,20 @@ impl Replaced {
     /// What a row takes here, about: its place, its key's in the table, and in the list of keys.
     pub(crate) const BYTES: usize = 4 + 32 + Keys::BYTES;
 
-    /// Of the first `upto` rows of a log, `rows` all this node has of it and `ends` its segments', which are the newest of their
-    /// `key`, a column's place; and their keys.
-    pub(crate) fn newest(&self, rows: &[RecordBatch], ends: &[(u64, usize)], key: usize, upto: usize) -> Result<(BooleanBuffer, Arc<Keys>)> {
+    /// Of the first `upto` rows of a log, `rows` the `had` this node has of it, which are the newest of their `key`, a column's
+    /// place; and their keys. (A log only grows: what is noted of its first rows holds for all of its copies, longer or shorter.)
+    pub(crate) fn newest(&self, rows: &[RecordBatch], had: usize, key: usize, upto: usize) -> Result<(BooleanBuffer, Arc<Keys>)> {
         let mut s = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let s = &mut *s;
-        if s.end.1 > 0 && ends.iter().rev().find(|e| e.0 <= s.end.0).is_some_and(|e| e.0 == s.end.0 && e.1 != s.end.1) {
-            *s = State::default();
-        }
-        if let Some(&end) = ends.last().filter(|e| e.1 > s.next.len()) {
-            anyhow::ensure!(end.1 < NONE as usize, "a log of {} rows", end.1);
-            for k in keys(rows, key, s.next.len(), end.1)? {
+        if had > s.next.len() {
+            anyhow::ensure!(had < NONE as usize, "a log of {had} rows");
+            for k in keys(rows, key, s.next.len(), had)? {
                 let at = s.next.len() as u32;
                 if let Some(before) = s.last.insert(k, at) {
                     s.next[before as usize] = at;
                 }
                 s.next.push(NONE);
             }
-            s.end = end;
         }
         let newest = BooleanBuffer::collect_bool(upto, |i| s.next[i] as usize >= upto);
         let known = s.keys.as_ref().filter(|(of, _)| *of <= upto);
@@ -98,7 +92,10 @@ impl Replaced {
             Some((of, known)) if *of == upto => known.clone(),
             known => {
                 let more = keys(rows, key, known.map_or(0, |k| k.0), upto)?.into_iter().flatten().collect();
-                let all = Arc::new(known.map_or_else(|| Keys::new(more, None), |k| k.1.and(more))?);
+                let all = Arc::new(match known {
+                    Some((_, known)) => known.and(more)?,
+                    None => Keys::new(more, None)?,
+                });
                 if s.keys.as_ref().is_none_or(|(of, _)| *of < upto) {
                     s.keys = Some((upto, all.clone()));
                 }
@@ -406,14 +403,8 @@ mod tests {
     use super::*;
     use datafusion::arrow::array::{ArrayRef, Int64Array};
 
-    /// A log of rows in batches of any size, and the segments they came in.
-    fn log(keys: &[Option<i64>], cut: usize, segment: usize) -> (Vec<RecordBatch>, Vec<(u64, usize)>) {
-        let rows = keys.chunks(cut).map(|c| RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from(c.to_vec())) as ArrayRef)]).unwrap()).collect();
-        (rows, (0..keys.len().div_ceil(segment)).map(|i| (i as u64 * 3 + 1, ((i + 1) * segment).min(keys.len()))).collect())
-    }
-
     /// As a log grows, asked now and then and as of any row of it, those rows are the newest that no later one has the key of; and
-    /// the keys are all those rows' keys. Another log under the same name is told apart from it.
+    /// the keys are all those rows' keys.
     #[test]
     fn the_newest_rows_of_a_log_are_known_as_it_grows() {
         let mut dice = 11u64;
@@ -423,10 +414,10 @@ mod tests {
         };
         let all: Vec<Option<i64>> = (0..5000).map(|i| (next(50) > 0).then(|| if i % 3 == 0 { i as i64 - 2500 } else { next(700) as i64 })).collect();
         let kept = Replaced::default();
-        for (had, cut) in [(0, 1), (1, 1), (700, 64), (700, 100), (2100, 64), (5000, 1000)] {
-            let (rows, ends) = log(&all[..had], cut, 7);
+        for (had, cut) in [(0, 1), (1, 1), (700, 64), (300, 100), (2100, 64), (5000, 1000)] {
+            let rows: Vec<RecordBatch> = all[..had].chunks(cut).map(|c| RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from(c.to_vec())) as ArrayRef)]).unwrap()).collect();
             for upto in [had, had / 2, had, had.saturating_sub(1), 0, had / 3] {
-                let (newest, keys) = kept.newest(&rows, &ends, 0, upto).unwrap();
+                let (newest, keys) = kept.newest(&rows, had, 0, upto).unwrap();
                 let want: Vec<bool> = (0..upto).map(|i| !all[i + 1..upto].contains(&all[i])).collect();
                 assert_eq!(newest.iter().collect::<Vec<_>>(), want, "{upto} of {had} rows");
                 let mut own: Vec<i64> = all[..upto].iter().flatten().copied().collect();
@@ -435,9 +426,5 @@ mod tests {
                 assert_eq!(*keys, own, "the keys of {upto} of {had} rows");
             }
         }
-        // (a table made anew: its segments' ends are others)
-        let (rows, ends) = log(&all[3000..4000], 100, 9);
-        let (newest, _) = kept.newest(&rows, &ends, 0, 1000).unwrap();
-        assert_eq!(newest.iter().collect::<Vec<_>>(), (3000..4000).map(|i| !all[i + 1..4000].contains(&all[i])).collect::<Vec<_>>());
     }
 }

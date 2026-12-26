@@ -651,10 +651,10 @@ mod tests {
             let said = format!("{plan:?}");
             assert_eq!(said.contains("Without {"), so, "{sql}\n{}", text(&plan));
             assert_eq!(said.matches("scans: true").count(), scans, "{sql}\n{}", text(&plan));
-            // (run again, and itself once more after a copy of it was made ready to run anew)
-            let anew = datafusion::physical_plan::execution_plan::reset_plan_states(plan.clone()).unwrap();
-            for plan in [anew, plan] {
-                assert_eq!(rows_of(&now, plan).await, want, "{sql}, run again");
+            // (run again, as a recursive query runs its step: made ready anew each time)
+            for _ in 0..2 {
+                let anew = datafusion::physical_plan::execution_plan::reset_plan_states(plan.clone()).unwrap();
+                assert_eq!(rows_of(&now, anew).await, want, "{sql}, run again");
             }
         }
     }
