@@ -107,24 +107,30 @@ async function projectFiles(folder) {
   return out;
 }
 
-/** pondra.toml's `[secrets]`: each name's value, from the environment variable its `"env:VARIABLE"` names. Read here
- * and sent with the files, never kept. A value that isn't `env:…`, or a variable that isn't set, is an error. */
-function secretsOf(toml) {
+/** The `secrets` of the environment `env` is sent as: its own `[env.NAME.secrets]`, or `[branch.secrets]` for a branch
+ * (a name pondra.toml declares no environment for; prod is never one). Each name's value is read from the environment
+ * variable its `"env:VARIABLE"` names; sent with the files, never kept. A value that isn't `env:…`, or a variable that
+ * isn't set, is an error. No environment, no secrets. */
+function secretsOf(toml, env) {
+  if (!env) return {};
+  const lines = toml.split("\n").map((line) => line.replace(/#.*$/, "").trim());
+  const header = (text) => text.replace(/^\[+|\]+$/g, "").trim();
+  const declared = new Set(lines.filter((t) => t.startsWith("[env.")).map((t) => header(t).slice("env.".length).split(".")[0]));
+  const want = declared.has(env) ? `env.${env}.secrets` : env !== "prod" ? "branch.secrets" : null;
   const table = {};
   let inside = false;
-  for (const line of toml.split("\n")) {
-    const text = line.replace(/#.*$/, "").trim();
-    if (text.startsWith("[")) inside = text.replace(/^\[+|\]+$/g, "").trim() === "secrets";
+  for (const text of lines) {
+    if (text.startsWith("[")) inside = header(text) === want;
     const pair = inside && text.match(/^([\w-]+)\s*=\s*"([^"]*)"$/);
     if (pair) table[pair[1]] = pair[2];
   }
-  const env = globalThis.process.env;
+  const vars = globalThis.process.env;
   const out = {};
   for (const [name, source] of Object.entries(table)) {
-    if (!source.startsWith("env:")) throw new Error(`[secrets] ${name} = "env:VARIABLE": its value comes from this machine's environment`);
+    if (!source.startsWith("env:")) throw new Error(`secrets: ${name} = "env:VARIABLE": its value comes from this machine's environment`);
     const variable = source.slice("env:".length);
-    if (env[variable] === undefined) throw new Error(`secret ${name}: set ${variable}`);
-    out[name] = env[variable];
+    if (vars[variable] === undefined) throw new Error(`secret ${name}: set ${variable}`);
+    out[name] = vars[variable];
   }
   return out;
 }
@@ -147,7 +153,7 @@ async function commitOf(folder) {
 /** The body a plan or an apply takes (`apply::Ask`): the folder's files, its environment, git's commit and its secrets. */
 async function askOf(folder, env, prune) {
   const read = await projectFiles(folder);
-  return { files: read, env: env ?? null, commit: await commitOf(folder), secrets: secretsOf(read["pondra.toml"]), prune, test: false, plan: null };
+  return { files: read, env: env ?? null, commit: await commitOf(folder), secrets: secretsOf(read["pondra.toml"], env), prune, test: false, plan: null };
 }
 
 // `name TYPE [DEFAULT value], …` from { name: "TYPE" } or { name: ["TYPE", default] } (Python's `_params`).
