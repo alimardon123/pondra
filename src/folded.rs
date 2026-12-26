@@ -1,26 +1,44 @@
 //! A name written without quotes is in lower case, whatever letters it is written in, as Postgres's lexer reads it. The planner
 //! reads most names so, but takes a table function's (`FROM GENERATE_SERIES(1, 3)`) and those a star leaves out, replaces or
-//! renames (`* REPLACE (C + 1 AS C)`) as they are written: these are put in lower case here, in the caller's statement and in a
-//! view's or a macro's body the expander put in it.
+//! renames (`* REPLACE (C + 1 AS C)`) as they are written, and the front's passes compare names and expressions with each other
+//! (`SELECT DISTINCT -V AS V … ORDER BY -v`). So the front reads a statement again with its names in lower case (`text::folded`)
+//! before a pass looks at it, and a stored body where it puts one in (`body`).
 use datafusion::sql::sqlparser::ast::{ExcludeSelectItem, Ident, ObjectName, ObjectNamePart, RenameSelectItem, Select, SelectItem, Statement, TableFactor, VisitorMut, WildcardAdditionalOptions};
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::tokenizer::Token;
+use std::borrow::Cow;
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
-/// The front's look (`passes.rs`): capitals in such a name.
+/// The front's look (`passes.rs`): capitals in a name the planner takes as it is written.
 pub(crate) fn pass() -> crate::passes::Pass {
     crate::passes::Pass { name: "folded.capitals", order: 4, words: vec!["from", "using", "exclude", "except", "replace", "rename"], marks: vec![], literals: false, run: crate::passes::Run::Wants(wanted) }
 }
 
-/// After the expander, whose views and macros have such names too.
-pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "folded.names", order: 32, looks: &["folded.capitals"], run: tree } }
+/// A stored body as it is read: its names in lower case.
+pub(crate) fn body(sql: &str) -> Cow<'_, str> { crate::text::folded(sql).map_or(Cow::Borrowed(sql), Cow::Owned) }
 
-fn tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], _: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, anyhow::Result<bool>> {
-    Box::pin(std::future::ready(Ok(fold(stmts))))
+/// `stmts`, `sql`'s parse, with their names in lower case. Whether that says anything the planner would have read otherwise. (A
+/// definition keeps the text it was written with but for those: a view's and a macro's is read by `body`.)
+pub(crate) fn read(sql: &str, stmts: &mut [Statement]) -> bool {
+    let Some(lower) = crate::text::folded(sql) else { return false };
+    let mut changed = fold(stmts);
+    let Ok(lower) = crate::parsed::pondra(&lower) else { return changed };
+    for (stmt, mut read) in stmts.iter_mut().zip(lower) {
+        match stmt {
+            Statement::CreateTable(_) => {
+                changed |= crate::headings::made(std::slice::from_mut(stmt)); // (its columns are headed as they were written)
+                crate::headings::kept(stmt, &mut read);
+            }
+            Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) | Statement::Explain { .. } => {}
+            _ => continue,
+        }
+        *stmt = read;
+    }
+    changed
 }
 
-/// `stmts`, such names in lower case. Whether any was written otherwise.
+/// `stmts`, with the names the planner takes as they are written in lower case. Whether any was written otherwise.
 fn fold(stmts: &mut [Statement]) -> bool {
     let mut names = Names(false);
     for s in stmts.iter_mut() {
@@ -169,6 +187,22 @@ mod tests {
         let mut stmts = crate::parsed::pondra(sql).unwrap();
         let changed = super::fold(&mut stmts);
         (changed, stmts.iter().map(crate::text::print).collect::<Vec<_>>().join("; "))
+    }
+
+    /// A definition's text stays, and a made table's columns are headed as they were written.
+    #[test]
+    fn a_statement_is_read_in_lower_case() {
+        for (sql, want) in [
+            ("SELECT A.B, \"C\", 'D' FROM Tab A", (false, "SELECT a.b, \"C\", 'D' FROM tab a")),
+            ("SELECT * EXCLUDE (X) FROM Tab", (true, "SELECT * EXCLUDE (x) FROM tab")),
+            ("CREATE TABLE T AS SELECT Sum(X), Y FROM U", (true, "CREATE TABLE t AS SELECT sum(x) AS \"Sum(X)\", y FROM u")),
+            ("CREATE VIEW V AS SELECT X FROM T", (false, "CREATE VIEW V AS SELECT X FROM T")),
+            ("CREATE MATERIALIZED VIEW V AS SELECT * EXCLUDE (X) FROM T", (true, "CREATE MATERIALIZED VIEW V AS SELECT * EXCLUDE (x) FROM T")),
+        ] {
+            let mut stmts = crate::parsed::pondra(sql).unwrap();
+            let changed = super::read(sql, &mut stmts);
+            assert_eq!((changed, crate::text::print(&stmts[0]).as_str()), want, "{sql}");
+        }
     }
 
     /// What the look finds is what is folded, and nothing else in the statement moves.
