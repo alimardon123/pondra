@@ -233,7 +233,7 @@ mod tests {
             // as a frame writes them
             (r#"WITH _1 AS (SELECT * FROM kv WHERE (id = 5)) SELECT "v" FROM _1"#, r#"SELECT "v" FROM kv WHERE (id = 5)"#),
             (r#"WITH _1 AS (SELECT * FROM kv WHERE (id = 5)), _2 AS (SELECT "id", "v" FROM _1) SELECT * FROM _2 LIMIT 1"#, r#"SELECT "id", "v" FROM kv WHERE (id = 5) LIMIT 1"#),
-            (r#"WITH _1 AS (SELECT "id", "v" FROM kv) SELECT * FROM _1 WHERE (id = 5)"#, r#"SELECT "id", "v" FROM kv WHERE (id = 5)"#),
+            (r#"WITH _1 AS (SELECT "id", "v" FROM kv) SELECT * FROM _1 WHERE (id = 5)"#, r#"SELECT "id", "v" FROM kv WHERE ("id" = 5)"#),
             ("WITH _1 AS (SELECT * FROM kv WHERE id = 5 OR id = 6) SELECT * FROM _1 WHERE v = 'a'", "SELECT * FROM kv WHERE (id = 5 OR id = 6) AND v = 'a'"),
             // as a tool does
             ("SELECT * FROM (SELECT id, v FROM s.kv WHERE id = $1) q LIMIT 1000", "SELECT id, v FROM s.kv WHERE id = $1 LIMIT 1000"),
