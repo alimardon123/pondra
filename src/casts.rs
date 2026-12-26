@@ -28,7 +28,7 @@
 use datafusion::arrow::array::{Array, ArrayRef, ArrowNativeTypeOp, AsArray, PrimitiveArray, StringArray, StringBuilder};
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::arrow::compute::{cast, cast_with_options, CastOptions};
-use datafusion::arrow::datatypes::{ArrowNativeType, ArrowPrimitiveType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, FieldRef, Float32Type, Float64Type};
+use datafusion::arrow::datatypes::{ArrowNativeType, ArrowPrimitiveType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, Field, FieldRef, Float32Type, Float64Type};
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult};
@@ -1041,6 +1041,8 @@ impl crate::registry::Section for CastReaders {
 pub struct TextCasts(pub Vec<CastReader>);
 
 impl Looks for TextCasts {
+    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool { matches!(step, LogicalPlan::Union(u) if (0..u.schema.fields().len()).any(|i| of_two_kinds(u, i))) }
+
     /// Whether an expression casts to text, or is a cast an extension's reader takes. Its look, and the rule's skip, ask it of each
     /// expression.
     fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool {
@@ -1059,14 +1061,34 @@ impl AnalyzerRule for TextCasts {
             if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan));
             }
+            if let LogicalPlan::Union(u) = plan {
+                let texts: Vec<bool> = (0..u.schema.fields().len()).map(|i| of_two_kinds(&u, i)).collect();
+                let as_text = |i: usize, c: Expr, schema: &DFSchema| Ok(plain_text(Expr::Cast(Cast::new(Box::new(c), schema.field(i).data_type().clone()))).data);
+                return Ok(Transformed::yes(crate::optimize::branches_mapped(u, &|i, f| texts[i] && of_a_kind(f), &mut |i, c, schema| as_text(i, c, schema))?));
+            }
             let schema = plan_schema(&plan)?;
+            let compares = matches!(plan, LogicalPlan::Filter(_) | LogicalPlan::Join(_));
             let read = crate::optimize::named_exprs(plan, &mut |e| {
-                crate::optimize::expr_up(e, &mut |e| self.0.iter().try_fold(as_deep(e, &schema)?.transform_data(|e| leafed(e, &schema))?, |e, r| e.transform_data(|e| (r.read)(e, &schema))))
+                crate::optimize::expr_up(e, &mut |e| self.0.iter().try_fold(as_deep(e, &schema)?.transform_data(|e| leafed(e, &schema, compares))?, |e, r| e.transform_data(|e| (r.read)(e, &schema))))
             })?;
             if read.transformed { read.map_data(reschema) } else { Ok(read) }
         })
         .data()
     }
+}
+
+/// Whether `f` holds texts of a type of their own: a uuid's, a json's or a jsonb's.
+fn of_a_kind(f: &Field) -> bool { f.data_type().is_string() && crate::column_types::of(f).is_some() }
+
+/// Whether a UNION's column is of such a type in one of its branches and a text in another: it is a text then (DuckDB's; Postgres
+/// refuses it). DataFusion gives it the mark of the branches that have one, so 'no json' went to a client as a jsonb. (A bare
+/// text is what the others are.)
+fn of_two_kinds(u: &datafusion::logical_expr::Union, i: usize) -> bool {
+    let plain = |p: &LogicalPlan| {
+        let f = p.schema().field(i);
+        f.data_type().is_string() && !of_a_kind(f) && crate::untyped::written(p, i).and_then(crate::untyped::bare).is_none()
+    };
+    u.inputs.iter().any(|p| of_a_kind(p.schema().field(i))) && u.inputs.iter().any(|p| plain(p))
 }
 
 /// Whether a value of type `t` is written as text by `leaf_texts` (a date, a timestamp, a time, a float, an interval, a Duration or an INET), not by Arrow's cast.
@@ -1206,8 +1228,9 @@ fn joined(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 }
 
 /// A cast to text of a timestamp, a time, a float, an interval, a difference of timestamps or bytes as a cast of its
-/// `pondra_leaf_text`; a jsonb's is `plain_text`.
-fn leafed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+/// `pondra_leaf_text`; one of a jsonb, a uuid or a json is `plain_text`. (A uuid compares as its text: where a plan `compares`,
+/// in a WHERE or a join, its cast is simplified away, and the files' pages are passed over by it as by the uuid.)
+fn leafed(e: Expr, schema: &DFSchema, compares: bool) -> Result<Transformed<Expr>> {
     if joins(&e) {
         return joined(e, schema);
     }
@@ -1223,12 +1246,13 @@ fn leafed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     }
     let of = value.to_field(schema).map(|(_, f)| f);
     if !of.as_ref().is_ok_and(|f| said(f.data_type())) {
-        return Ok(if of.is_ok_and(|f| crate::jsonb_order::is(&f)) { plain_text(e) } else { Transformed::no(e) });
+        return Ok(if of.is_ok_and(|f| crate::jsonb_order::is(&f) || !compares && crate::column_types::of(&f).is_some()) { plain_text(e) } else { Transformed::no(e) });
     }
     Ok(Transformed::yes(recast(e, |v| WHOLE[3].call(vec![v]))))
 }
 
-/// A cast to text of a jsonb, as text and no more: `doc::text` sorts and compares as text. DataFusion hands a cast's column
+/// A cast to text of a jsonb, as text and no more: `doc::text` sorts and compares as text, and `id::text` of a uuid goes to a
+/// client as one. DataFusion hands a cast's column
 /// the marks of what it casts, unless the cast's own field says otherwise, as a field with a name does.
 fn plain_text(e: Expr) -> Transformed<Expr> {
     let named = |f: FieldRef| Arc::new(f.as_ref().clone().with_name("text"));
@@ -1409,7 +1433,7 @@ pub fn text_instant(s: &str, tz: &datafusion::arrow::array::timezone::Tz, patter
 /// TIMESTAMP is the instants of its wall-clock times there (a date its midnight), cast to the column's own unit as any value
 /// is (`into`). None for any other value or column, which the write casts as it does every value. Text that is no timestamp
 /// is refused (22007), never a quiet NULL.
-pub fn zoned(c: &ArrayRef, from: &datafusion::arrow::datatypes::Field, to: &DataType) -> Option<anyhow::Result<ArrayRef>> {
+pub fn zoned(c: &ArrayRef, from: &Field, to: &DataType) -> Option<anyhow::Result<ArrayRef>> {
     let zone = from.metadata().get(ZONE_MARK)?;
     let date = matches!(c.data_type(), DataType::Date32 | DataType::Date64);
     if !matches!(to, DataType::Timestamp(..)) || !(date || matches!(c.data_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)) {
@@ -1476,7 +1500,6 @@ pub(crate) fn widens(from: &DataType, to: &DataType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::datatypes::Field;
     use datafusion::arrow::array::{Decimal128Array, DictionaryArray, Float32Array, Float64Array, Int32Array, Int64Array, StringArray, StringViewArray};
     use datafusion::arrow::datatypes::{Int32Type, Int64Type};
     use datafusion::arrow::util::display::array_value_to_string;

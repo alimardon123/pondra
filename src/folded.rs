@@ -3,7 +3,7 @@
 //! renames (`* REPLACE (C + 1 AS C)`) as they are written, and the front's passes compare names and expressions with each other
 //! (`SELECT DISTINCT -V AS V … ORDER BY -v`). So the front reads a statement again with its names in lower case (`text::folded`)
 //! before a pass looks at it, and a stored body where it puts one in (`body`).
-use datafusion::sql::sqlparser::ast::{ExcludeSelectItem, Ident, ObjectName, ObjectNamePart, RenameSelectItem, Select, SelectItem, Statement, TableFactor, VisitorMut, WildcardAdditionalOptions};
+use datafusion::sql::sqlparser::ast::{ExcludeSelectItem, Expr, Ident, ObjectName, ObjectNamePart, Query, RenameSelectItem, Select, SelectItem, Statement, TableFactor, VisitorMut, WildcardAdditionalOptions};
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::tokenizer::Token;
 use std::borrow::Cow;
@@ -22,23 +22,46 @@ pub(crate) fn body(sql: &str) -> Cow<'_, str> {
 }
 
 /// `stmts`, `sql`'s parse, with their names in lower case. Whether that says anything the planner would have read otherwise. (A
-/// definition keeps the text it was written with but for those: a view's and a macro's is read by `body`.)
+/// definition keeps the text it was written with but for those: a view's and a macro's is read by `body`. A materialized view's
+/// query is a statement, run as it was made; its clauses and the names of the functions it calls are shown as written.)
 pub(crate) fn read(sql: &str, stmts: &mut [Statement]) -> bool {
     let Some(lower) = crate::text::folded(sql) else { return false };
     let mut changed = fold(stmts);
     let Ok(lower) = crate::parsed::pondra(&lower) else { return changed };
     for (stmt, mut read) in stmts.iter_mut().zip(lower) {
         match stmt {
-            Statement::CreateTable(_) => {
+            Statement::CreateView(v) if !v.materialized => continue,
+            Statement::CreateTable(_) | Statement::CreateView(_) => {
                 changed |= crate::headings::made(std::slice::from_mut(stmt)); // (its columns are headed as they were written)
                 crate::headings::kept(stmt, &mut read);
+                if let (Statement::CreateView(v), Statement::CreateView(read)) = (&mut *stmt, &mut read) {
+                    called_as(&mut v.query, &mut read.query);
+                    std::mem::swap(&mut v.query, &mut read.query);
+                    continue;
+                }
             }
-            Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) | Statement::Explain { .. } => {}
+            Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) | Statement::Explain { .. } | Statement::Prepare { .. } | Statement::Declare { .. } => {}
             _ => continue,
         }
         *stmt = read;
     }
     changed
+}
+
+/// Gives the functions that `read` calls in its expressions the names `written` has for them, the same query before its names were
+/// put in lower case.
+fn called_as(written: &mut Query, read: &mut Query) {
+    fn each(q: &mut Query, mut f: impl FnMut(&mut ObjectName)) {
+        let _ = crate::walk::visit_expressions_mut(q, |e| {
+            if let Expr::Function(call) = e {
+                f(&mut call.name);
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    let mut names = std::collections::VecDeque::new();
+    each(written, |name| names.push_back(name.clone()));
+    each(read, |name| *name = names.pop_front().unwrap_or_else(|| name.clone()));
 }
 
 /// `stmts`, with the names the planner takes as they are written in lower case. Whether any was written otherwise.
@@ -200,7 +223,9 @@ mod tests {
             ("SELECT * EXCLUDE (X) FROM Tab", (true, "SELECT * EXCLUDE (x) FROM tab")),
             ("CREATE TABLE T AS SELECT Sum(X), Y FROM U", (true, "CREATE TABLE t AS SELECT sum(x) AS \"Sum(X)\", y FROM u")),
             ("CREATE VIEW V AS SELECT X FROM T", (false, "CREATE VIEW V AS SELECT X FROM T")),
-            ("CREATE MATERIALIZED VIEW V AS SELECT * EXCLUDE (X) FROM T", (true, "CREATE MATERIALIZED VIEW V AS SELECT * EXCLUDE (x) FROM T")),
+            ("CREATE MATERIALIZED VIEW V AS SELECT * EXCLUDE (X) FROM T", (true, "CREATE MATERIALIZED VIEW V AS SELECT * EXCLUDE (x) FROM t")),
+            ("CREATE MATERIALIZED VIEW V AS SELECT A, Sum(X) FROM T GROUP BY A", (true, "CREATE MATERIALIZED VIEW V AS SELECT a, Sum(x) AS \"Sum(X)\" FROM t GROUP BY a")),
+            ("PREPARE P AS SELECT A FROM T", (false, "PREPARE p AS SELECT a FROM t")),
         ] {
             let mut stmts = crate::parsed::pondra(sql).unwrap();
             let changed = super::read(sql, &mut stmts);
