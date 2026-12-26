@@ -549,11 +549,12 @@ pub(crate) async fn current(lake: &Lake) -> Result<BTreeMap<String, Current>> {
 
 /// The grants each role has, as statements (never compared: a grant is the project's once a
 /// apply made it, and making it again changes nothing).
-async fn grants(lake: &Lake) -> Result<Vec<String>> {
+pub(crate) async fn grants(lake: &Lake) -> Result<Vec<String>> {
     use crate::users::On;
     let mut out = vec![];
     for (k, u) in lake.cat.scan::<crate::users::User>("u/", "u0").await? {
-        if u.login {
+        // (an installed extension's job role is INSTALL's: its grants are not a project's file either)
+        if u.login || crate::users::of_extension(lake, &k[2..]).await? {
             continue;
         }
         for g in &u.grants {

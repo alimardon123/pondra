@@ -1615,7 +1615,7 @@ SELECT taxed(100) AS t;
 | A session's own | `CREATE [OR REPLACE] TEMPORARY SECRET [IF NOT EXISTS] name (…)`, or `CREATE [OR REPLACE] TEMP SECRET`: in the node's memory for this session only, used before the lake's |
 | Drop a secret | `DROP [PERSISTENT \| TEMPORARY] SECRET [IF EXISTS] name [PURGE]`: kept sealed for 7 days for `UNDROP SECRET name`; `PURGE` keeps nothing and lets go of the copies earlier drops of the name kept, for a key that leaked |
 | Install an extension | `[FORCE] INSTALL name FROM 'path or URL' [VERSION 'v'] [WITH (network = 'host, …', secrets = 'name, …', files = 'place, …')]`: a WebAssembly component, kept in the lake by its SHA-256; `VERSION` must be the one the file says; `network` grants the hosts its requests reach, `secrets` the lake's secrets it reads, `files` the places it reads files from |
-| List and drop extensions | `SHOW EXTENSIONS [LIKE 'pattern']` (or `SELECT * FROM extensions()`), `UNINSTALL [IF EXISTS] name` |
+| List and drop extensions | `SHOW EXTENSIONS [LIKE 'pattern']` (or `SELECT * FROM extensions()`), `UNINSTALL [IF EXISTS] name [CASCADE \| RESTRICT]`: refused while another extension requires it or objects of its kinds remain, unless `CASCADE`, which takes those too |
 | Postgres's built-in extensions | `CREATE EXTENSION [IF NOT EXISTS] name`, `DROP EXTENSION [IF EXISTS] name`, `ALTER EXTENSION name UPDATE`, `COMMENT ON EXTENSION name IS …` of `plpgsql`, `pgcrypto`, `uuid-ossp` or `vector`: a notice, with nothing to install, as their functions are built in. `CREATE EXTENSION` of another name is refused (`0A000`) with the `INSTALL` to write, and a `DROP` or an `ALTER` of one is too (`42704`) |
 
 `COPY table TO …` is short for `COPY (SELECT * FROM table) TO …`. A URL needs a secret whose `SCOPE`
