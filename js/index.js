@@ -79,6 +79,37 @@ async function* linesOf(body) {
   }
 }
 
+const LAST_WORDS = "\nx-pondra-error: ";
+
+/** `r`, an answer sent in pieces, whose body fails with what its last line says where the query failed after its first rows were sent
+ * (`last_words` in src/server.rs, for a request with `x-pondra-late-error`). */
+function told(r) {
+  const reader = r.body.getReader();
+  const ends = []; // (its last pieces, 64 KB of them at least)
+  let held = 0;
+  const body = new ReadableStream({
+    async pull(to) {
+      const { value, done } = await reader.read();
+      if (!done) {
+        ends.push(value);
+        held += value.length;
+        while (held - ends[0].length >= 65536) held -= ends.shift().length;
+        return to.enqueue(value);
+      }
+      const last = ends.at(-1);
+      if (last?.at(-1) === 10 && (last.length === 1 || last.at(-2) === 125)) { // ("}" and a line's end: no whole answer ends so, but a line of JSON)
+        const text = new TextDecoder().decode(await new Blob(ends).arrayBuffer()), at = text.lastIndexOf(LAST_WORDS);
+        let said;
+        try { said = at >= 0 && JSON.parse(text.slice(at + LAST_WORDS.length)); } catch {}
+        if (said) throw Object.assign(new Error(`${said.status}: ${said.error}`), { sqlstate: said.sqlstate, status: said.status });
+      }
+      to.close();
+    },
+    cancel: (why) => reader.cancel(why),
+  });
+  return new Response(body, { status: r.status, headers: r.headers });
+}
+
 /** A call's arguments, `[how it is named, value]` each, and as the parameters `$p0`, `$p1`…: a last plain object is
  * arguments by name (a struct is given by its parameter's name). */
 function given(args) {
@@ -339,7 +370,7 @@ export class Pondra extends Statements {
   async request(method, path, body, type, again = method === "GET") {
     if (this.ready) await this.ready; // (a lake connect() is still opening: its node first)
     if (this.ca) await (this.trusting ??= trustCa(this.ca)); // (the CA file, read and trusted once for this connection)
-    const headers = { "x-pondra-session": this.session, ...(this.token ? { authorization: `Bearer ${this.token}` } : this.basic && { authorization: this.basic }), ...(type && { "content-type": type }), ...(this.owner && { "x-pondra-owner": this.owner }) };
+    const headers = { "x-pondra-session": this.session, "x-pondra-late-error": "in-body", ...(this.token ? { authorization: `Bearer ${this.token}` } : this.basic && { authorization: this.basic }), ...(type && { "content-type": type }), ...(this.owner && { "x-pondra-owner": this.owner }) };
     const deadline = Date.now() + this.retrySecs * 1000;
     const send = this.fetch ?? globalThis.fetch; // (called on its own: a browser's fetch refuses another object as `this`)
     const session = this.session; // (the session this request is for: a late answer changes nothing once the connection has another)
@@ -355,7 +386,7 @@ export class Pondra extends Statements {
         const said = r.headers.get("x-pondra-notices");
         this.notices = said ? JSON.parse(said) : [];
         if (this.onNotice) this.notices.forEach((n) => this.onNotice(n));
-        if (r.ok) return r;
+        if (r.ok) return r.body && path.startsWith("/sql") && !r.headers.get("content-length") ? told(r) : r;
         const sqlstate = r.headers.get("x-pondra-sqlstate") || "XX000"; // (Postgres's code: 23514 a CHECK, 40001 try again…)
         error = Object.assign(new Error(`${r.status}: ${(await r.text()).slice(0, 500)}`), { sqlstate, status: r.status });
         this._holds(session, url, path, r, sqlstate);

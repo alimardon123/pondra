@@ -1025,10 +1025,16 @@ class Frame:
 
     to_arrow = collect
 
+    def to_arrow_reader(self):
+        """Run it: a pyarrow RecordBatchReader, each batch read from the node as it is taken, so an answer larger than memory goes
+        through a program a batch at a time. The query ends when the reader is closed."""
+        _installed("pyarrow", "to_arrow_reader()")
+        return self._con._frame_reader(self)
+
     def __arrow_c_stream__(self, requested_schema=None):
         """Arrow's own way to hand rows from one library to another (its PyCapsule interface), so that whatever takes Arrow data takes a
         frame: `pyarrow.table(frame)`, `polars.DataFrame(frame)`, `duckdb.sql("FROM frame")`, `pandas.DataFrame.from_arrow(frame)`."""
-        return self.collect().__arrow_c_stream__(requested_schema)
+        return self.to_arrow_reader().__arrow_c_stream__(requested_schema)
 
     def to_pandas(self):
         _installed("pandas", "to_pandas()")

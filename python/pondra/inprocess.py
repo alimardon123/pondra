@@ -9,8 +9,10 @@ browser, Python's workers calling back, other processes on the lake.
 import atexit
 import ctypes
 import io
+import itertools
 import json
 import os
+import re
 import sys
 import threading
 import urllib.parse
@@ -120,11 +122,23 @@ class Response:
     def read(self, size=-1):
         return self._body.read(size)
 
+    def reader(self):
+        """The body, an Arrow answer's, as a pyarrow reader of its batches."""
+        import pyarrow as pa
+        return self._body.reader() if isinstance(self._body, _Body) else pa.ipc.open_stream(self._body)
+
     def __iter__(self):
         return iter(self._body)
 
     def close(self):
         self._body.close()
+
+
+def _failed(words):
+    """The error of an answer that failed after its first rows: as it would have been refused before them (its status, code and words, as
+    `pieces` in src/server.rs writes them)."""
+    said = re.match(r"(\d{3}) (\w{5}): ", words)
+    return client.PondraError(f"{said[1]}: {words[said.end():]}", said[2], int(said[1])) if said else RuntimeError(words)
 
 
 class _Body(io.RawIOBase):
@@ -169,13 +183,26 @@ class _Body(io.RawIOBase):
             if got == 1:
                 return taken
             if got < 0:
-                raise RuntimeError(_last_error())
+                raise _failed(_last_error())
 
     def table(self):
         """The body of an answer in batches (`_BATCHES`), as a table over the memory they came in."""
         import pyarrow as pa
         batches = list(iter(lambda: self._next(_batch), None))
         return pa.Table.from_batches(batches) if batches else pa.table({})
+
+    def reader(self):
+        """The same as a pyarrow reader: each batch is asked of the node as it is taken, and the query ends with the reader."""
+        import pyarrow as pa
+        first = self._next(_batch)
+
+        def batches():
+            try:
+                yield from itertools.chain([first], iter(lambda: self._next(_batch), None))
+            finally:
+                self.close()
+
+        return pa.RecordBatchReader.from_batches(first.schema, batches()) if first is not None else pa.table({}).to_reader()
 
     def readable(self):
         return True
@@ -250,7 +277,7 @@ def opener(db):
         data, tables = (req.data.head, req.data.tables) if isinstance(req.data, client._Rows) else (req.data or b"", ())
         lib = _library()
         asked = db._handle, req.get_method().encode(), path.encode(), headers, data, len(data)
-        if tables or "format=arrow" in url.query and not stream:  # (rows that cross as they lie in memory, not written as bytes and read back)
+        if tables or "format=arrow" in url.query:  # (rows that cross as they lie in memory, not written as bytes and read back)
             streams = _streams(tables)
             answer = lib.pondra_request_rows(*asked, (ctypes.c_void_p * len(tables))(*map(ctypes.addressof, streams)), len(tables))
         else:
@@ -263,7 +290,7 @@ def opener(db):
             if status >= 400:  # (raised as `_call` reads a refusal: its code, headers and body)
                 raise client._Refused(status, head, body.readall())
             if stream:
-                answered, body = Response(status, head, io.BufferedReader(body)), None
+                answered, body = Response(status, head, body if head.get("content-type") == _BATCHES else io.BufferedReader(body)), None
                 return answered
             return Response(status, head, _Given(body.table()) if head.get("content-type") == _BATCHES else io.BytesIO(body.readall()))
         finally:
