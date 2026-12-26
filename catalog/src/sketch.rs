@@ -59,6 +59,13 @@ impl Sketches {
         }
     }
 
+    /// With `other`'s, of more rows of the same columns.
+    pub fn merge(&mut self, other: Sketches) {
+        for ((_, _, regs), (_, _, more)) in self.0.iter_mut().zip(other.0) {
+            regs.iter_mut().zip(more).for_each(|(r, m)| *r = m.max(*r));
+        }
+    }
+
     /// Each sketched column's index and how many different values its registers count.
     pub fn counts(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
         self.0.iter().map(|(i, _, regs)| (*i, crate::hll_registers::count(regs)))

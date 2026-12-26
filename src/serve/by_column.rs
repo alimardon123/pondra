@@ -9,12 +9,12 @@
 //! It answers what a plan would, or leaves it to one (None): where a column isn't held, or the rows to look through are so
 //! many that a plan, which shares them among the cores, is the faster.
 
-use super::{in_type_of, last_matches, met, sorted_by, Check, Point};
+use super::{batched, in_type_of, last_matches, met, planned_sooner, sorted_by, Check, Point, BATCH};
 use crate::hot::Held;
 use crate::in_turn::Kept;
 use crate::log_rows::{bounds_of, Lazy};
 use crate::scan::{bounds, Bounds};
-use crate::store::{DataFile, Lake};
+use crate::store::{DataFile, Lake, TableMeta};
 use crate::unread::{Cell, Unread};
 use anyhow::{Context, Result};
 use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, Scalar, UInt32Array};
@@ -41,78 +41,122 @@ const MOST: usize = 2_000;
 const FILES: usize = 256;
 
 /// The answer of `p` as of commit `upto`, of the rows that meet `checks`, cut as `cut` says (`Point::cut`: its OFFSET and its
-/// LIMIT). None: a plan answers it (the module's doc).
-pub(crate) async fn rows(lake: &Lake, p: &Point, checks: &[Check], (skip, most): (usize, Option<usize>), upto: u64) -> Result<Option<RecordBatch>> {
-    let meta = &p.meta;
-    // (files are read as of the table's entry: a commit before its mark is of files this entry no longer names, and rows that came
-    // straight into files after `upto`, or left them, are a later commit's: a plan tells them apart)
-    if !plain(lake, p, checks) || meta.files.len() > FILES || upto < meta.tiered || upto < meta.rows_at || upto < meta.purged() || p.rest.asleep() {
-        return Ok(None);
-    }
-    // (newest first; those older than the last that may hold a value asked for neither hold a row nor hide one)
-    let mut files: Vec<(&DataFile, bool)> = meta.files.iter().map(|f| (f, may_hold(f, checks))).collect();
-    files.sort_by_key(|(f, _)| Reverse(f.ord));
-    files.truncate(files.iter().rposition(|(_, asked)| *asked).map_or(0, |i| i + 1));
-    let Some(log) = crate::query::log_rows(lake, meta, &p.table, upto).await? else {
-        p.rest.sleep();
-        return Ok(None);
-    };
-    let alone = log.is_empty() && files.iter().all(|(f, _)| f.ord == files[0].0.ord); // (no part is newer than another: no key is read)
-    let whole = meta.reading().read_schema()?;
-    let keys = if alone { 0 } else { meta.key.len() };
-    let deleted = whole.field_with_name("_deleted").ok().map(|f| f.name().as_str());
-    let Some(read) = columns(&whole, meta.key[..keys].iter().map(String::as_str).chain(p.named()).chain(deleted)) else { return Ok(None) };
-    let hot = crate::hot::of(lake);
-    let mut parts = log.iter().enumerate().map(|(i, (rows, ends))| Part::log(i, rows, ends.as_ref(), &read)).collect::<Result<Vec<_>>>()?;
-    for (f, _) in files.iter().filter(|(_, asked)| *asked) {
-        let Some(held) = hot.whole(f, &read) else {
-            p.rest.sleep();
-            return Ok(None);
-        };
-        parts.push(Part::file(f, held));
-    }
-    // (with no newer part to look in, a count needs no row, and an answer in no order only as many as it gives)
-    let enough = if alone && p.order.is_empty() { most.map(|n| n.saturating_add(skip)) } else { None };
-    let Some(found) = Found::of(&parts, &read, checks, alone && p.counts(), enough, &p.rest)? else { return Ok(None) };
-    if alone && p.counts() {
-        p.rest.wake();
-        return Ok(Some(p.counted(found.count)?));
-    }
-    // (the log's parts, and those of the files newer than a row found, the keys alone)
-    parts.truncate(log.len());
-    let oldest = found.places.iter().map(|(of, _)| *of).min();
-    let names = columns(&whole, meta.key.iter().map(String::as_str)).context("a key's column is missing")?;
-    if !alone {
-        for (f, _) in files.iter().filter(|(f, _)| oldest.is_some_and(|o| Part::place(f) > o)) {
-            let Some(held) = hot.whole(f, &names) else {
-                p.rest.sleep();
-                return Ok(None);
-            };
-            parts.push(Part::file(f, held));
-        }
-    }
-    let mut rows = concat_batches(&read, &found.rows)?;
-    if !alone && rows.num_rows() > 0 {
-        let Some(hidden) = hidden(&parts, &names, &rows, &found.places)? else {
-            p.rest.sleep();
-            return Ok(None);
-        };
-        rows = filter_record_batch(&rows, &BooleanArray::new(!&hidden, None))?;
-    }
+/// LIMIT). `over`: what makes of the rows found, their key's columns with them, those a transaction that changed the table reads
+/// (`txn::met_here`). None: a plan answers it (the module's doc).
+pub(crate) async fn rows(lake: &Lake, p: &Point, checks: &[Check], (skip, most): (usize, Option<usize>), upto: u64, over: Option<Over<'_>>) -> Result<Option<RecordBatch>> {
+    // (an answer in no order needs only as many rows as it gives)
+    let enough = if p.order.is_empty() && over.is_none() { most.map(|n| n.saturating_add(skip)) } else { None };
+    let key = if over.is_some() { &p.meta.key[..] } else { &[] };
+    let look = Look { table: &p.table, meta: &p.meta, named: key.iter().map(String::as_str).chain(p.named()).collect(), checks, most: MOST, rest: &p.rest };
+    let Some((mut rows, mut count)) = look.found(lake, p.counts() && over.is_none(), enough, upto).await? else { return Ok(None) };
     p.rest.wake();
+    if let Some(over) = over {
+        rows = over(rows)?;
+        count = rows.num_rows();
+    }
+    if p.counts() {
+        return Ok(Some(p.counted(count)?));
+    }
     let answer = p.looked_up(rows)?;
     let skip = skip.min(answer.num_rows());
     Ok(Some(answer.slice(skip, most.unwrap_or(usize::MAX).min(answer.num_rows() - skip))))
 }
 
-/// Whether `p` may be answered so at all: its table's files are the lake's own and all named by its entry, their columns are
-/// held, it reads no system column, and it asks for a value.
-fn plain(lake: &Lake, p: &Point, checks: &[Check]) -> bool {
-    p.meta.sealed.is_none()
-        && p.meta.ext.is_none()
-        && crate::hot::of(lake).on()
-        && !p.named().any(|c| crate::text::NAMES.contains(&c))
-        && checks.iter().any(|c| matches!(c, Check::Any(..)))
+/// What makes of a table's rows found those that a transaction reads (`rows`).
+pub(crate) type Over<'a> = &'a (dyn Fn(RecordBatch) -> Result<RecordBatch> + Send + Sync);
+
+/// The rows of `table` that meet `checks` as of commit `upto`, for a write to look each up by its key and change it (`txn::change_keys`):
+/// their key's columns and those checked. None: a plan finds them, and more of them than are looked up at once (`batched`).
+pub(crate) async fn keys(lake: &Lake, table: &str, meta: &TableMeta, checks: &[Check], rest: &Rest, upto: u64) -> Result<Option<RecordBatch>> {
+    if !batched(meta, 1) {
+        return Ok(None);
+    }
+    let named = meta.key.iter().map(String::as_str).chain(checks.iter().map(Check::column)).collect();
+    let look = Look { table, meta, named, checks, most: BATCH, rest };
+    let Some((rows, n)) = look.found(lake, false, None, upto).await? else { return Ok(None) };
+    if planned_sooner(lake, meta, n) {
+        rest.sleep(); // (it found them, and the next asking of its form goes to a plan all the same: no `wake` before)
+        return Ok(None);
+    }
+    rest.wake();
+    Ok(Some(rows))
+}
+
+/// A look for the rows of a table that meet `checks`, `most` of them at most: `named`, the columns it reads of them, those checked among
+/// them.
+struct Look<'a> { table: &'a str, meta: &'a TableMeta, named: Vec<&'a str>, checks: &'a [Check], most: usize, rest: &'a Rest }
+
+impl Look<'_> {
+    /// The rows it finds as of commit `upto`, and how many they are: their number alone where `counts` says so and no row need be read,
+    /// and `enough` of them where any will do. None: a plan finds them (the module's doc).
+    async fn found(&self, lake: &Lake, counts: bool, enough: Option<usize>, upto: u64) -> Result<Option<(RecordBatch, usize)>> {
+        let Look { table, meta, ref named, checks, most, rest } = *self;
+        // (files are read as of the table's entry: a commit before its mark is of files this entry no longer names, and rows that came
+        // straight into files after `upto`, or left them, are a later commit's: a plan tells them apart)
+        if !self.plain(lake) || meta.files.len() > FILES || upto < meta.tiered || upto < meta.rows_at || upto < meta.purged() || rest.asleep() {
+            return Ok(None);
+        }
+        // (newest first; those older than the last that may hold a value asked for neither hold a row nor hide one)
+        let mut files: Vec<(&DataFile, bool)> = meta.files.iter().map(|f| (f, may_hold(f, checks))).collect();
+        files.sort_by_key(|(f, _)| Reverse(f.ord));
+        files.truncate(files.iter().rposition(|(_, asked)| *asked).map_or(0, |i| i + 1));
+        let Some(log) = crate::query::log_rows(lake, meta, table, upto).await? else {
+            rest.sleep();
+            return Ok(None);
+        };
+        let alone = log.is_empty() && files.iter().all(|(f, _)| f.ord == files[0].0.ord); // (no part is newer than another: no key is read)
+        let whole = meta.reading().read_schema()?;
+        let keys = if alone { 0 } else { meta.key.len() };
+        let deleted = whole.field_with_name("_deleted").ok().map(|f| f.name().as_str());
+        let Some(read) = columns(&whole, meta.key[..keys].iter().map(String::as_str).chain(named.iter().copied()).chain(deleted)) else { return Ok(None) };
+        let hot = crate::hot::of(lake);
+        let mut parts = log.iter().enumerate().map(|(i, (rows, ends))| Part::log(i, rows, ends.as_ref(), &read)).collect::<Result<Vec<_>>>()?;
+        for (f, _) in files.iter().filter(|(_, asked)| *asked) {
+            let Some(held) = hot.whole(f, &read) else {
+                rest.sleep();
+                return Ok(None);
+            };
+            parts.push(Part::file(f, held));
+        }
+        // (with no newer part to look in, a count needs no row, and no more than enough are read)
+        let Some(found) = Found::of(&parts, &read, checks, alone && counts, enough.filter(|_| alone), most, rest)? else { return Ok(None) };
+        if alone && counts {
+            return Ok(Some((RecordBatch::new_empty(read), found.count)));
+        }
+        // (the log's parts, and those of the files newer than a row found, the keys alone)
+        parts.truncate(log.len());
+        let oldest = found.places.iter().map(|(of, _)| *of).min();
+        let names = columns(&whole, meta.key.iter().map(String::as_str)).context("a key's column is missing")?;
+        if !alone {
+            for (f, _) in files.iter().filter(|(f, _)| oldest.is_some_and(|o| Part::place(f) > o)) {
+                let Some(held) = hot.whole(f, &names) else {
+                    rest.sleep();
+                    return Ok(None);
+                };
+                parts.push(Part::file(f, held));
+            }
+        }
+        let mut rows = concat_batches(&read, &found.rows)?;
+        if !alone && rows.num_rows() > 0 {
+            let Some(hidden) = hidden(&parts, &names, &rows, &found.places)? else {
+                rest.sleep();
+                return Ok(None);
+            };
+            rows = filter_record_batch(&rows, &BooleanArray::new(!&hidden, None))?;
+        }
+        let n = rows.num_rows();
+        Ok(Some((rows, n)))
+    }
+
+    /// Whether it may be answered so at all: its table's files are the lake's own and all named by its entry, their columns are
+    /// held, it reads no system column, and it asks for a value.
+    fn plain(&self, lake: &Lake) -> bool {
+        self.meta.sealed.is_none()
+            && self.meta.ext.is_none()
+            && crate::hot::of(lake).on()
+            && !self.named.iter().any(|c| crate::text::NAMES.contains(c))
+            && self.checks.iter().any(|c| matches!(c, Check::Any(..)))
+    }
 }
 
 /// Can file `f` hold a row that meets `checks`? Not where a column's range rules out every value asked for.
@@ -221,8 +265,8 @@ struct Found { rows: Vec<RecordBatch>, places: Vec<((u64, usize), usize)>, count
 
 impl Found {
     /// The rows of `parts`, of the columns `read`, that meet `checks` and aren't deleted: their number alone (`counts`), or
-    /// `enough` of them. None: too many to compare, or found (`rest` is told).
-    fn of(parts: &[Part], read: &SchemaRef, checks: &[Check], counts: bool, enough: Option<usize>, rest: &Rest) -> Result<Option<Found>> {
+    /// `enough` of them. None: too many to compare, or more found than `most` (`rest` is told).
+    fn of(parts: &[Part], read: &SchemaRef, checks: &[Check], counts: bool, enough: Option<usize>, most: usize, rest: &Rest) -> Result<Option<Found>> {
         // (each column's place in `read`, the values as its type, and their ends)
         let asked = checks.iter().filter_map(|c| match c { Check::Any(c, values) => Some((c, values)), _ => None }).map(|(c, values)| {
             let at = read.index_of(c)?;
@@ -260,7 +304,7 @@ impl Found {
             if counts || n == 0 {
                 continue;
             }
-            if found.count > MOST {
+            if found.count > most {
                 rest.sleep();
                 return Ok(None);
             }
@@ -369,7 +413,7 @@ mod tests {
         let read: SchemaRef = Arc::new(Schema::new(vec![datafusion::arrow::datatypes::Field::new("customer", DataType::Int64, true)]));
         let rows = RecordBatch::try_new(read.clone(), vec![Arc::new(Int64Array::from_iter_values((0..9_000).map(|i| i % 3)))]).unwrap();
         let parts = [Part::log(0, &rows, None, &read).unwrap()];
-        let of = |checks: &[Check], counts: bool, enough: Option<usize>| Found::of(&parts, &read, checks, counts, enough, &Rest::default()).unwrap();
+        let of = |checks: &[Check], counts: bool, enough: Option<usize>| Found::of(&parts, &read, checks, counts, enough, MOST, &Rest::default()).unwrap();
         let few = of(&[customer(1)], false, Some(5)).unwrap();
         assert_eq!((few.count, few.places.iter().map(|(_, row)| *row).collect::<Vec<_>>()), (5, vec![1, 4, 7, 10, 13]));
         let counted = of(&[customer(1)], true, None).unwrap();

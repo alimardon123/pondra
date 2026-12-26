@@ -1339,4 +1339,71 @@ mod tests {
         })
         .await
     }
+
+    /// ALTER INDEX of the index a key or a UNIQUE makes changes that one's name and nothing else: the table keeps its comments, its
+    /// columns' and its other indexes, and a comment on the index goes with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_constraints_index_renamed_leaves_the_table_as_it_was() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            for sql in [
+                "CREATE TABLE bin (id BIGINT PRIMARY KEY, n INT CONSTRAINT one UNIQUE, note TEXT)",
+                "CREATE INDEX by_note ON bin (note)",
+                "COMMENT ON TABLE bin IS 'where it is'",
+                "COMMENT ON COLUMN bin.note IS 'a word'",
+                "COMMENT ON INDEX by_note IS 'words'",
+                "ALTER INDEX bin_pkey RENAME TO bin_key",
+                "ALTER INDEX one RENAME TO two",
+                "ALTER INDEX by_note RENAME TO noted",
+            ] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            for (sql, answer) in [
+                ("SELECT indexname FROM pg_indexes WHERE tablename = 'bin' ORDER BY 1", vec!["bin_key", "noted", "two"]),
+                ("SELECT obj_description('bin'::regclass), col_description('bin'::regclass, 3)", vec!["where it is|a word"]),
+                ("SELECT conname FROM pg_constraint WHERE conrelid = 'bin'::regclass ORDER BY 1", vec!["bin_key", "two"]),
+            ] {
+                assert_eq!(rows(app, sql, &[]).await, answer, "{sql}");
+            }
+            assert!(texts(&run(app, "SHOW CREATE INDEX noted").await.unwrap(), &[]).concat().contains("noted"));
+        })
+        .await
+    }
+
+    /// The first user who signs in at an open node is a superuser: with another, nobody could grant anything from then on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_open_nodes_first_user_is_a_superuser() {
+        over_the_lake(|app| async move {
+            let anyone = |sql: &'static str| run_as(&app, crate::auth::Principal::of(crate::auth::Role::Admin).at("http", None), sql);
+            anyone("CREATE USER idle").await.unwrap(); // (no password: it signs in nowhere yet, so the node stays open)
+            for sql in ["CREATE USER bot PASSWORD 'long enough'", "ALTER USER idle PASSWORD 'long enough'", "CREATE TOKEN laptop FOR idle", "ALTER USER idle PASSWORD 'long enough' NOSUPERUSER"] {
+                let e = anyone(sql).await.expect_err(sql);
+                assert_eq!(crate::codes::of(&e), "55000", "{sql}: {e:#}");
+                assert!(e.to_string().contains("CREATE USER root PASSWORD '…' SUPERUSER first"), "{sql}: {e:#}");
+                assert!(app.open().await, "{sql}");
+            }
+            anyone("CREATE USER root PASSWORD 'long enough' SUPERUSER").await.unwrap();
+            assert!(!app.open().await);
+            anyone("CREATE USER bot PASSWORD 'long enough'").await.unwrap();
+        })
+        .await
+    }
+
+    /// What no words of ours give a code of its own is still no internal error: a statement that can't be read is a syntax error,
+    /// what isn't there one that isn't supported.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refusal_is_never_an_internal_error() {
+        over_the_lake(|app| async move {
+            for (sql, code) in [
+                ("MERGE INTO orders USING customers ON orders.id = customers.id", "42601"),
+                ("CREATE TASK tick AS SELECT 1", "42601"),
+                ("DROP SCHEMA public", "0A000"),
+                ("CREATE INDEX near ON orders USING hnsw (item)", "0A000"),
+            ] {
+                let e = run(&app, sql).await.expect_err(sql);
+                assert_eq!(crate::codes::of(&e), code, "{sql}: {e:#}");
+            }
+        })
+        .await
+    }
 }

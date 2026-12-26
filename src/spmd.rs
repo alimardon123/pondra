@@ -2960,7 +2960,7 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
             hashed(whole).then(|| add(exchanges, Exchange { plan: whole.clone(), own: true, whole: false }))?;
             join(&line, Keyed, Keyed, true)
         }),
-        "HashJoinExec" | "CrossJoinExec" | "NestedLoopJoinExec" => join(&line, kids[0], kids[1], false).or_else(|| collected(p, &line, &kids, exchanges)),
+        "HashJoinExec" | "CrossJoinExec" | "NestedLoopJoinExec" | "RangeJoinExec" => join(&line, kids[0], kids[1], false).or_else(|| collected(p, &line, &kids, exchanges)),
         "AsOfJoinExec" => asof(p, &line, &kids, exchanges),
         // (INTERSECT ALL and EXCEPT ALL by counting, `set_all.rs`: each node counts and takes only its own keys' copies, so
         // both sides shuffled by every column; a whole side beside a split one would be counted on every node)
@@ -3017,11 +3017,11 @@ const BY_ROWS_OPS: &[&str] = &[
     "DataSourceExec", "EmptyExec", "PlaceholderRowExec", "ProjectionExec", "FilterExec", "CoalesceBatchesExec",
     "CooperativeExec", "CoalescePartitionsExec", "SortPreservingMergeExec", "RepartitionExec", "UnionExec", "InterleaveExec",
     "UnnestExec", "SortExec", "ReuseExec", "HeldInExec", "HeldOutExec", "LeanExec", "HashJoinExec", "CrossJoinExec",
-    "NestedLoopJoinExec",
+    "NestedLoopJoinExec", "RangeJoinExec",
 ];
 
 /// The aggregates `by_rows` lets through with or without DISTINCT: `count`, `min`, `max` (names as the plan carries them).
-const BY_ROWS_ANY: &[&str] = &["count", "min", "max"];
+const BY_ROWS_ANY: &[&str] = &["count", "min", "max", crate::one_set::NAME]; // (the last: several distinct counts of one column)
 
 /// The aggregates `by_rows` lets through without DISTINCT: `sum` (`fsum.rs`'s, whose DOUBLE sums are order-free), `avg` (its
 /// name is a literal in `avg.rs`), the boolean and bit ones, and the variances and deviations `fvar.rs` registers, under the

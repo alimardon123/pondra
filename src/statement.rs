@@ -672,7 +672,11 @@ pub(crate) fn writes_rows(one: &str) -> bool {
 /// or several statements. Such a statement is answered from a read, and a `pondra sql` process leaves it to a guest that
 /// reads (`node::Guest::Reads`).
 pub(crate) fn plain_statement(one: &str) -> bool {
-    !writes_rows(one) && !crate::write::checkpoint(one) && !routines::runs_procedure(one) && crate::write::parse(one).is_none() && !routines::several(one) && crate::text::control(one).is_none() && !crate::set::is(one) && crate::with_writes::of(one).is_none() && crate::cursors::of(one).is_none()
+    if writes_rows(one) {
+        return false; // (told by its first word, however long it is)
+    }
+    let one = &*crate::text::uncommented(one);
+    !crate::write::checkpoint(one) && !routines::runs_procedure(one) && crate::write::parse(one).is_none() && !routines::several(one) && crate::text::control(one).is_none() && !crate::set::is(one) && crate::with_writes::of(one).is_none() && crate::cursors::of(one).is_none()
 }
 
 /// Does `sql` only read, as `pondra sql` asks it: one plain statement (`single_statement`, `plain_statement`) that locks
@@ -700,8 +704,8 @@ pub(crate) fn leads_first(sql: &str) -> bool {
 }
 
 /// `sql`'s answer with no plan: a point by another column than a key (`by_column`), or a row with its parents' columns (`joined`). None
-/// where a plan answers it: a statement that is neither, a table that isn't the lake's or that the transaction changed, a reader its
-/// rows are filtered or cut for, or a value, a sort or a page that isn't answered so.
+/// where a plan answers it: a statement that is neither, a table that isn't the lake's, a join of one that the transaction changed,
+/// a reader its rows are filtered or cut for, or a value, a sort or a page that isn't answered so.
 pub(crate) async fn unplanned(lake: &crate::store::Lake, sql: &str, params: &crate::engine::Params, scope: &crate::rights::Scope) -> Result<Option<RecordBatch>> {
     use crate::serve::Plan;
     if temp::mentioned(sql) || crate::query::sent() || scope.max_rows().is_some() {
@@ -732,8 +736,13 @@ async fn by_column(lake: &crate::store::Lake, p: &crate::serve::Point, params: &
     }
     let values = asked_values(params);
     let (Some(checks), Some(cut)) = (p.checks(&values), p.cut(&values)) else { return Ok(None) };
-    let Some(upto) = read_point(lake, &p.table).await? else { return Ok(None) };
-    let rows = crate::serve::by_column::rows(lake, p, &checks, cut, upto).await?;
+    let (upto, rows) = match read_point(lake, &p.table).await? {
+        Some(upto) => (upto, crate::serve::by_column::rows(lake, p, &checks, cut, upto, None).await?),
+        None => match crate::txn::met_here(lake, p, &checks, cut).await? {
+            Some((upto, rows)) => (upto, Some(rows)),
+            None => return Ok(None),
+        },
+    };
     if rows.is_some() {
         crate::chosen::note(|| "a lookup by a column's value".into());
         crate::query::read_whole(&p.table);
@@ -1136,7 +1145,10 @@ pub(crate) async fn unreadable(app: &App, read: &str, scope: &crate::rights::Sco
 /// transaction does. (What it takes is listed, not what it refuses, so a statement kind added later is refused until it
 /// is called a read.)
 pub(crate) fn is_write(sql: &str) -> bool {
-    routines::split(sql).iter().any(|one| crate::seq::calls(one) || crate::advisory::calls(one) || !(plain_statement(one) || crate::set::is(one) || crate::vars::change(one).is_some() || crate::cursors::of(one).is_some()))
+    routines::split(sql).iter().any(|one| {
+        let one = &*crate::text::uncommented(one);
+        crate::seq::calls(one) || crate::advisory::calls(one) || !(plain_statement(one) || crate::set::is(one) || crate::vars::change(one).is_some() || crate::cursors::of(one).is_some())
+    })
 }
 
 /// `is_write`, or an EXECUTE of a statement this session prepared that is one (`set::executed`, which reads one statement, so
@@ -2294,6 +2306,17 @@ mod tests {
             assert!(!super::plain_statement(sql) && !super::is_write(sql), "{sql}");
         }
         assert!(super::plain_statement("SELECT 1") && !super::is_write("SELECT 1"));
+    }
+
+    /// A comment beside a statement doesn't change what it is (`text::uncommented`).
+    #[test]
+    fn a_comment_beside_a_statement_leaves_it_what_it_is() {
+        for (sql, plain, write) in [("CHECKPOINT", false, true), ("DO LANGUAGE sql $$ SELECT 1 $$", false, true), ("CALL f()", false, true), ("VACUUM", false, false), ("FETCH 2 FROM c", false, false),
+                                    ("SET a.b = 1", false, false), ("SELECT 1", true, false)] {
+            for sql in [sql.to_string(), format!("/* a /* b */ */ {sql}"), format!("{sql} -- c"), format!("-- a\n{sql} /* c */")] {
+                assert_eq!((super::plain_statement(&sql), super::is_write(&sql)), (plain, write), "{sql}");
+            }
+        }
     }
 
     /// A write of rows is no plain read by its first word, before anything parses it (S2: `one_of` parses it once); a
