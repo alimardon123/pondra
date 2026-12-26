@@ -5,7 +5,7 @@
 
 use crate::branch::{Identity, BRANCH_ENV, IDENTITY};
 use crate::store::{json, Lake};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
 use std::collections::BTreeMap;
@@ -15,6 +15,48 @@ pub(crate) const LOCK: &str = "dl"; // (the apply under way: its number and when
 const STALE_MS: u64 = 120_000;
 
 pub(crate) fn record_key(n: u64) -> String { format!("dp/{n:010}") }
+
+// (stored keys keep the old word, deploy: "dm" and "df" are the lake's format, and a rename must not move them)
+/// A migration a project has run: `dm/project/file`, whose value is the time it ran (a number, as before prints).
+pub(crate) fn migration_key(project: &str, file: &str) -> String { format!("dm/{project}/{file}") }
+
+/// A migration's print beside its key: its fingerprint as written (no values, no secrets), and whether `capture` recorded it.
+pub(crate) fn migration_print_key(project: &str, file: &str) -> String { format!("df/{project}/{file}") }
+
+/// What the lake keeps of a migration's print (`migration_print_key`): `captured` is set when `capture` recorded the file
+/// after the others, which the order rule must not count (it would refuse an earlier migration that is still to run).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub(crate) struct Print {
+    pub(crate) print: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) captured: bool,
+}
+
+/// A migration a project has run, by its file name (`ran`): when it ran, and its print. None for one that ran before prints
+/// were kept, which is never found edited or renamed (invariant 595).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Ran {
+    pub(crate) at_ms: u64,
+    pub(crate) print: Option<String>,
+    pub(crate) captured: bool,
+}
+
+/// Each migration a project has run, by file name, read as `plan` reads an apply's keys: the times (`dm/`) and the prints (`df/`).
+pub(crate) async fn ran(lake: &Lake, project: &str) -> Result<BTreeMap<String, Ran>> {
+    let times = lake.cat.scan_raw(&format!("dm/{project}/"), &format!("dm/{project}0")).await?;
+    let prints = lake.cat.scan_raw(&format!("df/{project}/"), &format!("df/{project}0")).await?;
+    let mut out = BTreeMap::new();
+    for (k, raw) in times {
+        let file = k[4 + project.len()..].to_string(); // (`dm/project/`: the file's name)
+        let at_ms: u64 = serde_json::from_slice(&raw)?;
+        let print: Option<Print> = match prints.get(&migration_print_key(project, &file)) {
+            Some(raw) => Some(serde_json::from_slice(raw)?),
+            None => None,
+        };
+        out.insert(file, Ran { at_ms, print: print.as_ref().map(|p| p.print.clone()), captured: print.is_some_and(|p| p.captured) });
+    }
+    Ok(out)
+}
 
 /// The one rule for a database's environment and project: `asked` (the env an apply names) is bound by the first apply,
 /// and refused for another; `project` (the first project that applies) is recorded when none is. An older release bound
@@ -142,6 +184,48 @@ struct Held {
     alive_ms: u64,
 }
 
+/// A migration's entry, as the caller sends it: its key, its print (none from an older node: `dm/` alone), `was` when the file is
+/// a rename of one that ran (the old name), and `captured` (`capture` recorded it).
+#[derive(Deserialize)]
+struct Entry {
+    migration: String,
+    #[serde(default)]
+    print: Option<String>,
+    #[serde(default)]
+    was: Option<String>,
+    #[serde(default)]
+    captured: bool,
+}
+
+/// Leader: a migration ran (or is recorded, a new database's or a rename's). Its key and print are written in this one commit,
+/// the print's key derived from the migration's here, never taken from the caller. A rename (`was`) moves both keys to the new
+/// name with the old one's time, and deletes the old keys in the same commit: the old name can't be run again.
+async fn migration(lake: &Lake, e: Entry, now: u64) -> Result<Value> {
+    let key = e.migration.clone();
+    let (project, file) = key[3..].split_once('/').context("a migration's key is dm/project/file")?;
+    let mut at = now;
+    let mut captured = e.captured;
+    let mut gone: Vec<String> = vec![];
+    if let Some(was) = e.was.as_deref() {
+        ensure!(!was.contains('/') && was != file, "migrations/{file} can only be renamed from another file's name");
+        let old = migration_key(project, was);
+        let old_print = migration_print_key(project, was);
+        if let Some(t) = lake.cat.get::<u64>(&old).await? {
+            (at, gone) = (t, vec![old]);
+        }
+        if let Some(p) = lake.cat.get::<Print>(&old_print).await? {
+            captured |= p.captured; // (a file `capture` recorded stays one: the order rule still doesn't count it)
+            gone.push(old_print);
+        }
+    }
+    let mut puts = vec![(key.clone(), json(&at))];
+    if let Some(print) = e.print {
+        puts.push((migration_print_key(project, file), json(&Print { print, captured })));
+    }
+    lake.cat.commit(puts, &gone).await?;
+    Ok(j!({"migration": key}))
+}
+
 /// Leader, under the lake's lock: an apply's entry. A claim (`claim`) takes the next number when
 /// the newest apply is still `after` and none is under way; else it writes the record, a
 /// migration done, or that the apply under way is alive. Its answer names the number `deploy`: nodes send
@@ -149,10 +233,10 @@ struct Held {
 pub async fn keep(lake: &Lake, claim: bool, after: u64, record: &[u8]) -> Result<Value> {
     let now = crate::log::now_ms();
     let v: Value = serde_json::from_slice(record)?;
-    if let Some(k) = v["migration"].as_str() {
-        ensure!(k.starts_with("dm/"), "not a migration's entry");
-        lake.cat.commit(vec![(k.to_string(), json(&now))], &[]).await?;
-        return Ok(j!({"migration": k}));
+    if v.get("migration").is_some() {
+        let e: Entry = serde_json::from_value(v)?;
+        ensure!(e.migration.starts_with("dm/"), "not a migration's entry");
+        return migration(lake, e, now).await;
     }
     let mut r: Record = serde_json::from_value(v)?;
     if r.status == "alive" {

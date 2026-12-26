@@ -253,6 +253,23 @@ def _project_files(folder):
     return out
 
 
+def _secrets_read(toml, env):
+    """`_secrets`'s table where Python has no tomllib (before 3.11): under its own header, or in its section as
+    `secrets = { a = "…" }` or `secrets.a = "…"`, as TOML writes one."""
+    lines = [line.split("#", 1)[0].strip() for line in toml.splitlines()]
+    header = lambda line: re.sub(r"""[\s"'\[\]]""", "", line)
+    declared = {header(line).split(".")[1] for line in lines if line.startswith("[") and header(line).startswith("env.")}
+    own = f"env.{env}" if env in declared else ("branch" if env != "prod" else None)
+    table, section = {}, ""
+    for line in lines:
+        if line.startswith("["):
+            section = header(line)
+        inline = re.fullmatch(r"secrets\s*(?:=\s*\{(.*)\}|\.\s*(.*))", line) if section == own else None
+        pairs = line if section == f"{own}.secrets" else (inline and (inline.group(1) or inline.group(2))) or ""
+        table.update(re.findall(r'([\w-]+)"?\s*=\s*"([^"]*)"', pairs))
+    return table
+
+
 def _secrets(toml, env):
     """The `secrets` of the environment `env` is sent as: its own `[env.NAME.secrets]`, or `[branch.secrets]` for a branch
     (a name pondra.toml declares no environment for; prod is never one). Each name's value is read from the environment
@@ -266,19 +283,8 @@ def _secrets(toml, env):
         envs = doc.get("env", {})
         section = envs[env] if env in envs else (doc.get("branch", {}) if env != "prod" else {})
         table = section.get("secrets", {})
-    else:  # (no tomllib before 3.11: the `secrets` table is read as its `name = "value"` lines, from its header)
-        headers = [line.split("#", 1)[0].strip().strip("[] ") for line in toml.splitlines() if line.split("#", 1)[0].strip().startswith("[")]
-        declared = {h[len("env."):].split(".")[0] for h in headers if h.startswith("env.")}
-        want = f"env.{env}.secrets" if env in declared else ("branch.secrets" if env != "prod" else None)
-        table, inside = {}, False
-        for line in toml.splitlines():
-            line = line.split("#", 1)[0].strip()
-            if line.startswith("["):
-                inside = line.strip("[] ") == want
-            elif inside:
-                pair = re.fullmatch(r'([\w-]+)\s*=\s*"([^"]*)"', line)
-                if pair:
-                    table[pair.group(1)] = pair.group(2)
+    else:
+        table = _secrets_read(toml, env)
     out = {}
     for name, source in table.items():
         if not str(source).startswith("env:"):

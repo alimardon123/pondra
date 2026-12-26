@@ -114,15 +114,16 @@ async function projectFiles(folder) {
 function secretsOf(toml, env) {
   if (!env) return {};
   const lines = toml.split("\n").map((line) => line.replace(/#.*$/, "").trim());
-  const header = (text) => text.replace(/^\[+|\]+$/g, "").trim();
-  const declared = new Set(lines.filter((t) => t.startsWith("[env.")).map((t) => header(t).slice("env.".length).split(".")[0]));
-  const want = declared.has(env) ? `env.${env}.secrets` : env !== "prod" ? "branch.secrets" : null;
+  const header = (text) => text.replace(/^\[+|\]+$/g, "").replace(/[\s"']/g, "");
+  const declared = new Set(lines.map((t) => t.startsWith("[") && header(t).match(/^env\.([^.]+)/)?.[1]));
+  const own = declared.has(env) ? `env.${env}` : env !== "prod" ? "branch" : null;
   const table = {};
-  let inside = false;
+  let section = "";
+  // (as TOML writes a table: under its own header, or in its section as `secrets = { a = "…" }` or `secrets.a = "…"`)
   for (const text of lines) {
-    if (text.startsWith("[")) inside = header(text) === want;
-    const pair = inside && text.match(/^([\w-]+)\s*=\s*"([^"]*)"$/);
-    if (pair) table[pair[1]] = pair[2];
+    if (text.startsWith("[")) section = header(text);
+    const pairs = section === `${own}.secrets` ? text : section === own ? text.match(/^secrets\s*(?:=\s*\{(.*)\}|\.\s*(.*))$/)?.slice(1).find(Boolean) : "";
+    for (const [, name, value] of (pairs ?? "").matchAll(/([\w-]+)"?\s*=\s*"([^"]*)"/g)) table[name] = value;
   }
   const vars = globalThis.process.env;
   const out = {};

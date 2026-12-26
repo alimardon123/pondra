@@ -4,7 +4,7 @@
 //! door that makes a branch's database: `pondra branch` and `pondra apply` on the command line (`project.rs`, `ci.rs`),
 //! and the console's `git_checkout` of a branch (`git.rs`, W24), so a branch is the same pair of a Git branch and a
 //! database whichever door starts it.
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{ensure, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -110,7 +110,7 @@ fn parse_error(e: &toml::de::Error) -> anyhow::Error {
     let field = ticks.next().unwrap_or_default();
     let expected: Vec<&str> = ticks.collect();
     if !msg.starts_with("unknown field") || field.is_empty() {
-        return anyhow!("pondra.toml: {text}");
+        return crate::codes::coded("22023", format!("pondra.toml: {text}"));
     }
     match hint(field, &expected) {
         Some(h) => crate::codes::coded("22023", format!("pondra.toml: {text}\n{h}")),
@@ -134,13 +134,15 @@ fn hint(field: &str, expected: &[&str]) -> Option<String> {
 /// or `=` and 1 to 3 numbers (missing ones are 0; anything from `-` on is dropped, as a pre-release is the version's
 /// own). Pure: `version` is the running Pondra's. A malformed range is refused by name.
 pub(crate) fn in_range(range: &str, version: &str) -> Result<bool> {
+    let wrong = |what: String| crate::codes::coded("22023", format!("pondra.toml's [project] pondra: {what}"));
     let want = |text: &str| -> Result<[u64; 3]> {
+        let not_one = || wrong(format!("{text:?} is not a version (1 to 3 numbers, as 0.95)"));
         let core = text.split('-').next().unwrap_or_default();
         let parts: Vec<&str> = core.split('.').collect();
-        ensure!(!core.is_empty() && parts.len() <= 3, "pondra.toml's [project] pondra: {text:?} is not a version (1 to 3 numbers, as 0.95)");
+        ensure!(!core.is_empty() && parts.len() <= 3, not_one());
         let mut out = [0u64; 3];
         for (i, p) in parts.iter().enumerate() {
-            out[i] = p.parse().map_err(|_| anyhow!("pondra.toml's [project] pondra: {text:?} is not a version (1 to 3 numbers, as 0.95)"))?;
+            out[i] = p.parse().map_err(|_| not_one())?;
         }
         Ok(out)
     };
@@ -148,7 +150,7 @@ pub(crate) fn in_range(range: &str, version: &str) -> Result<bool> {
     let mut all = true;
     for part in range.split(',').map(str::trim) {
         let (op, rest) = ["<=", ">=", "<", ">", "="].iter().find_map(|op| part.strip_prefix(op).map(|r| (*op, r))).ok_or_else(|| {
-            anyhow!("pondra.toml's [project] pondra: {part:?} needs an operator: >=, >, <=, <, or = and a version, as >=0.95, <1.0")
+            wrong(format!("{part:?} needs an operator: >=, >, <=, <, or = and a version, as >=0.95, <1.0"))
         })?;
         let n = want(rest.trim())?;
         all &= match op {
