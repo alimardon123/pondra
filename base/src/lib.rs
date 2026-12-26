@@ -50,6 +50,8 @@ pub mod lake_state;
 pub mod column;
 // The moment a statement runs at, and the clock's (`now()`, `clock_timestamp()`), in microseconds.
 pub mod moment;
+// What a zone's rules and the calendar answer for each row of a column, asked once for the rows that share the answer.
+pub mod zone_clock;
 // A value made once beside what it is made from (a table entry's rules and column list).
 pub mod memo;
 // The one walk of the SQL tree (every module's walks go through it: `walk.rs`).

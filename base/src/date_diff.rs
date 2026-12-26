@@ -6,7 +6,8 @@
 
 use crate::codes::refused;
 use crate::columnar;
-use crate::date_trunc::{cut_in_zone, first_of, is_utc, year_and_month, Part as Cut};
+use crate::date_trunc::{begins, first_of, is_utc, year_and_month, Cuts, Part as Cut};
+use crate::zone_clock::Clock;
 use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray, Int64Array, StructArray};
 use datafusion::arrow::buffer::NullBuffer;
@@ -125,9 +126,7 @@ fn whole_months(a: i64, b: i64, each: i64) -> i64 {
         (year * 12 + month - 1, day - first_of(year, month), x.rem_euclid(each))
     };
     let ((from, day, time), (to, last_day, last_time)) = (at(a), at(b));
-    let next = to + 1;
-    let days = first_of(next.div_euclid(12), next.rem_euclid(12) + 1) - first_of(to.div_euclid(12), to.rem_euclid(12) + 1);
-    let (there, held) = ((last_day, last_time), (day.min(days - 1), time));
+    let (there, held) = ((last_day, last_time), (day.min(begins(to + 1) - begins(to) - 1), time));
     to - from - i64::from(b >= a && there < held) + i64::from(b < a && there > held)
 }
 
@@ -167,10 +166,14 @@ fn between(part: Part, whole: bool, a: &ArrayRef, b: &ArrayRef) -> Result<ArrayR
     match (zone, part) {
         // (what a day has many of is as long in every zone, but an hour begins where the zone's does: at half past in Kolkata)
         (Some(zone), Part::Even(HOUR)) if !whole => {
-            let begun = |x: Int64Array| x.try_unary::<_, Int64Type, _>(|at| cut_in_zone(Cut::Even(1_000 * HOUR), at, SECOND, zone).ok_or_else(|| refused("22008", "timestamp out of range")));
+            let mut hours = Cuts::of(Cut::Even(1_000 * HOUR), zone);
+            let mut begun = |x: Int64Array| columnar::each_of(&x, |at| hours.cut(at, SECOND).ok_or_else(|| refused("22008", "timestamp out of range")));
             return Ok(Arc::new(binary::<_, _, _, Int64Type>(&begun(a)?, &begun(b)?, |a, b| (b - a) / HOUR)?));
         }
-        (Some(zone), part) if !matches!(part, Part::Even(n) if n < DAY) => [a, b] = [local(a, zone)?, local(b, zone)?],
+        (Some(zone), part) if !matches!(part, Part::Even(n) if n < DAY) => {
+            let mut clock = Clock::of(zone);
+            [a, b] = [local(a, &mut clock)?, local(b, &mut clock)?];
+        }
         _ => {}
     }
     let of = |f: &dyn Fn(i64, i64) -> i64| binary::<_, _, _, Int64Type>(&a, &b, f);
@@ -187,13 +190,9 @@ fn between(part: Part, whole: bool, a: &ArrayRef, b: &ArrayRef) -> Result<ArrayR
     }))
 }
 
-/// Moments as `zone`'s clocks show them.
-fn local(x: Int64Array, zone: Tz) -> Result<Int64Array> {
-    use chrono::{DateTime, Offset, TimeZone};
-    x.try_unary(|at| {
-        let utc = DateTime::from_timestamp(at.div_euclid(SECOND), 0).ok_or_else(|| refused("22008", "timestamp out of range"))?;
-        Ok(at + i64::from(zone.offset_from_utc_datetime(&utc.naive_utc()).fix().local_minus_utc()) * SECOND)
-    })
+/// Moments as a zone's `clock` shows them.
+fn local(x: Int64Array, clock: &mut Clock) -> Result<Int64Array> {
+    columnar::each_of(&x, |at| Ok(at + clock.at(at.div_euclid(SECOND)).ok_or_else(|| refused("22008", "timestamp out of range"))? * SECOND))
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]

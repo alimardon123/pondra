@@ -87,6 +87,7 @@ pub fn cast_as(c: &ArrayRef, to: &DataType, lenient: bool) -> Result<ArrayRef> {
         t if is_text(from) && own(t).is_some() => return own(t).map_or_else(|| Ok(c.clone()), |t| crate::column_sql::into(t, c, lenient).map_err(crate::codes::for_datafusion)),
         t if is_text(from) && spelling(t).is_some() => spelling(t).map_or_else(|| Ok(c.clone()), |s| s.texts(c, lenient))?,
         t if is_text(from) && (t.is_integer() || t.is_decimal()) => crate::radix::texts(c, t.is_decimal()),
+        t if pondra_base::date_trunc::is_day_of(from, t) => return into(c, t), // (each is one: a TRY_CAST's too)
         t if lenient && crate::narrowed::misses(from, t) => return crate::narrowed::told(c, t), // (else `into` below does it)
         t if is_text(t) && crate::casts::own_text(from) => crate::casts::texts(c)?,
         _ => parts(c, to, lenient)?,
