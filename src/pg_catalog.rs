@@ -3310,7 +3310,7 @@ struct Rewriter<'a> {
     schema: &'a str, // (the session's current schema: `current_schema()`)
     aliases: Aliases,
     tableoids: bool, // (does the statement name `tableoid`?)
-    keeps: crate::path::Keeps, // (which `current_*` stay words where it is now: a view's are its reader's, not its maker's)
+    keeps: crate::path::Keeping, // (which `current_*` stay words where it is now: a view's are its reader's, not its maker's)
 }
 
 impl Rewriter<'_> {
@@ -3874,12 +3874,12 @@ impl VisitorMut for Rewriter<'_> {
     type Break = ();
 
     fn pre_visit_statement(&mut self, s: &mut ast::Statement) -> ControlFlow<()> {
-        self.keeps = crate::path::keeps(s); // (a PREPARE's and an EXPLAIN's own statement too, inside it)
+        self.keeps.enter(s); // (a PREPARE's and an EXPLAIN's own statement too, inside it)
         ControlFlow::Continue(())
     }
 
     fn post_visit_statement(&mut self, _: &mut ast::Statement) -> ControlFlow<()> {
-        self.keeps = Default::default();
+        self.keeps.leave();
         ControlFlow::Continue(())
     }
 
@@ -4198,7 +4198,7 @@ impl VisitorMut for Rewriter<'_> {
                 }
             }
             // (`current_role`, which sqlparser reads as a name, not a call: who signed in, as `current_user` is)
-            ast::Expr::Identifier(i) if self.keeps == crate::path::Keeps::None && i.quote_style.is_none() && i.value.eq_ignore_ascii_case("current_role") => Some(ast::Expr::Value(ast::Value::SingleQuotedString(self.user.to_string()).into())),
+            ast::Expr::Identifier(i) if self.keeps.now() == crate::path::Keeps::None && i.quote_style.is_none() && i.value.eq_ignore_ascii_case("current_role") => Some(ast::Expr::Value(ast::Value::SingleQuotedString(self.user.to_string()).into())),
             ast::Expr::Function(f) if f.name.to_string().to_lowercase().ends_with("_pg_expandarray") => match &f.args {
                 ast::FunctionArguments::List(l) => l.args.first().and_then(|a| expr(&format!("unnest({})", crate::text::print(a)))),
                 _ => None,
@@ -4238,13 +4238,13 @@ impl VisitorMut for Rewriter<'_> {
                 };
                 match Some(called) {
                     // (whoever's it is later: the word itself, a bare `user` too, which is a column's name in Pondra's own SQL)
-                    Some("current_user" | "session_user" | "current_role" | "user") if bare && self.keeps != crate::path::Keeps::None => {
+                    Some("current_user" | "session_user" | "current_role" | "user") if bare && self.keeps.now() != crate::path::Keeps::None => {
                         if called == "user" {
                             f.name = ast::ObjectName::from(vec![ast::Ident::new("current_user")]);
                         }
                         None
                     }
-                    Some("current_schema") if self.keeps == crate::path::Keeps::All => None,
+                    Some("current_schema") if self.keeps.now() == crate::path::Keeps::All => None,
                     Some("current_user" | "session_user" | "current_role" | "user") if bare => Some(ast::Expr::Value(ast::Value::SingleQuotedString(self.user.to_string()).into())),
                     // (beside `unnest(a)` in a select list, each element's place: zipped, as Postgres does. A vector's from 0)
                     Some("generate_subscripts") => first.and_then(|a| {
@@ -4364,6 +4364,12 @@ mod tests {
         assert_eq!(r("CREATE TABLE t (who TEXT DEFAULT user, CHECK (who <> current_user))"), "CREATE TABLE t (who TEXT DEFAULT current_user, CHECK (who <> current_user))");
         assert_eq!(r("CREATE TABLE t AS SELECT current_user AS who; SELECT current_user"), "CREATE TABLE t AS SELECT 'ann' AS who; SELECT 'ann' AS current_user");
         assert_eq!(r("CREATE MATERIALIZED VIEW m AS SELECT * FROM t WHERE owner = current_user"), "CREATE MATERIALIZED VIEW m AS SELECT * FROM t WHERE owner = 'ann'");
+        // (what others read by or run later is not the writer's either, whether it parses here or not)
+        for sql in ["GRANT SELECT ON t TO bob WHERE owner = current_user", "CREATE PROCEDURE p() AS INSERT INTO log VALUES (current_user)", "CREATE PROCEDURE p AS BEGIN INSERT INTO log VALUES (current_user); END",
+            "CREATE OR REPLACE PROCEDURE p() AS BEGIN UPDATE t SET by = session_user WHERE id = 1; SELECT current_user; END", "ALTER VIEW v AS SELECT current_user AS me", "CREATE OR REPLACE VIEW v AS SELECT current_user AS me"] {
+            let kept = r(sql);
+            assert!(!kept.contains("'ann'"), "{kept}");
+        }
         // a sequence's name cast to regclass is its name
         assert_eq!(r("SELECT nextval('s'::regclass), pg_catalog.setval('public.s'::regclass, 3, true)"), "SELECT nextval('s'), setval('public.s', 3, true)");
         assert_eq!(r("ALTER TABLE t ALTER COLUMN id SET DEFAULT nextval('t_id_seq'::regclass)"), "ALTER TABLE t ALTER COLUMN id SET DEFAULT nextval('t_id_seq')");
