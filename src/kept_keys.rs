@@ -15,8 +15,10 @@
 //! of the rows is let go after `TRIAL` of them, and one whose bits the query's memory has no room for isn't begun. A filter
 //! right above a narrow scan and the lookup take turns, whichever is less work first (`unread::First`).
 //!
-//! No row the join would keep is dropped: the bits are its own keys', a NULL has none (a join where NULLs meet isn't
-//! asked, nor a NOT IN's, which a NULL alone empties), and only a key that is the scan's column as it is counts. Only a
+//! No row the join would keep is dropped: the bits are its own keys', a NULL has none (where NULLs meet, as in the join by
+//! which a view's run reads its changed keys' rows, a build side that has a NULL tells nothing; a NOT IN's join, which a
+//! NULL alone empties, isn't asked), and only a key that is the scan's column as it is counts. Of a join on several
+//! columns each may be looked up: the row it keeps has them all. Only a
 //! join that builds one table is asked (`CollectLeft`): its probe side is read once that is built. The plan's text is as
 //! it was (`shown`). A plan run again from the start, as a recursive query's step is each round, tells and looks up nothing.
 use crate::in_turn::Kept;
@@ -232,22 +234,22 @@ impl Lookups {
     pub fn cut(&self, b: &Unread, kept: Kept) -> Kept { self.0.iter().fold(kept, |kept, (c, keys)| keys.cut(&b.cells[*c], b.rows, kept)) }
 }
 
-/// A join's build side, which sets the bits of its keys for the scans that look them up as the join reads it.
+/// A join's build side, which sets the bits of its keys, `to` each the scans that look it up, as the join reads it.
 #[derive(Debug)]
 struct Tells {
     build: Arc<dyn ExecutionPlan>,
-    key: Arc<dyn PhysicalExpr>,
-    to: Vec<Arc<KeptKeys>>,
+    to: Vec<(Arc<dyn PhysicalExpr>, Vec<Arc<KeptKeys>>)>,
+    nulls: bool, // (NULLs meet in the join: a key that has one isn't told)
 }
 
 impl Runs for Tells {
     fn again(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> {
-        Ok(Some(Arc::new(Tells { build: plan.clone(), key: self.key.clone(), to: self.to.clone() })))
+        Ok(Some(Arc::new(Tells { build: plan.clone(), to: self.to.clone(), nulls: self.nulls })))
     }
 
     /// (Its rows may be others now, and the bits are of those it had.)
     fn reset(&self, _: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> {
-        self.to.iter().for_each(|keys| keys.let_go());
+        self.to.iter().flat_map(|(_, to)| to).for_each(|keys| keys.let_go());
         Ok(None)
     }
 
@@ -256,19 +258,20 @@ impl Runs for Tells {
         if build.output_partitioning().partition_count() != 1 {
             return Ok(rows); // (no join that is asked reads it in parts: this one's end is not every key's)
         }
-        let mut to: Vec<_> = self.to.iter().filter_map(|keys| Some((keys.clone(), Bits::new(keys.span, &ctx)?))).collect();
-        let key = self.key.clone();
+        let told = |to: &[Arc<KeptKeys>]| to.iter().filter_map(|keys| Some((keys.clone(), Bits::new(keys.span, &ctx)?))).collect::<Vec<_>>();
+        let mut to: Vec<_> = self.to.iter().map(|(key, to)| (key.clone(), told(to))).collect();
+        let nulls = self.nulls;
         let schema = rows.schema();
         let told = futures::stream::poll_fn(move |cx| {
             let got = std::task::ready!(rows.poll_next_unpin(cx));
             match &got {
-                Some(Ok(b)) if !to.is_empty() => {
-                    let read = key.evaluate(b).and_then(|k| k.into_array(b.num_rows()));
-                    to.retain_mut(|(keys, bits)| read.as_ref().is_ok_and(|read| bits.set(read, keys.least))); // (an error is the join's to say)
-                }
-                Some(Ok(_)) => {}
+                Some(Ok(b)) => to.retain_mut(|(key, to)| {
+                    let read = key.evaluate(b).and_then(|k| k.into_array(b.num_rows())).ok().filter(|read| !nulls || read.null_count() == 0);
+                    to.retain_mut(|(keys, bits)| read.as_ref().is_some_and(|read| bits.set(read, keys.least))); // (an error is the join's to say)
+                    !to.is_empty()
+                }),
                 Some(Err(_)) => to.clear(),
-                None => to.drain(..).for_each(|(keys, bits)| _ = keys.bits.set(bits)),
+                None => to.drain(..).flat_map(|(_, to)| to).for_each(|(keys, bits)| _ = keys.bits.set(bits)),
             }
             Poll::Ready(got)
         });
@@ -330,7 +333,7 @@ impl crate::optimize::PhysicalLooks for KeysInScan {
 /// Whether `j` keeps no row of its probe side whose key its build side hasn't, and reads that first, whole. (Not one that
 /// stops at so many rows, a LIMIT's: the scan gathers a batch of rows left before it hands any up.)
 fn asks(j: &HashJoinExec) -> bool {
-    j.fetch().is_none() && *j.partition_mode() == PartitionMode::CollectLeft && j.join_type().on_lr_is_preserved().1 && j.null_equality() == NullEquality::NullEqualsNothing && !j.null_aware
+    j.fetch().is_none() && *j.partition_mode() == PartitionMode::CollectLeft && j.join_type().on_lr_is_preserved().1 && !j.null_aware
 }
 
 impl PhysicalOptimizerRule for KeysInScan {
@@ -340,12 +343,18 @@ impl PhysicalOptimizerRule for KeysInScan {
         }
         crate::optimize::execs_up(plan, &mut |p| {
             let Some(j) = p.downcast_ref::<HashJoinExec>().filter(|j| asks(j)) else { return Ok(Transformed::no(p)) };
-            let [(key, probed)] = j.on() else { return Ok(Transformed::no(p)) };
-            let Some(column) = column(probed) else { return Ok(Transformed::no(p)) };
-            let join = Asks::of(&p);
-            let Some(probe) = below(j.right(), column, &|scan, c| crate::unread::asked(scan, c, &join), false)? else { return Ok(Transformed::no(p)) };
+            let (mut probe, mut to) = (j.right().clone(), vec![]);
+            for (key, probed) in j.on() {
+                let (Some(column), join) = (column(probed), Asks::of(&p)) else { continue };
+                if let Some(asked) = below(&probe, column, &|scan, c| crate::unread::asked(scan, c, &join), false)? {
+                    (probe, to) = (asked, [to, vec![(key.clone(), join.to.take())]].concat());
+                }
+            }
+            if to.is_empty() {
+                return Ok(Transformed::no(p));
+            }
             let build = j.left().clone();
-            let tells = Tells { build: build.clone(), key: key.clone(), to: join.to.take() };
+            let tells = Tells { build: build.clone(), to, nulls: j.null_equality() == NullEquality::NullEqualsNull };
             Ok(Transformed::yes(replace_children_if_necessary(p.clone(), vec![ShownExec::over(build, Some(Arc::new(tells))), probe])?))
         })
         .data()
@@ -601,6 +610,11 @@ mod tests {
             ("SELECT count(*), min(i), min(p) FROM t WHERE k NOT IN (SELECT k FROM dim WHERE k IS NOT NULL)", false),
             ("SELECT count(*), min(i), min(p) FROM t WHERE NOT EXISTS (SELECT 1 FROM dim WHERE dim.k = t.k)", false),
             ("SELECT t.i, t.p, dim.name FROM t JOIN dim ON t.k IS NOT DISTINCT FROM dim.k", false), // (a NULL key meets a NULL)
+            ("SELECT t.i, t.p, d.name FROM t JOIN (SELECT * FROM dim WHERE k IS NOT NULL) d ON t.k IS NOT DISTINCT FROM d.k", true), // (none is there)
+            ("SELECT i, p, k FROM t WHERE EXISTS (SELECT 1 FROM (SELECT * FROM dim WHERE k IS NOT NULL) d WHERE d.k IS NOT DISTINCT FROM t.k)", true),
+            ("SELECT t.i, t.p, t.s FROM t JOIN dim ON t.k = dim.k AND t.s = dim.name", true), // (each of its columns)
+            ("SELECT t.i, t.p, t.s FROM t JOIN dim ON t.s = dim.name AND t.k = dim.k", true),
+            ("SELECT t.i, t.p, t.s FROM t JOIN (SELECT * FROM dim WHERE name < 20) d ON (t.k IS NOT DISTINCT FROM d.k) AND (t.s IS NOT DISTINCT FROM d.name)", true), // (by `name`)
             ("SELECT count(*), sum(p) FROM t JOIN all_k USING (k)", false), // (every key)
             ("WITH RECURSIVE r(id) AS (SELECT CAST(13 AS BIGINT) UNION ALL SELECT t.i + 13 FROM r JOIN t ON t.k = r.id WHERE t.p < 3 AND r.id < 2000) SELECT * FROM r", false),
         ] {
