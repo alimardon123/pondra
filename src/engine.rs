@@ -892,26 +892,24 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
     let asked = stmt.as_ref().ok().filter(|_| crate::outer_totals::wanted(sql)).and_then(|s| {
         crate::outer_totals::asked(s, &|name: &str| state.aggregate_functions().get(name).map(|f| f.name().to_string()))
     });
-    let grouped = stmt.as_ref().ok().filter(|_| crate::whole_groups::wanted(sql)).and_then(crate::whole_groups::whole);
-    let planned = match (stmt, grouped) {
-        (Ok(stmt), Some(grouped)) => Box::pin(grouped.planned(state, stmt)).await,
-        (Ok(stmt), None) => state.statement_to_plan(stmt).await,
-        (Err(e), _) => Err(e),
+    let plan_of = |stmt| crate::whole_groups::planned(state, sql, stmt);
+    // (of two refusals the first is the one given, but where the second says what to write)
+    let given = |refused, e| if crate::whole_groups::refused(&e) { e } else { refused };
+    let planned = match stmt {
+        Ok(stmt) => plan_of(stmt).await,
+        Err(e) => Err(e),
     };
     let planned = match planned {
         // (only once it is refused, so a VALUES whose rows agree costs nothing for it)
         Err(refused) if again && crate::untyped::mixed(&refused.to_string()) => match whole(read().0)? {
-            Ok(stmt) => Box::pin(crate::untyped::values(state, stmt, refused)).await,
+            Ok(stmt) => Box::pin(crate::untyped::values(state, sql, stmt, refused)).await,
             Err(_) => Err(refused), // (it parsed before)
         },
         // (a name the planner reads as a column, which a FROM item of that name is as a row: Postgres's, `whole_rows`)
         Err(refused) if crate::whole_rows::refused(&refused.to_string()) => {
             let mut stmt = whole(read().0)??;
             match crate::whole_rows::written(state, &mut stmt, &refused.to_string()).await {
-                true => match state.statement_to_plan(stmt).await {
-                    Ok(plan) => Ok(plan),
-                    Err(_) => Err(refused), // (the first refusal is the one given)
-                },
+                true => plan_of(stmt).await.map_err(|e| given(refused, e)),
                 false => Err(refused),
             }
         }
@@ -919,13 +917,13 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
         Err(refused) if crate::friendly::alike(&refused.to_string()) => {
             let mut stmt = whole(read().0)??;
             let mut planned = match crate::untyped::tree(&mut stmt).map(crate::friendly::named_apart).transpose()? {
-                Some(true) => Box::pin(state.statement_to_plan(stmt.clone())).await,
+                Some(true) => plan_of(stmt.clone()).await,
                 _ => Err(refused),
             };
             // (or an item and a column a `*` gives, one name a refusal: `star_names`)
             while let Err(refused) = &planned {
                 match crate::untyped::tree(&mut stmt).map(|s| crate::star_names::apart(s, refused)).transpose()? {
-                    Some(true) => planned = Box::pin(state.statement_to_plan(stmt.clone())).await,
+                    Some(true) => planned = plan_of(stmt.clone()).await,
                     _ => break,
                 }
             }
@@ -935,7 +933,7 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
         Err(refused) if crate::true_keys::ungrouped(&refused.to_string()) => {
             let mut told = state.clone();
             told.register_relation_planner(Arc::new(crate::true_keys::Keyed::of(sql)))?;
-            Box::pin(told.statement_to_plan(whole(read().0)??)).await.map_err(|_| refused) // (the first refusal is the one given)
+            crate::whole_groups::planned(&told, sql, whole(read().0)??).await.map_err(|e| given(refused, e))
         }
         // (a quoted number where a number belongs, `round(x, '2')`: written as a number, and planned once more: `quoted_numbers`)
         Err(refused) if crate::quoted_numbers::wanted(sql) => {
@@ -945,7 +943,7 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
                     // (a rewrite that gives two columns one name, `abs('2'), abs(2)` written `abs(2), abs(2)`, names them apart as
                     // the alike case above does)
                     crate::untyped::tree(&mut stmt).map(crate::friendly::named_apart).transpose()?;
-                    Box::pin(state.statement_to_plan(stmt)).await.map_err(|_| refused) // (the first refusal is the one given)
+                    plan_of(stmt).await.map_err(|e| given(refused, e))
                 }
                 false => Err(refused),
             }

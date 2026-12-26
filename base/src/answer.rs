@@ -1479,14 +1479,20 @@ pub fn compact(b: RecordBatch) -> RecordBatch {
 /// name would be held a thousand times.
 pub fn few_names(b: RecordBatch) -> RecordBatch { leaner(b, Lean::Named) }
 
+/// A column that names no buffer but those its own strings lie in, each once; None: it is so already. For a slice of a column
+/// put together of many, whose list has every buffer of the whole. (No string is copied: one that many rows name stays one.)
+pub fn own_names(c: &ArrayRef) -> Option<ArrayRef> { lean_column(c, Lean::Held) }
+
 /// The buffers a column may name in a batch before `few_names` looks at them.
 const FEW: usize = 16;
 
-/// What makes a column of views lean: only its own rows' strings (`compact`), or few names (`few_names`).
+/// What makes a column of views lean: only its own rows' strings (`compact`), few names (`few_names`), or no name but of a buffer
+/// that holds some of them (`own_names`).
 #[derive(Clone, Copy)]
 enum Lean {
     Own,
     Named,
+    Held,
 }
 
 /// `b` with its columns lean.
@@ -1533,16 +1539,30 @@ fn lean_column(c: &ArrayRef, how: Lean) -> Option<ArrayRef> {
 }
 
 /// A column of views made lean: its own rows' strings copied out where its buffers mostly hold others' (`Lean::Own`), or
-/// where they are short and in many buffers (`Lean::Named`), else each buffer named once. None: it is so already. (Batches put end to end name a buffer they share once a batch, and views read out
+/// where they are short and in many buffers (`Lean::Named`), else each buffer named once, and only one that holds some
+/// (`Lean::Held`). None: it is so already. (Batches put end to end name a buffer they share once a batch, and views read out
 /// of them name them all: 25 batches, 25 times, and each join that gathers another's rows 25 times that. The fifth named
 /// one page 390,000 times in each batch it handed up.)
 fn lean<T: datafusion::arrow::datatypes::ByteViewType>(v: &datafusion::arrow::array::GenericByteViewArray<T>, how: Lean) -> Option<datafusion::arrow::array::GenericByteViewArray<T>> {
     use datafusion::arrow::array::{Array, ByteView, GenericByteViewArray};
-    if v.data_buffers().len() <= if matches!(how, Lean::Named) { FEW } else { 0 } {
+    let few = match how {
+        Lean::Own => 0,
+        Lean::Named => FEW,
+        Lean::Held => 1,
+    };
+    if v.data_buffers().len() <= few {
         return None;
     }
+    let mut holds = vec![!matches!(how, Lean::Held); v.data_buffers().len()];
+    if matches!(how, Lean::Held) {
+        v.views().iter().map(|v| ByteView::from(*v)).filter(|v| v.length > 12).for_each(|v| holds[v.buffer_index as usize] = true);
+    }
     let (mut once, mut places, mut seen) = (vec![], Vec::with_capacity(v.data_buffers().len()), std::collections::HashMap::new());
-    for b in v.data_buffers() {
+    for (b, holds) in v.data_buffers().iter().zip(holds) {
+        if !holds {
+            places.push(0); // (no view asks for it)
+            continue;
+        }
         places.push(*seen.entry((b.as_ptr() as usize, b.len())).or_insert_with(|| {
             once.push(b.clone());
             once.len() as u32 - 1
@@ -1552,6 +1572,7 @@ fn lean<T: datafusion::arrow::datatypes::ByteViewType>(v: &datafusion::arrow::ar
     let copied = match how {
         Lean::Own => once.iter().map(|b| b.len()).sum::<usize>() > 2 * used + (8 << 10),
         Lean::Named => once.len() > FEW && used <= 64 * v.len(),
+        Lean::Held => false,
     };
     if used == 0 || copied {
         return Some(v.gc());
@@ -1891,6 +1912,10 @@ mod tests {
         assert_eq!(named(&concat_batches(&a.schema(), vec![&a; 20]).unwrap()), 1);
         let many = |wide: usize| concat_batches(&a.schema(), &(0..20).map(|i| batch(vec![Some(format!("{i:0wide$}"))])).collect::<Vec<_>>()).unwrap();
         assert_eq!((named(&many(40)), named(&many(400))), (1, 20));
+        // What a slice of many put together names: its own strings' buffers, each once, none of the strings copied.
+        let own = |b: &RecordBatch| own_names(b.column(0)).map(|c| { assert_eq!(&c, b.column(0)); c.as_string_view().data_buffers().len() });
+        assert_eq!((own(&shared), own(&shared.slice(0, 400)), own(&many(40)), own(&many(40).slice(3, 2)), own(&short)), (Some(2), Some(1), None, Some(2), None));
+        assert_eq!(own(&many(4).slice(3, 2)), None, "short strings name no buffer at all");
         // A struct's field and a list's items too; a slice of a list stays as it is.
         let inner = |b: &RecordBatch| {
             let of = |a: &ArrayRef| a.as_any().downcast_ref::<StringViewArray>().unwrap().data_buffers().len();
