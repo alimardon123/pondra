@@ -22,7 +22,6 @@ use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use datafusion::common::tree_node::TreeNode;
 use datafusion::functions::core::getfield::GetFieldFunc;
 use datafusion::physical_expr::expressions::{Column, IsNotNullExpr, IsNullExpr};
-use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{split_conjunction, PhysicalExpr, ScalarFunctionExpr};
 use std::sync::Arc;
@@ -65,8 +64,8 @@ impl TableFileFormat for Parquet {
         let parquet = parquet.clone().with_pushdown_filters(true).with_reorder_filters(true);
         Some(DataSourceExec::from_data_source(FileScanConfigBuilder::from(config.clone()).with_source(Arc::new(parquet)).build()))
     }
-    fn worth<'a>(&self, scan: &'a DataSourceExec, ctx: &'a Arc<TaskContext>, kept: f64, most: f64) -> BoxFuture<'a, bool> {
-        async move { worth(scan, ctx, kept, most).await.unwrap_or(false) }.boxed()
+    fn worth<'a>(&self, scan: &'a DataSourceExec, ctx: &'a Arc<TaskContext>, keys: u64, kept: f64, most: f64) -> BoxFuture<'a, bool> {
+        async move { worth(scan, ctx, keys, kept, most).await.unwrap_or(false) }.boxed()
     }
     /// (DataFusion's reader takes a condition that reads a list when it asks something of a list or whether anything is NULL
     /// (`asks`), going by the table's schema. A file answers part of a condition first: with no column `extra`, `tags[1] > 5
@@ -206,7 +205,7 @@ fn work_left(meta: &ParquetMetaData, by: &[&str], read: Option<&[&str]>, kept: f
 const TRIED: usize = 1 << 15;
 
 /// `Parquet::worth`. None: the file has no page index, or can't be read (the read itself says what is wrong).
-async fn worth(scan: &DataSourceExec, ctx: &Arc<TaskContext>, kept: f64, most: f64) -> Option<bool> {
+async fn worth(scan: &DataSourceExec, ctx: &Arc<TaskContext>, keys: u64, kept: f64, most: f64) -> Option<bool> {
     let (files, parquet) = scan.downcast_to_file_source::<ParquetSource>()?;
     let largest = files.file_groups.iter().flat_map(|g| g.iter()).max_by_key(|f| f.object_meta.size)?;
     let schema = parquet.table_schema().table_schema();
@@ -214,15 +213,16 @@ async fn worth(scan: &DataSourceExec, ctx: &Arc<TaskContext>, kept: f64, most: f
     let read = names(parquet.projection().map_or_else(|| (0..schema.fields().len()).collect(), |p| p.column_indices()));
     let meta = paged(ctx, files, largest).await.ok()?;
     // Its conditions are worked out one after another, those of the smallest columns first (`build_row_filter`): the columns of
-    // each that comes before the keys' are unpacked whole, as theirs are.
+    // each that comes before the keys' are unpacked whole, as theirs are. (One that comes after, as the bound of a top N or a `max` over the
+    // join may, is asked of the rows the keys left.)
     let filter = parquet.filter()?;
     let conditions = split_conjunction(&filter).into_iter().map(|c| {
         let columns = names(collect_columns(c).iter().map(|c| c.index()).collect());
         let leaves = meta.file_metadata().schema_descr().columns().iter().enumerate().filter(|(_, l)| columns.contains(&l.path().parts()[0].as_str())).map(|(i, _)| i);
-        (leaves.flat_map(|i| meta.row_groups().iter().map(move |g| g.column(i).compressed_size())).sum::<i64>(), columns, c.is::<DynamicFilterPhysicalExpr>())
+        (leaves.flat_map(|i| meta.row_groups().iter().map(move |g| g.column(i).compressed_size())).sum::<i64>(), columns, c.expression_id() == Some(keys))
     });
     let conditions: Vec<_> = conditions.collect();
-    let keys = conditions.iter().filter(|(.., told)| *told).map(|(size, ..)| *size).max()?;
+    let keys = conditions.iter().find(|(.., told)| *told)?.0;
     let by: Vec<&str> = conditions.into_iter().filter(|(size, ..)| *size <= keys).flat_map(|(_, columns, _)| columns).collect();
     let left = |kept| Some(work_left(&meta, &by, Some(&read), kept)? <= most);
     if !left(kept)? {

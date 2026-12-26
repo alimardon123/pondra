@@ -15891,6 +15891,8 @@ mod tests {
                 ("SELECT w.w, f.n FROM few f JOIN {t} w ON w.k = f.k WHERE 1000 / (w.k + 1) >= 0", false),
                 ("SELECT w.w, f.n FROM few f JOIN {t} w ON w.k = f.k WHERE w.u <> 'none' AND CAST(w.u AS BIGINT) > 10", false),
                 ("SELECT w.w, g.n FROM few f JOIN (SELECT * FROM {t} WHERE u <> 'none') w ON w.k = f.k JOIN few g ON CAST(w.u AS BIGINT) = g.k", true),
+                ("SELECT max(w.w) AS w, max(w.u) AS u FROM few f JOIN {t} w ON w.k = f.k", true),
+                ("SELECT w.w, w.u FROM few f JOIN {t} w ON w.k = f.k ORDER BY w.w LIMIT 2", true),
                 ("SELECT w.w FROM many m JOIN {t} w ON w.k = m.k", false),
                 ("SELECT w.k, f.n FROM few f JOIN {t} w ON w.k = f.k", false),
                 ("SELECT w.*, f.n FROM few f RIGHT JOIN {t} w ON w.k = f.k WHERE w.k < 9000", false),
