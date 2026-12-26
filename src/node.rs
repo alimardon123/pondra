@@ -16088,6 +16088,11 @@ mod tests {
                     assert_eq!(sorted(&sql).await, sorted(&sql.replace("w.k = ", "w.k + 0 = ").replace("w.k IN", "w.k + 0 IN")).await, "{sql}");
                 }
             }
+            // (a recursive query's own rows as the few: the step that counts them is given the table they are in)
+            cold(&app).await;
+            let steps = |key: &str| format!("WITH RECURSIVE walk(n) AS (SELECT 20000::BIGINT UNION SELECT w.k + 1 + 0 * length(w.v) FROM walk JOIN wide w ON {key} = walk.n WHERE walk.n < 20020) SELECT count(*), max(n) FROM walk");
+            let walked = run_sql(&app, &node, &steps("w.k")).await.unwrap_or_else(|e| panic!("{e:#}"));
+            assert!(walked.contains("21") && walked.contains("20020") && walked == run_sql(&app, &node, &steps("w.k + 0")).await.unwrap(), "{walked}");
         }
         .await
     }
