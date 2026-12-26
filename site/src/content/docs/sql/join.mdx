@@ -893,8 +893,8 @@ ORDER BY u.name;
 - `NATURAL JOIN` joins on every column the two tables share. A column added later with a name that matches
   changes the answer, so write `USING` for the key you mean.
 - A join gives its rows in no set order. Add an `ORDER BY` to any join whose rows you show.
-- `ASOF JOIN` keeps only the rows that have an earlier match, and `ASOF LEFT JOIN` keeps the rest with NULLs.
-  The `MATCH_CONDITION` form and the `ON a.k = b.k AND a.ts >= b.ts` form give the same answer.
+- `ASOF JOIN … MATCH_CONDITION` keeps a row that has no match, with NULLs, as Snowflake does. With the time in `ON`, as
+  DuckDB writes it (`ON a.k = b.k AND a.ts >= b.ts`), `ASOF JOIN` drops such a row, and `ASOF LEFT JOIN` keeps it.
 
 ## Related
 
