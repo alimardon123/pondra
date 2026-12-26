@@ -746,6 +746,88 @@ pub struct Declared {
     pub constraints: Vec<Constraint>,
 }
 
+/// What a `LIKE t [INCLUDING … | EXCLUDING …]` takes of t beside its columns, their types and their NOT NULL, as Postgres
+/// says it: a later word wins over an earlier one.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Taken {
+    pub defaults: bool,
+    pub identity: bool,
+    pub constraints: bool,
+    pub indexes: bool,
+}
+
+/// The table's name in the pseudo column that a `LIKE t` in a CREATE TABLE's list is read as (`dialect::columns_named`): a
+/// column named `like`, unquoted, of the type t.
+pub fn like_mut(c: &mut ast::ColumnDef) -> Option<&mut ast::ObjectName> {
+    match &mut c.data_type {
+        ast::DataType::Custom(t, _) if c.name.quote_style.is_none() && c.name.value.eq_ignore_ascii_case("like") => Some(t),
+        _ => None,
+    }
+}
+
+/// The table such a column names, and what is taken of it.
+pub fn like(c: &ast::ColumnDef) -> Result<Option<(ast::ObjectName, Taken)>> {
+    let Some(table) = like_mut(&mut c.clone()).map(|t| t.clone()) else { return Ok(None) };
+    let mut taken = Taken::default();
+    let ast::DataType::Custom(_, words) = &c.data_type else { return Ok(None) };
+    for pair in words.chunks(2) {
+        let (on, what) = (pair[0].eq_ignore_ascii_case("including"), pair.get(1).map(|w| w.to_lowercase()).unwrap_or_default());
+        match what.as_str() {
+            "all" => taken = Taken { defaults: on, identity: on, constraints: on, indexes: on },
+            "defaults" => taken.defaults = on,
+            "identity" => taken.identity = on,
+            "constraints" => taken.constraints = on,
+            "indexes" => taken.indexes = on,
+            // (what a table here has none of, or, a comment, keeps for itself)
+            "comments" | "compression" | "generated" | "statistics" | "storage" => {}
+            _ => return Err(crate::codes::coded("42601", format!("LIKE {table} … {}: ALL, COMMENTS, COMPRESSION, CONSTRAINTS, DEFAULTS, GENERATED, IDENTITY, INDEXES, STATISTICS or STORAGE", pair.join(" ").to_uppercase()))),
+        }
+    }
+    Ok(Some((table, taken)))
+}
+
+/// A LIKE's columns and constraints: `of`, the CREATE TABLE of the table it names (`objects::table_sql`), without what isn't
+/// `taken`. The names of its key and its UNIQUEs are left out, so the new table names its own, as Postgres's does; a CHECK
+/// keeps its name. A FOREIGN KEY is never taken. `serial` gives a column's DEFAULT where Postgres has one and the table an
+/// identity: a `serial` column's, which counts in the sequence of the table it is LIKE.
+pub fn like_that(of: ast::CreateTable, taken: Taken, serial: &dyn Fn(&str) -> Option<ast::Expr>) -> (Vec<ast::ColumnDef>, Vec<ast::TableConstraint>) {
+    use ast::{ColumnOption, ColumnOptionDef, TableConstraint};
+    let mut columns = of.columns;
+    let key: Vec<String> = of.constraints.iter().flat_map(|k| match k {
+        TableConstraint::PrimaryKey(k) => k.columns.iter().map(|c| c.column.expr.to_string().trim_matches('"').to_string()).collect(),
+        _ => vec![],
+    }).collect();
+    for c in &mut columns {
+        let name = ident(&c.name);
+        let next = serial(&name);
+        let numbered = c.options.iter().any(|o| matches!(o.option, ColumnOption::Generated { .. } | ColumnOption::Identity(_)));
+        c.options.retain(|o| match &o.option {
+            ColumnOption::NotNull => true,
+            ColumnOption::Default(_) => taken.defaults,
+            ColumnOption::Generated { .. } | ColumnOption::Identity(_) => taken.identity && next.is_none(),
+            _ => false,
+        });
+        let mut add = |option| c.options.push(ColumnOptionDef { name: None, option });
+        // (a key's column and an identity's are NOT NULL, which their table's text leaves unsaid)
+        if (numbered && !(taken.identity && next.is_none())) || (!taken.indexes && key.contains(&name)) {
+            add(ColumnOption::NotNull);
+        }
+        if let Some(next) = next.filter(|_| taken.defaults) {
+            add(ColumnOption::Default(next));
+        }
+    }
+    let constraints = of.constraints.into_iter().filter_map(|mut k| {
+        let keep = match &mut k {
+            TableConstraint::Check(_) => taken.constraints,
+            TableConstraint::PrimaryKey(k) => { k.name = None; taken.indexes }
+            TableConstraint::Unique(k) => { k.name = None; taken.indexes }
+            _ => false,
+        };
+        keep.then_some(k)
+    }).collect();
+    (columns, constraints)
+}
+
 /// What `c` declares (see `Declared`). Its refusals are the node's, with the same codes and words.
 pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
     if c.on_commit.is_some() && !c.temporary {

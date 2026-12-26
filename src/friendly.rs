@@ -214,6 +214,19 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                 hook: Hook::Prefix(comprehension),
             }),
         },
+        // (Postgres's `trim(LEADING FROM x)` and `trim(FROM x, 'ab')`: sqlparser wants the characters before the FROM)
+        Pass {
+            name: "friendly.trim_from",
+            order: 20,
+            words: vec!["trim"],
+            marks: vec![],
+            literals: true,
+            run: Run::Parse(Parse {
+                claims: "trim",
+                reads: &["SELECT trim(LEADING FROM s) FROM t", "SELECT TRIM ( FROM s ) || 'x', trim(BOTH FROM s, 'ab') FROM t"],
+                hook: Hook::Prefix(trim_from),
+            }),
+        },
         Pass {
             name: "friendly.pivot",
             order: 30,
@@ -947,6 +960,30 @@ fn glob_regex(p: &str) -> String {
 
 /// Whether the token is the unquoted word `word` (any case).
 fn word_is(t: &TokenWithSpan, word: &str) -> bool { matches!(&t.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word)) }
+
+/// `trim([BOTH | LEADING | TRAILING] FROM x[, chars])`, Postgres's with nothing before its FROM: x without the blanks, or those
+/// characters, at that end or both.
+fn trim_from(p: &mut Parser) -> Option<Result<Expr, ParserError>> {
+    let [name, open, a, b] = p.peek_tokens_ref::<4>();
+    if !word_is(name, "trim") || open.token != Token::LParen {
+        return None;
+    }
+    let (side, skipped) = match (word_is(a, "from"), word_is(b, "from")) {
+        (true, _) => (None, 3),
+        (_, true) if word_is(a, "both") => (Some(TrimWhereField::Both), 4),
+        (_, true) if word_is(a, "leading") => (Some(TrimWhereField::Leading), 4),
+        (_, true) if word_is(a, "trailing") => (Some(TrimWhereField::Trailing), 4),
+        _ => return None,
+    };
+    (0..skipped).for_each(|_| drop(p.next_token()));
+    let mut read = || {
+        let expr = Box::new(p.parse_expr()?);
+        let chars = p.consume_token(&Token::Comma).then(|| p.parse_expr()).transpose()?;
+        p.expect_token(&Token::RParen)?;
+        Ok(Expr::Trim { expr, trim_where: side.or(chars.is_some().then_some(TrimWhereField::Both)), trim_what: chars.map(Box::new), trim_characters: None })
+    };
+    Some(read())
+}
 
 fn comprehension(p: &mut Parser) -> Option<Result<Expr, datafusion::sql::sqlparser::parser::ParserError>> {
     use datafusion::sql::sqlparser::parser::ParserError;

@@ -482,6 +482,11 @@ fn columns_named(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Pa
         return None;
     }
     let r = Rest::of(p);
+    let create = r.is(0, Keyword::CREATE);
+    let data = if create { with_data(&r) } else { vec![] };
+    if !data.is_empty() {
+        return spliced(d, p, data);
+    }
     let mut at = 1 + (1..=4).find(|&i| r.is(i, Keyword::TABLE))?; // (CREATE OR REPLACE TEMP TABLE)
     while [Keyword::IF, Keyword::NOT, Keyword::EXISTS, Keyword::ONLY].iter().any(|&k| r.is(at, k)) {
         at += 1;
@@ -490,7 +495,6 @@ fn columns_named(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Pa
         at += 2;
     }
     at += 1; // (past the table's name)
-    let create = r.is(0, Keyword::CREATE);
     if !create && r.is(at, Keyword::RENAME) && r.is(at + 1, Keyword::CONSTRAINT) && !r.is(at + 2, Keyword::TO) {
         let as_it_is = r.splice(at, at, vec![]);
         return spliced(&PostgreSqlDialect {}, p, vec![as_it_is]);
@@ -505,6 +509,10 @@ fn columns_named(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Pa
     let mut begins = true; // (a column of the list, or an action of the ALTER)
     for i in r.level(at) {
         if std::mem::replace(&mut begins, *r.token(i) == Token::Comma) {
+            if create && r.is(i, Keyword::LIKE) {
+                edits.extend(like_table(&r, i));
+                continue;
+            }
             // (`DROP index` ends there, or in CASCADE or RESTRICT: MySQL's DROP INDEX names one)
             let ends = |i| matches!(r.token(i), Token::EOF | Token::Comma) || r.is(i, Keyword::CASCADE) || r.is(i, Keyword::RESTRICT);
             let named = match create {
@@ -519,6 +527,57 @@ fn columns_named(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Pa
         }
     }
     spliced(d, p, edits)
+}
+
+/// Postgres's `LIKE t [INCLUDING … | EXCLUDING …]` at `i` of a CREATE TABLE's list, as a column that GenericDialect reads: one
+/// named `like` of the type `t(including, …, excluding, …)`, which `rules::create::like` takes apart. (Nothing else is: `like`
+/// is a word Postgres and DuckDB keep, and one a user names a column by stands in quotes.) A table named as a type is
+/// (`LIKE date`) goes in quotes. None where other words follow: sqlparser refuses them.
+fn like_table(r: &Rest, i: usize) -> Vec<Splice> {
+    let mut end = i + 2;
+    while *r.token(end) == Token::Period {
+        end += 2;
+    }
+    let mut words = Vec::new();
+    let mut at = end;
+    while (r.named(at, "including") || r.named(at, "excluding")) && matches!(r.token(at + 1), Token::Word(_)) {
+        words.extend([r.token(at).to_string(), r.token(at + 1).to_string()]);
+        at += 2;
+    }
+    if !matches!(r.token(at), Token::Comma | Token::RParen) {
+        return vec![];
+    }
+    let mut edits = Vec::new();
+    if let Token::Word(w) = r.token(i + 1) {
+        if w.quote_style.is_none() && w.keyword != Keyword::NoKeyword {
+            edits.push(r.splice(i + 1, i + 2, vec![Piece::Text(crate::text::quoted(&w.value.to_lowercase()))]));
+        }
+    }
+    if !words.is_empty() {
+        edits.push(r.splice(end, at, vec![Piece::Text(format!("({})", words.join(", ").to_lowercase()))]));
+    }
+    edits
+}
+
+/// Postgres's and DuckDB's `WITH DATA` and `WITH NO DATA` behind the query of a CREATE TABLE … AS or a CREATE MATERIALIZED VIEW:
+/// the statement without them, a table's query with no row of it (`(q) LIMIT 0`). A materialized view is kept as its tables
+/// change, so it holds its rows either way.
+fn with_data(r: &Rest) -> Vec<Splice> {
+    let n = r.len();
+    let none = r.is(n.wrapping_sub(2), Keyword::NO);
+    let with = n.wrapping_sub(if none { 3 } else { 2 });
+    if !r.named(n.wrapping_sub(1), "data") || !r.is(with, Keyword::WITH) {
+        return vec![];
+    }
+    let table = (1..=4).any(|i| r.is(i, Keyword::TABLE));
+    if !table && !(1..=4).any(|i| r.is(i, Keyword::MATERIALIZED)) {
+        return vec![];
+    }
+    let Some(query) = r.level(0).find(|&i| r.is(i, Keyword::AS)) else { return vec![] };
+    match none && table {
+        true => vec![r.splice(query + 1, query + 1, vec![Piece::Text("(".into())]), r.splice(with, n, vec![Piece::Text(") LIMIT 0".into())])],
+        false => vec![r.splice(with, n, vec![])],
+    }
 }
 
 /// Whether the word at `i` (`columns_named`'s) starts MySQL's index: `INDEX (a)`, `KEY k (a)`, `INDEX k USING BTREE (a)`,

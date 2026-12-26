@@ -1498,26 +1498,96 @@ fn spec_planned<'a>(c: &'a ast::CreateTable, from: &'a Lake, files: bool, scope:
     Box::pin(spec_planned_body(c, from, files, scope))
 }
 
+/// `c` with each table it is LIKE written out as the columns it stands for (None: it is LIKE none): `CREATE TABLE t LIKE s`,
+/// and Postgres's `(LIKE s [INCLUDING … | EXCLUDING …], …)` among columns of its own, at their place. A table's are its own
+/// definition's, read back (`objects::table_sql`, `rules::create::like_that`), a view's or a file's those a SELECT of it gives.
+async fn liked(c: &ast::CreateTable, from: &Lake, scope: &crate::rights::Scope) -> Result<Option<ast::CreateTable>> {
+    use crate::rules::create::{carried, carry, like, like_that, Taken};
+    let whole = match &c.like {
+        Some(ast::CreateTableLikeKind::Plain(l) | ast::CreateTableLikeKind::Parenthesized(l)) => Some(&l.name),
+        None => None,
+    };
+    if whole.is_none() && !c.columns.iter().any(|c| c.name.value.eq_ignore_ascii_case("like") && matches!(like(c), Ok(Some(_)) | Err(_))) {
+        return Ok(None);
+    }
+    if let Some(l) = whole {
+        ensure!(c.columns.is_empty() && c.query.is_none(), crate::codes::coded("42601", format!("CREATE TABLE {} LIKE {l}: columns or a query, or LIKE, not both", c.name)));
+    }
+    ensure!(c.query.is_none(), crate::codes::coded("42601", format!("CREATE TABLE {} (LIKE …) AS …: a query gives a table its columns, or LIKE does, not both", c.name)));
+    let mut out = ast::CreateTable { columns: vec![], like: None, ..c.clone() };
+    let (mut expect, links) = carried(c)?;
+    let own = expect.len();
+    let listed = c.columns.iter().map(|col| Ok((like(col)?, Some(col)))).collect::<Result<Vec<_>>>()?;
+    for (table, col) in whole.map(|l| (Some((l.clone(), Taken::default())), None)).into_iter().chain(listed) {
+        let (Some((table, taken)), _) = (table, col) else {
+            out.columns.extend(col.cloned());
+            continue;
+        };
+        let (of, serials) = definition_of(from, &table, taken, scope).await?;
+        if taken.constraints {
+            expect.append(&mut carried(&of)?.0);
+        }
+        let (columns, constraints) = like_that(of, taken, &|c| crate::parsed::expression(&crate::table_record::identity_default(serials.get(c)?)).ok());
+        out.columns.extend(columns);
+        out.constraints.extend(constraints);
+    }
+    if expect.len() > own {
+        if let ast::CreateTableOptions::With(o) | ast::CreateTableOptions::Options(o) = &mut out.table_options {
+            o.retain(|o| !matches!(o, ast::SqlOption::KeyValue { key, .. } if key.value == crate::rules::create::CARRIED));
+        }
+        carry(&mut out, &expect, &links);
+    }
+    Ok(Some(out))
+}
+
+/// The CREATE TABLE that makes `table` again, and by column the sequence each `serial` one counts in.
+async fn definition_of(from: &Lake, table: &ast::ObjectName, taken: crate::rules::create::Taken, scope: &crate::rights::Scope) -> Result<(ast::CreateTable, BTreeMap<String, String>)> {
+    let name = object(table);
+    // (read as a SELECT reads it, for its reader's grants and for a name that isn't there)
+    let sql = format!("SELECT * FROM {table} LIMIT 0");
+    let df = crate::engine::sql(&session_for(from, &sql, "", None, scope).await?, &sql).await?;
+    let read = |sql: &str| match parse(sql) {
+        Some(Stmt::Create(c)) => Ok(*c),
+        _ => Err(anyhow::anyhow!("{name}: its definition isn't read back: {sql}")),
+    };
+    if let Some((_, sql)) = crate::temp::made(&name).filter(|(kind, _)| *kind == "table") {
+        return Ok((read(&sql)?, BTreeMap::new()));
+    }
+    if let Ok((other, local)) = crate::ddl::resolve(from, &name).await {
+        if let Some(m) = other.as_deref().unwrap_or(from).cat.get::<TableMeta>(&table_key(&local)).await? {
+            if taken.indexes && !m.merge.is_empty() {
+                return Err(crate::codes::coded("0A000", format!("LIKE {name} INCLUDING INDEXES: {name} adds up the rows of a key as they come; use SHOW CREATE TABLE {name}, or EXCLUDING INDEXES")));
+            }
+            let mut c = read(&crate::objects::table_sql("t", &m))?;
+            let live = || m.list().columns.iter().filter(|c| !c.dropped);
+            if other.is_none() {
+                return Ok((c, live().filter_map(|c| Some((c.name.clone(), c.identity.as_ref().filter(|i| i.serial)?.sequence.clone()))).collect()));
+            }
+            // (another database's enum type isn't this one's: its column holds the text)
+            for col in c.columns.iter_mut().filter(|col| live().any(|l| l.labels.is_some() && l.name == ident(&col.name))) {
+                col.data_type = ast::DataType::Text;
+            }
+            return Ok((c, BTreeMap::new()));
+        }
+    }
+    let columns: Vec<String> = df.schema().fields().iter().map(|f| format!("{} {}", crate::text::quoted(f.name()), crate::type_names::of_field(f))).collect();
+    Ok((read(&format!("CREATE TABLE t ({})", columns.join(", ")))?, BTreeMap::new()))
+}
+
 /// `spec_planned`'s body, as its box polls it.
 async fn spec_planned_body(c: &ast::CreateTable, from: &Lake, files: bool, scope: &crate::rights::Scope) -> Result<(String, Option<SessionContext>)> {
+    let like = liked(c, from, scope).await?;
+    let c = like.as_ref().unwrap_or(c);
     // (C2: made on another engine's metadata file, checked here, outside the lake's lock: `registration`)
     let registered = match registers(c) {
         true => Some(registration(c, from).await?),
         false => None,
     };
-    let (as_text, mut enums, mut sql_types) = crate::types::columns(from, &c.columns).await?; // (an enum or a uuid column holds text: `types.rs`)
+    let (as_text, enums, mut sql_types) = crate::types::columns(from, &c.columns).await?; // (an enum or a uuid column holds text: `types.rs`)
     let mut planned = None;
     let declared = || declared_of(&as_text);
-    let fields = match (&c.like, &c.query) {
-        // `CREATE TABLE t LIKE s` takes s's columns and their types, as Postgres's does by default
-        // (made with none, it was a table of no columns).
-        (Some(ast::CreateTableLikeKind::Plain(l) | ast::CreateTableLikeKind::Parenthesized(l)), _) => {
-            ensure!(c.columns.is_empty() && c.query.is_none(), crate::codes::coded("42601", format!("CREATE TABLE {} LIKE {}: columns or a query, or LIKE, not both", c.name, l.name)));
-            (enums, sql_types) = crate::types::of_table(from, &object(&l.name)).await; // (its enum and uuid columns are those here too)
-            let sql = format!("SELECT * FROM {} LIMIT 0", l.name);
-            crate::engine::sql(&session_for(from, &sql, "", None, scope).await?, &sql).await?.schema().fields().iter().cloned().collect::<Vec<_>>()
-        }
-        (None, Some(q)) => {
+    let fields = match &c.query {
+        Some(q) => {
             let sql = crate::text::print(&**q);
             let ctx = crate::pg_catalog::session_for_write(from, &sql, None, scope).await?;
             let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
@@ -1539,8 +1609,8 @@ async fn spec_planned_body(c: &ast::CreateTable, from: &Lake, files: bool, scope
             }
         }
         // (made on another engine's metadata file, `USING iceberg FROM '…'`: its columns are that file's, C2)
-        (None, None) if registered.is_some() => vec![],
-        (None, None) => declared().await?,
+        None if registered.is_some() => vec![],
+        None => declared().await?,
     };
     let fields = crate::zones::kept(fields, crate::set::clock().as_deref()); // (its TIMESTAMPTZs in UTC, whatever zone its maker's session is in)
     let fixed = crate::format::fixed(from).await?; // (REAL[3] keeps its size where the lake records it: format 8)
