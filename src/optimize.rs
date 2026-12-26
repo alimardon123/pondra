@@ -756,6 +756,9 @@ pub(crate) fn named_exprs(plan: LogicalPlan, f: &mut ExprStep) -> Result<Transfo
 /// The members of a ROLLUP, a CUBE or a GROUPING SETS typed by DataFusion's own coercion, each under the name it had.
 /// Type coercion itself names the set, which is then one key and no set: `GROUP BY ROLLUP (d + 1)` over a DATE, whose sum is
 /// coerced, was refused.
+///
+/// And a key said twice (`GROUP BY a, a`, `GROUP BY a, 1`) is said once: the step has one column for it, and with no aggregate
+/// beside it a later rule that made the step anew counted two and failed ("Invalid functional dependency").
 #[derive(Debug)]
 struct SetMembers;
 
@@ -767,7 +770,7 @@ impl AnalyzerRule for SetMembers {
 impl Looks for SetMembers {
     fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
         let made = |e: &Expr| matches!(e, Expr::GroupingSet(set) if set.distinct_expr().into_iter().any(|m| !matches!(m, Expr::Column(_))));
-        matches!(step, LogicalPlan::Aggregate(a) if a.group_expr.iter().any(made))
+        matches!(step, LogicalPlan::Aggregate(a) if a.group_expr.iter().any(made) || said_twice(&a.group_expr))
     }
 
     fn analyze_told(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<Transformed<LogicalPlan>> {
@@ -775,11 +778,20 @@ impl Looks for SetMembers {
             if !self.looks(&plan, config) {
                 return Ok(Transformed::no(plan));
             }
+            if let LogicalPlan::Aggregate(a) = &plan {
+                if said_twice(&a.group_expr) {
+                    let once = a.group_expr.iter().enumerate().filter(|(i, key)| !a.group_expr[..*i].contains(key)).map(|(_, key)| key.clone());
+                    return Ok(Transformed::yes(LogicalPlan::Aggregate(Aggregate::try_new(Arc::clone(&a.input), once.collect(), a.aggr_expr.clone())?)));
+                }
+            }
             let read = datafusion::logical_expr::utils::merge_schema(&plan.inputs());
             named_exprs(plan, &mut |e| e.rewrite(&mut TypeCoercionRewriter::new(&read)))?.map_data(LogicalPlan::recompute_schema)
         })
     }
 }
+
+/// Is one of a GROUP BY's `keys` there twice?
+fn said_twice(keys: &[Expr]) -> bool { keys.iter().enumerate().any(|(i, key)| keys[..i].contains(key)) }
 
 /// `e` rewritten bottom-up by `f`.
 pub(crate) fn expr_up(e: Expr, f: &mut ExprStep) -> Result<Transformed<Expr>> {
@@ -1992,7 +2004,8 @@ impl OptimizerRule for InListOfRows {
 /// InSubquery"). A mark is true or false, but `x IN (…)` is NULL where no row matches and `x`, or a
 /// value the subquery gave, is NULL (`1 IN (2, NULL)`): where either may be NULL, a second mark
 /// says whether some row's comparison was NULL. A WHERE's `IN` is marked here too where a NULL one isn't as good as a
-/// false one (`filter_marked`). A subquery that can't be pulled up stays, and fails as before.
+/// false one (`filter_marked`), and an outer join's ON (`join_marked`). A subquery that can't be pulled up stays, and fails as
+/// before.
 #[derive(Debug)]
 struct SubqueriesMarked;
 
@@ -2009,6 +2022,12 @@ impl OptimizerRule for SubqueriesMarked {
         let plan = subqueries_mapped(plan, &mut |s| own_plans_down(s, &mut |p| self.rewrite(p, config)))?.data;
         if let LogicalPlan::Filter(f) = &plan {
             return Ok(match filter_marked(f, config)? {
+                Some(p) => Transformed::yes(p),
+                None => Transformed::no(plan),
+            });
+        }
+        if let LogicalPlan::Join(j) = &plan {
+            return Ok(match join_marked(j, config)? {
                 Some(p) => Transformed::yes(p),
                 None => Transformed::no(plan),
             });
@@ -2052,11 +2071,17 @@ fn filter_marked(f: &Filter, config: &dyn OptimizerConfig) -> Result<Option<Logi
     let terms = split_conjunction(&f.predicate);
     // (a whole term is a semi or an anti join of DataFusion's. Not a constant's, `1 NOT IN (SELECT y …)`: the anti join's only
     // condition is then the subquery's own, `y = 1`, which filters it before the join can see a NULL among its rows)
-    let whole = |e: &Expr| match e {
+    let scope = f.input.schema();
+    let whole = |e: &Expr, not: bool| match e {
+        // (a NOT IN of the outer row's that may meet a NULL is no join of DataFusion's, which minds NULLs on one key alone.
+        // `correlated` writes one as it is planned; here is one that was a side of `… OR 1 = 2` then, the other since gone)
+        Expr::InSubquery(x) if x.negated != not && !x.subquery.outer_ref_columns.is_empty() => {
+            !x.expr.nullable(scope).unwrap_or(true) && !x.subquery.subquery.schema().fields().iter().any(|f| f.is_nullable())
+        }
         Expr::InSubquery(x) => !x.subquery.outer_ref_columns.is_empty() || x.expr.any_column_refs(),
         _ => false,
     };
-    let tells = |e: &Expr| !(whole(e) || matches!(e, Expr::Not(e) if whole(e))) && nulls_tell(e);
+    let tells = |e: &Expr| !(whole(e, false) || matches!(e, Expr::Not(e) if whole(e, true))) && nulls_tell(e);
     if !terms.iter().any(|e| tells(e)) {
         return Ok(None);
     }
@@ -2068,6 +2093,52 @@ fn filter_marked(f: &Filter, config: &dyn OptimizerConfig) -> Result<Option<Logi
     }
     let Some(by) = conjunction(kept).filter(|_| changed) else { return Ok(None) };
     LogicalPlanBuilder::from(input).filter(by)?.project(f.input.schema().columns().into_iter().map(Expr::Column))?.build().map(Some)
+}
+
+/// An outer join whose ON holds an `IN` or an `EXISTS`: each is marked on the rows of the side it asks of, before they are joined
+/// (`LEFT JOIN p ON p.id = q.id AND (q.b IN (SELECT …) OR p.b > 1)`). An inner join's ON is a WHERE by now, and so is a condition
+/// on the inner side's rows alone. None: it has none, or one that asks of both sides' rows at once, or reads them.
+fn join_marked(j: &Join, config: &dyn OptimizerConfig) -> Result<Option<LogicalPlan>> {
+    let asks = |e: &Expr| any_in(e, &mut |e| matches!(e, Expr::InSubquery(_) | Expr::Exists(_)));
+    let Some(on) = j.filter.as_ref().filter(|on| asks(on)) else { return Ok(None) };
+    let of = |e: &Expr, side: &LogicalPlan| e.column_refs().into_iter().all(|c| side.schema().has_column(c));
+    let inner = match j.join_type {
+        JoinType::Left => Some(&j.right),
+        JoinType::Right => Some(&j.left),
+        JoinType::Full => None,
+        _ => return Ok(None),
+    };
+    let (mut left, mut right, mut kept, mut changed) = (j.left.as_ref().clone(), j.right.as_ref().clone(), vec![], false);
+    for e in split_conjunction(on) {
+        if !asks(e) || inner.is_some_and(|side| of(e, side)) {
+            kept.push(e.clone());
+            continue;
+        }
+        let e = expr_up(e.clone(), &mut |e| {
+            let (x, reads) = match &e {
+                Expr::InSubquery(x) => (Some(x.expr.as_ref()), &x.subquery.outer_ref_columns),
+                Expr::Exists(x) => (None, &x.subquery.outer_ref_columns),
+                _ => return Ok(Transformed::no(e)),
+            };
+            let side = match x {
+                _ if !reads.is_empty() => return Ok(Transformed::no(e)),
+                Some(x) if !of(x, &j.left) && !of(x, &j.right) => return Ok(Transformed::no(e)),
+                Some(x) if !of(x, &j.left) => &mut right,
+                _ => &mut left,
+            };
+            let Some((marked, mark)) = marks(side, &e, config)? else { return Ok(Transformed::no(e)) };
+            *side = marked;
+            Ok(Transformed::yes(mark))
+        })?;
+        changed |= e.transformed;
+        kept.push(e.data);
+    }
+    if !changed {
+        return Ok(None);
+    }
+    let joined = Join::try_new(Arc::new(left), Arc::new(right), j.on.clone(), conjunction(kept), j.join_type, j.join_constraint, j.null_equality, j.null_aware)?;
+    let columns = j.schema.columns().into_iter().map(Expr::Column).collect();
+    Ok(Some(LogicalPlan::Projection(datafusion::logical_expr::Projection::try_new_with_schema(columns, Arc::new(LogicalPlan::Join(joined)), Arc::clone(&j.schema))?)))
 }
 
 /// Whether a WHERE's `e` may hold otherwise where an `IN (SELECT …)` in it is NULL than where it is false: `x NOT IN (…) OR
@@ -4998,6 +5069,7 @@ mod tests {
             "SELECT p.id, l.n FROM p CROSS JOIN LATERAL (SELECT count(*) AS n FROM c WHERE c.id < p.id) l",         // Correlated, a LATERAL
             "SELECT v FROM (SELECT CASE WHEN id > 1 THEN price ELSE 0.5 END AS v FROM p) q WHERE EXISTS (SELECT 1 FROM c WHERE c.price > q.v)", // Mixed
             "SELECT CAST('2024-01-02' AS DATE) + x AS d FROM a GROUP BY ROLLUP (CAST('2024-01-02' AS DATE) + x)",  // SetMembers
+            "SELECT x FROM a GROUP BY x, 1",                                                                       // SetMembers, a key twice
             "SELECT INTERVAL '1 day' = INTERVAL '24 hours' AS e",                                                  // SqlOrder
             "SELECT x FROM (VALUES (INTERVAL '1 day'), (INTERVAL '2 hours')) v(x) ORDER BY x",                     // SqlOrder, a sort
             "SELECT x FROM (VALUES (1.5), (-0.0), (0.0)) v(x) ORDER BY x",                                         // SqlOrder

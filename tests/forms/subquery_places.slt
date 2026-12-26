@@ -1,0 +1,294 @@
+# Subqueries and keys where DataFusion looked for none, each answer Postgres 16's
+
+statement ok
+CREATE TABLE s (a INT, b INT)
+
+statement ok
+CREATE TABLE r (a INT, b INT)
+
+statement ok
+CREATE TABLE sure (a INT NOT NULL, b INT NOT NULL)
+
+statement ok
+INSERT INTO s VALUES (1, 1), (2, NULL), (3, 3), (4, 5), (5, 2)
+
+statement ok
+INSERT INTO r VALUES (1, 1), (2, 3), (3, NULL), (3, 4), (NULL, 5), (5, 3)
+
+statement ok
+INSERT INTO sure VALUES (1, 1), (3, 4), (5, 3)
+
+# A NOT IN of the outer row's under an OR whose other side is never true: DataFusion's rule took it for a join of two keys that
+# minds NULLs, and the physical planner refused it (XX000)
+query II
+SELECT * FROM s q WHERE q.b NOT IN (SELECT r.b FROM r WHERE r.a = q.a) OR 1 = 2 ORDER BY 1
+----
+4 5
+5 2
+
+query II
+SELECT * FROM s q WHERE q.b NOT IN (SELECT r.b FROM r WHERE r.a = q.a) OR (1 = 2 AND q.b > 3) ORDER BY 1
+----
+4 5
+5 2
+
+query II
+SELECT * FROM s q WHERE (q.b NOT IN (SELECT r.b FROM r WHERE r.a = q.a) AND 1 = 1) OR 1 = 2 ORDER BY 1
+----
+4 5
+5 2
+
+query II
+SELECT * FROM s q WHERE NOT (q.b IN (SELECT r.b FROM r WHERE r.a = q.a) OR 1 = 2) ORDER BY 1
+----
+4 5
+5 2
+
+query II
+SELECT * FROM s q WHERE q.a NOT IN (SELECT r.b FROM r WHERE r.a = q.a AND r.b IS NOT NULL) OR 1 = 2 ORDER BY 1
+----
+2 NULL
+3 3
+4 5
+5 2
+
+query II
+SELECT * FROM sure q WHERE q.b NOT IN (SELECT t.b FROM sure t WHERE t.a > q.a) OR 1 = 2 ORDER BY 1
+----
+1 1
+3 4
+5 3
+
+# An IN or an EXISTS in an outer join's ON (0A000 but for one of the inner side's rows alone)
+query IIII
+SELECT * FROM s q LEFT JOIN r p ON p.a = q.a AND (EXISTS (SELECT 1 FROM r WHERE a = 3) OR q.b = 5) ORDER BY 1, 2, 3, 4
+----
+1 1 1 1
+2 NULL 2 3
+3 3 3 4
+3 3 3 NULL
+4 5 NULL NULL
+5 2 5 3
+
+query IIII
+SELECT * FROM s q LEFT JOIN r p ON p.a = q.a AND (NOT EXISTS (SELECT 1 FROM r WHERE a = 3) OR q.b = 1) ORDER BY 1, 2, 3, 4
+----
+1 1 1 1
+2 NULL NULL NULL
+3 3 NULL NULL
+4 5 NULL NULL
+5 2 NULL NULL
+
+query IIII
+SELECT * FROM s q LEFT JOIN r p ON p.a = q.a AND q.b IN (SELECT b FROM r WHERE a = 5) ORDER BY 1, 2, 3, 4
+----
+1 1 NULL NULL
+2 NULL NULL NULL
+3 3 3 4
+3 3 3 NULL
+4 5 NULL NULL
+5 2 NULL NULL
+
+query IIII
+SELECT * FROM s q LEFT JOIN r p ON p.a = q.a AND q.b NOT IN (SELECT b FROM r WHERE a = 5) ORDER BY 1, 2, 3, 4
+----
+1 1 1 1
+2 NULL NULL NULL
+3 3 NULL NULL
+4 5 NULL NULL
+5 2 5 3
+
+query IITT
+SELECT * FROM s q LEFT JOIN r p ON p.a = q.a AND q.b NOT IN (SELECT b FROM r) ORDER BY 1, 2, 3, 4
+----
+1 1 NULL NULL
+2 NULL NULL NULL
+3 3 NULL NULL
+4 5 NULL NULL
+5 2 NULL NULL
+
+query IIII
+SELECT * FROM s q LEFT JOIN r p ON p.a = q.a AND (q.b IN (SELECT b FROM r WHERE a = 1) OR q.b = 3) ORDER BY 1, 2, 3, 4
+----
+1 1 1 1
+2 NULL NULL NULL
+3 3 3 4
+3 3 3 NULL
+4 5 NULL NULL
+5 2 NULL NULL
+
+query IIII
+SELECT * FROM s q LEFT JOIN r p ON p.a = q.a AND (p.b IN (SELECT b FROM r WHERE a = 1) OR q.b = 3) ORDER BY 1, 2, 3, 4
+----
+1 1 1 1
+2 NULL NULL NULL
+3 3 3 4
+3 3 3 NULL
+4 5 NULL NULL
+5 2 NULL NULL
+
+query IIII
+SELECT * FROM s q LEFT JOIN r p ON p.a = q.a AND (p.b IN (SELECT b FROM r WHERE a = 1) OR p.b = 4) ORDER BY 1, 2, 3, 4
+----
+1 1 1 1
+2 NULL NULL NULL
+3 3 3 4
+4 5 NULL NULL
+5 2 NULL NULL
+
+query IIII
+SELECT * FROM s q RIGHT JOIN r p ON p.a = q.a AND (p.b IN (SELECT b FROM s) OR q.b = 3) ORDER BY 3, 4, 1, 2
+----
+1 1 1 1
+2 NULL 2 3
+3 3 3 4
+3 3 3 NULL
+5 2 5 3
+NULL NULL NULL 5
+
+query IIII
+SELECT * FROM s q RIGHT JOIN r p ON p.a = q.a AND p.b IN (SELECT b FROM s) ORDER BY 3, 4, 1, 2
+----
+1 1 1 1
+2 NULL 2 3
+NULL NULL 3 4
+NULL NULL 3 NULL
+5 2 5 3
+NULL NULL NULL 5
+
+query IIII
+SELECT * FROM s q FULL JOIN r p ON p.a = q.a AND (p.b IN (SELECT b FROM r WHERE a = 1) OR q.b = 3) ORDER BY 1, 2, 3, 4
+----
+1 1 1 1
+2 NULL NULL NULL
+3 3 3 4
+3 3 3 NULL
+4 5 NULL NULL
+5 2 NULL NULL
+NULL NULL 2 3
+NULL NULL 5 3
+NULL NULL NULL 5
+
+query IIII
+SELECT * FROM s q FULL JOIN r p ON p.a = q.a AND EXISTS (SELECT 1 FROM r WHERE a = 9) ORDER BY 1, 2, 3, 4
+----
+1 1 NULL NULL
+2 NULL NULL NULL
+3 3 NULL NULL
+4 5 NULL NULL
+5 2 NULL NULL
+NULL NULL 1 1
+NULL NULL 2 3
+NULL NULL 3 4
+NULL NULL 3 NULL
+NULL NULL 5 3
+NULL NULL NULL 5
+
+query IIII
+SELECT * FROM s q LEFT JOIN r p ON p.a = q.a AND CASE WHEN EXISTS (SELECT 1 FROM r WHERE a = 3) THEN q.b = 3 ELSE true END ORDER BY 1, 2, 3, 4
+----
+1 1 NULL NULL
+2 NULL NULL NULL
+3 3 3 4
+3 3 3 NULL
+4 5 NULL NULL
+5 2 NULL NULL
+
+query IIII
+SELECT * FROM s q LEFT JOIN r p ON p.a = q.a AND (EXISTS (SELECT 1 FROM r WHERE a = q.a AND b = 3) OR q.b = 1) ORDER BY 1, 2, 3, 4
+----
+1 1 1 1
+2 NULL 2 3
+3 3 NULL NULL
+4 5 NULL NULL
+5 2 5 3
+
+query IIIII
+SELECT * FROM s q LEFT JOIN r p USING (a) LEFT JOIN sure t ON t.a = q.a AND (q.b IN (SELECT b FROM sure) OR p.b IN (SELECT b FROM sure)) ORDER BY 1, 2, 3, 4, 5
+----
+1 1 1 1 1
+2 NULL 3 NULL NULL
+3 3 4 3 4
+3 3 NULL 3 4
+4 5 NULL NULL NULL
+5 2 3 5 3
+
+query II
+SELECT q.a, count(p.a) FROM s q LEFT JOIN r p ON p.a = q.a AND (q.b IN (SELECT b FROM r WHERE a = 1) OR EXISTS (SELECT 1 FROM sure WHERE a = 9)) GROUP BY q.a ORDER BY 1
+----
+1 1
+2 0
+3 0
+4 0
+5 0
+
+# A key said twice, by its name or its place ("Invalid functional dependency" where no aggregate stood beside it)
+query I
+SELECT a FROM r GROUP BY a, a ORDER BY 1
+----
+1
+2
+3
+5
+NULL
+
+query I
+SELECT a FROM r GROUP BY a, 1 HAVING a > 1 ORDER BY 1
+----
+2
+3
+5
+
+query I
+SELECT b FROM r GROUP BY a, b, a ORDER BY 1
+----
+1
+3
+3
+4
+5
+NULL
+
+query I
+SELECT r.a AS x FROM r GROUP BY a, 1 ORDER BY x
+----
+1
+2
+3
+5
+NULL
+
+query I
+SELECT a + 1 AS x FROM r GROUP BY 1, a + 1 ORDER BY 1
+----
+2
+3
+4
+6
+NULL
+
+query II
+SELECT * FROM s WHERE a IN (SELECT a FROM r GROUP BY a, 1) ORDER BY 1
+----
+1 1
+2 NULL
+3 3
+5 2
+
+query II
+SELECT a, max(b) FROM r GROUP BY a, a, 1 ORDER BY 1
+----
+1 1
+2 3
+3 4
+5 3
+NULL 5
+
+query I
+SELECT DISTINCT a FROM r GROUP BY a, a ORDER BY 1
+----
+1
+2
+3
+5
+NULL
