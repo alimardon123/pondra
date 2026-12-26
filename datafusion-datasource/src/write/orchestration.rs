@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-170.
 //! Module containing helper methods/traits related to
 //! orchestrating file serialization, streaming to object store,
 //! parallelization, and abort handling
@@ -119,7 +120,7 @@ pub(crate) async fn serialize_rb_stream_to_object_store(
                     Err(e) => {
                         return SerializedRecordBatchResult::failure(
                             None,
-                            exec_datafusion_err!("Error writing to object store: {e}"),
+                            DataFusionError::IoError(e),
                         );
                     }
                 };
@@ -210,9 +211,8 @@ pub(crate) async fn stateless_serialize_and_write_files(
 
     // Finalize or abort writers as appropriate
     for mut writer in finished_writers.into_iter() {
-        writer.shutdown()
-                    .await
-                    .map_err(|_| internal_datafusion_err!("Error encountered while finalizing writes! Partial results may have been written to ObjectStore!"))?;
+        // (the store's own error: a small file is sent only here, so a bucket that refuses it says so here)
+        writer.shutdown().await.map_err(DataFusionError::IoError)?;
     }
 
     if any_errors {

@@ -14,7 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
-// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-166.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-168.
 
 #[macro_use]
 pub mod bit_util;

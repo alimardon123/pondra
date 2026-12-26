@@ -14,7 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
-// Added for Pondra: https://github.com/alimardon123/pondra, ADR-166.
+// Added for Pondra: https://github.com/alimardon123/pondra, ADR-168.
 
 //! Which value of a dictionary under way a value is, told in one look: a number lies in its slot whole, and so does a text of up to 12
 //! bytes. (A table of places alone takes two more looks, at the place and at the value there, each a miss of the cache once a

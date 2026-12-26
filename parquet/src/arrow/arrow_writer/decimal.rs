@@ -14,7 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
-// Added for Pondra: https://github.com/alimardon123/pondra, ADR-166.
+// Added for Pondra: https://github.com/alimardon123/pondra, ADR-168.
 
 //! Decimals of more digits than 8 bytes hold, as fixed runs of big-endian bytes, straight from Arrow's numbers: no value is made bytes
 //! of its own on the way. They have a dictionary with either version of the writer (every reader of Parquet takes one).
