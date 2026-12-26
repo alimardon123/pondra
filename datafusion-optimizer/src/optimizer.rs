@@ -610,7 +610,8 @@ impl Optimizer {
         let mut new_plan = plan;
 
         let mut previous_plans = HashSet::with_capacity(16);
-        previous_plans.insert(LogicalPlanSignature::new(&new_plan));
+        let mut signature = LogicalPlanSignature::new(&new_plan);
+        previous_plans.insert(signature);
 
         let starting_schema = Arc::clone(new_plan.schema());
 
@@ -711,7 +712,16 @@ impl Optimizer {
                     ) => {
                         new_plan = data;
                         observer(&new_plan, rule.as_ref());
-                        if transformed {
+                        // Past the first pass most rules that say they changed the plan
+                        // made it again as it was: its signature tells, and those after
+                        // it need not run for that
+                        let changed = transformed
+                            && (i == 0 || {
+                                let was = signature;
+                                signature = LogicalPlanSignature::new(&new_plan);
+                                signature != was
+                            });
+                        if changed {
                             settled.fill(false);
                             has_subqueries = plan_has_subqueries(&new_plan);
                             log_plan(rule.name(), &new_plan);
@@ -719,9 +729,9 @@ impl Optimizer {
                             // `settled` rests on this (a schema worked out again over the
                             // same steps may tell more of them, and changes none)
                             #[cfg(debug_assertions)]
-                            assert_eq!(
-                                before,
-                                new_plan.display_indent().to_string(),
+                            assert!(
+                                transformed
+                                    || before == new_plan.display_indent().to_string(),
                                 "'{}' changed the plan and said that it had not",
                                 rule.name()
                             );
@@ -757,9 +767,12 @@ impl Optimizer {
             }
             log_plan(&format!("Optimized plan (pass {i})"), &new_plan);
 
+            if i == 0 {
+                signature = LogicalPlanSignature::new(&new_plan); // (a later pass keeps it)
+            }
             // HashSet::insert returns, whether the value was newly inserted.
             let plan_is_fresh = !settled.iter().all(|settled| *settled)
-                && previous_plans.insert(LogicalPlanSignature::new(&new_plan));
+                && previous_plans.insert(signature);
             if !plan_is_fresh {
                 // plan did not change, so no need to continue trying to optimize
                 debug!("optimizer pass {i} did not make changes");

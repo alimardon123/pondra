@@ -62,6 +62,9 @@ pub trait HashState: BuildHasher {
 impl HashState for FixedState {
     type SeededState = foldhash::fast::SeedableRandomState;
 
+    // Called once a row: left to itself the compiler makes it a call in some builds, and a key of several columns takes twice
+    // the time to hash.
+    #[inline(always)]
     fn seeded_state(&self, seed: u64) -> Self::SeededState {
         foldhash::fast::SeedableRandomState::with_seed(
             seed,
@@ -73,6 +76,7 @@ impl HashState for FixedState {
 impl HashState for foldhash::quality::FixedState {
     type SeededState = foldhash::quality::SeedableRandomState;
 
+    #[inline(always)]
     fn seeded_state(&self, seed: u64) -> Self::SeededState {
         foldhash::quality::SeedableRandomState::with_seed(
             seed,
