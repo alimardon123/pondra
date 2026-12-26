@@ -516,6 +516,43 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
         Ok(())
     }
 
+    /// Takes rows that are all different as the groups of an empty table, in their
+    /// order: [`Self::intern`] numbers two rows of one hash the other way round where a
+    /// new hash comes between them, and a NULL leaves a row's hash as it was, so
+    /// `(1, NULL, 5)` has that of `(1, 5, NULL)`.
+    pub(crate) fn take_groups(&mut self, cols: &[ArrayRef]) -> Result<()> {
+        let n_rows = cols[0].len();
+        if n_rows > VALUE_MASK as usize {
+            return resources_err!("a GROUP BY of over {VALUE_MASK} groups in one part");
+        }
+        debug_assert_eq!(self.group_values[0].len(), 0);
+        let mut hashes = vec![0; n_rows];
+        create_hashes(cols, &self.random_state, &mut hashes)?;
+        let rows: Vec<usize> = (0..n_rows).collect();
+        for (group_column, col) in self.group_values.iter_mut().zip(cols) {
+            group_column.vectorized_append(col, &rows)?;
+        }
+        for (group, hash) in hashes.into_iter().enumerate() {
+            let same = |(other, _): &(HashHalves, GroupIndexView)| hash == whole(*other);
+            match self.map.entry(hash, same, |(hash, _)| whole(*hash)) {
+                Entry::Vacant(entry) => {
+                    entry.insert((halves(hash), GroupIndexView::new_inlined(group)));
+                }
+                Entry::Occupied(mut entry) => {
+                    let view = &mut entry.get_mut().1;
+                    if view.is_non_inlined() {
+                        self.group_index_lists[view.value()].push(group);
+                    } else {
+                        self.group_index_lists.push(vec![view.value(), group]);
+                        let list = self.group_index_lists.len() - 1;
+                        *view = GroupIndexView::new_non_inlined(list);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Collect vectorized context by checking hash values of `cols` in `map`
     ///
     /// 1. If bucket not found

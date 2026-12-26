@@ -99,13 +99,13 @@ hash_float!(f16, f32, f64);
 
 /// The half of a hash that an entry holds.
 #[inline]
-fn hash_half(hash: u64) -> u32 {
+pub(crate) fn hash_half(hash: u64) -> u32 {
     hash as u32
 }
 
 /// The hash an entry goes into the table by, from the half alone: its place is the low bits, its tag the highest.
 #[inline]
-fn spread(half: u32) -> u64 {
+pub(crate) fn spread(half: u32) -> u64 {
     (half as u64) << 32 | half as u64
 }
 
@@ -241,6 +241,20 @@ where
                 Ok(group)
             }
         }
+    }
+
+    /// The groups of values none of which is null.
+    pub(crate) fn intern_values(
+        &mut self,
+        values: &[T::Native],
+        groups: &mut Vec<usize>,
+    ) -> Result<()> {
+        groups.clear();
+        groups.reserve(values.len());
+        for value in values {
+            groups.push(self.group(*value)?);
+        }
+        Ok(())
     }
 
     /// The first value whose other bytes differ: the entries hold the halves of their hashes from here on.

@@ -683,12 +683,24 @@ impl HashJoinStream {
     /// Fetches next batch from probe-side
     ///
     /// If non-empty batch has been fetched, updates state to `ProcessProbeBatchState`,
-    /// otherwise updates state to `ExhaustedProbeSide`
+    /// otherwise, or when no more are needed, updates state to `ExhaustedProbeSide`
     fn fetch_probe_batch(
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Result<StatefulStreamResult<Option<RecordBatch>>>> {
-        match ready!(self.right.poll_next_unpin(cx)) {
+        // These say of a build row only whether it was matched: once each was, no
+        // probe row changes the answer (a null-aware join still asks for a NULL)
+        let answered = !self.null_aware
+            && matches!(
+                self.join_type,
+                JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark
+            )
+            && self.build_side.try_as_ready()?.left_data.all_visited();
+        let next = match answered {
+            true => None,
+            false => ready!(self.right.poll_next_unpin(cx)),
+        };
+        match next {
             None => {
                 // Release the probe-side input pipeline's resources. The schema
                 // is preserved so callers that still query `self.right.schema()`
@@ -865,10 +877,7 @@ impl HashJoinStream {
 
         // mark joined left-side indices as visited, if required by join type
         if need_produce_result_in_final(self.join_type) {
-            let mut bitmap = build_side.left_data.visited_indices_bitmap().lock();
-            left_indices.iter().flatten().for_each(|x| {
-                bitmap.set_bit(x as usize, true);
-            });
+            build_side.left_data.visit(&left_indices);
         }
 
         // The goals of index alignment for different join types are:

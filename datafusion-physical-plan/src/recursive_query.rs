@@ -33,7 +33,7 @@ use crate::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
     RecordBatchStream, ReplaceChildrenOptions, SendableRecordBatchStream,
 };
-use arrow::array::{BooleanArray, BooleanBuilder};
+use arrow::array::BooleanArray;
 use arrow::compute::filter_record_batch;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
@@ -479,7 +479,7 @@ impl DistinctDeduplicator {
     /// We use a hash table to allocate new group ids for the new rows.
     /// [`GroupValues`] allocate increasing group ids.
     /// Hence, if groups (i.e., rows) are new, then they have ids >= length before interning, we keep them.
-    /// We also detect duplicates by enforcing that group ids are increasing.
+    /// Of rows that are the same, the first one stays.
     fn deduplicate(&mut self, batch: &RecordBatch) -> Result<RecordBatch> {
         let size_before = self.group_values.len();
         let additional = batch.num_rows();
@@ -500,21 +500,16 @@ impl DistinctDeduplicator {
     }
 }
 
-/// Return a mask, each element being true if, and only if, the element is greater than all previous elements and greater or equal than the provided max_already_seen_group_id
-fn new_groups_mask(
-    values: &[usize],
-    mut max_already_seen_group_id: usize,
-) -> BooleanArray {
-    let mut output = BooleanBuilder::with_capacity(values.len());
-    for value in values {
-        if *value >= max_already_seen_group_id {
-            output.append_value(true);
-            max_already_seen_group_id = *value + 1; // We want to be increasing
-        } else {
-            output.append_value(false);
-        }
-    }
-    output.finish()
+/// Return a mask, true for the first row of each group of `size_before` or more. New groups
+/// come in any order: a table of several columns numbers a row whose hash another one has
+/// (`(1, NULL, 5)` and `(1, 5, NULL)`) after the rest of its batch.
+fn new_groups_mask(groups: &[usize], size_before: usize) -> BooleanArray {
+    let mut met = vec![false; groups.len()]; // (no more new groups than rows)
+    let first = |group: &usize| match group.checked_sub(size_before) {
+        Some(new) => !std::mem::replace(&mut met[new], true),
+        None => false,
+    };
+    BooleanArray::from(groups.iter().map(first).collect::<Vec<_>>())
 }
 
 #[cfg(test)]
@@ -527,6 +522,13 @@ mod tests {
 
     fn empty_exec(fields: Vec<Field>) -> Arc<dyn ExecutionPlan> {
         Arc::new(EmptyExec::new(Arc::new(Schema::new(fields))))
+    }
+
+    #[test]
+    fn the_first_row_of_each_new_group_stays() {
+        let mask = new_groups_mask(&[1, 4, 2, 3, 0, 4, 3], 2);
+        let stays = mask.values().iter().collect::<Vec<_>>();
+        assert_eq!(stays, [false, true, true, true, false, false, false]);
     }
 
     #[test]
