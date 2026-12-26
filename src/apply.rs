@@ -722,6 +722,83 @@ pub async fn export_attached(lake: &Lake, name: &str, scope: &crate::rights::Sco
     export(&other).await
 }
 
+// ---------------------------------------------------------------- the schemas a project names
+
+/// The schemas of `there` that the project's files name (`named_in`): what a clone limited to some schemas must take for them
+/// to run (`branch::limited`). `public` is named only where a file says it: `ci init` grants it always.
+pub(crate) fn schemas_named(files: &[(String, String)], there: &[String]) -> Result<Vec<String>> {
+    Ok(named_in(files)?.into_iter().filter(|n| there.contains(n)).collect())
+}
+
+/// Every schema name the files use, as SQL reads it (`names_in`): each one a name is before a `.` (`db.schema.t` names its
+/// schema too), after SCHEMA or USE, or in a search_path's list. An unquoted name is lower case, as SQL reads it. An alias spelled as
+/// a schema counts as one too, so that one more schema is granted than the files need: safe, and said where CI grants them.
+pub(crate) fn named_in(files: &[(String, String)]) -> Result<std::collections::BTreeSet<String>> {
+    let mut named = std::collections::BTreeSet::new();
+    for (path, sql) in files {
+        names_in(path, sql, &mut named)?;
+    }
+    Ok(named)
+}
+
+/// The names one text (and each of its `$$ … $$` bodies) uses, into `named` (`named_in`). A text that doesn't tokenize fails by
+/// its file's name: its schemas can't be told.
+fn names_in(path: &str, sql: &str, named: &mut std::collections::BTreeSet<String>) -> Result<()> {
+    let Some(toks) = crate::text::tokens(sql) else { bail!("{path} doesn't tokenize, so the schemas it names can't be told: fix the statement there") };
+    let solid = toks.solid_tokens();
+    for (i, t) in solid.iter().enumerate() {
+        match t {
+            Token::DollarQuotedString(body) => names_in(path, &body.value, named)?,
+            Token::Word(w) => {
+                let name = match w.quote_style {
+                    Some(_) => w.value.clone(),
+                    None => w.value.to_lowercase(),
+                };
+                let before_dot = matches!(solid.get(i + 1), Some(Token::Period));
+                let after_keyword = solid[i.saturating_sub(5)..i].iter().any(|p| matches!(p, Token::Word(k) if k.quote_style.is_none() && (k.value.eq_ignore_ascii_case("schema") || k.value.eq_ignore_ascii_case("use"))));
+                if before_dot || after_keyword {
+                    named.insert(name);
+                }
+                if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("search_path") {
+                    search_path_names(&solid[i + 1..], named);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The schemas a `search_path` names after it: a string of comma-separated names, or unquoted names, up to the statement's end.
+fn search_path_names(after: &[Token], named: &mut std::collections::BTreeSet<String>) {
+    for t in after.iter().take(8) {
+        match t {
+            Token::SingleQuotedString(list) => {
+                for part in list.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                    named.insert(match part.starts_with('"') {
+                        true => crate::text::unquoted(part),
+                        false => part.to_lowercase(),
+                    });
+                }
+            }
+            Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("to") => {}
+            Token::Word(w) => {
+                named.insert(match w.quote_style {
+                    Some(_) => w.value.clone(),
+                    None => w.value.to_lowercase(),
+                });
+            }
+            Token::Comma | Token::Eq => {}
+            _ => break,
+        }
+    }
+}
+
+/// The project's SQL texts, as an apply reads them: its objects, migrations, seeds and tests (`named_in`).
+fn texts(p: &Project) -> Vec<(String, String)> {
+    p.objects.iter().map(|d| (d.file.clone(), d.sql.clone())).chain(p.migrations.iter().cloned()).chain(p.seeds.iter().cloned()).chain(p.tests.iter().cloned()).collect()
+}
+
 // ---------------------------------------------------------------- the plan
 
 /// One line of a plan: what happens to an object, and the statements that do it.
@@ -2275,6 +2352,54 @@ mod tests {
             assert!(!now.contains_key(&format!("table {name}")), "{:?}", now.keys().collect::<Vec<_>>());
             let shown = &now[&format!("materialized view {name}")].sql;
             assert_eq!(fingerprint(shown, &none.0, &none.1), fingerprint(sql, &none.0, &none.1), "{shown}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod named_tests {
+    use super::*;
+
+    fn named(sql: &str, there: &[&str]) -> Vec<String> {
+        let there: Vec<String> = there.iter().map(|s| s.to_string()).collect();
+        schemas_named(&[("objects/x.sql".to_string(), sql.to_string())], &there).expect("it tokenizes")
+    }
+
+    #[test]
+    fn a_name_before_a_dot_is_a_schema_named() {
+        assert_eq!(named("SELECT * FROM sales.orders JOIN \"core\".ids ON true", &["sales", "core", "hr"]), ["core", "sales"]);
+    }
+
+    #[test]
+    fn a_schema_not_in_the_base_or_not_named_is_not_listed() {
+        assert_eq!(named("SELECT * FROM sales.orders", &["sales"]), ["sales"]);
+        assert!(named("SELECT 1 FROM sales.orders", &["hr"]).is_empty(), "a schema the base lacks is not in the base's list");
+    }
+
+    #[test]
+    fn schema_and_use_name_one_and_a_search_path_names_each_in_its_list() {
+        assert_eq!(named("CREATE SCHEMA IF NOT EXISTS raw;", &["raw", "core"]), ["raw"]);
+        assert_eq!(named("USE core", &["raw", "core"]), ["core"]);
+        assert_eq!(named("SET search_path = 'core, raw'", &["raw", "core"]), ["core", "raw"]);
+    }
+
+    #[test]
+    fn a_dollar_quoted_body_is_read_too() {
+        assert_eq!(named("CREATE FUNCTION f() RETURNS int AS $$ SELECT count(*) FROM hr.pay $$ LANGUAGE sql", &["hr"]), ["hr"]);
+    }
+
+    #[test]
+    fn an_unquoted_name_is_lower_case_and_a_string_is_no_name() {
+        assert_eq!(named("SELECT * FROM SALES.orders", &["sales"]), ["sales"]);
+        assert!(named("SELECT 'sales.orders'", &["sales"]).is_empty());
+    }
+
+    #[test]
+    fn a_file_that_doesnt_tokenize_fails_by_its_name() {
+        let files = [("objects/broken.sql".to_string(), "SELECT 'unterminated".to_string())];
+        match schemas_named(&files, &["sales".to_string()]) {
+            Err(e) => assert!(format!("{e:#}").contains("objects/broken.sql"), "{e:#}"),
+            Ok(v) => assert!(v.is_empty(), "either it fails by name or it names nothing it can't read"),
         }
     }
 }
