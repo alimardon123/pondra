@@ -9,6 +9,7 @@ setup: |
   DROP INDEX IF EXISTS tickets_title_idx;
   DROP INDEX IF EXISTS by_status;
   DROP INDEX IF EXISTS by_title;
+  DROP INDEX IF EXISTS title_words;
   DROP INDEX IF EXISTS by_newest;
   DROP TABLE IF EXISTS shirts;
   DROP INDEX IF EXISTS lower_title;
@@ -25,8 +26,8 @@ import Connect from '../../../components/Connect.astro';
 import Ways from '../../../components/Ways.astro';
 
 An **index** names columns of a table. Each file written while it exists carries a Bloom filter for those columns, so
-`title = 'lamp out'` skips the parts of a file that can't hold it. A
-**sequence** hands out numbers, one each, across the whole cluster. A **type** of kind `ENUM` is a
+`title = 'lamp out'` skips the parts of a file that can't hold it. One made for text keeps the column's words, for
+`title LIKE '%lamp%'`. A **sequence** hands out numbers, one each, across the whole cluster. A **type** of kind `ENUM` is a
 column's text that may only take the labels you name.
 
 An index on the title of each ticket:
@@ -117,6 +118,7 @@ DROP TYPE [IF EXISTS] name [, …] [CASCADE | RESTRICT];
 | [IF NOT EXISTS](#name-an-index) | Does nothing when an index of that name is there. |
 | [A unique index](#a-unique-index) | `UNIQUE` makes the index a constraint on the columns. |
 | [A method](#a-method) | `USING` names the method: `btree` or `hash`. |
+| [Words, for LIKE](#words-for-like) | `USING gin (column gin_trgm_ops)` keeps a text column's words. |
 | [Order and nulls](#order-and-nulls) | `ASC`, `DESC`, `NULLS FIRST` and `NULLS LAST` for each column. |
 | [An expression](#an-expression) | A column is replaced by an expression in brackets. |
 | [INCLUDE](#include-columns) | Columns the index carries along, without keying on them. |
@@ -176,8 +178,9 @@ hold no value twice. A unique index on an expression, with `WHERE` or `INCLUDE`,
 
 ### A method
 
-`USING method` names the kind of index. `btree` and `hash` build the same Bloom filter an index with no method does. Another
-method, such as `gin`, is kept and builds nothing yet. The vector and text methods are refused by name.
+`USING method` names the kind of index. `btree` and `hash` build the same Bloom filter an index with no method does.
+`gin` and `gist` over a text column keep its [words](#words-for-like). Another method is kept and builds nothing yet.
+The vector and ranked text methods are refused by name.
 
 **When to use it:** an ORM or a migration writes `USING btree`, and it must run as it is.
 
@@ -196,6 +199,32 @@ method, such as `gin`, is kept and builds nothing yet. The vector and text metho
 +----------+------------------------------------------------------+
 | by_title | CREATE INDEX by_title ON tickets USING btree (title) |
 +----------+------------------------------------------------------+
+```
+
+### Words, for LIKE
+
+`USING gin (column gin_trgm_ops)`, as Postgres's `pg_trgm` writes it, keeps the words of each stretch of rows. Then
+`LIKE '%word%'`, `ILIKE`, `contains`, `starts_with`, `ends_with` and a regular expression that is plain text read only
+the stretches that may match.
+
+**When to use it:** you search a big log or a list of messages for a word few rows have, such as an id, an address or an
+error's name.
+
+<Ways
+  sql={`-- The words of each title, for LIKE
+    CREATE INDEX title_words ON tickets USING gin (title gin_trgm_ops);`}
+  after={`-- The tickets with a lamp in the title
+    SELECT id, title
+    FROM tickets
+    WHERE title LIKE '%lamp%'`}
+/>
+
+```text
++----+----------+
+| id | title    |
++----+----------+
+| 4  | lamp out |
++----+----------+
 ```
 
 ### Order and nulls
@@ -670,11 +699,13 @@ what is built for each column, or why nothing is.
 - Files written before the index are read as they were. They get their filter when a merge writes them again.
 - A filter takes about two bytes for each distinct value. Leave it out for a column the rows are already ordered by, such as
   one in `CLUSTER BY`, where the ranges do the same work.
+- A list of words serves words that few rows have. A word most rows have is searched as before, and a column of ids or hashes
+  gets no list, because it would be as big as the text. A load into a table with one takes about twice as long.
 - An index is listed in `pondra.objects` and `pg_indexes`, and `SHOW CREATE INDEX` writes it back. It follows a renamed
   table or column, and it goes when its table, or a column it names, is dropped.
 - A unique index is a `UNIQUE` constraint on columns. On an expression, with `WHERE` or `INCLUDE`, or with a method other
   than `btree`, it is refused.
-- `USING hnsw`, `ivfflat` and `bm25` are refused by name, since vector and text indexes come later. `CLUSTERED` and
+- `USING hnsw`, `ivfflat` and `bm25` are refused by name, since vector and ranked text indexes come later. `CLUSTERED` and
   `NONCLUSTERED` indexes are refused as SQL Server's.
 
 ### Sequences and identity

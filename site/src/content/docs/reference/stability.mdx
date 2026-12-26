@@ -26,7 +26,7 @@ working through every 1.x release, and goes only in 2.0.
 ## What may change in any release
 
 - How fast a query runs, how much memory it takes, and the plan `EXPLAIN` shows.
-- What an index builds. `CREATE INDEX` writes a Bloom filter for a plain column today; a later release may build
+- What an index builds. `CREATE INDEX` writes a Bloom filter for a plain column, and a text column's words, today; a later release may build
   something for the columns and methods that build nothing yet, with no change to the statement or to any answer.
 - The wording of messages, warnings and log lines. Match an error by its SQLSTATE or its HTTP
   status, not by its text.

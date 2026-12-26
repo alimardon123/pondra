@@ -168,7 +168,7 @@ SELECT id, parcel, weight FROM shipments WHERE id = 1;
 
 Indexes work differently. The lake keeps each column's range for every file, so a filter skips the files that can't
 match, and a key finds one row quickly. `CREATE INDEX` adds a Bloom filter to each file written from then on, which helps
-`c = …` on a value that may lie anywhere, such as an email. [CREATE INDEX](/pondra/sql/create-index/) says which columns.
+`c = …` on a value that may lie anywhere, such as an email. `USING gin (c gin_trgm_ops)` serves `LIKE '%word%'`. [CREATE INDEX](/pondra/sql/create-index/) says which columns.
 [Keyed tables](/pondra/concepts/keyed-tables/) says how.
 
 `ALTER TABLE … ADD COLUMN` takes no constraint. Add the column, then add the constraint on its own:
@@ -216,7 +216,7 @@ Pondra refuses what it can't do before anything runs, and names what to write in
 | `SERIALIZABLE` | Refused (`0A000`). Use `REPEATABLE READ`, and lock the rows you read. |
 | `FOR UPDATE SKIP LOCKED` | Refused (`0A000`). Use `FOR UPDATE NOWAIT`, which refuses at once (`55P03`). |
 | `ALTER TABLE … ADD COLUMN … CHECK` | Refused (`0A000`). Add the column, then `ADD CONSTRAINT`. |
-| `CREATE INDEX` that changes the order rows are read in | It builds a Bloom filter, which serves `c = …`. For a range or an order, use [`CLUSTER BY`](/pondra/guides/layout/). |
+| `CREATE INDEX` that changes the order rows are read in | It builds a Bloom filter, which serves `c = …`, or a list of words, which serves `LIKE`. For a range or an order, use [`CLUSTER BY`](/pondra/guides/layout/). |
 
 [Data types](/pondra/sql/types/) lists how each Postgres type is kept here, and [What is not supported](/pondra/sql/not-supported/)
 lists every refusal.

@@ -296,7 +296,7 @@ pub fn own(full: impl Fn(&str) -> String, files: &[&crate::data_file::DataFile],
         fn exact(v: &datafusion::common::stats::Precision<datafusion::common::ScalarValue>) -> datafusion::common::stats::Precision<datafusion::common::ScalarValue> {
             match v { Inexact(x) => Exact(x.clone()), v => v.clone() }
         }
-        Ok(File { key: key_of(&full(&f.path), &url)?, size: f.bytes, rows: f.rows, partition: vec![], deleted: None, range: None, only: None, bytes: None, stats: Arc::new(stats), modified: None, format: crate::file_formats::of(f)?, groups: f.split_offsets.clone() })
+        Ok(File { key: key_of(&full(&f.path), &url)?, size: f.bytes, rows: f.rows, partition: vec![], deleted: None, range: None, only: None, bytes: None, stats: Arc::new(stats), modified: None, format: crate::file_formats::of(f)?, groups: f.split_offsets.clone(), words: f.words.clone() })
     }).collect::<Result<Vec<_>>>()?;
     Ok(Files { store, file_schema: schema.clone(), partition: vec![], files, adapter: None, row: None })
 }
@@ -374,7 +374,7 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
             return Err(crate::codes::coded("0A000", format!("{}: its rows have no row ids yet, and a column only its partition gives: read it without _row_id", f.path)));
         }
         let stats = Arc::new(with_constants(statistics(f, rows, counted, gone.as_ref().map_or(0, |g| g.len()), table.is_none(), &file_schema), &constants));
-        let whole = File { key, size: f.bytes, rows, partition, deleted: gone, range: None, only: None, bytes: None, stats, modified: f.modified, format: crate::file_formats::parquet(), groups: f.split_offsets.clone() };
+        let whole = File { key, size: f.bytes, rows, partition, deleted: gone, range: None, only: None, bytes: None, stats, modified: f.modified, format: crate::file_formats::parquet(), groups: f.split_offsets.clone(), words: f.words.clone() };
         match cuts.as_ref().and_then(|c| c.by.get(&f.path)) {
             // (a split of it: its share of the rows, and no count of them a statistic could answer for the whole file)
             Some(cut) => out.extend(cut.iter().map(|&(from, to)| File { bytes: Some((from, to)), stats: Arc::new(with_constants(share(&whole.stats, to - from, f.bytes), &constants)), ..whole.clone() })),
@@ -426,7 +426,10 @@ pub fn cut(mut files: Files, of: &[&crate::data_file::DataFile], cuts: &std::col
 /// so a NaN in it shows. A footer's leaves NaN out. And where the file's row groups start, if its entry says
 /// (`DataFile::split_offsets`): what `morsels` can share out.
 #[derive(Default)]
-pub struct RangesOfRows(pub Vec<u64>);
+pub struct RangesOfRows {
+    pub starts: Vec<u64>, // where its row groups start (`DataFile::split_offsets`)
+    pub words: Vec<String>, // the columns whose word lists it carries (`DataFile::words`: `word_lists.rs` asks them)
+}
 
 /// A member's splits of the files `read` lists (step 11.9: `table_formats::Split`), by each file's path: the byte ranges
 /// it reads of each, the rest of the file another member's. In a scan's session, given by `query::Pruned`, which refuses
@@ -1014,6 +1017,7 @@ pub struct File {
     pub modified: Option<i64>, // its listing's time, nanoseconds (`DataFile::modified`); a lake file's none
     pub format: &'static dyn crate::file_formats::TableFileFormat, // what it is written in (`file_formats::of`)
     pub groups: Vec<u64>, // where its row groups start, if its entry says (`DataFile::split_offsets`)
+    pub words: Vec<String>, // the columns whose word lists it carries (`DataFile::words`; none for another format's file)
 }
 
 #[async_trait::async_trait]
@@ -1078,7 +1082,7 @@ impl Files {
                 e_tag: None,
                 version: None,
             })
-            .with_partition_values(f.partition.clone()).with_extension(RangesOfRows(f.groups));
+            .with_partition_values(f.partition.clone()).with_extension(RangesOfRows { starts: f.groups, words: f.words });
             if f.partition.iter().all(|v| !v.is_null()) {
                 pf = pf.with_statistics(f.stats.clone()); // (a NULL folder's value would be taken for one without NULLs)
             }

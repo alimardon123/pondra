@@ -641,6 +641,10 @@ A `TEMP` (or `TEMPORARY`) table belongs to the session that made it. Its rows st
 session sees them, and it is gone when the session ends. A table made `ON COMMIT DELETE ROWS` is emptied as each
 transaction ends, and one made `ON COMMIT DROP` goes with its transaction.
 
+It may have the name of one of the lake's tables, as in Postgres. The bare name `orders` is then the temporary one, and
+`public.orders` is the lake's. `pg_temp.orders` always means the temporary one. The lake's own views, functions and tasks
+go on reading the lake's.
+
 **When to use it:** the middle step of a script, read several times and then forgotten.
 
 ```sql

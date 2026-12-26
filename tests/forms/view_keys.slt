@@ -1,0 +1,231 @@
+# A materialized view of a GROUP BY: its keys and its names
+# A key that is an item's name too: the group is by the column (Postgres), and the rows stay right as the table changes
+statement ok
+CREATE TABLE vk (k INT, v DOUBLE, t TEXT, ts TIMESTAMP)
+
+statement ok
+INSERT INTO vk VALUES (1, 1.5, 'a', '2024-01-01 10:00'), (2, 2.5, 'A', '2024-01-01 11:00')
+
+statement ok
+CREATE MATERIALIZED VIEW vk_cast AS SELECT v::int, sum(k) AS s FROM vk GROUP BY v::int, v
+
+statement ok
+CREATE MATERIALIZED VIEW vk_alias AS SELECT upper(t) AS t, count(*) AS n FROM vk GROUP BY t HAVING t < 'zz'
+
+statement ok
+CREATE MATERIALIZED VIEW vk_day AS SELECT ts::date AS ts, date_part('hour', ts) AS h, count(*) AS n FROM vk GROUP BY ts::date, ts
+
+statement ok
+CREATE MATERIALIZED VIEW vk_other AS SELECT k AS v, count(*) AS n FROM vk GROUP BY v, k
+
+statement ok
+CREATE MATERIALIZED VIEW vk_twice AS SELECT v * 2 AS v, v * 2 + 1 AS w, count(*) AS n FROM vk GROUP BY v * 2
+
+statement ok
+CREATE MATERIALIZED VIEW vk_real AS SELECT date_trunc('day', ts) AS day, count(*) AS n FROM vk GROUP BY day
+
+statement ok
+INSERT INTO vk VALUES (3, 1.5, 'a', '2024-01-01 10:00'), (4, 7, 'b', '2024-01-02 09:00'), (3, 9.25, 'b', '2024-01-02 09:00')
+
+statement ok
+REFRESH MATERIALIZED VIEW vk_cast
+
+statement ok
+REFRESH MATERIALIZED VIEW vk_alias
+
+statement ok
+REFRESH MATERIALIZED VIEW vk_day
+
+statement ok
+REFRESH MATERIALIZED VIEW vk_other
+
+statement ok
+REFRESH MATERIALIZED VIEW vk_twice
+
+statement ok
+REFRESH MATERIALIZED VIEW vk_real
+
+query II
+SELECT * FROM vk_cast ORDER BY 1, 2
+----
+2 2
+2 4
+7 4
+9 3
+
+query II
+SELECT v::int, sum(k) AS s FROM vk GROUP BY v::int, v ORDER BY 1, 2
+----
+2 2
+2 4
+7 4
+9 3
+
+query TI
+SELECT * FROM vk_alias ORDER BY 1, 2
+----
+A 1
+A 2
+B 2
+
+query TI
+SELECT upper(t) AS t, count(*) AS n FROM vk GROUP BY t HAVING t < 'zz' ORDER BY 1, 2
+----
+A 1
+A 2
+B 2
+
+query TII
+SELECT * FROM vk_day ORDER BY 1, 2
+----
+2024-01-01 10 2
+2024-01-01 11 1
+2024-01-02 9 2
+
+query TII
+SELECT ts::date AS ts, date_part('hour', ts) AS h, count(*) AS n FROM vk GROUP BY ts::date, ts ORDER BY 1, 2
+----
+2024-01-01 10 2
+2024-01-01 11 1
+2024-01-02 9 2
+
+query II
+SELECT * FROM vk_other ORDER BY 1, 2
+----
+1 1
+2 1
+3 1
+3 1
+4 1
+
+query RRI
+SELECT * FROM vk_twice ORDER BY 1, 2
+----
+3 4 2
+5 6 1
+14 15 1
+18.5 19.5 1
+
+query RRI
+SELECT v * 2 AS v, v * 2 + 1 AS w, count(*) AS n FROM vk GROUP BY v * 2 ORDER BY 1, 2
+----
+3 4 2
+5 6 1
+14 15 1
+18.5 19.5 1
+
+query TI
+SELECT * FROM vk_real ORDER BY 1
+----
+2024-01-01T00:00:00 3
+2024-01-02T00:00:00 2
+
+statement ok
+DELETE FROM vk WHERE t = 'a'
+
+statement ok
+UPDATE vk SET v = 2.6 WHERE k = 4
+
+statement ok
+REFRESH MATERIALIZED VIEW vk_cast
+
+statement ok
+REFRESH MATERIALIZED VIEW vk_alias
+
+statement ok
+REFRESH MATERIALIZED VIEW vk_day
+
+statement ok
+REFRESH MATERIALIZED VIEW vk_other
+
+statement ok
+REFRESH MATERIALIZED VIEW vk_twice
+
+statement ok
+REFRESH MATERIALIZED VIEW vk_real
+
+query II
+SELECT * FROM vk_cast ORDER BY 1, 2
+----
+2 2
+3 4
+9 3
+
+query TI
+SELECT * FROM vk_alias ORDER BY 1, 2
+----
+A 1
+B 2
+
+query TII
+SELECT * FROM vk_day ORDER BY 1, 2
+----
+2024-01-01 11 1
+2024-01-02 9 2
+
+query II
+SELECT * FROM vk_other ORDER BY 1, 2
+----
+2 1
+3 1
+4 1
+
+query RRI
+SELECT * FROM vk_twice ORDER BY 1, 2
+----
+5 6 1
+5.2 6.2 1
+18.5 19.5 1
+
+query RRI
+SELECT v * 2 AS v, v * 2 + 1 AS w, count(*) AS n FROM vk GROUP BY v * 2 ORDER BY 1, 2
+----
+5 6 1
+5.2 6.2 1
+18.5 19.5 1
+
+# Names without quotes in a materialized view's query are read as every name is
+statement ok
+CREATE TABLE fo (A INT, LOC TEXT, C INT)
+
+statement ok
+INSERT INTO fo VALUES (1, 'x', 5), (2, 'y', 6)
+
+statement ok
+CREATE MATERIALIZED VIEW wide AS SELECT * FROM (SELECT A, LOC, C FROM fo) PIVOT (sum(C) FOR LOC IN ('x', 'y')) WHERE A < 3 ORDER BY A
+
+statement ok
+INSERT INTO FO VALUES (1, 'x', 7), (1, 'y', 1)
+
+statement ok
+REFRESH MATERIALIZED VIEW wide
+
+query III
+SELECT * FROM wide ORDER BY a
+----
+1 12 1
+2 NULL 6
+
+statement ok
+CREATE MATERIALIZED VIEW by_a AS SELECT A, sum(C) AS Total FROM fo GROUP BY A
+
+statement ok
+INSERT INTO fo VALUES (2, 'z', 4)
+
+statement ok
+REFRESH MATERIALIZED VIEW by_a
+
+query II
+SELECT * FROM by_a ORDER BY A
+----
+1 13
+2 10
+
+statement ok
+CREATE MATERIALIZED VIEW distinct_a AS SELECT DISTINCT A FROM fo
+
+query I
+SELECT * FROM distinct_a ORDER BY A
+----
+1
+2

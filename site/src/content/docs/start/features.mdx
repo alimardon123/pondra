@@ -444,7 +444,7 @@ INSERT INTO crm.readings VALUES
 ```
 
 ### Indexes
-`CREATE INDEX` gives each file written from then on a Bloom filter for the index's columns, so `name = 'x'` skips the parts of a file that can't hold it. Files keep every column's range too, and `CLUSTER BY` keeps those ranges narrow. [CREATE INDEX, SEQUENCE and TYPE](/pondra/sql/create-index/)
+`CREATE INDEX` gives each file written from then on a Bloom filter for the index's columns, so `name = 'x'` skips the parts of a file that can't hold it. `USING gin (name gin_trgm_ops)` keeps a text column's words, for `LIKE '%word%'`. Files keep every column's range too, and `CLUSTER BY` keeps those ranges narrow. [CREATE INDEX, SEQUENCE and TYPE](/pondra/sql/create-index/)
 
 ```sql
 -- An index on the name column

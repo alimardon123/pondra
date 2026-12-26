@@ -73,6 +73,12 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_higher_order_function(Arc::new(HigherOrderUDF::new_from_impl(Transformed(datafusion::functions_nested::array_transform::array_transform_higher_order_function()))));
 }
 
+/// What `f` answers as, where it is only another name for it (`Kind::Same`: `with_aliases`, `alone`); else `f`.
+pub(crate) fn plain(f: &ScalarUDF) -> &ScalarUDF { f.inner().downcast_ref::<Lists>().filter(|l| l.kind == Kind::Same).map_or(f, |l| &l.inner) }
+
+/// Whether `f` is `contains` as this module registers it (`Kind::Contains`): its own type, so no other `contains` is one.
+pub(crate) fn is_contains(f: &ScalarUDF) -> bool { f.inner().downcast_ref::<Lists>().is_some_and(|l| l.kind == Kind::Contains) }
+
 /// Postgres's `a @> b` over lists, `pondra_holds(a, b)`.
 fn holds() -> ScalarUDF { named(datafusion::functions_nested::array_has::array_has_all_udf(), Kind::Holds, "pondra_holds", vec![]) }
 
