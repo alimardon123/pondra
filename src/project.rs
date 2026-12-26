@@ -127,6 +127,15 @@ pub enum Command {
         /// Stop after this many applies (for the tests; with --watch).
         #[arg(long, hide = true)]
         applies: Option<usize>,
+        /// The release's tag (default: the tag HEAD is exactly at, when there is one).
+        #[arg(long)]
+        tag: Option<String>,
+        /// The change it makes: a pull request or a ticket (recorded in pondra.applies).
+        #[arg(long)]
+        change: Option<String>,
+        /// Apply with no approval, for this reason: whoever runs the nodes only, and recorded as an emergency.
+        #[arg(long, value_name = "REASON")]
+        emergency: Option<String>,
     },
     /// Run the project's tests (tests/*.sql: any row back is a failure) in an environment (pondra test test).
     Test {
@@ -859,13 +868,13 @@ async fn run(cmd: Command) -> Result<(String, bool)> {
         Command::Init { dir, name } => init(dir.as_deref().unwrap_or("."), name).map(|s| (s, true)),
         Command::Login { url, project, token, user, provider } => login(url, &project, token, user, provider).await.map(|s| (s + "\n", true)),
         Command::Branch { name, from, delete, at } => branch_cmd(&at, name, from, delete).await,
-        Command::Plan { target, at, prune } => apply_env(&at.with(target), Run { apply: false, test: false, prune, fresh: false }).await,
+        Command::Plan { target, at, prune } => apply_env(&at.with(target), Run { apply: false, test: false, prune, fresh: false, release: Release::default() }).await,
         Command::Status { target, at } => status_env(&at.with(target)).await,
         Command::Capture { names, at } => capture_env(&at, &names).await,
         Command::Switch { name, at } => switch_cmd(&at, &name).await,
-        Command::Apply { target, at, watch, fresh, no_test, prune, applies } => {
+        Command::Apply { target, at, watch, fresh, no_test, prune, applies, tag, change, emergency } => {
             let at = at.with(target);
-            let run = Run { apply: true, test: !no_test, prune, fresh };
+            let run = Run { apply: true, test: !no_test, prune, fresh, release: Release { tag, change, emergency } };
             match watch {
                 true => watch_env(&at, run, applies).await.map(|()| (String::new(), true)),
                 false => apply_env(&at, run).await,
@@ -1041,12 +1050,22 @@ async fn list_branches(at: &Where) -> Result<String> {
 
 /// What a run does to an environment. `apply` false is a plan only; `test` runs tests/ after; `fresh` makes a
 /// clone's database again first; `prune` drops the objects the project no longer declares.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Run {
     apply: bool,
     test: bool,
     prune: bool,
     fresh: bool,
+    /// What an apply says of its release (`--tag`, `--change`, `--emergency`): sent with `/apply` only.
+    release: Release,
+}
+
+/// What an apply is for, as the caller words it: sent in its ask (`Ask.kind`, `tag`, `run`, `change`, `reason`).
+#[derive(Default)]
+struct Release {
+    tag: Option<String>,
+    change: Option<String>,
+    emergency: Option<String>,
 }
 
 /// Makes the project true in an environment, or shows what it would change: the plan, then each step, then the
@@ -1074,6 +1093,9 @@ async fn apply_env(at: &Where, run: Run) -> Result<(String, bool)> {
     }
     ask["test"] = json!(run.test);
     ask["plan"] = plan["plan"]["id"].clone();
+    for (k, v) in release_of(&run.release, dir).as_object().into_iter().flatten() {
+        ask[k] = v.clone();
+    }
     let done = node.post("/apply", ask).await?;
     if let Some(id) = done["waiting"].as_str() {
         let waiting = done["steps"].as_array().cloned().unwrap_or_default();
@@ -1095,6 +1117,23 @@ async fn apply_env(at: &Where, run: Run) -> Result<(String, bool)> {
         out.push_str(&format!("  console: {}/\n", node.base));
     }
     Ok((out, ok))
+}
+
+/// What an apply sends of its release (`/apply` only: the plan's id is made of what was asked, not of this). The tag defaults to
+/// the one git's HEAD is exactly at; the run is the CI job's link, from GitHub's variables when they are all set, else GitLab's.
+/// An emergency is kind `emergency` with its reason.
+fn release_of(release: &Release, dir: &Path) -> Value {
+    let tag = release.tag.clone().or_else(|| git(dir, &["describe", "--tags", "--exact-match"]));
+    let kind = release.emergency.as_ref().map(|_| "emergency");
+    json!({"kind": kind, "reason": release.emergency, "tag": tag, "change": release.change, "run": run_link()})
+}
+
+/// The CI job's link: GitHub's run when its variables are all set, else GitLab's job (`CI_JOB_URL`); none outside CI.
+fn run_link() -> Option<String> {
+    match ["GITHUB_SERVER_URL", "GITHUB_REPOSITORY", "GITHUB_RUN_ID"].map(crate::env::get) {
+        [Some(server), Some(repo), Some(id)] => Some(format!("{server}/{repo}/actions/runs/{id}")),
+        _ => crate::env::get("CI_JOB_URL"),
+    }
 }
 
 /// `pondra approve ID`: the node accepts the plan that waits (`POST /approve`, as `CALL approve`), as the approver's sign-in
@@ -1246,7 +1285,7 @@ async fn watch_env(at: &Where, run: Run, applies: Option<usize>) -> Result<()> {
     let mut count = 0;
     loop {
         // (--fresh applies to the first apply only: a save never makes the database again)
-        apply_say(&target, Run { fresh: run.fresh && count == 0, ..run }).await;
+        apply_say(&target, Run { fresh: run.fresh && count == 0, ..run.clone() }).await;
         count += 1;
         if applies.is_some_and(|n| count >= n) || !settled(dir, &mut last).await {
             return Ok(());
