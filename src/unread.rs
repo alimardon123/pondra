@@ -15,7 +15,6 @@ use crate::clock::Instant;
 use crate::in_turn::{trues, turned, InTurn, Kept, Term};
 use crate::kept_keys::{Asks, Lookups};
 use crate::narrow::{compared, wide, Base};
-use crate::lanes::packed;
 use crate::shown::{each, in_place, Runs, ShownExec};
 use crate::undecided::may_fail;
 use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, Scalar, UInt32Array};
@@ -134,9 +133,8 @@ impl Unread {
             Kept::All => Ok(Unread { cells, rows: self.rows }),
             Kept::At(at) => of(at.len(), &|a| Ok(take(a, &at, None)?)),
             Kept::Some(mask) => {
-                let filter = std::cell::OnceCell::new(); // (made for the first column that isn't packed)
-                let filter = || filter.get_or_init(|| FilterBuilder::new(&BooleanArray::new(mask.clone(), None)).optimize().build());
-                of(mask.count_set_bits(), &|a| packed(a, &mask).map_or_else(|| Ok(filter().filter(a)?), Ok))
+                let f = FilterBuilder::new(&BooleanArray::new(mask, None)).optimize().build();
+                of(f.count(), &|a| Ok(f.filter(a)?))
             }
         }
     }
