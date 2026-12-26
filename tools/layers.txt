@@ -180,6 +180,8 @@ radix engine
 duck_scalars engine
 duck_text engine
 eager engine
+another_value engine
+pivoted engine
 page_first engine
 from_last engine
 engine engine
@@ -208,6 +210,7 @@ measure_query engine
 measure_views engine
 finish engine
 few_groups engine
+places engine
 sets_once engine
 nans engine
 few engine

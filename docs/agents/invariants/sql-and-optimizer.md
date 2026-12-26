@@ -423,6 +423,27 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    0.0), a NULL meets nothing. A condition that may fail on a row the others settle isn't looked up by (`undecided`). Under 24
    held rows, or refused memory, it is the nested loop. A spread query's steps know it as that (`spmd`: its line says `join_type=`).
    `cargo test --lib range_join::`, tests/forms/range_joins.slt
+631. **A key's least and greatest value answer whether it has another one** (`another_value.rs`). A semi or an anti join on `y.k = x.k`
+   whose filter is `y.v <> x.v` alone meets `y` grouped by its keys to `min(v)` and `max(v)`, and asks whether either isn't `x.v`.
+   The rows are the same: a NULL on either side is neither, as in the pairs. Not for a float (its NaN and its zeros of two signs),
+   a value that draws anew, a filter that says more, or a NOT IN that counts NULLs. And only where the counts say `y` has four rows
+   a key or more and `x`, a join's rows weighed as `JoinOrder` weighs them, no fewer rows than `y` has keys: fewer are looked up in
+   `y` as they are.
+   `cargo test --lib another_value::`, `a_few_keys_cut_a_big_table_before_its_join`
+632. **A pivot's branches are worked out for every row, so each is one that can't fail** (`pivoted.rs`). Aggregates of CASEs (or with
+   FILTERs) whose conditions read a few columns are made of a grouping by the keys and those columns first, then of the CASEs over
+   its groups. In one such group every row takes the same branch, so the answers are the same, NULLs too: the conditions read
+   nothing but what it is grouped by, no float (two zeros are one group) and nothing that draws anew. A branch is a column, a
+   literal, a widening cast, a sum or product of DECIMALs with room for every value (`safe`), and a sum's type is one whose sums
+   can't pass their own (`exact`): a division, or a BIGINT's sum, would fail for a row its condition leaves out.
+   `cargo test --lib pivoted::`, `tests/forms/pivots.slt`
+636. **A place is no more than a remembered answer of the table's** (`places.rs`). Where every key of a grouping is a whole number, a
+   boolean or a text of 12 bytes or fewer (by its number among the column's texts) and the values lie close together, a row's group
+   is read at its keys' places in their columns' ranges, put together, NULL the first of each. A place met for the first time is
+   asked of `few_groups`' table, which alone holds the keys and numbers the groups; a value outside a range moves the ranges, and
+   every place is empty again. So the groups, their order and what goes up are the table's, and where the values lie too far apart
+   (past 262,144 places, four for each group the rows are worth, or 32 a row) the table goes on as if there had been none.
+   `cargo test --lib places::`, `few_groups::`
 594. **A set that hands each key on once is only ever a saving** (`keys_once.rs`, ADR-130). The side of a semi, anti or mark join that
    only says which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the
    first row of a key always goes on, a set is let go of (its keys too many, no memory, too few repeats, more keys than the plan
