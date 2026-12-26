@@ -1,246 +1,181 @@
 ---
-title: Change rows
-description: UPDATE, DELETE, MERGE and INSERT … ON CONFLICT on any table, a row's system columns, exactly-once changes, the change feed, and temporary tables.
+title: Update, delete and merge
+description: Change the rows of any table, from a condition, another table or a list, and retry a change safely.
+setup: |
+  DROP TABLE IF EXISTS stock;
+  DROP TABLE IF EXISTS deliveries;
+  CREATE TABLE stock (item VARCHAR PRIMARY KEY, qty INT, note VARCHAR);
+  INSERT INTO stock VALUES ('cake', 5, ''), ('jam', 8, ''), ('pie', 2, ''), ('tea', 10, '');
+  CREATE TABLE deliveries (item VARCHAR, qty INT);
+  INSERT INTO deliveries VALUES ('milk', 12), ('pie', 20), ('tea', 5)
+after: SELECT * FROM stock ORDER BY item
 ---
 
-import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+import { Aside } from '@astrojs/starlight/components';
+import Connect from '../../../components/Connect.astro';
 import Ways from '../../../components/Ways.astro';
 
-Every table takes `UPDATE`, `DELETE` and `MERGE`, not only keyed ones. Nothing is rewritten when a row
-changes: the new version is written like any new row, and the old one is hidden from every read.
-Materialized views, live queries and the change feed follow along.
+Every table takes changes, with a key or without one. Each change is one commit: all of it lands, or none of it. The views over
+the table follow in the same commit.
+
+| You have | Use |
+|---|---|
+| a condition that names the rows | [`UPDATE` or `DELETE`](#change-the-rows-that-match) |
+| another table that says what to change | [`UPDATE … FROM`](#change-rows-from-another-table) |
+| new rows, and some may be there already | [`INSERT … ON CONFLICT`](#add-a-row-or-change-the-one-that-is-there), with a key |
+| a table of changes: some new, some changed, some gone | [`MERGE`](#bring-a-table-in-line-with-another) |
+
+The examples start from a shop's stock and a delivery that has just come. Each one shows `stock` after it ran.
 
 ```sql
--- Four orders, all new
-CREATE TABLE orders (
-  id     BIGINT,
-  item   VARCHAR,
-  qty    INT,
-  status VARCHAR
-);
+-- What is on the shelf
+SELECT * FROM stock ORDER BY item;
 
-INSERT INTO orders VALUES
-  (1, 'tea', 2, 'new'),
-  (2, 'cake', 1, 'new'),
-  (3, 'tea', 1, 'new'),
-  (4, 'pie', 3, 'new');
-```
-
-## Update and delete rows
-
-```sql
--- Tea orders ship, and each gets one more
-UPDATE orders SET status = 'shipped', qty = qty + 1 WHERE item = 'tea';
-
--- Order 4 is cancelled
-DELETE FROM orders WHERE id = 4;
-
--- The orders left
-SELECT * FROM orders ORDER BY id;
+-- What has just come
+SELECT * FROM deliveries ORDER BY item;
 ```
 
 ```text
-+----+------+-----+---------+
-| id | item | qty | status  |
-+----+------+-----+---------+
-| 1  | tea  | 3   | shipped |
-| 2  | cake | 1   | new     |
-| 3  | tea  | 2   | shipped |
-+----+------+-----+---------+
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   |      |
+| jam  | 8   |      |
+| pie  | 2   |      |
+| tea  | 10  |      |
++------+-----+------+
++------+-----+
+| item | qty |
++------+-----+
+| milk | 12  |
+| pie  | 20  |
+| tea  | 5   |
++------+-----+
 ```
 
-`UPDATE` and `DELETE` answer with what they did. In Python that is a dict:
+<Connect />
 
-```python
-import pondra
+## Change the rows that match
 
-# Connect to the node on this machine
-db = pondra.connect("http://localhost:8080")
+`WHERE` names the rows, and `SET` says what becomes of them. A column that `SET` doesn't name stays as it is.
 
-# Mark order 2 as packed
-print(db.sql("UPDATE orders SET status = 'packed' WHERE id = 2"))
-```
-
-```text
-{'rows': 1, 'updated': 1, 'deleted': 0, 'inserted': 0}
-```
-
-A change is one commit, made by the lake's leader from one snapshot. It applies all or not at all, and
-two changes to the same rows from different nodes at once don't lose either. You can send the statement
-to any node.
-
-## Update or delete with another table
-
-`UPDATE … FROM` and `DELETE … USING` join the table to another one, as in Postgres:
-
-```sql
--- Parcels start out sent
-CREATE TABLE parcels (id BIGINT, status VARCHAR);
-
-INSERT INTO parcels VALUES
-  (1, 'sent'),
-  (2, 'sent'),
-  (3, 'sent');
-
--- The scans that say what happened
-CREATE TABLE scans (id BIGINT, event VARCHAR);
-
-INSERT INTO scans VALUES
-  (1, 'delivered'),
-  (3, 'lost'),
-  (3, 'lost');
-
--- A delivered scan sets the status
-UPDATE parcels
-SET status = s.event
-FROM scans s
-WHERE parcels.id = s.id
-  AND s.event = 'delivered';
-
--- A lost scan deletes the parcel
-DELETE FROM parcels USING scans s
-WHERE parcels.id = s.id
-  AND s.event = 'lost';
-
--- The parcels left
-SELECT * FROM parcels ORDER BY id;
-```
-
-```text
-+----+-----------+
-| id | status    |
-+----+-----------+
-| 1  | delivered |
-| 2  | sent      |
-+----+-----------+
-```
-
-Parcel 3 matches two scans and is deleted once.
-
-## Insert or update on a key
-
-On a keyed table, `INSERT … ON CONFLICT (key)` decides what a row does when its key is already there:
-`DO NOTHING` skips it, and `DO UPDATE SET` changes the row that is there. In `SET`, the table's name is
-the row that is there and `excluded` is the row you sent.
-
-```sql
--- One row per page, keyed by page
-CREATE TABLE visits (page VARCHAR PRIMARY KEY, n BIGINT);
-
-INSERT INTO visits VALUES
-  ('home', 1),
-  ('docs', 1);
-
--- Add to each count, and insert the new blog page
-INSERT INTO visits VALUES
-  ('home', 1),
-  ('blog', 1)
-ON CONFLICT (page) DO UPDATE SET n = visits.n + excluded.n;
-
--- A page that is there is kept as it is
-INSERT INTO visits VALUES ('docs', 99)
-ON CONFLICT (page) DO NOTHING;
-
--- Each page with its count
-SELECT * FROM visits ORDER BY page;
-```
-
-```text
-+------+---+
-| page | n |
-+------+---+
-| blog | 1 |
-| docs | 1 |
-| home | 2 |
-+------+---+
-```
-
-Without `ON CONFLICT`, a plain `INSERT` of a key the table holds is refused. `INSERT OR REPLACE` replaces
-the row, as a load does, and `MERGE` does the same jobs and more. Two rows of one `INSERT … ON CONFLICT` with the same key: `DO NOTHING` keeps the first, as Postgres does; `DO UPDATE` refuses the statement with `21000`, as Postgres does, since a row can't change twice in one statement. A `MERGE` whose source rows match one row twice is refused the same way. NULLs never conflict. MySQL's `ON DUPLICATE KEY UPDATE` is refused, with the Postgres form to use instead.
-
-## Empty a table
-
-`TRUNCATE t` deletes every row and keeps the table, its columns and its options. To remove the table
-too, use `DROP TABLE`. `TRUNCATE a, b` empties several tables in one commit: all of them or none, as in
-Postgres. `TRUNCATE t CASCADE` empties the tables that reference `t` by a `FOREIGN KEY` too, and those that
-reference them. Without `CASCADE`, or with `RESTRICT`, `TRUNCATE t` of a table an enforced key names is refused, as in Postgres (`TRUNCATE t, c` empties both);
-the rows that name it by one said `NOT ENFORCED` stay. `TRUNCATE t RESTART IDENTITY`
-starts the ids of an identity column again too, in a commit after the one that takes the rows. In a transaction, its own rows
-are numbered from the start at once, and everyone's once it commits; a `ROLLBACK` leaves the ids as they were. Another transaction's
-`TRUNCATE t RESTART IDENTITY` waits for its end, as in Postgres, but no other write does: a row another session inserts
-before then keeps an id that comes again later, so run it while nothing else writes to the table.
-
-```sql
--- A table with two rows to empty
-CREATE TABLE scratch (a BIGINT);
-
-INSERT INTO scratch VALUES
-  (1),
-  (2);
-```
-
-<Ways sql={`TRUNCATE scratch;`} />
-
-```sql
-SELECT count(*) AS n FROM scratch;
-```
-
-```text
-+---+
-| n |
-+---+
-| 0 |
-+---+
-```
-
-## Merge rows from another table
-
-`MERGE` lines a source up against a table and decides for each row: change it, delete it, or add it.
-Every option, in every API, is on [its own page](/pondra/sql/merge/).
-
-```sql
--- The stock on hand
-CREATE TABLE stock (sku VARCHAR, qty INT, note VARCHAR);
-
-INSERT INTO stock VALUES
-  ('tea', 10, ''),
-  ('cake', 5, ''),
-  ('pie', 2, ''),
-  ('jam', 8, '');
-
--- The deliveries that arrive
-CREATE TABLE deliveries (sku VARCHAR, qty INT);
-
-INSERT INTO deliveries VALUES
-  ('tea', 5),
-  ('cake', -5),
-  ('pie', 20),
-  ('milk', 12);
-```
-
-<Ways sql={`MERGE INTO stock t USING deliveries s ON t.sku = s.sku
-  WHEN MATCHED AND t.qty + s.qty <= 0 THEN DELETE
-  WHEN MATCHED THEN UPDATE SET qty = t.qty + s.qty
-  WHEN NOT MATCHED THEN INSERT (sku, qty, note) VALUES (s.sku, s.qty, 'new')
-  WHEN NOT MATCHED BY SOURCE AND t.qty < 10 THEN UPDATE SET note = 'no delivery';`} />
-
-`MERGE` answers with how many rows it updated, deleted and inserted:
-
-```text
-{"rows":5,"updated":3,"deleted":1,"inserted":1}
-```
-
-`tea` and `pie` got their delivery, `cake` came to 0 and is gone, `milk` is new, and `jam` had no delivery
-and was low.
-
-```sql
-SELECT * FROM stock ORDER BY sku;
-```
+<Ways sql={`-- Three of the cakes were sold
+UPDATE stock
+SET qty = qty - 3, note = 'fresh today'
+WHERE item = 'cake'`} python={`# Three of the cakes were sold
+db.table("stock").update(
+    where=col("item") == "cake",
+    set={"qty": col("qty") - 3, "note": lit("fresh today")},
+)`} pyspark={`# Three of the cakes were sold
+DeltaTable.forName(spark, "stock").update(
+    condition=F.col("item") == "cake",
+    set={"qty": F.col("qty") - 3, "note": F.lit("fresh today")},
+)`} />
 
 ```text
 +------+-----+-------------+
-| sku  | qty | note        |
+| item | qty | note        |
 +------+-----+-------------+
+| cake | 2   | fresh today |
+| jam  | 8   |             |
+| pie  | 2   |             |
+| tea  | 10  |             |
++------+-----+-------------+
+```
+
+[UPDATE](/pondra/sql/update/) has every way to set a column.
+
+## Delete the rows that match
+
+<Ways sql={`-- Stop selling what is nearly gone
+DELETE FROM stock WHERE qty < 6`} python={`# Stop selling what is nearly gone
+db.table("stock").delete(where=col("qty") < 6)`} pyspark={`# Stop selling what is nearly gone
+DeltaTable.forName(spark, "stock").delete(F.col("qty") < 6)`} />
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| jam  | 8   |      |
+| tea  | 10  |      |
++------+-----+------+
+```
+
+To delete every row and keep the table, use `TRUNCATE stock`. [DELETE](/pondra/sql/delete/) has both.
+
+A deleted row isn't lost at once. You can [read the table as it was](/pondra/guides/past/), and put it back.
+
+## Change rows from another table
+
+`UPDATE … FROM` joins the table to another one, and sets values from it.
+
+**When to use it:** the new values are in a table or a file, and every row you want to change is there already.
+
+<Ways sql={`-- Add what was delivered to what is there
+UPDATE stock
+SET qty = stock.qty + d.qty
+FROM deliveries d
+WHERE stock.item = d.item`} ours />
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   |      |
+| jam  | 8   |      |
+| pie  | 22  |      |
+| tea  | 15  |      |
++------+-----+------+
+```
+
+The milk isn't in the stock yet, so nothing happened to it. `DELETE FROM stock USING deliveries d WHERE …` deletes by another table the same way.
+
+## Add a row, or change the one that is there
+
+On a table with a key, `ON CONFLICT` says what to do when the key is taken. `excluded` is the row you sent.
+
+**When to use it:** you don't know whether the row is there, such as a count for each page or the last state of a device.
+
+<Ways sql={`-- Two more teas, and milk for the first time
+INSERT INTO stock VALUES ('tea', 2, ''), ('milk', 6, 'new')
+ON CONFLICT (item) DO UPDATE SET qty = stock.qty + excluded.qty`} ours />
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   |      |
+| jam  | 8   |      |
+| milk | 6   | new  |
+| pie  | 2   |      |
+| tea  | 12  |      |
++------+-----+------+
+```
+
+`DO NOTHING` keeps the row that is there. [INSERT](/pondra/sql/insert/#when-a-key-is-taken) has the shorter forms.
+
+## Bring a table in line with another
+
+`MERGE` puts two tables side by side, and says what to do with the rows that are in both, only in the source, or only in the target.
+
+**When to use it:** a file or a table arrives with new, changed and missing rows, and one statement must deal with all three.
+
+<Ways sql={`-- Take in the delivery, add what is new, and mark what didn't come
+MERGE INTO stock t
+USING deliveries s
+  ON t.item = s.item
+WHEN MATCHED THEN
+  UPDATE SET qty = t.qty + s.qty
+WHEN NOT MATCHED THEN
+  INSERT (item, qty, note) VALUES (s.item, s.qty, 'new')
+WHEN NOT MATCHED BY SOURCE THEN
+  UPDATE SET note = 'no delivery'`} />
+
+```text
++------+-----+-------------+
+| item | qty | note        |
++------+-----+-------------+
+| cake | 5   | no delivery |
 | jam  | 8   | no delivery |
 | milk | 12  | new         |
 | pie  | 22  |             |
@@ -248,847 +183,79 @@ SELECT * FROM stock ORDER BY sku;
 +------+-----+-------------+
 ```
 
-The three kinds of `WHEN`:
+The source can be a query, a list of values or a file. [MERGE](/pondra/sql/merge/) has every option, and the clients' own way to write each.
 
-| Clause | Which rows | Can do |
-|---|---|---|
-| `WHEN MATCHED` | target rows with a source row | `UPDATE SET …`, `DELETE` |
-| `WHEN NOT MATCHED` | source rows with no target row | `INSERT` |
-| `WHEN NOT MATCHED BY SOURCE` | target rows with no source row | `UPDATE SET …`, `DELETE` |
+## Change once, even when you retry
 
-Add `AND condition` to a clause to narrow it. A row takes the first clause of its kind whose condition
-holds. `INSERT` without a column list takes the table's columns in order.
+A program that loses its connection can't know whether its change landed. Give the change a name, and send it again: the second time it does nothing.
 
-The source can be a table, a view, a subquery or a `VALUES` list:
-
-```sql
--- Change or add rows from a list of values
-MERGE INTO stock t
-  USING (VALUES ('tea', 1), ('fig', 4)) AS s(sku, qty) ON t.sku = s.sku
-  WHEN MATCHED THEN UPDATE SET qty = t.qty + s.qty
-  WHEN NOT MATCHED THEN INSERT VALUES (s.sku, s.qty, 'from a list');
-```
-
-In the [shell](/pondra/start/shell/) it can be a file on your machine, which is how you apply a CSV of
-changes:
-
-```bash
-# Write the changes to a CSV file
-printf 'sku,qty\ntea,1\nplum,3\n' > changes.csv
-
-# Apply them to the stock table
-pondra lake <<'SQL'
-MERGE INTO stock t USING 'changes.csv' s ON t.sku = s.sku
-  WHEN MATCHED THEN UPDATE SET qty = t.qty + s.qty
-  WHEN NOT MATCHED THEN INSERT VALUES (s.sku, s.qty, 'from a file')
-SQL
-```
-
-```text
-{"rows":2,"updated":1,"deleted":0,"inserted":1}
-```
-
-A target row that matches two source rows is an error, not a guess:
-
-```python
-# Two source rows match tea, so the statement is refused
-
-try:
-    db.sql("""
-        MERGE INTO stock t
-        USING (
-            SELECT 'tea' AS sku, 1 AS qty
-            UNION ALL
-            SELECT 'tea', 2
-        ) s ON t.sku = s.sku
-        WHEN MATCHED THEN UPDATE SET qty = s.qty
-    """)
-except Exception as e:
-    print(e)
-```
-
-```text
-400: MERGE command cannot affect row a second time: ensure that not more than one source row matches any one target row
-```
-
-## System columns
-
-Every row carries four columns of its own. `SELECT *` leaves them out, and naming one brings it in.
-
-| Column | What it is |
-|---|---|
-| `_row_id` | Which row it is, from its `INSERT` on. An `UPDATE` or `MERGE` keeps it. |
-| `_version` | The commit that wrote this version of the row. |
-| `_created_at` | When the row's first version was committed. Kept through changes. |
-| `_updated_at` | When this version was committed. |
-
-```python
-# The milk row's ids and versions before the change
-before = db.sql("SELECT _row_id, _version FROM stock WHERE sku = 'milk'").rows()[0]
-
-# Raise the milk quantity
-db.sql("UPDATE stock SET qty = qty + 1 WHERE sku = 'milk'")
-
-# The same row after the change
-after = db.sql("""
-    SELECT _row_id, _version, _created_at, _updated_at
-    FROM stock
-    WHERE sku = 'milk'
-""").rows()[0]
-
-# The id stays, the version moves on, and the update is later
-print(
-    after["_row_id"] == before["_row_id"],
-    after["_version"] > before["_version"],
-    after["_updated_at"] > after["_created_at"],
-)
-```
-
-```text
-True True True
-```
-
-Use `_row_id` to name a row when a table has no key of its own. Their names are reserved: `CREATE TABLE`
-refuses a column called `_row_id`.
-
-## Change rows exactly once
-
-A job id makes a change safe to retry. The node remembers it, and a second statement with the same id
-does nothing:
-
-<Tabs syncKey="lang">
-  <TabItem label="Python">
-    ```python
-    bump = "UPDATE stock SET qty = qty + 100 WHERE sku = 'pie'"
-
-    # The first run changes the row
-    print(db.sql(bump, job="restock-2026-09-28"))
-
-    # A retry with the same job id changes nothing
-    print(db.sql(bump, job="restock-2026-09-28"))
-
-    # The quantity went up once
-    print(db.sql("SELECT qty FROM stock WHERE sku = 'pie'").rows())
-    ```
-
-    ```text
-    {'rows': 1, 'updated': 1, 'deleted': 0, 'inserted': 0}
-    {'duplicate': True}
-    [{'qty': 122}]
-    ```
-  </TabItem>
-  <TabItem label="CLI">
-    ```bash
-    # The statement, kept in a variable
-    bump="UPDATE stock SET qty = qty + 100 WHERE sku = 'jam'"
-
-    # Send it twice with one job id
-    for attempt in 1 2; do
-      curl -s -w '\n' -X POST \
-        "http://localhost:8080/sql?job=restock-jam-2026-09-28" \
-        -d "$bump"
-    done
-    ```
-
-    ```text
-    {"rows":1,"updated":1,"deleted":0,"inserted":0}
-    {"duplicate":true}
-    ```
-  </TabItem>
-</Tabs>
-
-The second answer is `duplicate`, and the quantity went up by 100 once.
-
-## Follow the changes
-
-`GET /watch/orders?changes=true` streams every change to a table as it commits, as JSON lines. Each row
-comes with its system columns, a `_change_type` and `_changed_by` (who made the change). A line leaves out `_changed_by` where none is said, so read it with `row.get("_changed_by")`:
-
-| `_change_type` | When |
-|---|---|
-| `insert` | A row is added. |
-| `update_preimage` | The row as it was before an `UPDATE`. |
-| `update_postimage` | The row as it is after it. |
-| `delete` | A row is deleted. |
-
-A keyed table's changes are `upsert` and `delete`. The clients wrap the route, and `after=0` replays what
-the node still holds first:
-
-<Tabs syncKey="lang">
-  <TabItem label="Python">
-    ```python
-    import itertools
-
-    # A notes table with two rows
-    db.sql("CREATE TABLE notes (id BIGINT, qty INT)")
-    db.sql("INSERT INTO notes VALUES (1, 1), (2, 2)")
-
-    # Raise row 2, then delete row 1
-    db.sql("UPDATE notes SET qty = 20 WHERE id = 2")
-    db.sql("DELETE FROM notes WHERE id = 1")
-
-    # Print the first five changes, from the start of the log
-    for row in itertools.islice(db.watch("notes", after=0, changes=True), 5):
-        print(row["_change_type"], row["id"], row["qty"])
-    ```
-  </TabItem>
-  <TabItem label="JavaScript">
-    ```js
-    import { connect } from "pondra";
-
-    // Connect to the node on this machine
-    const db = connect("http://localhost:8080");
-
-    // A notes table with two rows
-    await db.sql("CREATE TABLE notes_js (id BIGINT, qty INT)");
-    await db.sql("INSERT INTO notes_js VALUES (1, 1), (2, 2)");
-
-    // Raise row 2, then delete row 1
-    await db.sql("UPDATE notes_js SET qty = 20 WHERE id = 2");
-    await db.sql("DELETE FROM notes_js WHERE id = 1");
-
-    // Print the first five changes, from the start of the log
-    let n = 0;
-    for await (const row of db.watch("notes_js", { after: 0, changes: true })) {
-      console.log(row._change_type, row.id, row.qty);
-      if (++n === 5) break;
-    }
-    ```
-  </TabItem>
-</Tabs>
-
-```text
-insert 1 1
-insert 2 2
-update_preimage 2 2
-update_postimage 2 20
-delete 1 1
-```
-
-`db.position` is the commit the watcher has reached; pass it as `after` to carry on where it stopped.
-How far back `after` reaches is set by `pondra serve --changelog-secs`, which keeps the log that many
-seconds as a replayable feed. Without it, the log is kept for `--retain-secs` (60 seconds).
-
-### The changes in SQL
-
-`changes(t)` reads the same changes in a `FROM`, so a query can filter, join and count them:
-
-```sql
--- A shelf with two items
-CREATE TABLE shelf (sku VARCHAR, qty INT);
-
-INSERT INTO shelf VALUES
-  ('tea', 1),
-  ('jam', 2);
-
--- Jam goes up to 20
-UPDATE shelf SET qty = 20 WHERE sku = 'jam';
-
--- Tea leaves the shelf
-DELETE FROM shelf WHERE sku = 'tea';
-
--- Every change, in commit order
-SELECT _change_type, sku, qty
-FROM changes(shelf)
-ORDER BY _version, _change_type DESC, sku;
-```
-
-```text
-_change_type      sku  qty
-insert            jam  2
-insert            tea  1
-update_preimage   jam  2
-update_postimage  jam  20
-delete            tea  1
-```
-
-`WHERE _version > 41` reads only the commits after 41, so a job that keeps the last `_version` it
-saw carries on from there. It needs `SELECT` on every column of the table, and a view keeps no
-changes of its own: read its tables' instead.
-
-## Views follow
-
-A materialized view that only filters or projects a table follows `UPDATE` and `DELETE` of it: a row
-that changes is changed in the view, a row that no longer matches leaves it, and one that starts to match joins it. A view that adds up
-(`sum` and `count`, grouped) takes the old rows back and adds the new ones in the same commit as the
-change. Give it a `count(*)`, so it knows when a group has no rows left and drops it.
-
-```sql
--- Quantities per item, kept current
-CREATE MATERIALIZED VIEW qty_by_item AS
-SELECT item, sum(qty) AS n, count(*) AS orders
-FROM orders
-GROUP BY item;
-
--- Order 1 is set to 5 units
-UPDATE orders SET qty = 5 WHERE id = 1;
-
--- Cake's only order is deleted
-DELETE FROM orders WHERE item = 'cake';
-
--- The totals per item
-SELECT * FROM qty_by_item ORDER BY item;
-```
-
-```text
-+------+---+--------+
-| item | n | orders |
-+------+---+--------+
-| tea  | 7 | 2      |
-+------+---+--------+
-```
-
-`cake` has no orders left, so its group is gone. A view of a filter follows in the same way:
-
-```sql
--- A view of the tea orders
-CREATE MATERIALIZED VIEW tea_orders AS
-SELECT id, qty FROM orders WHERE item = 'tea';
-
--- Order 1 is set to 9 units
-UPDATE orders SET qty = 9 WHERE id = 1;
-```
-
-`tea_orders` now holds order 1 with `qty` 9. Change an order's `item` and it leaves the view or joins it.
-
-A view that keeps a `min` or `max` (or adds up without a `count(*)`) can't take a row back, so the
-change works the groups it touches out again from the table, in the change's own commit:
-
-```sql
--- The biggest order per item
-CREATE MATERIALIZED VIEW biggest AS
-SELECT item, max(qty) AS most FROM orders GROUP BY item;
-
--- Order 1 drops to one unit
-UPDATE orders SET qty = 1 WHERE id = 1;
-
--- Each item's biggest order now
-SELECT * FROM biggest ORDER BY item;
-```
-
-```text
-+------+------+
-| item | most |
-+------+------+
-| tea  | 2    |
-+------+------+
-```
-
-Order 1 held the biggest `tea`, so `tea` is worked out again from the orders it has now. An `INSERT`
-costs no more than before: only a change that takes rows back works its groups out again.
-
-Some views can't follow a change: one that emits windows, sessions or matches once, one that pairs two
-streams' rows as they arrive, and streaming tasks. While one of them reads a table, a change that takes rows
-back is refused with SQLSTATE `2BP01`, naming the view and why. Drop the view, or change a copy of the
-table. A change that matches no row isn't refused: an `UPDATE` or `DELETE` that matches nothing answers
-`0`, and a `MERGE` that only inserts is followed as an `INSERT`.
-
-A merge table takes `INSERT`s only. Its rows add up as they are read: that covers a table with `MERGE`
-columns, and a `GROUP BY` view's table. `UPDATE` and `DELETE` on one are refused with SQLSTATE `0A000`, so
-write the change as rows that add up to it (an `INSERT`).
-
-## Temporary tables
-
-`CREATE TEMP TABLE` makes a table only your connection sees, held in the node's memory. It takes
-`INSERT`, `UPDATE`, `DELETE` and `MERGE`, and joins with the lake's tables. It is gone when you close the
-connection.
-
-```python
-# A temporary copy of the stock lines with more than ten
-db.sql("CREATE TEMP TABLE picks AS SELECT sku, qty FROM stock WHERE qty > 10")
-
-# Set tea's pick to zero, in the copy only
-db.sql("UPDATE picks SET qty = 0 WHERE sku = 'tea'")
-
-# Each pick beside its stock
-print(db.sql("""
-    SELECT s.sku, s.qty AS in_stock, p.qty AS picked
-    FROM stock s
-    JOIN picks p USING (sku)
-    ORDER BY s.sku
-""").rows())
-
-# Closing the connection drops the temp table
-db.close()
-```
-
-```text
-[{'sku': 'jam', 'in_stock': 108, 'picked': 108}, {'sku': 'milk', 'in_stock': 13, 'picked': 13}, {'sku': 'pie', 'in_stock': 122, 'picked': 122}, {'sku': 'tea', 'in_stock': 17, 'picked': 0}]
-```
-
-The change to `picks` left `stock` alone: `tea` is 0 in the copy and 17 in the table. JavaScript's
-`await db.sql(…)` and `await db.close()` do the same, and so does a `psql` session until it ends.
-
-## Transactions
-
-`BEGIN` … `COMMIT` makes several statements one commit: all of them or none, with the views that
-follow the tables moving with it. Nobody else sees the transaction's writes until `COMMIT`.
+**When to use it:** any change from a program or a schedule that may run twice.
 
 ```python
 import pondra
 
-# Connect to the node on this machine
 db = pondra.connect("http://localhost:8080")
 
-# Balances that can't go below zero
-db.sql("CREATE TABLE accounts (id BIGINT, balance BIGINT CHECK (balance >= 0))")
-db.sql("INSERT INTO accounts VALUES (1, 100), (2, 50)")
+# The same change, sent twice under one name
+restock = "UPDATE stock SET qty = qty + 100 WHERE item = 'jam'"
+print(db.sql(restock, job="restock-2026-12-24"))
+print(db.sql(restock, job="restock-2026-12-24"))
+```
 
-# Move 30 from account 1 to account 2, in one commit
-with db.transaction():
-    db.sql("UPDATE accounts SET balance = balance - 30 WHERE id = 1")
-    db.sql("UPDATE accounts SET balance = balance + 30 WHERE id = 2")
-    print(db.sql("SELECT id, balance FROM accounts ORDER BY id").rows())
+```js
+import { connect } from "pondra";
 
-# Both rows came from one commit
-print(db.sql("""
-    SELECT count(DISTINCT _version) AS commits
-    FROM accounts
-    WHERE id IN (1, 2)
-""").rows())
+const db = connect("http://localhost:8080");
+
+// The same change, sent twice under one name
+const restock = "UPDATE stock SET qty = qty + 100 WHERE item = 'pie'";
+console.log(await db.sql(restock, { job: "restock-pie-2026-12-24" }));
+console.log(await db.sql(restock, { job: "restock-pie-2026-12-24" }));
+```
+
+```bash
+# The same change, sent twice under one name
+for attempt in 1 2; do
+  curl -s 'localhost:8080/sql?job=restock-tea-2026-12-24' \
+    -d "UPDATE stock SET qty = qty + 100 WHERE item = 'tea'"; echo
+done
 ```
 
 ```text
-[{'id': 1, 'balance': 70}, {'id': 2, 'balance': 80}]
-[{'commits': 1}]
+{"rows":1,"updated":1,"deleted":0,"inserted":0}
+{"duplicate":true}
 ```
 
-A statement that fails fails its transaction: until it ends, every statement is refused
-(`25P02`, as in Postgres), and `COMMIT` rolls it back. `with db.transaction():` rolls back when its
-block raises:
+The Python and JavaScript clients also name each write by themselves, so their own retries are safe without this.
 
-```python
-# Account 1 can't go below zero, so the whole block rolls back
-try:
-    with db.transaction():
-        db.sql("UPDATE accounts SET balance = balance + 500 WHERE id = 2")
-        db.sql("UPDATE accounts SET balance = balance - 500 WHERE id = 1")
-except pondra.PondraError as e:
-    print(e.sqlstate)
+## Name a row that has no key
 
-# The balances are as they were before the block
-print(db.sql("SELECT id, balance FROM accounts ORDER BY id").rows())
-```
-
-```text
-23514
-[{'id': 1, 'balance': 70}, {'id': 2, 'balance': 80}]
-```
-
-A transaction belongs to a session: a Postgres connection, an HTTP client that sends the same
-`x-pondra-session` header, an MCP client with its `Mcp-Session-Id`, or a Flight SQL transaction from
-`BeginTransaction`. The Python and JavaScript clients keep one session per connection. Closing it rolls
-its transaction back. Over the Postgres port the connection is the session, so drivers' transactions
-work as they do with Postgres (psycopg's `with conn.transaction()`, JDBC's `setAutoCommit(false)`):
-
-```sql norun
--- Both writes land in one commit, or neither
-BEGIN;
-
--- Take 10 from account 1
-UPDATE accounts SET balance = balance - 10 WHERE id = 1;
-
--- Record the move
-INSERT INTO history VALUES (1, -10);
-
--- Commit both writes together
-COMMIT;
-```
-
-Over HTTP, send the statements of one transaction with the same `x-pondra-session` header, or all of
-them in one request: `BEGIN; …; COMMIT`.
-
-### Isolation levels
-
-A transaction runs as `READ COMMITTED` unless it asks for another level, as in Postgres.
-
-| Level | What a statement reads | A row another transaction is changing |
-|---|---|---|
-| `READ COMMITTED` (the default) | the newest commit when the statement starts | the statement waits for that transaction to end, then changes the row as it was left |
-| `REPEATABLE READ` | the newest commit when the transaction's first statement starts | nothing waits. If another commit changed a row after that snapshot, the `COMMIT` is refused with `40001` |
-| `SERIALIZABLE` | refused (`0A000`): `REPEATABLE READ` is snapshot isolation, which allows write skew | |
-
-Under `REPEATABLE READ` every read stays at the snapshot, also after the table's newer rows have moved
-into its files. A keyed table that keeps no past (one with a TTL, a merge table, or one published as
-Delta or Iceberg) can't be read as it was then once that happens, so the statement is refused with
-`40001`.
-
-Ask for a level with `BEGIN ISOLATION LEVEL REPEATABLE READ`, with `SET TRANSACTION ISOLATION LEVEL`
-before the transaction's first statement, or for a whole session with
-`SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL`. `READ UNCOMMITTED` runs as `READ COMMITTED`,
-as it does in Postgres. `SHOW transaction_isolation` says what runs. `BEGIN READ ONLY` refuses every
-write with `25006`.
-
-After `40001`, run the transaction again: `PondraError.sqlstate == "40001"` in Python, psycopg's
-`SerializationFailure`, pgbench's `--max-tries`.
-
-### Waiting for a row
-
-Two transactions that change the same row never both build on its old value. The second one waits for
-the first to end, then changes the row as the first left it. Waiting is first come, first served. This
-example uses two connections, so two sessions, each with its own transaction:
-
-```python
-import threading
-import time
-
-# Two connections, so two sessions with their own transactions
-first = pondra.connect("http://localhost:8080")
-second = pondra.connect("http://localhost:8080")
-
-# The first session locks the row of account 2
-first.sql("BEGIN")
-first.sql("UPDATE accounts SET balance = balance + 1 WHERE id = 2")
-
-def change_later():
-    # The second session's change waits for the first
-    second.sql("BEGIN")
-    started = time.time()
-    second.sql("UPDATE accounts SET balance = balance + 10 WHERE id = 2")
-    print("second waited:", time.time() - started >= 1)
-    second.sql("COMMIT")
-
-thread = threading.Thread(target=change_later)
-thread.start()
-
-# Give the second session time to start waiting
-time.sleep(1)
-first.sql("COMMIT")
-thread.join()
-print(db.sql("SELECT id, balance FROM accounts ORDER BY id").rows())
-```
-
-```text
-second waited: True
-[{'id': 1, 'balance': 70}, {'id': 2, 'balance': 91}]
-```
-
-An `UPDATE`, `DELETE`, `MERGE` or `INSERT … ON CONFLICT` locks the rows it changes until its transaction
-ends. A plain `INSERT` into an append table locks nothing: new rows can't meet another transaction's. A
-table with a `UNIQUE` constraint takes no row locks either: its `COMMIT` refuses a row another commit
-changed with `40001`, and a value another transaction gave meanwhile with `23505`, instead.
-`SELECT … FOR UPDATE` locks the rows it returns. With `NOWAIT` it refuses at once with `55P03` instead
-of waiting. `SKIP LOCKED` is refused by name (`0A000`). Outside a transaction it waits, or is refused, the
-same way, and lets its locks go as it ends.
-
-A wait can end in three ways besides a commit:
-
-- A wait that would close a loop (A waits for B's row while B waits for A's) is refused at once with
-  `40P01`, and the other transaction goes on.
-- `SET lock_timeout = '2s'` bounds a wait. Past it, the statement fails with `55P03`.
-- A statement cancelled by its client (psql's Ctrl-C, a driver's cancel) fails with `57014`.
-
-Any of these fails the transaction, as any failed statement does: until `ROLLBACK`, its next statements
-are refused with `25P02`.
-
-### Savepoints
-
-`SAVEPOINT name` marks a point in the transaction. `ROLLBACK TO SAVEPOINT name` undoes the writes made
-after it and keeps the transaction open, and `RELEASE SAVEPOINT name` forgets the mark and keeps the
-writes. A `ROLLBACK TO` clears a failed transaction, so the statements after it run.
-
-```python
-with db.transaction():
-    # Account 3 is opened, and a savepoint is set
-    db.sql("INSERT INTO accounts VALUES (3, 100)")
-    db.sql("SAVEPOINT before_fee")
-
-    # The fee is taken, then undone
-    db.sql("UPDATE accounts SET balance = balance - 30 WHERE id = 3")
-    db.sql("ROLLBACK TO SAVEPOINT before_fee")
-
-# Account 3 keeps its balance of 100
-print(db.sql("SELECT id, balance FROM accounts WHERE id = 3").rows())
-```
-
-```text
-[{'id': 3, 'balance': 100}]
-```
-
-A row lock taken after a savepoint stays held until the transaction ends, even if `ROLLBACK TO` undid the
-write that took it. Another transaction can wait longer than it would in Postgres because of that.
-A savepoint outside a transaction is refused (`25P01`), and an unknown name is `3B001`.
-
-### Tables in a transaction
-
-A plain `CREATE TABLE` in a transaction belongs to the transaction, as in Postgres. The transaction's own
-statements read and write the new table at once. Other sessions see neither the table nor its rows until
-`COMMIT`, which writes both in one commit. `ROLLBACK`, or a `ROLLBACK TO` a savepoint taken before the
-`CREATE`, leaves no table. A `DROP TABLE` of it in the same transaction forgets it and its rows. This is
-what dbt's seeds, pandas' `to_sql` and other tools that wrap a `CREATE TABLE` and its `INSERT`s in one
-transaction expect:
-
-```python
-# The table and its row are made in one transaction
-with db.transaction():
-    db.sql("CREATE TABLE fees (id BIGINT, amount BIGINT)")
-    db.sql("INSERT INTO fees VALUES (1, 5)")
-
-# The table is there, with its row
-print(db.sql("SELECT count(*) AS n FROM fees").rows())
-```
-
-```text
-[{'n': 1}]
-```
-
-If another session made a table of the same name and committed first, the `COMMIT` is refused with
-`42P07` and nothing of the transaction is written.
-
-`CREATE TABLE … AS` in a transaction belongs to it the same way. Its rows go to files as the statement runs,
-as they do outside a transaction, so a table of any size takes no more memory; other sessions don't see the
-table until `COMMIT`, which names it in the same commit as the rest of the transaction. `ROLLBACK`, a failed
-statement or a `ROLLBACK TO` leaves no table and lets its files go. A write to the new table in the same
-transaction (`INSERT`, `UPDATE`, `DELETE`, `COPY`) is the transaction's too: `COMMIT` writes its rows and
-names the table in one step, and `ROLLBACK` leaves neither. An `ALTER TABLE` of the new table after such a
-write makes the table at once first, with a notice, and is then the transaction's as any table's is.
-
-A `CREATE TABLE` with a primary key, an identity or `serial` column, a `CHECK` or `UNIQUE`, `partition_by`
-or another file format belongs to the transaction the same way: the empty table is made as the statement
-runs, under a name nobody else reads, and `COMMIT` names it. So a migration's
-`CREATE TABLE users (id bigserial PRIMARY KEY, …)`, and the rows it seeds the table with, are all or
-nothing with the rest of it. An identity's
-sequence is made with the table, under the name it takes after `COMMIT`; other sessions can see that
-sequence before `COMMIT`, and `ROLLBACK` drops it with the table.
-
-A `FOREIGN KEY` between tables the transaction makes belongs to it too, written in the `CREATE TABLE` or added
-by `ALTER TABLE … ADD CONSTRAINT`, so two tables may each reference the other. The rows the transaction writes
-are checked against it at once, `COMMIT` writes it with the tables, and `ROLLBACK`, or a `ROLLBACK TO` before
-it, leaves none. A `CREATE TABLE … AS` takes no `FOREIGN KEY` to a table its transaction made or renamed
-(`0A000`): add it with the next statement. A key between tables that were there is kept until `COMMIT` too, which proves it over both tables' rows: a migration that fails leaves none. Said `DEFERRABLE INITIALLY DEFERRED`, as Django writes each one, a key is looked at only by `COMMIT`, so rows may come in any order:
+Every row has four columns that `SELECT *` leaves out: `_row_id`, `_version`, `_created_at` and `_updated_at`. A row keeps its `_row_id` when it
+changes, so you can use it to name one row of a table without a key.
 
 ```sql
--- Two tables that reference each other, in one transaction
-BEGIN;
-
--- Authors, and books that name one
-CREATE TABLE authors (id BIGINT PRIMARY KEY);
-
--- Books name their author by id
-CREATE TABLE books (id BIGINT PRIMARY KEY, author BIGINT);
-
--- The key is checked at COMMIT, not row by row
-ALTER TABLE books ADD CONSTRAINT books_author_fkey
-  FOREIGN KEY (author) REFERENCES authors (id)
-  DEFERRABLE INITIALLY DEFERRED;
-
--- A book first, then its author
-INSERT INTO books VALUES (10, 1);
-INSERT INTO authors VALUES (1);
-
--- Both tables and their rows land together
-COMMIT;
+-- When was each row written, and by which commit?
+SELECT item, _row_id, _version, _updated_at
+FROM stock
+ORDER BY _updated_at DESC;
 ```
 
-A `DROP TABLE` in a transaction belongs to it too. From then on the transaction's statements see no such
-table, while other sessions read it as it was until `COMMIT`, which drops it in the same commit as the
-rest of the transaction. `ROLLBACK` keeps the table. So a migration that replaces a table works as on
-Postgres, and other sessions see the old table or the new one, never neither:
+[System columns](/pondra/sql/system-tables/) says what each one holds.
 
-```sql
--- Replace the prices table in one commit
-BEGIN;
+## What follows a change
 
--- Drop the old table
-DROP TABLE IF EXISTS prices;
-
--- Make the new one
-CREATE TABLE prices (sku VARCHAR, price BIGINT);
-
-INSERT INTO prices VALUES ('tea', 3);
-
--- Other sessions see the old table or the new one
-COMMIT;
-```
-
-The drop takes no lock, so other sessions keep writing to the table until `COMMIT`. Rows they add meanwhile go
-with it, and `UNDROP TABLE` brings it back whole. If another session drops the table, renames it or makes a
-new one under its name first, the `COMMIT` is refused with `40001` and nothing of the transaction is written:
-run it again.
-
-`ALTER TABLE`'s column changes belong to the transaction as well: `ADD COLUMN`, `RENAME COLUMN`,
-`DROP COLUMN`, a type that widens (`ALTER COLUMN … TYPE`), a move (`ALTER COLUMN … FIRST | AFTER`), and
-`SET DEFAULT`, `DROP DEFAULT`, `SET NOT NULL` and `DROP NOT NULL`. That holds whether the transaction made the table or not,
-and even after it wrote to it. Its statements see each change at once: rows it wrote before hold `NULL` in
-a new column, go by a column's new name and type, and lose a dropped column, so one added again under its
-name is `NULL` in them, as on Postgres. A new column's `DEFAULT` is in every row, and its inserts take a new default. (An
-`ADD COLUMN` with an identity runs at once, and `ROLLBACK` doesn't undo it.) Other sessions see the table as it
-was until `COMMIT`, which writes the change with the transaction's rows. So a migration's step and the rows
-it writes land together, or not at all:
-
-```sql
--- The column and its values land together
-BEGIN;
-
--- The new column
-ALTER TABLE parcels ADD COLUMN signed BOOLEAN;
-
--- Delivered parcels are signed
-UPDATE parcels SET signed = true WHERE status = 'delivered';
-
--- The column and the values are committed together
-COMMIT;
-```
-
-These take no lock either. If another session adds, drops or moves a column of the table first, or drops
-it, the `COMMIT` is refused with `40001`: run it again. So is any transaction's `COMMIT` whose rows hold a
-column another session renamed or dropped meanwhile, rather than their values going nowhere.
-
-`ALTER TABLE … RENAME TO` belongs to the transaction too, for a table it hasn't written, made or altered.
-Its statements read the table by its new name, and no table by the old one; other sessions read it by its
-old name until `COMMIT`, which renames it. So dbt's table model, which makes `x__dbt_tmp`, renames `x` to
-`x__dbt_backup` and `x__dbt_tmp` to `x` and commits, swaps them in one commit: readers see the old `x` until
-then and the new one after, never no table, and a run that fails leaves `x` as it was:
-
-```sql
--- The table as it is now
-CREATE TABLE totals (day DATE, total BIGINT);
-
--- The swap runs in one commit
-BEGIN;
-
--- Build the new table beside the old one
-CREATE TABLE totals__dbt_tmp AS
-SELECT DATE '2026-12-01' AS day, 42::BIGINT AS total;
-
--- Move the old table aside
-ALTER TABLE totals RENAME TO totals__dbt_backup;
-
--- The new table takes the name
-ALTER TABLE totals__dbt_tmp RENAME TO totals;
-
--- Readers see the new table from here on
-COMMIT;
-```
-
-`totals__dbt_tmp` is the transaction's own, so other sessions never see it, and a run that fails anywhere leaves
-no `totals__dbt_tmp` behind. Three renames that swap two names are one commit the same way. A write to a renamed table runs the
-transaction's renames at once first, as DDL that runs at once does, with a notice; the write stays the
-transaction's. Other sessions' writes to it meanwhile land, and are renamed with it. If another session
-drops or renames it, or takes its new name, first, the `COMMIT` is refused with `40001`.
-
-A `CREATE TABLE` of a table that publishes (to Delta or Iceberg) runs at once.
-A `CREATE INDEX` in a transaction is the transaction's until `COMMIT`, as a `CREATE TABLE` is: `COMMIT` writes it
-with the rest, in one commit, and `ROLLBACK` leaves none. Its name is fixed when it runs (Postgres's `{table}_{columns}_idx`,
-then `1`, `2`… if none is written and one is taken), and `COMMIT` is refused with `42P07` if another session took the name
-meanwhile. Other sessions see it from `COMMIT`, and so do the transaction's own catalog listings (`pg_indexes`,
-`SHOW CREATE INDEX`), which Postgres shows inside the transaction.
-A constraint added or dropped (`CHECK`, `UNIQUE`, `FOREIGN KEY`) and a `CREATE UNIQUE INDEX` are the transaction's until `COMMIT` too.
-The rest of DDL isn't part of a transaction yet: `CREATE OR REPLACE TABLE`, `CREATE TABLE … LIKE` or
-`CLONE`, a column's type that doesn't widen, the `ALTER`s of the table itself
-(`ADD PRIMARY KEY` and options), a view's rename, `ALTER INDEX` and `DROP INDEX`, views and the rest each
-run at once as a commit of their own, and `ROLLBACK` doesn't undo them.
-The client gets a notice that says so:
-
-```text
-CREATE TABLE ran at once: DDL isn't part of a transaction here, and ROLLBACK won't undo it
-```
-
-DDL that runs at once first runs the transaction's drops, renames, tables and `ALTER`s at once too, as before: the
-notice names them, and `ROLLBACK` won't undo them. The rows the transaction wrote to them stay its own until `COMMIT`.
-
-A `COPY … FROM STDIN` in a transaction keeps its rows until `COMMIT`, as an `INSERT` does. So pgbench's load
-(`pgbench -i -I dtgp`) and a client's `BEGIN; TRUNCATE …; COPY …; COMMIT` work as on Postgres: other sessions
-see the table as it was until `COMMIT`, and a `COPY` that fails fails the transaction. Into a keyed table it
-is kept as an upsert of its rows, as it writes them outside a transaction: a key's row is written whole (a
-column the `COPY` doesn't give takes its default), and a key it gives twice keeps its last row. Nothing is
-read or locked for it until `COMMIT`, so it takes about as long as outside a transaction. Its rows wait
-in memory until `COMMIT`, up to a quarter of the node's memory for queries: a bigger load is refused
-(`53200`), and runs outside a transaction, where its rows stream. The rows of a transaction's `INSERT`s may take
-as much, all of them together. A `COPY` into a merge table or one with an
-enforced `UNIQUE` runs at once, with a notice that says so.
-
-### Lock table
-
-`LOCK TABLE t` keeps other `LOCK TABLE t`s out until the transaction ends: two migrations that lock their
-history table first, as Entity Framework Core's do, run one after the other, and the second reads what the
-first wrote. It doesn't keep out reads and writes, which never wait for a table here, and a notice says so:
-lock the rows with `SELECT … FOR UPDATE`.
-
-| `LOCK TABLE t IN …` | here |
-|---|---|
-| `ACCESS EXCLUSIVE MODE` (none written is this one), `EXCLUSIVE`, `SHARE ROW EXCLUSIVE`, `SHARE UPDATE EXCLUSIVE` | each waits for another session's `LOCK TABLE t` in any of these four |
-| `ACCESS SHARE MODE`, `ROW SHARE`, `ROW EXCLUSIVE` | taken, and hold nothing |
-| `SHARE MODE` | refused (`0A000`): it keeps out only writes |
-
-The wait is as long as `lock_timeout` lets it be, and `NOWAIT` doesn't wait (`55P03` for both). `ROLLBACK TO` a savepoint keeps
-the lock, and a new leader starts with none. It asks what Postgres asks: a transaction (`25P01`), a table that is there (`42P01`), and a right to it
-(`42501`): `UPDATE` or `DELETE` for any mode, `INSERT` for the three weakest, and `SELECT` for `ACCESS SHARE`,
-which `pg_dump` sends for every table it reads.
-
-So, unlike in Postgres, another session can still change a table that is locked, in any mode:
-
-| Another session's | what `REPEATABLE READ` reads next | what `READ COMMITTED` reads next |
-|---|---|---|
-| `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` | the rows as of its snapshot, or `40001` where the table keeps no past to read them from | the rows as they are now |
-| `ALTER TABLE` | the columns as they are now, with the snapshot's rows | the columns and rows as they are now |
-| `DROP TABLE` | nothing: refused (`42P01`). One made again under the name reads as empty, or is refused with `40001` | the same `42P01`, or the new table's rows |
-
-Run `pg_dump` while nothing drops or alters a table it reads. Postgres doesn't restore what it hasn't: a view or a function in SQL
-that only Pondra reads, a Python function, one with an untyped parameter or no `RETURNS`, and a foreign key to columns with no
-`PRIMARY KEY` or `UNIQUE`. Take those out of the dump.
-
-Two kinds of DDL are refused (`0A000`): DDL that runs at once on a table the transaction has already written
-to, and any DDL under `REPEATABLE READ`. `COMMIT` first, or run the DDL before `BEGIN`.
-
-### Advisory locks
-
-`pg_advisory_lock` and its kin take a lock on a number the application chooses, not on a table or a row. Migration tools take one
-before their first statement (Rails' `db:migrate`, Prisma Migrate, Flyway, golang-migrate), so two runs of the same migrations
-wait for each other. A lock is held over every node of the lake.
-
-| Function | here |
-|---|---|
-| `pg_advisory_lock(k)` | waits as `lock_timeout` says, and takes the lock for the session |
-| `pg_try_advisory_lock(k)` | takes it if it is free now, and answers `false` if another session has it |
-| `pg_advisory_unlock(k)` | lets one of the session's takes go: `false`, with a warning, if it holds none |
-| `pg_advisory_unlock_all()` | lets all of the session's takes go, not its transaction's |
-| `pg_advisory_xact_lock(k)`, `pg_try_advisory_xact_lock(k)` | as the first two, but held until the transaction ends (COMMIT, ROLLBACK, or an error that ends it) |
-
-`k` is one bigint, or two ints (`(a, b)`), and `(0, 5)` is not `5`. A NULL argument answers NULL and takes nothing. A lock the
-session has is counted: it is free after as many unlocks as takes. The shared forms (`pg_advisory_lock_shared` and its kin) are
-refused (`0A000`) until 1.1.
-
-A wait that is longer than `lock_timeout` is refused (`55P03`), and a wait that would close a loop with another transaction is
-refused (`40P01`), as for rows.
-
-What differs from Postgres:
-
-- `ROLLBACK TO` a savepoint keeps the locks; they go when the transaction ends, as for `LOCK TABLE`.
-- A COMMIT doesn't check them, as it does for a row.
-- The locks live in the lake's leader and are renewed while their session is there. A leader that restarts, or a node that
-  can't reach the leader for a minute, loses them silently: the session isn't told.
-- Over HTTP, a lock belongs to a session, so the client sends `x-pondra-session`. A session unused for an hour loses its locks.
-
-### Idle transactions
-
-A transaction with no statement for `PONDRA_TXN_IDLE_SECS` (600 seconds) ends. Its writes are dropped
-and its row locks let go, so other writers aren't kept waiting. The session's next statement is refused
-with `25P03`, and so is its `COMMIT`, which says that nothing was committed. `ROLLBACK` ends the refusal; on the Postgres port the
-connection ends instead, as Postgres's does.
-A statement that is still running is not idle, and a wait for a row counts as running.
+- **The views over the table.** A [materialized view](/pondra/concepts/views/#when-rows-change) takes the change in the same commit. A few kinds can't, and then the change
+  is refused with the code `2BP01`, which names the view.
+- **Programs that listen.** [The change feed](/pondra/guides/follow-changes/) sends them the row before and after.
+- **Other engines.** Delta and Iceberg readers see the change a few seconds later, when the files are written again.
 
 <Aside type="note">
-A transaction's writes are kept in the memory of the node its session talks to, and its row locks are held
-by the leader. Keep one session on one node. Behind a load balancer, pin the client to one node (see
-[HTTP](/pondra/reference/http/)).
+Nothing is rewritten when a row changes. The new version is written like any new row, and the old one is hidden. The node rewrites a file later, by itself, once a
+tenth of the table or 100,000 rows have changed. So a change costs about what finding its rows costs.
 </Aside>
 
+## Related
 
-## What to know
-
-<Aside type="caution">
-- Nothing is rewritten when a row changes, so its old version stays in its file until a purge rewrites
-  the file (once 100,000 changed rows wait, or a tenth of the table; every few seconds for a table that
-  publishes Delta or Iceberg). Queries never see old versions. Delta and Iceberg readers see a change
-  after that purge.
-- Kafka consumers of an append table see an `UPDATE`'s new rows but not a `DELETE`. A keyed table's deletes
-  reach them as tombstones.
-- A statement that changes tables in two lakes is two commits, not one transaction.
-- Tables made before version 0.19 have rows without ids. Their keyed tables change as before; change an
-  older append table after `CREATE TABLE t2 AS SELECT * FROM t`.
-</Aside>
-
-A change costs what reading its rows costs, plus one commit. On a table of 10 million rows in Parquet
-on a 2-vCPU machine, `UPDATE … WHERE id = 12345` took 0.024 s, an update of 100,000 rows 0.26 s, and a
-`MERGE` of 100,000 rows 0.9 to 1.2 s.
+- [Change several tables together](/pondra/guides/transactions/): several changes as one.
+- [Read and restore the past](/pondra/guides/past/): undo a change.
+- [How rows are kept by key](/pondra/concepts/keyed-tables/): why a key makes a change quick.

@@ -62,7 +62,7 @@ Namespaces are schemas:
 |---|---|
 | `default` | the lake's `public` schema |
 | `sales` | the lake's other schema `sales` |
-| `other` | the `public` schema of an [attached lake](/pondra/sql/statements/#schemas-and-other-lakes) `other` |
+| `other` | the `public` schema of an [attached lake](/pondra/sql/create-database/) `other` |
 | `other.sales` | that lake's schema `sales`. On the wire the parts are joined with the character `0x1F`, as the REST specification says |
 
 Other engines read a table's files, so they see the rows the node has written to files. New rows
@@ -416,7 +416,7 @@ client has not been run against it here.
 
 ## Tokens
 
-With tokens set, the catalog uses the same ones as [HTTP](/pondra/reference/http/#roles), sent as
+With tokens set, the catalog uses the same ones as [HTTP](/pondra/reference/http-requests/#roles), sent as
 `Authorization: Bearer`. Reading needs the `read` token, and a commit needs the `write` token. A
 token with too few rights gets `403` with the text `this needs more rights than this token's or user's`; no token, or a wrong one, `401`.
 A write token that makes, renames or drops a table gets a `403` in the REST shape, with the reason.

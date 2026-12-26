@@ -177,7 +177,7 @@ once, when it is over ([windows](#windows-emit-final)). Checks go before `AS`:
 `CREATE MATERIALIZED VIEW v (PRIMARY KEY (id)) AS …` keeps each key's newest row ([newest row per key](/pondra/guides/flows/#the-newest-row-per-key-scd-type-1)),
 and with `scd = 2` every version of each key ([history per key](/pondra/guides/flows/#history-per-key-scd-type-2)). When a view
 that runs its query again moves goes there too: `SCHEDULE '1 minute'`, `SCHEDULE 'cron …'` or `AFTER task`
-([when it moves](/pondra/guides/views/#when-it-moves)); `lag = '…'`, the older form, is refused naming it. So is `refresh = '…'`: Pondra picks how a view is kept from its query, and `EXPLAIN CREATE MATERIALIZED VIEW` says how ([see how it would be kept](/pondra/guides/views/#see-how-it-would-be-kept)). An option
+([when it moves](/pondra/concepts/views/#when-it-moves)); `lag = '…'`, the older form, is refused naming it. So is `refresh = '…'`: Pondra picks how a view is kept from its query, and `EXPLAIN CREATE MATERIALIZED VIEW` says how ([see how it would be kept](/pondra/concepts/views/#see-how-it-would-be-kept)). An option
 the view doesn't know is an error that lists the ones it does.
 
 | Group | Option | Value | Default | Meaning |
@@ -404,8 +404,11 @@ SELECT double_all(21) AS v,
 ```
 
 ```text
-v   s     q  same
-42  TEA!  0  true
++----+------+---+---+------+
+| v  | s    | n | q | same |
++----+------+---+---+------+
+| 42 | TEA! |   | 0 | true |
++----+------+---+---+------+
 ```
 
 `shout(NULL)` is `NULL` without calling the function, because `shout` is `strict`. An answer

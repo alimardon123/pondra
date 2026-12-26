@@ -348,7 +348,7 @@ and an attached lake that signs in on its own is listed only for whoever runs th
 | `lake` | the lake it is in |
 | `schema` | its schema, or null for a kind that has none (a schema, a user, a role, a lake) |
 | `name` | its name |
-| `comment` | what [`COMMENT ON`](/pondra/sql/statements/#every-kind-of-object) said about it, or null |
+| `comment` | what [`COMMENT ON`](/pondra/sql/comment/) said about it, or null |
 | `definition` | the statement that makes it again, as `SHOW CREATE` gives it without the comments (a branch's is the `CREATE DATABASE … CLONE` that made it); null for what is never shown (a secret's values, a user's password, a recipient's token) and for an attached lake's schemas, routines and tasks, which its own nodes show |
 | `id` | its lasting id: given when it is made and kept through `ALTER … RENAME`, `CREATE OR REPLACE` and `UNDROP` (a table cloned with `CREATE TABLE … CLONE` gets its own; a database clone keeps every one), so `pondra.history` and `pondra.lineage` follow it by id; a materialized view's is its table's; null for an attached lake's objects |
 | `label`, `synonyms`, `instructions`, `hierarchy`, `binding`, `time` | what a table, a view or a schema means, as `ALTER … SET (…)` says it ([measures](/pondra/guides/measures/#say-what-it-means)): one column for each option `pondra.about_options` says of them, `synonyms` joined with `, `; null where none is said |
@@ -1035,7 +1035,7 @@ ORDER BY statement;
 `pondra.settings` lists every setting this build reads, one row each: the node's own, each
 extension's (the AI functions' endpoint and models among them) and a session's own that Pondra reads
 (`search_path`, `lock_timeout`, `default_transaction_read_only`, …). The [environment variables page](/pondra/reference/environment/)
-says what each node setting does, and [settings](/pondra/sql/statements/#settings-and-prepared-statements) what a session's do.
+says what each node setting does, and [settings](/pondra/sql/set/) what a session's do.
 `SHOW ALL` lists them too, with what each is now.
 
 | Column | Meaning |
@@ -1048,7 +1048,7 @@ says what each node setting does, and [settings](/pondra/sql/statements/#setting
 | `scope` | where it holds: `node` (each node's own), `process` (every node in one process takes the same) or `session` |
 | `change` | when it may change: `start` (fixed when the node starts) or `own` (a session's `SET`) |
 | `who` | who sets it: `node` (an option, a flag or the environment), `command` (`pondra sql` and the project commands read it), `starter` (set by the program that starts a node), `standard` (a variable OpenTelemetry names, read from the environment: `OTEL_EXPORTER_OTLP_ENDPOINT`) or `session` (`SET`, or a client's startup options) |
-| `session` | true where a session may set it: a session's own, or a node's it may set by its name over its node's value: `SET default_table_format = 'pondra'` (see [settings](/pondra/sql/statements/#settings-and-prepared-statements)) |
+| `session` | true where a session may set it: a session's own, or a node's it may set by its name over its node's value: `SET default_table_format = 'pondra'` (see [settings](/pondra/sql/set/)) |
 | `about`, `topic`, `shown_default` | what it does, the group the environment variables page lists it in, and its default in words |
 
 ```sql
@@ -1062,7 +1062,7 @@ WHERE name LIKE 'memory%';
 
 `pondra.metrics` reads the node's metrics as they are now, one row a sample (and one with a null
 `value` for a metric with no sample now, such as a bucket's turns on a lake in a folder): the same metrics
-[`GET /metrics`](/pondra/guides/observability/#counters-for-prometheus-get-metrics) says in Prometheus' text, so a
+[`GET /metrics`](/pondra/reference/metrics/#with-prometheus) says in Prometheus' text, so a
 Postgres, Flight or MCP client, and a node in a program's process, in memory or in a page, reads them by SQL. What
 only a served node has (its role, the cluster, its leader's commits, jemalloc's count, the tables' totals) is in
 `/metrics` alone.
@@ -1100,5 +1100,5 @@ The tables in `pondra` are read-only: a write to one, such as `INSERT INTO pondr
 `CREATE DATABASE pondra` and `ATTACH … AS pondra` are refused (42939), so nothing of your own can take the name; a schema called `pondra` made before 0.90 still
 has it, and until you drop it the system tables are not there, so `pondra.runs` means your own table, or is
 `table 'pondra.runs' not found`. The other tables in `pondra`, such as `pondra.history`,
-`pondra.audit`, `pondra.users` and `pondra.grants`, are on the [statements page](/pondra/sql/statements/#users-and-grants).
+`pondra.audit`, `pondra.users` and `pondra.grants`, are read by an admin: see [CREATE USER, ROLE and GRANT](/pondra/sql/grant/).
 </Aside>

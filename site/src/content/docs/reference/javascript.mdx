@@ -113,7 +113,7 @@ A parameter is a number, a `BigInt`, a string, a boolean, `null`, a `Date`, byte
 
 | Method | Returns |
 |---|---|
-| `await db.vars()` | this connection's SQL variables (`DECLARE $day …`, `$day = …`: [Variables](/pondra/sql/statements/#variables)) as an object of their values |
+| `await db.vars()` | this connection's SQL variables (`DECLARE $day …`, `$day = …`: [Variables](/pondra/sql/scripting/)) as an object of their values |
 | `await db.getVariable(name)` | one variable's value, `null` if it has none |
 | `await db.setVariable(name, value)` | sets it, as `$name = …` in SQL (the value bound, never pasted in) |
 | `await db.resetVariable(name)` | forgets it (`RESET VARIABLE name`) |
@@ -308,7 +308,7 @@ the check failed
 | `await db.call(name, ...args)` | `CALL name(…)`: its rows or outcome. What the procedure printed is in `db.notices`, and goes to `onNotice` |
 | `await db.start(name, ...args)` | starts the procedure on the node without waiting, and answers the run's id. Its row in `pondra.runs` says how it went |
 | `await db.callProcedure(name, ...args)` | the name `call` had up to 0.22: the same method |
-| `await db.task(name, sql, { schedule, after, when, retries, retryDelay, timeout, onFailure })` | [`CREATE TASK`](/pondra/sql/statements/#functions-procedures-and-tasks): `sql` run on a `schedule`, or `after` other tasks |
+| `await db.task(name, sql, { schedule, after, when, retries, retryDelay, timeout, onFailure })` | [`CREATE TASK`](/pondra/sql/create-task/): `sql` run on a `schedule`, or `after` other tasks |
 | `await db.executeTask(name, values)` | `EXECUTE TASK`: its graph runs now, with these values for its tasks' `$name`s; answers with the run's id |
 | `await db.wait(id)` | waits for a run (`start`'s or `executeTask`'s) to end, as SQL's `AWAIT 'id'`; throws its error if it failed |
 | `await db.createFunction(name, { params, returns, language, body, file, entry, vectorized, strict, volatility, packages, timeout, cache, replace })` | `CREATE FUNCTION`: a function called from SQL and from frames. `language: "sql"` takes a SQL body, which names its parameters as they are; `"python"` (the default) runs Python code on the node, as `body` text or a `file` of it, with `entry` naming the function to run. `params` maps each parameter to its SQL type, or to `[type, default]`; `returns` is a SQL type, or an object of columns and their types (a table). `cache: "10 minutes"` reuses an answer that long for the same arguments |

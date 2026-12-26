@@ -590,7 +590,7 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_RUNS_DAYS", Days, Is("30"))
         .on(Topic::Housekeeping, r#"how many days the run log, `pondra.runs`, keeps. Read when the log is first made"#),
     node("PONDRA_SECRET_KEY", Secret, No)
-        .on(Topic::Access, r#"the master key that wraps each [secret's](/pondra/sql/statements/#files-and-secrets) own key, and seals the lake's own keys (sessions', the nodes'). Every node of a cluster needs the same one"#)
+        .on(Topic::Access, r#"the master key that wraps each [secret's](/pondra/sql/create-secret/) own key, and seals the lake's own keys (sessions', the nodes'). Every node of a cluster needs the same one"#)
         .says_default(r#"one made for the machine"#),
     node("PONDRA_SECRET_KEY_PREVIOUS", Secret, No)
         .on(Topic::Access, r#"the master key before it changed: secrets' keys and the lake's own keys it wrapped still open, and the leader rewraps them with the new one when it starts"#),
@@ -664,7 +664,7 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_TRUSTED_PROXIES", List, No)
         .on(Topic::Access, r#"your own load balancers, ingresses or reverse proxies, as addresses and ranges (`10.0.0.0/8,192.168.1.5`)"#),
     node("PONDRA_TXN_IDLE_SECS", Secs, Is("600"))
-        .on(Topic::Memory, r#"a transaction idle this long ends, rolled back ([Transactions](/pondra/guides/change-rows/#transactions))"#),
+        .on(Topic::Memory, r#"a transaction idle this long ends, rolled back ([Transactions](/pondra/guides/transactions/))"#),
     node("PONDRA_USER_QUERIES", Int, No)
         .on(Topic::Access, r#"how many statements a user without its own `MAX_QUERIES` runs at once on a node ([quotas](/pondra/guides/security/#quotas))"#),
     node("PONDRA_USER_STATEMENT_TIMEOUT", Time, No).was(&["PONDRA_USER_TIMEOUT"])

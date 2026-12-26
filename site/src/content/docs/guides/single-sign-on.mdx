@@ -34,7 +34,7 @@ CREATE IDENTITY PROVIDER okta (
 
 The node asks the issuer for its signing keys right away, so a mistyped issuer is refused now rather than at
 everyone's sign-in. The client secret stays sealed in its [secret](/pondra/guides/security/#secrets), never in
-the provider. Every option is listed in [SQL statements](/pondra/sql/statements/#identity-providers).
+the provider. Every option is listed in [CREATE IDENTITY PROVIDER](/pondra/sql/create-identity-provider/).
 
 <Aside type="caution" title="After this, everyone signs in">
 A lake with an identity provider is a lake people sign in to. If the node had no tokens, it answers no one

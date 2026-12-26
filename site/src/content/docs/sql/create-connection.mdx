@@ -1,0 +1,299 @@
+---
+title: CREATE CONNECTION
+description: Name a place outside the lake once, with its secret, and read it by name in queries and ATTACH.
+setup: |
+  DROP CONNECTION IF EXISTS drop_zone;
+  DROP CONNECTION IF EXISTS archive;
+  DROP CONNECTION IF EXISTS shop_zone;
+  CREATE CONNECTION archive TYPE folder WITH (url = '/data/archive');
+  CREATE CONNECTION shop_zone TYPE folder WITH (url = '/data/shop');
+  DROP ROLE IF EXISTS analysts;
+  CREATE ROLE analysts
+after: SELECT name, definition FROM pondra.objects WHERE kind = 'connection' ORDER BY name
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+A connection is a named place outside the lake: where it is, the secret it signs in with, and how it is reached.
+A query names the connection, never its address. `SELECT * FROM '@drop_zone/incoming/*.csv'` reads its files, and
+`ATTACH shop AS sales` attaches the tables it holds. Only an admin makes, changes or drops one.
+
+Make a connection to a folder on the node's machine, and name it `drop_zone`:
+
+<Ways
+  ours
+  sql={`-- A folder on the node's machine, where the shop leaves its files
+    CREATE CONNECTION drop_zone TYPE folder WITH (url = '/data/drop');`}
+  after={`SELECT name, definition FROM pondra.objects
+    WHERE kind = 'connection'
+    ORDER BY name`}
+/>
+
+```text
++-----------+--------------------------------------------------------------------+
+| name      | definition                                                         |
++-----------+--------------------------------------------------------------------+
+| archive   | CREATE CONNECTION archive TYPE folder WITH (url = '/data/archive') |
+| drop_zone | CREATE CONNECTION drop_zone TYPE folder WITH (url = '/data/drop')  |
+| shop_zone | CREATE CONNECTION shop_zone TYPE folder WITH (url = '/data/shop')  |
++-----------+--------------------------------------------------------------------+
+```
+
+The examples start with two connections, `archive` and `shop_zone`. The rows after each example are the connections
+there are then:
+
+```sql
+-- The connections, with how each one was made
+SELECT name, definition FROM pondra.objects
+WHERE kind = 'connection'
+ORDER BY name;
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+-- A connection to a folder on the node's machine
+CREATE [OR REPLACE] CONNECTION [IF NOT EXISTS] name TYPE folder
+  WITH (url = '/data/drop');
+
+-- A connection to a bucket, signed in with a secret of the lake
+CREATE CONNECTION name TYPE s3 WITH (url = 's3://bucket/incoming', secret = 'name');
+
+-- A connection to a table (delta, iceberg, kafka or share), with ATTACH's options
+CREATE CONNECTION name TYPE iceberg WITH (url = 'https://catalog.example.com/api/catalog', secret = 'name');
+
+-- Changes one option, drops one, or gives it another name
+ALTER CONNECTION [IF EXISTS] name SET (option = value, …);
+ALTER CONNECTION [IF EXISTS] name RESET (option, …);
+ALTER CONNECTION [IF EXISTS] name RENAME TO new_name;
+
+-- Ends the connection; refused while a database is attached over it
+DROP CONNECTION [IF EXISTS] name;
+
+-- Shows how it was made, with its secret by name, never by value
+SHOW CREATE CONNECTION name;
+
+-- Says what it is for
+COMMENT ON CONNECTION name IS '…';
+
+-- Lets a role read or write through it
+GRANT READ | WRITE ON CONNECTION name TO role;
+```
+
+The types are `s3`, `gcs`, `azure`, `folder` and `pondra` for files, and `delta`, `iceberg`, `kafka` and `share` for
+tables. A query uses the connection's name, never its address.
+
+| Option | What it does |
+|---|---|
+| [A folder](#a-folder) | A folder on the node's machine, for files a query reads by name. |
+| [A bucket](#a-bucket) | A bucket, with the secret that signs in to it. |
+| [A table](#a-table) | A table's catalog or share, with the options `ATTACH` takes for its type. |
+| [Change it](#change-it) | Sets or resets an option, or gives the connection another name. |
+| [Drop it](#drop-it) | Ends the connection, unless a database is attached over it. |
+| [Say what it is for](#say-what-it-is-for) | Adds a comment, which the connection's listing shows. |
+| [Grant it](#grant-it) | Lets a role read or write through the connection. |
+
+## Make one
+
+### A folder
+
+Makes a connection to a folder on the node's machine. A query reads a file in it by the connection's name, with `@`.
+The folder need not exist when the connection is made; it is read when a query reads it.
+
+**When to use it:** a shop leaves its files in one folder, and every query should read them by one short name.
+
+The example above makes `drop_zone`. This one only makes the connection if it is not there yet, and leaves it
+alone when it is:
+
+<Ways
+  ours
+  sql={`-- Makes the connection if it is new; an existing one is left as it is
+    CREATE CONNECTION IF NOT EXISTS drop_zone TYPE folder WITH (url = '/data/drop');`}
+  after={`SELECT name, definition FROM pondra.objects
+    WHERE kind = 'connection'
+    ORDER BY name`}
+/>
+
+```text
++-----------+--------------------------------------------------------------------+
+| name      | definition                                                         |
++-----------+--------------------------------------------------------------------+
+| archive   | CREATE CONNECTION archive TYPE folder WITH (url = '/data/archive') |
+| drop_zone | CREATE CONNECTION drop_zone TYPE folder WITH (url = '/data/drop')  |
+| shop_zone | CREATE CONNECTION shop_zone TYPE folder WITH (url = '/data/shop')  |
++-----------+--------------------------------------------------------------------+
+```
+
+### A bucket
+
+Makes a connection to a bucket. `url` is the bucket and the folder in it, and `secret` names the lake's secret
+that signs in to it. The secret's scope must cover the URL.
+
+**When to use it:** a bucket is read by many queries, and its key should be named once, in the lake.
+
+```sql norun
+-- A connection to the shop's bucket, signed in with the warehouse secret
+CREATE CONNECTION shop_files TYPE s3
+  WITH (url = 's3://bucket/incoming', secret = 'warehouse');
+
+-- A query reads one day's file through the connection's name
+SELECT * FROM '@shop_files/day1.csv';
+```
+
+### A table
+
+Makes a connection to a table: an Iceberg catalog, a Delta table, a Kafka cluster or a share. It takes the options
+that `ATTACH` takes for its type, and a query attaches it by name, as `ATTACH shop AS sales`.
+
+**When to use it:** a catalog is attached by many queries, and its address and key should be written once.
+
+```sql norun
+-- An Iceberg catalog, signed in with the ice secret
+CREATE CONNECTION shop TYPE iceberg
+  WITH (url = 'https://catalog.example.com/api/catalog', secret = 'ice');
+
+-- Attaches the catalog's tables as sales
+ATTACH shop AS sales;
+```
+
+## Change it
+
+### Set or reset an option
+
+Sets an option of the connection to a new value, or puts it back to its default with `RESET`. A folder's `url` can't
+be reset: the connection needs to know where it is.
+
+**When to use it:** the shop moves its files to another folder.
+
+<Ways
+  ours
+  sql={`-- The archive's files now go to another folder
+    ALTER CONNECTION archive SET (url = '/data/old-archive');`}
+  after={`SELECT name, definition FROM pondra.objects
+    WHERE kind = 'connection'
+    ORDER BY name`}
+/>
+
+```text
++-----------+------------------------------------------------------------------------+
+| name      | definition                                                             |
++-----------+------------------------------------------------------------------------+
+| archive   | CREATE CONNECTION archive TYPE folder WITH (url = '/data/old-archive') |
+| shop_zone | CREATE CONNECTION shop_zone TYPE folder WITH (url = '/data/shop')      |
++-----------+------------------------------------------------------------------------+
+```
+
+### Rename it
+
+Gives the connection another name. The name is what queries use, so a query written with the old name must change too.
+
+**When to use it:** a connection's name no longer says what it holds.
+
+```sql norun
+-- The folder that holds the shop's files gets a clearer name
+ALTER CONNECTION drop_zone RENAME TO shop_drop;
+```
+
+## Drop it
+
+Ends the connection. It is refused while a database is attached over it: `DETACH` that database first.
+
+**When to use it:** a folder is no longer where the shop leaves its files.
+
+<Ways
+  ours
+  sql={`-- The archive folder is no longer used
+    DROP CONNECTION archive;`}
+  after={`SELECT name, definition FROM pondra.objects
+    WHERE kind = 'connection'
+    ORDER BY name`}
+/>
+
+```text
++-----------+-------------------------------------------------------------------+
+| name      | definition                                                        |
++-----------+-------------------------------------------------------------------+
+| shop_zone | CREATE CONNECTION shop_zone TYPE folder WITH (url = '/data/shop') |
++-----------+-------------------------------------------------------------------+
+```
+
+## Say what it is for
+
+`COMMENT ON CONNECTION` says what the connection is for, and the comment is listed with it in `pondra.objects`.
+`SHOW CREATE CONNECTION name` answers the statement that makes it, with its secret by name, never by value.
+
+**When to use it:** a colleague asks where a connection points, or what it is for.
+
+<Ways
+  ours
+  sql={`-- Says what the shop's connection is for
+    COMMENT ON CONNECTION shop_zone IS 'Daily files from the shop';`}
+  after={`SELECT name, comment FROM pondra.objects
+    WHERE kind = 'connection'
+    ORDER BY name`}
+/>
+
+```text
++-----------+---------------------------+
+| name      | comment                   |
++-----------+---------------------------+
+| archive   |                           |
+| shop_zone | Daily files from the shop |
++-----------+---------------------------+
+```
+
+## Grant it
+
+Lets a role read or write through the connection. A role without the grant can't use the connection's name in a
+query.
+
+**When to use it:** an analyst reads the shop's files, but must not change them.
+
+<Ways
+  ours
+  sql={`-- Analysts may read through the shop's folder, and nothing else
+    GRANT READ ON CONNECTION shop_zone TO analysts;`}
+  after={`SELECT grantee, privilege, on_kind, on_name FROM pondra.grants
+    WHERE grantee = 'analysts'
+    ORDER BY on_name`}
+/>
+
+```text
++----------+-----------+------------+-----------+
+| grantee  | privilege | on_kind    | on_name   |
++----------+-----------+------------+-----------+
+| analysts | READ      | connection | shop_zone |
++----------+-----------+------------+-----------+
+```
+
+## What it answers
+
+A statement that changes something answers with a JSON line over HTTP:
+
+```text
+{"connection":"drop_zone"}
+{"connection":"drop_zone","altered":true}
+{"connection":"drop_zone","renamed":"shop_drop"}
+{"connection":"archive","dropped":true}
+```
+
+## Good to know
+
+- A connection that holds tables is attached by its name: `ATTACH shop AS sales`. While a database is attached over
+  it, the connection keeps its name and its type (`2BP01` if you try), so `DETACH` the database first.
+- `CREATE CONNECTION` checks the type's name, and the message lists the types there are. A type this build doesn't
+  have is refused.
+- `CREATE CONNECTION … IF NOT EXISTS` leaves an existing connection alone and answers that it is unchanged. `CREATE OR
+  REPLACE` puts a new one in its place.
+- A folder connection needs its `url`, and `RESET` can't take it away. The folder itself is read when a query reads it,
+  not when the connection is made.
+
+## Related
+
+- [CREATE SECRET](/pondra/sql/create-secret/): the secret a bucket or a catalog connection signs in with.
+- [COPY](/pondra/sql/copy/): loads and writes files at the addresses a connection names.
+- [CREATE SHARE](/pondra/sql/create-share/): tables shared with a company, and the share a connection reads.
+- [Files and other lakes](/pondra/guides/files-and-other-lakes/): the places a query reads, and the tables it attaches.

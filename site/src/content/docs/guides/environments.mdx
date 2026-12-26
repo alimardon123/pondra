@@ -16,7 +16,7 @@ Say production is this node's lake. A lake is named after its folder; here it is
 
 ```sql
 -- Orders: three rows, to start with
-CREATE TABLE orders (id BIGINT, amount DOUBLE);
+CREATE TABLE orders (id BIGINT PRIMARY KEY, amount DOUBLE);
 
 INSERT INTO orders VALUES (1, 10.0), (2, 20.0), (3, 30.0);
 
@@ -108,7 +108,7 @@ keeps them for as long as `dev` exists.
 ## Compare two databases
 
 `pondra.diff('a', 'b')` gives the rows of table `b` that differ from table `a`, in the
-[change feed](/pondra/guides/change-rows/)'s words:
+[change feed](/pondra/guides/follow-changes/)'s words:
 
 <Ways sql={`SELECT _change_type, id, amount
 FROM pondra.diff('orders', 'dev.orders')

@@ -1,0 +1,380 @@
+---
+title: "AT: a table's past"
+sidebar:
+  label: AT
+description: Read a table, a view or the whole lake as it was at a version or a time, and choose how long the past is kept.
+setup: |
+  DROP VIEW IF EXISTS cheap;
+  CREATE OR REPLACE TABLE prices (item VARCHAR, price DOUBLE);
+  INSERT INTO prices VALUES ('tea', 3.5), ('cake', 4.0), ('pie', 9.0)
+after: SELECT item, price FROM prices ORDER BY item
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+`AT` reads a table as it was at an earlier version or time. Every change keeps the rows it replaced for a while,
+so you can read the table as it was before a change, compare the two, or find a row that is gone.
+
+A row that was deleted a moment ago is still there in the past. This job reads it, then puts it back:
+
+```sql
+-- The commit that wrote the prices as they are now
+DECLARE $before BIGINT = (SELECT max(_version) FROM prices);
+
+-- The cake is deleted by mistake
+DELETE FROM prices WHERE item = 'cake';
+
+-- The deleted row, read from before the mistake
+SELECT item, price
+FROM prices AT (VERSION => $before)
+WHERE item = 'cake';
+
+-- Put the prices back as they were
+RESTORE TABLE prices TO VERSION AS OF $before;
+```
+
+```text
++------+-------+
+| item | price |
++------+-------+
+| cake | 4.0   |
++------+-------+
+```
+
+The examples start from these prices. `prices` holds what each item costs, and each example changes it and then
+puts it back, so every example starts from the same rows:
+
+```sql
+-- What each item costs
+SELECT item, price FROM prices ORDER BY item;
+```
+
+```text
++------+-------+
+| item | price |
++------+-------+
+| cake | 4.0   |
+| pie  | 9.0   |
+| tea  | 3.5   |
++------+-------+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+-- A version: the number a row's _version shows
+SELECT … FROM table AT (VERSION => n);
+
+-- A time, in UTC
+SELECT … FROM table AT (TIMESTAMP => 'YYYY-MM-DD HH:MM:SS');
+
+-- Seconds before now, as a negative number
+SELECT … FROM table AT (OFFSET => -seconds);
+
+-- The same, in Delta's, Spark's and the SQL standard's words
+SELECT … FROM table VERSION AS OF n;
+SELECT … FROM table TIMESTAMP AS OF 'YYYY-MM-DD HH:MM:SS';
+SELECT … FROM table FOR SYSTEM_TIME AS OF 'YYYY-MM-DD HH:MM:SS';
+
+-- How long the past is kept
+ALTER TABLE table SET (retention = 'n days');
+```
+
+`AT` goes after a table's name, and takes a number, a time or a `$variable`. A query that reads a table is refused
+(`0A000`): put its result in a variable first, with `SET VARIABLE v = (SELECT …)`.
+
+| Option | What it does |
+|---|---|
+| [`AT (VERSION => n)`](#at-a-version) | The table as it was after commit `n`. |
+| [`AT (TIMESTAMP => '…')`](#at-a-time) | The table as it was at that time, in UTC. |
+| [`AT (OFFSET => -seconds)`](#seconds-ago) | The table as it was that many seconds ago. |
+| [`VERSION AS OF`, `TIMESTAMP AS OF`, `FOR SYSTEM_TIME AS OF`](#other-spellings) | The same reads, in the words of Delta, Spark and the SQL standard. |
+| [Two versions in one query](#compare-two-versions) | A join of the table now with the table as it was. |
+| [A view or a subquery](#read-a-view-as-it-was) | A view, or a query in brackets, read as it was. |
+| [The whole lake](#the-whole-lake-at-one-moment) | Every table a query reads, at one moment. |
+| [`retention`](#how-long-the-past-is-kept) | How long the past is kept. |
+
+## Read a table as it was
+
+Each form reads the table at one moment. Every row carries `_version`, the number of the commit that wrote it.
+`AT` goes after any table name: in a `FROM`, in a join, or after a query in brackets.
+
+### At a version
+
+`AT (VERSION => n)` reads the table as it was after commit `n`. A number after the last commit reads the table as it
+is now.
+
+**When to use it:** you want the table as it was before one change, and you know its version.
+
+```sql
+-- Remember the commit that wrote the prices now
+DECLARE $before BIGINT = (SELECT max(_version) FROM prices);
+
+-- Tea gets a new price
+UPDATE prices SET price = 3.8 WHERE item = 'tea';
+
+-- The prices as they were before the change
+SELECT item, price
+FROM prices AT (VERSION => $before)
+ORDER BY item;
+
+-- Put the prices back as they were
+RESTORE TABLE prices TO VERSION AS OF $before;
+```
+
+```text
++------+-------+
+| item | price |
++------+-------+
+| cake | 4.0   |
+| pie  | 9.0   |
+| tea  | 3.5   |
++------+-------+
+```
+
+### At a time
+
+`AT (TIMESTAMP => '…')` reads the table as it was at that time, in UTC. A time before the table's past starts is refused.
+
+**When to use it:** you know when a change happened, but not which commit it was.
+
+```sql
+-- Remember the time before the change
+DECLARE $when TIMESTAMP = now();
+
+-- Tea gets a new price
+UPDATE prices SET price = 3.8 WHERE item = 'tea';
+
+-- The prices as they were at that time
+SELECT item, price
+FROM prices AT (TIMESTAMP => $when)
+ORDER BY item;
+
+-- Put the prices back as they were
+RESTORE TABLE prices TO TIMESTAMP AS OF $when;
+```
+
+```text
++------+-------+
+| item | price |
++------+-------+
+| cake | 4.0   |
+| pie  | 9.0   |
+| tea  | 3.5   |
++------+-------+
+```
+
+### Other spellings
+
+`VERSION AS OF`, `TIMESTAMP AS OF` and `FOR SYSTEM_TIME AS OF` read the same moments, and follow the table name
+in the `FROM` clause. The value is a `$variable` or a number or a quoted time, as in `AT`.
+
+**When to use it:** you bring a query from Delta, Spark or another SQL engine that writes its past this way.
+
+```sql
+-- Remember the commit that wrote the prices now
+DECLARE $before BIGINT = (SELECT max(_version) FROM prices);
+
+-- Tea gets a new price
+UPDATE prices SET price = 3.8 WHERE item = 'tea';
+
+-- The same read, in Delta's words
+SELECT item, price
+FROM prices VERSION AS OF $before
+ORDER BY item;
+
+-- Put the prices back as they were
+RESTORE TABLE prices TO VERSION AS OF $before;
+```
+
+```text
++------+-------+
+| item | price |
++------+-------+
+| cake | 4.0   |
+| pie  | 9.0   |
+| tea  | 3.5   |
++------+-------+
+```
+
+### Compare two versions
+
+Join the table to itself with one side at `AT`. Each row shows a price now and as it was.
+
+**When to use it:** you want to see what a change did, item by item.
+
+```sql
+-- Remember the commit that wrote the prices now
+DECLARE $before BIGINT = (SELECT max(_version) FROM prices);
+
+-- Tea gets a new price
+UPDATE prices SET price = 3.8 WHERE item = 'tea';
+
+-- Old and new price side by side
+SELECT n.item, n.price AS now, w.price AS was
+FROM prices n
+JOIN prices AT (VERSION => $before) w
+  ON n.item = w.item
+ORDER BY n.item;
+
+-- Put the prices back as they were
+RESTORE TABLE prices TO VERSION AS OF $before;
+```
+
+```text
++------+-----+-----+
+| item | now | was |
++------+-----+-----+
+| cake | 4.0 | 4.0 |
+| pie  | 9.0 | 9.0 |
+| tea  | 3.8 | 3.5 |
++------+-----+-----+
+```
+
+### Read a view as it was
+
+A view is read by its query as it is now, with every table in it read at the one moment. Its `AT` applies to all of
+them.
+
+**When to use it:** a report is defined as a view, and you want the report as it was.
+
+```sql
+-- The items under five, as a view
+CREATE OR REPLACE VIEW cheap AS
+  SELECT item, price FROM prices WHERE price < 5;
+
+-- Remember the commit that wrote the prices now
+DECLARE $before BIGINT = (SELECT max(_version) FROM prices);
+
+-- Tea gets a new price
+UPDATE prices SET price = 3.8 WHERE item = 'tea';
+
+-- The view as it was before the change
+SELECT item, price
+FROM cheap AT (VERSION => $before)
+ORDER BY item;
+
+-- Put the prices back as they were
+RESTORE TABLE prices TO VERSION AS OF $before;
+```
+
+```text
++------+-------+
+| item | price |
++------+-------+
+| cake | 4.0   |
+| tea  | 3.5   |
++------+-------+
+```
+
+### Seconds ago
+
+`AT (OFFSET => -n)` reads the table as it was `n` seconds ago. Its moment moves with the clock.
+
+**When to use it:** a quick look at how a table was a few minutes back, with no time to write out.
+
+```sql norun
+-- The prices as they were five minutes ago
+SELECT item, price
+FROM prices AT (OFFSET => -300)
+ORDER BY item;
+```
+
+### The whole lake at one moment
+
+Python and JavaScript have a handle for the lake as it was: `db.at(…)` takes a version, a time or an offset, and every
+table a query of it reads is read at that one moment. In the CLI, `--at` does the same.
+
+**When to use it:** a query joins several tables, and each one must be read as of the same commit.
+
+<Tabs syncKey="lang">
+  <TabItem label="Python">
+    ```python
+    import pondra
+
+    db = pondra.connect("http://localhost:8080")
+
+    # The newest commit that wrote a price
+    v = db.sql("SELECT max(_version) AS v FROM prices").rows()[0]["v"]
+
+    # Every table of this query is read at that commit
+    print(db.at(version=v).sql("SELECT * FROM prices ORDER BY item").rows())
+    ```
+  </TabItem>
+  <TabItem label="JavaScript">
+    ```js
+    import { connect } from "pondra";
+
+    const db = connect("http://localhost:8080");
+
+    // The newest commit that wrote a price
+    const [{ v }] = await db.sql("SELECT max(_version) AS v FROM prices");
+
+    // Every table of this query is read at that commit
+    console.log(
+      await db.at({ version: v }).sql("SELECT * FROM prices ORDER BY item")
+    );
+    ```
+  </TabItem>
+</Tabs>
+
+## Put a table back
+
+`RESTORE TABLE prices TO VERSION AS OF $before` makes the table's rows what they were, in one change, as these examples
+do at their end. [RESTORE and CLONE](/pondra/sql/restore/) has every form of it, and how to copy a table's past.
+
+## How long the past is kept
+
+A table's past is kept for its **retention**: 7 days unless you say otherwise. The retention decides how far back
+`AT` reads, and how long a dropped table stays for `UNDROP`.
+
+<Ways
+  ours
+  sql={`-- Keep the past for two days
+    ALTER TABLE prices SET (retention = '2 days');`}
+  after={`SELECT item, price FROM prices ORDER BY item`}
+/>
+
+```text
++------+-------+
+| item | price |
++------+-------+
+| cake | 4.0   |
+| pie  | 9.0   |
+| tea  | 3.5   |
++------+-------+
+```
+
+The retention is also set when the table is made, with `CREATE TABLE … WITH (retention = '…')`. It shows in
+`SHOW CREATE TABLE`.
+
+## What it answers
+
+A read with `AT` answers rows, as any query does. Over HTTP, `ALTER TABLE … SET` answers the table's name and where it is published.
+
+```text
+{"table":"prices","publish":[]}
+```
+
+## Good to know
+
+- A version number keeps counting for the whole lake, so the same change gets a different number on every run. Keep
+  the number in a `$variable`, as these examples do.
+- A read before the table's past starts is refused. The error says from which version the past is whole.
+- `AT` takes a number, a time or a `$variable`. A query that reads a table is refused: put its result in a variable first.
+- A keyed table that another engine reads (published as Delta or Iceberg, or in a share) keeps only each key's
+  newest row, so `AT` refuses it. So do a merge table and a keyed table with a `ttl`.
+- `AT` reads only this lake's own tables. Another lake's table is read by a node of that lake.
+- With `retention = '0 seconds'`, nothing is kept: an earlier version is gone at the next purge.
+
+## Related
+
+- [Change rows](/pondra/guides/change-rows/): how a change keeps the version it replaces.
+- [RESTORE and CLONE](/pondra/sql/restore/): putting a table back, and copying one without copying its files.
+- [A table's past](/pondra/guides/past/): the guide to `AT`, `RESTORE`, `UNDROP` and `CLONE`.
+- [Table options](/pondra/sql/table-options/): `retention` and the other options a table is made with.
+- [SET, SHOW and PREPARE](/pondra/sql/set/): `DECLARE` and the variables a `$name` reads.

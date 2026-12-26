@@ -1,544 +1,226 @@
 ---
-title: Views kept current
-description: Materialized views that stay current as rows arrive and change, filled from the rows already there, and kept by key or run again when the rows alone can't keep them.
+title: Keep a view current
+description: Save a query as a materialized view, and read its answer at once, with every new row and every change in it.
+setup: |
+  DROP MATERIALIZED VIEW IF EXISTS spend;
+  DROP MATERIALIZED VIEW IF EXISTS big_clicks;
+  DROP MATERIALIZED VIEW IF EXISTS reach;
+  DROP TABLE IF EXISTS clicks;
+  CREATE TABLE clicks (id BIGINT, who VARCHAR, page VARCHAR, amount BIGINT);
+  INSERT INTO clicks VALUES (1, 'ann', 'home', 1), (2, 'bob', 'home', 2), (3, 'ann', 'cart', 3)
+after:
 ---
 
-import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+import { Aside } from '@astrojs/starlight/components';
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
 
-A materialized view is a query the node keeps current as rows arrive and change. Most views take each
-new row, and each change, in the same commit as the rows, so a read never lags behind its table. A few,
-such as a median, a top N or a window over every row (`row_number()`), catch up a moment after the commit: see
-[kept by key](#medians-and-distinct-counts-kept-by-key) and [run whole](#anything-else-run-whole).
-Use a view where you would otherwise run the same query again and again.
+A materialized view is a query whose answer is kept. Reading it costs next to nothing, however large the tables under
+it are. Most views take each write in the write's own commit, so they are never behind.
 
-Every form keeps a view the same way, since they all run the same core: a node on a server or in a cluster, a node in
-your program (`pondra.connect("lake")` in Python, `connect("lake")` in JavaScript, or a lake in memory), and a
-[page in the browser](/pondra/guides/browser/#send-it-sql). A node in your program, or a kept page, keeps its views from the
-change after it is opened again.
+**When to use it:** the same totals are asked for again and again, on a dashboard or by a program.
 
-`EMIT FINAL` keeps each time window once it is over, instead of its running total: see
-[Windows and sessions](/pondra/guides/windows/).
-
-## Keep a query up to date
-
-Make a table with a few rows in it. A view can start from rows that are already there.
+The examples start from three clicks:
 
 ```sql
--- Clicks: who visited which page, and the amount
-CREATE TABLE clicks (
-  user   VARCHAR,
-  page   VARCHAR,
-  ts     TIMESTAMP,
-  amount BIGINT
-);
-
-INSERT INTO clicks VALUES
-  ('ann', 'home', '2026-09-29 10:00:05', 1),
-  ('bob', 'home', '2026-09-29 10:00:40', 2),
-  ('ann', 'cart', '2026-09-29 10:01:10', 3);
+-- Who clicked on which page, and what it was worth
+SELECT * FROM clicks ORDER BY id;
 ```
 
-<Tabs syncKey="lang">
-  <TabItem label="SQL">
-    ```sql
-    -- Count and total each user's clicks, kept up to date
+```text
++----+-----+------+--------+
+| id | who | page | amount |
++----+-----+------+--------+
+| 1  | ann | home | 1      |
+| 2  | bob | home | 2      |
+| 3  | ann | cart | 3      |
++----+-----+------+--------+
+```
+
+<Connect />
+
+## Make a view
+
+Write the query, and put `CREATE MATERIALIZED VIEW name AS` in front. It starts from the rows that are there already.
+
+<Ways
+  ours
+  sql={`-- The clicks and the amount of each person, kept current
     CREATE MATERIALIZED VIEW spend AS
-      SELECT user, count(*) AS n, sum(amount) AS total
+      SELECT who, count(*) AS n, sum(amount) AS total
       FROM clicks
-      GROUP BY user;
-    ```
-  </TabItem>
-  <TabItem label="Python">
-    ```python
-    import pondra
-
-    # Connect to the node on this machine
-    db = pondra.connect("http://localhost:8080")
-
-    # The same view, made from Python
+      GROUP BY who;`}
+  python={`# The clicks and the amount of each person, kept current
     db.view(
         "spend",
         """
-        SELECT user, count(*) AS n, sum(amount) AS total
+        SELECT who, count(*) AS n, sum(amount) AS total
         FROM clicks
-        GROUP BY user
+        GROUP BY who
         """,
         materialized=True,
-    )
-    ```
-  </TabItem>
-  <TabItem label="JavaScript">
-    ```js
-    import { connect } from "pondra";
-
-    // Connect to the node on this machine
-    const db = connect("http://localhost:8080");
-
-    // The same view, made from JavaScript
+    )`}
+  javascript={`// The clicks and the amount of each person, kept current
     await db.view(
       "spend",
-      `
-      SELECT user, count(*) AS n, sum(amount) AS total
-      FROM clicks
-      GROUP BY user
-      `,
+      "SELECT who, count(*) AS n, sum(amount) AS total "
+        + "FROM clicks GROUP BY who",
       { materialized: true }
-    );
-    ```
-  </TabItem>
-</Tabs>
-
-Now write more rows. The view already has them when the write is acknowledged:
-
-```sql
--- Ann clicks once more
-INSERT INTO clicks VALUES ('ann', 'checkout', '2026-09-29 10:02:00', 5);
-
--- The view has the new click already
-SELECT * FROM spend ORDER BY user;
-```
+    );`}
+  then={`-- Read it as any table
+    SELECT * FROM spend ORDER BY who`}
+/>
 
 ```text
-user  n  total
-ann   3  9
-bob   1  2
++-----+---+-------+
+| who | n | total |
++-----+---+-------+
+| ann | 2 | 4     |
+| bob | 1 | 2     |
++-----+---+-------+
 ```
 
-A view without `GROUP BY` (a filter, a projection, a join) appends its rows to its own table. A
-view with `GROUP BY` keeps one running row per group, and any number of nodes add to it at once.
-A view of a filter, a projection or a join also follows an `UPDATE` or `DELETE` of its tables: a row that
-changes is changed in the view, and a row that no longer matches leaves it (see
-[Change rows](/pondra/guides/change-rows/#views-follow)).
+A [frame](/pondra/guides/dataframes/) becomes a view too, with `frame.to_view("name", materialized=True)`.
 
-A grouped view takes the aggregates you would write by hand: `count`, `sum`, `avg`, `min`, `max`,
-`stddev` and `variance` (and their `stddev_samp`, `stddev_pop`, `var_samp` and `var_pop` forms), `bool_and` and `bool_or`,
-`approx_distinct` (and its sketches, `hll_accumulate` and `hll_combine`), `approx_percentile_cont` and
-`approx_median` (and their sketches, `approx_percentile_accumulate` and `approx_percentile_combine`), any
-expression over them, `HAVING`, and `ORDER BY … LIMIT`. `SELECT DISTINCT` is kept as a `GROUP BY` of its columns. Its table keeps running totals as rows arrive (sums,
-counts, a distinct count's or a percentile's sketch, and for an average or a variance the same running state the query itself
-keeps), and each read works the answers out from them, so they are as current as the rows and
-answer to the last digit as the query would:
+## Write to the table, and read the view
+
+Nothing has to be run again. The view has a new row as soon as the write is answered, and it follows an `UPDATE` and a
+`DELETE` in the same way.
 
 ```sql
--- Users with more than one click: count, mean and spread
-CREATE MATERIALIZED VIEW habits AS
-  SELECT user, count(*) AS n, avg(amount) AS mean, stddev_pop(amount) AS spread
+-- The view of the amount per person
+CREATE MATERIALIZED VIEW spend AS
+  SELECT who, count(*) AS n, sum(amount) AS total
   FROM clicks
-  GROUP BY user
-  HAVING count(*) > 1;
+  GROUP BY who;
 
--- The view's rows
-SELECT * FROM habits;
+-- One more click
+INSERT INTO clicks VALUES (4, 'cy', 'cart', 5);
+
+-- One is changed
+UPDATE clicks SET amount = 10 WHERE id = 1;
+
+-- Bob's are gone
+DELETE FROM clicks WHERE who = 'bob';
+
+-- The view has all three changes already
+SELECT * FROM spend ORDER BY who;
 ```
 
 ```text
-user  n  mean  spread
-ann   3  3.0   1.632993161855452
++-----+---+-------+
+| who | n | total |
++-----+---+-------+
+| ann | 2 | 13    |
+| cy  | 1 | 5     |
++-----+---+-------+
 ```
 
-### Queries read a view in place of its table
+## Keep some of the rows
 
-A query that aggregates a table can read a grouped view of it instead, when the view answers it: the query's groups
-are some of the view's, its `WHERE` is made of conditions on the view's group columns and holds the view's own
-`WHERE` if it has one, and the view has fewer than half the table's rows. `SELECT user, count(*), sum(amount) FROM clicks GROUP BY user` then reads
-`spend`'s groups, not every click. The answer is the table's own: the same rows, column names and types (a count over
-no rows is 0, a decimal sum keeps its type), at the same version, since such a view is kept in the commit that writes
-its table.
+A view doesn't need a `GROUP BY`. A filter, a list of columns or a join keeps the rows that match. A row that stops
+matching leaves the view, and one that starts to match joins it.
 
-Only a view that holds every row of its table counts: a view of that table, kept in its commit, with no `EXPECT`
-that drops rows, no history, versions or time to live, which the asker may read whole. A view that joins other tables
-counts too, for a query over the same join: the same tables in the same order, each by the same `JOIN` or `LEFT JOIN`
-and the same `ON` terms, and each joined table one the asker reads whole, that only this lake's commits change.
-`SELECT c.region, sum(o.amount) FROM orders o JOIN customers c ON o.customer_id = c.id GROUP BY c.region` then reads a
-view of that join grouped by region. The query's aggregates are
-`count`, `sum`, `avg`, `min`, `max`, `approx_distinct`, `approx_percentile_cont` and `approx_median` of a column, with no
-`FILTER` or `DISTINCT` and no `GROUPING SETS`, `ROLLUP` or `CUBE`. A view that keeps one percentile of a column answers
-every percentile of it: give the query's an alias (`approx_percentile_cont(ms, 0.99) AS p99`). A sum or an average of floating point numbers, or an average of decimals, always reads the table, since summed
-in another order its last digits could differ. `EXPLAIN` shows which it reads, and `SET rollups = off` makes a
-session's queries read their tables. A query reads its tables in a `REPEATABLE READ` transaction, when its request sends
-rows of its own, and inside a stored view's query (so `SELECT * FROM v` over a GROUP BY view reads its table).
+<Ways
+  ours
+  sql={`-- The clicks worth two or more
+    CREATE MATERIALIZED VIEW big_clicks AS
+      SELECT id, who, amount
+      FROM clicks
+      WHERE amount >= 2;`}
+  then={`SELECT * FROM big_clicks ORDER BY id`}
+/>
 
-### Medians and distinct counts: kept by key
+```text
++----+-----+--------+
+| id | who | amount |
++----+-----+--------+
+| 2  | bob | 2      |
+| 3  | ann | 3      |
++----+-----+--------+
+```
 
-`count(DISTINCT …)`, `median`, percentiles, `string_agg` and `array_agg` need every row of a group,
-not running totals. A view of them is **kept by key**: after each commit, the groups its rows
-touched are worked out again from the table, and only those. Nothing is held in memory, and a
-write costs a read of its own groups' rows, not of the table.
+## Know when a view may be behind
+
+A few queries can't be kept from the new rows alone: a median, a count of distinct values, a top ten, a window over
+every row. Pondra keeps these too. It works out again the groups that changed, or the whole query, a moment after the
+commit. When you need the answer as of your own write, refresh the view first:
 
 ```sql
--- Per page: distinct users, and the typical amount
+-- How many different people saw each page
 CREATE MATERIALIZED VIEW reach AS
-  SELECT page, count(DISTINCT user) AS users, median(amount) AS typical
+  SELECT page, count(DISTINCT who) AS people
   FROM clicks
   GROUP BY page;
 
--- The view, by page
+-- Bob looks at the cart
+INSERT INTO clicks VALUES (4, 'bob', 'cart', 1);
+
+-- Work the view out now, and wait for it
+REFRESH MATERIALIZED VIEW reach;
+
+-- Bob is counted
 SELECT * FROM reach ORDER BY page;
 ```
 
 ```text
-page      users  typical
-cart      1      3.0
-checkout  1      5.0
-home      2      1.5
++------+--------+
+| page | people |
++------+--------+
+| cart | 2      |
+| home | 2      |
++------+--------+
 ```
 
-Such a view is current a moment after the commit, not in it: read the table when you need the
-answer as of your own write, or run `REFRESH MATERIALIZED VIEW reach` first, which works the view
-out now and answers once it has. `SCHEDULE '1 minute'` before `AS` works it out at most once a
-minute ([when it moves](#when-it-moves); `REFRESH` still runs it at once). A schedule keeps a grouped view of sums and counts this way too, if it reads one table or tables joined on equal columns, with no subquery, and selects the columns it groups by.
-
-Over tables joined on equal columns (an inner or a left join, such as
-`orders JOIN customers ON orders.customer = customers.id`), such a view is kept by key when it
-moves at ticks, with a `SCHEDULE` or `AFTER`. A tick works out again the groups that the commits
-since the last one touched in any table it reads, and of each other table it reads only the rows
-whose join columns fall within the changed rows'. It runs the whole query instead when that reads
-fewer rows (a change that touches most groups), when a table no longer keeps its rows as of the
-last tick, after another engine's commit took rows out of one, and for eight ticks after a run by
-key took a tenth longer than a whole run (at least 50 ms longer). Either way `pondra.flows` says
-`by key`, and its `why` how the newest tick ran. One of its `GROUP BY` columns must come from a
-table no outer join pads with NULLs; a full join, a subquery, a table read twice or a view
-(`CREATE VIEW`) among its tables runs whole. Without a schedule, a median across a join runs whole after each commit
-([below](#anything-else-run-whole)).
-
-A view kept by key replaces its rows as it works their groups out again, and so does a view that
-follows it row by row. A view of either takes those rows back: one row by row, a `GROUP BY` of sums
-and counts, or one kept by key itself (a `max` over it is). What takes each row once is refused
-by name (`0A000`): a window or session with `EMIT FINAL`, a stream join and a pattern view. Make
-those from the table the view kept by key reads.
-
-Windows split by a column the view selects are kept by key too, a key at a time: the latest row of
-each user, the top three of each page. So are windows over tables joined on that column, such as
-each auction's winning bid from `auctions JOIN bids ON auctions.id = bids.auction`.
+You don't have to know which kind a query is. `EXPLAIN` in front of the `CREATE` says how the view would be kept, and
+makes nothing:
 
 ```sql
--- Each user's latest click
-CREATE MATERIALIZED VIEW last_click AS
-  SELECT user, page, amount
-  FROM (
-    SELECT *, row_number() OVER (PARTITION BY user ORDER BY ts DESC) AS n
-    FROM clicks
-  )
-  WHERE n = 1;
-
--- One row per user
-SELECT * FROM last_click ORDER BY user;
-```
-
-```text
-user  page      amount
-ann   checkout  5
-bob   home      2
-```
-
-Each key's first rows (`row_number()`, `rank()` or `dense_rank()` kept under `<= n`, as `last_click`
-is) and a top N of all rows (`ORDER BY … LIMIT n`, below) are kept from the change while rows are
-only added: a run reads the added rows and the view's own rows of their keys, never the table, as a
-row goes in only ahead of its key's n-th. An `UPDATE` or `DELETE` of the table works its keys out
-again from it, or a top N whole. `pondra.flows` says so in its `reason`.
-
-### Anything else: run whole
-
-Every other query is a materialized view too: a top N (`ORDER BY … LIMIT`) after an `UPDATE` or `DELETE`, a window over every row,
-a `UNION`, a `RIGHT` or `FULL` join, a `WITH RECURSIVE`, a subquery over its own table, a median across a join that moves with every commit, a filter on `now()`, or a table's changes
-(`changes(t)`) or its past (`t AT (…)`). A view with no `GROUP BY` whose subquery reads another table (`IN`, `EXISTS`, a scalar subquery), or a join of another materialized view (unless that view is kept row by row and comes first in the join), runs whole too. Its query
-runs whole again after a commit changes a table it reads, at most so often that its runs take a
-tenth of the time (a query of 50 ms is current within half a second; one of 10 s, within 100 s),
-and once those tables have been still for a second it runs then, as long as its runs take at most
-half the time, so the last rows of a burst don't wait out that tenth. A view that calls `now()`, or reads another lake, files, changes or a past, also runs every
-minute, or as its `SCHEDULE` says.
-
-### When it moves
-
-A view that runs its query again (by key or whole) moves with its tables unless its `CREATE` says
-when, before `AS`, in the words tasks take:
-
-- `SCHEDULE '1 minute'`: at most once a minute, a minute of commits worked out together.
-- `SCHEDULE 'cron 0 2 * * * Asia/Samarkand'`: at each tick, if a table it reads changed since its last run
-  (or it calls `now()`). A tick that falls while another node takes over the lake is run late, not lost.
-- `AFTER load_orders [, …]`: once each task it follows has ended well in a run of their graph, so
-  readers never see half a load. It never moves on a commit alone, and `DROP TASK` refuses a task a
-  view follows.
-
-Whatever it says, `CREATE` runs it once, so it answers at once with the rows there are now; from
-then on it moves as it says. A view moves for each tick once: a restart, or a new leader, doesn't move it again for a
-tick its last run already moved it for. Not covered: a view with `SCHEDULE '1 hour'` runs once when a node starts or
-takes the lead.
-
-`ALTER MATERIALIZED VIEW v SUSPEND` holds it still until `RESUME`, as a task is held, and
-`REFRESH MATERIALIZED VIEW v` runs it at once whatever it says or holds. `SHOW CREATE` and
-`pondra.flows` (`moves`, `suspended`) give the words back. A view kept in each write's commit moves with every commit unless its `CREATE` says when. Then it is kept by key if it can be (the groups the commits since its last tick touched are worked out again), else run whole at each tick, and `pondra.flows` says which. Run whole, a view that stamps rows with `now()` stamps them all again at each tick. `WITH (lag = '…')`,
-the older form, is refused naming `SCHEDULE`; a view made with it keeps it.
-
-```sql
--- The two biggest clicks
-CREATE MATERIALIZED VIEW biggest AS
-  SELECT user, page, amount
-  FROM clicks
-  ORDER BY amount DESC
-  LIMIT 2;
-
--- The view, biggest first
-SELECT * FROM biggest ORDER BY amount DESC;
-```
-
-```text
-user  page      amount
-ann   checkout  5
-ann   cart      3
-```
-
-A row that comes out the same stays as it is, so the view's [change feed](/pondra/guides/change-rows/)
-shows only what moved. `pondra.flows` says how each view is kept (`refresh`: `incremental`,
-`by key` or `full`), why (`reason`), and which tables it follows. Pondra picks the way from the query, and
-[`EXPLAIN CREATE MATERIALIZED VIEW`](#see-how-it-would-be-kept) says which before the view is made, and
-`CREATE` says it again in a notice, in the same words.
-`WITH (refresh = '…')`, which asked for one, is retired and refused (`0A000`); a view made with it keeps its way, and
-`SHOW CREATE` gives it without the option.
-
-<Aside type="caution">
-A view kept from each write's rows, not run again, can't take a row back if it is a window, a session,
-a stream join or a pattern view. An `UPDATE` or `DELETE` that changes
-rows of its source is refused while it exists. A `GROUP BY` view works out again the groups a change
-touches, in the change's own commit, and a view of a join works out again what a write to any table it joins
-touches (an `INSERT` into a table joined to the first then runs on the leader, as a change does). One that matches no row answers `0`, and a `MERGE` that
-only inserts is followed as an `INSERT`. `DROP MATERIALIZED VIEW name` first, or change a copy of the table.
-A view that runs its query again follows any change. To change a view's query,
-`CREATE OR REPLACE MATERIALIZED VIEW` makes it again from the rows already there. Its new query is
-tried first, as `EXPLAIN` tries it: one that can't be kept (a typo too) is refused, and the view stays
-as it was. `ALTER MATERIALIZED VIEW name RENAME TO new_name` renames it in place: its rows and place in its source's flow go with it, and so do the materialized views that follow it (a streaming task that follows it is carried too, and reads and writes the new name from the rename on).
-A materialized view may follow another, in the same commit: see [Flows](/pondra/guides/flows/).
-</Aside>
-
-### See how it would be kept
-
-`EXPLAIN CREATE MATERIALIZED VIEW` says how a view would be kept, and why, and makes nothing. Each row
-says one thing: `kept` (from each change, by key, or run whole, and why), `key` (the groups it keeps
-a row of), `node` (each step of its query, top down, with how it takes a change: row by row, adding up, the join
-rule, by key, first rows or run whole, and what each changed row costs it), `changes` (how it follows an `UPDATE` or
-`DELETE` of its source when it can't take rows back), `refuses` (a change of its source it couldn't follow) and `check`
-(each of its checks). `pondra.flows` keeps the `node` lines of each view as its `how`.
-
-```sql
--- The plan of a view, before it is made
-EXPLAIN CREATE MATERIALIZED VIEW top_pages AS
-  SELECT page, max(amount) AS most
+-- How would a view of the distinct people be kept?
+EXPLAIN CREATE MATERIALIZED VIEW reach_by_page AS
+  SELECT page, count(DISTINCT who) AS people
   FROM clicks
   GROUP BY page;
 ```
 
 ```text
-plan_type  plan
-kept       from each change: a write's rows are worked into it in the write's own commit
-key        page: one row each, most (max) combined as they are read
-node       projection: row by row; per changed row, that row alone
-node       aggregate: adds up; per changed row, one merge into its group's row
-node       scan of its source: row by row; per changed row, that row alone
-changes    an UPDATE or DELETE of clicks: the groups it touches are worked out again in its own commit
++-----------+-------------------------------------------------------------------------------------------------------------+
+| plan_type | plan                                                                                                        |
++-----------+-------------------------------------------------------------------------------------------------------------+
+| kept      | by key: count(DISTINCT …) needs every row of a group: the groups a change touches are worked out again      |
+| key       | page: the ones a change touches are worked out again                                                        |
+| node      | projection: row by row; per changed row, that row alone                                                     |
+| node      | aggregate: by key, count(DISTINCT …) needs every row of a group; per changed row, its key's rows read again |
+| node      | scan of its source: row by row; per changed row, that row alone                                             |
++-----------+-------------------------------------------------------------------------------------------------------------+
 ```
 
-`EXPLAIN ANALYZE CREATE MATERIALIZED VIEW` also runs its query once over the rows there are now, and
-keeps nothing: it adds the rows the view would hold, the rows each check would drop (or that would
-make `CREATE` refuse it), the time and the bytes read. Postgres's makes the table; this one never
-does, as a statement that makes something can't be taken back.
+[How a view is kept](/pondra/concepts/views/) explains the three ways, what each costs, and the few views that refuse
+an `UPDATE` or a `DELETE` of their table.
 
-### From a frame
+## Run it less often
 
-A [frame](/pondra/guides/dataframes/) becomes a view the same way:
+A view that is worked out again can move on a schedule instead. Put `SCHEDULE '1 minute'` before `AS`, and it moves
+at most once a minute. `SCHEDULE 'cron …'` moves it at the times you name, and `AFTER load_orders` once a
+[task](/pondra/guides/tasks/) has ended well.
 
-```python
-# A view of the clicks per page, built from a frame
-by_page = db.table("clicks").group_by("page").agg(pondra.len().alias("views"))
-by_page.to_view("views_by_page", materialized=True)
+**When to use it:** the query is heavy, and an answer from a minute ago is good enough.
 
-# Read the view
-db.sql("SELECT * FROM views_by_page ORDER BY page").rows()
-```
+## Change it, stop it, remove it
 
-## Keep the newest row by event time
+| To | Write |
+|---|---|
+| change its query | `CREATE OR REPLACE MATERIALIZED VIEW name AS …`. A query that can't be kept is refused, and the old view stays |
+| rename it | `ALTER MATERIALIZED VIEW name RENAME TO new_name`. The views that follow it go along |
+| hold it still | `ALTER MATERIALIZED VIEW name SUSPEND`, and `RESUME` |
+| keep its rows as a table | `DETACH MATERIALIZED VIEW name` |
+| remove it | `DROP MATERIALIZED VIEW name` |
 
-A keyed table with `SEQUENCE BY` keeps, for each key, the row with the latest event time, not the last
-row to arrive. This is Flink's deduplication by event time.
+[CREATE MATERIALIZED VIEW](/pondra/sql/create-materialized-view/) shows each option with an example.
 
-```sql
--- Keyed by k, and ordered by ts
-CREATE TABLE latest (
-  k  BIGINT PRIMARY KEY,
-  ts BIGINT,
-  v  VARCHAR
-) SEQUENCE BY ts;
+## Related
 
-INSERT INTO latest VALUES (1, 100, 'new');
-
--- The same key again, with an older ts
-INSERT OR REPLACE INTO latest VALUES (1, 50, 'old');
-
--- The row with the newest ts
-SELECT * FROM latest;
-```
-
-```text
-k  ts   v
-1  100  new
-```
-
-## Tasks: any streaming SQL
-
-A view covers filters, joins and aggregates. A **task** runs any SQL over the new rows of a table
-whenever a commit brings some, and appends the result to a target table, exactly once. The SQL may
-read the target too, which is how a task keeps state. Make the target in SQL, keyed or not, then make
-the task with HTTP:
-
-```sql
--- Running totals per user, keyed by user
-CREATE TABLE totals (
-  user  VARCHAR PRIMARY KEY,
-  total BIGINT,
-  n     BIGINT
-);
-```
-
-```bash
-# A task that keeps the running totals, from each change
-curl -s -X POST localhost:8080/tasks/running_totals -d '{
-  "source": "clicks", "target": "totals", "key": ["user"],
-  "sql": "SELECT c.user, coalesce(max(t.total), 0) + sum(c.amount) AS total,'\
-' coalesce(max(t.n), 0) + count(*) AS n FROM clicks c LEFT JOIN totals t'\
-' ON c.user = t.user GROUP BY c.user"
-}'
-```
-
-The task runs over each commit's new rows and writes one row per user to `totals`, so `totals`
-holds each user's running total. Make a task before the rows it should see arrive. Add
-`"shards": 4, "shard_by": "user"` to spread the state over the nodes by the hash of a column.
-
-<Aside type="caution">
-A task's target must have exactly the columns the SQL returns. If the target doesn't exist, the
-task makes it from the query's output. It sees new rows only, so a table's rows can't be changed
-while a task follows it.
-</Aside>
-
-Stop a task with `DROP TASK`. It runs no more rows once the drop commits:
-
-```sql
--- Stop the task
-DROP TASK running_totals;
-```
-
-```text
-{"task":"running_totals","dropped":true}
-```
-
-## Follow new rows
-
-`watch` streams a table's new rows the moment they commit, including a keyed table's upserts and
-deletes. `changes` adds every `UPDATE` and `DELETE`, each row with its `_change_type`.
-
-<Tabs syncKey="lang">
-  <TabItem label="Python">
-    ```python
-    import threading
-
-    # A feed of the clicks, and a click that arrives later
-    feed = db.watch("clicks")
-    threading.Timer(
-        0.3,
-        lambda: db.append(
-            "clicks",
-            [{"user": "cy", "page": "home", "ts": "2026-09-29T10:03:00", "amount": 4}],
-        ),
-    ).start()
-
-    # The first row the feed sends
-    print(next(feed))
-    ```
-  </TabItem>
-  <TabItem label="JavaScript">
-    ```js
-    import { connect } from "pondra";
-
-    // Connect to the node on this machine
-    const db = connect("http://localhost:8080");
-
-    // A feed of the clicks, and a click that arrives later
-    const feed = db.watch("clicks");
-    setTimeout(
-      () =>
-        db.append("clicks", [
-          { user: "dee", page: "home", ts: "2026-09-29T10:04:00", amount: 1 },
-        ]),
-      300
-    );
-
-    // The first row the feed sends
-    console.log((await feed.next()).value);
-    await feed.return();
-    ```
-  </TabItem>
-  <TabItem label="CLI">
-    ```bash norun
-    # New rows, as they commit (NDJSON)
-    curl -N "localhost:8080/watch/clicks"
-
-    # Every change
-    curl -N "localhost:8080/watch/clicks?changes=true"
-
-    # Replay from a position first
-    curl -N "localhost:8080/watch/clicks?after=1234"
-    ```
-  </TabItem>
-</Tabs>
-
-A replay with `after` goes back as far as the node keeps its log: start it with
-`--changelog-secs 86400` to keep a day.
-
-### Live queries
-
-A **live query** sends its answer now and again within milliseconds of each commit that changes
-it. It isn't sent again when the answer comes out the same, and commits to other tables don't wake it.
-Nothing runs on the node once the client goes away.
-
-<Tabs syncKey="lang">
-  <TabItem label="Python">
-    ```python
-    # A live query: its answer now
-    live = db.live("SELECT count(*) AS n FROM clicks")
-    print(next(live))
-
-    # A new click, then the answer again
-    db.append(
-        "clicks",
-        [{"user": "eve", "page": "cart", "ts": "2026-09-29T10:05:00", "amount": 2}],
-    )
-    print(next(live))
-
-    # Stop the live query
-    live.close()
-    ```
-  </TabItem>
-  <TabItem label="JavaScript">
-    ```js
-    import { connect } from "pondra";
-
-    // Connect to the node on this machine
-    const db = connect("http://localhost:8080");
-
-    // A live query: its answer now
-    const live = db.live("SELECT count(*) AS n FROM clicks");
-    console.log((await live.next()).value);
-
-    // A new click, then the answer again
-    await db.append("clicks", [
-      { user: "fay", page: "cart", ts: "2026-09-29T10:06:00", amount: 2 },
-    ]);
-    console.log((await live.next()).value);
-
-    // Stop the live query
-    await live.return();
-    ```
-  </TabItem>
-</Tabs>
-
-In an app, loop over it: `for rows in db.live(sql): redraw(rows)`, or
-`for await (const rows of db.live(sql))` in JavaScript. The Postgres port can't push an answer, so
-it has no live queries.
+- [Windows and sessions](/pondra/guides/windows/): totals per minute or per visit, and rows that come late.
+- [Build a flow of views](/pondra/guides/flows/): views that read views, with checks on the way.
+- [Watch a query live](/pondra/guides/live-queries/): an answer that is sent again as the data changes.
+- [Follow every change](/pondra/guides/follow-changes/): each row that came into a view or left it.

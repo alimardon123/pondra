@@ -44,8 +44,8 @@ last connection to it, or when Python exits; a folder's or a bucket's lake stays
 
 `settings` are the connection's own session's, set by name as it opens, as `SET name = 'value'` sets them:
 `pondra.connect("lake", settings={"default_file_format": "parquet"})`. A value `SET` refuses closes the
-connection and is raised. The [settings](/pondra/sql/statements/#settings-and-prepared-statements) a
-session may set are the statements page's; `options` are the node's.
+connection and is raised. The [settings](/pondra/sql/set/) a
+session may set are on [SET](/pondra/sql/set/#settings-pondra-reads); `options` are the node's.
 
 `pondra.local()` and `pondra.open()` still work, with a warning, until 1.0.
 
@@ -54,7 +54,7 @@ A connection to a node takes these options:
 | Option | Default | Meaning |
 |---|---|---|
 | `token` | none | sent as `Authorization: Bearer …`; the token's role decides what the connection may do |
-| `user`, `password` | none | sign in as one of the lake's [users](/pondra/sql/statements/#users-and-grants) instead of with a token |
+| `user`, `password` | none | sign in as one of the lake's [users](/pondra/sql/grant/) instead of with a token |
 | `ca` | none | a PEM file of the certificates to trust for `https://` |
 | `producer` | random | the name `append` writes under, for exactly-once |
 | `timeout` | 300 | seconds to wait for an answer |
@@ -135,7 +135,7 @@ True True True []
 | `db.at(version=…)`, `db.at(timestamp=…)`, `db.at(offset=…)` | the lake [as it was](/pondra/guides/past/): its `.sql(query)` and `.table(name)` read every table there |
 | `db.run(file, job=None, wait=True, **params)` | a `.sql` file on this machine, or else a `.sql`, `.py` or notebook file of the lake's, run on the node (`CALL run`, [Run files as jobs](/pondra/guides/workspace/)); or SQL text itself. The last statement's rows or outcome. `wait=False` starts a lake file's run and gives its `Run` |
 | `db.from_arrow(data, name=None)` | rows of this machine as a frame: a pyarrow, pandas or Polars table, or a list of dicts. Also `from_pandas`, `from_polars`, `from_rows` |
-| `db.vars` | SQL's [variables](/pondra/sql/statements/#variables): `db.vars.day` (or `db.vars["day"]`) is `$day`, `db.vars.day = date(2026, 9, 30)` sets it, `del db.vars.day` forgets it, `dict(db.vars)` has them all. `db.vars.keys()`, `db.vars.items()`, a `for` loop, `len` and `in` work too. In a procedure or a file run, they are the run's own |
+| `db.vars` | SQL's [variables](/pondra/sql/scripting/): `db.vars.day` (or `db.vars["day"]`) is `$day`, `db.vars.day = date(2026, 9, 30)` sets it, `del db.vars.day` forgets it, `dict(db.vars)` has them all. `db.vars.keys()`, `db.vars.items()`, a `for` loop, `len` and `in` work too. In a procedure or a file run, they are the run's own |
 | `db.parameters(file)` | a file's parameters (a SQL file's `DECLARE PARAMETER`s and the `$name`s it uses unset; a `.py` file's `# %% tags=["parameters"]` cell): name, type, default, required, description |
 | `db.find(text, kind=None)` | every object, part and concept whose name, comment or definition has each word of `text`, best first, as a list of dicts: the rows of [`pondra.find`](/pondra/sql/system-tables/#parts-and-finding-things). `kind="column"` searches one kind |
 | `db.measures(view, measures, by=None, where=None, order=None, limit=None)` | a view's measures by name, broken down by its columns, as the rows of [`pondra.measures`](/pondra/guides/measures/#ask-for-measures-by-name). `measures`, `by` and `order` are a name or a list of names: `db.measures("sales", "revenue", by="region", order="revenue DESC", limit=2)` |
@@ -231,7 +231,7 @@ They are SQL's `read_*` functions: see [names](/pondra/reference/names/) for the
 same methods under Polars' names.
 
 A path on this machine is read only by a node that `pondra.connect` opened for a lake here. A URL (`s3://`, `gs://`,
-`az://`, `https://`) needs a [secret](/pondra/sql/statements/#files-and-secrets) whose scope covers
+`az://`, `https://`) needs a [secret](/pondra/sql/create-secret/) whose scope covers
 it.
 
 ```bash
@@ -410,7 +410,7 @@ print(db.sql("SELECT count(*) AS n FROM big_temp").rows())
 | `db.create_procedure(name, body=None, file=None, params=None, language="python", entry=None, packages=None, timeout=None, replace=True)` | a stored procedure from code (or a file of it) |
 | `@db.function` | a decorator: this Python function becomes one of the lake's functions, for SQL and frames, on every node |
 | `@db.procedure` | a decorator: this Python function becomes a stored procedure |
-| `db.task(name, sql, *, schedule=None, after=None, when=None, retries=None, retry_delay=None, timeout=None, on_failure=None, replace=True)` | [`CREATE TASK`](/pondra/sql/statements/#functions-procedures-and-tasks): `sql` run on a `schedule`, or `after` other tasks |
+| `db.task(name, sql, *, schedule=None, after=None, when=None, retries=None, retry_delay=None, timeout=None, on_failure=None, replace=True)` | [`CREATE TASK`](/pondra/sql/create-task/): `sql` run on a `schedule`, or `after` other tasks |
 | `@db.task(schedule=…)` or `@db.task(after=…)` | a decorator: this Python function becomes a procedure, and a task calls it |
 | `db.execute_task(name, **values)` | `EXECUTE TASK`: its graph runs now, with these values for its tasks' `$name`s; a `Run` (`.wait()`) |
 | `db.secret(name)` | a secret's values as a dict; only a procedure's code may read them |
@@ -691,7 +691,7 @@ has `rows()`, and so does a frame, which also has `item()` and `show()`. Tables 
 ## Transactions and errors
 
 `with db.transaction():` makes the block's statements one commit (`BEGIN` … `COMMIT`), reading its
-own writes, rolled back if the block raises ([Transactions](/pondra/guides/change-rows/#transactions)).
+own writes, rolled back if the block raises ([Transactions](/pondra/guides/transactions/)).
 
 An error from the node raises `pondra.PondraError` (a `RuntimeError`), whose `sqlstate` is
 Postgres's code for it: `"23514"` a `CHECK`, `"42P01"` no such table, `"40001"` a `REPEATABLE READ`

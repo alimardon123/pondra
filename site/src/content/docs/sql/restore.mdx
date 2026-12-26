@@ -1,0 +1,326 @@
+---
+title: RESTORE and CLONE
+description: Put a table back to the rows it had at a version or a time, or copy a table without copying its files.
+setup: |
+  DROP TABLE IF EXISTS prices_test;
+  DROP TABLE IF EXISTS prices_then;
+  DROP TABLE IF EXISTS prices_y;
+  DROP TABLE IF EXISTS prices;
+  CREATE TABLE prices (item VARCHAR, price DOUBLE);
+  INSERT INTO prices VALUES ('tea', 3.5), ('cake', 4.0), ('pie', 9.0)
+after: SELECT item, price FROM prices_test ORDER BY item
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+`RESTORE` puts a table back to the rows it had at a version or at a time, in one change. `CLONE` makes a second table
+from a table's rows, without copying any of its files. The two tables change apart from then on, and neither one's
+merges or drops delete a file the other still reads.
+
+Make a clone of the prices, which copies no file:
+
+<Ways
+  sql={`-- A second table with the prices as they are now
+    CREATE TABLE prices_test CLONE prices;`}
+  ours
+/>
+
+```text
++------+-------+
+| item | price |
++------+-------+
+| cake | 4.0   |
+| pie  | 9.0   |
+| tea  | 3.5   |
++------+-------+
+```
+
+The examples start from `prices`, a table of three items and their prices. An example that clones shows the copy after
+it ran:
+
+```sql
+-- The prices, by item
+SELECT item, price FROM prices ORDER BY item;
+```
+
+```text
++------+-------+
+| item | price |
++------+-------+
+| cake | 4.0   |
+| pie  | 9.0   |
+| tea  | 3.5   |
++------+-------+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+-- Put a table back to the rows it had at a version
+RESTORE TABLE t TO VERSION AS OF n;
+
+-- Put a table back to the rows it had at a time
+RESTORE TABLE t TO TIMESTAMP AS OF '…';
+
+-- Copy a table's rows, and none of its files
+CREATE TABLE [IF NOT EXISTS] c [SHALLOW] CLONE t;
+
+-- Copy the rows a table had at a time, as a new table
+CREATE TABLE c AS SELECT * FROM t AT (TIMESTAMP => '…');
+```
+
+A version is the number a row's `_version` shows, and a time is read in UTC. The past a table keeps is its
+[retention](/pondra/sql/table-options/), 7 days unless you change it.
+
+| Option | What it does |
+|---|---|
+| [RESTORE TO VERSION AS OF](#put-a-table-back-to-a-version) | Puts the rows back to what they were after a commit. |
+| [RESTORE TO TIMESTAMP AS OF](#put-a-table-back-to-a-time) | Puts the rows back to what they were at a time. |
+| [Undo a restore](#undo-a-restore) | A restore is a change, so a later restore undoes it. |
+| [CLONE](#clone-a-table) | A table of the same files, as the table is now. |
+| [SHALLOW CLONE](#shallow-clone) | The same as `CLONE`, written as Delta's words say it. |
+| [IF NOT EXISTS](#clone-only-if-it-is-not-there) | Makes the clone only when no table of that name is there. |
+| [Copy the past](#copy-the-past) | `CREATE TABLE … AS SELECT … AT` copies the rows a table had. |
+
+## Restore a table
+
+### Put a table back to a time
+
+`RESTORE TABLE t TO TIMESTAMP AS OF` makes the rows what they were at that time, in one change. A row changed since gets
+its old values back, a row added since goes, and a row deleted since comes back as a new row.
+
+**When to use it:** a job changed a table wrongly, and you know roughly when it was right.
+
+```sql
+-- Remember the time before the changes
+DECLARE $before TIMESTAMP = now();
+
+-- Tea gets a new price
+UPDATE prices SET price = 3.8 WHERE item = 'tea';
+
+-- Cake is deleted
+DELETE FROM prices WHERE item = 'cake';
+
+-- Put the table back to the time before the changes
+RESTORE TABLE prices TO TIMESTAMP AS OF $before;
+
+-- The prices after the restore
+SELECT item, price FROM prices ORDER BY item;
+```
+
+```text
++------+-------+
+| item | price |
++------+-------+
+| cake | 4.0   |
+| pie  | 9.0   |
+| tea  | 3.5   |
++------+-------+
+```
+
+### Put a table back to a version
+
+`RESTORE TABLE t TO VERSION AS OF` does the same with a commit's number. Every commit in the lake has a number, and a
+row's `_version` shows the commit that wrote it. The examples read the version from the rows, since the number is different on every lake.
+
+**When to use it:** you know the commit that was right, from `_version` in the rows or from `pondra.history`.
+
+```sql
+-- The newest commit that wrote a price, read from the rows
+DECLARE $v = (SELECT max(_version) FROM prices);
+
+-- Tea gets a new price
+UPDATE prices SET price = 3.8 WHERE item = 'tea';
+
+-- Put the table back to that commit
+RESTORE TABLE prices TO VERSION AS OF $v;
+
+-- The prices after the restore
+SELECT item, price FROM prices ORDER BY item;
+```
+
+```text
++------+-------+
+| item | price |
++------+-------+
+| cake | 4.0   |
+| pie  | 9.0   |
+| tea  | 3.5   |
++------+-------+
+```
+
+### Undo a restore
+
+A `RESTORE` is a change like any other, so another `RESTORE` to a time after it puts the table back where it was.
+
+**When to use it:** a restore went too far, and the rows from before it must come back.
+
+```sql
+-- Remember the time before the change, and make the change
+DECLARE $before TIMESTAMP = now();
+
+-- Tea gets a new price
+UPDATE prices SET price = 3.8 WHERE item = 'tea';
+
+-- Remember the time after the change
+DECLARE $changed TIMESTAMP = now();
+
+-- Restore to the time before the change
+RESTORE TABLE prices TO TIMESTAMP AS OF $before;
+
+-- Restore again, to the time after the change: the change is back
+RESTORE TABLE prices TO TIMESTAMP AS OF $changed;
+
+-- The prices after the undo
+SELECT item, price FROM prices ORDER BY item;
+```
+
+```text
++------+-------+
+| item | price |
++------+-------+
+| cake | 4.0   |
+| pie  | 9.0   |
+| tea  | 3.8   |
++------+-------+
+```
+
+## Copy a table
+
+### Clone a table
+
+`CREATE TABLE c CLONE t` makes `c` with the rows `t` has now, changes and all. It copies no file: `c` lists `t`'s files
+where they are, and writes its own files beside them.
+
+**When to use it:** you want to try a change on a copy of real data, without touching the table.
+
+```sql
+-- A copy of the prices, to try a change on
+CREATE TABLE prices_test CLONE prices;
+
+-- Change the tea in the copy only
+UPDATE prices_test SET price = 0 WHERE item = 'tea';
+
+-- The real and the test prices, side by side
+SELECT p.item, p.price AS real_price, t.price AS test_price
+FROM prices p
+JOIN prices_test t USING (item)
+ORDER BY p.item;
+```
+
+```text
++------+------------+------------+
+| item | real_price | test_price |
++------+------------+------------+
+| cake | 4.0        | 4.0        |
+| pie  | 9.0        | 9.0        |
+| tea  | 3.8        | 0.0        |
++------+------------+------------+
+```
+
+### SHALLOW CLONE
+
+`SHALLOW CLONE` is the same statement, in the words Delta uses. Both make a table of the same files, and copy none.
+
+**When to use it:** a tool or a script writes `SHALLOW CLONE`, and it should run here as it is.
+
+<Ways
+  sql={`-- The same clone, in Delta's words
+    CREATE TABLE prices_test SHALLOW CLONE prices;`}
+  ours
+/>
+
+```text
++------+-------+
+| item | price |
++------+-------+
+| cake | 4.0   |
+| pie  | 9.0   |
+| tea  | 3.5   |
++------+-------+
+```
+
+### Clone only if it is not there
+
+`IF NOT EXISTS` makes the clone when no table of that name is there. If one is, the statement answers that it exists and
+changes nothing.
+
+**When to use it:** a script makes a test copy, and it may already be there from the last run.
+
+<Ways
+  sql={`-- Make the test copy, unless a table of that name is there
+    CREATE TABLE IF NOT EXISTS prices_test CLONE prices;`}
+  ours
+/>
+
+```text
++------+-------+
+| item | price |
++------+-------+
+| cake | 4.0   |
+| pie  | 9.0   |
+| tea  | 3.5   |
++------+-------+
+```
+
+## Copy the past
+
+`CLONE` takes the table as it is now, and it can't take a past version. To copy what a table was at a time, write its
+rows out with `AT`: `CREATE TABLE c AS SELECT … FROM t AT (TIMESTAMP => …)`. That copies the rows, and not the files.
+
+**When to use it:** you need the table as it was before a change, as a table of its own to compare or to keep.
+
+```sql
+-- Remember the time before the change
+DECLARE $before TIMESTAMP = now();
+
+-- Pie's price changes
+UPDATE prices SET price = 8.0 WHERE item = 'pie';
+
+-- Copy the prices as they were before the change
+CREATE TABLE prices_then AS SELECT * FROM prices AT (TIMESTAMP => $before);
+
+-- The old and the new price of pie
+SELECT p.item, t.price AS before, p.price AS now
+FROM prices p
+JOIN prices_then t USING (item)
+WHERE p.item = 'pie';
+```
+
+```text
++------+--------+-----+
+| item | before | now |
++------+--------+-----+
+| pie  | 9.0    | 8.0 |
++------+--------+-----+
+```
+
+## What it answers
+
+Over HTTP, a clone answers the table it made and the table it cloned. An `IF NOT EXISTS` that finds the table answers
+that it exists, and makes nothing.
+
+```text
+{"table":"prices_test","cloned":"prices"}
+{"name":"prices_test","exists":true}
+```
+
+## Good to know
+
+- A `CLONE` takes the table as it is now: `CREATE TABLE c CLONE t AT (…)` is refused. Copy the rows of a past moment
+  with `CREATE TABLE c AS SELECT … AT (…)` instead.
+- A clone's past starts when it was made. A clone isn't published for other engines.
+- Versions are the lake's commit numbers, so the first version a table has depends on everything written before it. A
+  version before the table's first is refused, and the error says which version the table was made at.
+- A read or a restore to a moment before the kept past is refused, and the error says from which version the past is
+  whole. The past is kept for 7 days, or for the table's `retention`.
+
+## Related
+
+- [A table's past](/pondra/guides/past/): reading a table as it was, restoring it, and copying it without its files.
+- [Table options](/pondra/sql/table-options/): `retention`, which sets how far back the past goes.
+- [DROP and UNDROP](/pondra/sql/drop/): bringing back a dropped table, which is kept by the same retention.
+- [Write, audit, publish](/pondra/guides/tables/#write-audit-publish): writing a rebuilt table into a clone, checking it, then swapping it in.

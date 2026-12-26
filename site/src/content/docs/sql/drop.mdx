@@ -1,0 +1,291 @@
+---
+title: DROP and UNDROP
+description: Remove tables, views, schemas and other objects, and bring back what a drop kept.
+setup: |
+  DROP VIEW IF EXISTS big_orders;
+  DROP TABLE IF EXISTS orders;
+  DROP TABLE IF EXISTS returns;
+  DROP TABLE IF EXISTS staging;
+  CREATE TABLE orders (id BIGINT, item VARCHAR, qty INT);
+  INSERT INTO orders VALUES (1, 'tea', 2), (2, 'cake', 5), (3, 'pie', 1);
+  CREATE VIEW big_orders AS SELECT id, item, qty FROM orders WHERE qty > 1;
+  CREATE TABLE returns (id BIGINT, reason VARCHAR);
+  INSERT INTO returns VALUES (2, 'stale');
+  CREATE TABLE staging (id BIGINT, item VARCHAR)
+after: SELECT name, kind FROM pondra.tables WHERE schema = 'public' ORDER BY name
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+`DROP` removes an object: a table, a view, a schema, a function and more. A drop keeps a table, view, schema or other
+named object for a while, so `UNDROP` can bring it back as it was. `PURGE` removes it at once, and then nothing is kept.
+
+Drop the `returns` table:
+
+<Ways
+  sql={`-- The returns are no longer kept in this table
+    DROP TABLE returns;`}
+  ours
+/>
+
+```text
++---------------+-------+
+| name          | kind  |
++---------------+-------+
+| big_orders    | view  |
+| orders        | table |
+| staging       | table |
++---------------+-------+
+```
+
+The examples start from `orders`, a table of orders, `big_orders`, a view that reads the orders with a quantity above
+1, `returns`, a table with one return, and `staging`, an empty table. Each one shows the tables that are left after it
+ran:
+
+```sql
+-- The tables and views in the public schema
+SELECT name, kind
+FROM pondra.tables
+WHERE schema = 'public'
+ORDER BY name;
+```
+
+```text
++------------+-------+
+| name       | kind  |
++------------+-------+
+| big_orders | view  |
+| orders     | table |
+| returns    | table |
+| staging    | table |
++------------+-------+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+-- Drop one object, or several of one kind, with the options that follow
+DROP kind [IF EXISTS] name [, name2 …] [CASCADE] [PURGE];
+
+-- Bring back what a drop kept, the last one dropped under the name
+UNDROP kind name;
+
+-- Bring back a deleted file, by its path
+UNDROP FILE 'path';
+```
+
+`kind` is the kind of object: `TABLE`, `VIEW`, `MATERIALIZED VIEW`, `SCHEMA`, `FUNCTION`, `MACRO`, `PROCEDURE`, `TASK`,
+`TYPE`, `CONNECTION`, `SECRET` or `DATABASE`. [Every kind](#every-kind-of-object) says what it keeps.
+
+| Option | What it does |
+|---|---|
+| [Drop one name](#drop-names) | `DROP kind name` removes the object and keeps it for `UNDROP`. |
+| [Drop several at once](#drop-several-at-once) | A list of names, all of them or none. |
+| [IF EXISTS](#drop-only-what-is-there) | A name that isn't there is skipped, and the others are dropped. |
+| [CASCADE](#drop-with-cascade) | Drops the views that read the object as well. |
+| [PURGE](#drop-for-good-with-purge) | Drops the object and keeps nothing. |
+| [UNDROP](#bring-back-what-a-drop-kept) | Brings back the last object dropped under the name, as it was. |
+| [UNDROP FILE](#bring-back-what-a-drop-kept) | Brings back a file that a `DELETE` removed. |
+
+## Drop names
+
+### Drop several at once
+
+A list of names drops all of them in one commit, or none of them. If one name is not there, nothing is dropped.
+
+**When to use it:** a job retires two or more tables that belong together.
+
+<Ways
+  sql={`-- Retire the returns and the staging table together
+    DROP TABLE returns, staging;`}
+  ours
+/>
+
+```text
++------------+-------+
+| name       | kind  |
++------------+-------+
+| big_orders | view  |
+| orders     | table |
++------------+-------+
+```
+
+### Drop only what is there
+
+`IF EXISTS` skips a name that isn't there, and drops the others. A notice says which names it skipped.
+
+**When to use it:** a script runs again and again, and a table may already be gone from the last run.
+
+<Ways
+  sql={`-- Drop the staging table if it is there; sessions was never made
+    DROP TABLE IF EXISTS staging, sessions;`}
+  ours
+/>
+
+```text
++------------+-------+
+| name       | kind  |
++------------+-------+
+| big_orders | view  |
+| orders     | table |
+| returns    | table |
++------------+-------+
+```
+
+### Drop with CASCADE
+
+`CASCADE` drops the views that read the object too. Without it, a drop of an object that a view reads is refused,
+and the error names the view.
+
+**When to use it:** the views are only ever read through the table, and both are going.
+
+<Ways
+  sql={`-- Drop the orders, and the view that reads them
+    DROP TABLE orders CASCADE;`}
+  ours
+/>
+
+```text
++---------+-------+
+| name    | kind  |
++---------+-------+
+| returns | table |
+| staging | table |
++---------+-------+
+```
+
+### Drop for good with PURGE
+
+`PURGE` drops the object, and keeps nothing: `UNDROP` can't bring it back, and its files go at once.
+
+**When to use it:** the data must go now, such as a table of personal data that was loaded by mistake.
+
+<Ways
+  sql={`-- Drop the staging table, and keep nothing of it
+    DROP TABLE staging PURGE;`}
+  ours
+/>
+
+```text
++------------+-------+
+| name       | kind  |
++------------+-------+
+| big_orders | view  |
+| orders     | table |
+| returns    | table |
++------------+-------+
+```
+
+## Bring back what a drop kept
+
+`UNDROP kind name` brings back the object dropped last under that name, with its rows, ids and versions. The name must be
+free: if another object has it, rename that one first. `pondra.dropped` lists what can still come back, with the
+`UNDROP` for each.
+
+### Bring back a table
+
+**When to use it:** a table was dropped by mistake, and its rows are still kept.
+
+```sql
+-- Drop the returns table, then bring it back
+DROP TABLE returns;
+
+-- Bring it back as it was
+UNDROP TABLE returns;
+
+-- Its row is as it was
+SELECT id, reason FROM returns ORDER BY id;
+```
+
+```text
++----+--------+
+| id | reason |
++----+--------+
+| 2  | stale  |
++----+--------+
+```
+
+### Bring back a view with the table it reads
+
+A `CASCADE` drop takes the view with its table. Bring back the table first, then the view.
+
+**When to use it:** you dropped a table and its views together, and both are needed again.
+
+```sql
+-- Drop the orders and the view that reads them
+DROP TABLE orders CASCADE;
+
+-- Bring back the table first
+UNDROP TABLE orders;
+
+-- Then the view that reads it
+UNDROP VIEW big_orders;
+
+-- The view reads the orders again
+SELECT id, item, qty FROM big_orders ORDER BY id;
+```
+
+```text
++----+------+-----+
+| id | item | qty |
++----+------+-----+
+| 1  | tea  | 2   |
+| 2  | cake | 5   |
++----+------+-----+
+```
+
+## Every kind of object
+
+Each kind below drops with `DROP kind`, and the table says what it keeps and for how long. Indexes and sequences are
+not kept. A dropped role or share stays dropped, since dropping one is how access is cut.
+
+| Kind | Drop | Brought back by | Kept for |
+|---|---|---|---|
+| Table | `DROP TABLE` | `UNDROP TABLE t` | 7 days, or its `retention` ([table options](/pondra/sql/table-options/)) |
+| View | `DROP VIEW` | `UNDROP VIEW v` | 7 days |
+| Materialized view | `DROP MATERIALIZED VIEW` | `UNDROP MATERIALIZED VIEW v` | 7 days |
+| Schema | `DROP SCHEMA`, with `CASCADE` for one that holds things | `UNDROP SCHEMA s`, with the tables it held | 7 days |
+| Function, macro or procedure | `DROP FUNCTION`, `DROP MACRO`, `DROP PROCEDURE` | `UNDROP` of the same kind | 7 days |
+| Task | `DROP TASK` | `UNDROP TASK t` | 7 days |
+| Type | `DROP TYPE` | `UNDROP TYPE t` | 7 days |
+| Connection | `DROP CONNECTION` | `UNDROP CONNECTION c` | 7 days |
+| Secret | `DROP [PERSISTENT \| TEMPORARY] SECRET`, with `PURGE` to keep nothing | `UNDROP SECRET s` | 7 days, sealed |
+| Database | `DROP DATABASE`, for a branch or a database a server serves | `UNDROP DATABASE d` | 7 days; `PURGE` deletes its folder at once |
+| File | `DELETE /files/{path}` over HTTP | `UNDROP FILE 'path'` | its versions, for `PONDRA_FILE_VERSIONS_DAYS` |
+| Sequence | `DROP SEQUENCE` | not kept | |
+| Index | `DROP INDEX` | not kept | |
+| Role or share | `DROP ROLE`, `DROP SHARE` | not kept: `CREATE` makes it again | |
+
+## What it answers
+
+Over HTTP, each statement answers the kind and name it dropped, and whether it dropped anything. An `IF EXISTS` that
+skips a name answers `false`, and an `UNDROP` says it brought the object back.
+
+```text
+{"table":"returns","dropped":true}
+{"table":"sessions","dropped":false}
+{"table":"returns","undropped":true}
+```
+
+## Good to know
+
+- `DROP TABLE` of a table a view reads is refused, and the error names the view. `CASCADE` drops the views too. A
+  task that reads the table has to be dropped first.
+- `DROP SCHEMA` is refused for a schema that holds anything, unless you add `CASCADE`.
+- `UNDROP` is refused while another object has the name. A dropped table is kept for 7 days, or for its `retention`:
+  `retention = '0 seconds'` keeps nothing, as `PURGE` does.
+- `UNDROP` takes the last object dropped under the name. Dropping the same name again puts a newer one ahead of it.
+- A table that a foreign key references can't be dropped (`2BP01`), and the error names the constraint. `DROP TABLE … CASCADE`
+  drops that constraint and keeps the table that held it.
+- `DROP DATABASE` drops a branch or a database that a server serves, folder and all. On a node that serves one lake,
+  `DETACH` the database instead: its folder stays.
+
+## Related
+
+- [A table's past](/pondra/guides/past/#bring-back-a-dropped-table): bringing a dropped table back, and how long it is kept.
+- [Drop things](/pondra/guides/tables/#drop-things): dropping tables, views and schemas in a project.
+- [System tables](/pondra/sql/system-tables/#dropped-objects-and-deleted-files): `pondra.dropped`, with what can come back.
+- [Table options](/pondra/sql/table-options/): `retention`, which sets how long a dropped table is kept.

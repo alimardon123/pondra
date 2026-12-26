@@ -1,0 +1,541 @@
+---
+title: CREATE TASK
+description: Run a statement on a schedule or after other tasks, with retries and timeouts. Pause, resume and drop.
+setup: |
+  CREATE OR REPLACE TABLE orders (id BIGINT, ts TIMESTAMP);
+  INSERT INTO orders VALUES (1, TIMESTAMP '2026-09-28 09:00:00'), (2, TIMESTAMP '2026-09-29 10:00:00'), (3, TIMESTAMP '2026-09-29 11:00:00');
+  CREATE OR REPLACE TABLE order_counts (day DATE, orders BIGINT);
+  CREATE OR REPLACE PROCEDURE count_day($day DATE) AS BEGIN
+    INSERT INTO order_counts SELECT $day, count(*) FROM orders WHERE ts::DATE = $day;
+  END;
+  DROP TASK IF EXISTS nightly;
+  DROP TASK IF EXISTS refresh;
+  DROP TASK IF EXISTS summary;
+  CREATE OR REPLACE TASK import SCHEDULE '1 hour' AS SELECT count(*) FROM orders;
+  CREATE OR REPLACE PROCEDURE tell_us($task VARCHAR, $error VARCHAR) AS BEGIN
+    PRINT $task || ' failed: ' || $error;
+  END;
+after: SELECT name, after, "when", options FROM pondra.tasks WHERE name = 'summary'
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+A **task** runs a statement for you: on a timer with `SCHEDULE`, or after other tasks with `AFTER`. A
+scheduled task runs its statement once for each tick, and a failover neither skips a tick nor runs it
+twice. Use a task for a job that should happen by itself, such as a nightly load.
+
+This task counts the orders of the day before, every night at two in the morning:
+
+<Ways
+  sql={`-- Count yesterday's orders every night at two, UTC
+    CREATE TASK nightly SCHEDULE 'cron 0 2 * * * UTC'
+    AS CALL count_day(current_date - 1);`}
+  python={`# Count yesterday's orders every night at two, UTC
+    db.task(
+        "nightly",
+        "CALL count_day(current_date - 1)",
+        schedule="cron 0 2 * * * UTC",
+    )`}
+  javascript={`// Count yesterday's orders every night at two, UTC
+    await db.task("nightly", "CALL count_day(current_date - 1)", {
+      schedule: "cron 0 2 * * * UTC",
+    });`}
+  after={`-- The task, its schedule and its state
+    SELECT name, schedule, state
+    FROM pondra.tasks
+    WHERE name = 'nightly'`}
+/>
+
+```text
++---------+--------------------+---------+
+| name    | schedule           | state   |
++---------+--------------------+---------+
+| nightly | cron 0 2 * * * UTC | started |
++---------+--------------------+---------+
+```
+
+The examples start from these orders, and from the procedure that counts the orders of one day:
+
+```sql
+-- The orders, one row per order
+SELECT * FROM orders ORDER BY id;
+```
+
+```text
++----+---------------------+
+| id | ts                  |
++----+---------------------+
+| 1  | 2026-09-28T09:00:00 |
+| 2  | 2026-09-29T10:00:00 |
+| 3  | 2026-09-29T11:00:00 |
++----+---------------------+
+```
+
+```sql
+-- The job: count one day's orders, and store the count
+CREATE OR REPLACE PROCEDURE count_day($day DATE) AS BEGIN
+  INSERT INTO order_counts
+  SELECT $day, count(*)
+  FROM orders
+  WHERE ts::DATE = $day;
+END;
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+-- A task on a schedule, with its statement
+CREATE [OR REPLACE] TASK [IF NOT EXISTS] name
+  SCHEDULE 'interval' | 'cron minute hour day month weekday [zone]'
+  AS statement;
+
+-- A task after other tasks: its retries and timeouts go in WITH
+CREATE [OR REPLACE] TASK [IF NOT EXISTS] name
+  AFTER task [, task …]
+  [WHEN condition]
+  [WITH (retries = n, retry_delay = 'interval',
+         timeout = 'interval', on_failure = procedure)]
+  AS statement;
+
+-- Stop a task
+ALTER TASK name SUSPEND;
+
+-- Start it again
+ALTER TASK name RESUME;
+
+-- Run its graph now, with values for its parameters
+EXECUTE TASK name [(parameter => value, …)];
+
+-- Remove it: the later tasks first
+DROP TASK [IF EXISTS] name;
+```
+
+| Option | What it does |
+|---|---|
+| [Run on a schedule](#run-on-a-schedule) | `SCHEDULE` runs the statement at each interval, or at each cron time. |
+| [Cron and time zones](#cron-and-time-zones) | A cron line may name the zone its times are in. |
+| [Run after other tasks](#run-tasks-in-order) | `AFTER` runs the task once the tasks it names have ended well. |
+| [Only when a condition holds](#only-when-a-condition-holds) | `WHEN` skips the task when its condition is false. |
+| [Retries and timeouts](#retries-and-timeouts) | `retries`, `retry_delay` and `timeout` shape how a failed try is run again. |
+| [A failure procedure](#a-failure-procedure) | `on_failure` calls a procedure once a task has failed for good. |
+| [A task that follows a table](#a-task-that-follows-a-table) | A task over the new rows of a table, made over HTTP. |
+| [Pause and resume](#pause-and-resume) | `ALTER TASK … SUSPEND` stops a task, and `RESUME` starts it again. |
+| [Run now](#run-now) | `EXECUTE TASK` starts a graph at once, and its run can be waited for. |
+| [See what ran](#see-what-ran) | Each run is a row of `pondra.runs`, and `pondra.tasks` lists the tasks. |
+| [Drop a task](#drop-a-task) | `DROP TASK` removes one, and refuses one that another task runs after. |
+
+## Schedules
+
+### Run on a schedule
+
+A schedule is an interval, such as `'5 minutes'`, `'every 30 seconds'` or `'1 HOUR'`, or a cron line.
+Each tick runs the statement once. A tick holds no session, so each statement of its block commits on
+its own.
+
+**When to use it:** a job that should run again and again, at a steady pace.
+
+<Ways
+  sql={`-- Refresh the counts every five minutes
+    CREATE TASK refresh SCHEDULE '5 minutes'
+    AS CALL count_day(current_date);`}
+  python={`# Refresh the counts every five minutes
+    db.task(
+        "refresh", "CALL count_day(current_date)", schedule="5 minutes"
+    )`}
+  javascript={`// Refresh the counts every five minutes
+    await db.task("refresh", "CALL count_day(current_date)", {
+      schedule: "5 minutes",
+    });`}
+  after={`-- The task and its schedule
+    SELECT name, schedule, state
+    FROM pondra.tasks
+    WHERE name = 'refresh'`}
+/>
+
+```text
++---------+-----------+---------+
+| name    | schedule  | state   |
++---------+-----------+---------+
+| refresh | 5 minutes | started |
++---------+-----------+---------+
+```
+
+### Cron and time zones
+
+A cron line has five fields: minute, hour, day, month and weekday. It may end with a time zone, such as
+`'cron 0 2 * * * Europe/Berlin'`. On the day the clocks change, a time that doesn't come is skipped, and
+one that comes twice runs twice.
+
+**When to use it:** the job must run at a clock time that matters to people, such as two in the morning.
+
+<Ways
+  sql={`-- Weekdays at half past seven, by the clocks of Berlin
+    CREATE TASK nightly SCHEDULE 'cron 30 7 * * 1-5 Europe/Berlin'
+    AS CALL count_day(current_date - 1);`}
+  python={`# Weekdays at half past seven, by the clocks of Berlin
+    db.task(
+        "nightly",
+        "CALL count_day(current_date - 1)",
+        schedule="cron 30 7 * * 1-5 Europe/Berlin",
+    )`}
+  javascript={`// Weekdays at half past seven, by the clocks of Berlin
+    await db.task("nightly", "CALL count_day(current_date - 1)", {
+      schedule: "cron 30 7 * * 1-5 Europe/Berlin",
+    });`}
+  after={`-- The task and its schedule
+    SELECT name, schedule, state
+    FROM pondra.tasks
+    WHERE name = 'nightly'`}
+/>
+
+```text
++---------+---------------------------------+---------+
+| name    | schedule                        | state   |
++---------+---------------------------------+---------+
+| nightly | cron 30 7 * * 1-5 Europe/Berlin | started |
++---------+---------------------------------+---------+
+```
+
+## Graphs
+
+### Run tasks in order
+
+A task with `AFTER` runs once every task it names has ended well in the same run. A scheduled task and
+the tasks after it form a graph, and each tick is one run of the graph. A failure stops the tasks after
+it, and a graph runs one run at a time.
+
+**When to use it:** a load has steps, and each one needs the result of the step before.
+
+```sql
+-- The first task counts one day's orders, each night
+CREATE OR REPLACE TASK count_orders SCHEDULE 'cron 0 2 * * * UTC' AS BEGIN
+  DECLARE PARAMETER $day DATE = current_date - 1;
+
+  SELECT count(*) FROM orders WHERE ts::DATE = $day;
+END;
+
+-- Store the count, with two retries and a one-hour timeout
+CREATE OR REPLACE TASK load_counts AFTER count_orders
+  WHEN pondra.result('count_orders') > 0
+  WITH (retries = 2, retry_delay = '1 minute', timeout = '1 hour')
+AS BEGIN
+  DECLARE PARAMETER $day DATE = current_date - 1;
+
+  INSERT INTO order_counts VALUES ($day, pondra.result('count_orders'));
+
+  RETURN (SELECT count(*) FROM order_counts);
+END;
+
+-- Print how many days are loaded, once the load is done
+CREATE OR REPLACE TASK report AFTER load_counts
+AS PRINT 'days loaded: ' || pondra.result('load_counts');
+```
+
+The three tasks form one graph: `count_orders` starts it, and the other two run after it.
+
+### Only when a condition holds
+
+`WHEN condition` is checked first. When it is false, the task is skipped, and the tasks after it still
+run. `pondra.result('t')` is what task `t` answered in this run: its `RETURN`, or the first value of its
+last query.
+
+**When to use it:** a step must not run on an empty day.
+
+<Ways
+  sql={`-- Only when the import found some orders
+    CREATE TASK summary AFTER import
+      WHEN pondra.result('import') > 0
+    AS CALL count_day(current_date - 1);`}
+  python={`# Only when the import found some orders
+    db.task(
+        "summary",
+        "CALL count_day(current_date - 1)",
+        after="import",
+        when="pondra.result('import') > 0",
+    )`}
+  javascript={`// Only when the import found some orders
+    await db.task("summary", "CALL count_day(current_date - 1)", {
+      after: "import",
+      when: "pondra.result('import') > 0",
+    });`}
+/>
+
+```text
++---------+--------+-----------------------------+---------+
+| name    | after  | when                        | options |
++---------+--------+-----------------------------+---------+
+| summary | import | pondra.result('import') > 0 |         |
++---------+--------+-----------------------------+---------+
+```
+
+### Retries and timeouts
+
+`retries = n` runs a failed try again with the same job, so what one try wrote lands once.
+`retry_delay` waits between tries, and is 10 seconds by default. `timeout` fails a try that runs longer.
+
+**When to use it:** a step calls a service that is sometimes slow or briefly down.
+
+<Ways
+  sql={`-- Three more tries, a minute apart, and ten minutes for each
+    CREATE TASK summary AFTER import
+      WITH (
+        retries = 3,
+        retry_delay = '1 minute',
+        timeout = '10 minutes'
+      )
+    AS CALL count_day(current_date - 1);`}
+  python={`# Three more tries, a minute apart, and ten minutes for each
+    db.task(
+        "summary",
+        "CALL count_day(current_date - 1)",
+        after="import",
+        retries=3,
+        retry_delay="1 minute",
+        timeout="10 minutes",
+    )`}
+  javascript={`// Three more tries, a minute apart, and ten minutes for each
+    await db.task("summary", "CALL count_day(current_date - 1)", {
+      after: "import",
+      retries: 3,
+      retryDelay: "1 minute",
+      timeout: "10 minutes",
+    });`}
+/>
+
+```text
++---------+--------+------+----------------------------------------------+
+| name    | after  | when | options                                      |
++---------+--------+------+----------------------------------------------+
+| summary | import |      | {"retries":3,"retry_delay":60,"timeout":600} |
++---------+--------+------+----------------------------------------------+
+```
+
+### A failure procedure
+
+`on_failure` names a procedure. Once a task has failed for good, the procedure is called with the task's
+name and its error. A task that never ends holds its graph, so give it a `timeout`.
+
+**When to use it:** someone must hear about a failed load. Here `tell_us` takes the two, and prints them.
+
+<Ways
+  sql={`-- When the summary fails for good, call tell_us
+    CREATE TASK summary AFTER import
+      WITH (on_failure = tell_us)
+    AS CALL count_day(current_date - 1);`}
+  python={`# When the summary fails for good, call tell_us
+    db.task(
+        "summary",
+        "CALL count_day(current_date - 1)",
+        after="import",
+        on_failure="tell_us",
+    )`}
+  javascript={`// When the summary fails for good, call tell_us
+    await db.task("summary", "CALL count_day(current_date - 1)", {
+      after: "import",
+      onFailure: "tell_us",
+    });`}
+/>
+
+```text
++---------+--------+------+--------------------------+
+| name    | after  | when | options                  |
++---------+--------+------+--------------------------+
+| summary | import |      | {"on_failure":"tell_us"} |
++---------+--------+------+--------------------------+
+```
+
+## A task that follows a table
+
+A streaming task runs any SQL over the new rows of a table, after each commit that brings some, and
+appends its result to a target table, once. It is made over HTTP, not with `CREATE TASK`, and `DROP TASK`
+stops it. The SQL may read the target too, which is how it keeps a running total.
+
+**When to use it:** a total must follow each new row, with no schedule.
+
+```sql
+-- No task yet, so the tables can be made again
+DROP TASK IF EXISTS running_totals;
+
+-- The clicks, one row per click
+CREATE OR REPLACE TABLE clicks (user VARCHAR, amount BIGINT);
+
+-- Each user's running total, keyed by user
+CREATE OR REPLACE TABLE totals (
+  user  VARCHAR PRIMARY KEY,
+  total BIGINT,
+  n     BIGINT
+);
+```
+
+```bash
+# The task: its SQL runs over each commit's new clicks, into totals
+curl -s -X POST localhost:8080/tasks/running_totals --data-binary @- <<'JSON'
+{
+  "source": "clicks",
+  "target": "totals",
+  "key": ["user"],
+  "sql": "SELECT c.user, coalesce(max(t.total), 0) + sum(c.amount) AS total, coalesce(max(t.n), 0) + count(*) AS n FROM clicks c LEFT JOIN totals t ON c.user = t.user GROUP BY c.user"
+}
+JSON
+```
+
+```text
+{"task":"running_totals"}
+```
+
+```sql
+-- Stop the task, once it is no longer needed
+DROP TASK running_totals;
+```
+
+## Run now
+
+`EXECUTE TASK name (parameter => value)` starts the graph from the named task, at once. Its values reach
+every task of the graph that declares the parameter, as `$day` does here. The run is in the background,
+and a client waits for it with `run.wait()`.
+
+**When to use it:** you need a day loaded now, not when the schedule next comes round.
+
+```python
+from datetime import date
+
+import pondra
+
+# Connect to the node on this machine
+db = pondra.connect("http://localhost:8080")
+
+# Run the graph now, for 2026-09-29, and wait for the run to end
+run = db.execute_task("count_orders", day=date(2026, 9, 29))
+run.wait()
+
+# The counts loaded so far
+print(db.sql("SELECT * FROM order_counts ORDER BY day").rows())
+```
+
+```text
+[{'day': datetime.date(2026, 9, 29), 'orders': 2}]
+```
+
+## Pause and resume
+
+`ALTER TASK name SUSPEND` stops a task, and `ALTER TASK name RESUME` starts it again. A suspended task
+has no ticks. After `RESUME` its ticks count from that moment, so a tick that came while it was
+suspended doesn't run at once.
+
+**When to use it:** a source is down for maintenance, and its task must not run until it is back.
+
+```sql
+-- A task that counts every five minutes
+CREATE OR REPLACE TASK refresh SCHEDULE '5 minutes'
+AS CALL count_day(current_date);
+
+-- Stop it, then start it again
+ALTER TASK refresh SUSPEND;
+
+-- Start it again
+ALTER TASK refresh RESUME;
+
+-- Its state now
+SELECT name, state
+FROM pondra.tasks
+WHERE name = 'refresh';
+```
+
+```text
++---------+---------+
+| name    | state   |
++---------+---------+
+| refresh | started |
++---------+---------+
+```
+
+## See what ran
+
+Each task's run is a row of `pondra.runs`, with the id `task-<name>-<tick>`, and its `kind` is `task`.
+The tick is the same for every task in one run of a graph. `pondra.tasks` lists the tasks, with what each
+one follows and its state.
+
+**When to use it:** a load ran last night, and you want to see whether each step ended well.
+
+```sql
+-- Each step of the graph's last run, and how it ended
+SELECT routine, status
+FROM pondra.runs
+WHERE kind = 'task'
+  AND routine IN ('count_orders', 'load_counts', 'report')
+ORDER BY routine;
+```
+
+```text
++--------------+--------+
+| routine      | status |
++--------------+--------+
+| count_orders | ok     |
+| load_counts  | ok     |
+| report       | ok     |
++--------------+--------+
+```
+
+## Drop a task
+
+`DROP TASK name` removes a task, and `IF EXISTS` does not fail when it is not there. `DROP TASK` refuses
+a task that another task runs after, so drop the later tasks first.
+
+**When to use it:** a job is retired, and no other task depends on it.
+
+```sql
+-- Drop the graph, the last task first
+DROP TASK report;
+
+-- Then the task it runs after
+DROP TASK load_counts;
+
+-- Then the first task of the graph
+DROP TASK count_orders;
+
+-- Then a task that runs on its own
+DROP TASK IF EXISTS refresh;
+
+-- The tasks left in the lake
+SELECT count(*) AS remaining
+FROM pondra.tasks
+WHERE name IN ('count_orders', 'load_counts', 'report', 'refresh');
+```
+
+```text
++-----------+
+| remaining |
++-----------+
+| 0         |
++-----------+
+```
+
+## What it answers
+
+Over HTTP, `CREATE TASK` answers with the task's name, and the tasks it follows. `EXECUTE TASK` answers
+with the run's id at once, and the run goes on in the background.
+
+```text
+{"task":"nightly","next":…,"after":[]}
+{"task":"load_counts","next":null,"after":["count_orders"]}
+{"task":"count_orders","run":"task-count_orders-…"}
+```
+
+## Good to know
+
+- A scheduled task's statement runs as an admin.
+- A tick that came while no node led runs once, as the latest of the missed ticks.
+- A tick holds no session, so a transaction or a `SET` in its statement is refused, saying so.
+- `CREATE TASK` refuses a graph with two starts or a loop. A graph has one start, and its tasks run in
+  order.
+- `DROP TASK` refuses a task that another task runs after (`2BP01`), and names it.
+
+## Related
+
+- [Tasks](/pondra/guides/tasks/): the guide, with a graph run as a whole, and how a tick is kept once.
+- [CREATE PROCEDURE and CALL](/pondra/sql/create-procedure/): the job a task calls.
+- [DO and scripting](/pondra/sql/scripting/): the statements a task's body can use.
+- [Keep a view current](/pondra/guides/views/): often a view does the job of a task that follows a table.

@@ -36,7 +36,7 @@ machine ([system tables](/pondra/sql/system-tables/#settings)).
 | `PONDRA_MONITOR_DAYS` | `90` | how many days the hourly versions the monitors keep, which `pondra.table_metrics` shows past the ones a table's record tells, are kept. Read when they are first kept |
 | `PONDRA_PASSWORD` | none | a user's password for `pondra login --user` and the project commands' user sign-in, used instead of asking for it. Set it for one command, so it doesn't stay in your shell |
 | `PONDRA_READ_TOKEN` | none | the read token, when `--read-token` is not given. Reading needs any token |
-| `PONDRA_SECRET_KEY` | one made for the machine | the master key that wraps each [secret's](/pondra/sql/statements/#files-and-secrets) own key, and seals the lake's own keys (sessions', the nodes'). Every node of a cluster needs the same one |
+| `PONDRA_SECRET_KEY` | one made for the machine | the master key that wraps each [secret's](/pondra/sql/create-secret/) own key, and seals the lake's own keys (sessions', the nodes'). Every node of a cluster needs the same one |
 | `PONDRA_SECRET_KEY_PREVIOUS` | none | the master key before it changed: secrets' keys and the lake's own keys it wrapped still open, and the leader rewraps them with the new one when it starts |
 | `PONDRA_SESSION_HOURS` | `12` | how long a user's session lasts (`POST /login`, a Flight handshake) |
 | `PONDRA_SHARED_KEY_FILE` | none | where neither `PONDRA_SECRET_KEY` nor an admin token is set, the master key is the one in this file (made there if it doesn't exist) instead of the machine's |
@@ -64,7 +64,7 @@ machine ([system tables](/pondra/sql/system-tables/#settings)).
 
 `PONDRA_ALLOW_UNSIGNED_EXTENSIONS`: off, the install is refused by name, and so is a query calling a function of one another node installed (`0A000`).
 
-An empty value counts as not set. See [HTTP](/pondra/reference/http/#roles) for what each token may do.
+An empty value counts as not set. See [HTTP](/pondra/reference/http-requests/#roles) for what each token may do.
 
 ```bash norun
 PONDRA_ADMIN_TOKEN="$ADMIN" PONDRA_WRITE_TOKEN="$WRITE" PONDRA_READ_TOKEN="$READ" \
@@ -138,7 +138,7 @@ writes hands each job the one it needs as `PONDRA_TOKEN`; Pondra itself never re
 | `PONDRA_SESSION_IDLE_SECS` | `3600` | a session a client named by an id (over HTTP, MCP or Flight SQL) ends once it has been idle this long, its temporary tables, its settings and its [Python](/pondra/guides/functions-and-procedures/#cells-that-share-variables) variables with it; a Postgres connection's lasts as long as the connection |
 | `PONDRA_STREAM_MB` | `1` | an answer this big or bigger (as Arrow) is sent over HTTP in pieces as it is written, as JSON, CSV, TSV, NDJSON or Arrow, never as one body in memory. The bytes are the same either way |
 | `PONDRA_TEMP_MB` | `1024` | the memory all temporary tables on a node may hold together. A change past it is refused |
-| `PONDRA_TXN_IDLE_SECS` | `600` | a transaction idle this long ends, rolled back ([Transactions](/pondra/guides/change-rows/#transactions)) |
+| `PONDRA_TXN_IDLE_SECS` | `600` | a transaction idle this long ends, rolled back ([Transactions](/pondra/guides/transactions/)) |
 | `PONDRA_VIEW_RUNS` | half the node's cores, at least `2` | how many runs of materialized views (windows, sessions, patterns, stream joins, views run again) go at once on a node; the others wait their turn |
 | `PONDRA_VIEW_RUN_SECS` | `3600` | how long one run of a materialized view may take before it is stopped (57014) and tried again later; `0` is no limit. A view run whole whose run takes longer is stopped every time: raise this for it. A view whose runs keep failing shows the error in `pondra.flows`' `error` |
 | `PONDRA_WEB_SEND_MB` | `64` | a page's setting (`new Page({ web_send_mb })`), which a node doesn't read: the rows of a page's own tables that a page in a browser sends its node with one query, in MB. Past it the query is refused with SQLSTATE `54000`, before anything is sent |

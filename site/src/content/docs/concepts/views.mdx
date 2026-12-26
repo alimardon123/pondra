@@ -1,0 +1,313 @@
+---
+title: How a view is kept
+description: The three ways a materialized view follows its tables, what each costs, when it moves, and what it can't follow.
+setup: |
+  CREATE TABLE clicks (id BIGINT, who VARCHAR, page VARCHAR, ts TIMESTAMP, amount BIGINT);
+  INSERT INTO clicks VALUES
+    (1, 'ann', 'home', '2026-09-29 10:00:05', 1),
+    (2, 'bob', 'home', '2026-09-29 10:00:40', 2),
+    (3, 'ann', 'cart', '2026-09-29 10:01:10', 3),
+    (4, 'ann', 'checkout', '2026-09-29 10:02:00', 5)
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+You write a query, and Pondra picks how to keep its answer. There are three ways. The query decides which one, and
+`EXPLAIN` says it before the view is made.
+
+| Way | What a commit costs | How current it is | Which queries |
+|---|---|---|---|
+| [From each change](#from-each-change) | the rows it writes | in the same commit | filters, projections, joins, and totals that add up |
+| [By key](#by-key) | the rows of the groups it touches | a moment after | medians, distinct counts, the latest row of each key |
+| [Run whole](#run-whole) | the query again | soon after, at most a tenth of the time spent on it | everything else |
+
+A view is kept the same way in every form: on a server, in a cluster, in your program, in memory, and in a
+[page](/pondra/guides/browser/). A lake that was closed goes on from the next change once it is opened again.
+
+## From each change
+
+The commit that writes the rows also writes what they change in the view. Nothing is read again, and nothing can be
+behind.
+
+- **Rows.** A filter, a projection or a join adds the rows that a write gives. A row that changes is changed in the
+  view, one that no longer matches leaves it, and one that starts to match joins it.
+- **Totals.** A `GROUP BY` keeps one running row for each group. Any number of nodes add to it at once, and each read
+  works the answer out from the running totals, to the last digit of what the query itself would answer.
+
+These aggregates add up, so a view of them is kept this way:
+
+- `count`, `sum`, `avg`, `min`, `max`, `bool_and` and `bool_or`
+- `stddev` and `variance`, with their `_samp` and `_pop` forms
+- `approx_distinct`, and its sketches `hll_accumulate` and `hll_combine`
+- `approx_percentile_cont` and `approx_median`, and their sketches `approx_percentile_accumulate` and
+  `approx_percentile_combine`
+
+Any expression over them works too, and so do `HAVING` and `SELECT DISTINCT`, which is a `GROUP BY` of its columns:
+
+```sql
+-- People with more than one click: how many, the mean and the spread
+CREATE MATERIALIZED VIEW habits AS
+  SELECT who, count(*) AS n, avg(amount) AS mean, stddev_pop(amount) AS spread
+  FROM clicks
+  GROUP BY who
+  HAVING count(*) > 1;
+
+-- The view's rows
+SELECT * FROM habits;
+```
+
+```text
++-----+---+------+-------------------+
+| who | n | mean | spread            |
++-----+---+------+-------------------+
+| ann | 3 | 3.0  | 1.632993161855452 |
++-----+---+------+-------------------+
+```
+
+## By key
+
+`count(DISTINCT …)`, `median`, exact percentiles, `string_agg` and `array_agg` need every row of a group. After each
+commit, the groups that its rows touched are worked out again from the table, and only those. Nothing is held in
+memory, and a write costs a read of its own groups' rows, not of the table.
+
+```sql
+-- For each page, the different people and the typical amount
+CREATE MATERIALIZED VIEW reach AS
+  SELECT page, count(DISTINCT who) AS people, median(amount) AS typical
+  FROM clicks
+  GROUP BY page;
+
+-- The view, by page
+SELECT * FROM reach ORDER BY page;
+```
+
+```text
++----------+--------+---------+
+| page     | people | typical |
++----------+--------+---------+
+| cart     | 1      | 3.0     |
+| checkout | 1      | 5.0     |
+| home     | 2      | 1.5     |
++----------+--------+---------+
+```
+
+A window split by a column that the view selects is kept by that column: the latest row of each person, the top three
+of each page, or each auction's winning bid over a join on the auction.
+
+```sql
+-- Each person's latest click
+CREATE MATERIALIZED VIEW last_click AS
+  SELECT who, page, amount
+  FROM (
+    SELECT *, row_number() OVER (PARTITION BY who ORDER BY ts DESC) AS n
+    FROM clicks
+  )
+  WHERE n = 1;
+
+-- One row for each person
+SELECT * FROM last_click ORDER BY who;
+```
+
+```text
++-----+----------+--------+
+| who | page     | amount |
++-----+----------+--------+
+| ann | checkout | 5      |
+| bob | home     | 2      |
++-----+----------+--------+
+```
+
+The first rows of each key (`row_number()`, `rank()` or `dense_rank()` under `<= n`) cost less still. While rows are
+only added, a run reads the added rows and the view's own rows, and never the table. An `UPDATE` or a `DELETE` works
+its keys out again from the table.
+
+### Over a join
+
+A median over tables joined on equal columns is kept by key when it moves on a `SCHEDULE` or `AFTER` a task. Each tick
+works out the groups that changed in any of the tables, and reads only the matching rows of the others. It runs the
+whole query instead when:
+
+- that reads fewer rows, since the changes touch most groups
+- a table no longer keeps its rows as of the last tick, or another engine's commit took rows out of it
+- a run by key took a tenth longer than a whole run, and at least 50 ms longer. Then the next eight ticks run whole.
+
+One of the `GROUP BY` columns must come from a table that no outer join fills with NULLs. A full join, a subquery, a
+table that is read twice, or a plain view among the tables runs whole. So does such a view with no schedule.
+
+## Run whole
+
+Every other query can be a view too:
+
+- a window over every row, a `UNION`, a `RIGHT` or `FULL` join, a `WITH RECURSIVE`
+- a top N (`ORDER BY … LIMIT`), after an `UPDATE` or a `DELETE`
+- a subquery over its own table, or over another one when there is no `GROUP BY`
+- a filter on `now()`, a table's changes (`changes(t)`), its past (`t AT (…)`), a file, or another lake
+- a join of another materialized view, unless that view is kept from each change by rows and stands first
+
+The query runs again after a commit changes a table it reads. Its runs take at most a tenth of the time, so a query of
+50 ms is current within half a second, and one of 10 s within 100 s. Once the tables have been still for a second it
+runs at once, so the last rows of a burst don't wait. A view that reads `now()`, a past, changes, files or another
+lake also runs once a minute.
+
+A top N is kept from the added rows for as long as rows are only added:
+
+```sql
+-- The two biggest clicks
+CREATE MATERIALIZED VIEW biggest AS
+  SELECT who, page, amount
+  FROM clicks
+  ORDER BY amount DESC
+  LIMIT 2;
+
+-- The view, biggest first
+SELECT * FROM biggest ORDER BY amount DESC;
+```
+
+```text
++-----+----------+--------+
+| who | page     | amount |
++-----+----------+--------+
+| ann | checkout | 5      |
+| ann | cart     | 3      |
++-----+----------+--------+
+```
+
+A row that comes out the same stays as it is, so the view's [change feed](/pondra/guides/follow-changes/) shows only
+what moved.
+
+## See how it would be kept
+
+`EXPLAIN` in front of the `CREATE` tells the way and the reason, and makes nothing.
+
+```sql
+-- The plan of a view, before it is made
+EXPLAIN CREATE MATERIALIZED VIEW top_pages AS
+  SELECT page, max(amount) AS most
+  FROM clicks
+  GROUP BY page;
+```
+
+```text
++-----------+---------------------------------------------------------------------------------------------+
+| plan_type | plan                                                                                        |
++-----------+---------------------------------------------------------------------------------------------+
+| kept      | from each change: a write's rows are worked into it in the write's own commit               |
+| key       | page: one row each, most (max) combined as they are read                                    |
+| node      | projection: row by row; per changed row, that row alone                                     |
+| node      | aggregate: adds up; per changed row, one merge into its group's row                         |
+| node      | scan of its source: row by row; per changed row, that row alone                             |
+| changes   | an UPDATE or DELETE of clicks: the groups it touches are worked out again in its own commit |
++-----------+---------------------------------------------------------------------------------------------+
+```
+
+| Row | What it says |
+|---|---|
+| `kept` | from each change, by key, or run whole, and why |
+| `key` | the groups it keeps a row for |
+| `node` | each step of the query, top down, how it takes a change, and what each changed row costs |
+| `changes` | how it follows an `UPDATE` or a `DELETE` of its table |
+| `refuses` | a change that it couldn't follow |
+| `check` | each of its checks |
+
+`EXPLAIN ANALYZE CREATE MATERIALIZED VIEW` also runs the query once over the rows there are, and keeps nothing. It adds
+the rows the view would hold, the rows each check would drop, the time and the bytes read. Postgres's makes the table.
+This one never does.
+
+Once the view is there, `pondra.flows` holds the same: `refresh` (`incremental`, `by key` or `full`), its `reason`, the
+steps in `how`, and in `why` how the newest run went.
+
+## When it moves
+
+A view that is kept from each change moves with every commit. One that is worked out again moves with its tables, or
+as its `CREATE` says before `AS`:
+
+| Words | When it moves |
+|---|---|
+| `SCHEDULE '1 minute'` | at most once a minute, with a minute of commits worked out together |
+| `SCHEDULE 'cron 0 2 * * * Asia/Samarkand'` | at each tick, if a table it reads has changed or it reads `now()` |
+| `AFTER load_orders, load_prices` | once each task has ended well in one run of their graph, so nobody reads half a load |
+
+- `CREATE` runs the view once, whatever it says, so it answers at once.
+- A tick that falls while another node takes over is run late, not lost, and no tick runs twice. A view with a plain
+  interval also runs once when a node starts or takes the lead.
+- A view of totals that is given a schedule is kept by key from then on, if it selects the columns it groups by, has
+  no subquery, and reads one table or tables joined on equal columns. Any other runs whole at each tick. A view that
+  stamps its rows with `now()` stamps them all again.
+- `ALTER MATERIALIZED VIEW v SUSPEND` holds it still until `RESUME`. `REFRESH MATERIALIZED VIEW v` runs it now, held or
+  not.
+- `DROP TASK` refuses a task that a view follows.
+
+## When rows change
+
+A view of totals takes the old row back and adds the new one, in the change's own commit. Give it a `count(*)`, so it
+knows when a group has no rows left. Without one, or with a `min` or a `max`, the groups that the change touches are
+worked out again from the table, still in the same commit:
+
+```sql
+-- The biggest amount on each page
+CREATE MATERIALIZED VIEW most_per_page AS
+SELECT page, max(amount) AS most FROM clicks GROUP BY page;
+
+-- The biggest click on the home page gets smaller
+UPDATE clicks SET amount = 0 WHERE id = 2;
+
+-- The next biggest is the biggest now
+SELECT * FROM most_per_page ORDER BY page;
+```
+
+```text
++----------+------+
+| page     | most |
++----------+------+
+| cart     | 3    |
+| checkout | 5    |
+| home     | 1    |
++----------+------+
+```
+
+An `INSERT` costs no more for it. Only a change that takes rows back works its groups out again. In a view of a join,
+that holds for each table it joins, so an `INSERT` into a table other than the first runs on the leader, as a change does.
+
+### What it can't follow
+
+A few views give each result once, and can't take it back:
+
+- a window or a session, and a view with `EMIT FINAL`
+- a [stream join](/pondra/guides/stream-joins/) and a [row pattern](/pondra/sql/row-patterns/)
+- a [streaming task](/pondra/sql/create-task/#a-task-that-follows-a-table)
+
+While one of them reads a table, a change that takes rows back is refused with `2BP01`, which names the view. Drop the
+view first, or change a copy of the table. A change that matches no row answers `0`, and a `MERGE` that only inserts is
+followed as an `INSERT`.
+
+For the same reason, these views can't read a view that is kept by key (`0A000`), since such a view replaces its rows.
+Make them from the table under it. Totals, rows and other views by key can read one.
+
+A table with merge columns, and the table behind a view of totals, take `INSERT`s only: their rows add up as they are
+read. An `UPDATE` or a `DELETE` of one is refused (`0A000`).
+
+## Queries read a view in place of its table
+
+You don't have to name the view. A query that totals a table reads a grouped view of it instead, when the view holds
+the answer and has fewer than half of the table's rows:
+
+- the query's groups are some of the view's, and its `WHERE` is on the view's group columns
+- a view with a `WHERE` of its own counts when the query's `WHERE` holds it too
+- its aggregates are `count`, `sum`, `avg`, `min`, `max`, `approx_distinct`, `approx_percentile_cont` or
+  `approx_median` of a column, with no `FILTER`, `DISTINCT` or `GROUPING SETS`
+- over a join, the same tables are joined in the same order, by the same `JOIN` and `ON`
+
+The answer is the table's own: the same rows, names and types, at the same version. A view counts only when it is kept
+in its table's commit and holds every row of it: no check that drops rows, no history, no time to live. Whoever asks must be allowed to read all of it.
+
+A sum or an average of floating point numbers, or an average of decimals, always reads the table, since its last digits depend on the order of the rows. So does a query in a
+`REPEATABLE READ` transaction, one that is sent with rows of its own, and a stored view's. Give a percentile an alias, such as `AS p99`: a view that keeps one
+percentile of a column answers all of them.
+
+`EXPLAIN` shows which one is read. `SET rollups = off` makes a session read the tables.
+
+## Related
+
+- [Keep a view current](/pondra/guides/views/): the guide.
+- [CREATE MATERIALIZED VIEW](/pondra/sql/create-materialized-view/): every option.
+- [Freshness and guarantees](/pondra/concepts/freshness-and-guarantees/): how soon a write is seen.

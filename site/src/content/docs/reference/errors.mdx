@@ -1,0 +1,338 @@
+---
+title: Error codes
+description: Every error code Pondra gives, what it means, what to do, and how to catch it in each language.
+setup: |
+  CREATE TABLE IF NOT EXISTS stock (item VARCHAR PRIMARY KEY, qty BIGINT CHECK (qty >= 0));
+  INSERT INTO stock VALUES ('tea', 40) ON CONFLICT DO NOTHING
+---
+
+Every error has a code of five characters, the same one that Postgres gives for the same mistake. It is the same
+wherever you send the statement from, so a program can decide by the code, and leave the message to people.
+
+## Catch an error
+
+Each example adds an item that is there already, and gets the code `23505`.
+
+### SQL
+
+In a script, a handler catches errors by their names or their codes. [Scripting](/pondra/sql/scripting/#handle-an-error)
+has the names.
+
+```sql
+-- Add the item, or say that it is there
+BEGIN
+  INSERT INTO stock VALUES ('tea', 5);
+EXCEPTION WHEN unique_violation THEN
+  SELECT 'tea is there already' AS note;
+END;
+```
+
+```text
+note
+tea is there already
+```
+
+### Python
+
+`sqlstate` is the code, `status` the HTTP status, and `position` the place in the text, for a mistake that has one.
+
+```python
+import pondra
+
+db = pondra.connect("http://localhost:8080")
+
+# Add the item, and read the code if it fails
+try:
+    db.sql("INSERT INTO stock VALUES ('tea', 5)")
+except pondra.PondraError as e:
+    print(e.sqlstate, e.status)
+```
+
+```text
+23505 409
+```
+
+### PySpark
+
+The errors have PySpark's names, and `getSqlState()` gives the code.
+
+```python
+from pondra.spark import SparkSession
+from pondra.spark.errors import AnalysisException
+
+spark = SparkSession.builder.remote("pondra://localhost:8080").getOrCreate()
+
+# Read a table that isn't there
+try:
+    spark.table("missing").show()
+except AnalysisException as e:
+    print(e.getSqlState())
+```
+
+```text
+42P01
+```
+
+### JavaScript
+
+The error that a call throws has `sqlstate` and `status`.
+
+```js
+import { connect } from "pondra";
+
+const db = connect("http://localhost:8080");
+
+// Add the item, and read the code if it fails
+try {
+  await db.sql("INSERT INTO stock VALUES ('tea', 5)");
+} catch (e) {
+  console.log(e.sqlstate, e.status);
+}
+```
+
+```text
+23505 409
+```
+
+### HTTP
+
+The code is in the header `x-pondra-sqlstate`, and the message is the body. The status says what kind of error it is:
+`4xx` for one that you can correct, `503` for one to try again, and `500` for a fault.
+
+```bash
+# Add the item, and show the status and the code
+curl -s -i http://localhost:8080/sql -d "INSERT INTO stock VALUES ('tea', 5)" \
+  | grep -i "^HTTP\|x-pondra-sqlstate"
+```
+
+```text
+HTTP/1.1 409 Conflict
+x-pondra-sqlstate: 23505
+```
+
+### A Postgres driver
+
+The code is where the driver keeps Postgres's own. An error that breaks a rule of a table says which one too, in the
+fields that Postgres has for it: the schema, the table, and the constraint or the column.
+
+```python
+import psycopg
+
+dsn = "host=localhost port=5432 user=admin dbname=lake"
+
+# Add the item, and read the code and the detail
+with psycopg.connect(dsn, autocommit=True) as conn:
+    try:
+        conn.execute("INSERT INTO stock VALUES ('tea', 5)")
+    except psycopg.Error as e:
+        print(e.sqlstate, e.diag.message_detail)
+```
+
+```text
+23505 Key (item)=(tea) already exists.
+```
+
+## When to try again
+
+| Codes | Try again? |
+|---|---|
+| `40001`, `40P01` | Yes, the whole transaction. It wrote nothing. |
+| `55P03`, `55006`, `53300`, `57P01`, `57P03`, `08001` | Yes, after a moment. |
+| `40003`, `08006` | Only if the write can't land twice: look first, or send it with a [job id](/pondra/sql/insert/#a-job-id). |
+| `58030`, `53100`, `53200` | Once the disk, the bucket or the memory is in order. |
+| every other code | No. The same statement gives the same error. |
+
+The Python and JavaScript clients try again by themselves where it is safe.
+
+## Every code
+
+HTTP is the status that comes with the code. The first two characters are the code's class: a program that knows only
+`22` still knows that a value was wrong.
+
+### Your statement
+
+The text can't be read, or it uses something in a way it doesn't allow. Sending it again gives the same error.
+
+| Code | HTTP | What it means | What to do |
+|---|---|---|---|
+| `42601` | 400 | A syntax error, or a clause in the wrong place. | Read the text at the position the error gives. |
+| `0A000` | 501 | The feature isn't supported. | The message says what to write instead. [What is not supported](/pondra/sql/not-supported/) lists them. |
+| `22023` | 400 | An option or an argument has a value it can't take. | Use one of the values that the message names. |
+| `42602` | 400 | A name has a character that names can't have, or a start that is kept for the server. | Choose a name of letters, digits and `_`. |
+| `42803` | 400 | A column is neither grouped nor inside an aggregate. | Add it to the `GROUP BY`, or use `GROUP BY ALL`. |
+| `42804` | 400 | A value has the wrong type for its place, such as a number after `WHERE`. | Cast it to the type that is asked for. |
+| `42846` | 400 | There is no cast between the two types. | Go through text, or work the value out with a function. |
+| `42809` | 400 | The object is of another kind, such as a view where a table is needed. | Use the statement for its kind. |
+| `42P02` | 400 | A parameter such as `$day` has no value. | Send a value with the statement, or `DECLARE` it. |
+| `42P10` | 400 | A position or a list of columns doesn't fit, such as `ORDER BY 9`. | Count the columns, or write their names. |
+| `42802` | 400 | An alias names more or fewer columns than a function gives. | Name each column once. |
+| `42P20` | 400 | A window is used where it can't be, or is defined twice. | Use it in the `SELECT` list, `ORDER BY` or `QUALIFY`. |
+| `42K0E` | 400 | A Spark SQL expression has a value it can't take. | The message names it. |
+| `42000` | 400 | Another mistake of the statement's own. | Read the message. |
+| `54001` | 400 | The statement, its views or its functions go too deep into each other. | Look for one that calls itself, or split it. |
+
+### A name
+
+A table, a column or another name isn't there, is there already, or could mean two things.
+
+| Code | HTTP | What it means | What to do |
+|---|---|---|---|
+| `42P01` | 404 | There is no such table or view. | Check the schema: `SHOW ALL TABLES` lists them all. |
+| `42703` | 404 | There is no such column. | The message names the nearest one. `DESCRIBE t` lists them. |
+| `42883` | 404 | There is no such function, or none for these types. | Look in the [functions](/pondra/sql/functions/), and cast the arguments. |
+| `42704` | 404 | There is no such object of another kind: a type, a role, a secret, a task. | `SELECT * FROM pondra.objects` lists what is there. |
+| `3F000` | 404 | There is no such schema. | `CREATE SCHEMA` makes it. |
+| `3D000` | 404 | There is no such database. | `ATTACH` it, or check the name in the connection. |
+| `58P01` | 404 | There is no such file or folder. | Check the path, and that the node can see it. |
+| `26000` | 404 | There is no such prepared statement. | `PREPARE` it in this session. |
+| `34000` | 404 | There is no such cursor, or its answer was read already. | `DECLARE` it again in this transaction. |
+| `42P07` | 409 | A table or a view of that name is there. | Say `IF NOT EXISTS` or `OR REPLACE`. |
+| `42710` | 409 | Another kind of object of that name is there. | Say `IF NOT EXISTS` or `OR REPLACE`, or choose another name. |
+| `42701` | 409 | A column is named twice. | Give each column a name of its own. |
+| `42P04` | 409 | A lake is in that place already. | `ATTACH` it, or choose an empty place. |
+| `42723` | 400 | A function of that name is there. | Say `CREATE OR REPLACE`, or choose another name. |
+| `42P05` | 400 | A prepared statement of that name is there. | `DEALLOCATE` it first. |
+| `42P03` | 400 | A cursor of that name is open. | `CLOSE` it first. |
+| `42702` | 400 | A column's name could mean two columns. | Write its table before it: `o.id`. |
+| `42712` | 400 | Two tables in one `FROM` have the same name. | Give each a name with `AS`. |
+| `42P09` | 400 | A name is both a database and a schema. | Say which: `USE DATABASE x` or `USE SCHEMA x`. |
+| `42939` | 400 | The name is kept for Pondra, such as the schema `pondra`. | Choose another name. |
+
+### A definition
+
+A table, a view or a function can't be made as it is written.
+
+| Code | HTTP | What it means | What to do |
+|---|---|---|---|
+| `42P16` | 400 | A table or a view that can't be, such as a view kept from a temporary table. | The message says which part. |
+| `42P17` | 400 | A definition that goes round in a circle, or lacks a part, such as a measure over time with no time column. | Add the part that the message names. |
+| `42P13` | 400 | A function or a procedure that can't be, such as two parameters of one name. | Correct its parameters. |
+| `42830` | 400 | A foreign key points at columns that no key covers. | Point it at the other table's `PRIMARY KEY` or a `UNIQUE`. |
+| `2BP01` | 409 | Something still depends on the object. | Drop what the message names first, or say `CASCADE`. |
+| `0LP01` | 400 | A grant that can't be, such as a right the kind of object doesn't have. | Use one of the rights that the message lists. |
+
+### A value
+
+A value in the statement, a file or a row can't be read or doesn't fit.
+
+| Code | HTTP | What it means | What to do |
+|---|---|---|---|
+| `22P02` | 400 | The text isn't a value of the type: `'abc'` for a number. | Correct it, or use `TRY_CAST`, which gives NULL. |
+| `22003` | 400 | A number is out of its type's range. | Use a wider type, such as `BIGINT` or `DOUBLE`. |
+| `22012` | 400 | A division by zero. | Divide by `nullif(x, 0)`. |
+| `22001` | 400 | The text is longer than its `VARCHAR(n)`. | Shorten it, or widen the column. |
+| `22004` | 400 | A NULL where a value is needed. | Give a value, or use `coalesce`. |
+| `22007` | 400 | A date, a time or an interval that can't be read. | Write it as `2026-01-31` or `1 hour`, or name its format. |
+| `22008` | 400 | A date or a time out of range. | Check the day and the month. |
+| `22009` | 400 | An offset from UTC that is too big. | Use one between `-15:59` and `+15:59`. |
+| `22015` | 400 | An interval that is too long. | Use a shorter one. |
+| `22011` | 400 | A piece of text with a length below zero. | Check the length you worked out. |
+| `22019`, `22025` | 400 | The `ESCAPE` of a `LIKE` isn't one character, or the pattern ends with it. | Give one character, and one after it. |
+| `2201B` | 400 | A regular expression that can't be read. | The message says where. |
+| `2201G` | 400 | `width_bucket` with bounds that are equal, or no buckets. | Give two bounds and a count above zero. |
+| `2200H` | 400 | A sequence has reached its end. | Raise its `MAXVALUE`, or let it `CYCLE`. |
+| `2202E` | 400 | A list has the wrong shape, or an index outside it. | Check its length with `len(list)`. |
+| `22021` | 400 | Bytes that aren't UTF-8 text. | Save the file as UTF-8. |
+| `22P03` | 400 | A parameter's bytes can't be read in the binary form. | Update the driver, or send it as text. |
+| `22P04` | 400 | A line of a `COPY` has too many or too few values. | Check the delimiter, and that the columns match. |
+| `22000` | 400 | A value that breaks its type's rule, such as a vector of the wrong length. | The message says which rule. |
+| `21000` | 400 | A subquery used as a value gave two rows, or a change matched one row twice. | Keep one row: `LIMIT 1`, or `DISTINCT ON` the key. |
+
+### A table's rules
+
+A row breaks a rule of its table, so nothing of the statement is written.
+
+| Code | HTTP | What it means | What to do |
+|---|---|---|---|
+| `23505` | 409 | The key is taken: a `PRIMARY KEY` or a `UNIQUE`. | Use `ON CONFLICT` to skip or change the row that is there. |
+| `23502` | 400 | A `NOT NULL` column has no value. | Give one, or set a `DEFAULT`. |
+| `23514` | 400 | A `CHECK` isn't met, or a view's expectation that fails writes. | Correct the row. |
+| `23503` | 400 | A `FOREIGN KEY` is broken: no such row there, or rows that still point at this one. | Write the other row first, or delete the ones that point at it. |
+| `428C9` | 400 | A value for a column that the database always numbers itself. | Leave the column out. |
+
+### A transaction
+
+What happened to the transaction, and whether to run it again.
+
+| Code | HTTP | What it means | What to do |
+|---|---|---|---|
+| `40001` | 409 | Another commit changed the same rows or tables first. | Run the whole transaction again. It wrote nothing. |
+| `40P01` | 409 | Two transactions wait for each other, and this one was chosen to stop. | Run it again. Take locks in the same order everywhere. |
+| `40003` | 500 | The answer to a write was lost, so it may be in. | Look before you send it again. A write sent with a [job id](/pondra/sql/insert/#a-job-id) lands once however often it is sent. |
+| `55P03` | 409 | A row or a table is locked: `NOWAIT` was asked, or `lock_timeout` ran out. | Try again later, or wait longer. |
+| `25P02` | 400 | An earlier statement of this transaction failed. | `ROLLBACK`, or go back to a savepoint. |
+| `25P03` | 400 | The transaction was open too long with nothing sent. Nothing was committed. | Begin again. `PONDRA_TXN_IDLE_SECS` sets how long it may wait. |
+| `25P01` | 400 | The statement needs a transaction, such as `SAVEPOINT`. | `BEGIN` first. |
+| `25001` | 400 | The statement can't run inside a transaction, or came too late in it. | Run it alone, or as the first one. |
+| `25000` | 400 | The transaction ended, or began, while this statement ran. | Run it again. Use one connection for each job. |
+| `25006` | 400 | A write where only reading is allowed: a `READ ONLY` transaction, or a table at an earlier moment. | Write to the lake itself, in an ordinary transaction. |
+| `3B001` | 400 | There is no such savepoint. | Check its name. |
+
+### Access
+
+Who you are, and what you may do.
+
+| Code | HTTP | What it means | What to do |
+|---|---|---|---|
+| `28000` | 401 | The door needs you to sign in. | Send a token, or a user's name and password. |
+| `28P01` | 401 | The name or the password is wrong. | Check both. An admin can set a new password. |
+| `42501` | 403 | You don't have the right to do this. | Ask an admin for the [grant](/pondra/sql/grant/) that the message names. |
+
+### Settings and state
+
+The object or the node isn't in a state for this now.
+
+| Code | HTTP | What it means | What to do |
+|---|---|---|---|
+| `55000` | 409 | It can't be done as things are, such as a setting sent alone over HTTP. | The message says what to do first. |
+| `55006` | 409 | The object is busy: it runs, or is being filled. | Try again in a moment. |
+| `55P02` | 409 | The setting is the node's, and no session can change it. | Set it where the node starts: see [environment variables](/pondra/reference/environment/). |
+
+### A limit
+
+The statement is right, and it needs more than the node allows.
+
+| Code | HTTP | What it means | What to do |
+|---|---|---|---|
+| `53200` | 503 | Out of memory. | Read fewer columns or rows, or start the node with more `--memory-gb`. |
+| `53100` | 503 | The disk is full. | Free some space, or point `PONDRA_SPILL_DIR` at a larger disk. |
+| `53300` | 429 | Too many queries or connections at once. | Wait and try again, ask another node, or use a pool of connections. |
+| `53400` | 503 | Temporary tables are past the node's limit. | Use a table of the lake, which can hold more. |
+| `53000` | 503 | You are past a quota. | Try again later, or ask an admin for a larger [quota](/pondra/sql/grant/#quotas). |
+| `54000` | 413 | Something is too big: an answer, a pattern, a message. | Ask for less at a time. |
+| `57014` | 503 | The statement was cancelled, or ran past its time. | Raise `statement_timeout`, or make the query smaller. |
+
+### The connection and the node
+
+Nothing is wrong with your statement. The clients try most of these again by themselves.
+
+| Code | HTTP | What it means | What to do |
+|---|---|---|---|
+| `57P03` | 503 | The node has just started, or can't reach its bucket. | Try again in a second, or ask another node. |
+| `57P01` | 503 | The node is stopping. | Connect again, to another node if there is one. |
+| `57P05` | 503 | The connection was idle for longer than `idle_session_timeout`. | Connect again. |
+| `08006` | 503 | The connection broke, or the node that held your session went away. | Connect again, and begin the transaction again. |
+| `08001` | 503 | No node answered. | Check the address, and that the node runs. |
+| `08P01` | 503 | The client sent a message that breaks the protocol. | Update the driver. |
+| `58030` | 503 | The disk or the bucket gave an error of its own. | Check them, then send the statement again. |
+| `XX000` | 500 | A fault in Pondra. | [Report it](https://github.com/alimardon123/pondra/issues) with the statement and the message. |
+| `XX001` | 500 | An installed extension's file isn't the one that was installed. | `INSTALL` it again. |
+
+### Your own code
+
+Raised by a script, a procedure, a Python function or an extension.
+
+| Code | HTTP | What it means | What to do |
+|---|---|---|---|
+| `P0001` | 400 | `RAISE` was called with no code of its own. | The message is the script's. |
+| `P0002` | 400 | A `SELECT … INTO` gave no row. | Handle the case, or give a default. |
+| `P0004` | 400 | An `ASSERT` wasn't met. | The message is the script's. |
+| `38000` | 400 | A Python function or an extension failed. | The message has its error. |
+| `0Z002` | 400 | `RAISE` alone, outside a handler. | Put it in an `EXCEPTION` handler. |
+
+## Related
+
+- [What is not supported](/pondra/sql/not-supported/): each refusal, and what to write instead.
+- [HTTP API](/pondra/reference/http-requests/#every-status): what each status means.
+- [Transactions](/pondra/sql/begin/): locks, isolation, and what to run again.
+- [Scripting](/pondra/sql/scripting/#handle-an-error): handlers in SQL.

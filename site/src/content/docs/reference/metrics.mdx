@@ -1,0 +1,172 @@
+---
+title: Metrics
+description: Every number and span a Pondra node reports, how to read them, and which ones to watch.
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+A node counts what it does from the moment it starts: the queries it runs, the rows it takes in, the memory it holds and the
+requests it makes to the bucket. You read those numbers with SQL, or let Prometheus or an OpenTelemetry collector
+gather them.
+
+## Read them
+
+### With SQL
+
+`pondra.metrics` has a row for each number as it is now. Its names leave out the `pondra_` at the start. On a cluster it
+answers for every node, with the node's name in `node`.
+
+**When to use it:** you want one number now, or a chart in the console.
+
+<Connect />
+
+<Ways
+  sql={`-- How many queries ran, and how many failed
+    SELECT name, value
+    FROM pondra.metrics
+    WHERE name IN ('queries_total', 'query_errors_total')
+    ORDER BY name;`}
+/>
+
+### With Prometheus
+
+`GET /metrics` gives them all in the text that Prometheus reads. Where the node has tokens, a read token is needed.
+
+**When to use it:** you keep the numbers over time, and want an alert when one changes.
+
+```yaml
+# prometheus.yml: read each node every 15 seconds
+scrape_configs:
+  - job_name: pondra
+    scrape_interval: 15s
+    authorization:
+      credentials: my-read-token
+    static_configs:
+      - targets: ["10.0.0.1:8080", "10.0.0.2:8080"]
+```
+
+### With OpenTelemetry
+
+The node sends the same metrics, and a span for each statement, to a collector you name.
+
+**When to use it:** the collector can't reach the node, or you want traces too.
+
+```bash norun
+# Send metrics and traces to a collector on this machine
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 pondra serve lake
+```
+
+[Observability](/pondra/guides/observability/#opentelemetry) has the other settings.
+
+## Which to watch
+
+A counter only grows, so watch how fast it grows. A gauge is a level, so watch the level itself.
+
+| To know | Watch | It is a problem when |
+|---|---|---|
+| Are queries failing? | `pondra_query_errors_total` | it grows faster than usual |
+| Do queries wait for a turn? | `pondra_queries_waiting` | it stays above 0: the node has more work than it can run |
+| Is there enough memory? | `pondra_memory_reserved_bytes` beside `pondra_memory_limit_bytes` | the two stay close |
+| Were queries stopped for memory? | `pondra_queries_stopped_for_memory_total` | it grows at all |
+| Is the upkeep of the tables working? | `pondra_background_failures_total` | it grows at all: files aren't merged, or views fall behind |
+| What does the bucket cost? | `pondra_object_requests_total`, by `op` | `list` or `write` grows faster than the work does |
+| Do queries skip the files they don't need? | `pondra_files_skipped_total` beside `pondra_files_scanned_total` | few are skipped: see [CLUSTER BY](/pondra/sql/create-table/#cluster-by) |
+| Are traces lost? | `pondra_spans_dropped_total` | it grows at all |
+
+These are rules for Prometheus that say so:
+
+```yaml
+# rules.yml: two alerts for a node
+groups:
+  - name: pondra
+    rules:
+      - alert: PondraUpkeepFails
+        expr: increase(pondra_background_failures_total[10m]) > 0
+        for: 10m
+      - alert: PondraQueriesWait
+        expr: pondra_queries_waiting > 0
+        for: 5m
+```
+
+## Every metric
+
+These are the metrics of every node, wherever it runs. A node that serves others adds its role, the nodes of the
+cluster, its commits and the size of the tables: `curl localhost:8080/metrics` shows those too.
+
+{/* metrics */}
+| Metric | Kind | What it counts |
+|---|---|---|
+| `pondra_ack_copies` | gauge | the copies of a write its acknowledgement waits for now, the leader's among them: 1 is the bucket's alone (`--ack durable`, or `auto` in a lake of fewer than 3 nodes), 2 or more that many nodes, the bucket a moment later (`replicated`); its label is the node's `--ack` |
+| `pondra_ai_requests_total` | counter | requests ai_complete and ai_embed made to the model's endpoint from this process: answered, failed for good (their rows NULL), tried again |
+| `pondra_background_failures_total` | counter | background jobs (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep, the telemetry pushes) that failed; a rising count is a stall to look at |
+| `pondra_background_run_seconds_total` | counter | the time background jobs' runs took (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep, the telemetry pushes), failed or not |
+| `pondra_background_runs_total` | counter | background jobs' runs (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep, the telemetry pushes), failed or not |
+| `pondra_background_seconds_total` | counter | time its merges, compactions and key counts ran (`ran`), and the rest they owed after running beside its statements and writes (`rested`: later ones waited it out), by kind; see PONDRA_BACKGROUND_SHARE |
+| `pondra_bucket_turns` | gauge | requests this process may have at once at a bucket (every lake in it shares them), or at another lake in it it reads (a branch's base: a quarter) |
+| `pondra_bucket_turns_most` | gauge | the most requests it had at once there so far |
+| `pondra_cache_bytes` | gauge | what each bounded cache holds now: objects' byte ranges, decoded log rows, tables' tails, row groups for lookups, the catalog's blocks, Parquet footers, files' statistics, remembered answers, planning facts' manifest lists, tables' manifests, Delta logs and Iceberg manifests read, answers kept for their pages, statements worked out as point queries, the log tails' keys lookups index, a shuffle's buckets kept in memory for a step run again |
+| `pondra_catalog_records_total` | counter | catalog records this node read and wrote |
+| `pondra_files_planned_from_footers_total` | counter | table files a plan read the footer of: ones written before their catalog entries kept their columns' sizes (others are planned from their entries) |
+| `pondra_files_scanned_total` | counter | Parquet files queries read |
+| `pondra_files_skipped_total` | counter | Parquet files queries skipped by min/max, unopened |
+| `pondra_hot_batches_skipped_total` | counter | batches of hot columns scans skipped by their ranges |
+| `pondra_hot_bytes` | gauge | decoded columns kept in memory (hot.rs) |
+| `pondra_hot_limit_bytes` | gauge | the most the hot columns may hold (PONDRA_HOT_GB) |
+| `pondra_hot_loading_files` | gauge | files whose columns are being decoded into memory, or wait to be |
+| `pondra_memory_limit_bytes` | gauge | query memory limit (spills beyond it) |
+| `pondra_memory_reserved_bytes` | gauge | query memory in use |
+| `pondra_merges_total` | counter | merges and compactions by how they met the lake's writes: run outside its lock and `swapped` in, or `let_go` because a file they read changed meanwhile (a purge's deletes, another merge) and done again by a later round; or run `under_lock`, writers waiting (a table with struct ids to check, a CHECKPOINT's). A `let_go` that keeps rising is a table whose upkeep never lands |
+| `pondra_object_requests_total` | counter | requests this node made of its bucket, past the SSD tier: writes (a multipart upload's start, parts and end each one), lists, deletes and reads, as a bucket bills and rate-limits them |
+| `pondra_queries_running` | gauge | SQL queries running here now, each on one of PONDRA_QUERIES' turns |
+| `pondra_queries_stopped_for_memory_total` | counter | queries stopped (answered 53200) because the node was nearly out of memory (PONDRA_MEMORY_MAX_GB); a first try stopped and run again frugally is not counted, one that can't be run again is |
+| `pondra_queries_total` | counter | SQL queries run here |
+| `pondra_queries_waiting` | gauge | SQL queries waiting here for a turn |
+| `pondra_query_errors_total` | counter | SQL queries that failed |
+| `pondra_query_seconds_total` | counter | time spent in SQL queries |
+| `pondra_ranged_queries_total` | counter | queries run across the cluster from here with their tables sliced by a key's ranges |
+| `pondra_readings_past_a_day_total` | counter | statements still reading a day after they began, whose files expiry no longer keeps: a session kept by mistake, or a query a day long |
+| `pondra_resident_bytes` | gauge | resident memory of the process |
+| `pondra_rows_in_total` | counter | rows taken into the log here |
+| `pondra_series_cut` | gauge | series an entry's samples had past its cap at its last read, by metric: an extension whose labels keep growing; each metric's cap is its entry's `most` |
+| `pondra_shuffle_disk_bytes` | gauge | shuffle buckets on this node's disk now |
+| `pondra_shuffle_join_filters_total` | counter | shuffled joins whose probe side's scans were given every member's build keys as one filter |
+| `pondra_shuffle_joins_broadcast_total` | counter | shuffled joins gone broadcast after all: one side came out small, so it went whole to every node and the other stayed where it was hashed |
+| `pondra_shuffle_kept_written_bytes_total` | counter | of them, a shuffle's kept buckets' rows written to disk because the node needed the memory back (they are read from there if a step runs again) |
+| `pondra_shuffle_received_bytes_total` | counter | shuffle bytes this node's steps read |
+| `pondra_shuffle_reruns_total` | counter | shuffles whose steps ran at once on every member, given up whole and run again one step after another: `out_of_room`, a step ran out of disk or memory (53xxx); `failed`, any other failure |
+| `pondra_shuffle_skew` | gauge | worst bucket vs the average one in a shuffle here (1 = even) |
+| `pondra_shuffle_spilled_bytes_total` | counter | shuffle rows written to this node's disk |
+| `pondra_shuffle_steps_rerun_total` | counter | shuffle steps run again: `lost`, a member gone's part, on the member or members that play it for it; a step counts once; `failed`, a live member's, after it failed (a second try, or it read from one gone) |
+| `pondra_shuffle_wait_seconds_total` | counter | time this node's steps waited for other nodes' buckets |
+| `pondra_shuffled_queries_total` | counter | queries run across the cluster from here with a shuffle |
+| `pondra_skew_splits_total` | counter | hot partitions of shuffled joins shared out over the nodes |
+| `pondra_spans_dropped_total` | counter | spans not sent: the queue was full (OTEL_BSP_MAX_QUEUE_SIZE), or the collector refused or could not be reached |
+| `pondra_spread_fewer_total` | counter | statements run from here over fewer members than are live: `release`, members running another release left out (a rolling upgrade); `needs`, members lacking a fact the statement's functions need left out (a Python function, on a member without Python); `planned`, a shuffle whose members planned it apart, run here instead |
+| `pondra_spread_queries_total` | counter | queries run across the cluster from here |
+| `pondra_view_runs_away_total` | counter | views' runs (windows, sessions, and views kept by key or run whole, which the leader then commits) run on another node than the leader: `sent`, the leader's handed to a member; `taken`, a member's taken from its leader |
+| `pondra_visible_segment` | gauge | newest log segment readable here |
+| `pondra_wire_bytes_total` | counter | bytes other nodes sent this node, compressed as sent |
+{/* /metrics */}
+
+## Spans
+
+A span is the record of one piece of work: when it began, how long it took, and what it was. A node makes one for each
+statement, for each background job that did work, and for each request to an AI model.
+
+{/* spans */}
+| Span | Kind | Made for | Attributes |
+|---|---|---|---|
+| the letters its statement starts with, upper case (`SELECT`, `INSERT`; `STATEMENT` when it starts with none) | server | each statement a door was sent. A statement inside another (a procedure's, a script's) has none of its own | `db.system.name` (`pondra`), `db.namespace` (the lake's name), `db.operation.name`, `pondra.door` (the door it came in by, as the audit log names it), `pondra.outcome` (`ok`, `failed`, `refused` or `stopped`), `db.response.returned_rows` when the statement says how many, and on a failure `db.response.status_code` and `error.type`, both the SQLSTATE |
+| `pondra.job` followed by the job's kind | internal | each background job's run that failed or took 10 ms or more, but the telemetry push's own. A run that finds nothing to do takes far less, and an idle node makes about ten a second | `pondra.job` (the kind) |
+| `chat` or `embeddings`, then the model's name (`chat llama3.2`) | client | each request `ai_complete` and `ai_embed` make to the model's endpoint, in a statement whose span is kept: a child of the statement's span. Its tries again (after a 429, a 5xx or a lost connection) are in the same span. A query spread across nodes makes none: its steps run on the session's own options, not the statement's | `gen_ai.operation.name` (`chat` or `embeddings`), `gen_ai.request.model`, `gen_ai.response.model` when the endpoint names it, `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens` when it counts them, `server.address` and `server.port` (`PONDRA_AI_URL`'s), and on a failure `error.type` (the HTTP status, `unreached` when the request never reached the endpoint, else `_OTHER`) |
+{/* /spans */}
+
+A statement's text and an error's message are never sent, since they can hold data. A request that names its own trace, in
+the `traceparent` header, gets its span inside that trace.
+
+## Related
+
+- [Observability](/pondra/guides/observability/): the history of statements, slow ones, and the state of each node.
+- [System tables](/pondra/sql/system-tables/#metrics): the columns of `pondra.metrics`.
+- [Environment variables](/pondra/reference/environment/): the settings behind these numbers.

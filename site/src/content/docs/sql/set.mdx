@@ -1,0 +1,627 @@
+---
+title: "SET, SHOW and PREPARE"
+sidebar:
+  label: SET and SHOW
+description: Set and reset a session's settings and variables, show what a lake holds, describe a table, and prepare a statement to run again.
+setup: |
+  DROP VIEW IF EXISTS tea_orders;
+  CREATE OR REPLACE TABLE orders (id INT, item VARCHAR, qty INT, amount DOUBLE);
+  INSERT INTO orders VALUES (1, 'tea', 2, 7.0), (2, 'cake', 1, 4.5), (3, 'tea', 1, 3.5), (4, 'pie', 3, 9.0);
+  CREATE OR REPLACE VIEW tea_orders AS SELECT id, amount FROM orders WHERE item = 'tea'
+after:
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+`SET` changes a setting, or a variable, for the session. `SHOW` reads a setting, and `DESCRIBE` and `SUMMARIZE`
+tell you what a table holds. `PREPARE` keeps a statement under a name, so you can run it many times with new values.
+
+Set a setting, then read it back. The two statements go together, because a setting lasts only as long as its session:
+
+```sql
+-- Wait two seconds for a lock, then read the setting back
+SET lock_timeout = '2s';
+
+-- Read it back, as the session has it now
+SHOW lock_timeout;
+```
+
+```text
++--------------+
+| lock_timeout |
++--------------+
+| 2s           |
++--------------+
+```
+
+The examples start from the rows of `orders`. Each one reads them, and none of them changes them:
+
+```sql
+-- Every order, in id order
+SELECT * FROM orders ORDER BY id;
+```
+
+```text
++----+------+-----+--------+
+| id | item | qty | amount |
++----+------+-----+--------+
+| 1  | tea  | 2   | 7.0    |
+| 2  | cake | 1   | 4.5    |
+| 3  | tea  | 1   | 3.5    |
+| 4  | pie  | 3   | 9.0    |
++----+------+-----+--------+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+-- A setting, for this session
+SET name = value;
+SET TIME ZONE 'Asia/Singapore';
+SET LOCAL name = value;
+
+-- Put a setting back to what the session began with
+RESET name;
+RESET ALL;
+
+-- Read a setting
+SHOW name;
+
+-- The tables and views of the schema
+SHOW TABLES;
+
+-- The statement that makes a table
+SHOW CREATE TABLE t;
+
+-- Each column of a table
+SHOW COLUMNS FROM t;
+
+-- A table's columns
+DESCRIBE t;
+
+-- A summary of each column
+SUMMARIZE t;
+
+-- A variable, for this script
+DECLARE $name type = value;
+
+-- The DuckDB spelling of it
+SET VARIABLE name = value;
+
+-- A change to it
+$name = value;
+
+-- A statement to run again
+PREPARE p (type) AS statement;
+
+-- Run it with values
+EXECUTE p (value);
+
+-- Forget it
+DEALLOCATE p;
+```
+
+| Option | What it does |
+|---|---|
+| [`SET name = value`](#set-a-value) | Sets a setting for the session. |
+| [`SET TIME ZONE`](#set-the-time-zone) | Sets the zone that times are read and shown in. |
+| [`RESET`](#reset-a-setting) | Puts a setting back to what the session began with. `RESET ALL` does it for every setting. |
+| [`SET LOCAL`](#set-for-one-transaction) | Sets a setting until the transaction ends. |
+| [The settings a session may set](#settings-pondra-reads) | The names, what each does, and a value to try. |
+| [`SHOW name`](#show-a-setting) | Shows a setting's value now. |
+| [`USE`](#use-a-schema) | Makes a schema the session's own, so its tables need no prefix. |
+| [`DECLARE`, `SET VARIABLE` and `$name = …`](#declare-a-variable) | Makes a variable for the script, and changes it. |
+| [`SHOW TABLES`](#show-tables) | The tables and views in the schema. |
+| [`SHOW` for the rest](#show-for-the-rest) | The views, schemas, functions, users and every other kind. |
+| [`SHOW CREATE TABLE`](#show-create) | The statement that makes a table or a view. |
+| [`SHOW COLUMNS`](#show-columns) | Each column of a table, with its type and whether it can be NULL. |
+| [`DESCRIBE`](#describe) | A table's columns, their types, keys and defaults. |
+| [`SUMMARIZE`](#summarize) | A row for each column: its type, its range and its spread. |
+| [`PREPARE` and `EXECUTE`](#prepare-and-execute) | Names a statement, and runs it with values. |
+| [`DEALLOCATE`](#deallocate) | Forgets a prepared statement. |
+
+## Change and read the session
+
+A setting belongs to one session. Each setting is named as Postgres names it, and `SHOW` reads it back in the same
+session.
+
+### Set a value
+
+`SET name = value` changes a setting for the rest of the session. `SET name TO value` does the same.
+
+**When to use it:** a query should wait for a lock for less or more time than the default.
+
+```sql
+-- Wait two seconds for a lock, then read it back
+SET lock_timeout = '2s';
+
+-- Read the setting back, as the session has it now
+SHOW lock_timeout;
+```
+
+```text
++--------------+
+| lock_timeout |
++--------------+
+| 2s           |
++--------------+
+```
+
+### Set the time zone
+
+`SET TIME ZONE` sets the zone that times are read in and shown in. It takes a name, in any case, or hours east of
+Greenwich. `SET TIME ZONE 8` is eight hours east. `'GMT-08:00'` is also eight hours east, since Postgres reads the sign
+of a `GMT` offset the POSIX way. An offset with a plus sign alone, such as `'+08:00'`, is refused as ambiguous, and so
+is a zone no name has.
+
+**When to use it:** a report should show its times in the zone of its readers.
+
+```sql
+-- Show the time in Singapore's zone, not UTC
+SET TIME ZONE 'Asia/Singapore';
+
+-- A UTC time, shown in that zone
+SELECT TIMESTAMPTZ '2026-10-01T00:00:00Z' AS t;
+```
+
+```text
++---------------------------+
+| t                         |
++---------------------------+
+| 2026-10-01T08:00:00+08:00 |
++---------------------------+
+```
+
+### Reset a setting
+
+`RESET name` puts a setting back to what the session began with. `RESET ALL` does it for every setting. The session
+keeps its tables and views, which are not settings.
+
+**When to use it:** a script changed a setting, and the next part of the session should not see it.
+
+```sql
+-- Wait two seconds for a lock, then go back to the start
+SET lock_timeout = '2s';
+
+-- Put the setting back to what the session began with
+RESET lock_timeout;
+
+-- Read it back: the start's value
+SHOW lock_timeout;
+```
+
+```text
++--------------+
+| lock_timeout |
++--------------+
+| 0            |
++--------------+
+```
+
+### Set for one transaction
+
+`SET LOCAL` sets a setting until the open transaction ends. With no transaction open, it holds to the end of the
+statements it was sent with, so a script sees it for every statement in it.
+
+**When to use it:** one statement in a transaction needs more time, and the rest should not change.
+
+```sql
+-- The lock wait holds for these statements only
+SET LOCAL lock_timeout = '3s';
+
+-- Read it back, inside the same statements
+SHOW lock_timeout;
+```
+
+```text
++--------------+
+| lock_timeout |
++--------------+
+| 3s           |
++--------------+
+```
+
+### Settings Pondra reads
+
+These are the settings a session can set, grouped by what they change. A value of the wrong kind is refused, and the
+error names what the setting takes. Times are written as Postgres writes them: `500ms`, `2s`, `1min`. `RESET name`
+and `SET name TO DEFAULT` both put a setting back to its default.
+
+| Setting | What it does | Default |
+|---|---|---|
+| **Time** | | |
+| `timezone` (`SET TIME ZONE`) | the zone times are read and shown in: a name, or hours east of Greenwich. DataFusion's `datafusion.execution.time_zone` | `UTC` |
+| `lock_timeout` | how long a statement waits for a lock before it is refused, as `'2s'` | `0`, no limit |
+| `statement_timeout` | how long a statement may run, as `'500ms'` | `0`, no limit |
+| `idle_session_timeout` | how long a session may stay quiet out of a transaction, as `'10min'` | `0`, no limit |
+| `idle_in_transaction_session_timeout` | how long a session may sit idle in a transaction, as `'1min'`. The shorter of this and the node's own limit wins | `0`, the node's limit |
+| **Transactions** | | |
+| `default_transaction_isolation` | the level a new transaction starts at: `read committed` or `repeatable read` | `read committed` |
+| `default_transaction_read_only` | whether a new transaction is read-only: `on` or `off` | `off` |
+| `autocommit` | whether a statement outside a transaction commits by itself. `off` is refused: `BEGIN` and `COMMIT` group statements | `on` |
+| `session_replication_role` | `replica` leaves foreign keys to the transaction's `COMMIT`, and runs none of their `ON DELETE` or `ON UPDATE` actions | `origin` |
+| **Text** | | |
+| `client_encoding` | the text encoding. Only `UTF8` is taken, since text is UTF-8 here | `UTF8` |
+| `standard_conforming_strings` | backslashes in `'…'` are plain text. `off` is refused | `on` |
+| **Queries** | | |
+| `search_path` | the schemas a name with one part is looked for in, in order, as `'crm, public'` | `public` |
+| `threads` | how many parts a query runs in at once | the node's cores |
+| `language` | the language the session's statements are read in: `'pondra'` (Pondra's SQL) or `'spark'` (Spark SQL). `RESET language` gives Pondra's back | the node's `PONDRA_LANGUAGE`, `pondra` |
+| `measure_checks` | how a query that likely counts wrong is told: `notice`, `error` (refused before it runs) or `off` | `notice` |
+| `agent_answer_bytes` | how many bytes an `?format=agent` answer may take. The first row is always sent | `32768` |
+| `datafusion.*` | DataFusion's own options, such as `datafusion.execution.batch_size`. Each is checked as it is set | DataFusion's |
+| **Writes and formats** | | |
+| `ack` | when a write is acknowledged. `durable` is the one value a session may ask for: once the write is in the bucket. `RESET ack` gives it back to the node | the node's `--ack` |
+| `default_table_format` | the format a new table is made in when its `CREATE TABLE` names none: `pondra` or `iceberg`. `delta` waits for 1.1 | the node's, then `pondra` |
+| `default_file_format` | the file format a new table's files are written in. Only `parquet` is taken | `parquet` |
+| **Who** | | |
+| `role` | the role the statements run as. Only `none` is taken: a session's role is its sign-in | `none` |
+| `application_name` | the client's name for the session, which Postgres clients set as they connect | empty |
+| **Yours and extensions** | | |
+| `name.with.dot` | any name with a dot that no extension declares is a setting of your own, such as `my.tenant` | not set until you set it |
+| an extension's settings | named by the extension and its own name, such as `h3.resolution`. Each is checked against the type its extension declares | the extension's default |
+| **Postgres's** | | |
+| other Postgres 16 settings | such as `extra_float_digits`. They are kept and shown by `SHOW`, since clients set many as they connect. Most do nothing here | Postgres's |
+
+A node's own setting, such as its memory, is not a session's. `SET memory_gb = 4` is refused, and the error says how
+a node is given it. So is a server's setting such as `shared_buffers`, and a file format is never a session's:
+`SET file_format` is refused, and the error names `default_file_format`.
+
+`SET language = 'spark'` makes each statement the session sends read with Spark's grammar and meanings: `7 / 2` is
+3.5. `SET language = 'pondra'` gives Pondra's SQL back, and `SHOW language` says which one the session reads.
+
+### Use a schema
+
+`USE crm` makes `crm`, a schema of this lake, the session's schema. From then on a name with one part, such as
+`leads`, means `crm.leads`. `USE dev` makes an attached lake the session's database, and `USE dev.sales` names both.
+When a database and a schema share the name, write `USE DATABASE dev` or `USE SCHEMA dev`.
+
+**When to use it:** a script works on one schema for many statements, and each name should not repeat it.
+
+```sql
+-- A schema for the CRM tables
+CREATE SCHEMA crm;
+
+-- Leads, in that schema
+CREATE TABLE crm.leads (name VARCHAR);
+
+INSERT INTO crm.leads VALUES ('ann');
+
+-- Make crm the session's schema
+USE crm;
+
+-- Leads, found without the crm prefix
+SELECT name FROM leads;
+```
+
+```text
+name
+ann
+```
+
+### Show a setting
+
+`SHOW name` returns the setting's value as the session has it now. `SHOW cores` gives the node's cores, and
+`SHOW threads` the parts a query runs in, which the cores decide until a session sets `threads`.
+
+**When to use it:** you want to check which schemas a query will look in before it runs.
+
+<Ways
+  ours
+  sql={`-- The schemas a name with one part is looked for in
+    SHOW search_path;`}
+  pyspark={`# The schemas a name with one part is looked for in
+    print(spark.con.sql("SHOW search_path").rows())`}
+/>
+
+```text
++-------------+
+| search_path |
++-------------+
+| public      |
++-------------+
+```
+
+## Script values
+
+A variable is named with `$`, and lasts for the script it is made in.
+
+### Declare a variable
+
+`DECLARE $name type = value` makes a variable with a type and a value. `SET VARIABLE name = value` is the same
+for those who write DuckDB's spelling, and `DECLARE $name type := value` is Snowflake's. `DECLARE PARAMETER $name = value`
+declares a parameter with a default. `getvariable('name')` reads a variable as DuckDB does, and gives NULL when there
+is none. `SELECT * FROM pondra.variables` lists the session's variables with their name, value, type and declared type.
+
+**When to use it:** a threshold is used in several places in one script, and you want to change it in one place.
+
+```sql
+-- A threshold for the query, declared once
+DECLARE $min INT = 2;
+
+-- The orders above the threshold
+SELECT item, qty
+FROM orders
+WHERE qty > $min
+ORDER BY id;
+```
+
+```text
++------+-----+
+| item | qty |
++------+-----+
+| pie  | 3   |
++------+-----+
+```
+
+### Change a variable
+
+`$name = value` changes a variable. Its value is used from then on, in every statement that reads it. `RESET $name`
+(or `RESET VARIABLE name`) forgets it, and a later read is an error until it is declared again.
+
+**When to use it:** a script runs the same query for two thresholds, and the second one replaces the first.
+
+```sql
+-- Set the threshold with the DuckDB spelling
+SET VARIABLE min = 1;
+
+-- Then change it
+$min = 3;
+
+-- The threshold as it is now
+SELECT $min AS min;
+```
+
+```text
++-----+
+| min |
++-----+
+| 3   |
++-----+
+```
+
+## What the lake holds
+
+These answer with the lake's own names, so they read the same wherever the lake is.
+
+### SHOW TABLES
+
+`SHOW TABLES` lists the tables and views of the session's schema, by name.
+
+**When to use it:** you want to see what is in a lake before you query it.
+
+<Ways
+  ours
+  sql={`-- The tables and views in this schema
+    SHOW TABLES;`}
+  pyspark={`# The tables and views in this schema
+    print(spark.con.sql("SHOW TABLES").rows())`}
+/>
+
+```text
++------------+
+| name       |
++------------+
+| orders     |
+| tea_orders |
++------------+
+```
+
+### SHOW for the rest
+
+One `SHOW` lists each kind of thing. All of them take `LIKE 'pattern'`, as `SHOW VIEWS LIKE 'daily%'`.
+
+| Statement | What it lists |
+|---|---|
+| `SHOW ALL TABLES` | the tables and views of every schema, with their columns |
+| `SHOW VIEWS`, `SHOW MATERIALIZED VIEWS` | the views, or the ones that keep their rows |
+| `SHOW SCHEMAS`, `SHOW DATABASES` | the schemas, and the lakes a query can name |
+| `SHOW USER FUNCTIONS`, `SHOW PROCEDURES`, `SHOW TASKS` | the functions, procedures and tasks you made |
+| `SHOW USERS`, `SHOW ROLES`, `SHOW GRANTS` | who may sign in, and what each may do |
+| `SHOW SECRETS` | the secrets by name, never their values |
+| `SHOW SHARES`, `SHOW RECIPIENTS`, `SHOW EXTENSIONS` | what is shared, with whom, and what is installed |
+| `SHOW ALL` | every setting, with its value now |
+
+The same lists are tables you can query, join and filter: see [system tables](/pondra/sql/system-tables/).
+
+### SHOW CREATE
+
+`SHOW CREATE TABLE` gives the statement that makes a table, with its columns and types. `SHOW CREATE VIEW` does
+the same for a view.
+
+**When to use it:** you want the definition of a table, to make a copy of it elsewhere.
+
+```sql
+-- The statement that makes orders
+SHOW CREATE TABLE orders;
+```
+
+```text
++---------------------------+
+| definition                |
++---------------------------+
+| CREATE TABLE orders (     |
+|   id integer,             |
+|   item text,              |
+|   qty integer,            |
+|   amount double precision |
+| );                        |
++---------------------------+
+```
+
+### SHOW COLUMNS
+
+`SHOW COLUMNS FROM t` lists each column of a table, with its type and whether it can be NULL. Its first two
+columns name the lake and the schema, so the answer is not shown here.
+
+**When to use it:** you want a table's columns in the form that tools read, with the lake named.
+
+```sql norun
+-- Each column of orders, with its type
+SHOW COLUMNS FROM orders;
+```
+
+## Columns and summaries
+
+### DESCRIBE
+
+`DESCRIBE t` gives a table's columns: their names, their types, whether they can be NULL, their key, their default
+and their extra. The types are named as Postgres names them, `integer` and `text`.
+
+**When to use it:** you read a table's shape before you write a query against it.
+
+<Ways
+  ours
+  sql={`-- The columns of orders, with their types
+    DESCRIBE orders;`}
+  pyspark={`# The columns of orders, with their types
+    print(spark.con.sql("DESCRIBE orders").rows())`}
+/>
+
+```text
++-------------+------------------+------+-----+---------+-------+
+| column_name | column_type      | null | key | default | extra |
++-------------+------------------+------+-----+---------+-------+
+| id          | integer          | YES  |     |         |       |
+| item        | text             | YES  |     |         |       |
+| qty         | integer          | YES  |     |         |       |
+| amount      | double precision | YES  |     |         |       |
++-------------+------------------+------+-----+---------+-------+
+```
+
+### SUMMARIZE
+
+`SUMMARIZE t` gives a row for each column: its type, its smallest and largest value, the number of distinct values
+about, the mean, the spread, the quartiles, the count and the share of NULLs.
+
+**When to use it:** you have a new table and want to know its range and its gaps before you query it.
+
+<Ways
+  ours
+  sql={`-- A summary of each column of orders
+    SUMMARIZE orders;`}
+  python={`# A summary of each column of orders
+    print(db.sql("SUMMARIZE orders").rows())`}
+  pyspark={`# A summary of each column of orders
+    print(spark.con.sql("SUMMARIZE orders").rows())`}
+/>
+
+```text
++-------------+------------------+------+-----+---------------+------+--------------------+------+------+------+-------+-----------------+
+| column_name | column_type      | min  | max | approx_unique | avg  | std                | q25  | q50  | q75  | count | null_percentage |
++-------------+------------------+------+-----+---------------+------+--------------------+------+------+------+-------+-----------------+
+| id          | integer          | 1    | 4   | 4             | 2.5  | 1.2909944487358056 | 1.75 | 2.5  | 3.25 | 4     | 0.00            |
+| item        | text             | cake | tea | 3             |      |                    |      |      |      | 4     | 0.00            |
+| qty         | integer          | 1    | 3   | 3             | 1.75 | 0.9574271077563381 | 1.0  | 1.5  | 2.25 | 4     | 0.00            |
+| amount      | double precision | 3.5  | 9.0 | 4             | 6.0  | 2.48327740429189   | 4.25 | 5.75 | 7.5  | 4     | 0.00            |
++-------------+------------------+------+-----+---------------+------+--------------------+------+------+------+-------+-----------------+
+```
+
+## Prepared statements
+
+A prepared statement lasts for the session that made it.
+
+### PREPARE and EXECUTE
+
+`PREPARE p (type) AS statement` names a statement, with `$1`, `$2` and so on where the values go.
+`EXECUTE p (value)` runs it with those values, as many times as you like.
+
+**When to use it:** the same query runs many times with different values, and you want to write it once.
+
+```sql
+-- The orders with more than a number of items, prepared with a number to fill in
+PREPARE busy_since (INT) AS
+SELECT item, qty
+FROM orders
+WHERE qty > $1
+ORDER BY id;
+
+-- Run it with 1
+EXECUTE busy_since (1);
+```
+
+```text
++------+-----+
+| item | qty |
++------+-----+
+| tea  | 2   |
+| pie  | 3   |
++------+-----+
+```
+
+### DEALLOCATE
+
+`DEALLOCATE p` forgets a prepared statement by its name. `DEALLOCATE ALL` forgets every one of the session's.
+
+**When to use it:** a script has finished with a prepared statement, and its name should be free again.
+
+```sql
+-- Prepare the statement, then forget it
+PREPARE busy_since (INT) AS
+SELECT item, qty
+FROM orders
+WHERE qty > $1;
+
+-- Forget the statement, so its name is free
+DEALLOCATE busy_since;
+```
+
+After the `DEALLOCATE`, `EXECUTE busy_since` is refused, since the name is gone.
+
+## Whole jobs
+
+### Report in one zone, with a threshold
+
+A report sets its zone and its threshold, then reads its rows. Its times come out in the zone of its readers.
+
+```sql
+-- Show the report's times in Singapore's zone
+SET TIME ZONE 'Asia/Singapore';
+
+-- A threshold for the report, declared once
+DECLARE $min INT = 1;
+
+-- The orders above the threshold, with their times
+SELECT id, item, qty, TIMESTAMPTZ '2026-10-01T00:00:00Z' AS placed
+FROM orders
+WHERE qty > $min
+ORDER BY id;
+```
+
+```text
++----+------+-----+---------------------------+
+| id | item | qty | placed                    |
++----+------+-----+---------------------------+
+| 1  | tea  | 2   | 2026-10-01T08:00:00+08:00 |
+| 4  | pie  | 3   | 2026-10-01T08:00:00+08:00 |
++----+------+-----+---------------------------+
+```
+
+## Good to know
+
+- A session lasts as long as its connection. Over HTTP, each request is a session of its own, unless it sends an
+  `x-pondra-session` header. So a `SET` and the query that needs it go in one request, as the examples here do.
+- A session can start with its settings. A Postgres client gives them in its connection
+  (`PGOPTIONS='-c timezone=Asia/Tokyo' psql …`), and Python with `pondra.connect(target, settings={…})`.
+- A setting that a session can't set is refused. `SET memory_gb = 4` is refused with `55P02`, since a node's
+  memory is set when it starts.
+- A `SET` inside a transaction is undone by `ROLLBACK`. `SET LOCAL` sent alone, with no transaction open, changes
+  nothing, and says so with a warning (`25P01`).
+- A view or a task keeps the names it was made with: one made under `USE crm` still reads `crm`'s tables from another
+  schema.
+- `DISCARD ALL` clears the session's settings, prepared statements, variables and temporary tables. It is refused
+  inside a transaction. `DISCARD TEMP` drops only the temporary tables, views and functions, `DISCARD SEQUENCES` the
+  sequences' `currval` and `lastval`, and `DISCARD PLANS` does nothing here, since each statement is planned as it runs.
+- Any other Postgres 16 setting a session may set is kept and shown by `SHOW`. One only a server sets, such as
+  `shared_buffers`, is refused (`55P02`), and so is a name no setting has (`42704`).
+- `SHOW threads` answers the number of parts a query runs in, which depends on the node's cores. Its value is not the
+  same on every machine.
+
+## Related
+
+- [Scripts and variables](/pondra/guides/scripts/#variables): how variables are used, with more examples.
+- [System tables](/pondra/sql/system-tables/#settings): `pondra.settings`, where each setting is listed with what it does.
+- [Table options](/pondra/sql/table-options/): the options a table is made with, including its default formats.

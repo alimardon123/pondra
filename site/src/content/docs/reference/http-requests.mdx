@@ -1,0 +1,366 @@
+---
+title: Sign-in, answers and errors
+description: What every HTTP request to a Pondra node can carry, the form of its answer, and what its status and headers say.
+---
+
+The same rules hold for every path of the [HTTP API](/pondra/reference/http/). This page has them: who a request is from, how its
+values and its session go with it, what form the answer takes, and how to tell what went wrong.
+
+The examples use this table:
+
+```bash
+curl -s localhost:8080/sql \
+  -d "CREATE TABLE events (who VARCHAR, amount BIGINT)"
+curl -s localhost:8080/sql \
+  -d "INSERT INTO events VALUES ('ann', 5), ('bo', 7)"
+```
+
+## Say who you are
+
+A node that listens on its own machine only, and was started without tokens, is open. Any other node asks each
+request for a token:
+
+```bash norun
+curl -s localhost:8080/sql \
+  -H "Authorization: Bearer $PONDRA_TOKEN" \
+  -d "SELECT 1 AS one"
+```
+
+A token comes from one of these:
+
+| Where it comes from | What it is for |
+|---|---|
+| `--read-token`, `--write-token` and `--admin-token`, or the `PONDRA_*_TOKEN` variables | programs that you run yourself: one token for each role |
+| [`CREATE USER`](/pondra/sql/grant/) | a person or a program with rights of its own |
+| [`POST /login`](/pondra/reference/http/#sign-in) | a session for a user's name and password, which ends by itself |
+| an [identity provider](/pondra/guides/single-sign-on/) | people who sign in with your company's accounts |
+
+### Roles
+
+A token has a role, and a role may do all that the ones before it may. The pages of the API name the role each path
+needs. A user's [grants](/pondra/guides/security/) say more closely which tables that covers.
+
+| Role | May |
+|---|---|
+| none | ask whether the node is well, see who it is, sign in, and open the console's page |
+| read | run queries, look up keys, watch tables, read files and metrics |
+| write | also add and change rows, store files, and commit to the Iceberg catalog |
+| admin | also make and drop things, copy tables out to files, run Python, and apply a project |
+
+A token with too few rights gets `403`. No token, or a wrong one, gets `401`.
+
+### Over TLS
+
+A node with a certificate takes `https://` on the same port. It then refuses plain `http://` from another machine, with
+`403` and the reason. `PONDRA_TLS=optional` lets both in. See [TLS](/pondra/guides/security/#tls).
+
+## Send values apart from the SQL
+
+Write `$name` in the SQL, and send the values beside it as JSON. A value sent this way can never be read as SQL.
+
+**When to use it:** always, for a value that comes from a person or another program.
+
+```bash
+curl -s localhost:8080/sql \
+  -H 'content-type: application/json' \
+  -d '{"sql": "SELECT * FROM events WHERE amount > $min",
+       "params": {"min": 5}}'
+```
+
+```text
+[{"who":"bo","amount":7}]
+```
+
+A number keeps all the digits it is sent with, up to 76. For a type that JSON doesn't have, send an expression in SQL, such as
+`{"day": {"sql": "DATE '2026-09-27'"}}`.
+
+## Choose the form of the answer
+
+Add `?format=` to [`POST /sql`](/pondra/reference/http/#run-sql). Each example asks for the same two rows.
+
+| Format | What it is | For |
+|---|---|---|
+| [`json`](#json) | a list of objects | programs: this is the one you get if you say nothing |
+| [`table`](#table) | text in columns | reading in a terminal |
+| [`csv`, `tsv`](#csv-and-tsv) | a file with commas or tabs | spreadsheets |
+| [`ndjson`](#ndjson) | an object on each line | programs that read as the rows come |
+| [`parquet`, `xlsx`](#parquet-and-xlsx) | a file to keep | other tools, Excel |
+| [`arrow`](#arrow) | an Arrow stream | pandas, Polars and DuckDB |
+| [`typed`](#typed) | columns with their types, and rows in pages | a page that shows a grid |
+| [`agent`](#agent) | the same, cut to a size | an AI agent |
+
+### json
+
+```bash
+curl -s localhost:8080/sql -d "SELECT * FROM events ORDER BY who"
+```
+
+```text
+[{"who":"ann","amount":5},{"who":"bo","amount":7}]
+```
+
+A column that is null in a row is left out of its object. A `NaN` or an infinity is `null`, since JSON has no number
+for it. A map keeps all its entries, and its keys are written as text.
+
+A statement that isn't a query answers one object, such as `{"rows":2}`. When you send several statements, they run in order
+and you get the last one's answer.
+
+### table
+
+```bash
+curl -s 'localhost:8080/sql?format=table' -d "SELECT * FROM events ORDER BY who"
+```
+
+```text
++-----+--------+
+| who | amount |
++-----+--------+
+| ann | 5      |
+| bo  | 7      |
++-----+--------+
+```
+
+### csv and tsv
+
+```bash
+curl -s 'localhost:8080/sql?format=csv' -d "SELECT * FROM events ORDER BY who"
+```
+
+```text
+who,amount
+ann,5
+bo,7
+```
+
+A null is an empty field, an empty text is `""`, and bytes are written `\x00ff`, as Postgres writes them.
+
+### ndjson
+
+```bash
+curl -s 'localhost:8080/sql?format=ndjson' -d "SELECT * FROM events ORDER BY who"
+```
+
+```text
+{"who":"ann","amount":5}
+{"who":"bo","amount":7}
+```
+
+### parquet and xlsx
+
+```bash
+curl -s 'localhost:8080/sql?format=parquet' -o events.parquet \
+  -d "SELECT * FROM events ORDER BY who"
+curl -s 'localhost:8080/sql?format=xlsx' -o events.xlsx \
+  -d "SELECT * FROM events ORDER BY who"
+```
+
+A workbook has one sheet, with the names in bold, and at most 1,048,575 rows.
+
+### arrow
+
+```python
+import urllib.request
+import pyarrow as pa
+
+# Ask for Arrow, and read it as it comes
+request = urllib.request.Request(
+    "http://localhost:8080/sql?format=arrow",
+    b"SELECT * FROM events ORDER BY who",
+)
+table = pa.ipc.open_stream(urllib.request.urlopen(request)).read_all()
+print(table.num_rows, table.column_names)
+```
+
+```text
+2 ['who', 'amount']
+```
+
+### typed
+
+```bash
+curl -s 'localhost:8080/sql?format=typed' -d "SELECT * FROM events ORDER BY who"
+```
+
+```text
+{"columns":[{"name":"who","type":"Utf8","sql":"text"},{"name":"amount","type":"Int64","sql":"bigint"}],"rows":[["ann",5],["bo",7]],"total":2,"pages":"fe6a2250…"}
+```
+
+- `columns` has each column's Arrow type and its SQL type. Each row is a list in that order, so two columns may share a name.
+- `rows` is the first page: 10,000 rows, or as many as `&rows=` says, up to 100,000. `total` counts them all.
+- `pages` is the id to read [the next pages](#read-a-long-answer-in-pages) by. It is `null` when the answer is too big to keep.
+- Decimals, and whole numbers past 2^53, come as text with all their digits, because JavaScript can't hold them exactly.
+
+### agent
+
+```bash
+curl -s 'localhost:8080/sql?format=agent' -d "SELECT * FROM events ORDER BY who"
+```
+
+```text
+{"columns":[{"name":"who","type":"text"},{"name":"amount","type":"bigint"}],"rows":[["ann",5],["bo",7]],"total":2}
+```
+
+The rows stop at the setting `agent_answer_bytes`, 32 KiB unless you change it. `next` then says where to go on, and `pages`
+is the id to ask with. `cut` is there when the user is held to a number of rows, and `total` counts only those.
+
+## Read a long answer
+
+An answer of 1 MB or more comes in pieces, as the node writes it, so neither side holds all of it. This is so for `json`, `csv`,
+`tsv`, `ndjson` and `arrow`, and `PONDRA_STREAM_MB` changes the size.
+
+### Know that it is whole
+
+If the query fails after its first piece, the node cuts the connection, so a program never takes half an answer for a
+whole one. Send `TE: trailers` to be told why instead. The body then ends as usual, and these come after it:
+
+| Trailer | What it says |
+|---|---|
+| `x-pondra-sqlstate` | `00000` for a whole answer, or the [error's code](/pondra/reference/errors/) |
+| `x-pondra-error` | the error's words, as a JSON string |
+| `x-pondra-notices` | what was printed after the first piece |
+
+### Read a long answer in pages
+
+`typed` and `agent` give an id in `pages`. Ask by it for any part of the same answer. The query doesn't run again.
+
+**When to use it:** a page that shows a grid, and reads more rows as someone scrolls.
+
+```python
+import json, urllib.request
+
+
+# Read a URL as JSON, with SQL as its body if there is any
+def ask(path, sql=None):
+    url = "http://localhost:8080" + path
+    return json.load(urllib.request.urlopen(url, sql and sql.encode()))
+
+
+# The first page of the rows, then a later one
+first = ask("/sql?format=typed", "SELECT value AS n FROM range(0, 25000)")
+more = ask(f"/sql/pages/{first['pages']}?from=20000&rows=10000")
+print(first["total"], len(first["rows"]), len(more["rows"]), more["rows"][0])
+```
+
+```text
+25000 10000 5000 [20000]
+```
+
+A node keeps answers for 20 minutes after they were last read, and 256 MB of them in all (`PONDRA_PAGES_MB`). After that it
+answers `410`: run the query again. The id is random, so only who was sent the answer knows it.
+
+## Keep a session
+
+Requests that carry the same `x-pondra-session` share temporary tables, settings, a transaction and Python's variables. Choose the
+id yourself: 8 to 128 letters, digits, `-` or `_`.
+
+**When to use it:** several requests must be one transaction, or use the same temporary table.
+
+```bash
+# One transaction over three requests
+S="x-pondra-session: my-session-1"
+curl -s -H "$S" localhost:8080/sql -d "BEGIN"; echo
+curl -s -H "$S" localhost:8080/sql \
+  -d "UPDATE events SET amount = 6 WHERE who = 'ann'"; echo
+curl -s -H "$S" localhost:8080/sql -d "COMMIT"; echo
+
+# End the session, and what it holds
+curl -s -X DELETE localhost:8080/sessions/my-session-1
+```
+
+```text
+{"transaction":"begin"}
+{"rows":1,"updated":1,"deleted":0,"inserted":0}
+{"transaction":"commit"}
+{"ended":true}
+```
+
+A session lives on one node, which says so with `x-pondra-session: held` in its answers. Keep to that node while it does.
+Then send `x-pondra-held: 1` too: if the node has lost the session since, it refuses the request with the code `08006`, before it
+runs anything. Without that header it would start an empty session. Go on with a new id. Pondra's own clients do all this for you.
+
+## Retry a write safely
+
+Name the write with `job`. If the answer is lost and you send it again, it changes nothing the second time.
+
+**When to use it:** any write from a program that retries.
+
+```bash
+curl -s 'localhost:8080/sql?job=nov-1' -d "INSERT INTO events VALUES ('cy', 3)"; echo
+curl -s 'localhost:8080/sql?job=nov-1' -d "INSERT INTO events VALUES ('cy', 3)"
+```
+
+```text
+{"rows":1}
+{"duplicate":true}
+```
+
+A name is remembered for 64 days (`PONDRA_LOAD_RETENTION_SECS`). Don't start one with `auto-`: the clients make names of that kind, and those
+are forgotten sooner. Rows that you [append](/pondra/reference/http/#write-rows) have a count of their own for this, `producer` and `seq`.
+
+## Read what was printed
+
+What a script or a procedure prints comes in the header `x-pondra-notices`, as a JSON list of lines.
+
+```bash
+curl -s -i localhost:8080/sql \
+  -d "BEGIN RAISE NOTICE 'half way'; END;" | grep x-pondra-notices
+```
+
+```text
+x-pondra-notices: ["half way"]
+```
+
+## Read an error
+
+The status says what kind of error it is, and the body says it in words. Two headers are for programs:
+`x-pondra-sqlstate` is the [error code](/pondra/reference/errors/), and `x-pondra-position` is the place in the text, counted in characters from 1.
+
+```bash
+curl -s -i localhost:8080/sql -d "SELECT 1 FORM t" | grep -v "^date\|^transfer"
+```
+
+```text
+HTTP/1.1 400 Bad Request
+content-type: text/plain; charset=utf-8
+x-pondra-sqlstate: 42601
+x-pondra-position: 15
+
+syntax error: Expected: end of statement, found: t at Line: 1, Column: 15
+```
+
+A syntax error always has a position. So does a table, column or function that isn't there, when the statement runs just as you sent it, with no
+view, macro or parameter in it. In a script the position counts from the start of the script.
+
+### Every status
+
+A status of `4xx` is a mistake in the request, `503` is worth another try, and `500` is a fault in the node.
+
+| Status | When | What to do |
+|---|---|---|
+| `200` | it worked | |
+| `204` | it worked, and there is nothing to show | |
+| `304` | a file of the console that you have already | use yours |
+| `400` | the statement or a value is wrong, or a rule of the table refuses it | read the message |
+| `401` | no token, a wrong one, or a wrong password | sign in |
+| `403` | too few rights, or plain `http://` to a node with a certificate | ask for the [grant](/pondra/sql/grant/), or use `https://` |
+| `404` | no such table, column, file, database or path | check the name |
+| `409` | it is there already, or two changes met | for the code `40001`, run the transaction again |
+| `410` | the rest of a long answer is no longer kept | run the query again |
+| `412` | someone saved the file since you read it | read it again |
+| `413` | a body over 1 GiB, or one that unpacks to more than the node's memory for queries | send it in parts |
+| `415` | a JSON body with no `content-type: application/json` | add the header |
+| `422` | a JSON body without a field that is needed | the message names it |
+| `429` | too many queries at once, or ten wrong passwords in a minute | wait, and try again |
+| `500` | a fault in the node | tell us, with the message |
+| `501` | not supported | the message says what to use |
+| `502` | the database behind this server doesn't answer | try again, then see its log |
+| `503` | the node is starting, stopping or cut off from its bucket, or the query ran out of time or memory | try again, here or on another node |
+
+A node that is stopping, or can't reach its bucket, also sends `Retry-After: 1`. Send the request to another node.
+[`GET /ready`](/pondra/reference/http/#health-and-metrics) says which of these it is.
+
+## Related
+
+- [HTTP API](/pondra/reference/http/): each path, with its options.
+- [Error codes](/pondra/reference/errors/): every code, and how to catch one in each language.
+- [Python](/pondra/reference/python/) and [JavaScript](/pondra/reference/javascript/): clients that do all of this for you.

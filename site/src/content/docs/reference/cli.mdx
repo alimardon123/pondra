@@ -162,7 +162,7 @@ checks, and a node that listens beyond it (`--addr`, `--pg`, `--kafka` or `--fli
 address) is never open: its leader makes the lake's first user, `pondra`, before it serves anyone,
 and prints its token once on standard error. `pondra token` makes another. [A folder of lakes](#a-folder-of-lakes)
 on the network is refused until a token is set. A lake served with tokens once asks for a sign-in from then on, on a node started without them too. A flag beats its environment
-variable. See [HTTP](/pondra/reference/http/#roles) for what each role may do. Prefer the
+variable. See [HTTP](/pondra/reference/http-requests/#roles) for what each role may do. Prefer the
 environment: a flag shows in the process list.
 
 ### TLS
@@ -414,7 +414,7 @@ pondra run report.sql shell-lake --day 2026-09-27
 ```
 
 A file that declares its parameters (`DECLARE PARAMETER $day DATE = current_date - 1;`, with what each
-means in the comment above it: see [Variables](/pondra/sql/statements/#variables)) says so with
+means in the comment above it: see [Variables](/pondra/sql/scripting/)) says so with
 `--help`, and a value given replaces the default, cast to its type:
 
 ```bash
@@ -577,5 +577,8 @@ pondra catalog --dir shell-lake t/ | cut -c1-40
 ```
 
 ```text
-t/orders {"columns":[["am
+t/orders {"list":[[["id","Int64"],["amou
+t/pondra$audit {"list":[[["at","Timestam
+t/pondra$history {"list":[[["at","Timest
+t/pondra$monitors {"list":[[["table_name
 ```

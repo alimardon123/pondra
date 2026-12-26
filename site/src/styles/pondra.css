@@ -137,6 +137,11 @@ h1#_top { letter-spacing: -0.04em; font-weight: 600; line-height: 1.08; text-wra
 .sidebar-content [open] > summary .caret { transform: rotate(90deg); }
 .sidebar-content ul { list-style: none; margin: 0.15rem 0 0.6rem 1.2rem; padding: 0 0 0 0.6rem; border-inline-start: 1px solid var(--site-line); }
 .sidebar-content li { margin: 0; padding: 0; border: 0; }
+/* (a group inside a group is a heading over its pages, not a second row to open) */
+.sidebar-content ul summary { padding: 0.5rem 0.65rem 0.2rem; }
+.sidebar-content ul summary .large { font-size: 0.8125rem; font-weight: 500; color: var(--sl-color-white); }
+.sidebar-content ul summary .caret { display: none; }
+.sidebar-content ul ul { margin: 0 0 0.35rem; padding: 0; border: 0; }
 .sidebar-content a { display: block; padding: 0.4rem 0.65rem; border-radius: 0.5rem; font-size: 0.9rem; color: var(--sl-color-gray-3); }
 .sidebar-content a:hover { color: var(--sl-color-white); }
 .sidebar-content a[aria-current='page'],

@@ -202,7 +202,7 @@ BACKUP DATABASE TO 'backups/features';
 ```
 
 ### Health and metrics
-`/healthz` answers while the process runs, `/ready` while the node serves, `/metrics` in Prometheus format, and `/stats` in JSON says the node's role, term and leader. [HTTP API](/pondra/reference/http/#the-server)
+`/healthz` answers while the process runs, `/ready` while the node serves, `/metrics` in Prometheus format, and `/stats` in JSON says the node's role, term and leader. [HTTP API](/pondra/reference/http/#health-and-metrics)
 
 ```bash
 # Liveness: the process is running
@@ -345,7 +345,7 @@ ALTER TABLE staging DROP COLUMN note;
 ```
 
 ### CREATE OR ALTER TABLE
-`CREATE OR ALTER TABLE` makes a table, or brings the one already there to this definition without losing a row, so a project's files can run again and again. [SQL statements](/pondra/sql/statements/#every-kind-of-object)
+`CREATE OR ALTER TABLE` makes a table, or brings the one already there to this definition without losing a row, so a project's files can run again and again. [CREATE TABLE](/pondra/sql/create-table/#create-or-alter)
 
 ```sql
 -- Make the table, or bring it to this definition
@@ -382,7 +382,7 @@ SELECT * FROM crm.products;
 ```
 
 ### UNIQUE
-`UNIQUE` refuses a second row with the same value, from any node and any door, with Postgres's code `23505`. [SQL statements](/pondra/sql/statements/#tables)
+`UNIQUE` refuses a second row with the same value, from any node and any door, with Postgres's code `23505`. [CREATE TABLE](/pondra/sql/create-table/#unique)
 
 ```sql
 -- Each email can sign up once
@@ -392,7 +392,7 @@ INSERT INTO crm.signups VALUES (1, 'ann@example.com');
 ```
 
 ### Foreign keys
-`REFERENCES` refuses a row whose parent isn't there, and a parent's delete that would leave one behind (`23503`), with Postgres's `ON DELETE` and `ON UPDATE` actions. `NOT ENFORCED` keeps the key as a note. [SQL statements](/pondra/sql/statements/#tables)
+`REFERENCES` refuses a row whose parent isn't there, and a parent's delete that would leave one behind (`23503`), with Postgres's `ON DELETE` and `ON UPDATE` actions. `NOT ENFORCED` keeps the key as a note. [CREATE TABLE](/pondra/sql/create-table/#references)
 
 ```sql
 -- An author, and a book that points at the author
@@ -410,7 +410,7 @@ INSERT INTO crm.books VALUES (10, 1);
 ```
 
 ### Sequences and identity columns
-`CREATE SEQUENCE` hands out each number once across the cluster, and an identity column takes the next number for every row that leaves it out. [SQL statements](/pondra/sql/statements/#sequences-and-identity-columns)
+`CREATE SEQUENCE` hands out each number once across the cluster, and an identity column takes the next number for every row that leaves it out. [CREATE INDEX, SEQUENCE and TYPE](/pondra/sql/create-index/#sequences)
 
 ```sql
 -- A sequence that counts up by ten from 1000
@@ -429,7 +429,7 @@ SELECT nextval('signup_no') AS n;
 ```
 
 ### Enum types
-`CREATE TYPE … AS ENUM` makes a type whose column holds only its labels, and every way of writing rows refuses any other value. [SQL statements](/pondra/sql/statements/#enum-types)
+`CREATE TYPE … AS ENUM` makes a type whose column holds only its labels, and every way of writing rows refuses any other value. [CREATE INDEX, SEQUENCE and TYPE](/pondra/sql/create-index/#enum-types)
 
 ```sql
 -- A type with three labels
@@ -444,7 +444,7 @@ INSERT INTO crm.readings VALUES
 ```
 
 ### Indexes
-`CREATE INDEX` keeps an index as an object you can list and describe. Nothing is built for it: the files already keep each column's range, and `CLUSTER BY` keeps those ranges narrow. [SQL statements](/pondra/sql/statements/#indexes)
+`CREATE INDEX` keeps an index as an object you can list and describe. Nothing is built for it: the files already keep each column's range, and `CLUSTER BY` keeps those ranges narrow. [CREATE INDEX, SEQUENCE and TYPE](/pondra/sql/create-index/)
 
 ```sql
 -- An index on the name column
@@ -457,7 +457,7 @@ WHERE kind = 'index';
 ```
 
 ### Comments
-`COMMENT ON` describes a table, a column or any other object, and the comment follows a rename and goes with a drop. [SQL statements](/pondra/sql/statements/#every-kind-of-object)
+`COMMENT ON` describes a table, a column or any other object, and the comment follows a rename and goes with a drop. [COMMENT, tags and SHOW CREATE](/pondra/sql/comment/)
 
 ```sql
 -- Describe the table and one of its columns
@@ -466,7 +466,7 @@ COMMENT ON COLUMN prices.price IS 'in euros';
 ```
 
 ### SHOW CREATE
-`SHOW CREATE TABLE` gives the statements that make a table again, its comments included, so a copy can be made from it. [SQL statements](/pondra/sql/statements/#every-kind-of-object)
+`SHOW CREATE TABLE` gives the statements that make a table again, its comments included, so a copy can be made from it. [COMMENT, tags and SHOW CREATE](/pondra/sql/comment/)
 
 ```sql
 SHOW CREATE TABLE prices;
@@ -503,7 +503,7 @@ ORDER BY person;
 ```
 
 ### Temporary tables
-`CREATE TEMP TABLE` makes a table that only your session sees, held in the node's memory, and it goes when the session ends. [SQL statements](/pondra/sql/statements/#views)
+`CREATE TEMP TABLE` makes a table that only your session sees, held in the node's memory, and it goes when the session ends. [CREATE TABLE](/pondra/sql/create-table/#temp)
 
 ```python
 # A table that only this session sees
@@ -903,7 +903,7 @@ ORDER BY place;
 
 ### FROM-first queries
 
-`FROM t` alone is `SELECT * FROM t`, and `FROM t SELECT …` names the columns first, as DuckDB writes it. [SQL statements](/pondra/sql/statements/#queries)
+`FROM t` alone is `SELECT * FROM t`, and `FROM t SELECT …` names the columns first, as DuckDB writes it. [SELECT](/pondra/sql/select/)
 
 ```sql
 -- Totals per item, biggest first
@@ -967,7 +967,7 @@ SELECT item FROM sales USING SAMPLE 2 ROWS;
 
 ### GROUP BY ALL
 
-`GROUP BY ALL` groups by every column the query doesn't aggregate, so you don't list them twice. [SQL statements](/pondra/sql/statements/#queries)
+`GROUP BY ALL` groups by every column the query doesn't aggregate, so you don't list them twice. [SELECT](/pondra/sql/select/)
 
 ```sql
 -- Group by the columns that are not summed
@@ -988,7 +988,7 @@ FROM spark_sql('SELECT floor(-2.5) AS f, substring("Spark SQL", -3) AS s') s;
 
 ### ASOF JOIN
 
-Each row gets the other table's row as it was at that moment: here the latest quote at or before each trade. [SQL statements](/pondra/sql/statements/#queries)
+Each row gets the other table's row as it was at that moment: here the latest quote at or before each trade. [JOIN](/pondra/sql/join/#asof-join)
 
 ```sql
 -- Quotes, then trades
@@ -1050,7 +1050,7 @@ print(db.sql(query, min=4).rows())
 
 ### Variables
 
-`DECLARE $day DATE = …` holds one value for the statements after it, in a session or a script, and `$day` is bound wherever it is used. [SQL statements](/pondra/sql/statements/#variables)
+`DECLARE $day DATE = …` holds one value for the statements after it, in a session or a script, and `$day` is bound wherever it is used. [DO and scripting](/pondra/sql/scripting/)
 
 ```sql
 -- A day variable, starting on 2026-09-29
@@ -1067,7 +1067,7 @@ WHERE day = $day;
 
 ### USE and the search path
 
-`USE desk` makes a schema the session's, so a name with one part is looked up there first; `SET search_path` is the same setting in Postgres's words. [SQL statements](/pondra/sql/statements/#settings-and-prepared-statements)
+`USE desk` makes a schema the session's, so a name with one part is looked up there first; `SET search_path` is the same setting in Postgres's words. [SET, SHOW and PREPARE](/pondra/sql/set/)
 
 ```sql
 -- A schema, and a bids table in it
@@ -1085,7 +1085,7 @@ SELECT count(*) AS n FROM bids;
 
 ### Transactions
 
-`BEGIN` … `COMMIT` makes several statements one commit, all or nothing. A transaction runs as `READ COMMITTED` with row locks, as in Postgres: a statement waits for a row another transaction is changing. `REPEATABLE READ` reads one snapshot and refuses a conflicting commit with `40001`. Savepoints work inside one, and so does DDL: a `CREATE` or an `ALTER` goes with a `ROLLBACK`. [Change rows](/pondra/guides/change-rows/#transactions)
+`BEGIN` … `COMMIT` makes several statements one commit, all or nothing. A transaction runs as `READ COMMITTED` with row locks, as in Postgres: a statement waits for a row another transaction is changing. `REPEATABLE READ` reads one snapshot and refuses a conflicting commit with `40001`. Savepoints work inside one, and so does DDL: a `CREATE` or an `ALTER` goes with a `ROLLBACK`. [Change rows](/pondra/guides/transactions/)
 
 ```sql
 -- Two accounts, and a transfer of 30 between them
@@ -1179,7 +1179,7 @@ LIMIT 5;
 
 ### Session settings
 
-`SET datafusion.…` changes one of DataFusion's options for the session's queries, and each name and value is checked as it is set. `SET language = 'spark'` makes Spark SQL the session's language. [SQL statements](/pondra/sql/statements/#settings-and-prepared-statements)
+`SET datafusion.…` changes one of DataFusion's options for the session's queries, and each name and value is checked as it is set. `SET language = 'spark'` makes Spark SQL the session's language. [SET, SHOW and PREPARE](/pondra/sql/set/)
 
 ```sql
 -- Spark SQL is the session's language from now on
@@ -1195,7 +1195,7 @@ Change rows in place, follow every change, and read, restore, clone, drop and br
 
 ### Update and delete rows
 
-`UPDATE` and `DELETE` change the rows that match; nothing is rewritten, and the old version is hidden from every read. [Change rows](/pondra/guides/change-rows/#update-and-delete-rows)
+`UPDATE` and `DELETE` change the rows that match; nothing is rewritten, and the old version is hidden from every read. [Change rows](/pondra/guides/change-rows/#change-the-rows-that-match)
 
 ```sql
 -- Stock with a count for each sku
@@ -1229,7 +1229,7 @@ WHEN NOT MATCHED THEN INSERT VALUES (s.sku, s.qty, 'from a list');
 
 ### Update or delete with a join
 
-`UPDATE … FROM` and `DELETE … USING` join the table to another one, as in Postgres. An `UPDATE` that matches one row twice is refused. [Change rows](/pondra/guides/change-rows/#update-or-delete-with-another-table)
+`UPDATE … FROM` and `DELETE … USING` join the table to another one, as in Postgres. An `UPDATE` that matches one row twice is refused. [Change rows](/pondra/guides/change-rows/#change-rows-from-another-table)
 
 ```sql
 -- Apply each delta to its account
@@ -1246,7 +1246,7 @@ WHERE accounts.id = gone.id;
 
 ### Insert or update on a key
 
-`INSERT … ON CONFLICT (key)` decides what a row does when its key is already there: `DO UPDATE SET` changes the row that is there, and `DO NOTHING` skips the new one. [Change rows](/pondra/guides/change-rows/#insert-or-update-on-a-key)
+`INSERT … ON CONFLICT (key)` decides what a row does when its key is already there: `DO UPDATE SET` changes the row that is there, and `DO NOTHING` skips the new one. [Change rows](/pondra/guides/change-rows/#add-a-row-or-change-the-one-that-is-there)
 
 ```sql
 -- Add 20 to account 3, or open it with 20
@@ -1263,7 +1263,7 @@ SELECT * FROM accounts ORDER BY id;
 
 ### Rows a write gives back
 
-`INSERT`, `UPDATE` and `DELETE` take `RETURNING`, which answers with the rows they wrote or took out, at every door. [SQL statements](/pondra/sql/statements/#returning)
+`INSERT`, `UPDATE` and `DELETE` take `RETURNING`, which answers with the rows they wrote or took out, at every door. [INSERT](/pondra/sql/insert/#returning)
 
 ```sql
 -- Add 1, and return the row as it was written
@@ -1275,7 +1275,7 @@ RETURNING id, balance;
 
 ### Empty a table
 
-`TRUNCATE` deletes every row and keeps the table, its columns and its options. [Change rows](/pondra/guides/change-rows/#empty-a-table)
+`TRUNCATE` deletes every row and keeps the table, its columns and its options. [Change rows](/pondra/sql/delete/#truncate)
 
 ```sql
 -- Remove every row of trades
@@ -1287,7 +1287,7 @@ SELECT count(*) AS n FROM trades;
 
 ### Change rows once
 
-A job id makes a change safe to retry: a second statement with the same id changes nothing and answers `duplicate`. [Change rows](/pondra/guides/change-rows/#change-rows-exactly-once)
+A job id makes a change safe to retry: a second statement with the same id changes nothing and answers `duplicate`. [Change rows](/pondra/guides/change-rows/#change-once-even-when-you-retry)
 
 ```python
 # The change, as SQL
@@ -1302,7 +1302,7 @@ print(db.sql(bump, job="restock-2026-10-11"))
 
 ### Follow changes
 
-The change feed streams every change to a table as it commits, each row with `_change_type` (`insert`, `update_preimage`, `update_postimage`, `delete`); `changes=True` adds the updates and deletes. [Change rows](/pondra/guides/change-rows/#follow-the-changes)
+The change feed streams every change to a table as it commits, each row with `_change_type` (`insert`, `update_preimage`, `update_postimage`, `delete`); `changes=True` adds the updates and deletes. [Change rows](/pondra/guides/follow-changes/)
 
 ```python
 import itertools
@@ -1401,7 +1401,7 @@ Views that stay current as rows arrive: any query, windows and sessions by event
 
 ### Views kept current
 
-A materialized view is any query the node keeps current as rows arrive. Most take each write in the same commit as the rows, so a read never lags the table; a few, such as this top two, catch up a moment after the commit. [Views kept current](/pondra/guides/views/#keep-a-query-up-to-date)
+A materialized view is any query the node keeps current as rows arrive. Most take each write in the same commit as the rows, so a read never lags the table; a few, such as this top two, catch up a moment after the commit. [Keep a view current](/pondra/guides/views/#make-a-view)
 
 ```sql
 -- Clicks, and a view of the two biggest
@@ -1427,7 +1427,7 @@ LIMIT 2;
 
 ### GROUP BY views
 
-A grouped view keeps one running row per group, updated by every commit, and any number of nodes add to it at once. [Views kept current](/pondra/guides/views/#keep-a-query-up-to-date)
+A grouped view keeps one running row per group, updated by every commit, and any number of nodes add to it at once. [Keep a view current](/pondra/guides/views/#make-a-view)
 
 ```sql
 -- Clicks per user, with a count and a total
@@ -1642,7 +1642,7 @@ FROM brokers.ledger;
 
 ### Live queries
 
-`db.live(query)` answers now, and again each time a commit changes what the query reads; it stops when you close it, and nothing runs on the node after that. [Views kept current](/pondra/guides/views/#live-queries)
+`db.live(query)` answers now, and again each time a commit changes what the query reads; it stops when you close it, and nothing runs on the node after that. [Views kept current](/pondra/guides/live-queries/)
 
 ```python
 # A live count, printed now and after each change
@@ -1661,7 +1661,7 @@ live.close()
 
 ### Streaming tasks
 
-A task runs any SQL over each commit's new rows and appends its result to a target table, exactly once; here it keeps each user's running total in `daily`. [Views kept current](/pondra/guides/views/#tasks-any-streaming-sql)
+A task runs any SQL over each commit's new rows and appends its result to a target table, exactly once; here it keeps each user's running total in `daily`. [A task that follows a table](/pondra/sql/create-task/#a-task-that-follows-a-table)
 
 ```bash
 # A table for each user's running total
@@ -1802,7 +1802,7 @@ ORDER BY id;
 
 ### Macros
 
-A macro is DuckDB's name for a SQL function, and DuckDB's `CREATE MACRO` runs as it is. [SQL statements](/pondra/sql/statements/#functions-procedures-and-tasks)
+A macro is DuckDB's name for a SQL function, and DuckDB's `CREATE MACRO` runs as it is. [CREATE FUNCTION](/pondra/sql/create-function/)
 
 ```sql
 -- A macro: one number as a percent of another
@@ -2236,7 +2236,7 @@ SQL
 
 ### External tables
 
-`CREATE EXTERNAL TABLE` gives files a table's name without copying them, and an `INSERT` into a folder writes a new file there. [SQL statements](/pondra/sql/statements/#external-tables)
+`CREATE EXTERNAL TABLE` gives files a table's name without copying them, and an `INSERT` into a folder writes a new file there. [CREATE EXTERNAL TABLE](/pondra/sql/create-external-table/)
 
 ```bash
 # A table over the folder, no files copied
@@ -2599,7 +2599,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://localhost:8080/
 
 ### One error code everywhere
 
-An error carries Postgres's SQLSTATE code on every door; over HTTP it comes in the `x-pondra-sqlstate` header. [Postgres port](/pondra/reference/postgres/#error-codes)
+An error carries Postgres's SQLSTATE code on every door; over HTTP it comes in the `x-pondra-sqlstate` header. [Postgres port](/pondra/reference/errors/)
 
 ```bash
 # The error code comes back in a header

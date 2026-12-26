@@ -170,9 +170,9 @@ restart.
   talks through Npgsql 4.0, and its ODBC connector through psqlODBC: both are tested.
 - **Indexes:** a keyed table's primary key shows as an index. `CREATE INDEX` is accepted and kept as
   an object (it shows in `pg_indexes`), but nothing is built for it: the files' column ranges do the
-  finding. See [Indexes](/pondra/sql/statements/#indexes).
+  finding. See [Indexes](/pondra/sql/create-index/).
 - **Transactions:** the statements between `BEGIN` and `COMMIT` are one commit, `READ COMMITTED`
   with row locks by default, as in Postgres (`REPEATABLE READ` refuses a conflicting `COMMIT` with
   `40001`). A failed statement fails the whole transaction: `COMMIT` then rolls it back. See
-  [Transactions](/pondra/guides/change-rows/#transactions).
+  [Transactions](/pondra/guides/transactions/).
 </Aside>

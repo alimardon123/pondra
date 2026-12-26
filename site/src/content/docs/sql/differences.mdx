@@ -1,0 +1,468 @@
+---
+title: Coming from Postgres or DuckDB
+description: Where Pondra answers a query differently from Postgres or DuckDB, by subject, with the same query run here.
+---
+
+Most queries written for Postgres or DuckDB run here as they are. Where those two answer the same query differently,
+Pondra follows Postgres, except where this page says DuckDB. Where one of them refuses a query and the other answers
+it, Pondra answers. Each section shows the query run here, then what the other two say.
+
+## Division and zero
+
+Whole numbers divide to a whole number, cut toward zero, and `//` does the same. A decimal divides to a decimal, so
+`7.0 / 2` is `3.5`. A float divided by zero is
+infinite, and `ln(0.0)` is `-inf` where `sqrt(-1.0)` is `NaN`. `sign` gives a `DOUBLE` here, as Postgres does, so
+`sign(-2.5) / 2` is `-0.5`, where DuckDB's `TINYINT` divides as a whole number.
+
+```sql
+-- Whole numbers divide to a whole number; a float over zero is infinite
+SELECT 5 / 2 AS whole, -7 / 2 AS negative, CAST(7 AS DOUBLE) / 0.0 AS infinite;
+```
+
+```text
++-------+----------+----------+
+| whole | negative | infinite |
++-------+----------+----------+
+| 2     | -3       | inf      |
++-------+----------+----------+
+```
+
+| Query | Postgres | DuckDB |
+|---|---|---|
+| `5 / 2`, `-7 / 2` | `2`, `-3` | `2.5`, `-3.5` |
+| `CAST(7 AS DOUBLE) / 0.0` | refused | `inf` |
+
+A whole number or a `DECIMAL` divided by zero is refused (`22012`), as Postgres refuses it.
+
+## Rounding
+
+A half is rounded away from zero here, as DuckDB rounds a `DOUBLE` and a `DECIMAL`. Pondra follows DuckDB in this row.
+
+```sql
+-- A half of a float rounds away from zero
+SELECT round(CAST(2.5 AS DOUBLE)) AS rounded;
+```
+
+```text
++---------+
+| rounded |
++---------+
+| 3.0     |
++---------+
+```
+
+| Query | Postgres | DuckDB |
+|---|---|---|
+| `round(CAST(2.5 AS DOUBLE))` | `2`: a half to the even neighbour | `3`: a half away from zero |
+
+`round_even(x, n)` takes a half to the even neighbour, as Postgres does.
+
+## Floats and their text
+
+A `REAL` compares as a `DOUBLE`, as Postgres does, so `CAST(0.1 AS REAL) = 0.1` is false.
+
+```sql
+-- Floats compare and print as Postgres prints them
+SELECT CAST(0.1 AS REAL) = 0.1 AS same,
+  CAST(CAST(1 AS DOUBLE) AS VARCHAR) AS text,
+  CAST(CAST('inf' AS DOUBLE) AS VARCHAR) AS infinity_text,
+  1.005::DOUBLE::NUMERIC(10, 2) AS rounded;
+```
+
+```text
++-------+------+---------------+---------+
+| same  | text | infinity_text | rounded |
++-------+------+---------------+---------+
+| false | 1.0  | Infinity      | 1.01    |
++-------+------+---------------+---------+
+```
+
+| Query | Postgres | DuckDB |
+|---|---|---|
+| `CAST(0.1 AS REAL) = 0.1` | `false` | `true` |
+| `CAST(CAST(1 AS DOUBLE) AS VARCHAR)` | `'1'` | `'1.0'` |
+| `CAST(CAST('inf' AS DOUBLE) AS VARCHAR)` | `'Infinity'` | `'inf'` |
+| `1.005::DOUBLE::NUMERIC(10, 2)` | `1.01` | `1.00` |
+
+`CAST(CAST(1 AS DOUBLE) AS VARCHAR)` reads `'1.0'` here, as DuckDB writes it. A `DOUBLE` of `1.005` becomes
+`1.01` when cast to `NUMERIC(10, 2)`, as Postgres has it. A large float's text keeps its exponent: `1e20` reads as
+`1e+20`, and `1.1::REAL::NUMERIC` is `1.1`.
+
+## Text patterns
+
+`LIKE` reads a backslash as an escape, and `SIMILAR TO` takes SQL's pattern, as Postgres does.
+
+```sql
+-- LIKE escapes a backslash; SIMILAR TO's dot is a literal dot; a dot takes a line end
+SELECT 'a_b' LIKE 'a\_b' AS like_escape,
+  'abc' SIMILAR TO 'a.c' AS similar,
+  E'a\nb' ~ 'a.b' AS dot_newline;
+```
+
+```text
++-------------+---------+-------------+
+| like_escape | similar | dot_newline |
++-------------+---------+-------------+
+| true        | false   | true        |
++-------------+---------+-------------+
+```
+
+| Query | Postgres | DuckDB |
+|---|---|---|
+| `'a_b' LIKE 'a\_b'` | `true` | `false`: no escape unless `ESCAPE` gives one |
+| `'abc' SIMILAR TO 'a.c'` | `false`: SQL's pattern, `.` is a dot | `true`: a regular expression |
+| `E'a\nb' ~ 'a.b'` | `true`: `.` takes a line end | `false` |
+
+## Word boundaries
+
+`\b` and `\y` are read as each engine reads them: `\b` is a word boundary in DuckDB, and a backspace in Postgres.
+Pondra follows DuckDB for `\b`, and Postgres for `\y`, so both queries below answer `true`.
+
+```sql
+-- \b is a word boundary here; \y is one too
+SELECT 'x' ~ '\bx' AS boundary,
+  'a b' ~ '\yb' AS word_end;
+```
+
+```text
++----------+----------+
+| boundary | word_end |
++----------+----------+
+| true     | true     |
++----------+----------+
+```
+
+| Query | Postgres | DuckDB |
+|---|---|---|
+| `'x' ~ '\bx'` | `false`: `\b` is a backspace | `true` |
+| `'a b' ~ '\yb'` | `true` | refused |
+
+## Substrings and cuts
+
+A negative start in `substring` counts from before the text in Postgres, and from the end in DuckDB. A `VARCHAR(n)`
+is cut to `n` in Postgres and kept whole in DuckDB.
+
+```sql
+-- A negative start, and a cast cut to the column's length
+SELECT substring('abcdef', -1, 3) AS from_start,
+  CAST('abcdef' AS VARCHAR(3)) AS cut;
+```
+
+```text
++------------+-----+
+| from_start | cut |
++------------+-----+
+| a          | abc |
++------------+-----+
+```
+
+| Query | Postgres | DuckDB |
+|---|---|---|
+| `substring('abcdef', -1, 3)` | `'a'` | `'f'`: from the end |
+| `CAST('abcdef' AS VARCHAR(3))` | `'abc'` | `'abcdef'` |
+
+`split_part(s, ',', 0)` is refused (`22023`) here, as in Postgres. DuckDB answers `''`.
+
+## Case
+
+Each letter is mapped on its own, and a letter never becomes two. So `lower('İ')` is `i`, as Postgres has it.
+
+```sql
+-- Each letter maps on its own, so the sharp s stays one letter
+SELECT upper('straße') AS upper_eszett;
+```
+
+```text
++--------------+
+| upper_eszett |
++--------------+
+| STRAßE       |
++--------------+
+```
+
+| Query | Postgres | DuckDB |
+|---|---|---|
+| `upper('straße')` | `'STRAßE'`: `ß` has no capital of its own | `'STRAẞE'` |
+
+## Text and booleans with ||
+
+`||` joins the text of each side, so `1 || 2` is `'12'`. A number and a boolean in `concat` read as Postgres writes
+them, and `CAST(TRUE AS VARCHAR)` is `true`.
+
+```sql
+-- concat reads a boolean as t; || joins two booleans' text
+SELECT concat(1, true) AS joined,
+  TRUE || FALSE AS piped;
+```
+
+```text
++--------+-----------+
+| joined | piped     |
++--------+-----------+
+| 1t     | truefalse |
++--------+-----------+
+```
+
+| Query | Postgres | DuckDB |
+|---|---|---|
+| `concat(1, true)` | `'1t'` | `'1true'` |
+| `TRUE \|\| FALSE` | refused | `'truefalse'` |
+
+Pondra follows DuckDB for `TRUE || FALSE`, since Postgres refuses it.
+
+## Booleans from text and in aggregates
+
+`'on'` is true as a boolean, and `max` works on booleans as DuckDB's does.
+
+```sql
+-- 'on' is a true boolean; max of booleans is true if any is
+SELECT CAST('on' AS BOOLEAN) AS word,
+  max(b) AS largest
+FROM (VALUES (true), (false)) AS t(b);
+```
+
+```text
++------+---------+
+| word | largest |
++------+---------+
+| true | true    |
++------+---------+
+```
+
+| Query | Postgres | DuckDB |
+|---|---|---|
+| `CAST('on' AS BOOLEAN)`, `CAST(' true ' AS BOOLEAN)` | `true` | refused |
+| `max(b)` of booleans | refused | `true` |
+
+## Seconds and centuries
+
+`extract(second …)` keeps the fraction in Postgres. A century begins in its year 1 in Postgres, so the 21st century begins in 2001.
+
+```sql
+-- The fraction of a second, and a century's first day
+SELECT extract(second FROM TIMESTAMP '2024-01-01 00:00:01.5') AS seconds,
+  date_trunc('century', DATE '2024-06-01') AS century;
+```
+
+```text
++---------+---------------------+
+| seconds | century             |
++---------+---------------------+
+| 1.5     | 2001-01-01T00:00:00 |
++---------+---------------------+
+```
+
+| Query | Postgres | DuckDB |
+|---|---|---|
+| `extract(second FROM …00:00:01.5)` | `1.5` | `1` |
+| `date_trunc('century', DATE '2024-06-01')` | `2001-01-01` | `2000-01-01` |
+
+## Intervals as text and as sums
+
+Postgres writes an interval's text with `days` and `mons`. A unit written twice adds up, as DuckDB adds it.
+
+```sql
+-- An interval's text in Postgres's words; a unit written twice adds up
+SELECT CAST(INTERVAL '-1 day' AS VARCHAR) AS text,
+  INTERVAL '1 day 1 day' AS added;
+```
+
+```text
++---------+--------+
+| text    | added  |
++---------+--------+
+| -1 days | 2 days |
++---------+--------+
+```
+
+| Query | Postgres | DuckDB |
+|---|---|---|
+| `CAST(INTERVAL '-1 day' AS VARCHAR)` | `'-1 days'` | `'-1 day'` |
+| `INTERVAL '1 day 1 day'` | refused | `2 days` |
+
+Pondra follows DuckDB for the sum, since Postgres refuses it.
+
+## NULLs in sorts
+
+A `NULL` sorts above every value. So `DESC` puts it first, and `ASC` puts it last.
+
+```sql
+-- A NULL sorts above every value, so DESC puts it first
+SELECT x
+FROM (VALUES (2), (NULL), (1)) AS t(x)
+ORDER BY x DESC;
+```
+
+```text
++---+
+| x |
++---+
+|   |
+| 2 |
+| 1 |
++---+
+```
+
+| Query | Postgres | DuckDB |
+|---|---|---|
+| `ORDER BY x DESC` | NULLs first | NULLs last |
+
+`ASC` puts NULLs last in all three, and `ORDER BY x NULLS LAST` puts them last whichever way the sort runs.
+
+## Lists and series
+
+`concat` of lists keeps Postgres's text. A series is rows in Postgres and a list in DuckDB.
+
+```sql
+-- concat of arrays prints Postgres's way, one brace group per argument
+SELECT concat(ARRAY[1, 2], NULL, ARRAY[3]) AS joined;
+```
+
+```text
++----------+
+| joined   |
++----------+
+| {1,2}{3} |
++----------+
+```
+
+| Query | Postgres | DuckDB |
+|---|---|---|
+| `concat(ARRAY[1, 2], NULL, ARRAY[3])` | `'{1,2}{3}'` | `[1, 2, 3]` |
+
+```sql
+-- generate_series gives one row per value
+SELECT generate_series(1, 3) AS n;
+```
+
+```text
++---+
+| n |
++---+
+| 1 |
+| 2 |
+| 3 |
++---+
+```
+
+| Query | Postgres | DuckDB |
+|---|---|---|
+| `generate_series(1, 3)` | three rows | `[1, 2, 3]` |
+
+`range(1, 4)` is the list in Pondra, as in DuckDB.
+
+## Distinct values
+
+`array_agg(DISTINCT x)` sorts its values in Postgres, and in DuckDB it gives them in no order. `string_agg(DISTINCT x, ',')` sorts its values here too.
+
+```sql
+-- Distinct values, sorted here as Postgres sorts them
+SELECT array_agg(DISTINCT x) AS values_found
+FROM (VALUES (3), (1), (2)) AS t(x);
+```
+
+```text
++--------------+
+| values_found |
++--------------+
+| [1, 2, 3]    |
++--------------+
+```
+
+| Query | Postgres | DuckDB |
+|---|---|---|
+| `array_agg(DISTINCT x)` | from the least to the greatest, NULL last | in no order |
+
+## Type names
+
+`DESCRIBE` names a column's type in Postgres's words. `typeof` keeps DuckDB's words, so a ported `typeof(x) = 'INTEGER'` answers as it did.
+
+```sql
+-- typeof keeps DuckDB's words for a type
+SELECT typeof(CAST(1 AS INT)) AS type;
+```
+
+```text
++---------+
+| type    |
++---------+
+| INTEGER |
++---------+
+```
+
+| Query | Postgres | DuckDB |
+|---|---|---|
+| `typeof(1::INT)` | refused (`pg_typeof` says `integer`) | `'INTEGER'` |
+| `DESCRIBE`'s `column_type` | `integer`, `text` (psql's `\d` says so) | `INTEGER`, `VARCHAR` |
+
+A `VARCHAR(5)` column reads `character varying(5)` in `DESCRIBE`, as Postgres names it. `information_schema.columns`
+gives the same words in its own columns: a `DECIMAL(38, 10)` is `numeric`, with its precision and scale in columns of
+their own. A `REAL` is `REAL`, and a `FLOAT` here is a `DOUBLE`.
+
+## Bytes as text
+
+A `BYTEA` written as text is its hex in Postgres, and its characters in DuckDB.
+
+```sql
+-- Bytes cast to text show their hex, as Postgres writes them
+SELECT CAST('abc'::BYTEA AS VARCHAR) AS text;
+```
+
+```text
++----------+
+| text     |
++----------+
+| \x616263 |
++----------+
+```
+
+| Query | Postgres | DuckDB |
+|---|---|---|
+| `CAST('abc'::BYTEA AS VARCHAR)` | `\x616263` | `abc` |
+
+`convert_from(b, 'UTF8')` gives the text the bytes hold.
+
+## JSONB keys and comparison
+
+A `JSONB` compares by its value, as in Postgres: `'2.0'` and `'2'` are equal, and `'10'` is over `'9'`.
+
+```sql
+-- JSONB compares by its value: 2.0 is 2, and 10 is over 9
+SELECT '2.0'::JSONB = '2'::JSONB AS same,
+  '10'::JSONB > '9'::JSONB AS bigger;
+```
+
+```text
++------+--------+
+| same | bigger |
++------+--------+
+| true | true   |
++------+--------+
+```
+
+A `JSONB` key is compared the same way. `{"a": 1.0}` and `{"a": 1}` are one key, and the key is kept with its last
+zeros cut, as `{"a": 1}`. A column that isn't a key keeps its zeros. DuckDB has no `JSONB` to key on.
+
+## Reading CSV files
+
+A CSV file's first line decides whether it has a header. Pondra reads one first line as a header and another as a
+row, as the two rows below show.
+
+| First line of the file | Postgres | DuckDB |
+|---|---|---|
+| `,name,city`, over `0,Bob,Paris` | reads no file by its name | a row: `column0`, `column1`, … |
+| `1.5,x`, over whole numbers | reads no file by its name | a header |
+
+Here `,name,city` is a header, with the columns `column0`, `name` and `city`. `1.5,x` is a row, since `1.5` is a
+number too.
+
+## Zeros
+
+`-0.0` and `0.0` fall in one group of a `GROUP BY`, as `=` makes them one.
+
+## Related
+
+- [Data types](/pondra/sql/types/): the types these answers come from, and how values convert.
+- [Functions](/pondra/sql/functions/): the functions named here, and the names of other databases' functions.
+- [SELECT](/pondra/sql/select/): the query clauses these answers belong to.
+- [The Postgres port](/pondra/reference/postgres/): connecting with `psql` and drivers, and what runs there.

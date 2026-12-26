@@ -79,7 +79,7 @@ the view was made.
 `CREATE TEMP FUNCTION` (or DuckDB's `CREATE TEMP MACRO`) makes a SQL function that is the session's
 own: a Postgres connection's, or a Python or JavaScript client's until `close()`. Nobody else sees
 it, it is used before the lake's function of the same name in the statements the session sends,
-and it ends with the session, as a [temporary table](/pondra/sql/statements/#views) does.
+and it ends with the session, as a [temporary table](/pondra/sql/create-table/#temp) does.
 `DROP FUNCTION` drops it.
 
 ```sql
@@ -402,6 +402,7 @@ db.call("top_items", 1).rows(), db.notices
 ```
 
 ```text
+1 items, best: tea
 ([{'item': 'tea', 'n': 2}], ['1 items, best: tea'])
 ```
 

@@ -1,0 +1,277 @@
+---
+title: Change several tables together
+description: Make several statements one commit, so that all of them land or none do, and what happens when two people change the same row.
+setup: |
+  DROP TABLE IF EXISTS accounts;
+  DROP TABLE IF EXISTS moves;
+  CREATE TABLE accounts (id BIGINT PRIMARY KEY, owner VARCHAR, balance BIGINT CHECK (balance >= 0));
+  INSERT INTO accounts VALUES (1, 'ann', 100), (2, 'bo', 50);
+  CREATE TABLE moves (from_id BIGINT, to_id BIGINT, amount BIGINT)
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+A transaction makes several statements one commit. All of them land together, or none of them does, and nobody sees them half done. Use one when a
+job takes more than one statement, such as money that leaves one account and arrives in another.
+
+The examples use these two tables. The rule says that no balance may go below zero.
+
+```sql norun
+-- What each person has
+CREATE TABLE accounts (
+  id      BIGINT PRIMARY KEY,
+  owner   VARCHAR,
+  balance BIGINT CHECK (balance >= 0)
+);
+
+INSERT INTO accounts VALUES
+  (1, 'ann', 100),
+  (2, 'bo', 50);
+
+-- Each move of money
+CREATE TABLE moves (from_id BIGINT, to_id BIGINT, amount BIGINT);
+```
+
+## Make several changes one
+
+In SQL, put the statements between `BEGIN` and `COMMIT`:
+
+```sql
+-- Move 30 from ann to bo, and write it down
+BEGIN;
+
+-- Take it from ann
+UPDATE accounts SET balance = balance - 30 WHERE id = 1;
+
+-- Give it to bo
+UPDATE accounts SET balance = balance + 30 WHERE id = 2;
+
+-- Write the move down
+INSERT INTO moves VALUES (1, 2, 30);
+
+COMMIT;
+
+-- Both balances have changed
+SELECT * FROM accounts ORDER BY id;
+```
+
+```text
++----+-------+---------+
+| id | owner | balance |
++----+-------+---------+
+| 1  | ann   | 70      |
+| 2  | bo    | 80      |
++----+-------+---------+
+```
+
+In Python and JavaScript, a block does it. It commits when the block ends, and undoes everything when the block fails:
+
+```python
+import pondra
+
+db = pondra.connect("http://localhost:8080")
+
+# Move 10 back, and write it down
+with db.transaction():
+    db.sql("UPDATE accounts SET balance = balance - 10 WHERE id = 2")
+    db.sql("UPDATE accounts SET balance = balance + 10 WHERE id = 1")
+    db.sql("INSERT INTO moves VALUES (2, 1, 10)")
+
+print(db.sql("SELECT id, balance FROM accounts ORDER BY id").rows())
+```
+
+```text
+[{'id': 1, 'balance': 80}, {'id': 2, 'balance': 70}]
+```
+
+```js
+import { connect } from "pondra";
+
+const db = connect("http://localhost:8080");
+
+// Move 5 from ann to bo, and write it down
+await db.transaction(async (tx) => {
+  await tx.sql("UPDATE accounts SET balance = balance - 5 WHERE id = 1");
+  await tx.sql("UPDATE accounts SET balance = balance + 5 WHERE id = 2");
+  await tx.sql("INSERT INTO moves VALUES (1, 2, 5)");
+});
+
+console.log(await db.sql("SELECT id, balance FROM accounts ORDER BY id"));
+```
+
+```text
+[ { id: 1, balance: 75 }, { id: 2, balance: 75 } ]
+```
+
+Over HTTP, send the whole transaction in one request, or in several with the same [session](/pondra/reference/http-requests/#keep-a-session):
+
+```bash
+# The whole transaction in one request
+curl -s localhost:8080/sql --data-binary @- <<'SQL'
+BEGIN;
+UPDATE accounts SET balance = balance - 25 WHERE id = 1;
+UPDATE accounts SET balance = balance + 25 WHERE id = 2;
+COMMIT;
+SQL
+```
+
+```text
+{"transaction":"commit"}
+```
+
+A Postgres driver's own transactions work too, such as psycopg's `with conn.transaction()` and JDBC's `setAutoCommit(false)`.
+
+## When one of them fails
+
+The whole transaction fails with it. Here ann has 50, so the second update breaks the rule, and bo doesn't keep the 500 either:
+
+```python
+# Take more than ann has
+try:
+    with db.transaction():
+        db.sql("UPDATE accounts SET balance = balance + 500 WHERE id = 2")
+        db.sql("UPDATE accounts SET balance = balance - 500 WHERE id = 1")
+except pondra.PondraError as e:
+    print("refused:", e.sqlstate)
+
+print(db.sql("SELECT id, balance FROM accounts ORDER BY id").rows())
+```
+
+```text
+refused: 23514
+[{'id': 1, 'balance': 50}, {'id': 2, 'balance': 100}]
+```
+
+In SQL, every statement after the failed one is refused with the code `25P02` until you send `ROLLBACK`.
+
+## Undo only a part
+
+A savepoint marks a place to go back to, and the transaction goes on from there.
+
+**When to use it:** one step of a longer job may fail, and the rest is still worth keeping.
+
+```python
+with db.transaction():
+    db.sql("INSERT INTO accounts VALUES (3, 'cy', 0)")
+
+    # A gift that may not work out
+    db.sql("SAVEPOINT gift")
+    try:
+        db.sql("UPDATE accounts SET balance = balance - 80 WHERE id = 1")
+    except pondra.PondraError:
+        db.sql("ROLLBACK TO SAVEPOINT gift")
+
+# The new account is there, and ann's balance is as it was
+print(db.sql("SELECT id, balance FROM accounts ORDER BY id").rows())
+```
+
+```text
+[{'id': 1, 'balance': 50}, {'id': 2, 'balance': 100}, {'id': 3, 'balance': 0}]
+```
+
+## When two people change the same row
+
+The second one waits for the first to finish, and then changes the row as the first left it. So neither change is lost.
+
+```python
+import threading
+import time
+
+# Two connections, each with a transaction of its own
+first = pondra.connect("http://localhost:8080")
+second = pondra.connect("http://localhost:8080")
+
+# The first one changes bo's row, and doesn't commit yet
+first.sql("BEGIN")
+first.sql("UPDATE accounts SET balance = balance + 1 WHERE id = 2")
+
+
+# The second one wants the same row, so it waits
+def change_too():
+    started = time.time()
+    second.sql("UPDATE accounts SET balance = balance + 10 WHERE id = 2")
+    print("waited:", time.time() - started > 0.5)
+
+
+waiting = threading.Thread(target=change_too)
+waiting.start()
+time.sleep(1)
+
+# Now the second one goes on
+first.sql("COMMIT")
+waiting.join()
+print(db.sql("SELECT balance FROM accounts WHERE id = 2").rows())
+```
+
+```text
+waited: True
+[{'balance': 111}]
+```
+
+| You want | Do this |
+|---|---|
+| to read a row, think, and then change it | lock it first: `SELECT … FOR UPDATE` |
+| to wait no longer than two seconds | `SET lock_timeout = '2s'`. After that the code is `55P03` |
+| not to wait at all | `SELECT … FOR UPDATE NOWAIT` |
+| the same numbers from the first read to the last | `BEGIN ISOLATION LEVEL REPEATABLE READ` |
+| only one copy of a job to run at a time | `SELECT pg_advisory_xact_lock(42)`, with a number you choose |
+
+Two transactions that wait for each other can't both go on: one of them is refused at once with `40P01`. Run it again, as you would after `40001`.
+[Error codes](/pondra/reference/errors/#when-to-try-again) lists the codes that are worth another try.
+
+## Change tables in a transaction
+
+Making, dropping, renaming and altering tables can be part of it too, so a migration lands whole or not at all.
+
+**When to use it:** replace a table that people are reading. They see the old one until `COMMIT`, and the new one after it.
+
+```sql
+-- The prices people read now
+CREATE TABLE prices AS
+SELECT 'tea' AS item, 3 AS price;
+
+-- Build the new table, and let it take the name in one commit
+BEGIN;
+
+-- Each price goes up by one
+CREATE TABLE prices_new AS
+SELECT item, price + 1 AS price FROM prices;
+
+-- The old table makes room for the new one
+ALTER TABLE prices RENAME TO prices_old;
+
+-- The new one takes the name
+ALTER TABLE prices_new RENAME TO prices;
+
+COMMIT;
+
+-- People read the new prices
+SELECT * FROM prices;
+```
+
+```text
++------+-------+
+| item | price |
++------+-------+
+| tea  | 4     |
++------+-------+
+```
+
+A few statements run at once even inside a transaction, and `ROLLBACK` doesn't undo them. The node says so in a notice.
+[Tables in a transaction](/pondra/sql/begin/#tables-in-a-transaction) lists which.
+
+## Good to know
+
+- A transaction that does nothing for 10 minutes ends by itself, and its changes are dropped. `PONDRA_TXN_IDLE_SECS` changes that.
+- Its rows wait in the node's memory until `COMMIT`. Load a big file outside a transaction: one `COPY` or `INSERT` is one commit by itself.
+- A change to tables of two lakes is two commits, not one.
+
+<Aside type="note">
+A transaction lives on the node you talk to. Behind a load balancer, keep one connection on one node.
+</Aside>
+
+## Related
+
+- [BEGIN and COMMIT](/pondra/sql/begin/): every option, isolation level and lock.
+- [Update, delete and merge](/pondra/guides/change-rows/): one statement that does it all may need no transaction.
+- [Try changes on a branch](/pondra/guides/environments/): change a whole database apart, and bring it back when it is right.

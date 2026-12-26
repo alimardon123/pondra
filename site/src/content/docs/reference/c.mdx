@@ -1,0 +1,215 @@
+---
+title: C library
+description: Run Pondra inside a program in C, or in any language that can call C, with eight functions.
+---
+
+import { FileTree } from '@astrojs/starlight/components';
+
+Pondra is also a library that a program loads, with no server to start. The whole engine runs inside the program, and
+you send it the same requests that a node takes over HTTP. The [Python](/pondra/reference/python/) and
+[JavaScript](/pondra/reference/javascript/) packages work this way too, so use them if you write in those. This page is for C, and
+for languages that call C, such as C++, Go, Java and C#.
+
+## A whole program
+
+This opens a lake in a folder, writes two rows and reads them back:
+
+```c
+// app.c
+#include <stdio.h>
+#include <string.h>
+#include "pondra.h"
+
+// Run SQL and print the answer. Gives the HTTP status, or 0
+// when the call failed
+static int run(uint64_t node, const char *sql) {
+  PondraAnswer *answer = pondra_request(
+      node, "POST", "/sql", NULL, (const uint8_t *)sql, strlen(sql));
+  if (!answer || pondra_wait(answer, -1) != 1) {
+    fprintf(stderr, "%s\n", pondra_last_error());
+    pondra_free(answer);
+    return 0;
+  }
+
+  // The body comes in pieces, as the node writes it
+  PondraPiece piece;
+  while (pondra_read(answer, &piece, -1) == 1)
+    fwrite(piece.data, 1, piece.len, stdout);
+  putchar('\n');
+
+  int status = answer->status;
+  pondra_free(answer);
+  return status;
+}
+
+int main(void) {
+  // A lake in the folder ./lake, made if it isn't there
+  uint64_t node = pondra_open("{\"lake\": \"lake\"}");
+  if (!node) {
+    fprintf(stderr, "%s\n", pondra_last_error());
+    return 1;
+  }
+
+  run(node, "CREATE TABLE orders (item VARCHAR, qty INT)");
+  run(node, "INSERT INTO orders VALUES ('tea', 2), ('cake', 1)");
+  run(node, "SELECT item, qty FROM orders ORDER BY qty");
+
+  // A mistake: the status says so, and the body is the message
+  printf("%d\n", run(node, "SELECT * FROM missing"));
+
+  return pondra_close(node);
+}
+```
+
+```text
+{"table":"orders","publish":[]}
+{"rows":2}
+[{"item":"cake","qty":1},{"item":"tea","qty":2}]
+table 'lake.public.missing' not found
+404
+```
+
+## Set it up
+
+The library comes in the packages for Python and JavaScript. On Linux it is `libpondra_lib.so`, on macOS
+`libpondra_lib.dylib`, and on Windows `pondra_lib.dll`. This finds it and builds the program above:
+
+```bash norun
+# Get the package, and find the library in it
+pip install pondra
+LIB=$(python3 - <<'PY'
+import os, pondra
+print(os.path.join(os.path.dirname(pondra.__file__), "_lib"))
+PY
+)
+
+# Build the program, and run it
+cc app.c -I. -L"$LIB" -lpondra_lib -Wl,-rpath,"$LIB" -o app
+./app
+```
+
+There is no header file to install. Save these declarations as `pondra.h`:
+
+```c
+// pondra.h
+#include <stddef.h>
+#include <stdint.h>
+
+// An answer: its HTTP status, and its headers as a JSON object
+typedef struct {
+  uint16_t status;
+  char *headers_json;
+} PondraAnswer;
+
+// A piece of an answer's body
+typedef struct {
+  const uint8_t *data;
+  size_t len;
+} PondraPiece;
+
+uint64_t pondra_open(const char *options_json);
+PondraAnswer *pondra_request(uint64_t node, const char *method, const char *path,
+                             const char *headers_json, const uint8_t *body, size_t len);
+int32_t pondra_wait(PondraAnswer *answer, int64_t wait_ms);
+int32_t pondra_read(PondraAnswer *answer, PondraPiece *piece, int64_t wait_ms);
+void pondra_free(PondraAnswer *answer);
+int32_t pondra_close(uint64_t node);
+const char *pondra_last_error(void);
+int32_t pondra_main(int32_t argc, const char *const *argv);
+```
+
+## Open a lake
+
+`pondra_open` takes a JSON object, starts the engine, and gives a number that names it. The number is 0 when it
+failed. One lake is open in a program at a time, and `pondra_close` closes it.
+
+| Option | What it is | Without it |
+|---|---|---|
+| `lake` | the lake: a folder, a bucket such as `s3://bucket/lake`, or `:memory:` | a lake in memory, gone when it closes |
+| `attach` | another lake to attach, or a list of them | none |
+| `python` | the Python that runs functions written in Python: a path, or `auto` | those functions are refused |
+| `addr` | the address it answers at on this machine, for the console and other programs | `127.0.0.1` and a free port |
+| `owner` | the key that lets another program on this machine act as this one, 16 characters or more | one made for you |
+| any [environment variable](/pondra/reference/environment/) | its value for this lake, such as `"PONDRA_MEMORY_GB": 2` | what the environment says |
+
+```c
+// A lake in memory, with 2 GB for its queries
+uint64_t node = pondra_open("{\"PONDRA_MEMORY_GB\": 2}");
+```
+
+## Send a request
+
+`pondra_request` sends one request of the [HTTP API](/pondra/reference/http/) and comes back at once. Give it the method, the path
+with its query, the headers as a JSON object or `NULL`, and the body.
+
+**When to use it:** for everything, since the HTTP API does all that Pondra does. `POST /sql` runs SQL, and
+`?format=arrow` answers in Arrow, which most languages read without a copy.
+
+```c
+// Rows in Arrow, with a parameter
+const char *body = "{\"sql\": \"SELECT * FROM orders WHERE qty > $min\", \"params\": {\"min\": 1}}";
+PondraAnswer *answer = pondra_request(
+    node, "POST", "/sql?format=arrow",
+    "{\"content-type\": \"application/json\"}",
+    (const uint8_t *)body, strlen(body));
+```
+
+## Read the answer
+
+`pondra_wait` waits for the status and the headers. `pondra_read` then gives the body, a piece at a time, so a big
+answer is never held whole. A piece is yours until the next read.
+
+| It gives | `pondra_wait` | `pondra_read` |
+|---|---|---|
+| `1` | the status and the headers are there | a piece is there |
+| `0` | | the body has ended |
+| `2` | not yet: the time you gave is over | not yet: the time you gave is over |
+| `-1` | it failed | it failed |
+
+Both take how long to wait, in milliseconds. A negative number waits as long as it takes. Wait in short turns when your
+program must also hear something else, such as a user who presses Stop:
+
+```c
+// Look every 100 ms whether the user wants to stop
+int got;
+while ((got = pondra_wait(answer, 100)) == 2) {
+  if (stopped) break;
+}
+```
+
+`pondra_free` frees an answer. Freeing it before its end also stops the work behind it.
+
+## When something fails
+
+There are two kinds of failure, and each has its own place:
+
+- **The request ran, and Pondra refused it.** The status is `400` or more, the body is the message, and the header
+  `x-pondra-sqlstate` in `headers_json` is the [error code](/pondra/reference/errors/).
+- **The call itself failed**, so there is no answer: 0, `NULL` or -1. `pondra_last_error` gives the message. It is this
+  thread's own, and stays until the thread's next failure. Don't free it.
+
+## Every function
+
+| Function | What it does |
+|---|---|
+| `pondra_open(options)` | Opens a lake, and gives its number, or 0. |
+| `pondra_request(node, method, path, headers, body, len)` | Sends a request, and gives its answer, or `NULL`. |
+| `pondra_wait(answer, ms)` | Waits for the status and the headers. |
+| `pondra_read(answer, piece, ms)` | Gives the next piece of the body. |
+| `pondra_free(answer)` | Frees an answer. `NULL` is allowed. |
+| `pondra_close(node)` | Finishes what is running, and closes the lake. 0, or -1. |
+| `pondra_last_error()` | The message of this thread's last failure. |
+| `pondra_main(argc, argv)` | Runs the `pondra` command itself, with the arguments of the process. |
+
+## Good to know
+
+- Any thread may send requests at the same time. One answer belongs to one thread at a time.
+- A lake that is closed, or a number that was never one, is refused with a message, and the program goes on.
+- The library stays loaded until the program ends. It handles no signals, and reads nothing from the keyboard.
+- Every text you give is UTF-8 and ends with a zero byte. The body has its length beside it, so it can hold any bytes.
+
+## Related
+
+- [HTTP API](/pondra/reference/http/): every path you can send.
+- [Error codes](/pondra/reference/errors/): what each one means.
+- [How it works](/pondra/concepts/how-it-works/): the same engine in a program, on a server and in a cluster.

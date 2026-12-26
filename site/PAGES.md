@@ -67,14 +67,18 @@ what each page **owns**. A topic is explained on its owner page only; every othe
 
 | Page | Owns | Sources |
 |---|---|---|
-| `guides/change-rows.mdx` | `UPDATE`, `DELETE`, `MERGE`, jobs, system columns, the change feed, `BEGIN … COMMIT` | ADR-020, ADR-036 |
+| `guides/change-rows.mdx` | `UPDATE`, `DELETE`, `ON CONFLICT` and `MERGE` by example, a change sent once (`job`), system columns, what follows a change | ADR-020, ADR-036 |
+| `guides/transactions.mdx` | several tables changed together, savepoints, locks, a retry | ADR-036 |
+| `guides/follow-changes.mdx` | the change feed: `changes()`, `/watch`, `db.watch`, going on where you stopped | ADR-020 |
 | `guides/past.mdx` | `AT (…)`, `RESTORE`, `UNDROP`, `CLONE`, how long the past is kept | ADR-043 |
 
 ### Views
 
 | Page | Owns | Sources |
 |---|---|---|
-| `guides/views.mdx` | materialized views kept current: filled from the rows there, kept by key or run whole, the newest row by event time, streaming tasks, `/watch`, live queries | ADR-020, ADR-055, ADR-056, ADR-059 |
+| `guides/views.mdx` | make a materialized view, write and read it, when it may lag, schedule, change and remove | ADR-020 |
+| `guides/live-queries.mdx` | a query's answer, sent again as the data changes: `db.live`, `/live` | ADR-020 |
+| `concepts/views.mdx` | how a view is kept: from each change, by key, run whole; when it moves; what it can't follow; queries that read a view | ADR-020, ADR-055, ADR-056, ADR-059 |
 | `guides/windows.mdx` | windows and sessions: `EMIT FINAL`, lateness, the watermark, late rows, quiet streams, sliding windows, sessions | ADR-016, ADR-017, ADR-052 |
 | `guides/stream-joins.mdx` | `join = 'streams'` and `ASOF JOIN` over a stream | ADR-017, ADR-020 |
 | `guides/flows.mdx` | views of views in one commit, rollups, expectations, history views (SCD type 2), `DETACH`, `pondra.flows` | ADR-036 |
@@ -172,7 +176,33 @@ what each page **owns**. A topic is explained on its owner page only; every othe
 | `sql/alter-table.mdx` | `ALTER TABLE`, every action; every option with an example in each API | |
 | `sql/create-view.mdx` | `CREATE VIEW`, temporary views; every option with an example in each API | |
 | `sql/create-materialized-view.mdx` | `CREATE MATERIALIZED VIEW`: checks, windows, schedules, `REFRESH`, `DETACH`; every option with an example in each API | |
-| `sql/statements.mdx` | every statement, its syntax and an example; what is refused by name. *Splits by category (planned).* | `src/write.rs` (`parse`), `src/routines.rs`, the modules' `statement()` |
+| `sql/pivot.mdx` | `PIVOT` and `UNPIVOT`, both forms; every option with an example in each API | |
+| `sql/at.mdx` | `AT` and its other spellings, `retention`; every option with an example | |
+| `sql/explain.mdx` | `EXPLAIN` of a query, a view and a drop; every option with an example | |
+| `sql/copy.mdx` | `COPY INTO`, `COPY … TO`, `COPY … FROM STDIN`; every option with an example in each API | |
+| `sql/begin.mdx` | transactions, savepoints, isolation levels, row, table and advisory locks; every option with an example | |
+| `sql/create-index.mdx` | indexes, sequences and enum types; every option with an example in each API | |
+| `sql/drop.mdx` | `DROP` of every kind, `UNDROP`; every option with an example in each API | |
+| `sql/restore.mdx` | `RESTORE TABLE`, `CLONE`, copying the past; every option with an example in each API | |
+| `sql/create-function.mdx` | functions in SQL and Python, macros; every option with an example in each API | |
+| `sql/create-procedure.mdx` | procedures, `CALL`, `DO`; every option with an example in each API | |
+| `sql/scripting.mdx` | variables, branches, loops, handlers, `ASYNC`; every option with an example | |
+| `sql/create-task.mdx` | tasks on a schedule or after others, their options, `EXECUTE TASK`; every option with an example in each API | |
+| `sql/set.mdx` | `SET`, `SHOW`, `DESCRIBE`, `SUMMARIZE`, `PREPARE`; every option with an example | |
+| `sql/create-database.mdx` | schemas, databases, branches, `ATTACH`, `USE`; every option with an example in each API | |
+| `sql/create-secret.mdx` | secrets, their types and scopes; every option with an example in each API | |
+| `sql/grant.mdx` | users, roles, grants, quotas, tokens; every option with an example in each API | |
+| `sql/create-share.mdx` | shares and recipients; every option with an example in each API | |
+| `sql/create-external-table.mdx` | `CREATE EXTERNAL TABLE`: formats, options, folders; every option with an example | |
+| `sql/create-connection.mdx` | connections: types, options, change, test, drop; every option with an example | |
+| `sql/create-identity-provider.mdx` | the provider of a sign-in: who signs in, the options; every option with an example | |
+| `sql/backup.mdx` | `BACKUP DATABASE`, `RESTORE DATABASE`, `CHECKPOINT`, and `ANALYZE` and `VACUUM`, which are taken | |
+| `sql/install.mdx` | `INSTALL`, `LOAD`: extensions; every option with an example | |
+| `sql/comment.mdx` | `COMMENT ON`, labels, tags, verified questions, `SHOW CREATE`, `pondra.objects` | |
+| `sql/types.mdx` | every column type, its other names, casts, literals and what is refused | |
+| `sql/differences.mdx` | where Postgres and DuckDB answer the same query differently, and which one Pondra follows | |
+| `sql/statements.mdx` | the map of statements by what they do, and every form this build takes, each with its page (written by `docs_check.py --write-tables`; a statement with no page in `STATEMENT_PAGES` fails) | `pondra.statements` |
+| `sql/not-supported.mdx` | what is refused by name, with its code and what to write instead; the lists of refused statements and functions (written by `docs_check.py --write-tables`) | `pondra.statements`, `pondra.functions` |
 | `sql/functions.mdx` | the functions Pondra adds to DataFusion's (JSON, vectors, files, AI, Spark's, `pondra.*`) | `src/udf.rs`, `src/files.rs`, `src/ai.rs` |
 | `sql/row-patterns.mdx` | `MATCH_RECOGNIZE`: the clauses, `ONE ROW` and `ALL ROWS PER MATCH` with their empty-match and unmatched options, the pattern's operators, `DEFINE`, `RUNNING` and `FINAL`, the aggregates, and what isn't supported yet with what to write instead | ADR-073, `src/pattern.rs`, `src/matcher.rs` |
 | `sql/table-options.mdx` | every `WITH (…)` option of tables, materialized views and functions | the ADRs |
@@ -186,6 +216,7 @@ what each page **owns**. A topic is explained on its owner page only; every othe
 | `reference/frames.mdx` | every frame method and expression | `python/pondra/frame.py` |
 | `reference/pyspark.mdx` | every PySpark name that works, and what differs | `python/pondra/spark/` |
 | `reference/javascript.mdx` | the JavaScript client | `js/index.js` |
+| `reference/c.mdx` | the library's functions for C and languages that call it; the coverage check reads them from the source | `capi/src/lib.rs` |
 | `reference/names.mdx` | the one vocabulary: `read_*`, `write_*` and their fallbacks everywhere | `docs/dataframe-api.md` |
 | `reference/cli.mdx` | every `pondra` command and flag | `src/main.rs`, `src/project.rs`, `src/service.rs` |
 
@@ -195,6 +226,7 @@ what each page **owns**. A topic is explained on its owner page only; every othe
 |---|---|---|
 | `reference/index.mdx` | **Every door**: what each is for, where it listens, the same statement through several | `src/main.rs` |
 | `reference/http.mdx` | every HTTP route: method, path, parameters, body, answer | `src/server.rs` (`router`) |
+| `reference/http-requests.mdx` | what every request may carry and what its answer says: tokens and roles, parameters, forms, sessions, retries, statuses | `src/server.rs` |
 | `reference/postgres.mdx` | the Postgres port: connecting, types, `COPY`, parameters, drivers | `src/pg.rs` |
 | `reference/flight.mdx` | Arrow Flight and Flight SQL | `src/flight.rs` |
 | `reference/kafka-protocol.mdx` | the Kafka port's details: topics, keys, offsets, compression, auth | `src/kafka.rs` |
@@ -206,6 +238,8 @@ what each page **owns**. A topic is explained on its owner page only; every othe
 
 | Page | Owns | Sources |
 |---|---|---|
+| `reference/errors.mdx` | every SQLSTATE, its HTTP status, what to do, catching one in each language; the coverage check reads the codes from the source | `base/src/codes.rs` |
+| `reference/metrics.mdx` | every metric and span (written by `docs_check.py --write-tables`), how to read them, which to watch | `pondra.metrics`, `pondra.span_kinds` |
 | `reference/environment.mdx` | every `PONDRA_*` environment variable, with its default | `grep -rn 'PONDRA_' src python js` |
 | `sql/glossary.mdx` | every kind, part and pattern, written from `GET /kinds` (`tools/docs_check.py --write-glossary`) | `src/objects.rs` |
 | `reference/stability.mdx` | what 1.x keeps stable, what may change in any release, how something is deprecated, which releases get fixes | `catalog/src/format.rs`, `tools/upgrade_check.py` |
@@ -214,7 +248,7 @@ what each page **owns**. A topic is explained on its owner page only; every othe
 
 | Topic | Owner | Others say one line and link |
 |---|---|---|
-| materialized views kept current | `guides/views.mdx` | tables, flows, tour |
+| materialized views kept current | `guides/views.mdx`, `concepts/views.mdx` | tables, flows, tour |
 | keyed tables | how: `guides/tables.mdx`; why: `concepts/keyed-tables.mdx` | views, change-rows, kafka |
 | `local()` and `connect()` | `reference/python.mdx`, `reference/javascript.mdx` | first-lake shows them once |
 | tokens, users, grants, TLS | `guides/security.mdx` | every protocol page |

@@ -198,6 +198,11 @@ once you stop listening.
         if i == 1:
             break
     ```
+
+    ```text
+    0 [{'item': 'cake', 'items': 1}, {'item': 'coffee', 'items': 1}, {'item': 'tea', 'items': 13}]
+    1 [{'item': 'cake', 'items': 1}, {'item': 'coffee', 'items': 3}, {'item': 'tea', 'items': 13}]
+    ```
   </TabItem>
   <TabItem label="JavaScript">
     ```js
@@ -215,13 +220,22 @@ once you stop listening.
       if (i === 2) break;
     }
     ```
+
+    ```text
+    0 [
+      { item: 'cake', items: 1 },
+      { item: 'coffee', items: 3 },
+      { item: 'tea', items: 13 }
+    ]
+    1 [
+      { item: 'cake', items: 1 },
+      { item: 'coffee', items: 3 },
+      { item: 'juice', items: 1 },
+      { item: 'tea', items: 13 }
+    ]
+    ```
   </TabItem>
 </Tabs>
-
-```text
-0 [{'item': 'cake', 'items': 1}, {'item': 'coffee', 'items': 1}, {'item': 'tea', 'items': 13}]
-1 [{'item': 'cake', 'items': 1}, {'item': 'coffee', 'items': 3}, {'item': 'tea', 'items': 13}]
-```
 
 ## 7. Read a Parquet file
 

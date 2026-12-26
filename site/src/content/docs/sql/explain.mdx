@@ -1,0 +1,283 @@
+---
+title: "EXPLAIN"
+description: Show how a query runs with EXPLAIN, run it with its numbers with EXPLAIN ANALYZE, and see how a view would be kept.
+setup: |
+  DROP VIEW IF EXISTS busy;
+  CREATE OR REPLACE TABLE orders (id INT, item VARCHAR, qty INT);
+  INSERT INTO orders VALUES (1, 'tea', 2), (2, 'cake', 1), (3, 'tea', 1), (4, 'pie', 3)
+after:
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+`EXPLAIN` shows the steps a query takes, before it runs. `EXPLAIN ANALYZE` runs the query and adds what each step
+really did. Use them when a query is slow, or to check how a view would be kept before you make it.
+
+Here is the plan of a query that keeps the orders with more than one item. Its numbers are the planner's guesses
+from the rows there are, so they change as the table grows:
+
+```sql norun
+-- The plan of the query, before it runs
+EXPLAIN SELECT item FROM orders WHERE qty > 1;
+```
+
+The logical part names each step of the query. Read from the top down, each step takes the rows of the step under
+it, and the bottom step reads the table:
+
+```text
+logical_plan  | Projection: orders.item
+              |   Filter: orders.qty > Int32(1)
+              |     TableScan: orders projection=[item, qty], partial_filters=[orders.qty > Int32(1)]
+```
+
+The examples start from the rows of `orders`. Each one runs against these rows:
+
+```sql
+-- Every order, in id order
+SELECT * FROM orders ORDER BY id;
+```
+
+```text
++----+------+-----+
+| id | item | qty |
++----+------+-----+
+| 1  | tea  | 2   |
+| 2  | cake | 1   |
+| 3  | tea  | 1   |
+| 4  | pie  | 3   |
++----+------+-----+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+-- The plan, as it will run
+EXPLAIN [VERBOSE] [FORMAT tree | pgjson | indent | graphviz] query;
+
+-- The plan, run once, with the rows and the time of each step
+EXPLAIN ANALYZE [VERBOSE] query;
+
+-- How a materialized view would be kept, making nothing
+EXPLAIN [ANALYZE] CREATE [OR REPLACE] MATERIALIZED VIEW v AS query;
+
+-- The drops a DROP would make, dropping nothing
+EXPLAIN DROP object name CASCADE;
+```
+
+| Option | What it does |
+|---|---|
+| [`EXPLAIN query`](#show-the-plan) | The plan as it will run, each step with the rows it expects. |
+| [`ANALYZE`](#run-it-and-see-the-numbers) | Runs the query, and adds the rows and the time each step really took. |
+| [`VERBOSE`](#show-each-rewrite) | The plan after each rewrite the planner made. |
+| [`FORMAT`](#other-formats) | The same plan as a box diagram, JSON, indented text or a Graphviz graph. |
+| [`CREATE MATERIALIZED VIEW`](#see-how-a-view-would-be-kept) | How the view would be kept, and why. Makes nothing. |
+| [`DROP … CASCADE`](#see-what-a-drop-would-remove) | The objects a `DROP … CASCADE` would drop. Drops nothing. |
+
+## Plan a query
+
+A plan has two parts: the logical steps the query means, and the physical steps the engine runs. Both are printed
+as one answer, one row for each part.
+
+### Show the plan
+
+`EXPLAIN` prints the plan of a query and runs nothing.
+
+**When to use it:** before you run a query over a big table, to see whether it reads the whole table.
+
+```sql norun
+-- The plan of the orders with more than one item
+EXPLAIN SELECT item FROM orders WHERE qty > 1;
+```
+
+The physical part is the plan the engine runs. Each step lists `expected_rows`, the rows the planner thinks the
+step gives.
+
+### Run it and see the numbers
+
+`EXPLAIN ANALYZE` runs the query, and adds the rows each step gave (`output_rows`) and the time it took. A step
+whose rows are far from its `expected_rows` is where the planner guessed wrong. On one node it adds a `Bucket
+requests` row, the requests the query made of the lake's bucket. The `Bytes read` row says where its bytes came from.
+
+**When to use it:** a query is slow, and you want to know which step takes the time.
+
+```sql norun
+-- The plan, run, with the rows and the time of each step
+EXPLAIN ANALYZE SELECT item FROM orders WHERE qty > 1;
+```
+
+Its times and sizes change with each run, so the answer is not shown here.
+
+### Show each rewrite
+
+`EXPLAIN VERBOSE` prints the plan after each rewrite the planner made. A rewrite that changes nothing says
+`SAME TEXT AS ABOVE`.
+
+**When to use it:** you want to see why the planner chose a plan, not just which plan it chose.
+
+```sql norun
+-- Every rewrite the planner made, one plan after the other
+EXPLAIN VERBOSE SELECT item FROM orders WHERE qty > 1;
+```
+
+### Other formats
+
+`FORMAT` shows the same plan in another shape. `tree` draws it as boxes, `pgjson` gives JSON, `indent` gives the
+plain text indented, and `graphviz` gives a graph to paste into a viewer.
+
+**When to use it:** you read the plan as a diagram, or a tool reads it as JSON.
+
+```sql norun
+-- The plan as boxes, one for each step
+EXPLAIN FORMAT tree SELECT item FROM orders WHERE qty > 1;
+
+-- The plan as JSON, one row of text
+EXPLAIN FORMAT pgjson SELECT item FROM orders WHERE qty > 1;
+```
+
+The `pgjson` plan is one JSON object in a row. Its steps are nested under `Plans`, so a tool can walk them.
+
+## Plan a view
+
+A view is kept in one of three ways, and `EXPLAIN CREATE MATERIALIZED VIEW` says which one before you make it.
+
+### See how a view would be kept
+
+`EXPLAIN CREATE MATERIALIZED VIEW` makes nothing. It says how the view would be kept: from each change, by key, or
+run whole. It also says what each step does to a change.
+
+**When to use it:** you want to know what a view costs to keep, before you make it.
+
+<Ways
+  ours
+  sql={`-- How busy would be kept, before it is made
+    EXPLAIN CREATE MATERIALIZED VIEW busy AS
+      SELECT item, sum(qty) AS total
+      FROM orders
+      GROUP BY item;`}
+  pyspark={`# How busy would be kept, before it is made
+    print(
+        spark.con.sql("""
+        EXPLAIN CREATE MATERIALIZED VIEW busy AS
+          SELECT item, sum(qty) AS total
+          FROM orders
+          GROUP BY item
+        """).rows()
+    )`}
+/>
+
+```text
++-----------+---------------------------------------------------------------------------------------------+
+| plan_type | plan                                                                                        |
++-----------+---------------------------------------------------------------------------------------------+
+| kept      | from each change: a write's rows are worked into it in the write's own commit               |
+| key       | item: one row each, total (sum) combined as they are read                                   |
+| node      | projection: row by row; per changed row, that row alone                                     |
+| node      | aggregate: adds up; per changed row, one merge into its group's row                         |
+| node      | scan of its source: row by row; per changed row, that row alone                             |
+| changes   | an UPDATE or DELETE of orders: the groups it touches are worked out again in its own commit |
++-----------+---------------------------------------------------------------------------------------------+
+```
+
+### Run its query too
+
+`EXPLAIN ANALYZE CREATE MATERIALIZED VIEW` also runs the view's query once over the rows there are now. It keeps
+nothing. It adds the rows the view would hold, and the time and bytes the run took.
+
+**When to use it:** the view's query is slow to run over a big table, and you want to know the cost first.
+
+```sql norun
+-- How busy would be kept, and what one run of its query costs
+EXPLAIN ANALYZE CREATE MATERIALIZED VIEW busy AS
+  SELECT item, sum(qty) AS total
+  FROM orders
+  GROUP BY item;
+```
+
+Its rows, time and bytes change with the data, so the answer is not shown here.
+
+## See what a drop would remove
+
+`EXPLAIN DROP … CASCADE` lists the objects a `DROP … CASCADE` would drop, the deepest first and the object last. It
+drops nothing.
+
+**When to use it:** you are about to drop a table, and want to see what else would go with it.
+
+<Ways
+  ours
+  sql={`-- What dropping orders would take with it
+    EXPLAIN DROP TABLE orders CASCADE;`}
+  pyspark={`# What dropping orders would take with it
+    print(spark.con.sql("EXPLAIN DROP TABLE orders CASCADE").rows())`}
+/>
+
+```text
++-----------+-------------------+
+| plan_type | plan              |
++-----------+-------------------+
+| drop      | DROP TABLE orders |
++-----------+-------------------+
+```
+
+## Read a plan
+
+Read a plan from its first line to its last. The logical part comes first, then the physical part. In both, a step
+takes the rows of the indented step under it.
+
+- `expected_rows` is the number the planner guessed. `output_rows`, in `EXPLAIN ANALYZE`, is the number it got.
+  A large gap between them means the planner had the wrong idea about the data.
+- `Bucket requests` and `Bytes read` count what a query asked of the bucket, and the bytes it read from where.
+- A step that says `SortExec: TopK` keeps only the top rows as it goes. It doesn't sort the whole table.
+
+## Whole jobs
+
+### Check a view before you make it
+
+Look at how a view would be kept, then make it and read it. The plan costs nothing, so check it first.
+
+```sql
+-- How busy would be kept, before it is made
+EXPLAIN CREATE MATERIALIZED VIEW busy AS
+  SELECT item, sum(qty) AS total
+  FROM orders
+  GROUP BY item;
+
+-- Make the view, now that it is checked
+CREATE MATERIALIZED VIEW busy AS
+  SELECT item, sum(qty) AS total
+  FROM orders
+  GROUP BY item;
+
+-- The view as it is now
+SELECT item, total FROM busy ORDER BY item;
+```
+
+```text
++------+-------+
+| item | total |
++------+-------+
+| cake | 1     |
+| pie  | 3     |
+| tea  | 3     |
++------+-------+
+```
+
+## Good to know
+
+- `EXPLAIN` runs nothing, and `EXPLAIN ANALYZE` runs its query. A write can't be analyzed: `EXPLAIN ANALYZE INSERT`
+  is refused with `DML not supported`, and nothing is written.
+- Spark's words are refused, with a line that says what to write instead: `EXPLAIN EXTENDED`, `EXPLAIN CODEGEN` and
+  `EXPLAIN COST` are `0A000`. Write `EXPLAIN VERBOSE`, or `EXPLAIN ANALYZE` to see the numbers.
+- MySQL's `EXPLAIN FORMAT=JSON` is refused (`0A000`). Write `EXPLAIN FORMAT pgjson` for JSON.
+- Over Postgres, `EXPLAIN` answers in Postgres's text shape, with one `QUERY PLAN` column. `EXPLAIN (FORMAT JSON)`
+  is given there too.
+- A slow statement keeps its plan in `pondra.history`, so you can read it after the fact.
+
+## Related
+
+- [Query](/pondra/guides/query/#explain-a-query): how to read a plan, and the plans of queries spread over nodes.
+- [CREATE MATERIALIZED VIEW](/pondra/sql/create-materialized-view/): the view a plan above describes.
+- [Observability](/pondra/guides/observability/): the history of each statement, with its plan when it was slow.
+- [Views](/pondra/concepts/views/#see-how-it-would-be-kept): how a view is kept, and how to see it before you make it.

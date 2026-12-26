@@ -27,7 +27,7 @@ INSERT INTO users VALUES
 
 A plain `INSERT` of key 1 again is refused, with the same words Postgres uses:
 
-```text
+```text other
 ERROR:  duplicate key value violates unique constraint "users_pkey"
 DETAIL:  Key (id)=(1) already exists.
 ```
@@ -80,7 +80,7 @@ SELECT * FROM users ORDER BY id;
 
 Key 1 has one row, not two. A key's columns are `NOT NULL`: a row without its key is refused. To keep
 the row that is there instead of replacing it, or to add to it, use
-[`INSERT … ON CONFLICT`](/pondra/guides/change-rows/#insert-or-update-on-a-key).
+[`INSERT … ON CONFLICT`](/pondra/guides/change-rows/#add-a-row-or-change-the-one-that-is-there).
 
 
 ## Add a key to a table with rows
@@ -187,7 +187,7 @@ to one cached row group that is sorted by key.
 Each one returns key 1's row: `ann`, on the `team` plan. From `curl` it is JSON:
 
 ```text
-{"id":1,"name":"ann","plan":"team"}
+[{"id":1,"name":"ann","plan":"team"}]
 ```
 
 An application's library may write the statement its own way: Django, Rails, Hibernate, SQLAlchemy and Prisma name the
@@ -552,7 +552,7 @@ pile up. `CHECKPOINT` compacts a published keyed table so they see it as it is n
 - A change (`UPDATE`, `DELETE`, `MERGE`) to a table is refused while a view follows it that can't take
   a row back: one that emits windows, sessions or matches once, a view that pairs two streams' rows, or
   a streaming task. Other views follow the change
-  ([Views follow](/pondra/guides/change-rows/#views-follow)).
+  ([Views follow](/pondra/concepts/views/#when-rows-change)).
 - An `ASOF JOIN` looks up a table's rows. A keyed table keeps only its latest row per key, so the
   join gives the latest row, not the one from that moment. Keep a table's history as an append table.
 - A plain keyed table takes other engines' writes through the Iceberg REST catalog as upserts and deletes

@@ -1,0 +1,352 @@
+---
+title: BACKUP and CHECKPOINT
+description: Copy a database to another place, read or restore a copy, and tidy the lake with CHECKPOINT.
+setup: |
+  DROP TABLE IF EXISTS orders;
+  CREATE TABLE orders (id BIGINT, item VARCHAR, qty INT);
+  INSERT INTO orders VALUES (1, 'tea', 2), (2, 'cake', 1)
+after: SELECT id, item, qty FROM orders ORDER BY id
+---
+
+`BACKUP DATABASE` copies a whole database to another place: a folder, or a bucket. A copy holds the tables,
+the rows not yet in files, the views, routines, tasks, users, grants and sealed secrets, as of one moment. Use
+one for what [`AT`, `UNDROP` and `CLONE`](/pondra/guides/past/) can't undo: a deleted folder, an emptied bucket,
+a region that is down. `RESTORE DATABASE` makes a new database from a copy, and `CHECKPOINT` writes the lake's
+log into Parquet files now.
+
+Copy the database to a folder. A folder is on the node's own disk, so only the node's owner can back up into it.
+The examples on this page run in `pondra sql`, as the owner:
+
+```sql owner
+-- Copy the whole database to a folder
+BACKUP DATABASE TO 'backups/shop';
+```
+
+```text
+{"backup":"/…/backups/shop","of":"/…/lake","run":"2026-12-26T04:04:29.583Z","tables":1,"objects":0,"bytes":0,"copied":0,"copied_bytes":0,"runs":1}
+```
+
+The examples start from the rows in this table:
+
+```sql
+-- The orders the shop took
+SELECT * FROM orders ORDER BY id;
+```
+
+```text
++----+------+-----+
+| id | item | qty |
++----+------+-----+
+| 1  | tea  | 2   |
+| 2  | cake | 1   |
++----+------+-----+
+```
+
+## Syntax
+
+```sql norun
+-- Copy the database to a folder or a bucket, keeping runs for some days
+BACKUP DATABASE [name] TO 'place' [WITH (retention_days = n)];
+
+-- Make a new database from a copy's newest run, or from the run at a time
+RESTORE DATABASE name FROM 'place' [LOCATION 'dir'] [AT (TIMESTAMP => 'time')];
+
+-- Write the log into Parquet files now, and the catalog down
+CHECKPOINT;
+
+-- Taken for other tools: statistics are kept with every write
+ANALYZE [VERBOSE] [table [(column, …)], …];
+
+-- Taken for other tools: each table's upkeep runs on its own
+VACUUM [FULL] [FREEZE] [VERBOSE] [ANALYZE] [table, …];
+```
+
+| Option | What it does |
+|---|---|
+| [Back up to a place](#back-up-to-a-place) | `TO 'place'` copies the database to a folder or a bucket URL. |
+| [Back up another database](#back-up-another-database) | `BACKUP DATABASE name TO` copies a database attached here. |
+| [Keep runs for some days](#keep-runs-for-some-days) | `retention_days` says how long earlier runs stay restorable. |
+| [Restore the newest run](#restore-the-newest-run) | `RESTORE DATABASE name FROM 'place'` makes a new database from a copy. |
+| [Restore a run at a time](#restore-a-run-at-a-time) | `AT (TIMESTAMP => '…')` takes the newest run at or before a time, in UTC. |
+| [Restore into a folder](#restore-into-a-folder) | `LOCATION 'dir'` puts the new database where you name. |
+| [Read it in place](#read-it-in-place) | `ATTACH` reads a copy without changing it. |
+| [CHECKPOINT](#checkpoint) | Writes the log into Parquet files and the catalog down. |
+| [ANALYZE](#analyze) | Taken, and nothing to do. |
+| [VACUUM](#vacuum) | Taken, with a notice. |
+
+## Back up
+
+`BACKUP DATABASE` copies the database as it is when the run starts. The database keeps serving and taking
+writes while the copy is made. A second run to the same place copies only the files written since the first,
+because files never change under their names.
+
+### Back up to a place
+
+`TO 'place'` names a folder, relative to where the node runs, or a URL such as `s3://other-bucket/backups/shop`.
+The place must be outside the database's own folder, and it must be empty the first time.
+
+**When to use it:** you want a copy you can restore after a mistake that [`UNDROP` or `AT`](/pondra/guides/past/)
+can't reach.
+
+```sql owner
+INSERT INTO orders VALUES (3, 'scone', 4);  -- a new order
+
+-- Only the new files are copied this time
+BACKUP DATABASE TO 'backups/shop';
+```
+
+```text
+{"backup":"/…/backups/shop","of":"/…/lake","run":"2026-12-26T04:04:29.644Z","tables":1,"objects":0,"bytes":0,"copied":0,"copied_bytes":0,"runs":2}
+```
+
+A copy into a bucket is written with the secret whose `SCOPE` covers that bucket. With no such secret, the node's
+own credentials are used.
+
+### Back up another database
+
+`BACKUP DATABASE name TO` copies a database attached to this one, not this one itself.
+
+**When to use it:** a database attached here has its own data, and it needs its own copy.
+
+```sql owner
+ATTACH 'backups/shop' AS sales_copy;  -- a copy of the shop
+
+-- Back that database up by its name
+BACKUP DATABASE sales_copy TO 'backups/sales_copy';
+```
+
+```text
+{"backup":"/…/backups/sales_copy","of":"/…/backups/shop","run":"2026-12-26T04:04:29.755Z","tables":1,"objects":0,"bytes":0,"copied":0,"copied_bytes":0,"runs":1}
+```
+
+### Keep runs for some days
+
+`WITH (retention_days = n)` sets how many days each run stays restorable. Without it, a backup keeps seven
+days, or the number it was last given.
+
+**When to use it:** an audit asks for a copy from a month ago, so the copy must keep runs that long.
+
+```sql owner
+BACKUP DATABASE TO 'backups/shop' WITH (retention_days = 30);  -- 30 days
+```
+
+```text
+{"backup":"/…/backups/shop","of":"/…/lake","run":"2026-12-26T04:04:29.831Z","tables":1,"objects":0,"bytes":0,"copied":0,"copied_bytes":0,"runs":3}
+```
+
+## Restore
+
+`RESTORE DATABASE` copies a backup's newest run into a new database, and attaches it under the name you give.
+It reads the backup only. The new database goes beside this one, or where `LOCATION` says.
+
+### Restore the newest run
+
+`RESTORE DATABASE name FROM 'place'` makes the new database from the newest run in the copy.
+
+**When to use it:** the newest copy has what you need, and the current database is the one you can't trust.
+
+```sql owner
+RESTORE DATABASE shop_restored FROM 'backups/shop';  -- the newest run
+
+-- Its orders, as the copy holds them
+SELECT id, item, qty FROM shop_restored.orders ORDER BY id;
+```
+
+```text
++----+-------+-----+
+| id | item  | qty |
++----+-------+-----+
+| 1  | tea   | 2   |
+| 2  | cake  | 1   |
+| 3  | scone | 4   |
++----+-------+-----+
+```
+
+The restored database's tasks are suspended, so a copy never sends mail or writes elsewhere on its own. Resume
+each one with `ALTER TASK name RESUME` once the copy should run it.
+
+### Restore a run at a time
+
+`AT (TIMESTAMP => '…')` takes the newest run at or before the time, in UTC. A time after the last run takes the
+newest run; a time before the first run is refused.
+
+**When to use it:** a table was wrong from a certain time, and you want the database as it was just before.
+
+```sql owner
+RESTORE DATABASE shop_2100 FROM 'backups/shop'  -- a run at a time
+  AT (TIMESTAMP => '2100-01-01 00:00:00');
+
+-- How many orders that run holds
+SELECT count(*) AS orders FROM shop_2100.orders;
+```
+
+```text
++--------+
+| orders |
++--------+
+| 3      |
++--------+
+```
+
+To go back, use a time between two runs. Each run's time is in the answer of its backup, in the `run` field.
+
+### Restore into a folder
+
+`LOCATION 'dir'` puts the new database in a folder you name, instead of beside this one. The folder must hold
+nothing yet.
+
+**When to use it:** the copy is for another disk, or a folder you keep apart from the lake.
+
+```sql owner
+RESTORE DATABASE shop_copy FROM 'backups/shop' LOCATION 'restored/shop_copy';
+```
+
+```text
+{"restored":"/…/restored/shop_copy","from":"/…/backups/shop","run":"2026-12-26T04:04:29.831Z","tables":1,"copied":0,"copied_bytes":0,"attached":"shop_copy"}
+```
+
+## Read it in place
+
+`ATTACH 'place' AS name` attaches the copy under a name, and its tables read as those of any database. No new
+database is made, and the copy is read-only: only its next `BACKUP DATABASE … TO` changes it.
+
+**When to use it:** you want to look at a copy before you decide whether to restore it.
+
+```sql owner
+ATTACH 'backups/shop' AS shop_backup;  -- the copy, by name
+
+-- Read its orders
+SELECT id, item, qty FROM shop_backup.orders ORDER BY id;
+```
+
+```text
++----+-------+-----+
+| id | item  | qty |
++----+-------+-----+
+| 1  | tea   | 2   |
+| 2  | cake  | 1   |
+| 3  | scone | 4   |
++----+-------+-----+
+```
+
+To work on what a copy holds without changing it, make a database of your own from it, with
+`CREATE DATABASE shop_test CLONE shop_backup`. Nothing is copied.
+
+## Tidy the lake
+
+These statements do work that other tools expect, so they are taken here. Most of them do nothing, because the
+lake keeps its files tidy as it writes.
+
+### CHECKPOINT
+
+`CHECKPOINT` writes every table's log into Parquet files now, and writes the catalog down. Other engines then
+read what is current.
+
+**When to use it:** a lake no node serves is read by another engine, and it must be up to date first.
+
+```sql
+-- Write the log into files now
+CHECKPOINT;
+```
+
+```text
+{"checkpoint":true,"rows_tiered":2,"rewritten":[]}
+```
+
+`CHECKPOINT` takes no table names: it does the whole lake. It works inside a transaction.
+
+### ANALYZE
+
+`ANALYZE` is taken and does nothing. Each table's statistics are kept with every write, so there is nothing to
+gather. A table that isn't there is refused, as in Postgres.
+
+**When to use it:** a BI tool or a migration sends `ANALYZE` before it reads a table. Spark's
+`ANALYZE TABLE t COMPUTE STATISTICS` is taken too.
+
+```sql
+-- Taken, with the statistics already kept
+ANALYZE orders;
+```
+
+```text
+{"command":"ANALYZE"}
+```
+
+### VACUUM
+
+`VACUUM` is taken, with a notice: each table's upkeep, compaction and tiering, runs on its own. Postgres's two
+forms are taken, `VACUUM [FULL] [FREEZE] [VERBOSE] [ANALYZE] [table]` and `VACUUM (option, …) [table]`.
+
+**When to use it:** `pgbench -i` or a migration sends `VACUUM`, and it needs the statement to succeed.
+
+```sql
+-- Taken, with the upkeep already running on its own
+VACUUM (ANALYZE, VERBOSE) orders;
+```
+
+```text
+VACUUM: nothing to do here, as each table's upkeep (compaction, tiering) runs on its own; CHECKPOINT writes every table's log into Parquet now
+{"command":"VACUUM"}
+```
+
+## Whole jobs
+
+A copy every night, kept for thirty days, is one task. Its statement runs on schedule, as the owner who made it:
+
+```sql owner
+CREATE TASK nightly_backup
+  SCHEDULE 'cron 0 3 * * * UTC'
+  AS BACKUP DATABASE TO 'backups/shop' WITH (retention_days = 30);
+```
+
+```text
+{"task":"nightly_backup","next":1798340400000,"after":[]}
+```
+
+The [backups guide](/pondra/guides/backups/) shows the whole routine, with the copies and the restores in it.
+
+## What it answers
+
+A backup answers with the run it took. `copied` counts only the files this run copied, and `runs` the runs the
+copy keeps:
+
+```text
+{"backup":"/…/backups/shop","of":"/…/lake","run":"2026-10-12T03:00:00.412Z","tables":1,
+ "objects":0,"bytes":0,"copied":0,"copied_bytes":0,"runs":1}
+```
+
+A restore answers with the run it copied and the database it attached. A restore of a copy with tasks says so,
+and lists the tasks it suspended:
+
+```text
+{"restored":"/…/shop_restored","from":"/…/backups/shop","run":"2026-10-12T03:00:00.834Z",
+ "tables":1,"copied":0,"copied_bytes":0,"notice":"tasks suspended, as in a backup:
+ nightly_backup (ALTER TASK name RESUME, once this copy should run them)",
+ "suspended":["nightly_backup"],"attached":"shop_restored"}
+```
+
+`CHECKPOINT` answers with the rows it wrote into files, and the files it rewrote:
+
+```text
+{"checkpoint":true,"rows_tiered":2,"rewritten":[]}
+```
+
+## Good to know
+
+- A place inside the database's own folder is refused, so a copy never lands in the lake it copies. A restore
+  goes into a new place that holds nothing yet, and a failed restore takes away what it made.
+- A folder is the node owner's: a `BACKUP` or `RESTORE` to a folder from anyone else is refused with `42501`.
+- A copy is read-only: a write to an attached copy is refused with `25006`.
+- Secrets stay sealed in a copy. Restoring them needs the same `PONDRA_SECRET_KEY` as the database, which a copy
+  never holds. Keep that key apart from the bucket.
+- `VACUUM` refuses a transaction block with `25001`, and an option Postgres doesn't have with `42601`. `ANALYZE`
+  and `VACUUM` that name a table which isn't there are refused with `42P01`. `CHECKPOINT` takes no table names,
+  and one given is a syntax error (`42601`).
+- The database's users, grants and code come back as the copy has them. Whoever can write a copy's place can add
+  a user to what is restored from it, so keep the place as closed as the database is.
+
+## Related
+
+- [Backups](/pondra/guides/backups/): the how-to: nightly copies, restores, and what a copy holds.
+- [Past versions](/pondra/guides/past/): `AT`, `UNDROP` and `CLONE`, which undo smaller losses without a copy.
+- [pondra backup and restore](/pondra/reference/cli/#pondra-backup-and-pondra-restore): the same from the command line, with no node running.

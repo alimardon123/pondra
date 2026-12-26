@@ -1,0 +1,609 @@
+---
+title: PIVOT and UNPIVOT
+description: Turn the values of a column into columns with PIVOT, and columns back into rows with UNPIVOT.
+setup: |
+  DROP VIEW IF EXISTS shop_grid;
+  CREATE OR REPLACE TABLE sales (shop VARCHAR, item VARCHAR, qty INT, amount DOUBLE);
+  INSERT INTO sales VALUES ('north', 'tea', 2, 7.0), ('north', 'cake', 1, 4.5), ('south', 'tea', 1, 3.5), ('south', 'pie', 2, 9.0), ('north', 'tea', 1, 3.5), ('east', 'cake', 3, 13.5);
+  CREATE OR REPLACE TABLE grid (shop VARCHAR, cake DOUBLE, pie DOUBLE, tea DOUBLE);
+  INSERT INTO grid VALUES ('east', 13.5, NULL, NULL), ('north', 4.5, NULL, 10.5), ('south', NULL, 9.0, 3.5)
+after:
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+`PIVOT` turns the values of one column into columns, so a list of sales becomes a grid with one row for each
+shop. `UNPIVOT` does the reverse: it turns columns back into rows. Use them for reports people read as a grid,
+and for a grid someone sent you that you need as rows.
+
+Make one column for each item, and one row for each shop:
+
+<Ways
+  ours
+  sql={`-- One column for each item, one row for each shop
+    PIVOT sales ON item IN ('cake', 'pie', 'tea')
+      USING sum(amount)
+      GROUP BY shop
+    ORDER BY shop;`}
+  python={`# One column for each item, one row for each shop
+    print(
+        db.sql("""
+        PIVOT sales ON item IN ('cake', 'pie', 'tea')
+        USING sum(amount)
+        GROUP BY shop
+        ORDER BY shop
+        """).rows()
+    )`}
+  pyspark={`# One column for each item, one row for each shop
+    print(
+        spark.con.sql("""
+        PIVOT sales ON item IN ('cake', 'pie', 'tea')
+        USING sum(amount)
+        GROUP BY shop
+        ORDER BY shop
+        """).rows()
+    )`}
+/>
+
+```text
++-------+------+-----+------+
+| shop  | cake | pie | tea  |
++-------+------+-----+------+
+| east  | 13.5 |     |      |
+| north | 4.5  |     | 10.5 |
+| south |      | 9.0 | 3.5  |
++-------+------+-----+------+
+```
+
+The examples start from two tables. `sales` holds one row for each sale, and `grid` holds a grid someone sent
+you. Each example starts from the same rows:
+
+```sql
+-- Every sale, in order
+SELECT * FROM sales ORDER BY shop, item, qty;
+
+-- The grid someone sent
+SELECT * FROM grid ORDER BY shop;
+```
+
+```text
++-------+------+-----+--------+
+| shop  | item | qty | amount |
++-------+------+-----+--------+
+| east  | cake | 3   | 13.5   |
+| north | cake | 1   | 4.5    |
+| north | tea  | 1   | 3.5    |
+| north | tea  | 2   | 7.0    |
+| south | pie  | 2   | 9.0    |
+| south | tea  | 1   | 3.5    |
++-------+------+-----+--------+
++-------+------+-----+------+
+| shop  | cake | pie | tea  |
++-------+------+-----+------+
+| east  | 13.5 |     |      |
+| north | 4.5  |     | 10.5 |
+| south |      | 9.0 | 3.5  |
++-------+------+-----+------+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+-- One column for each value, one row for each group
+PIVOT table ON column [IN (value, …)] [USING aggregate [AS name], …]
+  [GROUP BY column, …] [ORDER BY …] [LIMIT n];
+
+-- The same, in the standard form
+FROM table PIVOT (aggregate [AS name], … FOR column IN (value, …));
+
+-- One row for each column named, with its name and value
+UNPIVOT table ON column, … [INTO NAME name VALUE name]
+  [ORDER BY …] [LIMIT n];
+
+-- The same, in the standard form, with NULLs kept or left out
+FROM table UNPIVOT [INCLUDE NULLS | EXCLUDE NULLS]
+  (value FOR name IN (column, …));
+```
+
+A `PIVOT` takes one column after `ON`. An `UNPIVOT` takes the columns it turns into rows.
+
+| Option | What it does |
+|---|---|
+| [`ON`, for PIVOT](#one-column-for-each-value) | The column whose values become columns. |
+| [`IN (…)`](#one-column-for-each-value) | The values that become columns, in the order you list them. |
+| [`USING`](#several-aggregates) | The aggregates. Each one makes a column for each value. Without it, the count of rows. |
+| [`GROUP BY`](#group-the-rows) | The columns that make one row. Without it, every other column does. |
+| [No `IN`](#values-the-query-finds) | The query finds the values when it runs. |
+| [The standard form of PIVOT](#the-standard-form-of-pivot) | `FROM … PIVOT (…)`, the form the SQL standard writes. |
+| [`ON`, for UNPIVOT](#columns-into-rows) | The columns that become rows. |
+| [`INTO NAME … VALUE …`](#name-the-new-columns) | The names of the two new columns. |
+| [`INCLUDE NULLS`](#keep-the-nulls) | Keeps the rows whose value is NULL. |
+| [`EXCLUDE NULLS`](#leave-the-nulls-out) | Leaves the rows whose value is NULL out. This is the default. |
+| [The standard form of UNPIVOT](#the-standard-form-of-unpivot) | `FROM … UNPIVOT (…)`, the form the SQL standard writes. |
+
+## PIVOT
+
+Each value after `IN` makes a column. Each row of the result is one group of the other columns.
+
+### One column for each value
+
+Each value in `IN (…)` makes its own column. The values that are not listed make no column.
+
+**When to use it:** you know which items the report shows, so its columns stay the same.
+
+<Ways
+  ours
+  sql={`-- Only cake and tea, with the quantities sold
+    PIVOT sales ON item IN ('cake', 'tea')
+      USING sum(qty)
+      GROUP BY shop
+    ORDER BY shop;`}
+  python={`# Only cake and tea, with the quantities sold
+    print(
+        db.sql("""
+        PIVOT sales ON item IN ('cake', 'tea')
+        USING sum(qty)
+        GROUP BY shop
+        ORDER BY shop
+        """).rows()
+    )`}
+  pyspark={`# Only cake and tea, with the quantities sold
+    print(
+        spark.con.sql("""
+        PIVOT sales ON item IN ('cake', 'tea')
+        USING sum(qty)
+        GROUP BY shop
+        ORDER BY shop
+        """).rows()
+    )`}
+/>
+
+```text
++-------+------+-----+
+| shop  | cake | tea |
++-------+------+-----+
+| east  | 3    |     |
+| north | 1    | 3   |
+| south |      | 1   |
++-------+------+-----+
+```
+
+### Several aggregates
+
+Each aggregate in `USING` makes a column for each value. Its column is named for the value and the alias, such as
+`cake_total`.
+
+**When to use it:** a report that shows the total and the number of sales for each item.
+
+<Ways
+  ours
+  sql={`-- The total and the count for each item
+    PIVOT sales ON item IN ('cake', 'tea')
+      USING sum(amount) AS total, count(*) AS n
+      GROUP BY shop
+    ORDER BY shop;`}
+  python={`# The total and the count for each item
+    print(
+        db.sql("""
+        PIVOT sales ON item IN ('cake', 'tea')
+        USING sum(amount) AS total, count(*) AS n
+        GROUP BY shop
+        ORDER BY shop
+        """).rows()
+    )`}
+  pyspark={`# The total and the count for each item
+    print(
+        spark.con.sql("""
+        PIVOT sales ON item IN ('cake', 'tea')
+        USING sum(amount) AS total, count(*) AS n
+        GROUP BY shop
+        ORDER BY shop
+        """).rows()
+    )`}
+/>
+
+```text
++-------+------------+--------+-----------+-------+
+| shop  | cake_total | cake_n | tea_total | tea_n |
++-------+------------+--------+-----------+-------+
+| east  | 13.5       | 1      |           | 0     |
+| north | 4.5        | 1      | 10.5      | 2     |
+| south |            | 0      | 3.5       | 1     |
++-------+------------+--------+-----------+-------+
+```
+
+### Group the rows
+
+`GROUP BY` names the columns that make one row. The aggregates work out each group.
+
+**When to use it:** the report is one row for each shop and quantity, not for each shop alone.
+
+<Ways
+  ours
+  sql={`-- One row for each shop and quantity
+    PIVOT sales ON item IN ('cake', 'pie', 'tea')
+      USING sum(amount)
+      GROUP BY shop, qty
+    ORDER BY shop, qty;`}
+  python={`# One row for each shop and quantity
+    print(
+        db.sql("""
+        PIVOT sales ON item IN ('cake', 'pie', 'tea')
+        USING sum(amount)
+        GROUP BY shop, qty
+        ORDER BY shop, qty
+        """).rows()
+    )`}
+  pyspark={`# One row for each shop and quantity
+    print(
+        spark.con.sql("""
+        PIVOT sales ON item IN ('cake', 'pie', 'tea')
+        USING sum(amount)
+        GROUP BY shop, qty
+        ORDER BY shop, qty
+        """).rows()
+    )`}
+/>
+
+```text
++-------+-----+------+-----+------+
+| shop  | qty | cake | pie | tea  |
++-------+-----+------+-----+------+
+| east  | 3   | 13.5 |     |      |
+| north | 1   | 4.5  |     | 3.5  |
+| north | 2   |      |     | 7.0  |
+| south | 1   |      |     | 3.5  |
+| south | 2   |      | 9.0 |      |
++-------+-----+------+-----+------+
+```
+
+### Values the query finds
+
+Leave out `IN` and the query finds the values in the data when it runs. The columns then follow the data, in
+alphabetical order.
+
+**When to use it:** you look at data whose items you don't know yet.
+
+<Ways
+  ours
+  sql={`-- One column for each item the data holds
+    PIVOT sales ON item USING sum(amount)
+    GROUP BY shop
+    ORDER BY shop;`}
+  python={`# One column for each item the data holds
+    print(
+        db.sql("""
+        PIVOT sales ON item USING sum(amount)
+        GROUP BY shop
+        ORDER BY shop
+        """).rows()
+    )`}
+  pyspark={`# One column for each item the data holds
+    print(
+        spark.con.sql("""
+        PIVOT sales ON item USING sum(amount)
+        GROUP BY shop
+        ORDER BY shop
+        """).rows()
+    )`}
+/>
+
+```text
++-------+------+-----+------+
+| shop  | cake | pie | tea  |
++-------+------+-----+------+
+| east  | 13.5 |     |      |
+| north | 4.5  |     | 10.5 |
+| south |      | 9.0 | 3.5  |
++-------+------+-----+------+
+```
+
+### The standard form of PIVOT
+
+`FROM … PIVOT (…)` is the form the SQL standard writes. It groups by every column the source keeps, so
+the source here holds only the columns the report needs.
+
+**When to use it:** you write SQL that other engines also read.
+
+<Ways
+  ours
+  sql={`-- The same grid, in the standard form
+    FROM (SELECT shop, item, amount FROM sales)
+    PIVOT (sum(amount) FOR item IN ('cake', 'pie', 'tea'))
+    ORDER BY shop;`}
+  pyspark={`# The same grid, in the standard form
+    print(
+        spark.con.sql("""
+        FROM (SELECT shop, item, amount FROM sales)
+        PIVOT (sum(amount) FOR item IN ('cake', 'pie', 'tea'))
+        ORDER BY shop
+        """).rows()
+    )`}
+/>
+
+```text
++-------+------+-----+------+
+| shop  | cake | pie | tea  |
++-------+------+-----+------+
+| east  | 13.5 |     |      |
+| north | 4.5  |     | 10.5 |
+| south |      | 9.0 | 3.5  |
++-------+------+-----+------+
+```
+
+## UNPIVOT
+
+Each column named after `ON`, or in the standard form's list, becomes rows: one row for each column of each
+row of the source.
+
+### Columns into rows
+
+`UNPIVOT … ON` turns each named column into rows. The new columns are called `name` and `value` unless you
+name them.
+
+**When to use it:** a grid has a column for each item, and you need one row for each item sold.
+
+<Ways
+  pyspark={`# One row for each item sold, with the item in name
+    (
+        spark.table("grid")
+        .unpivot(["shop"], ["cake", "pie", "tea"], "name", "value")
+        .where(F.col("value").isNotNull())
+        .orderBy("shop", "name")
+        .show()
+    )`}
+  sql={`-- One row for each item sold
+    UNPIVOT grid ON cake, pie, tea
+    ORDER BY shop, name;`}
+  python={`# One row for each item sold
+    print(
+        db.sql("""
+        UNPIVOT grid ON cake, pie, tea
+        ORDER BY shop, name
+        """).rows()
+    )`}
+  javascript={`// One row for each item sold
+    console.log(await db.sql("UNPIVOT grid ON cake, pie, tea ORDER BY shop, name"));`}
+/>
+
+```text
++-------+------+-------+
+| shop  | name | value |
++-------+------+-------+
+| east  | cake | 13.5  |
+| north | cake | 4.5   |
+| north | tea  | 10.5  |
+| south | pie  | 9.0   |
+| south | tea  | 3.5   |
++-------+------+-------+
+```
+
+### Name the new columns
+
+`INTO NAME` names the column that holds the old column's name. `VALUE` names the column that holds its value.
+
+**When to use it:** the names must match the report you send on, such as `item` and `total`.
+
+<Ways
+  pyspark={`# The new columns are item and total
+    (
+        spark.table("grid")
+        .unpivot(["shop"], ["cake", "pie", "tea"], "item", "total")
+        .where(F.col("total").isNotNull())
+        .orderBy("shop", "item")
+        .show()
+    )`}
+  sql={`-- The new columns are item and total
+    UNPIVOT grid ON cake, pie, tea
+      INTO NAME item VALUE total
+    ORDER BY shop, item;`}
+  python={`# The new columns are item and total
+    print(
+        db.sql("""
+        UNPIVOT grid ON cake, pie, tea
+          INTO NAME item VALUE total
+        ORDER BY shop, item
+        """).rows()
+    )`}
+  javascript={`// The new columns are item and total
+    console.log(await db.sql(
+      "UNPIVOT grid ON cake, pie, tea INTO NAME item VALUE total ORDER BY shop, item"
+    ));`}
+/>
+
+```text
++-------+------+-------+
+| shop  | item | total |
++-------+------+-------+
+| east  | cake | 13.5  |
+| north | cake | 4.5   |
+| north | tea  | 10.5  |
+| south | pie  | 9.0   |
+| south | tea  | 3.5   |
++-------+------+-------+
+```
+
+### Keep the NULLs
+
+`INCLUDE NULLS` keeps a row for each column even when its value is NULL. Only the standard form takes it.
+
+**When to use it:** every item needs a row, sold or not, so the report lists the gaps.
+
+<Ways
+  ours
+  sql={`-- A row for each shop and item, NULL where none was sold
+    FROM grid
+    UNPIVOT INCLUDE NULLS (total FOR item IN (cake, pie, tea))
+    ORDER BY shop, item;`}
+  pyspark={`# A row for each shop and item, NULL where none was sold
+    print(
+        spark.con.sql("""
+        FROM grid
+        UNPIVOT INCLUDE NULLS (total FOR item IN (cake, pie, tea))
+        ORDER BY shop, item
+        """).rows()
+    )`}
+/>
+
+```text
++-------+------+-------+
+| shop  | item | total |
++-------+------+-------+
+| east  | cake | 13.5  |
+| east  | pie  |       |
+| east  | tea  |       |
+| north | cake | 4.5   |
+| north | pie  |       |
+| north | tea  | 10.5  |
+| south | cake |       |
+| south | pie  | 9.0   |
+| south | tea  | 3.5   |
++-------+------+-------+
+```
+
+### Leave the NULLs out
+
+`EXCLUDE NULLS` leaves out each row whose value is NULL. The `ON` form does this too, so it is the default.
+
+**When to use it:** only the items that were sold matter, and the gaps are noise.
+
+<Ways
+  ours
+  sql={`-- Only the items that were sold
+    FROM grid
+    UNPIVOT EXCLUDE NULLS (total FOR item IN (cake, pie, tea))
+    ORDER BY shop, item;`}
+  pyspark={`# Only the items that were sold
+    print(
+        spark.con.sql("""
+        FROM grid
+        UNPIVOT EXCLUDE NULLS (total FOR item IN (cake, pie, tea))
+        ORDER BY shop, item
+        """).rows()
+    )`}
+/>
+
+```text
++-------+------+-------+
+| shop  | item | total |
++-------+------+-------+
+| east  | cake | 13.5  |
+| north | cake | 4.5   |
+| north | tea  | 10.5  |
+| south | pie  | 9.0   |
+| south | tea  | 3.5   |
++-------+------+-------+
+```
+
+### The standard form of UNPIVOT
+
+`FROM … UNPIVOT (…)` is the form the SQL standard writes. It takes the value column and the name column
+in its brackets.
+
+**When to use it:** you write SQL that other engines also read, or you need `INCLUDE NULLS`.
+
+<Ways
+  ours
+  sql={`-- The same rows as ON, in the standard form
+    FROM grid
+    UNPIVOT (total FOR item IN (cake, pie, tea))
+    ORDER BY shop, item;`}
+  pyspark={`# The same rows as ON, in the standard form
+    print(
+        spark.con.sql("""
+        FROM grid
+        UNPIVOT (total FOR item IN (cake, pie, tea))
+        ORDER BY shop, item
+        """).rows()
+    )`}
+/>
+
+```text
++-------+------+-------+
+| shop  | item | total |
++-------+------+-------+
+| east  | cake | 13.5  |
+| north | cake | 4.5   |
+| north | tea  | 10.5  |
+| south | pie  | 9.0   |
+| south | tea  | 3.5   |
++-------+------+-------+
+```
+
+## Whole jobs
+
+Two real tasks that use several options together.
+
+### Keep a report as a view
+
+A view with its values named keeps the same columns when new items arrive. The `IN` list is what makes them fixed.
+
+```sql
+-- The report, kept as a view with its items named
+CREATE OR REPLACE VIEW shop_grid AS
+FROM (SELECT shop, item, amount FROM sales)
+PIVOT (sum(amount) FOR item IN ('cake', 'pie', 'tea'));
+
+-- Read the report
+SELECT * FROM shop_grid ORDER BY shop;
+```
+
+```text
++-------+------+-----+------+
+| shop  | cake | pie | tea  |
++-------+------+-----+------+
+| east  | 13.5 |     |      |
+| north | 4.5  |     | 10.5 |
+| south |      | 9.0 | 3.5  |
++-------+------+-----+------+
+```
+
+### Turn a report back into rows
+
+A report in a view can be read back as rows, one for each item sold. Its gaps go, as `EXCLUDE NULLS` does.
+
+```sql
+-- The report, as a view
+CREATE OR REPLACE VIEW shop_grid AS
+FROM (SELECT shop, item, amount FROM sales)
+PIVOT (sum(amount) FOR item IN ('cake', 'pie', 'tea'));
+
+-- One row for each item sold, from the view
+UNPIVOT shop_grid ON cake, pie, tea
+  INTO NAME item VALUE total
+ORDER BY shop, item;
+```
+
+```text
++-------+------+-------+
+| shop  | item | total |
++-------+------+-------+
+| east  | cake | 13.5  |
+| north | cake | 4.5   |
+| north | tea  | 10.5  |
+| south | pie  | 9.0   |
+| south | tea  | 3.5   |
++-------+------+-------+
+```
+
+## Good to know
+
+- `PIVOT … ON` takes one column. `ON item, qty` is a syntax error.
+- The `ON` form is a statement of its own. `CREATE VIEW … AS PIVOT` is a syntax error too: in a view or a table,
+  write the standard `FROM … PIVOT (…)` form.
+- Without `GROUP BY`, every column the pivot doesn't turn into a column makes its own rows. A `qty` column in the
+  source splits each shop into one row for each quantity.
+- A cell with no row in the group is NULL. A `count(*)` shows `0` there instead.
+- SQL Server's `PIVOT (… FOR … IN ([cake], …))` with brackets is refused by name: write `IN ('cake', …)`.
+- Python and JavaScript have no pivot or unpivot method, so their examples send the SQL. PySpark's
+  `groupBy().pivot()` raises `NotImplementedError`, so the PIVOT examples send the SQL through `spark.con.sql`.
+
+## Related
+
+- [SELECT](/pondra/sql/select/): the `GROUP BY` and the aggregates a pivot uses.
+- [Query](/pondra/guides/query/#write-it-as-duckdb-does): PIVOT and UNPIVOT among the other forms Pondra takes from DuckDB.
+- [CREATE VIEW](/pondra/sql/create-view/): keep a report with its items named, so its columns stay the same.
+- [PySpark](/pondra/reference/pyspark/): its `unpivot` and `melt` methods, and why `pivot` raises.

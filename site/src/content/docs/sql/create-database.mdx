@@ -1,0 +1,655 @@
+---
+title: CREATE DATABASE, SCHEMA and ATTACH
+sidebar:
+  label: CREATE DATABASE
+description: Group tables in schemas, make databases and branches, attach other lakes and name a table in full.
+setup: |
+  DETACH IF EXISTS old;
+  DETACH IF EXISTS cold;
+  DETACH IF EXISTS spare;
+  DROP DATABASE IF EXISTS dev;
+  DROP DATABASE IF EXISTS pilot;
+  DROP DATABASE IF EXISTS trial;
+  CREATE DATABASE IF NOT EXISTS staging CLONE lake;
+  CREATE DATABASE IF NOT EXISTS retired CLONE lake;
+  DROP DATABASE IF EXISTS retired;
+  DETACH IF EXISTS spare;
+  CREATE DATABASE IF NOT EXISTS spare;
+  CREATE DATABASE IF NOT EXISTS archive;
+  CREATE TABLE IF NOT EXISTS archive.old_orders (id BIGINT, item VARCHAR);
+  DELETE FROM archive.old_orders;
+  INSERT INTO archive.old_orders VALUES (0, 'scone'), (5, 'bun');
+  DETACH archive;
+  DROP SCHEMA IF EXISTS sales CASCADE;
+  DROP SCHEMA IF EXISTS team CASCADE;
+  CREATE SCHEMA team;
+  CREATE TABLE team.members (id BIGINT, name VARCHAR);
+  INSERT INTO team.members VALUES (1, 'ann'), (2, 'bob');
+  CREATE SCHEMA IF NOT EXISTS old_team;
+  DROP TABLE IF EXISTS old_team.members;
+  CREATE TABLE old_team.members (id BIGINT, name VARCHAR);
+  INSERT INTO old_team.members VALUES (3, 'cy');
+  DROP SCHEMA old_team CASCADE;
+  CREATE OR REPLACE TABLE orders (id BIGINT, item VARCHAR, amount DOUBLE);
+  INSERT INTO orders VALUES (1, 'tea', 3.5), (2, 'cake', 12.0), (3, 'pie', 7.25)
+after: SELECT id, item, amount FROM orders ORDER BY id
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+A lake holds schemas, tables and other databases. A schema groups tables under a name of their own. A
+database is a lake of its own beside this one: a branch copies this lake's tables without copying their
+files, and an attached lake lets you read another lake's tables next to yours.
+
+Give each team its own schema, so two teams can each have a table called `members`:
+
+<Ways
+  sql={`-- A schema for the sales tables
+    CREATE SCHEMA sales;`}
+  after={`SELECT DISTINCT schema_name FROM information_schema.schemata
+    WHERE schema_name IN ('public', 'sales')
+    ORDER BY schema_name`}
+/>
+
+```text
++-------------+
+| schema_name |
++-------------+
+| public      |
+| sales       |
++-------------+
+```
+
+In the examples, `orders` is the lake's own table and `archive` holds old orders in a database of its
+own. Each example starts from the same rows:
+
+```sql
+-- The lake's orders
+SELECT * FROM orders ORDER BY id;
+```
+
+```text
++----+------+--------+
+| id | item | amount |
++----+------+--------+
+| 1  | tea  | 3.5    |
+| 2  | cake | 12.0   |
+| 3  | pie  | 7.25   |
++----+------+--------+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+-- A schema, to hold tables under its own name
+CREATE SCHEMA [IF NOT EXISTS] name [AUTHORIZATION user];
+
+-- Removes a schema, and with CASCADE its tables
+DROP SCHEMA [IF EXISTS] name [CASCADE];
+
+-- Brings a dropped schema back
+UNDROP SCHEMA name;
+
+-- A database beside this lake, or a branch of it
+CREATE DATABASE [IF NOT EXISTS] name [LOCATION 'dir']
+  [CLONE base [WITH (schemas = (s, …))] [WITH NO DATA]];
+
+-- Copies the tables the base changed into a branch
+ALTER DATABASE name REFRESH [t, …];
+
+-- Protects a database, or sets how renames are followed
+ALTER DATABASE name SET (protected = true | false);
+ALTER DATABASE name SET (binding = 'object' | 'name');
+ALTER DATABASE name RESET (binding);
+
+-- Moves a lake that is held in memory
+ALTER DATABASE name SET LOCATION 'folder' | 's3://…';
+
+-- Drops a branch, and keeps it for 7 days unless PURGE
+DROP DATABASE [IF EXISTS] name [PURGE];
+
+-- Brings a dropped branch back
+UNDROP DATABASE name;
+
+-- Attaches a lake from a folder, under a name
+ATTACH 'dir' AS name;
+
+-- Attaches a lake on another server, for reading
+ATTACH 'url' AS name (READ_ONLY [, ENDPOINT 'https://…']);
+
+-- Attaches another engine's catalog, table or topic
+ATTACH 'url' AS name (TYPE iceberg | delta | kafka, …);
+
+-- Lets go of an attached lake
+DETACH [IF EXISTS] name;
+
+-- Makes a schema, or a database, the one a plain name means
+USE schema | database | database.schema;
+```
+
+Each statement changes one thing. A name is letters, digits, `_` and `-`.
+
+| Option | What it does |
+|---|---|
+| [Make a schema](#make-a-schema) | Starts a schema, to hold tables under its own name. |
+| [Drop a schema](#drop-a-schema) | Removes a schema, and with `CASCADE` the tables in it. |
+| [Bring back a schema](#bring-back-a-schema) | Brings a dropped schema back, with what it held. |
+| [Make a database](#make-a-database) | Starts a lake beside this one, attached by name. `LOCATION` picks its folder. |
+| [Branch a database](#branch-a-database) | Copies this lake's tables into a new database. `WITH (schemas = …)` and `WITH NO DATA` limit the copy. |
+| [Bring a branch up to date](#bring-a-branch-up-to-date) | Copies a table the base changed into the branch. |
+| [Protect a database](#protect-a-database) | Stops a project's objects changing except by an apply. |
+| [Choose how renames are followed](#choose-how-renames-are-followed) | Sets whether readers of a renamed table follow the object or its name. |
+| [Move a lake in memory](#move-a-lake-in-memory) | Moves a lake that is held in memory to a folder or a bucket. |
+| [Drop a database](#drop-a-database) | Drops a branch, and keeps it for 7 days. `PURGE` deletes it at once. |
+| [Bring back a database](#bring-back-a-database) | Brings a dropped branch back, while it is kept. |
+| [Attach a lake](#attach-a-lake) | Reads another lake's tables under a name of your own. |
+| [Attach an Iceberg catalog](#attach-an-iceberg-catalog) | Reads an Iceberg catalog's tables as `name.schema.table`. |
+| [Attach a lake on another server](#attach-a-lake-on-another-server) | Reads a lake on another server. `READ_ONLY` refuses writes to it. |
+| [Detach a lake](#detach-a-lake) | Lets go of an attached lake. Its folder stays. |
+| [Use a database or schema](#use-a-database-or-schema) | Makes a schema, or a database, the one a name with no prefix means. |
+
+## Schemas
+
+Schemas hold tables, and a name with a schema in front of it reads the table in that schema.
+
+### Make a schema
+
+Starts a schema, which holds tables under its own name.
+
+**When to use it:** two teams each need a table called `members`.
+
+`AUTHORIZATION user` is accepted, but the owner it names is not kept: the schema's owner is `admin`.
+
+A table goes in a schema with the schema's name in front:
+
+```sql
+-- A schema for the sales tables
+CREATE SCHEMA IF NOT EXISTS sales;
+
+-- A table in it
+CREATE TABLE sales.regions (code VARCHAR, name VARCHAR);
+```
+
+### Drop a schema
+
+Removes a schema. A schema with tables in it is refused, unless `CASCADE` removes them too. `CASCADE` also drops the views outside the schema that read its tables.
+
+**When to use it:** a team's schema is no longer used, and its tables go with it.
+
+<Ways
+  sql={`-- The team's schema goes, with its tables
+    DROP SCHEMA team CASCADE;`}
+  after={`SELECT DISTINCT schema_name FROM information_schema.schemata
+    WHERE schema_name IN ('public', 'team')
+    ORDER BY schema_name`}
+/>
+
+```text
++-------------+
+| schema_name |
++-------------+
+| public      |
++-------------+
+```
+
+### Bring back a schema
+
+Brings a dropped schema back with the tables it held, while it is kept.
+
+**When to use it:** a schema was dropped by mistake.
+
+<Ways ours
+  sql={`-- The schema comes back with its table
+    UNDROP SCHEMA old_team;`}
+  after={`SELECT table_schema, table_name
+    FROM information_schema.tables
+    WHERE table_schema = 'old_team'
+    ORDER BY table_name`}
+/>
+
+```text
++--------------+------------+
+| table_schema | table_name |
++--------------+------------+
+| old_team     | members    |
++--------------+------------+
+```
+
+## Databases and branches
+
+A database here is a lake beside this one. It has its own folder, its own tables and its own tasks.
+
+### Make a database
+
+Starts a lake beside this one, and attaches it under the name you give. With `IF NOT EXISTS` a lake that
+is already there is attached rather than refused. With `LOCATION 'dir'` the lake goes in that folder
+instead.
+
+**When to use it:** old orders are kept apart from the live tables, and you still query both.
+
+<Ways ours
+  sql={`-- A lake of its own for the old orders
+    CREATE DATABASE IF NOT EXISTS cold;`}
+  after={`SELECT name FROM pondra.databases ORDER BY name`}
+/>
+
+```text
++---------+
+| name    |
++---------+
+| cold    |
+| lake    |
+| spare   |
+| staging |
++---------+
+```
+
+### Branch a database
+
+Makes a branch: a database with this lake's tables and rows, and no data file copied. Writes to the
+branch do not reach the lake, and the lake's writes do not reach the branch.
+
+**When to use it:** you want to try a change on a copy before it touches the real tables.
+
+<Ways ours
+  sql={`-- A branch of this lake, to try changes on
+    CREATE DATABASE dev CLONE lake;`}
+  after={`SELECT name, base FROM pondra.databases
+    WHERE name IN ('dev', 'lake')
+    ORDER BY name`}
+/>
+
+```text
++------+------+
+| name | base |
++------+------+
+| dev  | lake |
+| lake |      |
++------+------+
+```
+
+`WITH (schemas = (s, …))` copies only the schemas named, and `WITH NO DATA` copies the tables without
+their rows.
+
+### Bring a branch up to date
+
+Copies the tables the base has changed into the branch, in one commit. Name the tables, or leave the
+list out to bring every table up to date. A materialized view that reads one of the tables is refreshed too.
+
+**When to use it:** the lake got new rows, and the branch should see them too.
+
+A branch is made from the lake, then the lake changes, then the branch is refreshed. These statements
+run in a row, so they go in one block:
+
+```sql
+-- A branch of the lake, with its orders as they are now
+CREATE DATABASE pilot CLONE lake;
+
+-- A new order in the lake, after the branch was made
+INSERT INTO orders VALUES (4, 'bun', 2.0);
+
+-- Copy the changed table into the branch
+ALTER DATABASE pilot REFRESH orders;
+
+-- The branch has the new order too
+SELECT id, item FROM pilot.orders ORDER BY id;
+```
+
+```text
++----+------+
+| id | item |
++----+------+
+| 1  | tea  |
+| 2  | cake |
+| 3  | pie  |
+| 4  | bun  |
++----+------+
+```
+
+### Protect a database
+
+Sets `protected`. While a database is protected, a project's objects change only by an apply. Only an
+admin lifts the protection, and the change is kept in the audit log.
+
+**When to use it:** production is shared, and changes must go through a reviewed project.
+
+Run it while connected to the database itself, for example with `psql -d` set to its name. An
+`ALTER DATABASE` sent from another database is refused.
+
+```sql norun
+-- Protect the production database
+ALTER DATABASE prod SET (protected = true);
+
+-- Lift the protection, as an admin
+ALTER DATABASE prod SET (protected = false);
+```
+
+### Choose how renames are followed
+
+Sets `binding` to `'object'` or `'name'`. It decides what a view or a grant follows when a table is
+renamed. `RESET (binding)` puts back the default.
+
+**When to use it:** views should keep reading a renamed table, or should stop when its name changes.
+
+Run it while connected to the database itself, as for `protected`.
+
+```sql norun
+-- A renamed table's readers follow its name
+ALTER DATABASE prod SET (binding = 'name');
+
+-- Put back the default
+ALTER DATABASE prod RESET (binding);
+```
+
+### Move a lake in memory
+
+Moves a lake that is held in memory to a folder or to a bucket, and keeps it running on the same node.
+A lake on disk or in a bucket moves with `BACKUP` and `RESTORE` instead.
+
+**When to use it:** a lake started in memory for a test needs to be kept.
+
+Statements sent while the move runs wait for it to finish. If the move fails, the `move_failed` column of `pondra.databases` says why.
+
+```sql norun
+-- Keep a lake that is held in memory, on disk
+ALTER DATABASE scratch SET LOCATION 'scratch_lake';
+```
+
+### Drop a database
+
+Drops a branch, its folder and all. The branch is kept for 7 days, and `UNDROP DATABASE` brings it back
+until then. `PURGE` deletes it at once. A branch with branches of its own is refused.
+
+**When to use it:** a branch has done its job and is no longer needed.
+
+<Ways ours
+  sql={`-- The branch is dropped, and kept for a week
+    DROP DATABASE staging;`}
+  after={`SELECT name FROM pondra.databases ORDER BY name`}
+/>
+
+```text
++-------+
+| name  |
++-------+
+| lake  |
+| spare |
++-------+
+```
+
+### Bring back a database
+
+Brings a dropped branch back, with its tables and rows, while it is kept.
+
+**When to use it:** a branch was dropped too early.
+
+<Ways ours
+  sql={`-- The branch comes back
+    UNDROP DATABASE retired;`}
+  after={`SELECT name FROM pondra.databases ORDER BY name`}
+/>
+
+```text
++---------+
+| name    |
++---------+
+| lake    |
+| retired |
+| spare   |
+| staging |
++---------+
+```
+
+## Attached lakes
+
+An attached lake is another lake, read next to this one. Its tables are named by the lake's name in front.
+
+### Attach a lake
+
+Attaches a lake from a folder under a name of your own. The attachment is kept in the lake, so every node
+sees it, and a restarted node attaches it again.
+
+**When to use it:** an archive lake is read next to the live tables.
+
+<Ways ours
+  sql={`-- Attach the archive, and read it as old
+    ATTACH 'archive' AS old;`}
+  after={`SELECT id, item FROM old.old_orders ORDER BY id`}
+/>
+
+```text
++----+-------+
+| id | item  |
++----+-------+
+| 0  | scone |
+| 5  | bun   |
++----+-------+
+```
+
+### Attach an Iceberg catalog
+
+Attaches an Iceberg REST catalog by its URL, with a secret that signs in to it. Its tables are read as
+`name.schema.table`, and a `SELECT` can join them with this lake's own tables.
+
+**When to use it:** a catalog of Iceberg tables is kept by another system.
+
+```sql norun
+-- A secret with the catalog's token
+CREATE SECRET polaris (
+  TYPE iceberg,
+  TOKEN 'my-token',
+  SCOPE 'https://catalog.example.com'
+);
+
+-- Attach the catalog as pol
+ATTACH 'https://catalog.example.com/api/catalog' AS pol
+  (TYPE iceberg, SECRET polaris);
+
+-- Each order with its row in the lake's table
+SELECT * FROM pol.sales.orders o JOIN orders p ON o.id = p.id;
+```
+
+A catalog that lends keys to its files is asked for them. AWS Glue and S3 Tables are attached the same way,
+with an `s3` secret and `ENDPOINT_TYPE`. See [files and other lakes](/pondra/guides/files-and-other-lakes/).
+
+### Attach a lake on another server
+
+Attaches a lake that another server serves. `READ_ONLY` makes the attachment for reading: a write to it is
+refused by name. `ENDPOINT` names the server's address when it differs from the URL.
+
+**When to use it:** a branch on staging reads production's tables, and must not write to them.
+
+The URL needs a secret whose `SCOPE` covers it.
+
+```sql norun
+-- A secret for the production bucket
+CREATE SECRET prod (
+  TYPE s3,
+  KEY_ID 'my-key-id',
+  SECRET 'my-secret',
+  SCOPE 's3://acme-prod'
+);
+
+-- Attach production read only
+ATTACH 's3://acme-prod/prod' AS prod (READ_ONLY, ENDPOINT 'https://prod.acme.com');
+```
+
+`TYPE delta`, `TYPE iceberg` and `TYPE kafka` attach another engine's table or topic instead of a lake.
+
+### Detach a lake
+
+Lets go of an attached lake. Its folder stays, and `ATTACH` brings it back. A lake that the node was
+started with on its command line can't be detached.
+
+**When to use it:** a lake is no longer read, or a name is needed for another lake.
+
+<Ways ours
+  sql={`-- Let go of the spare lake
+    DETACH spare;`}
+  after={`SELECT name FROM pondra.databases ORDER BY name`}
+/>
+
+```text
++---------+
+| name    |
++---------+
+| lake    |
+| staging |
++---------+
+```
+
+## Names and the session's place
+
+A name with one part is a table in the lake's `public` schema. A name with two parts is a schema, or an
+attached lake's `public` table. A name with three parts is a lake, a schema and a table.
+
+### Name a table in full
+
+Gives a table's lake, schema and name, so there is no doubt which table is meant.
+
+**When to use it:** the same table name exists in two lakes or in two schemas.
+
+```sql
+-- Attach the archive for this query, and read it by lake, schema and table
+ATTACH 'archive' AS archive;
+
+-- The archive's table, named in full
+SELECT id, item FROM archive.public.old_orders ORDER BY id;
+
+-- Let go of the archive again
+DETACH archive;
+```
+
+```text
++----+-------+
+| id | item  |
++----+-------+
+| 0  | scone |
+| 5  | bun   |
++----+-------+
+```
+
+### Use a database or schema
+
+`USE` makes a schema, or a database, the one that names with no prefix mean. `USE` lasts for the session
+that sent it, so send it in the same request as the statements that use it.
+
+**When to use it:** a script reads one lake's tables many times.
+
+```sql
+-- Attach the archive, to read it
+ATTACH 'archive' AS archive;
+
+-- Make it the database a plain name means
+USE archive;
+
+-- A plain name reads the archive's table
+SELECT id, item FROM old_orders ORDER BY id;
+
+-- Let go of the archive again
+DETACH archive;
+```
+
+```text
++----+-------+
+| id | item  |
++----+-------+
+| 0  | scone |
+| 5  | bun   |
++----+-------+
+```
+
+## Whole jobs
+
+Several statements together, each one in a row.
+
+### Read old and new orders together
+
+Attaches the archive for one query, then puts its rows in a list with the lake's orders.
+
+```sql
+-- Attach the archive for this query
+ATTACH 'archive' AS old;
+
+-- Old and new orders, in one list
+SELECT item FROM old.old_orders
+UNION ALL
+SELECT item FROM orders
+ORDER BY item;
+
+-- Let go of the archive again
+DETACH old;
+```
+
+```text
++-------+
+| item  |
++-------+
+| bun   |
+| cake  |
+| pie   |
+| scone |
+| tea   |
++-------+
+```
+
+### Try a change on a branch, then drop it
+
+Makes a branch, changes it, compares it with the lake, and drops it. The lake is not changed.
+
+```sql
+-- A copy of the lake to try a change on
+CREATE DATABASE trial CLONE lake;
+
+-- A new order, in the copy only
+INSERT INTO trial.orders VALUES (9, 'test', 0.0);
+
+-- Count the orders in each
+SELECT
+  (SELECT count(*) FROM trial.orders) AS copy_orders,
+  (SELECT count(*) FROM orders) AS lake_orders;
+
+-- The copy is not needed any more
+DROP DATABASE trial;
+```
+
+```text
++-------------+-------------+
+| copy_orders | lake_orders |
++-------------+-------------+
+| 4           | 3           |
++-------------+-------------+
+```
+
+## What it answers
+
+A statement that changes something answers with a JSON line over HTTP, for example:
+
+```text
+{"schema":"sales"}
+{"attached":"old","dir":".../archive"}
+{"database":"staging","dropped":true,"kept_until":1798860181874}
+```
+
+## Good to know
+
+- A name that starts with `_` is refused for a database (`42602`). `pondra` and `extensions` are kept for
+  the system, and no schema, database, attached lake or branch can take them (`42939`).
+- `DROP DATABASE` works on a branch. An attached lake is let go with `DETACH`, and its folder stays.
+- An attachment is kept in the lake until `DETACH`. A lake the node was started with on its command line
+  (`--attach`) lasts while the node runs, and `DETACH` refuses it.
+- `USE` is the session's. A Postgres connection, a Python or JavaScript client and the shell each keep one,
+  and a request with no session id keeps none past its own statements.
+- A statement that writes to two lakes is two commits, not one transaction. A write to an attached lake
+  goes to that lake's own leader.
+
+## Related
+
+- [Tables](/pondra/guides/tables/): reading across lakes, and an attachment's place in a cluster.
+- [Branches and environments](/pondra/guides/environments/): branches a team makes and drops, and production
+  kept apart.
+- [Files and other lakes](/pondra/guides/files-and-other-lakes/): Iceberg, Delta and Glue catalogs in detail.
+- [System tables](/pondra/sql/system-tables/): the `pondra` tables that list the lake's databases, such as `pondra.databases`.

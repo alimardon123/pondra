@@ -224,13 +224,16 @@ from pathlib import Path
 
 # The Parquet folders the node wrote to its cache
 sorted(
-    str(p.relative_to("cache")).rsplit("/", 1)[0]
-    for p in Path("cache").rglob("*.parquet")
+    {
+        str(p.relative_to("cache").parent)
+        for p in Path("cache").rglob("*.parquet")
+        if "$" not in p.parent.name
+    }
 )
 ```
 
 ```text
-['my-bucket_lake/data/events']
+['my-bucket_lake-…/data/events']
 ```
 
 A node also keeps decoded columns in memory for the tables it queries most, so a repeated query

@@ -1,0 +1,409 @@
+---
+title: Data types
+description: The types a column takes, how a value is written, how values convert, and what is refused.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+A column takes one of the types below, and a function's parameters and result are written the same way. A list is
+written `type[]`, such as `REAL[]` for an embedding. Each family of types has a table, then a small example you can run.
+
+## Numbers
+
+| Type | Also written | Holds |
+|---|---|---|
+| `TINYINT` | `INT1` | a whole number of 8 bits |
+| `SMALLINT` | `INT2`, `SHORT` | a whole number of 16 bits |
+| `INT` | `INT4`, `INTEGER` | a whole number of 32 bits |
+| `BIGINT` | `INT8`, `LONG`, `INT64` | a whole number of 64 bits |
+| `UTINYINT`, `USMALLINT`, `UINTEGER`, `UBIGINT` | `TINYINT UNSIGNED` and the others | whole numbers of no sign |
+| `REAL` | `FLOAT4`, `FLOAT(1)` to `FLOAT(24)` | a float of 32 bits |
+| `DOUBLE` | `FLOAT8`, `FLOAT`, `DOUBLE PRECISION` | a float of 64 bits |
+| `DECIMAL(p, s)` | `NUMERIC(p, s)` | an exact number of `p` digits, `s` after the point |
+| `BOOLEAN` | `LOGICAL` | true or false |
+
+A whole number such as `7` is a `BIGINT`. A number with a point, such as `0.07`, is an exact `DECIMAL`, so
+`0.07` is exact where a float is not. A `FLOAT(25)` to `FLOAT(53)` is a `DOUBLE`, and `FLOAT` alone is one too.
+BigQuery's `INT64` and `FLOAT64`, and Snowflake's `NUMBER(10, 2)` and `BYTEINT`, work as `BIGINT`, `DOUBLE`,
+`DECIMAL(10, 2)` and `TINYINT` in a cast or a column.
+
+A `DECIMAL` with no `(p, s)` is `DECIMAL(38, 10)`: a value with more decimals is rounded to 10 places. A
+`DECIMAL` holds up to 76 digits. A value with more digits than its column's precision is refused (`22003`).
+
+```sql
+-- Prices with a whole quantity, an exact amount and a float rate
+CREATE OR REPLACE TABLE prices (
+  item  VARCHAR,
+  qty   SMALLINT,
+  price DECIMAL(6, 2),
+  rate  DOUBLE
+);
+
+-- The amounts are exact decimals, so the total is too
+INSERT INTO prices VALUES
+  ('tea', 2, 3.50, 0.07),
+  ('cake', 1, 4.25, 0.05);
+
+-- Each line's total, and its rate
+SELECT item, qty * price AS total, rate
+FROM prices
+ORDER BY item;
+```
+
+```text
++------+-------+------+
+| item | total | rate |
++------+-------+------+
+| cake | 4.25  | 0.05 |
+| tea  | 7.00  | 0.07 |
++------+-------+------+
+```
+
+## Text
+
+| Type | Also written | Holds |
+|---|---|---|
+| `VARCHAR` | `TEXT`, `STRING`, `BPCHAR` | text of any length |
+| `VARCHAR(n)` | `CHARACTER VARYING(n)`, `NVARCHAR(n)`, `CHAR(n)` | text of at most `n` characters |
+| `UUID` | | a uuid, kept in lower case with hyphens |
+| `INET` | | an IPv4 or IPv6 address, with no network mask |
+
+A `CHAR(n)` column is a `VARCHAR(n)` with no blanks added, so `CHAR(5)` shows as `character varying(5)`.
+A text longer than `n` is refused (`22001`). Only the spaces at its end can be cut: `'ab  '` into a
+`VARCHAR(3)` is stored as `'ab '`. Changing a column to a longer `VARCHAR(m)`, or to `TEXT`, takes at once.
+
+An address is written alone when cast to text: `'10.0.0.1'::INET::TEXT` is `10.0.0.1`.
+
+```sql
+-- Codes of at most 4 characters, and notes of any length
+CREATE OR REPLACE TABLE codes (code VARCHAR(4), note TEXT);
+
+-- The code is kept as written, and the note too
+INSERT INTO codes VALUES
+  ('ab12', 'any length of text'),
+  ('x', 'a short note');
+
+-- Each code and how long it is
+SELECT code, length(code) AS n, note
+FROM codes
+ORDER BY code;
+```
+
+```text
++------+---+--------------------+
+| code | n | note               |
++------+---+--------------------+
+| ab12 | 4 | any length of text |
+| x    | 1 | a short note       |
++------+---+--------------------+
+```
+
+## Dates and times
+
+| Type | Also written | Holds |
+|---|---|---|
+| `DATE` | | a day, such as `2024-01-05` |
+| `TIME` | | a time of day, such as `10:30:00` |
+| `TIMESTAMP` | `DATETIME`, `TIMESTAMP_NTZ` | a date and a time with no zone, to the microsecond |
+| `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` | `TIMESTAMP(0)`, `TIMESTAMP(3)`, `TIMESTAMP(9)` | a timestamp to the second, the millisecond or the nanosecond |
+| `TIMESTAMPTZ` | `TIMESTAMP WITH TIME ZONE` | an instant, shown in UTC with a `Z` |
+| `INTERVAL` | | a span of time, such as `3 hours`, compared by its length |
+
+`TIMESTAMP(p)`, `TIMESTAMPTZ(p)` and `TIME(p)` take `p` digits past the second, from 0 to 6. A column of one
+keeps those digits: each value is rounded to them as it is written, and `TIME` never rolls past `23:59:59`.
+`TIMESTAMP_NS` holds only the years from 1677 to 2262, and a value outside them is refused (`22003`).
+
+A `TIMESTAMPTZ` written with an offset is stored as the instant it names. A text with an offset read as a
+`TIMESTAMP` keeps the clock time and drops the offset. A date's and a timestamp's text is read the way Postgres
+reads it: `'2024-05-01 10:30'` with no seconds, `'5 Jan 2024'`, `'1/5/2024'` with the month first, `'20240105'`,
+`'2024/1/5 1:30 PM'` and a Julian day such as `'J2460315'`. A `TIMESTAMP` takes years such as 1500 or 9999.
+
+A `DATE` plus hours or minutes is a `TIMESTAMP`: the date's midnight plus them. A `DATE` plus days or months is
+still a `DATE`. `ts AT TIME ZONE 'America/New_York'` turns a `TIMESTAMP` into the instant its clock reads in that
+zone, and a `TIMESTAMPTZ` into the zone's clock.
+
+```sql
+-- Visits with a clock time, and an instant with its zone
+CREATE OR REPLACE TABLE visits (
+  who  VARCHAR,
+  at   TIMESTAMP(3),
+  home TIMESTAMPTZ
+);
+
+-- Written as text: each is read as its column's type
+INSERT INTO visits VALUES
+  ('ann', '2024-05-01 10:30:00.12345', '2024-05-01 10:30 +02'),
+  ('bo', '2024-01-05 09:00', '2024-01-05 09:00 EST');
+
+-- The clock rounded to 3 digits, and the instants in UTC
+SELECT who, at, home
+FROM visits
+ORDER BY who;
+```
+
+```text
++-----+-------------------------+----------------------+
+| who | at                      | home                 |
++-----+-------------------------+----------------------+
+| ann | 2024-05-01T10:30:00.123 | 2024-05-01T08:30:00Z |
+| bo  | 2024-01-05T09:00:00     | 2024-01-05T14:00:00Z |
++-----+-------------------------+----------------------+
+```
+
+A session reads and writes a `TIMESTAMPTZ` in its own time zone, which is UTC until you
+[set one](/pondra/sql/set/). Once the zone is set, the same text is a different instant, and a cast to `DATE`
+reads the clock in that zone.
+
+## Lists, structs and maps
+
+| Type | Also written | Holds |
+|---|---|---|
+| `type[]` | | a list of one type, such as `REAL[]` for an embedding |
+| `STRUCT(name type, …)` | | named fields, read as `(s).name` |
+| `MAP(K, V)` | | values of type `V` under keys of type `K`, never NULL |
+
+A key a map does not have reads as NULL. `map(keys, values)` makes a map from two lists. A cast to a list, a struct
+or a map casts each value inside it: `[2.5, 3.5]::INT[]` is `[3, 4]`, since a number cast to an integer is rounded.
+
+```sql
+-- A list of scores, a struct and a map, each in its own column
+CREATE OR REPLACE TABLE baskets (
+  who    VARCHAR,
+  scores INT[],
+  item   STRUCT(name VARCHAR, qty INT),
+  stock  MAP(VARCHAR, INT)
+);
+
+-- A row's list, struct and map are written with brackets and braces
+INSERT INTO baskets VALUES
+  ('ann', [3, 5], {'name': 'tea', 'qty': 2}, MAP {'tea': 4}),
+  ('bo', [1], {'name': 'cake', 'qty': 1}, MAP {'cake': 2});
+
+-- The first score, the struct's name, and the map's count for tea
+SELECT who, scores[1] AS first_score, (item).name AS name, stock['tea'] AS tea
+FROM baskets
+ORDER BY who;
+```
+
+```text
++-----+-------------+------+-----+
+| who | first_score | name | tea |
++-----+-------------+------+-----+
+| ann | 3           | tea  | 4   |
+| bo  | 1           | cake |     |
++-----+-------------+------+-----+
+```
+
+## JSON
+
+| Type | Also written | Holds |
+|---|---|---|
+| `JSON` | | JSON text, kept as it was written |
+| `JSONB` | | JSON compared by its value: `10` is over `9`, and `2.0` is `2` |
+
+A text that isn't JSON is refused (`22P02`). A text cast to `JSON` is kept as written, so `'[1,2]'::JSON` prints
+`[1,2]`. `->` reads a field as JSON and `->>` as text. A column declared `VARIANT` is plain text, which nothing
+checks.
+
+```sql
+-- Events with a JSON body, kept as written
+CREATE OR REPLACE TABLE events (id INT, body JSON);
+
+-- Each body is stored as the text it was written with
+INSERT INTO events VALUES
+  (1, '{"kind": "buy", "qty": 2}'),
+  (2, '{"kind":"view"}');
+
+-- The kind as JSON, the kind as text, and the body as written
+SELECT id, body -> 'kind' AS kind, body ->> 'kind' AS text, body AS as_written
+FROM events
+ORDER BY id;
+```
+
+```text
++----+--------+------+---------------------------+
+| id | kind   | text | as_written                |
++----+--------+------+---------------------------+
+| 1  | "buy"  | buy  | {"kind": "buy", "qty": 2} |
+| 2  | "view" | view | {"kind":"view"}           |
++----+--------+------+---------------------------+
+```
+
+## Bytes and files
+
+| Type | Also written | Holds |
+|---|---|---|
+| `BYTEA` | `BINARY`, `VARBINARY`, `BLOB` | bytes, written in hex as `X'1F20'` |
+| `FILE` | | a file a row points at: its path, version and content type |
+
+A `FILE` is written as a path, such as `'cams/a.jpg'`, and its content type comes from the extension. Written as
+an object, `{"path": "cams/b.png", "version": "7"}`, it also holds a version. A `FILE`'s bytes stay where they
+are: the row holds only the pointer. `length`, `substr` and `byte_length` count bytes, as they count text.
+
+```sql
+-- Scans with raw bytes, and a file each row points at
+CREATE OR REPLACE TABLE scans (id INT, raw BYTEA, photo FILE);
+
+-- Bytes in hex, or as an escaped text; a file as a path or as an object
+INSERT INTO scans VALUES
+  (1, X'1F20', 'cams/a.jpg'),
+  (2, '\x616263', '{"path": "cams/b.png", "version": "7"}');
+
+-- Each row's byte count, and its file's path and content type
+SELECT id, length(raw) AS bytes, photo['path'] AS path, photo['content_type'] AS type
+FROM scans
+ORDER BY id;
+```
+
+```text
++----+-------+------------+------------+
+| id | bytes | path       | type       |
++----+-------+------------+------------+
+| 1  | 2     | cams/a.jpg | image/jpeg |
+| 2  | 3     | cams/b.png | image/png  |
++----+-------+------------+------------+
+```
+
+## Vectors
+
+| Type | Also written | Holds |
+|---|---|---|
+| `VECTOR(n)` | | exactly `n` numbers, for an embedding |
+
+A value with another count of numbers is refused (`22000`), in a column and in a cast alike. A vector compares
+with the distance functions, such as `array_distance`, in [functions](/pondra/sql/functions/).
+
+```sql
+-- Notes, each with an embedding of three numbers
+CREATE OR REPLACE TABLE notes (id INT, emb VECTOR(3));
+
+-- Each embedding must have exactly three numbers
+INSERT INTO notes VALUES
+  (1, [0.1, 0.2, 0.3]),
+  (2, [1.0, 0.0, 0.0]);
+
+-- How far each note is from a query vector, nearest first
+SELECT id, emb, array_distance(emb, [1.0, 0.0, 0.0]) AS distance
+FROM notes
+ORDER BY distance;
+```
+
+```text
++----+-----------------+------------+
+| id | emb             | distance   |
++----+-----------------+------------+
+| 2  | [1.0, 0.0, 0.0] | 0.0        |
+| 1  | [0.1, 0.2, 0.3] | 0.96953595 |
++----+-----------------+------------+
+```
+
+## Enum types
+
+| Type | Also written | Holds |
+|---|---|---|
+| an enum type, or `ENUM('a', 'b')` | | text, one of its labels: [enum types](/pondra/sql/create-index/) make one |
+
+## Writing a value
+
+A plain number is a `BIGINT` and a number with a point is a `DECIMAL`, as above. Other forms are written:
+
+- `0x1F`, `0o17` and `0b101` are whole numbers in hexadecimal, octal and binary (31, 15 and 5).
+- `1_000_000` is a number with its digits grouped. A text such as `'0x1F'` or `'1_000'` reads as a number too.
+- `X'1F20'` is bytes, and `N'gift'` is the text `gift`.
+- `DATE '2024-01-05'`, `TIME '10:30'`, `TIMESTAMP '2024-01-05 10:30'` and `TIMESTAMPTZ '2024-01-05 10:30+02'` are
+  dates and times. `INTERVAL '1 hour'` is a span, and a bare `INTERVAL '5'` is 5 seconds.
+- A text reads as an interval too: `'3 days 04:05:06'` is 3 days and a clock, and `'1.5 days'` is a day and 12 hours.
+  `'P1Y2M3DT4H'`, in ISO 8601's form, is read the same way.
+
+## Converting values
+
+`CAST(x AS type)` and `x::type` convert a value, and `TRY_CAST(x AS type)` gives NULL where the conversion fails.
+
+```sql
+-- Text read as a number, a date and a list; a text that fails gives NULL
+SELECT CAST('42' AS INT) AS n,
+  '5 Jan 2024'::DATE AS day,
+  CAST('{1,2}' AS INT[]) AS list,
+  TRY_CAST('abc' AS INT) AS bad;
+```
+
+```text
++----+------------+--------+-----+
+| n  | day        | list   | bad |
++----+------------+--------+-----+
+| 42 | 2024-01-05 | [1, 2] |     |
++----+------------+--------+-----+
+```
+
+- A text reads as a list in Postgres's form, `'{1,2}'`, and in DuckDB's, `'[1, 2]'`. A list or struct cast to text
+  is written as DuckDB writes it: `[1, NULL]`, `{'a': 1, 'b': x}`. A value in it with a comma, or an empty one, is
+  quoted: `['a,b', '']`.
+- A float's text can use an exponent: `CAST(1e20 AS DOUBLE)` reads as `1e+20`, and `1e-07` for a small one.
+- A value in `INSERT … VALUES` is cast to its column's type: `1.005` into a `DECIMAL(5, 2)` column is `1.01`.
+- A number cast to a `BOOLEAN` is false at 0 and true otherwise. A text such as `'on'` or `' true '` is true.
+- A number cast to an integer is rounded: `2.5` is `3`.
+- A `DOUBLE` or `REAL` that meets a decimal or a number such as `0.5` makes the sum a `DOUBLE`:
+  `x * 1.5` on a `DOUBLE` column is worked out in doubles.
+
+## Conditions that guard one another
+
+A part of a condition that would fail is worked out only on the rows the other parts leave open, whichever part
+is written first. So a cast that would fail on some rows is safe behind a test that keeps out those rows.
+
+```sql
+-- The cast runs only on rows whose text is all digits
+SELECT s
+FROM (VALUES ('abc'), ('30')) AS t(s)
+WHERE s ~ '^[0-9]+$' AND s::INT > 10;
+```
+
+```text
++----+
+| s  |
++----+
+| 30 |
++----+
+```
+
+Without the test first, `'abc'` would fail the cast and stop the query.
+
+## Refused values
+
+A value that doesn't fit its type stops the statement, and the error names the value. A text is never turned
+into a `NULL` by a write.
+
+- A text that isn't a number, JSON or UUID: `'abc'` into a `BIGINT` (`22P02`), `'a'` as a `UUID` (`22P02`).
+- A date that doesn't exist, such as `'2024-02-30'` (`22008`).
+- A number past its type's range: `300` into a `TINYINT`, `-1` into a `UBIGINT`, `'1e400'` as a `DOUBLE` (`22003`).
+- A text longer than its `VARCHAR(n)` (`22001`). Shortening a `VARCHAR` column is refused (`22001`) while a row is
+  longer than the new length: run `UPDATE t SET c = left(c, m) WHERE length(c) > m` first.
+- A `VECTOR(3)` given two numbers (`22000`).
+- A network with a mask, such as `'10.0.0.1/24'` as an `INET` (`0A000`): an `INET` holds one address.
+- The text `'now'`, `'today'` and `'infinity'` as a date or a time (`0A000`): write `now()` or `current_date`.
+
+Types Pondra doesn't have are refused by name (`0A000`), with what to write instead:
+
+| Refused | Write instead |
+|---|---|
+| `HUGEINT`, `VARINT` | `DECIMAL(38, 0)` |
+| `BIT`, `VARBIT` | `BOOLEAN`, or `BYTEA` for bits |
+| `TIMETZ` | `TIME`, or `TIMESTAMPTZ` for an instant |
+| `MONEY` | `DECIMAL(19, 4)` |
+| `DATETIME2`, `DATETIMEOFFSET` | `TIMESTAMP`, or `TIMESTAMPTZ` for an instant |
+| `UNIQUEIDENTIFIER` | `UUID` |
+| `YEAR` | `SMALLINT` |
+| `TINYTEXT` | `TEXT` |
+| `LONGBLOB` | `BYTEA` |
+
+<Aside type="caution">
+A column's precision is kept as written: `TIMESTAMP(3)` keeps three digits, while a `CREATE TABLE … AS` keeps the
+plain `TIMESTAMP`. Change a column's type with `ALTER TABLE … ALTER COLUMN … TYPE`, and
+the rows are written again as the new type.
+</Aside>
+
+## Related
+
+- [Functions](/pondra/sql/functions/): the functions that work on these types, such as the JSON and vector ones.
+- [Coming from Postgres or DuckDB](/pondra/sql/differences/): where the same cast or text answers differently.
+- [CREATE TABLE](/pondra/sql/create-table/): the column types in a table, with its keys and layouts.
+- [SET](/pondra/sql/set/): the session's time zone, which reads a `TIMESTAMPTZ`.

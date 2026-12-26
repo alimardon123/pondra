@@ -10,7 +10,7 @@ so every function in DataFusion's lists works here: strings, math, dates, arrays
 `window` functions and aggregates. This page lists what Pondra adds, and
 [`pondra.functions`](/pondra/sql/system-tables/#functions) says what a function does, by its name. [Every function, by name](#every-function-by-name) lists them all, DuckDB's
 names too. For the functions you make
-yourself, see [`CREATE FUNCTION`](/pondra/sql/statements/#functions-procedures-and-tasks).
+yourself, see [`CREATE FUNCTION`](/pondra/sql/create-function/).
 
 ## Spark's functions
 
@@ -288,6 +288,7 @@ The functions below read the same documents. Each takes the document, then a pat
 | `json_get_json(doc, path…)` | the value as JSON text |
 | `json_get(doc, path…)` | the value as text: a number or string as itself, an object or list as its JSON text. The same text at every door (see the caution below) |
 | `json_as_text(doc, path…)` | the value as text, whatever its type |
+| `json_extract(doc, '$.a.b[0]')`, `json_extract_string(doc, '$.a')` | DuckDB's names: the value at a path written as a literal, as JSON text, or as text (`json_extract_string`) |
 | `json_contains(doc, path…)` | true if the path exists |
 | `json_length(doc, path…)` | the length of the array or object |
 | `json_keys(doc, path…)` | the keys of the object (`json_object_keys` is Postgres's, and expands into rows: see below) |
@@ -460,7 +461,7 @@ FROM (SELECT id, name FROM people) t;
 ```
 
 ```text
-[{"id":1,"name":"ann"}, 
+[{"id":1,"name":"ann"},
  {"id":2,"name":"bo"}]
 ```
 
@@ -471,16 +472,20 @@ FROM (SELECT id, name FROM people) t;
 SELECT json_build_object('id', id, 'doc', doc) AS row
 FROM people
 ORDER BY id;
+```
 
+```text
+{"id" : 1, "doc" : {"tags": ["a", "b"]}}
+{"id" : 2, "doc" : null}
+```
+
+```sql
 -- An object with the people over id 10, or an empty list
 SELECT json_build_object('items', coalesce(json_agg(t), '[]')) AS answer
 FROM (SELECT id, name FROM people WHERE id > 10) t;
 ```
 
 ```text
-{"id" : 1, "doc" : {"tags": ["a", "b"]}}
-{"id" : 2, "doc" : null}
-
 {"items" : []}
 ```
 
@@ -657,7 +662,7 @@ There is no vector index yet, so a search reads every row.
 ## Sequences
 
 A sequence hands out numbers, once each, across the cluster. You make one with
-[`CREATE SEQUENCE`](/pondra/sql/statements/#sequences-and-identity-columns). These three functions
+[`CREATE SEQUENCE`](/pondra/sql/create-index/#sequences). These three functions
 read it and move it.
 
 | Function | Returns |
@@ -723,7 +728,7 @@ n
 ```
 
 A column can take its numbers from a sequence by itself, with `DEFAULT nextval('s')` or an identity
-column. See [sequences and identity columns](/pondra/sql/statements/#sequences-and-identity-columns).
+column. See [sequences and identity columns](/pondra/sql/create-index/#sequences).
 
 ## Models
 
@@ -891,7 +896,7 @@ SELECT encode(digest('order 7', 'sha256'), 'hex') AS digest,
 DataFusion's `to_timestamp` turns text or a number into a time. It answers a `TIMESTAMP`, a wall-clock time
 with no zone, as DataFusion, Spark and DuckDB's `strptime` do. `to_timestamp_seconds`, `to_timestamp_millis`,
 `to_timestamp_micros` and `to_timestamp_nanos` answer the same. In a session whose
-[time zone](/pondra/sql/statements/#settings-and-prepared-statements) isn't UTC they answer a `TIMESTAMPTZ`, as Postgres's does. For text
+[time zone](/pondra/sql/set/) isn't UTC they answer a `TIMESTAMPTZ`, as Postgres's does. For text
 that names a zone, the answer is UTC's time of day:
 
 ```sql
@@ -925,6 +930,276 @@ ORDER BY id;
 ```text
 id
 1
+```
+
+The part, arithmetic and format functions of a date or a time:
+
+| Function | Answers | Example |
+|---|---|---|
+| `year(d)`, `month(d)`, `day(d)`, `quarter(d)`, `week(d)`, `isoyear(d)` | the part of a date, as a `BIGINT`. `week` and `isoyear` are ISO's | `year(DATE '2026-03-14')` is `2026` |
+| `dayofweek(d)`, `dayofyear(d)`, `days_in_month(d)` | the weekday (Sunday is 0), the day of the year, the length of the month | `dayofweek(DATE '2026-03-15')` is `0`, a Sunday |
+| `dayname(d)`, `monthname(d)` | the weekday's and the month's names | `dayname(DATE '2026-03-14')` is `Saturday` |
+| `date_part(['year', 'month'], d)` | a struct of the parts you name | `date_part(['year', 'month'], DATE '2026-03-14')` is `{year: 2026, month: 3}` |
+| `epoch(ts)`, `epoch_us(ts)`, `epoch_ns(ts)` | seconds since 1970 as a `DOUBLE`, then microseconds and nanoseconds as integers | `epoch_us(TIMESTAMP '1970-01-01 00:00:01')` is `1000000` |
+| `strftime(ts, fmt)` | a time written as text, in DuckDB's codes | `strftime(TIMESTAMP '2026-03-14 10:20:30', '%Y-%m')` is `2026-03` |
+| `strftime` with `%f`, `%g`, `%n` | microseconds, milliseconds and nanoseconds of the second | `strftime(TIMESTAMP '2026-03-14 10:20:30.123456', '%f %g %n')` is `123456 123 123456000` |
+| `strptime(s, fmt)`, `try_strptime(s, fmt)` | text read as a time. `try_strptime` gives NULL where the text does not match | `strptime('15/03/2026', '%d/%m/%Y')` is `2026-03-15T00:00:00` |
+| `date_diff('day', a, b)` | the part boundaries from `a` to `b`, as DuckDB counts them | `date_diff('day', DATE '2026-03-01', DATE '2026-03-15')` is `14` |
+| `date_diff('week', a, b)` | the whole weeks from `a` to `b` | `date_diff('week', DATE '2026-03-01', DATE '2026-03-15')` is `2` |
+| `date_add(d, INTERVAL 7 DAY)` | a date moved by an interval | `date_add(DATE '2026-03-01', INTERVAL 7 DAY)` is `2026-03-08` |
+| `d + INTERVAL '1 hour'` | a `DATE` plus hours is a `TIMESTAMP`. A `DATE` plus days stays a `DATE` | `DATE '2026-03-01' + INTERVAL '1 hour'` is `2026-03-01T01:00:00` |
+| `ts AT TIME ZONE z`, `timezone(z, ts)` | a `TIMESTAMP` read as the wall clock in zone `z`, as a `TIMESTAMPTZ` | `TIMESTAMP '2026-03-14 10:00:00' AT TIME ZONE 'America/New_York'` is `2026-03-14T14:00:00Z` |
+| `make_timestamptz(y, m, d, h, mi, s[, tz])` | a `TIMESTAMPTZ` from its parts | `make_timestamptz(2026, 3, 14, 10, 0, 0, 'UTC')` is `2026-03-14T10:00:00Z` |
+| `to_days(n)`, `to_hours(n)` and the other `to_*` | an interval of that many units | `to_hours(3)` is `03:00:00` |
+| `normalized_interval(i)` | an interval written with its hours as a clock | `normalized_interval(INTERVAL '90 minutes')` is `01:30:00` |
+
+```sql
+-- A weekday, a month's name and the answer of a zone's clock
+SELECT dayname(DATE '2026-03-14') AS day,
+  monthname(DATE '2026-03-14') AS month,
+  TIMESTAMP '2026-03-14 10:00:00' AT TIME ZONE 'America/New_York' AS in_new_york;
+```
+
+```text
+day       month  in_new_york
+Saturday  March  2026-03-14T14:00:00Z
+```
+
+## Text
+
+Text functions take text and answer text. Case and length count characters, and a case change maps
+each letter on its own, so a letter never becomes two.
+
+| Function | Answers | Example |
+|---|---|---|
+| `LEN(s)` | the number of characters, as SQL Server counts them | `LEN('tea')` is `3` |
+| `LCASE(s)`, `UCASE(s)` | the text in lower or upper case, as MySQL names them | `UCASE('tea')` is `TEA` |
+| `upper(s)`, `lower(s)` | each letter mapped on its own, as Postgres maps it | `upper('straße')` is `STRAßE`; `lower('ΑΣ')` is `ασ` |
+| `initcap(s)` | the first letter of each word in capitals, the rest in small letters | `initcap('hello wORLD')` is `Hello World` |
+| `MID(s, i, n)` | `n` characters from position `i`, counted from 1 | `MID('abcdef', 2, 3)` is `bcd` |
+| `LOCATE(sub, s)`, `CHARINDEX(sub, s)` | the position of `sub` in `s`, counted from 1, or 0 when it is not there | `CHARINDEX('c', 'abc')` is `3` |
+| `REPLICATE(s, n)` | `s` repeated `n` times | `REPLICATE('ab', 3)` is `ababab` |
+| `STARTSWITH(s, p)`, `ENDSWITH(s, p)`, `s ^@ p` | true if the text begins or ends with `p` | `STARTSWITH('tea', 'te')` is `true` |
+| `RLIKE(s, re)` | true if the regular expression matches somewhere in `s`, as Spark and Snowflake write it | `RLIKE('order 42', '[0-9]+')` is `true` |
+| `s GLOB 'p*'` | a glob: `*` any run of characters, `?` one, `[…]` a class and `[!…]` none of its characters. Case counts | `'tea' GLOB 't*'` is `true` |
+| `like_escape(s, p, e)` | LIKE with `e` as the escape character. Its NOT and ILIKE forms too | `like_escape('50%', '50!%', '!')` is `true` |
+| `regexp_escape(s)` | the text with each regular expression character escaped | `regexp_escape('a.b')` is `a\.b` |
+| `regexp_extract(s, re[, group])` | the text of a group, or of the whole match when no group is named. `''` when nothing matches | `regexp_extract('order A12', '([A-Z])([0-9]+)', 2)` is `12` |
+| `regexp_extract(s, re, ['l', 'd'])` | a struct of the named groups | `regexp_extract('ab-12', '(?P<l>[a-z]+)-(?P<d>[0-9]+)', ['l', 'd'])` is `{l: ab, d: 12}` |
+| `regexp_extract_all(s, re[, group])` | a list of each match's group | `regexp_extract_all('a1b22', '[0-9]+')` is `[1, 22]` |
+| `regexp_matches(s, re)` | the groups of the first match, as a list. No row where nothing matches | `regexp_matches('a1b22', '[0-9]+')` is `[1]` |
+| `string_to_table(s, sep)` | a row for each part, in a `FROM` | `SELECT * FROM string_to_table('a,b', ',') AS part` gives `a` and `b` |
+| `regexp_split_to_table(s, re)` | a row for each piece between the matches | `regexp_split_to_table('a1b2', '[0-9]')` gives `a`, `b` and an empty piece |
+| `jaro_similarity(a, b)`, `jaro_winkler_similarity(a, b)` | how alike two texts are, from 0 to 1 | `jaro_winkler_similarity('martha', 'marhta')` is `0.9611111111111111` |
+| `damerau_levenshtein(a, b)` | the edits that turn `a` into `b`, a swap of two letters counting as one | `damerau_levenshtein('ca', 'abc')` is `2` |
+| `hamming(a, b)`, `mismatches(a, b)` | the positions where the two texts differ | `hamming('karolin', 'kathrin')` is `3` |
+| `jaccard(a, b)` | the characters the two texts share, as a share of all the characters they have | `jaccard('abc', 'abd')` is `0.5` |
+| `EDITDISTANCE(a, b)` | Snowflake's name for the edit distance | `EDITDISTANCE('kitten', 'sitting')` is `3` |
+| `strip_accents(s)` | the text without its accents | `strip_accents('café')` is `cafe` |
+| `length_grapheme(s)`, `left_grapheme(s, n)`, `right_grapheme(s, n)`, `substring_grapheme(s, start[, n])` | counts and cuts by graphemes: the characters a reader sees | `length_grapheme('héllo')` is `5`; `left_grapheme('héllo', 2)` is `hé` |
+| `url_encode(s)`, `url_decode(s)` | `url_encode` writes `%20` for a space and `%2B` for `+`; `url_decode` reads them back | `url_encode('a b+c')` is `a%20b%2Bc` |
+| `format_bytes(n)`, `formatreadablesize(n)` | a size in binary units | `format_bytes(1536)` is `1.5 KiB` |
+| `formatreadabledecimalsize(n)` | a size in decimal units | `formatreadabledecimalsize(1500)` is `1.5 kB` |
+| `to_base(n, radix[, min_length])` | a number written in a radix from 2 to 36, padded with 0s to `min_length` | `to_base(255, 16)` is `FF`; `to_base(5, 2, 8)` is `00000101` |
+| `TO_VARCHAR(x)` | Snowflake's text of a value | `TO_VARCHAR(42)` is `42` |
+| `error(msg)` | refuses the query with `msg` as the message | `error('boom')` refuses with `boom` |
+
+```sql
+-- A length, a piece of text and a code from a sentence
+SELECT LEN('tea') AS len,
+  MID('abcdef', 2, 3) AS mid,
+  regexp_extract('order A12', '([A-Z])([0-9]+)', 2) AS code;
+```
+
+```text
+len  mid  code
+3    bcd  12
+```
+
+## Numbers
+
+Number functions answer as DuckDB, Postgres or the name a database calls them by. Where two
+of them round or divide differently, the table says which is which.
+
+| Function | Answers | Example |
+|---|---|---|
+| `ceiling(x)` | DuckDB's name for `ceil` | `ceiling(2.1)` is `3` |
+| `greatest_common_divisor(a, b)`, `least_common_multiple(a, b)` | `gcd` and `lcm` under DuckDB's names | `greatest_common_divisor(12, 18)` is `6` |
+| `round_even(x, n)`, `roundbankers(x, n)` | rounds a half to the even neighbour. `round` rounds it away from zero | `round_even(2.5, 0)` is `2`; `round(2.5)` is `3` |
+| `signbit(x)` | true for a negative number | `signbit(-1.0)` is `true` |
+| `gamma(x)`, `lgamma(x)` | the gamma function and its logarithm | `gamma(5)` is `24.0` |
+| `nextafter(x, y)` | the next float from `x` towards `y` | `nextafter(1.0, 2.0) > 1.0` is `true` |
+| `fdiv(a, b)` | the whole quotient, as a `DOUBLE` | `fdiv(7, 2)` is `3.0` |
+| `fmod(a, b)` | the remainder, as a `DOUBLE` | `fmod(7, 2)` is `1.0` |
+| `divide(a, b)` | whole for whole numbers, a `DOUBLE` otherwise | `divide(7, 2)` is `3`; `divide(7.0, 2)` is `3.5` |
+| `div(a, b)` | Postgres's whole quotient, cut toward zero, as a `NUMERIC`. A `DOUBLE` is refused | `div(7.5, 2)` is `3` |
+| `bar(x, min, max[, width])` | a bar of blocks, as long as `x` is between `min` and `max` | `bar(5, 0, 10, 10)` is `█████` |
+| `xor(a, b)`, `a # b` | bitwise XOR, as Postgres writes `#` | `6 # 3` is `5` |
+| `~x` | bitwise NOT, in the type of `x` | `~5` is `-6` |
+| `\|/ x`, `\|\|/ x`, `@ x` | square root, cube root and absolute value | `\|/ 16` is `4.0`; `@ -4` is `4` |
+| `x BETWEEN SYMMETRIC a AND b` | `x` between the two bounds, whichever is the greater | `5 BETWEEN SYMMETRIC 9 AND 2` is `true` |
+| `md5_number_lower(s)`, `md5_number_upper(s)` | the two halves of an md5 as `UBIGINT`s | `md5_number_lower('a')` is `7000413967451013937` |
+| `parse_formatted_bytes(s)` | a size written with a unit, as bytes | `parse_formatted_bytes('1.5 GB')` is `1500000000` |
+
+```sql
+-- A square root, a rounded half and a whole quotient
+SELECT |/ 16 AS root,
+  round_even(2.5, 0) AS even,
+  div(7.5, 2) AS whole;
+```
+
+```text
+root  even  whole
+4.0   2     3
+```
+
+## Lists
+
+Lists are `[…]` values, and these functions read or make them. A NULL item is left out by the
+functions that say so, and sorts last where a list is sorted.
+
+| Function | Answers | Example |
+|---|---|---|
+| `length(l)` | the number of items, NULLs included | `length([1, 2, NULL])` is `3` |
+| `list_concat(l1, l2)`, `array_cat(l1, l2)`, `l1 \|\| l2` | the lists joined, one after the other | `list_concat([1], [2, 3])` is `[1, 2, 3]` |
+| `list_distinct(l)` | the distinct items, NULL left out | `list_distinct([1, 1, NULL, 2])` is `[1, 2]` |
+| `list_unique(l)`, `array_unique(l)` | how many distinct items there are | `list_unique([1, 1, 2])` is `2` |
+| `list_sum(l)`, `array_sum(l)` | the sum of the items | `list_sum([1, 2, 3])` is `6` |
+| `list_sort(l)`, `list_reverse_sort(l)` | the items sorted, ascending or descending. NULLs last | `list_reverse_sort([1, 3, 2])` is `[3, 2, 1]` |
+| `list_grade_up(l[, 'DESC'])` | the positions that sort the list | `list_grade_up([30, 10, 20])` is `[2, 3, 1]` |
+| `list_select(l, idx)` | the items at the 1-based positions. NULL where a position is outside the list | `list_select([10, 20, 30], [1, 3])` is `[10, 30]` |
+| `list_where(l, mask)` | the items whose mask item is true. A NULL in the mask counts as false | `list_where([10, 20, 30], [true, false, NULL])` is `[10]` |
+| `x IN [1, 2]`, `list_contains(l, x)` | true if the list holds `x`. NULL for a NULL `x` | `2 IN [1, 2]` is `true` |
+| `array_value(…)`, `make_array(…)` | a list of the values given | `array_value(1, 2)` is `[1, 2]` |
+| `array_zip(a, b[, truncate])` | a list of structs, one for each position | `array_zip([1, 2], ['a', 'b'])` is `[{1: 1, 2: a}, {1: 2, 2: b}]` |
+| `array_cross_product(a, b)` | the cross product of two lists of three numbers | `array_cross_product([1, 2, 3], [4, 5, 6])` is `[-3.0, 6.0, -3.0]` |
+| `list_transform(l, x -> x + 1)` | each item changed. With `(x, i) -> …` the lambda gets its position from 1 | `list_transform([1, 2], (x, i) -> x + i)` is `[2, 4]` |
+| `list_filter(l, x -> x > 1)` | the items the lambda is true for | `list_filter([1, 2, 3], x -> x > 1)` is `[2, 3]` |
+| `list_reduce(l, (acc, x) -> …[, start])`, `reduce(…)` | folds the list into one value. An empty list needs a start | `list_reduce([1, 2, 3], (acc, x) -> acc + x)` is `6` |
+| `array_any_match(l, x -> …)` | true if the lambda is true for some item | `array_any_match([1, 2], x -> x > 1)` is `true` |
+| `[x * 2 FOR x IN l IF x > 1]` | a list built from another, with an optional `IF` | `[x * 2 FOR x IN [1, 2, 3] IF x > 1]` is `[4, 6]` |
+| `unnest(l)`, `unnest(l, max_depth := n)` | a row for each item. `max_depth` goes `n` levels down into lists of lists | `unnest([[1, 2], [3]], max_depth := 2)` gives `1`, `2` and `3` |
+| `generate_subscripts(l, 1)` | the positions of the items, a row each | `generate_subscripts([10, 20, 30], 1)` gives `1`, `2` and `3` |
+| `list_median(l)`, `list_mode(l)`, `list_var_pop(l)`, `list_bit_and(l)` and the rest | the aggregate of the items: `list_` and DuckDB's name for it | `list_median([1, 2, 3, 4])` is `2.5`; `list_mode([1, 2, 2])` is `2` |
+| `list_aggregate(l, 'median')` | the aggregate named by its text | `list_aggregate([1, 2, 3, 4], 'median')` is `2.5` |
+| `list_string_agg(l)`, `list_last(l)`, `list_histogram(l)` | the items joined with `,`, the last item, and a `MAP` of how often each item occurs | `list_string_agg([1, 2])` is `1,2`; `list_histogram([1, 1, 2])` is `{1: 2, 2: 1}` |
+
+```sql
+-- Prices over 15, and each price raised by 5
+SELECT list_filter([10, 20, 30], x -> x > 15) AS big,
+  list_transform([10, 20, 30], x -> x + 5) AS raised;
+```
+
+```text
+big       raised
+[20, 30]  [15, 25, 35]
+```
+
+## Structs and maps
+
+A struct has named fields and a map has keys with values. A field is read by its name, with a dot
+after the struct or with `struct_extract`. A name the struct lacks is refused.
+
+| Function | Answers | Example |
+|---|---|---|
+| `(expr).field` | a field of a struct | `({'a': 1, 'b': 'two'}).b` is `two` |
+| `struct_extract(s, 'k')`, `struct_extract_at(s, i)` | a field by its name, or by its 1-based position | `struct_extract({'a': 1, 'b': 'two'}, 'b')` is `two` |
+| `struct_keys(s)` | the field names, as a list | `struct_keys({'a': 1, 'b': 'two'})` is `[a, b]` |
+| `struct_values(s)` | the values, as fields named `1`, `2` and so on: a tuple | `struct_values({'a': 1, 'b': 'two'})` is `{1: 1, 2: two}` |
+| `struct_concat(s, t)` | the fields of both in one struct. A name in both is refused | `struct_concat({'a': 1}, {'c': 3})` is `{a: 1, c: 3}` |
+| `struct_update(s, k := v)` | the struct with a field replaced or added | `struct_update({'a': 1, 'b': 2}, a := 9)` is `{a: 9, b: 2}` |
+| `struct_contains(s, v)`, `struct_position(s, v)` | true if a field equals `v` (`struct_has`), and that field's position (`struct_indexof`). NULL when none | `struct_position({'a': 1, 'b': 2}, 2)` is `2` |
+| `map_contains(m, k)` | true if the key is in the map | `map_contains(MAP {'k': 1}, 'k')` is `true` |
+| `map_extract_value(m, k)` | the key's value, NULL when the key is absent | `map_extract_value(MAP {'k': 1}, 'k')` is `1` |
+| `map_extract(m, k)`, `element_at(m, k)` | the value as a list: `[]` when the key is absent | `map_extract(MAP {'k': 1}, 'z')` is `[]` |
+| `map_concat(m1, m2)` | the entries of both maps | `map_concat(MAP {'a': 1}, MAP {'b': 2})` is `{a: 1, b: 2}` |
+| `map_contains_entry(m, k, v)`, `map_contains_value(m, v)` | true for a key with that value, or for any key with `v` | `map_contains_value(MAP {'a': 1}, 1)` is `true` |
+| `s.*`, `unnest(s)` | a struct's fields as columns, named by the fields | `SELECT s.* FROM (SELECT {'a': 1, 'b': 'two'} AS s) t` gives the columns `a` and `b` |
+
+```sql
+-- A struct's field, and a map's value for a key
+SELECT ({'a': 1, 'b': 'two'}).b AS field,
+  map_extract_value(MAP {'k': 1}, 'k') AS value;
+```
+
+```text
+field  value
+two    1
+```
+
+## Aggregates
+
+An aggregate reads a group of rows and answers one value. These are DuckDB's, Postgres's and
+Spark's names for the common ones, and each takes the `ORDER BY`, `FILTER` and `OVER` forms
+the function's own name allows.
+
+| Function | Answers | Example |
+|---|---|---|
+| `max_by(x, y)`, `arg_max(x, y)`, `argmax(x, y)` | the `x` of the row with the largest `y`. `max_by` leaves out rows where `x` or `y` is NULL | `max_by(item, amount)` over tea at 7.0, cake at 4.5 and tea at 3.5 is `tea` |
+| `min_by(x, y)`, `arg_min(x, y)`, `argmin(x, y)` | the `x` of the row with the smallest `y` | `min_by(item, amount)` over the same rows is `tea` |
+| `list(x)` | every value of the group, as a list, in the order given | `list(item ORDER BY id)` is `[tea, cake, tea]` |
+| `count_star()` | the number of rows, as `count(*)` | `count_star()` is `3` over three rows |
+| `sum_no_overflow(x)` | DuckDB's name for a sum | `sum_no_overflow(qty)` is `4` over quantities 2, 1 and 1 |
+| `first(x ORDER BY y)` | the first value in the order given | `first(item ORDER BY id)` is `tea` |
+| `percentile_disc(p) WITHIN GROUP (ORDER BY x)`, `quantile_disc(x, p)`, `quantile(x, p)` | a value from the data: the one at position `ceil(p × n)` in the sorted values, counted from 1 | `percentile_disc(0.5) WITHIN GROUP (ORDER BY x)` over 1, 2, 3 and 4 is `2` |
+| `quantile_disc(x, [0.25, 0.75])` | a list, one value for each percentile | `quantile_disc(x, [0.25, 0.75])` over 1, 2, 3 and 4 is `[1, 3]` |
+| `reservoir_quantile(x, p)` | DuckDB's: the value at index `floor(p × (n − 1))` of the sorted values, counted from 0 | `reservoir_quantile(x, 0.5)` over 1, 2, 3 and 4 is `2` |
+| `percentile_cont(p) WITHIN GROUP (ORDER BY x)`, `median(x)` | a value between two values of the data, interpolated | `median(x)` over 1, 2, 3 and 4 is `2.5` |
+| `mad(x)` | the median absolute deviation, as a `DOUBLE` | `mad(x)` over 1, 2, 3 and 4 is `1.0` |
+| `weighted_avg(x, w)`, `wavg(x, w)` | `sum(x × w) / sum(w)`, over the rows where both are not NULL | `weighted_avg(x, w)` over the pairs (1, 2), (2, 1), (3, 3) and (4, 4) is `2.9` |
+| `approx_quantile(x, p)` | a quantile of `x`'s type, from a sketch | `approx_quantile(x, 0.5)` over 1, 2, 3 and 4 is `2` |
+| `approx_top_k(x, k)` | the `k` most frequent values | `approx_top_k(x, 1)` over 1, 2, 2 and 4 is `[2]` |
+| `sem(x)` | the standard error of the mean | `sem(x)` over 1, 2, 3 and 4 is `0.5590169943749475` |
+| `lttb(x, y, n ORDER BY x)` | `n` points of the series, chosen by Largest-Triangle-Three-Buckets | `lttb(x, y, 2 ORDER BY x)` over four points gives the first and last |
+| `every(x > 0)`, `bool_and(x)` | true if every value is | `every(x > 0)` over 3, 1 and 1 is `true` |
+| `mode() WITHIN GROUP (ORDER BY x)` | the most frequent value | `mode() WITHIN GROUP (ORDER BY x)` over 3, 1 and 1 is `1` |
+| `string_agg(x, sep)`, `group_concat(x, sep)`, `listagg(x, sep)` | the values joined with `sep`. `string_agg` needs its separator | `string_agg(CAST(x AS VARCHAR), ',')` over 1 and 2 is `1,2` |
+| `GROUPING_ID(a, b)` | in a `ROLLUP`, `CUBE` or `GROUPING SETS`: the bits of the columns a row is not grouped by, the first column the highest | in `GROUP BY ROLLUP (a, b)`, the rows give `0`, `1` and `3` |
+
+```sql
+-- The best seller by amount, and every item in order
+SELECT max_by(item, amount) AS best,
+  list(item ORDER BY id) AS items,
+  count_star() AS orders
+FROM (VALUES (1, 'tea', 7.0), (2, 'cake', 4.5), (3, 'tea', 3.5)) t(id, item, amount);
+```
+
+```text
+best  items             orders
+tea   [tea, cake, tea]  3
+```
+
+## Windows
+
+A window function answers one value for each row, from the rows around it. An aggregate
+takes `OVER`, and the frame (which rows count) is written in the call's `OVER (…)`.
+
+| Function | Answers | Example |
+|---|---|---|
+| `rank()`, `lag(x)` | read no frame, so they work as they always did | `rank() OVER (ORDER BY amount)` gives `3`, `1` and `1` for 7.0, 4.5 and 4.5 |
+| `first_value(x)`, `last_value(x)` | the first or last value of the frame | `first_value(amount) OVER (ORDER BY id)` is the first amount for every row |
+| `nth_value(x, n)` | the `n`th value of the frame, counted from 1 | `nth_value(amount, 2) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)` is `4.5` for each row over 7.0, 4.5 and 3.5 |
+| `arg_max(x, y) OVER ()` | the `x` of the largest `y` in the window | `arg_max(item, amount) OVER ()` is `tea` for every row |
+| `arg_max(x, y) OVER (PARTITION BY k)` | the same, within each partition | `arg_max(item, amount) OVER (PARTITION BY item)` gives `cake` for the cake row |
+| `max_by(x, y) OVER ()` | the same as `arg_max`, under the other name | `max_by(item, amount) OVER ()` is `tea` for every row |
+
+```sql
+-- The best item over all rows, and the second amount in the window
+SELECT id, item,
+  arg_max(item, amount) OVER () AS best,
+  nth_value(amount, 2) OVER (
+    ORDER BY id
+    ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+  ) AS second
+FROM (VALUES (1, 'tea', 7.0), (2, 'cake', 4.5), (3, 'tea', 3.5)) t(id, item, amount)
+ORDER BY id;
+```
+
+```text
+id  item  best  second
+1   tea   tea   4.5
+2   cake  tea   4.5
+3   tea   tea   4.5
 ```
 
 ## Files outside the lake
@@ -980,7 +1255,7 @@ An option Pondra doesn't know is an error that lists the ones it does. A bare qu
 `FROM` (`FROM 'sales.csv'`) picks the reader from the file's extension.
 
 To keep a name for files instead of spelling the reader out each time, see
-[`CREATE EXTERNAL TABLE`](/pondra/sql/statements/#external-tables).
+[`CREATE EXTERNAL TABLE`](/pondra/sql/create-external-table/).
 
 A path on the node's machine is read only by the program that started the node: the shell,
 `pondra.connect("lake")` or `pondra sql`. A query over HTTP is refused.
@@ -1152,6 +1427,71 @@ print(db.sql("SELECT shout('tea') AS s").rows())
 The arguments arrive as columns `arg0`, `arg1`, and so on. The types are Arrow's names: `Utf8`,
 `Int64`, `Float64`, `Binary`, `Float32[]`. A function returns one column with as many values as
 it got rows. An optional `"rows": n` in the body sets how many rows go in each call.
+
+## Other databases' names
+
+Pondra's SQL takes the names other databases give their functions, so a query written for
+one of them often runs as it is. Where a name would mean something else here, it is refused
+by name and the table says what to write instead. The refusal names the function, so a
+reader can look it up.
+
+| Function | Answers | Example |
+|---|---|---|
+| `num_nulls(a, b, …)`, `num_nonnulls(a, b, …)` | Postgres's: how many of the values are NULL, or are not | `num_nulls(1, NULL)` is `1` |
+| `(a, b) OVERLAPS (c, d)` | Postgres's: whether two spans of time share a moment. A span is two times, or a start and an interval | `(DATE '2026-01-01', DATE '2026-02-01') OVERLAPS (DATE '2026-01-15', INTERVAL '1 month')` is `true` |
+| `TRY(x)` | DuckDB's: `x`, or NULL where it fails | `TRY(CAST('x' AS INT))` is NULL |
+| `IIF(c, a, b)` | SQL Server's `CASE`: `a` when `c` is true, else `b` | `IIF(1 > 0, 'yes', 'no')` is `yes` |
+| `ISNULL(a, b)` | SQL Server's `coalesce`: `b` where `a` is NULL | `ISNULL(NULL, 'none')` is `none` |
+| `TOP n` | SQL Server's `LIMIT n` | `SELECT TOP 2 x FROM t ORDER BY x` gives the first two rows |
+| `GETDATE()` | SQL Server's `now()` | `GETDATE() IS NOT NULL` is `true` |
+| `DATEADD(part, n, d)` | SQL Server's `date_add`, with the part first | `DATEADD(day, 7, DATE '2026-03-01')` is `2026-03-08` |
+| `DATEDIFF(part, a, b)` | SQL Server's `date_diff`, with the part first. `DATEDIFF(week, …)` and `DATEDIFF(m, …)` are refused: write `date_diff('week', a, b)` | `DATEDIFF(day, DATE '2026-03-01', DATE '2026-03-15')` is `14` |
+| `DATEPART(part, d)` | a part as an `INT`. `weekday` is 1 for Sunday | `DATEPART(weekday, DATE '2026-03-15')` is `1` |
+| `EOMONTH(d)` | the last day of the month | `EOMONTH(DATE '2026-03-14')` is `2026-03-31` |
+| `TRY_CONVERT(type, x)` | SQL Server's order, for a text literal only. On a column it is refused: write `TRY_CAST(x AS type)` | `TRY_CONVERT(INT, '12')` is `12` |
+| `CONVERT(type, x)` | refused for a column, since the type goes first in SQL Server and last in MySQL: write `CAST(x AS type)` | `CAST('12' AS INT)` is `12` |
+| `@@VERSION` | SQL Server's `version()`. Another `@@name` is refused: write `SHOW name` | `@@VERSION IS NOT NULL` is `true` |
+| `CURDATE()` | MySQL's `current_date` | `CURDATE() IS NOT NULL` is `true` |
+| `UNIX_TIMESTAMP(ts)` | MySQL's whole seconds since 1970 | `UNIX_TIMESTAMP(TIMESTAMP '2026-03-14 00:00:00')` is `1773446400` |
+| `STR_TO_DATE(s, fmt)` | MySQL's parse. A `TIMESTAMP` when the format reads a time | `STR_TO_DATE('14.03.2026 10:20', '%d.%m.%Y %H:%i')` is `2026-03-14T10:20:00` |
+| `DATE_FORMAT(ts, fmt)` | MySQL's codes, with `%i` for minutes and `%s` for seconds. A code this doesn't read, such as `%M` without `%i`, is refused and `strftime` is named | `DATE_FORMAT(TIMESTAMP '2026-03-14 10:20:30', '%Y-%m-%d %H:%i:%s')` is `2026-03-14 10:20:30` |
+| `GROUP_CONCAT(x ORDER BY y SEPARATOR ', ')` | MySQL's joined text, in an order and with a separator | `GROUP_CONCAT(x ORDER BY x SEPARATOR ', ')` over 3, 1 and 2 is `1, 2, 3` |
+| `ARRAY_AGG(x ORDER BY y LIMIT n)` | BigQuery's list of the first `n` values in order | `ARRAY_AGG(x ORDER BY x LIMIT 2)` over 3, 1 and 2 is `[1, 2]` |
+| `DATE(ts)`, `DATE(y, m, d)` | BigQuery's date of a time, or of three parts | `DATE(2026, 3, 14)` is `2026-03-14` |
+| `COUNTIF(c)` | BigQuery's count of the rows where `c` is true | `COUNTIF(x > 1)` over 1, 2 and 3 is `2` |
+| `SAFE_DIVIDE(a, b)` | BigQuery's `a / b`, NULL when `b` is 0 | `SAFE_DIVIDE(7, 2)` is `3.5` |
+| `DATE_TRUNC(d, MONTH)`, `TIMESTAMP_TRUNC(ts, HOUR)` | BigQuery's order: the value first, the part after it | `DATE_TRUNC(DATE '2026-03-14', MONTH)` is `2026-03-01` |
+| `TIMESTAMP_DIFF(a, b, HOUR)` | BigQuery's whole hours from `b` to `a` | `TIMESTAMP_DIFF(TIMESTAMP '2026-03-14 12:00:00', TIMESTAMP '2026-03-14 10:30:00', HOUR)` is `1` |
+| `FORMAT_DATE(fmt, d)`, `PARSE_DATE(fmt, s)` | BigQuery's format first, then the date | `FORMAT_DATE('%d %b %Y', DATE '2026-03-14')` is `14 Mar 2026` |
+| `UNIX_SECONDS(ts)`, `TIMESTAMP_SECONDS(n)` | BigQuery's seconds since 1970, and back | `UNIX_SECONDS(TIMESTAMP '1970-01-02 00:00:00')` is `86400` |
+| `SQUARE(x)` | SQL Server's `x * x` | `SQUARE(7)` is `49.0` |
+| `TRUNCATE(x, d)` | MySQL's cut of a number to `d` places, toward zero | `TRUNCATE(7.456, 1)` is `7.4` |
+| `IFF(c, a, b)` | Snowflake's `CASE` | `IFF(1 > 2, 'a', 'b')` is `b` |
+| `DECODE(x, a, r, …, default)` | Snowflake's `CASE`, in which NULL matches NULL. Pondra's own `decode(bytes, 'hex')` keeps its meaning | `DECODE(2, 1, 'one', 2, 'two', 'other')` is `two` |
+| `ZEROIFNULL(x)` | Snowflake's `coalesce(x, 0)` | `ZEROIFNULL(NULL)` is `0` |
+| `ARRAY_CONSTRUCT(…)`, `ARRAY_SIZE(a)` | Snowflake's list and its number of items | `ARRAY_SIZE(ARRAY_CONSTRUCT(1, 2, 3))` is `3` |
+| `OBJECT_CONSTRUCT('k', v, …)` | a JSON object, with the NULL values left out | `OBJECT_CONSTRUCT('k', 1, 'n', NULL)` is `{"k":1}` |
+| `DIV0(a, b)` | `a / b`, or 0 when `b` is 0 | `DIV0(7, 0)` is `0.0` |
+| `N_UNIQUE(x)` | Snowflake's `count(DISTINCT x)` | `N_UNIQUE(x)` over 1, 1 and 2 is `2` |
+| `UUID_STRING()`, `GENERATE_UUID()`, `NEWID()` | a random id as text: Snowflake's, BigQuery's and SQL Server's names | `LEN(UUID_STRING())` is `36` |
+| `REGEXP_CONTAINS(s, re)` | refused, BigQuery's name: write `regexp_like` | `regexp_like('order 42', '^order')` is `true` |
+| `PARSE_JSON(s)`, `TRY_TO_NUMBER(s)`, `TRY_TO_DATE(s)` | refused, Snowflake's names: JSON is text here, and a number or date is read with a cast | `payload->>'a'`; `TRY_CAST(s AS DECIMAL(38, 0))`; `TRY_CAST(s AS DATE)` |
+| `TIMESTAMPDIFF(unit, a, b)` | refused, MySQL's name: it counts whole units, and `date_diff` counts part boundaries | `date_diff('hour', a, b)` |
+| `FORMAT(v, fmt)` | refused, SQL Server's name, since Postgres's format takes its pattern first | `strftime(ts, '%Y-%m-%d')` |
+| `SAFE.f(…)` | refused, BigQuery's prefix for NULL on error | `TRY_CAST(x AS INT)` |
+| `payload:page::STRING` | refused, Snowflake's path into a document | `payload->>'page'` |
+| `lenght(s)`, `cuont(x)` | refused, as a mistyped name: the error names the function it may mean | `length(s)`, `count(x)` |
+
+```sql
+-- SQL Server's IIF and DATEADD, in one query
+SELECT IIF(1 > 0, 'yes', 'no') AS pick,
+  DATEADD(day, 7, DATE '2026-03-01') AS later;
+```
+
+```text
+pick  later
+yes   2026-03-08
+```
 
 ## Every function, by name
 

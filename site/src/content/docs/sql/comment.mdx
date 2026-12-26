@@ -1,0 +1,625 @@
+---
+title: COMMENT, tags and SHOW CREATE
+description: Say what an object is and means, tag it, ask it questions, and get the statements that make it again.
+sidebar:
+  label: COMMENT and tags
+setup: |
+  DROP VIEW IF EXISTS shelf;
+  DROP TABLE IF EXISTS stock;
+  CREATE TABLE stock (sku VARCHAR PRIMARY KEY, item VARCHAR, qty INT);
+  INSERT INTO stock VALUES ('T-1', 'tea', 12), ('C-2', 'cake', 4), ('J-3', 'jam', 0);
+  CREATE VIEW shelf AS SELECT item, sum(qty) AS MEASURE units FROM stock;
+  COMMENT ON TABLE stock IS 'old words';
+  ALTER TABLE stock SET (label = 'Stock');
+  ALTER TABLE stock SET TAG pii, certified;
+  ALTER VIEW shelf ADD QUESTION low_items 'Which items are low?' AS SELECT item, MEASURE(units) AS units FROM shelf ORDER BY units LIMIT 1;
+  ALTER VIEW shelf ADD QUESTION total 'How many units are there?' AS SELECT MEASURE(units) AS units FROM shelf
+after: SELECT name, comment, label FROM pondra.objects WHERE kind = 'table' ORDER BY name
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+Every object a lake holds can say what it is and what it means. A comment says what it is in a sentence. A
+label, synonyms and instructions say what it means to the people and agents who read it. Tags mark it as one
+kind of thing, and questions show how its numbers are asked for. `SHOW CREATE` gives back the statements that
+make it, with all of that in them.
+
+Say what a table is for, with one statement:
+
+<Ways
+  ours
+  sql={`-- Say what the table holds
+    COMMENT ON TABLE stock IS 'what the shop has on the shelf';`}
+  then={`SELECT name, comment
+    FROM pondra.objects
+    WHERE kind = 'table'
+    ORDER BY name`}
+/>
+
+```text
++-------+--------------------------------+
+| name  | comment                        |
++-------+--------------------------------+
+| stock | what the shop has on the shelf |
++-------+--------------------------------+
+```
+
+The examples on this page start from the rows below. Each one starts again from them, and shows what its
+statement changed:
+
+```sql
+-- What is on the shelf
+SELECT * FROM stock ORDER BY sku;
+```
+
+```text
++-----+------+-----+
+| sku | item | qty |
++-----+------+-----+
+| C-2 | cake | 4   |
+| J-3 | jam  | 0   |
+| T-1 | tea  | 12  |
++-----+------+-----+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+-- Say what an object is, or take it away
+COMMENT [IF EXISTS] ON kind name IS 'text' | NULL;
+
+-- Name it for people and agents, or take those names off
+ALTER TABLE t [ALTER [COLUMN] c] SET (label = '…', synonyms = ['…'], …);
+ALTER TABLE t [ALTER [COLUMN] c] RESET (label, synonyms, …);
+
+-- Tag it, or take the tags off
+ALTER TABLE t [ALTER [COLUMN] c] SET TAG name [= 'value'], …;
+ALTER TABLE t [ALTER [COLUMN] c] UNSET TAG name, …;
+
+-- Ask it a question with the query that answers it
+ALTER VIEW v ADD QUESTION [IF NOT EXISTS] name 'words' AS SELECT …;
+ALTER VIEW v DROP QUESTION [IF EXISTS] name;
+
+-- The statements that make it again
+SHOW CREATE kind name [WITH (format = 'sql' | 'mermaid' | 'ossie')];
+```
+
+`ALTER MATERIALIZED VIEW`, `ALTER SCHEMA` and `ALTER TASK` take the same words for their own objects. The
+options of a table are in [table options](/pondra/sql/table-options/), and the measures of a view are in
+[measures](/pondra/guides/measures/).
+
+| Option | What it does |
+|---|---|
+| [Describe an object](#describe-an-object) | `COMMENT ON` says what an object is, in one text. |
+| [Describe a column](#describe-a-column) | The same for one column of a table, a view or a materialized view. |
+| [Take a comment off](#take-a-comment-off) | `IS NULL` removes the text. |
+| [Only if it is there](#only-if-it-is-there) | `IF EXISTS` does nothing when the object isn't there. |
+| [Labels and synonyms](#labels-and-synonyms) | `SET (label, synonyms)` says what an object is called and what else it is called. |
+| [A column's label](#a-columns-label) | The same for one column. |
+| [Take a label off](#take-a-label-off) | `RESET (label)` removes the keys you name. |
+| [Instructions for agents](#instructions-for-agents) | `instructions` tells an agent what to know before it answers. |
+| [Set a tag](#set-a-tag) | `SET TAG` marks an object or a column as one kind of thing. |
+| [Take a tag off](#take-a-tag-off) | `UNSET TAG` removes the tags you name. |
+| [Add a question](#add-a-question) | `ADD QUESTION` keeps a question and the query that answers it. |
+| [Drop a question](#drop-a-question) | `DROP QUESTION` removes one. |
+| [SQL](#sql) | `SHOW CREATE` gives the statements that make an object again. |
+| [Mermaid](#mermaid) | `SHOW CREATE SCHEMA` draws a schema as an entity-relationship diagram. |
+| [Ossie](#ossie) | `SHOW CREATE … WITH (format = 'ossie')` writes a schema or a view as a semantic model. |
+
+## Describe an object
+
+`COMMENT ON` says what an object is. It works on every kind of object a lake holds, so you can describe a
+schema, a view or a task the same way you describe a table.
+
+### Every kind
+
+These kinds take `COMMENT ON`: a schema, a table, a view, a materialized view, an external table, a sequence,
+an index, a type, a function, a table function, a procedure, a task, a secret, a user, a role, a database, a
+share, a recipient, an identity provider and a connection. A column of a table, a view, a materialized view or an
+external table takes one too. `COMMENT ON DATABASE` with the lake's own name describes the lake as a whole. `SET (comment = '…')` writes the
+same comment, and a comment follows its object when the object is renamed.
+
+### Describe a column
+
+`COMMENT ON COLUMN` says what one column holds. Use it when the column name isn't enough.
+
+**When to use it:** a column's name is short, and a reader needs to know its unit or its meaning.
+
+<Ways
+  ours
+  sql={`-- What the qty column counts
+    COMMENT ON COLUMN stock.qty IS 'units on the shelf';`}
+  then={`SELECT name, comment
+    FROM pondra.parts
+    WHERE object = 'stock' AND kind = 'column'
+    ORDER BY name`}
+/>
+
+```text
++------+--------------------+
+| name | comment            |
++------+--------------------+
+| item |                    |
+| qty  | units on the shelf |
+| sku  |                    |
++------+--------------------+
+```
+
+### Take a comment off
+
+`IS NULL` removes the text, and the object has no comment again.
+
+**When to use it:** the text is out of date, and nothing better has been written yet.
+
+<Ways
+  ours
+  sql={`-- The table has no comment now
+    COMMENT ON TABLE stock IS NULL;`}
+  then={`SELECT name, comment
+    FROM pondra.objects
+    WHERE kind = 'table'
+    ORDER BY name`}
+/>
+
+```text
++-------+---------+
+| name  | comment |
++-------+---------+
+| stock |         |
++-------+---------+
+```
+
+### Only if it is there
+
+`COMMENT IF EXISTS` does nothing, and gives no error, when the object isn't there.
+
+**When to use it:** a script runs on more than one lake, and not every lake has the table.
+
+<Ways
+  ours
+  sql={`-- Describe the table if this lake has it
+    COMMENT IF EXISTS ON TABLE stock IS 'what the shop has';`}
+  then={`SELECT name, comment
+    FROM pondra.objects
+    WHERE kind = 'table'
+    ORDER BY name`}
+/>
+
+```text
++-------+-------------------+
+| name  | comment           |
++-------+-------------------+
+| stock | what the shop has |
++-------+-------------------+
+```
+
+## Say what it means
+
+A label is the name people see. Synonyms are other words for the same thing, so that a search for one finds
+the other. `SET (…)` sets them, and `RESET (…)` takes them off. The keys `format`, `unit`, `hierarchy`, `time`
+and `binding`, and a measure's `over_time` and `private`, are set the same way. [Measures](/pondra/guides/measures/#say-what-it-means)
+lists each one and what it does.
+
+### Labels and synonyms
+
+`SET (label = '…', synonyms = ['…'])` names a table, a view, a schema or any other kind. A search for
+`inventory` finds `stock`.
+
+**When to use it:** the name in the database is a code, and people say something else.
+
+The other kinds take the same keys. A task, a function, a sequence or a connection does it as
+`ALTER TASK nightly SET (label = 'Nightly load')`, and a schema takes `instructions` as
+`ALTER SCHEMA crm SET (instructions = '…')`.
+
+<Ways
+  ours
+  sql={`-- The name people see, and other words for it
+    ALTER TABLE stock SET (
+      label = 'Shelf stock',
+      synonyms = ['inventory']
+    );`}
+  then={`SELECT name, label, synonyms
+    FROM pondra.objects
+    WHERE kind = 'table'
+    ORDER BY name`}
+/>
+
+```text
++-------+-------------+-----------+
+| name  | label       | synonyms  |
++-------+-------------+-----------+
+| stock | Shelf stock | inventory |
++-------+-------------+-----------+
+```
+
+### A column's label
+
+`ALTER COLUMN` sets the same keys on one column. A column's label and synonyms are what a dashboard shows
+for it, and what an agent matches a question against.
+
+**When to use it:** a column's name is short, like `qty`, and people ask for it by another name.
+
+<Ways
+  ours
+  sql={`-- What qty is called, and other words for it
+    ALTER TABLE stock ALTER COLUMN qty SET (
+      label = 'Units',
+      synonyms = ['count']
+    );`}
+  then={`SELECT name, label, synonyms
+    FROM pondra.parts
+    WHERE object = 'stock' AND kind = 'column'
+    ORDER BY name`}
+/>
+
+```text
++------+-------+----------+
+| name | label | synonyms |
++------+-------+----------+
+| item |       |          |
+| qty  | Units | count    |
+| sku  |       |          |
++------+-------+----------+
+```
+
+### Take a label off
+
+`RESET (label)` removes the keys you name. The other keys stay.
+
+**When to use it:** a label is wrong, and the name in the database is better than the old label.
+
+<Ways
+  ours
+  sql={`-- The table goes back to its own name
+    ALTER TABLE stock RESET (label);`}
+  then={`SELECT name, label
+    FROM pondra.objects
+    WHERE kind = 'table'
+    ORDER BY name`}
+/>
+
+```text
++-------+-------+
+| name  | label |
++-------+-------+
+| stock |       |
++-------+-------+
+```
+
+### Instructions for agents
+
+`instructions` is text for an agent. It says what to know before it answers, such as which rows count, or
+what a value means. Agents read it where they read the table.
+
+**When to use it:** a rule about the data isn't in the data, and an agent would get the answer wrong without it.
+
+<Ways
+  ours
+  sql={`-- What an agent must know before it counts stock
+    ALTER TABLE stock SET (
+      instructions = 'Qty 0 means sold out.'
+    );`}
+  then={`SELECT name, instructions
+    FROM pondra.objects
+    WHERE kind = 'table'
+    ORDER BY name`}
+/>
+
+```text
++-------+-----------------------+
+| name  | instructions          |
++-------+-----------------------+
+| stock | Qty 0 means sold out. |
++-------+-----------------------+
+```
+
+## Tag it
+
+A tag marks an object, or one of its columns, as one kind of thing, such as `pii` or `certified`. A tag is a
+name, and a value where one helps. There is nothing to create first.
+
+### Set a tag
+
+`SET TAG` adds tags. A tag with a value is written as `name = 'value'`.
+
+**When to use it:** a column holds personal data, and every tool that reads the table should see it.
+
+<Ways
+  ours
+  sql={`-- Mark the table as sales data
+    ALTER TABLE stock SET TAG domain = 'sales';`}
+  then={`SELECT kind, object, tag, value
+    FROM pondra.tags
+    ORDER BY object, tag`}
+/>
+
+```text
++-------+--------+-----------+-------+
+| kind  | object | tag       | value |
++-------+--------+-----------+-------+
+| table | stock  | certified |       |
+| table | stock  | domain    | sales |
+| table | stock  | pii       |       |
++-------+--------+-----------+-------+
+```
+
+A tag's name is written the way a column's is. `PII` and `pii` are one tag, and `"PII"` is another. A tag is
+on a column too, with `ALTER COLUMN`. Views and schemas take tags with `ALTER VIEW v SET TAG …` and
+`ALTER SCHEMA s SET TAG …`. Databricks' `SET TAGS ('pii', 'domain' = 'sales')` and
+`UNSET TAGS ('pii')` work the same way, each name as written.
+
+### Take a tag off
+
+`UNSET TAG` removes the tags you name. The other tags stay.
+
+**When to use it:** a column no longer holds personal data.
+
+<Ways
+  ours
+  sql={`-- The table no longer holds personal data
+    ALTER TABLE stock UNSET TAG pii;`}
+  then={`SELECT kind, object, tag, value
+    FROM pondra.tags
+    ORDER BY object, tag`}
+/>
+
+```text
++-------+--------+-----------+-------+
+| kind  | object | tag       | value |
++-------+--------+-----------+-------+
+| table | stock  | certified |       |
++-------+--------+-----------+-------+
+```
+
+## Ask it
+
+A question is a question in words, and the query that answers it. Agents learn from the questions on a view
+how its numbers are asked for. The query names its numbers with `MEASURE(…)`, so the question never writes
+out what a number means.
+
+### Add a question
+
+`ADD QUESTION` keeps the question on the view. The query is checked as it is added, so a question that names a
+column the view lacks is refused.
+
+**When to use it:** people ask the same question about the view again and again.
+
+A schema keeps questions too, with `ALTER SCHEMA crm ADD QUESTION …`. A question on a schema can name the
+measures of any view in it.
+
+<Ways
+  ours
+  sql={`-- A question with the query that answers it
+    ALTER VIEW shelf ADD QUESTION top_items
+      'Which items have the most units?' AS
+      SELECT item, MEASURE(units) AS units
+      FROM shelf
+      ORDER BY units DESC
+      LIMIT 3;`}
+  then={`SELECT object, name, comment AS question
+    FROM pondra.parts
+    WHERE kind = 'question'
+    ORDER BY name`}
+/>
+
+```text
++--------+-----------+----------------------------------+
+| object | name      | question                         |
++--------+-----------+----------------------------------+
+| shelf  | low_items | Which items are low?             |
+| shelf  | top_items | Which items have the most units? |
+| shelf  | total     | How many units are there?        |
++--------+-----------+----------------------------------+
+```
+
+### Drop a question
+
+`DROP QUESTION` removes one question by its name. The view's other questions stay.
+
+**When to use it:** a question is out of date, or the query behind it has changed. To change it, drop it and add
+it again, since a name that is taken is refused.
+
+<Ways
+  ours
+  sql={`-- The question about low items is out of date
+    ALTER VIEW shelf DROP QUESTION low_items;`}
+  then={`SELECT object, name, comment AS question
+    FROM pondra.parts
+    WHERE kind = 'question'
+    ORDER BY name`}
+/>
+
+```text
++--------+-------+---------------------------+
+| object | name  | question                  |
++--------+-------+---------------------------+
+| shelf  | total | How many units are there? |
++--------+-------+---------------------------+
+```
+
+## Show the statements that make it
+
+`SHOW CREATE` gives back the statements that make an object, with its comments, labels, tags and questions in
+them. Run them on another lake, and you get the same object.
+
+### SQL
+
+`SHOW CREATE` writes SQL. It is the default format, so `WITH (format = 'sql')` isn't needed.
+
+**When to use it:** you want to copy an object to another lake, or keep its definition in a file under version control.
+
+```sql
+-- The statements that make the table again
+SHOW CREATE TABLE stock;
+```
+
+```text
++-------------------------------------------+
+| definition                                |
++-------------------------------------------+
+| CREATE TABLE stock (                      |
+|   sku text,                               |
+|   item text,                              |
+|   qty integer,                            |
+|   PRIMARY KEY (sku)                       |
+| );                                        |
+| COMMENT ON TABLE stock IS 'old words';    |
+| ALTER TABLE stock SET (label = 'Stock');  |
+| ALTER TABLE stock SET TAG certified, pii; |
++-------------------------------------------+
+```
+
+`SHOW CREATE VIEW`, `SHOW CREATE SEQUENCE`, `SHOW CREATE INDEX`, `SHOW CREATE TYPE`, `SHOW CREATE FUNCTION`,
+`SHOW CREATE TASK`, `SHOW CREATE ROLE`, `SHOW CREATE SCHEMA` and `SHOW CREATE` for a materialized view, a
+procedure, a share, a connection or an attached database work the same way. `SHOW CREATE DATABASE` takes an
+attached database's name, not the lake's own.
+
+### Mermaid
+
+`SHOW CREATE SCHEMA … WITH (format = 'mermaid')` draws the schema as one Mermaid `erDiagram`. The default
+level, `conceptual`, draws the tables with a key and the links between them. `level = 'logical'` draws every
+table and view with its columns, keys and measures.
+
+**When to use it:** you want a picture of how the tables of a schema join, in a README or a wiki.
+
+```sql
+-- The tables of the public schema, as a diagram
+SHOW CREATE SCHEMA public WITH (format = 'mermaid');
+```
+
+```text
++------------+
+| definition |
++------------+
+| erDiagram  |
+|     stock  |
+|            |
++------------+
+```
+
+### Ossie
+
+`WITH (format = 'ossie')` writes a schema, or one view, as an
+[Apache Ossie](https://ossie.apache.org/) semantic model, a YAML document. A view's questions become its
+examples, and its measures become its metrics.
+
+**When to use it:** another tool reads semantic models, and needs the meaning of this view in that format.
+
+```sql
+-- One view, as a semantic model
+SHOW CREATE VIEW shelf WITH (format = 'ossie');
+```
+
+```text
+# Apache Ossie 0.3.0.dev0: schema public of database lake, written by Pondra
+version: 0.3.0.dev0
+name: public
+datasets:
+- name: shelf
+  source: lake.public.stock
+  ai_context:
+    examples:
+    - Which items are low?
+    - How many units are there?
+  fields:
+  - name: item
+    expression:
+      sql: item
+    datatype: String
+  metrics:
+  - name: units
+    expression:
+      sql: sum(source.qty)
+    datatype: Integer
+  nonportable_extensions:
+  - vendor_name: PONDRA
+    data:
+      sql: |-
+        CREATE VIEW shelf AS
+        SELECT item, sum(qty) AS MEASURE units FROM stock;
+        ALTER VIEW shelf ADD QUESTION low_items 'Which items are low?' AS SELECT item, MEASURE(units) AS units FROM shelf ORDER BY units LIMIT 1;
+        ALTER VIEW shelf ADD QUESTION total 'How many units are there?' AS SELECT MEASURE(units) AS units FROM shelf;
+```
+
+[Read a model in](/pondra/guides/measures/#read-a-model-in) with `pondra.from_ossie`, which returns a row for each
+thing the model holds, and what became of it.
+
+## Whole jobs
+
+A table that other people and agents will use needs a few of these together: a comment, labels, a tag and a
+question. Run them in one go, and then read them back from `pondra.objects`:
+
+```sql
+-- Describe the table for people and agents
+COMMENT ON TABLE stock IS 'what the shop has on the shelf';
+
+-- Name it, and say what it is for
+ALTER TABLE stock SET (
+  label = 'Shelf stock',
+  synonyms = ['inventory'],
+  instructions = 'Qty 0 means sold out.'
+);
+
+-- Mark it as checked
+ALTER TABLE stock SET TAG certified;
+
+-- What the table says about itself now
+SELECT name, comment, label, instructions
+FROM pondra.objects
+WHERE kind = 'table'
+ORDER BY name;
+```
+
+```text
++-------+--------------------------------+-------------+-----------------------+
+| name  | comment                        | label       | instructions          |
++-------+--------------------------------+-------------+-----------------------+
+| stock | what the shop has on the shelf | Shelf stock | Qty 0 means sold out. |
++-------+--------------------------------+-------------+-----------------------+
+```
+
+## What it answers
+
+The statements that change what an object says answer with the object and what it now holds. Over HTTP, a
+comment answers:
+
+```text
+{"table":"stock","comment":"what the shop has on the shelf"}
+```
+
+A label, a tag or an instruction answers with the object's `about`, which holds every key it has now:
+
+```text
+{"table":"stock","about":{"label":"Shelf stock","tags":{"pii":null}}}
+```
+
+A question answers with what was done to it, `added`, `dropped` or `not there`:
+
+```text
+{"view":"shelf","question":"top_items","done":"added"}
+```
+
+## Good to know
+
+- A name that isn't there is refused. `COMMENT ON TABLE` of a missing table fails with `42P01`, and a missing
+  column with `42703`. `IF EXISTS` says that the object may not be there.
+- A key that a kind doesn't take is refused with `0A000`, and the message says which keys to set in two
+  statements. `SET (tags = …)` is refused with `42601`: tags are set with `SET TAG`.
+- A tag given twice in one statement is refused with `42601`.
+- A question's query must name at least one `MEASURE(…)`, or it is refused with `42601`. A name that is taken
+  is refused too, so `DROP QUESTION` it first.
+- `SHOW CREATE … WITH (format = 'ossie')` works for a schema or a view only: on a table it is refused with
+  `0A000`. `format = 'mermaid'` works for a schema only.
+- A view's column takes the tags of the table column it reads. Take the tag off the table's column, and the
+  view's goes too.
+
+## Related
+
+- [Measures](/pondra/guides/measures/): how a view's measures are named, tagged and asked, in depth.
+- [System tables](/pondra/sql/system-tables/#every-object): `pondra.objects`, `pondra.parts` and `pondra.tags`, which the examples read, and `pondra.kinds`, which lists the statements each kind takes.
+- [AI agents](/pondra/guides/agents/): what an agent reads from the labels, comments and questions.
+- [Backups](/pondra/guides/backups/): copies of a whole database, with everything on this page in them.

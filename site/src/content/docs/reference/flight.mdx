@@ -41,7 +41,7 @@ Postgres's position does.
 
 Flight SQL's other commands are not implemented: keys, savepoints, and cancelling a query. Each answers
 `Unimplemented`.
-A statement's writes and queries follow the same [roles](/pondra/reference/http/#roles) as HTTP.
+A statement's writes and queries follow the same [roles](/pondra/reference/http-requests/#roles) as HTTP.
 
 ```python
 import adbc_driver_flightsql.dbapi as flightsql
@@ -100,7 +100,7 @@ Flight SQL's own transaction actions run a transaction. `BeginTransaction` answe
 query or an update that carries that id runs in the transaction: its reads see the transaction's snapshot
 and its own writes, and nobody else sees the writes until `EndTransaction` commits them. `EndTransaction`
 with commit or rollback ends the transaction. The isolation levels, the row waits and the errors are the
-same as on every door: [Transactions](/pondra/guides/change-rows/#transactions).
+same as on every door: [Transactions](/pondra/guides/transactions/).
 
 ADBC's DB-API connection starts with autocommit off, so its first write opens a server transaction, and
 `commit()` or `rollback()` ends it. Connect with `autocommit=True` to make each statement its own commit,
@@ -429,7 +429,7 @@ print(info.schema.names, info.endpoints[0].ticket.ticket)
 ## Tokens
 
 With no tokens set and no user who signs in, anyone may do anything. Otherwise the role comes from
-a token, as it does for [HTTP](/pondra/reference/http/#roles), or a
+a token, as it does for [HTTP](/pondra/reference/http-requests/#roles), or a
 [user's](/pondra/guides/security/#users-roles-and-grants) grants. Send it in one of two ways:
 
 - a header `authorization: Bearer <token>` on every call (a token, a user's token or session), or

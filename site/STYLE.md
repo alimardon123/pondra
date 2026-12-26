@@ -155,6 +155,11 @@ Its frontmatter says `setup:`, the rows every example starts from, and `after:`,
 runs each `<Ways>` from a fresh `setup:` in every API it shows, and each must leave the rows the page
 shows. A query must answer with them, so a page of queries leaves `after:` empty.
 
+Rows never come from nowhere. When a reader would run a query next to see them (the call of a function just
+made, the read of a view), give the `<Ways>` that query as `then={`…`}`: every tab shows it in its own API's
+words, and its rows are what the page shows. An `after={`…`}` of an example's own is for the checks alone, for
+rows that explain themselves, such as a table's definition.
+
 Labels are always exactly `SQL`, `Python`, `Frames`, `PySpark`, `JavaScript`, `CLI`, `HTTP`, `psql`, in
 that order, and only the ones that apply. The reader's choice is remembered across the site.
 

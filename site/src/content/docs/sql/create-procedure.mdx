@@ -1,0 +1,536 @@
+---
+title: CREATE PROCEDURE and CALL
+sidebar:
+  label: CREATE PROCEDURE
+description: Write a job in SQL or Python, with parameters, and call it by position or by name, now or in the background.
+setup: |
+  CREATE OR REPLACE TABLE orders (item VARCHAR, qty BIGINT, day DATE);
+  INSERT INTO orders VALUES ('tea', 2, DATE '2026-09-28'), ('cake', 1, DATE '2026-09-29'), ('tea', 3, DATE '2026-09-29'), ('bun', 6, DATE '2026-09-29');
+  DROP PROCEDURE IF EXISTS add_order;
+  DROP PROCEDURE IF EXISTS top_items;
+  DROP PROCEDURE IF EXISTS clear_day;
+  CREATE OR REPLACE PROCEDURE restock($item VARCHAR, $qty BIGINT = 1) AS BEGIN
+    INSERT INTO orders (item, qty, day) VALUES ($item, $qty, DATE '2026-09-30');
+  END;
+after: SELECT item, qty, day FROM orders ORDER BY day, item
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+A **procedure** is a job you `CALL`. It can change tables, call an API or send mail, which a function
+can't do inside a query. Its body is a script of SQL, or Python, and it runs with the rights of whoever
+calls it.
+
+This procedure adds an order, and counts the orders after it. The `CALL` under it runs the job, and
+its answer is the count:
+
+<Ways
+  ours
+  sql={`-- Add an order, with one as the quantity unless one is given
+    CREATE PROCEDURE add_order($item VARCHAR, $qty BIGINT = 1) AS BEGIN
+      INSERT INTO orders (item, qty, day)
+      VALUES ($item, $qty, DATE '2026-09-30');
+
+      -- Count the orders after the new one
+      SELECT count(*) AS orders FROM orders;
+    END;`}
+  then={`-- Run it with the default quantity
+    CALL add_order('scone')`}
+/>
+
+```text
++--------+
+| orders |
++--------+
+| 5      |
++--------+
+```
+
+The examples start from the same orders. Each one starts from these rows:
+
+```sql
+-- The orders, one row per order
+SELECT * FROM orders ORDER BY day, item;
+```
+
+```text
++------+-----+------------+
+| item | qty | day        |
++------+-----+------------+
+| tea  | 2   | 2026-09-28 |
+| bun  | 6   | 2026-09-29 |
+| cake | 1   | 2026-09-29 |
+| tea  | 3   | 2026-09-29 |
++------+-----+------------+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+-- A procedure: a script of statements, or one statement, or a Python body
+CREATE [OR REPLACE] PROCEDURE [IF NOT EXISTS] name ($parameter type [= default], …)
+  [LANGUAGE python] AS BEGIN … END | statement | $$ body $$;
+
+-- Call it with values in order, or with the names of its parameters
+CALL name (value, …) [INTO $variable, …];
+CALL name (parameter => value, …);
+
+-- Start it now, and wait for it later
+START CALL name (value, …);
+
+-- Run a file of the workspace, with its parameters by name
+CALL run('file.sql', name => value, …);
+
+-- Run a block of code once, with no name
+DO [LANGUAGE python | sql] $$ … $$;
+
+-- Remove it
+DROP PROCEDURE [IF EXISTS] name;
+```
+
+| Option | What it does |
+|---|---|
+| [A Python body](#a-python-body) | `LANGUAGE python` runs Python code on the nodes, with `pondra.sql` for the caller's rows. |
+| [A body that writes](#a-body-that-writes) | A SQL body can change tables, and the call answers the outcome of its last write. |
+| [Parameters and defaults](#parameters-and-defaults) | Each `$name` is a parameter, and `= value` or `DEFAULT` makes it optional. |
+| [Call by position or by name](#call-by-position-or-by-name) | `CALL p(a, b)` gives values in order, `CALL p(name => a)` names them. |
+| [Start without waiting](#start-without-waiting) | `START CALL` begins a call and answers its run's id. `ASYNC CALL` keeps a handle to wait for it. |
+| [Print a notice](#print-a-notice) | `PRINT` in SQL and `print` in Python send a notice to the caller. |
+| [Read a secret](#read-a-secret) | `pondra.secret` reads a secret's values, and a notice hides them. |
+| [DO blocks](#do-blocks) | `DO` runs a block once, with no procedure to call later. |
+| [Built-in calls](#built-in-calls) | `CALL run` runs a workspace file, `CALL status` shows a project's changes, and the `git_` calls work with a Git folder. |
+| [Drop a procedure](#drop-a-procedure) | `DROP PROCEDURE` removes one, `IF EXISTS` takes none. |
+
+## Bodies
+
+### A Python body
+
+A procedure with `LANGUAGE python` runs its body on the node's Python. `pondra.sql` in it is the
+caller's connection, so it reads the caller's tables with the caller's rights. What it returns is the
+call's answer.
+
+**When to use it:** the job needs a library, such as one that sends mail or calls an API.
+
+<Ways
+  sql={`-- The k best-selling items: two, unless the caller says
+    CREATE PROCEDURE top_items(k BIGINT DEFAULT 2) LANGUAGE python AS $$
+      return pondra.sql("SELECT item, sum(qty) AS n FROM orders GROUP BY item "
+        "ORDER BY n DESC, item LIMIT $k", k=k).rows()
+    $$;`}
+  python={`# The k best-selling items: two, unless the caller says
+    db.create_procedure(
+        "top_items",
+        "return pondra.sql('SELECT item, sum(qty) AS n FROM orders GROUP BY item "
+        "ORDER BY n DESC, item LIMIT $k', k=k).rows()",
+        params={"k": ("BIGINT", 2)},
+    )`}
+  then={`-- Only the best item
+    CALL top_items(1)`}
+/>
+
+```text
++------+---+
+| item | n |
++------+---+
+| bun  | 6 |
++------+---+
+```
+
+### A body that writes
+
+A SQL body can change tables. A call of a body that only writes answers the outcome of the write, as
+`{"rows":…,"updated":…,"deleted":…,"inserted":…}`, and a body that ends in a query answers its rows.
+
+**When to use it:** a day's rows are replaced by a job you run again.
+
+<Ways
+  ours
+  sql={`-- Remove the orders of one day, and count the ones left
+    CREATE PROCEDURE clear_day($d DATE) AS BEGIN
+      DELETE FROM orders WHERE day = $d;
+
+      SELECT count(*) AS orders_left FROM orders;
+    END;`}
+  then={`-- Clear the first day, which has one order
+    CALL clear_day(DATE '2026-09-28')`}
+/>
+
+```text
++-------------+
+| orders_left |
++-------------+
+| 3           |
++-------------+
+```
+
+## Calls
+
+### Parameters and defaults
+
+Each parameter is written `$name type`. A parameter with `= value` or `DEFAULT value` may be left out by
+the caller. The arguments are worked out once, as the caller, and cast to the declared types. The Postgres form, `p(x type DEFAULT v) LANGUAGE sql AS $$ … $$`, works too, when its body names the parameter `$x`.
+
+**When to use it:** most calls use the same value, and a few change it.
+
+```sql
+-- Start the new day with no orders
+DELETE FROM orders WHERE day = DATE '2026-09-30';
+
+-- Add an order, with one as the default quantity
+CREATE OR REPLACE PROCEDURE add_order($item VARCHAR, $qty BIGINT = 1) AS BEGIN
+  INSERT INTO orders (item, qty, day)
+  VALUES ($item, $qty, DATE '2026-09-30');
+
+  -- Count the orders after the new one
+  SELECT count(*) AS orders FROM orders;
+END;
+
+-- Leave the quantity to its default
+CALL add_order('scone');
+
+-- Name the quantity, and leave the item by position
+CALL add_order('bun', qty => 3);
+
+-- The orders for the new day
+SELECT item, qty, day
+FROM orders
+WHERE day = DATE '2026-09-30'
+ORDER BY item;
+```
+
+```text
++-------+-----+------------+
+| item  | qty | day        |
++-------+-----+------------+
+| bun   | 3   | 2026-09-30 |
+| scone | 1   | 2026-09-30 |
++-------+-----+------------+
+```
+
+### Call by position or by name
+
+`CALL name (value, …)` gives values in the order of the parameters. `CALL name (parameter => value, …)`
+gives each one by its name, in any order, and a parameter left out takes its default. A procedure with
+no parameters is called as `CALL name()`.
+
+**When to use it:** a procedure has several parameters, and a call changes only one of them.
+
+Here is a procedure that adds an order, for one piece unless the call says more, and then a call of it:
+
+```sql norun
+-- Add an order for the new day
+CREATE PROCEDURE restock($item VARCHAR, $qty BIGINT = 1) AS BEGIN
+  INSERT INTO orders (item, qty, day)
+  VALUES ($item, $qty, DATE '2026-09-30');
+END;
+```
+
+<Ways
+  ours
+  sql={`-- Three buns: the item by its place, the quantity by its name
+    CALL restock('bun', qty => 3);`}
+  python={`# Three buns: the item by its place, the quantity by its name
+    db.call("restock", "bun", qty=3)`}
+  javascript={`// Three buns: both arguments by their place
+    await db.call("restock", "bun", 3);`}
+/>
+
+```text
++------+-----+------------+
+| item | qty | day        |
++------+-----+------------+
+| tea  | 2   | 2026-09-28 |
+| bun  | 6   | 2026-09-29 |
+| cake | 1   | 2026-09-29 |
+| tea  | 3   | 2026-09-29 |
+| bun  | 3   | 2026-09-30 |
++------+-----+------------+
+```
+
+### Start without waiting
+
+`START CALL name(…)` starts a procedure, goes on, and answers the id of its run. In a script, `$run = ASYNC CALL …`
+keeps a handle, and `AWAIT $run` waits for it. Python writes `run = db.call("name", …, wait=False)` and `run.wait()`,
+and JavaScript `db.start("name", …)` and `db.wait(id)`. Where a query is wanted, `SELECT pondra.start('name', args)` starts the call the same way, and answers the run's id in a column called `run`.
+
+**When to use it:** a job is slow, and the next step does not need its answer.
+
+```sql
+-- Start the new day with no orders
+DELETE FROM orders WHERE day = DATE '2026-09-30';
+
+-- A job that adds an order, and is slow
+CREATE OR REPLACE PROCEDURE add_order($item VARCHAR, $qty BIGINT) AS BEGIN
+  INSERT INTO orders (item, qty, day)
+  VALUES ($item, $qty, DATE '2026-09-30');
+END;
+
+-- Start it, and keep its handle
+$run = ASYNC CALL add_order('pie', 2);
+
+-- Wait for it before reading the orders
+AWAIT $run;
+
+-- The number of orders of the day, once the job has ended
+SELECT count(*) AS orders
+FROM orders
+WHERE day = DATE '2026-09-30';
+```
+
+```text
++--------+
+| orders |
++--------+
+| 1      |
++--------+
+```
+
+## Output
+
+### Print a notice
+
+`PRINT` in SQL, and `print` in Python, send a notice to the caller. A notice is not a row of the answer:
+the console shows it in Messages, psql as `NOTICE`, and the clients keep it in `db.notices`.
+
+**When to use it:** a job reports what it did, without changing the answer.
+
+```python
+import pondra
+
+# Connect to the node on this machine
+db = pondra.connect("http://localhost:8080")
+
+# A procedure that prints one line about the best item of the day
+db.create_procedure(
+    "report",
+    """
+rows = pondra.sql(
+    "SELECT item, sum(qty) AS n FROM orders WHERE day = DATE '2026-09-30' "
+    "GROUP BY item ORDER BY n DESC, item LIMIT 1"
+).rows()
+print("best", rows[0]["item"])
+return rows
+""",
+)
+
+# Call it, then read what it printed
+print(db.call("report").rows())
+print(db.notices)
+```
+
+```text
+[{'item': 'pie', 'n': 2}]
+['best pie']
+```
+
+### Read a secret
+
+`pondra.secret('name')` reads a secret's values, and only a procedure's code may read them. Any value of
+four characters or more is shown as `***` in its notices and its errors.
+
+**When to use it:** a job logs in to a service, and its password must not show up in a log.
+
+```python
+import pondra
+
+# Connect to the node on this machine
+db = pondra.connect("http://localhost:8080")
+
+# A secret with the mail server's host and login
+db.sql(
+    """
+    CREATE OR REPLACE SECRET smtp (
+      TYPE generic,
+      HOST 'smtp.example.com',
+      USER 'reports@example.com',
+      PASSWORD 'not-a-real-password'
+    )
+    """
+)
+
+# A procedure that prints the host and the user, not the password
+db.create_procedure(
+    "who",
+    "s = pondra.secret('smtp')\nprint('host', s['host'], 'user', s['user'])",
+)
+
+# Call it, then read what it printed
+db.call("who")
+print(db.notices)
+```
+
+```text
+host *** user ***
+['host *** user ***']
+```
+
+## DO blocks
+
+### Run code once
+
+`DO` runs a block of code once, and stores nothing: no name, and nothing to `CALL` later. A block in
+Python has `db` for the caller's connection. Its last line, if it gives a value, is the answer. The language may come after the code, as in Postgres: `DO $$ … $$ LANGUAGE sql`.
+
+**When to use it:** a fix-up or an experiment that you run once.
+
+```sql
+-- Count the orders in Python, once
+DO LANGUAGE python $$
+rows = db.sql(
+    "SELECT count(*) AS n FROM orders WHERE day = DATE '2026-09-30'"
+).rows()
+
+# How many orders there are
+print(rows[0]["n"], "orders")
+
+# The rows are the answer
+rows
+$$;
+```
+
+```text
++---+
+| n |
++---+
+| 1 |
++---+
+```
+
+### A block in SQL
+
+A SQL block runs its statements in order, and answers with the last one.
+
+**When to use it:** a short job with two or three statements.
+
+```sql
+-- Count the orders of each item on the new day, in a block of SQL
+DO LANGUAGE sql $$
+  -- The items, with how many orders each has
+  SELECT item, count(*) AS orders
+  FROM orders
+  WHERE day = DATE '2026-09-30'
+  GROUP BY item
+  ORDER BY item
+$$;
+```
+
+```text
++------+--------+
+| item | orders |
++------+--------+
+| pie  | 1      |
++------+--------+
+```
+
+## Built-in calls
+
+Some procedures come with the lake. They are called like any other, and each call is a row of `pondra.runs`.
+
+### Run a file
+
+`CALL run` runs a `.sql`, `.py` or notebook file of the lake's workspace. Its parameters are given by name.
+
+**When to use it:** a job is kept as a file in the workspace, and a schedule or a person runs it.
+
+```sql norun
+-- Run the orders file for one day, with its parameter by name
+CALL run('etl/orders.sql', day => DATE '2026-09-29');
+```
+
+### Project status
+
+`CALL status` lists what differs between a project kept in the workspace and the database that runs it. Each
+difference is a row, with the columns `state`, `mark`, `kind`, `name`, `what`, `who` and `at`. `CALL capture` is
+refused, since it writes the project's files: `pondra capture` does that.
+
+**When to use it:** before a project is applied, to see what changed in the database.
+
+```sql norun
+-- What differs between the shop project and the production database
+CALL status('shop', env => 'prod');
+```
+
+### Git folders
+
+`CALL git_checkout` brings a repository into a Git folder of the workspace, by its `repository` and `branch` (or a
+`tag`). `CALL git_commit` commits the folder's changes with a message, `CALL git_pull` brings in what others pushed,
+and `CALL git_pull_request` opens a pull request with a `title`. `pondra.git_status('sales')` lists what changed, as
+rows of `path`, `change`, `branch` and `commit`. Each takes `secret => 'name'` for its credentials.
+
+**When to use it:** a project lives in a Git repository, and its changes go there as commits.
+
+```sql norun
+-- Bring the sales repository in, on its main branch
+CALL git_checkout('sales', repository => 'https://github.com/acme/sales', branch => 'main');
+
+-- Commit the changed files, with a message
+CALL git_commit('sales', 'Update the orders file');
+```
+
+## Drop a procedure
+
+`DROP PROCEDURE` removes a procedure, and `IF EXISTS` does not fail when its name is not there. The
+calls already made stay in `pondra.runs`.
+
+**When to use it:** a job is no longer run, and nothing calls it.
+
+```sql
+-- Make a procedure, then drop it
+CREATE PROCEDURE scratch() AS BEGIN
+  SELECT 1 AS one;
+END;
+
+-- Remove it again
+DROP PROCEDURE scratch;
+
+-- No procedure of that name is left
+SELECT count(*) AS remaining
+FROM pondra.routines
+WHERE name = 'scratch';
+```
+
+```text
++-----------+
+| remaining |
++-----------+
+| 0         |
++-----------+
+```
+
+## What it answers
+
+Over HTTP, `CREATE PROCEDURE` answers with its name. A `CALL` answers with the rows of its last statement,
+or with the outcome of a write, and a call that gives no rows answers its name.
+
+```text
+{"procedure":"add_order"}
+[{"orders":5}]
+{"rows":1,"updated":0,"deleted":1,"inserted":0}
+{"called":"who"}
+```
+
+## Good to know
+
+- Only an admin makes a procedure, because its code can do anything a node can. A node runs Python
+  procedures only when started with `--python`, and without it the statement is refused (`0A000`).
+- A procedure runs with its caller's rights. A reader's `CALL` of a procedure that writes is refused at
+  the write.
+- `SECURITY DEFINER` and `OUT` parameters are refused. A procedure always runs with its caller's
+  rights, and returns a table instead.
+- A Python error comes back with its words and the line it was raised at (`38000`).
+- Mail and HTTP calls go outside the lake. A call that is retried sends again, unless the procedure
+  checks `pondra.runs` first.
+- Every call is a row of `pondra.runs`, kept for 30 days (`PONDRA_RUNS_DAYS`).
+
+## Related
+
+- [Functions](/pondra/sql/create-function/): values you use in a query, where a procedure is a job you
+  call.
+- [DO and scripting](/pondra/sql/scripting/): the statements a body can use: `IF`, loops, handlers and
+  `ASYNC`.
+- [CREATE TASK](/pondra/sql/create-task/): a procedure that runs on a schedule, or after other tasks.
+- [Functions and procedures](/pondra/guides/functions-and-procedures/): the guide, with secrets, files
+  and the clients.

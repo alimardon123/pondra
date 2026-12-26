@@ -1,0 +1,146 @@
+---
+title: Watch a query live
+description: Get a query's answer now, and again each time the data changes, in a page or a program.
+setup: |
+  DROP TABLE IF EXISTS sales;
+  CREATE TABLE sales (city VARCHAR, amount BIGINT);
+  INSERT INTO sales VALUES ('Oslo', 5), ('Riga', 7)
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+A live query answers now, and again within milliseconds of each commit that changes its answer. You don't ask again and again, and you don't hear of it when nothing
+changed for you.
+
+**When to use it:** a number on a screen, a dashboard, or a program that acts when a total passes a limit.
+
+## Watch it from code
+
+```python
+import pondra
+
+db = pondra.connect("http://localhost:8080")
+
+# The answer as it is now
+live = db.live(
+    "SELECT city, sum(amount) AS total FROM sales GROUP BY city ORDER BY city"
+)
+print(next(live))
+
+# A sale in Riga, and the answer again
+db.sql("INSERT INTO sales VALUES ('Riga', 3)")
+print(next(live))
+
+# Stop
+live.close()
+```
+
+```text
+[{'city': 'Oslo', 'total': 5}, {'city': 'Riga', 'total': 7}]
+[{'city': 'Oslo', 'total': 5}, {'city': 'Riga', 'total': 10}]
+```
+
+```js
+import { connect } from "pondra";
+
+const db = connect("http://localhost:8080");
+
+// The answer as it is now
+const live = db.live("SELECT sum(amount) AS total FROM sales");
+console.log((await live.next()).value);
+
+// A sale in Oslo, and the answer again
+await db.sql("INSERT INTO sales VALUES ('Oslo', 10)");
+console.log((await live.next()).value);
+
+// Stop
+await live.return();
+```
+
+```text
+[ { total: 15 } ]
+[ { total: 25 } ]
+```
+
+In a program, loop over it. The loop runs once for each new answer:
+
+```python norun
+for rows in db.live("SELECT sum(amount) AS total FROM sales"):
+    if rows[0]["total"] > 1000:
+        send_message("We passed 1000 today")
+```
+
+## Give it values
+
+Write `$name` in the query, and send the value beside it.
+
+```python
+live = db.live("SELECT sum(amount) AS total FROM sales WHERE city = $city", city="Oslo")
+print(next(live))
+live.close()
+```
+
+```text
+[{'total': 15}]
+```
+
+```js
+import { connect } from "pondra";
+
+const db = connect("http://localhost:8080");
+
+// One city's total, with the city sent as a value
+const query = "SELECT sum(amount) AS total FROM sales WHERE city = $city";
+const live = db.live(query, { params: { city: "Oslo" } });
+console.log((await live.next()).value);
+
+// Stop
+await live.return();
+```
+
+```text
+[ { total: 15 } ]
+```
+
+## Watch it over HTTP
+
+Each line of the stream is one answer, with the commit it is from:
+
+```bash
+curl -s --max-time 1 -G localhost:8080/live \
+  --data-urlencode 'sql=SELECT count(*) AS n FROM sales' | cut -d, -f2-
+```
+
+```text
+"rows":[{"n":4}]}
+```
+
+One connection can carry [many queries](/pondra/reference/http/#get-live-and-post-live), each with a name of its own.
+
+## Ask less often
+
+On a table that changes all the time, a query runs at most every 100 milliseconds. Raise that when people only need to see it move:
+
+| Way | Option |
+|---|---|
+| Python | `db.live(query, every_ms=1000)` |
+| JavaScript | `db.live(query, { everyMs: 1000 })` |
+| HTTP | `/live?every_ms=1000&sql=…` |
+
+A query over a big table costs its full price each time. Keep the answer as a [materialized view](/pondra/guides/views/), and watch a small query over that.
+
+## Good to know
+
+- Nothing runs on the node once your program closes the stream or goes away.
+- A commit to a table that the query doesn't read wakes nothing.
+- An error ends the stream with a message.
+
+<Aside type="note">
+The Postgres port can't send an answer by itself, so it has no live queries. Neither has PySpark: use a materialized view there, and read it.
+</Aside>
+
+## Related
+
+- [Follow every change](/pondra/guides/follow-changes/): each row, not the answer of a query.
+- [The console](/pondra/start/console/): shows any query live, with a chart.
+- [Count in time windows](/pondra/guides/windows/): totals for each minute, kept by the node.

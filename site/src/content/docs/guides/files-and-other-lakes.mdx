@@ -83,7 +83,7 @@ Name a file, a folder, a glob or a list where SQL takes a table. Reading is `rea
     # Total amount per region
     print(
         orders.group_by("region")
-        .agg(col("amount").sum().alias("total"))
+        .agg("count(*) AS orders", col("amount").sum().alias("total"))
         .sort("region")
         .rows()
     )
@@ -100,7 +100,7 @@ Name a file, a folder, a glob or a list where SQL takes a table. Reading is `rea
     df = spark.read.parquet("export/orders/")
     print(
         df.groupBy("region")
-        .agg(F.sum("amount").alias("total"))
+        .agg(F.count("*").alias("orders"), F.sum("amount").alias("total"))
         .orderBy("region")
         .collect()
     )
@@ -116,7 +116,7 @@ Name a file, a folder, a glob or a list where SQL takes a table. Reading is `rea
     // Total amount per region
     console.log(
       await db.sql(`
-        SELECT region, sum(amount) AS total
+        SELECT region, count(*) AS orders, sum(amount) AS total
         FROM read_parquet('export/orders/', hive_partitioning => true)
         GROUP BY region
         ORDER BY region
@@ -233,7 +233,7 @@ SQL
   refused.
 - **`DROP TABLE`** drops the name. The files stay.
 
-[SQL statements](/pondra/sql/statements/#external-tables) has the options and what is refused.
+[CREATE EXTERNAL TABLE](/pondra/sql/create-external-table/) has the options and what is refused.
 
 ## Copy files into the lake
 
@@ -495,7 +495,7 @@ SQL
 - `PARTITION_BY` writes Hive-style folders (`day=2026-09-27/`).
 - In CSV a null is an empty field and an empty string `""` (in a file of one column both are `""`, since an empty line is no row). Bytes are written `\x00ff` in CSV and JSON, and JSON's `NaN` and infinities as text (`"NaN"`, `"Infinity"`, `"-Infinity"`). A name ending in `.tsv` is written with tabs when you give no `FORMAT`, and a Parquet file holds an `INTERVAL` or `INET` column as its text.
 - `COPY` takes DataFusion's words too, `STORED AS CSV PARTITIONED BY (day) OPTIONS ('format.has_header' 'false')`
-  in place of the brackets: see [SQL statements](/pondra/sql/statements/#files-and-secrets). Its
+  in place of the brackets: see [COPY](/pondra/sql/copy/). Its
   writers' own options pass through as DataFusion names them (`'format.compression' 'zstd(10)'`,
   `'format.data_page_row_count_limit' '1000'`, `'format.quote_style' 'Always'`, …); one that isn't
   the format's is refused.

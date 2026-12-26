@@ -4,12 +4,13 @@ against a fresh node, so the docs can't fall behind the code.
 
   python3 tools/docs_check.py                      # every page under site/src/content/docs
   python3 tools/docs_check.py site/src/content/docs/guides/views.mdx
+  python3 tools/docs_check.py --write-shown [page…]  # each example's own answer, written under it where the page shows another
   python3 tools/docs_check.py --links              # every link between pages lands on a page and a heading
   python3 tools/docs_check.py --layout [page…]    # how the pages' code is laid out: comments, empty lines, a clause to a line
   python3 tools/docs_check.py --way PySpark [page…]  # the pages, each <Ways> run as that API writes it
   python3 tools/docs_check.py --agents             # the agents' files: the paths they name, their line budgets, the CLAUDE.md beside each AGENTS.md, invariant numbers once
   python3 tools/docs_check.py --write-glossary     # docs/glossary.md and the site's glossary, written from GET /kinds
-  python3 tools/docs_check.py --write-tables       # the tables written from the lists: statements.mdx's refusals, observability.mdx's metrics, the agent guide's (and its llms.txt, SKILL.md)
+  python3 tools/docs_check.py --write-tables       # the tables written from the lists: not-supported.mdx's refusals, statements.mdx's list, metrics.mdx's metrics, the agent guide's (and its llms.txt, SKILL.md)
 
 A page gets its own lake and a node on the ports the docs use: HTTP 8080, Postgres 5432, Kafka
 9092, Flight 8815 (and Python functions on). Its frontmatter's `setup:` SQL runs first, unseen.
@@ -32,6 +33,9 @@ A page of options says `after:` too, a query. Then each `<Ways>` is an option on
 before each of its ways, and after each the query (or the example's own `after={`…`}`) must give the rows
 of the `text` block under it. So every API shown gives the answer shown. An example that is a query must answer with those rows itself
 so a page of queries leaves `after:` empty.
+A `text` block right under an example is its answer, and it must be the one the example gives: a page can't show an old
+one. A time, an id, a duration or a version may differ (VARIES), and `…` stands for anything. `text other` says that the
+block is something else, such as a folder's files. After a change of the answers, `--write-shown` writes them.
 """
 import argparse, difflib, json, os, re, shutil, socket, subprocess, sys, tempfile, textwrap, threading, time, urllib.request
 
@@ -51,15 +55,22 @@ AREA_AGENTS_LINES = 250  # (each other AGENTS.md's line budget)
 
 # One Python per page: blocks come in on stdin as JSON lines, answers go out the same way.
 PY_RUNNER = r"""
-import json, sys, traceback, io, contextlib
+import ast, json, sys, traceback, io, contextlib
 scope = {"__name__": "__main__"}
+def answer(code):
+    tree = ast.parse(code, "<example>")
+    last = tree.body.pop() if tree.body and isinstance(tree.body[-1], ast.Expr) else None  # (a last value is shown, as a notebook shows it)
+    exec(compile(tree, "<example>", "exec"), scope)
+    value = eval(compile(ast.Expression(last.value), "<example>", "eval"), scope) if last else None
+    value = value.to_pandas() if hasattr(value, "_repr_html_") and hasattr(value, "to_pandas") else value  # (a frame shows its rows)
+    return "" if value is None else repr(value)
 for line in sys.stdin:
     code = json.loads(line)
     out = io.StringIO()
     try:
         with contextlib.redirect_stdout(out):
-            exec(compile(code, "<example>", "exec"), scope)
-        print(json.dumps({"ok": True, "out": out.getvalue()[-2000:]}), flush=True)
+            value = answer(code)
+        print(json.dumps({"ok": True, "out": out.getvalue()[-2000:], "value": value[-2000:]}), flush=True)
     except BaseException:
         print(json.dumps({"ok": False, "out": out.getvalue()[-2000:], "error": traceback.format_exc()[-3000:]}), flush=True)
 """
@@ -97,16 +108,25 @@ def shown_ways(given, spec):
 
 def way_code(way, given, spec):
     """What one tab of a `<Ways>` holds (site/src/components/Ways.astro fills it the same): the code the page
-    gives for that API, or its template with the page's SQL. `ours` marks SQL that is Pondra's own, which
-    Spark SQL doesn't read: PySpark sends it past Spark's reader."""
-    own = given.get(way["label"].lower())
-    if own and way["label"] != "SQL":
-        return own
-    text = re.sub(r";\s*$", "", given["sql"].strip())
-    template = way["query" if is_query(text, spec) else "statement"]
-    if returns(text):
-        template = way.get("returning", template)
-    return (template.replace("spark.sql", "spark.con.sql") if "ours" in given else template).replace("{sql}", text)
+    gives for that API, or its template with the page's SQL; then its `then`, the query a reader runs next.
+    `ours` marks SQL that is Pondra's own, which Spark SQL doesn't read: PySpark sends it past Spark's reader."""
+    own = way["label"] != "SQL" and given.get(way["label"].lower())
+    text, then = statement(given["sql"]), statement(given.get("then", ""))
+
+    def fill(sql, last=False):  # (`last`: its rows are printed, a CALL's too)
+        template = way["query" if last or is_query(sql, spec) else "statement"]
+        if returns(sql) or last and not is_query(sql, spec):
+            template = way.get("returning", template)
+        return (template.replace("spark.sql", "spark.con.sql") if "ours" in given else template).replace("{sql}", sql)
+
+    if then and not own and way["lang"] in ("sql", "bash"):  # (they take both at once; a client sends one, then the other)
+        return fill(f"{text};\n\n{then}", True)
+    return (own or fill(text)) + (f"\n\n{fill(then, True)}" if then else "")
+
+
+def statement(sql):
+    """One statement, without the semicolon at its end."""
+    return re.sub(r";\s*$", "", sql.strip())
 
 
 def said(text):
@@ -156,6 +176,16 @@ def blocks(text):
     return front, sorted(out, key=lambda b: b[3])
 
 
+def outside_code(text):
+    """The page's lines, those of its code left empty."""
+    code, mark = [], None
+    for line in text.split("\n"):
+        m = FENCE.match(line)
+        code.append("" if mark or m else line)
+        mark = m[2] if m and not mark else None if mark and line.strip() == mark else mark
+    return code
+
+
 def free(port):
     with socket.socket() as s:
         return s.connect_ex(("127.0.0.1", port)) != 0
@@ -172,19 +202,33 @@ def wait_http(url, secs=30):
     return False
 
 
-def sql(q, timeout=120, session=None, form="json"):
+def sql(q, timeout=120, session=None, form="json", notices=None):
+    """What `POST /sql` answers; what the statements printed goes into `notices`, a line each."""
     req = urllib.request.Request(f"http://127.0.0.1:{PORTS['http']}/sql?format={form}", data=q.encode(), method="POST", headers={"x-pondra-session": session} if session else {})
     try:
-        return urllib.request.urlopen(req, timeout=timeout).read().decode()
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            if notices is not None:
+                notices += [f"{n}\n" for n in json.loads(r.headers.get("x-pondra-notices") or "[]")]
+            return r.read().decode()
     except urllib.error.HTTPError as e:
         raise RuntimeError(e.read().decode(errors="replace")[:2000])
+
+
+def last_query(code):
+    """A script cut after its last query, where only clearing up follows it (`DETACH`, a write back): the page shows
+    the query's answer, and a script answers with its last statement's."""
+    parts, tail = code.rstrip().split("\n\n"), []
+    says = lambda part, *words: re.sub(r"^(--.*\n)+", "", part).upper().startswith(words)
+    while len(parts) > 1 and "RETURNING" not in parts[-1] and says(parts[-1], "DETACH", "DROP", "RESTORE", "RESET", "USE", "SET", "INSERT", "UPDATE", "DELETE", "ALTER", "COMMIT", "ROLLBACK"):
+        tail.insert(0, parts.pop())
+    return ("\n\n".join(parts), re.sub(r"(?m)^--.*\n", "", "\n\n".join(tail))) if tail and says(parts[-1], "SELECT", "WITH", "FROM", "SHOW") else (code, "")
 
 
 
 def owner_sql(code, work, env):
     """A `sql owner` block: in `pondra sql` on the page's lake, the owner of the node it starts there (a folder on
     this machine is the owner's), from the page's folder; its answer as `pondra sql` prints it."""
-    r = subprocess.run([BIN, "sql", "--dir", os.path.join(work, "lake"), code], cwd=work, env=env, capture_output=True, text=True, timeout=BLOCK_SECS)
+    r = subprocess.run([BIN, "sql", "--dir", os.path.join(work, "lake"), "--", code], cwd=work, env=env, capture_output=True, text=True, timeout=BLOCK_SECS)
     if r.returncode:
         raise RuntimeError((r.stderr or r.stdout)[-2000:])
     return r.stdout
@@ -259,6 +303,78 @@ def answered(way, out, want):
     return rows_of(out, want[0]) if out.startswith("[") else table(out) or f"no table: {out[:600]}"
 
 
+# What an answer may say differently each time it is asked: a time, an id, how long it took, the program's version, where
+# a write went (`seg`). The rest is as shown,
+# and `…` in what is shown stands for anything.
+VARIES = re.compile(r"\b\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d(?::?\d\d)?)?|\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b|\b[0-9a-f]{12,}\b|\b[0-9a-f]{8}…|\b\d{13,16}\b"
+                    r"|\b\d+(?:\.\d+)? ?[mµ]?s\b|\b0\.\d+\.\d+\b(?!\.)|(?:seg|rows_tiered|untiered_rows)['\"]: ?\d+")
+
+
+def shown_under(found, given, line, headings):
+    """The answer the page shows under the block at `line`, and its own line: the `text` block right after it (one
+    marked `other`, such as a folder's files, is not the answer), or None. It is in the example's own section."""
+    lang, info, code, at = next((b for b in found if b[3] > line and (b[0] == "text" or b[0] in RUN or b[3] in given)), ("", "", "", 0))
+    return (code, at) if lang == "text" and "other" not in info.split() and not any(line < n < at for n in headings) else None
+
+
+def whole_jobs(headings, examples):
+    """The lines of the examples that start a job under `## Whole jobs`: the first under each of its headings."""
+    first, under, whole = set(), False, False
+    for n, what in sorted([*headings.items(), *((n, None) for n in examples)]):
+        if what and not what.startswith("###"):
+            whole = what == "## Whole jobs"
+        if what is None and under and whole:
+            first.add(n)
+        under = what is not None
+    return first
+
+
+def tells(shown, out):
+    """Whether a program's print of an answer holds each cell of the table a page shows for it, in order: Python prints
+    dicts and JavaScript objects, and one answer stands under every API's tab."""
+    rows = table(shown) or [re.split(r"\s{2,}", line.strip()) for line in shown.strip().split("\n")]
+    if len(rows) < 2 or len({len(r) for r in rows}) > 1 or not all(name in out for name in rows[0]):
+        return False
+    cells = [re.escape(c.removesuffix(".0")) for r in rows[1:] for c in r if c not in ("", "NULL", "…")]
+    return bool(re.search(".*?".join(cells), out, re.S))
+
+
+def alone(out):
+    """The values of a one-column answer, without the table around them: a page shows a text as it reads."""
+    if out.lstrip().startswith("[{"):
+        rows = [list(r.values()) for r in json.loads(out)]
+        return "\n".join(str(r[0]) for r in rows) if all(len(r) == 1 for r in rows) else out
+    lines = out.strip().split("\n")
+    return "\n".join(line[1:-1] for line in lines[3:-1]) if re.fullmatch(r"\+-+\+", lines[0]) else out
+
+
+def differs(shown, out):
+    """What a page shows and what its example answered, where they aren't the same: a diff, or None. The last table
+    is looked at where a page shows one for each statement, since a script answers with its last."""
+    tidy = lambda t: "\n".join(line.rstrip() for line in VARIES.sub("#", t).strip().split("\n"))
+    if table(shown) and table(out):
+        want, got = table(shown), table(out)
+        if [[VARIES.sub("#", c) for c in r] for r in want[-len(got):]] == [[VARIES.sub("#", c) for c in r] for r in got]:
+            return None
+    want, got = tidy(shown), tidy(out)
+    plain = lambda t: re.sub(r"[+|]|--+|(?m:^\s*-\s*$)|\bNULL\b|\bnull\b|\s", "", t)  # (a client's rules and spaces, and how it shows a NULL)
+    if re.fullmatch(".*?".join(re.escape(part) for part in plain(want).split("…")), plain(got), re.S):
+        return None
+    return "\n".join(list(difflib.unified_diff(want.split("\n"), got.split("\n"), "the page shows", "it answers", lineterm="", n=0))[:40])
+
+
+def write_shown(path, unlike):
+    """Each answer that isn't the page's, in the place of the one it shows (`at`: the line of its `text` fence)."""
+    lines = open(path, encoding="utf-8").read().split("\n")
+    back = {str(PORTS[n]): str(p) for n, p in DOC_PORTS.items()}
+    for at, out, _ in sorted(unlike, reverse=True):
+        end = next(n for n in range(at, len(lines)) if lines[n].strip() == "```")
+        out = re.sub(r"(?<!\d)\d{4}(?!\d)", lambda m: back.get(m[0], m[0]), out.strip("\n"))
+        margin = lines[end][:len(lines[end]) - 3]
+        lines[at:end] = [(margin + line).rstrip() for line in out.split("\n")]
+    open(path, "w", encoding="utf-8").write("\n".join(lines))
+
+
 def check_page(path, verbose, way_label=None):
     text = open(path, encoding="utf-8").read()
     front, found = blocks(text)
@@ -271,16 +387,22 @@ def check_page(path, verbose, way_label=None):
         return {"page": path, "ok": False, "error": f"ports in use: {busy} (stop what holds them)"}
     work = tempfile.mkdtemp(prefix="pondra-docs-")
     node, env = start_node(work)
-    py, report = None, {"page": path, "ran": 0, "ok": True}
+    py, value, notices, report = None, "", [], {"page": path, "ran": 0, "ok": True}
     spec, given = json.load(open(WAYS_JSON, encoding="utf-8")), ways(text)
 
-    def run(lang, info, code):
-        """One block's code, in its own language: what it answered."""
-        nonlocal py
+    def run(lang, info, code, form="json", line=0):
+        """One block's code, in its own language: what it answered (SQL's in this form)."""
+        nonlocal py, value, notices
+        notices, value = [], ""  # (what a notebook shows under a Python block that ends with a value)
         if lang == "sql" and "owner" in info.split():
             out = owner_sql(code, work, env)
+        elif lang == "sql" and form == "table":
+            code, rest = last_query(code)
+            out = sql(code, form=form, notices=notices, session=(session := f"docs-page-{line}-{os.getpid()}" if rest else None))
+            if rest:
+                sql(rest, session=session)
         elif lang == "sql":
-            out = sql(code)
+            out = sql(code, form=form)
         elif lang in ("python", "py") and "cell" in info.split():
             out = sql(f"DO LANGUAGE python $pondra$\n{code}\n$pondra$", session=f"docs-page-{os.getpid()}")  # (a console's Python cell: on the node, in the page's session, as the console runs it: a cell sees what the ones before it made)
         elif lang in ("python", "py"):
@@ -301,7 +423,7 @@ def check_page(path, verbose, way_label=None):
             stuck.cancel()
             if not answer["ok"]:
                 raise RuntimeError(answer.get("error", ""))
-            out = answer["out"]
+            out, value = answer["out"], answer["value"]
         elif lang in ("js", "javascript"):
             r = subprocess.run(["node", "--input-type=module"], input=code, cwd=js_env(work), env=env, capture_output=True, text=True, timeout=120)
             if r.returncode:
@@ -311,7 +433,7 @@ def check_page(path, verbose, way_label=None):
             r = subprocess.run(["bash", "-e", "-c", code], cwd=work, env=env, capture_output=True, text=True, timeout=180)
             if r.returncode:
                 raise RuntimeError((r.stdout + r.stderr)[-2000:])
-            out = r.stdout
+            out, notices = r.stdout, [r.stderr]
         return out
 
     try:
@@ -319,8 +441,11 @@ def check_page(path, verbose, way_label=None):
             raise RuntimeError("the node didn't start: " + open(os.path.join(work, "node.log")).read()[-1000:])
         if front.get("setup"):
             sql(front["setup"])
+        block, headings = None, {n: line for n, line in enumerate(outside_code(text), 1) if line.startswith("#")}
+        jobs = whole_jobs(headings, [b[3] for b in runnable])
         for lang, info, code, line in runnable:
             where = f"{os.path.relpath(path, ROOT)}:{line}"
+            before, block = block, info.split()[:1] == ["ways"] and "ways"
             try:
                 if "ways" in info.split() and "after" in front:
                     under = next(((la, c) for la, _, c, n in found if n > line and (la == "text" or n in given)), ("", ""))
@@ -331,7 +456,7 @@ def check_page(path, verbose, way_label=None):
                         lang = f"{way['label']} way"
                         sql(front["setup"])
                         code = shifted(ways_first(way) + way_code(way, given[line], spec))
-                        after = given[line].get("after") or not is_query(given[line]["sql"], spec) and front["after"]
+                        after = given[line].get("after") or not ("then" in given[line] or is_query(given[line]["sql"], spec)) and front["after"]
                         out = sql(code, form="json" if after else "table") if way["lang"] == "sql" else run(way["lang"], "", code)
                         got = table(sql(after, form="table")) if after else answered(way, out, want)
                         if got != want:
@@ -341,7 +466,15 @@ def check_page(path, verbose, way_label=None):
                     way = next(w for w in spec["ways"] if w["label"] == way_label)
                     out = run(way["lang"], "", shifted(ways_first(way) + way_code(way, given[line], spec)))
                 else:
-                    out = run(lang, info, code)
+                    if "after" in front and (before == "ways" or line in jobs):
+                        sql(front["setup"])  # (not from what the last way of the example above left, and each whole job from the page's rows)
+                    shown, at = shown_under(found, given, line, headings) or (None, 0)
+                    out = run(lang, info, code, "json" if shown is None or shown.lstrip()[:1] in "[{" else "table", line)
+                    said = "".join(notices)
+                    answers = [out + value, said + out, said, out]  # (with what a notebook shows and what a shell prints first, or without)
+                    answers.append(alone(out) if lang == "sql" else re.sub(r'(?m)^\{"rows":\d+\}\n?', "", out))  # (a write's count is left out)
+                    if shown is not None and all(differs(shown, a) for a in answers) and (lang == "sql" or not tells(shown, out + value)):
+                        report.setdefault("unlike", []).append((at, out + value, f"{where} ({lang}):\n{differs(shown, answers[0])}"))
                 report["ran"] += 1
                 if verbose:
                     print(f"  ok   {where} ({lang})", flush=True)
@@ -446,18 +579,54 @@ def kinds_rows():
 
 
 # The tables a page has that are written from the lists the registry gives, each between `{/* <name> */}` and
-# `{/* /<name> */}`: what is refused by name (statements.mdx, step 12 PR 5) and every metric (observability.mdx). A
+# `{/* /<name> */}`: what is refused by name (not-supported.mdx, step 12 PR 5), every statement (statements.mdx) and every metric (reference/metrics.mdx). A
 # refusal or a metric added to the code is in them, and one taken out goes.
 DOCS = os.path.join(ROOT, "site", "src", "content", "docs")
+# The page (of `sql/`) that says how each statement works: the first of these its words start with, so a longer one stands
+# before a shorter. A statement with none fails the check: a new one comes with its page.
+STATEMENT_PAGES = [(re.compile(words), page) for words, page in [
+    (r"ALTER (TABLE|MATERIALIZED VIEW|VIEW|SCHEMA) .*(RESET \(|SET \(|SET TAGS?|UNSET)$", "comment"),
+    (r"ALTER (VIEW|SCHEMA) … (ADD|DROP) QUESTION", "comment"),
+    (r"COMMENT ", "comment"),
+    (r"ALTER TABLE", "alter-table"),
+    (r"ALTER VIEW", "create-view"),
+    (r"ALTER MATERIALIZED VIEW", "create-materialized-view"),
+    (r"CREATE TABLE .*CLONE", "restore"),
+    (r"CREATE OR ALTER", "create-table"),
+    (r"CREATE (OR REPLACE )?(UNBOUNDED )?EXTERNAL TABLE", "create-external-table"),
+    (r"(BACKUP|RESTORE) DATABASE", "backup"),
+    (r"(ALTER|CREATE|DROP) DATABASE|ATTACH", "create-database"),
+    (r"\w+ (OR REPLACE )?CONNECTION", "create-connection"),
+    (r"\w+ (OR REPLACE )?IDENTITY PROVIDER", "create-identity-provider"),
+    (r"\w+ (OR REPLACE )?((TEMP|TEMPORARY|PERSISTENT) )?SECRET", "create-secret"),
+    (r"\w+ (OR REPLACE )?((TEMP|TEMPORARY) )?(FUNCTION|MACRO)", "create-function"),
+    (r"\w+ (OR REPLACE )?PROCEDURE", "create-procedure"),
+    (r"\w+ (OR REPLACE )?TASK", "create-task"),
+    (r"\w+ (OR REPLACE )?(UNIQUE )?(INDEX|SEQUENCE|TYPE)", "create-index"),
+    (r"\w+ (USER|ROLE|TOKEN)", "grant"),
+    (r"\w+ (SHARE|RECIPIENT)", "create-share"),
+    (r"COPY", "copy"),
+]]
+
+
+def statement_page(statement):
+    """A link to the page that says how `statement` works."""
+    for words, page in STATEMENT_PAGES:
+        if words.match(statement):
+            title = re.search(r"^title: (.*)$", open(os.path.join(DOCS, "sql", page + ".mdx"), encoding="utf-8").read(), re.M)
+            return f"[{title[1].strip(chr(34))}](/pondra/sql/{page}/)"
+    raise RuntimeError(f"no page of the SQL reference is named for {statement}: add it to STATEMENT_PAGES in tools/docs_check.py")
+
+
 GENERATED = {  # name: (its page, the rows' query, the table's head, a row's cells)
     "refused:statements": (
-        os.path.join(DOCS, "sql", "statements.mdx"),
+        os.path.join(DOCS, "sql", "not-supported.mdx"),
         "SELECT coalesce(example, statement) AS name, refused, code FROM pondra.statements WHERE refused IS NOT NULL ORDER BY name",
         ("Statement", "What it says"),
         lambda r: (code_span(r["name"]), f"{code_span(r['refused'])} (`{r['code']}`)"),
     ),
     "refused:functions": (
-        os.path.join(DOCS, "sql", "statements.mdx"),
+        os.path.join(DOCS, "sql", "not-supported.mdx"),
         "SELECT name, refused, code FROM pondra.functions WHERE refused IS NOT NULL ORDER BY name",
         ("Function", "What it says"),
         lambda r: (code_span(r["name"]), f"{code_span(r['refused'])} (`{r['code']}`)"),
@@ -465,8 +634,8 @@ GENERATED = {  # name: (its page, the rows' query, the table's head, a row's cel
     "statements:all": (
         os.path.join(DOCS, "sql", "statements.mdx"),
         "SELECT string_agg(statement, '; ' ORDER BY statement) AS forms, about, extension FROM pondra.statements WHERE refused IS NULL GROUP BY about, extension ORDER BY min(statement)",
-        ("Statement", "What it does", "From"),
-        lambda r: (", ".join(code_span(f) for f in r["forms"].split("; ")), prose(r["about"]), prose(r["extension"])),
+        ("Statement", "What it does", "Its page"),
+        lambda r: (", ".join(code_span(f) for f in r["forms"].split("; ")), prose(r["about"]), statement_page(r["forms"].split("; ")[0])),
     ),
     "file_formats": (
         os.path.join(DOCS, "sql", "table-options.mdx"),
@@ -487,13 +656,13 @@ GENERATED = {  # name: (its page, the rows' query, the table's head, a row's cel
         lambda r: (code_span(r["option"]), r["holds"], r["on"], prose(r["about"] if r.get("later") is None else f"{r['about']}; refused by name until it {r['later']}")),
     ),
     "metrics": (
-        os.path.join(DOCS, "guides", "observability.mdx"),
+        os.path.join(DOCS, "reference", "metrics.mdx"),
         "SELECT name, kind, help FROM pondra.metrics GROUP BY name, kind, help ORDER BY name",
         ("Metric", "Kind", "What it counts"),
         lambda r: (code_span("pondra_" + r["name"]), r["kind"], prose(r["help"])),
     ),
     "spans": (
-        os.path.join(DOCS, "guides", "observability.mdx"),
+        os.path.join(DOCS, "reference", "metrics.mdx"),
         "SELECT span, kind, made_for, attributes FROM pondra.span_kinds ORDER BY kind DESC, span",
         ("Span", "Kind", "Made for", "Attributes"),
         lambda r: (prose(r["span"]), r["kind"], prose(r["made_for"]), prose(r["attributes"])),
@@ -773,6 +942,33 @@ def _routes():
     return out
 
 
+KIND_STATUS = {"Invalid": 400, "Refused": 400, "SignIn": 401, "Denied": 403, "Missing": 404, "Exists": 409, "Retry": 409, "State": 409, "TooBig": 413, "Busy": 429,
+               "Unsupported": 501, "Exhausted": 503, "Timeout": 503, "Unavailable": 503, "Internal": 500}  # (base/src/codes.rs's `http`)
+
+
+def _codes():
+    """Every SQLSTATE the program gives, each with its HTTP status: {"42P01": 404, …}, read from base/src/codes.rs and each `coded("…"` of the code."""
+    source = lambda path: open(path, encoding="utf-8").read().split("#[cfg(test)]\nmod")[0]
+    table = source(os.path.join(ROOT, "base", "src", "codes.rs"))
+    kinds = re.findall(r'\("([0-9A-Z]{2}|[0-9A-Z]{5})", Kind::(\w+)\)', table)
+    given = set(re.findall(r'=> "([0-9A-Z]{5})"', table))
+    for folder in SOURCES:
+        for at, _, files in os.walk(os.path.join(ROOT, folder)):
+            for f in files:
+                if f.endswith(".rs"):
+                    given |= set(re.findall(r'coded\(\s*"([0-9A-Z]{5})"', source(os.path.join(at, f))))
+    kind = lambda code: next((k for c, k in kinds if c == code), None) or next((k for c, k in kinds if len(c) == 2 and code.startswith(c)), "Internal")
+    return {code: KIND_STATUS[kind(code)] for code in given}
+
+
+def _codes_untold():
+    """What reference/errors.mdx leaves out, or says otherwise: a code with no row, or one whose row has another HTTP status."""
+    rows = re.findall(r"^\| ((?:`[0-9A-Z]{5}`(?:, )?)+) \| (\d+) \|", _text("reference/errors.mdx"), re.M)
+    told = {code: int(status) for codes, status in rows for code in re.findall(r"`(\w{5})`", codes)}
+    codes = _codes()
+    return sorted(c for c in codes if c not in told) + sorted(f"{c} as HTTP {s}" for c, s in codes.items() if told.get(c, s) != s)
+
+
 def _commands(args=()):
     """`pondra`'s commands and their flags, from --help, every level down: {"pondra server install": {"--lake", …}}."""
     text = subprocess.run([BIN, *args, "--help"], capture_output=True, text=True, timeout=30).stdout
@@ -844,6 +1040,8 @@ def coverage():
     commands = _commands() if os.path.exists(BIN) else {}
     checks = {
         "reference/http.mdx": sorted(r for r in _routes() if _shape(r) not in named),
+        "reference/errors.mdx": _codes_untold(),
+        "reference/c.mdx": sorted(set(re.findall(r'extern "C" fn (pondra_\w+)', open(os.path.join(ROOT, "capi", "src", "lib.rs"), encoding="utf-8").read())) - set(re.findall(r"pondra_\w+", _text("reference/c.mdx")))),
         "reference/cli.mdx": sorted(c for c in commands if c not in cli) + sorted({f for fs in commands.values() for f in fs if not word(f, cli)}),
         "reference/python.mdx": sorted(n for n in _public("python/pondra/client.py", {"Pondra", "Result", "Run", "Vars"}) | _public("python/pondra/__init__.py", ()) if not word(n, _text("reference/python.mdx"))),
         "reference/frames.mdx": sorted(n for n in _public("python/pondra/frame.py", {"Frame", "Expr", "_Str", "_Dt", "GroupBy", "Merge"}) if not word(n, _text("reference/frames.mdx"))),
@@ -902,7 +1100,7 @@ def untidy(lang, code):
             bad.append(f"an empty line between two statements: {ends[0].strip()[:60]}")
             break
     said = [p for p in re.split(r"\n[ \t]*\n", re.sub(r"\$\$.*?\$\$", "$$$$", "\n".join(shown), flags=re.S)) if p.strip()]
-    if not re.search(r"\bEND\b[^;\n]*;", bare) and (silent := [p for p in said if "--" not in p and not p.lstrip().startswith("INSERT INTO")]):
+    if not re.search(r"\bEND\b[^;\n]*;", bare) and (silent := [p for p in said if "--" not in p and not p.lstrip().startswith(("INSERT INTO", "COMMIT", "ROLLBACK;"))]):
         bad.append(f"a comment saying what the part does: {silent[0].strip().splitlines()[0][:60]}")
     return bad
 
@@ -914,9 +1112,9 @@ def layout(paths):
         text = open(path, encoding="utf-8").read()
         shown = [(lang, code, line) for lang, _, code, line in blocks(text)[1] if lang in RUN]
         given = ways(text)
-        shown += [(langs[k], code, line) for line, each in given.items() for k, code in each.items() if k in langs and k != "sql"]
+        shown += [({**langs, "then": "sql"}[k], code, line) for line, each in given.items() for k, code in each.items() if k in {*langs, "then"} and k != "sql"]
         bad = [f"{line}: {b}" for lang, code, line in shown for b in untidy(lang, code)]
-        bad += [f"{line}: <Ways> has no {k}" for line, each in given.items() for k in each if k not in {*langs, "without", "after", "ours", "norun"}]
+        bad += [f"{line}: <Ways> has no {k}" for line, each in given.items() for k in each if k not in {*langs, "without", "then", "after", "ours", "norun"}]
         bad += [f"{line}: {k}={{`…`}} holds a backslash, a backtick or ${{" for line, each in given.items() for k, v in each.items() if re.search(r"\\|`|\$\{", v)]
         if len(given) != len(re.findall(r"^<Ways\b", text, flags=re.M)):
             bad.append("a <Ways> that can't be read: write its attributes as name={`…`}")
@@ -946,7 +1144,8 @@ def anchors(path):
 
 def links():
     """Each page as a report: ok when every link to another page of the site lands on a page (or a
-    redirect) and, when it names one, a heading there. A page moved or a section renamed fails here."""
+    redirect) and, when it names one, a heading there; a link within the page too. A page moved or a
+    section renamed fails here."""
     config = open(os.path.join(ROOT, "site", "astro.config.mjs"), encoding="utf-8").read()
     redirects = set(re.findall(r"^\s*'(/[^']+)':\s*'/pondra/", config, re.M))
     found, out = {}, []
@@ -972,6 +1171,7 @@ def links():
                         bad.append(f"/pondra/{link} (no such page)")
                 elif anchor and anchor not in anchors(to):
                     bad.append(f"/pondra/{link} (no such heading)")
+            bad += [f"#{a} (no such heading on this page)" for a in re.findall(r"\]\(#([^)\s]+)\)", text) if a not in anchors(path)]
             out.append({"page": path, "ran": 0, "ok": not bad, **({"error": "\n".join(sorted(set(bad)))} if bad else {})})
     return out
 
@@ -1063,7 +1263,8 @@ def main():
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("--offset", type=int, default=0, help="move every port by this much (and the examples' too), to run beside another check")
     ap.add_argument("--write-glossary", action="store_true", help="write docs/glossary.md and the site's glossary from GET /kinds, and stop")
-    ap.add_argument("--write-tables", action="store_true", help="write the tables made from the lists (statements.mdx's refusals, functions.mdx's list, observability.mdx's metrics, the agent guide's, with its llms.txt and SKILL.md), and stop")
+    ap.add_argument("--write-tables", action="store_true", help="write the tables made from the lists (not-supported.mdx's refusals, statements.mdx's list, functions.mdx's list, metrics.mdx's metrics, the agent guide's, with its llms.txt and SKILL.md), and stop")
+    ap.add_argument("--write-shown", action="store_true", help="write each example's own answer under it, where the page shows another one (then read the change: git diff)")
     ap.add_argument("--coverage", action="store_true", help="only check that the references name everything (also run with every page)")
     ap.add_argument("--links", action="store_true", help="only check that every link between pages lands on a page and a heading (also run with every page)")
     ap.add_argument("--agents", action="store_true", help="only check the agents' files: the paths they name, their line budgets, the CLAUDE.md beside each AGENTS.md, invariant numbers once (also run with every page)")
@@ -1108,9 +1309,14 @@ def main():
     for page in pages:
         r = check_page(page, a.verbose, a.way)
         results.append(r)
+        r["ok"] = r["ok"] and (a.write_shown or not r.get("unlike"))
         mark = "ok  " if r["ok"] else "FAIL"
         print(f"{mark} {os.path.relpath(page, ROOT)} ({r.get('ran', 0)} examples)", flush=True)
-        if not r["ok"]:
+        for _, _, one in r.get("unlike", []):
+            print(f"     other than shown (--write-shown writes the example's own), at {one}\n", flush=True)
+        if a.write_shown and r.get("unlike"):
+            write_shown(page, r["unlike"])
+        if "error" in r:
             print(f"     at {r.get('failed', '?')} ({r.get('lang', '')}):\n{r.get('error', '')}\n", flush=True)
     if everything or any("<Ways" in open(p, encoding="utf-8").read() for p in pages):
         r = ways_check(a.verbose)

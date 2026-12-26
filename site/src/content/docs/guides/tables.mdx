@@ -30,7 +30,7 @@ The column types are:
 | Whole numbers | `TINYINT`, `SMALLINT`, `INT`, `BIGINT` (and each with no sign, `UINTEGER`) |
 | Decimals | `REAL`, `DOUBLE` (or `FLOAT`), `DECIMAL(10, 2)` |
 | Text | `VARCHAR` (or `TEXT`, `STRING`); `VARCHAR(10)` refuses a longer one |
-| Ids and labels | `UUID`, and an [enum](/pondra/sql/statements/#enum-types) |
+| Ids and labels | `UUID`, and an [enum](/pondra/sql/create-index/#enum-types) |
 | True and false | `BOOLEAN` |
 | Dates and times | `DATE`, `TIME`, `TIMESTAMP` (a wall-clock time), `TIMESTAMPTZ` (an instant, shown in UTC; cast to text, in the session's time zone), `INTERVAL` |
 | Bytes | `BYTEA` (or `BINARY`, `VARBINARY`, `BLOB`) |
@@ -52,7 +52,7 @@ SELECT * FROM orders WHERE item = 'tea';
 ```
 
 A value that doesn't fit its column is refused, and the error names the value: `'abc'` into a
-`BIGINT` is an error, never a `NULL`. Types are in [SQL statements](/pondra/sql/statements/#types).
+`BIGINT` is an error, never a `NULL`. [Data types](/pondra/sql/types/) lists every type.
 
 ### Require a value: `NOT NULL` and `DEFAULT`
 
@@ -111,7 +111,7 @@ except RuntimeError as e:
 - A `DEFAULT` that can't be cast to the column's type is refused when you create the table.
 
 `CHECK`, `UNIQUE` and `FOREIGN KEY` are enforced too, as Postgres enforces them: see
-[SQL statements](/pondra/sql/statements/#tables).
+[CREATE TABLE](/pondra/sql/create-table/).
 
 ## Choose what kind of table it is
 
@@ -493,7 +493,7 @@ Some changes aren't possible, and the error says what to do instead:
   run it again).
 - `partition_by` can't change on a keyed table, since its newer rows shadow older ones file by file (an append table's can).
 - `ADD COLUMN … NOT NULL` with no `DEFAULT` is refused while the table has rows, which would have no value for it. With a
-  `DEFAULT` it is taken, and [the rows are written again with it](/pondra/sql/statements/#a-column-with-a-value-for-the-rows-there).
+  `DEFAULT` it is taken, and [the rows are written again with it](/pondra/sql/alter-table/#good-to-know).
 
 ## Rename a table
 
@@ -570,7 +570,7 @@ with it: `SHOW CREATE VIEW` gives them back, and so does `SHOW CREATE MATERIALIZ
 `-- to the end of the line` or `/* … */`, which may span lines.
 
 `CREATE OR REPLACE VIEW` changes a view, and `ALTER VIEW … RENAME TO` renames it. A materialized view,
-which is kept up to date as rows arrive, is in [Views kept current](/pondra/guides/views/).
+which is kept up to date as rows arrive, is in [Keep a view current](/pondra/guides/views/).
 
 ## Drop things
 

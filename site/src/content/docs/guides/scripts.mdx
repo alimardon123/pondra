@@ -6,7 +6,7 @@ description: Hold values in SQL with DECLARE and $name, then branch, loop, handl
 A **variable** holds a value for the statements after it. A **script** is SQL with control flow on
 top: branches, loops, error handlers and statements that run at the same time. Use them when a job
 has steps that depend on a value from an earlier step. Each statement's syntax is in
-[SQL statements](/pondra/sql/statements/#variables).
+[DO and scripting](/pondra/sql/scripting/).
 
 ## Variables
 
@@ -49,7 +49,7 @@ $day       | total
 - **Look at them** with `SELECT * FROM pondra.variables`: name, value, type and whether it was declared.
 - **A column with no name** that uses a variable is named as written: `$day`, `$day + 1`.
 - **`SET name = value`** without a `$` is a session setting, not a variable: see
-  [Settings](/pondra/sql/statements/#settings-and-prepared-statements).
+  [Settings](/pondra/sql/set/).
 - **Where it lives.** A variable belongs to a session or a script. A `DECLARE` sent with no session
   is refused, saying it needs one.
 - **Parameters** are variables a caller may set. A file's `DECLARE PARAMETER` is covered in
@@ -139,7 +139,7 @@ total
 bound as `$1`, `$2`, … and never pasted into the text. `INTO` puts the first row's values into
 variables. `IDENTIFIER(value)` turns a value into a table or column name, where a name goes. For a
 statement whose text doesn't change, run many times, `PREPARE` names it once and `EXECUTE` runs it
-with its values ([Settings and prepared statements](/pondra/sql/statements/#settings-and-prepared-statements)).
+with its values ([Settings and prepared statements](/pondra/sql/set/)).
 
 ```sql
 -- A table of amounts

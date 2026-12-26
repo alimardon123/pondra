@@ -77,9 +77,12 @@ as well (`array_cosine_similarity`, `array_distance`, …).
 </Tabs>
 
 ```text
-id  body                  score
-1   green tea with honey  1.0
-3   black tea and lemon   0.7071067811865475
++----+----------------------+--------------------+
+| id | body                 | score              |
++----+----------------------+--------------------+
+| 1  | green tea with honey | 1.0                |
+| 3  | black tea and lemon  | 0.7071067811865475 |
++----+----------------------+--------------------+
 ```
 
 A vector from Python goes in as a parameter, and a table of vectors from pyarrow, numpy or pandas is

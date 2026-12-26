@@ -507,8 +507,8 @@ many it inserted. With `RETURNING`, the answer is the rows instead.
 
 ## Good to know
 
-- A plain `INSERT` of a key the table holds is refused with `23505`, and nothing of the statement is written. Over
-  HTTP it answers `409`.
+- A plain `INSERT` of a key the table holds is refused with `23505`, and nothing of the statement is written. Two rows
+  with one key in the same statement are refused the same way. Over HTTP it answers `409`.
 - Two rows with one key in one `ON CONFLICT … DO UPDATE` are refused with `21000`. `DO NOTHING` keeps the first of
   them.
 - NULLs never conflict: two rows with NULL in a `UNIQUE` column both go in.

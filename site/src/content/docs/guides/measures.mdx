@@ -92,7 +92,12 @@ FROM sales
 ORDER BY day`} />
 
 ```text
-[{"day":"2026-01-05","revenue":30.0,"customers":1},{"day":"2026-01-06","revenue":70.0,"customers":2}]
++------------+---------+-----------+
+| day        | revenue | customers |
++------------+---------+-----------+
+| 2026-01-05 | 30.0    | 1         |
+| 2026-01-06 | 70.0    | 2         |
++------------+---------+-----------+
 ```
 
 Over every row, with no other column:
@@ -126,7 +131,13 @@ those tools need no special client.
 <Ways sql={`SELECT * FROM sales ORDER BY day, region, status`} />
 
 ```text
-[{"day":"2026-01-05","region":"north","status":"paid","revenue":30.0,"customers":1,"per_customer":30.0},{"day":"2026-01-06","region":"north","status":"paid","revenue":30.0,"customers":1,"per_customer":30.0},{"day":"2026-01-06","region":"south","status":"open","revenue":40.0,"customers":1,"per_customer":40.0}]
++------------+--------+--------+---------+-----------+--------------+
+| day        | region | status | revenue | customers | per_customer |
++------------+--------+--------+---------+-----------+--------------+
+| 2026-01-05 | north  | paid   | 30.0    | 1         | 30.0         |
+| 2026-01-06 | north  | paid   | 30.0    | 1         | 30.0         |
+| 2026-01-06 | south  | open   | 40.0    | 1         | 40.0         |
++------------+--------+--------+---------+-----------+--------------+
 ```
 
 ## Measures in one query or one session
@@ -238,7 +249,12 @@ GROUP BY day
 ORDER BY day`} />
 
 ```text
-[{"day":"2026-01-05","paid":30.0,"total":100.0,"paid_total":60.0},{"day":"2026-01-06","paid":30.0,"total":100.0,"paid_total":60.0}]
++------------+------+-------+------------+
+| day        | paid | total | paid_total |
++------------+------+-------+------------+
+| 2026-01-05 | 30.0 | 100.0 | 60.0       |
+| 2026-01-06 | 30.0 | 100.0 | 60.0       |
++------------+------+-------+------------+
 ```
 
 A view can keep a measure at another context, as a measure of its own. Then every query, BI tool and
@@ -264,7 +280,12 @@ GROUP BY day
 ORDER BY day`} />
 
 ```text
-[{"day":"2026-01-05","share":1.0},{"day":"2026-01-06","share":0.42857142857142855}]
++------------+---------------------+
+| day        | share               |
++------------+---------------------+
+| 2026-01-05 | 1.0                 |
+| 2026-01-06 | 0.42857142857142855 |
++------------+---------------------+
 ```
 
 `SET` moves the context along a dimension, and `WHERE` gives it a condition of its own. `CURRENT day` is the
@@ -279,7 +300,12 @@ GROUP BY day
 ORDER BY day`} />
 
 ```text
-[{"day":"2026-01-05","revenue":30.0,"day_before":null,"running":30.0},{"day":"2026-01-06","revenue":70.0,"day_before":30.0,"running":100.0}]
++------------+---------+------------+---------+
+| day        | revenue | day_before | running |
++------------+---------+------------+---------+
+| 2026-01-05 | 30.0    |            | 30.0    |
+| 2026-01-06 | 70.0    | 30.0       | 100.0   |
++------------+---------+------------+---------+
 ```
 
 A context with no rows gives `NULL`, as the first day's `day_before` does. `WHERE` replaces the query's own
@@ -324,7 +350,13 @@ GROUP BY day
 ORDER BY day`} />
 
 ```text
-[{"day":"2026-03-01","views":2,"so_far":2},{"day":"2026-03-02","views":null,"so_far":2},{"day":"2026-03-03","views":1,"so_far":3}]
++------------+-------+--------+
+| day        | views | so_far |
++------------+-------+--------+
+| 2026-03-01 | 2     | 2      |
+| 2026-03-02 |       | 2      |
+| 2026-03-03 | 1     | 3      |
++------------+-------+--------+
 ```
 
 The calendar runs from the first day the query's rows have to the last, crossed with the other columns it
@@ -337,7 +369,13 @@ days are the groups. `pondra.calendar` lists the days, so a dashboard can use th
 <Ways sql={`SELECT * FROM pondra.calendar(traffic)`} />
 
 ```text
-[{"day":"2026-03-01"},{"day":"2026-03-02"},{"day":"2026-03-03"}]
++------------+
+| day        |
++------------+
+| 2026-03-01 |
+| 2026-03-02 |
+| 2026-03-03 |
++------------+
 ```
 
 `pondra.calendar(traffic, 'month')` gives the months instead. `SHOW CREATE VIEW` writes the time column back,
@@ -369,7 +407,13 @@ GROUP BY day
 ORDER BY day`} />
 
 ```text
-[{"day":"2026-03-01","views":2,"this_year":2,"two_days":2,"day_before":null},{"day":"2026-03-02","views":null,"this_year":2,"two_days":2,"day_before":2},{"day":"2026-03-03","views":1,"this_year":3,"two_days":1,"day_before":null}]
++------------+-------+-----------+----------+------------+
+| day        | views | this_year | two_days | day_before |
++------------+-------+-----------+----------+------------+
+| 2026-03-01 | 2     | 2         | 2        |            |
+| 2026-03-02 |       | 2         | 2        | 2          |
+| 2026-03-03 | 1     | 3         | 1        |            |
++------------+-------+-----------+----------+------------+
 ```
 
 `day` is the view's time column. `time => 'ship_day'` names another date column for one use:
@@ -617,12 +661,15 @@ Each row carries:
 - `_row_id` and `_version`: the row's id, and the commit that wrote it.
 
 ```text
-_measure  day         region  status  amount  _table  _row_id  _version
-revenue   2026-01-05  north   paid    120.0   orders  17       4
-revenue   2026-01-05  north   paid    35.5    orders  22       6
++----------+------------+--------+--------+--------+--------+------------+----------+
+| _measure | day        | region | status | amount | _table | _row_id    | _version |
++----------+------------+--------+--------+--------+--------+------------+----------+
+| revenue  | 2026-01-05 | north  | paid   | 10.0   | orders | 4294967299 | 2        |
+| revenue  | 2026-01-05 | north  | paid   | 20.0   | orders | 4294967300 | 2        |
++----------+------------+--------+--------+--------+--------+------------+----------+
 ```
 
-The values above are only an example. Aggregating the rows with the measure's own aggregate gives the number:
+The row ids and versions are your own lake's. Aggregating the rows with the measure's own aggregate gives the number:
 `SELECT sum(amount) FROM pondra.rows_behind(sales.revenue) WHERE region = 'north'` is the number
 `MEASURE(revenue)` gives for north. The outer query's `WHERE` and `LIMIT` do the filtering and the cutting, so
 `... WHERE status = 'paid' LIMIT 10` gives ten of the paid rows.
@@ -1012,7 +1059,7 @@ SHOW CREATE VIEW customer_list;
 ```
 
 ```text
-[{"definition":"CREATE VIEW customer_list (\n  CONSTRAINT customer_list_pkey PRIMARY KEY (id) NOT ENFORCED,\n  CONSTRAINT customer_list_name_key UNIQUE (name) NOT ENFORCED\n) AS\nSELECT id, name, region FROM customers;"}]
+[{"definition":"CREATE VIEW customer_list (\n  CONSTRAINT customer_list_pkey PRIMARY KEY (id) NOT ENFORCED,\n  CONSTRAINT customer_list_name_key UNIQUE (name) NOT ENFORCED\n) AS\nSELECT id, name, region\n  FROM customers;"}]
 ```
 
 - `ALTER VIEW v DROP CONSTRAINT name` removes one. `ALTER VIEW v ADD CONSTRAINT IF NOT EXISTS name …`
