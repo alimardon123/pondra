@@ -76,7 +76,8 @@ fn from_first(tokens: &[Solid], i: usize) -> bool {
             Token::LParen => depth -= 1,
             _ if depth > 0 => {}
             Token::SemiColon => return false,
-            _ if matches!(word(j), Some(K::WITH | K::EXPLAIN)) => return true,
+            _ if word(j) == Some(K::EXPLAIN) => return true,
+            _ if word(j) == Some(K::WITH) => return !matches!(tokens[j + 1].token, Token::LParen), // (`total WITH (label = '…') FROM t`: a column's options)
             Token::Comma => {}
             Token::Word(w) if w.quote_style.is_some() || matches!(w.keyword, K::NoKeyword | K::AS | K::NOT | K::MATERIALIZED | K::RECURSIVE | K::USING | K::KEY) || matches!(word(j + 1), Some(K::AS)) || matches!(tokens[j + 1].token, Token::LParen) && !matches!(w.keyword, K::IN | K::VALUES | K::SELECT) => {}
             _ => return false,
@@ -160,6 +161,7 @@ mod tests {
             assert_eq!(crate::passes::get().text(sql).unwrap(), want);
         }
         for kept in [
+            "EXPLAIN CREATE MATERIALIZED VIEW v AS SELECT sum(a) AS total WITH (label = 'Total') FROM t",
             "WITH w AS (SELECT 1 AS a) FROM w SELECT a", "WITH w AS (SELECT 1 AS a) SELECT count(*) FROM w", "WITH w AS (SELECT 1) SELECT now() FROM w", "SELECT substring(a FOR 2) FROM t",
             "WITH w AS (SELECT 1) DELETE FROM t USING w", "WITH w AS (SELECT count(*) FROM t) SELECT 1", "EXPLAIN SELECT max(a) FROM t",
             "CREATE TABLE t (a INT)", "DROP TABLE t", "ALTER TABLE t ADD COLUMN a INT", "COMMENT ON TABLE t IS 'x'", "INSERT INTO TABLE t SELECT 1", "ANALYZE TABLE t", "GRANT SELECT ON TABLE t TO ann",
