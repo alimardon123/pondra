@@ -1,0 +1,309 @@
+---
+title: INSTALL
+description: Install an extension from its file, see what is installed, remove it, and the built-in Postgres names.
+---
+
+An extension adds functions to SQL. Its author builds it into one WebAssembly file, and an admin installs that file
+with one statement. After that, every node and every session has its functions. To write one, see
+[Write an extension](/pondra/guides/extensions/).
+
+Install the `hello` extension from a file on the node's machine, and call its functions:
+
+```sql norun
+-- Install the extension from its file on the node's machine
+INSTALL hello FROM '/path/on/the/node/hello-0.1.wasm';
+
+-- Its functions are on in every session, with no LOAD
+SELECT greet('ana'), add(2, 3);
+```
+
+```text
++--------------+-----------+
+| greet('ana') | add(2, 3) |
++--------------+-----------+
+| hello, ana   | 5         |
++--------------+-----------+
+```
+
+## Syntax
+
+```sql norun
+-- Installs an extension from its file; FORCE INSTALL is the same statement
+[FORCE] INSTALL name FROM 'path or URL' [VERSION 'v']
+  [WITH (network = 'host, …', secrets = 'name, …', files = 'place, …')];
+
+-- Lists the extensions on this node, built in and installed
+SHOW EXTENSIONS [LIKE 'pattern'];
+
+-- The same rows, as a table you can query
+SELECT * FROM extensions();
+
+-- Removes an installed extension
+UNINSTALL [IF EXISTS] name [CASCADE | RESTRICT];
+
+-- Postgres's extensions, which Pondra has built in
+CREATE EXTENSION [IF NOT EXISTS] name;
+
+-- Nothing to update: a notice, as the built-in version is fixed
+ALTER EXTENSION name UPDATE;
+
+-- Changes nothing either: Postgres's own comment stays
+COMMENT ON EXTENSION name IS '…';
+```
+
+| Option | What it does |
+|---|---|
+| [A path](#from-a-path) | A file on the node's machine, read by the node that got the statement. |
+| [A URL](#from-a-url) | A file at an address, or in a bucket that a secret covers. |
+| [VERSION](#check-the-version) | The version the file must say it is. |
+| [WITH network](#grant-the-hosts-it-reaches) | The hosts its requests may reach. |
+| [WITH secrets](#grant-the-secrets-it-reads) | The lake's secrets it may read. |
+| [WITH files](#grant-the-files-it-reads) | The places outside the lake it may read files from. |
+| [SHOW EXTENSIONS](#show-what-is-installed) | Lists each extension, with its version and grants. |
+| [UNINSTALL](#remove-one) | Removes an installed extension. `CASCADE` takes what depends on it too. |
+| [DuckDB's names](#duckdbs-names) | `INSTALL httpfs` and the others: built in, so a notice only. |
+| [Postgres's names](#postgress-names) | `CREATE EXTENSION` of `pgcrypto` and the others: built in too. |
+
+## Install a file
+
+### From a path
+
+Reads the file from the node's machine. A path is read only by a node that the `pondra` shell, `pondra sql`, or a
+`connect()` in Python or JavaScript started. Through a server, install from a URL or a bucket instead.
+
+**When to use it:** you have the file on the machine that runs the node, and you are its operator.
+
+```sql norun
+-- A file on the node's machine
+INSTALL hello FROM '/path/on/the/node/hello-0.1.wasm';
+```
+
+### From a URL
+
+Reads the file from an address. A bucket address works too, when a secret of the lake covers it.
+
+**When to use it:** the file is published next to the rest of your data, or in a bucket.
+
+```sql norun
+-- A file from a web address, at the version it says
+INSTALL hello FROM 'https://example.com/hello-0.1.wasm' VERSION '0.1';
+
+-- A file from a bucket, read with a secret that covers it
+INSTALL hello FROM 's3://my-bucket/hello-0.1.wasm';
+```
+
+### Check the version
+
+`VERSION` must be the version the file says it is. A different one is refused, and the message names both.
+
+**When to use it:** you want to be sure the file you install is the release you checked.
+
+```sql norun
+-- Refused, because the file says hello 0.1
+INSTALL hello FROM 'hello-0.1.wasm' VERSION '0.2';
+```
+
+```text
+Error: hello-0.1.wasm is hello 0.1, not 0.2
+```
+
+### Install the same file again
+
+Installing a file that is already installed changes nothing, and the answer says so.
+
+**When to use it:** a script installs its extensions every time it starts.
+
+```sql norun
+-- The same file again: nothing changes
+INSTALL hello FROM '/path/on/the/node/hello-0.1.wasm';
+```
+
+```text
+{"extension":"hello","unchanged":true,"notice":"hello is unchanged: the same file is installed (0.1)"}
+```
+
+## Grant what it reaches
+
+An extension reaches nothing outside its sandbox, unless the admin grants it on `INSTALL`. Each grant is named in a
+`WITH` list, and an extension that needs a grant that is missing is refused, with the `WITH` to write.
+
+### Grant the hosts it reaches
+
+`WITH (network = '…')` grants the hosts that the extension's requests go to. Requests go over HTTPS only, to the hosts
+named, with the port unless it is 443.
+
+**When to use it:** an extension looks up places on a map service.
+
+```sql norun
+-- Install with the one host it may call
+INSTALL fetched FROM '/path/fetched-0.1.wasm' WITH (network = 'example.com');
+```
+
+Without the grant, the install is refused and the message gives the `WITH` to write:
+
+```text
+Error: fetched (fetched-0.1.wasm) reaches example.com: grant it as you install it, INSTALL fetched FROM '/path/fetched-0.1.wasm' WITH (network = 'example.com')
+```
+
+### Grant the secrets it reads
+
+`WITH (secrets = '…')` lends the lake's secrets that the extension reads, by name. The lake's secret is lent, never a
+session's temporary one. An extension that reads a secret that is not lent is refused.
+
+**When to use it:** an extension calls a service that needs a token, held in the lake.
+
+```sql norun
+-- A secret for the maps token, then an install that may read it
+CREATE SECRET maps_key (TYPE generic, TOKEN '…');
+
+-- An install that may read it
+INSTALL keyed FROM '/path/keyed-0.1.wasm' WITH (secrets = 'maps_key');
+```
+
+Lend a secret only to an extension you trust with it: what an extension reads, it can send to any host it reaches.
+
+### Grant the files it reads
+
+`WITH (files = '…')` names the places, as URL prefixes, from which the extension may read files. A place outside the
+lake, such as a bucket folder, is named by its prefix.
+
+**When to use it:** an extension reads tile images from a bucket folder.
+
+```sql norun
+-- Install with the one bucket folder it may read files from
+INSTALL widgets FROM '/path/widgets-0.1.wasm' WITH (files = 's3://maps/');
+```
+
+## Show what is installed
+
+`SHOW EXTENSIONS` lists the extensions on the node. Each one shows its version, the file it came from and who installed
+it, the grants it was given, and whether it is built in. `SELECT * FROM extensions()` gives the same rows.
+
+**When to use it:** you need to know which extension is on the node, and what it may reach.
+
+```sql norun
+-- The installed extensions, with the hosts, secrets and places each may use
+SELECT name, version, network, secrets, files
+FROM extensions()
+WHERE built_in = false
+ORDER BY name;
+```
+
+```text
++---------+---------+-------------+----------+------------+
+| name    | version | network     | secrets  | files      |
++---------+---------+-------------+----------+------------+
+| fetched | 0.1     | example.com |          |            |
+| keyed   | 0.1     |             | maps_key |            |
+| widgets | 0.1     | example.com | nokey    | s3://maps/ |
++---------+---------+-------------+----------+------------+
+```
+
+The full list has these columns: `name`, `version`, `sha256`, `bytes`, `installed_from`, `installed_by`,
+`installed_at`, `signed_by`, `built_in`, `network`, `secrets`, `files` and `requires`.
+
+## Remove one
+
+`UNINSTALL` removes an installed extension, with the tasks and the role of its jobs. It is refused while another extension
+requires it or objects of its kinds remain, and the message names them. `CASCADE` takes those too, for good. Removing an
+extension that is not installed is an error, unless `IF EXISTS` is given, which answers a notice.
+
+**When to use it:** an extension is no longer used on the node.
+
+```sql norun
+-- The hello extension is removed from every node
+UNINSTALL hello;
+
+-- Removes it if it is there, and says so if it is not
+UNINSTALL IF EXISTS hello;
+
+-- Removes geo, the extensions that require it, and the objects of them all
+UNINSTALL geo CASCADE;
+```
+
+## Extensions built in
+
+Scripts written for DuckDB and Postgres begin by loading extensions. Pondra has the common ones built in, so those lines
+run as they are: each answers a notice, and changes nothing.
+
+### DuckDB's names
+
+| Name | What it does here |
+|---|---|
+| `parquet`, `json` | Read and write those files. JSON can be an object on each line, objects over several lines, or one list. |
+| `httpfs` | Reads `s3://` files, and `https://` files that a [secret](/pondra/sql/create-secret/) covers. |
+| `aws` | Reads `s3://` files with the keys that the AWS tools on this machine use. |
+| `icu` | Gives the session a time zone, `AT TIME ZONE` and `timezone(zone, ts)`. Collations are not in it. |
+| `iceberg`, `delta` | Read tables of those formats. |
+
+`FORCE INSTALL`, and `INSTALL … FROM core`, are read the same way.
+
+**When to use it:** a DuckDB script has `INSTALL` and `LOAD` lines, and you want to run it unchanged.
+
+```sql
+-- Built in: a notice, and nothing to install
+INSTALL httpfs;
+```
+
+```text
+httpfs is built into Pondra: nothing to install
+```
+
+### Postgres's names
+
+`pgcrypto`, `uuid-ossp`, `plpgsql` and `vector` are built in. `gen_random_uuid()`, `uuid_generate_v4()`, `digest()`, `hmac()`
+and `gen_random_bytes()` work without them. `ALTER EXTENSION … UPDATE` and `COMMENT ON EXTENSION` answer a notice too.
+
+**When to use it:** a Postgres tool or a dump runs `CREATE EXTENSION` before it uses a function.
+
+```sql
+-- Built in: a notice, and nothing to create
+CREATE EXTENSION IF NOT EXISTS plpgsql;
+```
+
+### Other names
+
+Any other name is refused (`0A000`), and the message says to install a Pondra extension from its file. A
+`.duckdb_extension` file is refused too, since it is native code for DuckDB alone. For a Pondra extension,
+`DROP EXTENSION` is refused, and the message names `UNINSTALL`.
+
+```sql norun
+-- Refused: this is not built in, so install its file instead
+CREATE EXTENSION postgis;
+```
+
+## What it answers
+
+A statement that changes something answers with a JSON line over HTTP:
+
+```text
+{"extension":"hello","version":"0.1","sha256":"7efe69dd5564bdb9fe3cf1d7d8264ffef41e4b5c7ef694f3dc853a214f2a60c1"}
+{"extension":"hello","removed":true}
+```
+
+## Good to know
+
+- Only an admin installs an extension. A node loads an unsigned one only when it was started with
+  `PONDRA_ALLOW_UNSIGNED_EXTENSIONS=true`, since Pondra checks no signatures yet. Without it, the install is refused
+  with `0A000`.
+- `VERSION` must be the version that the file itself says, or the install is refused.
+- A function name that another function already has is refused at `INSTALL` (`42723`): the message names the routine.
+  Drop the routine, or install a file with other names.
+- A file that needs a capability this Pondra doesn't offer is refused at `INSTALL` (`0A000`), and the message names the
+  capability.
+- An extension that requires another is refused until that one is there at a version that fits. `INSTALL` never installs
+  another extension for you. A new version that an installed extension doesn't fit is refused as well.
+- A clause's word that SQL, Pondra or another extension already uses is refused at `INSTALL`.
+- An extension with jobs makes a task for each, and one role they run as. [`GRANT`](/pondra/sql/grant/) that role what the
+  jobs read and write.
+- If a file on the node's disk is changed after it is installed, the extension won't load (`XX001`). `INSTALL` the
+  file again.
+- A call that uses more than `PONDRA_EXTENSION_MB` of memory fails with `53200`, and one batch that runs past
+  `PONDRA_EXTENSION_SECS` fails with `57014`. An error in the function itself is `38000`. The node goes on in each case.
+- `LOAD name` is accepted, and it changes nothing: the functions of an installed extension are on in every session.
+
+## Related
+
+- [Add an extension](/pondra/guides/extensions/): what an extension's author writes, builds and grants.
+- [CREATE FUNCTION](/pondra/sql/create-function/): functions written in SQL, which an extension's names can't reuse.
+- [SET, SHOW and PREPARE](/pondra/sql/set/): sets an extension's own settings in a session, as `SET name.setting`.
