@@ -220,7 +220,7 @@ fn first(a: &Aggregate, near: Option<bool>) -> Result<Option<LogicalPlan>> {
     if let Some(f) = conjunction(filters) {
         first = LogicalPlan::Filter(Filter::try_new(f, Arc::new(first))?);
     }
-    if near.is_some_and(|always| !pays(a, &first, &by, always)) {
+    if near.is_some_and(|always| !pays(a, &first, &by, dims.iter().filter(|d| **d).count() as u64, always)) {
         return Ok(None);
     }
     let (mut firsts, mut seconds, mut answers) = (vec![], vec![], vec![]);
@@ -258,15 +258,17 @@ fn first(a: &Aggregate, near: Option<bool>) -> Result<Option<LogicalPlan>> {
     Ok(Some(LogicalPlan::Projection(Projection::try_new_with_schema(out, Arc::new(second), a.schema.clone())?)))
 }
 
-/// Whether `rest` is grouped by its columns `by` by their places (`few_groups`), and the dimensions' joins keep about all of its
-/// rows: then grouping it takes less of each row than one of those joins does.
-fn pays(a: &Aggregate, rest: &LogicalPlan, by: &[Column], always: bool) -> bool {
+/// Whether `rest` is grouped by its columns `by` by their places (`few_groups`), and the `dims` dimensions' joins keep about all of
+/// its rows: then grouping it takes less of each row than one of those joins does. The groups' own exchange and join take a
+/// millisecond or two, which so many rows' joins must be worth: TPC-DS q77's 300,000 sales of a store were 7% slower grouped first.
+fn pays(a: &Aggregate, rest: &LogicalPlan, by: &[Column], dims: u64, always: bool) -> bool {
+    const JOINED: u64 = 1 << 19;
     let keys: Vec<Expr> = by.iter().cloned().map(Expr::Column).collect();
     if always {
         return crate::few_groups::by_places(rest, &keys);
     }
     let Some(rows) = crate::few_groups::near(rest, &keys) else { return false };
-    crate::optimize::weighed(&a.input).is_some_and(|all| all.rows.saturating_mul(2) >= rows)
+    crate::optimize::weighed(&a.input).is_some_and(|all| all.rows.saturating_mul(2) >= rows && rows.saturating_mul(dims) >= JOINED)
 }
 
 /// `inputs` joined left-deep, each by the keys that connect it to what is built (the first input it can join next:
