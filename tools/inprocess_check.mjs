@@ -123,6 +123,8 @@ async function js_reopen() {
     const otherOne = Number((await other.sql("SELECT 1 AS one"))[0].one);
     const beside = Boolean(other.process);
     await other.close();
+    // (a setting is never dropped unsaid: for a node beside, or for a lake that is open with others)
+    const refused = [await refusal(join(root, "misspelt"), { ...settings, memory_gbb: 1 }), await refusal(lake, { memory_gb: 2 })];
     await db.close();
     const misspelt = await refusal(join(root, "two"), { memory_gbb: 1 });
     await (await open(join(root, "three"), settings)).close(); // (open() still opens, with a warning)
@@ -131,7 +133,7 @@ async function js_reopen() {
     const lakes = readdirSync(root); // (each its user's alone: its catalog and its keys are in it)
     const openToOthers = process.platform === "win32" ? [] : lakes.filter((n) => statSync(join(root, n)).mode & 0o077);
     await new Promise((r) => setImmediate(r)); // (a warning is emitted on the next tick)
-    return { count, shared, same_count: sameCount, left, beside, other_one: otherOne, misspelt, changed, address, lakes, open_to_others: openToOthers, warned };
+    return { count, shared, same_count: sameCount, left, beside, other_one: otherOne, refused, misspelt, changed, address, lakes, open_to_others: openToOthers, warned };
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

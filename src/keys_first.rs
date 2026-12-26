@@ -26,6 +26,7 @@
 use crate::file_formats::TableFileFormat;
 use crate::nested_rows::ForAll;
 use crate::optimize::{any_exec, rows};
+use crate::range_join::RangeJoinExec;
 use crate::shown::{Runs, ShownExec};
 use datafusion::arrow::datatypes::Schema;
 use datafusion::common::config::ConfigOptions;
@@ -235,7 +236,7 @@ fn told(j: &HashJoinExec) -> Option<Arc<DynamicFilterPhysicalExpr>> {
 fn read(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
     match &plan.children()[..] {
         [] => rows(plan),
-        _ if plan.is::<CrossJoinExec>() || plan.is::<NestedLoopJoinExec>() || plan.is::<AsyncFuncExec>() => None,
+        _ if plan.is::<CrossJoinExec>() || plan.is::<NestedLoopJoinExec>() || plan.is::<RangeJoinExec>() || plan.is::<AsyncFuncExec>() => None,
         inputs => inputs.iter().try_fold(0usize, |n, c| Some(n.saturating_add(read(c)?))),
     }
 }

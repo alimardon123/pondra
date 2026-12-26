@@ -329,7 +329,7 @@ impl crate::lifecycle::Lifecycle for PageLife {
     fn owns_process(&self) -> bool { true } // (the page's worker is its own: no host shares it)
     fn program(&self) -> anyhow::Result<PathBuf> { anyhow::bail!("a page has no pondra program to start") }
     fn lead_elsewhere<'a>(&'a self, dir: &'a str, _: &'a crate::reaches::Reaches) -> futures::future::BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(async move { anyhow::bail!("a page leads its own lake only, not {dir}") })
+        Box::pin(async move { Err(crate::codes::coded("0A000", format!("a page leads its own lake only, not {dir}: ask a node for it, or give it a page of its own"))) })
     }
 }
 
@@ -1098,14 +1098,50 @@ mod tests {
     async fn lake_app_from(n: u64) -> (crate::app::App, tokio::task::JoinHandle<()>) { lake_app_as(super::native(true), n).await }
 
     async fn lake_app_as(node: std::sync::Arc<crate::node_state::NodeState>, n: u64) -> (crate::app::App, tokio::task::JoinHandle<()>) {
-        let url = format!("memory://catalog-counts-{}", uuid::Uuid::new_v4().simple());
-        let (alone, marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+        lake_app_at(&format!("memory://catalog-counts-{}", uuid::Uuid::new_v4().simple()), node, n).await
+    }
+
+    /// `lake_app_as`, its lake at `url`: this process's memory, or a folder.
+    async fn lake_app_at(url: &str, node: std::sync::Arc<crate::node_state::NodeState>, n: u64) -> (crate::app::App, tokio::task::JoinHandle<()>) {
+        let (url, store, _) = crate::store::open_store(url, None).unwrap();
+        let (alone, marks) = crate::members::Alone::lead(&store, node.at(&url)).await.unwrap();
         let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
         if n > 0 {
             lake.cat.commit(vec![("n".into(), serde_json::to_vec(&n).unwrap())], &[]).await.unwrap();
         }
         let app = super::start_app(lake, alone, None, &super::Start::default()).await.unwrap();
         (app, marks)
+    }
+
+    /// A Snappy file loaded into a lake in memory stays Snappy there, not packed again for a bucket no one asks; a folder's is packed in
+    /// the lake's codec. The rows are the same.
+    #[tokio::test]
+    async fn a_lake_in_memory_keeps_a_snappy_file_as_it_is() {
+        crate::ext::scope(true, async {
+            use datafusion::parquet::{basic::Compression, file::metadata::ParquetMetaDataReader};
+            let dir = std::env::temp_dir().join(format!("pondra-snappy-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let node = crate::auth::Principal::node();
+            for (url, stays) in [(format!("memory://snappy-{}", uuid::Uuid::new_v4().simple()), true), (dir.join("lake").display().to_string(), false)] {
+                let (app, marks) = lake_app_at(&url, super::native(true), 0).await;
+                let file = dir.join("s.parquet");
+                if stays {
+                    let make = format!("COPY (SELECT i AS k, 'v' || i % 7 AS v FROM generate_series(1, 1000) AS s(i)) TO '{}' (COMPRESSION snappy)", file.display());
+                    run_sql(&app, &node, &make).await.unwrap();
+                }
+                run_sql(&app, &node, &format!("CREATE TABLE t AS FROM '{}'", file.display())).await.unwrap();
+                assert_eq!(run_sql(&app, &node, "SELECT count(*), sum(k), count(DISTINCT v) FROM t").await.unwrap(), "1000 500500 7", "{url}");
+                let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap();
+                let [kept] = &meta.files[..] else { panic!("one file") };
+                let md = ParquetMetaDataReader::new().parse_and_finish(&app.lake.object(&kept.path).await.unwrap()).unwrap();
+                // (its first columns are the source's chunks; the system columns after them are written here)
+                let codecs: Vec<bool> = (0..2).map(|c| md.row_group(0).column(c).compression() == Compression::SNAPPY).collect();
+                assert_eq!(codecs, [stays, stays], "{url}");
+                marks.abort();
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        })
+        .await
     }
 
     /// A COPY … TO a folder names its files under the folder and the partitions as they are: a value or a folder with characters a
@@ -2190,7 +2226,7 @@ mod tests {
                 let (app, sent) = (&app, &sent);
                 async move {
                     let (mut asked, mut held) = (0, 0);
-                    while sent.load(std::sync::atomic::Ordering::SeqCst) < 150 {
+                    while asked <= 20 || sent.load(std::sync::atomic::Ordering::SeqCst) < 150 {
                         if begin {
                             in_session(app, session, "BEGIN").await.unwrap();
                         }
@@ -4440,6 +4476,47 @@ mod tests {
                 run(format!("DROP MATERIALIZED VIEW {name}")).await;
             }
             assert!(!looked_up("m").await);
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        }
+        .await
+    }
+
+    /// Groups worked out again after a change of a few rows (`rerun::after_change`, `after_writes`) come from their rows as they
+    /// stream through the view's query: neither the groups' rows nor the changed table's are held, which may be most of a big
+    /// table (one changed row of 6 million took 0.8 s and held a seventh of them, every column).
+    #[tokio::test]
+    async fn a_changed_rows_groups_are_worked_out_from_a_stream_of_their_rows() {
+        async {
+            let (app, marks) = lake_app().await;
+            let (lake, node) = (app.lake.clone(), crate::auth::Principal::node());
+            for sql in [
+                "CREATE TABLE t (g BIGINT, v BIGINT, w VARCHAR)",
+                "INSERT INTO t SELECT n % 2, n, repeat(md5(n::VARCHAR), 4) FROM generate_series(1, 100000) s(n)",
+                "CREATE TABLE names (g BIGINT, who VARCHAR)",
+                "INSERT INTO names VALUES (0, 'even'), (1, 'odd')",
+                "CREATE MATERIALIZED VIEW sums AS SELECT g, sum(v) AS s, max(w) AS w, count(*) AS n FROM t GROUP BY g",
+                "CREATE MATERIALIZED VIEW joined AS SELECT who, sum(v) AS s, max(w) AS w, count(*) AS n FROM t JOIN names ON t.g = names.g GROUP BY who",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let rows = async |sql: &str| {
+                let b = app.query(sql, Some("0"), &node.scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+            };
+            for sql in ["DELETE FROM t WHERE v = 77", "UPDATE t SET v = 5000000 WHERE v = 78", "UPDATE names SET who = 'uneven' WHERE g = 1"] {
+                let (done, held) = crate::query::peaked(&lake.rt.memory_pool, run_sql(&app, &node, sql)).await;
+                done.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                assert!(held < 4 << 20, "{sql}: {held} bytes held of a table of 14 MB");
+                assert_eq!(rows("SELECT g, s, w, n FROM sums ORDER BY g").await, rows("SELECT g, sum(v) AS s, max(w) AS w, count(*) AS n FROM t GROUP BY g ORDER BY g").await, "after {sql}");
+                let query = "SELECT who, sum(v) AS s, max(w) AS w, count(*) AS n FROM t JOIN names ON t.g = names.g GROUP BY who ORDER BY who";
+                assert_eq!(rows("SELECT who, s, w, n FROM joined ORDER BY who").await, rows(query).await, "after {sql}");
+            }
+            let view = lake.cat.get::<crate::views::View>(&crate::views::view_key("sums")).await.unwrap().unwrap();
+            let src = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap();
+            let old = app.query(&format!("SELECT *, {} FROM t WHERE v = 99", crate::text::ROW_ID), Some("0"), &node.scope).await.unwrap();
+            let now = crate::rerun::after_change(&lake, &view, &src, &old, &[], lake.visible(), &node.scope).await.unwrap();
+            assert_eq!(now.iter().map(|b| b.num_rows()).sum::<usize>(), 1, "the group's row, not its 50,000 rows");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         }
@@ -15162,6 +15239,23 @@ mod tests {
             run(&[PER1]).await;
             let begins = app.lake.cat.meta(&crate::store::table_key("per1")).await.unwrap().unwrap().begins();
             assert!(end > 0 && begins >= end, "remade per1 begins at {begins}, before {end}");
+        }
+        .await
+    }
+
+    /// Where a published upsert table's newer file shadows its older one's rows (`tier::shadow`), its key is found by its name as
+    /// it is stored: with a key named `Id` in quotes, no second fold went in.
+    #[tokio::test]
+    async fn a_published_tables_key_is_found_as_it_is_stored() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in [r#"CREATE TABLE k ("Id" BIGINT PRIMARY KEY, v BIGINT) WITH (publish = 'delta')"#, "INSERT INTO k VALUES (1, 1), (2, 2)", r#"UPDATE k SET v = 10 WHERE "Id" = 1"#] {
+                node_write(&app, &node, sql, None).await.unwrap();
+                app.tier_all(0).await.unwrap();
+            }
+            let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("k")).await.unwrap().unwrap();
+            assert!(meta.files.iter().any(|f| !f.deletes.is_empty()), "the older file's row 1 is marked");
         }
         .await
     }

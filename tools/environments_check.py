@@ -617,7 +617,7 @@ def across_check(bin, work, port):
             len(keys(ali_lake)) > 0 and not keys("s3://acme-prod/ali") and parquet(ali_lake) == []
         ali_bases = bases(ali_lake)
         checks["ali's key to its pin in prod is kept sealed by dev's master key: no pb_ in its objects, and its catalog shows it sealed"] = \
-            not any(b"pb_" in o for o in objects(ali_lake)) and '"sealed"' in ali_bases and "pb_" not in ali_bases
+            not any(re.search(rb"pb_[\w-]{43}", o) for o in objects(ali_lake)) and '"sealed"' in ali_bases and "pb_" not in ali_bases  # (a key, not three bytes a packed object has by chance)
         checks["ali reads sales as prod has it (tables, keyed table and view), and has no hr schema (CLONE ON SCHEMA sales only)"] = \
             rows(dev, "SELECT id, amount FROM ali.sales.orders ORDER BY id") == before \
             and rows(dev, "SELECT id, v FROM ali.sales.k ORDER BY id") == rows(prod, "SELECT id, v FROM sales.k ORDER BY id") \

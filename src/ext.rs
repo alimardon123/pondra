@@ -117,6 +117,15 @@ fn off_page(u: &str) -> Result<()> {
     Ok(())
 }
 
+/// A name as a statement wrote it, refused where this form reads nothing by it: a blob URL off the page (`off_page`), and on a page
+/// (a build without doors) a path on the machine, since its files are those it was given, by their relative names.
+fn read_here(u: &str) -> Result<()> {
+    off_page(u)?;
+    let on_machine = || crate::lake_files::is_absolute(u) || u.starts_with("file:");
+    ensure!(cfg!(feature = "doors") || !on_machine(), crate::codes::coded("0A000", format!("{u}: a page reads no path on this machine: give it the file (PUT /files/name, or a blob: URL), and read it by that name")));
+    Ok(())
+}
+
 // ---------------------------------------------------------------- what a query reads
 
 /// DataFusion's (and Hive's) `CREATE EXTERNAL TABLE t [(columns)] STORED AS PARQUET | CSV | JSON
@@ -270,7 +279,7 @@ const PARQUET_TUNING: [&str; 8] = ["pushdown_filters", "reorder_filters", "enabl
 /// so its relative name stays as written and is read where it reads every relative name, in the
 /// lake's files (`for_caller`), as a view over `'x.csv'` is; one that leaves them is refused here.
 fn located(l: &str) -> Result<String> {
-    off_page(l)?;
+    read_here(l)?;
     if let Some(through) = crate::connections::place(l) {
         return Ok(through); // (a connection's files: '@drop/sales/')
     }
@@ -352,7 +361,7 @@ pub async fn prime(lake: &Lake, tables: &[(String, TableMeta)], scope: &crate::r
 /// relative names are read where a page reads them: in the lake's files (`lake_files::relative`, `PUT /files/…`'s
 /// place). A URL with a scheme, or an absolute path, stays as it is, and `check` decides it.
 fn for_caller(lake: &Lake, spec: Spec) -> Result<Spec> {
-    spec.urls.iter().try_for_each(|u| off_page(u))?; // (before `lake_files::relative` could make a blob URL a lake's file)
+    spec.urls.iter().try_for_each(|u| read_here(u))?; // (before `lake_files::relative` could make a blob URL a lake's file)
     if owner() {
         return Ok(spec);
     }

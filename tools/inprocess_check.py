@@ -252,6 +252,8 @@ def child_second():
         memory = pondra.connect()  # (a second lake in memory: beside it too)
         memory_one = memory.sql("SELECT 1 AS one").rows()[0]["one"]
         beside = [getattr(other, "process", None) is not None, getattr(memory, "process", None) is not None]
+        # (a setting is never dropped unsaid: for a node beside, or for a lake that is open with others)
+        refused = [refusal(os.path.join(scratch, "misspelt"), memory_gbb=2), refusal(lake, memory_gb=2)]
         for db in (memory, other, b):
             db.close()
         again = pondra.connect(lake)  # (the node let go with its last connection: this one opens it again, here)
@@ -264,7 +266,7 @@ def child_second():
         warned = sorted(str(w.message).split(" goes")[0].split()[-1] for w in caught if issubclass(w.category, DeprecationWarning))
         url = pondra.connect("http://127.0.0.1:9")  # (a URL: a connection, nothing started)
         return {"open_to_others": open_to_others(scratch), "shared": shared, "apart": apart, "left": left, "other_rows": other_rows, "memory_one": memory_one,
-                "beside": beside, "again_here": again_here, "warned": warned, "url": [url.url, getattr(url, "_handle", None)]}
+                "beside": beside, "again_here": again_here, "warned": warned, "refused": refused, "url": [url.url, getattr(url, "_handle", None)]}
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
@@ -526,7 +528,15 @@ def judge_second(f):
     yield f["again_here"] == 2, f"its last connection closed, the lake connected again opens here: {f['again_here']} rows (2)"
     yield f["warned"] == ["pondra.local()", "pondra.open()"], f"local() and open() warn that they go at 1.0: {f['warned']}"
     yield f["open_to_others"] == [4], f"each new lake's folder, opened here, beside or by ATTACH, is its user's alone: {f['open_to_others']} (4 lakes, none open to others)"
+    yield never_dropped(f["refused"])
     yield f["url"] == ["http://127.0.0.1:9", None], f"a URL is a connection to a node, nothing started: {f['url']}"
+
+
+def never_dropped(refused):
+    """A setting misspelt for a node beside the program, and one given for a lake open already: what each connect() said."""
+    beside, again = refused
+    return "memory_gbb isn't a setting (did you mean memory_gb?)" in (beside or "") and "leave out memory_gb" in (again or ""), \
+        f"while a lake is open, a misspelt setting for another and a new one for the same: {beside or 'accepted'}; {again or 'accepted'}"
 
 
 def judge_misspelt(f):
@@ -606,6 +616,7 @@ def judge_js_reopen(f):
     yield f["shared"] and f["same_count"] == 2 and f["left"] == 2, \
         f"the same lake again: one node ({f['shared']}), {f['same_count']} rows; closed, the other still answers: {f['left']} (2)"
     yield f["beside"] and f["other_one"] == 1, f"another lake while one is open: a node beside this process ({f['beside']}), answering"
+    yield never_dropped(f["refused"])
     yield len(f["lakes"]) == 3 and f["open_to_others"] == [], f"each new lake's folder ({f['lakes']}) is its user's alone: open to others {f['open_to_others']}"
     yield f["address"] is not None and "restarted" not in f["address"] and "http://localhost:8080" in f["address"], f"a server's address with no http:// is no new lake: {f['address'] or 'opened'}"
     yield f["warned"] == ["pondra's open()"], f"open() warns that it goes at 1.0: {f['warned']}"

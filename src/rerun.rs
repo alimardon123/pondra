@@ -4209,11 +4209,11 @@ fn diff(meta: &TableMeta, keys: &[String], old: &[RecordBatch], new: &[RecordBat
     Ok((old, new))
 }
 
-/// The rows of `v`'s source after a change the view can't take from its rows alone (`views::rework`, M18a), as of commit
-/// `at`, of the groups the change's old and new rows touch: the source then without `old` (by `_row_id`; by key when the
+/// The rows of view `v` after a change it can't take from its rows alone (`views::rework`, M18a), as of commit `at`, of the
+/// groups the change's old and new rows touch: its query over its source then without `old` (by `_row_id`; by key when the
 /// source is a GROUP BY view's table, whose old rows are its groups as they were) and with `new`, cut to those groups as
-/// a run by key cuts them (`semi`), in the table's columns as the view's query reads it. A key that doesn't trace to the
-/// table cuts nothing, so the view's rows of these may hold more groups: the caller keeps the touched ones.
+/// a run by key cuts them (`semi`). The source's rows stream through it: a group may hold most of the table. A key that
+/// doesn't trace to the table cuts nothing, so these may hold more groups: the caller keeps the touched ones.
 pub(crate) async fn after_change(lake: &Lake, v: &View, src: &TableMeta, old: &[RecordBatch], new: &[RecordBatch], at: u64, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
     // (the view over its source as a plain table: how the source keeps its rows, a GROUP BY view's combining read with
     // its markers, is the source's own, read below as of `at`)
@@ -4263,8 +4263,7 @@ pub(crate) async fn after_change(lake: &Lake, v: &View, src: &TableMeta, old: &[
         true => then,
         false => {
             let ids = sys.read_batches(gone)?.select(by.iter().map(|c| ident(c)).collect::<Vec<_>>())?.alias("__old")?;
-            let on: Vec<Expr> = by.iter().map(|c| same(Expr::Column(Column::new(Some("__then"), c)), Expr::Column(Column::new(Some("__old"), c)))).collect();
-            then.join_on(ids, JoinType::LeftAnti, on)?
+            without(then, ids, &by)?
         }
     };
     let after = shaped(kept.into_unoptimized_plan())?;
@@ -4272,7 +4271,15 @@ pub(crate) async fn after_change(lake: &Lake, v: &View, src: &TableMeta, old: &[
         Some(n) => union(after, n)?,
         None => after,
     };
-    collected(&lake.node, &ctx, semi(&after, &k.by, &touched)?).await
+    let after = semi(&after, &k.by, &touched)?;
+    collected(&lake.node, &ctx, cut_scan(&plan, &|_: &LogicalPlan| Ok(after.clone()))?).await
+}
+
+/// `then`'s rows (`__then`) but those `gone` (`__old`) names by `by`. The rows gone are the side the join holds, as `semi`'s
+/// touched keys are: the table's stream past them.
+fn without(then: DataFrame, gone: DataFrame, by: &[String]) -> Result<DataFrame> {
+    let on: Vec<Expr> = by.iter().map(|c| same(Expr::Column(Column::new(Some("__old"), c)), Expr::Column(Column::new(Some("__then"), c)))).collect();
+    Ok(gone.join_on(then, JoinType::RightAnti, on)?)
 }
 
 /// A table a write changed, as a GROUP BY view that reads it works its groups out again (M18b, `views::rework`): its
@@ -4424,7 +4431,7 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
             true => then.clone(),
             false => {
                 let ids = sys.read_batches(cols(&gone, &by)?)?.alias("__old")?;
-                then.clone().join_on(ids, JoinType::LeftAnti, on(&by, "__old"))?
+                without(then.clone(), ids, &by)?
             }
         };
         let was = shaped(then.into_unoptimized_plan(), &schema)?;
