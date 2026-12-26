@@ -1278,7 +1278,7 @@ impl FlightSqlService for Sql {
                 }
                 false => {
                     let named = o.named(&here);
-                    if let Ok(columns) = plan_schema(&self.0, &format!("SELECT * FROM {}", crate::write::sql_name(&named)), &scope).await {
+                    if let Ok(columns) = plan_schema(&self.0, &format!("SELECT * FROM {}", crate::text::sql_name(&named)), &scope).await {
                         let columns = Schema::new(columns.fields().iter().filter(|f| o.reads(f.name())).cloned().collect::<Vec<_>>());
                         b.append(&here, &o.schema, &o.name, "VIEW", &columns).map_err(w.err())?;
                     }
@@ -1325,7 +1325,7 @@ impl FlightService for Door {
         for o in crate::objects::listed_for(&app.lake, &who.scope).await.map_err(w.err())?.into_iter().filter(|o| o.lake == here && o.meta.is_some() && o.whole) {
             let table = o.named(&here);
             // (the schema its ticket streams, planned as DoGet runs it: a table's strings are Utf8View, not the table's Utf8)
-            let sql = format!("SELECT * FROM {}", crate::write::sql_name(&table));
+            let sql = format!("SELECT * FROM {}", crate::text::sql_name(&table));
             let ticket = serde_json::json!({"sql": sql}).to_string();
             let schema = plan_schema(app, &sql, &who.scope).await.map_err(w.err())?;
             infos.push(Ok(FlightInfo::new().try_with_schema(&schema).map_err(w.err())?.with_endpoint(FlightEndpoint::new().with_ticket(Ticket::new(ticket))).with_descriptor(FlightDescriptor::new_path(vec![table]))));
