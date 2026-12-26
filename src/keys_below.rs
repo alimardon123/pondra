@@ -442,7 +442,7 @@ impl PhysicalOptimizerRule for KeysBelow {
 /// table too (`spmd::ShareExec`), which a spread step's scans sit under (`KeysBelow::in_step`).
 fn passes(plan: &Arc<dyn ExecutionPlan>) -> bool {
     plan.is::<ProjectionExec>() || plan.is::<BufferExec>() || plan.is::<CoalescePartitionsExec>() || plan.is::<RepartitionExec>() || plan.is::<FilterExec>()
-        || plan.is::<crate::spmd::ShareExec>()
+        || plan.is::<crate::spmd::ShareExec>() || plan.is::<crate::held::LeanExec>()
 }
 
 /// `plan` with a `KeysExec` under the first grouping aggregate reached through operators that pass rows as they

@@ -8,6 +8,10 @@
 //! drops the rows whose key was handed on. Nothing waits, and the join takes a key that comes twice, so the set may be let go
 //! of at any time: past `MOST` keys, where the query's memory has no room for it, or as soon as the first rows show that few
 //! repeat. What a table knows of its columns' values says beforehand whether it pays (`pays`).
+//!
+//! In a spread query the keys go from node to node: TPC-DS q14's `cross_items` intersects the brands, classes and categories of
+//! three years of store, catalog and web sales, about 12 thousand of them, and sent 8.6 million catalog and 4.3 million web
+//! sales rows by key on 3 nodes (12-06, SF10). A node's one row of each key answers as all of its rows do.
 
 use crate::held::LeanExec;
 use crate::optimize::{any_exec, execs_up, rows, statistics, values, PhysicalLooks};
@@ -17,7 +21,8 @@ use datafusion::arrow::compute::take_record_batch;
 use datafusion::arrow::datatypes::Schema;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult};
-use datafusion::common::{JoinSide, JoinType, Result};
+use datafusion::common::stats::Precision;
+use datafusion::common::{JoinSide, JoinType, Result, Statistics};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::Column;
@@ -26,7 +31,12 @@ use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::group_values::{new_group_values, GroupValues};
 use datafusion::physical_plan::aggregates::order::GroupOrdering;
+use datafusion::physical_plan::aggregates::AggregateExec;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::HashJoinExec;
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{replace_children_if_necessary, ExecutionPlan};
 use futures::StreamExt;
@@ -44,9 +54,10 @@ const MOST: usize = 1 << 20;
 #[derive(Debug, Clone)]
 pub(crate) struct EachKey {
     pub(crate) keys: Vec<Arc<dyn PhysicalExpr>>,
-    /// Whether the keys are known to repeat; else the first rows show it.
-    known: bool,
-    /// The rows on the join's other side, where they are known.
+    /// The keys there are at most, where they are known to repeat; else the first rows show whether they do.
+    known: Option<usize>,
+    /// The rows on the join's other side, where they are known and count (a spread query sends the keys: fewer are always
+    /// better).
     asked: Option<usize>,
 }
 
@@ -54,7 +65,18 @@ impl EachKey {
     /// Of `rows` rows that hold `keys` values, asked about by the join's other side: whether handing each on once pays. A key
     /// has to repeat, and be asked for several times too: a few rows asked of many meet few repeats, and the many are only
     /// looked up in the join's table.
-    fn pays(&self, rows: usize, keys: usize) -> bool { rows >= REPEATS * keys && self.asked.is_none_or(|asked| asked >= REPEATS * keys / 2) }
+    fn pays(&self, rows: usize, keys: usize) -> bool { rows / REPEATS >= keys && self.asked.is_none_or(|asked| asked / (REPEATS / 2) >= keys) }
+
+    /// What is expected of the rows handed on, of `input` in `partitions` partitions: a row a key from each, for the joins'
+    /// sides to be picked by. Where the other side isn't known, or the query is spread, as before.
+    pub(crate) fn expected(&self, input: &Statistics, partitions: usize) -> Statistics {
+        let mut some = input.clone().to_inexact();
+        let (Some(keys), Some(_), Some(&rows)) = (self.known, self.asked, input.num_rows.get_value()) else { return some };
+        let left = keys.saturating_mul(partitions).min(rows);
+        some.num_rows = Precision::Inexact(left);
+        some.total_byte_size = some.total_byte_size.map(|b| (b as f64 * left as f64 / rows.max(1) as f64) as usize);
+        some
+    }
 
     /// `input`'s rows, less those whose key was handed on already.
     pub(crate) fn of(self: Arc<Self>, input: SendableRecordBatchStream, p: usize, ctx: &TaskContext) -> Result<SendableRecordBatchStream> {
@@ -68,7 +90,7 @@ impl EachKey {
     fn new_rows(&self, met: &mut Option<Met>, batch: RecordBatch) -> Result<Option<RecordBatch>> {
         let Some(set) = met else { return Ok(Some(batch)) };
         let new = set.new_rows(&self.keys, &batch)?;
-        if !set.fits() || (!self.known && set.rows >= LOOK && !self.pays(set.rows, set.keys.len())) {
+        if !set.fits() || (self.known.is_none() && set.rows >= LOOK && !self.pays(set.rows, set.keys.len())) {
             *met = None;
         }
         Ok(new)
@@ -110,9 +132,13 @@ impl Met {
     fn fits(&mut self) -> bool { self.keys.len() <= MOST && self.room.try_resize(self.keys.size()).is_ok() }
 }
 
-/// The rule: the side of each semi, anti or mark join that only says which keys are there hands each on about once.
+/// The rule: the side of each semi, anti or mark join that only says which keys are there hands each on about once. It runs
+/// before the joins' sides are picked and before the exchanges, which then send a row of each key, and again (`sent`) after
+/// them: of the rows of a key that came from several partitions, one.
 #[derive(Debug)]
-pub(crate) struct KeysOnce;
+pub(crate) struct KeysOnce {
+    pub(crate) sent: bool,
+}
 
 /// The input of `join` whose rows only say which keys are there, by its place, and what is read of them: its keys, and the
 /// columns its filter looks at.
@@ -135,35 +161,52 @@ fn asked_of(join: &HashJoinExec) -> Option<(usize, Vec<Arc<dyn PhysicalExpr>>)> 
     keys.iter().all(|k| sorts_as_groups(k, &schema)).then_some((input, keys))
 }
 
+/// `side`, whose rows only say which `keys` are there to `asked` rows, with each key about once; None where that doesn't pay,
+/// as far as the tables tell, or `side` is a GROUP BY's groups (TPC-H q20's sums of a part and a supplier, asked for by both).
+fn once(side: &Arc<dyn ExecutionPlan>, keys: Vec<Arc<dyn PhysicalExpr>>, asked: Option<usize>) -> Option<LeanExec> {
+    let told = statistics(side)?;
+    let columns = keys.iter().map(|k| Some(k.downcast_ref::<Column>()?.index())).collect::<Option<Vec<_>>>();
+    let most = columns.and_then(|c| crate::spmd::values(side, &c));
+    let each = EachKey { keys, known: None, asked };
+    let known = told.num_rows.get_value().zip(most).filter(|&(&rows, keys)| each.pays(rows, keys)).map(|(_, keys)| keys);
+    if known.is_none() && (groups(side) || values(&each.keys, &told).is_some()) {
+        return None;
+    }
+    Some(LeanExec::each_key(Arc::clone(side), EachKey { known, ..each }))
+}
+
+/// Whether `p`'s rows are a GROUP BY's groups, or some of them.
+fn groups(p: &Arc<dyn ExecutionPlan>) -> bool { p.is::<AggregateExec>() || (p.is::<ProjectionExec>() || p.is::<FilterExec>()) && p.children().into_iter().all(groups) }
+
+/// The set again above the exchange that `side` is, over the rows of a key from each partition.
+fn once_sent(side: &Arc<dyn ExecutionPlan>) -> Option<LeanExec> {
+    let exchange = side.is::<RepartitionExec>() || side.is::<CoalescePartitionsExec>();
+    let each = side.children().first().filter(|_| exchange)?.downcast_ref::<LeanExec>()?.each()?;
+    Some(LeanExec::each_key(Arc::clone(side), each.clone()))
+}
+
 impl PhysicalLooks for KeysOnce {
     fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool { any_exec(plan, &mut |p| p.downcast_ref::<HashJoinExec>().is_some_and(|j| asked_of(j).is_some())) }
 }
 
 impl PhysicalOptimizerRule for KeysOnce {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        let spread = crate::optimize::spread(&plan);
+        if self.sent && spread {
+            return Ok(plan); // (what is sent from one node to another is sent once, and a step begins at an exchange)
+        }
         execs_up(plan, &mut |p| {
             let Some((input, keys)) = p.downcast_ref::<HashJoinExec>().and_then(asked_of) else { return Ok(Transformed::no(p)) };
             let mut inputs: Vec<Arc<dyn ExecutionPlan>> = p.children().into_iter().cloned().collect();
-            // (before an exchange, which then sends a row of each key, from one node to another too)
-            let side = Arc::clone(&inputs[input]);
-            let exchange = matches!(side.name(), "RepartitionExec" | "CoalescePartitionsExec");
-            let below = if exchange { Arc::clone(side.children()[0]) } else { Arc::clone(&side) };
-            if below.downcast_ref::<LeanExec>().is_some_and(LeanExec::by_key) {
-                return Ok(Transformed::no(p)); // (a second run)
-            }
-            let each = EachKey { keys, known: false, asked: rows(&inputs[1 - input]) };
-            let known = statistics(&below).and_then(|s| Some((*s.num_rows.get_value()?, values(&each.keys, &s)?)));
-            if known.is_some_and(|(rows, keys)| !each.pays(rows, keys)) {
-                return Ok(Transformed::no(p));
-            }
-            let lean: Arc<dyn ExecutionPlan> = Arc::new(LeanExec::each_key(below, EachKey { known: known.is_some(), ..each }));
-            inputs[input] = if exchange { replace_children_if_necessary(side, vec![lean])? } else { lean };
+            let each = if self.sent { once_sent(&inputs[input]) } else { once(&inputs[input], keys, rows(&inputs[1 - input]).filter(|_| !spread)) };
+            let Some(each) = each else { return Ok(Transformed::no(p)) };
+            inputs[input] = Arc::new(each);
             Ok(Transformed::yes(replace_children_if_necessary(p, inputs)?))
         })
         .data()
     }
 
-    fn name(&self) -> &str { "keys_once" }
+    fn name(&self) -> &str { if self.sent { "keys_once_sent" } else { "keys_once" } }
     fn schema_check(&self) -> bool { true }
 }
 
@@ -171,7 +214,7 @@ impl PhysicalOptimizerRule for KeysOnce {
 mod tests {
     use super::*;
     use crate::keys_below::tests::session;
-    use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array};
+    use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array};
     use datafusion::arrow::datatypes::{DataType, Field, Int64Type};
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::physical_plan::displayable;
@@ -216,8 +259,10 @@ mod tests {
             assert!(plan.contains("LeanExec: each ["), "{sql}: {plan}");
             assert_eq!(got, want, "{sql}");
         }
-        // (a float's two zeros are one key to the set, and the join or its filter may tell them apart)
-        for sql in ["SELECT count(*) FROM a WHERE v IN (SELECT v FROM a WHERE id % 4 = 1)", "SELECT count(*) FROM a WHERE EXISTS (SELECT 1 FROM a b WHERE b.g = a.g AND b.v <> a.v AND b.id < 90)"] {
+        let (plan, _) = plan_and_rows(&each, "SELECT count(*) FROM a WHERE EXISTS (SELECT 1 FROM a b WHERE b.g = a.g AND b.c = a.c AND b.id % 5 = 0)").await;
+        assert_eq!(plan.matches("LeanExec: each [").count(), 2, "before the exchange and after it: {plan}");
+        // (a float's two zeros are one key to the set, and the join or its filter may tell them apart; a GROUP BY's groups are each key once as they come)
+        for sql in ["SELECT count(*) FROM a WHERE v IN (SELECT v FROM a WHERE id % 4 = 1)", "SELECT count(*) FROM a WHERE g IN (SELECT g FROM a GROUP BY g HAVING count(*) > 7)", "SELECT count(*) FROM a WHERE EXISTS (SELECT 1 FROM a b WHERE b.g = a.g AND b.v <> a.v AND b.id < 90)"] {
             let (plan, _) = plan_and_rows(&each, sql).await;
             assert!(!plan.contains("LeanExec: each ["), "{sql}: {plan}");
         }
@@ -240,7 +285,7 @@ mod tests {
     #[tokio::test]
     async fn a_set_that_doesnt_pay_is_let_go_of() {
         let keys: Vec<Arc<dyn PhysicalExpr>> = vec![Arc::new(Column::new("k", 0))];
-        let each = |known, asked| EachKey { keys: keys.clone(), known, asked };
+        let each = |known: bool, asked| EachKey { keys: keys.clone(), known: known.then_some(1), asked };
         let rows = |values: i64| (0..100i64).map(|b| (0..1000).map(|i| (b * 1000 + i) * 7919 % values).collect()).collect::<Vec<Vec<i64>>>();
         let ctx = TaskContext::default();
         assert_eq!(handed(each(false, None), rows(100), &ctx).await, 100, "a hundred keys, each once");
@@ -256,9 +301,58 @@ mod tests {
     /// What a table knows of its values decides, where it knows.
     #[test]
     fn a_set_pays_where_keys_repeat_and_are_asked_for_often() {
-        let each = |asked| EachKey { keys: vec![], known: false, asked };
+        let each = |asked| EachKey { keys: vec![], known: None, asked };
         assert!(each(None).pays(1_000_000, 100) && each(Some(1_000_000)).pays(1_000_000, 100));
         assert!(!each(None).pays(6_000_000, 1_500_000), "an order's lines: four a key");
         assert!(!each(Some(100)).pays(1_000_000, 10_000), "a hundred rows ask");
+        // (what the joins' sides are picked by)
+        let of = |known, asked| {
+            let input = Statistics { num_rows: Precision::Exact(1_000_000), total_byte_size: Precision::Exact(8_000_000), column_statistics: vec![] };
+            let told = EachKey { known, ..each(asked) }.expected(&input, 4);
+            (told.num_rows, told.total_byte_size)
+        };
+        assert_eq!(of(Some(100), Some(1_000_000)), (Precision::Inexact(400), Precision::Inexact(3_200)), "a row a key from each partition");
+        assert_eq!(of(None, Some(1_000_000)), (Precision::Inexact(1_000_000), Precision::Inexact(8_000_000)), "its keys unknown");
+        assert_eq!(of(Some(100), None), (Precision::Inexact(1_000_000), Precision::Inexact(8_000_000)), "a spread query's sides are picked as they were");
+    }
+
+    /// In a spread query a node sends each key it holds about once, however few rows ask, where the tables tell of 8 rows or more
+    /// a key: an item's brand and class together have no more values than there are items. Its joins' filters come through.
+    #[test]
+    fn a_spread_querys_keys_are_sent_once_a_node() -> Result<()> {
+        use datafusion::common::{ColumnStatistics, NullEquality};
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::physical_plan::filter_pushdown::{FilterPushdownPhase, PushedDown};
+        use datafusion::physical_plan::joins::PartitionMode;
+        let counted = |n| ColumnStatistics { distinct_count: Precision::Inexact(n), ..Default::default() };
+        let share = |table: &str, rows, columns: Vec<(&str, Option<usize>)>| -> Arc<dyn ExecutionPlan> {
+            let schema = Arc::new(Schema::new(columns.iter().map(|(n, _)| Field::new(*n, DataType::Int64, true)).collect::<Vec<_>>()));
+            let stats = columns.iter().map(|(_, n)| n.map_or_else(ColumnStatistics::new_unknown, counted)).collect();
+            Arc::new(crate::spmd::ShareExec::new(Arc::new(EmptyExec::new(schema).with_partitions(2)), table, rows, None, Some(stats)).unwrap())
+        };
+        let join = |left: Arc<dyn ExecutionPlan>, right: Arc<dyn ExecutionPlan>, on: &[(&str, &str)], how: JoinType, keep: Option<Vec<usize>>| -> Arc<dyn ExecutionPlan> {
+            let of = |side: &Arc<dyn ExecutionPlan>, name: &str| Arc::new(Column::new_with_schema(name, &side.schema()).unwrap()) as Arc<dyn PhysicalExpr>;
+            let on = on.iter().map(|(l, r)| (of(&left, l), of(&right, r))).collect();
+            Arc::new(HashJoinExec::try_new(left, right, on, None, &how, keep, PartitionMode::CollectLeft, NullEquality::NullEqualsNothing, false).unwrap())
+        };
+        let once = |plan| -> Result<String> { Ok(displayable(KeysOnce { sent: false }.optimize(plan, &ConfigOptions::default())?.as_ref()).indent(true).to_string()) };
+        let few = || share("store", 20, vec![("k", Some(20))]);
+        for (keys, sent) in [(100, true), (2_000_000, false)] {
+            let set = || share("catalog", 8_000_000, vec![("k", Some(keys))]);
+            for (plan, side) in [(join(few(), set(), &[("k", "k")], JoinType::LeftAnti, None), 1), (join(set(), few(), &[("k", "k")], JoinType::RightSemi, None), 0)] {
+                let text = once(plan)?;
+                assert_eq!(text.contains("LeanExec: each [k@0] about once"), sent, "{keys} keys, side {side}: {text}");
+            }
+        }
+        let items = share("item", 1_000, vec![("i", Some(1_000)), ("b", None), ("c", None)]);
+        let sold = join(items, share("sales", 4_000_000, vec![("s", Some(1_000))]), &[("i", "s")], JoinType::Inner, Some(vec![1, 2]));
+        assert_eq!(crate::spmd::values(&sold, &[0, 1]), Some(1_000), "brand and class together: no more than the items");
+        let kept = share("store", 8_000_000, vec![("b", None), ("c", None)]);
+        let plan = KeysOnce { sent: false }.optimize(join(kept, sold, &[("b", "b"), ("c", "c")], JoinType::LeftSemi, None), &ConfigOptions::default())?;
+        assert!(displayable(plan.as_ref()).indent(true).to_string().contains("LeanExec: each [b@0, c@1] about once"));
+        let filter = Arc::new(Column::new("b", 0)) as Arc<dyn PhysicalExpr>;
+        let down = plan.children()[1].gather_filters_for_pushdown(FilterPushdownPhase::Post, vec![filter], &ConfigOptions::default())?;
+        assert!(down.parent_filters().iter().flatten().all(|f| matches!(f.discriminant, PushedDown::Yes)), "a join's filter of its keys goes on down");
+        Ok(())
     }
 }

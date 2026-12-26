@@ -398,3 +398,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    FULL, EXISTS, NOT EXISTS, a mark) reads its other side as one partition: DataFusion's own way there hands each such row up
    once for each partition of it.
    `cargo test --lib nested_rows::`
+594. **A set that hands each key on once is only ever a saving** (`keys_once.rs`, ADR-130). The side of a semi, anti or mark join that only says
+   which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the first row of a key always goes on, a set is let
+   go of (its keys too many, no memory, too few repeats) only once its batch is handed on, and no set outlives a run or is shared by partitions, for a plan may run again. Its
+   keys are all the join reads of that side, its filter's columns too; a join whose filter draws anew for each pair (`random()`), or by a key the set takes for one and the join for two (a
+   float's zeros), is left alone.
+   `cargo test --lib keys_once::`

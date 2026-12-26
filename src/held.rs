@@ -21,6 +21,7 @@ use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::execution_plan::{replace_children_if_necessary, CardinalityEffect};
+use datafusion::physical_plan::filter_pushdown::{FilterDescription, FilterPushdownPhase};
 use datafusion::physical_plan::joins::{CrossJoinExec, HashJoinExec, NestedLoopJoinExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::recursive_query::RecursiveQueryExec;
@@ -424,8 +425,8 @@ impl LeanExec {
     /// `input`'s rows, each key of them about once.
     pub(crate) fn each_key(input: Arc<dyn ExecutionPlan>, keys: crate::keys_once::EachKey) -> LeanExec { LeanExec { input, how: Lean::EachKey(Arc::new(keys)) } }
 
-    /// Whether it hands up each key about once.
-    pub(crate) fn by_key(&self) -> bool { matches!(self.how, Lean::EachKey(_)) }
+    /// How it hands up each key about once, if it does.
+    pub(crate) fn each(&self) -> Option<&crate::keys_once::EachKey> { if let Lean::EachKey(each) = &self.how { Some(each) } else { None } }
 }
 
 impl DisplayAs for LeanExec {
@@ -478,11 +479,19 @@ impl ExecutionPlan for LeanExec {
     }
 
     // (the rows are the input's, so its statistics are too: `guard` and the history read them above a sort)
-    fn statistics_from_inputs(&self, input_stats: &[Arc<Statistics>], _: &StatisticsArgs) -> Result<Arc<Statistics>> {
-        Ok(match self.how {
-            Lean::EachKey(_) => Arc::new(input_stats[0].as_ref().clone().to_inexact()),
+    fn statistics_from_inputs(&self, input_stats: &[Arc<Statistics>], args: &StatisticsArgs) -> Result<Arc<Statistics>> {
+        Ok(match &self.how {
+            Lean::EachKey(each) => Arc::new(each.expected(&input_stats[0], args.partition().map_or(self.input.properties().output_partitioning().partition_count(), |_| 1))),
             _ => input_stats[0].clone(),
         })
+    }
+
+    // (a filter of the join above, on its keys, goes on down: a key is there without the rows it drops or it isn't asked for)
+    fn gather_filters_for_pushdown(&self, _: FilterPushdownPhase, filters: Vec<Arc<dyn PhysicalExpr>>, _: &ConfigOptions) -> Result<FilterDescription> {
+        match self.how {
+            Lean::EachKey(_) => FilterDescription::from_children(filters, &self.children()),
+            _ => Ok(FilterDescription::all_unsupported(&filters, &self.children())),
+        }
     }
 
     fn cardinality_effect(&self) -> CardinalityEffect {
@@ -897,7 +906,7 @@ mod tests {
     fn the_window_rule_is_the_last_physical_rule() {
         let names: Vec<String> = crate::optimize::physical_rules().iter().map(|r| r.name().to_string()).collect();
         let at = names.iter().position(|n| n == "held_windows").expect("held_windows");
-        assert_eq!(names[at + 1..], ["few_groups", "nan_bounds", "nested_rows", "packed_sorts", "keys_once", "one_report", "keys_in_scan", "Onces"], "{names:?}");
+        assert_eq!(names[at + 1..], ["few_groups", "nan_bounds", "nested_rows", "packed_sorts", "keys_once_sent", "one_report", "keys_in_scan", "Onces"], "{names:?}");
         assert!(["lean_sorts", "lean_builds"].iter().all(|r| names.iter().any(|n| n == r)), "{names:?}");
     }
 
