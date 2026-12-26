@@ -5119,10 +5119,8 @@ fn order_positions(q: &mut Query) -> Result<()> {
 
 /// The ORDER BY of a DISTINCT ON whose list had a star written out, as `meant` writes it where there is none.
 fn distinct_order(q: &mut Query) -> Result<()> {
-    if let (SetExpr::Select(s), Some(OrderBy { kind: OrderByKind::Expressions(keys), .. })) = (&*q.body, &mut q.order_by) {
-        if matches!(s.distinct, Some(Distinct::On(_))) {
-            crate::meant::ordered_as_written(&s.projection, keys);
-        }
+    if let (SetExpr::Select(s), Some(OrderBy { kind: OrderByKind::Expressions(keys), .. })) = (&mut *q.body, &mut q.order_by) {
+        crate::meant::distinct_order(s, keys);
     }
     Ok(())
 }
