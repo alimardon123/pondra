@@ -64,5 +64,4 @@ The same rows as one list (219 MB), and a row a line compressed (gzip, 42 MB), w
 
 ## Not covered
 
-A number is still read twice, once for its end and once for its value. A compressed CSV is read on one core: where one of its records ends is known only
-from its start, quotes and all.
+A number is still read twice, once for its end and once for its value.

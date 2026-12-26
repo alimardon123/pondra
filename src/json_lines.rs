@@ -306,15 +306,26 @@ fn skip_start(head: &[u8]) -> &[u8] {
 }
 
 /// A file's pieces through `Rows`: the same bytes, each object a line of its own, or the refusal at the first text it can't take.
-pub fn lines(bytes: Pieces) -> Pieces { whole_rows(bytes, Some(Rows::new()), 0) }
+pub fn lines(bytes: Pieces) -> Pieces { whole_rows(bytes, Ends::Object(Rows::new()), 0) }
 
 /// The pieces of a file.
 pub type Pieces = BoxStream<'static, datafusion::error::Result<Bytes>>;
 
-/// A file's pieces joined and cut again, `least` bytes each or more, so that each ends where an object does. `rows`: the file's
-/// objects lie anyhow, and go through it (`lines`). None: they are one a line, so a line's end ends one.
-pub fn whole_rows(bytes: Pieces, rows: Option<Rows>, least: usize) -> Pieces {
-    let state = Whole { input: bytes, rows, out: vec![], ended: 0, least, done: false };
+/// What ends a row of a file: an object's end, where they lie anyhow and go through `Rows` (`lines`), or what is asked of the bytes as
+/// they come, the next ones each time: the place after the last row's end, where one ends in them.
+pub enum Ends {
+    Object(Rows),
+    At(Box<dyn FnMut(&[u8]) -> Option<usize> + Send>),
+}
+
+impl Ends {
+    /// Each row is a line.
+    pub fn line() -> Ends { Ends::At(Box::new(|bytes| bytes.iter().rposition(|b| *b == b'\n').map(|at| at + 1))) }
+}
+
+/// A file's pieces joined and cut again, `least` bytes each or more, so that each ends where a row does.
+pub fn whole_rows(bytes: Pieces, ends: Ends, least: usize) -> Pieces {
+    let state = Whole { input: bytes, ends, out: vec![], ended: 0, least, done: false };
     futures::stream::unfold(state, |mut s| async move {
         while !s.done {
             let chunk = s.input.next().await;
@@ -322,31 +333,32 @@ pub fn whole_rows(bytes: Pieces, rows: Option<Rows>, least: usize) -> Pieces {
             let whole = match chunk {
                 Some(Err(e)) => return Some((Err(e), s)),
                 Some(Ok(chunk)) => {
-                    let pushed = match &mut s.rows {
-                        Some(rows) => rows.push(&chunk, &mut s.out),
-                        None => {
-                            // (looked for in the piece that came: a line may be a whole file)
-                            if let Some(at) = chunk.iter().rposition(|b| *b == b'\n') {
-                                s.ended = s.out.len() + at + 1;
+                    match &mut s.ends {
+                        Ends::Object(rows) => {
+                            if let Err(words) = rows.push(&chunk, &mut s.out) {
+                                s.done = true;
+                                return Some((Err(refused(words)), s));
                             }
-                            Ok(s.out.extend_from_slice(&chunk))
                         }
-                    };
-                    if let Err(words) = pushed {
-                        s.done = true;
-                        return Some((Err(refused(words)), s));
+                        // (looked for in the bytes that came: a row may be a whole file)
+                        Ends::At(end) => {
+                            s.ended = end(&chunk).map_or(s.ended, |end| s.out.len() + end);
+                            s.out.extend_from_slice(&chunk);
+                        }
                     }
                     if s.out.len() < s.least {
                         continue;
                     }
-                    match &mut s.rows {
-                        Some(rows) => rows.ended(s.out.len()),
-                        None => std::mem::take(&mut s.ended),
+                    match &mut s.ends {
+                        Ends::Object(rows) => rows.ended(s.out.len()),
+                        Ends::At(_) => std::mem::take(&mut s.ended),
                     }
                 }
                 None => {
-                    if let Some(Err(words)) = s.rows.as_ref().map(Rows::finish) {
-                        return Some((Err(refused(words)), s));
+                    if let Ends::Object(rows) = &s.ends {
+                        if let Err(words) = rows.finish() {
+                            return Some((Err(refused(words)), s));
+                        }
                     }
                     s.out.len()
                 }
@@ -366,10 +378,10 @@ pub fn whole_rows(bytes: Pieces, rows: Option<Rows>, least: usize) -> Pieces {
 /// The state `whole_rows` carries from one piece to the next.
 struct Whole {
     input: Pieces,
-    rows: Option<Rows>,
+    ends: Ends,
     /// What isn't given yet.
     out: Vec<u8>,
-    /// Where its last line's end is, for a file of an object a line.
+    /// Where its last row's end is, but for objects that lie anyhow (`Rows::ended`).
     ended: usize,
     least: usize,
     done: bool,
@@ -533,7 +545,7 @@ mod tests {
         for (text, rows) in [(&list, true), (&a_line, true), (&a_line, false)] {
             for (cut, least) in [(1, 0), (7, 100), (64, 100), (1000, 300), (100_000, 300), (64, 100_000)] {
                 let input: Vec<_> = text.as_bytes().chunks(cut).map(|p| Ok(Bytes::copy_from_slice(p))).collect();
-                let pieces: Vec<Bytes> = whole_rows(futures::stream::iter(input).boxed(), rows.then(Rows::new), least).try_collect().await.unwrap();
+                let pieces: Vec<Bytes> = whole_rows(futures::stream::iter(input).boxed(), if rows { Ends::Object(Rows::new()) } else { Ends::line() }, least).try_collect().await.unwrap();
                 assert!(pieces.iter().all(|p| p.starts_with(b"{\"a\"") && p.ends_with(b"}\n")), "cut at {cut}, {least} or more");
                 assert!(pieces[..pieces.len() - 1].iter().all(|p| p.len() + cut + 60 >= least), "cut at {cut}, {least} or more");
                 assert_eq!(pieces.concat(), a_line.as_bytes(), "cut at {cut}, {least} or more");

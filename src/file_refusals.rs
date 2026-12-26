@@ -156,6 +156,22 @@ impl Files {
     fn way(&self, column: &str, t: &str) -> String { format!(", whose type is guessed from the first rows: name it, {}(…, types => {{'{column}': '{t}'}})", self.function) }
 }
 
+/// `e` of a piece of a CSV file that has `lines` lines before it: the line it names is counted from the file's start.
+pub fn further(e: DataFusionError, lines: usize) -> DataFusionError {
+    let DataFusionError::ArrowError(e, trace) = e else { return e };
+    let counted = |words: &str| {
+        let (head, rest) = words.split_once(" line ")?;
+        let tail = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        let line: usize = rest[..rest.len() - tail.len()].parse().ok()?;
+        Some(format!("{head} line {}{tail}", line + lines))
+    };
+    let e = match *e {
+        ArrowError::CsvError(words) => ArrowError::CsvError(counted(&words).unwrap_or(words)),
+        e => e,
+    };
+    DataFusionError::ArrowError(Box::new(e), trace)
+}
+
 /// The type of a list's values, at any depth, or the type itself.
 fn item(t: &DataType) -> &DataType {
     match t {

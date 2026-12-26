@@ -27,6 +27,10 @@ float each went through one that takes every form of them. Nearly every value of
    bucket's stay 16 MB, as each is a request, and so do Parquet's.
 7. **The last streams of a write are encoded on several cores** (`tier::write_until`, `running`): once fewer of them still run than there are cores, as
    a write of fewer streams than cores was from its start. A query whose rows all come out of two of its four parts has only those two to write.
+8. **A file whose records' ends are known only from its start is cut there by one core and read on the others** (`CsvRanges::pieces`): a compressed one,
+   and one whose values hold line ends. The core that inflates it looks for the quotes (`file_shape::Records`) and gives pieces of 1 MB that each end a
+   record. Each is read as a file of its own, the first alone with the header, and they come in their order, so a refusal still counts its line from the
+   file's start. A query with a LIMIT of its own over such a file reads its first rows as before.
 
 ## What it gives
 
@@ -51,6 +55,10 @@ Then points 6 and 7, of the same program with and without them (another hour of 
 | An aggregate of each column | 114 (319) | 90 (313) |
 | The second file into a table | 157 (436) | 138 (434) |
 | A table AS a window over two groups of the first | 380 | 290 |
+
+And point 8, the first file compressed (gzip, 37 MB; zstd) and with a line end in a value:
+
+@@PIECES@@
 
 The reader alone, on one core: the first file's typed records 440 → 250 ms, the second's 365 → 185, long texts 93 → 52, every
 field quoted 130 → 95, a doubled quote in each record 64 → 52.

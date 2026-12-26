@@ -5,9 +5,11 @@
 //! (`Begun`), so a look costs a file no request of its own.
 
 use crate::ext_names::{compression, file_format, Found, Spec, CSV_OPTIONS};
+use crate::json_lines::{whole_rows, Ends};
 use anyhow::Result;
 use bytes::Bytes;
 use datafusion::arrow::datatypes::{DataType, Schema};
+use datafusion::common::config::CsvOptions;
 use datafusion::common::DataFusionError;
 use datafusion::datasource::file_format::csv::CsvFormat;
 use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
@@ -212,9 +214,8 @@ pub struct Syntax {
     pub end: Option<u8>,
 }
 
-/// The syntax a CSV format reads its files with.
-pub fn syntax_of(csv: &CsvFormat) -> Syntax {
-    let o = csv.options();
+/// The syntax a CSV format's options read its files with.
+pub fn syntax_of(o: &CsvOptions) -> Syntax {
     Syntax { quote: o.quote, escape: o.escape.filter(|e| *e != o.quote), delims: vec![o.delimiter], comment: o.comment, end: o.terminator }
 }
 
@@ -222,7 +223,7 @@ pub fn syntax_of(csv: &CsvFormat) -> Syntax {
 fn syntax(state: &SessionState, spec: &Spec) -> Result<Syntax> {
     let format = file_format(spec, state)?;
     let Some(csv) = crate::file_numbers::csv_format(format.as_ref()) else { anyhow::bail!("{} files have no quotes", spec.format) };
-    let mut syntax = syntax_of(csv);
+    let mut syntax = syntax_of(csv.options());
     if delim_of(spec).is_none() {
         syntax.delims = DELIMS.to_vec();
     }
@@ -312,6 +313,9 @@ impl Records {
         }
         end
     }
+
+    /// These records as what cuts a file's text in pieces.
+    pub fn cuts(mut self) -> Ends { Ends::At(Box::new(move |bytes| self.feed(bytes))) }
 }
 
 /// Where `b` first is in `bytes`: a block that hasn't it is passed in one look.
@@ -366,37 +370,11 @@ impl Cut {
     }
 }
 
-/// A CSV file's bytes as they are stored, read as its compression reads them, in `record_pieces`.
+/// A CSV file's bytes as they are stored, read as its compression reads them, in pieces that each end a record. A value over several
+/// lines is one record, so it is never cut in two.
 pub fn pieces_of(stored: BoxStream<'static, DfResult<Bytes>>, csv: &CsvFormat) -> DfResult<BoxStream<'static, DfResult<Bytes>>> {
-    Ok(record_pieces(FileCompressionType::from(csv.options().compression).convert_stream(stored)?, &syntax_of(csv)))
-}
-
-/// `input`'s bytes in pieces that each end a record: a piece is the bytes up to a record's end, and what is left when the input ends
-/// comes last. A value over several lines is one record, so it is never cut in two.
-fn record_pieces(input: BoxStream<'static, DfResult<Bytes>>, syntax: &Syntax) -> BoxStream<'static, DfResult<Bytes>> {
-    let state = (input.fuse(), Records::new(syntax, true), Vec::<u8>::new());
-    stream::try_unfold(state, |(mut input, mut records, mut rest)| async move {
-        loop {
-            let Some(chunk) = input.next().await else {
-                if rest.is_empty() {
-                    return Ok::<_, DataFusionError>(None);
-                }
-                return Ok(Some((Bytes::from(std::mem::take(&mut rest)), (input, records, rest))));
-            };
-            let chunk = chunk?;
-            let Some(k) = records.feed(&chunk) else {
-                rest.extend_from_slice(&chunk);
-                continue;
-            };
-            rest.extend_from_slice(&chunk[..k]);
-            let piece = std::mem::take(&mut rest);
-            rest.extend_from_slice(&chunk[k..]);
-            if !piece.is_empty() {
-                return Ok(Some((Bytes::from(piece), (input, records, rest))));
-            }
-        }
-    })
-    .boxed()
+    let bytes = FileCompressionType::from(csv.options().compression).convert_stream(stored)?;
+    Ok(whole_rows(bytes, Records::new(&syntax_of(csv.options()), true).cuts(), 0))
 }
 
 /// What the sample shows, as the options to write: the delimiter, when none is given and a trial reads two columns or more, else a
@@ -757,11 +735,15 @@ mod tests {
         let syntax = Syntax { quote: b'"', escape: None, delims: vec![b','], comment: None, end: None };
         let text: &[u8] = b"a,\"x\ny\"\nb,\"5\" pipe\"\r\n\"q\"\"\n\",c\n# not\n";
         for size in [1, 2, 7, text.len()] {
-            let chunks: Vec<DfResult<Bytes>> = text.chunks(size).map(|c| Ok(Bytes::copy_from_slice(c))).collect();
-            let pieces: Vec<Bytes> = record_pieces(stream::iter(chunks).boxed(), &syntax).try_collect().await.unwrap();
-            assert_eq!(pieces.concat(), text.to_vec(), "chunks of {size}");
-            for (k, piece) in pieces.iter().enumerate() {
-                assert_eq!(Records::new(&syntax, k == 0).feed(piece), Some(piece.len()), "piece {k} of chunks of {size}");
+            let chunks: Vec<Bytes> = text.chunks(size).map(Bytes::copy_from_slice).collect();
+            for least in [0, 12] {
+                let ends = Records::new(&syntax, true).cuts();
+                let pieces: Vec<Bytes> = whole_rows(stream::iter(chunks.clone()).map(Ok).boxed(), ends, least).map(Result::unwrap).collect().await;
+                assert_eq!(pieces.concat(), text.to_vec(), "chunks of {size}");
+                for (k, piece) in pieces.iter().enumerate() {
+                    assert_eq!(Records::new(&syntax, k == 0).feed(piece), Some(piece.len()), "piece {k} of chunks of {size}");
+                    assert!(piece.len() >= least || k + 1 == pieces.len(), "piece {k} of chunks of {size}, {least} or more");
+                }
             }
         }
     }
@@ -790,6 +772,41 @@ mod tests {
         let files = [("a.csv", b"\"x\",y\n5\" pipe,2\n".to_vec()), ("b.csv", b"y,x\n3,z\n".to_vec())];
         let (names, _, read) = read_as("csv", &files, &[("union_by_name", "true")]).await;
         assert_eq!((names.as_str(), read.as_str()), ("x y", "5\" pipe,2 z,3"));
+    }
+
+    /// A compressed file of 4 MB is read in pieces, each a file of its own: every row once, in order, with values over several lines, and
+    /// the header read once. A row with too many values is refused by its line in the whole file.
+    #[tokio::test]
+    async fn a_compressed_file_is_read_in_pieces() {
+        let rows_of = |bad: Option<usize>| -> Vec<String> {
+            let row = |i: usize| match i % 7 {
+                _ if Some(i) == bad => format!("{i},x,one too many"),
+                0 => format!("{i},\"a\n{i}\"\"b\""),
+                _ => format!("{i},{}", "p".repeat(60 + i % 50)),
+            };
+            (0..45_000).map(row).collect()
+        };
+        let packed = |rows: &[String]| {
+            let text = format!("id,text\n{}\n", rows.join("\n"));
+            assert!(text.len() > 3 * MB);
+            let mut gz = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+            std::io::Write::write_all(&mut gz, text.as_bytes()).unwrap();
+            [("x.csv.gz", gz.finish().unwrap()), ("x.csv.zst", zstd::encode_all(text.as_bytes(), 1).unwrap())]
+        };
+        let good = rows_of(None);
+        let want: Vec<String> = good.iter().map(|r| r.replace("\"\"", "?").replace('"', "").replace('?', "\"")).collect();
+        for (name, bytes) in packed(&good) {
+            let (names, types, read) = frame_in(&SessionContext::new(), "csv", &[(name, bytes)], &[]).await.unwrap();
+            assert_eq!((names.as_str(), types.as_str()), ("id text", "Int64 Utf8"), "{name}");
+            assert!(rows(read.clone()).await.unwrap() == want.join(" "), "{name}");
+            assert_eq!(rows(read.limit(0, Some(2)).unwrap()).await.unwrap(), want[..2].join(" "), "{name}");
+        }
+        for (name, bytes) in packed(&rows_of(Some(40_000))) {
+            let read = frame_in(&SessionContext::new(), "csv", &[(name, bytes)], &[]).await.unwrap().2;
+            let refused = rows(read).await.unwrap_err().to_string();
+            // (the header's line, the 40,000 rows before it, and its own)
+            assert!(refused.contains("incorrect number of fields for line 40002, expected 2 got") && refused.contains(name), "{refused}");
+        }
     }
 
     /// A file of 12 MB whose values hold line ends only past its first 5 MB is read in ranges, one of which would cut such a value: it is

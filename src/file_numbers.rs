@@ -11,6 +11,7 @@ use datafusion::arrow::json::reader::{infer_json_schema, Decoder};
 use datafusion::arrow::json::ReaderBuilder;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::Session;
+use datafusion::common::config::CsvOptions;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::Statistics;
@@ -20,12 +21,13 @@ use datafusion::datasource::file_format::csv::CsvFormat;
 use datafusion::datasource::file_format::json::{JsonDecoder, JsonFormat};
 use datafusion::datasource::file_format::FileFormat;
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::{FileOpenFuture, FileOpener, FileScanConfig, FileScanConfigBuilder, FileSinkConfig, FileSource};
+use datafusion::datasource::physical_plan::{CsvSource, FileOpenFuture, FileOpener, FileScanConfig, FileScanConfigBuilder, FileSinkConfig, FileSource};
 use datafusion::datasource::projection::{ProjectionOpener, SplitProjection};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion::object_store::memory::InMemory;
 use datafusion::object_store::path::Path;
 use datafusion::object_store::{CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult};
 use datafusion::physical_expr::projection::ProjectionExprs;
@@ -35,12 +37,13 @@ use datafusion::physical_plan::{DisplayFormatType, ExecutionPlan, PhysicalExpr};
 use datafusion_datasource::boundary_stream::AlignedBoundaryStream;
 use datafusion_datasource::decoder::{deserialize_stream, DecoderDeserializer};
 use crate::codes::Coded;
-use crate::file_shape::{syntax_of, Cut, Syntax};
-use crate::file_refusals::{Files, Said, Unread, LINES_IN_VALUES};
-use crate::json_lines::{lines, whole_rows, Pieces, Rows};
+use crate::file_shape::{syntax_of, Cut, Records};
+use crate::file_refusals::{further, Files, Said, Unread, LINES_IN_VALUES};
+use crate::json_lines::{lines, whole_rows, Ends, Pieces, Rows};
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
+use std::future::Future;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -266,39 +269,48 @@ impl FileOpener for Opener {
             let columns = files.columns.clone();
             let decoder = move || ReaderBuilder::new(columns.clone()).with_coerce_primitive(true).with_strict_mode(strict).with_batch_size(rows).build_decoder();
             let rows = match whole || compression != FileCompressionType::UNCOMPRESSED {
-                true => decoded_beside(whole_rows(bytes, whole.then(Rows::new), PIECE), decoder),
-                false => deserialize_stream(bytes.fuse(), DecoderDeserializer::new(JsonDecoder::new(decoder()?))),
+                true => {
+                    let ends = if whole { Ends::Object(Rows::new()) } else { Ends::line() };
+                    read_beside(whole_rows(bytes, ends, PIECE), move |_, piece| {
+                        let decoder = decoder.clone();
+                        async move { decoded(piece, decoder()?) }
+                    })
+                }
+                false => deserialize_stream(bytes.fuse(), DecoderDeserializer::new(JsonDecoder::new(decoder()?))).map_err(DataFusionError::from).boxed(),
             };
-            Ok(rows.map_err(move |e| files.refused(e.into(), &name, false)).boxed())
+            Ok(rows.map_err(move |e| files.refused(e, &name, false)).boxed())
         }))
     }
 }
 
-/// The bytes of a file decoded together, where its text can only be gone through from its start: a list, or a compressed file.
+/// The bytes of a file read together, where its text can only be gone through from its start: a list, a compressed file, or a CSV file
+/// whose values hold line ends.
 const PIECE: usize = 1 << 20;
 
-/// The rows of `pieces`, each some whole rows of a file, in their order. Whoever goes through the file's text is one core, so the pieces
-/// are decoded on the others, one a core at most.
-fn decoded_beside(pieces: Pieces, decoder: impl Fn() -> std::result::Result<Decoder, ArrowError> + Clone + Send + 'static) -> BoxStream<'static, std::result::Result<RecordBatch, ArrowError>> {
-    let decoded = pieces.map(move |piece| {
-        let decoder = decoder.clone();
-        let rows = move |mut piece: Bytes| -> std::result::Result<Vec<RecordBatch>, ArrowError> {
-            let (mut decoder, mut rows) = (decoder()?, vec![]);
-            loop {
-                let used = decoder.decode(&piece)?;
-                bytes::Buf::advance(&mut piece, used);
-                match decoder.flush()? {
-                    Some(batch) => rows.push(batch),
-                    None => return Ok(rows),
-                }
-            }
-        };
-        async move {
-            let piece = piece.map_err(ArrowError::from)?;
-            SpawnedTask::spawn(async move { rows(piece) }).join_unwind().await.map_err(|e| ArrowError::from_external_error(Box::new(e)))?
-        }
+/// The rows `read` finds in `pieces`, each some whole rows of a file, in their order. Whoever goes through the file's text is one core,
+/// so the pieces are read on the others, one a core at most.
+fn read_beside<F>(pieces: Pieces, read: impl Fn(usize, Bytes) -> F + Send + 'static) -> BoxStream<'static, Result<RecordBatch>>
+where
+    F: Future<Output = Result<Vec<RecordBatch>>> + Send + 'static,
+{
+    let read = pieces.enumerate().map(move |(at, piece)| {
+        let rows = piece.map(|piece| SpawnedTask::spawn(read(at, piece)));
+        async move { rows?.join_unwind().await.map_err(|e| DataFusionError::External(Box::new(e)))? }
     });
-    decoded.buffered(crate::env::cores()).map_ok(|rows| futures::stream::iter(rows.into_iter().map(Ok))).try_flatten().boxed()
+    read.buffered(crate::env::cores()).map_ok(|rows| futures::stream::iter(rows.into_iter().map(Ok))).try_flatten().boxed()
+}
+
+/// The rows of `piece`, some whole objects.
+fn decoded(mut piece: Bytes, mut decoder: Decoder) -> Result<Vec<RecordBatch>> {
+    let mut rows = vec![];
+    loop {
+        let used = decoder.decode(&piece)?;
+        bytes::Buf::advance(&mut piece, used);
+        match decoder.flush()? {
+            Some(batch) => rows.push(batch),
+            None => return Ok(rows),
+        }
+    }
 }
 
 /// DataFusion's CSV format, its files read by `CsvText`: the same reads, with each range of a file read through `Checked`.
@@ -345,28 +357,33 @@ impl FileFormat for Csv {
         self.format.create_writer_physical_plan(input, state, conf, order).await
     }
 
-    fn file_source(&self, table: TableSchema) -> Arc<dyn FileSource> { Arc::new(CsvText { inner: self.format.file_source(table), syntax: syntax_of(&self.format), said: self.said.clone() }) }
+    fn file_source(&self, table: TableSchema) -> Arc<dyn FileSource> { Arc::new(CsvText { inner: self.format.file_source(table), options: self.format.options().clone(), said: self.said.clone() }) }
 }
 
-/// A CSV file's `FileSource`: DataFusion's (`inner`, a `CsvSource`) for each method it has, but a range of a file is read through `Checked`.
+/// A CSV file's `FileSource`: DataFusion's (`inner`, a `CsvSource`) for each method it has, but a range of a file is read through
+/// `Checked`, and a file that has no ranges in pieces (`CsvRanges::pieces`).
 #[derive(Clone)]
 struct CsvText {
     inner: Arc<dyn FileSource>,
-    syntax: Syntax,
+    options: CsvOptions,
     said: Said,
 }
 
 impl CsvText {
-    fn wrap(&self, inner: Arc<dyn FileSource>) -> Arc<dyn FileSource> { Arc::new(CsvText { inner, syntax: self.syntax.clone(), said: self.said.clone() }) }
+    fn wrap(&self, inner: Arc<dyn FileSource>) -> Arc<dyn FileSource> { Arc::new(CsvText { inner, options: self.options.clone(), said: self.said.clone() }) }
 }
 
 impl FileSource for CsvText {
     fn create_file_opener(&self, store: Arc<dyn ObjectStore>, conf: &FileScanConfig, partition: usize) -> Result<Arc<dyn FileOpener>> {
         let whole = self.inner.create_file_opener(store.clone(), conf, partition)?;
-        // (of the settings the opener reads the compression alone: the scan's list of files isn't copied for it)
-        let conf = FileScanConfigBuilder::new(conf.object_store_url.clone(), conf.file_source.clone()).with_file_compression_type(conf.file_compression_type).build();
+        let compression = conf.file_compression_type;
+        // (a query of so many rows and no more is better off with the first ones alone)
+        let pieces = conf.limit.is_none() && (compression.is_compressed() || !self.inner.supports_repartitioning());
+        // (of the settings the opener reads the compression alone, and neither a range nor a piece has one: the scan's list of files isn't
+        // copied for it)
+        let conf = FileScanConfigBuilder::new(conf.object_store_url.clone(), conf.file_source.clone()).build();
         let files = Files { function: "read_csv", columns: self.inner.table_schema().file_schema().clone(), said: self.said.clone() };
-        Ok(Arc::new(CsvRanges { source: self.clone(), store, conf, partition, whole, files }))
+        Ok(Arc::new(CsvRanges { source: self.clone(), store, conf: Arc::new(conf), partition, whole, pieces: pieces.then_some(compression), files }))
     }
 
     fn table_schema(&self) -> &TableSchema { self.inner.table_schema() }
@@ -394,14 +411,54 @@ fn name_of(file: &PartitionedFile) -> String { file.object_meta.location.filenam
 /// Whether a file is read by a range of its bytes that ends before the file does.
 fn cut(file: &PartitionedFile) -> bool { file.range.as_ref().is_some_and(|r| (r.end as u64) < file.object_meta.size) }
 
-/// Opens a CSV scan's files as DataFusion does (`whole`), and one that is `cut` through a store of its own, `Checked`.
+/// Opens a CSV scan's files as DataFusion does (`whole`), one that is `cut` through a store of its own, `Checked`, and one that can't
+/// be cut before its text is gone through in `pieces`, with the compression its bytes have.
 struct CsvRanges {
     source: CsvText,
     store: Arc<dyn ObjectStore>,
-    conf: FileScanConfig,
+    conf: Arc<FileScanConfig>,
     partition: usize,
     whole: Arc<dyn FileOpener>,
+    pieces: Option<FileCompressionType>,
     files: Files,
+}
+
+impl CsvRanges {
+    /// The rows of a file whose records' ends are known only by going through its text from its start. One core does, and the others read
+    /// what lies between them, each piece as a file of its own, of which the first alone has the header.
+    fn pieces(&self, file: PartitionedFile, compression: FileCompressionType) -> Result<FileOpenFuture> {
+        let Some(first) = self.source.inner.downcast_ref::<CsvSource>() else {
+            return Err(DataFusionError::Internal("a CSV file is read by a CsvSource".to_string()));
+        };
+        let header = first.has_header();
+        let later = first.clone().with_csv_options(CsvOptions { has_header: Some(false), ..self.source.options.clone() });
+        let sources: [Arc<dyn FileSource>; 2] = [self.source.inner.clone(), Arc::new(later)];
+        let ends = Records::new(&syntax_of(&self.source.options), true).cuts();
+        let (store, conf, partition, files, name) = (self.store.clone(), self.conf.clone(), self.partition, self.files.clone(), name_of(&file));
+        Ok(Box::pin(async move {
+            let bytes = crate::buckets::streamed(store.get(&file.object_meta.location).await?);
+            let bytes = compression.convert_stream(bytes.map_err(DataFusionError::from).boxed())?;
+            let rows = read_beside(whole_rows(bytes, ends, PIECE), move |at, piece| {
+                let (source, conf, mut file, store) = (sources[at.min(1)].clone(), conf.clone(), file.clone(), InMemory::new());
+                (file.object_meta.size, file.range) = (piece.len() as u64, None);
+                async move {
+                    store.put(&file.object_meta.location, piece.into()).await?;
+                    source.create_file_opener(Arc::new(store), &conf, partition)?.open(file)?.await?.try_collect().await
+                }
+            });
+            // (Arrow counts the lines of a piece from its start: those before it are added)
+            let mut lines = 0;
+            Ok(rows
+                .map(move |rows| match rows {
+                    Ok(rows) => {
+                        lines += rows.num_rows() + usize::from(header && lines == 0);
+                        Ok(rows)
+                    }
+                    Err(e) => Err(files.refused(further(e, lines), &name, false)),
+                })
+                .boxed())
+        }))
+    }
 }
 
 impl FileOpener for CsvRanges {
@@ -409,10 +466,13 @@ impl FileOpener for CsvRanges {
         let (files, name, inside) = (self.files.clone(), name_of(&file), file.range.as_ref().is_some_and(|r| r.start > 0));
         let open = match file.range.as_ref().filter(|r| cut(&file) && r.start < r.end) {
             Some(r) => {
-                let range = Arc::new(Mutex::new(Cut::new(&self.source.syntax, r.start as u64, r.end as u64)));
+                let range = Arc::new(Mutex::new(Cut::new(&syntax_of(&self.source.options), r.start as u64, r.end as u64)));
                 self.source.inner.create_file_opener(Arc::new(Checked { inner: self.store.clone(), range }), &self.conf, self.partition)?.open(file)?
             }
-            None => self.whole.open(file)?,
+            None => match self.pieces {
+                Some(compression) => return self.pieces(file, compression),
+                None => self.whole.open(file)?,
+            },
         };
         Ok(open.map_ok(move |rows| rows.map_err(move |e| files.refused(e, &name, inside)).boxed()).boxed())
     }
