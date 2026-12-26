@@ -28,7 +28,7 @@ own (`Nested`: lists, structs, doubles with both zeros) by a join on those, a `m
 UNION ALL; one in twelve of the rest joins tables of its own by their columns' names (`Named`: USING, NATURAL); one in twenty of those left reads a child and its parent held by a FOREIGN KEY (`Linked`), and one in twelve of what is then left has a clause of an installed extension's (`Claused`). One in four, none of
 `Nested`'s, is written to Pondra in random letters (`lettered`). A disagreement is kept with its query and both answers.
 """
-import argparse, datetime, decimal, io, json, os, random, re, sys, time
+import argparse, datetime, decimal, io, json, os, random, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -436,7 +436,10 @@ def main():
     over = lambda: stats["queries"] >= A.queries or (A.secs and time.time() - t0 >= A.secs)
     while not over():
         lake = harness.new_lake()
-        nodes = [harness.Node(lake, A.port + i, env={"PONDRA_ALLOW_UNSIGNED_EXTENSIONS": "true"}).start() for i in range(A.nodes)]
+        # (by a node of its own on the lake's folder: one that is served reads no path of its disk for a client)
+        unsigned = {"PONDRA_ALLOW_UNSIGNED_EXTENSIONS": "true"}
+        subprocess.run([harness.BIN, "sql", "--dir", lake, Claused.INSTALL], env={**os.environ, **unsigned}, check=True, capture_output=True, timeout=120)
+        nodes = [harness.Node(lake, A.port + i, env=unsigned).start() for i in range(A.nodes)]
         duck = duckdb.connect()
         try:
             if A.nodes > 1:
@@ -449,7 +452,6 @@ def main():
             made = list(g.by_key(tables, made))
             for s in made:
                 harness.call(A.port, "POST", "/sql", s.encode())
-            harness.call(A.port, "POST", "/sql", Claused.INSTALL.encode())
             for _ in range(min(A.every, A.queries - stats["queries"])):
                 if over():
                     break

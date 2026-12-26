@@ -26889,7 +26889,7 @@ def extensions():
         q("CREATE TABLE seen (who TEXT, n BIGINT)")
         q(f"INSERT INTO seen {visits}", 2)
         listed = q("SELECT statement FROM pondra.statements WHERE extension = 'sessions' ORDER BY 1", 1)
-        spread = until(lambda: json.loads(call(A.port + 1, "POST", "/sql?spread=1", visits, admin)), wanted, 15)
+        spread = q(visits, 1, 1)
         checks["a clause spread over three nodes and one in an INSERT asked of a follower answer the SQL they mean, and pondra.statements lists it"] = \
             spread == wanted and q("SELECT who, n FROM seen ORDER BY who") == wanted and {"statement": "… SESSIONIZE …"} in listed
         q("UNINSTALL sessions", 2)
@@ -26975,7 +26975,7 @@ def extensions():
         e = refused("SELECT word_count('a b') AS n", 2)
         checks["a node without PONDRA_ALLOW_UNSIGNED_EXTENSIONS runs no extension another node installed (0A000)"] = "0A000" in e and "PONDRA_ALLOW_UNSIGNED_EXTENSIONS" in e
         # (a clause is read on the node asked, before its write goes to the leader: a leader that may load no extension still writes it)
-        q(f"INSTALL sessions FROM '{fixtures}/sessions-0.1.wasm'")
+        q(f"SET ack = 'durable'; INSTALL sessions FROM '{fixtures}/sessions-0.1.wasm'")  # (in the bucket: every node is killed next)
         for n in nodes:
             n.kill()
         nodes[0] = Node(lake, A.port, env={k: v for k, v in env.items() if k != "PONDRA_ALLOW_UNSIGNED_EXTENSIONS"}, admin_token="a", read_token="rtok").start()

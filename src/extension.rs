@@ -886,8 +886,8 @@ pub fn files(catalog: &std::collections::BTreeMap<String, bytes::Bytes>) -> Vec<
     records.filter_map(|(k, v)| Some((k.strip_prefix("xt/")?, serde_json::from_slice::<Installed>(v).ok()?))).map(|(name, r)| file_key(name, &r.version, &r.sha256)).collect()
 }
 
-/// The installed extensions as the catalog last read them, with the catalog version they were read at: one lake, one entry
-/// (`listed`), and the words of their clauses (`clauses`), picked out as they are read, since every statement asks for those.
+/// The installed extensions as the catalog last read them, with the last commit before it that wrote more than rows (`moved`):
+/// one lake, one entry (`listed`), and the words of their clauses (`clauses`), picked out as they are read, since every statement asks for those.
 #[cfg(feature = "lake")]
 #[derive(Default)]
 pub struct Listed(crate::lake_state::ByVersion<Arc<Read>>);
@@ -907,16 +907,30 @@ impl crate::lake_state::LakeState for Listed {
     fn make() -> Self { Listed::default() }
 }
 
-/// The installed extensions with their records, by name: read again only after a commit, as `routines::listed` is (every
-/// query asks, some twice).
+/// The installed extensions with their records, by name: read again only after a commit that wrote more than rows (`moved`),
+/// since every query asks, some twice.
 #[cfg(feature = "lake")]
 pub async fn listed(lake: &Lake) -> Result<Vec<(String, Installed)>> { Ok(read(lake).await?.all.clone()) }
+
+/// The last commit that changed anything but tables' entries and rows, an extension's record among it (`Catalog::rest`): what `Listed`
+/// is kept by, so a commit of rows reads it no more. None where a read may not see that commit yet, or the version isn't known.
+#[cfg(feature = "lake")]
+fn moved(lake: &Lake) -> Option<u64> {
+    let at = lake.cat.version()?;
+    Some(lake.cat.rest()).filter(|rest| *rest <= at)
+}
+
+/// Is it known, without a wait, that no installed extension has a clause? What each statement asks first (`clauses.rs`).
+#[cfg(feature = "lake")]
+pub(crate) fn no_clauses(lake: &Lake) -> bool {
+    lake.state::<Listed>().ok().and_then(|seen| seen.0.at(moved(lake)?)).is_some_and(|r| r.clauses.is_empty())
+}
 
 /// `listed`, shared rather than copied, with the clauses' words.
 #[cfg(feature = "lake")]
 pub(crate) async fn read(lake: &Lake) -> Result<Arc<Read>> {
     let seen = lake.state::<Listed>()?;
-    seen.0.get(lake.cat.version(), || async {
+    seen.0.get(moved(lake), || async {
         let all: Vec<(String, Installed)> = lake.cat.scan::<Installed>("xt/", "xt0").await?.into_iter().map(|(k, v)| (k["xt/".len()..].to_string(), v)).collect();
         let words = all.iter().enumerate().flat_map(|(i, (_, r))| r.clauses.iter().map(move |c| (c.word.clone(), i)));
         let clauses = words.filter(|(w, _)| crate::clauses::reserved(w).is_none()).collect();

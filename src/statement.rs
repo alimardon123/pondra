@@ -215,7 +215,11 @@ async fn ran_body(app: &App, mut req: Request, how: How<'_>, who: Who, takes: Ta
         return Ok(Ran::Plain(Some(answer)));
     }
     // (the clauses of the installed extensions, read into Pondra's SQL: a text the Postgres door read already is not read again)
-    let as_sent = read_clauses(app, &mut req, &who, how.read.is_none()).await? && as_sent;
+    // (known at once where there is none, and boxed where there is: held inline, its future is copied with every statement's)
+    let as_sent = match crate::extension::no_clauses(&app.lake) {
+        true => as_sent,
+        false => Box::pin(read_clauses(app, &mut req, &who, how.read.is_none())).await? && as_sent,
+    };
     // (in a transaction with the values sent apart: read by its text as it was sent, whatever they are, not once for each)
     let valued = !req.params.is_empty() && req.tables.is_empty() && req.views.is_empty(); // (with no rows or frames of its own)
     if valued && may_point_in_txn(app, &req.sql, &how, takes, &who.scope) {
