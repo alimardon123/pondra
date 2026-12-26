@@ -144,7 +144,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             order: 7,
             words: vec!["percent", "tablesample", "struct", "materialized", "filter", "tblproperties", "top", "like", "ilike", "similar", "value", "using", "nothing"],
             // (an INSERT with an alias, not each INSERT: a hook's trigger has its text parsed once more, a bulk INSERT's too)
-            marks: vec![&["%"], &["insert", "into", crate::passes::NAME, "as"], &["insert", "into", "table", crate::passes::NAME, "as"]],
+            marks: vec![&["%"], &["reset", "time"], &["insert", "into", crate::passes::NAME, "as"], &["insert", "into", "table", crate::passes::NAME, "as"]],
             literals: true,
             run: Run::Parse(Parse {
                 claims: "spelled",
@@ -160,6 +160,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                     "SELECT sum(CASE value WHEN 3 THEN 1 ELSE 0 END) AS n FROM range(0, 5)",
                     "INSERT INTO t AS x (id, n) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = x.n + excluded.n",
                     "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND s.v IS NULL THEN DO NOTHING WHEN MATCHED THEN DELETE",
+                    "RESET TIME ZONE",
                 ],
                 hook: Hook::Statement(respelled),
             }),
@@ -414,11 +415,10 @@ const SHORT_LOOK: usize = 4 << 10;
 
 /// A select's alias read in its WHERE, or a DELETE's or UPDATE's table with one, or a name a select's list gives twice.
 fn regex_aliases(sql: &str) -> bool {
-    alias_in_where(sql) || alias_after_table(sql) || alias_later_in_list(sql) || alias_twice(sql)
+    alias_read_again(sql) || alias_after_table(sql) || alias_twice(sql)
 }
 
-/// Whether a name given with AS is a word again in `sql`. True for every text that `alias_in_where`, `alias_later_in_list` or
-/// `alias_twice` says yes to, when the text has no quoted name: each of those looks reads the name after an AS and finds it
+/// Whether a name given with AS is a word again in `sql`. True for every text that `alias_read_again` or `alias_twice` says yes to, when the text has no quoted name: each of those looks reads the name after an AS and finds it
 /// as a word elsewhere. (Non-ASCII text is true too: `(?i)` folds `ſ` and the Kelvin sign onto `s` and `k`, so an AS of
 /// the regex may be a word of none here.)
 fn as_name_met_again(sql: &str) -> bool {
@@ -436,7 +436,7 @@ fn as_name_met_again(sql: &str) -> bool {
     names.iter().any(|&n| ascii_words(sql).filter(|w| w.eq_ignore_ascii_case(n)).take(2).count() == 2)
 }
 
-/// The words of `sql` as `[A-Za-z_][A-Za-z0-9_]*` finds them (`alias_in_where`'s): a byte that is not an ASCII letter or
+/// The words of `sql` as `[A-Za-z_][A-Za-z0-9_]*` finds them (`alias_twice`'s): a byte that is not an ASCII letter or
 /// `_` is no start, and a non-ASCII byte ends a word.
 fn ascii_words<'a>(sql: &'a str) -> impl Iterator<Item = &'a str> {
     let mut i = 0;
@@ -484,26 +484,47 @@ fn alias_twice(sql: &str) -> bool {
     })
 }
 
-/// Whether a name given with AS is a word again after it, before the next FROM: a select's alias read by a later item.
-fn alias_later_in_list(sql: &str) -> bool {
-    static AS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bas\s+([a-z_][a-z0-9_]*)").expect("a regex"));
-    static FROM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bfrom\b").expect("a regex"));
-    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z_][A-Za-z0-9_]*").expect("a regex"));
-    AS.captures_iter(sql).any(|c| {
-        let (name, end) = (c.get(1).map_or("", |m| m.as_str()), c.get(0).map_or(0, |m| m.end()));
-        let until = FROM.find(&sql[end..]).map_or(sql.len(), |f| end + f.start());
-        WORD.find_iter(&sql[end..until]).any(|w| w.as_str().eq_ignore_ascii_case(name))
-    })
-}
-
-/// Whether a name given with `AS` comes up again after a WHERE (a select's alias it may use).
-fn alias_in_where(sql: &str) -> bool {
-    static WHERE: crate::text::Look = crate::text::Look::new(&["where"], || Regex::new(r"(?i)\bwhere\b").expect("a regex"));
-    static AS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bas\s+([a-z_][a-z0-9_]*)").expect("a regex"));
-    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z_][A-Za-z0-9_]*").expect("a regex"));
-    let Some(w) = WHERE.find(sql) else { return false };
-    let named: Vec<&str> = AS.captures_iter(&sql[..w.start()]).filter_map(|c| c.get(1)).map(|m| m.as_str()).collect();
-    !named.is_empty() && WORD.find_iter(&sql[w.end()..]).any(|m| named.iter().any(|n| n.eq_ignore_ascii_case(m.as_str())))
+/// Whether a name given with AS, in quotes or not, is read again where a select may read its own alias: after it in the same
+/// list, or in that select's WHERE (`later_aliases`, `aliases`). One walk over the text's words, which knows the parentheses it is
+/// in: a subquery's FROM doesn't end the list it is an item of. A name after a dot is a column of what stands before it.
+fn alias_read_again(sql: &str) -> bool {
+    static AS: crate::text::Look = crate::text::Look::new(&["select"], || Regex::new(r#"(?i)\bas\s+["a-z_]"#).expect("a regex"));
+    // (strings and comments are read whole, so that no word or parenthesis in them counts)
+    static WORDS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?s)[Ee]'(?:[^'\\]|\\.)*'|'[^']*'|--[^\n]*|/\*.*?\*/|"(?:[^"]|"")*"|[A-Za-z_][A-Za-z0-9_]*|[()]"#).expect("a regex")
+    });
+    if !AS.is_match(sql) {
+        return false;
+    }
+    // (of the text and of each parenthesis open: the names its select's list has given, and whether they are read where the walk is)
+    let mut open: Vec<(HashSet<String>, bool)> = vec![(HashSet::new(), true)];
+    let (mut named, mut distinct) = (false, false);
+    for m in WORDS.find_iter(sql) {
+        let word = m.as_str();
+        let is = |w: &str| word.eq_ignore_ascii_case(w);
+        match word.as_bytes()[0] {
+            b'(' => open.push((HashSet::new(), true)),
+            b')' if open.len() > 1 => _ = open.pop(),
+            b')' | b'\'' | b'-' | b'/' => {}
+            _ if word.ends_with('\'') => {} // (an E'…' string)
+            _ => {
+                let name = || word.trim_matches('"').to_lowercase();
+                let here = open.last_mut().expect("the text's own");
+                match () {
+                    _ if named => _ = here.0.insert(name()),
+                    _ if is("as") => {}
+                    _ if is("select") => here.0.clear(),
+                    _ if is("where") => here.1 = true,
+                    _ if is("from") => here.1 &= distinct, // (`x IS DISTINCT FROM y` ends no list)
+                    _ if sql[..m.start()].ends_with('.') => {}
+                    _ if open.iter().any(|(names, read)| *read && !names.is_empty() && names.contains(&name())) => return true,
+                    _ => {}
+                }
+                (named, distinct) = (!named && is("as"), is("distinct"));
+            }
+        }
+    }
+    false
 }
 
 /// Whether a DELETE or UPDATE's table has an alias (`UPDATE t AS u`, `UPDATE t u`, `DELETE FROM t AS d`): the statement's, or, where
@@ -1406,6 +1427,7 @@ fn using_sample(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Par
 ///   it is.
 /// - Postgres's `INSERT INTO t AS x …` (`insert_alias`).
 /// - A `MERGE`'s `WHEN … THEN DO NOTHING`, Postgres's and DuckDB's: `nothing_done`.
+/// - Postgres's `RESET TIME ZONE`: `RESET timezone`.
 ///
 /// The statement's own tokens are kept wherever the spelling keeps them, so an error points into the text. A statement
 /// generic reads as its tokens stand is left as generic reads it (`Rest::generic_reads`), whatever the forms in it: that
@@ -1415,6 +1437,9 @@ fn respelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Parser
     use Keyword as K;
     let r = Rest::of(p);
     let mut edits = nothing_done(&r);
+    if r.named(0, "reset") && r.named(1, "time") && r.named(2, "zone") {
+        edits.push(r.splice(1, 3, vec![Piece::Text("timezone".into())]));
+    }
     let word = |i: usize| matches!(r.token(i), Token::Word(w) if w.quote_style.is_none());
     // (where a `%` ends a share, not a remainder: the statement's end, a bracket's, or a clause after it)
     let ends = |k: usize, clauses: &[Keyword]| matches!(r.token(k), Token::EOF | Token::SemiColon | Token::RParen) || clauses.iter().any(|&c| r.is(k, c));
@@ -5179,12 +5204,12 @@ fn star(o: &WildcardAdditionalOptions, cols: impl IntoIterator<Item = (String, E
     }).collect())
 }
 
-/// The select's aliases its WHERE names (DuckDB lets a WHERE use them): alias → expression,
-/// leaving out an alias that is the column of its name.
+/// The select's aliases its WHERE names (DuckDB lets a WHERE use them): alias → expression, leaving out an alias that is the
+/// column of its name. A name in quotes is that spelling, one without is in lower case (`text::ident`), here as everywhere.
 fn aliases(s: &Select) -> HashMap<String, Expr> {
     let Some(w) = &s.selection else { return HashMap::new() };
     let named: HashMap<String, &Expr> = s.projection.iter().filter_map(|i| match i {
-        SelectItem::ExprWithAlias { expr, alias } if !matches!(expr, Expr::Identifier(i) if i.value.eq_ignore_ascii_case(&alias.value)) => Some((alias.value.to_lowercase(), expr)),
+        SelectItem::ExprWithAlias { expr, alias } if !matches!(expr, Expr::Identifier(i) if ident(i) == ident(alias)) => Some((ident(alias), expr)),
         _ => None,
     }).collect();
     if named.is_empty() {
@@ -5193,8 +5218,8 @@ fn aliases(s: &Select) -> HashMap<String, Expr> {
     let mut used = HashMap::new();
     let _ = crate::walk::visit_expressions(w, |e| {
         if let Expr::Identifier(i) = e {
-            if let Some(x) = named.get(&i.value.to_lowercase()).filter(|_| i.quote_style.is_none()) {
-                used.insert(i.value.to_lowercase(), (*x).clone());
+            if let Some((name, x)) = named.get_key_value(&ident(i)) {
+                used.insert(name.clone(), (*x).clone());
             }
         }
         ControlFlow::<()>::Continue(())
@@ -5202,8 +5227,6 @@ fn aliases(s: &Select) -> HashMap<String, Expr> {
     used
 }
 
-/// A WHERE naming the select's aliases: each name the FROM has no column of becomes its
-/// expression (a column of that name wins, as in DuckDB). Subqueries in it keep their own names.
 /// Whether an item of a SELECT list reads the alias of an item before it (DuckDB's `SELECT x + 1 AS a, a * 2 AS b`).
 fn later_aliases(s: &Select) -> bool {
     let mut named: Vec<String> = Vec::new();
@@ -5216,13 +5239,13 @@ fn later_aliases(s: &Select) -> bool {
             return true;
         }
         if let SelectItem::ExprWithAlias { alias, .. } = item {
-            named.push(alias.value.to_lowercase());
+            named.push(ident(alias));
         }
     }
     false
 }
 
-/// The plain names an expression reads outside its subqueries, in lower case.
+/// The plain names an expression reads outside its subqueries.
 fn shallow_names(e: &Expr) -> Vec<String> {
     struct Names(Vec<String>, usize);
     impl Visitor for Names {
@@ -5237,9 +5260,7 @@ fn shallow_names(e: &Expr) -> Vec<String> {
         }
         fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
             if let (0, Expr::Identifier(i)) = (self.1, e) {
-                if i.quote_style.is_none() {
-                    self.0.push(i.value.to_lowercase());
-                }
+                self.0.push(ident(i));
             }
             ControlFlow::Continue(())
         }
@@ -5275,16 +5296,26 @@ fn lateral(s: &mut Select, cols: &[Column]) {
             put(&named, e);
         }
         if let SelectItem::ExprWithAlias { expr, alias } = item {
-            if !cols.iter().any(|c| c.name.eq_ignore_ascii_case(&alias.value)) {
-                named.insert(alias.value.to_lowercase(), expr.clone());
+            let name = ident(alias);
+            if !hidden(&name, expr, cols) {
+                named.insert(name, expr.clone());
             }
         }
     }
 }
 
+/// Whether the name `alias`, given to `e`, reads a column of `cols` and not `e`: one of that name in any letters wins, as in
+/// DuckDB, but where `e` is that very column under a name of other letters (`SELECT id AS "ID" … WHERE "ID" = 1`).
+fn hidden(alias: &str, e: &Expr, cols: &[Column]) -> bool {
+    let own = crate::text::column_of(e).map(ident);
+    cols.iter().any(|c| c.name.eq_ignore_ascii_case(alias) && (c.name == alias || own.as_ref() != Some(&c.name)))
+}
+
+/// A WHERE naming the select's aliases: each name the FROM has no column of becomes its expression (a column of that name wins,
+/// as in DuckDB: `hidden`). Subqueries in it keep their own names.
 fn with_aliases(s: &mut Select, cols: &[Column]) -> Result<()> {
     let mut used = aliases(s);
-    used.retain(|a, _| !cols.iter().any(|c| c.name.eq_ignore_ascii_case(a)));
+    used.retain(|a, e| !hidden(a, e, cols));
     if used.is_empty() {
         return Ok(());
     }
@@ -5294,10 +5325,10 @@ fn with_aliases(s: &mut Select, cols: &[Column]) -> Result<()> {
     Ok(())
 }
 
-/// Each unquoted name of an alias in `named` read in an expression of the select's own (`lateral`, `with_aliases`) as the
+/// Each name of an alias in `named` read in an expression of the select's own (`lateral`, `with_aliases`) as the
 /// alias's expression.
 fn put(named: &HashMap<String, Expr>, e: &mut Expr) {
-    read_as(e, &|i| named.get(&i.value.to_lowercase()).filter(|_| i.quote_style.is_none()).map(|x| Expr::Nested(Box::new(x.clone()))));
+    read_as(e, &|i| named.get(&ident(i)).map(|x| Expr::Nested(Box::new(x.clone()))));
 }
 
 /// Each name read alone in `node` that `is` knows, as what it is: not in a subquery, nor where a higher-order function's
@@ -6502,11 +6533,22 @@ mod tests {
             ("UPDATE t SET a = 1 WHERE b = 2", false),
             ("UPDATE t u SET x = 1", true),
             ("DELETE FROM t d WHERE d.x = 1", true),
-            ("DELETE FROM t WHERE x IN (SELECT y AS z FROM s WHERE z > 0)", false),
+            ("DELETE FROM t WHERE x IN (SELECT y AS z FROM s WHERE z > 0)", true),
             ("DELETE FROM t WHERE x IN (SELECT y AS z, z + 1 AS w FROM s)", true),
             ("update pgbench_accounts set abalance = abalance + -5 where aid = 7", false),
             ("select count(*) as n from t where n > 1", true),
             ("SELECT 1 AS \"b c\", 2 AS \"b c\"", true),
+            // (a subquery's FROM ends no list but its own, and `IS DISTINCT FROM` none)
+            ("SELECT v + 1 AS b, (SELECT max(v) FROM h) AS m, b + 1 AS c FROM h", true),
+            ("SELECT v + 1 AS b, v IS DISTINCT FROM 3 AS d, b + 1 AS c FROM h", true),
+            ("SELECT v + 1 AS b, ')' || k AS c, b FROM h", true),
+            ("SELECT v AS b FROM (SELECT v, k AS b FROM h) q WHERE b > 1", true),
+            ("SELECT v AS b FROM h UNION SELECT b FROM g", false),
+            // (a name in quotes, and one that a dot stands before)
+            ("SELECT v AS \"b c\" FROM h WHERE \"b c\" > 1", true),
+            ("SELECT v AS \"Q\", \"Q\" + 1 FROM h", true),
+            ("SELECT \"h\".\"v\" AS \"v\", \"h\".\"k\" AS \"k\" FROM \"h\" WHERE \"h\".\"v\" > 1", false),
+            ("SELECT h.v AS v FROM h WHERE h.v > 1 -- v", false),
         ] {
             assert_eq!(regex_aliases(sql), said, "{sql}");
             assert_eq!(wants_aliases(sql), said, "{sql}");
