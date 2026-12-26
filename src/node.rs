@@ -31621,7 +31621,8 @@ mod tests {
                 }
                 assert_eq!(run("s2", format!("SELECT id FROM {t} WHERE u > 100000 ORDER BY id")).await.unwrap(), "2\n3\n4");
             }
-            for (session, sql) in [("s1", "BEGIN"), ("s1", "ALTER TABLE ra DROP COLUMN v"), ("s1", "DELETE FROM ra WHERE id = 1"), ("s1", "INSERT INTO small VALUES (7, 7)"), ("s2", "INSERT INTO small VALUES (8, 7)")] {
+            // (REPEATABLE READ locks nothing it writes, so the other doesn't wait for it, and COMMIT finds its value taken)
+            for (session, sql) in [("s1", "BEGIN ISOLATION LEVEL REPEATABLE READ"), ("s1", "ALTER TABLE ra DROP COLUMN v"), ("s1", "DELETE FROM ra WHERE id = 1"), ("s1", "INSERT INTO small VALUES (7, 7)"), ("s2", "INSERT INTO small VALUES (8, 7)")] {
                 assert!(run(session, sql.into()).await.is_ok(), "{sql}");
             }
             assert_eq!(run("s1", "COMMIT".into()).await.map(drop), Err("23505".to_string()));
