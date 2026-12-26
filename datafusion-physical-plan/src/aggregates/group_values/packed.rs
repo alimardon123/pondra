@@ -485,17 +485,17 @@ impl Words {
     const NEAR: u32 = 10;
 
     /// Whether the texts are too many to be numbered: more than 2^`most`, which is what
-    /// stays in a core's own cache, or most of them the text of one of the `seen` rows
-    /// (customers' names, pages' addresses). By the first rows: a text is met again, among
-    /// n rows with T texts to choose from, some n²/2T times.
+    /// stays in a core's own cache. The first rows tell, as where each row has a text of
+    /// its own (customers' names, pages' addresses): among n of them a text is met again
+    /// some n²/2T times, with T texts to choose from (and five times more or less by
+    /// chance, among as few as [`LOOK`]).
     fn many(&self, seen: usize, most: u32) -> bool {
         let met = self.views.len();
         met > 1 << most
             || self.open.len() + self.kept.iter().map(Buffer::len).sum::<usize>()
                 > 1 << (most + 8)
             || (LOOK..1 << 15).contains(&seen)
-                && seen * seen > (seen - met.min(seen)) << most
-            || seen >= 1 << 16 && met * 2 > seen
+                && seen * seen > (seen - met.min(seen) + 5) << most
     }
 
     fn ends(&self) -> Ends {
@@ -936,7 +936,7 @@ mod tests {
         let fields = ["a", "b"].map(|name| Field::new(name, DataType::Utf8View, true));
         let schema = Arc::new(Schema::new(fields.to_vec()));
         let few_first: fn(i64) -> i64 = |r| if r < 40_000 { r * 31 % 500 } else { r };
-        let named: [(fn(i64) -> i64, i64); 2] = [(|r| r, 1 << 13), (few_first, 100_000)];
+        let named: [(fn(i64) -> i64, i64); 2] = [(|r| r, 1 << 13), (few_first, 200_000)];
         for (of, rows) in named {
             let mut packed = GroupValuesPacked::new(schema.clone());
             let mut plain = GroupValuesColumn::<false>::try_new(schema.clone())?;
@@ -988,6 +988,30 @@ mod tests {
             }
             assert_eq!(packed.apart.is_none(), texts);
             assert_eq!(packed.emit(EmitTo::All)?, plain.emit(EmitTo::All)?);
+        }
+        Ok(())
+    }
+
+    /// The first rows of 50,000 texts tell that they aren't too many, and those of 200,000
+    /// that they are.
+    #[test]
+    fn first_rows_tell_how_many_texts() -> Result<()> {
+        let fields = [("a", DataType::Utf8View), ("b", DataType::Utf8View)];
+        let field = |(name, t)| Field::new(name, t, true);
+        let schema = Arc::new(Schema::new(fields.map(field).to_vec()));
+        for (texts, many) in [(50_000, false), (200_000, true)] {
+            let mut packed = GroupValuesPacked::new(schema.clone());
+            let mut groups = vec![];
+            for at in (0..25).map(|n| n * 8_192_i64) {
+                let of = |r| AGGREGATION_HASH_SEED.hash_one(r) >> 1;
+                let rows = at..at + 8_192;
+                let names = rows.clone().map(|r| name(of(r) as i64 % texts));
+                let names = StringViewArray::from_iter_values(names);
+                let few = StringViewArray::from_iter_values(rows.map(|r| name(r % 3)));
+                packed.intern(&[Arc::new(names), Arc::new(few)], &mut groups)?;
+                assert!(many || packed.apart.is_none(), "row {at} of {texts} texts");
+            }
+            assert_eq!(packed.apart.is_some(), many);
         }
         Ok(())
     }
