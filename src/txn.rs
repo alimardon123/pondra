@@ -6922,6 +6922,7 @@ pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate:
         // (rows alone, as most commits are: checked and queued in a turn of the lake's lock, and waited for outside it, so the
         // commits of transactions that write other rows share a flush: group commit, `lake_lock::LakeLock`)
         true => {
+            crate::locks::let_by(lake, &tables).await?;
             let mut turn = lock.turn().await;
             match crate::locks::close(lake, &tables).await {
                 Ok(_gate) => write_changes(lake, seq, c, Some(&mut turn), &mut locks.done).await,
