@@ -3405,6 +3405,12 @@ pub(crate) fn share_of(q: &Query) -> Option<Share> {
 /// WITH TIES the last one kept is told by `rank()` over the same keys, one number for all rows that tie.
 fn kept_share(q: &mut Query) -> Result<()> {
     let Some(Share { n, percent, ties }) = share_of(q) else { return Ok(()) };
+    // (while the query says its share: `keys` then gives an item with no name one)
+    let mut hidden = None;
+    if let Some((kind, more)) = crate::sort_names::keys(q, None, false) {
+        q.order_by = Some(OrderBy { kind, interpolate: None });
+        hidden = if more.is_empty() { None } else { crate::sort_names::hide(q, more) };
+    }
     let limit = match q.limit_clause.take() {
         Some(LimitClause::LimitOffset { limit, offset, .. }) => {
             ensure!(limit.is_none() || q.fetch.is_none(), crate::codes::coded("42601", "FETCH FIRST and LIMIT together: write one of them (LIMIT n, or FETCH FIRST n ROWS ONLY)"));
@@ -3421,11 +3427,6 @@ fn kept_share(q: &mut Query) -> Result<()> {
         ensure!(!said.eq_ignore_ascii_case("null"), crate::codes::coded("2201W", "row count cannot be null in FETCH FIRST ... WITH TIES clause"));
     }
     ensure!(!ties || q.order_by.is_some(), crate::codes::coded("42601", "WITH TIES cannot be specified without ORDER BY clause"));
-    let mut hidden = None;
-    if let Some((kind, more)) = crate::sort_names::keys(q, None, false) {
-        q.order_by = Some(OrderBy { kind, interpolate: None });
-        hidden = if more.is_empty() { None } else { crate::sort_names::hide(q, more) };
-    }
     let form = if percent.is_some() { "LIMIT …%" } else { "WITH TIES" };
     let keys = match q.order_by.take() {
         Some(OrderBy { kind: OrderByKind::Expressions(es), .. }) => es,
@@ -6020,7 +6021,7 @@ mod tests {
             ("SELECT id FROM t ORDER BY v DESC FETCH FIRST 2 ROWS WITH TIES", "SELECT * EXCLUDE (__pondra_t, __pondra_order_0) FROM (SELECT *, rank() OVER (ORDER BY __pondra_order_0 DESC) AS __pondra_t FROM (SELECT id, v AS __pondra_order_0 FROM t) AS __pondra_q) AS __pondra_r WHERE __pondra_t <= 2 ORDER BY __pondra_t"),
             ("SELECT TOP 2 WITH TIES id FROM t ORDER BY id", "SELECT * EXCLUDE (__pondra_t) FROM (SELECT *, rank() OVER (ORDER BY id) AS __pondra_t FROM (SELECT id FROM t) AS __pondra_q) AS __pondra_r WHERE __pondra_t <= 2 ORDER BY __pondra_t"),
             ("SELECT id FROM t ORDER BY id OFFSET 1 ROW FETCH NEXT ROW WITH TIES", "SELECT * EXCLUDE (__pondra_n, __pondra_t) FROM (SELECT *, row_number() OVER (ORDER BY id) AS __pondra_n, rank() OVER (ORDER BY id) AS __pondra_t FROM (SELECT id FROM t) AS __pondra_q) AS __pondra_r WHERE __pondra_n > 1 AND __pondra_t <= 1 + 1 AND 1 > 0 ORDER BY __pondra_n"),
-            ("SELECT TOP 10 PERCENT id FROM t", "SELECT * EXCLUDE (__pondra_n, __pondra_c) FROM (SELECT *, row_number() OVER () AS __pondra_n, count(*) OVER () AS __pondra_c FROM (SELECT id FROM t) AS __pondra_q) AS __pondra_r WHERE __pondra_n <= ceil(__pondra_c * 10 / 100.0) ORDER BY __pondra_n"),
+            ("SELECT TOP 10 PERCENT id FROM t", "SELECT * EXCLUDE (__pondra_n, __pondra_c) FROM (SELECT *, row_number() OVER () AS __pondra_n, count(*) OVER () AS __pondra_c FROM (SELECT id FROM t) AS __pondra_q) AS __pondra_r WHERE __pondra_n <= CEIL(__pondra_c * 10 / 100.0) ORDER BY __pondra_n"),
         ] {
             assert_eq!(kept(sql).unwrap(), want, "{sql}");
         }
