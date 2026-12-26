@@ -10311,6 +10311,7 @@ def followers():
     until(lambda: _try(lambda: cat.load_table("default.src")) is not None, True, 30)
     cat.load_table("default.src").append(pa.table({"id": pa.array([11, 12], pa.int64()), "v": ["iceberg", "iceberg"]}))
     task = until(lambda: q("SELECT count(*) AS n, sum(id) AS s FROM dst"), [{"n": 12, "s": 78}], 20)
+    q("CHECKPOINT")  # (as above: the bulk rows still in the log are in no file, so a DELETE of one of them changes nothing and is refused nothing)
     refused = _raises_text(lambda: cat.load_table("default.src").delete("id = 1"))
     checks["a streaming task takes a bulk INSERT's rows and PyIceberg's; a change it can't follow is refused by name"] = task == [{"n": 12, "s": 78}] \
         and "task copy_src" in refused and q("SELECT count(*) AS n FROM src") == [{"n": 12}]
@@ -10322,13 +10323,14 @@ def followers():
     q("INSERT INTO orders SELECT value, value * 1.0 FROM generate_series(51, 60)")
     pairs = until(lambda: q("SELECT count(*) AS n, min(id) AS lo, max(id) AS hi FROM paid"), [{"n": 35, "lo": 26, "hi": 60}], 20)
     checks["a stream join pairs the rows bulk INSERTs wrote on either side, each pair once"] = pairs == [{"n": 35, "lo": 26, "hi": 60}]
-    [x.kill() for x in (a, b)]
     ok = all(checks.values())
     print(json.dumps({"followers": checks, "ok": ok}, indent=1))
     if not ok:
-        print(json.dumps({"made": made, "plain": plain}, default=str))  # (before the next, whose `want()` asks a node killed above)
+        print(json.dumps({"made": made, "plain": plain}, default=str))
         print(json.dumps({"appended": appended, "versions": versions, "files": files[:3], "deleted": deleted, "want": want(), "kinds": sorted(kinds), "state": len(state), "kafka": [len(got), got[:3], got[-3:]],
                           "task": task, "refused": refused[:300], "pairs": pairs}, default=str))
+    [x.kill() for x in (a, b)]  # (after the last `want()`, which asks one of them)
+    if not ok:
         sys.exit(1)
     return f"followers: file commits followed as the log's rows are (views, the change feed, Kafka, tasks, a stream join): all {len(checks)} checks pass"
 
