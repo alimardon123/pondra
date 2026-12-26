@@ -7010,12 +7010,12 @@ mod tests {
             star_fields(s, &cols)?;
             Ok(q.to_string())
         };
-        assert_eq!(read("SELECT s.* EXCLUDE (a) FROM u", &[]).unwrap(), r#"SELECT s['b'] AS "b" FROM u"#);
-        assert_eq!(read("SELECT s.* REPLACE (n AS a) FROM u", &[]).unwrap(), r#"SELECT n AS "a", s['b'] AS "b" FROM u"#);
-        assert_eq!(read("SELECT s.* RENAME (a AS z) FROM u", &[]).unwrap(), r#"SELECT s['a'] AS z, s['b'] AS "b" FROM u"#);
+        assert_eq!(read("SELECT s.* EXCLUDE (a) FROM u", &[]).unwrap(), r#"SELECT "s"['b'] AS "b" FROM u"#);
+        assert_eq!(read("SELECT s.* REPLACE (n AS a) FROM u", &[]).unwrap(), r#"SELECT n AS "a", "s"['b'] AS "b" FROM u"#);
+        assert_eq!(read("SELECT s.* RENAME (a AS z) FROM u", &[]).unwrap(), r#"SELECT "s"['a'] AS z, "s"['b'] AS "b" FROM u"#);
         assert_eq!(crate::codes::of(&read("SELECT s.* EXCLUDE (nope) FROM u", &[]).unwrap_err()), "42703");
-        assert_eq!(read("SELECT s.* ILIKE 'B%' FROM u", &[]).unwrap(), r#"SELECT s['b'] AS "b" FROM u"#);
-        assert_eq!(read("SELECT s.* ILIKE 'pondra_unlike:^b$' FROM u", &[]).unwrap(), r#"SELECT s['a'] AS "a" FROM u"#);
+        assert_eq!(read("SELECT s.* ILIKE 'B%' FROM u", &[]).unwrap(), r#"SELECT "s"['b'] AS "b" FROM u"#);
+        assert_eq!(read("SELECT s.* ILIKE 'pondra_unlike:^b$' FROM u", &[]).unwrap(), r#"SELECT "s"['a'] AS "a" FROM u"#);
         assert_eq!(crate::codes::of(&read("SELECT s.* ILIKE 'z%' FROM u", &[]).unwrap_err()), "42703");
         assert_eq!(read("SELECT n, (l[1]).* EXCLUDE (b), (u).* FROM u", &[col("s", &["a", "b"]), col("s", &["s", "n"])]).unwrap(), r#"SELECT n, (l[1])['a'] AS "a", u.* FROM u"#);
         assert_eq!(crate::codes::of(&read("SELECT (n).* FROM u", &[col("s", &[])]).unwrap_err()), "42809");
