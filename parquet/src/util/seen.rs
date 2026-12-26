@@ -129,10 +129,22 @@ fn eight(b: &[u8]) -> u64 {
     }
 }
 
-/// A number that orders texts as their first 8 bytes do: where two differ so do the texts, the same way.
+/// The bytes of a text of up to 16 past its first 8, the rest zeros.
 #[inline]
-pub(crate) fn first_bytes(b: &[u8]) -> u64 {
-    eight(b).swap_bytes()
+fn rest(b: &[u8]) -> u64 {
+    match b.len() {
+        n @ 9.. => u64::from_le_bytes(b[n - 8..].try_into().unwrap()) >> (8 * (16 - n)),
+        _ => 0,
+    }
+}
+
+/// A number that orders texts as their first 16 bytes do: where two differ so do the texts, the same way.
+#[inline]
+pub(crate) fn first_bytes(b: &[u8]) -> u128 {
+    match b.first_chunk::<16>() {
+        Some(first) => u128::from_be_bytes(*first),
+        None => (eight(b).swap_bytes() as u128) << 64 | rest(b).swap_bytes() as u128,
+    }
 }
 
 /// The most bytes that a text's word holds whole.
@@ -160,8 +172,7 @@ impl Words {
             return self.long(b);
         }
         let first = eight(b);
-        let rest = if n > 8 { u64::from_le_bytes(b[n - 8..].try_into().unwrap()) >> (8 * (16 - n)) } else { 0 };
-        [n as u64 | first << 32, first >> 32 | rest << 32]
+        [n as u64 | first << 32, first >> 32 | rest(b) << 32]
     }
 
     /// The word of the text of a view, `b`, which isn't looked at where the view holds it.

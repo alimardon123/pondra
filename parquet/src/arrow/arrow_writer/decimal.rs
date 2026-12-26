@@ -281,4 +281,28 @@ mod tests {
             }
         }
     }
+
+    /// Pages and the dictionary end at the sizes that the properties give them, however many rows come at once, and a number of
+    /// more digits than its type has counts as what its bytes say.
+    #[test]
+    fn pages_keep_their_size_and_statistics_their_order() {
+        let write = |values: Vec<i128>, props: crate::file::properties::WriterPropertiesBuilder| {
+            let values: ArrayRef = Arc::new(Decimal128Array::from(values).with_precision_and_scale(19, 1).unwrap());
+            let batch = RecordBatch::try_from_iter([("c", values)]).unwrap();
+            let mut w = ArrowWriter::try_new(vec![], batch.schema(), Some(props.set_data_page_row_count_limit(usize::MAX).build())).unwrap();
+            w.write(&batch).unwrap();
+            let meta = w.finish().unwrap();
+            (meta.offset_index().unwrap()[0][0].page_locations().len(), meta.row_group(0).column(0).clone())
+        };
+        let distinct = || (0..100_000i128).map(|i| i * 1_000_003).collect::<Vec<_>>();
+        let props = || WriterProperties::builder().set_data_page_size_limit(50_000);
+        let pages = write(distinct(), props().set_dictionary_enabled(false)).0;
+        assert!((16..=20).contains(&pages), "900 KB in pages of 50: {pages}");
+        let (_, column) = write(distinct(), props().set_dictionary_page_size_limit(50_000));
+        let dictionary = column.data_page_offset() - column.dictionary_page_offset().unwrap();
+        assert!((50_000..70_000).contains(&dictionary), "{dictionary}");
+        let (_, column) = write(vec![1 << 71, 0, 5], props());
+        let Some(Statistics::FixedLenByteArray(s)) = column.statistics() else { panic!("no statistics") };
+        assert_eq!((s.min_opt().unwrap().data(), s.max_opt().unwrap().data()), (&(1u128 << 127).to_be_bytes()[..9], &5i128.to_be_bytes()[7..]));
+    }
 }
