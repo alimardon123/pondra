@@ -27,6 +27,7 @@ use datafusion::common::{exec_err, plan_err, DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::type_coercion::binary::BinaryTypeCoercer;
 use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
+use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use crate::optimize::Looks;
 use std::sync::{Arc, LazyLock};
 
@@ -208,7 +209,13 @@ impl ScalarUDFImpl for Divide {
 
 /// The quotient's function, one definition for every lake. Not registered in any session: no SQL names it, and a name
 /// would be a function users could call. `Quotients` puts it in the plans that need it.
-static DIVIDE: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| Arc::new(ScalarUDF::new_from_impl(Divide { signature: Signature::any(2, Volatility::Immutable) })));
+pub(crate) static DIVIDE: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| Arc::new(ScalarUDF::new_from_impl(Divide { signature: Signature::any(2, Volatility::Immutable) })));
+
+/// The dividend and the divisor of an expression that is a DECIMAL's `/`.
+pub(crate) fn sides(e: &Arc<dyn PhysicalExpr>) -> Option<(&Arc<dyn PhysicalExpr>, &Arc<dyn PhysicalExpr>)> {
+    let f = e.downcast_ref::<ScalarFunctionExpr>().filter(|f| f.fun().inner().is::<Divide>())?;
+    Some((f.args().first()?, f.args().get(1)?))
+}
 
 /// Spark SQL's `/`, the name it is called by (the spark extension registers it in every session: a Spark statement
 /// arrives as Pondra's SQL that names it).

@@ -9,7 +9,7 @@
 //! be looked up in `y` one by one, which grouping it would keep from them (TPC-H q21's late suppliers; TPC-DS q94 and q16, whose
 //! sales three filtered tables cut first: a join's rows are weighed as the order of joins weighs them, `optimize::weighed`).
 use crate::optimize::weighed;
-use crate::pivoted::safe;
+use crate::undecided::safe;
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{Column, DFSchema, JoinType, Result};

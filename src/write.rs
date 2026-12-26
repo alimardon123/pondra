@@ -4921,7 +4921,8 @@ async fn stage_insert(app: &crate::app::App, table: &str, names: &[String], quer
     // staged file holds some of the first try's rows, and is never overwritten)
     let names = crate::query::frugally(&app.lake.node, &ctx, |ctx| {
         let (order, dir, next) = (&order, &dir, &next);
-        async move {
+        // (its plan rests on no counts: it isn't run again for them either)
+        crate::frugal::trying(false, async move {
             if next.load(std::sync::atomic::Ordering::Relaxed) > 0 {
                 return Err(crate::codes::coded("53200", "out of memory: this INSERT's query outgrew the page's memory after it had staged some of its rows, so it isn't run again, and nothing was written (memory_max_gb)"));
             }
@@ -4944,7 +4945,7 @@ async fn stage_insert(app: &crate::app::App, table: &str, names: &[String], quer
                 stage_put(lake, dir, crate::file_formats::parquet::PARQUET.writer(stored, &[], &Default::default())?, next).await?;
             }
             Ok(names)
-        }
+        })
     }).await?;
     let files = next.load(std::sync::atomic::Ordering::Relaxed); // (the node takes the INSERT only when it finds exactly these)
     // (the order an INSERT without a column list put its values by, kept under the table's name as its lake has it, which

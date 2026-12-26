@@ -162,7 +162,7 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     rules.insert(at, Arc::new(NullsDropped)); // (first: the joins it makes inner are the order's too)
     let grouped = rules.iter().position(|r| r.name() == "group_only_joined").map_or(rules.len(), |i| i + 1);
     rules.insert(grouped, Arc::new(crate::pivoted::Pivoted::default())); // (after `Eager`: what it groups first may be a pivot)
-    rules.insert(grouped, Arc::new(crate::eager::Eager)); // (after the join order: it groups the big table first)
+    rules.insert(grouped, Arc::new(crate::eager::Eager::default())); // (after the join order: it groups the big table first)
     rules.insert(grouped, Arc::new(crate::another_value::AnotherValue::default())); // (after it too: by how big each side is)
     let marked = rules.iter().position(|r| r.name() == "decorrelate_predicate_subquery").unwrap_or(0);
     rules.insert(marked, Arc::new(SubqueriesMarked)); // (before DataFusion's own marks for a WHERE, and before its scalar subqueries become joins: it makes one)
@@ -3575,6 +3575,14 @@ impl Size {
     /// What is known of the column of this name.
     fn known(&self, name: &str) -> Known { self.columns.get(name).copied().unwrap_or_default() }
 
+    /// The least and the greatest value of the column of this name, as numbers, by its table's counts.
+    pub(crate) fn bound(&self, name: &str) -> Option<(f64, f64)> { self.known(name).bound }
+
+    /// How many groups `keys` may make of it, at most; None where nothing is known of one.
+    pub(crate) fn groups(&self, keys: &[Expr]) -> Option<u64> {
+        keys.iter().try_fold(1u64, |all, k| Some(all.saturating_mul(self.of(k)?.max(1))))
+    }
+
     /// How many values `e` may hold.
     pub(crate) fn of(&self, e: &Expr) -> Option<u64> {
         match e {
@@ -3915,7 +3923,7 @@ fn cond(e: &Expr) -> Cond<String> {
 }
 
 /// A value as a number on its column's own scale (dates in days, times in seconds), for spans.
-fn number(v: &datafusion::common::ScalarValue) -> Option<f64> {
+pub(crate) fn number(v: &datafusion::common::ScalarValue) -> Option<f64> {
     use datafusion::common::ScalarValue as V;
     Some(match v {
         V::Int8(Some(x)) => *x as f64,
@@ -3997,6 +4005,7 @@ fn sized(plan: &LogicalPlan, weighed: bool) -> Option<Size> {
             input.cut((input.rows as f64 * kept(&input, &split_conjunction(&f.predicate))).ceil() as u64)
         }
         LogicalPlan::Projection(p) => size(&p.input)?,
+        LogicalPlan::Window(w) if weighed => size(&w.input)?,
         LogicalPlan::SubqueryAlias(a) => size(&a.input)?,
         LogicalPlan::Sort(s) => match (size(&s.input)?, s.fetch) {
             (input, Some(most)) => input.cut(input.rows.min(most as u64)),

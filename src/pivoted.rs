@@ -13,16 +13,17 @@
 //!
 //! It pays where one sum stands for three CASEs or more, and the CASEs a row is no longer asked are more work than finding its
 //! group by the conditions' columns too (`pays`).
-use crate::few_groups::{by_place, MOST};
+use crate::few_groups::{near, MANY};
 use crate::fvar::is_whole;
 use crate::optimize::weighed;
+use crate::undecided::safe;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{Column, DFSchema, ExprSchema, Result, ScalarValue};
 use datafusion::functions::core::expr_fn::coalesce;
 use datafusion::functions_aggregate::expr_fn::{count, sum};
 use datafusion::logical_expr::expr::{AggregateFunction, Case};
-use datafusion::logical_expr::{cast, lit, Aggregate, AggregateUDF, Expr, ExprSchemable, LogicalPlan, Operator, Projection};
+use datafusion::logical_expr::{cast, lit, Aggregate, AggregateUDF, Expr, ExprSchemable, LogicalPlan, Projection};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use std::sync::Arc;
 
@@ -31,7 +32,6 @@ const FIRST: &str = "__pivot_";
 const SECOND: &str = "__pivot_by_";
 /// The rows there are for each group of the first grouping, at the least, and in all.
 const ROWS_A_GROUP: u64 = 16;
-const ROWS: u64 = 100_000;
 
 #[derive(Debug, Default)]
 pub(crate) struct Pivoted {
@@ -60,10 +60,9 @@ struct Turned {
 }
 
 impl Turned {
-    /// The aggregate over `x`: a min or a max the query's own (DataFusion's says anything of a float's NaN).
+    /// The aggregate over `x`, the query's own (DataFusion's min and max say anything of a float's NaN, and its sum wraps round).
     fn over(&self, x: Expr) -> Expr {
         match self.of.name() {
-            "sum" => sum(x),
             "count" => count(x),
             _ => self.of.call(vec![x]),
         }
@@ -110,36 +109,6 @@ fn exact(e: &Expr, schema: &DFSchema) -> bool {
         (_, Ok(DataType::Decimal128(p, _))) => p <= 28,
         (_, Ok(t)) => is_whole(&t),
         (_, Err(_)) => false,
-    }
-}
-
-/// Whether `e` gives a value for every row, whatever is in it: a column, a literal, and sums and products of DECIMALs whose
-/// type has room for every value.
-pub(crate) fn safe(e: &Expr, schema: &DFSchema) -> bool {
-    let decimal = |e: &Expr| matches!(e.get_type(schema), Ok(DataType::Decimal128(p, _)) if p < 38);
-    match e {
-        Expr::Column(_) | Expr::Literal(..) => true,
-        Expr::Alias(a) => safe(&a.expr, schema),
-        Expr::BinaryExpr(b) => matches!(b.op, Operator::Plus | Operator::Minus | Operator::Multiply) && decimal(e) && decimal(&b.left) && decimal(&b.right) && safe(&b.left, schema) && safe(&b.right, schema),
-        Expr::Cast(c) => {
-            let (Ok(from), to) = (c.expr.get_type(schema), c.field.data_type()) else { return false };
-            let digits = |t: &DataType| match t {
-                DataType::Int8 | DataType::UInt8 => Some((3, 0)),
-                DataType::Int16 | DataType::UInt16 => Some((5, 0)),
-                DataType::Int32 | DataType::UInt32 => Some((10, 0)),
-                DataType::Int64 => Some((19, 0)),
-                DataType::Decimal128(p, s) => Some((i32::from(*p) - i32::from(*s), i32::from(*s))),
-                _ => None,
-            };
-            let room = |t: &DataType| match t {
-                DataType::Int64 => Some((18, 0)), // (not every number of 19 digits)
-                DataType::Decimal128(..) => digits(t),
-                _ => None,
-            };
-            let fits = |to: &DataType| matches!((digits(&from), room(to)), (Some((w, s)), Some((tw, ts))) if tw >= w && ts >= s);
-            (from == *to || fits(to)) && safe(&c.expr, schema)
-        }
-        _ => false,
     }
 }
 
@@ -224,11 +193,12 @@ fn pivoted(a: &Aggregate, always: bool) -> Result<Option<LogicalPlan>> {
 /// otherwise a hash and a probe of several keys take about what five CASEs do, and more as the groups outgrow the cache:
 /// 2.9 million of TPC-DS's sales by item and store, 216,000 groups, took 81 ms for the 45 of three CASEs by item.
 fn pays(a: &Aggregate, keys: &[Expr], saved: u64) -> bool {
+    if near(&a.input, keys, 1).is_some() {
+        return saved >= 2;
+    }
     let Some(input) = weighed(&a.input) else { return false };
-    let Some(groups) = keys.iter().try_fold(1u64, |all, k| Some(all.saturating_mul(input.of(k)?.max(1)))) else { return false };
-    let near = groups <= MOST as u64 && keys.iter().all(|k| k.get_type(a.input.schema()).is_ok_and(|t| by_place(&t)));
-    let worth = if near { 2 } else { 5 + groups / 60_000 };
-    input.rows >= ROWS.max(groups.saturating_mul(ROWS_A_GROUP)) && saved >= worth
+    let Some(groups) = input.groups(keys) else { return false };
+    input.rows >= MANY.max(groups.saturating_mul(ROWS_A_GROUP)) && saved >= 5 + groups / 60_000
 }
 
 #[cfg(test)]
