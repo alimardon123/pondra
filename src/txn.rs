@@ -7388,8 +7388,8 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         let loading = !free.is_empty() || !lone.is_empty();
         if let Some(turn) = turn.as_deref() {
             // (its checks read more of the table than its own rows' keys, which the commits in flight may write: a UNIQUE's
-            // values, an ON CONFLICT's targets, a keyed COPY's rows)
-            if loading || stored.enforced() || c.reads.get(name).is_some_and(|r| r.keys.keys().any(|k| is_on(&meta, k))) {
+            // new values, an ON CONFLICT's targets, a keyed COPY's rows)
+            if loading || stored.enforced() && crate::constraints::gives(&meta, &old, &new).unwrap_or(true) || c.reads.get(name).is_some_and(|r| r.keys.keys().any(|k| is_on(&meta, k))) {
                 turn.wait_table(name).await;
             }
         }

@@ -15,7 +15,8 @@ Nearly every table of an application has a `UNIQUE`, and nearly every `UPDATE` l
 
 A changed row that has the value its own old version had takes no one else's: it was that row's alone. The check (`constraints::check`)
 looks for the others only where a row's value is new (`keeps`). So an `UPDATE` that sets every column to what it was, as Django's
-`save()` does, a `MERGE`, and a `COMMIT` of such rows ask nothing either.
+`save()` does, a `MERGE`, and a `COMMIT` of such rows ask nothing either. Nor does such a `COMMIT` wait for the ones before it to land
+(`constraints::gives`), as one that looks for a value must, so they share a flush.
 
 ## A statement that gives no value goes by its rows' locks
 
