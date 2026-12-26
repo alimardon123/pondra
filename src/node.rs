@@ -22448,7 +22448,7 @@ mod tests {
 
     /// Two writers that give one new value to a UNIQUE wait for each other, as Postgres's do: the second is refused at its statement once
     /// the first commits, and goes on where that rolls back. A value a committed row has is refused at once, even one that another
-    /// transaction asked for before and was refused (ADR-174, invariant 650).
+    /// transaction asked for before and was refused (ADR-174, invariant 651).
     #[tokio::test]
     async fn two_that_give_a_unique_one_new_value_wait_for_each_other() {
         async {
