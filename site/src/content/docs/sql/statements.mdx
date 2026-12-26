@@ -306,7 +306,9 @@ An answer's columns are named as other engines name them:
   answers `1 + 1` and `sum(amount)`, as in DuckDB. (A Postgres client gets Postgres's names,
   `?column?` and `sum`.) A table or a view made of a query has the names its query is headed by:
   `CREATE TABLE s AS SELECT sum(amount) FROM orders` has the column `"sum(amount)"`, and `sum` made
-  by a Postgres client;
+  by a Postgres client. So do a subquery in a `FROM` and a query of a `WITH`. A query's own
+  `ORDER BY`, `GROUP BY` and `DISTINCT ON` may call such an item by its function, from any client, as
+  in Postgres: `SELECT status, count(*) FROM orders GROUP BY status ORDER BY count DESC`;
 - a column cast without a name (`ts::date`, `CAST(ts AS DATE)`) is named as the column, `ts`, as
   Postgres names it; when the `SELECT` has another column that may be named so (a `*`, or the
   column itself), it is named as written, `ts::DATE`, as Snowflake and DuckDB name every cast;

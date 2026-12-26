@@ -27,10 +27,13 @@ pub(crate) fn read(sql: &str, stmts: &mut [Statement]) -> bool {
     for (stmt, mut read) in stmts.iter_mut().zip(lower) {
         match stmt {
             Statement::CreateTable(_) => {
-                changed |= crate::headings::made(std::slice::from_mut(stmt)); // (its columns are headed as they were written)
+                changed |= crate::headings::within(stmt) | crate::headings::made(std::slice::from_mut(stmt)); // (its columns are headed as they were written)
                 crate::headings::kept(stmt, &mut read);
             }
-            Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) | Statement::Explain { .. } => {}
+            Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) | Statement::Explain { .. } => {
+                changed |= crate::headings::within(stmt);
+                crate::headings::kept(stmt, &mut read);
+            }
             _ => continue,
         }
         *stmt = read;
