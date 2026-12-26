@@ -16,7 +16,10 @@ pub(crate) fn pass() -> crate::passes::Pass {
 }
 
 /// A stored body as it is read: its names in lower case.
-pub(crate) fn body(sql: &str) -> Cow<'_, str> { crate::text::folded(sql).map_or(Cow::Borrowed(sql), Cow::Owned) }
+pub(crate) fn body(sql: &str) -> Cow<'_, str> {
+    let keyed = crate::dotted_keys::body(sql);
+    crate::text::folded(&keyed).map_or(keyed, Cow::Owned)
+}
 
 /// `stmts`, `sql`'s parse, with their names in lower case. Whether that says anything the planner would have read otherwise. (A
 /// definition keeps the text it was written with but for those: a view's and a macro's is read by `body`. A materialized view's

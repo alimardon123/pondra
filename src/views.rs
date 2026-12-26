@@ -4194,7 +4194,7 @@ async fn whole_holds(lake: &Lake, table: &str, e: &Expect, upto: Option<u64>, sc
     // (the table under the name its rule's partial query reads, its columns as SQL names them: no session of the query's own,
     // whose planning reads pondra.checks)
     let Some(rows) = lake.cat.meta(&table_key(table)).await? else { return Ok(None) };
-    ctx.register_table(whole::SOURCE, crate::query::named(&ctx, crate::query::table_view(lake, &ctx, table, &rows, false, upto, scope).await?, &rows, false)?)?;
+    ctx.register_table(whole::SOURCE, crate::query::named(crate::query::table_view(lake, &ctx, table, &rows, false, upto, scope).await?, &rows, false)?)?;
     let sql = format!("SELECT (({}) IS NOT FALSE) AS {} FROM {}", e.check, whole::HOLDS, whole::SOURCE);
     let got = crate::engine::sql(&ctx, &sql).await?.collect().await?;
     Ok(first(&got, whole::HOLDS).and_then(|h| h.as_boolean_opt().filter(|h| h.is_valid(0)).map(|h| h.value(0))))
