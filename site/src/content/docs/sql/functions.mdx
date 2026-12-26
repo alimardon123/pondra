@@ -430,14 +430,12 @@ id  user_json         amount_json  name_json
 ### Making JSON
 
 These make JSON from values, and answer what Postgres answers. A document in a column (`JSON` or
-`JSONB`) goes into the result as the document, not as a string, and so does one inside a list, a
-struct or a map: `to_json(array_agg(doc))`.
+`JSONB`) goes into the result as the document, not as a string.
 
 | Function | Answers |
 |---|---|
 | `to_json(x)`, `to_jsonb(x)` | the value as JSON: a number, a string, a date, a list, or a document |
 | `row_to_json(t)` | a row as an object, one key per column |
-| `array_to_json(l)` | a list as an array |
 | `json_build_object('k', v, …)`, `jsonb_build_object(…)` | an object from key and value pairs |
 | `json_build_array(v, …)`, `jsonb_build_array(…)` | an array of the values |
 | `json_agg(x)`, `jsonb_agg(x)` | an array of the rows. Takes `ORDER BY`, `FILTER`, `DISTINCT`, `GROUP BY` and `OVER` |
@@ -450,9 +448,6 @@ rows of an aggregate that has none. A row an outer join pads with NULLs is NULL,
 A row an equi-join matched on one of its columns has that column non-null, so only a matched row whose
 every column is NULL (`ON true`, or a condition on none of its columns) reads NULL where Postgres writes
 an object of NULLs.
-
-`t.*` is the same row wherever a value stands: `row_to_json(t.*)`, `WHERE a.* IS DISTINCT FROM b.*`,
-`md5(t.*::text)`. It means the row even where the table has a column called `t`.
 
 ```sql
 -- People, one of them with no document
@@ -493,10 +488,10 @@ FROM (SELECT id, name FROM people WHERE id > 10) t;
 ```
 
 <Aside type="caution">
-A column without a name goes in under its heading: `json_agg(t)` over `(SELECT upper(name) FROM people) t`
-has the key `upper` at the Postgres port and `upper(name)` elsewhere. Give the item an alias to have one
-name everywhere. `DISTINCT` over a `JSON` value is refused, as Postgres refuses it (`42883`); a `JSONB`
-value is fine.
+A whole row needs a name for each of its columns: `json_agg(t)` over `(SELECT upper(name) FROM people) t`
+is refused (`0A000`), where Postgres answers it under the key `upper`. Give the item an alias. Over a
+file (`read_csv(…) f`), name the columns in `json_build_object` instead. `DISTINCT` over a `JSON`
+value is refused, as Postgres refuses it (`42883`); a `JSONB` value is fine.
 </Aside>
 
 ### Changing a document
