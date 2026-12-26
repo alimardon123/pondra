@@ -1,6 +1,6 @@
 [package]
 name = "pondra-web"
-version = "0.90.1"
+version = "0.90.2"
 edition = "2021"
 publish = false
 description = "Pondra in a page: the core's lake in a browser or Node, through wasm-bindgen (designs/l2-b4-web.md)"
@@ -37,6 +37,7 @@ lto = true
 codegen-units = 1
 
 [workspace]
+members = ["order"] # (a tool of the build: tools/web_build.sh)
 
 # The program's own changes to these crates (../Cargo.toml says why; tools/crates.py holds the two lists equal).
 [patch.crates-io]

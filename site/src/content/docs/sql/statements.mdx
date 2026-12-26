@@ -43,7 +43,7 @@ Columns take these types. A list is written `type[]`, such as `REAL[]` for an em
 | `INTERVAL` | | a span of time, compared by its length: `24 hours` is `1 day` |
 | `type[]` | | a list of one type |
 | `MAP(K, V)` | | a map from keys of type `K` (never NULL) to values of type `V`, as `MAP {'a': 1}` and `map(keys, values)` make one: `m['a']` is its value for `'a'`, NULL where it has none |
-| `STRUCT(name type, …)` | | named fields, read as `(s).name` |
+| `STRUCT(name type, …)` | | named fields, read as `(s).name`: the field so named as written, else in any letters' case. A key of JSON is found as written, `(j).Name` |
 | `VECTOR(n)` | | exactly `n` numbers, for an embedding; another count is refused (`22000`) |
 | `FILE` | | a file a row points at: its path, version and content type, the bytes staying where they are |
 | an enum type, or `ENUM('a', 'b')` | | text, one of its labels ([enum types](#enum-types)) |
@@ -208,7 +208,7 @@ clause, an example and its answer.
 | `'5 Jan 2024'::date`, `'2024/1/5 1:30 PM'::timestamp`, `'2024-01-05 10:30 EST'::timestamptz` | Postgres's reading of a date's and a timestamp's text: a month's name, a day of the week, `PM`, `BC`, a Julian day (`J2460315`), a run of digits, an offset, an abbreviation of a zone (at the offset it has today) or a region in any case. `now`, `today` and `infinity` as a text are refused by name (`0A000`): write `now()` or `current_date` |
 | `CAST(CAST(1e20 AS DOUBLE) AS VARCHAR)` | `1e+20`: a float's exponent with its sign and two digits (`1e-07`), as both bases write it |
 | `CAST(CAST('inf' AS DOUBLE) AS VARCHAR)` | `Infinity`, `-Infinity` and `NaN`, as Postgres writes them (DuckDB writes `inf` and `nan`, as a list's text here does: `[inf, nan]`) |
-| `SELECT x * 2 AS y FROM t WHERE y > 1` | a select's alias in its `WHERE` (a column of that name wins) |
+| `SELECT x * 2 AS y FROM t WHERE y > 1`, `SELECT x * 2 AS "Total" … WHERE "Total" > 1` | a select's alias in its `WHERE` (a column of that name wins) |
 | `SUMMARIZE t`, `SUMMARIZE SELECT …` | a row per column: its type, min and max, distinct values about, mean, spread, quartiles, count and NULLs |
 | `FROM t USING SAMPLE 10%` (or `n ROWS`), `FROM t TABLESAMPLE 10%`, `FROM t TABLESAMPLE (10)` (or `(n ROWS)`) | a sample: each row kept on its own, or `n` of them |
 | `1_000_000`, `s ^@ 'ab'`, `x IN [1, 2]`, `s GLOB 'p*'` | DuckDB's: a number with its digits grouped, `starts_with(s, 'ab')`, whether the list holds x (NULL for a NULL x), and a glob (`*` any run, `?` one character, `[…]` a class, `[!…]` not one of them; case counts) |
@@ -1232,7 +1232,9 @@ one script's (statements sent together over HTTP).
   `session_user`, `current_role`) is who is asking, at every door the same way: the Postgres port's
   user, a request's user or token, so a view `WHERE owner = current_user` answers each reader their
   own rows. A bare `user` stays a column's name, as in DuckDB. Each, written as a column on its own,
-  is named as Postgres names it (`SELECT current_user` is a column `current_user`).
+  is named as Postgres names it (`SELECT current_user` is a column `current_user`). At the Postgres
+  port a bare `user` in a view, a macro, a function or a procedure is stored as `current_user`. A table's `DEFAULT`
+  and `CHECK` can't say who is asking yet (`0A000`): give the column its value in each `INSERT`.
 - A session lasts as long as its connection: a Postgres connection, an HTTP `x-pondra-session`, a
   console tab, the Python or JavaScript client's connection, or one script's statements.
 
@@ -1489,7 +1491,7 @@ DROP MATERIALIZED VIEW spend_by_item;
 | Python function | `CREATE FUNCTION f(x type) RETURNS type LANGUAGE python [WITH (…)] AS $$ … $$` |
 | Procedure | `CREATE [OR REPLACE] PROCEDURE [IF NOT EXISTS] p($x type [= v], …) AS BEGIN … END` (or any one statement after `AS`) |
 | Python procedure | `CREATE PROCEDURE p($x type, …) LANGUAGE python AS $$ … $$` |
-| Call | `CALL p(args)` or `CALL p(name => value)` |
+| Call | `CALL p(args)` or `CALL p(name => value)`, a function's arguments too: `f(name => value)` or `f(name := value)`. `f(x = 1)` compares, as in Postgres |
 | Run a file | `CALL run('etl/orders.sql', day => DATE '2026-09-29')`: a `.sql`, `.py` or notebook file of the lake's, its parameters by name ([Run files as jobs](/pondra/guides/workspace/)) |
 | Project status | `CALL status('shop', env => 'prod')`: what differs between a project kept in the workspace and that database, as rows (`state`, `mark`, `kind`, `name`, `what`, `who`, `at`). `CALL capture` is refused, since it writes the project's files: `pondra capture` does that ([Changes made in the database](/pondra/guides/projects/#changes-made-in-the-database)) |
 | Git folder | `CALL git_checkout('sales', repository => 'https://github.com/acme/sales', branch => 'main')`, `CALL git_commit('sales', 'message' [, paths => ['a.sql', …]])`, `CALL git_pull('sales')`, `CALL git_pull_request('sales', title => '…' [, base => 'main', body => '…'])`; `pondra.git_status('sales')` (or `CALL git_status`) lists what changed as rows (`path`, `change`, `branch`, `commit`). Each takes `secret => 'name'` ([Git folders](/pondra/guides/git/)) |

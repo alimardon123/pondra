@@ -2235,6 +2235,12 @@ impl PhysicalOptimizerRule for EarlyProbes {
     }
 }
 
+/// How many rows the planner expects of `p`, where it can tell.
+pub(crate) fn expected(p: &dyn ExecutionPlan) -> Option<usize> {
+    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+    StatisticsContext::new().compute(p, &StatisticsArgs::new()).ok()?.num_rows.get_value().copied()
+}
+
 /// Whether a plan gives its first row only once it has read all its input: it groups, sorts or
 /// windows somewhere.
 fn waits(plan: &Arc<dyn ExecutionPlan>) -> bool {
@@ -2313,6 +2319,8 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(rules.iter().position(|r| r.name() == "FilterPushdown(Post)").unwrap_or(rules.len()), looked(Arc::new(crate::idle_keys::IdleKeys))); // (after `KeysBelow`, before the filters come down: a join whose build keys filter nothing gets a filter that holds nothing)
     rules.insert(post, looked(Arc::new(crate::reuse::Reuse))); // (before the joins' dynamic filters come down, which a held copy takes none of: `reuse::keyed`)
     rules.push(looked(Arc::new(crate::kept_keys::KeysInScan::default()))); // (last: nothing after it moves a join or a scan)
+    rules.push(looked(Arc::new(crate::keys_first::KeysFirst::default()))); // (as it, and for scans of files: the filters are in them)
+    rules.push(looked(Arc::new(crate::best_pages::BestPages))); // (after it: a scan it reads another way is left as it is)
     rules.push(looked(Arc::new(crate::reuse::Onces))); // (last of all: a WITH query held for its uses is no other rule's to change)
     rules
 }

@@ -112,6 +112,7 @@ mod diff_steps;
 mod expander;
 mod front;
 mod beside_rows;
+mod twins;
 mod headings;
 use pondra_base::codes;
 use pondra_base::needs;
@@ -223,6 +224,7 @@ mod window_frames; // (an aggregate over a frame of the rows around each, for `w
 mod windows_whole; // (a window whose functions read whole groups, answered many groups at a time)
 mod first_values; // (`first_value` and `last_value` of each group by packed keys: `arg_max`)
 mod windows_by_batch; // (a window over rows sorted by group, answered a batch at a time: DataFusion's stays for the rest)
+mod best_rows; // (each group's best few rows held before the sort of a `row_number() … <= 3`: beside `first_rows`)
 mod first_rows; // (each group's first row held before the sort of a `row_number() … = 1`)
 mod nans;
 mod one_report;
@@ -239,6 +241,8 @@ mod keys_once; // (the side of a semi join hands each key on about once)
 mod keys_below;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (as `narrow`: the scan it asks is the lake's)
 mod kept_keys;
+mod keys_first;
+mod best_pages;
 mod same_names;
 mod apart;
 mod late_rows;
@@ -357,7 +361,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod json_rows;
 #[cfg(feature = "lake")] mod keep_parquet;
 #[cfg(feature = "lake")] use pondra_catalog::lake_scan;
-#[cfg(feature = "doors")] mod live;
+#[cfg(feature = "lake")] mod live;
 #[cfg(feature = "lake")] use pondra_catalog::lake_lock;
 #[cfg(feature = "lake")] mod locks;
 #[cfg(feature = "lake")] mod advisory;
@@ -457,7 +461,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] use pondra_catalog::naming; // (what a lake and its objects may be called)
 #[cfg(feature = "lake")] use pondra_catalog::pins;
 #[cfg(feature = "doors")] use pondra_base::store_wire; // (served.rs's wire names: the store moved to catalog, which takes it itself)
-#[cfg(feature = "doors")] use pondra_catalog::sent;
+#[cfg(feature = "lake")] use pondra_catalog::sent;
 #[cfg(feature = "doors")] mod sync;
 #[cfg(feature = "lake")] use pondra_catalog::row_stamps;
 #[cfg(feature = "lake")] mod sys;

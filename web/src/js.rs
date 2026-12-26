@@ -1,17 +1,17 @@
 //! What the page's store and its node share (`node.rs` over `fetch`, `opfs.rs` over the origin's private file system):
 //! JavaScript calls and properties, the one way to call `fetch`, promises awaited, a failure's words, the task a store's
 //! work runs as, what a read of an object asks for, and the Web Lock a kept folder is held by (`lock`). An empty range,
-//! and a HEAD, want the meta and no body (`read_of`).
+//! and a HEAD, want the meta and no body (`read_of`). And an answer that goes on, as a `ReadableStream` (`readable`).
 
 use futures::channel::{mpsc, oneshot};
-use futures::SinkExt;
+use futures::{SinkExt, StreamExt};
 use object_store::{GetOptions, GetRange};
 use std::cell::RefCell;
 use std::future::Future;
 use std::rc::Rc;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
-use wasm_bindgen_futures::{spawn_local, JsFuture};
+use wasm_bindgen_futures::{future_to_promise, spawn_local, JsFuture};
 
 /// Runs `work` as a task on the page's thread and gives its result back as a `Send` future: the stores' futures hold
 /// JavaScript values, which are not `Send`, and an `ObjectStore`'s futures must be.
@@ -166,6 +166,42 @@ pub(crate) fn pump(response: &JsValue, mut tx: mpsc::Sender<Result<Vec<u8>, Stri
         }
     });
     Ok(())
+}
+
+/// `lines` as a `ReadableStream` of their bytes, for an answer that goes on (`/watch`'s, `/live`'s). Each piece is made as it is read,
+/// none ahead. `cancel()` ends the lines, and a read that waits with them.
+pub(crate) fn readable(lines: pondra::page::Lines) -> Result<JsValue, JsValue> {
+    let (pieces, stop) = futures::stream::abortable(lines.clone());
+    let pieces = Rc::new(RefCell::new(Some(pieces)));
+    let pull = Closure::<dyn FnMut(JsValue) -> js_sys::Promise>::new(move |controller: JsValue| {
+        let pieces = pieces.clone();
+        future_to_promise(async move {
+            let taken = pieces.borrow_mut().take(); // (the browser asks for one piece at a time)
+            let Some(mut open) = taken else { return Ok(JsValue::UNDEFINED) };
+            let piece = open.next().await;
+            if open.is_aborted() {
+                return Ok(JsValue::UNDEFINED); // (cancelled as it waited: the stream is closed, and its controller takes nothing more)
+            }
+            match piece {
+                Some(Ok(piece)) => {
+                    *pieces.borrow_mut() = Some(open);
+                    call_with(&controller, "enqueue", &[js_sys::Uint8Array::from(&piece[..]).into()])
+                }
+                Some(Err(e)) => Err(js_sys::Error::new(&e.to_string()).into()), // (a pull that rejects is the stream's error)
+                None => call_with(&controller, "close", &[]),
+            }
+        })
+    });
+    let cancel = Closure::<dyn FnMut()>::new(move || {
+        stop.abort();
+        lines.end();
+    });
+    let (source, room) = (js_sys::Object::new(), js_sys::Object::new());
+    set(&source, "pull", pull.into_js_value())?;
+    set(&source, "cancel", cancel.into_js_value())?;
+    set(&room, "highWaterMark", 0)?;
+    let class = function(&js_sys::global(), "ReadableStream")?;
+    js_sys::Reflect::construct(&class, &js_sys::Array::of2(&source, &room))
 }
 
 /// Cancels a response's body unread, so the rest of it is never fetched (a HEAD's, which wants the meta only).

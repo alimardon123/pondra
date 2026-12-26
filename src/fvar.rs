@@ -28,6 +28,7 @@ use datafusion::logical_expr::{
 use datafusion::physical_expr::expressions::CastExpr;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::prelude::SessionContext;
+use std::any::Any;
 use std::sync::Arc;
 
 /// Replaces `var` (`var_samp`, `variance`), `var_pop`, `stddev` (`stddev_samp`) and `stddev_pop` in a session. `avg`
@@ -114,6 +115,14 @@ pub(crate) fn as_double_state(args: StateFieldsArgs, make: impl FnOnce(StateFiel
 /// An accumulator over DOUBLE fed whole numbers (`as_double`).
 #[derive(Debug)]
 struct AsDouble(Box<dyn Accumulator>);
+
+/// The accumulator over DOUBLE under one that is fed whole numbers; any other as it is.
+pub(crate) fn over_doubles(all: Box<dyn Any>) -> Box<dyn Any> {
+    match all.downcast::<AsDouble>() {
+        Ok(all) => all.0,
+        Err(all) => all,
+    }
+}
 
 impl Accumulator for AsDouble {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> { self.0.update_batch(&[cast(&values[0], &DataType::Float64)?]) }
