@@ -34,9 +34,9 @@ orders.write.mode("overwrite").saveAsTable("orders")
 | `spark.conf.set(key, value)`, `get(key, default)`, `unset(key)` | the keys are kept for the functions that read them. The session time zone (`spark.sql.session.timeZone`) is Spark's: see the timestamps' row below. ANSI mode is on, as PySpark 4's is by default: an index past an array's end raises (and `elt`'s past its values), as an overflow does: `+`, `-`, `*`, a minus sign and `sum` of whole numbers raise `ARITHMETIC_OVERFLOW` past their type (an INT's or a BIGINT's) in F and in `spark.sql`. `size` of NULL is NULL. ANSI mode set to `false`, or a map key policy other than `EXCEPTION` and `LAST_WIN`, raises `NotImplementedError` |
 | `spark.range(n)`, `spark.range(start, end)` | a column `id` from `start` up to `end` minus 1 |
 | `spark.createDataFrame(rows, schema)` | a DataFrame of rows, or of an iterator of rows such as `zip(a, b)`. The schema is column names, a string such as `"id int, item string"`, or a `StructType`, which can nest structs, lists and maps (a struct or a map in a string schema raises `NotImplementedError`). A dict in a row is a map, as PySpark makes it, and a `Row` in one a struct |
-| `spark.catalog.listTables(dbName, pattern)` | the tables and views of a schema (the current one), and the temporary views, as rows with `name`, `database`, `tableType` and `isTemporary`. In a `pattern`, `*` stands for anything and `\|` separates choices |
+| `spark.catalog.listTables(dbName, pattern)` | the tables and views of a schema (the current one), and the temporary views, as rows with `name`, `catalog`, `namespace`, `tableType`, `isTemporary` and `database`. In a `pattern`, `*` stands for anything and `\|` separates choices |
 | `spark.catalog.tableExists(name, dbName)`, `getTable(name)` | `True` or `False`; the table's row, or an `AnalysisException` |
-| `spark.catalog.listColumns(name)` | a table's columns, as rows with `name`, `dataType` and `nullable` |
+| `spark.catalog.listColumns(name)` | a table's columns, as rows with `name`, `dataType`, `nullable`, `isPartition` and `isCluster` |
 | `spark.catalog.createTable(name, schema=…, description=…)`, `dropTable(name, ifExists)`, `truncateTable(name)`, `dropView(name)` | makes, drops or empties a table, or drops a view |
 | `spark.catalog.getCreateTableString(name)`, `analyzeTable(name)` | the SQL that makes the table; counts what it holds, for the planner |
 | `spark.catalog.dropTempView(name)` | forgets a temporary view. `True` if there was one |
@@ -668,7 +668,7 @@ print(o.select("id", "qty").orderBy(F.asc("qty"), F.desc("id")).collect())
 | `saveAsTable(name)` | a lake table: made, replaced (`overwrite`), or added to (`append`, by column name in any letter case). `partitionBy` is for a table being made |
 | `df.writeTo(name).create()`, `.replace()`, `.createOrReplace()` | a table made, or made anew. Before it: `partitionedBy(cols)`, `clusterBy(cols)` and `tableProperty(name, value)`, a table option |
 | `df.writeTo(name).append()` | adds the rows, by column name in any letter case |
-| `df.writeTo(name).overwrite(condition)` | puts the rows in place of those the condition holds for, in one commit. `overwritePartitions()` raises `NotImplementedError` |
+| `df.writeTo(name).overwrite(condition)` | puts the rows in place of those the condition holds for, in one commit. A row outside the condition is refused. `overwritePartitions()` raises `NotImplementedError` |
 | `insertInto(name, overwrite=False)` | adds the rows to a lake table. `overwrite=True` replaces them in one commit, the table kept: one that fails leaves the rows as they were. Into a keyed table a key it holds is refused (`23505`), as `INSERT` is |
 | `save(path)` | the files, or a Delta table, in a folder, in the format set |
 | `parquet(path)`, `csv(path)`, `json(path)`, `delta(path)` | the same, by format |

@@ -152,7 +152,7 @@ print(people.drop_nulls().rows(), people.drop_nulls(subset=["name"]).rows())
 
 | Method | SQL | Meaning |
 |---|---|---|
-| `pivot(on, index=None, values=None, aggregate_function=None, on_columns=None)` | `PIVOT` | a column for each value of `on`, a row for each of `index`. The cells hold `aggregate_function` of `values`: `"sum"`, `"mean"`, `"min"`, `"max"`, `"median"` or `"count"`. `index` is every other column unless given. Without `on_columns` the frame asks for the values `on` has now. A cell with no rows is null |
+| `pivot(on, index=None, values=None, aggregate_function=None, on_columns=None)` | `PIVOT` | a column for each value of `on`, a row for each of `index`. The cells hold `aggregate_function` of `values`: `"sum"`, `"mean"`, `"min"`, `"max"`, `"median"` or `"count"`. `index` is every other column unless given. Without `on_columns` the frame asks for the values `on` has now. A cell with no rows is null, or 0 for a count |
 | `unpivot(on=None, index=None, variable_name="variable", value_name="value")` | `UNPIVOT` | the columns `on` as rows: each one's name and value, beside the `index` columns. Nulls are kept |
 | `explode(*columns)` | `unnest` | a row for each item of a list column. A null list keeps its row with a null, and an empty one drops it |
 | `summarize()` | `SUMMARIZE` | a row for each column: its type, least and greatest value, nulls and more |

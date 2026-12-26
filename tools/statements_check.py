@@ -48,11 +48,14 @@ CASES = [
     call("alter_table", "orders", rename_to="x", set_tags={"a": "b"}, sql=Refused("give one of")),
     call("comment_on", "table", "orders", "it's [here] {id}", sql="""COMMENT ON table "orders" IS 'it''s [here] {id}'"""),
     call("comment_on", "column", "orders.c", None, sql='COMMENT ON column "orders"."c" IS NULL'),
+    call("comment_on", "column", "sales.Orders.Region [x]", "Where it went", sql="""COMMENT ON column "sales"."orders"."Region [x]" IS 'Where it went'"""),
     call("comment_on", "table; DROP TABLE orders", "x", "y", sql=Refused("a word of SQL's")),
     call("clone_table", "copy", "orders", shallow=True, sql='CREATE TABLE "copy" SHALLOW CLONE "orders"'),
     call("truncate_table", "copy", sql='TRUNCATE TABLE "copy"'),
     call("restore_table", "orders", version=3, live=False, sql='RESTORE TABLE "orders" TO VERSION AS OF 3'),  # (a version the story doesn't know)
     call("restore_table", "orders", timestamp="2026-01-02", live=False, sql="""RESTORE TABLE "orders" TO TIMESTAMP AS OF '2026-01-02'"""),
+    call("restore_table", "orders", version=3.9, sql=Refused("whole number")),
+    call("truncate_table", "orders", where="n = 1", sql=Refused("where")),  # (a DELETE's word: dropped, it would empty the table)
     call("restore_table", "orders", sql=Refused("at least one of")),
     call("drop_table", "copy", if_exists=True, cascade=True, sql='DROP TABLE IF EXISTS "copy" CASCADE'),
     call("undrop_table", "copy", sql='UNDROP TABLE "copy"'),
@@ -165,7 +168,7 @@ def in_python(name, args, options):
     try:
         getattr(db, name)(*args, **options)
         return said[0], None
-    except ValueError as e:
+    except (TypeError, ValueError) as e:
         return None, str(e)
 
 

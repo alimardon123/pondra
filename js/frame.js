@@ -751,24 +751,28 @@ export class Frame {
   /** A column for each value of `on`, a row for each of `index`, and in the cells `aggregateFunction` of `values` ("sum",
    * "mean", "min", "max", "median" or "count"): `pivot("item", { index: "city", values: "qty", aggregateFunction: "sum" })`.
    * `index` is every other column unless given. The columns are `on`'s values now, which this asks for, or the ones you
-   * name in `onColumns`. A cell with no rows is null, a sum too. */
-  pivot(on, { index = null, values = null, aggregateFunction = null, onColumns = null } = {}) {
+   * name in `onColumns`. A cell with no rows is null, a sum too, and 0 for a count. */
+  pivot(on, { index = null, values = null, aggregateFunction = null, onColumns = null, ...other } = {}) {
+    known("pivot", other);
     const fn = PIVOTS[aggregateFunction];
     if (!fn) throw new Error(`pivot({ aggregateFunction: ${JSON.stringify(aggregateFunction)} }): one of ${Object.keys(PIVOTS).join(", ")}, for the rows that share a cell`);
     const given = values === null ? null : flat([values]);
     const names = index !== null && given ? [] : this._names();
     const keys = later([names], ([ns]) => (index !== null ? flat([index]) : ns.filter((c) => c !== on && !given?.includes(c))));
     const cells = later([names, keys], ([ns, ks]) => given ?? ns.filter((c) => c !== on && !ks.includes(c)));
-    const across = onColumns ?? handled(this.select(col(on)).dropNulls().unique().sort(on).rows().then((rows) => rows.map((r) => Object.values(r)[0])));
+    // (each value and the name of its column: the text SQL makes of it, so Python's columns have the same names)
+    const across = onColumns?.map((x) => [x, String(x)]) ?? handled(this.select(`${quote(on)} AS v`, `CAST(${quote(on)} AS VARCHAR) AS n`)
+      .filter("v IS NOT NULL").unique().sort("v").rows().then((rows) => rows.map((r) => [r.v, r.n])));
     return this._step((r) => later([keys, cells, across], ([ks, cs, xs]) => {
-      const picked = cs.flatMap((v) => xs.map((x) => `${fn}(${quote(v)}) FILTER (WHERE ${quote(on)} = ${literal(x)}) AS ${quote(cs.length === 1 ? String(x) : `${v}_${x}`)}`));
+      const picked = cs.flatMap((v) => xs.map(([x, n]) => `${fn}(${quote(v)}) FILTER (WHERE ${quote(on)} = ${literal(x)}) AS ${quote(cs.length === 1 ? n : `${v}_${n}`)}`));
       return `SELECT ${[...ks.map(quote), ...picked].join(", ")} FROM ${r}${ks.length ? ` GROUP BY ${ks.map(quote).join(", ")}` : ""}`;
     }));
   }
 
   /** The columns `on` as rows, one a column: its name in `variableName` and its value in `valueName`, beside the `index`
    * columns. `on` is every column that isn't in `index` unless given. */
-  unpivot(on = null, { index = null, variableName = "variable", valueName = "value" } = {}) {
+  unpivot(on = null, { index = null, variableName = "variable", valueName = "value", ...other } = {}) {
+    known("unpivot", other);
     const keys = index === null ? [] : flat([index]);
     const cols = on === null ? then(this._names(), (names) => names.filter((c) => !keys.includes(c))) : flat([on]);
     const row = (c, r) => `SELECT ${[...keys.map(quote), `${literal(c)} AS ${quote(variableName)}`, `${quote(c)} AS ${quote(valueName)}`].join(", ")} FROM ${r}`;
@@ -993,12 +997,13 @@ export class Frame {
    * `write_table`. */
   async writeTable(name, { mode = "create" } = {}) {
     const text = await this.sql();
-    const into = mode === "append" || mode === "upsert" ? `${name} (${(await this.columns()).map(quote).join(", ")})` : name;
+    const table = tableName(name);
+    const into = mode === "append" || mode === "upsert" ? `${table} (${(await this.columns()).map(quote).join(", ")})` : table;
     const bodies = new Map([
-      ["create", `CREATE TABLE ${name} AS ${text}`],
+      ["create", `CREATE TABLE ${table} AS ${text}`],
       ["append", `INSERT INTO ${into} ${text}`],
       ["upsert", `INSERT OR REPLACE INTO ${into} ${text}`], // (into a keyed table: a row whose key is there changes it)
-      ["overwrite", `CREATE OR REPLACE TABLE ${name} AS ${text}`],
+      ["overwrite", `CREATE OR REPLACE TABLE ${table} AS ${text}`],
     ]);
     if (!bodies.has(mode)) throw new Error(`mode ${mode}: create, append, overwrite or upsert`);
     return this._con.sql(bodies.get(mode), this._params);
@@ -1088,6 +1093,12 @@ function reversedOrder(order) {
 }
 
 /** `groupBy(...)`: its `agg(...)` steps, and `len()`. */
+/** An option a method doesn't have is refused by name, never dropped. */
+function known(method, other) {
+  const [name] = Object.keys(other);
+  if (name) throw new TypeError(`${method}({ ${name} }): not an option here`);
+}
+
 const PIVOTS = { sum: "sum", mean: "avg", min: "min", max: "max", median: "median", count: "count" };
 
 class GroupBy {

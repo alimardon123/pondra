@@ -275,7 +275,7 @@ def sorts(con):
 
 def spark_tables(spark):
     """PySpark's ways to make and list tables: writeTo, saveAsTable in any letter case, spark.catalog and Delta's builder."""
-    from pondra.spark import DeltaTable, functions as F
+    from pondra.spark import DeltaTable, SparkSession, functions as F
     cat, rows = spark.catalog, lambda t: [tuple(r) for r in spark.table(t).orderBy("id").collect()]
     two = spark.createDataFrame([(1, "a"), (2, "b")], "id bigint, s string")
     turned = spark.createDataFrame([("c", 3)], "S string, ID bigint")  # (its columns in another order and case)
@@ -302,6 +302,44 @@ def spark_tables(spark):
     checks["DeltaTable.create(…)"] = made.toDF().dtypes == [("id", "bigint"), ("d", "date"), ("x", "int")] and "CLUSTER BY (id)" in cat.getCreateTableString("sp_b") \
         and refused(DeltaTable.create(spark).tableName("sp_b").addColumn("id", "BIGINT").execute) == "AnalysisException"
     checks["DeltaTable.clone"] = DeltaTable.forName(spark, "sp_a").clone("sp_c").toDF().count() == 2
+    # what is refused, where it was dropped or did something else (the review of 12-26)
+    two.createOrReplaceTempView("sp_hidden")
+    two.write.mode("ignore").saveAsTable("sp_hidden")
+    checks["saveAsTable's ignore isn't stopped by a temporary view of the name"] = cat._found("sp_hidden") is not None
+    cat.dropTempView("sp_hidden")
+    cat.dropTable("sp_hidden")
+    checks["a row outside overwrite's condition, a second pivot, and partitionBy that isn't the table's are refused"] = \
+        [refused(lambda: two.writeTo("sp_a").overwrite("id = 1")), refused(lambda: two.groupBy("id").pivot("s").pivot("id")),
+         refused(lambda: two.write.partitionBy("id").mode("append").saveAsTable("sp_a"))] == ["AnalysisException"] * 3 and rows("sp_a") == [(1, "a"), (2, "b")]
+    for said in ("first", "second"):
+        DeltaTable.createIfNotExists(spark).tableName("sp_said").addColumn("id", "INT").comment(said).execute()
+    checks["createIfNotExists leaves the comment of the table that is there"] = "'first'" in cat.getCreateTableString("sp_said")
+    cat.dropTable("sp_said")
+    with spark.con.transaction():
+        turned.write.mode("append").saveAsTable("sp_a")
+    checks["an append in another letter case, in a transaction"] = rows("sp_a") == [(1, "a"), (2, "b"), (3, "c")]
+    dated = spark.createDataFrame([(1, dt.date(2026, 1, 1))], "id int, d date").writeTo("sp_d").partitionedBy(F.years("d"), F.bucket(4, "id"))
+    dated.create()
+    checks["writeTo partitioned by years and bucket"] = "PARTITION BY (year(d), bucket(4, id))" in cat.getCreateTableString("sp_d")
+    cat.dropTable("sp_d")
+    # a time with no offset is the session's zone's
+    spark.sql("CREATE TABLE sp_t (id INT)")
+    spark.sql("INSERT INTO sp_t VALUES (1)")
+    time.sleep(0.05)
+    then = dt.datetime.now(dt.timezone.utc)
+    time.sleep(0.05)
+    spark.sql("INSERT INTO sp_t VALUES (2)")
+    active, SparkSession._active = SparkSession._active, spark
+    spark.conf.set("spark.sql.session.timeZone", "Asia/Tokyo")
+    try:
+        tokyo = str((then + dt.timedelta(hours=9)).replace(tzinfo=None))
+        past = spark.read.option("timestampAsOf", tokyo).table("sp_t").count()
+        DeltaTable.forName(spark, "sp_t").restoreToTimestamp(tokyo)
+        checks["timestampAsOf and restoreToTimestamp read a time in the session's zone"] = [past, spark.table("sp_t").count()] == [1, 1]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", "UTC")
+        SparkSession._active = active
+    cat.dropTable("sp_t")
     here = cat.currentDatabase()
     cat.createDatabase("sp_db")
     two.writeTo("sp_db.only_there").create()
@@ -313,6 +351,7 @@ def spark_tables(spark):
     cat.dropDatabase("sp_db", cascade=True)
     checks["dropDatabase and databaseExists"] = [cat.databaseExists("sp_db"), cat.databaseExists(here)] == [False, True]
     checks["listColumns, listTables by a pattern"] = [(c.name, c.dataType) for c in cat.listColumns("sp_a")] == [("id", "bigint"), ("s", "string")] \
+        and [c.isPartition for c in cat.listColumns("sp_a")] == [False, True] and refused(lambda: cat.listTables("sp_none")) == "AnalysisException" \
         and sorted(t.name for t in cat.listTables(pattern="SP_*|zz")) == ["sp_a", "sp_b", "sp_c"]
     cat.dropTable("sp_b")
     checks["dropTable, getTable of none"] = not cat.tableExists("sp_b") and refused(lambda: cat.getTable("sp_b")) == "AnalysisException"

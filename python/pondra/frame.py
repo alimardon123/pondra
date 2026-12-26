@@ -922,16 +922,20 @@ class Frame:
         """A column for each value of `on`, a row for each of `index`, and in the cells `aggregate_function` of `values`
         ("sum", "mean", "min", "max", "median" or "count"): `pivot("item", index="city", values="qty",
         aggregate_function="sum")`. `index` is every other column unless given. The columns are `on`'s values now, which
-        this asks for, or the ones you name in `on_columns`. A cell with no rows is null, a sum too. (Polars' `pivot`.)"""
+        this asks for, or the ones you name in `on_columns`. A cell with no rows is null, a sum too, and 0 for a count. (Polars' `pivot`.)"""
         if aggregate_function not in _PIVOTS:
             raise ValueError(f"pivot(aggregate_function={aggregate_function!r}): one of {', '.join(_PIVOTS)}, for the rows that share a cell")
         given = _flat([values]) if values is not None else None
         keys = _flat([index]) if index is not None else [c for c in self.columns if c != on and c not in (given or [])]
         cells = given if given is not None else [c for c in self.columns if c != on and c not in keys]
         if on_columns is None:
-            on_columns = [next(iter(r.values())) for r in self.select(col(on)).drop_nulls().unique().sort(on).rows()]
-        picked = [f"{_PIVOTS[aggregate_function]}({_quote(v)}) FILTER (WHERE {_quote(on)} = {_literal(x)}) AS {_quote(_shown_as(x) if builtins.len(cells) == 1 else f'{v}_{_shown_as(x)}')}"
-                  for v in cells for x in on_columns]
+            # (each value and the name of its column: the text SQL makes of it, so JavaScript's columns have the same names)
+            asked = self.select(f"{_quote(on)} AS v", f"CAST({_quote(on)} AS VARCHAR) AS n").filter("v IS NOT NULL").unique().sort("v")
+            across = [(r["v"], r["n"]) for r in asked.rows()]
+        else:
+            across = [(x, str(x).lower() if isinstance(x, bool) else str(x)) for x in on_columns]
+        picked = [f"{_PIVOTS[aggregate_function]}({_quote(v)}) FILTER (WHERE {_quote(on)} = {_literal(x)}) AS {_quote(n if builtins.len(cells) == 1 else f'{v}_{n}')}"
+                  for v in cells for x, n in across]
         group = f" GROUP BY {', '.join(map(_quote, keys))}" if keys else ""
         return self._step(lambda r: f"SELECT {', '.join([*map(_quote, keys), *picked])} FROM {r}{group}")
 
@@ -1208,11 +1212,6 @@ def _flat(xs):
     for x in xs:
         out.extend(_flat(x) if isinstance(x, (list, tuple)) else [x])
     return out
-
-
-def _shown_as(v):
-    """A value as the name of its pivoted column (Polars' `true`, where Python says `True`)."""
-    return str(v).lower() if isinstance(v, bool) else str(v)
 
 
 _PIVOTS = {"sum": "sum", "mean": "avg", "min": "min", "max": "max", "median": "median", "count": "count"}

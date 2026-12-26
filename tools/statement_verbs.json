@@ -49,7 +49,7 @@
    "example": ["copy_into(\"orders\", \"s3://shop/in/*.csv\", format=\"csv\", header=True)", "copyInto(\"orders\", \"s3://shop/in/*.csv\", { format: \"csv\", header: true })"]},
   {"py": "comment_on",
    "sql": "COMMENT ON {kind} {name} IS {comment}",
-   "args": ["kind:words", "name:table", "comment:nullable"],
+   "args": ["kind:words", "name:about", "comment:nullable"],
    "about": "Says in words what something is; with no comment, takes the words away.",
    "covers": ["COMMENT ON"],
    "example": ["comment_on(\"column\", \"orders.amount\", \"In euros, with tax\")", "commentOn(\"column\", \"orders.amount\", \"In euros, with tax\")"]},

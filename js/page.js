@@ -1,13 +1,14 @@
 // The node of a web page: Pondra's engine as a WebAssembly module (web/), for `connect()` where there is no process to
 // load the library into. `index.js` imports this file only there, on the first connect().
 import init, { Page } from "./pondra_web.js";
+import { NO_BODY, plainBody } from "./body.js";
 
 let loading = null; // (the module, once a page: its file is downloaded on the first connect())
 
 /** The module's file, `pondra_web_bg.wasm.gz` beside this one, unpacked as it arrives and compiled meanwhile: a third of
  * its size to download, whatever server it is on. */
-const load = () => (loading ??= unpacked(new URL("./pondra_web_bg.wasm.gz", import.meta.url)).then((module_or_path) => init({ module_or_path }), (e) => {
-  loading = null; // (a download that failed is tried again by the next connect())
+const load = () => (loading ??= unpacked(new URL("./pondra_web_bg.wasm.gz", import.meta.url)).then((module_or_path) => init({ module_or_path })).catch((e) => {
+  loading = null; // (a download that failed, or was cut short, is tried again by the next connect())
   throw e;
 }));
 
@@ -32,9 +33,9 @@ export async function inPage(lake, settings) {
   const running = new Set();
   const answer = async (url, method, body, headers) => {
     const { pathname, search } = new URL(url);
-    const sent = body == null || typeof body === "string" || body instanceof Uint8Array ? body : new Uint8Array(await new Response(body).arrayBuffer());
+    const sent = await plainBody(body);
     const a = await page.request(method, pathname + search, headers, sent);
-    return new Response([204, 205, 304].includes(a.status) ? null : a.body, a);
+    return new Response(NO_BODY.has(a.status) ? null : a.body, a);
   };
   return {
     lake, url: "http://page", settings, connections: 0,

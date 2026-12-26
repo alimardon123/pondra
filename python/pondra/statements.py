@@ -57,10 +57,22 @@ _types = _given(lambda v: [f"{_quote(n)} TYPE {_type(t)}" for n, t in v.items()]
 _renames = _given(lambda v: [f"{_quote(old)} TO {_quote(new)}" for old, new in v.items()])
 _text = _given(lambda v: _literal(str(v)))
 _nullable = _literal
-_number = _given(lambda v: str(int(v)))
 _sql = _given(str)
 _superuser = _given(lambda v: "SUPERUSER" if v else "NOSUPERUSER")
 _tags = _given(lambda v: ", ".join(_literal(k) if t is None else f"{_literal(k)} = {_literal(t)}" for k, t in v.items()))
+
+
+@_given
+def _number(v):
+    if not re.fullmatch(r"\d+", str(v)):
+        raise ValueError(f"{v}: a whole number is meant here")
+    return str(v)
+
+
+def _about(v, kind):
+    """What a comment is on: a table and the like by name; a column of one, `orders.Amount`, its own name as it is."""
+    table, dot, column = v.rpartition(".")
+    return f"{_table_name(table)}.{column if column.startswith(chr(34)) else _quote(column)}" if dot and kind.strip().lower() == "column" else _table_name(v)
 
 
 def _flag(v):
@@ -167,7 +179,7 @@ class Statements:
     def comment_on(self, kind, name, comment):
         """Says in words what something is; with no comment, takes the words away.
         `db.comment_on("column", "orders.amount", "In euros, with tax")`"""
-        return self._run(_statement("COMMENT ON {kind} {name} IS {comment}", kind=_words(kind), name=_table(name), comment=_nullable(comment)))
+        return self._run(_statement("COMMENT ON {kind} {name} IS {comment}", kind=_words(kind), name=_about(name, kind), comment=_nullable(comment)))
 
     def drop_view(self, name, *, if_exists=False, cascade=False):
         """Drops a view (`drop_materialized_view` a materialized one)."""

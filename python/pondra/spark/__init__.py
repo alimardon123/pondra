@@ -1144,10 +1144,25 @@ class _Catalog:
     def __init__(self, spark):
         self.spark = spark
 
-    def _named(self, name, dbName=None):
-        """A table's name as (its schema, itself): `sales.orders`, or `orders` in the current one."""
-        parts = [_unticked(p) for p in name.split(".")]
-        return (parts[-2] if len(parts) > 1 else dbName or self.currentDatabase()), parts[-1]
+    def _tables(self, dbName=None):
+        """A schema's tables and views (the current one's): `sales`, or `other.sales` of an attached lake."""
+        *catalog, db = [_unticked(p) for p in (dbName or self.currentDatabase()).split(".")]
+        where = f"lower(table_catalog) = lower({_literal(catalog[0])})" if catalog else "table_catalog = current_database()"
+        rows = self.spark.con.sql(f"SELECT table_catalog AS catalog, table_schema AS db, table_name AS name, table_type AS kind FROM information_schema.tables WHERE {where} AND lower(table_schema) = lower({_literal(db)})").rows()
+        return [Row(name=r["name"], catalog=r["catalog"], namespace=[r["db"]], description=None, tableType=r["kind"], isTemporary=False, database=r["db"]) for r in rows]
+
+    def _temporary(self):
+        return [Row(name=n, catalog=None, namespace=[], description=None, tableType="TEMPORARY", isTemporary=True, database=None) for n in self.spark.con._temp]
+
+    def _found(self, name, dbName=None):
+        """The lake's own table or view of this name (no temporary view), or None."""
+        db, _, name = name.rpartition(".")
+        return next((t for t in self._tables(db or dbName) if t.name.lower() == _unticked(name).lower()), None)
+
+    def _laid_out(self, name):
+        """What a table is partitioned and clustered by, as its CREATE TABLE says it: `day, bucket(4, id)`, or ""."""
+        made = self.spark.con.show_create_table(name).item()
+        return [m.group(1).removeprefix("(").removesuffix(")") if (m := re.search(rf"^{word} BY (\(.*\)|.*?);?$", made, re.M)) else "" for word in ("PARTITION", "CLUSTER")]
 
     def _one(self, found, kind, name):
         if not found:
@@ -1161,7 +1176,7 @@ class _Catalog:
         return self.spark.con.sql("SELECT current_schema() AS s").item()
 
     def setCurrentDatabase(self, dbName):
-        self.spark.con._run(f"USE {_quote(dbName)}")
+        self.spark.con._run(f"USE {_table_name(dbName)}")
 
     def listDatabases(self, pattern=None):
         rows = self.spark.con.sql("SELECT catalog_name AS catalog, schema_name AS name FROM information_schema.schemata WHERE catalog_name = current_database()").rows()
@@ -1184,24 +1199,25 @@ class _Catalog:
 
     def listTables(self, dbName=None, pattern=None):
         """The tables and views of a schema (the current one), and the session's temporary views."""
-        db = (dbName or self.currentDatabase()).lower()
-        rows = self.spark.con.sql("SELECT table_schema AS db, table_name AS name, table_type AS kind FROM information_schema.tables WHERE table_catalog = current_database()").rows()
-        found = [Row(name=r["name"], database=r["db"], tableType=r["kind"], isTemporary=False) for r in rows if r["db"].lower() == db]
-        found += [Row(name=n, database=None, tableType="TEMPORARY", isTemporary=True) for n in self.spark.con._temp]
-        return [t for t in found if _like(t.name, pattern)]
+        found = self._tables(dbName)
+        if dbName is not None and not found and "." not in dbName:
+            self.getDatabase(_unticked(dbName))  # (one that isn't there is refused, as PySpark refuses it)
+        return [t for t in found + self._temporary() if _like(t.name, pattern)]
 
     def getTable(self, tableName):
-        db, name = self._named(tableName)
-        found = [t for t in self.listTables(db) if t.name.lower() == name.lower() and ("." not in tableName or not t.isTemporary)]
-        return self._one(sorted(found, key=lambda t: not t.isTemporary), "TABLE_OR_VIEW", tableName)  # (a temporary view hides a table)
+        hidden = [t for t in self._temporary() if t.name.lower() == _unticked(tableName).lower()]  # (a temporary view hides a table)
+        return self._one(hidden or [t for t in [self._found(tableName)] if t], "TABLE_OR_VIEW", tableName)
 
     def tableExists(self, tableName, dbName=None):
-        db, name = self._named(tableName, dbName)
-        return any(t.name.lower() == name.lower() and (not t.isTemporary or not dbName and "." not in tableName) for t in self.listTables(db))
+        return dbName is None and any(t.name.lower() == _unticked(tableName).lower() for t in self._temporary()) or self._found(tableName, dbName) is not None
 
     def listColumns(self, tableName, dbName=None):
-        table = self.spark.table(tableName if dbName is None else f"{dbName}.{tableName}")
-        return [Row(name=n, description=None, dataType=t, nullable=table.schema.field(n).nullable) for n, t in table.dtypes]
+        name = tableName if dbName is None else f"{dbName}.{tableName}"
+        table, of = self.spark.table(name), self.getTable(name)
+        parts, clusters = self._laid_out(name) if of.tableType == "BASE TABLE" else ("", "")
+        within = lambda c, by: any(c == _unticked(p.strip()) for p in by.split(","))
+        return [Row(name=n, description=None, dataType=t, nullable=table.schema.field(n).nullable, isPartition=within(n, parts), isBucket=False,
+                    isCluster=within(n, clusters)) for n, t in table.dtypes]
 
     def createTable(self, tableName, path=None, source=None, schema=None, description=None, **options):
         if path or source or options or schema is None:
@@ -1314,7 +1330,7 @@ class _Reader:
                 raise ValueError(f"spark.read.option('{k}') isn't taken for a table: versionAsOf or timestampAsOf")
         if not self.opts:
             return self.spark.table(name)
-        frame = self.spark.con.at(**{self.MOMENTS[k]: v for k, v in self.opts.items()}).table(name)
+        frame = self.spark.con.at(**{self.MOMENTS[k]: v if k == "versionasof" else _moment(self.spark.con, v) for k, v in self.opts.items()}).table(name)
         frame.schema  # (planned now, as spark.table's)
         return DataFrame(self.spark, frame)
 
@@ -2740,6 +2756,9 @@ class _Pivoted(GroupedData):
         super().__init__(df, keys)
         self.name, self.on, self.values = name, on, values
 
+    def pivot(self, pivot_col, values=None):
+        raise errors.AnalysisException("[UNSUPPORTED_FEATURE.REPEATED_PIVOT] pivot after a pivot: one a groupBy")
+
     def agg(self, *exprs):
         rows = GroupedData(self.df, [*self.keys, *self.df._bound(_cols([self.on]))]).agg(*exprs)
         names = rows.columns
@@ -2792,16 +2811,16 @@ class _Writer:
 
     def saveAsTable(self, name):
         self.df._gather()
-        f, con = _written(self.df._f), self.df.spark.con
+        f, con, parts = _written(self.df._f), self.df.spark.con, list(map(_plainly, self.parts))
         if self.how == "append":
             try:
-                return _append(con, f, name)
+                return _append(con, f, name, parts)
             except RuntimeError as e:
-                if "no table" not in str(e):
+                if getattr(e, "sqlstate", None) != "42P01":
                     raise
-        if self.how == "ignore" and self.df.spark.catalog.tableExists(name):
+        if self.how == "ignore" and self.df.spark.catalog._found(name):  # (a temporary view of the name is no table)
             return None
-        return _create_as(con, self.df._f, name, self.how == "overwrite", self.parts)  # (a new table: the frame's own types)
+        return _create_as(con, self.df._f, name, self.how == "overwrite", parts)  # (a new table: the frame's own types)
 
     def insertInto(self, name, overwrite=False):
         self.df._gather()
@@ -2867,14 +2886,21 @@ class _Writer:
         return self.format("delta").save(path, mode=mode)
 
 
+def _moment(con, t):
+    """A time to read or restore a table at, as text: one that names no offset is in the session's time zone."""
+    from . import functions as F
+    zone = F._session_zone()
+    return str(t) if zone is None else con.sql("SELECT CAST(spark_timestamp($t, $z) AS VARCHAR) AS t", t=str(t), z=zone).item()
+
+
 def _plainly(name):
     """A name as it is, quoted where SQL needs it."""
     return name if re.fullmatch(r"[a-z_][a-z0-9_]*", name) else _quote(name)
 
 
 def _with(parts, options=None):
-    """The `WITH (…)` of a table being made: its options, and the columns it is partitioned by."""
-    given = {**(options or {}), **({"partition_by": ", ".join(map(_plainly, parts))} if parts else {})}
+    """The `WITH (…)` of a table being made: its options, and what it is partitioned by (as SQL)."""
+    given = {**(options or {}), **({"partition_by": ", ".join(parts)} if parts else {})}
     return f" WITH ({', '.join(f'{_plainly(k)} = {_literal(v)}' for k, v in given.items())})" if given else ""
 
 
@@ -2883,18 +2909,20 @@ def _create_as(con, f, name, replace=False, parts=(), options=None):
     return con._run(f"CREATE {'OR REPLACE ' * bool(replace)}TABLE {_table_name(name)}{_with(parts, options)} AS {f.sql}", f._params, f._sent)
 
 
-def _append(con, f, name):
-    """A frame's rows into a table, each column into the table's of its name, whatever its case, as PySpark appends."""
-    try:
-        return f.write_table(name, "append")
-    except RuntimeError as e:
-        if getattr(e, "sqlstate", None) != "42703":
-            raise
-        theirs = con.table(name).columns
-        cased = [_match(c, theirs) or c for c in f.columns]
-        if cased == f.columns:
-            raise
-    return f.rename(dict(zip(f.columns, cased))).write_table(name, "append")
+def _as_theirs(con, f, name):
+    """A frame with its columns named as the table's are, whatever their case, as PySpark matches them."""
+    theirs = con.sql(f"SELECT * FROM {_table_name(name)}").columns  # (the table itself, not a temporary view of its name)
+    cased = {c: _match(c, theirs) or c for c in f.columns}
+    return f if all(c == t for c, t in cased.items()) else f.rename(cased)
+
+
+def _append(con, f, name, parts=()):
+    """A frame's rows into a table, each column into the table's of its name. (The names are matched first: an INSERT tried
+    and refused would end the caller's transaction.)"""
+    f = _as_theirs(con, f, name)
+    if parts and (has := SparkSession(con).catalog._laid_out(name)[0]) != ", ".join(parts):
+        raise errors.AnalysisException(f"append to {name} with partitionBy({', '.join(parts)}): the table is partitioned by {has or 'nothing'}")
+    return f.write_table(name, "append")
 
 
 def _replace_rows(con, f, name, condition=None):
@@ -2933,7 +2961,7 @@ class _WriterV2:
         return self
 
     def partitionedBy(self, col, *cols):
-        self.parts = [_unticked(c) if isinstance(c, str) else c._name for c in (col, *cols)]
+        self.parts = [_plainly(_unticked(c)) if isinstance(c, str) else re.sub(r"^(year|month|day|hour)s\(", r"\1(", _as_sql(c)) for c in (col, *cols)]
         return self
 
     def clusterBy(self, col, *cols):
@@ -2947,7 +2975,7 @@ class _WriterV2:
         _create_as(self.df.spark.con, self.df._f, self.name, True, self.parts, self.opts)
 
     def replace(self):
-        self.df.spark.catalog.getTable(self.name)
+        self.df.spark.catalog._one([t for t in [self.df.spark.catalog._found(self.name)] if t], "TABLE_OR_VIEW", self.name)
         self.createOrReplace()
 
     def append(self):
@@ -2957,8 +2985,11 @@ class _WriterV2:
     def overwrite(self, condition):
         self._rows_only("overwrite")
         con, f = self.df.spark.con, _written(self.df._f)
-        theirs = con.table(self.name).columns
-        _replace_rows(con, f.rename({c: _match(c, theirs) or c for c in f.columns}), self.name, condition)
+        f = _as_theirs(con, f, self.name)
+        outside = f.filter(f"NOT coalesce({_as_sql(condition)}, false)").limit(1).rows()
+        if outside:  # (as Delta refuses them: they would land beside the rows they were meant to replace)
+            raise errors.AnalysisException(f"writeTo(…).overwrite({_as_sql(condition)}): a row to write is outside the condition: {outside[0]}")
+        _replace_rows(con, f, self.name, condition)
 
     def overwritePartitions(self):
         raise NotImplementedError("writeTo(…).overwritePartitions(): say which rows go: overwrite(F.col('day') == '2026-01-01')")
@@ -3003,7 +3034,7 @@ class DeltaTable:
         return self._restored(version=version)
 
     def restoreToTimestamp(self, timestamp):
-        return self._restored(timestamp=str(timestamp))
+        return self._restored(timestamp=_moment(self.spark.con, timestamp))
 
     def _restored(self, **to):
         answer = self.spark.con.restore_table(self.name, **to)  # (its counts, as the one-row DataFrame Delta gives)
@@ -3087,7 +3118,7 @@ class DeltaTableBuilder:
         return self
 
     def partitionedBy(self, *cols):
-        self.parts = _flat(cols)
+        self.parts = list(map(_plainly, _flat(cols)))
         return self
 
     def clusterBy(self, *cols):
@@ -3102,9 +3133,9 @@ class DeltaTableBuilder:
         if self.name is None or not self.cols:
             raise ValueError("DeltaTable.create(…): give it tableName(…) and addColumn(…) first")
         if self.there:
-            self.spark.catalog.getTable(self.name)
-        self.spark.con._run(f"{self.verb} {_table_name(self.name)} ({', '.join(self.cols)}){_with(self.parts, self.opts)}")
-        if self.says:
+            self.spark.catalog._one([t for t in [self.spark.catalog._found(self.name)] if t], "TABLE_OR_VIEW", self.name)
+        made = self.spark.con._run(f"{self.verb} {_table_name(self.name)} ({', '.join(self.cols)}){_with(self.parts, self.opts)}")
+        if self.says and not made.get("exists"):  # (IF NOT EXISTS leaves the one that is there as it is)
             self.spark.con.comment_on("TABLE", self.name, self.says)
         return DeltaTable.forName(self.spark, self.name)
 

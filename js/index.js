@@ -14,7 +14,8 @@
 //   for await (const row of db.watch("events")) { … }   // new rows as they commit
 //   const top = db.table("events").filter(col("amount").gt(100)).groupBy("user").agg(col("amount").sum());
 //   for (const row of await top) …                       // a frame: a query, run when awaited (frame.js)
-import { Frame, cellCondition, fromJson, literal, quote, requestJson, scan } from "./frame.js";
+import { NO_BODY, plainBody } from "./body.js";
+import { Frame, cellCondition, fromJson, literal, quote, requestJson, scan, tableName } from "./frame.js";
 import { Statements } from "./statements.js";
 
 export { Expr, Frame, Merge, all, coalesce, col, concat, concatStr, count, first, fn, last, len, lit, max, mean, median, min, nUnique, sqlExpr, sum, when } from "./frame.js";
@@ -428,14 +429,15 @@ export class Pondra extends Statements {
     }
     if (!Array.isArray(data)) throw new Error("writeTable(name, data): data is a frame, a query's text, or an array of row objects");
     if (mode === "append") return data.length ? this.append(name, data) : null;
+    if (!data.length && mode === "upsert") return null;
     if (!data.length) throw new Error("writeTable: no rows, so no columns to make the table with (write a frame, or some rows)");
     const columns = columnsOf(data);
     if (mode === "upsert") {
       const values = data.map((row) => `(${columns.map(([c]) => literal(row[c])).join(", ")})`).join(", ");
-      return this.sql(`INSERT OR REPLACE INTO ${name} (${columns.map(([c]) => quote(c)).join(", ")}) VALUES ${values}`);
+      return this.sql(`INSERT OR REPLACE INTO ${tableName(name)} (${columns.map(([c]) => quote(c)).join(", ")}) VALUES ${values}`);
     }
-    if (mode === "overwrite") await this.sql(`DROP TABLE IF EXISTS ${name}`);
-    await this.sql(`CREATE TABLE ${name} (${columns.map(([c, t]) => `${quote(c)} ${t}`).join(", ")})`);
+    if (mode === "overwrite") await this.sql(`DROP TABLE IF EXISTS ${tableName(name)}`);
+    await this.sql(`CREATE TABLE ${tableName(name)} (${columns.map(([c, t]) => `${quote(c)} ${t}`).join(", ")})`);
     return this.append(name, data);
   }
 
@@ -922,7 +924,6 @@ export async function open(dir, options = {}) {
 }
 
 // Statuses whose answers have no body (a Response refuses one).
-const NO_BODY = new Set([204, 205, 304]);
 
 /** fetch, for a node in this process: a request goes straight to the node's router inside this process, with no
  * socket, and its answer's body is read a piece at a time as the node writes it (a live query's answers, a
@@ -932,7 +933,7 @@ function inProcess(addon, handle) {
   const unread = new FinalizationRegistry((id) => addon.free(id));
   return async (url, { method = "GET", body = null, headers = {} } = {}) => {
     const { pathname, search } = new URL(url);
-    const sent = body == null || typeof body === "string" || body instanceof Uint8Array ? body : new Uint8Array(await new Response(body).arrayBuffer());
+    const sent = await plainBody(body);
     const [status, head, id, first] = await addon.request(handle, method, pathname + search, JSON.stringify(headers), sent);
     const init = { status, headers: JSON.parse(head) };
     if (!id || NO_BODY.has(status)) { // (the body came whole with its head, as most do)

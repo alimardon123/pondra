@@ -56,9 +56,10 @@ def spoken(name):
 
 def values(verb, lang):
     """What fills the template: each argument through its kind, and an ALTER's actions as one."""
-    call = {"py": "{0}=_{1}({0})", "js": "{0}: as.{2}({0})"}[lang]
+    call = {"py": "{0}=_{1}({0}{3})", "js": "{0}: as.{2}({0}{3})"}[lang]
     actions = verb.get("actions", {})
-    out = [call.format(n if lang == "py" else spoken(n), k, camel(k)) for n, k, _ in arguments(verb) if n not in actions]
+    told = {"about": ", kind"}  # (a kind of argument that is read with another one)
+    out = [call.format(n if lang == "py" else spoken(n), k, camel(k), told.get(k, "")) for n, k, _ in arguments(verb) if n not in actions]
     if actions:
         each = ", ".join(f"({json.dumps(words)}, _{k}({n}))" if lang == "py" else f"[{json.dumps(words)}, as.{camel(k)}({n})]"
                          for n, (k, words) in actions.items())
@@ -94,12 +95,14 @@ def javascript(verb):
     has_options = any(n == "options" for n, _, _ in args)
     keys = [spoken(n) for n, _, how in args if how in ("key", "option") and n != "options"]
     place = [n if how == "place" else f"{n} = null" for n, _, how in args if how in ("place", "first")]
-    given = [*place, *(["given = {}"] if keys or has_options else [])]
+    given = [*place, "given = {}"]
     doc = about(verb, "js")
     lines = ["  " + d if not i else "   * " + d for i, d in enumerate(doc)]
     head = "" if verb.get("returns") else "async "  # (a frame is awaited itself)
     lines.append(f"  {head}{camel(verb['py'])}({', '.join(given)}) {{")
-    if keys or has_options:
+    if not keys and not has_options:
+        lines.append("    keywords(given, []); // (it has none: one that is given is refused, not dropped)")
+    else:
         names = ", ".join(keys + (["...options"] if has_options else []))
         lines.append(f"    const {{ {names} }} = keywords(given{'' if has_options else ', ' + json.dumps(keys)});")
     if alone(verb):

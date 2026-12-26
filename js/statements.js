@@ -23,7 +23,7 @@ function keywords(given, known = null) {
   const out = {};
   for (const [k, v] of Object.entries(given)) {
     const name = k.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
-    if (known && !known.includes(name)) throw new TypeError(`${k}: not an option here (${known.join(", ")})`);
+    if (known && !known.includes(name)) throw new TypeError(`${k}: ${known.length ? `not an option here (${known.join(", ")})` : "this takes no options"}`);
     out[name] = v;
   }
   return out;
@@ -67,6 +67,11 @@ const as = {
     if (!/^\d+$/.test(String(v))) throw new TypeError(`${v}: a whole number is meant here`);
     return String(v);
   }),
+  /** What a comment is on: a table and the like by name; a column of one, `orders.Amount`, its own name as it is. */
+  about: (v, kind) => {
+    const [, table, column] = /^(.+)\.([^.]+)$/.exec(v) ?? [];
+    return column && kind.trim().toLowerCase() === "column" ? `${tableName(table)}.${column.startsWith('"') ? column : quote(column)}` : tableName(v);
+  },
   sql: given(String),
   superuser: given((v) => (v ? "SUPERUSER" : "NOSUPERUSER")),
   tags: given((v) => Object.entries(v).map(([k, t]) => (absent(t) ? literal(k) : `${literal(k)} = ${literal(t)}`)).join(", ")),
@@ -131,12 +136,14 @@ export class Statements {
   }
 
   /** Brings a dropped table back, with its rows. */
-  async undropTable(name) {
+  async undropTable(name, given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
     return this.sql(statement("UNDROP TABLE {name}", { name: as.table(name) }));
   }
 
   /** Empties a table. */
-  async truncateTable(name) {
+  async truncateTable(name, given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
     return this.sql(statement("TRUNCATE TABLE {name}", { name: as.table(name) }));
   }
 
@@ -158,8 +165,9 @@ export class Statements {
 
   /** Says in words what something is; with no comment, takes the words away.
    * `db.commentOn("column", "orders.amount", "In euros, with tax")` */
-  async commentOn(kind, name, comment) {
-    return this.sql(statement("COMMENT ON {kind} {name} IS {comment}", { kind: as.words(kind), name: as.table(name), comment: as.nullable(comment) }));
+  async commentOn(kind, name, comment, given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
+    return this.sql(statement("COMMENT ON {kind} {name} IS {comment}", { kind: as.words(kind), name: as.about(name, kind), comment: as.nullable(comment) }));
   }
 
   /** Drops a view (`dropMaterializedView` a materialized one). */
@@ -192,7 +200,8 @@ export class Statements {
   }
 
   /** Works a materialized view out now, one with a schedule too. */
-  async refreshMaterializedView(name) {
+  async refreshMaterializedView(name, given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
     return this.sql(statement("REFRESH MATERIALIZED VIEW {name}", { name: as.table(name) }));
   }
 
@@ -314,7 +323,8 @@ export class Statements {
   }
 
   /** Ends a user's token. */
-  async dropToken(name, user) {
+  async dropToken(name, user, given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
     return this.sql(statement("DROP TOKEN {name} FOR {user}", { name: as.name(name), user: as.name(user) }));
   }
 
@@ -403,92 +413,110 @@ export class Statements {
   }
 
   /** Writes every table's newest rows into Parquet now, as the lake does by itself in time. */
-  async checkpoint() {
+  async checkpoint(given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
     return this.sql(statement("CHECKPOINT"));
   }
 
   /** Counts what a table (or every table) holds, for the planner. */
-  async analyze(name = null) {
+  async analyze(name = null, given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
     return this.sql(statement("ANALYZE[ {name}]", { name: as.table(name) }));
   }
 
   /** A frame of the current schema's tables. */
-  showTables() {
+  showTables(given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
     return this.sql(statement("SHOW TABLES"));
   }
 
   /** A frame of the views. */
-  showViews() {
+  showViews(given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
     return this.sql(statement("SHOW VIEWS"));
   }
 
   /** A frame of the materialized views. */
-  showMaterializedViews() {
+  showMaterializedViews(given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
     return this.sql(statement("SHOW MATERIALIZED VIEWS"));
   }
 
   /** A frame of the schemas. */
-  showSchemas() {
+  showSchemas(given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
     return this.sql(statement("SHOW SCHEMAS"));
   }
 
   /** A frame of the databases: this one and those attached. */
-  showDatabases() {
+  showDatabases(given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
     return this.sql(statement("SHOW DATABASES"));
   }
 
   /** A frame of the functions, the built-in ones too. */
-  showFunctions() {
+  showFunctions(given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
     return this.sql(statement("SHOW FUNCTIONS"));
   }
 
   /** A frame of the procedures. */
-  showProcedures() {
+  showProcedures(given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
     return this.sql(statement("SHOW PROCEDURES"));
   }
 
   /** A frame of the tasks. */
-  showTasks() {
+  showTasks(given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
     return this.sql(statement("SHOW TASKS"));
   }
 
   /** A frame of the users. */
-  showUsers() {
+  showUsers(given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
     return this.sql(statement("SHOW USERS"));
   }
 
   /** A frame of the roles. */
-  showRoles() {
+  showRoles(given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
     return this.sql(statement("SHOW ROLES"));
   }
 
   /** A frame of the grants. */
-  showGrants() {
+  showGrants(given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
     return this.sql(statement("SHOW GRANTS"));
   }
 
   /** A frame of the secrets, never their keys. */
-  showSecrets() {
+  showSecrets(given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
     return this.sql(statement("SHOW SECRETS"));
   }
 
   /** A frame of the connections. */
-  showConnections() {
+  showConnections(given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
     return this.sql(statement("SHOW CONNECTIONS"));
   }
 
   /** A frame of the shares. */
-  showShares() {
+  showShares(given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
     return this.sql(statement("SHOW SHARES"));
   }
 
   /** A frame of a table's columns: their names, types, keys and defaults. */
-  describeTable(name) {
+  describeTable(name, given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
     return this.sql(statement("DESCRIBE {name}", { name: as.table(name) }));
   }
 
   /** A frame of the SQL that makes a table again, with its comments and options. */
-  showCreateTable(name) {
+  showCreateTable(name, given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
     return this.sql(statement("SHOW CREATE TABLE {name}", { name: as.table(name) }));
   }
 }
