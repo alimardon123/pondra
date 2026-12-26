@@ -60,10 +60,9 @@ struct Turned {
 }
 
 impl Turned {
-    /// The aggregate over `x`: a min or a max the query's own (DataFusion's says anything of a float's NaN).
+    /// The aggregate over `x`, the query's own (DataFusion's min and max say anything of a float's NaN, and its sum wraps round).
     fn over(&self, x: Expr) -> Expr {
         match self.of.name() {
-            "sum" => sum(x),
             "count" => count(x),
             _ => self.of.call(vec![x]),
         }

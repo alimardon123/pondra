@@ -234,7 +234,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    the columns the dimensions join on and its own grouped columns (all of fixed width), the dimensions joined to those
    groups, and the grouping done again: a sum of sums (never a float's: its one sum is rounded once, `fsum.rs`), a sum
    of counts (0 for none), a least of least values and a greatest of greatest by the query's own functions (DataFusion's
-   lose a NaN), an integer's average as its sum over its count. A grouping with no aggregate (a DISTINCT, which would be grouped again and again), DISTINCT, FILTER or ORDER BY
+   lose a NaN), an integer's average as its sum over its count. A BIGINT's first sums are kept in 128 bits, whatever rows
+   the joins drop, and the second is refused past its range as the query's own (`checked::in_two`): DataFusion's wraps
+   round, and answered -9223372036854750810 (12-26). A grouping with no aggregate (a DISTINCT, which would be grouped again and again), DISTINCT, FILTER or ORDER BY
    inside an aggregate, any other aggregate, a filtered dimension, and one text column alone (TPC-DS q05 was 8% slower)
    leave the plan as it was. Where the rest's groups are found by their keys' places (`few_groups::near`: whole numbers,
    8,192 groups or fewer, 16 rows each) it is grouped first by any number of keys, whatever the dimensions give the
