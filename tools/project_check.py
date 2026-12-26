@@ -954,10 +954,16 @@ def project_check(bin, work, port, checks):
     broken = subprocess.run([bin, "apply", "prod", "--token", tokens["releaser"]], cwd=proj, env=env, capture_output=True, text=True, timeout=300)
     bid = re.search(r"waiting for approval: plan (\w+)", broken.stdout)
     bid = bid.group(1) if bid else ""
+    ask_waiting = lambda: subprocess.run([bin, "approve", "--env", "prod", "--token", tokens["reviewer"]], cwd=proj, env=env, capture_output=True, text=True, timeout=300)
+    waiting = ask_waiting()
     approve_cli = subprocess.run([bin, "approve", bid, "--env", "prod", "--token", tokens["reviewer"]], cwd=proj, env=env, capture_output=True, text=True, timeout=300)
-    checks["pondra approve ID: exit 0, the plan's steps printed before its line (or where its steps are, for a reader who may not see pondra.plans)"] = \
+    none_waits = ask_waiting()
+    checks["pondra approve ID: exit 0, the plan's steps printed before its line"] = \
         broken.returncode == 3 and bid != "" and approve_cli.returncode == 0 and f"plan {bid} approved" in approve_cli.stdout \
-        and (("sales.waits3" in approve_cli.stdout and approve_cli.stdout.index("sales.waits3") < approve_cli.stdout.index("approved:")) or "pondra.plans" in approve_cli.stdout)
+        and "sales.waits3" in approve_cli.stdout and approve_cli.stdout.index("sales.waits3") < approve_cli.stdout.index("approved:")
+    checks["pondra approve with no id, before: the plan that waits, who asked and its steps; after: none waits"] = \
+        f"plan {bid} · git " in waiting.stdout and "asked by releaser" in waiting.stdout and "sales.waits3" in waiting.stdout and waiting.returncode == 0 \
+        and "no plan waits" in none_waits.stdout
     failed = subprocess.run([bin, "apply", "prod", "--token", tokens["releaser"]], cwd=proj, env=env, capture_output=True, text=True, timeout=300)
     checks["an approved plan that fails midway: not ok, its row says failed"] = failed.returncode != 0 and rows("prod", "SELECT status FROM pondra.applies ORDER BY id DESC LIMIT 1") == [("failed",)]
     os.remove(os.path.join(proj, "migrations", "900-broken.sql"))

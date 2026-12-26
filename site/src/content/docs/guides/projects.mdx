@@ -438,7 +438,7 @@ the one that was kept, with its files and its values as they were. A plan's id c
 If that apply fails, the next plan waits for an approval of its own, and the answer says so.
 
 On the command line it is the same. `pondra apply prod` prints the plan and exits with 3 while it waits, and nothing
-changes. `pondra approve ID --env prod` prints the plan it accepts, then `pondra apply prod` runs it as it was made.
+changes. `pondra approve --env prod` shows the plans that wait, `pondra approve ID --env prod` prints the plan it accepts, then `pondra apply prod` runs it as it was made.
 `--tag v1.2.0` and `--change PR-7` say what the release is (the tag defaults to the one git's HEAD is exactly at), and
 the CI job's link is recorded with them. `pondra apply prod --emergency "prod is down"` runs with no approval, for
 whoever runs the nodes, and records the reason.

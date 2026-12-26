@@ -94,10 +94,10 @@ pub enum Command {
         at: Where,
     },
     /// Accepts a plan that waits for an approval (ADR-135): someone with APPROVE on the database, or whoever runs the nodes.
-    /// Then `pondra apply` runs it, as it was made.
+    /// Then `pondra apply` runs it, as it was made. With no ID, the plans that wait and what each would do.
     Approve {
         /// The plan's id, as `pondra apply` printed it.
-        id: String,
+        id: Option<String>,
         /// Why it is accepted, in the approver's words (kept with the plan).
         #[arg(long)]
         note: Option<String>,
@@ -264,11 +264,6 @@ fn shown(dir: &Path, commit: &str) -> String {
     };
     let short = git(dir, &["rev-parse", "--short", id]).unwrap_or_else(|| id.chars().take(7).collect());
     format!("{short}{dirty}")
-}
-
-/// A plan's steps as lines, or the words for a plan with none.
-fn steps_or_none(steps: &[Value]) -> String {
-    if steps.is_empty() { "  nothing to change\n".to_string() } else { steps_text(steps) }
 }
 
 /// The first line of an error, as the user reads it.
@@ -895,7 +890,7 @@ async fn run(cmd: Command) -> Result<(String, bool)> {
                 false => apply_env(&at, run).await,
             }
         }
-        Command::Approve { id, note, at } => approve_env(&at, &id, note).await,
+        Command::Approve { id, note, at } => approve_env(&at, id.as_deref(), note).await,
         Command::Test { target, at } => tests(&at.with(target)).await,
         Command::Export { dir, at } => export(dir.as_deref().unwrap_or("."), &at).await.map(|s| (s, true)),
         Command::Diff { target, at, against } => diff(&at.with(target), against).await,
@@ -1153,22 +1148,26 @@ fn run_link() -> Option<String> {
     }
 }
 
-/// `pondra approve ID`: the plan is read first (`pondra.plans`), so the approver sees its steps; then the node accepts it
-/// (`POST /approve`, as `CALL approve`), as the approver's sign-in says. Then `pondra apply` runs it.
-async fn approve_env(at: &Where, id: &str, note: Option<String>) -> Result<(String, bool)> {
+/// `pondra approve [ID]`: what the plan does, as the node keeps it (`pondra.plans`), then the node accepts it (`POST /approve`,
+/// as `CALL approve`), as the approver's sign-in says: a plan that can't be shown isn't approved. Then `pondra apply` runs it.
+/// With no id, each plan that waits.
+async fn approve_env(at: &Where, id: Option<&str>, note: Option<String>) -> Result<(String, bool)> {
     let dir = Path::new(&at.project);
     let toml = read_toml(dir)?;
     let env = env_of(at, &toml, dir)?;
     let node = node(at, &toml, &env).await?;
-    // (read first, and best-effort: an approver with APPROVE alone may not read pondra.plans, and then approves without its steps shown)
-    let found = node.sql(&format!("SELECT steps FROM pondra.plans WHERE id = '{}'", id.replace('\'', "''"))).await;
-    node.post("/approve", json!({"plan": id, "note": note})).await?;
-    let mut out = match found.as_ref().map(|f| f.get(0).map(|r| &r["steps"])) {
-        Ok(Some(Value::String(text))) => steps_or_none(&serde_json::from_str::<Vec<Value>>(text).unwrap_or_default()),
-        Ok(Some(Value::Array(list))) => steps_or_none(list),
-        Ok(_) => "  nothing to change\n".to_string(),
-        Err(_) => "  (its steps are in pondra.plans: a reader of pondra.applies sees them)\n".to_string(),
+    let which = id.map_or("approved_by IS NULL".to_string(), |id| format!("id = '{}'", id.replace('\'', "''")));
+    let plans = node.sql(&format!("SELECT id, caller, commit, steps FROM pondra.plans WHERE {which} ORDER BY at")).await?;
+    let mut out = String::new();
+    for p in plans.as_array().into_iter().flatten() {
+        let git = p["commit"].as_str().map(|c| format!(" · git {}", shown(dir, c))).unwrap_or_default();
+        let steps: Vec<Value> = serde_json::from_str(p["steps"].as_str().unwrap_or("[]"))?;
+        out.push_str(&format!("{env}: plan {}{git} · asked by {}\n{}", p["id"].as_str().unwrap_or_default(), p["caller"].as_str().unwrap_or_default(), steps_text(&steps)));
+    }
+    let Some(id) = id else {
+        return Ok((if out.is_empty() { format!("{env}: no plan waits for an approval\n") } else { out }, true));
     };
+    node.post("/approve", json!({"plan": id, "note": note})).await?;
     out.push_str(&format!("{env}: plan {id} approved: pondra apply --env {env} runs it\n"));
     Ok((out, true))
 }
