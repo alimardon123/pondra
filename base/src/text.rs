@@ -1529,7 +1529,6 @@ pub fn close_of(sql: &str, code: &[bool], open: usize) -> Option<usize> {
 mod tests {
     use super::*;
 
-    /// A view's name where a query may read it, and where it names something else: an alias, a column's table.
     /// A name after a minus is a name, and one with a `-` in it is one name.
     #[test]
     fn a_name_is_found_beside_a_minus() {
@@ -1540,6 +1539,7 @@ mod tests {
         assert!(!mentions("SELECT off-of(1)", "f") && !mentions("SELECT my_view", "my-view"));
     }
 
+    /// A view's name where a query may read it, and where it names something else: an alias, a column's table.
     #[test]
     fn a_name_without_quotes_is_put_in_lower_case() {
         for (sql, want) in [
