@@ -19,3 +19,18 @@ ADR-130 hands the join each key once, but took the comparison's column for a key
 ## Rejected
 
 - **Rewriting to a GROUP BY** (`a.id <> min(b.id) OR a.id <> max(b.id)`), as a planner's rule. It is right for `<>`, but holds every key before the first row goes on, and says in the plan what nobody wrote.
+
+## What it gives
+
+Four cores, a table of 200,000 rows held in memory, 100 values of `g` (before; now), and 1 M rows beside DuckDB 2.0.1:
+
+| query | 200,000 rows before | now | 1 M rows now | DuckDB |
+|---|---|---|---|---|
+| `EXISTS (… b.g = a.g AND b.id <> a.id)` | 957 ms, 3.5 CPU-s | 5 ms | 8 ms | 23 ms |
+| `EXISTS (… b.id < a.id)` | 939 ms, 3.5 CPU-s | 5 ms | 12 ms | out of memory |
+| `EXISTS (… b.v > a.v)` | 1,149 ms, 4.2 CPU-s | 8 ms | 18 ms | out of memory |
+| `NOT EXISTS (… b.v > a.v)` | 1,132 ms, 4.2 CPU-s | 6 ms | 19 ms | out of memory |
+| a key on every row, `b.id <> a.id` | 13 ms | 12 ms | 61 ms | 70 ms |
+
+(Before, the time grew with the square of the rows. DuckDB had 1 GB of disk to spill to.) TPC-H at scale 1 from memory: 1.005 of the time before, TPC-DS 0.998, the same answers; queries
+without such a comparison are as they were.
