@@ -139,6 +139,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                 &["update", "limit"], &["share", "limit"], &["nowait", "limit"], &["locked", "limit"],
                 &["update", "offset"], &["share", "offset"], &["nowait", "offset"], &["locked", "offset"],
                 &["update", "fetch"], &["share", "fetch"], &["nowait", "fetch"], &["locked", "fetch"],
+                &["update", "of"], &["share", "of"],
             ],
             literals: true,
             run: Run::Parse(Parse { claims: "for key", reads: &["SELECT * FROM t FOR NO KEY UPDATE", "SELECT * FROM t WHERE id = 1 FOR KEY SHARE NOWAIT", "DELETE FROM t WHERE id = (SELECT id FROM t ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1)"], hook: Hook::Statement(lock_words) }),

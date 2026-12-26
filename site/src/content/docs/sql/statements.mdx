@@ -145,7 +145,7 @@ clause, an example and its answer.
 | `(expr).field` | a field of a struct: `({'a': 1}).a` |
 | `x::text` of a list, a struct or a map | its text as DuckDB writes it: `[1, NULL]`, `{'a': 1, 'b': x}`, `{k=1}`. A value inside that has a comma, a quote, a bracket, `:` or `=`, is empty or reads NULL is quoted: `['a,b', '']` |
 | `FROM t MATCH_RECOGNIZE (PARTITION BY k ORDER BY ts MEASURES … PATTERN (…) DEFINE …)` | runs of ordered rows that follow a pattern ([row patterns](/pondra/sql/row-patterns/)) |
-| `SELECT … FOR UPDATE` | one table's rows, locked until the transaction ends. Outside a transaction it waits for whoever holds them, then answers ([row locks](/pondra/guides/change-rows/#waiting-for-a-row)). `NOWAIT` refuses a locked row (`55P03`), and `SKIP LOCKED` passes over it ([the next jobs of a queue](/pondra/guides/change-rows/#take-the-next-jobs-of-a-queue)) |
+| `SELECT … FOR UPDATE` | its rows, locked until the transaction ends. Over a join, those of each table, or of the ones that `OF` names (`FOR UPDATE OF a, b`). Outside a transaction it waits for whoever holds them, then answers ([row locks](/pondra/guides/change-rows/#waiting-for-a-row)). `NOWAIT` refuses a locked row (`55P03`), and `SKIP LOCKED` passes over it ([the next jobs of a queue](/pondra/guides/change-rows/#take-the-next-jobs-of-a-queue)) |
 | `UPDATE … WHERE id IN (SELECT … FOR UPDATE)`, `WITH next AS (SELECT … FOR UPDATE) UPDATE …` | the same in a part of a statement: its rows are locked first, and the rest reads them as they are then |
 | `FROM t AT (VERSION => n)`, `AT (TIMESTAMP => '…')`, `AT (OFFSET => -3600)` | the table as it was after commit `n`, at that time, or that many seconds ago ([below](#a-tables-past)) |
 | `FROM t VERSION AS OF n`, `FROM t TIMESTAMP AS OF '…'`, `FROM t FOR SYSTEM_TIME AS OF '…'` | the same, in Delta's, Spark's and SQL:2011's words: what follows is a number, a string, `TIMESTAMP '…'`, a variable, `(an expression)` or a call (`now()`) |
@@ -2132,6 +2132,8 @@ follow this table, as the node lists them.
 | a CTE named as a temporary table or a view, stored or temporary, in a `WITH` that writes | refused (`0A000`): the name would be read instead of the CTE |
 | a CTE with a quoted name that has a capital letter, in a `WITH` that writes | refused (`0A000`): the session keeps names in lowercase, so the name would not match |
 | `FOR UPDATE` or `FOR SHARE` in a `WITH RECURSIVE`, a view, a cursor or a `COPY` | refused (`0A000`) |
+| in a transaction, `FOR UPDATE` over a view or a subquery in `FROM` | refused (`0A000`): lock the view's table, or name the tables beside the subquery with `FOR UPDATE OF` |
+| `FOR UPDATE SKIP LOCKED` over a join, without the one table whose rows to lock | refused (`0A000`): name it with `OF` |
 | `CREATE TABLE … ENGINE = …`, `… TBLPROPERTIES (…)` | refused: `a table's options go in WITH (name = value, …)` |
 | `CREATE TABLE … WITH (…)` with an option name Pondra doesn't know | refused, with the name; see [table options](/pondra/sql/table-options/) |
 | `CREATE TEMPORARY EXTERNAL TABLE` | refused; use `CREATE TEMP VIEW v AS SELECT * FROM read_parquet('…')` |

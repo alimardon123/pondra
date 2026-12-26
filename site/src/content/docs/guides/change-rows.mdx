@@ -767,8 +767,9 @@ An `UPDATE`, `DELETE`, `MERGE` or `INSERT … ON CONFLICT` locks the rows it cha
 ends. A plain `INSERT` into an append table locks nothing: new rows can't meet another transaction's. A
 table with a `UNIQUE` constraint takes no row locks either: its `COMMIT` refuses a row another commit
 changed with `40001`, and a value another transaction gave meanwhile with `23505`, instead.
-`SELECT … FOR UPDATE` locks the rows it returns. With `NOWAIT` it refuses at once with `55P03` instead
-of waiting, and with `SKIP LOCKED` it passes over the locked rows
+`SELECT … FOR UPDATE` locks the rows it returns. Over a join it locks the rows of each table, or of those
+that `OF` names: `… FROM orders JOIN customers … FOR UPDATE OF orders`. With `NOWAIT` it refuses at once
+with `55P03` instead of waiting, and with `SKIP LOCKED` it passes over the locked rows
 ([the next jobs of a queue](#take-the-next-jobs-of-a-queue)). Outside a transaction it waits, or is
 refused, the same way, and lets its locks go as it ends.
 

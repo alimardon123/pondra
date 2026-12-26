@@ -7,11 +7,13 @@
 //! table that a write CTE before it writes is refused (0A000) before anything runs. Each part runs through `routines::one_of`, so
 //! each write meets the checks a lone one does.
 //!
-//! A part that locks its rows is a step too (ADR-166), as a job queue takes its next jobs: `WITH next AS (SELECT id FROM jobs
+//! A part that locks its rows is a step too (ADR-167), as a job queue takes its next jobs: `WITH next AS (SELECT id FROM jobs
 //! WHERE … LIMIT 5 FOR UPDATE SKIP LOCKED) UPDATE jobs SET … FROM next WHERE jobs.id = next.id RETURNING jobs.*`, and one in a
 //! subquery, `DELETE FROM jobs WHERE id IN (SELECT id FROM jobs … FOR UPDATE)`, taken out of it under a name of its own
 //! (`hoisted`). Each runs as a locking read does (`txn::locked_part`), and what reads its rows sees them as they are under
 //! their locks. With one, every CTE is a step, so the locks are taken in WITH order.
+
+mod as_values;
 
 use crate::app::App;
 use crate::returning;
@@ -449,7 +451,8 @@ async fn steps(app: &App, w: &WithWrites, who: Who) -> Result<Answer> {
         let scope = Arc::new(sent.clone());
         match step {
             Step::Write { name, sql, returns, columns } => {
-                let out = crate::query::SENT.scope(scope, routines::one_of(app, sql, who.clone(), None, false)).await?;
+                let sql = as_values::written(sql, &sent).map_or(std::borrow::Cow::Borrowed(sql), std::borrow::Cow::Owned);
+                let out = crate::query::SENT.scope(scope, routines::one_of(app, &sql, who.clone(), None, false)).await?;
                 if *returns {
                     let rows = match out.whole().await? {
                         w if w.is_rows() => w.rows,
@@ -468,10 +471,11 @@ async fn steps(app: &App, w: &WithWrites, who: Who) -> Result<Answer> {
             }
         }
     }
+    let values = as_values::written(&w.rest, &sent);
     let scope = Arc::new(sent);
     crate::query::SENT.scope(scope, async {
         match w.rest_writes() {
-            true => routines::one_of(app, &w.rest, who, None, false).await, // (cut by its caller, `routines::one_of`)
+            true => routines::one_of(app, values.as_deref().unwrap_or(&w.rest), who, None, false).await, // (cut by its caller, `routines::one_of`)
             false if w.rest_locks => Ok(Answer::rows(crate::txn::locked_part(app, &w.rest, &who).await?)),
             false => Ok(Answer::rows(rows_of(app, &w.rest, who).await?)),
         }
@@ -747,7 +751,7 @@ mod tests {
         }
     }
 
-    /// A part that locks its rows is a step (ADR-166): as job queues write it, a CTE; and a subquery's, taken out of it under a
+    /// A part that locks its rows is a step (ADR-167): as job queues write it, a CTE; and a subquery's, taken out of it under a
     /// name of its own, innermost first.
     #[test]
     fn a_part_that_locks_its_rows_is_a_step() {

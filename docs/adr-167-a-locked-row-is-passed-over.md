@@ -1,4 +1,4 @@
-# ADR-166: a locked row is passed over, and a part of a statement locks its rows
+# ADR-167: a locked row is passed over, and a join and a part of a statement lock their rows
 
 **Date:** 2026-12-26 · **Status:** accepted, built · **Goes on from:** ADR-067 (row locks), whose "Not now" had it
 
@@ -12,7 +12,8 @@ WITH next AS (SELECT id FROM jobs WHERE state = 'new' ORDER BY id LIMIT 5 FOR UP
 UPDATE jobs SET state = 'running' FROM next WHERE jobs.id = next.id RETURNING jobs.*;
 ```
 
-Pondra refused both: `SKIP LOCKED` by name, and any lock clause in a part of a statement.
+Pondra refused both: `SKIP LOCKED` by name, and any lock clause in a part of a statement. And in a transaction it refused a lock over a
+join, which Django's `select_for_update()` with `select_related()`, SQLAlchemy's `with_for_update(of=…)` and Rails' `joins(…).lock` send.
 
 ## Passing over what others hold
 
@@ -26,8 +27,19 @@ Pondra refused both: `SKIP LOCKED` by name, and any lock clause in a part of a s
 - **Further, only where it must.** When fewer than it wanted were free, the leader also says how many of the table's rows others
   hold, and the read goes that much further, until it has its rows or has seen every one (`locks::passes_over`).
 - An OFFSET's rows are locked and left out, as in Postgres. A LIMIT is a number (`5`, `5::integer`).
-- A join or a GROUP BY with SKIP LOCKED is refused, outside a transaction too: answered as a plain read, as FOR UPDATE is there,
-  it would hold rows others are at work on.
+- SKIP LOCKED over the rows of two tables of a join is refused, and says to name one with `OF`; so is one over a GROUP BY. Outside a
+  transaction too: answered as a plain read, as FOR UPDATE is there, it would hold rows others are at work on.
+
+## A join's rows
+
+A locking read runs with its table's key after its columns. Over a join it runs with the keys of each table it locks (`txn::Locking`):
+every one, or those its `OF`s name (`FOR UPDATE OF a, b`, `FOR UPDATE OF a FOR SHARE OF b`). All of them are asked for in one request, and
+where one of those rows changed since the read, the join is read again as of the commit the locks were granted at (`locks::passes_of`,
+which `passes` is for one table).
+
+- What has no rows of its own is passed over, as in Postgres: a function's rows, VALUES', a WITH query's. A subquery in FROM is refused
+  (0A000) unless `OF` names the tables beside it; Postgres locks the rows inside it.
+- The side of an outer join that may be missing is locked where it is there. Postgres refuses to lock it at all; MySQL and Oracle do this.
 
 ## A part of a statement that locks its rows
 
@@ -36,6 +48,11 @@ query in a subquery, taken out of it under a name of its own (`UPDATE … WHERE 
 read as they are then, and bound by its name for the parts after it. The statement keeps its locks to its transaction's end, and is
 a transaction of its own outside one. A CTE that nothing reads doesn't run, and a CTE's own rows are none's to lock, both as in
 Postgres.
+
+**The keys it took are written into the UPDATE or DELETE after it** (`with_writes::as_values`): `UPDATE jobs … FROM next WHERE jobs.id =
+next.id` runs as `UPDATE jobs … WHERE jobs.id IN (7, 9)`, and `WHERE id = (SELECT …)` as `WHERE id = 7`. A change of a few keys needs no plan
+(ADR-036), where a join with the step's rows took ten times as long to plan as to run. It is done only where the statement asks one
+column of up to 1,000 rows, a whole number, a text or a UUID, and names nothing else of theirs; any other runs as it is written.
 
 A lock clause may stand before the LIMIT (`FOR UPDATE SKIP LOCKED LIMIT 1`), as Postgres reads it and much copied SQL has it
 (`friendly::lock_words`).
@@ -48,7 +65,7 @@ Nothing for a statement that locks nothing. A statement that says `FOR UPDATE` o
 
 ## Not now
 
-- A locking read over a join, with `OF t` or not (Django's `select_for_update(of=("self",))` over `select_related`).
+- The rows inside a subquery in FROM, and inside a view, under a lock clause outside it.
 - A subquery that locks rows and reads the outer statement's columns: it runs before that statement, so the column is unknown
   (42703), and the message says so.
 - One in a `WITH RECURSIVE`, a view, a cursor or a COPY: refused by name (0A000).
