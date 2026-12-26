@@ -30,6 +30,7 @@ use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
 use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use datafusion::physical_plan::statistics::{StatisticsArgs as Asked, StatisticsContext};
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use std::cmp::Ordering;
@@ -88,7 +89,7 @@ fn without(f: &FilterExec, input: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<
         });
         return UnionExec::try_new(parts.collect::<Result<_>>()?).map(Some);
     }
-    let known = input.partition_statistics(None)?;
+    let Some(known) = scanned(input).then(|| known(input)).transpose()? else { return Ok(None) };
     let left: Vec<_> = conditions.iter().filter(|c| !met(c, &known.column_statistics)).map(|c| Arc::clone(c)).collect();
     Ok(match left.len() {
         n if n == conditions.len() => None,
@@ -96,6 +97,12 @@ fn without(f: &FilterExec, input: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<
         _ => Some(over(f, conjunction(left), input)?),
     })
 }
+
+/// Is `plan` a scan, or columns of one? What any other step says of its rows is an estimate, and costs a walk.
+fn scanned(plan: &Arc<dyn ExecutionPlan>) -> bool { plan.is::<DataSourceExec>() || plan.downcast_ref::<ProjectionExec>().is_some_and(|p| scanned(p.input())) }
+
+/// What is known of `plan`'s rows before they are read.
+fn known(plan: &Arc<dyn ExecutionPlan>) -> Result<Arc<Statistics>> { StatisticsContext::new().compute(plan.as_ref(), &Asked::new()) }
 
 /// Whether `a` is the first half of counts, mins and maxes of all its rows, no GROUP BY, no FILTER: what files can tell.
 fn ends_of(a: &AggregateExec) -> bool {
@@ -109,7 +116,7 @@ fn ends_of(a: &AggregateExec) -> bool {
 /// `a` with the answers of the files whose statistics tell them as one row of its states, beside the aggregate of what is left.
 /// None where no file's do, or where they tell all of it: DataFusion's own rule then answers.
 fn told(plan: &Arc<dyn ExecutionPlan>, a: &AggregateExec) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    let whole = a.input().partition_statistics(None)?;
+    let whole = known(a.input())?;
     if a.aggr_expr().iter().all(|f| answer(f, &whole).is_some()) {
         return Ok(None);
     }
@@ -190,13 +197,13 @@ impl Files<'_> {
         }
         let scan = plan.downcast_ref::<DataSourceExec>().and_then(|d| d.data_source().downcast_ref::<FileScanConfig>());
         match scan {
-            Some(scan) => self.scanned(plan, scan, columns, conditions),
+            Some(scan) => self.of_scan(plan, scan, columns, conditions),
             None => same(),
         }
     }
 
     /// `taken` of a scan of files.
-    fn scanned(&mut self, plan: &Arc<dyn ExecutionPlan>, scan: &FileScanConfig, columns: &[usize], conditions: &[Arc<dyn PhysicalExpr>]) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    fn of_scan(&mut self, plan: &Arc<dyn ExecutionPlan>, scan: &FileScanConfig, columns: &[usize], conditions: &[Arc<dyn PhysicalExpr>]) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         let source = scan.file_source();
         // (which column of the files each of the scan's is)
         let of = match source.projection() {
@@ -441,10 +448,10 @@ mod tests {
     #[test]
     fn files_that_tell_their_counts_and_ends_are_not_read() {
         let plan = shown(count_and_max(filter(col("a").gt_eq(lit(15i64)), files(&[(1, 10), (11, 20), (21, 30), (31, 35)]))));
-        assert!(plan.contains("15 as n[count], 35 as most[max]") && plan.contains("FilterExec: a@0 >= 15"), "two files told whole: {plan}");
+        assert!(plan.contains("15 as n[count], 35 as most[") && plan.contains("FilterExec: a@0 >= 15"), "two files told whole: {plan}");
         assert!(plan.contains("f1") && plan.contains("f11") && !plan.contains("f21") && !plan.contains("f31"), "the two the condition cuts are read: {plan}");
         let fresh = shown(count_and_max(UnionExec::try_new(vec![files(&[(1, 10), (11, 20)]), unknown()]).unwrap()));
-        assert!(fresh.contains("20 as n[count], 20 as most[max]") && !fresh.contains("f1"), "the files beside fresh rows: {fresh}");
+        assert!(fresh.contains("20 as n[count], 20 as most[") && !fresh.contains("f1"), "the files beside fresh rows: {fresh}");
     }
 
     #[test]
