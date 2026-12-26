@@ -269,9 +269,15 @@ impl Runs for Once {
 
 #[cfg(test)]
 mod tests {
+    use crate::shown::ShownExec;
+    use datafusion::arrow::array::{Array, AsArray};
+    use datafusion::arrow::compute::cast;
+    use datafusion::arrow::datatypes::{DataType, Int64Type};
     use datafusion::arrow::util::display::array_value_to_string;
-    use datafusion::execution::memory_pool::FairSpillPool;
+    use datafusion::execution::memory_pool::{FairSpillPool, GreedyMemoryPool};
     use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+    use datafusion::execution::TaskContext;
+    use datafusion::physical_plan::{collect, displayable, ExecutionPlan};
     use datafusion::prelude::SessionConfig;
     use std::sync::Arc;
 
@@ -350,5 +356,38 @@ mod tests {
             assert_eq!(one(sql.leak()).await, format!("{groups} {}", 60000 * sets), "{by}");
         }
         assert_eq!(one("SELECT string_agg(v::text, ',') AS s, v % 2 AS g FROM generate_series(1, 6) s(v) GROUP BY ROLLUP (v % 2) ORDER BY g NULLS FIRST").await, "1,2,3,4,5,6");
+    }
+
+    /// A set refused memory hands its groups on and begins again: a group goes up more than once, and its parts add up to what it has.
+    #[tokio::test]
+    async fn a_set_refused_memory_begins_again() {
+        let ctx = crate::engine::session(SessionConfig::new().with_target_partitions(2).with_batch_size(512), Arc::new(RuntimeEnv::default()));
+        ctx.sql("CREATE TABLE t AS SELECT v * 7919 % 3001 AS a, v % 20 AS b, v % 7 AS x FROM generate_series(1, 60000) s(v)").await.unwrap().collect().await.unwrap();
+        let plan = ctx.sql("SELECT a, b, count(*), sum(x) FROM t GROUP BY ROLLUP (a, b)").await.unwrap().create_physical_plan().await.unwrap();
+        fn once(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
+            let sets = ShownExec::is(plan).is_some() && displayable(plan.as_ref()).one_line().to_string().contains("mode=Partial");
+            sets.then(|| plan.clone()).or_else(|| plan.children().into_iter().find_map(once))
+        }
+        let once = once(&plan).expect("its sets found once");
+        // (the rows of the set of `a` alone, from both partitions, and what they count and sum: with room, and with none for 3,001 groups)
+        let mut seen = vec![];
+        for room in [usize::MAX, 200 << 10] {
+            let runtime = RuntimeEnvBuilder::new().with_memory_pool(Arc::new(GreedyMemoryPool::new(room))).build_arc().unwrap();
+            let task = TaskContext::default().with_session_config(ctx.copied_config()).with_runtime(runtime);
+            let (mut rows, mut groups) = (0, std::collections::BTreeMap::<i64, (i64, i64)>::new());
+            for b in collect(once.clone(), Arc::new(task)).await.unwrap() {
+                let column = |i: usize| cast(b.column(i), &DataType::Int64).unwrap().as_primitive::<Int64Type>().clone();
+                for r in (0..b.num_rows()).filter(|r| b.column(1).is_null(*r) && b.column(0).is_valid(*r)) {
+                    rows += 1;
+                    let sums = groups.entry(column(0).value(r)).or_default();
+                    *sums = (sums.0 + column(3).value(r), sums.1 + column(4).value(r));
+                }
+            }
+            seen.push((rows, groups));
+        }
+        let [(once, whole), (often, parts)] = &seen[..] else { unreachable!() };
+        assert_eq!(whole.len(), 3001);
+        assert!(*once <= 2 * 3001 && often > once, "{often} rows where memory was refused, {once} where it was not");
+        assert_eq!(parts, whole);
     }
 }
