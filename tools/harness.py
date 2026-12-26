@@ -22064,7 +22064,7 @@ def begin():
             o.execute(f"ALTER TABLE {t('ra')} RENAME TO {t('ra')}3")
             r["raced"] = (err(c, "COMMIT"), rows(o, f"{t('ra')}2"), rows(o, f"{t('ra')}3"))
             c.execute("ROLLBACK")
-            for one, two, after in (("p", "q", None), ("pc", "qc", f"COMMENT ON TABLE {t('pc')} IS 'swapped'")):
+            for one, two, after in (("p", "q", None), ("pc", "qc", f"CREATE SEQUENCE {t('pc')}_seq")):
                 c.execute("BEGIN")
                 c.execute(f"ALTER TABLE {t(one)} RENAME TO {t(one)}_tmp")
                 c.execute(f"ALTER TABLE {t(two)} RENAME TO {t(one)}")
