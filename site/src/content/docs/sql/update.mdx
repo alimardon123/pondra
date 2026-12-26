@@ -212,7 +212,8 @@ and then it must give one row.
 
 ### Set a column to its default
 
-`SET column = DEFAULT` gives the column the value it starts with. A column with no default gets NULL.
+`SET column = DEFAULT` gives the column the value it starts with. A column with no default gets NULL. The same works in
+a [MERGE](/pondra/sql/merge/) and in `ON CONFLICT … DO UPDATE SET`.
 
 **When to use it:** a note goes back to how a new row starts, without writing that value out.
 
@@ -436,6 +437,12 @@ zeros.
 ## Good to know
 
 - A row keeps its `_row_id` through a change. Its old version stays hidden from every read.
+- `UPDATE` works on every table, with a key or without one.
+- An `UPDATE` that sets a key column moves the row to its new key. The row keeps its `_row_id` and `_created_at`. Two
+  rows given one key are refused (`23505`) and nothing changes. The key is checked when the statement is done, so
+  `SET id = id + 1` and a swap of two keys work in one statement.
+- With a `FROM`, `RETURNING *` is refused (`0A000`), since it would mean the other table's columns too. Write
+  `RETURNING users.*` for the changed table's own columns, or name them one by one.
 - A change is one commit made from one snapshot. Two changes to the same rows, from different nodes at once, don't
   lose either.
 - A row of the table that matches two rows of the `FROM` table is refused, and nothing changes. Add the rows up first

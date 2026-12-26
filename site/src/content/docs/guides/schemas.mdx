@@ -1,0 +1,213 @@
+---
+title: Organize with schemas and databases
+description: Group tables under schemas, read other lakes as databases, and name a table in full or by search path.
+setup: |
+  DETACH IF EXISTS archive;
+  DROP DATABASE IF EXISTS archive;
+  DETACH IF EXISTS crm;
+  DROP SCHEMA IF EXISTS support CASCADE;
+  DROP SCHEMA IF EXISTS sales CASCADE;
+  CREATE SCHEMA sales;
+  CREATE TABLE sales.orders (id BIGINT, region VARCHAR, amount DOUBLE);
+  INSERT INTO sales.orders VALUES (1, 'eu', 5.0), (2, 'us', 7.5), (3, 'eu', 2.5)
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+A schema groups tables under one name, as a folder groups files. A lake can also hold other lakes as databases next to
+it, so one query reads tables from several of them. Use these when two teams each need a table with the same name, or
+when old data lives in a lake of its own.
+
+| You have | Use |
+|---|---|
+| two tables with the same name, for two teams | [a schema for each](#schemas) |
+| a lake next to this one that you read often | [`CREATE DATABASE`, or `ATTACH` for one that exists](#several-databases-on-one-server) |
+| one lake you read many times in a script | [`USE`, or the search path](#the-search-path) |
+
+The examples start from the sales orders, in a schema called `sales`:
+
+```sql
+-- The orders, with their region and amount
+SELECT * FROM sales.orders ORDER BY id;
+```
+
+```text
++----+--------+--------+
+| id | region | amount |
++----+--------+--------+
+| 1  | eu     | 5.0    |
+| 2  | us     | 7.5    |
+| 3  | eu     | 2.5    |
++----+--------+--------+
+```
+
+## Schemas
+
+A schema holds tables, and a name with the schema in front of it reads the table in that schema. A table with no schema
+belongs to `public`. Names may hold letters, digits, `_` and `-`.
+
+**When to use it:** two teams each need a table called `tickets`.
+
+```sql
+-- A schema for the support team
+CREATE SCHEMA support;
+
+-- Their tickets, in that schema
+CREATE TABLE support.tickets (id BIGINT, status VARCHAR);
+
+INSERT INTO support.tickets VALUES (1, 'open'), (2, 'closed');
+
+-- The open tickets
+SELECT id
+FROM support.tickets
+WHERE status = 'open'
+ORDER BY id;
+```
+
+```text
++----+
+| id |
++----+
+| 1  |
++----+
+```
+
+Postgres clients, Flight SQL, the Iceberg catalog and MCP all list the schemas. [CREATE DATABASE](/pondra/sql/create-database/#schemas)
+has the rest: dropping a schema, and bringing one back.
+
+## Three-part names
+
+A name in full is `lake.schema.table`. The lake's name is its folder's, so the examples here are in the lake `lake`.
+
+**When to use it:** the same table name exists in two lakes or in two schemas, and a query must say which.
+
+```sql
+-- The eu orders, named by lake, schema and table
+SELECT id, amount
+FROM lake.sales.orders
+WHERE region = 'eu'
+ORDER BY id;
+```
+
+```text
++----+--------+
+| id | amount |
++----+--------+
+| 1  | 5.0    |
+| 3  | 2.5    |
++----+--------+
+```
+
+## Several databases on one server
+
+On a plain node, `CREATE DATABASE` makes a new lake in a folder beside this one, and attaches it under that name. Its
+tables are named by the lake's name in front, as `archive.public.old_orders` here.
+
+```sql
+-- A new lake next to this one, attached as archive
+CREATE DATABASE archive;
+
+-- Copy the sales orders into it
+CREATE TABLE archive.public.old_orders AS
+SELECT * FROM sales.orders;
+
+-- Join the two lakes on id
+SELECT o.id, o.amount
+FROM archive.old_orders o
+JOIN sales.orders s USING (id)
+ORDER BY o.id;
+```
+
+```text
++----+--------+
+| id | amount |
++----+--------+
+| 1  | 5.0    |
+| 2  | 7.5    |
+| 3  | 2.5    |
++----+--------+
+```
+
+On a node that serves a [folder of lakes](/pondra/guides/server/), `CREATE DATABASE` makes a new served database
+instead, and `DROP DATABASE` drops one, its folder and all. [CREATE DATABASE](/pondra/sql/create-database/#databases-and-branches)
+has branches and protection too.
+
+## Attach another lake
+
+To read a lake that already exists, attach its folder or its bucket under a name of your own. `DETACH` lets go of it.
+
+**When to use it:** a lake that another program, or another person, made in a folder is read next to yours.
+
+```bash
+# Make a lake of customers in a folder called crm
+echo "CREATE TABLE customers (id BIGINT, name VARCHAR);
+INSERT INTO customers VALUES (1, 'ann')" | pondra crm
+```
+
+```sql
+-- Attach the crm lake under its name
+ATTACH 'crm' AS crm;
+
+-- Add a customer
+INSERT INTO crm.customers VALUES (2, 'bob');
+
+-- The customers, by id
+SELECT * FROM crm.customers ORDER BY id;
+
+-- Let go of the lake again
+DETACH crm;
+```
+
+A lake in a bucket is attached the same way: `ATTACH 's3://my-bucket/sales' AS sales`.
+
+An attachment is kept in the lake, so every node of a cluster sees it, and a restarted node attaches it again. A query
+can join across lakes, as one query.
+
+<Aside type="caution">
+A write to an attached lake goes to that lake's own leader. A statement that writes to two lakes is two commits, not one
+transaction. [Change several tables together](/pondra/guides/transactions/) explains what a transaction covers.
+</Aside>
+
+## The search path
+
+`USE` makes a schema, or a database, the one a name with no prefix means. It lasts for the session that sent it, so send
+it in the same request as the statements that use it.
+
+**When to use it:** a script reads one lake's tables many times.
+
+```sql
+-- Make archive the database a plain name means
+USE archive;
+
+-- A plain name reads the archive's table
+SELECT id, amount
+FROM old_orders
+ORDER BY id;
+```
+
+```text
++----+--------+
+| id | amount |
++----+--------+
+| 1  | 5.0    |
+| 2  | 7.5    |
+| 3  | 2.5    |
++----+--------+
+```
+
+`SET search_path` is the same setting in Postgres's words: `SET search_path = 'archive, public'` looks in `archive` first,
+then `public`. [SET, SHOW and PREPARE](/pondra/sql/set/) lists it with the other session settings.
+
+## Good to know
+
+- A name with two parts is a schema's table, or an attached lake's `public` table. `sales.orders` and `archive.old_orders`
+  are both two-part names.
+- `DROP SCHEMA` is refused for a schema that holds tables, unless you add `CASCADE`. `public` can't be dropped.
+- `DETACH` lets go of an attached lake. On a folder of lakes, `DROP DATABASE` drops the database with its folder.
+
+## Related
+
+- [Query files and other lakes](/pondra/guides/files-and-other-lakes/): reading files, Delta tables and Iceberg tables where they are.
+- [CREATE DATABASE, SCHEMA and ATTACH](/pondra/sql/create-database/): every option, with branches.
+- [Run a server](/pondra/guides/server/): a folder of lakes, each served as a database.
+- [SET, SHOW and PREPARE](/pondra/sql/set/): the search path and other session settings.
