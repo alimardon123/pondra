@@ -1399,8 +1399,9 @@ mod tests {
         for zone in ["UTC", "America/New_York"] {
             let ctx = session_in(zone).await;
             for (name, label) in [("p", "Europe/Paris"), ("u", "+00:00")] {
-                let list = Arc::new(ListArray::from_iter_primitive::<TimestampMicrosecondType, _, _>([Some([at[0]]), Some([at[1]]), None])) as ArrayRef;
-                let list = cast(&list, &DataType::List(Arc::new(Field::new("item", DataType::Timestamp(TimeUnit::Microsecond, Some(label.into())), true)))).unwrap();
+                // (built as it is: arrow's own cast to a label takes a time without one for that zone's clock's)
+                let (item, there) = (Arc::new(Field::new("item", of(label).data_type().clone(), true)), datafusion::arrow::buffer::NullBuffer::from(vec![true, true, false]));
+                let list = Arc::new(ListArray::new(item, datafusion::arrow::buffer::OffsetBuffer::from_lengths([1, 1, 0]), of(label).slice(0, 2), Some(there))) as ArrayRef;
                 let s = Arc::new(datafusion::arrow::array::StructArray::from(vec![(Arc::new(Field::new("at", of(label).data_type().clone(), true)), of(label))])) as ArrayRef;
                 let rows = RecordBatch::try_from_iter([("v", of(label)), ("l", list), ("s", s)]).unwrap();
                 // (a CHECK, an UPDATE's SET: an expression alone, over rows)
