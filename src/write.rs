@@ -4731,15 +4731,16 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
 fn by_leader<'a>(app: &'a crate::app::App, stmt: Stmt, sql: String, job: String, files: bool, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> { Box::pin(by_leader_body(app, stmt, sql, job, files, by)) }
 
 /// `by_leader`'s body, as its box polls it. Where a transaction holds the lock of a row it changes, it runs as a transaction of its own,
-/// which waits for that row and works it out again as it is then (ADR-173); one of more rows than are locked is its leader's all the same.
+/// which waits for that row and works it out again as it is then (ADR-173); one of more rows than are locked waits for none.
 async fn by_leader_body(app: &crate::app::App, stmt: Stmt, sql: String, job: String, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     use crate::change::WAITS;
     let waits = !crate::txn::open() && crate::txn::leader_needed(app).is_ok();
-    match WAITS.scope(waits, led(app, stmt, &sql, &job, files, by)).await {
+    match WAITS.scope(waits, at_its_leader(app, stmt, &sql, &job, files, by)).await {
         Err(e) if waits && crate::codes::of(&e) == "55P03" => {
             let again = || parse(&sql).context("not a write");
             match Box::pin(crate::txn::narrow(crate::txn::alone(app, &sql, again()?, Some(job.clone()), files, by))).await {
-                Err(e) if e.is::<crate::locks::Wide>() => led(app, again()?, &sql, &job, files, by).await,
+                // (or one that a transaction can't hold: its rows pass what one keeps in memory. Nothing of it was written)
+                Err(e) if e.is::<crate::locks::Wide>() || matches!(crate::codes::of(&e), "0A000" | "53200") => at_its_leader(app, again()?, &sql, &job, files, by).await,
                 out => out,
             }
         }
@@ -4748,7 +4749,7 @@ async fn by_leader_body(app: &crate::app::App, stmt: Stmt, sql: String, job: Str
 }
 
 /// The change as its leader carries it out: here, or sent to it.
-async fn led(app: &crate::app::App, stmt: Stmt, sql: &str, job: &str, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+async fn at_its_leader(app: &crate::app::App, stmt: Stmt, sql: &str, job: &str, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     let lake = &app.lake;
     let (other, local) = crate::ddl::resolve(lake, &stmt.table()).await?;
     if let (None, Some(seq)) = (&other, &app.seq) {
@@ -6356,7 +6357,7 @@ mod tests {
         // (its session's settings go with the author, or alone: `change_for` says them to a leader that reads them)
         let zone = crate::temp::Settings::from([(crate::set::ZONE.to_string(), "Asia/Karachi".to_string())]);
         for by in [None, Some(by.clone())] {
-            let zoned = asks(Some(crate::change::Asked { by, settings: zone.clone(), placed: None }));
+            let zoned = asks(Some(crate::change::Asked { by, settings: zone.clone(), ..Default::default() }));
             let four: serde_json::Value = serde_json::from_slice(&zoned.http()?.1)?;
             assert_eq!((four.as_array().map(Vec::len), four[3]["settings"][crate::set::ZONE].as_str()), (Some(4), Some("Asia/Karachi")));
             let (Request::Change(sent), (kind, body)) = (&zoned, zoned.inbox()?) else { panic!("a change") };

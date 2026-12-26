@@ -23028,7 +23028,7 @@ def round7():
 
 def waits():
     """ADR-067 (transactions that wait): READ COMMITTED is the default, and a write locks the rows it
-    changes on the leader until its transaction ends. Checked: SHOW says what runs, and SERIALIZABLE is
+    changes on the leader until its transaction ends, whatever its table is (ADR-173). Checked: SHOW says what runs, and SERIALIZABLE is
     refused by name; a write waits for another transaction's keyed row and append row, and writers
     queued for one row are served first come, first served; a READ COMMITTED statement reads a commit
     made after BEGIN, a REPEATABLE READ one doesn't; two transactions each waiting for the other's row:
@@ -23154,6 +23154,33 @@ def waits():
     waiting = th.is_alive()
     c1.execute("COMMIT"); th.join(30); c2.execute("COMMIT")
     checks["an append row: the same wait, by its _row_id, and the balance left: 1000 + 5 + 5"] = waiting and w["code"] == "ok" and bal(4) == 1010
+
+    # A held row is waited for whatever its table is, in a transaction and outside one, through the leader and a follower (ADR-173):
+    # one with a UNIQUE, one with no key. The holder read it FOR UPDATE and writes what it worked out from that; the other's change
+    # comes after it, so neither is lost. All at once, a table each; a change under a lock_timeout is 55P03.
+    held_rows = {}
+    def beside(made, door, port, inside):
+        t, a, b = f"held_{len(made)}_{door}_{int(inside)}", pg(), pg(port)
+        a.execute(f"CREATE TABLE {t} ({made})"); a.execute(f"INSERT INTO {t} VALUES (1, 'a', 100), (2, 'b', 100)")
+        a.execute("BEGIN")
+        v = a.execute(f"SELECT v FROM {t} WHERE id = 1 FOR UPDATE").fetchone()[0]
+        b.execute("SET lock_timeout = '200ms'"); timed = code(b, f"UPDATE {t} SET v = v - 50 WHERE id = 1"); b.execute("SET lock_timeout = 0")
+        free = code(b, f"UPDATE {t} SET v = v + 1 WHERE id = 2")
+        if inside:
+            b.execute("BEGIN")
+        th, w = in_thread(b, f"UPDATE {t} SET v = v - 50 WHERE id = 1")
+        time.sleep(0.5)
+        waiting = th.is_alive()
+        a.execute(f"UPDATE {t} SET v = {v - 10} WHERE id = 1"); ends = [code(a, "COMMIT")]
+        th.join(30)
+        ends += [code(b, "COMMIT")] if inside else []
+        held_rows[(made, door, inside)] = (timed, free, waiting, w.get("code"), set(ends), [r[0] for r in a.execute(f"SELECT v FROM {t} ORDER BY id").fetchall()])
+    ths = [threading.Thread(target=beside, args=(made, door, port, inside)) for made in ("id BIGINT PRIMARY KEY, u TEXT UNIQUE, v BIGINT", "id BIGINT, u TEXT UNIQUE, v BIGINT", "id BIGINT, u TEXT, v BIGINT")
+           for door, port in (("leader", pga), ("follower", pgb)) for inside in (False, True)]
+    [t.start() for t in ths]; [t.join(60) for t in ths]
+    info["held_rows"] = {" / ".join(map(str, k)): str(v) for k, v in held_rows.items()}
+    checks["a row held FOR UPDATE is waited for whatever its table is (a UNIQUE, no key), by an UPDATE in a transaction and outside one, on the leader and a follower: no update is lost, another row's goes in at once, and lock_timeout is 55P03"] = \
+        len(held_rows) == 12 and all(v == ("55P03", "ok", True, "ok", {"ok"}, [40, 101]) for v in held_rows.values())
 
     # What a statement reads: READ COMMITTED reads what committed after BEGIN; REPEATABLE READ doesn't.
     c1.execute("BEGIN")

@@ -5,13 +5,12 @@
 //! commit `BEGIN` saw. Writes are kept here, not sent, and every statement reads with them over it (`overlaid`).
 //!
 //! Under READ COMMITTED a write locks its rows on the leader (`locks.rs`, §3) until the transaction ends; a write over
-//! `LOCK_MAX` rows locks none. An enforced-UNIQUE table locks nothing: its COMMIT's check refuses a row changed since it was
-//! read (40001). A MERGE and an INSERT … ON CONFLICT lock their rows as an UPDATE does. `COMMIT` sends the writes to the leader
+//! `LOCK_MAX` rows locks none. A MERGE and an INSERT … ON CONFLICT lock their rows as an UPDATE does. `COMMIT` sends the writes to the leader
 //! in one request (`commit_here`), which checks them under the lake's lock and writes them as one flush (§6): rows alone in a turn
 //! of the lock, their flush waited for outside it, so commits of other rows share a flush (group commit, `lake_lock::LakeLock`). Outside a
 //! transaction, a keyed table's UPDATE or DELETE, a plain INSERT into a table whose key is checked, and a one-row upsert of
 //! one key (`change::Merge::point_upsert`) is a transaction of its own (`autocommit`, §7), appended through the log under the
-//! job's producer.
+//! job's producer; any other change is its leader's, which one is that meets a held row (`alone`, ADR-173).
 //!
 //! Statements sent as one with no `BEGIN` (a Query of several, a script) are in their session's implicit block (`Block`), which
 //! keeps their settings and a temporary table's ON COMMIT to their end. At the Postgres door (a Query of several, a pipeline)

@@ -44,6 +44,7 @@ sent again is still a duplicate.
 
 - A change of more than 10,000 rows takes no locks and waits for none, as before (ADR-067 §3): a transaction that held one of
   its rows is refused at its `COMMIT`.
+- A change that a transaction can't hold (its new rows pass a quarter of the node's memory for queries) waits for none either.
 - The node says in its request that it waits (`change::Asked::waits`). A leader from before this doesn't know the word and changes
   the rows as it did. A leader asked by a node from before, or by a task's own work, does so too.
 - A guest whose leader doesn't answer from here has no transactions, so its changes wait for none.
