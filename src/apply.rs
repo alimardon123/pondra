@@ -37,7 +37,7 @@ use anyhow::{bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::tokenizer::Token;
 use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 // (stored keys keep the old word, deploy: "dp" and "dm" are the lake's format, and a rename must not move them)
 pub(crate) fn migration_key(project: &str, file: &str) -> String { format!("dm/{project}/{file}") }
@@ -1339,13 +1339,46 @@ async fn plan_again(lake: &Lake, p: &Project, shown: &Plan, branch: bool, scope:
     Ok(again)
 }
 
+/// Does nothing that `sql` does stay in the database: its statements read, set something of their session, or make and change temporary
+/// tables, views and functions?
+fn leaves_nothing(sql: &str) -> bool {
+    use crate::write::Stmt;
+    use datafusion::sql::sqlparser::ast::Statement;
+    let (mut own, mut prepared) = (BTreeSet::new(), BTreeSet::new()); // (the tables and views it made, and its prepared reads)
+    let mut leaves = |one: &str| match crate::write::parse(one) {
+        Some(Stmt::Create(c)) if c.temporary => {
+            own.insert(crate::text::object(&c.name));
+            true
+        }
+        Some(Stmt::TempView(name, ..)) => {
+            own.insert(name);
+            true
+        }
+        Some(Stmt::TempRoutine(..) | Stmt::CopyTo(..)) => true,
+        Some(s @ (Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_))) => own.contains(crate::temp::bare(&s.table())),
+        Some(Stmt::Ddl(d)) => d.iter().all(|d| matches!(d, crate::ddl::Ddl::DropTable { name, .. } | crate::ddl::Ddl::DropView { name, .. } if own.contains(crate::temp::bare(name)))),
+        Some(_) => false,
+        None if crate::set::is(one) => match crate::parsed::read(one).ok().and_then(|mut read| read.pop()) {
+            Some(Statement::Prepare { name, statement, .. }) => {
+                prepared.insert(crate::text::ident(&name));
+                crate::statement::plain_statement(&crate::text::sql(&statement))
+            }
+            Some(Statement::Execute { name: Some(name), immediate: false, .. }) => prepared.contains(&crate::text::object(&name)),
+            Some(Statement::Execute { .. }) => false,
+            _ => !crate::extension::is(one),
+        },
+        None => crate::statement::plain_statement(one) || crate::vars::change(one).is_some() || crate::text::control(one).is_some(),
+    };
+    crate::routines::split(sql).iter().all(|one| leaves(one))
+}
+
 /// Every test: its query's rows (none is a pass), as the caller. One that does more than read is refused, not run: it runs on the
 /// database itself, where what it wrote would stay.
 async fn tests(app: &App, p: &Project, who: Who) -> Result<Vec<Value>> {
     let mut out = vec![];
     for (file, sql) in &p.tests {
-        if !crate::routines::split(sql).iter().all(|one| crate::set::is(one) || crate::statement::reads_only(one)) {
-            out.push(j!({"test": file, "ok": false, "error": "a test only reads: it runs on this database, where what it wrote would stay. Write the rows it needs in the query itself (VALUES), or test a branch"}));
+        if !leaves_nothing(sql) {
+            out.push(j!({"test": file, "ok": false, "error": "a test only reads: it runs on this database, where what it wrote would stay. Write the rows it needs in the query itself (VALUES) or in a temporary table, or test a branch"}));
             continue;
         }
         let got = script(app, sql, &p.values, who.clone(), None);
