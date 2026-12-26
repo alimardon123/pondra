@@ -86,8 +86,7 @@ impl ast::Visitor for Gather {
             self.ctes.extend(with.cte_tables.iter().map(|c| (at(&c.query), c.clone())));
             self.recursive |= with.recursive;
         }
-        let with = (!self.ctes.is_empty()).then(|| ast::With { with_token: AttachedToken::empty(), recursive: self.recursive, cte_tables: self.ctes.iter().map(|(_, c)| c.clone()).collect() });
-        self.scopes.push(scope_of(&q.body, with));
+        self.scopes.push(scope_of(&q.body, &|factor| self.read_by(factor)));
         ControlFlow::Continue(())
     }
 
@@ -101,8 +100,37 @@ impl ast::Visitor for Gather {
     }
 }
 
-/// The scope of a query whose body is `body`, under `with` (the CTEs its items are read in).
-fn scope_of(body: &ast::SetExpr, with: Option<ast::With>) -> Scope {
+impl Gather {
+    /// The WITH that `factor` is read in: the CTEs it names, and those that these name. (One it doesn't name may hold a name still to
+    /// be written, a RECURSIVE one the very query that `factor` is in, and could not be planned.)
+    fn read_by(&self, factor: &ast::TableFactor) -> Option<ast::With> {
+        if self.ctes.is_empty() {
+            return None;
+        }
+        fn names<N: ast::Visit>(node: &N) -> Vec<String> {
+            let mut names = vec![];
+            let _ = crate::walk::visit_relations(node, |name| {
+                names.extend(crate::star_names::parts(name).filter(|parts| parts.len() == 1).into_iter().flatten());
+                ControlFlow::<()>::Continue(())
+            });
+            names
+        }
+        let mut read = vec![false; self.ctes.len()];
+        let mut open: Vec<(String, usize)> = names(factor).into_iter().map(|name| (name, self.ctes.len())).collect();
+        while let Some((name, before)) = open.pop() {
+            let Some(i) = self.ctes[..before].iter().rposition(|(_, c)| text::ident(&c.alias.name) == name) else { continue };
+            if !std::mem::replace(&mut read[i], true) {
+                let before = if self.recursive { self.ctes.len() } else { i };
+                open.extend(names(&self.ctes[i].1.query).into_iter().map(|name| (name, before)));
+            }
+        }
+        let cte_tables: Vec<ast::Cte> = self.ctes.iter().zip(read).filter(|(_, read)| *read).map(|((_, c), _)| c.clone()).collect();
+        (!cte_tables.is_empty()).then(|| ast::With { with_token: AttachedToken::empty(), recursive: self.recursive, cte_tables })
+    }
+}
+
+/// The scope of a query whose body is `body`; `with` tells the WITH that an item is read in.
+fn scope_of(body: &ast::SetExpr, with: &dyn Fn(&ast::TableFactor) -> Option<ast::With>) -> Scope {
     let mut from = vec![];
     let mut scope = Scope::default();
     selects(body, &mut from, &mut scope.aliases);
@@ -111,7 +139,7 @@ fn scope_of(body: &ast::SetExpr, with: Option<ast::With>) -> Scope {
             ast::TableFactor::Table { name, alias: None, .. } => crate::star_names::parts(name),
             _ => None,
         };
-        match (item_name(&factor), probe_of(with.clone(), factor)) {
+        match (item_name(&factor), probe_of(with(&factor), factor)) {
             (Some(name), Some(probe)) => scope.items.push(Item { whole: whole.unwrap_or_else(|| vec![name.clone()]), name, padded, probe, columns: None }),
             _ => scope.opaque = true,
         }
@@ -197,9 +225,16 @@ fn probe_of(with: Option<ast::With>, factor: ast::TableFactor) -> Option<ast::Qu
     Some(*q)
 }
 
-/// The columns the planner gives `probe`'s rows (None for none, or a probe it refuses: an item that reads an outer row).
+/// The columns the planner gives `probe`'s rows (None for none, or a probe it refuses: an item that reads an outer row, or one with
+/// a name in it that a further round writes).
 async fn columns_of(state: &SessionState, probe: ast::Query) -> Option<Vec<String>> {
-    let plan = state.statement_to_plan(DfStatement::Statement(Box::new(ast::Statement::Query(Box::new(probe))))).await.ok()?;
+    let sql = text::print(&probe);
+    let plan = match state.statement_to_plan(DfStatement::Statement(Box::new(ast::Statement::Query(Box::new(probe))))).await {
+        Ok(plan) => plan,
+        Err(e) if refused(&e.to_string()) => return None,
+        // (what a statement's other refusals are answered by: a VALUES of two types, two columns of one name)
+        Err(_) => crate::engine::probed(state, &sql).await.ok()?,
+    };
     let names: Vec<String> = plan.schema().fields().iter().map(|f| f.name().to_string()).collect();
     (!names.is_empty()).then_some(names)
 }
@@ -457,6 +492,11 @@ mod tests {
         ("SELECT a.k, count(b.*) AS one, count(sales.b.*) AS two, count(*) FROM a LEFT JOIN sales.b ON a.k = b.k GROUP BY a.k", &["1|0|0|1", "2|1|1|1", "3|0|0|1"]),
         ("SELECT count(b.*) AS one, count(DISTINCT sales.b.*) AS two FROM a LEFT JOIN sales.b ON a.k = b.k", &["1|1"]),
         ("SELECT count(b), count(b.*) FROM sales.b FULL JOIN a ON a.k = b.k", &["1|1"]),
+        // (in a WITH RECURSIVE, whose own rows are rows too, and beside what the planner answers only when asked again)
+        ("WITH RECURSIVE r AS (SELECT count(b.*) AS n, 1 AS d FROM a LEFT JOIN b ON a.k = b.k UNION ALL SELECT n, d + 1 FROM r WHERE d < 3 AND r IS NOT NULL) SELECT count(r), sum(n) FROM r", &["3|6"]),
+        ("WITH y AS (SELECT count(a) AS n FROM a), x AS (SELECT n, 1 AS n2 FROM y) SELECT count(x), count(b) FROM x, b", &["3|3"]),
+        ("SELECT count(q), count(*) FROM (VALUES (DATE '2024-01-01', 1), ('2024-02-01', 2)) q(d, n)", &["2|2"]),
+        ("SELECT count(q) FROM (SELECT 1, 1 UNION ALL SELECT 1, 1) q(x, y)", &["2"]),
     ];
 
     /// The rows of one statement as the engine plans it, each row's cells joined by `|`, sorted.
