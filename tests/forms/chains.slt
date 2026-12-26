@@ -1,0 +1,134 @@
+# Chains of WITH queries and of subqueries whose steps reuse a column's name, or read an alias of the step's own list (DuckDB's answers,
+# but where a column is named with capitals).
+statement ok
+CREATE TABLE ch_t(id INT, a INT, b INT, name TEXT)
+
+statement ok
+INSERT INTO ch_t VALUES (1, 10, 1, 'x'), (2, 20, 2, 'y'), (3, 30, NULL, 'z')
+
+# Each step reads a name that it gives anew: the FROM's column wins, however long the chain is (ten steps were refused).
+query IIIT
+WITH c0 AS (SELECT id, a, b, name FROM ch_t), c1 AS (SELECT id, a + 1 AS a, coalesce(b, a) AS b, name FROM c0), c2 AS (SELECT id, a + 1 AS a, coalesce(b, a) AS b, name FROM c1), c3 AS (SELECT id, a + 1 AS a, coalesce(b, a) AS b, name FROM c2), c4 AS (SELECT id, a + 1 AS a, coalesce(b, a) AS b, name FROM c3), c5 AS (SELECT id, a + 1 AS a, coalesce(b, a) AS b, name FROM c4), c6 AS (SELECT id, a + 1 AS a, coalesce(b, a) AS b, name FROM c5), c7 AS (SELECT id, a + 1 AS a, coalesce(b, a) AS b, name FROM c6), c8 AS (SELECT id, a + 1 AS a, coalesce(b, a) AS b, name FROM c7), c9 AS (SELECT id, a + 1 AS a, coalesce(b, a) AS b, name FROM c8), c10 AS (SELECT id, a + 1 AS a, coalesce(b, a) AS b, name FROM c9), c11 AS (SELECT id, a + 1 AS a, coalesce(b, a) AS b, name FROM c10), c12 AS (SELECT id, a + 1 AS a, coalesce(b, a) AS b, name FROM c11) SELECT * FROM c12 ORDER BY id
+----
+1 22 1 x
+2 32 2 y
+3 42 30 z
+
+query IIIT
+SELECT * FROM (SELECT id, a + 1 AS a, coalesce(b, a) AS b, name FROM (SELECT id, a + 1 AS a, coalesce(b, a) AS b, name FROM (SELECT id, a + 1 AS a, coalesce(b, a) AS b, name FROM (SELECT id, a + 1 AS a, coalesce(b, a) AS b, name FROM (SELECT id, a + 1 AS a, coalesce(b, a) AS b, name FROM (SELECT id, a + 1 AS a, coalesce(b, a) AS b, name FROM (SELECT id, a + 1 AS a, coalesce(b, a) AS b, name FROM (SELECT id, a + 1 AS a, coalesce(b, a) AS b, name FROM (SELECT id, a + 1 AS a, coalesce(b, a) AS b, name FROM (SELECT id, a + 1 AS a, coalesce(b, a) AS b, name FROM (SELECT id, a + 1 AS a, coalesce(b, a) AS b, name FROM (SELECT id, a + 1 AS a, coalesce(b, a) AS b, name FROM (SELECT id, a, b, name FROM ch_t) AS s0) AS s1) AS s2) AS s3) AS s4) AS s5) AS s6) AS s7) AS s8) AS s9) AS s10) AS s11) AS z ORDER BY id
+----
+1 22 1 x
+2 32 2 y
+3 42 30 z
+
+# A later item reads an alias that no column has, in a list and behind a star.
+query IIITII
+WITH c0 AS (SELECT id, a, b, name FROM ch_t), c1 AS (SELECT id, a, b, name, a + 0 AS n0, n0 * 2 AS m0 FROM c0), c2 AS (SELECT id, a, b, name, a + 1 AS n1, n1 * 2 AS m1 FROM c1), c3 AS (SELECT id, a, b, name, a + 2 AS n2, n2 * 2 AS m2 FROM c2), c4 AS (SELECT id, a, b, name, a + 3 AS n3, n3 * 2 AS m3 FROM c3), c5 AS (SELECT id, a, b, name, a + 4 AS n4, n4 * 2 AS m4 FROM c4), c6 AS (SELECT id, a, b, name, a + 5 AS n5, n5 * 2 AS m5 FROM c5), c7 AS (SELECT id, a, b, name, a + 6 AS n6, n6 * 2 AS m6 FROM c6), c8 AS (SELECT id, a, b, name, a + 7 AS n7, n7 * 2 AS m7 FROM c7), c9 AS (SELECT id, a, b, name, a + 8 AS n8, n8 * 2 AS m8 FROM c8), c10 AS (SELECT id, a, b, name, a + 9 AS n9, n9 * 2 AS m9 FROM c9) SELECT * FROM c10 ORDER BY id
+----
+1 10 1 x 19 38
+2 20 2 y 29 58
+3 30 NULL z 39 78
+
+query IIIIIIIIIIIIIIIIIIII
+WITH c0 AS (SELECT id, a FROM ch_t), c1 AS (SELECT *, a + 0 AS n0, n0 * 2 AS m0 FROM c0), c2 AS (SELECT *, a + 1 AS n1, n1 * 2 AS m1 FROM c1), c3 AS (SELECT *, a + 2 AS n2, n2 * 2 AS m2 FROM c2), c4 AS (SELECT *, a + 3 AS n3, n3 * 2 AS m3 FROM c3), c5 AS (SELECT *, a + 4 AS n4, n4 * 2 AS m4 FROM c4), c6 AS (SELECT *, a + 5 AS n5, n5 * 2 AS m5 FROM c5), c7 AS (SELECT *, a + 6 AS n6, n6 * 2 AS m6 FROM c6), c8 AS (SELECT *, a + 7 AS n7, n7 * 2 AS m7 FROM c7), c9 AS (SELECT *, a + 8 AS n8, n8 * 2 AS m8 FROM c8) SELECT * FROM c9 ORDER BY id
+----
+1 10 10 20 11 22 12 24 13 26 14 28 15 30 16 32 17 34 18 36
+2 20 20 40 21 42 22 44 23 46 24 48 25 50 26 52 27 54 28 56
+3 30 30 60 31 62 32 64 33 66 34 68 35 70 36 72 37 74 38 76
+
+query IIITIIIIIIIIIIIIIIIIII
+SELECT * FROM (SELECT *, a + 8 AS n8, n8 * 2 AS m8 FROM (SELECT *, a + 7 AS n7, n7 * 2 AS m7 FROM (SELECT *, a + 6 AS n6, n6 * 2 AS m6 FROM (SELECT *, a + 5 AS n5, n5 * 2 AS m5 FROM (SELECT *, a + 4 AS n4, n4 * 2 AS m4 FROM (SELECT *, a + 3 AS n3, n3 * 2 AS m3 FROM (SELECT *, a + 2 AS n2, n2 * 2 AS m2 FROM (SELECT *, a + 1 AS n1, n1 * 2 AS m1 FROM (SELECT *, a + 0 AS n0, n0 * 2 AS m0 FROM (SELECT * FROM ch_t) AS s0) AS s1) AS s2) AS s3) AS s4) AS s5) AS s6) AS s7) AS s8) AS z ORDER BY id
+----
+1 10 1 x 10 20 11 22 12 24 13 26 14 28 15 30 16 32 17 34 18 36
+2 20 2 y 20 40 21 42 22 44 23 46 24 48 25 50 26 52 27 54 28 56
+3 30 NULL z 30 60 31 62 32 64 33 66 34 68 35 70 36 72 37 74 38 76
+
+# The WHERE's too, and an ORDER BY's.
+query IIIIT
+WITH c0 AS (SELECT id, a, b, name FROM ch_t), c1 AS (SELECT id, a + 1 AS x, b, name, x AS a FROM c0 WHERE x > 12 + 0 ORDER BY x + 1), c2 AS (SELECT id, a + 1 AS x, b, name, x AS a FROM c1 WHERE x > 12 + 1 ORDER BY x + 1), c3 AS (SELECT id, a + 1 AS x, b, name, x AS a FROM c2 WHERE x > 12 + 2 ORDER BY x + 1), c4 AS (SELECT id, a + 1 AS x, b, name, x AS a FROM c3 WHERE x > 12 + 3 ORDER BY x + 1), c5 AS (SELECT id, a + 1 AS x, b, name, x AS a FROM c4 WHERE x > 12 + 4 ORDER BY x + 1), c6 AS (SELECT id, a + 1 AS x, b, name, x AS a FROM c5 WHERE x > 12 + 5 ORDER BY x + 1), c7 AS (SELECT id, a + 1 AS x, b, name, x AS a FROM c6 WHERE x > 12 + 6 ORDER BY x + 1), c8 AS (SELECT id, a + 1 AS x, b, name, x AS a FROM c7 WHERE x > 12 + 7 ORDER BY x + 1), c9 AS (SELECT id, a + 1 AS x, b, name, x AS a FROM c8 WHERE x > 12 + 8 ORDER BY x + 1), c10 AS (SELECT id, a + 1 AS x, b, name, x AS a FROM c9 WHERE x > 12 + 9 ORDER BY x + 1) SELECT id, a, x, b, name FROM c10 ORDER BY id
+----
+2 25 26 2 y
+3 35 36 NULL z
+
+# REPLACE, EXCLUDE and COLUMNS in every step.
+query IIIT
+WITH c0 AS (SELECT id, a, b, name FROM ch_t), c1 AS (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM c0), c2 AS (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM c1), c3 AS (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM c2), c4 AS (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM c3), c5 AS (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM c4), c6 AS (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM c5), c7 AS (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM c6), c8 AS (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM c7), c9 AS (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM c8), c10 AS (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM c9), c11 AS (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM c10), c12 AS (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM c11), c13 AS (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM c12), c14 AS (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM c13), c15 AS (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM c14), c16 AS (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM c15), c17 AS (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM c16), c18 AS (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM c17), c19 AS (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM c18), c20 AS (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM c19), c21 AS (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM c20), c22 AS (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM c21), c23 AS (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM c22), c24 AS (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM c23) SELECT * FROM c24 ORDER BY id
+----
+1 10 25 x
+2 20 26 y
+3 30 54 z
+
+query IIIT
+SELECT * FROM (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM (SELECT * REPLACE (coalesce(b, a) + 1 AS b) FROM (SELECT id, a, b, name FROM ch_t) AS s0) AS s1) AS s2) AS s3) AS s4) AS s5) AS s6) AS s7) AS s8) AS s9) AS s10) AS s11) AS z ORDER BY id
+----
+1 10 13 x
+2 20 14 y
+3 30 42 z
+
+query IITI
+WITH c0 AS (SELECT id, a, b, name FROM ch_t), c1 AS (SELECT * EXCLUDE (a), a + 1 AS a FROM c0), c2 AS (SELECT * EXCLUDE (a), a + 1 AS a FROM c1), c3 AS (SELECT * EXCLUDE (a), a + 1 AS a FROM c2), c4 AS (SELECT * EXCLUDE (a), a + 1 AS a FROM c3), c5 AS (SELECT * EXCLUDE (a), a + 1 AS a FROM c4), c6 AS (SELECT * EXCLUDE (a), a + 1 AS a FROM c5), c7 AS (SELECT * EXCLUDE (a), a + 1 AS a FROM c6), c8 AS (SELECT * EXCLUDE (a), a + 1 AS a FROM c7), c9 AS (SELECT * EXCLUDE (a), a + 1 AS a FROM c8), c10 AS (SELECT * EXCLUDE (a), a + 1 AS a FROM c9), c11 AS (SELECT * EXCLUDE (a), a + 1 AS a FROM c10), c12 AS (SELECT * EXCLUDE (a), a + 1 AS a FROM c11) SELECT * FROM c12 ORDER BY id
+----
+1 1 x 22
+2 2 y 32
+3 NULL z 42
+
+query II
+WITH c0 AS (SELECT id, a FROM ch_t), c1 AS (SELECT COLUMNS('id'), COLUMNS('^a$') + 1 AS a FROM c0), c2 AS (SELECT COLUMNS('id'), COLUMNS('^a$') + 1 AS a FROM c1), c3 AS (SELECT COLUMNS('id'), COLUMNS('^a$') + 1 AS a FROM c2), c4 AS (SELECT COLUMNS('id'), COLUMNS('^a$') + 1 AS a FROM c3), c5 AS (SELECT COLUMNS('id'), COLUMNS('^a$') + 1 AS a FROM c4), c6 AS (SELECT COLUMNS('id'), COLUMNS('^a$') + 1 AS a FROM c5), c7 AS (SELECT COLUMNS('id'), COLUMNS('^a$') + 1 AS a FROM c6), c8 AS (SELECT COLUMNS('id'), COLUMNS('^a$') + 1 AS a FROM c7), c9 AS (SELECT COLUMNS('id'), COLUMNS('^a$') + 1 AS a FROM c8), c10 AS (SELECT COLUMNS('id'), COLUMNS('^a$') + 1 AS a FROM c9), c11 AS (SELECT COLUMNS('id'), COLUMNS('^a$') + 1 AS a FROM c10), c12 AS (SELECT COLUMNS('id'), COLUMNS('^a$') + 1 AS a FROM c11) SELECT * FROM c12 ORDER BY id
+----
+1 22
+2 32
+3 42
+
+# Joins by names, each side of the step before.
+query IIIIIIIIIIII
+WITH c0 AS (SELECT id, a FROM ch_t), c1 AS (SELECT * FROM c0 JOIN (SELECT id, b AS b0 FROM ch_t) AS j0 USING (id)), c2 AS (SELECT * FROM c1 JOIN (SELECT id, b AS b1 FROM ch_t) AS j1 USING (id)), c3 AS (SELECT * FROM c2 JOIN (SELECT id, b AS b2 FROM ch_t) AS j2 USING (id)), c4 AS (SELECT * FROM c3 JOIN (SELECT id, b AS b3 FROM ch_t) AS j3 USING (id)), c5 AS (SELECT * FROM c4 JOIN (SELECT id, b AS b4 FROM ch_t) AS j4 USING (id)), c6 AS (SELECT * FROM c5 JOIN (SELECT id, b AS b5 FROM ch_t) AS j5 USING (id)), c7 AS (SELECT * FROM c6 JOIN (SELECT id, b AS b6 FROM ch_t) AS j6 USING (id)), c8 AS (SELECT * FROM c7 JOIN (SELECT id, b AS b7 FROM ch_t) AS j7 USING (id)), c9 AS (SELECT * FROM c8 JOIN (SELECT id, b AS b8 FROM ch_t) AS j8 USING (id)), c10 AS (SELECT * FROM c9 JOIN (SELECT id, b AS b9 FROM ch_t) AS j9 USING (id)) SELECT * FROM c10 ORDER BY id
+----
+1 10 1 1 1 1 1 1 1 1 1 1
+2 20 2 2 2 2 2 2 2 2 2 2
+3 30 NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL
+
+# Every step read twice.
+query III
+WITH c0 AS (SELECT id, a, b FROM ch_t), c1 AS (SELECT p.id, p.a + q.a AS a, coalesce(p.b, p.a) AS b FROM c0 AS p JOIN c0 AS q ON p.id = q.id), c2 AS (SELECT p.id, p.a + q.a AS a, coalesce(p.b, p.a) AS b FROM c1 AS p JOIN c1 AS q ON p.id = q.id), c3 AS (SELECT p.id, p.a + q.a AS a, coalesce(p.b, p.a) AS b FROM c2 AS p JOIN c2 AS q ON p.id = q.id), c4 AS (SELECT p.id, p.a + q.a AS a, coalesce(p.b, p.a) AS b FROM c3 AS p JOIN c3 AS q ON p.id = q.id), c5 AS (SELECT p.id, p.a + q.a AS a, coalesce(p.b, p.a) AS b FROM c4 AS p JOIN c4 AS q ON p.id = q.id), c6 AS (SELECT p.id, p.a + q.a AS a, coalesce(p.b, p.a) AS b FROM c5 AS p JOIN c5 AS q ON p.id = q.id) SELECT * FROM c6 ORDER BY id
+----
+1 640 1
+2 1280 2
+3 1920 30
+
+# A WITH query named as the table it reads; a name in capitals, quoted, is another one.
+query IIIII
+WITH ch_t AS (SELECT id, a * 2 AS a, a AS "A" FROM ch_t), c AS (SELECT id, a + 1 AS a, a AS w, "A" AS v, w + v AS s FROM ch_t) SELECT * FROM c ORDER BY id
+----
+1 21 20 10 30
+2 41 40 20 60
+3 61 60 30 90
+
+# A column of a joined table wins over an alias, a SEMI JOIN's other side has none.
+query III
+SELECT c.id, c.a + 1 AS b, b AS other FROM (SELECT id, a FROM ch_t) AS c JOIN (SELECT id AS i, b FROM ch_t) AS d ON c.id = d.i ORDER BY 1
+----
+1 11 1
+2 21 2
+3 31 NULL
+
+query III
+SELECT id, a + 1 AS b, b AS other FROM (SELECT id, a FROM ch_t) AS c SEMI JOIN (SELECT id AS i, b FROM ch_t) AS d ON c.id = d.i ORDER BY 1
+----
+1 11 11
+2 21 21
+3 31 31
+
+# Inside a WITH RECURSIVE.
+query IIII
+WITH RECURSIVE r AS (SELECT 1 AS n, 10 AS v UNION ALL SELECT n + 1 AS n, n * v AS v FROM r WHERE n < 4), s AS (SELECT n, v, n + v AS t, t * 2 AS u FROM r) SELECT * FROM s ORDER BY n
+----
+1 10 11 22
+2 10 12 24
+3 20 23 46
+4 60 64 128
+
+# A STRUCT's fields and a list's items keep to the planner's word.
+query III
+SELECT a + 1 AS q, x + 1 AS y, y * 2 AS z FROM (SELECT a, unnest({'x': a, 'w': b}) FROM ch_t WHERE id = 1) AS s
+----
+11 11 22
