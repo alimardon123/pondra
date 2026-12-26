@@ -1546,6 +1546,11 @@ pub(crate) async fn finished(lake: &Lake, ctx: &datafusion::prelude::SessionCont
     aux.register_table(crate::finish::PARTIAL, std::sync::Arc::new(datafusion::datasource::MemTable::try_new(schema.clone(), vec![vec![]])?))?;
     let mut sql = split.finish(&schema, &[]);
     let answers = aux.sql(&sql).await.with_context(|| format!("the view's answers from its partial rows: {sql}"))?;
+    // (a day or a text of a TIMESTAMPTZ, `max(at)::DATE`, would be worked out as the view is read, in each reader's time zone: a view's rows are
+    // the node's, so its query runs again whole or by key)
+    if crate::zones::clocked(answers.logical_plan(), &aux.state())? {
+        return Ok(None);
+    }
     let got = crate::query::run_schema(&aux, answers.logical_plan())?;
     let want = crate::query::run_schema(ctx, plan)?;
     let casts: Vec<Option<String>> = got.fields().iter().zip(want.fields()).map(|(g, w)| (g.data_type() != w.data_type()).then(|| w.data_type().to_string())).collect();

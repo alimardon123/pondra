@@ -347,8 +347,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    query runs, so files are pruned and a key is looked up; a session in UTC has no step of either. What is kept (a
    column's type, a CHECK, a DEFAULT's value, a grant's filter, a view's rows) never says who wrote it: a time its text
    writes is kept as its maker's instant (`write::constants_told`, `zones::Constants`), and a new kind that keeps a
-   condition or a query joins it there.
-   `tests/forms/zones.slt`, `cargo test --lib zones::`, `cargo test --lib time_zone`.
+   condition or a query joins it there. So a view's last step, worked out as it is read, reads no clock either (`views::finished`,
+   `zones::clocked`): such a view is kept whole or by key.
+   `tests/forms/zones.slt`, `cargo test --lib zones::`, `cargo test --lib time_zone`, `a_materialized_views_days_are_utcs_whoever_reads_them`.
 529. **What many nodes answer or write is what one node does.** An operator that counts what is equal (a GROUP BY, EXCEPT ALL,
    a top K a key) runs where every row of a key is: tables read by ranges of a join's key bring that for one set of keys, not
    for a ROLLUP's set that leaves the key out (`spmd::one_set`), and a join that goes broadcast after all takes it away from

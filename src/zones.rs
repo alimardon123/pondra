@@ -38,6 +38,7 @@ use datafusion::logical_expr::preimage::PreimageResult;
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::{BinaryExpr, ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
+use datafusion::execution::SessionState;
 use datafusion::prelude::SessionContext;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -758,6 +759,16 @@ impl AnalyzerRule for InZone {
             None => Ok(plan),
         }
     }
+}
+
+/// Whether what `plan`, not analyzed yet, gives goes by its session's time zone: a day or an hour of a TIMESTAMPTZ, or its text.
+pub(crate) fn clocked(plan: &LogicalPlan, state: &SessionState) -> Result<bool> {
+    let read = |zone: &str| {
+        let mut config = state.config_options().as_ref().clone();
+        config.execution.time_zone = Some(zone.into());
+        Ok::<_, DataFusionError>(state.analyzer().execute_and_check(plan.clone(), &config, |_, _| {})?.display_indent().to_string())
+    };
+    Ok(read("UTC")? != read("Asia/Tashkent")?) // (any zone that isn't UTC)
 }
 
 /// Whether a function hands its arguments on, or says what type one is: it reads no clock, so they keep their label. So

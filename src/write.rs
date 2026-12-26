@@ -4249,7 +4249,12 @@ async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal
                 }
             }
             Ddl::CreateView { sql, text, .. } => Box::pin(view_told(lake, sql, text, None, &zone, &by.scope)).await,
-            Ddl::CreateMaterialized { sql, text, options, .. } => Box::pin(view_told(lake, sql, text, options.get_mut("expect"), &zone, &by.scope)).await,
+            Ddl::CreateMaterialized { name, sql, text, options } => {
+                Box::pin(view_told(lake, sql, text, options.get_mut("expect"), &zone, &by.scope)).await;
+                if Box::pin(clocked(lake, sql, &by.scope)).await.unwrap_or(false) {
+                    crate::routines::heard(crate::answer::Notice::notice(format!("{name}'s days, hours and texts of a TIMESTAMPTZ are UTC's, not {zone}'s: its rows are the same whoever writes or reads them. For {zone}'s, name it in the query: at AT TIME ZONE '{zone}'")));
+                }
+            }
             _ => {}
         }
     }
@@ -4310,12 +4315,23 @@ pub(crate) async fn view_told(lake: &Lake, sql: &mut String, text: &mut Option<S
 
 /// A view's query as its session analyzes it, for its columns and the types its constants are read as (`view_told`).
 async fn analyzed_view(lake: &Lake, sql: String, scope: &crate::rights::Scope) -> Result<datafusion::logical_expr::LogicalPlan> {
-    let expanded = crate::routines::expand(lake, &sql, scope).await?;
+    let (state, plan) = planned_view(lake, &sql, scope).await?;
+    Ok(state.analyzer().execute_and_check(plan, state.config_options(), |_, _| {})?)
+}
+
+/// A view's query as its session plans it, before it is analyzed.
+async fn planned_view(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<(datafusion::execution::SessionState, datafusion::logical_expr::LogicalPlan)> {
+    let expanded = crate::routines::expand(lake, sql, scope).await?;
     let planned = crate::sys::planned(&expanded)?;
     let ctx = session_for(lake, &planned, "", None, scope).await?;
     let plan = crate::engine::sql(&ctx, &planned).await?.into_unoptimized_plan();
-    let state = ctx.state();
-    Ok(state.analyzer().execute_and_check(plan, state.config_options(), |_, _| {})?)
+    Ok((ctx.state(), plan))
+}
+
+/// Whether the rows of a view's query `sql` go by a session's time zone (`zones::clocked`).
+async fn clocked(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<bool> {
+    let (state, plan) = planned_view(lake, sql, scope).await?;
+    Ok(crate::zones::clocked(&plan, &state)?)
 }
 
 async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
