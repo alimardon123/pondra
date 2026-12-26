@@ -37,6 +37,8 @@ use datafusion::parquet::file::page_index::offset_index::PageLocation;
 use datafusion::parquet::file::properties::WriterProperties;
 use datafusion::parquet::schema::types::ColumnPath;
 use std::collections::BTreeMap;
+#[cfg(feature = "lake")]
+use {super::words, datafusion::parquet::file::metadata::KeyValue, serde::{Deserialize, Serialize}};
 
 #[derive(Debug)]
 pub struct Parquet;
@@ -48,7 +50,11 @@ impl TableFileFormat for Parquet {
     fn name(&self) -> &'static str { "parquet" }
     fn ending(&self) -> &'static str { "parquet" }
     fn about(&self) -> &'static str { "the default: columnar files, which other engines read too, that a table's data is written in unless it names another format" }
-    fn writer(&self, schema: SchemaRef, keys: &[String], indexed: &Indexed) -> Result<Box<dyn TableWriter>> { Ok(Box::new(Writer { schema, keys: keys.to_vec(), blooms: indexed.blooms.clone(), first: vec![], waits: (0, 0), w: None })) }
+    fn writer(&self, schema: SchemaRef, keys: &[String], indexed: &Indexed) -> Result<Box<dyn TableWriter>> {
+        #[cfg(feature = "lake")]
+        let words = words_of(&schema, &indexed.words);
+        Ok(Box::new(Writer { keys: keys.to_vec(), blooms: indexed.blooms.clone(), #[cfg(feature = "lake")] words, first: vec![], waits: (0, 0), w: None, schema }))
+    }
     fn reader(&self, state: &dyn Session) -> Arc<dyn FileFormat> { Arc::new(ParquetFormat::default().with_options(state.default_table_options().parquet)) }
     /// (Parquet's row selection: the pages and row groups no selected row is in are skipped unread)
     fn select(&self, file: PartitionedFile, rows: &Rows) -> Option<PartitionedFile> {
@@ -418,11 +424,49 @@ fn kept(gone: &[u64], rows: u64) -> RowSelection {
     out.into()
 }
 
+/// A text column whose word lists the file carries (`Indexed::words`): its lists as its rows are written, and where each
+/// segment went in the file (`at`: offset and length), in the order written.
+#[cfg(feature = "lake")]
+struct WordsOf {
+    column: usize,
+    name: String,
+    lists: words::Lists,
+    at: Vec<(u64, u64)>,
+}
+
+/// The footer's key for the word lists (`WORDS`): each column's segments' offsets and lengths. One struct for writing and reading.
+#[cfg(feature = "lake")]
+#[derive(Serialize, Deserialize)]
+struct WordsKey {
+    v: u64,
+    columns: BTreeMap<String, Vec<(u64, u64)>>,
+}
+
+/// The footer's key that says where a file's word lists are.
+#[cfg(feature = "lake")]
+const WORDS: &str = "pondra.words";
+
+/// The word lists to carry: each of `names` that the schema holds at its top level as text (Utf8, LargeUtf8 or Utf8View). One
+/// left out, a name not there or of another type, is left out without an error, as the Bloom filters are.
+#[cfg(feature = "lake")]
+fn words_of(schema: &Schema, names: &[String]) -> Vec<WordsOf> {
+    names
+        .iter()
+        .filter_map(|name| {
+            let column = schema.index_of(name).ok()?;
+            let text = matches!(schema.field(column).data_type(), datafusion::arrow::datatypes::DataType::Utf8 | datafusion::arrow::datatypes::DataType::LargeUtf8 | datafusion::arrow::datatypes::DataType::Utf8View);
+            text.then(|| WordsOf { column, name: name.clone(), lists: words::Lists::new(), at: vec![] })
+        })
+        .collect()
+}
+
 /// A file being written. It begins once it has the rows its columns are judged by (`LOOKED`), or at its end.
 struct Writer {
     schema: SchemaRef,
     keys: Vec<String>,
     blooms: Vec<String>, // (the index's columns: a Bloom filter each, `indexed_writer`)
+    #[cfg(feature = "lake")]
+    words: Vec<WordsOf>, // (the index's text columns: their word lists, `put_lists`)
     first: Vec<RecordBatch>,
     waits: (usize, usize), // their rows and bytes
     w: Option<ArrowWriter<Vec<u8>>>,
@@ -439,19 +483,79 @@ impl Writer {
         self.w = Some(w);
         Ok(())
     }
+
+    /// Adds `b`'s rows to each word list, also while the first rows wait (their lists are the file's too).
+    #[cfg(feature = "lake")]
+    fn add_lists(&mut self, b: &RecordBatch) -> Result<()> {
+        for x in &mut self.words {
+            x.lists.add(b.column(x.column))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "lake"))]
+    fn add_lists(&mut self, _: &RecordBatch) -> Result<()> { Ok(()) }
+
+    /// Writes the segments the lists have finished into the file, where it is now: between two row groups, since a row group is
+    /// written whole when it is flushed. `write_all` counts the bytes, so the footer's offsets hold. `rest`: the lists' last
+    /// segments too. Nothing until the file has begun.
+    #[cfg(feature = "lake")]
+    fn put_lists(&mut self, rest: bool) -> Result<()> {
+        let Some(w) = self.w.as_mut() else { return Ok(()) };
+        for x in &mut self.words {
+            let segments = if rest { std::mem::take(&mut x.lists).finish() } else { x.lists.done() };
+            for s in segments {
+                x.at.push((w.bytes_written() as u64, s.len() as u64));
+                w.write_all(&s)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "lake"))]
+    fn put_lists(&mut self, _: bool) -> Result<()> { Ok(()) }
+
+    /// At the file's end: its last row group flushed, the lists' rest written beside the footer, and the key that says where they
+    /// are. A file with no word lists is not touched.
+    #[cfg(feature = "lake")]
+    fn end_lists(&mut self) -> Result<()> {
+        if self.words.is_empty() {
+            return Ok(());
+        }
+        self.w.as_mut().expect("begun").flush()?;
+        self.put_lists(true)?;
+        let columns: BTreeMap<String, Vec<(u64, u64)>> = self.words.iter().filter(|x| !x.at.is_empty()).map(|x| (x.name.clone(), x.at.clone())).collect();
+        if !columns.is_empty() {
+            let key = serde_json::to_string(&WordsKey { v: 1, columns })?;
+            self.w.as_mut().expect("begun").append_key_value_metadata(KeyValue::new(WORDS.into(), key));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "lake"))]
+    fn end_lists(&mut self) -> Result<()> { Ok(()) }
+
+    /// The columns whose word lists the file carries: those with a segment written.
+    #[cfg(feature = "lake")]
+    fn words_kept(&self) -> Vec<String> { self.words.iter().filter(|x| !x.at.is_empty()).map(|x| x.name.clone()).collect() }
+
+    #[cfg(not(feature = "lake"))]
+    fn words_kept(&self) -> Vec<String> { vec![] }
 }
 
 impl TableWriter for Writer {
     fn write(&mut self, b: &RecordBatch) -> Result<()> {
+        self.add_lists(b)?;
         if let Some(w) = &mut self.w {
-            return Ok(w.write(b)?);
+            w.write(b)?;
+        } else {
+            self.first.push(b.clone());
+            self.waits = (self.waits.0 + b.num_rows(), self.waits.1 + crate::answer::size(b));
+            if self.waits.0 >= LOOKED {
+                self.begin()?;
+            }
         }
-        self.first.push(b.clone());
-        self.waits = (self.waits.0 + b.num_rows(), self.waits.1 + crate::answer::size(b));
-        if self.waits.0 >= LOOKED {
-            self.begin()?;
-        }
-        Ok(())
+        self.put_lists(false)
     }
     fn bytes(&self) -> usize { self.w.as_ref().map_or(self.waits.1, |w| w.bytes_written() + w.in_progress_size()) }
     // (the writer only appends, and counts what it wrote itself: what reached its sink is final; what its own buffer
@@ -466,10 +570,32 @@ impl TableWriter for Writer {
         if self.w.is_none() {
             self.begin()?;
         }
+        self.end_lists()?;
+        let words = self.words_kept();
         let mut w = self.w.take().expect("begun");
         let footer = w.finish()?; // (its statistics: the file's min and max, without a second pass)
-        Ok(Finished { bytes: std::mem::take(w.inner_mut()), stats: Box::new(footer) })
+        Ok(Finished { bytes: std::mem::take(w.inner_mut()), stats: Box::new(footer), words })
     }
+}
+
+/// The byte ranges of column `column`'s word lists in a file of `bytes` bytes, whose footer is `md`: each segment's place, as
+/// `put_lists` wrote it (`words::Segment::of` reads one). None when the file has no lists for it, or its key can't be understood
+/// (not JSON, another version, a range empty, past the file, overflowing, or overlapping or before the one before it): such a
+/// file is read whole, never an error.
+#[cfg(feature = "lake")]
+pub fn word_lists(md: &ParquetMetaData, column: &str, bytes: u64) -> Option<Vec<std::ops::Range<u64>>> {
+    let kv = md.file_metadata().key_value_metadata()?.iter().find(|kv| kv.key == WORDS)?;
+    let key: WordsKey = serde_json::from_str(kv.value.as_deref()?).ok()?;
+    let spans = key.columns.get(column).filter(|s| key.v == 1 && !s.is_empty())?;
+    let mut out: Vec<std::ops::Range<u64>> = Vec::with_capacity(spans.len());
+    for &(at, len) in spans {
+        let end = at.checked_add(len)?;
+        if len == 0 || end > bytes || out.last().is_some_and(|p| at < p.end) {
+            return None;
+        }
+        out.push(at..end);
+    }
+    Some(out)
 }
 
 /// A footer's statistics (`manifest::from_footer`, `manifest::sizes`, `manifest::split_offsets`).
@@ -954,6 +1080,203 @@ mod tests {
         assert_eq!((row.num_rows(), row.column(0).as_primitive::<Int64Type>().value(0)), (1, 637));
         assert_eq!(row.column(4).as_string::<i32>().value(0), "3-37"); // (`c3`: after `id`, `c0`..`c2`)
         assert!(asked_now <= 3, "a row's pages in {asked_now} requests (one per page was 26 or more)");
+        Ok(())
+    }
+
+    /// `rows` rows of text: a few random words from a small set, NULL in one row of seven, and from row 20,000 on, `zebra` too
+    /// (no row before it has that word).
+    #[cfg(feature = "lake")]
+    fn words_rows(rows: usize) -> Vec<Option<String>> {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut pick = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 5) as usize
+        };
+        const SET: [&str; 5] = ["alpha", "beta", "gamma", "delta", "eps"];
+        (0..rows)
+            .map(|k| {
+                if k % 7 == 3 {
+                    return None;
+                }
+                let mut t = format!("{} {}", SET[pick()], SET[pick()]);
+                if k >= 20_000 {
+                    t.push_str(" zebra");
+                }
+                Some(t)
+            })
+            .collect()
+    }
+
+    /// `text` as a batch per size in `sizes` in turn (uneven): an `i` of the row numbers beside the text `s`.
+    #[cfg(feature = "lake")]
+    fn batches_of(schema: &SchemaRef, text: &[Option<String>], sizes: &[usize]) -> Result<Vec<RecordBatch>> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
+        let (mut out, mut at) = (vec![], 0);
+        for k in 0.. {
+            if at >= text.len() {
+                break;
+            }
+            let n = sizes[k % sizes.len()].min(text.len() - at);
+            let i = Int64Array::from_iter_values((at as i64)..((at + n) as i64));
+            let s = StringArray::from_iter(text[at..at + n].iter().map(|t| t.as_deref()));
+            out.push(RecordBatch::try_new(schema.clone(), vec![Arc::new(i) as ArrayRef, Arc::new(s)])?);
+            at += n;
+        }
+        Ok(out)
+    }
+
+    /// A file's word lists: its text column `s` is listed, the other names (`gone` is no column, `i` is a number) are not; a
+    /// segment of each stretch of rows reads back, the rows add up to the file's, a needle for the late word leaves the first
+    /// rows out, and the file reads back row for row. Taken out as it is written, it is the same file.
+    #[cfg(feature = "lake")]
+    #[test]
+    fn a_file_carries_its_words() -> anyhow::Result<()> {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::{DataType, Field};
+        use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use super::words::{Needle, Segment};
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, false), Field::new("s", DataType::Utf8, true)]));
+        let text = words_rows(30_000);
+        let batches = batches_of(&schema, &text, &[1, 4999, 37, 8192, 2000])?;
+        let write = |names: &[&str]| -> Result<Finished> {
+            let indexed = Indexed { blooms: vec![], words: names.iter().map(|n| n.to_string()).collect() };
+            let mut w = PARQUET.writer(schema.clone(), &[], &indexed)?;
+            for b in &batches {
+                w.write(b)?;
+            }
+            w.finish()
+        };
+        let done = write(&["s", "gone", "i"])?;
+        assert_eq!(done.words, ["s"], "s is text; gone is no column; i is a whole number");
+        assert_eq!(write(&["gone", "i"])?.bytes, write(&[])?.bytes, "names the file doesn't hold as text change nothing");
+        let bytes = done.bytes;
+        let md = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes.clone()))?.metadata().clone();
+        let ranges = word_lists(&md, "s", bytes.len() as u64).context("s's lists")?;
+        assert!(word_lists(&md, "i", bytes.len() as u64).is_none(), "i has none");
+        let mut segs = vec![];
+        for r in &ranges {
+            segs.push(Segment::of(&bytes[r.start as usize..r.end as usize])?);
+        }
+        assert_eq!(segs.iter().map(Segment::rows).sum::<usize>(), md.file_metadata().num_rows() as usize, "the segments' rows are the file's");
+        let zebra = Needle::text("zebra", false).context("a needle")?;
+        let (mut at, mut hits) = (0, vec![]);
+        for seg in &segs {
+            hits.extend(seg.may(&zebra).into_iter().map(|r| r.start + at..r.end + at));
+            at += seg.rows();
+        }
+        assert_eq!(hits.first().map(|r| r.start), Some(16_384), "the stretch of row 20,000 starts the rows that may match: the first rows are left out");
+        assert_eq!(hits.last().map(|r| r.end), Some(30_000));
+        let mut got = vec![];
+        let mut rows = 0;
+        for b in ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes.clone()))?.build()? {
+            let b = b?;
+            let s = b.column(1).as_string::<i32>();
+            rows += b.num_rows();
+            got.extend((0..s.len()).map(|k| (!s.is_null(k)).then(|| s.value(k).to_string())));
+        }
+        assert_eq!(rows, 30_000);
+        assert_eq!(got, text, "the file reads back row for row");
+        // (the same file, its bytes taken out after each batch as a big file is sent)
+        let mut w = PARQUET.writer(schema.clone(), &[], &Indexed { blooms: vec![], words: vec!["s".into(), "gone".into(), "i".into()] })?;
+        let mut out = vec![];
+        for b in &batches {
+            w.write(b)?;
+            out.extend(w.written(1));
+        }
+        out.extend(w.finish()?.bytes);
+        assert_eq!(out, bytes, "taken as it is written: the same bytes");
+        Ok(())
+    }
+
+    /// A file sent as it is written carries its lists too: 800,000 short rows, four row groups of 256k. The first segment (64
+    /// stretches of 8,192 rows, ended at row 524,288) goes in while the file is written, before the last row group; the rest, at the
+    /// end. Taken out as it went, the bytes are the file written whole, and each segment decodes where it is.
+    #[cfg(feature = "lake")]
+    #[test]
+    fn a_big_files_lists_are_written_as_it_goes() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field};
+        use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use super::words::Segment;
+        const ROWS: usize = 800_000;
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false), Field::new("s", DataType::Utf8, false)]));
+        let keys = ["id".to_string()];
+        let indexed = Indexed { blooms: vec![], words: vec!["s".into()] };
+        let batch = |from: usize| -> Result<RecordBatch> {
+            let ids = Int64Array::from_iter_values((from..from + 50_000).map(|k| k as i64));
+            let s = StringArray::from_iter_values((from..from + 50_000).map(|k| format!("row {k}")));
+            Ok(RecordBatch::try_new(schema.clone(), vec![Arc::new(ids) as ArrayRef, Arc::new(s)])?)
+        };
+        let (mut whole, mut taken) = (PARQUET.writer(schema.clone(), &keys, &indexed)?, PARQUET.writer(schema.clone(), &keys, &indexed)?);
+        let (mut out, mut early) = (vec![], 0);
+        for k in 0..ROWS / 50_000 {
+            let b = batch(k * 50_000)?;
+            whole.write(&b)?;
+            taken.write(&b)?;
+            let got = taken.written(1);
+            early += usize::from(!got.is_empty());
+            out.extend(got);
+        }
+        assert!(early >= 2, "row groups went out before the end: {early}");
+        let whole = whole.finish()?;
+        let rest = taken.finish()?;
+        assert_eq!(rest.words, ["s"]);
+        out.extend(rest.bytes);
+        assert_eq!(out, whole.bytes, "taken as it went, the same file");
+        let bytes = whole.bytes;
+        let md = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes.clone()))?.metadata().clone();
+        let ranges = word_lists(&md, "s", bytes.len() as u64).context("s's lists")?;
+        assert_eq!(ranges.len(), 2, "one segment at row 524,288, one at the end: {ranges:?}");
+        let last_group = md.row_groups().last().context("a row group")?.column(0).byte_range().0;
+        assert!(ranges[0].start < last_group, "the first went in before the last row group: {ranges:?} vs {last_group}");
+        let mut rows = 0;
+        for r in &ranges {
+            rows += Segment::of(&bytes[r.start as usize..r.end as usize])?.rows();
+        }
+        assert_eq!(rows, ROWS, "each segment decodes where it is, and the rows add up");
+        Ok(())
+    }
+
+    /// A key that doesn't read as a file's lists reads as none: a file is then read whole, never an error. A good one reads.
+    #[cfg(feature = "lake")]
+    #[test]
+    fn a_broken_key_reads_as_no_lists() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field};
+        use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(0..100)) as ArrayRef])?;
+        let file = |key: Option<&str>| -> Result<Vec<u8>> {
+            let mut w = ArrowWriter::try_new(vec![], schema.clone(), None)?;
+            w.write(&batch)?;
+            if let Some(k) = key {
+                w.append_key_value_metadata(KeyValue::new(WORDS.into(), k.to_string()));
+            }
+            w.finish()?;
+            Ok(w.inner().clone())
+        };
+        let check = |key: Option<&str>| -> Result<Option<Vec<std::ops::Range<u64>>>> {
+            let bytes = file(key)?;
+            let md = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes.clone()))?.metadata().clone();
+            Ok(word_lists(&md, "s", bytes.len() as u64))
+        };
+        assert_eq!(check(Some(r#"{"v":1,"columns":{"s":[[4,10]]}}"#))?, Some(vec![4..14]), "a good key reads");
+        assert_eq!(check(None)?, None, "no key");
+        for key in [
+            "not json",
+            r#"{"columns":{"s":[[4,10]]}}"#,
+            r#"{"v":2,"columns":{"s":[[4,10]]}}"#,
+            r#"{"v":1,"columns":{"s":[[4,10],[8,10]]}}"#,
+            r#"{"v":1,"columns":{"s":[[10,10],[4,3]]}}"#,
+            r#"{"v":1,"columns":{"s":[[4,0]]}}"#,
+            r#"{"v":1,"columns":{"s":[[18446744073709551615,10]]}}"#,
+            r#"{"v":1,"columns":{"s":[[4,1000000]]}}"#,
+            r#"{"v":1,"columns":{"s":[]}}"#,
+        ] {
+            assert_eq!(check(Some(key))?, None, "{key}");
+        }
         Ok(())
     }
 }

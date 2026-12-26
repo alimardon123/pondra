@@ -25,7 +25,8 @@ use std::collections::BTreeMap;
 pub mod parquet;
 
 /// What a table's indexes ask of its files (`index::built`), by stored column names: `blooms` are the columns a
-/// file carries a Bloom filter for, `words` the columns it lists the words of (a later piece writes those).
+/// file carries a Bloom filter for, `words` the columns it lists the words of (Parquet writes them: `parquet::word_lists`
+/// reads them back; another format writes none, and a file with none is read whole).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Indexed { pub blooms: Vec<String>, pub words: Vec<String> }
 #[cfg(feature = "lake")]
@@ -211,6 +212,8 @@ pub trait TableWriter: Send {
 pub struct Finished {
     pub bytes: Vec<u8>,
     pub stats: Box<dyn FileStats + Send>,
+    /// The columns (stored names) whose word lists the file carries: those with at least one segment written.
+    pub words: Vec<String>,
 }
 
 /// What a file's format kept of its columns, as it wrote them: what the manifest's entry takes (`manifest::Seen`, `DataFile::sizes`, `DataFile::split_offsets`).

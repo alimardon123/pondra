@@ -3,8 +3,10 @@
 //! `SHOW CREATE INDEX`, described by `COMMENT ON INDEX`, renamed and dropped. An index is also part
 //! of each data file written while it exists (ADR-137): a plain column of text, whole numbers,
 //! decimals or binary gets a Parquet Bloom filter, so `c = …` skips row groups (`built`, read as a
-//! file begins). A column whose ranges already serve (dates, times, floats, booleans), an expression,
-//! JSON and the other methods build nothing, and the notice says so by name. A schema copied from
+//! file begins). A text column under gin or gist with trigram operators (`gin_trgm_ops`, or none) gets word lists instead:
+//! each file lists the words of its rows, stretch by stretch, so that a `LIKE '%…%'` on the column can skip the rows that
+//! hold none of them (ADR-137; the read side comes next). A column whose ranges already serve (dates, times, floats,
+//! booleans), an expression, JSON and the other methods build nothing, and the notice says so by name. A schema copied from
 //! Postgres, an ORM's migrations or dbt's indexes run as they are. Vector and text indexes
 //! (`USING hnsw | ivfflat | bm25`) are refused by name until ADR-051's phase 2.
 //!
@@ -67,7 +69,7 @@ impl Index {
     /// What it builds for `key`, whose column is `field` (None: the key is an expression, not a column). A table's schema
     /// marks its JSON (`pg_json_make::is_json_field`), which is text here and built for no way yet. A btree, hash or no
     /// method gives a Bloom filter where the type allows (`blooms_for`); gin or gist over text with no operator class or
-    /// the trigram one gives word lists (a later piece writes them).
+    /// the trigram one gives word lists, which each file begun carries for its column (`built`).
     pub(crate) fn builds(&self, key: &Key, field: Option<&Field>) -> Builds {
         let Some(f) = field else { return Builds::Nothing("an expression isn't a column") };
         if crate::pg_json_make::is_json_field(f) {
@@ -350,7 +352,7 @@ fn built_said(i: &Index, meta: &TableMeta) -> String {
         match i.builds(key, field) {
             Builds::Bloom if column.as_ref().is_some_and(|c| meta.key.contains(c)) => format!("{sql} is one of {}'s keys, whose files carry a filter for it already", i.table),
             Builds::Bloom => format!("each file written from now on has a Bloom filter for {sql}, which {sql} = … skips row groups by"),
-            Builds::Words => format!("nothing is built for {sql} yet: its word lists come in a later release"),
+            Builds::Words => format!("each file written from now on lists {sql}'s words, which LIKE '%…%' on it will skip rows by"),
             Builds::Nothing(why) => format!("nothing is built for {sql}: {why}"),
         }
     }).collect();
