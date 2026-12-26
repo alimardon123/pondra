@@ -28,6 +28,8 @@ pub mod parquet;
 /// file carries a Bloom filter for, `words` the columns it lists the words of (a later piece writes those).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Indexed { pub blooms: Vec<String>, pub words: Vec<String> }
+#[cfg(feature = "lake")]
+pub mod words; // (a text column's word lists, ADR-137: built and read by their own module; zstd comes with `lake`)
 #[cfg(feature = "vortex")]
 pub mod vortex; // (built with the `vortex` feature only)
 
