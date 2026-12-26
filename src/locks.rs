@@ -1620,7 +1620,7 @@ mod tests {
         assert!(granted(t.ask("A", "k", now)));
         let later = now + Duration::from_secs(61);
         assert!(granted(t.ask("B", "k", later)), "A's lease lapsed: B takes the lock");
-        assert!(!t.held.get("A").is_some_and(|k| k.contains("k")), "A holds nothing now");
+        assert!(!t.held.get("A").is_some_and(|k| k.contains_key("k")), "A holds nothing now");
     }
 
     #[test]
