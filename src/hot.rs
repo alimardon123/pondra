@@ -803,12 +803,15 @@ impl Drop for Keeping {
     fn drop(&mut self) { self.let_go(|_| true) }
 }
 
-/// A column's arrays as batches of `BATCH` rows, the last one shorter: slices of one concatenated array.
+/// A column's arrays as batches of `BATCH` rows, the last one shorter: slices of one concatenated array. (Each names the buffers
+/// of its own strings alone: with all of the array's, a query over a hundred batches copied and dropped ten thousand names, and
+/// a merged file's text took 20 ms to read where the same read from storage took 6.)
 fn cut_batches(arrays: &[ArrayRef]) -> Option<Vec<ArrayRef>> {
     let refs: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();
     let all = datafusion::arrow::compute::concat(&refs).ok()?;
     let n = all.len();
-    Some((0..n).step_by(BATCH).map(|at| all.slice(at, BATCH.min(n - at))).collect())
+    let own = |a: ArrayRef| crate::answer::own_names(&a).unwrap_or(a);
+    Some((0..n).step_by(BATCH).map(|at| own(all.slice(at, BATCH.min(n - at)))).collect())
 }
 
 impl State {
@@ -2251,6 +2254,20 @@ pub(crate) mod tests {
         hot.forget(&[("data/t/a.parquet".to_string(), 1), ("data/t/b.parquet".to_string(), 1)]);
         assert_eq!(own(), (1, 0));
         assert!(hot.trim(usize::MAX) >= one && own() == (0, 0));
+    }
+
+    /// A column kept as a file is written, of a thousand rows from each of forty files, is cut into batches that name only the
+    /// buffers their own strings lie in: a scan copies and drops each batch's list, whatever of it the strings use.
+    #[test]
+    fn a_kept_batch_names_its_own_strings_buffers() {
+        use datafusion::arrow::array::{AsArray, StringViewArray};
+        let from = |file: usize| Arc::new((0..1000).map(|i| Some(format!("row {i} of a file of its own, the {file}th"))).collect::<StringViewArray>()) as ArrayRef;
+        let files: Vec<ArrayRef> = (0..40).map(from).collect();
+        let cut = cut_batches(&files).unwrap();
+        let names = |a: &ArrayRef| a.as_string_view().data_buffers().len();
+        assert!(names(&files[0]) >= 1 && cut.iter().all(|a| names(a) <= (BATCH / 1000 + 2) * names(&files[0])), "{:?}", cut.iter().map(names).collect::<Vec<_>>());
+        let all = |of: &[ArrayRef]| datafusion::arrow::compute::concat(&of.iter().map(|a| a.as_ref()).collect::<Vec<_>>()).unwrap();
+        assert_eq!(&all(&cut), &all(&files));
     }
 
     /// A file being written keeps a table's columns as they are held: past the share of what only the node's own work reads
