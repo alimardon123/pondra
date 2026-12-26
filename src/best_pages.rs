@@ -38,7 +38,7 @@ use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
 use datafusion::physical_plan::filter::FilterExec;
-use datafusion::physical_plan::joins::HashJoinExec;
+use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::metrics::{Metric, MetricValue, MetricsSet};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -53,8 +53,9 @@ use std::sync::{Arc, OnceLock};
 /// The least bytes of a scan worth two runs. (A test's are all small.)
 const LEAST: u64 = if cfg!(test) { 0 } else { 4 << 20 };
 
-/// The rows of the first run, and the most of a top N that has one.
+/// The rows of the first run, and the most of a top N that has one; and the bytes of them in the file, where its rows are wide.
 const ROWS: usize = if cfg!(test) { 3_000 } else { 32_768 };
+const BYTES: u64 = 16 << 20;
 
 /// The rule (the module's doc).
 #[derive(Debug)]
@@ -77,7 +78,7 @@ impl PhysicalOptimizerRule for BestPages {
                     let best = Arc::new(best);
                     let left = ShownExec::over(best.scan.clone(), Some(Arc::new(Left(best.clone()))));
                     let sort = replace_children_if_necessary(p.clone(), vec![swapped(p.children()[0], &best.way, &left, false)?])?;
-                    Transformed::yes(ShownExec::over(sort.clone(), Some(Arc::new(Twice { best, sort, last: Arc::default() }))))
+                    Transformed::yes(ShownExec::over(sort.clone(), Some(Arc::new(Twice { best, sort, rows: ForAll::default(), last: Arc::default() }))))
                 }
                 None => Transformed::no(p),
             })
@@ -96,8 +97,8 @@ fn way<T>(plan: &Arc<dyn ExecutionPlan>, asked: &dyn Fn(&Arc<dyn ExecutionPlan>)
     if let Some(found) = asked(plan) {
         return Some((vec![], found));
     }
-    // (a join that hides the rows of a file that newer ones in the log have changed, which it holds: they are held twice)
-    let hides = |j: &HashJoinExec| *j.join_type() == JoinType::RightAnti && crate::optimize::rows(j.left()).is_some_and(|n| n <= ROWS);
+    // (a join that hides the rows of a file that newer ones in the log have changed, which it holds, once for both runs)
+    let hides = |j: &HashJoinExec| *j.join_type() == JoinType::RightAnti && *j.partition_mode() == PartitionMode::CollectLeft;
     let from = match plan.downcast_ref::<HashJoinExec>() {
         Some(join) if hides(join) => 1,
         None if plan.is::<FilterExec>() || plan.is::<ProjectionExec>() || plan.is::<UnionExec>() || plan.is::<RepartitionExec>() || plan.is::<CoalescePartitionsExec>() || plan.is::<BufferExec>() => 0,
@@ -135,8 +136,7 @@ struct Best {
     key: String,
     order: SortOptions,
     keeps: usize,
-    /// The first run's rows, once it has run, and the scan of what it left.
-    rows: ForAll<Arc<[RecordBatch]>>,
+    /// The scan of what the first run left, once it has run.
     left: OnceLock<Arc<dyn ExecutionPlan>>,
 }
 
@@ -153,7 +153,7 @@ impl Best {
             let bytes: u64 = files.file_groups.iter().flat_map(|g| g.iter()).map(|f| f.effective_size()).sum();
             (!floating && bytes >= LEAST).then(|| (scan.clone(), key))
         })?;
-        Some(Best { scan, way, key, order: sort.expr().first().options, keeps: sort.fetch()?, rows: ForAll::default(), left: OnceLock::new() })
+        Some(Best { scan, way, key, order: sort.expr().first().options, keeps: sort.fetch()?, left: OnceLock::new() })
     }
 
     /// The first run: `sort` over the best pages of the best file alone, its rows and its bound in `sort`'s own. None: there are no
@@ -164,44 +164,52 @@ impl Best {
         let mut groups = vec![FileGroup::new(vec![]); files.file_groups.len()];
         groups[0] = FileGroup::new(vec![best]);
         let input = swapped(sort.input(), &self.way, &read(files, groups), true)?;
-        let top = SortExec::new(sort.expr().clone(), Arc::new(CoalescePartitionsExec::new(input))).with_fetch(Some(self.keeps));
+        let input = Rest::over(crate::in_task::stream(input, ctx.clone())?); // (in this task: a page has no other)
+        let top = SortExec::new(sort.expr().clone(), input).with_fetch(Some(self.keeps));
         let (found, top) = (bound(&top), Arc::new(top));
         let rows = collect(top, ctx.clone()).await?;
         if rows.iter().map(RecordBatch::num_rows).sum::<usize>() == self.keeps {
             if let (Some(to), Some(found)) = (bound(sort), found) {
                 to.downcast_ref::<DynamicFilterPhysicalExpr>().zip(found.downcast_ref::<DynamicFilterPhysicalExpr>()).map(|(to, found)| to.update(found.current()?)).transpose()?;
             }
+        } else if pages.blocks > 1 {
+            return Ok(vec![]); // (no bound yet: a file read whole leaves out row groups as the bound comes, one read by its pages doesn't)
         }
         // (its other pages go on in its place, those the bound now rules out left out)
         let left = match self.may(left) {
             left if left.is_empty() => None,
             left => Some(only(format, &file, &left, pages.rows).ok_or_else(|| internal_datafusion_err!("{} was read by its pages once, and can't be again", file.object_meta.location))?),
         };
+        let mut place = Some(left); // (its first: a file listed twice is read twice)
         let same = |f: &PartitionedFile| f.object_meta.location == file.object_meta.location && f.range == file.range;
-        let groups = files.file_groups.iter().map(|g| FileGroup::new(g.iter().filter_map(|f| if same(f) { left.clone() } else { Some(f.clone()) }).collect())).collect();
+        let mut rest = |f: &PartitionedFile| if same(f) { place.take().unwrap_or_else(|| Some(f.clone())) } else { Some(f.clone()) };
+        let groups = files.file_groups.iter().map(|g| FileGroup::new(g.iter().filter_map(&mut rest).collect())).collect();
         self.left.set(read(files, groups)).ok();
         Ok(rows)
     }
 
-    /// The file the scan is to begin with, its best pages, and its others.
+    /// The best file with enough rows, its best pages, and its others.
     async fn pages(&self, ctx: &Arc<TaskContext>) -> Option<(&'static dyn TableFileFormat, PartitionedFile, Pages, Vec<Page>)> {
         let (scan, files) = (self.scan.downcast_ref::<DataSourceExec>()?, config(&self.scan)?);
-        let file = files.file_source().reorder_files(files.file_groups.iter().flat_map(|g| g.iter().cloned()).collect()).into_iter().next()?;
+        let few = |f: &PartitionedFile| f.statistics.as_ref().and_then(|s| s.num_rows.get_value().copied()).is_some_and(|n| n < self.keeps);
+        let file = files.file_source().reorder_files(files.file_groups.iter().flat_map(|g| g.iter().cloned()).collect()).into_iter().find(|f| !few(f))?;
         for format in crate::file_formats::all() {
-            let Some(Pages { rows, pages }) = format.pages(scan, ctx, &file, &self.key).await else { continue };
+            let Some(Pages { rows, blocks, pages }) = format.pages(scan, ctx, &file, &self.key).await else { continue };
+            let a_row = file.effective_size() / pages.iter().map(|p| p.rows.len() as u64).sum::<u64>().max(1);
+            let enough = self.keeps.max(ROWS.min((BYTES / a_row.max(1)) as usize));
             let mut pages = self.may(pages);
             pages.sort_by(|a, b| order(&ends(a, self.order).0, &ends(b, self.order).0, self.order));
             let mut n = 0; // (of rows the sort takes before its NULLs)
             let best = pages.iter().position(|p| {
                 n += p.rows.len() - if self.order.nulls_first { 0 } else { p.nulls };
-                n >= ROWS
+                n >= enough
             });
             let left = best.map_or(vec![], |best| pages.split_off(best + 1));
             // (the bound is no worse than the worst value of the first run: a page that begins past it goes unread)
             let worst = pages.iter().map(|p| ends(p, self.order).1).max_by(|a, b| order(a, b, self.order))?;
             let may: usize = left.iter().filter(|p| order(&ends(p, self.order).0, &worst, self.order).is_lt()).map(|p| p.rows.len()).sum();
             let all: usize = pages.iter().chain(&left).map(|p| p.rows.len()).sum();
-            return (n >= self.keeps && 2 * may <= all).then_some((format, file, Pages { rows, pages }, left));
+            return (n >= self.keeps && 2 * may <= all).then_some((format, file, Pages { rows, blocks, pages }, left));
         }
         None
     }
@@ -267,6 +275,7 @@ fn order(a: &ScalarValue, b: &ScalarValue, o: SortOptions) -> Ordering {
 struct Twice {
     best: Arc<Best>,
     sort: Arc<dyn ExecutionPlan>,
+    rows: ForAll<Arc<[RecordBatch]>>, // (the first run's: it holds `best`, which so can't hold it)
     last: Arc<OnceLock<Arc<dyn ExecutionPlan>>>, // (what sorts both runs' rows)
 }
 
@@ -276,7 +285,7 @@ impl Runs for Twice {
 
     fn execute(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let (best, plan, with) = (self.best.clone(), shown.clone(), ctx.clone());
-        let first = self.best.rows.get(move || {
+        let first = self.rows.get(move || {
             async move {
                 let Some(sort) = plan.downcast_ref::<SortExec>() else { return Ok(vec![].into()) };
                 best.first(sort, &with).await.map(Into::into)

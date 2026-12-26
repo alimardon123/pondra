@@ -16015,6 +16015,15 @@ mod tests {
                     }
                 }
             }
+            // (a file listed twice is read twice, both times for what its best pages leave)
+            let at = std::env::temp_dir().join(format!("pondra-best-pages-{}.parquet", std::process::id()));
+            let at = at.to_str().unwrap();
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT id, mixed FROM logs) TO '{at}'"))).await.unwrap();
+            let sql = format!("SELECT id FROM read_parquet(['{at}', '{at}']) ORDER BY id DESC LIMIT 4");
+            assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &sql)).await.unwrap(), "200000\n200000\n199999\n199999");
+            let told = crate::ext::scope(true, run_sql(&app, &node, &format!("EXPLAIN ANALYZE {sql}"))).await.unwrap();
+            std::fs::remove_file(at).ok();
+            assert!(read.captures_iter(&told).all(|c| c[1].parse::<f64>().unwrap() * if c.get(2).is_some() { 1e3 } else { 1.0 } < 60_000.0), "{told}");
         }
         .await
     }

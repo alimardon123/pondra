@@ -13,12 +13,12 @@ is on its way.
 
 ## Decision
 
-1. **The sort runs twice** (`best_pages::BestPages`). First over the pages with the best values of the first ORDER BY column alone, 32,768 rows of the file with the best of all. The N rows
+1. **The sort runs twice** (`best_pages::BestPages`). First over the pages with the best values of the first ORDER BY column alone, 32,768 rows of the file with the best of all, or 16 MB where rows are wide. The N rows
    it finds give the bound. Then the sort runs as planned over all the rest, by that bound: the files, row groups and pages past it go unread, which is all of them where the files lie in
    the order asked for, or near it. The first run's rows and the second's are sorted once more.
 2. **Through what lies between the sort and the scan**: filters, projections, and the join that hides what newer rows in the log have changed. Each says of a row by itself whether it stays, so
    the rows may come in two parts. `WHERE level = 'error' ORDER BY ts DESC LIMIT 10` is as quick as the query without it, as long as 10 of the 32,768 rows pass; where fewer do, the second run
-   has no bound and reads the rest, each page still read once.
+   has no bound and reads the rest, or, where the file has several row groups, all of it: a file read by its pages can't leave out a row group once a bound comes.
 3. **The file says its pages** (`TableFileFormat::pages`: rows, least, greatest, NULLs), and is read for some of its rows (`TableFileFormat::only`). A format that says none is read as it was.
 4. **A file whose pages overlap is read as it was**, in one run: where more than half its rows lie in pages that may hold a row better than the worst of the first run. The page index is read
    for nothing then, which a scan reads as it opens a file anyway.

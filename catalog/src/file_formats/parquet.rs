@@ -262,7 +262,7 @@ async fn pages_of(scan: &DataSourceExec, ctx: &Arc<TaskContext>, file: &Partitio
         }
         pages.push(Page { rows: from..from + n, min, max, nulls });
     }
-    Some(Pages { rows: meta.file_metadata().num_rows().max(0) as usize, pages })
+    Some(Pages { rows: meta.file_metadata().num_rows().max(0) as usize, blocks: groups.len(), pages })
 }
 
 /// The name of the file's column that the table's column `column` is, as the scan's adapter reads it (a lake's files name a renamed

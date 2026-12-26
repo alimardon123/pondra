@@ -180,11 +180,12 @@ pub struct Page {
     pub nulls: usize,
 }
 
-/// A file's pages of one column (`TableFileFormat::pages`): the file's rows in all, and the pages of the rows a scan reads, in the
-/// file's order.
+/// A file's pages of one column (`TableFileFormat::pages`): the file's rows in all, the blocks a scan reads of it, and the pages of
+/// those blocks' rows, in the file's order.
 #[derive(Debug, Clone)]
 pub struct Pages {
     pub rows: usize,
+    pub blocks: usize,
     pub pages: Vec<Page>,
 }
 
