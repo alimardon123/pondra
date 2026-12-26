@@ -495,13 +495,9 @@ def variables(head, _):
 
 
 def _names_python(frame):
-    """Whether a frame's SQL names data or a frame of the Python it was written in: found only when
-    it runs (`db.sql` looks a name up there when the lake hasn't it), so such a frame runs here."""
-    import re
-    from pondra.client import _code, _data
-    from pondra.frame import Frame
-    words = set(re.findall(r"\w+", _code(frame.sql).lower()))
-    return any(k.lower() in words and (isinstance(v, Frame) or _data(v)) for where in frame._scopes for d in where for k, v in list(d.items()))
+    """Whether a frame's SQL names data or a frame of the Python it was written in: such a frame runs here."""
+    from pondra.client import _names_python
+    return _names_python(frame)
 
 
 def reply(value, name):

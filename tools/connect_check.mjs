@@ -45,12 +45,42 @@ async function steps({ connect, col }, kept) {
     await db.transaction(async () => { await db.sql("INSERT INTO t VALUES (3, 'pie')"); throw new Error('no'); }).catch(() => {});
     return (await db.table('t').rows()).length;
   });
+  await step('append, and lookup of a row by its key', [{ id: 2, name: 'cake' }, null], async () => {
+    await db.sql('CREATE TABLE a (id INT PRIMARY KEY, name VARCHAR)');
+    await db.append('a', [{ id: 1, name: 'tea' }, { id: 2, name: 'cake' }]);
+    return [await db.lookup('a', 2), await db.lookup('a', 9)];
+  });
+  await step('writeTable of an array of rows', [{ id: 7, qty: 1 }], async () => {
+    await db.writeTable('w', [{ id: 7, qty: 1 }]);
+    return db.table('w').rows();
+  });
+  await step('watch: the rows there, then one inserted meanwhile', [1, 2, 3], async () => {
+    const ids = [];
+    for await (const row of db.watch('a', { after: 0 })) {
+      ids.push(row.id);
+      if (ids.length === 2) await db.sql("INSERT INTO a VALUES (3, 'pie')");
+      if (ids.length === 3) break;
+    }
+    return ids;
+  });
+  await step('live: an answer, and the answer after a write', [3, 4], async () => {
+    const seen = [];
+    for await (const [{ n }] of db.live('SELECT count(*) AS n FROM a')) {
+      seen.push(Number(n));
+      if (seen.length === 2) break;
+      await db.sql("INSERT INTO a VALUES (4, 'jam')");
+    }
+    return seen;
+  });
+  const open = db.watch('a')[Symbol.asyncIterator]();
+  const waiting = open.next(); // (still open as the lake closes, further down)
   await step('a second lake is refused by name', true, async () => /holds one lake at a time/.test(await refused(() => connect('other').sql('SELECT 1').rows())));
   await step('a query running as the lake closes is answered', [{ s: 5000050000 }], async () => {
     const running = db.sql('SELECT sum(value) AS s FROM generate_series(1, 100000)').rows();
     await db.close();
     return running;
   });
+  await step('a watch still open ends as the lake closes', true, async () => (await waiting).done);
   await step('a bucket is refused, saying what to write', true, async () => /connect\("https:/.test(await refused(() => connect('s3://b/x').sql('SELECT 1').rows())));
   await step('a new lake after it is empty', [], async () => {
     const again = connect();

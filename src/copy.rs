@@ -689,7 +689,7 @@ async fn plan(lake: &Lake, from: &Source, options: &BTreeMap<String, String>, sc
             if format == "json" {
                 reader.insert("union_by_name".to_string(), "true".to_string());
             }
-            reader.extend(options.iter().filter(|(k, _)| !matches!(k.as_str(), "format" | "force")).map(|(k, v)| (k.clone(), v.clone())));
+            reader.extend(options.iter().filter(|(k, _)| !matches!(k.as_str(), "format" | "force")).map(|(k, v)| (k.clone(), truth(v))));
             if format == "csv" {
                 // (COPY INTO's own reading: a header and a comma unless given, so no file's shape is found behind its back)
                 reader.entry("header".to_string()).or_insert_with(|| "true".to_string());
@@ -912,7 +912,7 @@ async fn line_of(lake: &Lake, file: &str, dialect: Dialect, columns: Vec<usize>,
         return None; // (an empty value is read as null, never refused)
     }
     let (store, path) = crate::ext::store(lake, &crate::scan::as_url(file), scope).await.ok()?;
-    let mut chunks = object_store_df::ObjectStoreExt::get(&store, &path).await.ok()?.into_stream();
+    let mut chunks = crate::buckets::streamed(object_store_df::ObjectStoreExt::get(&store, &path).await.ok()?);
     let mut cells = Cells::new(dialect, columns, value);
     let (mut head, mut checked) = (Vec::new(), false);
     while let Some(chunk) = chunks.next().await {
@@ -968,6 +968,11 @@ struct Dialect {
 /// A comma-separated file with a header and the reader's default characters.
 #[cfg(test)]
 const COMMA: Dialect = Dialect { delim: b',', quote: b'"', escape: None, comment: None, terminator: None, header: true };
+
+/// An option's value as the readers compare it: a `FALSE` or `True` in lower case (a query's file reference has it so already).
+fn truth(v: &str) -> String {
+    if v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("false") { v.to_lowercase() } else { v.to_string() }
+}
 
 /// The dialect of a CSV reader's options, as `ext_names::file_format` reads them: a comma unless `delim`, `sep` or `delimiter`
 /// gives one character, a header unless `header` is false, and the quote, escape, comment and `new_line` the reader is given.
@@ -1421,6 +1426,8 @@ mod tests {
     fn a_readers_options_give_its_dialect_or_none() {
         let opts = |kv: &[(&str, &str)]| kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>();
         assert_eq!(dialect_of(&opts(&[])), Some(COMMA));
+        assert_eq!([truth("FALSE"), truth("True"), truth("F")], ["false", "true", "F"]);
+        assert_eq!(dialect_of(&opts(&[("header", &truth("FALSE"))])), Some(Dialect { header: false, ..COMMA }));
         assert_eq!(dialect_of(&opts(&[("header", "false")])), Some(Dialect { header: false, ..COMMA }));
         assert_eq!(dialect_of(&opts(&[("header", "true"), ("sep", ";")])), Some(Dialect { delim: b';', ..COMMA }));
         assert_eq!(dialect_of(&opts(&[("delimiter", "\t")])), Some(Dialect { delim: b'\t', ..COMMA }));

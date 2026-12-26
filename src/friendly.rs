@@ -358,7 +358,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:{calls})\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_"]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\*\s*ilike\b|\*[^*]*\breplace\s*\(|\b(?:any|all|some)\s*\(|\bdistinct\s+from\s+'|'\s+is\s+(?:not\s+)?distinct\b|@@\w|\blocaltime(?:stamp)?\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w")]\s*\.\s*\*"#, calls = [CALLS, crate::dialect_fns::NAMES].concat().join("|"))).expect("a regex")
+        crate::text::look(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_"]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\*\s*ilike\b|\*[^*]*\breplace\s*\(|\b(?:any|all|some)\s*\(|\bdistinct\s+from\s+'|'\s+is\s+(?:not\s+)?distinct\b|@@\w|\blocaltime(?:stamp)?\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w")]\s*\.\s*\*"#)
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -366,18 +366,20 @@ fn wants_forms(sql: &str) -> bool {
     static TYPES: LazyLock<Regex> = LazyLock::new(|| {
         let names: Vec<&str> = DUCKDB_TYPES.iter().map(|(n, _)| *n).chain(OTHER_TYPES.iter().map(|t| t.name)).collect();
         let t = format!(r"(?:{}|timestamp(?:tz|_ntz)?|time\s+with\s+time\s+zone|vector|interval|float\s*\(\s*\d+)", names.join("|")); // (and pgvector's VECTOR(n): `vector`; an INTERVAL's text: `interval_text`; FLOAT(n))
-        Regex::new(&format!(r"(?i)(?:\bas\s+|::\s*){t}\b|\b{t}\s*'|(?:^|;)\s*(?:--[^\n]*\n\s*)*(?:create|alter|declare)\b[^;]*\b{t}\b")).expect("a regex")
+        crate::text::look(&format!(r"(?i)(?:\bas\s+|::\s*){t}\b|\b{t}\s*'|(?:^|;)\s*(?:--[^\n]*\n\s*)*(?:create|alter|declare)\b[^;]*\b{t}\b"))
     });
-    // (another database's function Pondra refuses by name: the names `dialect_fns::OURS` lists, as calls)
-    static OURS_CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)\b(?:{})\s*\(", crate::dialect_fns::OURS.iter().map(|f| f.name).collect::<Vec<_>>().join("|"))).expect("a regex"));
     // (a materialized view whose query is in parentheses, dbt's `AS (SELECT …)`: nothing else in its
     // text is a friendly form, so `unparen` is what it needs)
     static PAREN_VIEW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^\s*create\s+(?:or\s+replace\s+)?materialized\s+view\b.*?\bas\s*\(").expect("a regex"));
-    // (a call of one of Postgres's bytea-only functions, whose string literal `expression` reads as a bytea)
-    static BYTEA_CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)\b(?:{})\s*\(", TAKES_BYTEA.join("|"))).expect("a regex"));
-    // (a quantile with an ORDER BY after it, which may be its own)
-    static ORDERED: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?is)\b(?:{})\s*\(.*\border\s+by\b", QUANTILES.join("|"))).expect("a regex"));
-    ORDERED.is_match(sql) || WORDS.is_match(sql) || PAREN_VIEW.is_match(sql) || BYTEA_CALL.is_match(sql) || OURS_CALL.is_match(sql) || TYPES.is_match(sql)
+    // (the calls the rewrites take, those of another database that Pondra refuses by name, and those of Postgres's bytea-only
+    // functions, whose string literal `expression` reads as a bytea)
+    static CALLED: LazyLock<HashSet<&str>> = LazyLock::new(|| {
+        let ours = crate::dialect_fns::OURS.iter().map(|f| f.name);
+        [CALLS, crate::dialect_fns::NAMES, TAKES_BYTEA].into_iter().flatten().copied().chain(ours).collect()
+    });
+    // (a quantile with an ORDER BY, which may be its own)
+    let ordered = || crate::text::contains_any_ci(sql, &["order"]) && crate::text::calls_any(sql, |name| QUANTILES.contains(&name));
+    crate::text::calls_any(sql, |name| CALLED.contains(name)) || ordered() || WORDS.is_match(sql) || PAREN_VIEW.is_match(sql) || TYPES.is_match(sql)
 }
 
 /// A form a rewrite takes that a symbol marks: a zone, an exponent, a bytea, an array literal, a JSONPath.
@@ -389,7 +391,7 @@ fn wants_marked(sql: &str) -> bool {
     // after `->` or `->>` (`payload->>'$.a'`, DuckDB's and MySQL's), a national string `N'…'`, a bitwise NOT `~x`
     // (a `~` where an expression starts, not Postgres's `a ~ 'regex'`), DuckDB's `#n`, and `AT TIME ZONE`)
     static MORE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'|(?:^|[(,=<>+\-*/%|&^]|\b(?:select|where|and|or|not|then|else|when|by|on|having|return))\s*~[^~*=]|(?:^|[^\w#])#\d|\bat\s+time\s+zone\b"#).expect("a regex")
+        crate::text::look(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'|(?:^|[(,=<>+\-*/%|&^]|\b(?:select|where|and|or|not|then|else|when|by|on|having|return))\s*~[^~*=]|(?:^|[^\w#])#\d|\bat\s+time\s+zone\b"#)
     });
     MORE.is_match(sql)
 }
@@ -397,7 +399,7 @@ fn wants_marked(sql: &str) -> bool {
 /// A function called after a dot, `y.upper()`, `'abc'.length()`, `f(x).g()`, `s.f(x)`: `methods` tells a schema's
 /// function from DuckDB's dot call once the text is parsed.
 fn wants_methods(sql: &str) -> bool {
-    static DOT_CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?:([^\W\d]\w*)|[\w"')\]])\s*\.\s*[^\W\d]\w*\s*\("#).expect("a regex"));
+    static DOT_CALL: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r#"(?:([^\W\d]\w*)|[\w"')\]])\s*\.\s*[^\W\d]\w*\s*\("#));
     // (a schema's call, `pondra.diff(…)`, `pg_catalog.upper(…)`, is no dot call: `qualified_call` leaves it as written)
     DOT_CALL.captures_iter(sql).any(|c| c.get(1).is_none_or(|w| !SCHEMAS.iter().any(|s| s.eq_ignore_ascii_case(w.as_str()))))
 }
@@ -475,9 +477,9 @@ fn with_and_write(sql: &str) -> bool { sql.trim_start().get(..4).is_some_and(|w|
 /// Whether a name given with AS is given with AS again, or is a word before it in its select's list (`SELECT x, 1 AS x`):
 /// two columns that may be named alike (`distinct_aliases`).
 fn alias_twice(sql: &str) -> bool {
-    static AS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bas\s+("(?:[^"]|"")*"|[^\W\d]\w*)"#).expect("a regex"));
+    static AS: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r#"(?i)\bas\s+("(?:[^"]|"")*"|[^\W\d]\w*)"#));
     static SELECT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bselect\b").expect("a regex"));
-    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\W\d]\w*").expect("a regex"));
+    static WORD: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r"[^\W\d]\w*"));
     let mut given = HashSet::new();
     AS.captures_iter(sql).any(|c| {
         let (Some(all), Some(name)) = (c.get(0), c.get(1)) else { return false };
@@ -495,10 +497,10 @@ fn alias_twice(sql: &str) -> bool {
 /// list, or in that select's WHERE (`later_aliases`, `aliases`). One walk over the text's words, which knows the parentheses it is
 /// in: a subquery's FROM doesn't end the list it is an item of. A name after a dot is a column of what stands before it.
 fn alias_read_again(sql: &str) -> bool {
-    static AS: crate::text::Look = crate::text::Look::new(&["as"], || Regex::new(r#"(?i)\bas\s+(?:"|[^\W\d])"#).expect("a regex"));
+    static AS: crate::text::Look = crate::text::Look::new(&["as"], || crate::text::look(r#"(?i)\bas\s+(?:"|[^\W\d])"#));
     // (strings and comments are read whole, so that no word or parenthesis in them counts)
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?s)[Ee]'(?:[^'\\]|\\.)*'|'[^']*'|--[^\n]*|/\*.*?\*/|"(?:[^"]|"")*"|[^\W\d]\w*|[()]"#).expect("a regex")
+        crate::text::look(r#"(?s)[Ee]'(?:[^'\\]|\\.)*'|'[^']*'|--[^\n]*|/\*.*?\*/|"(?:[^"]|"")*"|[^\W\d]\w*|[()]"#)
     });
     if !crate::text::contains_any_ci(sql, &["select"]) || !AS.is_match(sql) {
         return false;
@@ -3775,9 +3777,73 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
     }))
 }
 
-/// `x op ANY(list)` and `x op ALL(list)` over a list as `pondra_any(x, list, op)` and `pondra_all(x, list, op)` (`any_of`), and `x
-/// LIKE ANY (…)`, whose patterns are a list too: an array, or written one after another as Snowflake's. None over a
-/// subquery's rows, which DataFusion plans, and for an operator it refuses by name.
+/// The items of a list written out in a statement, as an IN's: `ARRAY['a', 'b']`, `[1, 2]`, and what drivers send for an array,
+/// `'{1,2}'::int4[]`. None for one with a NULL in it, with nothing or with very many, and one of a type that reads its items by
+/// more than what they say (`'{…}'::uuid[]`).
+fn listed(list: &Expr) -> Option<Vec<Expr>> {
+    let whole = |e: &Expr| {
+        let e = match e { Expr::UnaryOp { op: UnaryOperator::Minus, expr } => expr, e => e };
+        matches!(e, Expr::Value(v) if matches!(&v.value, Value::Number(n, _) if n.bytes().all(|b| b.is_ascii_digit())))
+    };
+    let text = |e: &Expr| matches!(e, Expr::Value(v) if matches!(v.value, Value::SingleQuotedString(_)));
+    let said = |s: &str| crate::casts::list_literal(s).ok()?.into_iter().collect::<Option<Vec<_>>>();
+    let quoted = |s: String| Expr::value(Value::SingleQuotedString(s));
+    let items = match list {
+        Expr::Nested(inner) => listed(inner)?,
+        Expr::Array(a) if a.elem.iter().all(whole) || a.elem.iter().all(text) => a.elem.clone(),
+        Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => said(s)?.into_iter().map(quoted).collect(),
+        Expr::Cast { expr, data_type: DataType::Array(ArrayElemTypeDef::SquareBracket(of, None)), format: None, .. } => {
+            let texts = literal_texts(expr).or_else(|| said(string_of(expr)?))?;
+            let most = match **of {
+                DataType::Int2(None) | DataType::SmallInt(None) => i16::MAX as i64,
+                DataType::Int4(None) | DataType::Int(None) | DataType::Integer(None) => i32::MAX as i64,
+                DataType::Int8(None) | DataType::BigInt(None) => i64::MAX,
+                DataType::Text | DataType::Varchar(None) => 0, // (texts)
+                _ => return None,
+            };
+            let item = |s: String| match (most, s.parse::<i64>()) {
+                (0, _) => Some(Expr::Cast { kind: CastKind::DoubleColon, expr: Box::new(quoted(s)), data_type: DataType::Text, array: false, format: None }),
+                (most, Ok(n)) if (-most..=most).contains(&n) => Some(match n < 0 {
+                    true => Expr::UnaryOp { op: UnaryOperator::Minus, expr: Box::new(number(-n)) },
+                    false => number(n),
+                }),
+                _ => None,
+            };
+            texts.into_iter().map(item).collect::<Option<_>>()?
+        }
+        _ => return None,
+    };
+    (1..=200).contains(&items.len()).then_some(items)
+}
+
+/// `x = ANY(list)` and `x <> ALL(list)` over a list written out (`listed`) as the IN and the NOT IN they are, which is planned
+/// and looked up by its key as one. None for any other expression.
+fn as_an_in(e: &Expr) -> Option<Expr> {
+    let (left, list, negated) = match e {
+        Expr::AnyOp { left, compare_op: BinaryOperator::Eq, right, .. } => (left, right, false),
+        Expr::AllOp { left, compare_op: BinaryOperator::NotEq, right } => (left, right, true),
+        _ => return None,
+    };
+    Some(Expr::InList { expr: left.clone(), list: listed(list)?, negated })
+}
+
+/// Every such list in `s` as its IN (`as_an_in`): whether there was one. Ahead of what reads an IN's strings as the column they are
+/// compared with does (`pg_trace::rewrite`): `id = ANY('{A0EE…}')` finds `a0ee…`.
+pub(crate) fn lists_as_ins(s: &mut Statement) -> bool {
+    let mut any = false;
+    let _ = crate::walk::visit_expressions_mut(s, |e| {
+        if let Some(it) = as_an_in(e) {
+            *e = it;
+            any = true;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    any
+}
+
+/// `x op ANY(list)` and `x op ALL(list)` over a list as `pondra_any(x, list, op)` and `pondra_all(x, list, op)` (`any_of`), or as an
+/// IN (`as_an_in`), and `x LIKE ANY (…)`, whose patterns are a list too: an array, or written one after another as Snowflake's. None
+/// over a subquery's rows, which DataFusion plans, and for an operator it refuses by name.
 fn over_a_list(e: &Expr) -> Option<Expr> {
     use datafusion::sql::sqlparser::ast::Array;
     let rows = |list: &Expr| {
@@ -3788,9 +3854,13 @@ fn over_a_list(e: &Expr) -> Option<Expr> {
         matches!(list, Expr::Subquery(_))
     };
     let call = |name: &str, x: &Expr, list: Expr, op: &str| templated(&format!("{name}($_1, $_2, '{op}')"), &[x.clone(), list]);
+    if let Some(it) = as_an_in(e) {
+        return Some(it);
+    }
     match e {
         Expr::AnyOp { left, compare_op, right, .. } | Expr::AllOp { left, compare_op, right } if !rows(right) => {
             use BinaryOperator as B;
+            let any = matches!(e, Expr::AnyOp { .. });
             let op = match compare_op {
                 B::Eq => "=",
                 B::NotEq => "<>",
@@ -3800,7 +3870,7 @@ fn over_a_list(e: &Expr) -> Option<Expr> {
                 B::GtEq => ">=",
                 _ => return None,
             };
-            Some(call(if matches!(e, Expr::AnyOp { .. }) { "pondra_any" } else { "pondra_all" }, left, (**right).clone(), op))
+            Some(call(if any { "pondra_any" } else { "pondra_all" }, left, (**right).clone(), op))
         }
         Expr::Like { any, negated, expr, pattern, escape_char: None } | Expr::ILike { any, negated, expr, pattern, escape_char: None } if !rows(pattern) => {
             // (the parser knows LIKE ANY; `ALL (…)` and `SOME (…)` it reads as calls)
@@ -5604,7 +5674,7 @@ fn described(sql: &str) -> Option<String> {
 /// name, as `INSERT INTO t (y, id) SELECT …` names them. None for any other text.
 pub async fn by_name<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Result<Option<String>> {
     static BY_NAME: crate::text::Look = crate::text::Look::new(&["insert"], || {
-        Regex::new(r#"(?is)^(\s*insert\s+(?:or\s+\w+\s+)?into\s+(?:"(?:[^"]|"")+"|[\w$-]+)(?:\s*\.\s*(?:"(?:[^"]|"")+"|[\w$-]+))*)\s+by\s+name\s+(.+?)\s*;?\s*$"#).expect("a regex")
+        crate::text::look(r#"(?is)^(\s*insert\s+(?:or\s+\w+\s+)?into\s+(?:"(?:[^"]|"")+"|[\w$-]+)(?:\s*\.\s*(?:"(?:[^"]|"")+"|[\w$-]+))*)\s+by\s+name\s+(.+?)\s*;?\s*$"#)
     });
     let Some(m) = BY_NAME.captures(sql) else { return Ok(None) };
     let (into, rows) = (&m[1], &m[2]);
@@ -6180,6 +6250,33 @@ mod tests {
         // (DuckDB's `* EXCLUDE ties` leaves a column out, as generic reads it; a named first argument is refused)
         assert!(crate::parsed::read("SELECT * EXCLUDE ties FROM t").is_ok());
         assert!(crate::parsed::read("SELECT f(a => x) OVER (ORDER BY v ROWS UNBOUNDED PRECEDING EXCLUDE TIES) FROM t").is_err());
+    }
+
+    /// `= ANY` and `<> ALL` over a list written out are the IN and the NOT IN of its items, each of its list's type; over any other
+    /// list, and by any other operator, they are asked of the list.
+    #[test]
+    fn a_list_written_out_is_an_ins() {
+        let read = |sql: &str| {
+            let mut e = crate::parsed::expression(sql).unwrap();
+            super::calls_written(&mut e);
+            crate::text::print(&e)
+        };
+        for (sql, is) in [
+            ("a = ANY('{1,-2}'::int2[])", "a IN (1, -2)"),
+            ("a+1=ANY (CAST('{7}' AS bigint[]))", "a + 1 IN (7)"),
+            ("a <> ALL (ARRAY['x', 'it''s'])", "a NOT IN ('x', 'it''s')"),
+            ("NOT a = SOME (([1, 2])) IS NULL", "NOT a IN (1, 2) IS NULL"),
+            ("a = ANY('{1,\"b, c\"}')", "a IN ('1', 'b, c')"),
+            ("a = ANY('{1,b}'::text[])", "a IN ('1'::TEXT, 'b'::TEXT)"),
+            ("a = ANY(CAST(make_array('1', '-2') AS INT4[]))", "a IN (1, -2)"),
+            ("a = ANY(ARRAY['1', 'b']::varchar[])", "a IN ('1'::TEXT, 'b'::TEXT)"),
+        ] {
+            assert_eq!(read(sql), is, "{sql}");
+        }
+        for sql in ["a = ANY('{}'::int[])", "a = ANY('{1,NULL}'::int[])", "a = ANY(CAST(make_array('1', NULL) AS INT[]))", "a = ANY('{70000}'::int2[])", "a = ANY('{x}'::uuid[])", "a = ANY(ARRAY[1, 1.5])", "a = ANY(ARRAY[[1, 2]])", "a = ANY(b)", "a = ANY(ARRAY[1] || b)", "a > ANY('{1}')", "a <> ANY('{1}')", "a = ALL('{1}')"] {
+            assert!(read(sql).starts_with(if sql.contains("ALL") { "pondra_all(" } else { "pondra_any(" }), "{sql}: {}", read(sql));
+        }
+        assert!(read(&format!("a = ANY('{{{}}}')", vec!["1"; 201].join(","))).starts_with("pondra_any("));
     }
 
     /// DuckDB 1.2's prefix alias, in a SELECT list and a FROM: the AS form; a Snowflake path, a cast, a named argument,

@@ -555,8 +555,8 @@ impl Takes<'_> {
     /// statement's column types are marked on it first (`statement::run_once`, `type_names::of_field`).
     pub fn names_types(&self) -> bool { matches!(self, Takes::Format { format: Some("typed" | "agent"), .. }) }
 
-    /// Does it take a key lookup's answer (`statement::point_answer`)? JSON's, and the Postgres door's rows (`KeptRows`).
-    pub fn takes_point(&self) -> bool { matches!(self, Takes::Format { format: None | Some("json"), .. } | Takes::KeptRows) }
+    /// Does it take a key lookup's answer (`statement::pointed`)? A door's does, in any format, or as rows (`KeptRows`).
+    pub fn takes_point(&self) -> bool { !matches!(self, Takes::Rows) }
 
     /// The format a query's answer may go to its door in, in pieces as its plan makes them (`query::arm`): one that
     /// streams. None: collected. (An EXPLAIN is collected whatever its door takes: `statement::run_once` asks.)

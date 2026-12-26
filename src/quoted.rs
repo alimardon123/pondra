@@ -3,8 +3,8 @@
 //! other side is decides, by Postgres's rules (`meant`); a value of type text is never read so (`x::text`, a text column),
 //! but in COALESCE and its kind, whose types alone are seen (`register`).
 //!
-//! A comparison with a number, a date or a time is DataFusion's own, but with a DECIMAL where the text writes more digits after
-//! the point than it has (`finer`); with an INET's it is `column_sql::Compared`'s, and with a bytea's `pg_bytea::beside`'s.
+//! A comparison with a number, a date or a time is DataFusion's own, but with a DECIMAL that can't hold the number the text
+//! writes (`finer`); with an INET's it is `column_sql::Compared`'s, and with a bytea's `pg_bytea::beside`'s.
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchema, Result, ScalarValue};
@@ -89,13 +89,16 @@ fn number(text: &str, t: &DataType) -> Option<Expr> {
     Some(cast(Expr::Literal(ScalarValue::from(text), None), t.clone()))
 }
 
-/// `text` beside a DECIMAL of type `t` that has fewer digits after the point than it writes: its own number, which `t`'s
-/// scale would round (`n = '1.005'` is no row's of a NUMERIC(10, 2), and was 1.01's). None where `t` holds it.
+/// `text` beside a DECIMAL of type `t` that can't hold the number it writes: that number, which `t`'s scale would round (`n =
+/// '1.005'` is no row's of a NUMERIC(10, 2), and was 1.01's) and its precision would refuse (`n < '12345678.9'` is every row's
+/// of a NUMERIC(8, 2)). None where `t` holds it.
 fn finer(text: &str, t: &DataType) -> Option<Expr> {
-    let (DataType::Decimal32(_, scale) | DataType::Decimal64(_, scale) | DataType::Decimal128(_, scale) | DataType::Decimal256(_, scale)) = t else { return None };
+    let (DataType::Decimal32(p, s) | DataType::Decimal64(p, s) | DataType::Decimal128(p, s) | DataType::Decimal256(p, s)) = t else { return None };
     let ScalarValue::Decimal128(Some(v), digits, own) = decimal(text.trim())? else { return None };
-    let more = u32::try_from(own - scale).ok().filter(|more| *more > 0)?;
-    (v % 10i128.checked_pow(more)? != 0).then(|| Expr::Literal(ScalarValue::Decimal128(Some(v), digits, own), None))
+    let ten = |power: i32| u32::try_from(power).ok().and_then(|power| 10i128.checked_pow(power));
+    let (whole, scale, own_scale) = (i32::from(*p) - i32::from(*s), i32::from(*s), i32::from(own));
+    let holds = ten(whole + own_scale).is_none_or(|end| v.abs() < end) && ten(own_scale - scale).is_none_or(|cut| v % cut == 0);
+    (!holds).then(|| Expr::Literal(ScalarValue::Decimal128(Some(v), digits, own), None))
 }
 
 /// `-12.50` as DECIMAL(4, 2); None for any other text, or more than 38 digits.
@@ -280,6 +283,9 @@ mod tests {
         assert_eq!(type_of(B::Eq, &DataType::Int64, false), None, "DataFusion's");
         assert_eq!(type_of(B::Eq, &DataType::Decimal128(9, 1), false), None, "1.5 is one of them");
         assert_eq!(type_of(B::Eq, &DataType::Decimal128(9, 0), false), Some(DataType::Decimal128(3, 2)), "no scale rounds it");
+        assert_eq!(type_of(B::Lt, &DataType::Decimal128(3, 3), false), Some(DataType::Decimal128(3, 2)), "1.5 is past its digits");
+        assert_eq!(type_of(B::Lt, &DataType::Decimal128(38, 0), false), Some(DataType::Decimal128(3, 2)));
+        assert_eq!(type_of(B::Lt, &DataType::Decimal256(76, 2), false), None);
         assert_eq!(type_of(B::Divide, &span.clone().unwrap(), true), None);
         assert_eq!(finest("{1.005, 2, NULL}", &DataType::Decimal128(8, 2)), Some(DataType::Decimal128(9, 3)));
         assert_eq!(finest("{1.500, 2}", &DataType::Decimal128(8, 1)), None, "as they are");

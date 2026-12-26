@@ -238,3 +238,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    there; a file written before the index has none and is read as before. Which columns have one is read from the index objects as a
    file begins, so a missing record means no filter, never a wrong answer. `cargo test --lib an_indexed_columns_files_have_a_filter`,
    `cargo test -p pondra-catalog an_index_adds_a_bloom_filter_and_nothing_else`
+601. **A file's word lists never leave out a row that may match** (`words::Segment::may`, `word_lists`, ADR-138): a scan reads fewer rows by them,
+   and the filter stays above it. A word too long to list marks its stretch, which is always read. A list that is damaged, or whose
+   rows don't add up to the file's, says nothing, and the file is read whole. What `ask` can't put as words that a row must hold (NOT, a
+   pattern, a word of one or two letters, JSON, a join's filter) isn't asked.
+   `cargo test -p pondra-catalog a_list_never_leaves_out_a_row_that_matches`, `cargo test --lib word_lists_never_change_an_answer`,
+   `a_file_whose_word_list_is_damaged_is_read_whole`, `what_a_filter_asks`, `tests/forms/word_lists.slt`
+602. **A common word costs no more than its few KB of list** (`words::Encoded::common`, ADR-138): a file's common words are asked first, in one short
+   read, and where they alone leave more than 3/4 of its rows the whole lists aren't read; after four files that kept so many, no
+   more are asked. Where another condition leaves the scan few of a file's rows, the lists of the others aren't read. `cargo test --lib a_common_word_reads_no_whole_list`
