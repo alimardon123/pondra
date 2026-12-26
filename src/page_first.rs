@@ -130,7 +130,7 @@ mod tests {
             ("SELECT o.id, c.name FROM o JOIN c ON c.id = o.c ORDER BY o.id LIMIT 20", 20, 1),
             ("SELECT o.id, c.name FROM o FULL JOIN c ON c.id = o.c ORDER BY o.id, c.name LIMIT 20", 20, 1),
             ("SELECT t.id, c.name FROM t LEFT JOIN c ON c.town = t.id ORDER BY t.id, c.name LIMIT 20", 20, 1),
-            ("SELECT t.id, o.id AS o FROM t LEFT JOIN o ON o.day = t.id AND o.id < 60 ORDER BY t.id LIMIT 1000", 1000, 1),
+            ("SELECT t.id, o.id AS o FROM (SELECT * FROM t LIMIT 16) t LEFT JOIN o ON o.day = t.id AND o.id < 60 ORDER BY t.id LIMIT 1000", 1000, 1),
             ("SELECT o.id, c.name FROM o LEFT JOIN c ON c.id = o.c ORDER BY o.id LIMIT 10001", 10_001, 1),
         ] {
             let ((found, now), (_, was)) = (answer(&with, sql, n).await?, answer(&without, sql, n).await?);

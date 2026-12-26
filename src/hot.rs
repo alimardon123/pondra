@@ -1385,6 +1385,8 @@ struct HotSource {
     ran: datafusion::physical_plan::metrics::ExecutionPlanMetricsSet,
     /// The keys of joins above it that it looks its rows up by, which drops them (`kept_keys::KeysInScan`).
     keys: Arc<Vec<Arc<KeptKeys>>>,
+    /// The column a top-N over it orders by first, and whether from the greatest (`try_pushdown_sort`).
+    first: Option<(String, bool)>,
 }
 
 impl HotSource {
@@ -1408,6 +1410,7 @@ impl HotSource {
             ordered: Default::default(),
             ran: Default::default(),
             keys: Default::default(),
+            first: None,
         }
     }
 
@@ -1634,11 +1637,16 @@ impl DataSource for HotSource {
             return Ok(Box::pin(datafusion::physical_plan::coop::cooperative(stream)));
         }
         let mut left = self.fetch; // (the rows a fetch has left)
+        let mut first = self.first.clone().and_then(|(key, desc)| Some((projected.index_of(&key).ok()?, desc))); // (of the first batch alone: its rows set the bound for the rest)
         let batches = self.unread(partition).map_while(move |b| {
             if left == Some(0) {
                 return None;
             }
-            let batch = match b.whole(&projected) {
+            let whole = b.whole(&projected).and_then(|b| match first.take() {
+                Some((key, desc)) => turned(b, key, desc),
+                None => Ok(b),
+            });
+            let batch = match whole {
                 Ok(batch) => batch,
                 Err(e) => return Some(Err(e)),
             };
@@ -1741,7 +1749,7 @@ impl DataSource for HotSource {
             });
             parts.push(order.iter().map(|&i| list[i]).collect::<Vec<_>>());
         }
-        Ok(Inexact { inner: Arc::new(HotSource { parts: Arc::new(parts), ..self.clone() }) })
+        Ok(Inexact { inner: Arc::new(HotSource { parts: Arc::new(parts), first: Some((key, desc)), ..self.clone() }) })
     }
     fn try_pushdown_filters(&self, filters: Vec<Arc<dyn PhysicalExpr>>, _: &datafusion::common::config::ConfigOptions) -> datafusion::error::Result<FilterPushdownPropagation<Arc<dyn DataSource>>> {
         let below = vec![PushedDown::No; filters.len()];
@@ -1835,6 +1843,21 @@ fn top_first(p: &Arc<dyn ExecutionPlan>, order: &[datafusion::physical_expr::Phy
         inputs.push(o.unwrap_or_else(|| c.clone()));
     }
     ordered.then(|| replace_children_if_necessary(p.clone(), inputs)).transpose()
+}
+
+/// `batch` from its last row to its first, where its rows lie against the order a top-N wants them in (column `key`,
+/// from the greatest for `desc`): the newest rows of a table whose rows came oldest first. As it lay, each row was better
+/// than all before it and took a place among the first: 2 ms of a batch of 8,192, the most of `ORDER BY id DESC LIMIT 20`.
+/// Whether they do is told by nine rows; a wrong guess costs a copy of the batch, no more.
+fn turned(batch: RecordBatch, key: usize, desc: bool) -> datafusion::error::Result<RecordBatch> {
+    use datafusion::arrow::{array::UInt32Array, compute::{take_record_batch, SortOptions}};
+    let (rows, column) = (batch.num_rows(), batch.column(key));
+    let order = datafusion::arrow::array::make_comparator(column.as_ref(), column.as_ref(), SortOptions { descending: desc, nulls_first: desc })?;
+    let at = |i: usize| rows.saturating_sub(1) * i / 8;
+    if !(1..=8).all(|i| rows > 0 && order(at(i - 1), at(i)).is_gt()) {
+        return Ok(batch);
+    }
+    Ok(take_record_batch(&batch, &UInt32Array::from_iter_values((0..rows as u32).rev()))?)
 }
 
 /// Which of a partition's batches its scan's predicate may match, worked out again when a dynamic
@@ -2006,6 +2029,22 @@ pub(crate) mod tests {
         let unordered: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(order(true), moved.clone()));
         let kept = datafusion::physical_optimizer::PhysicalOptimizerRule::optimize(&TopFirst, unordered, &Default::default()).unwrap();
         assert_eq!(files(&kept)[0], ["a", "c", "e"], "a sort of every row: its files as they were");
+    }
+
+    /// A top-N's first batch comes from its last row where its rows lie against the order, and as it lies anywhere else:
+    /// in the order, in none, all alike, or too few to tell.
+    #[test]
+    fn a_top_ns_first_batch_is_read_from_its_end() {
+        let batch = |v: Vec<Option<i64>>| RecordBatch::try_from_iter([("n", Arc::new(Int64Array::from_iter_values(0..v.len() as i64)) as ArrayRef), ("k", Arc::new(Int64Array::from(v)) as ArrayRef)]).unwrap();
+        let first = |v: Vec<Option<i64>>, desc: bool| turned(batch(v), 1, desc).unwrap().column(0).as_primitive::<Int64Type>().value(0);
+        let rising = || (0..100).map(Some).collect::<Vec<_>>();
+        assert_eq!((first(rising(), true), first(rising(), false)), (99, 0));
+        let falling = || (0..100).rev().map(Some).collect::<Vec<_>>();
+        assert_eq!((first(falling(), true), first(falling(), false)), (0, 99));
+        assert_eq!(first((0..100).map(|i| Some(i * 37 % 100)).collect(), true), 0, "in no order");
+        assert_eq!((first(vec![Some(1); 100], true), first(vec![None; 100], true)), (0, 0), "all alike");
+        assert_eq!(first((0..5).map(Some).collect(), true), 0, "too few to tell, or to matter");
+        assert_eq!(turned(batch(vec![]), 1, true).unwrap().num_rows(), 0);
     }
 
     fn names_and_types(fields: Vec<FieldRef>) -> Vec<(String, DataType)> {
