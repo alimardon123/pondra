@@ -1,4 +1,4 @@
-# ADR-134: every API has its own way to do what SQL does
+# ADR-154: every API has its own way to do what SQL does
 
 *Accepted 2026-12-26 (the owner's yes to the plan "Every API matches SQL"). It changes check (6) of
 `docs/agents/new-kinds.md`, which said "a client verb only where SQL can't".*
