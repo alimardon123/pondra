@@ -239,6 +239,17 @@ pub fn duration_ns_to_duration(v: i64) -> Duration {
     Duration::nanoseconds(v)
 }
 
+/// The text of a timestamp without the zone or offset at its end: what a column of times in no zone takes, which are kept as
+/// they are written (Changed for Pondra, as Postgres reads a `timestamp`). `text` is one that reads as a timestamp
+pub fn without_zone(text: &str) -> &str {
+    let zone = |time: &str| time.find(|c: char| !matches!(c, '0'..='9' | ':' | '.'));
+    let end = text
+        .get(11..)
+        .and_then(zone)
+        .map_or(text.len(), |at| 11 + at);
+    &text[..end]
+}
+
 /// Converts an [`ArrowPrimitiveType`] to [`NaiveDateTime`]
 pub fn as_datetime<T: ArrowPrimitiveType>(v: i64) -> Option<NaiveDateTime> {
     match T::DATA_TYPE {
@@ -310,9 +321,26 @@ mod tests {
     use crate::temporal_conversions::{
         NANOSECONDS, date64_to_datetime, split_second, timestamp_ms_to_datetime,
         timestamp_ns_to_datetime, timestamp_s_to_date, timestamp_s_to_datetime,
-        timestamp_s_to_time, timestamp_us_to_datetime,
+        timestamp_s_to_time, timestamp_us_to_datetime, without_zone,
     };
     use chrono::DateTime;
+
+    #[test]
+    fn a_time_without_its_zone() {
+        for (text, local) in [
+            ("2024-03-01 10:00:00+02:00", "2024-03-01 10:00:00"),
+            ("2024-03-01T10:00:00.25-0530", "2024-03-01T10:00:00.25"),
+            ("2024-03-01T10:00:00Z", "2024-03-01T10:00:00"),
+            (
+                "2024-03-01 10:00:00 America/New_York",
+                "2024-03-01 10:00:00",
+            ),
+            ("2024-03-01 10:00:00.000001", "2024-03-01 10:00:00.000001"),
+            ("2024-03-01", "2024-03-01"),
+        ] {
+            assert_eq!(without_zone(text), local);
+        }
+    }
 
     #[test]
     fn test_timestamp_func() {

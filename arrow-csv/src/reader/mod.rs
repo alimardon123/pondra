@@ -171,6 +171,7 @@ mod values;
 use arrow_array::builder::{NullBufferBuilder, NullBuilder, PrimitiveBuilder};
 use arrow_array::types::*;
 use arrow_array::*;
+use arrow_array::temporal_conversions::without_zone;
 use arrow_cast::parse::{Parser, parse_decimal, string_to_datetime};
 use arrow_schema::*;
 use chrono::{TimeZone, Utc};
@@ -1187,7 +1188,12 @@ fn build_timestamp_array_impl<T: ArrowTimestampType, Tz: TimeZone>(
             if let Some(time) = values::time(s.as_bytes(), T::UNIT, utc) {
                 return Ok(Some(time));
             }
+            // (Changed for Pondra: a column of times in no zone takes a time as it is written, whatever zone it names)
             let date = string_to_datetime(timezone, s)
+                .and_then(|date| match without_zone(s) {
+                    local if utc && local.len() < s.len() => string_to_datetime(timezone, local),
+                    _ => Ok(date),
+                })
                 .and_then(|date| match T::UNIT {
                     TimeUnit::Second => Ok(date.timestamp()),
                     TimeUnit::Millisecond => Ok(date.timestamp_millis()),
@@ -1200,6 +1206,13 @@ fn build_timestamp_array_impl<T: ArrowTimestampType, Tz: TimeZone>(
                     }),
                 })
                 .map_err(|e| {
+                    // (Changed for Pondra: the refusal names the value also where only its zone was read, `10:00 PM`)
+                    let e = match e {
+                        ArrowError::ParseError(why) if !why.contains(s) => {
+                            ArrowError::ParseError(format!("Error parsing timestamp from '{s}': {why}"))
+                        }
+                        e => e,
+                    };
                     ArrowError::ParseError(format!(
                         "Error parsing column {col_idx} at line {}: {}",
                         line_number + row_index,
@@ -2252,7 +2265,7 @@ mod tests {
 
     #[test]
     fn test_parse_timestamp() {
-        test_parse_timestamp_impl::<TimestampNanosecondType>(None, &[0, 0, -7_200_000_000_000]);
+        test_parse_timestamp_impl::<TimestampNanosecondType>(None, &[0, 0, 0]);
         test_parse_timestamp_impl::<TimestampNanosecondType>(
             Some("+00:00".into()),
             &[0, 0, -7_200_000_000_000],
@@ -2270,6 +2283,23 @@ mod tests {
             &[10_800_000, 0, -7_200_000],
         );
         test_parse_timestamp_impl::<TimestampSecondType>(Some("-03".into()), &[10_800, 0, -7_200]);
+    }
+
+    /// (Pondra's) A time that isn't one is refused by its text, whichever part of it can't be read.
+    #[test]
+    fn a_refused_timestamp_is_named() {
+        for text in ["soon", "2024-13-01 00:00:00", "2024-03-01 10:00:00 PM", "2024-03-01 25:00:00"] {
+            for zone in [None, Some("+00:00".into())] {
+                let t = DataType::Timestamp(TimeUnit::Nanosecond, zone);
+                let schema = Arc::new(Schema::new(vec![Field::new("field", t, true)]));
+                let mut decoder = ReaderBuilder::new(schema).build_decoder();
+                decoder.decode(text.as_bytes()).unwrap();
+                decoder.decode(&[]).unwrap();
+                let said = decoder.flush().unwrap_err().to_string();
+                let named = format!("Error parsing timestamp from '{text}': ");
+                assert_eq!(said.matches(&named).count(), 1, "{said}");
+            }
+        }
     }
 
     #[test]

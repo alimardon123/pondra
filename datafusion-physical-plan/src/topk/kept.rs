@@ -23,6 +23,8 @@
 //! instead, and now and then picks the best `k` out of them by one pass (`select_nth_unstable`), which also tells the worst of
 //! them: what a later row has to beat. Up to [`EXACT`] rows that is after each batch that had one, so the worst is known as
 //! exactly as a heap knows it; past that when the first `k` are there, and then each time a quarter more than `k` have gathered.
+//! Where a batch brings as many again as `k`, they are picked out within it: in a batch whose best rows come first, those turn
+//! away the rest of it.
 //!
 //! Rows that tie by every key are kept in the order they came in.
 
@@ -35,13 +37,16 @@ use arrow::datatypes::DataType;
 use arrow::row::{RowConverter, Rows};
 use datafusion_common::Result;
 
-use crate::spill::get_record_batch_memory_size;
+use crate::spill::{gc_view_arrays, get_record_batch_memory_size};
 
 /// Up to so many rows, the best are picked out after each batch that brought one.
 const EXACT: usize = 4096;
 
 /// The rows of one batch, where the kept ones are copied together.
 const TOGETHER: usize = 32 * 1024;
+
+/// The rows are copied together once so many bytes are held for none of them: a few rows of a batch may hold all of its dictionary.
+const LOOSE: usize = 8 * 1024 * 1024;
 
 /// One row: the start of its key, and where it is held.
 #[derive(Debug, Clone, Copy)]
@@ -77,12 +82,12 @@ pub(super) struct Kept {
     /// How many rows those have, kept ones or not, and their bytes.
     held: usize,
     bytes: usize,
+    /// Those of them past what the kept rows' share of their batches was.
+    loose: usize,
     /// The rows' whole keys; `None` where the first 16 bytes are all of each.
     keys: Option<Rows>,
     /// The worst of the best `k`, once there are `k`, with its key.
     worst: Option<(KeptRow, Vec<u8>)>,
-    /// Whether the worst has to be the worst of all rows met so far, and not of those met at the last pick.
-    exact: bool,
 }
 
 /// The first 16 bytes of `key`, as a number that compares as they do.
@@ -106,7 +111,7 @@ fn short(types: &[DataType]) -> bool {
 }
 
 impl Kept {
-    pub(super) fn new(k: usize, types: &[DataType], converter: &RowConverter, exact: bool) -> Self {
+    pub(super) fn new(k: usize, types: &[DataType], converter: &RowConverter) -> Self {
         assert!(k > 0);
         Kept {
             k,
@@ -115,9 +120,9 @@ impl Kept {
             batches: vec![],
             held: 0,
             bytes: 0,
+            loose: 0,
             keys: (!short(types)).then(|| converter.empty_rows(0, 0)),
             worst: None,
-            exact: exact || k <= EXACT,
         }
     }
 
@@ -130,7 +135,8 @@ impl Kept {
     /// Keeps those rows of `batch` that beat the worst: `rows` has the keys of the rows at `places`, in the same order, as
     /// `converter` wrote them. Says how many they were.
     pub(super) fn add(&mut self, batch: &RecordBatch, places: impl Iterator<Item = usize>, rows: &Rows, converter: &RowConverter) -> Result<usize> {
-        let (before, n) = (self.rows.len(), self.batches.len() as u32);
+        let (n, mut added) = (self.batches.len() as u32, 0);
+        let many = self.k.saturating_mul(2).max(self.k.saturating_add(16));
         for (index, row) in places.zip(rows.iter()) {
             let first = first(row.as_ref());
             if let Some((worst, key)) = &self.worst {
@@ -144,20 +150,30 @@ impl Kept {
                 keys.num_rows() as u32 - 1
             });
             self.rows.push(KeptRow { first, batch: n, index: index as u32, key });
+            added += 1;
+            if self.rows.len() >= many {
+                self.pick();
+            }
         }
+        let before = self.rows.partition_point(|r| r.batch < n); // (a pick keeps the order they came in)
         let new = &mut self.rows[before..];
         if new.is_empty() {
-            return Ok(0);
+            return Ok(added);
         }
         // (few of a batch's rows are copied out of it, and the batch let go)
         let batch = if new.len() * 2 > batch.num_rows() {
             batch.clone()
         } else {
             let places = UInt32Array::from_iter_values(new.iter().map(|r| r.index));
+            if let Some((worst, _)) = self.worst.as_mut().filter(|(w, _)| w.batch == n) {
+                worst.index = new.partition_point(|r| r.index < worst.index) as u32;
+            }
             new.iter_mut().zip(0..).for_each(|(r, i)| r.index = i);
-            take_record_batch(batch, &places)?
+            let taken = gc_view_arrays(&take_record_batch(batch, &places)?)?; // (views would hold each text of the batch)
+            let share = get_record_batch_memory_size(batch) as f64 * taken.num_rows() as f64 / batch.num_rows() as f64;
+            self.loose += get_record_batch_memory_size(&taken).saturating_sub(share as usize);
+            taken
         };
-        let added = self.rows.len() - before;
         self.hold(batch);
         self.pick();
         self.together(converter)?;
@@ -181,7 +197,7 @@ impl Kept {
     /// Lets go of all but the best `k` rows, if enough have gathered.
     fn pick(&mut self) {
         // (the first time as soon as there are `k`: a scan whose best rows come first has nothing more to read then)
-        let enough = if self.exact || self.worst.is_none() { self.k } else { self.k.saturating_add(self.k / 4) };
+        let enough = if self.k <= EXACT || self.worst.is_none() { self.k } else { self.k.saturating_add(self.k / 4) };
         if self.rows.len() < enough {
             return;
         }
@@ -197,16 +213,19 @@ impl Kept {
         self.worst = Some((worst, key));
     }
 
-    /// Copies the kept rows together, where the batches hold more than twice as many.
+    /// Copies the kept rows together, where the batches hold more than twice as many or many bytes for none of them, or most keys are of rows let
+    /// go of.
     fn together(&mut self, converter: &RowConverter) -> Result<()> {
-        if self.batches.len() <= 1 || self.held <= self.rows.len() * 2 {
+        let rows = self.rows.len();
+        let loose = self.loose > LOOSE.max(self.bytes / 2) || self.keys.as_ref().is_some_and(|keys| keys.num_rows() > rows * 2 + TOGETHER);
+        if !loose && (self.batches.len() <= 1 || self.held <= rows * 2) {
             return Ok(());
         }
         let batches = std::mem::take(&mut self.batches);
-        (self.held, self.bytes) = (0, 0);
+        (self.held, self.bytes, self.loose) = (0, 0, 0);
         for from in (0..self.rows.len()).step_by(TOGETHER) {
             let to = self.rows.len().min(from + TOGETHER);
-            self.hold(copied(&batches, &self.rows[from..to])?);
+            self.hold(gc_view_arrays(&copied(&batches, &self.rows[from..to])?)?);
         }
         let mut keys = self.keys.is_some().then(|| converter.empty_rows(self.rows.len(), 0));
         let worst = self.worst.as_ref().map(|(w, _)| w.at());
@@ -241,6 +260,10 @@ impl Kept {
 
     #[cfg(test)]
     pub(super) fn counts(&self) -> (usize, usize) { (self.rows.len(), self.batches.len()) }
+
+    /// How many rows its batches have, those of rows let go of among them.
+    #[cfg(test)]
+    pub(super) fn held(&self) -> usize { self.batches.iter().map(|b| b.num_rows()).sum() }
 }
 
 /// `rows` of `batches`, as one batch.
@@ -277,6 +300,48 @@ mod tests {
         }
     }
 
+    /// A batch whose best rows come first gives those and few more: they turn away the rest of it.
+    #[test]
+    fn a_batchs_first_rows_turn_away_the_rest_of_it() -> Result<()> {
+        for k in [1, 3, 100, 3000] {
+            let batch = RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from_iter_values(0..8192)) as ArrayRef)])?;
+            let converter = RowConverter::new(vec![SortField::new(DataType::Int64)])?;
+            let rows = converter.convert_columns(batch.columns())?;
+            let mut kept = Kept::new(k, &[DataType::Int64], &converter);
+            assert_eq!(kept.add(&batch, 0..8192, &rows, &converter)?, (2 * k).max(k + 16), "{k}");
+            assert_eq!(kept.add(&batch, 0..8192, &rows, &converter)?, k - 1, "{k}: of the same again, those that beat the worst");
+            assert_eq!(kept.worst().map(|w| w.index), Some((k - 1) / 2), "{k}");
+        }
+        Ok(())
+    }
+
+    /// One row kept of each of many batches doesn't hold their texts, however those lie.
+    #[test]
+    fn a_batchs_texts_go_with_its_rows() -> Result<()> {
+        use arrow::array::{DictionaryArray, Int32Array};
+        let converter = RowConverter::new(vec![SortField::new(DataType::Int64)])?;
+        for kind in ["view", "plain", "dictionary"] {
+            let mut kept = Kept::new(1000, &[DataType::Int64], &converter);
+            for n in 0..100i64 {
+                let keys: ArrayRef = Arc::new(Int64Array::from_iter_values((0..8192).map(|i| if n == 0 { i } else if i == 0 { -n } else { 10_000 })));
+                let words: Vec<String> = (0..8192).map(|i| format!("{n}-{i} {}", "x".repeat(100))).collect();
+                let texts: ArrayRef = match kind {
+                    "view" => Arc::new(StringViewArray::from_iter_values(&words)),
+                    "plain" => Arc::new(StringArray::from_iter_values(&words)),
+                    _ => Arc::new(DictionaryArray::new(Int32Array::from_iter_values(0..8192), Arc::new(StringArray::from_iter_values(&words)))),
+                };
+                let batch = RecordBatch::try_from_iter([("k", keys), ("t", texts)])?;
+                let rows = converter.convert_columns(&batch.columns()[..1])?;
+                kept.add(&batch, 0..8192, &rows, &converter)?;
+                assert!(kept.bytes < 24 << 20, "{kind}: {} bytes after {n} batches", kept.bytes);
+            }
+            let out = kept.into_batches(1000).collect::<Result<Vec<_>>>()?;
+            let first = arrow::util::display::array_value_to_string(out[0].column(1), 0)?;
+            assert_eq!((out[0].num_rows(), first.starts_with("99-0 x")), (1000, true), "{kind}");
+        }
+        Ok(())
+    }
+
     /// The best rows are the first of all rows sorted, those that tie in the order they came, and the worst of them is told right.
     #[test]
     fn the_best_rows_are_the_first_of_all_sorted() -> Result<()> {
@@ -285,7 +350,6 @@ mod tests {
             let kinds = [&[0][..], &[1], &[2], &[3], &[0, 1], &[0, 0]][case % 6];
             let k = [1, 7, 300, 5000, 20_000, 1 << 40][case / 6 % 6];
             let most = [3, 1000, 1 << 40][case % 3];
-            let exact = case % 7 == 0;
             let options = SortOptions { descending: case % 2 == 1, nulls_first: case % 4 < 2 };
             let (mut batches, mut from) = (vec![], 0);
             for _ in 0..1 + next(s) % 12 {
@@ -298,7 +362,7 @@ mod tests {
             let all = concat_batches(&batches[0].schema(), &batches)?;
             let types: Vec<DataType> = all.columns()[..kinds.len()].iter().map(|c| c.data_type().clone()).collect();
             let converter = RowConverter::new(types.iter().map(|t| SortField::new_with_options(t.clone(), options)).collect())?;
-            let mut kept = Kept::new(k, &types, &converter, exact);
+            let mut kept = Kept::new(k, &types, &converter);
             assert_eq!(kept.keys.is_none(), !kinds.iter().any(|k| *k != 0) && kinds.len() == 1, "{kinds:?}");
             let mut met = 0;
             let wanted = |met: usize| -> Result<Vec<usize>> {
@@ -315,7 +379,10 @@ mod tests {
                 kept.add(batch, places.into_iter(), &rows, &converter)?;
                 met += batch.num_rows();
                 assert!(kept.held <= (2 * kept.rows.len()).max(batches[..=n].iter().map(|b| b.num_rows()).max().unwrap_or(0)));
-                if exact || k <= EXACT {
+                if let Some(worst) = kept.worst.as_ref().map(|(w, _)| w.at()) {
+                    assert!(kept.rows.iter().any(|r| r.at() == worst), "case {case}: the worst is one of those kept");
+                }
+                if k <= EXACT {
                     let worst = kept.worst().map(|w| w.batch.column_by_name("came").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().value(w.index) as usize);
                     assert_eq!(worst, wanted(met)?.get(k - 1).copied(), "case {case}, after {met} rows");
                 }
