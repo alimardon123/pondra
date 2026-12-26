@@ -206,6 +206,8 @@ The same on local disk and on object storage:
     while it decodes it);
   - keyed tables sorted by key, with bloom filters and small row groups;
   - a bloom filter for each plain column a `CREATE INDEX` names, in files written while the index exists (ADR-137);
+  - the words of each text column an index names `USING gin (c gin_trgm_ops)`, in such files: lists between a file's row groups, which
+    its footer's key `pondra.words` places and another reader passes over (ADR-138);
   - `"cluster_by": ["col"]` on append tables: every file sorted by those columns. Measured with
     8 M rows: one-user queries 6.4x faster, ranges 11x; full scans 0.6x
     (`docs/adr-009-native-first.md`).
