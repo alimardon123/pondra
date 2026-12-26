@@ -157,8 +157,9 @@ pub(crate) fn said(lake: &Lake, sql: String, scope: &crate::rights::Scope) -> St
 
 /// `said`, of a statement that writes the rows of a query: an INSERT, UPDATE, DELETE, MERGE or CREATE TABLE … AS. Through a door that
 /// doesn't speak Postgres, `CREATE TABLE t AS SELECT conname FROM pg_constraint` found no such table, and one over
-/// `information_schema.columns` took DataFusion's, which knows no lengths. (A query is said where it is answered, `over_http`; a
-/// view, a function, a task keeps its text as it is written.)
+/// `information_schema.columns` took DataFusion's, which knows no lengths. And a view's whose text the Postgres door keeps so too
+/// (`pg_catalog.lower(name)`). (A query is said where it is answered, `over_http`; a view over the catalog's tables, a function, a
+/// task keeps its text as it is written.)
 pub(crate) fn written(lake: &Lake, sql: String, scope: &crate::rights::Scope) -> String {
     match names_catalog(&sql) && writes_rows(&sql) {
         true => said(lake, sql, scope),
@@ -166,12 +167,13 @@ pub(crate) fn written(lake: &Lake, sql: String, scope: &crate::rights::Scope) ->
     }
 }
 
-/// Is `sql` one statement that writes the rows of a query (`written`)?
+/// Is `sql` one statement that writes the rows of a query, or makes a view that no reader's catalog answers (`written`)?
 fn writes_rows(sql: &str) -> bool {
     let Ok(stmts) = crate::parsed::read(sql) else { return false };
     matches!(stmts.as_slice(), [s] if match s {
         ast::Statement::Insert(_) | ast::Statement::Update(_) | ast::Statement::Delete(_) | ast::Statement::Merge(_) => true,
         ast::Statement::CreateTable(c) => c.query.is_some(),
+        ast::Statement::CreateView(_) => !stored_as_written(s),
         ast::Statement::Query(q) => matches!(*q.body, ast::SetExpr::Insert(_) | ast::SetExpr::Update(_) | ast::SetExpr::Delete(_) | ast::SetExpr::Merge(_)), // (`WITH … INSERT INTO …`)
         _ => false,
     })

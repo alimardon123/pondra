@@ -195,5 +195,14 @@ SELECT * FROM cv_lower ORDER BY 1
 1 pg-13 integer
 2 g integer
 
+statement ok
+CREATE VIEW cv_said AS SELECT id, pg_catalog.upper(pg_rating) AS u FROM cv_films
+
+query IT
+SELECT * FROM cv_said ORDER BY 1
+----
+1 PG-13
+2 G
+
 statement error 0A000
 CREATE MATERIALIZED VIEW cv_none AS SELECT id, pg_get_userbyid(10) AS u FROM cv_films
