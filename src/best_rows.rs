@@ -182,7 +182,8 @@ impl Best {
         })
     }
 
-    /// Whether few of a partition's rows are likely to be left, by those that wait, `seen` of them.
+    /// Whether few of a partition's rows are likely to be left, by those that wait, `seen` of them, and not most of each batch held
+    /// till the next one's are better.
     fn likely(&self, waiting: &[RecordBatch], seen: usize) -> Result<bool> {
         let groups = if self.by.is_empty() {
             1.0
@@ -197,7 +198,21 @@ impl Best {
             }
             in_all(crate::hll::distinct(hashes) as f64, seen as f64, self.expected.max(seen) as f64)
         };
-        Ok(groups * self.most.n as f64 <= FEW * self.expected.max(seen) as f64)
+        let best = groups * self.most.n as f64;
+        Ok(best <= FEW * self.expected.max(seen) as f64 && (best <= HELD * self.rows as f64 || !self.climbs(waiting)?))
+    }
+
+    /// Whether the rows that wait come from the worst to the best, by three of each batch: each group's newest rows, of a table in the
+    /// order of its time.
+    fn climbs(&self, waiting: &[RecordBatch]) -> Result<bool> {
+        let mut places = self.places.empty_rows(3 * waiting.len(), 0);
+        for batch in waiting {
+            let rows = batch.num_rows();
+            for at in [0, rows / 2, rows.saturating_sub(1)].into_iter().filter(|_| rows > 2) {
+                self.places.append(&mut places, &worked(&self.order, &batch.slice(at, 1))?)?;
+            }
+        }
+        Ok(places.num_rows() >= 9 && (1..places.num_rows()).all(|i| places.row(i) < places.row(i - 1)))
     }
 
     /// Takes the rows that wait: all of them, or as many as it goes on for (`goes_on`).
@@ -473,18 +488,18 @@ mod tests {
         assert_eq!(super::in_all(1_000.0, 1_000.0, 5e6), 5e6);
     }
 
-    /// Rows that come from the worst to the best, or tie, are handed on as they come once that shows; in no order, or from the best
-    /// on, the best alone are.
+    /// Rows that come from the worst to the best are handed on untouched, and those that tie once that shows; in no order, or from
+    /// the best on, the best alone are.
     #[tokio::test]
     async fn an_order_against_it_is_given_up() {
         let ctx = session(400_000, 50, 1 << 30).await;
         ctx.sql("SET datafusion.execution.skip_partial_aggregation_probe_rows_threshold = 40000").await.unwrap();
-        for (ranking, order, given_up) in [("row_number", "v DESC", true), ("rank", "v % 2", true), ("row_number", "v", false), ("row_number", "o", false), ("rank", "o", false)] {
+        for (ranking, order, at_least) in [("row_number", "v DESC", 400_000), ("rank", "v % 2", 1), ("row_number", "v", 0), ("row_number", "o", 0), ("rank", "o", 0)] {
             let sql = format!("EXPLAIN ANALYZE SELECT count(*) FROM (SELECT v, {ranking}() OVER (PARTITION BY g ORDER BY {order}) AS r FROM t) WHERE r <= 100");
             let told = datafusion::arrow::util::pretty::pretty_format_batches(&asked(&ctx, &sql).await.1).unwrap().to_string();
             let step = told.lines().find(|l| l.contains("FirstRowsExec: some ")).unwrap_or_else(|| panic!("{told}"));
             let handed = step.split("handed_on=").nth(1).and_then(|n| n.split(|c: char| !c.is_ascii_digit()).next()?.parse::<usize>().ok()).unwrap_or_default();
-            assert_eq!(handed > 0, given_up, "{ranking} by {order}: {step}");
+            assert!(if at_least == 0 { handed == 0 } else { handed >= at_least }, "{ranking} by {order}: {step}");
         }
     }
 
