@@ -2482,6 +2482,7 @@ struct Encoding {
     sys: bool,
     noted: Noted,
     sending: Option<crate::store::Sending>, // (a file past `SEND_FROM`: on its way as it is encoded, `send`)
+    apart: bool, // (some of its rows were written beside helpers: so is its end)
 }
 
 /// What a file's rows show as they are written, a batch at a time: its columns' min and max, its sketches, and whether the
@@ -2513,14 +2514,16 @@ impl Encoding {
         let sketches = meta.is_none_or(|m| m.key.is_empty()).then(|| crate::sketch::Sketches::new(&first.schema()));
         let schema = first.schema();
         let format = meta.map_or(Ok(crate::file_formats::default()), |m| crate::file_formats::table(&m.file_format))?;
-        Ok(Encoding { w: format.writer(ids.clone(), keys)?, format, ids, rows: 0, sys: schema.index_of(crate::text::ROW_ID).is_ok(), noted: Noted { seen, sketches, hot }, sending: None })
+        Ok(Encoding { w: format.writer(ids.clone(), keys)?, format, ids, rows: 0, sys: schema.index_of(crate::text::ROW_ID).is_ok(), noted: Noted { seen, sketches, hot }, sending: None, apart: false })
     }
 
     /// `rows` written in order, on the memory of the node's own work (`own_work`). With `apart` (a stream of fewer streams
     /// than cores) and `APART` bytes or more, their columns are encoded beside helper threads, where there are any.
     fn write(&mut self, rows: &[RecordBatch], apart: bool) -> Result<()> {
         let size: usize = rows.iter().map(crate::answer::size).sum();
-        crate::machine::own_work(self.bytes().max(size), || self.add(rows, size, wants_helpers(apart, size)))
+        let apart = wants_helpers(apart, size);
+        self.apart |= apart;
+        crate::machine::own_work(self.bytes().max(size), || self.add(rows, size, apart))
     }
 
     fn add(&mut self, rows: &[RecordBatch], size: usize, apart: bool) -> Result<()> {
@@ -2570,9 +2573,15 @@ impl Encoding {
 
     /// The file's bytes, finished, and its entry but for where it goes: its ranges typed in a lake of format 8 (`typed`).
     fn finish(self, typed: bool) -> Result<(Vec<u8>, DataFile)> {
-        let Encoding { w, rows, sys, noted, format, .. } = self;
+        let Encoding { mut w, rows, sys, noted, format, apart, .. } = self;
         let Noted { mut seen, sketches, .. } = noted;
-        let done = crate::machine::own_work(w.bytes(), || w.finish())?; // (its statistics: the file's min and max, as its format kept them, without a second pass)
+        let done = crate::machine::own_work(w.bytes(), || {
+            if apart {
+                let h = crate::spawns::helpers(crate::env::cores() - 1);
+                w.end_apart(1 + h.count)?;
+            }
+            w.finish()
+        })?; // (its statistics: the file's min and max, as its format kept them, without a second pass)
         let ((stats, bounds), nulls, sketch) = (crate::bounds::kept(&seen.ranges(done.stats.as_ref()), typed), Some(seen.nulls()), sketches.map(|s| s.done()).unwrap_or_default());
         let (bytes, sizes, split_offsets) = (done.bytes.len() as u64, done.stats.sizes(), done.stats.split_offsets());
         let buf = done.bytes;

@@ -578,6 +578,7 @@ impl TableWriter for Writer {
             _ => Ok(()),
         }
     }
+    fn end_apart(&mut self, threads: usize) -> Result<()> { self.w.as_mut().map_or(Ok(()), |f| f.end_group(threads)) }
     fn bytes(&self) -> usize { self.w.as_ref().map_or(self.waits.1, |f| f.bytes()) }
     // (the writer only appends, and counts what it wrote itself: what reached its sink is final; what its own buffer
     // still holds reaches the emptied sink after it)
@@ -1150,6 +1151,7 @@ mod tests {
     fn apart_file(batches: &[RecordBatch], keys: &[String], threads: usize) -> Result<Vec<u8>> {
         let mut w = PARQUET.writer(batches[0].schema(), keys)?;
         w.write_apart(batches, threads)?;
+        w.end_apart(threads)?;
         let mut out = w.written(1);
         out.extend(w.finish()?.bytes);
         Ok(out)
