@@ -790,7 +790,7 @@ async fn connected(lake: &Lake, url: &str) -> Result<()> {
 async fn register_blob(lake: &Lake, url: &str) -> Result<()> {
     off_page(url)?;
     let store = BLOB.get().with_context(|| format!("{url}: no blob store is set for this page"))?;
-    lake.rt.register_object_store(&url::Url::parse("blob://")?, Arc::new(crate::bridge::Bridge(store.clone())));
+    lake.rt.register_object_store(&url::Url::parse("blob://")?, Arc::new(crate::bridge::Bridge::outside(store.clone())));
     Ok(())
 }
 
@@ -841,8 +841,7 @@ pub async fn store_following(lake: &Lake, url: &str, scope: &crate::rights::Scop
         let to = if secret.as_ref().is_some_and(|(_, s)| s.temporary && !s.trusted) { For::Public } else { For::Files };
         let root = root(url).context("no host in the URL")?;
         let made = build_following(&url::Url::parse(&root)?, params.as_ref(), to, false)?;
-        let reader = crate::buckets::get().reader.context("this form gives DataFusion no reader of a store")?;
-        return Ok((reader(made), ListingTableUrl::parse(url)?.prefix().clone()));
+        return Ok((Arc::new(crate::bridge::Bridge::outside(made)), ListingTableUrl::parse(url)?.prefix().clone()));
     }
     register(lake, url, scope).await?;
     let u = ListingTableUrl::parse(crate::ext_names::address(url))?;

@@ -8,10 +8,21 @@ use object_store_df as df;
 use std::sync::Arc;
 
 #[derive(Debug)]
-pub struct Bridge(pub Arc<dyn object_store::ObjectStore>);
+pub struct Bridge {
+    store: Arc<dyn object_store::ObjectStore>,
+    of: &'static str, // (whose errors its are, `codes::machine`: a lake's bucket's, or a place's outside it)
+}
+
+impl Bridge {
+    /// To a lake's own bucket.
+    pub fn lakes(store: Arc<dyn object_store::ObjectStore>) -> Self { Self { store, of: "bucket" } }
+
+    /// To a place outside the lake, which a statement reads or writes.
+    pub fn outside(store: Arc<dyn object_store::ObjectStore>) -> Self { Self { store, of: crate::codes::OUTSIDE } }
+}
 
 impl std::fmt::Display for Bridge {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Bridge({})", self.0) }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Bridge({})", self.store) }
 }
 
 // A path's text is already escaped (`a%2Fb` names the object `a%2Fb`): parsed as it is, never
@@ -20,14 +31,15 @@ fn path(p: &df::path::Path) -> object_store::path::Path { object_store::path::Pa
 
 fn df_path(p: &object_store::path::Path) -> df::path::Path { df::path::Path::parse(p.as_ref()).unwrap_or_else(|_| df::path::Path::from(p.as_ref())) }
 
-fn err(e: object_store::Error) -> df::Error {
+/// An error of `of`'s, as DataFusion's.
+fn err(of: &'static str) -> impl Fn(object_store::Error) -> df::Error + Copy {
     use object_store::Error as E;
-    match e {
+    move |e| match e {
         E::NotFound { path, source } => df::Error::NotFound { path, source },
         E::AlreadyExists { path, source } => df::Error::AlreadyExists { path, source },
         E::Precondition { path, source } => df::Error::Precondition { path, source },
         E::NotModified { path, source } => df::Error::NotModified { path, source },
-        e => df::Error::Generic { store: "outside the lake", source: Box::new(e) },
+        e => df::Error::Generic { store: of, source: Box::new(e) },
     }
 }
 
@@ -40,13 +52,16 @@ fn payload(p: df::PutPayload) -> object_store::PutPayload { p.into_iter().collec
 fn put_result(r: object_store::PutResult) -> df::PutResult { df::PutResult { e_tag: r.e_tag, version: r.version } }
 
 #[derive(Debug)]
-struct Upload(Box<dyn object_store::MultipartUpload>);
+struct Upload(Box<dyn object_store::MultipartUpload>, &'static str);
 
 #[async_trait::async_trait]
 impl df::MultipartUpload for Upload {
-    fn put_part(&mut self, data: df::PutPayload) -> df::UploadPart { self.0.put_part(payload(data)).map(|r| r.map_err(err)).boxed() }
-    async fn complete(&mut self) -> df::Result<df::PutResult> { self.0.complete().await.map(put_result).map_err(err) }
-    async fn abort(&mut self) -> df::Result<()> { self.0.abort().await.map_err(err) }
+    fn put_part(&mut self, data: df::PutPayload) -> df::UploadPart {
+        let err = err(self.1);
+        self.0.put_part(payload(data)).map(move |r| r.map_err(err)).boxed()
+    }
+    async fn complete(&mut self) -> df::Result<df::PutResult> { self.0.complete().await.map(put_result).map_err(err(self.1)) }
+    async fn abort(&mut self) -> df::Result<()> { self.0.abort().await.map_err(err(self.1)) }
 }
 
 #[async_trait::async_trait]
@@ -56,11 +71,11 @@ impl df::ObjectStore for Bridge {
             df::PutMode::Create => object_store::PutMode::Create,
             _ => object_store::PutMode::Overwrite, // (DataFusion writes files whole: create or overwrite)
         };
-        self.0.put_opts(&path(at), payload(data), object_store::PutOptions { mode, ..Default::default() }).await.map(put_result).map_err(err)
+        self.store.put_opts(&path(at), payload(data), object_store::PutOptions { mode, ..Default::default() }).await.map(put_result).map_err(err(self.of))
     }
 
     async fn put_multipart_opts(&self, at: &df::path::Path, _: df::PutMultipartOptions) -> df::Result<Box<dyn df::MultipartUpload>> {
-        Ok(Box::new(Upload(self.0.put_multipart_opts(&path(at), Default::default()).await.map_err(err)?)))
+        Ok(Box::new(Upload(self.store.put_multipart_opts(&path(at), Default::default()).await.map_err(err(self.of))?, self.of)))
     }
 
     async fn get_opts(&self, at: &df::path::Path, o: df::GetOptions) -> df::Result<df::GetResult> {
@@ -70,27 +85,27 @@ impl df::ObjectStore for Bridge {
             df::GetRange::Suffix(n) => object_store::GetRange::Suffix(n),
         });
         let opts = object_store::GetOptions { range, head: o.head, if_match: o.if_match, if_none_match: o.if_none_match, if_modified_since: o.if_modified_since, if_unmodified_since: o.if_unmodified_since, version: o.version, ..Default::default() };
-        let r = self.0.get_opts(&path(at), opts).await.map_err(err)?;
+        let r = self.store.get_opts(&path(at), opts).await.map_err(err(self.of))?;
         let (m, range) = (meta(r.meta.clone()), r.range.clone());
-        let payload = df::GetResultPayload::Stream(r.into_stream().map_err(err).boxed());
+        let payload = df::GetResultPayload::Stream(r.into_stream().map_err(err(self.of)).boxed());
         Ok(df::GetResult { payload, meta: m, range, attributes: Default::default() })
     }
 
     fn delete_stream(&self, at: BoxStream<'static, df::Result<df::path::Path>>) -> BoxStream<'static, df::Result<df::path::Path>> {
         let paths = at.filter_map(|p| async move { p.ok().map(|p| Ok(path(&p))) }).boxed();
-        self.0.delete_stream(paths).map(|r| r.map(|p| df_path(&p)).map_err(err)).boxed()
+        self.store.delete_stream(paths).map(|r| r.map(|p| df_path(&p)).map_err(err(self.of))).boxed()
     }
 
     fn list(&self, prefix: Option<&df::path::Path>) -> BoxStream<'static, df::Result<df::ObjectMeta>> {
-        self.0.list(prefix.map(path).as_ref()).map(|r| r.map(meta).map_err(err)).boxed()
+        self.store.list(prefix.map(path).as_ref()).map(|r| r.map(meta).map_err(err(self.of))).boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&df::path::Path>) -> df::Result<df::ListResult> {
-        let r = self.0.list_with_delimiter(prefix.map(path).as_ref()).await.map_err(err)?;
+        let r = self.store.list_with_delimiter(prefix.map(path).as_ref()).await.map_err(err(self.of))?;
         Ok(df::ListResult { common_prefixes: r.common_prefixes.iter().map(df_path).collect(), objects: r.objects.into_iter().map(meta).collect() })
     }
 
     async fn copy_opts(&self, from: &df::path::Path, to: &df::path::Path, _: df::CopyOptions) -> df::Result<()> {
-        self.0.copy_opts(&path(from), &path(to), Default::default()).await.map_err(err)
+        self.store.copy_opts(&path(from), &path(to), Default::default()).await.map_err(err(self.of))
     }
 }

@@ -54,6 +54,7 @@ fetch base
 words base
 walk base
 spawns base
+store_says base
 store_wire base
 
 # platform

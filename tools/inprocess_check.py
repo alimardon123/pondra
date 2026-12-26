@@ -625,7 +625,8 @@ def judge_buckets(f):
     said, secs, asked = f["open"]
     yield said == 6 and secs < 5 and asked == [["open", False]], f"with no keys here, a public bucket is read unsigned: {said} in {secs:.1f} s, asked {asked}"
     said, secs, asked = f["shut"]
-    yield "InvalidAccessKeyId" in str(said) and secs < 5 and asked == [["shut", False]], f"and any other refuses at once: {said} in {secs:.1f} s"
+    plain = "answered 403 Forbidden (InvalidAccessKeyId): The key you provided does not exist." in str(said) and "<" not in str(said)
+    yield plain and secs < 5 and asked == [["shut", False]], f"and any other refuses at once, in words: {said} in {secs:.1f} s"
     said, secs, asked = f["keys"]
     yield said == 6 and asked == [["shut", True]], f"keys set after that are used by the same connection: {said}, asked {asked}"
     said, secs, _ = f["lake"]

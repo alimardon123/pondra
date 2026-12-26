@@ -31,7 +31,7 @@ pub static HOSTED: crate::registry::BuiltIn = crate::registry::BuiltIn {
         }
         b.share = Some(crate::budget::share);
         b.answered = Some(crate::budget::answered);
-        b.reader = Some(|s| Arc::new(crate::bridge::Bridge(s)) as Arc<dyn object_store_df::ObjectStore>);
+        b.reader = Some(|s| Arc::new(crate::bridge::Bridge::lakes(s)) as Arc<dyn object_store_df::ObjectStore>);
         r.section_mut::<crate::calls::Dials>().native = Some(crate::dial::native); // (HTTP between nodes, or a page's)
         r.section_mut::<crate::calls::Dials>().joined = Some(crate::dial::joined); // (a joined page's, to its node)
         r.section_mut::<crate::calls::Dials>().who = Some(crate::format::headers); // (who calls: ADR-039)

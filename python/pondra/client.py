@@ -90,7 +90,8 @@ class PondraError(RuntimeError):
 # A node's SQLSTATE class names the kind of error a client raises: dbapi.py's PEP 249 classes and
 # pondra.spark's exceptions (spark/errors.py) both read this one map. A class not in it stays a PondraError.
 _ERROR_KINDS = {"23": "IntegrityError", "22": "DataError", "42": "ProgrammingError", "3F": "ProgrammingError", "0A": "NotSupportedError",
-               "40": "OperationalError", "53": "OperationalError", "55": "OperationalError", "57": "OperationalError", "08": "OperationalError"}
+               "40": "OperationalError", "53": "OperationalError", "55": "OperationalError", "57": "OperationalError", "08": "OperationalError",
+               "HV": "OperationalError"}
 
 
 def _error_kind(sqlstate):
