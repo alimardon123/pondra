@@ -712,8 +712,9 @@ An index is an object like a table's others: listed in `pondra.objects` and `pg_
 what it builds, and a notice says what that is: a Bloom filter for a plain column of text, whole numbers
 or decimals, so `c = …` skips row groups; a column whose ranges already serve (dates, times, floats,
 booleans), an expression, JSON and the other methods build nothing, and the notice names the reason.
-Files written before an index, or with none, are read as they were. So a schema copied from Postgres,
-an ORM's migrations or dbt's indexes run as they are. An index is in its table's schema, shares
+Files written before an index, or with none, are read as they were. A filter takes about two
+bytes a distinct value, so index ids and names that lie anywhere in the table, not a column its
+rows are ordered by. So a schema copied from Postgres, an ORM's migrations or dbt's indexes run as they are. An index is in its table's schema, shares
 names with tables, views and sequences, follows a renamed table or column, and goes with its table
 or a column it names. Left without a name it is called `{table}_{columns}_idx`. Vector and text
 indexes (`USING hnsw`, `ivfflat`, `bm25`) are refused by name. `CREATE UNIQUE INDEX [IF NOT EXISTS]
