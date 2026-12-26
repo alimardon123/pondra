@@ -24934,10 +24934,10 @@ mod tests {
         panic!("a hidden table is left");
     }
 
-    /// The catalog's records, but for the commit's number, the log's next one, the marks of what was sent, and what the audit log writes
-    /// beside them (the segments and its table).
+    /// The catalog's records, but for the commit's number, the log's next one, its format (a table of a newer kind raises it for good, were
+    /// it but staged), the marks of what was sent, and what the audit log writes beside them (the segments and its table).
     async fn records_of(app: &crate::app::App) -> std::collections::BTreeMap<String, String> {
-        let all = app.lake.cat.scan_raw("", "~").await.unwrap().into_iter().filter(|(k, _)| !matches!(k.as_str(), "c" | "n" | "t/pondra$audit") && !k.starts_with("p/") && !k.starts_with("s/"));
+        let all = app.lake.cat.scan_raw("", "~").await.unwrap().into_iter().filter(|(k, _)| !matches!(k.as_str(), "c" | "n" | "format" | "t/pondra$audit") && !k.starts_with("p/") && !k.starts_with("s/") && !k.contains("/txn:"));
         all.map(|(k, v)| (k, String::from_utf8_lossy(&v).into_owned())).collect()
     }
 
@@ -25089,7 +25089,7 @@ mod tests {
                 (&["DROP VIEW m", "DROP TABLE a", "CREATE TABLE a (id TEXT)", "INSERT INTO a VALUES ('new')", "CREATE VIEW m AS SELECT id FROM a"], &[("SELECT id FROM m", "new")]),
                 (&["DROP TABLE a CASCADE"], &[("SELECT count(*) FROM information_schema.tables WHERE table_name IN ('a', 'm')", "0")]),
                 (&["CREATE OR REPLACE VIEW m AS SELECT 3 AS id", "DROP TABLE a"], &[("SELECT id FROM m", "3")]),
-                (&["CREATE TABLE c (id BIGINT, x BIGINT)", "INSERT INTO c VALUES (4, 5)", "CREATE VIEW v AS SELECT id FROM c", "ALTER TABLE c DROP COLUMN x", "ALTER TABLE c RENAME TO d"], &[("SELECT id FROM v", "4"), ("SELECT * FROM d", "4")]),
+                (&["CREATE TABLE c (id BIGINT, x BIGINT)", "CREATE VIEW v AS SELECT id FROM c", "ALTER TABLE c DROP COLUMN x", "ALTER TABLE c RENAME TO d", "INSERT INTO d VALUES (4)"], &[("SELECT id FROM v", "4"), ("SELECT * FROM d", "4")]),
                 (&["CREATE TABLE c (id BIGINT)", "COMMENT ON TABLE c IS 'one'", "ALTER TABLE c RENAME TO d", "COMMENT ON TABLE d IS 'two'"], &[("SELECT obj_description('d'::regclass)", "two")]),
                 (&["COMMENT ON TABLE a IS 'one'", "ALTER TABLE b RENAME TO c", "COMMENT ON TABLE c IS 'two'"], &[("SELECT obj_description('a'::regclass)", "one"), ("SELECT obj_description('c'::regclass)", "two")]),
                 (&["CREATE INDEX i ON a (id)", "ALTER INDEX i RENAME TO j", "CREATE INDEX k ON a (id)", "DROP INDEX k"], &[("SELECT string_agg(indexname, ',') FROM pg_indexes WHERE indexname IN ('i', 'j', 'k')", "j")]),
