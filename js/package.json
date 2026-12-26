@@ -6,7 +6,7 @@
   "main": "index.js",
   "bin": { "pondra": "bin/pondra.js" },
   "files": ["index.js", "frame.js", "bin/pondra.js", "README.md", "LICENSE-APACHE", "LICENSE-MIT"],
-  "engines": { "node": ">=18" },
+  "engines": { "node": ">=20.16" },
   "license": "MIT OR Apache-2.0",
   "homepage": "https://alimardon123.github.io/pondra/",
   "keywords": ["lakehouse", "streaming", "sql", "iceberg", "delta", "kafka", "datafusion", "database"],
