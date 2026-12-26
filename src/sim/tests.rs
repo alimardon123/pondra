@@ -1970,6 +1970,10 @@ async fn small_files_are_loaded_in_one_commit_as_one_by_one() {
     ask(0, "CREATE MATERIALIZED VIEW big (CONSTRAINT big CHECK (id > 5) ON VIOLATION DROP ROW) AS SELECT id, boss FROM seen").await;
     assert_eq!(ask(0, &format!("COPY INTO seen FROM '{}/two/*.csv'", dir.display())).await["rows"], 2);
     assert_eq!(one("SELECT count(DISTINCT run) AS n FROM pondra.rejects").await, serde_json::json!({"n": 2}), "a run for each file's row left out");
+    // (a session's own table of the name isn't the lake's, whose files are recorded)
+    in_session(&c, 0, "own-session", "CREATE TEMP TABLE seen (id BIGINT, boss BIGINT)").await;
+    let refused = in_session(&c, 0, "own-session", &format!("COPY INTO seen FROM '{}/two/*.csv' (FORCE true)", dir.display())).await;
+    assert_eq!(refused["code"], "0A000", "{refused}");
     std::fs::remove_dir_all(&dir).ok();
 }
 

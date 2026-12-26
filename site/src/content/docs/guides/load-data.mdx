@@ -237,7 +237,8 @@ On a folder that holds no lake yet, a query says so and a write makes the lake.
 `COPY INTO` loads each file of a folder once. Run the same statement again and the files it has loaded
 are skipped, so a folder that gets a new file each night loads only that file. A file changed under its
 name loads again, `FORCE true` loads every file again, and `pondra.loads` lists the files each table has
-taken.
+taken. Small files with the same columns are loaded together, in one commit. When one of them has a value its
+column refuses, the files before it are loaded, and the error names the file, the line and the value.
 
 ```bash
 # Two daily files in a folder
