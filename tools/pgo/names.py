@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One platform's profile, for others (ADR-132): `names.py FROM.profdata TARGET…` writes TARGET.profdata beside it.
+"""One platform's profile, for others (ADR-133): `names.py FROM.profdata TARGET…` writes TARGET.profdata beside it.
 
 FROM is the target it was counted on (`x86_64-unknown-linux-gnu.profdata`). Our crates' functions have one name on every
 platform (wrap.rs). The standard library comes built, with an id in each crate's names that differs from target to target:
