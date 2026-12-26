@@ -512,7 +512,8 @@ says what each request does. Every project route takes the same body:
 | Method and path | Role | Meaning |
 |---|---|---|
 | `POST /plan` | read | what an apply would change, and what it refuses: `{"plan": {"id", "after", "steps", "refused", "tests"}, "project", "ok"}` |
-| `POST /apply` | admin, or APPLY on the database | apply the plan, then the tests: `{"apply", "status", "steps", "tests", "ok"}` |
+| `POST /apply` | admin, or APPLY on the database | apply the plan, then the tests: `{"apply", "status", "steps", "tests", "ok"}`. On a database that waits for an approval, `{"waiting": id, "ok": false, "steps"}` until the plan is approved; `{"plan": id}` alone applies an approved plan (ADR-135) |
+| `POST /approve` | APPROVE on the database, or whoever runs the nodes | accept a plan that waits: `{"plan": id, "note"}`; a superuser without APPROVE is refused (ADR-135) |
 | `POST /test` | read | the project's tests alone: `{"tests": [...], "ok"}` |
 | `POST /status` | read | what differs from the database: to apply, changed outside an apply, untracked (`pondra status`): `{"status": {"after", "lines", "refused"}, "project", "ok"}` |
 | `POST /capture` | admin, or APPLY on the database | the files that write the chosen changed and untracked objects into the project, with a migration for a rename: `{"files", "captured", "migrations", "refused", "ok"}`, where each file's value is its new text (`null`: removed). The command line writes them (`pondra capture`) |

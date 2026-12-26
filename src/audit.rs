@@ -145,7 +145,7 @@ fn by_words(sql: &str) -> &'static str {
         "GRANT" | "REVOKE" => "role",
         "CREATE" | "ALTER" | "DROP" if about(&["USER", "ROLE", "TOKEN", "SECRET", "SHARE", "RECIPIENT", "PROVIDER"]) => "role",
         "ATTACH" if sql.to_uppercase().contains("TOKEN") => "role", // (a share's profile: its token is a secret)
-        "ALTER" if about(&["DATABASE"]) && sql.to_lowercase().contains("protected") => "role", // (who may change a protected database's projects: ADR-058)
+        "ALTER" if about(&["DATABASE"]) && (sql.to_lowercase().contains("protected") || sql.to_lowercase().contains("approval")) => "role", // (who may change a protected database's projects: ADR-058; an approval too: E3)
         "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "ATTACH" | "DETACH" | "COMMENT" | "UNDROP" | "OPTIMIZE" | "VACUUM" | "CHECKPOINT" | "INSTALL" | "UNINSTALL" | "BACKUP" | "RESTORE" | "REFRESH" => "ddl",
         "FORCE" if about(&["INSTALL"]) => "ddl", // (FORCE INSTALL: an extension, as INSTALL is)
         "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY" | "UPSERT" => "write",
@@ -729,6 +729,11 @@ pub fn shared(app: &App, recipient: &str, from: Option<std::net::SocketAddr>, wh
 }
 
 /// A line, as `by` did it (none: the node).
+/// The line an approval writes (E3, A5): class `role`, the plan's id and who approved it (`apply::approve`), whichever door asked.
+pub(crate) fn approved(app: &App, by: &Principal, plan: &str, outcome: &'static str, message: Option<String>) {
+    log(app, Some(by), "role", format!("APPROVE PLAN {plan}"), outcome, message, None);
+}
+
 fn log(app: &App, by: Option<&Principal>, class: &'static str, statement: String, outcome: &'static str, message: Option<String>, ms: Option<i64>) {
     let user = by.map_or(String::new(), |p| p.name.clone());
     let (door, from) = by.map_or(("node", None), |p| (p.door, p.from.map(|a| a.to_string())));

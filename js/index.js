@@ -170,7 +170,7 @@ function secretsOf(toml, env) {
   return out;
 }
 
-/** The commit an apply is of, as `pondra apply` says it: git's short id, `-dirty` when files changed since. null where
+/** The commit an apply is of, as git's full id (the record keeps it whole): `-dirty` when files changed since. null where
  * the folder isn't in git (or git isn't installed). */
 async function commitOf(folder) {
   const { execFileSync } = await builtin("child_process");
@@ -181,7 +181,7 @@ async function commitOf(folder) {
       return null;
     }
   };
-  const head = git("rev-parse", "--short", "HEAD");
+  const head = git("rev-parse", "HEAD");
   return head && (git("status", "--porcelain") ? `${head}-dirty` : head);
 }
 
@@ -498,12 +498,20 @@ export class Pondra extends Statements {
 
   /** A project folder applied to an environment (`pondra apply`): its plan first, then the apply of that plan, so what
    * runs is what was shown. A plan that refuses anything throws, and nothing is applied. `test` runs tests/ after.
-   * Returns the node's answer: `ok`, `steps`, and `tests` when asked. */
-  async apply(folder, { env, test = false, prune = false } = {}) {
+   * On a database that waits for an approval the answer is `{waiting, ok: false, steps}`, as it is; `plan` (an id, with
+   * no folder) applies an approved plan as it was made. Returns the node's answer: `ok`, `steps`, and `tests` when asked. */
+  async apply(folder, { env, test = false, prune = false, plan: id } = {}) {
+    if (id !== undefined) return (await this.request("POST", "/apply", JSON.stringify({ test, plan: id }), "application/json")).json();
     const ask = await askOf(folder, env, prune);
     const { plan } = await (await this.request("POST", "/plan", JSON.stringify(ask), "application/json", true)).json();
     if (plan.refused.length) throw new Error(`the plan refuses: ${plan.refused.join("; ")}`);
     return (await this.request("POST", "/apply", JSON.stringify({ ...ask, test, plan: plan.id }), "application/json")).json();
+  }
+
+  /** Approves a plan that waits (`pondra approve`, `CALL approve`): needs APPROVE on the database, or runs the nodes
+   * (ADR-135). Returns the node's answer; a refusal throws. */
+  async approve(id, { note } = {}) {
+    return (await this.request("POST", "/approve", JSON.stringify({ plan: id, note }), "application/json")).json();
   }
 
   /** This connection's SQL variables (`DECLARE $day DATE = …`, `$day = …`: ADR-037), as an object

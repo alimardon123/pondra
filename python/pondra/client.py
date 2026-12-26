@@ -309,7 +309,7 @@ def _secrets(toml, env):
 
 
 def _commit(folder):
-    """The commit an apply is of, as `pondra apply` says it: git's short id, `-dirty` when files changed since. None
+    """The commit an apply is of, as git's full id (the record keeps it whole): `-dirty` when files changed since. None
     where the folder isn't in git (or git isn't installed)."""
     import subprocess
 
@@ -320,7 +320,7 @@ def _commit(folder):
             return None
         return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
 
-    head = git("rev-parse", "--short", "HEAD")
+    head = git("rev-parse", "HEAD")
     return head and (f"{head}-dirty" if git("status", "--porcelain") else head)
 
 
@@ -640,15 +640,25 @@ class Pondra(Statements):
         files are read here: pondra.toml, and the `.sql` files under objects/, migrations/, seeds/ and tests/."""
         return self._json_post("/plan", self._ask(folder, env, prune), again=True)
 
-    def apply(self, folder, env=None, test=False, prune=False):
+    def apply(self, folder=None, env=None, test=False, prune=False, plan=None):
         """A project folder applied to an environment (`pondra apply`): its plan first, then the apply of that plan, so
         what runs is what was shown. A plan that refuses anything raises, and nothing is applied. `test` runs tests/
-        after. Returns the node's answer: `ok`, `steps`, and `tests` when asked."""
+        after. On a database that waits for an approval (ADR-135) the answer is `{"waiting": id, "ok": False, "steps": …}`,
+        handed back as it is: someone with APPROVE calls `approve(id)`, then this again. `plan=id` with no folder applies a
+        plan that was approved (`CALL apply(plan => …)`), as it was made. Returns the node's answer: `ok`, `steps`, and
+        `tests` when asked."""
+        if plan is not None:
+            return self._json_post("/apply", {"test": test, "plan": plan})
         ask = self._ask(folder, env, prune)
         plan = self._json_post("/plan", ask, again=True)["plan"]
         if plan["refused"]:
             raise RuntimeError("the plan refuses: " + "; ".join(plan["refused"]))
         return self._json_post("/apply", {**ask, "test": test, "plan": plan["id"]})
+
+    def approve(self, id, note=None):
+        """Approves a plan that waits (`pondra approve`, `CALL approve`): needs APPROVE on the database, or runs the nodes
+        (ADR-135). Returns the node's answer; a refusal raises."""
+        return self._json_post("/approve", {"plan": id, "note": note})
 
     def _ask(self, folder, env, prune):
         """The body a plan or an apply takes (`apply::Ask`): the folder's files, its environment, git's commit and secrets."""

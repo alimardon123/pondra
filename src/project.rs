@@ -93,7 +93,19 @@ pub enum Command {
         #[command(flatten)]
         at: Where,
     },
-    /// Make the project true in an environment: its plan, each step, then its tests (pondra apply test).
+    /// Accept a plan that waits for an approval: someone with APPROVE on the database, or whoever runs the nodes.
+    /// Then `pondra apply` runs it, as it was made. With no ID, the plans that wait and what each would do.
+    Approve {
+        /// The plan's id, as `pondra apply` printed it.
+        id: Option<String>,
+        /// Why it is accepted, in the approver's words (kept with the plan).
+        #[arg(long)]
+        note: Option<String>,
+        #[command(flatten)]
+        at: Where,
+    },
+    /// Make the project true in an environment: its plan, each step, then its tests (pondra apply test). On a database
+    /// that waits for an approval it prints the plan and exits 3: `pondra approve ID`, then this again.
     Apply {
         /// The environment or branch (default: the git branch's).
         #[arg(value_name = "ENV", conflicts_with = "env")]
@@ -115,6 +127,15 @@ pub enum Command {
         /// Stop after this many applies (for the tests; with --watch).
         #[arg(long, hide = true)]
         applies: Option<usize>,
+        /// The release's tag (default: the tag HEAD is exactly at, when there is one).
+        #[arg(long)]
+        tag: Option<String>,
+        /// The change it makes: a pull request or a ticket (recorded in pondra.applies).
+        #[arg(long)]
+        change: Option<String>,
+        /// Apply with no approval, for this reason: whoever runs the nodes only, and recorded as an emergency.
+        #[arg(long, value_name = "REASON")]
+        emergency: Option<String>,
     },
     /// Run the project's tests (tests/*.sql: any row back is a failure) in an environment (pondra test test).
     Test {
@@ -168,6 +189,9 @@ pub enum Ci {
         /// Who approves prod's job in GitHub: a team, `org/team` (default: you).
         #[arg(long)]
         approvers: Option<String>,
+        /// Make new tokens for CI's users (and GitHub's secrets with them): a user with a token keeps it otherwise.
+        #[arg(long)]
+        rotate: bool,
     },
 }
 
@@ -229,10 +253,20 @@ fn git_has_branch(dir: &Path, name: &str) -> bool {
     git(dir, &["rev-parse", "--verify", "--quiet", reference.as_str()]).is_some()
 }
 
-/// The commit an apply is of: git's short id, `-dirty` when files changed since.
+/// The commit an apply is of, as git's full id (the record keeps it whole): `-dirty` when files changed since.
 fn commit(dir: &Path) -> Option<String> {
-    let id = git(dir, &["rev-parse", "--short", "HEAD"])?;
+    let id = git(dir, &["rev-parse", "HEAD"])?;
     Some(if git(dir, &["status", "--porcelain"]).is_some() { format!("{id}-dirty") } else { id })
+}
+
+/// A commit as people read it: git's short id (as `git log --oneline` shows it), `-dirty` kept. The one place that shortens one.
+fn shown(dir: &Path, commit: &str) -> String {
+    let (id, dirty) = match commit.strip_suffix("-dirty") {
+        Some(id) => (id, "-dirty"),
+        None => (commit, ""),
+    };
+    let short = git(dir, &["rev-parse", "--short", id]).unwrap_or_else(|| id.chars().take(7).collect());
+    format!("{short}{dirty}")
 }
 
 /// The first line of an error, as the user reads it.
@@ -242,9 +276,9 @@ fn first_line(e: &anyhow::Error) -> String {
 
 // ---------------------------------------------------------------- environments and branches
 
-/// Environments a save never applies to: prod (and git's main lines), and any pondra.toml protects.
+/// Environments a save never applies to: prod (and git's main lines), and any pondra.toml protects or makes wait for an approval.
 fn unwatched(toml: &Toml, env: &str) -> bool {
-    matches!(env, "prod" | "main" | "master") || toml.env.get(env).is_some_and(|e| e.protected)
+    matches!(env, "prod" | "main" | "master") || toml.env.get(env).is_some_and(|e| e.protected || e.approval)
 }
 
 /// The environment meant: `--env` or the positional, `PONDRA_ENV`, else the git branch's database (refused on
@@ -309,7 +343,7 @@ impl Node {
 
     async fn post(&self, rel: &str, body: Value) -> Result<Value> { self.send(self.http.post(format!("{}{rel}", self.base)).json(&body)).await }
 
-    async fn get(&self, rel: &str) -> Result<Value> { self.send(self.http.get(format!("{}{rel}", self.base))).await }
+    pub(crate) async fn get(&self, rel: &str) -> Result<Value> { self.send(self.http.get(format!("{}{rel}", self.base))).await }
 
     pub(crate) async fn sql(&self, sql: &str) -> Result<Value> { self.post("/sql", json!({"sql": sql})).await }
 }
@@ -493,10 +527,11 @@ async fn ask_node(at: &Where, toml: &Toml, env: &str, node: &Node, rel: &str, bo
     }
 }
 
-/// Whether a database is protected (its `pondra.databases` row says so). A database not there yet isn't.
+/// Whether a database is protected, or waits for an approval (its `pondra.databases` row says so: approval is protection too,
+/// ADR-135). A database not there yet isn't.
 async fn is_protected_db(node: &Node, db: &str) -> Result<bool> {
-    match node.sql(&format!("SELECT protected FROM pondra.databases WHERE name = '{db}'")).await {
-        Ok(rows) => Ok(rows[0]["protected"] == true),
+    match node.sql(&format!("SELECT protected, approval FROM pondra.databases WHERE name = '{db}'")).await {
+        Ok(rows) => Ok(rows[0]["protected"] == true || rows[0]["approval"] == true),
         Err(e) if format!("{e:#}").contains("does not exist") => Ok(false),
         Err(e) => Err(e),
     }
@@ -732,7 +767,7 @@ fn keep_login(base: &str, token: String) -> Result<()> {
 
 /// The files an apply reads: pondra.toml, objects/**/*.sql, migrations/*.sql, seeds/*.sql, tests/*.sql, and the YAML and
 /// Python files under objects/ (listed by name, not read: apply refuses them, `apply::later_object`).
-fn files(dir: &Path) -> Result<BTreeMap<String, String>> {
+pub(crate) fn files(dir: &Path) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     let toml = dir.join("pondra.toml");
     ensure!(toml.exists(), "{} holds no pondra.toml: pondra init starts a project, pondra export writes one from a database", dir.display());
@@ -812,8 +847,28 @@ fn tests_text(tests: &[Value]) -> (String, bool) {
 
 // ---------------------------------------------------------------- the commands
 
+/// An apply that waits for an approval (ADR-135): what it printed, and the command exits 3, not 1, so a script can tell it
+/// from a failure (`pondra apply` documents it).
+#[derive(Debug)]
+pub struct Waiting(String);
+
+impl std::fmt::Display for Waiting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+
+impl std::error::Error for Waiting {}
+
 pub async fn command(cmd: Command) -> Result<()> {
-    let (said, ok) = run(cmd).await?;
+    let (said, ok) = match run(cmd).await {
+        Ok(done) => done,
+        Err(e) => match e.downcast::<Waiting>() {
+            Ok(waiting) => {
+                print!("{waiting}");
+                std::process::exit(3);
+            }
+            Err(e) => return Err(e),
+        },
+    };
     print!("{said}");
     if !ok {
         std::process::exit(1);
@@ -826,24 +881,25 @@ async fn run(cmd: Command) -> Result<(String, bool)> {
         Command::Init { dir, name } => init(dir.as_deref().unwrap_or("."), name).map(|s| (s, true)),
         Command::Login { url, project, token, user, provider } => login(url, &project, token, user, provider).await.map(|s| (s + "\n", true)),
         Command::Branch { name, from, delete, at } => branch_cmd(&at, name, from, delete).await,
-        Command::Plan { target, at, prune } => apply_env(&at.with(target), Run { apply: false, test: false, prune, fresh: false }).await,
+        Command::Plan { target, at, prune } => apply_env(&at.with(target), Run { apply: false, test: false, prune, fresh: false, release: Release::default() }).await,
         Command::Status { target, at } => status_env(&at.with(target)).await,
         Command::Capture { names, at } => capture_env(&at, &names).await,
         Command::Switch { name, at } => switch_cmd(&at, &name).await,
-        Command::Apply { target, at, watch, fresh, no_test, prune, applies } => {
+        Command::Apply { target, at, watch, fresh, no_test, prune, applies, tag, change, emergency } => {
             let at = at.with(target);
-            let run = Run { apply: true, test: !no_test, prune, fresh };
+            let run = Run { apply: true, test: !no_test, prune, fresh, release: Release { tag, change, emergency } };
             match watch {
                 true => watch_env(&at, run, applies).await.map(|()| (String::new(), true)),
                 false => apply_env(&at, run).await,
             }
         }
+        Command::Approve { id, note, at } => approve_env(&at, id.as_deref(), note).await,
         Command::Test { target, at } => tests(&at.with(target)).await,
         Command::Export { dir, at } => export(dir.as_deref().unwrap_or("."), &at).await.map(|s| (s, true)),
         Command::Diff { target, at, against } => diff(&at.with(target), against).await,
-        Command::Ci { cmd: Ci::Init { project, force, host, approvers } } => {
+        Command::Ci { cmd: Ci::Init { project, force, host, approvers, rotate } } => {
             let at = Where { env: None, project, url: None, lake: None, token: None, owner: None };
-            let opts = crate::ci::Opts { force, host, approvers };
+            let opts = crate::ci::Opts { force, host, approvers, rotate };
             crate::ci::init(&at, &opts).await.map(|()| (String::new(), true)) // (its lines are printed as each step is done)
         }
     }
@@ -1007,12 +1063,22 @@ async fn list_branches(at: &Where) -> Result<String> {
 
 /// What a run does to an environment. `apply` false is a plan only; `test` runs tests/ after; `fresh` makes a
 /// clone's database again first; `prune` drops the objects the project no longer declares.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Run {
     apply: bool,
     test: bool,
     prune: bool,
     fresh: bool,
+    /// What an apply says of its release (`--tag`, `--change`, `--emergency`): sent with `/apply` only.
+    release: Release,
+}
+
+/// What an apply is for, as the caller words it: sent in its ask (`Ask.kind`, `tag`, `run`, `change`, `reason`).
+#[derive(Clone, Default)]
+struct Release {
+    tag: Option<String>,
+    change: Option<String>,
+    emergency: Option<String>,
 }
 
 /// Makes the project true in an environment, or shows what it would change: the plan, then each step, then the
@@ -1029,7 +1095,7 @@ async fn apply_env(at: &Where, run: Run) -> Result<(String, bool)> {
     let steps = plan["plan"]["steps"].as_array().cloned().unwrap_or_default();
     let refused: Vec<String> = serde_json::from_value(plan["plan"]["refused"].clone()).unwrap_or_default();
     let after = plan["plan"]["after"].as_u64().unwrap_or(0);
-    let git = commit.map(|c| format!(" · git {c}")).unwrap_or_default();
+    let git = commit.as_deref().map(|c| format!(" · git {}", shown(dir, c))).unwrap_or_default();
     let mut out = format!("{head}{line}{env}: {}{git}\n", if after == 0 { "first apply".to_string() } else { format!("after apply {after}") });
     out.push_str(&if steps.is_empty() { "  nothing to change\n".to_string() } else { steps_text(&steps) });
     for r in &refused {
@@ -1040,7 +1106,19 @@ async fn apply_env(at: &Where, run: Run) -> Result<(String, bool)> {
     }
     ask["test"] = json!(run.test);
     ask["plan"] = plan["plan"]["id"].clone();
+    for (k, v) in release_of(&run.release, dir).as_object().into_iter().flatten() {
+        ask[k] = v.clone();
+    }
     let done = node.post("/apply", ask).await?;
+    if let Some(id) = done["waiting"].as_str() {
+        let waiting = done["steps"].as_array().cloned().unwrap_or_default();
+        let mut out = format!("{head}{line}{env}: waiting for approval{git}\n");
+        out.push_str(&if waiting.is_empty() { "  nothing to change\n".to_string() } else { steps_text(&waiting) });
+        // (the node's message says why it waits, and when the approved plan before it failed: `applies::spent`)
+        let said = done["message"].as_str().map_or_else(|| format!("waiting for approval: plan {id}"), String::from);
+        out.push_str(&format!("{said}. Someone with APPROVE runs: pondra approve {id} --env {env}, then run this again\n"));
+        return Err(Waiting(out).into());
+    }
     let ran = done["steps"].as_array().cloned().unwrap_or_default();
     let mut out = format!("{head}{line}{env}: apply {}{git}\n", done["apply"]);
     out.push_str(&if ran.is_empty() { "  nothing to change\n".to_string() } else { steps_text(&ran) });
@@ -1054,6 +1132,47 @@ async fn apply_env(at: &Where, run: Run) -> Result<(String, bool)> {
         out.push_str(&format!("  console: {}/\n", node.base));
     }
     Ok((out, ok))
+}
+
+/// What an apply sends of its release (`/apply` only: the plan's id is made of what was asked, not of this). The tag defaults to
+/// the one git's HEAD is exactly at; the run is the CI job's link, from GitHub's variables when they are all set, else GitLab's.
+/// An emergency is kind `emergency` with its reason.
+fn release_of(release: &Release, dir: &Path) -> Value {
+    let tag = release.tag.clone().or_else(|| git(dir, &["describe", "--tags", "--exact-match"]));
+    let kind = release.emergency.as_ref().map(|_| "emergency");
+    json!({"kind": kind, "reason": release.emergency, "tag": tag, "change": release.change, "run": run_link()})
+}
+
+/// The CI job's link: GitHub's run when its variables are all set, else GitLab's job (`CI_JOB_URL`); none outside CI.
+fn run_link() -> Option<String> {
+    match ["GITHUB_SERVER_URL", "GITHUB_REPOSITORY", "GITHUB_RUN_ID"].map(crate::env::get) {
+        [Some(server), Some(repo), Some(id)] => Some(format!("{server}/{repo}/actions/runs/{id}")),
+        _ => crate::env::get("CI_JOB_URL"),
+    }
+}
+
+/// `pondra approve [ID]`: what the plan does, as the node keeps it (`pondra.plans`), then the node accepts it (`POST /approve`,
+/// as `CALL approve`), as the approver's sign-in says: a plan that can't be shown isn't approved. Then `pondra apply` runs it.
+/// With no id, each plan that waits.
+async fn approve_env(at: &Where, id: Option<&str>, note: Option<String>) -> Result<(String, bool)> {
+    let dir = Path::new(&at.project);
+    let toml = read_toml(dir)?;
+    let env = env_of(at, &toml, dir)?;
+    let node = node(at, &toml, &env).await?;
+    let which = id.map_or("approved_by IS NULL".to_string(), |id| format!("id = '{}'", id.replace('\'', "''")));
+    let plans = node.sql(&format!("SELECT id, caller, commit, steps FROM pondra.plans WHERE {which} ORDER BY at")).await?;
+    let mut out = String::new();
+    for p in plans.as_array().into_iter().flatten() {
+        let git = p["commit"].as_str().map(|c| format!(" · git {}", shown(dir, c))).unwrap_or_default();
+        let steps: Vec<Value> = serde_json::from_str(p["steps"].as_str().unwrap_or("[]"))?;
+        out.push_str(&format!("{env}: plan {}{git} · asked by {}\n{}", p["id"].as_str().unwrap_or_default(), p["caller"].as_str().unwrap_or_default(), steps_text(&steps)));
+    }
+    let Some(id) = id else {
+        return Ok((if out.is_empty() { format!("{env}: no plan waits for an approval\n") } else { out }, true));
+    };
+    node.post("/approve", json!({"plan": id, "note": note})).await?;
+    out.push_str(&format!("{env}: plan {id} approved: pondra apply --env {env} runs it\n"));
+    Ok((out, true))
 }
 
 /// Asks an environment's node `rel` with the project's files, as `pondra plan` does (a database that is a clone is
@@ -1077,7 +1196,8 @@ async fn status_env(at: &Where) -> Result<(String, bool)> {
     let lines: Vec<Value> = st["lines"].as_array().cloned().unwrap_or_default();
     let refused: Vec<String> = serde_json::from_value(st["refused"].clone()).unwrap_or_default();
     let after = st["after"].as_u64().unwrap_or(0);
-    let git = commit(Path::new(&at.project)).map(|c| format!(" · git {c}")).unwrap_or_default();
+    let dir = Path::new(&at.project);
+    let git = commit(dir).map(|c| format!(" · git {}", shown(dir, &c))).unwrap_or_default();
     let mut out = format!("{head}{env}: {}{git}\n", if after == 0 { "first apply".to_string() } else { format!("after apply {after}") });
     out.push_str(&if lines.is_empty() { "  nothing differs: the database is the files\n".to_string() } else { status_text(&lines) });
     for r in &refused {
@@ -1194,7 +1314,7 @@ async fn watch_env(at: &Where, run: Run, applies: Option<usize>) -> Result<()> {
     let mut count = 0;
     loop {
         // (--fresh applies to the first apply only: a save never makes the database again)
-        apply_say(&target, Run { fresh: run.fresh && count == 0, ..run }).await;
+        apply_say(&target, Run { fresh: run.fresh && count == 0, ..run.clone() }).await;
         count += 1;
         if applies.is_some_and(|n| count >= n) || !settled(dir, &mut last).await {
             return Ok(());

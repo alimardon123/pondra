@@ -380,7 +380,7 @@ A user granted APPLY can apply to the database without being an admin, so a CI a
 token. APPLY is granted on the database alone, not on a schema or a table:
 
 ```sql norun
-GRANT APPLY ON DATABASE prod TO ci_prod;
+GRANT APPLY ON DATABASE prod TO ci_prod_sales;
 ```
 
 The project says which environment is protected, and the first apply to it protects the database once
@@ -414,11 +414,61 @@ lake |     false |           |
 A branch of a protected database isn't protected: `CREATE DATABASE dev CLONE prod` gives dev a database
 whose objects change as dev's own, and prod keeps its protection.
 
+## Approval before an apply
+
+A protected database can also wait for an approval. Its owner turns it on once:
+
+```sql norun
+ALTER DATABASE prod SET (approval = true);
+```
+
+From then on an apply on prod doesn't run at once. It makes the plan, keeps it, and answers with the plan's id and
+its steps, and nothing changes. The plan is kept with its files, under the id it has now. Someone who holds APPROVE
+on prod accepts it, and the apply runs:
+
+```sql norun
+-- An admin says who approves; APPROVE reads no rows
+GRANT APPROVE ON DATABASE prod TO leads;
+
+-- Someone of leads accepts the plan
+CALL approve('3f9c2a7b1e4d8c05', note => 'checked the orders change');
+
+-- It runs as it was kept, for whoever has APPLY
+CALL apply(plan => '3f9c2a7b1e4d8c05');
+```
+
+The same is `POST /approve {"plan": id, "note": "…"}` and then `POST /apply {"plan": id}`. The plan that runs is
+the one that was kept, with its files and its values as they were. A plan's id covers all of it: a changed file,
+`$value`, test or secret makes a new plan, and needs a new approval. An approval is spent by the apply it starts.
+If that apply fails, the next plan waits for an approval of its own, and the answer says so.
+
+On the command line it is the same. `pondra apply prod` prints the plan and exits with 3 while it waits, and nothing
+changes. `pondra approve --env prod` shows the plans that wait, `pondra approve ID --env prod` prints the plan it accepts, then `pondra apply prod` runs it as it was made.
+`--tag v1.2.0` and `--change PR-7` say what the release is (the tag defaults to the one git's HEAD is exactly at), and
+the CI job's link is recorded with them. `pondra apply prod --emergency "prod is down"` runs with no approval, for
+whoever runs the nodes, and records the reason.
+
+- Whoever makes a plan can't approve it when `(self_approval = false)` is set on the database.
+- A superuser without APPROVE is refused, as an admin is on a protected database without APPLY. Whoever runs the
+  nodes and an open lake approve as they apply.
+- `approval` turns `protected` on too, so lifting `protected` first is refused. `protected` alone needs no approval.
+- On a protected database an apply needs a commit: a tree with changes that aren't in one is refused. An emergency
+  apply (`kind = "emergency"` with a reason, from whoever runs the nodes) runs without an approval and is recorded
+  with its reason. Any other use of that kind is refused.
+- `pondra.plans` lists each kept plan, who made it, its steps and who approved it, and `pondra.applies` names the
+  plan, the kind, the tag, the change and the approver of each apply.
+
+Turning approval on for the first time moves the lake to format 39. Upgrade every node before you do it: a node from
+before reads the protection without its approval and would let an unapproved plan through. A lake that never turns
+it on keeps its format.
+
 ## Continuous integration
 
-`pondra ci init` sets up CI for the project in one command. It writes `.github/workflows/pondra.yml`,
-in which each pull request's database is made fresh from prod, applied, tested and compared; a merge
-applies `main` to test; and prod is applied once someone approves the `prod` environment:
+`pondra ci init` sets up CI for the project in one command. It writes `.github/workflows/pondra-sales.yml`
+(for a project named `sales`) at the root of the Git repository, in which each pull request's database is
+made fresh from prod, applied, tested and compared; a merge applies `main` to test; and prod is applied once
+someone approves the `sales-prod` environment. In a folder of a repository the file runs that folder's jobs
+only, for changes in it, so two projects in one repository each have their own file:
 
 ```yaml
 - run: pondra apply pr-${{ github.event.number }} --fresh
@@ -426,19 +476,41 @@ applies `main` to test; and prod is applied once someone approves the `prod` env
 ```
 
 It also protects prod in pondra.toml, makes the users CI signs in as with fresh tokens, and stores
-them in GitHub through `gh`. Without `gh` it prints them once. Running it again rotates the tokens.
+them in GitHub through `gh`. Without `gh` it prints them once. A user that has its token keeps it when you
+run it again, so the tokens already in GitHub keep working; `pondra ci init --rotate` makes new ones.
 
-- `ci` may clone the database your branches start from (`[branch] clone`, prod when none is named), for
-  the pull requests' databases. Its token is the repository's one secret.
-- `ci_test` may clone test's `clone`, and makes test, which it then owns. If you protect test too
+The users are named for the project (`sales` here), so two projects on one server never share one:
+
+- `ci_pr_sales` may clone the schemas the project's files name that the database your branches start from
+  has (`[branch] clone`, prod when none is named), plus `public`, for the pull requests' databases. Its token
+  is the repository's secret `PONDRA_DEV_TOKEN_SALES`. `ci init` prints which schemas those are, and it
+  names a schema the project uses that the database lacks, or a view that reads one outside the set.
+- `ci_test_sales` may clone test's `clone`, and makes test, which it then owns. If you protect test too
   (`protected = true`), it gets APPLY on test.
-- `ci_prod` may only apply to prod.
+- `ci_prod_sales` may only apply to prod.
 
 A pull request's job runs the workflow file from the pull request's own branch, with the repository's
-secrets. So test's and prod's tokens are secrets of GitHub environments named `test` and `prod`, which
-take jobs from `main` only. Prod's environment also waits for an approval: yours, or a team's with
+secrets. So test's and prod's tokens are secrets of GitHub environments named `sales-test` and `sales-prod`,
+which take jobs from `main` only. Prod's environment also waits for an approval: yours, or a team's with
 `--approvers org/team`. Once more than one person can push, whoever started the job can't approve it.
-A pull request can then reach only `ci`'s token, and with it neither test nor prod.
+A pull request can then reach only `ci_pr_sales`'s token, and with it neither test nor prod.
+
+What CI may clone, every author of a pull request may read: through SQL, and in the branch's own folder in
+the bucket. A pull request that uses a schema CI didn't clone is refused by its plan, and names the
+`ci init` that lets CI clone it. Views, `COPY` and tests over `files/…` don't work in a pull request's
+database, since its files aren't copied. Reviewers sign in to a pull request's database with a token of its
+maker, not as themselves. On a server started with `--python`, a pull request's code runs as the node's own
+user and can read what that user can: use a server of its own for branches there. Open pull requests'
+databases keep all of prod until they are made again.
+
+With `approval = true` under `[env.prod]`, prod's plans wait for an approval in Pondra instead
+(`GRANT APPROVE ON DATABASE prod TO …`): prod's job then stops with a notice, `pondra approve --env prod`
+approves the plan, and the job runs again. GitHub asks nobody, so the environment has no reviewers.
+
+If you ran `ci init` before this version, the users `ci`, `ci_test` and `ci_prod` are still there, and until
+you drop them every pull request can still clone prod. `ci init` names the ones it finds. Drop each once
+(`DROP USER ci`), and delete the old repository secret (`gh secret delete PONDRA_DEV_TOKEN`). Databases they
+made stay theirs: drop each once, and CI makes it again.
 
 ```bash norun
 pondra ci init

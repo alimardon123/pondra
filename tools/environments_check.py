@@ -907,7 +907,7 @@ def layout_b_check(bin, work, port):
     server and prints what to run there; run as printed (with a read-only key of prod's bucket), dev attaches prod
     READ_ONLY, and the next `pondra ci init` makes dev's CI user. Then the branches are made on dev from prod with
     that user's token. Proves: dev reads prod's bucket through the read-only key only (the gates count what reached
-    them); a branch made on dev is prod's rows and no file of prod's; ci_prod applies to prod; the dev token is
+    them); a branch made on dev is prod's rows and no file of prod's; ci_prod_sales applies to prod; the dev token is
     refused on prod."""
     from project_check import FAKE_GH, put  # (the stand-in for gh that project_check uses, and its file writer)
     prod_url, dev_url = f"http://127.0.0.1:{port + 40}", f"http://127.0.0.1:{port + 41}"
@@ -964,7 +964,7 @@ def layout_b_check(bin, work, port):
         link = next((s for s in printed if s.startswith("CREATE SECRET prod_link")), "")
         location = re.search(r"ATTACH '([^']+)'", attach)
         checks["pondra ci init on a dev server that doesn't attach prod: the statements to run there are printed, and no ci user is made there"] = \
-            len(printed) == 3 and f"• {dev_url} doesn't attach prod yet" in first and "ci on " not in first
+            len(printed) == 3 and f"• {dev_url} doesn't attach prod yet" in first and "ci_pr_sales on " not in first
 
         # Run as printed, with prod's read-only key and the read-only gate's endpoint in prod_read (across_check's prod_ro).
         read = f"CREATE SECRET prod_read (TYPE s3, KEY_ID 'test', SECRET 'test', REGION 'us-east-1', ENDPOINT '{ro_url}', URL_STYLE 'path', SCOPE '{location.group(1)}')" if location else ""
@@ -978,11 +978,11 @@ def layout_b_check(bin, work, port):
         checks["the statements printed for dev's server run there as printed (prod_read with the read-only key and endpoint filled in)"] = ran and bool(location)
 
         _, again = cli("ci", "init")
-        dev_tok = gh_given(gh_log, "secret", "set", "PONDRA_DEV_TOKEN")
-        checks["pondra ci init again: dev's server attaches prod, so ci is made there, and its token is PONDRA_DEV_TOKEN in gh"] = \
-            f"ci on {dev_url}" in again and bool(dev_tok) and dev_tok.startswith("pt_")
+        dev_tok = gh_given(gh_log, "secret", "set", "PONDRA_DEV_TOKEN_SALES")
+        checks["pondra ci init again: dev's server attaches prod, so ci_pr_sales is made there, and its token is PONDRA_DEV_TOKEN_SALES in gh"] = \
+            f"ci_pr_sales on {dev_url}" in again and bool(dev_tok) and dev_tok.startswith("pt_")
         granted = [(g, p.upper(), k, n) for g, p, k, n in rows(dev, "SELECT grantee, privilege, on_kind, on_name FROM pondra.grants")]
-        checks["ci holds CLONE on prod on dev's server, where prod is attached (pondra.grants)"] = ("ci", "CLONE", "database", "prod") in granted
+        checks["ci_pr_sales holds CLONE on prod on dev's server, where prod is attached (pondra.grants)"] = ("ci_pr_sales", "CLONE", "database", "prod") in granted
 
         # A pull request adds a view. Its branch is made on dev from prod with ci's token: prod's rows, and no file of
         # prod's bucket copied. (prod's rows go into its files first: a branch takes the log rows not yet in a file
@@ -1001,10 +1001,10 @@ def layout_b_check(bin, work, port):
             diff_code == 0 and "- `+` objects/sales/big.sql" in diffed and "Objects: prod can't" not in diffed or diffed[-800:]
 
         # prod: ci_prod applies the merged files; the dev token is refused there.
-        prod_tok = gh_given(gh_log, "secret", "set", "PONDRA_PROD_TOKEN", "--env", "prod")
+        prod_tok = gh_given(gh_log, "secret", "set", "PONDRA_PROD_TOKEN", "--env", "sales-prod")
         applied, _ = cli("apply", "prod", token=prod_tok, ok=None)
         big = rows(prod, "SELECT id FROM sales.big ORDER BY id", "prod")
-        checks["with PONDRA_PROD_TOKEN (ci_prod), pondra apply prod adds the view, which reads prod's rows"] = applied == 0 and big == [(2,)]
+        checks["with PONDRA_PROD_TOKEN (ci_prod_sales), pondra apply prod adds the view, which reads prod's rows"] = applied == 0 and big == [(2,)]
         refused, _ = cli("apply", "prod", token=dev_tok, ok=None)
         checks["with the dev token, pondra apply prod is refused"] = refused != 0
 
@@ -1145,6 +1145,95 @@ def sealed_later_check(bin, work, port, root):
         prod.stop()
 
 
+def limited_clone_check(bin, work, port, root):
+    """A clone limited to the schemas its maker may clone (`branch::limited`, `Share`): a user granted CLONE on one schema makes a
+    database that takes that schema and public, and none of another's: no row, file or code of hr is in the branch's folder or
+    readable there. Its untiered rows of the taken table come along (`fold_into`); the rows of the other schema not yet in files
+    (a small one and a big one, in the log) don't. Roles come with their grants on what came; a user who signs in doesn't."""
+    prod_dir, dev_dir = root + "/lprod", root + "/ldev"  # (the folder names are the databases' names)
+    env = {"PONDRA_PURGE_ROWS": "1"}
+    prod = Node(bin, prod_dir, port + 20, work, "--retain-secs", "1", env=env, token=False).start()
+
+    def rows(n, sql):
+        return [tuple(r.values()) for r in n.q(sql)]
+
+    def refused(n, sql):
+        try:
+            n.q(sql)
+            return ""
+        except Failed as e:
+            return str(e)
+
+    basic = "Basic " + base64.b64encode(b"ann:ann-password-1").decode()
+    checks = {}
+    prod.q("CREATE SCHEMA sales")
+    prod.q("CREATE TABLE sales.orders (id BIGINT, amount DOUBLE, note VARCHAR)")
+    prod.q("INSERT INTO sales.orders VALUES (1, 1.5, 'SALESMARK-1')")
+    prod.q("CREATE MATERIALIZED VIEW sales.by_note AS SELECT note, count(*) AS n FROM sales.orders GROUP BY note")
+    prod.q("CREATE SCHEMA hr")
+    prod.q("CREATE TABLE hr.pay (id BIGINT, note VARCHAR)")
+    prod.q("INSERT INTO hr.pay VALUES (1, 'HRMARK-small')")
+    prod.q("CREATE TABLE hr.big (id BIGINT, note VARCHAR)")
+    prod.q("INSERT INTO hr.big SELECT x, 'HRMARK-big-' || CAST(x AS VARCHAR) FROM generate_series(1, 200000) AS s(x)")
+    prod.q("CREATE USER ann PASSWORD 'ann-password-1'")
+    prod.q("GRANT CLONE ON SCHEMA sales TO ann")
+    prod.q("CREATE USER bob PASSWORD 'bob-password-1'")
+    prod.q("GRANT SELECT ON hr.pay TO bob")
+    prod.q("CREATE ROLE analyst")
+    prod.q("GRANT SELECT ON sales.orders TO analyst")
+    prod.q("GRANT SELECT ON hr.pay TO analyst")
+    prod.q("INSERT INTO sales.orders VALUES (2, 3.0, 'SALESMARK-2')")  # (untiered: in the log, not in files)
+
+    def marked(folder, mark):
+        """The files under `folder` that hold `mark`: as bytes, and inside each zstd frame of them (the catalog's segments and the
+        parquet files are zstd-compressed, so a plain search finds none of them)."""
+        import zstandard
+        magic, found = b"\x28\xb5\x2f\xfd", []
+        for k in keys(folder):
+            if not os.path.isfile(k):
+                continue
+            data = open(k, "rb").read()
+            texts, i = [data], data.find(magic)
+            while i >= 0:
+                try:
+                    texts.append(zstandard.ZstdDecompressor().stream_reader(data[i:]).read(64 << 20))
+                except zstandard.ZstdError:
+                    pass
+                i = data.find(magic, i + 1)
+            if any(mark.encode() in t for t in texts):
+                found.append(k)
+        return found
+
+    checks["control: prod's folder holds the small and the big hr markers (the search reads through the compression)"] = \
+        bool(marked(prod_dir, "HRMARK-big-777")) and bool(marked(prod_dir, "HRMARK-small"))
+    status, text = raw(port + 20, "POST", "/sql", "CREATE DATABASE ldev CLONE lprod", {"Authorization": basic})
+    checks["a user granted CLONE on one schema makes a branch of it (status %s)" % status] = status == 200
+    dev = Node(bin, dev_dir, port + 21, work, "--retain-secs", "1", env=env, token=False).start()
+    schemas = [r["name"] for r in dev.q("SHOW SCHEMAS")]
+    checks["…which takes that schema and public, and not hr: %s" % schemas] = "sales" in schemas and "hr" not in schemas
+    checks["control: the branch's folder holds sales' marker (the same search finds what is there)"] = bool(marked(dev_dir, "SALESMARK-1"))
+    checks["…its untiered rows of the taken table come along: %s" % rows(dev, "SELECT id, note FROM sales.orders ORDER BY id")] = \
+        rows(dev, "SELECT id FROM sales.orders ORDER BY id") == [(1,), (2,)]
+    dropped = refused(dev, "DROP TABLE sales.orders")
+    dev.q("INSERT INTO sales.orders VALUES (3, 1.0, 'SALESMARK-3')")
+    end = time.time() + 30
+    while (seen := rows(dev, "SELECT count(*) FROM sales.by_note") == [(3,)]) is False and time.time() < end:
+        time.sleep(0.3)
+    checks["…a materialized view of it goes on in the branch, and the table it reads can't be dropped from under it: %s" % dropped[:120]] = seen and "by_note" in dropped
+    refusal = refused(dev, "SELECT * FROM hr.pay")
+    checks["…and a read of a schema it didn't take fails"] = bool(refusal) and "hr" in refusal
+    leaked = marked(dev_dir, "HRMARK")
+    checks["no row of hr is in the branch's folder, in its log or its files, read as bytes: %s" % leaked] = leaked == []
+    checks["…and the taken table's rows are, as bytes too"] = bool(marked(dev_dir, "SALESMARK-2"))
+    roles = rows(dev, "SELECT on_name FROM pondra.grants WHERE grantee = 'analyst'")
+    checks["a role comes with its grants on what came only: %s" % roles] = roles == [("sales.orders",)]
+    users = [r[0] for r in rows(dev, "SELECT name FROM pondra.users")]
+    checks["a user who signs in isn't in the branch (bob), the maker is: %s" % users] = "bob" not in users and "ann" in users
+    dev.stop()
+    prod.stop()
+    return checks
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--new", default=os.path.join(HERE, "..", "target", "release", "pondra"), help="this build's binary")
@@ -1160,7 +1249,7 @@ def main():
     parts = [lambda: across_check(new, work, a.port)] if a.across else [
         lambda: environments_check(new, work, a.port, root), lambda: signed_in_check(new, work, a.port, root),
         lambda: protect_check(new, work, a.port, root), lambda: layout_b_check(new, work, a.port), lambda: owners_check(new, work, a.port, root),
-        lambda: sealed_later_check(new, work, a.port, root)]
+        lambda: sealed_later_check(new, work, a.port, root), lambda: limited_clone_check(new, work, a.port, root)]
     checks = {}
     try:
         for i, part in enumerate(parts):
