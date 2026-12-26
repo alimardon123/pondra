@@ -942,7 +942,13 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
     // `constraints::key_check`, as `txn::moved_keys` checks them on a node)
     let moves = stored.key_checked() && crate::txn::sets_key(&meta, &stmt);
     if moves {
-        moved_in_order(&table, &stored, &old, &new)?;
+        if let Err(e) = moved_in_order(lake, &table, &stored, &old, &new, upto).await {
+            // (a key that another row holds is said first, as `txn::moved_keys` says it)
+            if let Some(rows) = crate::rules::concat_conformed(&new)? {
+                crate::constraints::key_check(lake, &table, &stored, crate::rules::concat_conformed(&old)?.as_ref(), &rows, false).await?;
+            }
+            return Err(e);
+        }
     }
     let plain = plain || moves;
     if let crate::write::Stmt::Merge(m) = &stmt {
@@ -1895,9 +1901,10 @@ pub(crate) fn carry(pending: &mut Vec<Append>, table: &str, meta: &TableMeta, pr
 }
 
 /// A change of `table`, which has a SEQUENCE BY, that moves a row (`old` and `new` are its rows, known by `_row_id`) to a key
-/// whose row was the newer one by that order (`UPDATE t SET id = id + 1`): the table would go on showing the row that had the
-/// key, there and at its own new key, and the moved one nowhere. (An event that comes late moves no row: it is passed over.)
-pub(crate) fn moved_in_order(table: &str, stored: &TableMeta, old: &[RecordBatch], new: &[RecordBatch]) -> Result<()> {
+/// whose last row is the newer one by that order, one the change moves too (`UPDATE t SET id = id + 1`) or one deleted by now,
+/// whose record the table has as of `upto`: the table would go on showing the row that had the key, there and at its own new
+/// key, or none, and the moved one nowhere. (An event that comes late moves no row: it is passed over.)
+pub(crate) async fn moved_in_order(lake: &Lake, table: &str, stored: &TableMeta, old: &[RecordBatch], new: &[RecordBatch], upto: u64) -> Result<()> {
     let one = |b: &[RecordBatch]| crate::rules::concat_conformed(&b.iter().filter(|b| b.num_rows() > 0).cloned().collect::<Vec<_>>());
     let (Some(order), Some(there), Some(given)) = (&stored.order, one(old)?, one(new)?) else { return Ok(()) };
     use datafusion::arrow::array::AsArray;
@@ -1909,12 +1916,11 @@ pub(crate) fn moved_in_order(table: &str, stored: &TableMeta, old: &[RecordBatch
     let had: std::collections::HashMap<_, _> = keyed(&there)?.into_iter().collect();
     let moved: BooleanArray = keyed(&given)?.iter().map(|(id, key)| Some(id.is_some() && had.get(id).is_some_and(|k| k != key))).collect();
     let moved = datafusion::arrow::compute::filter_record_batch(&given, &moved)?;
-    let kept = newest(stored, &moved, Some(&there))?.0;
-    if !kept.contains(&false) {
+    if moved.num_rows() == 0 || !newest(stored, &moved, Some(&there))?.0.contains(&false) && !crate::constraints::newer_there(lake, table, stored, &moved, upto).await? {
         return Ok(());
     }
     let order = stored.name_of(order);
-    Err(crate::codes::coded("0A000", format!("{table} keeps each key's row with the greatest {order} (SEQUENCE BY), and a row moved to another's key has a smaller one than the row that had it: set {order} in the same UPDATE, to more than that row's")))
+    Err(crate::codes::coded("0A000", format!("{table} keeps each key's row with the greatest {order} (SEQUENCE BY), and a row moved to another key has a smaller one than the last row of that key: set {order} in the same UPDATE, to more than that row's")))
 }
 
 /// A keyed table's change as one batch for the log: its new versions, and the old rows whose key no new version has, marked
