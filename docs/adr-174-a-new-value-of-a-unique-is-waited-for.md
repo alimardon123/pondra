@@ -37,7 +37,9 @@ them, and an `UPDATE` or `MERGE` those it sets. A value a row had already takes 
 
 ## Measured
 
-@@TIMES
+INSERTs a second into a table of 20,000 rows with a key and a `UNIQUE` (before and after, 4 cores, the mean of two runs in turns): one client alone
+140 and 139, in a transaction 62 and 62; 8 clients alone 128 and 126, in a transaction 109 and 113. Between two runs of one program they
+differ by more.
 
 ## Checked
 
