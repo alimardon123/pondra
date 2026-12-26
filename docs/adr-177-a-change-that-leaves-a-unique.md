@@ -32,14 +32,21 @@ that value from the row meanwhile and gives it to another, the append brings it 
 lake's lock closes the table's gate first and waits for the appends in flight (ADR-067 §7, ADR-178). A loading door's rows, which replace
 a keyed table's by their key, did not, and now do for a table with a `UNIQUE`.
 
+## A few new values are looked for with no plan
+
+What may give a value asks whether the table has it. For up to 32 new values the node now looks in the columns it holds in memory
+(`constraints::kept_at_hand`, over the look of ADR-118), where it planned a join before: 8 of the 10 ms of
+an `INSERT`. Many values, a renamed column, a table whose rows run out, and columns not in memory yet are still a query's.
+
 ## Measured
 
 @@TIMES
 
 ## What stays
 
-An `INSERT` into a table with a `UNIQUE`, and an `UPDATE` that sets one to a new value, ask the table once a statement and go through
-its leader, as before.
+An `INSERT` into a table with a `UNIQUE`, and an `UPDATE` that sets one to a new value, go through the table's leader, as before. So does
+any change of a table whose rows run out (`ttl`): a row that ran out frees its value with no write, and an `UPDATE` in flight that had
+read it would bring the value back.
 
 ## Checked
 

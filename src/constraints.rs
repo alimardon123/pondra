@@ -358,7 +358,8 @@ async fn kept(lake: &Lake, table: &str, stored: &TableMeta, columns: &[String], 
     let Some(now) = read_as(lake, table, stored).await? else { return Ok(None) };
     let Some(lake_cols) = lake_names(&now, stored, columns)? else { return Ok(None) };
     let meta = stored.logical_ref();
-    if lake_cols == columns {
+    // (a table whose columns were renamed, or whose rows run out or are merged, is a query's to read: `serve::pointable`)
+    if lake_cols == columns && crate::serve::pointable(&now) {
         if let Some(found) = kept_at_hand(lake, table, &now.logical_ref(), &meta, columns, old, new, plain).await? {
             return Ok(found);
         }

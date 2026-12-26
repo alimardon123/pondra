@@ -497,7 +497,7 @@ impl Outcome {
 pub fn routed(meta: &TableMeta) -> bool { meta.enforced() || meta.looked_up || meta.taken_back }
 
 /// Do `src`'s rows go that way: a `routed` table's, but for a change that gives its UNIQUEs no value (`Src::keeps_uniques`).
-fn checked_there(meta: &TableMeta, src: &Src) -> bool { routed(meta) && (meta.looked_up || meta.taken_back || !src.keeps_uniques(meta)) }
+pub fn checked_there(meta: &TableMeta, src: &Src) -> bool { routed(meta) && (meta.looked_up || meta.taken_back || !src.keeps_uniques(meta)) }
 
 /// Rows `shape` made for a table's rules (the engine's `rules::Shaped`), with the rules they were shaped for: the log takes them
 /// without checking them again while the table's rules are the same (R9), and commits the rows their checks derived with them.

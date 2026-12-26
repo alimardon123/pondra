@@ -1215,7 +1215,7 @@ fn numeral(items: &[datafusion::sql::sqlparser::ast::SelectItem]) -> Option<(i64
 
 /// A table a key lookup answers without SQL: keyed, with no merge, no renamed or moved columns, no event-time order and no
 /// TTL (SQL answers those), and not tagged deprecated (a plan tells or refuses who reads one: `set::tell_checks`).
-fn pointable(meta: &TableMeta) -> bool {
+pub(crate) fn pointable(meta: &TableMeta) -> bool {
     crate::about::deprecated("", &meta.about).is_none() && !meta.key.is_empty() && meta.merge.is_empty() && !meta.mapped() && !meta.moved() && meta.order.is_none() && meta.ttl.is_none()
 }
 

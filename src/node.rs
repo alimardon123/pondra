@@ -23014,6 +23014,21 @@ mod tests {
             }
             let many = rows(&(100..200).map(|i| (i, Some("x"), Some(i), Some(i))).collect::<Vec<_>>());
             assert!(crate::constraints::kept_at_hand(lake, "t", &meta, &meta, &u, None, &many, true).await.unwrap().is_none(), "many rows: one query for all");
+            // (a column renamed since, and rows that run out, are a query's to read)
+            for sql in [
+                "CREATE TABLE r (id BIGINT PRIMARY KEY, mail TEXT UNIQUE)",
+                "INSERT INTO r VALUES (1, 'a')",
+                "ALTER TABLE r RENAME COLUMN mail TO email",
+                "CREATE TABLE e (id BIGINT PRIMARY KEY, u TEXT UNIQUE, at TIMESTAMP) WITH (ttl = 'at:60')",
+                "INSERT INTO e VALUES (1, 'a', TIMESTAMP '2020-01-01')",
+                "INSERT INTO e VALUES (2, 'a', now())",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            for sql in ["INSERT INTO r VALUES (2, 'a')", "INSERT INTO e VALUES (3, 'a', now())"] {
+                let e = run_sql(&app, &node, sql).await.unwrap_err();
+                assert_eq!(crate::codes::of(&e), "23505", "{sql}: {e:#}");
+            }
             marks.abort();
         }
         .await
