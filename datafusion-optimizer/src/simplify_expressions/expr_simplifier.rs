@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! Expression simplification API
 
@@ -217,15 +218,17 @@ impl ExprSimplifier {
         let guarantees_map: HashMap<&Expr, &NullableInterval> =
             self.guarantees.iter().map(|(k, v)| (k, v)).collect();
 
+        let mut has_transformed = false;
         if self.canonicalize {
-            expr = expr.rewrite(&mut Canonicalizer::new()).data()?
+            let canonical = expr.rewrite(&mut Canonicalizer::new())?;
+            has_transformed = canonical.transformed;
+            expr = canonical.data;
         }
 
         // Evaluating constants can enable new simplifications and
         // simplifications can enable new constant evaluation
         // see `Self::with_max_cycles`
         let mut num_cycles = 0;
-        let mut has_transformed = false;
         loop {
             let Transformed {
                 data, transformed, ..
@@ -244,9 +247,10 @@ impl ExprSimplifier {
             }
         }
         // shorten inlist should be started after other inlist rules are applied
-        expr = expr.rewrite(&mut shorten_in_list_simplifier).data()?;
+        let shortened = expr.rewrite(&mut shorten_in_list_simplifier)?;
+        has_transformed |= shortened.transformed;
         Ok((
-            Transformed::new_transformed(expr, has_transformed),
+            Transformed::new_transformed(shortened.data, has_transformed),
             num_cycles,
         ))
     }

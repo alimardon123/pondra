@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! [`EliminateLimit`] eliminates `LIMIT` when possible
 use crate::optimizer::ApplyOrder;
@@ -78,7 +79,10 @@ impl OptimizerRule for EliminateLimit {
                     // If fetch is `None` and skip is 0, then Limit takes no effect and
                     // we can remove it. Its input also can be Limit, so we should apply again.
                     #[expect(clippy::used_underscore_binding)]
-                    return self.rewrite(Arc::unwrap_or_clone(limit.input), _config);
+                    let mut input =
+                        self.rewrite(Arc::unwrap_or_clone(limit.input), _config)?;
+                    input.transformed = true;
+                    return Ok(input);
                 }
                 Ok(Transformed::no(LogicalPlan::Limit(limit)))
             }
