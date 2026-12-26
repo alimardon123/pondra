@@ -378,12 +378,17 @@ impl DictEncoder {
         self.variable_length_bytes += word[0] as u32 as i64;
     }
 
-    /// The least and the greatest value of the page under way: of its places in the dictionary, each looked at once.
+    /// The least and the greatest value of the page under way: of its places in the dictionary, each looked at once where the
+    /// dictionary isn't many times the page.
     fn range(&self) -> Option<(ByteArray, ByteArray)> {
-        let mut used = vec![false; self.storage.values.len()];
-        self.indices.iter().for_each(|i| used[*i as usize] = true);
-        let of = |place: usize| self.storage.get(place as u64);
-        let (min, max) = least_and_most(used.iter().enumerate().filter(|(_, used)| **used).map(|(place, _)| of(place)))?;
+        let of = |place: u64| self.storage.get(place);
+        let (min, max) = if self.indices.len() < self.storage.values.len() / 8 {
+            least_and_most(self.indices.iter().map(|i| of(*i)))
+        } else {
+            let mut used = vec![false; self.storage.values.len()];
+            self.indices.iter().for_each(|i| used[*i as usize] = true);
+            least_and_most(used.iter().enumerate().filter(|(_, used)| **used).map(|(place, _)| of(place as u64)))
+        }?;
         Some((min.to_vec().into(), max.to_vec().into()))
     }
 

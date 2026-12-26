@@ -24,7 +24,9 @@ use std::ops::Range;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Decimal128Type;
 use arrow_array::Array;
+use arrow_schema::DataType;
 
+use crate::arrow::schema::decimal_length_from_precision;
 use crate::basic::Encoding;
 use crate::bloom_filter::Sbbf;
 use crate::column::writer::encoder::{ColumnValueEncoder, DataPageValues, DictionaryPage, create_bloom_filter};
@@ -141,14 +143,24 @@ impl ColumnValueEncoder for DecimalEncoder {
             return Err(general_err!("A column of decimals was given {} values", values.data_type()));
         };
         let values = values.values();
+        // (a number of more digits than its type has, which Arrow lets in, is the one its bytes say)
+        let cut = 8 * (16 - self.width);
+        let of = |v: i128| v << cut >> cut;
         self.count += indices.len();
         let first = indices.first().copied().unwrap_or(0);
         let run = indices.iter().enumerate().fold(true, |all, (i, idx)| all & (*idx == first + i));
         match values.get(first..first + indices.len()) {
-            Some(run_of) if run => self.put(run_of.iter().copied()),
-            _ => self.put(indices.iter().map(|idx| values[*idx])),
+            Some(run_of) if run => self.put(run_of.iter().map(|v| of(*v))),
+            _ => self.put(indices.iter().map(|idx| of(values[*idx]))),
         }
         Ok(())
+    }
+
+    fn count_values_within_byte_budget_gather(values: &Self::Values, indices: &[usize], byte_budget: usize) -> Option<usize> {
+        let DataType::Decimal128(precision, _) = values.data_type() else {
+            return None;
+        };
+        Some((byte_budget / decimal_length_from_precision(*precision) + 1).min(indices.len()))
     }
 
     fn num_values(&self) -> usize {
@@ -170,7 +182,7 @@ impl ColumnValueEncoder for DecimalEncoder {
 
     fn estimated_data_page_size(&self) -> usize {
         match &self.dictionary {
-            Some(d) => 1 + RleEncoder::max_buffer_size(d.bit_width(), d.places.len()),
+            Some(d) => RleEncoder::max_buffer_size(d.bit_width(), d.places.len()),
             None => self.plain.len(),
         }
     }

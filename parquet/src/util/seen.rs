@@ -60,7 +60,7 @@ pub(crate) struct Seen<W> {
 
 impl<W: Word> Default for Seen<W> {
     fn default() -> Self {
-        Self { slots: vec![(W::default(), NONE); 1024], held: 0, shift: u64::BITS - 10, by: two_random() }
+        Self { slots: vec![(W::default(), NONE); 64], held: 0, shift: u64::BITS - 6, by: two_random() } // (a wide table has many columns)
     }
 }
 
