@@ -1989,7 +1989,7 @@ impl VisitorMut for Friendly {
             false => Vec::new(),
         };
         let of = if from.is_empty() { from.clone() } else { format!(" FROM {from}") };
-        let starred = value_stars(s).map(|(e, _)| {
+        let starred = value_stars(s).map(|e| {
             let probe = self.asks.over(format!("SELECT * FROM (SELECT {} AS s{of}) AS q LIMIT 0", crate::text::print(e)));
             self.asks.ask(|| Ask::Columns(probe)).unwrap_or_default()
         }).collect();
