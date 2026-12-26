@@ -92,6 +92,7 @@ records catalog
 replica catalog
 scan catalog
 narrow catalog
+lanes catalog
 packed_rows catalog
 sketch catalog
 store catalog
