@@ -3123,12 +3123,7 @@ pub(crate) async fn as_scan(work: &Work) -> Result<(Option<Touched>, bool)> {
         Work::On(new) => return Ok((None, new.iter().all(|b| b.num_rows() == 0))),
         Work::Top(t, _) if t.by.is_empty() => return Ok((None, false)),
         // (no key is there twice: 2 million of them were made distinct at every step beside a load, 0.2 to 2 s)
-        Work::Top(t, added) if t.one_a_key() => added.iter().map(|b| {
-            let b = b.project(&t.by.iter().map(|k| b.schema().index_of(k)).collect::<Result<Vec<_>, _>>()?)?;
-            // (with its mark: a JSONB's keys `1.0` and `1` are one)
-            let named = |(i, f): (usize, &Arc<Field>)| f.as_ref().clone().with_name(format!("__k{i}")).with_nullable(true);
-            Ok(RecordBatch::try_new(Arc::new(Schema::new(b.schema().fields().iter().enumerate().map(named).collect::<Vec<_>>())), b.columns().to_vec())?)
-        }).collect::<Result<Vec<_>>>()?,
+        Work::Top(t, added) if t.one_a_key() => added.iter().map(|b| as_keys(&t.by, b)).collect::<Result<Vec<_>>>()?,
         Work::Top(t, added) => distinct_keys(&t.by, added).await?,
         Work::Counted(c, came) => distinct_keys(&c.by, came).await?,
     };
@@ -3146,14 +3141,16 @@ pub(crate) async fn as_scan(work: &Work) -> Result<(Option<Touched>, bool)> {
     Ok((scanned, none))
 }
 
+/// The columns `by` of `rows` as a run's touched keys are named, each with its mark (a JSONB's `1.0` and `1` are one key).
+fn as_keys(by: &[String], rows: &RecordBatch) -> Result<RecordBatch> {
+    let b = rows.project(&by.iter().map(|k| rows.schema().index_of(k)).collect::<Result<Vec<_>, _>>()?)?;
+    let fields = b.schema().fields().iter().enumerate().map(|(i, f)| f.as_ref().clone().with_name(format!("__k{i}")).with_nullable(true)).collect::<Vec<_>>();
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), b.columns().to_vec())?)
+}
+
 /// The keys `by` of `rows`, each once, as a run's touched ones are named.
 async fn distinct_keys(by: &[String], rows: &[RecordBatch]) -> Result<Vec<RecordBatch>> {
-    let named = |b: &RecordBatch| -> Result<RecordBatch> {
-        let b = b.project(&by.iter().map(|k| b.schema().index_of(k)).collect::<Result<Vec<_>, _>>()?)?;
-        let fields = b.schema().fields().iter().enumerate().map(|(i, f)| Field::new(format!("__k{i}"), f.data_type().clone(), true)).collect::<Vec<_>>();
-        Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), b.columns().to_vec())?)
-    };
-    let rows = rows.iter().filter(|b| b.num_rows() > 0).map(named).collect::<Result<Vec<_>>>()?;
+    let rows = rows.iter().filter(|b| b.num_rows() > 0).map(|b| as_keys(by, b)).collect::<Result<Vec<_>>>()?;
     Ok(SessionContext::new().read_batches(rows)?.distinct()?.collect().await?)
 }
 
