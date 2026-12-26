@@ -738,7 +738,7 @@ class Frame:
     def _statement(self):
         """Is this a statement rather than a query (`EXPLAIN …`, `SHOW …`)? It runs as it is:
         nothing can be built on it."""
-        return re.match(r"(?is)\s*(?:(?:--[^\n]*\n|/\*.*?\*/)\s*)*(EXPLAIN|SHOW|DESCRIBE|SUMMARIZE)\b", self._query) is not None and not self._ctes
+        return re.match(r"(?is)\s*(?:(?:--[^\n]*\n|/\*.*?\*/)\s*)*(EXPLAIN|SHOW|DESCRIBE|DESC|SUMMARIZE)\b", self._query) is not None and not self._ctes
 
     def _first(self, n):
         return self if self._statement() or self._measures() == "cut" else self.limit(n)
@@ -750,9 +750,9 @@ class Frame:
 
     @property
     def schema(self):
-        """Its columns and their types (a pyarrow schema): the statement planned, not run."""
+        """Its columns and their types (a pyarrow schema): the query planned, not run (a statement, `SHOW …`, is run)."""
         if self._schema is None:
-            self._schema = self._step(lambda r: f"SELECT * FROM {r} LIMIT 0").collect().schema
+            self._schema = (self if self._statement() else self._step(lambda r: f"SELECT * FROM {r} LIMIT 0")).collect().schema
         return self._schema
 
     @property

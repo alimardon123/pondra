@@ -1,0 +1,346 @@
+# Rows locked in a part of a statement, and rows passed over where others hold them (`FOR UPDATE SKIP LOCKED`), as the job
+# queues of Postgres send them: Oban, River, Graphile Worker, pg-boss, Solid Queue, Delayed Job, Laravel, and by hand. Here one
+# session alone asks, so nothing is held by another. Each answer is Postgres 16's.
+statement ok
+CREATE TABLE qr_jobs (id BIGINT PRIMARY KEY, queue TEXT, state TEXT DEFAULT 'new', priority INT DEFAULT 0, attempt INT DEFAULT 0, max_attempts INT DEFAULT 20, run_at TIMESTAMP DEFAULT '2026-01-01 00:00:00', by_whom TEXT)
+
+statement ok
+CREATE TABLE qr_done (id BIGINT, state TEXT)
+
+statement ok
+DELETE FROM qr_jobs
+
+statement ok
+INSERT INTO qr_jobs (id, queue, priority) SELECT i, CASE WHEN i % 4 = 0 THEN 'mail' ELSE 'main' END, i % 3 FROM generate_series(1, 12) AS s (i)
+
+# a SELECT of its own: Solid Queue, Laravel, Django and SQLAlchemy
+query II
+SELECT "qr_jobs"."id", "qr_jobs"."priority" FROM "qr_jobs" WHERE "qr_jobs"."queue" = 'main' ORDER BY "qr_jobs"."priority" ASC, "qr_jobs"."id" ASC LIMIT 3 FOR UPDATE SKIP LOCKED
+----
+3 0
+6 0
+9 0
+
+query IT
+select id, queue from qr_jobs where queue = 'mail' and state = 'new' order by id asc limit 1 FOR UPDATE SKIP LOCKED
+----
+4 mail
+
+query I
+SELECT id FROM qr_jobs WHERE id = 5 FOR UPDATE SKIP LOCKED
+----
+5
+
+query I
+SELECT id FROM qr_jobs WHERE id = 50 FOR UPDATE SKIP LOCKED
+----
+
+query I
+SELECT id FROM qr_jobs ORDER BY id DESC LIMIT 2 OFFSET 1 FOR SHARE SKIP LOCKED
+----
+11
+10
+
+query I
+SELECT id FROM qr_jobs ORDER BY id OFFSET 10 FOR UPDATE SKIP LOCKED
+----
+11
+12
+
+query I
+SELECT id FROM qr_jobs AS j ORDER BY id FETCH FIRST 2 ROWS ONLY FOR NO KEY UPDATE OF j SKIP LOCKED
+----
+1
+2
+
+# the lock clause before the page
+query I
+SELECT id FROM qr_jobs WHERE priority = 1 ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 2
+----
+1
+4
+
+query I
+SELECT id FROM qr_jobs WHERE priority = 1 ORDER BY id FOR UPDATE LIMIT 2 OFFSET 1
+----
+4
+7
+
+query I
+SELECT id FROM qr_jobs WHERE priority = 1 ORDER BY id FOR KEY SHARE OF qr_jobs NOWAIT OFFSET 3
+----
+10
+
+query I
+SELECT id FROM qr_jobs ORDER BY id LIMIT 2::integer FOR UPDATE SKIP LOCKED
+----
+1
+2
+
+query I
+SELECT id FROM qr_jobs ORDER BY id LIMIT 0 FOR UPDATE SKIP LOCKED
+----
+
+query I
+SELECT id FROM qr_jobs WHERE id > 10 ORDER BY id LIMIT NULL FOR UPDATE SKIP LOCKED
+----
+11
+12
+
+statement error 2201W
+SELECT id FROM qr_jobs ORDER BY id LIMIT -1 FOR UPDATE SKIP LOCKED
+
+statement error 2201X
+SELECT id FROM qr_jobs ORDER BY id OFFSET -1 FOR UPDATE SKIP LOCKED
+
+# Oban
+query ITI
+WITH "subset" AS MATERIALIZED (SELECT sj0."id" AS "id" FROM "qr_jobs" AS sj0 WHERE (sj0."state" = 'new') AND (sj0."queue" = 'main') AND (sj0."attempt" < sj0."max_attempts") ORDER BY sj0."priority", sj0."run_at", sj0."id" LIMIT 1 FOR UPDATE SKIP LOCKED) UPDATE "qr_jobs" AS j0 SET "state" = 'executing', "by_whom" = 'node_1', "attempt" = j0."attempt" + 1 FROM "subset" AS f1 WHERE (j0."id" = f1."id") AND (j0."attempt" < j0."max_attempts") RETURNING j0."id", j0."state", j0."attempt"
+----
+3 executing 1
+
+# River
+query ITI
+WITH locked_jobs AS (SELECT * FROM qr_jobs WHERE state = 'new' AND queue = 'main' ORDER BY priority ASC, run_at ASC, id ASC LIMIT 1::integer FOR UPDATE SKIP LOCKED) UPDATE qr_jobs SET state = 'running', attempt = qr_jobs.attempt + 1 FROM locked_jobs WHERE qr_jobs.id = locked_jobs.id RETURNING qr_jobs.id, qr_jobs.state, qr_jobs.attempt
+----
+6 running 1
+
+# Graphile Worker and pg-boss
+query IT
+with j as (select jobs.queue, jobs.priority, jobs.run_at, jobs.id from qr_jobs as jobs where jobs.state = 'new' and run_at <= '2026-06-01' order by priority asc, run_at asc, id asc limit 1 for update skip locked) update qr_jobs as jobs set attempt = jobs.attempt + 1, state = 'locked' from j where jobs.id = j.id returning jobs.id, jobs.state
+----
+9 locked
+
+query II
+WITH next as (SELECT id FROM qr_jobs WHERE queue = 'main' AND state < 'zzz' AND state = 'new' ORDER BY priority desc, run_at, id LIMIT 1 FOR UPDATE SKIP LOCKED) UPDATE qr_jobs j SET state = 'active', attempt = CASE WHEN by_whom IS NOT NULL THEN attempt + 1 ELSE attempt END FROM next WHERE queue = 'main' AND j.id = next.id RETURNING j.id, j.attempt
+----
+2 0
+
+# Delayed Job, and by hand
+query IT
+UPDATE "qr_jobs" SET state = 'locked', by_whom = 'host_1' WHERE id IN (SELECT "qr_jobs"."id" FROM "qr_jobs" WHERE ((run_at <= '2026-06-01 00:00:00' AND state = 'new') OR by_whom = 'host_1') ORDER BY priority ASC, run_at ASC, id ASC LIMIT 1 FOR UPDATE) RETURNING id, by_whom
+----
+12 host_1
+
+query I
+DELETE FROM qr_jobs WHERE id = (SELECT id FROM qr_jobs WHERE state = 'new' ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING id
+----
+1
+
+query I
+DELETE FROM qr_jobs USING (SELECT id FROM qr_jobs WHERE state = 'new' ORDER BY id DESC LIMIT 1 FOR UPDATE SKIP LOCKED) q WHERE q.id = qr_jobs.id RETURNING qr_jobs.id
+----
+11
+
+query ITI
+SELECT id, state, attempt FROM qr_jobs ORDER BY id
+----
+2 active 0
+3 executing 1
+4 new 0
+5 new 0
+6 running 1
+7 new 0
+8 new 0
+9 locked 1
+10 new 0
+12 locked 0
+
+statement ok
+DELETE FROM qr_jobs
+
+statement ok
+INSERT INTO qr_jobs (id, queue, priority) SELECT i, CASE WHEN i % 4 = 0 THEN 'mail' ELSE 'main' END, i % 3 FROM generate_series(1, 12) AS s (i)
+
+# in a transaction, with what comes before and after it
+statement ok
+BEGIN
+
+statement ok
+UPDATE qr_jobs SET priority = 9 WHERE id = 3
+
+query II
+SELECT id, priority FROM qr_jobs WHERE queue = 'main' ORDER BY priority DESC, id LIMIT 2 FOR UPDATE SKIP LOCKED
+----
+3 9
+2 2
+
+statement ok
+INSERT INTO qr_jobs (id, queue) VALUES (20, 'mine')
+
+query I
+SELECT id FROM qr_jobs WHERE queue = 'mine' OR id = 1 ORDER BY id FOR UPDATE SKIP LOCKED
+----
+1
+20
+
+query I
+WITH mine AS (SELECT id FROM qr_jobs WHERE id > 11 ORDER BY id FOR UPDATE), gone AS (DELETE FROM qr_jobs USING mine WHERE qr_jobs.id = mine.id RETURNING qr_jobs.id) SELECT count(*) FROM gone
+----
+2
+
+query I
+SELECT count(*) FROM qr_jobs
+----
+11
+
+statement ok
+ROLLBACK
+
+query II
+SELECT count(*), max(priority) FROM qr_jobs
+----
+12 2
+
+# a row as it was beside the row as it is, and what a part before a write read
+query ITT
+WITH was AS (SELECT id, state FROM qr_jobs WHERE id = 7 FOR UPDATE), now AS (UPDATE qr_jobs SET state = 'done' FROM was WHERE qr_jobs.id = was.id RETURNING qr_jobs.id, qr_jobs.state) SELECT now.id, was.state, now.state FROM was JOIN now ON was.id = now.id
+----
+7 new done
+
+query ITT
+WITH was AS (SELECT id, state FROM qr_jobs WHERE id = 8), now AS (UPDATE qr_jobs SET state = 'done' WHERE id = 8 RETURNING id, state) SELECT now.id, was.state, now.state FROM was JOIN now ON was.id = now.id
+----
+8 new done
+
+query I
+WITH moved AS (DELETE FROM qr_jobs WHERE id IN (SELECT id FROM qr_jobs WHERE state = 'done' ORDER BY id FOR UPDATE SKIP LOCKED) RETURNING id, state), kept AS (INSERT INTO qr_done SELECT * FROM moved RETURNING id) SELECT count(*) FROM kept
+----
+2
+
+query IT
+SELECT * FROM qr_done ORDER BY id
+----
+7 done
+8 done
+
+# a lock in a query's own parts: a derived table, a column list, a CTE read twice, one read by none, two locks
+query I
+SELECT sum(id) FROM (SELECT id FROM qr_jobs WHERE queue = 'main' ORDER BY id LIMIT 3 FOR UPDATE) AS x
+----
+6
+
+query II
+WITH l (k, p) AS (SELECT id, priority FROM qr_jobs ORDER BY id LIMIT 2 FOR UPDATE) SELECT k, p FROM l ORDER BY k DESC
+----
+2 2
+1 1
+
+query II
+WITH l AS (SELECT id FROM qr_jobs ORDER BY id LIMIT 3 FOR UPDATE SKIP LOCKED) SELECT (SELECT min(id) FROM l), (SELECT max(id) FROM l)
+----
+1 3
+
+query I
+WITH l AS (SELECT 1 / (id - id) AS x FROM qr_jobs FOR UPDATE) SELECT 1
+----
+1
+
+query I
+SELECT id FROM qr_jobs WHERE id IN (SELECT id + 1 FROM qr_jobs WHERE id < 3 FOR SHARE) ORDER BY id FOR UPDATE
+----
+2
+3
+
+query I
+WITH c AS (SELECT 2 AS id) SELECT * FROM c FOR UPDATE
+----
+2
+
+query I
+WITH c AS (SELECT 2 AS id) SELECT qr_jobs.id FROM qr_jobs WHERE id IN (SELECT id FROM c) FOR UPDATE
+----
+2
+
+query I
+SELECT id FROM qr_jobs WHERE id = (SELECT max(x.id) FROM (SELECT id FROM qr_jobs WHERE id < 5 FOR UPDATE) x) FOR UPDATE
+----
+4
+
+statement ok
+INSERT INTO qr_done SELECT id, state FROM qr_jobs WHERE id < 3 ORDER BY id FOR UPDATE
+
+query IT
+SELECT * FROM qr_done ORDER BY id
+----
+1 new
+2 new
+7 done
+8 done
+
+# a table with no key
+statement ok
+INSERT INTO qr_done SELECT i, 'new' FROM generate_series(30, 34) AS s (i)
+
+query I
+DELETE FROM qr_done WHERE id = (SELECT id FROM qr_done WHERE state = 'new' ORDER BY id DESC LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id
+----
+34
+
+query I
+WITH n AS (SELECT id FROM qr_done WHERE state = 'new' ORDER BY id DESC LIMIT 2 FOR UPDATE SKIP LOCKED), u AS (UPDATE qr_done SET state = 'on' FROM n WHERE qr_done.id = n.id RETURNING qr_done.id) SELECT sum(id) FROM u
+----
+65
+
+query IT
+SELECT * FROM qr_done WHERE id > 20 ORDER BY id
+----
+30 new
+31 new
+32 on
+33 on
+
+# a CTE that has its table's name, and a page before an INSERT's own clauses
+query I
+WITH qr_done AS (SELECT id FROM qr_done WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) SELECT id FROM qr_done
+----
+1
+
+query IT
+WITH n AS (SELECT id FROM qr_done WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) UPDATE qr_done AS d SET state = 'off' FROM n WHERE d.id = n.id RETURNING d.id, d.state
+----
+1 off
+
+query I
+INSERT INTO qr_done SELECT id + 100, state FROM qr_done WHERE id > 20 ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 2 RETURNING id
+----
+130
+131
+
+query I
+INSERT INTO qr_jobs (id, queue) SELECT id, 'main' FROM qr_jobs ORDER BY id FOR UPDATE LIMIT 2 ON CONFLICT (id) DO NOTHING RETURNING id
+----
+
+# what is wrong is said
+statement error 42703
+SELECT id FROM qr_jobs WHERE nope = 1 FOR UPDATE SKIP LOCKED
+
+statement error 42P01
+UPDATE qr_jobs SET state = 'x' WHERE id IN (SELECT id FROM qr_none FOR UPDATE)
+
+statement error 0A000
+SELECT count(*) FROM qr_jobs FOR UPDATE SKIP LOCKED
+
+statement error 0A000
+SELECT DISTINCT queue FROM qr_jobs FOR UPDATE SKIP LOCKED
+
+statement error 0A000
+SELECT queue FROM qr_jobs GROUP BY queue FOR UPDATE SKIP LOCKED
+
+statement error 0A000
+SELECT id FROM qr_jobs UNION SELECT id FROM qr_done FOR UPDATE SKIP LOCKED
+
+statement ok
+BEGIN READ ONLY
+
+statement error 25006
+WITH l AS (SELECT id FROM qr_jobs FOR UPDATE) SELECT * FROM l
+
+statement ok
+ROLLBACK
+
+statement ok
+DROP TABLE qr_jobs
+
+statement ok
+DROP TABLE qr_done
