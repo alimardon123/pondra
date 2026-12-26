@@ -17210,6 +17210,164 @@ mod tests {
         .await
     }
 
+    /// The entry of `table`.
+    async fn entry_of(lake: &crate::store::Lake, table: &str) -> crate::store::TableMeta { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(table)).await.unwrap().unwrap() }
+
+    /// REINDEX (ADR-139) copies each file from before an index with what it builds, and nothing else changes: the rows, their ids and
+    /// versions, their order in the file, each file's place in its table (`ord`, `whole`, part). A plain table with rows deleted by
+    /// position, one cut in parts, one in the order of a column, and a keyed one with updated and deleted keys, whose past reads as it
+    /// did. A second REINDEX copies nothing (invariant 604: a column of hashes, which gets no lists, neither), and so does one of
+    /// a table whose files were all written since.
+    #[tokio::test]
+    async fn reindex_gives_the_files_there_already_what_an_index_builds() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let lake = app.lake.clone();
+            lake.cat.keep_records().await.unwrap();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move { run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            for (t, made) in [
+                ("plain", "(id BIGINT, c TEXT, h TEXT, p BIGINT)"),
+                ("parts", "(id BIGINT, c TEXT, h TEXT, p BIGINT) WITH (partition_by = 'p')"),
+                ("sorted", "(id BIGINT, c TEXT, h TEXT, p BIGINT) WITH (cluster_by = 'p, id')"),
+                ("keyed", "(id BIGINT PRIMARY KEY, c TEXT, h TEXT, p BIGINT)"),
+                ("told", "(id BIGINT PRIMARY KEY, c TEXT, h TEXT, p BIGINT) WITH (publish = 'delta')"), // (compacted whole instead)
+            ] {
+                let keyed = matches!(t, "keyed" | "told");
+
+                run(format!("CREATE TABLE {t} {made}")).await;
+                let hashes = (0..16).map(|i| format!("md5('{i}' || value)")).collect::<Vec<_>>().join(" || ' ' || "); // (over a MB of them a file)
+                for k in 0..3 {
+                    let from = if keyed { k * 2500 } else { k * 5000 }; // (a keyed table's files hold some keys twice)
+                    run(format!("INSERT INTO {t} SELECT value, 'word' || value || ' in file {k}', {hashes}, value % 2 FROM range({from}, {from} + 5000){}", if keyed { " ON CONFLICT (id) DO UPDATE SET c = excluded.c, h = excluded.h, p = excluded.p" } else { "" })).await;
+                    app.tier(0, false).await.unwrap();
+                }
+                let then = lake.visible();
+                run(format!("DELETE FROM {t} WHERE id % 100 = 7")).await;
+                app.tier(0, false).await.unwrap();
+                let me = app.members.me().to_string();
+                crate::tier::purge(&lake, t, std::slice::from_ref(&me), &me, 0, true).await.unwrap();
+                let was = entry_of(&lake, t).await;
+                assert!(was.files.len() >= 3, "{t}: {} files", was.files.len());
+                assert!(keyed || was.files.iter().any(|f| f.deleted > 0), "{t}: rows deleted by position");
+                run(format!("CREATE INDEX {t}_id ON {t} (p)")).await;
+                run(format!("CREATE INDEX {t}_c ON {t} USING gin (c gin_trgm_ops, h gin_trgm_ops)")).await;
+                let all = format!("SELECT id, c, md5(h), p, _row_id, _version, _updated_at FROM {t} ORDER BY id");
+                let past = format!("SELECT id, c, p, _version FROM {t} AT (VERSION => {then}) ORDER BY id");
+                let (rows, before) = (run(all.clone()).await, if t == "told" { String::new() } else { run(past.clone()).await });
+                for f in &was.files {
+                    assert!(words_in(&lake, &f.path).await.is_empty() && (t == "sorted" || !blooms_in(&lake, &f.path).await.contains(&"p".to_string())), "{t}: written before the index");
+                }
+                let out = app.reindex(t, false).await.unwrap();
+                assert_eq!((out["reindexed"].as_str(), out["rewritten"].as_u64()), (Some(t), Some(was.files.len() as u64)), "{out}");
+                let now = entry_of(&lake, t).await;
+                for f in &now.files {
+                    assert_eq!(words_in(&lake, &f.path).await, ["c"], "{t}: c's lists");
+                    assert!(f.words.contains(&"c".to_string()) && (f.rows < 5000 || f.words.len() == 1), "{t}: its entry names them, and none of a MB of hashes: {:?}", f.words);
+                    assert!(blooms_in(&lake, &f.path).await.contains(&"p".to_string()), "{t}: p's filter");
+                }
+                let place = |m: &crate::store::TableMeta| {
+                    let mut all: Vec<_> = m.files.iter().map(|f| (f.ord, f.part.clone(), f.spec, f.whole, f.rows - f.deleted)).collect();
+                    all.sort();
+                    all
+                };
+                assert!(run(all).await == rows, "{t}: the same rows");
+                if t != "told" {
+                    assert_eq!(place(&now), place(&was), "{t}: one file for one, in its place");
+                    assert!(run(past).await == before, "{t}: the same past");
+                }
+                assert_eq!(app.reindex(t, false).await.unwrap()["rewritten"], 0, "{t}: nothing left to do");
+                assert_eq!(app.reindex(&format!("{t}_c"), true).await.unwrap()["rewritten"], 0, "{t}: nor for one index");
+            }
+            // (what it says where there is nothing to build, or no such thing)
+            for (sql, says) in [
+                ("CREATE TABLE none (id BIGINT, d DATE)", ""),
+                ("INSERT INTO none VALUES (1, DATE '2026-01-01')", ""),
+            ] {
+                assert!(run(sql.into()).await.contains(says));
+            }
+            assert_eq!(app.reindex("none", false).await.unwrap()["notice"], "table \"none\" has no indexes to reindex");
+            run("CREATE INDEX none_d ON none (d)".into()).await;
+            assert_eq!(app.reindex("none_d", true).await.unwrap()["notice"], "nothing is built for d: its ranges already skip by it");
+            assert!(app.reindex("keyed_pkey", true).await.unwrap()["notice"].as_str().unwrap().contains("constraint"));
+            run("CREATE VIEW seen AS SELECT * FROM none".into()).await;
+            for (sql, code) in [
+                ("REINDEX TABLE nowhere", "42P01"), ("REINDEX INDEX nowhere", "42P01"), ("REINDEX TABLE seen", "42809"), ("REINDEX nowhere", "42601"),
+                ("REINDEX (FAST) TABLE none", "42601"), ("REINDEX (TABLESPACE x) TABLE none", "0A000"), ("REINDEX DATABASE d", "0A000"), ("REINDEX TABLE none none", "42601"),
+            ] {
+                assert_eq!(crate::codes::of(&run_sql(&app, &node, sql).await.unwrap_err()), code, "{sql}");
+            }
+            for sql in ["REINDEX TABLE plain", "reindex index concurrently plain_c;", "REINDEX (VERBOSE, CONCURRENTLY off) TABLE \"plain\""] {
+                run(sql.into()).await;
+            }
+        }
+        .await
+    }
+
+    /// REINDEX of files that manifests hold: each manifest's come out as their copies land, and all but the last round's go back into
+    /// one, so the entry stays small. A file changed while it was copied (rows deleted from it) keeps its record, the others' copies
+    /// land, and a later round copies it as it is then (invariant 603).
+    #[tokio::test]
+    async fn reindex_copies_sealed_files_and_leaves_one_that_changed_meanwhile() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let lake = app.lake.clone();
+            lake.cat.keep_records().await.unwrap();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move { run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            run("CREATE TABLE t (id BIGINT, c TEXT)".into()).await;
+            for k in 0..180 {
+                run(format!("INSERT INTO t SELECT value, 'row ' || value FROM range({k} * 10, {k} * 10 + 10)")).await;
+                app.tier(0, false).await.unwrap();
+            }
+            let mut meta = entry_of(&lake, "t").await;
+            assert_eq!(meta.files.len(), 180);
+            let seal = async |meta: &mut crate::store::TableMeta| {
+                let old = meta.files.iter().take(170).map(|f| f.path.clone()).collect();
+                assert!(crate::manifest::seal_these(&lake, "t", meta, &old).await.unwrap());
+                lake.cat.commit(vec![(crate::store::table_key("t"), crate::store::json(&*meta))], &[]).await.unwrap();
+            };
+            seal(&mut meta).await;
+            run("CREATE INDEX t_id ON t (id)".into()).await;
+            let all = "SELECT id, c, _row_id, _version FROM t ORDER BY id".to_string();
+
+            // (rounds by hand: the inline files, one of them left as a row is deleted from it meanwhile; that one; then 128 of the manifest's, one left)
+            let me = app.members.me().to_string();
+            let want = crate::file_formats::Indexed { blooms: vec!["id".into()], words: vec![] };
+            let mut work = crate::tier::reindex::Work::default();
+            work.look(&lake, "t", &want).await.unwrap();
+            for (id, landed) in [(1795, 9), (1, 1), (3, 127)] {
+                let made = work.copies(&lake, "t", std::slice::from_ref(&me), &me).await.unwrap();
+                run(format!("DELETE FROM t WHERE id = {id}")).await;
+                app.tier(0, false).await.unwrap();
+                crate::tier::purge(&lake, "t", std::slice::from_ref(&me), &me, 0, true).await.unwrap();
+                let rows = run(all.clone()).await;
+                assert_eq!(work.land(&lake, "t", made).await.unwrap(), landed, "all but the file {id} was deleted from");
+                assert!(run(all.clone()).await == rows, "the same rows, {id} still deleted");
+            }
+            let rows = run(all.clone()).await;
+            assert!(!work.done());
+            seal(&mut entry_of(&lake, "t").await).await; // (the purges brought them all back into the entry)
+            assert_eq!(app.reindex("t", false).await.unwrap()["rewritten"], 180 - 9 - 1 - 127, "a new REINDEX goes on from there");
+            assert!(run(all).await == rows, "the same rows");
+            let meta = entry_of(&lake, "t").await;
+            assert!(meta.sealed.as_ref().is_some_and(|s| s.files >= 100) && meta.files.len() <= crate::manifest::INLINE, "sealed again: {:?} and {} inline", meta.sealed.as_ref().map(|s| s.files), meta.files.len());
+            let files = crate::manifest::pruned(&lake, &meta, None, &[], &meta.schema().unwrap()).await.unwrap();
+            assert_eq!((files.len(), files.iter().map(|f| f.rows - f.deleted).sum::<u64>()), (180, 1797));
+            for f in &files {
+                assert_eq!(blooms_in(&lake, &f.path).await, ["id"]);
+                assert!(f.deletes_added.iter().all(|(at, ..)| *at > 0), "no mark left of its coming out of a manifest");
+            }
+        }
+        .await
+    }
+
     /// A scan asks its files' word lists what its filter asks (ADR-138, `word_lists.rs`): each filter answers as the same filter
     /// over `concat(c, '')`, where no list can be asked, and a rare needle in one stretch of one file skips rows (the metric).
     /// Each file is written by one INSERT, so a row order is the rows' own.
