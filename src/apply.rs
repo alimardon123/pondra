@@ -842,7 +842,7 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
                     steps.push(step(mark, &what, vec![or_replace(&d.sql)])); // (it stands until the new one is filled: `replace::view_staged`)
                 } else {
                     together.push(d);
-                    steps.push(step(mark, &format!("{what}: the views that follow it are missing while they are made again"), vec![]));
+                    steps.push(step(mark, &format!("{what}, and the views that follow it with it"), vec![]));
                     for f in follow {
                         if !together.iter().any(|t| t.key() == f.key()) {
                             together.push(f);
