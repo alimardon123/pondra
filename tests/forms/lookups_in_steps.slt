@@ -1,0 +1,287 @@
+# A lookup written in steps: a WITH that a frame or a person writes, a query that a tool puts into another. Each is the lookup
+# it would be as one SELECT, with the names the steps give. Each answer is Postgres 16's.
+
+statement ok
+CREATE TABLE ls_item (id INT PRIMARY KEY, kind INT, name TEXT, price NUMERIC(10,2), made DATE, "Odd" BOOLEAN)
+
+statement ok
+INSERT INTO ls_item VALUES (1, 7, 'cup', 1.50, '2026-01-02', true), (2, 7, 'pot', NULL, NULL, NULL), (3, 8, 'tea', 2.50, '2026-03-04', false), (4, 7, NULL, 0.25, '2026-05-06', true), (5, NULL, 'tray', 9, NULL, false)
+
+statement ok
+CREATE TABLE ls_pair (id INT PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO ls_pair VALUES (3, 5), (5, 3)
+
+# As a frame writes it, each value the next's form
+query IT
+WITH _1 AS (SELECT * FROM ls_item WHERE (id = 1)) SELECT "id", "name" FROM _1
+----
+1 cup
+
+query ITRTB
+WITH _1 AS (SELECT * FROM ls_item WHERE (id = 1)), _2 AS (SELECT "kind", "name", "price", "made", "Odd" FROM _1) SELECT * FROM _2
+----
+7 cup 1.5 2026-01-02 true
+
+query IT
+WITH _1 AS (SELECT * FROM ls_item WHERE (id = 2)) SELECT "id", "name" FROM _1
+----
+2 pot
+
+query ITRTB
+WITH _1 AS (SELECT * FROM ls_item WHERE (id = 2)), _2 AS (SELECT "kind", "name", "price", "made", "Odd" FROM _1) SELECT * FROM _2
+----
+7 pot NULL NULL NULL
+
+query IT
+WITH _1 AS (SELECT * FROM ls_item WHERE (id = 9)) SELECT "id", "name" FROM _1
+----
+
+query ITRTB
+WITH _1 AS (SELECT * FROM ls_item WHERE (id = 9)), _2 AS (SELECT "kind", "name", "price", "made", "Odd" FROM _1) SELECT * FROM _2
+----
+
+query IT
+WITH _1 AS (SELECT * FROM ls_item WHERE (id = 1)) SELECT "id", "name" FROM _1
+----
+1 cup
+
+query ITRTB
+WITH _1 AS (SELECT * FROM ls_item WHERE (id = 1)), _2 AS (SELECT "kind", "name", "price", "made", "Odd" FROM _1) SELECT * FROM _2
+----
+7 cup 1.5 2026-01-02 true
+
+query TI
+WITH _1 AS (SELECT "name", "id" FROM ls_item) SELECT * FROM _1 WHERE (id = 3)
+----
+tea 3
+
+query I
+WITH _1 AS (SELECT * FROM ls_item WHERE (kind = 7)), _2 AS (SELECT * FROM _1 WHERE (id > 1)) SELECT id FROM _2 ORDER BY id
+----
+2
+4
+
+# As a tool does
+query IT
+SELECT * FROM (SELECT id, name FROM ls_item WHERE id = 1) q LIMIT 1000
+----
+1 cup
+
+query RT
+SELECT "q"."price" AS "x", q.name FROM (SELECT * FROM ls_item WHERE id = 1) AS "q" ORDER BY "q"."id"
+----
+1.5 cup
+
+query IT
+SELECT * FROM (SELECT id, name FROM ls_item WHERE id = 3) q LIMIT 1000
+----
+3 tea
+
+query RT
+SELECT "q"."price" AS "x", q.name FROM (SELECT * FROM ls_item WHERE id = 3) AS "q" ORDER BY "q"."id"
+----
+2.5 tea
+
+query II
+SELECT count(*) AS n, max(q.id) AS m FROM (SELECT * FROM ls_item WHERE kind = 7) q
+----
+3 4
+
+query TI
+SELECT q.name, count(*) FROM (SELECT * FROM ls_item WHERE kind = 7) q GROUP BY q.name ORDER BY q.name NULLS FIRST
+----
+NULL 1
+cup 1
+pot 1
+
+query T
+SELECT DISTINCT name FROM (SELECT name FROM ls_item WHERE kind = 7) q ORDER BY name NULLS LAST
+----
+cup
+pot
+NULL
+
+query I
+SELECT id FROM (SELECT * FROM (SELECT * FROM ls_item WHERE id IN (1, 3, 5)) a WHERE kind = 8) b
+----
+3
+
+# The names outside are the step's: a pair of columns swapped, one renamed, one in quotes, a step named as its table or as another
+query I
+WITH a AS (SELECT id AS v, v AS id FROM ls_pair WHERE id = 5) SELECT v FROM a
+----
+5
+
+query I
+WITH a AS (SELECT id AS v, v AS id FROM ls_pair WHERE id = 5) SELECT v FROM a WHERE id = 3
+----
+5
+
+query I
+WITH a AS (SELECT id AS v, v AS id FROM ls_pair WHERE id = 5) SELECT v FROM a WHERE id = 5
+----
+
+query II
+WITH a AS (SELECT id AS v, v AS id FROM ls_pair) SELECT * FROM a WHERE v = 3
+----
+3 5
+
+query II
+SELECT * FROM (SELECT id AS v, v AS id FROM ls_pair WHERE id IN (3, 5)) q ORDER BY id
+----
+5 3
+3 5
+
+query I
+SELECT v FROM (SELECT id AS v, v AS id FROM ls_pair WHERE id IN (3, 5)) q ORDER BY q.id
+----
+5
+3
+
+query II
+SELECT v AS id, id AS v FROM (SELECT id AS v, v AS id FROM ls_pair WHERE id IN (3, 5)) q ORDER BY id
+----
+3 5
+5 3
+
+query B
+SELECT "Odd" FROM (SELECT "Odd", id FROM ls_item) q WHERE id = 1
+----
+true
+
+query I
+SELECT "Id" FROM (SELECT kind AS "Id" FROM ls_item WHERE id = 1) q
+----
+7
+
+query II
+WITH ls_pair AS (SELECT * FROM ls_pair WHERE id = 5) SELECT * FROM ls_pair
+----
+5 3
+
+query T
+WITH ls_pair AS (SELECT * FROM ls_item WHERE id = 5) SELECT name FROM ls_pair
+----
+tray
+
+query T
+WITH a AS (SELECT * FROM ls_item WHERE id = 5), ls_pair AS (SELECT * FROM a) SELECT name FROM ls_pair
+----
+tray
+
+query I
+WITH a AS (SELECT * FROM ls_item WHERE id = 5) SELECT v FROM ls_pair AS a WHERE id = 5
+----
+3
+
+# What a step does with more than one row stays a step's
+query IT
+SELECT * FROM (SELECT id, name FROM ls_item WHERE kind = 7 ORDER BY id LIMIT 2) q WHERE id > 1
+----
+2 pot
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT kind FROM ls_item WHERE id IN (1, 2, 3)) q
+----
+2
+
+query I
+SELECT n FROM (SELECT count(*) AS n FROM ls_item WHERE id = 99) q WHERE n = 0
+----
+0
+
+query II
+SELECT id, r FROM (SELECT id, row_number() OVER (ORDER BY id) AS r FROM ls_item WHERE kind = 7) q WHERE id = 4
+----
+4 3
+
+query R
+SELECT twice FROM (SELECT id, price * 2 AS twice FROM ls_item) q WHERE id = 1
+----
+3
+
+query I
+WITH a (n) AS (SELECT kind FROM ls_item WHERE id = 1) SELECT n FROM a
+----
+7
+
+query I
+WITH RECURSIVE a AS (SELECT id FROM ls_pair WHERE id = 3 UNION ALL SELECT id + 1 FROM a WHERE id < 5) SELECT id FROM a ORDER BY id
+----
+3
+4
+5
+
+query II
+WITH a AS (SELECT * FROM ls_pair WHERE id = 5) SELECT a.id, b.v FROM a JOIN a b ON b.id = a.id
+----
+5 3
+
+# What the step doesn't give isn't there
+statement error 42703
+SELECT id FROM (SELECT v FROM ls_pair WHERE id = 5) q
+
+statement error 42703
+SELECT v FROM (SELECT v FROM ls_pair WHERE id = 5) q WHERE id = 5
+
+statement error 42P01
+SELECT ls_pair.v FROM (SELECT * FROM ls_pair WHERE id = 5) q
+
+statement error 42P01
+WITH a AS (SELECT * FROM ls_nowhere) SELECT * FROM ls_pair WHERE id = 5
+
+# After a change, and in a transaction that made it
+statement ok
+UPDATE ls_pair SET v = 30 WHERE id = 3
+
+query I
+WITH _1 AS (SELECT * FROM ls_pair WHERE (id = 3)) SELECT v FROM _1
+----
+30
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE ls_pair SET v = 31 WHERE id = 3
+
+statement ok
+INSERT INTO ls_pair VALUES (7, 31)
+
+query I
+WITH _1 AS (SELECT * FROM ls_pair WHERE (id = 3)) SELECT v FROM _1
+----
+31
+
+query I
+SELECT id FROM (SELECT * FROM ls_pair WHERE v = 31) q ORDER BY id
+----
+3
+7
+
+statement ok
+ROLLBACK
+
+query I
+WITH _1 AS (SELECT * FROM ls_pair WHERE (id = 3)) SELECT v FROM _1
+----
+30
+
+query I
+SELECT * FROM (SELECT id FROM ls_pair WHERE id = 7) q
+----
+
+statement ok
+DELETE FROM ls_pair WHERE id = 3
+
+query II
+SELECT * FROM (SELECT * FROM ls_pair WHERE id = 3) q
+----
+
+statement ok
+DROP TABLE ls_item
+
+statement ok
+DROP TABLE ls_pair

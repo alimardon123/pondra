@@ -3034,6 +3034,40 @@ mod tests {
         .await
     }
 
+    /// A lookup written in steps (`serve::steps`: a frame's WITH, a tool's query in a query) is found as the one SELECT it is, and answers what
+    /// its plan does, columns, their names and types and all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lookup_in_steps_answers_as_its_plan_does() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in [r#"CREATE TABLE kv (id BIGINT PRIMARY KEY, v VARCHAR, "V" DECIMAL(9, 2), day DATE, g INT)"#, "INSERT INTO kv VALUES (1, 'one', 1.50, '2024-02-29', 7), (2, 'two', NULL, NULL, 7), (5, 'five', 5, '2025-01-01', 8)"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            for sql in [
+                r#"WITH _1 AS (SELECT * FROM kv WHERE (id = 1)) SELECT "v", "V", day FROM _1"#,
+                r#"WITH _1 AS (SELECT * FROM kv WHERE ("id" = 1)), _2 AS (SELECT "V", "id" FROM _1) SELECT * FROM _2 LIMIT 1"#,
+                "WITH _1 AS (SELECT * FROM kv) SELECT * FROM _1 WHERE id = 2",
+                "WITH _1 AS (SELECT * FROM kv WHERE id = 9) SELECT v FROM _1",
+                "SELECT * FROM (SELECT id, v AS name, day FROM kv WHERE id IN (5, 1)) q ORDER BY id LIMIT 1000",
+                r#"SELECT "q"."V" AS "x", q.v FROM (SELECT * FROM kv WHERE id = 5) AS q"#,
+                "WITH a AS (SELECT g AS v, v AS id, id AS g FROM kv WHERE id = 1) SELECT V, a.id FROM a",
+                "SELECT v FROM (SELECT * FROM kv WHERE g = 7) q ORDER BY v",
+                "SELECT count(*) AS n, max(q.v) AS m, q.g FROM (SELECT * FROM kv WHERE g = 7) q GROUP BY q.g",
+            ] {
+                assert!(crate::serve::found(&app.lake, sql, &node.scope).await.unwrap().is_some(), "{sql}: with no plan");
+                let planned = ["id = ", "id\" = ", "g = ", "id IN "].iter().fold(sql.to_string(), |s, by| s.replace(&format!("WHERE {by}"), &format!("WHERE 0 + {by}")).replace(&format!("WHERE ({by}"), &format!("WHERE (0 + {by}")).replace(&format!("WHERE (\"{by}"), &format!("WHERE (0 + \"{by}")));
+                assert!(planned != sql && crate::serve::found(&app.lake, &planned, &node.scope).await.unwrap().is_none(), "{planned}: planned");
+                for format in ["json", "typed", "csv"] {
+                    assert_eq!(said_as(format, &app, "steps", sql).await.0, said_as(format, &app, "steps", &planned).await.0, "{sql}");
+                }
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// A point by another column than a key (`serve::by_column`) answers what the plan answers, in every part of a keyed table:
     /// the log alone, one file, several files and the log, and files alone (a table all in files), with rows moved to another
     /// parent, deleted and written again in each part (`by_column::newest`). Each statement is answered the same at the table's
@@ -17379,14 +17413,17 @@ mod tests {
     }
 
     /// `in_session`'s statement, answered in JSON as the HTTP door asks it, and whether its answer was a remembered one (`chosen`'s note).
-    async fn by_json(app: &crate::app::App, session: &str, sql: &str) -> (String, bool) {
+    async fn by_json(app: &crate::app::App, session: &str, sql: &str) -> (String, bool) { said_as("json", app, session, sql).await }
+
+    /// The same, in `format`.
+    async fn said_as(format: &str, app: &crate::app::App, session: &str, sql: &str) -> (String, bool) {
         use futures::TryStreamExt;
         if let Some(at) = crate::temp::sessions(&app.lake) {
             at.with(session, false, |_| Ok(())).unwrap();
         }
         let who = crate::routines::Who::signed(crate::auth::Principal::node(), crate::auth::Role::Admin, false);
         let req = crate::routines::Request { sql: sql.into(), ..Default::default() };
-        let ran = crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("json"), rows: None });
+        let ran = crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some(format), rows: None });
         let (answer, chosen) = in_named(app, session, crate::chosen::recorded(ran)).await;
         let body: Vec<bytes::Bytes> = match answer.unwrap_or_else(|e| panic!("{sql}: {e:#}")) {
             Some(a) => a.encoded().try_collect().await.unwrap(),

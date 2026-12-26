@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 
 pub(crate) mod by_column;
 pub(crate) mod joined;
+mod steps;
 pub(crate) mod worked;
 pub(crate) use by_column::Rest;
 
@@ -801,9 +802,14 @@ pub(crate) async fn found(lake: &Lake, sql: &str, scope: &crate::rights::Scope) 
     Ok(worked_out(lake, sql).await?.filter(|p| p.readable(scope)))
 }
 
-async fn worked_out(lake: &Lake, sql: &str) -> Result<Option<Plan>> {
+/// Whether `sql` may be one of these, by its first word: a SELECT, or one written in steps (`steps`).
+fn reads(sql: &str) -> bool {
     let head = sql.trim_start();
-    if !head.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("select")) {
+    ["select", "with"].iter().any(|w| head.get(..w.len()).is_some_and(|h| h.eq_ignore_ascii_case(w)))
+}
+
+async fn worked_out(lake: &Lake, sql: &str) -> Result<Option<Plan>> {
+    if !reads(sql) {
         return Ok(None); // (most statements: no parse)
     }
     let Some(now) = lake.cat.version() else { return plan_of(lake, sql).await };
@@ -903,12 +909,12 @@ impl crate::lake_state::LakeState for TailKeys {
 /// rows of either (`worked`). Nothing but these parts: the statement must print back as exactly them.
 pub(crate) async fn plan_of(lake: &Lake, sql: &str) -> Result<Option<Plan>> {
     use datafusion::sql::sqlparser::ast::*;
-    let head = sql.trim_start();
-    if !head.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("select")) || !sql.to_lowercase().contains(" where ") {
+    if !reads(sql) || !sql.to_lowercase().contains(" where ") {
         return Ok(None); // (most statements: no parse)
     }
     let Ok(mut stmts) = crate::parsed::generic(sql) else { return Ok(None) }; // (the statement's looks parsed it already: `parsed.rs`)
     let (Some(stmt), true) = (stmts.pop(), stmts.is_empty()) else { return Ok(None) };
+    let stmt = steps::merged(&stmt).unwrap_or(stmt);
     let Statement::Query(q) = &stmt else { return Ok(None) };
     let SetExpr::Select(s) = q.body.as_ref() else { return Ok(None) };
     let ([from, more @ ..], Some(filter)) = (s.from.as_slice(), &s.selection) else { return Ok(None) };
