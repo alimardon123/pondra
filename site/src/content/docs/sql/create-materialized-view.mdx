@@ -2,6 +2,8 @@
 title: CREATE MATERIALIZED VIEW
 description: Keep a query's answer up to date as rows arrive, with checks, windows and schedules.
 setup: |
+  DROP MATERIALIZED VIEW IF EXISTS kept_orders;
+  DROP VIEW IF EXISTS kept_orders;
   DROP MATERIALIZED VIEW IF EXISTS spend_by_item;
   DROP MATERIALIZED VIEW IF EXISTS spend_by_schedule;
   DROP MATERIALIZED VIEW IF EXISTS big_orders;
@@ -181,22 +183,22 @@ Only the name and `AS SELECT` are needed. Everything else is optional.
 | [CHECK … ON VIOLATION DROP ROW](#drop-the-rows-that-break-a-rule) | Leaves out a row that breaks the rule, and counts it. |
 | [CHECK](#refuse-the-write-that-breaks-a-rule) | Refuses the write that brings a row that breaks the rule. The default. |
 | [EXPECT](#count-the-rows-that-break-a-rule) | Keeps a row that breaks the rule, and counts it. |
-| [PRIMARY KEY](/pondra/guides/flows/#the-newest-row-per-key-scd-type-1) | Keeps each key's newest row. |
-| [scd](/pondra/guides/flows/#history-per-key-scd-type-2) | With a key, `scd = 2` keeps every version of each key. `scd = 0` keeps its first row. |
-| [sequence_by](/pondra/guides/flows/#history-per-key-scd-type-2) | The column that says which row of a key is the newer one. |
+| [PRIMARY KEY](/pondra/guides/history/#keep-only-the-newest-row-per-key) | Keeps each key's newest row. |
+| [scd](/pondra/guides/history/#keep-it-as-a-view) | With a key, `scd = 2` keeps every version of each key. `scd = 0` keeps its first row. |
+| [sequence_by](/pondra/guides/history/#keep-it-as-a-view) | The column that says which row of a key is the newer one. |
 | [track](/pondra/sql/table-options/#materialized-views) | With `scd = 2`, the columns whose change opens a new version. |
 | [delete_when](/pondra/sql/table-options/#materialized-views) | A row that this condition holds for ends its key, and is not shown. |
 | [join, time, within_secs](/pondra/sql/table-options/#stream-joins) | Pairs the rows of two tables as they arrive, within a time of each other. |
 | [start](/pondra/sql/table-options/#materialized-views) | For a view over a Kafka topic, where to start reading. |
-| [label](/pondra/guides/measures/#say-what-it-means) | `WITH (label = '…')` after an output says what it means. |
-| [EMIT FINAL](#each-window-once-its-over) | Keeps each window or session once it is over. |
+| [label](/pondra/sql/measures/#say-what-it-means) | `WITH (label = '…')` after an output says what it means. |
+| [EMIT FINAL](#each-window-once-it-is-over) | Keeps each window or session once it is over. |
 | [lateness](#lateness) | How far out of order a row may arrive and still count. |
 | [idle](#idle-time) | Moves the watermark on when a stream goes quiet. |
 | [HOP](#sliding-windows) | Windows as long as their size, starting every slide. |
 | [SESSION](#sessions) | One key's rows, split where the gap between them is too long. |
 | [SCHEDULE '1 minute'](#every-interval) | Moves the view at most once each interval. |
 | [SCHEDULE 'cron …', AFTER task](#cron-and-tasks) | Moves the view at each cron tick, or once a task has ended well. |
-| [Measures](/pondra/guides/measures/#in-a-materialized-view) | An `AS MEASURE` column in its select, with no `GROUP BY`. |
+| [Measures](/pondra/sql/measures/#in-a-materialized-view) | An `AS MEASURE` column in its select, with no `GROUP BY`. |
 | [EXPLAIN](#see-how-it-would-be-kept) | Says how the view would be kept, and makes nothing. |
 | [view_check](#check-it-against-its-query) | The rows where the view and its query now differ. |
 | [REFRESH](#refresh-it-now) | Runs a view that runs its query again, now. |
@@ -232,7 +234,10 @@ A filter and a list of columns. Each new row that passes the filter is added to 
       "SELECT id, item, amount FROM orders WHERE qty > 1",
       { materialized: true }
     );`}
-  after={`SELECT id, item, amount FROM big_orders ORDER BY id`}
+  then={`-- Read the view
+    SELECT id, item, amount
+    FROM big_orders
+    ORDER BY id`}
 />
 
 ```text
@@ -272,7 +277,10 @@ as it arrives.
         + "FROM orders o JOIN items i ON o.item = i.item",
       { materialized: true }
     );`}
-  after={`SELECT id, aisle, amount FROM aisle_orders ORDER BY id`}
+  then={`-- Read the view
+    SELECT id, aisle, amount
+    FROM aisle_orders
+    ORDER BY id`}
 />
 
 ```text
@@ -383,6 +391,66 @@ to a view that is already there.
 +------+---+-------+
 ```
 
+### Make it from a view
+
+`CREATE OR REPLACE MATERIALIZED VIEW` over a view of the same name makes the materialized view in its place.
+Readers keep the name, and from then on they read the rows the view keeps.
+
+**When to use it:** a view is read often, and its rows should follow the orders as they come in.
+
+```sql
+-- A view of the big orders, read by name
+CREATE OR REPLACE VIEW kept_orders AS
+  SELECT id, item
+  FROM orders
+  WHERE qty > 1;
+
+-- The same name, now kept as rows that follow the orders
+CREATE OR REPLACE MATERIALIZED VIEW kept_orders AS
+  SELECT id, item
+  FROM orders
+  WHERE qty > 1;
+
+-- The view, read by its name
+SELECT id, item FROM kept_orders ORDER BY id;
+```
+
+```text
++----+------+
+| id | item |
++----+------+
+| 1  | tea  |
+| 4  | pie  |
++----+------+
+```
+
+### Make it a view again
+
+`CREATE OR REPLACE VIEW` over a materialized view makes the view in its place. Its rows go, and the name runs
+the query on each read again.
+
+**When to use it:** the rows are no longer needed, and the query should answer from the tables as they are.
+
+```sql
+-- The same name, now a view with no rows of its own
+CREATE OR REPLACE VIEW kept_orders AS
+  SELECT id, item
+  FROM orders
+  WHERE qty > 1;
+
+-- The view answers from the orders as they are now
+SELECT id, item FROM kept_orders ORDER BY id;
+```
+
+```text
++----+------+
+| id | item |
++----+------+
+| 1  | tea  |
+| 4  | pie  |
++----+------+
+```
+
 ## Checks
 
 A check is a rule that each row of the view must meet. It is tested as the rows are written. A row
@@ -403,7 +471,10 @@ breaks the rule when the condition is false. A `NULL` passes, as it does in Post
     ) AS
       SELECT id, item, amount
       FROM orders;`}
-  after={`SELECT id, item, amount FROM big_items ORDER BY id`}
+  then={`-- Read the view
+    SELECT id, item, amount
+    FROM big_items
+    ORDER BY id`}
 />
 
 ```text
@@ -430,7 +501,10 @@ default. Nothing from that write is kept.
     ) AS
       SELECT id, item, amount
       FROM orders;`}
-  after={`SELECT id, item, amount FROM small_orders ORDER BY id`}
+  then={`-- Read the view
+    SELECT id, item, amount
+    FROM small_orders
+    ORDER BY id`}
 />
 
 ```text
@@ -467,7 +541,10 @@ INSERT INTO orders VALUES (5, 'ham', 1, 5000.00);
     ) AS
       SELECT id, item, amount
       FROM orders;`}
-  after={`SELECT id, item, amount FROM checked_orders ORDER BY id`}
+  then={`-- Read the view
+    SELECT id, item, amount
+    FROM checked_orders
+    ORDER BY id`}
 />
 
 ```text
@@ -692,7 +769,10 @@ at once with the rows there are now. After that it moves on the schedule.
       SELECT item, count(*) AS n, sum(amount) AS total
       FROM orders
       GROUP BY item;`}
-  after={`SELECT item, n, total FROM spend_by_schedule ORDER BY item`}
+  then={`-- Read the view
+    SELECT item, n, total
+    FROM spend_by_schedule
+    ORDER BY item`}
 />
 
 ```text
@@ -766,8 +846,8 @@ SELECT * FROM view_check('spend_checked');
 
 ### Refresh it now
 
-`REFRESH MATERIALIZED VIEW v` runs a view that runs its query again, whatever its schedule says. The statement
-answers once the view is worked out, so a read after it sees the new rows.
+`REFRESH MATERIALIZED VIEW v` (with `CONCURRENTLY` or without) runs a view that runs its query again, whatever its schedule says. The statement
+answers once the view is worked out, so a read after it sees the new rows. A view kept from each write's rows is already current, so its refresh answers at once.
 
 **When to use it:** a scheduled view must be current before a report is made.
 
@@ -961,11 +1041,20 @@ The view is made, and the answer says what kept it and how to see more:
 - Pondra picks how each view is kept from its query. [`EXPLAIN`](#see-how-it-would-be-kept) says which before
   the view is made, and `pondra.flows` says it afterwards.
 - The query may read a CTE (`WITH t AS (…)`), a plain view, or a measure (`AS MEASURE`, when there is no
-  `GROUP BY`). See [Measures](/pondra/guides/measures/#in-a-materialized-view).
+  `GROUP BY`). See [Measures](/pondra/sql/measures/#in-a-materialized-view).
+
+- A view with a hidden column (`WITH (private = true)`) can't become a materialized view until the column is shown: `ALTER VIEW v ALTER COLUMN … SET (private = false)` shows it.
+- `CREATE OR REPLACE` is refused while another materialized view reads the view it would replace. The error names that view, so you can drop it first.
+- `view_check` is refused for a view that keeps each group once it is over (`EMIT FINAL`): a fresh run would have the groups still open too.
+- `ALTER MATERIALIZED VIEW … ADD CONSTRAINT` gives it the same key facts as a view. They are never checked.
+- A window view counts its late rows in `pondra.flows`, and doesn't keep them apart. A session view doesn't count them.
+- For a total over the last five minutes at any time you read it, keep a view of each minute, and add five of them up with a
+  window: `sum(n) OVER (PARTITION BY user ORDER BY minute RANGE BETWEEN INTERVAL '4 minutes' PRECEDING AND CURRENT ROW)`.
 
 ## Related
 
-- [Views kept current](/pondra/guides/views/): how each view is kept, and when it moves.
-- [Windows and sessions](/pondra/guides/windows/): lateness, idle time and the rows that arrive late.
+- [Keep a view current](/pondra/guides/views/): the guide.
+- [How a view is kept](/pondra/concepts/views/): the three ways, what each costs, and when it moves.
+- [Count in time windows](/pondra/guides/windows/): lateness, idle time and the rows that arrive late.
 - [CREATE VIEW](/pondra/sql/create-view/): a view that keeps its query and no rows.
 - [Flows](/pondra/guides/flows/): the checks, the newest row per key and history per key.
