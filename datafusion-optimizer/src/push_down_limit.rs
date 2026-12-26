@@ -142,9 +142,9 @@ impl OptimizerRule for PushDownLimit {
                     }
                 } else {
                     sort.fetch = new_fetch;
-                    if skip == 0 {
+                    if skip == 0 && fetch > 0 {
                         // The sort stops by itself: the limit goes now, not in a pass of
-                        // every rule made for it
+                        // every rule made for it (one of 0 stays, for `EliminateLimit`)
                         return Ok(Transformed::yes(LogicalPlan::Sort(sort)));
                     }
                     limit.input = Arc::new(LogicalPlan::Sort(sort));
@@ -651,6 +651,23 @@ mod test {
             @r"
         Sort: test.a ASC NULLS LAST, fetch=10
           TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn a_limit_of_no_rows_stays_over_its_sort() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .sort_by(vec![col("a")])?
+            .limit(0, Some(0))?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Limit: skip=0, fetch=0
+          Sort: test.a ASC NULLS LAST, fetch=0
+            TableScan: test
         "
         )
     }
