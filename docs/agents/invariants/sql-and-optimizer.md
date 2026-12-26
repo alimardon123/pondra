@@ -415,3 +415,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    0.0), a NULL meets nothing. A condition that may fail on a row the others settle isn't looked up by (`undecided`). Under 24
    held rows, or refused memory, it is the nested loop. A spread query's steps know it as that (`spmd`: its line says `join_type=`).
    `cargo test --lib range_join::`, tests/forms/range_joins.slt
+594. **A set that hands each key on once is only ever a saving** (`keys_once.rs`, ADR-130). The side of a semi, anti or mark join that
+   only says which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the
+   first row of a key always goes on, a set is let go of (its keys too many, no memory, too few repeats, more keys than the plan
+   was told) only once its batch is handed on, and no set outlives a run or is shared by partitions, for a plan may run again. Its
+   keys are all the join reads of that side, its filter's columns too. A join is left alone whose filter draws anew for each pair
+   (`random()`), or tells two values apart that the set takes for one (a float's zeros, which a join's own keys take for one too).
+   `cargo test --lib keys_once::`
