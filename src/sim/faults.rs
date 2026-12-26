@@ -58,6 +58,8 @@ pub struct Faults {
     odds: Mutex<HashMap<Op, Odds>>,
     /// Its calls wait while this says so.
     frozen: tokio::sync::watch::Sender<bool>,
+    /// What is sent to it stands still on the way while this says so (`hold`).
+    held: tokio::sync::watch::Sender<bool>,
     /// Its calls fail at once.
     cut: AtomicBool,
     /// The points it stops at, each with its chance.
@@ -95,6 +97,7 @@ impl Faults {
             dice: Mutex::new(Dice(seed)),
             odds: Default::default(),
             frozen: tokio::sync::watch::Sender::new(false),
+            held: tokio::sync::watch::Sender::new(false),
             cut: AtomicBool::new(false),
             points: Default::default(),
             freezes: Default::default(),
@@ -170,6 +173,7 @@ impl Faults {
         lock(&self.freezes).clear();
         self.cut.store(false, SeqCst);
         self.frozen.send_replace(false);
+        self.held.send_replace(false);
     }
 
     /// Its calls wait from now on, each where it is, until `thaw`.
@@ -210,6 +214,15 @@ impl Faults {
             self.note(format!("stopped at {point}"));
         }
         stops
+    }
+
+    /// What other members send it stands still on the way from now on, its leader's stream and the answers to its calls, until
+    /// `hold(false)`: it answers its clients meanwhile by what it knows, as a node does whose stream is a moment late.
+    pub fn hold(&self, held: bool) { self.held.send_replace(held); }
+
+    /// Waits while what is sent to it stands still (`hold`): each piece of an answer to it does (`net`).
+    pub async fn hears(&self) {
+        let _ = self.held.subscribe().wait_for(|h| !h).await; // (the sender lives as long as these faults)
     }
 
     /// Waits while the member is frozen: what each piece of an answer to or from it meets too (`net`).
