@@ -20,7 +20,7 @@ import urllib.parse
 import uuid
 import warnings
 
-from .frame import _AS_IS, Frame, _installed, _literal, _plain, _quote, _shown, sql_type, trailing_order
+from .frame import _AS_IS, Frame, _installed, _literal, _plain, _quote, _shown, inner, sql_type, trailing_order
 from .statements import Statements
 
 _names = itertools.count(1)
@@ -514,6 +514,7 @@ class Pondra(Statements):
         text = re.sub(r"\{(\w+)\}", lambda m: m.group(1) if m.group(1) in frames else m.group(0), query)
         scopes = ((frames, caller.f_locals, caller.f_globals),)
         if _is_query(text):
+            text = inner(text)
             f = Frame(self, text, params=params, scopes=scopes, order=trailing_order(text))
             for name, v in frames.items():
                 f = _bound(f, name.lower(), v)

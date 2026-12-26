@@ -1176,28 +1176,90 @@ class Frame:
 all_, any_ = builtins.all, builtins.any
 
 
+def _masked(sql, text=" "):
+    """A statement with each of its strings and comments blank, every other character where it was."""
+    blank = lambda m: (text if m.group(0)[0] in "'$" else " ") * builtins.len(m.group(0))
+    return re.sub(r"'(?:[^']|'')*'|--[^\n]*|/\*.*?\*/|\$(\w*)\$.*?\$\1\$", blank, sql, flags=re.S)
+
+
+def inner(sql):
+    """A query as it goes inside another: no `;` at its end, and a comment there closed by a line's end."""
+    code = _masked(sql, "x")
+    end = builtins.len(re.sub(r"[\s;]+$", "", code))
+    return sql[:end] if ";" in code[end:] else sql + "\n" if sql[end:].strip() else sql
+
+
+_NAME = r'"(?:[^"]|"")+"|\w+'
+
+
+# An item of a SELECT with a name of its own, `AS` or not (`a + b`, `x AND y` and `NOT a` have none).
+_NAMED = rf"(?is)(?:\bAS\s+|(?<=[\w)\]\"])(?<!\bAND)(?<!\bOR)(?<!\bNOT)(?<!\bIS)(?<!\bIN)(?<!\bLIKE)(?<!\bFROM)(?<!\bDIV)\s+)({_NAME})$"
+
+
+def _name_of(word):
+    return word[1:-1].replace('""', '"') if word.startswith('"') else word.lower()
+
+
 def trailing_order(sql):
-    """The sort a query ends with, if it sorts by columns (`ORDER BY u.tier DESC`), for the steps
-    after it: SQL drops the ORDER BY of a query that becomes a CTE."""
-    masked = re.sub(r"'(?:[^']|'')*'|--[^\n]*|/\*.*?\*/|\$(\w*)\$.*?\$\1\$", lambda m: " " * builtins.len(m.group(0)), sql, flags=re.S)
-    depth, at = 0, None
-    for m in re.finditer(r"[()]|\bORDER\s+BY\b", masked, flags=re.I):
+    """The sort a query ends with (`ORDER BY tier DESC`), for the steps after it to say again, or None: where it sorts by
+    anything but its own output columns, which is all a step after it can name. (The node keeps an inner query's order as
+    far as it can; said again, it is sure.)"""
+    masked, depth, top = _outermost(_masked(sql)), 0, []
+    for m in re.finditer(r"[()]|\b(?:SELECT|FROM|JOIN|UNION|INTERSECT|EXCEPT|ORDER\s+BY)\b", masked, flags=re.I):
         depth += {"(": 1, ")": -1}.get(m.group(0), 0)
         if depth == 0 and m.group(0) not in "()":
-            at = m.end()
-    if at is None:
+            top.append((m.group(0).upper().split()[0], m.start(), m.end()))
+    if not top or "ORDER" not in (words := [w for w, _, _ in top]):
         return None
-    clause = re.split(r"(?i)\b(?:LIMIT|OFFSET)\b|;", masked[at:])[0]
+    last = builtins.len(words) - 1 - words[::-1].index("ORDER")
+    known = _output(masked, top[:last], top[last][1])
     out = []
-    for item in clause.split(","):
-        m = re.fullmatch(r'(?is)\s*(?:\w+\.)?("(?:[^"]|"")+"|\w+)\s*(ASC|DESC)?\s*(NULLS\s+(?:FIRST|LAST))?\s*', item)
-        if not m or m.group(1).isdigit():
-            return None  # (a position or an expression: not known after the step)
-        name = m.group(1)[1:-1].replace('""', '"') if m.group(1).startswith('"') else m.group(1).lower()
-        way = (m.group(2) or "ASC").upper()
-        nulls = re.sub(r"\s+", " ", m.group(3).upper()) if m.group(3) else ("NULLS LAST" if way == "ASC" else "NULLS FIRST")
-        out.append((f"{_quote(name)} {way} {nulls}", name))
+    for item in re.split(r"(?i)\b(?:LIMIT|OFFSET)\b|;", masked[top[last][2]:])[0].split(","):
+        m = re.fullmatch(rf'(?is)\s*((?:\w+\.)?({_NAME}))\s*(ASC|DESC)?\s*(NULLS\s+(?:FIRST|LAST))?\s*', item)
+        if not m or m.group(2).isdigit() or m.group(1).upper() == "ALL" or not known(m.group(1), _name_of(m.group(2))):
+            return None  # (a position, an expression, or a column the query doesn't give)
+        way = (m.group(3) or "ASC").upper()
+        nulls = re.sub(r"\s+", " ", m.group(4).upper()) if m.group(4) else ("NULLS LAST" if way == "ASC" else "NULLS FIRST")
+        out.append((f"{_quote(_name_of(m.group(2)))} {way} {nulls}", _name_of(m.group(2))))
     return out
+
+
+def _outermost(masked):
+    """`_masked`'s text with what stands inside brackets blank too: its outermost level."""
+    depth, out = 0, []
+    for part in re.split(r"([()\[\]{}])", masked):
+        depth -= part in (")", "]", "}")
+        out.append(" " * builtins.len(part) if depth and part not in "()[]{}" else part)
+        depth += part in ("(", "[", "{")
+    return "".join(out)
+
+
+def _output(masked, top, end):
+    """Whether what a query sorts by, as written and as a name, is surely the output column of that name: the words of its
+    outermost level (`top`: SELECT, FROM …, each with its place) say what it selects."""
+    words = [w for w, _, _ in top]
+    if any_(w in ("UNION", "INTERSECT") or w == "EXCEPT" and masked[to:].lstrip()[:1] != "(" for w, _, to in top):
+        return lambda written, name: "." not in written  # (a set operation is sorted by its output columns alone)
+    if "SELECT" in words:
+        at = builtins.len(words) - 1 - words[::-1].index("SELECT")
+        listed = masked[top[at][2]:next((start for w, start, _ in top[at:] if w == "FROM"), end)]
+        listed = re.sub(r"(?i)^\s*DISTINCT\b(?!\s+ON\b)", "", listed)
+    elif words[:1] == ["FROM"]:  # (FROM t ORDER BY a: every column)
+        listed = "*"
+    else:
+        return lambda written, name: False
+    items = [i.strip() for i in listed.split(",")]
+    tables = masked[next((to for w, _, to in top if w == "FROM"), end):end]
+    whole = any_(re.fullmatch(r"(?:\w+\.)?\*", i) for i in items) and "JOIN" not in words and "," not in re.split(r"(?i)\b(?:WHERE|GROUP)\b", tables)[0]
+    plain = {re.sub(r"\s", "", i) for i in items if re.fullmatch(rf"(?:\w+\.)*(?:{_NAME})", i)}
+    alias = {_name_of(m.group(1)) for i in items if (m := re.search(_NAMED, i))}
+    names = {_name_of(re.search(rf"(?:{_NAME})$", p).group(0)) for p in plain}
+
+    def known(written, name):
+        if "." in written:  # (the table's column, which an alias of its name hides in the output)
+            return name not in alias and (whole or written in plain)
+        return whole or name in names or name in alias
+    return known
 
 
 def _reversed(order):
