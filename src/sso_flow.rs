@@ -296,9 +296,9 @@ async fn signed(app: &App, purpose: &str, value: &Value) -> Result<String> {
 /// The client's secret: `CLIENT_SECRET` of the secret the provider names (`CREATE SECRET … (TYPE generic,
 /// CLIENT_SECRET '…')`), read as the node, since only an admin makes a provider.
 async fn client_secret(app: &App, name: &str) -> Result<String> {
-    let (n, s) = crate::ext::list(&app.lake).await?.into_iter().find(|(n, s)| n == name && !s.temporary).with_context(|| format!("no secret {name}"))?;
+    let (n, s) = crate::ext::list(&app.lake).await?.into_iter().find(|(n, s)| n == name && !s.temporary).ok_or_else(|| crate::codes::coded("42704", format!("no secret {name}")))?;
     let values = crate::ext::reveal_secret(&n, &s)?;
-    values.into_iter().find(|(k, _)| k.eq_ignore_ascii_case("client_secret")).map(|(_, v)| v).with_context(|| format!("secret {name} has no CLIENT_SECRET"))
+    values.into_iter().find(|(k, _)| k.eq_ignore_ascii_case("client_secret")).map(|(_, v)| v).ok_or_else(|| crate::codes::coded("22023", format!("secret {name} has no CLIENT_SECRET")))
 }
 
 fn random() -> String {

@@ -148,7 +148,7 @@ into the text, so a value can't change the statement.
     console.log(await db.sql("SELECT item, sum(qty) AS n FROM orders WHERE amount >= $min GROUP BY item ORDER BY item", { min: 4 }));
     ```
   </TabItem>
-  <TabItem label="Shell">
+  <TabItem label="CLI">
     ```bash
     curl -s -X POST http://localhost:8080/sql -H 'content-type: application/json' \
       -d '{"sql": "SELECT item, sum(qty) AS n FROM orders WHERE amount >= $min GROUP BY item ORDER BY item", "params": {"min": 4}}'
@@ -185,7 +185,7 @@ outcome. The same goes for a `.sql` file, with `$name` parameters filled from th
     [{'day': datetime.datetime(2026, 9, 28, 0, 0), 'total': 12.5}]
     ```
   </TabItem>
-  <TabItem label="Shell">
+  <TabItem label="CLI">
     ```bash
     cat > daily.sql <<'SQL'
     CREATE OR REPLACE VIEW day_totals AS SELECT date_trunc('day', ts) AS day, sum(amount) AS total FROM orders GROUP BY 1;

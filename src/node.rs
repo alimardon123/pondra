@@ -522,6 +522,7 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
         // facts; each is charged to the lake's line as it is made, `Lake::state`)
         lake.state::<crate::serve::PointPlans>()?;
         lake.state::<crate::serve::PointForms>()?;
+        lake.state::<crate::serve::worked::Rests>()?;
         lake.state::<crate::forms::Forms>()?;
         lake.state::<crate::serve::TailKeys>()?;
         lake.state::<crate::pages::Pages>()?;
@@ -2420,11 +2421,11 @@ mod tests {
             }
             let list = "SELECT v FROM r WHERE a = $1 AND b = ANY($2) AND v = $3";
             let p = crate::serve::point(&app.lake, list, &scope).await.unwrap().expect("a point query");
-            assert_eq!(p.parameters(list), vec![datafusion::arrow::datatypes::DataType::Int64, datafusion::arrow::datatypes::DataType::new_list(datafusion::arrow::datatypes::DataType::Int64, true), datafusion::arrow::datatypes::DataType::Int64]);
+            assert_eq!(crate::serve::Plan::Point(p.clone()).parameters(list), vec![datafusion::arrow::datatypes::DataType::Int64, datafusion::arrow::datatypes::DataType::new_list(datafusion::arrow::datatypes::DataType::Int64, true), datafusion::arrow::datatypes::DataType::Int64]);
             // A prepared one's values are looked at each time it is sent: a page that leaves the row out, a value its cast changes.
             let prepared = "SELECT q.v FROM q WHERE q.id = $1::INTEGER LIMIT $2 OFFSET $3";
             let p = crate::serve::point(&app.lake, prepared, &scope).await.unwrap().expect("a point query");
-            assert_eq!(p.parameters(prepared), vec![datafusion::arrow::datatypes::DataType::Int64; 3]);
+            assert_eq!(crate::serve::Plan::Point(p.clone()).parameters(prepared), vec![datafusion::arrow::datatypes::DataType::Int64; 3]);
             let key = |id: serde_json::Value, limit: serde_json::Value, offset: serde_json::Value| p.sought(&[("1".to_string(), id), ("2".to_string(), limit), ("3".to_string(), offset)].into()).is_some();
             assert!(key(5.into(), 1.into(), 0.into()) && key("5".into(), "21".into(), "0".into()));
             for (id, limit, offset) in [(5.into(), 0.into(), 0.into()), (5.into(), 1.into(), 1.into()), (5.into(), serde_json::Value::Null, 0.into()), (5.into(), (-1).into(), 0.into()), (3_000_000_000i64.into(), 1.into(), 0.into()), (serde_json::Value::Null, 1.into(), 0.into())] {
@@ -3080,6 +3081,22 @@ mod tests {
                     (format!("SELECT id FROM {t} WHERE customer = 77 AND name <> 'a' ORDER BY id"), true),
                     (format!("SELECT id FROM {t} WHERE customer = 77 AND flag <> true ORDER BY id"), true),
                     (format!("SELECT id FROM {t} WHERE customer = 77 AND amount > -5 AND amount < 1000000000000 ORDER BY id"), true),
+                    // (worked out over the rows found, `serve::worked`)
+                    (format!("SELECT sum(amount) FROM {t} WHERE customer = 77"), true),
+                    (format!("SELECT sum(amount), count(*), count(amount), avg(amount), min(amount), max(amount) FROM {t} WHERE customer = 77"), true),
+                    (format!("SELECT sum(amount), count(*), max(at), min(name) FROM {t} WHERE customer = 999"), true),
+                    (format!("SELECT coalesce(sum(amount), 0) AS total FROM {t} WHERE customer = 77 AND amount > 10"), true),
+                    (format!("SELECT flag, count(*) AS n FROM {t} WHERE customer = 77 GROUP BY flag ORDER BY flag NULLS FIRST"), true),
+                    (format!("SELECT customer, name, sum(amount) FROM {t} WHERE customer IN (5, 77) GROUP BY customer, name HAVING count(*) > 0 ORDER BY 1, 2 NULLS LAST"), true),
+                    (format!("SELECT DISTINCT name FROM {t} WHERE customer = 77 ORDER BY name"), true),
+                    (format!("SELECT count(DISTINCT name), count(*) * 2 FROM {t} WHERE customer = 77"), true),
+                    (format!("SELECT id, amount * 2 AS twice, upper(name), at FROM {t} WHERE customer = 77 ORDER BY twice DESC, id LIMIT 3"), true),
+                    (format!("SELECT CASE WHEN amount > 20 THEN 'big' ELSE name END AS size, max(at) FROM {t} WHERE customer = 77 GROUP BY 1 ORDER BY 1 LIMIT 2"), true),
+                    (format!("SELECT sum(amount) FILTER (WHERE flag) FROM {t} WHERE customer = 77"), true),
+                    (format!("SELECT max(at), min(at), bool_or(flag), max(name) FROM {t} WHERE customer = 77"), true),
+                    (format!("SELECT round(avg(amount), 2), amount::text FROM {t} WHERE customer = 77 GROUP BY amount ORDER BY amount"), true),
+                    (format!("SELECT customer FROM {t} WHERE customer = 77 AND id > 2 GROUP BY customer"), true),
+                    (format!("SELECT sum(o2.amount) FROM {t} o2 WHERE o2.customer = 77"), true),
                 ]
             };
             let tables = ["o", "oc"];
@@ -3220,6 +3237,32 @@ mod tests {
                 "SELECT o.id, c.name AS cname, p.price FROM orders o LEFT JOIN customers c ON c.id = o.customer, prices p WHERE p.item = o.item AND p.day = o.day AND o.id = 3",
                 "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE c.id = o.customer AND c.id = 99",
                 "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1 AND c.id = 1",
+                // (a joined table asked for by a value, in its ON or the WHERE; and what else is asked, or made, of the rows joined)
+                "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer AND c.name = 'ann' WHERE o.id = 1",
+                "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1 AND c.name = 'ann'",
+                "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer WHERE o.customer = 1 ORDER BY c.name, o.id",
+                "SELECT count(*) FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
+                "SELECT c.name AS cname, count(*) AS n FROM orders o JOIN customers c ON c.id = o.customer WHERE o.customer = 1 GROUP BY c.name",
+                "SELECT o.id AS name, c.name FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
+                "SELECT o.id, c.name AS cname FROM orders o LEFT JOIN customers c ON c.id = o.customer WHERE o.id = 1 AND c.id = 1",
+                "SELECT c.id, r.name AS rname FROM customers c, regions r WHERE r.id = c.region AND c.id = 1 AND r.id = 1",
+                "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE c.id = o.customer AND c.name = 'ann' AND o.id = 1",
+                "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE c.id = o.customer AND c.id = o.item AND o.id = 1",
+                "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE c.id = o.customer AND c.name = o.name AND o.id = 1",
+                "SELECT o.id, r.name AS rname FROM orders o JOIN customers c ON c.id = o.customer, regions r WHERE r.id = c.region AND c.id = o.item AND o.id = 1",
+                "SELECT o.id, p.price FROM orders o JOIN prices p ON p.item = o.item AND p.day = 1 WHERE o.id IN (1, 2, 5)",
+                "SELECT o.id, p.price FROM orders o LEFT JOIN prices p ON p.item = o.item AND p.day = 1 AND p.item <> 1 WHERE o.id IN (1, 2, 5) ORDER BY o.id",
+                "SELECT o.id, c.name AS cname FROM orders o LEFT JOIN customers c ON c.id = o.customer AND c.name = 'ann' WHERE o.item = 1 ORDER BY o.id",
+                "SELECT c.name, o.id FROM customers c JOIN orders o ON o.customer = c.id WHERE o.id = 5",
+                "SELECT sum(o.total * p.price) AS worth, count(*) AS n FROM orders o JOIN prices p ON p.item = o.item AND p.day = o.day WHERE o.item = 1",
+                "SELECT count(DISTINCT p.item) FROM orders o, prices p WHERE o.item = 1 AND p.day = 2 AND p.item = o.item AND p.price < 3",
+                "SELECT c.name, sum(o.total), max(o.id) FROM orders o LEFT JOIN customers c ON c.id = o.customer WHERE o.item = 1 GROUP BY c.name HAVING count(*) > 0 ORDER BY c.name NULLS FIRST",
+                "SELECT upper(c.name) AS called, o.name AS was FROM orders o JOIN customers c ON c.id = o.customer WHERE o.item = 1 ORDER BY c.name DESC, o.name",
+                "SELECT o.id FROM orders o JOIN prices p ON p.item = o.item AND p.day = o.day WHERE o.item IN (1, 2) AND (o.total < 5 OR o.total IS NULL) AND (p.price < 3 OR p.price IS NULL) ORDER BY o.id",
+                "SELECT sum(o.total) AS name, c.name FROM orders o JOIN customers c ON c.id = o.customer WHERE o.item = 1 GROUP BY c.name",
+                "SELECT c.name, sum(o.total) AS total FROM orders o JOIN customers c ON c.id = o.customer WHERE o.item = 1 GROUP BY c.name ORDER BY total DESC",
+                "SELECT c.id AS cid, o.id, c.id + o.id FROM orders o JOIN customers c ON c.id = o.customer WHERE o.item = 1 ORDER BY 2",
+                "SELECT DISTINCT r.name FROM orders o JOIN customers c ON c.id = o.customer LEFT JOIN regions r ON r.id = c.region WHERE o.item = 1 ORDER BY r.name",
             ];
             let check = |stage: &'static str| {
                 let (app, scope) = (app.clone(), scope.clone());
@@ -3245,6 +3288,14 @@ mod tests {
                     let by = vec![("1".to_string(), ScalarValue::Int64(Some(5)))];
                     let got = crate::statement::unplanned(&app.lake, sent, &by, &scope).await.unwrap().unwrap_or_else(|| panic!("{stage}: {sent}: a parameter's answer by the join"));
                     let planned = app.query("SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 5", Some("0"), &scope).await.unwrap();
+                    assert_same(stage, sent, &got, &planned);
+                    let sent = "SELECT o.id, p.price FROM orders o JOIN prices p ON p.item = o.item AND p.day = $2 WHERE o.id = $1 AND p.price < $3";
+                    let by3 = [5, 1, 100].iter().enumerate().map(|(i, v)| ((i + 1).to_string(), ScalarValue::Int64(Some(*v)))).collect::<Vec<_>>();
+                    let got = crate::statement::unplanned(&app.lake, sent, &by3, &scope).await.unwrap();
+                    assert!(got.is_none(), "{stage}: {sent}: a decimal's order is SQL's to tell");
+                    let sent = "SELECT o.id, p.price FROM orders o JOIN prices p ON p.item = o.item AND p.day = $2 WHERE o.id = $1 AND p.item < $3";
+                    let got = crate::statement::unplanned(&app.lake, sent, &by3, &scope).await.unwrap().unwrap_or_else(|| panic!("{stage}: {sent}: values of two tables"));
+                    let planned = app.query("SELECT o.id, p.price FROM orders o JOIN prices p ON p.item = o.item AND p.day = 1 WHERE o.id = 5 AND p.item < 100", Some("0"), &scope).await.unwrap();
                     assert_same(stage, sent, &got, &planned);
                     // (a list sent as one parameter is SQL's)
                     let list = "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = ANY($1)";
@@ -3276,10 +3327,9 @@ mod tests {
         .await
     }
 
-    /// What a join by key takes is what is listed here, and what it leaves to a plan is every other join: USING, NATURAL, RIGHT,
-    /// FULL, CROSS, an extra condition, `<`, a part of a key, a column that isn't a key, a condition or a sort on the joined table
-    /// (but on its key, equal to a column of the same type, where a row must match), a bare name two tables have, a count, a grouping,
-    /// a table joined twice unaliased, and columns with one name; and tables named by commas that no key joins.
+    /// What a join by key leaves to a plan: USING, NATURAL, RIGHT, FULL, CROSS, `<`, a part of a key, a column that isn't a key, a bare
+    /// name two tables have, a table joined twice unaliased, a table's every column beside others; and tables named by commas that no key
+    /// joins.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_join_by_key_takes_what_it_can_answer() {
         async {
@@ -3294,29 +3344,18 @@ mod tests {
                 "SELECT o.id, c.name AS cname FROM orders o RIGHT JOIN customers c ON c.id = o.customer WHERE o.id = 1",
                 "SELECT o.id, c.name AS cname FROM orders o FULL JOIN customers c ON c.id = o.customer WHERE o.id = 1",
                 "SELECT o.id FROM orders o CROSS JOIN customers c WHERE o.id = 1",
-                "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer AND c.name = 'ann' WHERE o.id = 1",
+                "SELECT upper(c.name) AS name, o.id FROM orders o JOIN customers c ON c.id = o.customer WHERE o.item = 1 ORDER BY c.name DESC",
                 "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id < o.customer WHERE o.id = 1",
                 "SELECT o.id, p.price FROM orders o JOIN prices p ON p.item = o.item WHERE o.id = 5",
                 "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.name = o.name WHERE o.id = 1",
-                "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1 AND c.name = 'ann'",
-                "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer WHERE o.customer = 1 ORDER BY c.name",
                 "SELECT o.id FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1 AND name = 'o1'",
-                "SELECT count(*) FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
-                "SELECT c.name AS cname, count(*) AS n FROM orders o JOIN customers c ON c.id = o.customer WHERE o.customer = 1 GROUP BY c.name",
                 "SELECT orders.id FROM orders JOIN customers ON customers.id = orders.customer JOIN customers ON customers.id = orders.item WHERE orders.id = 1",
                 "SELECT o.total, o.* FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
                 "SELECT *, o.* FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
-                "SELECT o.id AS name, c.name FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
-                "SELECT o.id, c.name AS cname FROM orders o LEFT JOIN customers c ON c.id = o.customer WHERE o.id = 1 AND c.id = 1",
-                "SELECT c.id, r.name AS rname FROM customers c, regions r WHERE r.id = c.region AND c.id = 1 AND r.id = 1",
                 "SELECT o.id FROM orders o, customers c WHERE o.id = 1",
                 "SELECT o.id, p.price FROM orders o, prices p WHERE p.item = o.item AND o.id = 5",
-                "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE c.id = o.customer AND c.name = 'ann' AND o.id = 1",
-                "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE c.id = o.customer AND c.id = o.item AND o.id = 1",
-                "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE c.id = o.customer AND c.name = o.name AND o.id = 1",
                 "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE c.id = o.customer AND (o.id = 1 OR c.id = 2)",
                 "SELECT o.id, c.name AS cname FROM orders o, customers c JOIN regions r ON r.id = c.region WHERE c.id = o.customer AND o.id = 1",
-                "SELECT o.id, r.name AS rname FROM orders o JOIN customers c ON c.id = o.customer, regions r WHERE r.id = c.region AND c.id = o.item AND o.id = 1",
             ];
             for sql in left {
                 assert!(crate::serve::plan_of(&app.lake, sql).await.unwrap().is_none(), "{sql}: SQL's to answer");
@@ -3446,6 +3485,30 @@ mod tests {
             assert!(answered >= 100, "answered {answered} times while 300 commits landed");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// The plan kept for what a statement makes of the rows found starts anew at each run (`serve::worked`, `fresh::renew`): a sort's first
+    /// rows keep a bound, and one left from the last parent's small amounts would drop every row of a parent whose amounts are all larger.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_plan_kept_for_the_rows_found_starts_anew_at_each_run() {
+        use datafusion::scalar::ScalarValue;
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE lines (id BIGINT PRIMARY KEY, bill BIGINT, amount BIGINT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO lines SELECT i, i / 100, i FROM generate_series(100, 399) g(i)").await.unwrap();
+            for (order, first) in [("ASC", 0), ("DESC", 99)] {
+                let sql = format!("SELECT amount * 2 AS twice FROM lines WHERE bill = $1 ORDER BY twice {order} LIMIT 3");
+                for bill in [2, 3, 1, 3, 2, 1_i64] {
+                    let sent = [("1".to_string(), ScalarValue::Int64(Some(bill)))];
+                    let got = crate::statement::unplanned(&app.lake, &sql, &sent, &node.scope).await.unwrap().unwrap_or_else(|| panic!("{sql}: worked out"));
+                    let twice = got.column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().unwrap();
+                    let step = if first == 0 { 1 } else { -1 };
+                    assert_eq!(twice.values().to_vec(), [0, 1, 2].map(|i| (bill * 100 + first + i * step) * 2), "{order}: bill {bill}");
+                }
+            }
         }
         .await
     }
@@ -7433,6 +7496,24 @@ mod tests {
             here.lake.attach("far", far).unwrap();
             run("INSERT INTO far.t (v) VALUES (31)").await.unwrap_or_else(|e| panic!("{e:#}"));
             assert_eq!(run("SELECT id > 515 FROM far.t WHERE v = 31").await.unwrap(), "true");
+            // (what its door counts: the rows of the table itself; and an UPDATE by key finds the rows sent there by their ids, which
+            // they keep)
+            let ids = "SELECT string_agg(_row_id::text, ' ' ORDER BY k) FROM far.keyed WHERE k > 100";
+            let mut before = None;
+            for (sql, n) in [
+                ("INSERT INTO far.t (v) VALUES (32), (33)", 2),
+                ("INSERT INTO far.keyed (k, v) VALUES (101, 1), (102, 2), (103, 3)", 3),
+                ("UPDATE far.keyed SET v = 9 WHERE k = 103", 1),
+                ("UPDATE far.keyed SET v = 9 WHERE k IN (101, 102, 103)", 3),
+            ] {
+                let who = crate::routines::Who::signed(Principal::node(), crate::auth::Role::Admin, false);
+                let asked = crate::routines::Request { sql: sql.into(), ..Default::default() };
+                assert_eq!(Box::pin(crate::statement::run_count(&here, asked, crate::statement::How::NONE, who)).await.unwrap(), n, "{sql}");
+                if sql.contains("keyed") {
+                    let now = run(ids).await.unwrap();
+                    assert_eq!(*before.get_or_insert_with(|| now.clone()), now, "{sql}");
+                }
+            }
             assert_eq!(run("SELECT count(*) - count(DISTINCT id) FROM shop.t").await.unwrap(), "0", "no number twice");
 
             // A row its CHECK refuses is told by the grants that name that table here, never by those on this lake's `t`
@@ -9721,6 +9802,10 @@ mod tests {
                 "INSERT INTO ms VALUES ('it''s', 1)",
                 r#"CREATE TABLE oc (a BIGINT, "it's" TEXT, ts BIGINT, PRIMARY KEY (a, "it's")) WITH (order_by = 'ts')"#,
                 "INSERT INTO oc VALUES (1, 'x', 2), (1, 'y', 3)",
+                "CREATE TABLE fk (f DOUBLE PRIMARY KEY, v BIGINT)",
+                "INSERT INTO fk VALUES (CAST('-0' AS DOUBLE), 1), (2, 2)",
+                "CREATE TABLE ik (i INTERVAL PRIMARY KEY, v BIGINT)",
+                "INSERT INTO ik VALUES (INTERVAL '1 day', 1), (INTERVAL '2 days', 2)",
             ] {
                 run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
@@ -9731,6 +9816,9 @@ mod tests {
             assert_eq!(row("md", "2026-12-19").await.unwrap(), "2026-12-19 3", "a date key: its partial rows combined");
             assert_eq!(row("ms", "it's").await.unwrap(), "it's 1", "a quote in a text key");
             assert_eq!(row("oc", "1,x").await.unwrap(), "1 x 2", "an ordered table's two-part key: its row, not its neighbour's");
+            for (t, k, want) in [("fk", "0", "-0.0 1"), ("fk", "-0", "-0.0 1"), ("fk", "2.0", "2.0 2"), ("fk", "3", ""), ("ik", "24 hours", "1 days 1"), ("ik", "2 days", "2 days 2"), ("ik", "3 days", "")] {
+                assert_eq!(row(t, k).await.unwrap(), want, "{t} {k}: the row SQL's `=` finds, however the key is written");
+            }
             let e = row("oc", "1").await.expect_err("a key of one part of two");
             assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
             let e = row("md", "not a date").await.expect_err("a value its column's type can't read");
@@ -15090,6 +15178,51 @@ mod tests {
                     (got, want) => panic!("{params}: {got:?}, where SQL answers {want:?}"),
                 }
             }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// In a transaction a key lookup sent with its key as a parameter is read by its text as it was sent, not by one text a value: its
+    /// answer is the transaction's own version of the row, else its snapshot's, also where the row changed since (planned, the value
+    /// written in). A statement that lacks a value fails the transaction, as any does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transactions_key_lookup_takes_its_key_as_a_parameter() {
+        use futures::TryStreamExt;
+        use serde_json::json as j;
+        async {
+            let (app, marks) = lake_app().await;
+            for sql in ["CREATE TABLE kv (k VARCHAR PRIMARY KEY, v BIGINT)", "INSERT INTO kv VALUES ('a', 1), ('b', 2), ('c', 3), ('it''s', 4)"] {
+                in_session(&app, "other", sql).await.unwrap();
+            }
+            const SQL: &str = "SELECT v FROM kv WHERE k = $1";
+            let asked = |params: serde_json::Value| {
+                let app = &app;
+                async move {
+                    let who = crate::routines::Who::signed(crate::auth::Principal::node(), crate::auth::Role::Admin, false);
+                    let req = crate::routines::Request { sql: SQL.into(), params: params.as_object().cloned().unwrap().into_iter().collect(), ..Default::default() };
+                    let ran = crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("json"), rows: None });
+                    let parts: Vec<bytes::Bytes> = in_named(app, "s", ran).await?.expect("an answer").encoded().try_collect().await?;
+                    anyhow::Ok(serde_json::from_slice::<serde_json::Value>(&parts.concat())?)
+                }
+            };
+            in_session(&app, "s", "BEGIN ISOLATION LEVEL REPEATABLE READ").await.unwrap();
+            assert_eq!(asked(j!({"1": "a"})).await.unwrap(), j!([{"v": 1}]));
+            assert_eq!(asked(j!({"1": "it's"})).await.unwrap(), j!([{"v": 4}]));
+            assert_eq!(asked(j!({"1": "z"})).await.unwrap(), j!([]), "no such key");
+            for sql in ["UPDATE kv SET v = 10 WHERE k = 'a'", "DELETE FROM kv WHERE k = 'c'"] {
+                in_session(&app, "s", sql).await.unwrap();
+            }
+            in_session(&app, "other", "UPDATE kv SET v = 20 WHERE k = 'b'").await.unwrap();
+            assert_eq!(asked(j!({"1": "a"})).await.unwrap(), j!([{"v": 10}]), "its own version");
+            assert_eq!(asked(j!({"1": "c"})).await.unwrap(), j!([]), "gone here");
+            let plans = app.lake.state::<crate::serve::PointPlans>().unwrap();
+            assert!(plans.holds(SQL) && !plans.holds("SELECT v FROM kv WHERE k = 'a'"), "its text as it was sent is read, and none made for a value");
+            assert_eq!(asked(j!({"1": "b"})).await.unwrap(), j!([{"v": 2}]), "its snapshot's, not the version since");
+            asked(j!({"2": "a"})).await.expect_err("no value for $1");
+            assert_eq!(crate::codes::of(&asked(j!({"1": "a"})).await.unwrap_err()), "25P02", "it failed the transaction");
+            in_session(&app, "s", "ROLLBACK").await.unwrap();
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         }
@@ -30547,6 +30680,69 @@ mod tests {
             }
             other("INSERT INTO key_first (pid) VALUES (lastval())").await.unwrap();
             assert_eq!(run("SELECT pid = id FROM key_first ORDER BY id DESC LIMIT 1").await.unwrap(), "true");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A statement its writer got wrong is refused with a code that says how (`codes::kind`: a 4xx over HTTP, the Postgres
+    /// port's own code), never as an internal error, which says the server failed: a name that isn't there or is taken, a
+    /// thing of another kind, words that don't read, a value an option doesn't take.
+    #[tokio::test]
+    async fn a_callers_mistake_is_never_an_internal_error() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| run_sql(&app, &node, sql);
+            for sql in [
+                "CREATE TABLE a (id BIGINT PRIMARY KEY, n BIGINT, v VARCHAR, ts TIMESTAMP)", "CREATE TABLE b (id BIGINT, v VARCHAR, ts TIMESTAMP)",
+                "CREATE MATERIALIZED VIEW mv AS SELECT v, count(*) AS c FROM a GROUP BY v", "CREATE SEQUENCE sq", "CREATE MACRO dbl(x) AS x * 2",
+                "CREATE TASK tk SCHEDULE '1 day' AS SELECT 1", "CREATE SHARE sh",
+            ] {
+                run(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let mut wrong = vec![];
+            for (code, all) in [
+                // (what a name names isn't there)
+                ("42704", &["DROP TASK nope", "DROP SECRET nope", "DROP SHARE nope", "DROP RECIPIENT nope", "ALTER SHARE nope ADD TABLE b", "DETACH nope",
+                            "COMMENT ON SEQUENCE nope IS 'x'", "CREATE TASK t2 AFTER nope AS SELECT 1", "GRANT SELECT ON SHARE sh TO RECIPIENT nope", "AWAIT 'nope'"][..]),
+                ("42703", &["SELECT COLUMNS('zz') FROM a", "CREATE MATERIALIZED VIEW m2 (PRIMARY KEY (zz)) AS SELECT id, v FROM b"]),
+                ("42883", &["SELECT dbl()", "SELECT dbl(1, 2)", "SELECT dbl(y => 1)", "COMMENT ON FUNCTION nope IS 'x'", "CALL run()"]),
+                ("3D000", &["CREATE DATABASE x CLONE nope", "ALTER DATABASE nope REFRESH a", "DROP SEQUENCE nodb.x.y"]),
+                // (it is there already)
+                ("42P07", &["CREATE MATERIALIZED VIEW a AS SELECT v, count(*) AS c FROM b GROUP BY v"]),
+                ("42701", &["CREATE TABLE c (id INT, id INT)"]),
+                // (it is another kind of thing)
+                ("42809", &["DROP TABLE mv", "ALTER MATERIALIZED VIEW a DETACH"]),
+                // (words that don't read)
+                ("42P01", &["COMMENT ON TABLE nope IS 'x'", "COMMENT ON VIEW nope IS 'x'"]),
+                ("3F000", &["COMMENT ON SCHEMA nope IS 'x'"]),
+                ("42601", &["ALTER TASK tk", "GRANT USAGE ON SCHEMA public TO rl", "COMMENT ON TABLE a IS 5", "CREATE TASK t2 AS SELECT 1",
+                            "CREATE USER u PASSWORD", "ALTER SEQUENCE sq", "BACKUP DATABASE", "IF true THEN SELECT 1", "PRINT", "LEAVE", "CREATE TYPE m AS ENUM ()", "CREATE OR REPLACE TABLE IF NOT EXISTS c (id INT)",
+                            "INSERT INTO b VALUES (1, 'x', NULL) ON CONFLICT DO UPDATE SET v = 'x'", "SELECT * FROM a ASOF JOIN b ON a.id = b.id", "REFRESH MATERIALIZED VIEW"]),
+                ("42P02", &["DECLARE PARAMETER $q INT; SELECT $q", "SELECT $1"]),
+                // (a value it doesn't take)
+                ("22023", &["CREATE MATERIALIZED VIEW m2 WITH (nope = 1) AS SELECT v, count(*) AS c FROM a GROUP BY v", "COPY a TO 'x.csv' (NOPE 1)", "ALTER SEQUENCE sq RESTART WITH -5", "ALTER SEQUENCE sq INCREMENT BY 0",
+                            "CREATE SECRET g (TYPE git, TOKEN 'x')",
+                            "SELECT * FROM a AT (TIMESTAMP => NULL)"]),
+                ("22007", &["CREATE MATERIALIZED VIEW m2 WITH (lateness = 'x') AS SELECT v, count(*) AS c FROM a GROUP BY v"]),
+                ("22015", &["CREATE MATERIALIZED VIEW m2 WITH (lateness = '9999999999999999999 weeks') AS SELECT v, count(*) AS c FROM a GROUP BY v"]),
+                ("0Z002", &["RAISE"]),
+                ("42P17", &["CREATE MATERIALIZED VIEW m2 AS SELECT v, count(*) AS c FROM b GROUP BY v EMIT FINAL"]),
+                // (it can't be done)
+                ("0A000", &["DO LANGUAGE nope $$ x $$", "CREATE MATERIALIZED VIEW m2 AS SELECT nextval('sq') AS r, id FROM a", "ALTER TABLE a RENAME TO nodb.x.y"]),
+                ("42P16", &["CREATE OR ALTER TABLE a (id BIGINT PRIMARY KEY)"]),
+                ("42712", &["SELECT * FROM a, a", "WITH x AS (SELECT 1), x AS (SELECT 2) SELECT * FROM x"]),
+            ] {
+                for sql in all {
+                    match run(sql).await {
+                        Ok(a) => wrong.push(format!("{sql}: answered {a}")),
+                        Err(e) if crate::codes::of(&e) == code => {}
+                        Err(e) => wrong.push(format!("{sql}: {}, not {code}: {e:#}", crate::codes::of(&e))),
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
             marks.abort();
         }
         .await

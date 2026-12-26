@@ -166,7 +166,7 @@ pub(crate) fn read(w: &mut crate::words::Words) -> Result<Stmt> {
 
 /// What a `CREATE INDEX` says, checked as far as it can be without the table.
 fn create(c: ast::CreateIndex) -> Result<Change> {
-    ensure!(c.alter_options.is_empty(), "CREATE INDEX … {}: MySQL's options for ALTER TABLE aren't taken", c.alter_options.iter().map(|o| o.to_string()).collect::<Vec<_>>().join(" "));
+    ensure!(c.alter_options.is_empty(), crate::codes::coded("0A000", format!("CREATE INDEX … {}: MySQL's options for ALTER TABLE aren't taken", c.alter_options.iter().map(|o| o.to_string()).collect::<Vec<_>>().join(" "))));
     let using = c.using.as_ref().or_else(|| c.index_options.iter().find_map(|o| match o {
         ast::IndexOption::Using(u) => Some(u),
         _ => None,
@@ -175,7 +175,7 @@ fn create(c: ast::CreateIndex) -> Result<Change> {
     if let Some(u) = using.as_deref().filter(|u| matches!(*u, "hnsw" | "ivfflat" | "bm25" | "fts" | "diskann" | "vector")) {
         return Err(crate::codes::coded("0A000", format!("USING {u}: vector and text indexes come with ADR-051's phase 2; until then a nearest-neighbour query scans exactly (ORDER BY array_cosine_distance(…) LIMIT k)")));
     }
-    ensure!(!c.columns.is_empty(), "CREATE INDEX … ON table (column [, …]): the columns it is on");
+    ensure!(!c.columns.is_empty(), crate::codes::coded("42601", "CREATE INDEX … ON table (column [, …]): the columns it is on"));
     let keys = c.columns.iter().map(|k| {
         let class = k.operator_class.as_ref().map_or(String::new(), |c| format!(" {c}"));
         Key { expr: crate::text::print(&k.column.expr), rest: format!("{class}{}", k.column.options) }
@@ -200,7 +200,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
     match c {
         Change::Create { name, table, keys, using, include, predicate, with, if_not_exists } => {
             let (other, table) = crate::ddl::resolve(lake, &table).await?;
-            ensure!(other.is_none(), "{table} is an attached lake's: make its index from a node of that lake");
+            ensure!(other.is_none(), crate::codes::coded("0A000", format!("{table} is an attached lake's: make its index from a node of that lake")));
             let meta = match lake.cat.get::<TableMeta>(&table_key(&table)).await?.filter(|_| !crate::sys::hidden(&table)) {
                 Some(m) => m,
                 None if lake.cat.get::<Value>(&crate::ddl::query_key(&table)).await?.is_some() => bail!("\"{table}\" is a view: an index is on a table or a materialized view"),
@@ -218,7 +218,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
         Change::Put { name, index } => {
             let meta = lake.cat.get::<TableMeta>(&table_key(&index.table)).await?.filter(|_| !crate::sys::hidden(&index.table));
             let meta = meta.with_context(|| format!("relation \"{}\" does not exist", index.table))?;
-            ensure!(index.columns().iter().all(|c| meta.live().any(|(s, _, _)| s == c)), "an index's column does not exist in {}", index.table);
+            ensure!(index.columns().iter().all(|c| meta.live().any(|(s, _, _)| s == c)), crate::codes::coded("42703", format!("an index's column does not exist in {}", index.table)));
             // (its own, under its transaction's mark, is written over: a COMMIT sent again)
             let own = lake.cat.get::<Index>(&key(&name)).await?.is_some_and(|i| i.made_by.is_some() && i.made_by == index.made_by);
             ensure!(own || !taken(lake, &name).await?, "relation \"{name}\" already exists");
@@ -246,7 +246,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                 [t] => crate::text::join(crate::text::split(&name).0, t),
                 _ => to,
             };
-            ensure!(crate::text::split(&to).0 == crate::text::split(&name).0, "an index stays in its table's schema");
+            ensure!(crate::text::split(&to).0 == crate::text::split(&name).0, crate::codes::coded("0A000", "an index stays in its table's schema: give its new name alone"));
             let to = crate::ddl::new_name(lake, &to).await?;
             ensure!(!taken(lake, &to).await?, "relation \"{to}\" already exists");
             lake.cat.commit(vec![(key(&to), json(&index))], &[key(&name)]).await?;
@@ -303,7 +303,7 @@ pub(crate) async fn made(lake: &Lake, meta: &TableMeta, c: Change, held: &BTreeS
     let name = match name {
         Some(n) => match n.rsplit_once('.') {
             Some((s, n)) => {
-                ensure!(s == schema, "an index is in its table's schema ({schema}), not {s}");
+                ensure!(s == schema, crate::codes::coded("0A000", format!("an index is in its table's schema ({schema}), not {s}: give its name alone")));
                 crate::text::join(schema, n)
             }
             None => crate::text::join(schema, &n),
@@ -425,7 +425,7 @@ pub(crate) async fn taken_but(lake: &Lake, name: &str, gone: &[String]) -> Resul
 /// The index a name resolves to in this lake.
 async fn find(lake: &Lake, name: &str) -> Result<Option<(String, Index)>> {
     let (other, local) = crate::ddl::resolve(lake, name).await?;
-    ensure!(other.is_none(), "{name} is an attached lake's index: change it from a node of that lake");
+    ensure!(other.is_none(), crate::codes::coded("0A000", format!("{name} is an attached lake's index: change it from a node of that lake")));
     Ok(lake.cat.get::<Index>(&key(&local)).await?.map(|i| (local, i)))
 }
 
