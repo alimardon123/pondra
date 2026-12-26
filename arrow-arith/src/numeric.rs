@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-176.
 
 //! Defines numeric arithmetic kernels on [`PrimitiveArray`], such as [`add`]
 
@@ -453,9 +454,7 @@ fn timestamp_op<T: TimestampOp>(
                 l_s,
                 r,
                 r_s,
-                T::add_year_month(l, r, l_tz).ok_or(ArrowError::ComputeError(
-                    "Timestamp out of range".to_string()
-                ))
+                T::add_year_month(l, r, l_tz).ok_or_else(out_of_range)
             )
         }
         (Op::Sub | Op::SubWrapping, Interval(YearMonth)) => {
@@ -465,9 +464,7 @@ fn timestamp_op<T: TimestampOp>(
                 l_s,
                 r,
                 r_s,
-                T::sub_year_month(l, r, l_tz).ok_or(ArrowError::ComputeError(
-                    "Timestamp out of range".to_string()
-                ))
+                T::sub_year_month(l, r, l_tz).ok_or_else(out_of_range)
             )
         }
 
@@ -478,9 +475,7 @@ fn timestamp_op<T: TimestampOp>(
                 l_s,
                 r,
                 r_s,
-                T::add_day_time(l, r, l_tz).ok_or(ArrowError::ComputeError(
-                    "Timestamp out of range".to_string()
-                ))
+                T::add_day_time(l, r, l_tz).ok_or_else(out_of_range)
             )
         }
         (Op::Sub | Op::SubWrapping, Interval(DayTime)) => {
@@ -490,34 +485,36 @@ fn timestamp_op<T: TimestampOp>(
                 l_s,
                 r,
                 r_s,
-                T::sub_day_time(l, r, l_tz).ok_or(ArrowError::ComputeError(
-                    "Timestamp out of range".to_string()
-                ))
+                T::sub_day_time(l, r, l_tz).ok_or_else(out_of_range)
             )
         }
 
         (Op::Add | Op::AddWrapping, Interval(MonthDayNano)) => {
             let r = r.as_primitive::<IntervalMonthDayNanoType>();
+            let one = (r_s && !l_s && r.null_count() == 0).then(|| r.value(0));
+            if let Some(moved) = one.and_then(|by| moved_alike(l, by, false)) {
+                return Ok(Arc::new(moved));
+            }
             try_op!(
                 l,
                 l_s,
                 r,
                 r_s,
-                T::add_month_day_nano(l, r, l_tz).ok_or(ArrowError::ComputeError(
-                    "Timestamp out of range".to_string()
-                ))
+                T::add_month_day_nano(l, r, l_tz).ok_or_else(out_of_range)
             )
         }
         (Op::Sub | Op::SubWrapping, Interval(MonthDayNano)) => {
             let r = r.as_primitive::<IntervalMonthDayNanoType>();
+            let one = (r_s && !l_s && r.null_count() == 0).then(|| r.value(0));
+            if let Some(moved) = one.and_then(|by| moved_alike(l, by, true)) {
+                return Ok(Arc::new(moved));
+            }
             try_op!(
                 l,
                 l_s,
                 r,
                 r_s,
-                T::sub_month_day_nano(l, r, l_tz).ok_or(ArrowError::ComputeError(
-                    "Timestamp out of range".to_string()
-                ))
+                T::sub_month_day_nano(l, r, l_tz).ok_or_else(out_of_range)
             )
         }
         _ => {
@@ -529,6 +526,39 @@ fn timestamp_op<T: TimestampOp>(
         }
     };
     Ok(Arc::new(array.with_timezone_opt(l.timezone())))
+}
+
+/// What a time past its type's years is refused with, made where one is: not for each row.
+#[cold]
+fn out_of_range() -> ArrowError {
+    ArrowError::ComputeError("Timestamp out of range".to_string())
+}
+
+/// Every time of `l` moved by one interval, or back by it (`minus`), as one sum of whole numbers. `None` where that isn't
+/// what it is: a zone has rules, months differ in length, an interval holds a part of the unit, or a time is far from any
+/// year in use, where chrono says whether there is such a day.
+fn moved_alike<T: ArrowTimestampType>(
+    l: &PrimitiveArray<T>,
+    by: IntervalMonthDayNano,
+    minus: bool,
+) -> Option<PrimitiveArray<T>> {
+    const DAY: i128 = 86_400_000_000_000;
+    let unit: i128 = match T::UNIT {
+        TimeUnit::Second => 1_000_000_000,
+        TimeUnit::Millisecond => 1_000_000,
+        TimeUnit::Microsecond => 1_000,
+        TimeUnit::Nanosecond => 1,
+    };
+    let nanos = i128::from(by.days) * DAY + i128::from(by.nanoseconds);
+    if by.months != 0 || nanos % unit != 0 || l.timezone().is_some() {
+        return None;
+    }
+    let by = nanos / unit * if minus { -1 } else { 1 };
+    // (a hundred thousand years: chrono's end past 262,000)
+    let far = (36_500_000 * DAY / unit).min(i64::MAX as i128) - by.abs();
+    let (by, far) = (i64::try_from(by).ok()?, i64::try_from(far).ok()?);
+    let near = l.values().iter().fold(true, |near, v| near & (*v < far) & (*v > -far));
+    near.then(|| l.unary(|v| v + by))
 }
 
 /// Arithmetic trait for date arrays
@@ -1000,6 +1030,36 @@ mod tests {
 
     const fn date_to_days(date: NaiveDate) -> i32 {
         date.signed_duration_since(EPOCH).num_days() as i32
+    }
+
+    /// A column of times moved by one interval is each of them moved by it.
+    #[test]
+    fn times_moved_by_one_interval_are_each_moved() {
+        fn check<T: TimestampOp>() {
+            let time = |i: i64| (i * 7_919).wrapping_mul(1_000_003 * 97) % 9_000_000_000_000 - 77;
+            let near: Vec<Option<i64>> = (0..3_000).map(|i| (i % 13 != 0).then(|| time(i))).collect();
+            // (a time near the end of its type's years: each is asked for)
+            let far: Vec<Option<i64>> = near.iter().copied().chain([Some(i64::MAX / 1_100_000), None]).collect();
+            let days = [(0, 1, 0), (0, -40, 3_600_000_000_000), (0, 0, 1), (0, 0, 1_500), (0, 3, -1_000_000), (0, 0, 0), (1, 0, 0), (-13, 2, 5_000_000_000)];
+            for times in [near, far] {
+                let array = PrimitiveArray::<T>::from_iter(times.iter().copied());
+                for (months, days, nanos) in days {
+                    let by = IntervalMonthDayNano::new(months, days, nanos);
+                    let interval = Scalar::new(IntervalMonthDayNanoArray::from(vec![by]));
+                    let utc: Tz = "+00:00".parse().unwrap();
+                    let each: Option<Vec<_>> = times.iter().map(|t| t.map_or(Some(None), |t| T::add_month_day_nano(t, by, utc).map(Some))).collect();
+                    let back: Option<Vec<_>> = times.iter().map(|t| t.map_or(Some(None), |t| T::sub_month_day_nano(t, by, utc).map(Some))).collect();
+                    for (moved, each) in [(add(&array, &interval), each), (sub(&array, &interval), back)] {
+                        let moved = moved.ok().map(|m| m.as_primitive::<T>().iter().collect::<Vec<_>>());
+                        assert_eq!(moved, each, "{:?} by {by:?}", T::UNIT);
+                    }
+                }
+            }
+        }
+        check::<TimestampSecondType>();
+        check::<TimestampMillisecondType>();
+        check::<TimestampMicrosecondType>();
+        check::<TimestampNanosecondType>();
     }
 
     fn test_neg_primitive<T: ArrowPrimitiveType>(

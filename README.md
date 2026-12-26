@@ -1,16 +1,16 @@
-# Seventeen crates, with Pondra's changes
+# Eighteen crates, with Pondra's changes
 
 What [Pondra](https://github.com/alimardon123/pondra) builds with in place of the crates.io packages of the same names and versions:
-`arrow-array`, `arrow-cast`, `arrow-csv`, `arrow-json`, `arrow-schema` and `arrow-string` 59.3.0, `crc-fast` 1.10.0, `datafusion-common`, `datafusion-datasource`, `datafusion-expr`, `datafusion-functions-aggregate-common`,
+`arrow-arith`, `arrow-array`, `arrow-cast`, `arrow-csv`, `arrow-json`, `arrow-schema` and `arrow-string` 59.3.0, `crc-fast` 1.10.0, `datafusion-common`, `datafusion-datasource`, `datafusion-expr`, `datafusion-functions-aggregate-common`,
 `datafusion-optimizer`, `datafusion-physical-expr`, `datafusion-physical-plan` and `datafusion-sql` 55.1.0, `parquet` 59.3.0, `sqlparser` 0.62.0;
 and `built-once`, a small macro of ours that four of them use. This branch shares no history with `main`, whose `Cargo.toml` names
 its last commit under `[patch.crates-io]`.
 
 - The first commit holds the crates as published on crates.io, each under its own licence (its `LICENSE` and `NOTICE` files); `parquet`,
-  `datafusion-datasource`, `arrow-string` and `arrow-cast` came later, each in a commit of its own.
+  `datafusion-datasource`, `arrow-string`, `arrow-cast` and `arrow-arith` came later, each in a commit of its own.
 - The commits after it hold our changes: the same code once in a program, not once for each crate that uses it, a parsed
   statement whose text reads back as the same statement, two loops that take less time, hash tables of half the size, a planner that does not work out again what it
-  has, a CSV reader that splits records many bytes at a time, a JSON reader that takes a whole row in one pass, a Parquet writer that encodes many values at a time, a timestamp moved by an interval in whole numbers, a LIKE whose texts are found many bytes at a time, a decimal read from its text in one pass, and a file's write that fails with its store's own reason. No query's answer changes, but for a JSON number that is not
+  has, a CSV reader that splits records many bytes at a time, a JSON reader that takes a whole row in one pass, a Parquet writer that encodes many values at a time, a timestamp moved by an interval in whole numbers, and a column of them by one interval in one sum, a LIKE whose texts are found many bytes at a time, a decimal read from its text in one pass, and a file's write that fails with its store's own reason. No query's answer changes, but for a JSON number that is not
   whole where whole numbers are read: refused, and not cut. Each file changed says so in its header.
 
 Why, and how a new version is made: `docs/adr-099-datafusion-with-our-changes.md`, `docs/adr-102-the-parser-with-our-changes.md` and
