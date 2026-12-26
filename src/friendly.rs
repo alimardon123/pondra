@@ -5368,7 +5368,7 @@ fn renames(s: &Select) -> bool {
 fn names_written(o: &WildcardAdditionalOptions) -> bool { o.opt_rename.is_some() || o.opt_ilike.is_some() }
 
 /// The columns a `*` (`of` none) or a `t.*` reaches: the FROM's, or `t`'s own of them, which a join by names doesn't show all
-/// of (`apart`).
+/// of (`read_apart`).
 fn reached<'c>(of: Option<&'c str>, cols: &'c [Column], apart: &'c [Column]) -> impl Iterator<Item = &'c Column> {
     let cols = if of.is_some() && !apart.is_empty() { apart } else { cols };
     cols.iter().filter(move |c| of.is_none_or(|t| c.table.as_deref().is_some_and(|ct| ct.eq_ignore_ascii_case(t))))
