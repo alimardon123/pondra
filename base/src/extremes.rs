@@ -37,12 +37,12 @@ pub fn max_by(name: &'static str, keys: Keys) -> AggregateUDF { AggregateUDF::fr
 pub fn min_by(name: &'static str, keys: Keys) -> AggregateUDF { AggregateUDF::from(Extreme { name, inner: min_udaf(), desc: false, by: Some(keys) }) }
 
 /// The field of an aggregate `f` that answers one of its first argument's values: a jsonb where that is one, which compares and
-/// sorts as one then (DataFusion's own has the type alone).
+/// sorts as one then, or a uuid (DataFusion's own has the type alone).
 pub fn of_its_kind(f: &impl AggregateUDFImpl, args: &[FieldRef]) -> Result<FieldRef> {
     let types = args.iter().map(|a| a.data_type().clone()).collect::<Vec<_>>();
-    let jsonb = args.first().and_then(|a| a.metadata().get_key_value(MARK)).filter(|(_, mark)| *mark == "jsonb");
+    let mark = args.first().and_then(|a| a.metadata().get_key_value(MARK));
     let field = Field::new(f.name(), f.return_type(&types)?, f.is_nullable());
-    Ok(Arc::new(field.with_metadata(jsonb.map(|(k, v)| (k.clone(), v.clone())).into_iter().collect())))
+    Ok(Arc::new(field.with_metadata(mark.map(|(k, v)| (k.clone(), v.clone())).into_iter().collect())))
 }
 
 /// DataFusion's `max` (`desc`) or `min`, with the types whose order differs taken over.

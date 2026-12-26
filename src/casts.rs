@@ -1060,8 +1060,9 @@ impl AnalyzerRule for TextCasts {
                 return Ok(Transformed::no(plan));
             }
             let schema = plan_schema(&plan)?;
+            let compares = matches!(plan, LogicalPlan::Filter(_) | LogicalPlan::Join(_));
             let read = crate::optimize::named_exprs(plan, &mut |e| {
-                crate::optimize::expr_up(e, &mut |e| self.0.iter().try_fold(as_deep(e, &schema)?.transform_data(|e| leafed(e, &schema))?, |e, r| e.transform_data(|e| (r.read)(e, &schema))))
+                crate::optimize::expr_up(e, &mut |e| self.0.iter().try_fold(as_deep(e, &schema)?.transform_data(|e| leafed(e, &schema, compares))?, |e, r| e.transform_data(|e| (r.read)(e, &schema))))
             })?;
             if read.transformed { read.map_data(reschema) } else { Ok(read) }
         })
@@ -1206,8 +1207,9 @@ fn joined(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 }
 
 /// A cast to text of a timestamp, a time, a float, an interval, a difference of timestamps or bytes as a cast of its
-/// `pondra_leaf_text`; a jsonb's is `plain_text`.
-fn leafed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+/// `pondra_leaf_text`; one of a jsonb, a uuid or a json is `plain_text`. (A uuid compares as its text: where a plan `compares`,
+/// in a WHERE or a join, its cast is simplified away, and the files' pages are passed over by it as by the uuid.)
+fn leafed(e: Expr, schema: &DFSchema, compares: bool) -> Result<Transformed<Expr>> {
     if joins(&e) {
         return joined(e, schema);
     }
@@ -1223,12 +1225,13 @@ fn leafed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     }
     let of = value.to_field(schema).map(|(_, f)| f);
     if !of.as_ref().is_ok_and(|f| said(f.data_type())) {
-        return Ok(if of.is_ok_and(|f| crate::jsonb_order::is(&f)) { plain_text(e) } else { Transformed::no(e) });
+        return Ok(if of.is_ok_and(|f| crate::jsonb_order::is(&f) || !compares && crate::column_types::of(&f).is_some()) { plain_text(e) } else { Transformed::no(e) });
     }
     Ok(Transformed::yes(recast(e, |v| WHOLE[3].call(vec![v]))))
 }
 
-/// A cast to text of a jsonb, as text and no more: `doc::text` sorts and compares as text. DataFusion hands a cast's column
+/// A cast to text of a jsonb, as text and no more: `doc::text` sorts and compares as text, and `id::text` of a uuid goes to a
+/// client as one. DataFusion hands a cast's column
 /// the marks of what it casts, unless the cast's own field says otherwise, as a field with a name does.
 fn plain_text(e: Expr) -> Transformed<Expr> {
     let named = |f: FieldRef| Arc::new(f.as_ref().clone().with_name("text"));
