@@ -228,3 +228,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    entry with the names and the query its statement gave (`unstaged`), never a staged one. A set with one view that can't be made
    beside (`fits_beside`: fed by a topic, published, EMIT, turned plain or materialized, …) is dropped first and made again whole
    (`remade`), as the plan says. What a stopped leader left goes together (`replace::drop_stale_staged`). `cargo test --lib a_view_set_`
+   Not held yet, by a view replaced alone either: a query planned before a swap and scanned after it reads the old view by the new
+   one's `$deleted` (`query::dead`) and log start (`query::listed`), so old versions count too, or rows are missed; the ignored test
+   `a_view_replaced_between_a_querys_plan_and_its_scan_is_read_whole` shows it.
