@@ -12,7 +12,7 @@ use std::sync::LazyLock;
 
 /// The front's look (`passes.rs`): capitals in a name the planner takes as it is written.
 pub(crate) fn pass() -> crate::passes::Pass {
-    crate::passes::Pass { name: "folded.capitals", order: 4, words: vec!["from", "using", "exclude", "except", "replace", "rename"], marks: vec![], literals: false, run: crate::passes::Run::Wants(wanted) }
+    crate::passes::Pass { name: "folded.capitals", order: 4, words: vec!["from", "using", "exclude", "except", "replace", "rename", "unpivot"], marks: vec![], literals: false, run: crate::passes::Run::Wants(wanted) }
 }
 
 /// A stored body as it is read: its names in lower case.
@@ -33,6 +33,7 @@ pub(crate) fn read(sql: &str, stmts: &mut [Statement]) -> bool {
     let mut changed = fold(stmts);
     let Ok(lower) = crate::parsed::pondra(&lower) else { return changed };
     for (stmt, mut read) in stmts.iter_mut().zip(lower) {
+        changed |= labelled(stmt, &mut read);
         match stmt {
             Statement::CreateView(v) if !v.materialized => continue,
             Statement::CreateTable(_) | Statement::CreateView(_) => {
@@ -71,6 +72,32 @@ fn called_as(written: &mut Query, read: &mut Query) {
     each(read, |name| *name = names.pop_front().unwrap_or_else(|| name.clone()));
 }
 
+/// The names an UNPIVOT gives its columns (`jan AS January`) are values of its rows: quoted in `written`, so that they are read as
+/// they stand, and in `read`, the same statement with its names in lower case. Whether there was one with a capital.
+fn labelled(written: &mut Statement, read: &mut Statement) -> bool {
+    struct Labels<F>(F);
+    impl<F: FnMut(&mut Ident)> VisitorMut for Labels<F> {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<()> {
+            if let TableFactor::Unpivot { columns, .. } = t {
+                columns.iter_mut().filter_map(|c| c.alias.as_mut()).for_each(&mut self.0);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let (mut labels, mut capitals) = (std::collections::VecDeque::new(), false);
+    let _ = crate::walk::visit_mut(written, &mut Labels(|name: &mut Ident| {
+        if name.quote_style.is_none() && name.value.contains(char::is_uppercase) {
+            (*name, capitals) = (Ident::with_quote('"', &*name.value), true);
+        }
+        labels.push_back(name.clone());
+    }));
+    if capitals {
+        let _ = crate::walk::visit_mut(read, &mut Labels(|name: &mut Ident| *name = labels.pop_front().unwrap_or_else(|| name.clone())));
+    }
+    capitals
+}
+
 /// `stmts`, with the names the planner takes as they are written in lower case. Whether any was written otherwise.
 fn fold(stmts: &mut [Statement]) -> bool {
     let mut names = Names(false);
@@ -83,7 +110,8 @@ fn fold(stmts: &mut [Statement]) -> bool {
 fn wanted(sql: &str) -> bool {
     static CALLED: LazyLock<regex::Regex> = LazyLock::new(|| crate::text::look(r"(?s)\b(?i:from|using)\b.*[A-Z]\w*\s*\("));
     static STARRED: LazyLock<regex::Regex> = LazyLock::new(|| crate::text::look(r"\*\s*(?i:exclude|except|replace|rename)\b"));
-    STARRED.is_match(sql) && sql.bytes().any(|b| b.is_ascii_uppercase()) || CALLED.is_match(sql) && called(sql)
+    static NAMED: LazyLock<regex::Regex> = LazyLock::new(|| crate::text::look(r"(?i)\bunpivot\b"));
+    (STARRED.is_match(sql) || NAMED.is_match(sql)) && sql.bytes().any(|b| b.is_ascii_uppercase()) || CALLED.is_match(sql) && called(sql)
 }
 
 /// Whether a function with capitals in its name is called where a FROM or a USING names a table. (`COUNT(…)` in a list isn't
@@ -232,6 +260,8 @@ mod tests {
             ("CREATE VIEW V AS SELECT X FROM T", (false, "CREATE VIEW V AS SELECT X FROM T")),
             ("CREATE MATERIALIZED VIEW V AS SELECT * EXCLUDE (X) FROM T", (true, "CREATE MATERIALIZED VIEW V AS SELECT * EXCLUDE (x) FROM t")),
             ("CREATE MATERIALIZED VIEW V AS SELECT A, Sum(X) FROM T GROUP BY A", (true, "CREATE MATERIALIZED VIEW V AS SELECT a, Sum(x) AS \"Sum(X)\" FROM t GROUP BY a")),
+            ("SELECT * FROM T UNPIVOT (V FOR N IN (Jan AS January, Feb))", (true, "SELECT * FROM t UNPIVOT(v FOR n IN (jan AS \"January\", feb))")),
+            ("CREATE VIEW W AS SELECT * FROM T UNPIVOT (V FOR N IN (Jan AS January))", (true, "CREATE VIEW W AS SELECT * FROM T UNPIVOT(V FOR N IN (Jan AS \"January\"))")),
             ("PREPARE P AS SELECT A FROM T", (false, "PREPARE p AS SELECT a FROM t")),
         ] {
             let mut stmts = crate::parsed::pondra(sql).unwrap();

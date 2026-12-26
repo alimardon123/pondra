@@ -8,8 +8,8 @@
 //!   (`1_000_000`), `^`, `0x1F`, a prefix alias (`d: id`): one text pass until after 1.0, counted
 //!   (`built_tests::dialect::the_lexer_forms_are_one_counted_text_pass`).
 //! - In the parse, hooks of the fallback dialect (`dialect.rs`): list comprehensions (`[x * 2 FOR x IN l IF x > 0]`) as
-//!   `array_transform(…, x -> …)`, `LAMBDA x: …` as `x -> …`, DuckDB's `PIVOT` and `UNPIVOT` statements as the
-//!   standard's (`reordered`), and `x [NOT] IN [list]` and `x [NOT] GLOB 'pattern'`; and, read from the statement's
+//!   `array_transform(…, x -> …)`, `LAMBDA x: …` as `x -> …`, DuckDB's `PIVOT` and `UNPIVOT` queries as the
+//!   standard's (`pivots`), and `x [NOT] IN [list]` and `x [NOT] GLOB 'pattern'`; and, read from the statement's
 //!   tokens where no hook place reaches (`dialect::spliced`), DuckDB's FROM first with a WHERE and no SELECT, its
 //!   `ASOF JOIN … ON a.t >= b.t` as Snowflake's, `USING SAMPLE`, Postgres's `FOR NO KEY UPDATE` and `FOR KEY SHARE`, and
 //!   the forms other bases spell their own way (`respelled`: `LIMIT 25%`, `TABLESAMPLE 10%`, `STRUCT(a INT)`, a CTE's
@@ -33,7 +33,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::ast::*;
 use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect};
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
-use datafusion::sql::sqlparser::tokenizer::{Location, Token, TokenWithSpan};
+use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan};
 use datafusion::sql::sqlparser::keywords::Keyword;
 use pondra_base::dialect::{spliced, Piece, Rest, Splice};
 use regex::Regex;
@@ -41,6 +41,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
+
+mod pivots;
 
 fn expr(sql: &str) -> Result<Expr> { Ok(crate::parsed::expression(sql)?) }
 /// The literal `n`, made without a parse: `ORDER BY ALL` writes one for each column of its answer.
@@ -227,26 +229,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                 hook: Hook::Prefix(trim_from),
             }),
         },
-        Pass {
-            name: "friendly.pivot",
-            order: 30,
-            words: vec!["pivot"],
-            marks: vec![],
-            literals: true,
-            run: Run::Parse(Parse {
-                claims: "pivot",
-                reads: &["PIVOT t ON g USING sum(x) GROUP BY id", "PIVOT t ON g IN ('a', 'b') USING sum(x) AS s ORDER BY 1 LIMIT 3", "PIVOT (SELECT * FROM t) ON g"],
-                hook: Hook::Statement(pivot_statement),
-            }),
-        },
-        Pass {
-            name: "friendly.unpivot",
-            order: 40,
-            words: vec!["unpivot"],
-            marks: vec![],
-            literals: true,
-            run: Run::Parse(Parse { claims: "unpivot", reads: &["UNPIVOT t ON a, b INTO NAME k VALUE v ORDER BY 1", "UNPIVOT t ON a, b"], hook: Hook::Statement(unpivot_statement) }),
-        },
+        pivots::pass(),
         Pass {
             name: "friendly.power",
             order: 45,
@@ -1017,180 +1000,6 @@ fn comprehension(p: &mut Parser) -> Option<Result<Expr, datafusion::sql::sqlpars
         })
     };
     Some(read(p))
-}
-
-/// DuckDB's PIVOT statement, read by the fallback dialect as the standard's (`reordered`).
-fn pivot_statement(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError>> { reordered(d, p, Keyword::PIVOT) }
-
-/// DuckDB's UNPIVOT statement, read by the fallback dialect as the standard's (`reordered`).
-fn unpivot_statement(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError>> { reordered(d, p, Keyword::UNPIVOT) }
-
-/// DuckDB's PIVOT and UNPIVOT statements as the standard's table factors, their tokens put in that order and read once
-/// by the dialect (so the other hooks read in them too). The tree is the one GenericDialect reads that text to, which the
-/// tree passes take as they took the old text pass's (a PIVOT's ANY asks the data, `rewrite`):
-/// - `PIVOT rel ON col [IN (v, …)] [USING aggs] [GROUP BY g, …] [ORDER BY …] [LIMIT …]` as `SELECT * FROM rel PIVOT
-///   (aggs FOR col IN (v, … | ANY)) [ORDER BY …] [LIMIT …]`, `count(*)` when USING doesn't say, and with a GROUP BY its
-///   source narrowed to `(SELECT g, …, col, the columns aggs name FROM rel) AS __pivot`, as the standard groups by the
-///   columns it is given;
-/// - `UNPIVOT rel ON a, … [INTO NAME n VALUE v] [ORDER BY …] [LIMIT …]` as `SELECT * FROM rel UNPIVOT (v FOR n IN (a,
-///   …)) [ORDER BY …] [LIMIT …]`, `name` and `value` when INTO doesn't say.
-///
-/// None when the statement's first word is not `word`.
-fn reordered(d: &dyn Dialect, p: &mut Parser, word: Keyword) -> Option<Result<Statement, ParserError>> {
-    if !matches!(&p.peek_token_ref().token, Token::Word(w) if w.keyword == word) {
-        return None;
-    }
-    let first = p.next_token();
-    // (the statement's tokens, to its `;`, left for the parser, or its end)
-    let (mut toks, mut depth) = (Vec::new(), 0i32);
-    loop {
-        match p.peek_token_ref().token {
-            Token::EOF => break,
-            Token::SemiColon if depth == 0 => break,
-            Token::LParen => depth += 1,
-            Token::RParen => depth -= 1,
-            _ => {}
-        }
-        toks.push(p.next_token());
-    }
-    let end = toks.last().unwrap_or(&first).span.end;
-    Some(reorder(d, word == Keyword::PIVOT, &toks, end))
-}
-
-fn reorder(d: &dyn Dialect, pivot: bool, toks: &[TokenWithSpan], end: Location) -> Result<Statement, ParserError> {
-    use Keyword::{BY, GROUP, INTO, LIMIT, ON, ORDER, USING};
-    let is = |i: usize, k: Keyword| matches!(toks.get(i).map(|t| &t.token), Some(Token::Word(w)) if w.keyword == k);
-    let word = |s: &str| TokenWithSpan::wrap(Token::make_word(s, None));
-    let keyword = |s: &str| TokenWithSpan::wrap(Token::make_keyword(s));
-    let token = |t: Token| TokenWithSpan::wrap(t);
-    // the statement's clauses, each where its words are at the top level, in their order
-    let words: &[&[Keyword]] = match pivot {
-        true => &[&[ON], &[USING], &[GROUP, BY], &[ORDER, BY], &[LIMIT]],
-        false => &[&[ON], &[INTO], &[ORDER, BY], &[LIMIT]],
-    };
-    let mut found: Vec<Option<(usize, usize)>> = vec![None; words.len()]; // (its words, its body)
-    let mut depth = 0i32;
-    for k in 0..toks.len() {
-        match toks[k].token {
-            Token::LParen => depth += 1,
-            Token::RParen => depth -= 1,
-            _ if depth == 0 => {
-                for (w, ws) in words.iter().enumerate() {
-                    if found[w..].iter().all(Option::is_none) && ws.iter().enumerate().all(|(n, &x)| is(k + n, x)) {
-                        found[w] = Some((k, k + ws.len()));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let ends: Vec<usize> = (0..words.len()).map(|w| found[w + 1..].iter().flatten().map(|f| f.0).next().unwrap_or(toks.len())).collect();
-    let part = |w: usize| found[w].map(|(_, from)| &toks[from..ends[w]]);
-    let tail = |from: usize| (from..words.len()).filter_map(|w| found[w].map(|(at, _)| &toks[at..ends[w]])).flatten().cloned().collect::<Vec<_>>();
-    let said = |what: &str| ParserError::ParserError(format!("{what}{end}"));
-    let Some((on_at, _)) = found[0] else {
-        return Err(said(match pivot {
-            true => "PIVOT: ON names the column (PIVOT orders ON item USING sum(amount))",
-            false => "UNPIVOT: ON names the columns (UNPIVOT orders ON qty, amount INTO NAME field VALUE value)",
-        }));
-    };
-    let rel = &toks[..on_at];
-    let on = part(0).unwrap_or_default();
-    // (a part read alone: an expression, or the select items of a query)
-    let sub = |t: Vec<TokenWithSpan>| Parser::new(d).with_tokens_with_locations(t);
-    let mut out = vec![keyword("SELECT"), token(Token::Mul), keyword("FROM")];
-    if !pivot {
-        let (mut n, mut v) = (word("name"), word("value"));
-        if let Some(into) = part(1) {
-            let named = |t: &TokenWithSpan, s: &str| matches!(&t.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(s));
-            match into {
-                [a, x @ TokenWithSpan { token: Token::Word(_), .. }, b, y @ TokenWithSpan { token: Token::Word(_), .. }] if named(a, "name") && named(b, "value") => (n, v) = (x.clone(), y.clone()),
-                _ => return Err(said("UNPIVOT … INTO NAME n VALUE v")),
-            }
-        }
-        out.extend(rel.iter().cloned());
-        out.extend([keyword("UNPIVOT"), token(Token::LParen), v, keyword("FOR"), n, keyword("IN"), token(Token::LParen)]);
-        out.extend(on.iter().cloned());
-        out.extend([token(Token::RParen), token(Token::RParen)]);
-        out.extend(tail(2));
-    } else {
-        let mut read = sub(on.to_vec());
-        let col = read.parse_expr().and_then(|e| match read.peek_token_ref().token {
-            Token::EOF => Ok(e),
-            _ => read.expected_ref("the end of PIVOT's ON", read.peek_token_ref()),
-        })?;
-        // (`col IN (v, …)`: its column, and the values in its parentheses; a column: ANY)
-        let (col, col_toks, values) = match col {
-            Expr::InList { expr, negated: false, .. } => {
-                let mut depth = 0;
-                let at = (0..on.len()).filter(|&i| {
-                    depth += matches!(on[i].token, Token::LParen) as i32 - matches!(on[i].token, Token::RParen) as i32;
-                    depth == 0 && matches!(&on[i].token, Token::Word(w) if w.keyword == Keyword::IN)
-                });
-                let at = at.last().unwrap_or(on.len());
-                (*expr, &on[..at], on.get(at + 2..on.len().saturating_sub(1)).unwrap_or_default().to_vec())
-            }
-            e @ (Expr::Identifier(_) | Expr::CompoundIdentifier(_)) => (e, on, vec![keyword("ANY")]),
-            _ => return Err(said("PIVOT … ON one column (and IN its values); a pivot on several columns isn't taken yet")),
-        };
-        let using = part(1).map(<[_]>::to_vec).unwrap_or_else(|| vec![word("count"), token(Token::LParen), token(Token::Mul), token(Token::RParen)]);
-        match part(2) {
-            // (the columns it is grouped by, its column, and the ones its aggregates name, each once)
-            Some(group) => {
-                let mut cols: Vec<(String, Vec<TokenWithSpan>)> = Vec::new();
-                let mut add = |key: String, t: Vec<TokenWithSpan>| {
-                    if !cols.iter().any(|(k, _)| *k == key) {
-                        cols.push((key, t));
-                    }
-                };
-                let mut depth = 0;
-                for g in group.split(|t| {
-                    depth += matches!(t.token, Token::LParen) as i32 - matches!(t.token, Token::RParen) as i32;
-                    depth == 0 && t.token == Token::Comma
-                }) {
-                    let key = sub(g.to_vec()).parse_expr().map(|e| e.to_string()).unwrap_or_else(|_| g.iter().map(|t| t.to_string()).collect());
-                    add(key, g.to_vec());
-                }
-                add(col.to_string(), col_toks.to_vec());
-                let aggs = sub([keyword("SELECT")].into_iter().chain(using.iter().cloned()).collect()).parse_query()?;
-                let _ = crate::walk::visit_expressions(&*aggs, |e| {
-                    let parts = match e {
-                        Expr::Identifier(i) => std::slice::from_ref(i),
-                        Expr::CompoundIdentifier(is) => is.as_slice(),
-                        _ => return ControlFlow::<()>::Continue(()),
-                    };
-                    let t = parts.iter().enumerate().flat_map(|(n, i)| (n > 0).then(|| token(Token::Period)).into_iter().chain([TokenWithSpan::new(Token::make_word(&i.value, i.quote_style), i.span)])).collect();
-                    add(e.to_string(), t);
-                    ControlFlow::Continue(())
-                });
-                out.extend([token(Token::LParen), keyword("SELECT")]);
-                for (n, (_, t)) in cols.into_iter().enumerate() {
-                    if n > 0 {
-                        out.push(token(Token::Comma));
-                    }
-                    out.extend(t);
-                }
-                out.push(keyword("FROM"));
-                out.extend(rel.iter().cloned());
-                out.extend([token(Token::RParen), keyword("AS"), word("__pivot")]);
-            }
-            None => out.extend(rel.iter().cloned()),
-        }
-        out.extend([keyword("PIVOT"), token(Token::LParen)]);
-        out.extend(using);
-        out.push(keyword("FOR"));
-        out.extend(col_toks.iter().cloned());
-        out.extend([keyword("IN"), token(Token::LParen)]);
-        out.extend(values);
-        out.extend([token(Token::RParen), token(Token::RParen)]);
-        out.extend(tail(3));
-    }
-    let mut read = sub(out);
-    let statement = read.parse_statement()?;
-    match read.peek_token_ref().token {
-        Token::EOF => Ok(statement),
-        _ => read.expected_ref("the end of the statement", read.peek_token_ref()),
-    }
 }
 
 /// Whether the bracket at `p` is a comprehension: of `,`, `]` and FOR, the first it holds outside the brackets, braces and
@@ -2223,35 +2032,23 @@ impl VisitorMut for Friendly {
     fn post_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<anyhow::Error> {
         self.matching &= !matches!(t, TableFactor::MatchRecognize { .. });
         match t {
-            TableFactor::Pivot { value_source, value_column, table, .. } => {
-                let dynamic = match value_source {
-                    PivotValueSource::List(_) => None,
-                    PivotValueSource::Any(order) => {
-                        let col = value_column.iter().map(crate::text::print).collect::<Vec<_>>().join(", ");
-                        let order = match order.is_empty() {
-                            true => "1".to_string(),
-                            false => order.iter().map(crate::text::print).collect::<Vec<_>>().join(", "),
-                        };
-                        Some(self.asks.over(format!("SELECT DISTINCT {col} FROM {} ORDER BY {order}", crate::text::print(&**table))))
-                    }
-                    PivotValueSource::Subquery(q) => Some(self.asks.over(crate::text::print(&**q))),
-                };
-                let values = match dynamic {
-                    Some(q) => self.asks.ask(|| Ask::Values(q)),
-                    None => None,
-                };
+            TableFactor::Pivot { .. } => {
+                let found = pivots::questions(t).into_iter().map(|q| {
+                    let q = self.asks.over(q);
+                    self.asks.ask(|| Ask::Values(q))
+                }).collect();
                 if self.asks.collecting() {
                     return ControlFlow::Continue(());
                 }
-                or_break(pivot(t, values).map(|p| *t = p))
+                or_break(pivots::pivot(t, found).map(|p| *t = p))
             }
-            TableFactor::Unpivot { columns, table, .. } => {
-                let probe = columns.iter().any(|c| columns_call(&c.expr).is_some()).then(|| self.asks.over(format!("SELECT * FROM {} LIMIT 0", crate::text::print(&**table))));
+            TableFactor::Unpivot { .. } => {
+                let probe = pivots::columns_asked(t).map(|q| self.asks.over(q));
                 let cols = probe.and_then(|p| self.asks.ask(|| Ask::Columns(p)));
                 if self.asks.collecting() {
                     return ControlFlow::Continue(());
                 }
-                or_break(unpivot(t, cols).map(|u| *t = u))
+                or_break(pivots::unpivot(t, cols).map(|u| *t = u))
             }
             TableFactor::Table { sample: Some(_), .. } if !self.asks.collecting() => or_break(table_sample(t)),
             _ => ControlFlow::Continue(()),
@@ -4836,124 +4633,6 @@ fn sample(s: &mut Select) -> Result<()> {
     Ok(())
 }
 
-/// The standard's PIVOT as an aggregation, a FILTER per value: `(SELECT * EXCLUDE (g, x), sum(x)
-/// FILTER (WHERE g = 'a') AS a, … FROM t GROUP BY ALL)`. `found` are the values a dynamic one's
-/// query found.
-fn pivot(t: &TableFactor, found: Option<Vec<Column>>) -> Result<TableFactor> {
-    let TableFactor::Pivot { table, aggregate_functions, value_column, value_source, default_on_null, alias } = t else { unreachable!() };
-    let [col] = value_column.as_slice() else { bail!(crate::codes::coded("0A000", "PIVOT … FOR one column IN (…); several aren't taken yet: join them into one, a || '-' || b, in a subquery")) };
-    let values: Vec<(String, String)> = match (value_source, found) {
-        (PivotValueSource::List(l), _) => l.iter().map(|v| {
-            let label = match (&v.alias, &v.expr) {
-                (Some(a), _) => a.value.clone(),
-                (None, Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. })) => s.clone(),
-                (None, e) => e.to_string(),
-            };
-            (crate::text::print(&v.expr), label)
-        }).collect(),
-        (_, Some(found)) => found.into_iter().map(|c| (quote(&c.name), c.name)).collect(),
-        (_, None) => bail!(crate::codes::coded("22023", "PIVOT: no values found")),
-    };
-    let mut used: Vec<String> = vec![col.to_string()];
-    for a in aggregate_functions {
-        let _ = crate::walk::visit_expressions(&a.expr, |e| {
-            if let Expr::Identifier(_) | Expr::CompoundIdentifier(_) = e {
-                let e = e.to_string();
-                if !used.contains(&e) {
-                    used.push(e);
-                }
-            }
-            ControlFlow::<()>::Continue(())
-        });
-    }
-    let mut items = Vec::new();
-    for (v, label) in &values {
-        for a in aggregate_functions {
-            let total = total_where(&a.expr, &format!("{} = {v}", Printed(col)))?;
-            let agg = match default_on_null {
-                Some(d) => format!("COALESCE({}, {})", Printed(&total), Printed(d)),
-                None => crate::text::print(&total),
-            };
-            let named = match (&a.alias, aggregate_functions.len()) {
-                (Some(n), _) => format!("{label}_{}", n.value),
-                (None, 1) => label.clone(),
-                (None, _) => format!("{label}_{}", a.expr),
-            };
-            items.push(format!("{agg} AS {}", name(&named)));
-        }
-    }
-    ensure!(!items.is_empty(), crate::codes::coded("22023", "PIVOT: no values to pivot on"));
-    let q = query(&format!("SELECT * EXCLUDE ({}), {} FROM {} GROUP BY ALL", used.join(", "), items.join(", "), crate::text::print(&**table)))?;
-    Ok(TableFactor::Derived { lateral: false, subquery: Box::new(q), alias: alias.clone(), sample: None })
-}
-
-/// `total`, a PIVOT's, of the rows where `only` holds: the condition is each aggregate's own, wherever it stands in the total
-/// (`coalesce(sum(x), 0)`, `round(avg(x), 1)`), beside a FILTER it has. A call the engine has no function for, a user's, is the
-/// aggregate where there is no other.
-fn total_where(total: &Expr, only: &str) -> Result<Expr> {
-    let named = |f: &Function| crate::text::object(&f.name);
-    let has = |v: &FunctionArguments, is: &dyn Fn(&Function) -> bool| crate::walk::visit_expressions(v, |e| match e {
-        Expr::Function(f) if is(f) => ControlFlow::Break(()),
-        _ => ControlFlow::Continue(()),
-    }).is_break();
-    let aggregate = |f: &Function| crate::engine::own_aggregate(&named(f));
-    let users = |f: &Function| !crate::engine::own_functions().contains(&named(f));
-    for is in [&aggregate as &dyn Fn(&Function) -> bool, &users] {
-        let (mut total, mut found) = (total.clone(), false);
-        let narrowed = crate::walk::visit_expressions_mut(&mut total, |e| match e {
-            Expr::Function(f) if is(f) && !has(&f.args, is) => {
-                found = true;
-                or_break((|| {
-                    f.filter = Some(Box::new(match f.filter.take() {
-                        Some(w) => expr(&format!("({}) AND {only}", Printed(&w)))?,
-                        None => expr(only)?,
-                    }));
-                    Ok(())
-                })())
-            }
-            _ => ControlFlow::Continue(()),
-        });
-        if let ControlFlow::Break(e) = narrowed {
-            return Err(e);
-        }
-        if found {
-            return Ok(total);
-        }
-    }
-    bail!(crate::codes::coded("42803", format!("PIVOT … USING takes a total, sum(x) or round(avg(x), 1): {} adds nothing up", Printed(total))))
-}
-
-/// The standard's UNPIVOT as two lists unnested side by side: `(SELECT * EXCLUDE (a, b),
-/// unnest(['a', 'b']) AS name, unnest([a, b]) AS value FROM t)`, rows whose value is NULL left out
-/// unless `INCLUDE NULLS`. `cols` are the table's, for `COLUMNS(…)` in its list.
-fn unpivot(t: &TableFactor, cols: Option<Vec<Column>>) -> Result<TableFactor> {
-    let TableFactor::Unpivot { table, value, name: n, columns, null_inclusion, alias } = t else { unreachable!() };
-    ensure!(matches!(value, Expr::Identifier(_)), crate::codes::coded("0A000", "UNPIVOT (value FOR name IN (…)): one value column"));
-    let mut list: Vec<(String, String)> = Vec::new();
-    for c in columns {
-        match (columns_call(&c.expr), &cols) {
-            (Some(pattern), Some(cols)) => list.extend(matching(&pattern, cols)?.into_iter().map(|c| (name(&c.name), c.name.clone()))),
-            _ => {
-                let label = match (&c.alias, &c.expr) {
-                    (Some(a), _) => a.value.clone(),
-                    (None, Expr::Identifier(i)) => i.value.clone(),
-                    (None, e) => e.to_string(),
-                };
-                list.push((crate::text::print(&c.expr), label));
-            }
-        }
-    }
-    ensure!(!list.is_empty(), crate::codes::coded("22023", "UNPIVOT: no columns to unpivot"));
-    let names = list.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>().join(", ");
-    let labels = list.iter().map(|(_, l)| quote(l)).collect::<Vec<_>>().join(", ");
-    let inner = format!("SELECT * EXCLUDE ({names}), unnest([{labels}]) AS {n}, unnest([{names}]) AS {value} FROM {}", crate::text::print(&**table));
-    let q = match null_inclusion {
-        Some(NullInclusion::IncludeNulls) => inner,
-        _ => format!("SELECT * FROM ({inner}) AS __unpivot WHERE {value} IS NOT NULL"),
-    };
-    Ok(TableFactor::Derived { lateral: false, subquery: Box::new(query(&q)?), alias: alias.clone(), sample: None })
-}
-
 /// The forms generic reads in a select with another meaning: DuckDB's POSITIONAL JOIN, which it reads as a table named
 /// `positional` joined to the next (refused by name, D1), and Snowflake's `* ILIKE 'p'`, which it reads and DataFusion
 /// ignored (every column, a silent wrong answer): `COLUMNS('…')`, the columns whose names match, as DuckDB's `* LIKE`
@@ -6389,55 +6068,6 @@ mod tests {
         assert_eq!((code.as_str(), text.as_str()), ("42P01", "invalid reference to FROM-clause entry for table \"t\": write x, the alias it has here"));
     }
 
-    /// A pivot's condition is its aggregate's, also inside another call: `coalesce(sum(x), 0) FILTER (…)` was every value's total.
-    #[test]
-    fn a_pivots_condition_is_its_aggregates() {
-        for (total, said) in [
-            ("sum(x)", "sum(x) FILTER (WHERE g = 1)"),
-            ("coalesce(sum(x), 0)", "coalesce(sum(x) FILTER (WHERE g = 1), 0)"),
-            ("round(sum(x) FILTER (WHERE a OR b) / count(*), 1)", "round(sum(x) FILTER (WHERE (a OR b) AND g = 1) / count(*) FILTER (WHERE g = 1), 1)"),
-            ("round(my_total(x), 1)", "round(my_total(x) FILTER (WHERE g = 1), 1)"),
-            ("string_agg(upper(k), ',')", "string_agg(upper(k), ',') FILTER (WHERE g = 1)"),
-        ] {
-            assert_eq!(crate::text::print(&total_where(&expr(total).unwrap(), "g = 1").unwrap()), said, "{total}");
-        }
-        let e = total_where(&expr("round(x, 1)").unwrap(), "g = 1").unwrap_err().to_string();
-        assert!(e.contains("round(x, 1) adds nothing up"), "{e}");
-    }
-
-    /// DuckDB's PIVOT and UNPIVOT statements read as the old text pass wrote them (`reordered`), its clauses in any case,
-    /// a FROM item of any kind, with a hook's form inside; and refused where it refused them, said where the parse stopped.
-    #[test]
-    fn pivot_statements_read_as_the_text_pass_wrote() {
-        for (sql, wrote) in [
-            ("PIVOT t ON g USING sum(x) GROUP BY id", "SELECT * FROM (SELECT id, g, x FROM t) AS __pivot PIVOT (sum(x) FOR g IN (ANY))"),
-            ("PIVOT t ON g IN ('a', 'b') USING sum(x) AS s ORDER BY 1 LIMIT 3", "SELECT * FROM t PIVOT (sum(x) AS s FOR g IN ('a', 'b')) ORDER BY 1 LIMIT 3"),
-            ("PIVOT (SELECT * FROM t) ON g", "SELECT * FROM (SELECT * FROM t) PIVOT (count(*) FOR g IN (ANY))"),
-            ("PIVOT t ON g", "SELECT * FROM t PIVOT (count(*) FOR g IN (ANY))"),
-            ("pivot t on g using sum(x) as total, max(y) group by id, k order by id", "SELECT * FROM (SELECT id, k, g, x, y FROM t) AS __pivot PIVOT (sum(x) as total, max(y) FOR g IN (ANY)) order by id"),
-            ("PIVOT t ON t.g USING sum(t.x) GROUP BY t.id, t.g", "SELECT * FROM (SELECT t.id, t.g, t.x FROM t) AS __pivot PIVOT (sum(t.x) FOR t.g IN (ANY))"),
-            ("PIVOT t ON g IN (1, 2) USING count(*) GROUP BY id LIMIT 5", "SELECT * FROM (SELECT id, g FROM t) AS __pivot PIVOT (count(*) FOR g IN (1, 2)) LIMIT 5"),
-            ("PIVOT s.t AS a ON g USING avg(x)", "SELECT * FROM s.t AS a PIVOT (avg(x) FOR g IN (ANY))"),
-            ("PIVOT t ON g USING max(cardinality(list_filter(l, LAMBDA x: x > 1)))", "SELECT * FROM t PIVOT (max(cardinality(list_filter(l, x -> x > 1))) FOR g IN (ANY))"),
-            ("PIVOT t ON g USING sum(x) GROUP BY coalesce(a, b), id", "SELECT * FROM (SELECT coalesce(a, b), id, g, x FROM t) AS __pivot PIVOT (sum(x) FOR g IN (ANY))"),
-            ("UNPIVOT t ON a, b INTO NAME k VALUE v ORDER BY 1", "SELECT * FROM t UNPIVOT (v FOR k IN (a, b)) ORDER BY 1"),
-            ("UNPIVOT t ON a, b", "SELECT * FROM t UNPIVOT (value FOR name IN (a, b))"),
-            ("unpivot (SELECT * FROM t) on a, b into name \"K\" value v limit 2", "SELECT * FROM (SELECT * FROM t) UNPIVOT (v FOR \"K\" IN (a, b)) limit 2"),
-            ("UNPIVOT t ON a ORDER BY 1 LIMIT 3; SELECT 1", "SELECT * FROM t UNPIVOT (value FOR name IN (a)) ORDER BY 1 LIMIT 3; SELECT 1"),
-        ] {
-            assert_eq!(crate::parsed::read(sql).unwrap(), Parser::parse_sql(&GenericDialect {}, wrote).unwrap(), "{sql}");
-        }
-        for (sql, said) in [
-            ("PIVOT t USING sum(x)", "PIVOT: ON names the column (PIVOT orders ON item USING sum(amount)) at Line: 1, Column: 21"),
-            ("PIVOT t ON g, h", "PIVOT's ON"),
-            ("PIVOT t ON g + 1", "PIVOT … ON one column (and IN its values); a pivot on several columns isn't taken yet at Line: 1, Column: 17"),
-            ("UNPIVOT t ON a INTO k v", "UNPIVOT … INTO NAME n VALUE v at Line: 1, Column: 24"),
-        ] {
-            let e = crate::parsed::read(sql).unwrap_err().to_string();
-            assert!(e.contains(said), "{sql}: {e}");
-        }
-    }
-
     #[test]
     fn a_columns_lambda_reads_each_name() {
         let body = |sql: &str| -> (String, Box<Expr>) {
@@ -6672,7 +6302,7 @@ mod tests {
         // hooks of the fallback dialect: `built_tests::dialect::the_spliced_forms_read_as_their_text_pass_wrote`)
         assert_eq!(text("SELECT * FROM t USING SAMPLE 10% WHERE x > 1").unwrap(), "SELECT * FROM t USING SAMPLE 10% WHERE x > 1");
         // (POSITIONAL JOIN, `* LIKE` and `@@version` are the parse's and the tree's: `select_forms_and_at_at_words`)
-        // (DuckDB's PIVOT and UNPIVOT statements are the fallback dialect's: `pivot_hooks_read_as_the_old_pass_wrote`)
+        // (DuckDB's PIVOT and UNPIVOT statements are the fallback dialect's: `pivots`)
         assert_eq!(text("PIVOT t ON g USING sum(x) GROUP BY id").unwrap(), "PIVOT t ON g USING sum(x) GROUP BY id");
         assert_eq!(text("SELECT 'a lambda: no', 1").unwrap(), "SELECT 'a lambda: no', 1");
         // (Spark's dotted TBLPROPERTIES keys are the hook `friendly.spelled`'s: `built_tests::dialect`)
@@ -6841,7 +6471,7 @@ mod tests {
         // (a PIVOT's values and its default, as `pivot` writes its GROUP BY)
         let q = Parser::new(&GenericDialect {}).try_with_sql("SELECT * FROM t PIVOT (sum(x) FOR g IN ('x''''y') DEFAULT ON NULL ('x''''y'))").unwrap().parse_query().unwrap();
         let SetExpr::Select(select) = &*q.body else { panic!("a select") };
-        let pivoted = crate::text::print(&pivot(&select.from[0].relation, None).unwrap());
+        let pivoted = crate::text::print(&pivots::pivot(&select.from[0].relation, vec![]).unwrap());
         assert_eq!(pivoted.matches("'x''''y'").count(), 2, "{pivoted}");
     }
 

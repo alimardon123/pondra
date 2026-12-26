@@ -776,7 +776,6 @@ mod passes {
                 (Phase::Parse, "friendly.lambda"),
                 (Phase::Parse, "friendly.trim_from"),
                 (Phase::Parse, "friendly.pivot"),
-                (Phase::Parse, "friendly.unpivot"),
                 (Phase::Parse, "friendly.power"),
                 (Phase::Parse, "about.inline"),
                 (Phase::Parse, "measures.as_measure"),

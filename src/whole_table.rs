@@ -121,6 +121,13 @@ fn is_query(tokens: &[Solid], i: usize) -> bool {
     if word(i) != Some(K::TABLE) || !named {
         return false;
     }
+    stands(tokens, i)
+}
+
+/// Whether what stands before token `i` says that a query may begin there.
+pub(crate) fn stands(tokens: &[Solid], i: usize) -> bool {
+    let word = |i: usize| word(tokens, i);
+    let before = |i: usize, n: usize| i.checked_sub(n).and_then(word);
     let Some(last) = i.checked_sub(1) else { return true };
     let after_set = |w: Option<K>| matches!(w, Some(K::UNION | K::EXCEPT | K::INTERSECT));
     match (tokens[last].token, word(last)) {
