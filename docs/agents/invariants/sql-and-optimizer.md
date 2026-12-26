@@ -236,9 +236,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    of counts (0 for none), a least of least values and a greatest of greatest by the query's own functions (DataFusion's
    lose a NaN), an integer's average as its sum over its count. A BIGINT's first sums are kept in 128 bits, whatever rows
    the joins drop, and the second is refused past its range as the query's own (`checked::in_two`): DataFusion's wraps
-   round, and answered -9223372036854750810 (12-26). A grouping with no aggregate (a DISTINCT, which would be grouped again and again), DISTINCT, FILTER or ORDER BY
+   round, and answered -9223372036854750810 (12-26). No argument may fail on a row the joins drop (650). A grouping with no aggregate (a DISTINCT, which would be grouped again and again), DISTINCT, FILTER or ORDER BY
    inside an aggregate, any other aggregate, a filtered dimension, and one text column alone (TPC-DS q05 was 8% slower)
    leave the plan as it was. Where the rest's groups are found by their keys' places (`few_groups::near`: whole numbers,
+   8,192 groups or fewer, 16 rows each on each core) it is grouped first by any number of keys, whatever the dimensions give the
+   grouping, and they may be filtered, as long as the joins keep half of its rows: TPC-DS q99 at SF5 57 -> 41 ms, q70
+   93 -> 49. It looks through a projection of columns as they are (the join order puts one over the joins it reorders)
    8,192 groups or fewer, 16 rows each) it is grouped first by any number of keys, whatever the dimensions give the
    grouping, and they may be filtered, as long as the joins keep half of its rows and half a
    million rows' joins are saved (q77's 300,000 were 7% slower): TPC-DS q99 at SF5 57 -> 41 ms, q70 93 -> 49. It looks through a projection of columns as they are (the join order puts one over the joins it reorders)
@@ -470,6 +473,17 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    they stand (`take_groups`): looked up, two of one hash would change places with those between them. The state of every aggregate stands at that index. A place's bits end no later than the greatest BIGINT, whose next number would come round to the least.
    `a_rows_number_has_its_groups_index`, `the_greatest_number_is_not_before_the_least`, `groups_keep_their_indexes_apart`, `a_number_of_more_bits_is_not_cut`,
    `many_texts_are_grouped_apart`, `the_first_row_of_each_new_group_stays` (the crate's), `tests/forms/recursive.slt`
+650. **A plan that rests on its tables' counts may fail, never answer wrong, and its statement is then run again without them**
+   (`undecided::safe_early`, `frugal::rest`, `query::frugally`). A grouping put before the joins (478) works its arguments out for rows
+   the joins drop, so none may fail on one: by the types, or, for `a - b` of two BIGINTs, by the least and greatest value the table's
+   counts give each column. A row in the log may lie outside those. The arithmetic is checked as everywhere, so such a row fits all the
+   same or is refused (22003); and a first try that rests on counts and is refused is planned again by the types alone, and answers, or
+   fails, as it is written. Only a first try goes by counts (`frugal::trying`, which `frugally` alone says): nothing runs a member's step,
+   a change's rows or a kept plan again, and members must plan alike. Such an answer is handed to its door in pieces only where its first row
+   waits for every grouping put early to end (`eager::settled`: not a UNION ALL's other half), and a refusal for memory or a spill's room
+   has it run again too. A second try for memory puts no grouping early. A page's staged INSERT goes by the types alone: what
+   it has staged can't be taken back.
+   `cargo test --lib a_number_past_its_type_early_has_the_statement_run_as_written`, `safe_early_by_counts_only_in_a_first_try`
 594. **A set that hands each key on once is only ever a saving** (`keys_once.rs`, ADR-130). The side of a semi, anti or mark join that
    only says which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the
    first row of a key always goes on, a set is let go of (its keys too many, no memory, too few repeats, more keys than the plan
