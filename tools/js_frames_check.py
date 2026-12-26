@@ -345,6 +345,7 @@ def check_client(report, got, py_row, py_sql):
         value = got.get(name)
         return value if isinstance(value, dict) else {}
 
+    same("querySorts", got.get("querySorts"), [], "a query's own ORDER BY is kept by the steps after it")
     same("lookup", got.get("lookup"), py_row, "lookup of a key with a space, a slash, ? and #: JavaScript reads Python's row")
     same("transactionCommit", got.get("transactionCommit"), {"inside": 2, "after": 2},
          "transaction commit: its two rows read back inside the block and kept after COMMIT")

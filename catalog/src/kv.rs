@@ -300,7 +300,6 @@ impl Error {
     }
 
     /// Whether a newer writer fenced this one out.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_fenced(&self) -> bool {
         self.fenced
     }

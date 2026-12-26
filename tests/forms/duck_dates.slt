@@ -267,7 +267,6 @@ SELECT mode() WITHIN GROUP (ORDER BY x) AS m, mode() WITHIN GROUP (ORDER BY s) A
 ----
 2 a 3
 
-
 # isfinite and isinf of an untyped NULL are NULL, not true or false
 query BBB
 SELECT isfinite(NULL), isinf(NULL), isfinite(CAST(NULL AS DATE))
@@ -507,3 +506,84 @@ SELECT time_bucket(INTERVAL '1 month', TIMESTAMP '2024-03-10 10:00', TIMESTAMP '
 ----
 true true true
 
+# date_diff counts the parts' boundaries crossed, to the microsecond in every year, and date_sub the whole parts between
+query III
+SELECT date_diff('microsecond', TIMESTAMP '1500-01-01 00:00:00.123457', TIMESTAMP '1500-01-01 00:00:00.123459') AS a, date_diff('millisecond', TIMESTAMP '1500-01-01 00:00:00.123999', TIMESTAMP '1500-01-01 00:00:00.124') AS b, date_sub('microsecond', TIMESTAMP '9999-12-31 23:59:59.999999', TIMESTAMP '0001-01-01 00:00:00.000001') AS c
+----
+2 1 -315537897599999998
+
+# a decade, a century and a millennium begin at a year that 10, 100 and 1000 divide, as DuckDB counts them
+query IIIII
+SELECT date_diff('decade', DATE '2019-12-31', DATE '2020-01-01') AS a, date_diff('century', DATE '1999-12-31', DATE '2000-01-01') AS b, date_diff('millennium', DATE '1999-12-31', DATE '2000-01-01') AS c, date_sub('decade', DATE '2010-03-01', DATE '2020-02-28') AS d, date_sub('century', DATE '1900-01-01', DATE '2024-01-01') AS e
+----
+1 1 1 0 1
+
+# weeks are the whole weeks of the days between, and an earlier second moment counts below zero
+query IIIII
+SELECT date_diff('week', DATE '2024-01-07', DATE '2024-01-08') AS a, date_diff('week', DATE '2024-01-01', DATE '2024-01-15') AS b, date_diff('quarter', DATE '2023-12-31', DATE '2024-01-01') AS c, date_diff('month', DATE '2024-03-31', DATE '2024-02-01') AS d, date_diff('year', DATE '2024-01-01', DATE '2023-12-31') AS e
+----
+0 2 1 -1 -1
+
+# the part may come from a column: a NULL one is NULL
+query TII
+SELECT u, date_diff(u, TIMESTAMP '2023-12-31 23:59:59', TIMESTAMP '2025-02-01 00:00:00') AS crossed, date_sub(u, TIMESTAMP '2023-12-31 23:59:59', TIMESTAMP '2025-02-01 00:00:00') AS whole FROM (VALUES ('year'), ('month'), ('day'), ('hours'), ('min'), (NULL)) v(u) ORDER BY u
+----
+day 398 397
+hours 9529 9528
+min 571681 571680
+month 14 13
+year 2 1
+NULL NULL NULL
+
+# two times, a quoted moment, a DATE beside a TIMESTAMP
+query IIII
+SELECT date_diff('hour', TIME '10:59:59', TIME '12:00:00') AS a, date_sub('hour', TIME '10:59:59', TIME '12:00:00') AS b, date_diff('minute', '2024-01-01 10:00:59', TIMESTAMP '2024-01-01 10:01:00') AS c, date_diff('day', DATE '2024-01-01', TIMESTAMP '2024-01-02 23:00:00') AS d
+----
+2 1 1 1
+
+# a NULL moment is NULL
+query TTT
+SELECT date_diff('day', NULL, DATE '2024-01-01') AS a, date_diff('day', DATE '2024-01-01', NULL) AS b, date_diff('hour', NULL::timestamp, now()::timestamp) AS c
+----
+NULL NULL NULL
+
+# BigQuery's names, the later moment first: TIMESTAMP_DIFF's day is 24 hours, DATETIME_DIFF's a midnight crossed
+query IIII
+SELECT TIMESTAMP_DIFF(TIMESTAMP '2024-01-03 09:00:00', TIMESTAMP '2024-01-01 10:00:00', DAY) AS a, DATETIME_DIFF(TIMESTAMP '2024-01-03 09:00:00', TIMESTAMP '2024-01-01 10:00:00', DAY) AS b, DATETIME_DIFF(TIMESTAMP '2024-03-01 00:00:00', TIMESTAMP '2024-01-31 10:00:00', MONTH) AS c, TIMESTAMP_DIFF(TIMESTAMP '1500-01-01 00:00:00.123459', TIMESTAMP '1500-01-01 00:00:00.123457', MICROSECOND) AS d
+----
+1 2 2 2
+
+# what follows is read in a zone with a summer time
+statement ok
+SET TIME ZONE 'America/New_York'
+
+# in a time zone hours and less are counted by instants: the hour the clocks skip isn't one; a day is from a local time to the same local time
+query IIII
+SELECT date_sub('hour', TIMESTAMPTZ '2024-03-10 00:30:00-05', TIMESTAMPTZ '2024-03-10 03:29:59-04') AS a, date_sub('day', TIMESTAMPTZ '2024-03-09 12:00:00-05', TIMESTAMPTZ '2024-03-10 12:00:00-04') AS b, date_sub('day', TIMESTAMPTZ '2024-03-09 12:00:00-05', TIMESTAMPTZ '2024-03-10 11:59:59-04') AS c, date_sub('day', TIMESTAMPTZ '2024-11-02 12:00:00-04', TIMESTAMPTZ '2024-11-03 11:30:00-05') AS d
+----
+1 1 0 0
+
+# boundaries in a time zone are the zone's own midnights, months and years
+query IIII
+SELECT date_diff('day', TIMESTAMPTZ '2024-01-01 04:59:59+00', TIMESTAMPTZ '2024-01-01 05:00:00+00') AS a, date_diff('year', TIMESTAMPTZ '2024-01-01 04:59:59+00', TIMESTAMPTZ '2024-01-01 05:00:00+00') AS b, date_diff('hour', TIMESTAMPTZ '2024-03-10 01:59:59-05', TIMESTAMPTZ '2024-03-10 03:00:00-04') AS c, date_diff('month', TIMESTAMPTZ '2024-03-01 04:59:59+00', TIMESTAMPTZ '2024-03-01 05:00:00+00') AS d
+----
+1 1 1 1
+
+# months back from a TIMESTAMPTZ are counted from the later moment, of a plain TIMESTAMP as forwards
+query IIII
+SELECT date_sub('month', TIMESTAMPTZ '2024-01-31 12:00:00-05', TIMESTAMPTZ '2024-02-29 12:00:00-05') AS a, date_sub('month', TIMESTAMPTZ '2024-02-29 12:00:00-05', TIMESTAMPTZ '2024-01-31 12:00:00-05') AS b, date_sub('month', TIMESTAMP '2024-01-31 12:00:00', TIMESTAMP '2024-02-29 12:00:00') AS c, date_sub('month', TIMESTAMP '2024-02-29 12:00:00', TIMESTAMP '2024-01-31 12:00:00') AS d
+----
+1 0 1 -1
+
+# the part from a column, in a zone, over a change of the clocks
+query TII
+SELECT u, date_diff(u, a, b) AS crossed, date_sub(u, a, b) AS whole FROM (VALUES ('day'), ('hour'), ('month'), ('week'), ('minute')) v(u), (VALUES (TIMESTAMPTZ '2024-03-01 04:30:00+00', TIMESTAMPTZ '2024-04-01 04:15:00+00')) t(a, b) ORDER BY u
+----
+day 32 31
+hour 744 743
+minute 44625 44625
+month 2 1
+week 4 4
+
+statement ok
+SET TIME ZONE 'UTC'

@@ -18,6 +18,7 @@
 // the CTE names (`_1`, `_2`, … from one counter per process) come out as Python's do.
 import { readFileSync } from "node:fs";
 import { binary, col, concat, connect, len, lit, local, Pondra, when } from "../js/index.js";
+import { trailingOrder } from "../js/frame.js";
 
 // A node a Python check started belongs to that program: its key (PONDRA_OWNER, from the check) goes with each
 // request, as the node asks (`x-pondra-owner`; without it a request gets a 401).
@@ -205,6 +206,26 @@ async function client(url, tlsUrl, dir) {
   const count = async (table) => Number((await db.sql(`SELECT count(*) AS n FROM ${table}`))[0].n);
 
   await check("lookup", () => db.lookup("kt", key));
+
+  await check("querySorts", async () => { // (as frames_check.py's query_sorts: what isn't right, by its query)
+    const { table, forms } = JSON.parse(readFileSync(new URL("order_forms.json", import.meta.url), "utf8"));
+    await db.sql(table);
+    const steps = { limit: (f) => f.limit(3), "limit, filter": (f) => f.limit(3).filter("1 = 1"), "filter, limit": (f) => f.filter("1 = 1").limit(3), "limit, limit": (f) => f.limit(3).limit(2) };
+    const shown = (rows) => JSON.stringify([...rows], (_, v) => (typeof v === "bigint" ? String(v) : v));
+    const wrong = [];
+    for (const [query, carried] of forms) {
+      const order = trailingOrder(query)?.map(([, name]) => name) ?? null;
+      if (JSON.stringify(order) !== JSON.stringify(carried)) wrong.push(`${query}: carries ${order}`);
+      try {
+        const full = [...await db.sql(query)];
+        for (const [name, step] of Object.entries(steps)) {
+          const got = shown(await step(db.sql(query)));
+          if (got !== shown(full.slice(0, name === "limit, limit" ? 2 : 3))) wrong.push(`${name}: ${query}: ${got}`);
+        }
+      } catch (e) { wrong.push(`${query}: ${e.message.slice(0, 200)}`); }
+    }
+    return wrong;
+  });
 
   await check("transactionCommit", async () => {
     await db.sql("CREATE TABLE js_tx (a INT)");

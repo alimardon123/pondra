@@ -1094,6 +1094,11 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         }
         // (the checks a table's words give ride on its options, `rules::create::carry`: never the statement's own)
         Statement::CreateTable(c) if crate::rules::create::carries(&c) => Stmt::Invalid(format!("CREATE TABLE … WITH ({} = …): a table's checks are written in its list: EXPECT (…), CHECK (…) ON VIOLATION DROP ROW", crate::rules::create::CARRIED)),
+        // (`CREATE TRANSIENT TABLE c CLONE t`, as without the word: any other is refused before this, `said::made`)
+        Statement::CreateTable(ast::CreateTable { name, clone: Some(from), if_not_exists, .. }) => {
+            let name = object(&name);
+            Stmt::Ddl(vec![unless(if_not_exists, &name, "relation", Ddl::Clone { name: name.clone(), from: object(&from) })])
+        }
         Statement::CreateTable(c) => Stmt::Create(Box::new(c)),
         // What a write may say that Pondra doesn't do is refused by name, never read and dropped:
         // INSERT OVERWRITE appended, and RETURNING answered no rows.
