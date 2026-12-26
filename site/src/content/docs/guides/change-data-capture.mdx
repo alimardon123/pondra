@@ -1,35 +1,26 @@
 ---
-title: Change data capture
-description: Keep a Pondra table equal to a Postgres table with Debezium Server and Pondra's Kafka port, exactly once, through snapshots, restarts and crashes.
+title: Copy changes from another database
+description: Follow a database's inserts, updates and deletes through Debezium, so a Pondra table matches its source.
 ---
 
-import { Aside } from '@astrojs/starlight/components';
+Debezium Server reads a Postgres database's changes and sends each one to a node's
+[Kafka port](/pondra/guides/kafka/). The node turns each change into an upsert or a delete on a table with
+the same primary key, so the Pondra table stays equal to the source. There is no Kafka cluster in between, and
+no code to write.
 
-To keep a Pondra table equal to a Postgres table, run [Debezium Server](https://debezium.io/documentation/reference/stable/operations/debezium-server.html)
-with its Kafka sink pointed at a node's [Kafka port](/pondra/guides/kafka/). Debezium reads Postgres's logical replication and
-sends each change as a change event; the node turns each one into an upsert or a delete on a table with the same
-primary key. There is no Kafka cluster in between, and no code to write.
+**When to use it:** a table in Pondra must follow a table in Postgres, with every insert, update and delete.
+
+The node listens for Kafka clients on the address you give `--kafka`. [Kafka protocol](/pondra/reference/kafka-protocol/)
+lists the flags.
 
 ```bash norun
 pondra serve lake --kafka 127.0.0.1:9092
 ```
 
-The result is **exactly once**: the Pondra table holds every row of the source once, at its latest version. Debezium
-sends each change at least once (after a crash it sends again what it hadn't saved as sent), and a table with a key
-takes a change it already has as the same row again. The node itself applies a batch its producer retries only once
-(an idempotent producer, as below). `tools/cdc_check.py` checks this end to end: an initial snapshot of 20,000 rows,
-50,000 mixed changes (inserts, updates, deletes, primary keys that change, a 500-change transaction), Debezium killed
-mid-stream, the node killed mid-stream, and a clean restart. After each, the two tables are compared row by row and
-value by value. On a shared 4-core machine, Pondra was equal to the source within 1.5 s of the last change, and a
-change was readable in Pondra 0.4 s after its commit in Postgres (p50; p99 0.9 s).
+## From Postgres
 
-<Aside>
-This is 0.90's path for change data capture. A direct Postgres and MySQL connection, with no Debezium, comes in 1.1.
-</Aside>
-
-## Postgres
-
-Logical replication on, a user that may replicate, and a publication of the tables to follow:
+Postgres must write its changes to a log that other programs can read, which is logical replication. Set these
+in `postgresql.conf`, then restart Postgres:
 
 ```text
 # postgresql.conf
@@ -37,6 +28,9 @@ wal_level = logical
 max_replication_slots = 4
 max_wal_senders = 4
 ```
+
+Then give Debezium a role that may replicate, read access to the tables, and a publication of the two tables
+the examples follow, `orders` and `items` in the `shop` schema:
 
 ```sql norun
 -- A role that may replicate
@@ -50,12 +44,12 @@ GRANT SELECT ON ALL TABLES IN SCHEMA shop TO dbz;
 CREATE PUBLICATION pondra_pub FOR TABLE shop.orders, shop.items;
 ```
 
-`pg_hba.conf` must let `dbz` connect from where Debezium runs, for `replication` too.
+`pg_hba.conf` must let `dbz` connect from the machine where Debezium runs, for `replication` too.
 
-## Pondra
+## Run Debezium
 
-Make each table with the source's columns and **its primary key**: a change event names its row by the key, and a
-delete can't be applied to a table without one. The same `CREATE TABLE` text works on both sides.
+First make the tables in Pondra. Each one has the source's columns and its primary key. A change names its row by
+the key, and a delete can't be applied to a table without one. The same `CREATE TABLE` text works on both sides.
 
 ```sql
 -- A schema for the two tables
@@ -83,10 +77,8 @@ CREATE TABLE shop.items (
 );
 ```
 
-## Debezium Server
-
-Debezium Server is one Java program (Java 21). Unpack its distribution, put this in its `config/application.properties`,
-and start it with `run.sh` from that folder:
+Debezium Server is one Java program, and it needs Java 21. Unpack its distribution, put these settings in its
+`config/application.properties`, and start it with `run.sh` from that folder:
 
 ```properties
 debezium.sink.type=kafka
@@ -124,43 +116,54 @@ debezium.transforms.route.regex=pg[.](.*)
 debezium.transforms.route.replacement=$1
 ```
 
-What each part is for:
+What the settings do:
 
-- **The producer is idempotent** (`enable.idempotence=true`, `acks=all`): a batch Debezium's producer sends again after
-  a lost answer is applied once.
-- **Topics are table names.** Debezium names a topic `prefix.schema.table` (`pg.shop.orders`); the `RegexRouter`
-  transform drops the prefix, so it is `shop.orders`, the Pondra table.
-- **Numbers stay exact**: `decimal.handling.mode=string` sends a `numeric` as its digits, which the table's
-  `numeric(12,2)` column takes as they are. Debezium's default sends them as bytes.
-- **JSON with or without its schema**: Kafka Connect's `{"schema": …, "payload": …}` (`schemas.enable=true`) works the
-  same; without it, each message is smaller.
-- **Offsets in a file**: where Debezium has got to. After a crash it starts from the last offset it saved (each second
-  here), so it sends some changes again; the table takes them as the same rows.
+- **The producer is idempotent** (`enable.idempotence=true`, `acks=all`). A batch that Debezium's producer sends
+  again, after a lost answer, is applied once.
+- **Topics are table names.** Debezium names a topic `prefix.schema.table`, such as `pg.shop.orders`. The
+  `RegexRouter` transform drops the prefix, so the topic is `shop.orders`, which is the Pondra table.
+- **Numbers stay exact.** `decimal.handling.mode=string` sends a `numeric` as its digits, and the
+  `numeric(12,2)` column takes them as they are. Debezium's default sends them as bytes.
+- **Offsets are kept in a file.** Debezium saves where it has got to every second. After a crash it starts from
+  the last saved offset, so it sends some changes again, and the table takes them as the same rows.
+- **JSON with or without its schema.** `schemas.enable=true` adds Kafka Connect's `schema` and `payload` wrapper.
+  Pondra reads either form. Without the wrapper, each message is smaller.
 
-On its first start, Debezium makes the replication slot, copies each table's rows (the snapshot), then follows the
-changes. Every row arrives with its key, and the tables in Pondra fill as SQL can see:
+On its first start, Debezium makes the replication slot and copies each table's rows, the snapshot. Then it
+follows the changes. The tables in Pondra fill as the snapshot arrives. Count the rows of `orders`:
 
 ```sql norun
+-- The orders copied so far
 SELECT count(*) FROM shop.orders;
 ```
 
-## What arrives, and how
+## How each change arrives
+
+Pondra applies the changes in the order Debezium sends them. Each one is found by its key.
 
 - **An insert or an update** is the row as it is now: an upsert by the key.
-- **A delete** removes the key's row. The tombstone Debezium sends after it (a null value) removes nothing more.
-- **An update that changes a primary key** arrives from Debezium as a delete of the old key and an insert of the new
-  one, and is applied that way.
-- **A transaction's changes** arrive as one change each, in order. Readers can see a transaction's first changes
-  before its last.
-- **Types:** a `jsonb` column takes each document as Postgres's does (compared by its value), and a `uuid` column
-  refuses text that isn't one. A `timestamptz` is read in the session's time zone, UTC unless it sets another.
-- **TRUNCATE isn't carried.** Debezium leaves it out by default (`skipped.operations=t`), and Pondra doesn't apply one
-  it is sent. After a `TRUNCATE` on the source, run the same `TRUNCATE`
-  on the Pondra table. The changes after it arrive and are applied as before.
+- **A delete** removes the key's row. The tombstone Debezium sends after it, a record with no value, removes
+  nothing more.
+- **An update that changes a primary key** arrives as a delete of the old key and an insert of the new one, and is
+  applied that way.
+- **A delete for a table without a primary key is refused.** The record fails with `INVALID_RECORD`, and the node
+  logs why. Appending the old row instead would bring the deleted row back. The
+  [change data rules](/pondra/reference/kafka-protocol/#change-data) list every operation.
+- **A transaction's changes** arrive one at a time, in order. A reader can see the first changes of a
+  transaction before its last.
+- **Each change lands once.** After a crash Debezium sends some changes again. A table with a key takes a row it
+  already has as the same row again, so the table holds each row of the source once, at its latest version.
+  [Exactly once](/pondra/reference/kafka-protocol/#exactly-once) explains the node's side.
+- **Types.** A `jsonb` column takes each document as Postgres does, and compares it by its value. A `uuid`
+  column refuses text that isn't one. A `timestamptz` is read in the session's time zone, which is UTC unless
+  the session sets another. [Data types](/pondra/sql/types/) has the rest.
+- **TRUNCATE isn't carried.** Debezium leaves it out by default, and the node doesn't apply one it is sent. After
+  a `TRUNCATE` on the source, run the same `TRUNCATE` on the Pondra table. The changes after it arrive and are
+  applied as before.
 
-## Check it yourself
+## Check it matches
 
-`tools/cdc_check.py` runs the whole path on one machine, with Postgres 16 and Debezium Server it is given:
+`tools/cdc_check.py` runs the whole path on one machine, with Postgres 16 and the Debezium Server you give it:
 
 ```bash norun
 python3 tools/cdc_check.py \
@@ -169,5 +172,26 @@ python3 tools/cdc_check.py \
   --bin pondra
 ```
 
-It prints `ok <phase>` for each phase (snapshot, stream, kill-debezium, kill-pondra, clean-restart, truncate, after-truncate), with
-the time Pondra took to equal the source, and the lag. Without Debezium or Postgres it says `skipped` and exits 0.
+It loads a snapshot of 20,000 rows, then makes 50,000 mixed changes: inserts, updates, deletes, primary keys that
+change, and a 500-change transaction. It kills Debezium in the middle of the stream, then the node, and then does
+a clean restart. After each phase it compares the two tables row by row and value by value. It prints
+`ok <phase>` for `snapshot`, `stream`, `kill-debezium`, `kill-pondra`, `clean-restart`, `truncate` and
+`after-truncate`, with the time Pondra took to equal the source. Without Debezium or Postgres it prints `skipped`
+and exits 0.
+
+On a shared 4-core machine, Pondra was equal to the source within 1.5 s of the last change. A change was readable
+in Pondra 0.4 s after its commit in Postgres (p50; p99 0.9 s).
+
+## Good to know
+
+- Pondra doesn't connect to Postgres. Debezium does. If Debezium stops, the Pondra tables stop following until it
+  starts again, and then it continues from its saved offset.
+- Without a certificate, the Kafka port speaks plain text, so keep it on a private network. [TLS](/pondra/guides/security/#tls)
+  turns it on.
+
+## Related
+
+- [Take rows from Kafka clients](/pondra/guides/kafka/): the Kafka port's producers and consumers, and its settings.
+- [Kafka protocol](/pondra/reference/kafka-protocol/#change-data): each operation, and the tombstone.
+- [Update, delete and merge](/pondra/guides/change-rows/): the same inserts, updates and deletes written in SQL.
+- [Data types](/pondra/sql/types/): how `numeric`, `jsonb`, `uuid` and `timestamptz` are stored.

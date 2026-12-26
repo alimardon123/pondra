@@ -100,18 +100,32 @@ def _error_kind(sqlstate):
     return _ERROR_KINDS.get((sqlstate or "")[:2])
 
 
+def _table(out):
+    """An answer's Arrow rows as a table: a stream's bytes, or the table the node in this process gave."""
+    import pyarrow as pa
+    if not isinstance(out, bytes):
+        return out
+    return pa.ipc.open_stream(out).read_all() if out else pa.table({})
+
+
+class _Rows:
+    """A request's body with tables of its own, as the node in this process takes it (`inprocess.opener`): its JSON, and the
+    tables as they lie in memory."""
+
+    def __init__(self, head, tables):
+        self.head, self.tables = head, tables
+
+
 class Result:
-    """Rows a statement returned at once (a script's last query, a procedure's answer): Arrow IPC,
+    """Rows a statement returned at once (a script's last query, a procedure's answer): Arrow (`_table`),
     or JSON rows where pyarrow isn't installed."""
 
-    def __init__(self, ipc: bytes = b"", rows=None):
-        self.ipc, self._rows = ipc, rows
+    def __init__(self, arrow=b"", rows=None):
+        self._arrow, self._rows = arrow, rows
 
     def to_arrow(self):
         pa = _installed("pyarrow", "to_arrow()")
-        if self._rows is not None:
-            return pa.Table.from_pylist(self._rows)
-        return pa.ipc.open_stream(self.ipc).read_all() if self.ipc else pa.table({})
+        return pa.Table.from_pylist(self._rows) if self._rows is not None else _table(self._arrow)
 
     collect = to_arrow
 
@@ -309,7 +323,7 @@ def _secrets(toml, env):
 
 
 def _commit(folder):
-    """The commit an apply is of, as `pondra apply` says it: git's short id, `-dirty` when files changed since. None
+    """The commit an apply is of, as git's full id (the record keeps it whole): `-dirty` when files changed since. None
     where the folder isn't in git (or git isn't installed)."""
     import subprocess
 
@@ -320,11 +334,12 @@ def _commit(folder):
             return None
         return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
 
-    head = git("rev-parse", "--short", "HEAD")
+    head = git("rev-parse", "HEAD")
     return head and (f"{head}-dirty" if git("status", "--porcelain") else head)
 
 
 class Pondra(Statements):
+    _inproc = None  # (what sends its requests to a node in this process, `inprocess.opener`; none: they go over HTTP)
     _in_transaction = False  # (inside `with con.transaction():`)
     position = None  # where a subscription resumes (None: no mark yet)
 
@@ -377,9 +392,8 @@ class Pondra(Statements):
     def _send(self, req, stream, timeout=None):
         """One request, sent once: to the node in this process, or over HTTP. A node's answer of 400 or more is a
         `_Refused`. `timeout`: how long it may take (`self.timeout` if None)."""
-        inproc = getattr(self, "_inproc", None)
-        if inproc:  # (a node in this process answers through its router, with no socket, answers that stream too)
-            return inproc(req, stream=stream)
+        if self._inproc:  # (a node in this process answers through its router, with no socket, answers that stream too)
+            return self._inproc(req, stream=stream)
         import urllib.error, urllib.request
         timeout = self.timeout if timeout is None else timeout
         open_, kept = self._http()
@@ -512,6 +526,8 @@ class Pondra(Statements):
         if not sent:
             return self._call("POST", path, json.dumps(head).encode(), {"content-type": "application/json"}, again=again)
         h = json.dumps(head).encode()
+        if self._inproc:  # (the node is in this process: it reads them where they lie)
+            return self._call("POST", path, _Rows(h, [_arrow(t) for t in sent.values()]), {"content-type": "application/json"}, again=again)
         body = [struct.pack("<I", len(h)), h]
         for t in sent.values():
             b = _encode(t)[0]
@@ -524,9 +540,10 @@ class Pondra(Statements):
         if job is None and self._job:
             job = f"{self._job}:{next(self._jobs)}"  # (a procedure's writes: its caller's job, each its own)
         out = self._post(sql, params, sent, job, views, format=format, catalog=catalog)
-        if out[:1] == b"{":
+        kind = out[:1] if isinstance(out, bytes) else b""  # (a table: the node in this process gave one)
+        if kind == b"{":
             return json.loads(out)
-        return Result(rows=_json_rows(out)) if out[:1] == b"[" else Result(out)
+        return Result(rows=_json_rows(out)) if kind == b"[" else Result(out)
 
     # ------------------------------------------------------------ SQL and frames
 
@@ -640,15 +657,25 @@ class Pondra(Statements):
         files are read here: pondra.toml, and the `.sql` files under objects/, migrations/, seeds/ and tests/."""
         return self._json_post("/plan", self._ask(folder, env, prune), again=True)
 
-    def apply(self, folder, env=None, test=False, prune=False):
+    def apply(self, folder=None, env=None, test=False, prune=False, plan=None):
         """A project folder applied to an environment (`pondra apply`): its plan first, then the apply of that plan, so
         what runs is what was shown. A plan that refuses anything raises, and nothing is applied. `test` runs tests/
-        after. Returns the node's answer: `ok`, `steps`, and `tests` when asked."""
+        after. On a database that waits for an approval (ADR-135) the answer is `{"waiting": id, "ok": False, "steps": …}`,
+        handed back as it is: someone with APPROVE calls `approve(id)`, then this again. `plan=id` with no folder applies a
+        plan that was approved (`CALL apply(plan => …)`), as it was made. Returns the node's answer: `ok`, `steps`, and
+        `tests` when asked."""
+        if plan is not None:
+            return self._json_post("/apply", {"test": test, "plan": plan})
         ask = self._ask(folder, env, prune)
         plan = self._json_post("/plan", ask, again=True)["plan"]
         if plan["refused"]:
             raise RuntimeError("the plan refuses: " + "; ".join(plan["refused"]))
         return self._json_post("/apply", {**ask, "test": test, "plan": plan["id"]})
+
+    def approve(self, id, note=None):
+        """Approves a plan that waits (`pondra approve`, `CALL approve`): needs APPROVE on the database, or runs the nodes
+        (ADR-135). Returns the node's answer; a refusal raises."""
+        return self._json_post("/approve", {"plan": id, "note": note})
 
     def _ask(self, folder, env, prune):
         """The body a plan or an apply takes (`apply::Ask`): the folder's files, its environment, git's commit and secrets."""
@@ -722,10 +749,10 @@ class Pondra(Statements):
         out, _ = self._finding(frame, lambda f: self._post(f.sql, f._params, f._sent, format=format))
         if format == "table":
             return out.decode()
-        if out[:1] == b"[" or not _has_arrow():
+        kind = out[:1] if isinstance(out, bytes) else b""
+        if kind == b"[" or not _has_arrow():
             return _json_rows(out)
-        import pyarrow as pa
-        return pa.ipc.open_stream(out).read_all() if out[:1] != b"{" else pa.table({})
+        return _table(out if kind != b"{" else b"")
 
     def _settled(self, frame):
         """`frame` for a statement that writes its rows, each Python name its SQL reads bound to what it is. Planned first
@@ -1383,13 +1410,14 @@ def _child(dir="lake", port=None, token=None, flags=(), timeout=120, python=True
 
 
 def _last_said(log):
-    """": " and the last line of a node's log that says something, or nothing."""
+    """": " and the last error in a node's log, else its last line that says something, or nothing."""
     try:
         with open(log, encoding="utf-8", errors="replace") as f:
             said = [line.strip() for line in f if line.strip()]
     except OSError:
         said = []
-    return f": {said[-1].removeprefix('Error: ')}" if said else ""
+    said = [line for line in said if line.lower().startswith("error: ")] or said  # (a wrong flag's error has its help after it)
+    return f": {re.sub('(?i)^error: ', '', said[-1])}" if said else ""
 
 
 def binary():

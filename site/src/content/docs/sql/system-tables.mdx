@@ -348,10 +348,10 @@ and an attached lake that signs in on its own is listed only for whoever runs th
 | `lake` | the lake it is in |
 | `schema` | its schema, or null for a kind that has none (a schema, a user, a role, a lake) |
 | `name` | its name |
-| `comment` | what [`COMMENT ON`](/pondra/sql/statements/#every-kind-of-object) said about it, or null |
+| `comment` | what [`COMMENT ON`](/pondra/sql/comment/) said about it, or null |
 | `definition` | the statement that makes it again, as `SHOW CREATE` gives it without the comments (a branch's is the `CREATE DATABASE … CLONE` that made it); null for what is never shown (a secret's values, a user's password, a recipient's token) and for an attached lake's schemas, routines and tasks, which its own nodes show |
 | `id` | its lasting id: given when it is made and kept through `ALTER … RENAME`, `CREATE OR REPLACE` and `UNDROP` (a table cloned with `CREATE TABLE … CLONE` gets its own; a database clone keeps every one), so `pondra.history` and `pondra.lineage` follow it by id; a materialized view's is its table's; null for an attached lake's objects |
-| `label`, `synonyms`, `instructions`, `hierarchy`, `binding`, `time` | what a table, a view or a schema means, as `ALTER … SET (…)` says it ([measures](/pondra/guides/measures/#say-what-it-means)): one column for each option `pondra.about_options` says of them, `synonyms` joined with `, `; null where none is said |
+| `label`, `synonyms`, `instructions`, `hierarchy`, `binding`, `time` | what a table, a view or a schema means, as `ALTER … SET (…)` says it ([measures](/pondra/sql/measures/#say-what-it-means)): one column for each option `pondra.about_options` says of them, `synonyms` joined with `, `; null where none is said |
 
 `pondra.kinds` lists every kind of object, part, pattern and format, one row each. `is` says which one it is
 (`object`, `part`, `pattern` or `format`: a way `SHOW CREATE … WITH (format = …)` writes a thing, whose `statements` are
@@ -414,7 +414,7 @@ where it goes (`target`), with no store of its own:
 - **Measures**: a measure defined from other measures of its view
   ([measures](/pondra/guides/measures/)), so a metric's tree is read from its definitions.
 - **Files**: a skill, prompt or notebook in the workspace that lists in its front matter's `upstream` the
-  tables, views and measures it uses ([files that say what they use](/pondra/guides/workspace/#files-that-say-what-they-use)).
+  tables, views and measures it uses ([files that say what they use](/pondra/guides/agents/#files-that-say-what-they-use)).
 
 | Column | Meaning |
 |---|---|
@@ -448,6 +448,38 @@ WITH RECURSIVE up(name) AS (
 )
 SELECT name
 FROM up;
+```
+
+## The statements that ran
+
+`pondra.history` has a row for each statement a door was sent. You see your own, and a superuser sees everyone's. It keeps
+`PONDRA_HISTORY_DAYS` days (7). [Watch a node](/pondra/guides/observability/#each-querys-cost) reads it for cost.
+
+| Column | Meaning |
+|---|---|
+| `at`, `ms` | when it started, and how long it took in milliseconds |
+| `id` | the statement's id, which the rows it wrote name as theirs |
+| `user`, `door`, `from` | who ran it, through which door (`http`, `pg`, …) and from which address |
+| `node`, `session`, `nodes` | the node and the session it ran in, and how many nodes a spread query used |
+| `class` | `read`, `write`, `ddl`, `function`, `role`, `misc`, or `skipped` for a row that counts fast statements past `PONDRA_HISTORY_RATE` |
+| `statement`, `fingerprint` | the text as you sent it, with secrets hidden and before a macro is expanded, and one id for the same text with other values |
+| `outcome`, `error` | how it ended, and the message when it failed |
+| `rows` | the rows it answered |
+| `plan`, `trace`, `plan_id` | the plan it ran and each node's part, for a slow one, and the plan's shape |
+| `misestimate`, `learned` | how many times its worst join was off the planner's guess, and what the planner learned from it |
+| `version` | the version of the lake it read |
+| `reads`, `writes`, `columns` | the tables and views it read and wrote, and the columns it named |
+| `read_ids`, `write_ids` | the lasting ids of the same objects, which a rename doesn't change |
+| `cpu_ms`, `bytes_read`, `peak_memory` | a read's compute time over every thread, the bytes read from files, and the most memory it held |
+| `memory_bytes`, `ssd_bytes`, `bucket_bytes` | where a read's bytes came from |
+| `object_reads`, `object_lists`, `object_writes`, `object_deletes` | the requests it made of the bucket |
+
+```sql
+-- The statements that failed today
+SELECT at, user, statement, error
+FROM pondra.history
+WHERE outcome <> 'ok' AND at > now() - INTERVAL '1 day'
+ORDER BY at DESC;
 ```
 
 ## How much each object is used
@@ -602,9 +634,9 @@ part of that table, and not its definition.
 | `type` | a column's type by its one name, as `DESCRIBE` names it (`bigint`, `character varying(3)`, `uuid`, an enum type's name), a parameter's type, or null |
 | `comment` | a column's comment, or a question's words; else null |
 | `definition` | a key's, link's or check's SQL, a measure's expression, a question's query, or a parameter's `DEFAULT`; else null |
-| `label`, `synonyms`, `format`, `unit`, `instructions` | what a column or measure means, as `ALTER … ALTER COLUMN c SET (…)` says it ([measures](/pondra/guides/measures/#say-what-it-means)): one column for each option `pondra.about_options` says of columns, `synonyms` joined with `, `; null where none is said |
+| `label`, `synonyms`, `format`, `unit`, `instructions` | what a column or measure means, as `ALTER … ALTER COLUMN c SET (…)` says it ([measures](/pondra/sql/measures/#say-what-it-means)): one column for each option `pondra.about_options` says of columns, `synonyms` joined with `, `; null where none is said |
 
-`pondra.tags` lists every tag ([measures](/pondra/guides/measures/#tag-it)) of an object you may see, and of
+`pondra.tags` lists every tag ([measures](/pondra/sql/measures/#tag-it)) of an object you may see, and of
 a column of one you may read, a row a tag:
 
 | Column | Meaning |
@@ -747,7 +779,7 @@ then its object's own row, then the tables it reads.
 | `kind`, `lake`, `schema`, `object`, `name` | as `pondra.objects` and `pondra.parts` name them |
 | `type`, `comment` | a column's type, and its comment |
 | `definition` | a view's query, a measure's expression, or a key's, link's or check's SQL; no definition for a caller who may not see code |
-| `label`, `synonyms`, `instructions`, `format`, `unit`, … | what it means, as [measures](/pondra/guides/measures/#say-what-it-means) says it: one column for each meaning key |
+| `label`, `synonyms`, `instructions`, `format`, `unit`, … | what it means, as [measures](/pondra/sql/measures/#say-what-it-means) says it: one column for each meaning key |
 | `tags` | the tags as `SET TAG` writes them, such as `certified, domain = 'sales'` |
 | `row_count`, `min_value`, `max_value`, `distinct_count` | the estimates described below |
 | `fresh` | how current a view or a materialized view is, described below |
@@ -1035,7 +1067,7 @@ ORDER BY statement;
 `pondra.settings` lists every setting this build reads, one row each: the node's own, each
 extension's (the AI functions' endpoint and models among them) and a session's own that Pondra reads
 (`search_path`, `lock_timeout`, `default_transaction_read_only`, …). The [environment variables page](/pondra/reference/environment/)
-says what each node setting does, and [settings](/pondra/sql/statements/#settings-and-prepared-statements) what a session's do.
+says what each node setting does, and [settings](/pondra/sql/set/) what a session's do.
 `SHOW ALL` lists them too, with what each is now.
 
 | Column | Meaning |
@@ -1048,7 +1080,7 @@ says what each node setting does, and [settings](/pondra/sql/statements/#setting
 | `scope` | where it holds: `node` (each node's own), `process` (every node in one process takes the same) or `session` |
 | `change` | when it may change: `start` (fixed when the node starts) or `own` (a session's `SET`) |
 | `who` | who sets it: `node` (an option, a flag or the environment), `command` (`pondra sql` and the project commands read it), `starter` (set by the program that starts a node), `standard` (a variable OpenTelemetry names, read from the environment: `OTEL_EXPORTER_OTLP_ENDPOINT`) or `session` (`SET`, or a client's startup options) |
-| `session` | true where a session may set it: a session's own, or a node's it may set by its name over its node's value: `SET default_table_format = 'pondra'` (see [settings](/pondra/sql/statements/#settings-and-prepared-statements)) |
+| `session` | true where a session may set it: a session's own, or a node's it may set by its name over its node's value: `SET default_table_format = 'pondra'` (see [settings](/pondra/sql/set/)) |
 | `about`, `topic`, `shown_default` | what it does, the group the environment variables page lists it in, and its default in words |
 
 ```sql
@@ -1062,7 +1094,7 @@ WHERE name LIKE 'memory%';
 
 `pondra.metrics` reads the node's metrics as they are now, one row a sample (and one with a null
 `value` for a metric with no sample now, such as a bucket's turns on a lake in a folder): the same metrics
-[`GET /metrics`](/pondra/guides/observability/#counters-for-prometheus-get-metrics) says in Prometheus' text, so a
+[`GET /metrics`](/pondra/reference/metrics/#with-prometheus) says in Prometheus' text, so a
 Postgres, Flight or MCP client, and a node in a program's process, in memory or in a page, reads them by SQL. What
 only a served node has (its role, the cluster, its leader's commits, jemalloc's count, the tables' totals) is in
 `/metrics` alone.
@@ -1100,5 +1132,5 @@ The tables in `pondra` are read-only: a write to one, such as `INSERT INTO pondr
 `CREATE DATABASE pondra` and `ATTACH … AS pondra` are refused (42939), so nothing of your own can take the name; a schema called `pondra` made before 0.90 still
 has it, and until you drop it the system tables are not there, so `pondra.runs` means your own table, or is
 `table 'pondra.runs' not found`. The other tables in `pondra`, such as `pondra.history`,
-`pondra.audit`, `pondra.users` and `pondra.grants`, are on the [statements page](/pondra/sql/statements/#users-and-grants).
+`pondra.audit`, `pondra.users` and `pondra.grants`, are read by an admin: see [CREATE USER, ROLE and GRANT](/pondra/sql/grant/).
 </Aside>

@@ -6,7 +6,7 @@ description: The pondra npm package, with every method of a connection, its argu
 import { Aside } from '@astrojs/starlight/components';
 
 The `pondra` package is a small client for a node's HTTP API. It has no dependencies and runs on
-Node 18 or later, or on any runtime with `fetch`. It is an ES module. `connect` is the one way in: it
+Node 20.16 or later, or on any runtime with `fetch`. It is an ES module, which `require("pondra")` loads too from Node 20.19 on. `connect` is the one way in: it
 reaches a node that is running, or opens a lake and runs its node inside this process. It returns the
 connection at once, a `Pondra` (`new Pondra(url, options)` does the same for a node). A query is a
 [frame](#frames), with nodejs-polars' names for Python's frames: the same steps send the same SQL text
@@ -54,7 +54,7 @@ A connection to a node takes these options:
 | Option | Default | Meaning |
 |---|---|---|
 | `token` | none | sent as `Authorization: Bearer …`; the token's role decides what the connection may do |
-| `user`, `password` | none | sign in as a [user](/pondra/guides/security/#users-roles-and-grants) instead: its name and password (or one of its tokens) |
+| `user`, `password` | none | sign in as a [user](/pondra/guides/users/) instead: its name and password (or one of its tokens) |
 | `onNotice` | `console.log` | called with each line a procedure printed. `null` keeps them quiet |
 | `retrySecs` | 60 | how long a call keeps trying while no node answers it (0: once); a write it sends again inside that time is applied once |
 | `ca` | none | a PEM file of the authority that signs an `https` node's certificate. This process trusts it from the first request, as `NODE_EXTRA_CA_CERTS` would. Node 22.19 or later has the call for it; older Nodes throw, naming the two ways round it |
@@ -106,14 +106,14 @@ await db.close();
 | `db.at({ version })`, `db.at({ timestamp })`, `db.at({ offset })` | the lake [as it was](/pondra/guides/past/): its `.sql(query)` and `.table(name)` read every table there |
 | `await db.run(file, params = {})` | a `.sql` file on this machine, or else a `.sql`, `.py` or notebook file of the lake's, run on the node ([Run files as jobs](/pondra/guides/workspace/)); or SQL text. `$name` takes `params.name` |
 | `await db.find(text, { kind })` | every object, part and concept whose name, comment or definition has each word of `text`, best first: the rows of [`pondra.find`](/pondra/sql/system-tables/#parts-and-finding-things). `kind: "column"` searches one kind |
-| `await db.measures(view, measures, { by, where, order, limit })` | a view's measures by name, broken down by its columns, as the rows of [`pondra.measures`](/pondra/guides/measures/#ask-for-measures-by-name). `measures`, `by` and `order` are a name or a list of names: `await db.measures("sales", "revenue", { by: "region", order: "revenue DESC", limit: 2 })` |
-| `await db.rowsBehind(measure, cell, { where, limit })` | the rows one number of a measure is made of, each with its `_table`, `_row_id` and `_version`, as the rows of [`pondra.rows_behind`](/pondra/guides/measures/#the-rows-behind-a-number). `measure` is `"view.measure"`, the measure last after the view's name as FROM writes it (or `"view.*"` for every measure of the view); `cell` is an object of the view's columns and their values, the WHERE (`null` is `IS NULL`): `await db.rowsBehind("sales.revenue", { region: "north" }, { limit: 10 })`. A frame has `rowsBehind(cell, { where, limit })` on its own query, as Python's frame does |
+| `await db.measures(view, measures, { by, where, order, limit })` | a view's measures by name, broken down by its columns, as the rows of [`pondra.measures`](/pondra/sql/measures/#ask-for-measures-by-name). `measures`, `by` and `order` are a name or a list of names: `await db.measures("sales", "revenue", { by: "region", order: "revenue DESC", limit: 2 })` |
+| `await db.rowsBehind(measure, cell, { where, limit })` | the rows one number of a measure is made of, each with its `_table`, `_row_id` and `_version`, as the rows of [`pondra.rows_behind`](/pondra/sql/measures/#the-rows-behind-a-number). `measure` is `"view.measure"`, the measure last after the view's name as FROM writes it (or `"view.*"` for every measure of the view); `cell` is an object of the view's columns and their values, the WHERE (`null` is `IS NULL`): `await db.rowsBehind("sales.revenue", { region: "north" }, { limit: 10 })`. A frame has `rowsBehind(cell, { where, limit })` on its own query, as Python's frame does |
 
 A parameter is a number, a `BigInt`, a string, a boolean, `null`, a `Date`, bytes (`Uint8Array`, `ArrayBuffer`) or an array of them.
 
 | Method | Returns |
 |---|---|
-| `await db.vars()` | this connection's SQL variables (`DECLARE $day …`, `$day = …`: [Variables](/pondra/sql/statements/#variables)) as an object of their values |
+| `await db.vars()` | this connection's SQL variables (`DECLARE $day …`, `$day = …`: [Variables](/pondra/sql/scripting/)) as an object of their values |
 | `await db.getVariable(name)` | one variable's value, `null` if it has none |
 | `await db.setVariable(name, value)` | sets it, as `$name = …` in SQL (the value bound, never pasted in) |
 | `await db.resetVariable(name)` | forgets it (`RESET VARIABLE name`) |
@@ -430,7 +430,7 @@ the check failed
 | `await db.call(name, ...args)` | `CALL name(…)`: its rows or outcome. A last plain object is arguments by name: `await db.call("report", { day: "2026-09-27" })`. What the procedure printed is in `db.notices`, and goes to `onNotice` |
 | `await db.start(name, ...args)` | starts the procedure on the node without waiting (its arguments as `call` takes them), and answers the run's id. Its row in `pondra.runs` says how it went |
 | `await db.callProcedure(name, ...args)` | the name `call` had up to 0.22: the same method |
-| `await db.task(name, sql, { schedule, after, when, retries, retryDelay, timeout, onFailure })` | [`CREATE TASK`](/pondra/sql/statements/#functions-procedures-and-tasks): `sql` run on a `schedule`, or `after` other tasks |
+| `await db.task(name, sql, { schedule, after, when, retries, retryDelay, timeout, onFailure })` | [`CREATE TASK`](/pondra/sql/create-task/): `sql` run on a `schedule`, or `after` other tasks |
 | `await db.executeTask(name, values)` | `EXECUTE TASK`: its graph runs now, with these values for its tasks' `$name`s; answers with the run's id |
 | `await db.wait(id)` | waits for a run (`start`'s or `executeTask`'s) to end, as SQL's `AWAIT 'id'`; throws its error if it failed |
 | `await db.createFunction(name, { params, returns, language, body, file, entry, vectorized, strict, volatility, packages, timeout, cache, replace })` | `CREATE FUNCTION`: a function called from SQL and from frames. `language: "sql"` takes a SQL body, which names its parameters as they are; `"python"` (the default) runs Python code on the node, as `body` text or a `file` of it, with `entry` naming the function to run. `params` maps each parameter to its SQL type, or to `[type, default]`; `returns` is a SQL type, or an object of columns and their types (a table). `cache: "10 minutes"` reuses an answer that long for the same arguments |
@@ -635,6 +635,10 @@ console.log(plan.plan.steps); // what an apply would do
 const done = await db.apply("sales", { env: "dev", test: true });
 console.log(done.ok, done.tests);
 ```
+
+On a database that [waits for an approval](/pondra/guides/approvals/), `apply` gives
+`{ waiting: id, ok: false, steps }` and changes nothing. `await db.approve(id, { note })` accepts that plan, for
+someone who holds APPROVE, and `await db.apply(null, { plan: id })` then runs it as it was made.
 
 ## Close
 

@@ -1,0 +1,766 @@
+---
+title: BEGIN and COMMIT
+description: Group statements into one commit with BEGIN, COMMIT and ROLLBACK, and lock rows while they run.
+setup: |
+  DROP TABLE IF EXISTS accounts;
+  CREATE TABLE accounts (id BIGINT, balance BIGINT CHECK (balance >= 0));
+  INSERT INTO accounts VALUES (1, 100), (2, 50), (3, 0)
+after: SELECT id, balance FROM accounts ORDER BY id
+---
+
+import Connect from '../../../components/Connect.astro';
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+A transaction makes several statements one commit: all of them land, or none of them do. Nobody else sees its
+writes until `COMMIT`. Use one whenever a change is more than one statement, such as a transfer that takes from one
+account and adds to another.
+
+Move 10 from account 1 to account 2, in one commit:
+
+```sql
+-- Take 10 from account 1 and give it to account 2, as one commit
+BEGIN;
+
+-- Take 10 from account 1
+UPDATE accounts SET balance = balance - 10 WHERE id = 1;
+
+-- Give the 10 to account 2
+UPDATE accounts SET balance = balance + 10 WHERE id = 2;
+
+-- Keep the writes as one commit
+COMMIT;
+
+-- The balances after the move
+SELECT id, balance FROM accounts ORDER BY id;
+```
+
+```text
++----+---------+
+| id | balance |
++----+---------+
+| 1  | 90      |
+| 2  | 60      |
+| 3  | 0       |
++----+---------+
+```
+
+The examples start from one table of accounts. Each one shows `accounts` after it ran:
+
+```sql
+-- The accounts, by id
+SELECT * FROM accounts ORDER BY id;
+```
+
+```text
++----+---------+
+| id | balance |
++----+---------+
+| 1  | 90      |
+| 2  | 60      |
+| 3  | 0       |
++----+---------+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+-- Start a transaction, at a level and in a mode
+BEGIN [TRANSACTION | WORK] [ISOLATION LEVEL READ COMMITTED | REPEATABLE READ]
+  [READ ONLY | READ WRITE];
+
+-- Set the level before the first statement of the transaction
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED | REPEATABLE READ;
+
+-- Keep the writes, as one commit, and start the next one at once
+COMMIT [AND CHAIN];
+
+-- Or drop every write since BEGIN, and start the next one at once
+ROLLBACK [AND CHAIN];
+
+-- Mark a point in the transaction
+SAVEPOINT name;
+
+-- Undo the writes made after the mark
+ROLLBACK TO SAVEPOINT name;
+
+-- Forget the mark, and keep the writes
+RELEASE SAVEPOINT name;
+
+-- Lock the rows a query returns
+SELECT … FROM t WHERE … FOR UPDATE [NOWAIT] | FOR SHARE;
+
+-- Lock a whole table, in a mode
+LOCK TABLE t IN EXCLUSIVE MODE;
+
+-- Lock a number the application chooses
+SELECT pg_advisory_xact_lock(k);
+```
+
+A transaction runs until its `COMMIT` or `ROLLBACK`. The statements between them are one commit.
+
+| Option | What it does |
+|---|---|
+| [Commit several statements](#commit-several-statements) | `BEGIN` … `COMMIT` makes the statements between them one commit. |
+| [Commit from your client](#commit-from-your-client) | Python, JavaScript and psql each have a way to write the block. |
+| [Undo everything with ROLLBACK](#undo-everything-with-rollback) | `ROLLBACK` drops every write since `BEGIN`. |
+| [Undo part of it with SAVEPOINT](#undo-part-of-it-with-savepoint) | `ROLLBACK TO SAVEPOINT` undoes the writes made after a mark. |
+| [READ COMMITTED](#read-committed-the-default) | The default: each statement reads the newest commit. |
+| [REPEATABLE READ](#repeatable-read) | Every read sees the commit that was newest at the first statement. |
+| [READ ONLY](#read-only) | Refuses every write in the transaction. |
+| [Lock a row with FOR UPDATE](#lock-a-row-with-for-update) | Locks the rows a query returns until the transaction ends. |
+| [Wait or fail at once with NOWAIT](#wait-or-fail-at-once-with-nowait) | `FOR UPDATE NOWAIT` refuses at once instead of waiting. |
+| [Read a row with FOR SHARE](#read-a-row-with-for-share) | Keeps other transactions from changing the rows you read. |
+| [Lock a table with LOCK TABLE](#lock-a-table-with-lock-table) | Keeps other `LOCK TABLE`s of it out until the transaction ends. |
+| [Lock a number with an advisory lock](#lock-a-number-with-an-advisory-lock) | `pg_advisory_xact_lock` takes a lock on a number of your own. |
+| [Tables in a transaction](#tables-in-a-transaction) | Make, change and drop tables in the same commit as their rows. |
+| [Idle transactions](#idle-transactions) | A transaction that sends nothing for a while ends by itself. |
+
+## Group statements into one commit
+
+### Commit several statements
+
+Wrap the statements in `BEGIN` and `COMMIT`. The statements read their own writes, and nobody else sees them until
+the commit. `START TRANSACTION` and `BEGIN WORK` mean the same as `BEGIN`, and `BEGIN TRAN name` (SQL Server's form)
+takes a name that does nothing. `END` is a `COMMIT`, and `COMMIT TRAN name` is one too.
+
+**When to use it:** a change is more than one statement, and it must land whole or not at all.
+
+```sql
+-- Move 10 from account 1 to account 2, as one commit
+BEGIN;
+
+-- Take 10 from account 1
+UPDATE accounts SET balance = balance - 10 WHERE id = 1;
+
+-- Give the 10 to account 2
+UPDATE accounts SET balance = balance + 10 WHERE id = 2;
+
+-- Keep the writes as one commit
+COMMIT;
+```
+
+### Commit from your client
+
+Python and JavaScript have a block that runs the statements in one transaction. It commits when the block ends, and
+rolls back when the block raises. psql sends the statements in one session, as a Postgres client does. Each tab does
+the same job: move 10 from account 1 to account 2.
+
+<Tabs syncKey="lang">
+  <TabItem label="Python">
+    ```python
+    import pondra
+
+    # Connect to the node on this machine
+    db = pondra.connect("http://localhost:8080")
+
+    # Both updates land in one commit, or neither does
+    with db.transaction():
+        db.sql("UPDATE accounts SET balance = balance - 10 WHERE id = 1")
+        db.sql("UPDATE accounts SET balance = balance + 10 WHERE id = 2")
+    ```
+  </TabItem>
+  <TabItem label="JavaScript">
+    ```js
+    import { connect } from "pondra";
+
+    // Connect to the node on this machine
+    const db = connect("http://localhost:8080");
+
+    // Both updates land in one commit, or neither does
+    await db.transaction(async (tx) => {
+      await tx.sql("UPDATE accounts SET balance = balance - 10 WHERE id = 1");
+      await tx.sql("UPDATE accounts SET balance = balance + 10 WHERE id = 2");
+    });
+    ```
+  </TabItem>
+  <TabItem label="psql">
+    ```bash
+    # Both updates land in one commit, through psql's session
+    psql -h localhost -p 5432 <<'SQL'
+    BEGIN;
+    UPDATE accounts SET balance = balance - 10 WHERE id = 1;
+    UPDATE accounts SET balance = balance + 10 WHERE id = 2;
+    COMMIT;
+    SQL
+    ```
+  </TabItem>
+</Tabs>
+
+```text
+BEGIN
+UPDATE 1
+UPDATE 1
+COMMIT
+```
+
+A transaction belongs to a session. A Postgres connection is one, and an HTTP client is one when it sends the same
+`x-pondra-session` header with each request. The Python and JavaScript clients keep one session per connection.
+
+### Undo everything with ROLLBACK
+
+`ROLLBACK` drops every write since `BEGIN`. Nothing from the transaction is kept. `ABORT` and `ROLLBACK TRAN` do the same.
+Its `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE` are undone with the writes, except the ones that run at once (see
+[What belongs to it](#what-belongs-to-it)).
+`ROLLBACK AND CHAIN` drops the writes and begins the next transaction at once, at the same level and mode.
+
+**When to use it:** a check in your program fails part way through, and the writes so far must not stay.
+
+```sql
+-- Add 500 to account 1, then drop the write instead of keeping it
+BEGIN;
+
+-- Add 500 to account 1, to be dropped
+UPDATE accounts SET balance = balance + 500 WHERE id = 1;
+
+-- Drop every write since BEGIN
+ROLLBACK;
+
+-- The balances are as they were before the transaction
+SELECT id, balance FROM accounts ORDER BY id;
+```
+
+```text
++----+---------+
+| id | balance |
++----+---------+
+| 1  | 50      |
+| 2  | 100     |
+| 3  | 0       |
++----+---------+
+```
+
+A `CHECK` that fails in a transaction fails the whole transaction. Account 3 holds 0, so a payment out of it is
+refused. In Python, the block raises and rolls back for you:
+
+```python
+import pondra
+
+db = pondra.connect("http://localhost:8080")
+
+# The second update breaks the CHECK, so the block rolls back
+try:
+    with db.transaction():
+        db.sql("UPDATE accounts SET balance = balance + 500 WHERE id = 1")
+        db.sql("UPDATE accounts SET balance = balance - 500 WHERE id = 3")
+except pondra.PondraError as e:
+    print(e.sqlstate)
+
+print(db.sql("SELECT id, balance FROM accounts ORDER BY id").rows())
+```
+
+```text
+23514
+[{'id': 1, 'balance': 50}, {'id': 2, 'balance': 100}, {'id': 3, 'balance': 0}]
+```
+
+### Undo part of it with SAVEPOINT
+
+`SAVEPOINT name` marks a point in the transaction. `ROLLBACK TO SAVEPOINT name` undoes the writes made after it, and
+the transaction goes on. `RELEASE SAVEPOINT name` forgets the mark and keeps the writes.
+
+**When to use it:** one step of a job may fail, and the job should go on without it.
+
+```sql
+-- Take a fee from account 2, then undo it, and keep the deposit that follows
+BEGIN;
+
+-- Mark the point to come back to
+SAVEPOINT before_fee;
+
+-- Take a fee of 30 from account 2
+UPDATE accounts SET balance = balance - 30 WHERE id = 2;
+
+-- Undo the fee
+ROLLBACK TO SAVEPOINT before_fee;
+
+-- Keep a deposit of 5 for account 2
+UPDATE accounts SET balance = balance + 5 WHERE id = 2;
+
+-- Keep the writes as one commit
+COMMIT;
+
+-- The balances after the job
+SELECT id, balance FROM accounts ORDER BY id;
+```
+
+```text
++----+---------+
+| id | balance |
++----+---------+
+| 1  | 50      |
+| 2  | 105     |
+| 3  | 0       |
++----+---------+
+```
+
+A savepoint outside a transaction is refused, and a `ROLLBACK TO` or `RELEASE` of an unknown name is refused with `3B001`.
+
+## Choose an isolation level
+
+A transaction runs as `READ COMMITTED` unless it asks for another level. The level says what a statement reads, and
+what happens when a row another transaction is changing is read or changed. Ask for it in `BEGIN`, or with
+`SET TRANSACTION ISOLATION LEVEL` before the transaction's first statement: after a query, that is refused.
+`SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL …` makes the level the default for every transaction of
+the session.
+
+### READ COMMITTED (the default)
+
+Each statement reads the newest commit when it starts. A row that another transaction is changing makes the statement
+wait for that transaction to end, and then the statement changes the row as it was left.
+
+**When to use it:** most work. Each statement sees the latest data, and a wait is short.
+
+### REPEATABLE READ
+
+Every read in the transaction sees the commit that was newest when its first statement started. Nothing waits for a
+row. If another commit changed a row after that snapshot, the `COMMIT` is refused with `40001`, and the transaction
+must run again.
+
+**When to use it:** a report or a check must read the same numbers from start to end.
+
+```python
+import pondra
+
+db = pondra.connect("http://localhost:8080")
+
+# A second connection, so a second session with its own transaction
+reader = pondra.connect("http://localhost:8080")
+
+# The reader's snapshot is taken at its first statement
+reader.sql("BEGIN ISOLATION LEVEL REPEATABLE READ")
+print(reader.sql("SELECT balance FROM accounts WHERE id = 1").rows())
+
+# Another session changes the balance and commits it
+db.sql("UPDATE accounts SET balance = balance + 1 WHERE id = 1")
+
+# The reader still sees the balance from its snapshot
+print(reader.sql("SELECT balance FROM accounts WHERE id = 1").rows())
+reader.sql("COMMIT")
+
+# A new read sees the change
+print(db.sql("SELECT balance FROM accounts WHERE id = 1").rows())
+```
+
+```text
+[{'balance': 50}]
+[{'balance': 50}]
+[{'balance': 51}]
+```
+
+`SERIALIZABLE` is refused (`0A000`), because `REPEATABLE READ` is snapshot isolation, which allows write skew.
+
+### READ ONLY
+
+`BEGIN READ ONLY` refuses every write in the transaction with `25006`. Reads work as usual.
+
+**When to use it:** a transaction that only reads, such as a report, and must not change anything by mistake.
+
+```sql
+-- Read the balances in a read-only transaction
+BEGIN READ ONLY;
+
+-- Read the balances
+SELECT id, balance FROM accounts ORDER BY id;
+
+-- Keep the writes as one commit
+COMMIT;
+```
+
+```text
+{"transaction":"commit"}
+```
+
+## Lock rows
+
+Two transactions that change the same row never both build on its old value. The second waits for the first to end,
+and then changes the row as the first left it. An `UPDATE`, a `DELETE`, a `MERGE` and an `INSERT … ON CONFLICT` lock
+the rows they change until their transaction ends. A plain `INSERT` locks nothing. A table with a `UNIQUE` constraint
+takes no row locks: its `COMMIT` refuses a row that another commit changed (`40001`) and a value that another
+transaction gave meanwhile (`23505`).
+
+### Lock a row with FOR UPDATE
+
+`SELECT … FOR UPDATE` locks the rows the query returns until the transaction ends. Another transaction that wants one
+of them waits.
+
+**When to use it:** you read a balance, work out a new one, and write it back. The lock keeps anyone else from
+changing the balance in between.
+
+```sql
+-- Lock account 1 while its balance is worked out, then take 20 from it
+BEGIN;
+
+-- Lock account 1 until the commit
+SELECT id, balance FROM accounts WHERE id = 1 FOR UPDATE;
+
+-- Take 20 from account 1
+UPDATE accounts SET balance = balance - 20 WHERE id = 1;
+
+-- Keep the writes as one commit
+COMMIT;
+
+-- The balances after the take
+SELECT id, balance FROM accounts ORDER BY id;
+```
+
+```text
++----+---------+
+| id | balance |
++----+---------+
+| 1  | 31      |
+| 2  | 105     |
+| 3  | 0       |
++----+---------+
+```
+
+Outside a transaction, `FOR UPDATE` waits for the rows, and lets them go when the statement ends.
+
+### Wait or fail at once with NOWAIT
+
+`FOR UPDATE NOWAIT` refuses at once with `55P03` when another transaction holds one of the rows, instead of waiting.
+
+**When to use it:** a job that can try another row, rather than wait for the one that is taken.
+
+```sql
+-- Take a row only if nobody holds it, and add 1 to it
+BEGIN;
+
+-- Lock account 2, or fail at once if it is held
+SELECT id, balance FROM accounts WHERE id = 2 FOR UPDATE NOWAIT;
+
+-- Add 1 to account 2
+UPDATE accounts SET balance = balance + 1 WHERE id = 2;
+
+-- Keep the writes as one commit
+COMMIT;
+
+-- The balances after the add
+SELECT id, balance FROM accounts ORDER BY id;
+```
+
+```text
++----+---------+
+| id | balance |
++----+---------+
+| 1  | 31      |
+| 2  | 106     |
+| 3  | 0       |
++----+---------+
+```
+
+A wait can also end before the other transaction does:
+
+| What ends it | Code |
+|---|---|
+| it lasted longer than `SET lock_timeout = '2s'` allows | `55P03` |
+| it would close a loop: each transaction waits for a row of the other. The other one goes on | `40P01` |
+| the client cancelled the statement, as Ctrl-C in psql does | `57014` |
+
+`SKIP LOCKED` is not taken (`0A000`).
+
+### Read a row with FOR SHARE
+
+`FOR SHARE` keeps other transactions from changing the rows you read until your transaction ends. Others may still
+read them.
+
+**When to use it:** a check reads a row and relies on it staying as it is until the commit.
+
+```sql
+-- Read account 2 and keep it from changing until the commit
+BEGIN;
+
+-- Read account 2, and keep it from changing
+SELECT id, balance FROM accounts WHERE id = 2 FOR SHARE;
+
+-- Keep the writes as one commit
+COMMIT;
+```
+
+```text
+{"transaction":"commit"}
+```
+
+### Lock a table with LOCK TABLE
+
+`LOCK TABLE t IN EXCLUSIVE MODE` keeps other `LOCK TABLE`s of `t` out until the transaction ends. Reads and writes
+don't wait for it, so a notice says so, and the rows of the table are locked with `FOR UPDATE` instead when you need
+that.
+
+**When to use it:** two migrations must run one after the other, and each locks the table first.
+
+```sql
+-- Lock the table for the migration, then add 10 to account 3
+BEGIN;
+
+-- Lock the table against other migrations
+LOCK TABLE accounts IN EXCLUSIVE MODE;
+
+-- Give it to account 3
+UPDATE accounts SET balance = balance + 10 WHERE id = 3;
+
+-- Keep the writes as one commit
+COMMIT;
+
+-- The balances after the migration
+SELECT id, balance FROM accounts ORDER BY id;
+```
+
+```text
++----+---------+
+| id | balance |
++----+---------+
+| 1  | 31      |
+| 2  | 106     |
+| 3  | 10      |
++----+---------+
+```
+
+| Mode | What it does here |
+|---|---|
+| `ACCESS EXCLUSIVE` (the one you get when none is written), `EXCLUSIVE`, `SHARE ROW EXCLUSIVE`, `SHARE UPDATE EXCLUSIVE` | waits for another session's `LOCK TABLE` in any of these four |
+| `ACCESS SHARE`, `ROW SHARE`, `ROW EXCLUSIVE` | taken, and holds nothing |
+| `SHARE` | refused (`0A000`), since it would keep out only writes |
+
+The wait follows `lock_timeout`, and `NOWAIT` doesn't wait (`55P03` for both). The lock needs a transaction (`25P01`)
+and a right to the table (`42501`): `UPDATE` or `DELETE` for any mode, `INSERT` for the three weakest, `SELECT` for
+`ACCESS SHARE`.
+
+Because a locked table can still be changed, run `pg_dump` while nothing drops or alters a table it reads. Under
+`REPEATABLE READ` it sees the rows as they were at its start, but the columns as they are now, and a table that was
+dropped meanwhile is refused (`42P01`).
+
+## Lock a number with an advisory lock
+
+`pg_advisory_xact_lock(k)` takes a lock on a number you choose. The lock is held over every node of the lake, and it
+ends with the transaction. Two jobs that take the same number wait for each other.
+
+**When to use it:** a job must run one at a time, and the lock has nothing to do with a table or a row.
+
+```sql
+-- Run job 42 one at a time: its lock is held until the commit
+BEGIN;
+
+-- Take the lock for job 42
+SELECT pg_advisory_xact_lock(42);
+
+-- Do the job's write to account 3
+UPDATE accounts SET balance = balance + 1 WHERE id = 3;
+
+-- Keep the writes as one commit
+COMMIT;
+
+-- The balances after the job
+SELECT id, balance FROM accounts ORDER BY id;
+```
+
+```text
++----+---------+
+| id | balance |
++----+---------+
+| 1  | 31      |
+| 2  | 106     |
+| 3  | 11      |
++----+---------+
+```
+
+Migration tools take such a lock before their first statement (Rails, Prisma Migrate, Flyway, golang-migrate), so two
+runs of the same migrations wait for each other.
+
+| Function | What it does |
+|---|---|
+| `pg_advisory_xact_lock(k)` | waits for the lock, and holds it until the transaction ends. Refused outside one |
+| `pg_try_advisory_xact_lock(k)` | takes it if it is free now, and answers `false` if it is not |
+| `pg_advisory_lock(k)` | waits for the lock, and holds it for the session |
+| `pg_try_advisory_lock(k)` | takes it for the session if it is free now, and answers `false` if it is not |
+| `pg_advisory_unlock(k)` | lets one of the session's locks go. Answers `false`, with a warning, if it holds none |
+| `pg_advisory_unlock_all()` | lets all of the session's locks go, but not its transaction's |
+
+`k` is one `BIGINT`, or two `INT`s: `(0, 5)` is not `5`. A NULL takes nothing and answers NULL. A session that took a
+lock twice lets it go twice. A wait ends as one for a row does (`55P03`, `40P01`). The shared forms, such as
+`pg_advisory_lock_shared`, are refused (`0A000`). Over HTTP, a session is the client's `x-pondra-session`, and one that
+is unused for an hour loses its locks.
+
+## Tables in a transaction
+
+`CREATE TABLE`, `DROP TABLE`, `ALTER TABLE` and `CREATE INDEX` belong to the transaction, as in Postgres. Its own
+statements see the change at once. Everyone else sees the tables as they were until `COMMIT`, which makes the changes
+and the rows visible together. `ROLLBACK` leaves nothing behind.
+
+**When to use it:** a migration, which should land whole or not at all.
+
+```sql
+-- Add a column and fill it, as one commit
+BEGIN;
+
+-- The new column
+ALTER TABLE accounts ADD COLUMN closed BOOLEAN;
+
+-- Its value in each row
+UPDATE accounts SET closed = (balance = 0);
+
+-- Both changes become visible together
+COMMIT;
+
+-- The accounts, with the column
+SELECT * FROM accounts ORDER BY id;
+```
+
+```text
++----+---------+--------+
+| id | balance | closed |
++----+---------+--------+
+| 1  | 31      | false  |
+| 2  | 106     | false  |
+| 3  | 11      | false  |
++----+---------+--------+
+```
+
+### What belongs to it
+
+| Statement | In a transaction |
+|---|---|
+| `CREATE TABLE`, with keys, rules and an identity | yes. The table takes its name at `COMMIT` |
+| `CREATE TABLE … AS` | yes. Its rows go to files as it runs, so its size takes no memory |
+| `DROP TABLE` | yes. Others read the table until `COMMIT` |
+| `ALTER TABLE … ADD`, `RENAME`, `DROP` and move a column, a wider type, `SET DEFAULT`, `SET NOT NULL` | yes, even after the transaction wrote to the table |
+| `ALTER TABLE … RENAME TO` | yes, for a table the transaction hasn't written |
+| `ADD CONSTRAINT`, `DROP CONSTRAINT` | yes. `COMMIT` checks a foreign key over the rows of both tables |
+| `CREATE INDEX`, `CREATE UNIQUE INDEX` | yes |
+| `COPY … FROM STDIN` | yes, up to a quarter of the node's memory for queries (`53200` past it) |
+| `CREATE OR REPLACE TABLE`, `LIKE`, `CLONE`, a table published as Delta or Iceberg | runs at once |
+| `ADD PRIMARY KEY`, a table's options, an added identity column, a type that doesn't widen | runs at once |
+| views, `DROP INDEX`, `ALTER INDEX` and the rest | runs at once |
+
+A statement that runs at once is a commit of its own, and `ROLLBACK` doesn't undo it. It takes the tables that the
+transaction made, dropped, renamed or altered so far with it. The node says so in a notice:
+
+```text
+CREATE TABLE ran at once: DDL isn't part of a transaction here, and ROLLBACK won't undo it
+```
+
+### When someone else was first
+
+These changes take no lock, so other sessions go on writing to the tables. `COMMIT` is refused, and writes nothing,
+when another session committed one of these first:
+
+| Meanwhile, another session | Code |
+|---|---|
+| made a table or an index of the same name | `42P07` |
+| dropped or renamed the table | `40001`: run it again |
+| added, dropped or moved one of its columns | `40001`: run it again |
+
+### Rows before the row they point to
+
+A foreign key that is `DEFERRABLE INITIALLY DEFERRED` is checked only at `COMMIT`, so the rows may come in any order:
+
+```sql
+-- Two tables, and a book that comes before its author
+BEGIN;
+
+-- The authors, by their id
+CREATE TABLE authors (id BIGINT PRIMARY KEY);
+
+-- Their books
+CREATE TABLE books (id BIGINT PRIMARY KEY, author BIGINT);
+
+-- The key between them, checked at the commit
+ALTER TABLE books ADD CONSTRAINT books_author_fkey
+  FOREIGN KEY (author) REFERENCES authors (id)
+  DEFERRABLE INITIALLY DEFERRED;
+
+-- The book first, then its author
+INSERT INTO books VALUES (10, 1);
+
+INSERT INTO authors VALUES (1);
+
+COMMIT;
+```
+
+## Idle transactions
+
+A transaction that sends no statement for `PONDRA_TXN_IDLE_SECS` seconds (600 by default) ends by itself. Its writes are
+dropped and its row locks let go, so other writers aren't kept waiting. The session's next statement is refused with
+`25P03`, and so is its `COMMIT`, which says that nothing was committed. `ROLLBACK` ends the refusal.
+
+A statement that is still running is not idle, and a wait for a row counts as running.
+
+<Aside type="note">
+A transaction's writes are kept in the memory of the node its session talks to, and its row locks are held by the
+leader. Keep one session on one node. Behind a load balancer, pin the client to one node (see
+[HTTP](/pondra/reference/http/)).
+</Aside>
+
+## Whole jobs
+
+### Move money, and lock both accounts first
+
+A transfer that reads both balances first locks both rows in one statement. Then nobody can change either one between
+the read and the write, and the two locks are taken in one order.
+
+```sql
+-- Move 10 from account 2 to account 3, with both rows locked
+BEGIN;
+
+-- Lock both accounts first
+SELECT id, balance
+FROM accounts
+WHERE id IN (2, 3)
+ORDER BY id
+FOR UPDATE;
+
+-- Take 10 from account 2
+UPDATE accounts SET balance = balance - 10 WHERE id = 2;
+
+-- Give it to account 3
+UPDATE accounts SET balance = balance + 10 WHERE id = 3;
+
+-- Keep the writes as one commit
+COMMIT;
+
+-- The balances after the transfer
+SELECT id, balance FROM accounts ORDER BY id;
+```
+
+```text
++----+---------+
+| id | balance |
++----+---------+
+| 1  | 100     |
+| 2  | 40      |
+| 3  | 10      |
++----+---------+
+```
+
+## What it answers
+
+Over HTTP, a transaction answers how it ended: `COMMIT` answers `commit`, and `ROLLBACK` answers `rollback`.
+
+```text
+{"transaction":"commit"}
+{"transaction":"rollback"}
+```
+
+A refused statement answers an error with its SQLSTATE, and the transaction is then refused until it ends.
+
+## Good to know
+
+- A failed statement fails its transaction: its next statements are refused with `25P02`, and `COMMIT` rolls it back.
+  `ROLLBACK`, or `ROLLBACK TO` a savepoint, clears the failure.
+- Under `REPEATABLE READ`, a `COMMIT` that finds a row another commit changed is refused with `40001`. Run the
+  transaction again.
+- A `ROLLBACK TO` keeps every lock taken after the savepoint, on rows, tables and numbers, until the transaction ends.
+- Under `REPEATABLE READ`, any DDL is refused (`0A000`). `COMMIT` first, or run it before `BEGIN`.
+- `DISCARD ALL` is refused inside a transaction (`25001`). DDL that runs at once on a table the transaction has already
+  written to is refused too (`0A000`): `COMMIT` first.
+- Table and advisory locks live in the lake's leader. A leader that restarts, or a node that can't reach the leader for
+  a minute, loses them without telling the session.
+- The Postgres port keeps one transaction per connection, as Postgres does. Drivers' transactions, such as psycopg's
+  `with conn.transaction()`, work as they do with Postgres. An idle transaction there ends its connection too.
+
+## Related
+
+- [Change several tables together](/pondra/guides/transactions/): the guide, with the everyday jobs.
+- [UPDATE](/pondra/sql/update/): the statement that changes rows inside a transaction.
+- [Python reference](/pondra/reference/python/#transactions-and-errors): `with db.transaction():` and the errors it raises.

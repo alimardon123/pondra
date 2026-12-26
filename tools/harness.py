@@ -14419,12 +14419,12 @@ def _users_every_door_errors(checks, port, passwords):
         finally:
             c.close()
 
-    project = json.dumps({"files": {"pondra.toml": '[project]\nname = "doors"\n', "tests/trips.sql": trips + "\n"}})
+    project = json.dumps({"files": {"pondra.toml": '[project]\nname = "doors"\n', "tests/trips.sql": grouped + "\n"}})  # (a test only reads: no CALL)
     doors = {"HTTP /sql": lambda u: http_(u, trips), "Postgres": pg, "Flight": flight, "MCP": mcp,
              "a script's handler": lambda u: http_(u, f"BEGIN {trips}; EXCEPTION WHEN OTHERS THEN SELECT $error AS e; END"),
              "an apply's test": lambda u: http_(u, project, "/test", "application/json"), "a live query": live}
     said = {door: {u: text(lambda: f(u)) for u in (ann, boss)} for door, f in doors.items()}
-    marker = {door: "hidden_marker_f" if door == "a live query" else "hidden_marker_p" for door in doors}
+    marker = {door: "hidden_marker_f" if door in ("a live query", "an apply's test") else "hidden_marker_p" for door in doors}
     cut = {door: "line 3" in s[ann] and marker[door] not in s[ann] and marker[door] in s[boss] for door, s in said.items()}
     checks["one Python routine's error through every door is worded for its door's caller: ann's names line 3 without its text, boss's quotes it, at HTTP, Postgres, Flight, MCP, a script's handler, an apply's test and a live query (M8, S27)"] = \
         all(cut.values())
@@ -38895,11 +38895,11 @@ def friendly():
     files.shutdown()
     files.server_close()
     shutil.rmtree(pq_dir, ignore_errors=True)
-    # the docs name the built-in names extension.rs has, each one (sql/index.mdx)
+    # the docs name the built-in names extension.rs has, each one (sql/install.mdx)
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
     built = re.findall(r'\("([a-z_]+)", "', open(os.path.join(root, "src", "extension.rs")).read().split("const BUILT_IN")[1].split("];")[0])
-    docs = open(os.path.join(root, "site", "src", "content", "docs", "sql", "index.mdx")).read().split("DuckDB scripts that begin with")[1].split("## The reference")[0]
-    checks["sql/index.mdx names every built-in extension in extension.rs"] = len(built) > 0 and all(f"`{n}`" in docs for n in built)
+    docs = open(os.path.join(root, "site", "src", "content", "docs", "sql", "install.mdx")).read().split("\n### DuckDB's names\n")[1].split("\n### ")[0]
+    checks["sql/install.mdx names every built-in extension in extension.rs"] = len(built) > 0 and all(f"`{n}`" in docs for n in built)
     for n in nodes:
         n.kill()
     ok = all(checks.values())

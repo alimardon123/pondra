@@ -1,400 +1,239 @@
 ---
-title: Load data
-description: Put rows into tables with INSERT, append, files, DataFrames and Postgres COPY, and load them exactly once.
+title: Load CSV, JSON and Parquet files
+description: Turn CSV, JSON and Parquet files into a table, or add their rows to one, and see which rows don't fit.
+setup: |
+  DROP TABLE IF EXISTS more_shipments;
+  DROP TABLE IF EXISTS shipments;
+  CREATE TABLE shipments (id BIGINT, code VARCHAR, parcel VARCHAR, kg DOUBLE, city VARCHAR);
+  INSERT INTO shipments VALUES (1, '0101', 'box', 2.5, 'Oslo'), (2, '0102', 'crate', 12.0, 'Rome'), (3, '0103', 'tube', 0.5, 'Paris')
+after: SELECT id, code, parcel, kg, city FROM shipments ORDER BY id
 ---
 
-import { Tabs, TabItem, Aside, LinkCard } from '@astrojs/starlight/components';
+import Connect from '../../../components/Connect.astro';
 import Ways from '../../../components/Ways.astro';
 
-There are four ways to put rows into a table: SQL (`INSERT`), a client's `append` for streams of small
-batches, files and DataFrames for bulk loads, and Postgres tools' `COPY`. Whichever you use, a write is
-visible to every query as soon as it is acknowledged.
+Pondra reads CSV, Parquet and JSON files wherever SQL takes a table. A statement can make a table from a file,
+or add a file's rows to a table that is there already. Each file is read where the statement names it, so its
+rows come in when the statement runs.
 
-## Insert rows with SQL
+**When to use it:** you have a file, or a few, and want their rows in a table.
 
-`INSERT … VALUES` is for a few rows, and `INSERT … SELECT` is for as many as you have: a long answer is
-written as Parquet files directly, by the node that receives the statement, and a short one goes in as
-quickly as `VALUES` does.
+| You have | Use |
+|---|---|
+| a file, or a few, to load now | this page, from [A table from a file](#a-table-from-a-file) on |
+| a folder that gets a new file each day | [Load a folder as files arrive](/pondra/guides/load-folder/) |
+| rows your program makes | [Append rows from your code, once](/pondra/guides/append/) |
+| a pandas, Polars or Arrow table | [Load a DataFrame](/pondra/guides/load-dataframes/) |
+| Kafka clients writing messages | [Take rows from Kafka clients](/pondra/guides/kafka/) |
+| changes made in another database | [Copy changes from another database](/pondra/guides/change-data-capture/) |
+| psql, or a Postgres driver's `COPY` | [Load with Postgres tools](#load-with-postgres-tools) |
 
-```sql
--- Orders, one row each
-CREATE TABLE orders (
-  id     BIGINT,
-  item   VARCHAR,
-  qty    INT,
-  amount DOUBLE
-);
-```
-
-<Ways sql={`INSERT INTO orders VALUES (1, 'tea', 2, 7.0), (2, 'cake', 1, 4.5);`} />
+The examples start from the shipments the lake holds so far:
 
 ```sql
--- A row with no quantity or amount
-INSERT INTO orders (id, item) VALUES (3, 'pie');
-
--- A thousand bulk rows, from a generated series
-INSERT INTO orders
-SELECT 10000 + value, 'bulk', 1, 1.5
-FROM generate_series(1, 1000);
+-- The shipments the lake has so far
+SELECT * FROM shipments ORDER BY id;
 ```
 
-- A column list fills only those columns; the rest take their `DEFAULT`, or `NULL` if they have none. A
-  `NOT NULL` column that gets no value refuses the row (see [Tables](/pondra/guides/tables/#require-a-value-not-null-and-default)).
-- A value that doesn't fit its column, such as `'abc'` for a `BIGINT`, is refused with an error that
-  names the value. It is never stored as `NULL`.
-- The `SELECT` can read any table, view, or file (see below). An `INSERT` into a name no table has is
-  refused (42P01), as in Postgres and DuckDB; `CREATE TABLE new_table AS SELECT …` makes a table from a
-  query.
-- Many small `INSERT` statements don't make many small files: the rows are gathered into one
-  file per table each time the lake tiers its newest rows to Parquet.
-- Into a keyed table, a plain `INSERT` of a key the table holds is refused; `append`, `COPY` and Kafka
-  replace the row (see [Tables](/pondra/guides/tables/)).
+```text
++----+------+--------+------+-------+
+| id | code | parcel | kg   | city  |
++----+------+--------+------+-------+
+| 1  | 0101 | box    | 2.5  | Oslo  |
+| 2  | 0102 | crate  | 12.0 | Rome  |
+| 3  | 0103 | tube   | 0.5  | Paris |
++----+------+--------+------+-------+
+```
 
-## Append rows from code
+<Connect />
 
-`append` is for streams: rows arrive in small batches, from many producers, and nothing may be lost or
-counted twice. Give it a list of rows.
+## A table from a file
 
-<Tabs syncKey="lang">
-  <TabItem label="Python">
-    ```python
-    import pondra
-    db = pondra.connect("http://localhost:8080")
-    db.append("orders", [{"id": 4, "item": "coffee", "qty": 1, "amount": 3.0},
-                         {"id": 5, "item": "juice", "qty": 2, "amount": 5.0}])
-    ```
-  </TabItem>
-  <TabItem label="JavaScript">
-    ```js
-    import { connect } from "pondra";
-    const db = connect("http://localhost:8080");
-    await db.append("orders", [{ id: 6, item: "tea", qty: 1, amount: 3.5 }]);
-    ```
-  </TabItem>
-  <TabItem label="CLI">
-    ```bash
-    curl -s -X POST "http://localhost:8080/append/orders?producer=shop-1&seq=1" \
-      -H 'content-type: application/x-ndjson' \
-      -d '{"id": 7, "item": "cake", "qty": 3, "amount": 13.5}'
-    ```
-  </TabItem>
-</Tabs>
-
-Python's `append` also takes a pandas, Polars or Arrow table. Arrow tables go over HTTP as an Arrow
-stream (`application/vnd.apache.arrow.stream`), and JSON rows as one JSON object per line.
-
-Write each name as the table has it. A name the table has no column for is left out of the row with no error, and a
-column that isn't given takes its `DEFAULT`, or null.
-
-### Why an append is exactly-once
-
-Each producer has a name and numbers its batches with an increasing `seq`. A node that has already
-committed a batch answers a repeat of it with `"duplicate": true` and writes nothing:
+The examples read files from the lake's own folder, so these are made here and sent up first. A query from a client
+reads the lake's files, so a file is there for it only after it is uploaded.
 
 ```bash
-# The row to send
-row='{"id": 8, "item": "pie", "qty": 1, "amount": 4.0}'
+# Files of shipments, with a header line each
+printf 'id,code,parcel,kg,city\n4,0104,bag,1.25,Lima\n5,0105,pot,3.0,Kiev\n' > more.csv
+printf '{"id":6,"code":"0106","parcel":"jar","kg":0.75,"city":"Turin"}\n' > more.json
+printf 'id,code,parcel,kg,city\n8,108,pen,0.2,Bern\n' > part1.csv
+printf 'id,code,parcel,kg,city\n9,109,cap,0.1,Basel\n' > part2.csv
+printf 'id,code,parcel,kg,city\n10,0110,fig,2.0,Nice\nx,0111,fig,2.0,Nice\n' > bad.csv
 
-# Send it twice, as a retry would
-for attempt in 1 2; do
-  curl -s -w '\n' -X POST "http://localhost:8080/append/orders?producer=shop-2&seq=1" \
-    -H 'content-type: application/x-ndjson' \
-    -d "$row"
+# A Parquet file of one more shipment, written from a query
+pondra sql --dir lake \
+  "COPY (SELECT 7 AS id, '0107' AS code, 'tub' AS parcel,
+     CAST(4.0 AS DOUBLE) AS kg, 'Bonn' AS city)
+   TO 'more.parquet' (FORMAT parquet)"
+
+# Send each file to the lake
+for f in more.csv more.json more.parquet part1.csv part2.csv bad.csv; do
+  curl -s -T "$f" "localhost:8080/files/$f"
 done
 ```
 
-```text
-{"seg":9,"duplicate":false,"conflict":false,"row":0,"ms":0,"block":0}
-{"seg":0,"duplicate":true,"conflict":false,"row":0,"ms":0,"block":0}
+A file is read by its ending (`.csv`, `.parquet` or `.json`). When it needs options, such as `header => true`, use
+`read_csv`, `read_parquet` or `read_json`. `CREATE TABLE … AS SELECT * FROM` a file makes a table with the file's columns. A Parquet file keeps its types,
+so the new table takes them as they are.
+
+```sql
+-- A new table with the columns and types of the Parquet file
+CREATE TABLE more_shipments AS
+SELECT * FROM 'more.parquet';
+
+-- Its rows
+SELECT * FROM more_shipments ORDER BY id;
 ```
 
-So a producer whose answer got lost simply sends the same batch again, to any node, until it is
-acknowledged. The Python and JavaScript clients do this for you: one producer name per connection, an
-increasing `seq`, and retries with a growing pause. If you write your own producer, send batches in
-order, one request in flight at a time.
+```text
++----+------+--------+-----+------+
+| id | code | parcel | kg  | city |
++----+------+--------+-----+------+
+| 7  | 0107 | tub    | 4.0 | Bonn |
++----+------+--------+-----+------+
+```
 
-`seq` counts from 1. A `seq` of 0 is refused, and the error says so, because 0 would be taken for a
-batch already written. Arrow Flight has the same rule.
+## Many files with a pattern
 
-<Aside type="caution">
-An append with no `producer` is applied every time it is sent. Send it again after a lost answer and
-the rows are there twice: that is at least once, like a Kafka producer that isn't idempotent. Give
-the append a `producer` and a `seq` when a repeat must not count.
-</Aside>
+A name with `*` reads every file that matches it. Each run reads all of them again, so a statement that runs twice
+adds its rows twice. To load each file once, use [COPY INTO](/pondra/guides/load-folder/).
 
-## Load a batch once with a job
+<Ways ours sql={`-- Every file of the pattern, read in one statement
+INSERT INTO shipments
+SELECT id, code, parcel, kg, city
+FROM read_csv('part*.csv', header => true)`} />
 
-Give a write a **job id** and a retry of it changes nothing. This is how you make a nightly load safe to
-run twice:
+```text
++----+------+--------+------+-------+
+| id | code | parcel | kg   | city  |
++----+------+--------+------+-------+
+| 1  | 0101 | box    | 2.5  | Oslo  |
+| 2  | 0102 | crate  | 12.0 | Rome  |
+| 3  | 0103 | tube   | 0.5  | Paris |
+| 8  | 108  | pen    | 0.2  | Bern  |
+| 9  | 109  | cap    | 0.1  | Basel |
++----+------+--------+------+-------+
+```
+
+## Say the types yourself
+
+A CSV or JSON file has no types of its own, so Pondra reads them from the values. `types => {'column': 'TYPE'}`
+names a column's type, and the other columns are still read from their values. Here `kg` is kept to two decimal
+places.
+
+<Ways ours sql={`-- kg as a decimal with two places; the other columns as read
+INSERT INTO shipments
+SELECT id, code, parcel, kg, city
+FROM read_csv('more.csv', header => true, types => {'kg': 'DECIMAL(6,2)'})`} />
+
+```text
++----+------+--------+------+-------+
+| id | code | parcel | kg   | city  |
++----+------+--------+------+-------+
+| 1  | 0101 | box    | 2.5  | Oslo  |
+| 2  | 0102 | crate  | 12.0 | Rome  |
+| 3  | 0103 | tube   | 0.5  | Paris |
+| 4  | 0104 | bag    | 1.25 | Lima  |
+| 5  | 0105 | pot    | 3.0  | Kiev  |
++----+------+--------+------+-------+
+```
+
+## Add to a table
+
+`INSERT … SELECT` adds a file's rows to a table that exists. Its columns go into the table by position, so name
+them when the file's columns come in another order.
+
+<Ways ours sql={`-- The JSON file's rows, with its columns named
+INSERT INTO shipments (id, code, parcel, kg, city)
+SELECT id, code, parcel, kg, city
+FROM 'more.json'`} />
+
+```text
++----+------+--------+------+-------+
+| id | code | parcel | kg   | city  |
++----+------+--------+------+-------+
+| 1  | 0101 | box    | 2.5  | Oslo  |
+| 2  | 0102 | crate  | 12.0 | Rome  |
+| 3  | 0103 | tube   | 0.5  | Paris |
+| 6  | 0106 | jar    | 0.75 | Turin |
++----+------+--------+------+-------+
+```
+
+## Files in a bucket
+
+A file in a bucket is named the same way, with its `s3://`, `gs://`, `az://` or `https://` address. The node reads
+it with a [secret](/pondra/sql/create-secret/) whose scope covers the address.
+[Files and other lakes](/pondra/guides/files-and-other-lakes/#in-a-bucket) explains the
+addresses and the secrets.
+
+## When a row does not fit
+
+A value the column can't hold refuses the whole statement, and the error names the value. The file's good rows
+don't go in either. The file below has one row whose id is not a number.
 
 ```python
-# The same load, as a job named for its night
-load = """
-INSERT INTO orders
-SELECT 20000 + value, 'nightly', 1, 2.0
-FROM generate_series(1, 50)
-"""
-print(db.sql(load, job="load-2026-09-27"))
+import pondra
 
-# A retry of the same job: nothing is written
-print(db.sql(load, job="load-2026-09-27"))
+db = pondra.connect("http://localhost:8080")
+
+# One row of the file doesn't fit, so the statement is refused
+try:
+    db.sql(
+        """
+        INSERT INTO shipments
+        SELECT id, code, parcel, kg, city
+        FROM read_csv('bad.csv', header => true)
+        """
+    )
+except pondra.PondraError as e:
+    print(e.sqlstate)
+
+# The good row of the file didn't go in
+print(db.sql("SELECT count(*) AS n FROM shipments").item())
 ```
 
 ```text
-{'rows': 50}
-{'duplicate': True}
+22P02
+3
 ```
-
-Over HTTP the job id is a query parameter, `POST /sql?job=load-2026-09-27`. `POST
-/insert/orders?job=…` with a `SELECT` as the body does the same for a bulk insert.
-
-## Load files
-
-Name a file wherever SQL takes a table. Parquet, CSV and JSON lines are read by their extension, or with
-`read_parquet`, `read_csv` and `read_json`, which take options such as `header => true`.
-
-```python
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-# Two rows, written to a Parquet file
-table = pa.table({
-    "id": [201, 202],
-    "item": ["tea", "cake"],
-    "qty": [2, 1],
-    "amount": [7.0, 4.5],
-})
-pq.write_table(table, "more.parquet")
-```
-
-```bash
-# A CSV and a JSON file, with one row each
-printf 'id,item,qty,amount\n203,pie,1,4.0\n204,juice,2,5.0\n' > more.csv
-printf '{"id":205,"item":"coffee","qty":1,"amount":3.0}\n' > more.json
-
-# Load the Parquet, CSV and JSON files into orders
-pondra lake <<'SQL'
-INSERT INTO orders SELECT * FROM 'more.parquet';
-
-INSERT INTO orders SELECT * FROM read_csv('more.csv', header => true);
-
-INSERT INTO orders SELECT * FROM read_json('more.json')
-SQL
-
-# How many rows the three files added
-pondra sql --dir lake \
-  "SELECT count(*) AS loaded FROM orders WHERE id BETWEEN 201 AND 205"
-```
-
-```text
-{"rows":2}
-{"rows":2}
-{"rows":1}
-+--------+
-| loaded |
-+--------+
-| 5      |
-+--------+
-```
-
-`pondra lake` opens a [shell](/pondra/start/shell/) on the lake, which is what lets the statements read
-files on your machine. It works while a node runs on the same lake: the shell joins it for the moment.
-`pondra sql --dir lake` reads the lake straight from the folder, with no node of its own. Files in
-buckets, on HTTPS and in other engines' tables are in [Files and other lakes](/pondra/guides/files-and-other-lakes/).
-<Aside type="caution">
-A relative name is read where you are. The shell, `pondra sql` and `connect()` in Python or JavaScript read your own
-folder. A client over HTTP, Postgres or Flight has no folder on the server, so it reads the lake's files instead (what
-`PUT /files/more.csv` wrote), as a page reads its own: `FROM 'more.csv'` from such a client is `files/more.csv`. A node
-never reads its own disk for a client's SQL: an absolute path from one is refused with SQLSTATE `42501`, "a path on the
-server's own disk".
-</Aside>
-
-`pondra sql` reads files and `read_csv(…)`, `read_parquet(…)` and `read_json(…)` in `INSERT … SELECT` and
-`CREATE TABLE … AS`, as the shell does:
-
-```bash
-# A new table from the CSV file
-pondra sql --dir lake \
-  "CREATE TABLE orders_csv AS SELECT * FROM read_csv('more.csv', header => true)"
-
-# How many rows it has
-pondra sql --dir lake "SELECT count(*) AS n FROM orders_csv"
-```
-
-```text
-{"rows":2}
-+---+
-| n |
-+---+
-| 2 |
-+---+
-```
-
-On a folder that holds no lake yet, a query says so and a write makes the lake.
-
-## Load a folder with COPY INTO
-
-`COPY INTO` loads each file of a folder once. Run the same statement again and the files it has loaded
-are skipped, so a folder that gets a new file each night loads only that file. A file changed under its
-name loads again, `FORCE true` loads every file again, and `pondra.loads` lists the files each table has
-taken.
-
-```bash
-# Two daily files in a folder
-mkdir -p drop
-printf 'id,item,qty,amount\n401,tea,2,7.0\n402,cake,1,4.5\n' > drop/day1.csv
-printf 'id,item,qty,amount\n403,pie,1,4.0\n' > drop/day2.csv
-
-# A table for sales, then the folder loaded twice
-pondra lake <<'SQL'
-CREATE TABLE sales (id BIGINT, item VARCHAR, qty INT, amount DOUBLE);
-
-COPY INTO sales FROM 'drop/' (FORMAT csv, HEADER true);
-
-COPY INTO sales FROM 'drop/' (FORMAT csv, HEADER true);
-SQL
-
-# The rows loaded
-pondra sql --dir lake "SELECT count(*) AS loaded FROM sales"
-```
-
-```text
-{"table":"sales","publish":[]}
-{"rows":3,"loaded":[{"file":"file://…/drop/day1.csv","version":"…","rows":2},{"file":"file://…/drop/day2.csv","version":"…","rows":1}]}
-{"rows":0,"loaded":[],"notice":"every file under '…/drop' was loaded before; FORCE true loads them again"}
-+--------+
-| loaded |
-+--------+
-| 3      |
-+--------+
-```
-
-With `HEADER true` the columns are matched by the names in the file's first line, so their order doesn't
-matter. With `HEADER false` they are matched by position: the file's first column goes to the table's
-first column, and a file may have fewer columns than the table, not more.
-
-```bash
-printf '404,juice,2,5.0\n' > day3.csv
-pondra lake <<'SQL'
-COPY INTO sales FROM 'day3.csv' (FORMAT csv, HEADER false);
-SQL
-```
-
-```text
-{"rows":1,"loaded":[{"file":"file://…/day3.csv","version":"…","rows":1}]}
-```
-
-A CSV value is read as its column's type, as Postgres's `COPY` reads it. In a `VARCHAR` column `007`
-stays `007`, and an integer column takes ` 3 ` and `+1` (as 3 and 1). It refuses `2.5`, `1.0` and `1e3`
-with the code `22P02`, and `99999999999` with `22003`, and the file loads nothing. A `DATE` column takes a
-day in each way an `INSERT` takes one (`2024-01-05`, `1/5/2024`, `Jan 5 2024`), and drops a time and its zone.
-
-A `DECIMAL` keeps every digit and rounds to its scale as Postgres does. A JSON file's numbers are read as their columns' types too, and into a `VARCHAR` as the file writes them. A JSON key that first comes after 1,000 rows is loaded into its column, unless the column has a `DEFAULT` (then the default stays) or the table has no such column (then it is left out): load such a file with `INSERT INTO t SELECT … FROM read_json('…', types => {'late': 'INT'})`.
-
-```bash
-printf 'zip,n\n007,1\n02134, 3 \n' > codes.csv
-pondra lake <<'SQL'
-CREATE TABLE codes (zip VARCHAR, n INT);
-COPY INTO codes FROM 'codes.csv' (FORMAT csv, HEADER true);
-SQL
-pondra sql --dir lake "SELECT zip, n FROM codes ORDER BY zip"
-```
-
-```text
-{"table":"codes","publish":[]}
-{"rows":2,"loaded":[{"file":"file://…/codes.csv","version":"…","rows":2}]}
-+-------+---+
-| zip   | n |
-+-------+---+
-| 007   | 1 |
-| 02134 | 3 |
-+-------+---+
-```
-
-A value it refuses is named with its file and the line it is on, counted as an editor counts (the header
-is line 1):
-
-```bash norun
-printf 'zip,n\n008,2.5\n' > bad.csv
-pondra lake <<'SQL'
-COPY INTO codes FROM 'bad.csv' (FORMAT csv, HEADER true);
-SQL
-```
-
-```text
-Error: invalid input syntax for type integer: "2.5" (file://…/bad.csv, line 2)
-```
-
-## Load a DataFrame
-
-From Python, hand pandas, Polars or Arrow data to `write_table`. `mode` is `create` (the default: make
-the table from the data), `append`, or `overwrite` (a new table in its place).
-
-```python
-import pandas as pd
-
-# A frame of trips, and a table made from it
-trips = pd.DataFrame({"city": ["Tashkent", "Paris"], "km": [12.5, 7.0]})
-db.write_table("trips", trips)
-
-# Append one more trip to the same table
-db.write_table("trips", pd.DataFrame({"city": ["Rome"], "km": [3.2]}), mode="append")
-
-# Read the trips back
-print(db.sql("SELECT city, km FROM trips ORDER BY city").rows())
-```
-
-```text
-[{'city': 'Paris', 'km': 7.0}, {'city': 'Rome', 'km': 3.2}, {'city': 'Tashkent', 'km': 12.5}]
-```
-
-The same method takes a frame or a SQL string, so `db.write_table("trips_copy", db.table("trips"))`
-copies a table. A pandas file you read yourself (`pd.read_csv("more.csv")`) loads the same way, from
-any machine that can reach the node.
 
 ## Load with Postgres tools
 
 With the Postgres port on (`pondra serve --pg 0.0.0.0:5432`), `COPY … FROM STDIN` in text, CSV or binary format
-loads rows from psql, psycopg, and anything else that speaks the protocol:
+loads rows from psql, psycopg and any other Postgres client.
 
 ```bash
-# Two rows, sent through psql's COPY
-printf '300,tea,2,7.0\n301,cake,1,4.5\n' \
-  | psql -h localhost -p 5432 -c "COPY orders FROM STDIN (FORMAT csv)"
+# One row, sent through psql's COPY
+printf '11,0111,fig,2.0,Nice\n' \
+  | psql -h localhost -p 5432 -c "COPY shipments FROM STDIN (FORMAT csv)"
 ```
 
 ```text
-COPY 2
+COPY 1
 ```
 
-psql's `\copy orders FROM 'file.csv' WITH (FORMAT csv, HEADER true)` reads a file on your machine and
-sends it the same way. In Python with psycopg 3:
+psql's `\copy shipments FROM 'file.csv' WITH (FORMAT csv, HEADER true)` reads a file on your machine and sends it
+the same way. psycopg 3 does it with `cur.copy("COPY shipments FROM STDIN")` and `copy.write_row(...)`.
 
-```python
-import psycopg
+[COPY](/pondra/sql/copy/#send-rows-with-copy-from-stdin) explains the Postgres form, and
+[Postgres](/pondra/reference/postgres/) lists the drivers that were tested.
 
-# Two rows, sent with COPY
-with psycopg.connect("host=localhost port=5432 dbname=lake", autocommit=True) as conn:
-    with conn.cursor() as cur, cur.copy("COPY orders FROM STDIN") as copy:
-        copy.write_row((302, "pie", 1, 4.0))
-        copy.write_row((303, "juice", 2, 5.0))
-```
+## Good to know
 
-## Other ways in
+- `INSERT … SELECT *` matches columns by position. A file whose columns come in another order is refused, or, when
+  the types match, its values go into the wrong columns without an error. Name the columns, as the examples do.
+- A relative name is read where its program runs. The shell, `pondra sql`, and `connect()` with a folder read your
+  own folder. A client over HTTP, Postgres or Arrow Flight reads the lake's files, so upload them first. An absolute
+  path from such a client is refused with `42501`.
+- A value that doesn't fit its column refuses the statement with `22P02`, and the error names the value. It is never
+  stored as `NULL`.
+- A name that matches no file fails with `no file matches`, and writes nothing.
+- A file read by `INSERT` is not remembered: run the same statement twice and its rows are there twice. A folder that
+  gets a new file each day loads with [COPY INTO](/pondra/guides/load-folder/), which skips what it has loaded.
 
-- **Kafka producers** write to tables over the Kafka port: a topic is a table. See
-  [Kafka](/pondra/guides/kafka/).
-- **Arrow Flight and ADBC** load Arrow batches exactly-once, and `adbc_ingest` creates tables. See
-  [the Flight reference](/pondra/reference/flight/).
-- **Another engine** (Spark, PyIceberg, Trino) can append to a table that publishes Iceberg. See
-  [Other engines](/pondra/guides/other-engines/).
+## Related
 
-## When is a write visible?
-
-<Aside>
-A write is acknowledged once it is durable: in the object store, which is a few milliseconds on local disk
-and 0.25 to 0.7 seconds on S3 or R2. From then on every query on every node sees it, and materialized
-views already include it. In a lake of three or more nodes, or with `pondra serve --ack replicated`, a write is
-acknowledged after two nodes hold it instead (about 4 ms on any storage), at the price of a small window described in
-[Freshness and guarantees](/pondra/concepts/freshness-and-guarantees/).
-</Aside>
+- [Load a folder as files arrive](/pondra/guides/load-folder/): each file of a folder goes in once, however often you run it.
+- [Append rows from your code, once](/pondra/guides/append/): rows from a program, where a retry never writes them twice.
+- [Query files and other lakes](/pondra/guides/files-and-other-lakes/): reading and writing files, in buckets and in other engines' tables.
+- [INSERT](/pondra/sql/insert/): every form of a plain insert, with its options.

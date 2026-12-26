@@ -1,60 +1,145 @@
 ---
-title: Many databases
-description: pondra serve on a folder of lakes serves each lake as a database. Postgres clients pick one by name, HTTP clients by /db/name, Kafka clients by their sign-in, and each starts when first used.
+title: Run a server
+description: Start one node that programs, tools and people connect to, with its doors, tokens and databases.
 ---
 
 import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
 
-`pondra serve` on a folder of lakes serves one database per lake, behind one HTTP port and one
-Postgres port. A Postgres client picks a database by name (`psql -d sales`), as it would on
-Postgres. An HTTP client adds `/db/sales` to its URL. Use it when one machine holds several lakes
-and you don't want a port, a process and a service for each.
+A node is one `pondra serve` process on a lake. Programs, BI tools and the console connect to it over
+HTTP, and to its other doors once you open them. Start it on a machine that keeps running, then add
+the doors and tokens you need.
 
-```bash norun
-pondra serve data --addr 0.0.0.0:8080 --pg 0.0.0.0:5432 --admin-token "$TOKEN"
+| You run it on | Use |
+|---|---|
+| a laptop, a VM or a server | this page, and [a system service](/pondra/guides/service/) to keep it running |
+| one machine with Docker | [Run in Docker](/pondra/guides/docker/) |
+| one machine, as three nodes | [Run in Docker](/pondra/guides/docker/#three-nodes-with-compose) |
+| Kubernetes | [Run on Kubernetes](/pondra/guides/kubernetes/) |
+
+## Start it
+
+A lake is a folder, or a bucket's prefix such as `s3://bucket/lake`, and a new folder becomes a lake.
+The node serves the lake, so start it where the lake is.
+
+```bash
+# Make a lake with one table, then start a node on it
+pondra sql --lake shop "CREATE TABLE orders AS SELECT 1 AS id, 10.5 AS amount"
+
+# Start the node, and wait until it answers
+pondra serve shop --addr 127.0.0.1:8081 &
+node=$!
+until curl -s 127.0.0.1:8081/stats > /dev/null; do sleep 0.2; done
+
+# Read the table over HTTP, then stop the node
+curl -s 127.0.0.1:8081/sql -d "SELECT * FROM orders ORDER BY id"; echo
+kill $node
 ```
 
-Each lake in `data` (`data/sales`, `data/crm`, …) is a database, named after its folder. The
-console at `http://host:8080/` lists them all.
+```text
+[{"id":1,"amount":10.5}]
+```
 
-`pondra serve data` looks at the folder to decide what it is. If `data` holds a lake (it has a
-`catalog/` folder), it serves that one lake. If its subfolders hold lakes, it serves each as a
-database, as here. If `data` is new or empty, it makes a lake there. For a service, say which you
-mean: `pondra serve --lakes /srv/data` serves exactly this folder of lakes and guesses nothing.
-[The command line](/pondra/reference/cli/#what-path-holds) has the rules.
+`--addr` is the address the node listens on, and other nodes reach it there too. The default,
+`127.0.0.1:8080`, is reachable from this machine only. To let others in, listen on the network, with a
+token:
 
-## Try it
+```bash norun
+# Listen on every address, with an admin token of your own
+pondra serve /srv/lake --addr 0.0.0.0:8080 --admin-token "$TOKEN"
+```
 
-Make two lakes in a folder, serve the folder, and ask one database about the other:
+<Aside type="caution">
+A node that others can reach asks who they are, so give it tokens. Tokens cross the network in the
+clear unless you turn on [TLS](/pondra/guides/security/#tls).
+</Aside>
+
+With no token set, a node that only this machine can reach asks no one to sign in. Any other address
+makes the lake's first user, `pondra`, and prints its token once. Make another token any time with
+`pondra token --dir /srv/lake`. [The command line](/pondra/reference/cli/#access-tokens) has the flags
+for each token.
+
+## Connect to it
+
+Give the client the node's address and a token. The examples run on another machine.
+
+<Tabs syncKey="lang">
+  <TabItem label="Python">
+    ```python norun
+    import pondra
+
+    # Connect to the node, with the token
+    db = pondra.connect("http://host:8080", token=TOKEN)
+
+    # The total of its orders
+    db.sql("SELECT sum(amount) FROM orders").item()
+    ```
+  </TabItem>
+  <TabItem label="JavaScript">
+    ```js norun
+    import { connect } from "pondra";
+
+    // Connect to the node, with the token
+    const db = connect("http://host:8080", { token: TOKEN });
+
+    // The total of its orders
+    console.log(await db.sql("SELECT sum(amount) AS total FROM orders"));
+    ```
+  </TabItem>
+  <TabItem label="CLI">
+    ```bash norun
+    # The token in the header, the query in the body
+    curl -H "Authorization: Bearer $TOKEN" host:8080/sql \
+      -d 'SELECT sum(amount) FROM orders'
+    ```
+  </TabItem>
+  <TabItem label="psql">
+    ```bash norun
+    # The admin token is the password of the user admin
+    PGPASSWORD="$TOKEN" psql -h host -p 5432 -U admin -d lake
+    ```
+  </TabItem>
+</Tabs>
+
+- The console is at `http://host:8080/`. It lists the tables and runs queries.
+- The Postgres user says which token its password is: `admin`, `writer`, or any other name for the read
+  token. [Postgres](/pondra/reference/postgres/) has the roles, and [HTTP](/pondra/reference/http/) every route.
+
+## Several databases
+
+`pondra serve` on a folder of lakes serves each lake in it as a database, behind one HTTP port and one
+Postgres port. A Postgres client picks one by name (`psql -d sales`), and an HTTP client adds
+`/db/sales` to its URL. Use it when one machine holds several lakes and you don't want a port and a
+process for each.
 
 ```bash
 # Two databases, each with a table
-pondra sql --dir data/sales "
+pondra sql --lake data/sales "
   CREATE TABLE orders AS
   SELECT 1 AS id, 10.5 AS amount
   UNION ALL
   SELECT 2, 20.0
 "
-pondra sql --dir data/crm "
+pondra sql --lake data/crm "
   CREATE TABLE customers AS
   SELECT 1 AS id, 'ann' AS name
   UNION ALL
   SELECT 2, 'bob'
 "
 
-# Start the node, and wait until it answers
-pondra serve data --addr 127.0.0.1:8088 &
-until curl -s 127.0.0.1:8088/databases > /dev/null; do sleep 0.2; done
+# Start the node on the folder, and wait until it answers
+pondra serve data --addr 127.0.0.1:8082 &
+node=$!
+until curl -s 127.0.0.1:8082/databases > /dev/null; do sleep 0.2; done
 
-# The databases, then a join across them
-curl -s 127.0.0.1:8088/databases
-curl -s 127.0.0.1:8088/db/sales/sql -d "
+# The databases, then a join across them, asked of sales
+curl -s 127.0.0.1:8082/databases; echo
+curl -s 127.0.0.1:8082/db/sales/sql -d "
   SELECT c.name, o.amount
   FROM orders o
   JOIN crm.customers c ON c.id = o.id
   ORDER BY o.id
-"
-kill %1
+"; echo
+kill $node
 ```
 
 ```text
@@ -62,232 +147,103 @@ kill %1
 [{"name":"ann","amount":10.5},{"name":"bob","amount":20.0}]
 ```
 
-Neither database ran until the query named `sales`. Open `http://127.0.0.1:8088/` while the server
-runs and the console lists both.
+The process that serves the folder holds no lake itself. Each database runs as a node of its own, and
+starts when a connection or a request first names it. It stops after `PONDRA_DATABASE_IDLE_SECS` (600
+seconds) with no use.
 
-## How it works
-
-The process that serves the folder holds no lake itself. Each database runs as a node of its own,
-inside that process, which starts it the first time a connection or a request names it. The process passes that database's traffic through to its node:
-
-- Postgres connections by the database in their startup message;
-- Kafka connections by the database their sign-in names ([Kafka](#kafka));
-- HTTP requests under `/db/{name}/…`, which is that database's whole API.
-
-A database stops once no connection to it is open, no request is on its way, nothing has come for
-`PONDRA_DATABASE_IDLE_SECS` (600 seconds), and it has nothing left to tier. A statement that runs
-longer than that, or a connection a BI tool keeps open, keeps it running. The next query starts it
-again, and the database answers as a node does once it is up. So a database nobody uses costs
-nothing, and each one keeps everything a node does: leading its cluster, tiering, views, tasks and
-recovery after a crash.
-
-## Connect
-
-<Tabs syncKey="lang">
-  <TabItem label="Python">
-    ```python norun
-    import pondra
-
-    # Connect to one database, with the token
-    sales = pondra.connect("http://host:8080/db/sales", token=TOKEN)
-
-    # The total of its orders
-    sales.sql("SELECT sum(amount) FROM orders").item()
-    ```
-  </TabItem>
-  <TabItem label="JavaScript">
-    ```js norun
-    import { connect } from "pondra";
-
-    // Connect to one database, with the token
-    const sales = connect("http://host:8080/db/sales", { token: TOKEN });
-
-    // The total of its orders
-    console.log(await sales.sql("SELECT sum(amount) AS total FROM orders"));
-    ```
-  </TabItem>
-  <TabItem label="CLI">
-    ```bash norun
-    curl -H "Authorization: Bearer $TOKEN" host:8080/db/sales/sql \
-      -d 'SELECT sum(amount) FROM orders'
-    ```
-  </TabItem>
-  <TabItem label="psql">
-    ```bash norun
-    PGPASSWORD="$TOKEN" psql -h host -p 5432 -U admin -d sales
-    ```
-  </TabItem>
-  <TabItem label="Arrow Flight">
-    With `--flight 0.0.0.0:8815`, a call names its database in a `database` header:
-
-    ```python norun
-    import json
-    import pyarrow.flight as fl
-
-    # Connect to the Flight door
-    client = fl.FlightClient("grpc://host:8815")
-
-    # The token and the database, as headers
-    options = fl.FlightCallOptions(headers=[
-        (b"authorization", f"Bearer {TOKEN}".encode()),
-        (b"database", b"sales"),
-    ])
-
-    # The query, as a ticket
-    ticket = fl.Ticket(json.dumps({"sql": "SELECT sum(amount) AS total FROM orders"}))
-
-    # Read the answer
-    print(client.do_get(ticket, options).read_all())
-    ```
-  </TabItem>
-</Tabs>
-
-- A request without `/db/` goes to the default database: `--default`, else `lake`, else the only
-  one, and so does a Flight call with no `database` header. So a client written for a node of one
-  lake works unchanged.
-- The Postgres user says which token the password is (`admin`, `writer`, or any other name for the
-  read token), as on [a node of one lake](/pondra/reference/postgres/).
-- An unknown database is an error with Postgres's own code (`3D000`, `database "nope" does not
-  exist`), so tools report it the usual way. A Flight call says the same, as a `NOT_FOUND` status.
-
-## Kafka
-
-Start the Kafka port with `--kafka`, and say where clients reach it with `--kafka-advertise`:
-
-```bash norun
-pondra serve data --addr 0.0.0.0:8080 --kafka 0.0.0.0:9092 \
-  --kafka-advertise 10.0.0.5:9092 --admin-token "$TOKEN"
-```
-
-A Kafka client has no database field, so its sign-in names one. The user name `sales/ann` signs in
-as `ann` in `sales`, and a user name with no `/` signs in to the default database. Under
-SASL/OAUTHBEARER, the SASL extension `database=sales` names it instead. Every connection the client
-opens signs in the same way, so its consumer reaches one database throughout. Topics are the
-database's tables, as on a node of one lake. The settings for each client are in
-[Kafka](/pondra/guides/kafka/#on-a-database-server).
-
-## Make and drop databases
-
-From any database, in SQL:
-
-```sql norun
--- A database for HR
-CREATE DATABASE hr;
-
--- Remove it again
-DROP DATABASE hr;
-```
-
-- `CREATE DATABASE hr` makes the lake `data/hr` and serves it. `POST /databases` with
-  `{"name": "hr"}` does the same over HTTP, and the console's **+** does it too.
-- `DROP DATABASE hr` stops its node and keeps its folder for 7 days, in which `UNDROP DATABASE hr` brings
-  it back; then the folder is deleted. `DROP DATABASE hr PURGE` deletes it at once. It
-  needs an admin token, and you run it from another database, as in Postgres. `DROP DATABASE IF
-  EXISTS` is quiet about one that isn't there. On a node that serves one lake, there is no folder
-  of lakes to drop it from, so it says to use `DETACH` instead.
-- `GET /databases` lists them, with whether each is running and which is the default. Here `sales` is
-  the default, as `pondra serve data --default sales` makes it:
-
-```json
-[{"name": "crm", "running": false, "default": false}, {"name": "sales", "running": true, "default": true}]
-```
-
-## Query across databases
-
-Every database sees the others as `name.schema.table`, so one query can join them:
-
-```sql norun
--- Spend per customer, joining the crm database
-SELECT c.name, sum(o.amount) AS spent
-FROM orders o
-JOIN crm.customers c ON c.id = o.customer_id
-GROUP BY c.name;
-```
-
-The query runs on the node of the database you are connected to, and reads the other lake's files
-directly. No data moves between nodes first.
-
-## Who may use which database
-
-Each database has its own users and grants, made in it with `CREATE USER` and `GRANT`
-([users, roles and grants](/pondra/guides/security/#users-roles-and-grants)). The server's tokens
-are every database's. A user signs in to one database, and is nobody in the others:
-
-- Another database that signs in on its own (it has a user, or the server has tokens) is read and
-  written only through itself, or with one of the server's tokens. Its superuser can't read it from
-  the database next door either, and neither can a task's run or a view's refresh, which no token
-  asks for, even when a token made the task or the view.
-- Another database with no sign-in is open to anyone, so it is open from the next one too. A user
-  granted some tables still needs a grant naming its table there:
+- **Make and drop.** `CREATE DATABASE hr` makes a database, and `DROP DATABASE hr` keeps it for 7 days.
+  [CREATE DATABASE](/pondra/sql/create-database/) has both, and `POST /databases` does the same over
+  [HTTP](/pondra/reference/http/#many-databases-on-one-server).
+- **Query across them.** Each sees the others as `name.schema.table`, and reads their files directly.
+- **Who may use which.** Each database has its own users and grants, made in it with `GRANT`. A user
+  signs in to one database, and is nobody in the others. A database with no sign-in is open from the next
+  one too, so a user granted tables there still needs a grant that names them:
 
 ```sql norun
 -- Made in sales: ann reads crm.customers through sales
 GRANT SELECT ON crm.customers TO ann;
 ```
 
-`ON ALL TABLES` and `ON SCHEMA` grants cover their own database's tables only. The same holds at
-every door: SQL over HTTP and Postgres, listings such as `pondra.tables`, and the Iceberg catalog.
-
-## Clusters of one database
-
-A database's node can lead a cluster, as any node can. The server advertises it as
-`host:8080/db/sales`, which is the server's address for that database, so nodes on other machines
-reach the leader through the server. A lake in a bucket is the way to share one: run `pondra serve`
-on the database's lake on as many machines as you like, and [Clusters](/pondra/guides/clusters/)
-explains how the nodes share the work.
-
-```bash norun
-pondra serve s3://bucket/data/sales --addr 10.0.0.6:8080
-```
-
-## A folder in a bucket
-
-The folder of lakes can be a bucket's prefix, as a lake can:
-
-```bash norun
-pondra serve --lakes s3://bucket/data --addr 0.0.0.0:8080 --pg 0.0.0.0:5432 \
-  --admin-token "$TOKEN"
-```
-
-Each lake under the prefix (`s3://bucket/data/sales`, …) is a database, `CREATE DATABASE hr` makes
-`s3://bucket/data/hr`, and `DROP DATABASE` keeps that prefix's objects for 7 days before it
-deletes them. The server lists the
-prefix to find its databases, a few requests each time it is asked (`/databases`, the console, a
-connection that names a database it hasn't started). On R2 or S3 that takes a moment, so name
-the folder with `--lakes` rather than have it looked at, and keep the prefix for lakes. The server
-and each database's node read the bucket's credentials from the environment, as a node of
-[a lake in a bucket](/pondra/guides/object-storage/) does.
-
-## Options
-
-The options of `pondra serve` that matter for a folder of lakes.
-[The command line](/pondra/reference/cli/#a-folder-of-lakes) has the rest.
-
-| Option | What it does |
-|---|---|
-| `PATH` | The folder of lakes (default the current folder). Each subfolder that holds a lake is a database. |
-| `--lakes FOLDER` | Exactly this folder of lakes, for scripts and services. Nothing is guessed |
-| `--addr` | Where HTTP clients, the console and other nodes reach the server (default `127.0.0.1:8080`) |
-| `--pg` | Speak the Postgres protocol here, such as `0.0.0.0:5432` |
-| `--flight` | Speak Arrow Flight and Flight SQL here, such as `0.0.0.0:8815`. A call's `database` header picks the database |
-| `--kafka`, `--kafka-advertise` | Speak the Kafka protocol here, such as `0.0.0.0:9092`, and the address clients are told to connect to. A client's sign-in picks the database ([Kafka](#kafka)) |
-| `--default NAME` | The database a client that names none gets (default `lake`, else the only one) |
-| `--read-token`, `--write-token`, `--admin-token` | Tokens, as on a node of one lake. Every database's node gets them |
-| `--tls-cert`, `--tls-key`, `--tls-ca` | TLS on the HTTP, Postgres, Kafka and Flight ports, as on a node of one lake ([TLS](/pondra/guides/security/#tls)) |
-| `--python` | Python for functions, procedures and the console's Python cells, as `pondra serve --python` |
-| Every other option | Applies to each database's node: `--reader` (every database read-only), `--tier-secs`, `--memory-gb`, `--cache-dir`, `--cache-gb`, `--ack`, `--replicas`, `--fsync`, `--publish`, `--flush-ms`, `--task-ms`, `--retain-secs`, `--changelog-secs` and `--backlog` |
-
-Each database runs as a node of its own, so an option such as `--memory-gb` is for each database's
-node, not for all of them together.
-
-`PONDRA_DATABASE_IDLE_SECS` sets how long an unused database runs (600 seconds by default).
+For a service, say which you mean: `pondra serve --lakes /srv/data` serves exactly this folder and
+guesses nothing. The folder can be a bucket's prefix too, which the server lists to find its databases.
+[The command line](/pondra/reference/cli/#a-folder-of-lakes) has the options that apply to each database.
 
 <Aside type="caution" title="What a folder of lakes doesn't do yet">
-- **Flags for one lake.** A folder of lakes refuses `--attach`, `--advertise`, `--attach-found`, `--serve-store` and
-  `--idle-exit`, each with a message that names the flag: they belong to one lake. Serve such a lake on its own:
-  `pondra serve data/sales --attach …`.
-- **Session settings per database and users made once.** `ALTER DATABASE sales SET (…)` takes the default
-  formats of new tables, `protected` and `binding`, not a session's settings such as the time zone. Users made
-  once for every database are planned. Today each database has users of its own, and the tokens are
-  the same for every database.
+- It refuses `--attach`, `--advertise`, `--attach-found`, `--serve-store` and `--idle-exit`: serve such a lake on its own.
+- `ALTER DATABASE … SET` takes table defaults, not a session's settings. Each database has its own users.
 </Aside>
+
+## Open the doors you need
+
+HTTP is always on, at `--addr`. Each other door starts when you give its flag:
+
+- `--pg 0.0.0.0:5432` speaks Postgres, for `psql`, drivers and BI tools.
+- `--flight 0.0.0.0:8815` speaks Arrow Flight and Flight SQL. [Arrow Flight](/pondra/reference/flight/) has the ticket and the header.
+- `--kafka 0.0.0.0:9092` speaks Kafka, where a topic is a table.
+- `--python` runs Python functions and procedures. It needs an admin token, unless the node listens on
+  `127.0.0.1` only. [Functions and procedures](/pondra/guides/functions-and-procedures/) shows them.
+- `--tls-cert`, `--tls-key` and `--tls-ca` put [TLS](/pondra/guides/security/#tls) on every door.
+
+```bash norun
+# HTTP, Postgres and Kafka, with the address Kafka clients are told to use
+pondra serve lake --addr 0.0.0.0:8080 --pg 0.0.0.0:5432 \
+  --kafka 0.0.0.0:9092 --kafka-advertise 10.0.0.5:9092 --admin-token "$TOKEN"
+```
+
+### Kafka
+
+A Kafka client has no database field, so its sign-in names one: in a folder of lakes, `sales/ann`
+signs in as `ann` in `sales`. [Kafka](/pondra/reference/kafka-protocol/#on-a-database-server) has the
+settings for each client.
+
+## Check it
+
+Three routes tell a supervisor or a load balancer how the node is:
+
+- `GET /healthz` answers `ok` while the process runs.
+- `GET /ready` answers `ready` once the node can serve. Otherwise it says why, such as `stopping`.
+- `GET /stats` gives the node's role, its leader and its place in the log, as JSON.
+
+```bash
+# A node to check, and the answers a supervisor reads
+pondra serve shop --addr 127.0.0.1:8083 &
+node=$!
+until curl -s 127.0.0.1:8083/ready > /dev/null; do sleep 0.2; done
+
+# Is the process alive, is it ready, and what role does it have
+curl -s 127.0.0.1:8083/healthz; echo
+curl -s 127.0.0.1:8083/ready; echo
+curl -s 127.0.0.1:8083/stats | grep -o '"role":"[a-z]*"'
+kill $node
+```
+
+```text
+ok
+ready
+"role":"leader"
+```
+
+### Linux's network after a pause
+
+Linux shrinks a connection's sending window after an idle pause, so the first large answer starts
+slowly. On a node's machine, turn that off, now and at every boot:
+
+```bash norun
+# Apply it now, and keep it after a reboot
+sudo sysctl -w net.ipv4.tcp_slow_start_after_idle=0
+echo 'net.ipv4.tcp_slow_start_after_idle = 0' | sudo tee /etc/sysctl.d/90-pondra.conf
+```
+
+In a container the setting belongs to the container's network, as [Run in Docker](/pondra/guides/docker/#settings)
+says. In Kubernetes it is a pod setting, which the kubelet must allow.
+
+## Good to know
+
+- A node with no token listens only where this machine can reach it, or makes the lake's first user and
+  prints that token once. Only its hash is kept, so copy the token then.
+
+## Related
+
+- [Run as a system service](/pondra/guides/service/): keep the node running, and start it at boot.
+- [Add nodes: a cluster](/pondra/guides/clusters/): several nodes on one lake, and what each one does.
+- [Turn on sign-in and TLS](/pondra/guides/security/): who may use each door, and how to encrypt it.

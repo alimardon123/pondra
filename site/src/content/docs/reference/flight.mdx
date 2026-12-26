@@ -41,7 +41,7 @@ Postgres's position does.
 
 Flight SQL's other commands are not implemented: keys, savepoints, and cancelling a query. Each answers
 `Unimplemented`.
-A statement's writes and queries follow the same [roles](/pondra/reference/http/#roles) as HTTP.
+A statement's writes and queries follow the same [roles](/pondra/reference/http-requests/#roles) as HTTP.
 
 ```python
 import adbc_driver_flightsql.dbapi as flightsql
@@ -100,7 +100,7 @@ Flight SQL's own transaction actions run a transaction. `BeginTransaction` answe
 query or an update that carries that id runs in the transaction: its reads see the transaction's snapshot
 and its own writes, and nobody else sees the writes until `EndTransaction` commits them. `EndTransaction`
 with commit or rollback ends the transaction. The isolation levels, the row waits and the errors are the
-same as on every door: [Transactions](/pondra/guides/change-rows/#transactions).
+same as on every door: [Transactions](/pondra/guides/transactions/).
 
 ADBC's DB-API connection starts with autocommit off, so its first write opens a server transaction, and
 `commit()` or `rollback()` ends it. Connect with `autocommit=True` to make each statement its own commit,
@@ -337,7 +337,7 @@ row of its own.
 | `follow` | `true` | keep the stream open and send every new commit as it lands. `false` sends what is there and ends |
 
 After the rows of a commit comes a message with no data and only `app_metadata`: `{"after": N}`.
-It is where to resume: pass it as `after` in a later ticket to get what came after. A position
+It is where to resume, a number that grows with the lake's commits: pass it as `after` in a later ticket to get what came after. A position
 from an ack's `seg` works too. A keyed table's stream has one more column, `_deleted`: `true` for a
 delete, `false` for an update, and null for a row that was only appended.
 
@@ -361,7 +361,7 @@ for chunk in stream:
 {'user_id': [3, 4], 'amount': [4.0, 0.0]}
 {'user_id': [3, 4], 'amount': [4.0, 0.0]}
 {'user_id': [3, 4], 'amount': [4.0, 0.0]}
-{'after': 7}
+{'after': …}
 ```
 
 With `follow` on, the stream stays open, so read it in a loop and stop when you have enough.
@@ -388,7 +388,7 @@ stream.cancel()
 
 ```text
 {'user_id': [9], 'amount': [1.0]}
-{'after': 8}
+{'after': …}
 ```
 
 ## Describe and list
@@ -429,8 +429,8 @@ print(info.schema.names, info.endpoints[0].ticket.ticket)
 ## Tokens
 
 With no tokens set and no user who signs in, anyone may do anything. Otherwise the role comes from
-a token, as it does for [HTTP](/pondra/reference/http/#roles), or a
-[user's](/pondra/guides/security/#users-roles-and-grants) grants. Send it in one of two ways:
+a token, as it does for [HTTP](/pondra/reference/http-requests/#roles), or a
+[user's](/pondra/guides/users/) grants. Send it in one of two ways:
 
 - a header `authorization: Bearer <token>` on every call (a token, a user's token or session), or
 - a handshake with basic authentication: a user's name and password (the answer is a session for

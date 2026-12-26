@@ -236,10 +236,11 @@ added. It stops when a pass adds nothing.
 
 ### A write in WITH
 
-A `WITH` can hold an `INSERT`, an `UPDATE` or a `DELETE`. Each write runs once, in the order the `WITH` lists
-them, and a later part reads the rows the write returns with `RETURNING` by its name. The statement is one
-commit, and every part sees the data as it was before the statement. The full rules are in
-[Writes in a WITH](/pondra/sql/statements/#writes-in-a-with).
+A `WITH` can hold an `INSERT`, an `UPDATE` or a `DELETE`, and can come before one. Each write runs once, even when
+no other part names it. A later part reads the rows the write returns with `RETURNING` by the write's name, and a
+column list after the name gives those rows new names: `moved (k, name) AS (DELETE … RETURNING id, item)`. A write
+with no `RETURNING` still runs, but nothing can name its rows. The statement is one commit, in the open transaction
+or in one of its own, so a part that fails writes nothing. Every part sees the data as it was before the statement.
 
 **When to use it:** move rows from one table to another in one step, so a row is never in both or neither.
 
@@ -359,7 +360,7 @@ ORDER BY name;
 
 ## Good to know
 
-- A name lasts for one statement. For a query that other statements read, make a [view](/pondra/sql/statements/#views).
+- A name lasts for one statement. For a query that other statements read, make a [view](/pondra/sql/create-view/).
 - A query can read only the names defined before it. In `WITH a AS (SELECT * FROM b), b AS (…)`, the `b` is not
   found, because `b` comes after `a`.
 - A name takes the place of a table or view with the same name, inside its own statement. `WITH staff AS (…)`
@@ -368,12 +369,13 @@ ORDER BY name;
   eventually adds none.
 - `UNION` in a recursive query stops a pass that adds no new row, so a cycle of rows ends. `UNION ALL` stops
   only when a pass adds no row at all.
-- A write in a `WITH` can't be read by another part of the same statement, and `MERGE` can't be a name. Write
-  the `MERGE` as the statement itself, and read the table in a statement after the write.
+- A part can't read or write a table that another write of the same `WITH` changes. The statement is refused before
+  anything runs. Also refused: a write inside a subquery or another `WITH`, a write in a `WITH RECURSIVE`, `FOR UPDATE`
+  in a `WITH` with a write, and a `MERGE` as a name (write the `MERGE` as the statement itself). Each is `0A000`.
 
 ## Related
 
 - [SELECT](/pondra/sql/select/): the statement a `WITH` names its queries in, and the clauses it takes.
 - [JOIN](/pondra/sql/join/): read a named query in a join, as a table.
-- [Views](/pondra/sql/statements/#views): a name that stays after its statement is done.
+- [CREATE VIEW](/pondra/sql/create-view/): a name that stays after its statement is done.
 - [Frames](/pondra/reference/frames/): a Python frame is a `WITH` too, one name for each step, and `frame.sql` shows it.

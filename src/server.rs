@@ -45,6 +45,7 @@ pub fn router(app: App) -> Router {
         .route("/whoami", get(whoami))
         .route("/plan", post(apply))
         .route("/apply", post(apply))
+        .route("/approve", post(apply)) // (the same door: `apply::ask`'s `Verb::Approve`)
         .route("/test", post(apply))
         .route("/status", post(apply))
         .route("/capture", post(apply))
@@ -104,8 +105,8 @@ fn filed(f: crate::objects::Filed) -> Response {
 
 /// `GET /files/<path>`: that object's bytes, its version (`etag`, for `If-Match`) and a content
 /// type by its name. `?versions`: the versions it keeps, newest first; `?version=<id>`: one's bytes.
-async fn get_file(State(app): State<App>, Path(path): Path<String>, Query(q): Query<HashMap<String, String>>) -> Result<Response, E> {
-    Ok(filed(crate::objects::file(&app.lake, &path, &q).await?))
+async fn get_file(State(app): State<App>, Path(path): Path<String>, who: Option<axum::Extension<crate::auth::Principal>>, Query(q): Query<HashMap<String, String>>) -> Result<Response, E> {
+    Ok(filed(crate::objects::file(&app.lake, &path, &q, &signed_of(who).scope).await?))
 }
 
 /// `POST /files/<path>?restore=<id>`: that version made the file again (itself kept as the newest).
@@ -576,7 +577,7 @@ async fn lookup(State(app): State<App>, who: Option<axum::Extension<crate::auth:
 /// `POST /sql`: statements (SQL, or JSON with `$name` parameters, or that and tables of the
 /// caller's own: `routines::Request`), run in order; the last one's answer. A single query as it
 /// was sent may be answered from `Results`.
-async fn sql(State(app): State<App>, Query(p): Query<crate::statement::SqlParams>, role: axum::Extension<crate::auth::Role>, who: axum::Extension<crate::auth::Principal>, headers: axum::http::HeaderMap, body: Bytes) -> Response {
+async fn sql(State(app): State<App>, Query(p): Query<crate::statement::SqlParams>, role: axum::Extension<crate::auth::Role>, who: axum::Extension<crate::auth::Principal>, headers: axum::http::HeaderMap, handed: Option<axum::Extension<std::sync::Arc<crate::answer::Handed>>>, body: Bytes) -> Response {
     let format = p.format.clone(); // (an answer handed to the door in pieces is sent in this format)
     let trailers = takes_trailers(&headers); // (and ends with trailers that say how it ended, when the client takes them)
     let node = app.lake.node.clone(); // (an answer in pieces is in flight until its last piece is read: `pieces`)
@@ -584,11 +585,19 @@ async fn sql(State(app): State<App>, Query(p): Query<crate::statement::SqlParams
     // (the session answers its client until its reply's last byte is written, an answer in pieces read slowly included: its
     // transaction isn't idle meanwhile, `txn::Talking`)
     let talking = crate::statement::talking(&lake, &headers, &who.0.name);
-    let said = crate::statement::sql(app, p, role.0, who.0, headers, body).await;
+    let said = crate::statement::sql(app, p, role.0, who.0, headers, body, handed.as_ref().map(|h| h.0.clone())).await;
     let held = said.held(&lake); // (asked before its reply is taken apart below)
     let mut r = match said.reply {
         Ok(crate::answer::Settled::Said(v)) => Json(v).into_response(),
-        Ok(r) => respond(r, format.as_deref(), &node, trailers),
+        Ok(r) => {
+            // (its pieces are batches for the program this node is in, `query::HANDED_AS`)
+            let batches = matches!(r, crate::answer::Settled::Pieces(_)) && format.as_deref() == Some("arrow") && handed.is_some_and(|h| h.pieces.is_some());
+            let mut r = respond(r, format.as_deref(), &node, trailers);
+            if batches {
+                r.headers_mut().insert("content-type", axum::http::HeaderValue::from_static(crate::answer::HANDED));
+            }
+            r
+        }
         Err(e) => E::from(e).into_response(),
     };
     r = held_session(r, held);
@@ -635,7 +644,7 @@ async fn secret(State(app): State<App>, who: Option<axum::Extension<crate::auth:
     Ok(Json(j!(crate::auth::lent_secret(&app.lake, credential.token(), &name, &who.scope).await?)))
 }
 
-/// `POST /plan`, `/apply`, `/test`, `/status`, `/capture`: a project's files planned here, applied, its tests run,
+/// `POST /plan`, `/apply`, `/test`, `/status`, `/capture`, `/approve`: a project's files planned here, applied, its tests run,
 /// what differs from the database, or what writing it into the files takes (ADR-047 §4, ADR-060 §7), each with the
 /// same body.
 async fn apply(State(app): State<App>, uri: axum::http::Uri, role: axum::Extension<crate::auth::Role>, who: axum::Extension<crate::auth::Principal>, headers: axum::http::HeaderMap, Json(ask): Json<crate::apply::Ask>) -> Result<Json<Value>, E> {
@@ -645,6 +654,7 @@ async fn apply(State(app): State<App>, uri: axum::http::Uri, role: axum::Extensi
         Some("test") => Verb::Test,
         Some("status") => Verb::Status,
         Some("capture") => Verb::Capture,
+        Some("approve") => Verb::Approve, // (`{"plan": id, "note": …}`: an approver accepts a plan that waits, E3)
         _ => Verb::Apply,
     };
     let who = crate::statement::Who::signed(who.0, role.0, crate::statement::owner(&app.lake, &app.auth, &headers));

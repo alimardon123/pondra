@@ -1,269 +1,60 @@
 ---
-title: Upgrades and stopping nodes
-description: Stop a node without dropping its work, upgrade a cluster one node at a time while it serves, and know which releases can open a lake.
+title: Upgrade without stopping
+description: Move a cluster to a new release one node at a time, while it keeps serving, and go back if you must.
 ---
 
 import { Aside, Steps } from '@astrojs/starlight/components';
 
-A node told to stop finishes what it is doing first, and a leader hands over at once. That makes an
-upgrade simple: replace the nodes one at a time while the cluster keeps serving and taking writes.
-A new release opens every older release's lake, and an older release refuses a lake that a newer
-one has moved on. [What stays stable](/pondra/reference/stability/) says what every 1.x release keeps working.
+A node told to stop finishes what it is doing first, and a leader hands over at once. That makes an upgrade
+simple: replace the nodes one at a time while the cluster keeps serving and taking writes. A new release opens
+every older release's lake, and an older release refuses a lake that a newer one has moved on.
+[What stays stable](/pondra/reference/stability/) says what every 1.x release keeps working.
 
-## Before you upgrade
+**When to use it:** you are moving a cluster to a new release, or you need to go back to an older one.
+
+## Before you start
 
 <Steps>
 
-1. Read the release notes' **Before you upgrade** for each release you pass, and the table of formats
-   below: a release that moves the lake to a newer format is one you can't go back from once it has.
-2. For such a release, keep a copy of the lake to go back to. Stop every node (each drains, as below),
-   copy the lake's folder or bucket prefix (`cp -a`, `aws s3 sync`, `gsutil -m rsync -r`, `rclone sync`),
-   and start the nodes again. A copy taken while nodes run can miss a file a merge replaced meanwhile.
+1. Read the release notes' **Before you upgrade** for each release you pass. A release that moves the lake to a
+   newer format is one you can't go back from once it has. [Go back](#go-back) lists those formats.
+2. For such a release, keep a copy of the lake to go back to: [back it up](/pondra/guides/backups/) with the
+   release still running, or stop every node and copy the lake's folder or bucket prefix (`cp -a`,
+   `aws s3 sync`, `gsutil -m rsync -r`, `rclone sync`). A copy taken while nodes run can miss a file a merge
+   replaced meanwhile.
 3. Upgrade one node at a time, as the next sections show.
 
 </Steps>
 
-## Upgrading to 0.90
+## One node at a time
 
-0.90 is the release after 0.33: 0.34 and 0.80 were never published, so what they changed comes with 0.90. Its tests
-open a lake made by every release since 0.22, and upgrade a cluster of 0.33 nodes to 0.90 one node at a
-time while it takes writes. What follows is what you may have to change.
-
-<Aside type="caution" title="Sign-in, from 0.90">
-
-- **A node on the network with no token now asks everyone to sign in.** A node that listens beyond this
-  machine (`--addr 0.0.0.0:8080`, a container, a server) used to answer anyone as an admin. Its leader
-  now makes the lake's first user, `pondra`, before it serves, and prints its token once on its standard
-  error; `pondra token --dir LAKE` makes another, with the node up or down. Before you upgrade such a
-  cluster, give every node `--admin-token` (they all need the same one), or read the token from the new
-  leader's log. Run `pondra token` once a 0.90 node leads: a 0.33 leader can't record it.
-- **With an admin token and no `PONDRA_SECRET_KEY`, the admin token is the master key.** It seals the
-  lake's own keys and its secrets, so every node needs the same admin token, as it already did to call
-  the others. To change it, start the leader with the new one and the old one in
-  `PONDRA_ADMIN_TOKEN_PREVIOUS`: it rewraps what the old one sealed.
-- **A node the shell or a `connect()` starts answers only that program**, a token or a signed-in user. Open
-  its console from the link the shell prints.
-- **Everyone signed in to the console signs in again** where the lake's nodes share a master key (an admin
-  token, `PONDRA_SECRET_KEY`, `PONDRA_KMS_COMMAND` or `PONDRA_SHARED_KEY_FILE`, which the Compose file sets):
-  the first 0.90 node to lead seals the lake's own keys and makes them new. Passwords and tokens keep working.
-- **`pondra sql --dir` beside a server with an admin token needs that token, to read too** (`PONDRA_ADMIN_TOKEN`).
-  0.33 read without it, so set it in the jobs that do.
-- **Every lake moves to format 38 by itself**, seconds after every node runs 0.90, and 0.33 refuses it from then
-  on ([formats](#which-releases-can-open-a-lake)). To be able to go back to 0.33, keep a copy of the lake from
-  before the upgrade, as [above](#before-you-upgrade).
-- **A lake in a folder could be read by every user of its machine**, the catalog and the lake's keys too. 0.90 makes a
-  new lake's folder its user's alone and leaves those there are as they are: `chmod 700` each that others shouldn't read.
-
-</Aside>
-
-### Writes refused as Postgres refuses them
-
-0.33 took these, some through only some of its doors, and some by changing a row you didn't mean to change:
-
-- A plain `INSERT` of a primary key the table already holds (23505), which 0.33 took as a replace. To
-  replace a row, write `INSERT … ON CONFLICT (id) DO UPDATE`, `MERGE` or `INSERT OR REPLACE`.
-- A `MERGE` whose `ON` doesn't name the key, when its `WHEN NOT MATCHED THEN INSERT` inserts a key the table
-  holds (23505). 0.33 could replace that row.
-- An `INSERT … ON CONFLICT DO UPDATE` that gives one key twice (21000). `DO NOTHING` keeps the first.
-- A row with more values than the table has columns (42601). A keyed table's delete marker, `_deleted`,
-  is given only by name (`INSERT INTO t (id, _deleted) …`), never as one value too many.
-- A text longer than its `VARCHAR(n)` or `CHAR(n)` (22001), in a column made from now on. One that 0.33 made keeps taking
-  them until `ALTER TABLE t ALTER COLUMN v TYPE VARCHAR(3)` sets its limit.
-- `SET DateStyle` to an order that reads the day first (0A000, with the date to write): 0.33 took it, and still read
-  `'03/04/2024'` as 4 March. A column with a scale below zero (`numeric(5,-1)`) is refused too.
-- An `INSERT INTO` a name no table has (42P01; `CREATE TABLE … AS SELECT` makes one), rows for a table
-  dropped or renamed away (42P01), and a table with two primary keys (42P16).
-- A database, an attached lake or a catalog named `pondra`, the system's own name (42939). A schema, database, attached
-  lake or branch named `extensions` is refused the same way: that schema is kept for what extensions keep.
-- `--pg`, `--kafka` or `--flight` on a port another program holds: the node doesn't start, where 0.33
-  started without that door.
-
-### Answers that change
-
-- **A decimal or a float cast to an integer rounds**, as Postgres and DuckDB round it, where 0.33 cut toward
-  zero. A decimal rounds half away from zero (`CAST(2.5 AS INT)` is 3, `CAST(-2.5 AS INT)` is -3), a float
-  half to even (`2.5::DOUBLE::INT` is 2). A value written into an integer column rounds the same way.
-- **A `DATE` plus hours, minutes or seconds is a `TIMESTAMP`**: `DATE '2026-01-01' + INTERVAL '25 hours'` is
-  `2026-01-02 01:00:00`, where 0.33 dropped the time. A date plus days or months is still a `DATE`.
-- **Text written into a `BYTEA` column is read as Postgres reads it:** `'\x00ff'` is two bytes, where 0.33
-  kept the text's six.
-- **A `BYTEA` cast to text, or joined to one, is Postgres's text of it**, `\x` and its hex, where 0.33 read
-  the bytes as UTF-8: `decode(file_read(path))` gives a file's text now. Make a kept view that casts bytes to
-  text again, since its old rows hold the old text.
-- **`map_extract` and `element_at` of a key the map lacks are `[]`**, as in DuckDB, where they were `[NULL]`.
-- **A string compared with a `jsonb` column is compared as JSON**, so `j = '{"b": 1, "a": 2}'` finds the
-  row holding `{"a": 2, "b": 1}`.
-- **A `DOUBLE` that meets a `DECIMAL` is a `DOUBLE`**, and `avg` over a `DECIMAL` keeps 16 places, rounded, as a
-  quotient does: `1.6666666666666667`, where it was `1.66666`.
-- **`DESCRIBE t` names its columns `column_name`, `column_type`, `null`, `key`, `default` and `extra`**, as DuckDB does (they were
-  `column_name`, `data_type` and `is_nullable`), `SHOW TABLES` gives `name`, and `information_schema.columns` writes types
-  as Postgres does (`bigint`, `double precision`, where it wrote `Int64`, `Float32`). Look at the scripts that read them.
-- **A decimal's `round(x, 2)` has the scale it rounds to** wherever its type is told before its rows:
-  a table made by `CREATE TABLE … AS SELECT round(sum(a) / sum(b), 2) …` takes `DECIMAL(33, 2)`, not
-  `DECIMAL(34, 16)`, and Flight, ADBC and Postgres describe it so. A table made before keeps its types.
-- **A `sum` beside a `count(DISTINCT …)` is in the sum's own type**, as the sum alone is: `DECIMAL(17, 2)`
-  for a `DECIMAL(7, 2)` column, where its rows came ten digits wider than it was described.
-- **Over the Postgres port, an answer's columns have Postgres's names:** `count(*)` is `count`, `1` is
-  `?column?`, and a cast takes its type's name. HTTP, Flight and MCP keep the names they had. A string
-  column is `text` in the Postgres catalog.
-- **The bit operators, `||` and `~` group as in Postgres and DuckDB**, left to right and after `+` and `-`: `8 >> 1 & 3` is
-  `(8 >> 1) & 3`, 0, where 0.33 read `8 >> (1 & 3)`, 4. So does a grant's filter on rows and a view made before. A
-  materialized view, a macro, a function, a `CHECK` or a `DEFAULT` made before keeps what it computed until you make it
-  again: look for those that mix `<<`, `>>`, `&`, `|` or `~` without parentheses, and make them with `CREATE OR REPLACE`
-  (a plain `CREATE` says the name exists with other SQL).
-- **`IS DISTINCT FROM` ends before `AND` and `OR`**: `hidden IS DISTINCT FROM true OR owner = current_user` is two
-  conditions, where 0.33 compared `hidden` with all of `true OR owner = …`. In a grant's `WHERE`, that can show a reader
-  rows it did not see before, or hide some: read each such filter in `pondra.grants` before you upgrade.
-- **`current_user` in a view, a macro, a function or a procedure is whoever reads or calls it**, also in one made through the
-  Postgres port, where 0.33 wrote its maker's name in: `WHERE owner = current_user` showed every user the maker's rows.
-  One made there before, and a procedure made at any door, keeps that name until you make it again with `CREATE OR
-  REPLACE`. A table's `DEFAULT` or `CHECK` that says `current_user` is refused now (`0A000`), and one made before holds its
-  maker's name:
-  `ALTER TABLE t ALTER COLUMN created_by DROP DEFAULT`, and give the column its value in each `INSERT`.
-- **A materialized view that joins `changes(t)`, or a table at a moment that moves (`AT (OFFSET => …)`), runs again as those
-  change.** One made before keeps the rows it had until you make it again with `CREATE OR REPLACE`, and so does one whose
-  key or filter reads `_updated_at` or `_version`.
-- **A materialized view that keeps `max` or `min` of a `jsonb`, or whose `GROUP BY` names a column that another item is
-  called by** (`SELECT upper(t) AS t, count(*) … GROUP BY t`), answers as its query does once it is made again with `CREATE
-  OR REPLACE`. One made before goes on comparing the `jsonb` as text, and groups by the item in place of the column.
-- **A `jsonb` is compared, sorted and grouped by its value**, as in Postgres: `{"n": 10}`'s `n` is over 9, and `2.0` and
-  `2` are one group and one key. A `jsonb` in a `PRIMARY KEY` or a `UNIQUE` column is stored with its numbers' last zeros
-  cut (`{"a": 1.0}` as `{"a": 1}`). A table whose `jsonb` primary key 0.33 wrote with such zeros finds those rows by their
-  key again once they are written again: `CREATE TABLE t2 AS SELECT * FROM t`, then its `PRIMARY KEY`.
-- **An `INTERVAL` is compared, sorted and grouped by its length**, a month being 30 days, as in Postgres: `36 hours` is over
-  `1 day`, and `24 hours` is `1 day`. A table or a view keyed by an interval shows the two as two rows until their next write.
-- **`$1` in `regexp_replace`'s replacement is plain text**, as in Postgres and DuckDB, and a group is `\1`. A view, a `CHECK`,
-  a `DEFAULT` or a task made before that writes `$1` gives those two characters: look for them, and write `\1`.
-- **A CSV file shows its delimiter and its header line** when the statement doesn't say them, as in DuckDB. A file of `1,x`
-  and `2,y` used to lose its first row, which became the names; its columns are `column0` and `column1` now. Say
-  `header => true` for a file whose names look like values (`country,2019,2020`), in a view over it too. A column with a
-  value like `01234` is text.
-- **A JSON path after `->>`** (`payload->>'$.a.b'`) is read as MySQL reads it, where 0.33 answered null, and
-  `date_format` takes MySQL's codes that it refused (`%i`).
-- **Arithmetic refuses to overflow** (22003): `+`, `-`, `*` and `sum` of BIGINTs no longer wrap round, nor do those of DECIMALs
-  past 38 digits.
-- **A quoted number beside a `DECIMAL` is the number it writes**, as in Postgres: `price = '1.005'` finds no row of a
-  `DECIMAL(10, 2)` column, where 0.33 rounded it to the column's places and found 1.01, in an `UPDATE` and a `DELETE` too.
-- **`FLOAT` is 8 bytes**, as in Postgres; `REAL` stays 4. Columns already made keep their type.
-- **A `TIMESTAMPTZ` is read and written in the session's time zone**, as in Postgres. A session that sets none is in
-  UTC, as before.
-- **A list, struct, map or timestamp cast to text** is written as DuckDB and Postgres write it.
-- **A `DECIMAL` quotient keeps 16 places**, rounded as Postgres rounds: `71/3.0` is `23.6666666666666667`, where it
-  was `23.6666`.
-- **`approx_percentile_cont` and `approx_median` are exact up to 1,024 values**, and `approx_distinct` counts with
-  another sketch, so its estimates differ from 0.33.0's by a percent or so (100,000 different numbers: 98,744, where
-  it was 99,917). Reading a view that keeps a percentile costs a little more than reading a count.
-
-### Transactions, errors and grants
-
-- **READ COMMITTED is the default.** A write locks its rows until its transaction ends, and a second writer
-  waits its turn instead of failing at `COMMIT` with 40001. `SELECT … FOR UPDATE` locks, and `SERIALIZABLE`
-  is refused by name (0A000). ADBC's Flight SQL connections open a transaction unless `autocommit=True`.
-- **An error's HTTP status follows its SQLSTATE**, where 0.33 answered almost every error with 500: 400 a
-  bad statement or value, 401 sign in, 403 not granted, 404 a missing name, 409 a conflict such as a
-  duplicate key, 429 too many queries at once, 501 a feature not taken yet, 503 a busy or catching-up node.
-- **Loading a table with a primary key** through `/append`, Flight, Kafka or `COPY` asks the UPDATE grant as
-  well as INSERT, and rows marked deleted ask DELETE.
-- **A temporary secret made by a user who isn't an admin** reaches only the public internet, with its own
-  keys. An admin's `CREATE SECRET … SCOPE '…'` with `GRANT USAGE` is the way to private buckets and
-  services. A `SCOPE` covers a URL only whole or followed by `/`, `?` or `#`, so `s3://data` no longer covers
-  `s3://data-other/`.
-- **The nodes' own routes, `/cluster/…`, answer only the nodes:** a user's sign-in, a superuser's too, gets
-  403 there. They were never [stable](/pondra/reference/stability/#what-may-change-in-any-release).
-- **Behind a load balancer of your own**, set `PONDRA_TRUSTED_PROXIES` to its addresses, so one client's
-  wrong passwords lock out only that client.
-
-### Commands and clients
-
-- `deploy` is `apply`: `pondra apply`, `GRANT APPLY` and `pondra.applies`. `pondra dev`, `pondra branch --hook`
-  and `--if-missing` are gone.
-- `connect()` replaces Python's `pondra.local()` and `pondra.open()` and JavaScript's `local()`, which still
-  work, with a warning, until 1.0.
-- A frame appended to a table goes by its columns' names: Python's `write_table(name, mode="append")`, JavaScript's `writeTable`
-  and PySpark's `saveAsTable`. 0.33 went by place, so a frame with its columns in another order wrote them into the wrong ones with no
-  error. A name the table doesn't have is refused. PySpark's `insertInto` goes by place, as in PySpark.
-- `from pondra import *` no longer replaces Python's `sum`, `len`, `max`, `min` and `all`. JavaScript's
-  `local()` takes `timeout` in seconds.
-- `EXECUTE TASK` runs the task it names, even when suspended, and the tasks after it that aren't. A scheduled run still skips a suspended
-  task and what follows it.
-
-### Views, files and settings
-
-- **A new table's Parquet files are ZSTD**, about a quarter smaller than LZ4's. `PONDRA_CODEC=lz4` keeps LZ4.
-- **A file's whole numbers are packed as distances** (`DELTA_BINARY_PACKED`) where that is smaller. Iceberg's Spark
-  runtimes before 1.10 refuse such a file and name the setting that reads it.
-- **A materialized view whose query has a subquery, made before 0.90**, follows the tables in it only once you make
-  it again with `CREATE OR REPLACE`.
-- **Materialized view options `window`, `size_secs`, `session`, `gap_secs`, `lateness_secs`, `lag` and `expect` are
-  refused by name**: a window is the query's `GROUP BY`, `SCHEDULE` says when, and `EXPECT` is a clause. So is
-  `refresh`, since Pondra picks how a view is kept from its query. A view made with it keeps its way.
-  `pondra.expectations` is `pondra.checks`.
-- **A table keeps its past for 7 days**, where it was a day (`retention`).
-- **Some settings have new names** (`PONDRA_CACHE_MB` is `PONDRA_MEMORY_CACHE_MB`); an old name is refused and names
-  the new one.
-
-### Memory, disks and metrics
-
-- **A lake on a local folder flushes each write to the disk before it acknowledges it**, so an acknowledged
-  write survives a power cut. Small writes there cost a disk flush each, which 0.33's didn't. A lake in a
-  bucket writes as it did.
-- **A node keeps the columns queries read lately decoded in memory**, up to half of the machine's memory
-  (`PONDRA_HOT_GB`), and gives that memory back as queries need it. Where the node shares its machine, set
-  `PONDRA_HOT_GB` lower.
-- **A node's local copy of the lake and its spills are in `<temp dir>/pondra-cache-<uid>`**, its user's
-  alone, unless `--cache-dir` says otherwise. The first reads after the upgrade fill it again, and the old
-  `<temp dir>/pondra-cache` can be deleted.
-- **The planner's learned facts are off by default.** Runs still learn them, `pondra.learned` lists them, and
-  `PONDRA_LEARN=on` uses them.
-- **`pondra_object_requests_total{op="write"}`** counts each part of a multipart upload, and a scan's reads are
-  counted too (`op="read"`).
-
-## Which release, which lake format
-
-Every node's `GET /stats` says its release (`version`) and the lake's format (`format`). The leader
-also lists the release of every live node (`releases`), which is how you follow an upgrade.
-
-Start two nodes on one lake to try it (any free ports will do):
+To try the steps below, start two nodes on one lake:
 
 ```bash
 # Make the folder, and start two nodes on one lake
 mkdir -p upgrade
-for i in 1 2; do
-  nohup pondra serve upgrade/lake --addr 127.0.0.1:809$i > upgrade/node$i.log 2>&1 &
-  echo $! > upgrade/node$i.pid
-  sleep 1
-done
+nohup pondra serve upgrade/lake --addr 127.0.0.1:8091 > upgrade/node1.log 2>&1 &
+echo $! > upgrade/node1.pid
+sleep 1
+nohup pondra serve upgrade/lake --addr 127.0.0.1:8092 > upgrade/node2.log 2>&1 &
+echo $! > upgrade/node2.pid
 
 # Wait until the second node is ready
 until curl -sf localhost:8092/ready > /dev/null; do sleep 0.2; done
 ```
 
-```python
-import requests
+Each node's `GET /stats` gives its role, its release and the lake's format. The first node leads:
 
-def stats(port):
-    return requests.get(f"http://localhost:{port}/stats", timeout=5).json()
-
-# The role, version and format of each node
-[
-    (stats(port)["role"], stats(port)["version"], stats(port)["format"])
-    for port in (8091, 8092)
-]
+```bash
+# The role of the first node
+curl -s localhost:8091/stats | grep -o '"role":"[a-z]*"'
 ```
 
 ```text
-[('leader', '0.90.2', 38), ('follower', '0.90.2', 38)]
+"role":"leader"
 ```
 
-```python
-stats(8091)["releases"]
-```
-
-```text
-{'127.0.0.1:8091': '0.90.2', '127.0.0.1:8092': '0.90.2'}
-```
-
-## Stop a node without dropping work
+### Stop a node without dropping work
 
 Send the node `SIGTERM` (what `systemctl stop`, `docker stop` and Kubernetes send), press Ctrl-C, or
 close the standard input of a node started with `--stop-with-stdin`. The node then drains:
@@ -286,50 +77,23 @@ close the standard input of a node started with `--stop-with-stdin`. The node th
 
 </Steps>
 
-A second signal stops the node at once. Kafka and Flight connections end when the process does, and
-their clients reconnect to another node as they do when a broker goes.
-
-Stop the leader of the two nodes above and the other leads straight away:
+Stop the leader of the two nodes above, and the other one leads straight away:
 
 ```bash
 # Stop the first node, and wait until the second is the leader
 kill -TERM $(cat upgrade/node1.pid)
-until curl -sf localhost:8092/stats \
-  | grep -q '"role":"leader"'; do sleep 0.1; done
-```
+until curl -sf localhost:8092/stats | grep -q '"role":"leader"'; do sleep 0.1; done
 
-```python
-stats(8092)["role"], stats(8092)["term"]
-```
-
-```text
-('leader', 2)
-```
-
-## Health checks
-
-| Endpoint | Answers | Use it for |
-|---|---|---|
-| `GET /healthz` | 200 while the process runs | liveness: restart the node if it fails |
-| `GET /ready` | 200 when the node serves; 503 while it stops, or just after it started and is still catching up with its leader | readiness: send work only while it passes |
-
-Neither needs a token. Give a load balancer a few seconds to notice a node going with
-`PONDRA_DRAIN_GRACE_SECS`, and give the process manager longer than `PONDRA_DRAIN_SECS` before it
-kills the node (systemd waits 90 s by default, Kubernetes 30 s: set
-`terminationGracePeriodSeconds` above the drain).
-
-```bash
-# Is it alive, and is it ready
-curl -s localhost:8092/healthz; echo
-curl -s localhost:8092/ready; echo
+# The second node's role, and its election number
+curl -s localhost:8092/stats | grep -o '"role":"[a-z]*"\|"term":[0-9]*'
 ```
 
 ```text
-ok
-ready
+"role":"leader"
+"term":2
 ```
 
-## Upgrade a cluster, one node at a time
+### Upgrade a cluster, one node at a time
 
 The cluster keeps serving and taking writes the whole time, with nodes of both releases in it.
 
@@ -346,7 +110,7 @@ The cluster keeps serving and taking writes the whole time, with nodes of both r
 
 </Steps>
 
-Meanwhile, a query big enough to spread runs only on the nodes of the release that plans it, since two releases may
+Meanwhile, a query big enough to spread runs only on the nodes of the release that plans it, as two releases may
 plan it differently. The nodes of the other release are left out of it, not given a wrong share, and
 `pondra_spread_fewer_total{reason="release"}` counts each such query.
 
@@ -375,26 +139,21 @@ On one machine, start the stopped node again (the new binary would go here) and 
 nohup pondra serve upgrade/lake --addr 127.0.0.1:8091 > upgrade/node1.log 2>&1 &
 echo $! > upgrade/node1.pid
 until curl -sf localhost:8091/ready > /dev/null; do sleep 0.2; done
-```
 
-```python
-import time
+# Wait until the second node lists the first: a node is listed from its heartbeat
+until curl -s localhost:8092/stats | grep -q '127.0.0.1:8091'; do sleep 0.2; done
 
-# Wait until both nodes are listed; a node is listed from its first heartbeat
-while len(stats(8092)["releases"]) < 2:
-    time.sleep(0.2)
-
-# The first node's role, and the releases the second node sees
-stats(8091)["role"], sorted(stats(8092)["releases"])
+# The first node's role, now that it runs the new release
+curl -s localhost:8091/stats | grep -o '"role":"[a-z]*"'
 ```
 
 ```text
-('follower', ['127.0.0.1:8091', '127.0.0.1:8092'])
+"role":"follower"
 ```
 
 The leader can go first too; it only costs the older followers a few seconds more to take over.
 
-## Upgrade each install
+### Upgrade each install
 
 A new release replaces the binary. The lake stays where it is, and the node opens it when it starts.
 
@@ -407,13 +166,12 @@ A new release replaces the binary. The lake stays where it is, and the node open
 | Helm | `helm upgrade pondra oci://ghcr.io/alimardon123/charts/pondra --reuse-values --set image.tag=0.90.2` | `image.tag` |
 | `pondra server` | upgrade the binary with pip or the installer, then restart the service (below) | keep that binary as it is |
 
-The images and the chart are not in GitHub's registry yet: build the image as the
-[deploy guide](/pondra/guides/deploy/) says, and use your own tag.
+The images and the chart are not in GitHub's registry yet: build the image as
+[Run in Docker](/pondra/guides/docker/) says, and use your own tag.
 
-A release candidate, such as 0.90.2-rc.1, comes only when you ask for it: `pip install --pre pondra` (or
-`'pondra==0.90.2rc1'`), `npm install pondra@next`, `PONDRA_VERSION=0.90.2-rc.1` before the installer, or the
-image tag `0.90.2-rc.1`. The installers, `pip install -U`, `npm install pondra@latest` and the image's
-`latest` stay on the release.
+A release candidate, such as 0.90.2-rc.1, comes only when you ask: `pip install --pre pondra` (or
+`'pondra==0.90.2rc1'`), `npm install pondra@next`, `PONDRA_VERSION=0.90.2-rc.1`, or its image tag. The installers
+and `latest` stay on the release.
 
 - **Helm** replaces one pod at a time, and each node drains before it stops: the rolling upgrade
   above, with nothing more to do.
@@ -430,7 +188,9 @@ image tag `0.90.2-rc.1`. The installers, `pip install -U`, `npm install pondra@l
 
   A service installed with `--name` goes by that name instead of `pondra`.
 
-## Which releases can open a lake
+## Go back
+
+### Which releases can open a lake
 
 A lake has a format, a number in its catalog. A release opens every lake of its format or older:
 each release's tests open a lake made by every release since 0.22 and check every answer is the
@@ -446,6 +206,7 @@ can't read. Until something moves it, the release before still opens it.
 | 4 | 0.90 | a grant on another database (`GRANT … ON DATABASE`, `GRANT CLONE ON DATABASE`), which a node of 0.33 can't read: made only once every node knows format 4 |
 | 5 | 0.90 | an identity provider (`CREATE IDENTITY PROVIDER`), which an older node would ignore: made only once every node knows format 5 |
 | 6 to 38 | 0.90 | **every lake, by itself**, seconds after every node knows format 38 (what each table's versions held and who wrote them, foreign keys that are enforced, a log that is smaller). A release before 0.90 refuses the lake from then on: keep a copy of the lake before you upgrade if you may want to go back |
+| 39 | the release with [approvals](/pondra/guides/approvals/) | **only when a database first asks for them** (`ALTER DATABASE d SET (approval = true)`, or `approval = true` in `pondra.toml` after an apply). Upgrade every node first |
 
 An older release refuses a newer lake by name, before it reads anything. The message has this shape,
 with the lake, its format and the release that wrote it filled in:
@@ -464,5 +225,24 @@ older start again from their reset policy after an upgrade (offsets are numbered
 </Aside>
 
 ```bash
+# Stop the two test nodes, when you are done with them
 kill $(cat upgrade/node1.pid upgrade/node2.pid)
 ```
+
+## What changed in each release
+
+Each release's changes are in [What changed in each release](/pondra/reference/releases/), newest first. Upgrading
+from 0.33 or older? Read [0.90](/pondra/reference/releases/#090) first: it moves every lake to format 38.
+
+## Good to know
+
+- A second `SIGTERM`, or a second Ctrl-C, stops the node at once. Kafka and Flight connections end then, and their
+  clients reconnect to another node.
+- Set the process manager's kill timeout above `PONDRA_DRAIN_SECS`: systemd waits 90 seconds by default and
+  Kubernetes 30, so set `terminationGracePeriodSeconds` above the drain.
+
+## Related
+
+- [Back up and restore](/pondra/guides/backups/): a copy of the lake to go back to.
+- [Watch a node](/pondra/guides/observability/): the probes and the counters to watch during an upgrade.
+- [Run on Kubernetes](/pondra/guides/kubernetes/) and [in Docker](/pondra/guides/docker/): the chart and the Compose file that run a cluster.

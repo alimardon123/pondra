@@ -1,0 +1,240 @@
+---
+title: Deploy from CI
+description: Check each pull request on a copy of the database, then apply it to test and production.
+---
+
+Your Git host can check each change before it lands. `pondra ci init` sets that up for a project: each pull
+request gets a database of its own, made from production, applied and tested. A merge applies `main` to
+test, and production waits for an approval. Production is protected, so only an apply can change its objects.
+
+**When to use it:** a project is in a Git repository on GitHub, and changes to the database should be
+reviewed like code.
+
+## The one command
+
+Run `pondra ci init` in the project's folder. It changes nothing until it has asked GitHub what the
+repository's plan offers:
+
+```bash norun
+pondra ci init
+```
+
+A job reaches a server with a token. `pondra login https://pondra.acme.com` keeps one for each server that
+`pondra.toml` names, and `--token` or `PONDRA_TOKEN` gives one for a single command.
+[The command line](/pondra/reference/cli/#pondra-plan-apply-and-the-projects-commands) has the options.
+
+It writes `.github/workflows/pondra.yml`, and it protects production in `pondra.toml`. It also makes the users
+that CI signs in as, with fresh tokens, and stores the tokens in GitHub with `gh`. Without `gh`, it prints the
+tokens once. Running it again writes the workflow again only when it differs from ours, and rotates the tokens.
+
+- The `ci` user may clone the database that branches start from (`[branch]`'s `clone`, or prod when none is
+  named). Its token is the repository's one secret.
+- The `ci_test` user may clone test's `clone`, and makes test, which it then owns. If test is protected too,
+  it gets `APPLY` on test.
+- The `ci_prod` user may only apply to prod.
+
+A private repository has environments on GitHub Pro, Team and Enterprise, and required reviewers on
+Enterprise only. Whatever the plan doesn't offer is named in the output. A token that GitHub didn't store is
+printed once, so keep it where only `main`'s jobs can read it. The
+[environment reference](/pondra/reference/environment/#projects-and-logins) names the three secrets.
+
+On another host (GitLab, Forgejo, Gitea, or none), `pondra ci init --host none` writes no workflow file. It makes
+the same users, and prints their tokens and the commands each job runs, for your own CI to run. It chooses this
+by itself when the `origin` remote isn't on GitHub.
+
+### Each server by hand
+
+A company with production on its own server runs `pondra ci init` once, and it prints what to run on each other
+server. By hand, the statements are these. On production, a user that may only clone, and a token for it:
+
+```sql norun
+-- On production: a user that may only clone
+CREATE USER ci_link;
+
+-- Let the user clone the production database
+GRANT CLONE ON DATABASE prod TO ci_link;  -- or ON SCHEMA sales: only those
+
+-- A token that answers the clone, shown once
+CREATE TOKEN clone FOR USER ci_link;
+```
+
+On dev and test, a key that only reads production's files, a token that only pins its tables, and the attach:
+
+```sql norun
+-- On dev (and test): a key that only reads production's files
+CREATE SECRET prod_ro (
+  TYPE s3,
+  KEY_ID '…',
+  SECRET '…',
+  REGION 'eu-west-1',
+  SCOPE 's3://acme-prod/prod'
+);
+
+-- A token that only pins tables on production
+CREATE SECRET prod_clone (TYPE pondra, TOKEN '…', SCOPE 'https://prod.acme.com');
+
+-- Production, attached read-only
+ATTACH 's3://acme-prod/prod' AS prod (READ_ONLY, ENDPOINT 'https://prod.acme.com');
+```
+
+The branch keeps the read-only key in its own catalog. [Try changes on a branch](/pondra/guides/environments/#production-on-a-server-of-its-own)
+says what each part allows.
+
+## Check a pull request
+
+Each pull request's job makes a database of its own, fresh from the database it is cloned from. The one of
+pull request 12 in the project `shop` is `shop_pr_12`, and the commands call it `pr-12`. It then applies the project to it, tests it, and compares it with where it came from:
+
+```yaml
+- run: pondra apply pr-${{ github.event.number }} --fresh
+- run: pondra diff pr-${{ github.event.number }} >> "$GITHUB_STEP_SUMMARY"
+```
+
+`pondra diff` writes the difference as Markdown: the objects that differ, and the rows of each table that both
+databases have. GitHub shows it as the job's summary, so the reviewer sees what the pull request changes in
+the data. You can run the same comparison yourself:
+
+```bash norun
+# A branch against prod: what this pull request changes
+pondra diff pr-12 > diff.md
+
+# Or against another database
+pondra diff pr-12 --against test
+```
+
+A pull request's job runs the workflow file from the pull request's own branch, with the repository's secrets.
+So a pull request can reach only `ci`'s token, and with it neither test nor prod. Test's and prod's tokens are
+secrets of GitHub environments named `test` and `prod`, and those take jobs from `main` only.
+
+## Apply on merge
+
+A merge applies `main` to test, so test always holds the project as it was merged. Test is kept between applies,
+with whatever QA adds to it. `pondra apply test --fresh` makes it again from its `clone`.
+
+## Protect production
+
+On a protected database, a project's objects change only by an apply. The objects are what the project's last
+finished apply left: tables, views, roles and grants. A change to one is refused by name, even for an admin,
+unless an apply makes it. Rows still change, and people still make, change and drop their own objects, in the
+project's schema too:
+
+```text other
+permission denied: table sales.orders is project shop's, and prod is protected: change it in the project and apply it (or an admin lifts the protection: ALTER DATABASE prod SET (protected = false))
+```
+
+The project names the protected environment in `pondra.toml`. The first apply to it protects the database when
+it has finished:
+
+```toml
+[env.prod]
+protected = true                     # its objects change only by an apply, once one has finished
+```
+
+A user that has `APPLY` can apply to the database without being an admin. A CI account then needs no admin token.
+`APPLY` is granted on the whole database, not on a schema or a table:
+
+```sql norun
+-- CI may apply to production, and nothing else
+GRANT APPLY ON DATABASE prod TO ci_prod;
+```
+
+On a protected database, an apply needs `APPLY` or the node's own operator (its tokens and key). A superuser
+without `APPLY` is refused. A branch of a protected database isn't protected: `CREATE DATABASE dev CLONE prod`
+gives dev objects that change as dev's own, and prod keeps its protection.
+
+Production's job waits for an approval: yours, or a team's, with `pondra ci init --approvers org/team`. Once more
+than one person can push, whoever started a job can't approve it.
+
+To make every apply wait for an approval inside Pondra as well, wherever it comes from, see
+[Approve changes to production](/pondra/guides/approvals/).
+
+### Protect the lake
+
+Here the lake is protected, and then the protection is lifted, as an admin does it. Lifting is written to
+`pondra.audit`:
+
+```sql
+-- Protect the lake: its objects change only by an apply now
+ALTER DATABASE lake SET (protected = true);
+
+-- The lake is protected now
+SELECT name, protected
+FROM pondra.databases
+ORDER BY name;
+```
+
+```text
++------+-----------+
+| name | protected |
++------+-----------+
+| lake | true      |
++------+-----------+
+```
+
+```sql
+-- An admin lifts the protection
+ALTER DATABASE lake SET (protected = false);
+
+-- The lake is not protected
+SELECT name, protected
+FROM pondra.databases
+ORDER BY name;
+```
+
+```text
++------+-----------+
+| name | protected |
++------+-----------+
+| lake | false     |
++------+-----------+
+```
+
+Put the protection back when the fix is in: `ALTER DATABASE prod SET (protected = true)`. The lifting shows in
+`pondra.databases` as `lifted_at` and `lifted_by` until the database is protected again.
+
+### Columns people still read
+
+On a protected database, `DROP COLUMN` and `RENAME COLUMN` are also refused (`2BP01`) while `pondra.history`
+holds statements that read the column and went well, in the days it keeps (`PONDRA_HISTORY_DAYS`, 7 by
+default). The refusal says how many users ran how many statements, and gives the query that names them. A view,
+materialized view or task that reads the column refuses the change on every database, as before.
+
+A `deprecated` tag on the column, or on its table, holds a date. Once that date has passed, the change goes
+through, so its readers are told first. Each query that reads a deprecated table is told so.
+
+```sql norun
+-- Dropping a column that people still read is refused
+ALTER TABLE sales.orders DROP COLUMN country;
+-- ERROR 2BP01: country of sales.orders was read in the last 7 days
+--   by 2 users (443 statements):
+--   tell them first, ALTER TABLE sales.orders ALTER COLUMN country
+--     SET TAG deprecated = 'YYYY-MM-DD', and change it once that day has passed;
+--   who read it: SELECT "user", count(*) FROM pondra.history
+--     WHERE array_has(columns, 'sales.orders.country') GROUP BY 1
+--     (a superuser sees every user's)
+
+-- Tag it deprecated first, with the day it may go
+ALTER TABLE sales.orders ALTER COLUMN country SET TAG deprecated = '2027-01-31';
+```
+
+`ALTER COLUMN … TYPE` is never held back, with a `USING` neither. So tell a column's readers yourself before a
+type change they would notice.
+
+## Good to know
+
+- **`ci init` changes `pondra.toml`**, since it protects prod there. Commit that change with the workflow file.
+- **Tokens are printed once** when they can't be stored. Keep them where only `main`'s jobs read them.
+- **Refused on a protected database:** a change by hand to a project's object, a column that people still read,
+  and an apply by a user without `APPLY`. Each is refused by name, with the way out.
+- **Branches on a team** are in [Try changes on a branch](/pondra/guides/environments/#production-on-a-server-of-its-own)
+  and [Use Git folders](/pondra/guides/git/#branches).
+
+## Related
+
+- [Keep a project in files](/pondra/guides/projects/): the files that CI applies, and the plan it shows.
+- [Try changes on a branch](/pondra/guides/environments/): the database a pull request starts as, and how a
+  branch on another server reads production.
+- [Approve changes to production](/pondra/guides/approvals/): an apply that waits for someone's yes.
+- [Command line](/pondra/reference/cli/#pondra-plan-apply-and-the-projects-commands): every option of
+  `pondra ci init`, `apply` and `diff`.
+- [Environment](/pondra/reference/environment/#projects-and-logins): the three GitHub secrets that `ci init` stores.

@@ -23,8 +23,8 @@ read [AI agents (MCP)](/pondra/guides/agents/).
 | `questions` | `object` (optional) | the verified questions, each with the query that answers it: `schema`, `object`, `name`, `question` (in words) and `sql` (run it with `query`). `object` gives only the questions on that view or schema. In SQL, they are the rows of `pondra.parts` whose `kind` is `question` |
 | `values` | `object`, `column`, `text`, `limit` (optional) | the distinct values of a column that contain the text, any case, to see how a value is written before you filter on it: `value` in each row. `object` is a table or view as SQL names it (`crm.sales`), `limit` is 20 by default and 200 at most. It runs `SELECT DISTINCT` on the column with `ILIKE '%text%'` |
 | `describe` | `name` | what a table, view or schema, or one part of one (`sales.revenue`), is, in one answer: its own row, then a row for each part, and for a view the tables it reads. Its rows are those of [`pondra.describe`](/pondra/sql/system-tables/#describing-a-name), so a measure's expression, its meaning, its estimates and its freshness come in one call. `name` is written as SQL writes it (`crm.sales`, or `sales.revenue` for a part). It runs `SELECT * FROM pondra.describe('name')` |
-| `measures` | `view`, `measures`, `by` (optional), `where` (optional), `order` (optional), `limit` (optional) | the rows of a view's measures, broken down by the columns in `by`. `view` is a table or view as SQL names it (`crm.sales`), `measures` a list of measure names (or one name), `by` a list of columns, `where` a condition as text, `order` a list such as `revenue DESC`, `limit` a number. The answer is the rows, in the format `query` gives them, and `sql`: the query it wrote. It is the query that `SELECT * FROM pondra.measures('crm.sales', ['revenue'], by => ['region'])` makes, and the same as the `MEASURE(…)` query written by hand ([measures](/pondra/guides/measures/#ask-for-measures-by-name)) |
-| `rows_behind` | `view` and `measure`, or `query` (with `measure` optional) in place of them, `cell` (optional), `where` (optional), `limit` (optional) | the rows one cell of a measure is made of, to check a number before quoting it: `cell` is the values of the columns it is broken down by (`{"region": "north"}`; none for the total), `where` a condition as text, `limit` a number (100 by default). `query` is a query that selects, filters, joins and groups, instead of a view, and its aggregate columns are the measures. Each row has `_measure`, the view's columns, the columns the measure reads, `_table`, `_row_id` and `_version`. The answer is the rows, in the format `query` gives them, and `sql`: the call it ran, the same as `SELECT * FROM pondra.rows_behind(sales.revenue) WHERE region = 'north' AND day = '2026-01-04' LIMIT 100` (for a query, `WITH q AS (<the query>) SELECT * FROM pondra.rows_behind(q.revenue) WHERE region = 'north' LIMIT 100`) ([the rows behind a number](/pondra/guides/measures/#the-rows-behind-a-number)) |
+| `measures` | `view`, `measures`, `by` (optional), `where` (optional), `order` (optional), `limit` (optional) | the rows of a view's measures, broken down by the columns in `by`. `view` is a table or view as SQL names it (`crm.sales`), `measures` a list of measure names (or one name), `by` a list of columns, `where` a condition as text, `order` a list such as `revenue DESC`, `limit` a number. The answer is the rows, in the format `query` gives them, and `sql`: the query it wrote. It is the query that `SELECT * FROM pondra.measures('crm.sales', ['revenue'], by => ['region'])` makes, and the same as the `MEASURE(…)` query written by hand ([measures](/pondra/sql/measures/#ask-for-measures-by-name)) |
+| `rows_behind` | `view` and `measure`, or `query` (with `measure` optional) in place of them, `cell` (optional), `where` (optional), `limit` (optional) | the rows one cell of a measure is made of, to check a number before quoting it: `cell` is the values of the columns it is broken down by (`{"region": "north"}`; none for the total), `where` a condition as text, `limit` a number (100 by default). `query` is a query that selects, filters, joins and groups, instead of a view, and its aggregate columns are the measures. Each row has `_measure`, the view's columns, the columns the measure reads, `_table`, `_row_id` and `_version`. The answer is the rows, in the format `query` gives them, and `sql`: the call it ran, the same as `SELECT * FROM pondra.rows_behind(sales.revenue) WHERE region = 'north' AND day = '2026-01-04' LIMIT 100` (for a query, `WITH q AS (<the query>) SELECT * FROM pondra.rows_behind(q.revenue) WHERE region = 'north' LIMIT 100`) ([the rows behind a number](/pondra/sql/measures/#the-rows-behind-a-number)) |
 | `health` | `table` | what is known of a table or view now, before you trust its numbers: a row per fact (`object`, `newest`, `check`, `anomaly` or `tag`), each with `ok` and `next_action`, a query to run to look closer; the object's own rows first, then what is wrong, then what holds. They are the rows of [`pondra.health`](/pondra/sql/system-tables/#how-each-table-is-now), and the answer has `sql`, the query it ran. No rows: no table or view of that name the caller may read |
 
 `list_tables` names each column's type by its one name, Postgres's (`bigint`, `text`), as `DESCRIBE` and every door do, and `CAST` takes it. `write` answers what the same
@@ -80,7 +80,7 @@ Every request is a JSON-RPC message in a `POST`. A `GET` answers `405`.
 A tool that fails is not a protocol error: it answers with `"isError": true` and the reason as the
 text, which the agent can read and act on (`this token may not write`, or the
 SQL error), after Postgres's code for it: `SQLSTATE 23514: new row for relation "t" violates check
-constraint …` ([error codes](/pondra/reference/postgres/#error-codes)). For a syntax error in a
+constraint …` ([error codes](/pondra/reference/errors/)). For a syntax error in a
 `query` or `write`, the text also shows the line it stood on and a `^` under the spot, as psql does.
 
 A `write` of `BEGIN`, `COMMIT` or `ROLLBACK` with no session is refused (`SQLSTATE 0A000`): a transaction needs
@@ -208,7 +208,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X DELETE localhost:8080/mcp \
 404
 ```
 
-Behind a load balancer, see [AI agents](/pondra/guides/agents/#transactions) for the one-node setting.
+Behind a load balancer, see [AI agents](/pondra/guides/agents/#give-it-jobs) for the one-node setting.
 
 ## Tokens
 
@@ -223,5 +223,5 @@ The endpoint needs at least the `read` token (or a user). A request without one 
 
 A procedure runs with the rights of the agent's token: a `read` token that calls one which writes
 is refused by the procedure's own statements. Which token to give an agent is in
-[AI agents](/pondra/guides/agents/#choose-its-token); the tokens themselves are in
-[security](/pondra/guides/security/#a-token-at-every-door).
+[AI agents](/pondra/guides/agents/#choose-what-it-may-do); the tokens themselves are in
+[security](/pondra/guides/security/#check-every-way-in).

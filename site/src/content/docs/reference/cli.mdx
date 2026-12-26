@@ -15,8 +15,8 @@ catalog` prints what the lake's catalog holds.
 |---|---|
 | `pondra [LAKE]` | a SQL shell on a lake (`./lake` if you name none) |
 | `pondra serve [PATH]` | run a node on a lake, or serve every lake in a folder as a database |
-| `pondra server install\|status\|uninstall` | keep a node running on this machine, at boot and after a stop ([deploy](/pondra/guides/deploy/#as-a-service-on-one-machine)) |
-| `pondra sql [--lake LAKE] "SQL"` | run one statement against the lake, or with none in memory, with no server |
+| `pondra server install\|status\|uninstall` | keep a node running on this machine, at boot and after a stop ([service](/pondra/guides/service/)) |
+| `pondra sql [--lake LAKE] "SQL"` | run one statement against the lake, or with none in memory, with no server. It reads files of this machine, and works beside a node that serves the lake |
 | `pondra measures --dir LAKE VIEW MEASURE…` | a view's measures by name, with `--by`, `--where`, `--order` and `--limit`; prints the query it writes first |
 | `pondra token --dir LAKE` | make a token for a user of the lake (`pondra` unless `--user` names another) and print it, once, with no node or token needed |
 | `pondra run FILE LAKE` | run a SQL file, its `$name` parameters taking the values you pass |
@@ -43,7 +43,13 @@ Statements end with `;`. A line can be one of:
 |---|---|
 | `.tables` | the tables and views of every lake, with their kind |
 | `.databases` | this lake and the ones attached to it |
-| `.quit`, `.exit`, `\q` | leave |
+| `.quit`, `.exit`, `quit`, `exit`, `\q`, Ctrl-D | leave |
+| `.help`, `help`, `\?` | the commands, as this table lists them |
+| `\dt`, `\l`, `\d orders` | psql's names for `.tables`, `.databases` and `DESCRIBE orders;` |
+| `.save <folder>` | keeps a lake held in memory in a folder, or at a bucket's URL |
+
+Any other word after a dot or a `\` is an error, and the shell goes on. `pondra :memory:` opens a shell on a lake held
+in memory, which is gone when the shell ends unless you `.save` it.
 
 Answers print as a table. On a terminal the shell also shows how long each statement took. The
 shell reads standard input, so it takes a script too:
@@ -67,7 +73,8 @@ EOF
 +-------+
 ```
 
-A statement that fails prints `Error: …` on standard error and the shell goes on.
+A statement that fails prints `Error: …` on standard error and the shell goes on. A piped script with a failed statement
+still runs its later ones, and then exits with status 1.
 
 ## pondra serve
 
@@ -129,9 +136,9 @@ anything that starts a node unattended.
 | `--advertise ADDR` | `--addr` | the address other nodes reach this one at, when it isn't `--addr`. A database's node, behind the process that serves its folder, is `host:port/db/name` |
 | `--reader` | off | a read-only node: SQL only, never leads. Any number can run beside the writer |
 | `--serve-store` | off | serve this lake's store to nodes on other machines, which open it as `pondra://host:port`. Needs an admin token, the same on every node; this node leads the lake. A folder or `:memory:` only |
-| `--python PYTHON` | none | run Python functions and procedures (`LANGUAGE python`) with this Python, which has the `pondra` package and pyarrow. `auto` takes the first one found. Routines run on warm workers beside the node, gone after a minute idle |
+| `--python PYTHON` | none | run Python functions and procedures (`LANGUAGE python`) with this Python, which has the `pondra` package and pyarrow. `auto` takes the first one found that has both, and when none does, the error lists each Python it tried and why it failed. Routines run on warm workers beside the node, gone after a minute idle |
 | `--stop-with-stdin` | off | stop, as on Ctrl-C, when standard input closes: when the program that started the node ends, however it ends |
-| `--idle-exit SECS` | off | stop, as on SIGTERM, once nobody has used the node for SECS and it has nothing left to tier (also `PONDRA_IDLE_EXIT_SECS`): [a node that runs only while used](/pondra/guides/deploy/#a-node-that-runs-only-while-used) |
+| `--idle-exit SECS` | off | stop, as on SIGTERM, once nobody has used the node for SECS and it has nothing left to tier (also `PONDRA_IDLE_EXIT_SECS`): [a node that runs only while used](/pondra/guides/service/#a-node-that-runs-only-while-used) |
 
 <Aside type="caution">
 A Python routine runs any code on the machine. `--python` is refused unless you set tokens (only
@@ -162,7 +169,7 @@ checks, and a node that listens beyond it (`--addr`, `--pg`, `--kafka` or `--fli
 address) is never open: its leader makes the lake's first user, `pondra`, before it serves anyone,
 and prints its token once on standard error. `pondra token` makes another. [A folder of lakes](#a-folder-of-lakes)
 on the network is refused until a token is set. A lake served with tokens once asks for a sign-in from then on, on a node started without them too. A flag beats its environment
-variable. See [HTTP](/pondra/reference/http/#roles) for what each role may do. Prefer the
+variable. See [HTTP](/pondra/reference/http-requests/#roles) for what each role may do. Prefer the
 environment: a flag shows in the process list.
 
 ### TLS
@@ -243,7 +250,11 @@ read-only), `--tier-secs`, `--memory-gb`, `--cache-dir`, `--cache-gb`, `--ack`, 
 database's node, not for all of them together.
 
 A Flight call picks its database by its `database` header (gRPC metadata), as a Postgres client
-does by name; a call with none gets the default database. A Kafka client picks it by its sign-in.
+does by name; a call with none gets the default database, and an unknown one is `NOT_FOUND`. A Kafka client picks it by its sign-in.
+
+Each database is reached at the server's address with its name, such as `host:8080/db/sales`, by nodes on other machines too.
+To share a folder of lakes between machines, put it in a bucket and run the same `pondra serve` on each. Name a bucket's folder
+with `--lakes`, and keep that prefix for lakes: the server lists it to find them.
 
 `--attach`, `--advertise`, `--attach-found`, `--serve-store` and `--idle-exit` are refused, and the message names the flag: they
 belong to one lake. Serve such a lake on its own:
@@ -321,7 +332,7 @@ When the lake's node has tokens, set `PONDRA_ADMIN_TOKEN` first: the command sen
 ## pondra measures
 
 `pondra measures --dir LAKE VIEW MEASURE…` works out a view's measures by name, as
-[`pondra.measures`](/pondra/guides/measures/#ask-for-measures-by-name) does. It prints the query it
+[`pondra.measures`](/pondra/sql/measures/#ask-for-measures-by-name) does. It prints the query it
 writes to stderr, then the answer, as `pondra sql` does. The view is named as SQL names it
 (`sales`, `crm.sales`), and each measure by its name.
 
@@ -387,8 +398,10 @@ names it, for `DROP TOKEN NAME FOR USER` to take it back.
 `pondra run FILE LAKE` runs a SQL file: its statements in order, and `$name` in them takes the
 value of `--name` on the command line. With a lake, it starts a node for the file, and stops it
 when the file is done. With `--url` it runs the file on a node that is already running.
-Numbers and `true` or `false` are passed as such, and anything else as text. The last statement's
-rows print as a table.
+Numbers and `true` or `false` are passed as such, and anything else as text. A dash in a parameter's name becomes an
+underscore, so `--min-amount 5` fills `$min_amount`, and `--day=2026-09-27` works as `--day 2026-09-27` does. The last
+statement's rows print as a table. A failing statement stops the file: its error names the statement's number, and the
+command exits with status 1.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -414,7 +427,7 @@ pondra run report.sql shell-lake --day 2026-09-27
 ```
 
 A file that declares its parameters (`DECLARE PARAMETER $day DATE = current_date - 1;`, with what each
-means in the comment above it: see [Variables](/pondra/sql/statements/#variables)) says so with
+means in the comment above it: see [Variables](/pondra/sql/scripting/)) says so with
 `--help`, and a value given replaces the default, cast to its type:
 
 ```bash
@@ -477,6 +490,12 @@ pushed 1, deleted 0 in the lake
 pulled 0, removed 0 here
 ```
 
+- A pull writes the files the lake changed since the last sync, and removes the ones it deleted. A push sends the files
+  changed here, and deletes in the lake the ones deleted here.
+- `DIR/.pondra/workspace.json` holds what the folder last agreed with the lake. A push replaces a file only if the lake
+  still has that version, so nothing that anyone saved since is lost. A folder without it pulls everything again.
+- Names that start with `.`, such as `.git`, stay on their own side.
+
 ## pondra plan, apply and the project's commands
 
 A project is a folder with `pondra.toml`, `objects/`, `migrations/`, `seeds/` and `tests/`
@@ -489,7 +508,9 @@ A project is a folder with `pondra.toml`, `objects/`, `migrations/`, `seeds/` an
 | `pondra plan [ENV]` | what an apply would change, and what it refuses (exit 1 if anything is refused). `--prune` also plans the drops of objects the project no longer declares |
 | `pondra status [ENV]` | what differs, as `git status` does: to apply, changed outside an apply (renamed, dropped, or columns changed), and untracked; who changed each and when (exit 1 if anything is refused) |
 | `pondra capture [NAME…]` | write the chosen changed and untracked objects into the files (all when no name is given): the database's statement, a new file, or the declaration taken out for a dropped one; a renamed table or column gets a migration, recorded as run where it was made (exit 1 if anything is refused) |
-| `pondra apply [ENV]` | the plan, then each step, then tests/ (exit 1 if it fails); the database is made first if it isn't there |
+| `pondra apply [ENV]` | the plan, then each step, then tests/. The database is made first if it isn't there. Exit 0 when applied and tested, 1 when it or a test failed, and 3 when the database [waits for an approval](/pondra/guides/approvals/): the plan is printed and nothing changes |
+| `pondra approve [ID] [--env NAME] [--note TEXT]` | the plans that wait and what each would do; with an ID, accept a plan that waits (the approver needs APPROVE on the database, or runs the nodes). Prints the plan's steps, then its line; exit 0 when accepted, 1 when refused (no such plan, the database changed since, or the approver made it with `self_approval = false`) |
+| `pondra apply --tag TAG`, `--change REF`, `--emergency REASON` | the release's tag (default: the tag git's HEAD is exactly at, if any), the pull request or ticket it makes, and an emergency apply with no approval, for whoever runs the nodes; the reason is kept. The CI job's link is recorded when CI sets `GITHUB_SERVER_URL`, `GITHUB_REPOSITORY` and `GITHUB_RUN_ID`, or `CI_JOB_URL` |
 | `pondra apply local` | this machine's own database: the lake in the project's `lake/` folder, which `pondra` there opens as its shell; no server (pondra.toml's `[env.local]` says otherwise) |
 | `pondra apply --watch` | apply again on every save of the project's files; Ctrl-C stops (refused on prod, `main` and protected databases); a lake's node stays up while it watches, its console at the address printed |
 | `pondra apply --fresh` | make a clone (a branch, or `[env.test]`) again from where it came from first |
@@ -517,15 +538,72 @@ Where the environment is:
 An environment's server is its own `server`, a branch's is `[branch]`'s, and otherwise the
 project's. A branch of a database that `url` puts on another server is made on the branch's server, where that database is attached. A database name is the environment's or branch's name as SQL takes it: lower-cased,
 every character that is not an ASCII letter or digit, or `_`, becomes `_`, and a leading digit gets
-a `_` in front. So `PR-123` is `pr_123`, `feature/x` is `feature_x` and `2026-plan` is `_2026_plan`.
-An apply sends `[env.NAME]`'s values (`[branch]`'s for a branch), the git commit, and that environment's `secrets`
-values from this machine's environment.
+a `_` in front. So `feature/x` is `feature_x` and `2026-plan` is `_2026_plan`.
+An apply sends `[env.NAME]`'s values (`[branch]`'s for a branch), the git commit, and that environment's
+`secrets` from this machine's environment.
+
+### pondra.toml
+
+`pondra.toml` names the project and says where its databases are:
+
+```toml
+[project]
+name = "shop"
+server = "https://pondra.acme.com"   # every database here is /db/<name>
+pondra = ">=0.91"                    # the Pondra versions this project needs
+
+[env.prod]
+protected = true
+values = { min_order = 10 }
+attach.events = { type = "kafka", url = "kafka://kafka.acme.internal:9092" }
+secrets = { crm_token = "env:CRM_TOKEN" }   # $crm_token in prod's statements
+
+[env.test]
+clone = "prod"
+
+[branch]                             # what every branch takes
+values = { min_order = 0 }
+```
+
+| Key | Meaning |
+|---|---|
+| `[project] pondra` | the Pondra versions the project needs, as `">=0.91, <1.0"`. Every command checks it |
+| `[env.NAME]` | a database that a command can name |
+| `[branch]` | what every branch takes: any Git branch whose name the file doesn't declare. It has `clone`, `server`, `values` and `secrets`, and no `url`, `lake`, `database` or `protected` |
+| `[env.local]` | this machine's own lake, in the project's `lake/`. It works with no entry |
+| `server` | the server a database is on, for the project or for one environment |
+| `url`, `lake` | the database's own address, or a folder or bucket that the command starts a node for |
+| `database` | the database's name, when it is not the environment's: `database = "finance_test"` |
+| `clone` | the database it is made from, the first time a command needs it, with no data copied |
+| `protected` | its objects change only by an apply, once one has finished |
+| `approval` | an apply [waits until someone approves its plan](/pondra/guides/approvals/), once one has finished. It protects the database too |
+| `values` | what `$name` stands for in that environment's statements |
+| `attach.NAME` | an outside lake or catalog to attach: `type`, `url`, `read_only = true`, and `endpoint` for an Iceberg catalog |
+| `secrets` | values read from the applying machine's environment, for this environment's apply only, and never written down. `[env.prod.secrets]` is the same as a table |
+
+A database keeps the environment its first apply names. A clone doesn't take its base's, except
+`branch`, and a restored database takes the one its first apply names.
+
+A key that isn't in this table is refused by name. A pull request's database is `{project}_pr_{number}`, so two
+projects on one server never share one. `pondra apply NAME` is refused for a name that is no environment, no Git
+branch and no database: `pondra branch NAME` starts one.
+
+### From SQL
+
+A project in the workspace is planned and applied by two calls. `CALL plan('shop', env => 'prod')` answers rows of
+`mark`, `change`, `kind`, `name` and `what`. `change` is `create`, `alter`, `replace`, `rebuild`, `migrate`, `record` (a
+migration that a new database is marked as having run), `seed`, `drop`, `keep` or `refuse`.
+`CALL apply('shop', env => 'prod', test => true)` applies it.
+
+`pondra.applies` lists every apply, with its commit and its plan, and the caller's `kind`, `tag`, CI `run`, `change`
+reference and `reason` where it gave them. A statement that an apply replaced after a change by hand is kept there
+(`replaced`), so a hand version is never lost.
 
 ## pondra server
 
 `pondra server` keeps a node running on this machine: it starts at boot, starts again when it
 stops, and stops cleanly. The system's own manager runs it: systemd on Linux, launchd on macOS, and
-Windows's service manager on Windows. The [deploy guide](/pondra/guides/deploy/#as-a-service-on-one-machine)
+Windows's service manager on Windows. [Run as a system service](/pondra/guides/service/)
 shows the steps. `pondra service` still works as another name for it.
 
 | Command | Does |
@@ -577,5 +655,8 @@ pondra catalog --dir shell-lake t/ | cut -c1-40
 ```
 
 ```text
-t/orders {"columns":[["am
+t/orders {"list":[[["id","Int64"],["amou
+t/pondra$audit {"list":[[["at","Timestam
+t/pondra$history {"list":[[["at","Timest
+t/pondra$monitors {"list":[[["table_name
 ```

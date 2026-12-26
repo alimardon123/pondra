@@ -1,0 +1,217 @@
+---
+title: Limit which rows a user sees
+description: Put a condition on a grant, and each reader gets only the rows it holds for.
+---
+
+A grant can hold some rows of a table only: those where its condition is true. Each reader then reads, and changes,
+only the rows its grants hold. The table, the other grants and the queries stay as they are.
+
+| You want | Write |
+|---|---|
+| the rows with one value, such as one region | [`GRANT SELECT … WHERE region = 'eu'`](#read-some-rows) |
+| each user's own rows | [`WHERE owner = current_user`](#read-some-rows) |
+| rows for every member of a role | [`WHERE array_has_any(groups, current_roles())`](#what-a-condition-may-use) |
+| changes only to the rows they hold | [`GRANT UPDATE … WHERE`](#limit-what-a-writer-changes) |
+| inserts only of the rows they hold | [`GRANT INSERT … WHERE`](#limit-what-a-writer-adds) |
+
+The examples sign in to a node that asks for a token, as the [security guide](/pondra/guides/security/) does. Start it
+first. Its admin token makes the table and the grants:
+
+```bash
+# Make the admin token, in a file
+cat > tokens.env <<EOF
+export PONDRA_ADMIN_TOKEN=$(
+  python3 -c "import secrets; print(secrets.token_urlsafe(16))"
+)
+EOF
+
+# Start a node that asks for it, and wait until it answers
+. ./tokens.env
+nohup pondra serve rows-lake --addr 127.0.0.1:8086 > rows.log 2>&1 &
+echo $! > rows.pid
+until curl -sf localhost:8086/stats > /dev/null; do sleep 0.3; done
+```
+
+The examples use a table of rows by region. Each row has an owner, the person who looks after it:
+
+```python
+import re
+import pondra
+
+# The admin's connection, with the token from the file
+token = re.search(r"PONDRA_ADMIN_TOKEN=(\S+)", open("tokens.env").read())[1]
+admin = pondra.connect("http://localhost:8086", token=token)
+
+# Orders by region, each with its owner
+admin.sql("CREATE TABLE regional (id BIGINT, region VARCHAR, owner VARCHAR)")
+admin.sql(
+    "INSERT INTO regional VALUES "
+    "(1, 'eu', 'bob'), (2, 'us', 'ann'), (3, 'us', 'bob')"
+)
+
+# Ann is a user in the staff role
+admin.sql("CREATE ROLE staff")
+admin.sql("CREATE USER ann PASSWORD 'correct-horse-battery'")
+admin.sql("GRANT staff TO ann")
+ann = pondra.connect(
+    "http://localhost:8086", user="ann", password="correct-horse-battery"
+)
+
+def attempt_as(db, sql):
+    try:
+        # A query runs when its rows are asked for
+        getattr(db.sql(sql), "rows", list)()
+        return "ran"
+    except Exception as e:
+        # The message, without the HTTP status
+        return str(e).split(" (GRANT")[0].split(": ", 1)[1]
+
+# What the table holds
+admin.sql("SELECT * FROM regional ORDER BY id").rows()
+```
+
+```text
+[{'id': 1, 'region': 'eu', 'owner': 'bob'}, {'id': 2, 'region': 'us', 'owner': 'ann'}, {'id': 3, 'region': 'us', 'owner': 'bob'}]
+```
+
+## Read some rows
+
+`GRANT SELECT … WHERE` gives the right on the rows where the condition holds. Staff may read the European orders, and
+the orders they own:
+
+**When to use it:** a team reads its own region, and each person reads the orders they look after.
+
+```python
+# Staff read the European orders, and the orders their user owns
+admin.sql("GRANT SELECT ON regional TO staff WHERE region = 'eu'")
+admin.sql("GRANT SELECT ON regional TO staff WHERE owner = current_user")
+
+# Ann's rows, before and after a revoke
+print(ann.sql("SELECT id FROM regional ORDER BY id").rows())
+admin.sql("REVOKE SELECT ON regional FROM staff WHERE region = 'eu'")
+ann.sql("SELECT id FROM regional ORDER BY id").rows()
+```
+
+```text
+[{'id': 1}, {'id': 2}]
+[{'id': 2}]
+```
+
+`REVOKE … WHERE` takes back only the grant of that condition, and it is refused (`42704`) when no grant has that
+condition. Without a `WHERE`, `REVOKE` takes back every grant of the right. A reader's grants on one table add up: the
+rows any of their conditions holds for. A grant with no condition gives every row, so one such grant shows the whole
+table. Columns add up apart from rows, as in Postgres: a grant of other columns with no condition shows every row of
+those columns.
+
+## What a condition may use
+
+A condition reads its own row only. It may use the table's columns, literals, immutable functions, `current_user` (or
+`current_role` or `session_user`), which is whoever reads, and `current_roles()`, the reader's roles, direct and
+inherited, as an array of their names. One grant then serves every group:
+
+```sql norun
+-- Docs in any of the reader's groups
+GRANT SELECT ON docs TO staff WHERE array_has_any(groups, current_roles());
+
+-- Docs in one group only
+GRANT SELECT ON docs TO staff WHERE 'finance' = ANY(current_roles());
+```
+
+A role granted or taken away counts at the reader's next statement. A condition can't hold a subquery, an aggregate, a
+window, a parameter, or a function that answers differently each time, such as `random()` or `now()`. The condition
+is checked when it is granted, and kept as written. `pondra.grants` shows it, in the `rows` column.
+
+A condition is for a table. It is refused on a view, on a schema, and on every table at once. `GRANT ALL … WHERE` gives
+each of SELECT, INSERT, UPDATE and DELETE that condition.
+
+## Limit what a writer changes
+
+`UPDATE`, `DELETE` and `MERGE` change only the rows a writer's grant holds. A row it doesn't hold is left as it is,
+with no error. Here ann owns row 2, and may change only that one:
+
+```python
+# Ann may change the rows they own, and no others
+admin.sql("GRANT UPDATE ON regional TO staff WHERE owner = current_user")
+
+# Row 3 is bob's: the update finds none of it, and leaves it alone
+ann.sql("UPDATE regional SET region = 'eu' WHERE id = 2 OR id = 3")
+admin.sql("SELECT id, region, owner FROM regional ORDER BY id").rows()
+```
+
+```text
+[{'id': 1, 'region': 'eu', 'owner': 'bob'}, {'id': 2, 'region': 'eu', 'owner': 'ann'}, {'id': 3, 'region': 'us', 'owner': 'bob'}]
+```
+
+An `UPDATE` whose new version the writer's filter doesn't hold is refused with `42501`, as Postgres's `WITH CHECK` does.
+So is one whose new version its read filter doesn't hold. No write moves a row out of what its writer may read.
+
+`UPDATE` and `DELETE` take their own condition too, from `GRANT UPDATE … WHERE`. A change touches only the rows that both
+the read condition and that one hold, and leaves the others as they are, as Postgres's policy `USING` does. A `MERGE`'s
+`UPDATE` and `DELETE` clauses keep their own conditions. A subquery of the same table in the statement reads those rows
+too. A `MERGE` that inserts a key a hidden row holds is refused with `23505`, as any taken key is, so the hidden row isn't
+replaced.
+
+## Limit what a writer adds
+
+`GRANT INSERT … WHERE` says which rows a writer may add. Every row an `INSERT` proposes must meet the condition, or the
+whole statement is refused with `42501` and writes nothing:
+
+```python
+# Ann may add rows that they own
+admin.sql("GRANT INSERT ON regional TO staff WHERE owner = current_user")
+
+# A row for bob is refused, and so is the whole statement
+print(attempt_as(ann, "INSERT INTO regional VALUES (4, 'eu', 'bob')"))
+```
+
+```text
+new row violates the filter on regional's rows of your INSERT grant
+```
+
+A load writes rows in bulk: `COPY FROM STDIN`, Arrow Flight, Kafka, an Iceberg engine's commit and the HTTP `/insert`.
+Those don't check each row, so a writer with an insert filter is refused them, and the error names SQL's `INSERT`. A load
+that replaces the rows of a keyed table is refused to every writer a filter holds.
+
+Upserts follow the key. `ON CONFLICT DO NOTHING` skips a row whose key a hidden row holds. `DO UPDATE` is refused with
+`42501` whatever its `WHERE`, because the node never runs a writer's expression on a row the writer can't read.
+
+An `INSERT` into a merge table is refused to a writer a filter holds, since its rows add up by key as
+they are read.
+
+## What a reader can't see
+
+Rows a reader may not see never reach its query. Counts, sums and joins are of its rows only, and a condition that would
+fail on a hidden row never fails the query. `EXPLAIN` shows that a filter is there, without showing it. The planner's
+counts of a filtered table are unknown to its reader.
+
+Some answers read the table whole, and are refused to a reader with a filter, saying to read it with `SELECT`: a
+Kafka consume, `/watch`, `/lookup`, a Flight log and a table read by another engine through the Iceberg catalog.
+
+One place shows more than the filter. A materialized view's rows that its expectations left out are kept in
+[`pondra.rejects`](/pondra/sql/system-tables/#flows-and-checks), with every column. `SELECT` on all of the view shows
+them too: a view of `CHECK (region = 'EU') ON VIOLATION DROP ROW` shows its readers every non-EU row. So grant such a
+view with care.
+
+`CREATE POLICY` and `ALTER TABLE … ROW LEVEL SECURITY` are refused, with a note of this. A table that no grant filters
+is read whole by whoever may read it, so there is nothing to switch on.
+
+## Good to know
+
+- **A grant's rows add up.** A reader's grants on one table give the rows any of their filters holds for. Columns add up
+  apart from rows, as in Postgres.
+- **A write to another database's table is refused under a filter.** A write to `lake.notes`, attached or on the same
+  server, is refused (`0A000`) when a grant here filters its rows, and nothing is written. Grant the writer in that
+  database instead. An agent's writes to its own branch are the exception: [limits](/pondra/guides/quotas/#send-writes-to-a-branch)
+  says how those are checked.
+
+## Related
+
+- [Users, roles and grants](/pondra/guides/users/): the rights a grant gives, and the roles that hold them.
+- [CREATE USER, ROLE and GRANT](/pondra/sql/grant/): every grant, with its syntax and the rows of `pondra.grants`.
+- [Turn on sign-in and TLS](/pondra/guides/security/): the tokens that sign a user in at every door.
+- [Read the audit log](/pondra/guides/audit-log/): the refusals each filter causes.
+
+```bash
+# Stop the node when you're done
+kill $(cat rows.pid)
+```

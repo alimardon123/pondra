@@ -1,11 +1,11 @@
 ---
-title: Performance
-description: What Pondra measured against DuckDB, Spark, Flink, Feldera, Fluss and others, when and on what machine, and how to measure it yourself.
+title: How fast it is
+description: Every measurement, with its machine, its date and how to repeat it.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
 
-Each number here says when it was measured and on what machine. Read them as ratios and shapes: your
+Pondra beside DuckDB, Polars, Spark, Flink, Feldera, Fluss and ClickHouse. Each number says when it was measured and on what machine. Read them as ratios and shapes: your
 hardware will give other times. Where another engine is ahead, the page says so.
 
 ## How the numbers were taken
@@ -122,9 +122,9 @@ as a view, with 1.8 GB of memory at most. Flink 2.3's CEP library found the same
 3.7 GB.
 
 Flink has timers and Top-N by event time, which Pondra doesn't have. See
-[Pondra compared](/pondra/concepts/compared/).
+[Compared with other tools](/pondra/concepts/compared/).
 
-## Ingest and serving
+## Loading and serving
 
 **Against Apache Fluss 1.0**, each on one machine through its own Python client (October):
 

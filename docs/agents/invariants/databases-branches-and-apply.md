@@ -219,3 +219,17 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    an_edited_migration_is_refused_by_name`, `a_renamed_migration_is_recorded_under_its_new_name_and_not_run`,
    `two_alike_files_take_one_old_name_each_and_a_copy_beside_the_old_one_runs`, `a_migration_sorting_before_one_that_ran_is_refused_unless_a_clone_never_ran_it`,
    `two_pending_migrations_apply_in_one_go`, `a_rename_moves_its_run_and_keeps_its_time`; `tools/project_check.py`.
+596. **A database that waits for an approval runs only a plan an APPROVE holder accepted, judged by its leader in the claim's own
+   commit** (`applies::keep`, `applies::kept`, `apply::approve`, `apply::protected_right`, ADR-135): an apply on an `approval` database
+   that changes something is kept as `pa/<id>` with its files as one object, and its answer is `waiting`. A claim is refused unless its
+   plan is kept and approved, of the same project and the same `after`, or its kind is `emergency` (whoever runs the nodes, with a reason).
+   The record's approval is copied from the kept plan, never from what the caller sent. The claim's commit checks the plan, writes the
+   record and deletes every kept plan (each has an older `after` now), so two claims of one approved plan have one winner. A plan's id
+   covers its files, environment, prune and secrets' hashes, so a changed value, test or secret needs a new approval. An approval is spent
+   by the claim that uses it, whether the apply then succeeds. A superuser without APPROVE is refused, as without APPLY on a protected
+   database; whoever runs the nodes and an open lake pass. A kept plan's files are refused by `GET /files/…` and `files('…')` to who may
+   not see code (42501). `cargo test --lib an_approval_database_runs_only_the_plan_an_approver_accepted`,
+   `a_plan_is_kept_and_approved_only_while_its_apply_is_the_newest`, `an_applier_approves_its_own_plan_only_when_self_approval_allows_it`,
+   `an_emergency_and_nothing_to_change_pass_without_an_approval`, `a_protected_right_is_held_or_run_by_the_nodes_or_open`,
+   `a_kept_plans_files_are_shown_to_who_may_see_code_only`, `approve_is_a_database_right_that_reads_no_rows`; `tools/project_check.py`
+   (section "approval").

@@ -223,6 +223,10 @@ pub struct Slice {
     pub whole: Vec<(String, TableMeta)>,
     #[serde(default)]
     pub upto: u64,
+    /// The lake's append tables it reads, whole or sliced, as the coordinator found them once `upto` was fixed (`Stood`). A table
+    /// not among them (a coordinator from before slices said so) is asked of the member's own catalog, as every read is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stood: Vec<Stood>,
     /// The coordinator's partitions per query: every node plans with as many, whatever its cores,
     /// or their plans' exchanges wouldn't line up.
     #[serde(default)]
@@ -255,6 +259,25 @@ pub struct Slice {
     pub tree: Option<crate::context::Parsed>,
 }
 
+/// Which table a name was as its statement was spread, and its `$deleted` then (`query::stands`): by the time a member reads its part, the
+/// name may be another table's (a view replaced), whose `$deleted` holds none of the old rows of the files dealt.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Stood {
+    table: String,
+    of: crate::store::Itself,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deleted: Option<TableMeta>,
+}
+
+/// Each of `tables` that is an append table of the lake, as it stands now that how far the log goes is fixed (`Slice::stood`).
+async fn stood(lake: &Lake, tables: impl Iterator<Item = (&String, &TableMeta)>) -> Result<Vec<Stood>> {
+    let mut out = vec![];
+    for (t, meta) in tables.filter(|(_, m)| m.key.is_empty() && m.ext.is_none()) {
+        out.push(Stood { table: t.clone(), of: meta.itself(t), deleted: crate::query::stands(lake, t, meta).await?.map(Arc::unwrap_or_clone) });
+    }
+    Ok(out)
+}
+
 /// A statement's start, for its slices (`Slice::began`).
 fn now_us() -> i64 { crate::clock::wall_us() as i64 }
 
@@ -263,8 +286,11 @@ impl Slice {
     /// `tables` dealt yet: under an id of its own (the folder every node spills its results into), with what every node
     /// must plan alike: this one's partitions, the facts it plans with (`learned.rs`), the statement's start and the session's time zone.
     fn of(lake: &Lake, sql: &str, tables: &[String], ext: &[(String, TableMeta)], upto: u64) -> Slice {
-        Slice { sql: sql.into(), parts: vec![], shuffle: None, id: uuid::Uuid::new_v4().to_string(), whole: vec![], upto, partitions: lake.partitions(), ext: ext.to_vec(), learned: crate::learned::of(tables), analyze: false, began: now_us(), own: false, zone: crate::set::zone(), tree: None }
+        Slice { sql: sql.into(), parts: vec![], shuffle: None, id: uuid::Uuid::new_v4().to_string(), whole: vec![], upto, stood: vec![], partitions: lake.partitions(), ext: ext.to_vec(), learned: crate::learned::of(tables), analyze: false, began: now_us(), own: false, zone: crate::set::zone(), tree: None }
     }
+
+    /// What its coordinator said of `table` (`stood`): its `$deleted`, or that it had none.
+    fn known(&self, table: &str) -> Option<Option<Arc<TableMeta>>> { self.stood.iter().find(|s| s.table == table).map(|s| s.deleted.clone().map(Arc::new)) }
 
     fn job(&self) -> String {
         self.shuffle.as_ref().map_or_else(|| self.id.clone(), |sh| sh.id.clone())
@@ -528,6 +554,7 @@ async fn shares(lake: &Lake, nodes: &[String], sql: &str, tree: Option<&crate::c
     let parts = deal(lake, &m.meta, &m.main, nodes.len()).await?;
     let whole = whole(lake, &m.tables, &[&m.main], scope).await?; // (before how far the log goes is read)
     let slice = Slice { whole, analyze, own: scope.nodes_own(), tree: tree.cloned(), ..Slice::of(lake, sql, &m.tables, &m.ext, lake.visible()) };
+    let slice = Slice { stood: stood(lake, [(&m.main, &m.meta)].into_iter().chain(slice.whole.iter().map(|(t, w)| (t, w)))).await?, ..slice };
     Ok(parts.into_iter().map(|p| Slice { parts: vec![p], ..slice.clone() }).collect())
 }
 
@@ -713,6 +740,7 @@ async fn writers<'a>(lake: &Lake, over: &'a Over, me: &str, sql: &str, as_of: Op
     let mine = nodes.iter().position(|n| n == me).context("not a member")?;
     let whole = whole(lake, &tables, &[&main], scope).await?; // (before how far the log goes is read)
     let slice = Slice { whole, own: scope.nodes_own(), ..Slice::of(lake, sql, &tables, &ext, as_of.unwrap_or_else(|| lake.visible())) };
+    let slice = Slice { stood: stood(lake, [(&main, &meta)].into_iter().chain(slice.whole.iter().map(|(t, w)| (t, w)))).await?, ..slice };
     let of = |p: Part| Slice { parts: vec![p], ..slice.clone() };
     let mut shares: Vec<(&str, Slice)> = nodes.iter().map(String::as_str).zip(deal(lake, &meta, &main, nodes.len()).await?.into_iter().map(of)).collect();
     let (_, plan) = plan(lake, &shares[mine].1, scope).await?;
@@ -977,7 +1005,7 @@ pub(crate) async fn whole_of(lake: &Lake, p: &Part, scope: &crate::rights::Scope
         Some(ptr) => {
             // (a table dropped and made again since the deal: its folder is another, and its parts are not its own)
             if !ptr.starts_with(&format!("data/{}/", entry.folder(&p.table))) {
-                return Err(crate::codes::coded("40001", format!("{} changed while the statement read it: run it again", p.table)));
+                return Err(crate::query::gone_since(&p.table));
             }
             crate::table_formats::at_pointer(lake, &p.table, &entry, ptr, scope).await
         }
@@ -1001,6 +1029,34 @@ pub(crate) async fn part_rows(lake: &Lake, sql: &str, part: Part, scope: &crate:
     let s = Slice { parts: vec![part], partitions: 2, ..Slice::of(lake, sql, &tables, &ext, lake.visible()) };
     let (ctx, plan) = plan(lake, &s, scope).await?;
     Ok(datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?)
+}
+
+/// The rows of `sql` as `n` members read them: each its part of the biggest append table and the first the log's, dealt as `query` deals
+/// them, with `between` before the members plan their parts (`planned` false), or after they planned and before they read.
+#[cfg(test)]
+pub(crate) async fn dealt_rows(lake: &Lake, sql: &str, n: usize, planned: bool, between: impl std::future::Future<Output = ()>, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
+    let nodes: Vec<String> = (0..n).map(|i| format!("n{i}")).collect();
+    let main = sliced(lake, n, sql, None, true, scope).await?.map_err(|why| anyhow::anyhow!("not spread: {why}"))?;
+    let mut slices = shares(lake, &nodes, sql, None, false, &main, scope).await?;
+    slices.push(Slice { parts: vec![Part { table: main.main.clone(), tail: Some((main.meta.tiered, slices[0].upto)), purged: main.meta.purged(), ..Default::default() }], ..slices[0].clone() });
+    // (as a member gets each)
+    let slices = slices.iter().map(|s| Ok(serde_json::from_str(&serde_json::to_string(s)?)?)).collect::<Result<Vec<Slice>>>()?;
+    let mut between = Some(between);
+    if let Some(between) = between.take_if(|_| !planned) {
+        between.await;
+    }
+    let mut plans = vec![];
+    for s in &slices {
+        plans.push(plan(lake, s, scope).await?);
+    }
+    if let Some(between) = between {
+        between.await;
+    }
+    let mut rows = vec![];
+    for (ctx, plan) in plans {
+        rows.extend(datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?);
+    }
+    Ok(rows)
 }
 
 /// The tables of this lake a query reads that aren't sliced, as this node sees them now.
@@ -1355,7 +1411,7 @@ async fn shared_body(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Re
     {
         for (t, meta) in &s.whole {
             let meta = Arc::new(sys(meta.clone()));
-            let mut inner = crate::query::named(crate::query::table_view_once(lake, &ctx, t, meta.clone(), Some(s.upto), scope).await?, &meta, deleted)?;
+            let mut inner = crate::query::named(crate::query::table_view_once(lake, &ctx, t, meta.clone(), Some(s.upto), s.known(t), scope).await?, &meta, deleted)?;
             if let Some(h) = &meta.history {
                 inner = crate::views::history_view(&ctx, inner, h, sys_cols).await?; // (as `session_for` reads it)
             }
@@ -1397,6 +1453,13 @@ async fn shared_body(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Re
         // The whole table's facts (its schema, manifests, ranges and statistics), not this slice's: every node has to plan
         // the query alike. A table of the lake is the catalog's entry (kept per version); an ext table's is made here.
         let whole: Arc<TableMeta> = whole_of(lake, p, scope).await?;
+        if s.stood.iter().any(|x| x.table == p.table && x.of != whole.itself(&p.table)) {
+            return Err(crate::query::gone_since(&p.table)); // (its columns and ranges are another table's: the query runs where it was asked)
+        }
+        let deleted_rows = match s.known(&p.table) {
+            Some(known) => known,
+            None => crate::query::stands(lake, &p.table, &whole).await?,
+        };
         let facts = match crate::ext_names::is(&p.table) {
             true => Arc::new(crate::query::facts_once(lake, &whole, sys_cols).await?),
             false => crate::query::facts(lake, &whole, sys_cols).await?,
@@ -1410,7 +1473,7 @@ async fn shared_body(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Re
         let purges = if p.purged > 0 { vec![(p.purged, 0)] } else { vec![] };
         // (a range's column is a stored name, as the files and the slice's scan know it: `ranges::named`)
         let meta = Arc::new({ let mut entry = (*base).clone(); entry.files = p.files.clone(); entry.tiered = after; entry.purges = purges; entry });
-        let pruned = Pruned { lake: lake.arc(), name: p.table.clone(), meta: meta.clone(), facts, manifests: Some(p.manifests.clone()), upto: Some(upto), at: Some(s.upto), share, range: p.range.clone(), own: Default::default(), scope: scope.clone(), deleted: None, splits: (!p.splits.is_empty()).then(|| p.splits.clone()), logged };
+        let pruned = Pruned { lake: lake.arc(), name: p.table.clone(), meta: meta.clone(), facts, manifests: Some(p.manifests.clone()), upto: Some(upto), at: Some(s.upto), share, range: p.range.clone(), own: Default::default(), scope: scope.clone(), deleted: deleted_rows, splits: (!p.splits.is_empty()).then(|| p.splits.clone()), logged };
         let table = crate::query::named(Arc::new(pruned), &meta, deleted)?;
         ctx.deregister_table(table_ref(&p.table))?;
         ctx.register_table(table_ref(&p.table), table)?;
@@ -1634,7 +1697,8 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tree
         }
         let sliced: Vec<&str> = slices[mine].parts.iter().map(|p| p.table.as_str()).collect();
         let whole = whole(lake, tables, &sliced, scope).await?;
-        slices.iter_mut().for_each(|s| s.whole = whole.clone());
+        let stood = stood(lake, big.iter().chain(&whole).map(|(t, m)| (t, m))).await?;
+        slices.iter_mut().for_each(|s| (s.whole, s.stood) = (whole.clone(), stood.clone()));
         // The members plan their parts while this node plans its own (`opens_early`): a plan is on the way of every spread query,
         // 20 to 120 ms of CPU for TPC-DS's at SF10 (local, 12-06).
         let early = opens_early(lake, sql, guard.is_none(), write.is_some());
@@ -2986,8 +3050,7 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
             Some(Whole)
         }
         "SortExec" | "SortExec(TopK)" | "GlobalLimitExec" => (one? == Whole).then_some(Whole),
-        // (a ranking's top K of each partition, `optimize::LoneRanking`, keeps them as its window does: each partition's rows on one node)
-        "BoundedWindowAggExec" | "WindowAggExec" | "PartitionedTopKExec" => match single {
+        "BoundedWindowAggExec" | "WindowAggExec" => match single {
             true => (one? == Whole).then_some(Whole), // (a window over all rows)
             false => matches!(one?, Keyed | Whole).then_some(one?),
         },
@@ -3003,7 +3066,7 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
 /// all; one this list doesn't know keeps the lost part whole on one stand-in, which is only slower. Not `order_sensitivity()`:
 /// DataFusion 55's says every aggregate without an ORDER BY is insensitive, `array_agg` included. DOUBLE sums are order-free
 /// here (`fsum.rs`, `fvar.rs`); a DISTINCT one isn't. A top K or a limit carries a `fetch()` (`SortExec(TopK)`, a coalesce
-/// with one), which is what keeps it off the list; `PartitionedTopKExec` reports none, but it isn't on the list either.
+/// with one), which is what keeps it off the list.
 fn by_rows(p: &Arc<dyn ExecutionPlan>) -> bool {
     if matches!(p.name(), "ShareExec" | "WholeExec") {
         return true;
@@ -5498,26 +5561,6 @@ mod tests {
         let mut exchanges = vec![];
         assert_eq!(spread(&p, &mut exchanges), Some(Spread::Keyed));
         assert!(at(&exchanges, &p).is_some(), "past a join of two shuffled sides: sent");
-    }
-
-    /// A ranking's top K of each partition (`optimize::LoneRanking`) spreads as a window over its partitions does: each
-    /// node keeps the top K of the partitions sent to it, by key. Over rows not sent by key, a partition's rows are on
-    /// every node, and it doesn't. TPC-DS q67 ran on one node with it, its top K refused (GCP 12-12d).
-    #[test]
-    fn a_rankings_top_k_of_each_partition_spreads_as_its_window_does() {
-        use datafusion::arrow::compute::SortOptions;
-        use datafusion::arrow::datatypes::{DataType, Field, Schema};
-        use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
-        use datafusion::physical_plan::{empty::EmptyExec, expressions::Column, repartition::RepartitionExec};
-        use datafusion::physical_plan::sorts::partitioned_topk::{PartitionedTopKExec, WindowFnKind};
-        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true), Field::new("v", DataType::Int64, true)]));
-        let col = |name: &str, at: usize| Arc::new(Column::new(name, at)) as Arc<dyn datafusion::physical_plan::PhysicalExpr>;
-        let sales = Arc::new(ShareExec::new(Arc::new(EmptyExec::new(schema.clone()).with_partitions(2)), "store_sales", 4_000_000, None, None).unwrap()) as Arc<dyn ExecutionPlan>;
-        let order = || LexOrdering::new([PhysicalSortExpr::new_default(col("k", 0)), PhysicalSortExpr::new(col("v", 1), SortOptions { descending: true, nulls_first: true })]).unwrap();
-        let top = |input: Arc<dyn ExecutionPlan>| Arc::new(PartitionedTopKExec::try_new(input, order(), 1, 100, WindowFnKind::Rank).unwrap()) as Arc<dyn ExecutionPlan>;
-        let keyed = Arc::new(RepartitionExec::try_new(sales.clone(), Partitioning::Hash(vec![col("k", 0)], 4)).unwrap()) as Arc<dyn ExecutionPlan>;
-        assert_eq!(spread(&top(keyed), &mut vec![]), Some(Spread::Keyed), "over its rows sent by key");
-        assert_eq!(spread(&top(sales), &mut vec![]), None, "over each node's share as it is");
     }
 
     /// A lost member's parts cut into shares (`dealt_again`): each file, split and manifest of a table dealt by size is in exactly

@@ -1,0 +1,180 @@
+---
+title: Read the audit log
+description: Who did what, when, and from where.
+---
+
+`pondra.audit` is the lake's record of who did what, through which door, from which address, and what came of it.
+It keeps the changes and the refusals alike. Only a superuser reads it.
+
+**When to use it:** someone asks who changed a user or a grant, or why a query was refused.
+
+The examples start a node with every class of the log on, and sign a user in to try a query it may not run:
+
+```bash
+# Make the admin token, in a file
+cat > tokens.env <<EOF
+export PONDRA_ADMIN_TOKEN=$(
+  python3 -c "import secrets; print(secrets.token_urlsafe(16))"
+)
+EOF
+
+# Start a node that keeps every class of the log, and wait until it answers
+. ./tokens.env
+PONDRA_AUDIT=all nohup pondra serve audit-lake --addr 127.0.0.1:8086 \
+  > audit.log 2>&1 &
+echo $! > audit.pid
+until curl -sf localhost:8086/stats > /dev/null; do sleep 0.3; done
+```
+
+```python
+import re
+import pondra
+
+# The admin's connection, with the token from the file
+token = re.search(r"PONDRA_ADMIN_TOKEN=(\S+)", open("tokens.env").read())[1]
+admin = pondra.connect("http://localhost:8086", token=token)
+
+# A table, a user, and a row the user can't read
+admin.sql("CREATE TABLE notes (id BIGINT, body VARCHAR)")
+admin.sql("CREATE USER ann PASSWORD 'correct-horse-battery'")
+admin.sql("INSERT INTO notes VALUES (1, 'first')")
+ann = pondra.connect(
+    "http://localhost:8086", user="ann", password="correct-horse-battery"
+)
+
+# Ann's read has no grant, so it is refused and logged
+try:
+    ann.sql("SELECT * FROM notes").rows()
+except RuntimeError as error:
+    print(str(error).split(": ", 1)[1])
+```
+
+```text
+table 'audit-lake.public.notes' not found
+```
+
+## Turn it on
+
+`PONDRA_AUDIT` says which classes the log keeps, as pgaudit does. It is set where the node starts, beside the other
+settings. The default is `role,ddl,function`, and a refusal is kept whatever the classes are.
+
+| Class | Keeps |
+|---|---|
+| `role` | every change to users, roles, grants, tokens and secrets |
+| `ddl` | every other change to what exists: tables, views, schemas |
+| `function` | every procedure call and `DO` block |
+| `write` | the rows written |
+| `read` | the queries |
+| `misc` | `SET` and `BEGIN` |
+| `all` | every class above |
+| `off` | none of them. Refusals are still kept |
+
+A protected database keeps every row write too, unless the log is `off`. Its rows change outside an apply, so each
+change is kept. [Projects](/pondra/guides/deploy-from-ci/#protect-production) says what protection is.
+
+## What is recorded
+
+Each row holds the time (`at`), the user, the door, the address it came from (`from`), the class, the statement, its
+outcome, the error message (`message`), how long it took (`ms`) and the node that wrote it. A statement that makes a
+user, a token or a secret keeps its quoted values as `'***'`, so the log holds no password or key:
+
+```python
+import time
+
+# The log takes each statement's row a moment after it runs
+time.sleep(1)
+
+# Ann's rows, and the statements that make users
+admin.sql("""
+    SELECT "user", class, outcome, statement
+    FROM pondra.audit
+    WHERE "user" = 'ann' OR statement LIKE 'CREATE USER%'
+    ORDER BY statement
+""").rows()
+```
+
+```text
+[{'user': 'admin', 'class': 'role', 'outcome': 'ok', 'statement': "CREATE USER ann PASSWORD '***'"}, {'user': 'ann', 'class': 'read', 'outcome': 'refused', 'statement': 'SELECT * FROM notes'}]
+```
+
+A row is written a moment after its statement runs, so a query made at once may not find that statement yet. A sign-in
+that fails is kept as a refusal. A token sent as a password signs in its own user under any name, and the log
+names both: `a token signed in svc under the name anyone`. A refusal that names one of the lake's users is always
+kept. One that names none of them, or no user at all, is kept up to 60 a minute from one client (an IPv6 client's
+/64). Past that, a row says how many weren't kept, once the minute has ended.
+
+Requests at the [sharing door](/pondra/guides/sharing/) are rows of the log as well, refusals too.
+
+## Ask it
+
+`pondra.audit` is a table, so a query asks it what a question needs. Only a superuser may read it. A user who isn't
+one is refused:
+
+```python
+try:
+    ann.sql("SELECT count(*) AS n FROM pondra.audit").rows()
+except RuntimeError as error:
+    print(str(error).split(": ", 1)[1])
+```
+
+```text
+permission denied: pondra.audit is the superusers'
+```
+
+The rows that a question needs are a `WHERE` away. A refusal is found by its outcome, and a door by its name:
+
+```python
+# The refusals, by the door they came through, once the log has them
+time.sleep(1)
+admin.sql("""
+    SELECT door, count(*) AS refused
+    FROM pondra.audit
+    WHERE outcome = 'refused'
+    GROUP BY door
+    ORDER BY door
+""").rows()
+```
+
+```text
+[{'door': 'http', 'refused': 2}]
+```
+
+## Send it elsewhere
+
+The log keeps its rows for 90 days. To keep some longer, copy them into a table of your own. A table keeps its rows as
+long as you keep the table. A [task](/pondra/guides/tasks/) can run the copy on a schedule:
+
+```python
+# A table of the log's rows, for longer than the log keeps them
+admin.sql("CREATE TABLE audit_copy AS SELECT * FROM pondra.audit")
+
+# The copy holds the rows
+admin.sql("SELECT count(*) > 0 AS kept FROM audit_copy").rows()
+```
+
+```text
+[{'kept': True}]
+```
+
+## How long it stays
+
+Rows are kept for 90 days. `PONDRA_AUDIT_DAYS` sets that number, and the node reads it when the log is first made. A
+later change of it doesn't reach a log that already exists.
+
+## Good to know
+
+- **Only a superuser reads the log.** The admin token is one. A user who isn't a superuser gets `403`.
+- **Refusals are always kept.** A user's refused statement is logged even when `PONDRA_AUDIT` is `off`.
+- **Passwords, tokens and secrets are never kept in clear.** Their quoted values are `'***'`.
+
+## Related
+
+- [Environment variables](/pondra/reference/environment/): `PONDRA_AUDIT` and `PONDRA_AUDIT_DAYS`, with their defaults.
+- [System columns and tables](/pondra/sql/system-tables/): every column of `pondra.audit`, and the other tables of the lake.
+- [Users, roles and grants](/pondra/guides/users/): the changes the log records most often.
+- [Turn on sign-in and TLS](/pondra/guides/security/): the tokens whose use the log names.
+
+```bash
+# Stop the node when you're done
+kill $(cat audit.pid)
+```

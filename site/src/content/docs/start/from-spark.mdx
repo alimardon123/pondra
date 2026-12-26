@@ -1,0 +1,227 @@
+---
+title: Coming from Spark
+description: Keep your PySpark job and Spark SQL, change its imports, and see what Pondra answers differently and what it leaves out.
+setup: |
+  DROP MATERIALIZED VIEW IF EXISTS sales_by_item;
+  DROP TABLE IF EXISTS customers;
+  DROP TABLE IF EXISTS orders;
+  CREATE TABLE orders (
+    id    BIGINT,
+    user  VARCHAR,
+    item  VARCHAR,
+    qty   INT,
+    price DOUBLE
+  );
+  INSERT INTO orders VALUES
+    (1, 'ann', 'tea', 2, 3.5),
+    (2, 'bob', 'cake', 1, 4.5),
+    (3, 'ann', 'tea', 1, 3.5),
+    (4, 'cy', 'coffee', 3, 3.0)
+---
+
+If you know Spark, most of your job already runs on Pondra. Pondra's `pondra.spark` has PySpark's names,
+and each one runs as one SQL statement on a node: no JVM, no cluster, and no Spark to install. This page
+shows what to change, what answers the same, and what answers differently. The
+[PySpark guide](/pondra/guides/pyspark/) runs a whole job, and the [PySpark names](/pondra/reference/pyspark/)
+list every name.
+
+The examples read these four orders:
+
+```sql
+-- Four orders, with the quantity and price of each
+SELECT * FROM orders ORDER BY id;
+```
+
+```text
++----+------+--------+-----+-------+
+| id | user | item   | qty | price |
++----+------+--------+-----+-------+
+| 1  | ann  | tea    | 2   | 3.5   |
+| 2  | bob  | cake   | 1   | 4.5   |
+| 3  | ann  | tea    | 1   | 3.5   |
+| 4  | cy   | coffee | 3   | 3.0   |
++----+------+--------+-----+-------+
+```
+
+## Change the imports
+
+Replace PySpark's import with Pondra's, and connect to a node. The rest of your code stays as it is.
+
+```python
+# Was: from pyspark.sql import SparkSession, functions as F, Window
+from pondra.spark import SparkSession, functions as F, Window
+
+# Was: SparkSession.builder.master("local[*]").getOrCreate()
+spark = SparkSession.builder.remote("pondra://localhost:8080").getOrCreate()
+
+# Spend per user, biggest first
+top = (
+    spark.table("orders")
+    .withColumn("total", F.col("qty") * F.col("price"))
+    .groupBy("user")
+    .agg(F.sum("total").alias("spent"), F.count("*").alias("n"))
+    .orderBy(F.desc("spent"))
+)
+top.show()
+```
+
+```text
++----+-------+---+
+|user|  spent|  n|
++----+-------+---+
+| ann|   10.5|  2|
+|  cy|    9.0|  1|
+| bob|    4.5|  1|
++----+-------+---+
+```
+
+`.remote()` takes the node's address. A DataFrame, a window and a column work as you wrote them, and the
+[PySpark guide](/pondra/guides/pyspark/#connect-and-query-a-table) covers the connection settings.
+
+## Spark SQL
+
+`spark.sql` reads a query in Spark's words, so backticks and `DIV` in a query you already have move as they are.
+A statement that isn't a query, such as `INSERT`, `UPDATE` or `MERGE`, runs when `spark.sql` is called. For
+Pondra's own statements, such as a measure, use `spark.con.sql`. The
+[PySpark guide](/pondra/guides/pyspark/#query-with-spark-sql) shows both, and
+[Spark's functions](/pondra/sql/functions/#sparks-functions) lists the names that mean something else.
+
+## Delta tables and MERGE
+
+A Pondra table isn't a Delta folder, but `DeltaTable` works on it by name. `forName` gives you the same builder
+you know, and each `update`, `delete` or `MERGE` is one commit.
+
+```python
+from pondra.spark import DeltaTable
+
+# Customers, from a DataFrame, saved as a table
+customers = spark.createDataFrame(
+    [("ann", "Oslo"), ("bob", "Lima")], ["user", "city"]
+)
+customers.write.mode("overwrite").saveAsTable("customers")
+
+# New addresses: bob moves, and cy is new
+moves = spark.createDataFrame(
+    [("bob", "Rome"), ("cy", "Paris")], ["user", "city"]
+)
+
+# Merge them in: change the matches, add the new users
+(
+    DeltaTable.forName(spark, "customers")
+    .alias("t")
+    .merge(moves.alias("s"), "t.user = s.user")
+    .whenMatchedUpdateAll()
+    .whenNotMatchedInsertAll()
+    .execute()
+)
+
+spark.table("customers").orderBy("user").show()
+```
+
+```text
++----+-----+
+|user| city|
++----+-----+
+| ann| Oslo|
+| bob| Rome|
+|  cy|Paris|
++----+-----+
+```
+
+`DeltaTable` comes from `pondra.spark` too. Two things differ:
+
+- `DeltaTable.forPath` raises `NotImplementedError`, because a Pondra table goes by its name. The
+  [DeltaTable names](/pondra/reference/pyspark/#deltatable) say which steps the builder has.
+- Spark and Delta readers can't open the lake's folder. Publish the table with `WITH (publish = (delta))` in
+  [CREATE TABLE](/pondra/sql/create-table/#with-options), and Spark 4 reads the published files.
+
+## Streaming jobs become views
+
+Spark's `readStream` isn't there. A streaming job is a query that you keep up to date, and in Pondra that is a
+materialized view. A view takes each new row as it is written, so nothing has to be started, and no checkpoint
+is kept.
+
+```python
+# A Spark streaming job starts with readStream: here it raises, and says why
+try:
+    spark.readStream.table("orders")
+except NotImplementedError as e:
+    print(e)
+```
+
+```text
+Structured Streaming: a materialized view keeps a query up to date as rows arrive (df.to_view(…, materialized=True))
+```
+
+The same query, as a view:
+
+```python
+# Spend per item, kept up to date as orders arrive
+sales = (
+    spark.table("orders")
+    .withColumn("total", F.col("qty") * F.col("price"))
+    .groupBy("item")
+    .agg(F.sum("total").alias("sales"))
+)
+sales.to_view("sales_by_item", materialized=True)
+```
+
+```text
+how sales_by_item is kept: by key: spark_sum() needs every row of a group: the groups a change touches are worked out again; EXPLAIN CREATE MATERIALIZED VIEW shows how each step is kept
+```
+
+A sum like this is worked out a moment after its write. A new order arrives, and `REFRESH` brings the view up
+to date before the read:
+
+```python
+# A new order arrives, and the view is brought up to date
+spark.con.sql("INSERT INTO orders VALUES (5, 'bob', 'tea', 2, 3.5)")
+spark.con.sql("REFRESH MATERIALIZED VIEW sales_by_item")
+spark.table("sales_by_item").orderBy("item").show()
+```
+
+```text
++------+-----+
+|  item|sales|
++------+-----+
+|  cake|  4.5|
+|coffee|  9.0|
+|   tea| 17.5|
++------+-----+
+```
+
+The [views guide](/pondra/guides/views/) explains what a view costs and when it may be behind, and
+[Windows](/pondra/guides/windows/) covers totals per minute and per visit.
+
+## What differs
+
+Where a function means something else in Spark, Pondra follows Spark. Some things work in a different way:
+
+| You know | In Pondra |
+|---|---|
+| `spark.readStream`, `writeStream` | not there: a [materialized view](/pondra/guides/views/) |
+| `DeltaTable.forPath` | raises: a table goes by name |
+| `F.udf` and `spark.udf.register` | a Python function that runs on the nodes, beside the data |
+| `AnalysisException`, `ParseException` | the same names, from `pondra.spark.errors`, picked by the error's code |
+| `printSchema()` | Arrow's type names (`int64`), while `dtypes` keeps Spark's plain names |
+| ANSI mode | on, as in PySpark 4: an overflow raises `ARITHMETIC_OVERFLOW` |
+
+A UDF needs its source in a file, and the node needs Python. A value from your notebook, such as a DataFrame or a
+connection, can't go into a UDF. [Write functions and procedures](/pondra/guides/functions-and-procedures/) covers
+the lake's own functions, and the [differences list](/pondra/reference/pyspark/#where-it-differs-from-pyspark) has
+every case.
+
+## What is not there
+
+- `readStream` and streaming writes, which become views. RDDs and `SparkContext`.
+- Spark's Java and Scala APIs, and a Spark Connect server.
+- `DeltaTable.forPath`.
+
+The [comparison with Spark](/pondra/concepts/compared/#spark) says where Spark is the better choice.
+
+## Related
+
+- [Run PySpark code](/pondra/guides/pyspark/): a job moved from start to finish.
+- [PySpark names](/pondra/reference/pyspark/): every name `pondra.spark` has, with an example.
+- [Keep a view current](/pondra/guides/views/): the materialized views that replace streaming jobs.
+- [Compared with other tools](/pondra/concepts/compared/): where Pondra and Spark each fit.

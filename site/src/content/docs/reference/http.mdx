@@ -1,463 +1,354 @@
 ---
 title: HTTP API
-description: Every HTTP endpoint of a Pondra node, with its method, path, role, parameters, body, answer and status codes.
+description: Every path of a Pondra node's HTTP API, with its options, the role it needs, an example and its answer.
+tableOfContents: { maxHeadingLevel: 2 }
 ---
 
 import { Aside } from '@astrojs/starlight/components';
 
-Every node answers HTTP on its `--addr` (default `127.0.0.1:8080`). The Python and JavaScript
-clients, the shell and the console all use these endpoints, and so can `curl`. Any node takes any
-request. A request that changes a table, view, task or function goes to the leader, and a
-follower forwards it there.
+A node answers HTTP on port 8080. The Python and JavaScript clients, the shell and the console all use these paths, so
+`curl` can do whatever they do. Any node of a cluster takes any request.
 
-With a certificate (`--tls-cert` and `--tls-key`), the node takes `https://` on the same port. A
-plain `http://` request from another machine is refused with `403` and the reason. Plain requests
-are taken from this machine only, unless `PONDRA_TLS=optional`. See [TLS](/pondra/guides/security/#tls).
-
-## Roles
-
-A node started without tokens is open, when it listens on its own machine only (`127.0.0.1`, the default). One that listens beyond it
-makes an admin user, `pondra`, prints that user's token once, and asks everyone to sign in. With `--read-token`, `--write-token` and `--admin-token`
-(or the `PONDRA_*_TOKEN` variables), a request carries `Authorization: Bearer <token>`, and the
-token's role decides what it may do. A role covers the ones before it: admin, then write, then
-read. A user who signs in with `POST /login` gets a token of their own, sent the same way. The
-[security guide](/pondra/guides/security/) has the users and their grants.
-
-| Role | May |
-|---|---|
-| none | the console's page and files, `GET /stats`, `GET /healthz`, `GET /ready`, `POST /login`, `GET /whoami`, `GET /sso` and its sign-in's routes (`/sso/{provider}/start`, `/sso/callback`, `POST /sso/token`), `GET /.well-known/oauth-protected-resource`, `/console/settings`, and a procedure's `GET /secrets/{name}` (its lent token only) |
-| read | run queries (`POST /sql`, `GET /sql/pages/{id}`), look up keys, watch, live queries, read files, end a session, `GET /objects`, `GET /kinds`, `GET /routines`, `GET /metrics`, `GET /metrics/tables`, the projects' `plan`, `test`, `status` and `export`, the Iceberg catalog's reads, MCP's reads, the Delta Sharing door |
-| write | also append rows, insert, put, restore and delete files, write with `POST /sql`, and commit to the Iceberg catalog |
-| admin | also create tables, views, tasks and functions, `POST /tier`, Python (`/python`, `/sessions/{id}/python`), `GET /functions`, making and dropping databases in a folder of lakes, DDL in `POST /sql` (`CREATE`, `ALTER`, `DROP`, `COPY … TO`), `DO` blocks, and `apply` |
-
-`apply` needs an admin token, or the `APPLY` privilege on the database. Other rights a route checks
-inside its handler, such as a write statement's, are listed where the route is.
-
-```bash norun
-curl -s \
-  -H "Authorization: Bearer $PONDRA_TOKEN" \
-  -X POST http://localhost:8080/sql \
-  -d "SELECT 1"
-```
-
-## Status codes
-
-Every answer has one of these codes. An error that a route doesn't name below takes the status
-nearest its SQLSTATE, with the message as the body: the client's own mistake is a `4xx`, a condition
-worth retrying is `503`, and only a real fault is `500`.
-
-| Status | When | Body |
-|---|---|---|
-| `200` | the answer | the JSON or text the route describes |
-| `204` | a change with no answer: `PUT /console/settings`, an Iceberg table's commit or drop, a rename | empty |
-| `304` | a console file that hasn't changed, when `If-None-Match` names its `ETag` | empty |
-| `400` | a request the route can't use: a bad statement or value, a constraint it breaks, a folder of lakes' bad name, a Delta Sharing feature not yet offered | text, or an Iceberg or Delta Sharing error object |
-| `401` | no token, a wrong token, or a wrong user name or password. A `POST /login` with a wrong password is `401` too | `sign in: a token, or a user's name and password`, `wrong token`, `wrong user name or password` |
-| `403` | the token or user has too few rights for the route or the statement (`42501`). Also a plain request from another machine when the node takes TLS, and a browser page from another site on a node with no tokens | `this needs more rights than this token's or user's`, or the reason |
-| `404` | no such file, version, namespace, table, column, function, type, schema or database; an unknown path; a folder's database that can't be started | the name, and the reason |
-| `409` | something that is already there (a table, a duplicate key); a transaction that must be retried (`40001`); `PUT /files/{path}` with no `If-Match` to a path that exists; an Iceberg commit against a table that changed meanwhile (`CommitFailedException`) | the reason |
-| `410` | `GET /sql/pages/{id}` for an answer no longer kept | `this answer's rows are no longer kept here: run it again` |
-| `412` | `PUT /files/{path}` with an `If-Match` the file has moved past | the path and the change |
-| `415` | a JSON body sent without `Content-Type: application/json`, such as `POST /plan`'s | what the route expects |
-| `422` | a JSON body that lacks a field the route needs, such as `POST /plan` without `files` | the field, as the JSON reader names it |
-| `429` | a user's quota of queries at once, or a query that waited too long for one of the node's turns (`53300`); a `POST /login` after ten wrong passwords in a minute | the reason; `Retry-After` for the sign-in |
-| `500` | a fault of the node's own (`XX000`, `58…`) | the message as text |
-| `501` | a feature not yet supported (`0A000`) | what isn't supported, and what to do |
-| `502` | a folder of lakes can't reach a running database's node | the reason |
-| `503` | the node is stopping (`57P01`), or it leads but can't reach its bucket (`57P03`); a query while it catches up (`57P03`), past its time (`57014`) or out of memory (`53200`); `/ready` while it catches up | the reason; `Retry-After: 1` when the node is stopping, cut off or catching up |
-
-An error from a statement also carries Postgres's code for it in the header `x-pondra-sqlstate`, so
-a client can tell a syntax error from a missing table or a conflict without reading the words. The
-codes are listed in [error codes](/pondra/reference/postgres/#error-codes). A syntax error also says
-where it stood in the header `x-pondra-position`: its position in the text you sent, counting
-characters from 1, as Postgres's own position does. In a script, it counts from the script's start.
-A query that names a column, table or function that isn't there says where the name stood too, when
-it runs as you sent it (it names no view or macro to expand, and binds no `$name`). So does such a query
-among a script's statements, counted from the script's start; a statement in a procedure or a `DO`
-block says none, since its text isn't the one you sent.
+**When to use it:** you write in a language with no client, or only want to send rows or ask one question from a script.
 
 ```bash
-# A bad statement: the status and the error headers
-curl -s -i -X POST http://localhost:8080/sql -d "SELECT 1 FORM t" \
-  | grep -i "^HTTP\|x-pondra-sqlstate\|x-pondra-position"
-
-# A missing file, and a missing page: their status codes
-curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8080/files/no/such.txt
-curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8080/sql/pages/none
-```
-
-```text
-HTTP/1.1 400 Bad Request
-x-pondra-sqlstate: 42601
-x-pondra-position: 15
-404
-410
-```
-
-A node that is stopping answers every other path with `503` and `Retry-After: 1`: send the request
-to another node. A node that leads but can't reach its bucket answers `503` the same way, while
-another node takes over. A node that has just started answers queries `503` with
-`x-pondra-sqlstate: 57P03` until it has what its leader had. `GET /ready` says which of these holds
-(below).
-
-## Run SQL
-
-| Method and path | Role | Meaning |
-|---|---|---|
-| `POST /sql` | read (write and admin for statements that change things) | run one or more statements; answer with the last one's rows or outcome |
-| `GET /sql/pages/{id}?from=&rows=` | read | more rows of an answer of more than 10,000 (`format=typed`'s `pages`), kept on the node a while: `410` once it isn't. With `format=agent&from=` its `next`, the rest of a cut agent answer, a page in the budget at a time |
-
-The body is SQL text. To send parameters, send JSON with `Content-Type: application/json`:
-`{"sql": "…", "params": {"min": 5}}`. Parameters are `$name` in the SQL; a value is JSON, or
-`{"sql": "DATE '2026-09-27'"}` for one that JSON has no type for. A number keeps the digits it is sent with, up to 76.
-`views` (a map of a name to a
-query) and `tables` are for clients that send frames and data along; the clients build them.
-
-| Query parameter | Meaning |
-|---|---|
-| `format` | `json` (the default), `table` (a text table), `arrow` (an Arrow IPC stream, for pandas, Polars and DuckDB) or `typed` (below); `agent` is one JSON object sized for an AI agent (each column with its SQL type, the rows as arrays, `total`, `next` where the rows stop at the `agent_answer_bytes` budget, 32 KiB by default, with `pages`, the id the whole answer is kept under for its next pages, and `"cut": n` when `MAX_ROWS n` holds the user, so `total` counts only the rows it may be sent); or a file of every row to download: `csv`, `tsv`, `ndjson` (JSON lines), `parquet` or `xlsx` (an Excel workbook: one sheet, the names in bold, at most 1,048,575 rows) |
-| `after` | wait until this node has seen this log segment (from an append's `seg`), for reading your own writes |
-| `spread` | `1` runs the query across the cluster even for small tables, an `INSERT … SELECT` too, `0` only here. Left out, the cluster decides ([clusters](/pondra/guides/clusters/)) |
-| `stale_ms` | accept a remembered answer up to this many milliseconds old |
-| `job` | for a write: a retry with the same job id is applied once. A name is remembered for 64 days (`PONDRA_LOAD_RETENTION_SECS`), unless it starts `auto-`: those ids are the clients' own, so a job meant to outlive a retry must not be named `auto-…`. An id `auto-until<S>-…` (the Python and JavaScript clients'), with `S` the last unix second its client may send it again, is remembered until `S` plus two minutes (twice the lock lease), a day at most. Any other `auto-` id is remembered for about two minutes |
-| `rows` | `typed` only: how many rows the first page holds (1 to 100,000; 10,000 if left out) |
-
-A query answers a JSON array of rows, one object each. A column that is null in a row is left out
-of its object; a map keeps its every entry, one whose value is null as `null`, and a key that isn't
-text is written as its text (`{"1": "x"}`). A `NaN` or an infinity, which JSON has no number for, is `null`. In `csv` and `tsv`, a null is an empty field, an empty string `""`, and bytes are `\x00ff`, as Postgres writes them. A statement that isn't a query answers a JSON object, such as `{"rows": 2}` or
-`{"table": "t", "publish": []}`. Several statements in one request run in order. An answer of 1 MB
-or more (`PONDRA_STREAM_MB`) comes in pieces as it is written (`Transfer-Encoding: chunked`), as
-JSON, CSV, TSV, NDJSON or Arrow; one bigger than the node's memory for queries is refused with
-SQLSTATE `53200` (`x-pondra-sqlstate`, HTTP `503`), and a query that waited too long for its turn
-with `53300` (HTTP `429`; [Environment](/pondra/reference/environment/#memory-and-disk)).
-
-An answer in pieces that fails after its first piece (a division by zero in a later row) cuts the
-connection, so a client never takes it for a whole one. Send `TE: trailers` to be told instead: the
-body then always ends, and its trailers say how the answer did. `x-pondra-sqlstate` is `00000` for a
-whole answer, with what was said after its first piece in `x-pondra-notices`. For one that failed,
-it is the error's code, with its words in `x-pondra-error` (a JSON string), after the rows sent
-before it.
-
-`format=typed` is what [the console](/pondra/start/console/) uses: `{"columns": [{"name", "type", "sql"}],
-"rows": [[…], …], "total": N, "pages": "…"}`. Each row is a list in the columns' order, so two
-columns may share a name (a join's). `sql` is the column's type by its one name, as `agent`'s `type` and
-MCP's answers say it: a uuid, json or jsonb column (or a cast to one) by its own, as the Postgres port
-sends it, and an expression over one by its value's type (`upper(u)` is `text`). It holds the first 10,000 rows (`&rows=N` for another number,
-1 to 100,000: the console's rows a page), and `total` says how many there were. Decimals come as text
-with all their digits (`"1.50"`), inside a list, a struct or a map too, and so do integers past 2^53, which JavaScript can't hold exactly.
-An interval, and a difference of two timestamps, is Postgres's text (`1 day 02:00:00`) in every JSON
-and CSV answer.
-
-The answer is kept on the node a while, and `pages` is its id (`null` when the answer is too big to keep).
-`GET /sql/pages/{id}?from=10000&rows=10000` answers more of its rows when it has more than that, in the same form: the same rows
-in the same order, without running the query again. The node keeps such answers within
-`PONDRA_PAGES_MB` (256) in all, for 20 minutes after each was last read; one no longer kept answers
-`410`, and the query can be run again (`LIMIT … OFFSET …`). The id is random: only whoever was sent
-the answer knows it, and reading a page needs the read token, as `/sql` does.
-
-```python
-import json, urllib.request
-
-
-# Send SQL, and get the answer as typed JSON
-def post(sql):
-    request = urllib.request.Request(
-        "http://localhost:8080/sql?format=typed", sql.encode(), method="POST"
-    )
-    return json.load(urllib.request.urlopen(request))
-
-
-# The first page of the rows, then a later page
-first = post("SELECT value AS n FROM range(0, 25000)")
-more = json.load(
-    urllib.request.urlopen(
-        f"http://localhost:8080/sql/pages/{first['pages']}?from=20000&rows=10000"
-    )
-)
-print(first["total"], len(first["rows"]), len(more["rows"]), more["rows"][0])
-```
-
-```text
-25000 10000 5000 [20000]
-```
-
-The header `x-pondra-notices` on an answer carries what procedures and `DO` blocks printed, as a
-JSON list of lines. Send `x-pondra-session: <id>` (8 to 128 letters, digits, `-` or `_`) to use
-temporary tables that only that id sees, `DO LANGUAGE python` blocks that share their variables
-([Functions and procedures](/pondra/guides/functions-and-procedures/#cells-that-share-variables)),
-and a transaction: `BEGIN`, then statements, then `COMMIT`, each request with the same id
-([Transactions](/pondra/guides/change-rows/#transactions)). A node answers `x-pondra-session: held`
-while it keeps that session's state, and a client keeps to that node meanwhile. Told so, send
-`x-pondra-held: 1` with each request that follows: a node that has lost the session since (it was
-started again, or the session sat idle) then refuses the request with `08006` before it runs
-anything, where without the header it would run it in a new, empty session. Start a new session id
-after that. Pondra's own clients do this for you.
-
-```bash
-# Create a table, and add two rows
-curl -s -X POST http://localhost:8080/sql \
-  -d "CREATE TABLE events (user VARCHAR, amount BIGINT)"
-curl -s -X POST http://localhost:8080/sql \
-  -d "INSERT INTO events VALUES ('ann', 5), ('bo', 7)"
-
-# A total per user, as JSON
-curl -s -X POST http://localhost:8080/sql \
-  -d "SELECT user, sum(amount) AS total FROM events GROUP BY user ORDER BY user"
-
-# Parameters go in a JSON body
-curl -s -X POST http://localhost:8080/sql -H 'content-type: application/json' \
-  -d '{"sql": "SELECT * FROM events WHERE amount > $min", "params": {"min": 5}}'
-
-# The same query, as a table of text
-curl -s -X POST 'http://localhost:8080/sql?format=table' \
-  -d "SELECT * FROM events ORDER BY user"
+# Make a table, add rows, and ask
+curl -s localhost:8080/sql \
+  -d "CREATE TABLE events (who VARCHAR, amount BIGINT)"; echo
+curl -s localhost:8080/sql \
+  -d "INSERT INTO events VALUES ('ann', 5), ('bo', 7)"; echo
+curl -s localhost:8080/sql \
+  -d "SELECT sum(amount) AS total FROM events"
 ```
 
 ```text
 {"table":"events","publish":[]}
 {"rows":2}
-[{"user":"ann","total":5},{"user":"bo","total":7}]
-[{"user":"bo","amount":7}]
-+------+--------+
-| user | amount |
-+------+--------+
-| ann  | 5      |
-| bo   | 7      |
-+------+--------+
+[{"total":12}]
 ```
 
-## Write rows
+Each table below names the role a path needs: none, read, write or admin. [Sign-in, answers and errors](/pondra/reference/http-requests/) has what is
+the same for all of them: tokens, the forms of an answer, sessions, safe retries and every status.
 
-| Method and path | Role | Meaning |
+## Run SQL
+
+| Method and path | Role | What it does |
 |---|---|---|
-| `POST /append/{table}` | write | append rows exactly once |
-| `POST /insert/{table}` | write | run a query and write its rows as files, in bulk |
+| `POST /sql` | read | runs one statement or several, and answers with the last one |
+| `GET /sql/pages/{id}` | read | more rows of a long answer, without running the query again |
 
-`POST /append/{table}?producer=NAME&seq=N[&prev=M]`: the body is newline-delimited JSON, one row
-per line, or an Arrow IPC stream with `Content-Type: application/vnd.apache.arrow.stream`. A
-column left out takes its `DEFAULT`, or null, and a key the table has no column for is left out of the row with no error,
-so a misspelt name loses its values: write each name as the table has it. `producer` names the writer and `seq` counts its
-appends, from 1 (`seq=0` is refused), so a retry with the same `producer` and `seq` is recognised
-and not applied twice. The count is the table's: the same `producer` counts again from 1 in another
-table, and in a table dropped and made again under the same name. `prev` is a compare-and-swap: the
-append applies only if the producer's last `seq` in the table is `prev`. Without `producer`, an append is applied each time it is sent (at least once), as a
-Kafka producer that isn't idempotent. The answer is:
+### `POST /sql`
 
-| Field | Meaning |
+The body is SQL. To send values beside it, send JSON: `{"sql": "…", "params": {…}}`. A statement that writes needs the write role,
+and one that makes or drops something needs admin.
+
+| Option | What it does |
 |---|---|
-| `seg` | the log segment that holds the rows |
-| `duplicate` | true if this `seq` was already applied, so nothing was written |
-| `conflict` | true if `prev` didn't match: read again and retry |
-| `refused` | true if the leader refused the rows and nothing was written. A duplicate value of a `UNIQUE` is an error instead: `409`, with `23505` |
-| `gone` | true if the table was renamed or dropped as the rows came: nothing was written |
-| `row` | where the rows start among the table's rows in `seg` |
-| `ms` | the commit time, for a reservation |
-| `block` | the block of row ids a reservation took, `0` for an append that took none |
-
-`POST /insert/{table}?job=ID`: the body is a query, such as `SELECT * FROM events`. The node runs
-it and writes the rows as Parquet, and the table is made if it doesn't exist. The answer is
-`{"rows": N}`, or `{"duplicate": true}` if this `job` was already applied.
+| `format` | the [form of the answer](/pondra/reference/http-requests/#choose-the-form-of-the-answer): `json` if you say nothing, `table`, `csv`, `tsv`, `ndjson`, `parquet`, `xlsx`, `arrow`, `typed` or `agent` |
+| `job` | a name for a write, so that a [retry](/pondra/reference/http-requests/#retry-a-write-safely) changes nothing |
+| `stale_ms` | takes a remembered answer up to this many milliseconds old |
+| `after` | waits until this node has the write with this `seg`, so you read what you just appended |
+| `spread` | `1` runs the query on the whole cluster, even for small tables, and `0` only on this node. The [cluster](/pondra/guides/clusters/) decides if you say nothing |
+| `rows` | how many rows the first page of `typed` holds: 1 to 100,000, and 10,000 if you say nothing |
 
 ```bash
-# Append two rows, with a producer and a sequence number
-curl -s -X POST 'http://localhost:8080/append/events?producer=p1&seq=1' \
-  -H 'content-type: application/x-ndjson' \
-  --data-binary $'{"user":"cy","amount":3}\n{"user":"di","amount":4}\n'
-
-# The same producer and sequence number, sent again
-curl -s -X POST 'http://localhost:8080/append/events?producer=p1&seq=1' \
-  --data-binary $'{"user":"cy","amount":3}\n'
-
-# Insert the rows of a query, as a job; the same job again after it
-curl -s -X POST 'http://localhost:8080/insert/events_copy?job=copy-1' \
-  -d "SELECT * FROM events"
-curl -s -X POST 'http://localhost:8080/insert/events_copy?job=copy-1' \
-  -d "SELECT * FROM events"
+# A table of text, from an answer at most a second old
+curl -s 'localhost:8080/sql?format=table&stale_ms=1000' \
+  -d "SELECT * FROM events ORDER BY who"
 ```
 
 ```text
-{"seg":3,"duplicate":false,"conflict":false,"row":0,"ms":0,"block":0}
++-----+--------+
+| who | amount |
++-----+--------+
+| ann | 5      |
+| bo  | 7      |
++-----+--------+
+```
+
+The JSON body also takes `views`, a map of names to queries, and `tables`. The clients use them to send frames and data along.
+
+### `GET /sql/pages/{id}`
+
+The `typed` and `agent` forms give the id, in `pages`. [Read a long answer in pages](/pondra/reference/http-requests/#read-a-long-answer-in-pages) has an example.
+
+| Option | What it does |
+|---|---|
+| `from` | the first row to send, counted from 0 |
+| `rows` | how many rows to send |
+| `format` | `agent` for the next page of an `agent` answer |
+
+## Write rows
+
+| Method and path | Role | What it does |
+|---|---|---|
+| `POST /append/{table}` | write | adds rows, each time once |
+| `POST /insert/{table}` | write | runs a query, and writes its rows as files |
+
+### `POST /append/{table}`
+
+The body is a JSON object on each line, or an Arrow stream with the header `Content-Type: application/vnd.apache.arrow.stream`.
+A column you leave out takes its default, or null.
+
+**When to use it:** a program or a device that sends rows as they happen.
+
+| Option | What it does |
+|---|---|
+| `producer` | a name for the writer. Without it, rows sent twice are added twice |
+| `seq` | the writer's count of its appends to this table, from 1. The same number sent again changes nothing |
+| `prev` | appends only if the writer's last `seq` was this one |
+
+```bash
+# Two rows, then the same request again
+curl -s 'localhost:8080/append/events?producer=till&seq=1' \
+  -d '{"who": "cy", "amount": 3}
+{"who": "di", "amount": 4}'; echo
+curl -s 'localhost:8080/append/events?producer=till&seq=1' \
+  -d '{"who": "cy", "amount": 3}
+{"who": "di", "amount": 4}'
+```
+
+```text
+{"seg":2,"duplicate":false,"conflict":false,"row":0,"ms":0,"block":0}
 {"seg":0,"duplicate":true,"conflict":false,"row":0,"ms":0,"block":0}
+```
+
+| In the answer | What it says |
+|---|---|
+| `seg` | the place in the log that holds the rows. Give it to `after` of `/sql` to read them at once |
+| `duplicate` | `true` when this `seq` was there already, so nothing was written |
+| `conflict` | `true` when `prev` wasn't the last one: read again, and retry |
+| `refused` | `true` when the leader refused the rows, so nothing was written |
+| `gone` | `true` when the table was renamed or dropped meanwhile, so nothing was written |
+| `row` | where the rows start among the table's rows in `seg` |
+| `ms`, `block` | the commit time and the row ids that a reservation took, or 0 |
+
+<Aside type="caution">
+A name in the row that the table doesn't have is left out, with no error. Write each name just as the table has it.
+</Aside>
+
+A value that breaks a `UNIQUE` rule is an error: `409`, with the code `23505`.
+
+### `POST /insert/{table}`
+
+The body is a query. The table is made if there is none.
+
+**When to use it:** many rows at once, from files or from another table.
+
+| Option | What it does |
+|---|---|
+| `job` | a name, so that a retry is applied once |
+
+```bash
+# Copy a table, then send the same job again
+curl -s 'localhost:8080/insert/events_copy?job=copy-1' -d "SELECT * FROM events"; echo
+curl -s 'localhost:8080/insert/events_copy?job=copy-1' -d "SELECT * FROM events"
+```
+
+```text
 {"rows":4}
 {"duplicate":true}
 ```
 
 ## Tables, views and tasks
 
-| Method and path | Role | Meaning |
+These make things from JSON. SQL can say the same, and more: [CREATE TABLE](/pondra/sql/create-table/),
+[CREATE MATERIALIZED VIEW](/pondra/sql/create-materialized-view/) and [CREATE TASK](/pondra/sql/create-task/).
+
+| Method and path | Role | What it does |
 |---|---|---|
-| `POST /tables/{name}` | admin | make a table from a JSON definition, or change an existing one (add columns at the end, `publish`, `cluster_by`, `ttl`, `order_by`) |
-| `POST /views/{name}` | admin | make a materialized view; the body is its query, and its options are query parameters |
-| `POST /tasks/{name}` | admin | make a task that runs a query over a source table into a target, as it arrives |
+| `POST /tables/{name}` | admin | makes a table, or adds columns and options to one |
+| `POST /views/{name}` | admin | makes a materialized view |
+| `POST /tasks/{name}` | admin | makes a task that runs a query over new rows |
 
-The body of `POST /tables/{name}` is either a list of `[name, type]` pairs, with Arrow's type names
-(`Utf8`, `Int64`, `Float64`, `Boolean`, `Timestamp(Microsecond, None)`), or an object with
-`columns` and the options: `key` (a list), `merge` (an object of column to function), `publish`
-and `cluster_by` (lists), `partition_by`, `ttl` and `order_by` (strings). See
-[table options](/pondra/sql/table-options/#the-same-options-over-http). The answer is
-`{"table": name, "publish": […]}`.
+### `POST /tables/{name}`
 
-`POST /views/{name}?lateness=10%20seconds` takes the view's query as its body, and any of the
-options of [`CREATE MATERIALIZED VIEW`](/pondra/sql/table-options/#materialized-views) as query
-parameters. A query that ends `EMIT FINAL` keeps each window or session once, when it is over. The
-answer is `{"view": name, "materialized": true, "notice": …}`, where `notice` says how the view is kept.
+The body is a list of columns, or an object with these:
 
-`POST /tasks/{name}` takes JSON: `source` and `target` (table names), `sql` (the query over the
-source), `key` (the target's primary key, to make it an upsert table), `shards` (default 1) and
-`shard_by` (a column, needed when `shards` is more than 1). The answer is `{"task": name}`.
+| Field | What it is |
+|---|---|
+| `columns` | a list of `[name, type]`, with Arrow's names for the types: `Utf8`, `Int64`, `Float64`, `Boolean`, `Timestamp(Microsecond, None)` |
+| `key` | the primary key, as a list of columns |
+| `merge` | how a new row joins the one with its key: an object of column to function |
+| `partition_by`, `cluster_by`, `order_by` | how the files are laid out |
+| `ttl` | how long a row is kept |
+| `publish` | a list of the formats that other engines read it in |
+
+They mean the same as the [table options](/pondra/sql/table-options/#the-same-options-over-http) of SQL.
 
 ```bash
-# Two tables: one with a key, one with a time column
-curl -s -X POST http://localhost:8080/tables/points \
-  -d '{"columns": [["id", "Int64"], ["label", "Utf8"]], "key": ["id"]}'
-curl -s -X POST http://localhost:8080/tables/ticks \
-  -d '[["ts", "Timestamp(Microsecond, None)"], ["amount", "Float64"]]'
-
-# Hourly totals, with rows up to a minute late
-curl -s -X POST 'http://localhost:8080/views/spend?lateness=1%20minute' -d "
-SELECT date_bin(INTERVAL '1 hour', ts) AS hour, sum(amount) AS total
-FROM ticks
-GROUP BY 1
-EMIT FINAL"
-
-# A task that keeps per-user totals in a table
-curl -s -X POST http://localhost:8080/tasks/per_user \
-  -d '{"source": "events", "target": "per_user",
-       "sql": "SELECT user, sum(amount) AS total FROM events GROUP BY user",
-       "key": ["user"]}'
+curl -s localhost:8080/tables/points -d '{
+  "columns": [["id", "Int64"], ["label", "Utf8"]],
+  "key": ["id"]
+}'
 ```
 
 ```text
 {"table":"points","publish":[]}
+```
+
+### `POST /views/{name}`
+
+The body is the view's query. Each option of [`CREATE MATERIALIZED VIEW`](/pondra/sql/table-options/#materialized-views), such as `lateness`, goes in the address.
+
+```bash
+# A table with a time, and its totals by the hour
+curl -s localhost:8080/tables/ticks \
+  -d '[["ts", "Timestamp(Microsecond, None)"], ["amount", "Float64"]]'; echo
+curl -s 'localhost:8080/views/spend?lateness=1%20minute' -d "
+  SELECT date_bin(INTERVAL '1 hour', ts) AS hour, sum(amount) AS total
+  FROM ticks
+  GROUP BY 1
+  EMIT FINAL"
+```
+
+```text
 {"table":"ticks","publish":[]}
 {"view":"spend","materialized":true,"notice":"how spend is kept: each hour group once it is over (EMIT FINAL): once the newest ts is past it, rows up to 1 minute late counted; EXPLAIN CREATE MATERIALIZED VIEW shows how each step is kept"}
-{"task":"per_user"}
+```
+
+`notice` says how the view is kept current.
+
+### `POST /tasks/{name}`
+
+| Field | What it is |
+|---|---|
+| `source`, `target` | the table to read, and the one to write |
+| `sql` | the query over the source |
+| `key` | the target's primary key, so that a new row replaces the old one |
+| `shards`, `shard_by` | how many parts to split the work into, and the column to split by. One part if you say nothing |
+
+```bash
+curl -s localhost:8080/tasks/per_person -d '{
+  "source": "events", "target": "per_person", "key": ["who"],
+  "sql": "SELECT who, sum(amount) AS total FROM events GROUP BY who"
+}'
+```
+
+```text
+{"task":"per_person"}
 ```
 
 ## Read and follow
 
-| Method and path | Role | Meaning |
+| Method and path | Role | What it does |
 |---|---|---|
-| `GET /lookup/{table}/{key}` | read | the current row of one key of a keyed table |
-| `GET /watch/{table}` | read | a stream of a table's new rows as they commit |
-| `GET /live?sql=…` or `POST /live` | read | a stream of a query's answer, again each time a commit changes it |
+| `GET /lookup/{table}/{key}` | read | the row with this key |
+| `GET /watch/{table}` | read | each new row, as it commits |
+| `GET /live?sql=…`, `POST /live` | read | a query's answer, again each time it changes |
 
-`GET /lookup/{table}/{key}` answers a JSON array with the row, or `[]`. A composite key is the
-values, comma-separated, in the key's column order. It is an error for a table with no key.
+### `GET /lookup/{table}/{key}`
 
-`GET /watch/{table}` streams newline-delimited JSON, one row per line, for as long as you keep the
-connection open. Its parameters: `after=N` (replay from this position; the default is from now on,
-and a replay goes as far back as the log is kept), `marks=true` (after each batch of rows, a line
-`{"_after": N}`: resume with `?after=N`) and `changes=true` (the change feed: UPDATE's and DELETE's
-rows too, each with `_change_type`, `_changed_by` (who made the change; a line leaves out the key where none is said), `_row_id`, `_version`, `_created_at` and `_updated_at`). A user
-whose grants don't cover the whole table's rows, or who is held by `MAX_ROWS`, gets `403`.
-
-`/live` answers a query now, and again each time a commit changes a table it reads, as lines of
-`{"at": COMMIT, "rows": […]}`. `GET /live?sql=…` takes the query in the URL, and `POST /live`
-takes a body as `POST /sql` does, with `$name` parameters. `every_ms` sets the shortest time between
-queries on a busy table (default 100). An answer that comes out the same isn't sent again. A user held to
-`MAX_ROWS n` gets at most n rows a line, as at every door, and a line cut so says `"cut": n`. A line
-`{"error": …}` ends the stream. The query runs while the connection is open, and stops when it
-closes.
-
-Several live queries share one connection with `POST /live` and a JSON body `{"queries": [{"id":
-"a", "sql": "…", "params": {…}, "session": "…"}, …]}`: each line names its query's `id`, a query
-that can't be watched sends its own `{"id": …, "error": …}` line while the others go on, and
-`session` is the `x-pondra-session` that query runs in. A browser opens six connections to a host at
-most, so a page that shows several live answers (the console's) needs this.
+**When to use it:** one row by its key, as fast as can be. The table must have a primary key. For a key of several columns, put commas between the
+values, in the key's order. The answer is `[]` when there is no such row.
 
 ```bash
-# A point, by its key
-curl -s http://localhost:8080/lookup/points/1
-
-# Watch the table and live counts, for up to two seconds each
-curl -s --max-time 2 'http://localhost:8080/watch/events?after=0&marks=true' || true
-curl -s --max-time 2 -G http://localhost:8080/live \
-  --data-urlencode 'sql=SELECT count(*) AS n FROM events' || true
-curl -s --max-time 2 http://localhost:8080/live -H 'content-type: application/json' \
-  -d '{"queries": [
-         {"id": "n", "sql": "SELECT count(*) AS n FROM events"},
-         {"id": "one", "sql": "SELECT 1 AS one"}
-       ]}' || true
+curl -s localhost:8080/sql -d "INSERT INTO points VALUES (7, 'seven')"; echo
+curl -s localhost:8080/lookup/points/7
 ```
 
 ```text
-[]
-{"user":"ann","amount":5}
-{"user":"bo","amount":7}
-{"user":"cy","amount":3}
-{"user":"di","amount":4}
-{"_after":10}
-{"at":11,"rows":[{"n":4}]}
-{"id":"one","at":11,"rows":[{"one":1}]}
-{"id":"n","at":11,"rows":[{"n":4}]}
+{"rows":1}
+[{"id":7,"label":"seven"}]
 ```
 
-On a shared connection, each line names its query by `id`, and lines of different queries can come
-in any order.
+### `GET /watch/{table}`
+
+A JSON object on each line, for as long as you stay connected.
+
+**When to use it:** a program that acts on each new row.
+
+| Option | What it does |
+|---|---|
+| `after` | starts from this place, as far back as the log is kept. It starts from now if you say nothing |
+| `marks=true` | after each batch of rows, a line `{"_after": N}`: go on from there with `after=N` |
+| `changes=true` | also the rows of updates and deletes, each with `_change_type`, `_changed_by`, `_row_id`, `_version`, `_created_at` and `_updated_at` |
+
+```bash
+# All rows from the start, for two seconds
+curl -s --max-time 2 'localhost:8080/watch/events?after=0&marks=true' || true
+```
+
+```text
+{"who":"ann","amount":5}
+{"who":"bo","amount":7}
+{"who":"cy","amount":3}
+{"who":"di","amount":4}
+{"_after":11}
+```
+
+A user who may see only some rows of the table, or a set number of them, gets `403`: use `/live`.
+
+### `GET /live` and `POST /live`
+
+A line `{"at": COMMIT, "rows": […]}` now, and again each time a commit changes the answer.
+
+**When to use it:** a page or a program that shows a query's answer and keeps it current.
+
+| Option | What it does |
+|---|---|
+| `sql` | the query, for a `GET`. A `POST` takes the same body as `/sql`, with its `params` |
+| `every_ms` | the shortest time between two answers, in milliseconds: 100 if you say nothing |
+
+```bash
+curl -s --max-time 2 -G localhost:8080/live \
+  --data-urlencode 'sql=SELECT count(*) AS n FROM events' || true
+```
+
+```text
+{"at":12,"rows":[{"n":4}]}
+```
+
+One connection can carry many queries. Give each an `id`, and each line names the one it answers. A browser opens only six connections to a
+server, so a page with several live answers needs this. A query may also have a `session` of its own.
+
+```bash
+curl -s --max-time 2 localhost:8080/live \
+  -H 'content-type: application/json' \
+  -d '{"queries": [
+        {"id": "n", "sql": "SELECT count(*) AS n FROM events"},
+        {"id": "most", "sql": "SELECT max(amount) AS a FROM events"}
+      ]}' || true
+```
+
+```text
+{"id":"n","at":12,"rows":[{"n":4}]}
+{"id":"most","at":12,"rows":[{"a":7}]}
+```
+
+A line `{"error": …}` ends the stream, or only its own query on a shared connection. A line with `"cut": n` was cut to the `n` rows that the user may see.
 
 ## Files
 
-The lake's own files, under `files/`: notebooks, SQL and Python files, data files, images. The
-console's Workspace shows them and edits them in place.
+A lake keeps files beside its tables: notebooks, scripts, data and images. SQL reads one by its path, as in `FROM 'notes/a.csv'`, and with
+[`files()` and `file_read()`](/pondra/sql/functions/#files).
 
-| Method and path | Role | Meaning |
+| Method and path | Role | What it does |
 |---|---|---|
-| `PUT /files/{path}` | write | store the body at `files/{path}`; a new file, or with `If-Match` the file replaced; SQL reads it by its path: `FROM '{path}'` |
-| `GET /files/{path}` | read | the file's bytes, its version as `etag`, and a content type by its name |
-| `DELETE /files/{path}` | write | remove it (its versions stay) |
-| `GET /files/{path}?versions` | read | its versions, newest first: `[{"id", "at", "who", "bytes"}]` |
-| `GET /files/{path}?version={id}` | read | one version's bytes |
-| `POST /files/{path}?restore={id}` | write | that version made the file again (and kept as the newest) |
+| `PUT /files/{path}` | write | stores the body as a file |
+| `GET /files/{path}` | read | the file, with its version in the header `etag` |
+| `DELETE /files/{path}` | write | removes it. Its versions stay |
+| `GET /files/{path}?versions` | read | its versions, the newest first: `[{"id", "at", "who", "bytes"}]` |
+| `GET /files/{path}?version={id}` | read | one version |
+| `POST /files/{path}?restore={id}` | write | makes that version the file again |
 
-- **A new file:** a `PUT` with no `If-Match` to a path that exists is refused with `409`, so a
-  file is never overwritten blind.
-- **Replacing one:** send the `etag` a `GET` gave as `If-Match`. If someone saved the file since,
-  the `PUT` is refused with `412`, and theirs is kept: read it again, or save under another name.
-- **The answer to `PUT`** is `{"path": "files/{path}", "bytes": N, "version": "…"}`, the version
-  the next `If-Match` needs. A `GET` of a path with no file is `404`.
-- **The answer to `DELETE`** is `{"removed": "files/{path}"}`. `POST ?restore=` answers
-  `{"path", "version", "restored"}`, with the version it made the file again.
-- **A reserved path:** a path whose first folder is `~` or `Shared` (with or without a leading `/`) is refused with `0A000`. 1.1 keeps those folders for each user's files and the shared folder beside the lakes (ADR-054), so put the file under another folder for now.
-- **Every node reads a replaced file's new bytes** at its next statement: nothing caches `files/`
-  (not the SSD tier either). The rest of the lake is never overwritten, so it is cached.
-- **Every save is kept as a version**, with who made it and when, in `files/.versions/` (which
-  `files()` doesn't list): the newest 50 for 90 days (`PONDRA_FILE_VERSIONS`,
-  `PONDRA_FILE_VERSIONS_DAYS`), files up to 64 MB. A deleted file keeps its versions, so it can be
-  restored. The console's **Versions…** shows what changed and restores one.
-- **A deleted file is listed** in [`pondra.dropped`](/pondra/sql/system-tables/#dropped-objects-and-deleted-files)
-  (kind `file`), with when and by whom it was deleted, and `UNDROP FILE 'notes/a.txt'` makes its
-  newest version the file again: a writer's, as `DELETE` is (a `.py` an admin's). It is refused
-  while a file is at the path (`42710`), and when no version of it is kept (`42704`).
+### Store and replace a file
 
-Read them from SQL with `files()` and `file_read()`, see [functions](/pondra/sql/functions/#files).
+A `PUT` never overwrites a file by accident. To replace one, send the `etag` you read it with as `If-Match`:
 
 ```bash
-# Write a file, then read it back
-curl -s -X PUT http://localhost:8080/files/notes/a.txt --data-binary 'hello'
-curl -s http://localhost:8080/files/notes/a.txt; echo
+# Store a file, and read it back
+curl -s -X PUT localhost:8080/files/notes/a.txt --data-binary 'hello'; echo
+curl -s localhost:8080/files/notes/a.txt; echo
 
-# Keep the file's tag, then write with it
-v=$(
-  curl -sI http://localhost:8080/files/notes/a.txt \
-    | tr -d '\r' \
-    | sed -n 's/^etag: //ip'
-)
-curl -s -X PUT http://localhost:8080/files/notes/a.txt -H "If-Match: $v" \
-  --data-binary 'hello again'
+# Replace it, with the version that was read
+v=$(curl -sI localhost:8080/files/notes/a.txt | tr -d '\r' | sed -n 's/^etag: //ip')
+curl -s -X PUT localhost:8080/files/notes/a.txt \
+  -H "If-Match: $v" --data-binary 'hello again'; echo
 
-# A write with an old tag is refused
-curl -s -X PUT http://localhost:8080/files/notes/a.txt -H "If-Match: $v" \
-  --data-binary 'too late'; echo
-
-# Delete the file, then restore its first version
-curl -s -X DELETE http://localhost:8080/files/notes/a.txt
-first=$(
-  curl -s "http://localhost:8080/files/notes/a.txt?versions" \
-    | python3 -c "import json, sys; print(json.load(sys.stdin)[-1]['id'])"
-)
-curl -s -X POST "http://localhost:8080/files/notes/a.txt?restore=$first" > /dev/null
-curl -s http://localhost:8080/files/notes/a.txt; echo
+# The same version again: someone has changed the file since
+curl -s -X PUT localhost:8080/files/notes/a.txt \
+  -H "If-Match: $v" --data-binary 'too late'
 ```
 
 ```text
@@ -465,194 +356,325 @@ curl -s http://localhost:8080/files/notes/a.txt; echo
 hello
 {"path":"files/notes/a.txt","bytes":11,"version":"…"}
 files/notes/a.txt: the file changed since it was opened: open it again, or save under another name
+```
+
+With no `If-Match`, a path that exists is refused with `409`. With an old one, it is `412`.
+
+### Bring a file back
+
+```bash
+# Delete the file, then restore its first version
+curl -s -X DELETE localhost:8080/files/notes/a.txt; echo
+first=$(curl -s "localhost:8080/files/notes/a.txt?versions" \
+  | python3 -c "import json, sys; print(json.load(sys.stdin)[-1]['id'])")
+curl -s -X POST "localhost:8080/files/notes/a.txt?restore=$first" > /dev/null
+curl -s localhost:8080/files/notes/a.txt
+```
+
+```text
 {"removed":"files/notes/a.txt"}
 hello
 ```
 
-A `PUT` with no `If-Match` to a path that exists answers `409`, and a `GET` of its `?version=`
-that isn't one of the file's answers `404`. Both are plain text. A `304` isn't sent for files: a
-`GET` always answers the bytes.
+- Each save is kept in the lake under `files/.versions/<path>/<ms>.<who>`, where `<ms>` is the time in milliseconds and
+  `<who>` the user who saved it. That `<ms>.<who>` is the version's `id`.
+- The newest 50 versions of a file are kept for 90 days (`PONDRA_FILE_VERSIONS` and `PONDRA_FILE_VERSIONS_DAYS`), for files up to 64 MB.
+- [`pondra.dropped`](/pondra/sql/system-tables/#dropped-objects-and-deleted-files) lists the deleted files, and `UNDROP FILE 'notes/a.txt'` brings one back too.
+- Every node reads the new bytes at its next statement.
+- A first folder named `~` or `Shared` is kept for later use, and is refused with the code `0A000`.
 
-## Functions, routines and secrets
+## Functions
 
-| Method and path | Role | Meaning |
+| Method and path | Role | What it does |
 |---|---|---|
-| `POST /functions/{name}` | admin | register a function run by your own Arrow Flight server |
-| `DELETE /functions/{name}` | admin | remove it |
-| `GET /functions` | admin | the lake's registered Flight functions, as an object by name |
-| `GET /routines` | read | the lake's SQL and Python functions and procedures, as an object by name |
-| `GET /secrets/{name}` | none | a secret's values: only for the token a running Python procedure is lent |
+| `GET /routines` | read | the lake's functions and procedures in SQL and Python, by name |
+| `GET /functions` | admin | the functions that your own servers run, by name |
+| `POST /functions/{name}` | admin | adds one, run by an Arrow Flight server of yours |
+| `DELETE /functions/{name}` | admin | removes it |
+| `GET /secrets/{name}` | none | a secret's values, only for the token that a running Python procedure is lent |
 
-The body of `POST /functions/{name}` is `{"flight": "http://host:port", "args": ["Utf8"], "returns":
-"Utf8", "rows": N}`, where `rows` is optional. A body that doesn't read answers `500` with the shape it
-expects. The name is lower-case letters, digits and `_`, as an extension's function's: `s.f(x)` in SQL is a
-dot call, `f(s, x)`, so a name with a dot is refused (`400`, 42602). See [functions](/pondra/sql/functions/#functions-you-bring). The answer is `{"function": name}`,
-and `{"dropped": name}` for `DELETE`.
+### `POST /functions/{name}`
 
-`GET /secrets/{name}` is what `pondra.secret(name)` calls inside a Python procedure. Any other
-token is refused, and so is a request with no token.
+| Field | What it is |
+|---|---|
+| `flight` | the server's address, such as `http://host:port` |
+| `args`, `returns` | the types it takes and gives, by Arrow's names |
+| `rows` | how many rows to send it at a time. You may leave it out |
+
+```bash
+curl -s localhost:8080/functions/redact \
+  -d '{"flight": "http://127.0.0.1:9000", "args": ["Utf8"], "returns": "Utf8"}'; echo
+curl -s -X DELETE localhost:8080/functions/redact
+```
+
+```text
+{"function":"redact"}
+{"dropped":"redact"}
+```
+
+The name is lower-case letters, digits and `_`. [Functions you bring](/pondra/sql/functions/#functions-you-bring) shows such a server.
 
 ## Projects
 
-A project's files go to the node that holds the database, with the environment's values and the
-git commit: the command line sends them, and [apply a project](/pondra/guides/projects/#apply-it)
-says what each request does. Every project route takes the same body:
+The command line sends a project's files to these. [Projects](/pondra/guides/projects/) says how to work with one.
 
-| Field | Meaning |
+| Method and path | Role | What it does |
+|---|---|---|
+| `POST /plan` | read | what an apply would change, and what it refuses |
+| `POST /apply` | admin, or `APPLY` on the database | makes the changes, then runs the tests. On a database that waits for approvals it answers `{"waiting": id, "ok": false, "steps"}`; `{"plan": id}` alone runs an approved plan |
+| `POST /approve` | `APPROVE` on the database, or whoever runs the nodes | approves a plan that waits: `{"plan": id, "note"}` |
+| `POST /test` | read | runs the project's tests |
+| `POST /status` | read | how the database differs from the files |
+| `POST /capture` | admin, or `APPLY` on the database | writes changes made by hand back as files |
+| `GET /export` | read | the whole database as project files, or an attached one with `?database=` |
+
+[Approve changes to production](/pondra/guides/approvals/) shows the approval. The other `POST`s take the same JSON body:
+
+| Field | What it is |
 |---|---|
-| `files` (required) | the project's files: a map of path to text, `pondra.toml` and `objects/`, `migrations/`, `seeds/`, `tests/` |
-| `env` | the environment whose `[env.…]` values and attached catalogs apply |
-| `commit` | the git commit, when the project is in git |
-| `secrets` | `$name` values from the applying machine: bound for the run, never kept |
-| `test` | `apply` only: run the tests after it |
-| `prune` | drop what the project no longer declares |
-| `plan` | `apply` only: the plan's `id` it showed; refused if the plan has changed since |
-| `names` | `capture` only: the objects to write (none: all of them) |
-
-| Method and path | Role | Meaning |
-|---|---|---|
-| `POST /plan` | read | what an apply would change, and what it refuses: `{"plan": {"id", "after", "steps", "refused", "tests"}, "project", "ok"}` |
-| `POST /apply` | admin, or APPLY on the database | apply the plan, then the tests: `{"apply", "status", "steps", "tests", "ok"}` |
-| `POST /test` | read | the project's tests alone: `{"tests": [...], "ok"}` |
-| `POST /status` | read | what differs from the database: to apply, changed outside an apply, untracked (`pondra status`): `{"status": {"after", "lines", "refused"}, "project", "ok"}` |
-| `POST /capture` | admin, or APPLY on the database | the files that write the chosen changed and untracked objects into the project, with a migration for a rename: `{"files", "captured", "migrations", "refused", "ok"}`, where each file's value is its new text (`null`: removed). The command line writes them (`pondra capture`) |
+| `files` | the project's files, as an object of path to text. Needed |
+| `env` | the environment whose values apply |
+| `commit` | the git commit, if there is one |
+| `secrets` | values for `$name`, used for this run and never kept |
+| `prune` | drops what the project no longer has |
+| `test` | for `/apply`: runs the tests after it |
+| `plan` | for `/apply`: the `id` of the plan you saw. It is refused if the plan has changed since |
+| `names` | for `/capture`: the objects to write, or all of them |
 
 ```bash
-curl -s -X POST http://localhost:8080/plan -H 'content-type: application/json' \
-  -d '{"files": {"pondra.toml": "[project]\nname = \"demo\"\n"}}'
+curl -s localhost:8080/plan -H 'content-type: application/json' -d '{
+  "files": {
+    "pondra.toml": "[project]\nname = \"shop\"\n",
+    "objects/fruit.sql": "CREATE TABLE fruit (name VARCHAR)"
+  }
+}'
 ```
 
 ```text
-{"plan":{"id":"d20f079062a3c20e","after":0,"steps":[],"refused":[],"tests":0,"new":true},"project":"demo","ok":true}
+{"plan":{"id":"92f165db6e3f6526","asked":"599b3c9a242532a515283571dd82c197a964c7a478c5deabdaa2d1621a791651","after":0,"steps":[{"mark":"+","change":"create","kind":"table","name":"fruit","what":"made","sql":["CREATE TABLE fruit (name VARCHAR)"]}],"refused":[],"tests":0},"project":"shop","ok":true}
 ```
 
-A project route with no `files` answers `422`. A project whose `pondra.toml` is missing or names no
-project answers `500`, with the reason.
+| Answer of | Fields |
+|---|---|
+| `/plan` | `plan` with its `id`, `asked` (the hash of everything it was made from), `after`, `steps`, `refused` and `tests`, then `project` and `ok` |
+| `/apply` | `apply`, `status`, `steps`, `tests` and `ok` |
+| `/test` | `tests` and `ok` |
+| `/status` | `status` with `after`, `lines` and `refused`, then `project` and `ok` |
+| `/capture` | `files`, where `null` is a file to remove, then `captured`, `migrations`, `refused` and `ok` |
 
-## The server
+## Health and metrics
 
-| Method and path | Role | Meaning |
+| Method and path | Role | What it does |
 |---|---|---|
-| `GET /stats` | none | health and position, as JSON |
-| `GET /healthz` | none | `ok` (200) while the process runs: a liveness check |
-| `GET /ready` | none | `ready` (200) when the node serves; `503` with the reason while it stops (`stopping`), while it catches up with its leader after a start (`catching up with the leader`), or when it can't reach its bucket (`can't reach the bucket: another node leads`): a readiness check |
-| `POST /login` | none | `{"user", "password"}`: a session for the user, answered `{"token": "ps_…", "until": ms, "user": name}`, to send as `Authorization: Bearer …` until it ends (`PONDRA_SESSION_HOURS`); `401` for a wrong password, and `429` with `Retry-After` after ten wrong ones in a minute |
-| `GET /whoami` | none | who the request signs in as: `{"user", "slug", "role", "superuser", "open"}`; `role` is `admin`, `write`, `read` or `none` |
-| `GET /sso` | none | the lake's identity providers, for a sign-in page's buttons: `{"providers": [{"name", "label", "issuer"}]}` (nothing secret). A provider's token signs in as `Authorization: Bearer …`, or as Basic's password |
-| `GET /sso/{provider}/start?to=…` | none | a browser's sign-in through a provider: `302` to its sign-in page, with the flow in a cookie signed with the lake's key (ten minutes). `to` is a path of this node's (the console's page), or `http://127.0.0.1:PORT/` with `challenge` (S256 of a verifier, RFC 7636) for `pondra login`; anything else is `400` |
-| `GET /sso/callback` | none | where the provider sends the browser back: the code exchanged, the ID token checked, and a `302` to `to`, with `#pondra_session=…&pondra_user=…&pondra_until=…` (or `#pondra_error=…`) for a page, `?code=pc_…` (or `?error=…`) for the command line. The provider is told this address as the redirect URI: add it there |
-| `POST /sso/token` | none | `{"code", "verifier"}`: the command line's code, within a minute and with the verifier whose challenge started it, for `{"token", "until", "user"}`, as `POST /login` answers |
-| `GET /.well-known/oauth-protected-resource` | none | what an MCP client reads to sign in (RFC 9728): the resource and the providers' issuers as its `authorization_servers`; `404` while the lake has no identity provider |
-| `GET /objects` | read | the lake's objects, and the lakes attached to it, as `{"objects": [...], "files": ...}`. Each object has `catalog`, `schema`, `name` and `kind` (`table`, `view`, `materialized view`, or `files` for [a view of files](/pondra/sql/statements/)); a table adds its `rows`, `bytes`, `files`, `key`, `partition`, `cluster`, `publish`, `not_null`, `defaults`, `ttl`, `merge` and `order_by`, a view its `sql`. `files` says where the lake's own files are, for `read_csv('…')`. What the console's catalog shows |
-| `GET /kinds` | read | every kind of object, part, pattern and format, one row each, as [`pondra.kinds`](/pondra/sql/system-tables/#every-object) lists them: `[{"kind", "is", "family", "inside", "statements", "privileges", "on_clone", "in_project", "undrop", "secret", "lists", "about", "also"}]`; a column that doesn't apply is `null`. The [glossary](/pondra/sql/glossary/) says what each one is |
-| `GET /export` | read | the project files that describe this database: a map of path to text, `pondra.toml` and an `objects/` file for each object. `?database=NAME` exports an attached database as this node sees it (`pondra diff` reads it that way) |
-| `GET /metrics` | read | Prometheus metrics, as text. A lake's tables are its totals (`pondra_tables`, `pondra_table_files`, `pondra_table_rows`, `pondra_table_bytes`, `pondra_table_entry_bytes`, `pondra_table_deleted_rows`), so a lake of thousands of tables is still a few lines |
-| `GET /metrics/tables` | read | the same table metrics for each table, labelled `table` (and `pondra_table_files` by `where`: `inline` or `sealed`), and `pondra_published_state_bytes` for each table published as Delta or Iceberg (labelled `format`): six lines a table, so scrape it on its own where you want each table's numbers |
-| `POST /tier` | admin | write the log into Parquet now: `{"rows_tiered": N}` |
-| `DELETE /sessions/{id}` | read | end a session: its temporary tables and views go, and so does its Python: `{"ended": true}` (`false` if it had none) |
-| `GET /sessions/{id}/python` | admin | the session's Python (a console page's cells): `{"running", "busy", "variables": [{"name", "type", "size", "look"}], "python": {"python", "version"}}` |
-| `POST /sessions/{id}/python` | admin | interrupt its running cell: it ends with `KeyboardInterrupt` and the variables stay (`{"done": "interrupted"}`); on Windows Python restarts instead (`"restarted"`) |
-| `DELETE /sessions/{id}/python` | admin | restart it: its variables go, its temporary tables stay (`{"restarted": true}`) |
-| `GET /python` | admin | the Python workers run with: `{"python", "given", "worker"}`; with `?all=1`, also `pythons`: each Python this machine has, tried (`path`, `version`, `pondra`, `pyarrow`, `ok`, `error`) |
-| `PUT /python` | admin, from this machine | `{"path": "…"}`: run workers with that Python from now on (it must have `pondra` and `pyarrow`), and next time too. Workers running now finish with the Python they have. Refused from another machine |
-| `POST /python/format` | admin | `{"code": "…"}`: Python code formatted by the node's Python, as ruff (or black, if it has no ruff) formats it: `{"code": "…"}`. The code is only read, never run |
-| `GET /` | none | [the console](/pondra/start/console/): a web page, with no data in it until you use it |
-| `GET /console/{file}` | none | the console's scripts, style sheet and modules by name (`console.js`, `console.css`, and the modules it loads, some the first time they are needed), and the extensions the node was given (`ext/{n}.js`, from `PONDRA_CONSOLE_EXTENSIONS`). Each has an `ETag`, and `304` when `If-None-Match` names it. `404` for a name it doesn't have |
-| `GET /console/settings` | none | the console's settings kept on this machine (theme, colours, layout), as JSON: `{}` if none |
-| `PUT /console/settings` | none, from this machine | keep them: a JSON object, at most 64 KB; `204`. From another machine `403`, and that page keeps its own. A body that isn't one JSON object is `400` |
+| `GET /healthz` | none | `ok` while the process runs |
+| `GET /ready` | none | `ready` when the node can serve, or `503` with the reason |
+| `GET /stats` | none | the node's role, its cluster and its place in the log, as JSON |
+| `GET /metrics` | read | every number of the node, for [Prometheus](/pondra/reference/metrics/) |
+| `GET /metrics/tables` | read | the files, rows and bytes of each table |
 
-`GET /stats` needs no token, so a load balancer can poll it. It answers `lake` (its name), `role` (`leader`,
-`follower` or `reader`), `leader` (its address), `term`, `nodes`, `hwm` (the newest commit),
-`shard_runs`, `python_workers`, `live_queries`, `version` (the node's release), `format` (the
-lake's, see [upgrades](/pondra/guides/upgrades/#which-releases-can-open-a-lake)) and `keys` (how the
-lake's own keys are kept: `sealed` by the master key, `clear`, or `none` until the lake makes them). On the leader it also has
-`untiered_rows`, `commits`, `commit_ms_p50`, `commit_ms_p95` and `releases` (each live node's
-release, by address). On a node with tokens, a request with no token gets no `lake`, `leader`, `nodes` or `releases`.
+**When to use them:** `/healthz` tells a supervisor whether to start the node again, and `/ready` tells a load balancer whether to send it work.
 
 ```bash
-# The node's stats, then its metrics
-curl -s http://localhost:8080/stats
-curl -s http://localhost:8080/metrics | head -3
-
-# Write the rows out to files now
-curl -s -X POST http://localhost:8080/tier
+curl -s localhost:8080/healthz; echo
+curl -s localhost:8080/ready; echo
+curl -s localhost:8080/stats | python3 -c "
+import json, sys
+s = json.load(sys.stdin)
+print(s['role'], s['nodes'])"
 ```
 
 ```text
-{"lake":"lake","role":"leader","leader":"127.0.0.1:8080","term":1,"nodes":["127.0.0.1:8080"],"hwm":8,"shard_runs":1,"python_workers":0,"live_queries":0,"version":"0.90.2","owner":false,"format":38,"keys":"clear","background_failures":{},"signed":false,"move_failed":null,"ack":{"mode":"auto","copies":1,"promise":"durable: a write is acknowledged once it is in the bucket (--ack auto: replicated once the lake has 3 or more nodes, durable until then)"},"releases":{"127.0.0.1:8080":"0.90.2"},"offers":{"127.0.0.1:8080":[]},"row_locks":0,"untiered_rows":0,"commits":11,"commit_ms_p50":1.28899,"commit_ms_p95":2.365491}
-# HELP pondra_role 1 for this node's role
-# TYPE pondra_role gauge
-pondra_role{role="leader"} 1
-{"rows_tiered":0}
+ok
+ready
+leader ['127.0.0.1:8080']
 ```
 
-## A folder of lakes
+`/ready` answers `stopping`, `catching up with the leader`, or `can't reach the bucket: another node leads` when it isn't ready.
 
-[`pondra serve`](/pondra/guides/server/) on a folder of lakes answers on one port for every database in it:
+`/stats` has these. On a node with tokens, a request with none doesn't get `lake`, `leader`, `nodes` or `releases`.
 
-| Method and path | Role | Meaning |
+| Field | What it says |
+|---|---|
+| `lake` | the lake's name |
+| `role`, `leader`, `term`, `nodes` | `leader`, `follower` or `reader`, the leader's address and term, and the nodes |
+| `hwm` | the newest commit the node has |
+| `version`, `format`, `releases` | the node's release, the [lake's format](/pondra/guides/upgrades/#which-releases-can-open-a-lake), and each node's release |
+| `keys` | how the lake's own keys are kept: `sealed`, `clear`, or `none` until it makes them |
+| `shard_runs`, `python_workers`, `live_queries` | what runs here now |
+| `untiered_rows`, `commits`, `commit_ms_p50`, `commit_ms_p95` | on the leader: rows not yet in Parquet, and how many commits it made, and how fast |
+
+`/metrics/tables` is six lines a table, so gather it apart from `/metrics`, and only if you want each table's numbers.
+
+## Sign in
+
+| Method and path | Role | What it does |
 |---|---|---|
-| `/db/{name}`, `/db/{name}/{*rest}` | as on a node | database `name`'s whole API, the node's path after its name: `POST /db/sales/sql`, `GET /db/sales/stats`, … |
-| any other path | as on a node | the default database's (`--default`) |
-| `GET /databases` | read | the databases: `[{"name", "running", "default"}]` |
-| `POST /databases` | admin | make one: `{"name": "hr"}`, as `CREATE DATABASE hr`; `400` with the reason if it can't |
-| `DELETE /databases/{name}` | admin | drop one, as `DROP DATABASE`: its folder is kept as it was for 7 days, under a mark (`pondra.dropped` lists it); `?purge=true` deletes it at once, as `DROP DATABASE … PURGE`; `?if_exists=true` is quiet about one that isn't there. `400` with the reason if it can't |
-| `POST /databases/{name}/undrop` | admin | bring a dropped one back, as `UNDROP DATABASE`: its mark taken off, served again. `400` with the reason if it can't (none kept under the name) |
-| `GET /console/…` | none | the console's files and settings, as on a node. `GET /` lists every database |
+| `POST /login` | none | gives a session's token for a user's name and password |
+| `GET /whoami` | none | who the request is from, and its role |
+| `GET /sso` | none | the identity providers that people can sign in with |
+| `GET /sso/{provider}/start` | none | sends a browser to a provider's sign-in page |
+| `GET /sso/callback` | none | where the provider sends the browser back |
+| `POST /sso/token` | none | ends a command line's sign-in, and gives its token |
+| `GET /.well-known/oauth-protected-resource` | none | tells an MCP client where to sign in (RFC 9728) |
 
-A database's node starts when its first request comes. If it can't start, the request answers `404`
-with the reason, and if a running node stops answering, `502`.
+### `POST /login`
 
 ```bash norun
-# A database's stats, and a query on it
-curl -s http://localhost:8080/db/sales/stats
-curl -s -X POST http://localhost:8080/db/sales/sql -d "SELECT count(*) FROM orders"
+curl -s localhost:8080/login \
+  -H 'content-type: application/json' \
+  -d '{"user": "ann", "password": "correct-horse-battery"}'
 ```
+
+```text
+{"token":"ps_eyJ1Ijoi…","until":1798285832789,"user":"ann"}
+```
+
+Send the token as `Authorization: Bearer …` until `until`, a time in milliseconds. `PONDRA_SESSION_HOURS` says how long that is. After ten wrong
+passwords in a minute the answer is `429`, with `Retry-After`.
+
+### `GET /whoami`
+
+```bash
+curl -s localhost:8080/whoami
+```
+
+```text
+{"user":"admin","role":"admin","superuser":true,"slug":"61646d696e","open":true}
+```
+
+`open` is `true` on a node that asks nobody for a token.
+
+### A browser's sign-in
+
+A page sends the browser to `/sso/{provider}/start?to=/path`, with the path to come back to. The provider sends it to `/sso/callback`,
+and the node on to that path, with `#pondra_session=…&pondra_user=…&pondra_until=…`, or `#pondra_error=…`. Give the provider the
+address of `/sso/callback` as its redirect URI.
+
+A command line gives `to=http://127.0.0.1:PORT/` and a `challenge` (RFC 7636, S256). It gets `?code=…` there, and sends
+`{"code", "verifier"}` to `/sso/token` within a minute. [Single sign-on](/pondra/guides/single-sign-on/) has the whole of it.
+
+## The lake
+
+| Method and path | Role | What it does |
+|---|---|---|
+| `GET /objects` | read | every table and view, here and in the attached lakes |
+| `GET /kinds` | read | every kind of object, as [`pondra.kinds`](/pondra/sql/system-tables/#every-object) lists them |
+| `POST /tier` | admin | writes the newest rows to Parquet now, not in a few seconds |
+
+```bash
+curl -s localhost:8080/objects | python3 -c "
+import json, sys
+for o in json.load(sys.stdin)['objects']:
+    print(o['name'], '-', o['kind'])"
+```
+
+```text
+events - table
+events_copy - table
+per_person - table
+points - table
+spend - materialized view
+ticks - table
+```
+
+Each object has its `catalog`, `schema`, `name` and `kind`. A table adds its `rows`, `bytes`, `files`, `key` and options, and a view its `sql`. `files`,
+beside `objects`, is the folder of the lake's own files.
+
+## Sessions and Python
+
+| Method and path | Role | What it does |
+|---|---|---|
+| `DELETE /sessions/{id}` | read | ends a [session](/pondra/reference/http-requests/#keep-a-session): its temporary tables and its Python go |
+| `GET /sessions/{id}/python` | admin | whether its Python is busy, and its variables |
+| `POST /sessions/{id}/python` | admin | interrupts the running cell. The variables stay, except on Windows, where Python starts again |
+| `DELETE /sessions/{id}/python` | admin | starts its Python again. The variables go, and the temporary tables stay |
+| `GET /python` | admin | which Python the node uses, and with `?all=1` every one on the machine |
+| `PUT /python` | admin, from this machine | uses another one from now on: `{"path": "…"}`. It must have `pondra` and `pyarrow` |
+| `POST /python/format` | admin | formats `{"code": "…"}` with the node's ruff or black. The code isn't run |
+
+## The console
+
+| Method and path | Role | What it does |
+|---|---|---|
+| `GET /` | none | [the console](/pondra/start/console/), a web page. It has no data until you sign in |
+| `GET /console/{file}` | none | the page's own files, and the extensions in `PONDRA_CONSOLE_EXTENSIONS` as `ext/{n}.js` |
+| `GET /console/settings` | none | its theme and layout, as kept on this machine |
+| `PUT /console/settings` | none, from this machine | keeps them: one JSON object of at most 64 KB |
+
+## Many databases on one server
+
+[`pondra serve`](/pondra/guides/server/) on a folder of lakes serves every database in it on one port.
+
+| Method and path | Role | What it does |
+|---|---|---|
+| `/db/{name}`, `/db/{name}/{*rest}` | as the path needs | every path on this page, for one database |
+| any other path | as the path needs | the same for the default database: `--default`, else `lake`, else the only one |
+| `GET /databases` | read | the databases |
+| `POST /databases` | admin | makes one: `{"name": "hr"}` |
+| `DELETE /databases/{name}` | admin | drops one, and keeps it for 7 days. `?purge=true` deletes it at once, and `?if_exists=true` says nothing if there is none |
+| `POST /databases/{name}/undrop` | admin | brings a dropped one back |
+
+```bash norun
+# Ask one database, make another, drop it and bring it back
+curl -s localhost:8080/db/sales/sql -d "SELECT 1 AS one"; echo
+curl -s localhost:8080/databases -d '{"name": "hr"}'; echo
+curl -s -X DELETE localhost:8080/databases/hr; echo
+curl -s localhost:8080/databases
+```
+
+```text
+[{"one":1}]
+{"database":"hr"}
+{"database":"hr","dropped":true,"kept_until":1798847432901}
+[{"name":"sales","running":true,"default":true}]
+```
+
+A client written for a node of one lake works unchanged, as its paths name no database. A database starts at its first request. The answer is `404` with the reason when it can't start, and `502` when it stops answering.
 
 ## Delta Sharing
 
-A node shares tables with other companies over the Delta Sharing protocol, at `/delta-sharing/…`.
-A recipient signs in with the token its profile gives it, as `Authorization: Bearer`, and reads only
-what the share names. [Sharing](/pondra/guides/sharing/) has the whole of it: making shares and
-recipients, the profile and the client.
+For the people you [share tables](/pondra/guides/sharing/) with. They sign in with the token in their profile, and read only what the share names.
 
-| Method and path | Meaning |
+| Method and path | What it does |
 |---|---|
-| `GET /delta-sharing/shares` | the shares this recipient may read |
+| `GET /delta-sharing/shares` | the shares they may read |
 | `GET /delta-sharing/shares/{share}` | one share |
 | `GET /delta-sharing/shares/{share}/schemas` | its schemas |
-| `GET /delta-sharing/shares/{share}/schemas/{schema}/tables` | the tables of a schema in the share |
+| `GET /delta-sharing/shares/{share}/schemas/{schema}/tables` | the tables of a schema |
 | `GET /delta-sharing/shares/{share}/all-tables` | every table of the share |
-| `GET`, `HEAD …/tables/{table}/version` | the table's current version; `?startingTimestamp=` for the version at that time |
-| `GET …/tables/{table}/metadata` | the table's protocol and metadata |
-| `POST …/tables/{table}/query` | the table's files for a query: a body with `version` or `timestamp` reads that version |
-| `GET …/tables/{table}/changes` | refused for now: `400 FEATURE_NOT_SUPPORTED` |
-| `GET`, `HEAD /delta-sharing/files/{link}` | one file, through a link that ends. A `Range` request answers `206` |
+| `GET`, `HEAD …/tables/{table}/version` | the table's version now, or at `?startingTimestamp=` |
+| `GET …/tables/{table}/metadata` | its columns and protocol |
+| `POST …/tables/{table}/query` | the files to read. `version` or `timestamp` in the body reads an older version |
+| `GET …/tables/{table}/changes` | not offered yet: `400`, `FEATURE_NOT_SUPPORTED` |
+| `GET`, `HEAD /delta-sharing/files/{link}` | one file, by a link that ends. It takes `Range` |
 
-A missing or unknown token is `401` with `errorCode` `UNAUTHENTICATED`. A link that isn't valid, or
-has ended, is `403` with `PERMISSION_DENIED`. More files a minute than `PONDRA_SHARE_FILES_PER_MINUTE`
-(10000) is `429`. Every request at this door is a row of `pondra.audit`, refusals too.
+```bash norun
+curl -s localhost:8080/delta-sharing/shares -H "Authorization: Bearer $TOKEN"
+```
 
-## Other doors on the same port
+```text
+{"items":[{"name":"acme","id":"5bbc7079-5eeb-4159-aec6-70b8f876ba19"}]}
+```
 
-| Path | Role | What it is |
-|---|---|---|
-| `POST /mcp` | read (writes need more) | the MCP server: see [MCP](/pondra/reference/mcp/) |
-| `/v1/…` | read; write for `POST` and `DELETE` | the Iceberg REST catalog: see [Iceberg REST](/pondra/reference/iceberg-rest/) |
-| `/delta-sharing/…` | a recipient's token | Delta Sharing: see the table above |
+No token, or an unknown one, is `401`. A link that has ended is `403`. More than 10,000 files in a minute (`PONDRA_SHARE_FILES_PER_MINUTE`) is `429`.
+Every request is a row of `pondra.audit`, and so is every refusal.
 
-The Postgres port, Arrow Flight and Kafka listen on their own ports: [Postgres](/pondra/reference/postgres/),
-[Flight](/pondra/reference/flight/) and [Kafka](/pondra/reference/kafka-protocol/).
+## Other protocols
 
-## Between nodes
+| Path or port | What it is |
+|---|---|
+| `POST /mcp` | the tools for AI agents: [MCP](/pondra/reference/mcp/) |
+| `/v1/…` | the catalog for other engines: [Iceberg REST](/pondra/reference/iceberg-rest/) |
+| ports of their own | [Postgres](/pondra/reference/postgres/), [Arrow Flight](/pondra/reference/flight/) and [Kafka](/pondra/reference/kafka-protocol/) |
+| `/cluster/…` | what the nodes say to each other. Don't call it, but let it through a firewall between them |
 
-Nodes in a cluster call each other on `/cluster/…` paths, over HTTPS when the node has a certificate.
-You don't call them, and a firewall between nodes must let HTTP through. Each call carries the
-caller's release and lake format (`x-pondra-version` and `x-pondra-format`), so the leader knows when
-every node can read a newer format.
+## Good to know
 
-<Aside type="caution">
-A request body is limited to 1 GiB. The body of an append or an insert must fit in memory on
-the node that takes it, so send big loads in batches. A compressed Arrow body that would unpack to more
-than the node's memory for queries is refused with 413.
-</Aside>
+- A change to a table, a view, a task or a function is made by the leader. Another node passes it on.
+- A body may be up to 1 GiB, and the rows of an append must fit in the node's memory. Send a big load in parts.
+
+## Related
+
+- [Sign-in, answers and errors](/pondra/reference/http-requests/): what is the same for every path.
+- [Python client](/pondra/reference/python/) and [JavaScript](/pondra/reference/javascript/): clients that do all of this for you.
+- [Metrics](/pondra/reference/metrics/): the numbers behind `/metrics`.

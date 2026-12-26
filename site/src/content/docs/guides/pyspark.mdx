@@ -1,58 +1,61 @@
 ---
-title: PySpark
-description: Run PySpark code on Pondra by changing its imports to pondra.spark, and see what differs.
+title: Run PySpark code
+description: Change a PySpark job's imports to pondra.spark, and it runs on a Pondra node with no JVM. See what differs.
+setup: |
+  DROP TABLE IF EXISTS orders;
+  CREATE TABLE orders (
+    id    BIGINT,
+    user  VARCHAR,
+    item  VARCHAR,
+    qty   INT,
+    price DOUBLE
+  );
+  INSERT INTO orders VALUES
+    (1, 'ann', 'tea', 2, 3.5),
+    (2, 'bob', 'cake', 1, 4.5),
+    (3, 'ann', 'tea', 1, 3.5),
+    (4, 'cy', 'coffee', 3, 3.0)
 ---
 
-import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
-
-`pondra.spark` is PySpark's names over Pondra's [frames](/pondra/guides/dataframes/). A PySpark job
-moves to Pondra by changing its imports. There is no JVM and no Spark in it: each DataFrame is one
-SQL statement that a Pondra node runs.
+`pondra.spark` has PySpark's names over Pondra's [frames](/pondra/guides/dataframes/). To move a job,
+change its imports. There is no JVM and no Spark in it. Each DataFrame becomes one SQL statement, and
+a Pondra node runs it.
 
 ```python
-# Was: from pyspark.sql import …
+# Was: from pyspark.sql import SparkSession, functions as F, Window
 from pondra.spark import SparkSession, functions as F, Window
 ```
 
-## Connect
+**When to use it:** you have a PySpark job that should run on a node, or you want PySpark's names over
+the tables a node keeps.
 
-`.remote()` takes a node's address. `.master("local[*]")` starts a node on a lake here, the way
-`pondra.connect("lake")` does (`.config("spark.pondra.lake", "path")` names the folder, default `./lake`).
+The examples read this table:
 
-<Tabs>
-  <TabItem label="A node">
-    ```python
-    from pondra.spark import SparkSession, functions as F, Window
+```sql
+-- Four orders, with the quantity and price of each
+SELECT * FROM orders ORDER BY id;
+```
 
-    # Connect Spark to the node on this machine
-    spark = SparkSession.builder.remote("pondra://localhost:8080").getOrCreate()
-    ```
-  </TabItem>
-  <TabItem label="A lake here">
-    ```python norun
-    spark = SparkSession.builder.master("local[*]").getOrCreate()
-    ```
-  </TabItem>
-</Tabs>
+```text
++----+------+--------+-----+-------+
+| id | user | item   | qty | price |
++----+------+--------+-----+-------+
+| 1  | ann  | tea    | 2   | 3.5   |
+| 2  | bob  | cake   | 1   | 4.5   |
+| 3  | ann  | tea    | 1   | 3.5   |
+| 4  | cy   | coffee | 3   | 3.0   |
++----+------+--------+-----+-------+
+```
 
-A token goes in as `.config("spark.pondra.token", "…")`.
+## Connect and query a table
 
-## Make a table and query it
-
-`createDataFrame` takes rows and column names. `write.saveAsTable` makes a lake table.
+`.remote()` takes a node's address. `.master("local[*]")` starts a node on a lake here instead, in the
+folder that `.config("spark.pondra.lake", …)` names (`./lake` by default). A token goes in as
+`.config("spark.pondra.token", "…")`.
 
 ```python
-# Four orders, saved as a table
-orders = spark.createDataFrame(
-    [
-        (1, "ann", "tea", 2, 3.5),
-        (2, "bob", "cake", 1, 4.5),
-        (3, "ann", "tea", 1, 3.5),
-        (4, "cy", "coffee", 3, 3.0),
-    ],
-    ["id", "user", "item", "qty", "price"],
-)
-orders.write.mode("overwrite").saveAsTable("orders")
+# Connect Spark to the node on this machine
+spark = SparkSession.builder.remote("pondra://localhost:8080").getOrCreate()
 
 # Spend per user, biggest first
 top = (
@@ -67,44 +70,36 @@ top.show()
 ```
 
 ```text
-user  spent  n
- ann   10.5  2
-  cy    9.0  1
- bob    4.5  1
++----+-------+---+
+|user|  spent|  n|
++----+-------+---+
+| ann|   10.5|  2|
+|  cy|    9.0|  1|
+| bob|    4.5|  1|
++----+-------+---+
 ```
 
-`toPandas()`, `toArrow()`, `collect()` (a list of `Row`), `count()`, `first()` and `take(n)` give the
-rows. The same job is one statement: `spark.sql("SELECT …")` runs SQL, and a DataFrame's
-temporary view is a name that SQL can read:
+`toPandas()`, `toArrow()`, `collect()`, `count()`, `first()` and `take(n)` give the rows. Windows
+(`Window.partitionBy(…)`, `F.row_number()`) work as they do in PySpark. The
+[PySpark names](/pondra/reference/pyspark/#results-and-display) list every method and function.
+
+## Query with Spark SQL
+
+`spark.sql` reads a query as Spark SQL does, so a job's SQL moves as it is. A DataFrame's temporary
+view is a name that SQL can read.
 
 ```python
-# Query the temp view with SQL, as a pandas frame
-top.createOrReplaceTempView("top")
-spark.sql("SELECT user FROM top WHERE spent > 5 ORDER BY user").toPandas()
-```
-
-### Spark's SQL
-
-`spark.sql` reads a query as Spark SQL does, so a job's SQL moves as it is: backticked names,
-strings in double quotes, `!`, `DIV`, `<=>`, `RLIKE`, `LATERAL VIEW [OUTER] explode(…)`, and Spark's
-functions where Spark and Pondra share a name and differ (`floor` and `ceil` give a `BIGINT`,
-`substring` counts a negative start from the end, `explode` names its column `col`), a `/` that is always
-fractional (`7 / 2` is 3.5; two DECIMALs keep Spark's places), a cast to an integer that cuts its fraction, and
-a cast written as its type's name (`int(x)`, `float('NaN')`, `string(x)`).
-
-```python
-# A query in Spark SQL, with its own quoting
+# Spark's own quoting, and Spark's DIV and RLIKE
 query = """
-    SELECT
-      `user`,
-      floor(price) AS whole,
-      substring(item, -2) AS tail,
-      qty DIV 2 AS pairs
-    FROM orders
-    WHERE item RLIKE '^t|^c' AND `user` != "bob" AND !(qty <=> NULL)
-    ORDER BY id
-    """
-
+  SELECT
+    `user`,
+    floor(price) AS whole,
+    substring(item, -2) AS tail,
+    qty DIV 2 AS pairs
+  FROM orders
+  WHERE item RLIKE '^t|^c' AND `user` != "bob"
+  ORDER BY id
+"""
 spark.sql(query).toPandas()
 ```
 
@@ -115,25 +110,36 @@ spark.sql(query).toPandas()
 2   cy      3   ee      1
 ```
 
-It takes a query, or a write (`INSERT`, `CREATE TABLE … AS`, `UPDATE`, `DELETE`, `MERGE`), read as Spark SQL; Pondra's
-own statements go as written. In SQL from anywhere else, `spark_sql('…')` is a table of a query in Spark's
-grammar ([SQL](/pondra/sql/statements/#queries)), and `SET language = 'spark'` reads all of a session's statements
-in it ([settings](/pondra/sql/statements/#settings-and-prepared-statements); an `INSERT` into an `INT` column
-rounds there: see [where it differs](/pondra/reference/pyspark/#where-it-differs-from-pyspark)).
+```python
+# The top spenders, as a view that SQL reads by name
+top.createOrReplaceTempView("top")
+spark.sql("SELECT user FROM top WHERE spent > 5 ORDER BY user").toPandas()
+```
 
-### Pondra's own SQL
+```text
+  user
+0  ann
+1   cy
+```
 
-`spark.sql` reads Spark SQL only. For what Spark's SQL has no words for, such as a measure or `INSERT … ON CONFLICT`,
-use `spark.con`, the connection under the session. Its `sql` takes Pondra's own SQL, `createDataFrame` makes the
-answer a Spark DataFrame, and `spark.sql` reads that DataFrame by the name you give it:
+Where a function means something else in Spark, such as `floor`, `substring` and the division, Pondra
+follows Spark. The [Spark's functions](/pondra/sql/functions/#sparks-functions) section lists them.
+`spark_sql('…')` runs a Spark query from SQL, and `SET language = 'spark'` reads a whole session in
+Spark's words.
+
+Spark SQL has no words for a measure or for `INSERT … ON CONFLICT`. For those, use `spark.con`, the
+connection under the session. Its `sql` takes Pondra's own SQL, and `createDataFrame` turns the answer
+into a Spark DataFrame that Spark SQL can read by name.
 
 ```python
 # A measure, in Pondra's own SQL, as a Spark DataFrame
 spend = spark.createDataFrame(
-    spark.con.sql("SELECT item, sum(qty * price) AS MEASURE spent FROM orders")
+    spark.con.sql(
+        "SELECT item, sum(qty * price) AS MEASURE spent FROM orders"
+    )
 )
 
-# Spark SQL reads it by name
+# Spark SQL reads it by the name it is given
 spark.sql("SELECT * FROM {spend} ORDER BY item", spend=spend).toPandas()
 ```
 
@@ -144,37 +150,12 @@ spark.sql("SELECT * FROM {spend} ORDER BY item", spend=spend).toPandas()
 2     tea   10.5
 ```
 
-### Windows
-
-Windows and column functions are PySpark's:
-
-```python
-# A window per user, in id order
-w = Window.partitionBy("user").orderBy("id")
-
-# Each order with the one before it for its user
-(
-    spark.table("orders")
-    .withColumn("nth", F.row_number().over(w))
-    .withColumn("prev_qty", F.lag("qty").over(w))
-    .orderBy("id")
-    .toPandas()
-)
-```
-
-```text
-   id user    item  qty  price  nth  prev_qty
-0   1  ann     tea    2    3.5    1       NaN
-1   2  bob    cake    1    4.5    1       NaN
-2   3  ann     tea    1    3.5    2       2.0
-3   4   cy  coffee    3    3.0    1       NaN
-```
-
 ## Read and write files
 
-`spark.read` and `df.write` are Pondra's [files and other lakes](/pondra/guides/files-and-other-lakes/)
-with Spark's spelling. A URL needs a secret that covers it, or a node started for you (`local[*]`),
-which may also read your own paths.
+`spark.read` and `df.write` read and write Pondra's
+[files and other lakes](/pondra/guides/files-and-other-lakes/) with Spark's spelling. A URL needs a
+[secret](/pondra/guides/secrets/) that covers it. The [writers and readers](/pondra/reference/pyspark/#writers)
+list every option and format.
 
 ```python norun
 # Read Parquet, CSV and Delta files from S3
@@ -187,11 +168,9 @@ top.write.mode("overwrite").partitionBy("user").parquet("s3://my-bucket/exports/
 top.write.mode("append").format("delta").save("s3://my-bucket/warehouse/top")
 ```
 
-`mode` is `"error"` (the default), `"append"`, `"overwrite"` or `"ignore"`.
+## Update and merge rows
 
-## Update and merge
-
-`DeltaTable` builds `UPDATE`, `DELETE` and `MERGE` as Delta on Spark does:
+`DeltaTable` makes `UPDATE`, `DELETE` and `MERGE` as Delta on Spark does. Each one is one commit.
 
 ```python
 from pondra.spark import DeltaTable
@@ -199,10 +178,12 @@ from pondra.spark import DeltaTable
 # A people table from two rows
 spark.createDataFrame(
     [("ann", "Oslo"), ("bob", "Lima")], ["user", "city"]
-).write.saveAsTable("people")
+).write.mode("overwrite").saveAsTable("people")
 
 # Updates: bob moves, and cy is new
-updates = spark.createDataFrame([("bob", "Rome"), ("cy", "Paris")], ["user", "city"])
+updates = spark.createDataFrame(
+    [("bob", "Rome"), ("cy", "Paris")], ["user", "city"]
+)
 
 # Merge the updates in: change the matches, add the new users
 (
@@ -225,71 +206,12 @@ spark.table("people").orderBy("user").toPandas()
 1   cy  Paris
 ```
 
-## Python functions
+The [DeltaTable names](/pondra/reference/pyspark/#deltatable) list each step of the builder.
 
-`F.udf`, `F.pandas_udf` and `spark.udf.register` make the lake's own [Python
-functions](/pondra/guides/functions-and-procedures/), which run on every node beside the data. Each is
-made when first used, and its imports, helper functions and constants go with it. Write it in a
-file or notebook, where Python can read its source:
-
-```bash
-# Write a script with three kinds of Python function
-cat > udfs.py <<'EOF'
-import re
-from pondra.spark import SparkSession, functions as F
-
-# Connect to the node on this machine
-spark = SparkSession.builder.remote("pondra://localhost:8080").getOrCreate()
-
-
-# A row function: one value at a time
-@F.udf("string")
-def shout(s):
-    return re.sub(r"[aeiou]", "*", s.upper())
-
-
-# A batch function, called once a batch with pandas Series
-@F.pandas_udf("double")
-def with_tax(price):
-    return price * 1.2
-
-
-# A lambda, registered by name for SQL
-spark.udf.register("half", lambda x: x / 2.0, "double")
-
-# Apply both functions, then the SQL one
-(
-    spark.table("orders")
-    .select("id", shout("item").alias("loud"), with_tax("price").alias("gross"))
-    .orderBy("id")
-    .show()
-)
-spark.sql("SELECT id, half(price) AS h FROM orders ORDER BY id").show()
-EOF
-
-# Run the script
-python3 udfs.py
-```
-
-```text
- id   loud  gross
-  1    TEA    4.2
-  2   CAKE    5.4
-  3    TEA    4.2
-  4 COFFEE    3.6
- id    h
-  1 1.75
-  2 2.25
-  3 1.75
-  4 1.50
-```
-
-The node needs Python for this: `pondra serve --python auto` (a node from `connect()` has it).
-
-## Streaming
+## Keep a query current as rows arrive
 
 Structured Streaming's `readStream` isn't there. A materialized view keeps a query up to date as
-rows arrive, and a DataFrame becomes one with `to_view`:
+rows arrive, and `to_view` makes one from a DataFrame:
 
 ```python
 # Quantity per user, kept as a materialized view
@@ -300,8 +222,34 @@ items.to_view("items_by_user", materialized=True)
 spark.sql("SELECT * FROM items_by_user ORDER BY user").toPandas()
 ```
 
-See [Windows and sessions](/pondra/guides/windows/) and [Joins over streams](/pondra/guides/stream-joins/).
+```text
+how items_by_user is kept: by key: spark_sum() needs every row of a group: the groups a change touches are worked out again; EXPLAIN CREATE MATERIALIZED VIEW shows how each step is kept
+  user  items
+0  ann      3
+1  bob      1
+2   cy      3
+```
 
-## Every name
+[Windows](/pondra/guides/windows/) and [joins over streams](/pondra/guides/stream-joins/) cover the
+streaming forms.
 
-[PySpark names](/pondra/reference/pyspark/) lists every name `pondra.spark` has, grouped by what it is for, each with an example, and [where Pondra differs from PySpark](/pondra/reference/pyspark/#where-it-differs-from-pyspark).
+## What differs
+
+What Pondra doesn't do, or does differently, is listed on the reference. These are the ones a job
+meets first:
+
+- `readStream`, `pivot`, RDDs and `DeltaTable.forPath` raise `NotImplementedError` and name the way
+  round. The [list of differences](/pondra/reference/pyspark/#where-it-differs-from-pyspark) has all
+  of them.
+- A Python function that a job defines with `F.udf` or `spark.udf.register` runs on the nodes, beside
+  the data. It needs the source of the function, so write it in a file, and the node needs Python.
+  [Write functions and procedures](/pondra/guides/functions-and-procedures/) covers the lake's own
+  Python functions.
+- There is no Scala or Java client, no `SparkContext`, and no Spark Connect server.
+
+## Related
+
+- [PySpark names](/pondra/reference/pyspark/): every name `pondra.spark` has, with an example of each.
+- [Work with frames](/pondra/guides/dataframes/): the same queries with Pondra's own methods.
+- [Query files and other lakes](/pondra/guides/files-and-other-lakes/): the files and tables that
+  `spark.read` reads.

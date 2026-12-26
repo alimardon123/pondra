@@ -1,0 +1,227 @@
+---
+title: Limit what a user may use
+description: Hold a user or a role to so many statements, seconds, rows or gigabytes, or send its writes to a branch.
+---
+
+One person's heavy query, or an agent in a loop, shouldn't take the node from everyone else. A user or a role can be held
+to limits, which each node keeps for itself.
+
+| You want | Use |
+|---|---|
+| few statements at once, and none that runs too long | [`MAX_QUERIES`, `STATEMENT_TIMEOUT`](#limit-queries-and-time) |
+| a share of the node's memory, and no more | [`MAX_MEMORY`](#cap-memory) |
+| a user that never writes, whatever it is granted | [`READ ONLY`](#read-only) |
+| short answers, such as for an agent | [`MAX_ROWS`](#cap-the-rows-of-an-answer) |
+| writes that you review before they reach the lake | [`WRITES TO BRANCH`](#send-writes-to-a-branch) |
+| a wrong sum refused, not only warned about | [`MEASURE_CHECKS`](#refuse-a-query-that-counts-wrong) |
+
+`0` lifts a limit. Superusers and the three role tokens have none. `PONDRA_USER_QUERIES` and `PONDRA_USER_STATEMENT_TIMEOUT` set a default for every user
+without its own, as [the environment reference](/pondra/reference/environment/) says.
+
+The examples sign in to a node that asks for a token. Start it first:
+
+```bash
+# Make the admin token, in a file
+cat > tokens.env <<EOF
+export PONDRA_ADMIN_TOKEN=$(
+  python3 -c "import secrets; print(secrets.token_urlsafe(16))"
+)
+EOF
+
+# Start a node that asks for it, and wait until it answers
+. ./tokens.env
+nohup pondra serve quota-lake --addr 127.0.0.1:8086 > quota.log 2>&1 &
+echo $! > quota.pid
+until curl -sf localhost:8086/stats > /dev/null; do sleep 0.3; done
+```
+
+The admin makes a table of notes, and a user, ann, who may read it and add to it:
+
+```python
+import re
+import pondra
+
+# The admin's connection, with the token from the file
+token = re.search(r"PONDRA_ADMIN_TOKEN=(\S+)", open("tokens.env").read())[1]
+admin = pondra.connect("http://localhost:8086", token=token)
+
+# Notes, with one line
+admin.sql("CREATE TABLE notes (id BIGINT, body VARCHAR)")
+admin.sql("INSERT INTO notes VALUES (1, 'first')")
+
+# Ann may read the notes, and add to them
+admin.sql("CREATE USER ann PASSWORD 'correct-horse-battery'")
+admin.sql("GRANT SELECT, INSERT ON notes TO ann")
+ann = pondra.connect(
+    "http://localhost:8086", user="ann", password="correct-horse-battery"
+)
+
+def attempt_as(db, sql):
+    try:
+        # A query runs when its rows are asked for
+        getattr(db.sql(sql), "rows", list)()
+        return "ran"
+    except Exception as e:
+        # The message, without the HTTP status
+        return str(e).split(" (GRANT")[0].split(": ", 1)[1]
+
+print(attempt_as(ann, "SELECT * FROM notes"))
+```
+
+```text
+ran
+```
+
+## Limit queries and time
+
+```python
+# Ann may run two queries at once, and each may take one second at most
+admin.sql("ALTER USER ann MAX_QUERIES 2 STATEMENT_TIMEOUT '1 second'")
+
+# A query that runs too long is stopped
+print(attempt_as(
+    ann, "SELECT sum(v) AS s FROM generate_series(1, 4000000000) AS g(v)"
+))
+```
+
+```text
+quota: ann's statements run at most 1 s (STATEMENT_TIMEOUT); this one was stopped
+```
+
+A write stopped this way may still land if it was already committing, as with Postgres's `statement_timeout` on a remote
+commit.
+
+## Cap memory
+
+`MAX_MEMORY '2 GB'` holds what a user's running statements on a node hold of its query memory together, not each one's.
+The size is `KB`, `MB`, `GB` or `TB`, and `0` lifts it. Past it, a sort, a join or an aggregation that can spill to disk
+spills and answers. Anything else is refused with `53200`, naming the option, while the other users' queries run on.
+
+## Read only
+
+`READ ONLY` makes a user or a role read and write nothing to the lake, whatever it is granted. It suits an agent
+that should only read: it can't write, even where a grant says it may. Its session's temporary tables and `$variables`
+still work, and a `CALL` runs, with each of its statements checked as the caller's. `READ WRITE` takes the rule back.
+
+```python
+# A read-only role with four queries at once, given to ann
+admin.sql("CREATE ROLE agent READ ONLY MAX_QUERIES 4")
+admin.sql("GRANT agent TO ann")
+
+# While the role is held, writes are refused and reads are not
+print(attempt_as(ann, "INSERT INTO notes VALUES (3, 'third')"))
+print(attempt_as(ann, "SELECT count(*) AS n FROM notes"))
+
+# Without the role, the write goes through
+admin.sql("REVOKE agent FROM ann")
+print(attempt_as(ann, "INSERT INTO notes VALUES (3, 'third')"))
+```
+
+```text
+permission denied: ann is READ ONLY (an option of its own or of a role it holds), so it may not write
+ran
+ran
+```
+
+## Cap the rows of an answer
+
+`MAX_ROWS n` holds each answer to `n` rows. Past them the answer is cut, and every door says so: over HTTP the
+`x-pondra-cut` header names the count, a notice says why, Postgres sends a `WARNING`, and an Arrow or Flight SQL stream's
+schema carries `pondra.cut`. Only rows sent back are cut: an `INSERT … SELECT`, a `CREATE TABLE … AS` and a refresh run
+whole, and a write's `RETURNING` rows are cut as a query's are. A stream of a table's rows, such as `/watch` or a Kafka
+fetch, has no end to cut at, so a user under `MAX_ROWS` is refused one, and should query the table with a `LIMIT`. A key
+lookup (`/lookup`) is never cut, so it is served.
+
+```python
+import requests
+
+# A read-write role that returns three rows at most
+admin.sql("ALTER ROLE agent READ WRITE MAX_ROWS 3")
+admin.sql("GRANT agent TO ann")
+
+# Ten rows are asked for, and three come back, cut
+answer = requests.post(
+    "http://localhost:8086/sql",
+    data="SELECT v FROM generate_series(1, 10) AS g(v)",
+    auth=("ann", "correct-horse-battery"),
+)
+print(len(answer.json()), answer.headers["x-pondra-cut"])
+admin.sql("REVOKE agent FROM ann")
+```
+
+```text
+3 3
+```
+
+## Send writes to a branch
+
+`WRITES TO BRANCH` sends a user's writes to a branch of its own, never to the lake. The branch is made when the user
+signs in, and it reads and writes with the grants the user holds here. Its sessions start there, and
+`current_database()` names it. A write the user sends to this database by name is refused, with `42501`.
+
+```python
+# Ann's writes go to a branch of their own, and the lake keeps none of them
+admin.sql("ALTER ROLE agent MAX_ROWS 0 WRITES TO BRANCH")
+admin.sql("GRANT agent TO ann")
+print(attempt_as(ann, "INSERT INTO notes VALUES (4, 'fourth')"))
+
+# The lake has no row 4, and the branch has one
+print(
+    admin.sql("SELECT count(*) AS n FROM notes WHERE id = 4").rows(),
+    admin.sql("SELECT count(*) AS n FROM ann_agent.public.notes WHERE id = 4").rows(),
+)
+admin.sql("REVOKE agent FROM ann")
+
+# Remove the branch
+admin.sql("DROP DATABASE ann_agent PURGE")
+```
+
+```text
+ran
+[{'n': 0}] [{'n': 1}]
+```
+
+The branch is named `<name>_agent`, with the user's name in lower case, and it is a clone of this database. Its files are
+shared until they are written.
+
+- The user's sessions start in the branch, and `current_database()` names it. A write the user sends to this database by
+  name is refused (`42501`), and the refusal names the branch.
+- The doors that write rows straight into a table write the branch too: `/append`, Flight's DoPut and
+  `COPY … FROM STDIN`. A Kafka topic is this database's table, so a produce is refused.
+- In a transaction, a write to the branch runs at once, as a commit of its own, and a notice says that `ROLLBACK` won't
+  undo it.
+- An insert's rows must meet any insert filter the user holds here (`42501`). An `UPDATE`, `DELETE` or `MERGE` of the
+  branch's table under a filter is refused (`0A000`).
+- `EXPIRING '1 day'` drops the branch once that long has passed since its last use, and the leader checks hourly. The
+  branch goes with its files when it holds no writes of its own. Otherwise it is kept for 7 days, so
+  `UNDROP DATABASE ann_agent` brings it back. The next sign-in makes a fresh one.
+- `NO WRITES TO BRANCH` takes the option back. `READ ONLY` beside it wins: such a user writes nowhere and gets no branch.
+  A superuser takes no role options.
+- Nobody else may make, attach or restore a database under a user's branch name (`42710`).
+
+The branch is read like any database, as `ann_agent.public.notes`, by the user and by this database's superusers, who
+review its work from here. The [environments guide](/pondra/guides/environments/) has the branches that a team makes on
+purpose.
+
+## Refuse a query that counts wrong
+
+`MEASURE_CHECKS` says how a query that likely counts wrong is told: as a warning (`NOTICE`), as an error (`ERROR`), or not
+at all (`OFF`). The strictest of the role's level, the user's and the session's setting wins, so a session may tighten it
+but never loosen it. A user or role that writes to a branch is `ERROR` unless it says otherwise. See
+[Checks on a query](/pondra/sql/measures/#checks-on-a-query).
+
+## Good to know
+
+- **Limits are each node's.** A user held to four statements at once may run four on each node.
+- **The tightest limit wins.** A user's own, a role's and `public`'s all count, and none lifts another.
+
+## Related
+
+- [Users, roles and grants](/pondra/guides/users/): who may read and change what.
+- [Connect an AI agent](/pondra/guides/agents/#choose-what-it-may-do): the sign-in to give an agent.
+- [CREATE USER, ROLE and GRANT](/pondra/sql/grant/): every option, with its syntax.
+
+```bash
+# Stop the node when you're done
+kill $(cat quota.pid)
+```

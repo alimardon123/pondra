@@ -1,0 +1,628 @@
+---
+title: CREATE FUNCTION
+description: Make a function in SQL or Python, with defaults and table results, and call it from any query.
+setup: |
+  CREATE OR REPLACE TABLE sales (id BIGINT, item VARCHAR, price DOUBLE, qty INT);
+  INSERT INTO sales VALUES (1, 'tea', 3.5, 2), (2, 'cake', 4.5, 1), (3, 'tea', 3.5, 3), (4, 'bun', 1.5, 6);
+  DROP FUNCTION IF EXISTS net;
+  DROP FUNCTION IF EXISTS pack;
+  DROP FUNCTION IF EXISTS twice;
+  DROP FUNCTION IF EXISTS on_item;
+  DROP FUNCTION IF EXISTS label;
+  DROP FUNCTION IF EXISTS gross;
+  DROP FUNCTION IF EXISTS shout;
+  DROP FUNCTION IF EXISTS countdown;
+  DROP FUNCTION IF EXISTS api_double;
+  DROP MACRO IF EXISTS add_tax
+after: SELECT id, item, price, qty FROM sales ORDER BY id
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+`CREATE FUNCTION` names a rule once, so every query can use it. A function is an expression that takes
+values and gives one back, or a query that gives a table. It is written in SQL, or in Python for the
+rules SQL can't say.
+
+Here is a function with a default: the rate is 0.2 unless the caller gives another one. The query after it
+calls the function on every sale:
+
+<Ways
+  sql={`-- A net price: the rate is 20 percent unless one is given
+    CREATE FUNCTION net(x DOUBLE, rate DOUBLE = 0.2) RETURNS DOUBLE
+    RETURN x * (1 - rate);`}
+  then={`-- Each price, net of the default rate
+    SELECT item, round(net(price), 2) AS net
+    FROM sales
+    ORDER BY id`}
+/>
+
+```text
++------+-----+
+| item | net |
++------+-----+
+| tea  | 2.8 |
+| cake | 3.6 |
+| tea  | 2.8 |
+| bun  | 1.2 |
++------+-----+
+```
+
+The examples start from the same sales. Each one starts from these rows:
+
+```sql
+-- The sales, one row per sale
+SELECT * FROM sales ORDER BY id;
+```
+
+```text
++----+------+-------+-----+
+| id | item | price | qty |
++----+------+-------+-----+
+| 1  | tea  | 3.5   | 2   |
+| 2  | cake | 4.5   | 1   |
+| 3  | tea  | 3.5   | 3   |
+| 4  | bun  | 1.5   | 6   |
++----+------+-------+-----+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+-- A function: its body is an expression, a query or Python
+CREATE [OR REPLACE] [TEMP] FUNCTION [IF NOT EXISTS] name
+  (parameter [type] [= default], …)
+  [RETURNS type | RETURNS TABLE (column type, …)]
+  [LANGUAGE python] [WITH (option = value, …)]
+  AS expression | RETURN expression | $$ body $$;
+
+-- A macro: the same kind of function, in DuckDB's words
+CREATE [OR REPLACE] [TEMP] MACRO [IF NOT EXISTS] name (parameter, …) AS expression;
+
+-- Remove one, with the name it has
+DROP FUNCTION [IF EXISTS] name;
+DROP MACRO [IF EXISTS] name;
+```
+
+| Option | What it does |
+|---|---|
+| [Defaults](#defaults) | A parameter with a default may be left out by the caller. |
+| [Named arguments](#named-arguments) | The caller names a parameter, and the others keep their defaults. |
+| [Without types](#without-types) | A function with no types takes each argument as it comes. |
+| [A table result](#a-table-result) | `RETURNS TABLE` gives the rows of a query. |
+| [A row at a time](#a-row-at-a-time) | `LANGUAGE python` runs the body once for each row. |
+| [A whole column at a time](#a-whole-column-at-a-time) | `vectorized = true` runs the body once for each batch. |
+| [A table from Python](#a-table-from-python) | A Python function returns rows, with `RETURNS TABLE`. |
+| [NULL in, NULL out](#null-in-null-out) | `strict = true` answers NULL for a NULL argument, without calling. |
+| [Reused answers](#reused-answers) | `cache` keeps an answer for the same arguments. |
+| [WITH options](#with-options) | The other options: `volatility`, `packages`, `entry` and `timeout`. |
+| [Temporary functions](#temporary-functions) | `TEMP` makes a function for one session only. |
+| [A macro](#a-macro) | `CREATE MACRO` makes a SQL function, as DuckDB does. |
+| [Replace a function](#replace-a-function) | `OR REPLACE` swaps in the new body. `IF NOT EXISTS` keeps the one there. |
+| [Drop a function](#drop-a-function) | `DROP FUNCTION` and `DROP MACRO` remove one, `IF EXISTS` takes none. |
+
+## SQL functions
+
+### Defaults
+
+A parameter after `=` (or after `DEFAULT`) is optional for the caller.
+
+**When to use it:** most calls use one value, and a few use another.
+
+<Ways
+  sql={`-- The pack size is one, and the unit is each, unless given
+    CREATE FUNCTION pack(item VARCHAR, qty INT = 1, unit VARCHAR = 'each')
+    RETURNS VARCHAR
+    RETURN CAST(qty AS VARCHAR) || ' ' || unit || ' of ' || item;`}
+  then={`-- Each sale, with the unit left to its default
+    SELECT id, pack(item, qty) AS label
+    FROM sales
+    ORDER BY id`}
+/>
+
+```text
++----+----------------+
+| id | label          |
++----+----------------+
+| 1  | 2 each of tea  |
+| 2  | 1 each of cake |
+| 3  | 3 each of tea  |
+| 4  | 6 each of bun  |
++----+----------------+
+```
+
+### Named arguments
+
+A caller names the parameter it gives, and leaves the others to their defaults. The names go before
+`=>` or `:=`, and a positional value may come first. `f(x = 1)` compares, as in Postgres.
+
+**When to use it:** a function has several defaults, and a call changes only one of them.
+
+```sql
+-- Make the function again, so this job defines every name it uses
+CREATE OR REPLACE FUNCTION pack(item VARCHAR, qty INT = 1, unit VARCHAR = 'each')
+RETURNS VARCHAR
+RETURN CAST(qty AS VARCHAR) || ' ' || unit || ' of ' || item;
+
+-- Each sale in bags: the item is given by position, the unit by name
+SELECT id, pack(item, unit => 'bag') AS label
+FROM sales
+ORDER BY id;
+```
+
+```text
++----+---------------+
+| id | label         |
++----+---------------+
+| 1  | 1 bag of tea  |
+| 2  | 1 bag of cake |
+| 3  | 1 bag of tea  |
+| 4  | 1 bag of bun  |
++----+---------------+
+```
+
+### Without types
+
+A parameter with no type takes its argument as it comes. The body's type follows from the arguments.
+
+**When to use it:** a short rule on numbers, where the types are plain.
+
+<Ways
+  sql={`-- Twice a quantity
+    CREATE FUNCTION twice(x) AS x * 2;`}
+  then={`-- Each sale, with its quantity doubled
+    SELECT item, twice(qty) AS two
+    FROM sales
+    ORDER BY id`}
+/>
+
+```text
++------+-----+
+| item | two |
++------+-----+
+| tea  | 4   |
+| cake | 2   |
+| tea  | 6   |
+| bun  | 12  |
++------+-----+
+```
+
+### A table result
+
+`RETURNS TABLE` names the columns of the rows the function gives. The body is a query, and each `$name`
+is a parameter.
+
+**When to use it:** a report you call with a value, such as one item's sales.
+
+<Ways
+  sql={`-- The sales of one item, with their quantities
+    CREATE FUNCTION on_item($i VARCHAR) RETURNS TABLE (id BIGINT, qty INT)
+    AS $$
+      SELECT id, qty
+      FROM sales
+      WHERE item = $i
+    $$;`}
+  then={`-- The tea sales, from the function
+    SELECT *
+    FROM on_item('tea')
+    ORDER BY id`}
+/>
+
+```text
++----+-----+
+| id | qty |
++----+-----+
+| 1  | 2   |
+| 3  | 3   |
++----+-----+
+```
+
+## Python functions
+
+A function with `LANGUAGE python` runs Python code on the nodes, beside their rows. It needs a node
+started with `--python` (a node from `connect()` has it). Its parameters are the names you declare,
+and its result is the type you declare.
+
+### A row at a time
+
+The body runs once for each row. It returns one value.
+
+**When to use it:** a rule Python does well and SQL does badly, such as a text format.
+
+<Ways
+  sql={`-- A label with the quantity and the item
+    CREATE FUNCTION label(item VARCHAR, qty INT)
+    RETURNS VARCHAR
+    LANGUAGE python AS $$
+      return str(qty) + ' x ' + item
+    $$;`}
+  python={`# A label with the quantity and the item
+    db.create_function(
+        "label",
+        "return str(qty) + ' x ' + item",
+        params={"item": "VARCHAR", "qty": "INT"},
+        returns="VARCHAR",
+    )`}
+  javascript={`// A label with the quantity and the item
+    await db.createFunction("label", {
+      params: { item: "VARCHAR", qty: "INT" },
+      returns: "VARCHAR",
+      body: "return str(qty) + ' x ' + item",
+    });`}
+  then={`-- Each sale as a label
+    SELECT id, label(item, qty) AS label
+    FROM sales
+    ORDER BY id`}
+/>
+
+```text
++----+----------+
+| id | label    |
++----+----------+
+| 1  | 2 x tea  |
+| 2  | 1 x cake |
+| 3  | 3 x tea  |
+| 4  | 6 x bun  |
++----+----------+
+```
+
+### A whole column at a time
+
+`vectorized = true` runs the body once for each batch of rows. The arguments come in as pyarrow
+arrays, and the body gives one array back. It is the fast shape for sums and products.
+
+**When to use it:** the same arithmetic on millions of rows.
+
+<Ways
+  sql={`-- A gross price: 20 percent on top, for a whole batch at once
+    CREATE FUNCTION gross(price DOUBLE) RETURNS DOUBLE
+    LANGUAGE python WITH (vectorized = true) AS $$
+      return price * 1.2
+    $$;`}
+  python={`# A gross price: 20 percent on top, for a whole batch at once
+    db.create_function(
+        "gross",
+        "return price * 1.2",
+        params={"price": "DOUBLE"},
+        returns="DOUBLE",
+        vectorized=True,
+    )`}
+  then={`-- Each sale's gross price
+    SELECT id, round(gross(price), 2) AS gross
+    FROM sales
+    ORDER BY id`}
+/>
+
+```text
++----+-------+
+| id | gross |
++----+-------+
+| 1  | 4.2   |
+| 2  | 5.4   |
+| 3  | 4.2   |
+| 4  | 1.8   |
++----+-------+
+```
+
+### A table from Python
+
+A Python function with `RETURNS TABLE` gives back a list of tuples, one tuple for each row. A
+DataFrame or an Arrow table works too.
+
+**When to use it:** a table that Python builds, such as a list of dates.
+
+<Ways
+  sql={`-- A countdown, as rows, from n down to 1
+    CREATE FUNCTION countdown(n BIGINT) RETURNS TABLE (i BIGINT, label VARCHAR)
+    LANGUAGE python AS $$
+      return [(i, 'step ' + str(i)) for i in range(n, 0, -1)]
+    $$;`}
+  python={`# A countdown, as rows, from n down to 1
+    db.create_function(
+        "countdown",
+        "return [(i, 'step ' + str(i)) for i in range(n, 0, -1)]",
+        params={"n": "BIGINT"},
+        returns={"i": int, "label": str},
+    )`}
+  then={`-- The countdown from three
+    SELECT *
+    FROM countdown(3)
+    ORDER BY i DESC`}
+/>
+
+```text
++---+--------+
+| i | label  |
++---+--------+
+| 3 | step 3 |
+| 2 | step 2 |
+| 1 | step 1 |
++---+--------+
+```
+
+### From a notebook or a file
+
+`@db.function` turns a Python function into the lake's. Its types come from its annotations. It needs
+the function's source, so write it in a file or a notebook, not at a prompt.
+
+**When to use it:** you keep the function in your code, with its tests, and SQL calls it too.
+
+```bash
+# A Python file, with one function that SQL and Python both call
+cat > fns.py <<'EOF'
+import pondra
+
+# Connect to the node on this machine
+db = pondra.connect("http://localhost:8080")
+
+
+# A function that makes a tag: lower case, words joined by dashes
+@db.function
+def tagline(title: str) -> str:
+    return "-".join(title.lower().split())
+
+
+# SQL calls the function
+print(db.sql("SELECT tagline('Big Tea Party') AS t").rows())
+
+# And Python calls the same function
+print(tagline("Big Tea Party"))
+EOF
+
+# Run the file
+python3 fns.py
+```
+
+```text
+[{'t': 'big-tea-party'}]
+big-tea-party
+```
+
+## Options
+
+### NULL in, NULL out
+
+`strict = true` answers NULL for a NULL argument, and the body never runs for it.
+
+**When to use it:** a rule that has no meaning without its value.
+
+<Ways
+  sql={`-- Shout the item, and keep a NULL a NULL
+    CREATE FUNCTION shout(t VARCHAR) RETURNS VARCHAR
+    LANGUAGE python WITH (strict = true) AS $$
+      return t.upper() + '!'
+    $$;`}
+  python={`# Shout the item, and keep a NULL a NULL
+    db.create_function(
+        "shout",
+        "return t.upper() + '!'",
+        params={"t": "VARCHAR"},
+        returns="VARCHAR",
+        strict=True,
+    )`}
+  then={`-- The loud item, and a NULL that stays NULL
+    SELECT id, shout(item) AS loud, shout(CAST(NULL AS VARCHAR)) AS none
+    FROM sales
+    WHERE id <= 2
+    ORDER BY id`}
+/>
+
+```text
++----+-------+------+
+| id | loud  | none |
++----+-------+------+
+| 1  | TEA!  |      |
+| 2  | CAKE! |      |
++----+-------+------+
+```
+
+### Reused answers
+
+`cache = '10 minutes'` keeps the answer for the same arguments, for that long. A body that calls an API
+or a model is then called once, not once for each row of each query.
+
+**When to use it:** a call that costs time or money, and gives the same answer for a while.
+
+<Ways
+  sql={`-- Double a quantity, and keep each answer for ten minutes
+    CREATE FUNCTION api_double(x BIGINT) RETURNS BIGINT
+    LANGUAGE python WITH (cache = '10 minutes') AS $$
+      return x * 2
+    $$;`}
+  python={`# Double a quantity, and keep each answer for ten minutes
+    db.create_function(
+        "api_double",
+        "return x * 2",
+        params={"x": "BIGINT"},
+        returns="BIGINT",
+        cache="10 minutes",
+    )`}
+  then={`-- Each sale's doubled quantity
+    SELECT id, api_double(qty) AS doubled
+    FROM sales
+    ORDER BY id`}
+/>
+
+```text
++----+---------+
+| id | doubled |
++----+---------+
+| 1  | 4       |
+| 2  | 2       |
+| 3  | 6       |
+| 4  | 12      |
++----+---------+
+```
+
+### WITH options
+
+The other options go in `WITH (…)`, after `LANGUAGE python`.
+
+- **`volatility`** is `'immutable'`, `'stable'` or `'volatile'`, the default. A query that calls a volatile
+  Python function is never answered from the result cache.
+- **`packages`** names the packages the code needs, such as `'requests, jinja2'`. Each node installs them
+  once.
+- **`entry`** names a function of a module, when the body is a module. That function runs.
+- **`timeout`** is the seconds one call may take, 60 by default. A call over it stops its worker.
+
+The Postgres words `STRICT`, `IMMUTABLE`, `STABLE` and `VOLATILE` work in place of the first two.
+
+## Temporary functions
+
+`CREATE TEMP FUNCTION` makes a function that only the session sees. It is used before a lake function of
+the same name, and it ends with the session. It can be a SQL function only.
+
+**When to use it:** a rule you need for one piece of work, and not for the lake.
+
+```sql
+-- A function that only this session has: each price in cents
+CREATE OR REPLACE TEMP FUNCTION cents(x DOUBLE) RETURNS BIGINT
+RETURN round(x * 100)::BIGINT;
+
+-- Each price in cents, in this session
+SELECT item, cents(price) AS cents
+FROM sales
+ORDER BY id;
+```
+
+```text
++------+-------+
+| item | cents |
++------+-------+
+| tea  | 350   |
+| cake | 450   |
+| tea  | 350   |
+| bun  | 150   |
++------+-------+
+```
+
+## A macro
+
+`CREATE MACRO` is DuckDB's name for a SQL function. It makes the same kind of function, and the lake keeps it.
+
+**When to use it:** you bring a DuckDB query, and it calls a macro.
+
+<Ways
+  ours
+  sql={`-- Add 20 percent tax to a price
+    CREATE MACRO add_tax(x) AS x * 1.2;`}
+  then={`-- Each price with its tax
+    SELECT item, round(add_tax(price), 2) AS taxed
+    FROM sales
+    ORDER BY id`}
+/>
+
+```text
++------+-------+
+| item | taxed |
++------+-------+
+| tea  | 4.2   |
+| cake | 5.4   |
+| tea  | 4.2   |
+| bun  | 1.8   |
++------+-------+
+```
+
+## Replace and drop
+
+### Replace a function
+
+`CREATE OR REPLACE` takes the place of a function of the same name, and its callers use the new body.
+`IF NOT EXISTS` leaves the function there alone, and does nothing else.
+
+**When to use it:** you change a rule, and every query that calls it should use the new one.
+
+```sql
+-- The first version doubles
+CREATE OR REPLACE FUNCTION twice(x) AS x * 2;
+
+-- The second replaces it, and triples
+CREATE OR REPLACE FUNCTION twice(x) AS x * 3;
+
+-- Each sale's quantity, with the new rule
+SELECT item, twice(qty) AS three
+FROM sales
+ORDER BY id;
+```
+
+```text
++------+-------+
+| item | three |
++------+-------+
+| tea  | 6     |
+| cake | 3     |
+| tea  | 9     |
+| bun  | 18    |
++------+-------+
+```
+
+### Drop a function
+
+`DROP FUNCTION` removes a function, and `DROP MACRO` removes a macro. `IF EXISTS` does not fail when the
+name is not there.
+
+**When to use it:** a rule is no longer needed, and nothing calls it.
+
+```sql
+-- Make a function, then drop it
+CREATE FUNCTION scratch(x) AS x + 1;
+
+-- Remove it again
+DROP FUNCTION scratch;
+
+-- No function of that name is left
+SELECT count(*) AS remaining
+FROM pondra.functions
+WHERE name = 'scratch';
+```
+
+```text
++-----------+
+| remaining |
++-----------+
+| 0         |
++-----------+
+```
+
+## What it answers
+
+Over HTTP, a `CREATE FUNCTION` answers with the name it made. A `DROP` says whether it dropped one, and
+names it if it did.
+
+```text
+{"function":"net"}
+{"function":"scratch","dropped":true}
+{"dropped":false}
+```
+
+## Good to know
+
+- Pondra has no `CREATE AGGREGATE`: a function works on one row, one batch or a table. A total is
+  `sum` in a query.
+- A Python function needs a node started with `--python`. Without it the statement is refused (`0A000`),
+  and the message says which flag to add.
+- A Python function has no connection to the lake, so `pondra.sql` inside it fails. Pass the rows in as
+  arguments, or use a procedure.
+- A Python error comes back with its words and the line it was raised at (`38000`). Code that does not
+  parse is found when the function is made (`42601`).
+- `DROP FUNCTION` is refused while a view or task calls the function (`2BP01`), and `CASCADE` drops
+  those too. `DROP MACRO` is refused the same way while a view calls the macro, and its message says to use `DROP FUNCTION … CASCADE`.
+- A function's body may name its parameters as `name` or `$name`. Any other `$name` is refused when the function is made.
+- A Python function can't be `TEMP`, since it is the lake's.
+- An argument is the caller's value, even when the body reads a table with a column of that name. When the query and the
+  body read the same table under the same name, the call is refused: give the query's an alias (`FROM orders AS o`).
+- A function that calls another uses it as it is when the query runs, and so does a view. A materialized view keeps the
+  function as it was when the view was made.
+- A stored view or a lake function can't call a temporary function, since its other readers don't have it. A
+  `CREATE TEMP VIEW` can.
+
+## Related
+
+- [Write your own functions](/pondra/guides/functions-and-procedures/): the guide, with Python functions,
+  secrets and the rights a call runs with.
+- [CREATE PROCEDURE and CALL](/pondra/sql/create-procedure/): a job you call, rather than a value you use.
+- [SQL functions](/pondra/sql/functions/): the functions Pondra ships, to try before you write one.
+- [Python reference](/pondra/reference/python/#functions-and-procedures): `create_function` and
+  `@db.function` in full.

@@ -213,12 +213,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    does; on the library's own runtime, never the caller's thread (a host's thread may have 512 KB of
    stack, invariant 195); while the node starts, restarts or has failed, 503 with 57P03 and the
    reason. Its body comes a piece at a time as the node writes it (`pondra_read`, one or two pieces
-   ahead), each copied out before the next, so the library never holds a second copy of an answer: 10 M rows into
-   pandas take `pondra.open()` 1.77 s and 517 MB, `local()` 2.22 s and 524 MB with its node's (the median of five). Answers that stream for ever (`/live`,
+   ahead), so the library never holds a second copy of an answer. Tables beside a request, and an Arrow answer's
+   batches, cross as they lie in memory (`capi/src/handed.rs`, `pondra_request_rows`, ADR-128): **nothing of the host's
+   outlives its request**, so a statement that may keep rows reads a copy (`statement::ran_body`, the one place), and an answer
+   to a request that brought tables is copied on its way out. Answers that stream for ever (`/live`,
    `/watch`) go to the loopback door. Every C entry
    catches a panic (unwinding across `extern "C"` is undefined) and says why through
    `pondra_last_error`. A child forked after `open` is refused by name, the request and an open
-   alike: it shares its parent's node. `tools/inprocess_check.py`: SQL, frames, pandas, a file on
+   alike: it shares its parent's node. `tools/inprocess_check.py`: SQL, frames, pandas, every type as over HTTP, no memory of the host's kept, a file on
    this machine, a live query, a lake reopened, a second open, a misspelt or changed setting, 50
    opens and closes (threads, files and idle wakeups back where they were), a fork.
 306. **The packages run the library through a launcher, and the library is found where it was installed**

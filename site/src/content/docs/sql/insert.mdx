@@ -103,7 +103,8 @@ A row with no column list gives the table's first columns in order, and the rest
 
 ### Rows you write out
 
-A list of rows, each in brackets and separated by commas. Each row gives its values in the table's column order.
+A list of rows, each in brackets and separated by commas. Each row gives its values in the table's column order. A
+row with more values than the table has columns is refused (`42601`).
 
 **When to use it:** a few rows you already have in your program or a script.
 
@@ -507,10 +508,14 @@ many it inserted. With `RETURNING`, the answer is the rows instead.
 
 ## Good to know
 
-- A plain `INSERT` of a key the table holds is refused with `23505`, and nothing of the statement is written. Over
-  HTTP it answers `409`.
+- A plain `INSERT` of a key the table holds is refused with `23505`, and nothing of the statement is written. Two rows
+  with one key in the same statement are refused the same way. Over HTTP it answers `409`.
 - Two rows with one key in one `ON CONFLICT … DO UPDATE` are refused with `21000`. `DO NOTHING` keeps the first of
   them.
+- An `INSERT` into a table that isn't there is refused. `CREATE TABLE … AS SELECT` makes one from a query.
+- `INSERT … SELECT` is for as many rows as you have: a long answer goes straight into the table's files, on every
+  core, and a short one is as quick as `VALUES`. Send a stream of small batches with
+  [append](/pondra/guides/append/).
 - NULLs never conflict: two rows with NULL in a `UNIQUE` column both go in.
 - MySQL's `ON DUPLICATE KEY UPDATE` is refused by name. Write `ON CONFLICT (key) DO UPDATE SET` instead.
 - Python and PySpark insert with a method of their own, `write_table` and `insertInto`, which are plain inserts. The
@@ -520,4 +525,4 @@ many it inserted. With `RETURNING`, the answer is the rows instead.
 
 - [UPDATE](/pondra/sql/update/): changes the rows that are there, with a `WHERE` and a `FROM` another table.
 - [MERGE](/pondra/sql/merge/): updates, deletes and inserts in one statement, from a source. It works on a table with no key too.
-- [Change rows](/pondra/guides/change-rows/): a guide to changing rows, with exactly-once changes and the change feed.
+- [Update, delete and merge](/pondra/guides/change-rows/): a guide to changing rows, with exactly-once changes and the change feed.

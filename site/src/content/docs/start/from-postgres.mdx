@@ -1,0 +1,229 @@
+---
+title: Coming from Postgres
+description: Your driver and SQL work. Here is what behaves differently.
+setup: |
+  DROP TABLE IF EXISTS shipments;
+  CREATE TABLE shipments (id BIGINT PRIMARY KEY, parcel TEXT, weight DOUBLE PRECISION CHECK (weight >= 0));
+  INSERT INTO shipments VALUES (1, 'box', 7.5), (2, 'crate', 4.5), (3, 'box', 3.5), (4, 'tube', 9.0)
+---
+
+Pondra speaks the Postgres wire protocol, so your driver and your SQL work, and transactions, keys and error codes
+behave as they do in Postgres. This page shows what answers differently, how to bring a database across, and what is not there.
+
+Most of your SQL runs unchanged. [Coming from Postgres or DuckDB](/pondra/sql/differences/) lists every answer that differs.
+
+## The SQL you know
+
+This query is ordinary Postgres SQL, and it runs here as it is.
+
+```sql
+-- Total weight per parcel, heaviest first
+SELECT parcel, sum(weight) AS total
+FROM shipments
+GROUP BY parcel
+ORDER BY total DESC, parcel;
+```
+
+```text
++--------+-------+
+| parcel | total |
++--------+-------+
+| box    | 11.0  |
+| tube   | 9.0   |
+| crate  | 4.5   |
++--------+-------+
+```
+
+## Connect with your driver
+
+A node listens for Postgres clients on the address you give `--pg`. Connect with the host, port, user and password you
+would use for Postgres. With no users in the lake, any user name works.
+
+```bash norun
+pondra serve lake --pg 127.0.0.1:5432
+```
+
+This is a psycopg query against the page's node, the way your application would run it:
+
+```python
+import psycopg
+
+dsn = "host=localhost port=5432 user=admin dbname=lake"
+
+# Total weight per parcel, through the driver
+with psycopg.connect(dsn, autocommit=True) as conn:
+    query = """
+        SELECT parcel, sum(weight) AS total
+        FROM shipments
+        GROUP BY parcel
+        ORDER BY parcel
+    """
+    print(conn.execute(query).fetchall())
+```
+
+```text
+[('box', 11.0), ('crate', 4.5), ('tube', 9.0)]
+```
+
+`psql`'s `\d` works, and so do SQLAlchemy's inspector and pgjdbc. [Postgres port](/pondra/reference/postgres/) lists
+what the port answers, and [BI and SQL tools](/pondra/guides/bi-tools/) has the settings for each.
+
+## SQL that differs
+
+These two answers surprise people first. Each query runs here, with its answer under it, and then Postgres's.
+
+### A half of a float rounds differently
+
+```sql
+-- A half of a float rounds away from zero here
+SELECT round(CAST(2.5 AS DOUBLE PRECISION)) AS rounded;
+```
+
+```text
++---------+
+| rounded |
++---------+
+| 3.0     |
++---------+
+```
+
+Postgres answers `2`, the even neighbour. `round_even(x, n)` rounds a half to the even neighbour here.
+
+### Intervals add up
+
+```sql
+-- A unit written twice adds up
+SELECT INTERVAL '1 day 1 day' AS added;
+```
+
+```text
++--------+
+| added  |
++--------+
+| 2 days |
++--------+
+```
+
+Postgres refuses a unit written twice. Here the two days add up to `2 days`.
+
+## Transactions and locks
+
+`BEGIN` and `COMMIT` make several statements one commit, as in Postgres. The default level is `READ COMMITTED`: a statement waits for a row
+that another transaction changed, until that transaction ends. `SELECT … FOR UPDATE` locks the rows you read, and
+`FOR UPDATE NOWAIT` refuses at once instead of waiting. A transaction lives on one node, so behind a load balancer
+keep its connection on one node.
+
+```sql
+-- Lock shipment 2, change it, and commit the change
+BEGIN;
+
+-- Lock the row first, so no other change comes in between
+SELECT id, weight FROM shipments WHERE id = 2 FOR UPDATE;
+
+-- Add one to it
+UPDATE shipments SET weight = weight + 1 WHERE id = 2;
+
+COMMIT;
+
+-- The change, after the commit
+SELECT id, weight FROM shipments WHERE id = 2;
+```
+
+```text
++----+--------+
+| id | weight |
++----+--------+
+| 2  | 5.5    |
++----+--------+
+```
+
+`SERIALIZABLE` is refused (`0A000`), because `REPEATABLE READ` is snapshot isolation and allows write skew. Ask for
+`REPEATABLE READ`, and lock the rows you read. `FOR UPDATE SKIP LOCKED` is refused too: wait for the row, or write
+`NOWAIT`. [Transactions](/pondra/guides/transactions/) has the waits and the errors.
+
+## Keys, checks and indexes
+
+`PRIMARY KEY`, `UNIQUE` and `FOREIGN KEY` are enforced, as in Postgres. A row that breaks one is refused with the
+code Postgres uses: `23505` for a repeated key, `23503` for a foreign key with no row to point at, and `23514` for a
+`CHECK` that fails.
+
+`ON CONFLICT` changes the row whose key is taken, as in Postgres:
+
+```sql
+-- Insert the row, or change the one whose id is taken
+INSERT INTO shipments VALUES (1, 'box', 8.0)
+ON CONFLICT (id) DO UPDATE SET weight = excluded.weight;
+
+-- Row 1 after the change
+SELECT id, parcel, weight FROM shipments WHERE id = 1;
+```
+
+```text
++----+--------+--------+
+| id | parcel | weight |
++----+--------+--------+
+| 1  | box    | 8.0    |
++----+--------+--------+
+```
+
+Indexes work differently. The lake keeps each column's range for every file, so a filter skips the files that can't
+match, and a key finds one row quickly. `CREATE INDEX` adds a Bloom filter to each file written from then on, which helps
+`c = …` on a value that may lie anywhere, such as an email. `USING gin (c gin_trgm_ops)` serves `LIKE '%word%'`. [CREATE INDEX](/pondra/sql/create-index/) says which columns.
+[Keyed tables](/pondra/concepts/keyed-tables/) says how.
+
+`ALTER TABLE … ADD COLUMN` takes no constraint. Add the column, then add the constraint on its own:
+`ALTER TABLE shipments ADD CONSTRAINT shipments_weight_ok CHECK (weight < 1000000)`.
+
+## Copy a database in
+
+Pondra does not attach a Postgres database: it attaches Iceberg, Delta, Kafka and shares, and lakes of its own. To
+bring a table across, export it from Postgres with `\copy shipments TO 'shipments.csv' CSV` in `psql`, then stream
+the rows in with `COPY … FROM STDIN`. This example streams two rows in:
+
+```python
+import psycopg
+
+dsn = "host=localhost port=5432 user=admin dbname=lake"
+
+# Two more shipments, streamed in as CSV
+with psycopg.connect(dsn, autocommit=True) as conn:
+    with conn.cursor() as cur:
+        copy_sql = "COPY shipments (id, parcel, weight) FROM STDIN (FORMAT csv)"
+        with cur.copy(copy_sql) as copy:
+            copy.write("5,bag,3.25\n6,box,2.0\n")
+
+    # The table's rows now
+    print(conn.execute("SELECT count(*) FROM shipments").fetchone()[0])
+```
+
+```text
+6
+```
+
+To keep the tables equal as they change, follow the Postgres changes with
+[Copy changes from another database](/pondra/guides/change-data-capture/).
+
+## What is not there
+
+Pondra refuses what it can't do before anything runs, and names what to write instead.
+
+| You know | In Pondra |
+|---|---|
+| `CREATE TRIGGER` | Refused (`0A000`). Keep the result as a [materialized view](/pondra/sql/create-materialized-view/), or follow the table with a [task](/pondra/sql/create-task/). |
+| a PL/pgSQL function, `LANGUAGE plpgsql` | Refused. Write it with `LANGUAGE sql` or `LANGUAGE python`, or as `RETURN expression`. |
+| `CREATE EXTENSION pg_trgm` | Refused. Install a Pondra extension from its file: `INSTALL pg_trgm FROM 'path or URL'`, then `LOAD pg_trgm`. |
+| `LISTEN` and `NOTIFY` | Refused: not built yet, and planned for 1.1. `GET /watch/{table}` streams a table's rows as they commit. |
+| `SERIALIZABLE` | Refused (`0A000`). Use `REPEATABLE READ`, and lock the rows you read. |
+| `FOR UPDATE SKIP LOCKED` | Refused (`0A000`). Use `FOR UPDATE NOWAIT`, which refuses at once (`55P03`). |
+| `ALTER TABLE … ADD COLUMN … CHECK` | Refused (`0A000`). Add the column, then `ADD CONSTRAINT`. |
+| `CREATE INDEX` that changes the order rows are read in | It builds a Bloom filter, which serves `c = …`, or a list of words, which serves `LIKE`. For a range or an order, use [`CLUSTER BY`](/pondra/guides/layout/). |
+
+[Data types](/pondra/sql/types/) lists how each Postgres type is kept here, and [What is not supported](/pondra/sql/not-supported/)
+lists every refusal.
+
+## Related
+
+- [Postgres port](/pondra/reference/postgres/): every setting, the types, `COPY`, cursors and the catalog.
+- [Change several tables together](/pondra/guides/transactions/): one commit for several statements, and what two writers do.
+- [Copy changes from another database](/pondra/guides/change-data-capture/): follow a Postgres table as it changes.
+- [Coming from DuckDB](/pondra/start/from-duckdb/): the same comparison for a DuckDB user.

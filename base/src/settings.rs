@@ -392,7 +392,7 @@ pub const CORE: &[Setting] = &[
         .on(Topic::Access, r#"`true`: this node may install and run an extension whose file no one signed (`INSTALL name FROM 'file or URL'`). Every extension is unsigned for now, so an admin starts each node that should run one with it"#)
         .says_default(r#"off"#),
     node("PONDRA_AUDIT", List, Is("role,ddl,function"))
-        .on(Topic::Access, r#"what the [audit log](/pondra/guides/security/#the-audit-log) keeps, by class: `role`, `ddl`, `function`, `write`, `read`, `misc`, `all`, or `off`. Refusals are always kept, and a protected database's row writes unless `off`"#),
+        .on(Topic::Access, r#"what the [audit log](/pondra/guides/audit-log/) keeps, by class: `role`, `ddl`, `function`, `write`, `read`, `misc`, `all`, or `off`. Refusals are always kept, and a protected database's row writes unless `off`"#),
     node("PONDRA_AUDIT_DAYS", Days, Is("90"))
         .on(Topic::Access, r#"how many days `pondra.audit` keeps. Read when the log is first made"#),
     node("PONDRA_BACKGROUND_SHARE", Float, Is("0.25"))
@@ -424,7 +424,7 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_CONSOLE_DIR", Path, No)
         .on(Topic::Memory, r#"a folder the console's own files are read from on every request, instead of the built-in ones. For working on the console itself"#),
     node("PONDRA_CONSOLE_EXTENSIONS", Paths, No)
-        .on(Topic::Memory, r#"scripts the console loads after its own, separated as `PATH` is: an [extension](/pondra/start/console/#extend-it) adds sections, tabs, views of answers and actions. Served at `/console/ext/{n}.js`"#),
+        .on(Topic::Memory, r#"scripts the console loads after its own, separated as `PATH` is: an [extension](/pondra/reference/console/#extend-it) adds sections, tabs, views of answers and actions. Served at `/console/ext/{n}.js`"#),
     node("PONDRA_CORES", Int, Of(cores))
         .on(Topic::Spread, r#"the number of cores a node counts: a query runs one partition for each. Set it to stand for another machine's count"#)
         .says_default(r#"this machine's cores"#),
@@ -434,7 +434,7 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_DATABASE_IDLE_SECS", Secs, Is("600"))
         .on(Topic::Memory, r#"serving a [folder of lakes](/pondra/guides/server/): a database's node with no connection open and no request on its way, that nothing has used for this long, and that has nothing left to tier, stops. The next query starts it again"#),
     node("PONDRA_IDLE_EXIT_SECS", Secs, Is("0"))
-        .on(Topic::Memory, r#"`pondra serve --idle-exit`: the node stops, as on SIGTERM, once nobody has used it for this long and it has nothing left to tier ([a node that runs only while used](/pondra/guides/deploy/#a-node-that-runs-only-while-used))"#)
+        .on(Topic::Memory, r#"`pondra serve --idle-exit`: the node stops, as on SIGTERM, once nobody has used it for this long and it has nothing left to tier ([a node that runs only while used](/pondra/guides/service/#a-node-that-runs-only-while-used))"#)
         .says_default(r#"off"#),
     node("PONDRA_DEBUG_FAIL_STEP", Switch, No)
         .on(Topic::Debugging, r#"a step's number: that step of every spread query fails once on each node, so its second try runs. It prints nothing; tests use it to check that a retried step answers as one node does"#),
@@ -590,7 +590,7 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_RUNS_DAYS", Days, Is("30"))
         .on(Topic::Housekeeping, r#"how many days the run log, `pondra.runs`, keeps. Read when the log is first made"#),
     node("PONDRA_SECRET_KEY", Secret, No)
-        .on(Topic::Access, r#"the master key that wraps each [secret's](/pondra/sql/statements/#files-and-secrets) own key, and seals the lake's own keys (sessions', the nodes'). Every node of a cluster needs the same one"#)
+        .on(Topic::Access, r#"the master key that wraps each [secret's](/pondra/sql/create-secret/) own key, and seals the lake's own keys (sessions', the nodes'). Every node of a cluster needs the same one"#)
         .says_default(r#"one made for the machine"#),
     node("PONDRA_SECRET_KEY_PREVIOUS", Secret, No)
         .on(Topic::Access, r#"the master key before it changed: secrets' keys and the lake's own keys it wrapped still open, and the leader rewraps them with the new one when it starts"#),
@@ -600,7 +600,7 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_SESSION_HOURS", Hours, Is("12"))
         .on(Topic::Access, r#"how long a user's session lasts (`POST /login`, a Flight handshake)"#),
     node("PONDRA_SESSION_IDLE_SECS", Secs, Is("3600"))
-        .on(Topic::Memory, r#"a session a client named by an id (over HTTP, MCP or Flight SQL) ends once it has been idle this long, its temporary tables, its settings and its [Python](/pondra/guides/functions-and-procedures/#cells-that-share-variables) variables with it; a Postgres connection's lasts as long as the connection"#),
+        .on(Topic::Memory, r#"a session a client named by an id (over HTTP, MCP or Flight SQL) ends once it has been idle this long, its temporary tables, its settings and its [Python](/pondra/guides/scripts/#cells-that-share-variables) variables with it; a Postgres connection's lasts as long as the connection"#),
     node("PONDRA_SHARED_KEY_FILE", Path, No)
         .on(Topic::Access, r#"where neither `PONDRA_SECRET_KEY` nor an admin token is set, the master key is the one in this file (made there if it doesn't exist) instead of the machine's"#),
     node("PONDRA_SHARE_FILES_PER_MINUTE", Int, Is("10000"))
@@ -664,9 +664,9 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_TRUSTED_PROXIES", List, No)
         .on(Topic::Access, r#"your own load balancers, ingresses or reverse proxies, as addresses and ranges (`10.0.0.0/8,192.168.1.5`)"#),
     node("PONDRA_TXN_IDLE_SECS", Secs, Is("600"))
-        .on(Topic::Memory, r#"a transaction idle this long ends, rolled back ([Transactions](/pondra/guides/change-rows/#transactions))"#),
+        .on(Topic::Memory, r#"a transaction idle this long ends, rolled back ([Transactions](/pondra/guides/transactions/))"#),
     node("PONDRA_USER_QUERIES", Int, No)
-        .on(Topic::Access, r#"how many statements a user without its own `MAX_QUERIES` runs at once on a node ([quotas](/pondra/guides/security/#quotas))"#),
+        .on(Topic::Access, r#"how many statements a user without its own `MAX_QUERIES` runs at once on a node ([quotas](/pondra/guides/quotas/))"#),
     node("PONDRA_USER_STATEMENT_TIMEOUT", Time, No).was(&["PONDRA_USER_TIMEOUT"])
         .on(Topic::Access, r#"how long a statement of a user without its own `STATEMENT_TIMEOUT` may run, as `PONDRA_STATEMENT_TIMEOUT` is written (`30s`, `5min`; a bare number is milliseconds)"#), // (a bare number is ms, as PONDRA_STATEMENT_TIMEOUT reads one: the old name took seconds)
     node("PONDRA_VIEW_RUNS", Int, Of(view_runs))

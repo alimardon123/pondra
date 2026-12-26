@@ -1,0 +1,226 @@
+---
+title: Coming from DuckDB
+description: What stays the same, what differs, and what you gain.
+setup: |
+  DROP TABLE IF EXISTS orders;
+  CREATE TABLE orders (id BIGINT, item VARCHAR, amount DOUBLE);
+  INSERT INTO orders VALUES (1, 'tea', 7.5), (2, 'cake', 4.5), (3, 'tea', 3.5), (4, 'pie', 9.0)
+---
+
+DuckDB runs your queries and reads your files on one machine. Pondra runs the same SQL and reads the same files,
+and adds what a lake shared by several programs needs: many writers, views that follow each write, and more than
+one machine. This page shows the queries that answer differently, and how to bring your data across.
+
+Most of your queries run unchanged. [Coming from Postgres or DuckDB](/pondra/sql/differences/) lists every answer
+that differs, by subject.
+
+## The SQL you know
+
+This query is DuckDB's, and it runs here as it is. The examples start from a small table of orders.
+
+```sql
+-- The biggest order of each item
+SELECT item, id, amount
+FROM orders
+QUALIFY row_number() OVER (
+    PARTITION BY item
+    ORDER BY amount DESC
+  ) = 1
+ORDER BY item;
+```
+
+```text
++------+----+--------+
+| item | id | amount |
++------+----+--------+
+| cake | 2  | 4.5    |
+| pie  | 4  | 9.0    |
+| tea  | 1  | 7.5    |
++------+----+--------+
+```
+
+`GROUP BY ALL`, `SELECT * EXCLUDE (…)` and `CREATE MACRO` work with DuckDB's words too. The
+[short forms](/pondra/guides/query/#short-forms) lists the shortcuts Pondra takes from DuckDB.
+
+## What answers differently
+
+These four answers surprise people first. Each query runs here, with its answer under it, and then DuckDB's.
+
+### Whole numbers divide to a whole number
+
+```sql
+-- Whole numbers divide to a whole number, cut toward zero
+SELECT 5 / 2 AS whole, -7 / 2 AS negative;
+```
+
+```text
++-------+----------+
+| whole | negative |
++-------+----------+
+| 2     | -3       |
++-------+----------+
+```
+
+DuckDB answers `2.5` and `-3.5`. To get a decimal here, make one side a float: `CAST(5 AS DOUBLE) / 2` is `2.5`.
+
+### NULLs come first in a descending sort
+
+```sql
+-- A NULL is above every value, so DESC puts it first
+SELECT x
+FROM (VALUES (2), (NULL), (1)) AS t(x)
+ORDER BY x DESC;
+```
+
+```text
++---+
+| x |
++---+
+|   |
+| 2 |
+| 1 |
++---+
+```
+
+DuckDB puts a NULL last in both directions by default. Write `ORDER BY x DESC NULLS LAST` here to get DuckDB's order.
+
+### A backslash escapes in LIKE
+
+```sql
+-- The backslash escapes the underscore, which then matches a plain underscore
+SELECT 'a_b' LIKE 'a\_b' AS escaped;
+```
+
+```text
++---------+
+| escaped |
++---------+
+| true    |
++---------+
+```
+
+DuckDB answers `false`, because it has no escape character unless you name one with `ESCAPE`. `LIKE 'a\_b' ESCAPE '\'`
+is `true` in both.
+
+### A cast to VARCHAR(n) cuts the text
+
+```sql
+-- A cast to VARCHAR(3) keeps three characters
+SELECT CAST('abcdef' AS VARCHAR(3)) AS cut;
+```
+
+```text
++-----+
+| cut |
++-----+
+| abc |
++-----+
+```
+
+DuckDB keeps all six characters, because it doesn't cut a `VARCHAR(n)` cast. Use `substring(s, 1, 3)` to keep the
+first three in both.
+
+## Open your files and tables
+
+Pondra reads a file where it lies, with the same readers DuckDB has: `read_csv`, `read_parquet` and `read_json`.
+A folder name reads every file of that format in it, and each query reads the files as they are then.
+
+A DuckDB database file (`.duckdb`) is not read. Export each table, as a CSV or a Parquet file, and read the file
+here. In DuckDB, export a table with its header line:
+
+```sql norun
+-- In DuckDB: write the table as CSV, with a header line
+COPY orders TO 'orders.csv' (HEADER);
+```
+
+For a big table, write Parquet instead with `COPY orders TO 'orders.parquet' (FORMAT parquet)`. The reader names are
+the same. Put the file in the lake's files with an HTTP `PUT`. This example writes the file and puts it there:
+
+```bash
+# The export, put in the lake's files under export/
+printf 'id,item,amount\n5,fig,3.25\n6,tea,2.0\n' > orders.csv
+curl -s -T orders.csv localhost:8080/files/export/orders.csv
+```
+
+Then read it where it lies, and copy its rows into a table when you want them in the lake:
+
+```sql
+-- The exported file, read as a table
+SELECT * FROM read_csv('export/orders.csv') ORDER BY id;
+```
+
+```text
++----+------+--------+
+| id | item | amount |
++----+------+--------+
+| 5  | fig  | 3.25   |
+| 6  | tea  | 2.0    |
++----+------+--------+
+```
+
+```sql
+-- Copy the file's rows into a table of the lake
+CREATE TABLE exported AS
+SELECT * FROM read_csv('export/orders.csv');
+
+-- The copied rows
+SELECT * FROM exported ORDER BY id;
+```
+
+```text
++----+------+--------+
+| id | item | amount |
++----+------+--------+
+| 5  | fig  | 3.25   |
+| 6  | tea  | 2.0    |
++----+------+--------+
+```
+
+A table made from a file is a copy. The file can change after it, and the table keeps the rows it copied. To follow
+the file, keep the `read_csv` in a view instead. [Query files and other lakes](/pondra/guides/files-and-other-lakes/)
+has the readers' options, and [Load data](/pondra/guides/load-data/) the ways to copy rows in.
+
+## What you gain: writes from many places, views, a cluster
+
+DuckDB works on one machine, in the process that opens it. A Pondra node serves many programs at once, and several
+nodes can serve one lake.
+
+- **Writes from many places.** Each change is a commit, and a transaction makes several changes one commit. Two
+  programs that change the same row take turns: the second waits for the first to commit.
+  [Transactions](/pondra/guides/transactions/) shows each case.
+- **Views that follow the writes.** A [view](/pondra/guides/views/) reads the tables as they are when you ask, and a
+  materialized view keeps its answer up to date as its tables change.
+- **More machines.** Several nodes on one bucket are one lake, and any of them answers a query.
+  [Clusters](/pondra/guides/clusters/) has the setup.
+- **Your tools connect as they do to Postgres.** A node also speaks the Postgres wire protocol, so drivers and BI tools
+  connect to it. [Postgres port](/pondra/reference/postgres/) lists what they see.
+
+## What is not there
+
+Pondra refuses each statement it can't do, before it runs anything, and names what to write instead.
+
+| You know | In Pondra |
+|---|---|
+| `ATTACH 'shop.duckdb'`, or a `.duckdb` file | Not read. Pondra names the formats it reads: export each table, as above. |
+| `PRAGMA table_info('orders')` | Refused (`0A000`): write `DESCRIBE orders`. |
+| `EXPORT DATABASE 'dir'` | Refused (`0A000`): write `BACKUP DATABASE TO 'backups/shop'`, which copies the database to a folder. |
+| `INSTALL spatial` | Refused: spatial isn't built in. Pondra's extensions are installed from their file, with `INSTALL … FROM`. |
+
+The DuckDB extensions built in are `httpfs`, `parquet`, `json`, `icu`, `iceberg`, `delta` and `aws`. [Install
+extensions](/pondra/sql/install/) has the list and the rest of the rules.
+
+Pondra is new: its first release was in 2026. The [what 1.0 keeps](/pondra/reference/stability/) page says which
+parts it promises not to change from 1.0 on.
+
+## Good to know
+
+- `DESCRIBE` answers the questions `PRAGMA table_info` answered. It names each type in Postgres's words, such as
+  `bigint` and `text`.
+- A file read with `read_csv` is read again by each query, so a change to the file shows in the next answer.
+
+## Related
+
+- [Coming from Postgres or DuckDB](/pondra/sql/differences/): every answer that differs, by subject.
+- [Query files and other lakes](/pondra/guides/files-and-other-lakes/): the readers, folders and buckets, with no copy.
+- [Change several tables together](/pondra/guides/transactions/): several changes as one commit, and what two writers do.
+- [Coming from Postgres](/pondra/start/from-postgres/): the same comparison for a Postgres user.

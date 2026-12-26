@@ -1,0 +1,149 @@
+---
+title: Let old rows expire
+description: Give a keyed table a time to live, so rows older than it are hidden from every read.
+setup: |
+  DROP TABLE IF EXISTS sessions;
+  DROP TABLE IF EXISTS logins;
+  CREATE TABLE sessions (
+    sid       VARCHAR PRIMARY KEY,
+    last_seen TIMESTAMP,
+    page      VARCHAR
+  );
+  INSERT INTO sessions VALUES
+    ('a1', now(), '/home'),
+    ('b2', TIMESTAMP '2020-01-01 00:00:00', '/cart'),
+    ('c3', now(), '/pay')
+after:
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+A time to live, or TTL, hides a row once its time column is older than an interval you give. The row is hidden from
+every read at once. Its bytes leave the table's files later, in the background, and nothing you run has to wait for that.
+Use it for rows that are useful for a while, such as sessions, readings or a cache.
+
+**When to use it:** rows that nobody needs after a set time, and that would otherwise grow without end.
+
+The examples start from three sessions. Session `b2` was last seen in 2020, so it is already past its time. The `stale`
+column says which rows are.
+
+```sql
+-- The sessions, and whether each was last seen over an hour ago
+SELECT
+  sid,
+  page,
+  last_seen < now() - INTERVAL '1 hour' AS stale
+FROM sessions
+ORDER BY sid;
+```
+
+```text
++-----+-------+-------+
+| sid | page  | stale |
++-----+-------+-------+
+| a1  | /home | false |
+| b2  | /cart | true  |
+| c3  | /pay  | false |
++-----+-------+-------+
+```
+
+<Connect />
+
+## Set a time to live
+
+`TTL` takes the timestamp or date column, `+`, and the interval. Put it after the key when you create the table, or
+add it later with `ALTER TABLE`. Here it is added to a table that already has rows, and the old session goes at once.
+
+<Ways ours sql={`-- Hide sessions last seen more than an hour ago
+ALTER TABLE sessions
+  TTL last_seen + INTERVAL '1 hour'`} then={`SELECT sid, page FROM sessions ORDER BY sid`} />
+
+```text
++-----+-------+
+| sid | page  |
++-----+-------+
+| a1  | /home |
+| c3  | /pay  |
++-----+-------+
+```
+
+[CREATE TABLE](/pondra/sql/create-table/#ttl) shows the same clause in a new table.
+
+## What happens to views
+
+A plain view reads the table each time it is read, so it hides the same rows. Here the view is made with the time to
+live in place.
+
+```sql
+-- Hide sessions last seen more than an hour ago
+ALTER TABLE sessions
+  TTL last_seen + INTERVAL '1 hour';
+
+-- A view of the sessions that are still live
+CREATE VIEW live_sessions AS
+  SELECT sid, page
+  FROM sessions;
+
+-- The live sessions
+SELECT sid FROM live_sessions ORDER BY sid;
+```
+
+```text
++-----+
+| sid |
++-----+
+| a1  |
+| c3  |
++-----+
+```
+
+## Change or remove it
+
+`ALTER TABLE` changes the interval, and `RESET (ttl)` takes the time to live away. A hidden row may come back when you do
+that, as long as its bytes are still in the files. Don't count on it: they may have gone already.
+
+```sql
+-- Keep two hours instead: session b2 is still past it
+ALTER TABLE sessions
+  TTL last_seen + INTERVAL '2 hours';
+
+-- The sessions kept
+SELECT sid, page FROM sessions ORDER BY sid;
+```
+
+```text
++-----+-------+
+| sid | page  |
++-----+-------+
+| a1  | /home |
+| c3  | /pay  |
++-----+-------+
+```
+
+```sql
+-- Take the time to live away: rows stay from now on
+ALTER TABLE sessions RESET (ttl);
+```
+
+[ALTER TABLE](/pondra/sql/alter-table/) has every change a table can take.
+
+## When space comes back
+
+The files keep a row past its time until the table's oldest files are rewritten, and that happens in the background.
+A read never shows such a row, whether or not its bytes are gone. [Keyed tables](/pondra/concepts/keyed-tables/#how-the-files-are-kept)
+says when a table is rewritten.
+
+## Good to know
+
+- A time to live works on a keyed table only, and its column must be a timestamp or a date. Any other table is refused with
+  `TTL: a timestamp or date column of a keyed table`.
+- The interval is in seconds, minutes, hours, days or weeks. `INTERVAL '1 month'` is refused: write `INTERVAL '30 days'`.
+- [AT](/pondra/sql/at/) refuses a keyed table with a time to live, so the past of such a table can't be read.
+
+## Related
+
+- [How rows are kept by key](/pondra/concepts/keyed-tables/#how-the-files-are-kept): what a key does, and how the files drop old rows.
+- [CREATE TABLE](/pondra/sql/create-table/#ttl): the clause in a new table, with its options.
+- [ALTER TABLE](/pondra/sql/alter-table/): changing and removing the time to live.
+- [Read and restore the past](/pondra/guides/past/): reading a table as it was, which a time to live rules out.

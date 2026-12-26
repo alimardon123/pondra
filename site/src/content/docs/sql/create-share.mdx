@@ -1,0 +1,530 @@
+---
+title: CREATE SHARE and RECIPIENT
+sidebar:
+  label: CREATE SHARE
+description: Share tables, parts of a table and views with a company, make it a recipient, and take access back.
+setup: |
+  DETACH IF EXISTS partner;
+  DROP RECIPIENT IF EXISTS acme_corp;
+  DROP RECIPIENT IF EXISTS lee_co;
+  DROP RECIPIENT IF EXISTS reader;
+  DROP RECIPIENT IF EXISTS bo_partner;
+  DROP SHARE IF EXISTS acme;
+  DROP SHARE IF EXISTS europe;
+  DROP SHARE IF EXISTS partners;
+  DROP MATERIALIZED VIEW IF EXISTS big_orders;
+  CREATE OR REPLACE TABLE orders (id BIGINT, region VARCHAR, total DOUBLE) WITH (partition_by = 'region');
+  INSERT INTO orders VALUES (1, 'EU', 10.5), (2, 'US', 20.0), (3, 'EU', 7.25), (4, 'UK', 3.0);
+  CREATE OR REPLACE MATERIALIZED VIEW big_orders AS SELECT id, total FROM orders WHERE total > 5;
+  CHECKPOINT;
+  CREATE SHARE europe;
+  CREATE SHARE partners;
+  ALTER SHARE partners ADD TABLE orders PARTITION (region = 'UK') AS public.orders_uk;
+  CREATE RECIPIENT lee_co;
+  CREATE RECIPIENT reader;
+  GRANT SELECT ON SHARE partners TO RECIPIENT lee_co
+after: SELECT share, table, history FROM pondra.shares ORDER BY share, table
+---
+
+import Ways from '../../../components/Ways.astro';
+
+A **share** hands a company some tables, to read with its own tools. A **recipient** is that company: it gets a
+profile file, and with it reads the share's files straight from your bucket. Nothing else in the lake is
+reachable, and no key to the bucket leaves.
+
+Make a share for Acme, with a comment that says who it is for:
+
+<Ways
+  ours
+  sql={`-- A share for Acme, with a note of who it is for
+    CREATE SHARE acme COMMENT 'Orders for Acme';`}
+  after={`SELECT share, comment FROM pondra.shares ORDER BY share`}
+/>
+
+```text
++----------+-----------------+
+| share    | comment         |
++----------+-----------------+
+| acme     | Orders for Acme |
+| europe   |                 |
+| partners |                 |
++----------+-----------------+
+```
+
+The examples use `orders`, a table of orders partitioned by its region, and each one starts from these rows:
+
+```sql
+-- The orders, with their region
+SELECT * FROM orders ORDER BY id;
+```
+
+```text
++----+--------+-------+
+| id | region | total |
++----+--------+-------+
+| 1  | EU     | 10.5  |
+| 2  | US     | 20.0  |
+| 3  | EU     | 7.25  |
+| 4  | UK     | 3.0   |
++----+--------+-------+
+```
+
+## Syntax
+
+```sql norun
+-- A share: the tables a company may read
+CREATE SHARE [IF NOT EXISTS] name [COMMENT '…'];
+
+-- Adds a table, some of its partitions or a view, under a name
+ALTER SHARE s ADD [TABLE] t [PARTITION (col = 'v'), …] [AS schema.name]
+  [WITH HISTORY | WITHOUT HISTORY];
+
+-- Takes a table out of the share
+ALTER SHARE s REMOVE [TABLE] name;
+
+-- A company that reads shares, with a profile that holds its token
+CREATE RECIPIENT [IF NOT EXISTS] name [COMMENT '…'] [EXPIRES IN '90 days'];
+
+-- A new token: the old one ends, and a new profile is answered
+ALTER RECIPIENT name ROTATE TOKEN [EXPIRES IN '…'];
+
+-- Gives a share to a recipient
+GRANT SELECT ON SHARE s TO RECIPIENT r, …;
+
+-- Takes the share away from a recipient
+REVOKE SELECT ON SHARE s FROM RECIPIENT r, …;
+
+-- Ends a share, or a recipient and its token
+DROP SHARE [IF EXISTS] name;
+DROP RECIPIENT [IF EXISTS] name;
+```
+
+A share holds tables and materialized views. A recipient reads what its shares hold, and nothing more.
+
+| Option | What it does |
+|---|---|
+| [Make a share](#make-a-share) | Starts a share, with a comment. |
+| [Add a table](#add-a-table) | Puts a table in the share, under its own name. |
+| [Share some partitions](#share-some-partitions) | Shares only the partitions named, as a table of its own name. |
+| [Keep the history](#keep-the-history) | `WITH HISTORY` lets the recipient read older versions. |
+| [Share a view](#share-a-view) | Puts a materialized view in the share, as a table. |
+| [Describe a share](#describe-a-share) | Lists the tables a share holds, with their partitions and history. |
+| [Make a recipient](#make-a-recipient) | Makes a company that reads shares, and answers its profile once. |
+| [Rotate a token](#rotate-a-token) | Gives a recipient a new token and profile; the old token ends. |
+| [Grant a share](#grant-a-share) | Lets a recipient read the share. |
+| [Read it as the recipient](#read-it-as-the-recipient) | Attaches the profile, and reads the share's tables. |
+| [Remove a table](#remove-a-table) | Takes a table out of the share, for every recipient. |
+| [Revoke a grant](#revoke-a-grant) | Takes a share away from one recipient, at once. |
+| [Drop a share](#drop-a-share) | Ends the share and its grants. |
+| [Drop a recipient](#drop-a-recipient) | Ends the recipient, its token and its grants. |
+
+## What a share holds
+
+A share is a list of tables, and each table in it has a name the recipient sees.
+
+### Make a share
+
+Starts a share with a comment, and no tables yet.
+
+**When to use it:** a company needs a share of its own, so each one gets only what it should read.
+
+The example above makes the share. The next one adds a table to a share that already exists.
+
+### Add a table
+
+Puts a whole table in the share. The recipient reads it under the table's own name, in `public` unless a schema is named.
+
+**When to use it:** a company should read all of one table.
+
+`GRANT SELECT ON TABLE t TO SHARE s` adds the same table.
+
+<Ways
+  ours
+  sql={`-- The whole orders table goes in the europe share
+    ALTER SHARE europe ADD TABLE orders;`}
+  after={`SELECT share, table, history FROM pondra.shares
+    WHERE share = 'europe'
+    ORDER BY table`}
+/>
+
+```text
++--------+--------+---------+
+| share  | table  | history |
++--------+--------+---------+
+| europe | orders | false   |
++--------+--------+---------+
+```
+
+### Share some partitions
+
+Shares only the partitions named, with the `PARTITION` list, and gives them a name with `AS`. A partition is a value of the table's `partition_by` column.
+
+**When to use it:** a company should read the orders from its own region, and no other.
+
+<Ways
+  ours
+  sql={`-- Only the EU orders, under a name of their own
+    ALTER SHARE europe ADD TABLE orders
+      PARTITION (region = 'EU')
+      AS public.orders_eu;`}
+  after={`SELECT share, shared_as, partitions, history FROM pondra.shares
+    WHERE share = 'europe'
+    ORDER BY shared_as`}
+/>
+
+```text
++--------+------------------+------------+---------+
+| share  | shared_as        | partitions | history |
++--------+------------------+------------+---------+
+| europe | public.orders_eu | EU         | false   |
++--------+------------------+------------+---------+
+```
+
+### Keep the history
+
+`WITH HISTORY` lets the recipient read the table's older versions, as they were before each change.
+`WITHOUT HISTORY`, the default, shares only the current rows.
+
+**When to use it:** a company audits how a table changed over time.
+
+<Ways
+  ours
+  sql={`-- The recipient may read every version of the orders
+    ALTER SHARE europe ADD TABLE orders WITH HISTORY;`}
+  after={`SELECT share, table, history FROM pondra.shares
+    WHERE share = 'europe'
+    ORDER BY table`}
+/>
+
+```text
++--------+--------+---------+
+| share  | table  | history |
++--------+--------+---------+
+| europe | orders | true    |
++--------+--------+---------+
+```
+
+### Share a view
+
+A materialized view can go in a share too. It is kept current as rows land, and the recipient reads its files.
+
+**When to use it:** a company needs a few columns, or rows picked by a condition, rather than the whole table.
+
+<Ways
+  ours
+  sql={`-- The big orders, from the view, go in the europe share
+    ALTER SHARE europe ADD TABLE big_orders;`}
+  after={`SELECT share, table, history FROM pondra.shares
+    WHERE share = 'europe'
+    ORDER BY table`}
+/>
+
+```text
++--------+------------+---------+
+| share  | table      | history |
++--------+------------+---------+
+| europe | big_orders | false   |
++--------+------------+---------+
+```
+
+## Who reads a share
+
+A recipient is a company. It has a profile, with the address of this node and a token, and the profile is answered once.
+
+### Describe a share
+
+Lists the tables a share holds, with the partitions each one shares and whether it keeps its history. `SHOW SHARES`
+lists the shares, `SHOW RECIPIENTS` the recipients, and `DESCRIBE SHARE s` (or `SHOW ALL IN SHARE s`) the tables of one.
+`SHOW CREATE SHARE s` answers the statements that make it again, with its tables and grants. `COMMENT ON SHARE s IS '…'`
+describes it, and `pondra.shares`, `pondra.recipients` and `pondra.objects` list the same for queries.
+
+**When to use it:** you need to check what a company can read before you grant it a share.
+
+<Ways
+  ours
+  sql={`-- The tables of the partners share, and the name each one is read by
+    DESCRIBE SHARE partners;`}
+  after={`DESCRIBE SHARE partners`}
+/>
+
+```text
++------------------+--------+------------+---------+
+| name             | table  | partitions | history |
++------------------+--------+------------+---------+
+| public.orders_uk | orders | UK         | false   |
++------------------+--------+------------+---------+
+```
+
+### Make a recipient
+
+Makes a recipient, and answers its profile. The profile holds the token, so give it to the company and keep no copy
+you don't need. `EXPIRES IN` ends the token after a time.
+
+**When to use it:** a company is given access to a share for a quarter.
+
+<Ways
+  ours
+  sql={`-- A recipient for Acme, whose token ends in 90 days
+    CREATE RECIPIENT acme_corp COMMENT 'Acme Corp' EXPIRES IN '90 days';`}
+  after={`SELECT name, comment FROM pondra.recipients ORDER BY name`}
+/>
+
+```text
++-----------+-----------+
+| name      | comment   |
++-----------+-----------+
+| acme_corp | Acme Corp |
+| lee_co    |           |
+| reader    |           |
++-----------+-----------+
+```
+
+The answer is a profile, shown once. It looks like this, with the token left out:
+
+```json
+{
+  "shareCredentialsVersion": 1,
+  "endpoint": "…",
+  "bearerToken": "…",
+  "expirationTime": "…"
+}
+```
+
+### Rotate a token
+
+Gives a recipient a new token, and answers its new profile. The old token ends at once, so the company must take
+the new profile before it reads again.
+
+**When to use it:** a token may have leaked, or a company's contract is renewed.
+
+<Ways
+  ours
+  sql={`-- A new token for Lee's company, which ends in 60 days
+    ALTER RECIPIENT lee_co ROTATE TOKEN EXPIRES IN '60 days';`}
+  after={`SELECT name, shares FROM pondra.recipients
+    WHERE name = 'lee_co'`}
+/>
+
+```text
++--------+----------+
+| name   | shares   |
++--------+----------+
+| lee_co | partners |
++--------+----------+
+```
+
+### Grant a share
+
+Lets a recipient read a share. The recipient sees each table of the share, and nothing else.
+
+**When to use it:** a company's recipient should read a share it was not yet given.
+
+<Ways
+  ours
+  sql={`-- The reader may read the partners share
+    GRANT SELECT ON SHARE partners TO RECIPIENT reader;`}
+  after={`SELECT name, shares FROM pondra.recipients ORDER BY name`}
+/>
+
+```text
++--------+----------+
+| name   | shares   |
++--------+----------+
+| lee_co | partners |
+| reader | partners |
++--------+----------+
+```
+
+### Drop a recipient
+
+Ends a recipient. Its token stops working at once, and its grants go with it.
+
+**When to use it:** a company no longer needs its share.
+
+<Ways
+  ours
+  sql={`-- The reader's token ends, and its grants with it
+    DROP RECIPIENT reader;`}
+  after={`SELECT name, shares FROM pondra.recipients ORDER BY name`}
+/>
+
+```text
++--------+----------+
+| name   | shares   |
++--------+----------+
+| lee_co | partners |
++--------+----------+
+```
+
+## Reading the files
+
+A recipient reads a share with the profile. Here the recipient's own lake attaches the profile, and reads the
+share's table. Its files are read straight from this node's bucket.
+
+### Read it as the recipient
+
+Attaches the profile as a lake of the recipient's own, with the share's name. Its tables are then read by the
+attached name, as `name.public.table`.
+
+**When to use it:** a partner reads its own copy of a share in its own tools.
+
+A profile with more than one share needs `SHARE 'name'` to pick one. A partner that has the endpoint and the token, rather than the whole profile, attaches with those instead:
+
+```sql norun
+-- The share's address and the recipient's token, in place of the profile
+ATTACH 'https://partners.example.com/delta-sharing' AS partner
+  (TYPE share, SHARE 'partners', TOKEN 'pds_…');
+```
+
+The example makes a recipient, gives it the share, and rotates its token, so the profile it attaches is the new one.
+Rotating ends the old token, and answers a new profile:
+
+```python
+import json
+import pondra
+
+db = pondra.connect("http://localhost:8080")
+
+# A share of the UK orders for a partner, and a recipient to read it
+db.sql("DROP RECIPIENT IF EXISTS bo_partner")
+db.sql("DROP SHARE IF EXISTS partners")
+db.sql("CREATE SHARE partners")
+db.sql(
+    "ALTER SHARE partners ADD TABLE orders "
+    "PARTITION (region = 'UK') AS public.orders_uk"
+)
+db.sql("CREATE RECIPIENT bo_partner EXPIRES IN '90 days'")
+db.sql("GRANT SELECT ON SHARE partners TO RECIPIENT bo_partner")
+
+# A new token, and the profile that holds it
+profile = db.sql(
+    "ALTER RECIPIENT bo_partner ROTATE TOKEN EXPIRES IN '60 days'"
+)["profile"]
+
+# The partner attaches the profile, and reads its table
+db.sql(f"ATTACH '{json.dumps(profile)}' AS partner (TYPE share, SHARE 'partners')")
+print(
+    db.sql(
+        "SELECT id, region, total FROM partner.public.orders_uk ORDER BY id"
+    ).rows()
+)
+
+# The partner's attachment is let go
+db.sql("DETACH partner")
+```
+
+```text
+[{'id': 4, 'region': 'UK', 'total': 3.0}]
+```
+
+## Take back
+
+Access is taken back at once. A recipient that loses a share can't read it on its next request.
+
+### Remove a table
+
+Takes a table out of the share. Every recipient loses it.
+
+**When to use it:** a table should no longer be shared with anyone.
+
+`REVOKE SELECT ON TABLE t FROM SHARE s` takes it out the same way.
+
+<Ways
+  ours
+  sql={`-- The UK orders leave the partners share, for everyone
+    ALTER SHARE partners REMOVE TABLE orders_uk;`}
+  after={`SELECT share, shared_as FROM pondra.shares ORDER BY share, shared_as`}
+/>
+
+```text
++----------+-----------+
+| share    | shared_as |
++----------+-----------+
+| europe   |           |
+| partners |           |
++----------+-----------+
+```
+
+### Revoke a grant
+
+Takes a share away from one recipient. The other recipients keep theirs.
+
+**When to use it:** one company's contract has ended, and the others go on reading.
+
+<Ways
+  ours
+  sql={`-- Lee's company may no longer read the partners share
+    REVOKE SELECT ON SHARE partners FROM RECIPIENT lee_co;`}
+  after={`SELECT name, shares FROM pondra.recipients ORDER BY name`}
+/>
+
+```text
++--------+--------+
+| name   | shares |
++--------+--------+
+| lee_co |        |
+| reader |        |
++--------+--------+
+```
+
+### Drop a share
+
+Ends a share and its grants. The tables it held stay in the lake, but no recipient reads them through it.
+
+**When to use it:** a share is no longer offered to anyone.
+
+<Ways
+  ours
+  sql={`-- The europe share is no longer offered
+    DROP SHARE europe;`}
+  after={`SELECT share, shared_as FROM pondra.shares ORDER BY share, shared_as`}
+/>
+
+```text
++----------+------------------+
+| share    | shared_as        |
++----------+------------------+
+| partners | public.orders_uk |
++----------+------------------+
+```
+
+## What it answers
+
+A statement that changes something answers with a JSON line over HTTP:
+
+```text
+{"share":"acme"}
+{"share":"europe","table":"public.orders","of":"orders"}
+{"granted":"partners","to":["reader"]}
+{"revoked":"partners","from":["lee_co"]}
+{"share":"europe","dropped":true}
+```
+
+## Good to know
+
+- A recipient reads a table's files with its own compute, and the node answers only which files to read.
+  Each link to a file lasts 15 minutes (`PONDRA_SHARE_URL_SECS`), and links already handed out end within
+  that time after a revoke.
+- New rows reach a recipient once they are in files: at the next tiering round, or at once with `CHECKPOINT`.
+- `CREATE OR REPLACE SHARE` and `CREATE OR REPLACE RECIPIENT` are refused. Replacing a share would drop its
+  tables and grants, and replacing a recipient would end its token.
+- `ALTER RECIPIENT … ROTATE TOKEN` ends the old token at once, and answers a new profile.
+- A table you drop leaves every share it was in. A table you rename keeps its share, under the name it is shared as.
+- A materialized view that `CREATE OR REPLACE` or `pondra apply` changes stays in its shares, with its new rows. A tool
+  that replaces a table by swapping names, as dbt's table models do, needs it added again after each rebuild.
+- Rows you update or delete reach the recipient as Delta's deletion vectors, which pandas (delta-sharing 1.1 or later),
+  Spark and Pondra read. A client that can't read them is refused that table, never given deleted rows.
+- On a bucket, the links are signed with the lake's own credentials, so those must be able to sign: an access key, a
+  service account's key or an account key.
+- A keyed table in a share keeps its older versions only in its Delta log from then on.
+- An attached share's links are followed on the provider's own address, or on the public internet with no proxy, never
+  on an address of your own network.
+- Every request at the sharing door is a row of `pondra.audit`, with the recipient, the table and how it ended.
+
+## Related
+
+- [Share data with another company](/pondra/guides/sharing/): the whole job, from the table to the recipient's own tools.
+- [CREATE CONNECTION](/pondra/sql/create-connection/): a named place outside the lake, which a share's tables can
+  come from.
+- [CREATE USER, ROLE and GRANT](/pondra/sql/grant/): the grants a user holds on tables, which a share does not change.
+- [System columns and tables](/pondra/sql/system-tables/): `pondra.shares` and `pondra.recipients`, the lists these statements change.

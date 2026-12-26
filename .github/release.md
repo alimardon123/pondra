@@ -40,7 +40,7 @@
 
 ### Upgrading from 0.33.0
 
-The full guide, with each step: [Upgrading to 0.90](https://alimardon123.github.io/pondra/guides/upgrades/#upgrading-to-090).
+The full guide, with each step: [Upgrading to 0.90](https://alimardon123.github.io/pondra/reference/releases/#090).
 
 **Sign-in**
 

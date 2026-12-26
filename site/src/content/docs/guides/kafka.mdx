@@ -1,44 +1,51 @@
 ---
-title: Kafka
-description: Produce to and consume from tables with Kafka clients, ingest Debezium change events, and read or write other Kafka clusters from SQL.
+title: Take rows from Kafka clients
+description: Point a Kafka producer at Pondra and its topic becomes a table you can read, or feed from another cluster.
 ---
 
-import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
-import Ways from '../../../components/Ways.astro';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-Every node can speak the Kafka protocol. **A topic is a table**: producers write rows, consumers
-read the table's log. Use it to point existing Kafka producers, Debezium and consumers at Pondra
-without changing them. Pondra can also read and write topics on other Kafka clusters from SQL.
+Every node speaks the Kafka protocol, so a producer or consumer written for Kafka works with Pondra without
+a change to its code. A topic is a table: each record's value becomes a row, and a consumer reads the table's
+log back, one record at a time.
+
+| You have | Use |
+|---|---|
+| a producer that writes to Kafka | [Produce to a table](#produce-to-a-table) |
+| a consumer that reads a topic | [Read it with a consumer](#read-it-with-a-consumer) |
+| a Kafka cluster with a topic you want as a table | [Feed a table from another Kafka](#feed-a-table-from-another-kafka) |
+
+A node listens for Kafka clients on the address you give `--kafka`:
 
 ```bash norun
 pondra serve lake --kafka 0.0.0.0:9092
 ```
 
-Clients use `bootstrap.servers=host:9092`. If clients must reach the node at a different address
-than `--addr`'s host, add `--kafka-advertise host:port`. The examples below use a node with
-`--kafka` on `localhost:9092`.
+The examples use the Kafka port on `localhost:9092`. The flags, and `--kafka-advertise` for clients on another
+machine, are in the [Kafka protocol reference](/pondra/reference/kafka-protocol/).
 
 ## Produce to a table
 
-Make the table first: a topic that isn't a table isn't there, and a producer to it times out. Each
-record's value is a JSON row. If the table has `_key` or `_timestamp` columns, they get the record's
-key and timestamp. A column the row leaves out takes its `DEFAULT` (null if it has none), and a row
-with no value for a `NOT NULL` column is refused with `INVALID_RECORD`.
+Make the table first. A record for a name that isn't a table is refused with `UNKNOWN_TOPIC_OR_PARTITION`.
+Each record's value is a JSON object, and its fields go into the columns with the same names. A column the
+object leaves out takes its `DEFAULT`, or null. A row with no value for a `NOT NULL` column is refused with
+`INVALID_RECORD`, and nothing of that batch is written.
 
 ```sql
+-- One row per record: _key takes the record's key
 CREATE TABLE events (
-  user       VARCHAR,
-  amount     BIGINT,
-  _key       VARCHAR,
-  _timestamp TIMESTAMP
+  user   VARCHAR,
+  amount BIGINT,
+  _key   VARCHAR
 );
 ```
 
 ```python
 import json
+
 from confluent_kafka import Producer
 
-# Connect a producer to the local broker
+# Connect a producer to the node's Kafka port
 producer = Producer({"bootstrap.servers": "localhost:9092", "enable.idempotence": True})
 
 # Five events, under two keys
@@ -53,150 +60,58 @@ for i in range(5):
 producer.flush(10)
 ```
 
-<Ways sql={`SELECT user, amount, _key FROM events ORDER BY amount`} />
-
-```text
-user  amount  _key
-u0    0       u0
-u1    1       u1
-u0    2       u0
-u1    3       u1
-u0    4       u0
-```
-
-The rows are in the table when the producer's acknowledgement comes back. SQL and views see them
-there, and on the other nodes a few milliseconds later. A table that publishes Delta or Iceberg has
-them there after the next tiering round.
-
-An **idempotent producer** (`enable.idempotence`) is exactly-once: a batch that is retried is
-recognised and applied once. Other producers are at-least-once, as in Kafka. Records may be
-compressed with gzip, snappy, lz4 or zstd, and `acks` 0, 1 and `all` all mean Pondra's ack. kafka-python
-producers work the same as librdkafka's.
-
-## Debezium and change events
-
-Debezium change events become upserts and deletes on a table with a primary key, with or without
-Kafka Connect's `schema` wrapper (a `payload` alone works too): `after` is the new row, and a delete
-removes the key. A record with a
-null value (a tombstone) removes its key too. The record key is a JSON object of the key columns, or
-a plain value for a one-column key. So Debezium into Pondra keeps a Postgres or MySQL table's
-current state with nothing in between.
-
-A delete needs a key to name the row, so a Debezium delete for a table **without** a primary key is
-refused: the record fails with `INVALID_RECORD`, and the node logs why. Appending the `before` row
-instead would bring the deleted row back. Make the table with the source's `PRIMARY KEY`.
-
-To keep whole Postgres tables this way with Debezium Server, its settings and what it carries, see
-[Change data capture](/pondra/guides/change-data-capture/).
-
 ```sql
-CREATE TABLE users (id BIGINT PRIMARY KEY, name VARCHAR, score DOUBLE);
+-- The events, each a row of the table
+SELECT user, amount, _key FROM events ORDER BY amount;
 ```
-
-```python
-def change(op, before, after):
-    return json.dumps({"op": op, "before": before, "after": after, "source": {"db": "shop"}})
-
-# Create two users
-producer.produce(
-    "users",
-    key=json.dumps({"id": 1}),
-    value=change("c", None, {"id": 1, "name": "ann", "score": 1.0}),
-)
-producer.produce(
-    "users",
-    key=json.dumps({"id": 2}),
-    value=change("c", None, {"id": 2, "name": "bob", "score": 2.0}),
-)
-
-# Update ann, then delete bob
-producer.produce(
-    "users",
-    key=json.dumps({"id": 1}),
-    value=change("u", {"id": 1}, {"id": 1, "name": "ann", "score": 10.0}),
-)
-producer.produce(
-    "users",
-    key=json.dumps({"id": 2}),
-    value=change("d", {"id": 2, "name": "bob", "score": 2.0}, None),
-)
-
-# Debezium's tombstone after a delete
-producer.produce("users", key=json.dumps({"id": 2}), value=None)
-
-# Wait until they are sent
-producer.flush(10)
-```
-
-<Ways sql={`SELECT * FROM users ORDER BY id`} />
 
 ```text
-id  name  score
-1   ann   10.0
++------+--------+------+
+| user | amount | _key |
++------+--------+------+
+| u0   | 0      | u0   |
+| u1   | 1      | u1   |
+| u0   | 2      | u0   |
+| u1   | 3      | u1   |
+| u0   | 4      | u0   |
++------+--------+------+
 ```
 
-## Raw values
+Give `bootstrap.servers` the address of every node, separated by commas. A producer whose first node is down connects to
+the next one and carries on.
 
-A table with a `_value` column takes each record's value as it is, in any format: text, Avro or
-Protobuf bytes. Query JSON in it with the JSON functions.
+A row is in the table when the producer's acknowledgement comes back. A producer with `enable.idempotence` writes
+each batch once, even when a batch is sent again. [Freshness and guarantees](/pondra/concepts/freshness-and-guarantees/#when-a-write-is-acknowledged)
+and [Exactly once](/pondra/reference/kafka-protocol/#exactly-once) explain both.
 
-```sql
-CREATE TABLE lines (
-  _key       VARCHAR,
-  _value     VARCHAR,
-  _timestamp TIMESTAMP
-);
-```
+## Read it with a consumer
 
-```python
-# A plain text message, then a JSON one
-producer.produce("lines", key=b"k1", value=b"plain text, not JSON")
-producer.produce("lines", key=b"k2", value=b'{"event": "click", "n": 3}')
-
-# Wait until they are sent
-producer.flush(10)
-```
-
-<Ways sql={`SELECT _key, _value->>'event' AS event, json_get_int(_value, 'n') AS n
-FROM lines
-ORDER BY _key`} />
-
-```text
-_key  event  n
-k1    NULL   NULL
-k2    click  3
-```
-
-## Consume a table
-
-A consumer reads a table's log as records, as far back as the node keeps it. That is `--retain-secs`
-(60 by default), or `--changelog-secs` if longer: start the node with `--changelog-secs 86400` to
-keep a day. A record's offset is its position in the log: offsets increase but aren't dense, so the
-difference between two isn't a count of records. A keyed table's records carry the key as JSON, and
-its deletes arrive as tombstones.
+A consumer reads a table's rows as records, in the order they were committed. The node keeps a minute of
+records by default, and [`--changelog-secs`](/pondra/reference/kafka-protocol/#consume) keeps more. The
+consumer below starts at the first record and stops when it has five.
 
 <Tabs syncKey="client">
   <TabItem label="confluent-kafka">
     ```python
     from confluent_kafka import Consumer
 
-    # Start at the first message, and commit by hand
+    # Start at the first record, and commit by hand
     consumer = Consumer({
         "bootstrap.servers": "localhost:9092",
         "group.id": "billing",
         "auto.offset.reset": "earliest",
         "enable.auto.commit": False,
     })
-    consumer.subscribe(["users"])
+    consumer.subscribe(["events"])
 
-    # Read up to five messages
+    # Read up to five records
     seen = []
     while len(seen) < 5:
         message = consumer.poll(5.0)
         if message is None:
             break
         if message.error() is None:
-            seen.append((message.key(), message.value()))
+            seen.append(message.value())
 
     # Save the offsets, then close
     consumer.commit()
@@ -210,137 +125,42 @@ its deletes arrive as tombstones.
 
     # Read the topic from the start, and stop after three idle seconds
     consumer = kafka.KafkaConsumer(
-        "users",
+        "events",
         bootstrap_servers="localhost:9092",
         group_id=None,
         auto_offset_reset="earliest",
         consumer_timeout_ms=3000,
     )
 
-    # Each message's key and value
-    [(m.key, m.value) for m in consumer]
+    # Each record's value
+    [m.value for m in consumer]
     ```
   </TabItem>
 </Tabs>
 
 ```text
-[(b'{"id":1}', b'{"id":1,"name":"ann","score":1.0}'),
- (b'{"id":2}', b'{"id":2,"name":"bob","score":2.0}'),
- (b'{"id":1}', b'{"id":1,"name":"ann","score":10.0}'),
- (b'{"id":2}', None),
- (b'{"id":2}', None)]
+[b'{"user":"u0","amount":0,"_key":"u0"}',
+ b'{"user":"u1","amount":1,"_key":"u1"}',
+ b'{"user":"u0","amount":2,"_key":"u0"}',
+ b'{"user":"u1","amount":3,"_key":"u1"}',
+ b'{"user":"u0","amount":4,"_key":"u0"}']
 ```
 
-Each value is a row as the table stores it, not Debezium's envelope, and the two `None` values are
-the tombstones for the delete of `id` 2.
+Each value is the row as the table stores it, as JSON. A table without a primary key sends its records with no
+key, so the key is `None` here. A keyed table's key is its key columns, written as JSON, and its deletes arrive
+as records with no value. A consumer group keeps its place on a node: a group that resumes on
+another node starts where it left off, as [Consumer groups](/pondra/reference/kafka-protocol/#consumer-groups)
+explains. A consumer that has read to the end waits for the next commit, up to its `fetch.max.wait.ms`.
 
-**Consumer groups** work: the leader coordinates them, and the offsets a group commits are kept in
-the lake, so a group that resumes on another node starts exactly where it left off. Fetches wait for
-the next commit, so a consumer sees a new row within a few milliseconds.
+## Feed a table from another Kafka
 
-<Aside type="caution">
-A topic has **one partition**, and there are no transactions (`transactional.id` is refused). Group
-membership lives in the leader's memory: after a failover, members rejoin. The Java client is
-untested; librdkafka (confluent-kafka) and kafka-python are tested.
-</Aside>
+Pondra is a Kafka client too. Attach another cluster, and its topic is a table you can query. A view over
+the topic is a **feed**: it reads each record once and keeps the rows current, through restarts and leader
+changes. The offsets it has read are committed with the rows, so each record is applied once, without
+Kafka's transactions.
 
-## Tokens
-
-With tokens on, Kafka clients authenticate with SASL/PLAIN: the user name picks the role (`reader`,
-`writer` or `admin`) and the password is that role's token. A reader that tries to produce gets
-`TOPIC_AUTHORIZATION_FAILED`.
-
-```python norun
-# Connect a producer that writes with a token
-Producer({
-    "bootstrap.servers": "node:9092", "security.protocol": "SASL_PLAINTEXT",
-    "sasl.mechanisms": "PLAIN", "sasl.username": "writer",
-    "sasl.password": "<write token>",
-})
-```
-
-With a certificate (`--tls-cert` and `--tls-key`), the Kafka port takes TLS too: clients use
-`security.protocol` `SSL` or `SASL_SSL` ([TLS](/pondra/guides/security/#tls)). Without one, the port
-speaks plain text, so keep it on a private network.
-
-## On a database server
-
-On a folder of lakes ([Many databases](/pondra/guides/server/)), each database is a node of its own,
-and a Kafka client names its database in its sign-in:
-
-- SASL/PLAIN: the user name `sales/ann` signs in as `ann` in the database `sales`. The name is split
-  at the first `/`. A user name with no `/` signs in to the default database.
-- SASL/OAUTHBEARER: the SASL extension `database=sales`. With none, the default database.
-- No sign-in (a server open on 127.0.0.1): the default database.
-
-Every connection the client opens signs in the same way, so its consumer's coordinator and fetch
-connections reach the same database. Topics stay table names inside it: a Debezium topic
-`sales.inventory.customers` names that database's own table by its three-part name.
-
-A sign-in to a database that doesn't exist is refused, and the error says so. A database that is
-starting again closes the connection, and the client connects again.
-
-```properties
-# Java: the user name names the database
-security.protocol=SASL_PLAINTEXT
-sasl.mechanism=PLAIN
-sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="sales/ann" password="<ann's password>";
-```
-
-```properties
-# librdkafka: the same user name
-security.protocol=SASL_PLAINTEXT
-sasl.mechanisms=PLAIN
-sasl.username=sales/ann
-sasl.password=<ann's password>
-```
-
-With OAUTHBEARER, the database goes in the token's extension instead:
-
-```properties
-# Java: an extension in the JAAS options
-sasl.mechanism=OAUTHBEARER
-sasl.jaas.config=org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule required extension_database="sales";
-
-# librdkafka, with the provider's token by OIDC
-sasl.oauthbearer.method=oidc
-sasl.oauthbearer.extensions=database=sales
-```
-
-## Other Kafka clusters
-
-Pondra is also a Kafka *client*. A topic on any cluster is a table:
-
-```sql norun
--- A secret for the production brokers
-CREATE SECRET kafka_prod (
-  TYPE kafka,
-  SECURITY_PROTOCOL 'SASL_SSL',
-  SASL_MECHANISM 'PLAIN',
-  USERNAME '…',
-  PASSWORD '…',
-  SCOPE 'kafka://broker1:9092,broker2:9092'
-);
-
--- Ten rows of the topic, read by its path
-SELECT *
-FROM 'kafka://broker1:9092,broker2:9092/orders'
-LIMIT 10;
-
--- Attach the cluster, then read the topic as a table
-ATTACH 'kafka://broker1:9092,broker2:9092' AS k
-  (TYPE kafka, SECRET kafka_prod);
-
--- Ten rows of the attached topic
-SELECT * FROM k.orders LIMIT 10;
-```
-
-Each row has `_partition`, `_offset`, `_timestamp`, `key` and `value`, and a query is spread over the
-cluster's partitions. `SECURITY_PROTOCOL` is `PLAINTEXT`, `SSL`, `SASL_PLAINTEXT` or `SASL_SSL`;
-`SASL_MECHANISM` is `PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512`. A URL needs a secret that covers
-it, and only an admin makes one: its `SCOPE` is the whole list of brokers, as the URL writes it.
-
-You can try all of this without another cluster: Pondra's own Kafka port is a Kafka cluster.
+To try it without another cluster, attach this node's own Kafka port. A secret names the cluster's address
+and its security settings. [CREATE SECRET](/pondra/sql/create-secret/) lists the fields.
 
 ```sql
 -- A secret for this node's own broker, without SASL
@@ -350,86 +170,85 @@ CREATE SECRET this_node (
   SCOPE 'kafka://localhost:9092'
 );
 
--- Attach the local broker
+-- Attach the broker as k
 ATTACH 'kafka://localhost:9092' AS k (TYPE kafka);
 ```
 
-<Ways sql={`SELECT _partition,
-  json_get_str(value, 'user') AS user,
+Each row of an attached topic has `_partition`, `_offset`, `_timestamp`, `key` and `value`, and the JSON
+functions read the fields of `value`. A view over the topic makes the feed. It reads from the first record by
+default, and `start = 'latest'` reads only what comes next:
+
+```sql
+-- A view that keeps the events from the topic
+CREATE MATERIALIZED VIEW events_in WITH (start = 'earliest') AS
+SELECT json_get_str(value, 'user') AS user,
   json_get_int(value, 'amount') AS amount
-FROM k.events
-ORDER BY amount
-LIMIT 3`} />
-
-```text
-_partition  user  amount
-0           u0    0
-0           u1    1
-0           u0    2
+FROM k.events;
 ```
 
-### Write to a topic
-
-`COPY … TO` writes rows as records, with Kafka's own key partitioning by the column you name:
-
-```sql
--- Alerts with an id, a message and a level
-CREATE TABLE alerts (id BIGINT, msg VARCHAR, level VARCHAR);
-
--- Two alerts, written to the alerts topic
-COPY (
-  SELECT 1 AS id, 'disk full' AS msg, 'high' AS level
-  UNION ALL
-  SELECT 2, 'slow query', 'low'
-)
-TO 'kafka://localhost:9092/alerts' (FORMAT json, KEY id);
-```
-
-<Ways sql={`SELECT id, msg FROM alerts ORDER BY id`} />
-
-```text
-id  msg
-1   disk full
-2   slow query
-```
-
-### Keep a table fed from a topic
-
-A materialized view over a Kafka source is a **feed**: rows arrive as records are produced, each
-record once, through restarts and leader changes. The offsets read are committed with the rows, so
-this is exactly-once without Kafka's transactions.
-
-```sql
--- A view that keeps the orders from the topic
-CREATE MATERIALIZED VIEW orders_in AS
-  SELECT json_get_str(value, 'user') AS user, json_get_int(value, 'amount') AS amount
-  FROM k.events;
-```
-
-A feed reads the topic from its first record and then follows it. Its first rows arrive a moment
-after the view is made. This waits until the five rows are there, then reads them:
+The feed fills in the background. Its first rows arrive a moment after the view is made. This waits until
+the five events are there:
 
 ```python
 import time
+
 import pondra
 
 # Connect to the node on this machine
 db = pondra.connect("http://localhost:8080")
 
-# Wait until the view has five orders
-while db.sql("SELECT count(*) AS n FROM orders_in").rows()[0]["n"] < 5:
+# Wait until the view has the five events
+while db.sql("SELECT count(*) AS n FROM events_in").rows()[0]["n"] < 5:
     time.sleep(0.2)
 ```
 
-<Ways sql={`SELECT user, amount FROM orders_in ORDER BY amount`} />
-
-```text
-user  amount
-u0    0
-u1    1
-u0    2
-u1    3
-u0    4
+```sql
+-- The same events, read from the topic by the view
+SELECT user, amount FROM events_in ORDER BY amount;
 ```
 
-Each topic partition is a shard, dealt to the nodes.
+```text
++------+--------+
+| user | amount |
++------+--------+
+| u0   | 0      |
+| u1   | 1      |
+| u0   | 2      |
+| u1   | 3      |
+| u0   | 4      |
++------+--------+
+```
+
+[A topic as a table](/pondra/sql/table-options/#a-topic-as-a-table) shows the view's options. A cluster that
+needs a sign-in, such as `SASL_SSL` with a user name and password, takes a secret with those fields, and its
+`SCOPE` lists its brokers as the `kafka://` address does. [CREATE SECRET](/pondra/sql/create-secret/#types-and-fields)
+lists every field.
+
+A query's rows can go the other way too: [COPY … TO](/pondra/sql/copy/#write-a-topic) sends each row to a topic
+as one message, keyed by the column you name.
+
+## Sign in with a token
+
+With tokens on, a Kafka client signs in with SASL/PLAIN. The user name picks the role, `reader`, `writer` or
+`admin`, and the password is that role's token. A `reader` can consume a table but not produce to it: its
+produce is refused with `TOPIC_AUTHORIZATION_FAILED`. A producer that signs in as `writer` sets
+`security.protocol` to `SASL_PLAINTEXT`, `sasl.mechanisms` to `PLAIN` and `sasl.username` to `writer`.
+[Tokens](/pondra/reference/kafka-protocol/#tokens) has the full settings. With a certificate on the node, clients
+use `SASL_SSL` or `SSL` instead, as [TLS](/pondra/guides/security/#tls) explains.
+
+## Good to know
+
+- A topic has one partition, and transactions are refused: a producer that sets `transactional.id` gets
+  `TRANSACTIONAL_ID_AUTHORIZATION_FAILED`.
+- A consumer reads only what the node still keeps, a minute by default. Start the node with
+  `--changelog-secs 86400` to keep a day.
+- A record that breaks the table's rules is refused with `INVALID_RECORD`, and the node logs the reason.
+- The librdkafka client (confluent-kafka) and kafka-python are tested. The Java client is not.
+- Group membership lives in the leader's memory. After a failover, the members join again.
+
+## Related
+
+- [Copy changes from another database](/pondra/guides/change-data-capture/): Debezium's change events through this port.
+- [Kafka protocol](/pondra/reference/kafka-protocol/): every request, error code and offset rule.
+- [Keep a view current](/pondra/guides/views/): how a view is kept current, and what a feed is.
+- [Run a server](/pondra/guides/server/): a folder of databases, where a sign-in's user name names its database.

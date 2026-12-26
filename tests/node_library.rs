@@ -365,7 +365,7 @@ fn asked_from_any_executor(dir: &Path) {
 /// `sql` asked of `node`, its head and two pieces read by `futures`' executor on this thread: the answer, the rest to come.
 fn two_pieces(node: &Opened, sql: &str) -> pondra::library::Answer {
     use futures::executor::block_on;
-    let mut answer = block_on(node.ask("POST", "/sql", &[], sql.into()).expect("asked")).expect("the answer's head comes");
+    let mut answer = block_on(node.ask("POST", "/sql", &[], sql.into(), None).expect("asked")).expect("the answer's head comes");
     assert_eq!(answer.status, 200, "{sql} answers 200");
     for n in 1..=2 {
         let piece = block_on(answer.body.recv()).unwrap_or_else(|| panic!("piece {n} of {sql} comes")).expect("a piece, not an error");
@@ -376,7 +376,7 @@ fn two_pieces(node: &Opened, sql: &str) -> pondra::library::Answer {
 
 /// `sql`'s whole answer from `node`: its status and body, on whatever executor polls it.
 async fn whole(node: &Opened, sql: &str) -> (u16, Vec<u8>) {
-    let mut answer = node.ask("POST", "/sql", &[], sql.into()).expect("asked").await.expect("the answer's head comes");
+    let mut answer = node.ask("POST", "/sql", &[], sql.into(), None).expect("asked").await.expect("the answer's head comes");
     let mut body = Vec::new();
     while let Some(piece) = answer.body.recv().await {
         body.extend_from_slice(&piece.expect("a piece, not an error"));
