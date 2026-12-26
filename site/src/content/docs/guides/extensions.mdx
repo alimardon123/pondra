@@ -336,12 +336,21 @@ as the extension, which every job runs as. The role may do nothing until you gra
 need, and a run without a grant fails saying so in `pondra.runs`:
 
 ```sql norun
+-- Makes the task maps_sync and the role maps
 INSTALL maps FROM '/path/maps-0.1.wasm';
+
+-- What the job reads and writes
 GRANT SELECT ON incoming TO maps;
 GRANT INSERT ON places TO maps;
-SHOW TASKS;                    -- maps_sync, every 5 minutes
-EXECUTE TASK maps_sync;        -- now
-ALTER TASK maps_sync SUSPEND;  -- until RESUME
+
+-- maps_sync, every 5 minutes
+SHOW TASKS;
+
+-- Run it now
+EXECUTE TASK maps_sync;
+
+-- Stop it until RESUME
+ALTER TASK maps_sync SUSPEND;
 ```
 
 The schedule is written as a task's is (`5 minutes`, `cron 0 2 * * * UTC`). If a run fails, or its
@@ -361,7 +370,10 @@ Extension::new("sessions", "0.1")
 ```
 
 ```sql norun
+-- Adds the word SESSIONIZE
 INSTALL sessions FROM '/path/sessions-0.1.wasm';
+
+-- How many visits each user made: 30 minutes without a click ends one
 SELECT user, max(session_id) AS visits
 FROM clicks SESSIONIZE BY user GAP '30 minutes'
 GROUP BY user;
@@ -390,12 +402,21 @@ Extension::new("tiles", "0.1")
 ```
 
 ```sql norun
-INSTALL tiles FROM '/path/tiles-0.1.wasm';   -- refused: tiles requires geo >=1.2, <2, which isn't installed
+-- Refused: tiles requires geo >=1.2, <2, which isn't installed
+INSTALL tiles FROM '/path/tiles-0.1.wasm';
+
+-- With geo there first, both install
 INSTALL geo FROM '/path/geo-1.4.wasm';
 INSTALL tiles FROM '/path/tiles-0.1.wasm';
-SHOW EXTENSIONS;                             -- its requires column says geo >=1.2, <2
-UNINSTALL geo;                               -- refused: tiles requires it
-UNINSTALL geo CASCADE;                       -- takes tiles too, and the objects of both
+
+-- The requires column of tiles says geo >=1.2, <2
+SHOW EXTENSIONS;
+
+-- Refused: tiles requires it
+UNINSTALL geo;
+
+-- Takes tiles too, and the objects of both
+UNINSTALL geo CASCADE;
 ```
 
 A range is comparators (`>=`, `>`, `<=`, `<`, `=`) separated by commas, or a bare version: `1.2` is
