@@ -34,6 +34,7 @@ const NESTED: &str = "a write CTE inside a subquery or a CTE's own WITH isn't ta
 const MERGE_CTE: &str = "MERGE as a CTE isn't taken here: write the MERGE as the statement itself";
 const RECURSIVE: &str = "a write CTE in WITH RECURSIVE isn't taken here: write it in a WITH that isn't RECURSIVE";
 const RECURSIVE_LOCK: &str = "FOR UPDATE or FOR SHARE in WITH RECURSIVE isn't taken here: write it in a WITH that isn't RECURSIVE";
+const WITH_AROUND: &str = "a query that locks rows isn't taken here where it reads the WITH of a subquery it stands in: write that WITH at the start of the statement";
 /// What the rows of a locked read taken out of a subquery go by, with its number (`hoisted`).
 const LOCKED: &str = "pondra_locked_";
 const NO_TABLE: &str = "a write in a WITH that writes something other than a table isn't taken here";
@@ -144,20 +145,43 @@ impl VisitorMut for NoTable {
     }
 }
 
+/// `NoTable::within` each query of a statement that has a WITH.
+struct EachWith;
+
+impl VisitorMut for EachWith {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+        NoTable::within(q);
+        ControlFlow::Continue(())
+    }
+}
+
 /// Takes the reads that lock their rows out of a statement's subqueries, innermost first: each becomes a step, and what stood
 /// there reads its rows by the step's name. One that reads the outer statement's columns has none there to read: refused as it
-/// runs (`locked`).
+/// runs (`locked`). One that reads the WITH of a subquery around it breaks the walk.
 struct Hoist {
     steps: Vec<(String, Query)>,
     /// How many were taken before, from the statement's other parts.
     before: usize,
+    /// The names that the WITHs of the queries around give, outermost first.
+    around: Vec<Vec<String>>,
 }
 
 impl VisitorMut for Hoist {
     type Break = ();
 
+    fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+        self.around.push(q.with.iter().flat_map(|w| &w.cte_tables).map(|c| ident(&c.alias.name)).collect());
+        ControlFlow::Continue(())
+    }
+
     fn post_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+        self.around.pop();
         if !q.locks.is_empty() {
+            if self.around.iter().any(|w| !w.is_empty()) && relations(q).iter().any(|r| self.around.iter().any(|w| w.contains(r))) {
+                return ControlFlow::Break(());
+            }
             let name = format!("{LOCKED}{}", self.before + self.steps.len() + 1);
             let named = crate::parsed::generic(&format!("SELECT * FROM {name}")).ok().and_then(|mut read| read.pop());
             if let Some(Statement::Query(read)) = named {
@@ -169,10 +193,12 @@ impl VisitorMut for Hoist {
 }
 
 /// The locking reads of `part`'s subqueries, taken out of it (`Hoist`), after the `before` of its statement's other parts.
-fn hoisted<P: ast::VisitMut>(part: &mut P, before: usize) -> Vec<(String, Query)> {
-    let mut hoist = Hoist { steps: vec![], before };
-    let _ = crate::walk::visit_mut(part, &mut hoist);
-    hoist.steps
+fn hoisted<P: ast::VisitMut>(part: &mut P, before: usize) -> Result<Vec<(String, Query)>> {
+    let mut hoist = Hoist { steps: vec![], before, around: vec![] };
+    match crate::walk::visit_mut(part, &mut hoist) {
+        ControlFlow::Break(()) => Err(crate::codes::coded("0A000", WITH_AROUND)),
+        ControlFlow::Continue(()) => Ok(hoist.steps),
+    }
 }
 
 /// `sql` as a WITH that writes, a WITH before a write, or a statement a part of which locks rows: None when it is none of
@@ -195,8 +221,8 @@ pub fn writes(sql: &str) -> bool { of(sql).is_some_and(|w| w.map_or(true, |w| w.
 /// `of`'s work: the statement taken apart, or None when it is none of those.
 fn build(sql: &str) -> Result<Option<WithWrites>> {
     let Some(mut stmt) = crate::pg_types::one(sql) else { return Ok(None) };
-    if let Statement::Query(q) = &mut stmt {
-        NoTable::within(q);
+    if crate::txn::may_lock(sql) {
+        let _ = crate::walk::visit_mut(&mut stmt, &mut EachWith);
     }
     let mut scan = Scan::default();
     let _ = crate::walk::visit(&stmt, &mut scan);
@@ -255,7 +281,7 @@ fn build(sql: &str) -> Result<Option<WithWrites>> {
         let columns = || c.alias.columns.iter().map(|d| ident(&d.name)).collect::<Vec<_>>();
         let own = std::mem::take(&mut c.query.locks);
         if locks {
-            before = take_out(hoisted(&mut *c.query, before), &mut steps, &mut parts);
+            before = take_out(hoisted(&mut *c.query, before)?, &mut steps, &mut parts);
         }
         if recursive && (before > 0 || !own.is_empty()) {
             return Err(crate::codes::coded("0A000", RECURSIVE_LOCK));
@@ -287,7 +313,7 @@ fn build(sql: &str) -> Result<Option<WithWrites>> {
     if locks {
         // (its own lock clause is its own to run: `txn::locked_part`)
         let own = match &mut main { Statement::Query(q) => std::mem::take(&mut q.locks), _ => vec![] };
-        take_out(hoisted(&mut main, before), &mut steps, &mut parts);
+        take_out(hoisted(&mut main, before)?, &mut steps, &mut parts);
         if let Statement::Query(q) = &mut main {
             q.locks = own;
         }
@@ -785,6 +811,12 @@ mod tests {
         for plain in ["SELECT * FROM t FOR UPDATE", "SELECT * FROM t WHERE id IN (SELECT id FROM u) FOR UPDATE", "WITH c AS (SELECT 1 AS id) SELECT * FROM c FOR UPDATE", "SELECT 'for update' FROM t"] {
             assert!(of(plain).is_none(), "{plain}");
         }
+        // (wherever its WITH stands: no table's in a subquery's or a CTE's own either, and the table it is named as where it reads that)
+        assert!(of("SELECT * FROM (WITH c AS (SELECT 1 AS id) SELECT * FROM c FOR UPDATE) AS x").is_none());
+        let (steps, rest, _) = step("SELECT * FROM (WITH t AS (SELECT id FROM t FOR UPDATE) SELECT * FROM t FOR UPDATE) AS x");
+        assert_eq!((steps, rest.as_str()), (one("pondra_locked_1() locks SELECT id FROM t FOR UPDATE"), "SELECT * FROM (WITH t AS (SELECT * FROM pondra_locked_1) SELECT * FROM t) AS x"));
+        assert_eq!(step("WITH n AS (WITH c AS (SELECT 1 AS id) SELECT t.id FROM t JOIN c USING (id) FOR UPDATE OF t) SELECT * FROM n").0, one("n() locks WITH c AS (SELECT 1 AS id) SELECT t.id FROM t JOIN c USING (id) FOR UPDATE OF t"));
+        assert_eq!(refused("SELECT * FROM (WITH c AS (SELECT 1 AS id) SELECT * FROM (SELECT t.id FROM t JOIN c USING (id) FOR UPDATE OF t) AS y) AS x"), Some("0A000"));
         assert_eq!(step("WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d FOR UPDATE"), (one("d writes DELETE FROM orders RETURNING *"), "SELECT * FROM d".into(), false));
         assert!(writes(next) && writes(inside) && !writes("WITH l AS (SELECT * FROM t FOR UPDATE) SELECT * FROM l"));
     }

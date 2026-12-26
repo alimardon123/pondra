@@ -209,6 +209,102 @@ SELECT o.id, l.nr, o.amount FROM lj_order o LEFT JOIN lj_line l ON l.order_id = 
 statement ok
 COMMIT
 
+# two schemas' tables of one name, and columns an alias names anew
+statement ok
+CREATE SCHEMA lj_other
+
+statement ok
+CREATE TABLE lj_other.lj_customer (id INT PRIMARY KEY, name TEXT)
+
+statement ok
+INSERT INTO lj_other.lj_customer VALUES (1, 'ann 2'), (4, 'dan')
+
+statement ok
+CREATE TABLE lj_other.lj_note (order_id INT, note TEXT)
+
+statement ok
+INSERT INTO lj_other.lj_note VALUES (10, 'x')
+
+statement ok
+BEGIN
+
+query TT
+SELECT lj_other.lj_customer.name, public.lj_customer.name FROM lj_other.lj_customer JOIN lj_customer ON lj_other.lj_customer.id = public.lj_customer.id FOR UPDATE
+----
+ann_2 ann
+
+query TT
+SELECT lj_other.lj_customer.name, public.lj_customer.name FROM lj_other.lj_customer, public.lj_customer WHERE lj_other.lj_customer.id = 4 AND public.lj_customer.id = 2 FOR UPDATE OF lj_customer SKIP LOCKED
+----
+dan bob
+
+query ITIT
+SELECT lj_other.lj_note.*, public.lj_note.* FROM lj_other.lj_note JOIN public.lj_note ON lj_other.lj_note.order_id = public.lj_note.order_id ORDER BY 4 FOR UPDATE
+----
+10 x 10 p
+
+query IT
+SELECT c.i, c.n FROM lj_customer AS c (i, n) ORDER BY 1 LIMIT 2 FOR UPDATE
+----
+1 ann
+2 bob
+
+query IT
+SELECT o.i, c.name FROM lj_order AS o (i) JOIN lj_customer c ON c.id = o.customer_id ORDER BY 1 LIMIT 2 FOR UPDATE OF o SKIP LOCKED
+----
+10 ann
+11 ann
+
+# a WITH in a subquery or a CTE; the greatest LIMIT; a key below 0 cast
+query I
+SELECT x.id FROM (WITH w AS (SELECT 10 AS id) SELECT o.id FROM lj_order o JOIN w ON w.id = o.id FOR UPDATE) x
+----
+10
+
+query I
+WITH n AS (WITH w AS (SELECT 11 AS id) SELECT o.id FROM lj_order o JOIN w USING (id) FOR UPDATE OF o) SELECT id FROM n
+----
+11
+
+query I
+SELECT id FROM (WITH lj_order AS (SELECT 5 AS id) SELECT id FROM lj_order FOR UPDATE) x
+----
+5
+
+query I
+SELECT id FROM lj_customer ORDER BY id LIMIT 9223372036854775807 FOR UPDATE SKIP LOCKED
+----
+1
+2
+3
+
+statement ok
+INSERT INTO lj_customer VALUES (-7, '-7')
+
+query I
+WITH n AS (SELECT id FROM lj_customer WHERE id < 0 FOR UPDATE) UPDATE lj_customer SET name = 'below' WHERE name = (SELECT id FROM n)::text RETURNING id
+----
+-7
+
+statement ok
+CREATE TABLE lj_job (u UUID, name TEXT)
+
+statement ok
+INSERT INTO lj_job VALUES ('00000000-0000-0000-0000-00000000000a', 'a'), ('00000000-0000-0000-0000-00000000000b', 'b')
+
+query T
+WITH n AS (SELECT u FROM lj_job WHERE name = 'a' FOR UPDATE) UPDATE lj_job SET name = 'c' FROM n WHERE lj_job.u = n.u RETURNING name
+----
+c
+
+query T
+WITH n AS (SELECT u, name FROM lj_job WHERE name = 'b') DELETE FROM lj_job WHERE u IN (SELECT u FROM n) AND length(name) = 1 RETURNING name
+----
+b
+
+statement ok
+COMMIT
+
 # what is wrong is said
 statement error 42P01
 SELECT o.id FROM lj_order o JOIN lj_customer c ON o.customer_id = c.id FOR UPDATE OF lj_order
@@ -253,6 +349,15 @@ statement ok
 DROP VIEW lj_seen
 
 statement ok
+DROP TABLE lj_other.lj_note
+
+statement ok
+DROP TABLE lj_other.lj_customer
+
+statement ok
+DROP SCHEMA lj_other
+
+statement ok
 DROP TABLE lj_customer
 
 statement ok
@@ -263,3 +368,6 @@ DROP TABLE lj_line
 
 statement ok
 DROP TABLE lj_note
+
+statement ok
+DROP TABLE lj_job

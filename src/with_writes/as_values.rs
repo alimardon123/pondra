@@ -9,8 +9,9 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, Expr, Ident, ObjectName, Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor, UpdateTableFromKind, Visitor, VisitorMut};
 use std::ops::ControlFlow;
 
-/// The most rows written so.
-const FEW: usize = 1000;
+/// The most rows written so: of more, a plan costs little beside what they are read for, and a column that isn't the key's is asked
+/// of a longer list no faster than of a join.
+const FEW: usize = 100;
 
 /// The rows bound for a statement, by name (`query::SENT`).
 type Bound = [(String, Vec<RecordBatch>)];
@@ -61,7 +62,11 @@ impl VisitorMut for Lists<'_> {
         let as_values = match e {
             Expr::InSubquery { expr, subquery, negated } => selected(subquery, self.sent).filter(|v| !v.is_empty()).map(|list| Expr::InList { expr: expr.clone(), list, negated: *negated }),
             // (of two rows and more it is refused as it runs: 21000)
-            Expr::Subquery(q) => selected(q, self.sent).filter(|v| v.len() < 2).map(|mut v| v.pop().unwrap_or(Expr::Value(ast::Value::Null.into()))),
+            Expr::Subquery(q) => selected(q, self.sent).filter(|v| v.len() < 2).map(|mut v| match v.pop() {
+                // (in the parentheses the subquery had: `-7::text` is no number's text)
+                Some(v) if v.to_string().starts_with('-') => Expr::Nested(Box::new(v)),
+                v => v.unwrap_or(Expr::Value(ast::Value::Null.into())),
+            }),
             _ => None,
         };
         if let Some(values) = as_values {
@@ -113,17 +118,11 @@ fn values(rows: &[RecordBatch], c: usize) -> Option<Vec<Expr>> {
             out.push(match (column.is_null(i), number) {
                 (true, _) => Expr::Value(ast::Value::Null.into()),
                 (_, true) => Expr::Value(ast::Value::Number(column.as_primitive::<Int64Type>().value(i).to_string(), false).into()),
-                _ => typed(column.as_string::<i32>().value(i), if of.is_some() { ast::DataType::Uuid } else { ast::DataType::Text }),
+                _ => crate::text::cast(Expr::Value(ast::Value::SingleQuotedString(column.as_string::<i32>().value(i).to_string()).into()), ast::DataType::Text),
             });
         }
     }
     Some(out)
-}
-
-/// A text as a value of `data_type`, whatever column it is compared with.
-fn typed(text: &str, data_type: ast::DataType) -> Expr {
-    let text = Box::new(Expr::Value(ast::Value::SingleQuotedString(text.to_string()).into()));
-    Expr::Cast { kind: ast::CastKind::Cast, expr: text, data_type, array: false, format: None }
 }
 
 /// Takes a step's rows out of `write`'s FROM or USING, where they are all it holds and the WHERE compares one of their columns
@@ -259,9 +258,10 @@ mod tests {
         let sent = vec![
             ("next".to_string(), batch(vec![("id", ids(vec![Some(4), None, Some(-7)])), ("k", Arc::new(StringArray::from(vec!["a", "it's", "c"])))])),
             ("one".to_string(), batch(vec![("id", ids(vec![Some(4)]))])),
+            ("minus".to_string(), batch(vec![("id", ids(vec![Some(-7)]))])),
             ("empty".to_string(), batch(vec![("id", ids(vec![]))])),
             ("half".to_string(), batch(vec![("id", Arc::new(Float64Array::from(vec![0.5])))])),
-            ("many".to_string(), batch(vec![("id", ids((0..2000).map(Some).collect()))])),
+            ("many".to_string(), batch(vec![("id", ids((0..200).map(Some).collect()))])),
         ];
         for (sql, wanted) in [
             ("UPDATE jobs SET state = 'on' FROM next WHERE jobs.id = next.id RETURNING jobs.*", "UPDATE jobs SET state = 'on' WHERE jobs.id IN (4, NULL, -7) RETURNING jobs.*"),
@@ -271,6 +271,7 @@ mod tests {
             ("DELETE FROM jobs USING empty WHERE jobs.id = empty.id RETURNING jobs.id", "DELETE FROM jobs WHERE jobs.id IN (NULL) RETURNING jobs.id"),
             ("UPDATE jobs SET a = 1 WHERE id IN (SELECT id FROM next) AND b NOT IN (SELECT * FROM one)", "UPDATE jobs SET a = 1 WHERE id IN (4, NULL, -7) AND b NOT IN (4)"),
             ("UPDATE jobs SET a = 1 WHERE id = (SELECT * FROM one) OR id = (SELECT id FROM empty)", "UPDATE jobs SET a = 1 WHERE id = 4 OR id = NULL"),
+            ("UPDATE jobs SET a = 1 WHERE b = (SELECT id FROM minus)::TEXT", "UPDATE jobs SET a = 1 WHERE b = (-7)::TEXT"),
             // (what else in it names them, or may)
             ("UPDATE jobs SET state = next.k FROM next WHERE jobs.id = next.id", "same"),
             ("UPDATE jobs SET a = k FROM next WHERE jobs.id = next.id", "same"),

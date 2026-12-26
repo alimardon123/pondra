@@ -21987,6 +21987,9 @@ mod tests {
                     format!("CREATE TABLE o (id {key}, c BIGINT, v INT)"),
                     "INSERT INTO c VALUES (1, 'a'), (2, 'b'), (3, 'c')".into(),
                     "INSERT INTO o VALUES (10, 1, 0), (11, 1, 0), (12, 2, 0), (13, NULL, 0)".into(),
+                    "CREATE SCHEMA IF NOT EXISTS s".into(),
+                    format!("CREATE TABLE s.c (id {key}, name TEXT)"),
+                    "INSERT INTO s.c VALUES (2, 'y'), (3, 'z')".into(),
                 ] {
                     in_session_rows(&app, "a", &sql).await.unwrap();
                 }
@@ -22016,6 +22019,14 @@ mod tests {
                 assert_eq!(ask("a", "SELECT x.id, y.id FROM o AS x JOIN o AS y ON x.c = y.c AND x.id < y.id FOR UPDATE").await, "10 11", "{key}");
                 assert_eq!([held("o", 10).await, held("o", 11).await, held("o", 12).await], [true, true, false], "{key}");
                 ask("a", "ROLLBACK").await;
+                // (two schemas' tables of one name)
+                for (of, locked) in [("", [true, true]), ("OF c", [true, false]), ("OF c SKIP LOCKED", [true, false])] {
+                    ask("a", "BEGIN").await;
+                    let twins = format!("SELECT s.c.name, public.c.name FROM s.c JOIN c ON s.c.id = public.c.id + 1 WHERE s.c.id = 3 FOR UPDATE {of}");
+                    assert_eq!(in_session_rows(&app, "a", &twins).await.unwrap(), "z b", "{key} {of}");
+                    assert_eq!([held("s.c", 3).await, held("c", 2).await, held("s.c", 2).await, held("c", 3).await], [locked[0], locked[1], false, false], "{key} {of}");
+                    ask("a", "ROLLBACK").await;
+                }
                 // (it waits for a row of either, and reads what its holder committed)
                 ask("a", "BEGIN").await;
                 ask("a", "UPDATE c SET name = 'A' WHERE id = 1").await;
@@ -22031,8 +22042,9 @@ mod tests {
                 ask("a", "UPDATE c SET name = 'z' WHERE id = 2").await;
                 assert_eq!(ask("b", "SELECT o.id FROM o JOIN c ON o.c = c.id WHERE o.id = 12 FOR UPDATE").await, "40001", "{key}");
                 ask("b", "ROLLBACK").await;
-                ask("a", "DROP TABLE o").await;
-                ask("a", "DROP TABLE c").await;
+                for t in ["o", "c", "s.c"] {
+                    in_session_rows(&app, "a", &format!("DROP TABLE {t}")).await.unwrap();
+                }
             }
             marks.abort();
         }

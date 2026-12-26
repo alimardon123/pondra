@@ -113,6 +113,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `Table::first_free`, `txn::lock_select`, ADR-166): the leader takes the first free of the keys the read found, in one look, and a
    row that changed since is read again at the commit it was granted at. So of many workers each job goes to one, in the state it is
    read in. A part of a statement that locks rows is a step before the parts that read it (`with_writes::hoisted`), and what can't be
-   locked so is refused, never read unlocked. A join's rows are locked table by table and read again together (`locks::passes_of`).
+   locked so is refused, never read unlocked. A join's rows are locked table by table and read again together (`locks::passes_of`). A
+   change that takes no row lock (ADR-067 §3, §6) isn't seen so: a COMMIT refuses it, or the holder's (40001).
    `cargo test --lib workers_take_each_job_once`, `a_read_that_passes_over_held_rows`, `a_joins_rows_are_locked_table_by_table`,
    `a_part_that_locks_its_rows_is_a_step`; `harness.py waits`.

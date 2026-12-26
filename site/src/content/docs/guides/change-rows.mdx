@@ -794,7 +794,9 @@ db.sql("INSERT INTO jobs (id) VALUES (1), (2), (3), (4), (5)")
 
 # The first worker takes two jobs, which stay locked while it works on them
 first.sql("BEGIN")
-taken = first.sql("SELECT id FROM jobs WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED")
+taken = first.sql("""
+    SELECT id FROM jobs WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED
+""")
 print("first:", taken.rows())
 
 # The second takes the next two in one statement, which marks them as its own
@@ -820,6 +822,10 @@ second: [3, 4]
 
 Both forms are what job queues on Postgres send, so they take their jobs from Pondra unchanged. The lock may
 also stand in a subquery: `DELETE FROM jobs WHERE id = (SELECT id FROM jobs ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING *`.
+
+`SKIP LOCKED` passes over locks alone. A change that takes none, as an `UPDATE` in a transaction of a table with
+a `UNIQUE` constraint, is seen once it commits: until then its row may be handed out, and one of the two
+`COMMIT`s is refused with `40001`. So take a job with a locking read, as here, before changing it.
 
 ### Savepoints
 

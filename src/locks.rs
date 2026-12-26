@@ -871,7 +871,9 @@ where
     Fut: Future<Output = Result<(T, Vec<Option<Vec<String>>>)>>,
 {
     let lake = &l.app.lake;
-    let (mut at, mut most) = (start, want.map(|n| n.saturating_add(AHEAD)));
+    // (past the greatest LIMIT there is, every row)
+    let upto = |n: usize| (n <= i64::MAX as usize).then_some(n);
+    let (mut at, mut most) = (start, want.and_then(|n| upto(n.saturating_add(AHEAD))));
     let mut held: HashSet<Vec<String>> = HashSet::new();
     loop {
         let (value, keys) = match read(at, most).await {
@@ -915,7 +917,7 @@ where
             return Ok((value, ours, granted, mine));
         }
         if !moved {
-            most = want.zip(most).map(|(n, m)| (n + others + AHEAD).max(4 * m));
+            most = want.zip(most).and_then(|(n, m)| upto(n.saturating_add(others + AHEAD).max(m.saturating_mul(4))));
         }
         at = if l.committed { granted } else { start };
     }

@@ -1265,8 +1265,20 @@ pub const KEY_SEP: &str = "\u{1}";
 /// A statement that may take row locks (`FOR UPDATE`, `FOR SHARE`, and the weaker `FOR NO KEY UPDATE` and `FOR KEY SHARE`,
 /// which take the same locks here): checked before anything is parsed, so a statement without one costs nothing.
 static LOCKING: crate::text::Look = crate::text::Look::new(&["update", "share"], || regex::Regex::new(r"(?i)\bfor\s+(?:no\s+key\s+update|key\s+share|update|share)\b").expect("a regex"));
-/// May `sql` take row locks (`locked_read`)? Its words alone are read: a string that holds them says yes too.
-pub(crate) fn may_lock(sql: &str) -> bool { LOCKING.is_match(sql) }
+/// May `sql` take row locks (`locked_read`)? Its words alone are read: a string that holds them says yes too, but for the ones a
+/// long text's strings hold (a bulk INSERT's data), whose statement would be parsed for them once more.
+pub(crate) fn may_lock(sql: &str) -> bool { LOCKING.is_match(sql) && !(sql.len() >= crate::text::SHAPED && in_strings(sql)) }
+
+/// Is every lock clause that `sql` holds in one of its strings? Told by the quotes before each, which `''` leaves as they were. Not
+/// said where anything but a string may hold a quote: an escape, a quoted name, a dollar quote, a comment.
+fn in_strings(sql: &str) -> bool {
+    let (mut from, mut inside) = (0, false);
+    !sql.contains(['\\', '"', '$']) && !sql.contains("--") && !sql.contains("/*") && LOCKING.places(sql).all(|at| {
+        inside ^= sql[from..at].bytes().filter(|b| *b == b'\'').count() % 2 == 1;
+        from = at;
+        inside
+    })
+}
 pub(crate) const NESTED_LOCK: &str = "a row lock in a view, a cursor, a COPY or another statement's query isn't taken here: lock one table's rows, in a SELECT of its own";
 const NO_ROWS: &str = "FOR UPDATE isn't taken with GROUP BY, HAVING, DISTINCT, an aggregate, or a UNION, INTERSECT or EXCEPT: their rows are no table's";
 const MERGE_TABLE: &str = "is a merge table: its rows add up as they're read, so UPDATE and DELETE aren't taken; insert rows that add up to the change";
@@ -5869,7 +5881,7 @@ async fn lock_select(app: &crate::app::App, (level, ro, snapshot): (Level, bool,
     let mut read = Locked { lake, one, q: with_keys(&stars_in_full(q, &tables)?, &tables), tables: &tables, committed, scope };
     if skips(lock) {
         if !more.is_empty() {
-            return Err(crate::codes::coded("0A000", "SKIP LOCKED passes over the rows of one table here: say which one with FOR UPDATE OF"));
+            return Err(crate::codes::coded("0A000", "SKIP LOCKED passes over the rows of one table here: name one with FOR UPDATE OF"));
         }
         let page = Page::taken_from(&mut read.q)?;
         let read = &read;
@@ -5908,6 +5920,8 @@ async fn lock_select(app: &crate::app::App, (level, ro, snapshot): (Level, bool,
 struct Source {
     /// What `FOR UPDATE OF` calls it: its alias, or the table's own name.
     known: Option<Ident>,
+    /// Its alias, if it has one.
+    alias: Option<ast::TableAlias>,
     rows: Origin,
     /// How it is joined to what stands before it.
     joined: Option<ast::JoinConstraint>,
@@ -5954,18 +5968,29 @@ fn joined_sources(t: &ast::TableWithJoins, found: &mut Vec<Source>) {
             _ => (Origin::Query, &None),
         };
         let own = match &rows { Origin::Table(name) => name.0.last().and_then(|p| p.as_ident().cloned()), _ => None };
-        found.push(Source { known: alias.as_ref().map(|a| a.name.clone()).or(own), rows, joined });
+        found.push(Source { known: alias.as_ref().map(|a| a.name.clone()).or(own), alias: alias.clone(), rows, joined });
     }
 }
 
-/// The tables whose rows a locking SELECT locks, by the name each was given and as its columns are said: those its `OF`s name, or,
-/// where a lock clause has no `OF`, every one.
-fn locked_tables(q: &Query) -> Result<Vec<(ObjectName, Option<Ident>)>> {
+/// A table a locking SELECT locks rows of, as its FROM has it.
+struct Named {
+    table: ObjectName,
+    /// What its columns are said by where the read has others beside it: its alias, or its name, with its schema where another
+    /// table read there has the same one.
+    known: Vec<Ident>,
+    /// The names its alias gives its first columns (`t AS a (i, y)`).
+    columns: Vec<Ident>,
+}
+
+/// The tables whose rows a locking SELECT locks: those its `OF`s name, or, where a lock clause has no `OF`, every one.
+fn locked_tables(q: &Query) -> Result<Vec<Named>> {
     let refused = |why: &str| crate::codes::coded("0A000", why.to_string());
     let mut sources = sources(q)?;
+    // (a query taken out of a subquery keeps the WITH it has there: `with_writes::hoisted`)
+    let own_with: Vec<String> = q.with.iter().flat_map(|w| &w.cte_tables).map(|c| crate::text::ident(&c.alias.name)).collect();
     let is_part = |name: &ObjectName| {
         let name = crate::text::object(name);
-        crate::query::SENT.try_with(|rows| rows.iter().any(|(n, _)| *n == name)).unwrap_or(false)
+        own_with.contains(&name) || crate::query::SENT.try_with(|rows| rows.iter().any(|(n, _)| *n == name)).unwrap_or(false)
     };
     for s in &mut sources {
         if matches!(&s.rows, Origin::Table(name) if is_part(name)) {
@@ -5976,7 +6001,7 @@ fn locked_tables(q: &Query) -> Result<Vec<(ObjectName, Option<Ident>)>> {
     let mut named = vec![all; sources.len()];
     for of in q.locks.iter().filter_map(|l| l.of.as_ref()) {
         let [part] = of.0.as_slice() else { return Err(crate::codes::coded("42601", "FOR UPDATE must specify unqualified relation names")) };
-        let known = |s: &Source| s.known.as_ref().zip(part.as_ident()).is_some_and(|(k, of)| k.value.eq_ignore_ascii_case(&of.value));
+        let known = |s: &Source| s.known.as_ref().zip(part.as_ident()).is_some_and(|(k, of)| crate::text::ident(k) == crate::text::ident(of));
         let Some(i) = sources.iter().position(known) else {
             return Err(crate::codes::coded("42P01", format!("relation \"{}\" in FOR UPDATE clause not found in FROM clause", crate::text::object(of))));
         };
@@ -5985,10 +6010,22 @@ fn locked_tables(q: &Query) -> Result<Vec<(ObjectName, Option<Ident>)>> {
         }
         named[i] = true;
     }
-    let (joined, mut tables) = (sources.len() > 1, vec![]);
+    let name = |s: &Source| s.known.as_ref().filter(|_| s.alias.is_none()).map(crate::text::ident);
+    let (joined, plain, mut tables) = (sources.len() > 1, sources.iter().filter_map(name).collect::<Vec<_>>(), vec![]);
     for (s, _) in sources.into_iter().zip(named).filter(|(_, named)| *named) {
+        let twins = name(&s).is_some_and(|n| plain.iter().filter(|p| **p == n).count() > 1);
         match s.rows {
-            Origin::Table(name) => tables.push((name, s.known.filter(|_| joined))),
+            Origin::Table(table) => {
+                let mut known: Vec<Ident> = s.known.into_iter().filter(|_| joined).collect();
+                if twins {
+                    known = table.0.iter().filter_map(|p| p.as_ident().cloned()).collect();
+                    if known.len() == 1 {
+                        known.insert(0, Ident::new(crate::text::PUBLIC));
+                    }
+                }
+                let columns = s.alias.into_iter().flat_map(|a| a.columns).map(|c| c.name).collect();
+                tables.push(Named { table, known, columns });
+            }
             Origin::Made(_) => {}
             Origin::Query => return Err(refused("the rows of a subquery in FROM aren't locked here: say which tables' rows are with FOR UPDATE OF")),
         }
@@ -6000,16 +6037,16 @@ fn locked_tables(q: &Query) -> Result<Vec<(ObjectName, Option<Ident>)>> {
 struct Locking {
     name: String,
     stored: Arc<TableMeta>,
-    /// What the read calls it where it reads others too.
-    known: Option<Ident>,
-    /// Its key's columns, or `_row_id` for a table without one (`append`).
-    cols: Vec<String>,
+    /// What the read calls it where it reads others too (`Named::known`).
+    known: Vec<Ident>,
+    /// Its key's columns, or `_row_id` for a table without one (`append`), as the read names them.
+    cols: Vec<Ident>,
     append: bool,
 }
 
 impl Locking {
     /// `table`, as commit `at` holds it for a read that asks.
-    async fn of(lake: &Lake, (table, known): (ObjectName, Option<Ident>), at: u64, who: &crate::routines::Who) -> Result<Locking> {
+    async fn of(lake: &Lake, Named { table, known, columns }: Named, at: u64, who: &crate::routines::Who) -> Result<Locking> {
         let (other, name) = crate::ddl::resolve(lake, &crate::text::object(&table)).await?;
         if other.is_some() {
             return Err(crate::codes::coded("0A000", "FOR UPDATE on an attached lake's table isn't taken here: run FOR UPDATE on the lake that holds the table"));
@@ -6031,17 +6068,22 @@ impl Locking {
         }
         ensure!(stored.ids, crate::codes::coded("0A000", format!("{name} holds rows from before row ids (made before Pondra 0.19): copy it once and change the copy")));
         crate::rights::may(&who.asker(), crate::rights::Action::Lock, crate::rights::Object::Table(&name))?; // (the right to UPDATE it: Postgres asks that of FOR UPDATE)
-        let key = stored.logical_ref().key.clone();
-        let append = key.is_empty();
-        Ok(Locking { name, stored, known, cols: if append { vec![crate::text::ROW_ID.to_string()] } else { key }, append })
+        let meta = stored.logical_ref();
+        let append = meta.key.is_empty();
+        if append && !columns.is_empty() {
+            return Err(crate::codes::coded("0A000", format!("FOR UPDATE over {name}, a table without a key, isn't taken with its columns named anew: leave the names out of its alias")));
+        }
+        let order = meta.sql_order();
+        let named = |c: &String| order.iter().position(|o| o == c).and_then(|i| columns.get(i).cloned()).unwrap_or_else(|| Ident::with_quote('"', c));
+        let cols = if append { vec![Ident::with_quote('"', crate::text::ROW_ID)] } else { meta.key.iter().map(named).collect() };
+        Ok(Locking { name, stored, known, cols, append })
     }
 
     /// Its column `c` as the read says it.
-    fn column(&self, c: &str) -> Expr {
-        let column = Ident::with_quote('"', c);
-        match &self.known {
-            Some(known) => Expr::CompoundIdentifier(vec![known.clone(), column]),
-            None => Expr::Identifier(column),
+    fn column(&self, c: Ident) -> Expr {
+        match self.known.is_empty() {
+            true => Expr::Identifier(c),
+            false => Expr::CompoundIdentifier(self.known.iter().cloned().chain([c]).collect()),
         }
     }
 }
@@ -6102,7 +6144,7 @@ struct Page {
 impl Page {
     /// Taken out of `q`, which is left to read every row.
     fn taken_from(q: &mut Query) -> Result<Page> {
-        let no = |why: &str| crate::codes::coded("0A000", format!("{why} beside SKIP LOCKED isn't taken here"));
+        let no = |why: &str| crate::codes::coded("0A000", format!("{why} beside SKIP LOCKED isn't taken here: use LIMIT and OFFSET"));
         let (limit, offset) = match q.limit_clause.take() {
             None => (None, None),
             Some(ast::LimitClause::LimitOffset { limit, offset, limit_by }) if limit_by.is_empty() => (limit, offset.map(|o| o.value)),
@@ -6148,7 +6190,7 @@ fn rows_said(e: Option<Expr>, word: &str, code: &'static str) -> Result<Option<u
     match said.and_then(|v| v.cast_to(&DataType::Int64).ok()) {
         Some(ScalarValue::Int64(None)) => Ok(None),
         Some(ScalarValue::Int64(Some(n))) => Ok(Some(usize::try_from(n).map_err(|_| crate::codes::coded(code, format!("{word} must not be negative")))?)),
-        _ => Err(crate::codes::coded("0A000", format!("{word} beside SKIP LOCKED is a number here"))),
+        _ => Err(crate::codes::coded("0A000", format!("{word} beside SKIP LOCKED is a number here: write it as one"))),
     }
 }
 
@@ -6180,7 +6222,7 @@ fn stars_in_full(q: &Query, tables: &[Locking]) -> Result<Query> {
     }
     // (a column that USING makes of two is no table's, and nothing here says the columns of what isn't locked)
     let every = read.len() == tables.len() && !read.iter().any(|s| matches!(s.joined, Some(ast::JoinConstraint::Using(_))));
-    let columns = |t: &Locking| t.stored.logical_ref().sql_order().into_iter().filter(|c| c != "_deleted").map(|c| (c.clone(), t.column(&c))).collect::<Vec<_>>();
+    let columns = |t: &Locking| t.stored.logical_ref().sql_order().into_iter().filter(|c| c != "_deleted").map(|c| (c.clone(), t.column(Ident::with_quote('"', c)))).collect::<Vec<_>>();
     let SetExpr::Select(s) = &mut *q.body else { return Ok(q) };
     let mut list = vec![];
     for item in std::mem::take(&mut s.projection) {
@@ -6188,7 +6230,8 @@ fn stars_in_full(q: &Query, tables: &[Locking]) -> Result<Query> {
             SelectItem::Wildcard(o) => (o, every.then(|| tables.iter().flat_map(columns).collect())),
             SelectItem::QualifiedWildcard(ast::SelectItemQualifiedWildcardKind::ObjectName(n), o) => {
                 let of = crate::text::object(n);
-                (o, tables.iter().find(|t| t.known.as_ref().is_none_or(|k| crate::text::ident(k) == of)).map(columns))
+                let known = |t: &Locking| t.known.iter().map(crate::text::ident).collect::<Vec<_>>().join(".");
+                (o, tables.iter().find(|t| t.known.is_empty() || known(t) == of).map(columns))
             }
             _ => {
                 list.push(item);
@@ -6212,7 +6255,7 @@ fn with_keys(q: &Query, tables: &[Locking]) -> Query {
     p.locks.clear();
     if let SetExpr::Select(s) = &mut *p.body {
         for (i, (t, c)) in tables.iter().flat_map(|t| t.cols.iter().map(move |c| (t, c))).enumerate() {
-            s.projection.push(SelectItem::ExprWithAlias { expr: t.column(c), alias: Ident::with_quote('"', format!("pondra_key_{i}")) });
+            s.projection.push(SelectItem::ExprWithAlias { expr: t.column(c.clone()), alias: Ident::with_quote('"', format!("pondra_key_{i}")) });
         }
     }
     p
@@ -8821,6 +8864,19 @@ mod tests {
         }
     }
 
+    /// The words of a lock clause in a bulk INSERT's data are none; where anything but a string may hold a quote, they may be.
+    #[test]
+    fn a_long_texts_strings_lock_nothing() {
+        let rows = |data: &str, after: &str| format!("INSERT INTO t VALUES {}{after}", vec![format!("(1, '{data}')"); 400].join(", "));
+        for data in ["wait for update", "it''s for update", "''for share''", "''"] {
+            assert!(!may_lock(&rows(data, "")), "{data}");
+            assert!(may_lock(&rows(data, " RETURNING (SELECT 1 FROM t FOR UPDATE)")), "{data}");
+        }
+        for after in [" -- don't\n FOR UPDATE", " /* don't */ FOR UPDATE", " RETURNING \"don't\" FOR UPDATE", " RETURNING E'don\\'t' FOR UPDATE", " RETURNING $$don't$$ FOR UPDATE"] {
+            assert!(may_lock(&rows("x", after)), "{after}");
+        }
+    }
+
     #[test]
     fn a_locking_read_says_the_tables_whose_rows_it_locks() {
         let lock = |sql: &str| -> Result<Option<Query>> {
@@ -8839,7 +8895,10 @@ mod tests {
         assert!(view.is_err_and(|e| crate::codes::of(&e) == "0A000"), "a view's query locks nothing: refused by name");
         let tables = |sql: &str| {
             let q = lock(sql).expect("parses").expect("it locks");
-            let said = |(name, known): (ObjectName, Option<Ident>)| format!("{name}{}", known.map(|k| format!(" as {k}")).unwrap_or_default());
+            let said = |Named { table, known, .. }: Named| match ObjectName::from(known).to_string() {
+                known if known.is_empty() => table.to_string(),
+                known => format!("{table} as {known}"),
+            };
             locked_tables(&q).map(|t| t.into_iter().map(said).collect::<Vec<_>>().join(", ")).map_err(|e| crate::codes::of(&e))
         };
         for (sql, locks) in [
@@ -8852,7 +8911,13 @@ mod tests {
             ("SELECT * FROM a JOIN (SELECT max(x) AS x FROM b) m ON a.x = m.x FOR UPDATE OF a", Ok("a as a")),
             ("SELECT * FROM a JOIN (SELECT max(x) AS x FROM b) m ON a.x = m.x FOR UPDATE", Err("0A000")),
             ("SELECT * FROM a JOIN generate_series(1, 3) g ON a.x = g FOR UPDATE OF g", Err("0A000")),
+            // (two of one name, each by its schema; Postgres's `OF t` is the first)
+            ("SELECT * FROM s.t JOIN t ON s.t.x = public.t.x FOR UPDATE", Ok("s.t as s.t, t as public.t")),
+            ("SELECT * FROM s.t, t AS u, r.t FOR UPDATE OF t", Ok("s.t as s.t")),
+            ("SELECT * FROM s.t JOIN u AS t ON true FOR UPDATE", Ok("s.t as t, u as t")),
+            ("SELECT * FROM \"A\" JOIN a ON true FOR UPDATE OF \"A\"", Ok("\"A\" as \"A\"")),
             ("SELECT * FROM a AS b FOR UPDATE OF a", Err("42P01")),
+            ("SELECT * FROM a FOR UPDATE OF \"A\"", Err("42P01")),
             ("SELECT * FROM s.a FOR UPDATE OF s.a", Err("42601")),
             ("SELECT x FROM a GROUP BY x FOR UPDATE", Err("0A000")),
             ("SELECT DISTINCT x FROM a FOR UPDATE", Err("0A000")),
