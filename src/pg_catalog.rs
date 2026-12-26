@@ -666,8 +666,8 @@ pub(crate) fn table_oid(name: &str) -> u32 { oid("r", name) }
 /// session's temporary one, else this lake's. None for one `pg_class` doesn't list so: another lake's, a catalog's own, or
 /// one of which `scope` reads some columns, which `pg_attribute` numbers for it alone.
 pub(crate) async fn relation_oid(lake: &Lake, name: &str, scope: &crate::rights::Scope) -> Option<u32> {
-    if crate::temp::columns_of(name).is_some() || crate::temp::views(name).iter().any(|(n, _)| n == name) {
-        return Some(oid("tmp", name));
+    if crate::temp::columns_of(name).is_some() || crate::temp::view(name).is_some() {
+        return Some(oid("tmp", crate::temp::bare(name)));
     }
     if columns_of(name).is_some() {
         return None;
