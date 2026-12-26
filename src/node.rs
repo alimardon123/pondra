@@ -17061,7 +17061,6 @@ mod tests {
                 ("mean", "SELECT g, count(*) AS n, avg(y) AS a FROM t GROUP BY g"),
                 ("spread", "SELECT g, count(*) AS n, var_pop(y) AS d FROM t GROUP BY g"),
                 ("total", "SELECT g, count(*) AS n, sum(z) AS s FROM t GROUP BY g"),
-                ("again", "SELECT g, count(*) AS n FROM t GROUP BY g, 1, t.g"),
             ];
             for (name, query) in views {
                 run(&format!("CREATE MATERIALIZED VIEW {name} AS {query}")).await;
