@@ -15292,7 +15292,7 @@ mod tests {
                         assert!(got == want, "{stage}: {format}: {sql}:\n{:?}\nplanned:\n{:?}", text(&got), text(&want));
                     }
                 }
-                crate::write::on_node(&app, crate::write::parse("CHECKPOINT").unwrap(), None, &node).await.unwrap();
+                run_sql(&app, &node, "CHECKPOINT").await.unwrap();
             }
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
