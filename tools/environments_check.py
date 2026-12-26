@@ -661,9 +661,12 @@ def across_check(bin, work, port):
             made_dana == 200 and owner_dana == [("dana",)] and dropped_dana == 200
         dev.q("CREATE DATABASE ali CLONE prod")
         cloned_at = time.time()
+        # (dev_server may clone one schema, so ali takes no log of prod's, which has every schema's rows: the rows not yet in files, if prod's
+        # node hasn't folded them by now, come as one file of ali's own for each table)
+        of_prod, own = ({k.split("/data/")[1] for k in parquet(l)} for l in (prod_lake, ali_lake))
         checks["CREATE DATABASE ali CLONE prod on dev keeps its folder in acme-dev and copies no file of prod's"] = \
-            len(keys(ali_lake)) > 0 and not keys("s3://acme-prod/ali") and not {os.path.basename(f) for f in parquet(ali_lake)} & {os.path.basename(f) for f in files_before} \
-            and len(parquet(ali_lake)) <= 3 or parquet(ali_lake)  # (dev_server may not read hr: the rows not yet in files are folded into ali's own, the log never copied)
+            len(keys(ali_lake)) > 0 and not keys("s3://acme-prod/ali") and not own & of_prod \
+            and sorted(k.split("/")[0] for k in own) in ([], ["sales.k"], ["sales.orders"], ["sales.k", "sales.orders"])
         ali_bases = bases(ali_lake)
         checks["ali's key to its pin in prod is kept sealed by dev's master key: no pb_ in its objects, and its catalog shows it sealed"] = \
             not any(re.search(rb"pb_[\w-]{43}", o) for o in objects(ali_lake)) and '"sealed"' in ali_bases and "pb_" not in ali_bases  # (a key, not three bytes a packed object has by chance)
