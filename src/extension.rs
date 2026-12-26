@@ -95,6 +95,9 @@ pub struct Installed {
     /// it until they are there, and no INSTALL or UNINSTALL leaves it without them (`ext_requires`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requires: Vec<crate::ext_requires::Requires>,
+    /// The jobs it adds, as its `describe()` said (P3): each is a task of the extension's, run as its role (`ext_jobs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<JobAdded>,
 }
 
 /// One of an extension's settings: its name (a lower-case word, set under the extension's: `h3.resolution`), the type its
@@ -153,6 +156,17 @@ pub struct KindAdded {
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct StatementAdded {
     pub words: Vec<String>,
+    #[serde(default)]
+    pub about: String,
+}
+
+/// A job an installed extension adds (P3): a name (a lower-case word, its task is `<extension>_<job>`), how often it runs
+/// (`every`, read as a task's SCHEDULE is) and one line on it. INSTALL makes it a task of the extension's own, run as the
+/// extension's role (`ext_jobs`).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct JobAdded {
+    pub name: String,
+    pub every: String,
     #[serde(default)]
     pub about: String,
 }
@@ -500,6 +514,9 @@ pub struct Host {
     pub keep: for<'a> fn(&'a Lake, &'a str, &'a str, Option<String>, Grants, Vec<u8>, &'a str) -> futures::future::BoxFuture<'a, Result<Installed>>,
     /// The installed extensions' functions a statement calls, registered in its session.
     pub functions: for<'a> fn(&'a Lake, &'a datafusion::prelude::SessionContext, &'a (dyn Fn(&str) -> bool + Sync)) -> futures::future::BoxFuture<'a, Result<()>>,
+    /// An installed extension's job (P3), run as its role: asked for its SQL, which is carried out as the role, under the run's
+    /// id (`runs::attempt`). Its answer is the job's; `{}` means nothing to do.
+    pub job: for<'a> fn(&'a crate::app::App, &'a str, &'a str, &'a crate::routines::Who, Option<String>) -> futures::future::BoxFuture<'a, Result<crate::answer::Answer>>,
 }
 
 /// The registry's extension host: one, or none.
@@ -597,7 +614,7 @@ async fn bytes_of(lake: &Lake, from: &str, max: u64, scope: &crate::rights::Scop
 /// Why this build runs no extension's part, and where one runs: a page has no host for one yet (X3 in the plan: after
 /// 1.0), and a node built without the `wasm-host` feature (a lean build, Cargo.toml) leaves the host out.
 #[cfg(feature = "lake")]
-fn no_host() -> String {
+pub(crate) fn no_host() -> String {
     if cfg!(feature = "doors") {
         format!("this lean build leaves out the extension host (built without the wasm-host feature): {}", crate::codes::IN_THE_STANDARD_BUILD)
     } else {
@@ -715,14 +732,21 @@ pub async fn install(lake: &Lake, name: &str, record: Installed) -> Result<serde
     the_file(lake, name, &record).await?;
     #[cfg(feature = "wasm-host")]
     clash(lake, name, &record.functions, &record.kinds, &record.statements, &record.file_formats).await?;
-    if let Some(have) = lake.cat.get::<Installed>(&key(name)).await? {
-        if have.sha256 == record.sha256 && have.requires == record.requires {
+    let have = lake.cat.get::<Installed>(&key(name)).await?;
+    // (its jobs' tasks and role, as they are to be: a role that went missing is made again, so "unchanged" needs none)
+    let jobs = crate::ext_jobs::made(lake, name, &record, have.as_ref()).await?;
+    if let Some(have) = &have {
+        if have.sha256 == record.sha256 && have.requires == record.requires && have.jobs == record.jobs && jobs.is_empty() {
             return Ok(serde_json::json!({"extension": name, "unchanged": true, "notice": format!("{name} is unchanged: the same file is installed ({})", have.version)}));
         }
     }
     needs_met(&listed(lake).await?, name, &record.version, &record.requires)?;
-    let out = serde_json::json!({"extension": name, "version": record.version, "sha256": record.sha256});
-    lake.cat.commit(vec![(key(name), json(&record))], &[]).await?;
+    let mut out = serde_json::json!({"extension": name, "version": record.version, "sha256": record.sha256});
+    if let Some(notice) = &jobs.notice {
+        out["notice"] = notice.clone().into();
+    }
+    let puts = std::iter::once((key(name), json(&record))).chain(jobs.puts).collect();
+    lake.cat.commit(puts, &jobs.removals).await?;
     Ok(out)
 }
 
@@ -809,8 +833,9 @@ pub async fn uninstall(lake: &Lake, name: &str, if_exists: bool, cascade: bool) 
     if !objects.is_empty() {
         took.push(format!("{} object{} ({})", objects.len(), plural(objects.len()), named_objects(&objects)));
     }
-    let removals: Vec<String> = taken.iter().map(|x| key(x)).chain(objects).collect();
-    lake.cat.commit(vec![], &removals).await?;
+    let jobs = crate::ext_jobs::gone(lake, &taken).await?; // (their jobs' tasks and ticks, and roles: in this same commit)
+    let removals: Vec<String> = taken.iter().map(|x| key(x)).chain(objects).chain(jobs.removals).collect();
+    lake.cat.commit(jobs.puts, &removals).await?;
     let mut out = serde_json::json!({"extension": name, "removed": true});
     if !took.is_empty() {
         out["notice"] = format!("UNINSTALL {name} took {}", took.join(" and ")).into();

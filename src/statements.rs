@@ -143,7 +143,7 @@ pub const CORE: &str = "core";
 const CORE_WORDS: &[&[&str]] = &[
     &["SELECT"], &["WITH"], &["VALUES"], &["TABLE"], &["FROM"], &["INSERT"], &["UPDATE"], &["DELETE"], &["MERGE"], &["TRUNCATE"],
     &["GRANT"], &["REVOKE"], &["DETACH"], &["UNDROP"], &["BACKUP"], &["RESTORE"],
-    &["INSTALL"], &["LOAD"], &["UNINSTALL"], &["CALL"], &["DO"], &["SET"], &["RESET"], &["SHOW"], &["DESCRIBE"], &["USE"],
+    &["INSTALL"], &["LOAD"], &["UNINSTALL"], &["EXTENSION"], &["CALL"], &["DO"], &["SET"], &["RESET"], &["SHOW"], &["DESCRIBE"], &["USE"],
     &["EXPLAIN"], &["BEGIN"], &["START"], &["COMMIT"], &["ROLLBACK"], &["END"], &["CHECKPOINT"], &["EXPORT"], &["IMPORT"],
     &["CREATE", "TABLE"], &["CREATE", "EXTERNAL"], &["CREATE", "VIEW"], &["CREATE", "MATERIALIZED"], &["CREATE", "SCHEMA"],
     &["CREATE", "DATABASE"], &["CREATE", "MACRO"],
@@ -414,6 +414,13 @@ async fn carry_out_in(r: &Registry, lake: &Lake, words: &str, tree: Value, by: &
 
 #[cfg(test)]
 mod tests {
+    /// `EXTENSION` is the core's word (`CORE_WORDS`): no extension may add a statement that begins with it, so `EXTENSION JOB`
+    /// is INSTALL's alone, and a task that runs a job can't be written by hand.
+    #[test]
+    fn extension_is_the_cores_word() {
+        assert!(super::CORE_WORDS.iter().any(|c| *c == ["EXTENSION"]));
+    }
+
     use super::*;
     use crate::registry::BuiltIn;
     use crate::write::Stmt;

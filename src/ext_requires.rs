@@ -187,7 +187,7 @@ mod tests {
 
     fn record(version: &str, needs: &[(&str, &str)]) -> Installed {
         let requires = needs.iter().map(|(n, v)| Requires { name: n.to_string(), version: v.to_string() }).collect();
-        Installed { object_id: Default::default(), version: version.into(), sha256: String::new(), bytes: 0, from: String::new(), by: String::new(), at_ms: 0, signed_by: None, functions: vec![], kinds: vec![], statements: vec![], file_formats: vec![], network: vec![], secrets: vec![], files: vec![], settings: vec![], requires }
+        Installed { object_id: Default::default(), version: version.into(), sha256: String::new(), bytes: 0, from: String::new(), by: String::new(), at_ms: 0, signed_by: None, functions: vec![], kinds: vec![], statements: vec![], file_formats: vec![], network: vec![], secrets: vec![], files: vec![], settings: vec![], requires, jobs: vec![] }
     }
 
     /// The dependents follow through one another, in name order; a cycle ends, and never names the extension itself.

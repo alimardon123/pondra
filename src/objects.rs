@@ -376,6 +376,9 @@ fn tasks<'a>(lake: &'a Lake, scope: &'a Scope, form: Form) -> BoxFuture<'a, Resu
         let mut out = vec![];
         for (name, l) in lakes_for(lake, scope, form).await {
             for (k, t) in l.cat.scan::<crate::runs::Task>("j/", "j0").await? {
+                if form == Form::Made && matches!(t.runs(), crate::runs::Runs::Job { .. }) {
+                    continue; // (an extension's job is INSTALL's, not a project's file: a project's files never make it)
+                }
                 out.push(Object::new("task", &name, &k[2..], (name == here && scope.shows_code()).then(|| task_sql(&name_sql(&k[2..]), &t))));
             }
         }
@@ -977,7 +980,8 @@ fn view_columns<'a>(lake: &'a Lake, view: &'a str, scope: &'a Scope) -> BoxFutur
 /// Does carrying out `d` drop or rename something a comment may be on?
 pub fn moves(d: &Ddl) -> bool {
     matches!(d, Ddl::Sequence(_) | Ddl::Index(_) | Ddl::Type(_) | Ddl::DropTable { .. } | Ddl::ReplaceTable { .. } | Ddl::DropView { .. } | Ddl::Replacing { .. } | Ddl::Remade { .. } | Ddl::CreateView { replace: true, .. } | Ddl::DropSchema { .. } | Ddl::DropRoutine { .. } | Ddl::DropTask { .. } | Ddl::DropSecret { .. } | Ddl::Staged { .. }
-        | Ddl::Detach { .. } | Ddl::DropDatabase { .. } | Ddl::RenameTable { .. } | Ddl::AlterColumn { .. } | Ddl::Users(_) | Ddl::Entry { .. })
+        | Ddl::Detach { .. } | Ddl::DropDatabase { .. } | Ddl::RenameTable { .. } | Ddl::AlterColumn { .. } | Ddl::Users(_) | Ddl::Entry { .. }
+        | Ddl::InstallExtension { .. } | Ddl::UninstallExtension { .. })
         || matches!(d, Ddl::Shares(c) if c.drops())
 }
 

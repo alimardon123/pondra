@@ -95,6 +95,7 @@ pub async fn keep(lake: &Lake, name: &str, from: &str, version: Option<String>, 
         files,
         settings: part.settings.clone(),
         requires: part.requires.clone(),
+        jobs: part.jobs.clone(),
     })
 }
 
@@ -840,12 +841,37 @@ mod asked {
             if who.depth >= 16 {
                 return Err(coded("54001", format!("{words}: statements an extension answered with, 16 deep (a loop?)")));
             }
-            let part = call::Caller::of(&app.lake, part(&app.lake, name, r).await?, r, who.scope.clone());
-            let part = part.asked_by(Arc::new(call::Asker { app: app.clone(), who: who.clone(), runtime: tokio::runtime::Handle::current(), session: crate::statement::Session::current() }));
             let (text, w) = (sql.to_string(), words.clone());
-            let answer = tokio::task::spawn_blocking(move || part.statement(&w, &text, crate::wasm::Limits::now())).await??;
-            answered(app, name, r, &words, sql, answer, who, job).await.map(|a| Some(a.kinded(crate::answer::Kind::new(words.clone()), None)))
+            let session = crate::statement::Session::current();
+            let answer = asked_part(app, name, r, who, session, move |p| p.statement(&w, &text, crate::wasm::Limits::now())).await?;
+            answered(app, name, r, &words, sql, answer, who, job, false).await.map(|a| Some(a.kinded(crate::answer::Kind::new(words.clone()), None)))
         })
+    }
+
+    /// The part of the installed extension `name` (its record `r`), asked by `who` as its caller: `call` runs on a blocking
+    /// thread with the part's asker (a statement's session, or none for a job), and answers its JSON. A statement and a job are
+    /// both asked so, and so is nothing else.
+    pub(super) async fn asked_part(app: &crate::app::App, name: &str, r: &Installed, who: &crate::routines::Who, session: Option<crate::statement::Session>, call: impl FnOnce(&crate::wasm::Loaded) -> Result<serde_json::Value> + Send + 'static) -> Result<serde_json::Value> {
+        let part = call::Caller::of(&app.lake, part(&app.lake, name, r).await?, r, who.scope.clone());
+        let part = part.asked_by(Arc::new(call::Asker { app: app.clone(), who: who.clone(), runtime: tokio::runtime::Handle::current(), session }));
+        tokio::task::spawn_blocking(move || call(&part)).await?
+    }
+
+    /// A job of an installed extension, run as its role (`runs::attempt`, P3): the part is asked for the job's SQL, which is
+    /// carried out as `answered` carries a statement's, each statement named by its text (`answered`: a job is asked again on
+    /// each try). `{}` is nothing to do. The extension and its job must be installed (42704).
+    pub(super) async fn job(app: &crate::app::App, extension: &str, job: &str, who: &crate::routines::Who, id: Option<String>) -> Result<crate::answer::Answer> {
+        let installed = listed(&app.lake).await?;
+        let (_, r) = installed.iter().find(|(n, _)| n == extension).ok_or_else(|| coded("42704", format!("extension {extension} is not installed")))?;
+        if !r.jobs.iter().any(|j| j.name == job) {
+            return Err(coded("42704", format!("extension {extension} has no job {job}")));
+        }
+        let (words, text, j) = (format!("job {job}"), crate::runs::Runs::text(extension, job), job.to_string());
+        let answer = asked_part(app, extension, r, who, None, move |p| p.job(&j, crate::wasm::Limits::now())).await?;
+        if answer.as_object().is_some_and(|o| o.is_empty()) {
+            return Ok(crate::answer::Answer::done(serde_json::json!({"command": words})));
+        }
+        answered(app, extension, r, &words, &text, answer, who, id, true).await
     }
 }
 
@@ -855,14 +881,26 @@ mod asked {
 /// sent to the leader (`keep_object`) once the caller may define the lake (an admin's right, as CREATE VIEW's: 42501). Anything
 /// else is refused in the extension's name (38000).
 #[allow(clippy::too_many_arguments)]
-async fn answered(app: &crate::app::App, name: &str, r: &Installed, words: &str, sql: &str, answer: serde_json::Value, who: &crate::routines::Who, job: Option<String>) -> Result<crate::answer::Answer> {
+async fn answered(app: &crate::app::App, name: &str, r: &Installed, words: &str, sql: &str, answer: serde_json::Value, who: &crate::routines::Who, job: Option<String>, by_text: bool) -> Result<crate::answer::Answer> {
     let wrong = |why: &str| coded("38000", format!("{name}'s {words} answered {why}"));
     if let Some(all) = answer.get("sql") {
         let all = all.as_array().ok_or_else(|| wrong("\"sql\" that isn't a list of statements"))?;
         let mut last = crate::answer::Answer::done(serde_json::json!({"command": words}));
+        let mut seen = std::collections::HashMap::<&str, usize>::new();
         for (i, s) in all.iter().enumerate() {
             let s = s.as_str().ok_or_else(|| wrong("a statement that isn't text"))?;
-            last = Box::pin(crate::routines::deeper(app, s, who, job.as_ref().map(|j| format!("{j}:{i}")))).await?;
+            // (a statement of a job is named by its text: a job is asked again on each try, and may answer other SQL then, so
+            // one that already landed is kept and the rest run; an extension's statements are named by their place)
+            let key = match (&job, by_text) {
+                (Some(j), false) => Some(format!("{j}:{i}")),
+                (Some(j), true) => {
+                    let n = seen.entry(s).or_insert(0);
+                    *n += 1;
+                    Some(format!("{j}:{}:{n}", crate::text::hex(&crate::text::sha256(s.as_bytes())[..8])))
+                }
+                (None, _) => None,
+            };
+            last = Box::pin(crate::routines::deeper(app, s, who, key)).await?;
         }
         return Ok(last);
     }
@@ -968,6 +1006,7 @@ pub static EXT_HOST: crate::registry::BuiltIn = crate::registry::BuiltIn {
 const HOST: crate::extension::Host = crate::extension::Host {
     keep: |lake, name, from, version, grants, bytes, by| Box::pin(keep(lake, name, from, version, grants, bytes, by)),
     functions: |lake, ctx, calls| Box::pin(functions(lake, ctx, calls)),
+    job: |app, extension, job, who, id| Box::pin(asked::job(app, extension, job, who, id)),
 };
 
 #[cfg(test)]
@@ -1355,6 +1394,125 @@ mod tests {
         assert_eq!((int(&got, 0), int(&got, 1)), (140_000, 140_000), "every group's geo_mean is the built-in one's");
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}
+
+/// The jobs' lake tests (`ext_jobs`): they install an extension, which is the host's to keep (`keep`), so they live here
+/// (layers.py: a test of a floor's module that reaches up is an upward edge).
+#[cfg(test)]
+mod job_tests {
+    use crate::ddl::Ddl;
+    use crate::extension::{install, listed, uninstall, Grants, Installed};
+    use crate::runs::{self, Runs, Task};
+    use crate::store::Lake;
+    use crate::users::{self, User};
+    use crate::ext_host::keep;
+    use anyhow::{Context, Result};
+
+    const CHORES: &[u8] = include_bytes!("../tests/fixtures/extensions/chores-0.1.wasm");
+
+    async fn lake() -> Result<std::sync::Arc<Lake>> {
+        let dir = std::env::temp_dir().join(format!("pondra-jobs-{}", uuid::Uuid::new_v4()));
+        Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await
+    }
+
+    /// Installs `chores` (two jobs) as it is, and returns its record.
+    async fn chores(lake: &Lake) -> Result<Installed> {
+        let r = keep(lake, "chores", "/data/chores-0.1.wasm", None, Grants::default(), CHORES.to_vec(), "").await?;
+        install(lake, "chores", r.clone()).await?;
+        Ok(r)
+    }
+
+    async fn task(lake: &Lake, name: &str) -> Result<Option<Task>> {
+        Ok(lake.cat.get::<Task>(&runs::task_key(name)).await?)
+    }
+
+    /// INSTALL makes each job a task of the extension's own, run as its role, and the role, with no sign-in made: a lake with no
+    /// user still has none. UNINSTALL takes the tasks, their ticks and the role in one commit, and a member of the role is let go.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_extensions_job_is_a_task_run_as_its_role() -> Result<()> {
+        let lake = lake().await?;
+        assert!(!crate::users::any(&lake).await, "no user before");
+        let r = chores(&lake).await?;
+        assert!(!crate::users::any(&lake).await, "a job's role is no sign-in");
+        let sweep = task(&lake, "chores_sweep").await?.context("the sweep task")?;
+        assert_eq!((sweep.schedule.as_str(), sweep.sql.as_str()), ("1 hour", "EXTENSION JOB chores.sweep"));
+        assert!(matches!(sweep.runs(), Runs::Job { extension: "chores", job: "sweep" }));
+        assert!(task(&lake, "chores_idle").await?.is_some());
+        let role = lake.cat.get::<User>(&users::user_key("chores")).await?.context("the role")?;
+        assert!(!role.login, "a role, not a user");
+        let again = install(&lake, "chores", r.clone()).await?;
+        assert_eq!(again["unchanged"], true, "the same file, the same jobs, the same role: unchanged");
+
+        // (SUSPEND is kept over a reinstall: a suspended job stays so, as any task's does)
+        runs::alter_task(&lake, "chores_sweep", true).await?;
+        install(&lake, "chores", r.clone()).await?;
+        assert!(task(&lake, "chores_sweep").await?.is_some_and(|t| t.suspended), "SUSPEND kept");
+
+        let before = lake.cat.version();
+        uninstall(&lake, "chores", false, false).await?;
+        assert_eq!(lake.cat.version(), before.map(|v| v + 1), "UNINSTALL is one commit");
+        assert!(task(&lake, "chores_sweep").await?.is_none() && task(&lake, "chores_idle").await?.is_none(), "its tasks go");
+        assert!(lake.cat.get::<User>(&users::user_key("chores")).await?.is_none(), "its role goes");
+        assert!(listed(&lake).await?.is_empty());
+        Ok(())
+    }
+
+    /// An extension's task is its own: CREATE TASK … AS EXTENSION JOB is refused, and a job's task can't be replaced, dropped or
+    /// its role dropped (2BP01), while an ordinary task of the same lake goes on. INSTALL where a role or task has the name is
+    /// 42710, and nothing is written.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_extensions_task_is_its_own() -> Result<()> {
+        let lake = lake().await?;
+        let plain = |sql: &str| Task { schedule: "1 hour".into(), sql: sql.into(), ..Default::default() };
+        let e = runs::create_task(&lake, "mine", plain("EXTENSION JOB chores.sweep"), false).await.err().unwrap();
+        assert_eq!(crate::codes::of(&e), "42501", "{e:#}");
+        assert!(format!("{e:#}").contains("EXTENSION JOB is written by INSTALL alone"));
+
+        chores(&lake).await?;
+        let e = runs::create_task(&lake, "chores_sweep", plain("SELECT 1"), true).await.err().unwrap();
+        assert_eq!(crate::codes::of(&e), "2BP01", "{e:#}");
+        let e = runs::drop_task(&lake, "chores_sweep", false, "").await.err().unwrap();
+        assert_eq!(crate::codes::of(&e), "2BP01", "{e:#}");
+        assert!(format!("{e:#}").contains("ALTER TASK chores_sweep SUSPEND stops it"), "{e:#}");
+        runs::create_task(&lake, "mine", plain("SELECT 1"), false).await?;
+        runs::drop_task(&lake, "mine", false, "").await?;
+        let role = Ddl::Users(users::Change::Drop { name: "chores".into(), if_exists: false });
+        let e = crate::ddl::apply(&lake, role, &crate::auth::Principal::node()).await.err().unwrap();
+        assert_eq!(crate::codes::of(&e), "2BP01", "{e:#}");
+        uninstall(&lake, "chores", false, false).await?;
+
+        // (a role of the name first: INSTALL is refused, and writes nothing)
+        let make = Ddl::Users(users::Change::Create { name: "chores".into(), login: false, if_not_exists: false, verifier: None, superuser: false, limits: Default::default() });
+        crate::ddl::apply(&lake, make, &crate::auth::Principal::node()).await?;
+        let before = lake.cat.version();
+        let e = chores(&lake).await.err().unwrap();
+        assert_eq!(crate::codes::of(&e), "42710", "{e:#}");
+        assert!(format!("{e:#}").contains("DROP ROLE chores first"), "{e:#}");
+        assert!(listed(&lake).await?.is_empty() && task(&lake, "chores_sweep").await?.is_none(), "nothing written");
+        assert_eq!(lake.cat.version(), before);
+        Ok(())
+    }
+
+    /// A job the new file no longer describes goes: its task and its tick, by what it runs, and the others stay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_job_no_longer_described_goes() -> Result<()> {
+        let lake = lake().await?;
+        let mut r = chores(&lake).await?;
+        r.jobs.retain(|j| j.name == "sweep");
+        install(&lake, "chores", r).await?;
+        assert!(task(&lake, "chores_idle").await?.is_none(), "the dropped job's task goes");
+        assert!(task(&lake, "chores_sweep").await?.is_some(), "the kept one stays");
+        Ok(())
+    }
+
+    /// The first user is still made after an INSTALL with jobs: the job's role is no one who could sign in.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn first_user_still_answers_after_an_install_with_jobs() -> Result<()> {
+        let lake = lake().await?;
+        chores(&lake).await?;
+        assert!(crate::users::first_user(&lake).await?.is_some(), "a lake whose only role is a job's still has no user");
         Ok(())
     }
 }

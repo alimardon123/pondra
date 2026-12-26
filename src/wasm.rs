@@ -65,6 +65,18 @@ mod with_aggregates {
     } });
 }
 
+/// The world of an extension with jobs too (`job`): asked for only when `describe()` names one (P3).
+mod with_jobs {
+    wasmtime::component::bindgen!({ path: "wit", world: "extension-with-jobs", with: {
+        "pondra:log/log": super::pondra::log::log,
+        "pondra:clock/clock": super::pondra::clock::clock,
+        "pondra:http/http": super::pondra::http::http,
+        "pondra:settings/settings": super::pondra::settings::settings,
+        "pondra:secret/secret": super::pondra::secret::secret,
+        "pondra:files/files": super::pondra::files::files,
+    } });
+}
+
 /// The world of an extension with file formats too (`infer`, `read-*`, `write-*`): asked for only when `describe()` names
 /// one (step 15-6).
 mod with_formats {
@@ -159,12 +171,15 @@ pub struct Loaded {
     pub settings: Vec<crate::extension::SettingAdded>,
     /// What it requires of the other installed extensions (P2, `describe()`'s `requires`): INSTALL checks it (`extension`).
     pub requires: Vec<crate::ext_requires::Requires>,
+    /// The jobs it runs (P3, `describe()`'s `jobs`): each a task of its extension's, run as its role (`ext_jobs`).
+    pub jobs: Vec<crate::extension::JobAdded>,
     given: Given,
     pre: ExtensionPre<Held>,
     tables: Option<tables::ExtensionWithTablesPre<Held>>,
     said: Option<with_statements::ExtensionWithStatementsPre<Held>>,
     folds: Option<with_aggregates::ExtensionWithAggregatesPre<Held>>,
     formatted: Option<with_formats::ExtensionWithFileFormatsPre<Held>>,
+    jobbed: Option<with_jobs::ExtensionWithJobsPre<Held>>,
 }
 
 impl std::fmt::Debug for Loaded {
@@ -460,7 +475,7 @@ pub fn load(bytes: &[u8], sha256: &str) -> Result<Loaded> {
         Ok(said) => said,
         Err(e) => return Err(stopped(&store, limits, "the extension", "describe()", e)),
     };
-    let Said { name, version, mut functions, kinds, statements, formats, asks, secrets, files, settings, requires } = described(&said)?;
+    let Said { name, version, mut functions, kinds, statements, formats, asks, secrets, files, settings, requires, jobs } = described(&said)?;
     if imports.iter().any(|i| VOLATILE.contains(&i.as_str())) {
         functions.iter_mut().for_each(|f| f.volatile = true);
     }
@@ -473,8 +488,8 @@ pub fn load(bytes: &[u8], sha256: &str) -> Result<Loaded> {
     if !secrets.is_empty() && !imports.iter().any(|i| i == SECRET) {
         return Err(coded("22023", format!("{name}'s describe() names secrets it reads (\"secrets\": {}), but it doesn't import {SECRET}", secrets.join(", "))));
     }
-    if statements.is_empty() && imports.iter().any(|i| i == REQUEST) {
-        return Err(coded("22023", format!("{name} imports {REQUEST}, which a statement asks queries by, but its describe() names no statements: a function takes the rows it needs as its arguments")));
+    if statements.is_empty() && jobs.is_empty() && imports.iter().any(|i| i == REQUEST) {
+        return Err(coded("22023", format!("{name} imports {REQUEST}, which a statement or a job asks queries by, but its describe() names no statements or jobs: a function takes the rows it needs as its arguments")));
     }
     if !files.is_empty() && !imports.iter().any(|i| i == FILES) {
         return Err(coded("22023", format!("{name}'s describe() names places it reads files from (\"files\": {}), but it doesn't import {FILES}", files.join(", "))));
@@ -500,11 +515,17 @@ pub fn load(bytes: &[u8], sha256: &str) -> Result<Loaded> {
     };
     let formatted = match formats.iter().map(|f| f.name.as_str()).collect::<Vec<_>>() {
         none if none.is_empty() => None,
-        named => Some(with_formats::ExtensionWithFileFormatsPre::new(instance_pre).map_err(|e| {
+        named => Some(with_formats::ExtensionWithFileFormatsPre::new(instance_pre.clone()).map_err(|e| {
             coded("22023", format!("{name}'s describe() names file formats ({}), but it doesn't export infer, read-open, read-chunk, read-close, write-open, write-batch and write-finish: {e:#}", named.join(", ")))
         })?),
     };
-    Ok(Loaded { name, version, functions, kinds, statements, formats, asks, secrets, files, settings, requires, given, pre, tables, said, folds, formatted })
+    let jobbed = match jobs.first() {
+        None => None,
+        Some(j) => Some(with_jobs::ExtensionWithJobsPre::new(instance_pre.clone()).map_err(|e| {
+            coded("22023", format!("{name}'s describe() names jobs ({} …), but it doesn't export job: {e:#}", j.name))
+        })?),
+    };
+    Ok(Loaded { name, version, functions, kinds, statements, formats, asks, secrets, files, settings, requires, jobs, given, pre, tables, said, folds, formatted, jobbed })
 }
 
 /// What `describe()` says.
@@ -520,6 +541,7 @@ struct Said {
     files: Vec<String>,
     settings: Vec<crate::extension::SettingAdded>,
     requires: Vec<crate::ext_requires::Requires>,
+    jobs: Vec<crate::extension::JobAdded>,
 }
 
 /// `describe()`'s JSON: the name, version and functions, each type Arrow's as written (`Int64`, `Utf8`), and the kinds of
@@ -658,7 +680,19 @@ fn described(json: &str) -> Result<Said> {
         setting.default = default.transpose()?;
         settings.push(setting);
     }
-    Ok(Said { name: text(&v, "name")?, version: text(&v, "version")?, functions, kinds, statements, formats, asks, secrets, files, settings, requires })
+    // (its jobs, each a lower-case word its task is named by (`<extension>_<job>`), and how often it runs, read as a task's
+    // SCHEDULE is: P3. Each name once)
+    let mut jobs: Vec<crate::extension::JobAdded> = vec![];
+    for j in v["jobs"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        let name = text(j, "name")?;
+        let every = text(j, "every")?;
+        if !crate::ext_names::word_ok(&name) || jobs.iter().any(|x| x.name == name) {
+            return Err(coded("22023", format!("describe() declares a job {name:?}: a job's name is a lower-case word of letters, digits and _, each once")));
+        }
+        crate::runs::schedule_ok(&every).map_err(|e| coded("22023", format!("describe()'s job {name} has the every {every:?}: {}", crate::codes::words(&e))))?;
+        jobs.push(crate::extension::JobAdded { name, every, about: j["about"].as_str().unwrap_or_default().to_string() });
+    }
+    Ok(Said { name: text(&v, "name")?, version: text(&v, "version")?, functions, kinds, statements, formats, asks, secrets, files, settings, requires, jobs })
 }
 
 impl Loaded {
@@ -807,13 +841,26 @@ impl Loaded {
     /// error is the statement's refusal in its words (38000); a trap or a runaway fails as a function's call does.
     pub fn statement(&self, words: &str, text: &str, limits: Limits) -> Result<serde_json::Value> {
         let pre = self.said.as_ref().filter(|_| self.statements.iter().any(|s| s.words.join(" ") == words)).with_context(|| format!("{} has no statement {words}", self.name))?;
+        self.answered(words, limits, |store| pre.instantiate(&mut *store)?.call_statement(store, words, text))
+    }
+
+    /// Runs the job `name` once (P3): what the extension answers, as JSON (`ext_host::answered` carries it out as the job's
+    /// role), within `limits`. Its own error is the job's failure in its words (38000); a trap or a runaway fails as a call does.
+    pub fn job(&self, name: &str, limits: Limits) -> Result<serde_json::Value> {
+        let pre = self.jobbed.as_ref().filter(|_| self.jobs.iter().any(|j| j.name == name)).with_context(|| format!("{} has no job {name}", self.name))?;
+        self.answered(&format!("job {name}"), limits, |store| pre.instantiate(&mut *store)?.call_job(store, name))
+    }
+
+    /// The one way a part's answer is asked for and read (`statement`, `job`): `call` makes the call in a store of its own;
+    /// `what` names the call in a refusal (its statement's words, or `job {name}`). The answer must be JSON.
+    fn answered(&self, what: &str, limits: Limits, call: impl FnOnce(&mut Store<Held>) -> wasmtime::Result<std::result::Result<String, String>>) -> Result<serde_json::Value> {
         let mut store = store(limits, &self.name, &self.given);
-        let out = match pre.instantiate(&mut store).and_then(|i| i.call_statement(&mut store, words, text)) {
+        let out = match call(&mut store) {
             Ok(out) => out,
-            Err(e) => return Err(stopped(&store, limits, &self.name, words, e)),
+            Err(e) => return Err(stopped(&store, limits, &self.name, what, e)),
         };
-        let out = out.map_err(|said| coded("38000", format!("{}'s {words}: {said}", self.name)))?;
-        serde_json::from_str(&out).with_context(|| format!("{}'s {words} answered what isn't JSON", self.name))
+        let out = out.map_err(|said| coded("38000", format!("{}'s {what}: {said}", self.name)))?;
+        serde_json::from_str(&out).with_context(|| format!("{}'s {what} answered what isn't JSON", self.name))
     }
 
     /// Starts a call of the table function `function` with its arguments, one value each, cast to the types `describe()`
@@ -1501,6 +1548,36 @@ mod tests {
         assert!(said.iter().all(|(_, room)| *room > 0 && *room <= Limits::now().mb << 20), "the memory it has left: {said:?}");
         let e = w.statement("PEEK WIDGETS", "PEEK WIDGETS SELECT 1", Limits::now()).unwrap_err();
         assert!(e.to_string().contains("a query is asked only while the extension carries out a statement"), "{e}");
+    }
+
+    /// `tests/extensions/chores`, built by tools/extension_fixture.sh: two jobs, `sweep` and `idle` (P3).
+    const CHORES: &[u8] = include_bytes!("../tests/fixtures/extensions/chores-0.1.wasm");
+
+    /// A part's `describe()` may add jobs: the host reads each's name and `every`, and asks the part for a job's SQL, its answer
+    /// JSON. A part from before adds none, and asks for none of `job`.
+    #[test]
+    fn a_part_with_jobs_says_them_and_answers_them() {
+        let c = load(CHORES, "chores-test").unwrap();
+        assert_eq!(c.jobs.iter().map(|j| (j.name.as_str(), j.every.as_str())).collect::<Vec<_>>(), [("sweep", "1 hour"), ("idle", "1 day")]);
+        assert_eq!(c.job("sweep", Limits::now()).unwrap(), serde_json::json!({"sql": ["INSERT INTO swept SELECT count(*) AS n FROM notes"]}));
+        assert_eq!(c.job("idle", Limits::now()).unwrap(), serde_json::json!({"sql": []}), "nothing to do is an empty list");
+        let e = c.job("nope", Limits::now()).unwrap_err();
+        assert!(format!("{e:#}").contains("has no job nope"), "{e:#}");
+        assert!(words().jobs.is_empty(), "a part from before adds none");
+    }
+
+    /// A `describe()` whose jobs aren't well formed is refused, saying which: a job's name is a lower-case word, named once, and its
+    /// `every` is a schedule a task may have.
+    #[test]
+    fn a_job_not_well_formed_is_refused() {
+        let said = |extra: &str| described(&format!(r#"{{"name": "chores", "version": "1", "functions": [], {extra}}}"#)).map(|s| s.jobs).map_err(|e| format!("{e:#}"));
+        let ok = said(r#""jobs": [{"name": "sweep", "every": "1 hour", "about": "count"}, {"name": "idle", "every": "cron 0 2 * * * UTC"}]"#).unwrap();
+        assert_eq!(ok.iter().map(|j| j.name.as_str()).collect::<Vec<_>>(), ["sweep", "idle"]);
+        assert!(said(r#""note": "none""#).unwrap().is_empty());
+        assert!(said(r#""jobs": [{"name": "Sweep", "every": "1 hour"}]"#).unwrap_err().contains("lower-case word"));
+        assert!(said(r#""jobs": [{"name": "sweep", "every": "1 hour"}, {"name": "sweep", "every": "1 day"}]"#).unwrap_err().contains("each once"));
+        assert!(said(r#""jobs": [{"name": "sweep", "every": "soon"}]"#).unwrap_err().contains("job sweep has the every"));
+        assert!(said(r#""jobs": [{"name": "sweep"}]"#).unwrap_err().contains("no \"every\""));
     }
 
     /// A `describe()` whose kinds or statements aren't well formed is refused, saying which.

@@ -130,3 +130,22 @@ world extension-with-file-formats {
   /// The file's last bytes (a footer, if the format has one; a header, if no batch came), and the write's end.
   export write-finish: func(handle: u32) -> result<list<u8>, string>;
 }
+
+/// An extension that runs jobs as well (P3): `describe` names each, `"jobs": [{"name": "sync", "every": "5 minutes", "about":
+/// "…"}]`, a lower-case word, and how often it runs, read as a task's SCHEDULE is. INSTALL makes each one a task of the
+/// extension's own, run as the extension's role: a host calls an extension by this world only when `describe` names a job.
+world extension-with-jobs {
+  include extension;
+
+  /// Runs the job `name` once. The answer is JSON, `{"sql": ["…", …]}`: statements Pondra runs in order as the extension's
+  /// role, each its own job (so a try that runs again writes what has not landed yet, and nothing twice). An empty list is
+  /// nothing to do. An error is the job's failure, in the extension's words.
+  export job: func(name: string) -> result<string, string>;
+}
+
+/// The extension with table functions and jobs both (P3): what a part that adds jobs and tables exports. The kit's
+/// `export_with_jobs!` makes it; a part with no jobs exports the worlds above, and no `job`.
+world extension-with-tables-and-jobs {
+  include extension-with-tables;
+  export job: func(name: string) -> result<string, string>;
+}

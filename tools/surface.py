@@ -411,9 +411,9 @@ def collect_extension_describe():
     if start < 0:
         fail("src/wasm.rs has no `fn described(`, where describe()'s fields are read")
     body = text[start:text.index("\n}\n", start)]
-    # (the top, a function, a table function's column, an aggregate, a kind, a statement, a file format, a setting, a requirement)
-    place = {"v": "", "f": "functions[].", "c": "functions[].columns[].", "a": "aggregates[].", "k": "kinds[].", "s": "statements[].", "d": "file_formats[].", "e": "settings[].", "r": "requires[]."}
-    read = re.findall(r'\b([vfcaksder])\["(\w+)"\]', body) + re.findall(r'text\(&?([vfcaksder]), "(\w+)"\)', body)
+    # (the top, a function, a table function's column, an aggregate, a kind, a statement, a file format, a setting, a requirement, a job)
+    place = {"v": "", "f": "functions[].", "c": "functions[].columns[].", "a": "aggregates[].", "k": "kinds[].", "s": "statements[].", "d": "file_formats[].", "e": "settings[].", "r": "requires[].", "j": "jobs[]."}
+    read = re.findall(r'\b([vfcaksderj])\["(\w+)"\]', body) + re.findall(r'text\(&?([vfcaksderj]), "(\w+)"\)', body)
     return [f"describe: {place[at]}{key}" for at, key in read]
 
 

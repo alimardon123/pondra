@@ -2109,7 +2109,9 @@ fn read_by(entry: &str, value: &[u8]) -> Option<Reads> {
         r.sql(&q.sql, "reads");
     } else if entry.starts_with("j/") {
         let t: crate::runs::Task = serde_json::from_slice(value).ok()?;
-        r.run(&t.sql);
+        if let crate::runs::Runs::Sql(sql) = t.runs() {
+            r.run(sql); // (an extension's job reads no SQL of its own: its text is `EXTENSION JOB`, so no table is read by it)
+        }
         r.after = t.after;
         if let Some(when) = &t.when {
             r.sql(when, "reads");
@@ -2164,7 +2166,7 @@ fn sql_of(entry: &str, value: &[u8]) -> Option<String> {
     } else if entry.starts_with("q/") {
         serde_json::from_slice::<StoredView>(value).ok().map(|q| q.sql)
     } else if entry.starts_with("j/") {
-        serde_json::from_slice::<crate::runs::Task>(value).ok().map(|t| t.sql)
+        serde_json::from_slice::<crate::runs::Task>(value).ok().and_then(|t| if let crate::runs::Runs::Sql(sql) = t.runs() { Some(sql.to_string()) } else { None })
     } else if entry.starts_with("k/") {
         serde_json::from_slice::<crate::tasks::Task>(value).ok().map(|t| t.sql)
     } else {
@@ -5913,6 +5915,17 @@ fn reads(lake: &Lake, sql: &str, t: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A table's readers leave out an extension's job: its task's text is `EXTENSION JOB`, not SQL, so no table is read by it
+    /// (`read_by`, `sql_of`), while an ordinary task's SQL is read as it always was.
+    #[test]
+    fn a_tables_readers_leave_out_an_extensions_job() {
+        let job = serde_json::to_vec(&crate::runs::Task { schedule: "1 hour".into(), sql: "EXTENSION JOB chores.sweep".into(), ..Default::default() }).unwrap();
+        assert!(read_by("j/chores_sweep", &job).is_none_or(|r| r.names.is_empty() && r.unparsed.is_empty()), "an extension's job reads no SQL");
+        assert!(sql_of("j/chores_sweep", &job).is_none(), "its text is not SQL");
+        let plain = serde_json::to_vec(&crate::runs::Task { schedule: "1 hour".into(), sql: "INSERT INTO t SELECT 1".into(), ..Default::default() }).unwrap();
+        assert_eq!(sql_of("j/nightly", &plain).as_deref(), Some("INSERT INTO t SELECT 1"), "an ordinary task is read as SQL");
+    }
+
     use super::*;
 
     #[test]
