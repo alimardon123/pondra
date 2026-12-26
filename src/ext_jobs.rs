@@ -97,29 +97,27 @@ pub(crate) async fn made(lake: &Lake, name: &str, record: &Installed, old: Optio
 /// one that loses them all loses it (`users::leaving`, as `DROP ROLE`).
 async fn role(lake: &Lake, name: &str, record: &Installed, old: Option<&Installed>, now: u64, tasks: &[String], out: &mut Made) -> Result<()> {
     let had = old.is_some_and(|o| !o.jobs.is_empty());
+    let made = || (users::user_key(name), json(&User { created_ms: now, ..Default::default() }));
     if record.jobs.is_empty() {
-        if had {
-            let (puts, removals) = users::leaving(lake, &[name.to_string()]).await?;
-            out.puts.extend(puts);
-            out.removals.extend(removals);
-        }
-        return Ok(());
+        return if had { let_go(lake, &[name.to_string()], out).await } else { Ok(()) };
     }
     let existing = lake.cat.get::<User>(&users::user_key(name)).await?;
     if had {
         if existing.is_none() {
-            out.puts.push((users::user_key(name), json(&User { login: false, created_ms: now, ..Default::default() })));
+            out.puts.push(made());
             out.notice = Some(role_notice(name, tasks));
         }
         return Ok(());
     }
-    if name == "public" || users::BUILT_IN.contains(&name) {
-        return Err(coded("42710", format!("role {name} is the name of {}: an extension's jobs run as a role of its own name", if name == "public" { "every user" } else { "a built-in token" })));
+    // (`pondra` is the first user's, which a lake's first network node makes: `users::first_user`)
+    if ["public", "pondra"].contains(&name) || users::BUILT_IN.contains(&name) {
+        return Err(coded("42710", format!("{name} can't name a role of its own, which an extension's jobs run as: the name is taken by {}", if name == "public" { "every user" } else { "Pondra's own sign-ins" })));
     }
-    if existing.is_some() {
-        return Err(coded("42710", format!("role {name} exists: DROP ROLE {name} first, then INSTALL {name}: its jobs run as the role {name}")));
+    if let Some(u) = existing {
+        let (kind, quoted) = (if u.login { "user" } else { "role" }, crate::objects::ident(name));
+        return Err(coded("42710", format!("{kind} {name} exists, and {name}'s jobs run as a role of that name: DROP {} {quoted} first", kind.to_uppercase())));
     }
-    out.puts.push((users::user_key(name), json(&User { login: false, created_ms: now, ..Default::default() })));
+    out.puts.push(made());
     out.notice = Some(role_notice(name, tasks));
     Ok(())
 }
@@ -127,7 +125,7 @@ async fn role(lake: &Lake, name: &str, record: &Installed, old: Option<&Installe
 /// INSTALL's notice when it made the role: its tasks by name, and that the role may need grants.
 fn role_notice(name: &str, tasks: &[String]) -> String {
     let named: Vec<String> = tasks.iter().map(|t| crate::objects::name_sql(t)).collect();
-    format!("{name} runs its jobs as tasks ({}) and as the role {name}, which may do nothing yet: GRANT it what they need", named.join(", "))
+    format!("{name} runs its jobs as tasks ({}) and as the role {name}, which may do nothing yet: GRANT … TO {} what they need", named.join(", "), crate::objects::ident(name))
 }
 
 /// What UNINSTALL writes to take the extensions `names` away: their jobs' tasks and ticks (by what they run, `is_job_of`), each
@@ -138,12 +136,23 @@ pub(crate) async fn gone(lake: &Lake, names: &[String]) -> Result<Made> {
     for n in names {
         dropped(lake, &all, n, &[], &mut out).await?;
     }
-    let installed = crate::extension::listed(lake).await?;
-    let roles: Vec<String> = names.iter().filter(|n| installed.iter().any(|(x, r)| x == *n && !r.jobs.is_empty())).cloned().collect();
+    let_go(lake, names, &mut out).await?;
+    Ok(out)
+}
+
+/// The job roles of the extensions `names`, taken away with whatever they were granted and out of whoever had them. Only a
+/// role that is an extension's (`users::of_extension`): never a user of that name, whom an older node may have let be made.
+async fn let_go(lake: &Lake, names: &[String], out: &mut Made) -> Result<()> {
+    let mut roles = vec![];
+    for n in names {
+        if users::of_extension(lake, n).await? {
+            roles.push(n.clone());
+        }
+    }
     if !roles.is_empty() {
         let (puts, removals) = users::leaving(lake, &roles).await?;
         out.puts.extend(puts);
         out.removals.extend(removals);
     }
-    Ok(out)
+    Ok(())
 }

@@ -469,7 +469,7 @@ pub async fn wait(app: &App, id: &str, scope: &crate::rights::Scope) -> Result<(
                 (status, error) => bail!("run {id} {status}: {}", error.unwrap_or_default()),
             }
         } else if since.elapsed() > Duration::from_secs(10) {
-            bail!("no run {id}: AWAIT takes a handle ($h = ASYNC …) or a run's id (pondra.start)");
+            bail!(crate::codes::coded("42704", format!("no run {id}: AWAIT takes a handle ($h = ASYNC …) or a run's id (pondra.start)")));
         }
         tokio::select! {
             _ = written => {}
@@ -920,8 +920,6 @@ fn owners(lake: &Lake, mark: Option<&str>, what: &str) -> bool { mark.zip(signed
 
 pub const USAGE: &str = "CREATE TASK name SCHEDULE 'cron 0 2 * * * UTC' | '5 minutes' | AFTER task, … [WHEN condition] [WITH (retries = 2, retry_delay = '1 minute', timeout = '1 hour', on_failure = procedure)] AS statement";
 
-/// The rest of `CREATE TASK` (`sql`: the whole statement): its name, `SCHEDULE [=] '…'` or `AFTER
-/// a, b`, `WHEN cond`, `WITH (…)` and `AS` what it runs, as written (a script too).
 /// Is `text` a schedule a task can run on: one `every` reads, that comes at some time? Refused 22023 otherwise, saying why.
 /// A task's SCHEDULE and an extension's job's `every` are both read here, so both are refused alike.
 pub fn schedule_ok(text: &str) -> Result<()> {
@@ -933,6 +931,8 @@ pub fn schedule_ok(text: &str) -> Result<()> {
     Ok(())
 }
 
+/// The rest of `CREATE TASK` (`sql`: the whole statement): its name, `SCHEDULE [=] '…'` or `AFTER
+/// a, b`, `WHEN cond`, `WITH (…)` and `AS` what it runs, as written (a script too).
 pub fn task(p: &mut Parser, sql: &str) -> Result<(String, Task)> {
     let _ = p.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
     let name = crate::text::object(&p.parse_object_name(false)?);
@@ -1146,8 +1146,8 @@ pub async fn execute(app: &App, name: String, args: Vec<(String, String)>, who: 
 
 /// Leader: claim a tick now for `EXECUTE TASK` (the scheduler runs it, and what follows it).
 pub async fn execute_task(lake: &Lake, name: &str, params: HashMap<String, serde_json::Value>) -> Result<serde_json::Value> {
-    let name = crate::ddl::local(lake, name).with_context(|| format!("{name}: not this lake's"))?;
-    ensure!(lake.cat.get::<Task>(&task_key(&name)).await?.is_some(), "no task {name}");
+    let name = crate::ddl::local(lake, name).ok_or_else(|| crate::codes::coded("0A000", format!("{name}: not this lake's")))?;
+    ensure!(lake.cat.get::<Task>(&task_key(&name)).await?.is_some(), crate::codes::coded("42704", format!("no task {name}")));
     let last = lake.cat.get::<Tick>(&tick_key(&name)).await?;
     if let Some(t) = last.as_ref().filter(|t| !t.done) {
         return Err(crate::codes::coded("55006", format!("task {name} is running (run task-{name}-{}): EXECUTE TASK once it ends", t.at)));
@@ -1183,8 +1183,8 @@ pub async fn ended_well(lake: &Lake, tasks: &[String]) -> Result<Option<(u64, u6
 
 /// Leader: `ALTER TASK name SUSPEND | RESUME`.
 pub async fn alter_task(lake: &Lake, name: &str, suspended: bool) -> Result<serde_json::Value> {
-    let name = crate::ddl::local(lake, name).with_context(|| format!("{name}: not this lake's"))?;
-    let mut task = lake.cat.get::<Task>(&task_key(&name)).await?.with_context(|| format!("no task {name}"))?;
+    let name = crate::ddl::local(lake, name).ok_or_else(|| crate::codes::coded("0A000", format!("{name}: not this lake's")))?;
+    let mut task = lake.cat.get::<Task>(&task_key(&name)).await?.ok_or_else(|| crate::codes::coded("42704", format!("no task {name}")))?;
     if task.suspended && !suspended {
         task.resumed_ms = now_ms(); // (its ticks count from the RESUME: the ones it missed while suspended don't run at once)
     }
@@ -1199,11 +1199,11 @@ fn roots(all: &HashMap<String, Task>, name: &str, task: &Task, seen: &mut Vec<St
     if task.after.is_empty() {
         return Ok(HashSet::from([name.to_string()]));
     }
-    ensure!(!seen.iter().any(|s| s == name), "AFTER: {} would follow itself", seen.join(" → "));
+    ensure!(!seen.iter().any(|s| s == name), crate::codes::coded("42P17", format!("AFTER: {} would follow itself", seen.join(" → "))));
     seen.push(name.to_string());
     let mut out = HashSet::new();
     for a in &task.after {
-        let t = all.get(a).with_context(|| format!("AFTER {a}: no task {a}"))?;
+        let t = all.get(a).ok_or_else(|| crate::codes::coded("42704", format!("AFTER {a}: no task {a}")))?;
         out.extend(roots(all, a, t, seen)?);
     }
     seen.pop();
@@ -1218,7 +1218,7 @@ pub(crate) fn one_start(all: &HashMap<String, Task>, after: &[String]) -> Result
     }
     let mut graphs = HashSet::new();
     for a in after {
-        let t = all.get(a).with_context(|| format!("AFTER {a}: no task {a}"))?;
+        let t = all.get(a).ok_or_else(|| crate::codes::coded("42704", format!("AFTER {a}: no task {a}")))?;
         graphs.extend(roots(all, a, t, &mut vec![])?);
     }
     if graphs.len() != 1 {
@@ -1261,7 +1261,7 @@ pub async fn create_task(lake: &Lake, name: &str, mut task: Task, replace: bool)
     }
     let mut all: HashMap<String, Task> = tasks(lake).await?.iter().cloned().collect();
     for a in task.after.iter_mut() {
-        *a = crate::ddl::local(lake, a).with_context(|| format!("AFTER {a}: not this lake's"))?;
+        *a = crate::ddl::local(lake, a).ok_or_else(|| crate::codes::coded("0A000", format!("AFTER {a}: not this lake's: name one of its own")))?;
     }
     all.insert(name.clone(), task.clone());
     one_start(&all, &task.after)?;
@@ -1281,11 +1281,11 @@ pub async fn create_task(lake: &Lake, name: &str, mut task: Task, replace: bool)
 
 /// `DROP TASK name`, by `by`: a scheduled task (`j/`) or a streaming one made over HTTP (`k/`, `tasks.rs`).
 pub async fn drop_task(lake: &Lake, name: &str, if_exists: bool, by: &str) -> Result<serde_json::Value> {
-    let name = crate::ddl::local(lake, name).with_context(|| format!("{name}: not this lake's"))?;
+    let name = crate::ddl::local(lake, name).ok_or_else(|| crate::codes::coded("0A000", format!("{name}: not this lake's")))?;
     let old = lake.cat.get::<Task>(&task_key(&name)).await?;
     let (streaming, scheduled) = (crate::tasks::exists(lake, &name).await?, old.is_some());
     if !streaming && !scheduled {
-        ensure!(if_exists, "no task {name}");
+        ensure!(if_exists, crate::codes::coded("42704", format!("no task {name}")));
         return Ok(serde_json::json!({"dropped": false}));
     }
     if let Some(o) = &old {
@@ -1379,9 +1379,6 @@ impl Drop for Ran {
     }
 }
 
-/// Run a task's tick: `WHEN`, then what it runs, with its graph's values and the results of the
-/// tasks before it, tried again as `retries` says (the same job: what a try wrote lands once), each
-/// try within `timeout`; then its line in the run log, then the tick marked done, with how it went.
 /// One try of a task's run (`run_tick`): its SQL as the node's own, or its extension's job as the job's role, which is read
 /// now, so a grant made between tries counts (`job_who`). A job is asked for its SQL and carried out as `ext_host` does it,
 /// under the run's id `id`.
@@ -1410,6 +1407,9 @@ async fn job_who(lake: &Lake, extension: &str) -> Result<Who> {
     Ok(Who::signed(p.clone(), p.role, false))
 }
 
+/// Run a task's tick: `WHEN`, then what it runs, with its graph's values and the results of the
+/// tasks before it, tried again as `retries` says (the same job: what a try wrote lands once), each
+/// try within `timeout`; then its line in the run log, then the tick marked done, with how it went.
 async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick, parent: Option<String>) {
     let job = format!("task:{name}:{}", tick.at);
     let runs = task.runs();
@@ -1643,9 +1643,9 @@ pub fn every(text: &str) -> Result<Every> {
     let t = t.strip_prefix("every ").unwrap_or(t);
     let fields: Vec<&str> = t.strip_prefix("cron ").unwrap_or(t).split_whitespace().collect();
     if t.starts_with("cron ") || (fields.len() >= 5 && fields[0].chars().all(|c| c.is_ascii_digit() || "*/,-".contains(c))) {
-        ensure!((5..=6).contains(&fields.len()), "cron: five fields (minute hour day month weekday) and a time zone");
+        ensure!((5..=6).contains(&fields.len()), crate::codes::coded("22023", "cron: five fields (minute hour day month weekday) and a time zone"));
         let tz = match fields.get(5) {
-            Some(z) => text.split_whitespace().last().unwrap_or(z).parse::<chrono_tz::Tz>().map_err(|e| anyhow::anyhow!("cron: time zone {z}: {e} (a time zone such as 'UTC' or 'Europe/Berlin')"))?,
+            Some(z) => text.split_whitespace().last().unwrap_or(z).parse::<chrono_tz::Tz>().map_err(|e| crate::codes::coded("22023", format!("cron: time zone {z}: {e} (a time zone such as 'UTC' or 'Europe/Berlin')")))?,
             None => chrono_tz::UTC,
         };
         return Ok(Every::Cron(Box::new(Cron::parse(&fields[..5])?), tz));
@@ -1658,7 +1658,7 @@ pub fn every(text: &str) -> Result<Every> {
         "minute" | "min" | "m" => 60,
         "hour" | "h" => 3600,
         "day" | "d" => 86400,
-        u => bail!("a schedule is '5 minutes', '30 seconds', '1 hour' or 'cron 0 2 * * * UTC', not {u:?}"),
+        u => bail!(crate::codes::coded("22023", format!("a schedule is '5 minutes', '30 seconds', '1 hour' or 'cron 0 2 * * * UTC', not {u:?}"))),
     };
     // (at most a hundred years: the scheduler counts in milliseconds, and an interval that wrapped
     // around to 0 divided by zero in the leader's own loop, which stops the node)
@@ -1704,7 +1704,7 @@ fn field(text: &str, lo: u64, hi: u64, names: &[&str]) -> Result<(u64, bool)> {
             Some(i) => i as u64 + if names.len() == 12 { 1 } else { 0 },
             None => v.parse().with_context(|| format!("cron: {v:?} in {text:?}"))?,
         };
-        ensure!((lo..=hi).contains(&v), "cron: {v} is outside {lo}-{hi} in {text:?}");
+        ensure!((lo..=hi).contains(&v), crate::codes::coded("22023", format!("cron: {v} is outside {lo}-{hi} in {text:?}")));
         Ok(v)
     };
     let mut bits = 0u64;

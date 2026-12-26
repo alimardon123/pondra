@@ -777,10 +777,10 @@ fn said(mut p: Parser<'_>) -> Result<Option<String>> {
         Token::Word(w) if w.keyword == Keyword::NULL => None,
         Token::SingleQuotedString(s) => Some(s),
         Token::DollarQuotedString(s) => Some(s.value),
-        t => bail!("a string or NULL, not {t}"),
+        t => bail!(crate::codes::coded("42601", format!("a string or NULL, not {t}"))),
     };
     let _ = p.consume_token(&Token::SemiColon);
-    ensure!(p.peek_token().token == Token::EOF, "one name, then IS 'text' or IS NULL");
+    ensure!(p.peek_token().token == Token::EOF, crate::codes::coded("42601", "one name, then IS 'text' or IS NULL"));
     Ok(text.filter(|t| !t.is_empty()))
 }
 
@@ -801,7 +801,7 @@ async fn local(lake: &Lake, name: &str, family: &str) -> Result<String> {
         return Ok(name.to_string());
     }
     let (other, local) = crate::ddl::resolve(lake, name).await?;
-    ensure!(other.is_none(), "{name} is an attached lake's: describe it from a node of that lake");
+    ensure!(other.is_none(), crate::codes::coded("0A000", format!("{name} is an attached lake's: describe it from a node of that lake")));
     Ok(local)
 }
 
@@ -869,7 +869,7 @@ async fn comment(lake: &Lake, word: &str, name: &str, text: Option<String>, if_e
             let family = kind(w).context("a kind of object")?.family;
             let key = format!("{family}/{}", local(lake, name, family).await?);
             if !there(lake, &key).await? {
-                ensure!(if_exists, "no {w} {name}");
+                ensure!(if_exists, crate::codes::or("42704", anyhow::anyhow!("no {w} {name}")));
                 return Ok(j!({word: name, "exists": false}));
             }
             key
@@ -959,7 +959,7 @@ impl SharedReader {
 pub async fn shared_version(lake: &Lake, table: &str, meta: Option<Arc<TableMeta>>, version: Option<i64>) -> Result<Arc<dyn SharedVersion>, Unshared> {
     match crate::registry::get().find::<SharedReader>().and_then(|r| r.0) {
         Some(read) => read(lake, table, meta, version).await,
-        None => Err(Unshared::Failed(anyhow::anyhow!("this build reads no Delta tables"))),
+        None => Err(Unshared::Failed(crate::codes::coded("0A000", format!("this build reads no Delta tables: {}", crate::codes::IN_THE_STANDARD_BUILD)))),
     }
 }
 
@@ -1083,7 +1083,7 @@ pub(crate) async fn followed(lake: &Lake, moves: &[(&str, Option<&str>)], entrie
 /// it on purpose.
 async fn or_alter(lake: &Lake, name: &str, sql: &str, scope: &Scope, alter: &Alter<'_>) -> Result<Value> {
     use crate::write::{parse, Stmt};
-    let Some(Stmt::Create(create)) = parse(sql) else { bail!("CREATE OR ALTER TABLE: a table's columns") };
+    let Some(Stmt::Create(create)) = parse(sql) else { bail!(crate::codes::coded("42601", "CREATE OR ALTER TABLE: a table's columns")) };
     let table = local(lake, name, "relation").await?;
     let spec = crate::write::create_spec(&create, lake, false, scope).await?;
     let Some(old) = lake.cat.get::<TableMeta>(&table_key(&table)).await? else {
@@ -1100,14 +1100,14 @@ async fn or_alter(lake: &Lake, name: &str, sql: &str, scope: &Scope, alter: &Alt
     // What can't be brought along: a column taken away, moved or renamed; another key or merge.
     for (i, (c, _)) in was.iter().enumerate() {
         match columns.iter().position(|(n, _)| n == c) {
-            None => bail!("{table}.{c} isn't in the definition: CREATE OR ALTER adds columns, it doesn't take them away (ALTER TABLE {table} DROP COLUMN {c}, or RENAME COLUMN {c} TO …)"),
-            Some(j) => ensure!(i == j, "{table}.{c} moved: CREATE OR ALTER adds columns at the end, after {}; ALTER TABLE {table} ALTER COLUMN {c} AFTER … | FIRST moves one", was.last().map_or("", |l| l.0.as_str())),
+            None => bail!(crate::codes::coded("42P16", format!("{table}.{c} isn't in the definition: CREATE OR ALTER adds columns, it doesn't take them away (ALTER TABLE {table} DROP COLUMN {c}, or RENAME COLUMN {c} TO …)"))),
+            Some(j) => ensure!(i == j, crate::codes::coded("42P16", format!("{table}.{c} moved: CREATE OR ALTER adds columns at the end, after {}; ALTER TABLE {table} ALTER COLUMN {c} AFTER … | FIRST moves one", was.last().map_or("", |l| l.0.as_str())))),
         }
     }
     let key = strings(&s["key"]);
-    ensure!(key == old.key, "{table}'s PRIMARY KEY can't change ({} now): CREATE OR REPLACE TABLE makes it anew", if old.key.is_empty() { "none".to_string() } else { old.key.join(", ") });
+    ensure!(key == old.key, crate::codes::coded("0A000", format!("{table}'s PRIMARY KEY can't change ({} now): CREATE OR REPLACE TABLE makes it anew", if old.key.is_empty() { "none".to_string() } else { old.key.join(", ") })));
     let merge: BTreeMap<String, String> = serde_json::from_value(s["merge"].clone()).unwrap_or_default();
-    ensure!(was.iter().all(|(c, _)| merge.get(c) == old.merge.get(c)), "{table}'s MERGE functions can't change: CREATE OR REPLACE TABLE makes it anew");
+    ensure!(was.iter().all(|(c, _)| merge.get(c) == old.merge.get(c)), crate::codes::coded("0A000", format!("{table}'s MERGE functions can't change: CREATE OR REPLACE TABLE makes it anew")));
     // (another PARTITION BY, or none, splits the files written from now on: the ones before keep their spec, `create_table`)
     if s["partition_by"].is_null() && old.partition.is_some() {
         s["partition_by"] = j!("");
@@ -1115,14 +1115,14 @@ async fn or_alter(lake: &Lake, name: &str, sql: &str, scope: &Scope, alter: &Alt
     if s["file_format"].is_null() && !old.file_format.is_empty() {
         s["file_format"] = j!("parquet"); // (and the files written from now on are Parquet: the ones before keep theirs)
     }
-    ensure!(old.order.is_none() || s["order_by"].as_str().is_some(), "{table}'s SEQUENCE BY can't be taken away: CREATE OR REPLACE TABLE makes it anew");
+    ensure!(old.order.is_none() || s["order_by"].as_str().is_some(), crate::codes::coded("0A000", format!("{table}'s SEQUENCE BY can't be taken away: CREATE OR REPLACE TABLE makes it anew")));
     let not_null: Vec<String> = strings(&s["not_null"]).into_iter().chain(key.iter().cloned()).collect();
     let defaults: BTreeMap<String, String> = serde_json::from_value(s["defaults"].clone()).unwrap_or_default();
     for (c, _) in &was {
         let had = old.col(c);
-        ensure!(not_null.contains(c) == had.is_some_and(|h| h.not_null) && defaults.get(c) == had.and_then(|h| h.default.as_ref()), "{table}.{c}: NOT NULL and DEFAULT of a column there can't change yet");
+        ensure!(not_null.contains(c) == had.is_some_and(|h| h.not_null) && defaults.get(c) == had.and_then(|h| h.default.as_ref()), crate::codes::coded("0A000", format!("{table}.{c}: NOT NULL and DEFAULT of a column there can't change yet")));
     }
-    ensure!(old.same_checks(&s), "{table}'s CHECK and EXPECT constraints change with ALTER TABLE {table} ADD | DROP CONSTRAINT");
+    ensure!(old.same_checks(&s), crate::codes::coded("0A000", format!("{table}'s CHECK and EXPECT constraints change with ALTER TABLE {table} ADD | DROP CONSTRAINT")));
     use crate::constraints::{link_to, Constraint, OnViolation};
     let mut constraints: Vec<Constraint> = serde_json::from_value(s["constraints"].clone()).unwrap_or_default();
     for c in constraints.iter_mut() {
@@ -1139,10 +1139,10 @@ async fn or_alter(lake: &Lake, name: &str, sql: &str, scope: &Scope, alter: &Alt
     }
     // (a link's id is the leader's: said again, it is the same link. A UNIQUE made as an index is said as SHOW CREATE writes it)
     let blank = |k: &[Constraint]| k.iter().map(|c| Constraint { id: String::new(), index: false, held: crate::table_record::Held { unproven: false, ..c.held }, ..c.clone() }).collect::<Vec<_>>();
-    ensure!(blank(&constraints) == blank(&old.constraints), "{table}'s UNIQUE, PRIMARY KEY and FOREIGN KEY constraints change with ALTER TABLE {table} ADD | DROP CONSTRAINT");
+    ensure!(blank(&constraints) == blank(&old.constraints), crate::codes::coded("0A000", format!("{table}'s UNIQUE, PRIMARY KEY and FOREIGN KEY constraints change with ALTER TABLE {table} ADD | DROP CONSTRAINT")));
     let enums: BTreeMap<String, crate::table_record::Enum> = serde_json::from_value(s["enums"].clone()).unwrap_or_default();
     if let Some((c, _)) = was.iter().find(|(c, _)| enums.get(c) != old.col(c).and_then(|h| h.labels.as_ref())) {
-        bail!("{table}.{c}: a column's enum can't change here (a type takes a new label with ALTER TYPE … ADD VALUE)");
+        bail!(crate::codes::coded("0A000", format!("{table}.{c}: a column's enum can't change here (a type takes a new label with ALTER TYPE … ADD VALUE)")));
     }
     let sql_types: BTreeMap<String, String> = serde_json::from_value(s["sql_types"].clone()).unwrap_or_default();
     // (refused before anything changes: a uuid or JSON its rows were never checked as, as a column made so is. A length is looked at
@@ -1220,7 +1220,7 @@ pub async fn show_create(lake: &Lake, sql: &str, scope: &Scope) -> Result<Option
         let mut p = Parser::new(&GenericDialect {}).try_with_sql(&c[2])?;
         let n = crate::text::object(&p.parse_object_name(false)?);
         let options = p.parse_options(Keyword::WITH)?;
-        ensure!(p.peek_token().token == Token::EOF, "SHOW CREATE {} name [WITH (format = '…')]", word.to_uppercase());
+        ensure!(p.peek_token().token == Token::EOF, crate::codes::coded("42601", format!("SHOW CREATE {} name [WITH (format = '…')]", word.to_uppercase())));
         (n, options)
     };
     let wanted = kind(&word).context("SHOW CREATE TABLE | VIEW | MATERIALIZED VIEW | FUNCTION | PROCEDURE | TASK | SCHEMA | ROLE | DATABASE | SHARE name")?;

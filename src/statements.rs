@@ -397,11 +397,11 @@ pub(crate) async fn carry_out(lake: &Lake, words: &str, tree: Value, by: &str) -
 
 async fn carry_out_in(r: &Registry, lake: &Lake, words: &str, tree: Value, by: &str) -> Result<Value> {
     if words == INSTALLED {
-        let (_, keep, _) = r.find::<Installs>().and_then(|i| i.0).context("this node's build has no host of installed extensions")?;
+        let (_, keep, _) = r.find::<Installs>().and_then(|i| i.0).ok_or_else(|| crate::codes::coded("0A000", format!("this node's build has no host of installed extensions: {}", crate::codes::IN_THE_STANDARD_BUILD)))?;
         return keep(lake, tree).await;
     }
     // (a node of another build sent it: its extensions aren't all this one's)
-    let s = r.find::<Statements>().and_then(|s| s.named(words)).with_context(|| format!("{words}: this node's build has no extension that adds it"))?;
+    let s = r.find::<Statements>().and_then(|s| s.named(words)).ok_or_else(|| crate::codes::coded("42704", format!("{words}: this node's build has no extension that adds it")))?;
     // (the leader's lake's node: a statement that needs a port is refused where the node that would serve it is)
     if let Some(need) = s.needs.iter().find(|n| !offered(lake, **n)) {
         return Err(crate::needs::lacking(&words, *need));
