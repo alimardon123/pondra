@@ -1411,6 +1411,67 @@ mod tests {
         .await
     }
 
+    /// A DEFAULT that says `current_user` gives each row its writer's name, whoever made the table and at whichever door, by every
+    /// statement that leaves the column out or says DEFAULT: an INSERT of rows and of a query, in a transaction, an UPDATE, an
+    /// upsert, a MERGE and COPY. An ADD COLUMN's is, for the rows there, the name of who adds it (Postgres).
+    #[tokio::test]
+    async fn a_default_says_who_writes() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            for sql in ["CREATE USER ann PASSWORD 'long enough' SUPERUSER", "CREATE USER bob PASSWORD 'long enough' SUPERUSER"] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let ask = |user: &'static str, door: &'static str, sql: String| async move {
+                let by = crate::users::principal(&app.lake, user).await.unwrap().at(door, None);
+                let done = match door {
+                    "postgres" => crate::pg_catalog::speaking_as(user, true, run_as(app, by, &crate::pg_catalog::rewrite(&sql, user, "public"))).await,
+                    _ => run_as(app, by, &sql).await,
+                };
+                texts(&done.unwrap_or_else(|e| panic!("{user} at {door}: {sql}: {e:#}")), &[])
+            };
+            for (door, n) in [("postgres", "p"), ("http", "h")] {
+                let of = |sql: &str| sql.replace("_N", &format!("_{n}"));
+                for sql in [
+                    "CREATE TABLE s_N (id BIGINT, by_whom TEXT DEFAULT current_user, note TEXT DEFAULT 'by ' || upper(session_user))",
+                    "CREATE TABLE k_N (id BIGINT PRIMARY KEY, by_whom TEXT)",
+                    "ALTER TABLE k_N ALTER COLUMN by_whom SET DEFAULT current_role",
+                    "CREATE TABLE a_N (id BIGINT)",
+                    "INSERT INTO a_N VALUES (1), (2)",
+                    "ALTER TABLE a_N ADD COLUMN by_whom TEXT NOT NULL DEFAULT current_user",
+                ] {
+                    ask("ann", door, of(sql)).await;
+                }
+                for (user, k) in [("ann", 0), ("bob", 100)] {
+                    for sql in [
+                        format!("INSERT INTO s_N (id) VALUES ({k} + 1), ({k} + 2)"),
+                        format!("INSERT INTO s_N VALUES ({k} + 3, DEFAULT, 'x')"),
+                        format!("INSERT INTO s_N (id) SELECT {k} + 4 + i FROM range(2) r(i)"),
+                        format!("UPDATE s_N SET note = DEFAULT WHERE id = {k} + 3"),
+                        format!("INSERT INTO k_N (id) VALUES ({k} + 1), ({k} + 2), ({k} + 3)"),
+                        format!("INSERT INTO k_N VALUES ({k} + 1, 'other') ON CONFLICT (id) DO UPDATE SET by_whom = 'to be set'"),
+                        format!("INSERT INTO k_N VALUES ({k} + 1, 'other') ON CONFLICT (id) DO UPDATE SET by_whom = DEFAULT"),
+                        format!("MERGE INTO k_N USING (SELECT {k} + 2 + i AS i FROM range(3) r(i)) q ON k_N.id = q.i WHEN MATCHED THEN UPDATE SET by_whom = DEFAULT WHEN NOT MATCHED THEN INSERT (id) VALUES (q.i)"),
+                        format!("INSERT INTO a_N (id) VALUES ({k} + 7)"),
+                    ] {
+                        ask(user, door, of(&sql)).await;
+                    }
+                }
+            }
+            for n in ["p", "h"] {
+                for (sql, answer) in [
+                    ("SELECT by_whom, note, count(*) FROM s_N WHERE id < 100 GROUP BY ALL ORDER BY ALL", vec!["ann|by ANN|5"]),
+                    ("SELECT by_whom, note, count(*) FROM s_N WHERE id > 100 GROUP BY ALL ORDER BY ALL", vec!["bob|by BOB|5"]),
+                    ("SELECT id > 100, by_whom, count(*) FROM k_N GROUP BY ALL ORDER BY ALL", vec!["false|ann|4", "true|bob|4"]),
+                    ("SELECT id, by_whom FROM a_N ORDER BY id", vec!["1|ann", "2|ann", "7|ann", "107|bob"]),
+                    ("SELECT count(*) FROM information_schema.columns WHERE table_name = 's_N' AND column_default ILIKE '%current_user%'", vec!["1"]),
+                ] {
+                    assert_eq!(ask("bob", "http", sql.replace("_N", &format!("_{n}"))).await, answer, "{n}: {sql}");
+                }
+            }
+        })
+        .await
+    }
+
     /// `current_user` in what a view, a macro or a function stores is whoever reads or calls it, whichever door made it and
     /// whichever reads it: the port wrote its maker's name in, so a view of each user's own rows showed the maker's to every
     /// user, and what HTTP made couldn't be read at the port. No reader is given another's kept answer. A materialized view
@@ -1446,10 +1507,7 @@ mod tests {
                     ask("ann", door, sql.clone()).await.unwrap_or_else(|e| panic!("{door}: {sql}: {e:#}"));
                 }
                 for (sql, code) in [
-                    ("CREATE TABLE no_N (id BIGINT, who TEXT DEFAULT current_user)", "0A000"),
                     ("CREATE TABLE no_N (id BIGINT, who TEXT, CHECK (who <> session_user))", "0A000"),
-                    ("ALTER TABLE mine ADD COLUMN who TEXT DEFAULT current_user", "0A000"),
-                    ("ALTER TABLE mine ALTER COLUMN owner SET DEFAULT current_role", "0A000"),
                     ("ALTER TABLE mine ADD CONSTRAINT own CHECK (owner <> current_user)", "0A000"),
                 ] {
                     let e = ask("ann", door, sql.replace("_N", &format!("_{n}"))).await.expect_err(sql);

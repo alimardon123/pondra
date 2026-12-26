@@ -1,6 +1,6 @@
-# What a view, a macro or a function stores says current_user of whoever reads it (here one asker, `pondra`: the node's own), and a
-# table's DEFAULT and CHECK, worked out where many users' rows are written, can't say it yet. (Two users, at both doors:
-# `pg_tools_tests::what_is_stored_says_who_reads_it`.)
+# What a view, a macro or a function stores says current_user of whoever reads it (here one asker, `pondra`: the node's own), a
+# table's DEFAULT of whoever writes the row, and its CHECK can't say it yet. (Two users, at both doors: `pg_tools_tests`'
+# `what_is_stored_says_who_reads_it` and `a_default_says_who_writes`.)
 
 statement ok
 CREATE TABLE mine (id INT, owner TEXT)
@@ -29,20 +29,51 @@ SELECT me() = current_role
 ----
 true
 
-statement error 0A000
-CREATE TABLE stamped (id INT, who TEXT DEFAULT current_user)
+statement ok
+CREATE TABLE stamped (id INT, who TEXT DEFAULT current_user, note TEXT DEFAULT concat('by ', upper(session_user)))
 
-statement error write it in each INSERT
-CREATE TABLE stamped (id INT, who TEXT DEFAULT upper(session_user))
+statement ok
+INSERT INTO stamped (id) VALUES (1), (2)
+
+statement ok
+INSERT INTO stamped (id) SELECT i FROM range(3, 5) r(i)
+
+statement ok
+INSERT INTO stamped VALUES (5, 'someone', DEFAULT), (6, DEFAULT, 'x')
+
+statement ok
+UPDATE stamped SET who = DEFAULT, note = DEFAULT WHERE id > 4
+
+query IB
+SELECT count(*), bool_and(who = current_user AND note = concat('by ', upper(current_user))) FROM stamped
+----
+6 true
+
+statement ok
+DROP TABLE stamped
+
+# (a name is no number)
+statement error DEFAULT
+CREATE TABLE stamped (id INT DEFAULT current_user)
 
 statement error a CHECK can't say current_role yet
 CREATE TABLE stamped (id INT, who TEXT, CHECK (who = current_role))
 
-statement error 0A000
-ALTER TABLE mine ADD COLUMN who TEXT DEFAULT current_user
+statement ok
+ALTER TABLE mine ADD COLUMN who TEXT NOT NULL DEFAULT current_user
 
-statement error 0A000
+statement ok
 ALTER TABLE mine ALTER COLUMN owner SET DEFAULT current_user
+
+statement ok
+INSERT INTO mine (id) VALUES (3)
+
+query IBB
+SELECT id, owner = current_user, who = current_user FROM mine ORDER BY id
+----
+1 false true
+2 true true
+3 true true
 
 statement error 0A000
 ALTER TABLE mine ADD CONSTRAINT own CHECK (owner <> current_user)

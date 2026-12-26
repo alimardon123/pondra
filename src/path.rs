@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use datafusion::sql::sqlparser::ast::{self, CommentObject, CopySource, CreateTableLikeKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GrantObjects, ObjectName, ObjectNamePart, ObjectType, Query, Statement, TableFactor, TableObject, Value, VisitorMut};
 use datafusion::sql::sqlparser::{dialect::GenericDialect, keywords::Keyword, parser::Parser};
 use regex::Regex;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::{Arc, LazyLock};
 
@@ -416,8 +416,8 @@ pub(crate) enum Keeps {
     /// None: they are of now, and are written in as this session has them.
     #[default]
     None,
-    /// Who asks (`WHO`), in a table's DEFAULTs and CHECKs, which refuse them by name (`rules::who_asks`): the maker's name
-    /// written in would be given to every user's rows.
+    /// Who asks (`WHO`), in a table's DEFAULTs, where they are each row's writer's (`written_by`), and in its CHECKs, which refuse
+    /// them by name (`rules::who_asks`): the maker's name written in would be given to every user's rows.
     Who,
     /// All: a view's query (not a materialized or a temporary one's, whose rows are its maker's), a function's or a macro's body.
     All,
@@ -480,64 +480,103 @@ pub async fn reads_current(lake: &Lake, sql: &str, scope: &Scope) -> bool { stor
 /// error says no: the leader reads it then.
 pub async fn session_view(lake: &Lake, name: &str, scope: &Scope) -> bool { stored_current(lake, name, scope).await.unwrap_or(false) }
 
-/// Which words of `CURRENT` a lake's stored views, macros and functions say at all, as of the catalog's version they were read
-/// at: the place's, and who's. Most lakes' say none, and every statement asks.
+/// Which words of `CURRENT` a lake's stored views, macros and functions say at all, the place's and who's, as of the catalog's
+/// version they were read at. Most lakes' say none, and every statement asks.
 #[derive(Default)]
-pub struct Said(crate::lake_state::ByVersion<(bool, bool)>);
+pub struct Said(crate::lake_state::ByVersion<Arc<Stored>>);
+
+/// What `Said` keeps of a version: which words are said, and, once a statement has to look, the texts by their names.
+#[derive(Default)]
+struct Stored {
+    place: bool,
+    who: bool,
+    texts: tokio::sync::OnceCell<HashMap<String, Vec<Text>>>, // (by the last part of each one's name, lower-cased, as `text::words_of` gives a statement's)
+}
+
+/// A stored text that a query reads by name: a view's record, read as JSON only where a statement names it, or a macro's or a
+/// function's body.
+enum Text {
+    View(bytes::Bytes),
+    Body(String),
+}
+
+impl Text {
+    fn sql(&self) -> Result<std::borrow::Cow<'_, str>> {
+        Ok(match self {
+            Text::View(raw) => serde_json::from_slice::<ddl::StoredView>(raw)?.sql.into(),
+            Text::Body(body) => body.into(),
+        })
+    }
+}
 
 impl crate::lake_state::LakeState for Said {
     const NAME: &'static str = "currents_said";
-    const ABOUT: &'static str = "whether its stored views and functions say current_user or another current_* word, as of the catalog's version they were read at";
+    const ABOUT: &'static str = "whether its stored views and functions say current_user or another current_* word, and whose texts they are, as of the catalog's version they were read at";
     fn make() -> Self { Said::default() }
 }
 
-/// The texts `lake` stores that a query reads by name: its views' queries, and its macros' and functions' bodies.
-async fn stored_texts(lake: &Lake) -> Result<Vec<(String, String)>> {
-    let mut out = vec![];
-    for (k, raw) in crate::query::stored(lake).await?.iter() { // (as `query::stored_views` reads them)
-        out.push((k[2..].to_string(), serde_json::from_slice::<ddl::StoredView>(raw)?.sql));
+/// What `lake`'s stored views, macros and functions say, as of now.
+async fn said(lake: &Lake) -> Result<Arc<Stored>> {
+    let read = || async {
+        // (the records as they are kept: none is read as JSON after each commit for a word that most lakes never say)
+        let (views, routines) = (crate::query::stored(lake).await?, crate::routines::listed(lake).await?);
+        let any = |words: &[&str]| {
+            views.values().any(|raw| std::str::from_utf8(raw).map_or(true, |t| crate::text::contains_any_ci(t, words))) || routines.values().any(|r| !r.python() && crate::text::contains_any_ci(&r.body, words))
+        };
+        Ok(Arc::new(Stored { place: any(&CURRENT[..3]), who: any(WHO), ..Default::default() }))
+    };
+    lake.state::<Said>()?.0.get(lake.cat.version(), read).await
+}
+
+impl Stored {
+    fn says(&self, words: &[&str]) -> bool { self.who || self.place && words.len() > WHO.len() }
+
+    /// The texts a query of `lake` reads by name: its views' queries, and its macros' and functions' bodies.
+    async fn texts(&self, lake: &Lake) -> Result<&HashMap<String, Vec<Text>>> {
+        self.texts.get_or_try_init(|| async {
+            let mut out: HashMap<String, Vec<Text>> = HashMap::new();
+            let mut add = |name: &str, text: Text| out.entry(crate::text::split(name).1.to_lowercase()).or_default().push(text);
+            crate::query::stored(lake).await?.iter().for_each(|(k, raw)| add(&k[2..], Text::View(raw.clone())));
+            crate::routines::listed(lake).await?.iter().filter(|(_, r)| !r.python()).for_each(|(name, r)| add(name, Text::Body(r.body.clone())));
+            Ok(out)
+        }).await
     }
-    out.extend(crate::routines::listed(lake).await?.iter().filter(|(_, r)| !r.python()).map(|(name, r)| (name.clone(), r.body.clone())));
-    Ok(out)
 }
 
 /// `reads_current`, with its errors: the stored views and the macros `sql` names, and those they name, read as
-/// they were made (not expanded), an attached lake's too. Each is looked at once.
+/// they were made (not expanded), an attached lake's too, once its name is met. Each is looked at once.
 async fn stored_current(lake: &Lake, sql: &str, scope: &Scope) -> Result<bool> {
     let words = if current(lake, scope).is_some() { &CURRENT[..] } else { WHO };
-    let others: Vec<(String, Arc<Lake>)> = lake.attached.read().unwrap().iter().map(|(n, l)| (n.clone(), l.clone())).collect();
-    let lakes = || std::iter::once((None, lake)).chain(others.iter().map(|(n, l)| (Some(n.as_str()), &**l)));
-    let mut says = false;
-    for (_, l) in lakes() {
-        let (place, who) = l.state::<Said>()?.0.get(l.cat.version(), || async {
-            // (the records as they are kept: none is read as JSON after each commit for a word that most lakes never say)
-            let (views, routines) = (crate::query::stored(l).await?, crate::routines::listed(l).await?);
-            let any = |words: &[&str]| {
-                views.values().any(|raw| std::str::from_utf8(raw).map_or(true, |t| crate::text::contains_any_ci(t, words))) || routines.values().any(|r| !r.python() && crate::text::contains_any_ci(&r.body, words))
-            };
-            Ok((any(&CURRENT[..3]), any(WHO)))
-        }).await?;
-        says |= who || place && words.len() > WHO.len();
-    }
-    if !says {
+    let others: Vec<(String, Arc<Lake>)> = lake.attached.read().unwrap().iter().map(|(n, l)| (n.to_lowercase(), l.clone())).collect();
+    if others.is_empty() && !said(lake).await?.says(words) {
         return Ok(false);
     }
-    let mut texts: Vec<(Option<&str>, String, String)> = vec![]; // (the database each is in, none: this one; its name; its text)
-    for (db, l) in lakes() {
-        texts.extend(stored_texts(l).await?.into_iter().map(|(name, text)| (db, name, text)));
-    }
-    let mut read = sql.to_string();
+    let (mut read, mut seen) = (crate::text::words_of(sql), HashSet::new()); // (every word read so far; whose text each lake has given)
     loop {
-        let named = |t: &(Option<&str>, String, String)| t.0.is_none_or(|db| crate::text::mentions(&read, db)) && crate::text::mentions(&read, &t.1);
-        let (found, rest): (Vec<_>, Vec<_>) = texts.into_iter().partition(named);
-        if found.iter().any(|(_, _, text)| crate::text::contains_any_ci(text, words)) {
-            return Ok(true);
+        let mut more = vec![];
+        for (i, (db, l)) in std::iter::once((None, lake)).chain(others.iter().map(|(n, l)| (Some(n), &**l))).enumerate() {
+            if db.is_some_and(|db| !read.contains(db)) {
+                continue;
+            }
+            let stored = said(l).await?;
+            let kept = stored.texts(l).await?;
+            for (name, texts) in read.iter().filter_map(|w| kept.get_key_value(w)) {
+                if !seen.insert((i, name.clone())) {
+                    continue;
+                }
+                for text in texts {
+                    let text = text.sql()?;
+                    if crate::text::contains_any_ci(&text, words) {
+                        return Ok(true);
+                    }
+                    more.push(crate::text::words_of(&text));
+                }
+            }
         }
-        if found.is_empty() {
+        if more.is_empty() {
             return Ok(false);
         }
-        found.iter().for_each(|(_, _, text)| read.push_str(&format!(" {text}")));
-        texts = rest;
+        more.into_iter().for_each(|w| read.extend(w));
     }
 }
 
@@ -1288,7 +1327,23 @@ fn current_word(e: &Expr, who: bool) -> Option<String> {
     (CURRENT[..3].contains(&word.as_str()) || who && WHO.contains(&word.as_str())).then_some(word)
 }
 
-/// The word of who asks (`WHO`) that `e` is, for what keeps a table's expressions, which can't say one (`rules::who_asks`).
+/// A column's DEFAULT for rows `writer` writes: a `current_user` in it is who that is (`pg_catalog::speaker`), as text. Most
+/// DEFAULTs say none, and are as they came, unparsed.
+pub(crate) fn written_by<'a>(expr: &'a str, writer: &Scope) -> std::borrow::Cow<'a, str> {
+    if !crate::text::contains_any_ci(expr, WHO) {
+        return expr.into();
+    }
+    let Ok(mut e) = crate::parsed::expression(expr) else { return expr.into() }; // (one that doesn't parse was refused as it was made)
+    let _ = crate::walk::visit_expressions_mut(&mut e, |x| {
+        if who_word(x).is_some() {
+            *x = Expr::Value(Value::SingleQuotedString(crate::pg_catalog::speaker(writer)).into());
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    crate::text::print(&e).into()
+}
+
+/// The word of who asks (`WHO`) that `e` is, for what keeps a table's expressions (`written_by`, `rules::who_asks`).
 pub(crate) fn who_word(e: &Expr) -> Option<String> { current_word(e, true).filter(|w| WHO.contains(&w.as_str())) }
 
 /// What a `current_*` word is in `path`: the schema for `current_schema`, who is asking for `current_user` and its

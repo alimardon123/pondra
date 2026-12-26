@@ -2137,7 +2137,7 @@ pub(crate) async fn whole_rows_of(lake: &Lake, table: &str, meta: &TableMeta, na
         Some(p) => Ok(whole_of(lake, table, meta, names, query, p, scope).await?.sql()),
         None => {
             let columns = crate::rules::rows::row_columns(meta.logical_columns().into_iter().map(|(c, _)| c), names);
-            let default = |c: &str| crate::rules::rows::default_sql(meta, c);
+            let default = |c: &str| crate::rules::rows::default_sql(meta, c, scope);
             crate::rules::rows::rows_for_parsed(table, &columns, names, query, None, &default, scope)
         }
     }
@@ -2149,7 +2149,7 @@ pub(crate) async fn whole_of<'q>(lake: &Lake, table: &str, meta: &TableMeta, nam
     let columns = crate::rules::rows::row_columns(meta.logical_columns().into_iter().map(|(c, _)| c), names);
     let order = crate::rules::rows::row_columns(meta.sql_order(), names); // (SQL's order: what a row without a column list gives, first to last)
     let names = if names.is_empty() { implicit(&order, crate::rules::rows::query_width(parsed)) } else { names }; // (`INSERT INTO t VALUES (1, DEFAULT)`: the columns its rows give)
-    let default = |c: &str| crate::rules::rows::default_sql(meta, c);
+    let default = |c: &str| crate::rules::rows::default_sql(meta, c, scope);
     let numbers = crate::seq::numbers(meta);
     let values = crate::rules::rows::values_of(parsed).filter(|_| numbers);
     // (what a `currval` or `lastval()` in the rows answers goes by where it stands among the numbers taken here: `seq::places`)

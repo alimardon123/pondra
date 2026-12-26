@@ -3421,7 +3421,7 @@ mod tests {
                         let stmt = crate::write::parse(sql).unwrap();
                         let change = crate::txn::point_change(&app.lake, "items", &meta, &stmt, &scope).unwrap_or_else(|| panic!("{stage}: {sql}: a few rows'"));
                         assert!(matches!(change.rows, crate::txn::Rows::Meeting(_)), "{stage}: {sql}: by another column");
-                        let (old, new) = crate::txn::change_keys(&app.lake, "items", &meta, &change, None, None).await.unwrap().unwrap_or_else(|| panic!("{stage}: {sql}: worked out with no plan"));
+                        let (old, new) = crate::txn::change_keys(&app.lake, "items", &meta, &change, None, None, &scope).await.unwrap().unwrap_or_else(|| panic!("{stage}: {sql}: worked out with no plan"));
                         let planned = crate::change::rows_of(&app.lake, "items", &meta, &rules, &stmt, app.lake.visible(), &scope, None).await.unwrap();
                         assert_eq!(told(&old), told(&planned.0), "{stage}: {sql}: the rows it changes");
                         assert_eq!(told(&new), told(&planned.1), "{stage}: {sql}: what they become");
@@ -17080,7 +17080,7 @@ mod tests {
                 let meta = app.lake.cat.meta(&crate::store::table_key(table)).await.unwrap().unwrap();
                 let stmt = crate::write::parse(sql).unwrap();
                 let change = crate::txn::point_change(&app.lake, table, &meta, &stmt, &node.scope).unwrap_or_else(|| panic!("{sql}: one key's"));
-                let (_, new) = crate::txn::change_keys(&app.lake, table, &meta, &change, None, None).await.unwrap().unwrap_or_else(|| panic!("{sql}: worked out from its row"));
+                let (_, new) = crate::txn::change_keys(&app.lake, table, &meta, &change, None, None, &node.scope).await.unwrap().unwrap_or_else(|| panic!("{sql}: worked out from its row"));
                 assert_eq!(datafusion::arrow::util::display::array_value_to_string(new[0].column_by_name("c").unwrap(), 0).unwrap(), now.to_string(), "{sql}");
             }
             marks.abort();
@@ -18590,7 +18590,7 @@ mod tests {
             let stored = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("c")).await.unwrap().unwrap();
             let meta = stored.logical_ref();
             let keys = RecordBatch::try_from_iter([("f0", std::sync::Arc::new(Int64Array::from(vec![1])) as ArrayRef)]).unwrap();
-            let e = crate::change::named_rows(&app.lake, "c", &meta, None, "t.pid = n.f0", &keys, app.lake.visible(), 1).await.expect_err("past its room");
+            let e = crate::change::named_rows(&app.lake, "c", &meta, None, "t.pid = n.f0", &keys, app.lake.visible(), 1, &crate::rights::Scope::nothing()).await.expect_err("past its room");
             assert!(e.is::<crate::change::Full>(), "{e:#}");
             assert_eq!(count_of(&app, "c").await, "1", "nothing changed");
             marks.abort();

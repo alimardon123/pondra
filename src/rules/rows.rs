@@ -12,20 +12,21 @@ pub fn is_word(text: &str) -> bool { text.trim().eq_ignore_ascii_case("default")
 
 /// A column's default as SQL, for an INSERT that leaves the column out (its rows are cast to
 /// the table's types after). A time it writes for a TIMESTAMPTZ says it is in UTC, where a DEFAULT is worked out, since
-/// the statement it goes into is read in its session's zone (`zones::default_in`).
+/// the statement it goes into is read in its session's zone (`zones::default_in`). A `current_user` in it is `writer`, whose
+/// statement it is (`path::written_by`).
 #[cfg(feature = "lake")]
-pub(crate) fn default_sql(meta: &TableMeta, column: &str) -> Option<String> {
+pub(crate) fn default_sql(meta: &TableMeta, column: &str, writer: &crate::rights::Scope) -> Option<String> {
     let c = meta.col(meta.stored(column)?)?;
-    let text = c.default.as_ref()?;
-    Some(format!("({})", crate::zones::default_in(text, &c.dtype, "+00:00").as_ref().unwrap_or(text)))
+    let text = crate::path::written_by(c.default.as_ref()?, writer);
+    Some(format!("({})", crate::zones::default_in(&text, &c.dtype, "+00:00").as_deref().unwrap_or(&text)))
 }
 
 /// The SQL for a value written for `column`: the word DEFAULT is the column's default (NULL with none), as Postgres
 /// reads it in an UPDATE's SET, a MERGE's INSERT and an upsert; anything else is the value as written.
 #[cfg(feature = "lake")]
-pub(crate) fn value(meta: &TableMeta, column: &str, text: &str) -> String {
+pub(crate) fn value(meta: &TableMeta, column: &str, text: &str, writer: &crate::rights::Scope) -> String {
     match is_word(text) {
-        true => default_sql(meta, column).unwrap_or_else(|| "NULL".into()),
+        true => default_sql(meta, column, writer).unwrap_or_else(|| "NULL".into()),
         false => text.to_string(),
     }
 }
@@ -352,7 +353,7 @@ mod tests {
         };
         let helpers: [(&str, fn(&TableMeta) -> usize); 3] = [
             ("types::shown(), each column", |m| m.list().columns.iter().filter_map(|c| m.col(c.stored_name())).map(|c| crate::types::shown(c).len()).sum()),
-            ("default_sql(), each column", |m| m.live().filter_map(|(_, n, _)| default_sql(m, n)).count()),
+            ("default_sql(), each column", |m| m.live().filter_map(|(_, n, _)| default_sql(m, n, &crate::rights::Scope::nothing())).count()),
             ("table_sql()", |m| crate::objects::table_sql("t", m).len()),
         ];
         let (wide, small) = (json(&wide_entry().as_list()), small_entries().iter().map(|m| json(&m.clone().as_list())).collect::<Vec<_>>());

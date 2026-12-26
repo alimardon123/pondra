@@ -1073,7 +1073,7 @@ pub(crate) type Place = (usize, usize, String, Number);
 /// (`rules::rows::whole_for`), which `taken` hands its numbers out by; `asked`: `asked_of` the rows.
 pub(crate) fn places(m: &TableMeta, v: &ast::Values, names: &[String], columns: &[String], asked: &HashMap<String, Asked>) -> Vec<Place> {
     let order = crate::rules::rows::row_columns(m.sql_order(), names);
-    let default = |c: &str| crate::rules::rows::default_sql(m, c);
+    let default = |c: &str| crate::rules::rows::default_sql(m, c, &crate::rights::Scope::nothing()); // (its sequences alone are asked for)
     let given = |c: &str| names.iter().position(|n| n == c);
     // (a key GENERATED ALWAYS too: DEFAULT is all several rows may give it, and Postgres takes it for left out)
     let left_out = |c: &str| given(c).is_none() || m.stored(c).and_then(|s| m.col(s)?.identity.as_ref()).is_some_and(|i| i.always);
@@ -1241,7 +1241,7 @@ async fn in_rows(lake: &Lake, m: &TableMeta, list: &[ast::ObjectName], query: &m
     let list: Vec<String> = list.iter().map(crate::text::object).collect();
     let order = rows::row_columns(m.sql_order(), &list);
     let names = if list.is_empty() { crate::write::implicit(&order, rows::query_width(query)).to_vec() } else { list };
-    let default = |c: &str| rows::default_sql(m, c);
+    let default = |c: &str| rows::default_sql(m, c, &crate::rights::Scope::nothing()); // (as in `places`)
     let Some(v) = rows::values_of(query) else {
         let rows = asked_in(query);
         let calls: Vec<&String> = rows.iter().map(|(call, _)| call).collect();

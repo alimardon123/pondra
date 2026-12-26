@@ -878,7 +878,7 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
     let upto = lake.visible(); // (one snapshot for every query below: the lock keeps its files)
     // (one key's row, or a few keys': no planning, ADR-036 §6)
     let point = match crate::txn::point_change(lake, &table, &stored, &stmt, scope) {
-        Some(c) => crate::txn::change_keys(lake, &table, &stored, &c, None, None).await?,
+        Some(c) => crate::txn::change_keys(lake, &table, &stored, &c, None, None, scope).await?,
         None => None,
     };
     let insert = matches!(stmt, crate::write::Stmt::Insert(..) | crate::write::Stmt::InsertInto(..));
@@ -1107,7 +1107,7 @@ async fn select(lake: &Lake, table: &str, meta: &TableMeta, set: &[(String, Stri
 
 /// The text of one query of a change: target rows (old versions: `a`'s columns), and their new versions (`set`) or new rows
 /// (`insert`: values for the table's columns), from `rest`.
-fn chosen(meta: &TableMeta, set: Option<&[(String, String)]>, insert: Option<&[String]>, rest: &str, a: &str) -> String {
+fn chosen(meta: &TableMeta, set: Option<&[(String, String)]>, insert: Option<&[String]>, rest: &str, a: &str, scope: &crate::rights::Scope) -> String {
     let cols: Vec<&str> = meta.columns().map(|(c, _)| c).collect();
     let mut items = vec![];
     if insert.is_none() {
@@ -1116,14 +1116,14 @@ fn chosen(meta: &TableMeta, set: Option<&[(String, String)]>, insert: Option<&[S
     }
     if let Some(set) = set {
         items.extend(cols.iter().map(|c| match set.iter().find(|(s, _)| s == *c) {
-            Some((_, e)) => format!("({}) AS {}", crate::rules::rows::value(meta, c, e), q(&format!("__n_{c}"))),
+            Some((_, e)) => format!("({}) AS {}", crate::rules::rows::value(meta, c, e, scope), q(&format!("__n_{c}"))),
             // (an unchanged column keeps the row's own value: a keyed table's `_deleted` too, so an
             // updated row isn't marked deleted, and rows not deleted keep NULL)
             None => format!("{a}.{} AS {}", q(c), q(&format!("__n_{c}"))),
         }));
     }
     if let Some(values) = insert {
-        items.extend(cols.iter().zip(values).map(|(c, v)| format!("({}) AS {}", crate::rules::rows::value(meta, c, v), q(&format!("__n_{c}")))));
+        items.extend(cols.iter().zip(values).map(|(c, v)| format!("({}) AS {}", crate::rules::rows::value(meta, c, v, scope), q(&format!("__n_{c}")))));
     }
     format!("SELECT {} {rest}", items.join(", "))
 }
@@ -1132,7 +1132,7 @@ fn chosen(meta: &TableMeta, set: Option<&[(String, String)]>, insert: Option<&[S
 /// (`set`) or new rows (`insert`: values for the table's columns). `most`: as `rows_of` says.
 #[allow(clippy::too_many_arguments)]
 async fn select_as(lake: &Lake, meta: &TableMeta, set: Option<&[(String, String)]>, insert: Option<&[String]>, rest: &str, upto: u64, a: &str, scope: &crate::rights::Scope, most: Option<usize>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
-    let sql = chosen(meta, set, insert, rest, a);
+    let sql = chosen(meta, set, insert, rest, a, scope);
     let ctx = session(lake, &sql, upto, scope).await?;
     read_rows(&ctx, &sql, meta, (set.is_some(), insert.is_some()), most, None).await
 }
@@ -1175,9 +1175,10 @@ async fn read_rows(ctx: &datafusion::prelude::SessionContext, sql: &str, meta: &
 
 /// The rows of `table` that name one of `keys` (`on`: the join of its rows `t` to them, `n`), and with `set` their new versions, as of
 /// `upto`: what an action of a FOREIGN KEY changes (`links::follow`). Every row, granted or not: the table's owner said the action.
+/// `writer`: whom a DEFAULT it sets is for (`rules::rows::value`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn named_rows(lake: &Lake, table: &str, meta: &TableMeta, set: Option<&[(String, String)]>, on: &str, keys: &RecordBatch, upto: u64, room: usize) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
-    let sql = chosen(meta, set, None, &format!("FROM {} AS t JOIN __pondra_keys AS n ON {on}", crate::text::sql_name(table)), "t");
+pub(crate) async fn named_rows(lake: &Lake, table: &str, meta: &TableMeta, set: Option<&[(String, String)]>, on: &str, keys: &RecordBatch, upto: u64, room: usize, writer: &crate::rights::Scope) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+    let sql = chosen(meta, set, None, &format!("FROM {} AS t JOIN __pondra_keys AS n ON {on}", crate::text::sql_name(table)), "t", writer);
     let ctx = crate::constraints::every_row(lake, &sql, upto).await?;
     ctx.register_batch("__pondra_keys", keys.clone())?;
     let (old, new) = read_rows(&ctx, &sql, meta, (set.is_some(), false), None, Some(room)).await?;
@@ -1541,8 +1542,8 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
     }
     for (i, w) in writes.iter().enumerate() {
         match w {
-            Writes::Set(set) => items.extend(cols.iter().filter_map(|c| set.iter().find(|(n, _)| n == c).map(|(_, e)| format!("{} AS {}", taken(i, c, &crate::rules::rows::value(meta, c, e)), new(i, c))))),
-            Writes::Row(values) => items.extend(cols.iter().zip(values).map(|(c, v)| format!("{} AS {}", taken(i, c, &crate::rules::rows::value(meta, c, v)), new(i, c)))),
+            Writes::Set(set) => items.extend(cols.iter().filter_map(|c| set.iter().find(|(n, _)| n == c).map(|(_, e)| format!("{} AS {}", taken(i, c, &crate::rules::rows::value(meta, c, e, scope)), new(i, c))))),
+            Writes::Row(values) => items.extend(cols.iter().zip(values).map(|(c, v)| format!("{} AS {}", taken(i, c, &crate::rules::rows::value(meta, c, v, scope)), new(i, c)))),
             Writes::Delete => {}
         }
     }
@@ -1578,7 +1579,7 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
     let mut marks = vec![Some(vec![]); writes.len()];
     for (i, (c, w)) in m.clauses.iter().zip(&writes).enumerate().filter(|(_, (c, _))| c.kind == Kind::NotMatched) {
         let Writes::Row(values) = w else { continue };
-        let values: Vec<String> = cols.iter().zip(values).map(|(col, v)| crate::rules::rows::value(meta, col, v)).collect();
+        let values: Vec<String> = cols.iter().zip(values).map(|(col, v)| crate::rules::rows::value(meta, col, v, scope)).collect();
         if c.when.is_none() && from_source(&values, source.as_ref()) {
             marks[i] = None;
             continue;

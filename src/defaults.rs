@@ -134,6 +134,7 @@ impl crate::rules::Host for Node<'_> {
     }
 
     async fn values(&self, expr: &str, n: usize, t: &datafusion::arrow::datatypes::DataType) -> Result<ArrayRef> {
+        let expr = &*crate::path::written_by(expr, &self.scope); // (a `current_user` is the writer's)
         let calls = crate::seq::calls(expr);
         // (most DEFAULTs run alone, without a query: `fit::values_of`)
         if !calls {
@@ -180,9 +181,7 @@ impl crate::rules::Host for Node<'_> {
 
 /// A default's expression checked when the table is made: it gives one value of the column's type.
 pub async fn validate(column: &str, sql_type: &str, expr: &str) -> Result<()> {
-    if let Some(e) = crate::rules::who_asks(&format!("{column} DEFAULT {expr}: a default"), expr) {
-        return Err(e);
-    }
+    let expr = &*crate::path::written_by(expr, &node_scope()); // (a `current_user` is each row's writer's: any name shows its type)
     let ctx = copy();
     let one = |_: &[datafusion::logical_expr::ColumnarValue]| Ok(datafusion::logical_expr::ColumnarValue::Scalar(datafusion::common::ScalarValue::Int64(Some(1))));
     let int = datafusion::arrow::datatypes::DataType::Int64;

@@ -510,17 +510,17 @@ pub fn free_name(base: &str, taken: &dyn Fn(&str) -> bool) -> String {
     (0u32..).map(|n| if n == 0 { base.to_string() } else { format!("{base}{n}") }).find(|c| !taken(c)).unwrap_or_else(|| base.to_string())
 }
 
-/// Why a table's DEFAULT or CHECK (`what`) can't be `text`, where it says who asks (`current_user`, `session_user`,
-/// `current_role`): it is worked out where rows are written, for many users' at once, and no one's name is at hand there. It
-/// was the name of whoever made the table, for every user's rows.
-pub fn who_asks(what: &str, text: &str) -> Option<anyhow::Error> {
-    let e = crate::parsed::expression(text).ok()?; // (one that doesn't parse is refused by its planning)
+/// Why a table's CHECK can't be `check`, where it says who asks (`current_user`, `session_user`, `current_role`): it is worked out
+/// where rows are written, for many users' at once, and no one's name is at hand there. It was the name of whoever made the table,
+/// for every user's rows. (A DEFAULT's is its writer's: `path::written_by`.)
+fn who_asks(check: &str) -> Option<anyhow::Error> {
+    let e = crate::parsed::expression(check).ok()?; // (one that doesn't parse is refused by its planning)
     let mut said = None;
     let _ = crate::walk::visit_expressions(&e, |x| {
         said = crate::path::who_word(x);
         if said.is_some() { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
     });
-    said.map(|word| crate::codes::coded("0A000", format!("{what} can't say {word} yet: write it in each INSERT (INSERT INTO t (id, owner) VALUES (1, {word}))")))
+    said.map(|word| crate::codes::coded("0A000", format!("a CHECK can't say {word} yet: give the column its writer's name by a DEFAULT (owner TEXT DEFAULT {word}), or write the condition in the INSERT's query")))
 }
 
 /// Why an expression can't be a row's rule, in Postgres's words and codes, `words` being what it is (`check constraint`, or
@@ -530,7 +530,7 @@ pub fn not_a_row_rule(check: &str, words: &str) -> Option<anyhow::Error> {
     use datafusion::sql::sqlparser::ast::{Expr, ObjectName};
     let e = crate::parsed::expression(check).ok()?; // (one that doesn't parse is refused by its planning)
     let of_check = words == "check constraint"; // (a check's own hints; the others are Postgres's words alone)
-    if let Some(refused) = of_check.then(|| who_asks("a CHECK", check)).flatten() {
+    if let Some(refused) = of_check.then(|| who_asks(check)).flatten() {
         return Some(refused);
     }
     let plural = format!("{words}s");

@@ -4585,7 +4585,7 @@ async fn point(l: &Locks<'_>, c: &PointChange<'_>, snapshot: u64) -> Result<Opti
     let first = &std::sync::OnceLock::<PointChange>::new(); // (`c`, of the first pass's rows alone)
     let (rows, at, keys) = passes(l, snapshot, |at| async move {
         let Some(meta) = entry_now(l).await? else { return Ok((None, vec![])) };
-        let Some((old, new)) = or_sql(l, change_keys(lake, name, &meta, first.get().unwrap_or(c), Some(at), None).await)? else { return Ok((None, vec![])) };
+        let Some((old, new)) = or_sql(l, change_keys(lake, name, &meta, first.get().unwrap_or(c), Some(at), None, l.scope).await)? else { return Ok((None, vec![])) };
         let locked = old.iter().map(|b| keys_of(b, &meta.key)).collect::<Result<Vec<_>>>()?.concat();
         first.get_or_init(|| PointChange { rows: Rows::Of(locked.clone()), ..c.clone() });
         Ok((Some((old, new)), locked))
@@ -4675,7 +4675,7 @@ async fn upsert_row(l: &Locks<'_>, meta: &TableMeta, key: &[String], proposed: &
         }));
     };
     let change = PointChange { rows: Rows::Of(vec![key.to_vec()]), checks: vec![], set: Some(set) };
-    match change_keys(lake, name, meta, &change, Some(at), Some((alias, proposed))).await? {
+    match change_keys(lake, name, meta, &change, Some(at), Some((alias, proposed)), l.scope).await? {
         None => Ok(None),
         Some((old, _)) if old.is_empty() => Ok(Some((vec![], vec![inserted.clone()]))), // (no row: the inserted one)
         Some(found) => Ok(Some(found)),
@@ -4731,7 +4731,7 @@ pub(crate) async fn acted(app: &crate::app::App, child: &str, stmt: &Stmt, on: &
     let (set, limit, table) = (match stmt { Stmt::Update(_, set, _) => Some(set.as_slice()), _ => None }, *room, l.meta);
     // (READ COMMITTED: as of now, not of the statement's start, as Postgres's own look is: a child committed meanwhile goes too)
     let ((old, mut new), at, locked) = passes(&l, if rc { lake.visible() } else { snapshot }, |at| async move {
-        let (old, new) = crate::change::named_rows(lake, child, table, set, on, keys, at, limit).await?;
+        let (old, new) = crate::change::named_rows(lake, child, table, set, on, keys, at, limit, &by.scope).await?;
         let locks = lock_keys(table, &old, &new)?;
         Ok(((old, new), locks))
     })
@@ -7674,8 +7674,9 @@ fn key_text(meta: &TableMeta, key: &[String]) -> Result<Vec<String>> {
 /// refused as any is). In a transaction (`snapshot`) a row is its own version or the snapshot's; one changed since is 40001 (`or_sql`).
 /// `excluded`: an upsert's proposed row and the name the target goes by, so that its SET reads the old row as `alias.c` and the proposed
 /// one as `excluded.c` (`evaluate_in`). None: SQL works the UPDATE out (a value only SQL can evaluate, or an unqualified column both
-/// rows have), or finds its rows (`keys_met`).
-pub(crate) async fn change_keys(lake: &Lake, name: &str, meta: &TableMeta, c: &PointChange<'_>, snapshot: Option<u64>, excluded: Option<(&str, &RecordBatch)>) -> Result<Option<(Vec<RecordBatch>, Vec<RecordBatch>)>> {
+/// rows have), or finds its rows (`keys_met`). `writer`: whom a DEFAULT it sets is for (`rules::rows::value`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn change_keys(lake: &Lake, name: &str, meta: &TableMeta, c: &PointChange<'_>, snapshot: Option<u64>, excluded: Option<(&str, &RecordBatch)>, writer: &crate::rights::Scope) -> Result<Option<(Vec<RecordBatch>, Vec<RecordBatch>)>> {
     let keys = match &c.rows {
         Rows::Of(keys) => std::borrow::Cow::Borrowed(keys),
         Rows::Meeting(rest) => match keys_met(lake, name, meta, &c.checks, rest, snapshot).await? {
@@ -7712,7 +7713,7 @@ pub(crate) async fn change_keys(lake: &Lake, name: &str, meta: &TableMeta, c: &P
     let mut new = row.clone();
     for (c, e) in set_to {
         // (a value that won't evaluate here goes the planned way, which works it out or says what is wrong)
-        let expr = crate::rules::rows::value(meta, c, e);
+        let expr = crate::rules::rows::value(meta, c, e, writer);
         // (a literal alone, and a sum of the row's numbers, which read no clock: planned never, or once for their form)
         let short = match (crate::forms::literal(&expr, rows.num_rows()), excluded) {
             (None, None) => crate::forms::sum(lake, name, &rows, &expr)?,
