@@ -11245,6 +11245,249 @@ mod tests {
         .await
     }
 
+    /// The chores fixture (two jobs, `sweep` and `idle`) installed on `app`'s lake, as `ext_host`'s tests install one: its tasks are
+    /// made and its role with no sign-in. Returns its record.
+    async fn chores_on(app: &crate::app::App) -> crate::extension::Installed {
+        const CHORES: &[u8] = include_bytes!("../tests/fixtures/extensions/chores-0.1.wasm");
+        // (the fixture is unsigned: a node loads its part only when its admin allows that, and the process's first setting is this)
+        crate::env::give([("PONDRA_ALLOW_UNSIGNED_EXTENSIONS", "true")]).unwrap();
+        let r = crate::ext_host::keep(&app.lake, "chores", "/data/chores-0.1.wasm", None, Default::default(), CHORES.to_vec(), "").await.unwrap();
+        crate::extension::install(&app.lake, "chores", r.clone()).await.unwrap();
+        r
+    }
+
+    /// Runs task `name` now (`EXECUTE TASK`), and ticks until its run is over: its status and error from `pondra.runs`.
+    async fn run_task(app: &crate::app::App, node: &crate::auth::Principal, name: &str) -> (String, String) {
+        run_sql(app, node, &format!("EXECUTE TASK {name}")).await.unwrap();
+        for _ in 0..300 {
+            crate::runs::ticks(app.clone()).await.unwrap();
+            let last = run_sql(app, node, &format!("SELECT last_status FROM pondra.tasks WHERE name = '{name}'")).await.unwrap();
+            if last != "running" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let run = run_sql(app, node, &format!("SELECT status, error FROM pondra.runs WHERE routine = '{name}' ORDER BY started DESC LIMIT 1")).await.unwrap();
+        let (status, error) = run.split_once(' ').unwrap_or((run.as_str(), ""));
+        (status.to_string(), error.to_string())
+    }
+
+    /// The `chores` role's principal, as a job's run signs it in (`runs::job_who`'s shape, without its checks).
+    fn chores_who(app: &crate::app::App) -> impl std::future::Future<Output = crate::routines::Who> + '_ {
+        async move {
+            let p = crate::users::principal(&app.lake, "chores").await.unwrap().at("task", None);
+            crate::routines::Who::signed(p.clone(), p.role, false)
+        }
+    }
+
+    /// A job runs as its extension's role, not as the node: without a grant its run fails (42501, with the GRANT hint), and with
+    /// the grants it writes one row, whose author is the role (`current_user`). `idle` ends ok having done nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_job_runs_as_its_extensions_role() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE notes (id BIGINT)").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE swept (n BIGINT, who VARCHAR)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO notes VALUES (1), (2)").await.unwrap();
+            chores_on(&app).await;
+            let (status, error) = run_task(&app, &node, "chores_sweep").await;
+            assert_eq!(status, "failed", "{error}");
+            assert!(error.contains("runs as the role chores") && error.contains("GRANT"), "{error}");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM swept").await.unwrap(), "0", "nothing written without grants");
+            run_sql(&app, &node, "GRANT SELECT ON notes TO chores").await.unwrap();
+            run_sql(&app, &node, "GRANT INSERT ON swept TO chores").await.unwrap();
+            assert_eq!(run_task(&app, &node, "chores_sweep").await.0, "ok");
+            assert_eq!(run_sql(&app, &node, "SELECT n, who FROM swept").await.unwrap(), "2 chores", "one row, written as the role");
+            assert_eq!(run_task(&app, &node, "chores_idle").await.0, "ok");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM swept").await.unwrap(), "1", "idle wrote nothing");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A job's statements land once a tick: the same id asks again and writes nothing twice, and an answer that is other SQL on a
+    /// later try writes what is new (keyed by each statement's text, not its place), while the same text twice in one answer lands
+    /// twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_jobs_statements_land_once_a_tick() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE notes (id BIGINT)").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE swept (n BIGINT, who VARCHAR)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO notes VALUES (1), (2)").await.unwrap();
+            let r = chores_on(&app).await;
+            run_sql(&app, &node, "GRANT SELECT ON notes TO chores").await.unwrap();
+            run_sql(&app, &node, "GRANT INSERT ON swept TO chores").await.unwrap();
+            let who = chores_who(&app).await;
+            let host = crate::extension::Hosts::get().expect("the extension host");
+            let id = "task:chores_sweep:1";
+            for _ in 0..2 {
+                (host.job)(&app, "chores", "sweep", &who, Some(id.into())).await.unwrap().whole().await.unwrap();
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM swept").await.unwrap(), "1", "asked twice under one id: one row");
+
+            let first = "INSERT INTO swept SELECT count(*) AS n, current_user AS who FROM notes";
+            let other = "INSERT INTO swept VALUES (99, 'other')";
+            let twice = "INSERT INTO swept VALUES (7, 'twice')";
+            let answer = |sql: &[&str]| serde_json::json!({"sql": sql});
+            let job = |a: serde_json::Value| crate::ext_host::answered(&app, "chores", &r, "job sweep", "EXTENSION JOB chores.sweep", a, &who, Some(id.into()), true);
+            job(answer(&[other, first])).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM swept WHERE n = 99").await.unwrap(), "1", "a statement new to the tick lands");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM swept WHERE who = 'chores'").await.unwrap(), "1", "the one that landed doesn't again");
+            job(answer(&[twice, twice])).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM swept WHERE n = 7").await.unwrap(), "2", "the same text twice in one answer lands twice");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// UNINSTALL takes the job role from whoever was granted it, and the role's own grants go, all in one commit (the version
+    /// goes up by one); the member itself stays a user.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn uninstall_takes_the_jobs_role_from_its_members() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE notes (id BIGINT)").await.unwrap();
+            chores_on(&app).await;
+            run_sql(&app, &node, "GRANT SELECT ON notes TO chores").await.unwrap();
+            let verifier = crate::users::Verifier::of("ann-password-1");
+            let make_ann = crate::ddl::Ddl::Users(crate::users::Change::Create { name: "ann".into(), login: true, if_not_exists: false, verifier: Some(verifier), superuser: false, limits: Default::default() });
+            crate::ddl::apply(&app.lake, make_ann, &node).await.unwrap();
+            let grant = crate::ddl::Ddl::Users(crate::users::Change::GrantRole { roles: vec!["chores".into()], to: vec!["ann".into()] });
+            crate::ddl::apply(&app.lake, grant, &node).await.unwrap();
+            let roles_of_ann = |app: &crate::app::App| {
+                let lake = app.lake.clone();
+                async move { lake.cat.get::<crate::users::User>(&crate::users::user_key("ann")).await.unwrap().unwrap().roles }
+            };
+            assert_eq!(roles_of_ann(&app).await, ["chores"], "ann is granted the role");
+
+            let before = app.lake.cat.version();
+            crate::extension::uninstall(&app.lake, "chores", false, false).await.unwrap();
+            assert_eq!(app.lake.cat.version(), before.map(|v| v + 1), "UNINSTALL is one commit");
+            assert!(roles_of_ann(&app).await.is_empty(), "the member let go of the role");
+            assert!(app.lake.cat.get::<crate::users::User>(&crate::users::user_key("chores")).await.unwrap().is_none(), "the role and its grants go");
+            assert!(app.lake.cat.get::<crate::users::User>(&crate::users::user_key("ann")).await.unwrap().is_some_and(|u| u.login), "ann stays a user");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A role that signs in under a job's role's name is refused as a job's role (55000, "only a role runs a job"): the job writes
+    /// nothing, and UNINSTALL leaves that user alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_job_of_a_role_that_signs_in_is_refused() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE notes (id BIGINT)").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE swept (n BIGINT, who VARCHAR)").await.unwrap();
+            chores_on(&app).await;
+            run_sql(&app, &node, "GRANT SELECT ON notes TO chores").await.unwrap();
+            run_sql(&app, &node, "GRANT INSERT ON swept TO chores").await.unwrap();
+            let user = crate::users::User { login: true, verifier: Some(crate::users::Verifier::of("chores-password-1")), ..Default::default() };
+            app.lake.cat.commit(vec![(crate::users::user_key("chores"), crate::store::json(&user))], &[]).await.unwrap();
+            let (status, error) = run_task(&app, &node, "chores_sweep").await;
+            assert_eq!(status, "failed", "{error}");
+            assert!(error.contains("only a role runs a job"), "{error}");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM swept").await.unwrap(), "0");
+            crate::extension::uninstall(&app.lake, "chores", false, false).await.unwrap();
+            assert!(app.lake.cat.get::<crate::users::User>(&crate::users::user_key("chores")).await.unwrap().is_some_and(|u| u.login), "UNINSTALL leaves that user");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// The job role is altered only in its limits: a password, LOGIN or SUPERUSER is refused (2BP01), MAX_ROWS is not. A user's
+    /// task of a job's name makes INSTALL refuse (42710) and write nothing, and a job's task whose extension's record is gone by
+    /// hand can be dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_jobs_role_is_altered_in_its_limits_only() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            chores_on(&app).await;
+            for sql in ["ALTER ROLE chores SUPERUSER", "ALTER ROLE chores LOGIN", "ALTER ROLE chores PASSWORD 'chores-password-1'"] {
+                let e = run_sql(&app, &node, sql).await.err().expect(sql);
+                assert_eq!(crate::codes::of(&e), "2BP01", "{sql}: {e:#}");
+            }
+            run_sql(&app, &node, "ALTER ROLE chores MAX_ROWS 10").await.unwrap();
+            assert_eq!(app.lake.cat.get::<crate::users::User>(&crate::users::user_key("chores")).await.unwrap().unwrap().limits.max_rows, Some(10));
+
+            // (a user's own task of the job's name: INSTALL is refused, and writes nothing)
+            crate::extension::uninstall(&app.lake, "chores", false, false).await.unwrap();
+            run_sql(&app, &node, "CREATE TASK chores_sweep SCHEDULE '1 day' AS SELECT 1").await.unwrap();
+            let before = app.lake.cat.version();
+            let r = crate::ext_host::keep(&app.lake, "chores", "/data/chores-0.1.wasm", None, Default::default(), include_bytes!("../tests/fixtures/extensions/chores-0.1.wasm").to_vec(), "").await.unwrap();
+            let e = crate::extension::install(&app.lake, "chores", r.clone()).await.err().expect("a task of the name");
+            assert_eq!(crate::codes::of(&e), "42710", "{e:#}");
+            assert_eq!(app.lake.cat.version(), before, "nothing written");
+            assert!(crate::extension::listed(&app.lake).await.unwrap().is_empty());
+            run_sql(&app, &node, "DROP TASK chores_sweep").await.unwrap();
+
+            // (an orphan: the extension's record gone by hand, its job's task stays and can be dropped)
+            crate::extension::install(&app.lake, "chores", r).await.unwrap();
+            app.lake.cat.commit(vec![], &[crate::extension::key("chores")]).await.unwrap();
+            run_sql(&app, &node, "DROP TASK chores_sweep").await.unwrap();
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A branch of a lake with an installed extension (data copied): its job's task waits for RESUME, as its other tasks do, and
+    /// its role is there with the grants it had.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_branch_suspends_a_jobs_task_and_keeps_its_role() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE notes (id BIGINT)").await.unwrap();
+            chores_on(&app).await;
+            run_sql(&app, &node, "GRANT SELECT ON notes TO chores").await.unwrap();
+            let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
+            crate::branch::pin(&app.lake, &me, None, false, None, false, Some(&node)).await.unwrap();
+            let branch = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
+            let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None };
+            crate::branch::make(&branch, made, &crate::rights::Scope::everything()).await.unwrap();
+            let task = branch.cat.get::<crate::runs::Task>(&crate::runs::task_key("chores_sweep")).await.unwrap().expect("the job's task is in the branch");
+            assert!(task.suspended, "a branch's job waits for RESUME");
+            let role = branch.cat.get::<crate::users::User>(&crate::users::user_key("chores")).await.unwrap().expect("the role is in the branch");
+            assert!(!role.login && !role.grants.is_empty(), "a role of its grants");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// An installed extension's job role (P3) is INSTALL's, so a project's files leave it out: neither its `CREATE ROLE`, nor a
+    /// GRANT to it, nor its job's task is in what `objects::made` and `apply::grants` give (what `apply::current` reads), while
+    /// an ordinary role's grant is. A role that only holds a job's grants would make a project's apply fail on another lake.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_projects_files_leave_out_an_extensions_role() -> anyhow::Result<()> {
+        let (app, marks) = lake_app().await;
+        let lake = app.lake.clone();
+        let node = crate::auth::Principal::node();
+        run_sql(&app, &node, "CREATE TABLE notes (id BIGINT)").await?;
+        let grant = |to: &str| crate::ddl::Ddl::Users(crate::users::Change::Grant { privileges: vec!["select".into()], on: crate::users::On::Table("notes".into()), columns: vec![], to: vec![to.into()], database: None, rows: None });
+        let analyst = crate::ddl::Ddl::Users(crate::users::Change::Create { name: "analyst".into(), login: false, if_not_exists: false, verifier: None, superuser: false, limits: Default::default() });
+        crate::ddl::apply(&lake, analyst, &node).await?;
+        crate::ddl::apply(&lake, grant("analyst"), &node).await?;
+        chores_on(&app).await;
+        crate::ddl::apply(&lake, grant("chores"), &node).await?;
+        assert!(crate::users::of_extension(&lake, "chores").await?, "the job's role is an extension's");
+
+        let made = crate::objects::made(&lake, &crate::rights::Scope::everything()).await?;
+        let role = |n: &str| made.iter().filter(|o| o.kind == "role" && o.name == n).count();
+        assert_eq!((role("analyst"), role("chores")), (1, 0), "{:?}", made.iter().map(|o| (o.kind, o.name.as_str())).collect::<Vec<_>>());
+        assert!(made.iter().all(|o| !(o.kind == "task" && o.name.starts_with("chores_"))), "its job's task is INSTALL's");
+        let grants = crate::apply::grants(&lake).await?;
+        assert!(grants.iter().any(|g| g.ends_with("TO analyst")), "{grants:?}");
+        assert!(grants.iter().all(|g| !g.contains("chores")), "a grant to the job's role is INSTALL's: {grants:?}");
+        marks.abort();
+        Ok(())
+    }
+
     /// A view's watermark is kept by its table's identity, not its name (`views::kept_as`): a table made under a dropped table's
     /// name starts afresh, and a renamed table keeps its state (its newest time, read again from its files).
     #[tokio::test]

@@ -881,7 +881,7 @@ mod asked {
 /// sent to the leader (`keep_object`) once the caller may define the lake (an admin's right, as CREATE VIEW's: 42501). Anything
 /// else is refused in the extension's name (38000).
 #[allow(clippy::too_many_arguments)]
-async fn answered(app: &crate::app::App, name: &str, r: &Installed, words: &str, sql: &str, answer: serde_json::Value, who: &crate::routines::Who, job: Option<String>, by_text: bool) -> Result<crate::answer::Answer> {
+pub(crate) async fn answered(app: &crate::app::App, name: &str, r: &Installed, words: &str, sql: &str, answer: serde_json::Value, who: &crate::routines::Who, job: Option<String>, by_text: bool) -> Result<crate::answer::Answer> {
     let wrong = |why: &str| coded("38000", format!("{name}'s {words} answered {why}"));
     if let Some(all) = answer.get("sql") {
         let all = all.as_array().ok_or_else(|| wrong("\"sql\" that isn't a list of statements"))?;
@@ -900,7 +900,10 @@ async fn answered(app: &crate::app::App, name: &str, r: &Installed, words: &str,
                 }
                 (None, _) => None,
             };
-            last = Box::pin(crate::routines::deeper(app, s, who, key)).await?;
+            // (a statement is prepared as a client's is, with its `current_*` and search path: `current_user` is the caller, as
+            // in any statement; `deeper` runs the text as it is given, and an extension's wasn't prepared, so it failed to plan)
+            let sent = crate::routines::prepare(&app.lake, s, &Default::default(), &Default::default(), &who.scope).await?;
+            last = Box::pin(crate::routines::deeper(app, &sent, who, key)).await?;
         }
         return Ok(last);
     }
