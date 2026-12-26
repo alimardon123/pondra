@@ -10322,13 +10322,13 @@ def followers():
     q("INSERT INTO orders SELECT value, value * 1.0 FROM generate_series(51, 60)")
     pairs = until(lambda: q("SELECT count(*) AS n, min(id) AS lo, max(id) AS hi FROM paid"), [{"n": 35, "lo": 26, "hi": 60}], 20)
     checks["a stream join pairs the rows bulk INSERTs wrote on either side, each pair once"] = pairs == [{"n": 35, "lo": 26, "hi": 60}]
-    [x.kill() for x in (a, b)]
     ok = all(checks.values())
     print(json.dumps({"followers": checks, "ok": ok}, indent=1))
     if not ok:
-        print(json.dumps({"made": made, "plain": plain}, default=str))  # (before the next, whose `want()` asks a node killed above)
-        print(json.dumps({"appended": appended, "versions": versions, "files": files[:3], "deleted": deleted, "want": want(), "kinds": sorted(kinds), "state": len(state), "kafka": [len(got), got[:3], got[-3:]],
+        print(json.dumps({"made": made, "plain": plain, "appended": appended, "versions": versions, "files": files[:3], "deleted": deleted, "want": want(), "kinds": sorted(kinds), "state": len(state), "kafka": [len(got), got[:3], got[-3:]],
                           "task": task, "refused": refused[:300], "pairs": pairs}, default=str))
+    [x.kill() for x in (a, b)]
+    if not ok:
         sys.exit(1)
     return f"followers: file commits followed as the log's rows are (views, the change feed, Kafka, tasks, a stream join): all {len(checks)} checks pass"
 
@@ -21256,8 +21256,8 @@ def begin():
     def same_code(k):
         with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake") as c:
             try:
-                c.execute(f"INSERT INTO gc_unique VALUES ({k}, 'one')")
                 barrier.wait(timeout=60)
+                c.execute(f"INSERT INTO gc_unique VALUES ({k}, 'one')")  # (the value is one transaction's: the others wait for its end)
                 c.commit()
                 ends.append("ok")
             except psycopg.errors.UniqueViolation:
@@ -21266,7 +21266,7 @@ def begin():
                 c.rollback(); ends.append(str(e)[:200])
     ts = [threading.Thread(target=same_code, args=(k,)) for k in range(8)]
     [t.start() for t in ts]; [t.join() for t in ts]
-    checks["group commit: 8 transactions giving one UNIQUE value under 8 keys commit at once: one commits, 7 are 23505"] = \
+    checks["group commit: 8 transactions give one UNIQUE value under 8 keys at once: one commits, 7 are 23505"] = \
         sorted(ends) == ["23505"] * 7 + ["ok"] and q("SELECT count(*) AS n FROM gc_unique") == [{"n": 1}]
     # Python: with con.transaction().
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "python"))
