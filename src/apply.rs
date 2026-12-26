@@ -397,7 +397,7 @@ fn dotted(solid: &[&Token], at: usize) -> Result<(Vec<String>, usize)> {
     let (mut parts, mut i) = (vec![], at);
     loop {
         match solid.get(i) {
-            Some(Token::Word(w)) => parts.push(if w.quote_style.is_some() { w.value.clone() } else { w.value.to_lowercase() }),
+            Some(Token::Word(w)) => parts.push(if w.quote_style.is_some() { w.value.clone() } else { w.value.to_ascii_lowercase() }),
             _ => bail!(crate::codes::coded("42602", "its name is missing")),
         }
         match solid.get(i + 1) {

@@ -684,7 +684,7 @@ fn pick<'a>(path: &'a Path, w: &World, fam: Fam, n: &str, creating: bool) -> Opt
 /// the family of the name after it, and whether that name is made here.
 type Head = (Regex, Fam, bool);
 
-const NAME: &str = r#"(?:"[^"]*"|[A-Za-z_][A-Za-z0-9_-]*)"#;
+const NAME: &str = r#"(?:"[^"]*"|[^\W\d][\w-]*)"#;
 
 fn heads(list: &[(&str, Fam, bool)]) -> Vec<Head> {
     list.iter()

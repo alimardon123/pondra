@@ -252,6 +252,7 @@ refusals engine
 lateral engine
 using engine
 scopes engine
+dotted_keys engine
 folded engine
 tried engine
 list_reduce engine

@@ -390,7 +390,7 @@ fn wants_marked(sql: &str) -> bool {
 /// A function called after a dot, `y.upper()`, `'abc'.length()`, `f(x).g()`, `s.f(x)`: `methods` tells a schema's
 /// function from DuckDB's dot call once the text is parsed.
 fn wants_methods(sql: &str) -> bool {
-    static DOT_CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?:([A-Za-z_]\w*)|[\w"')\]])\s*\.\s*[A-Za-z_]\w*\s*\("#).expect("a regex"));
+    static DOT_CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?:([^\W\d]\w*)|[\w"')\]])\s*\.\s*[^\W\d]\w*\s*\("#).expect("a regex"));
     // (a schema's call, `pondra.diff(…)`, `pg_catalog.upper(…)`, is no dot call: `qualified_call` leaves it as written)
     DOT_CALL.captures_iter(sql).any(|c| c.get(1).is_none_or(|w| !SCHEMAS.iter().any(|s| s.eq_ignore_ascii_case(w.as_str()))))
 }
@@ -468,9 +468,9 @@ fn with_and_write(sql: &str) -> bool { sql.trim_start().get(..4).is_some_and(|w|
 /// Whether a name given with AS is given with AS again, or is a word before it in its select's list (`SELECT x, 1 AS x`):
 /// two columns that may be named alike (`distinct_aliases`).
 fn alias_twice(sql: &str) -> bool {
-    static AS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bas\s+("(?:[^"]|"")*"|[a-z_][a-z0-9_]*)"#).expect("a regex"));
+    static AS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bas\s+("(?:[^"]|"")*"|[^\W\d]\w*)"#).expect("a regex"));
     static SELECT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bselect\b").expect("a regex"));
-    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z_][A-Za-z0-9_]*").expect("a regex"));
+    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\W\d]\w*").expect("a regex"));
     let mut given = HashSet::new();
     AS.captures_iter(sql).any(|c| {
         let (Some(all), Some(name)) = (c.get(0), c.get(1)) else { return false };
@@ -488,10 +488,10 @@ fn alias_twice(sql: &str) -> bool {
 /// list, or in that select's WHERE (`later_aliases`, `aliases`). One walk over the text's words, which knows the parentheses it is
 /// in: a subquery's FROM doesn't end the list it is an item of. A name after a dot is a column of what stands before it.
 fn alias_read_again(sql: &str) -> bool {
-    static AS: crate::text::Look = crate::text::Look::new(&["as"], || Regex::new(r#"(?i)\bas\s+["a-z_]"#).expect("a regex"));
+    static AS: crate::text::Look = crate::text::Look::new(&["as"], || Regex::new(r#"(?i)\bas\s+(?:"|[^\W\d])"#).expect("a regex"));
     // (strings and comments are read whole, so that no word or parenthesis in them counts)
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?s)[Ee]'(?:[^'\\]|\\.)*'|'[^']*'|--[^\n]*|/\*.*?\*/|"(?:[^"]|"")*"|[A-Za-z_][A-Za-z0-9_]*|[()]"#).expect("a regex")
+        Regex::new(r#"(?s)[Ee]'(?:[^'\\]|\\.)*'|'[^']*'|--[^\n]*|/\*.*?\*/|"(?:[^"]|"")*"|[^\W\d]\w*|[()]"#).expect("a regex")
     });
     if !crate::text::contains_any_ci(sql, &["select"]) || !AS.is_match(sql) {
         return false;
@@ -543,7 +543,7 @@ const ALIASED: &str = r#"(?:delete\s+from|update)\s+(?:"[^"]*"|[\w.])+\s+(as\s+)
 
 /// `sql` with what the parser can't read as it is written turned into what it can.
 pub fn text(sql: &str) -> Result<Cow<'_, str>> {
-    static LOOK: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r#"(?i)\^|\d_\d|\b0(?:x[0-9a-f_]+|o[0-7_]+|b[01_]+)\b|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[A-Za-z_]\w*)\s*:[^:=]"#));
+    static LOOK: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r#"(?i)\^|\d_\d|\b0(?:x[0-9a-f_]+|o[0-7_]+|b[01_]+)\b|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[^\W\d]\w*)\s*:[^:=]"#));
     // (a radix number whole, its digits to a word's end: a uuid's `'0b4e…'` is none, and was tokenized for it, 12-15)
     if !LOOK.is_match(sql) {
         return Ok(Cow::Borrowed(sql));
@@ -4209,7 +4209,7 @@ pub(crate) fn json_steps(path: &str, duck: bool) -> Result<Vec<PathStep>> {
     let Some(mut p) = path.strip_prefix('$') else { return Ok(vec![PathStep::Key(path.to_string())]) };
     // (groups: 1 a name after a dot, 2 a number after a dot, 3 a double-quoted key after a dot, 4 an index, 5 `#-n`,
     // 6 and 7 a quoted key in brackets)
-    static PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:\.([A-Za-z_][A-Za-z0-9_]*)|\.(\d+)|\."((?:[^"\\]|\\.)*)"|\[(-?\d+)\]|\[#(-\d+)\]|\['((?:[^'\\]|\\.)*)'\]|\["((?:[^"\\]|\\.)*)"\])"#).expect("a regex"));
+    static PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:\.([^\W\d]\w*)|\.(\d+)|\."((?:[^"\\]|\\.)*)"|\[(-?\d+)\]|\[#(-\d+)\]|\['((?:[^'\\]|\\.)*)'\]|\["((?:[^"\\]|\\.)*)"\])"#).expect("a regex"));
     let mut steps = Vec::new();
     while !p.is_empty() {
         let m = PART.captures(p).ok_or_else(|| crate::codes::coded("22023", format!("a JSON path the json functions take: $.a.b[0] (not {path})")))?;
@@ -5417,7 +5417,7 @@ pub async fn describe<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Re
 /// planned it over `information_schema.columns`, whose words are Postgres's catalog's: `character varying`, `ARRAY`.)
 /// `SHOW FULL COLUMNS` and another form are left to DataFusion.
 pub async fn show_columns<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Result<Option<String>> {
-    static SHOW: crate::text::Look = crate::text::Look::new(&["show"], || Regex::new(r#"(?is)^\s*show\s+columns\s+(?:from|in)\s+((?:[A-Za-z_][\w$-]*|"(?:[^"]|"")+")(?:\s*\.\s*(?:[A-Za-z_][\w$-]*|"(?:[^"]|"")+")){0,2})\s*;?\s*$"#).expect("a regex"));
+    static SHOW: crate::text::Look = crate::text::Look::new(&["show"], || Regex::new(r#"(?is)^\s*show\s+columns\s+(?:from|in)\s+((?:[^\W\d][\w$-]*|"(?:[^"]|"")+")(?:\s*\.\s*(?:[^\W\d][\w$-]*|"(?:[^"]|"")+")){0,2})\s*;?\s*$"#).expect("a regex"));
     let Some(m) = SHOW.captures(crate::text::first_word(sql)) else { return Ok(None) };
     let from = m[1].to_string();
     let cols = described_columns(host, &from).await?;
@@ -5471,7 +5471,7 @@ async fn described_columns<H: crate::front::Host + ?Sized>(host: &H, from: &str)
 fn described(sql: &str) -> Option<String> {
     static DESCRIBE: crate::text::Look = crate::text::Look::new(&["desc"], || Regex::new(r"(?is)^\s*desc(?:ribe)?\s+(.+?)\s*;?\s*$").expect("a regex"));
     static QUERY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:select|from|with|values)\b").expect("a regex"));
-    static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:[A-Za-z_][\w$-]*|"(?:[^"]|"")+")(?:\s*\.\s*(?:[A-Za-z_][\w$-]*|"(?:[^"]|"")+")){0,3}$"#).expect("a regex"));
+    static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:[^\W\d][\w$-]*|"(?:[^"]|"")+")(?:\s*\.\s*(?:[^\W\d][\w$-]*|"(?:[^"]|"")+")){0,3}$"#).expect("a regex"));
     static FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^'(?:[^']|'')+'$").expect("a regex"));
     let m = DESCRIBE.captures(crate::text::first_word(sql))?;
     let what = m[1].trim();

@@ -46,6 +46,23 @@ pub fn file_place(path: &str) -> Path {
 /// names put before 12-22 are kept under. `Lake::user_file` looks under them, and so does the lake's listing (`ext.rs`).
 pub fn spellings(path: &str) -> (Path, Path) { (file_place(path), Path::from(path)) }
 
+/// A lake's path as the store keeps it: a letter outside ASCII, a table's name's, is escaped (`data/Çocuk/x.parquet` is
+/// `data/%C3%87ocuk/x.parquet`, `file_place`). An address with the letter as it is names no object (until 12-26 such a table was refused
+/// as soon as its rows were in a file).
+fn kept(path: &str) -> std::borrow::Cow<'_, str> {
+    if path.is_ascii() {
+        return path.into();
+    }
+    let at = file_place(path).to_string();
+    if path.ends_with('/') { format!("{at}/").into() } else { at.into() }
+}
+
+/// The lake's path the store keeps as `at`, when it holds a letter `kept` escaped.
+fn named(at: &str) -> Option<String> {
+    let path = Path::from_url_path(at).ok()?.to_string();
+    (!path.is_ascii() && at.is_ascii() && kept(&path) == at).then_some(path)
+}
+
 pub use crate::store_wire::lake_file;
 
 fn version_of(m: &object_store::ObjectMeta) -> String {
@@ -3531,7 +3548,7 @@ impl Lake {
     /// Read another lake as `name.table` in this one's queries (its bucket's reader goes into our
     /// runtime too: a query here reads its files).
     pub fn attach(&self, name: &str, other: Arc<Lake>) -> Result<()> {
-        let name = &name.to_lowercase(); // (as SQL reads an unquoted name)
+        let name = &crate::text::database(name);
         crate::naming::check(name)?;
         anyhow::ensure!(*name != crate::naming::lake_name(self), "this lake is called {name} already: attach the other under another name");
         match (bucket_url(&other.url), &self.cached) {
@@ -3658,17 +3675,17 @@ impl Lake {
     /// The time (ms) by the lake's bucket's clock, as its node reckons it: what its objects' times are compared with.
     pub fn bucket_ms(&self) -> i64 { (self.node.at(&self.url).bucket_us() / 1000) as i64 }
 
-    /// Full URL of an object, for DataFusion.
+    /// Full URL of an object, as the store keeps it (`kept`): DataFusion lists it by `scan::listed`.
     pub fn full(&self, path: &str) -> String {
         if path.contains("://") {
             return path.to_string(); // (a file outside the lake: `ext.rs`)
         }
         if let Some((id, rest)) = base_path(path) {
             if let Some((url, _)) = self.bases.read().unwrap().get(id) {
-                return format!("{url}/{rest}"); // (a branch's file in its base: ADR-047)
+                return format!("{url}/{}", kept(rest)); // (a branch's file in its base: ADR-047)
             }
         }
-        format!("{}/{path}", self.url)
+        format!("{}/{}", self.url, kept(path))
     }
 
     /// A URI (`file:`, `s3a:`, or as `full` names it) as a path in this lake. None when it is outside the lake, or has a `.`,
@@ -3676,6 +3693,7 @@ impl Lake {
     pub fn inside(&self, uri: &str) -> Option<String> {
         let plain = |u: &str| u.strip_prefix("file://").or_else(|| u.strip_prefix("file:")).unwrap_or(u).replacen("s3a://", "s3://", 1);
         let rest = plain(uri).strip_prefix(&format!("{}/", plain(&self.url).trim_end_matches('/')))?.to_string();
+        let rest = named(&rest).unwrap_or(rest);
         (!rest.split('/').any(|p| p == ".." || p == "." || p.is_empty()) && !crate::lake_files::leaves(&rest)).then_some(rest)
     }
 
@@ -6651,6 +6669,17 @@ pub(crate) mod tests {
         assert_eq!(lake.inside(&format!("{root}/data/ice/..\\o\\x")), None, "a backslash `..` leaves it too");
         assert_eq!(lake.inside(&format!("{root}/data/./ice")), None);
         assert_eq!(lake.inside("/elsewhere/data/ice/x"), None, "outside the lake");
+        // (a letter outside ASCII is escaped in the store's own name of a file, and so in its address)
+        let (file, at) = ("data/Çocuk/a.parquet", format!("{root}/data/%C3%87ocuk/a.parquet"));
+        lake.store.put(&Path::from(file), Bytes::from_static(b"1").into()).await?;
+        assert_eq!((lake.full(file), lake.inside(&at).as_deref()), (at.clone(), Some(file)));
+        assert_eq!(lake.full("data/Çocuk/"), format!("{root}/data/%C3%87ocuk/"));
+        assert_eq!(std::fs::read(&at)?, b"1", "the file is at its address");
+        assert_eq!(crate::scan::listed("s3://b/data/%C3%87ocuk/a.parquet")?.prefix().as_ref(), "data/%C3%87ocuk/a.parquet", "listed as it is");
+        // (a name with a `%`, or one that looks escaped, is that name both ways)
+        for own in ["data/a%20b/x", "files/100%.csv", "files/%C3%87.csv", "files/é%.csv", "files/%é%C3%87.csv"] {
+            assert_eq!((lake.full(own), lake.inside(&lake.full(own)).as_deref()), (format!("{root}/{own}"), Some(own)));
+        }
         Ok(())
     }
 
