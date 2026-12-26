@@ -6,7 +6,7 @@
 
 use crate::interval_math::span;
 use crate::order_keys::{keyed, keys, one_nan};
-use crate::type_names::MARK;
+use crate::type_names::kind;
 use datafusion::arrow::array::{new_null_array, Array, ArrayAccessor, ArrayRef, AsArray, BooleanArray, PrimitiveArray, UInt32Array};
 use datafusion::arrow::compute::{cast, nullif, take, SortOptions};
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Field, FieldRef, Float16Type, Float32Type, Float64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit};
@@ -40,9 +40,8 @@ pub fn min_by(name: &'static str, keys: Keys) -> AggregateUDF { AggregateUDF::fr
 /// sorts as one then, or a uuid (DataFusion's own has the type alone).
 pub fn of_its_kind(f: &impl AggregateUDFImpl, args: &[FieldRef]) -> Result<FieldRef> {
     let types = args.iter().map(|a| a.data_type().clone()).collect::<Vec<_>>();
-    let mark = args.first().and_then(|a| a.metadata().get_key_value(MARK));
     let field = Field::new(f.name(), f.return_type(&types)?, f.is_nullable());
-    Ok(Arc::new(field.with_metadata(mark.map(|(k, v)| (k.clone(), v.clone())).into_iter().collect())))
+    Ok(Arc::new(field.with_metadata(args.first().map(|a| kind(a)).unwrap_or_default())))
 }
 
 /// DataFusion's `max` (`desc`) or `min`, with the types whose order differs taken over.
