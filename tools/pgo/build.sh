@@ -1,7 +1,7 @@
 #!/bin/bash
 # build.sh count COMMAND… | use PROFILE COMMAND…: a cargo command of the dist profile (ADR-110), building either the
 # program that counts what runs, which tools/pgo/train.py puts to work, or the shipped one from the profile that came of it.
-# Both name every function alike whatever the platform and the flags (wrap.rs), so one profile serves them all (ADR-133).
+# Both name every function alike whatever the platform and the flags (wrap.rs), so one profile serves several (ADR-133).
 set -euo pipefail
 how=$1 here=$(pwd -W 2> /dev/null || pwd) # (`-W`: a path as rustc knows it, in Windows' bash)
 shift
