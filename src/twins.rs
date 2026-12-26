@@ -78,11 +78,10 @@ fn unnamed(sql: &str) -> bool {
     })
 }
 
-/// A table's whole name, its schema said: `public.orders` of `orders` (`pg_temp.orders` of one of the session's own); without its
-/// database where that is `here`.
+/// A table's whole name, its schema said: `public.orders` of `orders`; without its database where that is `here`.
 fn whole(name: &[String], here: &str) -> Vec<String> {
     match name {
-        [one] => vec![if crate::temp::holds(one) { crate::text::TEMP } else { PUBLIC }.to_string(), one.clone()],
+        [one] => vec![PUBLIC.to_string(), one.clone()],
         [db, rest @ ..] if rest.len() > 1 && db == here => rest.to_vec(),
         _ => name.to_vec(),
     }
@@ -90,26 +89,19 @@ fn whole(name: &[String], here: &str) -> Vec<String> {
 
 /// An item of a FROM: its name as it is written (its alias, where it has one; nothing where it has no name), a table's whole name where
 /// that is one, and the alias it is given here. `within`: a subquery with no name, by its place among them, and what it reads, whose
-/// names the planner keeps. `target`: the table a statement writes, which the plan of its rows calls by the last part of its name
-/// alone (`change::merge_from`), so that `DELETE FROM public.b USING s.b WHERE public.b.k = s.b.k` deleted every row.
+/// names the planner keeps.
 #[derive(Clone)]
 struct Item {
     written: Vec<String>,
     table: Option<Vec<String>>,
     to: Option<Ident>,
     within: Option<(usize, Vec<Item>)>,
-    target: bool,
 }
 
 impl Item {
     /// Whether the planner takes `said` for this item's: the parts that both have are alike.
     fn taken(&self, said: &[String]) -> bool {
         !self.written.is_empty() && !said.is_empty() && self.written.iter().rev().zip(said.iter().rev()).all(|(a, b)| a == b)
-    }
-
-    /// Whether the planner takes `other`, an item of the same FROM (`here`) or of an outer query's, for this one.
-    fn beside(&self, other: &Item, here: bool) -> bool {
-        self.taken(&other.written) || here && (self.target || other.target) && !self.written.is_empty() && self.written.last() == other.written.last()
     }
 
     fn shown(&self) -> String { self.table.as_ref().unwrap_or(&self.written).join(".") }
@@ -138,11 +130,27 @@ struct Walk<'a> {
     read: BTreeSet<usize>,
     writes: Option<Given>,
     refused: Option<anyhow::Error>,
+    /// The table that the UPDATE or DELETE about the walk writes by an alias of its own (`written`), by its whole name.
+    aliased: Option<Vec<String>>,
+}
+
+/// The table that an UPDATE, a DELETE or a MERGE writes, by its name, and whether by an alias too. The plan of its rows calls it by the
+/// last part of that name alone (`change::merge_from`), as it does an UPDATE's or a DELETE's that has an alias, which is taken off
+/// (`friendly::unalias`).
+fn written(s: &Statement) -> Option<(Vec<String>, bool)> {
+    let (table, off) = match s {
+        Statement::Update(u) => (&u.table.relation, true),
+        Statement::Delete(Delete { from: FromTable::WithFromKeyword(list) | FromTable::WithoutKeyword(list), .. }) => (&list.first()?.relation, true),
+        Statement::Merge(m) => (&m.table, false),
+        _ => return None,
+    };
+    let TableFactor::Table { name, alias, .. } = table else { return None };
+    (off || alias.is_none()).then_some((crate::star_names::parts(name)?, alias.is_some()))
 }
 
 /// Gives each table of `stmt` that may be taken for another an alias of its own. Whether any was given one.
 pub(crate) fn apart(stmt: &mut Statement, here: &str) -> Result<bool> {
-    let mut walk = Walk { here, state: State { ctes: vec![], scopes: vec![] }, items: vec![], unnamed: 0, inside: vec![], twins: BTreeSet::new(), names: BTreeSet::new(), read: BTreeSet::new(), writes: None, refused: None };
+    let mut walk = Walk { here, state: State { ctes: vec![], scopes: vec![] }, items: vec![], unnamed: 0, inside: vec![], twins: BTreeSet::new(), names: BTreeSet::new(), read: BTreeSet::new(), writes: None, refused: None, aliased: None };
     walk.statement(stmt);
     if let Some(e) = walk.refused {
         return Err(e);
@@ -158,11 +166,8 @@ pub(crate) fn apart(stmt: &mut Statement, here: &str) -> Result<bool> {
 }
 
 impl Walk<'_> {
-    /// `shown` is what an UPDATE, a DELETE or a MERGE writes.
-    fn target(&mut self, shown: &mut [Item]) {
-        if let Some(first) = shown.first_mut() {
-            first.target = true;
-        }
+    /// The table that an UPDATE, a DELETE or a MERGE writes has been walked.
+    fn keep(&mut self) {
         if let Some(w) = &mut self.writes {
             w.kept = w.given.len();
         }
@@ -170,12 +175,14 @@ impl Walk<'_> {
 
     /// Walks a statement: what an UPDATE, a DELETE or a MERGE reads, then all that reads it.
     fn statement(&mut self, s: &mut Statement) {
+        let written = written(s).map(|(name, aliased)| (whole(&name, self.here), aliased));
+        let aliased = std::mem::replace(&mut self.aliased, written.clone().and_then(|(table, aliased)| aliased.then_some(table)));
         let mut shown = vec![];
         // (their FROMs are walked here, and are out of the way of the walk of the rest)
         let taken = match s {
             Statement::Update(u) => {
                 shown = self.joined(&mut u.table, &[]);
-                self.target(&mut shown);
+                self.keep();
                 match &mut u.from {
                     Some(UpdateTableFromKind::BeforeSet(list) | UpdateTableFromKind::AfterSet(list)) => self.from(list, &mut shown),
                     None => vec![],
@@ -184,12 +191,12 @@ impl Walk<'_> {
             Statement::Delete(d) => {
                 let (FromTable::WithFromKeyword(list) | FromTable::WithoutKeyword(list)) = &mut d.from;
                 *list = self.from(list, &mut shown);
-                self.target(&mut shown);
+                self.keep();
                 d.using.as_mut().map_or(vec![], |list| self.from(list, &mut shown))
             }
             Statement::Merge(m) => {
                 shown = self.factor(&mut m.table, &[]);
-                self.target(&mut shown);
+                self.keep();
                 shown.extend(self.factor(&mut m.source, &[]));
                 vec![]
             }
@@ -210,6 +217,9 @@ impl Walk<'_> {
             _ => vec![],
         };
         let source = if let Statement::Insert(i) = s { i.source.take() } else { None };
+        if let Some((table, false)) = &written {
+            self.alike(&shown, table);
+        }
         self.scope(shown);
         if let Statement::Update(Update { returning: Some(r), .. }) | Statement::Delete(Delete { returning: Some(r), .. }) = s {
             self.stars(r);
@@ -231,6 +241,14 @@ impl Walk<'_> {
             Statement::Insert(i) => i.source = source,
             _ => {}
         }
+        self.aliased = aliased;
+    }
+
+    /// Those of `items` that say their schema and end in the name of `written`, the table a statement writes, are each to have an alias, or
+    /// a column of theirs would be read as that table's: `DELETE FROM public.b USING s.b WHERE public.b.k = s.b.k` deleted every row.
+    fn alike(&mut self, items: &[Item], written: &[String]) {
+        let others = items.iter().filter(|i| i.written.len() > 1).filter_map(|i| i.table.as_ref()).filter(|t| t.last() == written.last() && *t != written);
+        self.twins.extend(others.cloned());
     }
 
     /// Takes a FROM, walked from the left, and adds its items to those `shown` before it.
@@ -260,7 +278,7 @@ impl Walk<'_> {
     }
 
     fn item_of(&mut self, written: Vec<String>, table: Option<Vec<String>>, to: Option<Ident>) -> Item {
-        let item = Item { written, table, to, within: None, target: false };
+        let item = Item { written, table, to, within: None };
         self.items.push(item.clone());
         item
     }
@@ -269,6 +287,9 @@ impl Walk<'_> {
     /// planner would take for one another are kept in `twins` and `names`.
     fn scope(&mut self, shown: Vec<Item>) {
         if self.writes.is_none() {
+            if let Some(table) = self.aliased.clone() {
+                self.alike(&shown, &table);
+            }
             for (at, one) in shown.iter().enumerate() {
                 let beside = shown[..at].iter().map(|o| (o, true)).chain(self.state.scopes.iter().flatten().map(|o| (o, false)));
                 for (other, here) in beside {
@@ -276,7 +297,7 @@ impl Walk<'_> {
                         let (at, within) = a.within.as_ref()?;
                         (here || within.iter().any(|w| w.taken(&b.written))).then_some(*at)
                     }));
-                    if one.written.len().max(other.written.len()) < 2 || !one.beside(other, here) {
+                    if one.written.len().max(other.written.len()) < 2 || !one.taken(&other.written) {
                         continue;
                     }
                     if one.table != other.table {
@@ -328,7 +349,9 @@ impl Walk<'_> {
         if let Some((n, item)) = &found {
             // (`public.b.k`, where a nearer FROM has another by the name of b)
             let nearer = self.state.scopes.iter().rev().take_while(|from| !from.iter().any(|i| i.table == item.table && i.written == item.written));
-            if *n > item.written.len() && nearer.flatten().any(|i| i.taken(&said[..*n])) {
+            // (or where the statement writes a `b` by an alias, which `friendly::unalias` tells from this one by its last part alone)
+            let beside = !star && *n > 1 && self.aliased.as_ref().is_some_and(|t| t.last() == item.written.last());
+            if beside || *n > item.written.len() && nearer.flatten().any(|i| i.taken(&said[..*n])) {
                 self.twins.extend(item.table.clone());
             }
         } else {
@@ -434,7 +457,7 @@ impl crate::friendly::Names for Walk<'_> {
 impl Scopes for Walk<'_> {
     type Shown = Item;
     fn state(&mut self) -> &mut State<Item> { &mut self.state }
-    fn untold(&self) -> Item { Item { written: vec![], table: None, to: None, within: None, target: false } }
+    fn untold(&self) -> Item { Item { written: vec![], table: None, to: None, within: None } }
     fn changed(&mut self) {}
     fn sees_before(&self) -> bool { true } // (one that says no LATERAL may read what is before it too: `lateral.rs`)
     fn cte(&mut self, alias: &TableAlias, _: Option<Vec<Col>>) { self.state.ctes.push((ident(&alias.name), None)); }
@@ -521,12 +544,24 @@ mod tests {
         ("DELETE FROM b USING s.b WHERE public.b.k = s.b.k RETURNING s.b.*", "DELETE FROM b USING s.b AS s_b WHERE b.k = s_b.k RETURNING s_b.*"),
         ("SELECT * FROM b, s.b", "SELECT * FROM b, s.b AS s_b"),
         // (a write's table is known by the last part of its name, and so is told from another of as many parts)
-        ("DELETE FROM public.b USING s.b WHERE public.b.k = s.b.k", "DELETE FROM public.b AS public_b USING s.b WHERE public_b.k = s.b.k"),
-        ("UPDATE r.b SET w = s.b.w FROM s.b WHERE r.b.k = s.b.k RETURNING r.b.*", "UPDATE r.b AS r_b SET w = s.b.w FROM s.b WHERE r_b.k = s.b.k RETURNING r_b.*"),
+        ("DELETE FROM public.b USING s.b WHERE public.b.k = s.b.k", "DELETE FROM public.b USING s.b AS s_b WHERE public.b.k = s_b.k"),
+        ("DELETE FROM pondra.r.b USING pondra.s.b WHERE pondra.r.b.k = pondra.s.b.k", "DELETE FROM pondra.r.b USING pondra.s.b AS s_b WHERE pondra.r.b.k = s_b.k"),
+        ("DELETE FROM r.b USING s.b, public.b WHERE r.b.k = s.b.k AND public.b.k = s.b.k", "DELETE FROM r.b USING s.b AS s_b, public.b AS public_b WHERE r.b.k = s_b.k AND public_b.k = s_b.k"),
+        ("DELETE FROM r.b USING s.b, b WHERE r.b.k = s.b.k AND public.b.k = s.b.k", "DELETE FROM r.b AS r_b USING s.b AS s_b, b WHERE r_b.k = s_b.k AND b.k = s_b.k"),
+        ("UPDATE r.b SET w = s.b.w FROM s.b WHERE r.b.k = s.b.k RETURNING r.b.*, s.b.w", "UPDATE r.b SET w = s_b.w FROM s.b AS s_b WHERE r.b.k = s_b.k RETURNING r.b.*, s_b.w"),
+        // (its alias is taken off, so what else has the table's name needs one wherever it is)
+        ("DELETE FROM r.b AS x USING s.b, public.b WHERE x.k = s.b.k", "DELETE FROM r.b AS x USING s.b AS s_b, public.b AS public_b WHERE x.k = s_b.k"),
+        ("UPDATE r.b AS x SET w = 1 WHERE x.k IN (SELECT pondra.s.b.k FROM pondra.s.b)", "UPDATE r.b AS x SET w = 1 WHERE x.k IN (SELECT s_b.k FROM pondra.s.b AS s_b)"),
+        ("DELETE FROM b AS x USING s.c WHERE x.k = s.c.k AND EXISTS (SELECT 1 FROM b WHERE public.b.k = x.w)", "DELETE FROM b AS x USING s.c WHERE x.k = s.c.k AND EXISTS (SELECT 1 FROM b AS public_b WHERE public_b.k = x.w)"),
+        ("DELETE FROM r.b AS x WHERE EXISTS (SELECT 1 FROM r.b WHERE r.b.k > x.k)", "DELETE FROM r.b AS x WHERE EXISTS (SELECT 1 FROM r.b AS r_b WHERE r_b.k > x.k)"),
+        ("DELETE FROM r.b AS x WHERE EXISTS (SELECT 1 FROM r.b WHERE b.k > x.k)", ""),
+        ("DELETE FROM b AS x USING b WHERE b.k = x.k", ""),
+        ("DELETE FROM r.b WHERE r.b.k IN (SELECT s.b.k FROM s.b)", ""),
         (
             "MERGE INTO public.b USING s.b ON public.b.k = s.b.k WHEN MATCHED THEN UPDATE SET w = s.b.w",
-            "MERGE INTO public.b AS public_b USING s.b ON public_b.k = s.b.k WHEN MATCHED THEN UPDATE SET w = s.b.w",
+            "MERGE INTO public.b USING s.b AS s_b ON public.b.k = s_b.k WHEN MATCHED THEN UPDATE SET w = s_b.w",
         ),
+        ("MERGE INTO public.b AS x USING s.b ON x.k = s.b.k WHEN MATCHED THEN DELETE", ""),
         ("DELETE FROM public.b USING s.c WHERE public.b.k = s.c.k", ""),
         // (a subquery with no name has its tables' names)
         ("SELECT * FROM (SELECT * FROM b) JOIN s.b USING (k)", "SELECT * FROM (SELECT * FROM b) AS unnamed_subquery JOIN s.b USING(k)"),
