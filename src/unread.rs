@@ -14,10 +14,11 @@
 use crate::clock::Instant;
 use crate::in_turn::{trues, turned, InTurn, Kept, Term};
 use crate::kept_keys::{Asks, Lookups};
+use crate::left_out::LeftOut;
 use crate::narrow::{compared, wide, Base};
 use crate::shown::{each, in_place, Runs, ShownExec};
 use crate::undecided::may_fail;
-use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, Scalar, UInt32Array};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, RecordBatch, RecordBatchOptions, Scalar, UInt32Array};
 use datafusion::arrow::buffer::BooleanBuffer;
 #[cfg(feature = "lake")]
 use datafusion::arrow::compute::kernels::cmp::{eq, gt, gt_eq, lt, lt_eq, neq};
@@ -65,11 +66,15 @@ impl Cell {
 
     /// The rows, `at` or all, whose value compares so with `than`, where that is told from how it is held (`narrow::compared`).
     fn compared(&self, at: Option<&UInt32Array>, op: Operator, than: &ArrayRef) -> Result<Option<BooleanBuffer>> {
-        if matches!(self.from, Base::Itself) {
+        if matches!(self.from, Base::Itself) && self.of != DataType::Boolean {
             return Ok(None);
         }
         let some = at.map(|at| take(&self.array, at, None)).transpose()?;
-        Ok(compared(some.as_ref().unwrap_or(&self.array), &self.of, self.from, op, than))
+        let held = some.as_ref().unwrap_or(&self.array);
+        Ok(match (held.as_boolean_opt(), than.as_boolean_opt()) {
+            (Some(held), Some(than)) => flags(held, op, than.value(0)),
+            _ => compared(held, &self.of, self.from, op, than),
+        })
     }
 
     /// The rows whose value, no NULL, compares so with `value`, one of the column's type: told from how the column is held
@@ -91,6 +96,17 @@ impl Cell {
         let is = by(&self.read(None)?, &Scalar::new(value))?;
         trues(ColumnarValue::from(Arc::new(is) as ArrayRef), self.array.len())
     }
+}
+
+/// The rows of a BOOLEAN that compare so with `than`, 64 at once: Arrow's kernel makes a byte's work of each row, a third of a sum
+/// over a keyed table, whose every scan asks `_deleted IS DISTINCT FROM true`.
+fn flags(held: &BooleanArray, op: Operator, than: bool) -> Option<BooleanBuffer> {
+    if !matches!(op, Operator::Eq | Operator::NotEq | Operator::IsDistinctFrom | Operator::IsNotDistinctFrom) {
+        return None;
+    }
+    let is = if than != (op == Operator::NotEq) { held.values().clone() } else { !held.values() };
+    let is = held.nulls().map_or_else(|| is.clone(), |valid| &is & valid.inner()); // (a null compares with neither)
+    Some(if op == Operator::IsDistinctFrom { !&is } else { is })
 }
 
 /// A batch's columns as they are held (the module's doc), and its rows.
@@ -159,7 +175,7 @@ impl Unread {
 }
 
 /// The batches of a scan's partition, as they are held.
-pub(crate) type Batches = Box<dyn Iterator<Item = Unread> + Send>;
+pub(crate) type Batches = Box<dyn Iterator<Item = Result<Unread>> + Send>;
 
 /// The batches a step takes in one go before it lets the other tasks on its thread run.
 pub(crate) const TURN: usize = 64;
@@ -170,7 +186,11 @@ pub(crate) const TURN: usize = 64;
 fn held(plan: &Arc<dyn ExecutionPlan>, p: usize, ctx: &TaskContext) -> Option<(Batches, Lookups)> {
     let most = ctx.session_config().batch_size();
     let (batches, keys) = crate::hot::unread(plan, p)?;
-    Some((Box::new(batches.flat_map(move |b| b.split(most))), keys))
+    let split = move |b: Result<Unread>| {
+        let (b, e) = b.map_or_else(|e| (None, Some(Err(e))), |b| (Some(b), None));
+        b.into_iter().flat_map(move |b| b.split(most)).map(Ok).chain(e)
+    };
+    Some((Box::new(batches.flat_map(split)), keys))
 }
 #[cfg(not(feature = "lake"))]
 fn held(_: &Arc<dyn ExecutionPlan>, _: usize, _: &TaskContext) -> Option<(Batches, Lookups)> { None }
@@ -187,6 +207,19 @@ fn holds(_: &Arc<dyn ExecutionPlan>) -> bool { false }
 pub(crate) fn asked(plan: &Arc<dyn ExecutionPlan>, column: usize, join: &Asks) -> Option<Arc<dyn ExecutionPlan>> { crate::hot::asked(plan, column, join) }
 #[cfg(not(feature = "lake"))]
 pub(crate) fn asked(_: &Arc<dyn ExecutionPlan>, _: usize, _: &Asks) -> Option<Arc<dyn ExecutionPlan>> { None }
+
+/// `plan` as a scan of hot columns that leaves out the rows whose key, its `column`, is one of `out` (`left_out`); None for
+/// another step.
+#[cfg(feature = "lake")]
+pub(crate) fn leaving(plan: &Arc<dyn ExecutionPlan>, column: usize, out: &Arc<LeftOut>) -> Option<Arc<dyn ExecutionPlan>> { crate::hot::leaving(plan, column, out) }
+#[cfg(not(feature = "lake"))]
+pub(crate) fn leaving(_: &Arc<dyn ExecutionPlan>, _: usize, _: &Arc<LeftOut>) -> Option<Arc<dyn ExecutionPlan>> { None }
+
+/// `plan` where it is a scan that does so.
+#[cfg(feature = "lake")]
+pub(crate) fn leaves(plan: &Arc<dyn ExecutionPlan>, column: usize, out: &Arc<LeftOut>) -> Option<Arc<dyn ExecutionPlan>> { crate::hot::leaves(plan, column, out).then(|| plan.clone()) }
+#[cfg(not(feature = "lake"))]
+pub(crate) fn leaves(_: &Arc<dyn ExecutionPlan>, _: usize, _: &Arc<LeftOut>) -> Option<Arc<dyn ExecutionPlan>> { None }
 
 /// A plan's batches, some or all of their columns unread.
 pub(crate) type Rows = Pin<Box<dyn Stream<Item = Result<Unread>> + Send>>;
@@ -205,8 +238,11 @@ pub(crate) fn stream(plan: &Arc<dyn ExecutionPlan>, p: usize, ctx: Arc<TaskConte
             return Poll::Pending;
         }
         let Some(b) = batches.next() else { return Poll::Ready(None) };
-        let kept = keys.cut(&b, Kept::All);
-        match b.kept(kept, None) {
+        let cut = |b: Unread| {
+            let kept = keys.cut(&b, Kept::All);
+            b.kept(kept, None)
+        };
+        match b.and_then(cut) {
             Ok(b) if b.rows == 0 => {}
             b => return Poll::Ready(Some(b)),
         }
@@ -339,10 +375,10 @@ impl Sift {
                 return Poll::Pending;
             }
             let more = match batches.next() {
-                Some(b) => {
+                Some(b) => b.and_then(|b| {
                     let read = b.rows;
                     cut(b).and_then(|b| self.push(b, read))
-                }
+                }),
                 None => Ok(false),
             };
             match more {
@@ -490,7 +526,7 @@ pub(crate) mod tests {
     fn a_batch_nothing_is_dropped_from_is_not_copied() {
         let batch = |from: i64| RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from_iter_values(from..from + 1000)) as ArrayRef)]).unwrap();
         let all: Vec<RecordBatch> = (0..5).map(|b| batch(b * 1000)).collect();
-        let mut sift = Sift::new(Box::new(all.clone().into_iter().map(Unread::from)), all[0].schema(), 1000, None);
+        let mut sift = Sift::new(Box::new(all.clone().into_iter().map(|b| Ok(Unread::from(b)))), all[0].schema(), 1000, None);
         let mut n = 0;
         let mut cut = |b: Unread| {
             n += 1;
@@ -584,6 +620,28 @@ pub(crate) mod tests {
             let schema = Arc::new(b.schema().project(&[3, 1]).unwrap());
             let expected: Vec<ArrayRef> = [3, 1].iter().map(|&c| take(b.column(c), &rows, None).unwrap()).collect();
             assert_eq!(some.whole(&schema).unwrap(), RecordBatch::try_new(schema, expected).unwrap());
+        }
+    }
+
+    /// A BOOLEAN compared with a constant 64 rows at once says what Arrow says of each row, nulls and a batch's part too.
+    #[test]
+    fn a_boolean_is_compared_as_arrow_compares_it() {
+        use datafusion::arrow::compute::kernels::cmp::{distinct, not_distinct};
+        let some = BooleanArray::from_iter((0..200).map(|i| (i % 7 != 0).then_some(i % 3 == 0)));
+        let all = BooleanArray::from_iter((0..200).map(|i| Some(i % 5 == 0)));
+        for of in [some.slice(3, 150), all.slice(1, 70), some, all.slice(0, 0)] {
+            for than in [true, false] {
+                let value = BooleanArray::from(vec![than]);
+                let value = Scalar::new(&value);
+                let kernels: [(Operator, fn(&dyn datafusion::arrow::array::Datum, &dyn datafusion::arrow::array::Datum) -> _); 4] =
+                    [(Operator::Eq, eq), (Operator::NotEq, neq), (Operator::IsDistinctFrom, distinct), (Operator::IsNotDistinctFrom, not_distinct)];
+                for (op, kernel) in kernels {
+                    let want: BooleanArray = kernel(&of, &value).unwrap();
+                    let want: Vec<bool> = want.iter().map(|b| b.unwrap_or(false)).collect();
+                    assert_eq!(flags(&of, op, than).unwrap().iter().collect::<Vec<_>>(), want, "{op} {than}");
+                }
+                assert!(flags(&of, Operator::Lt, than).is_none());
+            }
         }
     }
 

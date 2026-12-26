@@ -1,0 +1,511 @@
+//! A join that leaves rows out by their key, run as a look at the keys alone.
+//!
+//! A query of a table with a primary key reads its newest rows: those of the log, and those of its files whose key no newer
+//! row has. The second is a join (`HashJoinExec`, `RightAnti`) of the whole table with the few keys that came since, and at a
+//! thousand of them it cost a sum over 4 million rows three times the sum itself: each key made wide, hashed and looked up,
+//! each batch copied for the row or two it loses, columns nobody reads of it too. `NOT EXISTS (SELECT … WHERE k = t.k)` with
+//! few rows asked for is the same join.
+//!
+//! So where the key is a whole number, such a join reads its build side as before, and keeps its keys least first
+//! (`LeftOut`). Of a batch of the other side it asks which of them lie between the batch's least and greatest key: mostly
+//! none or a few. A batch none lies in goes up as it is, uncopied. A batch in the key's order, as a keyed table's files are,
+//! is searched for each of the few; in any other order each row's key is looked up in a small table of bits first, and only
+//! then among the keys. The rest of the rows go up in slices.
+//!
+//! Where the other side's rows come from columns held in memory, their scan does it (`hot::leaves`), by the ranges it knows of
+//! each batch: the key's column isn't even read where they settle it, and the rest is still narrow. The join then has
+//! nothing left to do for those partitions, and they wait for its keys; any other partition starts at once, and is cut here.
+//!
+//! What the join says beside its key (`__part < __part`: which of a table's files is newer) is settled once for each input of a
+//! union, where that input has one value for all its rows: which build rows count for it. A condition of any other kind, a key
+//! of another type, two keys, a NOT IN: DataFusion's join, as before. A NULL key meets nothing, so its row stays.
+//!
+//! The plan shows the join it was (`shown`). A copy of it over other inputs reads the same build side once with it (`Build`); a
+//! plan run again from the start, as a recursive query's step is each round, is DataFusion's join.
+use crate::in_turn::Kept;
+use crate::kept_keys::{below, column, numbers, told};
+use crate::narrow::Base;
+use crate::nested_rows::ForAll;
+use crate::shown::{Runs, ShownExec};
+use crate::unread::{Cell, Unread};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions};
+use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
+use datafusion::arrow::datatypes::DataType;
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::tree_node::{Transformed, TransformedResult};
+use datafusion::common::{internal_err, JoinSide, JoinType, NullEquality, Result, ScalarValue};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::execution::TaskContext;
+use datafusion::physical_expr::equivalence::AcrossPartitions;
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::buffer::BufferExec;
+use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
+use datafusion::physical_plan::joins::utils::JoinFilter;
+use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::union::UnionExec;
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, PhysicalExpr, SendableRecordBatchStream};
+use futures::{FutureExt, StreamExt, TryStreamExt};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
+
+/// The keys whose rows are left out, once the join has read them. A scan that leaves them out shares them with its join.
+#[derive(Debug, Default)]
+pub(crate) struct LeftOut {
+    keys: OnceLock<Keys>,
+    off: AtomicBool, // (its scan leaves nothing out any more: the join above does)
+}
+
+#[derive(Debug)]
+struct Keys {
+    least_first: Vec<i64>, // (each once)
+    /// For each key a bit, its place the high bits of the key times a big odd number: a row whose bit isn't set has none of them.
+    bits: Vec<u64>,
+    _room: MemoryReservation,
+}
+
+/// The bits for each key, at least: one row in as many has a key's bit and not the key.
+const BITS: usize = 16;
+
+impl Keys {
+    fn new(mut keys: Vec<i64>, room: MemoryReservation) -> Result<Keys> {
+        let words = (keys.len() * BITS / 64).next_power_of_two();
+        room.try_grow(keys.len() * 8 + words * 8)?;
+        keys.sort_unstable();
+        keys.dedup();
+        let mut all = Keys { least_first: keys, bits: vec![0; words], _room: room };
+        for i in 0..all.least_first.len() {
+            let at = all.place(all.least_first[i]);
+            all.bits[at / 64] |= 1 << (at % 64);
+        }
+        Ok(all)
+    }
+
+    fn place(&self, key: i64) -> usize { ((key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - (self.bits.len() * 64).trailing_zeros())) as usize }
+
+    /// The rows of a batch that stay: `held` are their keys less `less`.
+    fn rest<T: Copy + Ord + Into<i64>>(&self, held: &[T], less: i64, nulls: Option<&NullBuffer>, ends: Option<(i64, i64)>) -> Kept {
+        let key = |of: T| Into::<i64>::into(of).wrapping_add(less); // (a null's slot holds any number)
+        let Some(ends) = ends.or_else(|| Some((key(*held.iter().min()?), key(*held.iter().max()?)))) else { return Kept::All };
+        let own = &self.least_first[self.least_first.partition_point(|k| *k < ends.0)..self.least_first.partition_point(|k| *k <= ends.1)];
+        if own.is_empty() {
+            return Kept::All;
+        }
+        let mut stay = vec![u64::MAX; held.len().div_ceil(64)];
+        // (no early end: compared all at once it is a tenth of a nanosecond a row)
+        if nulls.is_none() && held.windows(2).fold(true, |so, two| so & (two[0] <= two[1])) {
+            let mut at = 0;
+            for &k in own {
+                at += before(&held[at..], |of| key(of) < k);
+                while at < held.len() && key(held[at]) == k {
+                    stay[at / 64] &= !(1 << (at % 64));
+                    at += 1;
+                }
+            }
+        } else {
+            let set = |of: T| {
+                let at = self.place(key(of));
+                self.bits[at / 64] >> (at % 64) & 1
+            };
+            for (word, some) in stay.iter_mut().zip(held.chunks(64)) {
+                let mut maybe = some.iter().rev().fold(0, |all, of| all << 1 | set(*of));
+                while maybe != 0 {
+                    let i = maybe.trailing_zeros();
+                    maybe &= maybe - 1;
+                    if own.binary_search(&key(some[i as usize])).is_ok() {
+                        *word &= !(1 << i);
+                    }
+                }
+            }
+        }
+        let mut stay = BooleanBuffer::new(stay.into(), 0, held.len());
+        if let Some(nulls) = nulls {
+            stay = &stay | &!nulls.inner();
+        }
+        if stay.count_set_bits() == held.len() { Kept::All } else { Kept::of(stay) }
+    }
+}
+
+/// How many of `all`, which are in order, come before the first that isn't `so`: looked for in steps that double, as it is near.
+fn before<T: Copy>(all: &[T], so: impl Fn(T) -> bool) -> usize {
+    let mut step = 1;
+    while step < all.len() && so(all[step]) {
+        step *= 2;
+    }
+    let from = step / 2;
+    from + all[from..all.len().min(step + 1)].partition_point(|of| so(*of))
+}
+
+impl LeftOut {
+    /// The rows of a batch that stay, by `key`, its key's column as it is held; `ends`: its least and greatest key, where known.
+    pub(crate) fn rest(&self, key: &Cell, ends: Option<(i64, i64)>) -> Result<Kept> {
+        let Some(keys) = self.keys.get().filter(|_| !self.off()) else { return Ok(Kept::All) };
+        let less = match key.from {
+            Base::Itself => 0,
+            Base::Least(least) => least as i64,
+            Base::Counts { .. } => return internal_err!("a key held as a count of steps"),
+        };
+        let held = key.array.to_data();
+        Ok(numbers!(held, |all| keys.rest(&all[..key.array.len()], less, held.nulls(), ends), return internal_err!("a key of the type {}", key.of)))
+    }
+
+    fn off(&self) -> bool { self.off.load(Relaxed) }
+}
+
+/// The build side of such a join, read once for all its copies.
+#[derive(Debug)]
+struct Build {
+    plan: Arc<dyn ExecutionPlan>,
+    read: ForAll<Arc<Vec<Read>>>,
+}
+
+impl Build {
+    fn of(j: &HashJoinExec) -> Arc<Build> { Arc::new(Build { plan: j.left().clone(), read: ForAll::default() }) }
+}
+
+/// A batch of it: the keys, a NULL none, and the columns the join's condition reads.
+#[derive(Debug)]
+struct Read {
+    keys: Vec<Option<i64>>,
+    beside: RecordBatch,
+    _room: MemoryReservation,
+}
+
+/// One input of the union that the join's other side is, or that side itself.
+#[derive(Debug, Clone)]
+struct Input {
+    partitions: usize,
+    key: usize,                  // (its column's place)
+    given: Arc<[Option<ScalarValue>]>, // the value of each column of the join's condition that is its own: one for all its rows
+    out: Arc<LeftOut>,
+    scans: bool, // (its scans leave them out)
+}
+
+/// How such a join runs (the module's doc).
+#[derive(Debug)]
+struct Without {
+    build: Arc<Build>,
+    inputs: Vec<Input>,
+    ready: ForAll<()>,
+    metrics: ExecutionPlanMetricsSet,
+}
+
+/// `plan`, as such a join.
+fn asked(plan: &Arc<dyn ExecutionPlan>) -> Option<&HashJoinExec> {
+    let j = plan.downcast_ref::<HashJoinExec>()?;
+    let one = j.on().len() == 1 && j.fetch().is_none() && !j.null_aware && j.null_equality() == NullEquality::NullEqualsNothing;
+    let few = *j.join_type() == JoinType::RightAnti && *j.partition_mode() == PartitionMode::CollectLeft && j.left().output_partitioning().partition_count() == 1;
+    (one && few).then_some(j)
+}
+
+/// The inputs of the join's other side, and whether they are read ahead.
+fn inputs(probe: &Arc<dyn ExecutionPlan>) -> (Vec<Arc<dyn ExecutionPlan>>, &Arc<dyn ExecutionPlan>) {
+    let of = if probe.is::<BufferExec>() { probe.children()[0] } else { probe };
+    (of.downcast_ref::<UnionExec>().map_or_else(|| vec![of.clone()], |u| u.inputs().clone()), of)
+}
+
+impl Without {
+    /// How `j` runs so; None where it can't.
+    fn over(j: &HashJoinExec) -> Option<Without> {
+        let [(key, probed)] = j.on() else { return None };
+        let at = column(probed)?;
+        if !told(&key.data_type(&j.left().schema()).ok()?) || !told(j.right().schema().field(at).data_type()) {
+            return None;
+        }
+        let given = |input: &Arc<dyn ExecutionPlan>| {
+            let own = j.filter().into_iter().flat_map(|f| f.column_indices());
+            own.map(|c| match c.side {
+                JoinSide::Right => {
+                    let e = Arc::new(Column::new(input.schema().field(c.index).name(), c.index)) as Arc<dyn PhysicalExpr>;
+                    match input.equivalence_properties().is_expr_constant(&e)? {
+                        AcrossPartitions::Uniform(Some(value)) => Some(Some(value)),
+                        _ => None,
+                    }
+                }
+                _ => Some(None),
+            }).collect::<Option<Vec<_>>>()
+        };
+        let inputs = inputs(j.right()).0;
+        let inputs = inputs.iter().map(|i| Some(Input { partitions: i.output_partitioning().partition_count(), key: at, given: given(i)?.into(), out: Arc::default(), scans: false }));
+        Some(Without { build: Build::of(j), inputs: inputs.collect::<Option<_>>()?, ready: ForAll::default(), metrics: ExecutionPlanMetricsSet::new() })
+    }
+
+    /// Reads the build side and tells each input's keys.
+    fn ready(&self, j: &HashJoinExec, ctx: &Arc<TaskContext>) -> impl Future<Output = Result<()>> + Send + 'static {
+        let (plan, key, filter) = (self.build.plan.clone(), j.on()[0].0.clone(), j.filter().cloned());
+        let beside: Vec<usize> = filter.iter().flat_map(|f| f.column_indices()).filter(|c| c.side == JoinSide::Left).map(|c| c.index).collect();
+        let with = ctx.clone();
+        let read = self.build.read.get(move || async move {
+            let mut rows = plan.execute(0, with.clone())?;
+            let mut all = vec![];
+            while let Some(b) = rows.try_next().await? {
+                let keys = whole(&key.evaluate(&b)?.into_array(b.num_rows())?)?;
+                let beside = b.project(&beside)?;
+                let room = MemoryConsumer::new("KeysLeftOut").register(with.memory_pool());
+                room.try_grow(keys.len() * 16 + beside.get_array_memory_size())?;
+                all.push(Read { keys, beside, _room: room });
+            }
+            Ok(Arc::new(all))
+        }.boxed());
+        let to: Vec<_> = self.inputs.iter().map(|i| (i.given.clone(), i.out.clone())).collect();
+        let pool = ctx.memory_pool().clone();
+        self.ready.get(move || async move {
+            let read = read.await?;
+            for (given, out) in to {
+                let mut keys = vec![];
+                for b in read.iter() {
+                    let counts = filter.as_ref().map(|f| counts(f, &given, &b.beside)).transpose()?;
+                    let mine = b.keys.iter().enumerate().filter(|(i, _)| counts.as_ref().is_none_or(|c| c.value(*i)));
+                    keys.extend(mine.filter_map(|(_, k)| *k));
+                }
+                _ = out.keys.set(Keys::new(keys, MemoryConsumer::new("KeysLeftOut").register(&pool))?); // (a copy of the join may have: the same)
+            }
+            Ok(())
+        }.boxed())
+    }
+}
+
+/// The rows of `beside`, a build side's, that the join's condition is true of beside an input's rows (`given`).
+fn counts(filter: &JoinFilter, given: &[Option<ScalarValue>], beside: &RecordBatch) -> Result<BooleanBuffer> {
+    let n = beside.num_rows();
+    let mut own = beside.columns().iter();
+    let columns = given.iter().map(|value| match value {
+        Some(value) => value.to_array_of_size(n),
+        None => own.next().cloned().map_or_else(|| internal_err!("a condition of more columns than were read"), Ok),
+    });
+    let b = RecordBatch::try_new_with_options(filter.schema().clone(), columns.collect::<Result<_>>()?, &RecordBatchOptions::new().with_row_count(Some(n)))?;
+    let is = filter.expression().evaluate(&b)?.into_array(n)?;
+    let is = is.as_boolean();
+    Ok(is.nulls().map_or_else(|| is.values().clone(), |valid| is.values() & valid.inner()))
+}
+
+/// The whole numbers of an array.
+fn whole(of: &ArrayRef) -> Result<Vec<Option<i64>>> {
+    let held = of.to_data();
+    let nulls = held.nulls();
+    let valid = |i: usize| nulls.is_none_or(|n| n.is_valid(i));
+    Ok(numbers!(held, |all| all[..of.len()].iter().enumerate().map(|(i, &k)| valid(i).then_some(k.into())).collect(), return internal_err!("a key of the type {}", of.data_type())))
+}
+
+impl Runs for Without {
+    /// (Another plan of the same rows: what each input is given stands, and its keys.)
+    fn again(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> {
+        let Some(j) = asked(plan) else { return Ok(None) };
+        let now = inputs(j.right()).0;
+        if now.len() != self.inputs.len() {
+            return Ok(None);
+        }
+        let inputs = now.iter().zip(&self.inputs).map(|(plan, i)| {
+            let scans = below(plan, i.key, &|scan, c| crate::unread::leaves(scan, c, &i.out), true)?.is_some();
+            Ok(Input { partitions: plan.output_partitioning().partition_count(), scans, ..i.clone() })
+        });
+        let build = if Arc::ptr_eq(j.left(), &self.build.plan) { self.build.clone() } else { Build::of(j) };
+        Ok(Some(Arc::new(Without { build, inputs: inputs.collect::<Result<_>>()?, ready: ForAll::default(), metrics: self.metrics.clone() })))
+    }
+
+    /// (Its build side's rows may be others now.)
+    fn reset(&self, _: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> {
+        self.inputs.iter().for_each(|i| i.out.off.store(true, Relaxed));
+        Ok(None)
+    }
+
+    fn execute(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        let Some(j) = shown.downcast_ref::<HashJoinExec>() else { return internal_err!("a join leaves rows out, not {}", shown.name()) };
+        let ready = self.ready(j, &ctx);
+        let mut before = partition;
+        let Some(input) = self.inputs.iter().find(|i| before < i.partitions || { before -= i.partitions; false }) else { return internal_err!("no partition {partition}") };
+        let (key, out) = (input.key, input.out.clone());
+        let columns = j.projection.as_ref().map(|c| c.to_vec());
+        let schema = shown.schema();
+        let time = BaselineMetrics::new(&self.metrics, partition);
+        let scans = input.scans && !out.off();
+        let (probe, to) = (j.right().clone(), schema.clone());
+        // (one whose scan waits for the keys isn't read ahead)
+        let rows = if scans { None } else { Some(probe.execute(partition, ctx.clone())?) };
+        let cut = async move {
+            ready.await?;
+            let rows = match rows {
+                Some(rows) => rows,
+                None => inputs(&probe).1.execute(partition, ctx)?,
+            };
+            Ok::<_, datafusion::common::DataFusionError>(rows.map(move |b| {
+                let _time = time.elapsed_compute().timer();
+                let b = Unread::from(b?);
+                let kept = if scans { Kept::All } else { out.rest(&b.cells[key], None)? };
+                let b = b.kept(kept, columns.as_deref())?.whole(&to)?;
+                time.record_output(b.num_rows());
+                Ok(b)
+            }).try_filter(|b| std::future::ready(b.num_rows() > 0)))
+        };
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, cut.into_stream().try_flatten())))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> { Some(self.metrics.clone_inner()) }
+}
+
+/// Has such joins run so (the module's doc). After the rules that go by where the joins, their filters and their scans are, but
+/// for `best_pages`, which reads one it finds in two runs; and as `kept_keys::KeysInScan`, not on a spread query's slices as they are planned, and on each step's own plan as it runs.
+#[derive(Debug, Default)]
+pub struct LeavesOut {
+    step: bool,
+}
+
+impl LeavesOut {
+    pub fn in_step() -> Self { LeavesOut { step: true } }
+}
+
+impl crate::optimize::PhysicalLooks for LeavesOut {
+    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool { crate::optimize::any_exec(plan, &mut |p| asked(p).is_some()) }
+}
+
+impl PhysicalOptimizerRule for LeavesOut {
+    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        if !self.step && crate::optimize::spread(&plan) {
+            return Ok(plan);
+        }
+        crate::optimize::execs_up(plan, &mut |p| {
+            let Some(j) = asked(&p).filter(|_| ShownExec::as_is(&p)) else { return Ok(Transformed::no(p)) };
+            let (Some(at), (all, of)) = (column(&j.on()[0].1), inputs(j.right())) else { return Ok(Transformed::no(p)) };
+            let Some(runs) = Without::over(j) else { return Ok(Transformed::no(p)) };
+            let now = all.iter().zip(&runs.inputs).map(|(input, i)| {
+                Ok(below(input, at, &|scan, c| crate::unread::leaving(scan, c, &i.out), true)?.unwrap_or_else(|| input.clone()))
+            });
+            let mut now = now.collect::<Result<Vec<_>>>()?;
+            let of = if of.is::<UnionExec>() { replace_children_if_necessary(of.clone(), now)? } else { now.remove(0) };
+            let probe = if j.right().is::<BufferExec>() { replace_children_if_necessary(j.right().clone(), vec![of])? } else { of };
+            let join = replace_children_if_necessary(p.clone(), vec![j.left().clone(), probe])?;
+            let runs = runs.again(&join)?;
+            Ok(Transformed::yes(ShownExec::over(join, runs)))
+        })
+        .data()
+    }
+
+    fn name(&self) -> &str { "leaves_out" }
+
+    fn schema_check(&self) -> bool { true }
+}
+
+#[cfg(all(test, feature = "lake"))]
+mod tests {
+    use super::*;
+    use crate::unread::tests::{held, ran, session_of};
+    use datafusion::arrow::array::{Date32Array, Int16Array, Int32Array, Int64Array, StringArray};
+    use datafusion::prelude::SessionContext;
+
+    /// The keys, as a join told them.
+    fn out(keys: &[i64]) -> LeftOut {
+        let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> = Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+        let out = LeftOut::default();
+        out.keys.set(Keys::new(keys.to_vec(), MemoryConsumer::new("t").register(&pool)).unwrap()).unwrap();
+        out
+    }
+
+    fn picked(kept: Kept, rows: usize) -> Vec<usize> {
+        match kept {
+            Kept::All => (0..rows).collect(),
+            Kept::Some(mask) => mask.set_indices().collect(),
+            Kept::At(at) => at.values().iter().map(|&i| i as usize).collect(),
+        }
+    }
+
+    /// Of a batch in order, in no order, with nulls and with a key on many rows, held wide or narrow, in each type, those rows
+    /// stay whose key isn't one of the keys, whether or not the batch's ends are known.
+    #[test]
+    fn the_rows_that_stay_are_those_of_no_key() {
+        let orders: [(&str, Vec<Option<i64>>); 6] = [
+            ("in order", (0..3000).map(|i| Some(i * 3 - 4000)).collect()),
+            ("in order, each key often", (0..3000).map(|i| Some(i / 40)).collect()),
+            ("in no order", (0..3000).map(|i| Some(i * 7919 % 3001 - 500)).collect()),
+            ("with nulls", (0..3000).map(|i| (i % 5 != 0).then_some(i)).collect()),
+            ("one row", vec![Some(7)]),
+            ("none", vec![]),
+        ];
+        let sets: [Vec<i64>; 6] = [vec![], vec![7], vec![-4000, -1, 0, 1, 2, 4997, i64::MAX, i64::MIN], (0..3000).step_by(2).collect(), (-5000..5000).collect(), vec![7, 7, 100_000]];
+        for (order, rows) in &orders {
+            let arrays: [ArrayRef; 4] = [
+                Arc::new(Int64Array::from(rows.clone())),
+                Arc::new(Int32Array::from_iter(rows.iter().map(|k| k.map(|k| k as i32)))),
+                Arc::new(Int16Array::from_iter(rows.iter().map(|k| k.map(|k| k as i16)))),
+                Arc::new(Date32Array::from_iter(rows.iter().map(|k| k.map(|k| k as i32)))),
+            ];
+            for keys in &sets {
+                let want: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].is_none_or(|k| !keys.contains(&k))).collect();
+                let out = out(keys);
+                let known = rows.iter().flatten().fold(None, |ends: Option<(i64, i64)>, &k| Some(ends.map_or((k, k), |(a, b)| (a.min(k), b.max(k)))));
+                for a in &arrays {
+                    for (cell, ends) in [(Cell::from(a.clone()), None), (Cell::from(a.clone()), known), (held(a.clone()), None), (held(a.clone()), known)] {
+                        let got = picked(out.rest(&cell, ends).unwrap(), rows.len());
+                        assert_eq!(got, want, "{order}, {} as {}, keys {:?}, ends {ends:?}", a.data_type(), cell.array.data_type(), &keys[..keys.len().min(8)]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 40 batches of 1,000 rows of a key `k`, in order, `u` the same numbers in no order, `v`, and a text; `few` keys, `none`
+    /// of them, some with a NULL, and texts.
+    fn session(without: &str) -> SessionContext {
+        let batches: Vec<RecordBatch> = (0..40i64).map(|b| {
+            let of = move || b * 1000..b * 1000 + 1000;
+            let columns: [(&str, ArrayRef); 5] = [
+                ("k", Arc::new(Int64Array::from_iter_values(of()))),
+                ("u", Arc::new(Int64Array::from_iter(of().map(|i| (i % 11 != 0).then_some(i * 7919 % 40_000))))),
+                ("d", Arc::new(Date32Array::from_iter_values(of().map(|i| (i % 900) as i32)))),
+                ("v", Arc::new(Int64Array::from_iter_values(of().map(|i| i % 100)))),
+                ("s", Arc::new(StringArray::from_iter_values(of().map(|i| format!("text {i}"))))),
+            ];
+            RecordBatch::try_from_iter(columns).unwrap()
+        }).collect();
+        let ctx = session_of(&batches, without);
+        let few = RecordBatch::try_from_iter([
+            ("k", Arc::new(Int64Array::from(vec![Some(7), Some(3001), None, Some(39_999), Some(7), Some(50_000)])) as ArrayRef),
+            ("part", Arc::new(Int64Array::from(vec![0, 1, 0, 2, 1, 0])) as ArrayRef),
+            ("i", Arc::new(Int32Array::from(vec![7, 8, 9, 10, 11, 12])) as ArrayRef),
+            ("d", Arc::new(Date32Array::from(vec![1, 2, 3, 899, 900, 901])) as ArrayRef),
+            ("s", Arc::new(StringArray::from(vec!["text 1", "text 2", "x", "y", "z", ""])) as ArrayRef),
+        ]).unwrap();
+        ctx.register_batch("none", few.slice(0, 0)).unwrap();
+        ctx.register_batch("few", few).unwrap();
+        ctx
+    }
+
+    /// Such a join gives the rows DataFusion's gives, over columns held in memory and over rows that come any other way, and
+    /// runs so where it can; the plan reads as it did.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_join_that_leaves_rows_out_gives_the_joins_own_rows() {
+        let (now, plain) = (session(""), session("leaves_out"));
+        let whole = "SELECT count(*), sum(v), min(k), max(u), max(s) FROM t WHERE NOT EXISTS";
+        // (the text, whether it runs so, and in how many of its scans)
+        for (sql, so, scans) in [
+            (format!("{whole} (SELECT 1 FROM few WHERE few.k = t.k)"), true, 1),
+            (format!("{whole} (SELECT 1 FROM few WHERE few.k = t.u)"), true, 1),
+            (format!("{whole} (SELECT 1 FROM few WHERE few.d = t.d)"), true, 1),
+            (format!("{whole} (SELECT 1 FROM few WHERE few.i = t.k)"), true, 1),
+            (format!("{whole} (SELECT 1 FROM none WHERE none.k = t.k)"), true, 1),
+            (format!("{whole} (SELECT 1 FROM t b WHERE b.k = t.k AND b.v < 90)"), true, 1),
+            (format!("{whole} (SELECT 1 FROM few WHERE few.k = t.k) AND v > 50 AND s LIKE '%7'"), true, 1),
+            // (two such joins of one scan)
+            (format!("{whole} (SELECT 1 FROM few WHERE few.k = t.k) AND NOT EXISTS (SELECT 1 FROM few WHERE few.part = t.v)"), true, 2),
+            // (a condition with one value for each input of the union, as a keyed table's files)
+            ("SELECT p, count(*), sum(v) FROM (SELECT k, v, 0 AS p FROM t WHERE v < 9 UNION ALL SELECT k, v, 1 AS p FROM t UNION ALL SELECT k, v, 2 AS p FROM t) x WHERE NOT EXISTS (SELECT 1 FROM few WHERE few.k = x.k AND few.part < x.p) GROUP BY p".into(), true, 3),
+            // (no value for all its rows; another type; two keys; a NOT IN)
+            ("SELECT count(*), sum(v) FROM t WHERE NOT EXISTS (SELECT 1 FROM few WHERE few.k = t.k AND few.part < t.v)".into(), false, 0),
+            (format!("{whole} (SELECT 1 FROM few WHERE few.s = t.s)"), false, 0),
+            (format!("{whole} (SELECT 1 FROM few WHERE few.k = t.k AND few.part = t.v)"), false, 0),
+            ("SELECT count(*) FROM t WHERE k NOT IN (SELECT k FROM few WHERE k IS NOT NULL)".into(), false, 0),
+            // (rows of a join, and rows a step has worked on: no scan of their own)
+            ("SELECT count(*), sum(x.v) FROM (SELECT DISTINCT k + 1 AS k, v FROM t) x WHERE NOT EXISTS (SELECT 1 FROM few WHERE few.k = x.k)".into(), true, 0),
+        ] {
+            let ((plan, rows), (before, want)) = (ran(&now, &sql).await, ran(&plain, &sql).await);
+            assert_eq!(rows, want, "{sql}");
+            let text = |p: &Arc<dyn ExecutionPlan>| datafusion::physical_plan::displayable(p.as_ref()).indent(true).to_string();
+            assert_eq!(text(&plan), text(&before), "{sql}");
+            let said = format!("{plan:?}");
+            assert_eq!(said.contains("Without {"), so, "{sql}\n{}", text(&plan));
+            assert_eq!(said.matches("scans: true").count(), scans, "{sql}\n{}", text(&plan));
+        }
+    }
+}

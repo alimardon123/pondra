@@ -104,8 +104,8 @@ fn way<T>(plan: &Arc<dyn ExecutionPlan>, asked: &dyn Fn(&Arc<dyn ExecutionPlan>)
         None if plan.is::<FilterExec>() || plan.is::<ProjectionExec>() || plan.is::<UnionExec>() || plan.is::<RepartitionExec>() || plan.is::<CoalescePartitionsExec>() || plan.is::<BufferExec>() => 0,
         _ => return None,
     };
-    // (a filter says of each row by itself whether it stays, whichever way it runs)
-    if plan.fetch().is_some() || !(ShownExec::as_is(plan) || plan.is::<FilterExec>()) {
+    // (a filter says of each row by itself whether it stays, whichever way it runs, and so does that join)
+    if plan.fetch().is_some() || !(ShownExec::as_is(plan) || plan.is::<FilterExec>() || plan.is::<HashJoinExec>()) {
         return None;
     }
     plan.children().into_iter().enumerate().skip(from).find_map(|(i, input)| {

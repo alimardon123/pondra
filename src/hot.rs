@@ -33,6 +33,7 @@
 //! after the first few, either way round.
 use crate::store::{DataFile, Lake, Lineage, TableMeta};
 use crate::kept_keys::{KeptKeys, Lookups};
+use crate::left_out::LeftOut;
 use crate::unread::{Cell, Unread};
 use datafusion::datasource::listing::{ListingTable, ListingTableConfig, ListingTableUrl};
 use anyhow::{Context, Result};
@@ -129,6 +130,12 @@ impl Column {
     /// Its `i`-th batch, as it is held.
     fn cell(&self, i: usize) -> Cell { Cell { array: self.arrays[i].clone(), of: self.of.clone(), from: self.from[i] } }
 
+    /// Its `i`-th batch's least and greatest value, whole numbers, where they are known.
+    fn ends(&self, i: usize) -> Option<(i64, i64)> {
+        let ends = self.ranges.as_ref()?;
+        Some((crate::kept_keys::number(&ends[0], i)?, crate::kept_keys::number(&ends[1], i)?))
+    }
+
     /// About its `i`-th batch's greatest value, or its least: its range's, or where it keeps none (floats and text) the greater
     /// of its first and its last row's, or the lesser, which it is where the rows came in the column's order or against it.
     /// (NULL: none known. None: a type a top-N's batches aren't put in order by.)
@@ -219,6 +226,18 @@ impl Held {
 
     /// The i-th batch of the columns `projection` names (indexes into `columns`), as they are held.
     pub(crate) fn batch(&self, projection: &[usize], i: usize) -> Unread { Unread { cells: projection.iter().map(|&c| self.columns[c].cell(i)).collect(), rows: self.rows[i] } }
+
+    /// The same, without the rows left out by their key (`left_out`), a column of the file's each.
+    fn rest(&self, projection: &[usize], i: usize, out: &[(usize, Arc<LeftOut>)]) -> datafusion::error::Result<Unread> {
+        let mut b = self.batch(projection, i);
+        b.cells.extend(out.iter().map(|&(c, _)| self.columns[c].cell(i)));
+        for (at, (c, out)) in out.iter().enumerate() {
+            let stay = out.rest(&b.cells[projection.len() + at], self.columns[*c].ends(i))?;
+            b = b.kept(stay, None)?;
+        }
+        b.cells.truncate(projection.len());
+        Ok(b)
+    }
 
     /// Each of its columns' least and greatest value in each of its batches, where they are known.
     pub(crate) fn ends(&self) -> Vec<Option<crate::scan::Bounds>> { self.columns.iter().map(|c| c.ranges.clone()).collect() }
@@ -1407,6 +1426,8 @@ struct HotSource {
     ran: datafusion::physical_plan::metrics::ExecutionPlanMetricsSet,
     /// The keys of joins above it that it looks its rows up by, which drops them (`kept_keys::KeysInScan`).
     keys: Arc<Vec<Arc<KeptKeys>>>,
+    /// The joins above it that leave rows out by a column of the scan's, which it does for them (`left_out`).
+    out: Arc<Vec<(usize, Arc<LeftOut>)>>,
 }
 
 impl HotSource {
@@ -1430,6 +1451,7 @@ impl HotSource {
             ordered: Default::default(),
             ran: Default::default(),
             keys: Default::default(),
+            out: Default::default(),
         }
     }
 
@@ -1472,8 +1494,8 @@ impl HotSource {
             })
     }
 
-    /// A partition's batches as they are held, but those its filters rule out by their ranges.
-    fn unread(&self, partition: usize) -> impl Iterator<Item = Unread> + Send + use<> {
+    /// A partition's batches as they are held, but those its filters rule out by their ranges, and the rows left out by their key.
+    fn unread(&self, partition: usize) -> impl Iterator<Item = datafusion::error::Result<Unread>> + Send + use<> {
         let list = self.parts[partition].clone();
         let projection = self.projection_indices();
         let files = self.files.clone();
@@ -1499,6 +1521,7 @@ impl HotSource {
             }
             _ => None,
         };
+        let out = self.out.clone();
         let mut at = 0; // (the next batch of the list)
         std::iter::from_fn(move || loop {
             let i = at;
@@ -1507,7 +1530,7 @@ impl HotSource {
             if skip.as_mut().is_some_and(|s| !s.keep(i)) {
                 continue;
             }
-            return Some(files[file as usize].batch(&projection, batch as usize));
+            return Some(files[file as usize].rest(&projection, batch as usize, &out));
         })
     }
 
@@ -1555,7 +1578,8 @@ pub(crate) fn identity(source: &dyn DataSource) -> Option<String> {
     let held: Vec<Vec<usize>> = s.files.iter().map(|f| columns.iter().filter_map(|&c| f.columns.get(c)).map(|c| Arc::as_ptr(c) as usize).collect()).collect();
     let predicate = s.predicate.as_ref().map(|p| p.to_string());
     let keys: Vec<usize> = s.keys.iter().map(|k| Arc::as_ptr(k) as usize).collect(); // (what they drop is their joins')
-    Some(format!("hot {held:?} {:?} {:?} {predicate:?} {keys:?}", s.parts, s.fetch))
+    let out: Vec<(usize, usize)> = s.out.iter().map(|(c, o)| (*c, Arc::as_ptr(o) as usize)).collect();
+    Some(format!("hot {held:?} {:?} {:?} {predicate:?} {keys:?} {out:?}", s.parts, s.fetch))
 }
 
 /// `plan` as a scan of hot columns of which some are held narrow, and which reads all its rows.
@@ -1572,7 +1596,7 @@ pub(crate) fn narrow(plan: &Arc<dyn ExecutionPlan>) -> bool { narrowed(plan).is_
 pub(crate) fn unread(plan: &Arc<dyn ExecutionPlan>, partition: usize) -> Option<(crate::unread::Batches, Lookups)> {
     let s = narrowed(plan)?;
     let output = datafusion::physical_plan::metrics::MetricBuilder::new(&s.ran).output_rows(partition);
-    Some((Box::new(s.unread(partition).inspect(move |b| output.add(b.rows))), s.lookups()))
+    Some((Box::new(s.unread(partition).inspect(move |b| output.add(b.as_ref().map_or(0, |b| b.rows)))), s.lookups()))
 }
 
 /// `plan` as a hot scan that looks up the keys of `join` with its `column`; None for another step, or where it doesn't pay
@@ -1587,6 +1611,20 @@ pub(crate) fn asked(plan: &Arc<dyn ExecutionPlan>, column: usize, join: &crate::
     let (least, span) = s.values(column)?;
     let keys = s.keys.iter().cloned().chain([join.keys(column, least, span, rows)?]).collect();
     Some(DataSourceExec::from_data_source(HotSource { keys: Arc::new(keys), ..s.clone() }))
+}
+
+/// `plan` as a hot scan that leaves out the rows whose `column` is one of `out`; None for another step.
+pub(crate) fn leaving(plan: &Arc<dyn ExecutionPlan>, column: usize, out: &Arc<LeftOut>) -> Option<Arc<dyn ExecutionPlan>> {
+    let s = plan.downcast_ref::<DataSourceExec>()?.data_source().downcast_ref::<HotSource>().filter(|s| s.fetch.is_none())?;
+    let column = *s.projection_indices().get(column)?;
+    let out = s.out.iter().cloned().chain([(column, out.clone())]).collect();
+    Some(DataSourceExec::from_data_source(HotSource { out: Arc::new(out), stats: stats_for(s.parts.len()), ..s.clone() }))
+}
+
+/// Whether `plan` is one.
+pub(crate) fn leaves(plan: &Arc<dyn ExecutionPlan>, column: usize, out: &Arc<LeftOut>) -> bool {
+    let s = plan.downcast_ref::<DataSourceExec>().and_then(|scan| scan.data_source().downcast_ref::<HotSource>()).filter(|s| s.fetch.is_none());
+    s.is_some_and(|s| s.projection_indices().get(column).is_some_and(|column| s.out.iter().any(|(c, of)| c == column && Arc::ptr_eq(of, out))))
 }
 
 /// The filter pushed into a hot scan, as text (`Some(None)`: none); None for a source that isn't one (`chosen::scan`).
@@ -1640,7 +1678,7 @@ impl DataSource for HotSource {
         let projected = self.projected_schema.clone();
         let output = datafusion::physical_plan::metrics::MetricBuilder::new(&self.ran).output_rows(partition);
         let keys = self.lookups();
-        if !keys.0.is_empty() {
+        if !keys.0.is_empty() || !self.out.is_empty() {
             let mut sift = crate::unread::Sift::new(Box::new(self.unread(partition)), projected.clone(), BATCH, None);
             let sifted = futures::stream::poll_fn(move |cx| {
                 let got = sift.poll(cx, &mut |b| {
@@ -1660,7 +1698,7 @@ impl DataSource for HotSource {
             if left == Some(0) {
                 return None;
             }
-            let batch = match b.whole(&projected) {
+            let batch = match b.and_then(|b| b.whole(&projected)) {
                 Ok(batch) => batch,
                 Err(e) => return Some(Err(e)),
             };
@@ -1717,6 +1755,9 @@ impl DataSource for HotSource {
             Some(i) => statistics_of(&self.files, self.parts[i].iter().copied(), &projection),
             None => statistics_of(&self.files, self.parts.iter().flatten().copied(), &projection),
         };
+        if !self.out.is_empty() {
+            s = s.to_inexact(); // (fewer, by the keys its joins have yet to read)
+        }
         let names: Vec<&str> = projection.iter().map(|&i| self.schema.field(i).name().as_str()).collect();
         for (c, name) in s.column_statistics.iter_mut().zip(names) {
             let Some(k) = self.known.get(name) else { continue };
