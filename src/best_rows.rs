@@ -494,12 +494,13 @@ mod tests {
     async fn an_order_against_it_is_given_up() {
         let ctx = session(400_000, 50, 1 << 30).await;
         ctx.sql("SET datafusion.execution.skip_partial_aggregation_probe_rows_threshold = 40000").await.unwrap();
-        for (ranking, order, at_least) in [("row_number", "v DESC", 400_000), ("rank", "v % 2", 1), ("row_number", "v", 0), ("row_number", "o", 0), ("rank", "o", 0)] {
+        for (ranking, order, given_up) in [("row_number", "v DESC", true), ("rank", "v % 2", true), ("row_number", "v", false), ("row_number", "o", false), ("rank", "o", false)] {
             let sql = format!("EXPLAIN ANALYZE SELECT count(*) FROM (SELECT v, {ranking}() OVER (PARTITION BY g ORDER BY {order}) AS r FROM t) WHERE r <= 100");
             let told = datafusion::arrow::util::pretty::pretty_format_batches(&asked(&ctx, &sql).await.1).unwrap().to_string();
             let step = told.lines().find(|l| l.contains("FirstRowsExec: some ")).unwrap_or_else(|| panic!("{told}"));
             let handed = step.split("handed_on=").nth(1).and_then(|n| n.split(|c: char| !c.is_ascii_digit()).next()?.parse::<usize>().ok()).unwrap_or_default();
-            assert!(if at_least == 0 { handed == 0 } else { handed >= at_least }, "{ranking} by {order}: {step}");
+            assert_eq!(handed > 0, given_up, "{ranking} by {order}: {step}");
+            assert!(order != "v DESC" || step.contains("output_rows=400.0 K,"), "untouched: {step}");
         }
     }
 
