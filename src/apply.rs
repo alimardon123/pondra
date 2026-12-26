@@ -209,6 +209,7 @@ pub(crate) struct Project {
     tests: Vec<(String, String)>,
     pub(crate) values: HashMap<String, Value>,
     protect: bool, // (the chosen environment's `protected`: the apply protects the database)
+    pub(crate) asked: String, // (what was asked, in full: `asked`, the plan's id is made of it)
 }
 
 impl Project {
@@ -236,7 +237,16 @@ pub(crate) fn later_object(path: &str) -> Option<&'static str> {
     }
 }
 
+/// What an apply is asked, in full (the plan's `asked`): the files, the environment, prune, and each secret's name and
+/// sha256, never its value. A changed `$value`, test or secret that a migration uses changes it, so the plan shown is the
+/// plan applied. The commit, the tag and the run aren't in it: they say where the project came from, not what it makes.
+pub(crate) fn asked(ask: &Ask) -> Result<String> {
+    let secrets: BTreeMap<&String, String> = ask.secrets.iter().map(|(n, v)| (n, crate::users::sha256(v))).collect();
+    Ok(crate::users::sha256(&serde_json::to_string(&(&ask.files, &ask.env, ask.prune, secrets))?))
+}
+
 pub(crate) fn project(ask: &Ask) -> Result<Project> {
+    let asked = asked(ask)?;
     if let Some((path, what)) = ask.files.keys().find_map(|p| Some((p, later_object(p)?))) {
         return Err(crate::codes::coded("0A000", format!("{path}: {what}; until then a project's objects are .sql files")));
     }
@@ -287,7 +297,7 @@ pub(crate) fn project(ask: &Ask) -> Result<Project> {
     let protect = env.is_some_and(|e| e.protected);
     let mut migrations = of("migrations/");
     migrations.sort_by_cached_key(|(f, _)| order_key(f)); // (the order they run in, and "sorts before" is judged by: `order_key`)
-    Ok(Project { name: toml.project.name, objects: ordered(objects), migrations, seeds: of("seeds/"), tests: of("tests/"), values, protect })
+    Ok(Project { name: toml.project.name, objects: ordered(objects), migrations, seeds: of("seeds/"), tests: of("tests/"), values, protect, asked })
 }
 
 fn first_line(sql: &str) -> String { sql.trim().lines().next().unwrap_or_default().chars().take(80).collect() }
@@ -740,7 +750,8 @@ fn change_of(mark: &str, kind: Kind) -> &'static str {
 
 #[derive(Serialize)]
 pub struct Plan {
-    pub id: String,
+    pub id: String, // (16 hex, for people: `plan_id`)
+    pub asked: String, // (the full sha256 of what was asked: `asked`, kept with a plan that waits)
     pub after: u64, // the apply it follows (0: none)
     pub steps: Vec<Step>,
     pub refused: Vec<String>,
@@ -960,8 +971,15 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
     first.extend(rest);
     let steps = first;
     let objects: BTreeMap<String, String> = p.objects.iter().map(|d| (d.key(), d.print.clone())).collect();
-    let shown = serde_json::to_string(&(&steps, &refused, after))?;
-    Ok(Plan { id: crate::users::sha256(&shown)[..16].to_string(), after, steps, refused, tests: p.tests.len(), objects, new })
+    let id = plan_id(&steps, &refused, after, &p.asked)?;
+    Ok(Plan { id, asked: p.asked.clone(), after, steps, refused, tests: p.tests.len(), objects, new })
+}
+
+/// A plan's id: what it does (its steps and refusals), the apply it follows, and what was asked (`asked`). Two plans that do
+/// the same here but came from a changed value, test or secret have different ids, so an approval of one is not another's.
+pub(crate) fn plan_id(steps: &[Step], refused: &[String], after: u64, asked: &str) -> Result<String> {
+    let shown = serde_json::to_string(&(steps, refused, after, asked))?;
+    Ok(crate::users::sha256(&shown)[..16].to_string())
 }
 
 /// Whether an apply makes a brand-new database for `project`: nothing in its schemas (`Project::holds`)
@@ -1631,6 +1649,38 @@ mod tests {
         let attaches: Vec<&Declared> = p.objects.iter().filter(|d| matches!(d.kind, Kind::Attach)).collect();
         assert_eq!(attaches.len(), 1);
         assert!(attaches[0].sql.ends_with("(READ_ONLY)"), "{}", attaches[0].sql);
+    }
+
+    /// The plan's id covers all that was asked (A1): a changed value, test, secret, prune or environment is another plan,
+    /// so an approval of the one shown never applies another. A plan's id is made of `asked`, so this is what the id is.
+    #[test]
+    fn the_plan_id_covers_all_that_was_asked() {
+        let base = || Ask {
+            files: files(&[("pondra.toml", "[project]\nname = \"sales\"\n"), ("objects/t.sql", "CREATE TABLE t (a INT)"), ("tests/t.sql", "SELECT 1 WHERE false")]),
+            secrets: BTreeMap::from([("crm".to_string(), "one".to_string())]),
+            ..Default::default()
+        };
+        let asked_of = |change: &dyn Fn(&mut Ask)| {
+            let mut ask = base();
+            change(&mut ask);
+            asked(&ask).unwrap()
+        };
+        let same = asked_of(&|_| {});
+        assert_eq!(same, asked_of(&|_| {}), "the same ask is the same");
+        let moved = [
+            asked_of(&|a| { a.files.insert("pondra.toml".into(), "[project]\nname = \"sales\"\n[env.prod]\nvalues = { min = 2 }\n".into()); }),
+            asked_of(&|a| { a.files.insert("tests/t.sql".into(), "SELECT 2 WHERE false".into()); }),
+            asked_of(&|a| { a.secrets.insert("crm".into(), "two".into()); }),
+            asked_of(&|a| a.prune = true),
+            asked_of(&|a| a.env = Some("prod".into())),
+        ];
+        for (i, m) in moved.iter().enumerate() {
+            assert_ne!(*m, same, "change {i} moves what was asked");
+        }
+        // the id is made of it: the same steps and refusals, another ask, another id
+        assert_ne!(plan_id(&[], &[], 0, &same).unwrap(), plan_id(&[], &[], 0, &moved[0]).unwrap());
+        assert_eq!(plan_id(&[], &[], 0, &same).unwrap().len(), 16, "a short id for people");
+        assert_eq!(same.len(), 64, "the full sha256 is kept with a plan that waits");
     }
 
     #[test]
