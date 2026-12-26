@@ -125,8 +125,8 @@ def main():
             print(f"only {free_gb():.1f} GB of memory is free: the build may take {MOST_GB}, and the kernel stops what is too much", file=sys.stderr)
         if a.program:
             return shutil.copy(built(["build", "--release", "-p", "pondra", "--bin", "pondra", "--config", UNITS]), a.program)
-        crate = f"pondra-{a.crate}" if a.crate else "pondra"
-        tests = built(["test", "--lib", "--no-run", "-p", crate], CARGO_PROFILE_DEV_DEBUG="0")
+        crate = [f"pondra-{a.crate}", "--features", "doors"] if a.crate else ["pondra"]  # (a floor as the program has it)
+        tests = built(["test", "--lib", "--no-run", "-p", *crate], CARGO_PROFILE_DEV_DEBUG="0")
         if a.names or a.all or theirs:
             run(tests, os.path.join(TREE, a.crate or ""), a.names, theirs)
 

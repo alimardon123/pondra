@@ -21,7 +21,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    huge (THP `always`, GitHub's runners), the kernel joined each 2 MB range jemalloc had given back all but a page
    of into a huge page again, and a node held 120–250 MB more than jemalloc counted over five hours
    (`reviews/soak-heap-33e136c.md`). And it keeps an arena a core (`narenas_ratio:1`), not four: the free pages of a
-   load's buffers were kept once in each. An allocator
+   load's buffers were kept once in each. A zeroed block from 16 KB up it clears by a `memset` (`jemalloc::Cleared`): the
+   kernel, which jemalloc leaves that to, does it a page at a time, twice where a page is read before it is written, and
+   stops every core at each (`a_big_zeroed_block_has_its_pages`). An allocator
    change shows TPC-H, TPC-DS and `harness.py memory` before and after. `harness.py memory`: "its own memory
    levels off…" fails on mimalloc, "jemalloc keeps its pages off huge pages" without `thp:never`, and "an arena a core" without
    `narenas_ratio:1`.

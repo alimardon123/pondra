@@ -283,8 +283,7 @@ fn grant(w: &mut Words, grant: bool) -> Result<Change> {
 
 /// A share's or recipient's name: letters, digits and _, as Delta Sharing's paths carry it.
 fn plain(name: &str) -> Result<String> {
-    ensure!(!name.is_empty() && name.len() <= 63 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !name.starts_with(|c: char| c.is_ascii_digit()),
-        "{name}: a share's or recipient's name is letters, digits and _, at most 63");
+    ensure!(!name.is_empty() && name.len() <= 63 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !name.starts_with(|c: char| c.is_ascii_digit()), crate::codes::coded("42602", format!("{name}: a share's or recipient's name is letters, digits and _, at most 63")));
     Ok(name.to_string())
 }
 
@@ -386,7 +385,7 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
             *endpoint = self::endpoint(lake);
         }
     }
-    let must = |name: &str, s: Option<Share>| s.ok_or_else(|| anyhow!("no share {name} (CREATE SHARE {name})"));
+    let must = |name: &str, s: Option<Share>| s.ok_or_else(|| crate::codes::coded("42704", format!("no share {name} (CREATE SHARE {name})")));
     let put = |name: &str, s: &Share| (share_key(name), json(s));
     Ok(match c {
         Change::CreateShare { name, comment, if_not_exists } => {
@@ -400,7 +399,7 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
         }
         Change::DropShare { name, if_exists } => {
             if share(lake, &name).await?.is_none() {
-                ensure!(if_exists, "no share {name}");
+                ensure!(if_exists, crate::codes::coded("42704", format!("no share {name}")));
                 return Ok(j!({"share": name, "dropped": false}));
             }
             lake.cat.commit(vec![], &[share_key(&name)]).await?;
@@ -415,7 +414,7 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
             };
             crate::ddl::check(&schema)?;
             crate::ddl::check(&as_table)?;
-            ensure!(!s.tables.iter().any(|x| x.schema == schema && x.name == as_table), "share {name} already has a table {schema}.{as_table} (ALTER SHARE {name} REMOVE TABLE {schema}.{as_table})");
+            ensure!(!s.tables.iter().any(|x| x.schema == schema && x.name == as_table), crate::codes::coded("42710", format!("share {name} already has a table {schema}.{as_table} (ALTER SHARE {name} REMOVE TABLE {schema}.{as_table})")));
             let partitions = partitions_of(&t, &meta, partitions)?;
             let mut puts = vec![];
             // (the door serves a table from its record, as a recipient asks, with nothing written, its past versions from
@@ -466,7 +465,7 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
             j!({"recipient": name, "profile": profile(&endpoint, &token, r.expires_ms)}) // (shown this once: only its hash is kept)
         }
         Change::RotateToken { name, expires_secs, endpoint } => {
-            let mut r = lake.cat.get::<Recipient>(&recipient_key(&name)).await?.with_context(|| format!("no recipient {name}"))?;
+            let mut r = lake.cat.get::<Recipient>(&recipient_key(&name)).await?.ok_or_else(|| crate::codes::coded("42704", format!("no recipient {name}")))?;
             let now = crate::log::now_ms();
             let life = expires_secs.map(|s| s * 1000).or(r.expires_ms.map(|e| e.saturating_sub(r.created_ms))); // (as long as the last, unless said)
             let (token, hash) = token()?;
@@ -476,7 +475,7 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
         }
         Change::DropRecipient { name, if_exists } => {
             if lake.cat.get::<Recipient>(&recipient_key(&name)).await?.is_none() {
-                ensure!(if_exists, "no recipient {name}");
+                ensure!(if_exists, crate::codes::coded("42704", format!("no recipient {name}")));
                 return Ok(j!({"recipient": name, "dropped": false}));
             }
             let mut puts = vec![];
@@ -492,7 +491,7 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
         Change::Grant { share: name, recipients } => {
             let mut s = must(&name, share(lake, &name).await?)?;
             for r in &recipients {
-                ensure!(lake.cat.get::<Recipient>(&recipient_key(r)).await?.is_some(), "no recipient {r} (CREATE RECIPIENT {r})");
+                ensure!(lake.cat.get::<Recipient>(&recipient_key(r)).await?.is_some(), crate::codes::coded("42704", format!("no recipient {r} (CREATE RECIPIENT {r})")));
                 if !s.recipients.contains(r) {
                     s.recipients.push(r.clone());
                 }
@@ -512,18 +511,18 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
 /// A table a share can hand out: one of this lake's, which Delta carries as whole files.
 async fn shareable(lake: &Lake, table: &str) -> Result<(String, TableMeta)> {
     let t = crate::ddl::local(lake, table).with_context(|| format!("{table}: a table of this lake (an attached lake's tables are shared by that lake)"))?;
-    ensure!(!crate::sys::hidden(&t), "{table} is Pondra's own");
+    ensure!(!crate::sys::hidden(&t), crate::codes::coded("42809", format!("{table} is Pondra's own")));
     let Some(meta) = lake.cat.meta(&table_key(&t)).await? else {
         bail!("no table {table} (a share hands out files: a view is shared as a materialized view of it, CREATE MATERIALIZED VIEW … AS …)");
     };
     if let Some(f) = meta.kept_by() {
         return Err(TableMeta::kept_elsewhere(table, f, "Delta Sharing shares Pondra's own tables"));
     }
-    ensure!(meta.ext.is_none() && meta.shares.is_empty(), "{table} is a clone, whose files are partly another table's: share the table it was cloned from, or a copy (CREATE TABLE … AS SELECT * FROM {table})");
+    ensure!(meta.ext.is_none() && meta.shares.is_empty(), crate::codes::coded("0A000", format!("{table} is a clone, whose files are partly another table's: share the table it was cloned from, or a copy (CREATE TABLE … AS SELECT * FROM {table})")));
     if let Some(why) = crate::outside::refused(&meta, "delta") {
-        bail!("{table} can't be shared: a share hands it out as Delta, and {why}"); // (one check: `outside::refused`)
+        bail!(crate::codes::coded("0A000", format!("{table} can't be shared: a share hands it out as Delta, and {why}"))); // (one check: `outside::refused`)
     }
-    ensure!(meta.merge.is_empty() && meta.order.is_none(), "{table}'s rows combine as they are read (merge, order_by), which files can't carry: share a materialized view of it");
+    ensure!(meta.merge.is_empty() && meta.order.is_none(), crate::codes::coded("0A000", format!("{table}'s rows combine as they are read (merge, order_by), which files can't carry: share a materialized view of it")));
     Ok((t, Arc::unwrap_or_clone(meta)))
 }
 
@@ -534,12 +533,12 @@ fn partitions_of(table: &str, meta: &TableMeta, asked: Vec<(String, String)>) ->
         return Ok(vec![]);
     }
     let partition = meta.sql_partition();
-    let spec = partition.as_deref().with_context(|| format!("{table} has no partition_by: share it whole, or a materialized view of the rows"))?;
+    let spec = partition.as_deref().ok_or_else(|| crate::codes::coded("0A000", format!("{table} has no partition_by: share it whole, or create a materialized view of the rows and share that")))?;
     let column = column_of(spec);
-    ensure!(column.is_some(), "{table} is partitioned by {spec}: a share takes partitions of a table partitioned by a column; a materialized view takes any rows");
-    ensure!(meta.key.is_empty(), "{table} is keyed, and its rows move between partitions: share it whole, or a materialized view of the rows");
-    ensure!(meta.specs.is_empty(), "{table}'s partition_by changed, so its older files aren't split by {spec}: share it whole, or a materialized view of the rows");
-    asked.into_iter().map(|(c, v)| { ensure!(Some(&c) == column.as_ref(), "{table} is partitioned by {spec}, not {c}"); Ok(v) }).collect()
+    ensure!(column.is_some(), crate::codes::coded("42809", format!("{table} is partitioned by {spec}: a share takes partitions of a table partitioned by a column; a materialized view takes any rows")));
+    ensure!(meta.key.is_empty(), crate::codes::coded("0A000", format!("{table} is keyed, and its rows move between partitions: share it whole, or a materialized view of the rows")));
+    ensure!(meta.specs.is_empty(), crate::codes::coded("0A000", format!("{table}'s partition_by changed, so its older files aren't split by {spec}: share it whole, or a materialized view of the rows")));
+    asked.into_iter().map(|(c, v)| { ensure!(Some(&c) == column.as_ref(), crate::codes::coded("42703", format!("{table} is partitioned by {spec}, not {c}"))); Ok(v) }).collect()
 }
 
 /// The column `spec` (a table's `partition_by`) splits by, if it is one column as it is: what a share's partitions are of.
