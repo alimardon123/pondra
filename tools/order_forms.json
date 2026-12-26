@@ -1,0 +1,31 @@
+{
+  "about": "Queries that end with a sort, over oo (id, a, r), and the columns a step after each may sort by again (null: none, so the inner sort is what keeps the order). frames_check.py runs them in Python and PySpark, js_frames_check.py in JavaScript.",
+  "table": "CREATE OR REPLACE TABLE oo AS SELECT value AS id, (value * 37) % 101 AS a, 'r' || value AS r FROM generate_series(1, 100)",
+  "forms": [
+    ["SELECT id, r FROM oo ORDER BY a", null],
+    ["SELECT id AS k FROM oo ORDER BY id", null],
+    ["SELECT * FROM oo ORDER BY ALL", null],
+    ["SELECT t.id FROM oo t JOIN oo u ON t.id = u.id ORDER BY u.a", null],
+    ["SELECT id FROM oo ORDER BY a % 50, id", null],
+    ["SELECT id, -a AS a FROM oo ORDER BY oo.a", null],
+    ["SELECT id, -a a FROM oo ORDER BY oo.a", null],
+    ["SELECT id, a FROM oo ORDER BY 2 DESC", null],
+    ["SELECT id, a FROM oo ORDER BY a DESC;", ["a"]],
+    ["SELECT id, a FROM oo ORDER BY a DESC -- the highest first", ["a"]],
+    ["SELECT id, a FROM oo ORDER BY a DESC /* first; */ ;", ["a"]],
+    ["SELECT id, a FROM oo ORDER BY a LIMIT 10", ["a"]],
+    ["SELECT id FROM oo ORDER BY a LIMIT 10", null],
+    ["SELECT id, a FROM oo ORDER BY a OFFSET 5", ["a"]],
+    ["SELECT id FROM oo ORDER BY a FETCH FIRST 5 ROWS ONLY", null],
+    ["SELECT oo.id, oo.a FROM oo ORDER BY oo.a DESC", ["a"]],
+    ["SELECT * FROM oo ORDER BY oo.a", ["a"]],
+    ["FROM oo ORDER BY a", ["a"]],
+    ["SELECT * EXCEPT (a) FROM oo ORDER BY a", null],
+    ["SELECT id % 10 AS g, count(*) n FROM oo GROUP BY g ORDER BY n DESC, g", ["n", "g"]],
+    ["SELECT id, greatest(abs(id), a, abs(3)) AS m FROM oo ORDER BY a", null],
+    ["SELECT id FROM oo WHERE id < 5 UNION ALL SELECT a + 1000 FROM oo ORDER BY id DESC", ["id"]],
+    ["WITH x AS (SELECT * FROM oo) SELECT id FROM x ORDER BY a", null],
+    ["SELECT ';' AS s, a FROM oo ORDER BY a", ["a"]],
+    ["SELECT id FROM oo ORDER BY sum(a) OVER (ORDER BY id) DESC", null]
+  ]
+}
