@@ -48,8 +48,10 @@ use crate::aggregates::{
 
 mod metrics;
 mod null_builder;
+mod packed;
 
 pub(crate) use metrics::GroupByMetrics;
+pub use packed::GroupValuesPacked;
 
 /// Stores the group values during hash aggregation.
 ///
@@ -204,6 +206,9 @@ pub fn new_group_values(
 
     if multi_group_by::supported_schema(schema.as_ref()) {
         if matches!(group_ordering, GroupOrdering::None) {
+            if GroupValuesPacked::supported_schema(&schema) {
+                return Ok(Box::new(GroupValuesPacked::new(schema)));
+            }
             Ok(Box::new(GroupValuesColumn::<false>::try_new(schema)?))
         } else {
             Ok(Box::new(GroupValuesColumn::<true>::try_new(schema)?))
