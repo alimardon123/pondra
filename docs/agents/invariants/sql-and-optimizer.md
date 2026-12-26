@@ -242,6 +242,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    8,192 groups or fewer, 16 rows each on each core) it is grouped first by any number of keys, whatever the dimensions give the
    grouping, and they may be filtered, as long as the joins keep half of its rows: TPC-DS q99 at SF5 57 -> 41 ms, q70
    93 -> 49. It looks through a projection of columns as they are (the join order puts one over the joins it reorders)
+   8,192 groups or fewer, 16 rows each) it is grouped first by any number of keys, whatever the dimensions give the
+   grouping, and they may be filtered, as long as the joins keep half of its rows and half a
+   million rows' joins are saved (q77's 300,000 were 7% slower): TPC-DS q99 at SF5 57 -> 41 ms, q70 93 -> 49. It looks through a projection of columns as they are (the join order puts one over the joins it reorders)
    and runs just after the join order. At SF10 in process against main: TPC-DS q22 3.46 -> 0.42 s,
    q86 0.079 -> 0.070, q23 1.89 -> 1.80; every other TPC-H and TPC-DS plan as it was; the same answers.
    `cargo test --lib eager::`
@@ -371,7 +374,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (a NULL on its other side empties it) and one that keeps rows without a match on the scan's side are never asked for, nor is a key
    that is worked out from the column. A key outside the values the column is known to hold goes up. A step that counts its rows (a
    LIMIT's) between the two stops the asking. A plan started again (a recursive query's next round) has other keys: its reset lets the
-   bits go.
+   bits go. Eight keys looked up at once (`Eights`, AVX2) have the bits each has alone, and none is read past the bits
+   (`eight_keys_at_once_have_the_bits_they_have_alone`).
    `cargo test --lib kept_keys::`
 
 544. **A lookup of a join's keys never hides what a filter fails on, and a held number compares as its wide one does** (`unread.rs`,
@@ -425,16 +429,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    0.0), a NULL meets nothing. A condition that may fail on a row the others settle isn't looked up by (`undecided`). Under 24
    held rows, or refused memory, it is the nested loop. A spread query's steps know it as that (`spmd`: its line says `join_type=`).
    `cargo test --lib range_join::`, tests/forms/range_joins.slt
-594. **A set that hands each key on once is only ever a saving** (`keys_once.rs`, ADR-130). The side of a semi, anti or mark join that
-   only says which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the
-   first row of a key always goes on, a set is let go of (its keys too many, no memory, too few repeats, more keys than the plan
-   was told) only once its batch is handed on, and no set outlives a run or is shared by partitions, for a plan may run again. Its
-   keys are all the join reads of that side, its filter's columns too, except that one comparison of a column of that side
-   (`<>`, `<`, `<=`, `>`, `>=`) is kept as two values of the column that differ, or its least or greatest, and not as a key
-   (ADR-144: under such a comparison a row goes on only if its value is one the comparison needs, and a NULL never does).
-   A join is left alone whose filter draws anew for each pair (`random()`), or tells two values apart that the set takes for one
-   (a float's zeros, which a join's own keys take for one too).
-   `cargo test --lib keys_once::`
 631. **A key's least and greatest value answer whether it has another one** (`another_value.rs`). A semi or an anti join on `y.k = x.k`
    whose filter is `y.v <> x.v` alone meets `y` grouped by its keys to `min(v)` and `max(v)`, and asks whether either isn't `x.v`.
    The rows are the same: a NULL on either side is neither, as in the pairs. Not for a float (its NaN and its zeros of two signs),
@@ -474,3 +468,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    has it run again too. A second try for memory puts no grouping early. A page's staged INSERT goes by the types alone: what
    it has staged can't be taken back.
    `cargo test --lib a_number_past_its_type_early_has_the_statement_run_as_written`, `safe_early_by_counts_only_in_a_first_try`
+594. **A set that hands each key on once is only ever a saving** (`keys_once.rs`, ADR-130). The side of a semi, anti or mark join that
+   only says which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the
+   first row of a key always goes on, a set is let go of (its keys too many, no memory, too few repeats, more keys than the plan
+   was told) only once its batch is handed on, and no set outlives a run or is shared by partitions, for a plan may run again. Its
+   keys are all the join reads of that side, its filter's columns too, except that one comparison of a column of that side
+   (`<>`, `<`, `<=`, `>`, `>=`) is kept as two values of the column that differ, or its least or greatest, and not as a key
+   (ADR-144: under such a comparison a row goes on only if its value is one the comparison needs, and a NULL never does).
+   A join is left alone whose filter draws anew for each pair (`random()`), or tells two values apart that the set takes for one
+   (a float's zeros, which a join's own keys take for one too).
+   `cargo test --lib keys_once::`

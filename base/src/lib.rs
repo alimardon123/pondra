@@ -108,4 +108,5 @@ pub mod needs;
 #[cfg(feature = "lake")] pub mod pace; // (R1: one pacer for background work)
 #[cfg(feature = "lake")] pub mod requests; // (the bucket requests a statement makes: `store::Counted` counts them)
 #[cfg(feature = "lake")] pub mod spawns; // (what the node starts, every floor's: redesign step 5, piece 7)
+pub mod store_says;
 #[cfg(feature = "lake")] pub mod store_wire;

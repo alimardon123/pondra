@@ -1739,7 +1739,7 @@ async function lakeChecks(dir) {
     ['lake read_delta of /none', `SELECT * FROM read_delta('http://127.0.0.1:${web.port}/none')`, { error: true, says: 'no Delta table there' }],
     ['lake read_parquet of a folder', `SELECT * FROM read_parquet('${at}/')`, { status: 501, sqlstate: '0A000' }],
     ['lake a file not there', `SELECT * FROM '${at}/nope.parquet'`, { status: 404, sqlstate: '42P01' }],
-    ['lake read_delta with nothing listening', `SELECT * FROM read_delta('http://127.0.0.1:${nobody}/x')`, { status: 503, sqlstate: '58030' }],
+    ['lake read_delta with nothing listening', `SELECT * FROM read_delta('http://127.0.0.1:${nobody}/x')`, { status: 503, sqlstate: 'HV00N', says: "/_last_checkpoint wasn't reached: " }],
   ];
   for (const [name, text, want] of refusals) {
     const answer = await ask(name, 'POST', '/sql?format=csv', undefined, text);
