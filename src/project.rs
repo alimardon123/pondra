@@ -1076,7 +1076,7 @@ struct Run {
 }
 
 /// What an apply is for, as the caller words it: sent in its ask (`Ask.kind`, `tag`, `run`, `change`, `reason`).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Release {
     tag: Option<String>,
     change: Option<String>,
