@@ -129,3 +129,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 270. **A branch's tasks wait to be resumed** (`runs::create_task`): in a lake with a base, a task made
    is suspended unless the one it replaces was resumed. `environments_check.py`: "a task dev makes
    starts suspended too…".
+606. **An installed extension's job runs as the extension's role, never as the node** (`runs::job_who`, ADR-141): the role is read anew at each try, one that signs in is refused, and no user can write a task that says `EXTENSION JOB`. A task's `sql` is read as SQL only after `Task::runs` says it is.
+   `cargo test --lib a_job_runs_as_its_extensions_role`, `an_extensions_task_is_its_own`, `a_job_of_a_role_that_signs_in_is_refused`, `harness.py extensions`.
+607. **An extension's tasks and role come and go with its record, in one commit** (`ext_jobs`), and a job's statements land once a tick by their text, since a try after a failure may answer other SQL (`ext_host::answered`).
+   `cargo test --lib an_extensions_job_is_a_task_run_as_its_role`, `uninstall_takes_the_jobs_role_from_its_members`, `a_jobs_statements_land_once_a_tick`.

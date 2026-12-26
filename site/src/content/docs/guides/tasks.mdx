@@ -37,7 +37,8 @@ SHOW TASKS;
   time zone: `'cron 0 2 * * * Europe/Berlin'`. On the day the clocks change, a time that doesn't come is skipped,
   and one that comes twice runs twice.
 - **Missed ticks.** Ticks missed while no node led run once, as the latest of them.
-- **Who runs it.** A scheduled task's statement runs as an admin.
+- **Who runs it.** A scheduled task's statement runs as an admin. A job that an extension adds runs as a role
+  named as the extension ([Extensions](/pondra/guides/extensions/#jobs)).
 - **A tick holds no session.** Each statement of its block commits on its own, and a transaction or a `SET` in it is
   refused, saying so: a session's, such as a Postgres connection's, holds those.
 - **Look at them** with `SHOW TASKS` or the table `pondra.tasks`, which has each task's schedule or

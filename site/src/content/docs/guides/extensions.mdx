@@ -274,7 +274,41 @@ While it carries out a statement, an extension can ask read-only queries of its 
 (`pondra:request/request`'s `query(sql)`), answered as Arrow IPC stream bytes: a statement that sums a table before it
 answers, or reads the rows it reports on. A query runs as the statement's caller, so it sees only the rows they may
 read, and a write is refused: what a statement changes goes in its `{"sql": …}` answer. Only an extension that names
-statements imports it, and only `statement` may call it: a function takes the rows it needs as its arguments.
+statements or jobs imports it, and only those may call it: a function takes the rows it needs as its arguments.
+
+## Jobs
+
+An extension can do work on a schedule: sync a tool, or look at what came in. A job answers the SQL to
+run, in order, or nothing:
+
+```rust
+fn maps() -> Extension {
+    Extension::new("maps", "0.1")
+        .job("sync", "5 minutes", "new places into the lake", || {
+            Ok(vec!["INSERT INTO places SELECT * FROM incoming".to_string()])
+        })
+}
+
+pondra_extension::export_with_jobs!(maps);
+```
+
+`INSTALL` makes each job a [task](/pondra/guides/tasks/) named `<extension>_<job>`, and one role named
+as the extension, which every job runs as. The role may do nothing until you grant it what the jobs
+need, and a run without a grant fails saying so in `pondra.runs`:
+
+```sql norun
+INSTALL maps FROM '/path/maps-0.1.wasm';
+GRANT SELECT ON incoming TO maps;
+GRANT INSERT ON places TO maps;
+SHOW TASKS;                    -- maps_sync, every 5 minutes
+EXECUTE TASK maps_sync;        -- now
+ALTER TASK maps_sync SUSPEND;  -- until RESUME
+```
+
+The schedule is written as a task's is (`5 minutes`, `cron 0 2 * * * UTC`). If a run fails, or its
+node is lost, the job is asked again and each statement that already landed is passed over. So a job
+should work out what to do from the lake, and answer the same SQL while nothing changed. `UNINSTALL`
+removes the tasks and the role.
 
 ## Building on another extension
 

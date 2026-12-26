@@ -26622,7 +26622,8 @@ def extensions():
     by the variable's name, and runs none another node installed. A record a raw request built, and a file swapped under its
     hash, are refused. An installed extension adds a kind of object and statements (step 15-5's gate): listed on every node,
     its objects kept once they fit the kind's schema, its SQL run as the caller, an admin's, not inside a transaction, and
-    its UNINSTALL refused while its objects remain. One that requires another waits for it, and goes with it (P2). A part that reaches hosts is installed only when its INSTALL grants each
+    its UNINSTALL refused while its objects remain. One that requires another waits for it, and goes with it (P2). A job of one is a task run as
+    its role (P3). A part that reaches hosts is installed only when its INSTALL grants each
     (step 15-4), and its requests reach only those, over HTTPS, at public addresses; a session sets a part's settings under
     its name, and its calls read them; the secrets its INSTALL lends it are read as the lake keeps them, by any caller; and
     it reads files only under the places its INSTALL grants, and of those only what its caller may read; a statement asks
@@ -26851,6 +26852,29 @@ def extensions():
         checks["UNINSTALL of an extension another requires is refused naming it (2BP01); CASCADE, asked of any node, takes both on every node"] = \
             "2BP01" in e and "required by leans" in e and "took the extension leans" in json.dumps(took) and all(until(lambda i=i: there(i), [], 15) == [] for i in range(3))
         q(f"INSTALL words FROM '{fixture}'")
+        # (P3, invariants 606 and 607: `chores` has a job that counts `notes` into `swept` with who it runs as; its task and role
+        # come with INSTALL and go with UNINSTALL, and it may do nothing until granted)
+        q("CREATE TABLE swept (n BIGINT, who TEXT)")
+        q(f"INSTALL chores FROM '{fixtures}/chores-0.1.wasm'", 1)
+
+        def swept(i):
+            """The job run now, asked of node `i`: how it ended, and its error."""
+            run = q("EXECUTE TASK chores_sweep", i)
+            run = (run[0] if isinstance(run, list) else run)["run"]
+            ended = lambda: [r for r in q(f"SELECT status, coalesce(error, '') AS error FROM pondra.runs WHERE id = '{run}'") if r["status"] != "running"]
+            return (until(lambda: len(ended()), 1, 30), ended())[1][0]
+        bare = swept(2)
+        q("GRANT SELECT ON notes TO chores")
+        q("GRANT INSERT ON swept TO chores", 1)
+        ran = swept(1)
+        checks["an extension's job is a task run as the extension's role: refused until granted, naming the GRANT, then it writes as that role, asked of any node"] = \
+            bare["status"] == "failed" and "runs as the role chores: GRANT it what it needs" in bare["error"] and ran["status"] == "ok" and \
+            q("SELECT n, who FROM swept", 2) == [{"n": 200_000, "who": "chores"}]
+        mine, dropped = refused("CREATE TASK mine SCHEDULE '1 hour' AS EXTENSION JOB chores.sweep", 1), refused("DROP TASK chores_sweep", 2)
+        q("UNINSTALL chores", 2)
+        left = lambda i: q("SELECT name FROM pondra.tasks WHERE name LIKE 'chores%' UNION ALL SELECT name FROM pondra.users WHERE name = 'chores'", i)
+        checks["no one else writes a task that runs an extension's job (42501) or drops its task (2BP01); UNINSTALL takes the task and the role on every node"] = \
+            "42501" in mine and "2BP01" in dropped and all(until(lambda i=i: left(i), [], 15) == [] for i in range(3))
         q("DROP WIDGET w1", 2)
         q("UNINSTALL widgets")
         gone = lambda: [r["statement"] for r in q("SELECT statement FROM pondra.statements WHERE extension = 'widgets'", 1)]
