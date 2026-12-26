@@ -121,7 +121,8 @@ fn told(plan: &Arc<dyn ExecutionPlan>, a: &AggregateExec) -> Result<Option<Arc<d
         return Ok(None);
     }
     let all = Statistics::try_merge_iter(&files.told, &schema)?;
-    let states = a.aggr_expr().iter().zip(a.schema().fields()).map(|(f, state)| {
+    let named = a.schema();
+    let states = a.aggr_expr().iter().zip(named.fields()).map(|(f, state)| {
         let value = answer(f, &all).and_then(|v| v.cast_to(state.data_type()).ok());
         value.map(|v| ProjectionExpr { expr: Arc::new(Literal::new(v)), alias: state.name().clone() })
     });
@@ -413,7 +414,7 @@ mod tests {
         let schema = input.schema();
         let one = |f, e, alias: &str| Arc::new(AggregateExprBuilder::new(f, vec![e]).schema(schema.clone()).alias(alias).build().unwrap());
         let star = Arc::new(Literal::new(datafusion::common::utils::expr::COUNT_STAR_EXPANSION));
-        let a = Arc::new(Column::new("a", schema.index_of("a").unwrap()));
+        let a = datafusion::physical_expr::expressions::col("a", &schema).unwrap();
         let asked = vec![one(datafusion::functions_aggregate::count::count_udaf(), star, "n"), one(datafusion::functions_aggregate::min_max::max_udaf(), a, "most")];
         let first = AggregateExec::try_new(AggregateMode::Partial, PhysicalGroupBy::default(), asked.clone(), vec![None, None], input, schema.clone()).unwrap();
         Arc::new(AggregateExec::try_new(AggregateMode::Final, PhysicalGroupBy::default(), asked, vec![None, None], Arc::new(first), schema).unwrap())
@@ -433,7 +434,8 @@ mod tests {
 
     fn shown(plan: Arc<dyn ExecutionPlan>) -> String {
         let done = crate::optimize::PhysicalLooked(Arc::new(Proven)).optimize(plan, &ConfigOptions::new()).unwrap();
-        datafusion::physical_plan::displayable(done.as_ref()).indent(false).to_string()
+        let text = datafusion::physical_plan::displayable(done.as_ref()).indent(false).to_string();
+        text
     }
 
     #[test]
