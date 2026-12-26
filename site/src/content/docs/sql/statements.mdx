@@ -1445,6 +1445,10 @@ Postgres connection, or a Python or JavaScript client until `close()`). One made
 transaction ends, and one made `ON COMMIT DROP` goes with the transaction that made it. Outside `BEGIN … COMMIT` that is the
 end of the statements sent together (a query of several, a script), or of the one sent alone.
 
+A temporary table may have the name of one of the lake's, as in Postgres. The bare name `orders` is the temporary one then,
+`public.orders` the lake's, and `pg_temp.orders` says the temporary one whatever else there is, in reads and in writes. The
+lake's own views, functions and tasks go on reading the lake's.
+
 ```sql
 -- A view of the tea orders
 CREATE VIEW tea_orders AS
