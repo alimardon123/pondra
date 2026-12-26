@@ -226,7 +226,7 @@ fn first(a: &Aggregate, near: Option<(bool, usize)>) -> Result<Option<LogicalPla
     if let Some(f) = conjunction(filters) {
         first = LogicalPlan::Filter(Filter::try_new(f, Arc::new(first))?);
     }
-    if near.is_some_and(|near| !pays(a, &first, &by, near)) {
+    if near.is_some_and(|near| !pays(a, &first, &by, dims.iter().filter(|d| **d).count() as u64, near)) {
         return Ok(None);
     }
     // (a row a dimension's join drops has its arguments worked out now, and added up: `10 / qty` may fail on one)
@@ -286,15 +286,17 @@ pub(crate) fn settled(plan: &Arc<dyn ExecutionPlan>) -> bool {
     }
 }
 
-/// Whether `rest` is grouped by its columns `by` by their places (`few_groups`), and the dimensions' joins keep about all of its
-/// rows: then grouping it takes less of each row than one of those joins does.
-fn pays(a: &Aggregate, rest: &LogicalPlan, by: &[Column], (always, parts): (bool, usize)) -> bool {
+/// Whether `rest` is grouped by its columns `by` by their places (`few_groups`), and the `dims` dimensions' joins keep about all of
+/// its rows: then grouping it takes less of each row than one of those joins does. The groups' own exchange and join take a
+/// millisecond or two, which so many rows' joins must be worth: TPC-DS q77's 300,000 sales of a store were 7% slower grouped first.
+fn pays(a: &Aggregate, rest: &LogicalPlan, by: &[Column], dims: u64, (always, parts): (bool, usize)) -> bool {
+    const JOINED: u64 = 1 << 19;
     let keys: Vec<Expr> = by.iter().cloned().map(Expr::Column).collect();
     if always {
         return crate::few_groups::by_places(rest, &keys);
     }
     let Some(rows) = crate::few_groups::near(rest, &keys, parts) else { return false };
-    weighed(&a.input).is_some_and(|all| all.rows.saturating_mul(2) >= rows)
+    weighed(&a.input).is_some_and(|all| all.rows.saturating_mul(2) >= rows && rows.saturating_mul(dims) >= JOINED)
 }
 
 /// `inputs` joined left-deep, each by the keys that connect it to what is built (the first input it can join next:
