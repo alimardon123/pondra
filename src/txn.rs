@@ -1946,10 +1946,9 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
     if matches!(stmt, Stmt::Create(_) | Stmt::Ddl(_)) {
         crate::constraints::may_reference_in(lake, stmt, &by.scope).await?; // (as `run_listed` asks it: the steps `made_as` takes say no REFERENCES)
     }
-    if let Stmt::Ddl(ds) = stmt {
-        if let Some(out) = Box::pin(drafted::keep(app, ds, by)).await? {
-            return Ok(Some(out));
-        }
+    drafted::name_taken(lake, stmt).await?;
+    if let Some(out) = Box::pin(drafted::keep(app, stmt, by)).await? {
+        return Ok(Some(out));
     }
     if drafted::in_the_way(lake, stmt).await? {
         return Ok(None);
@@ -7159,7 +7158,7 @@ fn write_changes_in<'a>(lake: &'a Lake, seq: &'a crate::log::Sequencer, mut c: C
         if lake.cat.get::<u64>(&producer_key(&c.producer())).await?.is_some() {
             return Ok(j!({"committed": true, "duplicate": true}));
         }
-        let drafted = drafted::Carried::before(lake, drafted).await?;
+        let drafted = drafted::Carried::before(lake, drafted, c.renamed.iter().filter(|r| r.made).map(|r| r.from.clone())).await?;
         drafted.seen(lake).reading(write_changes_in_body(lake, seq, c, Some(&drafted), turn, done)).await
     })
 }

@@ -4208,9 +4208,26 @@ pub struct Draft {
     over: Records, // what it was begun on: records to be read as they aren't in the catalog yet, and no writes of its own
     beneath: Option<Arc<Draft>>, // what else is to be read under it: an EXPLAIN's in a transaction with DDL
     made: Arc<Mutex<Records>>,
-    asked: Arc<Mutex<BTreeSet<String>>>, // the tables' entries its reads named, there or not
+    asked: Arc<Mutex<Asks>>,
     leaned: Arc<AtomicBool>, // did a read of its find, or miss, a record for `over`?
     rows: Option<Arc<Draft>>, // it, as what reads the tables' rows reads through it (`of_rows`)
+}
+
+/// The tables' entries (`t/…`) that what ran in a draft read, there or not: one by one, and all of a range.
+#[derive(Clone, Default)]
+pub struct Asks {
+    keys: BTreeSet<String>,
+    ranges: BTreeSet<(String, String)>,
+}
+
+impl Asks {
+    /// Was the entry at `key` read, or looked for?
+    pub fn has(&self, key: &str) -> bool { self.keys.contains(key) || self.ranges.iter().any(|(from, to)| from.as_str() <= key && key < to.as_str()) }
+
+    pub fn also(&mut self, more: Asks) {
+        self.keys.extend(more.keys);
+        self.ranges.extend(more.ranges);
+    }
 }
 
 impl Draft {
@@ -4242,11 +4259,14 @@ impl Draft {
     /// Runs `f`, whose reads of the catalog go through this draft, and whose writes are made.
     pub async fn reading<F: Future>(self: &Arc<Self>, f: F) -> F::Output { DRAFT.scope((self.clone(), false), f).await }
 
+    /// The records it was begun on (`new`).
+    pub fn over(&self) -> &Records { &self.over }
+
     /// The records written in it.
     pub fn made(&self) -> Records { self.made.lock().unwrap().clone() }
 
-    /// The tables whose entries its reads named (`t/…`), there or not.
-    pub fn asked(&self) -> BTreeSet<String> { self.asked.lock().unwrap().clone() }
+    /// The tables' entries its reads asked for.
+    pub fn asked(&self) -> Asks { self.asked.lock().unwrap().clone() }
 
     /// Did what ran in it read a record of what it was begun on? What did not would do the same without them.
     pub fn leaned(&self) -> bool { self.leaned.load(Relaxed) }
@@ -4254,7 +4274,7 @@ impl Draft {
     /// What runs in a draft (`writing`) read `table` as the transaction has it, and not from the catalog (`txn::own_in`): it leans on it.
     pub fn beside(table: &str) {
         let _ = DRAFT.try_with(|(d, _)| {
-            d.asked.lock().unwrap().insert(table_key(table));
+            d.asked.lock().unwrap().keys.insert(table_key(table));
             d.leaned.store(true, Relaxed);
         });
     }
@@ -4268,7 +4288,7 @@ impl Draft {
     /// The record at `key` as it has it: None where it says nothing of it.
     fn get(&self, key: &str) -> Option<Option<Bytes>> {
         if key.starts_with("t/") {
-            self.asked.lock().unwrap().insert(key.to_string());
+            self.asked.lock().unwrap().keys.insert(key.to_string());
         }
         if let Some(v) = self.made.lock().unwrap().get(key) {
             return Some(v.clone());
@@ -4281,9 +4301,12 @@ impl Draft {
     }
 
     /// Lays its records with keys in [from, to) over `all`.
-    fn over(&self, all: &mut BTreeMap<String, Bytes>, from: &str, to: &str) {
+    fn lay_over(&self, all: &mut BTreeMap<String, Bytes>, from: &str, to: &str) {
         if let Some(b) = &self.beneath {
-            b.over(all, from, to);
+            b.lay_over(all, from, to);
+        }
+        if from < "t0" && to > "t/" {
+            self.asked.lock().unwrap().ranges.insert((from.to_string(), to.to_string()));
         }
         let mut lay = |records: &Records| {
             let within = records.range(from.to_string()..to.to_string());
@@ -5651,7 +5674,7 @@ impl Catalog {
     }
 
     /// `key` as the catalog has it, past any draft.
-    async fn get_made(&self, key: &str) -> Result<Option<Bytes>> {
+    pub async fn get_made(&self, key: &str) -> Result<Option<Bytes>> {
         let held = |o: &Overlay, _| o.get(key).and_then(|(_, v)| v.clone());
         if self.kv.is_writer() {
             return Ok(match key.starts_with("d/") {
@@ -5752,7 +5775,7 @@ impl Catalog {
     pub async fn scan_raw_at(&self, from: &str, to: &str) -> Result<(BTreeMap<String, Bytes>, u64)> {
         let mut got = self.scan_raw_at_uncounted(from, to).await?;
         if let Some(d) = self.draft().filter(|_| from < to) {
-            d.over(&mut got.0, from, to);
+            d.lay_over(&mut got.0, from, to);
         }
         crate::metrics::add(&self.metrics.catalog_reads, got.0.len() as u64); // (each record a scan read)
         Ok(got)

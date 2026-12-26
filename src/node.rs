@@ -24937,7 +24937,7 @@ mod tests {
     /// The catalog's records, but for the commit's number, the log's next one, its format (a table of a newer kind raises it for good, were
     /// it but staged), the marks of what was sent, and what the audit log writes beside them (the segments and its table).
     async fn records_of(app: &crate::app::App) -> std::collections::BTreeMap<String, String> {
-        let all = app.lake.cat.scan_raw("", "~").await.unwrap().into_iter().filter(|(k, _)| !matches!(k.as_str(), "c" | "n" | "format" | "t/pondra$audit") && !k.starts_with("p/") && !k.starts_with("s/") && !k.contains("/txn:"));
+        let all = app.lake.cat.scan_raw("", "~").await.unwrap().into_iter().filter(|(k, _)| !matches!(k.as_str(), "c" | "n" | "format") && !k.contains("pondra$audit") && !k.starts_with("p/") && !k.starts_with("s/") && !k.contains("/txn:"));
         all.map(|(k, v)| (k, String::from_utf8_lossy(&v).into_owned())).collect()
     }
 
@@ -24962,9 +24962,9 @@ mod tests {
                 ("CREATE FUNCTION f(n) AS n * 2", "SELECT f(4)", None, Some("8")),
                 ("CREATE OR REPLACE FUNCTION g(n) AS n + 2", "SELECT g(1)", Some("2"), Some("3")),
                 ("DROP FUNCTION g", "SELECT g(1)", Some("2"), None),
-                ("COMMENT ON TABLE a IS 'rows'", "SELECT obj_description('a'::regclass)", Some(""), Some("rows")),
-                ("COMMENT ON COLUMN a.v IS 'words'", "SELECT col_description('a'::regclass, 2)", Some(""), Some("words")),
-                ("COMMENT ON VIEW w IS NULL", "SELECT obj_description('w'::regclass)", Some("before"), Some("")),
+                ("COMMENT ON TABLE a IS 'rows'", "SELECT pg_catalog.obj_description('a'::regclass)", Some(""), Some("rows")),
+                ("COMMENT ON COLUMN a.v IS 'words'", "SELECT pg_catalog.col_description('a'::regclass, 2)", Some(""), Some("words")),
+                ("COMMENT ON VIEW w IS NULL", "SELECT pg_catalog.obj_description('w'::regclass)", Some("before"), Some("")),
                 ("CREATE SCHEMA s", "SELECT count(*) FROM information_schema.schemata WHERE schema_name = 's'", Some("0"), Some("1")),
                 ("DROP SCHEMA old", "SELECT count(*) FROM information_schema.schemata WHERE schema_name = 'old'", Some("1"), Some("0")),
                 ("DROP INDEX a_v", "SELECT count(*) FROM pg_indexes WHERE indexname = 'a_v'", Some("1"), Some("0")),
@@ -25068,7 +25068,7 @@ mod tests {
             run("COMMIT").await.unwrap_or_else(|e| panic!("{e:#}"));
             no_staged_table(&app).await;
             for (sql, is) in [
-                ("SELECT id, name, n FROM app.open", "7 ann 14"), ("SELECT id, a FROM olds", "1 x"), ("SELECT state FROM app.notes", "done"), ("SELECT obj_description('app.orders'::regclass)", "what was bought"),
+                ("SELECT id, name, n FROM app.open", "7 ann 14"), ("SELECT id, a FROM olds", "1 x"), ("SELECT state FROM app.notes", "done"), ("SELECT pg_catalog.obj_description('app.orders'::regclass)", "what was bought"),
                 ("SELECT count(*) FROM pg_indexes WHERE indexname = 'orders_who'", "1"),
             ] {
                 assert_eq!(in_session_rows(&app, "other", sql).await.unwrap_or_else(|e| panic!("{e:#}")), is, "{sql}");
@@ -25096,15 +25096,29 @@ mod tests {
                 (&["DROP TABLE a CASCADE"], &[("SELECT count(*) FROM information_schema.tables WHERE table_name IN ('a', 'm')", "0")]),
                 (&["CREATE OR REPLACE VIEW m AS SELECT 3 AS id", "DROP TABLE a"], &[("SELECT id FROM m", "3")]),
                 (&["CREATE TABLE c (id BIGINT, x BIGINT)", "CREATE VIEW v AS SELECT id FROM c", "ALTER TABLE c DROP COLUMN x", "ALTER TABLE c RENAME TO d", "INSERT INTO d VALUES (4)"], &[("SELECT id FROM v", "4"), ("SELECT * FROM d", "4")]),
-                (&["CREATE TABLE c (id BIGINT)", "COMMENT ON TABLE c IS 'one'", "ALTER TABLE c RENAME TO d", "COMMENT ON TABLE d IS 'two'"], &[("SELECT obj_description('d'::regclass)", "two")]),
-                (&["COMMENT ON TABLE a IS 'one'", "ALTER TABLE b RENAME TO c", "COMMENT ON TABLE c IS 'two'"], &[("SELECT obj_description('a'::regclass)", "one"), ("SELECT obj_description('c'::regclass)", "two")]),
+                (&["CREATE TABLE c (id BIGINT)", "COMMENT ON TABLE c IS 'one'", "ALTER TABLE c RENAME TO d", "COMMENT ON TABLE d IS 'two'"], &[("SELECT pg_catalog.obj_description('d'::regclass)", "two")]),
+                (&["COMMENT ON TABLE a IS 'one'", "ALTER TABLE b RENAME TO c", "COMMENT ON TABLE c IS 'two'"], &[("SELECT pg_catalog.obj_description('a'::regclass)", "one"), ("SELECT pg_catalog.obj_description('c'::regclass)", "two")]),
                 (&["CREATE INDEX i ON a (id)", "ALTER INDEX i RENAME TO j", "CREATE INDEX k ON a (id)", "DROP INDEX k"], &[("SELECT string_agg(indexname, ',') FROM pg_indexes WHERE indexname IN ('i', 'j', 'k')", "j")]),
                 (&["CREATE VIEW v AS SELECT id FROM a", "DROP VIEW v", "CREATE VIEW v AS SELECT id + 2 AS id FROM a"], &[("SELECT id FROM v", "3")]),
+                // (a type changed, or put in another's place, and a table made of it, whose rows go in the same commit)
+                (&["CREATE TYPE mood AS ENUM ('sad')", "ALTER TYPE mood ADD VALUE 'ok'", "CREATE TABLE t (id BIGINT PRIMARY KEY, m mood)", "INSERT INTO t VALUES (1, 'ok')"], &[("SELECT id, m FROM t", "1 ok")]),
+                (&["ALTER TYPE had RENAME TO had_old", "CREATE TYPE had AS ENUM ('new')", "CREATE TABLE t (id BIGINT PRIMARY KEY, m had)", "INSERT INTO t VALUES (1, 'new')", "DROP TYPE had_old"], &[("SELECT m FROM t", "new"), ("SELECT data_type || udt_name FROM information_schema.columns WHERE table_name = 't' AND column_name = 'm'", "USER-DEFINEDhad")]),
+                (&["DROP TYPE had", "CREATE TYPE had AS ENUM ('new')", "CREATE TABLE t (id BIGINT PRIMARY KEY, m had)", "INSERT INTO t VALUES (1, 'new')"], &[("SELECT m FROM t", "new")]),
+                // (a schema or a type asked for by every table there is, then a table: at once where that would be another answer)
+                (&["CREATE TABLE c (x INT)", "DROP SCHEMA old", "CREATE SCHEMA old", "CREATE TABLE old.t (x INT)", "INSERT INTO old.t VALUES (3)"], &[("SELECT x FROM old.t", "3")]),
+                (&["CREATE TABLE t (m had)", "DROP TABLE t", "DROP TYPE had", "CREATE TYPE had AS ENUM ('new')", "CREATE TABLE t (m had)", "INSERT INTO t VALUES ('new')"], &[("SELECT m FROM t", "new")]),
+                // (a view's readers follow its rename, and stay on the name where another takes it: ADR-030)
+                (&["ALTER VIEW m RENAME TO m2"], &[("SELECT id FROM reads_m", "1"), ("SELECT id FROM m2", "1")]),
+                (&["CREATE VIEW m__tmp AS SELECT id + 7 AS id FROM a", "ALTER VIEW m RENAME TO m__old", "ALTER VIEW m__tmp RENAME TO m"], &[("SELECT id FROM reads_m", "8"), ("SELECT id FROM m__old", "1")]),
+                (&["ALTER VIEW m RENAME TO m__old", "CREATE TABLE m (id BIGINT)", "INSERT INTO m VALUES (6)"], &[("SELECT id FROM reads_m", "6"), ("SELECT id FROM m__old", "1")]),
+                (&["ALTER TABLE a RENAME TO z", "ALTER VIEW m RENAME TO m2"], &[("SELECT id FROM m2", "1"), ("SELECT id FROM reads_m", "1")]),
+                (&["ALTER TABLE a RENAME TO z", "CREATE VIEW n AS SELECT id + 1 AS id FROM m"], &[("SELECT id FROM n", "2")]),
             ] {
                 let (app, marks) = lake_app().await;
                 app.lake.cat.keep_records().await.unwrap(); // (as a server does)
                 let run = |sql: &'static str| Box::pin(in_session(&app, "t", sql));
-                for sql in ["CREATE TABLE a (id BIGINT)", "INSERT INTO a VALUES (1)", "CREATE TABLE b (id BIGINT)", "INSERT INTO b VALUES (9)", "CREATE VIEW m AS SELECT id FROM a", "BEGIN"].iter().chain(steps) {
+                let reader: &[&str] = if looks.iter().any(|(sql, _)| sql.contains("reads_m")) { &["CREATE VIEW reads_m AS SELECT id FROM m"] } else { &[] };
+                for sql in ["CREATE TABLE a (id BIGINT)", "INSERT INTO a VALUES (1)", "CREATE TABLE b (id BIGINT)", "INSERT INTO b VALUES (9)", "CREATE VIEW m AS SELECT id FROM a", "CREATE TYPE had AS ENUM ('sad')", "CREATE SCHEMA old"].iter().chain(reader).chain(&["BEGIN"]).chain(steps) {
                     run(sql).await.unwrap_or_else(|e| panic!("{steps:?}: {e:#}"));
                 }
                 for (sql, is) in looks {
@@ -25134,6 +25148,9 @@ mod tests {
                 ("DROP FUNCTION g", "CREATE VIEW x AS SELECT g(1) AS n", "x"),
                 ("CREATE SCHEMA s", "CREATE SCHEMA s", "s already exists"),
                 ("ALTER VIEW w RENAME TO w2", "DROP VIEW w", "w"),
+                // (the name has another object by now, or the type a table: what the transaction's statement was checked on is gone)
+                ("DROP VIEW w", "CREATE OR REPLACE VIEW w AS SELECT 2 AS id", "could not serialize"), ("CREATE TYPE IF NOT EXISTS size AS ENUM ('s')", "CREATE TYPE size AS ENUM ('x')", "could not serialize"),
+                ("CREATE OR REPLACE VIEW v AS SELECT id FROM a", "CREATE VIEW v AS SELECT 1 AS one", "could not serialize"), ("ALTER TYPE mood ADD VALUE 'ok'", "CREATE TABLE c (m mood)", "could not serialize"),
             ] {
                 let (app, marks) = lake_app().await;
                 app.lake.cat.keep_records().await.unwrap(); // (as a server does)
