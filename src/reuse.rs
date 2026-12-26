@@ -511,7 +511,7 @@ fn grouped(p: &Arc<dyn ExecutionPlan>) -> bool {
 
 /// Does `p` pass its input's rows as they are, for a join's filter to come down through it (`keys_below`)?
 fn passes(p: &Arc<dyn ExecutionPlan>) -> bool {
-    p.is::<ProjectionExec>() || p.is::<BufferExec>() || p.is::<CoalescePartitionsExec>() || p.is::<RepartitionExec>() || p.is::<FilterExec>()
+    p.is::<ProjectionExec>() || p.is::<BufferExec>() || p.is::<CoalescePartitionsExec>() || p.is::<RepartitionExec>() || p.is::<FilterExec>() || p.is::<crate::held::LeanExec>()
 }
 
 /// Is `p` a whole table: a scan with no filter, through what passes rows as they are? Spread, every node reads such a
@@ -687,6 +687,9 @@ impl ReuseExec {
         self.held.once
     }
 }
+
+/// Whether `plan` holds the rows of a `Once`'s copy, which every later run of it would give again.
+pub(crate) fn holds(plan: &Arc<dyn ExecutionPlan>) -> bool { crate::optimize::any_exec(plan, &mut |p| p.downcast_ref::<ReuseExec>().is_some_and(ReuseExec::once)) }
 
 impl DisplayAs for ReuseExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {

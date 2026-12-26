@@ -18,8 +18,10 @@ First register Pondra as an application at your provider (see [your provider's s
 That gives you an issuer, a client ID and usually a client secret. Then a superuser adds the provider:
 
 ```sql norun
+-- Okta's client secret, kept as a secret
 CREATE SECRET okta_client (TYPE generic, CLIENT_SECRET 'the-client-secret');
 
+-- Okta as the sign-in provider
 CREATE IDENTITY PROVIDER okta (
   ISSUER 'https://acme.okta.com/oauth2/default',
   CLIENT_ID '0oa1b2c3d4',
@@ -49,7 +51,10 @@ By default (`USERS 'listed'`) only the people you make a user for may sign in, e
 The user's name is what the token's `email` claim says, in lower case. Such a user has no password:
 
 ```sql norun
+-- A user for ana@acme.com
 CREATE USER "ana@acme.com";
+
+-- The user may read the sales schema
 GRANT SELECT ON sales TO "ana@acme.com";
 ```
 
@@ -59,12 +64,21 @@ value that names a role here makes the person a member of that role for that sig
 ignored. So IT decides who is in which group, and you grant to the roles:
 
 ```sql norun
+-- A role that reads the sales tables
 CREATE ROLE analysts;
+
+-- The role reads every table of sales
 GRANT SELECT ON ALL TABLES IN SCHEMA sales TO analysts;
 
+-- Okta again, with the groups claim as the roles
 CREATE OR REPLACE IDENTITY PROVIDER okta (
-  ISSUER 'https://acme.okta.com/oauth2/default', CLIENT_ID '0oa1b2c3d4', SECRET 'okta_client',
-  AUDIENCE ('api://default'), ROLES_CLAIM 'groups', USERS 'any', LABEL 'Okta'
+  ISSUER 'https://acme.okta.com/oauth2/default',
+  CLIENT_ID '0oa1b2c3d4',
+  SECRET 'okta_client',
+  AUDIENCE ('api://default'),
+  ROLES_CLAIM 'groups',
+  USERS 'any',
+  LABEL 'Okta'
 );
 ```
 
@@ -100,8 +114,11 @@ to the command line (so a link someone else made can't sign them in as you), and
 `~/.pondra/login.json`:
 
 ```bash norun
+# Sign in to the lake
 pondra login https://pondra.acme.com
-pondra login https://pondra.acme.com --provider okta   # when the lake has several providers
+
+# Name the provider when the lake has several
+pondra login https://pondra.acme.com --provider okta
 ```
 
 ```text
@@ -113,7 +130,9 @@ session for that server when you give them no token:
 
 ```python norun
 import pondra
-db = pondra.connect("https://pondra.acme.com")   # the session pondra login kept
+
+# The session that pondra login kept
+db = pondra.connect("https://pondra.acme.com")
 ```
 
 A program that has a provider's token of its own sends it as a bearer token, through any client or plain HTTP:
@@ -128,7 +147,8 @@ By default a Postgres driver sends the provider's token as the password, with th
 every driver and BI tool, as on Azure's and AWS's Postgres:
 
 ```bash norun
-PGPASSWORD="$ACCESS_TOKEN" psql "host=pondra.acme.com user=ana@acme.com dbname=lake sslmode=require"
+PGPASSWORD="$ACCESS_TOKEN" psql \
+  "host=pondra.acme.com user=ana@acme.com dbname=lake sslmode=require"
 ```
 
 A token is longer than some tools allow in their password box. psql 18 can fetch a token itself instead. Say
@@ -136,14 +156,21 @@ A token is longer than some tools allow in their password box. psql 18 can fetch
 authorization grant (psql's client ID, below `pondra-cli`):
 
 ```sql norun
+-- Okta, also for the Postgres door
 CREATE OR REPLACE IDENTITY PROVIDER okta (
-  ISSUER 'https://acme.okta.com/oauth2/default', CLIENT_ID '0oa1b2c3d4', SECRET 'okta_client',
-  AUDIENCE ('api://default'), ROLES_CLAIM 'groups', LABEL 'Okta', POSTGRES 'oauth'
+  ISSUER 'https://acme.okta.com/oauth2/default',
+  CLIENT_ID '0oa1b2c3d4',
+  SECRET 'okta_client',
+  AUDIENCE ('api://default'),
+  ROLES_CLAIM 'groups',
+  LABEL 'Okta',
+  POSTGRES 'oauth'
 );
 ```
 
 ```bash norun
-psql "host=pondra.acme.com user=ana@acme.com dbname=lake sslmode=require oauth_issuer=https://acme.okta.com/oauth2/default oauth_client_id=pondra-cli"
+psql "host=pondra.acme.com user=ana@acme.com dbname=lake sslmode=require \
+oauth_issuer=https://acme.okta.com/oauth2/default oauth_client_id=pondra-cli"
 ```
 
 ```text
@@ -232,7 +259,11 @@ Every door says why a token was refused: it expired, it is for another audience 
 verified, or it names someone who isn't a user here. Each refusal is in the [audit log](/pondra/guides/security/#the-audit-log):
 
 ```sql norun
-SELECT at, "user", door, message FROM pondra.audit WHERE outcome = 'refused' ORDER BY at DESC LIMIT 5;
+-- The refused sign-ins, latest first
+SELECT at, "user", door, message
+FROM pondra.audit
+WHERE outcome = 'refused'
+ORDER BY at DESC LIMIT 5;
 ```
 
 <Aside type="caution" title="What single sign-on doesn't do yet">

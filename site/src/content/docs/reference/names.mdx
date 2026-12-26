@@ -78,6 +78,7 @@ or Iceberg table takes `mode="append"` or `"overwrite"`; the default, `"error"`,
 First, a file to read and a lake to work in:
 
 ```bash
+# A CSV file of two sales, and an empty menu table
 printf 'id,name\n1,tea\n2,cake\n' > sales.csv
 pondra sql --dir scratch "CREATE TABLE menu (id BIGINT, name VARCHAR)"
 ```
@@ -100,6 +101,8 @@ pondra sql --dir scratch "CREATE TABLE menu (id BIGINT, name VARCHAR)"
   <TabItem label="Python">
     ```python
     import pondra
+
+    # Read the CSV file in a scratch lake
     db = pondra.connect("scratch")
     print(db.read_csv("sales.csv").rows())
     ```
@@ -111,6 +114,8 @@ pondra sql --dir scratch "CREATE TABLE menu (id BIGINT, name VARCHAR)"
   <TabItem label="PySpark">
     ```python
     from pondra.spark import SparkSession
+
+    # A local Spark session, and the CSV read with its header
     spark = SparkSession.builder.master("local[*]").getOrCreate()
     spark.read.option("header", True).csv("sales.csv").show()
     ```
@@ -124,6 +129,8 @@ pondra sql --dir scratch "CREATE TABLE menu (id BIGINT, name VARCHAR)"
   <TabItem label="JavaScript">
     ```js
     import { connect } from "pondra";
+
+    // Connect to a lake named js-lake
     const js = connect("js-lake");
     console.log(await js.sql("SELECT * FROM read_csv('sales.csv')"));
     await js.close();
@@ -140,11 +147,14 @@ pondra sql --dir scratch "CREATE TABLE menu (id BIGINT, name VARCHAR)"
 <Tabs syncKey="lang">
   <TabItem label="SQL">
     ```bash
-    pondra sql --dir scratch "COPY (SELECT * FROM read_csv('sales.csv')) TO 'sales_sql.parquet' (FORMAT parquet)"
+    # Copy the CSV rows to a Parquet file
+    pondra sql --dir scratch \
+      "COPY (SELECT * FROM read_csv('sales.csv')) TO 'sales_sql.parquet' (FORMAT parquet)"
     ```
   </TabItem>
   <TabItem label="Python">
     ```python
+    # Write the CSV rows as Parquet, then read them back
     db.read_csv("sales.csv").write_parquet("sales_py.parquet")
     print(db.read_parquet("sales_py.parquet").rows())
     db.close()
@@ -156,6 +166,7 @@ pondra sql --dir scratch "CREATE TABLE menu (id BIGINT, name VARCHAR)"
   </TabItem>
   <TabItem label="PySpark">
     ```python
+    # Write the CSV rows as Parquet with Spark, then count them
     df = spark.read.option("header", True).csv("sales.csv")
     df.write.mode("overwrite").parquet("sales_spark")
     print(spark.read.parquet("sales_spark").count())
@@ -169,9 +180,15 @@ pondra sql --dir scratch "CREATE TABLE menu (id BIGINT, name VARCHAR)"
   <TabItem label="JavaScript">
     ```js
     import { connect } from "pondra";
+
+    // Copy the CSV rows to Parquet, then count them
     const js = connect("js-lake");
-    await js.sql("COPY (SELECT * FROM read_csv('sales.csv')) TO 'sales_js.parquet' (FORMAT parquet)");
-    console.log(await js.sql("SELECT count(*) AS n FROM read_parquet('sales_js.parquet')"));
+    await js.sql(
+      "COPY (SELECT * FROM read_csv('sales.csv')) TO 'sales_js.parquet' (FORMAT parquet)",
+    );
+
+    const count = "SELECT count(*) AS n FROM read_parquet('sales_js.parquet')";
+    console.log(await js.sql(count));
     await js.close();
     ```
 
@@ -187,8 +204,12 @@ pondra sql --dir scratch "CREATE TABLE menu (id BIGINT, name VARCHAR)"
 
 ```python
 db = pondra.connect("scratch")
+
+# The scan and the read give the same rows
 same = db.scan_csv("sales.csv").rows() == db.read_csv("sales.csv").rows()
 print(same)
+
+# Count the rows of a Parquet file, through SQL
 print(db.sql("SELECT count(*) AS n FROM parquet_scan('sales_py.parquet')").rows())
 db.close()
 ```

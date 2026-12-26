@@ -16,15 +16,13 @@ not why it was designed so. Link to a design note only when a reader would want 
 
 ## Where a page goes
 
-The site has three tabs, each a top-level group of the sidebar in `astro.config.mjs` (`src/tabs.ts`
-shows a page its own tab's sidebar):
+The site has four sections, each a top-level group of the menu in `astro.config.mjs` (`src/tabs.ts` shows a
+page its own section's menu). Ask what the reader came for:
 
-- **Docs** teaches and does. *Get started* is tutorials, read in order. The groups after it (Data,
-  Streams, Python and code, Teams, Connect, Operate) are guides: one task or area each, shown by
-  example. *How it works* explains (`concepts/`).
-- **SQL** is the language looked up: every statement, function, option and system table (`sql/`).
-- **APIs** is every other door looked up: the clients, the command line, the protocols and the
-  environment variables (`reference/`).
+- **Start**: to understand Pondra and run it for the first time. Tutorials read in order, then how it works.
+- **Guides**: to get one job done. Each is one task, shown by example.
+- **Operate**: to run it for others: servers, clusters, security, backups.
+- **Reference**: to look something up: every statement, function, method, route, flag and setting.
 
 A page is one of these kinds, never two: a guide links to the reference for every option instead of
 listing them, and a reference never teaches. `PAGES.md` says what each page covers, so each thing is
@@ -77,6 +75,45 @@ HTTP on 8080, Postgres on 5432, Kafka on 9092, Flight on 8815, and Python functi
 - Output shown to readers goes in a `text` block after the example (never run). It is drawn as an answer.
 - Every page's examples start from an empty lake. Make what they need, or use `setup:`.
 
+## How code is laid out
+
+Code is read before it is run, so it is laid out for the eye, in every language:
+
+- **Empty lines between steps.** One empty line between two statements, or between two steps of a script. Only
+  one-line statements that start with the same word (a run of `ALTER`, `DROP` or `GRANT`) may stay together, under one
+  comment that says what the run does.
+- **A short comment over each part**, saying what it does or why in the reader's words: `-- Keep only each user's
+  newest row`. Never the code read aloud (`-- Select from orders`). A block that is one statement needs none, unless
+  something in it is not plain, nor does an `INSERT INTO` that only puts in the rows to try.
+- **A clause to a line** once a query is longer than a short line: `SELECT`, `FROM`, `WHERE`, `GROUP BY` and `ORDER BY`
+  each start a line, and rows of `VALUES` and long lists of columns get a line each, in from the left by two spaces.
+- **At most 88 columns**, so nothing wraps on the page.
+- **SQL's words in capitals, names in lower case**, Pondra's own words too (`ASOF JOIN`, `EMIT FINAL`). The page's
+  colours read them by that (`src/sql-words.mjs`), so there is no list of words to keep.
+
+```sql
+-- One row per user: the key says which row a write replaces
+CREATE TABLE users (
+  id   BIGINT PRIMARY KEY,
+  name VARCHAR,
+  plan VARCHAR
+);
+
+INSERT INTO users VALUES
+  (1, 'ann', 'free'),
+  (2, 'bob', 'free');
+
+-- Bob upgrades: the row with his key is replaced
+INSERT OR REPLACE INTO users VALUES (2, 'bob', 'pro');
+
+-- Who is on which plan now
+SELECT id, name, plan
+FROM users
+ORDER BY id;
+```
+
+`python3 tools/docs_check.py --layout [page…]` checks it, and runs with every page in CI.
+
 ## The same thing in every language
 
 Where a feature exists in SQL and in the clients, show it with synced tabs:
@@ -99,14 +136,35 @@ Where a feature exists in SQL and in the clients, show it with synced tabs:
 </Tabs>
 ```
 
-A statement that runs the same on every door is written once, as `<Ways sql={`…`} />` (import it with
+A statement is written once, as `<Ways sql={`…`} />` (import it with
 `import Ways from '../../../components/Ways.astro';`, the path relative to the page). It shows the SQL,
-Python, JavaScript, CLI and HTTP tabs from `site/src/ways.json`, and `docs_check.py` runs all five.
-Write tabs by hand only where a door has its own call (frames, `append`, `write_table`, PySpark). Output
-still goes in a `text` block after it.
+Python, PySpark, JavaScript, CLI and HTTP tabs from `site/src/ways.json`. Where an API has words of its own
+for it, give them by the tab's name: `python={`…`}`, `pyspark={`…`}`, `javascript={`…`}`; the others send
+the SQL. Spark SQL reads Spark's words, not all of ours: say `ours` on such a `<Ways>`, and
+PySpark sends it through `spark.con.sql`. A write with `RETURNING` prints its rows by itself.
+`db`, `spark`, `col`, `F` and the rest are there already (`first` in `ways.json`): an example doesn't import or
+connect, and `<Connect />`, once on a page of options, shows those lines. Where an API has no way at all, leave its tab out: `without={`JavaScript`}`. `docs_check.py --way PySpark` runs every page as one API writes it. Output still goes in a
+`text` block after it, as the program prints it: the site takes the box around a table off.
+
+## A page of options
+
+A statement's own page (`sql/merge.mdx` is the model) goes from one example to all of them: what it does
+and its most common use, the syntax, a table of every option, then each option with what it does, when to
+use it, an example in every API and the rows it leaves, then whole jobs, what it answers, and what to know.
+Its frontmatter says `setup:`, the rows every example starts from, and `after:`, a query. `docs_check.py`
+runs each `<Ways>` from a fresh `setup:` in every API it shows, and each must leave the rows the page
+shows. A query must answer with them, so a page of queries leaves `after:` empty.
 
 Labels are always exactly `SQL`, `Python`, `Frames`, `PySpark`, `JavaScript`, `CLI`, `HTTP`, `psql`, in
 that order, and only the ones that apply. The reader's choice is remembered across the site.
+
+## The start page
+
+`index.mdx` is the one page with its own layout (`components/home/`, `styles/home.css`). It answers, in this
+order: what Pondra is, how light it is, where it runs, how each API asks the same question, what connects to
+it, and where each topic is. Its code is run and laid out like any other page's, and its answers are real.
+A new topic page joins its topic's links there; no topic has more than five. No layout is used twice, there is
+one accent, and nothing moves for a reader who asked for less motion.
 
 ## Facts
 
