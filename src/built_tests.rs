@@ -3,7 +3,6 @@
 
 mod answer {
     use crate::answer::*;
-    use crate::file_formats::Indexed;
     use datafusion::arrow::array::{Float64Array, Int64Array, StringViewArray};
     use datafusion::arrow::array::ArrayRef;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
