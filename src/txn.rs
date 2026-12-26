@@ -6197,7 +6197,10 @@ fn rows_said(e: Option<Expr>, word: &str, code: &'static str) -> Result<Option<u
     let said = crate::literals::constant(e).filter(|v| v.is_null() || v.data_type().is_integer() || v.data_type().is_string());
     match said.and_then(|v| v.cast_to(&DataType::Int64).ok()) {
         Some(ScalarValue::Int64(None)) => Ok(None),
-        Some(ScalarValue::Int64(Some(n))) => Ok(Some(usize::try_from(n).map_err(|_| crate::codes::coded(code, format!("{word} must not be negative")))?)),
+        Some(ScalarValue::Int64(Some(n))) => match u64::try_from(n) {
+            Ok(n) => Ok(Some(usize::try_from(n).unwrap_or(usize::MAX))), // (past what a page's machine counts to: every row)
+            Err(_) => Err(crate::codes::coded(code, format!("{word} must not be negative"))),
+        },
         _ => Err(crate::codes::coded("0A000", format!("{word} beside SKIP LOCKED is a number here: write it as one"))),
     }
 }
