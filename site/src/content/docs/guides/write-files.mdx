@@ -1,0 +1,180 @@
+---
+title: Write results to files
+description: Save a query's rows as Parquet, CSV, JSON or Excel, as one file, a folder, a bucket or a download.
+setup: |
+  DROP TABLE IF EXISTS orders;
+  CREATE TABLE orders (id BIGINT, item VARCHAR, region VARCHAR, amount DOUBLE);
+  INSERT INTO orders VALUES (1, 'tea', 'eu', 7.0), (2, 'cake', 'us', 4.5), (3, 'pie', 'eu', 9.0), (4, 'tea', 'us', 3.5)
+---
+
+`COPY (query) TO 'path'` writes a query's rows out of the lake, as Parquet, CSV, JSON, Arrow, Delta or Iceberg files. An
+answer can also go to a client as a file to save, such as an Excel workbook. Writing a folder on the machine is for the
+node's owner: the shell, `pondra sql` and `connect()` are the owner's. A bucket takes the write with a secret that covers
+it.
+
+| You want | Use |
+|---|---|
+| one file | [Write one file](#write-one-file) |
+| a folder, with a file for each value of a column | [Write a folder split by a column](#write-a-folder-split-by-a-column) |
+| a file in a bucket | [Write to a bucket](#write-to-a-bucket) |
+| a file that a client saves | [Download from a client](#download-from-a-client) |
+
+The examples write the orders of a shop. They start from this table:
+
+```sql
+-- The orders to write out
+SELECT * FROM orders ORDER BY id;
+```
+
+```text
++----+------+--------+--------+
+| id | item | region | amount |
++----+------+--------+--------+
+| 1  | tea  | eu     | 7.0    |
+| 2  | cake | us     | 4.5    |
+| 3  | pie  | eu     | 9.0    |
+| 4  | tea  | us     | 3.5    |
++----+------+--------+--------+
+```
+
+## Write one file
+
+`FORMAT` says which file the rows become, and the path's name is the file. The `COMPRESSION` and `HEADER` options
+are the file's own settings.
+
+**When to use it:** another tool reads the rows, such as Spark, DuckDB or a BI tool.
+
+```bash
+# Orders above 4, as one compressed Parquet file; then all of them as CSV
+pondra lake <<'SQL'
+-- Orders above 4, as one zstd-compressed Parquet file
+COPY (SELECT * FROM orders WHERE amount > 4)
+TO 'out/big.parquet' (FORMAT parquet, COMPRESSION zstd);
+
+-- The whole table as CSV, with a header line and ; between the values
+COPY orders
+TO 'out/orders.csv' (FORMAT csv, HEADER true, DELIMITER ';');
+SQL
+```
+
+```text
+{"copied":3,"to":"out/big.parquet"}
+{"copied":4,"to":"out/orders.csv"}
+```
+
+In Python, a frame writes itself. The same orders above 4 go to a Parquet file, and the file is read back:
+
+```python
+import pondra
+from pondra import col
+
+# The lake in this folder, opened by this program
+db = pondra.connect("lake")
+
+# The orders above 4, written by the frame itself
+db.table("orders").filter(col("amount") > 4).write_parquet("out/py_big.parquet")
+
+# Read the file back, sorted by id
+print(db.read_parquet("out/py_big.parquet").sort("id").rows())
+```
+
+```text
+[{'id': 1, 'item': 'tea', 'region': 'eu', 'amount': 7.0}, {'id': 2, 'item': 'cake', 'region': 'us', 'amount': 4.5}, {'id': 3, 'item': 'pie', 'region': 'eu', 'amount': 9.0}]
+```
+
+`write_csv`, `write_json`, `write_delta` and `write_iceberg` work the same way on a frame. [Frames](/pondra/reference/frames/)
+has each method's options.
+
+## Write a folder split by a column
+
+`PARTITION_BY` writes one folder for each value of the columns it names. The column's name and value are in the folder's
+name, such as `region=eu/`, and not in the file. A path that ends in `/` is a folder, and anything else is one file.
+
+**When to use it:** a reader asks for one region at a time, and it should open only that region's files.
+
+```bash
+# One folder for each region, then the eu orders read back from it
+pondra lake <<'SQL'
+-- One folder for each region, with its orders in it
+COPY orders TO 'out/by_region/' (FORMAT parquet, PARTITION_BY (region));
+
+-- The eu orders: region comes from the folder's name
+SELECT id, item, amount
+FROM read_parquet('out/by_region/*/*.parquet', hive_partitioning => true)
+WHERE region = 'eu'
+ORDER BY id;
+SQL
+```
+
+```text
+{"copied":4,"to":"out/by_region/"}
++----+------+--------+
+| id | item | amount |
++----+------+--------+
+| 1  | tea  | 7.0    |
+| 3  | pie  | 9.0    |
++----+------+--------+
+```
+
+## Write to a bucket
+
+A bucket address takes the same `COPY … TO`. The secret that covers the address is made once, with
+[CREATE SECRET](/pondra/sql/create-secret/), as [Query files and other lakes](/pondra/guides/files-and-other-lakes/#in-a-bucket)
+shows.
+
+```sql norun
+-- The orders above 4, as one Parquet file in a bucket
+COPY (SELECT * FROM orders WHERE amount > 4)
+TO 's3://my-bucket/exports/big.parquet' (FORMAT parquet);
+
+-- The orders as a Delta table in a bucket's folder
+COPY orders
+TO 's3://my-bucket/exports/orders/' (FORMAT delta);
+```
+
+## Download from a client
+
+An answer can be sent as a file for the client to save. The HTTP API takes a `format` for the answer: `parquet`, `csv`,
+`tsv`, `ndjson` or `xlsx`, and `json` is the default.
+
+**When to use it:** a person opens the file in Excel, or a program reads the answer as a file.
+
+```bash
+# The orders as an Excel workbook, saved as a file
+curl -s 'localhost:8080/sql?format=xlsx' -o orders.xlsx \
+  -d "SELECT * FROM orders ORDER BY id"
+
+# The orders as CSV, printed as the answer
+curl -s 'localhost:8080/sql?format=csv' \
+  -d "SELECT id, item, amount FROM orders ORDER BY id"
+```
+
+```text
+id,item,amount
+1,tea,7.0
+2,cake,4.5
+3,pie,9.0
+4,tea,3.5
+```
+
+A workbook has one sheet, with the column names in bold, and at most 1,048,575 rows.
+[HTTP requests](/pondra/reference/http-requests/#parquet-and-xlsx) has the other forms.
+
+## Good to know
+
+- On a cluster, a big result written to a folder is written by every node, each its own share of the files.
+- A folder that already holds files refuses the write. `OVERWRITE` replaces its files, and `APPEND` adds the new files
+  beside them. [COPY](/pondra/sql/copy/#overwrite-or-append-a-folder) has both.
+- Over HTTP, a path on the machine is refused, and so is a relative name: a relative name there is a file of the lake's
+  own, which `COPY` doesn't write. Write to a bucket (`s3://`, `gs://` or `az://`), or send the file with `PUT`.
+- A Delta or Iceberg folder that is empty gets a new table. One that already holds a table takes `APPEND` or
+  `OVERWRITE`.
+- `COPY … TO 'kafka://…'` sends each row to a Kafka topic as a message. The broker needs a secret that covers it, as
+  [COPY](/pondra/sql/copy/#write-a-topic) says.
+
+## Related
+
+- [Query files and other lakes](/pondra/guides/files-and-other-lakes/): read the files back, in place.
+- [COPY](/pondra/sql/copy/): every format, option and refusal of `COPY`.
+- [Names for reading and writing](/pondra/reference/names/): the PySpark and JavaScript writers, with their names.
+- [HTTP requests](/pondra/reference/http-requests/#parquet-and-xlsx): the forms an answer can take as a file.
