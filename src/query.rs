@@ -809,22 +809,22 @@ pub async fn raw(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta
 /// changed since. `deleted`: its `{t}$deleted`, as it was planned (`stands`).
 async fn current(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, upto: Option<u64>, at: Option<u64>, deleted: &TableMeta, scope: &crate::rights::Scope) -> Result<DataFrame> {
     use crate::sys::with_sys;
-    let upto = upto.or(Some(lake.visible()));
-    let at = at.or(upto); // (as of one commit: a change writes both. `at.or` of the `upto` given, None,
+    let upto = upto.unwrap_or_else(|| lake.visible());
+    let at = at.unwrap_or(upto); // (as of one commit: a change writes both. The `upto` given, None, in its place
     // read every old row while the table's own were read to `visible`: a reader whose view is behind
     // its catalog's entries lost a changed row, `harness.py attached`)
     let dead = dead(lake, ctx, name, meta, at, deleted, scope).await?;
     if dead.rows.is_empty() {
-        return raw(lake, ctx, name, meta, upto, true, scope).await;
+        return raw(lake, ctx, name, meta, Some(upto), true, scope).await;
     }
-    let of = format!("{name} {}..{}", meta.purged(), at.unwrap_or_default());
+    let of = format!("{name} {}..{at}", meta.purged());
     let (touched, clean): (Vec<DataFile>, Vec<DataFile>) = meta.files.iter().cloned().partition(|f| crate::sys::holds(&dead.rows, f));
     let meta = with_sys(meta);
     let clean = match clean.is_empty() {
         true => None, // (not a read of no rows: a union with one knows nothing of its columns)
         false => Some(raw(lake, ctx, name, &{ let mut entry = meta.clone(); entry.files = clean; entry }, Some(meta.tiered), true, scope).await?), // (the log goes with the touched files)
     };
-    let touched = raw(lake, ctx, name, &{ let mut entry = meta; entry.files = touched; entry }, upto, true, scope).await?;
+    let touched = raw(lake, ctx, name, &{ let mut entry = meta; entry.files = touched; entry }, Some(upto), true, scope).await?;
     let live = touched.filter(crate::old_rows::stands(dead, of))?;
     Ok(match clean {
         Some(clean) => clean.union(live)?,
@@ -834,7 +834,7 @@ async fn current(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta
 
 /// A changed table's old rows (`_row_id`, `_version`) from the changes after its last purge up to commit `at` (`{t}$deleted`'s
 /// files may be newer than the query's snapshot): the list its last read made, where nothing has come since (`old_rows::Kept`).
-async fn dead(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, at: Option<u64>, deleted: &TableMeta, scope: &crate::rights::Scope) -> Result<Arc<crate::old_rows::OldRows>> {
+async fn dead(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, at: u64, deleted: &TableMeta, scope: &crate::rights::Scope) -> Result<Arc<crate::old_rows::OldRows>> {
     use crate::sys::with_sys;
     use crate::text::{ROW_ID, VERSION};
     use datafusion::arrow::array::{Array, AsArray};
@@ -842,7 +842,7 @@ async fn dead(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, a
     if deleted.columns().next().is_none() {
         return Ok(Default::default()); // (an empty one: none kept)
     }
-    let (after, at, table) = (meta.purged(), at.unwrap_or(u64::MAX >> 1), crate::sys::deleted(name));
+    let (after, table) = (meta.purged(), crate::sys::deleted(name));
     let within = col(VERSION).gt(lit(after as i64)).and(col(VERSION).lt_eq(lit(at as i64)));
     let dmeta = with_sys(deleted);
     let files = crate::manifest::pruned(lake, &dmeta, None, &[within.clone()], &dmeta.schema()?).await?;
