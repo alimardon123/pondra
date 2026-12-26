@@ -290,6 +290,7 @@ numbers_in_turn engine
 numbers_in_order engine
 oom engine
 checked engine
+per_value engine
 first_rows engine
 packed_sort engine
 range_join engine

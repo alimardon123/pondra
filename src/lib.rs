@@ -207,6 +207,7 @@ mod unnest_rows; // (a volatile item beside an unnest drawn for each row it make
 #[cfg(feature = "lake")] mod numbers_in_order;
 mod set_all;
 mod checked;
+mod per_value;
 mod decimal_sums;
 mod undecided; // (an AND's and an OR's parts, each worked out on the rows the others leave)
 mod optimize;
