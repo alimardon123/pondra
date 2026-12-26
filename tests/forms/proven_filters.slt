@@ -264,3 +264,38 @@ query I
 SELECT count(*) FROM (SELECT id FROM ev UNION ALL SELECT k FROM kv) u WHERE id > 0
 ----
 1000
+
+# Sets of no key are a group each, not one count of all the rows
+statement ok
+CREATE TABLE pf_sets (id INT, n INT)
+
+statement ok
+INSERT INTO pf_sets VALUES (1, 10), (2, 20), (3, 30)
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE pf_sets SET n = 11 WHERE id = 1
+
+query II
+SELECT count(*), max(n) FROM pf_sets GROUP BY GROUPING SETS ((), ())
+----
+3 30
+3 30
+
+query I
+SELECT count(*) FROM pf_sets GROUP BY GROUPING SETS (())
+----
+3
+
+query I
+SELECT count(*) FROM pf_sets
+----
+3
+
+statement ok
+ROLLBACK
+
+statement ok
+DROP TABLE pf_sets

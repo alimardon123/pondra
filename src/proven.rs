@@ -108,7 +108,7 @@ fn known(plan: &Arc<dyn ExecutionPlan>) -> Result<Arc<Statistics>> { StatisticsC
 /// Whether `a` is the first half of counts, mins and maxes of all its rows, no GROUP BY, no FILTER: what files can tell.
 fn ends_of(a: &AggregateExec) -> bool {
     *a.mode() == AggregateMode::Partial
-        && a.group_expr().is_empty()
+        && a.group_expr().is_true_no_grouping()
         && !a.aggr_expr().is_empty()
         && a.filter_expr().iter().all(Option::is_none)
         && a.aggr_expr().iter().all(|f| !f.is_distinct() && matches!(f.fun().name(), "count" | "min" | "max") && f.state_fields().is_ok_and(|s| s.len() == 1))
