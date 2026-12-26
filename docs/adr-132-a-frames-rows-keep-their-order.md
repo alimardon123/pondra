@@ -1,4 +1,4 @@
-# ADR-129: a frame's rows come back in the frame's order
+# ADR-132: a frame's rows come back in the frame's order
 
 **Date:** 2026-12-25 · **Status:** accepted, built · **Builds on:** ADR-128 (rows cross to a host as they lie)
 
@@ -19,6 +19,10 @@ table has none worth keeping. A table sent with its statement has one: its calle
 3. **Its steps run over slices of the table, about 16 a core, whose rows are handed on in their order** (`SlicesExec`). The next free core takes the next
    slice, so none waits where the work lies in one part of the table. As many run at once as the query has cores; the rows of up to four slices a core
    may wait behind one that takes longer, counted as the query's memory. A small table is one slice, and stays in one partition.
+
+4. **A step over a LIMIT or an OFFSET runs on the rows kept alone.** A cast above `WHERE a > 1 LIMIT 5` could fail on a row that isn't one of the five,
+   and a call to a model is paid by the row. So above such a cut only a projection that can't fail runs in the slices; any other runs after it, on
+   one core. An OFFSET or a LIMIT straight over the table (a header row skipped) is cut from the table itself, so nothing waits for it.
 
 ## Rejected
 
@@ -44,5 +48,5 @@ slices held the places of those not begun: hence the two bounds, on what runs an
 
 ## Not covered
 
-Joins, UNION, GROUP BY, windows over a table of several batches, and stored tables: any order, as before; say ORDER BY. A LIMIT inside a derived
-table ends the slices only where a filter stands over it, which then runs on one core. A read with a lock clause (`FOR UPDATE`) is planned elsewhere.
+Joins, UNION, GROUP BY, windows over a table of several batches, and stored tables: any order, as before; say ORDER BY. A read with a lock clause
+(`FOR UPDATE`) is planned elsewhere.

@@ -1,4 +1,4 @@
-//! A query over one table sent with its request keeps the table's order, and still runs on every core.
+//! A query over one table sent with its request keeps the table's order, and still runs on every core (ADR-132).
 //!
 //! DataFusion deals a table's batches out over the cores and merges what comes first, so `con.sql("SELECT x, y * 2 FROM df")`
 //! gives `df`'s rows shuffled from 8,192 rows on. A client that puts the answer beside its frame (`df["z"] = result["z"]`) then
@@ -9,6 +9,7 @@
 
 use crate::numbers_in_order::numbers;
 use crate::query;
+use crate::undecided::may_fail;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::{ConfigExtension, ConfigOptions};
 use datafusion::common::runtime::SpawnedTask;
@@ -22,10 +23,12 @@ use datafusion::execution::{SessionState, TaskContext};
 use datafusion::logical_expr::{LogicalPlan, TableScan};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::async_func::AsyncFuncExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
 use datafusion::physical_plan::limit::{GlobalLimitExec, LimitStream};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties, SendableRecordBatchStream};
 use futures::{StreamExt, TryStreamExt};
@@ -121,9 +124,9 @@ fn then(first: Cut, second: Cut) -> Cut {
 }
 
 /// `plan` with its top-most part that can run over slices made into a `SlicesExec`; a part that can't is walked down to
-/// its children. A bare table stays as it is: it has no step to share out.
+/// its children. A table alone stays as it is: it has no step to share out.
 fn walk(plan: Arc<dyn ExecutionPlan>, parts: usize, batch: usize) -> Result<Arc<dyn ExecutionPlan>> {
-    if table_only(&plan) {
+    if table(&plan).is_some() {
         return Ok(plan);
     }
     if let Some((input, cut)) = sliced(&plan, parts, batch)? {
@@ -133,69 +136,77 @@ fn walk(plan: Arc<dyn ExecutionPlan>, parts: usize, batch: usize) -> Result<Arc<
     replace_children_if_necessary(plan, children)
 }
 
-/// Whether `plan` is a table, or some of its rows as they lie.
-fn table_only(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    plan.is::<DataSourceExec>() || matches!(plan.name(), "CooperativeExec" | "GlobalLimitExec") && plan.children().into_iter().all(table_only)
+/// The table that `plan` reads and which of its rows, where it has no step but a LIMIT or an OFFSET. None for any other plan.
+fn table(plan: &Arc<dyn ExecutionPlan>) -> Option<(&DataSourceExec, Cut)> {
+    if let Some(source) = plan.downcast_ref::<DataSourceExec>() {
+        return Some((source, Cut { skip: 0, fetch: source.data_source().fetch() }));
+    }
+    let limit = plan.downcast_ref::<GlobalLimitExec>().map(|l| Cut { skip: l.skip(), fetch: l.fetch() });
+    if limit.is_none() && plan.name() != "CooperativeExec" {
+        return None;
+    }
+    let (source, rows) = table(plan.children().first()?)?;
+    Some((source, then(rows, limit.unwrap_or_default())))
 }
 
 /// `plan` over the slices of its table, one partition a slice, and the cut still to make of their rows. None where `plan`
 /// can't run so.
 fn sliced(plan: &Arc<dyn ExecutionPlan>, parts: usize, batch: usize) -> Result<Option<(Arc<dyn ExecutionPlan>, Cut)>> {
-    if let Some(source) = plan.downcast_ref::<DataSourceExec>() {
-        return Ok(table(source, parts, batch)?.map(|input| (input, Cut::default())));
+    if let Some((source, rows)) = table(plan) {
+        return Ok(in_slices(source, rows, parts, batch)?.map(|input| (input, Cut::default())));
     }
-    let name = plan.name();
-    let limit = plan.downcast_ref::<GlobalLimitExec>();
-    let filter = matches!(name, "FilterExec" | "UnnestExec" | "CoalesceBatchesExec");
-    let row_for_row = matches!(name, "ProjectionExec" | "CooperativeExec") || (name == "AsyncFuncExec" && !numbers(plan));
-    if limit.is_none() && !filter && !row_for_row {
-        return Ok(None);
-    }
+    let (limit, name) = (plan.downcast_ref::<GlobalLimitExec>(), plan.name());
+    let step = matches!(name, "FilterExec" | "UnnestExec" | "CoalesceBatchesExec" | "ProjectionExec" | "CooperativeExec")
+        || plan.is::<AsyncFuncExec>() && !numbers(plan);
     let children = plan.children();
     let [child] = children.as_slice() else { return Ok(None) };
-    let Some((input, below)) = sliced(child, parts, batch)? else { return Ok(None) };
-    // (a filter cuts rows out of each slice, so it needs the slices from the table's first row; a row-for-row step with a
-    // fetch of its own does too, as its fetch is taken of each slice's rows)
-    let ok = limit.is_some() || below == Cut::default() || (row_for_row && plan.fetch().is_none());
-    if !ok {
+    if limit.is_none() && !step {
         return Ok(None);
     }
-    Ok(Some(match limit {
-        // (the limit is cut once the slices are in order, so it leaves the plan)
-        Some(l) => (input, then(below, Cut { skip: l.skip(), fetch: l.fetch() })),
-        // (a step's own fetch stays on it, for each slice, and is the cut's fetch)
-        None => (replace_children_if_necessary(plan.clone(), vec![input])?, then(below, Cut { skip: 0, fetch: plan.fetch() })),
-    }))
+    let Some((input, below)) = sliced(child, parts, batch)? else { return Ok(None) };
+    if let Some(l) = limit {
+        return Ok(Some((input, then(below, Cut { skip: l.skip(), fetch: l.fetch() })))); // (cut once the slices are in order, so it leaves the plan)
+    }
+    // (over rows still to be cut, a step would run on some that the query leaves out: a filter would count them, a cast could fail
+    // on one, a call to a model is paid for. So it stays above the cut, but for one that only picks columns or can't fail)
+    let harmless = |p: &ProjectionExec| p.fetch().is_none() && !p.expr().iter().any(|e| may_fail(&e.expr, &child.schema()));
+    if below != Cut::default() && !plan.downcast_ref::<ProjectionExec>().is_some_and(harmless) {
+        return Ok(None);
+    }
+    // (a step's own fetch stays on it, for each slice, and is the cut's fetch)
+    let cut = then(below, Cut { skip: 0, fetch: plan.fetch() });
+    Ok(Some((replace_children_if_necessary(plan.clone(), vec![input])?, cut)))
 }
 
-/// The table (its first `fetch` rows alone, where it has one) in slices, about 16 a core, so that no core waits long where the
-/// work lies in one part of the table: each of whole batches. None where that is one slice, or the table isn't held as one part.
-fn table(source: &DataSourceExec, parts: usize, batch: usize) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+/// The table's rows that `rows` keeps, in slices, about 16 a core, so that no core waits long where the work lies in one part of
+/// the table: each of whole batches. None where that is one slice, or the table isn't held as one part.
+fn in_slices(source: &DataSourceExec, rows: Cut, parts: usize, batch: usize) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let Some(memory) = source.data_source().downcast_ref::<MemorySourceConfig>() else { return Ok(None) };
     let [batches] = memory.partitions() else { return Ok(None) };
-    let rows = batches.iter().map(|b| b.num_rows()).sum::<usize>();
-    let rows = memory.fetch().map_or(rows, |fetch| fetch.min(rows));
-    let len = (rows / (16 * parts)).max(batch).div_ceil(batch) * batch;
-    let slices = slices_of(batches, rows, len);
-    if slices.len() <= 1 {
+    let left = batches.iter().map(|b| b.num_rows()).sum::<usize>().saturating_sub(rows.skip);
+    let count = rows.fetch.map_or(left, |fetch| fetch.min(left));
+    let len = (count / (16 * parts)).max(batch).div_ceil(batch) * batch;
+    if count <= len {
         return Ok(None);
     }
-    let input = MemorySourceConfig::try_new_exec(&slices, memory.original_schema(), memory.projection().clone())?;
+    let input = MemorySourceConfig::try_new_exec(&slices_of(batches, rows.skip, count, len), memory.original_schema(), memory.projection().clone())?;
     Ok(Some(input as Arc<dyn ExecutionPlan>))
 }
 
-/// The first `rows` rows of `batches`, cut into slices of `len` rows (the last one shorter), each a list of batch slices.
-fn slices_of(batches: &[RecordBatch], rows: usize, len: usize) -> Vec<Vec<RecordBatch>> {
-    let (mut slices, mut room, mut left) = (vec![], 0, rows);
+/// `count` rows of `batches` after the first `skip`, cut into slices of `len` rows (the last one shorter), each a list of batches.
+fn slices_of(batches: &[RecordBatch], mut skip: usize, count: usize, len: usize) -> Vec<Vec<RecordBatch>> {
+    let (mut slices, mut room, mut left) = (vec![], 0, count);
     for b in batches {
-        let (mut at, n) = (0, b.num_rows().min(left));
-        left -= n;
-        while at < n {
+        let mut at = skip.min(b.num_rows());
+        skip -= at;
+        let end = b.num_rows().min(at + left);
+        left -= end - at;
+        while at < end {
             if room == 0 {
                 slices.push(vec![]);
                 room = len;
             }
-            let take = room.min(n - at);
+            let take = room.min(end - at);
             if let Some(slice) = slices.last_mut() {
                 slice.push(b.slice(at, take));
             }
@@ -299,9 +310,12 @@ mod tests {
     use datafusion::execution::memory_pool::GreedyMemoryPool;
     use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
     use datafusion::execution::SessionStateBuilder;
+    use datafusion::logical_expr::async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl};
+    use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
     use datafusion::physical_plan::{displayable, execute_stream};
     use datafusion::prelude::{SessionConfig, SessionContext};
     use crate::query::SENT;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::time::{sleep, Duration};
 
     /// 100,000 rows: `x` 0..100,000 and `y` = x * 0.5, cut into batches of `sizes` rows (a batch of none is kept).
@@ -351,6 +365,7 @@ mod tests {
     /// rows, and its physical plan as text.
     async fn run_in(ctx: &SessionContext, sql: &str, sizes: &[usize], sent: bool) -> Result<(Vec<String>, String)> {
         let table = batches(sizes);
+        ctx.deregister_table("t")?; // (as `run_query` does: a request's table wins)
         ctx.register_table("t", Arc::new(MemTable::try_new(table[0].schema(), vec![table.clone()])?))?;
         let steps = async {
             let mut state = ctx.state();
@@ -416,6 +431,47 @@ mod tests {
         }
         for sql in ["SELECT * FROM t LIMIT 5", "SELECT * FROM t LIMIT 5 OFFSET 50000", "SELECT * FROM t LIMIT 0"] {
             in_order(sql, &UNEVEN, false).await; // (some of the table's rows as they lie: nothing to share out)
+        }
+    }
+
+    /// A step over rows that a LIMIT or an OFFSET leaves out could fail on one, or pay for it: it runs on the rows kept alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_step_runs_on_the_rows_kept_alone() {
+        // (the first row skipped, as a header is: cut from the table itself, so the step runs over slices)
+        in_order("SELECT x, 10 / x FROM (SELECT x FROM t OFFSET 1)", &UNEVEN, true).await;
+        // (10 / 0 on the row after the last one kept, and on the one skipped)
+        for sql in ["SELECT x, 10 / (x - 6) FROM t WHERE x > 0 LIMIT 5", "SELECT x, 10 / (x - 1) FROM (SELECT x FROM t WHERE x > 0 OFFSET 1)"] {
+            let plan = in_order(sql, &UNEVEN, true).await;
+            assert!(plan.starts_with("ProjectionExec"), "{sql}:\n{plan}");
+        }
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        /// A function that counts the rows it is asked for, as a call to a model is paid by them.
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct Paid(Signature);
+        impl ScalarUDFImpl for Paid {
+            fn name(&self) -> &str { "paid" }
+            fn signature(&self) -> &Signature { &self.0 }
+            fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Int64) }
+            fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> { internal_err!("paid runs apart") }
+        }
+        #[async_trait::async_trait]
+        impl AsyncScalarUDFImpl for Paid {
+            async fn invoke_async_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+                ASKED.fetch_add(args.number_rows, Ordering::Relaxed);
+                Ok(args.args[0].clone())
+            }
+        }
+        let ctx = session(4, Arc::new(RuntimeEnv::default()));
+        let paid = Paid(Signature::exact(vec![DataType::Int64], Volatility::Volatile));
+        ctx.register_udf(AsyncScalarUDF::new(Arc::new(paid)).into_scalar_udf());
+        for (sql, rows, slices) in [
+            ("SELECT paid(x) FROM t WHERE x % 3 = 0 LIMIT 5", 5, true),
+            ("SELECT paid(x) FROM t LIMIT 5", 5, false),
+            ("SELECT paid(x) FROM t", 100_000, true),
+        ] {
+            ASKED.store(0, Ordering::Relaxed);
+            let (out, plan) = run_in(&ctx, sql, &UNEVEN, true).await.unwrap();
+            assert_eq!((out.len(), ASKED.load(Ordering::Relaxed), plan.contains("SlicesExec")), (rows, rows, slices), "{sql}:\n{plan}");
         }
     }
 
