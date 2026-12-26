@@ -323,7 +323,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    peer by a row that is none, and a RANGE's last row by a key past it: a row's answer waits for them (`Run::pop_ready`). An
    aggregate's accumulator is the one DataFusion's window makes, given the same rows; a count, a sum or an average of whole
    numbers or DECIMALs is the difference of two running totals, finished by the aggregate itself from a partial state
-   (`window_frames::exact`), so a type joins those only where no rounding is in its sum. It names and shows itself as
+   (`window_frames::exact`), so a type joins those only where no rounding is in its sum. The sums of DOUBLEs a moving frame keeps
+   (`slides::Frame`: sum, avg, variances, corr and its kin) read their rows themselves, a batch at a time (`slides::ByRow`), by the
+   same steps. It names and shows itself as
    DataFusion's window, so what knows a window by its type and runs after it asks `windows_by_batch::functions` too
    (`held::key_columns`). A row held is counted once: by its batch while that waits, and then by the function that still reads it
    (`window_frames::Kept`), and what is held past two batches takes part in the pool (`held::Room`); every sort below merges on the

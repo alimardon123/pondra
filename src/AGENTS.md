@@ -57,7 +57,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           finish.rs (a grouped view's last step, applied as it is read: invariant 252) and rerun.rs (a
           view that runs its query again, by key or whole: invariant 253); held.rs (what a window holds
           counts in the query memory: invariant 414);
-          slides.rs (an aggregate that can't take a row back, over a frame whose first row moves);
+          slides.rs (an aggregate that can't take a row back, over a frame whose first row moves; sums of DOUBLEs over one);
           pairs.rs (corr, covar_samp, regr_slope and kin, over one too);
           modes.rs (the most frequent value: each value counted once for its group);
           own_order.rs (a list that sorts its own rows, beside one that has them in order);

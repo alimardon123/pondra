@@ -16,7 +16,7 @@
 //! the module `best_rows`.
 
 use crate::best_rows::{ranked, Best, Most, Ranking};
-use crate::optimize::{any_exec, execs_up, PhysicalLooks};
+use crate::optimize::{any_exec, execs_up, expected, PhysicalLooks};
 use crate::ordered_aggs::sorts_as_groups;
 use datafusion::arrow::array::{ArrayRef, BooleanArray, RecordBatch, UInt32Array};
 use datafusion::arrow::compute::{filter_record_batch, interleave_record_batch, take_record_batch};
@@ -94,6 +94,8 @@ pub(crate) struct First {
     pub(crate) by: Vec<Arc<dyn PhysicalExpr>>,
     pub(crate) order: Vec<PhysicalSortExpr>,
     pub(crate) most: Most,
+    /// How many rows were expected where few are to be left, 0 where that isn't known (`best_rows`).
+    pub(crate) expected: usize,
 }
 
 /// Each group's first row alone.
@@ -148,7 +150,8 @@ fn over_best(plan: Arc<dyn ExecutionPlan>, of: &First, alone: bool) -> Result<Ar
     };
     let (schema, input) = (plan.schema(), window.input());
     if !alone {
-        let some = Arc::new(FirstRowsExec::new(Arc::clone(input), of.clone(), false)?);
+        let of = First { expected: expected(input.as_ref()).unwrap_or(0), ..of.clone() };
+        let some = Arc::new(FirstRowsExec::new(Arc::clone(input), of, false)?);
         return replace_children_if_necessary(plan, vec![some]);
     }
     let kept = input.schema().fields().len();
@@ -167,7 +170,7 @@ fn picked(plan: &Arc<dyn ExecutionPlan>) -> Option<(First, &AggregateExec)> {
     let all = first.aggr_expr().iter().zip(first.filter_expr()).all(|(a, filter)| {
         a.fun().name() == "first_value" && filter.is_none() && !a.is_distinct() && !a.is_reversed() && !a.ignore_nulls() && a.order_bys() == order && a.expressions().len() == 1
     });
-    let of = First { by: first.group_expr().input_exprs(), order: order.to_vec(), most: ONE };
+    let of = First { by: first.group_expr().input_exprs(), order: order.to_vec(), most: ONE, expected: 0 };
     (all && !order.is_empty() && !of.by.is_empty() && of.holds(&first.input_schema()) && !of.comes(first.input())).then_some((of, first))
 }
 
@@ -198,7 +201,7 @@ impl FirstRowsExec {
 
     /// One of the two steps, for a test of the plans it stands in.
     #[cfg(test)]
-    pub(crate) fn by(input: Arc<dyn ExecutionPlan>, by: Vec<Arc<dyn PhysicalExpr>>, whole: bool) -> Self { Self::new(input, First { by, order: vec![], most: ONE }, whole).unwrap() }
+    pub(crate) fn by(input: Arc<dyn ExecutionPlan>, by: Vec<Arc<dyn PhysicalExpr>>, whole: bool) -> Self { Self::new(input, First { by, order: vec![], most: ONE, expected: 0 }, whole).unwrap() }
 
     /// The columns that say a row's group.
     pub(crate) fn keys(&self) -> &[Arc<dyn PhysicalExpr>] { &self.of.by }
@@ -277,7 +280,7 @@ impl ExecutionPlan for FirstRowsExec {
         let rows = ctx.session_config().batch_size().max(1);
         let mut held: Box<dyn Holds> = match self.of.most {
             ONE if !self.of.by.is_empty() => Box::new(Held::new(&self.of, &schema, rows)?),
-            _ => Box::new(Best::new(&self.of, &schema, rows)?),
+            _ => Box::new(Best::new(&self.of, &schema, rows, self.of.expected / self.props.partitioning.partition_count())?),
         };
         let memory = MemoryConsumer::new(format!("FirstRows[{p}]")).with_can_spill(true).register(ctx.memory_pool());
         let mut input = self.read().execute(p, Arc::clone(&ctx))?;
@@ -299,7 +302,7 @@ impl ExecutionPlan for FirstRowsExec {
                 seen += batch.num_rows();
                 if !whole && seen >= asked {
                     asked = seen * 2;
-                    rest = held.rows() as f64 > many * seen as f64;
+                    rest = !held.pays(seen, many)?;
                 }
                 if rest || memory.try_resize(held.size()).is_err() {
                     rest = true;
@@ -308,7 +311,7 @@ impl ExecutionPlan for FirstRowsExec {
                 }
             }
             if !rest {
-                let (batches, at) = held.kept();
+                let (batches, at) = held.kept()?;
                 let firsts = (0..at.len()).step_by(rows).map(move |from| {
                     let _memory = &memory; // (held till the last of its rows is out)
                     given(&batches, &at, from, rows)
@@ -364,13 +367,13 @@ pub(crate) fn given(batches: &[RecordBatch], at: &[(usize, usize)], from: usize,
 pub(crate) trait Holds: Send {
     /// Takes a batch's rows: those that a group's rows so far leave among its first are held.
     fn take(&mut self, batch: &RecordBatch) -> Result<()>;
-    /// How many rows would be handed up, were these all.
-    fn rows(&mut self) -> usize;
+    /// Whether so few rows of the `seen` are held as to be worth it: `many` of them at most, where nothing else tells.
+    fn pays(&mut self, seen: usize, many: f64) -> Result<bool>;
     fn size(&self) -> usize;
     /// Every row held, those behind another of their group too.
     fn held(self: Box<Self>) -> Vec<RecordBatch>;
     /// The groups' first rows alone: batches, and where in them each is.
-    fn kept(self: Box<Self>) -> (Vec<RecordBatch>, Vec<(usize, usize)>);
+    fn kept(self: Box<Self>) -> Result<(Vec<RecordBatch>, Vec<(usize, usize)>)>;
 }
 
 /// Where the first row of a group just met is, till its row is read.
@@ -490,13 +493,13 @@ impl Holds for Held {
         Ok(())
     }
 
-    fn rows(&mut self) -> usize { self.at.len() }
+    fn pays(&mut self, seen: usize, many: f64) -> Result<bool> { Ok(self.at.len() as f64 <= many * seen as f64) }
 
     fn size(&self) -> usize { self.bytes + self.groups.size() + self.places.size() + self.at.capacity() * size_of::<(usize, usize)>() }
 
     fn held(self: Box<Self>) -> Vec<RecordBatch> { self.batches }
 
-    fn kept(self: Box<Self>) -> (Vec<RecordBatch>, Vec<(usize, usize)>) { (self.batches, self.at) }
+    fn kept(self: Box<Self>) -> Result<(Vec<RecordBatch>, Vec<(usize, usize)>)> { Ok((self.batches, self.at)) }
 }
 
 /// Each group's place in the order, as bytes.
