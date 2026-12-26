@@ -314,7 +314,7 @@ pub type Pieces = BoxStream<'static, datafusion::error::Result<Bytes>>;
 /// A file's pieces joined and cut again, `least` bytes each or more, so that each ends where an object does. `rows`: the file's
 /// objects lie anyhow, and go through it (`lines`). None: they are one a line, so a line's end ends one.
 pub fn whole_rows(bytes: Pieces, rows: Option<Rows>, least: usize) -> Pieces {
-    let state = Whole { input: bytes, rows, out: vec![], least, done: false };
+    let state = Whole { input: bytes, rows, out: vec![], ended: 0, least, done: false };
     futures::stream::unfold(state, |mut s| async move {
         while !s.done {
             let chunk = s.input.next().await;
@@ -324,7 +324,13 @@ pub fn whole_rows(bytes: Pieces, rows: Option<Rows>, least: usize) -> Pieces {
                 Some(Ok(chunk)) => {
                     let pushed = match &mut s.rows {
                         Some(rows) => rows.push(&chunk, &mut s.out),
-                        None => Ok(s.out.extend_from_slice(&chunk)),
+                        None => {
+                            // (looked for in the piece that came: a line may be a whole file)
+                            if let Some(at) = chunk.iter().rposition(|b| *b == b'\n') {
+                                s.ended = s.out.len() + at + 1;
+                            }
+                            Ok(s.out.extend_from_slice(&chunk))
+                        }
                     };
                     if let Err(words) = pushed {
                         s.done = true;
@@ -335,7 +341,7 @@ pub fn whole_rows(bytes: Pieces, rows: Option<Rows>, least: usize) -> Pieces {
                     }
                     match &mut s.rows {
                         Some(rows) => rows.ended(s.out.len()),
-                        None => s.out.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1),
+                        None => std::mem::take(&mut s.ended),
                     }
                 }
                 None => {
@@ -363,6 +369,8 @@ struct Whole {
     rows: Option<Rows>,
     /// What isn't given yet.
     out: Vec<u8>,
+    /// Where its last line's end is, for a file of an object a line.
+    ended: usize,
     least: usize,
     done: bool,
 }
