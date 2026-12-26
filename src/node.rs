@@ -11662,6 +11662,69 @@ mod tests {
         .await
     }
 
+    /// A page over a JOIN by a FOREIGN KEY that is enforced is one over a LEFT JOIN, with the rows in the log and in files, where each row
+    /// the join is given meets one of the whole parent (`linked`); its rows are the JOIN's. Not over another version of the child, whose
+    /// parents may have gone since, nor for a reader who sees some of the parent's rows.
+    #[tokio::test]
+    async fn a_page_over_a_foreign_key_is_taken_before_its_join() {
+        use crate::users::{Access, Grant, On, Privilege};
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let (app, node) = (&app, &node);
+            let run = |sql: String| async move { run_sql(app, node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) };
+            for sql in [
+                "CREATE TABLE c (id INT PRIMARY KEY, name TEXT)",
+                "CREATE TABLE o (id INT PRIMARY KEY, c INT REFERENCES c, d INT, day INT)",
+                "INSERT INTO c SELECT i, 'c' || i FROM generate_series(1, 9) g(i)",
+                "INSERT INTO o SELECT i, CASE WHEN i % 5 <> 0 THEN i % 8 + 1 END, i % 12, i % 7 FROM generate_series(1, 200) g(i)",
+            ] {
+                run(sql.into()).await;
+            }
+            let all = [
+                ("o JOIN c ON c.id = o.c ORDER BY o.id DESC", true),
+                ("c JOIN o ON o.c = c.id WHERE o.day > 2 ORDER BY o.day, o.id", true),
+                ("(SELECT id AS n, c AS m, id, d FROM o WHERE d > 1) o JOIN c ON o.m = c.id ORDER BY o.n", true),
+                ("o JOIN c ON c.id = o.d ORDER BY o.id", false),
+                ("o JOIN c ON c.id = o.c AND c.name > 'c3' ORDER BY o.id", false),
+                ("o JOIN (SELECT * FROM c WHERE name > 'c3') c ON c.id = o.c ORDER BY o.id", false),
+                ("o JOIN c ON c.id = o.c ORDER BY c.name, o.id", false),
+                ("o JOIN c ON c.id = o.c WHERE c.name > 'c3' ORDER BY o.id", false),
+            ];
+            for in_files in [false, true] {
+                if in_files {
+                    run("CHECKPOINT".into()).await;
+                }
+                for (from, outer) in all {
+                    let plan = run(format!("EXPLAIN SELECT o.id, c.name FROM {from} LIMIT 5")).await;
+                    assert_eq!(!plan.contains("join_type=Inner"), outer, "{from}, in files: {in_files}\n{plan}");
+                    let (page, every) = (run(format!("SELECT o.id, c.name FROM {from} LIMIT 5")).await, run(format!("SELECT o.id, c.name FROM {from}")).await);
+                    assert_eq!(page.lines().collect::<Vec<_>>(), every.lines().take(5).collect::<Vec<_>>(), "{from}, in files: {in_files}");
+                }
+            }
+            // (the child as it was before its parents went)
+            let then = app.lake.visible();
+            run("DELETE FROM o WHERE id > 190 OR c = 3".into()).await;
+            run("DELETE FROM c WHERE id = 3".into()).await;
+            let was = run(format!("SELECT o.id, c.name FROM o AT (VERSION => {then}) o JOIN c ON c.id = o.c WHERE o.id IN (2, 10, 3) ORDER BY o.id LIMIT 5")).await;
+            assert_eq!(was, "3 c4");
+            // (a reader of some of the parent's rows)
+            let some = |rows: Option<&str>| Grant { privilege: Privilege::Select, on: On::Table("c".into()), columns: vec![], rows: rows.map(String::from) };
+            let whole = Grant { privilege: Privilege::Select, on: On::Table("o".into()), columns: vec![], rows: None };
+            for (rows, outer) in [(None, true), (Some("id > 4"), false)] {
+                let ann = crate::rights::Scope::granted(Arc::new(Access::granted(vec![whole.clone(), some(rows)])));
+                let sql = "SELECT o.id, c.name FROM o JOIN c ON c.id = o.c ORDER BY o.id LIMIT 5";
+                let ctx = crate::query::session_for(&app.lake, sql, "", None, &ann).await.unwrap();
+                let df = crate::engine::sql(&ctx, sql).await.unwrap();
+                assert_eq!(df.logical_plan().display_indent().to_string().contains("Left Join"), outer, "{rows:?}");
+                let names = texts(df.collect().await.unwrap());
+                assert!(names.len() == 5 && names.iter().all(|n| n.contains(" c")), "{rows:?}: {names:?}"); // (each has its parent)
+            }
+            marks.abort();
+        }
+        .await
+    }
+
     /// Each statement that reads tables and writes one says in its record the version it read (`pondra.history`, `pondra.lineage`):
     /// a commit there when it began or since, so `t AT (VERSION => n)` shows what it read.
     #[tokio::test]

@@ -243,6 +243,8 @@ mod late_rows;
 mod eager;
 mod from_last; // (a top-N's first batch from its last row, where the newest came last)
 mod page_first; // (a page of a LEFT JOIN's rows, taken before the join)
+#[cfg(feature = "lake")]
+mod linked; // (a page's JOIN by an enforced FOREIGN KEY, as the LEFT JOIN it is)
 mod morsels;
 mod median;
 mod nested_rows; // (the side a nested loop join holds is read once, in memory or on disk)

@@ -1079,13 +1079,29 @@ fn live_frame(meta: &TableMeta, df: DataFrame) -> Result<DataFrame> {
 /// names, through the projection: min/max pruning works as before.) A keyed table's `_deleted`
 /// is left out too, unless the query names it (`deleted`): reads leave deleted rows out anyway,
 /// so `SELECT *` shows the table's own columns.
-pub fn named(provider: Arc<dyn TableProvider>, meta: &TableMeta, deleted: bool) -> Result<Arc<dyn TableProvider>> {
+pub fn named(provider: Arc<dyn TableProvider>, meta: &TableMeta, deleted: bool) -> Result<Arc<dyn TableProvider>> { Ok(Arc::new(named_table(provider, meta, deleted)?)) }
+
+/// `named`, as the read of every row the table has now, which says its FOREIGN KEYs (`links_of`).
+fn named_whole(provider: Arc<dyn TableProvider>, meta: &TableMeta, deleted: bool) -> Result<Arc<dyn TableProvider>> {
+    let mut table = named_table(provider, meta, deleted)?;
+    let schema = table.schema();
+    // (one whose rows from before it may break it says nothing of them)
+    let links = meta.links().filter(|c| c.is_held_link() && !c.held.unproven).filter_map(|c| {
+        let (parent, keys) = c.references.clone()?;
+        let columns = c.columns.iter().map(|s| schema.index_of(meta.name_of(s)).ok()).collect::<Option<Vec<_>>>()?;
+        Some(crate::linked::Link { columns, parent, keys })
+    });
+    table.links = (!deleted).then(|| links.collect());
+    Ok(Arc::new(table))
+}
+
+fn named_table(provider: Arc<dyn TableProvider>, meta: &TableMeta, deleted: bool) -> Result<Table> {
     let hide = !deleted && !meta.key.is_empty() && meta.columns().any(|(c, _)| c == "_deleted");
     // (a view that finishes its answers reads under its query's names already: `finish.rs`, and a
     // view's table is never renamed or dropped a column of)
     let relabeled = meta.relabeled(); // (a column SQL reads as another type than its files hold: `Col::sql_type`)
     if (!meta.mapped() && !hide && !meta.moved() && !relabeled) || meta.finish.is_some() {
-        return Ok(Arc::new(Table(provider, None)));
+        return Ok(Table { read: provider, key: None, links: None });
     }
     // (planned by itself, not as a frame of a session: each holds a copy of the session's whole state, for every table a statement names)
     let plan = datafusion::logical_expr::LogicalPlanBuilder::scan(datafusion::logical_expr::UNNAMED_TABLE, datafusion::datasource::provider_as_source(provider), None)?.build()?;
@@ -1095,7 +1111,7 @@ pub fn named(provider: Arc<dyn TableProvider>, meta: &TableMeta, deleted: bool) 
     let plan = if meta.moved() { crate::answer::reordered(plan, &meta.sql_order())? } else { plan }; // (a column moved: SQL's order)
     // (its key as SQL names it, which each row it reads has alone)
     let key = (meta.merge.is_empty() && !meta.key.is_empty()).then(|| meta.key.iter().map(|k| plan.schema().index_of_column_by_name(None, meta.name_of(k))).collect::<Option<Vec<_>>>()).flatten();
-    Ok(Arc::new(Table(Arc::new(datafusion::catalog::view::ViewTable::new(plan, None)), key)))
+    Ok(Table { read: Arc::new(datafusion::catalog::view::ViewTable::new(plan, None)), key, links: None })
 }
 
 /// `name` as `scope` may read it (the session's: `session_for`): as it is for a token or a superuser; for a user
@@ -1378,31 +1394,45 @@ fn empties(rule: &str, plan: &datafusion::logical_expr::LogicalPlan) -> bool {
 
 /// A lake's table as clients list it (`information_schema.tables`, the shell's `.tables`, the
 /// console): a `BASE TABLE`, though it is planned as the query over its files and log it is (every
-/// call is `inner`'s, its plan included), with the places of its key's columns (`key_of`).
+/// call is `read`'s, its plan included), with the places of its key's columns (`key_of`) and its FOREIGN KEYs (`links_of`).
 #[derive(Debug)]
-pub struct Table(pub Arc<dyn TableProvider>, Option<Vec<usize>>);
+pub struct Table {
+    pub read: Arc<dyn TableProvider>,
+    key: Option<Vec<usize>>,
+    links: Option<Vec<crate::linked::Link>>,
+}
 
 /// The places of the columns of a lake's table that tell its rows apart, its key, under the wrapper a session may put around it.
 pub(crate) fn key_of(p: &dyn TableProvider) -> Option<Vec<usize>> {
     match p.downcast_ref::<Guarded>() {
         Some(g) => key_of(g.inner.as_ref()),
-        None => p.downcast_ref::<Table>()?.1.clone(),
+        None => p.downcast_ref::<Table>()?.key.clone(),
+    }
+}
+
+/// The FOREIGN KEYs Pondra enforces of a lake's table whose every row `p` reads, as the catalog has it now; None where it may read
+/// fewer (a grant's filter on its rows), or others (a transaction's own, another version's).
+pub(crate) fn links_of(p: &dyn TableProvider) -> Option<&[crate::linked::Link]> {
+    match p.downcast_ref::<Guarded>() {
+        Some(g) if g.rows.is_some() || g.why.is_some() => None,
+        Some(g) => links_of(g.inner.as_ref()),
+        None => p.downcast_ref::<Table>()?.links.as_deref(),
     }
 }
 
 #[async_trait::async_trait]
 impl TableProvider for Table {
-    fn schema(&self) -> SchemaRef { self.0.schema() }
+    fn schema(&self) -> SchemaRef { self.read.schema() }
     fn table_type(&self) -> datafusion::datasource::TableType { datafusion::datasource::TableType::Base }
-    fn constraints(&self) -> Option<&datafusion::common::Constraints> { self.0.constraints() }
-    fn get_logical_plan(&self) -> Option<std::borrow::Cow<'_, datafusion::logical_expr::LogicalPlan>> { self.0.get_logical_plan() }
-    fn get_column_default(&self, column: &str) -> Option<&Expr> { self.0.get_column_default(column) }
-    fn statistics(&self) -> Option<datafusion::common::Statistics> { self.0.statistics() }
+    fn constraints(&self) -> Option<&datafusion::common::Constraints> { self.read.constraints() }
+    fn get_logical_plan(&self) -> Option<std::borrow::Cow<'_, datafusion::logical_expr::LogicalPlan>> { self.read.get_logical_plan() }
+    fn get_column_default(&self, column: &str) -> Option<&Expr> { self.read.get_column_default(column) }
+    fn statistics(&self) -> Option<datafusion::common::Statistics> { self.read.statistics() }
     fn supports_filters_pushdown(&self, filters: &[&Expr]) -> datafusion::error::Result<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
-        self.0.supports_filters_pushdown(filters)
+        self.read.supports_filters_pushdown(filters)
     }
     async fn scan(&self, state: &dyn datafusion::catalog::Session, projection: Option<&Vec<usize>>, filters: &[Expr], limit: Option<usize>) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
-        self.0.scan(state, projection, filters, limit).await
+        self.read.scan(state, projection, filters, limit).await
     }
 }
 
@@ -1413,7 +1443,7 @@ pub(crate) fn lakes_own(p: &dyn TableProvider) -> bool {
         return lakes_own(g.inner.as_ref());
     }
     if let Some(t) = p.downcast_ref::<Table>() {
-        return lakes_own(t.0.as_ref());
+        return lakes_own(t.read.as_ref());
     }
     p.is::<Pruned>()
 }
@@ -3116,7 +3146,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
                     v => v?,
                 }
             };
-            let mut t = named(view, &meta, deleted)?;
+            let mut t = named_whole(view, &meta, deleted)?;
             if touched {
                 t = crate::txn::overlaid(&ctx, name, &meta.sql_key(), t, named_sys)?;
             }
