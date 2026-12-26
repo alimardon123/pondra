@@ -10,8 +10,9 @@
 //! it has a join its tables are about as big. Else the statement is planned as any other.
 //!
 //! And a plan is kept only where it is, but for its values, the plan its statement's own values gave (`kept`): one where a value
-//! decides more than what is compared (`$1 = 'x' OR …`) would run a wider plan, so such a form is planned each time. A LIMIT's
-//! and an OFFSET's value are told to the optimizer, so a form has a plan for each (`Kept::fixed`).
+//! decides more than what is compared (`$1 = 'x' OR …`) would run a wider plan, so such a form is planned each time. What that
+//! can't tell is what another value would have decided. So each value stands beside a column, in a comparison that takes it by its
+//! type alone, not by what it says (`typed`): no text beside bytes or a DECIMAL, which are read by their digits and escapes.
 use crate::engine::Params;
 use crate::ledger::{ByteLru, Charged};
 use crate::optimize::{any_expr, any_in, any_step, every_expr, expr_down, expr_up, exprs_mapped, inputs_mapped, named_exprs, subqueries_mapped};
@@ -25,7 +26,7 @@ use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::{Constraints, DFSchema, TableReference};
 use datafusion::datasource::{provider_as_source, source_as_provider};
 use datafusion::execution::SessionState;
-use datafusion::logical_expr::expr::Placeholder;
+use datafusion::logical_expr::expr::{Cast, Placeholder};
 use datafusion::logical_expr::utils::{conjunction, split_conjunction_owned};
 use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, TableSource, Volatility};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
@@ -34,7 +35,7 @@ use datafusion::scalar::ScalarValue;
 use std::any::TypeId;
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{BuildHasher, Hash};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 /// The plans a lake keeps for its statements' forms, and how often each form not kept was asked lately.
@@ -43,12 +44,13 @@ pub struct KeptPlans {
     /// A form's runs since its last try, and how many it waits for: by its hash alone, as most texts never come again.
     asked: Mutex<lru::LruCache<u64, (u32, u32)>>,
     /// The statements given a kept plan so far.
-    taken: AtomicU64,
+    #[cfg(test)]
+    taken: std::sync::atomic::AtomicU64,
 }
 
 /// The most the plans kept hold, a lake's, and how many forms have one.
 const MOST: (usize, usize) = (32 << 20, 512);
-/// The plans one form may have: each LIMIT a value of its own, and a table read from its log, its files or both.
+/// The plans one form may have: a table read from its log, its files or both.
 const OF_A_FORM: usize = 8;
 /// The longest text and the most values a form may have (an `IN` list of thousands is planned each time).
 const LONGEST: (usize, usize) = (16 << 10, 200);
@@ -57,7 +59,7 @@ impl crate::lake_state::LakeState for KeptPlans {
     const NAME: &'static str = "kept_plans";
     const ABOUT: &'static str = "the plans of statements sent again with other values";
     fn make() -> Self {
-        KeptPlans { kept: Mutex::new(ByteLru::new(MOST.0).with_count(MOST.1)), asked: Mutex::new(lru::LruCache::new(std::num::NonZeroUsize::new(4096).unwrap())), taken: Default::default() }
+        KeptPlans { kept: Mutex::new(ByteLru::new(MOST.0).with_count(MOST.1)), asked: Mutex::new(lru::LruCache::new(std::num::NonZeroUsize::new(4096).unwrap())), #[cfg(test)] taken: Default::default() }
     }
     fn cache(self: Arc<Self>) -> Option<Arc<dyn Charged>> { Some(self) }
 }
@@ -74,12 +76,12 @@ impl Charged for KeptPlans {
     fn gives_back(&self) -> bool { true }
 }
 
-/// What a plan is kept by: the statement's text, its values' types, the time zone it is planned in, and whether its tables are
-/// read as anyone reads them (`txn::reads_as_anyone`, which a page over a foreign key asks: `linked`).
+/// What a plan is kept by: the statement's text, its values' names and types, the time zone it is planned in, and whether its
+/// tables are read as anyone reads them (`txn::reads_as_anyone`, which a page over a foreign key asks: `linked`).
 #[derive(PartialEq, Eq, Hash, Clone)]
 struct Form {
     text: String,
-    types: Vec<DataType>,
+    types: Vec<(String, DataType)>,
     zone: Option<String>,
     anyone: bool,
 }
@@ -88,9 +90,8 @@ struct Form {
 struct Kept {
     /// The optimised plan: its tables `Hollow`, its values placeholders, `$:0` the first of `values`.
     plan: LogicalPlan,
-    values: Values,
-    /// The values it was made for, by their place in the statement's: a LIMIT's.
-    fixed: Vec<(usize, ScalarValue)>,
+    /// What each is worked out from: a part of the statement that reads its parameters and no column.
+    values: Vec<Expr>,
     tables: Vec<Table>,
     /// Do its tables' sizes say how it is joined?
     joined: bool,
@@ -101,42 +102,20 @@ struct Kept {
     used: AtomicBool,
 }
 
-/// What a kept plan's values are worked out from: each a part of the statement that reads its parameters and no column.
-#[derive(Default)]
-struct Values {
-    each: Vec<Expr>,
-    /// The values (`$=0` the first) compared with a column of another type, which they were given: only a value that this type
-    /// holds whole may be, as the optimizer turns one it knows to it rather than each row's.
-    whole: Vec<(Expr, DataType)>,
-}
-
-impl Values {
-    /// The values for `params`; None where one is NULL, can't be worked out, or isn't whole in its type.
-    fn of(&self, params: &Params, state: &SessionState) -> Option<Vec<ScalarValue>> {
-        let whole = self.whole.iter().map(|(e, t)| as_whole(&worked(e, params, &[], state)?, t)).collect::<Option<Vec<_>>>()?;
-        self.each.iter().map(|e| worked(e, params, &whole, state).filter(|v| !v.is_null())).collect()
+/// `e`, which reads no column, worked out for `params`: each of the type its placeholder says; None where it isn't whole in it.
+fn worked(e: &Expr, params: &Params, state: &SessionState) -> Option<ScalarValue> {
+    let value = |p: &Placeholder| as_whole(given(p, params)?, p.field.as_ref()?.data_type());
+    if let Expr::Placeholder(p) = e {
+        return value(p);
     }
-}
-
-/// `e`, which reads no column, worked out for `params` and the `whole` values.
-fn worked(e: &Expr, params: &Params, whole: &[ScalarValue], state: &SessionState) -> Option<ScalarValue> {
-    match e {
-        Expr::Placeholder(p) => match p.id.strip_prefix("$=") {
-            Some(n) => whole.get(n.parse::<usize>().ok()?).cloned(),
-            None => given(p, params).cloned(),
-        },
-        Expr::Literal(v, _) => Some(v.clone()),
-        Expr::Cast(c) => worked(&c.expr, params, whole, state)?.cast_to(c.field.data_type()).ok(),
-        e => {
-            let e = expr_up(e.clone(), &mut |e| {
-                Ok(match &e {
-                    Expr::Placeholder(_) => worked(&e, params, whole, state).map_or(Transformed::no(e), |v| Transformed::yes(Expr::Literal(v, None))),
-                    _ => Transformed::no(e),
-                })
-            });
-            constant(e.ok()?.data, state).ok()
-        }
-    }
+    let mut whole = true;
+    let e = expr_up(e.clone(), &mut |e| {
+        let Expr::Placeholder(p) = &e else { return Ok(Transformed::no(e)) };
+        let v = value(p);
+        whole &= v.is_some();
+        Ok(v.map_or_else(|| Transformed::no(e), |v| Transformed::yes(Expr::Literal(v, None))))
+    });
+    constant(e.ok().filter(|_| whole)?.data, state).ok()
 }
 
 /// A constant's value; a sum too large for its type is refused, as where the plan works it out.
@@ -152,7 +131,12 @@ fn constant(e: Expr, state: &SessionState) -> Result<ScalarValue> {
 fn given<'a>(p: &Placeholder, params: &'a Params) -> Option<&'a ScalarValue> { params.iter().find(|(name, _)| p.id.strip_prefix('$') == Some(name.as_str())).map(|(_, v)| v) }
 
 /// `v` as a `t`, where a `t` says it whole.
-fn as_whole(v: &ScalarValue, t: &DataType) -> Option<ScalarValue> { v.cast_to(t).ok().filter(|c| c.cast_to(&v.data_type()).is_ok_and(|back| back == *v)) }
+fn as_whole(v: &ScalarValue, t: &DataType) -> Option<ScalarValue> {
+    if v.data_type() == *t {
+        return Some(v.clone());
+    }
+    v.cast_to(t).ok().filter(|c| c.cast_to(&v.data_type()).is_ok_and(|back| back == *v))
+}
 
 /// Does `e` read a parameter and otherwise only constants, so one value stands for it as a statement runs?
 fn of_parameters(e: &Expr) -> bool {
@@ -204,7 +188,8 @@ pub(crate) fn asked<'a>(lake: &Lake, ctx: &SessionContext, query: &str, params: 
     if !fits || crate::learned::on() || crate::set::any() || crate::query::retrying(ctx) || crate::explain::asked(query) {
         return None;
     }
-    let types = params.iter().map(|(_, v)| v.data_type()).collect();
+    let mut types: Vec<_> = params.iter().map(|(name, v)| (name.clone(), v.data_type())).collect();
+    types.sort_unstable_by(|a, b| a.0.cmp(&b.0)); // (a request's come in any order)
     let form = Form { text: query.to_string(), types, zone: crate::set::zone(), anyone: crate::txn::reads_as_anyone() };
     Some(Asked { home: lake.state::<KeptPlans>().ok()?, form, params })
 }
@@ -214,9 +199,10 @@ impl Asked<'_> {
     pub(crate) async fn plan(&self, ctx: &SessionContext) -> Option<(SessionState, LogicalPlan)> {
         let kept = self.home.kept.lock().unwrap().get(&self.form).cloned()?;
         let state = crate::engine::statement_state(ctx);
-        for k in kept.iter().filter(|k| k.fixed.iter().all(|(i, v)| self.params[*i].1 == *v)) {
+        for k in kept.iter() {
             if let Some(plan) = k.filled(ctx, &state, self.params).await {
                 crate::history::named(&k.columns);
+                #[cfg(test)]
                 self.home.taken.fetch_add(1, Relaxed);
                 if !k.used.swap(true, Relaxed) {
                     self.home.asked.lock().unwrap().pop(&self.key()); // (its form's plans are worth making: the next is not waited for long)
@@ -287,13 +273,10 @@ async fn kept(ctx: &SessionContext, text: &str, tree: Option<&crate::context::Pa
         scans += matches!(p, LogicalPlan::TableScan(_)) as usize;
         false
     });
-    let mut fixed = BTreeSet::new();
-    let mut values = Values::default();
-    let plan = compared(typed(plan, params, &mut fixed)?.data, params, &state, &mut values)?;
+    let Some(plan) = typed(plan, params)? else { return Ok(Err("a value beside no column that takes it by its type alone")) };
     let plan = state.optimize(&crate::linked::paged(ctx, plan)?)?;
-    let Some(plan) = Hollowed::of(plan, &sources, &mut values)? else { return Ok(Err("rows of no table it names")) };
-    let fixed = fixed.into_iter().map(|i| (i, params[i].1.clone())).collect();
-    let k = Kept { plan, values, fixed, tables, joined: scans > 1, functions, columns, used: AtomicBool::new(false) };
+    let Some((plan, values)) = Hollowed::of(plan, &sources)? else { return Ok(Err("rows of no table it names")) };
+    let k = Kept { plan, values, tables, joined: scans > 1, functions, columns, used: AtomicBool::new(false) };
     // (with its own values and tables back in it, the plan they gave: else a value said more than the placeholder)
     let Some(again) = k.filled(ctx, &state, params).await else { return Ok(Err("a value it can't take")) };
     let (one, other) = (said(optimised), said(&again));
@@ -307,78 +290,93 @@ async fn kept(ctx: &SessionContext, text: &str, tree: Option<&crate::context::Pa
     Ok(Ok(k))
 }
 
-/// `plan` with each placeholder the type of its value in `params`; in a LIMIT, the value itself, its place left in `fixed`.
-fn typed(plan: LogicalPlan, params: &Params, fixed: &mut BTreeSet<usize>) -> datafusion::common::Result<Transformed<LogicalPlan>> {
-    let place = |p: &Placeholder| params.iter().position(|(name, _)| p.id.strip_prefix('$') == Some(name.as_str()));
-    crate::bound::replaced(plan, &mut |limit, p| {
-        let i = place(p)?;
-        let v = &params[i].1;
-        Some(match limit {
-            true => {
-                fixed.insert(i);
-                Expr::Literal(v.clone(), None)
-            }
-            false => parameter(p.id.clone(), v.data_type()),
-        })
-    })
-}
-
 fn parameter(id: String, t: DataType) -> Expr { Expr::Placeholder(Placeholder::new_with_field(id, Some(Arc::new(Field::new("", t, false))))) }
 
-/// `plan` with each value of a WHERE's or a join's comparison given the type of the column it is compared with, where it is whole
-/// in it: as the optimizer turns a value to a column's type, which it can't for one it doesn't know.
-fn compared(plan: LogicalPlan, params: &Params, state: &SessionState, values: &mut Values) -> Result<LogicalPlan> {
+/// `plan` with each parameter typed: as the column it is compared with, where both are numbers (as the optimizer turns a value to a
+/// column's type, which it can't for one it doesn't know), else as its value. None where one stands anywhere but beside a column in
+/// a WHERE's or a join's comparison, or where another value of its type may be taken otherwise (`taken_as`).
+fn typed(plan: LogicalPlan, params: &Params) -> Result<Option<LogicalPlan>> {
+    let (mut all, mut placed) = (0, 0);
+    every_expr(&plan, &mut |e| all += matches!(e, Expr::Placeholder(_)) as usize);
     let mut down = |p: LogicalPlan| {
         if !matches!(p, LogicalPlan::Filter(_) | LogicalPlan::Join(_)) || !any_expr(&p, &mut |e| matches!(e, Expr::Placeholder(_))) {
             return Ok(Transformed::no(p));
         }
         let mut schema = DFSchema::empty();
         p.inputs().iter().for_each(|i| schema.merge(i.schema()));
-        let mut as_beside = |v: &mut Expr, beside: &Expr| {
-            if parametered(beside) || !of_parameters(v) {
-                return;
-            }
-            let (Ok(t), Ok(own)) = (beside.get_type(&schema), v.get_type(&schema)) else { return };
-            if t != own && worked(v, params, &[], state).is_some_and(|v| as_whole(&v, &t).is_some()) {
-                let new = parameter(format!("$={}", values.whole.len()), t.clone());
-                values.whole.push((std::mem::replace(v, new), t));
+        let mut put = |v: &mut Expr, beside: &Expr, listed: bool| {
+            if let Some(new) = operand(v, beside, &schema, listed, params) {
+                *v = new;
+                placed += 1;
             }
         };
         named_exprs(p, &mut |e| {
             expr_down(e, &mut |mut e| {
                 match &mut e {
                     Expr::BinaryExpr(b) if compares(b.op) => {
-                        as_beside(&mut b.right, &b.left);
-                        as_beside(&mut b.left, &b.right);
+                        put(&mut b.right, &b.left, false);
+                        put(&mut b.left, &b.right, false);
                     }
-                    Expr::Between(b) => {
-                        as_beside(&mut b.low, &b.expr);
-                        as_beside(&mut b.high, &b.expr);
-                    }
-                    Expr::InList(l) => l.list.iter_mut().for_each(|v| as_beside(v, &l.expr)),
+                    Expr::Between(b) => [&mut b.low, &mut b.high].into_iter().for_each(|v| put(v, &b.expr, false)),
+                    Expr::InList(l) => l.list.iter_mut().for_each(|v| put(v, &l.expr, true)),
+                    Expr::Like(l) => put(&mut l.pattern, &l.expr, false),
                     _ => return Ok(Transformed::no(e)),
                 }
                 Ok(Transformed::yes(e))
             })
         })
     };
-    Ok(crate::optimize::plans_down(plan, &mut down)?.data)
+    let plan = crate::optimize::plans_down(plan, &mut down)?.data;
+    Ok((placed == all).then_some(plan))
+}
+
+/// `v`, a parameter (or one a function reads as a uuid or a jsonb: `pg_trace::read_placeholder`), typed as it is compared with
+/// `beside`; None for anything else, and where `beside` is no column's or takes a value by more than its type.
+fn operand(v: &Expr, beside: &Expr, schema: &DFSchema, listed: bool, params: &Params) -> Option<Expr> {
+    if !beside.any_column_refs() || parametered(beside) {
+        return None;
+    }
+    let own = |p: &Placeholder| given(p, params).map(ScalarValue::data_type);
+    match v {
+        Expr::Placeholder(p) => Some(parameter(p.id.clone(), taken_as(own(p)?, &beside.to_field(schema).ok()?.1, listed)?)),
+        Expr::ScalarFunction(_) if of_parameters(v) => Some(expr_up(v.clone(), &mut |e| Ok(match &e {
+            Expr::Placeholder(p) => own(p).map_or_else(|| Transformed::no(e.clone()), |t| Transformed::yes(parameter(p.id.clone(), t))),
+            _ => Transformed::no(e),
+        })).ok()?.data),
+        _ => None,
+    }
+}
+
+/// The type a value of type `own` is compared as beside `column`; None where what the value says may count, not its type alone: a
+/// text is read by its escapes beside bytes, by its digits beside a DECIMAL (`quoted::finer`), in the session's zone beside an
+/// instant and by its type's rules beside a uuid, an enum or a CHAR; a number may be whole in a REAL and be another there, and
+/// a list's zero is a comparison of its own (`zeros_in`).
+fn taken_as(own: DataType, column: &Field, listed: bool) -> Option<DataType> {
+    let number = |t: &DataType| t.is_integer() || t.is_decimal() || *t == DataType::Float64 && !listed;
+    let t = column.data_type();
+    let plain = column.metadata().get(crate::type_names::MARK).is_none_or(|m| m.starts_with("varchar"));
+    let text = t.is_string() || matches!(t, DataType::Date32 | DataType::Timestamp(_, None)) || matches!(t, DataType::Timestamp(..)) && crate::set::clock().is_none();
+    match own {
+        _ if !plain => None,
+        DataType::Utf8 => text.then_some(own),
+        DataType::Boolean => (own == *t).then_some(own),
+        own => (number(&own) && number(t)).then(|| t.clone()),
+    }
 }
 
 /// A plan made hollow: its tables' sources by where they are found again, what reads its parameters by its place in `values`.
 struct Hollowed<'a> {
     sources: &'a HashMap<usize, (usize, usize)>,
-    values: &'a mut Values,
+    values: Vec<Expr>,
     unknown: bool,
 }
 
 impl<'a> Hollowed<'a> {
-    /// `plan` made hollow, what its values are worked out from left in `values`; None where it reads rows of a source not among
-    /// `sources`.
-    fn of(plan: LogicalPlan, sources: &'a HashMap<usize, (usize, usize)>, values: &'a mut Values) -> Result<Option<LogicalPlan>> {
-        let mut hollow = Hollowed { sources, values, unknown: false };
+    /// `plan` made hollow, and what its values are worked out from; None where it reads rows of a source not among `sources`.
+    fn of(plan: LogicalPlan, sources: &'a HashMap<usize, (usize, usize)>) -> Result<Option<(LogicalPlan, Vec<Expr>)>> {
+        let mut hollow = Hollowed { sources, values: vec![], unknown: false };
         let plan = hollow.made(plan)?.data;
-        Ok((!hollow.unknown).then_some(plan))
+        Ok((!hollow.unknown).then_some((plan, hollow.values)))
     }
 
     fn made(&mut self, plan: LogicalPlan) -> datafusion::common::Result<Transformed<LogicalPlan>> {
@@ -398,8 +396,8 @@ impl<'a> Hollowed<'a> {
         if !of_parameters(&e) {
             return Ok(Transformed::no(e));
         }
-        let new = parameter(format!("$:{}", self.values.each.len()), e.get_type(&DFSchema::empty())?);
-        self.values.each.push(e);
+        let new = parameter(format!("$:{}", self.values.len()), e.get_type(&DFSchema::empty())?);
+        self.values.push(e);
         Ok(Transformed::new(new, true, TreeNodeRecursion::Jump))
     }
 }
@@ -559,7 +557,7 @@ impl Kept {
         if !self.functions.stand(state) {
             return None;
         }
-        let values = self.values.of(params, state)?;
+        let values = self.values.iter().map(|e| worked(e, params, state).filter(|v| !v.is_null())).collect::<Option<Vec<_>>>()?;
         let mut sources = Vec::with_capacity(self.tables.len());
         for t in &self.tables {
             sources.push(t.reads(ctx.table_provider(t.name.clone()).await.ok()?, self.joined)?);
@@ -613,7 +611,8 @@ fn fill(plan: LogicalPlan, values: &[ScalarValue], sources: &[Vec<Arc<dyn TableS
 
 /// DataFusion's `push_down_filter` for a plan with parameters. Under an outer or an anti join it repeats a condition for the
 /// other side's rows only where it meets no NULL, which it finds by working the condition out: it can't, of a parameter. A
-/// comparison meets no NULL whatever it is compared with (`strict`), so each parameter of one is given the rule as a value.
+/// comparison meets no NULL whatever it is compared with (`strict`), so each parameter of one is given the rule as a value under a
+/// cast: the rule works that out, and never sets it against another's value (of `n > $1 AND n > 5` it would keep one).
 #[derive(Debug)]
 pub(crate) struct Pushed(pub(crate) Arc<dyn OptimizerRule + Send + Sync>);
 
@@ -638,7 +637,7 @@ impl OptimizerRule for Pushed {
             p => Ok(Transformed::no(p)),
         })?;
         let pushed = self.0.rewrite(given.data, config)?;
-        pushed.map_data(|p| Ok(crate::optimize::plans_down(p, &mut |p| exprs_mapped(p, &mut |e| expr_up(e, &mut |e| Ok(as_parameter(e)))))?.data))
+        pushed.map_data(|p| Ok(crate::optimize::plans_down(p, &mut |p| exprs_mapped(p, &mut |e| expr_down(e, &mut |e| Ok(as_parameter(e)))))?.data))
     }
 }
 
@@ -647,22 +646,27 @@ fn parametered(e: &Expr) -> bool { any_in(e, &mut |e| matches!(e, Expr::Placehol
 fn as_value(e: Expr) -> Transformed<Expr> {
     let Expr::Placeholder(p) = &e else { return Transformed::no(e) };
     match p.field.as_ref().map(|f| ScalarValue::new_default(f.data_type())) {
-        Some(Ok(v)) => Transformed::yes(Expr::Literal(v, Some(FieldMetadata::from(HashMap::from([(STANDS_FOR.to_string(), p.id.clone())]))))),
+        Some(Ok(v)) => {
+            let t = v.data_type();
+            let marked = Expr::Literal(v, Some(FieldMetadata::from(HashMap::from([(STANDS_FOR.to_string(), p.id.clone())]))));
+            Transformed::yes(Expr::Cast(Cast::new(Box::new(marked), t)))
+        }
         _ => Transformed::no(e),
     }
 }
 
 fn as_parameter(e: Expr) -> Transformed<Expr> {
+    let marked = |e: &Expr| match e {
+        Expr::Literal(v, Some(m)) => m.inner().get(STANDS_FOR).map(|id| parameter(id.clone(), v.data_type())),
+        _ => None,
+    };
     match &e {
-        Expr::Literal(v, Some(m)) => match m.inner().get(STANDS_FOR) {
-            Some(id) => Transformed::yes(parameter(id.clone(), v.data_type())),
-            None => Transformed::no(e),
-        },
+        Expr::Cast(c) => marked(&c.expr).map_or_else(|| Transformed::no(e), |p| Transformed::new(p, true, TreeNodeRecursion::Jump)),
         _ => Transformed::no(e),
     }
 }
 
-/// Is `e` a comparison that is NULL for a row whose column is, whatever the values beside it are?
+/// Is `e` a column's comparison that is NULL for a row whose column is, whatever the values beside it are?
 fn strict(e: &Expr) -> bool {
     fn value(e: &Expr) -> bool {
         match e {
@@ -674,7 +678,7 @@ fn strict(e: &Expr) -> bool {
             _ => false,
         }
     }
-    match e {
+    e.any_column_refs() && match e {
         Expr::BinaryExpr(b) => compares(b.op) && value(&b.left) && value(&b.right),
         Expr::Between(b) => value(&b.expr) && value(&b.low) && value(&b.high),
         Expr::InList(l) => value(&l.expr) && l.list.iter().all(value),

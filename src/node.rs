@@ -9796,10 +9796,14 @@ mod tests {
                 let (app, node, sql) = (app.clone(), node.clone(), sql.to_string());
                 async move { run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
             };
+            let turned = std::cell::Cell::new(false); // (a request's values come in any order)
             let ask = |sql: String, values: Vec<datafusion::scalar::ScalarValue>| {
                 let (app, scope) = (app.clone(), node.scope.clone());
+                let mut params: Vec<_> = values.into_iter().enumerate().map(|(i, v)| ((i + 1).to_string(), v)).collect();
+                if turned.replace(!turned.get()) {
+                    params.reverse();
+                }
                 async move {
-                    let params: Vec<_> = values.into_iter().enumerate().map(|(i, v)| ((i + 1).to_string(), v)).collect();
                     let front = crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap();
                     let rows = app.query_front(&front, &params, Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
                     datafusion::arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string()
@@ -9811,6 +9815,10 @@ mod tests {
             run("INSERT INTO c SELECT i, 'n' || i, 'c' || i % 5 FROM generate_series(1, 50) g(i)").await;
             run("INSERT INTO o SELECT i, i % 50 + 1, i FROM generate_series(1, 200) g(i)").await;
             run("INSERT INTO plain SELECT i, 'v' || i FROM generate_series(1, 50) g(i)").await;
+            run("CREATE TABLE raw (id INT, b BYTEA)").await;
+            run("INSERT INTO raw VALUES (1, 'abc'), (2, 'ab')").await;
+            run("CREATE VIEW low AS SELECT * FROM c WHERE id < 5").await;
+            run("CREATE VIEW first_city AS SELECT * FROM c WHERE city = 'c1'").await;
             let (int, big, text) = (|v| Int32(Some(v)), |v| Int64(Some(v)), |v: &str| Utf8(Some(v.into())));
             // (each statement, its runs' values, and whether a plan is kept for it)
             let asked = |kept: bool| match kept {
@@ -9820,12 +9828,23 @@ mod tests {
                     ("SELECT o.id, c.name FROM o JOIN c ON c.id = o.customer WHERE o.total < $1 ORDER BY o.id DESC LIMIT 3", vec![vec![int(20)], vec![int(120)], vec![int(77)], vec![int(1)]]),
                     ("SELECT v FROM plain WHERE id BETWEEN $1 AND $2 ORDER BY id", vec![vec![big(1), big(3)], vec![big(4), big(4)], vec![big(9), big(7)], vec![big(48), big(90)]]),
                     ("SELECT name FROM c WHERE EXISTS (SELECT 1 FROM o WHERE o.customer = c.id AND o.id > $1) ORDER BY id", vec![vec![big(190)], vec![big(198)], vec![big(0)], vec![big(500)]]),
-                    ("SELECT id FROM o WHERE customer IN ($1, $1 + 1, $1 * 2) AND total > $2 % 7 ORDER BY id", vec![vec![int(3), big(9)], vec![int(20), big(6)], vec![int(1), big(0)], vec![int(49), big(13)]]),
-                    ("SELECT name FROM c WHERE name LIKE '%' || $1 || '%' AND id BETWEEN $2 AND $2 + 20 ORDER BY id", vec![vec![text("1"), int(3)], vec![text("n2"), int(9)], vec![text("%"), int(40)], vec![text("_4"), int(20)]]),
+                    ("SELECT name FROM c WHERE name LIKE $1 AND id BETWEEN $2 AND $3 ORDER BY id", vec![vec![text("%1%"), int(3), int(23)], vec![text("n2%"), int(9), int(29)], vec![text("%"), int(40), int(41)], vec![text("_4"), int(20), int(40)]]),
+                    ("SELECT id FROM o WHERE customer IN ($1, $2) AND total <> $3 ORDER BY id", vec![vec![big(3), big(4), big(2)], vec![big(20), big(21), big(6)], vec![big(1), big(5), big(0)], vec![big(49), big(3), big(13)]]),
                     ("SELECT count(*) AS n FROM o", vec![vec![], vec![], vec![]]),
                 ],
                 false => vec![
                     ("SELECT name FROM c WHERE $1 = 'all' OR city = $1 ORDER BY id", vec![vec![text("all")], vec![text("c1")], vec![text("all")], vec![text("c2")]]),
+                    // (what another value would have decided: which of two bounds on a column counts, a view's among them)
+                    ("SELECT id FROM plain WHERE id > $1 AND id > 10 ORDER BY id", vec![vec![big(5)], vec![big(5)], vec![big(20)], vec![big(5)]]),
+                    ("SELECT id FROM plain WHERE id > $1 AND id > $2 ORDER BY id", vec![vec![big(5), big(10)], vec![big(5), big(10)], vec![big(20), big(10)], vec![big(5), big(10)]]),
+                    ("SELECT name FROM low WHERE id < $1 ORDER BY id", vec![vec![int(3)], vec![int(3)], vec![int(100)], vec![int(3)]]),
+                    ("SELECT name FROM first_city WHERE city = $1 ORDER BY id", vec![vec![text("c2")], vec![text("c2")], vec![text("c1")], vec![text("c2")]]),
+                    // (a text read by what it says)
+                    ("SELECT id FROM raw WHERE b = $1 ORDER BY id", vec![vec![text("abc")], vec![text("abc")], vec![text("\\x6162")], vec![text("abc")]]),
+                    ("SELECT id FROM o WHERE total IN ($1) ORDER BY id", vec![vec![text("1")], vec![text("1")], vec![text("1.005")], vec![text("2.00")]]),
+                    // (values worked out)
+                    ("SELECT id FROM o WHERE customer IN ($1, $1 + 1, $1 * 2) AND total > $2 % 7 ORDER BY id", vec![vec![int(3), big(9)], vec![int(20), big(6)], vec![int(1), big(0)], vec![int(49), big(13)]]),
+                    ("SELECT name FROM c WHERE name LIKE '%' || $1 || '%' AND id BETWEEN $2 AND $2 + 20 ORDER BY id", vec![vec![text("1"), int(3)], vec![text("n2"), int(9)], vec![text("%"), int(40)], vec![text("_4"), int(20)]]),
                     ("SELECT id FROM plain WHERE id > $1 AND now() IS NOT NULL ORDER BY id", vec![vec![big(47)], vec![big(48)], vec![big(49)]]),
                 ],
             };
@@ -9856,18 +9875,14 @@ mod tests {
                     }
                 }
             }
-            // (a value that is worked out and doesn't fit is refused by a kept plan too)
-            let front = crate::routines::expand_front(&app.lake, asked(true)[5].0, &node.scope).await.unwrap();
-            let refused = app.query_front(&front, &[("1".into(), int(i32::MAX)), ("2".into(), Int64(Some(i64::MAX)))], Some("0"), &node.scope).await;
-            assert!(refused.is_ok(), "{refused:?}");
-            let most = "SELECT v FROM plain WHERE id = $1 * 2";
-            for i in 0..9 {
-                ask(most.into(), vec![big(i)]).await;
+            // (a value its column's type can't say is no kept plan's: 5,000,000,000 beside an INT, 2.5)
+            let either = "SELECT id FROM o WHERE customer IN ($1, $2) AND total <> $3 ORDER BY id";
+            for (values, rows) in [([big(3), big(5_000_000_000), big(0)], 4), ([big(3), big(4), big(2)], 7)] {
+                let before = plans.taken();
+                assert_eq!(ask(either.into(), values.to_vec()).await.lines().count() - 4, rows);
+                assert_eq!(plans.taken() - before, (rows == 7) as u64);
             }
-            let front = crate::routines::expand_front(&app.lake, most, &node.scope).await.unwrap();
-            let refused = app.query_front(&front, &[("1".into(), big(i64::MAX))], Some("0"), &node.scope).await.unwrap_err();
-            assert!(format!("{refused:#}").contains("out of range"), "{refused:#}");
-            // (a LIMIT's value has a plan of its own, and NULL none)
+            // (nor for a LIMIT's value, or a NULL)
             let page = "SELECT name FROM c WHERE id > $1 ORDER BY id LIMIT $2";
             for _ in 0..4 {
                 for (from, most) in [(3, 2), (4, 5), (9, 2), (1, 5)] {
@@ -9875,11 +9890,14 @@ mod tests {
                     assert_eq!(rows, ask(format!("SELECT name FROM c WHERE id > {from} ORDER BY id LIMIT {most} -- {}", uuid::Uuid::new_v4()), vec![]).await, "{from} {most}");
                 }
             }
+            let one = "SELECT name FROM c WHERE id = $1 AND name <> $2";
             let before = plans.taken();
-            ask(page.into(), vec![int(7), big(5)]).await;
-            assert_eq!(plans.taken() - before, 1, "a LIMIT it had before");
-            assert_eq!(ask(page.into(), vec![Int32(None), big(5)]).await.lines().count(), 4, "a NULL meets no row");
-            assert_eq!(plans.taken() - before, 1, "a NULL is planned");
+            for i in 1..6 {
+                ask(one.into(), vec![int(i), text("x")]).await;
+            }
+            assert_eq!(plans.taken() - before, 3, "kept at its second run");
+            assert_eq!(ask(one.into(), vec![Int32(None), text("x")]).await.lines().count(), 4, "a NULL meets no row");
+            assert_eq!(plans.taken() - before, 3, "a NULL is planned, and so is a LIMIT's value");
             // (a table changed, and another one of its name)
             let all = "SELECT * FROM plain WHERE id = $1";
             for i in 1..6 {
