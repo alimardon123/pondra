@@ -42,7 +42,19 @@ The same file in queries (4 cores, no server), best of four, in ms (CPU in brack
 | An aggregate of each column | 285 (1,022) | 161 (606) | 312 (1,003) |
 | One column's sum | 222 (802) | 87 (319) | 204 (633) |
 | Into a table | 561 (1,845) | 403 (1,328) | 344 (1,109) |
-LISTS
+
+The same rows as one list (219 MB), and a row a line compressed (gzip, 42 MB), which are gone through from their start (point 6):
+
+| | As published | Now | DuckDB |
+|---|---|---|---|
+| A list: `count(*)` | 1,314 | 206 (402) | 683 |
+| A list: an aggregate of each column | 1,747 | 233 (722) | 1,425 |
+| A list: one column's sum | 1,438 | 207 (444) | 883 |
+| A list: into a table | 2,246 | 444 (1,278) | 1,411 |
+| Compressed: `count(*)` | 1,216 | 454 (694) | 747 |
+| Compressed: an aggregate of each column | 1,406 | 516 (1,034) | 911 |
+| Compressed: one column's sum | 1,186 | 450 (701) | 718 |
+| Compressed: into a table | 1,590 | 654 (1,628) | 909 |
 
 ## Rejected
 
