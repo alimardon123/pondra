@@ -44,6 +44,13 @@ one, a limit written anew, `NOT IN` of a few values spelled out, an equality's s
 its cheap conditions moved first. They do now, and a debug build stops
 at a rule that doesn't, so every unit test that plans a query checks all of them, ours too (invariant 628).
 
+Two more changes to those crates, found in what the plans run:
+
+- **A GROUP BY key that a WHERE fixes to one value is no order to group by** (`InputOrderMode`). No group ends early by it, and groups
+  of ordered input are found a row at a time.
+- **A column of counts says how big it is without asking each count** (`heap_size.rs`). `count(*)` was asked at every batch, so a GROUP BY
+  of 1.5 million groups spent a sixth of its time adding up zeros.
+
 ## What it gives
 
 Four cores, SF1 held in memory, each program in turns with the one before it:
