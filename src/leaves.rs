@@ -132,7 +132,8 @@ fn lists(c: &ArrayRef, lenient: bool) -> Result<ArrayRef> {
 fn bytes(c: &ArrayRef, lenient: bool) -> Result<ArrayRef> {
     let texts = cast(c, &DataType::Utf8)?;
     let texts = texts.as_string::<i32>();
-    if !texts.values().contains(&b'\\') {
+    let (first, last) = (texts.value_offsets()[0] as usize, texts.value_offsets()[texts.len()] as usize); // (a batch may be a part of a longer one)
+    if !texts.values()[first..last].contains(&b'\\') {
         return Ok(Arc::new(BinaryArray::from(texts.clone()))); // (with no escape a text is its own bytes)
     }
     let read = |s: Option<&str>| match s.map(crate::pg_bytea::parse) {
