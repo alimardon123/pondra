@@ -36,7 +36,7 @@ pub(crate) fn once(e: Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<Transfor
     let condition = e.is::<NotExpr>() || e.is::<IsNullExpr>() || e.is::<IsNotNullExpr>() || e.is::<InListExpr>();
     let condition = condition || e.downcast_ref::<BinaryExpr>().is_some_and(|b| b.op().supports_propagation() || b.op().is_logic_operator());
     if !condition && slow(&e, schema) {
-        if let Some(over) = PerValue::of(&e).filter(|p| counted(schema.field(p.column).data_type())) {
+        if let Some(over) = PerValue::of(&e).filter(|p| schema.fields().get(p.column).is_some_and(|f| counted(f.data_type()))) {
             return Ok(Transformed::yes(Arc::new(over)));
         }
     }
