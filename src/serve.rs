@@ -1631,8 +1631,8 @@ async fn tail_hits(lake: &Lake, table: &str, meta: &TableMeta, keys: &[ArrayRef]
 fn with_ids(rows: &[RecordBatch], b: usize, n: u64) -> Result<RecordBatch> {
     let batch = rows.get(b).context("a segment's batch is missing")?;
     match batch.column_by_name(crate::text::ROW_ID) {
-        Some(_) => Ok(batch.clone()),
-        None => crate::row_stamps::identified(batch, n, rows[..b].iter().map(|b| b.num_rows() as u64).sum()),
+        Some(ids) if ids.null_count() == 0 => Ok(batch.clone()),
+        _ => crate::row_stamps::identified(batch, n, rows[..b].iter().map(|b| b.num_rows() as u64).sum()),
     }
 }
 
