@@ -3,6 +3,7 @@
 
 mod answer {
     use crate::answer::*;
+    use crate::file_formats::Indexed;
     use datafusion::arrow::array::{Float64Array, Int64Array, StringViewArray};
     use datafusion::arrow::array::ArrayRef;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -729,6 +730,7 @@ mod passes {
                 (Phase::Wants, "sort_names.forms"), // (an ORDER BY key that reads the FROM's column beside an alias of its name)
                 (Phase::Wants, "friendly.methods"), // (DuckDB's dot call, `y.upper()`)
                 (Phase::Wants, "diff.diffs"), // (a tree pass since Trellis T1a: the parse reads a side that is a query)
+                (Phase::Wants, "twins.looks"), // (a tree pass's look: two schemas' tables of one name, or a column named with its schema)
                 (Phase::Wants, "measures.asked"), // (`pondra.measures(…)`: its query in its place, S1-7c)
                 (Phase::Wants, "agent_checks.joins"), // (an aggregate across a join, told of its fan-out: semantic S3-7)
                 (Phase::Wants, "pattern.wanted"),
@@ -832,7 +834,7 @@ mod file_formats {
         assert_eq!(named("vortex").is_some(), cfg!(feature = "vortex"), "Vortex's entry: only in a build with its feature");
         let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true), Field::new("s", DataType::Utf8, true)]));
         let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![Some(3), None, Some(-2)])), Arc::new(StringArray::from(vec!["b", "a", "c"]))];
-        let mut w = f.writer(schema.clone(), &[]).unwrap();
+        let mut w = f.writer(schema.clone(), &[], &Indexed::default()).unwrap();
         w.write(&RecordBatch::try_new(schema.clone(), columns).unwrap()).unwrap();
         assert!(w.bytes() > 0);
         let done = w.finish().unwrap();

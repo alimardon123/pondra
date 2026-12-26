@@ -781,6 +781,9 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             j!({ if login { "user" } else { "role" }: name })
         }
         Change::Alter { name, verifier, superuser, limits, login } => {
+            if login.is_some() || verifier.is_some() || superuser.is_some() {
+                refuse_job_role(lake, &name).await?;
+            }
             let mut u = must(&name, get(&name).await?)?;
             if let Some(l) = login {
                 u.login = l; // (NOLOGIN: it signs in no more, its sessions end at their next statement, as after DROP USER)
@@ -823,15 +826,9 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                 }
                 return Ok(j!({"user": name, "dropped": false}));
             }
-            // (out of every role it was in, and every member of it out of it)
-            let mut puts = vec![];
-            for (who, mut u) in USERS.all(&lake.cat).await? {
-                if u.roles.iter().any(|r| *r == name) {
-                    u.roles.retain(|r| *r != name);
-                    puts.push(USERS.put(&who, &u));
-                }
-            }
-            lake.cat.commit(puts, &[user_key(&name)]).await?;
+            refuse_job_role(lake, &name).await?;
+            let (puts, removals) = leaving(lake, std::slice::from_ref(&name)).await?;
+            lake.cat.commit(puts, &removals).await?;
             j!({"user": name, "dropped": true})
         }
         Change::Grant { privileges, on, columns, to, database, rows } => {
@@ -959,29 +956,70 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
 /// this one could grant nothing, not even to themself. The node's own work, and the command line on its machine (`pondra token`), may.
 pub(crate) async fn may_lock(app: &crate::app::App, ddls: &[crate::ddl::Ddl], by: &crate::auth::Principal) -> Result<()> {
     for d in ddls {
-        let (name, superuser) = match d {
-            crate::ddl::Ddl::Users(Change::Create { name, login: true, verifier: Some(_), superuser, .. }) => (name, Some(*superuser)),
-            crate::ddl::Ddl::Users(Change::Alter { name, verifier: Some(_), superuser, .. }) => (name, *superuser),
-            crate::ddl::Ddl::Users(Change::CreateToken { user, .. }) => (user, None),
-            _ => continue,
-        };
+        let crate::ddl::Ddl::Users(c) = d else { continue };
+        let (Change::Create { name, .. } | Change::Alter { name, .. } | Change::CreateToken { user: name, .. }) = c else { continue };
         if by.door == "node" || !app.open().await {
             return Ok(());
         }
-        let superuser = match superuser {
-            Some(is) => is,
-            None => app.lake.cat.get::<User>(&user_key(name)).await?.is_none_or(|u| u.superuser), // (none there: its own refusal says so)
+        // (whether they can sign in once it is done, and are a superuser then; nobody of the name: its own refusal says so)
+        let (signs_in, superuser) = match (c, app.lake.cat.get::<User>(&user_key(name)).await?) {
+            (Change::Create { login, verifier, superuser, .. }, None) => (*login && verifier.is_some(), *superuser),
+            (Change::Alter { verifier, superuser, login, .. }, Some(u)) => (login.unwrap_or(u.login) && (verifier.is_some() || u.verifier.is_some() || !u.tokens.is_empty()), superuser.unwrap_or(u.superuser)),
+            (Change::CreateToken { .. }, Some(u)) => (u.login, u.superuser),
+            _ => continue,
         };
+        if !signs_in {
+            continue;
+        }
         ensure!(superuser, crate::codes::coded("55000", format!("{name} would be the first user to sign in here, and from then on every connection must, with no superuser among them to grant anything: run CREATE USER root PASSWORD '…' SUPERUSER first, then this one as root")));
     }
     Ok(())
+}
+
+/// The puts and removals that take the roles `names` out of every role they are in (one put for each user changed): what
+/// DROP ROLE does, and what UNINSTALL does to an extension's job role (`ext_jobs`), in the same commit as its other records.
+pub(crate) async fn leaving(lake: &Lake, names: &[String]) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
+    let mut puts = vec![];
+    for (who, mut u) in USERS.all(&lake.cat).await?.into_iter().filter(|(who, _)| !names.contains(who)) { // (one that goes itself is only removed)
+        let before = u.roles.len();
+        u.roles.retain(|r| !names.contains(r));
+        if u.roles.len() != before {
+            puts.push(USERS.put(&who, &u));
+        }
+    }
+    Ok((puts, names.iter().map(|n| user_key(n)).collect()))
+}
+
+/// Is `name` an installed extension's job role (P3): the extension's record lists jobs, and the role is a role (`login` false)?
+/// The role is the extension's own, granted what an admin gives it, and no one else drops it or lets it sign in (`refuse_job_role`).
+pub(crate) async fn of_extension(lake: &Lake, name: &str) -> Result<bool> {
+    let jobs = crate::extension::listed(lake).await?.iter().any(|(n, r)| n == name && !r.jobs.is_empty());
+    Ok(jobs && lake.cat.get::<User>(&user_key(name)).await?.is_some_and(|u| !u.login))
+}
+
+/// Refuses to alter or drop an extension's job role (2BP01): UNINSTALL removes it, with the extension's record and tasks.
+pub(crate) async fn refuse_job_role(lake: &Lake, name: &str) -> Result<()> {
+    match of_extension(lake, name).await? {
+        true => Err(crate::codes::coded("2BP01", format!("role {} is the extension {}'s job role: UNINSTALL {} removes it", crate::objects::ident(name), crate::objects::ident(name), crate::objects::ident(name)))),
+        false => Ok(()),
+    }
+}
+
+/// Does a user of this name sign in (a `User` with `login`)? A role's name is no sign-in: a job runs as one (`runs::job_who`).
+pub(crate) async fn signs_in(lake: &Lake, name: &str) -> Result<bool> { Ok(lake.cat.get::<User>(&user_key(name)).await?.is_some_and(|u| u.login)) }
+
+/// Does the lake have a user or role of its own: one that isn't an installed extension's job role (`of_extension`)? The first
+/// user is made when it has none (`first_user`, `cli.rs`'s token), and a job role is no one who could sign in.
+pub async fn has_users(lake: &Lake) -> Result<bool> {
+    let jobbed: Vec<String> = crate::extension::listed(lake).await?.into_iter().filter(|(_, r)| !r.jobs.is_empty()).map(|(n, _)| n).collect();
+    Ok(USERS.all(&lake.cat).await?.iter().any(|(n, _)| !jobbed.contains(n)))
 }
 
 /// The lake's first user, when it has no user or role at all: `pondra`, a superuser, and a token for
 /// it (`first`), returned to be shown once. A node on the network with no token makes it before it
 /// serves anyone (`cli.rs`), since otherwise whoever asks is an admin. None: the lake had users.
 pub async fn first_user(lake: &Lake) -> Result<Option<String>> {
-    if !lake.cat.scan_raw("u/", "u0").await?.is_empty() {
+    if has_users(lake).await? {
         return Ok(None);
     }
     let user = crate::ddl::Ddl::Users(Change::Create { name: "pondra".into(), login: true, if_not_exists: true, verifier: None, superuser: true, limits: Limits::default() });

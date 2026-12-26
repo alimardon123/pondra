@@ -327,7 +327,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    peer by a row that is none, and a RANGE's last row by a key past it: a row's answer waits for them (`Run::pop_ready`). An
    aggregate's accumulator is the one DataFusion's window makes, given the same rows; a count, a sum or an average of whole
    numbers or DECIMALs is the difference of two running totals, finished by the aggregate itself from a partial state
-   (`window_frames::exact`), so a type joins those only where no rounding is in its sum. It names and shows itself as
+   (`window_frames::exact`), so a type joins those only where no rounding is in its sum. The sums of DOUBLEs a moving frame keeps
+   (`slides::Frame`: sum, avg, variances, corr and its kin) read their rows themselves, a batch at a time (`slides::ByRow`), by the
+   same steps. It names and shows itself as
    DataFusion's window, so what knows a window by its type and runs after it asks `windows_by_batch::functions` too
    (`held::key_columns`). A row held is counted once: by its batch while that waits, and then by the function that still reads it
    (`window_frames::Kept`), and what is held past two batches takes part in the pool (`held::Room`); every sort below merges on the
@@ -380,8 +382,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    group whatever happens: out of memory, it sorts what it holds with the rest of its input, which spills, and takes each
    group's first. Its groups are a GROUP BY's and its order the row format's, which sorts merge by; a key that says something else
    each time it is asked (`random()`) has no first row and is left alone. The rule runs before the one that places sorts and
-   exchanges, which puts a sort over the step where an order is asked for. `cargo test --lib first_rows::`,
-   tests/forms/first_rows.slt
+   exchanges, which puts a sort over the step where an order is asked for. A filter that keeps a group's best few (`<= 3`, a
+   `rank()`'s or `dense_rank()`'s, a page's with no PARTITION BY) gets the first step alone, under the window (`best_rows.rs`):
+   it only lets go of rows that others of its partition already put past the last number asked for, those that tie with the
+   last kept for the two ranks, so the window's answer hangs on nothing it does. A window that also computes a function that
+   reads other rows (`lead`, `count`) is left alone. `cargo test --lib first_rows:: best_rows::`, tests/forms/first_rows.slt,
+   best_rows.slt
 572. **Lists in an order come from rows sorted once** (`ordered_aggs::ListsInOrder`). An aggregation whose `array_agg`s and
    `string_agg`s say an order is one step: under a GROUP BY over its groups' rows sorted by group and then by the first list's
    order, with none over the partitions' sorted rows merged. A list that says another order holds its rows and sorts them when
@@ -417,8 +423,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    only says which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the
    first row of a key always goes on, a set is let go of (its keys too many, no memory, too few repeats, more keys than the plan
    was told) only once its batch is handed on, and no set outlives a run or is shared by partitions, for a plan may run again. Its
-   keys are all the join reads of that side, its filter's columns too. A join is left alone whose filter draws anew for each pair
-   (`random()`), or tells two values apart that the set takes for one (a float's zeros, which a join's own keys take for one too).
+   keys are all the join reads of that side, its filter's columns too, except that one comparison of a column of that side
+   (`<>`, `<`, `<=`, `>`, `>=`) is kept as two values of the column that differ, or its least or greatest, and not as a key
+   (ADR-144: under such a comparison a row goes on only if its value is one the comparison needs, and a NULL never does).
+   A join is left alone whose filter draws anew for each pair (`random()`), or tells two values apart that the set takes for one
+   (a float's zeros, which a join's own keys take for one too).
    `cargo test --lib keys_once::`
 620. **A join's table keeps every bit of a hash that says where to look for it** (`PackedRows` in our copy of
    `datafusion-physical-plan`, ADR-150). An entry of 8 bytes has the row in its low bits and the hash's lowest bits above it. Two

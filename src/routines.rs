@@ -308,8 +308,22 @@ pub async fn create(lake: &Lake, name: &str, r: Routine, replace: bool, scope: &
 /// A function by an installed extension's function's name would be replaced by it in every query that names it
 /// (`clash` refuses the other order at INSTALL).
 async fn clash(lake: &Lake, name: &str, r: &Routine) -> Result<()> {
-    let short = crate::text::split(name).1;
-    if let Some((ext, _)) = crate::extension::listed(lake).await?.into_iter().find(|(_, x)| r.kind != Kind::Procedure && x.functions.iter().any(|f| f.name == short)) {
+    if r.kind == Kind::Procedure {
+        return Ok(());
+    }
+    // (a SQL function's or macro's body takes no clause: its text is asked of no part, so a clause in it would never be read, and it
+    // would run as the text says. Refused as it is created. A procedure's body is read as it runs, and a Python one is Python)
+    if !r.python() {
+        let installed = crate::extension::read(lake).await?;
+        if let Some((word, _)) = installed.clauses.iter().find(|(w, _)| !crate::clauses::places(&r.body, w).is_empty()) {
+            return Err(crate::codes::coded("42601", format!("{name}: its body has the clause {word}, and a function's or macro's body takes no clause: make it a procedure, or put a column of that name in quotes")));
+        }
+    }
+    let (short, extensions) = (crate::text::split(name).1, crate::extension::listed(lake).await?);
+    if let Some((ext, _)) = extensions.iter().find(|(_, x)| x.has_clause(short)) {
+        return Err(crate::codes::coded("42723", format!("{name}: the extension {ext} has a clause {}; UNINSTALL it, or name this function otherwise", short.to_uppercase())));
+    }
+    if let Some((ext, _)) = extensions.iter().find(|(_, x)| x.functions.iter().any(|f| f.name == short)) {
         return Err(crate::codes::coded("42723", format!("{name}: the extension {ext} has a function {short}; UNINSTALL it, or name this function otherwise")));
     }
     Ok(())
@@ -2755,6 +2769,11 @@ mod tests {
         let refused = |sql: &str| args("f", &call(sql)).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(refused("f(day => 1, 2)").contains("by position come before those by name"));
         assert!(refused("f(day => 1, DAY => 2)").contains("day given twice"));
+        // (a user's function compares; Pondra's own readers and procedures take DuckDB's `header = true`)
+        let given = call("f(1, day = 2)");
+        let (a, own) = (args("f", &given).unwrap(), crate::text::own_args("f", &given).unwrap());
+        assert_eq!(a.given.iter().map(|e| e.to_string()).collect::<Vec<_>>(), ["1", "day = 2"]);
+        assert_eq!((own.given.len(), own.named[0].0.as_str(), own.named[0].1.to_string()), (1, "day", "2".to_string()));
     }
 
     /// A literal is bound as it is, as a statement sent with its values written in has it (a key's write reads `k = '1'`,

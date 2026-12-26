@@ -16,9 +16,9 @@
 //! partition's rows stay held until every use counted has started reading them, and go when the last of those reads
 //! ends: later sorts and joins have the memory back (11-09 audit L12). A read past the uses counted (the plan run again,
 //! or a use a later rule copied) reads a fresh copy of the one that ran, run once and held for every such read, as the
-//! first was. A partition being held is kept where every use finds it: a use dropped
-//! halfway (an anti join whose build side is empty drops its probe side) leaves it to the next. What doesn't fit in the query's memory goes to disk, as a sort's rows do, and
-//! each use reads it from there: one copy runs
+//! first was. A partition being held is kept where every use finds it, and each runs it on (`ForAll`): a use dropped halfway
+//! (an anti join whose build side is empty drops its probe side), or never asked again, leaves it to the others. What
+//! doesn't fit in the query's memory goes to disk, as a sort's rows do, and each use reads it from there: one copy runs
 //! every partition, so no use runs its own beside it (a scan's partitions share its files out as they run, and a
 //! partition of a second copy, run alone, would read them all). A plan reset to run again (`fresh`'s kept plans, a
 //! recursive query's rounds) runs each use's own copy, as without this. A spread query's slices (`optimize::spread`)
@@ -39,6 +39,7 @@ use datafusion::physical_plan::buffer::BufferExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::empty::EmptyExec;
 use crate::named_once::OnceExec;
+use crate::nested_rows::ForAll;
 use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion::physical_plan::execution_plan::{replace_children_if_necessary, CardinalityEffect};
 use datafusion::physical_plan::filter::FilterExec;
@@ -49,8 +50,9 @@ use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::spill::SpillManager;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{displayable, ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties, StatisticsArgs};
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -535,13 +537,13 @@ fn groups_at_top(p: &Arc<dyn ExecutionPlan>) -> bool {
     }
 }
 
-/// What the uses of one held subplan share: the copy that runs, each partition's rows once a use has run it, and how
+/// What the uses of one held subplan share: the copy that runs, each partition once a use has asked for it, and how
 /// many uses there are (`Reuse` counts them: shown in the plan). One copy runs every partition, whichever use asks first: a copy's
 /// exchanges run all of their input for any partition of it, so partitions run by two copies would run it twice.
 #[derive(Debug, Default)]
 struct Held {
     input: std::sync::OnceLock<Arc<dyn ExecutionPlan>>,
-    parts: Mutex<HashMap<usize, Arc<tokio::sync::Mutex<Part>>>>,
+    parts: Mutex<HashMap<usize, Part>>,
     uses: AtomicUsize,
     /// For the reads past the uses counted: a fresh copy of the one that ran, held for every such read (`again`).
     again: Mutex<Option<Arc<Held>>>,
@@ -549,13 +551,39 @@ struct Held {
     once: bool,
 }
 
+/// One partition of a held subplan: its rows (none once every use counted has started reading them: they go when the last of
+/// those reads ends), and how many uses have started.
+#[derive(Debug)]
+struct Part {
+    rows: Option<ForAll<Rows>>,
+    started: usize,
+}
+
 impl Held {
-    fn part(&self, p: usize) -> Arc<tokio::sync::Mutex<Part>> {
-        self.parts.lock().unwrap_or_else(PoisonError::into_inner).entry(p).or_default().clone()
+    fn parts(&self) -> std::sync::MutexGuard<'_, HashMap<usize, Part>> {
+        self.parts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// What a read past the uses counted reads (`Part::Read`): the copy that ran, reset to run again
-    /// (`reset_plan_states`), whose partitions are held for every later read and never let go before the plan.
+    /// The rows of partition `p`, of the copy of the first use to ask for any, once it is run; none once the uses counted have them.
+    fn rows(&self, own: &Arc<dyn ExecutionPlan>, p: usize, ctx: &Arc<TaskContext>) -> Option<impl Future<Output = Result<Rows>> + Send + 'static> {
+        let mut parts = self.parts();
+        let rows = parts.entry(p).or_insert_with(|| Part { rows: Some(ForAll::default()), started: 0 }).rows.as_ref()?;
+        let (input, ctx) = (self.input.get_or_init(|| own.clone()).clone(), ctx.clone());
+        Some(rows.get(move || run(input, p, ctx).boxed()))
+    }
+
+    /// One more use starts reading partition `p`: the last of those counted takes the rows from here.
+    fn started(&self, p: usize) {
+        if let Some(part) = self.parts().get_mut(&p) {
+            part.started += 1;
+            if !self.once && part.started >= self.uses.load(Relaxed) {
+                part.rows = None;
+            }
+        }
+    }
+
+    /// What a read past the uses counted reads: the copy that ran, reset to run again (`reset_plan_states`), whose
+    /// partitions are held for every later read and never let go before the plan.
     fn again(&self) -> Result<Arc<Held>> {
         let mut again = self.again.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(held) = &*again {
@@ -569,85 +597,32 @@ impl Held {
     }
 }
 
-/// One partition of a held subplan.
-#[derive(Debug, Default)]
-enum Part {
-    #[default]
-    Unrun,
-    Running(Box<Running>), // being held: a use that goes away (its join's build side empty) leaves it to the next
-    Kept(Rows, usize),     // its rows, and how many uses have started reading them
-    Read,                  // every use counted has started reading: its rows go when the last of those reads ends
-    Failed(String),        // its run failed, and why: it isn't run again
-}
-
-/// A partition being held, kept in its slot rather than in the use running it: a use's stream dropped halfway (a join
-/// whose build side is empty drops its probe side's) leaves the copy's stream and the rows so far for the next use to go
-/// on from, and the copy's partition is never run twice.
-struct Running {
-    stream: SendableRecordBatchStream,
-    held: Option<Holding>,
-}
-
-/// What a partition being held has so far.
-enum Holding {
-    Memory { batches: Vec<RecordBatch>, counter: RecordBatchMemoryCounter, reservation: MemoryReservation },
-    Disk(ToDisk),
-}
-
-/// A spill file being written (DataFusion's, which counts it against the query's disk): a batch appends it, and none
-/// finishes the file. (DataFusion doesn't name its type outside its crate.)
-type ToDisk = Box<dyn FnMut(Option<&RecordBatch>) -> Result<Option<Arc<dyn SpillFile>>> + Send>;
-
-impl std::fmt::Debug for Running {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "Running")
-    }
-}
-
-impl Running {
-    fn new(stream: SendableRecordBatchStream, p: usize, ctx: &Arc<TaskContext>) -> Running {
-        let reservation = MemoryConsumer::new(format!("ReuseExec[{p}]")).register(ctx.memory_pool());
-        Running { stream, held: Some(Holding::Memory { batches: vec![], counter: RecordBatchMemoryCounter::new(), reservation }) }
-    }
-
-    /// The rest of the partition's rows held: in the query's memory, each buffer counted once (an aggregate gives one
-    /// batch's slices), or on disk once they don't fit. Each step is kept here as it is taken, so this may be dropped at
-    /// any await and taken up again.
-    async fn finish(&mut self, p: usize, ctx: &Arc<TaskContext>) -> Result<Rows> {
-        while let Some(batch) = self.stream.next().await {
-            let batch = batch?;
-            let full = match self.held.as_mut() {
-                Some(Holding::Memory { counter, reservation, .. }) => reservation.try_grow(counter.count_batch(&batch)).is_err(),
-                _ => false,
-            };
-            match self.held.as_mut() {
-                Some(Holding::Memory { batches, .. }) if full => {
-                    let mut file = spill(ctx, self.stream.schema(), p).create_in_progress_file(&format!("ReuseExec[{p}]"))?;
-                    let mut file: ToDisk = Box::new(move |b| match b {
-                        Some(b) => file.append_batch(b).map(|_| None),
-                        None => file.finish(),
-                    });
-                    for b in batches.iter().chain(std::iter::once(&batch)) {
-                        file(Some(b))?;
-                    }
-                    self.held = Some(Holding::Disk(file)); // (the batches held, and their memory, go)
-                }
-                Some(Holding::Memory { batches, .. }) => batches.push(batch),
-                Some(Holding::Disk(file)) => {
-                    file(Some(&batch))?;
-                }
-                None => return Err(DataFusionError::Internal("ReuseExec: a partition held twice".into())),
-            }
+/// Runs partition `p` of `input` and holds its rows: in the query's memory, each buffer counted once (an aggregate gives
+/// one batch's slices), or all of them on disk once they don't fit.
+async fn run(input: Arc<dyn ExecutionPlan>, p: usize, ctx: Arc<TaskContext>) -> Result<Rows> {
+    let mut stream = input.execute(p, ctx.clone())?;
+    let reservation = MemoryConsumer::new(format!("ReuseExec[{p}]")).register(ctx.memory_pool());
+    let (mut batches, mut counter) = (vec![], RecordBatchMemoryCounter::new());
+    while let Some(batch) = stream.next().await {
+        let batch = batch?;
+        if reservation.try_grow(counter.count_batch(&batch)).is_ok() {
+            batches.push(batch);
+            continue;
         }
-        Ok(match self.held.take() {
-            Some(Holding::Memory { batches, reservation, .. }) => Rows::Held(Arc::new(Kept { batches, _reservation: reservation })),
-            Some(Holding::Disk(mut file)) => match file(None)? {
-                Some(file) => Rows::Spilled(Arc::new(Spilled(file))),
-                None => Rows::Held(Arc::new(Kept { batches: vec![], _reservation: MemoryConsumer::new("ReuseExec").register(ctx.memory_pool()) })),
-            },
-            None => return Err(DataFusionError::Internal("ReuseExec: a partition held twice".into())),
-        })
+        let mut file = spill(&ctx, stream.schema(), p).create_in_progress_file(&format!("ReuseExec[{p}]"))?;
+        for b in batches.drain(..).chain([batch]) {
+            file.append_batch(&b)?;
+        }
+        reservation.free();
+        while let Some(batch) = stream.next().await {
+            file.append_batch(&batch?)?;
+        }
+        if let Some(file) = file.finish()? {
+            return Ok(Rows::Spilled(Arc::new(Spilled(file))));
+        }
+        break; // (no file: they held no row)
     }
+    Ok(Rows::Held(Arc::new(Kept { batches, _reservation: reservation })))
 }
 
 /// A partition's rows: in the query's memory, or on disk where they didn't fit.
@@ -761,50 +736,16 @@ impl ExecutionPlan for ReuseExec {
     }
 }
 
-/// One use's rows of partition `p`: the held ones, once the first use to get here has run it; past the uses counted,
-/// a fresh copy's (`Held::again`).
+/// One use's rows of partition `p`: the held ones, once it is run; past the uses counted, a fresh copy's (`Held::again`).
 async fn take(own: Arc<dyn ExecutionPlan>, mut held: Arc<Held>, p: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
     let schema = own.schema();
     let rows = loop {
-        let part = held.part(p);
-        let mut slot = part.lock().await;
-        if matches!(*slot, Part::Unrun) {
-            let input = held.input.get_or_init(|| own.clone()).clone();
-            match input.execute(p, ctx.clone()) {
-                Ok(stream) => *slot = Part::Running(Box::new(Running::new(stream, p, &ctx))),
-                Err(e) => {
-                    *slot = Part::Failed(e.to_string());
-                    return Err(e);
-                }
-            }
-        }
-        if let Part::Running(run) = &mut *slot {
-            match run.finish(p, &ctx).await {
-                Ok(rows) => *slot = Part::Kept(rows, 0),
-                Err(e) => {
-                    *slot = Part::Failed(e.to_string()); // (every other use is told the same: the copy isn't run again)
-                    return Err(e);
-                }
-            }
-        }
-        // (every use counted reads the same rows; the last to start takes the slot's, so they go once its read ends)
-        match &mut *slot {
-            Part::Kept(rows, started) => {
-                *started += 1;
-                let rows = rows.clone();
-                if !held.once && *started >= held.uses.load(Relaxed) {
-                    *slot = Part::Read;
-                }
-                break rows;
-            }
-            Part::Read => {
-                drop(slot);
-                held = held.again()?;
-            }
-            Part::Failed(why) => return Err(DataFusionError::Execution(format!("{why} (ReuseExec: partition {p}'s run, which its uses share)"))),
-            _ => return Err(DataFusionError::Internal(format!("ReuseExec: partition {p} neither run nor held"))),
+        match held.rows(&own, p, &ctx) {
+            Some(rows) => break rows.await?,
+            None => held = held.again()?,
         }
     };
+    held.started(p);
     match rows {
         Rows::Held(kept) => {
             let rows = (0..kept.batches.len()).map(move |i| Ok(kept.batches[i].clone()));
@@ -1045,13 +986,13 @@ mod tests {
                 for (i, (plan, rows)) in order.into_iter().enumerate() {
                     *rows += plan.execute(p, task.clone())?.try_collect::<Vec<_>>().await?.iter().map(|b| b.num_rows()).sum::<usize>();
                     if i == 0 {
-                        let spilled = matches!(&*held.part(p).try_lock().unwrap(), Part::Kept(Rows::Spilled(_), _));
+                        let spilled = matches!(held.parts()[&p].rows.as_ref().unwrap().known(), Some(Rows::Spilled(_)));
                         assert_eq!(spilled, limit < 1 << 20, "memory limit {limit}, partition {p}");
                     }
                 }
             }
             assert_eq!((first, second), (200_000, 200_000), "memory limit {limit}");
-            assert!(held.parts.lock().unwrap().values().all(|p| matches!(*p.try_lock().unwrap(), Part::Read)), "every partition read by both");
+            assert!(held.parts().values().all(|p| p.rows.is_none()), "every partition read by both");
             let (memory, disk) = (task.memory_pool().reserved(), task.runtime_env().disk_manager.used_disk_space());
             assert_eq!((memory, disk), (0, 0), "nothing is held once both have read it, memory limit {limit}");
             let (mut third, mut fourth) = (0, 0);
@@ -1062,34 +1003,46 @@ mod tests {
             }
             assert_eq!((third, fourth), (200_000, 200_000), "a third and a fourth read, memory limit {limit}");
             let again = held.again.lock().unwrap().clone().unwrap();
-            assert!(again.parts.lock().unwrap().values().all(|p| matches!(*p.try_lock().unwrap(), Part::Kept(_, 2))), "both read one fresh copy's rows");
+            assert!(again.parts().len() == parts && again.parts().values().all(|p| p.rows.is_some()), "both read one fresh copy's rows");
         }
         Ok(())
     }
 
     /// A use that goes away while its partition is being held (a join whose build side is empty drops its probe side)
     /// leaves it to the next use, which goes on from where it was: the copy's partitions run once, and every other use
-    /// reads every group.
+    /// reads every group. So does one that stays and is never asked again (such a join's probe side that is itself a join
+    /// whose build side was being held: its future stays in the plan): the others waited for it for ever.
     #[tokio::test]
     async fn a_use_that_goes_away_leaves_its_partition_to_the_next() -> Result<()> {
         let ctx = session(Arc::new(RuntimeEnv::default()), true).await?;
-        let input = ctx.sql("SELECT item, sum(amount) AS total FROM sales GROUP BY item").await?.create_physical_plan().await?;
-        let parts = input.properties().partitioning.partition_count();
-        let held = Arc::new(Held::default());
-        held.uses.store(3, Relaxed);
-        let task = ctx.task_ctx();
-        let uses: Vec<Arc<dyn ExecutionPlan>> = (0..3).map(|_| Arc::new(ReuseExec { input: input.clone(), held: held.clone() }) as _).collect();
-        for p in 0..parts {
-            let mut gone = uses[0].execute(p, task.clone())?;
-            assert!(futures::poll!(gone.next()).is_pending(), "partition {p}: its exchange's rows not in yet");
-        }
-        assert!(held.parts.lock().unwrap().values().all(|p| matches!(*p.try_lock().unwrap(), Part::Running(_))), "each left halfway");
-        for u in &uses[1..] {
-            let mut groups = 0;
+        for stays in [false, true] {
+            let input = ctx.sql("SELECT item, sum(amount) AS total FROM sales GROUP BY item").await?.create_physical_plan().await?;
+            let parts = input.properties().partitioning.partition_count();
+            let held = Arc::new(Held::default());
+            held.uses.store(3, Relaxed);
+            let task = ctx.task_ctx();
+            let uses: Vec<Arc<dyn ExecutionPlan>> = (0..3).map(|_| Arc::new(ReuseExec { input: input.clone(), held: held.clone() }) as _).collect();
+            let (mut left, mut next) = (vec![], vec![]);
             for p in 0..parts {
-                groups += u.execute(p, task.clone())?.try_collect::<Vec<_>>().await?.iter().map(|b| b.num_rows()).sum::<usize>();
+                let (mut gone, mut waits) = (uses[0].execute(p, task.clone())?, uses[1].execute(p, task.clone())?);
+                for asks in [1, 2, 1] {
+                    let rows = if asks == 1 { &mut gone } else { &mut waits };
+                    assert!(futures::poll!(rows.next()).is_pending(), "partition {p}: its exchange's rows not in yet");
+                }
+                next.push(waits);
+                left.extend(stays.then_some(gone));
             }
-            assert_eq!(groups, 1000);
+            assert!(held.parts().values().all(|p| p.rows.as_ref().unwrap().known().is_none()), "each left halfway");
+            let last = (0..parts).map(|p| uses[2].execute(p, task.clone())).collect::<Result<Vec<_>>>()?;
+            for reads in [next, last] {
+                let mut groups = 0;
+                for (p, rows) in reads.into_iter().enumerate() {
+                    let rows = tokio::time::timeout(std::time::Duration::from_secs(20), rows.try_collect::<Vec<_>>()).await;
+                    let rows = rows.unwrap_or_else(|_| panic!("partition {p} waits for a use never asked again"))?;
+                    groups += rows.iter().map(|b| b.num_rows()).sum::<usize>();
+                }
+                assert_eq!(groups, 1000);
+            }
         }
         Ok(())
     }

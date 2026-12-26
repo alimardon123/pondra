@@ -549,11 +549,12 @@ pub(crate) async fn current(lake: &Lake) -> Result<BTreeMap<String, Current>> {
 
 /// The grants each role has, as statements (never compared: a grant is the project's once a
 /// apply made it, and making it again changes nothing).
-async fn grants(lake: &Lake) -> Result<Vec<String>> {
+pub(crate) async fn grants(lake: &Lake) -> Result<Vec<String>> {
     use crate::users::On;
     let mut out = vec![];
     for (k, u) in lake.cat.scan::<crate::users::User>("u/", "u0").await? {
-        if u.login {
+        // (an installed extension's job role is INSTALL's: its grants are not a project's file either)
+        if u.login || crate::users::of_extension(lake, &k[2..]).await? {
             continue;
         }
         for g in &u.grants {
@@ -785,7 +786,7 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
                     false => refused.push(format!("sequence {}: an apply changes a sequence's options or adds some, keeping its next value, but can't take one away: keep it, or make the sequence again in a migration", d.name)),
                 }
             }
-            "index" => steps.push(step("~", &action("made again (nothing is built for an index)"), vec![d.kind.drop(&d.name), d.sql.clone()])),
+            "index" => steps.push(step("~", &action("made again (each file written from then on carries what it builds)"), vec![d.kind.drop(&d.name), d.sql.clone()])),
             "type" => {
                 // A label can only be added at the end: a file keeps the labels it was written with.
                 let (had, want) = (labels(&cur.sql), labels(&d.sql));
@@ -1405,7 +1406,7 @@ pub async fn call(app: &App, name: &str, args: &[datafusion::sql::sqlparser::ast
         _ => Verb::Plan,
     };
     let applying = verb == Verb::Apply;
-    let a = crate::text::args(name, args)?;
+    let a = crate::text::own_args(name, args)?;
     ensure!(!a.given.is_empty(), crate::codes::coded("22023", format!("{name}: the project's folder in the workspace ('files/sales')")));
     if a.given.len() > 1 || a.named.iter().any(|(n, _)| !["env", "test", "prune", "commit"].contains(&n.as_str())) {
         bail!(crate::codes::coded("22023", format!("{name}('files/sales', env => 'prod'{}): the project's folder in the workspace, then env (and test, prune) by name", if applying { ", test => true" } else { "" })));

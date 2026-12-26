@@ -2981,7 +2981,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "pondra"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -3042,7 +3042,7 @@ dependencies = [
 
 [[package]]
 name = "pondra-base"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -3070,7 +3070,7 @@ dependencies = [
 
 [[package]]
 name = "pondra-catalog"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3100,7 +3100,7 @@ dependencies = [
 
 [[package]]
 name = "pondra-platform"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3126,7 +3126,7 @@ dependencies = [
 
 [[package]]
 name = "pondra-tokio-web"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "futures",
  "js-sys",
@@ -3137,7 +3137,7 @@ dependencies = [
 
 [[package]]
 name = "pondra-web"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "async-trait",
  "bytes",
