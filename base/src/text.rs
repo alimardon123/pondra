@@ -732,9 +732,22 @@ pub fn cast(value: ast::Expr, to: ast::DataType) -> ast::Expr {
 }
 
 /// `s` is a uuid as Postgres writes one, the only way a uuid column holds it: 36 characters, lower
-/// case, hyphens after the 8th, 12th, 16th and 20th digits.
+/// case, hyphens after the 8th, 12th, 16th and 20th digits. (Every byte is looked at, with no branch, so the compiler does
+/// sixteen at once: each write looks at every uuid it keeps.)
 pub fn is_uuid(s: &str) -> bool {
-    s.len() == 36 && s.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_digit() || (b'a'..=b'f').contains(&b) })
+    const HYPHENS: [bool; 36] = {
+        let mut at = [false; 36];
+        (at[8], at[13], at[18], at[23]) = (true, true, true, true);
+        at
+    };
+    let Ok(s) = <&[u8; 36]>::try_from(s.as_bytes()) else { return false };
+    let mut right = true;
+    for i in 0..36 {
+        let b = s[i];
+        let digit = (b.wrapping_sub(b'0') < 10) | (b.wrapping_sub(b'a') < 6);
+        right &= (HYPHENS[i] & (b == b'-')) | (!HYPHENS[i] & digit);
+    }
+    right
 }
 
 /// FNV-1a: a hash that is the same in every build and on every machine, so fingerprints, plan ids and folder names
@@ -1587,6 +1600,23 @@ mod tests {
 
     /// A `look` says yes wherever its pattern as written does, and in a text all ASCII only there; `calls_any` finds the calls that a regex
     /// of their names does.
+    #[test]
+    fn is_uuid_takes_the_one_way_alone() {
+        let right = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+        assert!(is_uuid(right));
+        // (each byte wrong in turn: a hyphen's place holds a hyphen, a digit's a lower case digit)
+        for i in 0..36 {
+            for wrong in ['-', 'A', 'g', '/', ':', '`', ' '] {
+                let hyphen = matches!(i, 8 | 13 | 18 | 23);
+                let text: String = right.char_indices().map(|(at, c)| if at == i { wrong } else { c }).collect();
+                assert_eq!(is_uuid(&text), hyphen && wrong == '-', "{text}");
+            }
+        }
+        for text in ["", "a0eebc999c0b4ef8bb6d6bb9bd380a11", "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1é"] {
+            assert!(!is_uuid(text), "{text}");
+        }
+    }
+
     #[test]
     fn a_look_misses_nothing_its_pattern_finds() {
         let patterns = [r"(?i)\bfrom\s+[\w$]+\s*\.\s*\w+", r#"(?i)(?:^|[^\w)\]"])\["#, r#"(?:([^\W\d]\w*)|[\w"')\]])\s*\.\s*[^\W\d]\w*\s*\("#, r"(?s)\b(?i:from|using)\b.*[A-Z]\w*\s*\(", r"@@\w"];
