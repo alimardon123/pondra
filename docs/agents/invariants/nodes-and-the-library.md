@@ -214,8 +214,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    reason. Its body comes a piece at a time as the node writes it (`pondra_read`, one or two pieces
    ahead), so the library never holds a second copy of an answer. Tables beside a request, and an Arrow answer's
    batches, cross as they lie in memory (`capi/src/handed.rs`, `pondra_request_rows`, ADR-128): **nothing of the host's
-   outlives its request**, so a statement that may keep rows reads a copy (`statement::ran_body`, the one place), and an answer
-   to a request that brought tables is copied on its way out. Answers that stream for ever (`/live`,
+   outlives its request**, so a statement that may keep rows reads a copy (`statement::ran_body`, the one place), an append's
+   rows are copied as they are read (`writer::Sent::handed`), and an answer to a request that brought tables is copied on its way out. Answers that stream for ever (`/live`,
    `/watch`) go to the loopback door. Every C entry
    catches a panic (unwinding across `extern "C"` is undefined) and says why through
    `pondra_last_error`. A child forked after `open` is refused by name, the request and an open
