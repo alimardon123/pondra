@@ -6,7 +6,7 @@
 - a column added and a view changed are ALTER TABLE and a replacement; drift is put back;
 - a renamed column is refused with the migration to write, and passes with it; a new database made after it
   records the migration instead of running it, and loads the seed;
-- a materialized view changed is made again with what follows it;
+- a materialized view changed is made again with what follows it, swapped in together beside a reader that misses none;
 - a failed test fails the apply, and `pondra init`'s fails on a view that runs its whole query again (not on a
   scheduled one); a plan shown before someone else applied is refused;
 - another project can't change this one's objects; a second project's first apply loads its seeds, and its view over a
@@ -31,7 +31,7 @@
 
 Prints the checks as JSON and exits 1 if one fails (the lakes and the project are then kept in --work).
 """
-import argparse, glob, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, tomllib, urllib.request, urllib.error
+import argparse, glob, json, os, pathlib, re, shutil, subprocess, sys, tempfile, threading, time, tomllib, urllib.request, urllib.error
 import yaml
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -332,7 +332,30 @@ def project_check(bin, work, port, checks):
         checks["(rebuilt)"] = [rebuilt.returncode, rebuilt.stdout[-800:], rebuilt.stderr[-800:], summed.stdout[-300:]]
     write("objects/sales/views.sql", open(os.path.join(proj, "objects/sales/views.sql")).read().replace("sum(total) AS s", "sum(total) AS s, sum(total * 2) AS twice"))
     plan = pondra("plan", "prod")
-    pondra("apply", "prod")
+    missed, reads, over = [], [0], threading.Event()
+
+    def reading():
+        while not over.is_set():
+            for sql, whole in [("SELECT sum(s) FROM sales.totals", (2100.0,)), ("SELECT sum(n) FROM sales.rollup", (20,))]:
+                try:
+                    got = rows("prod", sql)
+                except RuntimeError as e:
+                    got = str(e)
+                if got != [whole]:
+                    missed.append([sql, got])
+            reads[0] += 1
+
+    reader = threading.Thread(target=reading)
+    reader.start()
+    try:
+        pondra("apply", "prod")
+    finally:
+        over.set()
+        reader.join()
+    name = "a view changed with one that follows it: the plan says their rows are kept twice until the swap, and a reader never misses one"
+    checks[name] = "made beside the old ones, then swapped in together: their rows are kept twice until then (" in plan and reads[0] > 0 and not missed
+    if not checks[name]:
+        checks["(swapped)"] = [plan[-800:], reads, missed[:3]]
     checks["a materialized view changed: made again from the rows already there, with what follows it (↻)"] = "↻ materialized view sales.totals" in plan.replace("  ", " ") \
         and "sales.rollup" in plan and rows("prod", "SELECT twice FROM sales.totals ORDER BY odd") == [(2200.0,), (2000.0,)] and rows("prod", "SELECT sum(n) FROM sales.rollup") == [(20,)]
 

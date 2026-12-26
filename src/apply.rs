@@ -832,7 +832,12 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
             steps.insert(after, step); // (right after it)
             last = after;
         }
-        steps[last].sql = p.objects.iter().filter(|d| together.iter().any(|t| t.key() == d.key())).map(|d| or_replace(&d.sql)).collect();
+        let set: Vec<&Declared> = p.objects.iter().filter(|d| together.iter().any(|t| t.key() == d.key())).collect();
+        steps[last].sql = set.iter().map(|d| or_replace(&d.sql)).collect();
+        if let Some(how) = how_together(lake, &set, &steps[last].sql, scope).await? {
+            let what = &mut steps[last].what;
+            *what = format!("{what}; {how}");
+        }
     }
     let declared: Vec<String> = p.objects.iter().map(Declared::key).collect();
     let mut gone: Vec<Step> = vec![];
@@ -975,6 +980,27 @@ async fn followers<'a>(lake: &Lake, objects: &'a [Declared], name: &str) -> Resu
     }
     out.order_by_key(|d| objects.iter().position(|o| std::ptr::eq(o, *d)));
     Ok((out, other))
+}
+
+/// How the views of `set`, made again together by `sqls`, take the old ones' place (`ddl::remake`), as the plan says it: made beside
+/// them, whose rows are kept twice until then, or dropped first. None for one view, or where a statement can't be told yet.
+async fn how_together(lake: &Lake, set: &[&Declared], sqls: &[String], scope: &crate::rights::Scope) -> Result<Option<String>> {
+    let views: Option<Vec<crate::ddl::Ddl>> = sqls.iter().map(|sql| match crate::write::parse(sql) {
+        Some(crate::write::Stmt::Ddl(mut ds)) if ds.len() == 1 => ds.pop(),
+        _ => None,
+    }).collect();
+    let Some(views) = views.filter(|v| v.len() > 1) else { return Ok(None) };
+    let names: Vec<String> = set.iter().map(|d| d.name.clone()).collect();
+    let all = names.join(", ");
+    if !crate::ddl::fits_beside(lake, &views, &names, scope).await? {
+        return Ok(Some(format!("{all} are dropped first, and missing while they are made again")));
+    }
+    let mut kept = vec![];
+    for name in &names {
+        kept.extend(lake.cat.get::<TableMeta>(&crate::store::table_key(name)).await?.map(|_| name.as_str()));
+    }
+    let rows: u64 = crate::rerun::held(lake, &kept, lake.visible()).await?.iter().map(|h| h.filed + h.rest).sum();
+    Ok(Some(format!("{all} are made beside the old ones, then swapped in together: their rows are kept twice until then ({rows} {})", if rows == 1 { "row" } else { "rows" })))
 }
 
 /// The pruned steps in the order their drops go: each after every pruned object that reads it (a view before the table it reads,
@@ -1320,8 +1346,8 @@ async fn script(app: &App, sql: &str, values: &HashMap<String, Value>, who: Who,
     Box::pin(crate::statement::run_rows(app, req, crate::statement::How { job: job.as_deref(), ..crate::statement::How::NONE }, who)).await
 }
 
-/// Views made again together, each by its CREATE OR REPLACE, all of them or none (`Ddl::Remade`): put back as they were when one
-/// can't be made, or its first run fails on the rows there.
+/// Views made again together, each by its CREATE OR REPLACE, all of them or none (`Ddl::Remade`): swapped in in one commit, or, where
+/// they don't fit that, dropped first and put back as they were when one can't be made, or its first run fails on the rows there.
 async fn together(app: &App, sqls: &[String], values: &HashMap<String, Value>, who: &Who, job: String) -> Result<Value> {
     let mut views = vec![];
     for sql in sqls {
