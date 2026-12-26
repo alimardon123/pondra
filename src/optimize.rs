@@ -2260,6 +2260,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
             "ProjectionPushdown" => *r = Arc::new(GuardedPushdown(r.clone())),
             "FilterPushdown" | "FilterPushdown(Post)" => *r = Arc::new(crate::same_names::Unmixed(r.clone())),
             "HashJoinBuffering" => *r = Arc::new(EarlyProbes),
+            "aggregate_statistics" => *r = Arc::new(OwnTotals(r.clone())),
             "WindowTopN" => *r = Arc::new(LoneRanking(r.clone())),
             "EnsureRequirements" => *r = Arc::new(crate::true_orders::Placed(r.clone())),
             "SanityCheckPlan" => *r = Arc::new(crate::true_orders::Met(r.clone())),
@@ -2340,6 +2341,31 @@ impl PhysicalOptimizerRule for GuardedPushdown {
         let over = |p: &Arc<dyn ExecutionPlan>| p.downcast_ref::<ProjectionExec>().and_then(|p| p.input().downcast_ref::<FilterExec>()).is_some_and(|f| f.projection().is_some());
         match any_exec(&plan, &mut |p| over(p)) {
             true => Ok(plan),
+            false => self.0.optimize(plan, config),
+        }
+    }
+
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn schema_check(&self) -> bool {
+        self.0.schema_check()
+    }
+}
+
+/// DataFusion's `AggregateStatistics`, which answers a `count(*)`, a `min` or a `max` over a whole table from what its files
+/// say, only where no total above it has a FILTER. It looks for such a total's own first step under it, passes over one with
+/// a FILTER, and took the first step of another total further down for it: `SELECT count(*) FILTER (WHERE n > 5) FROM (SELECT
+/// count(*) AS n FROM t)` was refused (XX000), the inner count in the place of the outer one.
+#[derive(Debug)]
+struct OwnTotals(Arc<dyn PhysicalOptimizerRule + Send + Sync>);
+
+impl PhysicalOptimizerRule for OwnTotals {
+    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        let filtered = |p: &Arc<dyn ExecutionPlan>| p.downcast_ref::<AggregateExec>().is_some_and(|a| a.group_expr().is_empty() && a.filter_expr().iter().any(Option::is_some));
+        match any_exec(&plan, &mut |p| filtered(p)) {
+            true => plan.map_children(|input| self.optimize(input, config).map(Transformed::yes)).data(),
             false => self.0.optimize(plan, config),
         }
     }

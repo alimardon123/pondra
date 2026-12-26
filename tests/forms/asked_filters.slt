@@ -203,6 +203,23 @@ SELECT id FROM fd_orders WHERE n::numeric(5, 1) = 17.3
 ----
 2
 
+# (a DATE beside a TIMESTAMP in a column: a TIMESTAMP, and the text beside it is read as one)
+query I
+SELECT id FROM fd_orders WHERE coalesce(valid_to, ordered) = '9999-12-31'
+----
+1
+
+query I
+SELECT id FROM (SELECT id, greatest(valid_to, shipped) AS last FROM fd_orders) q WHERE last = '9999-12-31' ORDER BY id
+----
+1
+4
+
+query I
+SELECT id FROM (SELECT id, CASE WHEN id = 1 THEN valid_to ELSE ordered END AS v FROM fd_orders) q WHERE v < '1600-01-01'
+----
+4
+
 statement ok
 UPDATE fd_orders SET id = 7 WHERE shipped - ordered = 2
 
@@ -217,3 +234,69 @@ SELECT id FROM fd_orders ORDER BY id
 
 statement ok
 DROP TABLE fd_orders
+
+# A total with a FILTER over a total of the whole table: the inner count stood in the outer one's place, and the query was refused.
+statement ok
+CREATE TABLE fd_rows (id INT, v INT)
+
+statement ok
+INSERT INTO fd_rows VALUES (1, 5), (2, 7)
+
+query II
+SELECT count(*) FILTER (WHERE n > 5) AS a, count(*) FILTER (WHERE n <= 5) AS b FROM (SELECT count(*) AS n FROM fd_rows) q
+----
+0 1
+
+statement ok
+CHECKPOINT
+
+query I
+SELECT count(*) FILTER (WHERE n > 5) AS a FROM (SELECT count(*) AS n FROM fd_rows) q
+----
+0
+
+query II
+SELECT max(m) FILTER (WHERE m > 50) AS a, sum(m) FILTER (WHERE m > 5) AS b FROM (SELECT max(v) AS m FROM fd_rows) q
+----
+NULL 7
+
+query II
+SELECT count(*) AS a, count(*) FILTER (WHERE n > 1) AS b FROM (SELECT count(*) AS n FROM fd_rows UNION ALL SELECT min(v) FROM fd_rows) q
+----
+2 2
+
+# A condition on a constant beside a total was asked of the rows under the total, which then counted none and gave its row.
+query II
+SELECT n, b FROM (SELECT count(*) AS n, 2 AS b FROM fd_rows) q WHERE b > 2
+----
+
+query II
+SELECT n, b FROM (SELECT count(*) AS n, 2 AS b FROM fd_rows) q WHERE b > 1
+----
+2 2
+
+query II
+SELECT n, b FROM (SELECT count(*) AS n, (SELECT max(v) FROM fd_rows) AS b FROM fd_rows) q WHERE b > 7
+----
+
+query II
+SELECT v, n FROM (SELECT v, count(*) AS n, 'all' AS kind FROM fd_rows GROUP BY ROLLUP (v)) q WHERE kind = 'one'
+----
+
+query III
+SELECT r.id, q.n, q.b FROM fd_rows r LEFT JOIN (SELECT count(*) AS n, 2 AS b FROM fd_rows) q ON q.b = r.id AND q.b > 2 ORDER BY r.id
+----
+1 NULL NULL
+2 NULL NULL
+
+query I
+SELECT id FROM fd_rows r WHERE EXISTS (SELECT 1 FROM (SELECT count(*) AS n FROM fd_rows) q WHERE r.id > 1) ORDER BY id
+----
+2
+
+query I
+SELECT count(*) FROM fd_rows HAVING (SELECT max(v) FROM fd_rows) > 7
+----
+
+statement ok
+DROP TABLE fd_rows

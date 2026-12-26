@@ -139,11 +139,21 @@ fn listed(e: &Expr) -> bool {
         Expr::InList(l) => l.list.iter().any(|e| quoted(e).is_some()),
         Expr::Between(b) => quoted(&b.low).is_some() || quoted(&b.high).is_some(),
         Expr::Case(c) => c.when_then_expr.iter().flat_map(|(w, t)| [w, t]).chain(&c.else_expr).any(|e| quoted(e).is_some()),
-        // (no planner of an operator's sees these)
-        Expr::BinaryExpr(b) => matches!(b.op, Operator::IsDistinctFrom | Operator::IsNotDistinctFrom) && [&b.left, &b.right].into_iter().any(|e| quoted(e).is_some()),
+        // (no planner of an operator's sees the first two; and a column's type may not be known yet when a comparison is planned:
+        // `coalesce(until, day) = '9999-12-31'`, where only the rules before this one make the DATE a TIMESTAMP)
+        Expr::BinaryExpr(b) => {
+            let text = [&b.left, &b.right].into_iter().find_map(|e| quoted(e));
+            text.is_some_and(|t| matches!(b.op, Operator::IsDistinctFrom | Operator::IsNotDistinctFrom) || b.op.is_comparison_operator() && dated(t))
+        }
         Expr::ScalarFunction(f) => (ALIKE.contains(&f.func.name()) || of_a_list(f)) && f.args.iter().any(|e| quoted(e).is_some()),
         _ => false,
     }
+}
+
+/// Whether `text` begins as a date does: `2024-01-01 10:00`.
+fn dated(text: &str) -> bool {
+    let text = text.trim_start().as_bytes();
+    text.len() > 4 && text[4] == b'-' && text[..4].iter().all(u8::is_ascii_digit)
 }
 
 fn read(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
