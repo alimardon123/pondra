@@ -751,7 +751,7 @@ def addresses(con):
         "an address is its text in a cursor's rows": [ip for ip, in cursor.fetchall()] == want,
         "addresses in a list, a struct and a map are their text too": con.sql(
             "SELECT array_agg(ip ORDER BY id) AS all_of, {'a': min(ip), 'n': 1} AS one, MAP {'x': min(ip)} AS named FROM hosts").rows()
-            == [{"all_of": want, "one": {"a": want[0], "n": 1}, "named": [("x", want[0])]}],
+            == [{"all_of": want, "one": {"a": want[0], "n": 1}, "named": {"x": want[0]}}],
         "an address's column, sent back as Arrow, is an INET": [r["column_type"] for r in con.sql("DESCRIBE hosts_back").rows()] == ["integer", "inet"],
         "fill_null of a text leaves an address's column": hosts.fill_null("none").rows()[2] == {"id": 3, "ip": None},
     }
