@@ -372,11 +372,8 @@ async fn kept(lake: &Lake, table: &str, stored: &TableMeta, columns: &[String], 
     let Some(now) = read_as(lake, table, stored).await? else { return Ok(None) };
     let Some(lake_cols) = lake_names(&now, stored, columns)? else { return Ok(None) };
     let meta = stored.logical_ref();
-    // (a table whose columns were renamed, or whose rows run out or are merged, is a query's to read: `serve::pointable`)
-    if lake_cols == columns && crate::serve::pointable(&now) {
-        if let Some(found) = kept_at_hand(lake, table, &now.logical_ref(), &meta, columns, old, new, plain).await? {
-            return Ok(found);
-        }
+    if let Some(found) = kept_at_hand(lake, table, &now, stored, columns, old, new, plain).await? {
+        return Ok(found);
     }
     let on = lake_cols.iter().zip(columns).map(|(l, c)| format!("t.{} = n.{}", quoted(l), quoted(c))).collect::<Vec<_>>().join(" AND ");
     let given = columns.iter().map(|c| format!("n.{} IS NOT NULL", quoted(c))).collect::<Vec<_>>().join(" AND ");
@@ -403,11 +400,15 @@ async fn kept(lake: &Lake, table: &str, stored: &TableMeta, columns: &[String], 
 }
 
 /// `kept`'s answer for the few rows most statements give, looked for in the columns this node holds in memory (`by_column::holding`): a
-/// query planned for each took longer than all else of an INSERT. `now`: the table as the lake has it, its columns under `meta`'s
-/// names. None: a query answers.
+/// query planned for each took longer than all else of an INSERT. `now`: the table as the lake has it. None: a query answers.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn kept_at_hand(lake: &Lake, table: &str, now: &TableMeta, meta: &TableMeta, columns: &[String], old: Option<&RecordBatch>, new: &RecordBatch, plain: bool) -> Result<Option<Option<String>>> {
+pub(crate) async fn kept_at_hand(lake: &Lake, table: &str, now: &TableMeta, stored: &TableMeta, columns: &[String], old: Option<&RecordBatch>, new: &RecordBatch, plain: bool) -> Result<Option<Option<String>>> {
     use datafusion::arrow::{array::{Array, BooleanArray}, compute::filter_record_batch};
+    // (a table whose columns were renamed, or whose rows run out or are merged, is a query's to read)
+    if !crate::serve::pointable(now) || lake_names(now, stored, columns)?.as_deref() != Some(columns) {
+        return Ok(None);
+    }
+    let (now, meta) = (now.logical_ref(), stored.logical_ref());
     if now.key.is_empty() || now.key != meta.key {
         return Ok(None);
     }
@@ -419,17 +420,25 @@ pub(crate) async fn kept_at_hand(lake: &Lake, table: &str, now: &TableMeta, meta
         return Ok(Some(None));
     }
     let stored = crate::txn::stored_as(lake, table);
-    let Some(found) = crate::serve::by_column::holding(lake, stored.as_deref().unwrap_or(table), now, &values).await? else { return Ok(None) };
+    let Some(found) = crate::serve::by_column::holding(lake, stored.as_deref().unwrap_or(table), &now, &values).await? else { return Ok(None) };
     let texts = |b: &RecordBatch, of: &[String]| crate::txn::key_texts(b, of);
-    let asked: std::collections::HashSet<String> = texts(&values, columns)?.into_iter().collect();
     // (the rows the change replaces: its old ones, and those of the keys it writes, but for a plain INSERT)
     let mut replaced = std::collections::HashSet::new();
     for b in old.into_iter().chain((!plain).then_some(new)) {
         replaced.extend(texts(b, &meta.key)?);
     }
-    let at = texts(&found, columns)?.iter().zip(texts(&found, &meta.key)?).position(|(value, key)| asked.contains(value) && !replaced.contains(&key));
-    let found = named(&found)?;
-    Ok(Some(at.map(|i| shown(found.columns(), i))))
+    let held: std::collections::HashSet<String> = texts(&found, columns)?.into_iter().zip(texts(&found, &meta.key)?).filter(|(_, key)| !replaced.contains(key)).map(|(value, _)| value).collect();
+    let first = texts(&values, columns)?.iter().position(|value| held.contains(value)); // (the statement's first, as Postgres names it)
+    Ok(Some(first.map(|i| shown(values.columns(), i))))
+}
+
+/// The first value `rows` give `columns` that a row of `table` holds, looked for as `kept_at_hand` does: a transaction asks it at the
+/// statement (`txn::unique_values`). None: a query answers, as of a table that the transaction made or altered.
+pub(crate) async fn held_at_hand(lake: &Lake, table: &str, stored: &TableMeta, columns: &[String], rows: &RecordBatch) -> Result<Option<Option<String>>> {
+    match read_as(lake, table, stored).await? {
+        Some(now) if crate::txn::own_in(lake, table).is_none() => kept_at_hand(lake, table, &now, stored, columns, None, rows, true).await,
+        _ => Ok(None),
+    }
 }
 
 // ---------------------------------------------------------------- ALTER TABLE … ADD / DROP CONSTRAINT

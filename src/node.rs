@@ -23068,6 +23068,8 @@ mod tests {
                 (vec![(9, Some("x"), Some(0), Some(9)), (10, Some("y"), Some(1), Some(1))], vec![], true, [None, Some("1, 1")]),
                 (vec![(9, Some("x"), Some(0), Some(0)), (10, None, Some(2), Some(2))], vec![], true, [None, None]), // (2 and 6 have a of one, b of the other)
                 (vec![(9, None, None, None)], vec![], true, [None, None]),
+                (vec![(9, Some("u7"), None, None), (10, Some("u4"), None, None)], vec![], true, [Some("u7"), None]), // (the first given, wherever the rows are)
+                (vec![(9, Some("u4"), None, None), (10, Some("u7"), None, None)], vec![], true, [Some("u4"), None]),
                 (vec![(4, Some("u4"), Some(1), Some(1))], vec![], false, [None, None]), // (its own row, written whole)
                 (vec![(4, Some("u4"), Some(1), Some(1))], vec![], true, [Some("u4"), Some("1, 1")]), // (a plain INSERT replaces none)
                 (vec![(9, Some("u5"), Some(1), Some(2))], vec![(5, Some("u5"), Some(1), Some(2))], false, [None, None]), // (5 becomes 9)
@@ -23095,6 +23097,17 @@ mod tests {
             for sql in ["INSERT INTO r VALUES (2, 'a')", "INSERT INTO e VALUES (3, 'a', now())"] {
                 let e = run_sql(&app, &node, sql).await.unwrap_err();
                 assert_eq!(crate::codes::of(&e), "23505", "{sql}: {e:#}");
+            }
+            // (a transaction asks at its statement, but of a table it made anew under the name, which has none of those rows)
+            let (stored, asked) = (lake.cat.meta(&crate::store::table_key("t")).await.unwrap().unwrap(), rows(&[(9, Some("u4"), None, None)]));
+            assert_eq!(crate::constraints::held_at_hand(lake, "t", &stored, &u, &asked).await.unwrap(), Some(Some("u4".to_string())));
+            for (sql, taken) in [
+                ("BEGIN", true), ("INSERT INTO t VALUES (9, 'u4', 1, 7)", false), ("ROLLBACK", true),
+                ("BEGIN", true), ("DROP TABLE t", true), ("CREATE TABLE t (id BIGINT PRIMARY KEY, u TEXT UNIQUE)", true), ("INSERT INTO t VALUES (9, 'u4')", true),
+                ("INSERT INTO t VALUES (10, 'u4')", false), ("ROLLBACK", true),
+            ] {
+                let out = Box::pin(in_session_rows(&app, "s", sql)).await;
+                assert_eq!(out.as_ref().map(drop).map_err(|e| crate::codes::of(e).to_string()), if taken { Ok(()) } else { Err("23505".to_string()) }, "{sql}: {out:?}");
             }
             marks.abort();
         }
@@ -31651,10 +31664,11 @@ mod tests {
             let app = &app;
             let run = |session: &'static str, sql: String| async move { Box::pin(in_session_rows(app, session, &sql)).await.map_err(|e| crate::codes::of(&e).to_string()) };
             for sql in ["CREATE TABLE small (id BIGINT, u BIGINT UNIQUE)", "INSERT INTO small VALUES (1, 1)", "CREATE TABLE big (id BIGINT, u BIGINT UNIQUE)",
-                "INSERT INTO big SELECT value, value FROM range(0, 30000)", "CREATE TABLE ra (id INT, v INT)", "INSERT INTO ra VALUES (1, 10)"] {
+                "INSERT INTO big SELECT value, value FROM range(0, 30000)", "CREATE TABLE keyed (id BIGINT PRIMARY KEY, u BIGINT UNIQUE)", "INSERT INTO keyed VALUES (1, 1)",
+                "CREATE TABLE ra (id INT, v INT)", "INSERT INTO ra VALUES (1, 10)"] {
                 assert!(run("s1", sql.into()).await.is_ok(), "{sql}");
             }
-            for t in ["small", "big"] {
+            for t in ["small", "big", "keyed"] {
                 let steps = [
                     ("s1", "BEGIN", true),
                     ("s1", "INSERT INTO t VALUES (2, 100001)", true),
