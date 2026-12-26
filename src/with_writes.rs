@@ -105,9 +105,27 @@ impl Visitor for Scan {
     }
 }
 
-/// Takes the lock clause off a query that reads one of the WITH's own CTEs (`names`) alone: Postgres locks a query's tables, and
-/// a CTE's rows are none's.
+/// Takes the lock clause off a query that reads one of the CTEs it knows alone: Postgres locks a query's tables, and a CTE's rows
+/// are none's.
 struct NoTable(Vec<String>);
+
+impl NoTable {
+    /// Over a query with a WITH: a CTE knows those before it (all of them beside RECURSIVE), its main query every one. So in
+    /// `WITH jobs AS (SELECT … FROM jobs FOR UPDATE)` it is the table's rows that are locked.
+    fn within(q: &mut Query) {
+        let Some(mut with) = q.with.take() else { return };
+        let mut known = NoTable(vec![]);
+        if with.recursive {
+            known.0.extend(with.cte_tables.iter().map(|c| ident(&c.alias.name)));
+        }
+        for c in &mut with.cte_tables {
+            let _ = crate::walk::visit_mut(&mut *c.query, &mut known);
+            known.0.push(ident(&c.alias.name));
+        }
+        let _ = crate::walk::visit_mut(q, &mut known);
+        q.with = Some(with);
+    }
+}
 
 impl VisitorMut for NoTable {
     type Break = ();
@@ -175,9 +193,8 @@ pub fn writes(sql: &str) -> bool { of(sql).is_some_and(|w| w.map_or(true, |w| w.
 /// `of`'s work: the statement taken apart, or None when it is none of those.
 fn build(sql: &str) -> Result<Option<WithWrites>> {
     let Some(mut stmt) = crate::pg_types::one(sql) else { return Ok(None) };
-    if let Some(with) = match &stmt { Statement::Query(q) => q.with.as_ref(), _ => None } {
-        let names = with.cte_tables.iter().map(|c| ident(&c.alias.name)).collect();
-        let _ = crate::walk::visit_mut(&mut stmt, &mut NoTable(names));
+    if let Statement::Query(q) = &mut stmt {
+        NoTable::within(q);
     }
     let mut scan = Scan::default();
     let _ = crate::walk::visit(&stmt, &mut scan);
@@ -755,6 +772,9 @@ mod tests {
         assert!(own && rest.ends_with("FOR UPDATE NOWAIT") && !rest.contains("WITH"), "{rest}");
         let (steps, ..) = step("INSERT INTO done SELECT * FROM (SELECT * FROM a FOR UPDATE) AS x WHERE id IN (SELECT id FROM b FOR UPDATE)");
         assert_eq!(steps.len(), 2, "{steps:?}");
+        // (a CTE that has its table's name locks the table's rows, and one after it reads the CTE)
+        let named = "WITH jobs AS (SELECT id FROM jobs ORDER BY id LIMIT 1 FOR UPDATE), again AS (SELECT id FROM jobs FOR UPDATE) UPDATE public.jobs SET state = 'on' FROM jobs JOIN again USING (id) WHERE public.jobs.id = again.id";
+        assert_eq!(step(named).0, vec!["jobs() locks SELECT id FROM jobs ORDER BY id LIMIT 1 FOR UPDATE", "again reads"]);
         // (one nothing names doesn't run, nor one only it names)
         assert_eq!(step("WITH a AS (SELECT * FROM t FOR UPDATE), b AS (SELECT * FROM t WHERE id IN (SELECT id FROM a) FOR UPDATE) SELECT 1"), (vec![], "SELECT 1".into(), false));
         // (a SELECT … FOR UPDATE alone is a locking read's, and a CTE's rows are no table's to lock, as in Postgres)

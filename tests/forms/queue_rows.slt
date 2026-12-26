@@ -290,6 +290,22 @@ SELECT * FROM qr_done WHERE id > 20 ORDER BY id
 32 on
 33 on
 
+# a CTE that has its table's name, and a page before an INSERT's own clauses
+query IT
+WITH qr_done AS (SELECT id FROM qr_done WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) UPDATE public.qr_done AS d SET state = 'off' FROM qr_done WHERE d.id = qr_done.id RETURNING d.id, d.state
+----
+1 off
+
+query I
+INSERT INTO qr_done SELECT id + 100, state FROM qr_done WHERE id > 20 ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 2 RETURNING id
+----
+130
+131
+
+query I
+INSERT INTO qr_jobs (id, queue) SELECT id, 'main' FROM qr_jobs ORDER BY id FOR UPDATE LIMIT 2 ON CONFLICT (id) DO NOTHING RETURNING id
+----
+
 # what is wrong is said
 statement error 42703
 SELECT id FROM qr_jobs WHERE nope = 1 FOR UPDATE SKIP LOCKED
