@@ -3485,50 +3485,61 @@ impl Equal {
     }
 }
 
-/// How big a join input is: its rows, and an upper bound on each column's distinct values where
-/// the catalog knows one (by column name: a name is unique within one table, and an input holding
-/// more than one table is left without bounds).
+/// How big a join input is: its rows, and what the catalog knows of each column, by name (a name is unique within one
+/// table; one that two joined tables share keeps only what is true of both: `joined`).
 #[derive(Clone, Default)]
 struct Size {
     rows: u64,
-    distinct: std::collections::HashMap<String, u64>,
-    spans: std::collections::HashMap<String, (f64, f64)>, // (a table's columns' least and greatest values, as numbers: for its filters)
     learned: bool, // (its rows are a share of its table a run measured: learned.rs)
-    keys: std::collections::HashMap<String, u64>, // (its tables' keys: columns with a value of their own in every row of the table, and how many: `key_values`)
-    bounds: std::collections::HashMap<String, (f64, f64)>, // (its tables' columns' least and greatest values, kept through joins: `key_values`)
+    columns: Columns,
+}
+
+type Columns = std::collections::HashMap<Arc<str>, Known, datafusion::common::hash_utils::RandomState>;
+
+/// What is known of a join input's column.
+#[derive(Clone, Copy, Default, Debug)]
+struct Known {
+    distinct: Option<u64>,     // (no more distinct values than these)
+    span: Option<(f64, f64)>,  // (its table's least and greatest value, as numbers: for the table's own filters)
+    key: Option<u64>,          // (a value of its own in every row of its table, and how many rows that is: `key_values`)
+    bound: Option<(f64, f64)>, // (its table's least and greatest value, kept through joins: `key_values`)
 }
 
 impl Size {
     /// The same input cut to `rows` (a filter, or a join that kept some of them).
     fn cut(&self, rows: u64) -> Size {
-        Size { rows, distinct: self.distinct.iter().map(|(c, &n)| (c.clone(), n.min(rows))).collect(), spans: self.spans.clone(), learned: false, keys: self.keys.clone(), bounds: self.bounds.clone() }
+        let mut cut = Size { rows, learned: false, columns: self.columns.clone() };
+        cut.columns.values_mut().for_each(|k| k.distinct = k.distinct.map(|n| n.min(rows)));
+        cut
     }
 
     /// The part of its rows a set of `keys` rows keeps, matched on `columns`: what the keys are of a column's values, the one
     /// with the most, for a key's rows match one value of each. `None` where no column's values are known.
     fn share_in<'a>(&self, keys: u64, columns: impl Iterator<Item = &'a Expr>) -> Option<f64> {
-        let values = columns.filter_map(|x| match x { Expr::Column(c) => self.distinct.get(&c.name).copied(), _ => None }).max();
+        let values = columns.filter_map(|x| match x { Expr::Column(c) => self.known(&c.name).distinct, _ => None }).max();
         values.filter(|&v| v > 0).map(|v| (keys as f64 / v as f64).min(1.0))
     }
 
-    /// A table's size, its keys found: the columns whose distinct values are as many as its rows.
-    fn whole(rows: u64, distinct: std::collections::HashMap<String, u64>, spans: std::collections::HashMap<String, (f64, f64)>) -> Size {
-        let keys = distinct.iter().filter(|(_, &n)| n >= rows && rows > 0).map(|(c, &n)| (c.clone(), n)).collect();
-        Size { rows, distinct, bounds: spans.clone(), spans, learned: false, keys }
+    /// A table's size, of its columns' distinct values and their least and greatest, its keys found: the columns whose
+    /// distinct values are as many as its rows.
+    fn whole<'a>(rows: u64, columns: impl Iterator<Item = (&'a str, Option<u64>, Option<(f64, f64)>)>) -> Size {
+        let known = |(name, distinct, span): (&str, Option<u64>, Option<(f64, f64)>)| {
+            let key = distinct.filter(|&n| n >= rows && rows > 0);
+            (distinct.is_some() || span.is_some()).then(|| (name.into(), Known { distinct, span, key, bound: span }))
+        };
+        Size { rows, learned: false, columns: columns.filter_map(known).collect() }
     }
+
+    /// What is known of the column of this name.
+    fn known(&self, name: &str) -> Known { self.columns.get(name).copied().unwrap_or_default() }
 
     /// Leaves what is known of these columns alone.
-    fn only(&mut self, columns: &std::collections::HashSet<&str>) {
-        self.distinct.retain(|c, _| columns.contains(c.as_str()));
-        self.spans.retain(|c, _| columns.contains(c.as_str()));
-        self.keys.retain(|c, _| columns.contains(c.as_str()));
-        self.bounds.retain(|c, _| columns.contains(c.as_str()));
-    }
+    fn only(&mut self, columns: &std::collections::HashSet<&str>) { self.columns.retain(|c, _| columns.contains(&**c)) }
 
-    /// The values `e` may hold when it is a key of its table (`keys`).
+    /// The values `e` may hold when it is a key of its table (`Known::key`).
     fn key(&self, e: &Expr) -> Option<u64> {
         match e {
-            Expr::Column(c) => self.keys.get(&c.name).copied(),
+            Expr::Column(c) => self.known(&c.name).key,
             Expr::Alias(a) => self.key(&a.expr),
             Expr::Cast(c) => self.key(&c.expr),
             _ => None,
@@ -3537,17 +3548,17 @@ impl Size {
 
     fn of(&self, e: &Expr) -> Option<u64> {
         match e {
-            Expr::Column(c) => self.distinct.get(&c.name).copied(),
+            Expr::Column(c) => self.known(&c.name).distinct,
             Expr::Alias(a) => self.of(&a.expr),
             Expr::Cast(c) => self.of(&c.expr),
             _ => None,
         }
     }
 
-    /// The least and greatest values `e`'s column has in its table (`bounds`).
+    /// The least and greatest values `e`'s column has in its table (`Known::bound`).
     fn bound(&self, e: &Expr) -> Option<(f64, f64)> {
         match e {
-            Expr::Column(c) => self.bounds.get(&c.name).copied(),
+            Expr::Column(c) => self.known(&c.name).bound,
             Expr::Alias(a) => self.bound(&a.expr),
             Expr::Cast(c) => self.bound(&c.expr),
             _ => None,
@@ -3555,21 +3566,13 @@ impl Size {
     }
 }
 
-/// Two sides' maps of a column's fact merged by name: a name both sides have, with two different facts, is neither's
-/// (two tables' `id`s): it is left out rather than one side's taken for the other's.
-fn merged<V: Copy + PartialEq>(a: &std::collections::HashMap<String, V>, b: &std::collections::HashMap<String, V>) -> std::collections::HashMap<String, V> {
-    let mut all = a.clone();
-    for (c, v) in b {
-        match all.get(c) {
-            Some(had) if had != v => {
-                all.remove(c);
-            }
-            _ => {
-                all.insert(c.clone(), *v);
-            }
-        }
+/// A fact of two sides' columns of one name: the one there is; two that differ (two tables' `id`s) are neither's, rather than
+/// one side's taken for the other's.
+fn of_both<V: PartialEq>(a: Option<V>, b: Option<V>) -> Option<V> {
+    match (a, b) {
+        (Some(a), Some(b)) => (a == b).then_some(a),
+        (a, b) => a.or(b),
     }
-    all
 }
 
 /// The two put together, as a join on `on` leaves them. Of each side only the rows whose key the
@@ -3585,18 +3588,24 @@ fn joined(a: &Size, b: &Size, on: &[(&Expr, &Expr)], rows: u64) -> Size {
     }
     let left = |s: &Size, met: f64| rows.min((s.rows as f64 * met).ceil() as u64);
     let (left_a, left_b) = (left(a, met_a), left(b, met_b));
-    let mut distinct: std::collections::HashMap<String, u64> = a.distinct.iter().map(|(c, &n)| (c.clone(), n.min(left_a))).collect();
-    for (c, &n) in &b.distinct {
-        let n = n.min(left_b);
-        distinct.entry(c.clone()).and_modify(|had| *had = n.min(*had)).or_insert(n); // (the same name twice: take the smaller — the join looks no cheaper than it is)
-    }
     // (a key's values are still among its table's, and a column's within its table's bounds)
-    Size { rows, distinct, spans: Default::default(), learned: false, keys: merged(&a.keys, &b.keys), bounds: merged(&a.bounds, &b.bounds) }
+    let on_its_side = |k: &Known, left: u64| Known { distinct: k.distinct.map(|n| n.min(left)), span: None, ..*k };
+    let mut columns: Columns = a.columns.iter().map(|(c, k)| (c.clone(), on_its_side(k, left_a))).collect();
+    for (c, k) in &b.columns {
+        let k = on_its_side(k, left_b);
+        let both = |had: &mut Known| {
+            // (the smaller: the join looks no cheaper than it is)
+            let distinct = had.distinct.into_iter().chain(k.distinct).min();
+            *had = Known { distinct, span: None, key: of_both(had.key, k.key), bound: of_both(had.bound, k.bound) };
+        };
+        columns.entry(c.clone()).and_modify(both).or_insert(k);
+    }
+    Size { rows, learned: false, columns }
 }
 
 /// The distinct values each side of a join key counts. Where one side's column is its table's key (a value of its own
-/// in every row: `Size::keys`), the other side's values are taken to be among the key's, as a foreign key's are, so they
-/// count no more than the key has, unless their least or greatest lies outside the key's (`Size::bounds`). Their ranges alone
+/// in every row: `Known::key`), the other side's values are taken to be among the key's, as a foreign key's are, so they
+/// count no more than the key has, unless their least or greatest lies outside the key's (`Known::bound`). Their ranges alone
 /// can't say so where the key's values are sparse: TPC-H's 15 million order keys run from 1 to 60 million, so
 /// `lineitem`'s order keys counted 60 million values, `orders ⋈ lineitem` looked like 15 million rows rather than 60, and
 /// q9 joined them first, before its parts cut `lineitem` to a twentieth (3.9 s against 2.5). Values outside the key's
@@ -3814,8 +3823,8 @@ fn bounds(op: Operator, v: f64) -> Option<(f64, f64)> {
 
 impl Facts<String> for Size {
     fn rows(&self) -> u64 { self.rows }
-    fn distinct(&self, k: &String) -> Option<u64> { self.distinct.get(k).copied() }
-    fn span(&self, k: &String) -> Option<(f64, f64)> { self.spans.get(k).copied() }
+    fn distinct(&self, k: &String) -> Option<u64> { self.known(k).distinct }
+    fn span(&self, k: &String) -> Option<(f64, f64)> { self.known(k).span }
 }
 
 /// The share of its rows a logical filter's conditions keep (`share`).
@@ -3924,10 +3933,12 @@ fn size(plan: &LogicalPlan) -> Option<Size> {
             let table = datafusion::datasource::source_as_provider(&s.source).ok()?;
             let stats = table.statistics()?;
             // `column_statistics` covers the table's own schema, not the columns this scan reads.
-            let columns = || s.source.schema().fields().iter().zip(&stats.column_statistics).map(|(f, c)| (f.name().clone(), c)).collect::<Vec<_>>();
-            let distinct = columns().into_iter().filter_map(|(f, c)| Some((f, *c.distinct_count.get_value()? as u64))).collect();
-            let spans = columns().into_iter().filter_map(|(f, c)| Some((f, (number(c.min_value.get_value()?)?, number(c.max_value.get_value()?)?)))).collect();
-            let whole = Size::whole(*stats.num_rows.get_value()? as u64, distinct, spans);
+            let schema = s.source.schema();
+            let columns = schema.fields().iter().zip(&stats.column_statistics).map(|(f, c)| {
+                let span = || Some((number(c.min_value.get_value()?)?, number(c.max_value.get_value()?)?));
+                (f.name().as_str(), c.distinct_count.get_value().map(|&n| n as u64), span())
+            });
+            let whole = Size::whole(*stats.num_rows.get_value()? as u64, columns);
             whole.cut(whole.rows.min(s.fetch.unwrap_or(usize::MAX) as u64)) // (its filters are counted by the Filter above it: a lake's tables take them inexactly)
         }
         LogicalPlan::Filter(f) => {
@@ -3958,12 +3969,12 @@ fn size(plan: &LogicalPlan) -> Option<Size> {
         LogicalPlan::Union(u) => {
             let parts = u.inputs.iter().map(|i| Some((i.schema(), size(i)?))).collect::<Option<Vec<_>>>()?;
             let values = |at: usize| {
-                let of = |(schema, s): &(&datafusion::common::DFSchemaRef, Size)| s.distinct.get(schema.field(at).name()).copied();
+                let of = |(schema, s): &(&datafusion::common::DFSchemaRef, Size)| s.known(schema.field(at).name()).distinct;
                 parts.iter().any(|p| of(p).is_some()).then(|| parts.iter().map(|p| of(p).unwrap_or(p.1.rows)).sum::<u64>())
             };
-            let distinct = u.schema.fields().iter().enumerate().filter_map(|(at, f)| Some((f.name().clone(), values(at)?))).collect();
-            let all = rows(parts.iter().map(|(_, s)| s.rows).sum());
-            Size { distinct, ..all.clone() }.cut(all.rows)
+            let all = parts.iter().map(|(_, s)| s.rows).sum();
+            let columns = u.schema.fields().iter().enumerate().filter_map(|(at, f)| Some((f.name().as_str().into(), Known { distinct: Some(values(at)?.min(all)), ..Default::default() })));
+            Size { columns: columns.collect(), ..rows(all) }
         }
         LogicalPlan::Join(j) if matches!(j.join_type, JoinType::LeftSemi | JoinType::RightSemi) => {
             let left = j.join_type == JoinType::LeftSemi;
@@ -4125,8 +4136,7 @@ mod tests {
 
     /// A table's size: its rows, and each column's (name, distinct values, least, greatest).
     fn table(rows: u64, columns: &[(&str, u64, f64, f64)]) -> Size {
-        let distinct = columns.iter().map(|c| (c.0.to_string(), c.1)).collect();
-        Size::whole(rows, distinct, columns.iter().map(|c| (c.0.to_string(), (c.2, c.3))).collect())
+        Size::whole(rows, columns.iter().map(|c| (c.0, Some(c.1), Some((c.2, c.3)))))
     }
 
     /// A month of 200 years of dates is a month of them (both ends of the range together), a year
@@ -4191,7 +4201,7 @@ mod tests {
         let (l, r) = (col("inv_date_sk"), col("d_date_sk"));
         let both = joined(&inventory, &dates, &[(&l, &r)], join_rows(&inventory, &dates, &[(&l, &r)]));
         assert_eq!(both.rows, 11_745_000);
-        assert_eq!((both.distinct["d_week_seq"], both.distinct["d_date_sk"], both.distinct["inv_date_sk"]), (261, 261, 261));
+        assert_eq!(["d_week_seq", "d_date_sk", "inv_date_sk"].map(|c| both.known(c).distinct), [Some(261); 3]);
     }
 
     /// A foreign key's values are among its key's: every `lineitem` row meets its order, though the order keys are 15
@@ -4205,7 +4215,7 @@ mod tests {
         assert_eq!(join_rows(&orders, &lineitem, &[(&l, &r)]), 60_000_000);
         assert_eq!(join_rows(&orders.cut(2_000_000), &lineitem, &[(&l, &r)]), 8_000_000);
         let both = joined(&orders, &lineitem, &[(&l, &r)], 60_000_000);
-        assert_eq!(both.distinct["l_partkey"], 2_000_000); // (all of lineitem met an order: none of its parts is lost)
+        assert_eq!(both.known("l_partkey").distinct, Some(2_000_000)); // (all of lineitem met an order: none of its parts is lost)
         let inventory = table(11_745_000, &[("inv_date_sk", 261, 2_450_815.0, 2_452_635.0)]);
         let dates = table(73_049, &[("d_date_sk", 73_049, 2_415_022.0, 2_488_070.0)]);
         let (l, r) = (col("inv_date_sk"), col("d_date_sk"));
@@ -4218,13 +4228,13 @@ mod tests {
         let (l, r) = (col("o_orderkey"), col("l_orderkey"));
         assert_eq!(join_rows(&year, &lineitem, &[(&l, &r)]), 4_000_000);
         // Where the other side's bounds aren't known (a CTE's renamed column), its values are the key's, as before.
-        let renamed = Size { rows: 60_000_000, distinct: [("l_orderkey".to_string(), 15_000_000)].into(), ..Default::default() };
+        let renamed = Size { rows: 60_000_000, columns: [("l_orderkey".into(), Known { distinct: Some(15_000_000), ..Default::default() })].into_iter().collect(), ..Default::default() };
         assert_eq!(join_rows(&year, &renamed, &[(&l, &r)]), 60_000_000);
         // Two tables' columns of one name are neither's after their join: each table's `id` a key of its own.
         let (a, b) = (table(100, &[("id", 100, 1.0, 100.0)]), table(1_000, &[("id", 1_000, 1.0, 1_000.0), ("v", 10, 0.0, 9.0)]));
         let both = joined(&a, &b, &[], 100_000);
-        assert!(!both.keys.contains_key("id") && !both.bounds.contains_key("id"), "{:?}", both.keys);
-        assert_eq!(both.bounds.get("v"), Some(&(0.0, 9.0)));
+        assert!(both.known("id").key.is_none() && both.known("id").bound.is_none(), "{:?}", both.known("id"));
+        assert_eq!((both.known("id").distinct, both.known("v").bound), (Some(100), Some((0.0, 9.0))));
     }
 
     /// Customers meet suppliers by nation and suppliers their nation, so customers meet their
@@ -4906,8 +4916,7 @@ mod tests {
     /// What a semi join leaves is its keys' share of the values they are matched on.
     #[test]
     fn a_set_of_keys_keeps_its_share() {
-        let values = [("item", 1_000u64), ("order", 50_000)].map(|(c, n)| (c.to_string(), n)).into_iter().collect();
-        let sales = Size::whole(200_000, values, Default::default());
+        let sales = Size::whole(200_000, [("item", Some(1_000), None), ("order", Some(50_000), None)].into_iter());
         let (item, order) = (col("item"), col("order"));
         assert_eq!(sales.share_in(10, [&item].into_iter()), Some(0.01));
         assert_eq!(sales.share_in(5_000, [&item].into_iter()), Some(1.0));
