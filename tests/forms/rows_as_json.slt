@@ -1,0 +1,85 @@
+# A whole row as JSON where the text doesn't tell its columns: the planner does. The answers are Postgres 16's.
+statement ok
+CREATE TABLE rj_t (id INT, name TEXT, doc JSONB, l INT[])
+
+statement ok
+INSERT INTO rj_t VALUES (1, 'ann', '{"k": [1, 2]}', ARRAY[7, 8]), (2, NULL, 'null', NULL), (3, 'cy', NULL, ARRAY[9])
+
+query T
+SELECT to_json(q)::text FROM (SELECT id, upper(name) FROM rj_t) AS q(a, b) ORDER BY a
+----
+{"a":1,"b":"ANN"}
+{"a":2,"b":null}
+{"a":3,"b":"CY"}
+
+query T
+SELECT to_json(q)::text FROM (SELECT id, unnest(l) AS x, doc FROM rj_t) AS q ORDER BY id, x
+----
+{"id":1,"x":7,"doc":{"k": [1, 2]}}
+{"id":1,"x":8,"doc":{"k": [1, 2]}}
+{"id":3,"x":9,"doc":null}
+
+query T
+SELECT to_json(q)::text FROM (SELECT id, unnest(l), doc FROM rj_t) AS q(a, b, c) ORDER BY a, b
+----
+{"a":1,"b":7,"c":{"k": [1, 2]}}
+{"a":1,"b":8,"c":{"k": [1, 2]}}
+{"a":3,"b":9,"c":null}
+
+query T
+SELECT replace(json_agg(q ORDER BY id)::text, chr(10), '') FROM (SELECT * FROM rj_t WHERE id < 3) AS q
+----
+[{"id":1,"name":"ann","doc":{"k": [1, 2]},"l":[7,8]},  {"id":2,"name":null,"doc":null,"l":null}]
+
+query T
+SELECT row_to_json(q)::text FROM (SELECT count(*) AS n, max(id) AS most FROM rj_t) AS q
+----
+{"n":3,"most":3}
+
+query IT
+SELECT a.id, to_json(q)::text FROM rj_t a LEFT JOIN (SELECT id, unnest(l) AS x, doc FROM rj_t WHERE id <> 3) q ON a.id = q.id ORDER BY a.id, q.x
+----
+1 {"id":1,"x":7,"doc":{"k": [1, 2]}}
+1 {"id":1,"x":8,"doc":{"k": [1, 2]}}
+2 NULL
+3 NULL
+
+query T
+SELECT jsonb_agg(q ORDER BY k)::text FROM (SELECT key AS k, value AS v FROM jsonb_each('{"a": 1, "b": {"c": null}}')) AS q
+----
+[{"k": "a", "v": 1}, {"k": "b", "v": {"c": null}}]
+
+query T
+SELECT (to_jsonb(q) - 'id')::text FROM (SELECT id, unnest(l) AS x, doc FROM rj_t) AS q ORDER BY id, x
+----
+{"x": 7, "doc": {"k": [1, 2]}}
+{"x": 8, "doc": {"k": [1, 2]}}
+{"x": 9, "doc": null}
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE rj_t ADD COLUMN more INT DEFAULT 4
+
+query T
+SELECT to_json(rj_t)::text FROM rj_t ORDER BY id
+----
+{"id":1,"name":"ann","doc":{"k": [1, 2]},"l":[7,8],"more":4}
+{"id":2,"name":null,"doc":null,"l":null,"more":4}
+{"id":3,"name":"cy","doc":null,"l":[9],"more":4}
+
+query T
+SELECT to_json(q)::text FROM (SELECT * FROM rj_t) AS q(a, b, c, d, e) ORDER BY a
+----
+{"a":1,"b":"ann","c":{"k": [1, 2]},"d":[7,8],"e":4}
+{"a":2,"b":null,"c":null,"d":null,"e":4}
+{"a":3,"b":"cy","c":null,"d":[9],"e":4}
+
+statement ok
+ROLLBACK
+
+query T
+SELECT to_json(rj_t)::text FROM rj_t WHERE id = 3
+----
+{"id":3,"name":"cy","doc":null,"l":[9]}

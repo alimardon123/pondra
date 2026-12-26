@@ -63,6 +63,9 @@ struct Whole {
 /// its function or gives `?column?`). No identifier holds a NUL, so a lookup never finds such a name; the text follows it.
 pub(crate) const UNNAMED: char = '\0';
 
+/// Its second character where the item gives as many columns as only a plan knows (`spreads`): those after it have other places.
+const SPREAD: char = '*';
+
 /// A Postgres type the lake holds as text, which the port names: the `sql_types` a table keeps ("uuid", "json", "jsonb",
 /// "varchar(n)"), and a named enum type a column is of. A column of one is sent as that type, so drivers hand its values
 /// over as theirs.
@@ -664,7 +667,10 @@ impl<'a> Trace<'a> {
                 let (l, r) = (self.body(left), self.body(right));
                 let l = l?;
                 Some(match r {
-                    Some(r) if r.len() == l.len() => l.into_iter().zip(r).map(|((n, a, _), (_, b, _))| (n, if a == b { a } else { None }, None)).collect(),
+                    Some(r) if r.len() == l.len() => {
+                        let sure = sure(&l).min(sure(&r));
+                        l.into_iter().zip(r).enumerate().map(|(i, ((n, a, _), (_, b, _)))| (n, a.filter(|a| i < sure && b.as_ref() == Some(a)), None)).collect()
+                    }
                     _ => l.into_iter().map(|(n, ..)| (n, None, None)).collect(),
                 })
             }
@@ -769,6 +775,7 @@ impl<'a> Trace<'a> {
         let mut out = vec![];
         for item in items {
             match item {
+                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } if spreads(e) => out.push((format!("{UNNAMED}{SPREAD}{e}"), None, None)),
                 SelectItem::UnnamedExpr(e) => out.push((name_of(e), self.expr(e, rels), place(e, rels))),
                 SelectItem::ExprWithAlias { expr, alias } => out.push((ident(alias), self.expr(expr, rels), place(expr, rels))),
                 SelectItem::Wildcard(o) if plain(o) => {
@@ -1031,17 +1038,9 @@ impl<'a> Trace<'a> {
     /// refused by name; a JSON value is noted for its wrapper, unless it is one already; any other value needs nothing.
     fn argument(&self, f: &ast::Function, a: &Expr, rels: &[Rel]) -> Kind {
         if let Expr::Identifier(i) = a {
-            if let Some(whole) = self.whole(i, rels) {
-                return match whole {
-                    Ok(w) => {
-                        self.rows.borrow_mut().push((at(a), w));
-                        Kind::Row
-                    }
-                    Err(why) => {
-                        self.refuse(coded("0A000", format!("{}({}) of a whole row {why}", f.name, i.value)));
-                        Kind::Value
-                    }
-                };
+            if let Some(w) = self.whole(i, rels) {
+                self.rows.borrow_mut().push((at(a), w));
+                return Kind::Row;
             }
         }
         match self.expr(a, rels) {
@@ -1084,25 +1083,19 @@ impl<'a> Trace<'a> {
     }
 
     /// The relation `i` names as a whole row: a bare name of a relation of this FROM, when no relation of it has a column of
-    /// that name (a column wins, as in Postgres). Refused with why (the words after the call's text) when the row can't be
-    /// made: its columns aren't known, or one has no name of its own. None when `i` isn't a whole row.
-    fn whole(&self, i: &ast::Ident, rels: &[Rel]) -> Option<Result<Whole, String>> {
+    /// that name (a column wins, as in Postgres). None when `i` isn't a whole row, and when only a plan tells: a relation's
+    /// columns aren't known here (it could have one of this name too), or one of the row's has no name of its own. The name
+    /// then stays, and is made a row, a STRUCT, where the planner finds no column of it (`whole_rows`).
+    fn whole(&self, i: &ast::Ident, rels: &[Rel]) -> Option<Whole> {
         let name = ident(i);
         let rel = rels.iter().find(|r| r.names.contains(&name))?;
         let has_column = |r: &Rel| r.cols.as_ref().is_some_and(|cols| cols.iter().any(|(c, ..)| *c == name));
         if rels.iter().any(|r| has_column(r)) {
             return None;
         }
-        // (every relation's columns must be known: one that isn't could have a column of this name too)
-        let known = rels.iter().all(|r| r.cols.is_some());
-        let cols = match (&rel.cols, known) {
-            (Some(cols), true) => cols.clone(),
-            _ => return Some(Err(format!("needs {name}'s columns: name them, as json_build_object('a', {name}.a, …)"))),
-        };
-        if let Some((col, ..)) = cols.iter().find(|(c, ..)| c.starts_with(UNNAMED)) {
-            return Some(Err(format!("needs a name for each of {name}'s columns: give {} an alias", &col[UNNAMED.len_utf8()..])));
-        }
-        Some(Ok(Whole { name, cols, padded: rel.padded }))
+        let told = |r: &Rel| r.cols.as_ref().is_some_and(|cols| sure(cols) == cols.len());
+        let cols = rel.cols.as_ref().filter(|cols| rels.iter().all(told) && !cols.iter().any(|(c, ..)| c.starts_with(UNNAMED)))?.clone();
+        Some(Whole { name, cols, padded: rel.padded })
     }
 
     /// Keeps the first refusal: the statement fails with it, and nothing is changed.
@@ -1449,8 +1442,33 @@ fn place(e: &Expr, rels: &[Rel]) -> Option<Place> {
 }
 
 /// `cols` under the names an alias gives them (`AS x(a, b)`), by place.
-fn renamed(cols: Cols, aliases: &[ast::TableAliasColumnDef]) -> Cols {
-    cols.into_iter().enumerate().map(|(i, (n, u, at))| (aliases.get(i).map_or(n, |a| ident(&a.name)), u, at)).collect()
+fn renamed(mut cols: Cols, aliases: &[ast::TableAliasColumnDef]) -> Cols {
+    let sure = sure(&cols);
+    cols.iter_mut().zip(aliases).take(sure).for_each(|(c, a)| c.0 = ident(&a.name));
+    if aliases.len() > sure {
+        cols.truncate(sure + 1); // (which of the names left are whose isn't known)
+    }
+    cols
+}
+
+/// How many of `cols` have the place they stand at: those before the first that is as many as only a plan knows (`spreads`).
+fn sure(cols: &[(String, Option<Ty>, Option<Place>)]) -> usize { cols.iter().position(|(c, ..)| c.strip_prefix(UNNAMED).is_some_and(|c| c.starts_with(SPREAD))).unwrap_or(cols.len()) }
+
+/// Whether a select's item may give several columns: `COLUMNS(…)` and a star inside an expression, and an `unnest`, which gives a
+/// column for each field of a STRUCT, but of what is plainly a list.
+fn spreads(e: &Expr) -> bool {
+    let list = |e: &Expr| matches!(e, Expr::Array(_) | Expr::Cast { data_type: ast::DataType::Array(_), .. });
+    if let Expr::Function(f) = e {
+        if object(&f.name) == "unnest" {
+            return args(f).is_some_and(|a| !a.is_empty() && !list(a[0]));
+        }
+    }
+    let found = crate::walk::visit_expressions(e, |e| match e {
+        Expr::Wildcard(_) | Expr::QualifiedWildcard(..) => ControlFlow::Break(()),
+        Expr::Function(f) if object(&f.name) == "columns" => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    });
+    found.is_break()
 }
 
 #[cfg(test)]
@@ -1827,9 +1845,28 @@ mod tests {
     }
 
     #[test]
-    fn whole_row_refused_by_name() {
-        assert_eq!(refusal("SELECT json_agg(t) FROM (SELECT upper(name) FROM t) t"), ("0A000", "json_agg(t) of a whole row needs a name for each of t's columns: give upper(name) an alias".to_string()));
-        assert_eq!(refusal("SELECT json_agg(f) FROM f"), ("0A000", "json_agg(f) of a whole row needs f's columns: name them, as json_build_object('a', f.a, …)".to_string()));
+    fn a_row_whose_columns_only_a_plan_knows_stays_a_name() {
+        for from in [
+            "(SELECT upper(name) FROM t) AS q",
+            "f AS q",
+            "(SELECT COLUMNS(*) FROM t) AS q (a, b)",
+            "(SELECT id, COLUMNS(*) + 1 AS n FROM t) AS q (a, b, c)",
+            "(SELECT id, unnest(name) AS s FROM t) AS q",
+            "(SELECT id, unnest(name) FROM t) AS q (a, b, c)",
+            "(SELECT * FROM (SELECT unnest(name) AS s FROM t) AS i) AS q (a, b)",
+        ] {
+            let json = rewrite_text(&format!("SELECT to_json(q) FROM {from}"));
+            assert!(json.contains("to_json(q)"), "{json}");
+        }
+        let list = rewrite_text("SELECT to_json(q) FROM (SELECT id, unnest(ARRAY[1, 2]) AS n FROM t) AS q");
+        assert!(list.contains(r#"pondra_row('id', "q"."id", 'n', "q"."n")"#), "{list}");
+        // (the columns before such an item keep their types under the alias's names; those after it have none)
+        let typed = rewrite_text("SELECT q.a = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', q.c = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' FROM (SELECT id, unnest(name), parent FROM t) AS q (a, b, c)");
+        assert!(typed.contains("q.a = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'") && typed.contains("q.c = 'A0EEBC99"), "{typed}");
+    }
+
+    #[test]
+    fn json_that_cannot_be_made_is_refused() {
         assert_eq!(refusal("SELECT json_agg(DISTINCT doc) FROM t"), ("42883", "could not identify an equality operator for type json".to_string()));
         assert_eq!(refusal("SELECT json_object_agg(doc, name) FROM t"), ("22023", "key value must be scalar, not array, composite, or json".to_string()));
     }
