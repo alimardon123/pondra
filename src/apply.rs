@@ -1421,12 +1421,20 @@ async fn plan_again(lake: &Lake, p: &Project, shown: &Plan, branch: bool, scope:
     Ok(again)
 }
 
-/// Every test: its query's rows (none is a pass), as the caller.
+/// Every test: its query's rows (none is a pass), as the caller at a door that reads only (`Principal::reading`): a test runs on
+/// the live database, after every apply, so a file that writes in any of its statements is refused before the first runs, as MCP's
+/// query tool refuses it.
 async fn tests(app: &App, p: &Project, who: Who) -> Result<Vec<Value>> {
+    let who = Who::signed(who.asker().reading(), who.role, who.files);
     let mut out = vec![];
     for (file, sql) in &p.tests {
-        let got = script(app, sql, &p.values, who.clone(), None);
-        out.push(match got.await {
+        let got = match crate::statement::writes(sql) {
+            true => Err(crate::statement::refused(sql).unwrap_or_else(|| {
+                crate::codes::coded("25006", "a test only reads, and this file changes data, the lake or a transaction, or CALLs a procedure, which may: put its rows in seeds/, or write them in the query (WITH … AS (VALUES …))")
+            })),
+            false => script(app, sql, &p.values, who.clone(), None).await,
+        };
+        out.push(match got {
             Ok(w) if w.is_rows() => {
                 let rows = w.rows;
                 let n: usize = rows.iter().map(|b| b.num_rows()).sum();

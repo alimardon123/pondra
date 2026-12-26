@@ -268,6 +268,25 @@ pub fn sized(f: &crate::data_file::DataFile, schema: &Schema) -> bool {
     schema.fields().iter().all(|c| c.data_type().primitive_width().is_some() || f.sizes.contains_key(c.name()))
 }
 
+/// `files` by the bucket each is in, in the order each is first met: a scan reads one store, and a branch's table can hold
+/// files of its base's bucket and of its own (ADR-047). One group, without looking further, where no file names another lake.
+pub fn by_store<'a>(full: impl Fn(&str) -> String, files: &[&'a crate::data_file::DataFile]) -> Vec<Vec<&'a crate::data_file::DataFile>> {
+    let away = |p: &str| p.contains("://") || crate::store::base_path(p).is_some();
+    if files.is_empty() || !files.iter().any(|f| away(&f.path)) {
+        return if files.is_empty() { vec![] } else { vec![files.to_vec()] };
+    }
+    let mut out: Vec<(String, Vec<&crate::data_file::DataFile>)> = vec![];
+    for f in files {
+        let at = full(&f.path);
+        let store = at.split_once("://").map_or(String::new(), |(scheme, rest)| format!("{scheme}://{}", rest.split('/').next().unwrap_or_default()));
+        match out.iter_mut().find(|(s, _)| *s == store) {
+            Some((_, group)) => group.push(f),
+            None => out.push((store, vec![f])),
+        }
+    }
+    out.into_iter().map(|(_, group)| group).collect()
+}
+
 /// A lake's own files with nothing to leave out (no deletes, no lineage to add), as one scan planned from their entries
 /// alone: each file's size, rows and ranges are the catalog's, so planning reads no footer (step 5 piece 14b). `full`: a
 /// file's place (`Lake::full`). Its ranges are exact (the writer's own, `bounds::kept`, or a footer's that says so:
@@ -1260,6 +1279,18 @@ mod tests {
     use datafusion::arrow::array::{AsArray, Int64Array};
     use datafusion::arrow::datatypes::{DataType, Int64Type};
     use datafusion::arrow::record_batch::RecordBatch;
+
+    /// A branch's table with files in its base's bucket and in its own is read a bucket at a time: one scan reads one store.
+    #[test]
+    fn files_of_two_buckets_are_read_apart() {
+        let file = |p: &str| crate::data_file::DataFile { path: p.into(), ..Default::default() };
+        let (base, own, more) = (file("_base/ab/t/1.parquet"), file("t/2.parquet"), file("_base/ab/t/3.parquet"));
+        let full = |p: &str| crate::store::base_path(p).map_or_else(|| format!("s3://dev/x/{p}"), |(_, rest)| format!("s3://prod/{rest}"));
+        let paths = |files: &[&crate::data_file::DataFile]| by_store(full, files).iter().map(|g| g.iter().map(|f| f.path.clone()).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert_eq!(paths(&[&base, &own, &more]), [vec!["_base/ab/t/1.parquet", "_base/ab/t/3.parquet"], vec!["t/2.parquet"]]);
+        assert_eq!(paths(&[&own]), [vec!["t/2.parquet"]]);
+        assert!(paths(&[]).is_empty());
+    }
 
     /// A member's splits of one of another engine's files (step 11.9): one Parquet file of 10 row groups cut into 3 and
     /// into 7 ranges at cuts that fall inside row groups, each range read alone, reads every row once across them; and a
