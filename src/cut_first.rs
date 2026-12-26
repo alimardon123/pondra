@@ -124,12 +124,10 @@ mod tests {
     use datafusion::prelude::{SessionConfig, SessionContext};
     use std::sync::Arc;
 
-    async fn rows(ctx: &SessionContext, sql: &str) -> Vec<String> { answer(ctx, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")) }
-
-    async fn answer(ctx: &SessionContext, sql: &str) -> datafusion::common::Result<Vec<String>> {
-        let batches = ctx.sql(sql).await?.collect().await?;
+    async fn rows(ctx: &SessionContext, sql: &str) -> Vec<String> {
+        let batches = ctx.sql(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")).collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
         let row = |b: &datafusion::arrow::record_batch::RecordBatch, r| b.columns().iter().map(|c| array_value_to_string(c, r).unwrap()).collect::<Vec<_>>().join(",");
-        Ok(batches.iter().flat_map(|b| (0..b.num_rows()).map(|r| row(b, r))).collect())
+        batches.iter().flat_map(|b| (0..b.num_rows()).map(|r| row(b, r))).collect()
     }
 
     /// A statement's order holds under what is worked out over it, in batches of two rows dealt out to four cores.
@@ -170,13 +168,14 @@ mod tests {
                 (format!("SELECT sum(a) FROM (SELECT a FROM ({N}) n ORDER BY b OFFSET 6) q"), &["6"]),
                 (format!("SELECT a FROM (SELECT a FROM ({N}) n ORDER BY b OFFSET 6) q ORDER BY a"), &["1", "2", "3"]),
                 (format!("SELECT sum(a) FROM (SELECT a FROM (SELECT a, max(b) AS b FROM ({N}) n GROUP BY a) g ORDER BY b OFFSET 6) q"), &["6"]),
-                (format!("SELECT sum(x) FROM (SELECT unnest([a, a]) AS x FROM (SELECT a, max(b) AS b FROM ({N}) n GROUP BY a) g ORDER BY b OFFSET 13) q"), &["9"]),
             ] {
                 assert_eq!(rows(&ours, &sql).await, want, "{cores}: {sql}");
-                if answer(&theirs, &sql).await.is_ok_and(|rows| rows == want) {
+                if rows(&theirs, &sql).await == want {
                     right.push(sql);
                 }
             }
+            let twice = format!("SELECT sum(x) FROM (SELECT x FROM (SELECT unnest([a, a]) AS x, b FROM (SELECT a, max(b) AS b FROM ({N}) n GROUP BY a) g) u ORDER BY b OFFSET 13) q");
+            assert_eq!(rows(&ours, &twice).await, ["9"], "{cores}: {twice}");
         }
         assert!(right.iter().all(|sql| sql.contains("LIMIT 3 OFFSET 6")), "DataFusion answers these right now: {right:#?}");
     }
