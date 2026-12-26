@@ -67,6 +67,10 @@ pub trait TableFileFormat: Sync + std::fmt::Debug {
     /// `file`, read for only these rows of it (`ranges`: sorted by their start, together `rows`, the file's own, all of its rows
     /// at most once). A selection it has already is intersected. None: the format can't read it so (`pages` says the same).
     fn only(&self, _file: PartitionedFile, _ranges: &[Range<usize>], _rows: usize) -> Option<PartitionedFile> { None }
+    /// `column`'s word lists in `file` (a table's column, as `scan` names it): the file's rows in all, and where its segments lie in
+    /// the file's bytes, for `word_lists.rs` to read and decode. None: the format has none for it, or none for this file (one read
+    /// in part has none: it is read as it is).
+    fn words<'a>(&self, _scan: &'a DataSourceExec, _ctx: &'a Arc<TaskContext>, _file: &'a PartitionedFile, _column: &'a str) -> BoxFuture<'a, Option<Listed>> { Box::pin(async { None }) }
     /// Is `filter`, over a scan's rows, one that `filtering` applies in every file, or leaves whole to the plan?
     fn applies(&self, _filter: &Arc<dyn PhysicalExpr>, _schema: &Schema) -> bool { true }
     /// Its files read a block at a time by their own index, if it can (`Blocks`): what a key lookup reads. None: a lookup
@@ -171,6 +175,14 @@ pub trait Take: Sync + std::fmt::Debug {
     fn again(&self, scan: &DataSourceExec) -> Option<(FileScanConfig, Arc<dyn ExecutionPlan>)>;
     /// `file`, one of `files`', read for only its rows at `rows` (sorted, each once): a scan of that file alone.
     fn at(&self, ctx: Arc<TaskContext>, files: FileScanConfig, file: PartitionedFile, rows: Vec<usize>) -> BoxFuture<'static, datafusion::error::Result<Arc<dyn ExecutionPlan>>>;
+}
+
+/// One text column's word lists in a file (`TableFileFormat::words`): the file's rows in all, and the byte ranges of its segments,
+/// in order (each one's rows follow the one before it's).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed {
+    pub rows: usize,
+    pub segments: Vec<Range<u64>>,
 }
 
 /// Every file format this build has.
@@ -433,7 +445,7 @@ mod tests {
             std::fs::write(&path, w.finish().unwrap().bytes).unwrap();
             let key = path.to_str().unwrap().trim_start_matches('/').to_string();
             let stats = Arc::new(datafusion::common::Statistics::new_unknown(&schema));
-            crate::scan::File { key, size: std::fs::metadata(&path).unwrap().len(), rows: 10, partition: vec![], deleted: deleted.map(Arc::new), range: None, only: None, bytes: None, stats, modified: None, format, groups: vec![] }
+            crate::scan::File { key, size: std::fs::metadata(&path).unwrap().len(), rows: 10, partition: vec![], deleted: deleted.map(Arc::new), range: None, only: None, bytes: None, stats, modified: None, format, groups: vec![], words: vec![] }
         };
         let files_of = |files| crate::scan::Files { store: datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(), file_schema: schema.clone(), partition: vec![], files, adapter: None, row: None };
         let ctx = datafusion::prelude::SessionContext::new();

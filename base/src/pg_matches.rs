@@ -38,6 +38,9 @@ pub fn regexp_like() -> ScalarUDF {
     columnar::function("regexp_like", args(2, 3), returns_bool, like)
 }
 
+/// Whether `f` is this module's `regexp_like` (`regexp_like()`), and not another function of the name.
+pub fn is_regexp_like(f: &ScalarUDF) -> bool { columnar::name_of(f) == Some("regexp_like") }
+
 fn args(lo: usize, hi: usize) -> Signature {
     Signature::one_of((lo..=hi).map(TypeSignature::Any).collect(), Volatility::Immutable)
 }

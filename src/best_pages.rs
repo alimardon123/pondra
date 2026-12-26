@@ -76,7 +76,7 @@ impl PhysicalOptimizerRule for BestPages {
             Ok(match Best::of(&p) {
                 Some(best) => {
                     let best = Arc::new(best);
-                    let left = ShownExec::over(best.scan.clone(), Some(Arc::new(Left(best.clone()))));
+                    let left = ShownExec::over(best.scan.clone(), Some(Arc::new(Left(best.clone(), OnceLock::new()))));
                     let sort = replace_children_if_necessary(p.clone(), vec![swapped(p.children()[0], &best.way, &left, false)?])?;
                     Transformed::yes(ShownExec::over(sort.clone(), Some(Arc::new(Twice { best, sort, rows: ForAll::default(), last: Arc::default() }))))
                 }
@@ -313,15 +313,16 @@ impl Runs for Twice {
     }
 }
 
-/// The scan in the second run: what the first left.
+/// The scan in the second run: what the first left, read with its word lists asked (`word_lists::over`), built once.
 #[derive(Debug)]
-struct Left(Arc<Best>);
+struct Left(Arc<Best>, OnceLock<Arc<dyn ExecutionPlan>>);
 
 impl Runs for Left {
     fn again(&self, _: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> { Ok(None) }
 
     fn execute(&self, _: &Arc<dyn ExecutionPlan>, partition: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
-        self.0.left.get().unwrap_or(&self.0.scan).execute(partition, ctx)
+        let plan = self.1.get_or_init(|| crate::word_lists::over(self.0.left.get().unwrap_or(&self.0.scan))).clone();
+        plan.execute(partition, ctx)
     }
 
     fn metrics(&self) -> Option<MetricsSet> { self.0.scan.metrics() }

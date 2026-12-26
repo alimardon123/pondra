@@ -1,6 +1,6 @@
 //! Parquet's entry: the format every table's files are in today, and the default.
 
-use super::{BlockIndex, Blocks, Columns, FileStats, Finished, Indexed, OpenFile, Page, Pages, Rows, Stored, TableFileFormat, TableWriter, Take};
+use super::{BlockIndex, Blocks, Columns, FileStats, Finished, Indexed, Listed, OpenFile, Page, Pages, Rows, Stored, TableFileFormat, TableWriter, Take};
 use anyhow::Context;
 use datafusion::parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use datafusion::parquet::arrow::async_reader::{AsyncFileReader, ParquetRecordBatchStreamBuilder};
@@ -78,6 +78,9 @@ impl TableFileFormat for Parquet {
     }
     fn pages<'a>(&self, scan: &'a DataSourceExec, ctx: &'a Arc<TaskContext>, file: &'a PartitionedFile, column: &'a str) -> BoxFuture<'a, Option<Pages>> {
         async move { pages_of(scan, ctx, file, column).await }.boxed()
+    }
+    fn words<'a>(&self, scan: &'a DataSourceExec, ctx: &'a Arc<TaskContext>, file: &'a PartitionedFile, column: &'a str) -> BoxFuture<'a, Option<Listed>> {
+        async move { words_of(scan, ctx, file, column).await }.boxed()
     }
     /// (A file's rows read by a selection of its pages: the rows its deletes leave are kept out too, as `select` keeps them.)
     fn only(&self, file: PartitionedFile, ranges: &[Range<usize>], rows: usize) -> Option<PartitionedFile> {
@@ -267,6 +270,25 @@ async fn pages_of(scan: &DataSourceExec, ctx: &Arc<TaskContext>, file: &Partitio
         pages.push(Page { rows: from..from + n, min, max, nulls });
     }
     Some(Pages { rows: meta.file_metadata().num_rows().max(0) as usize, blocks: groups.len(), pages })
+}
+
+/// `Parquet::words`: `column`'s word lists in `file`'s footer (`word_lists`), where the column is text in the file and in the table. A file
+/// read by part of its bytes, or by the places of its rows, has none: it is read as it is.
+async fn words_of(scan: &DataSourceExec, ctx: &Arc<TaskContext>, file: &PartitionedFile, column: &str) -> Option<Listed> {
+    if file.range.is_some() || file.extensions.contains::<ParquetAccessPlan>() {
+        return None;
+    }
+    let (files, parquet) = scan.downcast_to_file_source::<ParquetSource>()?;
+    let meta = paged(ctx, files, file).await.ok()?;
+    let file_schema = parquet_to_arrow_schema(meta.file_metadata().schema_descr(), meta.file_metadata().key_value_metadata()).ok()?;
+    let table = parquet.table_schema().table_schema();
+    let name = file_column(files, table, &file_schema, column)?;
+    let text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
+    if !text(file_schema.field_with_name(&name).ok()?.data_type()) || !text(table.field_with_name(column).ok()?.data_type()) {
+        return None;
+    }
+    let segments = word_lists(&meta, &name, file.object_meta.size)?;
+    Some(Listed { rows: meta.file_metadata().num_rows().max(0) as usize, segments })
 }
 
 /// The name of the file's column that the table's column `column` is, as the scan's adapter reads it (a lake's files name a renamed

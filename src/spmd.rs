@@ -3511,7 +3511,8 @@ fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<
     };
     let top = crate::one_report::OneReport.optimize(crate::keys_below::KeysUnused.optimize(top, &config)?, &config)?;
     let top = crate::kept_keys::KeysInScan::in_step().optimize(top, &config)?;
-    Ok(crate::keys_first::KeysFirst::in_step().optimize(top, &config)?)
+    let top = crate::keys_first::KeysFirst::in_step().optimize(top, &config)?;
+    Ok(crate::word_lists::WordLists::in_step().optimize(top, &config)?)
 }
 
 /// How long a probe step that waits for its join's build keys (`waits`) waits at most: past it, it runs as it would

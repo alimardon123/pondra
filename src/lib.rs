@@ -240,6 +240,7 @@ mod keys_below;
 mod kept_keys;
 mod keys_first;
 mod best_pages;
+#[cfg(feature = "lake")] mod word_lists; // (a scan of files asks their word lists what its filter asks: ADR-137)
 mod same_names;
 mod apart;
 mod late_rows;
