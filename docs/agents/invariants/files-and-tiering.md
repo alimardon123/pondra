@@ -246,4 +246,4 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `a_file_whose_word_list_is_damaged_is_read_whole`, `what_a_filter_asks`, `tests/forms/word_lists.slt`
 602. **A common word costs no more than its few KB of list** (`words::Encoded::common`, ADR-138): a file's common words are asked first, in one short
    read, and where they alone leave more than 3/4 of its rows the whole lists aren't read; after four files that kept so many, no
-   more are asked. `cargo test --lib a_common_word_reads_no_whole_list`
+   more are asked. Where another condition leaves the scan few of a file's rows, the lists of the others aren't read. `cargo test --lib a_common_word_reads_no_whole_list`

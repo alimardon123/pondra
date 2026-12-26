@@ -70,6 +70,8 @@ struct Build {
     /// Rows and bytes of text of the stretch in progress.
     cur_rows: u32,
     cur_text: usize,
+    /// Bytes of text of the finished stretches.
+    text: usize,
     /// Bit s: stretch s holds a word over `MAX_WORD`, so it is always read.
     unlisted: u64,
     /// Every distinct word, end to end, and where each one is: its offset and length.
@@ -150,15 +152,15 @@ impl Build {
         let mut order: Vec<usize> = (0..self.masks.len()).collect();
         order.sort_unstable_by(|&a, &b| self.get(a).cmp(self.get(b)));
         // (more words than a reader takes, as one row's may be: every stretch is marked, and read)
-        let bytes: usize = order.iter().map(|&i| self.get(i).len() + 9).sum();
-        if bytes > MAX_PAYLOAD / 2 {
+        let (held, text): (usize, usize) = (order.iter().map(|&i| self.get(i).len() + 9).sum(), self.text);
+        if held > MAX_PAYLOAD / 2 {
             let none = Build { rows: self.rows.clone(), unlisted: mask_all(self.rows.len()), ..Build::default() }.frame(&[]);
-            return Encoded { common: none.clone(), whole: none };
+            return Encoded { common: none.clone(), whole: none, held, text };
         }
         let whole = self.frame(&order);
         let n = self.rows.len();
         order.retain(|&i| n >= COMMON_FROM && self.masks[i].count_ones() as usize * 2 >= n);
-        Encoded { whole, common: self.frame(&order) }
+        Encoded { whole, common: self.frame(&order), held, text }
     }
 
     /// The words of `order` (sorted) as bytes: a zstd frame of the stretches, the masks laid out as byte planes (zstd packs
@@ -211,6 +213,9 @@ fn unframe(bytes: &[u8]) -> Result<Vec<u8>> {
 pub struct Encoded {
     pub whole: Vec<u8>,
     pub common: Vec<u8>,
+    /// The bytes that a reader of `whole` goes through, and those of the text it is of: what asking costs beside what it may save.
+    pub held: usize,
+    pub text: usize,
 }
 
 /// The least stretches of a segment whose common words are listed apart: of a few, every word is common, and the segment is small.
@@ -277,7 +282,7 @@ impl Lists {
     fn end_stretch(&mut self) {
         let b = &mut self.build;
         b.rows.push(std::mem::take(&mut b.cur_rows));
-        b.cur_text = 0;
+        b.text += std::mem::take(&mut b.cur_text);
         let full = b.rows.len() >= self.limits.stretches
             || b.arena.len() >= self.limits.arena
             || b.at.len() >= self.limits.words;

@@ -22,29 +22,36 @@ and addresses, whose trigrams every page holds. What tells pages apart is whole 
    query each node asks for the files it reads. A top N by best pages (ADR-143) asks for what its first run left.
 5. **What it can't help costs next to nothing** (invariant 602). The words in half of a list's stretches or more are written again together, 1 to 8 KB a list,
    and asked first; then the file's first and last lists; where either leaves more than 3/4 of the rows, the file is read whole. After
-   four files that kept so many, no more are asked. Files under 1 MB aren't asked, nor columns held in memory.
+   four files that kept so many, no more are asked. Nor is a file under 4 MB, a column held in memory, or a file of which the scan reads fewer
+   than 65,536 rows, as another condition's page bounds or a cluster's share of it leave; of a file read in part, only the lists of the parts
+   read. A run decodes four lists at once.
+6. **A column of ids or hashes gets no lists.** Where they hold more than an eighth of the bytes of the text, judged from its first 8 MB on, the file
+   carries none: asking them takes longer than reading the text (five million MD5 hashes: 325 ms, not 150). `=` on such a column has ADR-137's filter.
+7. **Under a row filter too** (`row_scan.rs`): the reader's `LIKE` goes to the files as their other conditions do, and what the lists left out is not told.
 
 ## What it costs and gives
 
-11.2 million real log lines (HDFS from Loghub), four cores, local disk, each query a new `pondra sql` process in turns, medians of 8 to 20;
+11.2 million real log lines (HDFS from Loghub), four cores, local disk, each query a new `pondra sql` process in turns, medians of 5 to 7;
 the commit before this and this built the same way.
 
 | | before | no index | with the index |
 |---|---|---|---|
-| `LIKE '%blk_2961385741473448487%'` | 612 ms | 606 ms | **114 ms** |
-| `LIKE '%ERR-2471%'`, not there | 451 ms | 462 ms | **110 ms** |
-| `ILIKE '%err-2471%'` | 609 ms | 642 ms | **115 ms** |
-| `contains(message, '10.251.67.113:54778')` | 493 ms | 488 ms | **168 ms** |
-| `regexp_like(message, 'ERR-2471')` | 917 ms | 925 ms | **111 ms** |
-| the first, `ORDER BY id DESC LIMIT 5` | 768 ms | 783 ms | **135 ms** |
-| `LIKE '%Exception%'` | 497 ms | 485 ms | 434 ms |
-| `LIKE '%blk_%'`, every row | 569 ms | 572 ms | 566 ms |
-| the same with `LIMIT 10` | 43 ms | 41 ms | 43 ms |
-| `LIKE '%9123%'`, inside some word of every stretch | 493 ms | 494 ms | 505 ms |
-| `ORDER BY id DESC LIMIT 5`, no filter | 100 ms | 99 ms | 102 ms |
-| INSERT of all rows (two runs) | 2.46, 2.33 s | 2.44, 2.35 s | 4.86, 4.58 s |
-| its CPU | 6.2 s | 6.2 s | 14 s |
-| its most memory, four files at once | 618 MB | 586 MB | 515 MB |
+| `LIKE '%blk_2961385741473448487%'` | 648 ms | 662 ms | **121 ms** |
+| `LIKE '%ERR-2471%'`, not there | 497 ms | 515 ms | **111 ms** |
+| `ILIKE '%err-2471%'` | 669 ms | 679 ms | **124 ms** |
+| `contains(message, '10.251.67.113:54778')` | 557 ms | 551 ms | **195 ms** |
+| `regexp_like(message, 'ERR-2471')` | 982 ms | 1025 ms | **130 ms** |
+| the first, `ORDER BY id DESC LIMIT 5` | 646 ms | 645 ms | **134 ms** |
+| `LIKE '%Exception%'` | 505 ms | 500 ms | 435 ms |
+| `LIKE '%blk_%'`, every row | 640 ms | 620 ms | 589 ms |
+| the same with `LIMIT 10` | 49 ms | 46 ms | 48 ms |
+| `LIKE '%9123%'`, inside some word of every stretch | 499 ms | 496 ms | 501 ms |
+| `id BETWEEN 5000000 AND 5000100 AND … LIKE '%ERR-2471%'` | 38 ms | 40 ms | 40 ms |
+| `ORDER BY id DESC LIMIT 5`, no filter, on the indexed files | 103 ms | | 100 ms |
+| five million MD5 hashes, `LIKE '%abc%'` (they get no lists) | 144 ms | | 142 ms |
+| INSERT of all rows (two runs) | 2.47, 2.52 s | 2.42, 2.64 s | 4.96, 5.05 s |
+| its CPU | 6.4 s | 6.6 s | 15 s |
+| its most memory, four files at once | 657 MB | 631 MB | 527 MB |
 | the files | 165.0 MB | 165.0 MB | 185.5 MB |
 
 ("before" of a query is the older program on the same files as "with the index", so the files' layout is the same.) A load takes twice as long, as

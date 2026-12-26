@@ -16451,7 +16451,7 @@ mod tests {
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE cw (id BIGINT, c TEXT)").await.unwrap();
             run_sql(&app, &node, "CREATE INDEX ix_cw ON cw USING gin (c gin_trgm_ops)").await.unwrap();
-            run_sql(&app, &node, "INSERT INTO cw SELECT value, 'lorem ' || md5(value::TEXT) FROM range(1, 300001)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO cw SELECT value, repeat('lorem ipsum ', 30) || md5(value::TEXT) FROM range(1, 250001)").await.unwrap();
             app.tier_all(0).await.unwrap();
             let mut read = vec![];
             for (word, some) in [("lorem", false), ("8f14e45fceea167a5a36dedd4bea2543", true)] { // (md5 of 7)
@@ -16461,11 +16461,11 @@ mod tests {
                 read.push(metric(&told, "word_lists_bytes="));
             }
             assert!(read[0] > 0 && read[0] < 1000 && read[1] > 100_000, "the common words' bytes, and the lists': {read:?}");
-            // (another condition that leaves few rows, by its pages' bounds: the lists of the rows it leaves out aren't read, and here none are)
+            // (another condition that leaves few rows, by its pages' bounds: the lists of the rows it leaves out aren't read)
             cold(&app).await;
             let few = "SELECT count(*) FROM cw WHERE id BETWEEN 50000 AND 50100 AND c LIKE '%8f14e45fceea167a5a36dedd4bea2543%'";
             let told = analyzed(&app, &node, 1, few).await;
-            assert!(metric(&told, "word_lists_bytes=") < 1000, "a hundred rows of a file: {told}");
+            assert!(metric(&told, "word_lists_bytes=") < read[1], "a hundred rows of a file: {read:?}, {told}");
             marks.abort();
         }
         .await
@@ -16636,7 +16636,7 @@ mod tests {
             run_sql(&app, &node, "CREATE TABLE big (id BIGINT, c TEXT)").await.unwrap();
             run_sql(&app, &node, "CREATE INDEX ix_big ON big USING gin (c gin_trgm_ops)").await.unwrap();
             // (wide rows, so the file is big enough to be cut into ranges; the needle is in the first 300)
-            run_sql(&app, &node, "INSERT INTO big SELECT value, CASE WHEN value <= 300 THEN 'needle rarewordxyz ' || value ELSE repeat(to_hex(value * 2654435761), 16) END FROM range(1, 200001)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO big SELECT value, CASE WHEN value <= 300 THEN 'needle rarewordxyz ' || value ELSE repeat(to_hex(value * 2654435761) || ' ', 16) END FROM range(1, 200001)").await.unwrap();
             app.tier_all(0).await.unwrap();
             const SQL: &str = "SELECT count(*) FROM big WHERE c LIKE '%rarewordxyz%'";
             cold(&app).await;

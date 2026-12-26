@@ -654,11 +654,38 @@ struct WordsOf {
     lists: words::Lists,
     at: Vec<(u64, u64)>,
     common: Vec<Vec<u8>>, // (each segment's common words, written together at the file's end)
+    held: usize, // the lists' bytes so far, as a reader goes through them, and their text's
+    text: usize,
+    off: bool, // (too many words for its text: the file has no lists of it)
 }
+
+/// A column whose lists hold more than a `DENSE`th of its text's bytes, once there are `JUDGED` of it, gets none: it is of ids or hashes, each row's
+/// its own, and asking such lists takes longer than reading the text (five million hashes: 325 ms, not 150).
+const DENSE: usize = 8;
+const JUDGED: usize = 8 << 20;
 
 impl WordsOf {
     /// Adds the column of `rows` to its lists.
-    fn add(&mut self, rows: &[RecordBatch]) -> Result<()> { rows.iter().try_for_each(|b| self.lists.add(b.column(self.column))) }
+    fn add(&mut self, rows: &[RecordBatch]) -> Result<()> {
+        if self.off {
+            return Ok(());
+        }
+        rows.iter().try_for_each(|b| self.lists.add(b.column(self.column)))
+    }
+
+    /// Writes `segments` where the file is now, unless the column's lists turn out too big for its text: then it has none.
+    fn put(&mut self, segments: Vec<words::Encoded>, w: &mut SerializedFileWriter<Vec<u8>>) -> Result<()> {
+        for s in segments {
+            (self.held, self.text) = (self.held + s.held, self.text + s.text);
+            if self.text >= JUDGED && self.held * DENSE > self.text {
+                (self.off, self.lists, self.at, self.common) = (true, words::Lists::new(), vec![], vec![]);
+                break;
+            }
+            self.at.push(put(w, &s.whole)?);
+            self.common.push(s.common);
+        }
+        Ok(())
+    }
 }
 
 /// Where a column's lists are in the file: its segments', and their common words' (`words::Encoded`).
@@ -686,7 +713,7 @@ fn words_of(schema: &Schema, names: &[String]) -> Vec<WordsOf> {
         .filter_map(|name| {
             let column = schema.index_of(name).ok()?;
             let text = matches!(schema.field(column).data_type(), datafusion::arrow::datatypes::DataType::Utf8 | datafusion::arrow::datatypes::DataType::LargeUtf8 | datafusion::arrow::datatypes::DataType::Utf8View);
-            text.then(|| WordsOf { column, name: name.clone(), lists: words::Lists::new(), at: vec![], common: vec![] })
+            text.then(|| WordsOf { column, name: name.clone(), lists: words::Lists::new(), at: vec![], common: vec![], held: 0, text: 0, off: false })
         })
         .collect()
 }
@@ -869,10 +896,8 @@ impl Writer {
     fn put_lists(&mut self) -> Result<()> {
         let Some(f) = self.w.as_mut() else { return Ok(()) };
         for x in &mut self.words {
-            for s in x.lists.done() {
-                x.at.push(put(&mut f.w, &s.whole)?);
-                x.common.push(s.common);
-            }
+            let done = x.lists.done();
+            x.put(done, &mut f.w)?;
         }
         Ok(())
     }
@@ -884,10 +909,8 @@ impl Writer {
         f.end_group(1)?; // (the group under way first: `SerializedFileWriter::finish` doesn't)
         let mut columns = BTreeMap::new();
         for x in &mut self.words {
-            for s in std::mem::take(&mut x.lists).finish() {
-                x.at.push(put(&mut f.w, &s.whole)?);
-                x.common.push(s.common);
-            }
+            let rest = std::mem::take(&mut x.lists).finish();
+            x.put(rest, &mut f.w)?;
             let common = std::mem::take(&mut x.common).iter().map(|c| put(&mut f.w, c)).collect::<Result<_>>()?;
             if !x.at.is_empty() {
                 columns.insert(x.name.clone(), Placed { segments: x.at.clone(), common });
@@ -1881,6 +1904,23 @@ mod tests {
             rows += Segment::of(&bytes[r.start as usize..r.end as usize])?.rows();
         }
         assert_eq!(rows, ROWS, "each segment decodes where it is, and the rows add up");
+        Ok(())
+    }
+
+    /// A column of hashes, a word a row, gets no lists once there is text enough to judge it by, and one with a hash in a long line keeps them.
+    #[test]
+    fn a_column_of_hashes_has_no_lists() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{ArrayRef, StringArray};
+        use datafusion::arrow::datatypes::Field;
+        let schema = Arc::new(Schema::new(vec![Field::new("hash", DataType::Utf8, false), Field::new("line", DataType::Utf8, false)]));
+        let mut w = PARQUET.writer(schema.clone(), &[], &Indexed { blooms: vec![], words: vec!["hash".into(), "line".into()] })?;
+        let hash = |k: usize| format!("{:032x}", (k as u128 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835));
+        for from in (0..300_000).step_by(10_000) {
+            let hashes = StringArray::from_iter_values((from..from + 10_000).map(hash));
+            let lines = StringArray::from_iter_values((from..from + 10_000).map(|k| format!("{} {}", "all is well here ".repeat(24), hash(k))));
+            w.write(&RecordBatch::try_new(schema.clone(), vec![Arc::new(hashes) as ArrayRef, Arc::new(lines)])?)?;
+        }
+        assert_eq!(w.finish()?.words, ["line"]);
         Ok(())
     }
 
