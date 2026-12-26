@@ -266,10 +266,11 @@ fn declared_envs(toml: &Toml) -> String {
     if toml.env.is_empty() { "none".to_string() } else { toml.env.keys().cloned().collect::<Vec<_>>().join(", ") }
 }
 
-/// pondra.toml's one environment, when it declares exactly one.
+/// pondra.toml's one environment, when it declares exactly one that a command may pick: not when `[branch]` is there (a
+/// branch's commands name their database), nor a protected environment (an apply to it is named, as prod's is).
 fn only_env(toml: &Toml) -> Result<String> {
-    match &toml.env.keys().collect::<Vec<_>>()[..] {
-        [one] => Ok(one.to_string()),
+    match &toml.env.iter().collect::<Vec<_>>()[..] {
+        [(one, env)] if toml.branch.is_none() && !env.protected => Ok(one.to_string()),
         _ => bail!("which environment? pondra apply prod (or PONDRA_ENV); pondra.toml declares {}", declared_envs(toml)),
     }
 }
@@ -412,6 +413,12 @@ async fn made(at: &Where, toml: &Toml, env: &str, fresh: bool, named: bool) -> R
     if given(at, toml, env) {
         ensure!(!fresh, "--fresh needs a server: {env} is given by url or lake");
         return Ok(None);
+    }
+    // (a branch whose database is a declared environment's, as a Git branch `finance-test` beside [env.test] database =
+    // "finance_test", is that environment's: it is never made or cloned over as a branch)
+    let db = database_of(toml, env);
+    if let Some(e) = toml.env.keys().find(|e| is_branch(toml, env) && database_of(toml, e) == db) {
+        bail!("{env} is the database of [env.{e}]: name the environment, pondra apply {e}");
     }
     let Some(src) = clone_of(toml, env) else {
         ensure!(!fresh, "{env} isn't a clone: --fresh makes clones again ([env.{env}] clone = \"prod\")");
@@ -1497,6 +1504,9 @@ mod tests {
     fn servers_and_sign_in_databases() {
         let t = parse("[project]\nserver = \"https://a/\"\n\n[env.prod]\nurl = \"https://b\"\n\n[env.test]\nclone = \"prod\"\n\n[branch]\nclone = \"prod\"\n");
         assert_eq!(servers(&t), vec!["https://a", "https://b"]);
+        // (a branch's server is named too: `pondra login` signs in to it)
+        let on = parse("[project]\nserver = \"https://a/\"\n\n[branch]\nserver = \"https://dev.acme.com/\"\n");
+        assert_eq!(servers(&on), vec!["https://a", "https://dev.acme.com"]);
         // (prod is given by its own url, so it is not on a's server: only test is)
         assert_eq!(sign_in_dbs(&t, "https://a"), vec!["test"]);
         assert_eq!(sign_in_dbs(&t, "https://zz"), vec!["prod"]);
@@ -1512,6 +1522,14 @@ mod tests {
         assert_eq!(across(&at(Some("http://127.0.0.1:9")), &t, "add-discounts", "prod"), None);
         let one = parse("[project]\nserver = \"https://pondra.acme.com/\"\n\n[env.prod]\nprotected = true\n\n[env.test]\nclone = \"prod\"\n");
         assert_eq!(across(&at(None), &one, "test", "prod"), None);
+    }
+
+    #[test]
+    fn only_env_never_picks_a_branch_or_a_protected_environment() {
+        assert_eq!(only_env(&parse("[env.test]\n")).unwrap(), "test");
+        assert!(only_env(&parse("[env.prod]\nprotected = true\n")).is_err(), "a protected one is named");
+        let refused = only_env(&parse("[env.prod]\n[branch]\n")).unwrap_err().to_string();
+        assert!(refused.contains("which environment?"), "{refused}");
     }
 
     #[test]
