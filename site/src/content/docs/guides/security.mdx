@@ -280,8 +280,8 @@ permission denied: SELECT (pay) on salaries
 permission denied: INSERT on notes
 ```
 
-On a node with no tokens, make the first user a `SUPERUSER`: from the moment a lake has a user, everyone signs in, and only a superuser
-can make more. If that is missed, stop the node and run
+On a node with no tokens, the first user who signs in is a `SUPERUSER` (another is refused): from then on everyone signs in, and only
+a superuser can make more. If its password is lost, stop the node and run
 `pondra sql --dir LAKE "CREATE USER … PASSWORD '…' SUPERUSER"` on its lake.
 
 | Statement | Does |

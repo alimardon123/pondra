@@ -86,6 +86,7 @@ mod steady;
 mod explain;
 #[cfg(feature = "lake")] mod explain_view;
 mod multiply;
+mod one_set; // (counts of one column under several FILTERs share one set: `count_distinct_by`)
 mod divide;
 mod shifts; // (what stands in for a row lead and lag don't find, and a constant default's type)
 mod div;
@@ -143,7 +144,9 @@ mod matcher;
 mod pattern;
 mod lateral;
 mod unnest_deep;
+mod folded; // (the names the planner reads as written, in lower case where they have no quotes)
 mod using; // (the one column a join by names makes, `USING (k)`: the front's pass)
+mod scopes; // (the walk of a statement's scopes, a query at a time: `Scopes`, which `using` implements)
 mod untyped; // (texts of no type yet, where Postgres gives them one: a FROM's function's arguments, VALUES, CASE, UNION)
 mod quoted_numbers; // (a quoted number where a number belongs: a LIMIT's or a window's offset by a rule, a call's once refused)
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's rewrites, as friendly.rs calls them: a node's statements)
@@ -213,6 +216,7 @@ mod in_turn;
 mod unread;
 mod few_groups;
 mod sets_once; // (a ROLLUP's few groups found once, by all its keys)
+mod range_join; // (a join by a comparison: the rows a row meets are looked up, not compared one by one)
 mod packed_sort; // (a sort whose keys are packed into one number a row)
 mod window_frames; // (an aggregate over a frame of the rows around each, for `windows_by_batch`)
 mod windows_whole; // (a window whose functions read whole groups, answered many groups at a time)

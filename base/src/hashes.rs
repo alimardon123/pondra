@@ -33,7 +33,7 @@ pub fn mix(mut x: u64) -> u64 {
 
 /// The 128-bit product's two halves xor'ed: one multiply moves every input bit into the answer.
 #[inline]
-fn fold(a: u64, b: u64) -> u64 {
+pub fn fold(a: u64, b: u64) -> u64 {
     let p = u128::from(a) * u128::from(b);
     (p as u64) ^ ((p >> 64) as u64)
 }

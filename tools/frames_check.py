@@ -288,6 +288,10 @@ def writes(con):
     checks["merge (Delta on Spark's names)"] = after[30]["user"] == "yy" and after[6000]["user"] == "brand" and len(after) == 82
     spark.table("w").where(F.col("id") > 5000).write.mode("append").saveAsTable("w")
     checks["saveAsTable append"] = w.filter(col("id") > 5000).select(pondra.len()).item() == 2
+    shown, none = spark.sql("SHOW TABLES"), spark.sql("SHOW TABLES").where("name = 'no such'")
+    checks["spark.sql of a SHOW and a DESCRIBE: its rows, and further steps on them"] = \
+        shown.where("name = 'w'").count() == 1 and shown.columns == none.columns == ["name"] and none.collect() == [] \
+        and [r["column_name"] for r in spark.sql("DESCRIBE w").select("column_name").collect()] == ["id", "user", "qty"]
     # An overwrite is one commit (11-30 audit H3): one that fails leaves the rows, or the table, as they were
     w.write_table("w_over")
     n = con.table("w_over").select(pondra.len()).item()

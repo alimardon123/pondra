@@ -69,7 +69,8 @@ pub async fn script(dir: &str, url: Option<&str>, token: Option<&str>, body: ser
             r = r.bearer_auth(t);
         }
         let r = r.send().await?;
-        let (ok, heard, text) = (r.status().is_success(), notices(r.headers()), r.text().await?);
+        let (ok, headers, text) = (r.status().is_success(), r.headers().clone(), r.text().await?);
+        let heard = notices(&headers, text.as_bytes());
         anyhow::ensure!(ok, "{}{}", heard, text.trim());
         Ok(format!("{heard}{}\n", text.trim_end()))
     };
@@ -85,11 +86,12 @@ pub async fn script(dir: &str, url: Option<&str>, token: Option<&str>, body: ser
     r
 }
 
-/// What the procedures a statement called printed (`x-pondra-notices`), a line each, to print
-/// before its answer.
-pub(crate) fn notices(headers: &reqwest::header::HeaderMap) -> String {
+/// What a statement said, and the procedures it called printed (`x-pondra-notices`), a line each, to print before its answer
+/// `body`: but not the one that answer says itself (a CREATE's or a DROP's `"notice"`).
+pub(crate) fn notices(headers: &reqwest::header::HeaderMap, body: &[u8]) -> String {
     let said: Vec<String> = headers.get("x-pondra-notices").and_then(|h| serde_json::from_slice(h.as_bytes()).ok()).unwrap_or_default();
-    said.iter().map(|n| format!("{n}\n")).collect()
+    let answer: serde_json::Value = if said.is_empty() || body.first() != Some(&b'{') { Default::default() } else { serde_json::from_slice(body).unwrap_or_default() };
+    said.iter().filter(|n| answer["notice"].as_str() != Some(n)).map(|n| format!("{n}\n")).collect()
 }
 
 /// `--name value` (or `--name=value`) pairs: numbers and true/false as such, the rest as text.
@@ -178,7 +180,8 @@ async fn session(dir: &str, base: &str, key: &str, node: &mut Child, log: &Path)
                 Ok(r) => {
                     let position = r.headers().get("x-pondra-position").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
                     held = held_after(held, &r);
-                    Ok((r.status().is_success(), notices(r.headers()), position, r.text().await.unwrap_or_default()))
+                    let (ok, headers, body) = (r.status().is_success(), r.headers().clone(), r.text().await.unwrap_or_default());
+                    Ok((ok, notices(&headers, body.as_bytes()), position, body))
                 }
                 Err(_) if node.try_wait()?.is_some() => bail!("the node stopped: {}", std::fs::read_to_string(log).unwrap_or_default()),
                 Err(e) => Err(e),
@@ -285,8 +288,8 @@ async fn save(http: &reqwest::Client, base: &str, key: &str, session: &str, node
     let name = rows.first().and_then(|r| r["d"].as_str()).ok_or_else(|| anyhow::anyhow!("this database's name isn't known"))?;
     let statement = format!("ALTER DATABASE \"{}\" SET LOCATION '{}'", name.replace('"', "\"\""), target.replace('\'', "''"));
     let answer = http.post(format!("{base}/sql?format=table")).header("x-pondra-owner", key).header("x-pondra-session", session).body(statement).send().await?;
-    let (ok, heard, body) = (answer.status().is_success(), notices(answer.headers()), answer.text().await?);
-    print!("{heard}");
+    let (ok, headers, body) = (answer.status().is_success(), answer.headers().clone(), answer.text().await?);
+    print!("{}", notices(&headers, body.as_bytes()));
     anyhow::ensure!(ok, "{}", body.trim());
     println!("{}", body.trim_end());
     // (the node moves and starts again on the target: its answer waits for it, as a statement sent meanwhile does)

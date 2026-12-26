@@ -851,9 +851,9 @@ A URL is a path, a glob (`sales/*.csv`), a list (`['a.csv', 'b.csv']`) or an `s3
 - A CSV's options that aren't given are found from its first file, as DuckDB finds them: the delimiter (`,`, `|`, `;` or a tab, the
   one that reads the most columns), a `#` that starts comment lines, and whether the first line is a header. It is one when its cells
   don't fit the types of the lines below (`id,name` over `1,x`), or when every column is text; a file of `1,x` and `2,y` has none, and
-  its columns are `column0` and `column1`. Say `header => true` or `false` where the file can't show it. A header's
-  repeated name comes out as `a_1`. A column with a value like
-  `01234` is text.
+  its columns are `column0` and `column1`. Say `header => true` or `false` where the file can't show it (`header := true` and
+  `header = true`, as DuckDB writes it, say the same, and so for every option here). A header's
+  repeated name comes out as `a_1`. A column with a value like `01234` is text.
 - A JSON file's form is found from its start: `format` says it (`'array'` for one list of objects, `'unstructured'` for objects over
   several lines).
 - `new_line => '\r'` (`read_csv`) is only needed for files whose lines end in `\r`.
