@@ -1785,8 +1785,8 @@ mod tests {
         let (app, _marks) = lake_app().await;
         let node = crate::auth::Principal::node();
         let run = |sql: &str| { let (app, node, sql) = (&app, &node, sql.to_string()); async move { run_sql(app, node, &sql).await.unwrap() } };
-        let read = |of: String| { let run = &run; async move { serde_json::from_str::<serde_json::Value>(&run(&format!("SELECT count(*) AS rows, sum(n) AS n FROM {of}")).await).unwrap()[0].clone() } };
-        let is = |rows: i64, n: i64| serde_json::json!({"rows": rows, "n": n});
+        let read = |of: String| { let run = &run; async move { run(&format!("SELECT count(*), sum(n) FROM {of}")).await } };
+        let is = |rows: i64, n: i64| format!("{rows} {n}");
         let list = || app.lake.state::<crate::old_rows::Kept>().unwrap().newest(&crate::sys::deleted("t"));
         for sql in ["CREATE TABLE t (id BIGINT, n BIGINT)", "CREATE TABLE other (id BIGINT)", "INSERT INTO t SELECT i, 0 FROM generate_series(1, 100) g(i)", "UPDATE t SET n = 1 WHERE id = 1"] {
             run(sql).await;
