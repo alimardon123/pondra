@@ -33,10 +33,12 @@ pub fn version(spec: &Spec) -> Result<Option<i64>> {
 
 /// Might `sql` name files? (A cheap test, before anything is parsed.)
 pub fn mentions(sql: &str) -> bool {
-    static FILES: crate::text::Look = crate::text::Look::new(&["'", "read_", "scan"], || {
-        crate::text::look(r"(?i)'(s3|r2|gs|gcs|az|azure|abfss?|https?)://|\b(from|join|using)\s+'|\b(read_parquet|parquet_scan|read_csv|read_csv_auto|read_json|read_json_auto|read_ndjson|read_arrow|read_delta|read_iceberg|delta_scan|iceberg_scan)\s*\(")
-    });
-    FILES.is_match(sql)
+    static QUOTED: crate::text::Look = crate::text::Look::new(&["'"], || crate::text::look(r"(?i)'(?:s3|r2|gs|gcs|az|azure|abfss?|https?)://|\b(?:from|join|using)\s+'"));
+    let reader = |name: &str| match name.strip_prefix("read_") {
+        Some(format) => ["parquet", "csv", "csv_auto", "json", "json_auto", "ndjson", "arrow", "delta", "iceberg"].contains(&format),
+        None => ["parquet_scan", "delta_scan", "iceberg_scan"].contains(&name),
+    };
+    QUOTED.is_match(sql) || crate::text::calls_any(sql, reader)
 }
 
 /// The options `file_format` reads for CSV (DuckDB's names). `all_varchar` reads every column as text, with no type
