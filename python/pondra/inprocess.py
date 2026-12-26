@@ -68,6 +68,10 @@ def _library():
         for name, (args, result) in signatures.items():
             fn = getattr(lib, name)
             fn.argtypes, fn.restype = args, result
+        # (called holding Python's lock, as `os.environ[…] = …` is: the library's threads read what it took, never the
+        # environment itself, which another thread may be changing)
+        lib.environment = ctypes.PyDLL(path).pondra_environment
+        lib.environment.argtypes, lib.environment.restype = [], None
         _LIB, _LIB_PID = lib, os.getpid()
     return _LIB
 
@@ -199,6 +203,7 @@ def opener(db):
         headers = json.dumps(dict(req.header_items())).encode()
         data = req.data or b""
         lib = _library()
+        lib.environment()  # (a key set since the last statement is used by this one)
         answer = lib.pondra_request(db._handle, req.get_method().encode(), path.encode(), headers, data, len(data))
         if not answer:  # (the handle is closed or wrong: no retry makes sense)
             raise RuntimeError(_last_error())
@@ -255,6 +260,7 @@ def _open(lake, token, python, port, settings):
         options["launcher"] = client.binary()
     except RuntimeError:
         pass  # (no pondra program here: only an ATTACH of a lake nobody leads needs one)
+    lib.environment()
     handle = lib.pondra_open(json.dumps(options).encode())
     if not handle:
         raise RuntimeError(_last_error())

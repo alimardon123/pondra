@@ -91,13 +91,13 @@ fn bucket(at: &At, params: Option<&BTreeMap<String, String>>) -> Result<Store> {
         (None, "sim") => crate::sim::store::open(at)?, // (the sim's members' one bucket, each through its own faults)
         (Some(_), _) => crate::ext::build(&url::Url::parse(at.root)?, params, crate::ext::For::Lake(crate::net::StoreConnector(Arc::new(turns()))))?,
         (None, "s3") => {
-            let b = crate::store::with_kms(AmazonS3Builder::from_env(), crate::store::sse_kms_from_env()).with_bucket_name(at.bucket).with_allow_http(true).with_config(AmazonS3ConfigKey::Client(idle), after);
+            let b = crate::store::with_kms(crate::own_keys::amazon(), crate::store::sse_kms_from_env()).with_bucket_name(at.bucket).with_allow_http(true).with_config(AmazonS3ConfigKey::Client(idle), after);
             let b = match region { Some(r) => b.with_region(r), None => b };
             let b = if nobody { b.with_skip_signature(true) } else { b };
             Arc::new(b.with_http_connector(turns()).build()?)
         }
-        (None, "gs") => Arc::new(if nobody { GoogleCloudStorageBuilder::from_env().with_skip_signature(true) } else { GoogleCloudStorageBuilder::from_env() }.with_bucket_name(at.bucket).with_config(GoogleConfigKey::Client(idle), after).with_http_connector(turns()).build()?),
-        (None, _) => Arc::new(if nobody { MicrosoftAzureBuilder::from_env().with_skip_signature(true) } else { MicrosoftAzureBuilder::from_env() }.with_url(at.root).with_config(AzureConfigKey::Client(idle), after).with_http_connector(turns()).build()?),
+        (None, "gs") => Arc::new(if nobody { crate::own_keys::google().with_skip_signature(true) } else { crate::own_keys::google() }.with_bucket_name(at.bucket).with_config(GoogleConfigKey::Client(idle), after).with_http_connector(turns()).build()?),
+        (None, _) => Arc::new(if nobody { crate::own_keys::azure().with_skip_signature(true) } else { crate::own_keys::azure() }.with_url(at.root).with_config(AzureConfigKey::Client(idle), after).with_http_connector(turns()).build()?),
     })
 }
 

@@ -242,6 +242,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    library's dynamic symbols (only its ABI defined but a dependency's C API, nothing needed unversioned).
    A node in a library prints nothing when all goes well: a slow statement too goes only to `pondra.history`
    (`history::ended`; `inprocess_check.py` p).
+659. **The library's threads never read the environment** (ADR-182): its host may be changing it, and a read beside
+   that is a read of freed memory. They read what `env::take` took of it on the host's own thread: `pondra_environment`,
+   which Python calls holding its lock (`ctypes.PyDLL`) before it opens a node and before each request, and Node's `open`
+   and `request`; `pondra_open` takes it once for a host that never does. So a new read goes through `env::var`, `var_os`,
+   `vars` or `home`, and a bucket's builder comes from `own_keys::amazon`, `google` or `azure`, never `from_env`
+   (`tools/per_node_check.py` fails the rest). `inprocess_check.py` r: 150 statements read a bucket while a thread adds variables.
 308. **A lake held in memory keeps its catalog there and its bulk on disk past its budget, and none of it
    outlives the lake** (`memory_lake::Held`): past `PONDRA_MEMORY_LAKE_GB` its new `data/` and `log/` objects go
    to `pondra-memory-{uid}/{pid}-{hex}` (0700, a lock file held), under `PONDRA_CACHE_DIR`, else the

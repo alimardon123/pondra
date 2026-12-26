@@ -51,9 +51,9 @@ fn signer(scheme: &str, bucket: &str) -> Result<Arc<dyn Signer>> {
     }
     use object_store::{aws::AmazonS3Builder, azure::MicrosoftAzureBuilder, gcp::GoogleCloudStorageBuilder};
     let s: Arc<dyn Signer> = match scheme {
-        "s3" => Arc::new(AmazonS3Builder::from_env().with_bucket_name(bucket).with_allow_http(true).build()?),
-        "gs" => Arc::new(GoogleCloudStorageBuilder::from_env().with_bucket_name(bucket).build()?),
-        _ => Arc::new(MicrosoftAzureBuilder::from_env().with_url(&at).build()?),
+        "s3" => Arc::new(crate::own_keys::amazon().with_bucket_name(bucket).with_allow_http(true).build()?),
+        "gs" => Arc::new(crate::own_keys::google().with_bucket_name(bucket).build()?),
+        _ => Arc::new(crate::own_keys::azure().with_url(&at).build()?),
     };
     MADE.lock().unwrap_or_else(|e| e.into_inner()).insert(at, s.clone());
     Ok(s)

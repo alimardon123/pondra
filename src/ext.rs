@@ -942,7 +942,7 @@ fn build_following(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: For
     let nobody = chain && crate::own_keys::none(url.scheme());
     let bucket = url.host_str().context("no bucket in the URL")?.to_string();
     let s3 = |endpoint: Option<String>| -> Result<Arc<dyn object_store::ObjectStore>> {
-        let mut b = if chain { has_keys(url.as_str())?; AmazonS3Builder::from_env() } else { AmazonS3Builder::new().with_region(get("region").unwrap_or_else(|| "us-east-1".into())) };
+        let mut b = if chain { has_keys(url.as_str())?; crate::own_keys::amazon() } else { AmazonS3Builder::new().with_region(get("region").unwrap_or_else(|| "us-east-1".into())) };
         b = b.with_bucket_name(&bucket);
         if let Some(turns) = &turns {
             b = b.with_config(AmazonS3ConfigKey::Client(object_store::ClientConfigKey::PoolIdleTimeout), "15s").with_http_connector(turns.clone());
@@ -979,7 +979,7 @@ fn build_following(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: For
         "gs" | "gcs" if get("key_id").is_some() => s3(Some("https://storage.googleapis.com".into()))?, // (HMAC keys: GCS's S3 interface)
         "gs" | "gcs" => {
             use object_store::gcp::GoogleConfigKey as K;
-            let mut b = if chain { has_keys(url.as_str())?; GoogleCloudStorageBuilder::from_env() } else { GoogleCloudStorageBuilder::new() }.with_bucket_name(&bucket);
+            let mut b = if chain { has_keys(url.as_str())?; crate::own_keys::google() } else { GoogleCloudStorageBuilder::new() }.with_bucket_name(&bucket);
             match get("service_account_key") {
                 Some(k) => b = b.with_service_account_key(k),
                 None if !chain || nobody => b = b.with_skip_signature(true), // (as S3's)
@@ -997,7 +997,7 @@ fn build_following(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: For
         }
         "az" | "azure" | "abfs" | "abfss" => {
             use object_store::azure::AzureConfigKey as K;
-            let mut b = if chain { has_keys(url.as_str())?; MicrosoftAzureBuilder::from_env() } else { MicrosoftAzureBuilder::new() }.with_url(url.as_str());
+            let mut b = if chain { has_keys(url.as_str())?; crate::own_keys::azure() } else { MicrosoftAzureBuilder::new() }.with_url(url.as_str());
             let conn: BTreeMap<String, String> = get("connection_string").unwrap_or_default().split(';').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.to_lowercase(), v.to_string())).collect();
             let endpoint = get("endpoint").or(conn.get("blobendpoint").cloned());
             endpoint.as_deref().map(reach).transpose()?;
@@ -2018,7 +2018,7 @@ fn kms() -> Option<String> { crate::env::get("PONDRA_KMS_COMMAND").filter(|c| !c
 fn kms_run(cmd: &str, what: &str, input: &str) -> Result<String> {
     use std::io::Write;
     let shell = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
-    let mut child = std::process::Command::new(shell.0).args([shell.1, &format!("{cmd} {what}")]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().context("PONDRA_KMS_COMMAND")?;
+    let mut child = crate::env::program(shell.0).args([shell.1, &format!("{cmd} {what}")]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().context("PONDRA_KMS_COMMAND")?;
     child.stdin.take().context("stdin")?.write_all(input.as_bytes())?;
     let out = child.wait_with_output()?;
     ensure!(out.status.success(), "PONDRA_KMS_COMMAND {what}: {}", String::from_utf8_lossy(&out.stderr).trim());
@@ -2143,8 +2143,7 @@ fn sha256_of(key: &str) -> [u8; 32] { crate::crypto::sha256(key.as_bytes()) }
 
 /// This machine's key if an older release made one (`machine_key`'s file): never made here.
 fn machine_key_if_made() -> Option<String> {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
-    let key = std::fs::read_to_string(std::path::PathBuf::from(home).join(".pondra").join("secret.key")).ok()?;
+    let key = std::fs::read_to_string(crate::env::home()?.join(".pondra").join("secret.key")).ok()?;
     Some(key.trim().to_string()).filter(|k| is_key(k))
 }
 
@@ -2152,8 +2151,7 @@ fn machine_key_if_made() -> Option<String> {
 fn is_key(k: &str) -> bool { k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()) }
 
 fn machine_key() -> Result<String> {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).context("secrets need a key: set PONDRA_SECRET_KEY")?;
-    key_file(&std::path::PathBuf::from(home).join(".pondra").join("secret.key"))
+    key_file(&crate::env::home().context("secrets need a key: set PONDRA_SECRET_KEY")?.join(".pondra").join("secret.key"))
 }
 
 /// The key in `path`, made there if there is none yet: the machine's, or the one the nodes share.

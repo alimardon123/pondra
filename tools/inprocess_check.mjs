@@ -186,7 +186,18 @@ async function js_bun() {
   return { count, lake, live, csv_lines: csv.split("\n").length - 1 };
 }
 
-const CHILDREN = { js_sql, js_calls, js_reopen, js_cycles, js_exit, js_end, js_bun };
+// (buckets, of inprocess_check.py, runs this beside its stand-in) keys set after connect() are used by the next statement.
+async function js_keys() {
+  const db = connect();
+  const total = () => db.sql("SELECT sum(id)::INT AS s FROM 's3://shut/a.csv'").then((r) => r.rows[0].s, (e) => e.message);
+  const without = await total();
+  Object.assign(process.env, { AWS_ACCESS_KEY_ID: "good", AWS_SECRET_ACCESS_KEY: "s" });
+  const facts = { without, with: await total() };
+  await db.close();
+  return facts;
+}
+
+const CHILDREN = { js_sql, js_calls, js_reopen, js_cycles, js_exit, js_end, js_bun, js_keys };
 const child = CHILDREN[process.argv[2]];
 if (!child) {
   console.error(`no child ${process.argv[2]}: ${Object.keys(CHILDREN).join(", ")}`);
