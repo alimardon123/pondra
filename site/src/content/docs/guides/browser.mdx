@@ -95,7 +95,8 @@ time it changes (`/live`). The last two go on until you cancel them or close the
 `ReadableStream` of JSON lines. These four read and write the page's own tables, never those of its node.
 
 ```js norun
-const live = await page.request('GET', `/live?sql=${encodeURIComponent('SELECT count(*) AS n FROM t')}`);
+const sql = encodeURIComponent('SELECT count(*) AS n FROM t');
+const live = await page.request('GET', `/live?sql=${sql}`);
 for await (const text of live.body.pipeThrough(new TextDecoderStream())) {
   console.log(text); // {"at":3,"rows":[{"n":2}]}, and another line after each change
 }
