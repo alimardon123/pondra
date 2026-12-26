@@ -1239,10 +1239,25 @@ impl Backend {
         crate::temp::SESSION.sync_scope(self.named(), crate::set::own_language)
     }
 
-    /// A statement in `language` (`language` above, as the message came) as Pondra's SQL (`statement::in_language`).
-    fn in_language(&self, language: Option<&str>, sql: &str) -> PgWireResult<String> {
+    /// A statement in `language` (`language` above, as the message came) as Pondra's SQL (`statement::in_language`), then with
+    /// the installed extensions' clauses read into Pondra's SQL: the language first, a clause after it (`clauses::read`, P1).
+    async fn in_language(&self, language: Option<&str>, sql: &str) -> PgWireResult<String> {
         let read = language.map_or(Ok(None), |l| crate::statement::in_language(l, sql)).map_err(self.err())?;
-        Ok(read.unwrap_or_else(|| sql.to_string()))
+        let read = read.unwrap_or_else(|| sql.to_string());
+        if crate::extension::no_clauses(&self.app.lake) {
+            return Ok(read);
+        }
+        // (in the session: its `statement_timeout` bounds the parts' time. A refusal is the statement's: audited, and it fails the
+        // transaction, as `statement::read_text` has it)
+        let who = self.who();
+        let clauses = async {
+            match crate::statement::clauses_read(&self.app, &read, Some(&who)).await {
+                Err(e) => crate::routines::guarded(&self.app, Some(&who), self.scope().shows_code(), &read, async move { Err(e) }).await,
+                read => read,
+            }
+        };
+        let clauses = crate::temp::SESSION.scope(self.named(), Box::pin(clauses)).await.map_err(self.err())?;
+        Ok(clauses.unwrap_or(read))
     }
 
     fn err(&self) -> impl Fn(anyhow::Error) -> PgWireError + Send + Sync + 'static {
@@ -2482,6 +2497,9 @@ impl Copy {
         if !crate::text::first_word(sql).get(..4).is_some_and(|w| w.eq_ignore_ascii_case("copy")) {
             return None;
         }
+        if crate::text::begins(&crate::text::first_words(&crate::text::uncommented(sql), 2), &["COPY", "INTO"]) {
+            return None; // (`COPY INTO t FROM 's3://…'`: files to a table, likewise)
+        }
         if matches!(crate::ext::copy(sql), Ok(crate::write::Stmt::CopyTo(..))) {
             return None; // (`COPY … TO 's3://…'`: files anywhere, the statement every door runs: ADR-026)
         }
@@ -3209,7 +3227,7 @@ impl ExtendedQueryHandler for Backend {
         let name = message.name.clone().unwrap_or_else(|| pgwire::api::DEFAULT_NAME.to_owned());
         self.stored.store(true, std::sync::atomic::Ordering::Relaxed); // (a Bind's portal is of a statement a Parse stored)
         let mut message = message;
-        let read = match self.in_language(self.language(), &message.query) { // (its `$1`s are placeholders in the language's grammar too)
+        let read = match self.in_language(self.language(), &message.query).await { // (its `$1`s are placeholders in the language's grammar too)
             Ok(read) => self.noted(&message.query, self.takes_statement(client, message.name.as_deref(), &read)).await.map(|()| read),
             refused => refused,
         };

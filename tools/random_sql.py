@@ -25,10 +25,12 @@ position with a LIMIT, so their first rows are one bag whatever the ties. One qu
 (UNION, INTERSECT or EXCEPT, ALL or not), drawn apart from the rest so a seed's other queries stay as they were, and
 it has no ORDER BY. Now and then a boolean or a date is one a bare text gives (`untyped`). One in ten reads a table of its
 own (`Nested`: lists, structs, doubles with both zeros) by a join on those, a `min` beside a `max`, or a struct's field over a
-UNION ALL; one in twelve of the rest joins tables of its own by their columns' names (`Named`: USING, NATURAL); one in twenty of those left reads a child and its parent held by a FOREIGN KEY (`Linked`). One in four, none of
+UNION ALL; one in twelve of the rest joins tables of its own by their columns' names (`Named`: USING, NATURAL); one in twenty of those left reads a child and its parent held by a FOREIGN KEY (`Linked`); one in twelve of those left is steps over
+steps with conditions that are never true (`Steps`). One in four, none of
 `Nested`'s, is written to Pondra in random letters (`lettered`). A disagreement is kept with its query and both answers.
+One in twelve of what the generators above leave has a clause of an installed extension's (`Claused`).
 """
-import argparse, datetime, decimal, io, json, os, random, re, sys, time
+import argparse, datetime, decimal, io, json, os, random, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -44,11 +46,24 @@ KNOWN = [
 
 TYPES = {"i": "INT", "b": "BIGINT", "d": "DECIMAL(10,2)", "f": "DOUBLE", "s": "VARCHAR", "t": "BOOLEAN", "dt": "DATE"}
 WORDS = ["a", "b", "ab", "ba", "", "abc", "Z", "zz"]
+SESSIONS = "⁄SESSIONS⁄"  # (a table read as its sessions, `⁄SESSIONS⁄(table, column, minutes)`: an extension's clause to Pondra, `sessions`)
 DIV, NULLS, ONLY, ROW = "⁄DIV⁄", "⁄NULLS⁄", "⁄ONLY⁄", "⁄ROW⁄"  # (markers the generator writes: a whole-number `/`, a sort key's NULLS placement, an `ONLY` before a table, its row's id)
 
 
+def sessions(m, engine):
+    """A table read as its sessions (`Claused`): Pondra's by the clause of the extension `sessions`, DuckDB's by the SQL it means."""
+    table, by, gap = m.groups()
+    if engine == "pondra":
+        return f"{table} SESSIONIZE BY {by} GAP '{gap} minutes'"
+    before = f"lag(ts) OVER (PARTITION BY {by} ORDER BY ts)"
+    marked = f"SELECT *, CASE WHEN {before} IS NULL OR ts - {before} > INTERVAL '{gap} minutes' THEN 1 ELSE 0 END AS new_session FROM {table}"
+    return f"(SELECT *, sum(new_session) OVER (PARTITION BY {by} ORDER BY ts) AS session_id FROM ({marked}) AS marked) AS {table}"
+
+
 def render(sql, engine):
-    """A query's text for an engine: Pondra's (`/` between whole numbers, its NULLS defaults, `_row_id`) or DuckDB's (`//`, NULLS written out, no ONLY, `rowid`)."""
+    """A query's text for an engine: Pondra's (`/` between whole numbers, its NULLS defaults, `_row_id`, an extension's clause) or DuckDB's (`//`, NULLS written out, no ONLY, `rowid`, the SQL the clause means)."""
+    if SESSIONS in sql:
+        sql = re.sub(rf"{SESSIONS}\((\w+), (\w+), (\d+)\)", lambda m: sessions(m, engine), sql)
     if engine == "duckdb":
         sql = sql.replace(f" {DIV} ", " // ").replace(f"{ONLY} ", "").replace(ROW, "rowid")
         return re.sub(rf"(ASC|DESC) {NULLS}", lambda m: f"{m[1]} NULLS {'LAST' if m[1] == 'ASC' else 'FIRST'}", sql)
@@ -341,6 +356,63 @@ class Linked(Gen):
             f"SELECT lp.v, count(lc.id) AS n, sum(lc.v) AS s FROM lp LEFT JOIN lc ON lc.p = lp.id GROUP BY lp.v HAVING count(lc.id) > {r.randint(0, 2)}"])
 
 
+class Steps(Gen):
+    """One query in twelve of steps over steps (a count of no GROUP BY, a ROLLUP, a window, a join, a UNION ALL) with conditions among them
+    that are never true, name no column or read a subquery alone (`stays.rs`, `apart.rs`'s `Sides`), and moments beside a text no
+    nanosecond reaches (`'9999-12-31'`). A `random()` among them decides nothing: a group's count is whole, whatever is drawn."""
+
+    FAR = "TIMESTAMP '9999-12-31 00:00:00'"
+
+    def table(self):
+        few = lambda: "NULL" if self.r.random() < 0.15 else str(self.r.randint(-1, 5))
+        when = lambda: self.r.choice(["NULL", self.FAR, self.FAR, "TIMESTAMP '2026-01-02 03:04:05'", "TIMESTAMP '1500-01-01 00:00:00'"])
+        rows = lambda n: ", ".join(f"({few()}, {few()}, {few()}, {when()})" for _ in range(n))
+        return [f"CREATE TABLE {t} (a INT, b INT, c INT, u TIMESTAMP)" for t in ("sa", "sb", "sn")] + [f"INSERT INTO sa VALUES {rows(25)}", f"INSERT INTO sb VALUES {rows(12)}"]
+
+    def alone(self):
+        """A condition that names no column of its step."""
+        r, t = self.r, self.r.choice(["sa", "sb", "sn"])
+        return r.choice([f"(SELECT count(*) FROM {t}) {r.choice(['=', '>'])} {r.choice([0, 12])}", f"EXISTS (SELECT 1 FROM {t} WHERE a = {r.randint(0, 6)})", "1 = 2", "NULL::BOOLEAN"])
+
+    def cond(self, cols):
+        r, c = self.r, self.r.choice(cols)
+        x, y = r.randint(-1, 5), r.randint(-1, 5)
+        return r.choice([f"{c} = {x} AND {c} = {y}", f"{c} > {x} AND {c} < {y}", f"{c} = {x}", f"{c} >= {x} AND {self.alone()}", self.alone()])
+
+    def step(self, deep):
+        """A query of the columns a, b, c."""
+        r = self.r
+        if deep == 0:
+            return f"SELECT a, b, c FROM {r.choice(['sa', 'sa', 'sb', 'sn'])}" + (f" WHERE {self.cond('abc')}" if r.random() < 0.4 else "")
+        q, p = f"q{deep}", f"p{deep}"
+        src, of = f"({self.step(deep - 1)}) {q}", [f"{q}.{c}" for c in "abc"]
+        where = f" WHERE {self.cond(of)}" if r.random() < 0.5 else ""
+        having = f" HAVING {self.cond(['count(*)', f'max({q}.c)'])}" if r.random() < 0.6 else ""
+        by = r.choice([f"{q}.a, {q}.b", f"ROLLUP ({q}.a, {q}.b)", f"GROUPING SETS (({q}.a, {q}.b), ())"])
+        return r.choice([
+            f"SELECT count(*)::INT AS a, max({q}.a) AS b, min({q}.b) AS c FROM {src}{where}{having}",
+            f"SELECT {q}.a, {q}.b, count(*)::INT AS c FROM {src}{where} GROUP BY {by}{having}",
+            f"SELECT {q}.a, {q}.b, (count(*) OVER (PARTITION BY {q}.a))::INT AS c FROM {src}{where}",
+            f"SELECT {q}.a, {p}.b, {q}.c FROM {src} {r.choice(['JOIN', 'LEFT JOIN'])} {r.choice(['sa', 'sb', 'sn'])} {p} ON {q}.a = {p}.a{where}",
+            f"SELECT * FROM (SELECT {q}.a, {q}.b, {q}.c FROM {src}{where} UNION ALL {self.step(deep - 1)}) {p}"])
+
+    def one(self):
+        """A query, or None: another generator's turn."""
+        r = self.r
+        if r.random() >= 1 / 12:
+            return None
+        if r.random() < 0.6:
+            return f"SELECT * FROM ({self.step(r.randint(1, 3))}) q WHERE {self.cond(['q.a', 'q.b', 'q.c'])}"
+        n, far = r.randint(0, 5), r.choice(["'9999-12-31'", "'9999-12-31 00:00:00'"])
+        return r.choice([
+            f"SELECT a, b FROM sa WHERE u {r.choice(['=', '<', '<>', '>='])} {far}",
+            f"SELECT a, CASE WHEN b > {n} THEN u ELSE {far} END AS e FROM sa",
+            f"SELECT coalesce(u, {far}) AS e, count(*) AS n FROM sa GROUP BY 1",
+            f"SELECT a, u FROM sa WHERE u IN ({far}, '2026-01-02 03:04:05') OR a = {n}",
+            f"SELECT * FROM (SELECT a, b, c FROM sa WHERE {self.cond('abc')} UNION ALL SELECT x.a, y.b, x.c FROM sa x JOIN sb y ON x.a = y.a) q WHERE {self.cond(['q.b', 'q.c'])}",
+            f"SELECT count(*) AS n FROM (SELECT a, count(*) AS k FROM sa GROUP BY a) q JOIN (SELECT a, count(*) AS k FROM sa GROUP BY a) w ON q.a = w.a WHERE q.k <> w.k AND random() < 0.5"])
+
+
 def value(v):
     if isinstance(v, (decimal.Decimal, float, int)) and not isinstance(v, bool):
         return round(float(v), 6)
@@ -359,13 +431,46 @@ def pondra(port, sql, spread=False):
     return [tuple(r.values()) for r in pa.ipc.open_stream(io.BytesIO(data)).read_all().to_pylist()]
 
 
+class Claused(Gen):
+    """One query in twelve reads a table with a clause of an installed extension's own (`clauses.rs`: tests/extensions/sessions, `FROM ev
+    SESSIONIZE BY u GAP '20 minutes'`), against the SQL the clause means: in a CTE, a subquery, a join and a UNION, twice in one
+    query, beside a column and a string of the word's own name."""
+
+    INSTALL = f"INSTALL sessions FROM '{os.path.abspath(os.path.join(HERE, '../tests/fixtures/extensions/sessions-0.1.wasm'))}'"
+
+    def table(self):
+        r = self.r
+        # (each row its own minute, so the rows of one `u` have one order)
+        rows = ", ".join(f"({r.randint(1, 4)}, TIMESTAMP '2026-01-01 {m // 60:02}:{m % 60:02}:00', {r.randint(0, 5)}, {r.randint(0, 9)})" for m in r.sample(range(24 * 60), r.randint(5, 60)))
+        return ["CREATE TABLE ev (u INT, ts TIMESTAMP, v INT, sessionize INT)", f"INSERT INTO ev VALUES {rows}"]
+
+    def one(self):
+        """A query, or None: another generator's turn."""
+        r = self.r
+        if r.random() >= 1 / 12:
+            return None
+        src = lambda: f"{SESSIONS}(ev, {r.choice(['u', 'v'])}, {r.choice([5, 30, 120, 600])})"
+        n, a, b = r.randint(0, 5), src(), src()
+        return r.choice([
+            f"SELECT u, v, session_id FROM {a} WHERE v > {n}",
+            f"SELECT u, session_id, count(*) AS n, max(v) AS h FROM {a} GROUP BY u, session_id HAVING count(*) > {r.randint(0, 2)}",
+            f"SELECT ev.sessionize, 'a SESSIONIZE BY u' AS s, ev.session_id FROM {a} WHERE ev.sessionize < {n + 3}",
+            f"WITH s AS (SELECT * FROM {a}) SELECT s.u, max(s.session_id) AS n FROM s GROUP BY s.u",
+            f"WITH s AS (SELECT u, session_id FROM {a}), z AS (SELECT * FROM (SELECT v, session_id FROM {b}) q) SELECT s.u, z.v FROM s JOIN z ON s.session_id = z.session_id AND s.u = z.v",
+            f"SELECT q.u, q.s FROM (SELECT u, max(session_id) AS s FROM {a} GROUP BY u) q WHERE q.s > (SELECT min(session_id) FROM {b})",
+            f"SELECT u, session_id FROM {a} UNION ALL SELECT v, session_id FROM {b} WHERE v = {n}",
+            f"SELECT e.u, e.v FROM ev e WHERE EXISTS (SELECT 1 FROM {a} WHERE ev.u = e.u AND ev.session_id > {n})"])
+
+
 def main():
     rnd = random.Random(A.seed)
     g = Gen(rnd, random.Random(f"extra {A.seed}"), random.Random(f"wide {A.seed}"))
-    apart = {"nested": Nested(random.Random(f"nested {A.seed}"), None), "named": Named(random.Random(f"named {A.seed}"), None), "linked": Linked(random.Random(f"linked {A.seed}"), None)}  # (each its own draws, as `Sets`' below)
+    apart = {"nested": Nested(random.Random(f"nested {A.seed}"), None), "named": Named(random.Random(f"named {A.seed}"), None), "linked": Linked(random.Random(f"linked {A.seed}"), None),
+             "steps": Steps(random.Random(f"steps {A.seed}"), None)}  # (each its own draws, as `Sets`' below)
     def own():
         """A query of a generator that has tables of its own, and that generator's name; or none, when it's another's turn."""
         return next(((sql, kind) for kind, gen in apart.items() if (sql := gen.one()) is not None), (None, None))
+    apart["claused"] = Claused(random.Random(f"claused {A.seed}"), None)
     if A.texts:  # (the queries' texts alone, a JSON string a line: `parsed::tests::random_queries_print_as_they_mean`)
         made = 0
         while made < A.texts:
@@ -373,14 +478,15 @@ def main():
             for _ in range(min(A.every, A.texts - made)):
                 head, tail, cols = g.query(tables)
                 sql = head + (f" WHERE {g.pred(cols)}" if rnd.random() < 0.5 else "") + tail
-                print(json.dumps(render(own()[0] or sql, "pondra")))
+                apart_sql = own()[0]
+                print(json.dumps(render(sql if apart_sql is None or SESSIONS in apart_sql else apart_sql, "pondra")))  # (a clause is no text the parser reads)
                 made += 1
         return 0
     import duckdb
     harness.A = argparse.Namespace(s3=False, keep=False, port=A.port)
     sets = Sets(random.Random(f"sets {A.seed}"), random.Random(f"extra sets {A.seed}"))  # (its own draws: each seed's other queries are as they were)
     letters = random.Random(f"letters {A.seed}")
-    stats = {"queries": 0, "sets": 0, "nested": 0, "named": 0, "linked": 0, "lettered": 0, "agree": 0, "both_refused": 0, "pondra_refused": 0, "duckdb_refused": 0, "partitions_checked": 0, "spread_checked": 0}
+    stats = {"queries": 0, "sets": 0, "nested": 0, "named": 0, "linked": 0, "steps": 0, "lettered": 0, "agree": 0, "both_refused": 0, "pondra_refused": 0, "duckdb_refused": 0, "partitions_checked": 0, "spread_checked": 0}
     for k in KNOWN:  # (each entry whole: an id, a matcher that compiles, its evidence, a real date)
         assert {"id", "match", "evidence", "expires"} <= k.keys() and k["evidence"], k
         re.compile(k["match"]), datetime.date.fromisoformat(k["expires"])
@@ -391,7 +497,10 @@ def main():
     over = lambda: stats["queries"] >= A.queries or (A.secs and time.time() - t0 >= A.secs)
     while not over():
         lake = harness.new_lake()
-        nodes = [harness.Node(lake, A.port + i).start() for i in range(A.nodes)]
+        # (by a node of its own on the lake's folder: one that is served reads no path of its disk for a client)
+        unsigned = {"PONDRA_ALLOW_UNSIGNED_EXTENSIONS": "true"}
+        subprocess.run([harness.BIN, "sql", "--dir", lake, Claused.INSTALL], env={**os.environ, **unsigned}, check=True, capture_output=True, timeout=120)
+        nodes = [harness.Node(lake, A.port + i, env=unsigned).start() for i in range(A.nodes)]
         duck = duckdb.connect()
         try:
             if A.nodes > 1:
@@ -417,7 +526,7 @@ def main():
                 apart_sql, kind = own()
                 if kind:
                     sql = apart_sql
-                    stats[kind] += 1
+                    stats[kind] = stats.get(kind, 0) + 1
                 stats["queries"] += 1
                 try:
                     theirs = duck.execute(render(sql, "duckdb")).fetchall()
