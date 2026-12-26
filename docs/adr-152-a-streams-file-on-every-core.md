@@ -35,4 +35,19 @@ runs badly. `DELTA_BINARY_PACKED`, which Parquet has for runs, takes 9 ms and 4 
 
 ## Measured
 
-MEASURED
+Three million rows from Python (two whole numbers, a double, a text of 1,000 values), in process on four cores, in one program with the helpers off and on in turn, medians of five, milliseconds:
+
+| | one core | every core |
+|---|---|---|
+| `CREATE TABLE … AS`, in memory | 531 | 369 |
+| `CREATE TABLE … AS`, a folder | 519 | 336 |
+| `INSERT` of them, in memory | 534 | 354 |
+| `INSERT` of them, a folder | 522 | 332 |
+| `INSERT` of 1,000 rows, in memory and a folder | 6.6 and 8.9 | 6.7 and 8.1 |
+| `INSERT` of one row, in memory and a folder | 1.0 and 1.4 | 0.9 and 1.5 |
+| `CREATE TABLE … AS` of 200 columns, 300,000 rows | 2,770 | 2,270 |
+
+About 130 of each of the first four is the frame's way into the node, on one core (ADR-128 takes most of it away). The CPU time is the same (550 to 610),
+and so is the memory at its peak for the 200 columns (2.8 GB, nearly all of it the frame's own way in). What a stream holds for this is bounded: the 4 MB of rows
+being encoded and the 4 MB fetched meanwhile.
+One thread more than cores for the columns gave nothing (359, 344, 330, 324), so the thread that notes the rows counts as one of them.
