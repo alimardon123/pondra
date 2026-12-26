@@ -312,7 +312,10 @@ def bucket(asked):
 
         def log_message(self, *_): pass
 
-    served = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Bucket)
+    class Buckets(http.server.ThreadingHTTPServer):
+        def handle_error(self, *_): pass  # (a connection dropped as Python ends: its thread, printing that, held stderr, and Python died of it)
+
+    served = Buckets(("127.0.0.1", 0), Bucket)
     threading.Thread(target=served.serve_forever, daemon=True).start()
     return f"http://127.0.0.1:{served.server_port}"
 
