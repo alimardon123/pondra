@@ -960,19 +960,21 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
 /// this one could grant nothing, not even to themself. The node's own work, and the command line on its machine (`pondra token`), may.
 pub(crate) async fn may_lock(app: &crate::app::App, ddls: &[crate::ddl::Ddl], by: &crate::auth::Principal) -> Result<()> {
     for d in ddls {
-        let (name, superuser) = match d {
-            crate::ddl::Ddl::Users(Change::Create { name, login: true, verifier: Some(_), superuser, .. }) => (name, Some(*superuser)),
-            crate::ddl::Ddl::Users(Change::Alter { name, verifier: Some(_), superuser, .. }) => (name, *superuser),
-            crate::ddl::Ddl::Users(Change::CreateToken { user, .. }) => (user, None),
-            _ => continue,
-        };
+        let crate::ddl::Ddl::Users(c) = d else { continue };
+        let (Change::Create { name, .. } | Change::Alter { name, .. } | Change::CreateToken { user: name, .. }) = c else { continue };
         if by.door == "node" || !app.open().await {
             return Ok(());
         }
-        let superuser = match superuser {
-            Some(is) => is,
-            None => app.lake.cat.get::<User>(&user_key(name)).await?.is_none_or(|u| u.superuser), // (none there: its own refusal says so)
+        // (whether they can sign in once it is done, and are a superuser then; nobody of the name: its own refusal says so)
+        let (signs_in, superuser) = match (c, app.lake.cat.get::<User>(&user_key(name)).await?) {
+            (Change::Create { login, verifier, superuser, .. }, None) => (*login && verifier.is_some(), *superuser),
+            (Change::Alter { verifier, superuser, login, .. }, Some(u)) => (login.unwrap_or(u.login) && (verifier.is_some() || u.verifier.is_some() || !u.tokens.is_empty()), superuser.unwrap_or(u.superuser)),
+            (Change::CreateToken { .. }, Some(u)) => (u.login, u.superuser),
+            _ => continue,
         };
+        if !signs_in {
+            continue;
+        }
         ensure!(superuser, crate::codes::coded("55000", format!("{name} would be the first user to sign in here, and from then on every connection must, with no superuser among them to grant anything: run CREATE USER root PASSWORD '…' SUPERUSER first, then this one as root")));
     }
     Ok(())
@@ -2362,7 +2364,11 @@ mod tests {
         crate::write::create_table(&lake, "t", r#"{"columns": [["a", "Int64"]]}"#).await?;
         apply(&lake, Change::Create { name: "ann".into(), login: true, if_not_exists: false, verifier: None, superuser: false, limits: Limits::default() }).await?;
         // (the words are checked where a GRANT is written: a table's APPROVE is no statement)
-        assert!(!matches!(crate::write::parse("GRANT APPROVE ON TABLE t TO ann"), Some(crate::write::Stmt::Ddl(_))), "APPROVE is a database's: ON DATABASE, not a table's");
+        let refused = match crate::write::parse("GRANT APPROVE ON TABLE t TO ann") {
+            Some(crate::write::Stmt::Invalid(why) | crate::write::Stmt::Refused(_, why)) => why,
+            _ => String::new(),
+        };
+        assert!(refused.contains("APPROVE is a database's"), "ON DATABASE, not a table's: {refused}");
         assert!(matches!(crate::write::parse("GRANT APPROVE ON DATABASE prod TO leads"), Some(crate::write::Stmt::Ddl(_))), "and ON DATABASE is a grant");
         let here = crate::ddl::lake_name(&lake);
         apply(&lake, Change::Grant { privileges: vec!["approve".into()], on: On::Lake, columns: vec![], to: vec!["ann".into()], database: Some(here), rows: None }).await?;

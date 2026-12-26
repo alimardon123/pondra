@@ -54,7 +54,7 @@ default-members = [".", "base", "platform", "catalog"]
 exclude = ["web"] # (the page form's module: a workspace of its own for wasm32, built by tools/web_build.sh)
 
 [workspace.package]
-version = "0.90.1"
+version = "0.90.2"
 
 [workspace.dependencies]
 # (the dependencies the root crate, pondra-base, pondra-platform and pondra-catalog use, with one spec: each says `x.workspace = true`, and adds `optional = true` where it was optional)

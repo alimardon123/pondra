@@ -1,6 +1,6 @@
 {
   "about": "Queries that end with a sort, over oo (id, a, r), and the columns a step after each may sort by again (null: none, so the inner sort is what keeps the order). frames_check.py runs them in Python and PySpark, js_frames_check.py in JavaScript.",
-  "table": "CREATE OR REPLACE TABLE oo AS SELECT value AS id, (value * 37) % 101 AS a, 'r' || value AS r FROM generate_series(1, 100)",
+  "table": "CREATE OR REPLACE TABLE oo AS SELECT value AS id, (value * 37) % 101 AS a, 'r' || value AS r, (value * 41) % 103 AS \"Price (USD)\", (value * 43) % 107 AS \"a, (b\" FROM generate_series(1, 100)",
   "forms": [
     ["SELECT id, r FROM oo ORDER BY a", null],
     ["SELECT id AS k FROM oo ORDER BY id", null],
@@ -26,6 +26,12 @@
     ["SELECT id FROM oo WHERE id < 5 UNION ALL SELECT a + 1000 FROM oo ORDER BY id DESC", ["id"]],
     ["WITH x AS (SELECT * FROM oo) SELECT id FROM x ORDER BY a", null],
     ["SELECT ';' AS s, a FROM oo ORDER BY a", ["a"]],
-    ["SELECT id FROM oo ORDER BY sum(a) OVER (ORDER BY id) DESC", null]
+    ["SELECT id FROM oo ORDER BY sum(a) OVER (ORDER BY id) DESC", null],
+    ["SELECT * FROM oo ORDER BY \"Price (USD)\"", ["Price (USD)"]],
+    ["SELECT id, \"Price (USD)\" FROM oo ORDER BY \"Price (USD)\" DESC, id", ["Price (USD)", "id"]],
+    ["SELECT \"a, (b\", id FROM oo WHERE \"a, (b\" > 3 ORDER BY \"a, (b\"", ["a, (b"]],
+    ["SELECT a AS \"it's (FROM\", id FROM oo WHERE r <> 'x' ORDER BY id DESC", ["id"]],
+    ["SELECT count(*) AS \"count(*)\", a % 7 AS k FROM oo GROUP BY a % 7 ORDER BY \"count(*)\" DESC, k", ["count(*)", "k"]],
+    ["SELECT id FROM oo ORDER BY abs(\"Price (USD)\" - 50), id", null]
   ]
 }

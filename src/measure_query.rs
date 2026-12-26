@@ -127,7 +127,7 @@ impl Ask {
             Expr::Array(a) => a.elem.iter().map(|x| text(what, x)).collect::<Result<Vec<_>>>(),
             _ => Ok(vec![text(what, e)?]),
         };
-        let a = crate::text::args("pondra.measures", args).map_err(|e| coded("42601", format!("{e:#}: {FORM}")))?;
+        let a = crate::text::own_args("pondra.measures", args).map_err(|e| coded("42601", format!("{e:#}: {FORM}")))?;
         let mut ask = Ask::default();
         match a.given[..] {
             [v] => ask.view = text("the view is its name in quotes", v)?,

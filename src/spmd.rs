@@ -3490,7 +3490,7 @@ async fn step(lake: &Lake, s: &Slice, sh: &Shuffle, scope: &crate::rights::Scope
 /// Around that pushdown, as one node runs them around its own, a join's keys cut the rows an aggregate or a costly filter
 /// on its probe side works on (`KeysBelow::in_step` just before, `KeysUnused` just after; step 11.8c): they cut only rows
 /// the step itself reads. And as there, last, no part of a join waits for one nobody reads (`OneReport`), and a scan looks a
-/// join's keys up before it hands its rows on (`KeysInScan::in_step`).
+/// join's keys up before it hands its rows on (`KeysInScan::in_step`), or finds its rows by them (`KeysFirst::in_step`).
 fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     use datafusion::physical_optimizer::PhysicalOptimizerRule;
     let state = job.ctx.state();
@@ -3510,7 +3510,8 @@ fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<
         }
     };
     let top = crate::one_report::OneReport.optimize(crate::keys_below::KeysUnused.optimize(top, &config)?, &config)?;
-    Ok(crate::kept_keys::KeysInScan::in_step().optimize(top, &config)?)
+    let top = crate::kept_keys::KeysInScan::in_step().optimize(top, &config)?;
+    Ok(crate::keys_first::KeysFirst::in_step().optimize(top, &config)?)
 }
 
 /// How long a probe step that waits for its join's build keys (`waits`) waits at most: past it, it runs as it would
@@ -5683,7 +5684,8 @@ mod tests {
     /// Which steps of a lost member's part may be dealt again (`Job::shareable`, step 11a): those that read tables and no exchange,
     /// and only where no step's rows are taken in an order that matters (`by_rows`). A GROUP BY over a GROUP BY: its first step
     /// alone. With a window between them, none, as a window keeps rows by their order; but one over every row runs in the last step,
-    /// which has them all on each member, so one member's alone is taken. A step that reads a scalar subquery's
+    /// which has them all on each member, so one member's alone is taken; and none where only its first rows are asked for, as each
+    /// member keeps its own best before it (`best_rows.rs`). A step that reads a scalar subquery's
     /// answer is not dealt again, but the subquery's own step is. A top K over a GROUP BY is in the last step, so it keeps its steps.
     #[tokio::test]
     async fn which_steps_are_dealt_again() -> Result<()> {
@@ -5691,12 +5693,15 @@ mod tests {
         let (lake, dir, job) = job_over_t(groups).await?;
         assert_eq!(job.shareable(), vec![0], "groups over groups: its first step alone");
         drop((lake, job));
-        let ranked = |over: &str| format!("SELECT m, sum(c) AS s FROM (SELECT m, c, row_number() OVER ({over}ORDER BY c) AS r FROM (SELECT k % 10 AS n, v % 3 AS m, count(*) AS c FROM t GROUP BY k % 10, v % 3)) WHERE r <= 3 GROUP BY m");
-        let (lake, _, job) = job_over_t(&ranked("PARTITION BY n ")).await?;
+        let ranked = |over: &str, of: &str| format!("SELECT m, sum(c) AS s FROM (SELECT m, c, row_number() OVER ({over}ORDER BY c) AS r FROM (SELECT k % 10 AS n, v % 3 AS m, count(*) AS c FROM t GROUP BY k % 10, v % 3)) WHERE r {of} 3 GROUP BY m");
+        let (lake, _, job) = job_over_t(&ranked("PARTITION BY n ", "<=")).await?;
         assert_eq!(job.shareable(), Vec::<usize>::new(), "a window between the groups: none");
         drop((lake, job));
-        let (lake, _, job) = job_over_t(&ranked("")).await?;
+        let (lake, _, job) = job_over_t(&ranked("", ">")).await?;
         assert_eq!((job.whole, job.shareable()), (true, vec![0]), "a window over every row, in the last step");
+        drop((lake, job));
+        let (lake, _, job) = job_over_t(&ranked("", "<=")).await?;
+        assert_eq!((job.whole, job.shareable()), (true, vec![]), "the first rows of every row: each member keeps its own best, in the order they come");
         drop((lake, job));
         let subquery = "SELECT k % 10 AS n, count(*) AS c FROM t WHERE v > (SELECT avg(v) FROM t) GROUP BY k % 10";
         let (lake, _, job) = job_over_t(subquery).await?;

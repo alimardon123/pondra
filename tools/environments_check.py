@@ -354,8 +354,13 @@ def environments_check(bin, work, port, root):
     dev.q("ALTER DATABASE dev REFRESH never")
     back = rows(dev, never)
     dev.q("UPDATE never SET amount = 26 WHERE id = 2")
+    again = rows(dev, never)
+    # (and with dev's old rows still in the log under that name, which the one made anew must not read)
+    dev.q("DELETE FROM never WHERE id = 3")
+    dev.q("ALTER DATABASE dev REFRESH never")
+    dev.q("DELETE FROM never WHERE id = 1")
     checks["REFRESH of a table prod never changed a row of: every row as prod has it, and dev may change them again"] = \
-        changed == [(1, 10.0), (2, 25.0)] and back == never_rows and rows(dev, never) == [(1, 10.0), (2, 26.0), (3, 30.0)] and rows(prod, never) == never_rows
+        changed == [(1, 10.0), (2, 25.0)] and back == never_rows and again == [(1, 10.0), (2, 26.0), (3, 30.0)] and rows(dev, never) == never_rows[1:] and rows(prod, never) == never_rows
     checks["REFRESH refused while dev has a view of the table prod doesn't, saying what to do"] = \
         "sales.mine" in refused(prod, "ALTER DATABASE dev REFRESH sales.orders")
     dev.q("DROP MATERIALIZED VIEW sales.mine")
@@ -476,7 +481,6 @@ def signed_in_check(bin, work, port, root):
     prod.q("CREATE SCHEMA sales")
     prod.q("CREATE TABLE sales.orders (id BIGINT, amount DOUBLE)")
     prod.q("INSERT INTO sales.orders VALUES (1, 1.5), (2, 3.0), (3, 4.5)")
-    prod.q("CREATE MATERIALIZED VIEW sales.by_note AS SELECT note, count(*) AS n FROM sales.orders GROUP BY note")
     prod.q("CREATE SCHEMA hr")
     prod.q("CREATE TABLE hr.pay (id BIGINT, amount DOUBLE)")
     prod.q("INSERT INTO hr.pay VALUES (1, 100.0)")
@@ -1165,6 +1169,7 @@ def limited_clone_check(bin, work, port, root):
     prod.q("CREATE SCHEMA sales")
     prod.q("CREATE TABLE sales.orders (id BIGINT, amount DOUBLE, note VARCHAR)")
     prod.q("INSERT INTO sales.orders VALUES (1, 1.5, 'SALESMARK-1')")
+    prod.q("CREATE MATERIALIZED VIEW sales.by_note AS SELECT note, count(*) AS n FROM sales.orders GROUP BY note")
     prod.q("CREATE SCHEMA hr")
     prod.q("CREATE TABLE hr.pay (id BIGINT, note VARCHAR)")
     prod.q("INSERT INTO hr.pay VALUES (1, 'HRMARK-small')")

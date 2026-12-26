@@ -18,10 +18,13 @@ pub fn taken(relation: &mut TableFactor) -> Vec<TableAliasColumnDef> {
     }
 }
 
-/// The lists a write's own text has, by the name of what they name: each is as long as that, or a value would be left out
-/// unsaid. With what one that isn't is refused as, from the names' number and the columns'.
-const WHOLE: [(&str, fn(usize, usize) -> DataFusionError); 2] =
-    [(crate::rules::rows::GIVEN, crate::rules::rows::planned_width_refused), (crate::rules::said::WHOLE, crate::rules::said::width_refused)];
+/// The lists a statement's own text has (a write's, a table function's), by the name of what they name: each is as long as
+/// that, or a value would be left out unsaid. With what one that isn't is refused as, from the names' number and the columns'.
+const WHOLE: [(&str, fn(usize, usize) -> DataFusionError); 3] = [
+    (crate::rules::rows::GIVEN, crate::rules::rows::planned_width_refused),
+    (crate::rules::said::WHOLE, crate::rules::said::width_refused),
+    (crate::expander::ROWS, crate::expander::width_refused),
+];
 
 /// `plan`, a relation under its alias, with its first columns under the `names` listed.
 pub fn named(plan: LogicalPlan, names: Vec<String>) -> Result<LogicalPlan> {

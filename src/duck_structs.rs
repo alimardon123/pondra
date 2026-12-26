@@ -76,6 +76,18 @@ pub fn subscript(e: RawFieldAccessExpr, entries: &FieldRef, schema: &DFSchema) -
     }
 }
 
+/// A STRUCT's field by a name in other letters than its own (`named`): `(addr).City` is its `city`, as in Postgres and DuckDB.
+pub fn in_any_letters(e: RawFieldAccessExpr, fields: &Fields) -> RawFieldAccessExpr {
+    let field = match &e.field_access {
+        GetFieldAccess::NamedStructField { name } => name.try_as_str().flatten().and_then(|n| named(fields, n)),
+        _ => None,
+    };
+    match field {
+        Some(i) => RawFieldAccessExpr { expr: e.expr, field_access: GetFieldAccess::NamedStructField { name: ScalarValue::from(fields[i].name().as_str()) } },
+        None => e,
+    }
+}
+
 /// `child` with the NULLs of its struct's `parent` too: a field of a NULL struct is NULL.
 fn masked(child: &ArrayRef, parent: Option<&NullBuffer>) -> Result<ArrayRef> {
     let nulls = NullBuffer::union(child.nulls(), parent);
