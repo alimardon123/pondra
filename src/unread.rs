@@ -34,7 +34,7 @@ use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricType, MetricsSet, RatioMetrics};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
-use futures::{stream::poll_fn, Stream, StreamExt, TryStreamExt};
+use futures::{future::BoxFuture, stream::poll_fn, Stream, StreamExt, TryFutureExt, TryStreamExt};
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -195,6 +195,12 @@ fn held(plan: &Arc<dyn ExecutionPlan>, p: usize, ctx: &TaskContext) -> Option<(B
 #[cfg(not(feature = "lake"))]
 fn held(_: &Arc<dyn ExecutionPlan>, _: usize, _: &TaskContext) -> Option<(Batches, Lookups)> { None }
 
+/// What a scan of columns held in memory waits for before its rows are read (`hot::ready`): None where it waits for nothing.
+#[cfg(feature = "lake")]
+fn ready(plan: &Arc<dyn ExecutionPlan>, ctx: &Arc<TaskContext>) -> Option<BoxFuture<'static, Result<()>>> { crate::hot::ready(plan, ctx) }
+#[cfg(not(feature = "lake"))]
+fn ready(_: &Arc<dyn ExecutionPlan>, _: &Arc<TaskContext>) -> Option<BoxFuture<'static, Result<()>>> { None }
+
 /// Whether `plan` is a scan of columns held narrow.
 #[cfg(feature = "lake")]
 fn holds(plan: &Arc<dyn ExecutionPlan>) -> bool { crate::hot::narrow(plan) }
@@ -229,6 +235,10 @@ pub(crate) fn rows(s: SendableRecordBatchStream) -> Rows { s.map_ok(Unread::from
 
 /// `plan`'s partition `p`, its columns as they are held where it is a scan of columns held narrow.
 pub(crate) fn stream(plan: &Arc<dyn ExecutionPlan>, p: usize, ctx: Arc<TaskContext>) -> Result<Rows> {
+    if let Some(ready) = ready(plan, &ctx) {
+        let plan = plan.clone();
+        return Ok(async move { ready.await?; stream(&plan, p, ctx) }.try_flatten_stream().boxed());
+    }
     let Some((mut batches, keys)) = held(plan, p, &ctx) else { return Ok(rows(plan.execute(p, ctx)?)) };
     let mut took = 0;
     Ok(poll_fn(move |cx| loop {
@@ -250,7 +260,7 @@ pub(crate) fn stream(plan: &Arc<dyn ExecutionPlan>, p: usize, ctx: Arc<TaskConte
 }
 
 /// How a filter runs as one step with its scan (the module's doc).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Sifted {
     turn: Arc<InTurn>,
     schemas: Arc<[Vec<SchemaRef>]>, // (each condition's columns, as each of its `ways` reads them)
@@ -278,6 +288,11 @@ impl Runs for Sifted {
 
     fn execute(&self, shown: &Arc<dyn ExecutionPlan>, p: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let Some(f) = shown.downcast_ref::<FilterExec>() else { return internal_err!("a filter was sifted, not {}", shown.name()) };
+        if let Some(ready) = ready(f.input(), &ctx) {
+            let (own, plan) = (self.clone(), shown.clone());
+            let rows = async move { ready.await?; own.execute(&plan, p, ctx) }.try_flatten_stream();
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(shown.schema(), rows)));
+        }
         let Some((batches, keys)) = held(f.input(), p, &ctx) else { return shown.clone().execute(p, ctx) };
         let schema = shown.schema();
         let mut sift = Sift::new(batches, schema.clone(), f.batch_size(), f.fetch());
