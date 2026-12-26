@@ -233,8 +233,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    that give no aggregate an argument and join by equalities (the dimensions), is planned as a grouping of the rest by
    the columns the dimensions join on and its own grouped columns (all of fixed width), the dimensions joined to those
    groups, and the grouping done again: a sum of sums (never a float's: its one sum is rounded once, `fsum.rs`), a sum
-   of counts (0 for none), a least of least values, a greatest of greatest, an integer's average as its sum over its
-   count. A grouping with no aggregate (a DISTINCT, which would be grouped again and again), DISTINCT, FILTER or ORDER BY
+   of counts (0 for none), a least of least values and a greatest of greatest by the query's own functions (DataFusion's
+   lose a NaN), an integer's average as its sum over its count. A BIGINT's first sums are kept in 128 bits, whatever rows
+   the joins drop, and the second is refused past its range as the query's own (`checked::in_two`): DataFusion's wraps
+   round, and answered -9223372036854750810 (12-26). A grouping with no aggregate (a DISTINCT, which would be grouped again and again), DISTINCT, FILTER or ORDER BY
    inside an aggregate, any other aggregate, a filtered dimension, and one text column alone (TPC-DS q05 was 8% slower)
    leave the plan as it was. It looks through a projection of columns as they are (the join order puts one over the
    joins it reorders) and runs just after the join order. At SF10 in process against main: TPC-DS q22 3.46 -> 0.42 s,
@@ -366,7 +368,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (a NULL on its other side empties it) and one that keeps rows without a match on the scan's side are never asked for, nor is a key
    that is worked out from the column. A key outside the values the column is known to hold goes up. A step that counts its rows (a
    LIMIT's) between the two stops the asking. A plan started again (a recursive query's next round) has other keys: its reset lets the
-   bits go.
+   bits go. Eight keys looked up at once (`Eights`, AVX2) have the bits each has alone, and none is read past the bits
+   (`eight_keys_at_once_have_the_bits_they_have_alone`).
    `cargo test --lib kept_keys::`
 
 544. **A lookup of a join's keys never hides what a filter fails on, and a held number compares as its wide one does** (`unread.rs`,
@@ -430,6 +433,16 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    A join is left alone whose filter draws anew for each pair (`random()`), or tells two values apart that the set takes for one
    (a float's zeros, which a join's own keys take for one too).
    `cargo test --lib keys_once::`
+620. **A join's table keeps every bit of a hash that says where to look for it** (`PackedRows` in our copy of
+   `datafusion-physical-plan`, ADR-150). An entry of 8 bytes has the row in its low bits and the hash's lowest bits above it. Two
+   keys that look the same there are one key to the table, always: with a bit that names the place left out, which of two entries
+   is met first depends on what else is in the table, and a row put in one chain is looked for in another. Whoever reads a match
+   compares the keys. `cargo test -p datafusion-physical-plan --lib every_row_is_found_by_its_hash`, in the copy's own workspace
+   (`docs/agents/raise-datafusion.md`, step 4)
+621. **`GroupValues::intern` numbers groups in the order their first rows come** (`group_values/` in the same copy, ADR-150). A
+   `WITH RECURSIVE … UNION` keeps the rows whose numbers go up: with entries of half a hash, a row that shared one was numbered
+   after its batch, and the rows between were lost. An entry holds the whole hash, or what its equality is decided by.
+   `cargo test -p datafusion-physical-plan --lib groups_are_numbered_in_the_order_they_are_met`
 625. **A JOIN is a page's LEFT JOIN only by a FOREIGN KEY that holds for every row read** (`linked.rs`). `ORDER BY o.id DESC LIMIT 20`
    over `JOIN customers c ON c.id = o.customer` takes its twenty orders before the join, so none of them may be one the join drops:
    the key is enforced and proven (not NOT VALID), its ON holds each of its columns to its own of the parent's and says nothing else, the

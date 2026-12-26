@@ -129,7 +129,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    chain of ORs or UNIONs is held as a balanced tree, and a tree too deep to walk is refused (54001), since a walk of
    it overflows the stack and ends the process. So a text goes to a parser through `parsed.rs`, or `engine::statement_of`
    where DataFusion's own statement is wanted, never `sql_to_statement` or a `Parser` alone. `cargo test --lib parsed::`,
-   `cargo test -p pondra-base balanced::`, tests/forms/long_statements.slt
+   `cargo test -p pondra-base balanced::`, tests/forms/long_statements.slt. A look at the text before it is parsed is a
+   pattern made by `text::look`, never `Regex::new`: a process makes some forty as it answers its first statements, and
+   one of Unicode's word characters takes 0.3 ms to make, where `look`'s takes 0.03 and finds the same but for a name
+   that begins or ends in a letter past ASCII. Many calls' names are one list asked of the word before each `(`
+   (`text::calls_any`), not one pattern of them all
 470. **Another database's call written as Pondra's keeps its place inside an operator** (`friendly::expression`,
    `expander::grouped`). A call written as an expression (DATEADD as `(d) + n * INTERVAL '1 day'`,
    TIMESTAMP_TRUNC(ts, WEEK)) is put in parentheses where it isn't one term: sqlparser
