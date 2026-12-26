@@ -41,8 +41,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 74. **A column keeps the name it was first written under** (`TableMeta::columns`); SQL's names are
    `names` and `dropped` over it (`TableMeta::logical`). Everything users write goes in by SQL's
    names and into the log by stored names (`log::pack` → `to_stored`), and a name SQL no longer
-   knows is left out — never taken for the column now stored under it (`harness.py columns`: the
-   writer from before the rename). Reads alias stored to SQL names in one place
+   knows is refused or left out (invariant 654) — never taken for the column now stored under it
+   (`harness.py columns`: the writer from before the rename). Reads alias stored to SQL names in one place
    (`query::named`, also on every node of a spread query); key ranges and file statistics stay
    in stored names (`ranges::named`).
 75. **A column's type changes in its entry alone only where it widens** (`ddl::widens`), or where its rows already read as the new
@@ -166,7 +166,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    INDEX` on columns is a UNIQUE constraint (invariant 236), on anything else refused.
    `harness.py registry`: an index through a column's rename, a table's rename and drops; refusals.
 236. **A UNIQUE holds because only the leader's check writes its table** (`constraints.rs`, ADR-057):
-   every SQL write that may give an enforced UNIQUE a value goes to the change path (`write::changes`; 654 for the others),
+   every SQL write that may give an enforced UNIQUE a value goes to the change path (`write::changes`; 664 for the others),
    whose `constraints::check` runs under the lake's lock against the table at `visible()`, and the
    sequencer takes that table's rows only from a flush the change path made (`Flush::checked`,
    never sent between nodes; the sequencer's check, `log::commit`). The other doors refuse the table by name. A
