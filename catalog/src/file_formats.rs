@@ -195,6 +195,10 @@ pub fn listing(format: &dyn TableFileFormat, state: &dyn Session) -> datafusion:
 /// One file being written.
 pub trait TableWriter: Send {
     fn write(&mut self, b: &RecordBatch) -> Result<()>;
+    /// `write` of each of `rows` in turn, the file's columns shared out over so many threads: the same file.
+    fn write_apart(&mut self, rows: &[RecordBatch], _threads: usize) -> Result<()> { rows.iter().try_for_each(|b| self.write(b)) }
+    /// What its columns have under way ended, shared out over so many threads: `finish` then has the footer left. The same file.
+    fn end_apart(&mut self, _threads: usize) -> Result<()> { Ok(()) }
     /// Its size so far, encoded (a file is cut by it).
     fn bytes(&self) -> usize;
     /// The file's bytes so far that nothing written later changes, taken out of it once it holds `at_least` of them

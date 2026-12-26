@@ -33,15 +33,23 @@ then makes the same database again on a branch, a test server or production.
 [`pondra apply local`](#pondratoml) uses for this machine's own database.
 
 ```bash
+# Make the project, with its first objects and seed rows
 pondra init shop
 cd shop
+
+# A schema, a table and a view
 cat > objects/sales.sql <<'SQL'
 CREATE SCHEMA sales;
 CREATE TABLE sales.orders (id BIGINT, amount DOUBLE);
 CREATE VIEW sales.big AS SELECT * FROM sales.orders WHERE amount >= 20;
 SQL
-echo "INSERT INTO sales.orders VALUES (1, 10.0), (2, 20.0), (3, 30.0);" > seeds/001-first-orders.sql
+
+# The first rows, and a test of the data
+echo "INSERT INTO sales.orders VALUES (1, 10.0), (2, 20.0), (3, 30.0);" \
+  > seeds/001-first-orders.sql
 echo "SELECT * FROM sales.orders WHERE amount < 0" > tests/no_negative.sql
+
+# Apply the project to the local node
 pondra apply --url http://127.0.0.1:8080
 ```
 
@@ -77,8 +85,11 @@ With no URL it signs in to each of them. It asks for a token, or opens the brows
 password instead (`PONDRA_PASSWORD`, or asked for).
 
 ```bash norun
-pondra login https://pondra.acme.com                 # asks for a token; kept in ~/.pondra
-pondra login https://pondra.acme.com --user ali      # or a user's password
+# Asks for a token, kept in ~/.pondra
+pondra login https://pondra.acme.com
+
+# Or log in as a user, with the user's password
+pondra login https://pondra.acme.com --user ali
 ```
 
 Any command also takes `--url` and `--token`, or `PONDRA_TOKEN`, in place of a saved login.
@@ -126,12 +137,15 @@ crm_token = "env:CRM_TOKEN"          # $crm_token, from the applying machine's e
 `pondra plan` shows what `pondra apply` would do, and changes nothing. Change a file, then plan:
 
 ```bash
+# Add a column to the orders, and change the big view
 cd shop
 cat > objects/sales.sql <<'SQL'
 CREATE SCHEMA sales;
 CREATE TABLE sales.orders (id BIGINT, amount DOUBLE, channel VARCHAR);
 CREATE VIEW sales.big AS SELECT * FROM sales.orders WHERE amount > 20;
 SQL
+
+# Show what an apply would change
 pondra plan --url http://127.0.0.1:8080
 ```
 
@@ -152,6 +166,8 @@ you plan again.
 
 ```bash
 cd shop
+
+# Apply the change to the local node
 pondra apply --url http://127.0.0.1:8080
 ```
 
@@ -218,8 +234,14 @@ Here a view is made by hand, and a column is added to a table, after the apply a
 
 ```bash
 cd shop
-curl -s -o /dev/null -X POST http://localhost:8080/sql -d "CREATE VIEW sales.scratch AS SELECT count(*) AS n FROM sales.orders"
-curl -s -o /dev/null -X POST http://localhost:8080/sql -d "ALTER TABLE sales.orders ADD COLUMN note VARCHAR"
+
+# Change the database outside an apply
+curl -s -o /dev/null -X POST http://localhost:8080/sql \
+  -d "CREATE VIEW sales.scratch AS SELECT count(*) AS n FROM sales.orders"
+curl -s -o /dev/null -X POST http://localhost:8080/sql \
+  -d "ALTER TABLE sales.orders ADD COLUMN note VARCHAR"
+
+# Show what differs from the files
 pondra status --url http://127.0.0.1:8080
 ```
 
@@ -241,7 +263,11 @@ declaration taken out of the files for a dropped one. Name the objects to write 
 
 ```bash
 cd shop
+
+# Write what changed outside an apply into the files
 pondra capture --url http://127.0.0.1:8080
+
+# Check that the files match the database again
 pondra status --url http://127.0.0.1:8080
 ```
 
@@ -271,7 +297,10 @@ the other databases match it.
 the console becomes a project in one command:
 
 ```bash
+# Export the database as project files
 pondra export exported --url http://127.0.0.1:8080
+
+# List the files it wrote
 find exported -type f | sort
 ```
 
@@ -292,8 +321,11 @@ summary a pull request shows. `pondra.diff` in SQL compares two tables; see
 [Branches and environments](/pondra/guides/environments/#compare-two-databases).
 
 ```bash norun
-pondra diff pr-12 > diff.md          # a branch against prod: what this pull request changes
-pondra diff pr-12 --against test     # or against another database
+# A branch against prod: what this pull request changes
+pondra diff pr-12 > diff.md
+
+# Or against another database
+pondra diff pr-12 --against test
 ```
 
 ## Protected production
@@ -317,10 +349,17 @@ its table that holds a date lets the change through once that date has passed, s
 first (each query that reads a deprecated table is told so):
 
 ```sql norun
+-- Dropping a column that people still read is refused
 ALTER TABLE sales.orders DROP COLUMN country;
--- ERROR 2BP01: country of sales.orders was read in the last 7 days by 2 users (443 statements):
---   tell them first, ALTER TABLE sales.orders ALTER COLUMN country SET TAG deprecated = 'YYYY-MM-DD', and change it once that day has passed;
---   who read it: SELECT "user", count(*) FROM pondra.history WHERE array_has(columns, 'sales.orders.country') GROUP BY 1 (a superuser sees every user's)
+-- ERROR 2BP01: country of sales.orders was read in the last 7 days
+--   by 2 users (443 statements):
+--   tell them first, ALTER TABLE sales.orders ALTER COLUMN country
+--     SET TAG deprecated = 'YYYY-MM-DD', and change it once that day has passed;
+--   who read it: SELECT "user", count(*) FROM pondra.history
+--     WHERE array_has(columns, 'sales.orders.country') GROUP BY 1
+--     (a superuser sees every user's)
+
+-- Tag it deprecated first, with the day it may go
 ALTER TABLE sales.orders ALTER COLUMN country SET TAG deprecated = '2027-01-31';
 ```
 
@@ -348,8 +387,11 @@ superuser without APPLY is refused. Lifting the protection is an admin's stateme
 It shows in `pondra.databases` until the database is protected again:
 
 ```sql norun
-ALTER DATABASE prod SET (protected = false);  -- an admin's: written to pondra.audit
-ALTER DATABASE prod SET (protected = true);   -- when the fix is in
+-- An admin lifts the protection, which is written to pondra.audit
+ALTER DATABASE prod SET (protected = false);
+
+-- Put it back when the fix is in
+ALTER DATABASE prod SET (protected = true);
 ```
 
 <Ways sql={`SELECT name, protected, lifted_at, lifted_by FROM pondra.databases;`} />

@@ -1,14 +1,31 @@
 ---
-// One statement, every way: SQL, Python, JavaScript, the CLI and HTTP, from site/src/ways.json
-// (which tools/docs_check.py reads too, so the tabs and the checks can't disagree).
+// One statement in every API: the tabs of site/src/ways.json, which tools/docs_check.py reads too, so the
+// tabs and the checks can't disagree. An API with words of its own for the statement gives its code by the
+// tab's name in lower case (`python={`…`}`); the others send the SQL.
+// `ours` marks SQL that is Pondra's own: Spark SQL doesn't read it, so PySpark sends it past Spark's reader.
+// `without={`PySpark`}` leaves an API out that has no way to say it, and `after` is the checks' alone.
 import { Tabs, TabItem, Code } from '@astrojs/starlight/components';
 import spec from '../ways.json';
-const { sql } = Astro.props as { sql: string };
-const text = sql.trim().replace(/;\s*$/, '');
-const first = (text.split(/\s+/)[0] ?? '').toLowerCase();
-const query = !/;\s*\S/.test(text) && spec.query_words.includes(first);
-const fill = (t: string) => t.replaceAll('{sql}', text);
+const given = Astro.props as Record<string, string> & { sql: string };
+const dedent = (code: string) => {
+  const [first, ...rest] = code.split('\n');
+  const cut = Math.min(...rest.filter((l) => l.trim()).map((l) => l.search(/\S/)));
+  return [first, ...rest.map((l) => l.slice(cut))].join('\n').trim();
+};
+const ways = spec.ways.filter((way) => !given.without?.split(', ').includes(way.label));
+const text = dedent(given.sql).replace(/;\s*$/, '');
+const bare = text.replace(/'[^']*'|--[^\n]*/g, '');
+// (a write that answers with rows: `returning`, where an API reads those its own way)
+const returning = /\bRETURNING\b/.test(bare);
+const query = returning || (!/;\s*\S/.test(bare) && !/\b(INSERT INTO|DELETE FROM|MERGE INTO|UPDATE \w+ SET)\b/.test(bare)
+  && spec.query_words.includes((bare.trim().split(/\s+/)[0] ?? '').toLowerCase()));
+const code = (way: (typeof spec.ways)[number]) => {
+  const own = given[way.label.toLowerCase()];
+  if (own && way.label !== 'SQL') return dedent(own);
+  const template = (returning && way.returning) || (query ? way.query : way.statement);
+  return ('ours' in given ? template.replace('spark.sql', 'spark.con.sql') : template).replaceAll('{sql}', text);
+};
 ---
 <Tabs syncKey="lang">
-  {spec.ways.map((w) => <TabItem label={w.label}><Code code={fill(query ? w.query : w.statement)} lang={w.lang} /></TabItem>)}
+  {ways.map((way) => <TabItem label={way.label}><Code code={code(way)} lang={way.lang} /></TabItem>)}
 </Tabs>
