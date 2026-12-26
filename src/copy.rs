@@ -68,13 +68,13 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
     let formats = crate::ext_names::installed_formats(lake).await?; // (the file formats installed extensions add, their options and endings: step 15-6)
     let theirs = |k: &str| formats.iter().any(|f| f.options.iter().any(|o| o == k));
     if let Some(k) = options.iter().find(|(k, v)| !KNOWN.contains(&k.as_str()) && writer(k, v).is_none() && !theirs(k)) {
-        bail!("COPY … TO has no option {}: {} (or DataFusion's writers' own: 'format.data_page_row_count_limit', …)", k.0, KNOWN.join(", "));
+        bail!(crate::codes::coded("22023", format!("COPY … TO has no option {}: {} (or DataFusion's writers' own: 'format.data_page_row_count_limit', …)", k.0, KNOWN.join(", "))));
     }
     let on = |k: &str| options.get(k).is_some_and(|v| !v.eq_ignore_ascii_case("false"));
     let lakes: Vec<String> = std::iter::once(lake.url.clone()).chain(lake.attached.read().unwrap().iter().map(|(_, o)| o.url.clone())).collect();
     let full = crate::ddl::full(to).unwrap_or_else(|_| to.to_string());
     if let Some(l) = lakes.iter().find(|l| full.trim_end_matches('/') == l.as_str() || full.starts_with(&format!("{l}/"))) {
-        bail!("COPY … TO {to}: that's inside the lake at {l}, whose files are its own (write beside it, or INSERT into a table)");
+        bail!(crate::codes::coded("22023", format!("COPY … TO {to}: that's inside the lake at {l}, whose files are its own (write beside it, or INSERT into a table)")));
     }
     if !owner() && crate::lake_files::relative("", to).is_some() {
         bail!(crate::codes::coded("42501", format!("COPY … TO {to}: a client's relative name is a file of the lake's own (PUT /files/…), which COPY doesn't write: write to a bucket (s3://, gs://, az://), or PUT the file")));
@@ -95,14 +95,14 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
         let df = crate::engine::sql(&crate::query::session_for(lake, &query, "", None, scope).await?, &query).await?;
         return copy_to(lake, df, to, options, scope).await; // (rows as records: a topic's; not retried, as records sent are sent)
     }
-    ensure!(!options.contains_key("key"), "KEY is a Kafka topic's (COPY … TO 'kafka://brokers/topic')");
+    ensure!(!options.contains_key("key"), crate::codes::coded("22023", "KEY is a Kafka topic's (COPY … TO 'kafka://brokers/topic')"));
     let (format, named) = match options.get("format") {
         Some(f) => (f.to_lowercase(), BTreeMap::new()),
         None => format_of(to.trim_end_matches('/'), &formats).with_context(|| format!("COPY … TO {to}: which FORMAT? (parquet, csv, json, delta, iceberg, or a format an installed extension adds)"))?,
     };
     if crate::table_formats::is(&format) {
         crate::table_formats::may(to.trim_end_matches('/'), &format, crate::table_formats::Ability::CopyTo)?; // (11-14 audit L8)
-        ensure!(!options.contains_key("partition_by"), "COPY … TO as {format}: PARTITION_BY (a partitioned {format} table): not yet");
+        ensure!(!options.contains_key("partition_by"), crate::codes::coded("0A000", format!("COPY … TO as {format}: PARTITION_BY (a partitioned {format} table): not yet")));
         let ctx = crate::query::session_for(lake, &query, "", None, scope).await?;
         let (append, overwrite) = (on("append"), on("overwrite"));
         // (one job for both tries: a first try the memory watch stopped while its commit was in flight may have committed, and
@@ -118,19 +118,19 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
         }).await; // (a table, not files: ADR-028)
     }
     let added = formats.iter().find(|f| f.name == format); // (an extension's: its own options, and its files as they are)
-    ensure!(["parquet", "csv", "json", "arrow"].contains(&format.as_str()) || added.is_some(), "COPY … TO as {format}: parquet, csv, json, arrow, delta, iceberg, or a format an installed extension adds");
+    ensure!(["parquet", "csv", "json", "arrow"].contains(&format.as_str()) || added.is_some(), crate::codes::coded("22023", format!("COPY … TO as {format}: parquet, csv, json, arrow, delta, iceberg, or a format an installed extension adds")));
     let text = matches!(format.as_str(), "csv" | "json"); // (the formats a compression is written in as well as Parquet)
     match added {
         Some(a) => {
             if let Some(k) = options.keys().find(|k| !COPYING.contains(&k.as_str()) && !a.options.contains(k)) {
-                bail!("COPY … TO as {format}: {k} isn't {format}'s option ({})", a.options.join(", "));
+                bail!(crate::codes::coded("22023", format!("COPY … TO as {format}: {k} isn't {format}'s option ({})", a.options.join(", "))));
             }
-            ensure!(options.contains_key("format") || compression_of(to).is_none(), "COPY … TO {to}: {format} files are written as they are, not compressed: name the file without its compression's ending");
+            ensure!(options.contains_key("format") || compression_of(to).is_none(), crate::codes::coded("22023", format!("COPY … TO {to}: {format} files are written as they are, not compressed: name the file without its compression's ending")));
         }
         None => {
             ensure!(format == "parquet" || !options.contains_key("row_group_size") && (text || !options.contains_key("compression")), "COPY … TO as {format}: COMPRESSION and ROW_GROUP_SIZE are Parquet's (CSV and JSON take COMPRESSION gzip, zstd, bzip2 or xz)");
             if let Some((k, _)) = options.iter().find(|(k, v)| !KNOWN.contains(&k.as_str()) && writer(k, v) != Some(format.as_str())) {
-                bail!("COPY … TO as {format}: {k} isn't {format}'s option");
+                bail!(crate::codes::coded("22023", format!("COPY … TO as {format}: {k} isn't {format}'s option")));
             }
         }
     }
@@ -154,7 +154,7 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
         // What is there: kept and added to, replaced, or a mistake (Spark's and DuckDB's default).
         let there = listed(lake, &target.to).await?;
         if !there.is_empty() && !on("append") && !on("overwrite_or_ignore") {
-            ensure!(on("overwrite"), "COPY … TO {to}: the folder holds files already: OVERWRITE replaces them, APPEND adds to them");
+            ensure!(on("overwrite"), crate::codes::coded("55000", format!("COPY … TO {to}: the folder holds files already: OVERWRITE replaces them, APPEND adds to them")));
             delete(lake, &target.to, there).await?;
         }
         // A folder from a big table, on remote storage: every node writes its own share's files. Not for a scope with
@@ -240,7 +240,7 @@ fn writer(k: &str, v: &str) -> Option<&'static str> {
 /// DataFusion's own options for the format's writer, as given.
 fn own<T: datafusion::config::ConfigField>(mut o: T, format: &str, options: &BTreeMap<String, String>) -> Result<T> {
     for (k, v) in options.iter().filter(|(k, _)| !KNOWN.contains(&k.as_str())) {
-        ensure!(writer(k, v) == Some(format), "COPY … TO as {format}: {k} isn't {format}'s option");
+        ensure!(writer(k, v) == Some(format), crate::codes::coded("22023", format!("COPY … TO as {format}: {k} isn't {format}'s option")));
         o.set(k, v)?;
     }
     Ok(o)
@@ -309,7 +309,7 @@ async fn write_body(mut df: DataFrame, t: &Target) -> Result<u64> {
         use datafusion::prelude::{cast, coalesce, ident, lit};
         let names: Vec<String> = df.schema().fields().iter().map(|f| f.name().clone()).collect();
         if let Some(c) = t.partition.iter().find(|c| !names.contains(c)) {
-            bail!("PARTITION_BY {c}: no such column ({})", names.join(", "));
+            bail!(crate::codes::coded("42703", format!("PARTITION_BY {c}: no such column ({})", names.join(", "))));
         }
         let text = |c: &String| coalesce(vec![cast(ident(c), datafusion::arrow::datatypes::DataType::Utf8), lit(NULL_FOLDER)]).alias(c);
         df = df.select(names.iter().map(|c| if t.partition.contains(c) { text(c) } else { ident(c) }).collect::<Vec<_>>())?;
@@ -327,7 +327,7 @@ async fn write_body(mut df: DataFrame, t: &Target) -> Result<u64> {
                     "brotli" => "brotli(4)".into(),
                     c @ ("snappy" | "lz4" | "lz4_raw" | "uncompressed") => c.into(),
                     c if level.is_match(c) => c.into(), // (DataFusion's: a level)
-                    c => bail!("COMPRESSION {c}: snappy, zstd, gzip, brotli, lz4 or uncompressed (zstd(1…22), gzip(0…9), brotli(0…11) at a level)"),
+                    c => bail!(crate::codes::coded("22023", format!("COMPRESSION {c}: snappy, zstd, gzip, brotli, lz4 or uncompressed (zstd(1…22), gzip(0…9), brotli(0…11) at a level)"))),
                 });
             }
             if let Some(n) = options.get("row_group_size") {
@@ -374,7 +374,7 @@ async fn write_body(mut df: DataFrame, t: &Target) -> Result<u64> {
             let format = crate::ext_names::file_format(&spec, &state)?;
             write_as(DataFrame::new(state, plan), format, &t.to, !t.folder(), t.partition.clone()).await?
         }
-        f => bail!("COPY … TO as {f}: parquet, csv, json, arrow, or a format an installed extension adds"),
+        f => bail!(crate::codes::coded("22023", format!("COPY … TO as {f}: parquet, csv, json, arrow, or a format an installed extension adds"))),
     };
     use datafusion::arrow::array::AsArray;
     Ok(out.iter().map(|b| b.column(0).as_primitive::<datafusion::arrow::datatypes::UInt64Type>().iter().flatten().sum::<u64>()).sum())
@@ -577,17 +577,17 @@ pub struct Entry {
 pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap<String, String>, by: &crate::auth::Principal) -> Result<serde_json::Value> {
     let lake = &app.lake;
     if let Some(k) = options.keys().find(|k| !LOAD_KNOWN.contains(&k.as_str())) {
-        bail!("COPY INTO has no option {k}: {} (the reader's options, as read_csv takes them)", LOAD_KNOWN.join(", "));
+        bail!(crate::codes::coded("22023", format!("COPY INTO has no option {k}: {} (the reader's options, as read_csv takes them)", LOAD_KNOWN.join(", "))));
     }
     let force = options.get("force").is_some_and(|v| !v.eq_ignore_ascii_case("false"));
     let (other, name) = crate::ddl::resolve(lake, table).await?;
-    ensure!(other.is_none(), "COPY INTO {table}: a table of an attached lake is loaded by that lake's own node");
+    ensure!(other.is_none(), crate::codes::coded("0A000", format!("COPY INTO {table}: a table of an attached lake is loaded by that lake's own node")));
     let Some(meta) = lake.cat.get::<TableMeta>(&table_key(&name)).await? else {
         let view = lake.cat.get::<serde_json::Value>(&crate::views::view_key(&name)).await?.is_some() // (a materialized view)
             || lake.cat.get::<serde_json::Value>(&crate::ddl::query_key(&name)).await?.is_some(); // (a view: its stored query)
         bail!("no table {table}{}", if view { ": a view isn't loaded into (COPY INTO loads a table)" } else { "" });
     };
-    ensure!(meta.key.is_empty(), "{table} is a keyed table: INSERT INTO {table} SELECT … FROM '…' upserts each run");
+    ensure!(meta.key.is_empty(), crate::codes::coded("42809", format!("{table} is a keyed table: INSERT INTO {table} SELECT … FROM '…' upserts each run")));
     let folder = meta.folder(&name).to_string();
     let (shown, positional, pieces) = plan(lake, from, options, &by.scope).await?;
     let known: BTreeMap<String, Entry> = lake.cat.scan::<Entry>(&format!("ld/{folder}/"), &format!("ld/{folder}0")).await?.into_iter().collect();
@@ -702,10 +702,10 @@ async fn plan(lake: &Lake, from: &Source, options: &BTreeMap<String, String>, sc
             (p.clone(), crate::ext_names::Spec { urls: vec![p], format, options: reader }, Some(query_of), dialect)
         }
         Source::Query(q) => {
-            ensure!(options.keys().all(|k| k == "force"), "COPY INTO (SELECT …): the reader's options go in the query: read_csv('…', header => true)");
+            ensure!(options.keys().all(|k| k == "force"), crate::codes::coded("0A000", "COPY INTO (SELECT …): the reader's options go in the query: read_csv('…', header => true)"));
             let expanded = crate::routines::expand(lake, q, scope).await?;
             let names = crate::ext_names::names(&expanded);
-            ensure!(names.len() == 1, "COPY INTO (SELECT …) names {} files: one outside source (FROM 'path'), loaded file by file", names.len());
+            ensure!(names.len() == 1, crate::codes::coded("0A000", format!("COPY INTO (SELECT …) names {} files: one outside source (FROM 'path'), loaded file by file", names.len())));
             let spec = crate::ext_names::spec(&names[0]).context("COPY INTO (SELECT …): its FROM is a file")?;
             // (only `SELECT * FROM 'file'` reads the file's columns as they are: any other query's column numbers are its own)
             let lit = format!("'{}'", spec.urls[0].replace('\'', "''"));
@@ -723,7 +723,7 @@ async fn plan(lake: &Lake, from: &Source, options: &BTreeMap<String, String>, sc
             (Some((format, reader)), _) => reader_query(format, &url, reader, &[]),
             (None, Source::Query(q)) => {
                 let lit = format!("'{}'", spec.urls[0].replace('\'', "''"));
-                ensure!(q.matches(&lit).count() == 1, "COPY INTO (SELECT …): the file reference {lit} must appear once, as written");
+                ensure!(q.matches(&lit).count() == 1, crate::codes::coded("0A000", format!("COPY INTO (SELECT …): the file reference {lit} must appear once, as written")));
                 q.replacen(&lit, &format!("'{}'", crate::ext_names::as_url(&url).replace('\'', "''")), 1)
             }
             (None, Source::Path(_)) => unreachable!("a path has its reader"),
@@ -1171,7 +1171,7 @@ async fn columns_of(lake: &Lake, query: &str, positional: bool, cols: &[String],
     let df = crate::engine::sql(&crate::query::session_for(lake, query, "", None, scope).await?, query).await?;
     let given: Vec<(String, DataType)> = df.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect();
     if positional {
-        ensure!(given.len() <= cols.len(), "{} has {} columns, {table} has {}", shown_file(lake, url), given.len(), cols.len());
+        ensure!(given.len() <= cols.len(), crate::codes::coded("42804", format!("{} has {} columns, {table} has {}", shown_file(lake, url), given.len(), cols.len())));
         let names = cols[..given.len()].to_vec();
         return Ok((given, names));
     }
