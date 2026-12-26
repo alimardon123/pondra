@@ -163,7 +163,31 @@ pub(crate) fn apart(stmt: &mut Statement, here: &str) -> Result<bool> {
     walk.unnamed = 0;
     walk.writes = Some(Given { text: stmt.to_string().to_lowercase(), given: vec![], kept: 0 });
     walk.statement(stmt);
+    if let Some(w) = walk.writes.filter(|w| crate::txn::may_lock(&w.text)) {
+        let _ = crate::walk::visit_mut(stmt, &mut Locks(&w.given));
+    }
     walk.refused.map_or(Ok(true), Err)
+}
+
+/// `FOR UPDATE OF orders` names a table by its own name, which is another's too where it was given an alias: by that alias then, for
+/// the first of the FROM's that it may be, as Postgres reads it.
+struct Locks<'a>(&'a [(Vec<String>, String)]);
+
+impl VisitorMut for Locks<'_> {
+    type Break = ();
+    fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+        if q.locks.iter().any(|l| l.of.is_some()) {
+            let read = crate::txn::lock_names(q);
+            let own = |i: &Ident| self.0.iter().find(|(_, to)| *to == i.value).and_then(|(of, _)| of.last().cloned()).unwrap_or_else(|| ident(i));
+            for of in q.locks.iter_mut().filter_map(|l| l.of.as_mut()) {
+                let [part] = of.0.as_slice() else { continue };
+                if let Some(table) = part.as_ident().and_then(|p| read.iter().find(|r| own(r) == ident(p))) {
+                    *of = ObjectName::from(vec![table.clone()]);
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 impl Walk<'_> {
@@ -544,6 +568,13 @@ mod tests {
         ("SELECT s.b.*, public.b.*, count(s.b.*) FROM b, s.b WHERE s.b.l[1] = 1", "SELECT s_b.*, b.*, count(s_b.*) FROM b, s.b AS s_b WHERE s_b.l[1] = 1"),
         ("DELETE FROM b USING s.b WHERE public.b.k = s.b.k RETURNING s.b.*", "DELETE FROM b USING s.b AS s_b WHERE b.k = s_b.k RETURNING s_b.*"),
         ("SELECT * FROM b, s.b", "SELECT * FROM b, s.b AS s_b"),
+        // (a lock is the first's of the name it says)
+        ("SELECT * FROM s.b, b FOR UPDATE OF b SKIP LOCKED", "SELECT * FROM s.b AS s_b, b FOR UPDATE OF s_b SKIP LOCKED"),
+        ("SELECT * FROM b, s.b FOR UPDATE OF b", "SELECT * FROM b, s.b AS s_b FOR UPDATE OF b"),
+        (
+            "WITH n AS (SELECT a.k FROM a, (s.b JOIN b ON true) FOR UPDATE OF a FOR SHARE OF b) SELECT * FROM n",
+            "WITH n AS (SELECT a.k FROM a, (s.b AS s_b JOIN b ON true) FOR UPDATE OF a FOR SHARE OF s_b) SELECT * FROM n",
+        ),
         // (a write's table is known by the last part of its name, and so is told from another of as many parts)
         ("DELETE FROM public.b USING s.b WHERE public.b.k = s.b.k", "DELETE FROM public.b USING s.b AS s_b WHERE public.b.k = s_b.k"),
         ("DELETE FROM pondra.r.b USING pondra.s.b WHERE pondra.r.b.k = pondra.s.b.k", "DELETE FROM pondra.r.b USING pondra.s.b AS s_b WHERE pondra.r.b.k = s_b.k"),

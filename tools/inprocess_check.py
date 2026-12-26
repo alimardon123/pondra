@@ -314,6 +314,7 @@ def bucket(asked):
         def log_message(self, *_): pass
 
     served = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Bucket)
+    served.handle_error = lambda *_: None  # (a client gone midway: said from its thread as Python ends, it brings the process down)
     threading.Thread(target=served.serve_forever, daemon=True).start()
     return f"http://127.0.0.1:{served.server_port}"
 
