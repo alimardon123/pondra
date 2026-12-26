@@ -254,14 +254,19 @@ pub(crate) fn rows_for_parsed(table: &str, columns: &[String], names: &[String],
 /// The names of an INSERT's column list, or a COPY's, as the table has them: 42703 for a column it hasn't, 42701 for one named twice.
 pub(crate) fn named(table: &str, columns: &[String], names: &[String], scope: &crate::rights::Scope) -> Result<()> {
     if let Some(n) = names.iter().find(|n| !columns.contains(n)) {
-        // (its columns, unless the scope is a user's with grants: they may be ones it may not read, which no answer names)
-        let listed = if scope.whole() { format!(" (its columns: {})", columns.join(", ")) } else { String::new() };
-        return Err(crate::codes::coded("42703", format!("column \"{n}\" of relation \"{table}\" does not exist{listed}")));
+        return Err(no_column("column", n, table, columns, scope));
     }
     if let Some((_, n)) = names.iter().enumerate().find(|(i, n)| names[..*i].contains(n)) {
         return Err(crate::codes::coded("42701", format!("column \"{n}\" specified more than once")));
     }
     Ok(())
+}
+
+/// The refusal of a write that gives `name`, a `what` (a column, or a STRUCT's field) that `table` hasn't: 42703.
+pub(crate) fn no_column(what: &str, name: &str, table: &str, columns: &[String], scope: &crate::rights::Scope) -> anyhow::Error {
+    // (its columns, unless the scope is a user's with grants: they may be ones it may not read, which no answer names)
+    let listed = if scope.whole() { format!(" (its columns: {})", columns.join(", ")) } else { String::new() };
+    crate::codes::coded("42703", format!("{what} \"{name}\" of relation \"{table}\" does not exist{listed}"))
 }
 
 /// `rows_for_parsed`'s rows as a `Whole`, from the query's parse (`parsed`), its names checked first (`named`).
