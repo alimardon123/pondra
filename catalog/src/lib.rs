@@ -26,6 +26,8 @@ pub mod data_file;
 pub mod scan;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a column held in fewer bytes: `unread` and the hot columns hold it on a page too)
 pub mod narrow;
+// The processor's own instructions for the scans' shortest loops (ADR-151).
+pub mod lanes;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the parts of a table's record the rules read: every form has them)
 pub mod table_record;
 #[cfg(feature = "lake")] pub mod bridge;

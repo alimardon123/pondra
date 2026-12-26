@@ -11,6 +11,7 @@
 //! A value is compared with a constant as it is held (`compared`): the constant's place among the distances is worked out
 //! once a batch, and a row is then one comparison of one, two or four bytes, 0.1 to 0.2 ns where making the value wide and
 //! comparing that took 0.7 to 0.9.
+use crate::lanes::{ahead, mask};
 use crate::scan::Bounds;
 use datafusion::arrow::array::{make_array, Array, ArrayData, ArrayRef, ArrowNativeTypeOp, AsArray, Float64Array, UInt16Array, UInt32Array, UInt8Array};
 use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
@@ -245,50 +246,17 @@ pub fn compared(array: &ArrayRef, of: &DataType, from: Base, op: Operator, than:
 /// The one value `than` holds.
 fn first<N: Bits>(than: &ArrayRef) -> Option<i128> { Some(than.to_data().buffer::<N>(0)[0].into()) }
 
-/// How far past the rows in hand memory is asked for (`ahead`): a page, where the processor's own reading ahead stops.
-const AHEAD: usize = 4096;
-
-/// Asks for the memory `AHEAD` past `block`, 64 rows of a column a loop reads from its first row to its last: a column larger
-/// than the processor's caches is read as fast as memory gives it, where the loop waited at each page.
-#[inline(always)]
-pub fn ahead<T>(block: &[T; 64]) {
-    #[cfg(target_arch = "x86_64")]
-    for line in 0..size_of::<T>() {
-        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
-        // Safety: asking for memory reads nothing of it, and any address may be asked for.
-        unsafe { _mm_prefetch::<_MM_HINT_T0>(block.as_ptr().cast::<i8>().wrapping_add(AHEAD + 64 * line)) }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = block;
-}
-
 /// A bit for each of `held`, whether it is `from` or up to `span` past it.
 fn within<T: ArrowNativeTypeOp>(held: &[T], from: T, span: T) -> BooleanBuffer {
     // (a byte a row first, 16 rows or so a step, and then a bit of each)
     let word = |some: &[T]| {
         let mut is = [false; 64];
         is.iter_mut().zip(some).for_each(|(is, d)| *is = d.sub_wrapping(from).is_le(span));
-        bits(is)
+        mask(is)
     };
     let (blocks, rest) = held.as_chunks::<64>();
     let words: Vec<u64> = blocks.iter().inspect(|b| ahead(b)).map(|b| word(b)).chain((!rest.is_empty()).then(|| word(rest))).collect();
     BooleanBuffer::new(words.into(), 0, held.len())
-}
-
-/// A bit for each of `is`, the first the lowest.
-#[cfg(target_arch = "x86_64")]
-fn bits(is: [bool; 64]) -> u64 {
-    use std::arch::x86_64::{_mm_loadu_si128, _mm_movemask_epi8};
-    let is = is.map(|is| u8::from(is).wrapping_neg());
-    // Safety: every x86-64 processor has SSE2, and each load is of the 16 bytes it is given.
-    is.as_chunks::<16>().0.iter().rev().fold(0, |word, of| word << 16 | unsafe { _mm_movemask_epi8(_mm_loadu_si128(of.as_ptr().cast())) } as u64)
-}
-
-/// (The lowest bits of eight bytes by a multiplication.)
-#[cfg(not(target_arch = "x86_64"))]
-fn bits(is: [bool; 64]) -> u64 {
-    let is = is.map(u8::from);
-    is.as_chunks::<8>().0.iter().rev().fold(0, |word, &eight| word << 8 | u64::from_le_bytes(eight).wrapping_mul(0x0102_0408_1020_4080) >> 56)
 }
 
 #[cfg(test)]

@@ -20,6 +20,7 @@
 //! join that builds one table is asked (`CollectLeft`): its probe side is read once that is built. The plan's text is as
 //! it was (`shown`). A plan run again from the start, as a recursive query's step is each round, tells and looks up nothing.
 use crate::in_turn::Kept;
+use crate::lanes::{ahead, Eights};
 use crate::narrow::Base;
 use crate::optimize::rows;
 use crate::shown::{Runs, ShownExec};
@@ -204,7 +205,7 @@ fn among<T: ArrowNativeTypeOp + Ord + Into<i64>>(held: &[T], less: i64, bits: &[
             }
             worth -= 1;
         }
-        let whole = <&[T; 64]>::try_from(block).ok().inspect(|block| crate::narrow::ahead(block));
+        let whole = <&[T; 64]>::try_from(block).ok().inspect(|block| ahead(block));
         match (&eights, whole) {
             (Some(eights), Some(block)) => eights.look(block),
             _ => block.iter().rev().fold(0, |word, &key| word << 1 | has(key)), // (from the last row: a shift by one takes a third of one by the row's place)
@@ -215,67 +216,6 @@ fn among<T: ArrowNativeTypeOp + Ord + Into<i64>>(held: &[T], less: i64, bits: &[
         mask = &mask & also;
     }
     Kept::of(mask)
-}
-
-/// The bits as eight keys at once are looked up in them, where the processor can (AVX2): a third of the time of one after
-/// another. The keys, of four bytes or fewer, are taken as their distance past `first`, the least one that may have a bit.
-#[cfg(target_arch = "x86_64")]
-struct Eights<'a> {
-    first: u32,
-    span: u32, // (what the last one that may have a bit is past it)
-    at: u32,   // (the place of the first one's bit)
-    bits: &'a [u64],
-}
-
-#[cfg(target_arch = "x86_64")]
-impl<'a> Eights<'a> {
-    fn of<T: ArrowNativeTypeOp + Into<i64>>(less: i64, bits: &'a [u64]) -> Option<Eights<'a>> {
-        if size_of::<T>() > 4 || bits.len() > 1 << 26 || !std::arch::is_x86_feature_detected!("avx2") {
-            return None; // (a key, or a bit's place, of more than 32 bits)
-        }
-        let past = less.checked_add(bits.len() as i64 * 64)?;
-        let (first, last) = (less.max(T::MIN_TOTAL_ORDER.into()), (past - 1).min(T::MAX_TOTAL_ORDER.into()));
-        (first <= last).then(|| Eights { first: first as u32, span: (last - first) as u32, at: (first - less) as u32, bits })
-    }
-
-    /// A bit for each of 64 keys: its own, or 1 for one that has none here.
-    fn look<T: Copy + Into<i64>>(&self, keys: &[T; 64]) -> u64 {
-        // Safety: `of` makes one only where the processor has AVX2.
-        unsafe { self.avx2(keys) }
-    }
-
-    // (Plain loops and no closures: one made here has AVX2 too, so what it is given to can't take it in, and each key was a call.)
-    #[target_feature(enable = "avx2")]
-    fn avx2<T: Copy + Into<i64>>(&self, keys: &[T; 64]) -> u64 {
-        use std::arch::x86_64::*;
-        let mut past = [0u32; 64];
-        for (past, key) in past.iter_mut().zip(keys) {
-            *past = (Into::<i64>::into(*key) as u32).wrapping_sub(self.first);
-        }
-        let (span, first) = (_mm256_set1_epi32(self.span as i32), _mm256_set1_epi32(self.at as i32));
-        let (ones, low) = (_mm256_set1_epi32(-1), _mm256_set1_epi32(31));
-        let mut word = 0;
-        for (i, past) in past.as_chunks::<8>().0.iter().enumerate() {
-            // Safety: the load is of the eight it is given; a key past `span` reads nothing, and any other a half of a word of `bits`.
-            let past = unsafe { _mm256_loadu_si256(past.as_ptr().cast()) };
-            let has = _mm256_cmpeq_epi32(_mm256_min_epu32(past, span), past);
-            let at = _mm256_add_epi32(past, first);
-            let halves = unsafe { _mm256_mask_i32gather_epi32::<4>(ones, self.bits.as_ptr().cast(), _mm256_srli_epi32::<5>(at), has) };
-            let bit = _mm256_sllv_epi32(halves, _mm256_andnot_si256(at, low)); // (its bit as the sign)
-            word |= u64::from(_mm256_movemask_ps(_mm256_castsi256_ps(bit)) as u8) << (8 * i);
-        }
-        word
-    }
-}
-
-/// (No other processor has a load of eight places at once worth its time.)
-#[cfg(not(target_arch = "x86_64"))]
-enum Eights {}
-
-#[cfg(not(target_arch = "x86_64"))]
-impl Eights {
-    fn of<T>(_: i64, _: &[u64]) -> Option<Eights> { None }
-    fn look<T>(&self, _: &[T; 64]) -> u64 { match *self {} }
 }
 
 /// The keys a scan looks up, each with its column's place in the scan's batches.
@@ -558,44 +498,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// 64 keys looked up eight at a time have the bits they have one after another: those at the ends of their type and of the
-    /// bits, and those with no bit, below or past them.
-    #[test]
-    fn eight_keys_at_once_have_the_bits_they_have_alone() {
-        fn told<T: ArrowNativeTypeOp + Into<i64>>(of: impl Fn(u64) -> T) {
-            let mut dice = 7u64;
-            let mut next = || {
-                dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                dice >> 20
-            };
-            for words in [1, 3, 1000] {
-                let bits: Vec<u64> = (0..words).map(|_| next() << 32 ^ next()).collect();
-                let (least, most, span): (i64, i64, i64) = (T::MIN_TOTAL_ORDER.into(), T::MAX_TOTAL_ORDER.into(), words * 64);
-                for less in [0, 5, -5, least, least - 9, least - span + 1, least - span, most, most - 1, most - span, most + 1, 1 << 33, -(1 << 33), i64::MAX, i64::MIN] {
-                    let Some(eights) = Eights::of::<T>(less, &bits) else { continue };
-                    for round in 0..50 {
-                        // (every other round's keys lie about the bits)
-                        let keys: [T; 64] = std::array::from_fn(|_| if round % 2 == 0 { of(next()) } else { of(less.wrapping_add(next() as i64 % (2 * span) - span / 2) as u64) });
-                        let alone = |key: T| {
-                            let at = Into::<i64>::into(key).wrapping_sub(less) as usize;
-                            bits.get(at / 64).map_or(1, |word| word >> (at % 64) & 1)
-                        };
-                        let expected = keys.iter().rev().fold(0, |word, &key| word << 1 | alone(key));
-                        assert_eq!(eights.look(&keys), expected, "{words} words from {less}: {keys:?}");
-                    }
-                }
-            }
-        }
-        told(|n| n as u8);
-        told(|n| n as u16);
-        told(|n| n as u32);
-        told(|n| n as i16);
-        told(|n| n as i32);
-        #[cfg(target_arch = "x86_64")]
-        assert!(!std::arch::is_x86_feature_detected!("avx2") || Eights::of::<u32>(-5, &[1]).is_some());
-        assert!(Eights::of::<i64>(0, &[1]).is_none() && Eights::of::<u8>(300, &[1]).is_none());
     }
 
     /// Keys most rows have are let go once enough rows are looked up, keys of another kind of number at once, and bits the
