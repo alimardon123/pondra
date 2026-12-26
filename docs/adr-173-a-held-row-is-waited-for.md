@@ -38,9 +38,12 @@ A change its leader works out runs under the lake's lock, so it must not wait th
    it as a transaction of its own (`txn::alone`), which waits for the row in line and works its change out again on what was
    committed, as an `UPDATE` of a table with a key does. `lock_timeout` bounds that wait, and a loop of waits is 40P01.
 
-So a change that meets no held row runs as it did, with no request more. One that meets one is worked out once more; it would have waited or
-been refused anyway. A client's job name is one name on both ways (`change::run` asks for the transaction's mark too), so a statement
-sent again is still a duplicate.
+A row held by a write that waits for the table's gate (the change closed it before it read a row) is no reason to refuse: that write
+reads its row once the change is in.
+
+So a change that meets no held row runs as it did, with no request more. One that meets one is worked out once more. A job's name is one
+name on both ways: each asks for the other's mark, and one that waited for its own first send and is refused for what that wrote (its
+key, say) is the duplicate it is.
 
 - A change of more than 10,000 rows takes no locks and waits for none, as before (ADR-067 §3): a transaction that held one of
   its rows is refused at its `COMMIT`.

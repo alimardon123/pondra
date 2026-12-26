@@ -8065,12 +8065,20 @@ mod tests {
             assert_eq!(run("SELECT * FROM made").await, "1 4");
 
             // (a table with rows: the transaction gives them the value, and COMMIT finds no row it hasn't given it to)
-            for (other, left) in [("INSERT INTO t (id) VALUES (3)", "2"), ("UPDATE t SET c = 70 WHERE id = 2", "2"), ("DELETE FROM t WHERE id = 3", "1")] {
+            steps(&["BEGIN", "ALTER TABLE t ADD COLUMN e INT NOT NULL DEFAULT 9"]).await;
+            assert_eq!(in_session_rows(&app, "txn-1", "SELECT DISTINCT e FROM t").await.unwrap(), "9", "each row, before its COMMIT");
+            run("INSERT INTO t (id) VALUES (3)").await;
+            let e = in_session(&app, "txn-1", "COMMIT").await.expect_err("a row came");
+            assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
+            // (a change of a row it gave the value waits for its end, as Postgres's does for the ALTER: ADR-173)
+            for (other, left) in [("UPDATE t SET c = 70 WHERE id = 2", "2"), ("DELETE FROM t WHERE id = 3", "1")] {
                 steps(&["BEGIN", "ALTER TABLE t ADD COLUMN e INT NOT NULL DEFAULT 9"]).await;
-                assert_eq!(in_session_rows(&app, "txn-1", "SELECT DISTINCT e FROM t").await.unwrap(), "9", "each row, before its COMMIT");
-                run(other).await;
-                let e = in_session(&app, "txn-1", "COMMIT").await.expect_err("a row came, changed or went");
-                assert_eq!(crate::codes::of(&e), "40001", "{other}: {e:#}");
+                let ends = async {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    assert_eq!(run("SELECT count(*) FROM t WHERE c = 70 OR id = 3").await, "1", "{other}: it waits");
+                    in_session(&app, "txn-1", "ROLLBACK").await.unwrap();
+                };
+                tokio::join!(run(other), ends);
                 assert_eq!(run("SELECT count(*) FROM t").await, left, "{other}");
             }
             assert_eq!(run("SELECT * FROM t").await, "2 70 8", "nothing of it landed");
@@ -22051,6 +22059,40 @@ mod tests {
         .await
     }
 
+    /// A job sent again while its first send waits for a row is done once, whichever of the two goes in, by its leader or as a
+    /// transaction of its own (ADR-173).
+    #[tokio::test]
+    async fn a_job_sent_again_while_it_waits_is_done_once() {
+        async {
+            let (app, marks) = lake_app().await;
+            let (app, node) = (&app, &crate::auth::Principal::node());
+            let ask = |session: &'static str, sql: &'static str| async move { in_session_rows(app, session, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) };
+            let send = |sql: &'static str, job: &'static str| async move { crate::write::on_node(app, crate::write::parse(sql).unwrap(), Some(job.into()), node).await.unwrap_or_else(|e| panic!("{job}: {e:#}"))["duplicate"] == true };
+            let alone = |sql: &'static str, job: &'static str| async move { crate::txn::alone(app, sql, crate::write::parse(sql).unwrap(), Some(job.into()), false, node).await.unwrap_or_else(|e| panic!("{job}: {e:#}"))["duplicate"] == true };
+            ask("a", "CREATE TABLE t (id BIGINT, v BIGINT)").await;
+            ask("a", "INSERT INTO t VALUES (1, 0)").await;
+            const ADDS: &str = "UPDATE t SET v = v + 10 WHERE id = 1";
+            ask("a", "BEGIN").await;
+            ask("a", "UPDATE t SET v = v + 1 WHERE id = 1").await;
+            let ends = async {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                ask("a", "COMMIT").await
+            };
+            let (one, two, _) = tokio::join!(send(ADDS, "both"), send(ADDS, "both"), ends);
+            assert_eq!((one ^ two, ask("a", "SELECT v FROM t").await), (true, "11".into()), "one of them is the duplicate");
+            // (one refused for a held row that the other went in before, and the other way round; a name of ours too)
+            for (job, v) in [("led", "21"), ("auto-led", "31")] {
+                assert_eq!((send(ADDS, job).await, alone(ADDS, job).await, ask("a", "SELECT v FROM t").await), (false, true, v.into()), "{job}");
+            }
+            for (job, v) in [("alone", "41"), ("auto-alone", "51")] {
+                assert_eq!((alone(ADDS, job).await, send(ADDS, job).await, ask("a", "SELECT v FROM t").await), (false, true, v.into()), "{job}");
+            }
+            assert_eq!(crate::locks::count(&app.lake), 0, "every lock is let go");
+            marks.abort();
+        }
+        .await
+    }
+
     /// A row that a transaction changed or locked is waited for by any other write of it, whatever its table is: one with a UNIQUE, one
     /// without a key, both; from a transaction and from outside one. The writer works its change out again on what was committed, so none is
     /// lost and none refused (ADR-173, invariant 649).
@@ -22861,10 +22903,10 @@ mod tests {
         .await
     }
 
-    /// A READ COMMITTED transaction's statement that took no locks (an INSERT into a table without a key, one that found no row,
-    /// any on an enforced UNIQUE) holds no row that a later one read to the commit it read at itself: another session's change
-    /// of that row between them is one the later statement saw, and COMMIT takes it (12-22: 40001). A row both changed is held
-    /// to the first's, so no update is lost, and a REPEATABLE READ transaction reads as its BEGIN did.
+    /// A READ COMMITTED transaction's statement that took no locks (an INSERT into a table without a key, one that found no row)
+    /// holds no row that a later one read to the commit it read at itself: another session's change of that row between them is one
+    /// the later statement saw, and COMMIT takes it (12-22: 40001). A row that more were changed with than are locked is held
+    /// to that statement's read, so no update is lost, and a REPEATABLE READ transaction reads as its BEGIN did.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_row_read_after_another_sessions_change_is_no_conflict_whatever_ran_before() {
         async {
@@ -22881,7 +22923,6 @@ mod tests {
                 ("CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)", "BEGIN", "DELETE FROM t WHERE id = 77", Ok("21")),
                 ("CREATE TABLE t (id BIGINT UNIQUE, v BIGINT)", "BEGIN", "UPDATE t SET v = 0 WHERE id = 3", Ok("21")),
                 ("CREATE TABLE t (id BIGINT UNIQUE, v BIGINT)", "BEGIN", "INSERT INTO t VALUES (9, 9)", Ok("21")),
-                ("CREATE TABLE t (id BIGINT UNIQUE, v BIGINT)", "BEGIN", "UPDATE t SET v = v + 100 WHERE id = 2", Err("20")),
                 ("CREATE TABLE t (id BIGINT, v BIGINT)", "BEGIN ISOLATION LEVEL REPEATABLE READ", "INSERT INTO t VALUES (9, 9)", Err("20")),
                 // (more rows than are locked or named, `LOCK_MAX`: the row is held to that statement where it changed it, and not where it didn't)
                 ("CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)", "BEGIN", "INSERT INTO t SELECT value + 10, 0 FROM generate_series(1, 10001) AS g(value)", Ok("21")),

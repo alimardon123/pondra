@@ -6779,7 +6779,7 @@ where
     let caller = crate::temp::current();
     let own = caller.is_none().then(|| crate::temp::Owned::script(&app.lake, "")).flatten(); // (a session of its own, which no client names)
     let s = caller.clone().or_else(|| own.as_ref().map(|o| o.named().name)).context(NO_SESSION)?;
-    let job = job.map(|j| as_job(&j));
+    let (named, job) = (job.clone(), job.map(|j| as_job(&j)));
     let run = async {
         let mut tries = 0;
         let moved = crate::temp::peek(&s, |x| Some(x.moved.clone())).unwrap_or_default();
@@ -6806,7 +6806,14 @@ where
                     Some((at, s.clone(), id))
                 });
                 let _busy = Busy { of, begun: false, left: false }; // (left halfway, the transaction begun here is rolled back: `Ends`)
-                began(Some(ends.id.clone()), body()).await?
+                match began(Some(ends.id.clone()), body()).await {
+                    // (sent twice, the second waited for the first's rows, and meets what it did, its key say: it is done)
+                    Err(e) => match &named {
+                        Some(j) if committed(&app.lake, j, "").await? => return Ok(None),
+                        _ => return Err(e),
+                    },
+                    out => out?,
+                }
             };
             let sent = match commit(app, &s).await {
                 Ok((tag, warning, _)) if tag == "ROLLBACK" || warning.as_deref() == Some(crate::rules::txn::NONE_OPEN) => {
@@ -7039,6 +7046,12 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
     let own_mark = c.job.as_ref().filter(|j| !rows_alone || named(j)).map(|j| format!("txn:{j}:"));
     if let Some(p) = &own_mark {
         if lake.cat.get::<u64>(&producer_key(p)).await?.is_some() {
+            return Ok(j!({"committed": true, "duplicate": true}));
+        }
+    }
+    // (or sent again, and carried out by the leader as a change: the first, refused for a held row, comes here once it had its locks)
+    if let Some(j) = c.job.as_ref().filter(|_| rows_alone).and_then(|j| j.strip_prefix("job-")) {
+        if crate::write::sent(lake, j).await? {
             return Ok(j!({"committed": true, "duplicate": true}));
         }
     }

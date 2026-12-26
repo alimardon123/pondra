@@ -854,11 +854,15 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
     };
     // (a retried job is answered before anything is read: its own change is in, so a DELETE sent again would find no row and
     // say 0, an INSERT meet its own keys, and a table changed since refuse what is done)
-    // (by a transaction of its own too, where it waited for a row: `write::by_leader`)
-    if !job.is_empty() && (crate::write::sent(lake, job).await? || crate::store::client_named(job) && crate::txn::committed(lake, job, "").await?) {
+    // (by a transaction of its own too, where it waited for a row: `write::by_leader`; its mark is its table's where no client named the job)
+    let named = crate::store::client_named(job);
+    if !job.is_empty() && (crate::write::sent(lake, job).await? || named && crate::txn::committed(lake, job, "").await?) {
         return Ok(j!({"duplicate": true}));
     }
     let (other, table) = crate::ddl::resolve(lake, &stmt.table()).await?;
+    if !job.is_empty() && !named && WAITS.try_with(|w| *w).unwrap_or(false) && crate::txn::committed(lake, job, &table).await? {
+        return Ok(j!({"duplicate": true}));
+    }
     if let Some(other) = other {
         let name = lake.attached.read().unwrap().iter().find(|(_, o)| std::sync::Arc::ptr_eq(o, &other)).map(|(n, _)| n.clone());
         bail!(crate::codes::coded("0A000", format!("{} is in attached lake {}: UPDATE, DELETE and MERGE run on that lake's own node for now (pondra {}); INSERT works from here",
