@@ -869,16 +869,38 @@ enum Half {
     Second(DataType),
 }
 
-/// `sum`, the query's own over values of this type, as two functions, one over the other's answers: a grouping put below the query's
-/// (`eager.rs`) adds up rows that a join above it may drop, so a BIGINT's sum there is no refusal yet, however big. A DECIMAL's are
-/// `sum` both times, but for one whose sum has 38 digits: that is refused past them, so it stays above the join. None for another's sum.
-pub(crate) fn in_two(sum: &Arc<AggregateUDF>, of: &DataType) -> Option<[Arc<AggregateUDF>; 2]> {
-    let checked = sum.inner().downcast_ref::<CheckedSum>().filter(|s| s.half.is_none())?;
+/// `sum`, the query's own over `arg`, as two functions, one over the other's answers: a grouping put below the query's (`eager.rs`)
+/// adds up rows that a join above it may drop, so a BIGINT's sum there is no refusal yet, however big. A DECIMAL's are `sum` both
+/// times: the first is refused past 38 digits, so one that ten million rows of its greatest value (`reach`) could bring there stays
+/// above the join. None for that, and for another's sum.
+pub(crate) fn in_two(sum: &Arc<AggregateUDF>, arg: &Expr, schema: &DFSchema) -> Result<Option<[Arc<AggregateUDF>; 2]>> {
+    let Some(checked) = sum.inner().downcast_ref::<CheckedSum>().filter(|s| s.half.is_none()) else { return Ok(None) };
     let half = |half| Arc::new(AggregateUDF::new_from_impl(CheckedSum { half: Some(half), ..checked.clone() }));
-    Some(match of {
-        DataType::Int64 | DataType::UInt64 => [half(Half::First), half(Half::Second(of.clone()))],
-        DataType::Decimal128(..) if matches!(sum.return_type(std::slice::from_ref(of)), Ok(DataType::Decimal128(38, _)) | Err(_)) => return None,
-        _ => [sum.clone(), sum.clone()],
+    Ok(match arg.get_type(schema)? {
+        of @ (DataType::Int64 | DataType::UInt64) => Some([half(Half::First), half(Half::Second(of))]),
+        DataType::Decimal128(_, s) if reach(arg, schema) * 10f64.powi(s.into()) * 1e7 > MOST as f64 => None,
+        _ => Some([sum.clone(), sum.clone()]),
+    })
+}
+
+/// No value of `e` is greater, whatever its sign: what its literals and its columns' types say. (A product's type says 38 digits long
+/// before its values have them: `price * (1.00 - discount)` of two DECIMAL(15, 2) has 31 at the most.)
+fn reach(e: &Expr, schema: &DFSchema) -> f64 {
+    let product = |a: &Expr, b: &Expr| reach(a, schema) * reach(b, schema);
+    let made = match e {
+        Expr::Alias(a) => return reach(&a.expr, schema),
+        Expr::Literal(ScalarValue::Decimal128(Some(x), _, s), _) => x.unsigned_abs() as f64 / 10f64.powi((*s).into()),
+        Expr::Cast(c) => reach(&c.expr, schema),
+        Expr::BinaryExpr(b) if matches!(b.op, Operator::Plus | Operator::Minus) => reach(&b.left, schema) + reach(&b.right, schema),
+        Expr::BinaryExpr(b) if b.op == Operator::Multiply => product(&b.left, &b.right),
+        Expr::ScalarFunction(f) if f.name() == crate::multiply::NAME => product(&f.args[0], &f.args[1]),
+        Expr::Case(c) => c.when_then_expr.iter().map(|(_, x)| x).chain(&c.else_expr).map(|x| reach(x, schema)).fold(0.0, f64::max),
+        _ => f64::INFINITY,
+    };
+    made.min(match e.get_type(schema) {
+        Ok(DataType::Decimal128(p, s)) => 10f64.powi(i32::from(p) - i32::from(s)),
+        Ok(t) => bounds(&t).map_or(f64::INFINITY, |(least, most)| least.unsigned_abs().max(most.unsigned_abs()) as f64),
+        Err(_) => f64::INFINITY,
     })
 }
 

@@ -103,7 +103,7 @@ fn part(e: &Expr, schema: &DFSchema) -> Result<Option<Part>> {
     let of = arg.get_type(schema)?;
     let whole = of.is_integer() && crate::fvar::is_whole(&of);
     Ok(match func.name() {
-        "sum" if !of.is_floating() => crate::checked::in_two(func, &of).map(|sums| Part::Twice(sums, arg)),
+        "sum" if !of.is_floating() => crate::checked::in_two(func, &arg, schema)?.map(|sums| Part::Twice(sums, arg)),
         "min" | "max" => Some(Part::Twice([func.clone(), func.clone()], arg)),
         "count" => Some(Part::Count(arg)),
         "avg" if whole => Some(Part::Avg(arg)),
@@ -480,6 +480,25 @@ mod tests {
             let (got, want) = (said(&with).await, said(&without).await);
             assert_eq!(got, want, "{sql}");
             assert_eq!(got.err().map(|(code, _)| code), refused.then(|| "22003".to_string()), "{sql}");
+        }
+        Ok(())
+    }
+
+    /// A DECIMAL's sum goes below the join where no table's rows bring it past 38 digits, by its literals and its columns' types: a
+    /// price's by its discount does, though the product's type has 38 digits. A DECIMAL(38, 18)'s own doesn't: two rows can.
+    #[tokio::test]
+    async fn a_decimals_sum_goes_below_where_38_digits_hold_it() -> Result<()> {
+        let ctx = session(true).await?;
+        for sql in [
+            "CREATE TABLE sold AS SELECT v % 7 AS item, CAST(v % 50 AS INT) AS n, CAST(v AS DECIMAL(15, 2)) AS price, CAST(0.05 AS DECIMAL(15, 2)) AS off, CAST(v AS DECIMAL(38, 18)) AS wide FROM generate_series(1, 1000) AS t(v)",
+            "CREATE TABLE named AS SELECT v AS id, 'brand ' || v AS brand, 'class ' || v AS class FROM generate_series(0, 9) AS t(v)",
+        ] {
+            ctx.sql(sql).await?.collect().await?;
+        }
+        for (what, below) in [("price", true), ("price * (1 - off)", true), ("CASE WHEN n > 3 THEN price * n * (1 - off) ELSE 0 END", false), ("CASE WHEN n > 3 THEN price * (1 - off) ELSE 0 END", true), ("wide", false), ("wide * off", false), ("price * (1 - off) * (1 + off)", false)] {
+            let sql = format!("SELECT brand, class, sum({what}) FROM sold, named WHERE item = id GROUP BY brand, class");
+            let plan = ctx.sql(&sql).await?.into_optimized_plan()?.display_indent().to_string();
+            assert_eq!(plan.contains("__eager_0"), below, "{what}: {plan}");
         }
         Ok(())
     }
