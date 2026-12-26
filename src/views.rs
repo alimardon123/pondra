@@ -1515,11 +1515,26 @@ fn keys_repeat(plan: &LogicalPlan, keys: usize) -> bool {
 pub(crate) async fn finished(lake: &Lake, ctx: &datafusion::prelude::SessionContext, sql: &str, plan: &LogicalPlan, scope: &crate::rights::Scope) -> Result<Option<(String, LogicalPlan, crate::finish::Finish, bool)>> {
     let names: Vec<String> = plan.schema().fields().iter().map(|f| f.name().clone()).collect();
     let aggregates = ctx.state().aggregate_functions().keys().cloned().collect();
-    let Some(mut split) = crate::finish::split(sql, &names, &aggregates, true)? else { return Ok(None) };
+    use datafusion::sql::sqlparser::ast;
+    // (which column of its FROM a name of the query is)
+    let from = top_aggregate(plan).map(|a| a.inputs()[0].schema().clone());
+    let place = |e: &ast::Expr| {
+        let part = crate::finish::name;
+        let (table, column) = match e {
+            ast::Expr::Identifier(i) => (None, part(i)),
+            ast::Expr::CompoundIdentifier(p) => {
+                let (column, table) = p.split_last()?;
+                (Some(crate::query::table_ref(&table.iter().map(part).collect::<Vec<_>>().join("."))), part(column))
+            }
+            _ => return None,
+        };
+        from.as_ref()?.index_of_column_by_name(table.as_ref(), &column)
+    };
+    let Some(mut split) = crate::finish::split(sql, &names, &aggregates, true, &place)? else { return Ok(None) };
     // (an average or a variance kept as its query's own state needs the lake's format 7, which a node from before can't
     // merge: while one runs, the view keeps a sum and a count, or moments, as before, and answers as views did then)
     if split.parts && crate::format::require(lake, crate::fvar::PARTS_FORMAT, "a materialized view that keeps avg, var or stddev as its query's own state").await.is_err() {
-        split = crate::finish::split(sql, &names, &aggregates, false)?.context("the view's query, split again")?;
+        split = crate::finish::split(sql, &names, &aggregates, false, &place)?.context("the view's query, split again")?;
     }
     let planned = crate::sys::planned(&split.partial)?;
     let partial = crate::engine::sql(&session_for(lake, &planned, "", None, scope).await?, &planned).await?.logical_plan().clone();
@@ -3728,10 +3743,12 @@ pub(crate) fn merges(plan: &LogicalPlan, up: Option<(&str, &TableMeta)>) -> Resu
     let plain = "an aggregating view must be a plain SELECT … GROUP BY (no HAVING, ORDER BY or LIMIT)";
     let LogicalPlan::Projection(p) = plan else { bail!(plain) };
     ensure!(matches!(p.input.as_ref(), LogicalPlan::Aggregate(_)), plain);
+    let mut shown = std::collections::HashSet::new();
     for (e, f) in p.expr.iter().zip(plan.schema().fields()) {
         let Expr::Column(c) = e.clone().unalias_nested().data else { bail!("column {} must be a group key or one aggregate: {e}", f.name()) };
         let i = agg.schema.index_of_column(&c)?;
         if i < agg.group_expr.len() {
+            shown.insert(i);
             if let Some((source, m)) = up {
                 ensure!(of_keys(&agg.group_expr[i], m), rollup(source, m)); // (a rollup's keys are its source's)
             }
@@ -3773,6 +3790,12 @@ pub(crate) fn merges(plan: &LogicalPlan, up: Option<(&str, &TableMeta)>) -> Resu
         merge.insert(f.name().clone(), m.to_string());
     }
     ensure!(!key.is_empty(), coded("42P17", "an aggregating view needs GROUP BY columns in its SELECT"));
+    // (a key the table wouldn't hold would make its groups one: only a column its keys determine, the planner's own, may be missing)
+    let named: Vec<String> = shown.iter().map(|i| agg.group_expr[*i].schema_name().to_string()).collect();
+    let implied = datafusion::common::get_target_functional_dependencies(agg.input.schema(), &named).unwrap_or_default();
+    if let Some((_, e)) = agg.group_expr.iter().enumerate().find(|(i, e)| !shown.contains(i) && !matches!(e, Expr::Column(c) if agg.input.schema().index_of_column(c).is_ok_and(|i| implied.contains(&i)))) {
+        bail!("GROUP BY's key {e} must be among the view's columns");
+    }
     Ok((key, merge))
 }
 
