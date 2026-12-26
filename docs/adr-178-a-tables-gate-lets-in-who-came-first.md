@@ -24,8 +24,11 @@ Closers and the appenders that find a table closed are numbered as they come.
   next closer.
 - **A closer waits for the appenders that came before it**, as it waits for the appends in flight, and no longer.
 - **Both are told**, by who opens and by who leaves. The look every 50 ms stays for what tells no one, a lease that lapsed.
+- **A `COMMIT` lets who waits at the gate by before it takes its turn of the lake's lock** (`locks::let_by`). In its turn it would wait
+  for them, and for the flush they wait for, with every other table's `COMMIT`s behind it.
 
-So each side waits for one turn of the other, never more. A closer holds its table's gate once: a second close by the same writer would
+So each side waits for one turn of the other, never more. The 5 seconds after which a closer gives up (40001) count once no closer that came
+before it is left: that one's flush may take as long as the store does. A closer holds its table's gate once: a second close by the same writer would
 wait for appenders that wait for its first (`change::run_once`'s second try keeps the gate it has).
 
 ## Measured
