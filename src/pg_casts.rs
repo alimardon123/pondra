@@ -640,7 +640,7 @@ fn names_a_type_with(sql: &str, first_looks: bool) -> bool {
     if CONSTANT.is_match(code) {
         return true;
     }
-    static NAMED: LazyLock<regex::Regex> = LazyLock::new(|| crate::text::look(r#"(?i)(?:::|\bas)\s*"?([a-z_][a-z0-9_]*)"?\s*(?:[.]\s*"?([a-z_][a-z0-9_]*))?|\b(?:enum_(?:range|first|last)|pg_typeof)\s*\("#));
+    static NAMED: LazyLock<regex::Regex> = LazyLock::new(|| crate::text::look(r#"(?i)(?:::|\bas)\s*"?([^\W\d]\w*)"?\s*(?:[.]\s*"?([^\W\d]\w*))?|\b(?:enum_(?:range|first|last)|pg_typeof)\s*\("#));
     const BUILT_IN: &[&str] = &["int", "integer", "bigint", "smallint", "tinyint", "int2", "int4", "int8", "hugeint", "ubigint", "uinteger", "usmallint", "utinyint", "float", "float4",
         "float8", "real", "double", "decimal", "numeric", "dec", "text", "varchar", "char", "character", "string", "bpchar", "bool", "boolean", "date", "time", "timestamp", "timestamptz",
         "datetime", "interval", "json", "jsonb", "uuid", "bytea", "blob", "binary", "varbinary", "bytes", "regclass", "regtype", "regproc", "regnamespace", "oid", "name", "variant", "bit"];

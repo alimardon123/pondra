@@ -2,7 +2,7 @@
 
 ```
 python/   the Python client (pure Python, HTTP + Arrow; `local()` starts a node): `client.py`, frames
-          (`frame.py`, Polars' names), `spark/` (PySpark's names), `worker.py` (a node's warm
+          (`frame.py`, Polars' names), `statements.py` (a method a statement, from `tools/statement_verbs.json`), `spark/` (PySpark's names), `worker.py` (a node's warm
           Python worker: functions' batches and procedures' calls, ADR-027), `plpy.py` (PL/Python's
           `plpy`), `magic.py` (`%%sql`), `__main__.py` (`python -m pondra`, and `--add-to-path`),
           `inprocess.py` (`pondra.open()` over the library), `dbapi.py` (PEP 249 over `connect()`),
