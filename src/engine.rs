@@ -927,9 +927,11 @@ async fn planned_as(state: &datafusion::execution::SessionState, sql: &str, tree
         Err(refused) if rows && crate::whole_rows::refused(&refused.to_string()) => {
             let mut stmt = whole(read().0)??;
             match crate::whole_rows::written(state, &mut stmt, &refused.to_string()).await {
-                true => match state.statement_to_plan(stmt).await {
+                // (what is written may be refused for what a query's other readings mend: a VALUES of two types, two columns of
+                // one name; and the first refusal is the one given)
+                true => match state.statement_to_plan(stmt.clone()).await {
                     Ok(plan) => Ok(plan),
-                    Err(_) => Err(refused), // (the first refusal is the one given)
+                    Err(_) => probed(state, &stmt.to_string()).await.map_err(|_| refused),
                 },
                 false => Err(refused),
             }
