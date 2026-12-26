@@ -907,7 +907,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
         }
         Ddl::DropTable { name, if_exists, purge, made_by } => drop_table(lake, &name, if_exists, purge, made_by.as_deref(), &[], &by.user()).await,
         Ddl::Undrop { name } => undrop(lake, &new_name(lake, &name).await?, by).await,
-        Ddl::UndropKept { kind, name } if kind == "database" => undrop_database(lake, &name.to_lowercase(), by).await,
+        Ddl::UndropKept { kind, name } if kind == "database" => undrop_database(lake, &crate::text::database(&name), by).await,
         Ddl::UndropKept { kind, name } => crate::undrop::undrop(lake, &kind, &crate::undrop::named(lake, &kind, &name).await?, by).await,
         Ddl::Clone { name, from } => clone(lake, &new_name(lake, &name).await?, &from).await,
         Ddl::CreateView { name, sql, replace, facts, text, about } => create_view(lake, &name, sql, replace, false, facts, text, about, &by.scope).await,
@@ -1407,7 +1407,7 @@ pub async fn attach_found(home: &Lake, folder: &str) -> Vec<String> {
     });
     let mut found = vec![];
     for (name, dir) in lakes {
-        let (name, Ok(dir)) = (name.to_lowercase(), full(&dir)) else { continue };
+        let (name, Ok(dir)) = (crate::text::database(&name), full(&dir)) else { continue };
         let taken = dir == home.url || check(&name).is_err() || name == lake_name(home)
             || home.attached.read().unwrap().iter().any(|(n, _)| *n == name)
             || !matches!(home.cat.get::<Attachment>(&attachment_key(&name)).await, Ok(None))
@@ -2485,6 +2485,7 @@ async fn clone(lake: &Lake, name: &str, from: &str) -> Result<Value> {
             // (its checks are its own: counted under ids of their own, its whole-table rules' totals from the rows it starts with,
             // which are t's now, none coming)
             m.expect.iter_mut().for_each(|e| e.id = uuid::Uuid::new_v4().to_string());
+            m.unproven.iter_mut().for_each(|(_, id)| *id = uuid::Uuid::new_v4().to_string()); // (a VALIDATE under way on the source never takes the clone's marks for its own)
             let rows = m.to_rules()?.schema;
             for e in &m.expect {
                 puts.extend(crate::views::rule_table(lake, e, &rows, Some(&from)).await?);
@@ -3986,7 +3987,8 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
             m.cluster.retain(|c| *c != stored);
             m.merge.remove(&stored);
             crate::constraints::without_column(m, &stored); // (its UNIQUE and the facts naming it go with it, as in Postgres)
-            m.checks.retain(|(_, condition)| !crate::rules::alter::check_reads(condition, column)); // (and its checks)
+            m.checks.retain(|(_, condition)| !crate::rules::alter::check_reads(condition, column)); // (and its checks, with the marks of those said NOT VALID)
+            m.unproven.retain(|(check, _)| m.checks.iter().any(|(name, _)| name == check));
             m.expect.retain(|e| !crate::rules::alter::check_reads(&e.check, column));
             m.drop_column(&stored);
             j!({"dropped": column})
