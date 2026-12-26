@@ -930,6 +930,15 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
             refused.push(format!("this database was cloned without {}, which these files use: pondra ci init (by an admin) lets CI clone it, then run this job again", named.join(", ")));
         }
     }
+    // (each attachment here by name: true while it waits, a branch's copy not yet bound. One a limited clone left out is absent:
+    // its print is the last apply's still, and it is attached again)
+    let mut attachments: HashMap<String, bool> = HashMap::new();
+    for (n, a) in crate::ddl::ATTACHMENTS.all(&lake.cat).await? {
+        attachments.insert(n, a.waiting);
+    }
+    for (n, a) in crate::ext::ATTACHED.all(&lake.cat).await? {
+        attachments.insert(n, a.waiting);
+    }
     let pending: Vec<&Due> = due.iter().filter(|d| d.was.is_none()).collect(); // (a rename is recorded, not run: not pending)
     let print = |sql: &str| fingerprint(sql, &HashMap::new(), &BTreeMap::new());
     let mut together: Vec<&Declared> = vec![]; // (views that change while others keep rows made from them, and all that follow them)
@@ -945,10 +954,10 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
             // (grants, secrets and attachments aren't read back: compared with what the last apply made)
             match (d.kind.word(), mine.get(&k)) {
                 ("grant", Some(_)) => continue,
-                ("attach", Some((was, _))) if *was == d.print => continue,
+                ("attach", Some((was, _))) if *was == d.print && attachments.get(&d.name) == Some(&false) => continue,
                 ("secret", Some((was, _))) if *was == d.print && here.contains(&d.name) => continue,
-                ("attach", Some(_)) => {
-                    steps.push(step("~", "replaced", vec![d.kind.drop(&d.name), d.sql.clone()]));
+                ("attach", Some(_)) if attachments.contains_key(&d.name) => {
+                    steps.push(step("~", "replaced", vec![d.kind.drop(&d.name), d.sql.clone()])); // (changed, or waiting to be bound)
                     continue;
                 }
                 _ => {}

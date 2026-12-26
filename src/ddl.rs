@@ -120,6 +120,9 @@ pub struct StoredView {
     pub questions: Vec<crate::questions::Question>,
 }
 
+/// Every lake attachment's record, by its name (`a/`): the one way to read them (`records::Of`).
+pub const ATTACHMENTS: Of<Attachment> = Of::new("a/");
+
 /// Another lake, attached in SQL (`ATTACH 'dir' AS name`): every node attaches it.
 pub fn attachment_key(n: &str) -> String { format!("a/{n}") }
 
@@ -141,6 +144,9 @@ pub struct Attachment {
     /// `agent::keep`), kept here, by this lake's leader: the branch's catalog is its own node's to write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<crate::branch::Agent>,
+    /// A branch's copy of its base's attachment, not yet bound here (`branch::copied`): it opens nothing until bound.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
 }
 
 pub use crate::naming::{check, lake_name}; // (the catalog's: a lake's objects' names are its folders')
@@ -425,6 +431,9 @@ async fn attached(lake: &Lake, l: &str) -> Result<Option<Arc<Lake>>> {
     if let Some(a) = lake.cat.get::<Attachment>(&attachment_key(l)).await? {
         if let Some(m) = &a.at {
             return Err(crate::attach_at::refused(l, m)); // (no lake of its own: its tables are read by name, `query::session_reading`)
+        }
+        if a.waiting {
+            return Err(crate::branch::waits(l)); // (its base's, not bound here: nothing is attached at all, so it is refused at once)
         }
         openable(&lake.url, &a.dir)?; // (said to whoever named it, not only once on the node's log: 11-03 audit L4)
         for _ in 0..50 {
@@ -928,7 +937,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
         }
         Ddl::DropView { name, if_exists } => Ok(drop_view(lake, &name, if_exists, Removal::User(&by.user())).await?.0),
         Ddl::Attach { name, dir, read_only, endpoint } => {
-            let had = lake.cat.get::<Attachment>(&attachment_key(&name)).await?;
+            let had = lake.cat.get::<Attachment>(&attachment_key(&name)).await?.filter(|a| !a.waiting); // (a waiting copy is replaced: ATTACH binds it)
             if !(had.is_some() && name.eq_ignore_ascii_case(EXTENSIONS_SCHEMA)) {
                 attachable(lake, &name, false).await?; // (one attached before the name was kept answers as it did)
             }
@@ -957,7 +966,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
                     lake_dir(&dir, &lake.node).await?
                 }
             };
-            lake.cat.commit(vec![(attachment_key(&name), json(&Attachment { object_id: Default::default(), dir: dir.clone(), read_only, endpoint, at: None, agent: None }))], &[]).await?;
+            lake.cat.commit(vec![(attachment_key(&name), json(&Attachment { object_id: Default::default(), dir: dir.clone(), read_only, endpoint, at: None, agent: None, waiting: false }))], &[]).await?;
             Ok(match (created, read_only) {
                 (true, _) => j!({"attached": name, "dir": dir, "created": true}),
                 (false, true) => j!({"attached": name, "dir": dir, "read_only": true}),
@@ -1083,7 +1092,9 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
         Ddl::AttachOutside { name, url, kind, options, connection } => {
             not_system(&name, "attach it under another name")?;
             ensure!(!has_schema(lake, &name).await?, crate::codes::coded("42710", format!("a schema here is called {name}: attach under another name")));
-            ensure!(lake.cat.get::<Attachment>(&attachment_key(&name)).await?.is_none(), crate::codes::coded("42710", format!("{name} is an attached lake: attach under another name")));
+            if let Some(a) = lake.cat.get::<Attachment>(&attachment_key(&name)).await? {
+                return Err(if a.waiting { crate::branch::waits(&name) } else { crate::codes::coded("42710", format!("{name} is an attached lake: attach under another name")) });
+            }
             match connection {
                 Some(c) => crate::ext::attach_connection(lake, &name, &c, &by.scope).await,
                 None => crate::ext::attach(lake, &name, &url, &kind, options, &by.scope).await,
@@ -1466,8 +1477,8 @@ pub async fn sync(lake: &Lake, follow: bool) -> Result<()> {
     let listed = lake.cat.scan::<Attachment>("a/", "a0").await?;
     for (key, a) in &listed {
         let name = &key[2..];
-        if a.at.is_some() || lake.attached.read().unwrap().iter().any(|(n, _)| n == name) {
-            continue; // (a database at a moment opens nothing: `attach_at.rs`)
+        if a.at.is_some() || a.waiting || lake.attached.read().unwrap().iter().any(|(n, _)| n == name) {
+            continue; // (a database at a moment opens nothing: `attach_at.rs`; a branch's copy waits to be bound: `branch::copied`)
         }
         if let Err(e) = openable(&lake.url, &a.dir) {
             let seen = format!("{key}={}", a.dir);
@@ -6345,7 +6356,7 @@ mod tests {
         assert!(said.contains("a schema here is called extensions"), "{said}");
         // An attachment made before the name was kept: the identical re-ATTACH answers unchanged.
         let made = full(&dir)?;
-        lake.cat.commit(vec![(attachment_key(EXTENSIONS_SCHEMA), json(&Attachment { object_id: Default::default(), dir: made, read_only: false, endpoint: None, at: None, agent: None }))], &[]).await?;
+        lake.cat.commit(vec![(attachment_key(EXTENSIONS_SCHEMA), json(&Attachment { object_id: Default::default(), dir: made, read_only: false, endpoint: None, at: None, agent: None, waiting: false }))], &[]).await?;
         let out = apply(&lake, ddl(&format!("ATTACH '{dir}' AS extensions")), &node).await?;
         assert_eq!(out["unchanged"], true, "{out}");
         Ok(())

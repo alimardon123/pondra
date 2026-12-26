@@ -823,6 +823,32 @@ pub async fn seal_keys(lake: &Lake) -> Result<()> {
 /// its own branches), the base's files listed where they are, its log tail copied, and the
 /// counters (commits, segments, row ids) carried on, so rows keep their `_row_id` and `_version`
 /// and what the branch writes numbers after them.
+/// The refusal for an outside entry a branch copied from its base and hasn't bound here (`copied`): it names the fix (55000).
+pub fn waits(name: &str) -> anyhow::Error {
+    crate::codes::coded("55000", format!("{name} waits in this branch, as it was its base's: bind it here ([branch] attach.{name} in pondra.toml, or CREATE OR REPLACE CONNECTION {name} … / ATTACH … AS {name})"))
+}
+
+/// The copy `make` writes of an outside entry (`cn/`, `a/`, `o/`, `f/`), and whether it waits. A branch's own copy of its
+/// base's entry waits, so nothing reaches outside through it until this branch binds it. Not marked: an agent's branch (made
+/// for its user: `marks` is false), an attachment at a moment (it has no lake of its own), and an attachment over a
+/// connection, which waits with the connection (`ext::read_attached`). Read as JSON: the four kinds' types are their own
+/// modules', which a branch doesn't depend on.
+pub(crate) fn copied(key: &str, v: &[u8], marks: bool) -> Result<(Vec<u8>, bool)> {
+    let mut e: Value = serde_json::from_slice(v)?;
+    let held = |field: &str| e.get(field).is_some_and(|x| !x.is_null());
+    let marked = marks && match key.split('/').next().unwrap_or_default() {
+        "cn" | "f" => true,
+        "a" => !held("at"),
+        "o" => !held("connection"),
+        _ => false,
+    };
+    if !marked {
+        return Ok((v.to_vec(), false));
+    }
+    e["waiting"] = true.into();
+    Ok((json(&e), true))
+}
+
 pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<Value> {
     if let Some(b) = lake.cat.get::<Bases>(BASES).await? {
         if b.base != m.base {
@@ -877,7 +903,7 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
         };
         Some(crate::rules::whole::tables_of(&rules)) // (one that won't read fails below)
     }).flatten().collect();
-    let (mut tables, mut tiered, mut marks, mut loose) = (0, end, BTreeMap::new(), vec![]);
+    let (mut tables, mut tiered, mut marks, mut loose, mut waiting) = (0, end, BTreeMap::new(), vec![], vec![]);
     for (k, v) in &snap {
         let (prefix, name) = k.split_once('/').map_or((k.as_str(), ""), |(p, n)| (p, n));
         match prefix {
@@ -897,6 +923,13 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
             "ld" if !m.data || !loads.iter().any(|p| k.starts_with(p.as_str())) => {}
             "c" | "n" | "b" | "m" | "mt" | BASES | "format" | crate::store::QUIET | crate::backup::KEY => {} // (a clone of a backup is a database of its own)
             "t" if !totals.contains(k) && (name.starts_with("pondra$") || !wanted(name)) => {} // (the run log, audit, history: the branch's own)
+            "cn" | "a" | "o" | "f" => {
+                let (bytes, marked) = copied(k, v, m.agent.is_none())?;
+                if marked {
+                    waiting.push(name.to_string());
+                }
+                puts.push((k.clone(), bytes));
+            }
             "t" => {
                 let mut meta: TableMeta = serde_json::from_slice(v).with_context(|| k.clone())?;
                 if let Some(f) = meta.kept_by() {
@@ -945,6 +978,9 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
             }
             _ => puts.push((k.clone(), v.to_vec())),
         }
+    }
+    if !waiting.is_empty() {
+        loose.push(format!("waiting in this branch, as they were its base's (bind each here, or it refuses): {}", waiting.join(", ")));
     }
     // The maker owns what it made: a superuser there, whatever it may do in the database it was made
     // from. (Whether the base's users were copied above or not, `"u" if away`, its record is this one.)
@@ -1159,6 +1195,7 @@ pub async fn databases(lake: &Lake, scope: &crate::rights::Scope) -> Result<data
     let mut lifts = vec![]; // (protected, lifted_at in µs, lifted_by), per row: a lifted protection shows until it is set again
     let mut bindings = vec![]; // (the database's default setting for a rename's readers, if it has one)
     let mut approvals = vec![]; // (whether its plans wait for an approval: `approval`)
+    let mut waits = vec![]; // (a branch's attachment not yet bound here: `waiting`, listed with the folder it names)
     // (why this lake's last move out of memory failed, as it stayed in memory; NULL otherwise)
     let failed = lake.node.move_failed.get().cloned();
     for (name, l) in &all {
@@ -1174,6 +1211,14 @@ pub async fn databases(lake: &Lake, scope: &crate::rights::Scope) -> Result<data
             _ => (false, None, None),
         });
         approvals.push(crate::protect::approval(l).await.unwrap_or(false));
+        waits.push(false);
+    }
+    for (name, a) in crate::ddl::ATTACHMENTS.all(&lake.cat).await?.into_iter().filter(|(_, a)| a.waiting) {
+        rows.push((name, a.dir, None, None, 0, None));
+        bindings.push(None);
+        lifts.push((false, None, None));
+        approvals.push(false);
+        waits.push(true);
     }
     let s = |f: &dyn Fn(&(String, String, Option<String>, Option<i64>, i64, Option<String>)) -> Option<String>| Arc::new(rows.iter().map(f).collect::<StringArray>()) as ArrayRef;
     Ok(datafusion::arrow::record_batch::RecordBatch::try_from_iter(vec![
@@ -1188,6 +1233,7 @@ pub async fn databases(lake: &Lake, scope: &crate::rights::Scope) -> Result<data
         ("lifted_at", Arc::new(lifts.iter().map(|l| l.1).collect::<TimestampMicrosecondArray>().with_timezone("UTC")) as ArrayRef),
         ("lifted_by", Arc::new(lifts.iter().map(|l| l.2.clone()).collect::<StringArray>()) as ArrayRef),
         ("binding", Arc::new(bindings.into_iter().collect::<StringArray>()) as ArrayRef),
+        ("waiting", Arc::new(waits.into_iter().map(Some).collect::<BooleanArray>()) as ArrayRef), // (a branch's copy not yet bound here)
         // (row 0 is this lake, the only one a move out of memory is about)
         ("move_failed", Arc::new(std::iter::once(failed).chain(std::iter::repeat(None)).take(rows.len()).collect::<StringArray>()) as ArrayRef),
     ])?)
@@ -1564,5 +1610,23 @@ mod share_tests {
         for k in ["s/000000000001", "d/000000000001", "a/lake", "z/auth", "pn/x", "bs", "x/t/1", "i/t/1", "xo/ext/r/f", "sh/share", "e/key", "dl"] {
             assert!(!takes_key(k, &s), "{k} must stay out of a clone limited to schemas");
         }
+    }
+
+    #[test]
+    fn a_copy_of_an_outside_entry_waits_unless_it_is_held_or_an_agents() {
+        // (what `make` copies: a base's own entries wait; an attachment at a moment, one over a connection, and an agent's
+        // branch's copies don't; the mark is read back as the entry's field, and the rest of the record is kept)
+        let mark = |k: &str, v: &str, marks: bool| copied(k, v.as_bytes(), marks).unwrap();
+        for (k, v) in [("cn/crm", r#"{"type":"s3","options":{}}"#), ("f/fx", r#"{"flight":"http://h:1","args":[],"returns":"Utf8"}"#), ("a/lake", r#"{"dir":"/x","read_only":false}"#), ("o/shop", r#"{"kind":"iceberg","url":"u"}"#)] {
+            let (bytes, marked) = mark(k, v, true);
+            assert!(marked, "{k} waits in a clone");
+            let back: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(back["waiting"], true, "{k}: the mark reads back");
+            assert_eq!(back.as_object().unwrap().len(), serde_json::from_str::<Value>(v).unwrap().as_object().unwrap().len() + 1, "{k}: nothing else changes");
+        }
+        assert!(!mark("a/at", r#"{"dir":"","read_only":true,"at":{"ms":1}}"#, true).1, "an attachment at a moment has no lake of its own");
+        assert!(!mark("o/shop", r#"{"kind":"postgres","url":"u","connection":"crm"}"#, true).1, "an attachment over a connection waits with the connection");
+        assert!(!mark("a/lake", r#"{"dir":"/x","read_only":false}"#, false).1, "an agent's branch keeps today's copies");
+        assert!(!mark("s/orders", r#"{"sql":"x"}"#, true).1, "a kind that isn't outside is not marked");
     }
 }

@@ -117,6 +117,9 @@ pub async fn open(lake: &Lake, url: &str, options: &BTreeMap<String, String>, sc
 /// (a name written by hand can't send its signed requests anywhere else).
 async fn attachment(lake: &Lake, name: &str, url: &str) -> Result<Attached> {
     let a = crate::ext::attached(lake).await?.into_iter().find(|(n, _)| n == name).map(|(_, a)| a).ok_or_else(|| crate::codes::coded("42704", format!("no catalog {name} is attached")))?;
+    if a.waiting {
+        return Err(crate::branch::waits(name));
+    }
     ensure!(a.kind == "iceberg" && endpoint(&a).as_deref() == Some(url), "{url} isn't the endpoint {name} is attached with");
     Ok(a)
 }
