@@ -1641,7 +1641,7 @@ async fn land_once(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: R
         batch: rows.clone(),
         ack: tokio::sync::oneshot::channel().0,
         placed: by.placed,
-        rules: by.rules.clone().map(|ids| crate::log::Against { ids, held: meta.held_to(), parents: by.parents.clone() }),
+        rules: by.rules.clone().map(|ids| crate::log::Against { ids, held: meta.held_to(), parents: by.parents.clone(), locked: None }),
         also,
         followed: None,
     };

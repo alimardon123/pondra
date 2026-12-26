@@ -23382,6 +23382,68 @@ mod tests {
         .await
     }
 
+    /// A COMMIT whose transaction holds the lock of each row it writes lands beside the appends on their way to its table (ADR-179,
+    /// invariant 657): it waits for none of them, and no change of either is lost. One that took no locks waits for them (`locks::close`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commit_that_holds_its_rows_locks_waits_for_no_append() {
+        async {
+            let (app, marks) = lake_app().await;
+            let (app, node) = (&app, crate::auth::Principal::node());
+            let rows = async |sql: &str| run_sql(app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            rows("CREATE TABLE t (id BIGINT PRIMARY KEY, u BIGINT UNIQUE, v BIGINT)").await;
+            rows("INSERT INTO t SELECT i, i, 0 FROM generate_series(1, 9) g(i)").await;
+            rows("CREATE TABLE free (v BIGINT)").await;
+            crate::locks::take(&app.lake.node, &app.lake, "auto-one", &[], None, Some("t")).await.unwrap(); // (an append of another's on its way)
+            let level = |level: &str| format!("BEGIN TRANSACTION ISOLATION LEVEL {level}");
+            for (n, (isolation, sql, waits)) in [
+                ("READ COMMITTED", "UPDATE t SET v = v + 1 WHERE id = 1", false),
+                ("READ COMMITTED", "DELETE FROM t WHERE u = 2", false),
+                ("READ COMMITTED", "INSERT INTO t VALUES (10, 10, 0)", false),
+                ("READ COMMITTED", "INSERT INTO t VALUES (1, 1, 5), (11, 11, 0) ON CONFLICT (id) DO UPDATE SET v = t.v + 5", false),
+                ("REPEATABLE READ", "UPDATE t SET v = v + 1 WHERE id = 1", true),
+            ].into_iter().enumerate() {
+                let session = format!("txn-{n}");
+                in_session(app, &session, &level(isolation)).await.unwrap();
+                in_session(app, &session, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                in_session(app, &session, "INSERT INTO free VALUES (1)").await.unwrap();
+                let commits = in_session(app, &session, "COMMIT");
+                let lands = async {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    if waits {
+                        crate::locks::release(&app.lake, "auto-one"); // (its answer came)
+                    }
+                    std::time::Instant::now()
+                };
+                let ((ended, at), landed) = tokio::join!(async { (commits.await, std::time::Instant::now()) }, lands);
+                ended.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                assert_eq!(at > landed, waits, "{isolation}: {sql}");
+            }
+            assert_eq!(rows("SELECT id, v FROM t WHERE id IN (1, 2, 10, 11) ORDER BY id").await, "1 7\n10 0\n11 0");
+            // (both at once, over few rows, one of them of a transaction that writes two)
+            let done = std::sync::atomic::AtomicI64::new(0);
+            let outside = async |k: i64| {
+                for i in 0..40 {
+                    rows(&format!("UPDATE t SET v = v + 1 WHERE id = {}", 3 + (i + k) % 3)).await;
+                    done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            };
+            let inside = async |k: i64| {
+                let session = format!("both-{k}");
+                for i in 0..40 {
+                    let (one, two) = (3 + (i + k) % 3, 6 + (i * k) % 3);
+                    for sql in ["BEGIN".to_string(), format!("UPDATE t SET v = v + 1 WHERE id = {one}"), format!("UPDATE t SET v = v + 1 WHERE id = {two}"), "COMMIT".to_string()] {
+                        in_session(app, &session, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    }
+                    done.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+                }
+            };
+            tokio::join!(outside(0), outside(1), outside(2), inside(0), inside(1), inside(2));
+            assert_eq!(rows("SELECT sum(v) FROM t WHERE id BETWEEN 3 AND 8").await, done.into_inner().to_string(), "each change is counted");
+            marks.abort();
+        }
+        .await
+    }
+
     /// A point write and a wide change of a keyed table a view follows (`TableMeta::taken_back`), both waiting for the lake's lock,
     /// answer once they have it: the point write was one the wide change waited for (`locks::close`) while it held the lock the
     /// point write waited for, 5 s, and then a 40001.

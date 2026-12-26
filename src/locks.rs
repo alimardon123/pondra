@@ -265,9 +265,10 @@ impl Table {
     }
 
     /// Does an owner with a lease that lasts append to `table`? A closer waits for it.
-    fn appending(&self, table: &str, now: Instant) -> bool {
-        self.flying.get(table).is_some_and(|owners| owners.iter().any(|o| self.leases.get(o).is_some_and(|until| *until > now)))
-    }
+    fn appending(&self, table: &str, now: Instant) -> bool { self.flying.get(table).is_some_and(|owners| owners.iter().any(|o| self.leased(o, now))) }
+
+    /// Does `owner`'s lease last?
+    fn leased(&self, owner: &str, now: Instant) -> bool { self.leases.get(owner).is_some_and(|until| *until > now) }
 
     /// A place at `table`'s gate, which `enter` found closed: told once `owner` appends to it (`open`).
     fn wait_at_gate(&mut self, owner: &str, table: &str) -> oneshot::Receiver<()> {
@@ -1104,6 +1105,40 @@ pub fn resources(table: &str, keys: &[Vec<String>]) -> Vec<String> {
     keys.iter().map(|k| format!("{table}{}{}", crate::txn::KEY_SEP, k.join(crate::txn::KEY_SEP))).collect()
 }
 
+/// Is `owner` appending to `name` under row locks of this leader's (`Table::enter`), its lease not run out? What the log asks of a part that
+/// says whose locks its rows were changed under (`log::Part::locked`).
+pub fn appends(lake: &Lake, owner: &str, name: &str) -> bool {
+    table(lake).is_ok_and(|t| {
+        let t = t.lock().unwrap();
+        t.flying.get(name).is_some_and(|owners| owners.contains(owner)) && t.leased(owner, Instant::now())
+    })
+}
+
+/// Does `owner` hold the lock of each row of `name` with a key among `keys`? Then nothing else has one of them on its way to the log: an
+/// autocommitted write holds its rows' locks until its append is answered. Its lease starts anew; `kept` lasts it.
+pub fn holds(lake: &Lake, owner: &str, name: &str, keys: &[Vec<String>]) -> bool {
+    table(lake).is_ok_and(|t| {
+        let (mut t, now) = (t.lock().unwrap(), Instant::now());
+        let held = resources(name, keys).iter().all(|key| {
+            t.settle(key, now);
+            t.holds(key, owner)
+        });
+        t.renew(owner, now);
+        held
+    })
+}
+
+/// `work`, with the locks of `owner` kept however long it takes: nobody else renews those of a transaction that commits.
+pub async fn kept<T>(lake: &Lake, owner: &str, work: impl Future<Output = T>) -> T {
+    let mut work = std::pin::pin!(work);
+    loop {
+        match tokio::time::timeout(lease() / 3, &mut work).await {
+            Ok(out) => return out,
+            Err(_) => renew(lake, &[owner.to_string()]),
+        }
+    }
+}
+
 /// Lets an owner's row locks go on the lake: here if this node leads it, else at its leader, without waiting (a lease
 /// covers a request that never arrives: ADR-067 §4). Its leader refuses a request from the owner that comes later.
 pub fn release_place((lake, leader, owner): Place) {
@@ -1242,6 +1277,9 @@ pub struct Hold {
 
 impl Hold {
     pub fn new(place: Place) -> Hold { Hold { place: Some(place), lost: false } }
+
+    /// Whose its locks are.
+    pub fn owner(&self) -> Option<String> { self.place.as_ref().map(|(_, _, owner)| owner.clone()) }
 
     /// Sends the statement's append and waits for its answer. It is heard though the statement is dropped meanwhile, as when its
     /// client goes away (`Tasks::to_its_end`), and the locks go with it all the same: to the end of their lease every writer of

@@ -5424,7 +5424,8 @@ async fn append_once(app: &crate::app::App, writer: &Arc<crate::writer::Writer>,
     }
     // (from here its locks go with its answer, not before: the next writer must see this append)
     let writer = writer.clone();
-    let sent = hold.append(&app.lake.node, async move { writer.queue(rows, src).await?.ack.await });
+    let owner = hold.owner().filter(|_| !src.keys.is_some_and(|k| k.unlocked)); // (its rows' locks are all its own: `Part::locked`)
+    let sent = hold.append(&app.lake.node, crate::log::locked_by(owner, async move { writer.queue(rows, src).await?.ack.await }));
     match sent.await {
         Ok(ack) if ack.met => Ok(Tried::Met),
         Ok(ack) => Ok(Tried::Done(if ack.duplicate { j!({"duplicate": true}) } else { out })),
@@ -6963,9 +6964,18 @@ pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate:
     // (a table a view follows: the whole lock, which sees every commit before it, as a GROUP BY view may work its groups out
     // again from what the lake holds, M18a; a turn doesn't see the commits in flight. A failed look takes the whole lock too)
     let alone = c.rows_alone() && !crate::views::any_followed(lake, &tables).await.unwrap_or(true);
+    let held = alone && holds_its_rows(lake, &mut c).await;
     let mut out = match alone {
         // (rows alone, as most commits are: checked and queued in a turn of the lake's lock, and waited for outside it, so the
         // commits of transactions that write other rows share a flush: group commit, `lake_lock::LakeLock`)
+        // (and one that holds the locks of all of them closes no table: no write outside a transaction has one of its rows on its way)
+        true if held => {
+            let id = c.id.clone();
+            crate::locks::kept(lake, &id, async {
+                let mut turn = lock.turn().await;
+                write_changes(lake, seq, c, Some(&mut turn), &mut locks.done).await
+            }).await
+        }
         true => {
             crate::locks::let_by(lake, &tables).await?;
             let mut turn = lock.turn().await;
@@ -6999,6 +7009,33 @@ pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate:
         }
     }
     out
+}
+
+/// Most rows of a COMMIT whose locks are looked for one by one (`holds_its_rows`): many more take long to write, which a gate adds little to.
+const FEW: usize = 1_000;
+
+/// Does the transaction hold the lock of every row it writes, on this leader, now (ADR-179)? Not where it took none (REPEATABLE READ, a
+/// COPY's rows, more than `locks::LOCK_MAX`), its lease ran out, or another leader granted them. Its rows are unpacked for it on the way.
+async fn holds_its_rows(lake: &Lake, c: &mut Commit) -> bool {
+    if !c.loads.is_empty() || !c.load_rows.is_empty() {
+        return false;
+    }
+    if c.rows.is_empty() {
+        let rows = c.tables.iter().map(|(_, new, old)| Ok((unipc(new)?, unipc(old)?))).collect::<Result<Vec<_>>>();
+        let Ok(rows) = rows else { return false }; // (the commit says why)
+        c.rows = rows;
+    }
+    if c.rows.iter().flat_map(|(new, old)| new.iter().chain(old)).map(RecordBatch::num_rows).sum::<usize>() > FEW {
+        return false;
+    }
+    for ((name, ..), (new, old)) in c.tables.iter().zip(&c.rows) {
+        let Ok(Some(meta)) = lake.cat.meta(&table_key(name)).await else { return false };
+        let Ok(keys) = write_keys(&meta.logical_ref(), old, new) else { return false };
+        if !crate::locks::holds(lake, &c.id, name, &keys) {
+            return false;
+        }
+    }
+    true
 }
 
 /// `turn`: the commit's turn of the lake's lock (rows alone: `Commit::rows_alone`); None, it holds the whole lock. All or nothing

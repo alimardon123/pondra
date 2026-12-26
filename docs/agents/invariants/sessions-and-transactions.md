@@ -133,3 +133,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    takes them while the table has the UNIQUEs they name (`Src::keeps_uniques`), and their leader carries out any other. They bring
    their row's old value back, so a writer under the lake's lock that may take a value from a row closes the table's gate before it
    reads, a loading door's rows too (`constraints::append`). `cargo test --lib a_change_that_gives_no_unique_a_value`.
+657. **A `COMMIT` leaves its tables open only where it holds the lock of every row it writes** (`txn::holds_its_rows`, `locks::holds`,
+   ADR-179), as its leader finds in its own book, and keeps them until it has landed (`locks::kept`). Rows outside a transaction go in
+   beside it: they were changed under their own rows' locks and say so (`Part::locked`), so the log sends no `COMMIT` back for them. The
+   leader believes that only of an owner it has as appending to the table now (`locks::appends`), not of one that an earlier leader let
+   in. `cargo test --lib a_commit_that_holds_its_rows_locks`.
