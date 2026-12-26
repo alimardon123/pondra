@@ -22,6 +22,7 @@ pub use pondra_base::clock;
 pub use pondra_base::node_state;
 pub use pondra_base::registry;
 pub use pondra_base::settings;
+use pondra_base::store_says;
 pub use pondra_base::lists;
 pub mod fsum;
 pub mod fvar;
@@ -208,6 +209,7 @@ mod whole_rows; // (a FROM item's name as its row, where the planner refuses it:
 mod unnest_rows; // (a volatile item beside an unnest drawn for each row it makes, as Postgres draws it: `optimize::analyzer_rules_with`)
 #[cfg(feature = "lake")] mod numbers_in_turn;
 #[cfg(feature = "lake")] mod numbers_in_order;
+#[cfg(feature = "lake")] mod slices;
 mod set_all;
 mod checked;
 mod decimal_sums;
@@ -219,6 +221,8 @@ mod shown;
 mod in_turn;
 mod unread;
 mod few_groups;
+mod places; // (a row's group by where its keys' values lie)
+mod texts; // (a key column's texts as words of 128 bits)
 mod sets_once; // (a ROLLUP's few groups found once, by all its keys)
 mod range_join; // (a join by a comparison: the rows a row meets are looked up, not compared one by one)
 mod packed_sort; // (a sort whose keys are packed into one number a row)
@@ -245,10 +249,13 @@ mod keys_below;
 mod kept_keys;
 mod keys_first;
 mod best_pages;
+#[cfg(feature = "lake")] mod word_lists; // (a scan of files asks their word lists what its filter asks: ADR-138)
 mod same_names;
+mod another_value;
 mod apart;
 mod late_rows;
 mod eager;
+mod pivoted; // (a pivot of CASEs summed once by what its conditions read, then turned)
 mod from_last; // (a top-N's first batch from its last row, where the newest came last)
 mod page_first; // (a page of a LEFT JOIN's rows, taken before the join)
 mod morsels;
@@ -261,6 +268,7 @@ use pondra_catalog::bounds;
 use pondra_catalog::data_file;
 use pondra_catalog::scan;
 use pondra_catalog::narrow;
+use pondra_catalog::lanes;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a page reads with it from step 4i-3)
 mod reach;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a page reads with it from step 4i-3)
@@ -326,6 +334,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] use pondra_base::fetch;
 #[cfg(feature = "lake")] mod facts;
 #[cfg(feature = "lake")] mod feeds;
+#[cfg(feature = "lake")] mod few;
 #[cfg(feature = "lake")] mod files;
 #[cfg(feature = "lake")] use pondra_catalog::format;
 #[cfg(feature = "doors")] mod flight;
@@ -393,6 +402,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] pub use pondra_catalog::members;
 #[cfg(feature = "lake")] pub mod node;
 #[cfg(feature = "lake")] mod objects;
+#[cfg(feature = "lake")] mod own_keys; // (what this machine signs its requests to a cloud with, found out before a bucket's store is made)
 #[cfg(feature = "lake")] use pondra_catalog::kinds; // (the catalog's kinds table: what each kind of object is, as the registry lists it)
 #[cfg(feature = "lake")] mod oom;
 #[cfg(all(feature = "doors", target_os = "linux", target_env = "gnu"))] pub use pondra_platform::jemalloc; // (its `Cleared` is `capi/`'s allocator too)

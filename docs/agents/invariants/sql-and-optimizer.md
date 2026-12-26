@@ -233,11 +233,16 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    that give no aggregate an argument and join by equalities (the dimensions), is planned as a grouping of the rest by
    the columns the dimensions join on and its own grouped columns (all of fixed width), the dimensions joined to those
    groups, and the grouping done again: a sum of sums (never a float's: its one sum is rounded once, `fsum.rs`), a sum
-   of counts (0 for none), a least of least values, a greatest of greatest, an integer's average as its sum over its
-   count. A grouping with no aggregate (a DISTINCT, which would be grouped again and again), DISTINCT, FILTER or ORDER BY
+   of counts (0 for none), a least of least values and a greatest of greatest by the query's own functions (DataFusion's
+   lose a NaN), an integer's average as its sum over its count. A BIGINT's first sums are kept in 128 bits, whatever rows
+   the joins drop, and the second is refused past its range as the query's own (`checked::in_two`): DataFusion's wraps
+   round, and answered -9223372036854750810 (12-26). A grouping with no aggregate (a DISTINCT, which would be grouped again and again), DISTINCT, FILTER or ORDER BY
    inside an aggregate, any other aggregate, a filtered dimension, and one text column alone (TPC-DS q05 was 8% slower)
-   leave the plan as it was. It looks through a projection of columns as they are (the join order puts one over the
-   joins it reorders) and runs just after the join order. At SF10 in process against main: TPC-DS q22 3.46 -> 0.42 s,
+   leave the plan as it was. Where the rest's groups are found by their keys' places (`few_groups::near`: whole numbers,
+   8,192 groups or fewer, 16 rows each) it is grouped first by any number of keys, whatever the dimensions give the
+   grouping, and they may be filtered, as long as the joins keep half of its rows and half a
+   million rows' joins are saved (q77's 300,000 were 7% slower): TPC-DS q99 at SF5 57 -> 41 ms, q70 93 -> 49. It looks through a projection of columns as they are (the join order puts one over the joins it reorders)
+   and runs just after the join order. At SF10 in process against main: TPC-DS q22 3.46 -> 0.42 s,
    q86 0.079 -> 0.070, q23 1.89 -> 1.80; every other TPC-H and TPC-DS plan as it was; the same answers.
    `cargo test --lib eager::`
 480. **A filter works its conditions out in turn** (`in_turn.rs`): each on the rows the ones before it kept, and on only
@@ -257,14 +262,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 481. **A partial aggregate finds few groups with a table of its own** (`few_groups.rs`). DataFusion finds the group of
    a row of two or more keys a column at a time (a hash of each, a probe, each column compared in its own pass), and
    of one string key by its bytes: TPC-H q1's `GROUP BY l_returnflag, l_linestatus` took 14.6 ns a row at SF10, a
-   third of the query. `few_groups::Few` reads each key as one 128-bit word (a fixed-width value's bits, a string of 12
-   bytes or fewer its view, which holds all of it; NULL a word no value has) and finds the group with one hash and one
+   third of the query. `few_groups::Few` reads each key as one 128-bit word (a fixed-width value's bits, a text's
+   word, 645; NULL a word no value has) and finds the group with one hash and one
    probe of a table that stays in cache; the accumulators are DataFusion's own, made as it makes them, taking the same
    rows, arguments and filters. Past `MOST` (8,192) groups, once more than half of 4,096 or more rows began a group of
-   their own (a sign of many: TPC-DS q01's customers by store go on after one batch), at a batch with a key string
-   longer than 12 bytes, or where the memory pool refuses the table's growth, the groups so far go up as they are and
-   the rest of the input, that batch first, goes to DataFusion's partial aggregate, whose numbers EXPLAIN ANALYZE adds
-   to its own: a partial aggregate may send a group up twice, and the final one merges them. `FewGroups`, last of the
+   their own (a sign of many: TPC-DS q01's customers by store go on after one batch), at a batch with a longer
+   text where the tables' counts don't say that there are 16 rows for each group (or its texts are too much to keep), or
+   where the memory pool refuses the table's growth, the groups so far go up as they are and the rest of the input, that
+   batch first, goes to DataFusion's partial aggregate, whose numbers EXPLAIN ANALYZE adds to its own: a partial aggregate may send a group up twice, and the final one merges them. `FewGroups`, last of the
    physical rules, does so for a partial aggregate of one grouping set over input in no order, with no limit, no dynamic
    filter and no DISTINCT or ordered aggregate, whose keys are fixed-width, boolean or view columns, two or more of
    them or one string (one fixed-width key DataFusion finds about as fast); it stays that aggregate to everything that
@@ -366,7 +371,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (a NULL on its other side empties it) and one that keeps rows without a match on the scan's side are never asked for, nor is a key
    that is worked out from the column. A key outside the values the column is known to hold goes up. A step that counts its rows (a
    LIMIT's) between the two stops the asking. A plan started again (a recursive query's next round) has other keys: its reset lets the
-   bits go.
+   bits go. Eight keys looked up at once (`Eights`, AVX2) have the bits each has alone, and none is read past the bits
+   (`eight_keys_at_once_have_the_bits_they_have_alone`).
    `cargo test --lib kept_keys::`
 
 544. **A lookup of a join's keys never hides what a filter fails on, and a held number compares as its wide one does** (`unread.rs`,
@@ -386,8 +392,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `rank()`'s or `dense_rank()`'s, a page's with no PARTITION BY) gets the first step alone, under the window (`best_rows.rs`):
    it only lets go of rows that others of its partition already put past the last number asked for, those that tie with the
    last kept for the two ranks, so the window's answer hangs on nothing it does. A window that also computes a function that
-   reads other rows (`lead`, `count`) is left alone. `cargo test --lib first_rows:: best_rows::`, tests/forms/first_rows.slt,
-   best_rows.slt
+   reads other rows (`lead`, `count`) is left alone. DataFusion's own rule for such a filter, a heap for each partition
+   (`WindowTopN`, `enable_window_topn`), is left out: it took a filter on another column for the ranking's, kept too many rows of a
+   key named twice in PARTITION BY, panicked over a ranking with no ORDER BY of its own, and its heaps don't spill.
+   `cargo test --lib first_rows:: best_rows:: a_rankings_first_rows`, tests/forms/first_rows.slt, best_rows.slt
 572. **Lists in an order come from rows sorted once** (`ordered_aggs::ListsInOrder`). An aggregation whose `array_agg`s and
    `string_agg`s say an order is one step: under a GROUP BY over its groups' rows sorted by group and then by the first list's
    order, with none over the partitions' sorted rows merged. A list that says another order holds its rows and sorts them when
@@ -404,6 +412,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    DISTINCT and ordered aggregates, those that go by their rows' order (`kept_order::exec_in_turn`), and those whose state is a
    list, stay with DataFusion's.
    `cargo test --lib sets_once::`, `tests/forms/grouping_sets.slt`
+592. **A query over one table sent with it gives its rows in the table's order** (`slices.rs`, ADR-132): a caller puts the answer
+   beside its frame. Where the plan is nothing but projections, filters, limits and `unnest` over it, it is made with one partition, so
+   DataFusion adds no exchange, and its steps run over slices of the table, handed on in order (`SlicesExec`). Every step
+   listed there works on a partition alone and in order; one that doesn't must stay out, and one that may fail or costs money must not
+   run on rows a LIMIT or an OFFSET leaves out. A table sent with a statement is registered as one partition, and must stay so: writes,
+   windows and `array_agg` over it go by that order.
+   `cargo test --lib slices::`, `inprocess_check.py` rows
 582. **Several distinct counts of one column answer as each would alone** (`one_set.rs`, ADR-121). Four or more `count(DISTINCT x)`
    of one GROUP BY, each under a FILTER or none, are `count_distinct_by(x, filters…)`: one set of (group, value) with a bit a filter. Only a plain column's
    values, and only filters that can't fail, since both are worked out for every row there. Its text tells every cast's type and bracket
@@ -420,6 +435,34 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    0.0), a NULL meets nothing. A condition that may fail on a row the others settle isn't looked up by (`undecided`). Under 24
    held rows, or refused memory, it is the nested loop. A spread query's steps know it as that (`spmd`: its line says `join_type=`).
    `cargo test --lib range_join::`, tests/forms/range_joins.slt
+631. **A key's least and greatest value answer whether it has another one** (`another_value.rs`). A semi or an anti join on `y.k = x.k`
+   whose filter is `y.v <> x.v` alone meets `y` grouped by its keys to `min(v)` and `max(v)`, and asks whether either isn't `x.v`.
+   The rows are the same: a NULL on either side is neither, as in the pairs. Not for a float (its NaN and its zeros of two signs),
+   a value that draws anew, a filter that says more, or a NOT IN that counts NULLs. And only where the counts say `y` has four rows
+   a key or more and `x`, a join's rows weighed as `JoinOrder` weighs them, no fewer rows than `y` has keys: fewer are looked up in
+   `y` as they are.
+   `cargo test --lib another_value::`, `a_few_keys_cut_a_big_table_before_its_join`
+632. **A pivot's branches are worked out for every row, so each is one that can't fail** (`pivoted.rs`). Aggregates of CASEs (or with
+   FILTERs) whose conditions read a few columns are made of a grouping by the keys and those columns first, then of the CASEs over
+   its groups. In one such group every row takes the same branch, so the answers are the same, NULLs too: the conditions read
+   nothing but what it is grouped by, no float (two zeros are one group) and nothing that draws anew. A branch is a column, a
+   literal, a widening cast, a sum or product of DECIMALs with room for every value (`safe`), and a sum's type is one whose sums
+   can't pass their own (`exact`): a division, or a BIGINT's sum, would fail for a row its condition leaves out.
+   `cargo test --lib pivoted::`, `tests/forms/pivots.slt`
+636. **A place is no more than a remembered answer of the table's** (`places.rs`). Where every key of a grouping is a whole number, a
+   boolean or a text (by its word's number among the column's) and the values lie close together, a row's group
+   is read at its keys' places in their columns' ranges, put together, NULL the first of each. A place met for the first time is
+   asked of `few_groups`' table, which alone holds the keys and numbers the groups; a value outside a range moves the ranges, and
+   every place is empty again. So the groups, their order and what goes up are the table's, and where the values lie too far apart
+   (past 262,144 places, four for each group the rows are worth, or 32 a row) the table goes on as if there had been none.
+   `cargo test --lib places::`, `few_groups::`
+645. **Two texts have one word only where their bytes are the same** (`texts.rs`). A grouping's text is a word of 128 bits: of 12 bytes
+   or fewer, its view, which holds all of it; a longer one's, the view of the copy kept when it was first met, found by its bytes.
+   A row's address stands for its text only while the buffers it points into are held, and is forgotten once a batch comes in others:
+   memory given back and taken again holds other texts at the same address. Texts of more than 16 MB in all, or of which most rows have
+   one of their own, are not kept: the rest of the input goes to DataFusion's partial aggregate, as all of it does whose groups aren't
+   known to be few (481: TPC-DS q57 found 8,192 of its 76,000 first and was 4% slower).
+   `cargo test --lib texts::`, `few_groups::`
 594. **A set that hands each key on once is only ever a saving** (`keys_once.rs`, ADR-130). The side of a semi, anti or mark join that
    only says which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the
    first row of a key always goes on, a set is let go of (its keys too many, no memory, too few repeats, more keys than the plan
@@ -430,3 +473,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    A join is left alone whose filter draws anew for each pair (`random()`), or tells two values apart that the set takes for one
    (a float's zeros, which a join's own keys take for one too).
    `cargo test --lib keys_once::`
+620. **A join's table keeps every bit of a hash that says where to look for it** (`PackedRows` in our copy of
+   `datafusion-physical-plan`, ADR-150). An entry of 8 bytes has the row in its low bits and the hash's lowest bits above it. Two
+   keys that look the same there are one key to the table, always: with a bit that names the place left out, which of two entries
+   is met first depends on what else is in the table, and a row put in one chain is looked for in another. Whoever reads a match
+   compares the keys. `cargo test -p datafusion-physical-plan --lib every_row_is_found_by_its_hash`, in the copy's own workspace
+   (`docs/agents/raise-datafusion.md`, step 4)
+621. **`GroupValues::intern` numbers groups in the order their first rows come** (`group_values/` in the same copy, ADR-150). A
+   `WITH RECURSIVE … UNION` keeps the rows whose numbers go up: with entries of half a hash, a row that shared one was numbered
+   after its batch, and the rows between were lost. An entry holds the whole hash, or what its equality is decided by.
+   `cargo test -p datafusion-physical-plan --lib groups_are_numbered_in_the_order_they_are_met`

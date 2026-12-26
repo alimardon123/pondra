@@ -9,22 +9,29 @@
 //! none, so the table is as whole as one without it. And the join order joins it to its sales below the date's join, with
 //! a projection of columns between the two joins, which the rule looks through (`optimize::flatten_through`).
 //!
-//! It groups first where the grouping it saves hashes several strings a row: two text columns or more, or grouping sets
+//! Where the dimensions' keys are whole numbers of few values together, a row's group is found by its keys' place in an array
+//! (`few_groups::near`), which takes less of a row than one dimension's join does. Then the rest is grouped first whatever the
+//! dimensions give the grouping, by any number of keys, and the dimensions may be filtered or worked out, as long as their joins keep
+//! about all of its rows. TPC-DS q99's 1.4 million shipments at SF5 are 1,960 groups of a warehouse, a ship mode and a call
+//! center: the three joins and the three names of every row went, 57 ms became 41.
+//!
+//! Otherwise it groups first where the grouping it saves hashes several strings a row: two text columns or more, or grouping sets
 //! (ROLLUP, CUBE). By one short text column the extra grouping costs what it saves (TPC-DS q05 was 8% slower). And it
 //! groups the rest by one key the dimensions join on: by two (q47's item and store), its groups are nearly its rows.
 //!
 //! The rule takes an aggregate over a tree of inner joins and splits its inputs in two:
 //! - the dimensions: whole tables (no filter, or only one that names no column), joined to the rest by equalities
-//!   only, that give the grouping at least one text column and no aggregate an argument. A filtered table would cut the
+//!   only, that give the grouping at least one text column (any, by places) and no aggregate an argument. A filtered table would cut the
 //!   rows the join keeps, and grouping them all first would be work the join saves.
-//! - the rest, which give every argument.
+//! - the rest, which give every argument, none of which may fail (`10 / qty`): it is worked out for rows the joins drop too.
 //!
 //! The rest is grouped first by the columns the dimensions join on and the columns of its own the grouping names, all
 //! of a fixed width (grouping by text there would cost what it saves); then the dimensions join those groups, and the
 //! grouping is done again over them, combining what the first one computed: a sum of sums, a sum of counts (0 when
 //! there are none, as a count is), a least of least values, a greatest of greatest, and an average as its sum over its
 //! count, divided once as `avg` divides (`avg::avg_of`), of an integer of 32 bits or fewer only: its sums are whole
-//! numbers, exact in 64 bits, as the query's `avg` keeps them (`fvar::is_whole`). A BIGINT's sums could pass 64 bits, and
+//! numbers, exact in 64 bits, as the query's `avg` keeps them (`fvar::is_whole`). A BIGINT's sums can pass 64 bits, by rows the joins
+//! drop too: the first are kept in 128, and the second is refused as the query's own (`checked::in_two`). Its average isn't taken, and
 //! a DECIMAL's average rounds as `avg.rs` does. A float is neither summed nor averaged in two steps: its one sum is
 //! rounded once (`fsum.rs`), a sum of sums twice.
 //! This holds whatever the join keys are: a dimension's row that meets a group meets each of its rows, so each sum is
@@ -48,9 +55,12 @@ use std::sync::Arc;
 const FIRST: &str = "__eager_";
 const SECOND: &str = "__eager_by_";
 
-/// Groups the big table by its join keys before a dimension's text columns join it (the module's doc).
-#[derive(Debug)]
-pub struct Eager;
+/// Groups the big table by its join keys before a dimension's columns join it (the module's doc).
+#[derive(Debug, Default)]
+pub struct Eager {
+    /// Whatever the counts say (a test's).
+    always: bool,
+}
 
 impl OptimizerRule for Eager {
     fn name(&self) -> &str {
@@ -63,7 +73,7 @@ impl OptimizerRule for Eager {
 
     fn rewrite(&self, plan: LogicalPlan, _: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
         let LogicalPlan::Aggregate(a) = &plan else { return Ok(Transformed::no(plan)) };
-        match eager(a)? {
+        match eager(a, self.always)? {
             Some(eager) => Ok(Transformed::yes(eager)),
             None => Ok(Transformed::no(plan)),
         }
@@ -72,16 +82,15 @@ impl OptimizerRule for Eager {
 
 /// An aggregate the second grouping can make of the first's: its argument.
 enum Part {
-    Sum(Expr),
+    Twice([Arc<AggregateUDF>; 2], Expr), // (a min or a max, the query's own both times: DataFusion's says anything of a float's NaN; a sum's two, `checked::in_two`)
     Count(Expr),
-    Best(Arc<AggregateUDF>, Expr), // (min or max: the query's own, both times. DataFusion's says anything of a float's NaN)
     Avg(Expr), // (of an integer of 32 bits or fewer)
 }
 
 impl Part {
     fn arg(&self) -> &Expr {
         match self {
-            Part::Sum(e) | Part::Count(e) | Part::Best(_, e) | Part::Avg(e) => e,
+            Part::Twice(_, e) | Part::Count(e) | Part::Avg(e) => e,
         }
     }
 }
@@ -100,19 +109,28 @@ fn part(e: &Expr, schema: &DFSchema) -> Result<Option<Part>> {
     let arg = arg.clone();
     // (a float's sum is rounded once, exactly (`fsum.rs`): a sum of each group's rounded sums can end a bit away from it,
     // so a float is summed, and an average taken, only as the query wrote it; an integer's sums are exact either way)
-    let exact = arg.get_type(schema).is_ok_and(|t| !t.is_floating());
-    let whole = arg.get_type(schema).is_ok_and(|t| t.is_integer() && crate::fvar::is_whole(&t));
+    let of = arg.get_type(schema)?;
+    let whole = of.is_integer() && crate::fvar::is_whole(&of);
     Ok(match func.name() {
-        "sum" if exact => Some(Part::Sum(arg)),
+        "sum" if !of.is_floating() => crate::checked::in_two(func, &of).map(|sums| Part::Twice(sums, arg)),
+        "min" | "max" => Some(Part::Twice([func.clone(), func.clone()], arg)),
         "count" => Some(Part::Count(arg)),
-        "min" | "max" => Some(Part::Best(func.clone(), arg)),
         "avg" if whole => Some(Part::Avg(arg)),
         _ => None,
     })
 }
 
 /// `a` grouped first below its dimensions' joins, or None when it can't be (the module's doc).
-fn eager(a: &Aggregate) -> Result<Option<LogicalPlan>> {
+fn eager(a: &Aggregate, always: bool) -> Result<Option<LogicalPlan>> {
+    Ok(match first(a, Some(always))? {
+        Some(eager) => Some(eager),
+        None => first(a, None)?,
+    })
+}
+
+/// `a` grouped first by the few places of its dimensions' keys, whatever the dimensions give the grouping (`near`: whether whatever
+/// the counts say), or by one key of theirs, for their texts.
+fn first(a: &Aggregate, near: Option<bool>) -> Result<Option<LogicalPlan>> {
     // (through a projection of its columns as they are: the join order puts one over the joins it reorders, to keep
     // their columns' order, and the joins made here give every column the aggregate reads)
     let input = match a.input.as_ref() {
@@ -142,20 +160,24 @@ fn eager(a: &Aggregate) -> Result<Option<LogicalPlan>> {
     // more, or a ROLLUP's or CUBE's sets, each row grouped once a set (q22: 3.46 → 0.42 s at SF10, q86 0.079 → 0.070).
     // By one short text column the two cost about the same, and grouping first was slower (q05 by a store's id, +8%).
     let sets = a.group_expr.iter().any(|e| matches!(e, Expr::GroupingSet(_)));
-    if !sets && grouped.iter().filter(|c| wide(c)).count() < 2 {
+    if near.is_none() && !sets && grouped.iter().filter(|c| wide(c)).count() < 2 {
         return Ok(None);
     }
 
     // The dimensions: whole tables giving the grouping a text column, no argument and no other condition.
     let dims: Vec<bool> = (0..leaves.len())
         .map(|i| {
-            whole(&leaves[i])
-                && grouped.iter().any(|c| owner(c) == Some(i) && wide(c))
+            (near.is_some() || whole(&leaves[i]))
+                && grouped.iter().any(|c| owner(c) == Some(i) && (near.is_some() || wide(c)))
                 && !args.iter().any(|c| owner(c) == Some(i))
                 && !filters.iter().any(|f| f.column_refs().iter().any(|c| owner(c) == Some(i)))
         })
         .collect();
     if !dims.contains(&true) || !dims.contains(&false) || args.iter().any(|c| owner(c).is_none_or(|i| dims[i])) {
+        return Ok(None);
+    }
+    // (a row a dimension's join drops has its arguments worked out now: `10 / qty` may fail on one)
+    if !parts.iter().all(|p| crate::undecided::safe(p.arg(), schema)) {
         return Ok(None);
     }
     let dim = |e: &Expr| -> Option<bool> {
@@ -182,7 +204,7 @@ fn eager(a: &Aggregate) -> Result<Option<LogicalPlan>> {
     }
     // By two keys or more (q47's sales by their item and their store, and the month): the first grouping's groups are
     // nearly as many as its rows, and grouping first only adds a grouping (q47 at SF10: 0.61 → 0.74 s).
-    if by.iter().collect::<std::collections::HashSet<_>>().len() > 1 {
+    if near.is_none() && by.iter().collect::<std::collections::HashSet<_>>().len() > 1 {
         return Ok(None);
     }
     by.extend(grouped.iter().filter(|c| owner(c).is_some_and(|i| !dims[i])).map(|c| (*c).clone()));
@@ -198,6 +220,9 @@ fn eager(a: &Aggregate) -> Result<Option<LogicalPlan>> {
     if let Some(f) = conjunction(filters) {
         first = LogicalPlan::Filter(Filter::try_new(f, Arc::new(first))?);
     }
+    if near.is_some_and(|always| !pays(a, &first, &by, dims.iter().filter(|d| **d).count() as u64, always)) {
+        return Ok(None);
+    }
     let (mut firsts, mut seconds, mut answers) = (vec![], vec![], vec![]);
     let total = a.schema.fields().len();
     for (i, p) in parts.iter().enumerate() {
@@ -209,12 +234,8 @@ fn eager(a: &Aggregate) -> Result<Option<LogicalPlan>> {
             Expr::Column(Column::from_name(format!("{SECOND}{n}")))
         };
         answers.push(match p {
-            Part::Sum(x) => cast(take(sum(x.clone()), &sum), want),
+            Part::Twice([first, second], x) => cast(take(first.call(vec![x.clone()]), &|x| second.call(vec![x])), want),
             Part::Count(x) => cast(coalesce(vec![take(count(x.clone()), &sum), lit(ScalarValue::Int64(Some(0)))]), want),
-            Part::Best(best, x) => {
-                let best = |x: Expr| best.call(vec![x]);
-                cast(take(best(x.clone()), &best), want)
-            }
             Part::Avg(x) => {
                 let whole = cast(x.clone(), DataType::Int64); // (as the query's sum of it is typed: whole sums, exact in any order)
                 let (total, n) = (take(sum(whole), &sum), take(count(x.clone()), &sum));
@@ -235,6 +256,19 @@ fn eager(a: &Aggregate) -> Result<Option<LogicalPlan>> {
     out.extend(answers.into_iter().zip(a.schema.iter().skip(groups)).map(|(e, (q, f))| e.alias_qualified(q.cloned(), f.name())));
     let second = LogicalPlan::Aggregate(second);
     Ok(Some(LogicalPlan::Projection(Projection::try_new_with_schema(out, Arc::new(second), a.schema.clone())?)))
+}
+
+/// Whether `rest` is grouped by its columns `by` by their places (`few_groups`), and the `dims` dimensions' joins keep about all of
+/// its rows: then grouping it takes less of each row than one of those joins does. The groups' own exchange and join take a
+/// millisecond or two, which so many rows' joins must be worth: TPC-DS q77's 300,000 sales of a store were 7% slower grouped first.
+fn pays(a: &Aggregate, rest: &LogicalPlan, by: &[Column], dims: u64, always: bool) -> bool {
+    const JOINED: u64 = 1 << 19;
+    let keys: Vec<Expr> = by.iter().cloned().map(Expr::Column).collect();
+    if always {
+        return crate::few_groups::by_places(rest, &keys);
+    }
+    let Some(rows) = crate::few_groups::near(rest, &keys) else { return false };
+    crate::optimize::weighed(&a.input).is_some_and(|all| all.rows.saturating_mul(2) >= rows && rows.saturating_mul(dims) >= JOINED)
 }
 
 /// `inputs` joined left-deep, each by the keys that connect it to what is built (the first input it can join next:
@@ -299,9 +333,12 @@ mod tests {
     use datafusion::execution::SessionStateBuilder;
     use datafusion::prelude::{SessionConfig, SessionContext};
 
-    async fn session(eager: bool) -> Result<SessionContext> {
+    async fn session(eager: bool) -> Result<SessionContext> { session_of(eager.then(Eager::default)).await }
+
+    async fn session_of(eager: Option<Eager>) -> Result<SessionContext> {
         let ctx = crate::engine::session(SessionConfig::new().with_target_partitions(4), Arc::new(RuntimeEnv::default()));
-        let rules = crate::optimize::rules().into_iter().filter(|r| eager || r.name() != "eager_aggregate").collect();
+        let mut eager = eager.map(|e| Arc::new(e) as Arc<dyn OptimizerRule + Send + Sync>);
+        let rules = crate::optimize::rules().into_iter().filter_map(|r| if r.name() == "eager_aggregate" { eager.take() } else { Some(r) }).collect();
         let ctx = SessionContext::new_with_state(SessionStateBuilder::new_from_existing(ctx.state()).with_optimizer_rules(rules).build());
         for sql in [
             "CREATE TABLE sales AS SELECT v % 1000 AS item, v % 7 AS day, CAST(v % 13 AS INT) AS qty, CAST(v AS DECIMAL(12, 2)) / 100 AS price, \
@@ -324,14 +361,14 @@ mod tests {
 
     /// Grouped by a dimension's text columns, the sales are grouped by their item and year first, and every aggregate
     /// answers as it did: sums of decimals and integers, counts of rows and of values, least, greatest and averages,
-    /// under a ROLLUP as under a plain GROUP BY. A NaN is a float's greatest value and never its least, as Postgres has it.
+    /// under a ROLLUP as under a plain GROUP BY.
     #[tokio::test]
     async fn sales_are_grouped_by_their_keys_first() -> Result<()> {
         let (with, without) = (session(true).await?, session(false).await?);
         for grouping in ["brand, class, year", "ROLLUP (brand, class, year)"] {
             let sql = format!(
                 "SELECT brand, class, year, sum(price) AS p, sum(qty) AS q, count(*) AS n, count(maybe) AS m, min(price) AS lo, \
-                 max(qty) AS hi, avg(qty) AS a, min(real) AS least, max(real) AS most FROM sales, item, day WHERE sales.item = item.id AND sales.day = day.id \
+                 max(qty) AS hi, avg(qty) AS a FROM sales, item, day WHERE sales.item = item.id AND sales.day = day.id \
                  GROUP BY {grouping} ORDER BY brand, class, year"
             );
             let (got, plan) = answer(&with, &sql).await?;
@@ -339,7 +376,38 @@ mod tests {
             let (want, plan) = answer(&without, &sql).await?;
             assert!(!plan.contains("__eager"), "{plan}");
             assert_eq!(got, want, "{grouping}");
-            assert_eq!((got.matches(" 0.0 ").count(), got.matches(" NaN ").count()), (got.lines().count() - 4, got.lines().count() - 4), "{got}");
+        }
+        Ok(())
+    }
+
+    /// By several keys at once, found by their places: dimensions of numbers and of texts, one filtered, one worked out, one with two
+    /// rows a key, one joined to another, and keys of the sales' own that may be NULL; every answer is as it was.
+    #[tokio::test]
+    async fn several_keys_are_found_by_their_places() -> Result<()> {
+        let (with, without) = (session_of(Some(Eager { always: true })).await?, session(false).await?);
+        for ctx in [&with, &without] {
+            ctx.sql("CREATE TABLE twice AS SELECT v % 7 AS id, 'shift ' || (v % 14) AS shift FROM generate_series(0, 13) AS t(v)").await?.collect().await?;
+        }
+        for (from, by) in [
+            ("sales, day WHERE sales.day = day.id", "year"),
+            ("sales, item, day WHERE sales.item = item.id AND sales.day = day.id AND item.class <> 'class 1'", "brand, year"),
+            ("sales, item, day WHERE sales.item = item.id AND sales.day = day.id", "ROLLUP (year, brand), maybe"),
+            ("sales, (SELECT upper(brand) || class AS name, id FROM item) i, twice WHERE sales.item = i.id AND sales.day = twice.id", "name, shift"),
+            ("sales, item, day, twice WHERE sales.item = item.id AND sales.day = day.id AND twice.id = day.id", "class, shift"),
+            ("sales, day WHERE sales.day = day.id AND sales.qty > 100", "year"),
+        ] {
+            let sql = format!("SELECT {}, sum(price) AS p, sum(qty) AS q, count(*) AS n, count(maybe) AS m, min(real) AS lo, max(real) AS hi, avg(qty) AS a FROM {from} GROUP BY {by} ORDER BY 1, 2, 3, 4, 5, 6",
+                by.replace("ROLLUP (", "").replace(')', ""));
+            let (got, plan) = answer(&with, &sql).await?;
+            assert!(plan.contains("__eager_0"), "{sql}: {plan}");
+            assert_eq!(got, answer(&without, &sql).await?.0, "{sql}");
+        }
+        // (what can fail isn't asked of the rows a filtered dimension drops)
+        for (arg, first) in [("CASE WHEN qty > 3 THEN price ELSE 0 END", true), ("((price - 0.5) * 2 + price) / 2", true), ("10 / (qty - 5)", false)] {
+            let sql = format!("SELECT year, sum({arg}) AS s FROM sales, (SELECT * FROM day WHERE year = 2001) d WHERE sales.day = d.id AND qty <> 5 GROUP BY year");
+            let (got, plan) = answer(&with, &sql).await?;
+            assert_eq!(plan.contains("__eager_0"), first, "{sql}: {plan}");
+            assert_eq!(got, answer(&without, &sql).await?.0, "{sql}");
         }
         Ok(())
     }
@@ -362,7 +430,7 @@ mod tests {
         })?;
         let aggregate = aggregate.expect("an aggregate");
         assert!(matches!(aggregate.input.as_ref(), LogicalPlan::Projection(_)), "{}", plan.display_indent());
-        let grouped = eager(&aggregate)?.expect("grouped first");
+        let grouped = eager(&aggregate, false)?.expect("grouped first");
         let rewritten = plan.clone().transform_up(|p| match p {
             LogicalPlan::Aggregate(_) => Ok(Transformed::yes(grouped.clone())),
             p => Ok(Transformed::no(p)),
@@ -446,6 +514,45 @@ mod tests {
         let (got, plan) = answer(&with, sql).await?;
         assert!(plan.contains("__eager_0"), "{plan}");
         assert_eq!(got, answer(&without, sql).await?.0);
+        Ok(())
+    }
+
+    /// A BIGINT's and a UBIGINT's sums refuse as the query's own do, by its groups and not by the first grouping's: one of those may
+    /// pass 64 bits and come back within them, or belong to rows that a join drops. A least and a greatest see a NaN as they do.
+    #[tokio::test]
+    async fn sums_past_64_bits_are_refused_as_they_were() -> Result<()> {
+        let (with, without) = (session(true).await?, session(false).await?);
+        let big = 1i64 << 62;
+        for ctx in [&with, &without] {
+            for sql in [
+                // (items 1 and 18 are of one brand, item 2 of another, and there is no item 5000)
+                format!(
+                    "CREATE TABLE sums AS SELECT CASE WHEN v <= 3 THEN 1 WHEN v <= 6 THEN 18 WHEN v <= 9 THEN 5000 ELSE 2 END AS item, v AS row, \
+                     CASE WHEN v <= 3 THEN {big} WHEN v <= 6 THEN -{big} WHEN v <= 12 THEN {big} ELSE v END AS big, \
+                     CASE WHEN v <= 3 OR v BETWEEN 7 AND 12 THEN CAST(9223372036854775808 AS BIGINT UNSIGNED) ELSE CAST(1 AS BIGINT UNSIGNED) END AS whole, \
+                     CASE WHEN v % 5 = 0 THEN CAST('NaN' AS DOUBLE) ELSE CAST(v AS DOUBLE) END AS real FROM generate_series(1, 1000) AS t(v)"
+                ),
+                "CREATE TABLE named AS SELECT v AS id, 'brand ' || (v % 17) AS brand, 'class ' || (v % 17) AS class FROM generate_series(0, 999) AS t(v)".to_string(),
+            ] {
+                ctx.sql(&sql).await?.collect().await?;
+            }
+        }
+        for (what, rows, refused) in [
+            ("sum(big)", "row > 0", true),
+            ("sum(big)", "(row <= 9 OR row > 12)", false),
+            ("sum(big)", "row BETWEEN 7 AND 9", false),
+            ("sum(whole)", "row > 0", true),
+            ("sum(whole)", "row BETWEEN 4 AND 9", false),
+            ("min(real), max(real), min(big), max(whole)", "row > 0", false),
+        ] {
+            let sql = format!("SELECT brand, class, {what} FROM sums, named WHERE item = id AND {rows} GROUP BY brand, class ORDER BY brand");
+            let plan = with.sql(&sql).await?.into_optimized_plan()?.display_indent().to_string();
+            assert!(plan.contains("__eager_0"), "{plan}");
+            let said = async |ctx| answer(ctx, &sql).await.map(|(rows, _)| rows).map_err(|e| (crate::codes::of(&anyhow::anyhow!("{e:#}")).to_string(), e.strip_backtrace()));
+            let (got, want) = (said(&with).await, said(&without).await);
+            assert_eq!(got, want, "{sql}");
+            assert_eq!(got.err().map(|(code, _)| code), refused.then(|| "22003".to_string()), "{sql}");
+        }
         Ok(())
     }
 }

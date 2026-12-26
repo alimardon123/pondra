@@ -445,6 +445,7 @@ impl Node {
         if guest == Some(Guest::Reads) && store::place(&dir)? == store::Place::Folder && !std::path::Path::new(&dir).exists() {
             return Err(store::no_lake(&dir));
         }
+        crate::own_keys::look_at(&dir, &here.reaches).await; // (before its bucket's store is made)
         let store = store::counted(store::open_store(&dir, Some(&here.reaches))?.1, &here.metrics); // (its terms, marks and members' requests the node's: `Counted`)
         let tr = |what: &str| here.trace(what); // (timed from this start: `NodeState::trace`)
         let addr = advertise.unwrap_or_else(|| listen.clone()); // (how others reach it: its cluster name)
@@ -951,17 +952,29 @@ pub(crate) fn request(method: &str, path: &str, headers: &[(String, String)], bo
 
 /// `--attach name=dir`: read another lake as `name.table`. A node keeps it fresh the way a
 /// read-only node does: its leader's commit stream when that answers, and its own catalog view.
+/// A leader that keeps its stream from this node (one that asks for a login: this node has the key of its own lake's nodes, not
+/// theirs) leaves the view alone, which then reads the lake's log too, as one attached in SQL does.
 pub(crate) async fn attach(home: &store::Lake, spec: &str, me: &str, follow: bool) -> anyhow::Result<()> {
     let (name, dir) = spec.split_once('=').ok_or_else(|| anyhow::anyhow!("--attach takes name=dir"))?;
     ddl::database_name(name)?; // (the names the catalog attached keep working; a new `--attach _x=` is refused)
+    crate::own_keys::look_at(dir, &home.node.reaches).await;
     let leader = crate::terms::latest(&crate::store::open_store(dir, Some(&home.node.reaches))?.1).await?.map(|t| t.addr).filter(|a| !a.is_empty());
     let live = match (&leader, follow) {
-        (Some(a), true) => crate::calls::call(&home.node, a, crate::calls::Call::get("/cluster/leader").timeout(Duration::from_secs(2))).await.is_ok(),
+        (Some(a), true) => tokio::time::timeout(Duration::from_secs(2), cluster::stream_of(&home.node, a)).await.is_ok_and(|r| r.is_ok()),
         _ => false,
     };
     let other = ddl::attach(home, name, dir, follow, live).await?;
     if let (true, Some(a)) = (live, leader) {
-        cluster::mirror(other, a, None, me.to_string(), None, Default::default()); // (its own flag: an attached lake's stream says nothing of the home lake's leader)
+        let down = Arc::new(std::sync::atomic::AtomicBool::new(false)); // (its own flag: an attached lake's stream says nothing of the home lake's leader)
+        cluster::mirror(other.clone(), a, None, me.to_string(), None, down.clone());
+        // (its view leaves the lake's log out: what is there alone from before the stream is read now, and what comes while the
+        // stream is down, each second)
+        other.cat.ahead().await?;
+        let other = Arc::downgrade(&other);
+        node::every(&home.node, Duration::from_secs(1), move || {
+            let other = down.load(std::sync::atomic::Ordering::Relaxed).then(|| other.upgrade()).flatten();
+            async move { futures::future::OptionFuture::from(other.as_ref().map(|o| o.cat.ahead())).await.transpose().map(|_| ()) }
+        });
     }
     Ok(())
 }
@@ -3042,8 +3055,8 @@ mod tests {
             wire.sql(sql).await;
         }
         for (sql, answer) in [
-            ("SELECT t.v + o.w FROM t JOIN o ON t.id = o.id FOR UPDATE", "15"),
-            ("SELECT t.v + o.w FROM t JOIN o ON t.id = o.id FOR UPDATE OF t NOWAIT", "15"),
+            ("SELECT s.v + o.w FROM (SELECT * FROM t) AS s JOIN o ON s.id = o.id FOR UPDATE", "15"),
+            ("SELECT v FROM (SELECT * FROM t WHERE id = 1) AS s FOR UPDATE NOWAIT", "10"),
             ("SELECT v FROM seen FOR UPDATE", "20"),
         ] {
             wire.holds([
@@ -3053,7 +3066,12 @@ mod tests {
                 (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
             ]).await;
         }
-        wire.holds([(vec![query("SELECT v FROM (SELECT v FROM t WHERE id = 1 FOR UPDATE) AS one")], "E 0A000, Z I")]).await;
+        wire.holds([
+            (vec![query("SELECT v FROM (SELECT v FROM t WHERE id = 1 FOR UPDATE) AS one")], "T, D 10, C SELECT 1, Z I"), // (a part that locks: `with_writes`)
+            (vec![query("BEGIN")], "C BEGIN, Z T"),
+            (vec![query("SELECT t.v + o.w FROM t JOIN o ON t.id = o.id FOR UPDATE OF t NOWAIT")], "T, D 15, C SELECT 1, Z T"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+        ]).await;
         wire.close();
     }
 

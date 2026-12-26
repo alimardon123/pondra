@@ -22,6 +22,7 @@ use futures::FutureExt;
 use tokio::sync::mpsc;
 
 pub use crate::node::State;
+pub use datafusion::arrow; // (a host's rows are this Arrow's: `capi/src/handed.rs`)
 
 /// A node in this process, kept by its supervisor across restarts until it is closed.
 pub struct Opened {
@@ -118,9 +119,10 @@ impl Opened {
     /// second open while one is open is refused by name.
     pub fn open(mut options: Options) -> anyhow::Result<Opened> {
         options.dir = crate::memory_lake::place(&options.dir); // (`:memory:`: a new lake in this process's memory)
-        let memory = crate::memory_lake::in_memory(&options.dir).then(|| options.dir.clone());
+        let dir = options.dir.clone();
+        let memory = crate::memory_lake::in_memory(&dir).then(|| dir.clone());
         if !options.dir.contains("://") {
-            crate::folders::make(&options.dir)?; // (one that can't be made is said now: the node would try to start for 15 s)
+            crate::folders::make(&options.dir)?; // (one that can't be made is said before a node starts)
         }
         // (the ports bound before the claim: a failed bind changes nothing, and needs no `release`)
         crate::node::Ports::bind(&mut options)?;
@@ -144,7 +146,7 @@ impl Opened {
         let opened = Opened { state, running, host, thread: Mutex::new(Some(thread)), owner: None, memory };
         match started.recv() {
             Ok(Ok(())) => Ok(opened),
-            Ok(Err(why)) => Err(anyhow::anyhow!(why)), // (`opened` dropped: closed)
+            Ok(Err(why)) => Err(anyhow::anyhow!("{dir}: {why}")), // (`opened` dropped: closed)
             Err(_) => Err(anyhow::anyhow!("the node's supervisor ended before the node started")),
         }
     }
@@ -208,7 +210,8 @@ impl Opened {
     /// (invariants 21, 61). Its work runs on the library's runtime, never on the caller's thread (a host's
     /// thread may have a small stack, invariant 195, and no runtime). While the node starts, restarts or has
     /// failed, the answer is 503 57P03 with the reason, which clients ask again on.
-    pub fn ask(&self, method: &str, path: &str, headers: &[(String, String)], body: Vec<u8>) -> anyhow::Result<Asked> {
+    /// `handed`: what it brings beside its bytes (`answer::Handed`).
+    pub fn ask(&self, method: &str, path: &str, headers: &[(String, String)], body: Vec<u8>, handed: Option<crate::answer::Handed>) -> anyhow::Result<Asked> {
         let router = self.running.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|r| r.router.clone());
         let Some(router) = router else {
             let why = match self.state() {
@@ -219,7 +222,10 @@ impl Opened {
             let headers = vec![("x-pondra-sqlstate".into(), "57P03".into()), ("content-type".into(), "text/plain; charset=utf-8".into())];
             return Ok(futures::future::ready(Ok(Answer { status: 503, headers, body: Body::whole(why.into()) })).boxed());
         };
-        let req = crate::node::request(method, path, headers, body, self.owner.as_deref())?;
+        let mut req = crate::node::request(method, path, headers, body, self.owner.as_deref())?;
+        if let Some(handed) = handed {
+            req.extensions_mut().insert(std::sync::Arc::new(handed));
+        }
         let (head, headed) = futures::channel::oneshot::channel();
         let (pieces, body) = mpsc::channel(2);
         runtime().spawn(answer(router, req, head, pieces));

@@ -339,7 +339,7 @@ fn plan_id(plan: &Arc<dyn ExecutionPlan>) -> String {
     fn reads(p: &Arc<dyn ExecutionPlan>) -> bool {
         let passes = match p.downcast_ref::<RepartitionExec>() {
             Some(r) => !matches!(r.partitioning(), Partitioning::Hash(..)),
-            None => matches!(p.name(), "FilterExec" | "ProjectionExec" | "UnionExec" | "CoalesceBatchesExec" | "CoalescePartitionsExec" | "CooperativeExec"),
+            None => matches!(p.name(), "FilterExec" | "ProjectionExec" | "UnionExec" | "CoalesceBatchesExec" | "CoalescePartitionsExec" | "SlicesExec" | "CooperativeExec"),
         };
         p.children().is_empty() || passes && p.children().into_iter().all(reads)
     }
