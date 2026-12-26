@@ -1395,7 +1395,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
                 }
             };
             // (a DELETE … USING joined for its RETURNING: a row deleted once, however many rows match it)
-            old.extend(if m.semi && !beside.is_empty() { once(o)? } else { o });
+            old.extend(if m.semi && !beside.is_empty() { first_matches(o)? } else { o });
             new.extend(n);
             others.extend(b);
         }
@@ -1411,7 +1411,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
 }
 
 /// Old versions of rows, each row once (by its `_row_id`).
-fn once(rows: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
+fn first_matches(rows: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
     use datafusion::arrow::array::AsArray;
     let mut seen = std::collections::HashSet::new();
     rows.iter().map(|b| {
