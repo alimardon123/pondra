@@ -394,3 +394,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    WHERE, and only a session in the lake's own settings and UTC. Each run starts every step anew (`fresh::renew`: the first rows of a sort
    keep a bound, which would drop another parent's rows). What goes wrong in it is planned whole.
    `a_point_by_another_column_answers_what_the_plan_answers`, `tests/forms/worked_out.slt`.
+590. **A scan that finds a join's rows by their keys first leaves out only what the join would** (`keys_first`, ADR-126): it goes by the join's own
+   filter as it lies in the scan, never by one made beside it, and not where the filter or a condition beside it may fail on a row
+   (`undecided::may_fail`), as a condition below the join may be what keeps that row out. Its two ways are of one scan, and all its partitions take the same.
+   Whoever waits for a join's keys waits by `join_filters::complete`, which listens before it looks: DataFusion's `wait_complete` looks first, and
+   a filter completed in between leaves it waiting for ever.
+   `a_joins_few_keys_are_looked_up_in_the_files_first`, `a_filter_completed_as_it_is_waited_for_is_heard_of`.
+610. **A top N run twice reads each row once, and the bound of the first run never meets its own rows** (`best_pages`, ADR-143): the first run takes some
+   pages of one file, the second the rest of that file and all others, so a step between the sort and the scan must say of each row by itself what
+   becomes of it (`best_pages::way`: no aggregate, no limit, no join whose other side is big). The sort lets go of a row that ties with its bound, and
+   the first run's last row is that tie: its rows go past the second's sort, into the one that takes both.
+   `a_top_n_reads_the_best_pages_of_a_file_first`.

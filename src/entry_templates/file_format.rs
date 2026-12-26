@@ -2,15 +2,18 @@
 //! entries. Copy this file to `catalog/src/file_formats/<name>.rs` (where those two are), add its `pub mod` line in
 //! catalog/src/file_formats.rs, and rename what it names.
 use crate::file_formats::parquet::PARQUET;
-use crate::file_formats::{Blocks, Columns, Indexed, Rows, TableFileFormat, TableWriter, Take};
+use crate::file_formats::{Blocks, Columns, Indexed, Pages, Rows, TableFileFormat, TableWriter, Take};
 use anyhow::Result;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::datasource::file_format::FileFormat;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::source::DataSourceExec;
+use datafusion::execution::TaskContext;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ExecutionPlan;
+use futures::future::BoxFuture;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// What the docs say the format is, in one line (`pondra.file_formats`' `about`).
@@ -32,6 +35,9 @@ impl TableFileFormat for TemplateFormat {
     fn select(&self, file: PartitionedFile, rows: &Rows) -> Option<PartitionedFile> { PARQUET.select(file, rows) }
     fn take(&self) -> Option<&dyn Take> { PARQUET.take() }
     fn filtering(&self, scan: &DataSourceExec) -> Option<Arc<dyn ExecutionPlan>> { PARQUET.filtering(scan) }
+    fn worth<'a>(&self, scan: &'a DataSourceExec, ctx: &'a Arc<TaskContext>, keys: u64, kept: f64, most: f64) -> BoxFuture<'a, bool> { PARQUET.worth(scan, ctx, keys, kept, most) }
+    fn pages<'a>(&self, scan: &'a DataSourceExec, ctx: &'a Arc<TaskContext>, file: &'a PartitionedFile, column: &'a str) -> BoxFuture<'a, Option<Pages>> { PARQUET.pages(scan, ctx, file, column) }
+    fn only(&self, file: PartitionedFile, ranges: &[Range<usize>], rows: usize) -> Option<PartitionedFile> { PARQUET.only(file, ranges, rows) }
     fn applies(&self, filter: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool { PARQUET.applies(filter, schema) }
     fn blocks(&self) -> Option<&dyn Blocks> { PARQUET.blocks() }
     fn columns(&self) -> Option<&dyn Columns> { PARQUET.columns() }
