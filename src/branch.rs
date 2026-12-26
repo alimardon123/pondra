@@ -1229,6 +1229,8 @@ async fn refresh_body(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
             puts.push((key, p.to_vec()));
             fills.push(fill);
         }
+        // (its rows are the base's now, and as of the base's last run: kept from a change of its table's here, they'd stay behind)
+        gone.push(crate::store::producer_key(&crate::rerun::exact_mark(crate::views::job_id(v, &view))));
     }
     lake.cat.commit(puts, &gone).await?;
     crate::views::forget(lake); // (the sequencer's views as they are now: invariant 77)

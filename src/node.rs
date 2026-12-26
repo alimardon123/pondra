@@ -16401,6 +16401,12 @@ mod tests {
                 ("means", "SELECT day, count(DISTINCT who) AS u, avg(price) AS s FROM seen GROUP BY day", 0),
                 ("parts", "SELECT day, count(DISTINCT part) AS u FROM seen GROUP BY day", 0),
                 ("most", "SELECT day, count(DISTINCT who) AS u FROM seen GROUP BY day HAVING count(DISTINCT who) > 10", 0),
+                // (each day and name's last row only, or each one's rows counted: a row that comes puts another out)
+                ("newest", "SELECT day, count(*) AS n, count(DISTINCT who) AS u FROM (SELECT day, who, row_number() OVER (PARTITION BY day, name ORDER BY at DESC, who DESC, price DESC) AS nth FROM seen) WHERE nth = 1 GROUP BY day", 0),
+                ("often", "SELECT day, count(DISTINCT c) AS u FROM (SELECT day, name, count(*) AS c FROM seen GROUP BY day, name) GROUP BY day", 0),
+                ("commits", "SELECT kind, count(*) AS n, count(DISTINCT _version) AS u FROM seen GROUP BY kind", 0),
+                ("late", "SELECT kind, count(DISTINCT who) AS u, count(*) FILTER (WHERE _updated_at > TIMESTAMPTZ '2000-01-01 00:00:00Z') AS n FROM seen GROUP BY kind", 0),
+                ("digits", "SELECT kind, count(*) AS n, count(DISTINCT substr(name, 6)::INT) FILTER (WHERE name LIKE 'Name _%') AS u FROM seen GROUP BY kind", 2),
             ];
             let (mut ids, mut jobs) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
             for (name, sql, kept) in views {
@@ -16465,6 +16471,51 @@ mod tests {
                     assert_eq!(ran, *needs > 0 && kept >= *needs, "{name} after {step}: kept from what moved?");
                 }
             }
+        }
+        .await
+    }
+
+    /// A branch's REFRESH brings a view as its base last ran it beside its table as the base has it now: what came to the table between
+    /// is in no commit of the branch's, so the view's next run there works its groups out, and its counts aren't kept from a change.
+    #[tokio::test]
+    async fn a_refreshed_branchs_distinct_counts_are_worked_out() {
+        async {
+            let (base, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |app: &crate::app::App, sql: &str| run_sql(app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run(&base, "CREATE TABLE seen (kind INT, who BIGINT); INSERT INTO seen SELECT 1, value FROM range(100)").await;
+            run(&base, "CREATE MATERIALIZED VIEW u AS SELECT kind, count(*) AS n, count(DISTINCT who) AS who FROM seen GROUP BY kind").await;
+            let settled = async |app: &crate::app::App| {
+                let at = app.lake.visible();
+                let v: crate::views::View = app.lake.cat.get(&crate::views::view_key("u")).await.unwrap().unwrap();
+                let mark = crate::store::producer_key(&crate::rerun::producer(crate::views::job_id("u", &v)));
+                for _ in 0..400 {
+                    app.run_tasks().await.unwrap();
+                    if app.lake.cat.get::<u64>(&mark).await.unwrap().is_some_and(|d| d >= at) {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                panic!("the view hasn't run to {at}");
+            };
+            run(&base, "INSERT INTO seen VALUES (1, 1000)").await;
+            settled(&base).await;
+            let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
+            let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None, listed_ms: None };
+            base.lake.cat.commit(vec![(crate::branch::pin_key(&me), crate::store::json(&pin))], &[]).await.unwrap();
+            let made = crate::branch::Make { base: base.lake.url.clone(), me: me.clone(), lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None };
+            crate::branch::make(&crate::store::Lake::open(&me, true, false, super::native(true)).await.unwrap(), made, &crate::rights::Scope::everything()).await.unwrap();
+            let (dev, _dev_marks) = lake_app_at(&me, super::native(true), 0).await;
+            run(&dev, "INSERT INTO seen VALUES (1, 2000)").await;
+            settled(&dev).await;
+            assert_eq!(run(&dev, "SELECT n, who FROM u").await, "102 102");
+            // (the base's view hasn't run since)
+            run(&base, "INSERT INTO seen VALUES (1, 3000), (1, 3001)").await;
+            run(&dev, &format!("ALTER DATABASE {} REFRESH seen", crate::text::quoted(&crate::ddl::lake_name(&dev.lake)))).await;
+            assert_eq!(run(&dev, "SELECT count(*) FROM seen").await, "103");
+            run(&dev, "INSERT INTO seen VALUES (1, 3001), (1, 4000)").await;
+            settled(&dev).await;
+            assert_eq!(run(&dev, "SELECT n, who FROM u").await, "105 104", "with the base's two rows");
         }
         .await
     }

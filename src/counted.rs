@@ -20,20 +20,22 @@ use datafusion::common::{Column, ScalarValue};
 use datafusion::datasource::MemTable;
 use datafusion::functions_aggregate::expr_fn::count;
 use datafusion::logical_expr::{Aggregate, Expr, ExprFunctionExt, LogicalPlan, LogicalPlanBuilder};
-use datafusion::prelude::{lit, SessionContext};
+use datafusion::prelude::{lit, when};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// A run is kept from the rows that came where they are at most one in as many of its table's: finding their pairs reads a pair's
-/// columns of the table for each expression counted, where working their groups out reads the groups' rows once.
-const FEW: u64 = 8;
+/// A run is kept from the rows that came where they are at most one in as many of its table's for each expression counted: finding
+/// their pairs reads the table's columns of each, where working their groups out reads the groups' rows once.
+const FEW: u64 = 4;
 
-/// A table of fewer rows has its groups worked out as before: that is one small query, and this is two for each expression counted.
-const LEAST: u64 = if cfg!(test) { 0 } else { 1_000_000 };
+/// A table of fewer rows for each expression has its groups worked out as before: that is one small query, and this is two for each.
+const LEAST: u64 = if cfg!(test) { 0 } else { 500_000 };
 
-/// Is a view of a table of `rows` rows better kept from the `moved` ones that came and went than its groups worked out?
-pub(crate) fn pays(moved: u64, rows: u64) -> bool {
-    rows >= LEAST && moved.saturating_mul(FEW) <= rows
+/// Is a view that counts `sets` expressions of a table of `rows` rows better kept from the `moved` ones that came and went than its
+/// groups worked out? (Never from more than a run of first rows takes in at once: their pairs are held.)
+pub(crate) fn pays(moved: u64, rows: u64, sets: usize) -> bool {
+    let sets = sets as u64;
+    rows >= LEAST * sets && moved <= crate::rerun::STEP_ROWS && moved.saturating_mul(FEW * sets) <= rows
 }
 
 /// What a view that counts distinct values is kept from.
@@ -62,6 +64,11 @@ impl Counted {
     pub(crate) fn of(plan: &LogicalPlan) -> Option<Counted> {
         let LogicalPlan::Projection(shown) = plan else { return None };
         let LogicalPlan::Aggregate(agg) = shown.input.as_ref() else { return None };
+        // (rows as they are: what a window or a GROUP BY under it makes of a row goes by the others beside it. And a row that went
+        // doesn't bring the version it had, so what counts by it is worked out)
+        if !crate::views::alone(&agg.input, false) || !crate::views::alone(plan, true) || agg.aggr_expr.iter().any(|e| crate::rerun::by_its_commit(&agg.input, e)) {
+            return None;
+        }
         // (a value is looked for by its bytes: none that has several for one, `row_keys::tells_apart`)
         let apart = |e: &Expr| crate::sql_order::field(e, agg.input.schema()).is_some_and(|f| crate::row_keys::tells_apart(&f));
         if !agg.group_expr.iter().all(|e| !matches!(e, Expr::GroupingSet(_)) && apart(e)) {
@@ -132,9 +139,9 @@ impl Counted {
 impl Distinct {
     /// What came to the counts of each group of `by`: of the pairs with a row that `came` or `went`, those the table has now and had
     /// not, less those it had and has no more, `now` being how many rows it has of each.
-    pub(crate) async fn news(&self, by: &[String], came: Vec<RecordBatch>, went: Vec<RecordBatch>, now: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
+    pub(crate) async fn news(&self, lake: &Lake, by: &[String], came: Vec<RecordBatch>, went: Vec<RecordBatch>, now: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
         let Some(schema) = came.iter().chain(&went).map(|b| b.schema()).next() else { return Ok(vec![]) };
-        let ctx = SessionContext::new();
+        let ctx = lake.session();
         for (name, rows) in [("came", came), ("went", went), ("now", now)] {
             let rows = rows.iter().map(|b| crate::query::conform(b, &schema)).collect::<Result<Vec<_>>>()?;
             ctx.register_table(name, Arc::new(MemTable::try_new(schema.clone(), vec![rows])?))?;
@@ -158,6 +165,11 @@ impl Distinct {
 /// The groups and values of `agg`'s rows that one of `filters` lets through, and how many rows of each every one does.
 fn pairs(agg: &Aggregate, x: &Expr, filters: &[Option<Expr>]) -> Result<LogicalPlan> {
     let any = filters.iter().cloned().collect::<Option<Vec<_>>>().and_then(|all| all.into_iter().reduce(Expr::or));
+    // (a value that may fail is worked out where a FILTER keeps the row, as a count's own is, `checked`)
+    let x = &match &any {
+        Some(any) if !matches!(x, Expr::Column(_)) => when(any.clone(), x.clone()).end()?,
+        _ => x.clone(),
+    };
     let asked = any.into_iter().fold(x.clone().is_not_null(), Expr::and);
     let rows = |(n, only): (usize, &Option<Expr>)| -> Result<Expr> {
         let all = count(lit(1i64));

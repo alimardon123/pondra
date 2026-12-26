@@ -126,15 +126,14 @@ const ENDED: &str = "__ended";
 
 impl Rerun {
     /// What this view is kept from, its query planned as `plan`, where it counts distinct values and is kept from the rows its table gains.
-    fn counts(&self, plan: &LogicalPlan) -> Option<Counted> {
-        let by_key = self.counted != Some(false) && self.full.is_none() && self.joins.is_empty() && self.newest.is_none() && self.versions.is_none();
-        by_key.then(|| Counted::of(peeled(plan))).flatten().filter(|c| c.by == self.keys)
-    }
+    fn counts(&self, plan: &LogicalPlan) -> Option<Counted> { self.may_count().then(|| Counted::of(peeled(plan))).flatten().filter(|c| c.by == self.keys) }
+
+    fn may_count(&self) -> bool { self.counted != Some(false) && self.full.is_none() && self.joins.is_empty() && self.newest.is_none() && self.versions.is_none() }
 }
 
 /// Is `v` a view whose rows a run leaves exactly as of its commit (`Rerun::counts`, `exact_mark`)?
 async fn counts(lake: &Lake, v: &View, r: &Rerun, now: u64) -> Result<bool> {
-    if let Some(known) = r.counted {
+    if let Some(known) = r.counted.or((!r.may_count()).then_some(false)) {
         return Ok(known);
     }
     let ctx = run_session(lake, v, now).await?;
@@ -667,10 +666,9 @@ fn to_base(p: &LogicalPlan, e: &Expr) -> Option<Expr> {
 /// of the commit that took it, never its own (`jobs::change`), and a GROUP BY over joins reads its change without any
 /// (`moved_rows`). So the change can't say which keys such a view must work out again. (`_row_id` and `_created_at` are a row's own from its first version on.)
 pub(crate) fn picks_by_system_columns(plan: &LogicalPlan) -> bool {
-    let unknown: &[&str] = if over_joins(plan) { &crate::text::NAMES } else { &[VERSION, crate::text::UPDATED] };
-    let is = |e: &Expr| e.column_refs().iter().any(|c| unknown.contains(&c.name.as_str()));
-    // (each column on its own: an unnested one beside a system column doesn't hide it)
-    let reads = |input: &LogicalPlan, e: &Expr| e.column_refs().into_iter().any(|c| to_base(input, &Expr::Column(c.clone())).is_some_and(|e| is(&e)));
+    let unknown: &[&str] = if over_joins(plan) { &crate::text::NAMES } else { &ITS_COMMIT };
+    let is = |e: &Expr| names_one(e, unknown);
+    let reads = |input: &LogicalPlan, e: &Expr| reads_one(input, e, unknown);
     let Ok(k) = keyed(plan) else {
         // (windows over a join: the change gives the keys alone, `touched_in`)
         return window(plan).and_then(partitioned).is_some_and(|(by, input)| by.into_iter().any(|c| reads(input, &Expr::Column(c))));
@@ -683,6 +681,19 @@ pub(crate) fn picks_by_system_columns(plan: &LogicalPlan) -> bool {
             LogicalPlan::Join(j) => j.on.iter().any(|(l, r)| reads(&j.left, l) || reads(&j.right, r)) || j.filter.iter().any(is),
             _ => false,
         })
+}
+
+/// What a row taken away has of the commit that took it.
+const ITS_COMMIT: [&str; 2] = [VERSION, crate::text::UPDATED];
+
+/// Does `e`, over `input`, read what a row taken away doesn't bring as it was (`picks_by_system_columns`)?
+pub(crate) fn by_its_commit(input: &LogicalPlan, e: &Expr) -> bool { reads_one(input, e, &ITS_COMMIT) }
+
+fn names_one(e: &Expr, of: &[&str]) -> bool { e.column_refs().iter().any(|c| of.contains(&c.name.as_str())) }
+
+/// Does `e` read one of a table's columns `of`, through `input`? (Each column on its own: an unnested one beside it doesn't hide it.)
+fn reads_one(input: &LogicalPlan, e: &Expr, of: &[&str]) -> bool {
+    e.column_refs().into_iter().any(|c| to_base(input, &Expr::Column(c.clone())).is_some_and(|e| names_one(&e, of)))
 }
 
 /// `e` with each column of `schema` replaced by what `f` gives its place; None if one has nothing.
@@ -2252,7 +2263,7 @@ async fn run(app: &crate::app::App, seq: &crate::log::Sequencer, view: &str, v: 
 }
 
 /// About the most of its source's rows one step of a run of first rows takes in (`step`); a thousand in tests, so that theirs go in steps.
-const STEP_ROWS: u64 = if cfg!(test) { 1_000 } else { 2_000_000 };
+pub(crate) const STEP_ROWS: u64 = if cfg!(test) { 1_000 } else { 2_000_000 };
 
 /// The commit up to which `view`'s next step goes, where it keeps first rows from the rows added since its last run (`Work::Top`) and
 /// there are more than `most` of them: the first by which that many came. A run holds what it reads whole, every column of it, so one far
@@ -2945,7 +2956,7 @@ async fn added(lake: &Lake, v: &View, r: &Rerun, done: u64, now: u64) -> Result<
 /// to in each group. None when the view is another, when its rows aren't exactly its last run's (`exact_mark`), when so many moved that
 /// its groups are as well worked out from the table (`counted::pays`), or when rows went that it can't take back.
 async fn counted(lake: &Lake, view: &str, v: &View, r: &Rerun, done: u64, now: u64, change: &Change) -> Result<Option<Work>> {
-    if r.counted == Some(false) || r.full.is_some() || !crate::counted::pays(change.wrote + change.took, change.tables) {
+    if r.counted == Some(false) || r.full.is_some() || !crate::counted::pays(change.wrote + change.took, change.tables, 1) {
         return Ok(None);
     }
     if lake.cat.get::<u64>(&producer_key(&exact_mark(crate::views::job_id(view, v)))).await? != Some(done) {
@@ -2956,7 +2967,7 @@ async fn counted(lake: &Lake, view: &str, v: &View, r: &Rerun, done: u64, now: u
     let ctx = crate::query::session_as_of(lake, &sql, now, &scope).await?;
     kept_as_written(&ctx);
     let plan = crate::engine::sql(&ctx, &sql).await?.into_unoptimized_plan();
-    let Some(c) = r.counts(&plan) else { return Ok(None) };
+    let Some(c) = r.counts(&plan).filter(|c| crate::counted::pays(change.wrote + change.took, change.tables, c.sets.len())) else { return Ok(None) };
     let partial = c.partial(&lake.cat.get(&table_key(view)).await?.context("view without table")?);
     // (what came and went is read exactly: a row of a later commit would count as one that was there. A row that came and went in
     // between is in both where the log's commits are read one by one, and in one of them where files are)
@@ -2990,7 +3001,7 @@ async fn counted(lake: &Lake, view: &str, v: &View, r: &Rerun, done: u64, now: u
         let keys = came.iter().chain(&went).map(|b| Ok(b.project(&(0..=c.by.len()).collect::<Vec<_>>())?)).collect::<Result<Vec<_>>>()?;
         if !keys.is_empty() {
             let now = collected(&lake.node, &ctx, restrict(&set.pairs, &scan(keys)?, None)?).await?;
-            moved.extend(set.news(&c.by, came, went, now).await?);
+            moved.extend(set.news(lake, &c.by, came, went, now).await?);
         }
     }
     #[cfg(test)]
@@ -3350,6 +3361,7 @@ async fn commit_away(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
     if crate::env::is_set("PONDRA_TRACE_RERUN") {
         eprintln!("rerun {view} (the leader): its change read, {} parts {:.3} s", old.len(), t0.elapsed().as_secs_f64());
     }
+    let exact = counts(lake, v, r, now).await?;
     let _guard = waiting(waited, lock.lock()).await;
     let job = crate::views::job_id(view, v);
     if lake.cat.get::<View>(&crate::views::view_key(view)).await?.and_then(|v| v.rerun).is_none_or(|x| x.id != r.id) {
@@ -3362,7 +3374,6 @@ async fn commit_away(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
     let like = |parts: &[RecordBatch], shape: &RecordBatch| parts.iter().all(|b| b.schema().fields() == shape.schema().fields());
     let shaped = like(&old, &old_shape) && like(&new, &new_shape); // (every part's: a member's or the splitter's)
     ensure!(shaped && !moved_since(lake, seen, lake.visible(), &[view.to_string()]).await?, "materialized view {view}: its rows moved while a member worked out its run; the next run works them out again");
-    let exact = counts(lake, v, r, now).await?;
     Ok((commit(lake, seq, view, job, &meta, old, new, done, now, waited, tick, exact).await?, why))
 }
 
@@ -3475,6 +3486,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
         timing(lake, view, r, &work, t0.elapsed()); // (its read and work-out, for J8 piece 2's guard: `slower`)
         // Under the lake's lock, as a change is (invariant 56): this view still the one this run is
         // for (dropped and made again meanwhile, it's another), and its rows as they are.
+        let exact = counts(lake, v, r, now).await?;
         let guard = waiting(waited, lock.lock()).await;
         tr("locked");
         if lake.cat.get::<View>(&crate::views::view_key(view)).await?.and_then(|v| v.rerun).is_none_or(|x| x.id != r.id) {
@@ -3505,7 +3517,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
             continue;
         }
         tr("appends");
-        let did = commit(lake, seq, view, crate::views::job_id(view, v), &meta, vec![old], vec![new], done, now, waited, tick, counts(lake, v, r, now).await?).await?;
+        let did = commit(lake, seq, view, crate::views::job_id(view, v), &meta, vec![old], vec![new], done, now, waited, tick, exact).await?;
         tr("committed");
         if did != crate::runs::Did::Nothing {
             turn.job.with(|runs| runs.own.ran = Some((now, ran_ms))); // (its commit landed: the table holds this run's answer, at mark `now`)
