@@ -70,6 +70,22 @@ SELECT o.a FROM os_s o WHERE EXISTS (SELECT 1 FROM (SELECT * FROM os_r WHERE fal
 ----
 3
 
+# (a side whose column is made wider for the other's type: the condition lost the cast, and the plan was refused)
+query II
+SELECT * FROM (SELECT * FROM (SELECT a, c FROM os_s) w UNION ALL SELECT a, 1::bigint FROM os_r WHERE false) q WHERE c > 1 AND c < 4 ORDER BY a
+----
+2 2
+3 3
+
+query II
+SELECT * FROM (SELECT * FROM (SELECT a, c FROM os_s) w UNION ALL SELECT a, 1::bigint FROM os_r WHERE false) q WHERE c > 4 AND c < -1
+----
+
+query IR
+SELECT * FROM (SELECT * FROM (SELECT a, c FROM os_s) w UNION ALL SELECT a, 1.5 FROM os_r WHERE false) q WHERE c > 1.5 AND c < 2.5
+----
+2 2
+
 statement ok
 CREATE VIEW os_v AS SELECT 'old' AS kind, r.* FROM os_r r WHERE false UNION ALL SELECT 'new', q.* FROM (SELECT x.a, y.b, x.c FROM os_s x JOIN os_r y ON x.a = y.a) q
 
