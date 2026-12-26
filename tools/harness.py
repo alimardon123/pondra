@@ -21711,7 +21711,7 @@ def begin():
             c.execute("BEGIN")
             c.execute(f"DROP TABLE {t('ao')}")
             c.execute(f"CREATE TABLE {t('ao')} AS SELECT 7 AS z")  # (the transaction's own too, T8)
-            c.execute(f"CREATE VIEW {t('ao')}_v AS SELECT 1 AS one")  # (DDL that runs at once: the drop and the table at once first)
+            c.execute(f"CREATE SEQUENCE {t('ao')}_v")  # (DDL that runs at once: the drop and the table at once first)
             c.execute("ROLLBACK")
             r["at once"] = ([x[0] for x in o.execute(f"SELECT z FROM {t('ao')}").fetchall()], any(f"So did the DROP TABLE of {t('ao')}" in m for m in notes))
         t2[door] = r
@@ -21814,7 +21814,7 @@ def begin():
             c.execute("BEGIN")
             c.execute(f"ALTER TABLE {t('ao')} ADD COLUMN k INT")
             c.execute(f"INSERT INTO {t('ao')} VALUES (3, 30)")
-            c.execute(f"CREATE VIEW {t('ao')}_x AS SELECT 1 AS z")  # (runs at once: the ALTER first)
+            c.execute(f"CREATE SEQUENCE {t('ao')}_x")  # (runs at once: the ALTER first)
             c.execute("COMMIT")
             r["at once"] = (cols(o, t("ao")), rows(o, t("ao")), len(rows(o, f"{t('ao')}_x", "z")), any(f"So did the ALTER TABLE of {t('ao')}" in m for m in notes))
         t3[door] = r
