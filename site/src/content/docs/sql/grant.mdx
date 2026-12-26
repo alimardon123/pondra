@@ -105,9 +105,10 @@ GRANT SELECT ON [TABLE] t TO name, … WHERE condition;
 -- Lets queries use a secret for the URLs its scope covers
 GRANT USAGE ON SECRET s TO name, …;
 
--- Lets a user branch a database or a schema, or apply a project
+-- Lets a user branch a database or a schema, apply a project, or approve its plans
 GRANT CLONE ON DATABASE d | SCHEMA s TO name, …;
 GRANT APPLY ON DATABASE d TO name, …;
+GRANT APPROVE ON DATABASE d TO name, …;
 
 -- Gives a role to users
 GRANT role, … TO user, …;
@@ -549,7 +550,8 @@ this grant. Its values are never shown.
 ### Let someone branch
 
 `GRANT CLONE` lets a user make branches of a database or a schema, and it owns each one it makes. `GRANT APPLY`
-lets a user apply a project to a database, without being an admin.
+lets a user apply a project to a database, without being an admin. `GRANT APPROVE` lets a user
+[approve a plan](/pondra/guides/approvals/) that waits on a database, and neither apply it nor read rows.
 
 **When to use it:** a developer makes a branch of the sales schema to try a change in.
 

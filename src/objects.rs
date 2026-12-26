@@ -1667,7 +1667,7 @@ mod tests {
         for k in ["ns/s", "q/v", "v/m", "sq/s", "ix/i", "ty/t", "r/f", "j/nightly", "ip/okta", "f/fn", "cm/relation/t", "cm/database/d"] {
             assert!(readable(k), "{k} is read by a page");
         }
-        for k in ["a/lake", "z/auth", "u/ali", "e/key", "sh/share", "sr/recipient", "bs", "pn/x", "cm/user/ali", "cm/secret/k", "cm/share/s", "cm/recipient/r", "cm/column/t/c", "x/t/1", "dt/t/1", "dk/relation/v/1", "dk/secret/k/1", "dl", "m", "k/job", "quiet", ""] {
+        for k in ["a/lake", "z/auth", "u/ali", "e/key", "sh/share", "sr/recipient", "bs", "pn/x", "pa/p1", "cm/user/ali", "cm/secret/k", "cm/share/s", "cm/recipient/r", "cm/column/t/c", "x/t/1", "dt/t/1", "dk/relation/v/1", "dk/secret/k/1", "dl", "m", "k/job", "quiet", ""] {
             assert!(!readable(k), "{k} is never a page's");
         }
     }

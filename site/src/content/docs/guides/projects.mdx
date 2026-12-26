@@ -142,8 +142,8 @@ and `CALL apply('shop', env => 'prod', test => true)` applies it.
 
 ## Tests
 
-`tests/` holds queries. Each should return no rows: any row it returns is a failure. The tests run after every
-apply, and `pondra test` runs them alone. This one fails when a sale has no amount:
+`tests/` holds queries. Each should return no rows: any row it returns is a failure. A test runs on the live
+database, so one that writes or calls a procedure is refused. The tests run after every apply, and `pondra test` runs them alone. This one fails when a sale has no amount:
 
 ```bash
 # A test that fails when a sale has no amount
@@ -257,4 +257,5 @@ The [command line](/pondra/reference/cli/#pondra-plan-apply-and-the-projects-com
 ## Related
 
 - [Try changes on a branch](/pondra/guides/environments/): the database a project makes, as a branch.
+- [Approve changes to production](/pondra/guides/approvals/): an apply that waits for someone's yes.
 - [Deploy from CI](/pondra/guides/deploy-from-ci/): the same apply, run by your Git host for each pull request.

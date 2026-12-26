@@ -6,7 +6,7 @@ description: The pondra npm package, with every method of a connection, its argu
 import { Aside } from '@astrojs/starlight/components';
 
 The `pondra` package is a small client for a node's HTTP API. It has no dependencies and runs on
-Node 18 or later, or on any runtime with `fetch`. It is an ES module. `connect` is the one way in: it
+Node 20.16 or later, or on any runtime with `fetch`. It is an ES module, which `require("pondra")` loads too from Node 20.19 on. `connect` is the one way in: it
 reaches a node that is running, or opens a lake and runs its node inside this process. It returns the
 connection at once, a `Pondra` (`new Pondra(url, options)` does the same for a node). A query is a
 [frame](#frames), with nodejs-polars' names for Python's frames: the same steps send the same SQL text
@@ -635,6 +635,10 @@ console.log(plan.plan.steps); // what an apply would do
 const done = await db.apply("sales", { env: "dev", test: true });
 console.log(done.ok, done.tests);
 ```
+
+On a database that [waits for an approval](/pondra/guides/approvals/), `apply` gives
+`{ waiting: id, ok: false, steps }` and changes nothing. `await db.approve(id, { note })` accepts that plan, for
+someone who holds APPROVE, and `await db.apply(null, { plan: id })` then runs it as it was made.
 
 ## Close
 

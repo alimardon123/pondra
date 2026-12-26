@@ -102,6 +102,8 @@ ALTER DATABASE name REFRESH [t, …];
 
 -- Protects a database, or sets how renames are followed
 ALTER DATABASE name SET (protected = true | false);
+ALTER DATABASE name SET (approval = true | false);
+ALTER DATABASE name SET (self_approval = true | false);
 ALTER DATABASE name SET (binding = 'object' | 'name');
 ALTER DATABASE name RESET (binding);
 
@@ -327,6 +329,9 @@ ALTER DATABASE prod SET (protected = true);
 -- Lift the protection, as an admin
 ALTER DATABASE prod SET (protected = false);
 ```
+
+`approval = true` protects a database too, and makes each apply wait until someone approves its plan.
+`self_approval = false` refuses an approval by whoever made the plan. [Approve changes to production](/pondra/guides/approvals/) shows both.
 
 ### Choose how renames are followed
 
