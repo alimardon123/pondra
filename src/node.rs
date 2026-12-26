@@ -3211,6 +3211,15 @@ mod tests {
                 "SELECT o.id, c.name AS cname FROM orders o INNER JOIN customers c ON c.id = o.customer WHERE o.item = 1 ORDER BY o.id LIMIT 2 OFFSET 1",
                 "SELECT o.id, c.name AS cname FROM orders o LEFT JOIN customers c ON c.id = o.customer WHERE o.item = 1 ORDER BY o.total DESC, o.id LIMIT 3",
                 "SELECT o.id, c.name AS cname FROM orders o LEFT JOIN customers c ON c.id = o.customer WHERE o.customer = 1 AND o.name = 'o1'",
+                // (tables named by commas, in any order, and a value said of the key that a column is equal to)
+                "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE o.id = 5 AND c.id = o.customer",
+                "SELECT o.id, c.name AS cname FROM customers c, orders o WHERE (o.customer = c.id) AND o.id IN (1, 2, 3, 4)",
+                "SELECT * FROM customers c, orders o WHERE c.id = o.customer AND o.id = 1",
+                "SELECT o.id, c.name AS cname, r.name AS rname FROM regions r, customers c, orders o WHERE (r.id = c.region AND c.id = o.customer) AND o.id = 1",
+                "SELECT o.id, p.price FROM orders o, prices p WHERE p.item = 1 AND p.item = o.item AND p.day = o.day ORDER BY o.id LIMIT 3",
+                "SELECT o.id, c.name AS cname, p.price FROM orders o LEFT JOIN customers c ON c.id = o.customer, prices p WHERE p.item = o.item AND p.day = o.day AND o.id = 3",
+                "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE c.id = o.customer AND c.id = 99",
+                "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1 AND c.id = 1",
             ];
             let check = |stage: &'static str| {
                 let (app, scope) = (app.clone(), scope.clone());
@@ -3268,8 +3277,9 @@ mod tests {
     }
 
     /// What a join by key takes is what is listed here, and what it leaves to a plan is every other join: USING, NATURAL, RIGHT,
-    /// FULL, CROSS, an extra condition, `<`, a part of a key, a column that isn't a key, a condition or a sort on the joined table,
-    /// a bare name two tables have, a count, a grouping, a table joined twice unaliased, and columns with one name.
+    /// FULL, CROSS, an extra condition, `<`, a part of a key, a column that isn't a key, a condition or a sort on the joined table
+    /// (but on its key, equal to a column of the same type, where a row must match), a bare name two tables have, a count, a grouping,
+    /// a table joined twice unaliased, and columns with one name; and tables named by commas that no key joins.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_join_by_key_takes_what_it_can_answer() {
         async {
@@ -3297,11 +3307,101 @@ mod tests {
                 "SELECT o.total, o.* FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
                 "SELECT *, o.* FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
                 "SELECT o.id AS name, c.name FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
-                "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1 AND c.id = 1",
+                "SELECT o.id, c.name AS cname FROM orders o LEFT JOIN customers c ON c.id = o.customer WHERE o.id = 1 AND c.id = 1",
+                "SELECT c.id, r.name AS rname FROM customers c, regions r WHERE r.id = c.region AND c.id = 1 AND r.id = 1",
+                "SELECT o.id FROM orders o, customers c WHERE o.id = 1",
+                "SELECT o.id, p.price FROM orders o, prices p WHERE p.item = o.item AND o.id = 5",
+                "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE c.id = o.customer AND c.name = 'ann' AND o.id = 1",
+                "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE c.id = o.customer AND c.id = o.item AND o.id = 1",
+                "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE c.id = o.customer AND c.name = o.name AND o.id = 1",
+                "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE c.id = o.customer AND (o.id = 1 OR c.id = 2)",
+                "SELECT o.id, c.name AS cname FROM orders o, customers c JOIN regions r ON r.id = c.region WHERE c.id = o.customer AND o.id = 1",
+                "SELECT o.id, r.name AS rname FROM orders o JOIN customers c ON c.id = o.customer, regions r WHERE r.id = c.region AND c.id = o.item AND o.id = 1",
             ];
             for sql in left {
                 assert!(crate::serve::plan_of(&app.lake, sql).await.unwrap().is_none(), "{sql}: SQL's to answer");
             }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// An UPDATE or a DELETE by another column than the key, or by a part of it, changes what the planned one does (`txn::change_keys`,
+    /// `keys_met`), and each row to the same: in the log alone, one file, several files and the log, and files alone, with rows moved,
+    /// deleted and written again in each part. One it can't find the rows of is the plan's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_by_another_column_changes_what_the_planned_one_does() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE items (bill INT, line INT, item BIGINT, qty INT, note VARCHAR, PRIMARY KEY (bill, line))").await.unwrap();
+            let rows = (1..=20).flat_map(|b| (1..=5).map(move |l| format!("({b}, {l}, {}, {l}, {})", b * l % 7, if l == 3 { "NULL".into() } else { format!("'n{l}'") }))).collect::<Vec<_>>().join(", ");
+            run_sql(&app, &node, &format!("INSERT INTO items VALUES {rows}")).await.unwrap();
+            let cases = [
+                "UPDATE items SET qty = qty + 1 WHERE bill = 7",
+                "UPDATE items SET note = 'x', qty = 0 WHERE bill = 7 AND line > 2",
+                "UPDATE items SET qty = item + line WHERE item = 3",
+                "UPDATE items SET note = upper(note) WHERE item IN (1, 2) AND note IS NOT NULL",
+                "UPDATE items SET note = NULL WHERE line = 2 AND bill BETWEEN 3 AND 9",
+                "UPDATE items SET qty = 1 WHERE bill = 999",
+                "DELETE FROM items WHERE bill = 7",
+                "DELETE FROM items WHERE note = 'n4' AND qty <> 4",
+                "DELETE FROM items WHERE item = 0 AND note IS NULL",
+            ];
+            let left = ["DELETE FROM items WHERE bill > 7", "DELETE FROM items WHERE note IS NULL", "UPDATE items SET line = 9 WHERE bill = 7", "DELETE FROM items WHERE bill = 7 OR item = 2", "DELETE FROM items WHERE qty + 1 = 3"];
+            // (each row as its columns' names and texts, in one order)
+            let told = |batches: &[datafusion::arrow::array::RecordBatch]| {
+                let mut rows: Vec<String> = batches.iter().flat_map(|b| (0..b.num_rows()).map(move |i| {
+                    let mut row: Vec<String> = b.schema().fields().iter().zip(b.columns()).map(|(f, c)| format!("{}={}", f.name(), datafusion::arrow::util::display::array_value_to_string(c, i).unwrap())).collect();
+                    row.sort();
+                    row.join(" ")
+                })).collect();
+                rows.sort();
+                rows
+            };
+            let check = |stage: &'static str| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    app.query("SELECT * FROM items", Some("0"), &scope).await.unwrap();
+                    let hot = crate::hot::of(&app.lake);
+                    for _ in 0..2000 {
+                        if hot.usage().2 == 0 {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    let meta = app.lake.cat.meta(&crate::store::table_key("items")).await.unwrap().unwrap();
+                    let rules = meta.rules().unwrap();
+                    let mut changed = 0;
+                    for sql in cases {
+                        let stmt = crate::write::parse(sql).unwrap();
+                        let change = crate::txn::point_change(&app.lake, "items", &meta, &stmt, &scope).unwrap_or_else(|| panic!("{stage}: {sql}: a few rows'"));
+                        assert!(matches!(change.rows, crate::txn::Rows::Meeting(_)), "{stage}: {sql}: by another column");
+                        let (old, new) = crate::txn::change_keys(&app.lake, "items", &meta, &change, None, None).await.unwrap().unwrap_or_else(|| panic!("{stage}: {sql}: worked out with no plan"));
+                        let planned = crate::change::rows_of(&app.lake, "items", &meta, &rules, &stmt, app.lake.visible(), &scope, None).await.unwrap();
+                        assert_eq!(told(&old), told(&planned.0), "{stage}: {sql}: the rows it changes");
+                        assert_eq!(told(&new), told(&planned.1), "{stage}: {sql}: what they become");
+                        changed += told(&old).len();
+                    }
+                    assert!(changed > 20, "{stage}: {changed} rows changed by them all");
+                    for sql in left {
+                        assert!(crate::txn::point_change(&app.lake, "items", &meta, &crate::write::parse(sql).unwrap(), &scope).is_none(), "{stage}: {sql}: SQL's");
+                    }
+                }
+            };
+            check("log").await;
+            app.tier_all(0).await.unwrap();
+            check("one file").await;
+            run_sql(&app, &node, "UPDATE items SET item = 3 WHERE bill = 7 AND line = 1").await.unwrap();
+            run_sql(&app, &node, "DELETE FROM items WHERE bill = 7 AND line = 2").await.unwrap();
+            run_sql(&app, &node, "UPDATE items SET item = 100 WHERE item = 2").await.unwrap();
+            app.tier_all(0).await.unwrap();
+            run_sql(&app, &node, "INSERT INTO items VALUES (7, 2, 3, 2, 'back'), (7, 9, 1, 4, 'n4'), (21, 1, 3, 9, NULL)").await.unwrap();
+            run_sql(&app, &node, "DELETE FROM items WHERE bill = 7 AND line = 4").await.unwrap();
+            check("several files and the log").await;
+            app.tier_all(0).await.unwrap();
+            check("files alone").await;
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         }
@@ -3413,8 +3513,8 @@ mod tests {
     }
 
     /// A point by another column is the plan's to answer for a reader that a cap or a row filter holds to, for a NULL parameter, and
-    /// inside a transaction that is REPEATABLE READ, that has written the table, or that has changed it (`statement::read_point`).
-    /// Outside those, the same statement is answered by the point.
+    /// inside a transaction that is REPEATABLE READ, or that has altered the table (`statement::read_point`). Outside those, the same
+    /// statement is answered by the point, and in a transaction that wrote the table with its rows as it has them (`txn::met_here`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_point_by_another_column_is_the_plans_for_a_capped_filtered_or_changing_reader() {
         use datafusion::scalar::ScalarValue;
@@ -3455,7 +3555,8 @@ mod tests {
             };
             assert!(got(ScalarValue::Int64(Some(77))).await, "a parameter's value: the point");
             assert!(!got(ScalarValue::Int64(None)).await, "a NULL parameter: SQL's");
-            // (rows that came straight into the table's files, or left them, after the commit it is read as of: a plan's to tell apart)
+            // (rows that came straight into the table's files, or left them, after the commit it is read as of: a plan's to tell apart, for a
+            // read and a write alike)
             let p = crate::serve::point(&app.lake, sql, &node.scope).await.unwrap().unwrap();
             let (upto, checks) = (app.lake.visible(), p.checks(&Default::default()).unwrap());
             for (came, left) in [(0, 0), (1, 0), (0, 1)] {
@@ -3464,10 +3565,11 @@ mod tests {
                 meta.rows_at = meta.rows_at.max(came * (upto + 1));
                 meta.purges.extend((left > 0).then_some((upto + 1, 0)));
                 p.meta = std::sync::Arc::new(meta);
-                let read = crate::serve::by_column::rows(&app.lake, &p, &checks, (0, None), upto).await.unwrap();
-                assert_eq!(read.is_some(), came + left == 0, "files of a later commit: {came} {left}");
+                let read = crate::serve::by_column::rows(&app.lake, &p, &checks, (0, None), upto, None).await.unwrap();
+                let keys = crate::serve::by_column::keys(&app.lake, "o", &p.meta, &checks, &Default::default(), upto).await.unwrap();
+                assert_eq!((read.is_some(), keys.is_some()), (came + left == 0, came + left == 0), "files of a later commit: {came} {left}");
             }
-            // (inside a transaction: REPEATABLE READ is the plan's; READ COMMITTED is the point's until it changes the table)
+            // (inside a transaction: REPEATABLE READ is the plan's; READ COMMITTED is the point's until it alters the table)
             in_session(&app, "bc-rr", "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ").await.unwrap();
             let rr = crate::temp::SESSION.scope(inside("bc-rr"), crate::statement::unplanned(&app.lake, sql, &[], &node.scope)).await.unwrap();
             assert!(rr.is_none(), "REPEATABLE READ: the plan");
@@ -3475,16 +3577,24 @@ mod tests {
             in_session(&app, "bc-rc", "BEGIN").await.unwrap();
             let rc = crate::temp::SESSION.scope(inside("bc-rc"), crate::statement::unplanned(&app.lake, sql, &[], &node.scope)).await.unwrap();
             assert!(rc.is_some(), "READ COMMITTED with nothing of its own in the table: the point");
-            in_session(&app, "bc-rc", "INSERT INTO o VALUES (4, 77, 40)").await.unwrap();
-            let wrote = crate::temp::SESSION.scope(inside("bc-rc"), crate::statement::unplanned(&app.lake, sql, &[], &node.scope)).await.unwrap();
-            assert!(wrote.is_none(), "a transaction that wrote the table: the plan");
             in_session(&app, "bc-rc", "ROLLBACK").await.unwrap();
-            // (a transaction that truncates the table, or alters it, has the table of its own too)
-            for (session, change) in [("bc-trunc", "TRUNCATE o"), ("bc-alter", "ALTER TABLE o ADD COLUMN z BIGINT")] {
+            // (what it wrote is read with the lake's rows, and none that it changed twice; a table it altered is the plan's)
+            let wrote: [(&str, &[&str], Option<&[i64]>); 6] = [
+                ("bc-add", &["INSERT INTO o VALUES (4, 77, 40), (6, 5, 60)"], Some(&[1, 3, 4])),
+                ("bc-move", &["UPDATE o SET customer = 5 WHERE id = 1", "UPDATE o SET customer = 77 WHERE id = 2", "UPDATE o SET amount = 0 WHERE customer = 77"], Some(&[2, 3])),
+                ("bc-back", &["DELETE FROM o WHERE id = 3", "INSERT INTO o VALUES (3, 77, 31)", "DELETE FROM o WHERE id = 1"], Some(&[3])),
+                ("bc-gone", &["INSERT INTO o VALUES (4, 77, 40)", "DELETE FROM o WHERE customer = 77"], Some(&[])),
+                ("bc-trunc", &["TRUNCATE o"], Some(&[])),
+                ("bc-alter", &["ALTER TABLE o ADD COLUMN z BIGINT"], None),
+            ];
+            for (session, changes, want) in wrote {
                 in_session(&app, session, "BEGIN").await.unwrap();
-                in_session(&app, session, change).await.unwrap();
+                for change in changes {
+                    in_session(&app, session, change).await.unwrap();
+                }
                 let got = crate::temp::SESSION.scope(inside(session), crate::statement::unplanned(&app.lake, sql, &[], &node.scope)).await.unwrap();
-                assert!(got.is_none(), "{change}: the plan");
+                let got = got.map(|rows| rows.column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().unwrap().values().to_vec());
+                assert_eq!(got.as_deref(), want, "{changes:?}");
                 in_session(&app, session, "ROLLBACK").await.unwrap();
             }
             // (its columns and the commit it read at are the history's, as a plan's are)
@@ -16683,7 +16793,10 @@ mod tests {
             let (blind, sees) = (user(&[("update", None), ("delete", None)]), user(&[("select", None), ("update", None), ("delete", None)]));
             let some = user(&[("select", None), ("update", None), ("delete", Some("c > 1"))]);
             let meta = app.lake.cat.meta(&crate::store::table_key("t")).await.unwrap().unwrap();
-            let unplanned = |sql: &str, who: &crate::auth::Principal| crate::txn::point_change(&app.lake, "t", &meta, &crate::write::parse(sql).unwrap(), &who.scope).map(|c| (c.keys.concat(), c.set.is_some()));
+            let unplanned = |sql: &str, who: &crate::auth::Principal| crate::txn::point_change(&app.lake, "t", &meta, &crate::write::parse(sql).unwrap(), &who.scope).and_then(|c| match c.rows {
+                crate::txn::Rows::Of(keys) => Some((keys.concat(), c.set.is_some())),
+                crate::txn::Rows::Meeting(_) => None,
+            });
             let (update, delete) = ("UPDATE t SET c = 9 WHERE id = 1", "DELETE FROM t WHERE id = 1");
             for who in [&node, &sees] {
                 assert_eq!((unplanned(update, who), unplanned(delete, who)), (Some((vec!["1".to_string()], true)), Some((vec!["1".to_string()], false))));
