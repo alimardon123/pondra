@@ -320,7 +320,7 @@ def answered(way, out, want):
 
 
 # What an answer may say differently each time it is asked: a time, an id, how long it took, the program's version, where
-# a write went (`seg`). The rest is as shown,
+# a write went (`seg`), and where a stream is in the log (`_after`, `at`). The rest is as shown,
 # and `…` in what is shown stands for anything.
 VARIES = re.compile(r"\b\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d(?::?\d\d)?)?|\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b|\b[0-9a-f]{12,}\b|\b[0-9a-f]{8}…|\b\d{13,16}\b"
                     r"|\b\d+(?:\.\d+)? ?[mµ]?s\b|\b0\.\d+\.\d+\b(?!\.)|(?:_after|\bat|seg|rows_tiered|untiered_rows)['\"]?: ?\d+")
