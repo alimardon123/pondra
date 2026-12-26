@@ -1,6 +1,6 @@
 //! Parquet's entry: the format every table's files are in today, and the default.
 
-use super::{BlockIndex, Blocks, Columns, FileStats, Finished, OpenFile, Rows, Stored, TableFileFormat, TableWriter, Take};
+use super::{BlockIndex, Blocks, Columns, FileStats, Finished, OpenFile, Page, Pages, Rows, Stored, TableFileFormat, TableWriter, Take};
 use anyhow::Context;
 use datafusion::parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use datafusion::parquet::arrow::async_reader::{AsyncFileReader, ParquetRecordBatchStreamBuilder};
@@ -39,6 +39,11 @@ use datafusion::parquet::file::page_index::offset_index::PageLocation;
 use datafusion::parquet::file::properties::WriterProperties;
 use datafusion::parquet::schema::types::ColumnPath;
 use std::collections::BTreeMap;
+use std::ops::Range;
+use datafusion::arrow::datatypes::DataType;
+use datafusion::parquet::arrow::arrow_reader::statistics::StatisticsConverter;
+use datafusion::parquet::arrow::parquet_to_arrow_schema;
+use datafusion::physical_expr_adapter::{DefaultPhysicalExprAdapterFactory, PhysicalExprAdapterFactory};
 
 #[derive(Debug)]
 pub struct Parquet;
@@ -67,6 +72,20 @@ impl TableFileFormat for Parquet {
     }
     fn worth<'a>(&self, scan: &'a DataSourceExec, ctx: &'a Arc<TaskContext>, kept: f64, most: f64) -> BoxFuture<'a, bool> {
         async move { worth(scan, ctx, kept, most).await.unwrap_or(false) }.boxed()
+    }
+    fn pages<'a>(&self, scan: &'a DataSourceExec, ctx: &'a Arc<TaskContext>, file: &'a PartitionedFile, column: &'a str) -> BoxFuture<'a, Option<Pages>> {
+        async move { pages_of(scan, ctx, file, column).await }.boxed()
+    }
+    /// (A file's rows read by a selection of its pages: the rows its deletes leave are kept out too, as `select` keeps them.)
+    fn only(&self, file: PartitionedFile, ranges: &[Range<usize>], rows: usize) -> Option<PartitionedFile> {
+        if file.extensions.contains::<ParquetAccessPlan>() {
+            return None;
+        }
+        let mut selection = RowSelection::from_consecutive_ranges(ranges.iter().cloned(), rows);
+        if let Some(have) = file.extensions.get::<ParquetRowSelection>() {
+            selection = have.selection().intersection(&selection);
+        }
+        Some(file.with_extension(ParquetRowSelection::new(selection)))
     }
     /// (DataFusion's reader takes a condition that reads a list when it asks something of a list or whether anything is NULL
     /// (`asks`), going by the table's schema. A file answers part of a condition first: with no column `extra`, `tags[1] > 5
@@ -200,6 +219,63 @@ fn work_left(meta: &ParquetMetaData, by: &[&str], read: Option<&[&str]>, kept: f
         all += cost;
     }
     (all > 0.0).then(|| some / all)
+}
+
+/// `Parquet::pages`: the pages of `column` (a table's column) in the one row group that `file`'s range reads, as the file's own
+/// column says them. None where the file has more or fewer row groups in range, lacks the column, has NULLs it doesn't count
+/// or bounds it can't give, or has no page index (a page's bounds are then taken for what they aren't).
+async fn pages_of(scan: &DataSourceExec, ctx: &Arc<TaskContext>, file: &PartitionedFile, column: &str) -> Option<Pages> {
+    if file.extensions.contains::<ParquetAccessPlan>() {
+        return None;
+    }
+    let (files, parquet) = scan.downcast_to_file_source::<ParquetSource>()?;
+    let meta = paged(ctx, files, file).await.ok()?;
+    let range = file.range.as_ref().map_or((0, u64::MAX), |r| (r.start.max(0) as u64, r.end.max(0) as u64));
+    let &[group] = groups_within(&meta, &[range]).as_slice() else { return None };
+    let descr = meta.file_metadata().schema_descr();
+    let file_schema = parquet_to_arrow_schema(descr, meta.file_metadata().key_value_metadata()).ok()?;
+    let table = parquet.table_schema().table_schema();
+    let name = file_column(files, table, &file_schema, column)?;
+    let (key, theirs) = (table.field_with_name(column).ok()?, file_schema.field_with_name(&name).ok()?);
+    if !same_type(theirs.data_type(), key.data_type()) {
+        return None;
+    }
+    let (ci, oi) = (meta.column_index()?, meta.offset_index()?);
+    let groups = [group];
+    let converter = StatisticsConverter::try_new(&name, &file_schema, descr).ok()?;
+    let (mins, maxes, nulls) = (converter.data_page_mins(ci, oi, &groups).ok()?, converter.data_page_maxes(ci, oi, &groups).ok()?, converter.data_page_null_counts(ci, oi, &groups).ok()?);
+    let locations = oi.get(group)?.get(leaf(&meta, &name)?)?.page_locations();
+    let spans = page_rows(locations, usize::try_from(meta.row_groups().get(group)?.num_rows()).ok()?)?;
+    if nulls.null_count() > 0 || [mins.len(), maxes.len(), nulls.len()].iter().any(|&n| n != spans.len()) {
+        return None; // (a NULL count not known is 0 to nothing: NULLS FIRST would lose its rows)
+    }
+    let base: usize = meta.row_groups()[..group].iter().map(|g| g.num_rows().max(0) as usize).sum();
+    let mut pages = Vec::with_capacity(spans.len());
+    for (i, &(from, n)) in spans.iter().enumerate() {
+        let (min, max) = (ScalarValue::try_from_array(mins.as_ref(), i).ok()?, ScalarValue::try_from_array(maxes.as_ref(), i).ok()?);
+        let nulls = nulls.value(i) as usize;
+        if nulls > n || (nulls < n && (min.is_null() || max.is_null())) {
+            return None; // (a page of values with no bounds: it can't be ordered)
+        }
+        pages.push(Page { rows: base + from..base + from + n, min, max, nulls });
+    }
+    Some(Pages { rows: meta.file_metadata().num_rows().max(0) as usize, pages })
+}
+
+/// The name of the file's column that the table's column `column` is, as the scan's adapter reads it (a lake's files name a renamed
+/// column their own way, by field id). None unless it is a plain column: a cast, a literal, or a partition column is not.
+fn file_column(files: &FileScanConfig, table: &SchemaRef, file: &Schema, column: &str) -> Option<String> {
+    let index = table.index_of(column).ok()?;
+    let default: Arc<dyn PhysicalExprAdapterFactory> = Arc::new(DefaultPhysicalExprAdapterFactory);
+    let adapter = files.expr_adapter_factory.clone().unwrap_or(default);
+    let found = adapter.create(table.clone(), Arc::new(file.clone())).ok()?.rewrite(Arc::new(Column::new(column, index))).ok()?;
+    Some(found.downcast_ref::<Column>()?.name().to_string())
+}
+
+/// Whether a column of the file of type `file` holds what the table's `key` type compares as (the three string types are one).
+fn same_type(file: &DataType, key: &DataType) -> bool {
+    let text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
+    file == key || (text(file) && text(key))
 }
 
 /// The rows of a file a filter is tried on. (A page or a few of its columns: a millisecond.)

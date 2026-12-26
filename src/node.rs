@@ -15954,6 +15954,66 @@ mod tests {
         .await
     }
 
+    /// A top N reads the best pages of its first file before the rest (`best_pages`), and answers what it did: each query beside the
+    /// same by `x + 0`, which no page says the best of. Over a table whose key rises with its rows, one sorted by its primary key and
+    /// one of many columns, which are read late (`late_rows`); with rows deleted from the file and newer ones in the log.
+    #[tokio::test]
+    async fn a_top_n_reads_the_best_pages_of_a_file_first() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let rows = "SELECT value AS id, value / 3 AS was, CASE WHEN value % 40000 < 5 THEN NULL ELSE value END AS some, 't' || lpad(value::VARCHAR, 7, '0') AS name, value * 7919 % 200003 AS mixed, value / 8.0 AS d FROM range(200003)";
+            for sql in [
+                format!("CREATE TABLE logs AS {rows}"),
+                format!("CREATE TABLE wide AS SELECT *, {} FROM ({rows})", (0..12).map(|i| format!("id + {i} AS c{i}")).collect::<Vec<_>>().join(", ")),
+                "CREATE TABLE keyed (id BIGINT PRIMARY KEY, was BIGINT, some BIGINT, name VARCHAR, mixed BIGINT, d DOUBLE)".to_string(),
+                format!("INSERT INTO keyed {rows}"),
+                "CHECKPOINT".to_string(),
+            ] {
+                run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            for table in ["logs", "wide", "keyed"] {
+                // (a column under another's old name: the file's column `was` is `at` now, and it has no `was`)
+                for sql in ["DELETE FROM {t} WHERE id IN (200002, 200001, 199000, 3)", "ALTER TABLE {t} RENAME COLUMN was TO at", "ALTER TABLE {t} ADD COLUMN was BIGINT", "UPDATE {t} SET at = 66600, was = 7 WHERE id = 11"] {
+                    let sql = sql.replace("{t}", table);
+                    run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            }
+            let read = regex::Regex::new(r"DataSourceExec: file_groups.*?output_rows=([0-9.]+)( K)?").unwrap();
+            for (key, few) in [
+                ("at DESC", true),
+                ("at", true),
+                ("at DESC, mixed", true),
+                ("some DESC NULLS LAST", true),
+                ("some NULLS LAST", true),
+                ("name DESC", true),
+                ("mixed", false),
+                ("mixed DESC", false),
+                ("d DESC", false),
+                ("was NULLS LAST", false),
+                ("some DESC NULLS FIRST", false),
+            ] {
+                for table in ["logs", "wide", "keyed"] {
+                    for page in ["LIMIT 10", "LIMIT 7 OFFSET 2500"] {
+                        let sql = format!("SELECT * FROM {table} ORDER BY {key}, id {page}");
+                        let (first, how) = key.split_once(' ').map_or((key, ""), |(first, how)| (first, how));
+                        let other = if first == "name" { "name || ''".to_string() } else { format!("{first} + 0") };
+                        let plain = format!("SELECT * FROM {table} ORDER BY {other} {how}, id {page}");
+                        cold(&app).await;
+                        let told = run_sql(&app, &node, &format!("EXPLAIN ANALYZE {sql}")).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                        let most = read.captures_iter(&told).map(|c| c[1].parse::<f64>().unwrap() * if c.get(2).is_some() { 1e3 } else { 1.0 }).fold(0.0, f64::max);
+                        assert_eq!(most < 60_000.0, few, "{sql}: {most} rows read: {told}");
+                        cold(&app).await;
+                        let answer = run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                        cold(&app).await;
+                        assert_eq!(answer, run_sql(&app, &node, &plain).await.unwrap_or_else(|e| panic!("{plain}: {e:#}")), "{sql}");
+                    }
+                }
+            }
+        }
+        .await
+    }
+
     /// A query's bucket requests (the catalog's measure, his 12-02 pick): EXPLAIN ANALYZE says them in a row of its own,
     /// those it made as it ran, each one the node counted too; a read writes and deletes nothing. A plain EXPLAIN runs
     /// nothing and says none. (A lake in memory here, whose reads it may say none of: a bucket's, where a cold `sum(v)` says
