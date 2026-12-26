@@ -560,7 +560,7 @@ except pondra.PondraError as e:
 `db.plan(folder)` shows what an apply of a project folder would change, and `db.apply(folder)` applies it, as
 `pondra apply` does. The folder holds `pondra.toml` and the `.sql` files under `objects/`, and at the top of
 `migrations/`, `seeds/` and `tests/`. The client reads it here, takes the commit from git where there is one, and
-sends `[secrets]`' values from this machine's environment. `apply` plans first and raises, applying nothing, when
+sends the values of the environment's own `secrets` (`[env.NAME.secrets]`, `[branch.secrets]` for a branch) from this machine's environment. `apply` plans first and raises, applying nothing, when
 the plan refuses something. `test=True` runs `tests/` after.
 
 ```python norun
