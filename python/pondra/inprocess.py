@@ -13,7 +13,6 @@ import json
 import os
 import sys
 import threading
-import urllib.parse
 import uuid
 import warnings
 
@@ -242,13 +241,12 @@ def opener(db):
     def send(req, timeout=None, stream=False):
         if os.getpid() != db._pid:  # (calling into a fork's copy of the library could hang)
             raise RuntimeError(_FORKED)
-        url = urllib.parse.urlsplit(req.full_url)
-        path = url.path + (f"?{url.query}" if url.query else "")
+        path = "/" + req.full_url.partition("//")[2].partition("/")[2]
         headers = json.dumps(dict(req.header_items())).encode()
         data, tables = (req.data.head, req.data.tables) if isinstance(req.data, client._Rows) else (req.data or b"", ())
         lib = _library()
         asked = db._handle, req.get_method().encode(), path.encode(), headers, data, len(data)
-        if tables or "format=arrow" in url.query and not stream:  # (rows that cross as they lie in memory, not written as bytes and read back)
+        if tables or "format=arrow" in path and not stream:  # (rows that cross as they lie in memory, not written as bytes and read back)
             streams = _streams(tables)
             answer = lib.pondra_request_rows(*asked, (ctypes.c_void_p * len(tables))(*map(ctypes.addressof, streams)), len(tables))
         else:

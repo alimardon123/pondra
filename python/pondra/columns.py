@@ -9,9 +9,7 @@ gives it."""
 import collections
 import datetime
 import decimal
-import ipaddress
 import itertools
-import socket
 import struct
 import sys
 import uuid
@@ -156,7 +154,8 @@ def _interval(months, days, nanoseconds):
 def _address(v):
     """An address as its text: 17 bytes, the family (4 or 6), then 16 (an IPv4 one in the last 4)."""
     if v[0] == 4:
-        return socket.inet_ntop(socket.AF_INET, v[13:])
+        return ".".join(map(str, v[13:]))
+    import ipaddress
     ip = ipaddress.IPv6Address(v[1:])
     return f"::ffff:{ip.ipv4_mapped}" if ip.ipv4_mapped else str(ip)  # (Python before 3.13 writes a mapped one in hex)
 

@@ -14,11 +14,10 @@ import builtins
 import datetime as _dt
 import decimal
 import enum
-import html
 import importlib
 import itertools
 import math
-import pathlib
+import os
 import re
 import uuid
 
@@ -112,7 +111,7 @@ def _literal(v):
         return "[" + ", ".join(_literal(x) for x in v) + "]"
     if isinstance(v, (bytes, bytearray, memoryview)):
         return "X'" + bytes(v).hex() + "'"
-    if isinstance(v, (str, uuid.UUID, pathlib.PurePath)):
+    if isinstance(v, (str, uuid.UUID, os.PathLike)):
         return "'" + str(v).replace("'", "''") + "'"
     raise TypeError(f"{type(v).__name__} isn't a SQL value here: use numbers, text, True or False, None, bytes, dates, times, Decimals, UUIDs or lists")
 
@@ -726,6 +725,7 @@ class Frame:
         import importlib.util
         first = self._first(20)
         if not builtins.all(importlib.util.find_spec(m) for m in ("pyarrow", "pandas")):  # (`all` here is Polars' all())
+            import html
             return "<pre>" + html.escape(self._con._frame_rows(first, format="table")) + "</pre>"
         return first.to_pandas()._repr_html_()
 

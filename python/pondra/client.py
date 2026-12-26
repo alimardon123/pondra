@@ -1,25 +1,19 @@
 """The client: `connect()` to a node over HTTP, or to a lake, its node in this process (`inprocess.py`) or
 beside it (`_child`). Queries become frames (`frame.py`); writes, scripts and procedures run at once."""
 import atexit
-import base64, contextlib
+import contextlib
 import datetime
 import decimal
-import importlib.util
 import io
-import ipaddress
 import itertools
 import json
 import math
 import os
 import re
-import select
-import socket
 import struct
 import sys
-import sysconfig
 import threading
 import time
-import urllib.parse
 import uuid
 import warnings
 
@@ -143,6 +137,7 @@ class Result:
         print("\n".join([rule, drawn[0], rule, *drawn[1:], *([rule] if drawn[1:] else [])]) if names else "(no rows)")
 
     def __repr__(self):
+        import importlib.util
         return repr(self.to_arrow() if importlib.util.find_spec("pyarrow") else self.rows())
 
 
@@ -195,7 +190,7 @@ class _Kept:
         self.context, self.local = context, threading.local()
 
     def __call__(self, req, timeout=None):
-        import http.client, urllib.error  # (only a request over HTTP gets here)
+        import http.client, select, urllib.error, urllib.parse  # (only a request over HTTP gets here)
         u = urllib.parse.urlsplit(req.full_url)
         if getattr(self.local, "pid", None) != os.getpid():  # (a forked process opens its own)
             self.local.pid, self.local.kept = os.getpid(), {}
@@ -335,7 +330,10 @@ class Pondra(Statements):
         self._held = None  # the node holding this connection's session, while one does (`x-pondra-session: held`)
         self._reached = False  # (a node has answered: one that is gone now is waited for, not before)
         # (a user signs in with its name and password, or its token as the password: HTTP Basic)
-        self._basic = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode() if user else None
+        self._basic = None
+        if user:
+            import base64
+            self._basic = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
         self.notices, self.echo = [], echo  # what the last statement's procedures printed; printed here too, unless echo=False
         self.producer = producer or f"py-{uuid.uuid4().hex[:12]}"  # exactly-once: one name, increasing seq, one append at a time (`_own`)
         self.seq, self._auto = 0, itertools.count(1)
@@ -349,7 +347,7 @@ class Pondra(Statements):
         """How a request goes over HTTP: urllib's opener, and `_Kept` where no proxy is in the way. Made by the first
         request that goes over HTTP: a connection to the node in this process never makes it."""
         if self._http_ways is None:
-            import urllib.request
+            import urllib.parse, urllib.request
             # nodes on this machine are reached directly, whatever proxy the environment names
             local = all(urllib.parse.urlsplit(u).hostname in ("127.0.0.1", "localhost", "::1") for u in self.urls)
             handlers = [urllib.request.ProxyHandler({})] if local else []
@@ -493,7 +491,7 @@ class Pondra(Statements):
             # plus `retry_secs`, so the node keeps its mark until then, and then the retry window: store::kept_ms)
             job = f"auto-until{int(time.time() + self.retry_secs)}-{self._mine()[1]}-{next(self._auto)}"
         again = bool(changes) or _is_query(sql) and not re.search(r"(?i)\bstart\s*\(", _code(sql))  # (pondra.start runs something)
-        path = f"/sql?format={format or 'arrow'}" + (f"&job={urllib.parse.quote(job)}" if job else "") + (f"&catalog={catalog}" if catalog else "")
+        path = f"/sql?format={format or 'arrow'}" + (f"&job={_in_url(job)}" if job else "") + (f"&catalog={catalog}" if catalog else "")
         if not params and not sent and not views:
             return self._call("POST", path, sql.encode(), again=again)
         head = {"sql": sql, "params": {k: _param(v) for k, v in (params or {}).items()}, "views": views or {}, "tables": list(sent or {})}
@@ -745,7 +743,7 @@ class Pondra(Statements):
     def secret(self, name):
         """A secret's values (`CREATE SECRET name (TYPE generic, …)`), as a dict: only a procedure's
         code reads them (its lent connection), and they are kept out of what it prints."""
-        return json.loads(self._call("GET", f"/secrets/{urllib.parse.quote(name)}"))
+        return json.loads(self._call("GET", f"/secrets/{_in_url(name)}"))
 
     def create_function(self, name, body=None, file=None, params=None, returns=None, language="python", entry=None, vectorized=False, strict=False,
                         volatility=None, packages=None, timeout=None, cache=None, replace=True):
@@ -900,7 +898,7 @@ class Pondra(Statements):
     def lookup(self, table, key):
         """The current row of one key of a keyed table (None if absent). The key is one URL segment,
         escaped as JavaScript's `encodeURIComponent` escapes it: a space, `/`, `#` or `?` in it is fine."""
-        rows = json.loads(self._call("GET", f"/lookup/{table}/{urllib.parse.quote(str(key), safe='')}"))
+        rows = json.loads(self._call("GET", f"/lookup/{table}/{_in_url(str(key), safe='')}"))
         return rows[0] if rows else None
 
     def watch(self, table, after=None, changes=False):
@@ -1354,6 +1352,7 @@ def _last_said(log):
 
 def binary():
     """The `pondra` executable: $PONDRA_BIN, the one pip installed with this package, or on PATH."""
+    import sysconfig
     name = "pondra.exe" if os.name == "nt" else "pondra"
     places = [os.environ.get("PONDRA_BIN")]
     for scheme in (None, f"{os.name}_user", "osx_framework_user"):
@@ -1370,7 +1369,16 @@ def binary():
     return found
 
 
+def _in_url(text, safe="/"):
+    """`text` as a part of a URL."""
+    if re.fullmatch("[A-Za-z0-9_.~-]+", text):  # (as most are: nothing to import for them)
+        return text
+    import urllib.parse
+    return urllib.parse.quote(text, safe=safe)
+
+
 def _free_port():
+    import socket
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
@@ -1508,7 +1516,7 @@ def _json_value(v):
         return bytes(v).hex()
     if isinstance(v, datetime.timedelta):
         return f"{v // datetime.timedelta(microseconds=1)} microseconds"
-    if isinstance(v, (decimal.Decimal, uuid.UUID, ipaddress.IPv4Address, ipaddress.IPv6Address)):
+    if isinstance(v, (decimal.Decimal, uuid.UUID)) or type(v).__module__ == "ipaddress":
         return str(v)
     if isinstance(v, (set, frozenset)):
         return list(v)

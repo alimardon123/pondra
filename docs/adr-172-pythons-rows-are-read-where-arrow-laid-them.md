@@ -17,11 +17,13 @@ And pyarrow makes Python's values one at a time: a million dates took a second. 
    (`memory.py`, Arrow's C interface). Both lay a column out alike, so the types are read once. A column is made at a time by what Python runs in C:
    `memoryview.cast().tolist()` for numbers, slices of one decoded text for texts, `map` over a method for times and decimals.
 2. **One reader for every way in**: `rows()`, `item()`, `show()`, a cursor's fetches (made some thousands at a time as they are fetched), pondra.spark's
-   `collect()`, a Python function's arguments and a procedure's. The typed JSON's reader and the maker by NumPy are gone.
+   `collect()`, a Python function's arguments and a procedure's. The typed JSON's reader and the maker by NumPy are gone
+   (it still makes a long column of times, where the program has loaded it).
 3. **One answer with pyarrow and without it.** Every value is Python's own: `Decimal`, `date`, `datetime`, `time`, `timedelta` (an interval with months is
    a `Span` of months, days and nanoseconds, since a month has no length), `UUID`, a dict for a struct and for a map, an address as its text.
 4. **pyarrow makes tables, and reads what is rare.** `collect()`, `to_pandas()` and `to_polars()` need it as before. A type this file doesn't know (a union,
    a half float, a run-end encoded column, a compressed stream) is read by pyarrow where it is installed, and the error names the type where it isn't.
+5. **A module of Python's own that few programs need is imported where it is used**: `import pondra` took 31 ms and takes 20, most of it `json` and `re`.
 
 ## What it gives
 
@@ -31,7 +33,9 @@ And pyarrow makes Python's values one at a time: a million dates took a second. 
 |---|---|---|---|
 | `python3 -c`: import, connect, one row, exit | 255 ms | 101 ms | 152 ms |
 | 200,000 rows of seven types as dicts | 345 ms | 218 ms | |
-| the same as tuples (`fetchall()`) | | 180 ms | 319 ms |
+| the same through a cursor's `fetchall()` | 274 ms | 263 ms | 363 ms |
+| 20,000 rows, a `fetchone()` for each | 881 ms | 27 ms | 42 ms |
+| `import pondra` | 31 ms | 20 ms | |
 
 By column, 200,000 values as tuples, ours and DuckDB's: whole numbers 11 and 24 ms, floats 10 and 24, texts 32 and 40, dates 19 and 33, timestamps 26 and 35,
 decimals 73 and 196.
