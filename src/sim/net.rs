@@ -203,6 +203,7 @@ fn carried(
                     theirs.thawed().await;
                     if let Some(m) = &mine {
                         m.thawed().await;
+                        m.hears().await;
                     }
                     Some((piece, Some((body, up))))
                 }

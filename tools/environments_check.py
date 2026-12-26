@@ -354,8 +354,13 @@ def environments_check(bin, work, port, root):
     dev.q("ALTER DATABASE dev REFRESH never")
     back = rows(dev, never)
     dev.q("UPDATE never SET amount = 26 WHERE id = 2")
+    again = rows(dev, never)
+    # (and with dev's old rows still in the log under that name, which the one made anew must not read)
+    dev.q("DELETE FROM never WHERE id = 3")
+    dev.q("ALTER DATABASE dev REFRESH never")
+    dev.q("DELETE FROM never WHERE id = 1")
     checks["REFRESH of a table prod never changed a row of: every row as prod has it, and dev may change them again"] = \
-        changed == [(1, 10.0), (2, 25.0)] and back == never_rows and rows(dev, never) == [(1, 10.0), (2, 26.0), (3, 30.0)] and rows(prod, never) == never_rows
+        changed == [(1, 10.0), (2, 25.0)] and back == never_rows and again == [(1, 10.0), (2, 26.0), (3, 30.0)] and rows(dev, never) == never_rows[1:] and rows(prod, never) == never_rows
     checks["REFRESH refused while dev has a view of the table prod doesn't, saying what to do"] = \
         "sales.mine" in refused(prod, "ALTER DATABASE dev REFRESH sales.orders")
     dev.q("DROP MATERIALIZED VIEW sales.mine")

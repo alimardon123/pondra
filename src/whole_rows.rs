@@ -29,9 +29,8 @@ pub(crate) fn counts() -> Arc<dyn ExprPlanner> {
     impl ExprPlanner for Counts {
         #[expect(deprecated)]
         fn plan_aggregate(&self, raw: RawAggregateExpr) -> datafusion::error::Result<PlannerResult<RawAggregateExpr>> {
-            // (a one-part name only: a relation of a schema's, `s.t.*`, is counted as it was)
-            if let ([Expr::Wildcard { qualifier: Some(q @ TableReference::Bare { .. }), .. }], "count") = (raw.args.as_slice(), raw.func.name()) {
-                return datafusion::common::plan_err!("No field named {q}.");
+            if let ([Expr::Wildcard { qualifier: Some(q), .. }], "count") = (raw.args.as_slice(), raw.func.name()) {
+                return datafusion::common::plan_err!("No field named {}.", dotted(q));
             }
             Ok(PlannerResult::Original(raw))
         }
@@ -39,10 +38,15 @@ pub(crate) fn counts() -> Arc<dyn ExprPlanner> {
     Arc::new(Counts)
 }
 
+/// A relation's name as `Item::said` has it.
+fn dotted(q: &TableReference) -> String { [q.catalog(), q.schema(), Some(q.table())].into_iter().flatten().collect::<Vec<_>>().join(".") }
+
 /// A FROM item: the name the statement knows it by, its columns as the planner reads them (`None` where it can't say), and
 /// whether an outer join pads it with NULLs.
 struct Item {
     name: String,
+    /// The parts of its whole name: a table's with no alias as the FROM writes it (`sales.orders`), else `name` alone.
+    whole: Vec<String>,
     padded: bool,
     /// The item as `SELECT * FROM <item> LIMIT 0`, under the WITH it sits in.
     probe: ast::Query,
@@ -98,8 +102,12 @@ fn scope_of(body: &ast::SetExpr, with: Option<ast::With>) -> Scope {
     let mut scope = Scope::default();
     selects(body, &mut from, &mut scope.aliases);
     for (factor, padded) in from {
+        let whole = match &factor {
+            ast::TableFactor::Table { name, alias: None, .. } => crate::star_names::parts(name),
+            _ => None,
+        };
         match (item_name(&factor), probe_of(with.clone(), factor)) {
-            (Some(name), Some(probe)) => scope.items.push(Item { name, padded, probe, columns: None }),
+            (Some(name), Some(probe)) => scope.items.push(Item { whole: whole.unwrap_or_else(|| vec![name.clone()]), name, padded, probe, columns: None }),
             _ => scope.opaque = true,
         }
     }
@@ -242,7 +250,7 @@ async fn written_once(state: &SessionState, tree: &mut ast::Statement, said: &st
     let mut scopes = gather.scopes;
     // (a column no table has, a slip nearly always: its refusal costs no look at the tables)
     let refused = |name: &str| [format!("No field named {name}."), format!("No field named {}.", text::quoted(name))].iter().any(|w| said.contains(w));
-    if !scopes.iter().flat_map(|s| &s.items).any(|it| refused(&it.name)) {
+    if !scopes.iter().flat_map(|s| &s.items).any(|it| refused(&it.name) || refused(&it.whole.join("."))) {
         return false;
     }
     for item in scopes.iter_mut().flat_map(|s| s.items.iter_mut()) {
@@ -283,15 +291,15 @@ impl Write {
         }
     }
 
-    /// The item a qualifier names in the innermost query (`b.*`), whatever its columns: a count of it reads none where no join
-    /// pads it. An outer query's item is left as `count_item` leaves it.
-    fn own_relation(&self, name: &str) -> Option<&Item> {
+    /// The item a qualifier names in the innermost query (`b.*`, `sales.b.*`), whatever its columns: a count of it reads none where
+    /// no join pads it. An outer query's item is left as `count_item` leaves it.
+    fn own_relation(&self, name: &[String]) -> Option<&Item> {
         let scope = self.scopes.get(*self.open.last()?)?;
-        let mut named = scope.items.iter().filter(|it| it.name == name);
-        match (named.next(), named.next()) {
-            (Some(one), None) => Some(one),
-            _ => None,
-        }
+        let only = |is: &dyn Fn(&[String]) -> bool| {
+            let mut named = scope.items.iter().filter(|it| is(&it.whole));
+            named.next().filter(|_| named.next().is_none())
+        };
+        only(&|whole| whole == name).or_else(|| only(&|whole| whole.ends_with(name)))
     }
 
     /// The FROM item a bare name stands for, if it is one: the innermost query with a column, an alias or a lambda's parameter of
@@ -327,10 +335,7 @@ impl Write {
         let [ast::FunctionArg::Unnamed(arg)] = list.args.as_slice() else { return None };
         let item = match arg {
             ast::FunctionArgExpr::Expr(ast::Expr::Identifier(id)) => self.count_item(&text::ident(id))?,
-            ast::FunctionArgExpr::QualifiedWildcard(ast::ObjectName(parts)) => match parts.as_slice() {
-                [ast::ObjectNamePart::Identifier(id)] => self.own_relation(&text::ident(id))?,
-                _ => return None,
-            },
+            ast::FunctionArgExpr::QualifiedWildcard(name) => self.own_relation(&crate::star_names::parts(name)?)?,
             _ => return None,
         };
         let distinct = matches!(list.duplicate_treatment, Some(ast::DuplicateTreatment::Distinct));
@@ -413,8 +418,8 @@ impl ast::VisitorMut for Write {
 /// Whether `f` is a call of `count`, by its name.
 fn is_count(f: &ast::Function) -> bool { matches!(f.name.0.as_slice(), [ast::ObjectNamePart::Identifier(fname)] if text::ident(fname) == "count") }
 
-/// `"item"."column"`.
-fn column(item: &Item, c: &str) -> String { format!("{}.{}", text::quoted(&item.name), text::quoted(c)) }
+/// `"item"."column"`, the item by its whole name: two schemas may each have a table of one name in a FROM.
+fn column(item: &Item, c: &str) -> String { item.whole.iter().map(String::as_str).chain([c]).map(text::quoted).collect::<Vec<_>>().join(".") }
 
 /// Every column of `item` with `test` (`IS NULL` or `IS NOT NULL`), joined with AND.
 fn every(item: &Item, test: &str) -> String {
@@ -443,7 +448,7 @@ mod tests {
 
     /// Each statement and the rows it answers, each row's cells joined by `|` (sorted). `a(k, v)` = (1,10),(2,20),(3,30);
     /// `b(k, w)` = (1,5),(2,NULL),(9,7); `price(price)` = 1, NULL, 3; `total(v)` = 10, 20.
-    const CASES: [(&str, &[&str]); 22] = [
+    const CASES: &[(&str, &[&str])] = &[
         ("SELECT a.k, count(b.*) FROM a LEFT JOIN b ON a.k = b.k GROUP BY 1 ORDER BY 1", &["1|1", "2|1", "3|0"]),
         ("SELECT a.k, count(b) FROM a LEFT JOIN b ON a.k = b.k GROUP BY 1 ORDER BY 1", &["1|1", "2|1", "3|0"]),
         ("SELECT count(a.*), count(b.*), count(DISTINCT b.*) FROM a FULL JOIN b ON a.k = b.k", &["3|3|3"]),
@@ -466,6 +471,10 @@ mod tests {
         ("WITH x AS (SELECT count(a.*) AS n FROM a) SELECT * FROM x", &["3"]),
         ("WITH x AS (SELECT a FROM a) SELECT count(*) FROM x", &["3"]),
         ("SELECT count(x.*) FROM a, LATERAL (SELECT a.k + 1 AS q) x", &["3"]),
+        // (a schema's table by its last name and by its whole one)
+        ("SELECT a.k, count(b.*) AS one, count(sales.b.*) AS two, count(*) FROM a LEFT JOIN sales.b ON a.k = b.k GROUP BY a.k", &["1|0|0|1", "2|1|1|1", "3|0|0|1"]),
+        ("SELECT count(b.*) AS one, count(DISTINCT sales.b.*) AS two FROM a LEFT JOIN sales.b ON a.k = b.k", &["1|1"]),
+        ("SELECT count(b), count(b.*) FROM sales.b FULL JOIN a ON a.k = b.k", &["1|1"]),
     ];
 
     /// The rows of one statement as the engine plans it, each row's cells joined by `|`, sorted.
@@ -480,6 +489,9 @@ mod tests {
             let view = ctx.sql(sql).await?;
             ctx.register_table(name, view.into_view())?;
         }
+        ctx.sql("CREATE SCHEMA sales").await?.collect().await?;
+        let other = ctx.sql("SELECT * FROM (VALUES (2, NULL)) t(k, w)").await?;
+        ctx.register_table("sales.b", other.into_view())?;
         let plan = crate::engine::planned(&ctx, sql).await?;
         let batches = ctx.execute_logical_plan(plan).await?.collect().await?;
         let mut out = vec![];
