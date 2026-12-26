@@ -2838,9 +2838,14 @@ fn or_whole<T>(read: Result<T>) -> Result<Option<T>> {
     }
 }
 
-/// A session for view `v`'s query as of commit `now`, as the node's own work: a view's run is no request's.
+/// What a view's run reads as: the node's own work, no request's.
+fn own_work() -> crate::rights::Scope {
+    crate::auth::Principal::node().scope
+}
+
+/// A session for view `v`'s query as of commit `now`.
 async fn run_session(lake: &Lake, v: &View, now: u64) -> Result<SessionContext> {
-    session_for(lake, &v.sql, "", Some(now), &crate::auth::Principal::node().scope).await
+    session_for(lake, &v.sql, "", Some(now), &own_work()).await
 }
 
 /// `plan`'s rows; under `PONDRA_TRACE_RERUN`, with each of its operators' rows and bytes on stderr as it ends (DataFusion's
@@ -2946,7 +2951,7 @@ async fn counted(lake: &Lake, view: &str, v: &View, r: &Rerun, done: u64, now: u
     if lake.cat.get::<u64>(&producer_key(&exact_mark(crate::views::job_id(view, v)))).await? != Some(done) {
         return Ok(None);
     }
-    let scope = crate::auth::Principal::node().scope;
+    let scope = own_work();
     let (sql, input) = (crate::sys::planned(&v.sql)?, crate::jobs::Input::commits(&v.source, done, now));
     let ctx = crate::query::session_as_of(lake, &sql, now, &scope).await?;
     kept_as_written(&ctx);
@@ -4228,7 +4233,7 @@ fn kept_as_written(ctx: &SessionContext) {
 /// `_created_at` and `_version`.
 pub(crate) async fn old_rows(lake: &Lake, view: &str, keys: &[String], touched: Option<&Touched>, at: u64) -> Result<Vec<RecordBatch>> {
     let sql = format!("SELECT *, {ROW_ID}, {CREATED}, {VERSION} FROM {}", crate::write::sql_name(view));
-    let ctx = session_for(lake, &sql, "", Some(at), &crate::auth::Principal::node().scope).await?;
+    let ctx = session_for(lake, &sql, "", Some(at), &own_work()).await?;
     let mut plan = ctx.sql(&crate::sys::hide(&sql)).await?.into_unoptimized_plan(); // (`*` without the system columns)
     if let Some(t) = touched {
         kept_as_written(&ctx);
