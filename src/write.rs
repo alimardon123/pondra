@@ -6368,8 +6368,9 @@ mod section {
     #[test]
     fn a_form_written_wrong_is_refused_in_its_familys_words() {
         for (sql, said) in [
-            ("ALTER DATABASE b RENAME TO c", "expected SET near rename (ALTER DATABASE b REFRESH [t, …], SET LOCATION 'dir', SET (protected = true | false), SET (binding = 'object' | 'name') or RESET (binding), SET (default_table_format = … | default_file_format = …) or RESET (default_table_format, default_file_format))"),
-            ("ALTER DATABASE b SET (protected = maybe)", "protected is true or false (ALTER DATABASE b REFRESH [t, …], SET LOCATION 'dir', SET (protected = true | false), SET (binding = 'object' | 'name') or RESET (binding), SET (default_table_format = … | default_file_format = …) or RESET (default_table_format, default_file_format))"),
+            ("ALTER DATABASE b RENAME TO c", "expected SET near rename (ALTER DATABASE b REFRESH [t, …], SET LOCATION 'dir', SET (protected = true | false), SET (approval = true | false), SET (self_approval = true | false), SET (binding = 'object' | 'name') or RESET (binding), SET (default_table_format = … | default_file_format = …) or RESET (default_table_format, default_file_format))"),
+            ("ALTER DATABASE b SET (protected = maybe)", "protected is true or false (ALTER DATABASE b REFRESH [t, …], SET LOCATION 'dir', SET (protected = true | false), SET (approval = true | false), SET (self_approval = true | false), SET (binding = 'object' | 'name') or RESET (binding), SET (default_table_format = … | default_file_format = …) or RESET (default_table_format, default_file_format))"),
+            ("ALTER DATABASE b SET (approval = maybe)", "approval is true or false (ALTER DATABASE b REFRESH [t, …], SET LOCATION 'dir', SET (protected = true | false), SET (approval = true | false), SET (self_approval = true | false), SET (binding = 'object' | 'name') or RESET (binding), SET (default_table_format = … | default_file_format = …) or RESET (default_table_format, default_file_format))"),
             ("ALTER VIEW v RENAME w", "expected TO near w (ALTER [MATERIALIZED] VIEW v RENAME TO w)"),
             ("ALTER MATERIALIZED VIEW m DETACH now", "unexpected words near now (ALTER MATERIALIZED VIEW v DETACH)"),
             ("CREATE TABLE c CLONE", "expected a name at the end (CREATE TABLE c [SHALLOW] CLONE t)"),

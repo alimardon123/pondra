@@ -45,6 +45,7 @@ pub fn router(app: App) -> Router {
         .route("/whoami", get(whoami))
         .route("/plan", post(apply))
         .route("/apply", post(apply))
+        .route("/approve", post(apply)) // (the same door: `apply::ask`'s `Verb::Approve`)
         .route("/test", post(apply))
         .route("/status", post(apply))
         .route("/capture", post(apply))
@@ -104,8 +105,8 @@ fn filed(f: crate::objects::Filed) -> Response {
 
 /// `GET /files/<path>`: that object's bytes, its version (`etag`, for `If-Match`) and a content
 /// type by its name. `?versions`: the versions it keeps, newest first; `?version=<id>`: one's bytes.
-async fn get_file(State(app): State<App>, Path(path): Path<String>, Query(q): Query<HashMap<String, String>>) -> Result<Response, E> {
-    Ok(filed(crate::objects::file(&app.lake, &path, &q).await?))
+async fn get_file(State(app): State<App>, Path(path): Path<String>, who: Option<axum::Extension<crate::auth::Principal>>, Query(q): Query<HashMap<String, String>>) -> Result<Response, E> {
+    Ok(filed(crate::objects::file(&app.lake, &path, &q, &signed_of(who).scope).await?))
 }
 
 /// `POST /files/<path>?restore=<id>`: that version made the file again (itself kept as the newest).
@@ -643,7 +644,7 @@ async fn secret(State(app): State<App>, who: Option<axum::Extension<crate::auth:
     Ok(Json(j!(crate::auth::lent_secret(&app.lake, credential.token(), &name, &who.scope).await?)))
 }
 
-/// `POST /plan`, `/apply`, `/test`, `/status`, `/capture`: a project's files planned here, applied, its tests run,
+/// `POST /plan`, `/apply`, `/test`, `/status`, `/capture`, `/approve`: a project's files planned here, applied, its tests run,
 /// what differs from the database, or what writing it into the files takes (ADR-047 §4, ADR-060 §7), each with the
 /// same body.
 async fn apply(State(app): State<App>, uri: axum::http::Uri, role: axum::Extension<crate::auth::Role>, who: axum::Extension<crate::auth::Principal>, headers: axum::http::HeaderMap, Json(ask): Json<crate::apply::Ask>) -> Result<Json<Value>, E> {
@@ -653,6 +654,7 @@ async fn apply(State(app): State<App>, uri: axum::http::Uri, role: axum::Extensi
         Some("test") => Verb::Test,
         Some("status") => Verb::Status,
         Some("capture") => Verb::Capture,
+        Some("approve") => Verb::Approve, // (`{"plan": id, "note": …}`: an approver accepts a plan that waits, E3)
         _ => Verb::Apply,
     };
     let who = crate::statement::Who::signed(who.0, role.0, crate::statement::owner(&app.lake, &app.auth, &headers));

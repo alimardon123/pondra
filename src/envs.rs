@@ -49,6 +49,8 @@ pub(crate) struct Env {
     #[serde(default)]
     pub(crate) protected: bool, // its objects change only by an apply: `pondra apply --watch` never applies here
     #[serde(default)]
+    pub(crate) approval: bool, // its plans wait for an approval before an apply makes them (E3); turned on after an apply, never off here
+    #[serde(default)]
     pub(crate) values: BTreeMap<String, toml::Value>, // $name values its statements are given
     #[serde(default)]
     pub(crate) attach: BTreeMap<String, Attach>, // lakes and catalogs attached to it (ATTACH)
@@ -86,7 +88,7 @@ pub(crate) fn read(text: &str) -> Result<Toml> {
     }
     if let Some(b) = &toml.branch {
         // (a stage's own keys: a branch names no one database, so it can't have one url, lake or database)
-        for (key, set) in [("url", b.url.is_some()), ("lake", b.lake.is_some()), ("database", b.database.is_some()), ("protected", b.protected)] {
+        for (key, set) in [("url", b.url.is_some()), ("lake", b.lake.is_some()), ("database", b.database.is_some()), ("protected", b.protected), ("approval", b.approval)] {
             if set {
                 return refuse(format!("[branch] describes many databases, so it takes no {key}"));
             }
