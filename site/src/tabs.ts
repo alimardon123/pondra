@@ -1,4 +1,4 @@
-// The site's three tabs (Docs, SQL, APIs): each is a top-level group of the sidebar in
+// The site's four sections (Start, Guides, Operate, Reference): each is a top-level group of the sidebar in
 // astro.config.mjs. A page shows only its own tab's sidebar, its previous and next links stay inside
 // that tab, and the header (components/Header.astro) draws every tab, the page's own marked.
 import { defineRouteMiddleware } from '@astrojs/starlight/route-data';

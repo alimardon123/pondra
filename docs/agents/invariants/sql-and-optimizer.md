@@ -133,7 +133,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    LATERAL`, `LEFT JOIN LATERAL … ON true` padded with NULL. Any other subquery that reads the outer row, a
    LATERAL's too, is DataFusion's where it joins one right (`correlated::stock`), and else is written to run
    once for all of the outer rows (`correlated.rs`, `pushed.rs`). Outer rows it reads twice must be the same
-   each time (`steady.rs`), or it is refused. `harness.py lateral`, `tests/forms/correlated.slt`.
+   each time (`steady.rs`), or they are held for both (`named_once::held`); in a recursive query it is refused.
+   `harness.py lateral`, `tests/forms/correlated.slt`, `tests/forms/outer_rows_held.slt`.
 415. **A number with an exponent is a whole decimal, and what a query is said to give is what it gives**
    (`optimize::WholeLiterals`, `query::run_schema`). DataFusion types `1e15` as a decimal of negative scale:
    Arrow's cast to a float divides by `10^scale` (`CAST(1e15 AS DOUBLE)` was `9.999999999999999e14`) and
@@ -225,8 +226,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    A WITH query named twice that draws its rows anew at each run (`random()`, a LIMIT whose order leaves ties:
    `steady::redrawn`) is held whatever it costs, as the rows must be the same (`named_once.rs`): it is planned whole on
    its own and is a leaf (`OnceExec`) to every rule above, which may push no bound or order into it; `reuse::Onces`, the
-   last rule, gives its uses one held copy.
-   `cargo test --lib reuse::` `cargo test --lib named_once::`
+   last rule, gives its uses one held copy. A plan with one is not kept for a later run (`fresh.rs`).
+   `cargo test --lib reuse::` `cargo test --lib named_once::` `cargo test --lib a_plan_that_holds_rows`
 478. **A grouping by a dimension's text columns groups the big table by its keys first** (`eager.rs`, eager aggregation).
    An aggregate over inner joins whose grouping names two text columns or more, or grouping sets, from whole tables
    that give no aggregate an argument and join by equalities (the dimensions), is planned as a grouping of the rest by
@@ -291,8 +292,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    table with NULLs in a UNIQUE column. `kept` puts their keys right, from the lowest node up: in
    each relation of a FROM as it is planned (`Relations`: the columns allowed beside a GROUP BY, a window's frame), and
    before each optimizer rule that reads keys (`ByKeys`), since the rules between make nodes anew. A new DataFusion rule
-   that reads `functional_dependencies()` goes in `BY_KEYS`; a rule of ours that does (`one_row.rs`, by `max_rows`) runs
-   where they were just put right. `cargo test --lib true_keys::`, tests/forms/true_keys.slt
+   that reads `functional_dependencies()` goes in `BY_KEYS`; a rule of ours that does (`one_row::by_key`) runs
+   where they were just put right. A lake's table tells its PRIMARY KEY at its name in the FROM, which a step made anew
+   from the one below it doesn't: values are put into the steps that read them alone (`bound.rs`), not by DataFusion's
+   `with_param_values`. `cargo test --lib true_keys::`, `a_parameter_makes_only_the_steps_over_it_anew`,
+   tests/forms/true_keys.slt, tests/forms/subqueries_by_key.slt
 522. **Rows are in the order their plan says** (`true_orders.rs`). A physical step says which of its columns hold one
    value, are equal or in order, and `EnsureRequirements` leaves out the sorts that makes needless. Three steps say too
    much: a GROUP BY of several GROUPING SETS (its input's word, though it leaves columns NULL), an outer join (of the
