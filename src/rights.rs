@@ -348,6 +348,12 @@ fn may_in(name: &str, role: Role, scope: &Scope, action: Action, object: Object,
     reads_only(name, scope, action)?;
     outside_branch(name, scope, action, object)?;
     uncut(name, scope, action, via)?;
+    // (a project's fence, for a write no statement carries: a statement's is `protect::outside`'s, which resolves its names)
+    if let (Some(f), Object::Table(t)) = (scope.fence(), object) {
+        if via != Via::Sql && !matches!(action, Action::Select | Action::SelectAll) && !f.holds(&catalog_name(t)) {
+            return Err(Refusal::new(f.words(t)));
+        }
+    }
     // (a role first: a token's, a user's for what no grant names, and whoever isn't signed in, which sees nothing)
     let need = action.role();
     let token = scope.whole() || role == Role::None;
@@ -440,6 +446,7 @@ pub struct Scope {
     asker: Option<std::sync::Arc<Asker>>, // (None: made without a principal, which names no one and is no superuser's)
     key: Option<std::sync::Arc<str>>, // (`key` when its grants filter rows: theirs with its reader filled in; None: `Access::key`)
     writing: Option<std::sync::Arc<(String, String)>>, // (a write's table and its privilege's filter on its rows, ANDed to SELECT's: `writing`)
+    fence: Option<std::sync::Arc<crate::protect::Fence>>, // (a project's apply: what it may change)
 }
 
 /// Who a scope is for, as planning asks it (`pondra.history`'s rows, `pondra.audit`): its principal's name, whether that
@@ -485,15 +492,15 @@ impl Asking {
 impl Scope {
     /// Everything, this lake's and the lakes attached to it: a token's, a superuser's, an open node's, and the node's own
     /// work's (`auth::Principal::node`). `tools/scope_check.py` counts where one is made.
-    pub fn everything() -> Scope { Scope { access: None, asker: None, key: None, writing: None } }
+    pub fn everything() -> Scope { Scope { access: None, asker: None, key: None, writing: None, fence: None } }
 
     /// Nothing: no table, column, name or code. Whoever isn't signed in (`Principal::of(Role::None)`), and a session planned
     /// for no one (`Asking::scope`).
-    pub fn nothing() -> Scope { Scope { access: Some(std::sync::Arc::new(Default::default())), asker: None, key: None, writing: None } }
+    pub fn nothing() -> Scope { Scope { access: Some(std::sync::Arc::new(Default::default())), asker: None, key: None, writing: None, fence: None } }
 
     /// What a user who isn't a superuser may see: what `access` grants it (`users::principal_with` makes it once, as the
     /// principal is made).
-    pub fn granted(access: std::sync::Arc<crate::users::Access>) -> Scope { Scope { access: Some(access), asker: None, key: None, writing: None } }
+    pub fn granted(access: std::sync::Arc<crate::users::Access>) -> Scope { Scope { access: Some(access), asker: None, key: None, writing: None, fence: None } }
 
     /// The scope a planning session was made for (`query::session_for`): the session carries it to everything planned in it
     /// (a `SessionConfig` extension). A session made without one sees nothing: it
@@ -549,8 +556,15 @@ impl Scope {
             filled.dedup();
             crate::users::sha256(&serde_json::to_string(&(a.key(), filled)).unwrap_or_default())[..32].into()
         });
-        Scope { access: self.access.clone(), asker: Some(std::sync::Arc::new(asker)), key, writing: None }
+        Scope { access: self.access.clone(), asker: Some(std::sync::Arc::new(asker)), key, writing: None, fence: self.fence.clone() }
     }
+
+    /// The same scope, for what a project's apply runs (`apply::making`) and what a task it made does (`runs::Task::fence`): it
+    /// changes nothing outside `f` (ADR-163). What it reads is the same, so its `key` is too.
+    pub fn fenced(self, f: crate::protect::Fence) -> Scope { Scope { fence: Some(std::sync::Arc::new(f)), ..self } }
+
+    /// What it may change, when a project fences it.
+    pub fn fence(&self) -> Option<&crate::protect::Fence> { self.fence.as_deref() }
 
     /// Is it a superuser's (`pondra.audit`, every row of `pondra.history`)? Whole, and its principal an admin. Never whole
     /// alone: a read token's is whole too, and a scope made without a principal is no one's.
@@ -944,6 +958,27 @@ mod tests {
     }
 
     fn said(r: Result<(), Refusal>) -> String { r.err().map(|r| r.text).unwrap_or_else(|| "ok".into()) }
+
+    /// A project's fence stays on whatever is made of its scope, and a row door writes no table outside it (ADR-163).
+    #[test]
+    fn a_fence_stays_on_its_scope_and_holds_at_the_row_doors() {
+        let fence = crate::protect::Fence { project: "sales".into(), schemas: vec!["sales".into()], ..Default::default() };
+        let who = |p: Principal| Principal { scope: p.scope.clone().fenced(fence.clone()), ..p };
+        let filter = Grant { privilege: Privilege::Update, on: On::Table("sales.t".into()), columns: vec![], rows: Some("id > 1".into()) };
+        let filtered = who(Principal { scope: Scope::granted(Arc::new(Access::granted(vec![filter]))), ..Principal::of(Role::Read) });
+        assert_eq!(filtered.scope.writing(&Privilege::Update, "sales.t").fence(), Some(&fence));
+        assert_eq!(filtered.asking().scope.fence(), Some(&fence));
+        let admin = who(Principal::of(Role::Admin));
+        for via in [Via::Door, Via::Writer] {
+            for (table, ok) in [("sales.t", true), ("finance.t", false), ("t", false), ("public.t", false), ("shop.sales.t", false)] {
+                assert_eq!(may_via(&admin, Action::Insert, Object::Table(table), via).is_ok(), ok, "{table} {via:?}");
+                assert!(may_via(&admin, Action::SelectAll, Object::Table(table), via).is_ok(), "{table} is read");
+            }
+        }
+        let told = said(may(&admin, Action::Delete, Object::Table("finance.t")));
+        assert_eq!(told, "permission denied: project sales works in sales ([project] schemas), so it may not change finance.t");
+        assert!(may(&Principal::of(Role::Admin), Action::Insert, Object::Table("finance.t")).is_ok(), "no fence, no change");
+    }
 
     /// An error names a column where DataFusion wrote one (`says_column`): by its table's name, an alias's or in quotes, never
     /// by a word that is spelled as it.
