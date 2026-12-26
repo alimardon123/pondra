@@ -113,7 +113,7 @@ pub(crate) fn may_fail(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
         },
         None => match e.downcast_ref::<CastExpr>() {
             Some(c) => !c.expr().data_type(schema).is_ok_and(|from| answers(&from, c.cast_type())),
-            None => !(e.is::<Column>() || e.is::<Literal>() || e.is::<IsNullExpr>() || e.is::<IsNotNullExpr>() || e.is::<ScalarSubqueryExpr>() || crate::one_row::or_null_of(e) || e.is::<NotExpr>() || e.is::<InListExpr>() || e.is::<LikeExpr>() || e.is::<CaseExpr>() || e.is::<TryCastExpr>()),
+            None => !(e.is::<Column>() || e.is::<Literal>() || e.is::<IsNullExpr>() || e.is::<IsNotNullExpr>() || e.is::<ScalarSubqueryExpr>() || crate::one_row::or_null_of(e) || crate::optimize::stands(e) || e.is::<NotExpr>() || e.is::<InListExpr>() || e.is::<LikeExpr>() || e.is::<CaseExpr>() || e.is::<TryCastExpr>()),
         },
     };
     any_value(e, &mut |e| itself(e))
