@@ -3518,8 +3518,9 @@ fn literal_texts(e: &Expr) -> Option<Vec<String>> {
 pub(crate) fn string_of(e: &Expr) -> Option<&str> { crate::untyped::quoted(e) }
 
 /// A date part as DuckDB, Snowflake and SQL Server spell it (`'day'`, `dd`, `HOURS`): its name in `date_trunc`, or
-/// None for any other expression. A string that isn't a part is refused by name, and so are the letters the databases read apart: `m` (DuckDB's minute, SQL Server's month), `y`
-/// (DuckDB's year, SQL Server's day of the year) and `w` (DuckDB's week, SQL Server's weekday).
+/// None for any other expression. A string that isn't a part is refused by name, and so are the letters the databases
+/// read apart: `m` (DuckDB's minute, SQL Server's month), `y` (DuckDB's year, SQL Server's day of the year) and `w`
+/// (DuckDB's week, SQL Server's weekday).
 pub(crate) fn part_word(e: &Expr, call: &str) -> Result<Option<&'static str>> {
     let (w, word) = match e {
         Expr::Identifier(i) if i.quote_style.is_none() => (i.value.to_lowercase(), true),
