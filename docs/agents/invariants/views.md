@@ -222,5 +222,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 611. **Counts of distinct values are kept from a change only on rows that are exactly their table's as of the last run** (`counted`,
    `rerun::exact_mark`, ADR-145). Such a view's every run, by key and whole too, reads its table as of its commit (`session_as_of`) and
    marks that commit with its own; a run whose last mark isn't its last run's works its groups out from the table. What came and what went
-   are read a commit at a time where any row went, so one that came and went between two runs is in both.
-   `counts_of_distinct_values_are_kept_from_what_came`.
+   are read a commit at a time where any row went, so one that came and went between two runs is in both. One row's coming must change
+   nothing of another's: no window, GROUP BY or LIMIT under the view's own, no `_version`. A branch's REFRESH takes the mark with the rows.
+   `counts_of_distinct_values_are_kept_from_what_came`, `a_refreshed_branchs_distinct_counts_are_worked_out`.

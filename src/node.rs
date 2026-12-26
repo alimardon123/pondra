@@ -16480,8 +16480,10 @@ mod tests {
     #[tokio::test]
     async fn a_refreshed_branchs_distinct_counts_are_worked_out() {
         async {
-            let (base, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
+            let folder = std::env::temp_dir().join(format!("pondra-refreshed-{}", uuid::Uuid::new_v4().simple())); // (a lake in memory has no branches)
+            let at = |name: &str| folder.join(name).display().to_string();
+            let (base, _marks) = lake_app_at(&at("prod"), super::native(true), 0).await;
             let run = async |app: &crate::app::App, sql: &str| run_sql(app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             run(&base, "CREATE TABLE seen (kind INT, who BIGINT); INSERT INTO seen SELECT 1, value FROM range(100)").await;
             run(&base, "CREATE MATERIALIZED VIEW u AS SELECT kind, count(*) AS n, count(DISTINCT who) AS who FROM seen GROUP BY kind").await;
@@ -16500,10 +16502,11 @@ mod tests {
             };
             run(&base, "INSERT INTO seen VALUES (1, 1000)").await;
             settled(&base).await;
-            let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
+            let me = at("dev");
             let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None, listed_ms: None };
             base.lake.cat.commit(vec![(crate::branch::pin_key(&me), crate::store::json(&pin))], &[]).await.unwrap();
-            let made = crate::branch::Make { base: base.lake.url.clone(), me: me.clone(), lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None };
+            let named = crate::branch::Base { url: base.lake.url.clone(), ms: pin.ms, key: None, sealed: None, endpoint: None, read_only: false };
+            let made = crate::branch::Make { base: base.lake.url.clone(), me: me.clone(), lakes: [(crate::branch::id_of(&base.lake.url), named)].into(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None };
             crate::branch::make(&crate::store::Lake::open(&me, true, false, super::native(true)).await.unwrap(), made, &crate::rights::Scope::everything()).await.unwrap();
             let (dev, _dev_marks) = lake_app_at(&me, super::native(true), 0).await;
             run(&dev, "INSERT INTO seen VALUES (1, 2000)").await;
@@ -16511,11 +16514,15 @@ mod tests {
             assert_eq!(run(&dev, "SELECT n, who FROM u").await, "102 102");
             // (the base's view hasn't run since)
             run(&base, "INSERT INTO seen VALUES (1, 3000), (1, 3001)").await;
-            run(&dev, &format!("ALTER DATABASE {} REFRESH seen", crate::text::quoted(&crate::ddl::lake_name(&dev.lake)))).await;
+            // (asked as the base's own node asks it, with its pin: this base listens at no address)
+            base.lake.cat.wait_durable(base.lake.cat.committed()).await;
+            let refresh = crate::ddl::Ddl::Refresh { database: None, tables: vec!["seen".into()], pinned: Some(0) };
+            crate::write::ddl_led(&dev, refresh, &node, None).await.unwrap();
             assert_eq!(run(&dev, "SELECT count(*) FROM seen").await, "103");
             run(&dev, "INSERT INTO seen VALUES (1, 3001), (1, 4000)").await;
             settled(&dev).await;
             assert_eq!(run(&dev, "SELECT n, who FROM u").await, "105 104", "with the base's two rows");
+            let _ = std::fs::remove_dir_all(&folder);
         }
         .await
     }

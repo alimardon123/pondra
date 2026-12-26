@@ -18,10 +18,12 @@ one to two and a half, 1.3 to 5 seconds of CPU, however few rows came.
 4. **Every run of such a view reads its table exactly as of its commit** (`query::session_as_of`), by key and whole too, and its commit leaves a mark that says so (`rerun::exact_mark`). A run is kept from the change only on that mark: a row of
    a later commit read early would be counted again, or never. A view from an older build, or one an older build ran, has no mark for its last run: it is worked out once as before.
 5. **Several counts share what they can.** Those of one expression, each with its FILTER, are one read of its pairs. Two expressions are two.
-6. **When it pays** (`counted::pays`): little moved, at most one row in eight of the table's, and the table has a million rows or more. Past the first the groups are worked out from the table, one read for all of them. Under the
-   second that read is as cheap as this way's small queries, two for each expression counted (measured below).
+6. **When it pays** (`counted::pays`), for each expression counted: the table has 500,000 rows or more, and at most a quarter as many moved; and never more than 2 million rows moved (`rerun::STEP_ROWS`), as their pairs are held, in the
+   memory a node gives its statements. Past the second the groups are worked out from the table, one read for all of them. Under the first that read is as cheap as this way's small queries, two for each expression (measured below).
 
-As before by key: an average, a median, a sum of DOUBLEs beside the counts, a HAVING, a value whose equals differ in bytes (a DOUBLE, a jsonb), a view over a join, and rows that went out of files another engine wrote.
+As before by key: an average, a median, a sum of DOUBLEs beside the counts, a HAVING, a value whose equals differ in bytes (a DOUBLE, a jsonb), a view over a join, and rows that went out of files another engine wrote. So too where one row's
+coming changes what the view had of another: a subquery that groups, has a window or takes the first few; and a count or FILTER by `_version` or `_updated_at`, as a row that went comes with those of the commit that took it. A branch's
+REFRESH takes the marks of the views it brings with their rows, so each is worked out once after it.
 
 ## Rejected
 
@@ -45,4 +47,5 @@ Nexmark's bids, 5 million rows held, 4 cores; `count(*)`, three counts with a FI
 | | 100,000 | 290 | 190 |
 
 What a commit costs before goes with the table, and now with the commit: from its commit to its answer Q16 took 0.3 s for a commit of 1,000 rows and takes 0.07, 1.0 s for one of 100,000 and takes 0.17. Memory at the end of the run was
-833 MB and is 676. On a table of 20,000 rows a commit of 1,000 took 40 ms of CPU by key and 80 this way, on 300,000 the two were alike, and at a million no shape was cheaper by key: so a million is where this way starts.
+833 MB and is 676. On a table of 20,000 rows a commit of 1,000 took 40 ms of CPU by key and 80 this way, on 300,000 the two were alike, and at a million, for these two expressions, no shape was cheaper by key: so 500,000 rows for each is where this way
+starts. A small group of a table laid out by its groups costs some tens of ms more this way than by key, as its rows are few to read.
