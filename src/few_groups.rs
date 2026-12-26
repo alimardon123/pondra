@@ -2,13 +2,14 @@
 //! the group of a row of two or more keys column by column (a hash of each, a probe, then each column compared in a
 //! pass of its own), and of one string key by its bytes: TPC-H q1's `GROUP BY l_returnflag, l_linestatus` took
 //! 14.6 ns a row at SF10, a third of the query. Here a row's key is one 128-bit word a column, read once: a
-//! fixed-width value's bits, a string of 12 bytes or fewer its view (which holds all of it), NULL a word no value
-//! has; and its group is found with one hash and one probe of a table that stays in cache.
+//! fixed-width value's bits, a string of 12 bytes or fewer its view (which holds all of it), a longer one its view in
+//! bytes of ours that hold each such string once (`Longs`), NULL a word no value has; and its group is found with one
+//! hash and one probe of a table that stays in cache.
 //!
 //! The answer is the same: the same accumulators, made as DataFusion makes them, take the same rows, arguments and
 //! filters, and the output is the partial aggregate's (its group columns, then each accumulator's state). Past `most`
 //! groups, once more than half of `most / 2` or more rows began a group of their own (a sign of many), at a batch with a
-//! string longer than 12 bytes in a key, or where the memory pool refuses the table's growth,
+//! string longer than `LONG` bytes in a key, or where the memory pool refuses the table's growth,
 //! the groups so far go up as they are and the rest of the input, that batch first, goes to DataFusion's own partial
 //! aggregate: a partial aggregate may send a group up more than once (DataFusion's does when memory runs short), and
 //! the final one merges them.
@@ -19,7 +20,7 @@
 //! at a plan it stays the partial aggregate it was (`shown`).
 
 use datafusion::arrow::array::{Array, ArrayData, ArrayRef, AsArray, BinaryViewArray, BooleanArray, RecordBatch};
-use datafusion::arrow::buffer::{BooleanBuffer, MutableBuffer, NullBuffer};
+use datafusion::arrow::buffer::{BooleanBuffer, Buffer, MutableBuffer, NullBuffer};
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -40,12 +41,20 @@ use datafusion::physical_plan::{
 };
 use crate::shown::{Runs, ShownExec};
 use futures::{Stream, StreamExt, TryStreamExt};
+use hashbrown::HashTable;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 /// Groups a partial aggregate keeps in its own table before it hands the rest of its input on: past them the table
 /// no longer stays in cache, and DataFusion's finds a group as fast.
 pub const MOST: usize = 1 << 13;
+
+/// The longest string a key's word stands for: with `MOST` groups each column's are 2 MB at most, and a longer one costs
+/// more to read than to find.
+const LONG: u32 = 256;
+
+/// The longest string a view holds all of.
+const SHORT: u32 = 12;
 
 /// How a key column's values become words.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -73,8 +82,8 @@ impl Kind {
     }
 
     /// The word of a NULL, which no value's word is: a fixed value fills at most 64 bits, or 127 for a DECIMAL (its 38
-    /// digits are less than 2^127, so it is never i128::MIN); a string's view has its length, at most 12, in its low
-    /// 32 bits.
+    /// digits are less than 2^127, so it is never i128::MIN); a string's view has its length, at most `LONG`, in its
+    /// low 32 bits.
     fn null(self) -> u128 {
         match self {
             Kind::Fixed(16) => 1 << 127,
@@ -95,6 +104,13 @@ struct Table {
 
 const EMPTY: u32 = u32::MAX;
 
+/// A hash with one more word in it; its high bits are the best mixed.
+#[inline(always)]
+fn mix(h: u64, word: u128) -> u64 {
+    let h = (h.rotate_left(5) ^ word as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (h.rotate_left(5) ^ (word >> 64) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
 impl Table {
     fn new() -> Self {
         Table { keys: vec![], hashes: vec![], slots: vec![EMPTY; 64], bits: 6 }
@@ -110,12 +126,7 @@ impl Table {
 
     #[inline(always)]
     fn hash(key: &[u128]) -> u64 {
-        let mut h = 0u64;
-        for w in key {
-            h = (h.rotate_left(5) ^ *w as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            h = (h.rotate_left(5) ^ (*w >> 64) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        }
-        h
+        key.iter().fold(0, |h, w| mix(h, *w))
     }
 
     /// Each row's group, numbered as they first come: its key is a word from each of `keys`.
@@ -189,8 +200,88 @@ impl Table {
     }
 }
 
+/// A key column's strings longer than a view holds, each written once in `bytes`: a string's word is its view there, so
+/// it is one word whatever batch, buffer and place it came from.
+#[derive(Default)]
+struct Longs {
+    bytes: Vec<u8>,
+    words: HashTable<u128>,
+    /// The words of the views met last, each at a place by its own bits: rows whose strings are one entry of a file's
+    /// dictionary, or one row of a join's table, have one view, and take no look at the string.
+    met: Vec<Met>,
+    /// What the views met last point into (held, so that no other bytes come to lie there), and which such lot this is.
+    buffers: Vec<Buffer>,
+    lot: u32,
+}
+
+/// A view longer than it holds (where it points, and its length), of which lot of buffers, and its word's place in `bytes`.
+#[derive(Default, Clone, Copy)]
+struct Met {
+    place: u64,
+    length: u32,
+    lot: u32,
+    at: u32,
+}
+
+impl Longs {
+    /// The views met last, as a power of two: they stay in the first cache.
+    const MET: u32 = 11;
+
+    fn size(&self) -> usize {
+        self.bytes.capacity() + self.words.capacity() * 17 + self.met.capacity() * size_of::<Met>()
+    }
+
+    /// The views to come are of a batch whose strings lie in `buffers`.
+    fn over(&mut self, buffers: &[Buffer]) {
+        if self.lot > 0 && self.buffers.len() == buffers.len() && self.buffers.iter().zip(buffers).all(|(a, b)| a.ptr_eq(b)) {
+            return;
+        }
+        self.buffers = buffers.to_vec();
+        self.lot += 1;
+        self.met.resize(1 << Self::MET, Met::default());
+    }
+
+    /// The word of `view`'s string, which is longer than `SHORT`.
+    #[inline(always)]
+    fn word(&mut self, view: u128) -> u128 {
+        let (place, length) = ((view >> 64) as u64, view as u32);
+        let i = (mix(0, view) >> (64 - Self::MET)) as usize;
+        let met = self.met[i];
+        let at = if (met.place, met.length, met.lot) == (place, length, self.lot) { met.at } else { self.find(i, place, length) };
+        view as u64 as u128 | (at as u128) << 96
+    }
+
+    /// The place in `bytes` of a string not met lately; it is written there where it is new.
+    #[inline(never)]
+    fn find(&mut self, i: usize, place: u64, length: u32) -> u32 {
+        let from = (place >> 32) as usize;
+        let string = &self.buffers[place as u32 as usize][from..from + length as usize];
+        let hash = |s: &[u8]| {
+            s.chunks(16).fold(s.len() as u64, |h, c| {
+                let mut word = [0; 16];
+                word[..c.len()].copy_from_slice(c);
+                mix(h, u128::from_le_bytes(word))
+            })
+        };
+        let bytes = &self.bytes;
+        let of = |w: &u128| &bytes[(w >> 96) as usize..][..*w as u32 as usize];
+        let h = hash(string);
+        let at = match self.words.find(h, |w| of(w) == string) {
+            Some(w) => (w >> 96) as u32,
+            None => {
+                let at = bytes.len() as u32;
+                self.words.insert_unique(h, length as u128 | (at as u128) << 96, |w| hash(of(w)));
+                self.bytes.extend_from_slice(string);
+                at
+            }
+        };
+        self.met[i] = Met { place, length, lot: self.lot, at };
+        at
+    }
+}
+
 /// Where one batch's words of a key column come from: its values as they are (a view of 12 bytes or fewer is the
-/// string's word as it stands), or words worked out for it (where it has NULLs).
+/// string's word as it stands), or words worked out for it (where it has NULLs or longer strings).
 enum Src<'a> {
     U8(&'a [u8]),
     U16(&'a [u16]),
@@ -225,6 +316,14 @@ fn views(c: &ArrayRef) -> &[u128] {
     }
 }
 
+/// What a view column's longer views point into.
+fn buffers(c: &ArrayRef) -> &[Buffer] {
+    match c.data_type() {
+        DataType::Utf8View => c.as_string_view().data_buffers(),
+        _ => c.as_binary_view().data_buffers(),
+    }
+}
+
 /// An aggregate's accumulator, its arguments and its FILTER, as DataFusion's partial aggregate has them.
 struct Acc {
     args: Vec<Arc<dyn PhysicalExpr>>,
@@ -247,8 +346,9 @@ struct Run {
     kinds: Vec<Kind>,
     table: Table,
     accs: Vec<Acc>,
-    /// Each key column's words where they are worked out (`Src::Words`).
+    /// Each key column's words where they are worked out (`Src::Words`), and its longer strings.
     worked: Vec<Vec<u128>>,
+    longs: Vec<Longs>,
     groups: Vec<usize>,
     memory: MemoryReservation,
     baseline: BaselineMetrics,
@@ -256,11 +356,11 @@ struct Run {
 
 impl Run {
     fn size(&self) -> usize {
-        self.table.size() + self.accs.iter().map(|a| a.groups.size()).sum::<usize>()
+        self.table.size() + self.longs.iter().map(Longs::size).sum::<usize>() + self.accs.iter().map(|a| a.groups.size()).sum::<usize>()
     }
 
     /// One batch's rows into their groups and the accumulators; false, with nothing taken, where a key has a string
-    /// longer than 12 bytes.
+    /// longer than `LONG` bytes.
     fn take(&mut self, batch: &RecordBatch) -> Result<bool> {
         let rows = batch.num_rows();
         let Some(agg) = self.shown.downcast_ref::<AggregateExec>() else { return internal_err!("few groups of no aggregate") };
@@ -298,14 +398,22 @@ impl Run {
         Ok(true)
     }
 
-    /// Whether key column `j`'s values are its words as they stand (it has no NULLs); otherwise its words worked out
-    /// into `worked[j]`. None where it has a string longer than 12 bytes.
+    /// Whether key column `j`'s values are its words as they stand (it has no NULLs and no string longer than a view
+    /// holds); otherwise its words worked out into `worked[j]`. None where it has a string longer than `LONG` bytes.
     fn work(&mut self, j: usize, column: &ArrayRef) -> Option<bool> {
         let kind = self.kinds[j];
-        if kind == Kind::View && views(column).iter().zip(0..).any(|(v, r)| *v as u32 > 12 && column.is_valid(r)) {
+        let nulls = column.logical_nulls().filter(|n| n.null_count() > 0);
+        let is = |r: usize| nulls.as_ref().is_none_or(|n| n.is_valid(r));
+        let longest = match kind {
+            Kind::View => views(column).iter().enumerate().filter(|(r, v)| **v as u32 > SHORT && is(*r)).map(|(_, v)| *v as u32).max().unwrap_or(0),
+            _ => 0,
+        };
+        if longest > LONG {
             return None;
         }
-        let Some(nulls) = column.logical_nulls().filter(|n| n.null_count() > 0) else { return Some(true) };
+        if nulls.is_none() && longest <= SHORT {
+            return Some(true);
+        }
         let words = &mut self.worked[j];
         words.clear();
         match kind {
@@ -321,10 +429,15 @@ impl Run {
                 }
             }
             Kind::Bool => words.extend(column.as_boolean().values().iter().map(|b| b as u128)),
-            Kind::View => words.extend_from_slice(views(column)),
+            Kind::View if longest <= SHORT => words.extend_from_slice(views(column)),
+            Kind::View => {
+                let longs = &mut self.longs[j];
+                longs.over(buffers(column));
+                words.extend(views(column).iter().enumerate().map(|(r, v)| if *v as u32 > SHORT && is(r) { longs.word(*v) } else { *v }));
+            }
         }
         let null = kind.null();
-        nulls.iter().zip(words.iter_mut()).filter(|(valid, _)| !valid).for_each(|(_, w)| *w = null);
+        nulls.iter().flatten().zip(words.iter_mut()).filter(|(valid, _)| !valid).for_each(|(_, w)| *w = null);
         Some(false)
     }
 
@@ -338,7 +451,7 @@ impl Run {
         let mut columns = Vec::with_capacity(schema.fields().len());
         for (j, kind) in self.kinds.iter().enumerate() {
             let words: Vec<u128> = (0..n).map(|g| self.table.keys[g * k + j]).collect();
-            columns.push(column(*kind, schema.field(j).data_type(), &words)?);
+            columns.push(column(*kind, schema.field(j).data_type(), words, std::mem::take(&mut self.longs[j].bytes))?);
         }
         for acc in &mut self.accs {
             columns.extend(acc.groups.state(EmitTo::All)?);
@@ -354,9 +467,9 @@ impl Run {
     }
 }
 
-/// A key column of the groups from their words, of the type `t` the aggregate gives it. Strings are written again
-/// from their bytes, so their views are as Arrow writes them.
-fn column(kind: Kind, t: &DataType, words: &[u128]) -> Result<ArrayRef> {
+/// A key column of the groups from their words, of the type `t` the aggregate gives it: a string's word is its view, the
+/// longer ones' in `longs` (a short one's bytes past its length are made zeros, as Arrow asks).
+fn column(kind: Kind, t: &DataType, mut words: Vec<u128>, longs: Vec<u8>) -> Result<ArrayRef> {
     let null = kind.null();
     let nulls = words.iter().any(|w| *w == null).then(|| NullBuffer::from_iter(words.iter().map(|w| *w != null)));
     Ok(match kind {
@@ -367,7 +480,10 @@ fn column(kind: Kind, t: &DataType, words: &[u128]) -> Result<ArrayRef> {
         }
         Kind::Bool => Arc::new(BooleanArray::from_iter(words.iter().map(|w| (*w != null).then_some(*w == 1)))),
         Kind::View => {
-            let b: BinaryViewArray = words.iter().map(|w| (*w != null).then(|| w.to_le_bytes()[4..4 + *w as u32 as usize].to_vec())).collect();
+            for w in words.iter_mut().filter(|w| **w as u32 <= SHORT || **w == null) {
+                *w = if *w == null { 0 } else { *w & (u128::MAX >> (8 * (SHORT - *w as u32))) };
+            }
+            let b = BinaryViewArray::try_new(words.into(), if longs.is_empty() { vec![] } else { vec![Buffer::from_vec(longs)] }, nulls)?;
             match t {
                 DataType::Utf8View => Arc::new(b.to_string_view()?),
                 _ => Arc::new(b),
@@ -482,6 +598,7 @@ impl Few {
             table: Table::new(),
             accs,
             worked: self.kinds.iter().map(|_| vec![]).collect(),
+            longs: self.kinds.iter().map(|_| Longs::default()).collect(),
             groups: vec![],
             memory: MemoryConsumer::new(format!("FewGroups[{partition}]")).register(ctx.memory_pool()),
             baseline: BaselineMetrics::new(&self.metrics, partition),
@@ -638,7 +755,7 @@ mod tests {
 
     /// 2,000 rows: `a` 0..2000, `n` with NULLs, `d` dates, `p` prices, `s` short strings (an empty one, NULLs), `l`
     /// strings of 12 bytes and fewer with longer ones from row 1,500 on (NULLs), `b` booleans, `m` DECIMALs, `o` `s`
-    /// by offsets.
+    /// by offsets, `t` texts, some longer than `LONG` from row 1,700 on.
     fn table() -> RecordBatch {
         let rows = 0..2000i32;
         let schema = Schema::new(vec![
@@ -651,6 +768,7 @@ mod tests {
             Field::new("b", DataType::Boolean, true),
             Field::new("m", DataType::Decimal128(15, 2), false),
             Field::new("o", DataType::Utf8, true),
+            Field::new("t", DataType::Utf8View, false),
         ]);
         let short = |i: i32| (i % 5 != 0).then(|| ["x", "y", "xz", ""][i as usize % 4]);
         let long = |i: i32| (i % 11 != 0).then(|| if i < 1500 { ["SAUDI ARABIA", "PERU", "x"][i as usize % 3] } else { ["UNITED KINGDOM", "UNITED STATES"][i as usize % 2] });
@@ -663,7 +781,8 @@ mod tests {
             Arc::new(StringViewArray::from(rows.clone().map(long).collect::<Vec<_>>())),
             Arc::new(BooleanArray::from(rows.clone().map(|i| (i % 13 != 0).then_some(i % 3 == 0)).collect::<Vec<_>>())),
             Arc::new(Decimal128Array::from(rows.clone().map(|i| (i as i128 % 4) * 125 - 200).collect::<Vec<_>>()).with_precision_and_scale(15, 2).unwrap()),
-            Arc::new(StringArray::from(rows.map(short).collect::<Vec<_>>())),
+            Arc::new(StringArray::from(rows.clone().map(short).collect::<Vec<_>>())),
+            Arc::new(StringViewArray::from(rows.map(|i| "text ".repeat(if i < 1700 { 3 + i % 4 } else { 50 + i % 4 } as usize)).collect::<Vec<_>>())),
         ];
         RecordBatch::try_new(Arc::new(schema), columns).unwrap()
     }
@@ -721,8 +840,8 @@ mod tests {
 
     /// A partial aggregate of the keys the module's doc names finds its groups here, and the query's rows and plan text
     /// are DataFusion's: keys of every kind (strings short, empty, of 12 bytes, NULL; booleans, dates, DECIMALs,
-    /// integers), one to five of them, aggregates with FILTERs and others; strings longer than 12 bytes from some
-    /// batch on, where the rest goes to DataFusion's; the same past the groups it keeps (here 50); a COUNT(DISTINCT)
+    /// integers), one to five of them, aggregates with FILTERs and others; strings longer than a view holds, and than
+    /// `LONG` from some batch on, where the rest goes to DataFusion's; the same past the groups it keeps (here 50); a COUNT(DISTINCT)
     /// as the two groupings DataFusion makes of it. One integer key, strings by offsets, and a median
     /// (`held::HeldValues` keeps its values) are left as they were.
     /// A few-groups aggregate's statistics are the aggregate's it wraps, by DataFusion 55's walk (`StatisticsContext::compute`,
@@ -758,6 +877,8 @@ mod tests {
             ("SELECT s, b, sum(m), count(n) FROM t GROUP BY 1, 2 ORDER BY 1, 2", 1),
             ("SELECT l, count(*) FILTER (WHERE a > 100), sum(p) FROM t GROUP BY l ORDER BY l", 1),
             ("SELECT l, m, d FROM t GROUP BY 1, 2, 3 ORDER BY 1, 2, 3", 1),
+            ("SELECT t, count(*), min(l) FROM t GROUP BY t ORDER BY t", 1),
+            ("SELECT l, arrow_cast(t, 'BinaryView') x, sum(a) FROM t GROUP BY 1, 2 ORDER BY 1, 2", 1),
             ("SELECT a % 7 k, n, d, b, s, count(*) FROM t GROUP BY 1, 2, 3, 4, 5 ORDER BY 1, 2, 3, 4, 5", 1),
             ("SELECT arrow_cast(s, 'BinaryView') x, l, approx_distinct(a), max(s) FROM t GROUP BY 1, 2 ORDER BY 1, 2", 1),
             ("SELECT a, s, count(*), sum(m) FROM t GROUP BY a, s ORDER BY a, s", 1),
@@ -778,13 +899,31 @@ mod tests {
         }
     }
 
+    /// A string longer than a view holds is one word whatever batch and place in it it comes from, with more of them than the
+    /// views met last hold; and the words are the strings again.
+    #[test]
+    fn a_long_string_is_one_word_wherever_it_lies() {
+        let strings = || -> ArrayRef { Arc::new(StringViewArray::from_iter((0..20_000).map(|i| (i % 10 != 9).then(|| format!("a string of some length {}", i % 6000))))) };
+        let mut longs = Longs::default();
+        let mut words = |column: &ArrayRef| -> Vec<u128> {
+            longs.over(buffers(column));
+            views(column).iter().enumerate().filter(|(r, _)| column.is_valid(*r)).map(|(_, v)| longs.word(*v)).collect()
+        };
+        let first = words(&strings());
+        assert_eq!(first.iter().collect::<std::collections::HashSet<_>>().len(), 5400);
+        assert_eq!(first, words(&strings()));
+        assert_eq!(first[90..900], words(&strings().slice(100, 900)));
+        let again = column(Kind::View, &DataType::Utf8View, first, longs.bytes).unwrap();
+        assert_eq!(again.as_string_view().iter().collect::<Vec<_>>(), strings().as_string_view().iter().filter(|s| s.is_some()).collect::<Vec<_>>());
+    }
+
     /// A NULL's word is no value's: not a fixed value's of 64 bits, a DECIMAL's of 38 digits, a boolean's, nor a view's
-    /// of up to 12 bytes.
+    /// of up to `LONG` bytes.
     #[test]
     fn a_null_is_no_value() {
         assert_ne!(Kind::Fixed(8).null(), u64::MAX as u128);
         assert_ne!(Kind::Fixed(16).null(), (-(10i128.pow(38) - 1)) as u128);
         assert!(Kind::Bool.null() > 1);
-        assert!(Kind::View.null() as u32 > 12);
+        assert!(Kind::View.null() as u32 > LONG);
     }
 }

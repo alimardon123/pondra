@@ -257,11 +257,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    a row of two or more keys a column at a time (a hash of each, a probe, each column compared in its own pass), and
    of one string key by its bytes: TPC-H q1's `GROUP BY l_returnflag, l_linestatus` took 14.6 ns a row at SF10, a
    third of the query. `few_groups::Few` reads each key as one 128-bit word (a fixed-width value's bits, a string of 12
-   bytes or fewer its view, which holds all of it; NULL a word no value has) and finds the group with one hash and one
+   bytes or fewer its view, which holds all of it, a longer one its view in bytes that hold each such string once,
+   `Longs`; NULL a word no value has) and finds the group with one hash and one
    probe of a table that stays in cache; the accumulators are DataFusion's own, made as it makes them, taking the same
    rows, arguments and filters. Past `MOST` (8,192) groups, once more than half of 4,096 or more rows began a group of
    their own (a sign of many: TPC-DS q01's customers by store go on after one batch), at a batch with a key string
-   longer than 12 bytes, or where the memory pool refuses the table's growth, the groups so far go up as they are and
+   longer than 256 bytes, or where the memory pool refuses the table's growth, the groups so far go up as they are and
    the rest of the input, that batch first, goes to DataFusion's partial aggregate, whose numbers EXPLAIN ANALYZE adds
    to its own: a partial aggregate may send a group up twice, and the final one merges them. `FewGroups`, last of the
    physical rules, does so for a partial aggregate of one grouping set over input in no order, with no limit, no dynamic
