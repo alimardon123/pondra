@@ -266,6 +266,11 @@ fn shown(dir: &Path, commit: &str) -> String {
     format!("{short}{dirty}")
 }
 
+/// A plan's steps as lines, or the words for a plan with none.
+fn steps_or_none(steps: &[Value]) -> String {
+    if steps.is_empty() { "  nothing to change\n".to_string() } else { steps_text(steps) }
+}
+
 /// The first line of an error, as the user reads it.
 fn first_line(e: &anyhow::Error) -> String {
     format!("{e:#}").lines().next().unwrap_or_default().to_string()
@@ -1153,14 +1158,15 @@ async fn approve_env(at: &Where, id: &str, note: Option<String>) -> Result<(Stri
     let toml = read_toml(dir)?;
     let env = env_of(at, &toml, dir)?;
     let node = node(at, &toml, &env).await?;
-    let found = node.sql(&format!("SELECT steps FROM pondra.plans WHERE id = '{}'", id.replace('\'', "''"))).await?;
-    let steps: Vec<Value> = match found.get(0).map(|r| &r["steps"]) {
-        Some(Value::String(text)) => serde_json::from_str(text)?,
-        Some(Value::Array(list)) => list.clone(),
-        _ => vec![],
-    };
+    // (read first, and best-effort: an approver with APPROVE alone may not read pondra.plans, and then approves without its steps shown)
+    let found = node.sql(&format!("SELECT steps FROM pondra.plans WHERE id = '{}'", id.replace('\'', "''"))).await;
     node.post("/approve", json!({"plan": id, "note": note})).await?;
-    let mut out = if steps.is_empty() { "  nothing to change\n".to_string() } else { steps_text(&steps) };
+    let mut out = match found.as_ref().map(|f| f.get(0).map(|r| &r["steps"])) {
+        Ok(Some(Value::String(text))) => steps_or_none(&serde_json::from_str::<Vec<Value>>(text).unwrap_or_default()),
+        Ok(Some(Value::Array(list))) => steps_or_none(list),
+        Ok(_) => "  nothing to change\n".to_string(),
+        Err(_) => "  (its steps are in pondra.plans: a reader of pondra.applies sees them)\n".to_string(),
+    };
     out.push_str(&format!("{env}: plan {id} approved: pondra apply --env {env} runs it\n"));
     Ok((out, true))
 }
