@@ -576,7 +576,7 @@ async fn lookup(State(app): State<App>, who: Option<axum::Extension<crate::auth:
 /// `POST /sql`: statements (SQL, or JSON with `$name` parameters, or that and tables of the
 /// caller's own: `routines::Request`), run in order; the last one's answer. A single query as it
 /// was sent may be answered from `Results`.
-async fn sql(State(app): State<App>, Query(p): Query<crate::statement::SqlParams>, role: axum::Extension<crate::auth::Role>, who: axum::Extension<crate::auth::Principal>, headers: axum::http::HeaderMap, handed: Option<axum::Extension<Arc<crate::answer::Handed>>>, body: Bytes) -> Response {
+async fn sql(State(app): State<App>, Query(p): Query<crate::statement::SqlParams>, role: axum::Extension<crate::auth::Role>, who: axum::Extension<crate::auth::Principal>, headers: axum::http::HeaderMap, handed: Option<axum::Extension<std::sync::Arc<crate::answer::Handed>>>, body: Bytes) -> Response {
     let format = p.format.clone(); // (an answer handed to the door in pieces is sent in this format)
     let trailers = takes_trailers(&headers); // (and ends with trailers that say how it ended, when the client takes them)
     let node = app.lake.node.clone(); // (an answer in pieces is in flight until its last piece is read: `pieces`)
