@@ -1,6 +1,6 @@
 [project]
 name = "dbt-pondra"
-version = "0.90.0"
+version = "0.91.0"
 description = "A dbt adapter for Pondra: tables with keys and layouts, MERGE incremental models, and materialized views Pondra keeps current"
 readme = "README.md"
 requires-python = ">=3.10"

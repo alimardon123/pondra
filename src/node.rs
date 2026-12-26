@@ -3776,7 +3776,7 @@ mod tests {
             assert_eq!(pairs(door("DESCRIBE held").await, 0, 1), want, "DESCRIBE");
             assert_eq!(pairs(door("SHOW COLUMNS FROM held").await, 3, 4), want, "SHOW COLUMNS");
             // What a table was declared with is said too: its key and its NOT NULLs take no NULL, a UNIQUE column, a DEFAULT. (Every
-            // column was said to take one, with no key, before 0.90.) A materialized view's group may be NULL.
+            // column was said to take one, with no key, before 0.91.) A materialized view's group may be NULL.
             let whole = |b: Vec<datafusion::arrow::array::RecordBatch>| -> Vec<String> {
                 let shown = |b: &datafusion::arrow::array::RecordBatch, i: usize, c: usize| datafusion::arrow::util::display::array_value_to_string(b.column(c), i).unwrap();
                 b.iter().flat_map(|b| (0..b.num_rows()).map(move |i| [0, 2, 3, 4].map(|c| shown(b, i, c)).map(|t| if t.is_empty() { "-".to_string() } else { t }).join(" "))).collect()
