@@ -93,6 +93,17 @@ pub enum Command {
         #[command(flatten)]
         at: Where,
     },
+    /// Accepts a plan that waits for an approval (ADR-135): someone with APPROVE on the database, or whoever runs the nodes.
+    /// Then `pondra apply` runs it, as it was made.
+    Approve {
+        /// The plan's id, as `pondra apply` printed it.
+        id: String,
+        /// Why it is accepted, in the approver's words (kept with the plan).
+        #[arg(long)]
+        note: Option<String>,
+        #[command(flatten)]
+        at: Where,
+    },
     /// Make the project true in an environment: its plan, each step, then its tests (pondra apply test).
     Apply {
         /// The environment or branch (default: the git branch's).
@@ -812,8 +823,28 @@ fn tests_text(tests: &[Value]) -> (String, bool) {
 
 // ---------------------------------------------------------------- the commands
 
+/// An apply that waits for an approval (ADR-135): what it printed, and the command exits 3, not 1, so a script can tell it
+/// from a failure (`pondra apply` documents it).
+#[derive(Debug)]
+pub struct Waiting(String);
+
+impl std::fmt::Display for Waiting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+
+impl std::error::Error for Waiting {}
+
 pub async fn command(cmd: Command) -> Result<()> {
-    let (said, ok) = run(cmd).await?;
+    let (said, ok) = match run(cmd).await {
+        Ok(done) => done,
+        Err(e) => match e.downcast::<Waiting>() {
+            Ok(waiting) => {
+                print!("{waiting}");
+                std::process::exit(3);
+            }
+            Err(e) => return Err(e),
+        },
+    };
     print!("{said}");
     if !ok {
         std::process::exit(1);
@@ -838,6 +869,7 @@ async fn run(cmd: Command) -> Result<(String, bool)> {
                 false => apply_env(&at, run).await,
             }
         }
+        Command::Approve { id, note, at } => approve_env(&at, &id, note).await,
         Command::Test { target, at } => tests(&at.with(target)).await,
         Command::Export { dir, at } => export(dir.as_deref().unwrap_or("."), &at).await.map(|s| (s, true)),
         Command::Diff { target, at, against } => diff(&at.with(target), against).await,
@@ -1041,6 +1073,13 @@ async fn apply_env(at: &Where, run: Run) -> Result<(String, bool)> {
     ask["test"] = json!(run.test);
     ask["plan"] = plan["plan"]["id"].clone();
     let done = node.post("/apply", ask).await?;
+    if let Some(id) = done["waiting"].as_str() {
+        let waiting = done["steps"].as_array().cloned().unwrap_or_default();
+        let mut out = format!("{head}{line}{env}: waiting for approval{git}\n");
+        out.push_str(&if waiting.is_empty() { "  nothing to change\n".to_string() } else { steps_text(&waiting) });
+        out.push_str(&format!("waiting for approval: plan {id}. Someone with APPROVE runs: pondra approve {id} --env {env}, then run this again\n"));
+        return Err(Waiting(out).into());
+    }
     let ran = done["steps"].as_array().cloned().unwrap_or_default();
     let mut out = format!("{head}{line}{env}: apply {}{git}\n", done["apply"]);
     out.push_str(&if ran.is_empty() { "  nothing to change\n".to_string() } else { steps_text(&ran) });
@@ -1054,6 +1093,17 @@ async fn apply_env(at: &Where, run: Run) -> Result<(String, bool)> {
         out.push_str(&format!("  console: {}/\n", node.base));
     }
     Ok((out, ok))
+}
+
+/// `pondra approve ID`: the node accepts the plan that waits (`POST /approve`, as `CALL approve`), as the approver's sign-in
+/// says. Then `pondra apply` runs it.
+async fn approve_env(at: &Where, id: &str, note: Option<String>) -> Result<(String, bool)> {
+    let dir = Path::new(&at.project);
+    let toml = read_toml(dir)?;
+    let env = env_of(at, &toml, dir)?;
+    let node = node(at, &toml, &env).await?;
+    node.post("/approve", json!({"plan": id, "note": note})).await?;
+    Ok((format!("{env}: plan {id} approved: pondra apply --env {env} runs it\n"), true))
 }
 
 /// Asks an environment's node `rel` with the project's files, as `pondra plan` does (a database that is a clone is
