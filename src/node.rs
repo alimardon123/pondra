@@ -900,7 +900,6 @@ pub async fn open_joined(node: &str, auth: &str, store: crate::store::Store, lif
             };
             let follow = app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, crate::members::follow(following, open, |_, _| Ok(()), || {}, false)); // (a page relays nothing: its node's feed is its stream)
             app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, crate::page_records::run(&app)); // (the page's own statements go to this node each second: `abort_all` ends it)
-            let stopping = app.lake.node.clone(); // (the refresh loop's: its sign-in's end shuts the node's door, `page::Lines`)
             app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -909,7 +908,7 @@ pub async fn open_joined(node: &str, auth: &str, store: crate::store::Store, lif
                         // (the Remote's closed error: the node refused the sign-in, so the catalog is no longer followed)
                         if e.downcast_ref::<crate::kv::Error>().is_some_and(|k| k.closed()) {
                             refreshed.store(true, SeqCst);
-                            crate::drain::shut_door(&stopping);
+                            crate::drain::shut_door(&live.node); // (its lines end with the sign-in, as above)
                         }
                         eprintln!("refreshing the joined lake's catalog: {e:#}");
                     }

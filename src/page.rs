@@ -621,7 +621,7 @@ impl Page {
     /// `pieces` as the page's lines, which `close` and `ending` end. Each piece is made as a request's work is (`panics::work`): `/live`
     /// runs its query as its lines are asked for, so one that grows the page past its memory is stopped here, and a stop or a panic is
     /// that piece's error, and the end.
-    fn lines(&self, node: &crate::node_state::NodeState, pieces: Pieces) -> Opened {
+    fn lines(&self, node: &Arc<crate::node_state::NodeState>, pieces: Pieces) -> Opened {
         let node = node.clone();
         let made = futures::stream::unfold(Some(pieces), move |pieces| {
             let node = node.clone();
@@ -703,7 +703,7 @@ impl Page {
         };
         let arrow = request_header(headers, "content-type").is_some_and(|kind| kind.starts_with("application/vnd.apache.arrow"));
         let size = body.len() as u64;
-        let sent = match crate::writer::Sent::read(futures::stream::once(async move { Ok::<_, std::io::Error>(body) }), size, arrow).await {
+        let sent = match crate::writer::Sent::read(futures::stream::once(std::future::ready(Ok::<_, std::io::Error>(body))), size, arrow).await {
             Ok(sent) => sent,
             Err(e) => return failed(e),
         };
