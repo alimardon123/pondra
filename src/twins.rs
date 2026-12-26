@@ -130,13 +130,14 @@ struct Walk<'a> {
     read: BTreeSet<usize>,
     writes: Option<Given>,
     refused: Option<anyhow::Error>,
-    /// The name of the table that the UPDATE or DELETE about the walk writes by an alias of its own (`alike`).
-    aliased: Option<String>,
+    /// The table that the UPDATE or DELETE about the walk writes by an alias of its own (`written`), by its whole name.
+    aliased: Option<Vec<String>>,
 }
 
-/// The table that an UPDATE, a DELETE or a MERGE writes, by the last part of its name, which is all that the plan of its rows calls it
-/// by (`change::merge_from`); and whether that is so of an alias's too, as an UPDATE's and a DELETE's is taken off (`friendly::unalias`).
-fn written(s: &Statement) -> Option<(String, bool)> {
+/// The table that an UPDATE, a DELETE or a MERGE writes, by its name, and whether by an alias too. The plan of its rows calls it by the
+/// last part of that name alone (`change::merge_from`), as it does an UPDATE's or a DELETE's that has an alias, which is taken off
+/// (`friendly::unalias`).
+fn written(s: &Statement) -> Option<(Vec<String>, bool)> {
     let (table, off) = match s {
         Statement::Update(u) => (&u.table.relation, true),
         Statement::Delete(Delete { from: FromTable::WithFromKeyword(list) | FromTable::WithoutKeyword(list), .. }) => (&list.first()?.relation, true),
@@ -144,7 +145,7 @@ fn written(s: &Statement) -> Option<(String, bool)> {
         _ => return None,
     };
     let TableFactor::Table { name, alias, .. } = table else { return None };
-    (off || alias.is_none()).then_some((crate::star_names::parts(name)?.pop()?, alias.is_some()))
+    (off || alias.is_none()).then_some((crate::star_names::parts(name)?, alias.is_some()))
 }
 
 /// Gives each table of `stmt` that may be taken for another an alias of its own. Whether any was given one.
@@ -174,8 +175,8 @@ impl Walk<'_> {
 
     /// Walks a statement: what an UPDATE, a DELETE or a MERGE reads, then all that reads it.
     fn statement(&mut self, s: &mut Statement) {
-        let written = written(s);
-        let aliased = std::mem::replace(&mut self.aliased, written.clone().and_then(|(name, aliased)| aliased.then_some(name)));
+        let written = written(s).map(|(name, aliased)| (whole(&name, self.here), aliased));
+        let aliased = std::mem::replace(&mut self.aliased, written.clone().and_then(|(table, aliased)| aliased.then_some(table)));
         let mut shown = vec![];
         // (their FROMs are walked here, and are out of the way of the walk of the rest)
         let taken = match s {
@@ -216,8 +217,8 @@ impl Walk<'_> {
             _ => vec![],
         };
         let source = if let Statement::Insert(i) = s { i.source.take() } else { None };
-        if let Some((name, false)) = &written {
-            self.alike(shown.iter().skip(1).filter(|i| i.written.len() > 1), name); // (a bare one is as near its name as it is: `scope`)
+        if let Some((table, false)) = &written {
+            self.alike(&shown, table);
         }
         self.scope(shown);
         if let Statement::Update(Update { returning: Some(r), .. }) | Statement::Delete(Delete { returning: Some(r), .. }) = s {
@@ -243,10 +244,11 @@ impl Walk<'_> {
         self.aliased = aliased;
     }
 
-    /// Those of `items` that end in the name of the table a statement writes, each to have an alias, or a column of theirs would be read
-    /// as that table's: `DELETE FROM public.b USING s.b WHERE public.b.k = s.b.k` deleted every row.
-    fn alike<'i>(&mut self, items: impl Iterator<Item = &'i Item>, name: &str) {
-        self.twins.extend(items.filter(|i| i.written.last().is_some_and(|n| n == name)).filter_map(|i| i.table.clone()));
+    /// Those of `items` that say their schema and end in the name of `written`, the table a statement writes, are each to have an alias, or
+    /// a column of theirs would be read as that table's: `DELETE FROM public.b USING s.b WHERE public.b.k = s.b.k` deleted every row.
+    fn alike(&mut self, items: &[Item], written: &[String]) {
+        let others = items.iter().filter(|i| i.written.len() > 1).filter_map(|i| i.table.as_ref()).filter(|t| t.last() == written.last() && *t != written);
+        self.twins.extend(others.cloned());
     }
 
     /// Takes a FROM, walked from the left, and adds its items to those `shown` before it.
@@ -285,8 +287,8 @@ impl Walk<'_> {
     /// planner would take for one another are kept in `twins` and `names`.
     fn scope(&mut self, shown: Vec<Item>) {
         if self.writes.is_none() {
-            if let Some(name) = self.aliased.clone() {
-                self.alike(shown.iter(), &name);
+            if let Some(table) = self.aliased.clone() {
+                self.alike(&shown, &table);
             }
             for (at, one) in shown.iter().enumerate() {
                 let beside = shown[..at].iter().map(|o| (o, true)).chain(self.state.scopes.iter().flatten().map(|o| (o, false)));
@@ -347,7 +349,9 @@ impl Walk<'_> {
         if let Some((n, item)) = &found {
             // (`public.b.k`, where a nearer FROM has another by the name of b)
             let nearer = self.state.scopes.iter().rev().take_while(|from| !from.iter().any(|i| i.table == item.table && i.written == item.written));
-            if *n > item.written.len() && nearer.flatten().any(|i| i.taken(&said[..*n])) {
+            // (or where the statement writes a `b` by an alias, which `friendly::unalias` tells from this one by its last part alone)
+            let beside = !star && *n > 1 && self.aliased.as_ref().is_some_and(|t| t.last() == item.written.last());
+            if beside || *n > item.written.len() && nearer.flatten().any(|i| i.taken(&said[..*n])) {
                 self.twins.extend(item.table.clone());
             }
         } else {
@@ -549,6 +553,9 @@ mod tests {
         ("DELETE FROM r.b AS x USING s.b, public.b WHERE x.k = s.b.k", "DELETE FROM r.b AS x USING s.b AS s_b, public.b AS public_b WHERE x.k = s_b.k"),
         ("UPDATE r.b AS x SET w = 1 WHERE x.k IN (SELECT pondra.s.b.k FROM pondra.s.b)", "UPDATE r.b AS x SET w = 1 WHERE x.k IN (SELECT s_b.k FROM pondra.s.b AS s_b)"),
         ("DELETE FROM b AS x USING s.c WHERE x.k = s.c.k AND EXISTS (SELECT 1 FROM b WHERE public.b.k = x.w)", "DELETE FROM b AS x USING s.c WHERE x.k = s.c.k AND EXISTS (SELECT 1 FROM b AS public_b WHERE public_b.k = x.w)"),
+        ("DELETE FROM r.b AS x WHERE EXISTS (SELECT 1 FROM r.b WHERE r.b.k > x.k)", "DELETE FROM r.b AS x WHERE EXISTS (SELECT 1 FROM r.b AS r_b WHERE r_b.k > x.k)"),
+        ("DELETE FROM r.b AS x WHERE EXISTS (SELECT 1 FROM r.b WHERE b.k > x.k)", ""),
+        ("DELETE FROM b AS x USING b WHERE b.k = x.k", ""),
         ("DELETE FROM r.b WHERE r.b.k IN (SELECT s.b.k FROM s.b)", ""),
         (
             "MERGE INTO public.b USING s.b ON public.b.k = s.b.k WHEN MATCHED THEN UPDATE SET w = s.b.w",
