@@ -1,0 +1,11 @@
+---
+// One of the twelve topics: its icon (icons.json, by the menu's name for it), what it covers, and its links (the slot).
+import icons from '../../icons.json';
+const { title, icon = title, text } = Astro.props as { title: string; icon?: string; text: string };
+---
+
+<section class="topic">
+  <h3><svg viewBox="0 0 256 256" fill="currentColor" aria-hidden="true" set:html={icons[icon as keyof typeof icons]} />{title}</h3>
+  <p>{text}</p>
+  <slot />
+</section>
