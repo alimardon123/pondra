@@ -888,8 +888,14 @@ pub fn cluster_names(e: &ast::Expr) -> Vec<String> {
     }
 }
 
-/// A name in SQL, each part quoted as it is (`text::sql_name`: a name's text is text's, where a door names one too).
-pub use crate::text::sql_name;
+/// A table or view of this lake in SQL, each part quoted as it is (`text::sql_name`), and its schema said where the session has one
+/// of its own by the name, which comes first (`temp::meant`): `public.t`.
+pub fn sql_name(name: &str) -> String {
+    match !name.contains('.') && crate::temp::holds(name) {
+        true => crate::text::sql_name(&format!("{}.{name}", crate::text::PUBLIC)),
+        false => crate::text::sql_name(name),
+    }
+}
 
 /// `d`, or with IF NOT EXISTS nothing when a `kind` of that name is there (`Ddl::Unless`).
 pub fn unless(if_not_exists: bool, name: &str, kind: &str, d: crate::ddl::Ddl) -> crate::ddl::Ddl {

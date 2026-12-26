@@ -1095,7 +1095,7 @@ pub(crate) fn set_there(table: &str, columns: &[String], set: &[(String, String)
 
 #[allow(clippy::too_many_arguments)]
 async fn update(lake: &Lake, table: &str, meta: &TableMeta, set: &[(String, String)], cond: &Option<String>, upto: u64, scope: &crate::rights::Scope, most: Option<usize>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
-    set_there(table, &crate::rules::rows::row_columns(meta.columns().map(|(n, _)| n.to_string()), &[]), set, scope)?;
+    set_there(crate::temp::bare(table), &crate::rules::rows::row_columns(meta.columns().map(|(n, _)| n.to_string()), &[]), set, scope)?;
     select(lake, table, meta, set, &format!("FROM {} {}", from(table), filter(cond)), upto, scope, most).await
 }
 
@@ -1177,7 +1177,7 @@ async fn read_rows(ctx: &datafusion::prelude::SessionContext, sql: &str, meta: &
 /// `upto`: what an action of a FOREIGN KEY changes (`links::follow`). Every row, granted or not: the table's owner said the action.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn named_rows(lake: &Lake, table: &str, meta: &TableMeta, set: Option<&[(String, String)]>, on: &str, keys: &RecordBatch, upto: u64, room: usize) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
-    let sql = chosen(meta, set, None, &format!("FROM {} AS t JOIN __pondra_keys AS n ON {on}", crate::text::sql_name(table)), "t");
+    let sql = chosen(meta, set, None, &format!("FROM {} AS t JOIN __pondra_keys AS n ON {on}", crate::write::sql_name(table)), "t");
     let ctx = crate::constraints::every_row(lake, &sql, upto).await?;
     ctx.register_batch("__pondra_keys", keys.clone())?;
     let (old, new) = read_rows(&ctx, &sql, meta, (set.is_some(), false), None, Some(room)).await?;

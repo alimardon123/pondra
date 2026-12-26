@@ -516,7 +516,7 @@ async fn relation(lake: &Lake, name: &str) -> Option<Relation<Lake>> {
         return Some(Relation::Columns(cols.into_iter().map(|(c, t)| (c, t.as_deref().and_then(Ty::of), None)).collect()));
     }
     // (a session's temporary view: its query, traced as a stored view's is)
-    if let Some((_, sql)) = crate::temp::views(name).into_iter().find(|(n, _)| n == name) {
+    if let Some(sql) = crate::temp::view(name) {
         return Some(Relation::View { sql, lake: None });
     }
     // (then the catalog's own tables, as Postgres reads `pg_catalog` before the search path: a whole row of one, as

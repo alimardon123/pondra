@@ -234,7 +234,8 @@ fn local(r: &TableReference, catalog: &CatalogOptions) -> Option<String> {
         return if then.query.is_some() { None } else { local(&TableReference::from(then.table.as_str()), catalog) };
     }
     let r = r.clone().resolve(&catalog.default_catalog, &catalog.default_schema);
-    (r.catalog.as_ref() == catalog.default_catalog.as_str() && !crate::ext_names::is(&r.table)).then(|| crate::text::join(&r.schema, &r.table))
+    let schema = if *r.schema == *crate::text::TEMP_FIRST { crate::text::PUBLIC } else { &r.schema }; // (beside one of the session's own: `temp::first`)
+    (r.catalog.as_ref() == catalog.default_catalog.as_str() && !crate::ext_names::is(&r.table)).then(|| crate::text::join(schema, &r.table))
 }
 
 /// What a plan's table says of the past read it stands for, when it is one.

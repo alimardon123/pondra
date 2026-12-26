@@ -730,6 +730,7 @@ mod passes {
                 (Phase::Wants, "friendly.methods"), // (DuckDB's dot call, `y.upper()`)
                 (Phase::Wants, "diff.diffs"), // (a tree pass since Trellis T1a: the parse reads a side that is a query)
                 (Phase::Wants, "twins.looks"), // (a tree pass's look: two schemas' tables of one name, or a column named with its schema)
+                (Phase::Wants, "temp.schema"), // (a tree pass's look: `pg_temp.t`)
                 (Phase::Wants, "measures.asked"), // (`pondra.measures(…)`: its query in its place, S1-7c)
                 (Phase::Wants, "agent_checks.joins"), // (an aggregate across a join, told of its fan-out: semantic S3-7)
                 (Phase::Wants, "pattern.wanted"),

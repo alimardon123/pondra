@@ -236,7 +236,7 @@ pub async fn declared_of(lake: &Lake, name: &str) -> std::collections::HashMap<S
 /// with the attached lake it is in, if it is, and its name there. None for a view, a temporary one that takes a table's name
 /// too, and for a name with no table.
 async fn kept(lake: &Lake, name: &str) -> Option<(Option<Arc<Lake>>, String, Arc<TableMeta>)> {
-    if crate::temp::views(name).iter().any(|(n, _)| n == name) {
+    if crate::temp::view(name).is_some() {
         return None;
     }
     let (other, local) = crate::ddl::resolve(lake, name).await.ok()?;
