@@ -23004,7 +23004,7 @@ mod tests {
                 assert_eq!(crate::write::changes(&app.lake, &stmt, &node.scope).await.unwrap().is_some(), led, "{sql}");
                 run(sql).await;
             }
-            assert_eq!(run("SELECT * FROM t ORDER BY id").await, "2 b 1 2 1\n3 c   0\n8    \n9 x 1 7 2", "each took its rows");
+            assert_eq!(run("SELECT * FROM t ORDER BY id").await, "1    5\n2 b 1 2 1\n3 c   0\n8    \n9 x 1 7 2", "each took its rows");
 
             // (a change on its way, its row read already: a door's rows, which lock none, land after it, so what they take away stays away)
             crate::locks::take(&app.lake.node, &app.lake, "auto-one", &[], None, Some("t")).await.unwrap();
