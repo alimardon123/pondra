@@ -44,18 +44,6 @@ pub fn mark(o: &mut ConfigOptions) {
     o.extensions.insert(frugal);
 }
 
-tokio::task_local! {
-    /// Whether what is run here is a first try (`trying`).
-    static FIRST: bool;
-}
-
-/// `work`, a try of `query::frugally`'s: its `first` is followed by another where its plan is refused.
-pub(crate) fn trying<F: std::future::Future>(first: bool, work: F) -> impl std::future::Future<Output = F::Output> { FIRST.scope(first, work) }
-
-/// Whether the statement planned here is run again, another way, where it is refused memory: a quicker
-/// plan that can't spill may be tried. False wherever nothing says so.
-pub(crate) fn runs_again() -> bool { FIRST.try_with(|first| *first).unwrap_or(false) }
-
 /// Whether a session's options are frugal's.
 pub fn is_on(o: &ConfigOptions) -> bool {
     o.extensions.get::<Frugal>().is_some_and(|f| f.on)

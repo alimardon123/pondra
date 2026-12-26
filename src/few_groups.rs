@@ -404,7 +404,7 @@ impl Run {
         for (j, kind) in self.kinds.iter().enumerate() {
             let words: Vec<u128> = (0..n).map(|g| self.table.keys[g * k + j]).collect();
             let t = schema.field(j).data_type();
-            columns.push(if *kind == Kind::View { self.texts[j].column(&words, t)? } else { column(*kind, t, &words)? });
+            columns.push(if *kind == Kind::View { std::mem::take(&mut self.texts[j]).column(words, t)? } else { column(*kind, t, &words)? });
         }
         for acc in &mut self.accs {
             columns.extend(acc.groups.state(EmitTo::All)?);

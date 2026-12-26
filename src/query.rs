@@ -3584,7 +3584,7 @@ pub fn retrying(ctx: &SessionContext) -> bool {
 /// and not the shares of a spread query or COPY: when one fails, the coordinator runs it again from its own node.
 pub async fn frugally<T, F: std::future::Future<Output = Result<T>>>(node: &crate::node_state::NodeState, ctx: &SessionContext, work: impl Fn(SessionContext) -> F) -> Result<T> {
     let (mut one_part, mut stopped) = (false, false);
-    match crate::panics::first_try(crate::frugal::trying(true, work(ctx.clone())), |r| matches!(r, Err(e) if exhausted(e) && handed().is_none())).await {
+    match crate::panics::first_try(work(ctx.clone()), |r| matches!(r, Err(e) if exhausted(e) && handed().is_none())).await {
         Ok(Err(e)) if exhausted(&e) && handed().is_none() => one_part = merging_a_sort(&e),
         Ok(r) => return r,
         Err(crate::panics::Stopped::Again) if handed().is_none() => stopped = true, // (the watch stopped the first try, and its memory has gone)
@@ -3606,7 +3606,7 @@ pub async fn frugally<T, F: std::future::Future<Output = Result<T>>>(node: &crat
     if one_part {
         copy.state_ref().write().config_mut().options_mut().execution.target_partitions = 1;
     }
-    retried(node, stopped, crate::frugal::trying(false, work(copy)).await)
+    retried(node, stopped, work(copy).await)
 }
 
 /// A frugal retry's answer (`frugally`). When the watch stopped the first try (`stopped`) and the retry, holding half the

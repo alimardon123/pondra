@@ -74,10 +74,16 @@ pub fn config(mut config: SessionConfig) -> SessionConfig {
     // none ran slower (join building 60 M rows 15.1 s to 10.9 s, the median 25.8 s to 22.4 s), and the full sort of 60 M
     // rows by a string reached its merge instead of its 8 GB spill limit; zstd spilled less again but sorted 43% slower.
     // `datafusion.execution.spill_compression=uncompressed` in PONDRA_SQL_OPTIONS turns it off)
-    // (enable_window_topn stays off, DataFusion's own default: `LoneRanking` turns it on where the partitions are few. On for all
-    // of them from 12-12 to 12-20, it cost a few KB a partition, which don't spill: Nexmark's q9 view (the winning bid of each
-    // of 600,000 auctions, 10 M events) asked 2 to 4 GB of each thread's heaps beside the other views and was refused every
-    // run, its rows stale (GCP gate 12-20, 1 node and 3). L7)
+    // (enable_window_topn stays off, DataFusion's own default: on, a filter keeping the first K of a ranking (`rank() OVER
+    // (PARTITION BY a ORDER BY b) <= K`, ROW_NUMBER's) keeps each partition's top K in a heap as the rows come
+    // (`PartitionedTopKExec`), and those heaps don't spill. On from 12-12 to 12-20, for TPC-DS q67 (~11 partitions, SF1 on
+    // 3 nodes 0.74 to 0.33 s), it cost a few KB a partition: Nexmark's q9 view (the winning bid of each of 600,000
+    // auctions, 10 M events) asked 2 to 4 GB of each thread's heaps beside the other views and was refused every run,
+    // its rows stale (GCP gate 12-20, 1 node and 3), and a view's run has no frugal retry to sort instead; alone, with it
+    // on, q9 took 8.2 s from the last event, 3.5 GB at most, and 6.4 s, 3.0 GB with it off. Where the partitions are few
+    // it may come back once a plan knows how many there are. A session that turns it on (`SET` or `PONDRA_SQL_OPTIONS`)
+    // gets it only where no window step computes another function beside the ranking (`LoneRanking`); a frugal retry
+    // turns it off (`query::frugal`). L7)
     // (`SKIP_PARTIAL`: a partial GROUP BY whose first 100,000 rows of a partition hold more than 30% as many groups, not 80%, hands its
     // rows on as they are, for the final one to group: grouping them twice cost more than it saved. ClickBench from
     // memory: GROUP BY URL 602 to 522 ms, (UserID, minute, SearchPhrase) 492 to 355, (SearchEngineID, ClientIP) 99 to 74, all 43
@@ -2353,14 +2359,9 @@ impl PhysicalOptimizerRule for GuardedPushdown {
     }
 }
 
-/// DataFusion's `WindowTopN`: the first K of a ranking (`rank() OVER (PARTITION BY a ORDER BY b) <= K`, ROW_NUMBER's) by a heap for
-/// each partition that keeps its top K as the rows come, not by a sort of them all. The heaps cost a few KB each and don't spill,
-/// so they are taken where the partitions are known to be few (`few_heaps`) and a statement refused memory runs again
-/// without them (`frugal::runs_again`; a rank keeps every row that ties with its K-th), or where a session asks for them always
-/// (`enable_window_topn`). TPC-DS q67 at SF5 ranks 2.9 million rows of 11 categories so.
-///
-/// And only where no window step computes more than one window function. It cuts a window step's input to each partition's top K
-/// and checks only the ranking the filter reads, so another function of that step (`lead(v) OVER w`, `count(*) OVER w` beside `row_number() OVER w`) was computed over
+/// DataFusion's `WindowTopN` (`enable_window_topn`, off in `config`, on where a session sets it) only where no window step computes more than one
+/// window function. It cuts a window step's input to each partition's top K and checks only the ranking the filter reads,
+/// so another function of that step (`lead(v) OVER w`, `count(*) OVER w` beside `row_number() OVER w`) was computed over
 /// the cut rows: the K-th row's `lead` came out NULL (L1's review of #1648). A plan with such a step is left as it was.
 /// So is one the rule would give a top 0 (`rn < 1`: K = 0, which its heaps refuse with an internal error), since the plan
 /// as it was answers no rows (the 12-13 audit's M5).
@@ -2374,17 +2375,8 @@ impl PhysicalOptimizerRule for LoneRanking {
         if any_exec(&plan, &mut |p| p.downcast_ref::<BoundedWindowAggExec>().is_some_and(|w| w.window_expr().len() > 1)) {
             return Ok(plan);
         }
-        let always = config.optimizer.enable_window_topn;
-        let cut = match always {
-            true => self.0.optimize(plan.clone(), config)?,
-            false if crate::frugal::runs_again() && any_exec(&plan, &mut |p| p.is::<BoundedWindowAggExec>()) => {
-                let mut on = config.clone();
-                on.optimizer.enable_window_topn = true;
-                self.0.optimize(plan.clone(), &on)?
-            }
-            false => return Ok(plan),
-        };
-        match any_exec(&cut, &mut |p| p.downcast_ref::<PartitionedTopKExec>().is_some_and(|t| t.fetch() == 0 || !always && !few_heaps(t))) {
+        let cut = self.0.optimize(plan.clone(), config)?;
+        match any_exec(&cut, &mut |p| p.downcast_ref::<PartitionedTopKExec>().is_some_and(|t| t.fetch() == 0)) {
             true => Ok(plan),
             false => Ok(cut),
         }
@@ -2397,17 +2389,6 @@ impl PhysicalOptimizerRule for LoneRanking {
     fn schema_check(&self) -> bool {
         self.0.schema_check()
     }
-}
-
-/// Whether a ranking's heaps are few and small beside the rows that come, by the tables' counts.
-fn few_heaps(t: &datafusion::physical_plan::sorts::partitioned_topk::PartitionedTopKExec) -> bool {
-    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
-    const KEPT: usize = 1 << 16;
-    let Ok(input) = StatisticsContext::new().compute(t.input().as_ref(), &StatisticsArgs::new()) else { return false };
-    let values = |k: &Arc<dyn PhysicalExpr>| input.column_statistics.get(k.downcast_ref::<PhysicalColumn>()?.index())?.distinct_count.get_value().copied();
-    let partitions = t.expr().iter().take(t.partition_prefix_len()).try_fold(1usize, |n, k| Some(n.saturating_mul(values(&k.expr)? + 1))); // (NULL's too)
-    let kept = partitions.map(|n| n.saturating_mul(t.fetch()));
-    kept.zip(input.num_rows.get_value()).is_some_and(|(kept, rows)| kept <= KEPT && kept.saturating_mul(4) <= *rows)
 }
 
 /// A filter whose condition DataFusion can't size (an OR, an IN list, a string equal to a value,
@@ -4730,7 +4711,7 @@ mod tests {
         }
     }
 
-    /// A session that turns `enable_window_topn` on (it is off in `config`) always keeps each partition's top K of a ranking's
+    /// A session that turns `enable_window_topn` on (it is off in `config`) keeps each partition's top K of a ranking's
     /// filter as its rows come (`PartitionedTopKExec`), not a sort of them all, and answers as that sort does.
     #[tokio::test]
     async fn a_rank_filter_keeps_each_partitions_top_k_as_the_rows_come() {
@@ -4756,46 +4737,6 @@ mod tests {
             assert!(!plan_text(&ctx, none).await.contains("PartitionedTopKExec"), "{none}");
             assert_eq!(ctx.sql(none).await.unwrap().collect().await.unwrap().iter().map(|b| b.num_rows()).sum::<usize>(), 0, "{none}");
         }
-    }
-
-    /// By default a ranking keeps its top K in heaps where the tables' counts say that its partitions are few, beside the rows
-    /// that come, and answers as the sort does, ties and NULLs too; not where they are many or unknown, nor in a session whose
-    /// statement no one runs again once its memory is refused: a job's run's, a frugal retry's.
-    #[tokio::test]
-    async fn a_ranking_over_few_partitions_keeps_heaps_by_default() {
-        use datafusion::common::{stats::Precision, ColumnStatistics};
-        #[derive(Debug)]
-        struct Told(Arc<dyn datafusion::catalog::TableProvider>, usize);
-        #[async_trait::async_trait]
-        impl datafusion::catalog::TableProvider for Told {
-            fn schema(&self) -> datafusion::arrow::datatypes::SchemaRef { self.0.schema() }
-            fn table_type(&self) -> datafusion::datasource::TableType { self.0.table_type() }
-            async fn scan(&self, state: &dyn datafusion::catalog::Session, _: Option<&Vec<usize>>, _: &[Expr], _: Option<usize>) -> Result<Arc<dyn ExecutionPlan>> {
-                let known = ColumnStatistics { distinct_count: Precision::Inexact(self.1), ..Default::default() };
-                let columns = self.schema().fields().iter().map(|f| if f.name() == "c" { known.clone() } else { ColumnStatistics::new_unknown() }).collect();
-                Ok(Arc::new(crate::spmd::ShareExec::new(self.0.scan(state, None, &[], None).await?, "s", 3_000, None, Some(columns))?))
-            }
-        }
-        let ctx = crate::engine::session(SessionConfig::new(), std::sync::Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
-        let made = "CREATE TABLE s AS SELECT CASE WHEN x % 4 > 0 THEN x % 4 END AS c, CASE WHEN x % 50 > 0 THEN (x * 7) % 110 END AS v FROM generate_series(1, 3000) AS t(x)";
-        ctx.sql(made).await.unwrap().collect().await.unwrap();
-        let s = ctx.table_provider("s").await.unwrap();
-        ctx.register_table("few", Arc::new(Told(s.clone(), 3))).unwrap();
-        ctx.register_table("many", Arc::new(Told(s, 1_000))).unwrap();
-        let first_try = async |ctx: &_, sql: &str| crate::frugal::trying(true, plan_text(ctx, sql)).await;
-        let by = |table: &str, ranking: &str| format!("SELECT * FROM (SELECT c, v, {ranking}() OVER (PARTITION BY c ORDER BY v DESC) AS rk FROM {table}) WHERE rk <= 5 ORDER BY c, rk, v");
-        for ranking in ["rank", "row_number"] {
-            assert!(first_try(&ctx, &by("few", ranking)).await.contains("PartitionedTopKExec"));
-            let mut answers = vec![];
-            for table in ["few", "many", "s"] {
-                assert!(table == "few" || !first_try(&ctx, &by(table, ranking)).await.contains("PartitionedTopKExec"), "{table}");
-                let rows = crate::frugal::trying(true, async { ctx.sql(&by(table, ranking)).await.unwrap().collect().await.unwrap() }).await;
-                answers.push(datafusion::arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string());
-            }
-            assert!(answers[0].lines().count() > 20 && answers.iter().all(|a| *a == answers[0]), "{answers:?}");
-        }
-        assert!(!plan_text(&ctx, &by("few", "rank")).await.contains("PartitionedTopKExec"));
-        assert!(!crate::frugal::trying(false, plan_text(&ctx, &by("few", "rank"))).await.contains("PartitionedTopKExec"));
     }
 
     /// A ranking's filter over many partitions answers under a small pool by default: its top K by a sort, which spills.
