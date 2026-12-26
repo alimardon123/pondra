@@ -3536,11 +3536,17 @@ pub(crate) async fn peaked<T>(lake: &Pool, run: impl std::future::Future<Output 
 
 /// `kept`, a lake's session state of `partitions`, over the pool of the job's run being made over that lake's (`peaked`):
 /// `over` makes it from that pool, once a run (a state the lake makes again meanwhile, after a CREATE FUNCTION, is the next
-/// run's). None outside a run, or for another lake.
+/// run's), and its statements, which nothing runs again frugally, are marked so (`frugal::runs_again`). None outside a run,
+/// or for another lake.
 pub(crate) fn job_state(kept: &SessionState, partitions: usize, over: impl FnOnce(Pool) -> SessionState) -> Option<SessionState> {
     let job = JOB_PEAK.try_with(|j| j.clone()).ok().filter(|j| same_pool(&j.lake, &kept.runtime_env().memory_pool))?;
     let mut states = job.states.lock().unwrap();
-    Some(states.entry(partitions).or_insert_with(|| over(job.peak.clone())).clone())
+    let made = || {
+        let mut state = over(job.peak.clone());
+        crate::frugal::mark_once(state.config_mut().options_mut());
+        state
+    };
+    Some(states.entry(partitions).or_insert_with(made).clone())
 }
 
 fn same_pool(a: &Pool, b: &Pool) -> bool { std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)) }

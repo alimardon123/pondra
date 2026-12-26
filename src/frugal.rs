@@ -30,6 +30,8 @@ extensions_options! {
     pub struct Frugal {
         /// Whether the session is frugal.
         pub on: bool, default = false
+        /// Whether nothing runs its statements again when memory is refused: a job's run's (`query::job_state`).
+        pub once: bool, default = false
     }
 }
 
@@ -42,6 +44,18 @@ pub fn mark(o: &mut ConfigOptions) {
     let mut frugal = Frugal::default();
     frugal.on = true;
     o.extensions.insert(frugal);
+}
+
+/// Marks a session's options as those of statements that nothing runs again.
+pub fn mark_once(o: &mut ConfigOptions) {
+    let mut once = Frugal::default();
+    once.once = true;
+    o.extensions.insert(once);
+}
+
+/// Whether a session's statement that is refused memory is run again, frugally: a step that is quicker and can't spill may be tried.
+pub fn runs_again(o: &ConfigOptions) -> bool {
+    o.extensions.get::<Frugal>().is_none_or(|f| !f.on && !f.once)
 }
 
 /// Whether a session's options are frugal's.

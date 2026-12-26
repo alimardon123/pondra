@@ -414,7 +414,7 @@ mod tests {
             }
         }
         // (a frugal session's plan spills: it is left as the numbered join's)
-        let config = datafusion::prelude::SessionConfig::new().with_target_partitions(1).with_option_extension(crate::frugal::Frugal { on: true });
+        let config = datafusion::prelude::SessionConfig::new().with_target_partitions(1).with_option_extension(crate::frugal::Frugal { on: true, ..Default::default() });
         let state = datafusion::execution::SessionStateBuilder::new().with_config(config).with_default_features().with_analyzer_rules(crate::optimize::analyzer_rules());
         let ctx = SessionContext::new_with_state(state.with_physical_optimizer_rules(crate::optimize::physical_rules()).build());
         let sql = format!("EXPLAIN SELECT a FROM {L} INTERSECT ALL SELECT a FROM {R}");
