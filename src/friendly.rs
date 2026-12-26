@@ -2039,7 +2039,7 @@ impl VisitorMut for Friendly {
             }
             false => wanted.then(Vec::new),
         };
-        let apart = wanted.then(|| apart(s)).flatten().map(|from| {
+        let apart = wanted.then(|| read_apart(s)).flatten().map(|from| {
             let probe = self.asks.over(format!("SELECT * FROM {from} LIMIT 0"));
             self.asks.ask(|| Ask::Maybe(probe)).unwrap_or_default()
         });
@@ -5377,8 +5377,8 @@ fn reached<'c>(of: Option<&'c str>, cols: &'c [Column], apart: &'c [Column]) -> 
 /// The FROM of `s` with each join by names (USING, NATURAL) as one that keeps both sides' columns, where a `t.*` of `s` says
 /// more than itself, or is written out (`rename`): `*` shows a shared column once, as the left side's, so `r.* RENAME (v AS w)` over `l JOIN r USING (k)`
 /// left `r.k` out, and `r.* RENAME (k AS id)` was refused. None where its `*` shows every column.
-fn apart(s: &Select) -> Option<String> {
-    let more = |o: &WildcardAdditionalOptions| written_out(o) || o.opt_exclude.is_some() || o.opt_except.is_some() || o.opt_replace.is_some();
+fn read_apart(s: &Select) -> Option<String> {
+    let more = |o: &WildcardAdditionalOptions| names_written(o) || o.opt_exclude.is_some() || o.opt_except.is_some() || o.opt_replace.is_some();
     let all = crate::meant::behind_a_star(s);
     if !s.projection.iter().any(|i| matches!(i, SelectItem::QualifiedWildcard(_, o) if all || more(o))) || !s.from.iter().any(crate::using::shares) {
         return None;
