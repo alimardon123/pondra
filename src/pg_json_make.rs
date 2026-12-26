@@ -15,7 +15,7 @@ use datafusion::arrow::array::{Array, ArrayRef, AsArray, GenericListArray, Offse
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{
     ArrowPrimitiveType, DataType, Date32Type, Date64Type, Decimal128Type, Decimal256Type, Field, FieldRef, Float32Type, Float64Type, Int16Type, Int32Type,
-    Int64Type, Int8Type, Time32MillisecondType,
+    Int64Type, Int8Type, Schema, Time32MillisecondType,
     Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimeUnit, UInt16Type, UInt32Type, UInt64Type, UInt8Type,
 };
 use datafusion::arrow::util::display::array_value_to_string;
@@ -26,6 +26,7 @@ use datafusion::error::DataFusionError;
 use datafusion::logical_expr::expr::{Cast, TryCast};
 use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
+use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion::prelude::SessionContext;
 use jiter::{Jiter, Peek};
 use std::borrow::Cow;
@@ -68,16 +69,32 @@ pub(crate) struct Arg {
 
 type Body = dyn Fn(&[Arg], usize) -> Result<ArrayRef> + Send + Sync;
 
-/// A function of this file's: any arguments, text out, its field marked `mark` ("json" or "jsonb").
+/// A function of this file's: any arguments, text out, its field marked `mark` ("json" or "jsonb"). `json` says which of
+/// a planned call's arguments are JSON (`told`).
 struct Make {
     name: &'static str,
     signature: Signature,
     mark: &'static str,
     body: Arc<Body>,
+    json: Vec<bool>,
 }
 
 pub(crate) fn make(name: &'static str, signature: Signature, mark: &'static str, body: impl Fn(&[Arg], usize) -> Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
-    ScalarUDF::new_from_impl(Make { name, signature, mark, body: Arc::new(body) })
+    ScalarUDF::new_from_impl(Make { name, signature, mark, body: Arc::new(body), json: Vec::new() })
+}
+
+/// `call`, one of a function of this file's, that knows by itself which of its arguments are JSON. Their fields say it
+/// too, but a file's column that holds one value in every row is read as that value, a bare text with no field of its
+/// own: `to_json(doc)` quoted it as a string. So `Checked` asks this of every call, before a rule moves one into a scan.
+pub(crate) fn told(call: &ScalarFunctionExpr, schema: &Schema) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+    let Some(make) = call.fun().inner().downcast_ref::<Make>().filter(|m| m.json.is_empty()) else { return Ok(None) };
+    let json = call.args().iter().map(|a| Ok(is_json_field(&*a.return_field(schema)?))).collect::<Result<Vec<_>>>()?;
+    if !json.contains(&true) {
+        return Ok(None);
+    }
+    let fun = ScalarUDF::new_from_impl(Make { name: make.name, signature: make.signature.clone(), mark: make.mark, body: make.body.clone(), json });
+    let field = call.return_field(schema)?;
+    Ok(Some(Arc::new(ScalarFunctionExpr::new(call.name(), Arc::new(fun), call.args().to_vec(), field, Default::default()))))
 }
 
 impl std::fmt::Debug for Make {
@@ -86,7 +103,7 @@ impl std::fmt::Debug for Make {
 
 // (one of each name: its name says which, as `pg_catalog`'s functions do)
 impl PartialEq for Make {
-    fn eq(&self, o: &Self) -> bool { self.name == o.name }
+    fn eq(&self, o: &Self) -> bool { self.name == o.name && self.json == o.json }
 }
 
 impl Eq for Make {}
@@ -106,7 +123,8 @@ impl ScalarUDFImpl for Make {
             .args
             .iter()
             .zip(&args.arg_fields)
-            .map(|(v, f)| -> Result<Arg> { Ok(Arg { values: v.to_array(n)?, json: is_json_field(f) }) })
+            .enumerate()
+            .map(|(i, (v, f))| -> Result<Arg> { Ok(Arg { values: v.to_array(n)?, json: is_json_field(f) || self.json.get(i) == Some(&true) }) })
             .collect::<Result<Vec<_>>>()?;
         Ok(ColumnarValue::Array((self.body)(&items, n)?))
     }
@@ -1254,6 +1272,27 @@ mod tests {
         crate::pg_json::register(&ctx);
         let df = ctx.sql(sql).await.unwrap();
         df.schema().field(0).metadata().get(MARK).cloned()
+    }
+
+    /// A file's reader puts a value that is the same in every row in its column's place, with no field to say it is JSON.
+    #[test]
+    fn a_planned_call_knows_its_json_when_a_value_takes_the_columns_place() -> Result<()> {
+        use datafusion::arrow::{datatypes::Schema, record_batch::RecordBatch};
+        let ctx = SessionContext::new();
+        register(&ctx);
+        let schema = Schema::new(vec![Field::new("t", DataType::Utf8, true), field_marked("doc", DataType::Utf8, "jsonb")]);
+        let call = |name: &str| {
+            let args = [datafusion::prelude::col("t"), datafusion::prelude::col("doc")];
+            let args = if name == "to_json" { vec![args[1].clone()] } else { args.to_vec() };
+            crate::checked::physical(&*ctx.state_ref().read(), ctx.udf(name)?.call(args), &DFSchema::try_from(schema.clone())?)
+        };
+        let values = [("t", "{}".into()), ("doc", r#"{"a": 1}"#.into())].into();
+        let row = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)))?;
+        for (name, answer) in [("to_json", r#"{"a": 1}"#), ("json_build_array", r#"["{}", {"a": 1}]"#), ("jsonb_build_object", r#"{"{}": {"a": 1}}"#)] {
+            let e = datafusion::physical_expr_adapter::replace_columns_with_literals(call(name)?, &values)?;
+            assert_eq!(e.evaluate(&row)?.into_array(1)?.as_string::<i32>().value(0), answer, "{name}");
+        }
+        Ok(())
     }
 
     #[tokio::test]
