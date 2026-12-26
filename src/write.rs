@@ -5769,7 +5769,7 @@ pub async fn reserve(lake: &Lake) -> Option<crate::log::Reserved> {
 /// sent with (`apply_once`).
 pub async fn ddl_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, d: crate::ddl::Ddl, by: &crate::auth::Principal, job: Option<&str>) -> Result<Value> {
     match d {
-        crate::ddl::Ddl::Refresh { database, tables, pinned } => crate::branch::refresh(lake, seq, lock, (database, tables, pinned), by).await,
+        crate::ddl::Ddl::Refresh { database, tables, pinned, reads } => crate::branch::refresh(lake, seq, lock, (database, tables, pinned, reads), by).await,
         crate::ddl::Ddl::SetLocation { database, to } => crate::memory::set_location(lake, &database, &to, &by.scope).await, // (copies outside the lake's lock: `memory.rs`)
         crate::ddl::Ddl::RefreshView { name } => crate::rerun::refresh_here(lake, &name).await, // (it waits for the view's run, which takes the lock)
         d @ (crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. }) => Box::pin(crate::backup::statement(lake, Some(lock), d, &by.scope)).await, // (on the heap, as in `sent_one`; a request the leader takes: its own owner, beside its lock)
