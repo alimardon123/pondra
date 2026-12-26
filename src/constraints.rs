@@ -358,6 +358,11 @@ async fn kept(lake: &Lake, table: &str, stored: &TableMeta, columns: &[String], 
     let Some(now) = read_as(lake, table, stored).await? else { return Ok(None) };
     let Some(lake_cols) = lake_names(&now, stored, columns)? else { return Ok(None) };
     let meta = stored.logical_ref();
+    if lake_cols == columns {
+        if let Some(found) = kept_at_hand(lake, table, &now.logical_ref(), &meta, columns, old, new, plain).await? {
+            return Ok(found);
+        }
+    }
     let on = lake_cols.iter().zip(columns).map(|(l, c)| format!("t.{} = n.{}", quoted(l), quoted(c))).collect::<Vec<_>>().join(" AND ");
     let given = columns.iter().map(|c| format!("n.{} IS NOT NULL", quoted(c))).collect::<Vec<_>>().join(" AND ");
     // (a key's new version replaces its row. A join, never a subquery's WHERE: there `t.id` would be read in the new rows alone first,
@@ -380,6 +385,36 @@ async fn kept(lake: &Lake, table: &str, stored: &TableMeta, columns: &[String], 
     }
     let found = crate::engine::sql(&ctx, &sql).await?.collect().await?;
     Ok(found.iter().find(|b| b.num_rows() > 0).map(|b| shown(b.columns(), 0)))
+}
+
+/// `kept`'s answer for the few rows most statements give, looked for in the columns this node holds in memory (`by_column::holding`): a
+/// query planned for each took longer than all else of an INSERT. `now`: the table as the lake has it, its columns under `meta`'s
+/// names. None: a query answers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn kept_at_hand(lake: &Lake, table: &str, now: &TableMeta, meta: &TableMeta, columns: &[String], old: Option<&RecordBatch>, new: &RecordBatch, plain: bool) -> Result<Option<Option<String>>> {
+    use datafusion::arrow::{array::{Array, BooleanArray}, compute::filter_record_batch};
+    if now.key.is_empty() || now.key != meta.key {
+        return Ok(None);
+    }
+    let named = |b: &RecordBatch| RecordBatch::try_from_iter(columns.iter().map(|c| Ok((c.as_str(), b.column_by_name(c).cloned().ok_or_else(|| anyhow::anyhow!("no column {c}"))?))).collect::<Result<Vec<_>>>()?).map_err(anyhow::Error::from);
+    let values = named(new)?;
+    let given: BooleanArray = (0..values.num_rows()).map(|i| Some(values.columns().iter().all(|c| c.is_valid(i)))).collect();
+    let values = filter_record_batch(&values, &given)?; // (NULLs are distinct)
+    if values.num_rows() == 0 {
+        return Ok(Some(None));
+    }
+    let stored = crate::txn::stored_as(lake, table);
+    let Some(found) = crate::serve::by_column::holding(lake, stored.as_deref().unwrap_or(table), now, &values).await? else { return Ok(None) };
+    let texts = |b: &RecordBatch, of: &[String]| crate::txn::key_texts(b, of);
+    let asked: std::collections::HashSet<String> = texts(&values, columns)?.into_iter().collect();
+    // (the rows the change replaces: its old ones, and those of the keys it writes, but for a plain INSERT)
+    let mut replaced = std::collections::HashSet::new();
+    for b in old.into_iter().chain((!plain).then_some(new)) {
+        replaced.extend(texts(b, &meta.key)?);
+    }
+    let at = texts(&found, columns)?.iter().zip(texts(&found, &meta.key)?).position(|(value, key)| asked.contains(value) && !replaced.contains(&key));
+    let found = named(&found)?;
+    Ok(Some(at.map(|i| shown(found.columns(), i))))
 }
 
 // ---------------------------------------------------------------- ALTER TABLE … ADD / DROP CONSTRAINT

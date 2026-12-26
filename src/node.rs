@@ -22933,7 +22933,7 @@ mod tests {
                 ("UPDATE t SET u = 'x' WHERE id = 1", true),
                 ("UPDATE t SET v = 2, b = 7 WHERE id = 1", true),
                 ("UPDATE t SET id = 9 WHERE id = 1", true),
-                ("INSERT INTO t (id) VALUES (8)", true),
+                ("INSERT INTO t (id) VALUES (8)", false), // (its rows are the leader's to check where they go in: `constraints::queue`)
                 ("INSERT INTO t (id, v) VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET v = 5", true),
             ] {
                 let stmt = crate::write::parse(sql).unwrap();
@@ -22955,6 +22955,65 @@ mod tests {
             };
             tokio::join!(lands, ends);
             assert_eq!(run("SELECT u FROM t WHERE id = 9").await, "y");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A UNIQUE's few new values are looked for with no query planned (`constraints::kept_at_hand`): in the files, the log and past what
+    /// was changed since, but in no row the change replaces.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_few_new_values_of_a_unique_are_looked_for_with_no_plan() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+        async {
+            let (app, marks) = lake_app_from(1_000_000).await;
+            let node = crate::auth::Principal::node();
+            for sql in [
+                "CREATE TABLE t (id BIGINT PRIMARY KEY, u TEXT UNIQUE, a BIGINT, b BIGINT, UNIQUE (a, b))",
+                "INSERT INTO t SELECT i, 'u' || i, i / 3, i % 3 FROM generate_series(1, 6) g(i)",
+                "CHECKPOINT",
+                "UPDATE t SET u = 'v2' WHERE id = 2",
+                "DELETE FROM t WHERE id = 3",
+                "INSERT INTO t VALUES (7, 'u7', 1, 9), (8, NULL, NULL, 1)",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            app.query("SELECT * FROM t", Some("0"), &node.scope).await.unwrap(); // (warms the columns and keeps the log's tail)
+            let hot = crate::hot::of(&app.lake);
+            for _ in 0..2000 {
+                if hot.usage().2 == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let meta = app.lake.cat.meta(&crate::store::table_key("t")).await.unwrap().unwrap();
+            let (meta, lake) = (meta.logical_ref(), &app.lake);
+            let rows = |of: &[(i64, Option<&str>, Option<i64>, Option<i64>)]| {
+                let numbers = |f: fn(&(i64, Option<&str>, Option<i64>, Option<i64>)) -> Option<i64>| Arc::new(Int64Array::from_iter(of.iter().map(f))) as ArrayRef;
+                RecordBatch::try_from_iter([("id", numbers(|r| Some(r.0))), ("u", Arc::new(StringArray::from_iter(of.iter().map(|r| r.1))) as ArrayRef), ("a", numbers(|r| r.2)), ("b", numbers(|r| r.3))]).unwrap()
+            };
+            let (u, ab) = (["u".to_string()], ["a".to_string(), "b".to_string()]);
+            for (new, old, plain, held) in [
+                (vec![(9, Some("u4"), None, Some(1))], vec![], true, [Some("u4"), None]), // (in the file)
+                (vec![(9, Some("u7"), Some(1), Some(9))], vec![], true, [Some("u7"), Some("1, 9")]), // (in the log)
+                (vec![(9, Some("v2"), Some(0), Some(2))], vec![], true, [Some("v2"), Some("0, 2")]), // (changed since: 2's row as it is)
+                (vec![(9, Some("u2"), Some(1), Some(0))], vec![], true, [None, None]), // (2's old value, and those of 3, deleted)
+                (vec![(9, Some("x"), Some(0), Some(9)), (10, Some("y"), Some(1), Some(1))], vec![], true, [None, Some("1, 1")]),
+                (vec![(9, Some("x"), Some(0), Some(0)), (10, None, Some(2), Some(2))], vec![], true, [None, None]), // (2 and 6 have a of one, b of the other)
+                (vec![(9, None, None, None)], vec![], true, [None, None]),
+                (vec![(4, Some("u4"), Some(1), Some(1))], vec![], false, [None, None]), // (its own row, written whole)
+                (vec![(4, Some("u4"), Some(1), Some(1))], vec![], true, [Some("u4"), Some("1, 1")]), // (a plain INSERT replaces none)
+                (vec![(9, Some("u5"), Some(1), Some(2))], vec![(5, Some("u5"), Some(1), Some(2))], false, [None, None]), // (5 becomes 9)
+                (vec![(9, Some("u5"), Some(1), Some(2))], vec![(6, Some("u6"), Some(2), Some(0))], false, [Some("u5"), Some("1, 2")]),
+            ] {
+                let (these, gone) = (rows(&new), (!old.is_empty()).then(|| rows(&old)));
+                for (columns, held) in [(&u[..], held[0]), (&ab[..], held[1])] {
+                    let found = crate::constraints::kept_at_hand(lake, "t", &meta, &meta, columns, gone.as_ref(), &these, plain).await.unwrap();
+                    assert_eq!(found.as_ref().map(|f| f.as_deref()), Some(held), "{new:?} in place of {old:?}, {columns:?}");
+                }
+            }
+            let many = rows(&(100..200).map(|i| (i, Some("x"), Some(i), Some(i))).collect::<Vec<_>>());
+            assert!(crate::constraints::kept_at_hand(lake, "t", &meta, &meta, &u, None, &many, true).await.unwrap().is_none(), "many rows: one query for all");
             marks.abort();
         }
         .await
