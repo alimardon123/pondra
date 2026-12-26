@@ -1,0 +1,1041 @@
+---
+title: CREATE TABLE
+description: Make a table with its columns, row rules, key, layout and options.
+setup: |
+  DROP TABLE IF EXISTS invoices PURGE;
+  DROP TABLE IF EXISTS orders, payments, contacts, events, balances, users,
+    subscribers, tickets, visits, big_sales, pets, sales_empty, sales_copy,
+    clicks, clicks_sorted, sessions, sessions_ttl, totals, clicks_published,
+    clicks_daily, sales_2026, drafts PURGE;
+  CREATE OR REPLACE TABLE customers (
+    id   BIGINT PRIMARY KEY,
+    name VARCHAR NOT NULL,
+    city VARCHAR
+  );
+  INSERT INTO customers VALUES
+    (1, 'ann', 'Oslo'),
+    (2, 'bo', 'Lima'),
+    (3, 'cy', 'Oslo'),
+    (4, 'di', 'Rome');
+  CREATE OR REPLACE TABLE sales (
+    id          BIGINT,
+    customer_id BIGINT,
+    item        VARCHAR,
+    amount      DOUBLE,
+    ts          TIMESTAMP
+  );
+  INSERT INTO sales VALUES
+    (10, 1, 'tea', 7.0, TIMESTAMP '2026-03-01 09:00:00'),
+    (11, 2, 'cake', 4.5, TIMESTAMP '2026-03-01 10:30:00'),
+    (12, 1, 'jam', 3.0, TIMESTAMP '2026-03-02 08:15:00'),
+    (13, 3, 'tea', 7.0, TIMESTAMP '2026-03-02 12:00:00'),
+    (14, 4, 'pie', 9.5, TIMESTAMP '2026-03-03 17:45:00');
+  CREATE OR REPLACE TABLE scratch (id BIGINT, note VARCHAR);
+  INSERT INTO scratch VALUES (1, 'old'), (2, 'older')
+after: >-
+  SELECT column_name, data_type, is_nullable, column_default
+  FROM information_schema.columns
+  WHERE table_name = 'orders'
+  ORDER BY ordinal_position
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+`CREATE TABLE` makes a table: its columns, the rules each row must keep, its key, how its files are laid out and its
+options. You use it before the first row goes in, or to make a table from a query.
+
+Make a table of orders, with a type for each column:
+
+<Ways
+  sql={`-- Orders, one row per sale, with a type for each column
+    CREATE TABLE orders (
+      id     BIGINT,
+      item   VARCHAR,
+      qty    INT,
+      amount DOUBLE,
+      ts     TIMESTAMP
+    );`}
+/>
+
+```text
++-------------+-----------------------------+-------------+----------------+
+| column_name | data_type                   | is_nullable | column_default |
++-------------+-----------------------------+-------------+----------------+
+| id          | bigint                      | YES         |                |
+| item        | text                        | YES         |                |
+| qty         | integer                     | YES         |                |
+| amount      | double precision            | YES         |                |
+| ts          | timestamp without time zone | YES         |                |
++-------------+-----------------------------+-------------+----------------+
+```
+
+The examples on this page start from two tables, `customers` and `sales`. Each example makes a new table, and
+leaves these two as they are:
+
+```sql
+-- Customers, one row each
+SELECT * FROM customers ORDER BY id;
+
+-- Sales, one row per sale
+SELECT * FROM sales ORDER BY id;
+```
+
+```text
++----+-------------+------+--------+---------------------+
+| id | customer_id | item | amount | ts                  |
++----+-------------+------+--------+---------------------+
+| 10 | 1           | tea  | 7.0    | 2026-03-01T09:00:00 |
+| 11 | 2           | cake | 4.5    | 2026-03-01T10:30:00 |
+| 12 | 1           | jam  | 3.0    | 2026-03-02T08:15:00 |
+| 13 | 3           | tea  | 7.0    | 2026-03-02T12:00:00 |
+| 14 | 4           | pie  | 9.5    | 2026-03-03T17:45:00 |
++----+-------------+------+--------+---------------------+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+-- A table: its columns, the rules of each row, and its layout
+CREATE [OR REPLACE] TABLE [IF NOT EXISTS] table (
+  column type [NOT NULL] [DEFAULT expression] [CHECK (condition)]
+    [PRIMARY KEY] [UNIQUE] [REFERENCES other (column)],
+  …
+  [PRIMARY KEY (column, …)],
+  [UNIQUE (column, …)],
+  [CONSTRAINT name CHECK (condition)],
+  [FOREIGN KEY (column, …) REFERENCES other (column, …)]
+)
+[PARTITION BY expression]
+[CLUSTER BY (column, …)]
+[SEQUENCE BY column]
+[TTL column + INTERVAL '…']
+[WITH (option = value, …)];
+
+-- An empty table with another table's columns
+CREATE TABLE [IF NOT EXISTS] table LIKE other;
+
+-- A copy of another table, with its rows
+CREATE TABLE [IF NOT EXISTS] table [SHALLOW] CLONE other;
+
+-- A table made from a query's columns and rows
+CREATE [OR REPLACE] TABLE [IF NOT EXISTS] table [(column, …)] AS SELECT …;
+```
+
+The layout clauses can come in any order. `TRANSIENT` and `UNLOGGED` may stand after `CREATE`, as in
+[Good to know](#good-to-know).
+
+| Option | What it does |
+|---|---|
+| [Columns and types](#columns-and-types) | A name and a type for each column. |
+| [NOT NULL](#not-null) | Refuses a row that gives the column no value. |
+| [DEFAULT](#default) | The value a row gets when it leaves the column out. |
+| [Identity columns](#identity-columns) | A number the database gives each new row. |
+| [CHECK](#check) | A condition each row must meet. |
+| [PRIMARY KEY](#primary-key) | The column, or columns, that name each row. No two rows share one. |
+| [UNIQUE](#unique) | A column whose values never repeat. |
+| [REFERENCES](#references) | A column whose value must exist in another table. |
+| [OR REPLACE](#or-replace) | Drops the table of that name, and makes it anew. |
+| [IF NOT EXISTS](#if-not-exists) | Does nothing when a table of that name is there. |
+| [AS a query](#as-a-query) | Makes the table from a query's columns and rows. |
+| [LIKE](#like) | An empty table with another table's columns. |
+| [CLONE](#clone) | A copy of another table, with its rows. |
+| [PARTITION BY](#partition-by) | Splits the files by a value, such as the day. |
+| [CLUSTER BY](#cluster-by) | Sorts the files by the columns you name. |
+| [SEQUENCE BY](#sequence-by) | Which of a key's rows is the newest. |
+| [TTL](#ttl) | Lets a row go once its time is old enough. |
+| [Merge columns](#merge-columns) | How a column adds up when rows share a key. |
+| [WITH options](#with-options) | Options such as publishing and retention. |
+
+## Columns
+
+### Columns and types
+
+Each column has a name and a type: a whole number, a decimal, text, a date or a time, true or false, JSON or a list.
+
+**When to use it:** every table, since each column needs a type.
+
+<Ways
+  ours
+  sql={`-- Payments, with a type for each kind of value
+    CREATE TABLE payments (
+      id      BIGINT,
+      paid_on DATE,
+      paid_at TIMESTAMPTZ,
+      code    VARCHAR(8),
+      amount  DECIMAL(10, 2),
+      active  BOOLEAN,
+      tags    VARCHAR[],
+      meta    JSON
+    );`}
+  after={`SELECT column_name, data_type
+    FROM information_schema.columns
+    WHERE table_name = 'payments'
+    ORDER BY ordinal_position`}
+/>
+
+```text
++-------------+--------------------------+
+| column_name | data_type                |
++-------------+--------------------------+
+| id          | bigint                   |
+| paid_on     | date                     |
+| paid_at     | timestamp with time zone |
+| code        | character varying        |
+| amount      | numeric                  |
+| active      | boolean                  |
+| tags        | ARRAY                    |
+| meta        | json                     |
++-------------+--------------------------+
+```
+
+The names are Postgres's: `VARCHAR` shows as `character varying`, and `DECIMAL(10, 2)` as `numeric`. Each type,
+and what a value of it looks like, is in the [tables guide](/pondra/guides/tables/#create-a-table).
+
+### NOT NULL
+
+`NOT NULL` refuses a row that gives the column no value. The row is refused whole, with `23502`.
+
+**When to use it:** a column every row must fill in, such as an email.
+
+<Ways
+  sql={`-- Contacts, where every row needs an email
+    CREATE TABLE contacts (
+      id    BIGINT,
+      email VARCHAR NOT NULL,
+      phone VARCHAR
+    );`}
+  after={`SELECT column_name, is_nullable
+    FROM information_schema.columns
+    WHERE table_name = 'contacts'
+    ORDER BY ordinal_position`}
+/>
+
+```text
++-------------+-------------+
+| column_name | is_nullable |
++-------------+-------------+
+| id          | YES         |
+| email       | NO          |
+| phone       | YES         |
++-------------+-------------+
+```
+
+### DEFAULT
+
+`DEFAULT` gives the column a value when a row leaves it out. Each row gets its own: `DEFAULT now()` is the time of
+each row, not of the statement.
+
+**When to use it:** a column that most rows fill the same way, such as a status or a time.
+
+<Ways
+  sql={`-- Events: a kind that defaults to click, and the time each row was seen
+    CREATE TABLE events (
+      id   BIGINT,
+      kind VARCHAR DEFAULT 'click',
+      seen TIMESTAMP DEFAULT now()
+    );`}
+  after={`SELECT column_name, column_default
+    FROM information_schema.columns
+    WHERE table_name = 'events'
+    ORDER BY ordinal_position`}
+/>
+
+```text
++-------------+----------------+
+| column_name | column_default |
++-------------+----------------+
+| id          |                |
+| kind        | 'click'::text  |
+| seen        | now()          |
++-------------+----------------+
+```
+
+Two rows that give only their id get the defaults:
+
+```sql
+-- Start over, so the example runs again
+DROP TABLE IF EXISTS events PURGE;
+
+-- Events with a kind and a time that each row gets by default
+CREATE TABLE events (
+  id   BIGINT,
+  kind VARCHAR DEFAULT 'click',
+  seen TIMESTAMP DEFAULT now()
+);
+
+-- Two events that give only their id
+INSERT INTO events (id) VALUES (1), (2);
+
+-- Each row has the default kind
+SELECT id, kind FROM events ORDER BY id;
+```
+
+```text
++----+-------+
+| id | kind  |
++----+-------+
+| 1  | click |
+| 2  | click |
++----+-------+
+```
+
+A default has to fit its column. `DEFAULT 'abc'` on an `INT` is refused when the table is made.
+
+### Identity columns
+
+An identity column is a number the database gives each new row. It counts from 1, or from the `START WITH` you
+give. Its sequence is named `{table}_{column}_seq`.
+
+**When to use it:** a key the rows should not have to give, such as a ticket number.
+
+<Ways
+  sql={`-- Tickets, where the database numbers each id
+    CREATE TABLE tickets (
+      id    BIGINT GENERATED ALWAYS AS IDENTITY,
+      title VARCHAR
+    );`}
+  after={`SELECT column_name, is_identity, identity_generation
+    FROM information_schema.columns
+    WHERE table_name = 'tickets'
+    ORDER BY ordinal_position`}
+/>
+
+```text
++-------------+-------------+---------------------+
+| column_name | is_identity | identity_generation |
++-------------+-------------+---------------------+
+| id          | YES         | ALWAYS              |
+| title       | NO          |                     |
++-------------+-------------+---------------------+
+```
+
+`GENERATED ALWAYS` refuses a value that a row gives for the column (`428C9`). `GENERATED BY DEFAULT` takes one, and
+so do `SERIAL` and `BIGSERIAL`. Here the numbers start at 100, and a row can still give its own:
+
+```sql
+-- Start over, so the example runs again
+DROP TABLE IF EXISTS tickets PURGE;
+
+-- Ids that start at 100, which a row may set itself
+CREATE TABLE tickets (
+  id    BIGINT GENERATED BY DEFAULT AS IDENTITY (START WITH 100),
+  title VARCHAR
+);
+
+-- Two tickets that leave the id out
+INSERT INTO tickets (title) VALUES ('printer jam'), ('no coffee');
+
+-- The tickets, in id order
+SELECT id, title FROM tickets ORDER BY id;
+```
+
+```text
++-----+-------------+
+| id  | title       |
++-----+-------------+
+| 100 | printer jam |
+| 101 | no coffee   |
++-----+-------------+
+```
+
+## Rules for each row
+
+### CHECK
+
+`CHECK` is a condition each row must meet. A row that makes it false is refused with `23514`. A `NULL` passes, as in
+Postgres. A `CHECK` with no name is named `{table}_{column}_check`.
+
+**When to use it:** a rule about the values, such as an amount that is never negative.
+
+<Ways
+  sql={`-- Balances, which may never go below zero
+    CREATE TABLE balances (
+      id     BIGINT,
+      amount INT CHECK (amount >= 0)
+    );`}
+  after={`SELECT constraint_name, constraint_type
+    FROM information_schema.table_constraints
+    WHERE table_name = 'balances'
+    ORDER BY constraint_name`}
+/>
+
+```text
++-----------------------+-----------------+
+| constraint_name       | constraint_type |
++-----------------------+-----------------+
+| balances_amount_check | CHECK           |
++-----------------------+-----------------+
+```
+
+### PRIMARY KEY
+
+The primary key names each row. Two rows can't share a key, and the key's columns can't be `NULL`. Write it after the
+column, as here, or as a clause of its own, such as `PRIMARY KEY (id, day)`, for a key of several columns.
+
+**When to use it:** a table where each row is one thing, such as a user, and a new row for it replaces the old one.
+The [tables guide](/pondra/guides/tables/#a-keyed-table-primary-key) shows what a key does to writes.
+
+<Ways
+  sql={`-- Users, one row each, found by id
+    CREATE TABLE users (
+      id   BIGINT PRIMARY KEY,
+      name VARCHAR
+    );`}
+  after={`SELECT constraint_name, constraint_type
+    FROM information_schema.table_constraints
+    WHERE table_name = 'users'
+    ORDER BY constraint_name`}
+/>
+
+```text
++-----------------+-----------------+
+| constraint_name | constraint_type |
++-----------------+-----------------+
+| users_pkey      | PRIMARY KEY     |
++-----------------+-----------------+
+```
+
+### UNIQUE
+
+`UNIQUE` is a column, or columns, whose values never repeat. A row that repeats one is refused with `23505`. `NULL`s
+are distinct, so several rows may have no value there.
+
+**When to use it:** a value each row must have once, such as an email address.
+
+<Ways
+  sql={`-- Subscribers, each with an email that is used once
+    CREATE TABLE subscribers (
+      id    BIGINT,
+      email VARCHAR UNIQUE
+    );`}
+  after={`SELECT constraint_name, constraint_type
+    FROM information_schema.table_constraints
+    WHERE table_name = 'subscribers'
+    ORDER BY constraint_name`}
+/>
+
+```text
++-----------------------+-----------------+
+| constraint_name       | constraint_type |
++-----------------------+-----------------+
+| subscribers_email_key | UNIQUE          |
++-----------------------+-----------------+
+```
+
+### REFERENCES
+
+`REFERENCES` says a column's value must be in another table's column. A row whose value that table lacks is refused
+with `23503`, and so is a change to the other table that would leave such a row. The table named must exist first.
+`FOREIGN KEY (column) REFERENCES other (column)`, as a clause of its own, does the same and can carry a name.
+`ON DELETE CASCADE` (or `SET NULL`, `SET DEFAULT`, `RESTRICT`) says what happens to the rows that name a deleted row.
+`NOT ENFORCED` keeps the key as a fact that checks nothing, and `ON VIOLATION DROP ROW` or `FAIL` says what a broken row does.
+
+**When to use it:** a row points at another row, such as an invoice at its customer.
+
+<Ways
+  sql={`-- Invoices, each one for a customer that exists
+    CREATE TABLE invoices (
+      id          BIGINT PRIMARY KEY,
+      customer_id BIGINT REFERENCES customers (id)
+    );`}
+  after={`SELECT constraint_name, constraint_type
+    FROM information_schema.table_constraints
+    WHERE table_name = 'invoices'
+    ORDER BY constraint_name`}
+/>
+
+```text
++---------------------------+-----------------+
+| constraint_name           | constraint_type |
++---------------------------+-----------------+
+| invoices_customer_id_fkey | FOREIGN KEY     |
+| invoices_pkey             | PRIMARY KEY     |
++---------------------------+-----------------+
+```
+
+## Replace or keep
+
+### OR REPLACE
+
+`OR REPLACE` drops the table of that name and makes it anew, empty. The old table's rows go with it.
+
+**When to use it:** a scratch table that is rebuilt from nothing each time a job runs.
+
+<Ways
+  sql={`-- A scratch table, made again with new columns and no rows
+    CREATE OR REPLACE TABLE scratch (
+      id   BIGINT,
+      note VARCHAR
+    );`}
+  after={`SELECT count(*) AS n
+    FROM scratch`}
+/>
+
+```text
++---+
+| n |
++---+
+| 0 |
++---+
+```
+
+### IF NOT EXISTS
+
+`IF NOT EXISTS` does nothing when a table of that name is there, whatever its columns are. The table stays as it was,
+with its rows.
+
+**When to use it:** a script that may run twice, where the second run should not fail.
+
+<Ways
+  sql={`-- Visits, made only if there is no such table yet
+    CREATE TABLE IF NOT EXISTS visits (
+      id   BIGINT,
+      seen TIMESTAMP
+    );`}
+  after={`SELECT column_name
+    FROM information_schema.columns
+    WHERE table_name = 'visits'
+    ORDER BY ordinal_position`}
+/>
+
+```text
++-------------+
+| column_name |
++-------------+
+| id          |
+| seen        |
++-------------+
+```
+
+A second run finds the table there, and leaves it alone. Here the second statement's extra column is not added, and
+the row stays:
+
+```sql
+-- Start over, so the example runs again
+DROP TABLE IF EXISTS visits PURGE;
+
+-- A visits table with one column
+CREATE TABLE visits (id BIGINT);
+
+-- One row in it
+INSERT INTO visits VALUES (1);
+
+-- The table is there, so this changes nothing
+CREATE TABLE IF NOT EXISTS visits (id BIGINT, seen TIMESTAMP);
+
+-- Still one column, and the row is still there
+SELECT * FROM visits ORDER BY id;
+```
+
+```text
++----+
+| id |
++----+
+| 1  |
++----+
+```
+
+## From another table or query
+
+### AS a query
+
+`AS SELECT` makes the table from a query. Its columns and rows are the query's, copied as they are at that moment.
+Later changes to the source don't reach it. `SELECT … INTO t FROM …` does the same.
+
+**When to use it:** keep a filtered copy of a table, such as the sales above a set amount.
+
+<Ways
+  sql={`-- Big sales, copied from sales
+    CREATE TABLE big_sales AS
+    SELECT id, customer_id, item, amount
+    FROM sales
+    WHERE amount > 4;`}
+  after={`SELECT *
+    FROM big_sales
+    ORDER BY id`}
+/>
+
+```text
++----+-------------+------+--------+
+| id | customer_id | item | amount |
++----+-------------+------+--------+
+| 10 | 1           | tea  | 7.0    |
+| 11 | 2           | cake | 4.5    |
+| 13 | 3           | tea  | 7.0    |
+| 14 | 4           | pie  | 9.5    |
++----+-------------+------+--------+
+```
+
+Give the columns and their types, then `AS VALUES`, to make a table from rows written in the statement:
+
+```sql
+-- Start over, so the example runs again
+DROP TABLE IF EXISTS pets PURGE;
+
+-- Two pets, with a type for each column
+CREATE TABLE pets (name VARCHAR, legs INT) AS VALUES ('cat', 4), ('owl', 2);
+
+-- The pets, by name
+SELECT * FROM pets ORDER BY name;
+```
+
+```text
++------+------+
+| name | legs |
++------+------+
+| cat  | 4    |
+| owl  | 2    |
++------+------+
+```
+
+### LIKE
+
+`LIKE` makes an empty table with another table's columns and their types. It copies no rows.
+
+**When to use it:** a table to load a new batch into, shaped like one you already have.
+
+<Ways
+  sql={`-- An empty table shaped like sales
+    CREATE TABLE sales_empty LIKE sales;`}
+  after={`SELECT column_name, data_type
+    FROM information_schema.columns
+    WHERE table_name = 'sales_empty'
+    ORDER BY ordinal_position`}
+/>
+
+```text
++-------------+-----------------------------+
+| column_name | data_type                   |
++-------------+-----------------------------+
+| id          | bigint                      |
+| customer_id | bigint                      |
+| item        | text                        |
+| amount      | double precision            |
+| ts          | timestamp without time zone |
++-------------+-----------------------------+
+```
+
+### CLONE
+
+`CLONE` makes a copy of a table with its rows. `SHALLOW CLONE` copies the table without copying its files, so the copy
+is quick and takes little space.
+
+**When to use it:** a copy to try a change on, that leaves the table as it is.
+
+<Ways
+  sql={`-- A copy of sales, to try things on
+    CREATE TABLE sales_copy CLONE sales;`}
+  after={`SELECT id, item, amount
+    FROM sales_copy
+    ORDER BY id`}
+/>
+
+```text
++----+------+--------+
+| id | item | amount |
++----+------+--------+
+| 10 | tea  | 7.0    |
+| 11 | cake | 4.5    |
+| 12 | jam  | 3.0    |
+| 13 | tea  | 7.0    |
+| 14 | pie  | 9.5    |
++----+------+--------+
+```
+
+## Layout and merges
+
+### PARTITION BY
+
+`PARTITION BY` keeps one partition per value, such as one per day, so each file holds the rows of one value. A query
+that filters on that value reads only the files it needs.
+
+**When to use it:** a big table that is read one day or one month at a time.
+
+<Ways
+  ours
+  sql={`-- Clicks, split into one partition per day
+    CREATE TABLE clicks (
+      ts      TIMESTAMP,
+      user_id BIGINT,
+      url     VARCHAR
+    )
+    PARTITION BY day(ts);`}
+  after={`SHOW CREATE TABLE clicks`}
+/>
+
+```text
++-----------------------------------+
+| definition                        |
++-----------------------------------+
+| CREATE TABLE clicks (             |
+|   ts timestamp without time zone, |
+|   user_id bigint,                 |
+|   url text                        |
+| )                                 |
+| PARTITION BY day(ts);             |
++-----------------------------------+
+```
+
+`day` is one of `year`, `month`, `day` and `hour` for a time, and `bucket(n, column)` and `truncate(w, column)` for
+other values. `PARTITION BY week(ts)` is refused.
+
+### CLUSTER BY
+
+`CLUSTER BY` sorts each new file by the columns you name, so a filter on them skips most of a file. With two or more
+columns, the rows follow a Hilbert curve, which keeps rows that are close on each column close together.
+
+**When to use it:** a table that is filtered by the same column every time, such as one user.
+
+<Ways
+  ours
+  sql={`-- Clicks, sorted by user and then by url in each file
+    CREATE TABLE clicks_sorted (
+      ts      TIMESTAMP,
+      user_id BIGINT,
+      url     VARCHAR
+    )
+    CLUSTER BY (user_id, url);`}
+  after={`SHOW CREATE TABLE clicks_sorted`}
+/>
+
+```text
++-----------------------------------+
+| definition                        |
++-----------------------------------+
+| CREATE TABLE clicks_sorted (      |
+|   ts timestamp without time zone, |
+|   user_id bigint,                 |
+|   url text                        |
+| )                                 |
+| CLUSTER BY (user_id, url);        |
++-----------------------------------+
+```
+
+### SEQUENCE BY
+
+On a keyed table, `SEQUENCE BY` says which row of a key is the newest: the one with the greatest value of this column.
+It wins, even when it is written before an older row.
+
+**When to use it:** events can arrive out of order, and the latest state should always win.
+
+<Ways
+  ours
+  sql={`-- Sessions: for each user, the visit with the newest seen wins
+    CREATE TABLE sessions (
+      user_id BIGINT PRIMARY KEY,
+      seen    TIMESTAMP,
+      page    VARCHAR
+    )
+    SEQUENCE BY seen;`}
+  after={`SHOW CREATE TABLE sessions`}
+/>
+
+```text
++-------------------------------------+
+| definition                          |
++-------------------------------------+
+| CREATE TABLE sessions (             |
+|   user_id bigint,                   |
+|   seen timestamp without time zone, |
+|   page text,                        |
+|   PRIMARY KEY (user_id)             |
+| )                                   |
+| SEQUENCE BY seen;                   |
++-------------------------------------+
+```
+
+An older row written last does not replace the newer one:
+
+```sql
+-- Start over, so the example runs again
+DROP TABLE IF EXISTS sessions PURGE;
+
+-- The newest seen wins for each user
+CREATE TABLE sessions (
+  user_id BIGINT PRIMARY KEY,
+  seen    TIMESTAMP,
+  page    VARCHAR
+)
+SEQUENCE BY seen;
+
+-- A visit at 10:00
+INSERT INTO sessions VALUES (1, TIMESTAMP '2026-03-01 10:00:00', '/home');
+
+-- An older visit at 09:00 arrives last, and loses
+INSERT OR REPLACE INTO sessions
+VALUES (1, TIMESTAMP '2026-03-01 09:00:00', '/old');
+
+-- The row kept for each user
+SELECT user_id, page FROM sessions ORDER BY user_id;
+```
+
+```text
++---------+-------+
+| user_id | page  |
++---------+-------+
+| 1       | /home |
++---------+-------+
+```
+
+### TTL
+
+`TTL` lets a row go once its time column is older than the interval you give. It works on a keyed table only, and
+the column must be a time or a date.
+
+**When to use it:** a table of recent sessions that should not grow for ever.
+
+<Ways
+  ours
+  sql={`-- Sessions that are kept for one hour after they were seen
+    CREATE TABLE sessions_ttl (
+      user_id BIGINT PRIMARY KEY,
+      seen    TIMESTAMP
+    )
+    TTL seen + INTERVAL '1 hour';`}
+  after={`SHOW CREATE TABLE sessions_ttl`}
+/>
+
+```text
++-------------------------------------+
+| definition                          |
++-------------------------------------+
+| CREATE TABLE sessions_ttl (         |
+|   user_id bigint,                   |
+|   seen timestamp without time zone, |
+|   PRIMARY KEY (user_id)             |
+| )                                   |
+| TTL seen + INTERVAL '1 hour';       |
++-------------------------------------+
+```
+
+### Merge columns
+
+A merge table combines the rows that share a key. Every column that isn't in the key says how it combines: `sum`,
+`count`, `min` or `max`. A column with no `MERGE` is refused.
+
+**When to use it:** counts or totals that come in pieces, such as the sales per region.
+
+<Ways
+  ours
+  sql={`-- Totals per region: amounts add up, and so do counts
+    CREATE TABLE totals (
+      region VARCHAR PRIMARY KEY,
+      amount DOUBLE MERGE sum,
+      n      BIGINT MERGE count
+    );`}
+  after={`SHOW CREATE TABLE totals`}
+/>
+
+```text
++--------------------------------------+
+| definition                           |
++--------------------------------------+
+| CREATE TABLE totals (                |
+|   region text,                       |
+|   amount double precision MERGE sum, |
+|   n bigint MERGE count,              |
+|   PRIMARY KEY (region)               |
+| );                                   |
++--------------------------------------+
+```
+
+Rows with the same key combine as they arrive:
+
+```sql
+-- Start over, so the example runs again
+DROP TABLE IF EXISTS totals PURGE;
+
+-- Totals per region: amounts add up, and so do counts
+CREATE TABLE totals (
+  region VARCHAR PRIMARY KEY,
+  amount DOUBLE MERGE sum,
+  n      BIGINT MERGE count
+);
+
+-- The first amounts for eu and us
+INSERT INTO totals VALUES ('eu', 5.0, 1), ('us', 2.0, 1);
+
+-- One more eu amount, which adds to the first
+INSERT INTO totals VALUES ('eu', 3.0, 1);
+
+-- The totals per region
+SELECT * FROM totals ORDER BY region;
+```
+
+```text
++--------+--------+---+
+| region | amount | n |
++--------+--------+---+
+| eu     | 8.0    | 2 |
+| us     | 2.0    | 1 |
++--------+--------+---+
+```
+
+## Options
+
+### WITH options
+
+`WITH (name = value, …)` comes after the columns and the layout clauses. A table's options set how it is kept: whether
+other engines get a copy, how long its past is kept, and in which format its files are written.
+
+**When to use it:** a table that other tools read as Delta or Iceberg, or one whose history you keep longer or shorter
+than a week.
+
+<Ways
+  sql={`-- Clicks, published to Delta and Iceberg, with a month of past kept
+    CREATE TABLE clicks_published (
+      ts  TIMESTAMP,
+      url VARCHAR
+    )
+    WITH (publish = (delta, iceberg), retention = '30 days');`}
+  after={`SHOW CREATE TABLE clicks_published`}
+/>
+
+```text
++-----------------------------------------------------------+
+| definition                                                |
++-----------------------------------------------------------+
+| CREATE TABLE clicks_published (                           |
+|   ts timestamp without time zone,                         |
+|   url text                                                |
+| )                                                         |
+| WITH (publish = (delta, iceberg), retention = '30 days'); |
++-----------------------------------------------------------+
+```
+
+The most used options are these. [Table options](/pondra/sql/table-options/) has every option and clause, with its
+values, its default and an example:
+
+| Option | Value | What it does |
+|---|---|---|
+| `publish` | `delta`, `iceberg` or both | Also writes the table for other engines. Default: none. |
+| `retention` | a time, such as `'7 days'` | How long the table's past is kept. Default: 7 days. |
+| `table_format` | `pondra` or `iceberg` | The form the table is kept in. `iceberg` is the same as `USING iceberg`. |
+| `file_format` | `parquet` | The format of its data files. Default: `parquet`. |
+
+The layout clauses have option names too: `partition_by`, `cluster_by`, `order_by` (for `SEQUENCE BY`), `ttl` and
+`merge`. Giving a clause and its option both is refused.
+
+## Whole jobs
+
+Two real tasks that need several options together.
+
+### A sales table with rules
+
+A table with a key, a rule for amounts and a default for the channel:
+
+```sql
+-- Start over, so the example runs again
+DROP TABLE IF EXISTS sales_2026 PURGE;
+
+-- A key, a rule for amounts, and a channel that defaults to web
+CREATE TABLE sales_2026 (
+  id      BIGINT PRIMARY KEY,
+  item    VARCHAR NOT NULL,
+  amount  DECIMAL(10, 2) CHECK (amount >= 0),
+  channel VARCHAR DEFAULT 'web'
+);
+
+-- A sale made in the shop, with its channel
+INSERT INTO sales_2026 VALUES (1, 'tea', 7.00, 'shop');
+
+-- A sale that leaves the channel out, so it gets the default
+INSERT INTO sales_2026 (id, item, amount) VALUES (2, 'cake', 4.50);
+
+-- The sales, in id order
+SELECT id, item, amount, channel FROM sales_2026 ORDER BY id;
+```
+
+```text
++----+------+--------+---------+
+| id | item | amount | channel |
++----+------+--------+---------+
+| 1  | tea  | 7.00   | shop    |
+| 2  | cake | 4.50   | web     |
++----+------+--------+---------+
+```
+
+### Clicks by day
+
+Clicks split into one partition per day, sorted by user within each file, and kept for 30 days:
+
+```sql
+-- Start over, so the example runs again
+DROP TABLE IF EXISTS clicks_daily PURGE;
+
+-- Clicks split by day, and sorted by user within each day
+CREATE TABLE clicks_daily (
+  ts      TIMESTAMP,
+  user_id BIGINT,
+  url     VARCHAR
+)
+PARTITION BY day(ts)
+CLUSTER BY (user_id)
+WITH (retention = '30 days');
+
+-- Three clicks on two days
+INSERT INTO clicks_daily VALUES
+  (TIMESTAMP '2026-03-01 09:00:00', 2, '/a'),
+  (TIMESTAMP '2026-03-01 10:00:00', 1, '/b'),
+  (TIMESTAMP '2026-03-02 08:00:00', 1, '/a');
+
+-- Clicks per user, in user order
+SELECT user_id, count(*) AS n
+FROM clicks_daily
+GROUP BY user_id
+ORDER BY user_id;
+```
+
+```text
++---------+---+
+| user_id | n |
++---------+---+
+| 1       | 2 |
+| 2       | 1 |
++---------+---+
+```
+
+## External tables
+
+`CREATE EXTERNAL TABLE` is a statement of its own. It gives a name to Parquet, CSV or JSON files in a folder or at a
+URL, so a query reads them as a table, and no rows are copied. See [External tables](/pondra/sql/statements/#external-tables).
+
+## What it answers
+
+Over HTTP, a `CREATE TABLE` answers with the table's name and the formats it publishes to:
+
+```text
+{"table":"pub1","publish":["delta"]}
+```
+
+A `CREATE TABLE … AS SELECT` answers with the rows it copied, and `IF NOT EXISTS` on a table that is there answers
+with `"exists":true`:
+
+```text
+{"rows":4}
+{"table":"cta1","exists":true}
+```
+
+## Good to know
+
+- A name that is in use is refused (`42P07`), whatever the columns. `IF NOT EXISTS` leaves the table as it is, and
+  `OR REPLACE` makes it anew.
+- A row that breaks a rule is refused whole, and the error names the rule: `NOT NULL` (`23502`), `CHECK` (`23514`), a
+  key or `UNIQUE` (`23505`), `REFERENCES` (`23503`).
+- `OR REPLACE` can't take an enforced `REFERENCES` (`0A000`), or a table kept `USING iceberg`. Add the reference with
+  [ALTER TABLE](/pondra/sql/alter-table/) after the table is made, or write `NOT ENFORCED` so it is kept as a fact only.
+- An option name the table doesn't take is refused, and the error lists the ones it does. So is a `PARTITION BY` that
+  isn't one of the functions it lists.
+- `CREATE TRANSIENT TABLE` and `CREATE UNLOGGED TABLE` are the same as `CREATE TABLE`, for SQL written for Snowflake or
+  Postgres.
+- `USING iceberg` keeps the table's versions in Iceberg's form. Such a table can't be replaced with `OR REPLACE`.
+
+## Related
+
+- [ALTER TABLE](/pondra/sql/alter-table/): add, drop and rename columns, and add rules, once the table exists.
+- [Table options](/pondra/sql/table-options/): every `WITH` option and layout clause, with its values and defaults.
+- [Tables guide](/pondra/guides/tables/): the kinds of table, with examples of each.
+- [System tables](/pondra/sql/system-tables/): what lists the tables, their columns and their definitions.

@@ -21,14 +21,34 @@ This makes an `orders` table and writes it out as a folder of Parquet files spli
 and a JSON lines file. `COPY … TO` is explained under [Write files](#write-files).
 
 ```bash
+# Make the orders table, and write it out as files
 pondra files <<'SQL'
-CREATE TABLE orders (id BIGINT, region VARCHAR, item VARCHAR, amount DOUBLE, day DATE);
+-- One row per sale, with its region and day
+CREATE TABLE orders (
+  id     BIGINT,
+  region VARCHAR,
+  item   VARCHAR,
+  amount DOUBLE,
+  day    DATE
+);
+
 INSERT INTO orders VALUES
-  (1, 'eu', 'tea',  7.0, DATE '2026-09-27'), (2, 'us', 'cake', 4.5, DATE '2026-09-27'),
-  (3, 'eu', 'pie',  9.0, DATE '2026-09-28'), (4, 'us', 'tea',  3.5, DATE '2026-09-28');
-COPY (SELECT * FROM orders) TO 'export/orders/' (FORMAT parquet, PARTITION_BY (region));
-COPY (SELECT * FROM orders WHERE region = 'eu') TO 'export/eu.csv' (FORMAT csv, HEADER true);
-COPY (SELECT * FROM orders) TO 'export/orders.json' (FORMAT json)
+  (1, 'eu', 'tea',  7.0, DATE '2026-09-27'),
+  (2, 'us', 'cake', 4.5, DATE '2026-09-27'),
+  (3, 'eu', 'pie',  9.0, DATE '2026-09-28'),
+  (4, 'us', 'tea',  3.5, DATE '2026-09-28');
+
+-- Write the orders as Parquet, one folder per region
+COPY (SELECT * FROM orders)
+TO 'export/orders/' (FORMAT parquet, PARTITION_BY (region));
+
+-- The eu orders as CSV, with a header line
+COPY (SELECT * FROM orders WHERE region = 'eu')
+TO 'export/eu.csv' (FORMAT csv, HEADER true);
+
+-- All orders as JSON
+COPY (SELECT * FROM orders)
+TO 'export/orders.json' (FORMAT json)
 SQL
 ```
 
@@ -40,10 +60,12 @@ Name a file, a folder, a glob or a list where SQL takes a table. Reading is `rea
 <Tabs syncKey="lang">
   <TabItem label="CLI">
     ```bash
+    # Totals per region, from the Parquet folder
     pondra files <<'SQL'
     SELECT region, count(*) AS orders, sum(amount) AS total
     FROM read_parquet('export/orders/', hive_partitioning => true)
-    GROUP BY region ORDER BY region
+    GROUP BY region
+    ORDER BY region
     SQL
     ```
   </TabItem>
@@ -52,26 +74,56 @@ Name a file, a folder, a glob or a list where SQL takes a table. Reading is `rea
     import pondra
     from pondra import col
 
-    db = pondra.connect("pylake")     # a node on ./pylake, started by this program
+    # A node on ./pylake, started by this program
+    db = pondra.connect("pylake")
+
+    # Read the Parquet folder as a table
     orders = db.read_parquet("export/orders/", hive_partitioning=True)
-    print(orders.group_by("region").agg(col("amount").sum().alias("total")).sort("region").rows())
+
+    # Total amount per region
+    print(
+        orders.group_by("region")
+        .agg(col("amount").sum().alias("total"))
+        .sort("region")
+        .rows()
+    )
     ```
   </TabItem>
   <TabItem label="PySpark">
     ```python
     from pondra.spark import SparkSession, functions as F
 
+    # A Spark session on the same node
     spark = SparkSession(db)
+
+    # Read the same files, and total them by region
     df = spark.read.parquet("export/orders/")
-    print(df.groupBy("region").agg(F.sum("amount").alias("total")).orderBy("region").collect())
+    print(
+        df.groupBy("region")
+        .agg(F.sum("amount").alias("total"))
+        .orderBy("region")
+        .collect()
+    )
     ```
   </TabItem>
   <TabItem label="JavaScript">
     ```js
     import { connect } from "pondra";
 
+    // A node in the jslake folder
     const db = connect("jslake");
-    console.log(await db.sql("SELECT region, sum(amount) AS total FROM read_parquet('export/orders/', hive_partitioning => true) GROUP BY region ORDER BY region"));
+
+    // Total amount per region
+    console.log(
+      await db.sql(`
+        SELECT region, sum(amount) AS total
+        FROM read_parquet('export/orders/', hive_partitioning => true)
+        GROUP BY region
+        ORDER BY region
+      `)
+    );
+
+    // Close the node
     await db.close();
     ```
   </TabItem>
@@ -111,10 +163,16 @@ Parquet's by name. `hive_types` does the same for the `key=value` folders, and t
 `hive_partitioning`:
 
 ```bash
+# Totals per region and day, with the types given
 pondra files <<'SQL'
 SELECT region, day, sum(amount) AS total
-FROM read_parquet('export/orders/', hive_types => {'region': 'VARCHAR'}, columns => {'amount': 'DOUBLE', 'day': 'DATE'})
-GROUP BY region, day ORDER BY region, day
+FROM read_parquet(
+  'export/orders/',
+  hive_types => {'region': 'VARCHAR'},
+  columns    => {'amount': 'DOUBLE', 'day': 'DATE'}
+)
+GROUP BY region, day
+ORDER BY region, day
 SQL
 ```
 
@@ -130,14 +188,38 @@ Files of one folder may have their columns in another order: they are matched by
 stay where they are.
 
 ```bash
+# Tables over files, read and written in place
 pondra files <<'SQL'
-CREATE EXTERNAL TABLE orders_files (id BIGINT, item VARCHAR, amount DOUBLE, region VARCHAR)
-  STORED AS PARQUET PARTITIONED BY (region) LOCATION 'export/orders/';
-SELECT region, sum(amount) AS total FROM orders_files GROUP BY region ORDER BY region;
+-- A table over the Parquet folder, split by region
+CREATE EXTERNAL TABLE orders_files (
+  id     BIGINT,
+  item   VARCHAR,
+  amount DOUBLE,
+  region VARCHAR
+)
+STORED AS PARQUET
+PARTITIONED BY (region)
+LOCATION 'export/orders/';
+
+-- Totals per region from that table
+SELECT region, sum(amount) AS total
+FROM orders_files
+GROUP BY region
+ORDER BY region;
+
+-- A table over a folder of CSV files, with no header
 CREATE EXTERNAL TABLE drop_box (id INT, item VARCHAR)
-  STORED AS CSV LOCATION 'drop_box/' OPTIONS ('format.has_header' 'false');
+STORED AS CSV
+LOCATION 'drop_box/'
+OPTIONS ('format.has_header' 'false');
+
+-- Two rows written into the folder
 INSERT INTO drop_box VALUES (1, 'tea'), (2, 'cake');
+
+-- The rows of the folder
 SELECT * FROM drop_box ORDER BY id;
+
+-- Drop the table over the drop box
 DROP TABLE drop_box
 SQL
 ```
@@ -158,9 +240,13 @@ SQL
 Because a file is a table, everything that reads a table can read one:
 
 ```bash
+# Copy the eu rows of two files into one table
 pondra files <<'SQL'
 CREATE TABLE eu_orders AS SELECT * FROM 'export/eu.csv';
+
 INSERT INTO eu_orders SELECT * FROM read_json('export/orders.json') WHERE region = 'eu';
+
+-- How many rows came in
 SELECT count(*) AS n FROM eu_orders
 SQL
 ```
@@ -184,7 +270,13 @@ The same names work on `s3://` (AWS, R2, MinIO and anything S3-compatible), `gs:
 cluster as a table's are. A node reads a URL with the **secret** that covers it. An admin makes one, and
 the credentials never appear in SQL that queries run:
 
-<Ways sql={`CREATE SECRET sales_s3 (TYPE s3, KEY_ID 'my-key-id', SECRET 'my-secret', REGION 'eu-west-1', SCOPE 's3://my-bucket');`} />
+<Ways sql={`CREATE SECRET sales_s3 (
+  TYPE s3,
+  KEY_ID 'my-key-id',
+  SECRET 'my-secret',
+  REGION 'eu-west-1',
+  SCOPE 's3://my-bucket'
+);`} />
 
 ```sql
 SELECT * FROM secrets();
@@ -212,9 +304,20 @@ DROP SECRET sales_s3;
 With a secret in place, reading is the same as for local files:
 
 ```sql norun
-SELECT region, sum(amount) FROM 's3://my-bucket/2026/*.parquet' GROUP BY region;
+-- Totals from Parquet files in an S3 bucket
+SELECT region, sum(amount)
+FROM 's3://my-bucket/2026/*.parquet'
+GROUP BY region;
+
+-- Rows of CSV files in a Google Cloud bucket
 SELECT * FROM read_csv('gs://my-drop/orders_*.csv', delim => ';');
-SELECT day, count(*) FROM read_parquet('az://lake/events/', hive_partitioning => true) GROUP BY day;
+
+-- Events per day, in an Azure folder
+SELECT day, count(*)
+FROM read_parquet('az://lake/events/', hive_partitioning => true)
+GROUP BY day;
+
+-- Rows of a JSON feed on the web
 SELECT * FROM read_json('https://example.com/feed.ndjson');
 ```
 
@@ -226,11 +329,22 @@ deletes. An Iceberg table brought from Hive, whose files lack its partition colu
 with the values and names its metadata gives. A feature Pondra doesn't read is refused by name, never read wrongly.
 
 ```bash
+# Write a Delta table, append to it, and read its versions
 pondra files <<'SQL'
-COPY (SELECT id, item, amount FROM orders) TO 'lakehouse/orders_delta/' (FORMAT delta);
-COPY (SELECT id + 100 AS id, item, amount FROM orders) TO 'lakehouse/orders_delta/' (FORMAT delta, APPEND);
-SELECT count(*) AS rows_now FROM read_delta('lakehouse/orders_delta/');
-SELECT count(*) AS rows_v1 FROM read_delta('lakehouse/orders_delta/', version => 1)
+-- Write the orders as a Delta table
+COPY (SELECT id, item, amount FROM orders)
+TO 'lakehouse/orders_delta/' (FORMAT delta);
+
+-- Append four more rows to it
+COPY (SELECT id + 100 AS id, item, amount FROM orders)
+TO 'lakehouse/orders_delta/' (FORMAT delta, APPEND);
+
+-- The rows now, and the rows in version 1
+SELECT count(*) AS rows_now
+FROM read_delta('lakehouse/orders_delta/');
+
+SELECT count(*) AS rows_v1
+FROM read_delta('lakehouse/orders_delta/', version => 1)
 SQL
 ```
 
@@ -259,12 +373,28 @@ To use a whole warehouse, attach it: a folder of Delta or Iceberg tables laid ou
 join them with your own.
 
 ```bash
+# A Delta table in a warehouse, joined with the lake's orders
 pondra files <<'SQL'
-COPY (SELECT id, item, amount FROM orders) TO 'warehouse/sales/orders/' (FORMAT delta);
+-- Write the orders as a Delta table in the warehouse folder
+COPY (SELECT id, item, amount FROM orders)
+TO 'warehouse/sales/orders/' (FORMAT delta);
+
+-- Attach the folder as a warehouse
 ATTACH 'warehouse' AS wh (TYPE delta);
-SELECT o.id, o.item, r.region FROM wh.sales.orders o JOIN orders r USING (id) ORDER BY o.id;
+
+-- Each row with its region from orders
+SELECT o.id, o.item, r.region
+FROM wh.sales.orders o
+JOIN orders r USING (id)
+ORDER BY o.id;
+
+-- Add one row to the Delta table
 INSERT INTO wh.sales.orders SELECT 10 AS id, 'juice' AS item, 2.5 AS amount;
+
+-- Count its rows
 SELECT count(*) AS n FROM wh.sales.orders;
+
+-- Detach the warehouse
 DETACH wh
 SQL
 ```
@@ -294,17 +424,30 @@ SQL
 URL and a secret:
 
 ```sql norun
-ATTACH 'https://catalog.example.com/api/catalog' AS pol (TYPE iceberg, SECRET polaris);
-SELECT * FROM pol.sales.orders o JOIN orders p ON o.id = p.id;
+-- Attach a catalog over HTTP, with a secret
+ATTACH 'https://catalog.example.com/api/catalog' AS pol
+  (TYPE iceberg, SECRET polaris);
+
+-- Each order with its row in the local table
+SELECT *
+FROM pol.sales.orders o
+JOIN orders p ON o.id = p.id;
 ```
 
 AWS Glue and S3 Tables are attached with an `s3` secret and its region. The first text is the account's number for
 Glue, and the table bucket's ARN for S3 Tables:
 
 ```sql norun
+-- A secret for AWS
 CREATE SECRET aws (TYPE s3, KEY_ID '…', SECRET '…', REGION 'eu-west-1');
-ATTACH '123456789012' AS glue (TYPE iceberg, ENDPOINT_TYPE glue, SECRET aws);
-ATTACH 'arn:aws:s3tables:eu-west-1:123456789012:bucket/lake' AS s3t (TYPE iceberg, ENDPOINT_TYPE s3_tables, SECRET aws);
+
+-- Attach an AWS Glue catalog
+ATTACH '123456789012' AS glue
+  (TYPE iceberg, ENDPOINT_TYPE glue, SECRET aws);
+
+-- Attach an S3 Tables bucket
+ATTACH 'arn:aws:s3tables:eu-west-1:123456789012:bucket/lake' AS s3t
+  (TYPE iceberg, ENDPOINT_TYPE s3_tables, SECRET aws);
 ```
 
 A catalog that lends keys to a table's files is asked for them. `ACCESS_DELEGATION_MODE none` in the `ATTACH`
@@ -322,11 +465,23 @@ built yet.
 (lines), `arrow`, `delta` or `iceberg`. A path that ends in `/` is a folder. Anything else is one file.
 
 ```bash
+# Write query results as Parquet, CSV and folders
 pondra files <<'SQL'
-COPY (SELECT * FROM orders WHERE amount > 4) TO 'out/big.parquet' (FORMAT parquet, COMPRESSION zstd);
-COPY orders TO 'out/orders.csv' (FORMAT csv, HEADER true, DELIMITER ';');
-COPY (SELECT * FROM orders) TO 'out/by_day/' (FORMAT parquet, PARTITION_BY (day));
-COPY (SELECT * FROM orders WHERE id = 1) TO 'out/by_day/' (FORMAT parquet, OVERWRITE)
+-- Orders above 4, as one compressed Parquet file
+COPY (SELECT * FROM orders WHERE amount > 4)
+TO 'out/big.parquet' (FORMAT parquet, COMPRESSION zstd);
+
+-- The whole table as CSV, with ; between the fields
+COPY orders
+TO 'out/orders.csv' (FORMAT csv, HEADER true, DELIMITER ';');
+
+-- The orders in a folder per day
+COPY (SELECT * FROM orders)
+TO 'out/by_day/' (FORMAT parquet, PARTITION_BY (day));
+
+-- Overwrite that folder with one order
+COPY (SELECT * FROM orders WHERE id = 1)
+TO 'out/by_day/' (FORMAT parquet, OVERWRITE)
 SQL
 ```
 
@@ -355,15 +510,28 @@ In Python, frames write with `write_parquet`, `write_csv`, `write_json`, `write_
 <Tabs syncKey="lang">
   <TabItem label="Python">
     ```python
+    # Orders above 4
     big = orders.filter(col("amount") > 4)
+
+    # Write them as Parquet, then as Delta
     big.write_parquet("out/big/")
     big.write_delta("out/big_delta", mode="overwrite")
+
+    # Read the Delta table back
     print(db.read_delta("out/big_delta").rows())
     ```
   </TabItem>
   <TabItem label="PySpark">
     ```python
-    df.filter("amount > 4").write.mode("overwrite").format("delta").save("out/spark_delta")
+    # Orders above 4, written as Delta
+    (
+        df.filter("amount > 4")
+        .write.mode("overwrite")
+        .format("delta")
+        .save("out/spark_delta")
+    )
+
+    # Write the orders in a folder per region
     df.write.partitionBy("region").mode("overwrite").parquet("out/spark_parts/")
     ```
   </TabItem>
@@ -377,7 +545,13 @@ A Kafka cluster is attached like a warehouse, with a `kafka` secret if it needs 
 are tables, and `COPY … TO` writes rows to a topic. [Kafka](/pondra/guides/kafka/) has the rest.
 
 ```sql norun
-ATTACH 'kafka://broker1:9092,broker2:9092' AS k (TYPE kafka, SECRET kafka_prod);
+-- Attach a Kafka cluster, with its secret
+ATTACH 'kafka://broker1:9092,broker2:9092' AS k
+  (TYPE kafka, SECRET kafka_prod);
+
+-- Ten rows of the orders topic
 SELECT * FROM k.orders LIMIT 10;
+
+-- Send the alerts table to a topic, keyed by id
 COPY alerts TO 'kafka://broker1:9092/alerts' (FORMAT json, KEY id);
 ```

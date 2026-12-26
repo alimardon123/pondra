@@ -1,0 +1,523 @@
+---
+title: INSERT
+description: Add rows to a table, from values or a query, and decide what a row with a taken key does.
+setup: |
+  CREATE OR REPLACE TABLE stock (item VARCHAR PRIMARY KEY, qty INT DEFAULT 0, note VARCHAR DEFAULT 'new');
+  INSERT INTO stock VALUES ('cake', 5, 'ok'), ('jam', 8, 'ok'), ('pie', 2, 'ok'), ('tea', 10, 'ok');
+  CREATE OR REPLACE TABLE deliveries (item VARCHAR, qty INT);
+  INSERT INTO deliveries VALUES ('cake', 4), ('milk', 12), ('pie', 20), ('tea', 5)
+after: SELECT item, qty, note FROM stock ORDER BY item
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+`INSERT` adds rows to a table. The rows come from a list of values or from a query. On a table with a key, it
+can also say what happens when a row's key is already there: skip the new row, or change the row that is there.
+
+Add a new item to the shelf:
+
+<Ways
+  sql={`-- One new item, with its count and note
+    INSERT INTO stock VALUES ('kiwi', 6, 'new');`}
+  python={`# One new item, with its count and note
+    db.write_table(
+        "stock", [{"item": "kiwi", "qty": 6, "note": "new"}], mode="append"
+    )`}
+  pyspark={`# One new item, with its count and note
+    rows = spark.createDataFrame([("kiwi", 6, "new")], ["item", "qty", "note"])
+    rows.write.insertInto("stock")`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| jam  | 8   | ok   |
+| kiwi | 6   | new  |
+| pie  | 2   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
+```
+
+In the examples, `stock` holds what is on the shelf and `deliveries` what came in. Every example starts from
+these two tables, and each one shows `stock` after it ran:
+
+```sql
+-- What is on the shelf
+SELECT * FROM stock ORDER BY item;
+
+-- What came in
+SELECT * FROM deliveries ORDER BY item;
+```
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| jam  | 8   | ok   |
+| pie  | 2   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
++------+-----+
+| item | qty |
++------+-----+
+| cake | 4   |
+| milk | 12  |
+| pie  | 20  |
+| tea  | 5   |
++------+-----+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+INSERT [OR IGNORE | OR REPLACE] INTO table [AS x] [(column, …)]
+  VALUES (value, …), … | query
+  [ON CONFLICT [(key)] DO NOTHING
+    | DO UPDATE SET column = value [, …] [WHERE condition]]
+  [RETURNING item, …];
+```
+
+A row with no column list gives the table's first columns in order, and the rest take their default.
+
+| Option | What it does |
+|---|---|
+| [Rows you write out](#rows-you-write-out) | `VALUES`, with one bracket for each row. |
+| [A query](#a-query) | `INSERT … SELECT`: the rows a query gives. |
+| [Columns you name](#columns-you-name) | A list of columns. A column left out takes its default. |
+| [DEFAULT](#default) | In `VALUES`, gives the column its default. |
+| [Skip a row whose key is taken](#skip-a-row-whose-key-is-taken) | `ON CONFLICT … DO NOTHING` skips the row. |
+| [Change the row that is there](#change-the-row-that-is-there) | `ON CONFLICT … DO UPDATE SET`, with `excluded` for the row you sent. |
+| [Change only some rows](#change-only-some-rows) | `WHERE` after `DO UPDATE SET` changes a row only when the condition holds. |
+| [INSERT OR IGNORE](#insert-or-ignore) | The same as `DO NOTHING`, written shorter. |
+| [INSERT OR REPLACE](#insert-or-replace) | Replaces the row that is there with the columns you give. |
+| [RETURNING](#returning) | Answers with the rows that were written. |
+| [A job id](#a-job-id) | A retry with the same job is applied once. |
+
+## Where the rows come from
+
+### Rows you write out
+
+A list of rows, each in brackets and separated by commas. Each row gives its values in the table's column order.
+
+**When to use it:** a few rows you already have in your program or a script.
+
+<Ways
+  sql={`-- Two items arrive for the first time
+    INSERT INTO stock VALUES
+      ('fig', 4, 'new'),
+      ('plum', 3, 'new');`}
+  python={`# Two items arrive for the first time
+    db.write_table(
+        "stock",
+        [
+            {"item": "fig", "qty": 4, "note": "new"},
+            {"item": "plum", "qty": 3, "note": "new"},
+        ],
+        mode="append",
+    )`}
+  pyspark={`# Two items arrive for the first time
+    rows = spark.createDataFrame(
+        [("fig", 4, "new"), ("plum", 3, "new")], ["item", "qty", "note"]
+    )
+    rows.write.insertInto("stock")`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| fig  | 4   | new  |
+| jam  | 8   | ok   |
+| pie  | 2   | ok   |
+| plum | 3   | new  |
+| tea  | 10  | ok   |
++------+-----+------+
+```
+
+### A query
+
+`INSERT … SELECT` takes its rows from a query, one row for each row it gives.
+
+**When to use it:** copy rows from another table, or start the items a list has that the shelf does not.
+
+<Ways
+  sql={`-- Start the items that are new, with their count
+    INSERT INTO stock (item, qty)
+    SELECT item, qty
+    FROM deliveries
+    WHERE item NOT IN (SELECT item FROM stock);`}
+  python={`# Start the items that are new, with their count
+    new = db.sql("""
+        SELECT item, qty
+        FROM deliveries
+        WHERE item NOT IN (SELECT item FROM stock)
+        """)
+    db.write_table("stock", new, mode="append")`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| jam  | 8   | ok   |
+| milk | 12  | new  |
+| pie  | 2   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
+```
+
+### Columns you name
+
+A list of columns after the table's name. The values go into those columns in the order you list them, and a column
+you leave out takes its default.
+
+**When to use it:** the rows have only some of the table's columns, or come in a different order.
+
+<Ways
+  sql={`-- Only the item and count are known: the note takes its default
+    INSERT INTO stock (item, qty)
+    VALUES ('kiwi', 6);`}
+  python={`# Only the item and count are known: the note takes its default
+    db.write_table("stock", [{"item": "kiwi", "qty": 6}], mode="append")`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| jam  | 8   | ok   |
+| kiwi | 6   | new  |
+| pie  | 2   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
+```
+
+### DEFAULT
+
+In `VALUES`, `DEFAULT` gives a column the value it starts with. A column with no default gets NULL.
+
+**When to use it:** a row needs a column's starting value, and you don't want to write it out.
+
+<Ways
+  sql={`-- A new item starts with the defaults for its count and note
+    INSERT INTO stock VALUES ('kiwi', DEFAULT, DEFAULT);`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| jam  | 8   | ok   |
+| kiwi | 0   | new  |
+| pie  | 2   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
+```
+
+## When a key is taken
+
+A key is a `PRIMARY KEY` or a `UNIQUE` column. A plain `INSERT` of a key the table holds is refused. These options
+say what to do with that row instead.
+
+### Skip a row whose key is taken
+
+`ON CONFLICT (key) DO NOTHING` leaves the row that is there alone and skips the new one. The other rows still go in.
+
+**When to use it:** a list may repeat items you already have, and the old row is the one to keep.
+
+<Ways
+  sql={`-- Add lime; cake is on the shelf already, so its new row is skipped
+    INSERT INTO stock VALUES
+      ('lime', 1, 'new'),
+      ('cake', 9, 'new')
+    ON CONFLICT (item) DO NOTHING;`}
+  ours
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| jam  | 8   | ok   |
+| lime | 1   | new  |
+| pie  | 2   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
+```
+
+Without a column list, `ON CONFLICT DO NOTHING` skips a row that breaks the key or any `UNIQUE` column. Name the key
+when you mean it.
+
+### Change the row that is there
+
+`ON CONFLICT (key) DO UPDATE SET` changes the row that is there, instead of skipping the new one. In `SET`, the
+table's name (or `AS x`'s name) before a column is the row that is there, and `excluded.column` is the value you sent.
+
+**When to use it:** add a count to the one you have, and start the items that are new.
+
+<Ways
+  sql={`-- Add each delivery to its count, and start the items that are new
+    INSERT INTO stock AS s (item, qty)
+    VALUES ('cake', 4), ('kiwi', 6)
+    ON CONFLICT (item) DO UPDATE SET qty = s.qty + excluded.qty;`}
+  ours
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 9   | ok   |
+| jam  | 8   | ok   |
+| kiwi | 6   | new  |
+| pie  | 2   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
+```
+
+`DO UPDATE` changes only the columns it names, so `note` keeps its value. A column with no name before it is
+ambiguous, and it is refused, so write `s.qty` or `stock.qty` as the example does.
+
+Two rows with the same key in one statement are refused with `21000`, because a row can change only once. Add up
+the rows in a query first, so that each key comes once.
+
+### Change only some rows
+
+A `WHERE` after `DO UPDATE SET` changes the row that is there only when the condition holds. A row that fails the
+condition is left as it is and not inserted.
+
+**When to use it:** ignore small deliveries, or only update when a value has changed.
+
+<Ways
+  sql={`-- Add only deliveries of more than three; jam's small one is left out
+    INSERT INTO stock AS s (item, qty)
+    VALUES ('cake', 4), ('jam', 2)
+    ON CONFLICT (item) DO UPDATE SET qty = s.qty + excluded.qty
+    WHERE excluded.qty > 3;`}
+  ours
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 9   | ok   |
+| jam  | 8   | ok   |
+| pie  | 2   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
+```
+
+### INSERT OR IGNORE
+
+`INSERT OR IGNORE` is `ON CONFLICT DO NOTHING`, written shorter. MySQL's `INSERT IGNORE` works the same way.
+
+**When to use it:** a load written for SQLite or DuckDB, which you want to run here as it is.
+
+<Ways
+  sql={`-- Start lime; cake is there already, so its row is skipped
+    INSERT OR IGNORE INTO stock VALUES
+      ('lime', 1, 'new'),
+      ('cake', 9, 'new');`}
+  ours
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| jam  | 8   | ok   |
+| lime | 1   | new  |
+| pie  | 2   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
+```
+
+### INSERT OR REPLACE
+
+`INSERT OR REPLACE` puts the columns the row gives in place of the row that is there. A column the row leaves out
+keeps its value. This is how SQLite and DuckDB write it.
+
+**When to use it:** a newer count replaces the old one, and the table keeps its other columns.
+
+<Ways
+  sql={`-- The count and note for cake are replaced; kiwi is new
+    INSERT OR REPLACE INTO stock VALUES
+      ('cake', 1, 'counted'),
+      ('kiwi', 6, 'new');`}
+  ours
+/>
+
+```text
++------+-----+---------+
+| item | qty | note    |
++------+-----+---------+
+| cake | 1   | counted |
+| jam  | 8   | ok      |
+| kiwi | 6   | new     |
+| pie  | 2   | ok      |
+| tea  | 10  | ok      |
++------+-----+---------+
+```
+
+## Answers and retries
+
+### RETURNING
+
+`RETURNING` answers with the rows the statement wrote, so you don't need a second query to read them back. Its items
+are columns, expressions or `*`, as in a `SELECT`.
+
+**When to use it:** you need the new row's values, such as a count or a total, right after the write.
+
+<Ways
+  sql={`-- Start kiwi, and return the row that was written
+    INSERT INTO stock VALUES ('kiwi', 6, 'new')
+    RETURNING item, qty;`}
+  ours
+/>
+
+```text
++------+-----+
+| item | qty |
++------+-----+
+| kiwi | 6   |
++------+-----+
+```
+
+A row that `DO NOTHING` skips gives no row back, so `RETURNING` lists only the rows that were written. If an item
+fails for a row, such as `CAST(note AS INT)`, the whole write is refused and nothing is changed. `RETURNING` needs
+`SELECT` on the table, as in Postgres.
+
+### A job id
+
+A retry that sends the same job id is applied once. The second answer is `{"duplicate":true}`, and nothing changes
+the second time.
+
+Python and JavaScript already give each change a job id of their own, so their retries are applied once. Pass your
+own id when a retry can come from another program, or after a restart. Keep the name the same for the retry. A
+name is remembered for 64 days, unless it starts with `auto-`, which the clients use for their own ids.
+
+<Ways
+  without={`SQL, PySpark, JavaScript, CLI`}
+  sql={`INSERT INTO stock VALUES ('mint', 1, 'new');`}
+  python={`# Send the same insert twice with one job id
+    stmt = "INSERT INTO stock VALUES ('mint', 1, 'new')"
+    print(db.sql(stmt, job="restock-2026-12-26"))
+    print(db.sql(stmt, job="restock-2026-12-26"))`}
+  http={`# Send the same insert twice with one job id
+    stmt="INSERT INTO stock VALUES ('mint', 1, 'new')"
+    curl -s -X POST "localhost:8080/sql?job=restock-2026-12-27" -d "$stmt"
+    curl -s -X POST "localhost:8080/sql?job=restock-2026-12-27" -d "$stmt"`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| jam  | 8   | ok   |
+| mint | 1   | new  |
+| pie  | 2   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
+```
+
+The two sends answer `{"rows":1}` and then `{"duplicate":true}`, and the shelf gets one `mint` row.
+
+## Whole jobs
+
+Several options together, each job with the rows it leaves.
+
+### Add a delivery to the shelf
+
+Each delivery adds to its item's count, and the items that are new start on the shelf. One statement does both.
+
+```sql
+-- Add each delivery to its count, and start the items that are new
+INSERT INTO stock AS s (item, qty)
+SELECT item, qty
+FROM deliveries
+ON CONFLICT (item) DO UPDATE SET qty = s.qty + excluded.qty;
+
+-- The shelf after the delivery
+SELECT * FROM stock ORDER BY item;
+```
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 9   | ok   |
+| jam  | 8   | ok   |
+| milk | 12  | new  |
+| pie  | 22  | ok   |
+| tea  | 15  | ok   |
++------+-----+------+
+```
+
+### Start the items that are new, and keep the rest
+
+A list may name items the shelf already has. `DO NOTHING` starts the new ones and leaves the others alone.
+
+```sql
+-- Start the new items, and keep the ones already on the shelf
+INSERT INTO stock (item, qty)
+SELECT item, qty
+FROM deliveries
+ON CONFLICT (item) DO NOTHING;
+
+-- The shelf after the list
+SELECT * FROM stock ORDER BY item;
+```
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| jam  | 8   | ok   |
+| milk | 12  | new  |
+| pie  | 2   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
+```
+
+## What it answers
+
+Over HTTP, a plain insert answers the number of rows it wrote. An upsert also says how many rows it updated and how
+many it inserted. With `RETURNING`, the answer is the rows instead.
+
+```text
+{"rows":2}
+{"rows":2,"updated":1,"deleted":0,"inserted":1}
+{"duplicate":true}
+```
+
+## Good to know
+
+- A plain `INSERT` of a key the table holds is refused with `23505`, and nothing of the statement is written. Over
+  HTTP it answers `409`.
+- Two rows with one key in one `ON CONFLICT … DO UPDATE` are refused with `21000`. `DO NOTHING` keeps the first of
+  them.
+- NULLs never conflict: two rows with NULL in a `UNIQUE` column both go in.
+- MySQL's `ON DUPLICATE KEY UPDATE` is refused by name. Write `ON CONFLICT (key) DO UPDATE SET` instead.
+- Python and PySpark insert with a method of their own, `write_table` and `insertInto`, which are plain inserts. The
+  other options have no method of their own, so their examples send the SQL.
+
+## Related
+
+- [UPDATE](/pondra/sql/update/): changes the rows that are there, with a `WHERE` and a `FROM` another table.
+- [MERGE](/pondra/sql/merge/): updates, deletes and inserts in one statement, from a source. It works on a table with no key too.
+- [Change rows](/pondra/guides/change-rows/): a guide to changing rows, with exactly-once changes and the change feed.
