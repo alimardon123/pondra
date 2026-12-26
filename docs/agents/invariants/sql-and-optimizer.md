@@ -407,6 +407,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    DISTINCT and ordered aggregates, those that go by their rows' order (`kept_order::exec_in_turn`), and those whose state is a
    list, stay with DataFusion's.
    `cargo test --lib sets_once::`, `tests/forms/grouping_sets.slt`
+592. **A query over one table sent with it gives its rows in the table's order** (`slices.rs`, ADR-132): a caller puts the answer
+   beside its frame. Where the plan is nothing but projections, filters, limits and `unnest` over it, it is made with one partition, so
+   DataFusion adds no exchange, and its steps run over slices of the table, handed on in order (`SlicesExec`). Every step
+   listed there works on a partition alone and in order; one that doesn't must stay out, and one that may fail or costs money must not
+   run on rows a LIMIT or an OFFSET leaves out. A table sent with a statement is registered as one partition, and must stay so: writes,
+   windows and `array_agg` over it go by that order.
+   `cargo test --lib slices::`, `inprocess_check.py` rows
 582. **Several distinct counts of one column answer as each would alone** (`one_set.rs`, ADR-121). Four or more `count(DISTINCT x)`
    of one GROUP BY, each under a FILTER or none, are `count_distinct_by(x, filters…)`: one set of (group, value) with a bit a filter. Only a plain column's
    values, and only filters that can't fail, since both are worked out for every row there. Its text tells every cast's type and bracket
@@ -423,13 +430,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    0.0), a NULL meets nothing. A condition that may fail on a row the others settle isn't looked up by (`undecided`). Under 24
    held rows, or refused memory, it is the nested loop. A spread query's steps know it as that (`spmd`: its line says `join_type=`).
    `cargo test --lib range_join::`, tests/forms/range_joins.slt
-592. **A query over one table sent with it gives its rows in the table's order** (`slices.rs`, ADR-132): a caller puts the answer
-   beside its frame. Where the plan is nothing but projections, filters, limits and `unnest` over it, it is made with one partition, so
-   DataFusion adds no exchange, and its steps run over slices of the table, handed on in order (`SlicesExec`). Every step
-   listed there works on a partition alone and in order; one that doesn't must stay out, and one that may fail or costs money must not
-   run on rows a LIMIT or an OFFSET leaves out. A table sent with a statement is registered as one partition, and must stay so: writes,
-   windows and `array_agg` over it go by that order.
-   `cargo test --lib slices::`, `inprocess_check.py` rows
 594. **A set that hands each key on once is only ever a saving** (`keys_once.rs`, ADR-130). The side of a semi, anti or mark join that
    only says which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the
    first row of a key always goes on, a set is let go of (its keys too many, no memory, too few repeats, more keys than the plan
