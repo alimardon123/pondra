@@ -99,7 +99,8 @@ pub(crate) async fn run_in(plans: &Kept, lake: &Lake, source: &str, (s, rows): (
     if crate::env::is_set("PONDRA_TRACE_RERUN") {
         eprintln!("fresh: {source}\n{}", datafusion::physical_plan::display::DisplayableExecutionPlan::with_metrics(physical.as_ref()).indent(true));
     }
-    if alone && steady(&plan) {
+    // (a held copy keeps the rows of its first run, which a kept plan would give again: `named_once`)
+    if alone && steady(&plan) && !crate::reuse::holds(&physical) {
         // (kept only now that its run succeeded: the copy kept shares the windows' state with `physical`, which ran)
         let (plan, task) = (renew(&physical, &[])?, kept_task(&task)); // (holding none of these rows, nor its lake)
         let bytes = bytes_of(&plan, &task);
@@ -170,8 +171,7 @@ fn registered_none(ctx: &SessionContext) -> bool {
 /// as it is made, and a kept plan would keep that time.
 fn steady(plan: &LogicalPlan) -> bool {
     let mut changing = |e: &Expr| matches!(e, Expr::ScalarFunction(f) if f.func.signature().volatility != Volatility::Immutable);
-    // (a `Once` holds the rows of its first run, which a kept plan would give again: `named_once`)
-    !crate::optimize::any_step(plan, &mut |p| crate::optimize::any_expr(p, &mut changing) || crate::named_once::is_once(p))
+    !crate::optimize::any_step(plan, &mut |p| crate::optimize::any_expr(p, &mut changing))
 }
 
 /// `plan` over `rows`: its leaf holding them, every other operator's state reset, as DataFusion
@@ -347,6 +347,25 @@ mod tests {
         let plans = lake.state::<Plans>()?;
         let kept = plans.0.lock().unwrap().iter().flat_map(|(_, p)| p.iter().map(|(plan, _, _)| datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string())).collect::<Vec<_>>();
         assert!(kept.iter().any(|p| p.contains("KeysExec")), "the kept plan has the join's keys filter the grouped rows: {kept:?}");
+        lake.cat.close().await?;
+        drop(lake);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A plan that holds rows for two steps of it (`named_once`) isn't kept: its next run would give the first run's again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_plan_that_holds_rows_is_planned_each_run() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-fresh-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let s: SchemaRef = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)]));
+        let sql = "SELECT max(q.n) AS n FROM (SELECT o.x, (SELECT max(g.value) FROM generate_series(1, 9) g WHERE g.value <= o.x) AS n FROM (SELECT x FROM t LIMIT 5) o) q";
+        for x in [3, 7, 5] {
+            let rows = [RecordBatch::try_new(s.clone(), vec![Arc::new(Int64Array::from(vec![x]))])?];
+            let (_, out) = run(&lake, "t", s.clone(), &rows, sql, "", Ok).await?;
+            assert_eq!(out[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), x);
+        }
+        assert_eq!(lake.state::<Plans>()?.0.lock().unwrap().len(), 0, "no plan is kept");
         lake.cat.close().await?;
         drop(lake);
         let _ = std::fs::remove_dir_all(&dir);

@@ -1,0 +1,6 @@
+---
+// The start page draws its own top (home/Top.astro); any other page with a hero (the 404) has Starlight's.
+import Default from '@astrojs/starlight/components/Hero.astro';
+---
+
+{Astro.locals.starlightRoute.id !== '' && <Default />}

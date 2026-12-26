@@ -27,8 +27,11 @@ node asks GitHub anything, and so is a folder that isn't a Git folder yet:
 
 ```python
 import pondra
+
+# Connect to the node on this machine
 db = pondra.connect("http://localhost:8080")
 
+# Turn a refusal into the message alone
 def refused(sql):
     try:
         db.sql(sql)
@@ -36,7 +39,11 @@ def refused(sql):
         return str(error).split(": ", 1)[1]
     return "ran"
 
-print(refused("CALL git_checkout('sales', repository => 'https://github.com/other/sales', branch => 'main')"))
+# A repository outside the token's scope, then a folder that is not one yet
+print(refused(
+    "CALL git_checkout('sales', "
+    "repository => 'https://github.com/other/sales', branch => 'main')"
+))
 print(refused("CALL git_status('sales')"))
 ```
 
@@ -52,8 +59,15 @@ repository, branch and commit the folder matches. The first checkout names the r
 name only the branch.
 
 ```sql norun
-CALL git_checkout('sales', repository => 'https://github.com/acme/sales', branch => 'main');
-CALL plan('files/sales');                                -- the project checked out, as any other
+-- Copy the branch's files into the folder
+CALL git_checkout(
+  'sales',
+  repository => 'https://github.com/acme/sales',
+  branch     => 'main'
+);
+
+-- Read the project checked out, as any other
+CALL plan('files/sales');
 ```
 
 ## See what changed
@@ -72,7 +86,10 @@ SELECT * FROM pondra.git_status('sales');
 `paths` to commit only some.
 
 ```sql norun
+-- Commit every changed file
 CALL git_commit('sales', 'Discounts by channel');
+
+-- Commit only one file
 CALL git_commit('sales', 'Discounts', paths => ['objects/sales/discounts.sql']);
 ```
 
