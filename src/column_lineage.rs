@@ -231,11 +231,14 @@ impl<'a> Around<'a> {
 /// follow, and a table loaded from a new file each hour would list every one of them. Nor is one of the session's own (12-11 audit L8).
 fn local(r: &TableReference, catalog: &CatalogOptions) -> Option<String> {
     if let Some(then) = past(r) {
-        return if then.query.is_some() { None } else { local(&TableReference::from(then.table.as_str()), catalog) };
+        // (one of the session's own is never read as it was)
+        return if then.query.is_some() { None } else { lakes(&TableReference::from(then.table.as_str()), catalog) };
     }
-    if crate::temp::meant(r).is_some() {
-        return None; // (one of the session's own)
-    }
+    if crate::temp::meant(r).is_some() { None } else { lakes(r, catalog) }
+}
+
+/// `r` as the lake names it, whatever the session has.
+fn lakes(r: &TableReference, catalog: &CatalogOptions) -> Option<String> {
     let r = r.clone().resolve(&catalog.default_catalog, &catalog.default_schema);
     let schema = if *r.schema == *crate::text::TEMP_FIRST { crate::text::PUBLIC } else { &r.schema }; // (beside one of those: `temp::first`)
     (r.catalog.as_ref() == catalog.default_catalog.as_str() && !crate::ext_names::is(&r.table)).then(|| crate::text::join(schema, &r.table))
