@@ -9,7 +9,7 @@ use datafusion::arrow::array::{new_null_array, Array, ArrayRef, ArrowPrimitiveTy
 use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
 use datafusion::arrow::compute::kernels::numeric;
 use datafusion::arrow::datatypes::{i256, DataType, Decimal128Type, Field, FieldRef, Int64Type, Schema, UInt64Type};
-use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{DFSchema, Result, ScalarValue};
@@ -81,17 +81,24 @@ pub(crate) fn physical(session: &dyn datafusion::catalog::Session, e: Expr, sche
 /// DataFusion's negation wraps round to itself), over `schema`'s rows. Where DataFusion proved `e` never NULL and can't
 /// prove the checked one (a CASE's proof sees through a `NegativeExpr` only: `CASE WHEN x IS NOT NULL THEN -x ELSE 0
 /// END`), the checked one is `Proven`. And each AND's and OR's parts are worked out on the rows the others leave, where one may
-/// fail (`undecided::in_turn`; `keeps`: only the rows `e` is true on count).
+/// fail (`undecided::in_turn`; `keeps`: only the rows `e` is true on count). A call with a lambda in it is made whole
+/// (`whole_calls`).
 fn checked(e: &Arc<dyn PhysicalExpr>, schema: &Schema, keeps: bool) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
-    let t = arithmetic_checked(e)?.transform_data(|e| crate::undecided::in_turn(e, schema, keeps))?;
+    let mut lambdas = false;
+    let mut t = arithmetic_checked(e, &mut lambdas)?.transform_data(|e| crate::undecided::in_turn(e, schema, keeps))?;
+    if lambdas {
+        t = t.transform_data(crate::whole_calls::whole)?;
+    }
     if t.transformed && !e.nullable(schema)? && t.data.nullable(schema)? {
         return Ok(Transformed::yes(Arc::new(Proven(t.data))));
     }
     Ok(t)
 }
 
-fn arithmetic_checked(e: &Arc<dyn PhysicalExpr>) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
+/// `e`'s arithmetic checked; `lambdas`: whether a call in it takes one.
+fn arithmetic_checked(e: &Arc<dyn PhysicalExpr>, lambdas: &mut bool) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
     crate::optimize::values_up(Arc::clone(e), &mut |x| {
+        *lambdas |= crate::whole_calls::takes_lambda(&x);
         if let Some(b) = x.downcast_ref::<BinaryExpr>().filter(|b| matches!(b.op(), Operator::Plus | Operator::Minus | Operator::Multiply)) {
             let b = BinaryExpr::new(Arc::clone(b.left()), *b.op(), Arc::clone(b.right())).with_fail_on_overflow(true);
             return Ok(Transformed::yes(Arc::new(Fast(b)) as Arc<dyn PhysicalExpr>));
@@ -666,11 +673,12 @@ fn shared_args(a: &Aggregate) -> Result<Option<Vec<Expr>>> {
     Ok(changed.then_some(aggr))
 }
 
-/// An arithmetic expression of constants, the only ones `Constants` looks at.
+/// An arithmetic expression of constants, or a call of constants whose lambda may hold one: the only ones `Constants` looks at.
 fn arithmetic(e: &Expr) -> bool {
     match e {
         Expr::BinaryExpr(b) => matches!(b.op, Operator::Plus | Operator::Minus | Operator::Multiply) && settled(&b.right) && settled(&b.left), // (a long sum's right side is the short one)
         Expr::Negative(x) => settled(x),
+        Expr::HigherOrderFunction(_) => !e.any_column_refs(),
         _ => false,
     }
 }
@@ -718,6 +726,9 @@ pub(crate) fn overflowed(e: &Expr, schema: &DFSchema) -> Option<Expr> {
         return None; // (every expression of a plan that has one comes here: a `/` of two constants is no overflow)
     }
     let t = e.get_type(schema).ok()?;
+    if matches!(e, Expr::HigherOrderFunction(_)) {
+        return refusal(over_constants(e)?, &t);
+    }
     let value = |x: &Expr| crate::optimize::constant_over(x, schema);
     if let (DataType::Decimal128(38, _), Expr::BinaryExpr(b)) = (&t, e) {
         let (l, r) = (ColumnarValue::Scalar(value(&b.left)?), ColumnarValue::Scalar(value(&b.right)?));
@@ -750,6 +761,18 @@ pub(crate) fn overflowed(e: &Expr, schema: &DFSchema) -> Option<Expr> {
         return None;
     }
     refusal(format!("{} out of range: {text}", crate::type_names::name(&t)), &t)
+}
+
+/// Why `e`, a call whose lambda is worked out over constants, is refused for a number past its type; None where it isn't.
+fn over_constants(e: &Expr) -> Option<String> {
+    if e.is_volatile() {
+        return None;
+    }
+    let none = DFSchema::empty();
+    let e = create_physical_expr(e, &none, &Default::default(), &Default::default()).ok()?; // (one inside another's lambda, which reads that one's item, has no such plan: the outer one is asked)
+    let row = RecordBatch::try_new_with_options(Arc::clone(none.inner()), vec![], &RecordBatchOptions::new().with_row_count(Some(1))).ok()?;
+    let said = anyhow::Error::from(checked(&e, none.as_arrow(), false).ok()?.data.evaluate(&row).err()?);
+    (crate::codes::of(&said) == "22003").then(|| crate::codes::words(&said))
 }
 
 /// The call that refuses with `why` in the place of a value of type `t`.

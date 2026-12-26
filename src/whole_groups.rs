@@ -147,6 +147,17 @@ impl VisitorMut for InSets {
     }
 }
 
+/// What a refusal says of a key beside a ROLLUP of a column that the key tells.
+pub(crate) const TOLD: &str = "a GROUP BY of a key beside ROLLUP, CUBE or GROUPING SETS of a column it tells";
+
+/// The plan of `stmt`, `sql`'s tree, in `state`: written whole where it groups by a key and by sets beside it.
+pub(crate) async fn planned(state: &SessionState, stmt: Statement, sql: &str) -> Result<LogicalPlan> {
+    match wanted(sql).then(|| whole(&stmt)).flatten() {
+        Some(grouped) => grouped.planned(state, stmt).await,
+        None => state.statement_to_plan(stmt).await,
+    }
+}
+
 impl Whole {
     /// Its plan. One that names a column beside its GROUP BY, which a key may tell, is planned `as_written`, and refused
     /// where a column of the sets was then added to each of them.
@@ -167,7 +178,7 @@ impl Whole {
             None => Ok(plan),
             Some(c) => Err(crate::codes::for_datafusion(crate::codes::coded(
                 "0A000",
-                format!("a GROUP BY of a key beside ROLLUP, CUBE or GROUPING SETS of a column it tells (\"{c}\"), and a column in neither: name every column of the SELECT in the GROUP BY"),
+                format!("{TOLD} (\"{c}\"), and a column in neither: name every column of the SELECT in the GROUP BY"),
             ))),
         }
     }

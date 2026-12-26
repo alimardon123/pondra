@@ -212,6 +212,7 @@ mod checked;
 mod decimal_sums;
 mod bound; // (a statement's parameters put into its plan)
 mod undecided; // (an AND's and an OR's parts, each worked out on the rows the others leave)
+mod whole_calls; // (a call with a lambda, its variables numbered past any column and its lambda out of the rules' sight)
 mod optimize;
 mod or_ranges;
 mod shown;

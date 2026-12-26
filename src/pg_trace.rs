@@ -541,7 +541,8 @@ impl<'a> Trace<'a> {
         Trace { known, ctes: Default::default(), params: Default::default(), jsonb_params: Default::default(), json_params: Default::default(), typeof_: Default::default(), strings: Default::default(), jsonb_strings: Default::default(), placeholders: Default::default(), wraps: Default::default(), rows: Default::default(), aggregates: Default::default(), concats: Default::default(), refused: Default::default() }
     }
 
-    /// The columns `stmt` answers: a query's, or a write's RETURNING.
+    /// The columns `stmt` answers: a query's, or a write's RETURNING. The statement under an EXPLAIN, a PREPARE or a cursor's
+    /// DECLARE, a COPY's query and a MERGE are read as well, whose columns nobody asks.
     pub(crate) fn statement(&self, stmt: &Statement) -> Option<Cols> {
         match stmt {
             Statement::Query(q) => self.query(q),
@@ -584,7 +585,52 @@ impl<'a> Trace<'a> {
             // makers change now. A plain view is read as it was made, and changed where it is read: `expand_stored`.)
             Statement::CreateView(v) if v.materialized => self.query(&v.query),
             Statement::CreateTable(t) => self.query(t.query.as_deref()?),
+            Statement::Merge(m) => {
+                self.merge(m);
+                None
+            }
+            Statement::Explain { statement, .. } | Statement::Prepare { statement, .. } => {
+                self.statement(statement);
+                None
+            }
+            Statement::Declare { stmts } => {
+                stmts.iter().filter_map(|d| d.for_query.as_deref()).for_each(|q| drop(self.query(q)));
+                None
+            }
+            Statement::Copy { source: ast::CopySource::Query(q), .. } => {
+                self.query(q);
+                None
+            }
             _ => None,
+        }
+    }
+
+    /// A MERGE's conditions and values, over its target and its source: an INSERT's of a clause over the source alone.
+    fn merge(&self, m: &ast::Merge) {
+        let mut rels = vec![];
+        self.factor(&m.table, false, &mut rels);
+        self.factor(&m.source, false, &mut rels);
+        self.walk(&m.on, &rels);
+        for c in &m.clauses {
+            c.predicate.iter().for_each(|e| self.walk(e, &rels));
+            match &c.action {
+                ast::MergeAction::Insert(i) => {
+                    if let ast::MergeInsertKind::Values(v) = &i.kind {
+                        v.rows.iter().for_each(|row| self.given(&mut row.iter(), &i.columns, &rels[0]));
+                        v.rows.iter().flat_map(|row| row.iter()).for_each(|e| self.walk(e, &rels[1..]));
+                    }
+                }
+                ast::MergeAction::Update(u) => {
+                    for a in &u.assignments {
+                        self.assigned(a, &rels[..1], |e| self.uuid(e));
+                        self.walk(&a.value, &rels);
+                    }
+                }
+                ast::MergeAction::Delete { .. } => {}
+            }
+        }
+        if let Some(ast::OutputClause::Output { select_items, .. } | ast::OutputClause::Returning { select_items, .. }) = &m.output {
+            self.walk_items(select_items, &rels);
         }
     }
 
@@ -916,16 +962,7 @@ impl<'a> Trace<'a> {
     /// An INSERT's values for uuid columns, by place: `VALUES ($1, '…')`, or a `SELECT $1, '…'`'s items
     /// (and its query's own); and its parameters for json and jsonb ones.
     fn inserted(&self, source: &Query, columns: &[ObjectName], into: &Rel) {
-        let types: Vec<Option<Ty>> = match (&into.cols, columns.is_empty()) {
-            (None, _) => vec![],
-            (Some(cols), true) => cols.iter().map(|(_, t, _)| t.clone()).collect(),
-            (Some(cols), false) => columns.iter().map(|c| cols.iter().find(|(n, ..)| *n == last(c)).and_then(|(_, t, _)| t.clone())).collect(),
-        };
-        let into_typed = |row: &mut dyn Iterator<Item = &Expr>| row.zip(&types).for_each(|(e, t)| match t {
-            Some(Ty::Uuid) => self.uuid(e),
-            Some(ty @ (Ty::Json | Ty::Jsonb)) => self.json_params.borrow_mut().extend(param(e).map(|i| (i, ty.clone()))),
-            _ => {}
-        });
+        let into_typed = |row: &mut dyn Iterator<Item = &Expr>| self.given(row, columns, into);
         match source.body.as_ref() {
             SetExpr::Values(v) => {
                 v.rows.iter().for_each(|row| into_typed(&mut row.iter()));
@@ -942,6 +979,20 @@ impl<'a> Trace<'a> {
                 self.query(source);
             }
         }
+    }
+
+    /// `row`'s values, given to `columns` of `into` (all of them where none is named).
+    fn given(&self, row: &mut dyn Iterator<Item = &Expr>, columns: &[ObjectName], into: &Rel) {
+        let types: Vec<&Option<Ty>> = match (&into.cols, columns.is_empty()) {
+            (None, _) => vec![],
+            (Some(cols), true) => cols.iter().map(|(_, t, _)| t).collect(),
+            (Some(cols), false) => columns.iter().map(|c| cols.iter().find(|(n, ..)| *n == last(c)).map_or(&None, |(_, t, _)| t)).collect(),
+        };
+        row.zip(types).for_each(|(e, t)| match t {
+            Some(Ty::Uuid) => self.uuid(e),
+            Some(ty @ (Ty::Json | Ty::Jsonb)) => self.json_params.borrow_mut().extend(param(e).map(|i| (i, ty.clone()))),
+            _ => {}
+        });
     }
 
     /// `e` is read as a uuid (compared with one, or written into a uuid column): a parameter is declared

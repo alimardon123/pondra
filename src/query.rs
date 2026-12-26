@@ -1386,6 +1386,16 @@ fn empties(rule: &str, plan: &datafusion::logical_expr::LogicalPlan) -> bool {
 #[derive(Debug)]
 pub struct Table(pub Arc<dyn TableProvider>, Option<Vec<usize>>);
 
+impl Table {
+    /// `now`, the rows of the lake's table `was` as a transaction has changed them so far: the lake's table still, its key each
+    /// row's own.
+    pub(crate) fn changed(now: Arc<dyn TableProvider>, was: &dyn TableProvider) -> Arc<dyn TableProvider> {
+        let (before, after) = (was.schema(), now.schema());
+        let key = key_of(was).and_then(|key| key.into_iter().map(|i| after.index_of(before.field(i).name()).ok()).collect());
+        Arc::new(Table(now, key))
+    }
+}
+
 /// The places of the columns of a lake's table that tell its rows apart, its key, under the wrapper a session may put around it.
 pub(crate) fn key_of(p: &dyn TableProvider) -> Option<Vec<usize>> {
     match p.downcast_ref::<Guarded>() {

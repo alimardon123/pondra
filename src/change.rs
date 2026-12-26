@@ -80,7 +80,7 @@ impl Merge {
             Write::of_values(&self.target, &into, &values, from, &[&[self.alias.as_str()], also].concat())
         };
         if let Some(u) = &self.upsert {
-            let rows = crate::text::mentions(&u.query, "from").then(|| Write { target: self.target.clone(), query: u.query.clone(), into: u.columns.clone(), excluded: None });
+            let rows = crate::text::mentions(&u.query, "from").then(|| Write { target: self.target.clone(), query: u.query.clone(), into: u.columns.clone(), excluded: None, makes: false });
             // (rows of VALUES come from no column: one says their types, and the statement is known by it, however many it has)
             let one = match (&rows, crate::rules::rows::values_of(&u.parsed).and_then(|v| v.rows.first())) {
                 (None, Some(row)) => format!("VALUES ({})", row.iter().map(crate::text::print).collect::<Vec<_>>().join(", ")),
@@ -1962,7 +1962,20 @@ fn mark_deleted(b: &RecordBatch) -> Result<RecordBatch> {
 /// (its last, or by `order`, its greatest order_by, the last among ties), its delete markers none; and the found rows those
 /// replace. A key whose found row is newer by `order` (an event that came late) is in neither: the table keeps that row.
 pub(crate) fn kept_and_replaced(meta: &TableMeta, batch: &RecordBatch, old: Option<&RecordBatch>) -> Result<(RecordBatch, Option<RecordBatch>)> {
-    use datafusion::arrow::array::{make_comparator, Array, AsArray};
+    use datafusion::arrow::array::{Array, AsArray};
+    use datafusion::arrow::compute::filter_record_batch;
+    let old = old.filter(|o| o.num_rows() > 0);
+    let (mut keep, back) = newest(meta, batch, old)?;
+    if let Some(marks) = batch.column_by_name("_deleted").and_then(|c| c.as_boolean_opt()) {
+        keep.iter_mut().enumerate().for_each(|(i, k)| *k &= !(marks.is_valid(i) && marks.value(i)));
+    }
+    Ok((filter_record_batch(batch, &BooleanArray::from(keep))?, old.map(|o| filter_record_batch(o, &BooleanArray::from(back))).transpose()?))
+}
+
+/// Which rows of `batch` a keyed table keeps, one of each key, its delete markers too, and which of `old` (one of each key) they
+/// replace: `kept_and_replaced`'s, and what a transaction keeps of its own (`txn::keep`).
+pub(crate) fn newest(meta: &TableMeta, batch: &RecordBatch, old: Option<&RecordBatch>) -> Result<(Vec<bool>, Vec<bool>)> {
+    use datafusion::arrow::array::make_comparator;
     use datafusion::arrow::compute::SortOptions;
     use std::cmp::Ordering;
     let key = meta.sql_key();
@@ -1982,25 +1995,17 @@ pub(crate) fn kept_and_replaced(meta: &TableMeta, batch: &RecordBatch, old: Opti
     }
     let mut keep = vec![false; batch.num_rows()];
     last.values().for_each(|&i| keep[i] = true);
-    let back = match old.filter(|o| o.num_rows() > 0) {
-        Some(o) => {
-            let mut back = vec![true; o.num_rows()];
-            if let Some(ord) = &order {
-                let cmp = make_comparator(column(o, ord)?.as_ref(), column(batch, ord)?.as_ref(), SortOptions::default())?;
-                for (r, t) in crate::txn::key_texts(o, &key)?.iter().enumerate() {
-                    if let Some(&i) = last.get(t.as_str()).filter(|&&i| cmp(r, i) == Ordering::Greater) {
-                        (back[r], keep[i]) = (false, false); // (the found row is newer: the table keeps it, and the views theirs)
-                    }
-                }
+    let mut back = vec![true; old.map_or(0, RecordBatch::num_rows)];
+    if let (Some(o), Some(ord)) = (old, &order) {
+        let given = column(batch, ord)?;
+        let cmp = make_comparator(&datafusion::arrow::compute::cast(&column(o, ord)?, given.data_type())?, &given, SortOptions::default())?;
+        for (r, t) in crate::txn::key_texts(o, &key)?.iter().enumerate() {
+            if let Some(&i) = last.get(t.as_str()).filter(|&&i| cmp(r, i) == Ordering::Greater) {
+                (back[r], keep[i]) = (false, false); // (the found row is newer: the table keeps it, and the views theirs)
             }
-            Some(datafusion::arrow::compute::filter_record_batch(o, &BooleanArray::from(back))?)
         }
-        None => None,
-    };
-    if let Some(marks) = batch.column_by_name("_deleted").and_then(|c| c.as_boolean_opt()) {
-        keep.iter_mut().enumerate().for_each(|(i, k)| *k &= !(marks.is_valid(i) && marks.value(i)));
     }
-    Ok((datafusion::arrow::compute::filter_record_batch(batch, &BooleanArray::from(keep))?, back))
+    Ok((keep, back))
 }
 
 fn without(b: &RecordBatch, name: &str) -> Result<RecordBatch> {

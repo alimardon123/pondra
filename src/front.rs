@@ -15,7 +15,7 @@ use futures::future::BoxFuture;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 /// What the front asks of where it runs. Asked once a statement, or once a name, never once a batch. The front runs the
 /// core passes itself (the host's own statements, the measures, DuckDB's and Snowflake's forms), so every host answers
@@ -369,7 +369,21 @@ pub async fn expand<H: Host + 'static>(host: &H, sql: &str, views: &HashMap<Stri
 /// The front. (Boxed where it is made, step 16: one copy of its body for each host, not one in each codegen unit that awaits
 /// it.)
 pub fn expand_front<'a, H: Host + 'static>(host: &'a H, sql: &'a str, views: &'a HashMap<String, String>) -> BoxFuture<'a, Result<Expanded>> {
-    Box::pin(expand_front_body(host, sql, views))
+    Box::pin(async move {
+        let Some((head, query)) = cursors_query(sql) else { return expand_front_body(host, sql, views).await };
+        let front = expand_front_body(host, query, views).await?;
+        let text = format!("{head}{}", front.text);
+        Ok(Expanded { sent: Places::of(&text, sql), text, tree: None, headings: None })
+    })
+}
+
+/// `DECLARE name CURSOR FOR` and its query, which the front reads as it reads that query sent by itself: each pass that asks what
+/// statement it has, and the text of a query that only the front can read (`FROM t SELECT a`).
+fn cursors_query(sql: &str) -> Option<(&str, &str)> {
+    static HEAD: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?is)^declare\s+(?:"[^"]+"|\w+)\s+(?:\w+\s+)*?cursor\s+(?:with(?:out)?\s+hold\s+)?for\s+"#).expect("a regex"));
+    let s = crate::text::first_word(sql); // (past a comment before it)
+    let head = s.get(..7).filter(|w| w.eq_ignore_ascii_case("declare")).and_then(|_| HEAD.find(s))?;
+    Some(sql.split_at(sql.len() - s.len() + head.end()))
 }
 
 /// The front, as `expand_front`'s box polls it:
@@ -505,6 +519,21 @@ mod tests {
             assert_eq!(crate::context::scope(expand_front(&host, sql, &views)).await?.sent, sent, "{sql}");
         }
         Ok(())
+    }
+
+    /// A cursor's query is the text after its FOR, whatever the DECLARE says before it; a DECLARE of a variable has none.
+    #[test]
+    fn a_cursors_query_is_what_its_for_names() {
+        for (sql, query) in [
+            ("DECLARE c CURSOR FOR SELECT 1", Some("SELECT 1")),
+            ("-- all\ndeclare \"a cursor for\" no scroll cursor without hold for\n  FROM t", Some("FROM t")),
+            ("DECLARE c INSENSITIVE CURSOR WITH HOLD FOR (SELECT 'cursor for') ", Some("(SELECT 'cursor for') ")),
+            ("DECLARE $day = 5", None),
+            ("SELECT 'DECLARE c CURSOR FOR SELECT 1'", None),
+        ] {
+            assert_eq!(cursors_query(sql).map(|(_, q)| q), query, "{sql}");
+            assert!(cursors_query(sql).is_none_or(|(head, q)| format!("{head}{q}") == sql));
+        }
     }
 
     /// A value written in a query comes out of the front as it went in, whichever pass rewrote it. sqlparser's own print

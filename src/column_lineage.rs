@@ -267,6 +267,8 @@ pub(crate) struct Write {
     /// An upsert's rows, which `query` reads as `excluded` beside what it names, and the columns they go to (none: the
     /// table's in order, and `excluded` has those names).
     pub excluded: Option<(String, Vec<String>)>,
+    /// A CREATE TABLE … AS's: the same text again fills another table, so what it was worked out from isn't kept.
+    pub makes: bool,
 }
 
 impl Write {
@@ -297,7 +299,7 @@ impl Write {
         }
         let planned = |v| if str::eq_ignore_ascii_case(str::trim(v), "default") { "NULL" } else { v };
         let columns: Vec<String> = values.iter().enumerate().map(|(i, v)| format!("{} AS \"__{i}\"", planned(v))).collect(); // (named apart: two may be one value)
-        Some(Write { target: target.to_string(), query: format!("SELECT {} FROM {from}", columns.join(", ")), into: into.to_vec(), excluded: None })
+        Some(Write { target: target.to_string(), query: format!("SELECT {} FROM {from}", columns.join(", ")), into: into.to_vec(), excluded: None, makes: false })
     }
 
     /// Each of its query's columns with the columns its values come from (`of_query`).
@@ -361,7 +363,7 @@ async fn says(lake: &Lake, key: &str) -> Result<u64> {
 /// `UPDATE` or a `MERGE` sets or inserts. Asked of every write, so it only looks.
 pub(crate) fn writes_of(stmt: &crate::write::Stmt) -> Vec<Write> {
     use crate::write::Stmt;
-    let filled = |target: &str, query: &str, into: &[String]| crate::text::mentions(query, "from").then(|| Write { target: target.to_string(), query: query.to_string(), into: into.to_vec(), excluded: None });
+    let filled = |target: &str, query: &str, into: &[String]| crate::text::mentions(query, "from").then(|| Write { target: target.to_string(), query: query.to_string(), into: into.to_vec(), excluded: None, makes: false });
     match stmt {
         Stmt::Insert(t, q) => filled(t, q, &[]).into_iter().collect(),
         Stmt::InsertInto(t, cols, q) => filled(t, q, cols).into_iter().collect(),
@@ -417,7 +419,7 @@ pub(crate) async fn note(app: &crate::app::App, w: Write, scope: &crate::rights:
     let Ok(Some(meta)) = app.lake.cat.meta(&table_key(&w.target)).await else { return };
     // (one that names a session's temporary table or view reads the session's, not the lake's of that name)
     let own = w.texts().any(crate::temp::mentioned);
-    let key = (!own).then(|| w.key(scope));
+    let key = (!own && !w.makes).then(|| w.key(scope));
     let known = key.and_then(|k| noted.fed.lock().unwrap_or_else(|e| e.into_inner()).get(&k).cloned());
     let known = match known {
         Some(k) if k.stands(&app.lake).await => Some(k.columns),
@@ -427,7 +429,7 @@ pub(crate) async fn note(app: &crate::app::App, w: Write, scope: &crate::rights:
         Some(fed) => fed,
         None => {
             // (read before the plan: a change in between is seen the next time)
-            let reads = if own { None } else { w.reads(&app.lake, scope).await.ok().flatten() };
+            let reads = if key.is_some() { w.reads(&app.lake, scope).await.ok().flatten() } else { None };
             // (one that doesn't plan here is kept as filling nothing: a door's same statement, many times a second, isn't
             // planned each time)
             let fed = match w.origins(&app.lake, &meta, scope).await {
@@ -462,7 +464,7 @@ fn made_by(stmt: &crate::write::Stmt) -> Option<Write> {
     let crate::write::Stmt::Create(c) = stmt else { return None };
     let query = c.query.as_ref()?.to_string();
     let into = c.columns.iter().map(|c| c.name.value.clone()).collect();
-    crate::text::mentions(&query, "from").then(|| Write { target: crate::text::object(&c.name), query, into, excluded: None })
+    crate::text::mentions(&query, "from").then(|| Write { target: crate::text::object(&c.name), query, into, excluded: None, makes: true })
 }
 
 /// `columns` (a query's) as the target's columns each fills, a column's own values left out (`UPDATE t SET n = n + 1`).
@@ -651,7 +653,7 @@ mod tests {
         assert_eq!(of(&["n"], &["s.n"]).unwrap(), "SELECT s.n AS \"__0\" FROM \"t\"", "another table's column of its name");
         let inserted = |value: &str| Write::of_values("t", &["n".into()], &[value.into()], "s", &[]).is_some();
         assert!(inserted("n") && inserted("s.n") && !inserted("7"), "a MERGE's INSERT reads its source alone");
-        let key = |q: &str| Write { target: "t".into(), query: q.into(), into: vec![], excluded: None }.key(&crate::auth::Principal::node().scope);
+        let key = |q: &str| Write { target: "t".into(), query: q.into(), into: vec![], excluded: None, makes: false }.key(&crate::auth::Principal::node().scope);
         assert_eq!(key("SELECT price * 7, 'a' FROM t"), key("SELECT  price * 19, 'b' FROM t"), "its numbers and strings aside");
         assert_ne!(key("SELECT price FROM t"), key("SELECT cost FROM t"));
     }

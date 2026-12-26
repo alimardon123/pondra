@@ -81,7 +81,7 @@ fn declare(s: &str) -> Option<Result<Cmd>> {
     let Some(f) = FOR.captures(&c[3]) else { return Some(Err(syntax(&c[3]))) };
     let query = f[2].trim().to_string();
     let first = crate::text::first_word(&query).split_whitespace().next().unwrap_or_default().to_uppercase();
-    if !(["SELECT", "WITH", "VALUES", "TABLE"].contains(&first.as_str()) || query.starts_with('(')) {
+    if !(["SELECT", "WITH", "VALUES", "TABLE", "FROM", "PIVOT", "UNPIVOT"].contains(&first.as_str()) || query.starts_with('(')) {
         return Some(Err(coded("42601", "DECLARE … FOR takes a query: SELECT, WITH, VALUES or TABLE")));
     }
     let hold = f.get(1).is_some_and(|h| h.as_str().eq_ignore_ascii_case("with"));

@@ -196,7 +196,8 @@ SELECT * FROM totals ORDER BY user;
 ### Latest by event time: `SEQUENCE BY`
 
 On a keyed table, `SEQUENCE BY` makes the row with the latest event time current, not the last one to
-arrive. A late row doesn't replace a newer one.
+arrive. A late row doesn't replace a newer one, inside a transaction too, and one older than a deleted
+row doesn't bring its key back.
 
 ```sql
 -- Each vehicle has one current position

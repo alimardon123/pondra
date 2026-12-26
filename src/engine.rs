@@ -892,11 +892,9 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
     let asked = stmt.as_ref().ok().filter(|_| crate::outer_totals::wanted(sql)).and_then(|s| {
         crate::outer_totals::asked(s, &|name: &str| state.aggregate_functions().get(name).map(|f| f.name().to_string()))
     });
-    let grouped = stmt.as_ref().ok().filter(|_| crate::whole_groups::wanted(sql)).and_then(crate::whole_groups::whole);
-    let planned = match (stmt, grouped) {
-        (Ok(stmt), Some(grouped)) => Box::pin(grouped.planned(state, stmt)).await,
-        (Ok(stmt), None) => state.statement_to_plan(stmt).await,
-        (Err(e), _) => Err(e),
+    let planned = match stmt {
+        Ok(stmt) => Box::pin(crate::whole_groups::planned(state, stmt, sql)).await,
+        Err(e) => Err(e),
     };
     let planned = match planned {
         // (only once it is refused, so a VALUES whose rows agree costs nothing for it)
@@ -935,7 +933,9 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
         Err(refused) if crate::true_keys::ungrouped(&refused.to_string()) => {
             let mut told = state.clone();
             told.register_relation_planner(Arc::new(crate::true_keys::Keyed::of(sql)))?;
-            Box::pin(told.statement_to_plan(whole(read().0)??)).await.map_err(|_| refused) // (the first refusal is the one given)
+            // (the first refusal is the one given, but for what a key beside a ROLLUP is refused as)
+            let planned = Box::pin(crate::whole_groups::planned(&told, whole(read().0)??, sql)).await;
+            planned.map_err(|e| if e.to_string().contains(crate::whole_groups::TOLD) { e } else { refused })
         }
         // (a quoted number where a number belongs, `round(x, '2')`: written as a number, and planned once more: `quoted_numbers`)
         Err(refused) if crate::quoted_numbers::wanted(sql) => {

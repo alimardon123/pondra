@@ -65,6 +65,33 @@ SELECT c.id, c.name, sum(o.amount) AS n FROM tk_c c LEFT JOIN tk_o o ON c.id = o
 2 y 17
 3 x NULL
 
+# (in a transaction that has changed the table's rows too)
+statement ok
+BEGIN
+
+statement ok
+UPDATE tk_c SET name = 'z' WHERE id = 1
+
+statement ok
+INSERT INTO tk_c VALUES (4, 'w')
+
+query ITI
+SELECT c.id, c.name, sum(o.amount) AS n FROM tk_c c LEFT JOIN tk_o o ON c.id = o.cid GROUP BY c.id ORDER BY c.id
+----
+1 z 19
+2 y 17
+3 x NULL
+4 w NULL
+
+query IT
+SELECT id, name FROM tk_c GROUP BY id HAVING id > 2 ORDER BY id
+----
+3 x
+4 w
+
+statement ok
+ROLLBACK
+
 query IT
 SELECT DISTINCT c.id, o.status FROM tk_c c JOIN tk_o o ON c.id = o.cid ORDER BY c.id, o.status
 ----
@@ -422,6 +449,13 @@ statement error 42803 must appear in the GROUP BY clause
 SELECT o.cid, o.amount FROM wg_o o GROUP BY o.cid, ROLLUP (o.status)
 
 # (with a column in neither, a column of the sets that the key tells is refused: Postgres 16 rolls it up)
+statement error 0A000 name every column of the SELECT in the GROUP BY
+SELECT id, n, c, count(*) FROM wg_t GROUP BY id, ROLLUP (c)
+
+# (from files too: there the totals' rows gave c its row's value, where a rolled-up one is NULL)
+statement ok
+CHECKPOINT
+
 statement error 0A000 name every column of the SELECT in the GROUP BY
 SELECT id, n, c, count(*) FROM wg_t GROUP BY id, ROLLUP (c)
 

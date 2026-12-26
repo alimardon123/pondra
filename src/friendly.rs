@@ -5541,8 +5541,8 @@ pub async fn summarize<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> R
 
 /// A query whose text holds a higher-order function's `x -> …`, as a statement whose lambdas are
 /// lambdas. SQL's text keeps them as `->` everywhere (the generic dialect reads that as JSON's
-/// arrow, which `->` elsewhere still is), so such a query is planned from this tree (`engine::sql`),
-/// the same way on every node. Read from `tree`, the query's parse, where its caller hands one down (a door's query:
+/// arrow, which `->` elsewhere still is), so such a query, an EXPLAIN's and a PREPARE's too, is planned from this tree
+/// (`engine::sql`), the same way on every node. Read from `tree`, the query's parse, where its caller hands one down (a door's query:
 /// `engine::planned_from`), else from its text's. None for any other text.
 pub fn lambdas(sql: &str, tree: Option<&crate::context::Parsed>) -> Option<datafusion::sql::parser::Statement> {
     if !sql.contains("->") {
@@ -5552,7 +5552,7 @@ pub fn lambdas(sql: &str, tree: Option<&crate::context::Parsed>) -> Option<dataf
         Some(tree) => (**tree).as_ref().ok()?.clone(), // (its own copy of the parse handed down)
         None => crate::parsed::generic(sql).ok()?, // (the statement's kept parse, its own copy)
     };
-    let [stmt @ Statement::Query(_)] = stmts.as_mut_slice() else { return None };
+    let [stmt @ (Statement::Query(_) | Statement::Explain { .. } | Statement::Prepare { .. })] = stmts.as_mut_slice() else { return None };
     let mut found = false;
     let _ = crate::walk::visit_expressions_mut(stmt, |e| {
         let mut with_index = None;

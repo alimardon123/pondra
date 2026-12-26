@@ -1,0 +1,155 @@
+# A lambda wherever an expression may stand: a write, a WHERE, a join's ON, an ORDER BY, a window, over files, under EXPLAIN and PREPARE.
+statement ok
+CREATE TABLE lam_t (id INT, l INT[])
+
+statement ok
+INSERT INTO lam_t VALUES (1, ARRAY[1, 2]), (2, ARRAY[3])
+
+statement ok
+INSERT INTO lam_t SELECT id + 10, list_transform(l, x -> x + 1) FROM lam_t
+
+statement ok
+UPDATE lam_t SET l = list_transform(l, x -> x * 10) WHERE id < 10
+
+statement ok
+DELETE FROM lam_t WHERE list_any_match(l, x -> x > 25)
+
+statement ok
+UPDATE lam_t SET l = list_transform(l, x -> x + 1) WHERE id = 1
+
+query IT
+SELECT id, list_transform(l, x -> x + id) AS l FROM lam_t WHERE list_transform(l, x -> x)[1] > 2 ORDER BY id
+----
+1 [12, 22]
+12 [16]
+
+query I
+SELECT id FROM lam_t WHERE id IN (SELECT id FROM lam_t WHERE list_any_match(l, x -> x > 1)) ORDER BY id
+----
+1
+11
+12
+
+query I
+SELECT id FROM lam_t WHERE len(list_filter(l, x -> x > id)) > 0 ORDER BY id
+----
+1
+
+query I
+SELECT id FROM lam_t ORDER BY list_transform(l, x -> -x), id LIMIT 2
+----
+1
+12
+
+query I
+SELECT id FROM lam_t ORDER BY list_transform(l, x -> x + id) DESC
+----
+12
+11
+1
+
+query II
+SELECT id, row_number() OVER (ORDER BY list_transform(l, x -> -x)) AS n FROM lam_t ORDER BY id
+----
+1 1
+11 3
+12 2
+
+query II
+SELECT a.id, b.id AS other FROM lam_t a LEFT JOIN lam_t b ON list_any_match(a.l, x -> x = b.id) ORDER BY a.id, b.id
+----
+1 11
+11 NULL
+12 NULL
+
+query II
+SELECT a.id, b.id AS other FROM lam_t a LEFT JOIN lam_t b ON list_any_match(a.l, x -> x > b.id + 1) ORDER BY a.id, b.id
+----
+1 1
+1 11
+1 12
+11 1
+12 1
+
+query II
+SELECT a.id, b.id AS other FROM lam_t a FULL JOIN lam_t b ON list_any_match(a.l, x -> list_any_match(b.l, y -> y = x + 1)) ORDER BY a.id, b.id
+----
+1 NULL
+11 11
+11 12
+12 NULL
+NULL 1
+
+query IT
+SELECT id, list_transform(l, x -> list_transform(l, y -> x * y + id)) AS l FROM lam_t WHERE id = 11
+----
+11 [[15, 17], [17, 20]]
+
+query TI
+SELECT list_transform(l, x -> x % 2) AS k, count(*) AS n FROM lam_t GROUP BY 1 ORDER BY 1
+----
+[0] 1
+[0, 1] 1
+[1, 1] 1
+
+query I
+SELECT sum(id) FILTER (WHERE list_any_match(l, x -> x = 4)) AS s FROM lam_t
+----
+12
+
+statement ok
+CREATE TABLE lam_k (id INT PRIMARY KEY, l INT[], n INT)
+
+statement ok
+INSERT INTO lam_k VALUES (1, ARRAY[1, 2], 5), (2, ARRAY[3], 6), (3, ARRAY[4, 5], 7)
+
+statement ok
+UPDATE lam_k SET l = ARRAY[7] WHERE id = 1
+
+query II
+SELECT id, n FROM lam_k WHERE list_any_match(l, x -> x > n) ORDER BY id
+----
+1 5
+
+query T
+SELECT id FROM lam_k WHERE list_any_match(l, x -> x + 1 > n) AND n > 5 ORDER BY id
+----
+
+statement ok
+CHECKPOINT
+
+query II
+SELECT id, n FROM lam_k WHERE list_any_match(l, x -> x > n) ORDER BY id
+----
+1 5
+
+query I
+SELECT id FROM lam_t WHERE list_any_match(l, x -> x > 1) ORDER BY list_transform(l, x -> -x), id
+----
+1
+12
+11
+
+statement ok
+PREPARE lam_p (INT) AS SELECT id, list_transform(l, x -> x + $1) AS l FROM lam_t WHERE list_any_match(l, x -> x > $1) ORDER BY id
+
+query IT
+EXECUTE lam_p(3)
+----
+1 [14, 24]
+12 [7]
+
+statement ok
+DEALLOCATE lam_p
+
+statement ok
+EXPLAIN SELECT id, list_transform(l, x -> x + 1) FROM lam_t WHERE list_any_match(l, x -> x > 1)
+
+statement error 22003
+SELECT list_transform([1, 2], x -> 9223372036854775807 + x)
+
+statement ok
+DROP TABLE lam_t
+
+statement ok
+DROP TABLE lam_k

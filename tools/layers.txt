@@ -307,6 +307,7 @@ decimal_text engine
 moment_text engine
 decimal_sums engine
 undecided engine
+whole_calls engine
 optimize engine
 or_ranges engine
 page_records engine
