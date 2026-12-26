@@ -56,8 +56,8 @@
   {"of": "expr", "py": "str", "hand": "the .str namespace (an accessor, not a verb)"},
   {"of": "expr", "py": "dt", "hand": "the .dt namespace (an accessor, not a verb)"},
 
-  {"of": "str", "py": "to_lowercase", "sql": "lower({x})"},
-  {"of": "str", "py": "to_uppercase", "sql": "upper({x})"},
+  {"of": "str", "py": "to_lowercase", "js": "toLowerCase", "sql": "lower({x})"},
+  {"of": "str", "py": "to_uppercase", "js": "toUpperCase", "sql": "upper({x})"},
   {"of": "str", "py": "len_chars", "sql": "character_length({x})"},
   {"of": "str", "py": "len_bytes", "sql": "octet_length({x})"},
   {"of": "str", "py": "contains", "hand": "a regular expression (regexp_like), or with literal a plain substring (strpos)"},

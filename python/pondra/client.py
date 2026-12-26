@@ -297,6 +297,8 @@ def _commit(folder):
 
 
 class Pondra:
+    position = None  # where a subscription resumes (None: no mark yet)
+
     def __init__(self, url="http://127.0.0.1:8080", token=None, producer=None, timeout=300, headers=None, job=None, echo=True, user=None, password=None, ca=None, retry_secs=60):
         """`url`: a node, or several (a list, or separated by commas): any of a cluster's nodes
         answers, and a node that goes away or turns work away (stopping, or a leader cut off from
