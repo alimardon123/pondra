@@ -1,0 +1,204 @@
+# A whole table, a DESCRIBE, a SUMMARIZE as a query
+# TABLE t: Postgres's short form of SELECT * FROM t, wherever a query may stand
+statement ok
+CREATE TABLE wq (a INT, t TEXT)
+
+statement ok
+INSERT INTO wq VALUES (1, 'x'), (2, 'y'), (3, NULL)
+
+query IT
+TABLE wq
+----
+1 x
+2 y
+3 NULL
+
+query IT
+TABLE wq ORDER BY a DESC LIMIT 1
+----
+3 NULL
+
+query TT
+TABLE wq LIMIT 1 OFFSET 5
+----
+
+query IT
+SELECT 0 AS a, 'z' AS t UNION ALL TABLE wq ORDER BY a LIMIT 2
+----
+0 z
+1 x
+
+query IT
+WITH w AS (TABLE wq) TABLE w ORDER BY a LIMIT 2
+----
+1 x
+2 y
+
+query I
+SELECT count(*) FROM (TABLE wq) x WHERE a IN (SELECT a FROM (TABLE wq) y WHERE t IS NOT NULL) AND EXISTS (TABLE wq)
+----
+2
+
+statement ok
+CREATE TABLE wq2 AS TABLE wq
+
+statement ok
+INSERT INTO wq2 TABLE wq
+
+statement ok
+INSERT INTO wq2 (t, a) SELECT t, a FROM (TABLE wq) q
+
+query II
+SELECT count(*), count(t) FROM wq2
+----
+9 6
+
+statement ok
+CREATE VIEW wqv AS TABLE wq
+
+statement ok
+CREATE MATERIALIZED VIEW wqm AS TABLE wq
+
+statement ok
+INSERT INTO wq VALUES (4, 'w')
+
+query IT
+TABLE wqv ORDER BY a
+----
+1 x
+2 y
+3 NULL
+4 w
+
+query IT
+TABLE wqm ORDER BY a
+----
+1 x
+2 y
+3 NULL
+4 w
+
+query IT
+(TABLE wq) EXCEPT (TABLE wq2) ORDER BY 1
+----
+4 w
+
+statement error 42P01
+TABLE nosuch
+
+# FROM t with no SELECT is all of t (DuckDB), after a WITH too
+statement ok
+CREATE TABLE fo (a INT, c INT)
+
+statement ok
+INSERT INTO fo VALUES (1, 10), (2, 20)
+
+query I
+WITH w AS (SELECT a + 1 AS b FROM fo) FROM w
+----
+2
+3
+
+query I
+WITH w AS (SELECT a + 1 AS b FROM fo) FROM w SELECT b
+----
+2
+3
+
+query I
+WITH w AS (SELECT a + 1 AS b FROM fo) FROM w WHERE b > 2
+----
+3
+
+query III
+WITH w AS (FROM fo), z AS (SELECT 1) FROM w, z
+----
+1 10 1
+2 20 1
+
+statement ok
+CREATE TABLE o AS WITH w AS (SELECT a + 1 AS b FROM fo) FROM w
+
+query I
+SELECT * FROM o
+----
+2
+3
+
+statement ok
+INSERT INTO o WITH w AS (SELECT a + 1 AS b FROM fo) FROM w
+
+query I
+SELECT * FROM o
+----
+2
+3
+2
+3
+
+statement ok
+CREATE FUNCTION g() RETURNS TABLE (a INT, c INT) RETURN FROM fo
+
+query II
+SELECT * FROM g()
+----
+1 10
+2 20
+
+query IIII
+WITH w AS (FROM fo) FROM w, w x WHERE w.a = x.a ORDER BY w.a
+----
+1 10 1 10
+2 20 2 20
+
+query II
+SELECT * FROM (WITH w AS (FROM fo) FROM w) q ORDER BY a
+----
+1 10
+2 20
+
+# A DESCRIBE, a SUMMARIZE or a SHOW TABLES as the rows of a FROM or of a WITH (DuckDB)
+query TT
+SELECT column_name, column_type FROM (DESCRIBE wq) ORDER BY column_name
+----
+a integer
+t text
+
+query TT
+SELECT d.column_name, d.column_type FROM (DESCRIBE SELECT a + 1 AS b, t FROM wq) d ORDER BY 1 DESC
+----
+t text
+b bigint
+
+query TTTI
+SELECT column_name, min, max, count FROM (SUMMARIZE wq) ORDER BY column_name
+----
+a 1 4 4
+t w y 4
+
+query I
+SELECT count(*) FROM (SUMMARIZE SELECT a FROM wq WHERE a > 1) s JOIN (DESCRIBE wq) d ON s.column_name = d.column_name
+----
+1
+
+query T
+SELECT name FROM (SHOW TABLES) WHERE name LIKE 'wq%' ORDER BY name
+----
+wq
+wq2
+wqm
+wqv
+
+statement ok
+CREATE TABLE wqd AS SELECT * FROM (DESCRIBE wq)
+
+query T
+SELECT column_name FROM wqd ORDER BY 1
+----
+a
+t
+
+query I
+WITH d AS (DESCRIBE wq) SELECT count(*) FROM d
+----
+2
