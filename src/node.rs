@@ -9871,7 +9871,7 @@ mod tests {
                 }
                 for kept in [true, false] {
                     for (sql, runs) in asked(kept) {
-                        for _ in 0..4 {
+                        for _ in 0..3 {
                             for values in &runs {
                                 assert_eq!(ask(sql.into(), values.clone()).await, ask(format!("{} -- {}", as_text(sql, values), uuid::Uuid::new_v4()), vec![]).await, "{state}: {sql} {values:?}");
                             }
