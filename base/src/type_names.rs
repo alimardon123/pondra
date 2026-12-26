@@ -240,6 +240,12 @@ pub fn named(t: &str) -> String { crate::answer::dtype(t).map_or_else(|_| t.to_s
 /// (`of_field`).
 pub const MARK: &str = "pg_type";
 
+/// What `f`'s metadata tells of its values' type beside the Arrow type, for a column that holds the same values: its mark, and
+/// the name Arrow knows it by (`column_types::EXTENSION`), which go out together in an answer.
+pub fn kind(f: &datafusion::arrow::datatypes::Field) -> std::collections::HashMap<String, String> {
+    f.metadata().iter().filter(|(k, _)| *k == MARK || k.starts_with("ARROW:extension:")).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
 /// A column's one name in an answer's header (`answer::typed`'s `sql`, an agent answer's `type`): its column type's, as
 /// `declared` says it, when the field is marked with one (`MARK`); else its Arrow type's (`name`).
 pub fn of_field(f: &datafusion::arrow::datatypes::Field) -> String {

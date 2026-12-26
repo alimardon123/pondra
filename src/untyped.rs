@@ -437,7 +437,7 @@ fn takes(t: &DataType) -> bool {
 }
 
 /// The text of a bare one.
-fn bare(e: &Expr) -> Option<&str> {
+pub(crate) fn bare(e: &Expr) -> Option<&str> {
     match e {
         Expr::Literal(ScalarValue::Utf8(Some(s)), _) => Some(s),
         _ => None,
@@ -445,7 +445,7 @@ fn bare(e: &Expr) -> Option<&str> {
 }
 
 /// What a UNION's branch writes as its column `i`, under the name it gives it.
-fn written(p: &LogicalPlan, i: usize) -> Option<&Expr> {
+pub(crate) fn written(p: &LogicalPlan, i: usize) -> Option<&Expr> {
     let LogicalPlan::Projection(p) = p else { return None };
     match p.expr.get(i)? {
         Expr::Alias(a) => Some(a.expr.as_ref()),

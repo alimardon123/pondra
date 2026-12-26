@@ -19,13 +19,15 @@
 //! client names ends after `PONDRA_SESSION_IDLE_SECS` (3600); a Postgres connection's lasts as long as its
 //! connection, and a script's as the script does (`idles`).
 use crate::ddl::Ddl;
-use crate::text::mentions;
+use crate::text::{mentions, TEMP, TEMP_FIRST};
 use crate::app::App;
 use crate::store::TableMeta;
 use crate::write::Stmt;
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, RecordBatch, TimestampMicrosecondArray};
 use datafusion::arrow::datatypes::{DataType, Int64Type, TimeUnit};
+use datafusion::catalog::{CatalogProvider, MemorySchemaProvider, SchemaProvider, TableProvider};
+use datafusion::common::TableReference;
 use datafusion::datasource::MemTable;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast;
@@ -123,7 +125,7 @@ pub const SENT: &str = "#sent";
 /// The current session's temporary tables (name, definition) and views (name, SQL), as Postgres's
 /// catalog lists them (`pg_catalog.rs`).
 pub fn listed() -> (Vec<(String, TableMeta)>, Vec<(String, String)>) {
-    let Some(n) = here() else { return Default::default() };
+    let Some(n) = here().filter(|_| !put_aside()) else { return Default::default() };
     let all = n.at.all.lock().unwrap();
     let Some(x) = all.get(&n.name) else { return Default::default() };
     (x.tables.iter().map(|(n, t)| (n.clone(), t.meta.clone())).collect(), x.views.iter().map(|(n, v)| (n.clone(), v.clone())).collect())
@@ -513,7 +515,16 @@ fn calls(text: &str, f: &str) -> bool {
 }
 
 /// Does `sql` read one of this session's temporary tables or views?
-pub fn mentioned(sql: &str) -> bool { mine(|x| Some(x.tables.keys().chain(x.views.keys()).any(|t| mentions(sql, t)))).unwrap_or(false) }
+pub fn mentioned(sql: &str) -> bool { !put_aside() && mine(|x| Some(x.tables.keys().chain(x.views.keys()).any(|t| mentions(sql, t)))).unwrap_or(false) }
+
+/// Does the query `sql` read one of them (`meant`)? `public.t`, and a column of its name, are none. (A match's tables are in its
+/// text's spec, which the parse doesn't say: there any word is one.)
+fn reads(sql: &str) -> bool {
+    mentioned(sql) && match crate::mentioned::Mentioned::of_text(sql, true) {
+        Some(m) if !m.functions.contains("pondra_match") => m.tables.iter().any(|t| meant(t).is_some()),
+        _ => true,
+    }
+}
 
 fn has(session: &str, name: &str, table: bool) -> bool {
     let Some(n) = here() else { return false };
@@ -544,6 +555,137 @@ pub fn own(stmt: &Stmt) -> bool {
     }
 }
 
+/// Is `name` one of the current session's own: a temporary table or view, or a table that its request sent?
+pub fn holds(name: &str) -> bool {
+    !put_aside() && (mine(|x| Some(x.tables.contains_key(name) || x.views.contains_key(name))).unwrap_or(false) || crate::query::SENT.try_with(|t| t.iter().any(|(n, _)| n == name)).unwrap_or(false))
+}
+
+/// The lake's table or view `name` as a statement of the session's says it: `public.t` where the session has a `t` of its own.
+pub fn beside(name: &str) -> String {
+    match !name.contains('.') && holds(name) {
+        true => format!("{}.{name}", crate::text::PUBLIC),
+        false => name.to_string(),
+    }
+}
+
+/// The one of the session's own that a statement of its reads by the name `r`, if there is one: `t`, for which Postgres looks in
+/// `pg_temp` before the search path, or `pg_temp.t`. (`public.t` is the lake's.)
+pub fn meant(r: &TableReference) -> Option<&str> { r.schema().is_none_or(|s| s == TEMP).then(|| r.table()).filter(|n| holds(n)) }
+
+/// Where a statement that names one of the session's own looks for a name with no schema: among them, then in public.
+#[derive(Debug)]
+struct First {
+    own: Arc<dyn SchemaProvider>,
+    public: Arc<dyn SchemaProvider>,
+}
+
+#[async_trait::async_trait]
+impl SchemaProvider for First {
+    fn table_names(&self) -> Vec<String> { self.own.table_names().into_iter().chain(self.public.table_names()).collect::<std::collections::BTreeSet<_>>().into_iter().collect() }
+
+    async fn table(&self, name: &str) -> datafusion::common::Result<Option<Arc<dyn TableProvider>>> {
+        match self.own.table(name).await? {
+            Some(t) => Ok(Some(t)),
+            None => self.public.table(name).await,
+        }
+    }
+
+    fn register_table(&self, name: String, table: Arc<dyn TableProvider>) -> datafusion::common::Result<Option<Arc<dyn TableProvider>>> { self.own.register_table(name, table) }
+
+    // (the lake's of the name stays where it is, read as `public.t`)
+    fn deregister_table(&self, name: &str) -> datafusion::common::Result<Option<Arc<dyn TableProvider>>> { self.own.deregister_table(name) }
+
+    fn table_exist(&self, name: &str) -> bool { self.own.table_exist(name) || self.public.table_exist(name) }
+}
+
+/// From here on a name with no schema in `ctx` is one of the session's own first (`First`), whatever is registered by one too: once
+/// the lake's views are planned (`lake`: its catalog), whose names are the lake's. `pg_temp.t` is one of the session's own by name.
+pub fn first(ctx: &SessionContext, lake: &Arc<dyn CatalogProvider>) -> Result<()> {
+    let own: Arc<dyn SchemaProvider> = Arc::new(MemorySchemaProvider::new());
+    let public = lake.schema(crate::text::PUBLIC).context("the lake's public schema")?;
+    lake.register_schema(TEMP, own.clone())?;
+    lake.register_schema(TEMP_FIRST, Arc::new(First { own, public }))?;
+    ctx.state_ref().write().config_mut().options_mut().catalog.default_schema = TEMP_FIRST.into();
+    Ok(())
+}
+
+/// The schema that a table's name alone is in, in a statement planned in `state`: `pg_temp` for one of the session's own (`first`).
+pub fn schema_naming(state: &datafusion::execution::SessionState, name: &str) -> &'static str {
+    let at = &state.config_options().catalog;
+    let own = at.default_schema == TEMP_FIRST && state.catalog_list().catalog(&at.default_catalog).and_then(|c| c.schema(TEMP)).is_some_and(|s| s.table_exist(name));
+    if own { TEMP } else { crate::text::PUBLIC }
+}
+
+/// The name of one of the session's own without the schema it may be said with: `t` of `pg_temp.t`.
+pub fn bare(name: &str) -> &str { name.strip_prefix(TEMP).and_then(|n| n.strip_prefix('.')).unwrap_or(name) }
+
+/// The look of `tree_pass`: a text that may say Postgres's schema of temporary tables.
+pub(crate) fn pass() -> crate::passes::Pass {
+    crate::passes::Pass { name: "temp.schema", order: 42, words: vec![TEMP], marks: vec![], literals: false, run: crate::passes::Run::Wants(|sql| crate::text::contains_ci(sql, TEMP)) }
+}
+
+/// Before every pass that asks what a statement's table is.
+pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "temp.placed", order: 4, looks: &["temp.schema"], run: tree } }
+
+fn tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [ast::Statement], _: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
+    let changed = stmts.iter_mut().fold(false, |any, s| placed(s) | any);
+    Box::pin(std::future::ready(Ok(changed)))
+}
+
+/// Writes a table or view that `stmt` makes, writes or drops as one of the session's own, `pg_temp.t`, by its name alone, as they are
+/// kept here; one made so is temporary, as in Postgres. (A query's `pg_temp.t` stays: `first`.) Whether it wrote one.
+fn placed(stmt: &mut ast::Statement) -> bool {
+    use ast::{CopySource, FromTable, ObjectName, ObjectType, Statement, TableFactor, TableObject};
+    let mut any = false;
+    let mut name = |n: &mut ObjectName, made: bool| {
+        let own = matches!(crate::star_names::parts(n).as_deref(), Some([schema, t]) if schema == TEMP && (made || holds(t)));
+        if own {
+            n.0.remove(0);
+        }
+        any |= own;
+        own
+    };
+    let mut table = |t: &mut TableFactor| match t {
+        TableFactor::Table { name: n, .. } => name(n, false),
+        _ => false,
+    };
+    match stmt {
+        Statement::CreateTable(c) => c.temporary |= name(&mut c.name, true),
+        Statement::CreateView(v) if !v.materialized => v.temporary |= name(&mut v.name, true),
+        Statement::Insert(i) => {
+            if let TableObject::TableName(n) = &mut i.table {
+                name(n, false);
+            }
+        }
+        Statement::Update(u) => {
+            table(&mut u.table.relation);
+        }
+        Statement::Delete(d) => {
+            let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) = &mut d.from;
+            from.iter_mut().for_each(|t| {
+                table(&mut t.relation);
+            });
+        }
+        Statement::Merge(m) => {
+            table(&mut m.table);
+        }
+        Statement::Drop { object_type: ObjectType::Table | ObjectType::View, names, .. } => names.iter_mut().for_each(|n| {
+            name(n, false);
+        }),
+        Statement::Truncate(t) => t.table_names.iter_mut().for_each(|t| {
+            name(&mut t.name, false);
+        }),
+        Statement::Copy { source: CopySource::Table { table_name, .. }, .. } => {
+            name(table_name, false);
+        }
+        _ => {}
+    }
+    any
+}
+
+/// The query of the current session's temporary view `name`, if there is one.
+pub fn view(name: &str) -> Option<String> { if put_aside() { None } else { mine(|x| x.views.get(bare(name)).cloned()) } }
+
 /// The columns of the current session's temporary table `name`, with the SQL type each holds as text, if there is one
 /// (a node's `Host::relation`, in host.rs, reads them before a lake table of the name: a temporary table shadows it).
 /// Without a keyed one's delete markers, as `*` reads it.
@@ -552,21 +694,21 @@ pub fn columns_of(name: &str) -> Option<Vec<(String, Option<String>)>> {
 }
 
 /// What `read` reads of the current session's temporary table `name`, if there is one: its entry is as a lake table's.
-pub fn entry<T>(name: &str, read: impl FnOnce(&TableMeta) -> T) -> Option<T> { peek(&current()?, |x| x.tables.get(name).map(|t| read(&t.meta))) }
+pub fn entry<T>(name: &str, read: impl FnOnce(&TableMeta) -> T) -> Option<T> { peek(&current()?, |x| x.tables.get(bare(name)).map(|t| read(&t.meta))) }
 
 /// The rules of the current session's temporary table `name`: its columns and checks.
 #[cfg(feature = "doors")]
 pub fn rules_of(name: &str) -> Result<Arc<crate::rules::Table>> {
-    peek(&current().context(NO_SESSION)?, |x| x.tables.get(name).map(|t| t.rules.clone())).with_context(|| format!("no temporary table {name}"))
+    peek(&current().context(NO_SESSION)?, |x| x.tables.get(bare(name)).map(|t| t.rules.clone())).with_context(|| format!("no temporary table {name}"))
 }
 
 /// Do rows put into the current session's temporary table `name` outlive the transaction its client began, a ROLLBACK too? Not in one whose
 /// ON COMMIT empties or drops it at either end (`Sessions::at_end`).
 #[cfg(feature = "doors")]
-pub fn outlives_rollback(name: &str) -> bool { crate::txn::begun() && current().and_then(|s| peek(&s, |x| x.tables.get(name).map(|t| t.on_commit.is_none()))).unwrap_or(false) }
+pub fn outlives_rollback(name: &str) -> bool { crate::txn::begun() && current().and_then(|s| peek(&s, |x| x.tables.get(bare(name)).map(|t| t.on_commit.is_none()))).unwrap_or(false) }
 
-/// The session's temporary tables that are `named`, as tables of `ctx` (over the lake's of the same
-/// name), with their system columns if `sys` (the statement names one: `query::session_reading`). A keyed table's
+/// The session's temporary tables that are `named`, as tables of `ctx` (`first`; a listing's stand over the lake's of the
+/// same name), with their system columns if `sys` (the statement names one: `query::session_reading`). A keyed table's
 /// `_deleted` (`TableMeta::marker`) only if `deleted` (the statement names it), as a lake table's is read (`query::named`):
 /// `SELECT *` shows the table's own columns.
 pub fn register(ctx: &SessionContext, named: impl Fn(&str) -> bool, sys: bool, deleted: bool) -> Result<()> {
@@ -584,14 +726,17 @@ pub fn register(ctx: &SessionContext, named: impl Fn(&str) -> bool, sys: bool, d
     Ok(())
 }
 
-/// The session's temporary table `name`, if it has one, as `as_name` in `ctx`, with its system columns: a MERGE's target
-/// (`query::TARGET`), over a lake table of its name.
+/// The session's temporary table `pg_temp.name`, as `as_name` in `ctx`, with its system columns: a MERGE's target
+/// (`query::TARGET`). Nothing for a table of the lake.
 pub fn register_as(ctx: &SessionContext, name: &str, as_name: &str) -> Result<()> {
-    let Some(n) = here() else { return Ok(()) };
+    let (own, Some(n)) = (bare(name), here()) else { return Ok(()) };
+    if own == name {
+        return Ok(());
+    }
     let mut all = n.at.all.lock().unwrap();
     let Some(x) = all.get_mut(&n.name) else { return Ok(()) };
     x.used = Some(Instant::now());
-    let Some(t) = x.tables.get(name) else { return Ok(()) };
+    let Some(t) = x.tables.get(own) else { return Ok(()) };
     let keep: Vec<usize> = (0..t.meta.columns().len() + crate::text::NAMES.len()).collect();
     let rows = t.rows.iter().map(|b| b.project(&keep)).collect::<Result<Vec<_>, _>>()?;
     ctx.deregister_table(as_name)?;
@@ -683,7 +828,7 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
         Stmt::Ddl(d) => {
             for d in d {
                 if let Ddl::CreateView { name, sql, .. } | Ddl::CreateMaterialized { name, sql, .. } = d {
-                    ensure!(!mentioned(sql), crate::codes::coded("42P16", format!("view {name} reads a temporary table or view, which ends with the session: CREATE TEMP VIEW {name} …")));
+                    ensure!(!reads(sql), crate::codes::coded("42P16", format!("view {name} reads a temporary table or view, which ends with the session: CREATE TEMP VIEW {name} …")));
                     if let Some(f) = called(sql) {
                         bail!(crate::codes::coded("42P16", format!("view {name} calls {f}, a temporary function, which ends with the session: CREATE TEMP VIEW {name} …")));
                     }
@@ -766,11 +911,18 @@ async fn create(app: &App, s: &str, c: &ast::CreateTable, files: bool, scope: &c
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, not_null, defaults, ..Default::default() }); entry.key = key; entry.key_name = spec["key_name"].as_str().unwrap_or_default().to_string(); entry.checks = checks; entry.ids = true; entry };
     let rules = Arc::new(meta.to_rules()?);
     let on_commit = c.on_commit.filter(|o| *o != ast::OnCommit::PreserveRows); // (PRESERVE ROWS is what a table without one does)
-    with(s, true, |x| Ok(x.tables.insert(name.clone(), Table { meta, rules, rows: vec![], on_commit, next: 1, version: 0 })))?;
-    let rows = match &c.query {
-        Some(q) => insert(app, s, &name, None, &crate::text::print(&**q), files, scope).await?["rows"].clone(),
-        None => j!(0),
+    // (its rows before it is there: in `CREATE TEMP TABLE t AS SELECT … FROM t` t is the lake's, and with OR REPLACE the one it replaces)
+    let made = match &c.query {
+        Some(q) => Some(given(app, &name, (&meta, &rules), None, &crate::text::print(&**q), files, scope).await?),
+        None => None,
     };
+    let rows = made.as_ref().map_or(0, |m| m.rows().num_rows());
+    let was = with(s, true, |x| Ok(x.tables.insert(name.clone(), Table { meta, rules, rows: vec![], on_commit, next: 1, version: 0 })))?;
+    if let Some(Err(e)) = made.map(|made| apply(s, &name, HashSet::new(), vec![made])) {
+        // (a key twice, or more than PONDRA_TEMP_MB: no table is made of it, and the one a CREATE OR REPLACE would replace stays)
+        with(s, true, |x| Ok(match was { Some(t) => x.tables.insert(name.clone(), t), None => x.tables.remove(&name) }))?;
+        return Err(e);
+    }
     if on_commit.is_some() {
         ends(s)?;
     }
@@ -791,27 +943,33 @@ fn ends(s: &str) -> Result<()> {
 async fn insert(app: &App, s: &str, name: &str, names: Option<&[String]>, query: &str, files: bool, scope: &crate::rights::Scope) -> Result<Value> {
     let h = here().context("no session here")?;
     let (meta, rules) = h.at.all.lock().unwrap().get(s).and_then(|x| x.tables.get(name)).map(|t| (t.meta.clone(), t.rules.clone())).with_context(|| format!("no temporary table {name}"))?;
-    let query = match names {
-        Some(n) => {
-            let all = crate::rules::rows::row_columns(meta.columns().map(|(c, _)| c.to_string()), n);
-            let names = if n.is_empty() { crate::write::implicit(&all, crate::rules::rows::rows_width(query)) } else { n }; // (no names: `VALUES (1, DEFAULT)`, the columns its rows give)
-            crate::rules::rows::rows_for(name, &all, names, query, &|c: &str| crate::rules::rows::default_sql(&meta, c), scope)? // (a column left out takes its DEFAULT)
-        }
-        None => query.to_string(),
-    };
-    let ctx = crate::query::session_for(&app.lake, &query, "", None, scope).await?;
-    let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
-    let rows = crate::write::rows(&app.lake, &ctx, &rules, name, &query, crate::rules::How::Load, scope).await?; // (Load: its key is checked over all its rows, `check_key`: R6)
+    let rows = given(app, name, (&meta, &rules), names, query, files, scope).await?;
     let n = rows.rows().num_rows();
     crate::returning::wrote(&[], std::slice::from_ref(rows.rows())).await?; // (before they are kept: an item that fails on a row refuses them whole)
     apply(s, name, HashSet::new(), vec![rows])?;
     Ok(j!({"rows": n}))
 }
 
+/// The rows `query` gives a temporary table `name` (its definition and rules), shaped for it; `names`: the columns they are said to go to.
+async fn given(app: &App, name: &str, (meta, rules): (&TableMeta, &Arc<crate::rules::Table>), names: Option<&[String]>, query: &str, files: bool, scope: &crate::rights::Scope) -> Result<crate::rules::Shaped> {
+    let query = match names {
+        Some(n) => {
+            let all = crate::rules::rows::row_columns(meta.columns().map(|(c, _)| c.to_string()), n);
+            let names = if n.is_empty() { crate::write::implicit(&all, crate::rules::rows::rows_width(query)) } else { n }; // (no names: `VALUES (1, DEFAULT)`, the columns its rows give)
+            crate::rules::rows::rows_for(name, &all, names, query, &|c: &str| crate::rules::rows::default_sql(meta, c), scope)? // (a column left out takes its DEFAULT)
+        }
+        None => query.to_string(),
+    };
+    let ctx = crate::query::session_for(&app.lake, &query, "", None, scope).await?;
+    let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
+    crate::write::rows(&app.lake, &ctx, rules, name, &query, crate::rules::How::Load, scope).await // (Load: its key is checked over all its rows, `check_key`: R6)
+}
+
 /// `rows` a COPY sent for the current session's temporary table `name`, put in it as an INSERT's are: how many.
 #[cfg(feature = "doors")]
 pub async fn load(app: &App, name: &str, rows: crate::rules::Rows, scope: &crate::rights::Scope) -> Result<u64> {
     let host = crate::defaults::Node::new(&app.lake, scope);
+    let name = bare(name);
     let shaped = crate::rules::shape(&rules_of(name)?, name, rows, crate::rules::How::Load, &host).await?;
     let n = shaped.rows().num_rows() as u64;
     apply(&current().context(NO_SESSION)?, name, HashSet::new(), vec![shaped])?;
@@ -822,7 +980,7 @@ pub async fn load(app: &App, name: &str, rows: crate::rules::Rows, scope: &crate
 async fn change(app: &App, s: &str, name: &str, stmt: &Stmt, scope: &crate::rights::Scope) -> Result<Value> {
     let h = here().context("no session here")?;
     let (meta, rules) = h.at.all.lock().unwrap().get(s).and_then(|x| x.tables.get(name)).map(|t| (t.meta.clone(), t.rules.clone())).with_context(|| format!("no temporary table {name}"))?; // (its key: an ON CONFLICT without a column list is on it)
-    let (old, new) = crate::change::rows_of(&app.lake, name, &meta, &rules, stmt, app.lake.visible(), scope, None).await?;
+    let (old, new) = crate::change::rows_of(&app.lake, &crate::text::join(TEMP, name), &meta, &rules, stmt, app.lake.visible(), scope, None).await?;
     let count = |b: &[RecordBatch]| b.iter().map(|b| b.num_rows()).sum::<usize>();
     let inserted: usize = new.iter().map(|b| b.column_by_name(crate::text::ROW_ID).map_or(b.num_rows(), |c| c.null_count())).sum();
     let (replaced, added) = (count(&old), count(&new));
