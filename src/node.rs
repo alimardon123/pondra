@@ -25414,8 +25414,8 @@ mod tests {
             ("INSERT INTO w VALUES (1, 'abc', 1) RETURNING id", &["E 23505"]),
             ("DELETE FROM w x WHERE id IN (1, 4) RETURNING x.*", &["D 1|d|20", "D 4|e|40", "C DELETE 2"]),
             ("UPDATE w SET n = s.y FROM (VALUES (2, 7)) s(x, y) WHERE id = s.x RETURNING id, n", &["D 2|7", "C UPDATE 1"]),
-            ("UPDATE w SET n = s.y FROM (VALUES (2, 8)) s(x, y) WHERE id = s.x RETURNING *", &["E 0A000"]),
-            ("SELECT * FROM w ORDER BY id", &["D 2|d|7", "D 3|z|30", "C SELECT 2"]),
+            ("UPDATE w SET n = s.y FROM (VALUES (2, 8)) s(x, y) WHERE id = s.x RETURNING *", &["D 2|d|8|2|8", "C UPDATE 1"]),
+            ("SELECT * FROM w ORDER BY id", &["D 2|d|8", "D 3|z|30", "C SELECT 2"]),
         ];
         for (sql, answer) in answers {
             let mut told: Vec<String> = c.ask(sql).await.iter().map(|m| if m.starts_with("E ") { m[..7].to_string() } else { m.clone() }).collect();

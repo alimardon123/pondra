@@ -193,7 +193,7 @@ impl Waiting {
         }
         // (the checks that leave a row out (`ON VIOLATION DROP ROW`) don't say which row of the source it came from)
         if each.iter().filter(|(id, _)| id.is_none()).count() != inserted.len() {
-            return Err(crate::codes::coded("0A000", "MERGE … RETURNING a column of its source isn't supported where a check of the table left out a row: RETURNING the table's own columns (t.*) answers the rows that are in"));
+            return Err(crate::codes::coded("0A000", "MERGE … RETURNING a column of its source isn't supported where a check of the table left out a row: use RETURNING t.*, the table's own columns, for the rows that are in"));
         }
         let mut inserted = inserted.into_iter();
         let take: UInt32Array = each.iter().map(|(id, _)| match id {
