@@ -2825,7 +2825,7 @@ class _Writer:
 
     def insertInto(self, name, overwrite=False):
         self.df._gather()
-        f = _written(self.df._f)
+        f = self.df.spark.con._settled(_written(self.df._f))
         if not overwrite:  # (by place, as PySpark's: saveAsTable's append goes by name)
             return self.df.spark.con._run(f"INSERT INTO {_table_name(name)} {f.sql}", f._params, f._sent)
         # The table kept, its rows replaced by the frame's in one statement, as PySpark's overwrite is: a MERGE that inserts
@@ -2865,7 +2865,7 @@ class _Writer:
         folder = path if path.endswith("/") else path + "/"  # (Spark writes a folder of files)
         cols = ", ".join(_quote(c) for c in self.parts)
         opts = [f"FORMAT {self.fmt}"] + [f"PARTITION_BY ({cols})"] * bool(self.parts) + [f"{k.upper()} {_literal(v)}" for k, v in given.items()]
-        f = self.df._f
+        f = self.df.spark.con._settled(self.df._f)
         try:
             self.df.spark.con._run(f"COPY ({f.sql}) TO {_literal(folder)} ({', '.join(opts)})", f._params, f._sent)
             return None  # (PySpark's writer answers nothing)
@@ -2907,6 +2907,7 @@ def _with(parts, options=None):
 
 def _create_as(con, f, name, replace=False, parts=(), options=None):
     """A frame's rows as a new table."""
+    f = con._settled(f)
     return con._run(f"CREATE {'OR REPLACE ' * bool(replace)}TABLE {_table_name(name)}{_with(parts, options)} AS {f.sql}", f._params, f._sent)
 
 
@@ -2929,6 +2930,7 @@ def _append(con, f, name, parts=()):
 def _replace_rows(con, f, name, condition=None):
     """A frame's rows in place of the table's, or of those `condition` holds for, in one MERGE: by place, and with a
     condition into the columns of their names."""
+    f = con._settled(f)
     cols = list(map(_quote, f.columns))
     into = f" ({', '.join(cols)})" if condition is not None else ""
     return con._run(
@@ -3195,7 +3197,7 @@ class _MergeBuilder:
         return self.s._alias if not self.s._alias.startswith("_d") else "source"
 
     def execute(self):
-        src = self.s._f
+        src = self.t.spark.con._settled(self.s._f)
         t = self.t._alias or self.t.name.split(".")[-1]
         sql = f"MERGE INTO {self.t.name} AS {t} USING ({src.sql}) AS {self._sa()} ON {self.cond} " + " ".join(self.whens)
         return self.t.spark.con._run(sql, src._params, src._sent)
