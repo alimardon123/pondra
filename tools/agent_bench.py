@@ -1337,7 +1337,8 @@ def tried(g, user, attempt):
                     out.update(ok=False, state=code and code.group(1), said=text[:500])
                     break
                 said = json.loads(text) if text.startswith("{") else {}
-                out.update(rows=len(said["rows"]) if "rows" in said else out["rows"], cut="cut" in said, said=" ".join(said.get("notices", [])))
+                # (a read's rows; a write says how many it wrote)
+                out.update(rows=len(said["rows"]) if isinstance(said.get("rows"), list) else out["rows"], cut="cut" in said, said=" ".join(said.get("notices", [])))
         finally:
             kit.stop()
     elif door == "append":
