@@ -226,7 +226,7 @@ async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<
     // (rows in the memory of the program this node is in are read where they lie by a plain read alone. Anything else may keep
     // some past its end, in a temporary table, a cursor, a transaction or a typed answer's later pages: it reads a copy)
     let tables = match req.handed && (takes.names_types() || !reads_only(&req.sql)) {
-        true => req.tables.into_iter().map(|(name, rows)| Ok((name, rows.iter().map(crate::answer::owned).collect::<Result<_>>()?))).collect::<Result<_>>()?,
+        true => req.tables.into_iter().map(|(name, rows)| Ok((name, crate::answer::all_owned(&rows)?))).collect::<Result<_>>()?,
         false => req.tables,
     };
     let script = crate::query::SENT.scope(Arc::new(tables), routines::script(app, &req.sql, &req.params, &req.views, who, how.job.map(str::to_string)));
