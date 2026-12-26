@@ -125,6 +125,7 @@ fn read_twice(q: &Query) -> Twice {
     };
     let given: Vec<String> = s.projection.iter().filter_map(|i| match i {
         SelectItem::ExprWithAlias { expr, alias } => Some(ident(alias)).filter(|name| !is_column(expr, name)),
+        SelectItem::UnnamedExpr(e) => named_within(e),
         _ => None,
     }).collect();
     if given.is_empty() || !q.locks.is_empty() || s.into.is_some() {
@@ -147,6 +148,25 @@ fn read_twice(q: &Query) -> Twice {
     match alone.is_empty() || s.from.is_empty() {
         true => Twice::No,
         false => Twice::If(alone, s.from.iter().map(crate::text::print).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+/// The name an item with no AS has where it is a subquery, or a cast of one: its column's, as the planner names it and as
+/// Postgres does (`SELECT (SELECT g.name FROM g WHERE g.id = t.g) FROM t ORDER BY t.name`).
+fn named_within(e: &Expr) -> Option<String> {
+    match bare_key(e) {
+        Expr::Cast { expr, .. } => named_within(expr),
+        Expr::Subquery(q) => match q.body.as_ref() {
+            SetExpr::Select(s) => match s.projection.first()? {
+                SelectItem::ExprWithAlias { alias, .. } => Some(ident(alias)),
+                SelectItem::UnnamedExpr(Expr::Identifier(i)) => Some(ident(i)),
+                SelectItem::UnnamedExpr(Expr::CompoundIdentifier(p)) => p.last().map(ident),
+                SelectItem::UnnamedExpr(e) => named_within(e),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
     }
 }
 

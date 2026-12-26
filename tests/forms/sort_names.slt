@@ -197,5 +197,40 @@ SELECT v AS id FROM sn ORDER BY sn.id LIMIT 50%
 ----
 2
 
+# (a subquery with no AS has its column's name, as if one were written)
+query I
+SELECT (SELECT g.v FROM sn g WHERE g.id = c.id) FROM sn c ORDER BY c.v
+----
+1
+2
+3
+
+query T
+SELECT (SELECT -g.v AS v FROM sn g WHERE g.id = c.id)::text FROM sn c ORDER BY c.v LIMIT 2
+----
+-1
+-2
+
+query TI
+SELECT (SELECT g.s FROM sn g WHERE g.id = c.id), c.v FROM sn c ORDER BY c.s || 'x' DESC
+----
+c 3
+b 1
+a 2
+
+query TI
+SELECT (SELECT g.s FROM sn g WHERE g.id = c.id), c.v FROM sn c ORDER BY s || 'x' DESC
+----
+c 3
+b 1
+a 2
+
+query II
+SELECT c.id, (SELECT (SELECT g.v FROM sn g WHERE g.id = c.id) FROM sn b WHERE b.v < c.v ORDER BY b.v DESC LIMIT 1) FROM sn c ORDER BY 1
+----
+2 2
+9 NULL
+10 3
+
 statement ok
 DROP TABLE sn

@@ -11,7 +11,8 @@
 //! - a table says that a UNIQUE column tells its rows, though many may hold NULL there: `GROUP BY email, name` made one
 //!   group of them.
 //!
-//! A table's own key is told only to a statement refused without it (`Keyed`): `GROUP BY c.id` beside `c.name`.
+//! A lake's table tells that its key is one, wherever its rows lie (`Relations`); that the key tells its other columns too, only
+//! to a statement refused without it (`Keyed`): `GROUP BY c.id` beside `c.name`.
 //!
 //! `told` is what each of the three does tell, and `kept` a plan with it in the schemas from there up. It is put right where
 //! DataFusion reads it: in each relation as it is planned (`Relations`: what a SELECT may name beside its GROUP BY, and a
@@ -124,8 +125,9 @@ fn kept(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     }))
 }
 
-/// Each relation of a FROM planned as DataFusion plans it, its keys put right before the SELECT over it reads them, and what
-/// it reads of the rows outside it under the names SQL has (`pushed`).
+/// Each relation of a FROM planned as DataFusion plans it, its keys put right before the SELECT over it reads them, a lake's
+/// table's key told (`one_row::single` finds one row by it), and what it reads of the rows outside it under the names SQL has
+/// (`pushed`).
 #[derive(Debug)]
 pub struct Relations;
 
@@ -143,10 +145,17 @@ impl RelationPlanner for Relations {
         }
         let names = crate::short_lists::taken(&mut relation);
         let is_lateral = matches!(relation, TableFactor::Derived { lateral: true, .. });
+        let table = named(&relation, context);
         ASKED.set(true); // (the planner asks its planners first, so the call below clears it before it plans anything within)
         let plan = context.plan(relation);
         ASKED.set(false);
-        let plan = crate::pushed::outer_named(plan?)?;
+        let mut plan = plan?;
+        // (one that says a key itself, as a read of a table's log does by its own GROUP BY, says more)
+        let says = |plan: &LogicalPlan| plan.schema().functional_dependencies().iter().any(|d| d.mode == Dependency::Single);
+        if let Some(key) = key_read(&plan, table).filter(|_| !says(&plan)) {
+            plan = telling(plan, key.clone(), key)?;
+        }
+        let plan = crate::pushed::outer_named(plan)?;
         let plan = match names.is_empty() {
             true => plan,
             false => crate::short_lists::named(plan, names.into_iter().map(|c| context.normalize_ident(c.name)).collect())?,
@@ -195,29 +204,40 @@ fn key_read(plan: &LogicalPlan, table: Option<Arc<dyn TableSource>>) -> Option<V
     }
 }
 
+/// The table a FROM's item names, where it is a name alone.
+fn named(relation: &TableFactor, context: &dyn RelationPlannerContext) -> Option<Arc<dyn TableSource>> {
+    match relation {
+        TableFactor::Table { name, args: None, .. } => context.object_name_to_table_reference(name.clone()).and_then(|t| context.context_provider().get_table_source(t)).ok(),
+        _ => None,
+    }
+}
+
+/// `plan`, a read of a table, telling that the columns at `key` are its key and tell those at `tells`.
+fn telling(mut plan: LogicalPlan, key: Vec<usize>, tells: Vec<usize>) -> Result<LogicalPlan> {
+    let schema = match &mut plan {
+        LogicalPlan::SubqueryAlias(a) => &mut a.schema,
+        LogicalPlan::TableScan(t) => &mut t.projected_schema, // (a table its reader may read some of, under its own name: `Guarded`)
+        _ => return Ok(plan),
+    };
+    let tell = FunctionalDependence::new(key, tells, false).with_mode(Dependency::Single);
+    *schema = Arc::new(DFSchema::clone(schema).with_functional_dependencies(FunctionalDependencies::new(vec![tell]))?);
+    Ok(plan)
+}
+
 impl RelationPlanner for Keyed {
     fn plan_relation(&self, relation: TableFactor, context: &mut dyn RelationPlannerContext) -> Result<RelationPlanning> {
         if ASKED_KEYED.replace(false) {
             return Ok(RelationPlanning::Original(Box::new(relation)));
         }
-        let table = match &relation {
-            TableFactor::Table { name, args: None, .. } => context.object_name_to_table_reference(name.clone()).and_then(|t| context.context_provider().get_table_source(t)).ok(),
-            _ => None,
-        };
+        let table = named(&relation, context);
         ASKED_KEYED.set(true); // (as `Relations` asks)
         let plan = context.plan(relation);
         ASKED_KEYED.set(false);
         let mut plan = plan?;
         if let Some(key) = key_read(&plan, table) {
-            let schema = match &mut plan {
-                LogicalPlan::SubqueryAlias(a) => &mut a.schema,
-                LogicalPlan::TableScan(t) => &mut t.projected_schema, // (a table its reader may read some of, under its own name: `Guarded`)
-                _ => return Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(plan, None)))),
-            };
             let told = |f: &str| self.names.as_ref().is_none_or(|n| n.contains(f));
-            let tells = (0..schema.fields().len()).filter(|i| key.contains(i) || told(schema.field(*i).name())).collect();
-            let tell = FunctionalDependence::new(key, tells, false).with_mode(Dependency::Single);
-            *schema = Arc::new(DFSchema::clone(schema).with_functional_dependencies(FunctionalDependencies::new(vec![tell]))?);
+            let tells = plan.schema().fields().iter().enumerate().filter(|(i, f)| key.contains(i) || told(f.name())).map(|(i, _)| i).collect();
+            plan = telling(plan, key, tells)?;
         }
         Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(plan, None))))
     }
