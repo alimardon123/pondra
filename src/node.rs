@@ -17039,14 +17039,15 @@ mod tests {
 
     /// Found by making every query of the forms' records a view (12-26): one whose HAVING, answers or ORDER BY ask a subquery was kept from
     /// each change, and no read could finish it; and a sum, an average or a variance that met a NaN or an infinity stayed one when that row was
-    /// changed or deleted, in the view and in one that follows it.
+    /// changed or deleted, in the view and in one that follows it. One that met a value beside which the others round away lost them with it.
+    /// And one whose GROUP BY names a key twice was kept a row a write.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn views_beside_a_subquery_or_a_nan_answer_as_their_queries() {
         async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
-            run("CREATE TABLE t (g INT, x INT, y DOUBLE)").await;
+            run("CREATE TABLE t (g INT, x INT, y DOUBLE, z DOUBLE NOT NULL DEFAULT 0.75)").await;
             run("CREATE TABLE lim (least INT)").await;
             run("INSERT INTO lim VALUES (3)").await;
             run("INSERT INTO t VALUES (1, 1, 1), (1, 5, 2.5), (2, 3, 'NaN'), (2, 7, 4), (3, NULL, 'inf'), (3, 2, 8), (4, 2, NULL)").await;
@@ -17057,6 +17058,10 @@ mod tests {
                 ("floats", "SELECT g, count(*) AS n, sum(y) AS s, avg(y) AS a, stddev(y) AS d FROM t GROUP BY g"),
                 ("grown", "SELECT count(*) AS n, sum(s) AS s FROM floats"),
                 ("shown", "SELECT g, s * 2 AS twice FROM floats"),
+                ("mean", "SELECT g, count(*) AS n, avg(y) AS a FROM t GROUP BY g"),
+                ("spread", "SELECT g, count(*) AS n, var_pop(y) AS d FROM t GROUP BY g"),
+                ("total", "SELECT g, count(*) AS n, sum(z) AS s FROM t GROUP BY g"),
+                ("again", "SELECT g, count(*) AS n FROM t GROUP BY g, 1, t.g"),
             ];
             for (name, query) in views {
                 run(&format!("CREATE MATERIALIZED VIEW {name} AS {query}")).await;
@@ -17074,11 +17079,15 @@ mod tests {
                 "DELETE FROM t WHERE g = 4 AND x = 9",
                 "INSERT INTO lim VALUES (200)",
                 "DELETE FROM t WHERE g = 5",
+                "INSERT INTO t VALUES (1, 9, 1e16, 1e16), (1, 9, 1e40, 1e40)",
+                "DELETE FROM t WHERE x = 9 AND y = 1e40",
+                "INSERT INTO t VALUES (2, 9, 1e200, 1), (2, 9, 3, 2)",
+                "DELETE FROM t WHERE x = 9",
                 "UPDATE t SET y = y + 1, x = x + 1",
             ] {
                 run(write).await;
                 for (name, query) in views {
-                    let want = run(&format!("SELECT * FROM ({}) ORDER BY ALL", queries(name, query))).await;
+                    let want = run(&format!("SELECT * FROM ({}) q ORDER BY ALL", queries(name, query))).await;
                     let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
                     loop {
                         app.run_tasks().await;
