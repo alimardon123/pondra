@@ -629,8 +629,25 @@ pub(crate) fn dated(t: &DataType) -> bool {
     matches!(t, DataType::Date32 | DataType::Date64)
 }
 
-/// Whether a type is a TIMESTAMPTZ (or a list of them) labelled with a zone that isn't UTC's.
-pub(crate) fn of_another(t: &DataType) -> bool { matches!(leaf(t), DataType::Timestamp(_, Some(z)) if !is_utc(Some(z))) }
+/// Whether a type is, or holds at any depth, a TIMESTAMPTZ labelled with a zone that isn't UTC's.
+pub(crate) fn of_another(t: &DataType) -> bool { pondra_base::nested::holds(t, &|t| utc_of(t).is_some()) }
+
+/// The type of a TIMESTAMPTZ labelled with another zone as UTC labels it; None of any other.
+fn utc_of(t: &DataType) -> Option<DataType> {
+    match t {
+        DataType::Timestamp(unit, Some(z)) if !is_utc(Some(z)) => Some(DataType::Timestamp(*unit, Some("+00:00".into()))),
+        _ => None,
+    }
+}
+
+/// `c`, rows no session gave, as a cast to a column of type `wanted` then reads them: on UTC's clock, whatever zone a frame or a
+/// file labels them with (`names_another`). Of the same type they are kept as they are.
+pub(crate) fn in_utc(c: &ArrayRef, wanted: &DataType) -> Result<ArrayRef> {
+    if c.data_type() == wanted || !of_another(c.data_type()) {
+        return Ok(c.clone());
+    }
+    Ok(cast(c, &pondra_base::nested::retyped(c.data_type(), &utc_of))?)
+}
 
 /// Whether a type is a TIMESTAMPTZ.
 fn zoned(t: &DataType) -> bool {
@@ -717,13 +734,10 @@ fn read_in(plan: &LogicalPlan, config: &ConfigOptions) -> Result<Option<String>>
     Ok(another.then(|| session_text(config)))
 }
 
-/// Whether a step reads a table that has a TIMESTAMPTZ labelled with a zone that isn't UTC's: a frame's, a Parquet file's, or
-/// that of a table made from one. Its label says where its rows were made, not whose clock a query reads: Arrow's casts and
-/// functions would read that one's, in a session in UTC too.
-fn names_another(step: &LogicalPlan) -> bool {
-    let LogicalPlan::TableScan(scan) = step else { return false };
-    scan.projected_schema.fields().iter().any(|f| of_another(f.data_type()))
-}
+/// Whether a step reads rows (a table's, or those an expression alone is worked out over, `fit::analyzed`) that have a TIMESTAMPTZ
+/// labelled with a zone that isn't UTC's: a frame's, a Parquet file's, or that of a table made from one. Its label says where
+/// its rows were made, not whose clock a query reads: Arrow's casts and functions would read that one's, in a session in UTC too.
+fn names_another(step: &LogicalPlan) -> bool { step.inputs().is_empty() && step.schema().fields().iter().any(|f| of_another(f.data_type())) }
 
 /// The operands type coercion would pair in UTC, paired in the session's zone before it runs. A DATE compared with a
 /// TIMESTAMPTZ is cast to one (its midnight, which `InZone` reads in the session's zone), so the column stays bare and its
@@ -1387,12 +1401,17 @@ mod tests {
             for (name, label) in [("p", "Europe/Paris"), ("u", "+00:00")] {
                 let list = Arc::new(ListArray::from_iter_primitive::<TimestampMicrosecondType, _, _>([Some([at[0]]), Some([at[1]]), None])) as ArrayRef;
                 let list = cast(&list, &DataType::List(Arc::new(Field::new("item", DataType::Timestamp(TimeUnit::Microsecond, Some(label.into())), true)))).unwrap();
-                ctx.register_batch(name, RecordBatch::try_from_iter([("v", of(label)), ("l", list)]).unwrap()).unwrap();
+                let s = Arc::new(datafusion::arrow::array::StructArray::from(vec![(Arc::new(Field::new("at", of(label).data_type().clone(), true)), of(label))])) as ArrayRef;
+                let rows = RecordBatch::try_from_iter([("v", of(label)), ("l", list), ("s", s)]).unwrap();
+                // (a CHECK, an UPDATE's SET: an expression alone, over rows)
+                let broken = crate::rules::fit::breaking(&session_in("UTC").await, &rows, "CAST(v AS DATE) = DATE '2024-03-30'").unwrap();
+                assert_eq!(broken.iter().collect::<Vec<_>>(), [Some(false), Some(true), Some(false)], "a CHECK of {label}'s");
+                ctx.register_batch(name, rows).unwrap();
             }
             for e in [
                 "CAST(v AS DATE)", "CAST(v AS VARCHAR)", "CAST(v AS TIMESTAMP)", "CAST(v AS TIME)", "TRY_CAST(v AS DATE)", "CAST(date_trunc('day', v) AS VARCHAR)", "date_part('hour', v)", "to_char(v, '%d %H')",
                 "CAST(v + INTERVAL '1 day' AS VARCHAR)", "CAST(v - INTERVAL '1 month' AS VARCHAR)", "v = '2024-03-30 23:02:03+00'", "v >= DATE '2024-03-31'", "v BETWEEN DATE '2024-03-30' AND DATE '2024-03-31'",
-                "v IN (TIMESTAMPTZ '2024-03-30 23:02:03+00')", "CAST(v - (SELECT min(v) FROM u) AS VARCHAR)", "concat(v, '')", "CAST(l AS VARCHAR)",
+                "v IN (TIMESTAMPTZ '2024-03-30 23:02:03+00')", "CAST(v - (SELECT min(v) FROM u) AS VARCHAR)", "concat(v, '')", "CAST(l AS VARCHAR)", "CAST(s['at'] AS DATE)",
             ] {
                 let mut seen = vec![];
                 for t in ["p", "u"] {
@@ -1407,6 +1426,8 @@ mod tests {
         for t in [DataType::Date32, DataType::Utf8, PLAIN, DataType::Time64(TimeUnit::Microsecond), DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into()))] {
             let into = |label: &str| crate::rules::fit::strict_from(&of(label), &Field::new("v", of(label).data_type().clone(), true), &Field::new("c", t.clone(), true)).unwrap();
             assert_eq!(&into("Europe/Paris"), &into("+00:00"), "put into a {t}");
+            let kept = |label: &str| crate::rules::fit::strict_to(&of(label), &Field::new("c", t.clone(), true)).unwrap();
+            assert_eq!(&kept("Europe/Paris"), &into("+00:00"), "sent into a {t}");
         }
     }
 

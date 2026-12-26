@@ -57,8 +57,10 @@ pub fn joined(given: &SchemaRef, batches: Vec<RecordBatch>, s: &SchemaRef) -> Re
 pub fn strict(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> { Ok(crate::leaves::cast_as(c, t, false)?) }
 
 /// `strict`, into a column of `f`: text given for a column type whose storage isn't text (INET, its field marked) is read as
-/// that type, or refused in its words (`column_types::parsed`).
-pub fn strict_to(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field) -> Result<ArrayRef> {
+/// that type, or refused in its words (`column_types::parsed`). No session gave the rows: their times are UTC's (`zones::in_utc`).
+pub fn strict_to(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field) -> Result<ArrayRef> { parsed_or_cast(&crate::zones::in_utc(c, f.data_type())?, f) }
+
+fn parsed_or_cast(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field) -> Result<ArrayRef> {
     match crate::column_types::parsed(c, f) {
         Some(read) => read,
         None => strict(c, f.data_type()),
@@ -73,13 +75,12 @@ pub fn strict_from(c: &ArrayRef, from: &datafusion::arrow::datatypes::Field, f: 
     if let Some(read) = crate::casts::zoned(c, from, f.data_type()) {
         return read;
     }
-    // (a column labelled with a zone of its own, a frame's or a file's, that no session gave: read in UTC, as any other is)
-    let Some(zone) = from.metadata().get(crate::zones::GIVEN_IN).map(String::as_str).or_else(|| crate::zones::of_another(c.data_type()).then_some("+00:00")) else { return strict_to(c, f) };
+    let Some(zone) = from.metadata().get(crate::zones::GIVEN_IN) else { return strict_to(c, f) };
     // (a list's text, `{2024-03-01 00:00}`, first as the list of texts it writes)
     let text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8);
     let listed = text(c.data_type()) && !matches!(f.data_type(), DataType::Timestamp(..)) && crate::zones::holds_instants(f.data_type());
     let c = if listed { &lists(c)? } else { c };
-    strict_to(&crate::zones::given_in(c, zone, f.data_type())?, f)
+    parsed_or_cast(&crate::zones::given_in(c, zone, f.data_type())?, f)
 }
 
 /// Text meant as lists, each read as a list's text (`casts::list_literal`): Postgres's `{1,2}`, or pgvector's and

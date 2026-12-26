@@ -345,8 +345,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `fit::strict_from`). `fit::strict` and `conform` know no zone: rows no session wrote are in UTC. A new path that casts
    a statement's values outside a plan marks them, or their texts are read in UTC. A constant is an instant before the
    query runs, so files are pruned and a key is looked up; a session in UTC has no step of either, but where the plan reads a
-   column labelled with another zone (a frame's or a Parquet file's `Europe/Paris`, `zones::of_another`): a label never says
-   whose clock is read, in a plan or where rows are fitted. What is kept (a
+   column labelled with another zone (a frame's or a Parquet file's `Europe/Paris`, `zones::names_another`): a label never says
+   whose clock is read, in a plan or where rows are fitted (`zones::in_utc`). What is kept (a
    column's type, a CHECK, a DEFAULT's value, a grant's filter, a view's rows) never says who wrote it: a time its text
    writes is kept as its maker's instant (`write::constants_told`, `zones::Constants`), and a new kind that keeps a
    condition or a query joins it there.
