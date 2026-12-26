@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, Result};
 use datafusion::arrow::array::{Array, Int64Array};
-use datafusion::arrow::datatypes::{ArrowNativeType, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
 use datafusion::parquet::arrow::arrow_writer::{compute_leaves, ArrowColumnChunk, ArrowColumnWriter, ArrowRowGroupWriterFactory};
@@ -845,8 +845,9 @@ pub fn indexed_writer(schema: SchemaRef, keys: &[String], first: &[RecordBatch],
             props = props.set_column_bloom_filter_enabled(b.as_str().into(), true).set_column_bloom_filter_fpp(b.as_str().into(), BLOOM_FPP);
         }
     }
-    for path in packed(&schema, first)? {
-        props = props.set_column_dictionary_enabled(path.clone(), false).set_column_encoding(path, Encoding::DELTA_BINARY_PACKED);
+    let dictionary = if keys.is_empty() { datafusion::parquet::file::properties::DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT } else { KEYED_PAGE };
+    for (path, as_) in without_dictionary(&schema, first, dictionary)? {
+        props = props.set_column_dictionary_enabled(path.clone(), false).set_column_encoding(path, as_);
     }
     // System columns: row ids count up, deltas of a few bits each; versions and times repeat per
     // commit, and plain values the codec squeezes are what costs least to write (the files come
@@ -890,23 +891,45 @@ pub fn versions(first: Option<i64>) -> Encoding {
 /// How many of a file's first rows its columns of numbers are judged by (`packs`).
 const LOOKED: usize = 4096;
 
-/// The columns of whole numbers (integers, dates, times, decimals of up to 18 digits) that a file beginning with `first` holds
-/// bit-packed: `packs`, by what they hold there. (One inside a list or a struct is left as it is.)
-fn packed(schema: &Schema, first: &[RecordBatch]) -> Result<Vec<ColumnPath>> {
+/// The columns of numbers that a file beginning with `first` writes without a dictionary, by what they hold there, and how: whole
+/// ones (integers, dates, times, decimals of up to 18 digits) bit-packed where that is best (`packs`); any other (floats, hashes,
+/// longer decimals) plain where a dictionary would outgrow its page (`dictionary` bytes). Parquet's writer leaves it only then, once
+/// it has put up to a million values in a table for a page that saves nothing. (One inside a list or a struct is left as it is.)
+fn without_dictionary(schema: &Schema, first: &[RecordBatch], dictionary: usize) -> Result<Vec<(ColumnPath, Encoding)>> {
     let file = datafusion::parquet::arrow::ArrowSchemaConverter::new().convert(schema)?;
-    let numbers = file.columns().iter().filter(|c| matches!(c.physical_type(), Physical::INT32 | Physical::INT64) && c.path().parts().len() == 1);
     let mut out = vec![];
-    for c in numbers {
+    for c in file.columns().iter().filter(|c| c.path().parts().len() == 1) {
+        let whole = matches!(c.physical_type(), Physical::INT32 | Physical::INT64);
+        let width = match c.physical_type() {
+            Physical::INT32 | Physical::FLOAT => 4,
+            Physical::INT64 | Physical::DOUBLE => 8,
+            Physical::FIXED_LEN_BYTE_ARRAY if schema.field_with_name(c.name()).is_ok_and(|f| matches!(f.data_type(), DataType::Decimal128(..))) => c.type_length().max(1) as usize,
+            _ => continue,
+        };
         let mut values = vec![];
         for a in first.iter().filter_map(|b| b.column_by_name(c.name())) {
             add_numbers(a.slice(0, a.len().min(LOOKED)).as_ref(), &mut values);
         }
-        if packs(&values, if c.physical_type() == Physical::INT32 { 32 } else { 64 }) {
-            out.push(c.path().clone());
+        if whole && packs(&values, 8 * width) {
+            out.push((c.path().clone(), Encoding::DELTA_BINARY_PACKED));
+        } else if more_than(2 * dictionary / width, values.len(), values.len() - apart(&values)) {
+            out.push((c.path().clone(), Encoding::PLAIN)); // (more than twice its page's: one it might hold after all keeps it)
         }
     }
     Ok(out)
 }
+
+/// How many values there are of `values`.
+fn apart(values: &[i64]) -> usize {
+    let mut apart = values.to_vec();
+    apart.sort_unstable();
+    apart.dedup();
+    apart.len()
+}
+
+/// Has a column more than `most` values, where `twice` of its first `n` had come before? (Of N values drawn evenly, n draws give
+/// about n²/2N twice.)
+fn more_than(most: usize, n: usize, twice: usize) -> bool { n > 0 && twice * 2 * most < n * n }
 
 /// `a`'s numbers, its NULLs left out. (Of a type of fewer than 32 bits, none: it has few values, as a dictionary likes.)
 fn add_numbers(a: &dyn Array, to: &mut Vec<i64>) {
@@ -917,7 +940,7 @@ fn add_numbers(a: &dyn Array, to: &mut Vec<i64>) {
     match a.data_type().primitive_width() {
         Some(4) => add::<i32>(a, to, i64::from),
         Some(8) => add::<i64>(a, to, |v| v),
-        Some(16) => add::<i128>(a, to, |v| v as i64), // (a decimal the file holds in 64 bits)
+        Some(16) => add::<i128>(a, to, |v| v as i64), // (a decimal the file holds in 64 bits, or the last ones of a longer)
         _ => {}
     }
 }
@@ -935,16 +958,12 @@ const DICTIONARY: usize = 64 << 10;
 /// times as fast (ADR-097).
 fn packs(values: &[i64], width: usize) -> bool {
     let bits = |n: u64| (u64::BITS - n.leading_zeros()) as usize;
-    let mut apart = values.to_vec();
-    apart.sort_unstable();
-    apart.dedup();
-    let (n, twice) = (values.len(), values.len() - apart.len());
+    let (n, apart) = (values.len(), apart(values));
     let steps: Vec<i64> = values.windows(2).map(|w| w[1].wrapping_sub(w[0])).collect();
     let wide = |s: &[i64]| s.iter().max().zip(s.iter().min()).map_or(0, |(max, min)| bits(max.wrapping_sub(*min) as u64)) * s.len();
     // (the encoder's stretches: 64 values; the mean rounded up: a tie is the dictionary's)
     let step = steps.chunks(64).map(wide).sum::<usize>().div_ceil(steps.len().max(1));
-    let many = n > 0 && twice * 2 * DICTIONARY < n * n; // (of N values drawn evenly, n draws give about n²/2N twice)
-    step < bits(apart.len().saturating_sub(1) as u64) || many && step < width
+    step < bits(apart.saturating_sub(1) as u64) || more_than(DICTIONARY, n, n - apart) && step < width
 }
 
 /// Are the numbers of a column that another writer wrote plain better bit-packed (`packs`)? By the first of `plain`, a page's
@@ -1126,25 +1145,31 @@ mod tests {
     /// none too.
     #[test]
     fn a_column_of_numbers_is_packed_by_what_its_first_rows_hold() -> anyhow::Result<()> {
-        use datafusion::arrow::array::{ArrayRef, Date32Array, Decimal128Array, Int16Array, Int32Array, Int64Array, ListArray, TimestampMicrosecondArray};
+        use datafusion::arrow::array::{ArrayRef, Date32Array, Decimal128Array, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, ListArray, TimestampMicrosecondArray};
         use datafusion::arrow::datatypes::Int64Type;
         use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
         const N: i64 = 20_000;
         let hash = |i: i64| (i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64).rotate_left(31).wrapping_mul(0x94D0_49BB_1331_11EB_u64 as i64);
         let some = |i: i64, of: i64| hash(i).rem_euclid(of);
-        let columns: Vec<(&str, bool, ArrayRef)> = vec![
-            ("order", true, Arc::new(Int64Array::from_iter_values((0..N).map(|i| i / 4 * 3)))),
-            ("price", true, Arc::new(Decimal128Array::from_iter_values((0..N).map(|i| some(i, 10_000_000) as i128)).with_precision_and_scale(15, 2)?)),
-            ("part", true, Arc::new(Int32Array::from_iter((0..N).map(|i| (i % 7 != 0).then(|| some(i, 2_000_000) as i32))))),
-            ("at", true, Arc::new(TimestampMicrosecondArray::from_iter_values((0..N).map(|i| 1_700_000_000_000_000 + i * 1_000_000 + some(i, 900_000))))),
-            ("supplier", false, Arc::new(Int64Array::from_iter_values((0..N).map(|i| some(i, 1_000))))),
-            ("day", false, Arc::new(Date32Array::from_iter_values((0..N).map(|i| 9_000 + some(i, 2_500) as i32)))),
-            ("line", false, Arc::new(Int32Array::from_iter_values((0..N).map(|i| (i % 7) as i32)))),
-            ("small", false, Arc::new(Int16Array::from_iter_values((0..N).map(|i| i as i16)))),
-            ("user", false, Arc::new(Int64Array::from_iter_values((0..N).map(|i| hash(some(i, 3_000)))))),
-            ("hash", false, Arc::new(Int64Array::from_iter_values((0..N).map(hash)))),
-            ("nothing", false, Arc::new(Int64Array::new_null(N as usize))),
-            ("list", false, Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>((0..N).map(|i| Some(vec![Some(i), Some(i + 1)]))))),
+        let (packed, plain, dictionary) = (Some(Encoding::DELTA_BINARY_PACKED), Some(Encoding::PLAIN), None);
+        let columns: Vec<(&str, Option<Encoding>, ArrayRef)> = vec![
+            ("order", packed, Arc::new(Int64Array::from_iter_values((0..N).map(|i| i / 4 * 3)))),
+            ("price", packed, Arc::new(Decimal128Array::from_iter_values((0..N).map(|i| some(i, 10_000_000) as i128)).with_precision_and_scale(15, 2)?)),
+            ("part", packed, Arc::new(Int32Array::from_iter((0..N).map(|i| (i % 7 != 0).then(|| some(i, 2_000_000) as i32))))),
+            ("at", packed, Arc::new(TimestampMicrosecondArray::from_iter_values((0..N).map(|i| 1_700_000_000_000_000 + i * 1_000_000 + some(i, 900_000))))),
+            ("supplier", dictionary, Arc::new(Int64Array::from_iter_values((0..N).map(|i| some(i, 1_000))))),
+            ("day", dictionary, Arc::new(Date32Array::from_iter_values((0..N).map(|i| 9_000 + some(i, 2_500) as i32)))),
+            ("line", dictionary, Arc::new(Int32Array::from_iter_values((0..N).map(|i| (i % 7) as i32)))),
+            ("small", dictionary, Arc::new(Int16Array::from_iter_values((0..N).map(|i| i as i16)))),
+            ("user", dictionary, Arc::new(Int64Array::from_iter_values((0..N).map(|i| hash(some(i, 3_000)))))),
+            ("hash", plain, Arc::new(Int64Array::from_iter_values((0..N).map(hash)))),
+            ("share", plain, Arc::new(Float64Array::from_iter((0..N).map(|i| (i % 5 != 0).then(|| hash(i) as f64 / 7.0))))),
+            ("heat", plain, Arc::new(Float32Array::from_iter_values((0..N).map(|i| i as f32 / 8.0)))),
+            ("rate", dictionary, Arc::new(Float64Array::from_iter_values((0..N).map(|i| some(i, 90_000) as f64 / 100.0)))),
+            ("sum", plain, Arc::new(Decimal128Array::from_iter_values((0..N).map(|i| hash(i) as i128)).with_precision_and_scale(38, 2)?)),
+            ("tax", dictionary, Arc::new(Decimal128Array::from_iter_values((0..N).map(|i| some(i, 500) as i128)).with_precision_and_scale(38, 2)?)),
+            ("nothing", dictionary, Arc::new(Int64Array::new_null(N as usize))),
+            ("list", dictionary, Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>((0..N).map(|i| Some(vec![Some(i), Some(i + 1)]))))),
         ];
         let whole = RecordBatch::try_from_iter_with_nullable(columns.iter().map(|(name, _, a)| (*name, a.clone(), true)))?;
         for rows in [N as usize, 3, 0] {
@@ -1155,9 +1180,10 @@ mod tests {
             }
             let file = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(w.finish()?.bytes))?;
             if rows == N as usize {
-                for ((name, packed, _), c) in columns.iter().zip(file.metadata().row_group(0).columns()) {
-                    assert_eq!(c.encodings().any(|e| e == Encoding::DELTA_BINARY_PACKED), *packed, "{name}: {:?}", c.encodings().collect::<Vec<_>>());
-                    assert!(!packed || c.dictionary_page_offset().is_none(), "{name}: no dictionary beside it");
+                for ((name, how, _), c) in columns.iter().zip(file.metadata().row_group(0).columns()) {
+                    let encodings = c.encodings().collect::<Vec<_>>();
+                    assert_eq!(encodings.contains(&Encoding::DELTA_BINARY_PACKED), *how == packed, "{name}: {encodings:?}");
+                    assert!(c.dictionary_page_offset().is_none() == how.is_some() || *name == "nothing", "{name}: {encodings:?}");
                 }
             }
             let back = file.build()?.collect::<std::result::Result<Vec<_>, _>>()?;
