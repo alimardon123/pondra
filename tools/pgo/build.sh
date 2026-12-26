@@ -1,26 +1,23 @@
 #!/bin/bash
 # build.sh count COMMAND… | use PROFILE COMMAND…: a cargo command of the dist profile (ADR-110), building either the
 # program that counts what runs, which tools/pgo/train.py puts to work, or the shipped one from the profile that came of it.
-# Both build the whole workspace for the same --target by the same rustc, or the functions' names differ and the profile
-# matches nothing. For the same reason LTO is off in Cargo's profile, and `use` has rustc.sh ask for it: fat or thin, as
-# CARGO_PROFILE_DIST_LTO says.
+# Both name every function alike whatever the platform and the flags (wrap.rs), so one profile serves several (ADR-133).
 set -euo pipefail
-how=$1
+how=$1 here=$(pwd -W 2> /dev/null || pwd) # (`-W`: a path as rustc knows it, in Windows' bash)
 shift
 case $how in
-  count) export RUSTFLAGS="${RUSTFLAGS:-} -Cprofile-generate=${TMPDIR:-/tmp}/pondra-counts" ;;  # (where a program says nothing else: train.py does)
+  count) # (LTO off: it would only make the build longer)
+    export RUSTFLAGS="${RUSTFLAGS:-} -Cprofile-generate=${TMPDIR:-/tmp}/pondra-counts" CARGO_PROFILE_DIST_LTO=off ;; # (where a program says nothing else: train.py does)
   use)
-    profile=$(realpath "$1")
+    profile=$here/$1
     shift
-    export RUSTFLAGS="${RUSTFLAGS:-} -Cprofile-use=$profile -Clinker-plugin-lto -Cembed-bitcode=yes"
-    export RUSTC_WRAPPER=$(realpath "$(dirname "$0")")/rustc.sh PROFILED_LTO=${CARGO_PROFILE_DIST_LTO:-thin}
+    export RUSTFLAGS="${RUSTFLAGS:-} -Cprofile-use=$profile"
     # (what a start of the program that counted ran, which train.py wrote beside the profile: tools/startup_layout.rs)
     if [ -n "${PONDRA_STARTUP_LAYOUT:-}" ]; then export PONDRA_STARTUP_LAYOUT=$profile.start; fi
     ;;
   *) echo "build.sh count COMMAND… | use PROFILE COMMAND…" >&2 && exit 2 ;;
 esac
-export CARGO_PROFILE_DIST_LTO=off
-# (what cargo-zigbuild, which links a release, sets for a target that is this machine too: Cargo then hashes a build script
-# as the machine's own, and with it the names of every crate over one. Said for both, so any two of our builds agree)
-export CARGO_TARGET_APPLIES_TO_HOST=false CARGO_UNSTABLE_TARGET_APPLIES_TO_HOST=true __CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS=nightly
+mkdir -p target
+rustc -O --edition 2021 -o target/wrap.exe "$(dirname "$0")/wrap.rs" # (`.exe`: Windows wants it, the others don't mind)
+export RUSTC_WRAPPER=$here/target/wrap.exe
 exec "$@"

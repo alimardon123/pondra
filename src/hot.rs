@@ -1300,6 +1300,13 @@ impl Known {
     }
 }
 
+/// `known` of rows that hold each value of `column` once: as many values as there are rows.
+pub(crate) fn each_once(known: Arc<HashMap<String, Known>>, column: &str) -> Arc<HashMap<String, Known>> {
+    let mut known = Arc::unwrap_or_clone(known);
+    known.entry(column.to_string()).or_default().distinct = Some(usize::MAX); // (`Known::count` holds it to the rows)
+    Arc::new(known)
+}
+
 /// The types whose least and greatest value the planner is told (`known`, a log piece's `ends`): numbers, dates and times.
 fn measured(t: &DataType) -> bool { t.is_numeric() || matches!(t, DataType::Date32 | DataType::Date64 | DataType::Timestamp(..)) }
 
