@@ -1496,7 +1496,7 @@ async fn in_key_order(lake: &Lake, table: &str, meta: &TableMeta, upto: u64, kee
         return files_in_key_order(lake, meta, keep_deleted).await;
     }
     let ctx = lake.session();
-    let rows = stays_of(raw(lake, &ctx, table, meta, Some(upto), scope).await?, meta, keep_deleted)?;
+    let rows = stays_of(raw(lake, &ctx, table, meta, Some(upto), false, scope).await?, meta, keep_deleted)?;
     let order = meta.key.iter().map(|k| datafusion::prelude::ident(k).sort(true, false)).chain([datafusion::prelude::ident("_ord").sort(true, false)]);
     Ok(rows.sort(order.collect())?.execute_stream().await?)
 }
@@ -1606,7 +1606,7 @@ async fn latest_files(from: &Lake, to: &Lake, table: &str, meta: &TableMeta, upt
 /// The latest row of each key of `meta`'s files and the log up to `upto` (`latest_sql`), as a frame and the session it is made in.
 async fn latest_frame(lake: &Lake, table: &str, meta: &TableMeta, upto: u64, keep_deleted: bool, scope: &crate::rights::Scope) -> Result<(SessionContext, DataFrame)> {
     let ctx = lake.session();
-    ctx.register_table("__raw", raw(lake, &ctx, table, meta, Some(upto), scope).await?.into_view())?;
+    ctx.register_table("__raw", raw(lake, &ctx, table, meta, Some(upto), false, scope).await?.into_view())?;
     let df = ctx.sql(&latest_sql(meta, "__raw", true, keep_deleted)).await?;
     Ok((ctx, df))
 }

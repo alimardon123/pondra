@@ -100,7 +100,7 @@ pub async fn table(lake: &Lake, ctx: &SessionContext, name: &str, upto: Option<u
         // (strictly before `v`: at `v` itself the table may already be there, as after CREATE TABLE)
         return Err(unmade(t, v, ms));
     }
-    let rows = rows_then(lake, ctx, &local, &meta, &kept, &at, upto, sys, scope).await?;
+    let rows = rows_then(lake, ctx, &local, &meta, kept, &at, upto, sys, scope).await?;
     Ok((named, crate::query::named(ctx, rows.into_view(), &meta, false)?, attached))
 }
 
@@ -133,7 +133,7 @@ async fn own_then(lake: &Lake, ctx: &SessionContext, t: &str, local: &str, meta:
         }
         Err(e) => return Err(e.context(format!("{t} AT (…)"))),
     };
-    crate::query::named(ctx, crate::query::table_view_once(lake, ctx, local, entry, None, scope).await?, meta, false)
+    crate::query::named(ctx, crate::query::table_view_once(lake, ctx, local, entry, None, None, scope).await?, meta, false)
 }
 
 /// `name` as a REPEATABLE READ transaction's snapshot, commit `n`, reads it once its files have rows of a commit after `n`
@@ -147,7 +147,7 @@ pub(crate) async fn in_snapshot(lake: &Lake, ctx: &SessionContext, name: &str, m
         return Err(crate::codes::coded("40001", format!("could not serialize access to {name}: rows of it moved into its files since this transaction's snapshot, and it keeps no past to read them as they were then. Run the transaction again")));
     }
     // (the log to the newest commit, and every change's old versions taken out: those alive at `n` come back from `$deleted`)
-    Ok(rows_then(lake, ctx, name, meta, &None, &At::Version(n as i64), None, sys, scope).await?.into_view())
+    Ok(rows_then(lake, ctx, name, meta, None, &At::Version(n as i64), None, sys, scope).await?.into_view())
 }
 
 /// Can `meta`'s table be read as it was at commit `n`: not made after it, its past kept from `n` or before (`kept_since`),
@@ -165,43 +165,34 @@ pub(crate) fn as_of(meta: &TableMeta, n: u64) -> bool {
 /// aside's `$deleted`, kept with it (`Was`).
 /// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
 #[allow(clippy::too_many_arguments)]
-fn rows_then<'a>(lake: &'a Lake, ctx: &'a SessionContext, local: &'a str, meta: &'a Arc<TableMeta>, kept: &'a Option<Option<Arc<TableMeta>>>, at: &'a At, upto: Option<u64>, sys: bool, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<DataFrame>> {
+fn rows_then<'a>(lake: &'a Lake, ctx: &'a SessionContext, local: &'a str, meta: &'a Arc<TableMeta>, kept: Option<Option<Arc<TableMeta>>>, at: &'a At, upto: Option<u64>, sys: bool, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<DataFrame>> {
     Box::pin(rows_then_body(lake, ctx, local, meta, kept, at, upto, sys, scope))
 }
 
 /// `rows_then`'s body, as its box polls it.
 #[allow(clippy::too_many_arguments)]
-async fn rows_then_body(lake: &Lake, ctx: &SessionContext, local: &str, meta: &Arc<TableMeta>, kept: &Option<Option<Arc<TableMeta>>>, at: &At, upto: Option<u64>, sys: bool, scope: &crate::rights::Scope) -> Result<DataFrame> {
+async fn rows_then_body(lake: &Lake, ctx: &SessionContext, local: &str, meta: &Arc<TableMeta>, kept: Option<Option<Arc<TableMeta>>>, at: &At, upto: Option<u64>, sys: bool, scope: &crate::rights::Scope) -> Result<DataFrame> {
     use crate::text::{CREATED, ROW_ID, UPDATED, VERSION};
     if !meta.key.is_empty() {
-        return keyed(lake, ctx, local, meta, at, upto, sys, scope).await;
+        return keyed(lake, ctx, local, meta, kept.is_some(), at, upto, sys, scope).await;
     }
     let ts = |us: i64| lit(ScalarValue::TimestampMicrosecond(Some(us), Some("UTC".into())));
     let user: Vec<Expr> = meta.columns().map(|(c, _)| ident(c)).collect();
     let shown = |more: Vec<Expr>| user.iter().cloned().chain(more).collect::<Vec<_>>();
     let system = || if sys { [ROW_ID, VERSION, CREATED, UPDATED].map(col).to_vec() } else { vec![] };
-    let rows = match kept {
-        None => crate::query::table_view(lake, ctx, local, meta, true, upto, scope).await?,
-        Some(d) => crate::query::aside_view(lake, local, meta, d.clone(), upto, scope).await?,
+    let upto = Some(upto.unwrap_or_else(|| lake.visible()));
+    let dmeta = match kept {
+        Some(d) => d, // (kept aside with the table it is the changed rows of)
+        None => crate::query::stands(lake, local, meta).await?,
     };
-    let rows = ctx.read_table(rows)?;
+    let rows = ctx.read_table(crate::query::aside_view(lake, local, meta, dmeta.clone(), upto, scope).await?)?;
     let made = match at {
         At::Version(n) => col(VERSION).lt_eq(lit(*n)),
         At::Time(us) => col(UPDATED).lt_eq(ts(*us)),
     };
     let mut out = rows.filter(made)?.select(shown(system()))?;
-    let deleted = crate::sys::deleted(local);
-    let dmeta = match (meta.changed, kept) {
-        (false, _) => None,
-        (true, Some(d)) => d.clone(), // (kept aside with the table it is the changed rows of)
-        (true, None) => lake.cat.meta(&table_key(&deleted)).await?,
-    };
     if let Some(dmeta) = dmeta {
-        let d = match kept.is_some() {
-            false => crate::query::table_view(lake, ctx, &deleted, &dmeta, true, upto, scope).await?,
-            true => crate::query::aside_view(lake, &deleted, &dmeta, None, upto, scope).await?,
-        };
-        let d = ctx.read_table(d)?;
+        let d = ctx.read_table(crate::query::aside_view(lake, &crate::sys::deleted(local), &dmeta, None, upto, scope).await?)?;
         let old = match at {
             At::Version(n) => d.clone().filter(col("_old_version").lt_eq(lit(*n)).and(col(VERSION).gt(lit(*n))))?,
             At::Time(us) => {
@@ -238,7 +229,7 @@ async fn rows_then_body(lake: &Lake, ctx: &SessionContext, local: &str, meta: &A
 /// newest of those (a merge marks a version it lets go dead in the next one it read, maybe past a version in the history). Each key's newest
 /// part is worked out from the keys of every part but the oldest, so a table of one file and a short past reads its file
 /// once, less the keys the past or the log hold.
-async fn keyed(lake: &Lake, ctx: &SessionContext, name: &str, table: &TableMeta, at: &At, upto: Option<u64>, sys: bool, scope: &crate::rights::Scope) -> Result<DataFrame> {
+async fn keyed(lake: &Lake, ctx: &SessionContext, name: &str, table: &TableMeta, aside: bool, at: &At, upto: Option<u64>, sys: bool, scope: &crate::rights::Scope) -> Result<DataFrame> {
     use crate::text::{CREATED, ROW_ID, UPDATED, VERSION};
     use datafusion::functions_aggregate::expr_fn::first_value;
     let meta = crate::sys::with_sys(table);
@@ -248,7 +239,7 @@ async fn keyed(lake: &Lake, ctx: &SessionContext, name: &str, table: &TableMeta,
         At::Version(n) => col(VERSION).lt_eq(lit(*n)),
         At::Time(us) => col(UPDATED).lt_eq(ts(*us)),
     };
-    let (tail, files) = crate::query::sources(lake, ctx, name, &meta, upto, scope).await?;
+    let (tail, files) = crate::query::sources(lake, ctx, name, &meta, upto, aside, scope).await?;
     let tail = tail.map(|t| t.filter(made.clone())).transpose()?;
     let mut parts = vec![];
     if !meta.versions.is_empty() {

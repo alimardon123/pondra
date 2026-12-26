@@ -542,7 +542,7 @@ async fn read_state(lake: &Lake, name: &str, at: u64, keys: Option<&RecordBatch>
     let meta: Arc<TableMeta> = Arc::new(table_meta(lake, name).await?);
     let node = crate::auth::Principal::node().scope; // (the node's own work)
     let ctx = session_for(lake, "", "", None, &node).await?;
-    let provider = crate::query::table_view_once(lake, &ctx, name, meta.clone(), Some(at), &node).await?;
+    let provider = crate::query::table_view_once(lake, &ctx, name, meta.clone(), Some(at), None, &node).await?;
     ctx.register_table("__state", crate::query::named(&ctx, provider, &meta, false)?)?;
     match keys {
         None => Ok(ctx.table("__state").await?.collect().await?),

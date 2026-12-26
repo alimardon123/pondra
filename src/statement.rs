@@ -1005,7 +1005,7 @@ pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, who: &cra
     }
     let on = meta.key.iter().zip(crate::serve::typed(&meta, &parts)?).map(|(c, v)| Expr::Column(datafusion::common::Column::from_name(c)).eq(lit(v))).reduce(Expr::and).expect("(a key has a column)");
     let ctx = lake.session_with(1);
-    ctx.register_table("__key", crate::query::raw(lake, &ctx, name, &meta, None, scope).await?.filter(on)?.into_view())?;
+    ctx.register_table("__key", crate::query::raw(lake, &ctx, name, &meta, None, false, scope).await?.filter(on)?.into_view())?;
     let named = |c: &str| datafusion::sql::sqlparser::ast::Ident::with_quote('"', c).to_string();
     let sql = match meta.merge.is_empty() {
         // Upsert table: the newest version of the key wins (no window over the whole table).

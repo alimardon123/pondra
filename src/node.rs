@@ -11414,6 +11414,166 @@ mod tests {
         .await
     }
 
+    /// The first column's numbers in `rows`, summed.
+    fn summed(rows: &[datafusion::arrow::record_batch::RecordBatch]) -> i64 {
+        use datafusion::arrow::array::AsArray;
+        rows.iter().filter_map(|b| datafusion::arrow::compute::sum(b.column(0).as_primitive::<datafusion::arrow::datatypes::Int64Type>())).sum()
+    }
+
+    /// `sql`'s first column summed, planned as things are now, and run once `changes` are made.
+    async fn planned_then(app: &crate::app::App, sql: &str, changes: &[&str]) -> i64 {
+        let node = crate::auth::Principal::node();
+        let ctx = crate::query::session_for(&app.lake, sql, "", None, &node.scope).await.unwrap();
+        let planned = crate::engine::sql(&ctx, sql).await.unwrap();
+        for change in changes {
+            run_sql(app, &node, change).await.unwrap_or_else(|e| panic!("{change}: {e:#}"));
+        }
+        summed(&planned.collect().await.unwrap())
+    }
+
+    /// A view kept by key, its rows changed three times: every state of it sums to the rows of `t`, 4 (invariant 639's tests).
+    async fn view_of_four(app: &crate::app::App) {
+        let node = crate::auth::Principal::node();
+        run_sql(app, &node, "CREATE TABLE t (g BIGINT, v BIGINT)").await.unwrap();
+        run_sql(app, &node, "INSERT INTO t VALUES (1, 1)").await.unwrap();
+        run_sql(app, &node, "CREATE MATERIALIZED VIEW b AS SELECT g, median(v) AS m, count(*) AS n FROM t GROUP BY g").await.unwrap();
+        for _ in 0..3 {
+            run_sql(app, &node, "INSERT INTO t VALUES (1, 1)").await.unwrap();
+            run_sql(app, &node, "REFRESH MATERIALIZED VIEW b").await.unwrap();
+        }
+        assert_eq!(run_sql(app, &node, "SELECT sum(n) AS n FROM b").await.unwrap(), "4");
+    }
+
+    const B_REPLACED: &str = "CREATE OR REPLACE MATERIALIZED VIEW b AS SELECT g, median(v) AS m, count(*) AS n, 2 AS two FROM t GROUP BY g";
+
+    /// A query planned before a view is replaced and run after reads the old view whole: never the old one's rows without what its runs
+    /// took out, which are in its own `$deleted`, not in the new one's (invariant 639).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_view_replaced_between_a_querys_plan_and_its_scan_is_read_whole() {
+        async {
+            let (app, marks) = lake_app().await;
+            view_of_four(&app).await;
+            assert_eq!(planned_then(&app, "SELECT n FROM b", &[B_REPLACED]).await, 4, "the old view's rows");
+            assert_eq!(planned_then(&app, "SELECT a.n FROM b a JOIN b ON a.g = b.g", &[&B_REPLACED.replace("2 AS two", "3 AS two")]).await, 4, "read twice");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// The same for a view of each row, whose rows the changes of its table change as they come (invariant 639).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_view_of_rows_replaced_between_a_querys_plan_and_its_scan_is_read_whole() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE t (g BIGINT, v BIGINT)", "INSERT INTO t VALUES (1, 1), (2, 1)", "CREATE MATERIALIZED VIEW r AS SELECT g, v FROM t", "UPDATE t SET v = 5 WHERE g = 1", "UPDATE t SET v = 7 WHERE g = 1"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT sum(v) AS v FROM r").await.unwrap(), "8");
+            let changes = ["CREATE OR REPLACE MATERIALIZED VIEW r AS SELECT g, v + 100 AS v FROM t", "INSERT INTO t VALUES (3, 1000)"];
+            assert_eq!(planned_then(&app, "SELECT v FROM r", &changes).await, 8, "the old view's rows");
+            assert_eq!(run_sql(&app, &node, "SELECT sum(v) AS v FROM r").await.unwrap(), "1308", "the new one's");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A table whose rows are all in the log yet, dropped and made again between a query's plan and its scan: the old one's rows are read,
+    /// changed ones as they were changed, and none the new one has in the log under the name (invariant 639).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_in_the_hot_log_made_again_between_a_querys_plan_and_its_scan_is_the_old_one() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for (changed, again) in [(false, false), (false, true), (true, false), (true, true)] {
+                for sql in ["CREATE TABLE h (g BIGINT, v BIGINT)", "INSERT INTO h VALUES (1, 1), (2, 2)", "UPDATE h SET v = 5 WHERE g = 1"] {
+                    if changed || !sql.starts_with("UPDATE") {
+                        run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    }
+                }
+                let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("h")).await.unwrap().expect("its entry");
+                assert!(meta.files.is_empty(), "its rows are in the log alone");
+                let changes = ["DROP TABLE h", "CREATE TABLE h (g BIGINT, v BIGINT)", "INSERT INTO h VALUES (1, 100)", "UPDATE h SET v = 200"];
+                let sum = planned_then(&app, "SELECT v FROM h", if again { &changes } else { &changes[..1] }).await;
+                assert_eq!(sum, if changed { 7 } else { 3 }, "changed {changed}, made again {again}");
+                run_sql(&app, &node, "DROP TABLE IF EXISTS h").await.unwrap();
+            }
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A keyed table dropped and made again under its name: a query planned before reads the old one's rows, and a read whose table's
+    /// entry was found before, and whose log is looked at after, is refused (40001), so that its statement is planned again: never the
+    /// new one's rows as the old one's. A plain table's too (invariant 639).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_keyed_table_made_again_as_it_is_read_is_the_old_one_or_refused() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for (key, filed) in [(" PRIMARY KEY", false), (" PRIMARY KEY", true), ("", false), ("", true)] {
+                let create = format!("CREATE TABLE k (id BIGINT{key}, v BIGINT)");
+                let made = [create.as_str(), "INSERT INTO k VALUES (1, 1), (2, 2)", "UPDATE k SET v = 5 WHERE id = 1"];
+                let again = ["DROP TABLE k", create.as_str(), "INSERT INTO k VALUES (1, 100), (3, 300)", "UPDATE k SET v = 200 WHERE id = 1"];
+                for sql in made {
+                    run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+                if filed {
+                    app.tier_all(0).await.unwrap();
+                }
+                assert_eq!(planned_then(&app, "SELECT v FROM k", &again).await, 7, "{create}, in files {filed}");
+                // (the entry found, then the table made again, then its log read under the name)
+                let found = app.lake.cat.meta(&crate::store::table_key("k")).await.unwrap().expect("its entry");
+                for sql in again {
+                    run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+                let ctx = app.lake.session();
+                let read = crate::query::table_view(&app.lake, &ctx, "k", &found, false, None, &node.scope).await;
+                assert_eq!(read.err().map(|e| crate::codes::of(&e)), Some("40001"), "{create}, in files {filed}: refused");
+                assert_eq!(run_sql(&app, &node, "SELECT sum(v) AS v FROM k").await.unwrap(), "500", "the new one's rows");
+                run_sql(&app, &node, "DROP TABLE k").await.unwrap();
+            }
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A view replaced as a query of it is read by several nodes: a member that planned its part before reads the old view's rows, and so
+    /// does one that reads it whole and plans after; one whose part is of it and plans after refuses it (40001), so the query runs where
+    /// it was asked. Never the old rows with the new view's `$deleted` (invariant 639).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_view_replaced_as_several_nodes_read_it_is_read_whole_or_refused() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            view_of_four(&app).await;
+            run_sql(&app, &node, "CREATE TABLE big AS SELECT value AS id, 1 + value % 1000 AS g FROM range(0, 20000)").await.unwrap();
+            app.tier_all(0).await.unwrap();
+            run_sql(&app, &node, "INSERT INTO t VALUES (1, 1)").await.unwrap(); // (one version of the view's row in its files, one in the log)
+            run_sql(&app, &node, "REFRESH MATERIALIZED VIEW b").await.unwrap();
+            let (sliced, whole) = ("SELECT n FROM b", "SELECT b.n FROM big JOIN b ON big.g = b.g");
+            for (i, (sql, planned, want)) in [(sliced, true, Some(5)), (sliced, false, None), (whole, true, Some(100)), (whole, false, Some(100))].into_iter().enumerate() {
+                let replaced = async { drop(run_sql(&app, &node, &B_REPLACED.replace("2 AS two", &format!("{i} AS two{i}"))).await.unwrap()) };
+                let got = crate::spmd::dealt_rows(&app.lake, sql, 3, planned, replaced, &node.scope).await;
+                match (got, want) {
+                    (Ok(rows), Some(want)) => assert_eq!(summed(&rows), want, "{sql}, planned before {planned}"),
+                    (Err(e), None) => assert_eq!(crate::codes::of(&e), "40001", "{e:#}"),
+                    (Ok(rows), None) => panic!("{sql}: read as {} and not refused", summed(&rows)),
+                    (Err(e), Some(_)) => panic!("{sql}, planned before {planned}: {e:#}"),
+                }
+                // (the new view's rows changed once more, so that it has a `$deleted` of its own; as many as before)
+                run_sql(&app, &node, "DELETE FROM t WHERE v = 9").await.unwrap();
+                run_sql(&app, &node, "INSERT INTO t VALUES (2, 9)").await.unwrap();
+                run_sql(&app, &node, "REFRESH MATERIALIZED VIEW b").await.unwrap();
+                run_sql(&app, &node, "DELETE FROM t WHERE v = 9").await.unwrap();
+                run_sql(&app, &node, "REFRESH MATERIALIZED VIEW b").await.unwrap();
+                app.tier_all(0).await.unwrap();
+            }
+            marks.abort();
+        }
+        .await
+    }
+
     /// A RENAME or a DROP of a column carries the grants on it (`users::columns_followed`): a column list takes the new name,
     /// a row filter reads it, a stale name in a list leaves, a DROP that a row filter reads refuses until it is revoked, and a
     /// transaction's RENAME of a column a grant names refuses.
