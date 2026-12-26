@@ -237,7 +237,10 @@ fn dimensions(out: String) -> String {
     WRONG.replace_all(&out, "expected $1 dimensions, not $2").into_owned()
 }
 
-const POSTGRES_SAYS: &[(&str, &str)] = &[("Scalar subquery returned more than one row", "more than one row returned by a subquery used as an expression")];
+const POSTGRES_SAYS: &[(&str, &str)] = &[
+    ("Scalar subquery returned more than one row", "more than one row returned by a subquery used as an expression"),
+    ("pg_temp, public.", "public."), // (`text::TEMP_FIRST`: a table that isn't there, beside one of the session's own)
+];
 
 /// What a spill that is off says, in the setting a user can change: a page's query pool, `memory_gb`, or a node's `PONDRA_SPILL_GB`.
 #[cfg(target_arch = "wasm32")]

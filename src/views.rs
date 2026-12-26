@@ -1299,9 +1299,7 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
     let sql_types = {
         let names: Vec<String> = columns.iter().map(|(c, _)| c.clone()).collect();
         let query = if finish.is_none() { written } else { sql };
-        let mut held = crate::write::query_types(lake, query, &names, scope).await;
-        held.extend(crate::column_types::held_in(crate::query::run_schema(&ctx, &plan)?.fields())); // (an INET column's: its mark)
-        held
+        crate::write::query_types(lake, query, &names, crate::query::run_schema(&ctx, &plan)?.fields(), scope).await
     };
     let mut meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types: sql_types.clone(), ..Default::default() }); entry.key = key; entry.merge = merge; entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry.marks = Some(crate::log::new_marks()); entry.history = history; entry.finish = finish.clone(); entry.null_sums = null_sums(&not_null_read(lake, &plan).await?); entry };
     meta.publish = meta.publish.iter().filter(|f| crate::outside::refused(&meta, f).is_none()).cloned().collect(); // (said by `ddl`: `outside::left_out`)
@@ -1373,8 +1371,7 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
         }
         let columns: Vec<(String, String)> = shown.iter().filter(|(c, _)| c != "_deleted").cloned().collect(); // (finished, if it is)
         let shown_names: Vec<String> = shown.iter().map(|(c, _)| c.clone()).collect();
-        let mut sql_types = crate::write::query_types(lake, written, &shown_names, scope).await;
-        sql_types.extend(crate::column_types::held_in(crate::query::run_schema(&ctx, &plan)?.fields()));
+        let sql_types = crate::write::query_types(lake, written, &shown_names, crate::query::run_schema(&ctx, &plan)?.fields(), scope).await;
         puts.push((table_key(&o.into), json(&{ let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry })));
         if lake.cat.get::<TableMeta>(&table_key(EXPECTED)).await?.is_none() && !puts.iter().any(|(k, _)| *k == table_key(EXPECTED)) {
             puts.push((table_key(EXPECTED), json(&expected_table(lake))));
@@ -1515,11 +1512,26 @@ fn keys_repeat(plan: &LogicalPlan, keys: usize) -> bool {
 pub(crate) async fn finished(lake: &Lake, ctx: &datafusion::prelude::SessionContext, sql: &str, plan: &LogicalPlan, scope: &crate::rights::Scope) -> Result<Option<(String, LogicalPlan, crate::finish::Finish, bool)>> {
     let names: Vec<String> = plan.schema().fields().iter().map(|f| f.name().clone()).collect();
     let aggregates = ctx.state().aggregate_functions().keys().cloned().collect();
-    let Some(mut split) = crate::finish::split(sql, &names, &aggregates, true)? else { return Ok(None) };
+    use datafusion::sql::sqlparser::ast;
+    // (which column of its FROM a name of the query is)
+    let from = top_aggregate(plan).map(|a| a.inputs()[0].schema().clone());
+    let place = |e: &ast::Expr| {
+        let part = crate::text::ident;
+        let (table, column) = match e {
+            ast::Expr::Identifier(i) => (None, part(i)),
+            ast::Expr::CompoundIdentifier(p) => {
+                let (column, table) = p.split_last()?;
+                (Some(crate::query::table_ref(&table.iter().map(part).collect::<Vec<_>>().join("."))), part(column))
+            }
+            _ => return None,
+        };
+        from.as_ref()?.index_of_column_by_name(table.as_ref(), &column)
+    };
+    let Some(mut split) = crate::finish::split(sql, &names, &aggregates, true, &place)? else { return Ok(None) };
     // (an average or a variance kept as its query's own state needs the lake's format 7, which a node from before can't
     // merge: while one runs, the view keeps a sum and a count, or moments, as before, and answers as views did then)
     if split.parts && crate::format::require(lake, crate::fvar::PARTS_FORMAT, "a materialized view that keeps avg, var or stddev as its query's own state").await.is_err() {
-        split = crate::finish::split(sql, &names, &aggregates, false)?.context("the view's query, split again")?;
+        split = crate::finish::split(sql, &names, &aggregates, false, &place)?.context("the view's query, split again")?;
     }
     let planned = crate::sys::planned(&split.partial)?;
     let partial = crate::engine::sql(&session_for(lake, &planned, "", None, scope).await?, &planned).await?.logical_plan().clone();
@@ -1733,8 +1745,7 @@ async fn create_sessions(lake: &Lake, name: &str, sql: &str, source: String, src
     ensure!(s.keys.iter().all(|k| out.field_with_unqualified_name(k).is_ok()), coded("42P17", "a session view SELECTs its GROUP BY columns, as they are named"));
     let columns: Vec<(String, String)> = out.fields().iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect();
     let names: Vec<String> = columns.iter().map(|(c, _)| c.clone()).collect();
-    let mut sql_types = crate::write::query_types(lake, &with, &names, scope).await;
-    sql_types.extend(crate::column_types::held_in(out.fields()));
+    let sql_types = crate::write::query_types(lake, &with, &names, out.fields(), scope).await;
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry };
     let id = new_id(lake, &uuid::Uuid::new_v4().to_string()).await?;
     let view = View { object_id: Default::default(), source, sql: sql.into(), emit: None, sessions: Some(s), ids: false, join: None, fill: None, expect: vec![], once: None, written: None, rerun: None, matches: None, from, authored: None, looks_up: vec![], defined: None, id, how: vec![] };
@@ -2697,10 +2708,10 @@ pub async fn row_views(lake: &Lake, table: &str) -> Result<Vec<(String, TableMet
 
 /// The view's query as planned, its source read as a plain table (how the source keeps its rows, a GROUP BY view's
 /// combining read with its markers, is the source's own): what it reads is its definition's, whoever asks (the node's
-/// own scope).
+/// own scope), so the lake's tables, whatever the session that changes one has under a name of theirs (`set::of_node`).
 async fn plan(lake: &Lake, v: &View) -> Result<LogicalPlan> {
     let src: TableMeta = lake.cat.get(&table_key(&v.source)).await?.with_context(|| format!("no table {}", v.source))?;
-    over_plain(lake, &v.sql, &v.source, &src, &crate::auth::Principal::node().scope).await
+    crate::set::of_node(Box::pin(over_plain(lake, &v.sql, &v.source, &src, &crate::auth::Principal::node().scope))).await
 }
 
 /// Query `sql` planned over its source `source` (`src`) read as a plain table of its columns, the other tables it reads as
@@ -3728,10 +3739,12 @@ pub(crate) fn merges(plan: &LogicalPlan, up: Option<(&str, &TableMeta)>) -> Resu
     let plain = "an aggregating view must be a plain SELECT … GROUP BY (no HAVING, ORDER BY or LIMIT)";
     let LogicalPlan::Projection(p) = plan else { bail!(plain) };
     ensure!(matches!(p.input.as_ref(), LogicalPlan::Aggregate(_)), plain);
+    let mut shown = std::collections::HashSet::new();
     for (e, f) in p.expr.iter().zip(plan.schema().fields()) {
         let Expr::Column(c) = e.clone().unalias_nested().data else { bail!("column {} must be a group key or one aggregate: {e}", f.name()) };
         let i = agg.schema.index_of_column(&c)?;
         if i < agg.group_expr.len() {
+            shown.insert(i);
             if let Some((source, m)) = up {
                 ensure!(of_keys(&agg.group_expr[i], m), rollup(source, m)); // (a rollup's keys are its source's)
             }
@@ -3773,6 +3786,12 @@ pub(crate) fn merges(plan: &LogicalPlan, up: Option<(&str, &TableMeta)>) -> Resu
         merge.insert(f.name().clone(), m.to_string());
     }
     ensure!(!key.is_empty(), coded("42P17", "an aggregating view needs GROUP BY columns in its SELECT"));
+    // (a key the table wouldn't hold would make its groups one: only a column its keys determine, the planner's own, may be missing)
+    let named: Vec<String> = shown.iter().map(|i| agg.group_expr[*i].schema_name().to_string()).collect();
+    let implied = datafusion::common::get_target_functional_dependencies(agg.input.schema(), &named).unwrap_or_default();
+    if let Some((_, e)) = agg.group_expr.iter().enumerate().find(|(i, e)| !shown.contains(i) && !matches!(e, Expr::Column(c) if agg.input.schema().index_of_column(c).is_ok_and(|i| implied.contains(&i)))) {
+        bail!("GROUP BY's key {e} must be among the view's columns");
+    }
     Ok((key, merge))
 }
 
@@ -3893,8 +3912,7 @@ async fn create_join(lake: &Lake, name: &str, sql: &str, source: String, mut j: 
     j.tables = tables;
     let now = lake.visible();
     let names: Vec<String> = columns.iter().map(|(c, _)| c.clone()).collect();
-    let mut sql_types = crate::write::query_types(lake, sql, &names, scope).await;
-    sql_types.extend(crate::column_types::held_in(planned.fields()));
+    let sql_types = crate::write::query_types(lake, sql, &names, planned.fields(), scope).await;
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(now, crate::log::now_ms()); entry };
     let id = new_id(lake, &uuid::Uuid::new_v4().to_string()).await?;
     let view = View { object_id: Default::default(), source, sql: sql.into(), emit: None, sessions: None, ids: false, join: Some(j), fill: None, expect: vec![], once: None, written, rerun: None, matches: None, from, authored: None, looks_up: vec![], defined: None, id, how: vec![] };
