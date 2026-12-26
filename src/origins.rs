@@ -254,6 +254,21 @@ mod tests {
         assert!(res.headers().get("access-control-allow-credentials").is_none(), "a page sends its own token, never the console's cookie");
     }
 
+    /// The JavaScript client in a page of another origin: each header of ours it sends or reads is one that a preflight allows or an answer
+    /// shows (but `x-pondra-owner`, which only a program that holds the node sends). Its session's was in neither, so a browser refused
+    /// every request of it.
+    #[tokio::test]
+    async fn the_javascript_clients_headers_pass_a_browser() {
+        let client = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/js/index.js")).unwrap();
+        let named: std::collections::BTreeSet<&str> = client.split("\"x-pondra-").skip(1).filter_map(|rest| rest.split('"').next()).filter(|n| *n != "owner").collect();
+        let (before, after) = (app("https://app.example").oneshot(preflight_of("https://app.example")).await.unwrap(), app("https://app.example").oneshot(ask(Some("https://app.example"))).await.unwrap());
+        let lists = values(&before, "access-control-allow-headers")[0].clone() + ", " + &values(&after, "access-control-expose-headers")[0];
+        assert!(named.contains("session"), "{named:?}");
+        for name in named {
+            assert!(lists.split(", ").any(|h| h == format!("x-pondra-{name}")), "x-pondra-{name}");
+        }
+    }
+
     #[tokio::test]
     async fn an_unlisted_origin_and_no_origin_get_no_headers() {
         for req in [ask(Some("https://evil.example")), ask(None)] {
