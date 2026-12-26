@@ -2,23 +2,23 @@
 //! the group of a row of two or more keys column by column (a hash of each, a probe, then each column compared in a
 //! pass of its own), and of one string key by its bytes: TPC-H q1's `GROUP BY l_returnflag, l_linestatus` took
 //! 14.6 ns a row at SF10, a third of the query. Here a row's key is one 128-bit word a column, read once: a
-//! fixed-width value's bits, a string of 12 bytes or fewer its view (which holds all of it), NULL a word no value
-//! has; and its group is found with one hash and one probe of a table that stays in cache.
+//! fixed-width value's bits, a text's word (`Texts`), NULL a word no value has; and its group is found with one hash and
+//! one probe of a table that stays in cache.
 //!
 //! The answer is the same: the same accumulators, made as DataFusion makes them, take the same rows, arguments and
 //! filters, and the output is the partial aggregate's (its group columns, then each accumulator's state). Past `most`
-//! groups, once more than half of `most / 2` or more rows began a group of their own (a sign of many), at a batch with a
-//! string longer than 12 bytes in a key, or where the memory pool refuses the table's growth,
-//! the groups so far go up as they are and the rest of the input, that batch first, goes to DataFusion's own partial
-//! aggregate: a partial aggregate may send a group up more than once (DataFusion's does when memory runs short), and
-//! the final one merges them.
+//! groups, once more than half of `most / 2` or more rows began a group of their own (a sign of many), at a batch whose
+//! longer texts are too much to keep or whose groups aren't known to be few for the rows, or where the memory pool
+//! refuses the table's growth, the groups so far go up as they are and the rest of the input, that batch first, goes to
+//! DataFusion's own partial aggregate: a partial aggregate may send a group up more than once (DataFusion's does when
+//! memory runs short), and the final one merges them.
 //!
 //! `FewGroups` has each partial aggregate of one grouping set run so, of input in no order, with no limit, no dynamic
 //! filter and no DISTINCT or ordered aggregate, whose keys are of the types `Kind` takes and are two or more columns or a
 //! string one (one fixed-width key DataFusion finds about as fast); last of the physical rules. To everything that looks
 //! at a plan it stays the partial aggregate it was (`shown`).
 
-use datafusion::arrow::array::{Array, ArrayData, ArrayRef, AsArray, BinaryViewArray, BooleanArray, RecordBatch};
+use datafusion::arrow::array::{Array, ArrayData, ArrayRef, AsArray, BooleanArray, RecordBatch};
 use datafusion::arrow::buffer::{BooleanBuffer, MutableBuffer, NullBuffer};
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::arrow::util::bit_util::get_bit;
@@ -27,7 +27,7 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{internal_err, Result};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::TaskContext;
-use datafusion::logical_expr::{EmitTo, GroupsAccumulator};
+use datafusion::logical_expr::{EmitTo, Expr, ExprSchemable, GroupsAccumulator, LogicalPlan};
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::GroupsAccumulatorAdapter;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
@@ -42,8 +42,9 @@ use datafusion::physical_plan::{
 };
 use crate::places::Places;
 use crate::shown::{Runs, ShownExec};
+use crate::texts::{self, views, Texts};
 use futures::{Stream, StreamExt, TryStreamExt};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Groups a partial aggregate keeps in its own table before it hands the rest of its input on: past them the table
 /// no longer stays in cache, and DataFusion's finds a group as fast.
@@ -85,7 +86,7 @@ impl Kind {
             Kind::Fixed(16) => 1 << 127,
             Kind::Fixed(_) => 1 << 64,
             Kind::Bool => 2,
-            Kind::View => u32::MAX as u128,
+            Kind::View => texts::NULL,
         }
     }
 
@@ -107,8 +108,23 @@ impl Kind {
     }
 }
 
-/// Whether a key of this type is a whole number, by whose place its rows' group may be found (`Places`).
-pub(crate) fn by_place(key: &DataType) -> bool { matches!(Kind::of(key), Some(Kind::Fixed(1..=8))) }
+/// Whether `keys` are whole numbers all, by whose places the groups of `plan`'s rows may be found (`Places`).
+pub(crate) fn by_places(plan: &LogicalPlan, keys: &[Expr]) -> bool {
+    keys.iter().all(|k| k.get_type(plan.schema()).is_ok_and(|t| matches!(Kind::of(&t), Some(Kind::Fixed(1..=8)))))
+}
+
+/// How many rows `plan` gives, by the tables' counts, where they are many and their few groups by `keys` are found by their places.
+pub(crate) fn near(plan: &LogicalPlan, keys: &[Expr]) -> Option<u64> {
+    if !by_places(plan, keys) {
+        return None;
+    }
+    let all = crate::optimize::weighed(plan)?;
+    let groups = all.groups(keys)?;
+    (groups <= MOST as u64 && all.rows >= MANY.max(groups * ROWS_A_GROUP as u64)).then_some(all.rows)
+}
+
+/// The rows that are worth a plan of their own, at least.
+pub(crate) const MANY: u64 = 100_000;
 
 /// The groups' keys, a word a key column each, and an open-addressed table of their numbers.
 struct Table {
@@ -215,7 +231,7 @@ impl Table {
 }
 
 /// Where one batch's words of a key column come from: its values as they are (a view of 12 bytes or fewer is the
-/// string's word as it stands), or words worked out for it (where it has NULLs).
+/// text's word as it stands), or words worked out for it (where it has NULLs or longer texts).
 enum Src<'a> {
     U8(&'a [u8]),
     U16(&'a [u16]),
@@ -241,15 +257,6 @@ impl Src<'_> {
     }
 }
 
-/// A view column's views: its strings of 12 bytes or fewer are their own words (their bytes past their length are
-/// zeros, as Arrow writes them; were they not, one string would be two groups here, which the final aggregate merges).
-pub(crate) fn views(c: &ArrayRef) -> &[u128] {
-    match c.data_type() {
-        DataType::Utf8View => c.as_string_view().views(),
-        _ => c.as_binary_view().views(),
-    }
-}
-
 /// An aggregate's accumulator, its arguments and its FILTER, as DataFusion's partial aggregate has them.
 struct Acc {
     args: Vec<Arc<dyn PhysicalExpr>>,
@@ -266,6 +273,16 @@ pub(crate) fn accumulator(a: &Arc<AggregateFunctionExpr>) -> Result<Box<dyn Grou
     Ok(Box::new(GroupsAccumulatorAdapter::new(move || a.create_accumulator())))
 }
 
+/// How many rows the tables' counts expect `plan` to give, in one partition or all.
+fn counted(counts: &StatisticsContext, plan: &Arc<dyn ExecutionPlan>, partition: Option<usize>) -> Option<usize> { counts.compute(plan.as_ref(), &StatisticsArgs::new().with_partition(partition)).ok()?.num_rows.get_value().copied() }
+
+/// Whether the tables' counts say that the groups of `grouped` are few for the rows that each partition gets.
+fn known_few(grouped: &Arc<dyn ExecutionPlan>) -> bool {
+    let (counts, input) = (StatisticsContext::new(), grouped.children()[0]);
+    let parts = input.properties().partitioning.partition_count().max(1);
+    counted(&counts, grouped, None).zip(counted(&counts, input, None)).is_some_and(|(groups, rows)| groups <= rows / parts / ROWS_A_GROUP)
+}
+
 /// One partition's run: its groups' keys and the accumulators.
 struct Run {
     shown: Arc<dyn ExecutionPlan>,
@@ -273,7 +290,11 @@ struct Run {
     table: Table,
     places: Option<Places>, // (before the table, while the keys lie close together)
     accs: Vec<Acc>,
-    /// Each key column's words where they are worked out (`Src::Words`).
+    /// Each key column's texts, and its words where they are worked out (`Src::Words`).
+    texts: Vec<Texts>,
+    /// Whether longer texts are kept: where the tables' counts say that their groups are few for the rows that come. Where they are
+    /// many, or unknown, finding a few thousand of them first is work twice (TPC-DS q57 was 4% slower).
+    named: Arc<OnceLock<bool>>,
     worked: Vec<Vec<u128>>,
     groups: Vec<usize>,
     memory: MemoryReservation,
@@ -282,17 +303,20 @@ struct Run {
 
 impl Run {
     fn size(&self) -> usize {
-        self.table.size() + self.places.as_ref().map_or(0, Places::size) + self.accs.iter().map(|a| a.groups.size()).sum::<usize>()
+        self.table.size() + self.places.as_ref().map_or(0, Places::size) + self.texts.iter().map(Texts::size).sum::<usize>() + self.accs.iter().map(|a| a.groups.size()).sum::<usize>()
     }
 
-    /// One batch's rows into their groups and the accumulators; false, with nothing taken, where a key has a string
-    /// longer than 12 bytes.
+    /// One batch's rows into their groups and the accumulators; false, with nothing taken, where a key's texts are too much to keep.
     fn take(&mut self, batch: &RecordBatch) -> Result<bool> {
         let rows = batch.num_rows();
         let Some(agg) = self.shown.downcast_ref::<AggregateExec>() else { return internal_err!("few groups of no aggregate") };
         let Some(keys) = evaluate_group_by(agg.group_expr(), batch)?.into_iter().next() else { return internal_err!("a partial aggregate with no grouping set") };
-        if !self.placed(&keys) && !self.assigned(&keys, rows) {
-            return Ok(false);
+        let named = || *self.named.get_or_init(|| known_few(&self.shown));
+        let words = |(((key, kind), texts), worked): (((&ArrayRef, &Kind), &mut Texts), &mut Vec<u128>)| if *kind == Kind::View { texts.words(key, worked, named) } else { Some(true) };
+        let plain: Option<Vec<bool>> = keys.iter().zip(&self.kinds).zip(&mut self.texts).zip(&mut self.worked).map(words).collect();
+        let Some(plain) = plain else { return Ok(false) };
+        if !self.placed(&keys, &plain) {
+            self.assigned(&keys, plain, rows);
         }
         let total = self.table.len();
         for acc in &mut self.accs {
@@ -303,28 +327,25 @@ impl Run {
         Ok(true)
     }
 
-    /// The rows' groups by their keys' places; false where the keys don't lie close together (`Places`).
-    fn placed(&mut self, keys: &[ArrayRef]) -> bool {
+    /// The rows' groups by their keys' places; false where the keys don't lie close together (`Places`). A text column's words are its
+    /// views where it is `plain`, else worked out.
+    fn placed(&mut self, keys: &[ArrayRef], plain: &[bool]) -> bool {
         let Some(places) = &mut self.places else { return false };
         let data: Vec<ArrayData> = keys.iter().map(|c| c.to_data()).collect();
         let (table, kinds) = (&mut self.table, &self.kinds);
-        let found = |row: usize| table.find(&data.iter().zip(kinds).map(|(d, kind)| kind.word(d, row)).collect::<Vec<_>>());
-        let placed = places.groups(keys, found, &mut self.groups);
+        let texts: Vec<Option<&[u128]>> = (0..keys.len()).map(|j| (kinds[j] == Kind::View).then(|| if plain[j] { views(&keys[j]) } else { &self.worked[j][..] })).collect();
+        let found = |row: usize| table.find(&(0..data.len()).map(|j| texts[j].map_or_else(|| kinds[j].word(&data[j], row), |words| words[row])).collect::<Vec<_>>());
+        let placed = places.groups(keys, &texts, found, &mut self.groups);
         if !placed {
             self.places = None;
         }
         placed
     }
 
-    /// The rows' groups by the table, each row's key hashed; false, with nothing taken, where a key has a string longer than 12
-    /// bytes.
-    fn assigned(&mut self, keys: &[ArrayRef], rows: usize) -> bool {
-        let mut plain = Vec::with_capacity(keys.len());
-        for (j, c) in keys.iter().enumerate() {
-            match self.work(j, c) {
-                Some(p) => plain.push(p),
-                None => return false,
-            }
+    /// The rows' groups by the table, each row's key hashed.
+    fn assigned(&mut self, keys: &[ArrayRef], mut plain: Vec<bool>, rows: usize) {
+        for (j, key) in keys.iter().enumerate() {
+            plain[j] = plain[j] && self.work(j, key);
         }
         let data: Vec<ArrayData> = keys.iter().map(|c| c.to_data()).collect();
         let srcs: Vec<Src> = (0..keys.len())
@@ -343,17 +364,13 @@ impl Run {
             })
             .collect();
         self.table.assign(&srcs, rows, &mut self.groups);
-        true
     }
 
-    /// Whether key column `j`'s values are its words as they stand (it has no NULLs); otherwise its words worked out
-    /// into `worked[j]`. None where it has a string longer than 12 bytes.
-    fn work(&mut self, j: usize, column: &ArrayRef) -> Option<bool> {
+    /// Whether the values of key column `j` are its words as they stand (it has no NULLs); otherwise its words worked out into
+    /// `worked[j]`. (One of texts has them from `Texts` by now.)
+    fn work(&mut self, j: usize, column: &ArrayRef) -> bool {
         let kind = self.kinds[j];
-        if kind == Kind::View && views(column).iter().zip(0..).any(|(v, r)| *v as u32 > 12 && column.is_valid(r)) {
-            return None;
-        }
-        let Some(nulls) = column.logical_nulls().filter(|n| n.null_count() > 0) else { return Some(true) };
+        let Some(nulls) = column.logical_nulls().filter(|n| n.null_count() > 0 && kind != Kind::View) else { return true };
         let words = &mut self.worked[j];
         words.clear();
         match kind {
@@ -369,11 +386,11 @@ impl Run {
                 }
             }
             Kind::Bool => words.extend(column.as_boolean().values().iter().map(|b| b as u128)),
-            Kind::View => words.extend_from_slice(views(column)),
+            Kind::View => unreachable!("a text's word is `Texts`'"),
         }
         let null = kind.null();
         nulls.iter().zip(words.iter_mut()).filter(|(valid, _)| !valid).for_each(|(_, w)| *w = null);
-        Some(false)
+        false
     }
 
     /// The groups' key columns and accumulators' states, `size` rows a batch.
@@ -386,7 +403,8 @@ impl Run {
         let mut columns = Vec::with_capacity(schema.fields().len());
         for (j, kind) in self.kinds.iter().enumerate() {
             let words: Vec<u128> = (0..n).map(|g| self.table.keys[g * k + j]).collect();
-            columns.push(column(*kind, schema.field(j).data_type(), &words)?);
+            let t = schema.field(j).data_type();
+            columns.push(if *kind == Kind::View { std::mem::take(&mut self.texts[j]).column(words, t)? } else { column(*kind, t, &words)? });
         }
         for acc in &mut self.accs {
             columns.extend(acc.groups.state(EmitTo::All)?);
@@ -408,8 +426,7 @@ impl Run {
     }
 }
 
-/// A key column of the groups from their words, of the type `t` the aggregate gives it. Strings are written again
-/// from their bytes, so their views are as Arrow writes them.
+/// A key column of the groups from their words, of the type `t` the aggregate gives it; one of texts is `Texts::column`'s.
 fn column(kind: Kind, t: &DataType, words: &[u128]) -> Result<ArrayRef> {
     let null = kind.null();
     let nulls = words.iter().any(|w| *w == null).then(|| NullBuffer::from_iter(words.iter().map(|w| *w != null)));
@@ -420,13 +437,7 @@ fn column(kind: Kind, t: &DataType, words: &[u128]) -> Result<ArrayRef> {
             datafusion::arrow::array::make_array(ArrayData::try_new(t.clone(), words.len(), nulls.map(|n| n.into_inner().into_inner()), 0, vec![values.into()], vec![])?)
         }
         Kind::Bool => Arc::new(BooleanArray::from_iter(words.iter().map(|w| (*w != null).then_some(*w == 1)))),
-        Kind::View => {
-            let b: BinaryViewArray = words.iter().map(|w| (*w != null).then(|| w.to_le_bytes()[4..4 + *w as u32 as usize].to_vec())).collect();
-            match t {
-                DataType::Utf8View => Arc::new(b.to_string_view()?),
-                _ => Arc::new(b),
-            }
-        }
+        Kind::View => return internal_err!("texts are their words' (`Texts`)"),
     })
 }
 
@@ -497,6 +508,7 @@ impl ExecutionPlan for Rest {
 pub(crate) struct Few {
     kinds: Vec<Kind>,
     most: usize,
+    named: Arc<OnceLock<bool>>, // (`Run::named`, asked once for all partitions)
     metrics: ExecutionPlanMetricsSet,
     /// The aggregates each partition handed its rows on to, so what they did shows with what this did.
     handed: Arc<Mutex<Vec<Arc<dyn ExecutionPlan>>>>,
@@ -521,7 +533,7 @@ impl Few {
         let schema = g.group_schema(&a.input_schema())?;
         let Some(kinds) = schema.fields().iter().map(|f| Kind::of(f.data_type())).collect::<Option<Vec<_>>>() else { return Ok(None) };
         let few = kinds.len() > 1 || kinds == [Kind::View];
-        Ok(few.then(|| Few { kinds, most, metrics: ExecutionPlanMetricsSet::new(), handed: Default::default() }))
+        Ok(few.then(|| Few { kinds, most, named: Default::default(), metrics: ExecutionPlanMetricsSet::new(), handed: Default::default() }))
     }
 
     fn run(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, ctx: &Arc<TaskContext>) -> Result<Run> {
@@ -534,15 +546,18 @@ impl Few {
             .zip(a.filter_expr())
             .map(|((e, args), filter)| Ok(Acc { args, filter: filter.clone(), groups: accumulator(e)? }))
             .collect::<Result<Vec<_>>>()?;
-        let (input, most) = (a.input().clone(), self.most);
-        let rows = move || StatisticsContext::new().compute(input.as_ref(), &StatisticsArgs::new().with_partition(Some(partition))).ok()?.num_rows.get_value().copied();
-        let near = self.kinds.iter().all(Kind::near).then(|| Places::new(self.kinds.len(), move || (rows().unwrap_or(0) / ROWS_A_GROUP).max(most)));
+        let most = self.most;
+        let input = a.input().clone();
+        let worth = move || (counted(&StatisticsContext::new(), &input, Some(partition)).unwrap_or(0) / ROWS_A_GROUP).max(most);
+        let near = self.kinds.iter().all(Kind::near).then(|| Places::new(self.kinds.len(), worth));
         Ok(Run {
             shown: shown.clone(),
             kinds: self.kinds.clone(),
             table: Table::new(),
             places: near,
             accs,
+            texts: self.kinds.iter().map(|_| Texts::default()).collect(),
+            named: self.named.clone(),
             worked: self.kinds.iter().map(|_| vec![]).collect(),
             groups: vec![],
             memory: MemoryConsumer::new(format!("FewGroups[{partition}]")).register(ctx.memory_pool()),
@@ -739,8 +754,8 @@ mod tests {
 
     /// A partial aggregate of the keys the module's doc names finds its groups here, and the query's rows and plan text
     /// are DataFusion's: keys of every kind (strings short, empty, of 12 bytes, NULL; booleans, dates, DECIMALs,
-    /// integers), one to five of them, aggregates with FILTERs and others; strings longer than 12 bytes from some
-    /// batch on, where the rest goes to DataFusion's; the same past the groups it keeps (here 50); a COUNT(DISTINCT)
+    /// integers), one to five of them, aggregates with FILTERs and others; texts longer than 12 bytes from some
+    /// batch on; the same past the groups it keeps (here 50), where the rest goes to DataFusion's; a COUNT(DISTINCT)
     /// as the two groupings DataFusion makes of it. One integer key, strings by offsets, and a median
     /// (`held::HeldValues` keeps its values) are left as they were.
     /// A few-groups aggregate's statistics are the aggregate's it wraps, by DataFusion 55's walk (`StatisticsContext::compute`,
