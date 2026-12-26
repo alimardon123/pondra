@@ -4431,8 +4431,8 @@ def finishes_on_three():
     q = lambda s, spread: call(at, "POST", f"/sql?spread={spread}", s.encode())
     q("CREATE TABLE sales (region VARCHAR, store INT, amount DOUBLE, price DECIMAL(10, 2), ok BOOLEAN, ts TIMESTAMP)", 0)
     q("CREATE MATERIALIZED VIEW stats AS SELECT region, avg(amount) AS mean, stddev(amount) AS sd FROM sales GROUP BY region HAVING count(*) > 1", 0)
-    for k in range(6):  # (six files: a share for each node)
-        q("INSERT INTO sales " + SALES_ROWS.format(k * 5000 + 1, k * 5000 + 5000), 0)
+    for k in range(6):  # (six files, each of more rows than go through the log: a share for each node)
+        q("INSERT INTO sales " + SALES_ROWS.format(k * 10_000 + 1, k * 10_000 + 10_000), 0)
     while len(call(at, "GET", "/stats").get("nodes", ())) < 3:  # (every node heard from)
         time.sleep(0.2)
     joined = "SELECT s.region, s.mean, s.sd, count(*) AS n, sum(x.amount) AS total FROM sales x JOIN stats s ON x.region = s.region GROUP BY 1, 2, 3 ORDER BY 1"
@@ -4476,7 +4476,7 @@ def finishes():
       "variance(amount) AS v FROM orders GROUP BY customer HAVING count(*) >= 1")
     read = lambda name: q(f"SELECT * FROM {name}{order[name]}") if name in order else None
     adhoc = lambda name: q(f"SELECT * FROM ({views[name]}){order[name]}") if order[name] else q(views[name])
-    q("INSERT INTO sales " + SALES_ROWS.format(601, 3000))  # a bulk INSERT: files, the views derived from their rows
+    q("INSERT INTO sales " + " UNION ALL ".join([SALES_ROWS.format(601, 3000)] * 4))  # a bulk INSERT (9,600 rows, more than go through the log): files, the views derived from their rows
     q("INSERT INTO sales VALUES ('south', 9, NULL, NULL, NULL, TIMESTAMP '2026-10-04 01:00:00'), ('south', 9, 4.5, 1.25, true, TIMESTAMP '2026-10-04 01:00:01'), "
       "(NULL, 1, 2.0, 3.50, false, TIMESTAMP '2026-10-04 01:00:02')")  # through the log: a NULL key, a NULL value, a group of one
     time.sleep(2)  # (tiered: merged rows from files and the log both)
@@ -4742,7 +4742,7 @@ def refreshed():
     same = lambda: {name: _bykey_same(q, name, query, by, secs=2 if not later else 30) for name, (query, by) in views.items()}
     made = same()  # (CREATE waited for the first run: no polling)
     later = True
-    q("INSERT INTO orders " + ORDER_ROWS.format(501, 2500))  # a bulk INSERT: a file commit
+    q("INSERT INTO orders " + ORDER_ROWS.format(501, 9500))  # a bulk INSERT (more rows than go through the log): a file commit
     q("INSERT INTO orders VALUES ('south', 'c1', NULL, 196.5, TIMESTAMP '2026-10-05 00:00:00'), (NULL, 'c4', 'k2', 1.5, TIMESTAMP '2026-10-05 02:00:00')")
     q("INSERT OR REPLACE INTO prices VALUES (2, 25), (5, 50)")  # (an upsert and a new key)
     inserted = same()
@@ -4989,7 +4989,7 @@ def bykey():
     later = False
     made = same()  # (CREATE waited for the first run: no polling)
     later = True
-    q("INSERT INTO orders " + ORDER_ROWS.format(501, 3000))  # a bulk INSERT: a file commit
+    q("INSERT INTO orders " + ORDER_ROWS.format(501, 9500))  # a bulk INSERT (more rows than go through the log): a file commit
     q("INSERT INTO orders VALUES ('south', 'c1', NULL, 3.5, TIMESTAMP '2026-10-05 00:00:00'), ('south', 'z9', 'k1', 8.5, TIMESTAMP '2026-10-05 01:00:00'), "
       "(NULL, 'c4', 'k2', 1.5, TIMESTAMP '2026-10-05 02:00:00')")  # through the log: a new group, a NULL key
     inserted = same()
@@ -9859,7 +9859,7 @@ def ids():
     node.kill()
     node.start()
     q("INSERT INTO t VALUES (300)")
-    q("INSERT INTO t SELECT value FROM generate_series(1000, 1999)")  # (a bulk INSERT: files, a block of its own)
+    q("INSERT INTO t SELECT value FROM generate_series(1000, 10999)")  # (a bulk INSERT, more rows than go through the log: files, a block of its own)
     after = q("SELECT (SELECT _row_id >> 32 FROM t WHERE i = 300) AS restarted, (SELECT min(_row_id >> 32) FROM t WHERE i >= 1000) AS bulk_lo, (SELECT max(_row_id >> 32) FROM t WHERE i >= 1000) AS bulk_hi")
     # (later, not next: a node that starts to lead sweeps the monitors at once, through a producer of its own, whose block
     # may come first: monitors.rs, #1489)
@@ -9921,7 +9921,8 @@ def rewrites():
     cat = load_catalog("pondra", type="rest", uri=f"http://127.0.0.1:{A.port + 1}", **io)
     checks = {}
     q("CREATE TABLE t (id BIGINT, v VARCHAR) WITH (publish = 'iceberg,delta')")
-    q("INSERT INTO t SELECT value, 'own' FROM generate_series(1, 100)")  # (Pondra's own file: a bulk INSERT)
+    q("INSERT INTO t SELECT value, 'own' FROM generate_series(1, 100)")
+    q("CHECKPOINT")  # (Pondra's own file)
     for lo in (101, 151):  # (two files of PyIceberg's)
         cat.load_table("default.t").append(pa.table({"id": pa.array(range(lo, lo + 50), pa.int64()), "v": ["theirs"] * 50}))
     ids = {r["id"]: r["_row_id"] for r in q("SELECT id, _row_id FROM t")}
@@ -10264,7 +10265,8 @@ def followers():
     q("CREATE TABLE ev (id BIGINT, g VARCHAR, amount DOUBLE) WITH (publish = 'iceberg')")
     q("CREATE MATERIALIZED VIEW per_g AS SELECT g, count(*) AS n, sum(amount) AS total FROM ev GROUP BY g")
     q("CREATE MATERIALIZED VIEW big AS SELECT id, g, amount FROM ev WHERE amount >= 500")
-    q("INSERT INTO ev SELECT value, 'g' || (value % 3), value * 1.0 FROM generate_series(0, 99)")  # (a bulk INSERT: files)
+    q("INSERT INTO ev SELECT value, 'g' || (value % 3), value * 1.0 FROM generate_series(0, 99)")  # (through the log)
+    q("CHECKPOINT")  # (a file before PyIceberg reads the table: rows that become one between its read and its DELETE refuse it)
     n = 20_000 if A.s3 else 100_000
     rows = lambda lo, hi: pa.table({"id": pa.array(range(lo, hi), pa.int64()), "g": [f"g{i % 3}" for i in range(lo, hi)], "amount": pa.array([float(i) for i in range(lo, hi)])})
     until(lambda: _try(lambda: cat.load_table("default.ev")) is not None, True, 30)
@@ -10274,7 +10276,7 @@ def followers():
     views = lambda: (q("SELECT g, n, total FROM per_g ORDER BY g"), q("SELECT count(*) AS n, sum(id) AS s FROM big"))
     want = lambda: (q("SELECT g, count(*) AS n, sum(amount) AS total FROM ev GROUP BY g ORDER BY g"), q("SELECT count(*) AS n, sum(id) AS s FROM ev WHERE amount >= 500"))
     appended = until(views, want(), 20)
-    checks["two views follow a bulk INSERT and a PyIceberg append, its file where PyIceberg wrote it, each commit's rows its _version"] = appended == want() \
+    checks["two views follow an INSERT … SELECT and a PyIceberg append, its file where PyIceberg wrote it, each commit's rows its _version"] = appended == want() \
         and appended[0][0]["n"] == (n + 100 + 2) // 3 and versions == [{"v": 1, "n": n}] and any("/data/ev/data/" in f for f in files)
     cat.load_table("default.ev").delete("id < 50 or id >= 1000")
     deleted = until(views, want(), 20)
@@ -13040,7 +13042,7 @@ def colorder():
         all(r["status"] == 200 for r in began) and committed["status"] == 200 and until(lambda: q("SELECT a, b, c FROM race_add"), [{"a": 1, "b": 2}], 10) == [{"a": 1, "b": 2}]
     # (the same while an autocommitted one runs: its rows are where they go, so they are taken. An INSERT … SELECT's files
     # lack the new column, so the leader has them written again: 40001, as for a move, not an internal error)
-    for kind, ins in (("values", f"INSERT INTO race_add_{{}} VALUES (1, (SELECT 2 + z FROM {slow} s))"), ("select", f"INSERT INTO race_add_{{}} SELECT 1 + z, 2 FROM {slow} s")):
+    for kind, ins in (("values", f"INSERT INTO race_add_{{}} VALUES (1, (SELECT 2 + z FROM {slow} s))"), ("select", f"INSERT INTO race_add_{{}} SELECT 1 + z, 2 FROM {slow} s CROSS JOIN range(0, 9000)")):
         table = f"race_add_{kind}"
         q(f"CREATE TABLE {table} (a BIGINT, b BIGINT)")
         until(lambda: names(table, A.port + 1), ["a", "b"], 10)
@@ -17323,9 +17325,10 @@ def _lake_keys():
     said = lambda what: sum(what in open(f.log).read() for f in pair)
     sealed_new = until(lambda: said("made new (the ones in the clear"), 1, 90)
     # (the other takes them while it runs, and says so; or it raced for the term too, was fenced and started again (an
-    # exec), and read them from the bucket as it started, saying nothing (node.rs): its writes below show it has them)
+    # exec, or a node beside it in its process), and read them from the bucket as it started, saying nothing (node.rs): its
+    # writes below show it has them)
     def has_new(log):
-        return "made new (the ones in the clear" not in log and ("took the lake's new keys from the bucket" in log or "restarting to rejoin the cluster" in log)
+        return "made new (the ones in the clear" not in log and any(w in log for w in ("took the lake's new keys from the bucket", "restarting to rejoin the cluster", "a node beside this one follows it"))
     took_new = until(lambda: sum(has_new(open(f.log).read()) for f in pair), 1, 30)
     wrote = [until(lambda i=i: as_(A.port + i, basic, "INSERT INTO t VALUES (%d)" % (i + 10)), {"rows": 1}, 60) for i in (1, 2)]
     logs = [open(f.log).read() for f in pair]
@@ -26624,7 +26627,8 @@ def extensions():
     by the variable's name, and runs none another node installed. A record a raw request built, and a file swapped under its
     hash, are refused. An installed extension adds a kind of object and statements (step 15-5's gate): listed on every node,
     its objects kept once they fit the kind's schema, its SQL run as the caller, an admin's, not inside a transaction, and
-    its UNINSTALL refused while its objects remain. A part that reaches hosts is installed only when its INSTALL grants each
+    its UNINSTALL refused while its objects remain. One that requires another waits for it, and goes with it (P2). A job of one is a task run as
+    its role (P3). A part that reaches hosts is installed only when its INSTALL grants each
     (step 15-4), and its requests reach only those, over HTTPS, at public addresses; a session sets a part's settings under
     its name, and its calls read them; the secrets its INSTALL lends it are read as the lake keeps them, by any caller; and
     it reads files only under the places its INSTALL grants, and of those only what its caller may read; a statement asks
@@ -26838,6 +26842,64 @@ def extensions():
             seen == [{"n": 7}] and "38000" in setting and "a statement's query reads" in setting
         e = refused("UNINSTALL widgets")
         checks["UNINSTALL is refused while its kinds have objects, naming them (2BP01)"] = "2BP01" in e and "widget w1" in e
+        # (P2, invariant 605: `leans` requires words 0.1, so it waits for words, words stays while it is there, and CASCADE takes
+        # both, asked of a node that isn't the leader's)
+        q("UNINSTALL words")
+        early = refused(f"INSTALL leans FROM '{fixtures}/leans-0.1.wasm'", 1)
+        q(f"INSTALL words FROM '{fixture}'")
+        q(f"INSTALL leans FROM '{fixtures}/leans-0.1.wasm'", 1)
+        checks["an extension that requires another is refused until that one is installed, naming it (42704), then runs on every node, and SHOW EXTENSIONS says what it requires"] = \
+            "42704" in early and "leans requires words 0.1, which isn't installed" in early and \
+            all(until(lambda i=i: q("SELECT twice(21) AS n", i), [{"n": 42}], 15) == [{"n": 42}] for i in range(3)) and \
+            q("SELECT requires FROM extensions() WHERE name = 'leans'", 2) == [{"requires": "words 0.1"}]
+        e, took = refused("UNINSTALL words", 1), q("UNINSTALL words CASCADE", 2)
+        there = lambda i: q("SELECT name FROM extensions() WHERE name IN ('words', 'leans')", i)
+        checks["UNINSTALL of an extension another requires is refused naming it (2BP01); CASCADE, asked of any node, takes both on every node"] = \
+            "2BP01" in e and "required by leans" in e and "took the extension leans" in json.dumps(took) and all(until(lambda i=i: there(i), [], 15) == [] for i in range(3))
+        q(f"INSTALL words FROM '{fixture}'")
+        # (P3, invariants 606 and 607: `chores` has a job that counts `notes` into `swept` with who it runs as; its task and role
+        # come with INSTALL and go with UNINSTALL, and it may do nothing until granted)
+        q("CREATE TABLE swept (n BIGINT, who TEXT)")
+        q(f"INSTALL chores FROM '{fixtures}/chores-0.1.wasm'", 1)
+
+        def swept(i):
+            """The job run now, asked of node `i`: how it ended, and its error."""
+            run = q("EXECUTE TASK chores_sweep", i)
+            run = (run[0] if isinstance(run, list) else run)["run"]
+            ended = lambda: [r for r in q(f"SELECT status, coalesce(error, '') AS error FROM pondra.runs WHERE id = '{run}'") if r["status"] != "running"]
+            return (until(lambda: len(ended()), 1, 30), ended())[1][0]
+        bare = swept(2)
+        q("GRANT SELECT ON notes TO chores")
+        q("GRANT INSERT ON swept TO chores", 1)
+        ran = swept(1)
+        checks["an extension's job is a task run as the extension's role: refused until granted, naming the GRANT, then it writes as that role, asked of any node"] = \
+            bare["status"] == "failed" and "runs as the role chores: GRANT it what it needs" in bare["error"] and ran["status"] == "ok" and \
+            q("SELECT n, who FROM swept", 2) == [{"n": 200_000, "who": "chores"}]
+        mine, dropped = refused("CREATE TASK mine SCHEDULE '1 hour' AS EXTENSION JOB chores.sweep", 1), refused("DROP TASK chores_sweep", 2)
+        q("UNINSTALL chores", 2)
+        left = lambda i: q("SELECT name FROM pondra.tasks WHERE name LIKE 'chores%' UNION ALL SELECT name FROM pondra.users WHERE name = 'chores'", i)
+        checks["no one else writes a task that runs an extension's job (42501) or drops its task (2BP01); UNINSTALL takes the task and the role on every node"] = \
+            "42501" in mine and "2BP01" in dropped and all(until(lambda i=i: left(i), [], 15) == [] for i in range(3))
+        # (P1, invariants 608 and 609: `sessions` has the clause SESSIONIZE, read on the node asked into the SQL it means, and what a
+        # view keeps is that SQL)
+        q("CREATE TABLE clicks (who TEXT, ts TIMESTAMP)")
+        q("INSERT INTO clicks VALUES ('ann', TIMESTAMP '2026-01-01 10:00:00'), ('ann', TIMESTAMP '2026-01-01 10:10:00'), ('ann', TIMESTAMP '2026-01-01 12:00:00'), ('bob', TIMESTAMP '2026-01-01 10:00:00')")
+        visits = "SELECT who, max(session_id) AS n FROM clicks SESSIONIZE BY who GAP '30 minutes' GROUP BY who ORDER BY who"
+        wanted = [{"who": "ann", "n": 2}, {"who": "bob", "n": 1}]
+        before = refused(visits, 1)
+        at_once = q(f"INSTALL sessions FROM '{fixtures}/sessions-0.1.wasm'; {visits}", 1)
+        checks["a clause of an extension's own is no SQL before INSTALL (42601), is read by the next statement of the script that installs it, and by every node"] = \
+            "42601" in before and at_once == wanted and all(until(lambda i=i: q(visits, i), wanted, 15) == wanted for i in range(3))
+        q(f"CREATE VIEW visits AS {visits}", 2)
+        q("CREATE TABLE seen (who TEXT, n BIGINT)")
+        q(f"INSERT INTO seen {visits}", 2)
+        listed = q("SELECT statement FROM pondra.statements WHERE extension = 'sessions' ORDER BY 1", 1)
+        spread = q(visits, 1, 1)
+        checks["a clause spread over three nodes and one in an INSERT asked of a follower answer the SQL they mean, and pondra.statements lists it"] = \
+            spread == wanted and q("SELECT who, n FROM seen ORDER BY who") == wanted and {"statement": "… SESSIONIZE …"} in listed
+        q("UNINSTALL sessions", 2)
+        checks["a view made with a clause keeps the SQL it meant, so it answers after UNINSTALL, on every node"] = \
+            until(lambda: "42601" in refused(visits, 1), True, 15) and all(until(lambda i=i: q("SELECT * FROM visits ORDER BY who", i), wanted, 15) == wanted for i in range(3))
         q("DROP WIDGET w1", 2)
         q("UNINSTALL widgets")
         gone = lambda: [r["statement"] for r in q("SELECT statement FROM pondra.statements WHERE extension = 'widgets'", 1)]
@@ -26917,6 +26979,15 @@ def extensions():
         checks["a node without PONDRA_ALLOW_UNSIGNED_EXTENSIONS refuses INSTALL by the variable's name"] = "PONDRA_ALLOW_UNSIGNED_EXTENSIONS" in refused(f"INSTALL words FROM '{fixture}'", 2)
         e = refused("SELECT word_count('a b') AS n", 2)
         checks["a node without PONDRA_ALLOW_UNSIGNED_EXTENSIONS runs no extension another node installed (0A000)"] = "0A000" in e and "PONDRA_ALLOW_UNSIGNED_EXTENSIONS" in e
+        # (a clause is read on the node asked, before its write goes to the leader: a leader that may load no extension still writes it)
+        q(f"SET ack = 'durable'; INSTALL sessions FROM '{fixtures}/sessions-0.1.wasm'")  # (in the bucket: every node is killed next)
+        for n in nodes:
+            n.kill()
+        nodes[0] = Node(lake, A.port, env={k: v for k, v in env.items() if k != "PONDRA_ALLOW_UNSIGNED_EXTENSIONS"}, admin_token="a", read_token="rtok").start()
+        nodes[1] = Node(lake, A.port + 1, env=env, admin_token="a", read_token="rtok").start()
+        q(f"INSERT INTO seen {visits}", 1)
+        checks["a write with a clause, asked of a node that has the part, lands where the leader may load none"] = \
+            "0A000" in refused(visits) and q("SELECT who, n, count(*) AS c FROM seen GROUP BY who, n ORDER BY who") == [{**w, "c": 2} for w in wanted]
     finally:
         for n in nodes:
             n.kill()
@@ -30187,7 +30258,7 @@ def registry():
     after_table = indexes()
     info["indexes"] = [notice, again, pg, renamed, refused_ix, after_column, after_table, show("index", "sales.orders_region_at_idx")]
     checks["CREATE INDEX: an object with a notice, in pg_indexes, renamed, refused by name where it can't be, gone with its column and its table"] = \
-        notice[0] == 200 and "nothing is built" in notice[1] and again == (200, 'relation "visits_page_idx" already exists, skipping') \
+        notice[0] == 200 and "a Bloom filter for page" in notice[1] and again == (200, 'relation "visits_page_idx" already exists, skipping') \
         and pg == [{"indexname": "visits_lower", "indexdef": "CREATE INDEX visits_lower ON public.visits USING brin (lower(path)) WHERE (path IS NOT NULL)"},
                    {"indexname": "visits_page_idx", "indexdef": "CREATE INDEX visits_page_idx ON public.visits USING btree (path)"}] \
         and renamed == ["clicks_lower_page", "orders_region_at_idx", "visits_lower", "visits_path"] and [r[0] for r in refused_ix] == [400, 404, 501, 400, 409, 409] \
@@ -31021,7 +31092,7 @@ def whole_rules():
                         ("and puts it back", "UPDATE regions SET open = true WHERE region = 's'"),
                         ("a max of 150", "INSERT INTO src VALUES (7, 150, 'n')"),
                         ("it deleted", "DELETE FROM src WHERE id = 7"),
-                        ("a bulk INSERT … SELECT", "INSERT INTO src SELECT value, 1, 'n' FROM range(1000, 1003)")):
+                        ("a bulk INSERT … SELECT", "INSERT INTO src SELECT value, CASE WHEN value < 1003 THEN 1 ELSE 0 END, 'n' FROM range(1000, 11000)")):
         info.setdefault("view_writes", {})[label] = q(stmt)
         view_step(label)
     checks["a materialized view's whole-table rules (a row view, its CHECK leaving rows out, and a row view over a join) hold after its filling and every write after (INSERT, UPDATE, DELETE, a write to the joined table and back, a max deleted, a bulk INSERT … SELECT) as the same conditions over the view say"] = \
@@ -38256,6 +38327,19 @@ finally {{ await db.close?.(); }}"""
             row[door] = cell_of(r["statement"], door, reference, got)
         gen_matrix[r["statement"]] = row
         gen_passed += all(v in ("ok", "listed") for v in row.values())
+    # Each taken entry's example once more, its names found by the session's search path: the same answers (but to what asks a
+    # system table for a name, which has its schema there), and nothing it makes is in public (`path.rs`'s HEADS and LATE).
+    q("CREATE SCHEMA d_path")
+    astray = {}
+    for j, r in enumerate(taken_rows):
+        script = named(r["example"].split(";\n"), "p", j)
+        got = run("postgres", ["SET search_path = d_path"] + script)
+        told = [i for i, s in enumerate(script) if "pondra." not in s]
+        if isinstance(references[j], str) or cell_of(r["statement"], "postgres", [references[j][i] for i in told], [got[i + 1] for i in told] if isinstance(got, list) else got) not in ("ok", "listed"):
+            astray[r["statement"]] = str(got)[:200]
+    kinds = "'table', 'view', 'materialized view', 'external table', 'sequence', 'index', 'function', 'macro', 'procedure', 'type', 'task'"
+    stray = [x["name"] for x in q(f"SELECT name FROM pondra.objects WHERE kind IN ({kinds}) AND name LIKE '%\\_gp%' AND schema = 'public'")]
+    checks[f"each statement's example answers alike in a schema of the session's search path, and makes nothing in public ({len(taken_rows)}; {astray or 'none differs'}; {stray or 'none strays'})"] = not astray and not stray
     for name, row in gen_matrix.items():
         checks[f"generated {name}: " + ", ".join(f"{d} {v if v in ('ok', 'listed') else 'WRONG'}" for d, v in row.items())] = all(v in ("ok", "listed") for v in row.values())
     stale = [f"{door} {name}" for door, name in listed if (door, name) not in looked]  # (a listing that no row looks up: its example went or was renamed)
@@ -42645,7 +42729,8 @@ def kept():
     checks = {}
 
     q(f"CREATE TABLE k AS FROM '{f}'", B)  # (through the follower)
-    q(f"CREATE TABLE w AS SELECT * FROM '{f}' WHERE true", B)  # (a WHERE: written as today)
+    q(f"CREATE TABLE w AS SELECT * FROM '{f}' WHERE true", B)  # (a WHERE: written as today, its few rows through the log)
+    q("CHECKPOINT", B)
     kept_files = data(lake, "k")
     checks["k's files are the file's own pages recompressed in our ZSTD, the system columns as ours, no Arrow schema, a written file's field ids, the source's three row groups"] = bool(kept_files) \
         and all(props(p)["codecs"] <= OURS and props(p)["sys_codecs"] <= OURS and not props(p)["arrow"] and props(p)["ids"] == WITH_SYS for p in kept_files) \
@@ -42708,7 +42793,7 @@ def kept():
     q("ALTER TABLE k RENAME TO k2")
     checks["a kept table renamed: its rows as before"] = q(summary.format("k2")) == before
 
-    t96 = write("int96.parquet", pa.table({"ts": pa.array([datetime.datetime(2026, 1, d) for d in (1, 2, 3)], pa.timestamp("us")), "n": pa.array([1, 2, 3], pa.int64())}), use_deprecated_int96_timestamps=True)
+    t96 = write("int96.parquet", pa.table({"ts": pa.array([datetime.datetime(2026, 1, 1 + n % 3) for n in range(9000)], pa.timestamp("us")), "n": pa.array(range(9000), pa.int64())}), use_deprecated_int96_timestamps=True)  # (more rows than go through the log: ADR-156)
     tns = write("ns.parquet", pa.table({"ts": pa.array([datetime.datetime(2026, 1, d) for d in (1, 2, 3)], pa.timestamp("ns")), "n": pa.array([1, 2, 3], pa.int64())}))
     tl = write("list.parquet", pa.table({"xs": pa.array([[1, 2], [3], []], pa.list_(pa.int64())), "n": pa.array([1, 2, 3], pa.int64())}))
     cases = {

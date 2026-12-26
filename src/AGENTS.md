@@ -67,8 +67,11 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           best_pages.rs (a top N over files runs first over the best pages of the best file: invariant 610);
           reuse.rs (a subplan that appears more than once alike runs once: invariant 477);
           eager.rs (a grouping by a dimension's text columns groups the big table by its keys first: invariant 478);
+          another_value.rs (whether a key has another value, from its least and greatest: invariant 631);
+          pivoted.rs (a pivot of CASEs sums its rows once, by what the conditions read, then turns them: invariant 632);
           undrop.rs (a dropped definition kept, and UNDROP for each kind: invariant 479);
           few_groups.rs (a partial aggregate's few groups found with a table of its own: invariant 481);
+          places.rs (before that table, a row's group by where its keys, whole numbers or short texts near each other, lie: invariant 636);
           first_rows.rs (each group's first row held before the sort that a `row_number() … = 1` reads, and best_rows.rs its best
           few, that a `… <= 3` or a `rank()`'s does: invariant 571);
           first_values.rs (`first_value` and `last_value` of each group by keys packed into one number, which `arg_max` is: invariant 581);
@@ -76,6 +79,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           collations.rs (COLLATE: taken where it names the order text has, else a notice or a refusal by name);
            range_join.rs (a join by a comparison, whose rows are looked up and not compared one by one);
           headings.rs (an answer's columns with no name, and those of a table made of a query, are headed as they were written);
+          dotted_keys.rs (`payload.userId`, a key of a JSON column or a STRUCT's field read by a dot: put in quotes as it is written, and what it is named by);
           folded.rs (a name written without quotes is read in lower case, before a pass compares it: `text::folded`);
           star_names.rs (an item named as a column a `*` beside it gives: named apart once the planner refuses it);
           twins.rs (`orders` and `staging.orders` in one statement with no alias: each is given its own before a column's table is looked for);
@@ -85,7 +89,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           window_frames.rs (where each row's frame starts and ends, and the aggregate over it);
           decimal_text.rs (a column of DECIMALs written as text in one buffer);
           moment_text.rs (a column of dates, timestamps or times written as text in one buffer, for every door);
-          sets_once.rs (a ROLLUP's few groups found once, by all its keys, and those grouped by each set: invariant 579);
+          sets_once.rs (a ROLLUP's rows looked up once, by all its keys, and each set among a finer one's groups: invariant 579);
           moment_format.rs (strftime's codes and to_char's templates read once: a column written and texts read a digit at a time);
           or_ranges.rs (an OR of ranges of one column that meet as one range: invariant 438);
           proven.rs (what the files' least and greatest values prove isn't read: a condition every row meets, a count or a max: invariant 637);

@@ -407,6 +407,25 @@ def p_write_then_read(spark, F, Window):
     return spark.table("us_orders_check")
 
 
+def p_append_any_case(spark, F, Window):  # (the table's columns in another order and case)
+    spark.table("orders").select("id", "user").limit(0).write.mode("overwrite").saveAsTable("cased_check")
+    spark.table("orders").selectExpr("user AS USER", "id AS Id").write.mode("append").saveAsTable("cased_check")
+    return spark.table("cased_check")
+
+
+def p_pivot(spark, F, Window):
+    return spark.table("orders").groupBy("user").pivot("region").agg(F.count("id").alias("n"), F.max("id"))
+
+
+def p_pivot_values(spark, F, Window):
+    return spark.table("orders").groupBy("user").pivot("region", ["US", "nowhere"]).max("id")
+
+
+def p_catalog(spark, F, Window):
+    cat = spark.catalog
+    return [cat.tableExists("ORDERS"), cat.tableExists("nope"), cat.databaseExists("nope"), [c.name for c in cat.listColumns("orders")], cat.dropTempView("nope")]
+
+
 def p_count_first_collect(spark, F, Window):
     orders = spark.table("orders").orderBy("id")
     n = orders.count()
@@ -720,6 +739,10 @@ PIPELINES = [
     ("spark_sql_tempview", False, "frame", p_spark_sql),
     ("createDataFrame_tuples_schema", False, "frame", p_create_dataframe_tuples),
     ("write_saveAsTable_then_table", False, "frame", p_write_then_read),
+    ("write_append_any_case", False, "frame", p_append_any_case),
+    ("groupby_pivot_two_aggregates", False, "frame", p_pivot),
+    ("groupby_pivot_values", False, "frame", p_pivot_values),
+    ("catalog_exists_and_columns", None, "value", p_catalog),
     ("count_first_collect_row_access", None, "value", p_count_first_collect),
     ("read_csv_header_inferSchema", False, "frame", p_read_csv_header),
     ("read_csv_strings_no_header", False, "frame", p_read_csv_strings),
