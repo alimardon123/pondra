@@ -413,6 +413,21 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    0.0), a NULL meets nothing. A condition that may fail on a row the others settle isn't looked up by (`undecided`). Under 24
    held rows, or refused memory, it is the nested loop. A spread query's steps know it as that (`spmd`: its line says `join_type=`).
    `cargo test --lib range_join::`, tests/forms/range_joins.slt
+594. **A set that hands each key on once is only ever a saving** (`keys_once.rs`, ADR-130). The side of a semi, anti or mark join that
+   only says which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the
+   first row of a key always goes on, a set is let go of (its keys too many, no memory, too few repeats, more keys than the plan
+   was told) only once its batch is handed on, and no set outlives a run or is shared by partitions, for a plan may run again. Its
+   keys are all the join reads of that side, its filter's columns too. A join is left alone whose filter draws anew for each pair
+   (`random()`), or tells two values apart that the set takes for one (a float's zeros, which a join's own keys take for one too).
+   `cargo test --lib keys_once::`
+625. **A JOIN is a page's LEFT JOIN only by a FOREIGN KEY that holds for every row read** (`linked.rs`). `ORDER BY o.id DESC LIMIT 20`
+   over `JOIN customers c ON c.id = o.customer` takes its twenty orders before the join, so none of them may be one the join drops:
+   the key is enforced and proven (not NOT VALID), its ON holds each of its columns to its own of the parent's and says nothing else, the
+   parent is the whole table and both are read as of one commit (`query::links_of`: another version, a row filter, a transaction
+   that wrote say none), and the orders that name no customer are left out by a filter.
+   What would take a parent and leave its child is refused or checked (TRUNCATE, a TTL, SWAP, CREATE OR REPLACE: 0A000; RESTORE: 23503),
+   and a child brought back by UNDROP has its key unproven.
+   `cargo test --lib a_page_over_a_foreign_key` (both tests), tests/forms/page_linked.slt
 633. **A kept plan answers as the values' own would** (`kept_plans.rs`, ADR-131). A statement's optimised plan is kept by its form
    only where, with its own values back in, it reads as the plan those values gave; and only for forms where no other value
    could have decided more than what is compared: each value stands beside a column in a comparison that takes it by its type,

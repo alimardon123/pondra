@@ -57,10 +57,24 @@ psql "postgresql://reader:$READ_TOKEN@db.example.com:5432/lake?sslmode=require"
 <Tabs syncKey="lang">
   <TabItem label="psql">
     ```bash
+    # Orders, with the time each was placed
     psql "postgresql://admin@localhost:5432/lake" <<'EOF'
-    CREATE TABLE orders (id BIGINT, item VARCHAR, amount DOUBLE, ts TIMESTAMP);
-    INSERT INTO orders VALUES (1, 'tea', 7.5, TIMESTAMP '2026-09-01 10:00:00'), (2, 'cake', 4.5, TIMESTAMP '2026-09-01 11:30:00');
-    SELECT item, sum(amount) AS total FROM orders GROUP BY item ORDER BY item;
+    CREATE TABLE orders (
+      id     BIGINT,
+      item   VARCHAR,
+      amount DOUBLE,
+      ts     TIMESTAMP
+    );
+
+    INSERT INTO orders VALUES
+      (1, 'tea', 7.5, TIMESTAMP '2026-09-01 10:00:00'),
+      (2, 'cake', 4.5, TIMESTAMP '2026-09-01 11:30:00');
+
+    -- Totals per item
+    SELECT item, sum(amount) AS total
+    FROM orders
+    GROUP BY item
+    ORDER BY item;
     EOF
     ```
   </TabItem>
@@ -68,8 +82,17 @@ psql "postgresql://reader:$READ_TOKEN@db.example.com:5432/lake?sslmode=require"
     ```python
     import psycopg
 
-    with psycopg.connect("host=localhost port=5432 user=admin dbname=lake", autocommit=True) as conn:
-        print(conn.execute("SELECT item, sum(amount) AS total FROM orders GROUP BY item ORDER BY item").fetchall())
+    dsn = "host=localhost port=5432 user=admin dbname=lake"
+
+    # Total the orders per item
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        query = """
+            SELECT item, sum(amount) AS total
+            FROM orders
+            GROUP BY item
+            ORDER BY item
+        """
+        print(conn.execute(query).fetchall())
     ```
   </TabItem>
 </Tabs>
@@ -98,7 +121,10 @@ in Postgres, with no `BEGIN`. If one fails, nothing of the others is written:
 ```python
 import psycopg
 
-with psycopg.connect("host=localhost port=5432 user=admin dbname=lake", autocommit=True) as conn:
+dsn = "host=localhost port=5432 user=admin dbname=lake"
+
+# A batch that fails, and the count after it
+with psycopg.connect(dsn, autocommit=True) as conn:
     try:
         conn.execute("INSERT INTO orders (id, item) VALUES (3, 'jam'); SELECT 1/0")
     except psycopg.Error as e:
@@ -188,6 +214,7 @@ A block needs an admin, and Python needs a node started with `--python`. The con
 `db`.
 
 ```bash
+# A Python block that counts the orders
 psql "postgresql://admin@localhost:5432/lake" <<'EOF'
 DO LANGUAGE python $$
 n = db.sql("SELECT count(*) FROM orders").item()
@@ -215,8 +242,14 @@ type). An untyped one in arithmetic takes its other operand's type, as Postgres'
 both are `bigint`, which is what pgbench and node-postgres send. Arrays of `real`, `double precision`, `integer` and `bigint` are bound as arrays, for vector search.
 
 ```python
-with psycopg.connect("host=localhost port=5432 user=admin dbname=lake", autocommit=True) as conn:
-    print(conn.execute("SELECT id, item FROM orders WHERE amount > %s AND item = %s", (5, "tea")).fetchall())
+import psycopg
+
+dsn = "host=localhost port=5432 user=admin dbname=lake"
+
+# Parameters are sent apart from the SQL text
+with psycopg.connect(dsn, autocommit=True) as conn:
+    query = "SELECT id, item FROM orders WHERE amount > %s AND item = %s"
+    print(conn.execute(query, (5, "tea")).fetchall())
 ```
 
 ```text
@@ -296,9 +329,14 @@ The default `NULL` is `\N` in text and empty in CSV. `COPY` into a lake you atta
 `STDOUT`) is not this: it is the [files statement](/pondra/sql/statements/#files-and-secrets).
 
 ```bash
+# A CSV file of two more orders, loaded into the table
 printf 'id,item,amount\n3,juice,2.5\n4,scone,3\n' > more.csv
-psql "postgresql://admin@localhost:5432/lake" -c "\copy orders (id, item, amount) FROM 'more.csv' WITH (FORMAT csv, HEADER)"
-psql "postgresql://admin@localhost:5432/lake" -c "\copy (SELECT id, item FROM orders ORDER BY id) TO 'orders.csv' CSV HEADER"
+psql "postgresql://admin@localhost:5432/lake" \
+  -c "\copy orders (id, item, amount) FROM 'more.csv' WITH (FORMAT csv, HEADER)"
+
+# Export the ids and items, then show the file
+psql "postgresql://admin@localhost:5432/lake" \
+  -c "\copy (SELECT id, item FROM orders ORDER BY id) TO 'orders.csv' CSV HEADER"
 cat orders.csv
 ```
 
@@ -318,7 +356,12 @@ counted.
 In Python, with psycopg:
 
 ```python
-with psycopg.connect("host=localhost port=5432 user=admin dbname=lake", autocommit=True) as conn:
+import psycopg
+
+# One row streamed in with COPY, then a count
+with psycopg.connect(
+    "host=localhost port=5432 user=admin dbname=lake", autocommit=True
+) as conn:
     with conn.cursor().copy("COPY orders (id, item, amount) FROM STDIN") as copy:
         copy.write_row((5, "bun", 1.5))
     print(conn.execute("SELECT count(*) FROM orders").fetchone())
@@ -341,12 +384,17 @@ Cursors go forward only. `SCROLL` and `BINARY` cursors and backward moves (`FETC
 are refused by name (`0A000`, or `55000` for a backward move of a `NO SCROLL` cursor).
 
 ```bash
+# A cursor over the orders, moved and read in steps
 psql "postgresql://admin@localhost:5432/lake" <<'EOF'
 BEGIN;
-DECLARE by_id CURSOR FOR SELECT id, item FROM orders ORDER BY id;
+
+DECLARE by_id CURSOR FOR
+  SELECT id, item FROM orders ORDER BY id;
+
 FETCH 2 FROM by_id;
 MOVE 1 FROM by_id;
 FETCH 1 FROM by_id;
+
 CLOSE by_id;
 COMMIT;
 EOF
@@ -375,6 +423,9 @@ A driver reads a big answer through its named cursor the same way. With psycopg,
 each `FETCH` asks for:
 
 ```python
+import psycopg
+
+# A named cursor, read two rows at a time
 with psycopg.connect("host=localhost port=5432 user=admin dbname=lake") as conn:
     with conn.cursor(name="by_id") as cur:
         cur.itersize = 2
@@ -422,8 +473,20 @@ psql "postgresql://admin@localhost:5432/lake" -c '\dt' -c '\d orders'
 ```
 
 ```python
-with psycopg.connect("host=localhost port=5432 user=admin dbname=lake", autocommit=True) as conn:
-    print(conn.execute("SELECT table_name FROM information_schema.tables WHERE table_name = 'orders'").fetchall())
+import psycopg
+
+# Ask the catalog whether the table exists
+with psycopg.connect(
+    "host=localhost port=5432 user=admin dbname=lake", autocommit=True
+) as conn:
+    print(
+        conn.execute(
+            """
+            SELECT table_name FROM information_schema.tables
+            WHERE table_name = 'orders'
+            """
+        ).fetchall()
+    )
 ```
 
 ```text
@@ -449,6 +512,7 @@ These connect and query, run in this repository's tests or checked by hand:
 ```python
 import adbc_driver_postgresql.dbapi as adbc
 
+# The first two orders, as an Arrow table
 with adbc.connect("postgresql://admin@localhost:5432/lake") as conn:
     cur = conn.cursor()
     cur.execute("SELECT id, item FROM orders ORDER BY id LIMIT 2")

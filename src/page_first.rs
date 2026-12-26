@@ -9,7 +9,7 @@
 //!
 //! Only for a page (`MOST`), and not where the kept side is known to be hardly longer: every row would be sorted twice.
 
-use datafusion::common::tree_node::{Transformed, TransformedResult};
+use datafusion::common::tree_node::Transformed;
 use datafusion::common::{Column, JoinType, Result};
 use datafusion::logical_expr::expr::Sort as SortExpr;
 use datafusion::logical_expr::{Expr, Join, Limit, LogicalPlan, Projection, Sort, SubqueryAlias};
