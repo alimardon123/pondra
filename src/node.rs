@@ -16451,7 +16451,7 @@ mod tests {
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE cw (id BIGINT, c TEXT)").await.unwrap();
             run_sql(&app, &node, "CREATE INDEX ix_cw ON cw USING gin (c gin_trgm_ops)").await.unwrap();
-            run_sql(&app, &node, "INSERT INTO cw SELECT value, 'lorem ' || md5(value::TEXT) FROM range(1, 100001)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO cw SELECT value, 'lorem ' || md5(value::TEXT) FROM range(1, 300001)").await.unwrap();
             app.tier_all(0).await.unwrap();
             let mut read = vec![];
             for (word, some) in [("lorem", false), ("8f14e45fceea167a5a36dedd4bea2543", true)] { // (md5 of 7)
@@ -16584,11 +16584,11 @@ mod tests {
             let ran = crate::row_scan::ran_inside(&plan);
             assert!(metric(&ran, "word_lists_files=") > 0, "asked under her row filter: {ran}");
             assert!(!analyzed(&app, &ann, 1, sql).await.contains("word_lists_"), "and not told");
-            // (a filter of very many words, each nested in the next one's OR, and one of ANDs)
+            // (a filter nested nearly as deep as a statement may be, 2000 operators)
             for (op, word) in [("OR", "rarewordxyz"), ("AND", "e")] {
-                let many = (0..3000).map(|i| format!("{{c}} LIKE '%{word}{}%'", if op == "OR" { i.to_string() } else { String::new() })).collect::<Vec<_>>().join(&format!(" {op} "));
+                let many = (0..1900).map(|i| format!("{{c}} LIKE '%{word}{}%'", if op == "OR" { i.to_string() } else { String::new() })).collect::<Vec<_>>().join(&format!(" {op} "));
                 let ask = |c: &str| format!("SELECT count(*) FROM t WHERE {}", many.replace("{c}", c));
-                assert_eq!(answer_of(&app, &node, &ask("d")).await, answer_of(&app, &node, &ask(&plain_of("d"))).await, "3000 {op}s");
+                assert_eq!(answer_of(&app, &node, &ask("d")).await, answer_of(&app, &node, &ask(&plain_of("d"))).await, "1900 {op}s");
             }
             marks.abort();
         }
