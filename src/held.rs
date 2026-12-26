@@ -912,13 +912,13 @@ mod tests {
     }
 
     /// Nothing after it moves a window: `few_groups::FewGroups` and `one_report::OneReport` each wrap a step where it is,
-    /// `packed_sort::PackedSorts` stands in a sort's place, `nans::NanBounds` marks a scan's filter, `kept_keys::KeysInScan` wraps a join's build side and gives a scan its keys, and
-    /// `reuse::Onces` puts a held WITH's copy where its leaf stands.
+    /// `packed_sort::PackedSorts` stands in a sort's place, `nans::NanBounds` marks a scan's filter, `kept_keys::KeysInScan` and
+    /// `keys_first::KeysFirst` wrap a join's build side and give a scan its keys, and `reuse::Onces` puts a held WITH's copy where its leaf stands.
     #[test]
     fn the_window_rule_is_the_last_physical_rule() {
         let names: Vec<String> = crate::optimize::physical_rules().iter().map(|r| r.name().to_string()).collect();
         let at = names.iter().position(|n| n == "held_windows").expect("held_windows");
-        assert_eq!(names[at + 1..], ["few_groups", "nan_bounds", "range_joins", "nested_rows", "packed_sorts", "keys_once_sent", "one_report", "keys_in_scan", "Onces"], "{names:?}");
+        assert_eq!(names[at + 1..], ["few_groups", "nan_bounds", "range_joins", "nested_rows", "packed_sorts", "keys_once_sent", "one_report", "keys_in_scan", "keys_first", "best_pages", "Onces"], "{names:?}");
         assert!(["lean_sorts", "lean_builds"].iter().all(|r| names.iter().any(|n| n == r)), "{names:?}");
     }
 

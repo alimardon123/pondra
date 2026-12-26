@@ -228,6 +228,7 @@ pg_arrays engine
 pg_matches engine
 pg_patterns engine
 date_trunc engine
+date_diff engine
 pg_numbers engine
 row_values engine
 shown engine
@@ -239,6 +240,8 @@ stamp_text engine
 json_rows engine
 keys_below engine
 kept_keys engine
+keys_first engine
+best_pages engine
 same_names engine
 kept engine
 kept_order engine
