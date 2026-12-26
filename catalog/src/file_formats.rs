@@ -236,12 +236,14 @@ pub struct Finished {
     pub stats: Box<dyn FileStats + Send>,
 }
 
-/// What a file's format kept of its columns, as it wrote them: what the manifest's entry takes (`manifest::Seen`, `DataFile::sizes`).
+/// What a file's format kept of its columns, as it wrote them: what the manifest's entry takes (`manifest::Seen`, `DataFile::sizes`, `DataFile::split_offsets`).
 pub trait FileStats {
     /// Column `name`'s min and max, when the format kept them exactly for every block that holds a value.
     fn range(&self, schema: &Schema, name: &str) -> Option<(ScalarValue, ScalarValue)>;
     /// Each column of no fixed width, its bytes before compression.
     fn sizes(&self) -> BTreeMap<String, u64>;
+    /// Where its row groups start, if a scan is to share it by them (`DataFile::split_offsets`).
+    fn split_offsets(&self) -> Vec<u64> { Vec::new() }
 }
 
 /// The registry's file formats section.
@@ -421,7 +423,7 @@ mod tests {
             std::fs::write(&path, w.finish().unwrap().bytes).unwrap();
             let key = path.to_str().unwrap().trim_start_matches('/').to_string();
             let stats = Arc::new(datafusion::common::Statistics::new_unknown(&schema));
-            crate::scan::File { key, size: std::fs::metadata(&path).unwrap().len(), rows: 10, partition: vec![], deleted: deleted.map(Arc::new), range: None, only: None, bytes: None, stats, modified: None, format }
+            crate::scan::File { key, size: std::fs::metadata(&path).unwrap().len(), rows: 10, partition: vec![], deleted: deleted.map(Arc::new), range: None, only: None, bytes: None, stats, modified: None, format, groups: vec![] }
         };
         let files_of = |files| crate::scan::Files { store: datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(), file_schema: schema.clone(), partition: vec![], files, adapter: None, row: None };
         let ctx = datafusion::prelude::SessionContext::new();

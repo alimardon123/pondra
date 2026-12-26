@@ -77,9 +77,12 @@ fn chose(p: &Arc<dyn ExecutionPlan>) -> Option<String> {
             _ => Some(format!("group by, {:?}", a.input_order_mode())),
         };
     }
+    if p.downcast_ref::<crate::held::LeanExec>().is_some_and(|l| l.each().is_some()) {
+        return (!crate::keys_once::exchange(p.children()[0])).then(|| "each key once".into()); // (again above an exchange, which the partitions decide)
+    }
     let name = p.name();
     match name {
-        "ProjectionExec" | "FilterExec" | "LeanExec" | "RepartitionExec" | "CoalesceBatchesExec" | "CoalescePartitionsExec" | "SortPreservingMergeExec" | "UnionExec" | "CooperativeExec" | "GlobalLimitExec" | "LocalLimitExec" => None,
+        "ProjectionExec" | "FilterExec" | "RepartitionExec" | "CoalesceBatchesExec" | "CoalescePartitionsExec" | "SortPreservingMergeExec" | "UnionExec" | "CooperativeExec" | "GlobalLimitExec" | "LocalLimitExec" => None,
         "SortExec" => Some("sort".into()), // (`packed_sort` tells itself so too)
         _ => Some(name.trim_end_matches("Exec").to_string()),
     }

@@ -195,7 +195,7 @@ fn once(side: &Arc<dyn ExecutionPlan>, keys: Vec<Arc<dyn PhysicalExpr>>, asked: 
 /// Whether `p`'s rows are a GROUP BY's groups, or some of them.
 fn groups(p: &Arc<dyn ExecutionPlan>) -> bool { p.is::<AggregateExec>() || (p.is::<ProjectionExec>() || p.is::<FilterExec>() || exchange(p)) && p.children().into_iter().all(groups) }
 
-fn exchange(p: &Arc<dyn ExecutionPlan>) -> bool { p.is::<RepartitionExec>() || p.is::<CoalescePartitionsExec>() }
+pub(crate) fn exchange(p: &Arc<dyn ExecutionPlan>) -> bool { p.is::<RepartitionExec>() || p.is::<CoalescePartitionsExec>() }
 
 /// The set again above the exchange that `side` is, over the rows of a key from each partition.
 fn once_sent(side: &Arc<dyn ExecutionPlan>) -> Option<LeanExec> {
