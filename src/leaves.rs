@@ -130,11 +130,16 @@ fn lists(c: &ArrayRef, lenient: bool) -> Result<ArrayRef> {
 /// `'\x00ff'::bytea` is, and the escape form's `\\` and `\ooo` one byte each), refused as Postgres refuses it (22P02, an odd
 /// hex digit 22023). Arrow's cast took the text's own bytes: the six of `\x00ff`.
 fn bytes(c: &ArrayRef, lenient: bool) -> Result<ArrayRef> {
+    let texts = cast(c, &DataType::Utf8)?;
+    let texts = texts.as_string::<i32>();
+    if !texts.values().contains(&b'\\') {
+        return Ok(Arc::new(BinaryArray::from(texts.clone()))); // (with no escape a text is its own bytes)
+    }
     let read = |s: Option<&str>| match s.map(crate::pg_bytea::parse) {
         Some(Err(e)) if !lenient => Err(external(e.message, e.code)),
         s => Ok(s.and_then(Result::ok)),
     };
-    let read = cast(c, &DataType::Utf8)?.as_string::<i32>().iter().map(read).collect::<Result<Vec<_>>>()?;
+    let read = texts.iter().map(read).collect::<Result<Vec<_>>>()?;
     Ok(Arc::new(BinaryArray::from_iter(read)))
 }
 
