@@ -23746,7 +23746,7 @@ mod tests {
             // (a change on its way, its row read already: a door's rows, which lock none, land after it, so what they take away stays away)
             crate::locks::take(&app.lake.node, &app.lake, "auto-one", &[], None, Some("t")).await.unwrap();
             let door = crate::writer::Writer::open_load(&app, node.clone(), "t").await.map_err(anyhow::Error::from).unwrap();
-            let (row, _) = door.read_sent(crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"id": 9, "u": "y", "a": 1, "b": 7, "v": 6}"#))).unwrap();
+            let (row, _) = door.read_sent(&mut crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"id": 9, "u": "y", "a": 1, "b": 7, "v": 6}"#)), false).unwrap();
             let shaped = door.shape(crate::rules::Rows::Named(row, crate::rules::LeftOut::None)).await.map_err(anyhow::Error::from).unwrap();
             let lands = async { queue(&door, shaped, door_at("door-one", 1, None)).await.unwrap().ack.await.unwrap() };
             let ends = async {
