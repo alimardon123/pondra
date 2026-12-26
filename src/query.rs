@@ -1003,6 +1003,14 @@ pub fn files_once<'a>(lake: &'a Lake, ctx: &'a SessionContext, files: &'a [&'a D
 
 /// `files_once`'s body, as its box polls it.
 async fn files_once_body(lake: &Lake, ctx: &SessionContext, files: &[&DataFile], meta: &TableMeta, schema: &SchemaRef) -> Result<DataFrame> {
+    let stores = crate::scan::by_store(|p| lake.full(p), files);
+    if stores.len() > 1 {
+        let mut parts = vec![];
+        for files in &stores {
+            parts.push(files_once(lake, ctx, files, meta, schema).await?);
+        }
+        return union_all(parts);
+    }
     let (adopted, own): (Vec<&DataFile>, Vec<&DataFile>) = files.iter().copied().partition(|f| f.lineage.is_some());
     // (a keyed table's positions are the older versions its newer files hold: what others read; its own reads take the newest anyway)
     let (deleted, own): (Vec<&DataFile>, Vec<&DataFile>) = own.into_iter().partition(|f| !f.deletes.is_empty() && meta.key.is_empty());
