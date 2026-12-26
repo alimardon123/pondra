@@ -53,22 +53,22 @@ const TABLES: crate::connections::ConnectionType = {
 /// `SHARE 's'` says which). A profile sent is an invite; attaching it accepts it.
 pub async fn accept(lake: &crate::store::Lake, name: &str, url: &str, mut options: std::collections::BTreeMap<String, String>, scope: &crate::rights::Scope) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
     use anyhow::{ensure, Context};
-    ensure!(url.starts_with("http://") || url.starts_with("https://"), "ATTACH '<the share's profile, as JSON>' AS {name} (TYPE share), or ATTACH 'https://…/delta-sharing' AS {name} (TYPE share, TOKEN '…')");
+    ensure!(url.starts_with("http://") || url.starts_with("https://"), crate::codes::coded("42601", format!("ATTACH '<the share's profile, as JSON>' AS {name} (TYPE share), or ATTACH 'https://…/delta-sharing' AS {name} (TYPE share, TOKEN '…')")));
     let endpoint = url.trim_end_matches('/');
     if let Some(token) = options.remove("token") {
         let params = [("type", "share"), ("token", token.as_str()), ("scope", endpoint)].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         crate::ext::create(lake, &format!("share_{name}"), params, true, false).await?;
     }
-    let token = crate::ext::share_token(lake, endpoint, scope).await?.with_context(|| format!("no token for {endpoint}: ATTACH '<the share's profile>' AS {name} (TYPE share), or add TOKEN '…'"))?;
+    let token = crate::ext::share_token(lake, endpoint, scope).await?.ok_or_else(|| crate::codes::coded("22023", format!("no token for {endpoint}: ATTACH '<the share's profile>' AS {name} (TYPE share), or add TOKEN '…'")))?;
     let r = crate::fetch::send(crate::net::timeout(lake.node.net.client(OWN).get(format!("{endpoint}/shares")).bearer_auth(&token), std::time::Duration::from_secs(15))).await.with_context(|| format!("reaching {endpoint}"))?;
     ensure!(!r.status().is_redirection(), "{endpoint} sent its shares' list off its own address: a provider's own calls stay on it");
     let (status, body) = (r.status(), r.json::<Value>().await.unwrap_or_default());
     ensure!(status.is_success(), "{endpoint} says {status}: {}", body["message"].as_str().unwrap_or_default());
     let shares: Vec<String> = body["items"].as_array().into_iter().flatten().filter_map(|s| s["name"].as_str().map(str::to_string)).collect();
     match options.get("share") {
-        Some(s) => ensure!(shares.contains(s), "{endpoint} has no share {s} for this token (it has {})", shares.join(", ")),
+        Some(s) => ensure!(shares.contains(s), crate::codes::coded("42704", format!("{endpoint} has no share {s} for this token (it has {})", shares.join(", ")))),
         None => {
-            ensure!(shares.len() == 1, "{endpoint} has {} shares for this token: say which, ATTACH … (TYPE share, SHARE 'one of {}')", shares.len(), shares.join(", "));
+            ensure!(shares.len() == 1, crate::codes::coded("22023", format!("{endpoint} has {} shares for this token: say which, ATTACH … (TYPE share, SHARE 'one of {}')", shares.len(), shares.join(", "))));
             options.insert("share".into(), shares[0].clone());
         }
     }
@@ -82,7 +82,7 @@ pub async fn read(lake: &crate::store::Lake, spec: &crate::ext_names::Spec, scop
     use anyhow::{ensure, Context};
     let endpoint = spec.urls[0].trim_end_matches('/');
     let o = |k: &str| spec.options.get(k).map(String::as_str).unwrap_or_default();
-    let token = crate::ext::share_token(lake, endpoint, scope).await?.with_context(|| format!("no token for {endpoint} (a secret of TYPE share whose SCOPE covers it)"))?;
+    let token = crate::ext::share_token(lake, endpoint, scope).await?.ok_or_else(|| crate::codes::coded("22023", format!("no token for {endpoint} (a secret of TYPE share whose SCOPE covers it)")))?;
     let mut ask = j!({});
     if let Some(v) = spec.options.get("version") {
         ask["version"] = j!(v.parse::<i64>().with_context(|| format!("version is a number, not {v}"))?);

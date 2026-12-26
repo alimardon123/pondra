@@ -66,10 +66,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 185. **Every error has Postgres's code** (`codes.rs`, ADR-036 §4): a new kind of error a client
    should tell apart gets a typed `Coded` or words `codes::by_words` knows, and a test in
    `codes::tests`. Postgres sends it, HTTP's `x-pondra-sqlstate`, Flight's metadata, the clients'
-   `sqlstate`. What the writer got wrong is never the node's 500: a table's definition refused is
-   42P16 unless it says a code of its own (`write::definition`), an option a table doesn't take
-   22023, a feature not taken 0A000, and a request's body or rows that can't be read 22P02
-   (`Request::read`, `server::append_rows`). A refusal a follower forwards from its leader keeps the
+   `sqlstate`. What the writer got wrong is never the node's 500, so a refusal of it is
+   `bail!(coded(…))`, never a bare `bail!`: a name that isn't there 42704, one taken 42710, a thing
+   of another kind 42809, an option a statement doesn't take 22023, a feature not taken 0A000, a
+   state it can't be done in 55000. What reads a statement says 42601 once, where it ends
+   (`codes::or`: `write::unread`, `script::parse`), and a table's definition 42P16
+   (`write::definition`); a request's body or rows that can't be read are 22P02 (`Request::read`,
+   `server::append_rows`). `cargo test --lib a_callers_mistake`. A refusal a follower forwards from its leader keeps the
    leader's code (`write::post_as`, `codes::received`). `harness.py constraints`, `ddlgaps`.
 232. **A door boxes a statement's future before wrapping it** (`server::sql`: `sql_as`; `pg::told`
    and `caught`): a statement's future is hundreds of KB, and every layer around it (scopes,
