@@ -4991,7 +4991,8 @@ async fn stage_insert(app: &crate::app::App, table: &str, names: &[String], quer
     // staged file holds some of the first try's rows, and is never overwritten)
     let names = crate::query::frugally(&app.lake.node, &ctx, |ctx| {
         let (order, dir, next) = (&order, &dir, &next);
-        async move {
+        // (its plan rests on no counts: it isn't run again for them either)
+        crate::frugal::trying(false, async move {
             if next.load(std::sync::atomic::Ordering::Relaxed) > 0 {
                 return Err(crate::codes::coded("53200", "out of memory: this INSERT's query outgrew the page's memory after it had staged some of its rows, so it isn't run again, and nothing was written (memory_max_gb)"));
             }
@@ -5014,7 +5015,7 @@ async fn stage_insert(app: &crate::app::App, table: &str, names: &[String], quer
                 stage_put(lake, dir, crate::file_formats::parquet::PARQUET.writer(stored, &[], &Default::default())?, next).await?;
             }
             Ok(names)
-        }
+        })
     }).await?;
     let files = next.load(std::sync::atomic::Ordering::Relaxed); // (the node takes the INSERT only when it finds exactly these)
     // (the order an INSERT without a column list put its values by, kept under the table's name as its lake has it, which
@@ -6809,15 +6810,15 @@ mod tests {
             let ctx = lake.session();
             let scope = crate::auth::Principal::node().scope;
             let count = |df: datafusion::prelude::DataFrame| async move { anyhow::Ok(df.collect().await?.iter().map(|b| b.num_rows()).sum::<usize>()) };
-            assert_eq!(count(crate::query::raw(&lake, &ctx, "t", &meta, None, &scope).await?).await?, 3000);
-            let some = crate::query::raw(&lake, &ctx, "t", &meta, None, &scope).await?.filter(datafusion::prelude::col("i").gt_eq(datafusion::prelude::lit(2990i64)))?;
+            assert_eq!(count(crate::query::raw(&lake, &ctx, "t", &meta, None, false, &scope).await?).await?, 3000);
+            let some = crate::query::raw(&lake, &ctx, "t", &meta, None, false, &scope).await?.filter(datafusion::prelude::col("i").gt_eq(datafusion::prelude::lit(2990i64)))?;
             assert_eq!(count(some).await?, 10, "a filter on Vortex's files");
             // Its file_format taken off (`RESET (file_format)`): new files are Parquet, and these read as the Vortex they are.
             let spec = alter_spec(&lake, "t", &Stmt::SetOptions("t".into(), vec![("file_format".into(), String::new())], false)).await?.expect("a change");
             create_table(&lake, "t", &spec).await?;
             let meta = lake.cat.get::<TableMeta>(&table_key("t")).await?.expect("made");
             assert!(meta.file_format.is_empty() && meta.files.iter().all(|f| f.format == "vortex"), "{:?}", meta.file_format);
-            assert_eq!(count(crate::query::raw(&lake, &ctx, "t", &meta, None, &scope).await?).await?, 3000, "its Vortex files, read after");
+            assert_eq!(count(crate::query::raw(&lake, &ctx, "t", &meta, None, false, &scope).await?).await?, 3000, "its Vortex files, read after");
             // (a file's rows deleted by place, and a scan of each row's place, refused: through the table's own scan)
             let f = &meta.files[1];
             let path = std::path::Path::new(lake.full(&f.path).trim_start_matches("file://")).to_path_buf();
