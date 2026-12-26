@@ -3156,7 +3156,7 @@ impl<'a> Load<'a> {
                 (target.iter().map(|(n, t)| (n.clone(), t.to_string())).collect(), df.select(picks)?, None)
             }
         };
-        let streams = df.execute_stream_partitioned().await?;
+        let streams = crate::query::plan_parts(df).await?;
         Ok(Load { lake, table, meta, columns, rules, streams, at, zone: zone_of(ctx), scope: crate::rights::Scope::of_session(ctx.state().config()) })
     }
 
