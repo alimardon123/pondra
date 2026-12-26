@@ -785,9 +785,24 @@ where
     F: FnMut(u64) -> Fut,
     Fut: Future<Output = Result<(T, Keys)>>,
 {
+    let one = |at| {
+        let found = pass(at);
+        async move { found.await.map(|(value, keys)| (value, vec![keys])) }
+    };
+    let (value, at, keys) = passes_of(l, &[(l.name, l.meta)], start, one).await?;
+    Ok((value, at, keys.and_then(|mut k| k.pop())))
+}
+
+/// `passes` over the rows of several `tables`, as a read that locks a join's rows takes them: a pass names the keys of each, in
+/// their order, and all of them are locked in one request.
+pub async fn passes_of<T, F, Fut>(l: &Locks<'_>, tables: &[(&str, &TableMeta)], start: u64, mut pass: F) -> Result<(T, u64, Option<Vec<Keys>>)>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: Future<Output = Result<(T, Vec<Keys>)>>,
+{
     let lake = &l.app.lake;
     let mut at = start;
-    let mut held: HashSet<Vec<String>> = HashSet::new();
+    let mut held: Vec<HashSet<Vec<String>>> = vec![HashSet::new(); tables.len()];
     loop {
         let (value, keys) = match pass(at).await {
             Ok(p) => p,
@@ -797,30 +812,46 @@ where
             }
             Err(e) => return Err(e),
         };
-        if l.most.is_some_and(|most| keys.len() > most) {
+        let count = keys.iter().map(Vec::len).sum::<usize>();
+        if l.most.is_some_and(|most| count > most) {
             return Err(Wide.into());
         }
-        if !l.locking || keys.is_empty() || keys.len() > LOCK_MAX {
+        if !l.locking || count == 0 || count > LOCK_MAX {
             return Ok((value, at, None));
         }
-        if !held.is_empty() && keys.iter().all(|k| held.contains(k)) {
+        let again = held.iter().any(|h| !h.is_empty());
+        if again && keys.iter().zip(&held).all(|(keys, held)| keys.iter().all(|k| held.contains(k))) {
             return Ok((value, at, Some(keys)));
         }
-        held.extend(keys.iter().cloned());
+        for (held, keys) in held.iter_mut().zip(&keys) {
+            held.extend(keys.iter().cloned());
+        }
         if l.txn {
             crate::txn::mark_locked(); // (set first: a wait that fails still lets its locks go at the end)
         }
         l.taken.store(true, Ordering::SeqCst);
-        let granted = take_on(l.app, &l.owner, &resources(l.name, &keys), l.wait, l.flight()).await?;
-        let read = Reads { floor: Some(at), keys: HashMap::new(), of: None };
-        match crate::txn::conflicts(lake, l.name, l.meta, &read, &keys.iter().cloned().collect()).await {
-            // (the log forgot commits after `at` while the locks waited, invariant 554: read again. A REPEATABLE READ's rows are
-            // its COMMIT's to check, `txn::forgotten`)
-            Ok(()) if l.committed && !crate::txn::log_since(lake, l.name, at).await? => at = granted,
-            Ok(()) => return Ok((value, granted, Some(keys))),
-            Err(e) if l.committed && crate::codes::of(&e) == "40001" => at = granted,
-            Err(e) => return Err(e),
+        let asked: Vec<String> = tables.iter().zip(&keys).flat_map(|((name, _), keys)| resources(name, keys)).collect();
+        let granted = take_on(l.app, &l.owner, &asked, l.wait, l.flight()).await?;
+        let mut moved = false;
+        for ((name, meta), keys) in tables.iter().zip(&keys) {
+            moved |= changed(l, name, meta, at, keys).await?;
         }
+        if !moved {
+            return Ok((value, granted, Some(keys)));
+        }
+        at = granted;
+    }
+}
+
+/// Did one of the rows `keys` of table `name`, locked now, change after commit `at`, so that they are to be read again (READ
+/// COMMITTED)? Also where the log forgot commits after `at` while the locks waited (invariant 554). A REPEATABLE READ is refused
+/// instead (40001); what the log forgot is its COMMIT's to check (`txn::forgotten`).
+async fn changed(l: &Locks<'_>, name: &str, meta: &TableMeta, at: u64, keys: &[Vec<String>]) -> Result<bool> {
+    let read = Reads { floor: Some(at), keys: HashMap::new(), of: None };
+    match crate::txn::conflicts(&l.app.lake, name, meta, &read, &keys.iter().cloned().collect()).await {
+        Ok(()) => Ok(l.committed && !keys.is_empty() && !crate::txn::log_since(&l.app.lake, name, at).await?),
+        Err(e) if l.committed && crate::codes::of(&e) == "40001" => Ok(true),
+        Err(e) => Err(e),
     }
 }
 
@@ -873,12 +904,7 @@ where
                     got.into_iter().filter_map(|i| asked.get(i).cloned()).collect()
                 }
             };
-            let since = Reads { floor: Some(at), keys: HashMap::new(), of: None };
-            moved = match crate::txn::conflicts(lake, l.name, l.meta, &since, &got.iter().cloned().collect()).await {
-                Ok(()) => l.committed && !crate::txn::log_since(lake, l.name, at).await?, // (as `passes`: the log forgot some since, so it reads again)
-                Err(e) if l.committed && crate::codes::of(&e) == "40001" => true,
-                Err(e) => return Err(e),
-            };
+            moved = changed(l, l.name, l.meta, at, &got).await?;
             held.extend(got);
         }
         let ours = own(&held);

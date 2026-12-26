@@ -1668,17 +1668,20 @@ fn nothing_done(r: &Rest) -> Vec<Splice> {
 
 /// Postgres's weaker row locks, `FOR NO KEY UPDATE` and `FOR KEY SHARE`, read as the `FOR UPDATE` and `FOR SHARE` generic
 /// reads: they take the same locks here (ADR-067 §3). And a lock clause before the LIMIT, OFFSET or FETCH, which Postgres
-/// takes in either order (`FOR UPDATE SKIP LOCKED LIMIT 1`, as many a job queue has it), read after it, as generic does. A
-/// statement hook (`friendly.locks`).
+/// takes in either order (`FOR UPDATE SKIP LOCKED LIMIT 1`, as many a job queue has it), read after it, as generic does. And
+/// `OF a, b`, a clause for each, as generic takes one name. A statement hook (`friendly.locks`).
 fn lock_words(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError>> {
     let r = Rest::of(p);
     let (mut edits, mut i) = (Vec::new(), 0);
     while i < r.len() {
         // (the lock clauses that stand here in a row, as generic reads them)
-        let (mut at, mut locks, mut weaker) = (i, vec![], false);
-        while let Some((kind, end)) = lock_clause(&r, at) {
-            locks.extend([Piece::Same(at, at + 1), Piece::Same(kind, end)]);
-            weaker |= kind > at + 1;
+        let (mut at, mut locks, mut said) = (i, vec![], false);
+        while let Some(LockWords { kind, names, tail, end }) = lock_clause(&r, at) {
+            match names.as_slice() {
+                [] | [_] => locks.extend([Piece::Same(at, at + 1), Piece::Same(kind, end)]),
+                names => names.iter().for_each(|&(from, to)| locks.extend([Piece::Same(at, at + 1), Piece::Same(kind, kind + 2), Piece::Same(from, to), Piece::Same(tail, end)])),
+            }
+            said |= kind > at + 1 || names.len() > 1;
             at = end;
         }
         if !locks.is_empty() {
@@ -1687,7 +1690,7 @@ fn lock_words(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Parse
             if page {
                 locks.insert(0, Piece::Same(at, end));
             }
-            if page || weaker {
+            if page || said {
                 edits.push(r.splice(i, end, locks));
             }
             at = end;
@@ -1697,28 +1700,36 @@ fn lock_words(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Parse
     spliced(d, p, edits)
 }
 
-/// The lock clause at `at`: `FOR [NO KEY] UPDATE | [KEY] SHARE [OF t, …] [NOWAIT | SKIP LOCKED]`, as the place of its UPDATE
-/// or SHARE and the one after its end.
-fn lock_clause(r: &Rest, at: usize) -> Option<(usize, usize)> {
+/// A lock clause's places: its UPDATE or SHARE, its `OF`'s names, the words after them (NOWAIT, SKIP LOCKED) and its end.
+struct LockWords {
+    kind: usize,
+    names: Vec<(usize, usize)>,
+    tail: usize,
+    end: usize,
+}
+
+/// The lock clause at `at`: `FOR [NO KEY] UPDATE | [KEY] SHARE [OF t, …] [NOWAIT | SKIP LOCKED]`.
+fn lock_clause(r: &Rest, at: usize) -> Option<LockWords> {
     let kind = match r.is(at, Keyword::FOR) {
         true if r.is(at + 1, Keyword::UPDATE) || r.is(at + 1, Keyword::SHARE) => at + 1,
         true if r.named(at + 1, "key") && r.is(at + 2, Keyword::SHARE) => at + 2,
         true if r.named(at + 1, "no") && r.named(at + 2, "key") && r.is(at + 3, Keyword::UPDATE) => at + 3,
         _ => return None,
     };
-    let mut end = kind + 1;
-    if r.is(end, Keyword::OF) {
-        end += 2;
-        while matches!(r.token(end), Token::Period | Token::Comma) {
-            end += 2;
+    let (mut tail, mut names) = (kind + 1, vec![]);
+    while r.is(tail, Keyword::OF) && names.is_empty() || !names.is_empty() && matches!(r.token(tail), Token::Comma) {
+        let from = tail + 1;
+        tail = from + 1;
+        while matches!(r.token(tail), Token::Period) {
+            tail += 2;
         }
+        names.push((from, tail));
     }
-    if r.is(end, Keyword::NOWAIT) {
-        end += 1;
-    } else if r.is(end, Keyword::SKIP) && r.is(end + 1, Keyword::LOCKED) {
-        end += 2;
-    }
-    Some((kind, end))
+    let end = match r.is(tail, Keyword::SKIP) && r.is(tail + 1, Keyword::LOCKED) {
+        true => tail + 2,
+        false => tail + usize::from(r.is(tail, Keyword::NOWAIT)),
+    };
+    Some(LockWords { kind, names, tail, end })
 }
 
 /// DuckDB's FROM first with no SELECT and a clause of a select after its FROM list (`FROM t WHERE …`, GROUP BY, HAVING,
