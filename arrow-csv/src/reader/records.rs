@@ -14,7 +14,9 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-158.
 
+use crate::reader::plain::{self, Double, Plain, Read, Span};
 use arrow_schema::ArrowError;
 use csv_core::{ReadRecordResult, Reader};
 
@@ -29,19 +31,32 @@ const MIN_CAPACITY: usize = 1024;
 pub struct RecordDecoder {
     delimiter: Reader,
 
+    /// What splits whole records, many bytes at a time
+    plain: Option<Plain>,
+
+    /// The quotes to take out of the fields being split
+    doubled: Vec<Double>,
+
+    /// Whether `delimiter` may be part way through a record
+    within: bool,
+
+    /// Whether the spans are of records given already
+    flushed: bool,
+
     /// The expected number of fields per row
     num_columns: usize,
 
     /// The current line number
     line_number: usize,
 
-    /// Offsets delimiting field start positions
-    offsets: Vec<usize>,
+    /// Where in `data` each field read is
+    spans: Vec<Span>,
 
-    /// The current offset into `self.offsets`
-    ///
-    /// We track this independently of Vec to avoid re-zeroing memory
-    offsets_len: usize,
+    /// The ends of the current record's fields as `delimiter` tells them, from where the record's data starts
+    ends: Vec<usize>,
+
+    /// Where in `data` the record `delimiter` is part way through starts
+    record_start: usize,
 
     /// The number of fields read for the current record
     current_field: usize,
@@ -65,13 +80,23 @@ pub struct RecordDecoder {
 }
 
 impl RecordDecoder {
-    pub fn new(delimiter: Reader, num_columns: usize, truncated_rows: bool) -> Self {
+    pub fn new(
+        delimiter: Reader,
+        plain: Option<Plain>,
+        num_columns: usize,
+        truncated_rows: bool,
+    ) -> Self {
         Self {
             delimiter,
+            plain,
+            doubled: vec![],
+            flushed: false,
+            within: true, // The first record goes to `delimiter`, which takes a byte order mark off
             num_columns,
             line_number: 1,
-            offsets: vec![],
-            offsets_len: 1, // The first offset is always 0
+            spans: vec![],
+            ends: vec![0; num_columns],
+            record_start: 0,
             current_field: 0,
             data_len: 0,
             data: vec![],
@@ -88,9 +113,10 @@ impl RecordDecoder {
             return Ok((0, 0));
         }
 
-        // Reserve sufficient capacity in offsets
-        self.offsets
-            .resize(self.offsets_len + to_read * self.num_columns, 0);
+        if std::mem::take(&mut self.flushed) {
+            self.spans.clear();
+        }
+        self.spans.reserve(to_read * self.num_columns);
 
         // The current offset into `input`
         let mut input_offset = 0;
@@ -98,24 +124,60 @@ impl RecordDecoder {
         // The number of rows decoded in this pass
         let mut read = 0;
 
+        // The fields of a record begun in the pass before
+        let carried = self.current_field;
+
         loop {
+            if let (false, Some(plain)) = (self.within, self.plain) {
+                let rows = to_read - read;
+                let Read { records, bytes } = plain::records(
+                    plain,
+                    &input[input_offset..],
+                    rows,
+                    self.num_columns,
+                    self.data_len,
+                    &mut self.spans,
+                    &mut self.doubled,
+                );
+                // (the records as they came, the marks between their fields too: a span says where each field is)
+                self.data.truncate(self.data_len);
+                self.data
+                    .extend_from_slice(&input[input_offset..input_offset + bytes]);
+                plain::undouble(&mut self.doubled, &mut self.data, &mut self.spans);
+                self.data_len += bytes;
+                input_offset += bytes;
+                read += records;
+                self.num_rows += records;
+                self.line_number += records;
+                if read == to_read || (input_offset == input.len() && !input.is_empty()) {
+                    return Ok((read, input_offset));
+                }
+            }
+
             // Reserve necessary space in output data based on best estimate
-            let remaining_rows = to_read - read;
-            let capacity = remaining_rows * self.num_columns * AVERAGE_FIELD_SIZE;
+            let capacity = match self.plain {
+                Some(_) => self.num_columns * AVERAGE_FIELD_SIZE,
+                None => (to_read - read) * self.num_columns * AVERAGE_FIELD_SIZE,
+            };
             let estimated_data = capacity.max(MIN_CAPACITY);
-            self.data.resize(self.data_len + estimated_data, 0);
+            if self.data.len() < self.data_len + estimated_data {
+                self.data.resize(self.data_len + estimated_data, 0);
+            }
 
             // Try to read a record
             loop {
+                if self.current_field == 0 && !self.within {
+                    self.record_start = self.data_len;
+                }
                 let (result, bytes_read, bytes_written, end_positions) =
                     self.delimiter.read_record(
                         &input[input_offset..],
                         &mut self.data[self.data_len..],
-                        &mut self.offsets[self.offsets_len..],
+                        &mut self.ends[self.current_field..],
                     );
+                self.within = true;
 
                 self.current_field += end_positions;
-                self.offsets_len += end_positions;
                 input_offset += bytes_read;
                 self.data_len += bytes_written;
 
@@ -127,29 +189,39 @@ impl RecordDecoder {
                     // Need to allocate more capacity
                     ReadRecordResult::OutputFull => break,
                     ReadRecordResult::OutputEndsFull => {
+                        let most = carried + (to_read - read) * self.num_columns;
+                        if self.ends.len() < most {
+                            self.ends.resize(most, 0); // (to tell how many fields it has)
+                            continue;
+                        }
                         return Err(ArrowError::CsvError(format!(
                             "incorrect number of fields for line {}, expected {} got more than {}",
                             self.line_number, self.num_columns, self.current_field
                         )));
                     }
                     ReadRecordResult::Record => {
-                        if self.current_field != self.num_columns {
-                            if self.truncated_rows && self.current_field < self.num_columns {
-                                // If the number of fields is less than expected, pad with nulls
-                                let fill_count = self.num_columns - self.current_field;
-                                let fill_value = self.offsets[self.offsets_len - 1];
-                                self.offsets[self.offsets_len..self.offsets_len + fill_count]
-                                    .fill(fill_value);
-                                self.offsets_len += fill_count;
-                            } else {
-                                return Err(ArrowError::CsvError(format!(
-                                    "incorrect number of fields for line {}, expected {} got {}",
-                                    self.line_number, self.num_columns, self.current_field
-                                )));
-                            }
+                        if self.current_field != self.num_columns
+                            && !(self.truncated_rows && self.current_field < self.num_columns)
+                        {
+                            return Err(ArrowError::CsvError(format!(
+                                "incorrect number of fields for line {}, expected {} got {}",
+                                self.line_number, self.num_columns, self.current_field
+                            )));
                         }
+                        // If the number of fields is less than expected, pad with nulls
+                        let last = self.ends[..self.current_field].last().copied().unwrap_or(0);
+                        self.ends[self.current_field..self.num_columns.max(self.current_field)]
+                            .fill(last);
+                        plain::keep(
+                            &self.ends[..self.num_columns],
+                            self.record_start,
+                            &mut self.spans,
+                        )?;
+                        self.record_start = self.data_len;
+
                         read += 1;
                         self.current_field = 0;
+                        self.within = false;
                         self.line_number += 1;
                         self.num_rows += 1;
 
@@ -163,6 +235,9 @@ impl RecordDecoder {
                             // Without this read_record will interpret the empty input
                             // byte array as indicating the end of the file
                             return Ok((read, input_offset));
+                        }
+                        if self.plain.is_some() {
+                            break;
                         }
                     }
                 }
@@ -183,7 +258,8 @@ impl RecordDecoder {
     /// Clears the current contents of the decoder
     pub fn clear(&mut self) {
         // This does not reset current_field to allow clearing part way through a record
-        self.offsets_len = 1;
+        self.spans.clear();
+        self.record_start = 0;
         self.data_len = 0;
         self.num_rows = 0;
     }
@@ -196,33 +272,16 @@ impl RecordDecoder {
             ));
         }
 
-        // csv_core::Reader writes end offsets relative to the start of the row
-        // Therefore scan through and offset these based on the cumulative row offsets
-        let mut row_offset: usize = 0;
-        self.offsets[1..self.offsets_len]
-            .chunks_exact_mut(self.num_columns)
-            .try_for_each(|row| -> Result<(), ArrowError> {
-                let offset = row_offset;
-                row.iter_mut().try_for_each(|x| -> Result<(), ArrowError> {
-                    *x = x.checked_add(offset).ok_or_else(|| {
-                        ArrowError::CsvError(
-                            "CSV record offsets overflowed usize while flushing".to_string(),
-                        )
-                    })?;
-                    row_offset = *x;
-                    Ok(())
-                })
-            })?;
-
         // Need to truncate data t1o the actual amount of data read
         let data = std::str::from_utf8(&self.data[..self.data_len]).map_err(|e| {
             let valid_up_to = e.valid_up_to();
 
             // We can't use binary search because of empty fields
-            let idx = self.offsets[..self.offsets_len]
+            let idx = self
+                .spans
                 .iter()
-                .rposition(|x| *x <= valid_up_to)
-                .unwrap();
+                .rposition(|x| x.start as usize <= valid_up_to)
+                .unwrap_or(0);
 
             let field = idx % self.num_columns + 1;
             let line_offset = self.line_number - self.num_rows;
@@ -233,18 +292,18 @@ impl RecordDecoder {
             ))
         })?;
 
-        let offsets = &self.offsets[..self.offsets_len];
         let num_rows = self.num_rows;
 
-        // Reset state
-        self.offsets_len = 1;
+        // Reset state (the spans go as the next records are read)
         self.data_len = 0;
+        self.record_start = 0;
         self.num_rows = 0;
+        self.flushed = true;
 
         Ok(StringRecords {
             num_rows,
             num_columns: self.num_columns,
-            offsets,
+            spans: &self.spans,
             data,
         })
     }
@@ -255,7 +314,7 @@ impl RecordDecoder {
 pub struct StringRecords<'a> {
     num_columns: usize,
     num_rows: usize,
-    offsets: &'a [usize],
+    spans: &'a [Span],
     data: &'a str,
 }
 
@@ -264,7 +323,7 @@ impl<'a> StringRecords<'a> {
         let field_idx = index * self.num_columns;
         StringRecord {
             data: self.data,
-            offsets: &self.offsets[field_idx..field_idx + self.num_columns + 1],
+            spans: &self.spans[field_idx..field_idx + self.num_columns],
         }
     }
 
@@ -281,23 +340,22 @@ impl<'a> StringRecords<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct StringRecord<'a> {
     data: &'a str,
-    offsets: &'a [usize],
+    spans: &'a [Span],
 }
 
 impl<'a> StringRecord<'a> {
     pub fn get(&self, index: usize) -> &'a str {
-        let end = self.offsets[index + 1];
-        let start = self.offsets[index];
+        let Span { start, end } = self.spans[index];
 
         // SAFETY:
-        // Parsing produces offsets at valid byte boundaries
-        unsafe { self.data.get_unchecked(start..end) }
+        // Parsing produces spans within the data, at valid byte boundaries
+        unsafe { self.data.get_unchecked(start as usize..end as usize) }
     }
 }
 
 impl std::fmt::Display for StringRecord<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let num_fields = self.offsets.len() - 1;
+        let num_fields = self.spans.len();
         write!(f, "[")?;
         for i in 0..num_fields {
             if i > 0 {
@@ -312,6 +370,7 @@ impl std::fmt::Display for StringRecord<'_> {
 
 #[cfg(test)]
 mod tests {
+    use crate::reader::plain::{self, Plain};
     use crate::reader::records::RecordDecoder;
     use csv_core::Reader;
     use std::io::{BufRead, BufReader, Cursor};
@@ -335,7 +394,7 @@ mod tests {
         .into_iter();
 
         let mut reader = BufReader::with_capacity(3, Cursor::new(csv.as_bytes()));
-        let mut decoder = RecordDecoder::new(Reader::new(), 3, false);
+        let mut decoder = RecordDecoder::new(Reader::new(), Some(Plain::new(b',', b'"')), 3, false);
 
         loop {
             let to_read = 3;
@@ -369,7 +428,7 @@ mod tests {
     #[test]
     fn test_invalid_fields() {
         let csv = "a,b\nb,c\na\n";
-        let mut decoder = RecordDecoder::new(Reader::new(), 2, false);
+        let mut decoder = RecordDecoder::new(Reader::new(), Some(Plain::new(b',', b'"')), 2, false);
         let err = decoder.decode(csv.as_bytes(), 4).unwrap_err().to_string();
 
         let expected = "Csv error: incorrect number of fields for line 3, expected 2 got 1";
@@ -377,7 +436,7 @@ mod tests {
         assert_eq!(err, expected);
 
         // Test with initial skip
-        let mut decoder = RecordDecoder::new(Reader::new(), 2, false);
+        let mut decoder = RecordDecoder::new(Reader::new(), Some(Plain::new(b',', b'"')), 2, false);
         let (skipped, bytes) = decoder.decode(csv.as_bytes(), 1).unwrap();
         assert_eq!(skipped, 1);
         decoder.clear();
@@ -390,7 +449,7 @@ mod tests {
     #[test]
     fn test_skip_insufficient_rows() {
         let csv = "a\nv\n";
-        let mut decoder = RecordDecoder::new(Reader::new(), 1, false);
+        let mut decoder = RecordDecoder::new(Reader::new(), Some(Plain::new(b',', b'"')), 1, false);
         let (read, bytes) = decoder.decode(csv.as_bytes(), 3).unwrap();
         assert_eq!(read, 2);
         assert_eq!(bytes, csv.len());
@@ -399,28 +458,99 @@ mod tests {
     #[test]
     fn test_truncated_rows() {
         let csv = "a,b\nv\n,1\n,2\n,3\n";
-        let mut decoder = RecordDecoder::new(Reader::new(), 2, true);
+        let mut decoder = RecordDecoder::new(Reader::new(), Some(Plain::new(b',', b'"')), 2, true);
         let (read, bytes) = decoder.decode(csv.as_bytes(), 5).unwrap();
         assert_eq!(read, 5);
         assert_eq!(bytes, csv.len());
     }
 
-    /// Regression test for an overflow path found by the `arrow-csv`
-    /// cargo-fuzz harness being prototyped for #5332. Stages the
-    /// `RecordDecoder` state directly so that rebasing the second row's
-    /// end offset overflows `usize`. With the previous `*x += offset` this
-    /// panicked with `attempt to add with overflow`; the patched code
-    /// surfaces the condition as `ArrowError::CsvError`.
+    /// A record that would end past what a span can say is an error, never a field cut short.
     #[test]
-    fn test_flush_offset_overflow_returns_csv_error() {
-        let mut decoder = RecordDecoder::new(Reader::new(), 1, false);
-        decoder.offsets = vec![0, usize::MAX, 1];
-        decoder.offsets_len = 3;
-        decoder.num_rows = 2;
-        let err = decoder.flush().unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Csv error: CSV record offsets overflowed usize while flushing"
-        );
+    fn test_record_past_a_span_returns_csv_error() {
+        let mut spans = vec![];
+        for (ends, start) in [
+            ([1, 2], u32::MAX as usize - 1),
+            ([0, 1], u32::MAX as usize),
+            ([0, 0], 1 << 40),
+        ] {
+            let err = plain::keep(&ends, start, &mut spans).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Csv error: a batch of CSV records is over 4 GB"
+            );
+        }
+        plain::keep(&[1, 1], u32::MAX as usize - 1, &mut vec![]).unwrap();
+    }
+
+    /// Made-up files, whole and cut in pieces: the same fields, or the same refusal, as `csv_core` alone reads
+    #[test]
+    fn test_plain_records_are_what_csv_core_reads() {
+        let mut seed = 99u64;
+        let mut next = |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let read = |data: &[u8], columns, piece: usize, rows, plain, truncated| {
+            let mut decoder = RecordDecoder::new(Reader::new(), plain, columns, truncated);
+            let mut out = vec![];
+            for piece in data.chunks(piece).chain([&[][..]]) {
+                let mut at = 0;
+                loop {
+                    let (records, bytes) = match decoder.decode(&piece[at..], rows - decoder.len())
+                    {
+                        Ok(read) => read,
+                        Err(e) => return Err((out, e.to_string())),
+                    };
+                    at += bytes;
+                    if decoder.len() == rows || piece.is_empty() {
+                        let batch = decoder.flush().map_err(|e| (out.clone(), e.to_string()))?;
+                        out.extend(batch.iter().map(|r| {
+                            (0..columns)
+                                .map(|i| r.get(i).to_string())
+                                .collect::<Vec<_>>()
+                        }));
+                    }
+                    if at == piece.len() && (records, bytes) != (rows, 0) {
+                        break;
+                    }
+                }
+            }
+            Ok(out)
+        };
+        let mut whole = 0;
+        for _ in 0..20_000 {
+            let columns = 1 + next(4);
+            let mut data = vec![];
+            let ends = ["\n", "\r\n", "\r"][next(3)];
+            for _ in 0..next(30) {
+                let fields = if next(100) == 0 { next(6) } else { columns };
+                for i in 0..fields {
+                    data.extend_from_slice(if i > 0 { b"," } else { b"" });
+                    let quoted = next(3) == 0;
+                    data.extend_from_slice(if quoted { b"\"" } else { b"" });
+                    for _ in 0..next(9) * next(9) {
+                        let text = if quoted {
+                            ["a", ",", "\"\"", "\r\n", "é"][next(5)]
+                        } else {
+                            ["a", "b", "é", " ", "-"][next(5)]
+                        };
+                        data.extend_from_slice(text.as_bytes());
+                    }
+                    data.extend_from_slice(if quoted { b"\"" } else { b"" });
+                    data.extend_from_slice(if next(400) == 0 { b"\"x" } else { b"" });
+                }
+                data.extend_from_slice(ends.as_bytes());
+            }
+            data.truncate(data.len() - next(2).min(data.len()));
+            let (piece, rows, truncated) = (1 + next(200), 1 + next(20), next(4) == 0);
+            let plain = Some(Plain::new(b',', b'"'));
+            let split = read(&data, columns, piece, rows, plain, truncated);
+            let expected = read(&data, columns, piece, rows, None, truncated);
+            assert_eq!(split, expected, "{:?}", String::from_utf8_lossy(&data));
+            whole += split.is_ok() as usize;
+        }
+        assert!(whole > 10_000, "{whole}");
     }
 }

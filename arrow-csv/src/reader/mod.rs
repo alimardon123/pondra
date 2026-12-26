@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-158.
 
 //! CSV Reading: [`Reader`] and [`ReaderBuilder`]
 //!
@@ -163,9 +164,11 @@
 //! ```
 //!
 
+mod plain;
 mod records;
+mod values;
 
-use arrow_array::builder::{NullBuilder, PrimitiveBuilder};
+use arrow_array::builder::{NullBufferBuilder, NullBuilder, PrimitiveBuilder};
 use arrow_array::types::*;
 use arrow_array::*;
 use arrow_cast::parse::{Parser, parse_decimal, string_to_datetime};
@@ -434,6 +437,19 @@ impl Format {
     }
 
     /// Build a [`csv_core::Reader`] for this [`Format`]
+    /// What splits this format's whole records, where nothing but a quote doubled in a quoted field is unescaped.
+    fn plain(&self) -> Option<plain::Plain> {
+        let (delimiter, quote) = (self.delimiter.unwrap_or(b','), self.quote.unwrap_or(b'"'));
+        let marks = [delimiter, quote, b'\n', b'\r'];
+        let apart = (1..marks.len()).all(|i| !marks[..i].contains(&marks[i]));
+        (self.escape.is_none()
+            && self.comment.is_none()
+            && self.terminator.is_none()
+            && apart
+            && marks.iter().all(u8::is_ascii))
+        .then(|| plain::Plain::new(delimiter, quote))
+    }
+
     fn build_parser(&self) -> csv_core::Reader {
         let mut builder = csv_core::ReaderBuilder::new();
         builder.escape(self.escape);
@@ -784,10 +800,15 @@ fn parse(
                     build_primitive_array::<Int16Type>(line_number, rows, i, null_regex)
                 }
                 DataType::Int32 => {
-                    build_primitive_array::<Int32Type>(line_number, rows, i, null_regex)
+                    build_array::<Int32Type>(line_number, rows, i, null_regex, |s| {
+                        let whole = values::whole(s.as_bytes()).and_then(|n| i32::try_from(n).ok());
+                        whole.or_else(|| Int32Type::parse(s))
+                    })
                 }
                 DataType::Int64 => {
-                    build_primitive_array::<Int64Type>(line_number, rows, i, null_regex)
+                    build_array::<Int64Type>(line_number, rows, i, null_regex, |s| {
+                        values::whole(s.as_bytes()).or_else(|| Int64Type::parse(s))
+                    })
                 }
                 DataType::UInt8 => {
                     build_primitive_array::<UInt8Type>(line_number, rows, i, null_regex)
@@ -808,13 +829,19 @@ fn parse(
                     build_primitive_array::<Float32Type>(line_number, rows, i, null_regex)
                 }
                 DataType::Float64 => {
-                    build_primitive_array::<Float64Type>(line_number, rows, i, null_regex)
+                    build_array::<Float64Type>(line_number, rows, i, null_regex, |s| {
+                        values::float(s.as_bytes()).or_else(|| Float64Type::parse(s))
+                    })
                 }
                 DataType::Date32 => {
-                    build_primitive_array::<Date32Type>(line_number, rows, i, null_regex)
+                    build_array::<Date32Type>(line_number, rows, i, null_regex, |s| {
+                        values::date(s.as_bytes()).or_else(|| Date32Type::parse(s))
+                    })
                 }
                 DataType::Date64 => {
-                    build_primitive_array::<Date64Type>(line_number, rows, i, null_regex)
+                    build_array::<Date64Type>(line_number, rows, i, null_regex, |s| {
+                        values::date_time(s.as_bytes()).or_else(|| Date64Type::parse(s))
+                    })
                 }
                 DataType::Time32(TimeUnit::Second) => {
                     build_primitive_array::<Time32SecondType>(line_number, rows, i, null_regex)
@@ -1034,29 +1061,43 @@ fn build_primitive_array<T: ArrowPrimitiveType + Parser>(
     col_idx: usize,
     null_regex: &NullRegex,
 ) -> Result<ArrayRef, ArrowError> {
-    rows.iter()
-        .enumerate()
-        .map(|(row_index, row)| {
-            let s = row.get(col_idx);
-            if null_regex.is_null(s) {
-                return Ok(None);
-            }
+    build_array::<T>(line_number, rows, col_idx, null_regex, T::parse)
+}
 
-            match T::parse(s) {
-                Some(e) => Ok(Some(e)),
-                None => Err(ArrowError::ParseError(format!(
-                    // TODO: we should surface the underlying error here.
-                    "Error while parsing value '{}' as type '{}' for column {} at line {}. Row data: '{}'",
-                    s,
-                    T::DATA_TYPE,
-                    col_idx,
-                    line_number + row_index,
-                    row
-                ))),
-            }
-        })
-        .collect::<Result<PrimitiveArray<T>, ArrowError>>()
-        .map(|e| Arc::new(e) as ArrayRef)
+/// A column's values as `parse` reads them
+#[inline(always)]
+fn build_array<T: ArrowPrimitiveType>(
+    line_number: usize,
+    rows: &StringRecords<'_>,
+    col_idx: usize,
+    null_regex: &NullRegex,
+    parse: impl Fn(&str) -> Option<T::Native>,
+) -> Result<ArrayRef, ArrowError> {
+    let mut values = Vec::with_capacity(rows.len());
+    let mut nulls = NullBufferBuilder::new(rows.len());
+    for (row_index, row) in rows.iter().enumerate() {
+        let s = row.get(col_idx);
+        if null_regex.is_null(s) {
+            values.push(T::Native::default());
+            nulls.append_null();
+            continue;
+        }
+        let Some(value) = parse(s) else {
+            return Err(ArrowError::ParseError(format!(
+                // TODO: we should surface the underlying error here.
+                "Error while parsing value '{}' as type '{}' for column {} at line {}. Row data: '{}'",
+                s,
+                T::DATA_TYPE,
+                col_idx,
+                line_number + row_index,
+                row
+            )));
+        };
+        values.push(value);
+        nulls.append_non_null();
+    }
+    let array = PrimitiveArray::<T>::try_new(values.into(), nulls.finish())?;
+    Ok(Arc::new(array))
 }
 
 fn build_timestamp_array<T: ArrowTimestampType>(
@@ -1069,10 +1110,12 @@ fn build_timestamp_array<T: ArrowTimestampType>(
     Ok(Arc::new(match timezone {
         Some(timezone) => {
             let tz: Tz = timezone.parse()?;
-            build_timestamp_array_impl::<T, _>(line_number, rows, col_idx, &tz, null_regex)?
+            build_timestamp_array_impl::<T, _>(line_number, rows, col_idx, &tz, false, null_regex)?
                 .with_timezone(timezone)
         }
-        None => build_timestamp_array_impl::<T, _>(line_number, rows, col_idx, &Utc, null_regex)?,
+        None => {
+            build_timestamp_array_impl::<T, _>(line_number, rows, col_idx, &Utc, true, null_regex)?
+        }
     }))
 }
 
@@ -1081,6 +1124,7 @@ fn build_timestamp_array_impl<T: ArrowTimestampType, Tz: TimeZone>(
     rows: &StringRecords<'_>,
     col_idx: usize,
     timezone: &Tz,
+    utc: bool,
     null_regex: &NullRegex,
 ) -> Result<PrimitiveArray<T>, ArrowError> {
     rows.iter()
@@ -1091,6 +1135,9 @@ fn build_timestamp_array_impl<T: ArrowTimestampType, Tz: TimeZone>(
                 return Ok(None);
             }
 
+            if let Some(time) = values::time(s.as_bytes(), T::UNIT, utc) {
+                return Ok(Some(time));
+            }
             let date = string_to_datetime(timezone, s)
                 .and_then(|date| match T::UNIT {
                     TimeUnit::Second => Ok(date.timestamp()),
@@ -1304,6 +1351,7 @@ impl ReaderBuilder {
         let delimiter = self.format.build_parser();
         let record_decoder = RecordDecoder::new(
             delimiter,
+            self.format.plain(),
             self.schema.fields().len(),
             self.format.truncated_rows,
         );
