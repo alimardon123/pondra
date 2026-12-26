@@ -108,9 +108,11 @@ mod dialect {
         let using = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("found: USING")) && sql.to_ascii_uppercase().contains("ALTER");
         // (`(s).*`, a STRUCT's fields, which GenericDialect refuses at the dot)
         let star = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("found: .")) && sql.contains(").*");
+        // (a clause behind a select list with no FROM: `is_select_item_alias`)
+        let clause = |want: &Result<Vec<Statement>, ParserError>| matches!(want, Err(ParserError::ParserError(e)) if ["CONFLICT", "UPDATE", "w "].iter().any(|w| e.contains(&format!("found: {w}"))));
         for sql in corpus.iter().filter(|sql| !names_a_column(sql)) {
             let want = generic(sql);
-            if !using(&want, sql) && !star(&want, sql) {
+            if !using(&want, sql) && !star(&want, sql) && !clause(&want) {
                 assert_eq!(Parser::parse_sql(&Generic, sql), want, "Generic reads otherwise: {sql}");
             }
         }
@@ -726,6 +728,7 @@ mod passes {
                 (Phase::Refuse, "pattern.refused"),
                 (Phase::Refuse, "create.toast"),
                 (Phase::Text, "friendly.text"),
+                (Phase::Wants, "brackets.names"), // (a look of the front's own: a name in brackets of its own, `(id)::text`)
                 (Phase::Wants, "dotted_keys.quoted"), // (a look of the front's own: a key of a JSON column or a STRUCT's field read by a dot)
                 (Phase::Wants, "collations.named"), // (a tree pass's look: COLLATE, taken, noticed or refused by its name)
                 (Phase::Wants, "headings.made"), // (a tree pass's look: the columns of a table made of a query, named as they were written)

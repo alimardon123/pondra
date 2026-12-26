@@ -7,6 +7,7 @@
 //! Every other method is GenericDialect's (`generic!`), and so is its `TypeId`, which sqlparser's `dialect_of!` asks.
 //! The corpus test holds the two to one reading of every text generic reads. Both read a column named `index` or `key`
 //! as a column, where generic reads MySQL's index, and `RENAME CONSTRAINT`, which it refuses (`columns_named`).
+//! Both read the clause behind a select list with no FROM (`is_select_item_alias`).
 use crate::sorts::Sorts;
 use crate::passes::{Hook, Parse};
 use datafusion::sql::sqlparser::ast::{Expr, Statement};
@@ -316,6 +317,14 @@ macro_rules! generic_methods {
             ;
             is_delimited_identifier_start, is_identifier_start, is_identifier_part
         );
+
+        // (ON, FOR and WINDOW with another word behind them begin the clause after a select list, and name no item without AS,
+        // as in Postgres: generic reads `INSERT INTO t SELECT 1, 'x' ON CONFLICT …` as an item named `on`)
+        fn is_select_item_alias(&self, explicit: bool, kw: &Keyword, parser: &mut Parser) -> bool {
+            let clause = matches!(kw, Keyword::ON | Keyword::FOR | Keyword::WINDOW)
+                && matches!(&parser.peek_token_ref().token, Token::Word(w) if w.keyword != Keyword::FROM);
+            explicit || (!clause && self.is_column_alias(kw, parser))
+        }
     };
 }
 
@@ -376,7 +385,7 @@ impl Dialect for Fallback {
 /// GenericDialect, with sqlparser's literal arm of `parse_prefix` taken before the type it tries first (`literal`): the front's
 /// own parse of a text (`parsed::made`). Written against sqlparser 0.62.0, every method GenericDialect answers itself copied
 /// (`generic_methods!`, `the_generic_list_is_sqlparsers_own`); its trees are GenericDialect's, held so over the corpus
-/// (`built_tests::dialect::the_fronts_generic_reads_every_text_as_generic_does`), but for `columns_named`, `(s).*`, and an
+/// (`built_tests::dialect::the_fronts_generic_reads_every_text_as_generic_does`), but for `columns_named`, `is_select_item_alias`, `(s).*`, and an
 /// ALTER COLUMN … TYPE's USING, which GenericDialect refuses: its expression is Pondra's to plan, as the copy of the rows reads it.
 #[derive(Debug, Default)]
 pub struct Generic;
@@ -651,6 +660,26 @@ mod tests {
             let want = Parser::parse_sql(&GenericDialect {}, sql);
             assert_eq!(Parser::parse_sql(&Generic, sql), want, "Generic reads otherwise: {sql}");
             assert_eq!(Parser::parse_sql(&fallback, sql), want, "the fallback reads otherwise: {sql}");
+        }
+    }
+
+    /// The clause after a select list with no FROM is one, in the front's parse and the fallback alike; a last item named with
+    /// the clause's word alone keeps its name.
+    #[test]
+    fn a_clause_after_a_select_list_is_no_items_name() {
+        use super::*;
+        let fallback = Fallback { hooks: vec![], used: RefCell::new(vec![]) };
+        for (sql, reads) in [
+            ("INSERT INTO k SELECT 1, 'x' ON CONFLICT (id) DO NOTHING", "INSERT INTO k SELECT 1, 'x' ON CONFLICT(id) DO NOTHING"),
+            ("INSERT INTO k SELECT 1 UNION ALL SELECT 2 ON CONFLICT DO NOTHING", "INSERT INTO k SELECT 1 UNION ALL SELECT 2 ON CONFLICT DO NOTHING"),
+            ("SELECT sum(1) OVER w WINDOW w AS (ORDER BY 1)", "SELECT sum(1) OVER w WINDOW w AS (ORDER BY 1)"),
+            ("SELECT f(1) FOR UPDATE", "SELECT f(1) FOR UPDATE"),
+            ("SELECT 1 window, 2 AS on, 3 for FROM t", "SELECT 1 AS window, 2 AS on, 3 AS for FROM t"),
+        ] {
+            for d in [&Generic as &dyn Dialect, &fallback] {
+                let read: Vec<String> = Parser::parse_sql(d, sql).unwrap_or_else(|e| panic!("{sql}: {e}")).iter().map(|s| s.to_string()).collect();
+                assert_eq!(read, [reads], "{sql}");
+            }
         }
     }
 

@@ -340,17 +340,16 @@ fn is_subquery(e: &Expr) -> bool { matches!(e, Expr::Subquery(_) | Expr::InSubqu
 fn any_part(e: &Expr, f: fn(&Expr) -> bool) -> bool { crate::walk::visit_expressions(e, |x| if f(x) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break() }
 
 /// An expression's text as DataFusion names it, near enough to compare: without its casts (`CAST(c AS
-/// DOUBLE) * 2` is named as `c * 2` is), its subqueries' own texts and the brackets around it, lower-cased, unquoted.
+/// DOUBLE) * 2` is named as `c * 2` is), its subqueries' own texts and its brackets (`(a + 1)::text` is named as `a + 1` is),
+/// lower-cased, unquoted.
 fn said(e: &Expr) -> String {
-    let mut at = e;
-    while let Expr::Nested(inner) | Expr::Cast { expr: inner, .. } = at {
-        at = inner;
-    }
-    let mut e = at.clone();
+    let mut e = e.clone();
     let _ = crate::walk::visit_expressions_mut(&mut e, |x| {
+        while let Expr::Nested(inner) | Expr::Cast { expr: inner, .. } = x {
+            *x = std::mem::replace(inner, Expr::Value(ast::Value::Null.into()));
+        }
         let not = |negated: &bool| if *negated { "not " } else { "" };
         *x = match x {
-            Expr::Cast { expr, .. } => (**expr).clone(),
             Expr::TypedString(t) => Expr::Value(t.value.clone()),
             Expr::Subquery(_) => Expr::Identifier(ast::Ident::new("(<subquery>)")),
             Expr::InSubquery { expr, negated, .. } => Expr::Identifier(ast::Ident::new(format!("{expr} {}in (<subquery>)", not(negated)))),

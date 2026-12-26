@@ -28,6 +28,7 @@ use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::memory::LazyMemoryExec;
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::recursive_query::RecursiveQueryExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::unnest::UnnestExec;
 use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
@@ -438,8 +439,9 @@ fn windows_in_turn(e: &Expr) -> bool {
     }
 }
 
-/// An aggregate that takes its rows in turn, over a list's items, a series or a window's rows, takes them from one thread:
-/// `array_agg(x) FROM unnest(l) AS u(x)` is the list again, as in Postgres and DuckDB. DataFusion deals such rows out a batch at
+/// An aggregate that takes its rows in turn, over a list's items, a series, a window's rows or a recursive query's, takes them
+/// from one thread: `array_agg(x) FROM unnest(l) AS u(x)` is the list again, and `string_agg(name, ' > ')` over a WITH RECURSIVE
+/// goes from its first row on, step by step, as in Postgres and DuckDB. DataFusion deals such rows out a batch at
 /// a time to as many threads as there are, and an array of more than 8,192 items came back in another order. Just after the
 /// rule that puts those exchanges in (`EnsureRequirements`).
 #[derive(Debug)]
@@ -470,7 +472,7 @@ fn kept_in_turn(plan: &Arc<dyn ExecutionPlan>) -> Option<&Arc<dyn ExecutionPlan>
 fn comes_in_turn(plan: &Arc<dyn ExecutionPlan>) -> bool {
     match kept_in_turn(plan) {
         Some(input) => comes_in_turn(input),
-        None => plan.is::<UnnestExec>() || plan.is::<LazyMemoryExec>() || plan.is::<BoundedWindowAggExec>() || plan.is::<WindowAggExec>(),
+        None => plan.is::<UnnestExec>() || plan.is::<LazyMemoryExec>() || plan.is::<BoundedWindowAggExec>() || plan.is::<WindowAggExec>() || plan.is::<RecursiveQueryExec>(),
     }
 }
 

@@ -1216,17 +1216,19 @@ fn part(all: &RecordBatch, meta: &TableMeta, prefix: &str, ids: bool) -> Result<
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 
-/// The texts a MERGE was written with: its source, ON, and its clauses' conditions and values.
+/// The texts a MERGE was written with: its source, ON, and its clauses' conditions and values, an upsert's DO UPDATE's too.
 fn texts(m: &Merge) -> impl Iterator<Item = &str> {
+    fn set(set: &[(String, String)]) -> Vec<&str> { set.iter().map(|(_, v)| v.as_str()).collect() }
     let clauses = m.clauses.iter().flat_map(|c| {
-        let values: Vec<&str> = match &c.action {
-            Action::Update(set) => set.iter().map(|(_, v)| v.as_str()).collect(),
+        let values = match &c.action {
+            Action::Update(sets) => set(sets),
             Action::Insert(_, values) => values.iter().map(String::as_str).collect(),
             Action::Delete => vec![],
         };
         c.when.as_deref().into_iter().chain(values)
     });
-    [m.source.as_str(), m.on.as_str()].into_iter().chain(clauses)
+    let updated = m.upsert.iter().flat_map(|u| &u.update).flat_map(|(sets, when)| when.as_deref().into_iter().chain(set(sets)));
+    [m.source.as_str(), m.on.as_str()].into_iter().chain(clauses).chain(updated)
 }
 
 /// Does a MERGE name a system column itself (`USING (SELECT _row_id AS r, … FROM s)`), and `_deleted`? Then its tables are read

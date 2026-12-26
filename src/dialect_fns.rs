@@ -514,6 +514,10 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             };
             grade_up(t[0].as_str(), desc, nulls_first)
         }
+        // (a quoted moment is one, as Postgres reads it)
+        ("age", 1 | 2) if a.iter().any(|x| string(x).is_some()) => {
+            format!("age({})", a.iter().zip(t).map(|(x, t)| if string(x).is_some() { format!("CAST({t} AS TIMESTAMP(6))") } else { t.clone() }).collect::<Vec<_>>().join(", "))
+        }
         ("age", 1) => format!("age(CAST(current_date AS TIMESTAMP(6)), {})", t[0]), // (Postgres's: from today's midnight)
         ("date", 1) => format!("CAST({} AS DATE)", t[0]),
         ("date", 3) => format!("make_date({}, {}, {})", t[0], t[1], t[2]),
@@ -1118,7 +1122,7 @@ mod duck {
         fn return_type(&self, args: &[DataType]) -> Result<DataType> {
             match args {
                 [a, b] if [a, b].iter().all(|t| moment(t) || t.is_null()) => Ok(DataType::Interval(IntervalUnit::MonthDayNano)),
-                _ => plan_err!("age takes two moments, TIMESTAMPs or DATEs: age(a, b) is a - b in years, months, days and a time"),
+                _ => Err(crate::codes::refused("42883", "age takes two moments, TIMESTAMPs or DATEs: age(a, b) is a - b in years, months, days and a time")),
             }
         }
         fn with_updated_config(&self, config: &datafusion::common::config::ConfigOptions) -> Option<ScalarUDF> { Some(age(crate::zones::elsewhere(config))) }
@@ -2186,6 +2190,7 @@ mod tests {
             }
         }
         assert_eq!(said("age(d)").unwrap(), "age(CAST(current_date AS TIMESTAMP(6)), d)");
+        assert_eq!(said("age(d, '2024-01-01')").unwrap(), "age(d, CAST('2024-01-01' AS TIMESTAMP(6)))");
         assert_eq!(said("make_timestamptz(n)").unwrap(), "CAST(to_timestamp_micros(n) AS TIMESTAMP(6) WITH TIME ZONE)");
         assert_eq!(said("aggregate(l, 0, (acc, x) -> acc + x)"), None); // (Spark's: left as written)
         assert_eq!(said("aggregate(l, 'max')").unwrap(), "array_max(l)");
