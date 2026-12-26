@@ -250,7 +250,8 @@ impl ArrayDecoder for StructArrayDecoder {
             .map(|((field_idx, d), f)| {
                 let pos = self.field_tape_positions.field_positions(field_idx);
                 d.decode(tape, pos).map_err(|e| match e {
-                    ArrowError::JsonError(s) => {
+                    // (a decimal's text is refused by the parser)
+                    ArrowError::JsonError(s) | ArrowError::ParseError(s) => {
                         ArrowError::JsonError(format!("whilst decoding field '{}': {s}", f.name()))
                     }
                     e => e,

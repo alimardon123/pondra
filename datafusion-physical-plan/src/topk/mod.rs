@@ -346,8 +346,7 @@ impl TopK {
             .collect::<Result<Vec<_>>>()?;
 
         let row_converter = RowConverter::new(sort_fields)?;
-        // (rows that come in the order of the first keys may let it stop: it has to know the worst row then)
-        let kept = Kept::new(k, &types, &row_converter, !common_sort_prefix.is_empty());
+        let kept = Kept::new(k, &types, &row_converter);
         let scratch_rows =
             row_converter.empty_rows(batch_size, ESTIMATED_BYTES_PER_ROW * batch_size);
 
@@ -2270,13 +2269,12 @@ mod tests {
             "batch2 must produce replacements so compaction is exercised"
         );
 
-        // The compacted-estimate guard is `total_rows <= num_rows * 2`,
-        // i.e. 100_002 <= 10, which is false, so compaction fires and
-        // collapses the two stored batches back into one.
-        assert_eq!(
-            topk.kept.counts().1,
-            1,
-            "store should be compacted to 1 batch"
+        // The few rows of each batch that are among the best were copied out
+        // of it, so the 100,000 are not held for five of them.
+        assert!(
+            topk.kept.held() <= 2 * k,
+            "{} rows are held for {k}",
+            topk.kept.held()
         );
 
         // Verify the emitted results are correct (top 5 ascending).
