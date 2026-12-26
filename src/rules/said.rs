@@ -212,10 +212,13 @@ fn values(value: Expr, n: usize) -> Result<Vec<Expr>> {
 /// (`short_lists::named`), or a value would be left out unsaid.
 pub(crate) const WHOLE: &str = "__pondra_row";
 
-/// The 42601 for a SET's query that gives another number of columns than the SET names.
-pub(crate) fn width_refused(names: usize, given: usize) -> datafusion::error::DataFusionError {
-    crate::codes::refused("42601", format!("SET ({names} columns) = (SELECT {given} …): number of columns does not match number of values"))
+/// The 42601 for a SET's query that gives another number of columns than the SET names: `planned_width_refused` where only its
+/// plan says how many.
+fn width_refused(names: usize, given: usize) -> anyhow::Error {
+    crate::codes::coded("42601", format!("SET ({names} columns) = (SELECT {given} …): number of columns does not match number of values"))
 }
+
+pub(crate) fn planned_width_refused(names: usize, given: usize) -> datafusion::error::DataFusionError { crate::codes::for_datafusion(width_refused(names, given)) }
 
 /// Column `i` of the `n` that query `q` gives, as a query of it alone. A plain SELECT gives its `i`th item, so that a query of
 /// the row being changed (`WHERE u.id = t.id`) stays one; any other is read whole, and its `i`th column picked. Cut to some
