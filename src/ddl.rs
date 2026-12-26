@@ -3974,7 +3974,8 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
             m.cluster.retain(|c| *c != stored);
             m.merge.remove(&stored);
             crate::constraints::without_column(m, &stored); // (its UNIQUE and the facts naming it go with it, as in Postgres)
-            m.checks.retain(|(_, condition)| !crate::rules::alter::check_reads(condition, column)); // (and its checks)
+            m.checks.retain(|(_, condition)| !crate::rules::alter::check_reads(condition, column)); // (and its checks, with the marks of those said NOT VALID)
+            m.unproven.retain(|(check, _)| m.checks.iter().any(|(name, _)| name == check));
             m.expect.retain(|e| !crate::rules::alter::check_reads(&e.check, column));
             m.drop_column(&stored);
             j!({"dropped": column})

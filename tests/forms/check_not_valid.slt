@@ -143,9 +143,47 @@ ALTER TABLE cnv_d ADD CONSTRAINT d1 CHECK (a > 0)
 statement error 42703
 ALTER TABLE cnv_p ADD CONSTRAINT cnv_bad CHECK (zz > 0) NOT VALID
 
+# nor one no row could be asked: each write after it would fail
+statement error 22P02
+ALTER TABLE cnv_p ADD CONSTRAINT cnv_bad CHECK (a > 'x') NOT VALID
+
+statement error 22P02
+ALTER TABLE cnv_p ADD CONSTRAINT cnv_bad CHECK (a IN (1, 'q')) NOT VALID
+
+statement error 22P02
+ALTER TABLE cnv_p ADD CONSTRAINT cnv_bad CHECK (a BETWEEN 0 AND 'r') NOT VALID
+
+# nor one that isn't of one row
+statement error 42803
+ALTER TABLE cnv_p ADD CONSTRAINT cnv_bad CHECK (max(a) > 0) NOT VALID
+
+statement error 0A000
+ALTER TABLE cnv_p ADD CONSTRAINT cnv_bad CHECK (generate_series(1, a) > 0) NOT VALID
+
 query T
 SELECT conname FROM pg_constraint WHERE conname = 'cnv_bad'
 ----
+
+# a CHECK goes with the column it reads, and so does its mark: one of its name made later is proved
+statement ok
+CREATE TABLE cnv_c (id INT, a INT)
+
+statement ok
+ALTER TABLE cnv_c ADD CONSTRAINT c1 CHECK (a > 0) NOT VALID
+
+statement ok
+ALTER TABLE cnv_c DROP COLUMN a
+
+statement ok
+ALTER TABLE cnv_c ADD CONSTRAINT c1 CHECK (id > 0)
+
+query TB
+SELECT conname, convalidated FROM pg_constraint WHERE conrelid = 'cnv_c'::regclass
+----
+c1 true
+
+statement ok
+DROP TABLE cnv_c
 
 statement ok
 DROP TABLE cnv_p
