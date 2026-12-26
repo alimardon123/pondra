@@ -17,10 +17,11 @@ pub fn united(types: &[DataType]) -> Option<DataType> {
     }
 }
 
-/// The type `types` unite as where it isn't DataFusion's own.
+/// The type `types` unite as where it isn't DataFusion's own. (A moment beside a text is said always: where a CASE's or a UNION's values
+/// are coerced DataFusion takes nanoseconds, though `type_union_resolution` says otherwise.)
 pub fn won(types: &[DataType]) -> Option<DataType> {
     let theirs = type_union_resolution(types)?;
-    Some(widest(&theirs, &types.iter().collect::<Vec<_>>())).filter(|ours| *ours != theirs)
+    Some(widest(&theirs, &types.iter().collect::<Vec<_>>())).filter(|ours| *ours != theirs || moment(types.iter()).is_some())
 }
 
 /// The type `types`, a column's values', unite as where they aren't one already: the planner says the first one's of it. None
@@ -132,6 +133,7 @@ mod tests {
         assert_eq!(beside(&[Date32, DataType::Int64])(&Date32), None);
         for text in [DataType::Utf8, DataType::Utf8View] {
             assert_eq!([one(&[micros.clone(), text.clone()]), beside(&[micros.clone(), text.clone()])(&text).unwrap()], [micros.clone(), micros.clone()]);
+            assert_eq!([won(&[micros.clone(), text.clone()]), won(&[text.clone(), DataType::Utf8])], [Some(micros.clone()), None]);
             assert_eq!([beside(&[Date32, text.clone()])(&text), beside(&[text.clone(), DataType::Int64])(&text)], [None, None]);
         }
         assert_eq!(beside(&[DataType::Float32, DataType::Decimal128(5, 2)])(&DataType::Decimal128(5, 2)), Some(DataType::Float64));
