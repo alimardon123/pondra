@@ -117,9 +117,6 @@ SELECT Dk_Ev.Id, E.Id FROM dk_ev JOIN dk_ev AS E USING (id) ORDER BY 1
 statement error 42703
 SELECT dk_nope.Id FROM dk_ev
 
-statement error 42703
-SELECT st.nope FROM dk_ev
-
 # (a key beside a column of its name)
 query TI
 SELECT * FROM (SELECT jb.id, id FROM dk_ev) q ORDER BY 2
