@@ -928,7 +928,7 @@ def layout_b_check(bin, work, port):
         gates.append(Gate(moto_url, port + 44, counts, env=False))  # (prod's read-only key: reads acme-prod, writes nothing)
         prod = Folder(bin, "s3://acme-prod", port + 40, work, "prod-admin", s3_env(moto_url, key_prod)).start()
         dev = Folder(bin, "s3://acme-dev", port + 41, work, "dev-admin", s3_env(env_url, key_dev)).start()
-        put(proj, "pondra.toml", f'[project]\nname = "sales"\n\n[env.prod]\nserver = "{prod_url}"\n\n[env.dev]\nserver = "{dev_url}"\n')
+        put(proj, "pondra.toml", f'[project]\nname = "sales"\n\n[env.prod]\nserver = "{prod_url}"\n\n[branch]\nserver = "{dev_url}"\n')
         put(proj, "objects/schemas.sql", "CREATE SCHEMA sales;\n")
         put(proj, "objects/sales/orders.sql", "CREATE TABLE sales.orders (id BIGINT, amount DOUBLE);\n")
         put(proj, "seeds/001-first-orders.sql", "INSERT INTO sales.orders VALUES (1, 10.0), (2, 20.0);\n")
@@ -972,12 +972,12 @@ def layout_b_check(bin, work, port):
         put(proj, "objects/sales/big.sql", "CREATE VIEW sales.big AS SELECT * FROM sales.orders WHERE amount >= 15;\n")
         prod.q("CHECKPOINT", "prod")
         made_code, made = cli("apply", "pr-1", "--fresh", token=dev_tok, ok=None)
-        branch = rows(dev, "SELECT id, amount FROM sales.orders ORDER BY id", "pr_1")
+        branch = rows(dev, "SELECT id, amount FROM sales.orders ORDER BY id", "sales_pr_1")
         checks["pr-1 is made on dev's server from prod with ci's token: prod's rows, its folder in acme-dev with no data file, and nothing written to prod's bucket"] = \
-            branch == [(1, 10.0), (2, 20.0)] and parquet("s3://acme-dev/pr_1") == [] and counts["prod_writes"] == 0 \
-            or f"{branch}, files {parquet('s3://acme-dev/pr_1')}, writes {counts['prod_writes']}\n{made[-600:]}"
+            branch == [(1, 10.0), (2, 20.0)] and parquet("s3://acme-dev/sales_pr_1") == [] and counts["prod_writes"] == 0 \
+            or f"{branch}, files {parquet('s3://acme-dev/sales_pr_1')}, writes {counts['prod_writes']}\n{made[-600:]}"
         checks["pondra apply pr-1 --fresh with ci's token on dev: the view added (exit 0)"] = \
-            made_code == 0 and rows(dev, "SELECT id FROM sales.big ORDER BY id", "pr_1") == [(2,)] or made[-600:]
+            made_code == 0 and rows(dev, "SELECT id FROM sales.big ORDER BY id", "sales_pr_1") == [(2,)] or made[-600:]
         diff_code, diffed = cli("diff", "pr-1", token=dev_tok, ok=None)
         checks["pondra diff pr-1 with ci's token on dev: the new view, against prod's objects read through its attachment there (exit 0)"] = \
             diff_code == 0 and "- `+` objects/sales/big.sql" in diffed and "Objects: prod can't" not in diffed or diffed[-800:]
