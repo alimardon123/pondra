@@ -989,17 +989,17 @@ mod tests {
         let sold: Vec<RecordBatch> = (0..25i64)
             .map(|b| {
                 let of = |f: fn(i64) -> i64| Arc::new(Int64Array::from_iter_values((b * 8000..(b + 1) * 8000).map(f))) as ArrayRef;
-                RecordBatch::try_from_iter([("item", of(|v| v % 10_000)), ("day", of(|v| v % 499)), ("amount", of(|v| v))]).unwrap()
+                RecordBatch::try_from_iter([("item", of(|v| v % 10_000)), ("day", of(|v| v % 99)), ("amount", of(|v| v))]).unwrap()
             })
             .collect();
         let (ctx, plain) = (session_of(&sold, ""), session_of(&sold, "Reuse"));
         for ctx in [&ctx, &plain] {
             ctx.sql("CREATE TABLE kinds AS SELECT v AS item, v % 20 AS kind FROM generate_series(0, 1999) AS t(v)").await?.collect().await?;
             ctx.sql("CREATE TABLE marks AS SELECT v % 10000 AS item FROM generate_series(0, 99999) AS t(v)").await?.collect().await?;
-            ctx.sql("CREATE TABLE days AS SELECT v AS day, v % 10 AS year FROM generate_series(0, 499) AS t(v)").await?.collect().await?;
+            ctx.sql("CREATE TABLE days AS SELECT v AS day, v % 10 AS year FROM generate_series(0, 99) AS t(v)").await?.collect().await?;
             ctx.sql("CREATE TABLE eras AS SELECT v AS day, v % 10 AS year FROM generate_series(0, 9999) AS t(v)").await?.collect().await?;
         }
-        // (400 of the kinds' items are expected, 100 days of a year, 2,000 of the longer table's)
+        // (tables in memory say how many rows they have, and no more: by that a use wants 100 of the copy's 2,000 rows, or all of them)
         for (also, days, held) in [
             ("", "days", false),
             ("", "eras", true),
