@@ -1374,13 +1374,14 @@ def _child(dir="lake", port=None, token=None, flags=(), timeout=120, python=True
 
 
 def _last_said(log):
-    """": " and the last line of a node's log that says something, or nothing."""
+    """": " and the last error in a node's log, else its last line that says something, or nothing."""
     try:
         with open(log, encoding="utf-8", errors="replace") as f:
             said = [line.strip() for line in f if line.strip()]
     except OSError:
         said = []
-    return f": {said[-1].removeprefix('Error: ')}" if said else ""
+    said = [line for line in said if line.lower().startswith("error: ")] or said  # (a wrong flag's error has its help after it)
+    return f": {re.sub('(?i)^error: ', '', said[-1])}" if said else ""
 
 
 def binary():

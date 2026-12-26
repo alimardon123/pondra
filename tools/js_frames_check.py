@@ -403,15 +403,14 @@ def starting_check(report, tmp):
     report.check(got.get("timeoutMs") == TIMEOUT_MS_MESSAGE, "local({ timeoutMs }) is refused by name: it is { timeout } now, in seconds" if got.get("timeoutMs") == TIMEOUT_MS_MESSAGE
                  else f"local({{ timeoutMs }}): {got.get('timeoutMs')!r}")
     bad = got.get("badFlag") or ""
-    prefix = "the node didn't start; its log: "
-    path = bad[len(prefix):] if bad.startswith(prefix) else ""
+    said, _, path = bad.partition("; its log: ")
     text = ""
     if path and os.path.isfile(path):
         with open(path, encoding="utf-8", errors="replace") as f:
             text = f.read()
         os.remove(path)
-    good = os.path.dirname(path) == tempfile.gettempdir() and "--no-such-flag" in text
-    report.check(good, "local({ flags: ['--no-such-flag'] }) throws naming its log, in the temp folder, which says why" if good
+    good = os.path.dirname(path) == tempfile.gettempdir() and "--no-such-flag" in text and said.startswith("the node didn't start: ") and "--no-such-flag" in said
+    report.check(good, "local({ flags: ['--no-such-flag'] }) throws saying why, and naming its log in the temp folder" if good
                  else f"local(flags): {bad!r}; its log says {text[:200]!r}")
 
 

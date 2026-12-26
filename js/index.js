@@ -904,7 +904,8 @@ async function beside(db, dir, { port, flags = [], timeout = 120, python = true,
     } catch {
       if (failed || node.exitCode !== null || Date.now() > until) {
         if (node.pid && node.exitCode === null) node.stdin.end(); // (still running: closing its input stops it, as close() does)
-        const said = fs.readFileSync(log, "utf8").split("\n").findLast((line) => line.trim())?.trim().replace(/^Error: /, "");
+        const lines = fs.readFileSync(log, "utf8").split("\n").map((line) => line.trim()).filter(Boolean);
+        const said = (lines.findLast((line) => /^error: /i.test(line)) ?? lines.at(-1))?.replace(/^error: /i, ""); // (a wrong flag's error has its help after it)
         throw new Error(`the node didn't start${said ? `: ${said}` : ""}; its log: ${log}`, failed ? { cause: failed } : undefined); // (a failed spawn, say; else the log says why)
       }
       continue;
