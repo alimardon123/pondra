@@ -241,6 +241,7 @@ mod same_names;
 mod apart;
 mod late_rows;
 mod eager;
+mod from_last; // (a top-N's first batch from its last row, where the newest came last)
 mod page_first; // (a page of a LEFT JOIN's rows, taken before the join)
 mod morsels;
 mod median;

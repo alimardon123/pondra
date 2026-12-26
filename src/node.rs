@@ -15885,6 +15885,15 @@ mod tests {
                 let opened = read.captures(&told).map(|c| (c[1].parse::<usize>().unwrap(), c[2].parse::<usize>().unwrap()));
                 assert!(opened.is_some_and(|(all, read)| all == 6 && read <= 2), "{order}: the first file sets the bound, the others are pruned as they open: {told}");
             }
+            // The top-N takes a few rows of its newest batch, handed up from its last (`from_last`), from files or from memory: not
+            // each of 8,192 in the last one's place.
+            let took = regex::Regex::new(r"row_replacements=([0-9.]+( K)?)").unwrap();
+            for order in ["DESC", "ASC", "DESC"] {
+                let told = run(format!("EXPLAIN ANALYZE SELECT at, v FROM t WHERE v >= 0 ORDER BY at {order} LIMIT 3")).await;
+                let told = datafusion::arrow::util::pretty::pretty_format_batches(&told).unwrap().to_string();
+                let took: Vec<usize> = took.captures_iter(&told).map(|c| c[1].parse().unwrap_or(usize::MAX)).collect(); // (`8.19 K` is no number)
+                assert!(!took.is_empty() && took.iter().all(|n| *n < 100), "{order}: {told}");
+            }
         }
         .await
     }
