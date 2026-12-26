@@ -15,8 +15,10 @@ wrote requests to a `Page` by hand.
    SQL and sends it: what a statement means is the engine's alone.
 2. **The method's name is SQL's own words, and so are its options:** `CREATE TABLE … PRIMARY KEY` is
    `create_table(…, primary_key=…)` and `createTable(…, { primary_key })`. PySpark keeps Spark's and Delta's names.
-3. **One definition** makes Python's and JavaScript's method (`tools/frame_verbs.json`, extended to statements), and a check
-   goes through `pondra.statements`.
+3. **One definition** makes Python's and JavaScript's method (`tools/statement_verbs.json`, beside the frames'
+   `tools/frame_verbs.json`): the statement's text with its arguments' places, 64 of them so far. `tools/statement_verbs.py`
+   writes both clients' methods and the reference's tables from it. `tools/statements_check.py` calls each method in both
+   languages (the same text), runs it on a node, and fails for a name in `pondra.statements` with no method and no reason.
 4. **HTTP's own way is `POST /sql`.** A statement gets no address of its own.
 5. **Left as SQL:** `MATCH_RECOGNIZE`, `SET`, `PRAGMA`, `PREPARE`, `DECLARE`, rare admin (identity providers, indexes,
    sequences, types, `LISTEN`), and grants, secrets and shares in PySpark, which Spark has no names for.
@@ -39,4 +41,4 @@ wrote requests to a `Page` by hand.
 ## Not covered yet
 
 `append`, `lookup`, `watch`, `live` and writing an array of rows answer 404 in a page: its engine has no such routes.
-The methods of points 1 to 3 come in the plan's order.
+The merge builders' missing options and the reshaping of frames come next.

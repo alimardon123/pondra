@@ -21,6 +21,7 @@ import uuid
 import warnings
 
 from .frame import _AS_IS, Frame, _installed, _literal, _plain, _quote, _shown, sql_type, trailing_order
+from .statements import Statements
 
 _names = itertools.count(1)
 _last = None  # the newest connection (what `%%sql` cells and `pondra.sql` use)
@@ -296,7 +297,7 @@ def _commit(folder):
     return head and (f"{head}-dirty" if git("status", "--porcelain") else head)
 
 
-class Pondra:
+class Pondra(Statements):
     def __init__(self, url="http://127.0.0.1:8080", token=None, producer=None, timeout=300, headers=None, job=None, echo=True, user=None, password=None, ca=None, retry_secs=60):
         """`url`: a node, or several (a list, or separated by commas): any of a cluster's nodes
         answers, and a node that goes away or turns work away (stopping, or a leader cut off from

@@ -32,6 +32,9 @@ function later(values, fn) {
 // ---------------------------------------------------------------- SQL text of values
 
 export const quote = (name) => `"${String(name).replaceAll('"', '""')}"`;
+/** A table's name as SQL, each dotted part quoted: a plain word in lower case, as the node reads one unquoted; a part
+ * already quoted as written; any other part as it is (frame.py's `_table_name`). */
+export const tableName = (name) => (String(name).match(/"(?:[^"]|"")*"|[^.]+/g) ?? []).map((p) => (p.startsWith('"') ? p : quote(/^[A-Za-z_]\w*$/.test(p) ? p.toLowerCase() : p))).join(".");
 const ident = (name) => (name === "*" ? "*" : String(name).split(".").map(quote).join("."));
 
 /** A float as Python writes it (frame.py's `repr`): the shortest digits, an exponent past 1e16 or below 1e-4. */

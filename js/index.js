@@ -15,6 +15,7 @@
 //   const top = db.table("events").filter(col("amount").gt(100)).groupBy("user").agg(col("amount").sum());
 //   for (const row of await top) …                       // a frame: a query, run when awaited (frame.js)
 import { Frame, cellCondition, fromJson, literal, quote, requestJson, scan } from "./frame.js";
+import { Statements } from "./statements.js";
 
 export { Expr, Frame, Merge, all, coalesce, col, concat, concatStr, count, first, fn, last, len, lit, max, mean, median, min, nUnique, sqlExpr, sum, when } from "./frame.js";
 
@@ -249,7 +250,7 @@ class At {
   table(name) { return new Frame(this._db, `SELECT * FROM ${name} AT (${atClause(this._moment)})`); }
 }
 
-export class Pondra {
+export class Pondra extends Statements {
   /** `url`: a node, or several (an array, or separated by commas): any of a cluster's nodes (an array, or separated by commas): any of a cluster's nodes
    * answers, and a node that goes away or turns work away (stopping, or a leader cut off from its
    * bucket) hands the work to the next, for up to `retrySecs` (a request it may have run goes again
@@ -262,6 +263,7 @@ export class Pondra {
    * from the first request (see `trustCa`). `fetch`: a function used in place of the global fetch
    * (Bun's TLS, undici's Agent, Deno's client); it brings its own TLS, so `ca` doesn't apply to it. */
   constructor(url = "http://127.0.0.1:8080", { token, user, password, onNotice = (n) => console.log(n), retrySecs = 60, ca, fetch: fetcher } = {}) {
+    super();
     // (what signs in is never printed: a console and JSON.stringify show an object's enumerable fields, and a frame holds
     // its connection)
     for (const secret of ["token", "basic", "owner", "session"]) Object.defineProperty(this, secret, { writable: true, value: undefined });

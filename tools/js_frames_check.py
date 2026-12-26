@@ -478,7 +478,7 @@ def start_check(port, report, tmp):
 
 def static_check(report):
     """No static import of a Node module in the client's files: a browser, Deno and Bun load them too."""
-    for name in ("index.js", "frame.js"):
+    for name in ("index.js", "frame.js", "statements.js", "page.js"):
         with open(os.path.join(HERE, "..", "js", name), encoding="utf-8") as f:
             bad = re.findall(r'^(?:import|export)\b[^\n]*\bfrom\s+["\']node:[^\n]*$', f.read(), re.M)
         report.check(not bad, f"js/{name}: no static node: import (its Node modules load when a call needs them)" if not bad
