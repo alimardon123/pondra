@@ -188,7 +188,7 @@ UPDATE a SET k.v = 1
 statement error INSERT … PARTITION
 INSERT INTO a PARTITION (id = 7) VALUES (9)
 
-statement error … RETURNING isn't taken
+statement error cannot affect row a second time
 MERGE INTO k USING seen s ON k.id = s.id WHEN MATCHED THEN DELETE RETURNING k.id
 
 query III
