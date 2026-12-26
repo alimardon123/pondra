@@ -76,6 +76,33 @@ pub fn subscript(e: RawFieldAccessExpr, entries: &FieldRef, schema: &DFSchema) -
     }
 }
 
+/// A STRUCT's field by a name in other letters than its own (`named`): `(addr).City` is its `city`, as in Postgres and DuckDB.
+pub fn in_any_letters(e: RawFieldAccessExpr, fields: &Fields) -> RawFieldAccessExpr {
+    let field = match &e.field_access {
+        GetFieldAccess::NamedStructField { name } => name.try_as_str().flatten().and_then(|n| named(fields, n)),
+        _ => None,
+    };
+    match field {
+        Some(i) => RawFieldAccessExpr { expr: e.expr, field_access: GetFieldAccess::NamedStructField { name: ScalarValue::from(fields[i].name().as_str()) } },
+        None => e,
+    }
+}
+
+/// The names of a path of fields, `names`, in a STRUCT of type `t`, as its fields are spelled; None where they are spelled so.
+pub fn spelled(t: &DataType, names: &[String]) -> Option<Vec<String>> {
+    let mut t = t;
+    let mut path = Vec::with_capacity(names.len());
+    for name in names {
+        let field = match t {
+            DataType::Struct(fields) => named(fields, name).map(|i| &fields[i]),
+            _ => None,
+        };
+        path.push(field.map_or_else(|| name.clone(), |f| f.name().clone()));
+        t = field.map_or(&DataType::Null, |f| f.data_type());
+    }
+    (path != names).then_some(path)
+}
+
 /// `child` with the NULLs of its struct's `parent` too: a field of a NULL struct is NULL.
 fn masked(child: &ArrayRef, parent: Option<&NullBuffer>) -> Result<ArrayRef> {
     let nulls = NullBuffer::union(child.nulls(), parent);

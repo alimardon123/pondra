@@ -18,8 +18,8 @@ use std::collections::BTreeMap;
 
 /// The database's identity (`Identity`): bound by its first apply, never changed; a clone never copies it (`make`); `applies::bind` binds it.
 pub(crate) const IDENTITY: &str = "z/identity";
-/// The environment every branch sends (`project::section`; `applies::bind`): a branch's own database is `dev`'s.
-pub(crate) const BRANCH_ENV: &str = "dev";
+/// The environment every branch sends (`project::section`; `applies::bind`): a branch's own database takes `[branch]`.
+pub(crate) const BRANCH_ENV: &str = "branch";
 
 /// Which environment a database is, and the ones it may never be. Its id is random and made with the record.
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -29,12 +29,15 @@ pub(crate) struct Identity {
     pub(crate) env: Option<String>,
     #[serde(default)]
     pub(crate) not: Vec<String>,
+    /// The first project that applied to it: several may share a database, so this names none out (`applies::bind`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) project: Option<String>,
     pub(crate) at_ms: u64,
     pub(crate) by: String,
 }
 
 impl Identity {
-    /// A clone's identity: a new id and no environment yet; it is never its base's environment or the base's name, except `dev`.
+    /// A clone's identity: a new id and no environment yet; it is never its base's environment or the base's name, except `branch`.
     pub(crate) fn of_clone(base: Option<Identity>, base_name: &str, by: &str, now: u64) -> Identity {
         let mut not = base.as_ref().map(|b| b.not.clone()).unwrap_or_default();
         let base_env = base.as_ref().and_then(|b| b.env.clone());
@@ -43,7 +46,7 @@ impl Identity {
                 not.push(name);
             }
         }
-        Identity { id: uuid::Uuid::new_v4().simple().to_string(), env: None, not, at_ms: now, by: by.into() }
+        Identity { id: uuid::Uuid::new_v4().simple().to_string(), env: None, not, project: None, at_ms: now, by: by.into() }
     }
 }
 
@@ -1069,6 +1072,12 @@ pub fn refresh<'a>(lake: &'a Lake, seq: &'a crate::log::Sequencer, lock: &'a cra
     Box::pin(refresh_body(lake, seq, lock, ask, asker))
 }
 
+/// What a table that goes leaves to delete after the retention period: its garbage, and its own files from now (its bases' are
+/// theirs).
+fn let_go(old: TableMeta, now_ms: u64) -> Vec<(String, u64)> {
+    old.garbage.into_iter().chain(old.files.into_iter().filter(|f| split(&f.path).is_none()).map(|f| (f.path, now_ms))).collect()
+}
+
 /// `refresh`'s body, as its box polls it.
 async fn refresh_body(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, (database, tables, pinned): (Option<String>, Vec<String>, Option<u64>), asker: &crate::auth::Principal) -> Result<Value> {
     if let Some(db) = database.filter(|d| *d != crate::ddl::lake_name(lake)) {
@@ -1155,6 +1164,9 @@ async fn refresh_body(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
         crate::rules::whole::tables_of(&rules).into_iter().filter_map(|k| k.strip_prefix("t/").map(str::to_string)).collect()
     };
     let all: Vec<String> = set.iter().flat_map(|t| [t.clone(), crate::sys::deleted(t)].into_iter().chain(totals(t))).filter(|t| snap.contains_key(&table_key(t))).collect();
+    // (a base that never changed a row of one has no `$deleted`, and the branch's own would go on hiding rows by their ids, which
+    // are the base's rows: it goes with the rows it was about, invariant 50)
+    let hiding = |t: &String| Some(crate::sys::deleted(t)).filter(|d| !snap.contains_key(&table_key(d)));
     if !all.is_empty() {
         crate::ddl::names_kept(lake).await?; // (a REFRESH takes each table's name again: format::NAMED)
     }
@@ -1175,7 +1187,7 @@ async fn refresh_body(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
         metas.push((t.clone(), meta));
     }
     let _guard = lock.lock().await;
-    let _gate = crate::locks::close(lake, &all).await?; // (the tables it brings: no autocommitted write lands in them meanwhile, ADR-067 §7)
+    let _gate = crate::locks::close(lake, &all.iter().cloned().chain(all.iter().filter_map(hiding)).collect::<Vec<_>>()).await?; // (the tables it brings: no autocommitted write lands in them meanwhile, ADR-067 §7)
     // (its rows would change whole, and nothing looks at the rows that name them, or that they name)
     for (t, theirs) in &metas {
         let here = lake.cat.get::<TableMeta>(&table_key(t)).await?;
@@ -1199,8 +1211,13 @@ async fn refresh_body(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
         meta.takes_name(mark);
         if let Some(old) = lake.cat.get::<TableMeta>(&table_key(&t)).await? {
             gone.extend(crate::rules::whole::gone(&old.expect, &meta.expect)); // (the totals of its own rules the base hasn't)
-            // (its own files go after the retention period; its bases' are theirs)
-            meta.garbage = old.garbage.into_iter().chain(old.files.iter().filter(|f| split(&f.path).is_none()).map(|f| (f.path.clone(), now_ms))).collect();
+            meta.garbage = let_go(old, now_ms);
+        }
+        if let Some(d) = hiding(&t) {
+            if let Some(own) = lake.cat.get::<TableMeta>(&table_key(&d)).await? {
+                meta.garbage.extend(let_go(own, now_ms));
+                gone.push(table_key(&d)); // (the next change here makes one anew: `change::companion`)
+            }
         }
         puts.push((table_key(&t), json(&meta)));
     }

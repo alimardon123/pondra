@@ -289,7 +289,7 @@ here.close()
 | Method | Meaning |
 |---|---|
 | `db.append(table, data)` | append rows exactly once: a list of dicts, or a pandas, Polars or Arrow table. A retry after a lost answer is recognised and not applied twice. Each connection numbers its appends (`db.seq`); from several threads at once, each append under way has a name of its own (`db.producer`, then `~2`, `~3`…) |
-| `db.write_table(name, data, mode="create")` | rows into a table: `data` is a frame, SQL text, or pandas, Polars or Arrow data (or a list of dicts). `mode` is `"create"`, `"append"` or `"overwrite"`. `"append"` is a plain `INSERT … SELECT`: each column goes into the table's of its name, in any order, and one left out takes its default. Into a keyed table, a key it holds is refused (`23505`), so use `db.append` (which replaces) or an upsert in SQL |
+| `db.write_table(name, data, mode="create")` | rows into a table: `data` is a frame, SQL text, or pandas, Polars or Arrow data (or a list of dicts). `mode` is `"create"`, `"append"`, `"overwrite"` or `"upsert"`. `"append"` is a plain `INSERT … SELECT`: each column goes into the table's of its name, in any order, and one left out takes its default. Into a keyed table, a key it holds is refused (`23505`), so use `db.append` (which replaces the whole row) or `"upsert"` (which changes the columns the data has, and adds the rows that are new) |
 | `db.lookup(table, key)` | the current row of one key of a keyed table, or `None`. A composite key is its values, comma-separated, in the key's column order |
 
 `append` answers with a dict. `seg` and `row` say where in the log the rows went, and `block` is the
@@ -350,6 +350,111 @@ print(db.seq)
 [{'id': 1, 'item': 'tea'}, {'id': 2, 'item': 'cake'}]
 3
 ```
+
+## Statements that manage a lake
+
+Each statement that makes, changes or lists something has a method of its own name, whose options are the statement's own
+words. It writes the SQL and runs it, so the rules, the rights and the errors are the same as in
+[SQL](/pondra/sql/statements/). The answer is the statement's; the `show_` methods and `describe_table` give frames.
+
+```python
+# A schema and a table in it, then one more column
+db.create_schema("shop", if_not_exists=True)
+db.create_table(
+    "shop.visits",
+    {"id": "BIGINT", "page": "TEXT NOT NULL", "secs": "INT"},
+    primary_key="id",
+)
+db.alter_table("shop.visits", add_column={"country": "TEXT"}, set={"label": "Visits"})
+db.comment_on("table", "shop.visits", "One row a page seen")
+
+# A role that reads only some of its rows
+db.create_role("partners", if_not_exists=True)
+db.grant("select", on="shop.visits", to="partners", where="country = 'PT'")
+
+print([c["column_name"] for c in db.describe_table("shop.visits").rows()])
+```
+
+```text
+['id', 'page', 'secs', 'country']
+```
+
+A name is a table's or a schema's as SQL reads one that isn't quoted: a plain word is in lower case. The names of columns,
+users and roles are taken as they are. `where`, and a column's type, are SQL. A value (a password, a key, a comment) is
+quoted for you.
+
+{/* statements:methods */}
+
+| Method | What it does |
+|---|---|
+| `db.create_table(name, columns, primary_key=, if_not_exists=, replace=, **options)` | A new, empty table: `columns` maps each name to its SQL type and what follows it. Every other option is one of `WITH`'s: partition_by, order_by, retention, ttl, file_format … `db.create_table("orders", {"id": "BIGINT", "amount": "DECIMAL(10, 2) NOT NULL"}, primary_key="id")` |
+| `db.clone_table(name, source, shallow=, if_not_exists=)` | A new table `name` that starts as a copy of `source`, with none of its files copied until one of them changes. |
+| `db.alter_table(name, if_exists=, add_column=, drop_column=, rename_column=, alter_type=, rename_to=, set=, reset=, set_tags=, unset_tag=)` | Changes a table. In one call, any of `add_column`, `drop_column`, `rename_column`, `alter_type`, `set` and `reset`; or one of `rename_to`, `set_tags` and `unset_tag`. A tag with no value is null. `db.alter_table("orders", add_column={"note": "TEXT"}, rename_column={"qty": "quantity"}, set={"retention": "7 days"})` |
+| `db.drop_table(name, if_exists=, cascade=)` | Drops a table; `undrop_table` brings it back. `cascade`: the views that read it too. |
+| `db.undrop_table(name)` | Brings a dropped table back, with its rows. |
+| `db.truncate_table(name)` | Empties a table. |
+| `db.restore_table(name, version=, timestamp=)` | Puts a table's rows back as they were at a `version` or at a `timestamp`, in one change that can itself be undone. `db.restore_table("orders", version=12)` |
+| `db.copy_into(table, source, **options)` | Loads files into a table, each file once however often it is called: a path, a folder or a pattern, in a bucket too. The options are the reader's (`format`, `header` …); `force` loads files again. `db.copy_into("orders", "s3://shop/in/*.csv", format="csv", header=True)` |
+| `db.comment_on(kind, name, comment)` | Says in words what something is; with no comment, takes the words away. `db.comment_on("column", "orders.amount", "In euros, with tax")` |
+| `db.drop_view(name, if_exists=, cascade=)` | Drops a view (`drop_materialized_view` a materialized one). |
+| `db.alter_view(name, if_exists=, rename_to=, set=, reset=, set_tags=, unset_tag=)` | Changes a view: one of `rename_to`, `set`, `reset`, `set_tags` and `unset_tag`. `db.alter_view("sales", set={"label": "Sales by day"})` |
+| `db.drop_materialized_view(name, if_exists=, cascade=)` | Drops a materialized view and the rows it keeps. |
+| `db.alter_materialized_view(name, if_exists=, suspend=, resume=, detach=, rename_to=, set=, reset=, set_tags=, unset_tag=)` | Changes a materialized view: one of `suspend`, `resume`, `detach` (a table of its own from now on), `rename_to`, `set`, `reset`, `set_tags` and `unset_tag`. `db.alter_materialized_view("by_day", set={"lateness": "1 minute"})` |
+| `db.refresh_materialized_view(name)` | Works a materialized view out now, one with a schedule too. |
+| `db.create_schema(name, if_not_exists=)` | A new schema. |
+| `db.drop_schema(name, if_exists=, cascade=)` | Drops a schema; `cascade`: everything in it too. |
+| `db.alter_schema(name, set=, reset=, set_tags=, unset_tag=)` | Changes what is said of a schema: one of `set`, `reset`, `set_tags` and `unset_tag`. `db.alter_schema("sales", set={"instructions": "Amounts are in euros"})` |
+| `db.create_database(name, clone=, location=, if_not_exists=)` | A new database; with `clone` it starts as a copy of another (a branch), and no file is copied. `db.create_database("dev", clone="prod")` |
+| `db.drop_database(name, if_exists=, purge=)` | Drops a database. `purge`: its files now too, so nothing brings it back. |
+| `db.attach(source, name, **options)` | Another lake, or a Delta, Iceberg or Kafka source, read here as the database `name`. |
+| `db.detach(name, if_exists=)` | Lets go of an attached database; its data stays where it is. |
+| `db.backup_database(place, name=, **options)` | A backup of this database (or of `name`) at a folder or a bucket's address; the next one there copies only what is new. |
+| `db.create_user(name, password=, superuser=, if_not_exists=)` | A user who signs in with a name and a password. |
+| `db.alter_user(name, password=, superuser=)` | A new password for a user, or whether they are a superuser. |
+| `db.drop_user(name, if_exists=)` | Drops a user, with their tokens and grants. |
+| `db.create_role(name, if_not_exists=)` | A role: its members have what it is granted (`grant_role`). |
+| `db.drop_role(name, if_exists=)` | Drops a role and what was granted to it. |
+| `db.grant(privileges, on=, to=, columns=, where=)` | Lets a user or a role do something, on some `columns` only or on the rows where `where` holds. `on` is a table, or says its kind: `schema sales`, `all tables in schema sales`, `share acme`. `to` is a name or a list of them, `public`, or for a share `recipient acme`. `db.grant("select", on="orders", to="ana", where="region = 'EU'")` |
+| `db.revoke(privileges, on=, from_=, columns=)` | Takes a grant back. `db.revoke("select", on="orders", from_="ana")` |
+| `db.grant_role(role, to=)` | Makes a user (or a role) a member of a role. `db.grant_role("analyst", to="ana")` |
+| `db.revoke_role(role, from_=)` | Takes a user (or a role) out of a role. `db.revoke_role("analyst", from_="ana")` |
+| `db.create_token(name, user, expires_in=)` | A token a program signs in with as `user`; the answer's `token` is shown this once. |
+| `db.drop_token(name, user)` | Ends a user's token. |
+| `db.create_secret(name, type, replace=, persistent=, if_not_exists=, **options)` | The keys to a bucket or a service, kept sealed. `db.create_secret("shop", "s3", key_id="…", secret="…", region="eu-west-1", scope="s3://shop")` |
+| `db.drop_secret(name, if_exists=)` | Drops a secret. |
+| `db.create_connection(name, type, replace=, **options)` | A place outside the lake, by a name. `db.create_connection("incoming", "s3", url="s3://shop/in")` |
+| `db.drop_connection(name, if_exists=)` | Drops a connection. |
+| `db.create_share(name, comment=)` | A share: tables that people outside the lake may read, over Delta Sharing. |
+| `db.alter_share(name, add_table=, remove_table=)` | Puts a table in a share, or takes one out. |
+| `db.drop_share(name, if_exists=)` | Drops a share; its tables stay. |
+| `db.create_recipient(name, comment=, expires_in=, if_not_exists=)` | Someone outside who may read shares; the answer's `profile` is what they connect with, shown this once. `grant` gives them a share. |
+| `db.drop_recipient(name, if_exists=)` | Drops a recipient, whose token ends. |
+| `db.drop_function(name, if_exists=, cascade=)` | Drops a function. |
+| `db.drop_procedure(name, if_exists=)` | Drops a procedure. |
+| `db.alter_task(name, suspend=, resume=, set=)` | Changes a task: one of `suspend`, `resume` and `set`. `db.alter_task("nightly", suspend=True)` |
+| `db.drop_task(name, if_exists=)` | Drops a task. |
+| `db.checkpoint()` | Writes every table's newest rows into Parquet now, as the lake does by itself in time. |
+| `db.analyze(name)` | Counts what a table (or every table) holds, for the planner. |
+| `db.show_tables()` | A frame of the current schema's tables. |
+| `db.show_views()` | A frame of the views. |
+| `db.show_materialized_views()` | A frame of the materialized views. |
+| `db.show_schemas()` | A frame of the schemas. |
+| `db.show_databases()` | A frame of the databases: this one and those attached. |
+| `db.show_functions()` | A frame of the functions, the built-in ones too. |
+| `db.show_procedures()` | A frame of the procedures. |
+| `db.show_tasks()` | A frame of the tasks. |
+| `db.show_users()` | A frame of the users. |
+| `db.show_roles()` | A frame of the roles. |
+| `db.show_grants()` | A frame of the grants. |
+| `db.show_secrets()` | A frame of the secrets, never their keys. |
+| `db.show_connections()` | A frame of the connections. |
+| `db.show_shares()` | A frame of the shares. |
+| `db.describe_table(name)` | A frame of a table's columns: their names, types, keys and defaults. |
+| `db.show_create_table(name)` | A frame of the SQL that makes a table again, with its comments and options. |
+
+{/* /statements:methods */}
+
+Statements that aren't here are SQL: `db.sql("…")` runs any of them.
 
 ## Views
 
@@ -683,6 +788,7 @@ for rows in db.live("SELECT count(*) AS n FROM orders"):
 | `result.rows()` | the rows, as a list of dicts |
 | `result.to_arrow()`, `result.collect()` | a pyarrow Table |
 | `result.to_pandas()`, `result.to_polars()` | a pandas or Polars DataFrame |
+| `result.show(n=20)` | prints its first `n` rows as a text table, as a frame's `show` does |
 
 Without pyarrow installed, rows come as the node's JSON, with dates and times as text. A `Result`
 has `rows()`, and so does a frame, which also has `item()` and `show()`. Tables (`collect()`,
@@ -724,7 +830,7 @@ except pondra.PondraError as e:
 `db.plan(folder)` shows what an apply of a project folder would change, and `db.apply(folder)` applies it, as
 `pondra apply` does. The folder holds `pondra.toml` and the `.sql` files under `objects/`, and at the top of
 `migrations/`, `seeds/` and `tests/`. The client reads it here, takes the commit from git where there is one, and
-sends `[secrets]`' values from this machine's environment. `apply` plans first and raises, applying nothing, when
+sends the values of the environment's own `secrets` (`[env.NAME.secrets]`, `[branch.secrets]` for a branch) from this machine's environment. `apply` plans first and raises, applying nothing, when
 the plan refuses something. `test=True` runs `tests/` after.
 
 ```python norun
@@ -782,7 +888,7 @@ print("pondra", pondra.__version__)
 
 ```text
 [{'n': 3}]
-pondra 0.90.1
+pondra 0.90.2
 ```
 
 The module's functions work on the current connection. Aggregates and expressions are the same as a frame's:
@@ -868,7 +974,7 @@ python3 -m pondra --version
 ```
 
 ```text
-pondra 0.90.1
+pondra 0.90.2
 ```
 
 `python -m pondra --add-to-path` puts the binary's folder on your `PATH`: in the registry on

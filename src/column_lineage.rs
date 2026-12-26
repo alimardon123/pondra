@@ -288,7 +288,7 @@ impl Write {
                     [.., Token::Word(of), Token::Period] => mine.iter().any(|m| m.eq_ignore_ascii_case(&of.value)),
                     _ => !mine.is_empty(),
                 };
-                let own = of_mine && into.get(i).is_some_and(|c| if bare { *c == w.value.to_lowercase() } else { *c == w.value });
+                let own = of_mine && into.get(i).is_some_and(|c| if bare { *c == w.value.to_ascii_lowercase() } else { *c == w.value });
                 !named && !value && !own
             })
         };
@@ -517,9 +517,19 @@ pub(crate) struct Taken {
     pub from: (String, String),
 }
 
+tokio::task_local! {
+    /// Set around each query `inherited` plans: a view over `pondra.tags` is given the tags set, and asks for none taken.
+    static PLANNING: ();
+}
+
 /// Every column of this lake that takes a tag from the columns its values come from, by `(object, column)`: worked out
 /// over every table, view and materialized view, as the node sees them (`find.rs` shows a user the columns it sees).
+/// (Asked again by a view it plans, one that reads `pondra.tags`: none, as that view's columns are no table's. It asked
+/// itself without end, and the node's stack ran out.)
 pub(crate) async fn inherited(lake: &Lake) -> Result<HashMap<(String, String), BTreeSet<Taken>>> {
+    if PLANNING.try_with(|_| ()).is_ok() {
+        return Ok(HashMap::new());
+    }
     let mut own: HashMap<(String, String), Vec<(String, Option<String>)>> = HashMap::new();
     let mut edges: Vec<((String, String), Sources)> = vec![];
     let mut queries: Vec<(String, String)> = vec![]; // (views' and materialized views' names and queries)
@@ -557,7 +567,7 @@ pub(crate) async fn inherited(lake: &Lake) -> Result<HashMap<(String, String), B
             // (as a reader of the view plans it: its macros and functions read, by the lake's names whatever this session's path)
             let node = &crate::auth::Principal::node().scope;
             let columns = async { of_query(lake, &crate::routines::expand_stored(lake, &sql, node).await?, node).await };
-            match Box::pin(columns).await {
+            match Box::pin(PLANNING.scope((), columns)).await {
                 Ok(columns) => edges.extend(columns.into_iter().map(|(column, sources)| ((name.clone(), column), sources))),
                 Err(e) => eprintln!("column lineage: {name}'s query doesn't plan now, so its columns take no tags: {e:#}"), // (nor can it be read)
             }

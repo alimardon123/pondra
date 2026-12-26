@@ -384,9 +384,8 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
         Own::Go(sql) => sql,
     };
     // (`SUMMARIZE t` and `DESCRIBE t` are the front's for every host, so a page and a node answer them alike)
-    if let Some(q) = crate::friendly::summarize(host, sql).await? {
-        return Ok(Expanded::of_text(q));
-    }
+    let summary = crate::friendly::summarize(host, sql).await?; // (its query is read as any other, below)
+    let sql: &str = summary.as_deref().unwrap_or(sql);
     if let Some(q) = crate::friendly::describe(host, sql).await? {
         return Ok(Expanded::of_text(q)); // (DuckDB's DESCRIBE, its columns and SQL's type names, the same way)
     }
@@ -430,7 +429,9 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
         Err(_) => return if expands || from_first { Ok(Expanded::of_text(sql.to_string())) } else { as_written() },
     };
     let headings = crate::headings::Headings::of(&stmts); // (before a pass writes an item otherwise)
-    let folded = crate::folded::read(sql, &mut stmts); // (a name without quotes in lower case, before a pass compares it)
+    let keyed = crate::dotted_keys::wanted(sql) && crate::dotted_keys::read(&mut stmts); // (a key read by a dot as it is written)
+    let text = keyed.then(|| crate::text::text(&stmts));
+    let folded = crate::folded::read(text.as_deref().unwrap_or(sql), &mut stmts) || keyed; // (a name without quotes in lower case, before a pass compares it)
     // (a tree only the fallback dialect read, or the FROM-first reading: printed, as nothing after the front reads the text)
     let read_apart = crate::parsed::refuses(sql);
     // (a table read at a moment that only the fallback's hook `at` read, `t AT /*…*/ (VERSION => 3)`: expanded, as written)
@@ -565,7 +566,7 @@ mod tests {
     #[test]
     fn the_builds_tree_passes_in_order() {
         let names: Vec<&str> = trees().all().iter().map(|p| p.name).collect();
-        assert_eq!(names, ["collations.read", "headings.made", "sparksql.inline", "sparksql.schemas", "diff.calls", "about.placed", "agent_checks.check", "measures.calls", "measures.rewrite", "expander.expand", "sparksql.rules", "sparksql.generators", "pattern.rewrite", "pg_casts.rewrite", "meant.rewrite", "sort_names.rewrite", "friendly.rewrite", "using.rewrite", "rollups.read", "beside_rows.split", "past_names.queries"]);
+        assert_eq!(names, ["collations.read", "headings.made", "sparksql.inline", "sparksql.schemas", "diff.calls", "about.placed", "agent_checks.check", "measures.calls", "measures.rewrite", "expander.expand", "twins.apart", "sparksql.rules", "sparksql.generators", "pattern.rewrite", "pg_casts.rewrite", "meant.rewrite", "sort_names.rewrite", "friendly.rewrite", "using.rewrite", "rollups.read", "beside_rows.split", "past_names.queries"]);
         let mut t = Trees::default();
         t.add(TreePass { name: "b", order: 2, looks: &[], run: none });
         t.add(TreePass { name: "a", order: 1, looks: &[], run: none });

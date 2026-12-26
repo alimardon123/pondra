@@ -38,6 +38,8 @@ pub(crate) trait Scopes: crate::friendly::Names + Sized {
     fn changed(&mut self);
     /// Runs `walk`, one query's: what its user keeps for a query, it puts back here.
     fn within<T>(&mut self, walk: impl FnOnce(&mut Self) -> T) -> T { walk(self) }
+    /// Whether a FROM's subquery sees the items before it with no LATERAL too: after all that is around the query.
+    fn sees_before(&self) -> bool { false }
     /// Sees each item of a FROM before it is walked.
     fn enter(&mut self, _: &mut TableFactor) {}
 
@@ -122,12 +124,13 @@ pub(crate) trait Scopes: crate::friendly::Names + Sized {
         self.enter(f);
         match f {
             TableFactor::Derived { lateral, subquery, alias, .. } => {
-                if *lateral {
-                    self.state().scopes.push(before.to_vec());
+                let at = if *lateral { Some(self.state().scopes.len()) } else { self.sees_before().then_some(0) };
+                if let Some(at) = at {
+                    self.state().scopes.insert(at, before.to_vec());
                 }
                 let cols = Scopes::query(self, subquery);
-                if *lateral {
-                    self.state().scopes.pop();
+                if let Some(at) = at {
+                    self.state().scopes.remove(at);
                 }
                 vec![self.derived(alias.as_ref(), cols)]
             }

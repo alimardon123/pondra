@@ -322,8 +322,10 @@ macro_rules! generic_methods {
 impl Dialect for Fallback {
     fn dialect(&self) -> std::any::TypeId { std::any::TypeId::of::<GenericDialect>() }
 
-    // (as `Generic`)
+    // (these two as `Generic`)
     fn supports_alter_column_type_using(&self) -> bool { true }
+
+    fn supports_select_expr_star(&self) -> bool { true }
 
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
         for (name, h) in &self.hooks {
@@ -374,8 +376,8 @@ impl Dialect for Fallback {
 /// GenericDialect, with sqlparser's literal arm of `parse_prefix` taken before the type it tries first (`literal`): the front's
 /// own parse of a text (`parsed::made`). Written against sqlparser 0.62.0, every method GenericDialect answers itself copied
 /// (`generic_methods!`, `the_generic_list_is_sqlparsers_own`); its trees are GenericDialect's, held so over the corpus
-/// (`built_tests::dialect::the_fronts_generic_reads_every_text_as_generic_does`), but for `columns_named` and an ALTER COLUMN …
-/// TYPE's USING, which GenericDialect refuses: its expression is Pondra's to plan, as the copy of the rows reads it.
+/// (`built_tests::dialect::the_fronts_generic_reads_every_text_as_generic_does`), but for `columns_named`, `(s).*`, and an
+/// ALTER COLUMN … TYPE's USING, which GenericDialect refuses: its expression is Pondra's to plan, as the copy of the rows reads it.
 #[derive(Debug, Default)]
 pub struct Generic;
 
@@ -383,6 +385,9 @@ impl Dialect for Generic {
     fn dialect(&self) -> std::any::TypeId { std::any::TypeId::of::<GenericDialect>() }
 
     fn supports_alter_column_type_using(&self) -> bool { true }
+
+    // (Postgres's `(s).*`, a STRUCT's fields: `friendly::value_fields`)
+    fn supports_select_expr_star(&self) -> bool { true }
 
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> { literal(parser) }
 

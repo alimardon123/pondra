@@ -284,11 +284,11 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::answer::Shown>().set(crate::column_types::show_of, crate::column_types::marked); // (a JSON or CSV answer shows it as text, an Arrow one says its type)
         r.section_mut::<crate::answer::Agent>().set(crate::set::agent_budget); // (`?format=agent`: the session's byte budget)
         let passes = r.section_mut::<crate::passes::Passes>();
-        for p in [crate::collations::pass(), crate::kept::pass(), crate::dialect_stmts::pass(), crate::dialect_stmts::skip_locked_pass(), crate::diff::pass(), crate::past_names::pass(), crate::view_clauses::pass(), crate::lateral::implicit_pass(), crate::grouping::pass(), crate::rules::create::toast_pass(), crate::about::pass(), crate::meant::pass(), crate::using::pass(), crate::sort_names::pass(), crate::headings::pass(), crate::folded::pass()].into_iter().chain(crate::friendly::passes()) {
+        for p in [crate::collations::pass(), crate::kept::pass(), crate::dialect_stmts::pass(), crate::dialect_stmts::skip_locked_pass(), crate::diff::pass(), crate::past_names::pass(), crate::view_clauses::pass(), crate::lateral::implicit_pass(), crate::grouping::pass(), crate::rules::create::toast_pass(), crate::about::pass(), crate::meant::pass(), crate::using::pass(), crate::sort_names::pass(), crate::headings::pass(), crate::folded::pass(), crate::dotted_keys::pass(), crate::twins::pass()].into_iter().chain(crate::friendly::passes()) {
             passes.add(p);
         }
-        let trees = r.section_mut::<crate::front::Trees>(); // (the core's tree passes: a made table's columns named, `pondra.diff`, inline meaning's place, the expander, DuckDB's forms, a query wrapped whole keeping its order, an item beside rows with a column's name, a subquery AT (…))
-        for p in [crate::collations::tree_pass(), crate::headings::tree_pass(), crate::diff::tree_pass(), crate::about::tree_pass(), crate::expander::tree_pass(), crate::meant::tree_pass(), crate::sort_names::tree_pass(), crate::friendly::tree_pass(), crate::using::tree_pass(), crate::beside_rows::tree_pass(), crate::past_names::tree_pass()] {
+        let trees = r.section_mut::<crate::front::Trees>(); // (the core's tree passes: a made table's columns named, `pondra.diff`, inline meaning's place, the expander, two schemas' tables of one name, DuckDB's forms, a query wrapped whole keeping its order, an item beside rows with a column's name, a subquery AT (…))
+        for p in [crate::collations::tree_pass(), crate::headings::tree_pass(), crate::diff::tree_pass(), crate::about::tree_pass(), crate::expander::tree_pass(), crate::twins::tree_pass(), crate::meant::tree_pass(), crate::sort_names::tree_pass(), crate::friendly::tree_pass(), crate::using::tree_pass(), crate::beside_rows::tree_pass(), crate::past_names::tree_pass()] {
             trees.add(p);
         }
         r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "functions", columns: FUNCTION_COLUMNS, rows: crate::lists::Rows::Built(functions) });
@@ -348,6 +348,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::fresh::Plans>();
             states.add::<crate::once::Buckets>();
             states.add::<crate::routines::Kept>();
+            states.add::<crate::path::Said>();
             states.add::<crate::learned::Kept>();
             states.add::<crate::column_lineage::Noted>();
             states.add::<crate::users::SignIns>();
@@ -603,6 +604,14 @@ impl ExprPlanner for Substrings {
         Ok(PlannerResult::Planned(crate::pg_bytea::strpos().call(args)))
     }
 
+    /// A STRUCT column's field by a dot, `addr.city`, in other letters than its own: as `(addr).City` is (`plan_field_access`).
+    fn plan_compound_identifier(&self, field: &Field, qualifier: Option<&datafusion::common::TableReference>, names: &[String]) -> Result<PlannerResult<Vec<Expr>>> {
+        Ok(match crate::duck_structs::spelled(field.data_type(), names) {
+            Some(path) => PlannerResult::Planned(path.iter().fold(Expr::Column(datafusion::common::Column::from((qualifier, field))), |e, name| datafusion::functions::core::expr_fn::get_field(e, name.as_str()))),
+            None => PlannerResult::Original(vec![]),
+        })
+    }
+
     /// DuckDB's `'hello'[1]` and `'hello'[2:3]`: a string's characters by place, as a list's are, from 1 (from the end
     /// where negative), both ends in; a JSON column's subscripts are `pg_json`'s, a list's and a map's DataFusion's, but for
     /// those `duck_lists::subscript` and `duck_structs::subscript` take.
@@ -615,6 +624,7 @@ impl ExprPlanner for Substrings {
         match field.as_ref().map(|f| f.data_type()) {
             Ok(DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..)) => return Ok(crate::duck_lists::subscript(e)),
             Ok(DataType::Map(entries, _)) => return Ok(crate::duck_structs::subscript(e, entries, schema)),
+            Ok(DataType::Struct(fields)) => return Ok(PlannerResult::Original(crate::duck_structs::in_any_letters(e, fields))),
             _ => {}
         }
         let text = field.is_ok_and(|f| {

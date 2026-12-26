@@ -1,0 +1,12 @@
+[package]
+name = "pondra-page-order"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Puts the page module's functions in an order in which like ones are side by side, so that a page downloads less (tools/web_build.sh)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# (the program's version of both, through wasmtime: the root's Cargo.lock)
+wasm-encoder = { version = "=0.261.0", default-features = false, features = ["std", "wasmparser"] }
+wasmparser = { version = "=0.261.0", default-features = false, features = ["std", "simd"] }

@@ -50,7 +50,6 @@ impl From<Refused> for anyhow::Error {
 }
 
 /// The most bytes a request's body has.
-#[cfg(feature = "doors")]
 pub const BODY: usize = 1 << 30;
 
 /// Weighs the Arrow a door is sent before it is unpacked.
@@ -58,7 +57,6 @@ pub const BODY: usize = 1 << 30;
 pub use crate::sent::Unpacked;
 
 /// A load's body, as it was sent: what `Writer::read_sent` makes the table's rows of.
-#[cfg(feature = "doors")]
 pub enum Sent {
     /// An Arrow IPC stream's schema and batches, or why it isn't one.
     Arrow(Result<(datafusion::arrow::datatypes::SchemaRef, Vec<datafusion::arrow::record_batch::RecordBatch>)>),
@@ -66,7 +64,6 @@ pub enum Sent {
     Json(bytes::Bytes),
 }
 
-#[cfg(feature = "doors")]
 impl Sent {
     /// Reads `body` as its pieces come, `size` bytes in all as far as its sender says. A big Arrow stream's rows are read as they are
     /// here, never the stream beside them (`sent::SentReader`); a small one's once it is, from where they lie, which copies less.
@@ -197,12 +194,10 @@ pub async fn define_for_load(app: &App, table: &str, schema: &datafusion::arrow:
 
 /// A table's name as a row door is sent it (`/append`'s, a DoPut's, COPY FROM STDIN's), placed by its caller's search
 /// path as SQL's names are (`path::table`): an agent's `t` is its branch's. What the door opens its writer on.
-#[cfg(feature = "doors")]
 pub async fn place(lake: &crate::store::Lake, name: &str, scope: &crate::rights::Scope) -> Result<String> { crate::path::table(lake, name, scope).await }
 
 /// The first seq a door's producer sends (`/append`'s, a DoPut's): batches count from 1, as the log keeps them (0 is
 /// "nothing yet", and its batch would be taken for a retry: `log::SEQ_FROM_1`). No producer (""): any. Refused 22023.
-#[cfg(feature = "doors")]
 pub fn first_seq(producer: &str, first: u64) -> Result<()> {
     match !producer.is_empty() && first == 0 {
         true => Err(crate::codes::coded("22023", crate::log::SEQ_FROM_1)),
@@ -210,20 +205,43 @@ pub fn first_seq(producer: &str, first: u64) -> Result<()> {
     }
 }
 
-/// The words a producer's batch sent as seq 0 is refused with (`log::SEQ_FROM_1`), for a door that says them in its own
-/// way: HTTP's `/append` says them uncoded (XX000, 500), as it always has; `first_seq` codes them 22023 (Flight's DoPut).
-#[cfg(feature = "doors")]
-pub use crate::log::SEQ_FROM_1;
-
 /// A door's rows taken for `who` (`work`: `/append`'s, `/insert`'s), as the audit log keeps them: one line when it ends, the
 /// INSERT it stands for (`audit::rows`, S23), through `door` into `table` as it was sent, with the words its caller was told
 /// of its error (`told`), and whether it was told that a table it holds no privilege on isn't there (`rights::noting`).
-#[cfg(feature = "doors")]
 pub async fn audited<T, E>(app: &App, who: &Principal, door: &str, table: &str, told: impl FnOnce(&E) -> String, work: impl Future<Output = Result<T, E>>) -> Result<T, E> {
     let start = crate::clock::Instant::now();
     let (out, unseen) = crate::rights::noting(work).await;
     crate::audit::rows(app, who, door, table, out.as_ref().err().map(told), unseen, start.elapsed());
     out
+}
+
+/// `/append`'s query: the producer and its seq (none: at least once, as a Kafka producer that isn't idempotent), and `prev`,
+/// a compare-and-swap on the producer's last seq. A page's `/append` reads the same query.
+#[derive(serde::Deserialize)]
+pub struct AppendParams {
+    #[serde(default)]
+    pub producer: String, // (none: at least once, as a Kafka producer that isn't idempotent)
+    #[serde(default)]
+    pub seq: u64,
+    pub prev: Option<u64>, // compare-and-swap on the producer's last seq
+}
+
+/// `/append/{name}`'s rows, appended for `who` from their `sent` body (NDJSON, or an Arrow IPC stream): the audit log's line for
+/// them, with the words the caller is told of a refusal (`audited`). The HTTP door and a page both answer `/append` with it.
+pub async fn append(app: &App, name: &str, p: AppendParams, sent: Sent, who: &Principal) -> Result<Ack> {
+    let rows = async { append_rows(app, name, p, sent, who).await.map_err(|e| who.scope.told(e)) };
+    audited(app, who, "/append", name, |e: &anyhow::Error| crate::codes::told(e, who.scope.shows_code()), rows).await
+}
+
+async fn append_rows(app: &App, name: &str, p: AppendParams, sent: Sent, who: &Principal) -> Result<Ack> {
+    app.log()?; // (a read-only node refuses before anything is read)
+    first_seq(&p.producer, p.seq)?;
+    let name = &place(&app.lake, name, &who.scope).await?; // (an agent's `t` is its branch's: step 6 piece 6d-2)
+    let writer = Writer::open_load(app, who.clone(), name).await?; // (the caller's rights first: `writer::may`)
+    let (batch, left_out) = writer.read_sent(sent)?; // (as the table's rows, or the sender's 22P02: `Writer::read_sent`)
+    // (shaped, then the rights its rows ask: a keyed table's replace their keys', UPDATE too; marked _deleted, DELETE: S11)
+    let queued = writer.put_sent(batch, left_out, p.producer, p.seq, p.prev).await?;
+    Ok(queued.ack.await?)
 }
 
 /// A table made, or its definition sent again, from its JSON (`write::TableSpec`): HTTP's `POST /tables/{name}`, which a
@@ -676,7 +694,6 @@ impl Writer {
 
     /// `open`, for a row door's load (Flight's DoPut, `/append`): its rows by name (`How::Load`), and a load's rights
     /// (`Ask::Load`: DELETE asked of a batch that marks a row `_deleted`).
-    #[cfg(feature = "doors")]
     pub async fn open_load(app: &App, who: Principal, table: &str) -> Result<Writer, Refused> { Self::open(app, who, table, How::Load, Ask::Load { deletes: false }).await }
 
     /// `open`, for a door that hands over a query whose rows are written as files (`/insert`, `stage`): its rows by name
@@ -723,7 +740,6 @@ impl Writer {
     /// columns it leaves out, which take their DEFAULT, or are null (as in JSON), e.g. `_deleted`, or one added since: an Arrow
     /// batch's by its columns (`left_out`), a JSON row's key by row. Rows that can't be read as the table's are the sender's:
     /// 22P02, never the node's 500. What `put_sent` takes.
-    #[cfg(feature = "doors")]
     pub fn read_sent(&self, sent: Sent) -> Result<(datafusion::arrow::record_batch::RecordBatch, crate::rules::LeftOut)> {
         let schema = &self.rules.schema; // (rows come under SQL's names; the log keeps stored ones: ADR-022)
         let refused = |e: anyhow::Error| match crate::codes::of(&e) {
@@ -751,7 +767,6 @@ impl Writer {
     /// `put`, for a batch a door was sent (Flight's DoPut, `/append`): its columns by name, those it leaves out
     /// (`left_out`, as `Writer::left_out` finds them) taking their DEFAULT, as seq `seq` of its client's producer (none:
     /// ""), after `prev`: a door's producer, whose mark is the table's (`log::Src::door`).
-    #[cfg(feature = "doors")]
     pub async fn put_sent(&self, batch: datafusion::arrow::record_batch::RecordBatch, left_out: crate::rules::LeftOut, producer: String, seq: u64, prev: Option<u64>) -> Result<Queued, Refused> {
         self.put(Rows::Named(batch, left_out), Src { producer, seq, prev, door: true, for_table: None, by: None, keys: None }).await
     }
