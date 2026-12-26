@@ -1,9 +1,10 @@
 //! A Parquet file kept as it was written (designs/l2-load-keeps-parquet.md, K1): its row groups' column chunks are
 //! copied, undecoded, into files of ours, which take our footer. A chunk in another codec than ours has each page
-//! recompressed in ours (`squeeze`): its values, levels and dictionary stay as the source wrote them, its encodings too but for plain
-//! numbers, which are bit-packed where a written file's would be (`packed`, ADR-129), and the kept file is in the one codec the lake's files are: every engine reading the table reads it (Trino can't read an
-//! LZ4_RAW chunk), and it reads as a written file does (a Snappy chunk decoded slower than an LZ4 one: TPC-H from files ran
-//! 22% slower, when LZ4 was ours). On a page and in memory a Snappy chunk stays as it is (`Packing`). `plan` cuts a file's row
+//! recompressed in ours (`squeeze`): its values, levels and dictionary stay as the source wrote them, and its encodings too, but
+//! that plain numbers are bit-packed where a written file's would be (`packed`, ADR-129). The kept file is in the one codec the
+//! lake's files are: every engine reading the table reads it (Trino can't read an LZ4_RAW chunk), and it reads as a written file
+//! does (a Snappy chunk decoded slower than an LZ4 one: TPC-H from files ran 22% slower, when LZ4 was ours). On a page and in
+//! memory a Snappy chunk stays as it is (`Packing`). `plan` cuts a file's row
 //! groups into kept files, or says why the file isn't kept (in words; the file is then written as today, and no error
 //! reaches the user). `copy` writes one cut as one file. `keep` does both for a whole file in memory, for the tests.
 
