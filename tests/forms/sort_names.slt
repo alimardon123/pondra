@@ -252,5 +252,11 @@ SELECT s, sum(v) FROM sn GROUP BY s ORDER BY sum(id) DESC LIMIT 67%
 c 3
 b 1
 
+query TI
+SELECT s, sum(v) FROM sn GROUP BY s ORDER BY sum(v) LIMIT 67%
+----
+b 1
+a 2
+
 statement ok
 DROP TABLE sn

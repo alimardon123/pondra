@@ -227,6 +227,7 @@ pub(crate) fn keys(q: &Query, alias: Option<&Ident>, list_reads_aliases: bool) -
     let can_hide = select.is_some_and(|s| s.distinct.is_none() && !matches!(s.group_by, GroupByExpr::All(_)));
     // (a `*` may give a column the name of an item beside it, which outside is then neither: the key is hidden, not named)
     let starred = select.is_some_and(|s| s.projection.iter().any(|p| matches!(p, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))));
+    let by_name = crate::friendly::limits_percent(q); // (`LIMIT 25%` reads its keys as the answer's columns, each by a name)
     let same = |a: &Ident, b: &Ident| ident(a) == ident(b);
     let column = |name: &Ident| match alias {
         Some(alias) => Expr::CompoundIdentifier(vec![alias.clone(), name.clone()]),
@@ -242,7 +243,7 @@ pub(crate) fn keys(q: &Query, alias: Option<&Ident>, list_reads_aliases: bool) -
             Expr::Identifier(i) if named.iter().any(|(n, _)| same(n, i)) => column(i),
             // (DuckDB's `ORDER BY ALL`, as GenericDialect reads it: a word, which a pass of its own may take; left as it is)
             Expr::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("all") => return None,
-            e => match (named.iter().find(|(_, x)| x.map(bare_key) == Some(e)).filter(|_| !(starred && can_hide)), select.and_then(|s| place(s, e))) {
+            e => match (named.iter().find(|(_, x)| x.map(bare_key) == Some(e)).filter(|_| !(starred && can_hide)), select.filter(|_| !by_name).and_then(|s| place(s, e))) {
                 (Some((n, _)), _) => column(n),
                 (None, Some(at)) => crate::friendly::number(at),
                 (None, None) => {
