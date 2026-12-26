@@ -154,6 +154,7 @@ UPDATE users SET id = 1 WHERE id = 10;
 
 A lookup by key skips SQL planning. It reads the log tail, then the files newest first, each narrowed
 to one cached row group that is sorted by key.
+A frame's `filter` and `select`, and a BI tool's `SELECT * FROM (…) q LIMIT 1000` around a lookup, are the same lookup.
 
 <Tabs syncKey="lang">
   <TabItem label="SQL">
