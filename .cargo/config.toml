@@ -14,6 +14,10 @@
 # query or small write is slower (12-23: TPC-H, TPC-DS, pgbench).
 JEMALLOC_SYS_WITH_MALLOC_CONF = "thp:never,narenas_ratio:1"
 
+# TLS's library (aws-lc) seeds its random numbers from the system and the processor alone, as BoringSSL and ring do. Left to
+# itself it also times its own hashing for 40 to 50 ms of processor time in each process that starts ("CPU jitter").
+AWS_LC_SYS_NO_JITTER_ENTROPY = "1"
+
 # A test's thread gets the stack each thread of a node's has (8 MiB: `spawns.rs`, `cli.rs`, `library.rs`), not the test
 # harness's 2 MiB. The sim runs a whole cluster on one test's thread (`tokio::test`), and a COPY INTO there needed more
 # than 2 MiB (11-28). Set already, it is kept.

@@ -26,6 +26,8 @@ pub mod data_file;
 pub mod scan;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a column held in fewer bytes: `unread` and the hot columns hold it on a page too)
 pub mod narrow;
+// The processor's own instructions for the scans' shortest loops (ADR-151).
+pub mod lanes;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the parts of a table's record the rules read: every form has them)
 pub mod table_record;
 #[cfg(feature = "lake")] pub mod bridge;
@@ -80,7 +82,7 @@ mod built_in {
         requires: &[],
         register: |r| {
             let b = r.section_mut::<pondra_base::buckets::Buckets>();
-            b.reader = Some(|s| std::sync::Arc::new(crate::bridge::Bridge(s)) as std::sync::Arc<dyn object_store_df::ObjectStore>);
+            b.reader = Some(|s| std::sync::Arc::new(crate::bridge::Bridge::lakes(s)) as std::sync::Arc<dyn object_store_df::ObjectStore>);
             b.folder = Some(pondra_platform::folders::folder); // (a machine's folders, as `hosted.rs` installs them)
             b.spill = Some(pondra_platform::folders::spill);
             b.file_url = Some(pondra_platform::folders::file_url);

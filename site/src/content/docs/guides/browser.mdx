@@ -23,8 +23,7 @@ console.log(await db.table("t").filter(col("id").gt(1)).rows());
 ```
 
 `connect("shop")` keeps the lake in this browser under that name, so a reload finds it again. SQL means the same as on a
-node, and so do [JavaScript's methods](/pondra/reference/javascript/). Not in a page yet: `append`, `lookup`, `watch`,
-`live` and `writeTable` of an array of rows. Use `INSERT` there.
+node, and so do [JavaScript's methods](/pondra/reference/javascript/). `append`, `lookup`, `watch` and `live` work here too.
 
 - **The engine downloads once**, about 19 MB, on the first `connect()`.
 - **With Vite or webpack** there is nothing to set up. With esbuild, copy `node_modules/pondra/pondra_web_bg.wasm.gz`

@@ -17323,9 +17323,10 @@ def _lake_keys():
     said = lambda what: sum(what in open(f.log).read() for f in pair)
     sealed_new = until(lambda: said("made new (the ones in the clear"), 1, 90)
     # (the other takes them while it runs, and says so; or it raced for the term too, was fenced and started again (an
-    # exec), and read them from the bucket as it started, saying nothing (node.rs): its writes below show it has them)
+    # exec, or a node beside it in its process), and read them from the bucket as it started, saying nothing (node.rs): its
+    # writes below show it has them)
     def has_new(log):
-        return "made new (the ones in the clear" not in log and ("took the lake's new keys from the bucket" in log or "restarting to rejoin the cluster" in log)
+        return "made new (the ones in the clear" not in log and any(w in log for w in ("took the lake's new keys from the bucket", "restarting to rejoin the cluster", "a node beside this one follows it"))
     took_new = until(lambda: sum(has_new(open(f.log).read()) for f in pair), 1, 30)
     wrote = [until(lambda i=i: as_(A.port + i, basic, "INSERT INTO t VALUES (%d)" % (i + 10)), {"rows": 1}, 60) for i in (1, 2)]
     logs = [open(f.log).read() for f in pair]
@@ -38324,6 +38325,19 @@ finally {{ await db.close?.(); }}"""
             row[door] = cell_of(r["statement"], door, reference, got)
         gen_matrix[r["statement"]] = row
         gen_passed += all(v in ("ok", "listed") for v in row.values())
+    # Each taken entry's example once more, its names found by the session's search path: the same answers (but to what asks a
+    # system table for a name, which has its schema there), and nothing it makes is in public (`path.rs`'s HEADS and LATE).
+    q("CREATE SCHEMA d_path")
+    astray = {}
+    for j, r in enumerate(taken_rows):
+        script = named(r["example"].split(";\n"), "p", j)
+        got = run("postgres", ["SET search_path = d_path"] + script)
+        told = [i for i, s in enumerate(script) if "pondra." not in s]
+        if isinstance(references[j], str) or cell_of(r["statement"], "postgres", [references[j][i] for i in told], [got[i + 1] for i in told] if isinstance(got, list) else got) not in ("ok", "listed"):
+            astray[r["statement"]] = str(got)[:200]
+    kinds = "'table', 'view', 'materialized view', 'external table', 'sequence', 'index', 'function', 'macro', 'procedure', 'type', 'task'"
+    stray = [x["name"] for x in q(f"SELECT name FROM pondra.objects WHERE kind IN ({kinds}) AND name LIKE '%\\_gp%' AND schema = 'public'")]
+    checks[f"each statement's example answers alike in a schema of the session's search path, and makes nothing in public ({len(taken_rows)}; {astray or 'none differs'}; {stray or 'none strays'})"] = not astray and not stray
     for name, row in gen_matrix.items():
         checks[f"generated {name}: " + ", ".join(f"{d} {v if v in ('ok', 'listed') else 'WRONG'}" for d, v in row.items())] = all(v in ("ok", "listed") for v in row.values())
     stale = [f"{door} {name}" for door, name in listed if (door, name) not in looked]  # (a listing that no row looks up: its example went or was renamed)
