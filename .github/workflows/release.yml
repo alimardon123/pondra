@@ -98,6 +98,7 @@ jobs:
             cp LICENSE-MIT LICENSE-APACHE web-pkg/
             tar czf dist/pondra-web.tar.gz -C web-pkg pondra_web.js pondra_web_bg.wasm LICENSE-MIT LICENSE-APACHE
             tar tzvf dist/pondra-web.tar.gz
+            python3 tools/package.py --npm-main --web web-pkg --out dist # (the same package as the build's, with the page's engine in it: ADR-154)
           else
             echo "::warning::build run ${{ steps.build.outputs.run }} has no web-pkg, so this release has no pondra-web.tar.gz"
           fi
