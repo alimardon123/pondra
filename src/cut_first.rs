@@ -124,10 +124,12 @@ mod tests {
     use datafusion::prelude::{SessionConfig, SessionContext};
     use std::sync::Arc;
 
-    async fn rows(ctx: &SessionContext, sql: &str) -> Vec<String> {
-        let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+    async fn rows(ctx: &SessionContext, sql: &str) -> Vec<String> { answer(ctx, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")) }
+
+    async fn answer(ctx: &SessionContext, sql: &str) -> datafusion::common::Result<Vec<String>> {
+        let batches = ctx.sql(sql).await?.collect().await?;
         let row = |b: &datafusion::arrow::record_batch::RecordBatch, r| b.columns().iter().map(|c| array_value_to_string(c, r).unwrap()).collect::<Vec<_>>().join(",");
-        batches.iter().flat_map(|b| (0..b.num_rows()).map(|r| row(b, r))).collect()
+        Ok(batches.iter().flat_map(|b| (0..b.num_rows()).map(|r| row(b, r))).collect())
     }
 
     /// A statement's order holds under what is worked out over it, in batches of two rows dealt out to four cores.
@@ -171,7 +173,7 @@ mod tests {
                 (format!("SELECT sum(x) FROM (SELECT unnest([a, a]) AS x FROM (SELECT a, max(b) AS b FROM ({N}) n GROUP BY a) g ORDER BY b OFFSET 13) q"), &["9"]),
             ] {
                 assert_eq!(rows(&ours, &sql).await, want, "{cores}: {sql}");
-                if rows(&theirs, &sql).await == want {
+                if answer(&theirs, &sql).await.is_ok_and(|rows| rows == want) {
                     right.push(sql);
                 }
             }
