@@ -432,6 +432,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod pyfn;
 #[cfg(feature = "lake")] mod python;
 #[cfg(feature = "lake")] mod runs;
+#[cfg(feature = "lake")] mod clauses; // (P1: an installed extension's clauses, read into Pondra's SQL before a statement runs)
 #[cfg(feature = "lake")] mod ext_jobs; // (P3: an installed extension's jobs, its tasks and role, made and taken with its record)
 #[cfg(feature = "lake")] mod join_filters;
 #[cfg(feature = "lake")] mod idle_keys; // (a join whose build keys filter nothing gets a filter that holds nothing: `optimize::physical_rules`)

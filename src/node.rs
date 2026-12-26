@@ -11302,6 +11302,47 @@ mod tests {
         }
     }
 
+    /// The `sessions` fixture (P1's clauses) installed on `app`'s lake, as `chores_on` installs the chores: its record.
+    async fn sessions_on(app: &crate::app::App) -> crate::extension::Installed {
+        const SESSIONS: &[u8] = include_bytes!("../tests/fixtures/extensions/sessions-0.1.wasm");
+        crate::env::give([("PONDRA_ALLOW_UNSIGNED_EXTENSIONS", "true")]).unwrap(); // (as `chores_on`: the fixture is unsigned)
+        let r = crate::ext_host::keep(&app.lake, "sessions", "/data/sessions-0.1.wasm", None, Default::default(), SESSIONS.to_vec(), "").await.unwrap();
+        crate::extension::install(&app.lake, "sessions", r.clone()).await.unwrap();
+        r
+    }
+
+    /// The count of the sessions of `clicks`, one row each.
+    const SESSIONED_COUNT: &str = "SELECT count(*) FROM clicks SESSIONIZE BY user GAP '30 minutes'";
+
+    /// A clause of an installed extension (P1, `clauses::read`) is read into Pondra's SQL on the node's own run: in a plain
+    /// statement, a statement of a script (`SELECT 1; …`), a view made with it, which answers after UNINSTALL as the SQL it wrote,
+    /// and `/live`'s read of it (`one_read`), whose text and frame are read too. Without the extension the same words are SQL's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_clause_is_read_into_sql_on_every_run() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE clicks (user VARCHAR, ts TIMESTAMP)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO clicks VALUES ('ann', TIMESTAMP '2026-01-01 10:00'), ('ann', TIMESTAMP '2026-01-01 10:10'), ('ann', TIMESTAMP '2026-01-01 12:00'), ('bob', TIMESTAMP '2026-01-01 09:00')").await.unwrap();
+            let sessionized = "SELECT user, max(session_id) AS s FROM clicks SESSIONIZE BY user GAP '30 minutes' GROUP BY user ORDER BY user";
+            let e = run_sql(&app, &node, sessionized).await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "42601", "no extension, no clause: the word is SQL's, and SQL has no SESSIONIZE");
+            sessions_on(&app).await;
+            assert_eq!(run_sql(&app, &node, sessionized).await.unwrap(), "ann 2\nbob 1", "a plain statement");
+            assert_eq!(run_sql(&app, &node, &format!("SELECT 1; {SESSIONED_COUNT}")).await.unwrap(), "4", "a statement of a script");
+            run_sql(&app, &node, "CREATE VIEW sessioned AS SELECT user, session_id FROM clicks SESSIONIZE BY user GAP '30 minutes'").await.unwrap();
+            let scope = crate::routines::Who::signed(node.clone(), node.role, false).scope;
+            let live = crate::statement::one_read(&app, crate::routines::Request { sql: sessionized.into(), ..Default::default() }, &scope).await.unwrap();
+            assert!(live.contains("session_id") && !live.contains("SESSIONIZE"), "/live reads the clause: {live}");
+            crate::extension::uninstall(&app.lake, "sessions", false, false).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM sessioned").await.unwrap(), "4", "a view keeps the SQL it wrote, after UNINSTALL");
+            let e = run_sql(&app, &node, sessionized).await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "42601", "UNINSTALLed: the word is plain SQL again");
+            marks.abort();
+        }
+        .await
+    }
+
     /// A job runs as its extension's role, not as the node: without a grant its run fails (42501, with the GRANT hint), and with
     /// the grants it writes one row, whose author is the role (`current_user`). `idle` ends ok having done nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

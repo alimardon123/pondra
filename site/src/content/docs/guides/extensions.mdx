@@ -289,7 +289,7 @@ fn maps() -> Extension {
         })
 }
 
-pondra_extension::export_with_jobs!(maps);
+pondra_extension::export_all!(maps);
 ```
 
 `INSTALL` makes each job a [task](/pondra/guides/tasks/) named `<extension>_<job>`, and one role named

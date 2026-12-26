@@ -73,8 +73,12 @@ pub async fn run(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'
 /// Postgres door's: 3c-2); the Postgres door's COPY and Flight's EndTransaction call `durably`.
 /// (12-02 audit H4: the Postgres door answered its writes, COMMIT and COPY without it, so two nodes lost could lose one.)
 async fn acked(app: &App, sql: &str, job: Option<&str>) -> Result<()> {
-    if crate::set::durable() && writes(sql) {
-        durably(app, job).await?;
+    if crate::set::durable() {
+        // (a clause may make a write of a text that reads as one sent: `WITH … INSERT … SESSIONIZE …` is asked of the text it reads)
+        let read = crate::clauses::read(&app.lake, sql).await?;
+        if writes(read.as_deref().unwrap_or(sql)) {
+            durably(app, job).await?;
+        }
     }
     Ok(())
 }
@@ -168,8 +172,38 @@ fn ran<'a>(app: &'a App, req: Request, how: How<'a>, who: Who, takes: Takes<'a>,
     Box::pin(ran_body(app, req, how, who, takes, as_sent))
 }
 
+/// The installed extensions' clauses read into Pondra's SQL (`clauses::read`, P1) in the request's text, and in each of its frames
+/// (`views`). True when nothing changed the text: the caller's own. A text a clause changed is checked against a reads-only door
+/// as a write sent there is (25006), and a clause's refusal is the statement's: audited, and it fails the transaction.
+async fn read_clauses(app: &App, req: &mut Request, who: &Who, sql_too: bool) -> Result<bool> {
+    let mut own = true;
+    if sql_too {
+        if let Some(sql) = read_text(app, who, &req.sql).await? {
+            (req.sql, own) = (sql, false);
+        }
+    }
+    for view in req.views.values_mut() {
+        if let Some(sql) = read_text(app, who, view).await? {
+            (*view, own) = (sql, false);
+        }
+    }
+    if !own && who.scope.reads_only_door() && is_write(&req.sql) {
+        return Err(crate::codes::coded("25006", "a clause made this statement change data, and it was sent to a door that only reads: send it as a write"));
+    }
+    Ok(own)
+}
+
+/// One text read by the installed clauses (`read_clauses`): its change, if any. A refusal goes through `routines::guarded`, so it is
+/// audited and fails the transaction as a refused statement does.
+async fn read_text(app: &App, who: &Who, sql: &str) -> Result<Option<String>> {
+    match crate::clauses::read(&app.lake, sql).await {
+        Err(e) => routines::guarded(app, who.by.as_ref(), who.scope.shows_code(), sql, async move { Err(e) }).await,
+        read => read,
+    }
+}
+
 /// `ran`'s body, as its box polls it.
-async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>, as_sent: bool) -> Result<Ran> {
+async fn ran_body(app: &App, mut req: Request, how: How<'_>, who: Who, takes: Takes<'_>, as_sent: bool) -> Result<Ran> {
     if let Some(seg) = how.after {
         let mut hwm = app.lake.hwm.subscribe();
         let _ = tokio::time::timeout(Duration::from_secs(30), async { while app.lake.visible() < seg { hwm.changed().await.ok()?; } Some(()) }).await;
@@ -177,6 +211,8 @@ async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<
     if let Some(answer) = point_first(app, &req, &who, takes, how.placed).await? {
         return Ok(Ran::Plain(Some(answer)));
     }
+    // (the clauses of the installed extensions, read into Pondra's SQL: a text the Postgres door read already is not read again)
+    let as_sent = read_clauses(app, &mut req, &who, how.read.is_none()).await? && as_sent;
     // (in a transaction with the values sent apart: read by its text as it was sent, whatever they are, not once for each)
     let valued = !req.params.is_empty() && req.tables.is_empty() && req.views.is_empty(); // (with no rows or frames of its own)
     if valued && may_point_in_txn(app, &req.sql, &how, takes, &who.scope) {
@@ -1088,6 +1124,10 @@ pub async fn describe(app: &App, sql: &str, given: Option<&HashMap<String, serde
 
 async fn describe_in(app: &App, sql: &str, given: Option<&HashMap<String, serde_json::Value>>, scope: &crate::rights::Scope) -> Result<Described> {
     let read = as_pondra(sql, scope)?;
+    let read = match crate::clauses::read(&app.lake, &read).await? {
+        Some(clauses) => Cow::Owned(clauses), // (a clause read into Pondra's SQL: the columns are its statement's, as its run has them)
+        None => read,
+    };
     let read = match given {
         None => read,
         Some(given) => Cow::Owned(routines::bind(&read, &crate::vars::values(given))?),
@@ -1973,6 +2013,15 @@ async fn sql_as(app: App, p: SqlParams, role: crate::auth::Role, by: crate::auth
 pub(crate) async fn one_read(app: &App, mut req: Request, scope: &crate::rights::Scope) -> Result<String> {
     in_its_language(spoken(scope), &mut req)?; // (the session's, as `run`)
     anyhow::ensure!(req.tables.is_empty(), crate::codes::coded("0A000", "a live query reads the lake: rows sent with it would never change"));
+    // (the installed extensions' clauses, in the text and the frames, read into Pondra's SQL: `clauses::read`)
+    if let Some(sql) = crate::clauses::read(&app.lake, &req.sql).await? {
+        req.sql = sql;
+    }
+    for view in req.views.values_mut() {
+        if let Some(sql) = crate::clauses::read(&app.lake, view).await? {
+            *view = sql;
+        }
+    }
     let sql = routines::prepare(&app.lake, &req.sql, &req.params, &req.views, scope).await?;
     anyhow::ensure!(routines::split(&sql).len() == 1 && crate::write::parse(&sql).is_none(), crate::codes::coded("0A000", "a live query is one query: send one SELECT"));
     Ok(sql)

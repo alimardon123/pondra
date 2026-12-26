@@ -58,17 +58,17 @@ pub mod bindings {
     });
 }
 
-/// The world of a part with jobs (P3): the same imports as `bindings`, mapped to them (so `Request` and `HttpError` are one
-/// type in both), and the export `job`. Only `export_with_jobs!` uses it.
+/// The world of a part with jobs and clauses (P3, P1): the same imports as `bindings`, mapped to them (so `Request` and `HttpError`
+/// are one type in both), and the exports `job` and `clause`. Only `export_all!` uses it.
 #[doc(hidden)]
-pub mod jobs_bindings {
+pub mod all_bindings {
     wit_bindgen::generate!({
         path: "../../wit",
-        world: "extension-with-tables-and-jobs",
+        world: "extension-with-all",
         generate_all,
         pub_export_macro: true,
-        export_macro_name: "__export_world_with_jobs",
-        default_bindings_module: "pondra_extension::jobs_bindings",
+        export_macro_name: "__export_world_with_all",
+        default_bindings_module: "pondra_extension::all_bindings",
         runtime_path: "pondra_extension::__wit_bindgen::rt",
         with: {
             "pondra:log/log@1.0.0": crate::bindings::pondra::log::log,
@@ -346,6 +346,14 @@ struct Function {
     open: Option<Open>,
 }
 
+/// One clause of an extension (P1): its word, one line on it, and what it rewrites a statement's text into, given the word's
+/// places in it.
+struct Clause {
+    word: String,
+    about: String,
+    run: Box<dyn Fn(&str, &[usize]) -> Result<String, String>>,
+}
+
 /// One job of an extension (P3): its name, how often it runs (`every`, read as a task's SCHEDULE is), one line on it, and
 /// what it does, the SQL to run in order.
 struct Job {
@@ -367,19 +375,29 @@ pub struct Extension {
     settings: Vec<(String, &'static str, Option<String>, String)>,
     requires: Vec<(String, String)>,
     jobs: Vec<Job>,
+    clauses: Vec<Clause>,
 }
 
 impl Extension {
     /// An extension of this name and version, with no functions yet.
-    pub fn new(name: &str, version: &str) -> Self { Extension { name: name.into(), version: version.into(), functions: vec![], network: vec![], secrets: vec![], files: vec![], settings: vec![], requires: vec![], jobs: vec![] } }
+    pub fn new(name: &str, version: &str) -> Self { Extension { name: name.into(), version: version.into(), functions: vec![], network: vec![], secrets: vec![], files: vec![], settings: vec![], requires: vec![], jobs: vec![], clauses: vec![] } }
 
     /// A job: a task of the extension's own, run as its role every `every` (a SCHEDULE: `'1 hour'`, `'cron 0 2 * * *'`). `run`
     /// answers the SQL to run, in order; an empty list is nothing to do. INSTALL makes it a task named `<extension>_<name>`.
     /// A tick that failed halfway is tried again, and a statement that landed is known by its text and passed over: so answer
     /// the same text for the same work. A time worked out here differs at each try and lands twice; write `now()` in the SQL.
-    /// Needs `export_with_jobs!`.
+    /// Needs `export_all!`.
     pub fn job(mut self, name: &str, every: &str, about: &str, run: impl Fn() -> Result<Vec<String>, String> + 'static) -> Self {
         self.jobs.push(Job { name: name.into(), every: every.into(), about: about.into(), run: Box::new(run) });
+        self
+    }
+
+    /// A clause (P1): a word a statement may carry, anywhere Pondra's SQL is read (`FROM t SESSIONIZE BY user`). `run` is given the
+    /// whole statement's text and the byte offsets of the word in it (outside strings, comments and quoted names), and answers the
+    /// whole statement in Pondra's SQL, or the text it was given when the word is no clause here (a column named so). Its answer
+    /// is the same for the same text, in every session and at every door: so `run` reads nothing but its arguments. Needs `export_all!`.
+    pub fn clause(mut self, word: &str, about: &str, run: impl Fn(&str, &[usize]) -> Result<String, String> + 'static) -> Self {
+        self.clauses.push(Clause { word: word.into(), about: about.into(), run: Box::new(run) });
         self
     }
 
@@ -465,7 +483,8 @@ impl Extension {
         let files = self.files.iter().map(|p| text(p)).collect::<Vec<_>>().join(", ");
         let requires: Vec<String> = self.requires.iter().map(|(n, v)| format!("{{\"name\": {}, \"version\": {}}}", text(n), text(v))).collect();
         let jobs: Vec<String> = self.jobs.iter().map(|j| format!("{{\"name\": {}, \"every\": {}, \"about\": {}}}", text(&j.name), text(&j.every), text(&j.about))).collect();
-        format!("{{\"name\": {}, \"version\": {}, \"network\": [{network}], \"secrets\": [{secrets}], \"files\": [{files}], \"settings\": [{}], \"requires\": [{}], \"jobs\": [{}], \"functions\": [{}]}}", text(&self.name), text(&self.version), settings.join(", "), requires.join(", "), jobs.join(", "), functions.join(", "))
+        let clauses: Vec<String> = self.clauses.iter().map(|c| format!("{{\"word\": {}, \"about\": {}}}", text(&c.word), text(&c.about))).collect();
+        format!("{{\"name\": {}, \"version\": {}, \"network\": [{network}], \"secrets\": [{secrets}], \"files\": [{files}], \"settings\": [{}], \"requires\": [{}], \"jobs\": [{}], \"clauses\": [{}], \"functions\": [{}]}}", text(&self.name), text(&self.version), settings.join(", "), requires.join(", "), jobs.join(", "), clauses.join(", "), functions.join(", "))
     }
 }
 
@@ -527,6 +546,13 @@ pub mod run {
 
     pub fn close(handle: u32) { CALLS.with(|c| c.borrow_mut().1.remove(&handle)); }
 
+    /// The clause `word` of the statement `text`, rewritten at the places `at` (byte offsets), by the clause's `run`.
+    pub fn clause(e: &Extension, word: &str, text: &str, at: &[u32]) -> Result<String, String> {
+        let c = e.clauses.iter().find(|c| c.word == word).ok_or_else(|| format!("{} has no clause {word}", e.name))?;
+        let at: Vec<usize> = at.iter().map(|&p| p as usize).collect();
+        (c.run)(text, &at)
+    }
+
     /// The job `name`'s answer: `{"sql": [...]}`, the statements its `run` gave.
     pub fn job(e: &Extension, name: &str) -> Result<String, String> {
         let j = e.jobs.iter().find(|j| j.name == name).ok_or_else(|| format!("{} has no job {name}", e.name))?;
@@ -561,10 +587,11 @@ macro_rules! export {
     };
 }
 
-/// Makes the function `$make` (`fn() -> Extension`) your extension, which runs jobs too (`Extension::job`): `export!`, and the
-/// component also exports `job`. A part with no job is better with `export!`: it exports no `job`, and a Pondra needn't ask.
+/// Makes the function `$make` (`fn() -> Extension`) your extension, which runs jobs and carries clauses too (`Extension::job`,
+/// `Extension::clause`): `export!`, and the component also exports `job` and `clause`. A part with neither is better with `export!`:
+/// it exports no `job` nor `clause`, and a Pondra needn't ask. A job or clause a part doesn't have is answered "has no …".
 #[macro_export]
-macro_rules! export_with_jobs {
+macro_rules! export_all {
     ($make:path) => {
         #[doc(hidden)]
         struct __PondraExtension;
@@ -576,15 +603,16 @@ macro_rules! export_with_jobs {
             }
         }
 
-        impl $crate::jobs_bindings::Guest for __PondraExtension {
+        impl $crate::all_bindings::Guest for __PondraExtension {
             fn describe() -> String { Self::with($crate::run::describe) }
             fn call(name: String, batch: Vec<u8>) -> Result<Vec<u8>, String> { Self::with(|e| $crate::run::call(e, &name, &batch)) }
             fn open(name: String, arguments: Vec<u8>) -> Result<u32, String> { Self::with(|e| $crate::run::open(e, &name, &arguments)) }
             fn next(handle: u32) -> Result<Option<Vec<u8>>, String> { $crate::run::next(handle) }
             fn close(handle: u32) { $crate::run::close(handle) }
             fn job(name: String) -> Result<String, String> { Self::with(|e| $crate::run::job(e, &name)) }
+            fn clause(word: String, text: String, at: Vec<u32>) -> Result<String, String> { Self::with(|e| $crate::run::clause(e, &word, &text, &at)) }
         }
 
-        $crate::jobs_bindings::__export_world_with_jobs!(__PondraExtension);
+        $crate::all_bindings::__export_world_with_all!(__PondraExtension);
     };
 }

@@ -1239,10 +1239,18 @@ impl Backend {
         crate::temp::SESSION.sync_scope(self.named(), crate::set::own_language)
     }
 
-    /// A statement in `language` (`language` above, as the message came) as Pondra's SQL (`statement::in_language`).
-    fn in_language(&self, language: Option<&str>, sql: &str) -> PgWireResult<String> {
+    /// A statement in `language` (`language` above, as the message came) as Pondra's SQL (`statement::in_language`), then with
+    /// the installed extensions' clauses read into Pondra's SQL: the language first, a clause after it (`clauses::read`, P1).
+    async fn in_language(&self, language: Option<&str>, sql: &str) -> PgWireResult<String> {
         let read = language.map_or(Ok(None), |l| crate::statement::in_language(l, sql)).map_err(self.err())?;
-        Ok(read.unwrap_or_else(|| sql.to_string()))
+        let read = read.unwrap_or_else(|| sql.to_string());
+        let clauses = crate::temp::SESSION.scope(self.named(), crate::clauses::read(&self.app.lake, &read)).await;
+        let clauses = match clauses {
+            Ok(clauses) => clauses,
+            // (a refusal of a clause is the statement's: audited, and it fails the transaction, as `statement::read_text` does)
+            Err(e) => crate::routines::guarded(&self.app, Some(&self.who()), self.scope().shows_code(), &read, async move { Err::<Option<String>, _>(e) }).await.map_err(self.err())?,
+        };
+        Ok(clauses.unwrap_or(read))
     }
 
     fn err(&self) -> impl Fn(anyhow::Error) -> PgWireError + Send + Sync + 'static {
@@ -3195,7 +3203,7 @@ impl ExtendedQueryHandler for Backend {
         let name = message.name.clone().unwrap_or_else(|| pgwire::api::DEFAULT_NAME.to_owned());
         self.stored.store(true, std::sync::atomic::Ordering::Relaxed); // (a Bind's portal is of a statement a Parse stored)
         let mut message = message;
-        let read = match self.in_language(self.language(), &message.query) { // (its `$1`s are placeholders in the language's grammar too)
+        let read = match self.in_language(self.language(), &message.query).await { // (its `$1`s are placeholders in the language's grammar too)
             Ok(read) => self.noted(&message.query, self.takes_statement(client, message.name.as_deref(), &read)).await.map(|()| read),
             refused => refused,
         };

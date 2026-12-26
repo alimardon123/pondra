@@ -8,4 +8,4 @@ fn chores() -> Extension {
         .job("idle", "1 day", "nothing to do", || Ok(vec![]))
 }
 
-pondra_extension::export_with_jobs!(chores);
+pondra_extension::export_all!(chores);

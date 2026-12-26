@@ -602,6 +602,10 @@ impl Backend {
         if crate::text::control(q).is_some() || crate::set::is(q) || !crate::parsed::refuses(q) {
             return None;
         }
+        // (a clause reads the text into Pondra's SQL: where its reading changes it, the text is no syntax error, and the run reads it)
+        if matches!(self.in_language(self.language(), q).await, Ok(read) if read != q) {
+            return None;
+        }
         let refused = crate::parsed::pondra(q).err()?;
         let reads = is_query(q) || crate::statement::writes_rows(q);
         if !reads && !refused.to_string().contains("Expected: an SQL statement") || session_command(q).is_some() || Copy::of(q).is_some() {
@@ -655,7 +659,7 @@ impl Backend {
                 b.begins(*next < statements.len()); // (what they write lands together, at their end; a lone one's as it always has)
             }
             let one = Box::pin(async {
-                let read = &self.in_language(self.language(), q)?; // (each read in the language the session has when it comes to it: a SET language before it counts)
+                let read = &self.in_language(self.language(), q).await?; // (each read in the language the session has when it comes to it: a SET language before it counts)
                 let out = match (Copy::of(read), self.names_portal(client, read)) {
                     (Some(Ok(c)), _) if !c.to => Box::pin(self.copy_from(client, read, c)).await,
                     (_, Some((cmd, portal))) => Box::pin(self.by_name(client, cmd, &portal)).await,

@@ -98,6 +98,10 @@ pub struct Installed {
     /// The jobs it adds, as its `describe()` said (P3): each is a task of the extension's, run as its role (`ext_jobs`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<JobAdded>,
+    /// The clauses it adds, as its `describe()` said (P1): each a word a statement may carry, which its part rewrites into
+    /// Pondra's SQL (`clauses`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clauses: Vec<ClauseAdded>,
 }
 
 /// One of an extension's settings: its name (a lower-case word, set under the extension's: `h3.resolution`), the type its
@@ -167,6 +171,15 @@ pub struct StatementAdded {
 pub struct JobAdded {
     pub name: String,
     pub every: String,
+    #[serde(default)]
+    pub about: String,
+}
+
+/// A clause an installed extension adds (P1): its word (one upper-case word, as a statement's keyword is spelled), and one line
+/// on it. Its part rewrites the statements that carry the word into Pondra's SQL (`clauses::read`).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct ClauseAdded {
+    pub word: String,
     #[serde(default)]
     pub about: String,
 }
@@ -295,13 +308,13 @@ fn read_sql(sql: &str) -> Option<Ask> {
     if !matches!(crate::text::head(sql).as_str(), "install" | "force" | "load" | "uninstall") {
         return None;
     }
-    read(&crate::text::tokens(sql)?.toks)
+    ask_read(&crate::text::tokens(sql)?.toks)
 }
 
 /// The statement the tokens are, or None when they are not one of these: `[FORCE] INSTALL name [FROM repo | 'file or URL']
 /// [VERSION 'v'] [WITH (key = 'value', …)]`, `LOAD name`, `UNINSTALL [IF EXISTS] name`. The name is a word, bare or quoted,
 /// or a string.
-fn read(tokens: &[Token]) -> Option<Ask> {
+fn ask_read(tokens: &[Token]) -> Option<Ask> {
     let mut words: Vec<&Token> = tokens.iter().filter(|t| !matches!(t, Token::Whitespace(_) | Token::EOF)).collect();
     if matches!(words.last(), Some(Token::SemiColon)) {
         words.pop();
@@ -517,6 +530,9 @@ pub struct Host {
     /// An installed extension's job (P3), run as its role: asked for its SQL, which is carried out as the role, under the run's
     /// id (`runs::attempt`). Its answer is the job's; `{}` means nothing to do.
     pub job: for<'a> fn(&'a crate::app::App, &'a str, &'a str, &'a crate::routines::Who, Option<String>) -> futures::future::BoxFuture<'a, Result<crate::answer::Answer>>,
+    /// An installed extension's clause (P1), answered as a pure function of the statement's text (`ext_host::clause`): the
+    /// part's answer, its text as `clauses::read` checked it.
+    pub clause: for<'a> fn(&'a Lake, &'a str, &'a Installed, &'a str, &'a str, Vec<u32>) -> futures::future::BoxFuture<'a, Result<String>>,
 }
 
 /// The registry's extension host: one, or none.
@@ -629,7 +645,7 @@ pub(crate) fn no_host() -> String {
 /// extension's or another installed one's does, or another's begin as they do: the core's statements are read first, and a
 /// later release's words win (`statements::taken_by`).
 #[cfg(feature = "wasm-host")]
-pub(crate) async fn clash(lake: &Lake, name: &str, functions: &[Described], kinds: &[KindAdded], statements: &[StatementAdded], formats: &[FormatAdded]) -> Result<()> {
+pub(crate) async fn clash(lake: &Lake, name: &str, functions: &[Described], kinds: &[KindAdded], statements: &[StatementAdded], formats: &[FormatAdded], clauses: &[ClauseAdded]) -> Result<()> {
     let state = lake.session().state();
     let routines = crate::routines::listed(lake).await?;
     let others = listed(lake).await?;
@@ -667,6 +683,21 @@ pub(crate) async fn clash(lake: &Lake, name: &str, functions: &[Described], kind
         }
         if let Some((other, _)) = others().find(|(_, r)| r.statements.iter().any(|o| begins(&o.words, &s.words))) {
             return Err(coded("42710", format!("{name}'s statement {}: the extension {other} has a statement that begins so", s.words.join(" "))));
+        }
+    }
+    // (a clause's word is none of SQL's or Pondra's (`clauses::reserved`), nor a statement's leading word, a function's name, nor
+    // another installed extension's clause or statement: a clause is found in any statement, so two can't both claim one)
+    for c in clauses {
+        let w = c.word.as_str();
+        if let Some(why) = crate::clauses::reserved(w) {
+            return Err(coded("42710", format!("{name}'s clause {w}: {why}")));
+        }
+        let lower = w.to_ascii_lowercase();
+        if state.scalar_functions().contains_key(lower.as_str()) || state.table_functions().contains_key(lower.as_str()) || state.aggregate_functions().contains_key(lower.as_str()) {
+            return Err(coded("42710", format!("{name}'s clause {w}: a function {lower} is there already")));
+        }
+        if let Some((other, _)) = others().find(|(_, r)| r.clauses.iter().any(|o| o.word == w) || r.statements.iter().any(|s| s.words.first().is_some_and(|f| f == w))) {
+            return Err(coded("42710", format!("{name}'s clause {w}: the extension {other} has a clause or statement {w} already")));
         }
     }
     // (a file format's name, and `read_<name>`, are no built-in format's or read function's, nor a function's; its endings
@@ -731,12 +762,12 @@ pub async fn calls(lake: &Lake, sql: &str, which: impl Fn(&Installed, &Described
 pub async fn install(lake: &Lake, name: &str, record: Installed) -> Result<serde_json::Value> {
     the_file(lake, name, &record).await?;
     #[cfg(feature = "wasm-host")]
-    clash(lake, name, &record.functions, &record.kinds, &record.statements, &record.file_formats).await?;
+    clash(lake, name, &record.functions, &record.kinds, &record.statements, &record.file_formats, &record.clauses).await?;
     let have = lake.cat.get::<Installed>(&key(name)).await?;
     // (its jobs' tasks and role, as they are to be: a role that went missing is made again, so "unchanged" needs none)
     let jobs = crate::ext_jobs::made(lake, name, &record, have.as_ref()).await?;
     if let Some(have) = &have {
-        if have.sha256 == record.sha256 && have.requires == record.requires && have.jobs == record.jobs && jobs.is_empty() {
+        if have.sha256 == record.sha256 && have.requires == record.requires && have.jobs == record.jobs && have.clauses == record.clauses && jobs.is_empty() {
             return Ok(serde_json::json!({"extension": name, "unchanged": true, "notice": format!("{name} is unchanged: the same file is installed ({})", have.version)}));
         }
     }
@@ -856,10 +887,18 @@ pub fn files(catalog: &std::collections::BTreeMap<String, bytes::Bytes>) -> Vec<
 }
 
 /// The installed extensions as the catalog last read them, with the catalog version they were read at: one lake, one entry
-/// (`listed`).
+/// (`listed`), and the words of their clauses (`clauses`), picked out as they are read, since every statement asks for those.
 #[cfg(feature = "lake")]
 #[derive(Default)]
-pub struct Listed(crate::lake_state::ByVersion<Arc<Vec<(String, Installed)>>>);
+pub struct Listed(crate::lake_state::ByVersion<Arc<Read>>);
+
+/// What `Listed` keeps.
+#[cfg(feature = "lake")]
+pub(crate) struct Read {
+    pub all: Vec<(String, Installed)>,
+    /// Each clause's word and the place in `all` of its extension; a word Pondra takes itself now is left out (`clauses::reserved`).
+    pub clauses: Vec<(String, usize)>,
+}
 
 #[cfg(feature = "lake")]
 impl crate::lake_state::LakeState for Listed {
@@ -871,9 +910,18 @@ impl crate::lake_state::LakeState for Listed {
 /// The installed extensions with their records, by name: read again only after a commit, as `routines::listed` is (every
 /// query asks, some twice).
 #[cfg(feature = "lake")]
-pub async fn listed(lake: &Lake) -> Result<Vec<(String, Installed)>> {
+pub async fn listed(lake: &Lake) -> Result<Vec<(String, Installed)>> { Ok(read(lake).await?.all.clone()) }
+
+/// `listed`, shared rather than copied, with the clauses' words.
+#[cfg(feature = "lake")]
+pub(crate) async fn read(lake: &Lake) -> Result<Arc<Read>> {
     let seen = lake.state::<Listed>()?;
-    Ok(seen.0.get(lake.cat.version(), || async { Ok(Arc::new(lake.cat.scan::<Installed>("xt/", "xt0").await?.into_iter().map(|(k, v)| (k["xt/".len()..].to_string(), v)).collect())) }).await?.to_vec())
+    seen.0.get(lake.cat.version(), || async {
+        let all: Vec<(String, Installed)> = lake.cat.scan::<Installed>("xt/", "xt0").await?.into_iter().map(|(k, v)| (k["xt/".len()..].to_string(), v)).collect();
+        let words = all.iter().enumerate().flat_map(|(i, (_, r))| r.clauses.iter().map(move |c| (c.word.clone(), i)));
+        let clauses = words.filter(|(w, _)| crate::clauses::reserved(w).is_none()).collect();
+        Ok(Arc::new(Read { all, clauses }))
+    }).await
 }
 
 /// `SET <extension>.<name> = value` (`pondra:settings`, step 15-4), where `n`'s first part names one of the lake's installed
@@ -950,6 +998,7 @@ pub static INSTALLED_EXTENSIONS: crate::registry::BuiltIn = crate::registry::Bui
         // (only those it calls, even where it asks for every function: loading a part is not free, `functions`)
         sets.mentioned("installed", |lake, ctx, calls| Box::pin(async move { functions(lake, ctx, &|n| calls.names(ctx, n)).await }));
         r.section_mut::<crate::lake_state::Registered>().add::<Listed>();
+        r.section_mut::<crate::lake_state::Registered>().add::<crate::clauses::Answers>(); // (the answers the installed extensions' clauses gave, by text: `clauses::read`)
         r.section_mut::<crate::objects::Listers>().add(&EXTENSIONS);
         let lists = r.section_mut::<crate::lists::Mores>();
         lists.add(crate::lists::More { list: "kinds", rows: kind_rows });
@@ -969,7 +1018,7 @@ const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "
 #[cfg(feature = "lake")]
 fn last_listed(lake: &dyn std::any::Any) -> Vec<(String, Installed)> {
     let Some(seen) = lake.downcast_ref::<Lake>().and_then(|l| l.state::<Listed>().ok()) else { return vec![] };
-    seen.0.last().map(|all| all.to_vec()).unwrap_or_default()
+    seen.0.last().map(|read| read.all.clone()).unwrap_or_default()
 }
 
 /// `pondra.settings`' rows for the lake's installed extensions' settings, in its columns (`settings::rows`): each by its
@@ -1016,6 +1065,11 @@ fn statement_rows(lake: &dyn std::any::Any) -> Vec<serde_json::Value> {
             let words: Vec<&str> = s.words.iter().map(String::as_str).collect();
             let shadowed = crate::statements::taken_by(&words).map(|by| format!("shadowed: {} has a statement that begins so, read first", if by == crate::statements::CORE { "Pondra" } else { by }));
             out.push(serde_json::json!({"statement": s.words.join(" "), "extension": name, "about": s.about, "right": "what it names", "needs": [], "refused": shadowed, "example": null, "code": null}));
+        }
+        // (a clause is listed as a statement with its word among the words: `… SESSIONIZE …`; one that Pondra now takes is shadowed)
+        for c in &r.clauses {
+            let refused = crate::clauses::reserved(&c.word).map(|why| format!("shadowed: {why}, so the clause is not read"));
+            out.push(serde_json::json!({"statement": format!("… {} …", c.word), "extension": name, "about": c.about, "right": "what it names", "needs": [], "refused": refused, "example": null, "code": null}));
         }
     }
     out

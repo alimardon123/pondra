@@ -144,8 +144,30 @@ world extension-with-jobs {
 }
 
 /// The extension with table functions and jobs both (P3): what a part that adds jobs and tables exports. The kit's
-/// `export_with_jobs!` makes it; a part with no jobs exports the worlds above, and no `job`.
+/// `export_all!` makes it, as it does the next world too; a part with no jobs exports the worlds above, and no `job`.
 world extension-with-tables-and-jobs {
   include extension-with-tables;
   export job: func(name: string) -> result<string, string>;
+}
+
+/// An extension that adds clauses (P1): `describe` names each, `"clauses": [{"word": "SESSIONIZE", "about": "…"}]`, one
+/// upper-case word a statement may carry anywhere Pondra's SQL is read (`FROM t SESSIONIZE BY user GAP '30 minutes'`). A
+/// host reads a statement with one of the words as the extension's clause says: after the session's language, before the
+/// statement runs. A host calls an extension by this world only when `describe` names a clause.
+world extension-with-clauses {
+  include extension;
+
+  /// Rewrites the statement `text` at the places `at` gives, where `word` is a clause of this extension's. `at` is the byte
+  /// offsets of the word in `text`, each outside strings, comments and quoted names, so a part needs no tokenizer to find
+  /// its word. The answer is the whole statement in Pondra's SQL, or `text` as it was when the word is no clause here (a
+  /// column named so). An error is the statement's refusal, in the extension's words.
+  export clause: func(word: string, text: string, at: list<u32>) -> result<string, string>;
+}
+
+/// The extension with table functions, jobs and clauses (P1, P3): what a part that adds any of them exports, from the kit's
+/// `export_all!`. Its missing jobs and clauses are answered "has no …" by the kit, and a host asks for the worlds above by
+/// what `describe` names.
+world extension-with-all {
+  include extension-with-tables-and-jobs;
+  export clause: func(word: string, text: string, at: list<u32>) -> result<string, string>;
 }
