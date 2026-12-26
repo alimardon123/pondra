@@ -241,6 +241,7 @@ json_rows engine
 keys_below engine
 kept_keys engine
 left_out engine
+row_keys engine
 keys_first engine
 best_pages engine
 same_names engine
@@ -263,6 +264,7 @@ layout engine
 learned engine
 log_rows engine
 newest engine
+combined engine
 links engine
 lineage engine
 column_lineage engine

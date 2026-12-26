@@ -241,6 +241,7 @@ mod keys_below;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (as `narrow`: the scan it asks is the lake's)
 mod kept_keys;
 mod left_out;
+mod row_keys;
 mod keys_first;
 mod best_pages;
 mod same_names;
@@ -339,6 +340,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod learned;
 #[cfg(feature = "lake")] mod log_rows;
 #[cfg(feature = "lake")] mod newest;
+#[cfg(feature = "lake")] mod combined;
 #[cfg(feature = "lake")] mod usage; // (`pondra.usage`: each table's and view's statements from the history, step 12)
 #[cfg(feature = "lake")] mod read_by; // (who read a column lately: Q4, a protected database's DROP or RENAME COLUMN waits for them, step 12)
 #[cfg(feature = "lake")] mod table_metrics; // (`pondra.table_metrics`: each table's versions as its files tell them, step 12)

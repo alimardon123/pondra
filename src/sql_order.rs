@@ -384,14 +384,16 @@ fn rewritten(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 }
 
 /// `max` or `min` of a value that has keys, under its own name (`EXTREMES`).
-fn extreme(name: &str, x: Option<&Expr>, schema: &DFSchema) -> Option<Arc<AggregateUDF>> {
+fn extreme(name: &str, x: Option<&Expr>, schema: &DFSchema) -> Option<Arc<AggregateUDF>> { extreme_of(name, &*field(x?, schema)?) }
+
+/// The same of a column's values, for a plan no analyzer sees (`combined`).
+pub(crate) fn extreme_of(name: &str, of: &Field) -> Option<Arc<AggregateUDF>> {
     let at = match name {
         "max" => 0,
         "min" => 1,
         _ => return None,
     };
-    let of = field(x?, schema)?;
-    keyed(&of).then(|| if jsonb_order::is(&of) { JSONB_EXTREMES[at].clone() } else { EXTREMES[at].clone() })
+    keyed(of).then(|| if jsonb_order::is(of) { JSONB_EXTREMES[at].clone() } else { EXTREMES[at].clone() })
 }
 
 /// Whether a GROUP BY's key `g`, or one of a ROLLUP's, a CUBE's or a GROUPING SETS's, needs a key of ours to group by.

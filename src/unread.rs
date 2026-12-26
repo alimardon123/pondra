@@ -215,15 +215,18 @@ pub(crate) fn asked(plan: &Arc<dyn ExecutionPlan>, column: usize, join: &Asks) -
 pub(crate) fn asked(_: &Arc<dyn ExecutionPlan>, _: usize, _: &Asks) -> Option<Arc<dyn ExecutionPlan>> { None }
 
 /// `plan` as a scan of hot columns that leaves out the rows whose key, its `column`, is one of `out` (`left_out`); None for
-/// another step.
+/// another step, or a column that isn't looked up by its number (the join's own may be a wider one, cast from it).
 #[cfg(feature = "lake")]
-pub(crate) fn leaving(plan: &Arc<dyn ExecutionPlan>, column: usize, out: &Arc<LeftOut>) -> Option<Arc<dyn ExecutionPlan>> { crate::hot::leaving(plan, column, out) }
+pub(crate) fn leaving(plan: &Arc<dyn ExecutionPlan>, column: usize, out: &Arc<LeftOut>) -> Option<Arc<dyn ExecutionPlan>> {
+    let number = plan.schema().fields().get(column).is_some_and(|f| crate::kept_keys::told(f.data_type()));
+    if number { crate::hot::leaving(plan, &[column], out) } else { None }
+}
 #[cfg(not(feature = "lake"))]
 pub(crate) fn leaving(_: &Arc<dyn ExecutionPlan>, _: usize, _: &Arc<LeftOut>) -> Option<Arc<dyn ExecutionPlan>> { None }
 
 /// `plan` where it is a scan that does so.
 #[cfg(feature = "lake")]
-pub(crate) fn leaves(plan: &Arc<dyn ExecutionPlan>, column: usize, out: &Arc<LeftOut>) -> Option<Arc<dyn ExecutionPlan>> { crate::hot::leaves(plan, column, out).then(|| plan.clone()) }
+pub(crate) fn leaves(plan: &Arc<dyn ExecutionPlan>, column: usize, out: &Arc<LeftOut>) -> Option<Arc<dyn ExecutionPlan>> { crate::hot::leaves(plan, &[column], out).then(|| plan.clone()) }
 #[cfg(not(feature = "lake"))]
 pub(crate) fn leaves(_: &Arc<dyn ExecutionPlan>, _: usize, _: &Arc<LeftOut>) -> Option<Arc<dyn ExecutionPlan>> { None }
 

@@ -357,8 +357,8 @@ impl Tail {
         out.into_iter().unzip()
     }
 
-    /// Of its first `upto` rows, which are the newest of their `key`, a column's place, and their keys (`newest::Replaced`).
-    pub(crate) fn newest(&self, key: usize, upto: usize) -> Result<(datafusion::arrow::buffer::BooleanBuffer, Arc<crate::left_out::Keys>)> {
+    /// Of its first `upto` rows, which are the newest of their `key`, some columns' places, and their keys (`newest::Replaced`).
+    pub(crate) fn newest(&self, key: &[usize], upto: usize) -> Result<(datafusion::arrow::buffer::BooleanBuffer, crate::left_out::KeySet)> {
         self.replaced.newest(&self.rows, self.ends.last().map_or(0, |e| e.1), key, upto)
     }
 
@@ -1524,6 +1524,14 @@ async fn view_body(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<Tab
     };
     if !meta.key.is_empty() && meta.merge.is_empty() && meta.order.is_none() {
         return upsert_view(lake, ctx, name, &meta, facts, upto, scope).await; // (by event time: every source's rows grouped by key, below)
+    }
+    if let Some(facts) = facts.clone().filter(|_| !meta.merge.is_empty()) {
+        let (aux, rows) = (lake.session(), crate::newest::Newest::of(lake, name, &meta.reading(), facts, upto).await?);
+        let current = live_frame(&meta, aux.read_table(Arc::new(crate::combined::Combined::of(rows, &aux)?))?)?;
+        return match &meta.finish {
+            None => Ok(current.into_view()),
+            Some(f) => crate::finish::finished(&aux, current, f).await,
+        };
     }
     if let Some(facts) = facts {
         let logged = mostly_logged(lake, name, &meta, &facts, upto).await?;

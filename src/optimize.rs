@@ -3826,6 +3826,17 @@ fn kept(s: &Size, conds: &[&Expr]) -> f64 {
     share(s, &conds.iter().map(|e| cond(e)).collect::<Vec<_>>())
 }
 
+/// About the share of a table's rows that `filters` keep, by what `stats` know of its columns, those of `schema`.
+pub(crate) fn filters_keep(filters: &[Expr], schema: &datafusion::arrow::datatypes::Schema, stats: &datafusion::common::Statistics) -> f64 {
+    struct Named<'a>(&'a datafusion::arrow::datatypes::Schema, &'a datafusion::common::Statistics);
+    impl Facts<String> for Named<'_> {
+        fn rows(&self) -> u64 { Facts::<usize>::rows(self.1) }
+        fn distinct(&self, k: &String) -> Option<u64> { self.1.distinct(&self.0.index_of(k).ok()?) }
+        fn span(&self, k: &String) -> Option<(f64, f64)> { self.1.span(&self.0.index_of(k).ok()?) }
+    }
+    share(&Named(schema, stats), &filters.iter().flat_map(split_conjunction).map(cond).collect::<Vec<_>>())
+}
+
 /// A logical plan's condition as the estimates count it.
 fn cond(e: &Expr) -> Cond<String> {
     fn literal(e: &Expr) -> Option<f64> {

@@ -227,13 +227,16 @@ impl Held {
     /// The i-th batch of the columns `projection` names (indexes into `columns`), as they are held.
     pub(crate) fn batch(&self, projection: &[usize], i: usize) -> Unread { Unread { cells: projection.iter().map(|&c| self.columns[c].cell(i)).collect(), rows: self.rows[i] } }
 
-    /// The same, without the rows left out by their key (`left_out`), a column of the file's each.
-    fn rest(&self, projection: &[usize], i: usize, out: &[(usize, Arc<LeftOut>)]) -> datafusion::error::Result<Unread> {
+    /// The same, without the rows left out by their key (`left_out`), some columns of the file's each.
+    fn rest(&self, projection: &[usize], i: usize, out: &[Leaves]) -> datafusion::error::Result<Unread> {
         let mut b = self.batch(projection, i);
-        b.cells.extend(out.iter().map(|&(c, _)| self.columns[c].cell(i)));
-        for (at, (c, out)) in out.iter().enumerate() {
-            let stay = out.scanned(&b.cells[projection.len() + at], self.columns[*c].ends(i))?;
+        b.cells.extend(out.iter().flat_map(|(key, _)| key.iter()).map(|&c| self.columns[c].cell(i)));
+        let mut at = projection.len();
+        for (key, out) in out {
+            let ends = if let [c] = key[..] { self.columns[c].ends(i) } else { None };
+            let stay = out.scanned(&mut b.cells[at..at + key.len()], ends)?;
             b = b.kept(stay, None)?;
+            at += key.len();
         }
         b.cells.truncate(projection.len());
         Ok(b)
@@ -1392,6 +1395,9 @@ fn gated(plan: Arc<dyn ExecutionPlan>, gate: &Arc<Gate>) -> datafusion::error::R
     Ok(plan.data)
 }
 
+/// The rows a scan leaves out of a file, by some of its columns: a key's.
+type Leaves = (Arc<[usize]>, Arc<LeftOut>);
+
 /// The hot batches of a scan, as DataFusion's memory source reads them (the same partitions in the same order, and
 /// the same EXPLAIN text), skipping each batch the scan's filters rule out by its ranges. The filters stay above (rows
 /// are filtered there): here they only skip batches, as a Parquet scan skips row groups. A dynamic filter (a join's
@@ -1426,9 +1432,9 @@ struct HotSource {
     ran: datafusion::physical_plan::metrics::ExecutionPlanMetricsSet,
     /// The keys of joins above it that it looks its rows up by, which drops them (`kept_keys::KeysInScan`).
     keys: Arc<Vec<Arc<KeptKeys>>>,
-    /// Of each file, by a column of the scan's, the keys whose rows it leaves out: a join's above it, which it does for it, or those
-    /// of the files' newer rows (`left_out`). None: of no file any.
-    out: Arc<Vec<Vec<(usize, Arc<LeftOut>)>>>,
+    /// Of each file, by a key's columns, the scan's, the keys whose rows it leaves out: a join's above it, which it does for it, or
+    /// those of the files' newer rows (`left_out`). None: of no file any.
+    out: Arc<Vec<Vec<Leaves>>>,
 }
 
 impl HotSource {
@@ -1541,6 +1547,12 @@ impl HotSource {
         (!waits.is_empty()).then(|| Box::pin(async move { futures::future::try_join_all(waits).await.map(drop) }) as _)
     }
 
+    /// Which of the source's columns those of the scan at `places` are.
+    fn columns_of(&self, places: &[usize]) -> Option<Arc<[usize]>> {
+        let columns = self.projection_indices();
+        places.iter().map(|&c| columns.get(c).copied()).collect()
+    }
+
     /// The scan's columns the source reads: its projection, or all of them.
     fn projection_indices(&self) -> Vec<usize> {
         self.projection.clone().unwrap_or_else(|| (0..self.schema.fields().len()).collect())
@@ -1585,7 +1597,7 @@ pub(crate) fn identity(source: &dyn DataSource) -> Option<String> {
     let held: Vec<Vec<usize>> = s.files.iter().map(|f| columns.iter().filter_map(|&c| f.columns.get(c)).map(|c| Arc::as_ptr(c) as usize).collect()).collect();
     let predicate = s.predicate.as_ref().map(|p| p.to_string());
     let keys: Vec<usize> = s.keys.iter().map(|k| Arc::as_ptr(k) as usize).collect(); // (what they drop is their joins')
-    let out: Vec<Vec<(usize, usize)>> = s.out.iter().map(|f| f.iter().map(|(c, o)| (*c, Arc::as_ptr(o) as usize)).collect()).collect();
+    let out: Vec<Vec<(&[usize], usize)>> = s.out.iter().map(|f| f.iter().map(|(key, o)| (&key[..], Arc::as_ptr(o) as usize)).collect()).collect();
     Some(format!("hot {held:?} {:?} {:?} {predicate:?} {keys:?} {out:?}", s.parts, s.fetch))
 }
 
@@ -1626,22 +1638,18 @@ fn source(plan: &Arc<dyn ExecutionPlan>) -> Option<&HotSource> { plan.downcast_r
 /// Whether `plan` is a hot scan.
 pub(crate) fn holds(plan: &Arc<dyn ExecutionPlan>) -> bool { source(plan).is_some() }
 
-/// `plan` as a hot scan that leaves out the rows whose `column` is one of `out`; None for another step, or a column that isn't
-/// looked up by its number (the join's own may be a wider one, cast from it).
-pub(crate) fn leaving(plan: &Arc<dyn ExecutionPlan>, column: usize, out: &Arc<LeftOut>) -> Option<Arc<dyn ExecutionPlan>> {
+/// `plan` as a hot scan that leaves out the rows whose `key`, some of its columns, is one of `out`; None for another step.
+pub(crate) fn leaving(plan: &Arc<dyn ExecutionPlan>, key: &[usize], out: &Arc<LeftOut>) -> Option<Arc<dyn ExecutionPlan>> {
     let s = source(plan).filter(|s| s.fetch.is_none())?;
-    let column = *s.projection_indices().get(column)?;
-    if !crate::kept_keys::told(s.schema.field(column).data_type()) {
-        return None;
-    }
-    let of = |file: usize| s.out.get(file).into_iter().flatten().cloned().chain([(column, out.clone())]).collect();
+    let key: Arc<[usize]> = s.columns_of(key)?;
+    let of = |file: usize| s.out.get(file).into_iter().flatten().cloned().chain([(key.clone(), out.clone())]).collect();
     Some(DataSourceExec::from_data_source(HotSource { out: Arc::new((0..s.files.len()).map(of).collect()), stats: stats_for(s.parts.len()), ..s.clone() }))
 }
 
 /// Whether `plan` is one.
-pub(crate) fn leaves(plan: &Arc<dyn ExecutionPlan>, column: usize, out: &Arc<LeftOut>) -> bool {
+pub(crate) fn leaves(plan: &Arc<dyn ExecutionPlan>, key: &[usize], out: &Arc<LeftOut>) -> bool {
     let s = source(plan).filter(|s| s.fetch.is_none() && s.out.len() == s.files.len());
-    s.is_some_and(|s| s.projection_indices().get(column).is_some_and(|column| s.out.iter().all(|f| f.iter().any(|(c, of)| c == column && Arc::ptr_eq(of, out)))))
+    s.is_some_and(|s| s.columns_of(key).is_some_and(|key| s.out.iter().all(|f| f.iter().any(|(of, o)| *of == key && Arc::ptr_eq(o, out)))))
 }
 
 /// What is waited for before a hot scan's rows are read (`HotSource::ready`); None for another step, or with nothing to wait for.
@@ -1764,8 +1772,7 @@ impl DataSource for HotSource {
             datafusion::physical_plan::DisplayFormatType::Default | datafusion::physical_plan::DisplayFormatType::Verbose => {
                 let sizes: Vec<usize> = self.parts.iter().map(|p| p.len()).collect();
                 let limit = self.fetch.map_or(String::new(), |n| format!(", fetch={n}"));
-                let newer = self.out.iter().flatten().map(|(_, out)| out.sets()).max().filter(|sets| *sets > 0);
-                let newer = newer.map_or(String::new(), |sets| format!(", newer={sets}"));
+                let newer = self.out.iter().flatten().map(|(_, out)| out.said()).max().unwrap_or_default();
                 write!(f, "partitions={}, partition_sizes={sizes:?}{newer}{limit}", sizes.len())
             }
             datafusion::physical_plan::DisplayFormatType::TreeRender => {

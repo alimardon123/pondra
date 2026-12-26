@@ -37,13 +37,21 @@ pub fn reads_parts(sql: &str) -> bool { sql.contains("\"parts:") }
 /// How a merge table's partial rows of a column add up, by its merge kind (`TableMeta::merge`): `col` is the column as the SQL
 /// names it, `t` its Arrow type. One rule for a read of the table (`query::latest_sql`) and a measure read over its parts (M8c).
 pub fn merged(kind: &str, col: &str, t: &str) -> String {
-    match kind {
-        "count" => format!("sum({col})"), // (partial counts add up)
+    match merges(kind) {
         // (a DECIMAL's partial sums add up in the type the table keeps: DataFusion's sum of them is ten digits wider,
         // so a view's sum would take its type, and its average its places, from how many files it has)
         "sum" if t.starts_with("Decimal") => format!("arrow_cast(sum({col}), '{t}')"),
         f => format!("{f}({col})"),
     }
+}
+
+/// The aggregate that combines partial rows of a merge kind.
+pub(crate) fn merges(kind: &str) -> &str { if kind == "count" { "sum" } else { kind } } // (partial counts add up)
+
+/// Does that aggregate give a column of type `t` in the type the table keeps? (An INT's sum is a BIGINT, a REAL's a DOUBLE.)
+pub(crate) fn merges_as_kept(kind: &str, t: &DataType) -> bool {
+    let narrow = || t.is_integer() && !matches!(t, DataType::Int64 | DataType::UInt64) || matches!(t, DataType::Float16 | DataType::Float32 | DataType::Boolean);
+    merges(kind) != "sum" || !narrow()
 }
 
 /// A GROUP BY query, split in two: `partial`, a GROUP BY of counts, sums, mins, maxes and moments,

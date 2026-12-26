@@ -26,6 +26,7 @@ use crate::in_turn::Kept;
 use crate::kept_keys::{below, column, numbers, told};
 use crate::narrow::Base;
 use crate::nested_rows::ForAll;
+use crate::row_keys::{self, RowKeys};
 use crate::shown::{Runs, ShownExec};
 use crate::unread::{Cell, Unread};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions};
@@ -57,43 +58,80 @@ use std::sync::{Arc, OnceLock};
 /// them out shares them with it), or those of `of`.
 #[derive(Debug, Default)]
 pub(crate) struct LeftOut {
-    keys: OnceLock<Vec<Arc<Keys>>>,
+    keys: OnceLock<Vec<KeySet>>,
     off: AtomicBool, // (its scan leaves nothing out any more: the join above does)
     of: Vec<KeysOf>,
+    takes: Takes,
+}
+
+/// Which rows a scan told keys to leave out gives.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(crate) enum Takes {
+    /// Those of no such key; one with no key is one: a NULL meets nothing.
+    #[default]
+    Rest,
+    /// Those of no such key that have one, where a NULL is a key as any other (a GROUP BY's).
+    Apart,
+    /// The others: those of such a key, and those with none.
+    Theirs,
+}
+
+/// Some rows' keys: whole numbers or dates, or any others, of one column or several.
+#[derive(Debug, Clone)]
+pub(crate) enum KeySet {
+    Numbers(Arc<Keys>),
+    Rows(Arc<RowKeys>),
+}
+
+impl KeySet {
+    /// May any lie there? (Only of whole numbers is it known.)
+    pub(crate) fn any_between(&self, ends: Option<(i64, i64)>) -> bool {
+        match (self, ends) {
+            (KeySet::Numbers(keys), Some(ends)) => !keys.between(ends).is_empty(),
+            _ => true,
+        }
+    }
+
+    fn numbers(&self) -> Option<&Keys> { if let KeySet::Numbers(keys) = self { Some(keys) } else { None } }
 }
 
 /// The keys of some rows, for all that leave them out.
 #[derive(Debug, Clone)]
 pub(crate) enum KeysOf {
-    Known(Arc<Keys>),
+    Known(KeySet),
     Read(Arc<KeysRead>),
 }
 
-/// The keys a plan's one column holds, read once as the first scan that leaves them out runs.
+/// The keys a plan's rows are, read once as the first scan that leaves them out runs.
 #[derive(Debug)]
 pub(crate) struct KeysRead {
     plan: Arc<dyn ExecutionPlan>,
-    keys: ForAll<Arc<Keys>>,
+    keys: ForAll<KeySet>,
 }
 
 impl KeysRead {
     pub(crate) fn of(plan: Arc<dyn ExecutionPlan>) -> KeysOf { KeysOf::Read(Arc::new(KeysRead { plan, keys: ForAll::default() })) }
 
-    fn get(&self, ctx: &Arc<TaskContext>) -> impl Future<Output = Result<Arc<Keys>>> + Send + 'static {
+    fn get(&self, ctx: &Arc<TaskContext>) -> impl Future<Output = Result<KeySet>> + Send + 'static {
         let (plan, ctx) = (self.plan.clone(), ctx.clone());
         self.keys.get(move || async move {
             let room = MemoryConsumer::new("KeysLeftOut").register(ctx.memory_pool());
-            // (a page has no thread but its own, and no runtime)
-            let mut rows = match tokio::runtime::Handle::try_current().is_err() {
-                true => crate::in_task::stream(plan, ctx)?,
-                false => datafusion::physical_plan::execute_stream(plan, ctx)?,
-            };
-            let mut keys = vec![];
+            let number = row_keys::is_number(plan.schema().fields().iter().map(|f| f.data_type()));
+            let mut rows = crate::in_task::rows(plan, ctx)?;
+            let (mut keys, mut batches, mut size) = (vec![], vec![], RecordBatchMemoryCounter::new());
             while let Some(b) = rows.try_next().await? {
-                room.try_grow(b.num_rows() * 8)?;
-                keys.extend(whole(b.column(0))?.into_iter().flatten());
+                if number {
+                    room.try_grow(b.num_rows() * 8)?;
+                    keys.extend(whole(b.column(0))?.into_iter().flatten());
+                } else if b.num_rows() > 0 {
+                    room.try_grow(size.count_batch(&b) + b.num_rows() * RowKeys::BYTES)?;
+                    batches.push(b.columns().to_vec());
+                }
             }
-            Ok(Arc::new(Keys::new(keys, Some(room))?))
+            Ok(match number {
+                true => KeySet::Numbers(Arc::new(Keys::new(keys, Some(room))?)),
+                false => KeySet::Rows(Arc::new(RowKeys::of(batches, Some(room))?)),
+            })
         }.boxed())
     }
 }
@@ -152,9 +190,6 @@ impl Keys {
     /// These and `more`.
     pub(crate) fn and(&self, more: Vec<i64>) -> Result<Keys> { Keys::new([&self.least_first[..], &more[..]].concat(), None) }
 
-    /// Whether any lies there.
-    pub(crate) fn any_between(&self, ends: (i64, i64)) -> bool { !self.between(ends).is_empty() }
-
     /// Those of them from the one of `ends` to the other.
     fn between(&self, ends: (i64, i64)) -> &[i64] {
         let all = &self.least_first;
@@ -167,12 +202,13 @@ impl PartialEq<Vec<i64>> for Keys {
     fn eq(&self, all: &Vec<i64>) -> bool { self.least_first == *all }
 }
 
-/// The rows of a batch that stay: none of a key of `sets`. `held` are their keys less `less`; `ends`: the least and greatest, where known.
-fn rest<T: Copy + Ord + Into<i64>>(sets: &[Arc<Keys>], held: &[T], less: i64, nulls: Option<&NullBuffer>, ends: Option<(i64, i64)>) -> Kept {
+/// The rows of a batch that stay: those `takes` says of the keys of `sets`. `held` are their keys less `less`; `ends`: the least and
+/// greatest, where known.
+fn rest<T: Copy + Ord + Into<i64>>(sets: &[KeySet], held: &[T], less: i64, nulls: Option<&NullBuffer>, ends: Option<(i64, i64)>, takes: Takes) -> Kept {
     let key = |of: T| Into::<i64>::into(of).wrapping_add(less); // (a null's slot holds any number)
     let Some(ends) = ends.or_else(|| Some((key(*held.iter().min()?), key(*held.iter().max()?)))) else { return Kept::All };
     let (mut stay, mut in_order) = (vec![], None);
-    for keys in sets {
+    for keys in sets.iter().filter_map(KeySet::numbers) {
         let own = keys.between(ends);
         if own.is_empty() {
             continue;
@@ -206,14 +242,37 @@ fn rest<T: Copy + Ord + Into<i64>>(sets: &[Arc<Keys>], held: &[T], less: i64, nu
             }
         }
     }
-    if stay.is_empty() {
-        return Kept::All;
+    let stay = (!stay.is_empty()).then(|| BooleanBuffer::new(stay.into(), 0, held.len()));
+    let stay = match (stay, nulls, takes) {
+        (None, None, _) | (None, _, Takes::Rest) => None,
+        (Some(stay), None, _) => Some(stay),
+        (Some(stay), Some(nulls), Takes::Rest) => Some(&stay | &!nulls.inner()),
+        (Some(stay), Some(nulls), _) => Some(&stay & nulls.inner()),
+        (None, Some(nulls), _) => Some(nulls.inner().clone()),
+    };
+    match (stay, takes) {
+        (None, Takes::Theirs) => Kept::At(Vec::<u32>::new().into()),
+        (Some(stay), Takes::Theirs) => Kept::of(!&stay),
+        (Some(stay), _) if stay.count_set_bits() < held.len() => Kept::of(stay),
+        _ => Kept::All,
     }
-    let mut stay = BooleanBuffer::new(stay.into(), 0, held.len());
-    if let Some(nulls) = nulls {
-        stay = &stay | &!nulls.inner();
+}
+
+/// The same by keys that are no numbers, `key` a batch's columns of them.
+fn others(sets: &[KeySet], key: &[ArrayRef], takes: Takes) -> Result<Kept> {
+    let hashes = row_keys::hashes(key)?;
+    let mut met = vec![0u64; hashes.len().div_ceil(64)];
+    for set in sets {
+        let KeySet::Rows(keys) = set else { return internal_err!("rows whose key is no number are left out by numbers") };
+        keys.met(key, &hashes, takes != Takes::Rest)?.into_iter().for_each(|(row, _)| met[row as usize / 64] |= 1 << (row % 64));
     }
-    if stay.count_set_bits() == held.len() { Kept::All } else { Kept::of(stay) }
+    let none = met.iter().all(|word| *word == 0);
+    let met = BooleanBuffer::new(met.into(), 0, hashes.len());
+    Ok(match takes {
+        Takes::Theirs => Kept::of(met),
+        _ if none => Kept::All,
+        _ => Kept::of(!&met),
+    })
 }
 
 /// Takes from `stay`, a bit a row, the rows of `held` that `maybe` (1 or 0) and then `is` say are to go.
@@ -249,8 +308,17 @@ impl LeftOut {
         out
     }
 
-    /// How many reads the keys it finds out itself are of.
-    pub(crate) fn sets(&self) -> usize { self.of.len() }
+    /// The same keys, for a scan that gives the rows `takes` says.
+    pub(crate) fn taking(self, takes: Takes) -> LeftOut { LeftOut { takes, ..self } }
+
+    /// What a plan says of it: how many reads the keys it finds out itself are of, and which rows are given.
+    pub(crate) fn said(&self) -> String {
+        match (self.of.len(), self.takes) {
+            (0, _) => String::new(),
+            (sets, Takes::Theirs) => format!(", shared={sets}"),
+            (sets, _) => format!(", newer={sets}"),
+        }
+    }
 
     /// Has a read of the keys failed?
     pub(crate) fn failed(&self) -> bool { self.of.iter().any(|k| matches!(k, KeysOf::Read(read) if read.keys.failed())) }
@@ -273,24 +341,31 @@ impl LeftOut {
 
     /// The rows of a batch that stay, for a scan: all of them where a join above leaves them out, which told no keys or whose scan
     /// this is no more (`rest`).
-    pub(crate) fn scanned(&self, key: &Cell, ends: Option<(i64, i64)>) -> Result<Kept> {
+    pub(crate) fn scanned(&self, key: &mut [Cell], ends: Option<(i64, i64)>) -> Result<Kept> {
         if self.off() || self.of.is_empty() && self.keys.get().is_none() { Ok(Kept::All) } else { self.rest(key, ends) }
     }
 
-    /// The rows of a batch that stay, by `key`, its key's column as it is held; `ends`: its least and greatest key, where known.
-    fn rest(&self, key: &Cell, ends: Option<(i64, i64)>) -> Result<Kept> {
+    /// The rows of a batch that stay, by `key`, its key's columns as they are held; `ends`: a number's least and greatest, where known.
+    fn rest(&self, key: &mut [Cell], ends: Option<(i64, i64)>) -> Result<Kept> {
         let Some(keys) = self.keys.get() else { return internal_err!("rows are left out by keys that weren't read") };
+        let [key] = key else { return others(keys, &wide(key)?, self.takes) };
+        if matches!(keys.first(), Some(KeySet::Rows(_))) {
+            return others(keys, &wide(std::slice::from_mut(key))?, self.takes);
+        }
         let less = match key.from {
             Base::Itself => 0,
             Base::Least(least) => least as i64,
             Base::Counts { .. } => return internal_err!("a key held as a count of steps"),
         };
         let held = key.array.to_data();
-        Ok(numbers!(held, |all| rest(keys, &all[..key.array.len()], less, held.nulls(), ends), return internal_err!("a key of the type {}", key.of)))
+        Ok(numbers!(held, |all| rest(keys, &all[..key.array.len()], less, held.nulls(), ends, self.takes), return internal_err!("a key of the type {}", key.of)))
     }
 
     fn off(&self) -> bool { self.off.load(Relaxed) }
 }
+
+/// A key's columns as a query reads them.
+fn wide(key: &mut [Cell]) -> Result<Vec<ArrayRef>> { key.iter_mut().map(|c| c.read(None)).collect() }
 
 /// The build side of such a join, read once for all its copies.
 #[derive(Debug)]
@@ -402,7 +477,7 @@ impl Without {
                 let mine = read.keys.iter().filter(|(_, b, i)| counts.as_ref().is_none_or(|c| c[*b as usize].value(*i as usize)));
                 let keys = mine.map(|(k, ..)| *k).collect();
                 let room = MemoryConsumer::new("KeysLeftOut").register(&pool);
-                _ = out.keys.set(vec![Arc::new(Keys::new(keys, Some(room))?)]); // (a copy of the join may have: the same)
+                _ = out.keys.set(vec![KeySet::Numbers(Arc::new(Keys::new(keys, Some(room))?))]); // (a copy of the join may have: the same)
             }
             Ok(())
         }.boxed())
@@ -474,8 +549,8 @@ impl Runs for Without {
             };
             Ok::<_, datafusion::common::DataFusionError>(rows.map(move |b| {
                 let _time = time.elapsed_compute().timer();
-                let b = Unread::from(b?);
-                let kept = if scans && !out.off() { Kept::All } else { out.rest(&b.cells[key], None)? }; // (a scan that stopped meanwhile: the rest are left out here)
+                let mut b = Unread::from(b?);
+                let kept = if scans && !out.off() { Kept::All } else { out.rest(&mut b.cells[key..=key], None)? }; // (a scan that stopped meanwhile: the rest are left out here)
                 let b = b.kept(kept, columns.as_deref())?.whole(&to)?;
                 time.record_output(b.num_rows());
                 Ok(b)
@@ -539,7 +614,7 @@ mod tests {
     /// The keys, as a join told them.
     fn out(keys: &[i64]) -> LeftOut {
         // (as two sets of them, which overlap)
-        let set = |keys: &[i64]| KeysOf::Known(Arc::new(Keys::new(keys.to_vec(), None).unwrap()));
+        let set = |keys: &[i64]| KeysOf::Known(KeySet::Numbers(Arc::new(Keys::new(keys.to_vec(), None).unwrap())));
         LeftOut::of(vec![set(&keys[..keys.len() * 2 / 3]), set(&keys[keys.len() / 3..])])
     }
 
@@ -552,7 +627,8 @@ mod tests {
     }
 
     /// Of a batch in order, in no order, with nulls and with a key on many rows, held wide or narrow, in each type, those rows
-    /// stay whose key isn't one of the keys, whether or not the batch's ends are known.
+    /// stay whose key isn't one of the keys, whether or not the batch's ends are known; and where a NULL is a key as any other,
+    /// those that have one, and all the others.
     #[test]
     fn the_rows_that_stay_are_those_of_no_key() {
         let orders: [(&str, Vec<Option<i64>>); 6] = [
@@ -572,13 +648,19 @@ mod tests {
                 Arc::new(Date32Array::from_iter(rows.iter().map(|k| k.map(|k| k as i32)))),
             ];
             for keys in &sets {
-                let want: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].is_none_or(|k| !keys.contains(&k))).collect();
-                let out = out(keys);
+                let asked: [(Takes, &dyn Fn(Option<i64>) -> bool); 3] = [
+                    (Takes::Rest, &|k| k.is_none_or(|k| !keys.contains(&k))),
+                    (Takes::Apart, &|k| k.is_some_and(|k| !keys.contains(&k))),
+                    (Takes::Theirs, &|k| k.is_none_or(|k| keys.contains(&k))),
+                ];
+                let asked = asked.map(|(takes, stays)| (out(keys).taking(takes), (0..rows.len()).filter(|&i| stays(rows[i])).collect::<Vec<_>>()));
                 let known = rows.iter().flatten().fold(None, |ends: Option<(i64, i64)>, &k| Some(ends.map_or((k, k), |(a, b)| (a.min(k), b.max(k)))));
                 for a in &arrays {
                     for (cell, ends) in [(Cell::from(a.clone()), None), (Cell::from(a.clone()), known), (held(a.clone()), None), (held(a.clone()), known)] {
-                        let got = picked(out.rest(&cell, ends).unwrap(), rows.len());
-                        assert_eq!(got, want, "{order}, {} as {}, keys {:?}, ends {ends:?}", a.data_type(), cell.array.data_type(), &keys[..keys.len().min(8)]);
+                        for (out, want) in &asked {
+                            let got = picked(out.rest(&mut [cell.clone()], ends).unwrap(), rows.len());
+                            assert_eq!(got, *want, "{order}, {} as {}, {:?} of keys {:?}, ends {ends:?}", a.data_type(), cell.array.data_type(), out.takes, &keys[..keys.len().min(8)]);
+                        }
                     }
                 }
             }

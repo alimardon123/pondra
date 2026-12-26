@@ -100,8 +100,12 @@ impl OptimizerRule for KeyedByJoin {
             return Ok(Transformed::no(plan));
         }
         let source = datafusion::datasource::source_as_provider(&scan.source)?;
-        let Some(rows) = source.downcast_ref::<crate::newest::Newest>() else { return Ok(Transformed::no(plan)) };
-        let Some(rows) = rows.by_join().map_err(|e| DataFusionError::External(e.into()))? else { return Ok(Transformed::no(plan)) };
+        let rows = match (source.downcast_ref::<crate::newest::Newest>(), source.downcast_ref::<crate::combined::Combined>()) {
+            (Some(rows), _) => rows.by_join(),
+            (_, Some(rows)) => rows.by_query(),
+            _ => Ok(None),
+        };
+        let Some(rows) = rows.map_err(|e| DataFusionError::External(e.into()))? else { return Ok(Transformed::no(plan)) };
         let from = rows.schema().clone();
         let columns = scan.projected_schema.iter().map(|(q, f)| {
             let (of, _) = from.qualified_field_with_unqualified_name(f.name())?;
