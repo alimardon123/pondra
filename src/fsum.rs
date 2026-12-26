@@ -66,8 +66,13 @@ pub(crate) fn total(hi: f64, lo: f64) -> f64 {
 }
 
 /// DataFusion's `sum`, and its signature with a BOOLEAN taken as an integer: 1 where it is true, 0 where it is false.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq)]
 struct ExactSum(Sum, Signature);
+
+/// Nothing: `new` makes each alike, and a signature is long to hash, for every expression with a sum in it.
+impl std::hash::Hash for ExactSum {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
 
 impl ExactSum {
     /// `sum` as DataFusion has it, plus one more signature: a BOOLEAN is coerced to BIGINT, so `sum` of it is how many

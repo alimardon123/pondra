@@ -762,6 +762,7 @@ mod tests {
             ("SELECT arrow_cast(s, 'BinaryView') x, l, approx_distinct(a), max(s) FROM t GROUP BY 1, 2 ORDER BY 1, 2", 1),
             ("SELECT a, s, count(*), sum(m) FROM t GROUP BY a, s ORDER BY a, s", 1),
             ("SELECT l, a % 300 k, count(*) FROM t WHERE n IS NOT NULL GROUP BY 1, 2 ORDER BY 1, 2", 1),
+            ("SELECT s, n, b, sum(a) FROM t WHERE n = 2 GROUP BY 1, 2, 3 ORDER BY 1, 2, 3", 1), // (one value of `n` in every row: no order)
             ("SELECT s, count(DISTINCT a) FROM t GROUP BY s ORDER BY s", 2),
             ("SELECT n, count(*) FROM t GROUP BY n ORDER BY n", 0),
             ("SELECT o, count(*) FROM t GROUP BY o ORDER BY o", 0),

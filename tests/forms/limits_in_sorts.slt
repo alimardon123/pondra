@@ -1,0 +1,85 @@
+# A LIMIT over a sort is the sort's own (ADR-157): what reads the rows above it reads those rows and no others, also where two
+# limits leave none. The answers are Postgres 16's.
+
+statement ok
+CREATE TABLE lis (a bigint, b text)
+
+statement ok
+INSERT INTO lis VALUES (1, 'x'), (2, 'y'), (3, 'x'), (4, 'y'), (5, 'x'), (6, 'y'), (7, 'x'), (8, 'y')
+
+# Two limits that leave no row, and one
+query IT
+SELECT * FROM (SELECT * FROM lis ORDER BY a LIMIT 5) t LIMIT 5 OFFSET 5
+----
+
+query IT
+SELECT * FROM (SELECT * FROM lis ORDER BY a LIMIT 5) t LIMIT 5 OFFSET 4
+----
+5 x
+
+query I
+SELECT count(*) FROM lis WHERE EXISTS (SELECT 1 FROM (SELECT a FROM lis ORDER BY a LIMIT 5) t LIMIT 5 OFFSET 5)
+----
+0
+
+query I
+SELECT count(*) FROM lis WHERE NOT EXISTS (SELECT a FROM lis ORDER BY a LIMIT 0)
+----
+8
+
+query I
+SELECT (SELECT a FROM (SELECT a FROM lis ORDER BY a DESC LIMIT 3) t LIMIT 1 OFFSET 3)
+----
+NULL
+
+# A filter, a grouping and a join read the limited rows alone
+query I
+SELECT count(*) FROM (SELECT * FROM lis ORDER BY a DESC LIMIT 3) t WHERE b = 'x'
+----
+1
+
+query TI rowsort
+SELECT b, sum(a) FROM (SELECT * FROM lis ORDER BY a LIMIT 3) t GROUP BY b
+----
+x 4
+y 2
+
+query II rowsort
+SELECT l.a, r.a FROM lis l JOIN (SELECT a, b FROM lis ORDER BY a LIMIT 2) r ON l.b = r.b WHERE l.a > 5
+----
+6 2
+7 1
+8 2
+
+query I rowsort
+SELECT a FROM lis WHERE a IN (SELECT a FROM lis ORDER BY a DESC LIMIT 2)
+----
+7
+8
+
+query I rowsort
+SELECT a FROM lis WHERE a NOT IN (SELECT a FROM lis ORDER BY a DESC LIMIT 6)
+----
+1
+2
+
+query I
+SELECT (SELECT a FROM lis ORDER BY a DESC LIMIT 1)
+----
+8
+
+# The row a subquery takes for each row outside
+query II rowsort
+SELECT o.a, (SELECT i.a FROM lis i WHERE i.b = o.b ORDER BY i.a DESC LIMIT 1) FROM lis o WHERE o.a < 3
+----
+1 7
+2 8
+
+query I rowsort
+(SELECT a FROM lis ORDER BY a LIMIT 1) UNION ALL (SELECT a FROM lis ORDER BY a DESC LIMIT 1)
+----
+1
+8
+
+statement ok
+DROP TABLE lis

@@ -166,6 +166,7 @@ fn some(plan: &LogicalPlan) -> bool {
         LogicalPlan::EmptyRelation(r) => r.produce_one_row,
         LogicalPlan::Values(v) => !v.values.is_empty(),
         LogicalPlan::Limit(l) => matches!(l.get_skip_type(), Ok(SkipType::Literal(0))) && matches!(l.get_fetch_type(), Ok(FetchType::Literal(None | Some(1..)))) && some(&l.input),
+        LogicalPlan::Sort(s) if s.fetch == Some(0) => false,
         LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::Sort(_) | LogicalPlan::Window(_) | LogicalPlan::Distinct(_) => plan.inputs().into_iter().all(some),
         _ => false,
     }
@@ -176,6 +177,7 @@ pub(crate) fn single(plan: &LogicalPlan) -> bool {
     match plan {
         LogicalPlan::Aggregate(a) => one_group(a, false),
         LogicalPlan::Limit(l) => matches!(l.get_fetch_type(), Ok(FetchType::Literal(Some(0 | 1)))) || single(&l.input),
+        LogicalPlan::Sort(s) if matches!(s.fetch, Some(0 | 1)) => true, // (a LIMIT over a sort is the sort's own)
         LogicalPlan::EmptyRelation(_) => true,
         LogicalPlan::Values(v) => v.values.len() <= 1,
         LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::Sort(_) | LogicalPlan::Window(_) | LogicalPlan::Distinct(_) => plan.inputs().into_iter().all(single),

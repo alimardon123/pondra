@@ -2320,7 +2320,29 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(post, looked(Arc::new(crate::reuse::Reuse))); // (before the joins' dynamic filters come down, which a held copy takes none of: `reuse::keyed`)
     rules.push(looked(Arc::new(crate::kept_keys::KeysInScan::default()))); // (last: nothing after it moves a join or a scan)
     rules.push(looked(Arc::new(crate::reuse::Onces))); // (last of all: a WITH query held for its uses is no other rule's to change)
+    for r in rules.iter_mut().filter(|r| matches!(r.name(), "join_selection" | "EnsureRequirements" | "shared_builds")) {
+        *r = Arc::new(KeptCounts(r.clone()));
+    }
     rules
+}
+
+/// A rule that asks step after step what rows its inputs give: each answer is worked out once while the rule runs, not
+/// down to the scans again for every step above them.
+#[derive(Debug)]
+struct KeptCounts(Arc<dyn PhysicalOptimizerRule + Send + Sync>);
+
+impl PhysicalOptimizerRule for KeptCounts {
+    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        datafusion::physical_plan::statistics::kept(|| self.0.optimize(plan, config))
+    }
+
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn schema_check(&self) -> bool {
+        self.0.schema_check()
+    }
 }
 
 /// DataFusion's `ProjectionPushdown`, but not over a projection right above a filter that already
@@ -3063,7 +3085,10 @@ impl OptimizerRule for SemiJoinDown {
         // Any other set goes down only onto the smaller side: a table it filters before the joins
         // read it (TPC-DS q58's one week of dates: 0.8 s, DuckDB 0.05 s), not the big one whose rows
         // the joins above cut first.
-        let reduced = any_own_step(set, &mut |p| matches!(p, LogicalPlan::Aggregate(_) | LogicalPlan::Limit(_)));
+        let reduced = any_own_step(set, &mut |p| match p {
+            LogicalPlan::Sort(s) => s.fetch.is_some(), // (a LIMIT over a sort is the sort's own)
+            p => matches!(p, LogicalPlan::Aggregate(_) | LogicalPlan::Limit(_)),
+        });
         // (a side its keys cut to fewer rows than the other side's: as many of its rows as the keys are a share of its
         // values; the most values of a column it is matched on, a key's rows matching one value of each. Keys of a table
         // and its filters alone, whose rows `size` counts by the filters' share: a join's or a grouping's rows it guesses,
@@ -3977,6 +4002,13 @@ mod tests {
         let two = options_in("datafusion.execution.time_zone = Asia/Karachi, x.y=a=b,,nothing");
         assert_eq!(two, [("datafusion.execution.time_zone".to_string(), "Asia/Karachi".to_string()), ("x.y".into(), "a=b".into())]);
         assert!(options_in("").is_empty());
+    }
+
+    /// The three rules that ask each step for its inputs' rows keep the answers while they run (`KeptCounts`).
+    #[test]
+    fn the_rules_that_count_keep_their_counts() {
+        let kept = physical_rules().into_iter().filter(|r| format!("{r:?}").starts_with("KeptCounts(")).map(|r| r.name().to_string()).collect::<Vec<_>>();
+        assert_eq!(kept, ["join_selection", "shared_builds", "EnsureRequirements"]);
     }
 
     /// A time's text given its seconds (`Seconds`) leaves its column the name that text gave it: an answer with no name of its
