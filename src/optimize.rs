@@ -3908,7 +3908,7 @@ fn cond(e: &Expr) -> Cond<String> {
 }
 
 /// A value as a number on its column's own scale (dates in days, times in seconds), for spans.
-fn number(v: &datafusion::common::ScalarValue) -> Option<f64> {
+pub(crate) fn number(v: &datafusion::common::ScalarValue) -> Option<f64> {
     use datafusion::common::ScalarValue as V;
     Some(match v {
         V::Int8(Some(x)) => *x as f64,

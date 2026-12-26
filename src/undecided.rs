@@ -26,7 +26,7 @@ use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_plan::PhysicalExpr;
 use crate::balanced;
 use crate::in_turn::trues;
-use crate::optimize::any_value;
+use crate::optimize::{any_value, number};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -117,23 +117,56 @@ pub(crate) fn may_fail(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
         Some(b) => match b.op() {
             Eq | NotEq | Lt | LtEq | Gt | GtEq | IsDistinctFrom | IsNotDistinctFrom | And | Or => false,
             Divide | Modulo => !divides(b.right()),
-            Plus | Minus | Multiply => !roomy([e, b.left(), b.right()], schema),
+            Plus | Minus | Multiply => !fits(e, schema),
             _ => true,
         },
         None => match e.downcast_ref::<CastExpr>() {
             Some(c) => !c.expr().data_type(schema).is_ok_and(|from| answers(&from, c.cast_type())),
-            None if crate::divide::sides(e).is_some_and(|(a, b)| b.downcast_ref::<Literal>().is_some_and(|b| not_zero(b.value())) && roomy([e, a, b], schema)) => false,
+            None if crate::divide::sides(e).is_some() => !fits(e, schema),
             None => !(e.is::<Column>() || e.is::<Literal>() || e.is::<IsNullExpr>() || e.is::<IsNotNullExpr>() || e.is::<ScalarSubqueryExpr>() || crate::one_row::or_null_of(e) || e.is::<NotExpr>() || e.is::<InListExpr>() || e.is::<LikeExpr>() || e.is::<CaseExpr>() || e.is::<TryCastExpr>()),
         },
     };
     any_value(e, &mut |e| itself(e))
 }
 
-/// Whether the type of a DECIMAL's sum, difference, product or quotient has room for every one of its two sides' values: each has the
-/// digits its values need, unless they were more than the 38 there are.
-fn roomy(all: [&Arc<dyn PhysicalExpr>; 3], schema: &Schema) -> bool { all.iter().all(|e| matches!(e.data_type(schema), Ok(DataType::Decimal128(p, _)) if p < 38)) }
+/// Whether a sum, a difference, a product or a DECIMAL's quotient has room in its type whatever its columns hold: `price * (1 - discount)`
+/// has, a sum of two BIGINTs hasn't.
+fn fits(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
+    let room = e.data_type(schema).ok().and_then(|t| room(&t));
+    size(e, schema, 32).zip(room).is_some_and(|(size, room)| size < room * 0.999) // (a double is only near)
+}
 
-fn not_zero(v: &ScalarValue) -> bool { matches!(v, ScalarValue::Decimal128(Some(v), ..) if *v != 0) }
+/// What the values of a type of signed whole numbers or DECIMALs are all smaller than, their signs aside.
+fn room(t: &DataType) -> Option<f64> {
+    use DataType::*;
+    match t {
+        Int8 | Int16 | Int32 | Int64 => Some(2f64.powi(t.primitive_width()? as i32 * 8 - 1)),
+        Decimal128(digits, places) => Some(10f64.powi(i32::from(*digits) - i32::from(*places))),
+        _ => None,
+    }
+}
+
+/// How big a whole number or a DECIMAL of `e` may be, its sign aside, by its columns' types and its constants; None where that isn't known,
+/// or it is a sum of more than `deep` steps.
+fn size(e: &Arc<dyn PhysicalExpr>, schema: &Schema, deep: usize) -> Option<f64> {
+    let deep = deep.checked_sub(1)?;
+    let (of, constant) = (|e| size(e, schema, deep), |e: &Arc<dyn PhysicalExpr>| number(e.downcast_ref::<Literal>()?.value()).map(f64::abs));
+    let most = room(&e.data_type(schema).ok()?)?;
+    if let Some(b) = e.downcast_ref::<BinaryExpr>() {
+        return match b.op() {
+            Operator::Plus | Operator::Minus => Some(of(b.left())? + of(b.right())?),
+            Operator::Multiply => Some(of(b.left())? * of(b.right())?),
+            _ => Some(most),
+        };
+    }
+    if let Some((a, b)) = crate::divide::sides(e) {
+        return Some(of(a)? / constant(b).filter(|b| *b > 0.0)?);
+    }
+    match e.downcast_ref::<CastExpr>() {
+        Some(c) if crate::casts::widens(&c.expr().data_type(schema).ok()?, c.cast_type()) => of(c.expr()),
+        _ => Some(constant(e).unwrap_or(most)),
+    }
+}
 
 /// Whether any whole number is divided by `e`: a constant that is neither 0 nor -1 (the least number has no negation).
 fn divides(e: &Arc<dyn PhysicalExpr>) -> bool {
@@ -296,28 +329,36 @@ mod tests {
         Ok(())
     }
 
-    /// A DECIMAL's sum, product or quotient by a number has room for every value, but for one whose digits were cut to 38 and one by 0.
+    /// A DECIMAL's sum, product or quotient by a number has room for every value, but for one whose digits were cut to 38 and one by 0; so
+    /// has one of numbers cast to a wider type.
     #[test]
     fn a_decimals_sum_doesnt_fail() -> Result<()> {
         use datafusion::arrow::datatypes::Field;
-        let schema = Schema::new(vec![Field::new("d", DataType::Decimal128(7, 2), true), Field::new("n", DataType::Int64, true)]);
+        let schema = Schema::new(vec![Field::new("d", DataType::Decimal128(7, 2), true), Field::new("n", DataType::Int64, true), Field::new("long", DataType::Decimal128(15, 2), true), Field::new("few", DataType::Int32, true)]);
         let (d, n) = (|| col("d", &schema).unwrap(), || col("n", &schema).unwrap());
+        let (long, few) = (|| col("long", &schema).unwrap(), || col("few", &schema).unwrap());
+        let wide = || cast(few(), &schema, DataType::Int64).unwrap();
         let over = |a, b| Arc::new(datafusion::physical_expr::ScalarFunctionExpr::try_new(Arc::clone(&crate::divide::DIVIDE), vec![a, b], &schema, Default::default()).unwrap()) as Arc<dyn PhysicalExpr>;
         let number = |v: i128| lit(ScalarValue::Decimal128(Some(v), 20, 0));
         let sum = || op(op(d(), Operator::Minus, d()), Operator::Plus, op(d(), Operator::Multiply, d()));
         let product = || op(sum(), Operator::Multiply, op(sum(), Operator::Multiply, sum()));
         for (e, fails) in [
             (sum(), false),
+            (op(long(), Operator::Multiply, op(number(1), Operator::Minus, long())), false),
+            (op(long(), Operator::Multiply, op(long(), Operator::Multiply, long())), true),
             (over(sum(), number(2)), false),
             (over(sum(), number(0)), true),
             (over(sum(), d()), true),
             (product(), true),
             (op(n(), Operator::Plus, n()), true),
+            (op(few(), Operator::Plus, few()), true),
+            (op(wide(), Operator::Multiply, wide()), false),
+            (op(wide(), Operator::Plus, op(wide(), Operator::Multiply, wide())), false),
+            (op(n(), Operator::Plus, lit(1_i64)), true),
+            (op(wide(), Operator::Plus, lit(i64::MAX)), true),
         ] {
             assert_eq!(may_fail(&e, &schema), fails, "{e}");
         }
-        let widest = sum().data_type(&schema)?;
-        assert!(matches!(widest, DataType::Decimal128(p, _) if p < 38) && matches!(product().data_type(&schema)?, DataType::Decimal128(38, _)), "{widest}");
         Ok(())
     }
 
