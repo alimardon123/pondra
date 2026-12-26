@@ -42,8 +42,8 @@ use crate::joins::hash_join::stream::{
 };
 use crate::joins::join_hash_map::{JoinHashMapU32, JoinHashMapU64, PackedRows};
 use crate::joins::utils::{
-    OnceAsync, OnceFut, asymmetric_join_output_partitioning, reorder_output_after_swap,
-    swap_join_projection, update_hash,
+    OnceAsync, OnceFut, asymmetric_join_output_partitioning, matchable_join_keys,
+    reorder_output_after_swap, swap_join_projection, update_hash,
 };
 use crate::joins::{JoinOn, JoinOnRef, PartitionMode, SharedBitmapBuilder};
 use crate::metrics::{Count, MetricBuilder, MetricCategory};
@@ -70,7 +70,7 @@ use crate::{
     metrics::{ExecutionPlanMetricsSet, MetricsSet},
 };
 
-use arrow::array::{ArrayRef, BooleanBufferBuilder};
+use arrow::array::{Array, ArrayRef, BooleanBufferBuilder, UInt64Array};
 use arrow::compute::concat_batches;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
@@ -202,6 +202,8 @@ pub(super) struct JoinLeftData {
     values: Vec<ArrayRef>,
     /// Shared bitmap builder for visited left indices
     visited_indices_bitmap: SharedBitmapBuilder,
+    /// The build rows with a key to match that aren't visited yet
+    unvisited: AtomicUsize,
     /// Counter of running probe-threads, potentially
     /// able to update `visited_indices_bitmap`
     probe_threads_counter: AtomicUsize,
@@ -260,6 +262,26 @@ impl JoinLeftData {
     /// returns a reference to the visited indices bitmap
     pub(super) fn visited_indices_bitmap(&self) -> &SharedBitmapBuilder {
         &self.visited_indices_bitmap
+    }
+
+    /// Marks these build rows, joined to a probe row, as visited
+    pub(super) fn visit(&self, rows: &UInt64Array) {
+        debug_assert_eq!(rows.null_count(), 0);
+        let mut bitmap = self.visited_indices_bitmap.lock();
+        let bits = bitmap.as_slice_mut();
+        let mut new = 0;
+        for &row in rows.values() {
+            let (byte, bit) = (&mut bits[row as usize / 8], 1u8 << (row % 8));
+            new += usize::from(*byte & bit == 0);
+            *byte |= bit;
+        }
+        self.unvisited.fetch_sub(new, Ordering::Relaxed);
+    }
+
+    /// Whether every build row that can match a probe row is visited: a join that
+    /// says of a build row only whether it was matched needs no more probe rows
+    pub(super) fn all_visited(&self) -> bool {
+        self.unvisited.load(Ordering::Relaxed) == 0
     }
 
     /// returns a reference to the InList values for filter pushdown
@@ -2383,6 +2405,9 @@ async fn collect_left_input(
         BooleanBufferBuilder::new(0)
     };
 
+    let unmatchable = matchable_join_keys(&left_values, null_equality)
+        .map_or(0, |valid| valid.null_count());
+
     let map = Arc::new(join_hash_map);
 
     let membership = if num_rows == 0 {
@@ -2420,6 +2445,7 @@ async fn collect_left_input(
         batch,
         values: left_values,
         visited_indices_bitmap: Mutex::new(visited_indices_bitmap),
+        unvisited: AtomicUsize::new(num_rows - unmatchable),
         probe_threads_counter: AtomicUsize::new(probe_threads_count),
         _reservation: reservation,
         bounds,
@@ -6462,6 +6488,58 @@ mod tests {
 
         dynamic_filter.wait_complete().await;
 
+        Ok(())
+    }
+
+    /// A join that says of a build row only whether it was matched reads its probe side
+    /// until each build row that can be has been, and no further: what comes after is an
+    /// error here. A row whose key is NULL matches none, so it isn't waited for; one that
+    /// no probe row matches is.
+    #[rstest]
+    #[tokio::test]
+    async fn a_join_of_marks_stops_once_all_are_matched(
+        #[values(true, false)] perfect: bool,
+        #[values(JoinType::LeftSemi, JoinType::LeftAnti, JoinType::LeftMark)]
+        join_type: JoinType,
+        #[values(false, true)] missing: bool,
+    ) -> Result<()> {
+        let keys = |last| vec![Some(4), Some(5), None, Some(5), last];
+        let left = build_table_two_cols(
+            ("a1", &vec![Some(1), Some(2), Some(3), Some(4), Some(5)]),
+            ("b1", &keys(if missing { Some(7) } else { Some(6) })),
+        );
+        let probe = |b: &Vec<i32>| build_table_i32(("a2", b), ("b2", b), ("c2", b));
+        let schema = probe(&vec![]).schema();
+        let on = vec![(
+            Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("b2", &schema)?) as _,
+        )];
+        let batches = vec![
+            Ok(probe(&vec![9, 5, 5])),
+            Ok(probe(&vec![6, 4, 6])),
+            exec_err!("read too far"),
+        ];
+        let right = Arc::new(
+            MockExec::new(batches, schema)
+                .with_use_task(false)
+                .with_unknown_statistics(),
+        );
+        let nulls = NullEquality::NullEqualsNothing;
+        let join = join(left, right, on, &join_type, nulls)?;
+        let stream = join.execute(0, prepare_task_ctx(8192, perfect))?;
+        let answer = common::collect(stream).await;
+        if missing {
+            let error = answer.expect_err("the row of 7 may have its match yet");
+            assert_contains!(error.to_string(), "read too far");
+            return Ok(());
+        }
+        let rows = answer?.iter().map(|b| b.num_rows()).sum::<usize>();
+        let wanted = match join_type {
+            JoinType::LeftSemi => 4,
+            JoinType::LeftAnti => 1,
+            _ => 5,
+        };
+        assert_eq!(rows, wanted);
         Ok(())
     }
 
