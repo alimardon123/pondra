@@ -6,6 +6,7 @@ install.ps1, download).
   package.py --bin target/x86_64-unknown-linux-gnu/dist/pondra --platform linux-x64 --out dist/
   package.py --bin … --lib PATH --launcher PATH …   # the library and the launcher from elsewhere
   package.py --npm-main --out dist/        # the `pondra` npm package itself (once, any platform)
+  package.py --npm-main --web web/pkg …    # with the engine for web pages in it, as a release carries it
 
 The library and the launcher are taken from beside the program (`cargo build --workspace` puts the
 three in one folder) unless --lib and --launcher name them. The wheel is what `pip install pondra`
@@ -17,7 +18,7 @@ esbuild's pattern: `pondra` holds the JavaScript client and depends, optionally,
 `pondra-<platform>` packages that each hold the launcher and the library side by side, so npm installs
 only the one that fits. No build tools beyond Python and npm.
 """
-import argparse, base64, concurrent.futures, hashlib, json, os, re, shutil, subprocess, sys, tarfile, tempfile, zipfile
+import argparse, base64, concurrent.futures, gzip, hashlib, json, os, re, shutil, subprocess, sys, tarfile, tempfile, zipfile
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 # platform -> (wheel tags, npm os, npm cpu)
@@ -141,9 +142,23 @@ def npm_platform(lib, launcher, platform, out):
         return npm_pack(d, out)
 
 
-def npm_main(out):
+def web_files(pkg, folder):
+    """The engine for a web page (tools/web_build.sh's web/pkg/), as js/page.js loads it: its module compressed, a third of
+    the size whatever server it is on, and the one file its glue names, since a bundler copies the files a page's code names."""
+    glue, name = open(os.path.join(pkg, "pondra_web.js"), encoding="utf-8").read(), "'pondra_web_bg.wasm'"
+    if name not in glue:
+        sys.exit(f"{pkg}/pondra_web.js names no {name}: wasm-bindgen writes it another way now")
+    with open(os.path.join(folder, "pondra_web.js"), "w", encoding="utf-8") as f:
+        f.write(glue.replace(name, "'pondra_web_bg.wasm.gz'"))
+    with open(os.path.join(pkg, "pondra_web_bg.wasm"), "rb") as f, open(os.path.join(folder, "pondra_web_bg.wasm.gz"), "wb") as gz:
+        gz.write(gzip.compress(f.read(), 9, mtime=0))
+
+
+def npm_main(out, web=None):
     with tempfile.TemporaryDirectory() as d:
         shutil.copytree(os.path.join(ROOT, "js"), d, dirs_exist_ok=True)
+        if web:
+            web_files(web, d)
         pkg = json.load(open(os.path.join(d, "package.json")))
         pkg["version"] = version()
         pkg["optionalDependencies"] = {f"pondra-{p}": version() for p in PLATFORMS}
@@ -159,6 +174,7 @@ if __name__ == "__main__":
     ap.add_argument("--lib", help="the built library (capi/: libpondra_lib.so, libpondra_lib.dylib, pondra_lib.dll), for the wheel and npm; beside --bin if not given")
     ap.add_argument("--launcher", help="the built launcher (launcher/: pondra-launcher), installed as `pondra` beside the library; beside --bin if not given")
     ap.add_argument("--platform", choices=PLATFORMS)
+    ap.add_argument("--web", help="with --npm-main: the folder of the engine for web pages (web/pkg), which the package then carries")
     ap.add_argument("--npm-main", action="store_true", help="also (or only) the `pondra` npm package")
     ap.add_argument("--out", default="dist")
     A = ap.parse_args()
@@ -171,7 +187,7 @@ if __name__ == "__main__":
         if missing:
             sys.exit(f"no {' or '.join(missing)}: the wheel and npm carry the library and its launcher (cargo build --workspace builds them)")
     makes = [lambda: wheel(A.lib, A.launcher, A.platform, A.out), lambda: npm_platform(A.lib, A.launcher, A.platform, A.out), lambda: archive(A.bin, A.platform, A.out)] if A.bin else []
-    makes += [lambda: npm_main(A.out)] if A.npm_main else []
+    makes += [lambda: npm_main(A.out, A.web)] if A.npm_main else []
     # (side by side: zlib lets go of the GIL as it compresses, and npm pack is a process of its own. One after
     # another they took 57 s of linux-x64's run, 10-26, before the suite could start)
     with concurrent.futures.ThreadPoolExecutor(max(len(makes), 1)) as pool:

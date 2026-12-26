@@ -353,7 +353,7 @@ def check_client(report, got, py_row, py_sql):
          "transaction rollback: the block's error comes back as it was thrown, and its insert is undone")
     same("routines", got.get("routines"), {"value": 42, "listed": True},
          "createFunction (SQL): twice(21) is 42, and routines() lists it")
-    same("procedure", got.get("procedure"), [5], "createProcedure (SQL): CALL add_row(5) wrote its row")
+    same("procedure", got.get("procedure"), [5, 6], "createProcedure (SQL): add_row called by position and by name wrote its rows")
     same("bigIntegers", got.get("bigIntegers"), {"ids": [3, "9007199254740993", "9007199254740992"], "inner": {"l": ["9007199254740993"], "s": 'a ",9007199254740993,', "n": 1},
          "byText": [{"v": 1}], "byBigInt": [{"v": 1}], "lookup": "9007199254740993", "liveFirst": [{"id": "9007199254740993"}],
          "watched": ["3", "9007199254740992", "9007199254740993"], "sent": {"n": "NaN", "i": "-Infinity", "b": True},
@@ -479,7 +479,7 @@ def start_check(port, report, tmp):
 
 def static_check(report):
     """No static import of a Node module in the client's files: a browser, Deno and Bun load them too."""
-    for name in ("index.js", "frame.js"):
+    for name in ("index.js", "body.js", "frame.js", "statements.js", "page.js"):
         with open(os.path.join(HERE, "..", "js", name), encoding="utf-8") as f:
             bad = re.findall(r'^(?:import|export)\b[^\n]*\bfrom\s+["\']node:[^\n]*$', f.read(), re.M)
         report.check(not bad, f"js/{name}: no static node: import (its Node modules load when a call needs them)" if not bad
