@@ -254,3 +254,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    entry, POST `/functions/{name}` and an apply's own statement clear it. `apply.rs` skips an attachment only when it is present and not waiting.
    Judged by `tools/environments_check.py`'s `waiting_check`: each of the four is refused with its words in a branch, works in its base, and works
    once bound; a stand-in server counts no request from the branch before binding.
+642. **An apply of a project with `[project] schemas` changes nothing outside them, at any door** (`protect::Fence`, `protect::outside`, ADR-163).
+   The fence is in the apply's `Scope`, so it goes where the scope goes: a procedure, a script, a test, a Python procedure's token. Every
+   statement is asked at `protect::door`, by names resolved as its own path resolves them, in matches with no `_` arm; a row door in
+   `rights::may_in`; a sequence as it moves (`seq::may_move`), on a leader for a follower too (`change::Asked::fence`); any other HTTP route
+   that changes something is refused whole. A fenced caller starts no other apply, test or approval. What isn't known is refused.
+   `cargo test --lib a_fence_holds_every_statement`, `the_door_asks_the_fence_of_who_sends`,
+   `a_fence_stays_on_its_scope_and_holds_at_the_row_doors`; `tools/project_check.py` (`fence_check`).
+643. **A task keeps the fence it was made with, whoever asks for a run** (`runs::Task::fence`, ADR-163). `protect::door` sets it from its
+   maker's scope over whatever the request says; `run_tick` and `values` hold each run to it, its Python's token too (`Who::lend`); a plan
+   makes a task again whose fence isn't what the project gives now. A node from before `format::FENCED` never opens such a lake.
+   `cargo test --lib a_tasks_fence_is_kept_and_signed`; `tools/project_check.py` (`fence_check`).

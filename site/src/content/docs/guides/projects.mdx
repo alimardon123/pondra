@@ -110,6 +110,7 @@ name = "shop"
 server = "https://pondra.acme.com"   # every database here is /db/<name>
 pondra = ">=0.90"                    # the Pondra versions this project needs (checked on every command)
 release = ["test", "prod"]            # the stages in order: each takes only what the stage before passed (ADR-136)
+schemas = ["sales", "web"]            # the only schemas its applies and tasks may change
 
 [env.prod]
 protected = true                     # its objects change only by an apply
@@ -414,6 +415,27 @@ lake |     false |           |
 
 A branch of a protected database isn't protected: `CREATE DATABASE dev CLONE prod` gives dev a database
 whose objects change as dev's own, and prod keeps its protection.
+
+## A project's own schemas
+
+When several projects share a database, `schemas` names the only ones this project changes:
+
+```toml
+[project]
+name = "sales"
+schemas = ["sales", "sales_raw"]
+```
+
+Its objects, migrations, seeds, tests and tasks, and every procedure they call, may read the whole database, and change
+only what is in those schemas (`public` too, only when it is listed). Anything else is refused, whoever applies:
+
+```
+permission denied: project sales works in sales, sales_raw ([project] schemas), so it may not change finance.t
+```
+
+The project may also make the roles, secrets and attachments it declares, and grant what is in its schemas. Users, shares,
+extensions and the database's own settings are an admin's. A plan refuses an object declared outside, and a schema that
+another project lists, before anything runs. Tasks made before you add the key are made again by the next apply.
 
 ## Release path
 

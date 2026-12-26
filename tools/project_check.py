@@ -35,7 +35,9 @@
 - the developer's day: `pondra ci init`: the workflow pondra-sales.yml, prod protected, ci_pr_sales, ci_test_sales and
   ci_prod_sales made with their grants and fresh tokens, GitHub's secrets and sales-test and sales-prod environments set
   through gh (a stand-in that logs its calls); a second run keeps the tokens, --rotate makes new ones; the same with no gh;
-  and a second project in a folder of this repository (finance: approval, its own workflow file, the old ci user named).
+  and a second project in a folder of this repository (finance: approval, its own workflow file, the old ci user named);
+- a project with `[project] schemas` (ADR-163) changes nothing outside them, by any statement, procedure, seed, test or task of its,
+  applied by an admin or an APPLY holder, on one node or through a follower (`fence_check`).
 
   project_check.py [--new target/release/pondra] [--work DIR] [--port 9790]
 
@@ -1271,6 +1273,228 @@ def limited_ci_check(bin, work, port, checks):
         server.wait(timeout=30)
 
 
+def fence_check(bin, work, port, checks):
+    """What a project with `[project] schemas` may change (ADR-163, invariants 642 and 643): sales and finance in one database, two
+    nodes, applied by an admin and by a user with APPLY. Whatever sales' files send at finance is refused in sales' name and leaves
+    finance's rows, objects, grants and sequence as they were; what they do in sales works; a task keeps its fence."""
+    root = os.path.join(work, "fence")
+    os.makedirs(root)
+    log = open(os.path.join(root, "server.log"), "w")
+    env = {**os.environ, "PONDRA_SECRET_KEY": "fence-check", "PYTHONPATH": os.path.join(HERE, "..", "python")}
+    nodes, ports = [], (port, port + 1)
+
+    def call(path, body, token="a-tok", at=0):
+        """(status, answer) of a POST."""
+        data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
+        req = urllib.request.Request(f"http://127.0.0.1:{ports[at]}{path}", data=data, headers={"authorization": f"Bearer {token}", "content-type": "text/plain" if isinstance(body, str) else "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                status, text = r.status, r.read().decode()
+        except urllib.error.HTTPError as e:
+            status, text = e.code, e.read().decode()
+        try:
+            return status, json.loads(text)
+        except ValueError:
+            return status, text
+
+    def q(sql, **how):
+        status, out = call("/sql", sql, **how)
+        if status != 200:
+            raise RuntimeError(f"{sql}: {out}")
+        return out
+
+    def until(f, want, secs=60):
+        deadline = time.time() + secs
+        while (got := f()) != want and time.time() < deadline:
+            time.sleep(0.2)
+        return got
+
+    def finance():
+        """All of finance, as an admin sees it."""
+        return [q(sql) for sql in (
+            "SELECT * FROM finance.t ORDER BY id", "SELECT * FROM finance.child ORDER BY id", "SELECT * FROM finance.v ORDER BY id",
+            "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'finance' ORDER BY 1",
+            "SELECT last_value FROM pg_sequences WHERE schemaname = 'finance'",
+            "SELECT grantee, privilege, on_kind, on_name FROM pondra.grants WHERE on_kind = 'database' OR on_name LIKE 'finance%' ORDER BY 1, 2, 3, 4",
+            "SELECT name FROM pondra.users ORDER BY 1")]
+
+    toml = '[project]\nname = "sales"\nschemas = ["sales", "sales_raw"]\n'
+    base = {
+        "objects/schemas.sql": "CREATE SCHEMA sales; CREATE SCHEMA sales_raw;",
+        "objects/tables.sql": "CREATE TABLE sales.t (id BIGINT PRIMARY KEY, a BIGINT);\nCREATE TABLE sales.parent (id BIGINT PRIMARY KEY);\nCREATE SEQUENCE sales.s;\n",
+    }
+
+    def apply(more=None, token="a-tok", verb="/apply", at=0, toml=toml, **ask):
+        return call(verb, {"files": {"pondra.toml": toml, **base, **(more or {})}, **ask}, token=token, at=at)
+
+    words = "project sales works in sales, sales_raw ([project] schemas), so it may not change "
+    python = "import json, os, urllib.request\n"
+    try:
+        for i, p in enumerate(ports):
+            nodes.append(subprocess.Popen([bin, "serve", "--dir", os.path.join(root, "lake"), "--addr", f"127.0.0.1:{p}", "--admin-token", "a-tok", "--python", sys.executable], env=env, stdout=log, stderr=log))
+            deadline = time.time() + 60
+            while True:
+                try:
+                    q("SELECT 1 AS a", at=i)
+                    break
+                except Exception:
+                    if time.time() > deadline:
+                        raise
+                    time.sleep(0.2)
+
+        # finance first, with its own key; then sales; then what of finance follows sales.
+        money = {"pondra.toml": '[project]\nname = "finance"\nschemas = ["finance"]\n', "objects/f.sql": "CREATE SCHEMA finance;\nCREATE TABLE finance.t (id BIGINT PRIMARY KEY, a BIGINT);\nCREATE SEQUENCE finance.s;\n"}
+        first = [call("/apply", {"files": money}), apply()]
+        checks["fence: finance and sales each apply in their own schemas"] = all(s == 200 and o["ok"] for s, o in first) or str(first)
+        for sql in ("INSERT INTO finance.t VALUES (1, 10), (2, 20)", "INSERT INTO sales.t VALUES (1, 1)", "INSERT INTO sales.parent VALUES (1)", "SELECT nextval('finance.s') AS n",
+                    "CREATE TABLE finance.child (id BIGINT PRIMARY KEY, parent BIGINT REFERENCES sales.parent (id))", "INSERT INTO finance.child VALUES (1, 1)", "CREATE VIEW finance.v AS SELECT id FROM sales.t",
+                    "CREATE USER ann PASSWORD 'pw-ann-123'", "GRANT APPLY ON DATABASE lake TO ann"):
+            q(sql)
+        ann = q("CREATE TOKEN ci FOR USER ann")["token"]
+        with open(os.path.join(root, "x.csv"), "w") as f:
+            f.write("id,a\n9,9\n")
+        was = finance()
+
+        # Procedures of sales' own: what they write is asked as each runs.
+        base["objects/routines.sql"] = f"""
+CREATE PROCEDURE sales.writes() AS BEGIN INSERT INTO finance.t VALUES (9, 9); END;
+CREATE PROCEDURE sales.py_sql() LANGUAGE python AS $$
+con.sql("INSERT INTO finance.t VALUES (9, 9)")
+$$;
+CREATE PROCEDURE sales.py_append() LANGUAGE python AS $$
+con.append("finance.t", [{{"id": 9, "a": 9}}])
+$$;
+CREATE PROCEDURE sales.py_views() LANGUAGE python AS $$
+{python}r = urllib.request.Request(con.url + "/views/finance_sum", data=b"SELECT a, count(*) AS n FROM finance.t GROUP BY a", headers={{"authorization": "Bearer " + con.token}})
+try:
+    urllib.request.urlopen(r)
+except urllib.error.HTTPError as e:
+    raise ValueError(e.read().decode())
+$$;
+"""
+        made = apply()
+        checks["fence: sales' own procedures are made"] = made[0] == 200 and made[1]["ok"] or str(made)
+
+        sent = {
+            "INSERT": "INSERT INTO finance.t VALUES (9, 9)",
+            "UPDATE": "UPDATE finance.t SET a = 0",
+            "MERGE": "MERGE INTO finance.t USING sales.t s ON finance.t.id = s.id WHEN MATCHED THEN UPDATE SET a = 0",
+            "TRUNCATE … CASCADE": "TRUNCATE sales.parent CASCADE",
+            "DROP … CASCADE over finance's view": "DROP TABLE sales.t CASCADE",
+            "COPY INTO": f"COPY INTO finance.t FROM '{root}/x.csv' (FORMAT csv, HEADER true)",
+            "setval": "SELECT setval('finance.s', 100)",
+            "nextval": "INSERT INTO sales.t VALUES (nextval('finance.s'), 1)",
+            "EXECUTE IMMEDIATE": "EXECUTE IMMEDIATE 'DELETE FROM finance.t'",
+            "RETURNING": "INSERT INTO finance.t VALUES (9, 9) RETURNING id",
+            "ON CONFLICT": "INSERT INTO finance.t VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET a = 0",
+            "a transaction": "START TRANSACTION; UPDATE sales.t SET a = 0; DELETE FROM finance.t; COMMIT",
+            "a prepared statement": "PREPARE p AS DELETE FROM finance.t WHERE id = $1; EXECUTE p (1)",
+            "CREATE TABLE … AS": "CREATE TABLE finance.u AS SELECT 1 AS a",
+            "CREATE OR REPLACE TABLE": "CREATE OR REPLACE TABLE finance.t (id BIGINT)",
+            "a block": "BEGIN DELETE FROM finance.t; END;",
+            "a WITH that writes": "WITH d AS (DELETE FROM finance.t RETURNING id) SELECT * FROM d",
+            "SET search_path, then a bare name": "SET search_path = finance; INSERT INTO t VALUES (9, 9)",
+            "ALTER": "ALTER TABLE finance.t ADD COLUMN b BIGINT",
+            "SWAP": "ALTER TABLE sales.t SWAP WITH finance.t",
+            "COMMENT": "COMMENT ON TABLE finance.t IS 'x'",
+            "a table in public": "CREATE TABLE loose (a BIGINT)",
+            "a procedure": "CALL sales.writes()",
+            "Python's sql": "CALL sales.py_sql()",
+            "GRANT ON DATABASE": "GRANT APPLY ON DATABASE lake TO ann",
+            "CREATE USER": "CREATE USER eve PASSWORD 'pw-eve-123'",
+        }
+        for who, token in (("an admin", "a-tok"), ("an APPLY holder", ann)):
+            let = {}
+            for name, sql in sent.items():
+                got = apply({"migrations/0001_x.sql": sql + ";\n"}, token=token)
+                if got[0] == 200 or words not in str(got[1]) or finance() != was:
+                    let[name] = str(got)[:300]
+            checks[f"fence: a migration's writes outside sales are refused in its name, applied by {who} ({len(sent)} ways)"] = not let or str(let)
+        for name, sql, said in (("append", "CALL sales.py_append()", words + "finance.t"), ("POST /views", "CALL sales.py_views()", "use SQL"), ("approve", "CALL approve('x')", words)):
+            got = apply({"migrations/0001_x.sql": sql + ";\n"})
+            checks[f"fence: {name} from a migration is refused"] = got[0] != 200 and said in str(got[1]) and finance() == was or str(got)[:600]
+
+        # A seed (of a new project), and a test.
+        seed = call("/apply", {"files": {"pondra.toml": '[project]\nname = "seedy"\nschemas = ["seedy"]\n', "objects/s.sql": "CREATE SCHEMA seedy;", "seeds/1.sql": "INSERT INTO finance.t VALUES (9, 9);"}})
+        checks["fence: a seed's write outside is refused"] = seed[0] != 200 and "project seedy works in seedy" in str(seed[1]) and finance() == was or str(seed)
+        tests = {"tests/a.sql": "CALL sales.writes()"}
+        got = [apply(tests, verb="/test"), apply(tests, test=True)]
+        checks["fence: a test that calls a procedure which writes outside fails, alone and in an apply"] = \
+            all(s == 200 and not o["ok"] and words in str(o["tests"]) for s, o in got) and finance() == was or str(got)[:600]
+
+        # Declared outside: the plan says it, and nothing ran.
+        out = {"objects/z.sql": "CREATE VIEW finance.mine AS SELECT 1 AS a;", "objects/ok.sql": "CREATE VIEW sales.unmade AS SELECT 1 AS a;"}
+        plan, got = apply(out, verb="/plan"), apply(out)
+        checks["fence: an object declared outside refuses the plan, and nothing of it is made"] = \
+            plan[0] == 200 and not plan[1]["ok"] and words + "finance.mine" in str(plan[1]["plan"]["refused"]) and got[0] != 200 and finance() == was \
+            and q("SELECT count(*) AS n FROM information_schema.tables WHERE table_name = 'unmade'") == [{"n": 0}] or str((plan, got))[:600]
+        both = apply(verb="/plan", toml=toml.replace('"sales_raw"', '"finance"'))
+        checks["fence: a schema another project lists refuses the plan, naming that project"] = \
+            both[0] == 200 and any("schema finance is project finance's" in r for r in both[1]["plan"]["refused"]) or str(both)[:400]
+
+        # What a project does with its own.
+        base["objects/own.sql"] = "CREATE VIEW sales.reads AS SELECT id, a FROM finance.t;\nCREATE ROLE sales_reader;\nGRANT SELECT ON SCHEMA sales TO sales_reader;\nCREATE SECRET sales_key (TYPE generic, VALUE 'x');\n"
+        attached = toml + f"\n[env.local]\nattach.ref = {{ url = \"{root}/ref\" }}\n"
+        subprocess.run([bin, "sql", "--dir", os.path.join(root, "ref"), "CREATE TABLE r (a BIGINT)"], check=True, capture_output=True, env=env)
+        got = apply({"migrations/0002_own.sql": "UPDATE sales.t SET a = nextval('sales.s'); INSERT INTO sales.t SELECT id + 100, a FROM finance.t;\n"}, token=ann, toml=attached, env="local")
+        checks["fence: a view over finance's table, a role, a grant on sales, a secret, an attachment and a migration of sales' own work"] = \
+            got[0] == 200 and got[1]["ok"] and q("SELECT count(*) AS n FROM sales.t") == [{"n": 3}] and len(q("SELECT * FROM ref.r")) == 0 or str(got)[:800]
+        base["migrations/0002_own.sql"] = "UPDATE sales.t SET a = nextval('sales.s'); INSERT INTO sales.t SELECT id + 100, a FROM finance.t;\n"
+
+        # Every way sales' own table is made, replaced and written, some in steps under names of Pondra's.
+        ways = """CREATE TABLE sales_raw.a AS SELECT 1 AS id, 2 AS a; CREATE OR REPLACE TABLE sales_raw.a AS SELECT 2 AS id, 3 AS a;
+CREATE OR REPLACE TABLE sales_raw.a (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, a BIGINT NOT NULL);
+INSERT INTO sales_raw.a (a) VALUES (1), (2) RETURNING id; ALTER TABLE sales_raw.a ALTER COLUMN a TYPE VARCHAR; ALTER TABLE sales_raw.a ADD COLUMN n BIGINT NOT NULL DEFAULT 7;
+CREATE MATERIALIZED VIEW sales_raw.m AS SELECT n, count(*) AS c FROM sales_raw.a GROUP BY n; CREATE OR REPLACE MATERIALIZED VIEW sales_raw.m AS SELECT a, count(*) AS c FROM sales_raw.a GROUP BY a;
+CREATE TEMP TABLE finance_rows AS SELECT * FROM finance.t; INSERT INTO sales_raw.a (a) SELECT a FROM finance_rows;
+START TRANSACTION; UPDATE sales_raw.a SET a = 'x' WHERE id = 1; DELETE FROM sales_raw.a WHERE id = 2; COMMIT;
+CREATE TABLE sales_raw.b CLONE finance.t; ALTER TABLE sales_raw.b RENAME TO c; TRUNCATE sales_raw.c; DROP TABLE sales_raw.c; CREATE INDEX a_n ON sales_raw.a (n); COMMENT ON COLUMN sales_raw.a.n IS 'seven';
+"""
+        got = apply({"migrations/0003_ways.sql": ways}, token=ann, toml=attached, env="local")
+        checks["fence: a migration makes, replaces and writes sales_raw's own tables and views in every way"] = \
+            got[0] == 200 and q("SELECT count(*) AS n FROM sales_raw.a") == [{"n": 3}] and q("SELECT sum(c) AS n FROM sales_raw.m") == [{"n": 3}] or str(got)[:600]
+        base["migrations/0003_ways.sql"] = ways
+
+        # Two nodes: a follower sends its change to the leader, which moves the sequence.
+        until(lambda: apply(verb="/plan", at=1, toml=attached, env="local")[0], 200)
+        base["objects/numbered.sql"] = "CREATE VIEW sales.numbers AS SELECT nextval('finance.s') AS n;"
+        apply(toml=attached, env="local")
+        was = finance()  # (its view reads sales.t, which sales has changed since)
+        sent = {"by name": "UPDATE sales.t SET a = nextval('finance.s')", "by setval": "UPDATE sales.t SET a = setval('finance.s', 50)", "worked out": "UPDATE sales.t SET a = nextval(concat('finance', '.s'))", "by a view": "UPDATE sales.t SET a = (SELECT max(n) FROM sales.numbers)"}
+        let = {}
+        for name, sql in sent.items():
+            for at in (0, 1):
+                got = apply({"migrations/0004_x.sql": sql + ";\n"}, at=at, toml=attached, env="local")
+                if got[0] == 200 or not (words in str(got[1]) or "name the sequence itself" in str(got[1])) or finance() != was:
+                    let[f"{name}, node {at}"] = str(got)[:300]
+        checks["fence: an UPDATE of sales' own table moves no sequence of finance's, from the leader and through a follower"] = not let or str(let)
+
+        # Tasks: one made before the key is made again with it, and what each run writes is asked, whoever asks for the run.
+        loose = toml.replace('schemas = ["sales", "sales_raw"]\n', "")
+        base["objects/tasks.sql"] = "CREATE TASK sales.plain SCHEDULE '1 day' AS INSERT INTO finance.t VALUES (9, 9);\nCREATE TASK sales.py SCHEDULE '1 day' AS CALL sales.py_append();\nCREATE TASK sales.fine SCHEDULE '1 day' AS INSERT INTO sales.t VALUES (900, 9);\n"
+        before = apply(toml=loose + attached[len(toml):], env="local")
+        again = apply(toml=attached, env="local", verb="/plan")
+        steps = [(s["mark"], s["name"], bool(s.get("drift"))) for s in again[1]["plan"]["steps"]] if again[0] == 200 else again
+        checks["fence: a project without the key applies as it did, and adding the key makes its tasks again, as no drift"] = \
+            before[0] == 200 and before[1]["ok"] and sorted(steps) == [("~", f"sales.{n}", False) for n in ("fine", "plain", "py")] or str((before, steps))[:600]
+        got = apply(toml=attached, env="local")
+        same = apply(toml=attached, env="local", verb="/plan")
+        checks["fence: …once"] = got[0] == 200 and got[1]["ok"] and same[1]["plan"]["steps"] == [] or str((got, same))[:600]
+
+        def ran(name):
+            return [(r["status"], words in (r.get("error") or "")) for r in q(f"SELECT status, error FROM pondra.runs WHERE routine = 'sales.{name}'")]
+
+        got = {}
+        for name, want in (("plain", ("failed", True)), ("py", ("failed", True)), ("fine", ("ok", False))):
+            q(f"EXECUTE TASK sales.{name}")
+            got[name] = until(lambda: ran(name), [want]) == [want] and (name == "fine" or finance() == was) or ran(name)
+        checks["fence: a task's write outside fails at its run, an admin's EXECUTE TASK too, and its Python's; one inside works"] = all(v is True for v in got.values()) or str(got)
+    finally:
+        for n in reversed(nodes):
+            n.terminate()
+            n.wait(timeout=60)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--new", default=os.path.join(HERE, "..", "target", "release", "pondra"), help="this build's binary")
@@ -1288,6 +1512,10 @@ def main():
         limited_ci_check(os.path.abspath(a.new), work, a.port + 10, checks)
     except Exception as e:
         checks.update({"limited ci ran to the end": False, "limited ci error": str(e)[:1000]})
+    try:
+        fence_check(os.path.abspath(a.new), work, a.port + 20, checks)
+    except Exception as e:
+        checks.update({"fence ran to the end": False, "fence error": str(e)[:1000]})
     finally:
         # (by the binary's own name: a copy under another name escapes `pgrep -x pondra`)
         for p in subprocess.run(["pgrep", "-x", os.path.basename(a.new)[:15]], capture_output=True, text=True).stdout.split():
