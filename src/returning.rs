@@ -639,3 +639,47 @@ fn picks(items: &[SelectItem], shown: &Schema) -> Option<Vec<(usize, String)>> {
     }
     Some(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table(columns: &[&str]) -> SchemaRef { Arc::new(Schema::new(columns.iter().map(|c| Field::new(*c, DataType::Int64, false)).collect::<Vec<_>>())) }
+
+    /// What the items of `sql`'s RETURNING read of the rows of `t (id, v)`, beside `s (id, w)`; or its refusal.
+    fn read(sql: &str) -> String {
+        let r = of(sql).unwrap();
+        let beside = vec![table(&["id", "w"]); r.beside.len()];
+        match r.read(table(&["id", "v"]), &beside) {
+            Ok(read) => {
+                let items: Vec<String> = read.items.iter().map(|i| i.to_string().replace(BESIDE, "_").replace(ROWS, "r")).collect();
+                let beside: Vec<&str> = read.beside.iter().map(|(c, _)| &**c).collect();
+                format!("{} <- {}{}", items.join(", "), beside.join(" "), if read.action { " +action" } else { "" })
+            }
+            Err(e) => format!("{} {e}", crate::codes::of(&e)),
+        }
+    }
+
+    #[test]
+    fn a_name_is_read_from_the_table_that_has_it() {
+        let merge = "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE RETURNING ";
+        for (sql, want) in [
+            // (a table alone: as it is)
+            ("DELETE FROM t RETURNING *, id + 1".to_string(), "*, id + 1 <- "),
+            ("INSERT INTO t VALUES (1, 2) RETURNING t.*".into(), "* <- "),
+            // (its own columns first, but a MERGE's source's: Postgres's order of a `*`)
+            ("DELETE FROM t USING s WHERE t.id = s.id RETURNING *".into(), r#"r."id", r."v", r."_0_id", r."_0_w" <- "s"."id" "s"."w""#),
+            (format!("{merge}*"), r#"r."_0_id", r."_0_w", r."id", r."v" <- "s"."id" "s"."w""#),
+            (format!("{merge}t.*, s.w"), r#"r."id", r."v", r."_0_w" <- "s"."w""#),
+            // (a name only one of them has needs no table's name; the target's stays as it is)
+            (format!("{merge}v, w, merge_action()"), r#"v, r."_0_w", r.__merge_action <- "s"."w" +action"#),
+            // (a name that a subquery's own table has is that table's)
+            (format!("{merge}(SELECT max(s.w) FROM s), s.w"), r#"(SELECT max(s.w) FROM s), r."_0_w" <- "s"."w""#),
+        ] {
+            assert_eq!(read(&sql), want, "{sql}");
+        }
+        for (items, code) in [("id", "42702"), ("s.nope", "42703"), ("* EXCLUDE (w)", "0A000")] {
+            assert!(read(&format!("{merge}{items}")).starts_with(code), "{items}: {}", read(&format!("{merge}{items}")));
+        }
+    }
+}
