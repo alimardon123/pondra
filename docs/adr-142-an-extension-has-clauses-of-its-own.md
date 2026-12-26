@@ -29,7 +29,8 @@ review of 21 December: an extension claims a word, and rewrites the statement th
 
 ## Consequences
 
-- A lake whose extensions have no clause pays one look at a kept list. With one, a statement is searched for the word, and only a statement that has it is tokenized and asked about.
+- A lake whose extensions have no clause pays one look at a kept list: 526 instructions a statement, whatever its length (callgrind; a statement of the mix of key lookups, one-row INSERTs
+  and joins it was counted in runs about a million). The list itself is now read again only after a commit that wrote more than rows, where each commit had the next query scan for it. With one, a statement is searched for the word, and only a statement that has it is tokenized and asked about.
 - All of a statement's clauses share one call's time (`PONDRA_EXTENSION_SECS`), or its asker's `statement_timeout` where that is less.
 - A node that may not load the extension (`PONDRA_ALLOW_UNSIGNED_EXTENSIONS`) refuses a statement with the word anywhere outside quotes (0A000), a column of that name too: it can't
   tell the two apart, and an answer with the clause passed over would be a wrong one. Quoted, `"sessionize"` is always the column.
