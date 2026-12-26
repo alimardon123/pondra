@@ -38,7 +38,8 @@ impl OldRows {
     pub(crate) fn each(&self, ids: &dyn Array, versions: &dyn Array, mut found: impl FnMut(usize)) {
         let (ids, versions) = (ids.as_primitive::<Int64Type>(), versions.as_primitive::<Int64Type>());
         let nulls = ids.null_count() + versions.null_count() > 0;
-        let mut next = 0; // (rows changed together stand together, in a file as in the list: the one after the last found is asked first)
+        // (rows changed together stand together, in a file as in the list: each is sought from where the last one stood, while that is near)
+        let (mut next, mut near) = (0, true);
         for (i, (id, version)) in ids.values().iter().zip(versions.values()).enumerate() {
             let (word, bit) = place(*id, self.may.len());
             if self.may[word] & bit == 0 {
@@ -46,9 +47,10 @@ impl OldRows {
             }
             let row = (*id, *version);
             if self.rows.get(next) != Some(&row) {
-                match self.rows.binary_search(&row) {
-                    Ok(at) => next = at,
-                    Err(_) => continue,
+                let at = if near { self.from(row, next) } else { self.rows.binary_search(&row).unwrap_or_else(|at| at) };
+                (next, near) = (at, at.abs_diff(next) < 64);
+                if self.rows.get(next) != Some(&row) {
+                    continue; // (a newer version of a changed row: its old ones stand here)
                 }
             }
             if !nulls || (ids.is_valid(i) && versions.is_valid(i)) {
@@ -56,6 +58,24 @@ impl OldRows {
             }
             next += 1;
         }
+    }
+
+    /// The place of the first old row that isn't before `row`: sought outwards from `near`, twice as far each time.
+    fn from(&self, row: (i64, i64), near: usize) -> usize {
+        let (rows, mut step) = (&self.rows[..], 1);
+        let (mut low, mut high) = (near, near); // (every row before `low` is before it, none from `high` on)
+        if rows.get(near).is_some_and(|r| *r < row) {
+            while high < rows.len() && rows[high] < row {
+                (low, high) = (high + 1, (high + 1 + step).min(rows.len()));
+                step *= 2;
+            }
+        } else {
+            while low > 0 && rows[low - 1] >= row {
+                (low, high) = ((low - 1).saturating_sub(step), low - 1);
+                step *= 2;
+            }
+        }
+        low + rows[low..high].partition_point(|r| *r < row)
     }
 }
 

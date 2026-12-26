@@ -837,7 +837,7 @@ async fn current(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta
 async fn dead(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, at: Option<u64>, deleted: &TableMeta, scope: &crate::rights::Scope) -> Result<Vec<(i64, i64)>> {
     use crate::sys::with_sys;
     use crate::text::{ROW_ID, VERSION};
-    use datafusion::arrow::array::AsArray;
+    use datafusion::arrow::array::{Array, AsArray};
     if deleted.columns().next().is_none() {
         return Ok(vec![]); // (an empty one: none kept)
     }
@@ -848,9 +848,12 @@ async fn dead(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, a
     let mut out = vec![];
     for b in raw(lake, ctx, &crate::sys::deleted(name), &dmeta, at, true, scope).await?.filter(within)?.select(vec![col(ROW_ID), col("_old_version")])?.collect().await? {
         let (ids, versions) = (b.column(0).as_primitive::<datafusion::arrow::datatypes::Int64Type>(), b.column(1).as_primitive::<datafusion::arrow::datatypes::Int64Type>());
-        out.extend(ids.iter().zip(versions.iter()).filter_map(|(i, v)| Some((i?, v?))));
+        match ids.null_count() + versions.null_count() {
+            0 => out.extend(ids.values().iter().copied().zip(versions.values().iter().copied())),
+            _ => out.extend(ids.iter().zip(versions.iter()).filter_map(|(i, v)| Some((i?, v?)))),
+        }
     }
-    out.sort_unstable();
+    out.sort(); // (runs in order already, one a change: `sort` joins them)
     Ok(out)
 }
 
