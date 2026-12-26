@@ -750,7 +750,7 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
     // (what a branch never takes: the kinds the registry marks `Leave` (a secret, a share and a
     // recipient, with their comments: a branch hands nothing to another company), and the catalog's
     // own keys, which no kind has)
-    let mut deny: Vec<String> = ["z/", "x/", "i/", "dt/", "dk/", "jt/", "pn/", "fd/", "s/", "d/"].iter().map(|p| p.to_string()).collect();
+    let mut deny: Vec<String> = ["z/", "x/", "i/", "dt/", "dk/", "jt/", "pn/", "pa/", "fd/", "s/", "d/"].iter().map(|p| p.to_string()).collect(); // (`pa/`: a plan waiting for an approval is the database's own)
     for k in all_kinds().filter(|k| k.on_clone == OnClone::Leave) {
         deny.push(k.prefix.to_string());
         deny.push(format!("cm/{}/", k.family));
@@ -987,7 +987,8 @@ fn listed(meta: &mut TableMeta, id: &str) {
 async fn workspace(base: &Lake) -> Result<Vec<String>> {
     use futures::TryStreamExt;
     let all: Vec<_> = base.store.list(Some(&object_store::path::Path::from("files"))).try_collect().await?;
-    Ok(all.into_iter().map(|o| o.location.to_string()).filter(|p| ![crate::files::VERSIONS, crate::files::DELETED].iter().any(|d| p.starts_with(d))).collect())
+    // (a kept plan's files are the database's: its approval waits on them, and a branch takes none of them)
+    Ok(all.into_iter().map(|o| o.location.to_string()).filter(|p| ![crate::files::VERSIONS, crate::files::DELETED, crate::applies::plan_file_prefix()].iter().any(|d| p.starts_with(d))).collect())
 }
 
 /// `from`'s object at `path`, put at the same path of `to`. False: there is none.
@@ -1028,6 +1029,7 @@ pub async fn databases(lake: &Lake, scope: &crate::rights::Scope) -> Result<data
     let mut rows = vec![];
     let mut lifts = vec![]; // (protected, lifted_at in µs, lifted_by), per row: a lifted protection shows until it is set again
     let mut bindings = vec![]; // (the database's default setting for a rename's readers, if it has one)
+    let mut approvals = vec![]; // (whether its plans wait for an approval: `approval`)
     // (why this lake's last move out of memory failed, as it stayed in memory; NULL otherwise)
     let failed = lake.node.move_failed.get().cloned();
     for (name, l) in &all {
@@ -1036,11 +1038,13 @@ pub async fn databases(lake: &Lake, scope: &crate::rights::Scope) -> Result<data
         let owner = b.as_ref().and_then(|b| b.owner.clone());
         rows.push((name.clone(), l.url.clone(), b.as_ref().map(|b| named(&b.base)), b.map(|b| b.at_ms as i64 * 1000), branches as i64, owner));
         bindings.push(l.cat.get::<crate::ddl::Binding>(crate::ddl::DEFAULT_KEY).await.ok().flatten().map(|b| b.word()));
+        // (a lifted protection is one `ALTER … SET (protected = false)` stamped; an approval has its own stamp, so it never reads as lifted)
         lifts.push(match crate::protect::of(l).await.ok().flatten() {
-            Some(p) if p.protected => (true, None, None),
-            Some(p) => (false, Some(p.at_ms as i64 * 1000), Some(p.by)),
-            None => (false, None, None),
+            Some(p) if p.protected || p.approval => (true, None, None),
+            Some(p) if p.at_ms > 0 => (false, Some(p.at_ms as i64 * 1000), Some(p.by)),
+            _ => (false, None, None),
         });
+        approvals.push(crate::protect::approval(l).await.unwrap_or(false));
     }
     let s = |f: &dyn Fn(&(String, String, Option<String>, Option<i64>, i64, Option<String>)) -> Option<String>| Arc::new(rows.iter().map(f).collect::<StringArray>()) as ArrayRef;
     Ok(datafusion::arrow::record_batch::RecordBatch::try_from_iter(vec![
@@ -1051,6 +1055,7 @@ pub async fn databases(lake: &Lake, scope: &crate::rights::Scope) -> Result<data
         ("branched_at", Arc::new(rows.iter().map(|r| r.3).collect::<TimestampMicrosecondArray>().with_timezone("UTC")) as ArrayRef),
         ("branches", Arc::new(rows.iter().map(|r| Some(r.4)).collect::<Int64Array>()) as ArrayRef),
         ("protected", Arc::new(lifts.iter().map(|l| Some(l.0)).collect::<BooleanArray>()) as ArrayRef),
+        ("approval", Arc::new(approvals.into_iter().map(Some).collect::<BooleanArray>()) as ArrayRef),
         ("lifted_at", Arc::new(lifts.iter().map(|l| l.1).collect::<TimestampMicrosecondArray>().with_timezone("UTC")) as ArrayRef),
         ("lifted_by", Arc::new(lifts.iter().map(|l| l.2.clone()).collect::<StringArray>()) as ArrayRef),
         ("binding", Arc::new(bindings.into_iter().collect::<StringArray>()) as ArrayRef),

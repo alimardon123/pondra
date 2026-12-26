@@ -508,6 +508,7 @@ pub enum Ddl {
     RestoreDatabase { name: String, from: String, #[serde(default, skip_serializing_if = "Option::is_none")] dir: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] at: Option<u64> }, // RESTORE DATABASE b FROM 'url': a new lake, attached
     Backup(crate::backup::Take), // the backup's (or the restored lake's) leader: a run
     Protect { database: String, on: bool, #[serde(default)] by: String }, // ALTER DATABASE b SET (protected = …): b's leader (ADR-058, `protect.rs`)
+    Approval { database: String, set: Option<bool>, own: Option<bool>, #[serde(default)] by: String }, // ALTER DATABASE b SET (approval = …) or (self_approval = …): b's leader (E3, `protect::set_approval`); an older leader refuses it by name
     Binding { database: String, #[serde(default, skip_serializing_if = "Option::is_none")] binding: Option<Binding> }, // ALTER DATABASE d SET (binding = …) | RESET (binding): d's default for a rename's readers (`binding_default`)
     SchemaDefaults { name: String, #[serde(default)] set: std::collections::BTreeMap<String, String>, #[serde(default)] reset: Vec<String> }, // ALTER SCHEMA s SET (default_table_format = …) | RESET (…): the schema's default format for a new table (`schema_defaults`)
     DatabaseDefaults { database: String, #[serde(default)] set: std::collections::BTreeMap<String, String>, #[serde(default)] reset: Vec<String> }, // ALTER DATABASE d SET (default_file_format = …) | RESET (…): the database's (`database_defaults`)
@@ -974,10 +975,11 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
         Ddl::BackupDatabase { .. } | Ddl::RestoreDatabase { .. } => bail!("BACKUP and RESTORE DATABASE are run on the node the statement reaches (backup::statement), not recorded as DDL"),
         Ddl::Backup(t) => crate::backup::take(lake, t).await,
         Ddl::Protect { database, on, by } => crate::protect::set(lake, &database, on, &by).await,
+        Ddl::Approval { database, set, own, by } => crate::protect::set_approval(lake, &database, set, own, &by).await,
         Ddl::Binding { database, binding } => binding_default(lake, &database, binding).await,
         Ddl::SchemaDefaults { name, set, reset } => schema_defaults(lake, &name, set, reset).await,
         Ddl::DatabaseDefaults { database, set, reset } => database_defaults(lake, &database, set, reset).await,
-        Ddl::Apply { claim, after, record } => crate::applies::keep(lake, claim, after, &record).await,
+        Ddl::Apply { claim, after, record } => crate::applies::keep(lake, claim, after, &record, &crate::applies::by_name(by)).await,
         Ddl::CreateDatabase { name, if_not_exists, dir, clone: None } => {
             database_name(&name)?;
             let dir = dir.unwrap_or_else(|| beside(&lake.url, &name));

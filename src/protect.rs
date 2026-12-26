@@ -23,12 +23,30 @@ pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefi
 /// writes to the audit log (`audit::writes`): a change to it moves the catalog's rights version (`records::Rights`).
 pub const RIGHTS: &[&str] = &[KEY];
 
-/// A database's protection, and its last change: when, and by whom.
+/// A database's protection, and its last change: when, and by whom. An approval (E3) is its own setting beside it, with
+/// its own stamp: `protected` keeps its meaning alone, and a protection written before the approval reads as it did.
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Protection {
     pub protected: bool,
     pub at_ms: u64,
     pub by: String,
+    /// A project's plan waits for an APPROVE holder before an apply makes it (`applies::keep`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approval: bool,
+    /// Whether whoever applied a plan may approve it too (`self_approval = false` says no). Unset: yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_approval: Option<bool>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub approval_at_ms: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub approval_by: String,
+}
+
+fn is_zero(n: &u64) -> bool { *n == 0 }
+
+impl Protection {
+    /// May whoever applied a plan approve it too (`self_approval`: unset is yes)?
+    pub fn self_approval_allowed(&self) -> bool { self.self_approval != Some(false) }
 }
 
 tokio::task_local! {
@@ -43,24 +61,56 @@ pub fn applying() -> bool { APPLYING.try_with(|_| ()).is_ok() }
 
 pub async fn of(lake: &Lake) -> Result<Option<Protection>> { lake.cat.get(KEY).await }
 
-pub async fn protected(lake: &Lake) -> Result<bool> { Ok(of(lake).await?.is_some_and(|p| p.protected)) }
+/// Whether the database is protected: by `protected`, or by an approval, which protects it too (E3, so a direct statement and
+/// the audit follow it as they do a protection).
+pub async fn protected(lake: &Lake) -> Result<bool> { Ok(of(lake).await?.is_some_and(|p| p.protected || p.approval)) }
 
-/// `ALTER DATABASE db SET (protected = on)`: run on db's own leader, under its lock (`ddl::carry_out`).
+/// Whether the database waits for approvals (`approval`, its own setting: `protected` alone never waits).
+pub async fn approval(lake: &Lake) -> Result<bool> { Ok(of(lake).await?.is_some_and(|p| p.approval)) }
+
+/// `ALTER DATABASE db SET (protected = on)`: run on db's own leader, under its lock (`ddl::carry_out`). The approval, its stamp
+/// and its self-approval stay as they are; an approval on keeps the protection on (lift it first).
 pub async fn set(lake: &Lake, database: &str, on: bool, by: &str) -> Result<Value> {
     let here = ddl::lake_name(lake);
     ensure!(database == here, crate::codes::coded("0A000", format!("this is the database {here}: run ALTER DATABASE {database} SET (protected = …) on {database}")));
-    if !on && !protected(lake).await? {
+    let current = of(lake).await?.unwrap_or_default();
+    if !on && current.approval {
+        return Err(crate::codes::coded("42501", format!("permission denied: {database} waits for approvals, so its protection stays: lift the approval first (ALTER DATABASE {database} SET (approval = false))")));
+    }
+    if !on && !current.protected {
         return Ok(j!({"database": database, "protected": false, "unchanged": true})); // (nothing to lift)
     }
-    let now = Protection { protected: on, at_ms: crate::log::now_ms(), by: by.to_string() };
+    let now = Protection { protected: on, at_ms: crate::log::now_ms(), by: by.to_string(), ..current };
     lake.cat.commit(vec![(KEY.to_string(), json(&now))], &[]).await?;
     Ok(j!({"database": database, "protected": on}))
+}
+
+/// `ALTER DATABASE db SET (approval = on | off)` and `SET (self_approval = on | off)`: run on db's own leader, under its lock,
+/// as `set` is. Turning the approval on raises the lake's format once (`format::APPROVAL`): a node from before reads the lake's
+/// protection without it, and so would let a project's plan through unapproved. Each setting keeps the other's fields.
+pub async fn set_approval(lake: &Lake, database: &str, on: Option<bool>, own: Option<bool>, by: &str) -> Result<Value> {
+    let here = ddl::lake_name(lake);
+    ensure!(database == here, crate::codes::coded("0A000", format!("this is the database {here}: run ALTER DATABASE {database} SET (approval = …) on {database}")));
+    let mut now = of(lake).await?.unwrap_or_default();
+    if on == Some(true) && !now.approval {
+        crate::format::require(lake, crate::format::APPROVAL, "an approval: a plan that waits for one").await.map_err(|e| crate::codes::coded("0A000", format!("{e:#}")))?;
+    }
+    if let Some(on) = on.filter(|on| *on != now.approval) {
+        now.approval = on;
+        now.approval_at_ms = crate::log::now_ms();
+        now.approval_by = by.to_string();
+    }
+    if let Some(own) = own {
+        now.self_approval = Some(own);
+    }
+    lake.cat.commit(vec![(KEY.to_string(), json(&now))], &[]).await?;
+    Ok(j!({"database": database, "approval": now.approval, "self_approval": now.self_approval_allowed()}))
 }
 
 /// Who a protection change is made by, when the statement doesn't say (`pondra.databases`): `asker`, the name of who
 /// sends it (none: the node's own, "admin").
 pub fn stamp(d: &mut Ddl, asker: &str) {
-    if let Ddl::Protect { by, .. } = d {
+    if let Ddl::Protect { by, .. } | Ddl::Approval { by, .. } = d {
         if by.is_empty() {
             *by = if asker.is_empty() { "admin".into() } else { asker.to_string() };
         }
@@ -154,7 +204,7 @@ fn ddl_touches(d: &Ddl) -> Vec<Touch> {
         // (none of these is a project's: `apply::head` refuses the kinds a project can't declare)
         Ddl::CreateSchema { .. } | Ddl::CreateDatabase { .. } | Ddl::Branch(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::Apply { .. } | Ddl::ExecuteTask { .. } | Ddl::RefreshView { .. }
         | Ddl::RunLog | Ddl::AuditLog | Ddl::HistoryLog | Ddl::MonitorsLog | Ddl::Fed { .. } | Ddl::Shares(_) | Ddl::Sequence(_) | Ddl::Index(_) | Ddl::Type(_) | Ddl::Protect { .. } | Ddl::Binding { .. }
-        | Ddl::SchemaDefaults { .. } | Ddl::DatabaseDefaults { .. }
+        | Ddl::Approval { .. } | Ddl::SchemaDefaults { .. } | Ddl::DatabaseDefaults { .. }
         | Ddl::BackupDatabase { .. } | Ddl::RestoreDatabase { .. } | Ddl::Backup(_) => vec![], // (a backup reads the database; a restore makes a new one)
     }
 }
@@ -276,5 +326,47 @@ fn refuse(owned: Option<(String, String)>, db: &str) -> Result<()> {
     match owned {
         Some((key, project)) => bail!("permission denied: {key} is project {project}'s, and {db} is protected: change it in the project and apply it (or an admin lifts the protection: ALTER DATABASE {db} SET (protected = false))"),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn lake() -> std::sync::Arc<Lake> { Lake::open(&format!("memory://protect-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap() }
+
+    /// `protected` and `approval` keep each other's fields, and the approval's own stamp is its own: a lifted protection
+    /// is refused while an approval is on (E3, h).
+    #[tokio::test]
+    async fn protect_and_approval_keep_each_others_fields() {
+        let lake = lake().await;
+        let here = ddl::lake_name(&lake);
+        set_approval(&lake, &here, Some(true), Some(false), "ann").await.unwrap();
+        set(&lake, &here, true, "bo").await.unwrap();
+        let p = of(&lake).await.unwrap().unwrap();
+        assert!(p.protected && p.approval && !p.self_approval_allowed(), "both on, and self-approval off");
+        assert_eq!((p.by.as_str(), p.approval_by.as_str()), ("bo", "ann"), "each keeps its own stamp");
+        assert!(protected(&lake).await.unwrap() && approval(&lake).await.unwrap());
+        let lifted = set(&lake, &here, false, "cy").await.err().expect("refused while the approval is on");
+        assert_eq!(crate::codes::of(&lifted), "42501");
+        set_approval(&lake, &here, Some(false), None, "ann").await.unwrap();
+        set(&lake, &here, false, "cy").await.unwrap();
+        let p = of(&lake).await.unwrap().unwrap();
+        assert!(!p.protected && !p.approval && !p.self_approval_allowed(), "lifting one leaves the other's fields");
+        assert_eq!(p.by, "cy");
+        assert!(!protected(&lake).await.unwrap());
+    }
+
+    /// A protection written before the approval reads as it did: protected, no approval, self-approval allowed; and what
+    /// it writes again has no approval keys in it.
+    #[tokio::test]
+    async fn a_protection_written_before_reads_the_same() {
+        let lake = lake().await;
+        lake.cat.commit(vec![(KEY.to_string(), json(&serde_json::json!({"protected": true, "at_ms": 5, "by": "ann"})))], &[]).await.unwrap();
+        let p = of(&lake).await.unwrap().unwrap();
+        assert!(p.protected && !p.approval && p.self_approval_allowed() && p.approval_by.is_empty());
+        assert!(protected(&lake).await.unwrap() && !approval(&lake).await.unwrap());
+        let back = serde_json::to_value(&p).unwrap();
+        assert!(back.get("approval").is_none() && back.get("self_approval").is_none() && back.get("approval_at_ms").is_none(), "an unset setting is not written");
     }
 }

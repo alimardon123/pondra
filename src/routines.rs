@@ -2322,7 +2322,7 @@ impl OwnProcedures {
 /// `git::PROCEDURES`' (`OwnProcedure::names`, from here). A user's procedure takes none of them in a build without it either
 /// (`create`), so a build with it finds none of them taken (12-13 audit L10).
 pub const RUN_NAMES: &[&str] = &["run"];
-pub const PROJECT_NAMES: &[&str] = &["plan", "apply", "status", "capture"];
+pub const PROJECT_NAMES: &[&str] = &["plan", "apply", "status", "capture", "approve"];
 pub const GIT_NAMES: &[&str] = &["git_checkout", "git_status", "git_commit", "git_pull", "git_pull_request"];
 const KEPT: [&[&str]; 3] = [RUN_NAMES, PROJECT_NAMES, GIT_NAMES];
 
