@@ -582,15 +582,22 @@ impl Maker<'_> {
     /// DATABASE IF NOT EXISTS name CLONE from`, run as the caller, whose rights decide. None for a folder that is no
     /// project's (`toml`, the pondra.toml it will hold: none, or one that doesn't parse, which `CALL plan` names) and for a
     /// name that is no branch's (git's main lines, prod and the declared environments, which an apply changes).
-    async fn branch_database(&self, folder: &str, toml: Option<Vec<u8>>, branch: &str) -> Result<Option<String>> {
-        let toml = toml.and_then(|b| String::from_utf8(b).ok()).and_then(|t| toml::from_str::<crate::envs::Toml>(&t).ok());
-        let Some((db, from)) = toml.and_then(|t| crate::envs::branch_database(&t, branch)) else { return Ok(None) };
+    /// (The answer's `notice` when the folder's pondra.toml can't be read: the checkout goes on without a database, and says why.)
+    async fn branch_database(&self, folder: &str, toml: Option<Vec<u8>>, branch: &str) -> Result<(Option<String>, Option<String>)> {
+        let (toml, notice) = match toml {
+            None => (None, None),
+            Some(bytes) => match String::from_utf8(bytes).map_err(anyhow::Error::from).and_then(|t| crate::envs::read(&t)) {
+                Ok(t) => (Some(t), None),
+                Err(e) => (None, Some(format!("{folder}'s pondra.toml isn't read, so {branch} made no database: {e:#}"))),
+            },
+        };
+        let Some((db, from)) = toml.and_then(|t| crate::envs::branch_database(&t, branch)) else { return Ok((None, notice)) };
         let sql = crate::envs::made_from(&db, &from);
         let req = crate::routines::Request { sql: sql.clone(), ..Default::default() };
         Box::pin(crate::statement::run_rows(self.app, req, crate::statement::How::NONE, self.who.clone()))
             .await
             .with_context(|| format!("{folder} is left as it was: the branch {branch} goes with the database {db}, made by {sql}"))?;
-        Ok(Some(db))
+        Ok((Some(db), notice))
     }
 }
 
@@ -622,6 +629,14 @@ async fn checkout(maker: &Maker<'_>, folder: &str, v: &Value, secret: Option<Str
     }
 }
 
+/// A checkout's answer, with the notice that says what was left undone, when there is one.
+fn with_notice(mut answer: Value, notice: Option<String>) -> Value {
+    if let Some(n) = notice {
+        answer["notice"] = json!(n);
+    }
+    answer
+}
+
 /// A tag's commit, or refused by its name.
 async fn tagged(host: &dyn Host, repository: &str, tag: &str) -> Result<String> {
     host.tag(tag).await?.ok_or_else(|| crate::codes::coded("42704", format!("{repository} has no tag {tag}")))
@@ -643,18 +658,18 @@ async fn first(maker: &Maker<'_>, folder: &str, repository: Option<String>, bran
         None => host.head(&branch).await?.ok_or_else(|| crate::codes::coded("42704", format!("{repository} has no branch {branch}")))?,
     };
     let files = host.files(&commit).await?;
-    let database = match tag {
-        Some(_) => None,
+    let (database, notice) = match tag {
+        Some(_) => (None, None),
         None => maker.branch_database(folder, toml_of(host.as_ref(), &files).await?, &branch).await?,
     };
     move_files(lake, host.as_ref(), folder, &BTreeMap::new(), &files, by, scope).await?;
     let n = files.len();
     let record = Record { repository: repository.clone(), branch: branch.clone(), commit: commit.clone(), files, tag: tag.clone() };
     save_record(lake, folder, &record, None, by).await?;
-    Ok(match tag {
+    Ok(with_notice(match tag {
         Some(tag) => json!({"folder": folder, "repository": repository, "tag": tag, "commit": commit, "files": n}),
         None => json!({"folder": folder, "repository": repository, "branch": branch, "commit": commit, "files": n, "database": database}),
-    })
+    }, notice))
 }
 
 /// A Git folder's checkout of a tag: the tag's files over the folder (refused with local changes, as a branch's are),
@@ -700,16 +715,16 @@ async fn switch(maker: &Maker<'_>, folder: &str, mut record: Record, read_at: &s
         return Ok(json!({"folder": folder, "branch": branch, "unchanged": true}));
     }
     let host = host_for(lake, &record.repository, secret.as_deref(), scope).await?;
-    let (made, database) = match host.head(&branch).await? {
+    let (made, database, notice) = match host.head(&branch).await? {
         Some(commit) => {
             let local = changes(&record.files, &ids_of(lake, folder).await?);
             ensure!(local.is_empty(), crate::codes::coded("55000", format!("{folder} has changes not committed: {}: git_commit them or put them back first", names(&local))));
             let files = host.files(&commit).await?;
-            let database = maker.branch_database(folder, toml_of(host.as_ref(), &files).await?, &branch).await?;
+            let (database, notice) = maker.branch_database(folder, toml_of(host.as_ref(), &files).await?, &branch).await?;
             move_files(lake, host.as_ref(), folder, &record.files, &files, by, scope).await?;
             record.files = files;
             record.commit = commit;
-            (false, database)
+            (false, database, notice)
         }
         None => {
             // (the folder's own pondra.toml, local changes and all: what the new branch holds)
@@ -718,14 +733,14 @@ async fn switch(maker: &Maker<'_>, folder: &str, mut record: Record, read_at: &s
                 Err(e) if missing(&e) => None,
                 Err(e) => return Err(e),
             };
-            let database = maker.branch_database(folder, toml, &branch).await?;
+            let (database, notice) = maker.branch_database(folder, toml, &branch).await?;
             host.make_branch(&branch, &record.commit).await?;
-            (true, database)
+            (true, database, notice)
         }
     };
     (record.branch, record.tag) = (branch, None);
     save_record(lake, folder, &record, Some(read_at), by).await?;
-    Ok(json!({"folder": folder, "repository": record.repository, "branch": record.branch, "commit": record.commit, "files": record.files.len(), "made": made, "database": database}))
+    Ok(with_notice(json!({"folder": folder, "repository": record.repository, "branch": record.branch, "commit": record.commit, "files": record.files.len(), "made": made, "database": database}), notice))
 }
 
 /// `git_commit`: the folder's local changes (or only `paths`) on top of the record's commit, moved

@@ -638,7 +638,7 @@ fn carried(one: &str) -> Option<Vec<Carried>> {
     static DECLARE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?is)^declare\s+(?:"[^"]+"|\w+)\s+(?:\w+\s+)*?cursor\s+(?:with(?:out)?\s+hold\s+)?for\s+"#).expect("a regex"));
     static PREPARE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?is)^prepare\s+(?:"[^"]+"|\w+)\s*(?:\([^)]*\))?\s*as\s+"#).expect("a regex"));
     static COPY: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)^copy\s*\(").expect("a regex"));
-    static VALUE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)^(?:\$|set\s+\$|set\s+variable\s+\$?|declare\s+(?:parameter\s+)?\$)[a-z_]\w*\b[^=;]*?(?::=|=|\bto\b|\bdefault\b)\s*").expect("a regex"));
+    static VALUE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)^(?:\$|set\s+\$|set\s+variable\s+\$?|declare\s+(?:parameter\s+)?\$)[^\W\d]\w*\b[^=;]*?(?::=|=|\bto\b|\bdefault\b)\s*").expect("a regex"));
     let s = crate::text::first_word(one);
     let lead = one.len() - s.len();
     let end = one.trim_end().trim_end_matches(';').trim_end().len();

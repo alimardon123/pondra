@@ -136,10 +136,10 @@ pub fn refused(sql: &str) -> Result<()> {
 /// materialized view follows a lake table, and `views::written_in` leaves a query with MATCH_RECOGNIZE as written.
 fn reads_cte(sql: &str, code: &[bool]) -> bool {
     static INPUT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\b(?:from|join)\s+([a-z_][a-z0-9_]*)\s+(?:as\s+)?(?:[a-z_][a-z0-9_]*\s+)?match_recognize\b").expect("a regex")
+        Regex::new(r"(?i)\b(?:from|join)\s+([^\W\d]\w*)\s+(?:as\s+)?(?:[^\W\d]\w*\s+)?match_recognize\b").expect("a regex")
     });
     static CTE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:\bwith(?:\s+recursive)?|,)\s*([a-z_][a-z0-9_]*)\s*(?:\([^()]*\)\s*)?as\s*(?:(?:not\s+)?materialized\s*)?\(").expect("a regex")
+        Regex::new(r"(?i)(?:\bwith(?:\s+recursive)?|,)\s*([^\W\d]\w*)\s*(?:\([^()]*\)\s*)?as\s*(?:(?:not\s+)?materialized\s*)?\(").expect("a regex")
     });
     let names = |re: &Regex| re.captures_iter(sql).filter(|c| code[c.get(0).expect("a match").start()]).map(|c| c[1].to_ascii_lowercase()).collect::<Vec<_>>();
     let ctes = names(&CTE);
@@ -159,7 +159,7 @@ pub fn shown(sql: &str) -> Cow<'_, str> {
     // the hoisted subquery's head, and what follows its CTE: the input's name, then the clause (as sqlparser or `text` wrote it)
     static HOIST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\(with\s+__mr_input\s+as\s*\(").expect("a regex"));
     static READ: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)^\s*select\s+\*\s+from\s+__mr_input(?P<between>(?:\s+(?:as\s+)?[a-z_][a-z0-9_]*)?\s+)(?P<clause>match_recognize\b)").expect("a regex")
+        Regex::new(r"(?i)^\s*select\s+\*\s+from\s+__mr_input(?P<between>(?:\s+(?:as\s+)?[^\W\d]\w*)?\s+)(?P<clause>match_recognize\b)").expect("a regex")
     });
     static WITHIN_DEFINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bdefine\s+__mr_within\s+as\s+").expect("a regex"));
     if !sql.contains("__mr_") && !sql.contains("pondra_") {

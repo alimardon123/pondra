@@ -178,6 +178,8 @@ radix engine
 duck_scalars engine
 duck_text engine
 eager engine
+page_first engine
+from_last engine
 engine engine
 expander engine
 explain engine
@@ -252,6 +254,7 @@ refusals engine
 lateral engine
 using engine
 scopes engine
+dotted_keys engine
 folded engine
 tried engine
 list_reduce engine
@@ -333,6 +336,7 @@ returning engine
 nested_rows engine
 reuse engine
 named_once engine
+stays engine
 routines engine
 rules engine
 rules_of_change engine

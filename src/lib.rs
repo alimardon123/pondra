@@ -146,6 +146,7 @@ mod matcher;
 mod pattern;
 mod lateral;
 mod unnest_deep;
+mod dotted_keys; // (`payload.userId`: a key read by a dot kept as it is written, before a name is folded)
 mod folded; // (a name written without quotes read in lower case, before a pass compares it)
 mod using; // (the one column a join by names makes, `USING (k)`: the front's pass)
 mod scopes; // (the walk of a statement's scopes, a query at a time: `Scopes`, which `using` implements)
@@ -249,11 +250,14 @@ mod same_names;
 mod apart;
 mod late_rows;
 mod eager;
+mod from_last; // (a top-N's first batch from its last row, where the newest came last)
+mod page_first; // (a page of a LEFT JOIN's rows, taken before the join)
 mod morsels;
 mod median;
 mod nested_rows; // (the side a nested loop join holds is read once, in memory or on disk)
 mod reuse;
 mod named_once;
+mod stays; // (the conditions that don't go below a step)
 use pondra_catalog::bounds;
 use pondra_catalog::data_file;
 use pondra_catalog::scan;
