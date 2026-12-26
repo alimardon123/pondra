@@ -3303,11 +3303,7 @@ impl OptimizerRule for JoinOrder {
         if leaves.len() < 3 {
             return Ok(Transformed::no(plan)); // (two inputs: the build side is chosen by size when it runs)
         }
-        let Some(mut sizes) = leaves.iter().map(size).collect::<Option<Vec<Size>>>() else { return Ok(Transformed::no(plan)) };
-        // (only what is known of the keys' columns is ever asked for, and every join weighed copies it: with every column's,
-        // that was a tenth of the planning of TPC-DS and half of q64's)
-        let named: std::collections::HashSet<&str> = keys.iter().flat_map(|(l, r)| [l, r]).flat_map(|e| e.column_refs()).map(|c| c.name.as_str()).collect();
-        sizes.iter_mut().for_each(|s| s.only(&named));
+        let Some(sizes) = leaves.iter().map(size).collect::<Option<Vec<Size>>>() else { return Ok(Transformed::no(plan)) };
         let asked: Vec<usize> = (0..leaves.len()).collect();
         // The greedy order from every input in turn, the cheapest taken: starting from the smallest
         // alone began TPC-DS q72 at its 5 warehouses, then all of the inventory (81 s; DuckDB's
@@ -3317,19 +3313,19 @@ impl OptimizerRule for JoinOrder {
         // Costed over which inputs each key reads (`reads`), not over schemas built a step at a time:
         // every start's every candidate, in an 18-table query, made q64's planning 0.5 s longer.
         let Some(sides) = reads(&leaves, &keys, plan.schema()) else { return Ok(Transformed::no(plan)) };
+        let places = Places::of(&keys);
+        let inputs: Vec<Weighed> = sizes.iter().map(|s| places.weighed(s)).collect();
+        let on: Vec<Key> = keys.iter().map(|k| places.key(k)).collect();
+        // Both costed the same way.
+        let Some((_, was)) = as_written(&plan, equality, &places, &mut inputs.iter()) else { return Ok(Transformed::no(plan)) };
         let mut starts = asked.clone();
         starts.sort_by_key(|&i| (sizes[i].rows, i)); // (ties: the smallest first, as before)
         let mut best: Option<(u64, Vec<usize>)> = None;
         for first in starts {
-            let order = cheapest(&sizes, &keys, &sides, first);
-            if let Some(cost) = rows_moved(&sizes, &keys, &sides, &order) {
-                if best.as_ref().is_none_or(|(b, _)| cost < *b) {
-                    best = Some((cost, order));
-                }
-            }
+            let most = best.as_ref().map_or(u64::MAX, |(cost, _)| *cost);
+            best = cheapest(&inputs, &on, &sides, first, most).or(best);
         }
-        // Both costed the same way.
-        let (Some((_, was)), Some((now, order))) = (as_written(&plan, equality, &mut sizes.iter()), best) else { return Ok(Transformed::no(plan)) };
+        let Some((now, order)) = best else { return Ok(Transformed::no(plan)) };
         if crate::env::is_set("PONDRA_DEBUG_JOIN_ORDER") {
             let named: Vec<String> = leaves.iter().zip(&sizes).map(|(l, s)| format!("{} ({} rows{})", l.display(), s.rows, if s.learned { ", learned" } else { "" })).collect();
             eprintln!("join order: as written {was} rows moved, {now} in the order {order:?} of {named:?}");
@@ -3532,37 +3528,49 @@ impl Size {
 
     /// What is known of the column of this name.
     fn known(&self, name: &str) -> Known { self.columns.get(name).copied().unwrap_or_default() }
+}
 
-    /// Leaves what is known of these columns alone.
-    fn only(&mut self, columns: &std::collections::HashSet<&str>) { self.columns.retain(|c, _| columns.contains(&**c)) }
+/// A join's input as the orders are weighed (`JoinOrder`): its rows, and what is known of each column the keys read, by its
+/// place among them (`Places`). Every step weighed asks for some of them and every step taken makes them anew: by name, that was
+/// a third of the planning of TPC-DS q64 and its 18 tables.
+#[derive(Clone)]
+struct Weighed {
+    rows: u64,
+    columns: Vec<Known>,
+}
 
-    /// The values `e` may hold when it is a key of its table (`Known::key`).
-    fn key(&self, e: &Expr) -> Option<u64> {
+/// A join key as the orders are weighed: the place of the column each side is, None for any other expression.
+type Key = (Option<usize>, Option<usize>);
+
+/// The columns some join keys read, each by name in its place.
+struct Places<'a>(std::collections::HashMap<&'a str, usize>);
+
+impl<'a> Places<'a> {
+    fn of(keys: &'a [(Expr, Expr)]) -> Places<'a> {
+        let mut places = std::collections::HashMap::new();
+        for c in keys.iter().flat_map(|(l, r)| [l, r]).flat_map(|e| e.column_refs()) {
+            let next = places.len();
+            places.entry(c.name.as_str()).or_insert(next);
+        }
+        Places(places)
+    }
+
+    /// The place of the column `e` is, through a name or a cast over it.
+    fn at(&self, e: &Expr) -> Option<usize> {
         match e {
-            Expr::Column(c) => self.known(&c.name).key,
-            Expr::Alias(a) => self.key(&a.expr),
-            Expr::Cast(c) => self.key(&c.expr),
+            Expr::Column(c) => self.0.get(c.name.as_str()).copied(),
+            Expr::Alias(a) => self.at(&a.expr),
+            Expr::Cast(c) => self.at(&c.expr),
             _ => None,
         }
     }
 
-    fn of(&self, e: &Expr) -> Option<u64> {
-        match e {
-            Expr::Column(c) => self.known(&c.name).distinct,
-            Expr::Alias(a) => self.of(&a.expr),
-            Expr::Cast(c) => self.of(&c.expr),
-            _ => None,
-        }
-    }
+    fn key(&self, (l, r): &(Expr, Expr)) -> Key { (self.at(l), self.at(r)) }
 
-    /// The least and greatest values `e`'s column has in its table (`Known::bound`).
-    fn bound(&self, e: &Expr) -> Option<(f64, f64)> {
-        match e {
-            Expr::Column(c) => self.known(&c.name).bound,
-            Expr::Alias(a) => self.bound(&a.expr),
-            Expr::Cast(c) => self.bound(&c.expr),
-            _ => None,
-        }
+    fn weighed(&self, s: &Size) -> Weighed {
+        let mut columns = vec![Known::default(); self.0.len()];
+        self.0.iter().for_each(|(name, &at)| columns[at] = s.known(name));
+        Weighed { rows: s.rows, columns }
     }
 }
 
@@ -3580,27 +3588,21 @@ fn of_both<V: PartialEq>(a: Option<V>, b: Option<V>) -> Option<V> {
 /// none of that side's columns keeps more values than those rows: inventory joined to all of
 /// `date_dim` by its 261 dates keeps 261 of the dates' weeks, not all 10,436, and a later join on
 /// the week counted as if 2% of inventory met each day of a year (TPC-DS q72).
-fn joined(a: &Size, b: &Size, on: &[(&Expr, &Expr)], rows: u64) -> Size {
+fn joined(mut a: Weighed, b: &Weighed, on: &[Key], rows: u64) -> Weighed {
     let (mut met_a, mut met_b) = (1f64, 1f64); // (the share of each side's rows that meets the other)
-    for &(l, r) in on {
-        let (da, db) = key_values(a, b, l, r);
+    for &key in on {
+        let (da, db) = key_values(&a, b, key);
         (met_a, met_b) = (met_a.min(db / da), met_b.min(da / db));
     }
-    let left = |s: &Size, met: f64| rows.min((s.rows as f64 * met).ceil() as u64);
-    let (left_a, left_b) = (left(a, met_a), left(b, met_b));
-    // (a key's values are still among its table's, and a column's within its table's bounds)
-    let on_its_side = |k: &Known, left: u64| Known { distinct: k.distinct.map(|n| n.min(left)), span: None, ..*k };
-    let mut columns: Columns = a.columns.iter().map(|(c, k)| (c.clone(), on_its_side(k, left_a))).collect();
-    for (c, k) in &b.columns {
-        let k = on_its_side(k, left_b);
-        let both = |had: &mut Known| {
-            // (the smaller: the join looks no cheaper than it is)
-            let distinct = had.distinct.into_iter().chain(k.distinct).min();
-            *had = Known { distinct, span: None, key: of_both(had.key, k.key), bound: of_both(had.bound, k.bound) };
-        };
-        columns.entry(c.clone()).and_modify(both).or_insert(k);
+    let left = |s: &Weighed, met: f64| rows.min((s.rows as f64 * met).ceil() as u64);
+    let (left_a, left_b) = (left(&a, met_a), left(b, met_b));
+    for (k, other) in a.columns.iter_mut().zip(&b.columns) {
+        // (a name both have: the smaller, so the join looks no cheaper than it is)
+        let distinct = k.distinct.map(|n| n.min(left_a)).into_iter().chain(other.distinct.map(|n| n.min(left_b))).min();
+        // (a key's values are still among its table's, and a column's within its table's bounds)
+        *k = Known { distinct, span: None, key: of_both(k.key, other.key), bound: of_both(k.bound, other.bound) };
     }
-    Size { rows, learned: false, columns }
+    Weighed { rows, ..a }
 }
 
 /// The distinct values each side of a join key counts. Where one side's column is its table's key (a value of its own
@@ -3614,17 +3616,15 @@ fn joined(a: &Size, b: &Size, on: &[(&Expr, &Expr)], rows: u64) -> Size {
 /// which can look like a key (500,000 rows over a span of 1.9 million values, where no sketch counted them) but cover
 /// only part of the range (TPC-DS q18, q84). Where either side's bounds are unknown (a renamed or computed column: a CTE's
 /// `sr_store_sk AS ctr_store_sk`), the key's count holds, as it did: held back there, TPC-DS q1 and q65 ran a third slower.
-fn key_values(a: &Size, b: &Size, l: &Expr, r: &Expr) -> (f64, f64) {
-    let d = |s: &Size, e: &Expr| s.of(e).unwrap_or(s.rows).max(1) as f64;
-    let outside = |s: &Size, e: &Expr, key: &Size, k: &Expr| matches!((s.bound(e), key.bound(k)), (Some((lo, hi)), Some((klo, khi))) if lo < klo || hi > khi);
-    let (mut da, mut db) = (d(a, l), d(b, r));
-    if let Some(k) = a.key(l).filter(|_| !outside(b, r, a, l)) {
-        db = db.min(k.max(1) as f64);
-    }
-    if let Some(k) = b.key(r).filter(|_| !outside(a, l, b, r)) {
-        da = da.min(k.max(1) as f64);
-    }
-    (da, db)
+fn key_values(a: &Weighed, b: &Weighed, (l, r): Key) -> (f64, f64) {
+    let known = |s: &Weighed, at: Option<usize>| at.map_or(Known::default(), |at| s.columns[at]);
+    let (l, r) = (known(a, l), known(b, r));
+    let outside = |k: &Known, key: &Known| matches!((k.bound, key.bound), (Some((lo, hi)), Some((klo, khi))) if lo < klo || hi > khi);
+    let values = |k: &Known, rows: u64, other: &Known| {
+        let all = k.distinct.unwrap_or(rows).max(1);
+        other.key.filter(|_| !outside(k, other)).map_or(all, |key| all.min(key.max(1))) as f64
+    };
+    (values(&l, a.rows, &r), values(&r, b.rows, &l))
 }
 
 /// How many rows a join of `a` and `b` on `on` leaves: every row of one side meets the rows of the
@@ -3635,15 +3635,12 @@ fn key_values(a: &Size, b: &Size, l: &Expr, r: &Expr) -> (f64, f64) {
 /// several keys counts the one that spreads the rows most, not their product: the keys of a row
 /// go together (lineitem's part and supplier are partsupp's key), and multiplied they made TPC-H q9
 /// start by joining partsupp to all of lineitem, as if 2,400 rows came out (6 million do).
-fn join_rows(a: &Size, b: &Size, on: &[(&Expr, &Expr)]) -> u64 {
+fn join_rows(a: &Weighed, b: &Weighed, on: &[Key]) -> u64 {
     let (ra, rb) = (a.rows.max(1) as f64, b.rows.max(1) as f64);
     if on.is_empty() {
         return (ra * rb).min(u64::MAX as f64) as u64; // a cross join
     }
-    let widest: f64 = on.iter().map(|(l, r)| {
-        let (da, db) = key_values(a, b, l, r);
-        da.max(db).max(1.0)
-    }).fold(1.0, f64::max);
+    let widest = on.iter().map(|&key| key_values(a, b, key)).fold(1.0, |most: f64, (da, db)| most.max(da).max(db));
     (ra * rb / widest).max(1.0).min(u64::MAX as f64) as u64
 }
 
@@ -3668,76 +3665,52 @@ fn reads(leaves: &[LogicalPlan], keys: &[(Expr, Expr)], all: &DFSchema) -> Optio
 
 /// The keys that join input `i` to the inputs in `built`, each written (built side, `i`'s side), as
 /// `connect` finds them in the schemas.
-fn joining<'a>(keys: &'a [(Expr, Expr)], sides: &[Option<(u64, u64)>], built: u64, i: usize) -> Vec<(&'a Expr, &'a Expr)> {
-    let mut on: Vec<(&Expr, &Expr)> = vec![];
-    for ((l, r), side) in keys.iter().zip(sides) {
-        let pair = match *side {
-            Some((a, b)) if a & !built == 0 && b == 1 << i => (l, r),
-            Some((a, b)) if b & !built == 0 && a == 1 << i => (r, l),
-            _ => continue,
-        };
-        if !on.contains(&pair) {
-            on.push(pair);
-        }
-    }
-    on
+fn joining(keys: &[Key], sides: &[Option<(u64, u64)>], built: u64, i: usize) -> Vec<Key> {
+    let key = |(&(l, r), side): (&Key, &Option<(u64, u64)>)| match *side {
+        Some((a, b)) if a & !built == 0 && b == 1 << i => Some((l, r)),
+        Some((a, b)) if b & !built == 0 && a == 1 << i => Some((r, l)),
+        _ => None,
+    };
+    keys.iter().zip(sides).filter_map(key).collect()
 }
 
-/// The order to join the inputs in, starting from `first`: each time the input that leaves the
-/// fewest rows. Inputs that share no key with what is built go last — a cross join the query
-/// already asked for, never one this makes up.
-fn cheapest(sizes: &[Size], keys: &[(Expr, Expr)], sides: &[Option<(u64, u64)>], first: usize) -> Vec<usize> {
-    let mut todo: Vec<usize> = (0..sizes.len()).filter(|&i| i != first).collect();
-    todo.sort_by_key(|&i| (sizes[i].rows, i));
-    let (mut order, mut built, mut mask) = (vec![first], sizes[first].clone(), 1u64 << first);
+/// The order to join the inputs in, starting from `first`, each time the input that leaves the
+/// fewest rows, and what it costs: the rows every step leaves, added up. None where a step has
+/// nothing to join on (a cross join the query asked for: not an order worth trusting), or once it
+/// costs `most` or more.
+fn cheapest(inputs: &[Weighed], keys: &[Key], sides: &[Option<(u64, u64)>], first: usize, most: u64) -> Option<(u64, Vec<usize>)> {
+    let mut todo: Vec<usize> = (0..inputs.len()).filter(|&i| i != first).collect();
+    todo.sort_by_key(|&i| (inputs[i].rows, i));
+    let (mut order, mut built, mut mask, mut cost) = (vec![first], inputs[first].clone(), 1u64 << first, 0u64);
     while !todo.is_empty() {
-        let mut best: Option<(u64, usize, usize)> = None; // (rows, whether it is joined at all, place in todo)
-        for (at, &i) in todo.iter().enumerate() {
-            let on = joining(keys, sides, mask, i);
-            let rank = (join_rows(&built, &sizes[i], &on), usize::from(on.is_empty()), at);
-            if best.is_none_or(|b| (rank.1, rank.0) < (b.1, b.0)) {
-                best = Some(rank);
-            }
+        let steps = todo.iter().enumerate().map(|(at, &i)| (at, joining(keys, sides, mask, i))).filter(|(_, on)| !on.is_empty());
+        let (rows, at, on) = steps.map(|(at, on)| (join_rows(&built, &inputs[todo[at]], &on), at, on)).min_by_key(|&(rows, at, _)| (rows, at))?;
+        cost = cost.saturating_add(rows);
+        if cost >= most {
+            return None;
         }
-        let (rows, _, at) = best.expect("something is left to join");
         let i = todo.remove(at);
-        let on = joining(keys, sides, mask, i);
-        (built, mask) = (joined(&built, &sizes[i], &on, rows), mask | 1 << i);
+        (built, mask) = (joined(built, &inputs[i], &on, rows), mask | 1 << i);
         order.push(i);
     }
-    order
+    Some((cost, order))
 }
 
 /// What the tree as the query wrote it costs, and how big its result is — the shape it has, which
-/// may be deeper than left-deep. The order this rule picks has to beat this to be worth it. (`sizes`:
-/// its inputs', in the order `flatten` finds them.)
-fn as_written(plan: &LogicalPlan, equality: NullEquality, sizes: &mut std::slice::Iter<Size>) -> Option<(Size, u64)> {
+/// may be deeper than left-deep. The order this rule picks has to beat this to be worth it. (`inputs`:
+/// in the order `flatten` finds them.)
+fn as_written(plan: &LogicalPlan, equality: NullEquality, places: &Places, inputs: &mut std::slice::Iter<Weighed>) -> Option<(Weighed, u64)> {
     let j = match plan {
         LogicalPlan::Join(j) if flat(j, equality) => j,
-        _ => return sizes.next().map(|s| (s.clone(), 0)),
+        _ => return inputs.next().map(|s| (s.clone(), 0)),
     };
-    let ((l, cl), (r, cr)) = (as_written(&j.left, equality, sizes)?, as_written(&j.right, equality, sizes)?);
-    let (on, _) = equalities(j);
+    let ((l, cl), (r, cr)) = (as_written(&j.left, equality, places, inputs)?, as_written(&j.right, equality, places, inputs)?);
+    let on: Vec<Key> = equalities(j).0.iter().map(|k| places.key(k)).collect();
     if on.is_empty() {
         return None;
     }
-    let on: Vec<(&Expr, &Expr)> = on.iter().map(|(a, b)| (a, b)).collect();
     let rows = join_rows(&l, &r, &on);
-    Some((joined(&l, &r, &on, rows), cl.saturating_add(cr).saturating_add(rows)))
-}
-
-/// What joining them left-deep in this order costs: the rows every step leaves, added up.
-fn rows_moved(sizes: &[Size], keys: &[(Expr, Expr)], sides: &[Option<(u64, u64)>], order: &[usize]) -> Option<u64> {
-    let (mut built, mut mask, mut total) = (sizes[order[0]].clone(), 1u64 << order[0], 0u64);
-    for &i in &order[1..] {
-        let on = joining(keys, sides, mask, i);
-        if on.is_empty() {
-            return None; // a step with nothing to join on: not an order worth trusting
-        }
-        let rows = join_rows(&built, &sizes[i], &on);
-        (built, mask, total) = (joined(&built, &sizes[i], &on, rows), mask | 1 << i, total.saturating_add(rows));
-    }
-    Some(total)
+    Some((joined(l, &r, &on, rows), cl.saturating_add(cr).saturating_add(rows)))
 }
 
 /// The keys that join `right` to what is built, each written (built side, right side) and with
@@ -4139,6 +4112,16 @@ mod tests {
         Size::whole(rows, columns.iter().map(|c| (c.0, Some(c.1), Some((c.2, c.3)))))
     }
 
+    /// The two sides of a join on `on` as they are weighed, what they leave joined, and where each of `names` is.
+    fn met<const N: usize>(a: &Size, b: &Size, on: &[(Expr, Expr)], names: [&str; N]) -> (u64, [Known; N]) {
+        let all: Vec<(Expr, Expr)> = on.iter().cloned().chain(names.iter().map(|n| (col(*n), col(*n)))).collect();
+        let places = Places::of(&all);
+        let (a, b, on) = (places.weighed(a), places.weighed(b), on.iter().map(|k| places.key(k)).collect::<Vec<_>>());
+        let rows = join_rows(&a, &b, &on);
+        let both = joined(a, &b, &on, rows);
+        (rows, names.map(|n| both.columns[places.at(&col(n)).unwrap()]))
+    }
+
     /// A month of 200 years of dates is a month of them (both ends of the range together), a year
     /// one of its 201 values, and a condition nothing knows about about a third.
     #[test]
@@ -4198,10 +4181,8 @@ mod tests {
     fn a_join_keeps_only_the_values_it_meets() {
         let inventory = table(11_745_000, &[("inv_date_sk", 261, 2_450_815.0, 2_452_635.0)]);
         let dates = table(73_049, &[("d_date_sk", 73_049, 2_415_022.0, 2_488_070.0), ("d_week_seq", 10_436, 1.0, 10_436.0)]);
-        let (l, r) = (col("inv_date_sk"), col("d_date_sk"));
-        let both = joined(&inventory, &dates, &[(&l, &r)], join_rows(&inventory, &dates, &[(&l, &r)]));
-        assert_eq!(both.rows, 11_745_000);
-        assert_eq!(["d_week_seq", "d_date_sk", "inv_date_sk"].map(|c| both.known(c).distinct), [Some(261); 3]);
+        let (rows, columns) = met(&inventory, &dates, &[(col("inv_date_sk"), col("d_date_sk"))], ["d_week_seq", "d_date_sk", "inv_date_sk"]);
+        assert_eq!((rows, columns.map(|k| k.distinct)), (11_745_000, [Some(261); 3]));
     }
 
     /// A foreign key's values are among its key's: every `lineitem` row meets its order, though the order keys are 15
@@ -4211,30 +4192,28 @@ mod tests {
     fn a_foreign_key_meets_its_key() {
         let orders = table(15_000_000, &[("o_orderkey", 15_000_000, 1.0, 60_000_000.0)]);
         let lineitem = table(60_000_000, &[("l_orderkey", 60_000_000, 1.0, 60_000_000.0), ("l_partkey", 2_000_000, 1.0, 2_000_000.0)]);
-        let (l, r) = (col("o_orderkey"), col("l_orderkey"));
-        assert_eq!(join_rows(&orders, &lineitem, &[(&l, &r)]), 60_000_000);
-        assert_eq!(join_rows(&orders.cut(2_000_000), &lineitem, &[(&l, &r)]), 8_000_000);
-        let both = joined(&orders, &lineitem, &[(&l, &r)], 60_000_000);
-        assert_eq!(both.known("l_partkey").distinct, Some(2_000_000)); // (all of lineitem met an order: none of its parts is lost)
+        let order = [(col("o_orderkey"), col("l_orderkey"))];
+        let rows = |a: &Size, b: &Size, on: &[(Expr, Expr)]| met(a, b, on, []).0;
+        let (all, [parts]) = met(&orders, &lineitem, &order, ["l_partkey"]);
+        assert_eq!((all, parts.distinct), (60_000_000, Some(2_000_000))); // (all of lineitem met an order: none of its parts is lost)
+        assert_eq!(rows(&orders.cut(2_000_000), &lineitem, &order), 8_000_000);
         let inventory = table(11_745_000, &[("inv_date_sk", 261, 2_450_815.0, 2_452_635.0)]);
         let dates = table(73_049, &[("d_date_sk", 73_049, 2_415_022.0, 2_488_070.0)]);
-        let (l, r) = (col("inv_date_sk"), col("d_date_sk"));
-        assert_eq!(join_rows(&inventory, &dates, &[(&l, &r)]), 11_745_000);
-        assert_eq!(join_rows(&inventory, &dates.cut(365), &[(&l, &r)]), 11_745_000); // (as before: by the year's 365 dates)
+        let day = [(col("inv_date_sk"), col("d_date_sk"))];
+        assert_eq!(rows(&inventory, &dates, &day), 11_745_000);
+        assert_eq!(rows(&inventory, &dates.cut(365), &day), 11_745_000); // (as before: by the year's 365 dates)
         // A table of a year's orders holds a key, but lineitem's order keys run past it: they aren't all its (11-08 audit
         // M10), so the join counts its 1 million keys against lineitem's 15 million values, 4 million rows, not 60.
         let year = table(1_000_000, &[("o_orderkey", 1_000_000, 56_000_001.0, 60_000_000.0)]);
         let lineitem = table(60_000_000, &[("l_orderkey", 15_000_000, 1.0, 60_000_000.0)]);
-        let (l, r) = (col("o_orderkey"), col("l_orderkey"));
-        assert_eq!(join_rows(&year, &lineitem, &[(&l, &r)]), 4_000_000);
+        assert_eq!(rows(&year, &lineitem, &order), 4_000_000);
         // Where the other side's bounds aren't known (a CTE's renamed column), its values are the key's, as before.
-        let renamed = Size { rows: 60_000_000, columns: [("l_orderkey".into(), Known { distinct: Some(15_000_000), ..Default::default() })].into_iter().collect(), ..Default::default() };
-        assert_eq!(join_rows(&year, &renamed, &[(&l, &r)]), 60_000_000);
+        let renamed = Size::whole(60_000_000, [("l_orderkey", Some(15_000_000), None)].into_iter());
+        assert_eq!(rows(&year, &renamed, &order), 60_000_000);
         // Two tables' columns of one name are neither's after their join: each table's `id` a key of its own.
         let (a, b) = (table(100, &[("id", 100, 1.0, 100.0)]), table(1_000, &[("id", 1_000, 1.0, 1_000.0), ("v", 10, 0.0, 9.0)]));
-        let both = joined(&a, &b, &[], 100_000);
-        assert!(both.known("id").key.is_none() && both.known("id").bound.is_none(), "{:?}", both.known("id"));
-        assert_eq!((both.known("id").distinct, both.known("v").bound), (Some(100), Some((0.0, 9.0))));
+        let (all, [id, v]) = met(&a, &b, &[], ["id", "v"]);
+        assert_eq!((all, id.distinct, id.key, id.bound, v.bound), (100_000, Some(100), None, None, Some((0.0, 9.0))));
     }
 
     /// Customers meet suppliers by nation and suppliers their nation, so customers meet their
