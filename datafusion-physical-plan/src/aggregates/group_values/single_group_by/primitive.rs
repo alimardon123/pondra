@@ -23,9 +23,9 @@ use arrow::array::{
     cast::AsArray,
 };
 use arrow::datatypes::{DataType, i256};
-use datafusion_common::{Result, resources_datafusion_err};
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::utils::split_vec_min_alloc;
+use datafusion_common::{Result, resources_datafusion_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::EmitTo;
 use half::f16;
@@ -102,12 +102,12 @@ trait Halves: Copy {
     /// Four of the value's bytes, those that differ the most between the values of a column.
     fn half(self) -> u32;
 
-    /// Whether the bytes that `half` leaves out are the same, so that an equal half is an equal value.
-    fn same_rest(self, other: Self) -> bool;
+    /// The value whose half is `half` and whose other bytes are this one's.
+    fn with_half(self, half: u32) -> Self;
 }
 
 macro_rules! halves {
-    ($($t:ty),+: $half:expr, $same_rest:expr) => {
+    ($($t:ty),+: $half:expr, $with_half:expr) => {
         $(impl Halves for $t {
             #[inline(always)]
             fn half(self) -> u32 {
@@ -116,27 +116,30 @@ macro_rules! halves {
             }
 
             #[inline(always)]
-            fn same_rest(self, other: Self) -> bool {
-                let same_rest: fn(Self, Self) -> bool = $same_rest;
-                same_rest(self, other)
+            fn with_half(self, half: u32) -> Self {
+                let with_half: fn(Self, u32) -> Self = $with_half;
+                with_half(self, half)
             }
         })+
     };
 }
 
-halves!(i8, i16, i32, u8, u16, u32: |v| v as u32, |_, _| true);
-halves!(i64, u64, i128: |v| v as u32, |v, w| v >> 32 == w >> 32);
-halves!(i256: |v| v.to_parts().0 as u32, |v, w| {
-    let ((v, high), (w, other)) = (v.to_parts(), w.to_parts());
-    (v >> 32, high) == (w >> 32, other)
+halves!(i8, i16, i32, u8, u16, u32: |v| v as u32, |_, half| half as Self);
+halves!(i64, u64, i128: |v| v as u32, |v, half| v >> 32 << 32 | half as Self);
+halves!(i256: |v| v.to_parts().0 as u32, |v, half| {
+    let (low, high) = v.to_parts();
+    i256::from_parts(low >> 32 << 32 | half as u128, high)
 });
-halves!(IntervalDayTime: |v| v.milliseconds as u32, |v, w| v.days == w.days);
-halves!(IntervalMonthDayNano: |v| v.nanoseconds as u32, |v, w| {
-    (v.months, v.days, v.nanoseconds >> 32) == (w.months, w.days, w.nanoseconds >> 32)
+halves!(IntervalDayTime: |v| v.milliseconds as u32, |v, half| Self::new(v.days, half as i32));
+halves!(IntervalMonthDayNano: |v| v.nanoseconds as u32, |v, half| {
+    Self::new(v.months, v.days, v.nanoseconds >> 32 << 32 | half as i64)
 });
-halves!(f16, f32: |v| v.to_bits() as u32, |_, _| true);
+halves!(f16: |v| v.to_bits() as u32, |_, half| Self::from_bits(half as u16));
+halves!(f32: |v| v.to_bits(), |_, half| Self::from_bits(half));
 // (the last four bytes of a double are zero in a whole number)
-halves!(f64: |v| (v.to_bits() >> 32) as u32, |v, w| v.to_bits() as u32 == w.to_bits() as u32);
+halves!(f64: |v| (v.to_bits() >> 32) as u32, |v, half| {
+    Self::from_bits((half as u64) << 32 | v.to_bits() as u32 as u64)
+});
 
 /// A [`GroupValues`] storing a single column of primitive values
 ///
@@ -147,7 +150,7 @@ pub struct GroupValuesPrimitive<T: ArrowPrimitiveType> {
     data_type: DataType,
     /// Each value's group, by the hash of the value: the value's [`Halves::half`], then the group's index.
     ///
-    /// An entry is 8 bytes, and holds no hash: a table that is full is filled again from `values`.
+    /// An entry is 8 bytes, and holds no hash: a table that grows makes each again from the value.
     map: HashTable<(u32, u32)>,
     /// A value whose rest is that of every value in `map`, while they all have the same. An equal half is then an equal
     /// value, and `values`, which a look reads at a place far from its last one's, stays unread.
@@ -185,27 +188,32 @@ where
         // so the bit-equal `is_eq` matches and the stored value is
         // the canonical representative.
         let key = key.canonicalize();
-        if self.map.len() == self.map.capacity() {
-            self.grow();
-        }
-        let (half, values, first) = (key.half(), &self.values, self.map.is_empty());
-        let same_rest = self.rest.is_some_and(|rest| key.same_rest(rest));
+        let (half, values, state) = (key.half(), &self.values, &self.random_state);
+        let (rest, first) = (self.rest, self.map.is_empty());
+        let same_rest = rest.is_some_and(|rest| rest.with_half(half).is_eq(key));
         let entry = self.map.entry(
-            key.hash(&self.random_state),
+            key.hash(state),
             |&(other, group)| {
                 // SAFETY: a group in the map has its value in `values`
                 half == other
                     && (same_rest
                         || unsafe { values.get_unchecked(group as usize) }.is_eq(key))
             },
-            |_| unreachable!("the map has room"),
+            // (from the entry alone where that is all there is to the value: the map grows from one end to the other)
+            |&(other, group)| {
+                rest.map_or_else(|| values[group as usize], |rest| rest.with_half(other))
+                    .hash(state)
+            },
         );
         match entry {
             hashbrown::hash_table::Entry::Occupied(entry) => Ok(entry.get().1 as usize),
             hashbrown::hash_table::Entry::Vacant(entry) => {
                 let group = self.values.len();
                 let index = u32::try_from(group).map_err(|_| {
-                    resources_datafusion_err!("a GROUP BY of over {} groups in one part", u32::MAX)
+                    resources_datafusion_err!(
+                        "a GROUP BY of over {} groups in one part",
+                        u32::MAX
+                    )
                 })?;
                 entry.insert((half, index));
                 if first {
@@ -215,20 +223,6 @@ where
                 }
                 self.values.push(key);
                 Ok(group)
-            }
-        }
-    }
-
-    /// Makes the map again with twice the room, from the values: the old one is gone before the new one is made.
-    #[cold]
-    fn grow(&mut self) {
-        let room = (2 * self.map.len()).max(128);
-        self.map = HashTable::new();
-        self.map = HashTable::with_capacity(room);
-        for (group, value) in self.values.iter().enumerate() {
-            if Some(group) != self.null_group {
-                let entry = (value.half(), group as u32);
-                self.map.insert_unique(value.hash(&self.random_state), entry, |_| 0);
             }
         }
     }
@@ -392,16 +386,24 @@ mod tests {
             gv.intern(&[Arc::clone(&array)], &mut again)?;
             assert_eq!(first, again);
             let gone = values.len() / 3;
-            assert_eq!(gv.emit(EmitTo::First(gone))?[0].as_ref(), &array.slice(0, gone));
+            assert_eq!(
+                gv.emit(EmitTo::First(gone))?[0].as_ref(),
+                &array.slice(0, gone)
+            );
             gv.intern(&[array.slice(gone, values.len() - gone)], &mut again)?;
             assert_eq!(again, (0..values.len() - gone).collect::<Vec<_>>());
             gv.intern(&[array.slice(0, gone)], &mut again)?;
-            assert_eq!(again, (values.len() - gone..values.len()).collect::<Vec<_>>());
+            assert_eq!(
+                again,
+                (values.len() - gone..values.len()).collect::<Vec<_>>()
+            );
             Ok(())
         }
         for nulls_at in [0, 700, usize::MAX] {
             let ints = |of: fn(i64) -> i64| -> Vec<Option<i64>> {
-                (0..5000).map(|i| (i as usize != nulls_at).then(|| of(i))).collect()
+                (0..5000)
+                    .map(|i| (i as usize != nulls_at).then(|| of(i)))
+                    .collect()
             };
             check::<Int64Type>(&ints(|i| i))?;
             check::<Int64Type>(&ints(|i| i << 32))?;
