@@ -1430,7 +1430,7 @@ async fn tests(app: &App, p: &Project, who: Who) -> Result<Vec<Value>> {
     for (file, sql) in &p.tests {
         let got = match crate::statement::writes(sql) {
             true => Err(crate::statement::refused(sql).unwrap_or_else(|| {
-                crate::codes::coded("25006", "a test only reads, and this file changes data, the lake or a transaction: put its rows in seeds/, or write them in the query (WITH … AS (VALUES …))")
+                crate::codes::coded("25006", "a test only reads, and this file changes data, the lake or a transaction, or CALLs a procedure, which may: put its rows in seeds/, or write them in the query (WITH … AS (VALUES …))")
             })),
             false => script(app, sql, &p.values, who.clone(), None).await,
         };
