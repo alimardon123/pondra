@@ -33,7 +33,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    once: every change counts".
 64. **`INSERT … VALUES` goes through the log** (`write::through_log`): a Parquet file per INSERT
    piled up (200 one-row INSERTs, 215 files), and a bucket bills and rate-limits every object.
-   Bulk `INSERT … SELECT` still writes Parquet itself (`harness.py files`).
+   Bulk `INSERT … SELECT` still writes Parquet itself (`harness.py files`), once its rows are more
+   than a few (626).
 70. **`pondra sql` takes a block of row ids from a reachable leader before a bulk INSERT writes**
    (`write::reserve`): unstamped files are rewritten by the leader to add them, which made loading
    TPC-H 4× slower on round 19 (`harness.py files`: the leader writes nothing but its commits).
@@ -383,3 +384,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 564. **What a deferred FOREIGN KEY owes is worked out at COMMIT from the rows the transaction kept, for every DEFERRABLE key, whatever SET CONSTRAINTS said** (`links::again`, `LetGo::check`, `txn::waits`): the transaction keeps only which keys wait (`Txn::waits`), never what they owe, and a statement asks nothing of a key that waits (`Host::waits`). A transaction that switched keys off (`txn::switched_off`: DISABLE TRIGGER ALL, `session_replication_role = replica`) says so in its COMMIT (`Commit::unasked`), whose leader asks every enforced key of its rows, so none is left broken either. So a savepoint, a retry or a row moved since can't lose a check.
    `cargo test --lib a_deferred_key_is_checked_at_commit`, `what_a_deferred_key_owes_outlives_savepoints_and_races`,
    `set_constraints_immediate_looks_at_what_waits`.
+626. **An `INSERT … SELECT` whose query ends within 8,192 rows and 1 MB goes into the log, by the way `VALUES` goes** (`few::came`,
+   `write::rows_or_files`, `Writer::insert`; ADR-156): on a node, by `/insert`, and from a guest or into another database (`write::prepare`).
+   Its first rows are read, and many go on as they came, so nothing is planned, read or cast twice. Its commit number is reserved only
+   once files are written (`write::Stamp`): a reservation is a commit. Whichever way, the job's one mark is `job:{job}`: a resend whose
+   rows are many by then is a duplicate still. A new way to write a query's rows asks `rows_or_files`, not `write_files`, where the
+   table is there already. `cargo test --lib few::`, `a_small_insert_of_a_query_goes_into_the_log`.

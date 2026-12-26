@@ -133,7 +133,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `{t}$deleted` rows passed to `derive` only). The change feed, `/watch`, Kafka topics and tasks
    read a file commit's rows from its files (`Lake::filed_rows`, `deleted_rows`, `query::tail_of`),
    a big one a piece at a time. A bulk INSERT stamps its files' system columns only when nothing
-   follows the table (`write::stamp`); files stamped under a reserved commit meeting a table
+   follows the table (`write::Stamp`); files stamped under a reserved commit meeting a table
    followed since go again without them (`write::AGAIN`). `harness.py followers`.
 161. **A published version never looks like a change it isn't** (`iceberg::publish`,
    `delta::publish`): a file listed again is an existing entry with the sequence number and snapshot

@@ -22,6 +22,8 @@ use crate::log::Src;
 use crate::rules::{How, Rows, Shaped};
 use crate::store::TableMeta;
 use anyhow::Result;
+use datafusion::arrow::record_batch::RecordBatch;
+use serde_json::{json, Value};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -312,7 +314,7 @@ pub async fn insert_rows(app: &App, name: &str, job: String, query: String, who:
     // A table there is: its writer, whose rights are a door's that takes rows whole (`writer::Ask::Files`: INSERT, refused
     // under a filter on the rows its caller may insert). One it makes: CREATE TABLE's and INSERT's, and no writer yet, since
     // it has no entry and so no rules.
-    let writer = match app.lake.table_meta_if(name).await? {
+    let mut writer = match app.lake.table_meta_if(name).await? {
         Some(_) => Some(Writer::open_files(app, who.clone(), name).await?), // (the rights before the rules)
         None => {
             let define = crate::rights::may(who, crate::rights::Action::Define, crate::rights::Object::Table(name)); // (making a table, as CREATE TABLE does)
@@ -334,12 +336,16 @@ pub async fn insert_rows(app: &App, name: &str, job: String, query: String, who:
     };
     let ctx = crate::query::session_for(&app.lake, &query, "", None, scope).await?;
     loop {
-        let stamp = crate::write::stamp(&app.lake, name, Some(&app.to())).await?;
-        let files = match &writer {
-            Some(w) => w.stage(&ctx, &query, &job, stamp).await?,
-            None => crate::write::write_files(&app.lake, &ctx, name, &query, &job, stamp).await?,
+        let to = app.to();
+        let stamp = crate::write::Stamp::of(&app.lake, name, Some(&to));
+        let staged = match &mut writer {
+            Some(w) => w.stage(&ctx, &query, &job, &stamp).await?,
+            None => crate::write::write_files(&app.lake, &ctx, name, &query, &job, Some(&stamp)).await?.map_or_else(|| Staged::In(json!({"duplicate": true})), Staged::Files),
         };
-        let Some(mut f) = files else { return Ok(serde_json::json!({"duplicate": true})) };
+        let mut f = match staged {
+            Staged::Files(f) => f,
+            Staged::In(out) => return Ok(out),
+        };
         f.by = Some(who.author()); // (the rows are the caller's: `Principal::author`, W1)
         match app.record_files(f).await {
             Err(e) => crate::write::again(e).await?,
@@ -816,19 +822,45 @@ impl Writer {
         Ok(Queued { ack, src, rows: shaped })
     }
 
-    /// A bulk write's end, beside `queue`: `query` runs here in `ctx`, each batch is shaped as a load's (`write::write_rows`,
+    /// A statement's rows as their query gave them (`raw`, by position; None: it gave none), the whole way in: shaped once (each jsonb
+    /// in its own form, so `RETURNING` answers what is held), queued under `producer`, and committed. Its answer.
+    pub(crate) async fn insert(&self, raw: Option<RecordBatch>, producer: String) -> Result<Value> {
+        let rows = self.shape(crate::write::positional(&self.rules, raw)).await?;
+        crate::returning::wrote(&[], std::slice::from_ref(rows.rows())).await?;
+        let n = rows.rows().num_rows();
+        let ack = self.queue(rows, Src { producer, seq: 1, prev: None, door: false, for_table: self.meta.whose(), by: None, keys: None }).await?.ack.await?;
+        Ok(if ack.duplicate { json!({"duplicate": true}) } else { json!({"rows": n}) })
+    }
+
+    /// A bulk write's end, beside `queue`: `query` runs here in `ctx`. While its rows are few they are held, and go into the log as a
+    /// VALUES's do (`insert`), so small ones leave no file each; else each batch is shaped as a load's (`write::write_rows`,
     /// `rules::shape`) and written as Parquet into the table's folder, for the leader to record with `job`
-    /// (`App::record_files`). None: `job` was recorded already. Out of memory, it runs once more, frugally
-    /// (`write::write_files`). `stamp`: the rows' commit number and time, as `write::stamp` reserves them. Its rights were
-    /// asked as it opened: a door's (`Ask::Files`) refuse a caller under a filter on the rows it may insert, and SQL's
-    /// statement comes here only when no such filter holds (`write::on_node_as`).
-    pub async fn stage(&self, ctx: &datafusion::prelude::SessionContext, query: &str, job: &str, stamp: Option<crate::log::Reserved>) -> Result<Option<crate::write::Files>, Refused> {
+    /// (`App::record_files`). Either way under `job`'s one mark, so a resend whose rows are many by then is a duplicate still.
+    /// Out of memory, it runs once more, frugally (`query::frugally`). `stamp`: the rows' commit number and time, reserved
+    /// only for rows written as files. Its rights were asked as it opened: a door's (`Ask::Files`) refuse a caller under a
+    /// filter on the rows it may insert, and SQL's statement comes here only when no such filter holds (`write::on_node_as`).
+    pub async fn stage(&mut self, ctx: &datafusion::prelude::SessionContext, query: &str, job: &str, stamp: &crate::write::Stamp<'_>) -> Result<Staged> {
         if self.there.is_some() {
-            return Err(Refused::Table(crate::codes::coded("0A000", format!("{}: another database's table takes a door's rows a batch at a time (`/append`, COPY, DoPut), or SQL's INSERT … SELECT", self.table))));
+            return Err(crate::codes::coded("0A000", format!("{}: another database's table takes a door's rows a batch at a time (`/append`, COPY, DoPut), or SQL's INSERT … SELECT", self.table)));
         }
         // (its DEFAULTs' `nextval` moves sequences for its scope, which the session `ctx` carries, as `shape`'s do)
-        crate::write::write_files(&self.app.lake, ctx, &self.table, query, job, stamp).await.map_err(Refused::Rows)
+        Ok(match crate::write::rows_or_files(&self.app.lake, ctx, &self.table, query, job, stamp).await.map_err(Refused::Rows)? {
+            None => Staged::In(json!({"duplicate": true})),
+            Some(crate::write::Ran::Files(files)) => Staged::Files(files),
+            Some(crate::write::Ran::Few(rows, at)) => {
+                self.at = at;
+                Staged::In(self.insert(rows, format!("job:{job}")).await?)
+            }
+        })
     }
+}
+
+/// What a bulk write came to (`Writer::stage`).
+pub enum Staged {
+    /// Its files, for the leader to record (`App::record_files`).
+    Files(crate::write::Files),
+    /// In already: its rows, few, in the log, or its job was recorded before. Its answer.
+    In(Value),
 }
 
 #[cfg(all(test, feature = "doors"))]

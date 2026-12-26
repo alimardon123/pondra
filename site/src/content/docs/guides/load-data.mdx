@@ -12,8 +12,9 @@ visible to every query as soon as it is acknowledged.
 
 ## Insert rows with SQL
 
-`INSERT … VALUES` is for a few rows, and `INSERT … SELECT` is for a bulk load: it writes Parquet
-files directly, and the node that receives the statement does the work.
+`INSERT … VALUES` is for a few rows, and `INSERT … SELECT` is for as many as you have: a long answer is
+written as Parquet files directly, by the node that receives the statement, and a short one goes in as
+quickly as `VALUES` does.
 
 ```sql
 -- Orders, one row each
