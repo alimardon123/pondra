@@ -50,7 +50,7 @@ pub struct Eights<'a> {
 impl<'a> Eights<'a> {
     /// `bits` for keys of type `T`, a key's place there `less` below it; None where they are looked up one by one.
     pub fn of<T: ArrowNativeTypeOp + Into<i64>>(less: i64, bits: &'a [u64]) -> Option<Eights<'a>> {
-        if size_of::<T>() > 4 || bits.len() > 1 << 26 || !std::arch::is_x86_feature_detected!("avx2") {
+        if size_of::<T>() > 4 || bits.is_empty() || bits.len() > 1 << 26 || !std::arch::is_x86_feature_detected!("avx2") {
             return None; // (a key, or a bit's place, of more than 32 bits)
         }
         let past = less.checked_add(bits.len() as i64 * 64)?;
@@ -112,14 +112,14 @@ mod tests {
                 dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 dice >> 20
             };
-            for words in [1, 3, 1000] {
+            for words in [0, 1, 3, 1000] {
                 let bits: Vec<u64> = (0..words).map(|_| next() << 32 ^ next()).collect();
                 let (least, most, span): (i64, i64, i64) = (T::MIN_TOTAL_ORDER.into(), T::MAX_TOTAL_ORDER.into(), words * 64);
                 for less in [0, 5, -5, least, least - 9, least - span + 1, least - span, most, most - 1, most - span, most + 1, 1 << 33, -(1 << 33), i64::MAX, i64::MIN] {
                     let Some(eights) = Eights::of::<T>(less, &bits) else { continue };
                     for round in 0..50 {
                         // (every other round's keys lie about the bits)
-                        let keys: [T; 64] = std::array::from_fn(|_| if round % 2 == 0 { of(next()) } else { of(less.wrapping_add(next() as i64 % (2 * span) - span / 2) as u64) });
+                        let keys: [T; 64] = std::array::from_fn(|_| if round % 2 == 0 { of(next()) } else { of(less.wrapping_add(next() as i64 % (2 * span).max(1) - span / 2) as u64) });
                         let alone = |key: T| {
                             let at = Into::<i64>::into(key).wrapping_sub(less) as usize;
                             bits.get(at / 64).map_or(1, |word| word >> (at % 64) & 1)

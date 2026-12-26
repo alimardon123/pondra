@@ -41,7 +41,7 @@ Four cores, each loop alone over a column of 24 million rows a core, nanoseconds
 
 TPC-H at SF1 held in memory, each program in turns with the one before it, 31 rounds, the same answers: the geometric mean of the
 22 ratios is 0.962 (q17 0.86, q19 0.91, q7 0.92, q3 and q8 0.93; the slowest q1 and q22, 1.02, which look no keys up: noise).
-TPC-DS: DSRATIO.
+TPC-DS: 0.984 over 9 rounds.
 
 ## Tried, not kept
 
