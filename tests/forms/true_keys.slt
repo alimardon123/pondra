@@ -558,3 +558,48 @@ SELECT a, count(*) AS n FROM tk_f GROUP BY k, "B" ORDER BY a
 
 statement ok
 DROP TABLE tk_f
+
+# A key is one no more where an unnest repeats its rows, also over a sorted and cut subquery
+statement ok
+CREATE TABLE tk_l (id INT PRIMARY KEY, l INT[], g INT)
+
+statement ok
+INSERT INTO tk_l VALUES (3, ARRAY[3, 1, 2], 1), (1, ARRAY[5], 1), (2, ARRAY[9, 8], 2), (4, NULL, 2), (5, ARRAY[]::INT[], 3)
+
+query I
+SELECT DISTINCT id FROM (SELECT unnest(l) AS x, id FROM tk_l ORDER BY id LIMIT 100) q ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT DISTINCT id FROM (SELECT unnest(l) AS x, id FROM tk_l ORDER BY g, id DESC LIMIT 4) q ORDER BY id
+----
+1
+3
+
+query II
+SELECT count(*), count(DISTINCT a.id) FROM (SELECT unnest(l) AS x, id FROM tk_l ORDER BY g, id DESC LIMIT 4) a JOIN (SELECT unnest(l) AS x, id FROM tk_l ORDER BY g, id DESC LIMIT 4) b ON a.id = b.id
+----
+10 2
+
+query I
+SELECT t.id FROM tk_l t JOIN (SELECT unnest(l) AS x, id FROM tk_l ORDER BY g, x LIMIT 100) q ON q.id = t.id ORDER BY 1
+----
+1
+2
+2
+3
+3
+3
+
+query II
+SELECT id, count(*) AS n FROM (SELECT DISTINCT id, x FROM (SELECT unnest(l) AS x, id FROM tk_l ORDER BY id, x LIMIT 100) q) z GROUP BY id ORDER BY id
+----
+1 1
+2 2
+3 3
+
+statement ok
+DROP TABLE tk_l

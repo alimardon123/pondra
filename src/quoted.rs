@@ -143,7 +143,11 @@ fn listed(e: &Expr) -> bool {
         // `coalesce(until, day) = '9999-12-31'`, where only the rules before this one make the DATE a TIMESTAMP)
         Expr::BinaryExpr(b) => {
             let text = [&b.left, &b.right].into_iter().find_map(|e| quoted(e));
-            text.is_some_and(|t| matches!(b.op, Operator::IsDistinctFrom | Operator::IsNotDistinctFrom) || b.op.is_comparison_operator() && dated(t))
+            text.is_some_and(|t| match b.op {
+                Operator::IsDistinctFrom | Operator::IsNotDistinctFrom => true,
+                Operator::Eq | Operator::NotEq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq => dated(t),
+                _ => false,
+            })
         }
         Expr::ScalarFunction(f) => (ALIKE.contains(&f.func.name()) || of_a_list(f)) && f.args.iter().any(|e| quoted(e).is_some()),
         _ => false,
