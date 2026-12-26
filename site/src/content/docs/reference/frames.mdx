@@ -111,6 +111,7 @@ True
 | `cast(dtypes)` | change types: `{"qty": "BIGINT"}`. A type is SQL's name, a Python type (`int`, `float`, `str`) or a Polars-style name (`int64`, `float64`, `utf8`) |
 | `sort(by, *more, descending=False, nulls_last=False)` | order the rows; `descending` and `nulls_last` take a list for one flag per key |
 | `limit(n=5)` | the first `n` rows. Also `head` |
+| `tail(n=5)` | the last `n` rows of a sorted frame, in its order |
 | `unique(subset=None)` | distinct rows, or one row per value of the `subset` columns. Which row of each value is kept is not set |
 | `sample(n=None, fraction=None, seed=None)` | `n` random rows, or about `fraction` of them. With a `seed` you get the same rows every time (they are picked by a hash of the seed and each row's values, so rows with identical values are picked together) |
 | `fill_null(value)` | replace nulls in every column of the value's kind: numbers, text, booleans, dates |
@@ -147,6 +148,32 @@ print(people.drop_nulls().rows(), people.drop_nulls(subset=["name"]).rows())
 [] [{'id': 1, 'name': 'ann', 'score': None}]
 ```
 
+## Reshaping
+
+| Method | SQL | Meaning |
+|---|---|---|
+| `pivot(on, index=None, values=None, aggregate_function=None, on_columns=None)` | `PIVOT` | a column for each value of `on`, a row for each of `index`. The cells hold `aggregate_function` of `values`: `"sum"`, `"mean"`, `"min"`, `"max"`, `"median"` or `"count"`. `index` is every other column unless given. Without `on_columns` the frame asks for the values `on` has now. A cell with no rows is null, or 0 for a count |
+| `unpivot(on=None, index=None, variable_name="variable", value_name="value")` | `UNPIVOT` | the columns `on` as rows: each one's name and value, beside the `index` columns. Nulls are kept |
+| `explode(*columns)` | `unnest` | a row for each item of a list column. A null list keeps its row with a null, and an empty one drops it |
+| `summarize()` | `SUMMARIZE` | a row for each column: its type, least and greatest value, nulls and more |
+
+```python
+units = orders.pivot("item", index="user_id", values="qty", aggregate_function="sum")
+print(units.sort("user_id").rows())
+
+long = units.unpivot(index="user_id", variable_name="item", value_name="units")
+print(long.drop_nulls().sort("user_id", "item").limit(2).rows())
+
+lists = db.sql("SELECT 1 AS id, ['new', 'gift'] AS tags")
+print(lists.explode("tags").sort("tags").rows())
+```
+
+```text
+[{'user_id': 1, 'cake': 1, 'coffee': None, 'tea': 2}, {'user_id': 2, 'cake': 2, 'coffee': None, 'tea': 1}, {'user_id': 3, 'cake': None, 'coffee': 3, 'tea': None}]
+[{'user_id': 1, 'item': 'cake', 'units': 1}, {'user_id': 1, 'item': 'tea', 'units': 2}]
+[{'id': 1, 'tags': 'gift'}, {'id': 1, 'tags': 'new'}]
+```
+
 ## Aggregation
 
 `group_by(*keys)` gives a `GroupBy`. Its groups come in no set order, so `sort` the result to order them.
@@ -155,6 +182,7 @@ print(people.drop_nulls().rows(), people.drop_nulls(subset=["name"]).rows())
 |---|---|
 | `group_by(...).agg(*aggs, **named)` | one row per key, with the aggregates. A string is SQL: `agg("sum(amount) AS s")` |
 | `group_by(...).len(name="len")` | the number of rows in each group |
+| `rollup(*keys)`, `cube(*keys)` | the groups of each shorter list of the keys down to the total (`rollup`), or of every choice of them (`cube`), for `agg` and `len`. A key not in a group is null |
 | `pondra.len()` | `count(*)`, for `agg` or `select` |
 | `pondra.measure(name)` | a view's measure, worked out at each group's own grain: `agg(pondra.measure("revenue"))` is `MEASURE(revenue)` |
 
@@ -281,14 +309,14 @@ print(top_rows.to_pandas().shape, top_rows.to_polars().height)
 | Method | Meaning |
 |---|---|
 | `to_view(name, temporary=False, materialized=False, replace=None, **options)` | save the frame as a view others read by name. `materialized=True` keeps it up to date, and `options` are a materialized view's: `lateness`, `scd` and the rest of [table options](/pondra/sql/table-options/#materialized-views). `temporary=True` keeps it to this connection |
-| `write_table(name, mode="create")` | rows into a table: `create` (`CREATE TABLE … AS`), `append` (`INSERT … SELECT`, a plain insert: into a keyed table a key it holds is refused, `23505`; `db.append` or `MERGE` replaces), `overwrite` (a new table in its place, in one commit: `CREATE OR REPLACE TABLE … AS`, so one that fails leaves the old table) |
+| `write_table(name, mode="create")` | rows into a table: `create` (`CREATE TABLE … AS`), `append` (`INSERT … SELECT`, a plain insert: into a keyed table a key it holds is refused, `23505`; `db.append` or `MERGE` replaces), `overwrite` (a new table in its place, in one commit: `CREATE OR REPLACE TABLE … AS`, so one that fails leaves the old table), `upsert` (`INSERT OR REPLACE`, into a keyed table: a row whose key is there changes it, in the columns the frame has; any other is a new row) |
 | `write_parquet(path, partition_by=None, mode=None)` | Parquet files: a file, or a folder if `path` ends in `/` or `partition_by` names columns |
 | `write_csv(path, separator=None, include_header=True, partition_by=None, mode=None)` | CSV files |
 | `write_json(path, partition_by=None, mode=None)` | JSON lines |
 | `write_delta(target, mode="error")` | a Delta table in a folder |
 | `write_iceberg(target, mode="error")` | an Iceberg table in a folder |
-| `update(set, where=None)` | `UPDATE` the table this frame is (`db.table(name)`) |
-| `delete(where=None)` | `DELETE` from it |
+| `update(set, where=None, returning=None)` | `UPDATE` the table this frame is (`db.table(name)`). A value is SQL text, an expression or a Python value, and `"DEFAULT"` is the column's own. `returning`: the changed rows' columns to answer with (`"*"`, a name or an expression, or a list) |
+| `delete(where=None, returning=None)` | `DELETE` from it; `returning` answers with the rows that went |
 | `merge(source, on, source_alias="s", target_alias="t")` | `MERGE`, built as Delta Lake's builder is |
 
 `sink_parquet`, `sink_csv`, `sink_ndjson` and `write_ndjson` are Polars' names for the file
@@ -302,11 +330,13 @@ builder has these steps, then `run()`:
 
 | Step | Meaning |
 |---|---|
-| `when_matched_update(set=None, predicate=None)` | update matched rows: `{"amount": col("s.amount")}` (`s` is the source, `t` the target) |
+| `when_matched_update(set, predicate=None)` | update matched rows: `{"amount": col("s.amount")}` (`s` is the source, `t` the target). `"DEFAULT"` is the column's own value |
 | `when_matched_update_all(predicate=None)` | update every column the source shares |
 | `when_matched_delete(predicate=None)` | delete matched rows |
 | `when_not_matched_insert(values=None, predicate=None)` | insert unmatched source rows; without `values`, every column the two share. Also `when_not_matched_insert_all` |
+| `when_not_matched_by_source_update(set, predicate=None)` | update target rows the source doesn't have |
 | `when_not_matched_by_source_delete(predicate=None)` | delete target rows the source doesn't have |
+| `when_matched_do_nothing(predicate=None)`, `when_not_matched_do_nothing`, `when_not_matched_by_source_do_nothing` | leave these rows alone. A row takes the first step that fits it, so this goes before the step it makes an exception to |
 | `run()` | run it. Also `execute()` |
 
 ```python
