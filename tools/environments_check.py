@@ -33,14 +33,27 @@ sys.path.insert(0, HERE)
 from upgrade_check import Node, Failed, NODES, OWNER, TOKEN, stop_all, gone  # (a node started and stopped as a scheduler would)
 
 
+def bucket_of(lake):
+    """The S3 client of the environment's endpoint, with a lake's bucket and its prefix there."""
+    import boto3
+    return boto3.client("s3", endpoint_url=os.environ.get("AWS_ENDPOINT_URL") or os.environ.get("AWS_ENDPOINT")), *lake[len("s3://"):].split("/", 1)
+
+
 def keys(lake):
     """Every object of a lake: a folder's files, or a bucket's keys under its prefix."""
     if not lake.startswith("s3://"):
         return sorted(glob.glob(os.path.join(lake, "**", "*"), recursive=True))
-    import boto3
-    bucket, prefix = lake[len("s3://"):].split("/", 1)
-    s3 = boto3.client("s3", endpoint_url=os.environ.get("AWS_ENDPOINT_URL") or os.environ.get("AWS_ENDPOINT"))
+    s3, bucket, prefix = bucket_of(lake)
     return sorted(o["Key"] for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix + "/") for o in page.get("Contents", []))
+
+
+def bodies(lake):
+    """Every object of a lake with its bytes, as they are stored."""
+    if not lake.startswith("s3://"):
+        yield from ((k, open(k, "rb").read()) for k in keys(lake) if os.path.isfile(k))
+        return
+    s3, bucket, _ = bucket_of(lake)
+    yield from ((k, s3.get_object(Bucket=bucket, Key=k)["Body"].read()) for k in keys(lake))
 
 
 def parquet(lake):
@@ -52,10 +65,7 @@ def marked(folder, mark):
     parquet files are zstd-compressed, so a plain search finds none of them)."""
     import zstandard
     magic, found = b"\x28\xb5\x2f\xfd", []
-    for k in keys(folder):
-        if not os.path.isfile(k):
-            continue
-        data = open(k, "rb").read()
+    for k, data in bodies(folder):
         texts, i = [data], data.find(magic)
         while i >= 0:
             try:
