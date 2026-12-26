@@ -504,7 +504,7 @@ mod tests {
     }
 
     /// A field of a value that a subquery works out stays there, whatever its rows come from, and a field of a column beside it
-    /// still goes down; DataFusion's own session answers otherwise: the day it gives these, `moved` can go.
+    /// still goes down; DataFusion's own session answers all but the last otherwise: the day it gives these, `moved` can go.
     #[tokio::test]
     async fn a_field_of_a_value_worked_out_stays_at_its_select_list() {
         use datafusion::arrow::util::display::array_value_to_string;
@@ -525,14 +525,14 @@ mod tests {
             ("SELECT id, get_field(s, 'a') FROM (SELECT d.id, coalesce(q.s, named_struct('a', 9)) AS s FROM d LEFT JOIN q ON q.id = d.id) z ORDER BY 1", &["1,7", "2,8", "3,9"][..]),
             ("SELECT id, get_field(s, 'a'), get_field(o, 'a') FROM (SELECT d.id, coalesce(q.s, named_struct('a', 9)) AS s, q.o FROM d LEFT JOIN q ON q.id = d.id) z ORDER BY 1", &["1,7,8", "2,8,9", "3,9,"]),
             ("SELECT id, get_field(s, 'a') FROM (SELECT id, named_struct('a', v) AS s FROM (SELECT d.id, coalesce(q.id, 0) AS v FROM d LEFT JOIN q ON q.id = d.id) p) z ORDER BY 1", &["1,1", "2,2", "3,0"]),
-            // (what is read for a join's ON, whose own columns' places are its sides')
+            // (what is read for a join's ON, whose own columns' places are its sides'; DataFusion gives this one too)
             ("SELECT z.id, d.x FROM d JOIN (SELECT id, o FROM q) z ON d.x = get_field(z.o, 'b') ORDER BY 1", &["1,0", "2,0"]),
         ] {
             let frame = ours.sql(sql).await.unwrap();
             let plan = frame.clone().into_optimized_plan().unwrap();
             assert_eq!(of(frame.collect().await.unwrap()), want, "{sql}: {plan}");
             let theirs = async { theirs.sql(sql).await?.collect().await }.await.map(of).unwrap_or_default();
-            assert_ne!(theirs, want, "DataFusion answers this right now: {sql}");
+            assert_eq!(theirs == want, sql.contains("ON d.x ="), "DataFusion's own answer: {sql}");
             // (under the join only what is of a column was taken out, and that where one is asked for)
             let mut under = 0;
             any_step(&plan, &mut |p| {

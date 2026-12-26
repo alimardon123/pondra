@@ -87,6 +87,7 @@ async fn written(front: &(dyn Front + 'static), s: &mut Statement) -> Result<boo
         // (a refusal stands on what each relation answers its asker: one it may not read is refused by the planner, and none
         // of its columns told)
         let (refused, mut answered) = (wrote.refused.is_some(), true);
+        wrote.relations.sort_by_key(|(_, text)| text.len()); // (the innermost first, as `asks::walk` asks)
         for (name, text) in wrote.relations {
             if (refused || !told.tables.contains_key(&name)) && !told.asked.contains_key(&text) {
                 let ask = crate::asks::Ask::Maybe(format!("SELECT * FROM {text} LIMIT 0"));

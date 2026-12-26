@@ -210,6 +210,7 @@ mod whole_rows; // (a FROM item's name as its row, where the planner refuses it:
 mod unnest_rows; // (a volatile item beside an unnest drawn for each row it makes, as Postgres draws it: `optimize::analyzer_rules_with`)
 #[cfg(feature = "lake")] mod numbers_in_turn;
 #[cfg(feature = "lake")] mod numbers_in_order;
+#[cfg(feature = "lake")] mod slices;
 mod set_all;
 mod checked;
 mod decimal_sums;
@@ -236,6 +237,7 @@ mod nans;
 mod one_report;
 mod true_orders;
 mod cut_first; // (a LIMIT's and an OFFSET's rows are cut before another order sorts them: where `true_orders` has the sorts placed)
+mod merge_joins; // (a sort-merge join's condition reads the columns it names: a query run again when memory ran out has them)
 mod struct_nulls;
 mod zeros_in;
 mod sql_order;
