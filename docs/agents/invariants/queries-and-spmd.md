@@ -411,3 +411,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    build rows the join's condition is true of for that input of the union; a NULL key stays; and where the plan runs anew the scan stops leaving out before the join starts again (`LeftOut::off`), or a row would be
    lost whose key is no longer among the keys. The rule runs before `best_pages`, whose second run shares the keys of the first.
    `a_join_that_leaves_rows_out_gives_the_joins_own_rows`, `a_keyed_table_leaves_out_the_rows_replaced_since`.
+613. **A keyed table's scan gives each key's newest row of the commit it is read as of, and no other** (`newest`, ADR-147): the log's rows with no later one of
+   their key up to that commit, and a generation's rows whose key neither those nor a newer generation has, deleted rows' keys with them. What it reads of the newer keys is cut by filters on the key alone: one on another column
+   may be false of the newer row and true of the one it replaced. A scan that leaves rows out waits for all its keys (`LeftOut::ready`), and says no limit of its own.
+   `a_keyed_table_leaves_out_the_rows_replaced_since`, `the_newest_rows_of_a_log_are_known_as_it_grows`.

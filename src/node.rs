@@ -16147,21 +16147,23 @@ mod tests {
             let node = crate::auth::Principal::node();
             let run = async |sql: String| run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             let row = |key: &str, x: &str| format!("SELECT {key} AS id, value % 50 AS g, {x} AS x, 'text ' || value AS s");
-            // (a key in order; one of 32 bits in files kept in another column's order; days; and one of two columns, joined as before)
+            // (a key in order; one of 32 bits in files kept in another column's order; days; and one of two columns, joined as before.
+            // Beside each, some of its keys)
             let tables = [
-                ("wide", "id BIGINT PRIMARY KEY, g BIGINT, x BIGINT, s VARCHAR", "", "value * 3 - 5000"),
-                ("narrow", "id INT PRIMARY KEY, g BIGINT, x BIGINT, s VARCHAR", " WITH (cluster_by = 'x')", "(value * 7919 % 30011)::INT"),
-                ("days", "id DATE PRIMARY KEY, g BIGINT, x BIGINT, s VARCHAR", "", "DATE '1800-01-01' + value::INT"),
-                ("pair", "id BIGINT, g BIGINT, x BIGINT, s VARCHAR, PRIMARY KEY (id, g)", "", "value"),
+                ("wide", "id BIGINT PRIMARY KEY, g BIGINT, x BIGINT, s VARCHAR", "", "value * 3 - 5000", "id BETWEEN 100 AND 7000"),
+                ("narrow", "id INT PRIMARY KEY, g BIGINT, x BIGINT, s VARCHAR", " WITH (cluster_by = 'x')", "(value * 7919 % 30011)::INT", "id < 4000"),
+                ("days", "id DATE PRIMARY KEY, g BIGINT, x BIGINT, s VARCHAR", "", "DATE '1800-01-01' + value::INT", "id >= DATE '1840-01-01'"),
+                ("pair", "id BIGINT, g BIGINT, x BIGINT, s VARCHAR, PRIMARY KEY (id, g)", "", "value", "id IN (0, 5, 10, 41, 19000)"),
             ];
-            for (t, columns, with, key) in tables {
+            let mut then = vec![]; // (an answer, and the version it was of)
+            for (t, columns, with, key, _) in tables {
                 run(format!("CREATE TABLE {t} ({columns}){with}")).await;
                 run(format!("INSERT INTO {t} {} FROM range(20000)", row(key, "value * 31 % 1009"))).await;
                 run(format!("CREATE TABLE {t}_plain AS {} FROM range(20000)", row(key, "value * 31 % 1009"))).await;
             }
             run("CHECKPOINT".into()).await;
             for round in 0..3 {
-                for (t, _, _, key) in tables {
+                for (t, _, _, key, _) in tables {
                     // (rows replaced, some twice, and new ones; rows moved to another value; rows gone, some of which come back)
                     let news = |of: &str| format!("{} FROM {of}", row(key, &format!("-value - {round}")));
                     for of in [format!("range({}, 21000, 41)", round * 11), format!("range({}, 1000, 5)", round)] {
@@ -16178,7 +16180,7 @@ mod tests {
                     if files && round < 2 {
                         run("CHECKPOINT".into()).await; // (another file of newer rows, beside the ones before it)
                     }
-                    for (t, ..) in tables {
+                    for (t, _, _, _, some) in tables {
                         for held in [false, true] {
                             for sql in [
                                 "SELECT count(*), sum(x), min(id), max(id), count(DISTINCT s), min(s), max(s) FROM {t}",
@@ -16186,6 +16188,9 @@ mod tests {
                                 "SELECT * FROM {t} WHERE s LIKE '%77' ORDER BY x, id, g LIMIT 20",
                                 "SELECT * FROM {t} ORDER BY id DESC, g LIMIT 20",
                                 "SELECT count(*), sum(a.x + b.x) FROM {t} a JOIN {t} b ON a.id = b.id AND a.g = b.g WHERE b.x < 300",
+                                &format!("SELECT count(*), sum(x), max(s) FROM {{t}} WHERE {some}"),
+                                &format!("SELECT id, g, x FROM {{t}} WHERE {some} AND x % 7 < 5 ORDER BY id, g LIMIT 50"),
+                                "SELECT count(*) FROM {t}",
                             ] {
                                 if !held {
                                     cold(&app).await;
@@ -16195,7 +16200,13 @@ mod tests {
                             }
                         }
                     }
+                    let sql = |at: &str| format!("SELECT count(*), sum(x), min(s), max(s), sum(length(s)) FROM wide{at}");
+                    then.push((run(sql("")).await, sql(&format!(" AT (VERSION => {})", app.lake.visible()))));
                 }
+            }
+            // (as of an earlier commit, over the log and the files as they were then)
+            for (was, sql) in &then {
+                assert_eq!(run(sql.clone()).await, *was, "{sql}");
             }
             // (the scan itself leaves them out: it gives fewer rows than the table's files hold)
             run("CHECKPOINT".into()).await;

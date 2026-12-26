@@ -65,7 +65,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           nested_rows.rs (a nested loop join reads the side it holds once, into memory or to disk);
           keys_once.rs (the side of a semi join that only says which keys are there hands each on about once: invariant 594);
           best_pages.rs (a top N over files runs first over the best pages of the best file: invariant 610);
-          left_out.rs (a join that leaves rows out by key, done by the scan: invariant 612); by_days.rs (`ts::DATE = …` asked of `ts`);
+          left_out.rs (a join that leaves rows out by key, done by the scan: invariant 612); newest.rs (a keyed table as one scan: 613); by_days.rs (`ts::DATE = …` asked of `ts`);
           reuse.rs (a subplan that appears more than once alike runs once: invariant 477);
           eager.rs (a grouping by a dimension's text columns groups the big table by its keys first: invariant 478);
           undrop.rs (a dropped definition kept, and UNDROP for each kind: invariant 479);
@@ -132,7 +132,7 @@ src/sim/  (redesign step 3) a whole cluster in one test, on paused time, its fau
 
 ## Invariants, by topic
 
-- `docs/agents/invariants/queries-and-spmd.md` (47): planning and running a query on every node, slices, shuffles and buckets, key ranges, hot columns, answers and the result cache (`spmd.rs`, `spmd/`, `query.rs`, `hot.rs`, `answer.rs`, `guard.rs`, `serve.rs`, `skew.rs`)
+- `docs/agents/invariants/queries-and-spmd.md` (48): planning and running a query on every node, slices, shuffles and buckets, key ranges, hot columns, answers and the result cache (`spmd.rs`, `spmd/`, `query.rs`, `hot.rs`, `answer.rs`, `guard.rs`, `serve.rs`, `skew.rs`)
 - `docs/agents/invariants/sql-where-it-comes-in.md` (15): what is rewritten before planning: macros, statements split, DuckDB's and Spark's spellings, the search path, variables, scripts (`routines.rs`, `friendly.rs`, `sparksql/`, `path.rs`, `vars.rs`, `script.rs`)
 - `docs/agents/invariants/sql-and-optimizer.md` (33): optimizer rules, joins, as-of joins, row patterns, numbers and their rounding, what runs learned (`optimize.rs`, `learned.rs`, `asof.rs`, `fsum.rs`, `literals.rs`, `matcher/`, `in_turn.rs`)
 - `docs/agents/invariants/views.md` (27): views, windows and watermarks, stream joins, flows, feeds, views run again by key or whole, measures and facts (`views.rs`, `rerun.rs`, `fresh.rs`, `finish.rs`, `measures.rs`, `facts.rs`, `feeds.rs`)
