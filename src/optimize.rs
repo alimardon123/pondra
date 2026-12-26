@@ -2275,7 +2275,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(sides, looked(Arc::new(crate::set_all::Counted))); // (INTERSECT ALL and EXCEPT ALL by counting: before the joins' sides turn)
     rules.insert(sides + 1, looked(Arc::new(crate::keys_below::TypedNulls))); // (after: a counted set's keys are its columns)
     let sides = sides + 2;
-    rules.insert(sides, Arc::new(FilterShares { apart: true })); // (the joins' sides are picked by their inputs' sizes)
+    rules.insert(sides, Arc::new(FilterShares)); // (the joins' sides are picked by their inputs' sizes)
     rules.insert(sides + 1, looked(Arc::new(crate::keys_once::KeysOnce { sent: false }))); // (after: it says what a side asked for its keys alone comes to)
     let at = sides + 3;
     rules.insert(at, Arc::new(crate::frugal::SpillingJoins)); // (a frugal retry's joins of one partition: right after JoinSelection, before the rules that read its hash joins)
@@ -2293,7 +2293,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(end, Arc::new(crate::hot::TopFirst)); // (after DataFusion's own sort pushdown)
     rules.insert(end, Arc::new(MinMaxBounds)); // (after the filters are pushed down)
     let filters = rules.iter().position(|r| r.name() == "FilterPushdown").unwrap_or(0);
-    rules.insert(filters + 1, Arc::new(FilterShares { apart: false })); // (again: a filter pushed into a union's parts is a new one, at DataFusion's fifth)
+    rules.insert(filters + 1, Arc::new(FilterShares)); // (again: a filter pushed into a union's parts is a new one, at DataFusion's fifth)
     rules.insert(filters + 1, Arc::new(WideTopN { kept: true })); // (after: a filter that stays above its scan filters in both places)
     rules.insert(filters, Arc::new(WideTopN { kept: false })); // (before the filters are pushed down: then they go into the scan)
     rules.insert(rules.iter().position(|r| r.name() == "PushdownSort").unwrap_or(rules.len()), Arc::new(crate::late_rows::LateRows)); // (before DataFusion's sort and dynamic filter pushdown: they then find its narrow top-N's scan)
@@ -2388,17 +2388,12 @@ impl PhysicalOptimizerRule for GuardedPushdown {
 /// (`share`), as the join order does, in place of DataFusion's fifth. The joins then build on the
 /// side that is smaller: TPC-H q12 built its hash table on 1.5M orders, its other side the 31K
 /// lineitems an OR of ship modes leaves. A filter none of whose columns' counts or ranges are known
-/// keeps DataFusion's fifth. It runs just before DataFusion picks the joins' sides, and a share
-/// under 1% counts as 1%, the least a filter's estimate can say. So there (`apart`), a filter under
-/// 1% with conditions DataFusion sizes beside those it can't is two filters while the sides are
-/// picked: the ones it can't, at Pondra's share, under the ones it sizes by their columns' ranges,
-/// which can say less. TPC-DS q68's two days of three years keep 72 of 73,049 dates, counted 731 at
-/// 1%, and the joins above them built on 100,000 customers instead of the 2,000 rows they meet.
-/// DataFusion's `FilterPushdown`, right after, makes them one filter again (the second run sizes it).
+/// keeps DataFusion's fifth. It runs just before DataFusion picks the joins' sides. The share is as
+/// small as it is (DataFusion's own is a whole percent, 1% the least): a quarter named by its text
+/// is 91 of 73,049 dates, and counted as 731 of them it cut no scan of TPC-DS q17's sales
+/// (`kept_keys`), 14 million rows of which went into the join under it.
 #[derive(Debug)]
-struct FilterShares {
-    apart: bool,
-}
+struct FilterShares;
 
 impl PhysicalOptimizerRule for FilterShares {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
@@ -2412,15 +2407,11 @@ impl PhysicalOptimizerRule for FilterShares {
             let Some(kept) = input_share(f.input(), &conds(f.predicate()))? else {
                 return Ok(Transformed::no(p)); // (nothing known of its columns: DataFusion's guess stands, as before)
             };
-            if self.apart && kept < 0.01 {
-                if let Some(two) = apart(f)? {
-                    return Ok(Transformed::yes(two));
-                }
-            }
-            if percent(kept) == f.default_selectivity() {
+            let kept = kept.clamp(0.0, 1.0) * 100.0;
+            if kept == f.default_selectivity() {
                 return Ok(Transformed::no(p));
             }
-            Ok(Transformed::yes(Arc::new(FilterExecBuilder::from(f).with_default_selectivity(percent(kept)).build()?) as Arc<dyn ExecutionPlan>))
+            Ok(Transformed::yes(Arc::new(FilterExecBuilder::from(f).with_default_selectivity(kept).build()?) as Arc<dyn ExecutionPlan>))
         })
         .data()
     }
@@ -2432,29 +2423,6 @@ impl PhysicalOptimizerRule for FilterShares {
     fn schema_check(&self) -> bool {
         true
     }
-}
-
-/// A share as a filter's estimate says it: a whole percent, 1% at least.
-fn percent(kept: f64) -> f64 {
-    (kept * 100.0).round().clamp(1.0, 100.0)
-}
-
-/// `f` as two filters (`FilterShares`): its conditions DataFusion can't size, at the share Pondra
-/// counts for them, under those it sizes from their columns' ranges. None unless it has both.
-fn apart(f: &FilterExec) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    use datafusion::physical_expr::intervals::utils::check_support;
-    use datafusion::physical_expr::{split_conjunction, utils::conjunction};
-    use datafusion::physical_plan::filter::FilterExecBuilder;
-    let schema = f.input().schema();
-    let (sized, rest): (Vec<_>, Vec<_>) = split_conjunction(f.predicate()).into_iter().cloned().partition(|c| check_support(c, &schema));
-    if sized.is_empty() || rest.is_empty() {
-        return Ok(None);
-    }
-    let rest = conjunction(rest);
-    let Some(kept) = input_share(f.input(), &conds(&rest))? else { return Ok(None) };
-    let below = FilterExecBuilder::from(f).with_predicate(rest).apply_projection(None)?.with_fetch(None).with_default_selectivity(percent(kept)).build()?;
-    let above = FilterExecBuilder::from(f).with_predicate(conjunction(sized)).with_input(Arc::new(below)).build()?;
-    Ok(Some(Arc::new(above)))
 }
 
 /// The share of `input`'s rows a filter's conditions keep, or None when nothing is known of their
@@ -4247,6 +4215,27 @@ mod tests {
         let logical = kept(&table(6_000_000, &[("receipt", 2_526, 8_037.0, 10_562.0), ("mode", 7, 0.0, 0.0)]),
             &[&col("receipt").gt_eq(lit(8_766)), &lit(9_131).gt(col("receipt")), &col("receipt").gt(col("commit")), &col("mode").eq(lit("MAIL")).or(col("mode").eq(lit("SHIP")))]);
         assert!((logical - want).abs() < 1e-12, "{logical} {want}");
+    }
+
+    /// A quarter named by its text (TPC-DS q17) is one of 801 over 73,049 days: 91 of them, and not a whole percent, 731.
+    #[test]
+    fn a_filters_share_is_as_small_as_it_is() {
+        use datafusion::arrow::datatypes::{Field, Schema};
+        use datafusion::common::{stats::Precision, Statistics};
+        use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::physical_expr::expressions::{binary, col, lit};
+        use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+        let schema = Arc::new(Schema::new(vec![Field::new("day", DataType::Int64, false), Field::new("quarter", DataType::Utf8, false)]));
+        let mut days = Statistics::new_unknown(&schema);
+        days.num_rows = Precision::Exact(73_049);
+        days.column_statistics[1].distinct_count = Precision::Inexact(801);
+        let scan = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(ParquetSource::new(schema.clone()))).with_statistics(days).build();
+        let one = binary(col("quarter", &schema).unwrap(), Operator::Eq, lit("2001Q1"), &schema).unwrap();
+        let filter = Arc::new(FilterExec::try_new(one, datafusion::datasource::source::DataSourceExec::from_data_source(scan)).unwrap());
+        let counted = FilterShares.optimize(filter, &ConfigOptions::default()).unwrap();
+        let rows = StatisticsContext::new().compute(counted.as_ref(), &StatisticsArgs::new()).unwrap().num_rows;
+        assert!(matches!(rows.get_value(), Some(91 | 92)), "{rows:?}");
     }
 
     /// Inventory joined to every date by its 261 dates keeps 261 of the dates' weeks, so a later
