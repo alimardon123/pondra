@@ -1198,8 +1198,18 @@ class _Reader:
     def json(self, path, schema=None, **options):
         return self.format("json").load(path, schema=schema, **{k: v for k, v in options.items() if v is not None})
 
+    # A lake table's options, Delta's names: the moment it is read at.
+    MOMENTS = {"versionasof": "version", "timestampasof": "timestamp"}
+
     def table(self, name):
-        return self.spark.table(name)
+        for k in self.opts:
+            if k not in self.MOMENTS:
+                raise ValueError(f"spark.read.option('{k}') isn't taken for a table: versionAsOf or timestampAsOf")
+        if not self.opts:
+            return self.spark.table(name)
+        frame = self.spark.con.at(**{self.MOMENTS[k]: v for k, v in self.opts.items()}).table(name)
+        frame.schema  # (planned now, as spark.table's)
+        return DataFrame(self.spark, frame)
 
     def text(self, paths, lineSep=None, pathGlobFilter=None, recursiveFileLookup=None, wholetext=False):
         """Refused: the node reads a file's lines as CSV rows, and its CSV reader drops the empty lines (Spark keeps them as rows)."""
