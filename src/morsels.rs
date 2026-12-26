@@ -109,6 +109,8 @@ impl PhysicalOptimizerRule for SmallFiles {
 /// A scan of too few bytes for DataFusion to cut (`repartition_file_min_size`), its files' row groups dealt out to the cores by their
 /// rows, each core's side by side. (Not cut evenly by bytes: of so small a file the footer is a good part.) `None` where it is of too
 /// few rows (`MANY`), or has a partition for each core or row group already, or its order or partitioning is asked for.
+/// (A file read with a selection of its own, a table's with deleted rows, is dealt too: the selection is of the whole file, and each
+/// range reads its own row groups' part of it, as where DataFusion cuts a bigger one.)
 fn shared(files: &FileScanConfig, config: &ConfigOptions) -> Option<Vec<FileGroup>> {
     let all = || files.file_groups.iter().flat_map(FileGroup::iter);
     if !config.optimizer.repartition_file_scans || files.preserve_order || files.output_partitioning.is_some() || !files.output_ordering.is_empty() {
@@ -310,5 +312,56 @@ mod tests {
         assert_eq!(read_by(1 << 20, 2_000_000, 16, as_is), None, "DataFusion's to cut");
         assert_eq!(read_by(small, 2_000_000, 16, |f| f.limit = Some(10)), None, "ten rows are read");
         assert_eq!(read_by(small, 2_000_000, 16, |f| f.preserve_order = true), None, "a scan that keeps its order");
+    }
+
+    /// A small file a third of whose rows are deleted, read by four cores and by one: the same rows, none of the deleted, each with its
+    /// place in the file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_small_file_with_deleted_rows_answers_the_same_shared() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
+        use datafusion::common::{stats::Precision, Statistics};
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        const ROWS: i64 = 200_000;
+        let of = |from: i64| RecordBatch::try_from_iter([("i", Arc::new(Int64Array::from_iter_values(from..from + ROWS / 8)) as ArrayRef)]).unwrap();
+        let mut w = crate::file_formats::parquet::writer(of(0).schema(), &[], &[of(0)])?;
+        for from in (0..ROWS).step_by(ROWS as usize / 8) {
+            w.write(&of(from))?;
+            w.flush()?;
+        }
+        let footer = w.finish()?;
+        let bytes = std::mem::take(w.inner_mut());
+        let path = std::env::temp_dir().join(format!("pondra-shared-{}.parquet", uuid::Uuid::new_v4()));
+        std::fs::write(&path, &bytes)?;
+        let file = crate::scan::File {
+            key: path.to_str().unwrap().trim_start_matches('/').to_string(), size: bytes.len() as u64, rows: ROWS as u64, partition: vec![],
+            deleted: Some(Arc::new((0..ROWS as u64).step_by(3).collect())), range: None, only: None, bytes: None,
+            stats: Arc::new(Statistics { num_rows: Precision::Inexact(ROWS as usize), ..Statistics::new_unknown(&of(0).schema()) }),
+            modified: None, format: &crate::file_formats::parquet::PARQUET, groups: crate::manifest::split_offsets(&footer),
+        };
+        assert_eq!(file.groups.len(), 8);
+        let table = Arc::new(crate::scan::Files { store: ObjectStoreUrl::local_filesystem(), file_schema: of(0).schema(), partition: vec![], files: vec![file], adapter: None, row: Some(crate::file_formats::place("place")) });
+        let answers = async |cores: usize, sql: &str| {
+            let state = datafusion::execution::SessionStateBuilder::new().with_config(SessionConfig::new().with_target_partitions(cores)).with_default_features();
+            let ctx = SessionContext::new_with_state(state.with_physical_optimizer_rules(crate::optimize::physical_rules()).build());
+            ctx.register_table("t", table.clone())?;
+            let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+            let shared = format!("{cores} groups");
+            let shown = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
+            anyhow::ensure!(cores == 1 || shown.contains(&shared), "{shown}");
+            Ok(datafusion::arrow::util::pretty::pretty_format_batches(&datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?)?.to_string())
+        };
+        let kept = || (0..ROWS).filter(|i| i % 3 != 0);
+        for (sql, has) in [
+            ("SELECT count(*), sum(i), sum(place) FROM t WHERE place = i", format!("| {} | {1} | {1} |", kept().count(), kept().sum::<i64>())),
+            ("SELECT count(i), min(i), max(i) FROM t WHERE i % 7 = 3", format!("| {} | 10 | {} |", kept().filter(|i| i % 7 == 3).count(), kept().filter(|i| i % 7 == 3).max().unwrap())),
+            ("SELECT place, i FROM t WHERE i % 25000 = 1 ORDER BY i", "| 25001 | 25001 |".to_string()),
+        ] {
+            let four = answers(4, sql).await?;
+            assert_eq!(four, answers(1, sql).await?, "{sql}");
+            let packed = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(packed(&four).contains(&has), "{sql}: {four}, not {has}");
+        }
+        std::fs::remove_file(&path)?;
+        Ok(())
     }
 }
