@@ -169,6 +169,18 @@ impl Table {
         Some(got)
     }
 
+    /// `owner`, which holds none yet, takes all of `keys`, or none where another holds one of them: that key.
+    fn all_free(&mut self, owner: &str, keys: &[String], now: Instant) -> Option<String> {
+        for key in keys {
+            self.settle(key, now);
+            if self.locks.get(key).is_some_and(|l| l.holder.is_some()) {
+                return Some(key.clone());
+            }
+        }
+        keys.iter().for_each(|key| self.grant(owner, key, now));
+        None
+    }
+
     /// How many of `table`'s rows owners other than `owner` hold.
     fn others(&self, owner: &str, table: &str) -> usize {
         let of = |key: &str| key.strip_prefix(table).is_some_and(|rest| rest.starts_with(crate::txn::KEY_SEP));
@@ -410,6 +422,26 @@ pub fn count(lake: &Lake) -> usize {
         t.sweep(Instant::now());
         t.locks.len()
     })
+}
+
+/// The row locks of a change its leader works out under the lake's lock (`change::run`), held as it is written: let go on the drop,
+/// its commit made or not.
+pub(crate) struct Writing(Arc<Mutex<Table>>, String);
+
+impl Drop for Writing {
+    fn drop(&mut self) { self.0.lock().unwrap().release(&self.1, Instant::now()); }
+}
+
+/// Holds `keys`, the rows such a change of table `name` writes, so who locks one of them meanwhile waits for its commit; or refuses it
+/// (55P03) where another holds one. To wait here would keep every writer of the lake waiting: the node the change came from runs it
+/// again as a transaction of its own, which waits (`write::by_leader`, ADR-173).
+pub(crate) fn writing(lake: &Lake, name: &str, keys: &[Vec<String>]) -> Result<Writing> {
+    let (table, owner) = (table(lake)?, format!("change-{}", uuid::Uuid::new_v4().simple()));
+    let held = table.lock().unwrap().all_free(&owner, &resources(name, keys), Instant::now());
+    match held {
+        Some(key) => Err(busy(&key)),
+        None => Ok(Writing(table, owner)),
+    }
 }
 
 /// `key` is held by another, and its asker waits for nothing (NOWAIT, `pg_try_advisory_lock`).
@@ -1256,6 +1288,23 @@ mod tests {
         assert_eq!(t.first_free("f", &keys, 9, later), Some(vec![0, 1, 2, 3]));
         t.release("f", later);
         assert_eq!(t.first_free("f", &keys, 9, later), None, "it let its locks go");
+    }
+
+    /// A change its leader writes takes all its rows' locks or none, and says which one another holds.
+    #[test]
+    fn a_change_takes_all_its_rows_or_none() {
+        let (mut t, now) = (lease_table(), Instant::now());
+        let keys: Vec<String> = ["t\u{1}1", "t\u{1}2", "t\u{1}3"].map(String::from).to_vec();
+        assert!(granted(t.ask("a", &keys[1], now)));
+        assert_eq!(t.all_free("w", &keys, now).as_deref(), Some(keys[1].as_str()));
+        assert!(granted(t.ask("b", &keys[0], now)), "it took none");
+        t.release("a", now);
+        t.release("b", now);
+        assert_eq!(t.all_free("w", &keys, now), None);
+        let waits = waiting(t.ask("c", &keys[2], now)).is_some();
+        assert!(waits && t.held["w"].len() == 3);
+        t.release("w", now);
+        assert!(granted(t.ask("c", &keys[2], now)), "let go, the next in line has it");
     }
 
     /// The leader's answers, over the wire: one from before 0.91 is the commit alone, and so is one to it.

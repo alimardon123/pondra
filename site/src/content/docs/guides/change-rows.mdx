@@ -764,9 +764,9 @@ second waited: True
 ```
 
 An `UPDATE`, `DELETE`, `MERGE` or `INSERT … ON CONFLICT` locks the rows it changes until its transaction
-ends. A plain `INSERT` into an append table locks nothing: new rows can't meet another transaction's. A
-table with a `UNIQUE` constraint takes no row locks either: its `COMMIT` refuses a row another commit
-changed with `40001`, and a value another transaction gave meanwhile with `23505`, instead.
+ends. A plain `INSERT` into an append table locks nothing: new rows can't meet another transaction's.
+Two transactions that insert one new value into a `UNIQUE` column don't wait for each other: the second to
+commit is refused with `23505`.
 `SELECT … FOR UPDATE` locks the rows it returns. Over a join it locks the rows of each table, or of those
 that `OF` names: `… FROM orders JOIN customers … FOR UPDATE OF orders`. With `NOWAIT` it refuses at once
 with `55P03` instead of waiting, and with `SKIP LOCKED` it passes over the locked rows
@@ -823,9 +823,8 @@ second: [3, 4]
 Both forms are what job queues on Postgres send, so they take their jobs from Pondra unchanged. The lock may
 also stand in a subquery: `DELETE FROM jobs WHERE id = (SELECT id FROM jobs ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING *`.
 
-`SKIP LOCKED` passes over locks alone. A change that takes none, as an `UPDATE` in a transaction of a table with
-a `UNIQUE` constraint, is seen once it commits: until then its row may be handed out, and one of the two
-`COMMIT`s is refused with `40001`. So take a job with a locking read, as here, before changing it.
+`SKIP LOCKED` passes over locks alone. A transaction under `REPEATABLE READ` takes none for its changes: until it
+commits, a row it changed may be handed out, and one of the two `COMMIT`s is refused with `40001`.
 
 ### Savepoints
 

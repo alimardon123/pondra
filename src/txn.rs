@@ -3284,7 +3284,7 @@ impl Idle {
 
 /// A transaction needs the lake's leader: its commit goes to it over HTTP, and the inbox of a guest whose leader doesn't answer
 /// from here carries one request at a time. Refused by name there (`begin`, and `alone` for a RETURNING's own transaction).
-fn leader_needed(app: &crate::app::App) -> Result<()> {
+pub(crate) fn leader_needed(app: &crate::app::App) -> Result<()> {
     match app.members.by_inbox() {
         true => Err(crate::codes::coded("0A000", "a transaction needs the lake's leader, which is alive but doesn't answer from here: send each statement by itself")),
         false => Ok(()),
@@ -4739,7 +4739,7 @@ pub(crate) async fn acted(app: &crate::app::App, child: &str, stmt: &Stmt, on: &
     let meta = stored.logical_ref();
     refuse_change(lake, child, &meta, stmt).await?;
     let taken = AtomicBool::new(false);
-    let l = Locks { app, name: child, meta: &meta, owner: id.clone(), txn: true, locking: rc && !stored.enforced(), committed: rc, most: None, wait: lock_wait(), taken: &taken, scope: &by.scope };
+    let l = Locks { app, name: child, meta: &meta, owner: id.clone(), txn: true, locking: rc, committed: rc, most: None, wait: lock_wait(), taken: &taken, scope: &by.scope };
     let (set, limit, table) = (match stmt { Stmt::Update(_, set, _) => Some(set.as_slice()), _ => None }, *room, l.meta);
     // (READ COMMITTED: as of now, not of the statement's start, as Postgres's own look is: a child committed meanwhile goes too)
     let ((old, mut new), at, locked) = passes(&l, if rc { lake.visible() } else { snapshot }, |at| async move {
@@ -5196,16 +5196,15 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
     if insert.is_some() {
         merges_unseen(&name, &meta, scope)?;
     }
-    // (an enforced UNIQUE takes no row locks: its COMMIT's check refuses a row changed since it was read. A MERGE and an
-    // INSERT … ON CONFLICT lock their rows as an UPDATE does: a counter's upsert waits for the one holding it, as Postgres's does)
-    let locking = rc && !stored.enforced();
+    // (a MERGE and an INSERT … ON CONFLICT lock their rows as an UPDATE does: a counter's upsert waits for the one holding it, as
+    // Postgres's does. REPEATABLE READ's rows are held to its snapshot by its COMMIT's check)
     let taken = AtomicBool::new(false);
     // (more rows of a keyed table than are locked, sent with other statements and no BEGIN: held till their end, another writer's
     // change of one of them would refuse them all, where by itself it goes in at once. So it runs by itself: `apart`)
     // (one `narrow` runs by itself has a leader to go to with more rows than are locked: `Wide` goes out to who ran it)
     let narrow = NARROW.try_with(|_| ()).is_ok();
     let most = (!meta.key.is_empty() && (narrow || sent_together())).then_some(LOCK_MAX);
-    let l = Locks { app, name: &name, meta: &meta, owner: id.clone(), txn: true, locking, committed: rc, most, wait: lock_wait(), taken: &taken, scope };
+    let l = Locks { app, name: &name, meta: &meta, owner: id.clone(), txn: true, locking: rc, committed: rc, most, wait: lock_wait(), taken: &taken, scope };
     let inserts = insert.is_some();
     let writer = statement_writer(app, by, &name, &stored, stmt, inserts)?;
     let ((old, new, at, keys), found) = match insert {
@@ -7602,7 +7601,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
 
 /// The keys of the rows a write changes: a keyed table's, as text, from the old and the new rows (in SQL's names); an
 /// append table's, the `_row_id`s of the old rows (a new row is nobody's yet, and a temporary id is the transaction's own).
-fn write_keys(meta: &TableMeta, old: &[RecordBatch], new: &[RecordBatch]) -> Result<Keys> {
+pub(crate) fn write_keys(meta: &TableMeta, old: &[RecordBatch], new: &[RecordBatch]) -> Result<Keys> {
     let mut keys: Keys = vec![];
     if meta.key.is_empty() {
         for ids in old.iter().filter_map(|b| b.column_by_name(crate::text::ROW_ID)) {

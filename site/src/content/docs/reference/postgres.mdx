@@ -540,7 +540,7 @@ error's detail (`Key (id)=(1) already exists.`).
 | `23503` | a `FOREIGN KEY` broken: no such row in the other table, or one that rows still point at |
 | `23505` | a duplicate value in a `PRIMARY KEY` or a `UNIQUE` |
 | `22001` | a text longer than its `VARCHAR(n)` |
-| `40001` | a row the transaction changed was changed by another commit since it read it (`REPEATABLE READ`, or a table with a `UNIQUE`): run the transaction again |
+| `40001` | a row the transaction changed was changed by another commit since it read it (`REPEATABLE READ`): run the transaction again |
 | `40P01` | a wait that would close a loop of row waits: refused at once, and the other transaction goes on |
 | `40003` | the answer to a write, or to a `COMMIT`, was lost with the node that leads: it may be in, so look before you send it again. Sent with a job of its own (`?job=`, the clients' `job=`) it fails with `08006` instead, and sent again it lands once |
 | `55P03` | `lock_timeout` ran out while waiting for a row, or `NOWAIT` found the row held |

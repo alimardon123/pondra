@@ -34,7 +34,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    with a lease of `PONDRA_LOCK_LEASE_SECS` (60) that each lock request renews; a new leader starts
    with none, and a transaction's locks go once its commit is visible on the leader. COMMIT still
    checks under the lake's lock that every row it changed is at the version it read, so a lost or
-   lapsed lock, or a writer that takes none (a loading door, a UNIQUE table's write), makes a COMMIT
+   lapsed lock, or a writer that takes none (a loading door), makes a COMMIT
    refuse 40001 and never loses an update. Each row is held to the commit its own statement read it at
    (`txn::note`), locked or not: another session's change that a later statement saw is no conflict. Waits are first
    come, first served; a wait that would close a loop is 40P01 at once; `lock_timeout` is 55P03. `harness.py waits`,
@@ -114,6 +114,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    row that changed since is read again at the commit it was granted at. So of many workers each job goes to one, in the state it is
    read in. A part of a statement that locks rows is a step before the parts that read it (`with_writes::hoisted`), and what can't be
    locked so is refused, never read unlocked. A join's rows are locked table by table and read again together (`locks::passes_of`). A
-   change that takes no row lock (ADR-067 §3, §6) isn't seen so: a COMMIT refuses it, or the holder's (40001).
+   change that takes no row lock (one under REPEATABLE READ) isn't seen so: a COMMIT refuses it, or the holder's (40001).
    `cargo test --lib workers_take_each_job_once`, `a_read_that_passes_over_held_rows`, `a_joins_rows_are_locked_table_by_table`,
    `a_part_that_locks_its_rows_is_a_step`; `harness.py waits`.
+649. **A held row is waited for by every write of it, whatever its table is** (ADR-173): a READ COMMITTED statement locks the rows
+   it changes, a table's with a UNIQUE or without a key too. A change its leader works out under the lake's lock (`change::run`)
+   takes its rows' locks all at once and holds them until its commit is in (`locks::writing`), and never waits there: where
+   another holds one it is refused (55P03) with nothing written, and its node runs it as a transaction of its own, which waits
+   and works it out again (`write::by_leader`). Its job is one name on both ways, so a resend is a duplicate. More than
+   `LOCK_MAX` rows take no locks. `cargo test --lib a_held_row_is_waited_for_whatever_its_table_is`; `harness.py waits`.

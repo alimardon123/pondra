@@ -671,6 +671,9 @@ tokio::task_local! {
     /// The change's SQL may read files on this machine (`MERGE … USING 'new.csv'` from the shell's
     /// own node: `statement::owner`).
     pub static FILES: bool;
+    /// The change holds its rows' locks as it is written, and is refused where another holds one (`locks::writing`): its node waits for
+    /// that then (`write::by_leader`). Not said for one whose node can't.
+    pub static WAITS: bool;
 }
 
 tokio::task_local! {
@@ -851,7 +854,8 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
     };
     // (a retried job is answered before anything is read: its own change is in, so a DELETE sent again would find no row and
     // say 0, an INSERT meet its own keys, and a table changed since refuse what is done)
-    if !job.is_empty() && crate::write::sent(lake, job).await? {
+    // (by a transaction of its own too, where it waited for a row: `write::by_leader`)
+    if !job.is_empty() && (crate::write::sent(lake, job).await? || crate::store::client_named(job) && crate::txn::committed(lake, job, "").await?) {
         return Ok(j!({"duplicate": true}));
     }
     let (other, table) = crate::ddl::resolve(lake, &stmt.table()).await?;
@@ -914,6 +918,13 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
     if !takes_back && new.iter().all(|b| b.num_rows() == 0) && found.is_empty() {
         return Ok(j!({"rows": 0}));
     }
+    // (its rows' locks are its own as it is written, or it is refused where another holds one: it waits for that as a transaction. More
+    // rows than are locked: none, as a transaction's)
+    let few = old.iter().map(|b| b.num_rows()).sum::<usize>().max(new.iter().map(|b| b.num_rows()).sum()) <= crate::locks::LOCK_MAX;
+    let _writing = match !insert && few && WAITS.try_with(|w| *w).unwrap_or(false) {
+        true => Some(crate::locks::writing(lake, &table, &crate::txn::write_keys(&meta, &old, &new)?)?),
+        false => None,
+    };
     if takes_back {
         crate::views::can_follow(lake, &table).await?;
     } else if meta.looked_up {
@@ -2200,6 +2211,9 @@ pub struct Asked {
     /// (`log::placed_for`): the node may not have seen a column move yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placed: Option<(String, u64)>,
+    /// Refuse it where another holds the lock of one of its rows: its node waits for that (`WAITS`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waits: bool,
 }
 
 /// A change another node sent (`write::ChangeBody`), carried out here on its table's leader (`run`), the lake's lock held by
@@ -2207,7 +2221,7 @@ pub struct Asked {
 /// lead for a moment within one).
 pub async fn run_sent(lake: &Lake, seq: &Sequencer, b: crate::write::ChangeBody, scope: &crate::rights::Scope) -> Result<Value> {
     let (sent, asked) = (Arc::new(unpack(&b.sent)?), b.asked.unwrap_or_default());
-    let run = crate::query::SENT.scope(sent, run(lake, seq, &b.sql, None, &b.job, scope, asked.by.as_ref()));
+    let run = crate::query::SENT.scope(sent, WAITS.scope(asked.waits, run(lake, seq, &b.sql, None, &b.job, scope, asked.by.as_ref())));
     crate::seq::telling(asked.settings, crate::log::placed_as(asked.placed, run)).await
 }
 
