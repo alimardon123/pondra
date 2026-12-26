@@ -4,7 +4,7 @@
 //! WITH, an EXPLAIN and a cursor's FOR, where it was a query of no columns.
 use crate::text::Solid;
 use datafusion::sql::sqlparser::keywords::Keyword as K;
-use datafusion::sql::sqlparser::tokenizer::Token;
+use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan};
 use std::borrow::Cow;
 
 /// The front's pass (`passes.rs`). Its marks are what a query stands after; most texts with the word make a table or name one.
@@ -36,6 +36,20 @@ fn select(sql: &str) -> anyhow::Result<Cow<'_, str>> {
         true => Cow::Borrowed(sql),
         false => crate::text::spliced(sql, edits).map_or(Cow::Borrowed(sql), Cow::Owned),
     })
+}
+
+/// The tokens of another grammar's text, Spark SQL's, with each `TABLE t` that is a query written so too, before a parse of them.
+pub(crate) fn written(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let at: Vec<usize> = (0..tokens.len()).filter(|&i| !matches!(tokens[i].token, Token::Whitespace(_))).collect();
+    let solid: Vec<Solid> = at.iter().map(|&i| Solid { token: &tokens[i].token, start: i, end: i }).collect();
+    let queries: Vec<usize> = (0..solid.len()).filter(|&i| is_query(&solid, i)).map(|i| at[i]).collect();
+    if queries.is_empty() {
+        return tokens;
+    }
+    tokens.into_iter().enumerate().flat_map(|(i, t)| match queries.contains(&i) {
+        true => [Token::make_keyword("SELECT"), Token::Mul, Token::make_keyword("FROM")].map(|k| TokenWithSpan::new(k, t.span)).to_vec(),
+        false => vec![t],
+    }).collect()
 }
 
 /// The word that token `i` is, if it is one without quotes.
