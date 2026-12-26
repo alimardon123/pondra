@@ -104,7 +104,8 @@ pub enum Command {
         #[command(flatten)]
         at: Where,
     },
-    /// Make the project true in an environment: its plan, each step, then its tests (pondra apply test).
+    /// Make the project true in an environment: its plan, each step, then its tests (pondra apply test). On a database
+    /// that waits for an approval it prints the plan and exits 3: `pondra approve ID`, then this again (ADR-135).
     Apply {
         /// The environment or branch (default: the git branch's).
         #[arg(value_name = "ENV", conflicts_with = "env")]
@@ -253,9 +254,9 @@ fn first_line(e: &anyhow::Error) -> String {
 
 // ---------------------------------------------------------------- environments and branches
 
-/// Environments a save never applies to: prod (and git's main lines), and any pondra.toml protects.
+/// Environments a save never applies to: prod (and git's main lines), and any pondra.toml protects or makes wait for an approval.
 fn unwatched(toml: &Toml, env: &str) -> bool {
-    matches!(env, "prod" | "main" | "master") || toml.env.get(env).is_some_and(|e| e.protected)
+    matches!(env, "prod" | "main" | "master") || toml.env.get(env).is_some_and(|e| e.protected || e.approval)
 }
 
 /// The environment meant: `--env` or the positional, `PONDRA_ENV`, else the git branch's database (refused on
@@ -504,10 +505,11 @@ async fn ask_node(at: &Where, toml: &Toml, env: &str, node: &Node, rel: &str, bo
     }
 }
 
-/// Whether a database is protected (its `pondra.databases` row says so). A database not there yet isn't.
+/// Whether a database is protected, or waits for an approval (its `pondra.databases` row says so: approval is protection too,
+/// ADR-135). A database not there yet isn't.
 async fn is_protected_db(node: &Node, db: &str) -> Result<bool> {
-    match node.sql(&format!("SELECT protected FROM pondra.databases WHERE name = '{db}'")).await {
-        Ok(rows) => Ok(rows[0]["protected"] == true),
+    match node.sql(&format!("SELECT protected, approval FROM pondra.databases WHERE name = '{db}'")).await {
+        Ok(rows) => Ok(rows[0]["protected"] == true || rows[0]["approval"] == true),
         Err(e) if format!("{e:#}").contains("does not exist") => Ok(false),
         Err(e) => Err(e),
     }
