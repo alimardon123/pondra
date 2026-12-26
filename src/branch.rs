@@ -818,15 +818,13 @@ pub async fn seal_keys(lake: &Lake) -> Result<()> {
     Ok(())
 }
 
-/// The new lake's leader: make this lake its base as it is now. One commit holds it all: every
-/// entry but what is the base's alone (secrets, its keys, its publishing and members, the pins of
-/// its own branches), the base's files listed where they are, its log tail copied, and the
-/// counters (commits, segments, row ids) carried on, so rows keep their `_row_id` and `_version`
-/// and what the branch writes numbers after them.
-/// The refusal for an outside entry a branch copied from its base and hasn't bound here (`copied`): it names the fix (55000).
-pub fn waits(name: &str) -> anyhow::Error {
-    crate::codes::coded("55000", format!("{name} waits in this branch, as it was its base's: bind it here ([branch] attach.{name} in pondra.toml, or CREATE OR REPLACE CONNECTION {name} … / ATTACH … AS {name})"))
-}
+/// What a use of `name` is refused with while it waits (`copied`), `bind` saying what binds it here (55000).
+fn waits(name: &str, bind: &str) -> anyhow::Error { crate::codes::coded("55000", format!("{name} waits in this branch, as it was its base's: bind it here ({bind})")) }
+
+/// `waits` of a connection, of an attachment, of a function.
+pub fn connection_waits(name: &str) -> anyhow::Error { waits(name, &format!("CREATE OR REPLACE CONNECTION {name} …")) }
+pub fn attachment_waits(name: &str) -> anyhow::Error { waits(name, &format!("[branch] attach.{name} in pondra.toml, or ATTACH … AS {name}")) }
+pub fn function_waits(name: &str) -> anyhow::Error { waits(name, &format!("POST /functions/{name}")) }
 
 /// The copy `make` writes of an outside entry (`cn/`, `a/`, `o/`, `f/`), and whether it waits. A branch's own copy of its
 /// base's entry waits, so nothing reaches outside through it until this branch binds it. Not marked: an agent's branch (made
@@ -849,6 +847,11 @@ pub(crate) fn copied(key: &str, v: &[u8], marks: bool) -> Result<(Vec<u8>, bool)
     Ok((json(&e), true))
 }
 
+/// The new lake's leader: make this lake its base as it is now. One commit holds it all: every
+/// entry but what is the base's alone (secrets, its keys, its publishing and members, the pins of
+/// its own branches), the base's files listed where they are, its log tail copied, and the
+/// counters (commits, segments, row ids) carried on, so rows keep their `_row_id` and `_version`
+/// and what the branch writes numbers after them.
 pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<Value> {
     if let Some(b) = lake.cat.get::<Bases>(BASES).await? {
         if b.base != m.base {

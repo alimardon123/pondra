@@ -161,7 +161,7 @@ impl AsyncScalarUDFImpl for Flighted {
 
     async fn invoke_async_with_args(&self, args: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> {
         if self.udf.waiting {
-            return exec_err!("{:#}", crate::branch::waits(&self.name)); // (its server is its base's until this branch defines it)
+            return exec_err!("{:#}", crate::branch::function_waits(&self.name)); // (its server is its base's until this branch defines it)
         }
         let arrays = args.args.iter().map(|a| match a {
             ColumnarValue::Array(a) => Ok(a.clone()),

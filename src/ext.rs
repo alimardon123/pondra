@@ -752,7 +752,7 @@ async fn connected(lake: &Lake, url: &str) -> Result<()> {
     let made = || format!("CREATE CONNECTION {name} TYPE s3 WITH (url = 's3://bucket/folder')");
     let d: Definition = lake.cat.get(&key(name)).await?.ok_or_else(|| crate::codes::coded("42704", format!("no connection {name}: '@{name}/…' reads a connection's files ({})", made())))?;
     if d.waiting {
-        return Err(crate::branch::waits(name));
+        return Err(crate::branch::connection_waits(name));
     }
     let t = find(&d.ty).ok_or_else(|| crate::codes::coded("0A000", format!("connection {name} is of TYPE {}, which this node's build doesn't have", d.ty)))?;
     let opener = t.open.ok_or_else(|| crate::codes::coded("0A000", match t.holds {
@@ -1093,7 +1093,7 @@ pub async fn attach_connection(lake: &Lake, name: &str, connection: &str, scope:
     let d: crate::connections::Definition = lake.cat.get(&crate::connections::key(connection)).await?
         .ok_or_else(|| crate::codes::coded("42704", format!("no connection {connection}: ATTACH {connection} attaches a connection's tables (CREATE CONNECTION {connection} TYPE delta WITH (url = '…'))")))?;
     if d.waiting {
-        return Err(crate::branch::waits(connection));
+        return Err(crate::branch::connection_waits(connection));
     }
     let (url, options) = of_connection(&d);
     attach_as(lake, name, &url, &d.ty, options, Some(connection), scope).await

@@ -427,7 +427,7 @@ pub struct Attached {
 pub fn attached_table(all: &[(String, Attached)], parts: &[String]) -> Result<Option<String>> {
     let Some((_, a)) = all.iter().find(|(n, _)| *n == parts[0]) else { return Ok(None) };
     if a.waiting {
-        return Err(crate::branch::waits(&parts[0]));
+        return Err(crate::branch::attachment_waits(&parts[0]));
     }
     let rest = &parts[1..];
     if a.kind == "kafka" {

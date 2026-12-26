@@ -12,7 +12,7 @@ own entry is marked: an attachment at a moment (`at`) has no lake of its own and
 connection waits with its connection (it is read as waiting while the connection is, `ext::read_attached`). The clone's
 own link to its base is made after the copy and never waits.
 
-**While it waits** (55000, `branch::waits`, the same words everywhere): a connection's files are not read (`ext::connected`),
+**While it waits** (55000, `branch::waits`, one sentence that ends in what binds that kind): a connection's files are not read (`ext::connected`),
 an ATTACH over it is refused (`ext::attach_connection`), an attached name is not read or written (`ext_names::attached_table`),
 an Iceberg catalog is not signed for (`catalogs`), a function is not called (`udf`, the Flight call), and a lake attachment is
 not opened (`ddl::attached`; `ddl::sync` leaves it out). The mark is cleared by what binds it here: CREATE OR REPLACE and

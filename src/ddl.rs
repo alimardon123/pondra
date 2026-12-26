@@ -433,7 +433,7 @@ async fn attached(lake: &Lake, l: &str) -> Result<Option<Arc<Lake>>> {
             return Err(crate::attach_at::refused(l, m)); // (no lake of its own: its tables are read by name, `query::session_reading`)
         }
         if a.waiting {
-            return Err(crate::branch::waits(l)); // (its base's, not bound here: nothing is attached at all, so it is refused at once)
+            return Err(crate::branch::attachment_waits(l)); // (its base's, not bound here: nothing is attached at all, so it is refused at once)
         }
         openable(&lake.url, &a.dir)?; // (said to whoever named it, not only once on the node's log: 11-03 audit L4)
         for _ in 0..50 {
@@ -1093,7 +1093,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
             not_system(&name, "attach it under another name")?;
             ensure!(!has_schema(lake, &name).await?, crate::codes::coded("42710", format!("a schema here is called {name}: attach under another name")));
             if let Some(a) = lake.cat.get::<Attachment>(&attachment_key(&name)).await? {
-                return Err(if a.waiting { crate::branch::waits(&name) } else { crate::codes::coded("42710", format!("{name} is an attached lake: attach under another name")) });
+                return Err(if a.waiting { crate::branch::attachment_waits(&name) } else { crate::codes::coded("42710", format!("{name} is an attached lake: attach under another name")) });
             }
             match connection {
                 Some(c) => crate::ext::attach_connection(lake, &name, &c, &by.scope).await,
