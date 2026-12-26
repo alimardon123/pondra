@@ -842,7 +842,7 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
                     steps.push(step(mark, &what, vec![or_replace(&d.sql)])); // (it stands until the new one is filled: `replace::view_staged`)
                 } else {
                     together.push(d);
-                    steps.push(step(mark, &format!("{what}: the views that follow it are missing while they are made again"), vec![]));
+                    steps.push(step(mark, &format!("{what}, and the views that follow it with it"), vec![]));
                     for f in follow {
                         if !together.iter().any(|t| t.key() == f.key()) {
                             together.push(f);
@@ -910,7 +910,12 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
             steps.insert(after, step); // (right after it)
             last = after;
         }
-        steps[last].sql = p.objects.iter().filter(|d| together.iter().any(|t| t.key() == d.key())).map(|d| or_replace(&d.sql)).collect();
+        let set: Vec<&Declared> = p.objects.iter().filter(|d| together.iter().any(|t| t.key() == d.key())).collect();
+        steps[last].sql = set.iter().map(|d| or_replace(&d.sql)).collect();
+        if let Some(how) = how_together(lake, &set, &steps[last].sql, scope).await? {
+            let what = &mut steps[last].what;
+            *what = format!("{what}; {how}");
+        }
     }
     let declared: Vec<String> = p.objects.iter().map(Declared::key).collect();
     let mut gone: Vec<Step> = vec![];
@@ -1054,6 +1059,32 @@ async fn followers<'a>(lake: &Lake, objects: &'a [Declared], name: &str) -> Resu
     }
     out.order_by_key(|d| objects.iter().position(|o| std::ptr::eq(o, *d)));
     Ok((out, other))
+}
+
+/// What a plan, or the apply where the plan couldn't tell, says of views that aren't swapped in together.
+const DROPPED_FIRST: &str = "are dropped first";
+
+/// How the views of `set`, made again together by `sqls`, take the old ones' place (`ddl::remake`), as the plan says it: made beside
+/// them, whose rows are kept twice until then, or dropped first. None for one view, or where a statement can't be told yet.
+async fn how_together(lake: &Lake, set: &[&Declared], sqls: &[String], scope: &crate::rights::Scope) -> Result<Option<String>> {
+    let views: Option<Vec<crate::ddl::Ddl>> = sqls.iter().map(|sql| match crate::write::parse(sql) {
+        Some(crate::write::Stmt::Ddl(mut ds)) if ds.len() == 1 => ds.pop(),
+        _ => None,
+    }).collect();
+    let Some(views) = views.filter(|v| v.len() > 1) else { return Ok(None) };
+    let names: Vec<String> = set.iter().map(|d| d.name.clone()).collect();
+    let all = names.join(", ");
+    if !crate::ddl::fits_beside(lake, &views, &names, scope).await? {
+        return Ok(Some(format!("{all} {DROPPED_FIRST}, and missing while they are made again")));
+    }
+    let mut rows = 0;
+    for name in &names {
+        if lake.cat.meta(&crate::store::table_key(name)).await?.is_some() {
+            // (counted as a query does: the records count what a run replaced too, which the new view starts without)
+            rows += crate::constraints::counted(lake, &format!("SELECT count(*) FROM {}", crate::objects::name_sql(name)), lake.visible()).await?;
+        }
+    }
+    Ok(Some(format!("{all} are made beside the old ones, then swapped in together: their rows are kept twice until then ({rows} {})", if rows == 1 { "row" } else { "rows" })))
 }
 
 /// The pruned steps in the order their drops go: each after every pruned object that reads it (a view before the table it reads,
@@ -1367,7 +1398,11 @@ async fn statements(app: &App, p: &Project, plan: &Plan, record: &mut Record, wh
     for (i, s) in steps.iter().filter(|s| s.mark != "▶" && s.mark != "!").enumerate() {
         let mut what = None;
         if s.sql.len() > 1 && matches!(s.kind.as_str(), "view" | "materialized view") {
-            together(app, &s.sql, &values, &who, format!("{job}:b{i}")).await.with_context(|| format!("{} {}", s.kind, s.name))?;
+            let made = together(app, &s.sql, &values, &who, format!("{job}:b{i}")).await.with_context(|| format!("{} {}", s.kind, s.name))?;
+            // (told only once the first of them was made, where the plan couldn't)
+            if made["dropped_first"] == true && !s.what.contains(DROPPED_FIRST) {
+                what = Some(format!("{}; one can't be made beside the old one after all: they {DROPPED_FIRST}, and missing while they are made again", s.what));
+            }
         } else {
             for (j, sql) in s.sql.iter().enumerate() {
                 match script(app, sql, &values, who.clone(), Some(format!("{job}:b{i}.{j}"))).await {
@@ -1402,8 +1437,8 @@ async fn script(app: &App, sql: &str, values: &HashMap<String, Value>, who: Who,
     Box::pin(crate::statement::run_rows(app, req, crate::statement::How { job: job.as_deref(), ..crate::statement::How::NONE }, who)).await
 }
 
-/// Views made again together, each by its CREATE OR REPLACE, all of them or none (`Ddl::Remade`): put back as they were when one
-/// can't be made, or its first run fails on the rows there.
+/// Views made again together, each by its CREATE OR REPLACE, all of them or none (`Ddl::Remade`): swapped in in one commit, or, where
+/// they don't fit that, dropped first and put back as they were when one can't be made, or its first run fails on the rows there.
 async fn together(app: &App, sqls: &[String], values: &HashMap<String, Value>, who: &Who, job: String) -> Result<Value> {
     let mut views = vec![];
     for sql in sqls {
@@ -1421,12 +1456,20 @@ async fn plan_again(lake: &Lake, p: &Project, shown: &Plan, branch: bool, scope:
     Ok(again)
 }
 
-/// Every test: its query's rows (none is a pass), as the caller.
+/// Every test: its query's rows (none is a pass), as the caller at a door that reads only (`Principal::reading`): a test runs on
+/// the live database, after every apply, so a file that writes in any of its statements is refused before the first runs, as MCP's
+/// query tool refuses it.
 async fn tests(app: &App, p: &Project, who: Who) -> Result<Vec<Value>> {
+    let who = Who::signed(who.asker().reading(), who.role, who.files);
     let mut out = vec![];
     for (file, sql) in &p.tests {
-        let got = script(app, sql, &p.values, who.clone(), None);
-        out.push(match got.await {
+        let got = match crate::statement::writes(sql) {
+            true => Err(crate::statement::refused(sql).unwrap_or_else(|| {
+                crate::codes::coded("25006", "a test only reads, and this file changes data, the lake or a transaction: put its rows in seeds/, or write them in the query (WITH … AS (VALUES …))")
+            })),
+            false => script(app, sql, &p.values, who.clone(), None).await,
+        };
+        out.push(match got {
             Ok(w) if w.is_rows() => {
                 let rows = w.rows;
                 let n: usize = rows.iter().map(|b| b.num_rows()).sum();
