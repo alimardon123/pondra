@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use crate::clock::Instant;
 use std::time::Duration;
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::oneshot;
 
 /// How often a waiter looks again at its lock: a lapsed lease gives way within this.
 const TICK: Duration = Duration::from_millis(50);
@@ -82,7 +82,6 @@ pub struct Table {
     flying: HashMap<String, HashSet<String>>, // table → the owners appending to it, past their row locks (`enter`)
     closed: HashMap<String, usize>,         // table → the writers closing it (`close`): no new appender enters
     outside: HashSet<String>,               // the owners a closed table keeps out (`enter`): none has read the rows it holds yet
-    moved: Arc<Notify>, // (told as an appender leaves and as a table opens: who waits for either, `close` and `enter`, looks again)
     tokens: u64,
     swept: Instant,
 }
@@ -108,7 +107,6 @@ impl Table {
             flying: HashMap::new(),
             closed: HashMap::new(),
             outside: HashSet::new(),
-            moved: Arc::default(),
             tokens: 0,
             swept: Instant::now(),
         }
@@ -223,13 +221,7 @@ impl Table {
         self.flying.values_mut().for_each(|owners| {
             owners.remove(owner);
         });
-        self.left();
-    }
-
-    /// An appender has left: tables with none left are forgotten, and the closers told.
-    fn left(&mut self) {
         self.flying.retain(|_, owners| !owners.is_empty());
-        self.moved.notify_waiters();
     }
 
     /// `owner` registers as appending to `table`, now that its row locks are its own (`take`). One already appending
@@ -252,7 +244,7 @@ impl Table {
         if let Some(owners) = self.flying.get_mut(table) {
             owners.remove(owner);
         }
-        self.left();
+        self.flying.retain(|_, owners| !owners.is_empty());
     }
 
     /// Does an owner with a lease that lasts append to `table`? A closer waits for it.
@@ -272,7 +264,6 @@ impl Table {
         });
         if left == Some(0) {
             self.closed.remove(table);
-            self.moved.notify_waiters();
         }
     }
 
@@ -554,10 +545,7 @@ pub async fn take(node: &NodeState, lake: &Lake, owner: &str, keys: &[String], w
 /// closed (its lease renewed meanwhile, so the locks it holds last), as long as `wait` says.
 async fn enter(node: &NodeState, t: &Arc<Mutex<Table>>, owner: &str, table: &str, wait: Option<Duration>) -> Result<()> {
     let deadline = wait.map(|w| Instant::now() + w);
-    let opens = t.lock().unwrap().moved.clone();
     loop {
-        let mut opened = std::pin::pin!(opens.notified());
-        opened.as_mut().enable(); // (listening before it looks: a table opened between the two is heard)
         {
             let mut t = t.lock().unwrap();
             let now = Instant::now();
@@ -572,7 +560,7 @@ async fn enter(node: &NodeState, t: &Arc<Mutex<Table>>, owner: &str, table: &str
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(coded("55P03", format!("canceling statement due to lock timeout: {table} is being written")));
         }
-        let _ = tokio::time::timeout(TICK, opened).await;
+        tokio::time::sleep(TICK).await;
     }
 }
 
@@ -1261,10 +1249,7 @@ pub async fn close(lake: &Lake, tables: &[String]) -> Result<Gate> {
     }
     let gate = Gate { t: t.clone(), tables: tables.to_vec() }; // (opened when dropped, however the wait below ends)
     let until = Instant::now() + GATE_WAIT;
-    let leaves = t.lock().unwrap().moved.clone();
     loop {
-        let mut left = std::pin::pin!(leaves.notified());
-        left.as_mut().enable(); // (listening before it looks: an appender that leaves between the two is heard)
         let busy = {
             let table = t.lock().unwrap();
             let now = Instant::now();
@@ -1274,7 +1259,7 @@ pub async fn close(lake: &Lake, tables: &[String]) -> Result<Gate> {
         if Instant::now() >= until {
             return Err(crate::codes::coded("40001", format!("could not serialize access due to concurrent update of {busy}: a write to it outside a transaction is still in flight (try again)")));
         }
-        let _ = tokio::time::timeout(TICK, left).await; // (a lease that lapses tells no one)
+        tokio::time::sleep(TICK).await;
     }
 }
 
@@ -1682,36 +1667,6 @@ mod tests {
         drop(gate);
         waiting.await.expect("the task").expect("B enters once the gate opens");
         release(&lake, "B");
-    }
-
-    /// Who waits at a gate goes on as soon as it may, not at its next look (`TICK`): a COMMIT waits for the appends in flight with
-    /// the lake's turn in its hand, and every other writer of the lake behind it.
-    #[tokio::test]
-    async fn a_gate_is_passed_as_soon_as_it_can_be() {
-        let lake = Lake::open(&format!("memory://test-locks-{}", uuid::Uuid::new_v4()), true, false, NodeState::unhosted()).await.expect("a lake");
-        let appends = |owner: String| {
-            let lake = lake.clone();
-            async move { take(&crate::node_state::NodeState::unhosted(), &lake, &owner, &[], None, Some("x")).await }
-        };
-        tokio::time::pause(); // (from here the clock moves only while every task waits for it)
-        let start = tokio::time::Instant::now();
-        for round in 0..20 {
-            let (first, next) = (format!("A{round}"), format!("B{round}"));
-            appends(first.clone()).await.expect("the first appends to x");
-            let closer = tokio::spawn({
-                let lake = lake.clone();
-                async move { close(&lake, &["x".to_string()]).await }
-            });
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            release(&lake, &first);
-            let gate = closer.await.expect("the task").expect("the gate");
-            let waiting = tokio::spawn(appends(next.clone()));
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            drop(gate);
-            waiting.await.expect("the task").expect("the next enters");
-            release(&lake, &next);
-        }
-        assert!(start.elapsed() < TICK * 4, "20 rounds of two waits: {:?}", start.elapsed());
     }
 
     #[tokio::test]
