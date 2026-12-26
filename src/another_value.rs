@@ -9,7 +9,8 @@
 //! be looked up in `y` one by one, which grouping it would keep from them (TPC-H q21's late suppliers; TPC-DS q94 and q16, whose
 //! sales three filtered tables cut first: a join's rows are weighed as the order of joins weighs them, `optimize::weighed`).
 use crate::optimize::weighed;
-use datafusion::arrow::datatypes::DataType;
+use crate::pivoted::safe;
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{Column, DFSchema, JoinType, Result};
 use datafusion::functions_aggregate::expr_fn::{max, min};
@@ -60,7 +61,9 @@ fn grouped(join: &Join, always: bool) -> Result<Option<LogicalPlan>> {
     };
     let keys: Vec<Expr> = join.on.iter().map(|(_, k)| k.clone()).collect();
     let apart = keys.iter().collect::<HashSet<_>>().len() == keys.len();
-    if !apart || !ordered(&other.get_type(y)?) || !(always || pays(join, &keys)) {
+    // (every row of `y` gives its value now, those of a key no row of `x` has too: one that can't fail)
+    let whole = safe(other, y) && ordered(other.to_field(y)?.1.as_ref());
+    if !apart || !whole || !(always || pays(join, &keys)) {
         return Ok(None);
     }
     let name = |of: &str| format!("__{of}_value");
@@ -74,11 +77,12 @@ fn grouped(join: &Join, always: bool) -> Result<Option<LogicalPlan>> {
     Ok(Some(LogicalPlan::Join(join)))
 }
 
-/// Whether the values of a type stand in one order in which only equal ones are neither before nor after (a float's NaN and its
-/// zeros of two signs don't in every comparison).
-fn ordered(t: &DataType) -> bool {
+/// Whether a field's values stand in one order in which only equal ones are neither before nor after (a float's NaN and its zeros
+/// of two signs don't in every comparison, nor a jsonb, which is held as a text).
+fn ordered(f: &Field) -> bool {
     use DataType::*;
-    t.is_integer() || t.is_decimal() || matches!(t, Date32 | Date64 | Time32(_) | Time64(_) | Timestamp(..) | Utf8 | LargeUtf8 | Utf8View)
+    let t = f.data_type();
+    !crate::sql_order::keyed(f) && (t.is_integer() || t.is_decimal() || matches!(t, Date32 | Date64 | Time32(_) | Time64(_) | Timestamp(..) | Utf8 | LargeUtf8 | Utf8View))
 }
 
 /// Whether `y`'s rows are many a key, and its keys no more than `x`'s rows.
@@ -107,7 +111,7 @@ mod tests {
             for (table, rows, keys) in [("x", 900, 250), ("y", 1500, 200)] {
                 let made = format!(
                     "CREATE TABLE {table} AS SELECT CASE WHEN v % 41 = 0 THEN NULL ELSE v * 7919 % {keys} END AS k, v % 3 AS k2, CASE WHEN v % 17 = 0 OR v * 7919 % {keys} = 5 THEN NULL ELSE (v * 31 + {rows}) % 97 % 3 END AS v,
-                        CASE WHEN v % 13 = 0 THEN NULL ELSE 'a value of some length ' || (v * 13 % 101 % 2) END AS s, DATE '2024-01-01' + CAST(v * 11 % 103 % 2 AS INT) AS d, CAST(v * 17 % 107 % 2 AS DECIMAL(9, 2)) AS m, CAST(v * 19 % 109 % 2 AS DOUBLE) AS f
+                        CASE WHEN v % 13 = 0 THEN NULL ELSE 'a value of some length ' || (v * 13 % 101 % 2) END AS s, DATE '2024-01-01' + CAST(v * 11 % 103 % 2 AS INT) AS d, to_jsonb(CAST(CASE WHEN v % 3 = 0 THEN '1.0' WHEN v % 3 = 1 THEN '1.00' ELSE '1.5' END AS DOUBLE)) AS doc, CAST(v * 17 % 107 % 2 AS DECIMAL(9, 2)) AS m, CAST(v * 19 % 109 % 2 AS DOUBLE) AS f
                      FROM generate_series(1, {rows}) s(v)"
                 );
                 ctx.sql(&made).await.unwrap().collect().await.unwrap();
@@ -129,7 +133,10 @@ mod tests {
             ("x.k = y.k AND x.s <> y.s", true),
             ("y.k = x.k AND y.k2 = x.k2 AND y.d <> x.d", true),
             ("y.k = x.k AND y.m <> x.m AND y.k2 = 1", true),
-            ("y.k = x.k AND y.v + 1 <> x.v * 2", true),
+            ("y.k = x.k AND y.m + y.m <> x.v", true),
+            ("y.k = x.k AND y.v + 1 <> x.v * 2", false), // (a BIGINT's sum may not fit, on a row no `x` meets)
+            ("y.k = x.k AND y.v > 0 AND 10 / y.v <> x.v", false),
+            ("y.k = x.k AND y.doc <> x.doc", false),
             ("y.k = x.k AND y.f <> x.f", false),
             ("y.k = x.k AND y.v < x.v", false),
             ("y.k = x.k AND y.v <> x.v AND y.d <> x.d", false),

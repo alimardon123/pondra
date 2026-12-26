@@ -20,9 +20,9 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{Column, DFSchema, ExprSchema, Result, ScalarValue};
 use datafusion::functions::core::expr_fn::coalesce;
-use datafusion::functions_aggregate::expr_fn::{count, max, min, sum};
+use datafusion::functions_aggregate::expr_fn::{count, sum};
 use datafusion::logical_expr::expr::{AggregateFunction, Case};
-use datafusion::logical_expr::{cast, lit, Aggregate, Expr, ExprSchemable, LogicalPlan, Operator, Projection};
+use datafusion::logical_expr::{cast, lit, Aggregate, AggregateUDF, Expr, ExprSchemable, LogicalPlan, Operator, Projection};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use std::sync::Arc;
 
@@ -53,10 +53,21 @@ impl OptimizerRule for Pivoted {
     }
 }
 
-/// An aggregate of a CASE: its name, and the CASE (one of no condition for `sum(x)`, its value the ELSE).
+/// An aggregate of a CASE: which, and the CASE (one of no condition for `sum(x)`, its value the ELSE).
 struct Turned {
-    of: &'static str,
+    of: Arc<AggregateUDF>,
     case: Case,
+}
+
+impl Turned {
+    /// The aggregate over `x`: a min or a max the query's own (DataFusion's says anything of a float's NaN).
+    fn over(&self, x: Expr) -> Expr {
+        match self.of.name() {
+            "sum" => sum(x),
+            "count" => count(x),
+            _ => self.of.call(vec![x]),
+        }
+    }
 }
 
 /// `e` as an aggregate the second grouping can make of the first's; None for any other.
@@ -69,7 +80,9 @@ fn turned(e: &Expr, schema: &DFSchema) -> Option<Turned> {
     if params.distinct || !params.order_by.is_empty() || params.null_treatment.is_some() {
         return None;
     }
-    let of = ["sum", "count", "min", "max"].into_iter().find(|n| *n == func.name())?;
+    if !matches!(func.name(), "sum" | "count" | "min" | "max") {
+        return None;
+    }
     let [arg] = &params.args[..] else { return None };
     if arg.column_refs().iter().any(|c| c.name.starts_with(FIRST)) {
         return None; // (turned already)
@@ -84,7 +97,7 @@ fn turned(e: &Expr, schema: &DFSchema) -> Option<Turned> {
         case.when_then_expr.push((filter.clone(), x));
     }
     let branches = || case.when_then_expr.iter().map(|(_, then)| then.as_ref()).chain(case.else_expr.as_deref());
-    branches().all(|e| safe(e, schema) && (of != "sum" || exact(e, schema))).then_some(Turned { of, case })
+    branches().all(|e| safe(e, schema) && (func.name() != "sum" || exact(e, schema))).then(|| Turned { of: func.clone(), case })
 }
 
 /// Whether sums of an expression's values are the same in two steps as in one, and never too big for their own type: whole
@@ -102,7 +115,7 @@ fn exact(e: &Expr, schema: &DFSchema) -> bool {
 
 /// Whether `e` gives a value for every row, whatever is in it: a column, a literal, and sums and products of DECIMALs whose
 /// type has room for every value.
-fn safe(e: &Expr, schema: &DFSchema) -> bool {
+pub(crate) fn safe(e: &Expr, schema: &DFSchema) -> bool {
     let decimal = |e: &Expr| matches!(e.get_type(schema), Ok(DataType::Decimal128(p, _)) if p < 38);
     match e {
         Expr::Column(_) | Expr::Literal(..) => true,
@@ -155,22 +168,16 @@ fn pivoted(a: &Aggregate, always: bool) -> Result<Option<LogicalPlan>> {
     let (mut firsts, mut seconds): (Vec<Expr>, Vec<Expr>) = (vec![], vec![]);
     let zero = |e: &Expr| matches!(e, Expr::Literal(v, _) if ScalarValue::new_zero(&v.data_type()).is_ok_and(|zero| zero == *v));
     for t in &turned {
-        let made = |x: &Expr| match t.of {
-            "sum" => sum(x.clone()),
-            "count" => count(x.clone()),
-            "min" => min(x.clone()),
-            _ => max(x.clone()),
-        };
         // (the type of a branch's aggregate: every branch's is the same, as the CASE has one type)
         let some = t.case.when_then_expr.first().map(|(_, then)| then.as_ref()).or(t.case.else_expr.as_deref());
-        let Some(kind) = some.map(|x| made(x).get_type(schema)).transpose()? else { return Ok(None) };
+        let Some(kind) = some.map(|x| t.over(x.clone()).get_type(schema)).transpose()? else { return Ok(None) };
         let mut branch = |x: &Expr| -> Result<Expr> {
             Ok(match x {
-                Expr::Literal(v, _) if v.is_null() && t.of == "count" => lit(0i64),
+                Expr::Literal(v, _) if v.is_null() && t.of.name() == "count" => lit(0i64),
                 Expr::Literal(v, _) if v.is_null() => lit(ScalarValue::try_new_null(&kind)?),
-                x if t.of == "sum" && zero(x) => lit(ScalarValue::new_zero(&kind)?),
+                x if t.of.name() == "sum" && zero(x) => lit(ScalarValue::new_zero(&kind)?),
                 x => {
-                    let first = made(x);
+                    let first = t.over(x.clone());
                     let n = firsts.iter().position(|f| *f == first).unwrap_or_else(|| {
                         firsts.push(first);
                         firsts.len() - 1
@@ -185,11 +192,7 @@ fn pivoted(a: &Aggregate, always: bool) -> Result<Option<LogicalPlan>> {
             (true, Some(x)) => x,
             (_, otherwise) => Expr::Case(Case { expr: t.case.expr.clone(), when_then_expr: whens, else_expr: otherwise.map(Box::new) }),
         };
-        seconds.push(match t.of {
-            "sum" | "count" => sum(turned),
-            "min" => min(turned),
-            _ => max(turned),
-        });
+        seconds.push(if t.of.name() == "count" { sum(turned) } else { t.over(turned) });
     }
     let more: Vec<Expr> = by.into_iter().map(Expr::Column).filter(|c| !a.group_expr.contains(c)).collect();
     let keys: Vec<Expr> = a.group_expr.iter().cloned().chain(more).collect();
@@ -207,7 +210,7 @@ fn pivoted(a: &Aggregate, always: bool) -> Result<Option<LogicalPlan>> {
     let mut out: Vec<Expr> = (0..groups).map(|i| column(&second.schema, i)).collect();
     for (i, t) in (groups..).zip(&turned) {
         let (qualifier, field) = a.schema.qualified_field(i);
-        let sum = match t.of {
+        let sum = match t.of.name() {
             "count" => coalesce(vec![column(&second.schema, i), lit(0i64)]),
             _ => column(&second.schema, i),
         };
@@ -247,7 +250,7 @@ mod tests {
         let plain = session();
         for ctx in [&plain, &turned] {
             let made = "CREATE TABLE sales AS SELECT v % 7 AS store, CASE WHEN v % 41 = 0 THEN NULL ELSE 'day ' || (v * 31 % 101 % 4) END AS day, CASE WHEN v % 23 = 0 THEN NULL ELSE CAST(v % 5 AS INT) END AS month,
-                    CASE WHEN v % 11 = 0 OR v % 7 = 3 THEN NULL ELSE CAST(v * 7 % 1000 / 8.0 AS DECIMAL(9, 2)) END AS price, CAST(v % 13 AS INT) AS qty, v % 17 AS big, CAST(v % 19 AS DOUBLE) AS real, 'name ' || (v % 29) AS name
+                    CASE WHEN v % 11 = 0 OR v % 7 = 3 THEN NULL ELSE CAST(v * 7 % 1000 / 8.0 AS DECIMAL(9, 2)) END AS price, CAST(v % 13 AS INT) AS qty, v % 17 AS big, CASE WHEN v % 29 = 0 THEN CAST('NaN' AS DOUBLE) ELSE CAST(v % 19 AS DOUBLE) END AS real, to_jsonb(CAST(CASE WHEN v % 3 = 0 THEN '10' ELSE '9' END AS INT)) AS doc, 'name ' || (v % 29) AS name
                 FROM generate_series(1, 3000) s(v)";
             ctx.sql(made).await.unwrap().collect().await.unwrap();
         }
@@ -270,7 +273,9 @@ mod tests {
             ("count(CASE WHEN day = DAY THEN 1 END)", true),
             ("sum(CASE WHEN day = DAY THEN 1 ELSE 0 END)", true),
             ("min(CASE WHEN day = DAY THEN name END)", true),
-            ("max(CASE WHEN day <> DAY THEN real ELSE 3 END)", true),
+            ("max(CASE WHEN day <> DAY THEN real ELSE 3 END)", true), // (a NaN is a float's greatest value and never its least)
+            ("min(CASE WHEN day = DAY THEN real END)", true),
+            ("max(CASE WHEN day = DAY THEN doc END)", false), // (a jsonb goes by its value: 10 above 9)
             ("sum(price) FILTER (WHERE day = DAY)", true),
             ("count(*) FILTER (WHERE day = DAY OR day IS NULL)", true),
             ("sum(CASE WHEN day = DAY THEN big END)", false),
