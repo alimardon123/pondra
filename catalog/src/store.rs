@@ -4233,6 +4233,14 @@ impl Draft {
     /// Did what ran in it read a record of what it was begun on? What did not would do the same without them.
     pub fn leaned(&self) -> bool { self.leaned.load(Relaxed) }
 
+    /// What runs in a draft (`writing`) read `table` as the transaction has it, and not from the catalog (`txn::own_in`): it leans on it.
+    pub fn beside(table: &str) {
+        let _ = DRAFT.try_with(|(d, _)| {
+            d.asked.lock().unwrap().insert(table_key(table));
+            d.leaned.store(true, Relaxed);
+        });
+    }
+
     fn lay(&self, puts: Vec<(String, Vec<u8>)>, gone: &[String]) {
         let mut made = self.made.lock().unwrap();
         made.extend(gone.iter().map(|k| (k.clone(), None)));

@@ -31,7 +31,9 @@ const WRITES: [&str; 7] = ["q/", "r/", "ty/", "cm/", "ns/", "ix/", crate::undrop
 pub struct Drafted {
     before: Vec<Asked>, // those that go before the tables' DDL, in order
     after: Vec<Asked>,  // those that go after it
-    /// The records `after` wrote in the draft, which the leader's checks of the tables' DDL read, as they did here (None: deleted).
+    /// The records `after` wrote in the draft, as the leader's checks of the tables' DDL read them (None: gone). A view or a function
+    /// is gone for them, dropped or made: each table's DDL was checked here against those there were when it ran, and one that
+    /// would take a later one's table away runs at once (`in_the_way`).
     left: BTreeMap<String, Option<String>>,
 }
 
@@ -54,8 +56,9 @@ pub(super) struct Drafting {
 
 impl Drafting {
     pub(super) fn sent(&self) -> Drafted {
-        let text = |v: &bytes::Bytes| String::from_utf8_lossy(v).into_owned(); // (each record is JSON)
-        Drafted { before: self.before.0.clone(), after: self.after.0.clone(), left: self.after.1.iter().map(|(k, v)| (k.clone(), v.as_ref().map(text))).collect() }
+        let reads = |k: &str| k.starts_with("q/") || k.starts_with("r/");
+        let left = |(k, v): (&String, &Option<bytes::Bytes>)| (k.clone(), v.as_ref().filter(|_| !reads(k)).map(|v| String::from_utf8_lossy(v).into_owned())); // (each record is JSON)
+        Drafted { before: self.before.0.clone(), after: self.after.0.clone(), left: self.after.1.iter().map(left).collect() }
     }
 
     /// Runs its statements of one side at once, in order (`kept_run`).

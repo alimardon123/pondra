@@ -1391,7 +1391,7 @@ pub fn own_in(lake: &Lake, name: &str) -> Option<Option<Arc<TableMeta>>> {
     if unowned() {
         return None;
     }
-    with_txn(|t| {
+    let own = with_txn(|t| {
         if !t.lake.upgrade().is_some_and(|l| std::ptr::eq(&*l, lake)) {
             return None;
         }
@@ -1404,7 +1404,11 @@ pub fn own_in(lake: &Lake, name: &str) -> Option<Option<Arc<TableMeta>>> {
             None => (t.kept.dropped.iter().any(|d| d.name == name) || t.kept.renamed.iter().any(|r| r.from == name)).then_some(None),
         }
     })
-    .flatten()
+    .flatten();
+    if own.is_some() {
+        crate::store::Draft::beside(name);
+    }
+    own
 }
 
 /// The tables this session's open transaction made or altered in `lake` (its own entries), and the ones it dropped and didn't
