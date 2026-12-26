@@ -301,6 +301,17 @@ fn outside_branch(name: &str, scope: &Scope, action: Action, object: Object) -> 
     Err(Refusal::new(format!("permission denied: {}'s writes go to its branch {branch} (WRITES TO BRANCH), so it may not {what} here: its sessions start in {branch}, where SQL's INSERT, UPDATE, DELETE and MERGE write", name)))
 }
 
+/// A project's fence (ADR-163), at the row doors: a write to a table outside its `[project] schemas` is refused, whether or not
+/// the table is there. SQL's own (`Via::Sql`) passes: `protect::outside` has asked every name the statement changes, as its path
+/// places it.
+fn outside_fence(scope: &Scope, action: Action, object: Object, via: Via) -> Result<(), Refusal> {
+    let (Some(fence), Object::Table(t)) = (scope.fence(), object) else { return Ok(()) };
+    if via == Via::Sql || matches!(action, Action::Select | Action::SelectAll) || fence.holds(&scope.own(t).unwrap_or_else(|| catalog_name(t))) {
+        return Ok(());
+    }
+    Err(Refusal::new(fence.words(t)))
+}
+
 /// MAX_ROWS (step 6 piece 6b): an answer its member is sent holds n rows at most, and a read of a table's rows whole (a
 /// stream of them: `/watch`, MCP's `changes`, Kafka's fetch, Flight's follow, the Iceberg catalog's files) has no end to
 /// cut at, so it is refused, at every door at once. What asks as SQL (`Via::Sql`) isn't a stream: SQL's own write reading
@@ -347,13 +358,8 @@ fn may_in(name: &str, role: Role, scope: &Scope, action: Action, object: Object,
     let superuser = role == Role::Admin && scope.whole();
     reads_only(name, scope, action)?;
     outside_branch(name, scope, action, object)?;
+    outside_fence(scope, action, object, via)?;
     uncut(name, scope, action, via)?;
-    // (a project's fence, for a write no statement carries: a statement's is `protect::outside`'s, which resolves its names)
-    if let (Some(f), Object::Table(t)) = (scope.fence(), object) {
-        if via != Via::Sql && !matches!(action, Action::Select | Action::SelectAll) && !f.holds(&catalog_name(t)) {
-            return Err(Refusal::new(f.words(t)));
-        }
-    }
     // (a role first: a token's, a user's for what no grant names, and whoever isn't signed in, which sees nothing)
     let need = action.role();
     let token = scope.whole() || role == Role::None;
@@ -446,7 +452,10 @@ pub struct Scope {
     asker: Option<std::sync::Arc<Asker>>, // (None: made without a principal, which names no one and is no superuser's)
     key: Option<std::sync::Arc<str>>, // (`key` when its grants filter rows: theirs with its reader filled in; None: `Access::key`)
     writing: Option<std::sync::Arc<(String, String)>>, // (a write's table and its privilege's filter on its rows, ANDed to SELECT's: `writing`)
-    fence: Option<std::sync::Arc<crate::protect::Fence>>, // (a project's apply: what it may change)
+    // (a project's apply, or its task: what it may change. A Scope made again from its user's name has none, so every check is on
+    // the node the apply runs on, before a statement is sent to the leader; what only the leader can ask, the sequences a view or
+    // a DEFAULT moves, goes with the change: `change::Asked::fence`)
+    fence: Option<std::sync::Arc<crate::protect::Fence>>,
 }
 
 /// Who a scope is for, as planning asks it (`pondra.history`'s rows, `pondra.audit`): its principal's name, whether that
@@ -973,6 +982,12 @@ mod tests {
             for (table, ok) in [("sales.t", true), ("finance.t", false), ("t", false), ("public.t", false), ("shop.sales.t", false)] {
                 assert_eq!(may_via(&admin, Action::Insert, Object::Table(table), via).is_ok(), ok, "{table} {via:?}");
                 assert!(may_via(&admin, Action::SelectAll, Object::Table(table), via).is_ok(), "{table} is read");
+            }
+        }
+        // (as SQL writes: `protect::outside` asked its names first. one of Pondra's own is refused each way, inside or not)
+        for (table, ways) in [("sales.t", [true, true, true]), ("Sales.t", [false, false, true]), ("finance.t", [false, false, true]), ("sales.t$old", [false, false, false]), ("finance.t$old", [false, false, false])] {
+            for (via, ok) in [Via::Door, Via::Writer, Via::Sql].into_iter().zip(ways) {
+                assert_eq!(may_via(&admin, Action::Update, Object::Table(table), via).is_ok(), ok, "{table} {via:?}");
             }
         }
         let told = said(may(&admin, Action::Delete, Object::Table("finance.t")));

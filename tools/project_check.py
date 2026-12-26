@@ -1445,6 +1445,7 @@ $$;
         ways = """CREATE TABLE sales_raw.a AS SELECT 1 AS id, 2 AS a; CREATE OR REPLACE TABLE sales_raw.a AS SELECT 2 AS id, 3 AS a;
 CREATE OR REPLACE TABLE sales_raw.a (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, a BIGINT NOT NULL);
 INSERT INTO sales_raw.a (a) VALUES (1), (2) RETURNING id; ALTER TABLE sales_raw.a ALTER COLUMN a TYPE VARCHAR; ALTER TABLE sales_raw.a ADD COLUMN n BIGINT NOT NULL DEFAULT 7;
+CREATE TABLE sales_raw.s (id SERIAL PRIMARY KEY, a BIGINT); INSERT INTO sales_raw.s (a) VALUES (nextval('sales.s')), (2); DROP TABLE sales_raw.s;
 CREATE MATERIALIZED VIEW sales_raw.m AS SELECT n, count(*) AS c FROM sales_raw.a GROUP BY n; CREATE OR REPLACE MATERIALIZED VIEW sales_raw.m AS SELECT a, count(*) AS c FROM sales_raw.a GROUP BY a;
 CREATE TEMP TABLE finance_rows AS SELECT * FROM finance.t; INSERT INTO sales_raw.a (a) SELECT a FROM finance_rows;
 START TRANSACTION; UPDATE sales_raw.a SET a = 'x' WHERE id = 1; DELETE FROM sales_raw.a WHERE id = 2; COMMIT;
