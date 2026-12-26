@@ -1801,10 +1801,13 @@ pub async fn drop_now(app: &crate::app::App, name: &str, purge: bool, by: &str) 
 
 /// DDL carried out at once, as `drop_now` carries out a DROP TABLE: a transaction's ALTER that must land before a statement
 /// that runs at once (`txn::made_at_once`), or the node's own work (`agent`): `pondra`'s, here or at the leader (`auth::NODE_USER`).
-pub async fn ddl_now(app: &crate::app::App, d: crate::ddl::Ddl) -> Result<Value> {
+pub async fn ddl_now(app: &crate::app::App, d: crate::ddl::Ddl) -> Result<Value> { ddl_asked(app, d, crate::auth::NODE_USER).await }
+
+/// `ddl_now`, for user `by`'s own statement (`Principal::user`), kept until now.
+pub(crate) async fn ddl_asked(app: &crate::app::App, d: crate::ddl::Ddl, by: &str) -> Result<Value> {
     match &app.seq {
-        None => post(&app.lake.node, &app.members.leader().addr, &ddl_for(&app.lake, d, None, Some(crate::auth::NODE_USER)).await).await,
-        Some(seq) => handle(&app.lake, seq, &app.lock, Request::Ddl(d, None, None)).await, // (as the leader takes a follower's)
+        None => post(&app.lake.node, &app.members.leader().addr, &ddl_for(&app.lake, d, None, Some(by)).await).await,
+        Some(seq) => handle(&app.lake, seq, &app.lock, Request::Ddl(d, None, Some(by.into()))).await, // (as the leader takes a follower's)
     }
 }
 
@@ -5435,9 +5438,7 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
     let lake = &app.lake;
     let mut out = j!({});
     for (i, mut d) in ddls.into_iter().enumerate() {
-        crate::attach_at::into(lake, &d).await?; // (`DROP TABLE nov1.t`, a database at a moment's: 25006, not "no table")
-        crate::branch::door(lake, &mut d, by).await?;
-        crate::constraints::named_here(lake, &mut d).await?; // (a plain CHECK given no name: an AddCheck any leader reads)
+        ddl_door(lake, &mut d, by).await?;
         let done = match &d {
             // (CREATE OR REPLACE MATERIALIZED VIEW: its new view is made, filled outside the lock, and swapped in, in steps)
             crate::ddl::Ddl::Replacing { then, .. } if matches!(**then, crate::ddl::Ddl::CreateMaterialized { .. }) => {
@@ -5453,6 +5454,13 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
         told(&out);
     }
     Ok(out)
+}
+
+/// What a DDL statement passes before it is carried out or sent to the leader.
+pub(crate) async fn ddl_door(lake: &Lake, d: &mut crate::ddl::Ddl, by: &crate::auth::Principal) -> Result<()> {
+    crate::attach_at::into(lake, d).await?; // (`DROP TABLE nov1.t`, a database at a moment's: 25006, not "no table")
+    crate::branch::door(lake, d, by).await?;
+    crate::constraints::named_here(lake, d).await // (a plain CHECK given no name: an AddCheck any leader reads)
 }
 
 /// `ALTER DATABASE b REFRESH` of a branch attached here is in this node's reads of it before it answers, as a write to it is

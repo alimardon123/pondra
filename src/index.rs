@@ -423,7 +423,7 @@ pub(crate) async fn taken_but(lake: &Lake, name: &str, gone: &[String]) -> Resul
 }
 
 /// The index a name resolves to in this lake.
-async fn find(lake: &Lake, name: &str) -> Result<Option<(String, Index)>> {
+pub(crate) async fn find(lake: &Lake, name: &str) -> Result<Option<(String, Index)>> {
     let (other, local) = crate::ddl::resolve(lake, name).await?;
     ensure!(other.is_none(), crate::codes::coded("0A000", format!("{name} is an attached lake's index: change it from a node of that lake")));
     Ok(lake.cat.get::<Index>(&key(&local)).await?.map(|i| (local, i)))

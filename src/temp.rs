@@ -192,6 +192,8 @@ pub struct Sessions {
     changes: tokio::sync::watch::Sender<u64>,
     /// Its sessions' transactions (`txn::Book`; its lock is taken inside `all`'s, never the other way round).
     pub(crate) book: Mutex<crate::txn::Book>,
+    /// How many of those have drafted DDL (`txn::drafted`): each read of the catalog asks.
+    pub(crate) drafts: Arc<std::sync::atomic::AtomicUsize>,
     /// Its sessions' cursors, by session and name (`cursors.rs`): their answers are held within one budget, the node's.
     pub(crate) cursors: Mutex<HashMap<String, HashMap<String, crate::cursors::Cursor>>>,
     /// The connections to its node's Postgres door, set as the door is made (`pg::Door::new`; `backends.rs`).
@@ -214,7 +216,7 @@ pub trait Keeps: Send + Sync {
 
 impl Default for Sessions {
     fn default() -> Self {
-        Sessions { all: Default::default(), changes: tokio::sync::watch::channel(0).0, book: Default::default(), cursors: Default::default(), backends: Default::default(), leases: Default::default(), keepers: Default::default(), loops: Default::default() }
+        Sessions { all: Default::default(), changes: tokio::sync::watch::channel(0).0, book: Default::default(), drafts: Default::default(), cursors: Default::default(), backends: Default::default(), leases: Default::default(), keepers: Default::default(), loops: Default::default() }
     }
 }
 

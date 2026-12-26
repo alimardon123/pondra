@@ -5058,7 +5058,7 @@ pub(crate) async fn is_materialized(lake: &Lake, name: &str) -> Result<bool> {
 /// The feed of topic's view `name`, if it is one.
 async fn feed_of(lake: &Lake, name: &str) -> Result<Option<crate::views::Feed>> { lake.cat.get(&crate::views::feed_key(name)).await }
 
-/// A topic's view `name`: its table and feed, as CREATE makes it and a replace's trial (`explain_view::plans`, under `DRY`).
+/// A topic's view `name`: its table and feed, as CREATE makes it and a replace's trial (`explain_view::plans`, in a `Draft`).
 pub(crate) async fn feed_made(lake: &Lake, name: &str, sql: &str, topic: &str, options: &std::collections::BTreeMap<String, String>) -> Result<()> {
     (crate::views::feeder()?.create)(lake, name, sql, topic, options).await
 }

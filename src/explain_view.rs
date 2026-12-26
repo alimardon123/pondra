@@ -1,6 +1,6 @@
 //! `EXPLAIN [ANALYZE] CREATE MATERIALIZED VIEW …` (M11, approved 12-02): how the view would be kept, and why, making
 //! nothing. Its CREATE runs as it would (`views::create`), with every check it makes, while the catalog keeps what it
-//! would write aside (`store::DRY`); the answer says what that was: the way the view would be kept (from each change, by
+//! would write aside (`store::Draft`); the answer says what that was: the way the view would be kept (from each change, by
 //! key, or run whole) and why, the table it would keep, the change to its source it would refuse, and its checks.
 //! ANALYZE also runs its query once over the rows there are now and keeps nothing: the rows the view would hold, the
 //! rows each check drops or stops on, the time and the bytes read. (Postgres's EXPLAIN ANALYZE CREATE TABLE … AS makes
@@ -8,11 +8,10 @@
 use crate::codes::{coded, Coded};
 use crate::ddl::Ddl;
 use crate::rights::Scope;
-use crate::store::{table_key, Lake, TableMeta, DRY};
+use crate::store::{table_key, Draft, Lake, TableMeta};
 use crate::views::{view_key, Expect, OnViolation, View};
 use crate::write::Stmt;
 use anyhow::Result;
-use std::sync::{Arc, Mutex};
 
 const SHAPE: &str = "EXPLAIN [ANALYZE] CREATE MATERIALIZED VIEW v AS SELECT …";
 
@@ -41,11 +40,11 @@ pub(crate) async fn plans(lake: &Lake, name: &str, sql: &str, options: &std::col
     let scratch = scratch_for(lake, name).await?;
     let puts = match crate::views::topic(sql) {
         // (a topic's feed, made aside as CREATE makes it: its option, its columns planned over the topic's; 12-09 audit H1)
-        Some(topic) => aside(name, &scratch, Box::pin(crate::ddl::feed_made(lake, &scratch, sql, &topic, &options))).await?,
+        Some(topic) => aside(lake, name, &scratch, Box::pin(crate::ddl::feed_made(lake, &scratch, sql, &topic, &options))).await?,
         None => {
             crate::views::followable(sql)?;
             crate::facts::measures_checked(lake, sql).await?;
-            aside(name, &scratch, Box::pin(crate::views::create(lake, &scratch, sql, crate::views::options(&options)?, scope))).await?
+            aside(lake, name, &scratch, Box::pin(crate::views::create(lake, &scratch, sql, crate::views::options(&options)?, scope))).await?
         }
     };
     // (what its outputs say inline, on the entry it would have: refused now, not once the view it replaces is gone, 12-08 audit H3)
@@ -64,11 +63,11 @@ pub(crate) async fn plans(lake: &Lake, name: &str, sql: &str, options: &std::col
 }
 
 /// Makes view `name` of `sql` with `o` as CREATE would (`views::create`), every check it makes, while the catalog keeps
-/// what it would write aside (`DRY`): those writes, and the name it was made under, one no one has when `name` is taken.
+/// what it would write aside (`Draft`): those writes, and the name it was made under, one no one has when `name` is taken.
 /// A refusal names `name`.
 async fn tried(lake: &Lake, name: &str, sql: &str, o: crate::views::Options, scope: &Scope) -> Result<(String, Vec<(String, Vec<u8>)>)> {
     let scratch = scratch_for(lake, name).await?;
-    let puts = aside(name, &scratch, Box::pin(crate::views::create(lake, &scratch, sql, o, scope))).await?;
+    let puts = aside(lake, name, &scratch, Box::pin(crate::views::create(lake, &scratch, sql, o, scope))).await?;
     Ok((scratch, puts))
 }
 
@@ -85,18 +84,17 @@ async fn scratch_for(lake: &Lake, name: &str) -> Result<String> {
     })
 }
 
-/// What `made` (a CREATE under `scratch`) would write, kept aside (`DRY`). A refusal names `name`.
-async fn aside(name: &str, scratch: &str, made: impl std::future::Future<Output = Result<()>>) -> Result<Vec<(String, Vec<u8>)>> {
-    let kept = Arc::new(Mutex::new(vec![]));
-    if let Err(e) = DRY.scope(kept.clone(), made).await {
+/// What `made` (a CREATE under `scratch`) would write, kept aside (`Draft`). A refusal names `name`.
+async fn aside(lake: &Lake, name: &str, scratch: &str, made: impl std::future::Future<Output = Result<()>>) -> Result<Vec<(String, Vec<u8>)>> {
+    let draft = Draft::new(&lake.cat, Default::default(), lake.cat.draft());
+    if let Err(e) = draft.writing(made).await {
         let words = format!("{e:#}").replace(scratch, name);
         return Err(match e.chain().find_map(|c| c.downcast_ref::<Coded>()) {
             Some(c) => coded(c.0, words),
             None => anyhow::anyhow!(words),
         });
     }
-    let puts = std::mem::take(&mut *kept.lock().unwrap());
-    Ok(puts)
+    Ok(draft.made().into_iter().filter_map(|(k, v)| Some((k, v?.to_vec()))).collect())
 }
 
 /// What `EXPLAIN [ANALYZE] <stmt>` says of the view `stmt` makes.

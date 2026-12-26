@@ -4,7 +4,7 @@
 //! The leader is the catalog's only writer. It also streams every commit to the followers the
 //! moment it is durable, and they lay those changes over their own (slightly behind) view of the
 //! catalog: every node sees a commit within milliseconds, while the bucket stays the source of truth.
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use crate::table_record::{identity_default, Enum, Finish, Identity};
 use bytes::Bytes;
 use datafusion::arrow::datatypes::Schema;
@@ -4191,9 +4191,85 @@ impl Overlay {
 }
 
 tokio::task_local! {
-    /// A statement that makes nothing (`EXPLAIN CREATE MATERIALIZED VIEW`, M11): the catalog writes it would make, kept
-    /// here in place of being made (`Catalog::write`), for it to say what they would have been (`explain_view`).
-    pub static DRY: Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+    /// The draft that what runs here reads the catalog through, and whether its catalog writes go in it, in place of being made
+    /// (`Draft::writing`, `Draft::reading`).
+    static DRAFT: (Arc<Draft>, bool);
+}
+
+/// Records as a draft has them, by key (None: deleted).
+pub type Records = BTreeMap<String, Option<Bytes>>;
+
+/// Catalog writes that are not made: the DDL a transaction keeps for its COMMIT, which its own statements read and no one else's
+/// does (ADR-185: `Catalog::drafts`), or what `EXPLAIN CREATE …` says a statement would write (`explain_view`). Every read of the
+/// catalog answers from it first, a kind's code as it is, so no kind has code of its own for either.
+pub struct Draft {
+    of: usize, // (the catalog it is of, by its address: a statement reads other lakes' too)
+    over: Records, // what it was begun on: records to be read as they aren't in the catalog yet, and no writes of its own
+    beneath: Option<Arc<Draft>>, // what else is to be read under it: an EXPLAIN's in a transaction with DDL
+    made: Mutex<Records>,
+    asked: Mutex<BTreeSet<String>>, // the tables' entries its reads named, there or not
+    leaned: AtomicBool, // did a read of its find, or miss, a record for `over`?
+}
+
+impl Draft {
+    /// A draft of `cat` begun on `over`, laid over what `beneath` has: its asker's own (`Catalog::draft`), or none.
+    pub fn new(cat: &Catalog, over: Records, beneath: Option<Arc<Draft>>) -> Arc<Draft> {
+        Arc::new(Draft { of: cat.at(), over, beneath, made: Default::default(), asked: Default::default(), leaned: Default::default() })
+    }
+
+    /// Runs `f`, whose catalog writes go in this draft, and whose reads find them.
+    pub async fn writing<F: Future>(self: &Arc<Self>, f: F) -> F::Output { DRAFT.scope((self.clone(), true), f).await }
+
+    /// Runs `f`, whose reads of the catalog go through this draft, and whose writes are made.
+    pub async fn reading<F: Future>(self: &Arc<Self>, f: F) -> F::Output { DRAFT.scope((self.clone(), false), f).await }
+
+    /// The records written in it.
+    pub fn made(&self) -> Records { self.made.lock().unwrap().clone() }
+
+    /// The tables whose entries its reads named (`t/…`), there or not.
+    pub fn asked(&self) -> BTreeSet<String> { self.asked.lock().unwrap().clone() }
+
+    /// Did what ran in it read a record of what it was begun on? What did not would do the same without them.
+    pub fn leaned(&self) -> bool { self.leaned.load(Relaxed) }
+
+    fn lay(&self, puts: Vec<(String, Vec<u8>)>, gone: &[String]) {
+        let mut made = self.made.lock().unwrap();
+        made.extend(gone.iter().map(|k| (k.clone(), None)));
+        made.extend(puts.into_iter().map(|(k, v)| (k, Some(v.into())))); // (a key put isn't deleted by the same commit: `Kv::write`)
+    }
+
+    /// The record at `key` as it has it: None where it says nothing of it.
+    fn get(&self, key: &str) -> Option<Option<Bytes>> {
+        if key.starts_with("t/") {
+            self.asked.lock().unwrap().insert(key.to_string());
+        }
+        if let Some(v) = self.made.lock().unwrap().get(key) {
+            return Some(v.clone());
+        }
+        if let Some(v) = self.over.get(key) {
+            self.leaned.store(true, Relaxed);
+            return Some(v.clone());
+        }
+        self.beneath.as_ref()?.get(key)
+    }
+
+    /// Lays its records with keys in [from, to) over `all`.
+    fn over(&self, all: &mut BTreeMap<String, Bytes>, from: &str, to: &str) {
+        if let Some(b) = &self.beneath {
+            b.over(all, from, to);
+        }
+        let mut lay = |records: &Records| {
+            let within = records.range(from.to_string()..to.to_string());
+            within.map(|(k, v)| match v {
+                Some(v) => all.insert(k.clone(), v.clone()),
+                None => all.remove(k),
+            }).count()
+        };
+        if lay(&self.over) > 0 {
+            self.leaned.store(true, Relaxed);
+        }
+        lay(&self.made.lock().unwrap());
+    }
 }
 
 /// A change to one record's value (`Catalog::write_with`): given the value there (None: no record) it gives the new one,
@@ -4207,6 +4283,7 @@ pub struct Catalog {
     pub order: Arc<tokio::sync::Mutex<u64>>, // leader: next commit id; held while writing, so ids follow write order
     sent: Arc<AtomicU64>,           // leader: the last commit id written, on its way to commit (`settled`)
     pub left: Arc<crate::lake_lock::Left>, // leader: the writes whose asker went away before they were committed (`settled`)
+    drafts: std::sync::OnceLock<fn() -> Option<Arc<Draft>>>, // the draft of who asks here, their transaction's (`drafts`)
     flushed: AtomicU64,             // leader: `order` at the last memtable flush
     flushed_at: Mutex<Instant>,     // leader: when the catalog last had nothing unflushed (`checkpoint`)
     snapshotted: Mutex<Snapshotted>, // leader: its last snapshot, and when it was last tried (`snapshot_due`)
@@ -4896,7 +4973,7 @@ impl Catalog {
         let (feed, order, sent, left) = (broadcast::channel(4096).0, Arc::new(tokio::sync::Mutex::new(1)), Default::default(), Default::default());
         let (last_n, view, pruned, pins, streamed, gap, hold, mirror, flushed, committed, loud, rights) = Default::default();
         let (durable, acked, acks, pending, unstarted) = (watch::Sender::new(0), watch::Sender::new(()), Default::default(), Default::default(), Default::default());
-        Catalog { kv, order, sent, left, tasks: node.tasks.clone(), flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new(Snapshotted { last: None, tried: Instant::now(), wait: SNAPSHOT_WAIT }), along: Default::default(), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: Default::default(), mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), staged: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
+        Catalog { kv, order, sent, left, drafts: Default::default(), tasks: node.tasks.clone(), flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new(Snapshotted { last: None, tried: Instant::now(), wait: SNAPSHOT_WAIT }), along: Default::default(), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: Default::default(), mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), staged: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
     }
 
     /// What the catalog's block caches hold, in bytes.
@@ -5377,8 +5454,12 @@ impl Catalog {
     /// The catalog version every read here reflects right now — on the leader (durable commits)
     /// or a node that holds the whole catalog in memory — or `None` where reads mix our view with
     /// the stream. A read that starts after this sees at least this version (never older). Quiet
-    /// commits don't count: every read but the history's is the same across them.
+    /// commits don't count: every read but the history's is the same across them. None too for who reads a draft: nothing kept by a
+    /// version answers for it, or is made from it.
     pub fn version(&self) -> Option<u64> {
+        if self.draft().is_some() {
+            return None;
+        }
         match self.kv.is_writer() {
             true => Some(self.loud.load(Acquire).min(self.committed.load(Acquire))), // (`Lake::readable`: `apply` comes just before `committed`)
             false => self.mirror.load(Relaxed).then(|| self.loud.load(Acquire)),
@@ -5393,6 +5474,9 @@ impl Catalog {
     /// kept by, if it reads only `tables`: the last commit that changed each (its rows, or only its entry: `part`), and
     /// `rest`. None where one of those is newer than `at`: it may have changed while the answer was made (sqlp1205/R1).
     pub fn seen(&self, tables: impl IntoIterator<Item = String>, part: Part, at: u64) -> Option<Seen> {
+        if self.draft().is_some() {
+            return None; // (as `version`)
+        }
         let t = self.touched.lock().unwrap();
         if t.rest > at {
             return None;
@@ -5462,6 +5546,17 @@ impl Catalog {
         self.mirror.load(Relaxed).then(|| f(&o, self.streamed.load(Relaxed)))
     }
 
+    /// `of` says which draft the asker's reads here go through: its session's transaction's (`txn::draft`), if it has one.
+    pub fn drafts(&self, of: fn() -> Option<Arc<Draft>>) { let _ = self.drafts.set(of); }
+
+    fn at(&self) -> usize { std::ptr::from_ref(self) as usize }
+
+    /// The draft reads go through here: the one what asks runs in, or its session's transaction's.
+    pub fn draft(&self) -> Option<Arc<Draft>> {
+        let within = DRAFT.try_with(|(d, _)| (d.of == self.at()).then(|| d.clone())).ok().flatten();
+        within.or_else(|| self.drafts.get()?().filter(|d| d.of == self.at()))
+    }
+
     pub async fn get<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
         self.get_raw(key).await?.map(|v| serde_json::from_slice(&v).context(key.to_string())).transpose()
     }
@@ -5522,6 +5617,14 @@ impl Catalog {
     }
 
     async fn get_raw_uncounted(&self, key: &str) -> Result<Option<Bytes>> {
+        match self.draft().and_then(|d| d.get(key)) {
+            Some(v) => Ok(v),
+            None => self.get_made(key).await,
+        }
+    }
+
+    /// `key` as the catalog has it, past any draft.
+    async fn get_made(&self, key: &str) -> Result<Option<Bytes>> {
         let held = |o: &Overlay, _| o.get(key).and_then(|(_, v)| v.clone());
         if self.kv.is_writer() {
             return Ok(match key.starts_with("d/") {
@@ -5620,7 +5723,10 @@ impl Catalog {
     /// `scan_raw`, and the commit the entries are read as of (`at`): the lake as of commit `at`, which a page of a range
     /// is checked against (`kv`, `Remote::scan`). A mirror answers as of its last streamed commit; a view alone as of its own.
     pub async fn scan_raw_at(&self, from: &str, to: &str) -> Result<(BTreeMap<String, Bytes>, u64)> {
-        let got = self.scan_raw_at_uncounted(from, to).await?;
+        let mut got = self.scan_raw_at_uncounted(from, to).await?;
+        if let Some(d) = self.draft().filter(|_| from < to) {
+            d.over(&mut got.0, from, to);
+        }
         crate::metrics::add(&self.metrics.catalog_reads, got.0.len() as u64); // (each record a scan read)
         Ok(got)
     }
@@ -5680,6 +5786,15 @@ impl Catalog {
     /// statement whose reads raced a commit says it).
     pub async fn get_many(&self, keys: &[String]) -> Result<(Vec<Option<Bytes>>, u64)> {
         crate::metrics::add(&self.metrics.catalog_reads, keys.len() as u64); // (each record looked up, there or not)
+        let mut got = self.get_many_made(keys).await?;
+        if let Some(d) = self.draft() {
+            keys.iter().zip(&mut got.0).for_each(|(k, v)| *v = d.get(k).unwrap_or_else(|| v.take()));
+        }
+        Ok(got)
+    }
+
+    /// `get_many` as the catalog has them, past any draft.
+    async fn get_many_made(&self, keys: &[String]) -> Result<(Vec<Option<Bytes>>, u64)> {
         if let Some(got) = self.from_memory(|o, at| (keys.iter().map(|k| o.get(k).and_then(|(_, v)| v.clone())).collect(), at)) {
             return Ok(got);
         }
@@ -5688,7 +5803,7 @@ impl Catalog {
             let since = self.commit_now().await?;
             let mut got = Vec::with_capacity(keys.len());
             for k in keys {
-                got.push(self.get_raw_uncounted(k).await?);
+                got.push(self.get_made(k).await?);
             }
             let at = self.commit_now().await?;
             if !self.moved_since("", "\u{10ffff}", since, at, |k| wanted.contains(k)) {
@@ -5735,8 +5850,8 @@ impl Catalog {
         if from >= to {
             return Ok((Vec::new(), self.at_now().await?));
         }
-        let page = self.from_memory(|o, at| (o.range(from.to_string()..to.to_string()).filter(|(k, _)| keep(k.as_str())).filter_map(|(k, (_, v))| Some((k.clone(), v.clone()?))).take(n).collect(), at));
-        if let Some(page) = page {
+        let whole = || self.from_memory(|o, at| (o.range(from.to_string()..to.to_string()).filter(|(k, _)| keep(k.as_str())).filter_map(|(k, (_, v))| Some((k.clone(), v.clone()?))).take(n).collect(), at));
+        if let Some(page) = self.draft().is_none().then(whole).flatten() {
             return Ok(page);
         }
         let (all, at) = self.scan_raw_at(from, to).await?;
@@ -5987,8 +6102,9 @@ impl Catalog {
     /// or delete made anything: nothing is ordered then, and no commit number is taken.
     pub async fn write_with<'a>(&self, puts: Vec<(String, Vec<u8>)>, deletes: &[String], changes: Vec<(String, Change<'a>)>) -> Result<Option<Answer<()>>> {
         let keyed = !changes.is_empty();
-        if let Some(dry) = DRY.try_with(|kept| kept.clone()).ok() {
-            // (made nothing, on any node: `DRY`. A change reads its record as a node reads it: `get_raw`, not the store's copy)
+        if let Some(draft) = DRAFT.try_with(|(d, writes)| writes.then(|| d.clone())).ok().flatten() {
+            ensure!(draft.of == self.at(), "a draft of one lake's catalog takes no write of another's");
+            // (on any node. A change reads its record as a node reads it: `get_raw`, not the store's copy)
             let mut made: Vec<(String, Vec<u8>)> = vec![];
             let mut left: HashMap<String, Option<Bytes>> = HashMap::new(); // (the values the changes left, for a later change of a key)
             for (key, change) in changes {
@@ -6004,7 +6120,7 @@ impl Catalog {
             if keyed && puts.is_empty() && deletes.is_empty() && made.is_empty() {
                 return Ok(None);
             }
-            dry.lock().unwrap().extend(puts.into_iter().chain(made));
+            draft.lay(puts.into_iter().chain(made).collect(), deletes);
             return Ok(Some(self.left.answered(())));
         }
         let (true, Some(writes)) = (self.kv.is_writer(), &self.writes) else { bail!("read-only node") };
