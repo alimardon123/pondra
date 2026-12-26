@@ -2629,6 +2629,11 @@ async fn follows_body(lake: &Lake, table: &str, append: bool, old: bool, read: &
                 let (n, r) = follows(lake, name, followed, followed, read).await?;
                 not.extend(n);
                 reworked.extend(r);
+                // (it takes rows back, but for one that made a sum of its a NaN or an infinity: `endless`)
+                if old && !followed && floats(&meta) {
+                    reworked.push(name.to_string());
+                    reworked.extend(follows(lake, name, true, true, read).await?.1);
+                }
             }
         }
     }
@@ -2674,6 +2679,31 @@ pub(crate) fn subtracts(meta: &TableMeta) -> bool {
     !meta.null_sums && meta.merge.values().all(|f| ["sum", "count"].contains(&f.as_str()) || crate::finish::parts(f))
         && meta.merge.values().any(|f| f == "count")
         && !meta.columns().any(|(c, t)| meta.merge.contains_key(c) && t.starts_with("UInt"))
+}
+
+/// Does `meta`, a GROUP BY view's table, keep sums of DOUBLEs or REALs, on their own or in the parts of an average or a variance? One that met a
+/// NaN or an infinity stays one whatever is taken back (`endless`), so such a view may work groups out again too.
+fn floats(meta: &TableMeta) -> bool {
+    let float = |f: &datafusion::arrow::datatypes::Field| f.data_type().is_floating();
+    meta.schema().is_ok_and(|s| s.fields().iter().any(|f| meta.merge.get(f.name()).is_some_and(|m| m == "sum" || crate::finish::parts(m)) && match f.data_type() {
+        datafusion::arrow::datatypes::DataType::Struct(parts) => parts.iter().any(|f| float(f)),
+        _ => float(f),
+    }))
+}
+
+/// Has one of `rows`, a view's partial rows of a change's old rows, a sum that is a NaN or an infinity?
+fn endless(rows: &[RecordBatch], meta: &TableMeta) -> bool {
+    fn within(c: &datafusion::arrow::array::ArrayRef) -> bool {
+        use datafusion::arrow::array::{Array, AsArray};
+        use datafusion::arrow::datatypes::{DataType, Float32Type, Float64Type};
+        match c.data_type() {
+            DataType::Float64 => c.as_primitive::<Float64Type>().iter().flatten().any(|x| !x.is_finite()),
+            DataType::Float32 => c.as_primitive::<Float32Type>().iter().flatten().any(|x| !x.is_finite()),
+            DataType::Struct(_) => c.as_struct().columns().iter().any(within),
+            _ => false,
+        }
+    }
+    rows.iter().any(|b| b.schema().fields().iter().zip(b.columns()).any(|(f, c)| meta.merge.contains_key(f.name()) && within(c)))
 }
 
 /// Why view `v` (its table `meta`) can't take a change of the rows of the table it follows, which keeps partial rows unless
@@ -2835,7 +2865,15 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
             Some(t) => vec![fed(t).unwrap_or_default().into_iter().filter(|(b, _)| b.num_rows() > 0).collect()],
             None => rows,
         };
-        if alone.is_none() && !meta.merge.is_empty() && (!joined.is_empty() || (!old.is_empty() && !subtracts(&meta))) {
+        // (the partial rows it takes back, where it can: `subtracts`)
+        let mut taken = vec![];
+        if joined.is_empty() && !meta.merge.is_empty() && (old.is_empty() || subtracts(&meta)) {
+            for gone in &gone {
+                taken.push(view_rows(lake, &v, &meta, gone, false).await?);
+            }
+        }
+        let again = !old.is_empty() && (!subtracts(&meta) || (meta.resets && floats(&meta) && endless(&taken, &meta)));
+        if alone.is_none() && !meta.merge.is_empty() && (!joined.is_empty() || again) {
             // A change it can't take from its rows, or a write to a table it joins: the groups it touches worked out again
             // (M18a, M18b). The views that follow it take those groups' rows as they were and as they are now: a change of its rows.
             let run = by_run(rows.iter().flatten().cloned().collect(), false).into_iter().map(|(r, _)| r).collect::<Vec<_>>().join(", ");
@@ -2869,11 +2907,13 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
                 }
             }
         }
-        for gone in gone {
+        for back in taken {
+            parts.push((target.clone(), negated(&back, &meta)?, String::new()));
+        }
+        for gone in gone.iter().filter(|_| meta.merge.is_empty()) {
             match () {
-                _ if !meta.merge.is_empty() => parts.push((target.clone(), negated(&view_rows(lake, &v, &meta, &gone, false).await?, &meta)?, String::new())),
                 _ if v.ids => {
-                    let back = let_in(&v, &meta, view_rows(lake, &v, &meta, &gone, true).await?)?;
+                    let back = let_in(&v, &meta, view_rows(lake, &v, &meta, gone, true).await?)?;
                     parts.extend(taken_back(&v, &meta, &back)?.into_iter().map(|(t, b)| (t, b, String::new())));
                     parts.push((crate::sys::deleted(&target), back, String::new()));
                 }
