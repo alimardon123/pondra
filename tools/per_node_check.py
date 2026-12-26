@@ -141,6 +141,7 @@ PROCESS = {
     "panics.rs:NEXT": COUNTER,
     "spawns.rs:POLLING": "whether this thread is in a partition's poll, set and put back within that poll: a thread's moment, no node's state",
     "spawns.rs:R": "the queries' runtime and the memory watch's, one each a process (ADR-061 §4): the node's tasks on the queries' end with the node, the runtimes don't, and the watch is the process's (oom.rs:WATCH)",
+    "function_texts.rs:TEXTS": "what the program says of each function, from its own table: a constant",
     "path.rs:HEADS": "regexes and constants",
     "path.rs:LATE": "regexes and constants",
     "pg_json.rs:FUNCTIONS": "Postgres's JSON operators' and functions' definitions, made once: nothing of a lake",

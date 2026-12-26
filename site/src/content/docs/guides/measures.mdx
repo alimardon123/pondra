@@ -86,7 +86,12 @@ SELECT depot,
   MEASURE(fees) AS fees,
   MEASURE(shipments) AS shipments
 FROM shipping
-ORDER BY depot`} />
+ORDER BY depot`} python={`# Each depot's fees and shipments
+print(db.measures("shipping", ["fees", "shipments"],
+    by="depot", order="depot"))`}
+  javascript={`// Each depot's fees and shipments
+console.log(await db.measures("shipping", ["fees", "shipments"],
+  { by: "depot", order: "depot" }));`} />
 
 ```text
 +-------+------+-----------+

@@ -667,12 +667,6 @@ GENERATED = {  # name: (its page, the rows' query, the table's head, a row's cel
         ("Format", "Ending", "What it is"),
         lambda r: (code_span(r["name"]), code_span(r["ending"]), prose(r["about"])),
     ),
-    "functions:all": (
-        os.path.join(DOCS, "sql", "functions.mdx"),
-        "SELECT kind, CASE kind WHEN 'scalar' THEN upper(left(name, 1)) ELSE '' END AS letter, string_agg(DISTINCT name, '; ' ORDER BY name) AS names FROM pondra.functions WHERE refused IS NULL AND name NOT LIKE 'pondra\\_%' GROUP BY 1, 2 ORDER BY CASE kind WHEN 'scalar' THEN 0 WHEN 'aggregate' THEN 1 WHEN 'window' THEN 2 ELSE 3 END, letter",
-        ("Kind", "Functions"),
-        lambda r: (f"{r['kind']} {r['letter']}".strip(), ", ".join(code_span(n) for n in r["names"].split("; "))),
-    ),
     "about:options": (
         os.path.join(DOCS, "sql", "measures.mdx"),
         "SELECT option, holds, about, on, later FROM pondra.about_options ORDER BY later IS NOT NULL, option",
@@ -711,10 +705,57 @@ GENERATED |= {
     "agent:file_formats": (AGENT_PAGE, GENERATED["file_formats"][1], ("Format", "What it is"), lambda r: (code_span(r["name"]), prose(r["about"]))),
     "agent:functions": (
         AGENT_PAGE,
-        "SELECT source, string_agg(name, '; ' ORDER BY name) AS names FROM pondra.functions WHERE refused IS NULL AND source NOT IN ('datafusion', 'postgres', 'spark') AND name NOT LIKE 'pondra\\_%' GROUP BY source ORDER BY source",
+        "SELECT source, string_agg(name, '; ' ORDER BY name) AS names FROM pondra.functions WHERE refused IS NULL AND source NOT IN ('datafusion', 'names', 'postgres', 'spark') AND name NOT LIKE 'pondra\\_%' AND topic IS DISTINCT FROM 'Inside' GROUP BY source ORDER BY source",
         ("From", "Functions"),
         lambda r: (r["source"], ", ".join(code_span(n) for n in r["names"].split("; "))),
     ),
+}
+# The page of every function (sql/function-list.mdx): a table a topic of src/function_texts.tsv, each example with the
+# answer it gives, run under Aggregates and Windows on the table the page shows (its `CREATE TABLE sales`).
+FUNCTIONS_PAGE = os.path.join(DOCS, "sql", "function-list.mdx")
+FUNCTION_TEXTS = os.path.join(ROOT, "src", "function_texts.tsv")
+FUNCTIONS_OF = "functions of "  # (then the topic, in place of a query)
+FUNCTIONS_FROM = {"Aggregates": " FROM sales", "Windows": " FROM sales ORDER BY sold_on, item"}
+
+
+def function_texts():
+    """src/function_texts.tsv, a topic at a time: {"Text": [(names, what it gives, example, what to show)]}, without the
+    names Pondra writes by itself (`Inside`)."""
+    topics = {}
+    for line in open(FUNCTION_TEXTS, encoding="utf-8").read().splitlines():
+        if line.startswith("# "):
+            lines = topics[line[2:]] = []
+        else:
+            names, about, example, shown = (line.split("\t") + ["", ""])[:4]
+            lines.append((names.split(", "), about, example, shown))
+    topics.pop("Inside")
+    return topics
+
+
+def value_text(value):
+    """A value of a typed answer as the page of every function shows it: text as it is, the rest as JSON, NULL by its name."""
+    return "NULL" if value is None else value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+
+
+def function_rows(topic):
+    """A topic's rows, each example run on the node (but the ones that say what to show: their answer isn't the same twice)."""
+    rows = []
+    for names, about, example, shown in function_texts()[topic]:
+        if not shown:
+            answer = json.loads(sql(f"SELECT {example}{FUNCTIONS_FROM.get(topic, '')}", form="typed"))
+            shown = "is " + code_span(" ".join("; ".join(", ".join(value_text(v) for v in r) for r in answer["rows"]).split())) if answer["rows"] else "gives no rows"
+        else:
+            shown = "gives " + shown
+        rows.append({"names": names, "about": about, "example": example, "shown": shown})
+    return rows
+
+
+GENERATED |= {
+    f"functions:{topic.lower().replace(' ', '_')}": (
+        FUNCTIONS_PAGE, FUNCTIONS_OF + topic, ("Function", "What it gives, and an example"),
+        lambda r: (", ".join(code_span(n) for n in r["names"]), f"{prose(r['about'])}<br/>{code_span(r['example'])} {r['shown']}"),
+    )
+    for topic in function_texts()
 }
 # The reference page's settings tables, written from `pondra.settings` by each setting's topic (base/src/settings.rs's `Topic`),
 # by name; each section's prose stays hand-written.
@@ -826,7 +867,8 @@ def generated_rows():
     try:
         if not wait_http(f"http://127.0.0.1:{PORTS['http']}/stats"):
             raise RuntimeError("the node didn't start: " + open(os.path.join(work, "node.log")).read()[-1000:])
-        rows = lambda q: mcp_tools() if q == MCP_TOOLS else mcp_route() if q == MCP_ROUTE else json.loads(sql(q))
+        sql(next(code for _, _, code, _ in blocks(open(FUNCTIONS_PAGE, encoding="utf-8").read())[1] if "CREATE TABLE sales" in code))
+        rows = lambda q: mcp_tools() if q == MCP_TOOLS else mcp_route() if q == MCP_ROUTE else function_rows(q[len(FUNCTIONS_OF):]) if q.startswith(FUNCTIONS_OF) else json.loads(sql(q))
         return {name: rows(q) for name, (_, q, _, _) in GENERATED.items()} | {page: rows(q) for page, q in NAMED.items()}
     finally:
         stop_node(node)
@@ -1054,6 +1096,66 @@ def _variables():
     return out
 
 
+def _system_tables():
+    """The tables of the `pondra` schema: the ones read from the catalog (src/runs.rs's `mentioned`), the program's lists
+    (`crate::lists::List`) and the ones a module of their own answers (`find::names`)."""
+    out = set()
+    for folder in SOURCES:
+        for at, _, files in os.walk(os.path.join(ROOT, folder)):
+            for f in files:
+                if f.endswith(".rs"):
+                    text = open(os.path.join(at, f), encoding="utf-8").read().split("#[cfg(test)]\nmod")[0]
+                    out |= set(re.findall(r'\bList \{\s*name: "(\w+)"', text)) | set(re.findall(r'names\(\w+, "pondra", "(\w+)"\)', text))
+                    if f == "runs.rs":
+                        out |= set(re.findall(r'"pondra\.(\w+)"', re.search(r"pub fn mentioned\(.*?\n}", text, re.S).group(0)))
+    return out - {"expectations"}  # (pondra.checks' old name: it answers with the new one)
+
+
+def _chart_values():
+    """The Helm chart's values as (path, default): each leaf of values.yaml, and a security context as one value (whose
+    default the page says in words, so it is None here)."""
+    out, above = {}, []  # (above: the keys a line is under, each with its indent)
+    for line in open(os.path.join(ROOT, "deploy", "helm", "pondra", "values.yaml"), encoding="utf-8"):
+        if not (m := re.match(r"( *)(\w+):(.*)", line)):
+            continue
+        indent, key, value = len(m[1]), m[2], re.sub(r"\s+#.*", "", m[3]).strip()
+        above = [a for a in above if a[0] < indent]
+        path = ".".join([k for _, k in above] + [key])
+        if key.lower().endswith("securitycontext"):
+            out[path] = None
+        elif not value:
+            above.append((indent, key))
+        elif not any(k.lower().endswith("securitycontext") for _, k in above):
+            out[path] = value
+        if out.get(path, "") is None:
+            above.append((indent, key))
+    return out
+
+
+def _chart_untold():
+    """The chart's values that their page leaves out or gives another default, and the ones the chart doesn't have."""
+    values = _chart_values()
+    told = dict(re.findall(r"^\| `([\w.]+)` \| (.*?) \|", _text("reference/helm-values.mdx"), re.M))
+    return sorted(f"{v} (default {d})" for v, d in values.items() if v not in told or d and told[v] != f"`{d}`") + sorted(f"{v} (no such value)" for v in told.keys() - values.keys())
+
+
+# pages under guides/, sql/ and reference/ that explain or list, where the others each show something Pondra does
+NOT_A_FEATURE = {"index", "agent-guide", "environment", "http-requests", "helm-values", "releases", "stability", "differences", "function-list", "glossary", "not-supported", "statements", "types"}
+
+
+def _features_untold():
+    """The pages "Everything Pondra does" leaves out, and its links that don't say the title of the page they open."""
+    text, out, titles = _text("start/features.mdx"), [], {}
+    for at, _, files in os.walk(DOCS):
+        for name in (os.path.relpath(os.path.join(at, f), DOCS) for f in files if f.endswith((".md", ".mdx"))):
+            page = os.path.splitext(name)[0]
+            titles[page] = re.search(r"^title: (.*)$", _text(name), re.M).group(1).strip("\"' ")
+            if page.split("/")[0] in ("guides", "sql", "reference") and page.split("/")[-1] not in NOT_A_FEATURE and f"](/pondra/{page}/" not in text:
+                out.append(page)
+    said = re.findall(r"\[([^\]]+)\]\(/pondra/([^)#]+)/", text)
+    return sorted(out) + sorted({f'{page} as "{titles[page]}"' for words, page in said if words != titles.get(page, words)})
+
+
 def coverage():
     """Each reference as a page's report: ok when it names everything its door has."""
     word = lambda name, text: re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", text)
@@ -1063,8 +1165,11 @@ def coverage():
     env = _text("reference/environment.mdx")
     commands = _commands() if os.path.exists(BIN) else {}
     checks = {
+        "start/features.mdx": _features_untold(),
         "reference/http.mdx": sorted(r for r in _routes() if _shape(r) not in named),
         "reference/errors.mdx": _codes_untold(),
+        "reference/helm-values.mdx": _chart_untold(),
+        "sql/system-tables.mdx": sorted(f"pondra.{t}" for t in _system_tables() if f"`pondra.{t}`" not in _text("sql/system-tables.mdx").split("## Columns")[0].split("## Every system table")[-1]),
         "reference/c.mdx": sorted(set(re.findall(r'extern "C" fn (pondra_\w+)', open(os.path.join(ROOT, "capi", "src", "lib.rs"), encoding="utf-8").read())) - set(re.findall(r"pondra_\w+", _text("reference/c.mdx")))),
         "reference/cli.mdx": sorted(c for c in commands if c not in cli) + sorted({f for fs in commands.values() for f in fs if not word(f, cli)}),
         "reference/python.mdx": sorted(n for n in _public("python/pondra/client.py", {"Pondra", "Result", "Run", "Vars"}) | _public("python/pondra/__init__.py", ()) if not word(n, _text("reference/python.mdx"))),
@@ -1287,7 +1392,7 @@ def main():
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("--offset", type=int, default=0, help="move every port by this much (and the examples' too), to run beside another check")
     ap.add_argument("--write-glossary", action="store_true", help="write docs/glossary.md and the site's glossary from GET /kinds, and stop")
-    ap.add_argument("--write-tables", action="store_true", help="write the tables made from the lists (not-supported.mdx's refusals, statements.mdx's list, functions.mdx's list, metrics.mdx's metrics, the agent guide's, with its llms.txt and SKILL.md), and stop")
+    ap.add_argument("--write-tables", action="store_true", help="write the tables made from the lists (not-supported.mdx's refusals, statements.mdx's list, function-list.mdx's functions, metrics.mdx's metrics, the agent guide's, with its llms.txt and SKILL.md), and stop")
     ap.add_argument("--write-shown", action="store_true", help="write each example's own answer under it, where the page shows another one (then read the change: git diff)")
     ap.add_argument("--coverage", action="store_true", help="only check that the references name everything (also run with every page)")
     ap.add_argument("--links", action="store_true", help="only check that every link between pages lands on a page and a heading (also run with every page)")
