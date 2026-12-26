@@ -480,6 +480,7 @@ The view is made, and the answer names it:
 - A view keeps no rows. Each read runs its query over the tables as they are, so a row written now is in the
   next read. To keep the rows, use a [materialized view](/pondra/sql/create-materialized-view/).
 - `ALTER VIEW … AS SELECT` is refused. Change a view's query with `CREATE OR REPLACE VIEW`.
+- `current_user` in a view, a function or a procedure is whoever reads or calls it, not who made it.
 - A name a table has is refused: a view can't take a table's name, and a table can't take a view's.
 - `ALTER VIEW … ALTER COLUMN` is refused for a view whose `*` lists the columns of the table it reads. Write its columns out with `CREATE OR REPLACE VIEW` instead.
 - A temporary view ends with its connection, and no other session sees it. Make it again on the next one.

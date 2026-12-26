@@ -1110,6 +1110,7 @@ with `"exists":true`:
   key or `UNIQUE` (`23505`), `REFERENCES` (`23503`).
 - `NOT NULL` and `DEFAULT` are enforced on every way of writing rows: `INSERT`, `POST /append`, `COPY`, Flight, Kafka,
   `INSERT … SELECT` and `pondra sql`.
+- A `DEFAULT` or a `CHECK` can't say who is asking (`current_user`, `0A000`). Give the column its value in each `INSERT`.
 - A statement is checked as a whole, so an `UPDATE` that swaps two values of a `UNIQUE` column holds. `NULL`s are
   distinct, as in Postgres.
 - A `CHECK` or `UNIQUE` with no name is named as Postgres names it: `{table}_{column}_check`, and a `UNIQUE` is `{table}_{columns}_key`.
