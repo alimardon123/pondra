@@ -188,6 +188,9 @@ A `JSON` or `JSONB` value reads by the same path a `STRUCT`, a `MAP` or a list d
 a value as text. An array's positions count from 0, as `->` and Postgres's `jsonb` subscripts count; a list's count from
 1, as Postgres's arrays and DuckDB's lists do.
 
+A key after a dot is read as you write it, capitals too: `payload.userId` is `payload -> 'userId'`. The answer's column has
+its name as any name without quotes, in lower case, so `SELECT userId FROM (SELECT payload.userId FROM events) e` finds it.
+
 ```sql
 -- Tickets, with a JSON document and a list of tags
 CREATE TABLE tickets (id BIGINT, doc JSONB, tags VARCHAR[]);

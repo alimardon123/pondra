@@ -89,8 +89,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 292. **A join builds a table a thread only where that gives the same rows** (`optimize::SharedBuilds`): a
    join whose side to build has a million rows or more, whose rows are then grouped by its keys
    alone, or a semi or anti join checking only its keys of a table of 50,000 rows or more for a
-   million rows or more (TPC-H q4), hashes both sides by the keys instead of building one table
-   every thread probes; never a NOT IN's (null-aware: its one table must see every NULL of the
+   million rows or more, hashes both sides by the keys instead of building one table every thread
+   probes (not where the other side's scan looks its keys up itself, 540: TPC-H q4); never a NOT IN's (null-aware: its one table must see every NULL of the
    subquery, as DataFusion keeps it), a HAVING's few groups (`HavingBuilds`) or a spread query's
    joins (its exchanges are the spread analysis's). `harness.py hot`: "NOT IN a subquery with a
    NULL keeps no row…" fails with a NOT IN hashed (the threads that never met the NULL keep their
