@@ -12,9 +12,12 @@ use crate::casts::{external, fractional, into};
 use crate::column_types::own;
 use crate::stamp_text;
 use pondra_base::columnar::function;
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryArray, Date32Array, ListBuilder, StringArray, StringBuilder};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryArray, ListBuilder, NullBufferBuilder, PrimitiveArray, StringArray, StringBuilder};
+
 use datafusion::arrow::compute::{cast, cast_with_options, CastOptions};
-use datafusion::arrow::datatypes::{DataType, FieldRef, Fields};
+use datafusion::arrow::datatypes::{
+    ArrowPrimitiveType, DataType, Date32Type, FieldRef, Fields, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, Time64MicrosecondType, TimeUnit, TimestampMicrosecondType,
+};
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{plan_err, DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::expr::{Cast, TryCast};
@@ -144,24 +147,38 @@ struct Spelling {
     names: [&'static str; 2],
     /// A text as the one Arrow's cast reads as the value Postgres reads there, or Postgres's refusal.
     canonical: fn(&str) -> Result<Cow<'_, str>, String>,
-    /// A DATE's texts as its values, which its function then gives in place of a text that Arrow's cast would read once more.
-    days: Option<fn(&str) -> Result<i32, String>>,
+    /// Its texts as its values, which its function then gives in place of a text that Arrow's cast would read once more.
+    values: Option<Values>,
     /// A refusal's SQLSTATE.
     code: fn(&str) -> &'static str,
 }
 
+/// How each text of a type is read as its value.
+enum Values {
+    Days(fn(&str) -> Result<i32, String>),
+    /// Microseconds of a day.
+    Clocks(fn(&str) -> Result<i64, String>),
+    /// Microseconds since 1970, in no zone.
+    Moments(fn(&str) -> Result<i64, String>),
+    Spans(fn(&str) -> Result<IntervalMonthDayNano, String>),
+}
+
+// (the first that takes a type is its: the types Pondra's own columns have come with their values, before Arrow's others)
 const SPELLINGS: &[Spelling] = &[
-    Spelling { of: |t| matches!(t, DataType::Interval(_)), names: ["pondra_interval_text", "pondra_try_interval_text"], canonical: |s| crate::interval_text::canonical(s).map(Cow::Owned), days: None, code: crate::interval_text::code },
-    Spelling { of: |t| matches!(t, DataType::Time32(_) | DataType::Time64(_)), names: ["pondra_time_text", "pondra_try_time_text"], canonical: |s| crate::time_text::canonical(s).map(Cow::Owned), days: None, code: stamp_text::code },
-    Spelling { of: |t| matches!(t, DataType::Date32 | DataType::Date64), names: ["pondra_date_text", "pondra_try_date_text"], canonical: stamp_text::date, days: Some(stamp_text::days), code: stamp_text::code },
-    Spelling { of: |t| matches!(t, DataType::Timestamp(_, None)), names: ["pondra_local_text", "pondra_try_local_text"], canonical: stamp_text::local, days: None, code: stamp_text::code },
-    Spelling { of: |t| matches!(t, DataType::Timestamp(_, Some(_))), names: ["pondra_zoned_text", "pondra_try_zoned_text"], canonical: stamp_text::zoned, days: None, code: stamp_text::code },
+    Spelling { of: |t| matches!(t, DataType::Interval(IntervalUnit::MonthDayNano)), names: ["pondra_interval_text", "pondra_try_interval_text"], canonical: |s| crate::interval_text::canonical(s).map(Cow::Owned), values: Some(Values::Spans(crate::interval_text::parse)), code: crate::interval_text::code },
+    Spelling { of: |t| matches!(t, DataType::Time64(TimeUnit::Microsecond)), names: ["pondra_time_text", "pondra_try_time_text"], canonical: |s| crate::time_text::canonical(s).map(Cow::Owned), values: Some(Values::Clocks(crate::time_text::micros)), code: stamp_text::code },
+    Spelling { of: |t| matches!(t, DataType::Date32 | DataType::Date64), names: ["pondra_date_text", "pondra_try_date_text"], canonical: stamp_text::date, values: Some(Values::Days(stamp_text::days)), code: stamp_text::code },
+    Spelling { of: |t| matches!(t, DataType::Timestamp(TimeUnit::Microsecond, None)), names: ["pondra_local_text", "pondra_try_local_text"], canonical: stamp_text::local, values: Some(Values::Moments(stamp_text::micros)), code: stamp_text::code },
+    Spelling { of: |t| matches!(t, DataType::Timestamp(_, Some(_))), names: ["pondra_zoned_text", "pondra_try_zoned_text"], canonical: stamp_text::zoned, values: None, code: stamp_text::code },
+    Spelling { of: |t| matches!(t, DataType::Interval(_)), names: ["pondra_interval_words", "pondra_try_interval_words"], canonical: |s| crate::interval_text::canonical(s).map(Cow::Owned), values: None, code: crate::interval_text::code },
+    Spelling { of: |t| matches!(t, DataType::Time32(_) | DataType::Time64(_)), names: ["pondra_time_words", "pondra_try_time_words"], canonical: |s| crate::time_text::canonical(s).map(Cow::Owned), values: None, code: stamp_text::code },
+    Spelling { of: |t| matches!(t, DataType::Timestamp(_, None)), names: ["pondra_local_words", "pondra_try_local_words"], canonical: stamp_text::local, values: None, code: stamp_text::code },
 ];
 
 fn spelling(t: &DataType) -> Option<&'static Spelling> { SPELLINGS.iter().find(|s| (s.of)(t)) }
 
 impl Spelling {
-    /// Each text of `c` as `canonical` writes it (`c` itself where every one is written so), or as `days` has it; a text it
+    /// Each text of `c` as `canonical` writes it (`c` itself where every one is written so), or as its value (`values`); a text it
     /// refuses is an error, or NULL when `lenient`.
     fn texts(&self, c: &ArrayRef, lenient: bool) -> Result<ArrayRef> {
         match c.data_type() {
@@ -173,13 +190,27 @@ impl Spelling {
     }
 
     fn read<'a>(&self, c: &ArrayRef, texts: impl Iterator<Item = Option<&'a str>> + Clone, lenient: bool) -> Result<ArrayRef> {
-        if let Some(days) = self.days {
-            return Ok(Arc::new(texts.map(|s| self.one(s.map(days), lenient)).collect::<Result<Date32Array>>()?));
+        match self.values {
+            Some(Values::Days(read)) => return self.valued::<Date32Type>(c.len(), texts, read, lenient),
+            Some(Values::Clocks(read)) => return self.valued::<Time64MicrosecondType>(c.len(), texts, read, lenient),
+            Some(Values::Moments(read)) => return self.valued::<TimestampMicrosecondType>(c.len(), texts, read, lenient),
+            Some(Values::Spans(read)) => return self.valued::<IntervalMonthDayNanoType>(c.len(), texts, read, lenient),
+            None => {}
         }
         if texts.clone().flatten().all(|s| self.is_canonical(s)) {
             return Ok(c.clone());
         }
         Ok(cast(&texts.map(|s| self.one(s.map(self.canonical), lenient)).collect::<Result<StringArray>>()?, c.data_type())?)
+    }
+
+    fn valued<'a, T: ArrowPrimitiveType>(&self, rows: usize, texts: impl Iterator<Item = Option<&'a str>>, read: fn(&str) -> Result<T::Native, String>, lenient: bool) -> Result<ArrayRef> {
+        let (mut values, mut nulls) = (Vec::with_capacity(rows), NullBufferBuilder::new(rows));
+        for text in texts {
+            let value = self.one(text.map(read), lenient)?;
+            values.push(value.unwrap_or_default());
+            nulls.append(value.is_some());
+        }
+        Ok(Arc::new(PrimitiveArray::<T>::new(values.into(), nulls.finish())))
     }
 
     /// One text as it was read: its refusal an error, or NULL when `lenient`.
@@ -207,7 +238,7 @@ fn spelled_as(e: &Expr) -> Option<(usize, bool)> {
 /// Whether `e` casts to one of `SPELLINGS`' types: what `spelled` may change.
 pub(crate) fn to_spelled(e: &Expr) -> bool { spelled_as(e).is_some() }
 
-/// A cast of a text to one of `SPELLINGS`' types as a cast of the text (a date's: the day) its function gives, read as Postgres reads it (`'5'`
+/// A cast of a text to one of `SPELLINGS`' types as a cast of the text (or of the value) its function gives, read as Postgres reads it (`'5'`
 /// is 5 seconds, `'040506'` is 04:05:06, `'5 Jan 2024'` a day). A cast coercion adds (`ts + '1 day'`) is one too. A literal
 /// is read here, and stays one that the optimizer folds and prunes by; one that is no such value is its function's to refuse.
 pub(crate) fn spelled(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
@@ -234,7 +265,7 @@ pub(crate) fn spelled(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 
 /// `pondra_leaves(x, NULL::t)`, and `pondra_try_leaves(x, NULL::t)` under a TRY_CAST: `parts` of x on its way to t, or the
 /// list that a text is (`read` puts it under the cast to t); then each of `SPELLINGS`' two, as `pondra_interval_text(x)`:
-/// x's texts as Arrow's cast is to read them, a date's as days (`spelled` puts it under the cast).
+/// x's texts as Arrow's cast is to read them, or as their values (`spelled` puts it under the cast).
 static LEAVES: LazyLock<Vec<[Arc<ScalarUDF>; 2]>> = LazyLock::new(|| {
     let made = |name, lenient| {
         let body = move |a: &[ArrayRef], _| {
@@ -244,7 +275,13 @@ static LEAVES: LazyLock<Vec<[Arc<ScalarUDF>; 2]>> = LazyLock::new(|| {
         Arc::new(function(name, Signature::any(2, Volatility::Immutable), |t| towards(&t[0], &t[1]), body))
     };
     let texts = |s: &'static Spelling| {
-        let gives: fn(&[DataType]) -> DataType = if s.days.is_some() { |_| DataType::Date32 } else { |t| t[0].clone() };
+        let gives: fn(&[DataType]) -> DataType = match s.values {
+            Some(Values::Days(_)) => |_| DataType::Date32,
+            Some(Values::Clocks(_)) => |_| DataType::Time64(TimeUnit::Microsecond),
+            Some(Values::Moments(_)) => |_| DataType::Timestamp(TimeUnit::Microsecond, None),
+            Some(Values::Spans(_)) => |_| DataType::Interval(IntervalUnit::MonthDayNano),
+            None => |t| t[0].clone(),
+        };
         [false, true].map(|lenient| Arc::new(function(s.names[usize::from(lenient)], Signature::any(1, Volatility::Immutable), gives, move |a: &[ArrayRef], _| s.texts(&a[0], lenient))))
     };
     std::iter::once([made("pondra_leaves", false), made("pondra_try_leaves", true)]).chain(SPELLINGS.iter().map(texts)).collect()
@@ -326,6 +363,28 @@ mod tests {
         assert_eq!(of(texts(&[Some("soon"), Some("2024-01-05")]), true).unwrap().1.as_ref(), &Date32Array::from(vec![None, Some(19_727)]) as &dyn Array, "a TRY_CAST's");
         let wide = cast_as(&texts(&[Some("Jan 5 2024")]), &DataType::Date64, false).unwrap();
         assert_eq!(wide.as_primitive::<datafusion::arrow::datatypes::Date64Type>().value(0), 19_727 * 86_400_000);
+    }
+
+    /// The values that a type's function reads from its texts are those Arrow's cast reads from the texts that are canonical.
+    #[test]
+    fn a_texts_value_is_its_canonical_texts() {
+        let given = [
+            "2024-01-05", "2024-01-05 10:30:15", "2024-01-05T10:30:15.5", "2024-01-05 10:30:15.123456789", "1969-12-31 23:59:59.999999999", "2024-01-05 10:30:15Z",
+            "2024-01-05 10:30:15.25+02", "2024-01-05 10:30:15-08:30", "Jan 5 2024 4:05 pm", "0044-03-15 BC", "2024-02-30", "2024-1-5", "2024-01-05 24:00:00", "2024-01-05 10:60:00",
+            "2024-01-05  10:30:15", "2024-01-05 10:30", "2024-01-05 10:30:15.", "2024-01-05 10:30:15.1234567890", "0000-01-01", "9999-12-31 23:59:59.999999", "epoch", "soon", "",
+            "04:05:06", "04:05:06.789", "23:59:59.9999999", "24:00:00", "4:5:6", "040506", "04:05 PM", "04:05:06+02", "5", "1 day 02:00:00", "P1Y2M", "-1.5 hours", "1 mon ago", "é",
+        ];
+        let c = texts(&given.map(Some));
+        for how in SPELLINGS.iter().filter(|s| s.values.is_some()) {
+            let read = how.texts(&c, true).unwrap();
+            let words = given.map(|t| (how.canonical)(t).ok().map(|t| t.into_owned()));
+            assert_eq!(&read, &cast(&(Arc::new(StringArray::from(words.to_vec())) as ArrayRef), read.data_type()).unwrap(), "{}", how.names[0]);
+            assert!(read.null_count() > 5 && read.null_count() < given.len() - 5, "{}", how.names[0]);
+            for (i, t) in given.iter().enumerate().filter(|(i, _)| read.is_null(*i)) {
+                let why = (how.canonical)(t).unwrap_err();
+                assert_eq!(how.texts(&c.slice(i, 1), false).unwrap_err().to_string(), external(why.clone(), (how.code)(&why)).to_string(), "{t}");
+            }
+        }
     }
 
     /// A struct's fields go where the cast takes them, and a field the target doesn't have, or that reads right, is left.

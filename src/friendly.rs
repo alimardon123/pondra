@@ -3738,7 +3738,22 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
                 Some(p) => (quote(&format!("({p})")), format!("({}) IS NOT NULL", t[0])), // (the whole match is the first group: the pattern's own come after)
                 None => (format!("('(' || {} || ')')", t[1]), format!("({}) IS NOT NULL AND ({}) IS NOT NULL", t[0], t[1])), // (`||`, as concat would read a NULL as '')
             };
-            let flags = flags.map(|f| format!(", {}", Printed(f))).unwrap_or_default();
+            let has_group = |g: u64| {
+                let known = flags.map_or(Some(""), |f| string_of(f)).zip(string_of(a[1]));
+                known.and_then(|(f, p)| pondra_base::pg_matches::regex(p, f).ok()).is_some_and(|r| r.captures_len() as u64 > g)
+            };
+            let one = names.is_none() && (group == 1 || has_group(group - 1));
+            let flags = flags.map(|f| Printed(f).to_string());
+            if one {
+                // (one text: the match's, for which no group is looked for, or a group's that the pattern has)
+                let rest = match (group - 1, flags) {
+                    (0, None) => String::new(),
+                    (0, Some(f)) => format!(", 1, 1, {f}"),
+                    (g, f) => format!(", 1, 1, {}, {g}", f.as_deref().unwrap_or("''")),
+                };
+                return Ok(Some(format!("coalesce(regexp_substr({}, {}{rest}), CASE WHEN {given} THEN '' END)", t[0], t[1])));
+            }
+            let flags = flags.map(|f| format!(", {f}")).unwrap_or_default();
             let at = |g: usize| format!("coalesce(regexp_match({s}, {pattern}{flags})[{g}], CASE WHEN {given} THEN '' END)", s = t[0]);
             let Some(names) = names else { return Ok(Some(at(group as usize))) };
             // (a struct of the groups by those names, each `''` where nothing matches, NULL for a NULL text)
@@ -6370,10 +6385,11 @@ mod tests {
         ] {
             assert!(call(wrong).unwrap_err().to_string().contains(why), "{wrong}");
         }
-        assert_eq!(call("regexp_extract(email, '@(.+)$', 1)").unwrap(), "coalesce(regexp_match(email, '(@(.+)$)')[2], CASE WHEN (email) IS NOT NULL THEN '' END)");
-        assert_eq!(call("regexp_extract(email, p)").unwrap(), "coalesce(regexp_match(email, ('(' || p || ')'))[1], CASE WHEN (email) IS NOT NULL AND (p) IS NOT NULL THEN '' END)");
+        assert_eq!(call("regexp_extract(email, '@(.+)$', 1)").unwrap(), "coalesce(regexp_substr(email, '@(.+)$', 1, 1, '', 1), CASE WHEN (email) IS NOT NULL THEN '' END)");
+        assert_eq!(call("regexp_extract(email, '@(.+)$', 2)").unwrap(), "coalesce(regexp_match(email, '(@(.+)$)')[3], CASE WHEN (email) IS NOT NULL THEN '' END)"); // (a group it hasn't)
+        assert_eq!(call("regexp_extract(email, p)").unwrap(), "coalesce(regexp_substr(email, p), CASE WHEN (email) IS NOT NULL AND (p) IS NOT NULL THEN '' END)");
         // (DuckDB's options in the third place, and its names of groups for a struct)
-        assert_eq!(call("regexp_extract(s, '[a-z]', 'i')").unwrap(), "coalesce(regexp_match(s, '([a-z])', 'i')[1], CASE WHEN (s) IS NOT NULL THEN '' END)");
+        assert_eq!(call("regexp_extract(s, '[a-z]', 'i')").unwrap(), "coalesce(regexp_substr(s, '[a-z]', 1, 1, 'i'), CASE WHEN (s) IS NOT NULL THEN '' END)");
         let named = call("regexp_extract(s, '(\\d+)-(\\d+)', ['y', 'm'], 'i')").unwrap();
         assert_eq!(named, "CASE WHEN (s) IS NOT NULL THEN named_struct('y', coalesce(regexp_match(s, '((\\d+)-(\\d+))', 'i')[2], CASE WHEN (s) IS NOT NULL THEN '' END), 'm', coalesce(regexp_match(s, '((\\d+)-(\\d+))', 'i')[3], CASE WHEN (s) IS NOT NULL THEN '' END)) END");
         let short = call("regexp_extract(s, '(a)', ['x', 'y'])").unwrap_err().to_string();

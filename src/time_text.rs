@@ -13,13 +13,52 @@ enum Fail {
 /// `text` as the text Arrow's cast reads as the time Postgres reads there, or why it is none, in Postgres's words
 /// (`stamp_text::code` says their SQLSTATE).
 pub fn canonical(text: &str) -> Result<String, String> {
-    let us = read(text).or_else(|fail| match fail {
-        Fail::Syntax => crate::stamp_text::clock_of(text),
-        Fail::Range => Err(format!("date/time field value out of range: \"{text}\"")),
-    })?;
+    let us = micros(text)?;
     let (seconds, micros) = (us / 1_000_000, us % 1_000_000);
     let fraction = if micros == 0 { String::new() } else { format!(".{micros:06}") };
     Ok(format!("{:02}:{:02}:{:02}{fraction}", seconds / 3600, seconds / 60 % 60, seconds % 60))
+}
+
+/// The microseconds of the day `text` writes: a TIME's own value.
+#[inline]
+pub fn micros(text: &str) -> Result<i64, String> {
+    plain(text.as_bytes()).map_or_else(|| spelled_micros(text), Ok)
+}
+
+/// `HH:MM:SS`, with a fraction of up to nine digits, those past the microsecond cut off.
+pub(crate) fn plain(b: &[u8]) -> Option<i64> {
+    let (clock, fraction) = b.split_first_chunk::<8>()?;
+    let two = |i: usize| {
+        let (tens, ones) = (clock[i].wrapping_sub(b'0'), clock[i + 1].wrapping_sub(b'0'));
+        (tens <= 9 && ones <= 9).then(|| i64::from(tens) * 10 + i64::from(ones))
+    };
+    let (hour, minute, second) = (two(0)?, two(3)?, two(6)?);
+    if clock[2] != b':' || clock[5] != b':' || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let mut micros = 0;
+    if let Some((dot, digits)) = fraction.split_first() {
+        if *dot != b'.' || digits.is_empty() || digits.len() > 9 {
+            return None;
+        }
+        let mut place = 100_000;
+        for d in digits {
+            let d = d.wrapping_sub(b'0');
+            if d > 9 {
+                return None;
+            }
+            micros += i64::from(d) * place;
+            place /= 10;
+        }
+    }
+    Some((hour * 3600 + minute * 60 + second) * 1_000_000 + micros)
+}
+
+fn spelled_micros(text: &str) -> Result<i64, String> {
+    read(text).or_else(|fail| match fail {
+        Fail::Syntax => crate::stamp_text::clock_of(text),
+        Fail::Range => Err(format!("date/time field value out of range: \"{text}\"")),
+    })
 }
 
 /// The microseconds of the day `text` writes, a time alone.

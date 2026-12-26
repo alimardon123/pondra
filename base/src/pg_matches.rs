@@ -5,7 +5,7 @@
 //! `s`, `n`, `m`, `p` and `w`, wins. Positions count characters from 1. An empty match counts, also right after another, and
 //! after one the search steps a character on, so `regexp_replace('a b', ' *', '-', 'g')` is `-a--b-`. A `start` is where the
 //! search begins: `^` and `\b` still see the whole text. Each (pattern, flags) is compiled once per call.
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanBuilder, Int32Builder, ListBuilder, StringArray, StringBuilder};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanBuilder, Int32Builder, ListBuilder, StringArray, StringBuilder, StringViewArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Int64Type};
 use datafusion::common::{DataFusionError, Result};
@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::codes::refused;
-use crate::columnar;
+use crate::columnar::{self, Given};
 use crate::pg_patterns;
 
 /// `regexp_like`, `regexp_match`, `regexp_count`, `regexp_instr`, `regexp_substr`, `regexp_replace`, `regexp_split_to_array` and
@@ -23,19 +23,19 @@ use crate::pg_patterns;
 pub fn functions() -> Vec<ScalarUDF> {
     vec![
         regexp_like(),
-        columnar::function("regexp_match", args(2, 3), returns_list_text, matched),
-        columnar::function("pondra_regexp_matches", args(2, 3), returns_list_list_text, all_matches),
-        columnar::function("regexp_count", args(2, 4), returns_int, count),
-        columnar::function("regexp_instr", args(2, 7), returns_int, instr),
-        columnar::function("regexp_substr", args(2, 6), returns_text, substr),
-        columnar::function("regexp_replace", args(3, 6), returns_text, replace),
-        columnar::function("regexp_split_to_array", args(2, 3), returns_list_text, split),
+        columnar::over_given("regexp_match", args(2, 3), returns_list_text, matched),
+        columnar::over_given("pondra_regexp_matches", args(2, 3), returns_list_list_text, all_matches),
+        columnar::over_given("regexp_count", args(2, 4), returns_int, count),
+        columnar::over_given("regexp_instr", args(2, 7), returns_int, instr),
+        columnar::over_given("regexp_substr", args(2, 6), returns_text, substr),
+        columnar::over_given("regexp_replace", args(3, 6), returns_text, replace),
+        columnar::over_given("regexp_split_to_array", args(2, 3), returns_list_text, split),
     ]
 }
 
 /// `regexp_like`, on its own: the analyzer writes `s ~ p` over a pattern that is not a literal as this call (`pg_regex`).
 pub fn regexp_like() -> ScalarUDF {
-    columnar::function("regexp_like", args(2, 3), returns_bool, like)
+    columnar::over_given("regexp_like", args(2, 3), returns_bool, like)
 }
 
 fn args(lo: usize, hi: usize) -> Signature {
@@ -138,7 +138,7 @@ struct Patterns<'a> {
 impl<'a> Patterns<'a> {
     fn get(&mut self, pattern: &'a str, flags: &'a str) -> Result<&mut Entry> {
         let i = match self.last {
-            Some((p, f, i)) if p == pattern && f == flags => i,
+            Some((p, f, i)) if same(p, pattern) && same(f, flags) => i,
             _ => {
                 let i = match self.keys.get(&(pattern, flags)) {
                     Some(&i) => i,
@@ -159,6 +159,11 @@ impl<'a> Patterns<'a> {
         self.list.get_mut(i).ok_or_else(|| DataFusionError::Internal("a pattern's index".into()))
     }
 }
+
+/// Whether two texts are one: a literal's is the same bytes in memory at each row, and no text at all needn't be read.
+/// (glibc's comparison of nothing at the address of an empty `&str`, which holds no memory, takes 130 ns on a processor
+/// with AVX-512, where any other takes 2)
+fn same(a: &str, b: &str) -> bool { std::ptr::eq(a, b) || a.len() == b.len() && (a.is_empty() || a == b) }
 
 /// The matches of `re` in `text` from byte `from`, as Postgres walks them. After an empty match the search steps one
 /// character on, and a match right after another still counts. `each` gets each match's span, and with `groups` the
@@ -230,11 +235,50 @@ fn char_at(text: &str, at: usize) -> i32 {
 
 fn uz(v: i32) -> usize { usize::try_from(v).unwrap_or(0) }
 
-/// A text argument as Utf8, whatever text or NULL type it came as.
-fn texts(a: &ArrayRef) -> Result<ArrayRef> { Ok(cast(a, &DataType::Utf8)?) }
+/// A text argument, whatever text or NULL type it came as: a column of views is read where its texts are.
+struct Texts {
+    texts: Kind,
+    one: bool,
+}
+
+enum Kind {
+    Plain(StringArray),
+    Views(StringViewArray),
+}
+
+fn texts(a: &Given) -> Result<Texts> {
+    let texts = match a.column.data_type() {
+        DataType::Utf8View => Kind::Views(a.column.as_string_view().clone()),
+        _ => Kind::Plain(cast(&a.column, &DataType::Utf8)?.as_string::<i32>().clone()),
+    };
+    Ok(Texts { texts, one: a.one })
+}
+
+impl Texts {
+    /// The text at row `i`, None where it is NULL.
+    fn at(&self, i: usize) -> Option<&str> {
+        let i = if self.one { 0 } else { i };
+        match &self.texts {
+            Kind::Plain(c) => (!c.is_null(i)).then(|| c.value(i)),
+            Kind::Views(c) => (!c.is_null(i)).then(|| c.value(i)),
+        }
+    }
+}
+
+/// An integer argument's values, or the one that every row has.
+struct Ints {
+    values: Vec<Option<i32>>,
+    one: bool,
+}
+
+impl Ints {
+    /// The integer at row `i`, None where it is NULL.
+    fn at(&self, i: usize) -> Option<i32> { self.values.get(if self.one { 0 } else { i }).copied().flatten() }
+}
 
 /// An integer argument as Postgres reads it: a number as it is (out of 32 bits: 22003), a text as an integer literal (22P02).
-fn ints(a: &ArrayRef) -> Result<Vec<Option<i32>>> {
+fn ints(a: &Given) -> Result<Ints> {
+    let (a, one) = (&a.column, a.one);
     let wide = if matches!(a.data_type(), DataType::Utf8) { None } else { Some(cast(a, &DataType::Int64)?) };
     let mut out = Vec::with_capacity(a.len());
     for i in 0..a.len() {
@@ -263,31 +307,26 @@ fn ints(a: &ArrayRef) -> Result<Vec<Option<i32>>> {
         };
         out.push(v);
     }
-    Ok(out)
-}
-
-/// The text at row `i` of a column, None where it is NULL.
-fn at(c: &StringArray, i: usize) -> Option<&str> {
-    if c.is_null(i) { None } else { Some(c.value(i)) }
+    Ok(Ints { values: out, one })
 }
 
 /// The flags at row `i`: the empty text where the call has none (`None` in the column's place), None where it is NULL.
-fn flag_at(f: Option<&StringArray>, i: usize) -> Option<&str> {
+fn flag_at(f: &Option<Texts>, i: usize) -> Option<&str> {
     match f {
         None => Some(""),
-        Some(c) => at(c, i),
+        Some(c) => c.at(i),
     }
 }
 
 /// An optional integer argument at row `i`: `default` where the call has none, None where it is NULL.
-fn int_at(c: &Option<Vec<Option<i32>>>, i: usize, default: i32) -> Option<i32> {
+fn int_at(c: &Option<Ints>, i: usize, default: i32) -> Option<i32> {
     match c {
         None => Some(default),
-        Some(v) => v.get(i).copied().flatten(),
+        Some(v) => v.at(i),
     }
 }
 
-fn arg(a: &[ArrayRef], k: usize) -> Result<&ArrayRef> {
+fn arg(a: &[Given], k: usize) -> Result<&Given> {
     a.get(k).ok_or_else(|| DataFusionError::Internal(format!("argument {k} is missing")))
 }
 
@@ -303,16 +342,14 @@ fn push_groups(b: &mut StringBuilder, text: &str, locs: &CaptureLocations) {
 }
 
 /// `regexp_like(s, p[, flags])`.
-fn like(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
+fn like(a: &[Given], n: usize) -> Result<ArrayRef> {
     let s = texts(arg(a, 0)?)?;
     let p = texts(arg(a, 1)?)?;
     let f = a.get(2).map(texts).transpose()?;
-    let (s, p) = (s.as_string::<i32>(), p.as_string::<i32>());
-    let f = f.as_ref().map(|f| f.as_string::<i32>());
     let mut out = BooleanBuilder::with_capacity(n);
     let mut pats = Patterns::default();
     for i in 0..n {
-        let (Some(t), Some(pat), Some(fl)) = (at(s, i), at(p, i), flag_at(f, i)) else {
+        let (Some(t), Some(pat), Some(fl)) = (s.at(i), p.at(i), flag_at(&f, i)) else {
             out.append_null();
             continue;
         };
@@ -326,16 +363,14 @@ fn like(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
 }
 
 /// `regexp_match(s, p[, flags])`: the groups of the first match, NULL where there is none.
-fn matched(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
+fn matched(a: &[Given], n: usize) -> Result<ArrayRef> {
     let s = texts(arg(a, 0)?)?;
     let p = texts(arg(a, 1)?)?;
     let f = a.get(2).map(texts).transpose()?;
-    let (s, p) = (s.as_string::<i32>(), p.as_string::<i32>());
-    let f = f.as_ref().map(|f| f.as_string::<i32>());
     let mut out = ListBuilder::new(StringBuilder::new());
     let mut pats = Patterns::default();
     for i in 0..n {
-        let (Some(t), Some(pat), Some(fl)) = (at(s, i), at(p, i), flag_at(f, i)) else {
+        let (Some(t), Some(pat), Some(fl)) = (s.at(i), p.at(i), flag_at(&f, i)) else {
             out.append_null();
             continue;
         };
@@ -354,16 +389,14 @@ fn matched(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
 }
 
 /// `pondra_regexp_matches(s, p[, flags])`: the groups of every match (`g`) or of the first, as a list of lists; `{}` for none.
-fn all_matches(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
+fn all_matches(a: &[Given], n: usize) -> Result<ArrayRef> {
     let s = texts(arg(a, 0)?)?;
     let p = texts(arg(a, 1)?)?;
     let f = a.get(2).map(texts).transpose()?;
-    let (s, p) = (s.as_string::<i32>(), p.as_string::<i32>());
-    let f = f.as_ref().map(|f| f.as_string::<i32>());
     let mut out = ListBuilder::new(ListBuilder::new(StringBuilder::new()));
     let mut pats = Patterns::default();
     for i in 0..n {
-        let (Some(t), Some(pat), Some(fl)) = (at(s, i), at(p, i), flag_at(f, i)) else {
+        let (Some(t), Some(pat), Some(fl)) = (s.at(i), p.at(i), flag_at(&f, i)) else {
             out.append_null();
             continue;
         };
@@ -380,17 +413,15 @@ fn all_matches(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
 }
 
 /// `regexp_count(s, p[, start[, flags]])`.
-fn count(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
+fn count(a: &[Given], n: usize) -> Result<ArrayRef> {
     let s = texts(arg(a, 0)?)?;
     let p = texts(arg(a, 1)?)?;
     let start = a.get(2).map(ints).transpose()?;
     let f = a.get(3).map(texts).transpose()?;
-    let (s, p) = (s.as_string::<i32>(), p.as_string::<i32>());
-    let f = f.as_ref().map(|f| f.as_string::<i32>());
     let mut out = Int32Builder::with_capacity(n);
     let mut pats = Patterns::default();
     for i in 0..n {
-        let (Some(t), Some(pat), Some(fl), Some(st)) = (at(s, i), at(p, i), flag_at(f, i), int_at(&start, i, 1)) else {
+        let (Some(t), Some(pat), Some(fl), Some(st)) = (s.at(i), p.at(i), flag_at(&f, i), int_at(&start, i, 1)) else {
             out.append_null();
             continue;
         };
@@ -417,7 +448,7 @@ fn count(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
 
 /// `regexp_instr(s, p[, start[, n[, endoption[, flags[, subexpr]]]]])`: the position of the `n`-th match (or of its end, with
 /// endoption 1), or of its group `subexpr`; 0 where there is none.
-fn instr(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
+fn instr(a: &[Given], n: usize) -> Result<ArrayRef> {
     let s = texts(arg(a, 0)?)?;
     let p = texts(arg(a, 1)?)?;
     let start = a.get(2).map(ints).transpose()?;
@@ -425,15 +456,13 @@ fn instr(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
     let endo = a.get(4).map(ints).transpose()?;
     let f = a.get(5).map(texts).transpose()?;
     let sub = a.get(6).map(ints).transpose()?;
-    let (s, p) = (s.as_string::<i32>(), p.as_string::<i32>());
-    let f = f.as_ref().map(|f| f.as_string::<i32>());
     let mut out = Int32Builder::with_capacity(n);
     let mut pats = Patterns::default();
     for i in 0..n {
         let (Some(t), Some(pat), Some(fl), Some(st), Some(k), Some(en), Some(sb)) = (
-            at(s, i),
-            at(p, i),
-            flag_at(f, i),
+            s.at(i),
+            p.at(i),
+            flag_at(&f, i),
             int_at(&start, i, 1),
             int_at(&nth, i, 1),
             int_at(&endo, i, 0),
@@ -472,22 +501,20 @@ fn instr(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
 }
 
 /// `regexp_substr(s, p[, start[, n[, flags[, subexpr]]]])`: the text of the `n`-th match, or of its group `subexpr`; NULL where none.
-fn substr(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
+fn substr(a: &[Given], n: usize) -> Result<ArrayRef> {
     let s = texts(arg(a, 0)?)?;
     let p = texts(arg(a, 1)?)?;
     let start = a.get(2).map(ints).transpose()?;
     let nth = a.get(3).map(ints).transpose()?;
     let f = a.get(4).map(texts).transpose()?;
     let sub = a.get(5).map(ints).transpose()?;
-    let (s, p) = (s.as_string::<i32>(), p.as_string::<i32>());
-    let f = f.as_ref().map(|f| f.as_string::<i32>());
     let mut out = StringBuilder::with_capacity(n, 0);
     let mut pats = Patterns::default();
     for i in 0..n {
         let (Some(t), Some(pat), Some(fl), Some(st), Some(k), Some(sb)) = (
-            at(s, i),
-            at(p, i),
-            flag_at(f, i),
+            s.at(i),
+            p.at(i),
+            flag_at(&f, i),
             int_at(&start, i, 1),
             int_at(&nth, i, 1),
             int_at(&sub, i, 0),
@@ -575,30 +602,28 @@ enum Mode {
 
 /// `regexp_replace(s, p, r[, flags])`, `regexp_replace(s, p, r, start[, n[, flags]])`. Without a start the first match is
 /// replaced, or every one with `g`; with one, `n` is 1 when it isn't given, and 0 is every match. A text fourth argument is flags.
-fn replace(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
+fn replace(a: &[Given], n: usize) -> Result<ArrayRef> {
     let s = texts(arg(a, 0)?)?;
     let p = texts(arg(a, 1)?)?;
     let r = texts(arg(a, 2)?)?;
     // (a text fourth argument is flags in the four-argument form only: in the six-argument one it is an integer literal)
-    let four_text = a.len() == 4 && a.get(3).is_some_and(|c| matches!(c.data_type(), DataType::Utf8));
+    let four_text = a.len() == 4 && a.get(3).is_some_and(|c| matches!(c.column.data_type(), DataType::Utf8));
     let (start, nth, flags) = if four_text {
         (None, None, a.get(3).map(texts).transpose()?)
     } else {
         (a.get(3).map(ints).transpose()?, a.get(4).map(ints).transpose()?, a.get(5).map(texts).transpose()?)
     };
-    let (s, p, r) = (s.as_string::<i32>(), p.as_string::<i32>(), r.as_string::<i32>());
-    let flags = flags.as_ref().map(|f| f.as_string::<i32>());
     let mut out = StringBuilder::with_capacity(n, 0);
     let mut pats = Patterns::default();
     let mut parts = Vec::new();
     let mut buf = String::new();
     for i in 0..n {
-        let (Some(t), Some(pat), Some(rep)) = (at(s, i), at(p, i), at(r, i)) else {
+        let (Some(t), Some(pat), Some(rep)) = (s.at(i), p.at(i), r.at(i)) else {
             out.append_null();
             continue;
         };
         if four_text {
-            if let Some(c) = flags.and_then(|f| at(f, i)).and_then(|f| f.chars().next()).filter(char::is_ascii_digit) {
+            if let Some(c) = flags.as_ref().and_then(|f| f.at(i)).and_then(|f| f.chars().next()).filter(char::is_ascii_digit) {
                 return Err(refused(
                     "22023",
                     format!(
@@ -608,13 +633,13 @@ fn replace(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
                 ));
             }
         }
-        let Some(fl) = flag_at(flags, i) else {
+        let Some(fl) = flag_at(&flags, i) else {
             out.append_null();
             continue;
         };
         let st = match &start {
             None => None,
-            Some(v) => match v.get(i).copied().flatten() {
+            Some(v) => match v.at(i) {
                 Some(x) => Some(x),
                 None => {
                     out.append_null();
@@ -624,7 +649,7 @@ fn replace(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
         };
         let k = match &nth {
             None => None,
-            Some(v) => match v.get(i).copied().flatten() {
+            Some(v) => match v.at(i) {
                 Some(x) => Some(x),
                 None => {
                     out.append_null();
@@ -696,16 +721,14 @@ fn replace(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
 
 /// `regexp_split_to_array(s, p[, flags])`: the text between the matches. A match at the text's end, or one that doesn't end
 /// past the one before, cuts nothing: `regexp_split_to_array('hello', 'l*')` is `{h,e,o}`.
-fn split(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
+fn split(a: &[Given], n: usize) -> Result<ArrayRef> {
     let s = texts(arg(a, 0)?)?;
     let p = texts(arg(a, 1)?)?;
     let f = a.get(2).map(texts).transpose()?;
-    let (s, p) = (s.as_string::<i32>(), p.as_string::<i32>());
-    let f = f.as_ref().map(|f| f.as_string::<i32>());
     let mut out = ListBuilder::new(StringBuilder::new());
     let mut pats = Patterns::default();
     for i in 0..n {
-        let (Some(t), Some(pat), Some(fl)) = (at(s, i), at(p, i), flag_at(f, i)) else {
+        let (Some(t), Some(pat), Some(fl)) = (s.at(i), p.at(i), flag_at(&f, i)) else {
             out.append_null();
             continue;
         };
@@ -758,13 +781,17 @@ mod tests {
 
     /// Calls the function `name` over one column per argument, as the engine does (`invoke_with_args`).
     fn call(name: &str, cols: Vec<ArrayRef>) -> Result<ArrayRef> {
-        let f = functions().into_iter().find(|f| f.name() == name).ok_or_else(|| DataFusionError::Internal(format!("no {name}")))?;
         let n = cols.first().map_or(0, |c| c.len());
-        let types: Vec<DataType> = cols.iter().map(|c| c.data_type().clone()).collect();
+        called(name, cols.into_iter().map(ColumnarValue::Array).collect(), n)
+    }
+
+    fn called(name: &str, given: Vec<ColumnarValue>, n: usize) -> Result<ArrayRef> {
+        let f = functions().into_iter().find(|f| f.name() == name).ok_or_else(|| DataFusionError::Internal(format!("no {name}")))?;
+        let types: Vec<DataType> = given.iter().map(|c| c.data_type()).collect();
         let arg_fields: Vec<FieldRef> = types.iter().enumerate().map(|(i, t)| Arc::new(Field::new(format!("a{i}"), t.clone(), true))).collect();
         let ret = f.return_type(&types)?;
         let args = ScalarFunctionArgs {
-            args: cols.into_iter().map(ColumnarValue::Array).collect(),
+            args: given,
             arg_fields,
             number_rows: n,
             return_field: Arc::new(Field::new(name, ret, true)),
@@ -968,6 +995,26 @@ mod tests {
                 })
                 .collect();
             check(name, &args, want);
+        }
+    }
+
+    /// A literal stays one value, and a column of views is read as it is: the answers are the ones of whole columns of texts.
+    #[test]
+    fn a_literal_and_a_column_of_views_answer_as_columns_do() {
+        let said = |answer: Result<ArrayRef>| match answer {
+            Ok(a) => (0..a.len()).map(|i| json_at(&a, i).to_string()).collect::<Vec<_>>(),
+            Err(e) => vec![e.to_string(); 3],
+        };
+        for (name, args, _) in CASES {
+            let args: Vec<ArrayRef> = args.iter().map(|a| match a {
+                A::T(t) => Arc::new(StringArray::from(vec![*t; 3])) as ArrayRef,
+                A::I(i) => Arc::new(Int64Array::from(vec![*i; 3])),
+                A::N => Arc::new(StringArray::from(vec![None::<&str>; 3])),
+            }).collect();
+            let views = cast(&args[0], &DataType::Utf8View).unwrap();
+            let one = |a: &ArrayRef| ColumnarValue::Scalar(datafusion::common::ScalarValue::try_from_array(a, 0).unwrap());
+            let literals: Vec<ColumnarValue> = std::iter::once(ColumnarValue::Array(views)).chain(args[1..].iter().map(one)).collect();
+            assert_eq!(said(called(name, literals, 3)), said(call(name, args)), "{name}");
         }
     }
 

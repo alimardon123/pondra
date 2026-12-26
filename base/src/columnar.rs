@@ -1,6 +1,6 @@
 //! How a function of Pondra's over whole columns meets DataFusion: a body that gets every argument as an array of the rows'
-//! values and answers one (`function`: every Postgres function is made with it), and the one place that answers one value
-//! where every argument is one (`answered`).
+//! values and answers one (`function`: every Postgres function is made with it), the same where an argument that is one
+//! value stays one (`over_given`), and the one place that answers one value where every argument is one (`answered`).
 use datafusion::arrow::array::{new_empty_array, new_null_array, Array, ArrayRef, AsArray, StringArray, UInt32Array};
 use datafusion::arrow::compute::{cast, interleave, take};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type};
@@ -26,7 +26,22 @@ pub fn answered(args: ScalarFunctionArgs, column: impl FnOnce(ScalarFunctionArgs
 /// Each argument as a column of the call's rows (`number_rows`).
 pub fn arrays(args: &ScalarFunctionArgs) -> Result<Vec<ArrayRef>> { args.args.iter().map(|a| a.to_array(args.number_rows)).collect() }
 
-type Body = dyn Fn(&[ArrayRef], usize) -> Result<ArrayRef> + Send + Sync;
+/// An argument of a call: its rows' values, or the one value they all have (a literal), as a column of one row.
+pub struct Given {
+    pub column: ArrayRef,
+    pub one: bool,
+}
+
+/// Each argument as it was given, a literal once.
+fn given(args: &ScalarFunctionArgs) -> Result<Vec<Given>> {
+    let each = |a: &ColumnarValue| {
+        let one = matches!(a, ColumnarValue::Scalar(_));
+        Ok(Given { column: a.to_array(if one { 1 } else { args.number_rows })?, one })
+    };
+    args.args.iter().map(each).collect()
+}
+
+type Body = dyn Fn(&ScalarFunctionArgs) -> Result<ArrayRef> + Send + Sync;
 type Marks = dyn Fn(Field, &[FieldRef]) -> Field + Send + Sync;
 
 /// A function by its name, any arguments its signature takes; `returns` from the arguments' types.
@@ -63,7 +78,7 @@ impl ScalarUDFImpl for Whole {
         }))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let column = |args: ScalarFunctionArgs| (self.body)(&arrays(&args)?, args.number_rows);
+        let column = |args: ScalarFunctionArgs| (self.body)(&args);
         match self.signature.volatility {
             Volatility::Volatile => Ok(ColumnarValue::Array(column(args)?)), // (each row its own answer)
             _ => answered(args, column),
@@ -73,12 +88,17 @@ impl ScalarUDFImpl for Whole {
 
 /// A function over whole columns: `body` gets every argument as an array of the rows' values, and how many rows there are.
 pub fn function(name: &'static str, signature: Signature, returns: fn(&[DataType]) -> DataType, body: impl Fn(&[ArrayRef], usize) -> Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
-    ScalarUDF::new_from_impl(Whole { name, signature, returns, field: None, body: Arc::new(body) })
+    ScalarUDF::new_from_impl(Whole { name, signature, returns, field: None, body: Arc::new(move |args| body(&arrays(args)?, args.number_rows)) })
+}
+
+/// `function`, whose `body` gets each argument as it was given (`Given`): a pattern written once is read once.
+pub fn over_given(name: &'static str, signature: Signature, returns: fn(&[DataType]) -> DataType, body: impl Fn(&[Given], usize) -> Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
+    ScalarUDF::new_from_impl(Whole { name, signature, returns, field: None, body: Arc::new(move |args| body(&given(args)?, args.number_rows)) })
 }
 
 /// `function`, whose answers' field is `field` of the one it returns and the arguments' fields.
 pub fn with_field(name: &'static str, signature: Signature, returns: fn(&[DataType]) -> DataType, field: impl Fn(Field, &[FieldRef]) -> Field + Send + Sync + 'static, body: impl Fn(&[ArrayRef], usize) -> Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
-    ScalarUDF::new_from_impl(Whole { name, signature, returns, field: Some(Arc::new(field)), body: Arc::new(body) })
+    ScalarUDF::new_from_impl(Whole { name, signature, returns, field: Some(Arc::new(field)), body: Arc::new(move |args| body(&arrays(args)?, args.number_rows)) })
 }
 
 /// An argument as text (NULL where it is), whatever string or number type it came as.

@@ -150,14 +150,41 @@ fn spelled_days(text: &str) -> Result<i32, String> {
     i32::try_from(day).ok().filter(|_| (first..=last).contains(&day)).ok_or_else(|| words(Fail::Beyond, "date", text))
 }
 
+/// The microseconds since 1970 of the wall-clock time a timestamp's text writes, any zone after it checked and dropped: its
+/// own value, in one pass over the text. Digits past the microsecond are cut off, as Arrow's cast cuts them.
+#[inline]
+pub fn micros(text: &str) -> Result<i64, String> {
+    let b = text.as_bytes();
+    let plain = match b.split_first_chunk::<10>() {
+        Some((day, [])) => plain_day(day).map(|d| (d, 0)),
+        Some((day, [b' ' | b'T', clock @ ..])) => plain_day(day).zip(crate::time_text::plain(clock)),
+        _ => None,
+    };
+    plain.map_or_else(|| spelled_micros(text), |(day, clock)| Ok(i64::from(day) * DAY + clock))
+}
+
+fn spelled_micros(text: &str) -> Result<i64, String> {
+    // (a plain text with a zone after it: the clock alone)
+    match plain(text.as_bytes()).filter(|at| *at < text.len()).and_then(|at| text.get(..at)) {
+        Some(clock) => micros(clock),
+        None => spelled_wall(text).map(|(_, us)| us),
+    }
+}
+
+/// The wall-clock time that a timestamp's text of any form writes, with its fields as they were read.
+fn spelled_wall(text: &str) -> Result<(Parsed, i64), String> {
+    let p = parse(text, "timestamp")?;
+    let us = wall(&p).and_then(checked).map_err(|f| words(f, "timestamp", text))?;
+    Ok((p, us))
+}
+
 /// The same for a timestamp: the wall-clock time the text writes, the zone after it checked and dropped: `2024-01-05 10:30:15.5`.
 /// A date alone is its midnight to Arrow too.
 pub fn local(text: &str) -> Result<Cow<'_, str>, String> {
     if let Some(clock) = plain(text.as_bytes()).and_then(|zone_at| text.get(..zone_at)) {
         return Ok(Cow::Borrowed(clock));
     }
-    let p = parse(text, "timestamp")?;
-    let us = wall(&p).and_then(checked).map_err(|f| words(f, "timestamp", text))?;
+    let (p, us) = spelled_wall(text)?;
     Ok(Cow::Owned(stamp(us, p.nanos)))
 }
 
@@ -242,12 +269,12 @@ fn parse(text: &str, kind: &str) -> Result<Parsed, String> {
 /// The days since 1970-01-01 of `YYYY-MM-DD` and nothing after it, when it is a day of the years 1 to 9999.
 fn plain_day(b: &[u8]) -> Option<i32> {
     let &[y0, y1, y2, y3, b'-', m0, m1, b'-', d0, d1] = b else { return None };
-    let digits = [y0, y1, y2, y3, m0, m1, d0, d1].map(|d| d.wrapping_sub(b'0'));
-    if digits.iter().any(|d| *d > 9) {
-        return None;
-    }
-    let [y0, y1, y2, y3, m0, m1, d0, d1] = digits.map(i64::from);
-    let (year, month, day) = (y0 * 1000 + y1 * 100 + y2 * 10 + y3, m0 * 10 + m1, d0 * 10 + d1);
+    // (in steps written out: an array's `map` stays a call for each of its items in a build of many parts)
+    let two = |tens: u8, ones: u8| {
+        let (tens, ones) = (tens.wrapping_sub(b'0'), ones.wrapping_sub(b'0'));
+        (tens <= 9 && ones <= 9).then(|| i64::from(tens) * 10 + i64::from(ones))
+    };
+    let (year, month, day) = (two(y0, y1)? * 100 + two(y2, y3)?, two(m0, m1)?, two(d0, d1)?);
     let real = year > 0 && (1..=12).contains(&month) && day >= 1 && (day <= 28 || day <= days_in(year, month));
     real.then(|| days_from_civil(year, month, day) as i32)
 }
