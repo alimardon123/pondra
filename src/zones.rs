@@ -555,7 +555,8 @@ impl ScalarUDFImpl for Shift {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let x = args.args[0].to_array(args.number_rows)?;
         let DataType::Timestamp(unit, _) = x.data_type() else { return Err(DataFusionError::Internal(format!("{} takes a timestamp, not {}", self.name(), x.data_type()))) };
-        let mut shift = Shifted { rows: Rows::of(session(&self.session)?), unit: *unit, minus: self.minus, months: (0, Kept::new()) };
+        let one = matches!(args.args[1], ColumnarValue::Scalar(_));
+        let mut shift = Shifted { rows: Rows::of(session(&self.session)?), unit: *unit, minus: self.minus, months: one.then(Kept::new) };
         let counts = cast(&x, &DataType::Int64)?;
         let counts = counts.as_primitive::<Int64Type>();
         let moved: Int64Array = match &args.args[1] {
@@ -575,8 +576,8 @@ struct Shifted {
     rows: Rows,
     unit: TimeUnit,
     minus: bool,
-    /// The months moved by last, and where they take a day (counted from 1970).
-    months: (i32, Kept),
+    /// Where the interval's months take a day (counted from 1970). None where each row has an interval of its own.
+    months: Option<Kept>,
 }
 
 impl Shifted {
@@ -611,11 +612,11 @@ impl Shifted {
 
     /// The day `months` from `day`, or before it: a day past the month's last is its last.
     fn months_on(&mut self, day: i64, months: i32) -> i64 {
-        if self.months.0 != months {
-            self.months = (months, Kept::new());
-        }
         let by = if self.minus { -i64::from(months) } else { i64::from(months) };
-        self.months.1.get(day, |day| date_trunc::months_on(day, by))
+        match &mut self.months {
+            Some(kept) => kept.get(day, |day| date_trunc::months_on(day, by)),
+            None => date_trunc::months_on(day, by),
+        }
     }
 }
 
@@ -1433,7 +1434,7 @@ mod tests {
     fn a_day_is_added_on_the_clock_and_an_hour_is_a_span() {
         let at = |t: &str, months, days, hours: i64, minus| {
             let by = IntervalMonthDayNano::new(months, days, hours * 3_600_000_000_000);
-            let mut shift = Shifted { rows: Rows::of(zone("America/New_York")), unit: TimeUnit::Microsecond, minus, months: (0, Kept::new()) };
+            let mut shift = Shifted { rows: Rows::of(zone("America/New_York")), unit: TimeUnit::Microsecond, minus, months: Some(Kept::new()) };
             naive(shift.of(us(t), by).unwrap())
         };
         assert_eq!(at("2024-03-09 17:00:00", 0, 1, 0, false), "2024-03-10 16:00:00");
@@ -1461,7 +1462,7 @@ mod tests {
             }
             for (months, days, nanos, minus) in [(1, 0, 0, false), (13, 0, 0, true), (-3, 1, 0, false), (0, 1, 0, false), (0, -40, 3_600_000_000_001, true), (0, 0, -1, false), (0, 0, 1, true)] {
                 for (unit, each) in [(TimeUnit::Second, MICROS_PER_SEC), (TimeUnit::Millisecond, 1_000), (TimeUnit::Microsecond, 1)] {
-                    let mut shift = Shifted { rows: Rows::of(here), unit, minus, months: (0, Kept::new()) };
+                    let mut shift = Shifted { rows: Rows::of(here), unit, minus, months: Some(Kept::new()) };
                     for us in &moments {
                         let v = us.div_euclid(each);
                         let mut at = v * each;
@@ -1510,6 +1511,11 @@ mod tests {
                 }
                 let plan = ctx.sql(&format!("SELECT 1 FROM t WHERE {x}::DATE = DATE '2018-10-20'")).await.unwrap().into_optimized_plan().unwrap().display_indent().to_string();
                 assert!(!plan.contains("CAST") && !plan.contains("pondra_"), "{zone}: {plan}");
+                // (a day no constant is beside is a cast, which a join's filter passes over files by as the query runs)
+                for asked in [format!("SELECT 1 FROM t JOIN (VALUES (DATE '2018-10-20')) d (day) ON {x}::DATE = day"), format!("SELECT * FROM t ORDER BY {x}::DATE LIMIT 5")] {
+                    let plan = ctx.sql(&asked).await.unwrap().into_optimized_plan().unwrap().display_indent().to_string();
+                    assert!(plan.contains(" AS Date32)") && !plan.contains("pondra_"), "{zone}: {plan}");
+                }
                 let turned = text(format!("SELECT day, other, n FROM (SELECT {x}::DATE AS day, date_trunc('day', {x})::DATE AS other, count(*) AS n FROM t GROUP BY 1, 2) WHERE day <> other")).await;
                 assert!(!turned.contains("2018"), "{zone}: {turned}");
             }

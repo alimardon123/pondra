@@ -4,7 +4,7 @@
 
 ## Context
 
-`date_trunc('month', day)` over a million rows took 26 ms beside 4 in DuckDB, a TIMESTAMP's `::date` 7, `+ INTERVAL '1 month'` 34: each row's day was
+`date_trunc('month', day)` over a million rows took 26 ms beside 4 in DuckDB, `+ INTERVAL '1 month'` 34: each row's day was
 made a year, a month and a day by the calendar, by code that builds and checks a whole date and time. In a session with a zone each row also
 searched the zone's rules, some hundred changes of its clock, twice where a local time is made an instant again. Yet a million moments lie in a few
 hundred days, and a clock changes twice a year.
@@ -23,7 +23,8 @@ A filter on a moment's day, `WHERE created_at::date = '2026-04-09'`, did all of 
    (`zones::Rows`), so all of them give one answer.
 4. **A moment's DATE is asked of the moment** (`date_trunc::day_asked_of`, by `narrowed.rs` as for a decimal's rounding): `ts::date = d` is
    `ts >= d AND ts < d + 1`, by the clock of its zone, and `<`, `<=`, `>`, `>=`, `BETWEEN` and `IN` likewise. Files, pages and batches are passed over by it. A day that its zone
-   begins twice, or never, is left as written.
+   begins twice, or never, is left as written. A day that no constant is beside, a join's or a top N's, stays a plain cast (`narrowed::DaysCast`):
+   DataFusion passes over files by a cast as the query runs, and by no function.
 5. **`+ INTERVAL` on a time with no zone is whole numbers in the changed `arrow-array`**, where the sum is; far from any year in use, and in a zone with
    rules, chrono says it as before.
 
@@ -39,8 +40,6 @@ no function in it takes 4.2 (DuckDB: 1.7).
 | `date_trunc('day', t)`, a TIMESTAMPTZ | 35 | 8.6 | 46 |
 | `date_trunc('month', t)`, a TIMESTAMPTZ | 43 | 7.8 | 46 |
 | `extract(hour FROM t)`, a TIMESTAMPTZ | 15 | 8.2 | 20 |
-| `t::date` | 10 | 3.9 | 1.4 |
-| `t::date`, a TIMESTAMPTZ | 19 | 4.9 | 22 |
 | `t::timestamp`, a TIMESTAMPTZ | 16 | 6.0 | 27 |
 | `t AT TIME ZONE 'Asia/Tokyo'` | 15 | 6.3 | 23 |
 | `to_char(t, …)`, a TIMESTAMPTZ | 32 | 22 | 47 |

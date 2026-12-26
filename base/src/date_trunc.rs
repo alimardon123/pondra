@@ -307,9 +307,16 @@ fn days_of<T: ArrowTimestampType>(x: &ArrayRef, zone: Option<&str>) -> Result<Ar
     let days: Vec<i32> = match zone.filter(|z| !is_utc(z)) {
         Some(zone) => {
             let mut clock = Clock::of(zone.parse()?);
-            let second = |at: i64| at.div_euclid(each);
-            // (every moment a unit this small counts is in the calendar)
-            a.values().iter().map(|at| (second(*at) + clock.at(second(*at)).unwrap_or_default()).div_euclid(DAY) as i32).collect()
+            let mut day = |at: i64| {
+                let second = at.div_euclid(each);
+                Some((second + clock.at(second)?).div_euclid(DAY) as i32)
+            };
+            let days: Vec<Option<i32>> = a.values().iter().map(|at| day(*at)).collect();
+            // (a moment past the calendar's years, which end at 262142, has no local time; what lies under a NULL may be one)
+            if days.contains(&None) && a.iter().flatten().any(|at| day(at).is_none()) {
+                return Err(refused("22008", "timestamp out of range"));
+            }
+            days.into_iter().map(Option::unwrap_or_default).collect()
         }
         None => a.values().iter().map(|at| at.div_euclid(const { DAY * per_second(T::UNIT) }) as i32).collect(),
     };

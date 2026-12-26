@@ -14,10 +14,11 @@
 //!   so a file whose timestamps went from 22:00 to 01:00 of the next day was skipped for `ts::time > '23:00'`, and rows in
 //!   the order of a timestamp were taken for sorted by its time.
 //! - A timestamp's DATE is asked of the timestamp too: `ts::date = '2026-04-09'` is `ts >= '2026-04-09' AND ts < '2026-04-10'`, by the
-//!   clock of its zone, so files, pages and batches are passed over by it, and no row's day is worked out.
+//!   clock of its zone, so files, pages and batches are passed over by it, and no row's day is worked out. A day beside anything but a
+//!   constant (a join's, a top N's, a subquery's) is a plain cast again (`DaysCast`): files are passed over by a cast, not by a function.
 use crate::file_numbers::units;
 use pondra_base::columnar::answered;
-use pondra_base::date_trunc::{day_asked_of, is_day_of, is_utc};
+use pondra_base::date_trunc::{day_asked_of, is_day_of};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, Float32Type, Float64Type};
@@ -27,8 +28,8 @@ use datafusion::logical_expr::expr::{Cast, TryCast};
 use datafusion::logical_expr::interval_arithmetic::Interval;
 use datafusion::logical_expr::preimage::PreimageResult;
 use datafusion::logical_expr::simplify::SimplifyContext;
-use datafusion::logical_expr::sort_properties::{ExprProperties, SortProperties};
-use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::prelude::SessionContext;
 use std::cell::RefCell;
 use std::fmt::Write;
@@ -52,6 +53,28 @@ pub fn register(ctx: &SessionContext) {
 
 /// The powers of ten a DOUBLE holds exactly.
 const TENS: [f64; 23] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22];
+
+/// A moment's day that no constant was beside, as the cast it was written as: DataFusion skips files and row groups by
+/// `CAST(ts AS DATE) = 5`, which a join's or a top N's filter asks as the query runs, and by no function. (After the simplifier, which
+/// asked the constants' of the moment itself.)
+#[derive(Debug)]
+pub(crate) struct DaysCast;
+
+impl OptimizerRule for DaysCast {
+    fn name(&self) -> &str { "pondra_days_cast" }
+    fn apply_order(&self) -> Option<ApplyOrder> { Some(ApplyOrder::BottomUp) }
+    fn rewrite(&self, plan: LogicalPlan, _: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+        crate::optimize::rewrite_typed(plan, |e| day_of(e).is_some(), |e, _| day_of(e))
+    }
+}
+
+/// The cast that `e`, a `pondra_narrowed` to a DATE, came from (`rounded`).
+fn day_of(e: &Expr) -> Option<Expr> {
+    let Expr::ScalarFunction(f) = e else { return None };
+    let ([x, Expr::Literal(ScalarValue::Date32(None), _)], Some(narrowed)) = (&f.args[..], f.func.inner().downcast_ref::<Narrowed>()) else { return None };
+    let x = Box::new(x.clone());
+    Some(if narrowed.lenient { Expr::TryCast(TryCast::new(x, DataType::Date32)) } else { Expr::Cast(Cast::new(x, DataType::Date32)) })
+}
 
 /// Whether Arrow's cast of a `from` to a `to` gives another value than the text does: a decimal to a float it may miss the float
 /// nearest to (it is right where both the digits and the power of ten they are divided by are exact, and, for a REAL, their
@@ -268,13 +291,6 @@ impl ScalarUDFImpl for Narrowed {
         // (the second argument is one value, only its type is read: a column of rows is never made of it)
         let args = ScalarFunctionArgs { args: args.args.into_iter().take(1).collect(), ..args };
         answered(args, |a| crate::leaves::cast_as(&a.args[0].to_array(a.number_rows)?, &to, self.lenient))
-    }
-
-    /// A moment's DATEs are in its order, but by a clock that goes back past midnight.
-    fn output_ordering(&self, input: &[ExprProperties]) -> Result<SortProperties> {
-        let Some((x, to)) = input.first().zip(input.get(1)) else { return Ok(SortProperties::Unordered) };
-        let steady = matches!(x.range.data_type(), DataType::Timestamp(_, zone) if zone.as_deref().is_none_or(is_utc));
-        Ok(if steady && to.range.data_type() == DataType::Date32 { x.sort_properties } else { SortProperties::Unordered })
     }
 
     /// The values that round to `lit`, from the first up to (not with) the one after the last: half a unit to each side, a

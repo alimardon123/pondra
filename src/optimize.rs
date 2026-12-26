@@ -177,6 +177,7 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let shared = rules.iter().position(|r| r.name() == "common_sub_expression_eliminate").unwrap_or(0);
     rules.insert(shared, Arc::new(crate::checked::SharedArguments)); // (before it: it takes a value two FILTERs share into a projection, for every row)
     rules.push(Arc::new(ScaledLiterals)); // (after the simplifier folds a literal's cast)
+    rules.push(Arc::new(crate::narrowed::DaysCast)); // (after the simplifier, which asks a constant day of the moment itself)
     rules.push(Arc::new(MapKeys)); // (after the simplifier, which makes one read of two)
     rules.push(Arc::new(crate::zeros_in::ZerosIn)); // (after the simplifier, which makes ORed `=`s of a column one IN list)
     rules.push(Arc::new(crate::multiply::Products)); // (a DECIMAL product in native integers when its values are small)
