@@ -268,6 +268,8 @@ impl SqlToRel<'_> {
                     find_aggregate_exprs(std::iter::once(*select_expr)).is_empty()
                 })
                 .cloned()
+                // (HAVING, ORDER BY and QUALIFY name a group by its expression, as with GROUP BY 1)
+                .map(Expr::unalias)
                 .collect()
         };
 
