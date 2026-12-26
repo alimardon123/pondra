@@ -19,18 +19,20 @@ pub(crate) fn pass() -> crate::passes::Pass {
 pub(crate) fn body(sql: &str) -> Cow<'_, str> { crate::text::folded(sql).map_or(Cow::Borrowed(sql), Cow::Owned) }
 
 /// `stmts`, `sql`'s parse, with their names in lower case. Whether that says anything the planner would have read otherwise. (A
-/// definition keeps the text it was written with but for those: a view's and a macro's is read by `body`.)
+/// definition keeps the text it was written with but for those: a view's and a macro's is read by `body`. A materialized view's
+/// query is a statement, run as it was made.)
 pub(crate) fn read(sql: &str, stmts: &mut [Statement]) -> bool {
     let Some(lower) = crate::text::folded(sql) else { return false };
     let mut changed = fold(stmts);
     let Ok(lower) = crate::parsed::pondra(&lower) else { return changed };
     for (stmt, mut read) in stmts.iter_mut().zip(lower) {
         match stmt {
-            Statement::CreateTable(_) => {
+            Statement::CreateView(v) if !v.materialized => continue,
+            Statement::CreateTable(_) | Statement::CreateView(_) => {
                 changed |= crate::headings::made(std::slice::from_mut(stmt)); // (its columns are headed as they were written)
                 crate::headings::kept(stmt, &mut read);
             }
-            Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) | Statement::Explain { .. } => {}
+            Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) | Statement::Explain { .. } | Statement::Prepare { .. } | Statement::Declare { .. } => {}
             _ => continue,
         }
         *stmt = read;
@@ -197,7 +199,9 @@ mod tests {
             ("SELECT * EXCLUDE (X) FROM Tab", (true, "SELECT * EXCLUDE (x) FROM tab")),
             ("CREATE TABLE T AS SELECT Sum(X), Y FROM U", (true, "CREATE TABLE t AS SELECT sum(x) AS \"Sum(X)\", y FROM u")),
             ("CREATE VIEW V AS SELECT X FROM T", (false, "CREATE VIEW V AS SELECT X FROM T")),
-            ("CREATE MATERIALIZED VIEW V AS SELECT * EXCLUDE (X) FROM T", (true, "CREATE MATERIALIZED VIEW V AS SELECT * EXCLUDE (x) FROM T")),
+            ("CREATE MATERIALIZED VIEW V AS SELECT * EXCLUDE (X) FROM T", (true, "CREATE MATERIALIZED VIEW v AS SELECT * EXCLUDE (x) FROM t")),
+            ("CREATE MATERIALIZED VIEW V AS SELECT A, Sum(X) FROM T GROUP BY A", (true, "CREATE MATERIALIZED VIEW v AS SELECT a, sum(x) AS \"Sum(X)\" FROM t GROUP BY a")),
+            ("PREPARE P AS SELECT A FROM T", (false, "PREPARE p AS SELECT a FROM t")),
         ] {
             let mut stmts = crate::parsed::pondra(sql).unwrap();
             let changed = super::read(sql, &mut stmts);
