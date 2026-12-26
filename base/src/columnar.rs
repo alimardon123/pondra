@@ -71,6 +71,9 @@ impl ScalarUDFImpl for Whole {
     }
 }
 
+/// The name of a function `function` made (`None` for any other), by its own type: a name another function gives is no match.
+pub fn name_of(f: &ScalarUDF) -> Option<&'static str> { f.inner().downcast_ref::<Whole>().map(|w| w.name) }
+
 /// A function over whole columns: `body` gets every argument as an array of the rows' values, and how many rows there are.
 pub fn function(name: &'static str, signature: Signature, returns: fn(&[DataType]) -> DataType, body: impl Fn(&[ArrayRef], usize) -> Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
     ScalarUDF::new_from_impl(Whole { name, signature, returns, field: None, body: Arc::new(body) })
