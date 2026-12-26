@@ -159,6 +159,7 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     rules.insert(at, Arc::new(NullsDropped)); // (first: the joins it makes inner are the order's too)
     let grouped = rules.iter().position(|r| r.name() == "group_only_joined").map_or(rules.len(), |i| i + 1);
     rules.insert(grouped, Arc::new(crate::eager::Eager)); // (after the join order: it groups the big table first)
+    rules.insert(grouped, Arc::new(crate::another_value::AnotherValue::default())); // (after it too: by how big each side is)
     let marked = rules.iter().position(|r| r.name() == "decorrelate_predicate_subquery").unwrap_or(0);
     rules.insert(marked, Arc::new(SubqueriesMarked)); // (before DataFusion's own marks for a WHERE, and before its scalar subqueries become joins: it makes one)
     rules.insert(0, Arc::new(InListOfRows)); // (before DataFusion's simplifier meets two lists of one column)
@@ -3489,8 +3490,8 @@ impl Equal {
 /// the catalog knows one (by column name: a name is unique within one table, and an input holding
 /// more than one table is left without bounds).
 #[derive(Clone, Default)]
-struct Size {
-    rows: u64,
+pub(crate) struct Size {
+    pub(crate) rows: u64,
     distinct: std::collections::HashMap<String, u64>,
     spans: std::collections::HashMap<String, (f64, f64)>, // (a table's columns' least and greatest values, as numbers: for its filters)
     learned: bool, // (its rows are a share of its table a run measured: learned.rs)
@@ -3535,7 +3536,8 @@ impl Size {
         }
     }
 
-    fn of(&self, e: &Expr) -> Option<u64> {
+    /// How many values `e` may hold.
+    pub(crate) fn of(&self, e: &Expr) -> Option<u64> {
         match e {
             Expr::Column(c) => self.distinct.get(&c.name).copied(),
             Expr::Alias(a) => self.of(&a.expr),
@@ -3916,7 +3918,7 @@ fn learned_share(_: &datafusion::common::TableReference, _: &Expr) -> Option<f64
 /// How big a join input is, as well as anything here can say: a table's own count from the
 /// catalog, scaled by the filters above it (`kept`), and the column bounds that came with it.
 /// `None` where nothing knows — then the joins are left in the order the query wrote them.
-fn size(plan: &LogicalPlan) -> Option<Size> {
+pub(crate) fn size(plan: &LogicalPlan) -> Option<Size> {
     let groups = |s: &Size| s.cut((s.rows as f64).sqrt().ceil() as u64); // (a grouping's rows: unknowable, but far fewer)
     let rows = |n: u64| Size { rows: n, ..Default::default() };
     Some(match plan {
@@ -4899,6 +4901,15 @@ mod tests {
         // (a LIMIT's rows are counted as what it says, over a sort that took it in too)
         for sql in ["SELECT i_item FROM items LIMIT 7", "SELECT i_item FROM items ORDER BY i_price LIMIT 7"] {
             assert_eq!(size(&ctx.sql(sql).await?.into_optimized_plan()?).map(|s| s.rows), Some(7), "{sql}");
+        }
+        // (`another_value`: an order's nine sales are grouped to two values, where every order is asked for; a year's orders are looked
+        // up, and so are the returns, one a key)
+        for (asked, keyed, is) in [("sales a", "a.s_order", true), ("(SELECT * FROM orders WHERE o_year = 3) a", "a.o_order", false)] {
+            let plan = |of: &str| format!("SELECT count(*) FROM {asked} WHERE EXISTS (SELECT 1 FROM {of} AND {keyed} <> 0)");
+            for (sql, is) in [(plan(&format!("sales b WHERE b.s_order = {keyed} AND b.s_item <> {keyed} + 1")), is), (plan(&format!("returns WHERE r_order = {keyed} AND r_item <> {keyed} + 1")), false)] {
+                let text = ctx.sql(&sql).await?.into_optimized_plan()?.display_indent().to_string();
+                assert_eq!(text.contains("__least_value"), is, "{sql}: {text}");
+            }
         }
         Ok(())
     }
