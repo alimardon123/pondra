@@ -92,5 +92,16 @@ SELECT a, GROUPING(a), count(*), sum(m) FROM sales WHERE x < 20 GROUP BY ROLLUP 
 NULL 0 132 16793
 NULL 1 923 115877.5
 
+# A key given twice is one key, in a query that another reads too (which refused it), and in a view (`node.rs`).
+query II
+SELECT count(*), sum(n) FROM (SELECT a, count(*) AS n FROM sales GROUP BY a, a, sales.a) q
+----
+6 150000
+
+query I
+SELECT count(*) FROM (SELECT a FROM sales GROUP BY (a, a)) q
+----
+6
+
 statement ok
 DROP TABLE sales

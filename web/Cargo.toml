@@ -40,12 +40,12 @@ codegen-units = 1
 
 # The program's own changes to these crates (../Cargo.toml says why; tools/crates.py holds the two lists equal).
 [patch.crates-io]
-arrow-array = { git = "https://github.com/alimardon123/pondra", rev = "fd79658032b814826205947b33461f923b39cfe2" }
-arrow-schema = { git = "https://github.com/alimardon123/pondra", rev = "fd79658032b814826205947b33461f923b39cfe2" }
-crc-fast = { git = "https://github.com/alimardon123/pondra", rev = "fd79658032b814826205947b33461f923b39cfe2" }
-datafusion-common = { git = "https://github.com/alimardon123/pondra", rev = "fd79658032b814826205947b33461f923b39cfe2" }
-datafusion-expr = { git = "https://github.com/alimardon123/pondra", rev = "fd79658032b814826205947b33461f923b39cfe2" }
-datafusion-functions-aggregate-common = { git = "https://github.com/alimardon123/pondra", rev = "fd79658032b814826205947b33461f923b39cfe2" }
-datafusion-physical-plan = { git = "https://github.com/alimardon123/pondra", rev = "fd79658032b814826205947b33461f923b39cfe2" }
-datafusion-sql = { git = "https://github.com/alimardon123/pondra", rev = "fd79658032b814826205947b33461f923b39cfe2" }
-sqlparser = { git = "https://github.com/alimardon123/pondra", rev = "fd79658032b814826205947b33461f923b39cfe2" }
+arrow-array = { git = "https://github.com/alimardon123/pondra", rev = "245b71042ab386dfd8b62d8862beb6b5c7a376d7" }
+arrow-schema = { git = "https://github.com/alimardon123/pondra", rev = "245b71042ab386dfd8b62d8862beb6b5c7a376d7" }
+crc-fast = { git = "https://github.com/alimardon123/pondra", rev = "245b71042ab386dfd8b62d8862beb6b5c7a376d7" }
+datafusion-common = { git = "https://github.com/alimardon123/pondra", rev = "245b71042ab386dfd8b62d8862beb6b5c7a376d7" }
+datafusion-expr = { git = "https://github.com/alimardon123/pondra", rev = "245b71042ab386dfd8b62d8862beb6b5c7a376d7" }
+datafusion-functions-aggregate-common = { git = "https://github.com/alimardon123/pondra", rev = "245b71042ab386dfd8b62d8862beb6b5c7a376d7" }
+datafusion-physical-plan = { git = "https://github.com/alimardon123/pondra", rev = "245b71042ab386dfd8b62d8862beb6b5c7a376d7" }
+datafusion-sql = { git = "https://github.com/alimardon123/pondra", rev = "245b71042ab386dfd8b62d8862beb6b5c7a376d7" }
+sqlparser = { git = "https://github.com/alimardon123/pondra", rev = "245b71042ab386dfd8b62d8862beb6b5c7a376d7" }
