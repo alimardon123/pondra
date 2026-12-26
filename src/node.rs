@@ -9874,8 +9874,11 @@ mod tests {
             ] {
                 run_sql(&app, &node, sql).await.unwrap();
             }
+            const NESTED: &str = "SELECT [1, NULL, 3] AS l, ['a', 'b, c', ''] AS t, {'x': 1, 'y': 'z'} AS s, MAP {'a': 1} AS m, [b] AS b, [iv] AS i, [ip] AS ip, NULL::INT[] AS n FROM c WHERE k = 1";
+            const NESTED_CSV: &str = "l,t,s,m,b,i,ip,n\n\"[1, NULL, 3]\",\"[a, 'b, c', '']\",\"{'x': 1, 'y': z}\",{a=1},['\\\\x00ff'],['1 mon 2 days 00:00:03'],[10.0.0.1],\n";
+            const FAR: &str = "SELECT '294276-12-31'::DATE AS d, ['294276-12-31'::DATE, '2024-01-02'::DATE] AS l";
             // (the file's query, its name and its options, and the file's bytes)
-            let copies: [(&str, &str, &str, &str); 7] = [
+            let copies: [(&str, &str, &str, &str); 11] = [
                 ("SELECT k, s, b, ip FROM c ORDER BY k", "a.csv", "", "k,s,b,ip\n1,\"a,b\",\\x00ff,10.0.0.1\n2,\"\",\\x,::3\n3,,,\n"),
                 ("SELECT k, s, b, ip, d FROM c ORDER BY k", "a.json", "", "{\"k\":1,\"s\":\"a,b\",\"b\":\"\\\\x00ff\",\"ip\":\"10.0.0.1\",\"d\":\"NaN\"}\n{\"k\":2,\"s\":\"\",\"b\":\"\\\\x\",\"ip\":\"::3\",\"d\":\"-Infinity\"}\n{\"k\":3,\"d\":1.5}\n"),
                 ("SELECT MAP {1: 'x', 2: NULL} AS m", "m.json", "", "{\"m\":{\"1\":\"x\",\"2\":null}}\n"),
@@ -9883,6 +9886,12 @@ mod tests {
                 ("SELECT k, s FROM c WHERE k = 9", "n.csv", "", "k,s\n"),
                 ("SELECT s FROM c WHERE k = 3", "o.csv", "", "s\n\"\"\n"),
                 ("SELECT k, b, ip FROM c WHERE k = 1", "q.csv", "(QUOTE_STYLE 'Always')", "\"k\",\"b\",\"ip\"\n\"1\",\"\\x00ff\",\"10.0.0.1\"\n"),
+                // (a list, a struct and a map in a CSV are the text a cast makes of them)
+                (NESTED, "l.csv", "", NESTED_CSV),
+                (NESTED, "l2.csv", "(QUOTE_STYLE 'Necessary')", NESTED_CSV),
+                // (a day past the calendar Arrow's writers know is SQL's text of it, in a list too, never their error's words)
+                (FAR, "f.csv", "", "d,l\n294276-12-31,\"[294276-12-31, 2024-01-02]\"\n"),
+                (FAR, "f.json", "", "{\"d\":\"294276-12-31\",\"l\":[\"294276-12-31\",\"2024-01-02\"]}\n"),
             ];
             for (query, file, options, bytes) in copies {
                 let sql = format!("COPY ({query}) TO '{at}/{file}' {options}");
@@ -9927,6 +9936,12 @@ mod tests {
                 crate::ext::scope(true, run_sql(&app, &node, &format!("COPY INTO {table} FROM '{at}/back.{f}'"))).await.unwrap();
                 assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM {table} x JOIN c ON x.k = c.k WHERE x.b = c.b AND x.ip = c.ip")).await.unwrap(), "2", "{f}");
             }
+            // (and a CSV's lists read back as the lists, a far day as the day)
+            run_sql(&app, &node, "CREATE TABLE back_lists (l INT[], t TEXT[], d DATE)").await.unwrap();
+            let rows = "SELECT [1, NULL, 3]::INT[] AS l, ['a', 'b, c', '', NULL] AS t, '294276-12-31'::DATE AS d";
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY ({rows}) TO '{at}/lists.csv'"))).await.unwrap();
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY INTO back_lists FROM '{at}/lists.csv'"))).await.unwrap();
+            assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM back_lists b JOIN ({rows}) r ON b.l = r.l AND b.t = r.t AND b.d = r.d")).await.unwrap(), "1");
             assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT d FROM read_json('{at}/a.json', columns => {{'k': 'INT', 'd': 'DOUBLE'}}) ORDER BY k"))).await.unwrap(), "NaN\n-inf\n1.5");
             std::fs::remove_dir_all(&at).ok();
             marks.abort();

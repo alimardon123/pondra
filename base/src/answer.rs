@@ -723,28 +723,34 @@ pub fn json<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>) -> Result<Ve
 pub struct Shown {
     show_of: Option<ShowOf>,
     marked: Option<fn(&Field) -> Option<Field>>,
+    text: Option<TextOf>,
 }
 
 type ShowOf = fn(&Field) -> Option<fn(&ArrayRef) -> anyhow::Result<ArrayRef>>;
+/// A column's values as SQL's cast to text writes them (`casts::texts`).
+type TextOf = fn(&ArrayRef) -> datafusion::common::Result<ArrayRef>;
 
 impl crate::registry::Section for Shown {
     const NAME: &'static str = "text answers";
 }
 
 impl Shown {
-    pub fn set(&mut self, show_of: ShowOf, marked: fn(&Field) -> Option<Field>) { *self = Shown { show_of: Some(show_of), marked: Some(marked) } }
+    pub fn set(&mut self, show_of: ShowOf, marked: fn(&Field) -> Option<Field>, text: TextOf) { *self = Shown { show_of: Some(show_of), marked: Some(marked), text: Some(text) } }
 }
 
 /// `b` as a text answer writes it (`Shown`): each column of a type whose storage isn't text as its text, but for one a JSON
-/// answer (`json`) writes as JSON itself, a struct marked as one (FILE's object); and each address and interval inside a list,
-/// a struct or a map as its text (`interval_math::spans_as_text`). A batch with none, nearly every one, is as it was.
+/// answer (`json`) writes as JSON itself, a struct marked as one (FILE's object); each address and interval inside a list,
+/// a struct or a map as its text (`interval_math::spans_as_text`); a list, a struct or a map in a CSV, which has no such value,
+/// as a cast to text writes it; and so the days of a column that holds one past the calendar Arrow's writers know (`far`).
+/// A batch with none, nearly every one, is as it was.
 pub fn as_text(b: &RecordBatch, json: bool) -> Result<std::borrow::Cow<'_, RecordBatch>> {
     use crate::interval_math::{holds_spans, spans_as_text};
     use std::borrow::Cow;
-    let registered = crate::registry::get().find::<Shown>().and_then(|s| s.show_of);
+    let (registered, text) = crate::registry::get().find::<Shown>().map_or((None, None), |s| (s.show_of, s.text));
     let object = |f: &Field| f.data_type().is_nested() && f.metadata().contains_key(crate::type_names::MARK);
     let show_of = |f: &Field| registered.and_then(|of| of(f)).filter(|_| !(json && object(f)));
-    if !b.schema_ref().fields().iter().any(|f| holds_spans(f.data_type()) || show_of(f).is_some()) {
+    let own = |f: &Field, c: &ArrayRef| holds_spans(f.data_type()) || show_of(f).is_some() || text.is_some() && (!json && f.data_type().is_nested() || far(c));
+    if !b.schema_ref().fields().iter().zip(b.columns()).any(|(f, c)| own(f, c)) {
         return Ok(Cow::Borrowed(b));
     }
     let (mut fields, mut columns) = (vec![], vec![]);
@@ -753,12 +759,42 @@ pub fn as_text(b: &RecordBatch, json: bool) -> Result<std::borrow::Cow<'_, Recor
             Some(show) => (Field::new(f.name(), DataType::Utf8, f.is_nullable()), show(c)?),
             None => (f.as_ref().clone(), c.clone()),
         };
-        let c = spans_as_text(&c)?;
+        let c = match (spans_as_text(&c)?, text) {
+            (c, Some(text)) if !json && c.data_type().is_nested() => text(&c)?,
+            (c, Some(text)) if far(&c) => days_as_text(&c, text)?,
+            (c, _) => c,
+        };
         fields.push(field.with_data_type(c.data_type().clone()));
         columns.push(c);
     }
     let schema = Arc::new(Schema::new_with_metadata(fields, b.schema_ref().metadata().clone()));
     Ok(Cow::Owned(RecordBatch::try_new_with_options(schema, columns, &datafusion::arrow::array::RecordBatchOptions::new().with_row_count(Some(b.num_rows())))?))
+}
+
+/// Whether a column holds a date, at any depth, that Arrow's formatter doesn't know, past the year 262142 or before -262143: a
+/// CSV failed on one, and a JSON answer held the failure's words in its place.
+fn far(c: &ArrayRef) -> bool {
+    use datafusion::arrow::array::{Array, ArrayData};
+    use datafusion::arrow::temporal_conversions::date32_to_datetime;
+    fn inside(d: &ArrayData) -> bool {
+        match d.data_type() {
+            DataType::Date32 => {
+                let days = &d.buffer::<i32>(0)[..d.len()];
+                [days.iter().min(), days.iter().max()].into_iter().flatten().any(|v| date32_to_datetime(*v).is_none())
+            }
+            _ => d.child_data().iter().any(inside),
+        }
+    }
+    crate::nested::holds(c.data_type(), &|t| t == &DataType::Date32) && inside(&c.to_data())
+}
+
+/// `c` with each date in it, at any depth, as its `text`.
+fn days_as_text(c: &ArrayRef, text: TextOf) -> datafusion::common::Result<ArrayRef> {
+    if c.data_type() == &DataType::Date32 {
+        return text(c);
+    }
+    let to = crate::nested::retyped(c.data_type(), &|t| (t == &DataType::Date32).then_some(DataType::Utf8));
+    crate::nested::rebuilt(c, &to, &|c, _| days_as_text(c, text))
 }
 
 /// arrow-json's writer as every answer's JSON is written: a NULL as `null` (`nulls`) or left out, and a map's every entry
@@ -958,7 +994,8 @@ enum Cells<'a> {
 }
 
 /// `b`'s rows as CSV lines, added to `out`, its names' line first where `header`: as arrow-csv writes them, but for an empty string,
-/// which is `""` as Postgres writes it (a NULL is nothing, so the two were one), and bytes (`csv_columns`).
+/// which is `""` as Postgres writes it (a NULL is nothing, so the two were one), bytes, and lists, structs and maps, which it
+/// refuses (`csv_columns`).
 pub fn csv_rows(b: &RecordBatch, delimiter: u8, header: bool, out: &mut Vec<u8>) -> Result<()> {
     use datafusion::arrow::array::{Array, AsArray};
     use datafusion::arrow::error::ArrowError;
