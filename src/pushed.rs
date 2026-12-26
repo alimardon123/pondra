@@ -228,7 +228,7 @@ pub(crate) fn matched(l: Expr, r: Expr, strict: bool) -> Expr {
 fn one_row(plan: &LogicalPlan) -> bool { matches!(plan, LogicalPlan::EmptyRelation(e) if e.produce_one_row && e.schema.fields().is_empty()) }
 
 /// Whether two types hold one value alike, so a value of one is the other's key: `Some(whether every value of `from` fits)`.
-fn holds(from: &DataType, to: &DataType) -> Option<bool> {
+pub(crate) fn holds(from: &DataType, to: &DataType) -> Option<bool> {
     use DataType::*;
     let width = |t: &DataType| match t {
         Int8 => Some(1),
@@ -723,8 +723,8 @@ impl<'a> Rows<'a> {
         };
         let (skip, fetch) = (l.get_skip_type()?, l.get_fetch_type()?);
         let one = matches!(skip, SkipType::Literal(0)) && matches!(fetch, FetchType::Literal(n) if n.is_none_or(|n| n > 0));
-        if p.empty.is_some() && one {
-            return Ok(Some(p));
+        if one && (p.empty.is_some() || crate::one_row::single(&l.input)) {
+            return Ok(Some(p)); // (one row, or none)
         }
         let p = self.with(self.whole(p)?, &need)?;
         let skip = match (&l.skip, skip) {

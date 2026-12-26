@@ -292,8 +292,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    table with NULLs in a UNIQUE column. `kept` puts their keys right, from the lowest node up: in
    each relation of a FROM as it is planned (`Relations`: the columns allowed beside a GROUP BY, a window's frame), and
    before each optimizer rule that reads keys (`ByKeys`), since the rules between make nodes anew. A new DataFusion rule
-   that reads `functional_dependencies()` goes in `BY_KEYS`; a rule of ours that does (`one_row.rs`, by `max_rows`) runs
-   where they were just put right. `cargo test --lib true_keys::`, tests/forms/true_keys.slt
+   that reads `functional_dependencies()` goes in `BY_KEYS`; a rule of ours that does (`one_row::by_key`) runs
+   where they were just put right. A lake's table tells its PRIMARY KEY at its name in the FROM, which a step made anew
+   from the one below it doesn't: values are put into the steps that read them alone (`bound.rs`), not by DataFusion's
+   `with_param_values`. `cargo test --lib true_keys::`, `a_parameter_makes_only_the_steps_over_it_anew`,
+   tests/forms/true_keys.slt, tests/forms/subqueries_by_key.slt
 522. **Rows are in the order their plan says** (`true_orders.rs`). A physical step says which of its columns hold one
    value, are equal or in order, and `EnsureRequirements` leaves out the sorts that makes needless. Three steps say too
    much: a GROUP BY of several GROUPING SETS (its input's word, though it leaves columns NULL), an outer join (of the

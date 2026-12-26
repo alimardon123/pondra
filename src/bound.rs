@@ -1,0 +1,102 @@
+//! A statement's parameters put into its plan: each placeholder (`$1`) the value its door was sent, before the analyzer sees
+//! the plan, so its types and casts are worked out as for the same value written in the text (`routines::typed` makes each
+//! one that constant).
+//!
+//! Only the steps that read one are made anew, and those over them. DataFusion's `with_param_values` makes every step of the
+//! plan anew, from the step below it, and a table's name (`FROM customers c`) then told its key no longer
+//! (`true_keys::Relations`): `(SELECT c.name FROM customers c WHERE c.id = o.customer)` grouped the whole table in a prepared
+//! statement alone, for a `$1` that stood outside it.
+use crate::engine::Params;
+use crate::optimize::{any_expr, expr_up, inputs_mapped, named_exprs, subqueries_mapped};
+use datafusion::common::tree_node::Transformed;
+use datafusion::common::Result;
+use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder};
+use datafusion::scalar::ScalarValue;
+use std::collections::{BTreeSet, HashMap};
+
+/// `plan` with each placeholder the value `params` gives it. None given: the plan as it came. A placeholder given no value is
+/// refused as text binding refuses one (`routines::unbound`).
+pub(crate) fn bound(plan: LogicalPlan, params: &Params) -> anyhow::Result<LogicalPlan> {
+    if params.is_empty() {
+        return Ok(plan);
+    }
+    let mut values = Values { given: params.iter().map(|(name, v)| (name.as_str(), v)).collect(), missing: BTreeSet::new() }; // (an `IN` of 30,000 names each)
+    let plan = values.put(plan)?.data;
+    #[cfg(feature = "lake")] // (a page's doors send none)
+    if !values.missing.is_empty() {
+        return Err(crate::routines::unbound(&values.missing.into_iter().collect::<Vec<_>>(), None));
+    }
+    Ok(plan)
+}
+
+struct Values<'a> {
+    given: HashMap<&'a str, &'a ScalarValue>,
+    /// The placeholders given none, said in one order.
+    missing: BTreeSet<String>,
+}
+
+impl Values<'_> {
+    /// `plan` with its values, from the lowest step up, its subqueries' steps too.
+    fn put(&mut self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        let below = inputs_mapped(plan, &mut |p| self.put(p))?.transform_data(|p| subqueries_mapped(p, &mut |p| self.put(p)))?;
+        let reads = any_expr(&below.data, &mut |e| matches!(e, Expr::Placeholder(_)));
+        let own = below.transform_data(|p| if reads { named_exprs(p, &mut |e| expr_up(e, &mut |e| Ok(self.value(e)))) } else { Ok(Transformed::no(p)) })?;
+        if !own.transformed {
+            return Ok(own);
+        }
+        own.map_data(|p| match p {
+            LogicalPlan::Values(v) => LogicalPlanBuilder::values(v.values)?.build(), // (its columns' types are its values')
+            p => p.recompute_schema(),
+        })
+    }
+
+    fn value(&mut self, e: Expr) -> Transformed<Expr> {
+        let Expr::Placeholder(p) = &e else { return Transformed::no(e) };
+        match p.id.strip_prefix('$').and_then(|name| self.given.get(name)) {
+            Some(v) => Transformed::yes(Expr::Literal(ScalarValue::clone(v), None)),
+            None => {
+                self.missing.insert(p.id.clone());
+                Transformed::no(e)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion::common::DFSchemaRef;
+    use datafusion::prelude::SessionContext;
+    use std::sync::Arc;
+
+    /// A step that reads no parameter, over none that does, is the one it was, with what its schema tells (a key); every
+    /// other has the types of the values, in a subquery and a VALUES too.
+    #[tokio::test]
+    async fn a_parameter_makes_only_the_steps_over_it_anew() -> anyhow::Result<()> {
+        let ctx = SessionContext::new();
+        ctx.sql("CREATE TABLE t AS SELECT 1 AS id, 'a' AS name").await?.collect().await?;
+        let sql = "SELECT $2 AS said, (SELECT c.name FROM t c WHERE c.id = 1) AS name, (SELECT max(d.id) FROM t d WHERE d.id < $1) AS least FROM (SELECT * FROM t x WHERE x.id = $1) o, (VALUES ($1)) v";
+        let plan = ctx.state().create_logical_plan(sql).await?;
+        let schemas = |plan: &LogicalPlan| {
+            let mut named: HashMap<String, DFSchemaRef> = HashMap::new();
+            crate::optimize::any_step(plan, &mut |p| {
+                if let LogicalPlan::SubqueryAlias(a) = p {
+                    named.insert(a.alias.to_string(), a.schema.clone());
+                }
+                false
+            });
+            named
+        };
+        let was = schemas(&plan);
+        let plan = bound(plan, &[("1".into(), ScalarValue::Int64(Some(7))), ("2".into(), ScalarValue::from("b"))])?;
+        let now = schemas(&plan);
+        for (name, kept) in [("c", true), ("d", true), ("x", true), ("o", false), ("v", false)] {
+            assert_eq!(Arc::ptr_eq(&was[name], &now[name]), kept, "{name}");
+        }
+        assert!(plan.get_parameter_names()?.is_empty());
+        assert_eq!((plan.schema().field(0).name().as_str(), plan.schema().field(0).data_type()), ("said", &DataType::Utf8));
+        assert_eq!(now["v"].field(0).data_type(), &DataType::Int64);
+        Ok(())
+    }
+}
