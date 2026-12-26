@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! Statistics computation for physical plans.
 //!
@@ -22,10 +23,9 @@
 
 use crate::ExecutionPlan;
 use datafusion_common::{
-    Result, Statistics, assert_eq_or_internal_err, assert_or_internal_err,
+    HashMap, Result, Statistics, assert_eq_or_internal_err, assert_or_internal_err,
 };
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -116,6 +116,61 @@ pub enum ChildStats {
     Skip,
 }
 
+/// The statistics of the nodes met within [`kept`], by a node's address. The node is held with
+/// them, so its address is its own as long as they are kept.
+type Kept = HashMap<(usize, Option<usize>), (Arc<dyn ExecutionPlan>, Arc<Statistics>)>;
+
+thread_local! {
+    static KEPT: RefCell<Option<Kept>> = const { RefCell::new(None) };
+}
+
+/// Runs `f`, in which a node's statistics are worked out once however many contexts ask for them.
+///
+/// An optimizer rule asks each node of a plan for its inputs' statistics, in a context of its own:
+/// without this each asking walks to the leaves, the depth of the plan times over. For a rule that
+/// ends on the thread it began on; what is kept goes when it ends.
+pub fn kept<R>(f: impl FnOnce() -> R) -> R {
+    struct Before(Option<Kept>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            let ended = KEPT.with(|kept| kept.replace(before));
+            // (dropped once the cell is free: a plan may end with it)
+            drop(ended);
+        }
+    }
+    let _before = Before(KEPT.with(|kept| kept.replace(Some(Kept::new()))));
+    f()
+}
+
+/// What is kept of `plan`.
+fn known(plan: &dyn ExecutionPlan, partition: Option<usize>) -> Option<Arc<Statistics>> {
+    let address = plan as *const dyn ExecutionPlan as *const () as usize;
+    KEPT.with(|kept| {
+        let kept = kept.borrow();
+        let (held, statistics) = kept.as_ref()?.get(&(address, partition))?;
+        // (a node and its first field have one address, and are of two types)
+        std::ptr::eq(held.as_ref(), plan).then(|| Arc::clone(statistics))
+    })
+}
+
+/// Keeps `statistics` of `plan`, within [`kept`].
+fn keep(
+    plan: &Arc<dyn ExecutionPlan>,
+    partition: Option<usize>,
+    statistics: &Arc<Statistics>,
+) {
+    let address = Arc::as_ptr(plan) as *const () as usize;
+    KEPT.with(|kept| {
+        if let Some(kept) = kept.borrow_mut().as_mut() {
+            kept.insert(
+                (address, partition),
+                (Arc::clone(plan), Arc::clone(statistics)),
+            );
+        }
+    });
+}
+
 /// Owns the bottom-up traversal and per-walk memoization cache for statistics
 /// computation. Call [`StatisticsContext::compute`] to walk a plan tree.
 pub struct StatisticsContext {
@@ -171,6 +226,9 @@ impl StatisticsContext {
         if let Some(cached) = self.cache.borrow().get(plan, partition) {
             return Ok(Arc::clone(cached));
         }
+        if let Some(known) = known(plan, partition) {
+            return Ok(known);
+        }
 
         let children = plan.children();
         let requests = plan.child_stats_requests(partition);
@@ -187,7 +245,10 @@ impl StatisticsContext {
             .zip(requests)
             .map(|(child, directive)| match directive {
                 ChildStats::At(p) => {
-                    self.compute(child.as_ref(), &StatisticsArgs::new().with_partition(p))
+                    let args = StatisticsArgs::new().with_partition(p);
+                    let statistics = self.compute(child.as_ref(), &args)?;
+                    keep(child, p, &statistics);
+                    Ok(statistics)
                 }
                 ChildStats::Skip => {
                     Ok(Arc::new(Statistics::new_unknown(child.schema().as_ref())))
@@ -270,5 +331,31 @@ mod tests {
         assert!(!ctx.cache.borrow().0.is_empty());
         ctx.reset_cache();
         assert!(ctx.cache.borrow().0.is_empty());
+    }
+
+    #[test]
+    fn a_nodes_statistics_are_worked_out_once_while_kept() -> Result<()> {
+        let leaf: Arc<dyn ExecutionPlan> = make_stats_leaf(7);
+        let top = CoalescePartitionsExec::new(Arc::clone(&leaf));
+        let asked = |plan: &dyn ExecutionPlan| {
+            StatisticsContext::new().compute(plan, &StatisticsArgs::new())
+        };
+        let (first, again) = kept(|| -> Result<_> {
+            asked(&top)?;
+            Ok((asked(leaf.as_ref())?, asked(leaf.as_ref())?))
+        })?;
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(first.num_rows, Precision::Exact(7));
+        // Nothing is kept after it, nor where nobody asked for that
+        asked(&top)?;
+        assert!(!Arc::ptr_eq(&first, &asked(leaf.as_ref())?));
+        // One within another ends alone
+        kept(|| -> Result<_> {
+            asked(&top)?;
+            let outer = asked(leaf.as_ref())?;
+            kept(|| assert!(known(leaf.as_ref(), None).is_none()));
+            assert!(Arc::ptr_eq(&outer, &asked(leaf.as_ref())?));
+            Ok(())
+        })
     }
 }
