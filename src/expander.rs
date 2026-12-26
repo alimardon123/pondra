@@ -363,7 +363,7 @@ fn said(e: &Expr) -> String {
 }
 
 /// A name's qualifiers (`t.`), left out where names are compared (`max(q)` is named `max(t.q)`).
-static QUALIFIER: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\b[a-z_][a-z0-9_]*\.").expect("a regex"));
+static QUALIFIER: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\b[^\W\d]\w*\.").expect("a regex"));
 
 /// Each expression of this query's own level (its SELECT's items, GROUP BY, HAVING, QUALIFY and ORDER BY; a subquery's are its
 /// own): `first` before its parts, true where that is all for it and them; `then` after them, so `round(sum(c::DOUBLE))` is

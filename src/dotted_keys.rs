@@ -16,7 +16,7 @@ use std::sync::LazyLock;
 
 /// The front's look (`passes.rs`), which `read` answers before the tree passes.
 pub(crate) fn pass() -> crate::passes::Pass {
-    crate::passes::Pass { name: "dotted_keys.quoted", order: 3, words: vec!["from", "set"], marks: vec![], literals: false, run: crate::passes::Run::Wants(wanted) }
+    crate::passes::Pass { name: "dotted_keys.quoted", order: 1, words: vec!["from", "set"], marks: vec![], literals: false, run: crate::passes::Run::Wants(wanted) }
 }
 
 /// Whether a name of two parts or more may have a key: its first part isn't seen to be a table's name or an alias.
@@ -79,7 +79,7 @@ pub(crate) fn body(sql: &str) -> Cow<'_, str> {
 
 /// Whether `sql`, a function's body with no FROM (`d.userId`), may have a key.
 fn bare(sql: &str) -> bool {
-    static KEY: LazyLock<regex::Regex> = LazyLock::new(|| crate::text::look(r"\w\s*\.\s*[a-z_0-9]*[A-Z]"));
+    static KEY: LazyLock<regex::Regex> = LazyLock::new(|| crate::text::look(r"\w\s*\.\s*\w*[A-Z]"));
     !crate::text::has_word_ci(sql, &["from", "set"]) && KEY.is_match(sql)
 }
 
@@ -271,7 +271,7 @@ impl VisitorMut for Keys {
         match e {
             Expr::CompoundIdentifier(parts) => {
                 let from = self.column(&parts.iter().collect::<Vec<_>>());
-                parts[from.min(parts.len())..].iter_mut().for_each(|i| self.quoted(i));
+                parts.iter_mut().skip(from).for_each(|i| self.quoted(i));
             }
             // (`payload.tags[1].key`: the names before the first bracket, then those after it)
             Expr::CompoundFieldAccess { root, access_chain } => {

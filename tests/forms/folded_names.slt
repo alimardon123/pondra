@@ -278,6 +278,60 @@ CREATE TABLE ÜRÜN (a INT)
 query T
 SELECT * FROM ÜRÜN
 ----
+
+# (a table of such a name with its rows in a file: its folder's letters are escaped in the store, and it was looked for with the letters)
+statement ok
+CREATE TABLE Çocuk (id INT PRIMARY KEY, yaş INT)
+
+statement ok
+INSERT INTO Çocuk SELECT g, g % 3 FROM range(3000) t(g)
+
+query II
+SELECT yaş, count(*) FROM Çocuk GROUP BY yaş ORDER BY yaş
+----
+0 1000
+1 1000
+2 1000
+
+statement ok
+DELETE FROM Çocuk WHERE id = 5
+
+statement ok
+UPDATE Çocuk SET yaş = 9 WHERE id = 6
+
+query III
+SELECT count(*), sum(id), max(yaş) FROM Çocuk WHERE yaş >= 0
+----
+2999 4498495 9
+
+statement ok
+CREATE MATERIALIZED VIEW Yaşlar AS SELECT yaş, count(*) AS n FROM Çocuk GROUP BY yaş
+
+query II
+SELECT * FROM Yaşlar ORDER BY yaş
+----
+0 999
+1 1000
+2 999
+9 1
+
+statement ok
+CREATE TABLE "日本" AS SELECT * FROM Çocuk
+
+query I
+SELECT sum(id) FROM "日本" WHERE yaş < 9
+----
+4498489
+
+# (a statement read by its words, and a sequence's name in a text)
+statement ok
+CREATE SEQUENCE Öd
+
+query I
+SELECT nextval('Öd')
+----
+1
+
 # A field after a bracket is read as it is written, as a path after a colon is: a struct's own keys and JSON's keep their capitals (DuckDB's answers). A STRUCT whose field differs in its letters' case alone has it too, as Postgres's `(addr).City`.
 query II
 SELECT ('{"Customer": {"Id": 5}, "customer": 6}'::json).Customer.Id, ('{"Customer": 5, "customer": 6}'::json).customer

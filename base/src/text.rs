@@ -61,8 +61,8 @@ pub fn parts(name: &str) -> Vec<String> {
     }).collect()
 }
 
-/// A database's name as written (`"Dev"`, `dev`): a database is named in lower case, quoted or not.
-pub fn database(name: &str) -> String { name.trim_matches('"').to_lowercase() }
+/// A database's name as written (`"Dev"`, `dev`): a database is named in lower case, quoted or not (its ASCII letters, as `ident`'s).
+pub fn database(name: &str) -> String { name.trim_matches('"').to_ascii_lowercase() }
 
 /// A list's items as written, `text` cut at its commas: not at one in a quoted name (`"Reg,ion"`) or in parentheses
 /// (`bucket(16, id)`). Trimmed, the empty ones left out. A quote inside a name (`5" pipe`) opens none, nor does one that
