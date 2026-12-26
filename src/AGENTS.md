@@ -83,7 +83,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           window_frames.rs (where each row's frame starts and ends, and the aggregate over it);
           decimal_text.rs (a column of DECIMALs written as text in one buffer);
           moment_text.rs (a column of dates, timestamps or times written as text in one buffer, for every door);
-          sets_once.rs (a ROLLUP's few groups found once, by all its keys, and those grouped by each set: invariant 579);
+          sets_once.rs (a ROLLUP's rows looked up once, by all its keys, and each set among a finer one's groups: invariant 579);
           moment_format.rs (strftime's codes and to_char's templates read once: a column written and texts read a digit at a time);
           or_ranges.rs (an OR of ranges of one column that meet as one range: invariant 438);
           in_turn.rs (a filter's conditions in turn, each on the rows the ones before it kept: invariant 480);
