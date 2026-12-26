@@ -466,7 +466,18 @@ fn json_answer(value: &impl serde::Serialize) -> Answer {
     }
 }
 
-/// What a request's work answered under the page's node (`panics::work`): its answer, or the words of its panic or its stop as an error.
+/// `f` run as a request's work under the page's node (`panics::work`): what it answered, or the words of its panic or its stop. Every
+/// route's work goes through here boxed, its answer handed over beside it, so the page's module holds the code around a request once.
+async fn worked<T: Send + 'static>(node: &crate::node_state::NodeState, f: impl Future<Output = T> + Send + 'static) -> Result<T, String> {
+    let (said, mut heard) = tokio::sync::oneshot::channel();
+    let f = async move {
+        let _ = said.send(f.await); // (heard below, or its request was dropped)
+    };
+    crate::panics::work(node, true, Box::pin(f) as futures::future::BoxFuture<'static, ()>).await?;
+    heard.try_recv().map_err(|_| "the request's work ended with no answer".to_string())
+}
+
+/// What a request's work answered (`worked`), its panic or its stop as an error too.
 fn answered<T>(run: Result<anyhow::Result<T>, String>) -> anyhow::Result<T> {
     run.unwrap_or_else(|words| Err(anyhow::anyhow!(words)))
 }
@@ -618,7 +629,7 @@ impl Page {
         }
     }
 
-    /// `pieces` as the page's lines, which `close` and `ending` end. Each piece is made as a request's work is (`panics::work`): `/live`
+    /// `pieces` as the page's lines, which `close` and `ending` end. Each piece is made as a request's work is (`worked`): `/live`
     /// runs its query as its lines are asked for, so one that grows the page past its memory is stopped here, and a stop or a panic is
     /// that piece's error, and the end.
     fn lines(&self, node: &Arc<crate::node_state::NodeState>, pieces: Pieces) -> Opened {
@@ -627,7 +638,7 @@ impl Page {
             let node = node.clone();
             async move {
                 let mut pieces = pieces?;
-                match crate::panics::work(&node, true, async move { (pieces.next().await, pieces) }).await {
+                match worked(&node, async move { (pieces.next().await, pieces) }).await {
                     Ok((piece, pieces)) => Some((piece?, Some(pieces))),
                     Err(words) => Some((Err(std::io::Error::other(words)), None)),
                 }
@@ -665,7 +676,7 @@ impl Page {
         };
         let app = paged.app.clone();
         let who = lake_principal();
-        match answered(crate::panics::work(&paged.app.lake.node, true, async move { crate::follow::watch(&app, &name, p, Some(who), None).await }).await) {
+        match answered(worked(&paged.app.lake.node, async move { crate::follow::watch(&app, &name, p, Some(who), None).await }).await) {
             Ok(lines) => self.lines(&paged.app.lake.node, lines.boxed()),
             Err(e) => Opened::Whole(failed(e)),
         }
@@ -681,7 +692,7 @@ impl Page {
             Err(e) => return Opened::Whole(refused(400, e)),
         };
         let (app, who, map) = (paged.app.clone(), lake_principal(), header_map(headers));
-        match crate::panics::work(&paged.app.lake.node, true, async move { crate::live::open(&app, &who, &map, p, &body).await }).await {
+        match worked(&paged.app.lake.node, async move { crate::live::open(&app, &who, &map, p, &body).await }).await {
             Ok(Ok(lines)) => self.lines(&paged.app.lake.node, lines),
             Ok(Err(e)) => Opened::Whole(refused(400, crate::codes::told(&e, true))),
             Err(words) => Opened::Whole(failed(anyhow::anyhow!(words))),
@@ -709,7 +720,7 @@ impl Page {
         };
         let app = paged.app.clone();
         let who = lake_principal();
-        match answered(crate::panics::work(&paged.app.lake.node, true, async move { crate::writer::append(&app, &name, p, sent, &who).await }).await) {
+        match answered(worked(&paged.app.lake.node, async move { crate::writer::append(&app, &name, p, sent, &who).await }).await) {
             Ok(ack) => json_answer(&ack),
             Err(e) => failed(e),
         }
@@ -725,7 +736,7 @@ impl Page {
         };
         let lake = paged.app.lake.clone();
         let who = lake_principal();
-        match answered(crate::panics::work(&paged.app.lake.node, true, async move { crate::statement::key_row(&lake, &name, &key, &who).await }).await) {
+        match answered(worked(&paged.app.lake.node, async move { crate::statement::key_row(&lake, &name, &key, &who).await }).await) {
             Ok(rows) => match crate::answer::json(&rows) {
                 Ok(b) => Answer::ok(JSON, b),
                 Err(e) => failed(e),
@@ -864,7 +875,7 @@ impl Page {
         let format = p.format.clone();
         let asked = map.clone(); // (a stop fails the session the statement ran in: the headers name it, `failed_for_memory`)
         let by = lake_principal();
-        let said = match crate::panics::work(&paged.app.lake.node, true, Box::pin(crate::statement::sql(paged.app.clone(), p, crate::auth::Role::Admin, by, map, body))).await {
+        let said = match worked(&paged.app.lake.node, Box::pin(crate::statement::sql(paged.app.clone(), p, crate::auth::Role::Admin, by, map, body))).await {
             Ok(said) => said,
             Err(words) => {
                 if words == crate::oom::OOM || words == crate::oom::PAGE_OOM {
