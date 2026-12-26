@@ -2458,8 +2458,8 @@ impl PhysicalOptimizerRule for FilterShares {
 }
 
 /// A share as a filter's estimate says it: a whole percent, 1% at least.
-fn percent(kept: f64) -> u8 {
-    (kept * 100.0).round().clamp(1.0, 100.0) as u8
+fn percent(kept: f64) -> f64 {
+    (kept * 100.0).round().clamp(1.0, 100.0)
 }
 
 /// `f` as two filters (`FilterShares`): its conditions DataFusion can't size, at the share Pondra
