@@ -6803,6 +6803,13 @@ mod tests {
                     let (rows, _) = crate::rerun::worked_out_at(&app.lake, &v, now, None).await.unwrap();
                     let shown = datafusion::arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string();
                     assert!(!shown.contains(&format!(" {} ", newest.trim())), "{name}, a row of a later commit {how}:\n{shown}");
+                    if name == "best" {
+                        // (and by the keys a change touched, two of the three)
+                        let keys = datafusion::arrow::record_batch::RecordBatch::try_from_iter([("__k0", std::sync::Arc::new(datafusion::arrow::array::Int32Array::from(vec![0, 1])) as datafusion::arrow::array::ArrayRef)]).unwrap();
+                        let (cut, _) = crate::rerun::worked_out_at(&app.lake, &v, now, Some(&crate::rerun::scan(vec![keys]).unwrap())).await.unwrap();
+                        let lines = |bs: &[_]| datafusion::arrow::util::pretty::pretty_format_batches(bs).unwrap().to_string().lines().filter(|l| l.contains(" | 0 ") || l.contains(" | 1 ")).map(str::to_string).collect::<std::collections::BTreeSet<_>>();
+                        assert_eq!((lines(&cut).len(), lines(&cut)), (6, lines(&rows)), "{how}");
+                    }
                 }
             }
             marks.abort();

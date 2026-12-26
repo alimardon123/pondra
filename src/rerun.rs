@@ -3914,13 +3914,20 @@ pub(crate) async fn worked_out_at(lake: &Lake, v: &View, now: u64, touched: Opti
 /// same text; a view of first rows is too (`Work::Top`), whole or cut.
 pub(crate) async fn work_plan(lake: &Lake, v: &View, now: u64, touched: Option<&Touched>) -> Result<(SessionContext, LogicalPlan)> {
     let sql = crate::sys::planned(&v.sql)?;
-    let mut ctx = run_session(lake, v, now).await?;
-    let mut plan = crate::engine::sql(&ctx, &sql).await?.into_unoptimized_plan();
+    let ctx = run_session(lake, v, now).await?;
+    let plan = crate::engine::sql(&ctx, &sql).await?.into_unoptimized_plan();
     if v.rerun.as_ref().is_some_and(|r| r.top != Some(false) && fitting_top(&plan, r.full.is_some(), &r.keys, &r.joins).is_some()) {
         // (its next run adds to these rows what came since, `added`: they are its table's as of `now`, and of no later commit)
         let scope = crate::rights::Scope::of_session(ctx.state_ref().read().config());
-        ctx = crate::query::session_as_of(lake, &sql, now, &scope).await?;
-        plan = crate::engine::sql(&ctx, &sql).await?.into_unoptimized_plan();
+        let ctx = crate::query::session_as_of(lake, &sql, now, &scope).await?;
+        let then = crate::engine::sql(&ctx, &sql).await?.into_unoptimized_plan();
+        let Some(t) = touched else { return Ok((ctx, then)) };
+        ensure!(t.span.is_none(), "first rows have no span");
+        kept_as_written(&ctx);
+        // (its keys by the plan of its table as it is: a table read as it was is a query of its own, a join under the window)
+        let by = keyed(&plan).context("a view of first rows kept by key")?.by;
+        let then = cut_read(peeled(&then), &table_ref(&v.source), &|read: &LogicalPlan| semi(read, &by, t))?;
+        return Ok((ctx, then));
     }
     let Some(t) = touched else { return Ok((ctx, plan)) };
     if !over_joins(&plan) {

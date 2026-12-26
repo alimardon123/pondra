@@ -895,6 +895,14 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
     let plan_of = |stmt| crate::whole_groups::planned(state, sql, stmt);
     // (of two refusals the first is the one given, but where the second says what to write)
     let given = |refused, e| if crate::whole_groups::refused(&e) { e } else { refused };
+    // (a column beside a GROUP BY that a table's key tells: planned with each table's key told)
+    let with_keys = |stmt| {
+        let mut told = state.clone();
+        async move {
+            told.register_relation_planner(Arc::new(crate::true_keys::Keyed::of(sql)))?;
+            crate::whole_groups::planned(&told, sql, stmt).await
+        }
+    };
     let planned = match stmt {
         Ok(stmt) => plan_of(stmt).await,
         Err(e) => Err(e),
@@ -929,12 +937,7 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
             }
             planned
         }
-        // (a column beside a GROUP BY that a table's key tells: planned once more with each table's key told)
-        Err(refused) if crate::true_keys::ungrouped(&refused.to_string()) => {
-            let mut told = state.clone();
-            told.register_relation_planner(Arc::new(crate::true_keys::Keyed::of(sql)))?;
-            crate::whole_groups::planned(&told, sql, whole(read().0)??).await.map_err(|e| given(refused, e))
-        }
+        Err(refused) if crate::true_keys::ungrouped(&refused.to_string()) => with_keys(whole(read().0)??).await.map_err(|e| given(refused, e)),
         // (a quoted number where a number belongs, `round(x, '2')`: written as a number, and planned once more: `quoted_numbers`)
         Err(refused) if crate::quoted_numbers::wanted(sql) => {
             let mut stmt = whole(read().0)??;
@@ -943,7 +946,11 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
                     // (a rewrite that gives two columns one name, `abs('2'), abs(2)` written `abs(2), abs(2)`, names them apart as
                     // the alike case above does)
                     crate::untyped::tree(&mut stmt).map(crate::friendly::named_apart).transpose()?;
-                    plan_of(stmt).await.map_err(|e| given(refused, e))
+                    let planned = match plan_of(stmt.clone()).await {
+                        Err(e) if crate::true_keys::ungrouped(&e.to_string()) => with_keys(stmt).await,
+                        planned => planned,
+                    };
+                    planned.map_err(|e| given(refused, e))
                 }
                 false => Err(refused),
             }
