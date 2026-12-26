@@ -52,8 +52,8 @@ use std::sync::{Arc, Mutex};
 /// no longer stays in cache, and DataFusion's finds a group as fast.
 pub const MOST: usize = 1 << 13;
 
-/// The longest string a key's word stands for where it is a longer one's too: with `MOST` groups each column's are 2 MB at most, and a longer one costs
-/// more to read than to find.
+/// The longest string taken, for grouping sets: with `MOST` groups each column's are 2 MB at most, and a longer one costs more to read
+/// than to find.
 const LONG: u32 = 256;
 
 /// The longest string a view holds all of.
