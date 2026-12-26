@@ -244,7 +244,19 @@ pub async fn door_placed(lake: &Lake, input: &str, skip: &HashSet<String>, scope
     if let Some(out) = create_task(lake, &path, skip, sql, scope).await? {
         return Ok((out, Places::Lost));
     }
+    static OR_ALTER: crate::text::Look = crate::text::Look::new(&["create", "alter"], || Regex::new(r"(?is)^\s*create\s+or\s+alter\b(.*)").expect("a regex"));
+    if let Some(rest) = OR_ALTER.captures(&crate::text::uncommented(sql)).map(|c| c[1].to_string()) {
+        // (placed as the CREATE it says)
+        let placed = Box::pin(door(lake, &format!("CREATE{rest}"), skip, scope)).await?;
+        return Ok((placed.replacen("CREATE", "CREATE OR ALTER", 1), Places::Lost));
+    }
     let Some((mut stmts, read)) = parse_text(sql) else {
+        // (DuckDB's `CREATE FUNCTION f(x) AS x + 1`, a macro's other name, with no type for the parse: placed as the macro)
+        static FUNCTION: crate::text::Look = crate::text::Look::new(&["create", "function"], || Regex::new(r"(?is)^\s*(create\s+(?:or\s+replace\s+)?)function\b(.*)").expect("a regex"));
+        if let Some(c) = FUNCTION.captures(&crate::text::uncommented(sql)) {
+            let placed = Box::pin(door(lake, &format!("{}MACRO{}", &c[1], &c[2]), skip, scope)).await?;
+            return Ok((placed.replacen("MACRO", "FUNCTION", 1), Places::Lost));
+        }
         // (text sqlparser can't read)
         return Ok(match head(lake, &path, sql, &LATE, scope).await? {
             Some(out) => (out, Places::Lost),
@@ -634,8 +646,18 @@ async fn schema_in(lake: &Lake, db: &str, s: &str) -> Result<()> {
 /// `sql` parsed as the path reads it, after the text pass that writes a form sqlparser can't read (DuckDB's, `friendly::text`;
 /// `t AT (…)` is a hook's): with `Sent` where it left it as it came, so the tree's places are `sql`'s, else `Lost`.
 fn parse_text(sql: &str) -> Option<(Vec<Statement>, Places)> {
-    let logged = (crate::text::head(sql) == "create").then(|| crate::write::logged(sql)).flatten(); // (its query's names are placed too)
-    let passed = crate::friendly::text(logged.as_deref().unwrap_or(sql)).ok()?.into_owned();
+    let mut read = std::borrow::Cow::Borrowed(sql);
+    if crate::text::head(sql) == "create" {
+        // (as `write::parse` reads one: a logged table's query, an identity's options in the parser's order, a table's layout as
+        // its options, so what its columns and its query name is placed too)
+        read = crate::write::logged(&read).map_or(read, |s| s.into());
+        read = crate::seq::in_order(&read).map_or(read, |s| s.into());
+        read = match crate::layout::clauses(&read) {
+            Ok(std::borrow::Cow::Owned(s)) => s.into(),
+            _ => read,
+        };
+    }
+    let passed = crate::friendly::text(&read).ok()?.into_owned();
     let places = Places::of(&passed, sql);
     crate::parsed::read(&passed).ok().map(|stmts| (stmts, places))
 }
@@ -680,64 +702,76 @@ fn pick<'a>(path: &'a Path, w: &World, fam: Fam, n: &str, creating: bool) -> Opt
     }
 }
 
-/// Statements sqlparser doesn't read, or that `front::expand` answers before it parses: the head,
-/// the family of the name after it, and whether that name is made here.
+/// Statements sqlparser doesn't read, or that `front::expand` answers before it parses, each by its words: the family of the
+/// name at its first `@`, and whether that name is made here. A name at another `@` is a relation that is there.
 type Head = (Regex, Fam, bool);
 
 const NAME: &str = r#"(?:"[^"]*"|[^\W\d][\w-]*)"#;
 
+/// `create sequence @` as a regex: any space between its words, an IF [NOT] EXISTS before its first name.
 fn heads(list: &[(&str, Fam, bool)]) -> Vec<Head> {
-    list.iter()
-        .map(|(h, f, c)| (Regex::new(&format!(r"(?is)^\s*{h}(?:\s+if\s+(?:not\s+)?exists)?\s+({NAME}(?:\s*\.\s*{NAME})*)")).expect("a regex"), *f, *c))
-        .collect()
+    let name = format!(r"({NAME}(?:\s*\.\s*{NAME})*)");
+    let whole = |h: &str| h.replacen(" @", r"(?: if (?:not )?exists)? @", 1).replace(' ', r"\s+").replace('@', &name);
+    list.iter().map(|(h, f, c)| (Regex::new(&format!(r"(?is)^\s*{}", whole(h))).expect("a regex"), *f, *c)).collect()
 }
 
+/// A sequence's options, up to the table whose column owns it.
+const OWNED: &str = r"(?:[^;']*? owned by @\s*\.\s*NAME)?";
+
 static HEADS: LazyLock<Vec<Head>> = LazyLock::new(|| heads(&[
-    (r"show\s+create\s+(?:table|view|materialized\s+view|external\s+table|sequence|index)", Fam::Relation, false),
-    (r"show\s+create\s+type", Fam::Type, false),
-    (r"show\s+create\s+(?:function|procedure|macro)", Fam::Routine, false),
-    (r"show\s+create\s+task", Fam::Task, false),
-    (r"summarize", Fam::Relation, false),
-    (r"restore\s+table", Fam::Relation, false),
-    (r"undrop\s+(?:function|procedure|macro|table\s+function)", Fam::Routine, false), // (before UNDROP TABLE: the first that matches places it)
-    (r"undrop\s+(?:table|view|materialized\s+view|external\s+table)", Fam::Relation, false),
-    (r"undrop\s+task", Fam::Task, false),
-    (r"undrop\s+type", Fam::Type, false),
-    (r"alter\s+materialized\s+view", Fam::Relation, false),
-    (r"alter\s+sequence", Fam::Relation, false),
-    (r"refresh\s+materialized\s+view(?:\s+concurrently)?", Fam::Relation, false),
-    (r"create(?:\s+or\s+replace)?\s+procedure", Fam::Routine, true),
-    (r"drop\s+macro(?:\s+table)?", Fam::Routine, false),
-    (r"(?:alter|drop)\s+task", Fam::Task, false),
-    (r"execute\s+task", Fam::Task, false),
+    (r"show create (?:table|view|materialized view|external table|sequence|index) @", Fam::Relation, false),
+    (r"show create type @", Fam::Type, false),
+    (r"show create (?:function|procedure|macro) @", Fam::Routine, false),
+    (r"show create task @", Fam::Task, false),
+    (r"summarize @", Fam::Relation, false),
+    (r"restore table @", Fam::Relation, false),
+    (r"undrop (?:function|procedure|macro|table function) @", Fam::Routine, false), // (before UNDROP TABLE: the first that matches places it)
+    (r"undrop (?:table|view|materialized view|external table) @", Fam::Relation, false),
+    (r"undrop task @", Fam::Task, false),
+    (r"undrop type @", Fam::Type, false),
+    (r"alter materialized view @", Fam::Relation, false),
+    (&format!("alter sequence @{OWNED}").replace("NAME", NAME), Fam::Relation, false),
+    (r"refresh materialized view(?: concurrently)? @", Fam::Relation, false),
+    (r"create(?: or replace)? procedure @", Fam::Routine, true),
+    (r"drop macro(?: table)? @", Fam::Routine, false),
+    (r"(?:alter|drop) task @", Fam::Task, false),
+    (r"execute task @", Fam::Task, false),
+    (r"copy into @", Fam::Relation, false),
+    (r#"alter share [\w"]+ (?:add|remove)(?: table)? @"#, Fam::Relation, false),
 ]));
 
 /// The heads that count only when sqlparser can't read the statement (its names are then left alone otherwise).
 /// (A table's checks that keep or leave out a row are such words, `rules::create::listed`: CREATE TABLE's and ALTER TABLE's.)
 static LATE: LazyLock<Vec<Head>> = LazyLock::new(|| heads(&[
-    (r"alter\s+view", Fam::Relation, false),
-    (r"insert\s+into", Fam::Relation, false),
-    (r"comment\s+on\s+task", Fam::Task, false),
-    (r"create(?:\s+or\s+replace)?(?:\s+(?:global|local))?(?:\s+(?:unlogged|transient))?\s+table", Fam::Relation, true),
-    (r"alter\s+table(?:\s+only)?", Fam::Relation, false),
+    (r"alter view @", Fam::Relation, false),
+    (r"insert into @", Fam::Relation, false),
+    (r"create(?: or replace)? macro @", Fam::Routine, true),
+    (r"comment on task @", Fam::Task, false),
+    (r"create(?: or replace)?(?: (?:global|local))?(?: (?:unlogged|transient))? table @(?: shallow clone @)?", Fam::Relation, true),
+    (r"create(?: or replace)?(?: unbounded)? external table @", Fam::Relation, true),
+    (&format!("create(?: or replace)? sequence @{OWNED}").replace("NAME", NAME), Fam::Relation, true), // (its options in another order than sqlparser's)
+    (r"alter table(?: only)? @", Fam::Relation, false),
 ]));
 
-/// The name after a head, placed as the path says, and the text with only that name changed.
+/// The names of a head, placed as the path says, and the text with only them changed.
 async fn head(lake: &Lake, path: &Path, sql: &str, heads: &[Head], scope: &Scope) -> Result<Option<String>> {
-    for (re, fam, creating) in heads {
-        let Some(m) = re.captures(sql) else { continue };
-        let g = m.get(1).context("a name after the statement's head")?;
-        let parts = crate::text::parts(g.as_str());
-        if matches!(parts.as_slice(), [v] if matches!(v.as_str(), "select" | "from" | "with")) {
-            return Ok(Some(sql.to_string())); // (SUMMARIZE SELECT …: a query, not a name)
-        }
-        let w = world(lake, path, &[(*fam, parts.clone())], scope).await?;
-        return Ok(Some(match resolve(path, &w, *fam, &parts, *creating).filter(|p| !p.is_empty()) {
-            Some(prefix) => format!("{}{}.{}{}", &sql[..g.start()], qualified(&prefix), g.as_str(), &sql[g.end()..]),
-            None => sql.to_string(),
-        }));
+    let sql = &*crate::text::uncommented(sql);
+    let Some((m, fam, creating)) = heads.iter().find_map(|(re, fam, creating)| Some((re.captures(sql)?, *fam, *creating))) else { return Ok(None) };
+    let named: Vec<_> = m.iter().skip(1).flatten().enumerate().map(|(i, g)| (g, if i == 0 { (fam, creating) } else { (Fam::Relation, false) }, crate::text::parts(g.as_str()))).collect();
+    if matches!(named.first().map(|(.., parts)| parts.as_slice()), Some([v]) if matches!(v.as_str(), "select" | "from" | "with")) {
+        return Ok(Some(sql.to_string())); // (SUMMARIZE SELECT …: a query, not a name)
     }
-    Ok(None)
+    let wanted: Vec<_> = named.iter().map(|(_, (fam, _), parts)| (*fam, parts.clone())).collect();
+    let w = world(lake, path, &wanted, scope).await?;
+    let (mut out, mut at) = (String::with_capacity(sql.len() + 16), 0);
+    for (g, (fam, creating), parts) in &named {
+        out += &sql[at..g.start()];
+        if let Some(prefix) = resolve(path, &w, *fam, parts, *creating).filter(|p| !p.is_empty()) {
+            out += &format!("{}.", qualified(&prefix));
+        }
+        at = g.start();
+    }
+    Ok(Some(out + &sql[at..]))
 }
 
 /// `CREATE [OR REPLACE] [IF NOT EXISTS] TASK`: its name, its AFTER and ON FAILURE names, its WHEN
@@ -1019,6 +1053,30 @@ impl<'a> Walk<'a> {
         self.changed = true;
     }
 
+    /// `AS $$ … $$` of a function in SQL: its queries read where it is made, as a macro's, a `RETURN …`'s and a view's are,
+    /// whoever calls it. (One the parser doesn't read is left to who runs it.)
+    fn body(&mut self, f: &mut ast::CreateFunction) {
+        if !f.language.as_ref().is_some_and(|l| l.value.eq_ignore_ascii_case("sql")) {
+            return; // (with none, DuckDB's macro of a text)
+        }
+        let Some(ast::CreateFunctionBody::AsBeforeOptions { body: Expr::Value(v), .. } | ast::CreateFunctionBody::AsAfterOptions(Expr::Value(v))) = &mut f.function_body else { return };
+        let (Value::DollarQuotedString(ast::DollarQuotedString { value: text, .. }) | Value::SingleQuotedString(text)) = &mut v.value else { return };
+        self.query_text(text);
+    }
+
+    /// SQL held as a string, its names placed as the statement's own are.
+    fn query_text(&mut self, text: &mut String) {
+        let Some((mut stmts, _)) = parse_text(text) else { return };
+        let changed = std::mem::replace(&mut self.changed, false);
+        for s in stmts.iter_mut() {
+            let _ = crate::walk::visit_mut(s, self);
+        }
+        if self.changed {
+            *text = crate::text::text(&stmts);
+        }
+        self.changed |= changed;
+    }
+
     /// `nextval('s')`, `currval('s')` and `setval('s', …)`: the sequence's name, a string.
     fn sequence_arg(&mut self, f: &mut ast::Function) {
         let FunctionArguments::List(l) = &mut f.args else { return };
@@ -1079,8 +1137,19 @@ impl VisitorMut for Walk<'_> {
                 Some(a) if name.0.len() == 1 && crate::text::object(name) == "pondra_at" => self.at(a),
                 Some(a) => {
                     // (`FROM f(3)`: a function of the lake's, where the path has one; else `changes(t)` is the engine's, of the path's `t`)
-                    if !self.name(name, Fam::Routine, false) && name.0.len() == 1 && crate::text::object(name) == "changes" {
-                        self.at(a);
+                    if !self.name(name, Fam::Routine, false) {
+                        match crate::text::object(name).as_str() {
+                            "changes" => self.at(a),
+                            // (`pondra.diff('a', 'b')`: each side a name in a string, or a query, whose names the walk places)
+                            "pondra.diff" | "pondra.diff_steps" => {
+                                for side in a.args.iter_mut().take(2) {
+                                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = side {
+                                        self.relation_text(e);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -1224,6 +1293,7 @@ impl VisitorMut for Walk<'_> {
             }
             Statement::CreateFunction(f) => {
                 self.name(&mut f.name, Fam::Routine, true);
+                self.body(f);
             }
             Statement::CreateMacro { name, .. } => {
                 self.name(name, Fam::Routine, true);
@@ -1438,6 +1508,31 @@ mod tests {
             ("SELECT current_database(), current_schema()", "SELECT 'dev' AS current_database, 'public' AS current_schema"),
         ] {
             assert_eq!(rewrite(&none, &w, sql), said);
+        }
+    }
+
+    /// Each name a head marks, in a statement the parser doesn't read: what it makes or changes first, then what else it names.
+    #[test]
+    fn a_heads_names_are_found_whatever_follows_them() {
+        for (list, sql, want) in [
+            (&HEADS, "copy into t from 's3://b/x/*.csv'", "t"),
+            (&HEADS, "ALTER SEQUENCE IF EXISTS s OWNED BY \"T\" . id", "s,\"T\""),
+            (&HEADS, "ALTER SEQUENCE a.s RESTART WITH 5", "a.s"),
+            (&HEADS, "ALTER SEQUENCE s OWNED BY NONE", "s"),
+            (&HEADS, "ALTER SHARE acme ADD TABLE t PARTITION (c = 'x') AS u.t", "t"),
+            (&HEADS, "EXECUTE TASK tk (day => 1)", "tk"),
+            (&HEADS, "REFRESH MATERIALIZED VIEW CONCURRENTLY m", "m"),
+            (&LATE, "CREATE SEQUENCE s START WITH 100 INCREMENT BY 10", "s"),
+            (&LATE, "CREATE OR REPLACE SEQUENCE s START 7 OWNED BY a.t.id CYCLE", "s,a.t"),
+            (&LATE, "CREATE EXTERNAL TABLE IF NOT EXISTS e (id INT) STORED AS CSV LOCATION 'x'", "e"),
+            (&LATE, "CREATE OR REPLACE UNBOUNDED EXTERNAL TABLE e (id INT) LOCATION 'x'", "e"),
+            (&LATE, "CREATE TABLE IF NOT EXISTS c SHALLOW CLONE a.t", "c,a.t"),
+            (&LATE, "CREATE TABLE c (t TEXT DEFAULT 'shallow clone x')", "c"),
+            (&LATE, "CREATE TEMP TABLE c (id INT) TTL 1", ""), // (the session's: no schema's)
+        ] {
+            let m = list.iter().find_map(|(re, ..)| re.captures(sql));
+            let names = m.map(|m| m.iter().skip(1).flatten().map(|g| g.as_str().to_string()).collect::<Vec<_>>().join(",")).unwrap_or_default();
+            assert_eq!(names, want, "{sql}");
         }
     }
 

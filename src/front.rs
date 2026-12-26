@@ -384,9 +384,8 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
         Own::Go(sql) => sql,
     };
     // (`SUMMARIZE t` and `DESCRIBE t` are the front's for every host, so a page and a node answer them alike)
-    if let Some(q) = crate::friendly::summarize(host, sql).await? {
-        return Ok(Expanded::of_text(q));
-    }
+    let summary = crate::friendly::summarize(host, sql).await?; // (its query is read as any other, below)
+    let sql: &str = summary.as_deref().unwrap_or(sql);
     if let Some(q) = crate::friendly::describe(host, sql).await? {
         return Ok(Expanded::of_text(q)); // (DuckDB's DESCRIBE, its columns and SQL's type names, the same way)
     }
