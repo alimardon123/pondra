@@ -66,6 +66,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           keys_once.rs (the side of a semi join that only says which keys are there hands each on about once: invariant 594);
           best_pages.rs (a top N over files runs first over the best pages of the best file: invariant 610);
           left_out.rs (a join that leaves rows out by key, done by the scan: invariant 612); newest.rs (a keyed table as one scan: 613); combined.rs (a kept GROUP BY's answers as one scan: 614); by_days.rs (`ts::DATE = …` asked of `ts`);
+          word_lists.rs (a scan of files reads only the rows whose word lists may hold what its filter asks: ADR-138);
           reuse.rs (a subplan that appears more than once alike runs once: invariant 477);
           eager.rs (a grouping by a dimension's text columns groups the big table by its keys first: invariant 478);
           another_value.rs (whether a key has another value, from its least and greatest: invariant 631);
