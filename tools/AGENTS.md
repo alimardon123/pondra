@@ -25,7 +25,7 @@ tools/    harness.py, cluster.py (tests), open_check.py (Delta + Iceberg readers
           sessions and an as-of view over one stream: every click once; rates and delays),
           cloud/ (a cluster on several machines; cloud/actions/ + .github/workflows/: on GitHub runners),
           bench/tpch-queries/ (the 22 TPC-H queries),
-          pgo/ (a release's program built from a profile of itself at work, ADR-110; pgo/every.py: every function on every type),
+          pgo/ (a release's program built from a profile of itself at work, one for Linux and macOS, ADR-110 and ADR-133; pgo/every.py: every function on every type),
           r2_test.sh (run the suite against a real bucket), bench/ (vs Spark and Flink),
           fk_check.py (random foreign keys and statements, every answer and row as Postgres 16's),
           clients_check.py (dbt against Postgres 16, psql, SQLAlchemy, pgjdbc, psqlODBC, ADBC and
