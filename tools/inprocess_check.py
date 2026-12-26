@@ -599,7 +599,7 @@ def judge_second(f):
     yield f["memory_then"] is not None, f"a lake attached as a node starts shows what its own node commits after: {'within ' + format(f['memory_then'], '.1f') + ' s' if f['memory_then'] is not None else 'never'}"
     yield f["beside"] == [True, True] and f["other_rows"] == 1 and f["memory_one"] == 1, \
         f"another lake and another memory lake while it is open: a node beside this process each {f['beside']}, answering"
-    yield f["again_here"] == 2, f"its last connection closed, the lake connected again opens here: {f['again_here']} rows (2)"
+    yield f["again_here"] == 4, f"its last connection closed, the lake connected again opens here, with another attached: {f['again_here']} rows (2 by 2)"
     yield f["warned"] == ["pondra.local()", "pondra.open()"], f"local() and open() warn that they go at 1.0: {f['warned']}"
     yield f["open_to_others"] == [4], f"each new lake's folder, opened here, beside or by ATTACH, is its user's alone: {f['open_to_others']} (4 lakes, none open to others)"
     yield never_dropped(f["refused"])

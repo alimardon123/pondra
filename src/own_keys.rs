@@ -92,9 +92,15 @@ pub(crate) async fn look(url: &str, params: Option<&BTreeMap<String, String>>) {
     if found(|f| f.regions.contains_key(name)) {
         return;
     }
-    let region = object_store::aws::resolve_bucket_region(name, &ClientOptions::new().with_timeout(5 * ANSWERS)).await.ok();
+    let region = asked(name).await;
     found(|f| f.regions.insert(name.to_string(), region));
 }
+
+/// The region that bucket `name` of Amazon's says it is in.
+#[cfg(not(target_arch = "wasm32"))]
+async fn asked(name: &str) -> Option<String> { object_store::aws::resolve_bucket_region(name, &ClientOptions::new().with_timeout(5 * ANSWERS)).await.ok() }
+#[cfg(target_arch = "wasm32")]
+async fn asked(_: &str) -> Option<String> { None } // (a page looks for none: `look`)
 
 /// `look`, for a lake at `dir`, reached as `reaches` say.
 pub(crate) async fn look_at(dir: &str, reaches: &crate::reaches::Reaches) { look(dir, reaches.of(dir).as_ref().and_then(|r| r.params.as_ref())).await }
