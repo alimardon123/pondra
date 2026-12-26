@@ -204,3 +204,77 @@ SELECT * FROM fk ORDER BY "Id"
 1 1 a
 2 2 z
 3 1 c
+
+# Letters outside ASCII are as written in a name without quotes, as in Postgres (12-26: an INSERT naming such a column was refused).
+statement ok
+CREATE TABLE fo_tr (Ödeme INT, İsim TEXT, "Şehir" TEXT)
+
+query T
+SELECT column_name FROM information_schema.columns WHERE table_name = 'fo_tr' ORDER BY ordinal_position
+----
+Ödeme
+İsim
+Şehir
+
+statement ok
+INSERT INTO fo_tr (Ödeme, İsim, "Şehir") VALUES (5, 'a', 'b')
+
+query I
+SELECT Ödeme FROM fo_tr
+----
+5
+
+statement error 42703
+SELECT ödeme FROM fo_tr
+
+query I
+SELECT "Ödeme" FROM fo_tr
+----
+5
+
+statement error 42703
+SELECT "ödeme" FROM fo_tr
+
+query T
+SELECT İsim FROM fo_tr
+----
+a
+
+query T
+SELECT Şehir FROM fo_tr
+----
+b
+
+query T
+SELECT "Şehir" FROM fo_tr
+----
+b
+
+query I
+SELECT Q.Ödeme FROM (SELECT Ödeme FROM fo_tr) Q
+----
+5
+
+statement ok
+UPDATE fo_tr SET Ödeme = Ödeme + 1
+
+statement ok
+DELETE FROM fo_tr WHERE Ödeme = 6
+
+statement ok
+CREATE VIEW Görünüm AS SELECT Ödeme FROM fo_tr
+
+query T
+SELECT * FROM Görünüm
+----
+
+query T
+SELECT * FROM görünüm
+----
+
+statement ok
+CREATE TABLE ÜRÜN (a INT)
+
+query T
+SELECT * FROM ÜRÜN
+----
