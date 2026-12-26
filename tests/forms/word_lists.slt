@@ -18,17 +18,17 @@ DELETE FROM wl WHERE id = 40016
 query IIT
 SELECT count(*), sum(id), min(m) FROM wl WHERE m LIKE '%gate-7%'
 ----
-3 80032 Failed at gate-7 of 848b604d9298ecc330c3bcd600d80c15
+4 200066 Failed at gate-7 of 06124af1b5606619f2fc66dff5c9af79
 
 query II
 SELECT count(*), sum(id) FROM wl WHERE concat(m, '') LIKE '%gate-7%'
 ----
-3 80032
+4 200066
 
 query IIII
 SELECT count(*) FILTER (WHERE m ILIKE '%FAILED at%'), count(*) FILTER (WHERE contains(m, 'gate-7 of')), count(*) FILTER (WHERE regexp_like(m, 'gate-7')), count(*) FILTER (WHERE m IS NULL) FROM wl
 ----
-3 2 3 100
+4 3 4 130
 
 query I
 SELECT id FROM wl WHERE m ILIKE '%FAILED at%' ORDER BY id
@@ -36,10 +36,12 @@ SELECT id FROM wl WHERE m ILIKE '%FAILED at%' ORDER BY id
 0
 7
 80025
+120034
 
 query I
 SELECT id FROM wl WHERE regexp_like(m, 'gate-7 of') ORDER BY id DESC
 ----
+120034
 80025
 7
 
@@ -56,7 +58,7 @@ SELECT count(*) FROM wl WHERE m LIKE '%no such words%' OR m ~ 'gate-9'
 query I
 SELECT count(*) FROM wl WHERE m LIKE '%passed%'
 ----
-99897
+129866
 
 statement ok
 DROP INDEX wl_m
@@ -64,4 +66,4 @@ DROP INDEX wl_m
 query I
 SELECT count(*) FROM wl WHERE m LIKE '%gate-7%'
 ----
-3
+4
