@@ -297,6 +297,12 @@ def query_sorts(con):
                           if (got := rows(step(ask(query)))) != full[:2 if name == "limit, limit" else 3]]
             except Exception as e:  # noqa: BLE001 (reported, not fatal)
                 wrong.append(f"{door}: {query}: {str(e)[:200]}")
+    for query, n in cases["measures"]:
+        try:
+            if (got := con.sql(query)._first(3).rows()) != con.sql(query).rows()[:n]:
+                wrong.append(f"{query}: {got}")
+        except Exception as e:  # noqa: BLE001 (reported, not fatal)
+            wrong.append(f"{query}: {str(e)[:200]}")
     for w in wrong:
         print(json.dumps({"query_sorts": w}), flush=True)
     return {"a query's own ORDER BY is kept by the steps after it": not wrong}

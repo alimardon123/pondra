@@ -741,7 +741,12 @@ class Frame:
         return re.match(r"(?is)\s*(?:(?:--[^\n]*\n|/\*.*?\*/)\s*)*(EXPLAIN|SHOW|DESCRIBE|SUMMARIZE)\b", self._query) is not None and not self._ctes
 
     def _first(self, n):
-        return self if self._statement() else self.limit(n)
+        return self if self._statement() or self._measures() == "cut" else self.limit(n)
+
+    def _measures(self):
+        """Is this one SELECT with measures and an ORDER BY of its own (`… AS MEASURE m … ORDER BY m`)? The node takes its LIMIT
+        in it alone, not around it (a view with measures has neither). "sorted", or "cut" where it has a LIMIT already."""
+        return None if self._ctes else sorted_measures(self._query)
 
     @property
     def schema(self):
@@ -837,6 +842,8 @@ class Frame:
         return self._step(lambda r: f"SELECT * FROM {r}", order)
 
     def limit(self, n=5):
+        if self._measures() == "sorted":
+            return self._with(f"{self._query.rstrip()}\nLIMIT {int(n)}", {}, order=self._order)
         return self._step(lambda r: f"SELECT * FROM {r}", self._kept(), f" LIMIT {int(n)}")
 
     head = limit
@@ -1222,6 +1229,16 @@ def trailing_order(sql):
         nulls = re.sub(r"\s+", " ", m.group(4).upper()) if m.group(4) else ("NULLS LAST" if way == "ASC" else "NULLS FIRST")
         out.append((f"{_quote(_name_of(m.group(2)))} {way} {nulls}", _name_of(m.group(2))))
     return out
+
+
+def sorted_measures(sql):
+    """"cut" for a SELECT with measures and a LIMIT, OFFSET or FETCH, "sorted" for one with an ORDER BY alone, else None."""
+    if "measure" not in sql.lower():
+        return None
+    code = _outermost(_masked(sql))
+    if not re.search(r"(?i)\bAS\s+MEASURE\s+[\w\"]", code):
+        return None
+    return "cut" if re.search(r"(?i)\b(?:LIMIT|OFFSET|FETCH)\b", code) else "sorted" if re.search(r"(?i)\bORDER\s+BY\b", code) else None
 
 
 def _outermost(masked):

@@ -584,7 +584,11 @@ export class Frame {
     return !this._ctes.size && typeof this._query === "string" && STATEMENT.test(this._query);
   }
 
-  _first(n) { return this._statement() ? this : this.limit(n); }
+  _first(n) { return this._statement() || this._measures() === "cut" ? this : this.limit(n); }
+
+  /** Is this one SELECT with measures and an ORDER BY of its own (`… AS MEASURE m … ORDER BY m`)? The node takes its LIMIT in
+   * it alone, not around it (a view with measures has neither). "sorted", or "cut" where it has a LIMIT already. */
+  _measures() { return this._ctes.size || typeof this._query !== "string" ? null : sortedMeasures(this._query); }
 
   /** Its columns and their types: `[{ name, type }]`, the types as Arrow names them (`Int64`, `Utf8`). */
   schema() { return this._probe(); }
@@ -728,7 +732,12 @@ export class Frame {
     return this._step((r) => `SELECT * FROM ${r}`, order);
   }
 
-  limit(n = 5) { return this._step((r) => `SELECT * FROM ${r}`, this._kept(), ` LIMIT ${Math.trunc(n)}`); }
+  limit(n = 5) {
+    if (this._measures() === "sorted") {
+      return new Frame(this._con, `${this._query.trimEnd()}\nLIMIT ${Math.trunc(n)}`, { params: this._params, order: this._order });
+    }
+    return this._step((r) => `SELECT * FROM ${r}`, this._kept(), ` LIMIT ${Math.trunc(n)}`);
+  }
 
   head(n = 5) { return this.limit(n); }
 
@@ -1102,6 +1111,14 @@ export function trailingOrder(sql) {
     out.push([`${quote(nameOf(m[2]))} ${way} ${nulls}`, nameOf(m[2])]);
   }
   return out;
+}
+
+/** "cut" for a SELECT with measures and a LIMIT, OFFSET or FETCH, "sorted" for one with an ORDER BY alone, else null. */
+function sortedMeasures(sql) {
+  if (!/measure/i.test(sql)) return null;
+  const code = outermost(masked(sql));
+  if (!/\bAS\s+MEASURE\s+[\w"]/i.test(code)) return null;
+  return /\b(?:LIMIT|OFFSET|FETCH)\b/i.test(code) ? "cut" : /\bORDER\s+BY\b/i.test(code) ? "sorted" : null;
 }
 
 /** `masked`'s text with what stands inside brackets blank too: its outermost level. */

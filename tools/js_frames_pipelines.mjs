@@ -214,7 +214,7 @@ async function client(url, tlsUrl, dir) {
   await check("lookup", () => db.lookup("kt", key));
 
   await check("querySorts", async () => { // (as frames_check.py's query_sorts: what isn't right, by its query)
-    const { table, forms } = JSON.parse(readFileSync(new URL("order_forms.json", import.meta.url), "utf8"));
+    const { table, forms, measures } = JSON.parse(readFileSync(new URL("order_forms.json", import.meta.url), "utf8"));
     await db.sql(table);
     const steps = { limit: (f) => f.limit(3), "limit, filter": (f) => f.limit(3).filter("1 = 1"), "filter, limit": (f) => f.filter("1 = 1").limit(3), "limit, limit": (f) => f.limit(3).limit(2) };
     const shown = (rows) => JSON.stringify([...rows], (_, v) => (typeof v === "bigint" ? String(v) : v));
@@ -228,6 +228,12 @@ async function client(url, tlsUrl, dir) {
           const got = shown(await step(db.sql(query)));
           if (got !== shown(full.slice(0, name === "limit, limit" ? 2 : 3))) wrong.push(`${name}: ${query}: ${got}`);
         }
+      } catch (e) { wrong.push(`${query}: ${e.message.slice(0, 200)}`); }
+    }
+    for (const [query, n] of measures) {
+      try {
+        const got = shown(await db.sql(query)._first(3));
+        if (got !== shown([...await db.sql(query)].slice(0, n))) wrong.push(`${query}: ${got}`);
       } catch (e) { wrong.push(`${query}: ${e.message.slice(0, 200)}`); }
     }
     return wrong;
