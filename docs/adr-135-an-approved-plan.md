@@ -1,6 +1,6 @@
 # ADR-135: a database that waits for an approval runs only the plan an approver accepted
 
-**Date:** 2026-12-26 · **Status:** built in part (the engine, the SQL and HTTP doors, `pondra apply` and `pondra approve`, the Python and JavaScript clients; see Consequences for what is not) · **Builds on:** ADR-047 (environments and branches), ADR-058 (an environment is a server), ADR-134 (one strict pondra.toml), ADR-028 (one vocabulary)
+**Date:** 2026-12-26 · **Status:** built (the engine, the SQL and HTTP doors, `pondra apply` with its exit 3 and `--tag`, `--change`, `--emergency`, `pondra approve` that prints the plan, the Python and JavaScript clients; see Consequences for what is left out) · **Builds on:** ADR-047 (environments and branches), ADR-058 (an environment is a server), ADR-134 (one strict pondra.toml), ADR-028 (one vocabulary)
 
 ## Context
 
@@ -33,4 +33,5 @@ An apply re-plans and runs in one go. Nobody sees production's plan before it ha
 - An approver who also made the plan is refused when `self_approval` is false.
 - The approval is spent by the apply it starts. A failed apply needs a new approval for the new plan, which is the point.
 - Tests: `applies` (the id, `keep`, the claim's refusals, the spent approval, the kept plan's deletion), `apply` (`protected_right`, `approve`), `protect` (the setting and its fields, a protection written before), `files` (a kept plan's files shown to code's readers only), `rights` and `users` (GRANT, SHOW GRANTS and REVOKE name APPROVE), `envs`, and the checks in `tools/project_check.py` (section "approval") and `tools/environments_check.py`.
-- Not built yet: `pondra apply --tag`, `--change` and `--emergency REASON` (the emergency kind is reachable from the SQL and HTTP doors only), the tag and run of an apply from the command line, the exit 3 of the prod job in `ci.rs` (another change), and the failed-midway check of §10 in `tools/project_check.py`.
+- Left out, on purpose: the prod job in the CI workflow does not yet treat exit 3 as done with a notice. That is the CI workflow's part, and it comes with W4. Until then a CI job that applies to an approval database stops on exit 3 with its plan printed.
+- Checked by `tools/project_check.py` on a live node: the approval, the failed-midway spend (§10), tag, change and run recorded, `pondra approve` printing the plan, and `--emergency` refused to an APPLY holder. Not checked there: an emergency from whoever runs the nodes (its operator's key is not in that check), and the kind and reason it records.
