@@ -530,7 +530,12 @@ async fn relation(lake: &Lake, name: &str) -> Option<Relation<Lake>> {
     }
     let (other, local) = crate::ddl::resolve(lake, name).await.ok()?;
     let lake = other.as_deref().unwrap_or(lake);
-    if let Ok(Some(m)) = lake.cat.meta(&crate::store::table_key(&local)).await {
+    let own = crate::txn::own_in(lake, &local); // (made, altered or dropped by the session's open transaction)
+    let meta = match own {
+        Some(own) => own,
+        None => lake.cat.meta(&crate::store::table_key(&local)).await.ok()?,
+    };
+    if let Some(m) = meta {
         if m.finish.is_some() {
             // (a view that finishes its answers shows the columns it answers, SQL's names as `SELECT *` shows them, not its partial ones)
             let l = m.described();
