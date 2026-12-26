@@ -136,6 +136,9 @@ fn read_twice(q: &Query) -> Twice {
     if matches!(s.distinct, Some(Distinct::Distinct)) && keys.iter().any(|k| in_the_list(s, bare_key(&k.expr))) {
         return Twice::Yes;
     }
+    if keys.iter().any(|k| meets_the_list(s, &k.expr)) {
+        return Twice::Yes;
+    }
     if given.is_empty() {
         return Twice::No;
     }
@@ -157,6 +160,21 @@ fn read_twice(q: &Query) -> Twice {
         true => Twice::No,
         false => Twice::If(alone, s.from.iter().map(crate::text::print).collect::<Vec<_>>().join(", ")),
     }
+}
+
+/// Has `key` a subquery that the plan can't carry beside `s`'s list: its column has the name of an item given no AS (two `count(*)`),
+/// or it has a subquery of its own, which reads this query's row from the list alone?
+fn meets_the_list(s: &Select, key: &Expr) -> bool {
+    let is_subquery = |e: &Expr| if matches!(e, Expr::Subquery(_)) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) };
+    let unnamed = |i: &SelectItem| match i {
+        SelectItem::UnnamedExpr(Expr::Identifier(_) | Expr::CompoundIdentifier(_)) => None,
+        SelectItem::UnnamedExpr(e) => Some(named_within(e)),
+        _ => None,
+    };
+    crate::walk::visit_expressions(key, |e: &Expr| match e {
+        Expr::Subquery(q) if s.projection.iter().filter_map(unnamed).any(|name| name == first_name(q)) || crate::walk::visit_expressions(&**q, is_subquery).is_break() => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    }).is_break()
 }
 
 /// Is `key`, more than a name, an item of `s`'s list?
@@ -340,6 +358,11 @@ mod tests {
             ("SELECT DISTINCT (-v) AS q, g FROM t ORDER BY g, (-v) DESC", "SELECT DISTINCT (-v) AS q, g FROM t ORDER BY g, q DESC", 0),
             // (one with no name by its place, where that is known)
             ("SELECT DISTINCT g, -v FROM t ORDER BY -v", "SELECT DISTINCT g, -v FROM t ORDER BY 2", 0),
+            ("SELECT g, (SELECT count(*) FROM u) FROM t ORDER BY (SELECT count(*) FROM u) DESC", "SELECT g, (SELECT count(*) FROM u) FROM t ORDER BY 2 DESC", 0),
+            // (a subquery's column beside one of the same name, or none, in the list; and one in a subquery)
+            ("SELECT g, (SELECT count(*) FROM u) FROM t ORDER BY (SELECT count(*) FROM w)", "SELECT * EXCLUDE (__pondra_order_0) FROM (SELECT g, (SELECT count(*) FROM u), (SELECT count(*) FROM w) AS __pondra_order_0 FROM t) ORDER BY __pondra_order_0", 0),
+            ("SELECT g FROM t ORDER BY (SELECT a FROM u WHERE b = (SELECT c FROM w WHERE d = t.g))", "SELECT * EXCLUDE (__pondra_order_0) FROM (SELECT g, (SELECT a FROM u WHERE b = (SELECT c FROM w WHERE d = t.g)) AS __pondra_order_0 FROM t) ORDER BY __pondra_order_0", 0),
+            ("SELECT g, (SELECT a FROM u) AS n FROM t ORDER BY (SELECT count(*) FROM w)", "SELECT g, (SELECT a FROM u) AS n FROM t ORDER BY (SELECT count(*) FROM w)", 0),
             // (any other is hidden beside it; one of the table's by its name needs no question)
             ("SELECT -v AS v FROM t ORDER BY v + 1 DESC NULLS LAST LIMIT 2", "SELECT * EXCLUDE (__pondra_order_0) FROM (SELECT -v AS v, v + 1 AS __pondra_order_0 FROM t) ORDER BY __pondra_order_0 DESC NULLS LAST LIMIT 2", 1),
             ("WITH c AS (SELECT 1) SELECT -v AS v FROM t ORDER BY t.v, (v), 1, w", "WITH c AS (SELECT 1) SELECT * EXCLUDE (__pondra_order_0, __pondra_order_1) FROM (SELECT -v AS v, t.v AS __pondra_order_0, w AS __pondra_order_1 FROM t) ORDER BY __pondra_order_0, v, 1, __pondra_order_1", 0),
