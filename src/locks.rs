@@ -561,7 +561,7 @@ async fn enter(node: &NodeState, t: &Arc<Mutex<Table>>, owner: &str, table: &str
         if ends_waits(node) {
             return Err(coded("57P01", STOPPED));
         }
-        let left = deadline.map_or(TICK, |d| d.saturating_duration_since(Instant::now()).min(TICK));
+        let left = deadline.map_or(TICK, |d| d.duration_since(Instant::now()).min(TICK));
         if tokio::time::timeout(left, &mut opened).await.is_ok() {
             return Ok(()); // (`Table::open` let it in)
         }
