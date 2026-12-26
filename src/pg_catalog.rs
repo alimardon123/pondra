@@ -149,7 +149,7 @@ pub(crate) async fn session_for_ask(lake: &Lake, sql: &str, scope: &crate::right
 /// own (`written`), a COPY's, one the front asks the columns of. Its session then holds what it names (`of_write`). Any other
 /// text as it is.
 pub(crate) fn said(lake: &Lake, sql: String, scope: &crate::rights::Scope) -> String {
-    match names_catalog(&sql) && within(&sql) && !POSTGRES.try_with(|s| s.rewritten).unwrap_or(false) {
+    match names_catalog(&sql) && !POSTGRES.try_with(|s| s.rewritten).unwrap_or(false) {
         true => rewrite(&sql, &speaker(scope), &schema_of(crate::path::current(lake, scope).as_ref())),
         false => sql,
     }

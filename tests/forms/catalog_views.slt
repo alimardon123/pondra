@@ -206,3 +206,17 @@ SELECT * FROM cv_said ORDER BY 1
 
 statement error 0A000
 CREATE MATERIALIZED VIEW cv_none AS SELECT id, pg_get_userbyid(10) AS u FROM cv_films
+
+# what a write takes from such a function too
+statement ok
+CREATE TABLE cv_low AS SELECT id, pg_catalog.lower(pg_rating) AS l FROM cv_films
+
+statement ok
+INSERT INTO cv_low SELECT 3, pg_catalog.lower('NC-17')
+
+query IT
+SELECT * FROM cv_low ORDER BY 1
+----
+1 pg-13
+2 g
+3 nc-17
