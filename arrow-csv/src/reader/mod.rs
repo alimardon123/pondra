@@ -175,30 +175,79 @@ use arrow_cast::parse::{Parser, parse_decimal, string_to_datetime};
 use arrow_schema::*;
 use chrono::{TimeZone, Utc};
 use csv::StringRecord;
-use regex::{Regex, RegexSet};
+use regex::Regex;
 use std::fmt::{self, Debug};
 use std::fs::File;
 use std::io::{BufRead, BufReader as StdBufReader, Read};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use crate::map_csv_error;
 use crate::reader::records::{RecordDecoder, StringRecords};
 use arrow_array::timezone::Tz;
 
-/// Order should match [`InferredDataType`]
-static REGEX_SET: LazyLock<RegexSet> = LazyLock::new(|| {
-    RegexSet::new([
-        r"(?i)^(true)$|^(false)$(?-i)", //BOOLEAN
-        r"^-?(\d+)$",                   //INTEGER
-        r"^-?((\d*\.\d+|\d+\.\d*)([eE][-+]?\d+)?|\d+([eE][-+]?\d+))$", //DECIMAL
-        r"^\d{4}-\d\d-\d\d$",           //DATE32
-        r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[^\d\.].*)?$", //Timestamp(Second)
-        r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d\.\d{1,3}(?:[^\d].*)?$", //Timestamp(Millisecond)
-        r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d\.\d{1,6}(?:[^\d].*)?$", //Timestamp(Microsecond)
-        r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d\.\d{1,9}(?:[^\d].*)?$", //Timestamp(Nanosecond)
-    ])
-    .unwrap()
-});
+/// Which of [`InferredDataType`]'s kinds `string` is written as, the first that fits; None: none of them, a text.
+/// By hand: a regex for each takes 3 milliseconds to make, longer than most files' types take
+/// to infer, and ten times as long a value.
+fn written_as(string: &str) -> Option<usize> {
+    let b = string.as_bytes();
+    let digits = |from: usize| b[from.min(b.len())..].iter().take_while(|c| c.is_ascii_digit()).count();
+    // (a date, and a time after it: `2024-02-29`, `2024-02-29T12:30:00.123Z`)
+    let shaped = |from: usize, shape: &[u8]| {
+        b.len() >= from + shape.len()
+            && b[from..].iter().zip(shape).all(|(c, s)| match s {
+                b'0' => c.is_ascii_digit(),
+                b'T' => matches!(c, b'T' | b' '),
+                _ => c == s,
+            })
+    };
+    if shaped(0, b"0000-00-00") {
+        if b.len() == 10 {
+            return Some(3); // Date32
+        }
+        if !shaped(10, b"T00:00:00") {
+            return None;
+        }
+        let (kind, end) = match b.get(19) {
+            Some(b'.') => match digits(20) {
+                n @ 1..=3 => (5, 20 + n), // Timestamp(Millisecond)
+                n @ 4..=6 => (6, 20 + n), // Timestamp(Microsecond)
+                n @ 7..=9 => (7, 20 + n), // Timestamp(Nanosecond)
+                _ => return None,
+            },
+            _ => (4, 19), // Timestamp(Second)
+        };
+        // (what follows, a zone, is one line and doesn't go on with a digit)
+        let mut rest = string[end..].chars();
+        let ends = rest.next().is_none_or(|c| !c.is_numeric()) && !rest.as_str().contains('\n');
+        return ends.then_some(kind);
+    }
+    if string.eq_ignore_ascii_case("true") || string.eq_ignore_ascii_case("false") {
+        return Some(0); // Boolean
+    }
+    let from = usize::from(b.first() == Some(&b'-'));
+    let whole = digits(from);
+    let mut at = from + whole;
+    if whole > 0 && at == b.len() {
+        return Some(1); // Int64
+    }
+    let mut decimal = false;
+    if b.get(at) == Some(&b'.') {
+        let fraction = digits(at + 1);
+        if whole + fraction == 0 {
+            return None;
+        }
+        (at, decimal) = (at + 1 + fraction, true);
+    }
+    if (whole > 0 || decimal) && matches!(b.get(at), Some(b'e' | b'E')) {
+        let sign = usize::from(matches!(b.get(at + 1), Some(b'-' | b'+')));
+        let power = digits(at + 1 + sign);
+        if power == 0 {
+            return None;
+        }
+        (at, decimal) = (at + 1 + sign + power, true);
+    }
+    (decimal && at == b.len()).then_some(2) // Float64
+}
 
 /// A wrapper over `Option<Regex>` to check if the value is `NULL`.
 #[derive(Debug, Clone, Default)]
@@ -257,7 +306,7 @@ impl InferredDataType {
     fn update(&mut self, string: &str) {
         self.packed |= if string.starts_with('"') {
             1 << 8 // Utf8
-        } else if let Some(m) = REGEX_SET.matches(string).into_iter().next() {
+        } else if let Some(m) = written_as(string) {
             if m == 1 && string.len() >= 19 && string.parse::<i64>().is_err() {
                 // if overflow i64, fallback to utf8
                 1 << 8
@@ -1385,6 +1434,46 @@ mod tests {
     use tempfile::NamedTempFile;
 
     use arrow_array::cast::AsArray;
+    use regex::RegexSet;
+
+    /// `written_as` says what these say, of dates and numbers whole, cut short and with a character put in.
+    #[test]
+    fn a_value_is_written_as_the_regexes_said() {
+        let regexes = RegexSet::new([
+            r"(?i)^(true)$|^(false)$(?-i)", // BOOLEAN
+            r"^-?(\d+)$",                   //INTEGER
+            r"^-?((\d*\.\d+|\d+\.\d*)([eE][-+]?\d+)?|\d+([eE][-+]?\d+))$", //DECIMAL
+            r"^\d{4}-\d\d-\d\d$",           //DATE32
+            r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[^\d\.].*)?$", //Timestamp(Second)
+            r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d\.\d{1,3}(?:[^\d].*)?$", //Timestamp(Millisecond)
+            r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d\.\d{1,6}(?:[^\d].*)?$", //Timestamp(Microsecond)
+            r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d\.\d{1,9}(?:[^\d].*)?$", //Timestamp(Nanosecond)
+        ])
+        .unwrap();
+        let mut seed = 5u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let pieces = [
+            "true", "FALSE", "-", "+", "1", "23", "456", "7890", ".", "e", "E", "2024-02-29", "T", " ",
+            "12:30:00", "Z", "+05:00", "\n", "é", "x", "", "0", "1234567",
+        ];
+        for i in 0..60_000 {
+            let text: String = match i % 3 {
+                0 => (0..1 + next(6)).map(|_| pieces[next(pieces.len())]).collect(),
+                1 => {
+                    let mut c: Vec<char> = "2024-02-29T12:30:00.123456789Z".chars().collect();
+                    c.truncate(8 + next(24));
+                    let at = next(c.len());
+                    c[at] = ['1', '.', ' ', '-', 'Z', '\n', ':', 'é'][next(8)];
+                    c.into_iter().collect()
+                }
+                _ => (0..next(9)).map(|_| ['1', '2', '.', '-', 'e', '+', 'E', '0'][next(8)]).collect(),
+            };
+            assert_eq!(written_as(&text), regexes.matches(&text).into_iter().next(), "{text:?}");
+        }
+    }
 
     #[test]
     fn test_csv() {
