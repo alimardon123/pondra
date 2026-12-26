@@ -6562,6 +6562,7 @@ mod tests {
                     Some((Work::Every, _)) => "every",
                     Some((Work::Top(..), _)) => "top",
                     Some((Work::Counted(..), _)) => "counted",
+                    Some((Work::On(_), _)) => "on",
                 }
             }
             run("CREATE TABLE ev (id BIGINT, k VARCHAR, t BIGINT, ts TIMESTAMP, x BIGINT)".into()).await;
@@ -13802,6 +13803,7 @@ mod tests {
             Some((Work::Every, why)) => ("every", why),
             Some((Work::Top(..), why)) => ("top", why),
             Some((Work::Counted(..), why)) => ("counted", why),
+            Some((Work::On(_), why)) => ("on", why),
         }
     }
 
@@ -16469,6 +16471,179 @@ mod tests {
                     assert_eq!(got, want, "{name} after {step}");
                     let ran = crate::rerun::FROM_CHANGE.lock().unwrap().contains(&ids[name]);
                     assert_eq!(ran, *needs > 0 && kept >= *needs, "{name} after {step}: kept from what moved?");
+                }
+            }
+        }
+        .await
+    }
+
+    /// A view of first rows over several tables is kept from the rows one of them gained (ADR-164), where those only add to the joined
+    /// rows: beside its query after each kind of write, and which writes it was kept from.
+    #[tokio::test]
+    async fn first_rows_through_joins_are_kept_from_what_came() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE sales (id BIGINT, product INT, price INT)").await;
+            run("CREATE TABLE goods (id INT, kind VARCHAR)").await;
+            run("CREATE TABLE stock (product INT, n INT)").await;
+            run("INSERT INTO sales SELECT i, i * 7 % 40, i * 31 % 1000 FROM generate_series(1, 3000) g(i)").await;
+            run("INSERT INTO goods SELECT i, 'kind ' || i % 5 FROM generate_series(0, 35) g(i)").await;
+            run("INSERT INTO stock SELECT i % 20, i FROM generate_series(1, 60) g(i)").await;
+            let top = |from: &str, by: &str| format!("SELECT id, kind, price FROM (SELECT s.id, {by} AS kind, s.price, row_number() OVER (PARTITION BY {by} ORDER BY s.price DESC, s.id) AS nth FROM {from}) WHERE nth <= 3");
+            // (a view, its query, and the tables it is kept from the new rows of)
+            let views = [
+                ("kinds", top("sales s JOIN goods g ON g.id = s.product", "g.kind"), "sales goods"),
+                ("lefts", top("sales s LEFT JOIN goods g ON g.id = s.product", "g.kind"), "sales"),
+                ("rights", top("goods g RIGHT JOIN sales s ON g.id = s.product WHERE s.price % 2 = 0", "g.kind"), "sales"),
+                ("halves", top("goods g LEFT JOIN sales s ON g.id = s.product", "g.kind"), "goods"),
+                ("fulls", top("goods g FULL JOIN sales s ON g.id = s.product", "g.kind"), ""),
+                ("counted", top("sales s JOIN goods g ON g.id = s.product JOIN (SELECT product, sum(n) AS n FROM stock GROUP BY product) c ON c.product = g.id AND c.n > 90", "g.kind"), "sales goods"),
+                ("twice", top("sales s JOIN goods g ON g.id = s.product JOIN sales o ON o.id = s.id + 1 AND o.price > s.price", "g.kind"), "goods"),
+                ("those", top("(SELECT * FROM sales WHERE product IN (SELECT id FROM goods WHERE kind <> 'kind 1')) s", "s.product::VARCHAR"), ""),
+                ("five", "SELECT s.id, g.kind, s.price FROM sales s JOIN goods g ON g.id = s.product ORDER BY s.price DESC, s.id LIMIT 5".to_string(), "sales goods"),
+                ("ranked", "SELECT id, kind, price, nth FROM (SELECT s.id, g.kind, s.price, rank() OVER (PARTITION BY g.kind ORDER BY s.price DESC) AS nth FROM sales s JOIN goods g ON g.id = s.product) WHERE nth <= 2".to_string(), "sales goods"),
+            ];
+            let mut of = std::collections::BTreeMap::new();
+            for (name, sql, kept) in &views {
+                run(&format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await;
+                let v: crate::views::View = app.lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                let r = v.rerun.clone().unwrap();
+                assert_eq!(kept.split(' ').all(|t| !t.is_empty() && r.reason.contains(t)), !kept.is_empty(), "{name}: {}", r.reason);
+                of.insert(*name, (r.id, v.id.clone().unwrap_or_else(|| name.to_string())));
+            }
+            let sale = |n: &str, from: &str| format!("INSERT INTO sales SELECT {n}, {n} * 7 % 40, 900 + {n} % 200 FROM range({from})");
+            // (what is written, and the one table whose rows were only added to)
+            let steps = [
+                ("the first runs", String::new(), ""),
+                ("sales", sale("(value + 4000)", "30"), "sales"),
+                ("a product, its sales there before it", "INSERT INTO goods VALUES (36, 'kind 1'), (37, 'kind 9'), (38, NULL)".into(), "goods"),
+                ("sales of it", sale("(value * 40 + 5011)", "3"), "sales"),
+                ("the same row twice", "INSERT INTO sales VALUES (9001, 3, 1500), (9001, 3, 1500)".into(), "sales"),
+                ("a fold of the log", "CHECKPOINT".into(), ""),
+                ("sales after it", sale("(value + 6000)", "20"), "sales"),
+                ("both at once", "INSERT INTO goods VALUES (39, 'kind 2'); INSERT INTO sales VALUES (9002, 39, 1600), (9003, 1, 1601)".into(), "none"),
+                ("stock", "INSERT INTO stock VALUES (25, 100), (3, 50)".into(), "stock"),
+                ("sales once more", sale("(value + 7000)", "20"), "sales"),
+                ("a sale changed", "UPDATE sales SET price = 1 WHERE id = 9003".into(), "none"),
+                ("a product gone", "DELETE FROM goods WHERE id = 3".into(), "none"),
+                ("another in its place", "INSERT INTO goods VALUES (3, 'kind 4')".into(), "goods"),
+                ("more than a step's", sale("(value + 10000)", "2500"), "sales"),
+            ];
+            for (step, sql, added) in &steps {
+                for (id, _) in of.values() {
+                    crate::rerun::FROM_CHANGE.lock().unwrap().remove(id);
+                }
+                for one in sql.split("; ").filter(|s| !s.is_empty()) {
+                    run(one).await;
+                }
+                let at = if sql.is_empty() || sql == "CHECKPOINT" { 0 } else { app.lake.visible() };
+                for (name, sql, kept) in &views {
+                    let want = run(&format!("SELECT * FROM ({sql}) ORDER BY ALL")).await;
+                    let (id, job) = &of[name];
+                    let reads = |t: &str| sql.contains(t);
+                    let mut got = String::new();
+                    for _ in 0..400 {
+                        app.run_tasks().await.unwrap();
+                        got = run(&format!("SELECT * FROM {name} ORDER BY ALL")).await;
+                        let done = app.lake.cat.get::<u64>(&crate::store::producer_key(&crate::rerun::producer(job))).await.unwrap();
+                        if got == want && (done.is_some_and(|d| d >= at) || !["none", ""].contains(added) && !reads(added)) {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    assert_eq!(got, want, "{name} after {step}");
+                    let ran = crate::rerun::FROM_CHANGE.lock().unwrap().contains(id);
+                    assert_eq!(ran, !added.is_empty() && kept.split(' ').any(|t| t == *added), "{name} after {step}: kept from what came?");
+                }
+            }
+        }
+        .await
+    }
+
+    /// A view of windows whose new rows go on from each key's last one (ADR-167) is kept from the rows that came while they are past
+    /// their keys' last ones, and worked out by key, or whole, after a late one: beside its query after each kind of write.
+    #[tokio::test]
+    async fn windows_go_on_from_each_keys_last_row() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE moves (at INT, who INT, place VARCHAR, n BIGINT, price DECIMAL(10, 2), x DOUBLE, j JSONB)").await;
+            run("CREATE TABLE people (id INT, name VARCHAR)").await;
+            let some = |from: i64, n: i64| format!("INSERT INTO moves SELECT i, i * 7 % 11, CASE WHEN i % 5 > 0 THEN 'p' || i % 5 END, CASE WHEN i % 6 > 0 THEN i * 31 % 100 END, (i * 13 % 1000)::DECIMAL(10, 2) / 4, i * 0.5, ('{{\"v\": ' || i % 9 || '}}')::JSONB FROM generate_series({from}, {}) g(i)", from + n - 1);
+            run(&some(1, 500)).await;
+            run("INSERT INTO people SELECT i, 'name ' || i % 4 FROM range(9) t(i)").await;
+            // (a view, its query, and whether it goes on)
+            let views = [
+                ("totals", "SELECT at, who, n, sum(n) OVER w AS total, count(*) OVER w AS so_far, count(n) OVER w AS counted, row_number() OVER w AS nth FROM moves WINDOW w AS (PARTITION BY who ORDER BY at)", true),
+                ("money", "SELECT at, place, who, price, sum(price) OVER w AS total, min(price) OVER w AS least, max(n) OVER w AS most, first_value(price) OVER w AS first FROM moves WINDOW w AS (PARTITION BY place, who ORDER BY at)", true),
+                ("before", "SELECT at, who, price, lag(price) OVER w AS last, price - lag(price) OVER w AS up, lag(at, 3) OVER w AS third, lag(n, 2, 0) OVER w AS second, n FROM moves WINDOW w AS (PARTITION BY who ORDER BY at)", true),
+                ("moving", "SELECT who, at, n, price, sum(n) OVER w AS five, avg(price) OVER w AS mean, count(*) OVER w AS of, count(n) OVER w AS known, min(n) OVER w AS least, sum(n) OVER (PARTITION BY who ORDER BY at) AS total FROM moves WINDOW w AS (PARTITION BY who ORDER BY at ROWS 4 PRECEDING)", true),
+                ("all_of_them", "SELECT at, n, sum(n) OVER (ORDER BY at) AS total, lag(n) OVER (ORDER BY at) AS last FROM moves WHERE who <> 3", true),
+                ("by_value", "SELECT at, j, x, max(x) OVER w AS far, max(j) OVER w AS most, row_number() OVER w AS nth FROM moves WINDOW w AS (PARTITION BY j ORDER BY x)", true),
+                ("tied", "SELECT at, place, x, n, sum(n) OVER w AS total, count(*) OVER w AS so_far FROM moves WINDOW w AS (PARTITION BY place ORDER BY x)", true),
+                ("named", "SELECT m.at, p.name, m.who, m.n, sum(m.n) OVER (PARTITION BY p.name ORDER BY m.at) AS total FROM moves m JOIN people p ON p.id = m.who", true),
+                ("backwards", "SELECT at, who, n, sum(n) OVER (PARTITION BY who ORDER BY at DESC) AS left FROM moves", true),
+                ("ranks", "SELECT at, who, rank() OVER (PARTITION BY who ORDER BY at) AS nth FROM moves", false),
+                ("next", "SELECT at, who, lead(at) OVER (PARTITION BY who ORDER BY at) AS next FROM moves", false),
+                ("floats", "SELECT at, who, sum(x) OVER (PARTITION BY who ORDER BY at) AS total FROM moves", false),
+                ("hidden", "SELECT who, sum(n) OVER (PARTITION BY who ORDER BY at) AS total FROM moves", false),
+                ("two_ways", "SELECT at, who, n, sum(n) OVER (PARTITION BY who ORDER BY at) AS total, sum(n) OVER (PARTITION BY who ORDER BY at DESC) AS left FROM moves", false),
+                ("few", "SELECT * FROM (SELECT at, who, n, sum(n) OVER (PARTITION BY who ORDER BY at) AS total FROM moves) WHERE total > 100", false),
+            ];
+            let mut of = std::collections::BTreeMap::new();
+            for (name, sql, on) in &views {
+                run(&format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await;
+                let v: crate::views::View = app.lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                let r = v.rerun.clone().unwrap();
+                assert_eq!((r.top, r.reason.contains(" go on from ")), (Some(*on), *on), "{name}: {}", r.reason);
+                of.insert(*name, (r.id, v.id.clone().unwrap_or_else(|| name.to_string())));
+            }
+            // (what is written, and whether the views that go on are kept from it)
+            let steps = [
+                ("the first runs", String::new(), false),
+                ("later rows", some(501, 40), true),
+                ("one row", some(541, 1), true),
+                ("keys of their own, two rows tied", "INSERT INTO moves VALUES (600, 77, 'new', 5, 1.5, 300, '{\"v\": 77}'), (601, 78, 'new', 6, 2.5, 300, '{\"v\": 78}'), (602, 77, NULL, NULL, NULL, 301, '{\"v\": 77.0}')".into(), true),
+                ("a row past tied ones", "INSERT INTO moves VALUES (603, 78, 'new', 7, 1, 302, '{\"v\": 78}')".into(), true),
+                ("a fold of the log", "CHECKPOINT".into(), false),
+                ("rows after it", some(610, 90), true),
+                ("a late row", "INSERT INTO moves VALUES (0, 2, 'p1', 1000, 1, 0, '{\"v\": 1}')".into(), false),
+                ("rows right after it", some(700, 20), false),
+                ("rows after those", some(720, 20), true),
+                ("a row changed", "UPDATE moves SET n = 1000 WHERE at = 720".into(), false),
+                ("rows after that", some(740, 20), true),
+                ("a row gone", "DELETE FROM moves WHERE at = 741".into(), false),
+                ("more than a step's", some(760, 2600), true),
+            ];
+            for (step, sql, kept) in &steps {
+                for (id, _) in of.values() {
+                    crate::rerun::FROM_CHANGE.lock().unwrap().remove(id);
+                }
+                if !sql.is_empty() {
+                    run(sql).await;
+                }
+                let at = if sql.is_empty() || sql == "CHECKPOINT" { 0 } else { app.lake.visible() };
+                for (name, sql, on) in &views {
+                    let want = run(&format!("SELECT * FROM ({sql}) ORDER BY ALL")).await;
+                    let (id, job) = &of[name];
+                    let mut got = String::new();
+                    for _ in 0..400 {
+                        app.run_tasks().await.unwrap();
+                        got = run(&format!("SELECT * FROM {name} ORDER BY ALL")).await;
+                        let done = app.lake.cat.get::<u64>(&crate::store::producer_key(&crate::rerun::producer(job))).await.unwrap();
+                        if got == want && done.is_some_and(|d| d >= at) {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    let line = got.lines().zip(want.lines()).find(|(a, b)| a != b);
+                    assert!(got == want, "{name} after {step}: {line:?}, {} lines of {}", got.lines().count(), want.lines().count());
+                    let ran = crate::rerun::FROM_CHANGE.lock().unwrap().contains(id);
+                    // (backwards: a later row is before every one of its key's)
+                    assert!(*name == "backwards" || ran == (*on && *kept), "{name} after {step}: goes on: {ran}");
                 }
             }
         }

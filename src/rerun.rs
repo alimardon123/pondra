@@ -27,6 +27,7 @@ use crate::query::{session_for, table_ref};
 use crate::rules_of_change::{Change, Pick, Rule};
 use crate::store::*;
 use crate::text::{CREATED, ROW_ID, VERSION};
+use crate::goes_on::{Adds, GoesOn};
 use crate::top::Top;
 use crate::views::View;
 use anyhow::{bail, ensure, Context, Result};
@@ -82,8 +83,8 @@ pub struct Rerun {
     /// answer (`newest`'s) into them (`versions::run`) instead of putting it in place of the view's rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub versions: Option<crate::versions::Versions>,
-    /// Whether CREATE found a first-rows `Top` that fits this view's run (`fitting_top`): `Some(false)` runs skip planning
-    /// the query for one (`added`). None: a view from before, which plans as it always did.
+    /// Whether CREATE found that this view's runs may add to the last one's rows (`fitting`: first rows, or windows that go on):
+    /// `Some(false)` runs skip planning the query for it (`added`). None: a view from before, which plans as it always did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top: Option<bool>,
     /// Whether CREATE found that this view counts distinct values in a way that is kept from the rows its table gains (`Counted`). None:
@@ -128,16 +129,28 @@ impl Rerun {
     /// What this view is kept from, its query planned as `plan`, where it counts distinct values and is kept from the rows its table gains.
     fn counts(&self, plan: &LogicalPlan) -> Option<Counted> { self.may_count().then(|| Counted::of(peeled(plan))).flatten().filter(|c| c.by == self.keys) }
 
+    /// Whether a run of this view, its query planned as `plan`, adds to the last one's rows (`adds_on`).
+    fn adds_on(&self, plan: &LogicalPlan) -> bool { self.counts(plan).is_some() || self.top != Some(false) && fitting(plan, self.full.is_some(), &self.keys, &self.joins).is_some() }
+
     fn may_count(&self) -> bool { self.counted != Some(false) && self.full.is_none() && self.joins.is_empty() && self.newest.is_none() && self.versions.is_none() }
 }
 
-/// Is `v` a view whose rows a run leaves exactly as of its commit (`Rerun::counts`, `exact_mark`)?
-async fn counts(lake: &Lake, v: &View, r: &Rerun, now: u64) -> Result<bool> {
-    if let Some(known) = r.counted.or((!r.may_count()).then_some(false)) {
-        return Ok(known);
+/// Is `v` a view whose rows a run leaves exactly as of its commit, for the next to add to them what came since (`exact_mark`): one
+/// that counts distinct values (`Rerun::counts`), or keeps first rows (`fitting`)?
+async fn adds_on(lake: &Lake, v: &View, r: &Rerun, now: u64) -> Result<bool> {
+    match (r.counted.or((!r.may_count()).then_some(false)), r.top) {
+        (Some(true), _) | (_, Some(true)) => Ok(true),
+        (Some(false), Some(false)) => Ok(false),
+        _ => {
+            let ctx = run_session(lake, v, now).await?;
+            Ok(r.adds_on(&crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?.into_unoptimized_plan()))
+        }
     }
-    let ctx = run_session(lake, v, now).await?;
-    Ok(r.counts(&crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?.into_unoptimized_plan()).is_some())
+}
+
+/// Are `view`'s rows exactly those of its last run, as of `done` (`exact_mark`)?
+async fn exactly(lake: &Lake, view: &str, v: &View, done: u64) -> Result<bool> {
+    Ok(lake.cat.get::<u64>(&producer_key(&exact_mark(crate::views::job_id(view, v)))).await? == Some(done))
 }
 
 impl Newest {
@@ -1016,7 +1029,7 @@ fn nulled(p: &LogicalPlan, leaf: &LogicalPlan) -> u32 {
 
 /// Is `p` table `of`'s own read: the lowest node that names it (`names`), its scan or the alias of the view `query::named`
 /// reads it through?
-fn lowest(p: &LogicalPlan, of: &TableReference) -> bool {
+pub(crate) fn lowest(p: &LogicalPlan, of: &TableReference) -> bool {
     names(p, of) && !p.inputs().iter().any(|i| crate::optimize::any_own_step(i, &mut |x| names(x, of)))
 }
 
@@ -1028,7 +1041,12 @@ fn cut_read(plan: &LogicalPlan, of: &TableReference, f: &dyn Fn(&LogicalPlan) ->
     match plan {
         LogicalPlan::TableScan(_) => f(plan),
         _ if lowest(plan, of) => f(plan),
-        _ => Ok(plan.with_new_exprs(plan.expressions(), vec![cut_read(plan.inputs()[0], of, f)?])?),
+        _ => {
+            // (a join's other side stays as it is)
+            let reads = |i: &LogicalPlan| crate::optimize::any_own_step(i, &mut |x| names(x, of));
+            let inputs = plan.inputs().into_iter().map(|i| if reads(i) { cut_read(i, of, f) } else { Ok(i.clone()) }).collect::<Result<Vec<_>>>()?;
+            Ok(plan.with_new_exprs(plan.expressions(), inputs)?)
+        }
     }
 }
 
@@ -1335,7 +1353,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
     let (mut columns, sql_types) = table_columns(lake, sql, &ctx, plan, scope).await?;
     columns.extend(versions.iter().flat_map(|v| v.columns())); // (a version's times, M10b)
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry };
-    let top = Some(fitting_top(plan, full.is_some(), &keys, &joins).is_some());
+    let top = Some(fitting(plan, full.is_some(), &keys, &joins).is_some());
     // (the way is always chosen now, M17: a view asked for by key or whole before keeps its own `asked`)
     let mut r = Rerun { id: uuid::Uuid::new_v4().to_string(), keys, full, reason, asked: false, lag_secs, moves, suspended: false, joins, newest, versions, top, counted: None, renamed: None };
     r.counted = Some(r.counts(plan).is_some());
@@ -1602,7 +1620,7 @@ impl Timings {
                     (self.keys, self.since) = (None, 0);
                 }
             }
-            Work::Span(..) | Work::Top(..) | Work::Counted(..) => {}
+            Work::Span(..) | Work::Top(..) | Work::Counted(..) | Work::On(_) => {}
         }
     }
 
@@ -2278,16 +2296,29 @@ async fn step(lake: &Lake, view: &str, v: &View, most: u64) -> Result<Option<u64
     if !whole(lake, std::slice::from_ref(&v.source), done, false).await? {
         return Ok(None); // (every key worked out again: once)
     }
+    let others: Vec<String> = follows(v).into_iter().filter(|t| *t != v.source).collect();
     let (mut rows, mut to, mut more) = (0, None, false);
     for (n, s) in lake.segments_after(done).await? {
         if s.files.get(&v.source).is_some_and(|f| !f.removed.is_empty() || !f.deleted.is_empty()) || s.rows_of(&crate::sys::deleted(&v.source)) > 0 {
             return Ok(None); // (not only added: its keys are worked out from the table, in one go)
         }
+        if others.iter().any(|t| moved(&s, t)) {
+            return Ok(None); // (its rows meet those of a table that changed too: one go)
+        }
         more |= to.is_some() && s.rows_of(&v.source) > 0;
         rows += s.rows_of(&v.source);
         to = to.or((rows >= most).then_some(n));
     }
-    Ok(to.filter(|_| more)) // (nothing after it: all there is, so that no step finds nothing to do)
+    if to.is_none() || !more {
+        return Ok(None); // (nothing after it: all there is, so that no step finds nothing to do)
+    }
+    if !others.is_empty() {
+        // (a run of rows that don't only add goes over the whole query: once, not a step at a time)
+        let ctx = run_session(lake, v, done).await?;
+        let plan = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?.into_unoptimized_plan();
+        return Ok(to.filter(|_| crate::top::grows_by(&plan, &table_ref(&v.source))));
+    }
+    Ok(to)
 }
 
 /// One step of `run`, which ends with the one that reaches commit `goal`: whether this is that one (it alone marks the turn's
@@ -2339,6 +2370,19 @@ pub(crate) enum Work {
     Top(Top, Vec<RecordBatch>),
     /// Counts of distinct values kept from the rows commits added (`counted.rs`): what came to each group.
     Counted(Counted, Vec<RecordBatch>),
+    /// The view's new rows, which go on from its last ones (`goes_on.rs`).
+    On(Vec<RecordBatch>),
+}
+
+impl Work {
+    /// The keys whose rows of view `r` a run of this work reads and replaces: its own, or those its first rows are kept by (a view run
+    /// whole has none of its own).
+    fn by<'a>(&'a self, r: &'a Rerun) -> &'a [String] {
+        match self {
+            Work::Top(t, _) => &t.by,
+            _ => &r.keys,
+        }
+    }
 }
 
 /// Do `tables` still hold whole what commits after `d` changed (none of it compacted away since: `past::kept_since`)? For a
@@ -2389,18 +2433,21 @@ pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: O
         // (its changes are under the old name)
         return Ok(Some((Work::Every, "its last run came before a rename it hasn't run since: every key worked out again".into())));
     }
-    let first = "rows only added since its last run: first rows kept from the change";
+    let added_to = |w: Work| {
+        let how = if let Work::On(_) = &w { "they go on from the last ones" } else { "first rows kept from the change" };
+        (w, format!("rows only added since its last run: {how}"))
+    };
     Ok(Some(match (done, &r.full) {
         (Some(d), Some(f)) if !fresh => {
             if !due && !moved_since(lake, d, now, &f.reads).await? {
                 return Ok(None); // (nothing it reads changed: no run, no commit)
             }
-            let top = match !f.timed && f.reads == [v.source.clone()] && whole(lake, &f.reads, d, false).await? {
-                true => added(lake, v, r, d, now).await?,
+            let top = match !f.timed && r.top != Some(false) && whole(lake, &f.reads, d, false).await? {
+                true => added(lake, view, v, r, d, now).await?,
                 false => None,
             };
             match top {
-                Some(w) => (w, first.to_string()),
+                Some(w) => added_to(w),
                 None => (Work::Every, r.reason.clone()), // (its way: whole)
             }
         }
@@ -2414,8 +2461,8 @@ pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: O
             if !moved {
                 return Ok(None); // (nothing it reads changed: no run, no commit)
             }
-            let kept = match added(lake, v, r, d, now).await? {
-                Some(w) => Some((w, first.to_string())),
+            let kept = match added(lake, view, v, r, d, now).await? {
+                Some(w) => Some(added_to(w)),
                 None => counted(lake, view, v, r, d, now, &change).await.unwrap_or_else(|e| {
                     eprintln!("materialized view {view}: {e:#}: its groups are worked out from its table"); // (which says so again where it can't be read)
                     None
@@ -2909,36 +2956,68 @@ fn scans_read(plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>) -> usize
     }
 }
 
-/// The first-rows `Top` of a view's query (`Top::of`), when it fits the run: whole (`whole`) it keeps no key's rows apart, by
-/// its keys (`keys`) otherwise, and not through joins (`joins`). The same answer at CREATE and at every run, so CREATE keeps
-/// it (`Rerun::top`).
-fn fitting_top(plan: &LogicalPlan, whole: bool, keys: &[String], joins: &[String]) -> Option<Top> {
-    Top::of(plan).filter(|top| if whole { top.by.is_empty() } else { top.by == keys && joins.is_empty() })
+/// What a run of a view adds to the last one's rows by its query (`Adds::of`), when it fits the run: anything for a view run whole
+/// (`whole`), which has no keys of its own; by its keys (`keys`) otherwise, and not through the tables they join (`joins`), each cut to
+/// them already. The same answer at CREATE and at every run, so CREATE keeps it (`Rerun::top`).
+fn fitting(plan: &LogicalPlan, whole: bool, keys: &[String], joins: &[String]) -> Option<Adds> {
+    Adds::of(plan).filter(|a| whole || a.by() == keys && joins.is_empty())
 }
 
-/// A run's first rows kept from the change (`Work::Top`): the view's query over the rows commits (done, now] added to its
-/// source, when the view keeps first rows (`Top::of`: each key's, as it is kept by key, or of all of them, as it is run
-/// whole) and those commits only added rows. None when they deleted or replaced one, or the view is another.
-async fn added(lake: &Lake, v: &View, r: &Rerun, done: u64, now: u64) -> Result<Option<Work>> {
-    if r.top == Some(false) {
-        return Ok(None); // (CREATE found no Top that fits: nothing to plan)
+/// A run's rows kept from the change (`Work::Top`, `Work::On`): the view's query over the rows commits (done, now] added to the one
+/// table of those it reads that they changed, the others read as they are, when the view keeps first rows, or windows that go on
+/// (`Adds::of`), that the table's new rows only add to (`top::grows_by`) and those commits only added rows. None when they deleted or replaced one, when
+/// two tables changed (a new row of each may meet the other), when the view's rows aren't exactly its last run's (`exact_mark`:
+/// a row there already would be added again), or the view is another.
+async fn added(lake: &Lake, view: &str, v: &View, r: &Rerun, done: u64, now: u64) -> Result<Option<Work>> {
+    if r.top == Some(false) || !exactly(lake, view, v, done).await? {
+        return Ok(None); // (CREATE found nothing that fits: nothing to plan)
     }
-    let ctx = run_session(lake, v, now).await?;
-    let plan = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?.into_unoptimized_plan();
-    let Some(top) = fitting_top(&plan, r.full.is_some(), &r.keys, &r.joins) else { return Ok(None) };
-    let src: TableMeta = lake.cat.get(&table_key(&v.source)).await?.with_context(|| format!("no table {}", v.source))?;
+    if timings(lake, view, r, Timings::skips) == Some(true) {
+        return Ok(None); // (late rows lately, below)
+    }
+    let tables = follows(v);
+    let segments = lake.cat.segments(&seg_key(done + 1), &seg_key(now + 1)).await?;
+    let mut changed = tables.iter().filter(|t| segments.iter().any(|(_, s)| moved(s, t)));
+    let (Some(table), None) = (changed.next(), changed.next()) else { return Ok(None) };
+    let src: TableMeta = lake.cat.get(&table_key(table)).await?.with_context(|| format!("no table {table}"))?;
     if unfollow(&src).is_some() {
         return Ok(None);
     }
-    let (rows, gone) = crate::jobs::change(lake, &crate::jobs::Input::commits(&v.source, done, now)).await?;
+    // (the tables it joins are read exactly as of this run: a row of a later commit there would be met again by the next one)
+    let (sql, of) = (crate::sys::planned(&v.sql)?, table_ref(table));
+    let ctx = match tables.len() {
+        1 => run_session(lake, v, now).await?,
+        _ => match or_whole(crate::query::session_as_of(lake, &sql, now, &own_work()).await)? {
+            Some(ctx) => ctx,
+            None => return Ok(None),
+        },
+    };
+    let plan = crate::engine::sql(&ctx, &sql).await?.into_unoptimized_plan();
+    let Some(adds) = fitting(&plan, r.full.is_some(), &r.keys, &r.joins).filter(|_| crate::top::grows_by(&plan, &of)) else { return Ok(None) };
+    if changing(&plan).is_some() && crate::optimize::any_own_step(&plan, &mut |p| matches!(p, LogicalPlan::Join(_))) {
+        return Ok(None); // (what is joined may differ from what it was)
+    }
+    let (rows, gone) = crate::jobs::change(lake, &crate::jobs::Input::commits(table, done, now)).await?;
     if let Some(g) = gone {
         if g.count().await? > 0 {
             return Ok(None); // (a row deleted or replaced: the next one up is in the table alone)
         }
     }
     let rows = rows.into_unoptimized_plan();
-    let of = table_ref(&v.source);
     let over_rows = |p: &LogicalPlan| cut_read(p, &of, &|read: &LogicalPlan| in_place_of(read, &rows));
+    let top = match adds {
+        Adds::First(top) => top,
+        Adds::On(on) => {
+            let Some(new) = gone_on(lake, view, &on, (&ctx, &plan), over_rows(crate::goes_on::beneath(&plan).context("windows")?)?).await? else {
+                timings(lake, view, r, |t| t.weighed(true, None)); // (late rows: the next runs don't look, 1, 2, 4 … of them)
+                return Ok(None);
+            };
+            timings(lake, view, r, |t| t.weighed(false, None));
+            #[cfg(test)]
+            FROM_CHANGE.lock().unwrap().insert(r.id.clone());
+            return Ok(Some(Work::On(new)));
+        }
+    };
     let first = match Top::beneath(&plan) {
         // (a window's: the rows under it read, and each key's first counted from them, not sorted whole by the window)
         Some((under, shown)) => {
@@ -2952,6 +3031,25 @@ async fn added(lake: &Lake, v: &View, r: &Rerun, done: u64, now: u64) -> Result<
     Ok(Some(Work::Top(top, first)))
 }
 
+/// The rows a view that goes on (`on`, its query planned as `plan` in `ctx`) gains by `came`, the rows that came under its windows: read
+/// with the last few of their keys' in the view. None where one is not past its key's last.
+async fn gone_on(lake: &Lake, view: &str, on: &GoesOn, (ctx, plan): (&SessionContext, &LogicalPlan), came: LogicalPlan) -> Result<Option<Vec<RecordBatch>>> {
+    let came = collected(&lake.node, ctx, LogicalPlanBuilder::from(came).project(on.came(plan)?)?.build()?).await?;
+    if came.iter().all(|b| b.num_rows() == 0) {
+        return Ok(Some(vec![]));
+    }
+    let touched = match on.by.is_empty() {
+        true => None,
+        false => Some(scan(distinct_keys(&on.by, &on.keys(plan, &came)?).await?)?),
+    };
+    let (rows, theirs) = kept_rows(lake, view, &on.by, touched.as_ref(), lake.visible()).await?;
+    let last = collected(&lake.node, &rows, on.last(plan, theirs)?).await?;
+    let Some(both) = on.both(plan, &came, &last)? else { return Ok(None) };
+    let sum = datafusion::execution::FunctionRegistry::udaf(ctx, "sum")?;
+    let next = on.next(plan, ctx.read_batches(both)?.into_unoptimized_plan(), &sum)?;
+    Ok(Some(collected(&lake.node, ctx, next).await?))
+}
+
 /// A run's counts of distinct values kept from the change (`counted.rs`): what the rows commits (done, now] added and took away come
 /// to in each group. None when the view is another, when its rows aren't exactly its last run's (`exact_mark`), when so many moved that
 /// its groups are as well worked out from the table (`counted::pays`), or when rows went that it can't take back.
@@ -2959,7 +3057,7 @@ async fn counted(lake: &Lake, view: &str, v: &View, r: &Rerun, done: u64, now: u
     if r.counted == Some(false) || r.full.is_some() || !crate::counted::pays(change.wrote + change.took, change.tables, 1) {
         return Ok(None);
     }
-    if lake.cat.get::<u64>(&producer_key(&exact_mark(crate::views::job_id(view, v)))).await? != Some(done) {
+    if !exactly(lake, view, v, done).await? {
         return Ok(None);
     }
     let scope = own_work();
@@ -3000,7 +3098,7 @@ async fn counted(lake: &Lake, view: &str, v: &View, r: &Rerun, done: u64, now: u
         };
         let keys = came.iter().chain(&went).map(|b| Ok(b.project(&(0..=c.by.len()).collect::<Vec<_>>())?)).collect::<Result<Vec<_>>>()?;
         if !keys.is_empty() {
-            let now = collected(&lake.node, &ctx, restrict(&set.pairs, &scan(keys)?, None)?).await?;
+            let now = collected(&lake.node, &ctx, to_touched(&set.pairs, &of, &scan(keys)?)?).await?;
             moved.extend(set.news(lake, &c.by, came, went, now).await?);
         }
     }
@@ -3021,6 +3119,7 @@ pub(crate) async fn as_scan(work: &Work) -> Result<(Option<Touched>, bool)> {
         Work::Every => return Ok((None, false)),
         Work::Keys(t, _) | Work::Span(t, _) => t.clone(),
         Work::Top(_, came) | Work::Counted(_, came) if came.iter().all(|b| b.num_rows() == 0) => return Ok((None, true)),
+        Work::On(new) => return Ok((None, new.iter().all(|b| b.num_rows() == 0))),
         Work::Top(t, _) if t.by.is_empty() => return Ok((None, false)),
         // (no key is there twice: 2 million of them were made distinct at every step beside a load, 0.2 to 2 s)
         Work::Top(t, added) if t.one_a_key() => added.iter().map(|b| {
@@ -3063,6 +3162,7 @@ async fn distinct_keys(by: &[String], rows: &[RecordBatch]) -> Result<Vec<Record
 async fn changes(lake: &Lake, view: &str, v: &View, r: &Rerun, now: u64, work: &Work, scanned: Option<&Touched>, none: bool, tr: &(dyn Fn(&str) + Sync)) -> Result<(Vec<RecordBatch>, u64, TableMeta, (RecordBatch, RecordBatch), Option<u64>)> {
     let (new, at_ms) = match (none, work) {
         (true, _) | (_, Work::Top(..) | Work::Counted(..)) => (vec![], None), // (first rows, counts kept: worked out from the view's rows, below)
+        (_, Work::On(new)) => (new.clone(), None),
         _ => worked_out_at(lake, v, now, scanned).await?,
     };
     tr(&format!("worked out {} rows", new.iter().map(|b| b.num_rows()).sum::<usize>()));
@@ -3070,7 +3170,7 @@ async fn changes(lake: &Lake, view: &str, v: &View, r: &Rerun, now: u64, work: &
     let before: TableMeta = lake.cat.get(&table_key(view)).await?.context("view without table")?;
     let read = match none {
         true => vec![],
-        false => old_rows(lake, view, &r.keys, scanned, seen).await?,
+        false => replaced(lake, view, r, work, scanned, seen).await?,
     };
     tr(&format!("old rows {}", read.iter().map(|b| b.num_rows()).sum::<usize>()));
     let changed = kept_diff(lake, &before, r, work, none, &read, &new).await?;
@@ -3361,7 +3461,7 @@ async fn commit_away(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
     if crate::env::is_set("PONDRA_TRACE_RERUN") {
         eprintln!("rerun {view} (the leader): its change read, {} parts {:.3} s", old.len(), t0.elapsed().as_secs_f64());
     }
-    let exact = counts(lake, v, r, now).await?;
+    let exact = adds_on(lake, v, r, now).await?;
     let _guard = waiting(waited, lock.lock()).await;
     let job = crate::views::job_id(view, v);
     if lake.cat.get::<View>(&crate::views::view_key(view)).await?.and_then(|v| v.rerun).is_none_or(|x| x.id != r.id) {
@@ -3472,6 +3572,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
         Work::Keys(t, _) | Work::Span(t, _) => format!("touched {} keys", rows(t)),
         Work::Top(_, added) => format!("first rows of the change {}", rows(added)),
         Work::Counted(_, came) => format!("what came to its groups, {} rows", rows(came)),
+        Work::On(new) => format!("{} rows that go on from the last ones", rows(new)),
     };
     tr(&format!("{what} ({why})"));
     let (scanned, none) = as_scan(&work).await?;
@@ -3486,7 +3587,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
         timing(lake, view, r, &work, t0.elapsed()); // (its read and work-out, for J8 piece 2's guard: `slower`)
         // Under the lake's lock, as a change is (invariant 56): this view still the one this run is
         // for (dropped and made again meanwhile, it's another), and its rows as they are.
-        let exact = counts(lake, v, r, now).await?;
+        let exact = adds_on(lake, v, r, now).await?;
         let guard = waiting(waited, lock.lock()).await;
         tr("locked");
         if lake.cat.get::<View>(&crate::views::view_key(view)).await?.and_then(|v| v.rerun).is_none_or(|x| x.id != r.id) {
@@ -3501,7 +3602,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
             true => changed,
             false => {
                 // (first rows kept from the change are worked out from the view's rows: again, from them as they are)
-                let read = old_rows(lake, view, &r.keys, scanned.as_ref(), at).await?;
+                let read = replaced(lake, view, r, &work, scanned.as_ref(), at).await?;
                 kept_diff(lake, &meta, r, &work, none, &read, &new).await?
             }
         };
@@ -4043,13 +4144,20 @@ pub(crate) async fn worked_out_at(lake: &Lake, v: &View, now: u64, touched: Opti
 /// same text.
 pub(crate) async fn work_plan(lake: &Lake, v: &View, now: u64, touched: Option<&Touched>) -> Result<(SessionContext, LogicalPlan)> {
     let sql = crate::sys::planned(&v.sql)?;
-    let mut ctx = run_session(lake, v, now).await?;
-    let mut plan = crate::engine::sql(&ctx, &sql).await?.into_unoptimized_plan();
-    if v.rerun.as_ref().is_some_and(|r| r.counts(&plan).is_some()) {
-        // (its next run adds to these rows what came since: they are its table's as of `now`, and of no later commit)
-        let scope = crate::rights::Scope::of_session(ctx.state_ref().read().config());
-        ctx = crate::query::session_as_of(lake, &sql, now, &scope).await?;
-        plan = crate::engine::sql(&ctx, &sql).await?.into_unoptimized_plan();
+    // (rows that the next run adds to are its table's as of `now`, and of no later commit)
+    let exact = match &v.rerun {
+        Some(r) => adds_on(lake, v, r, now).await?,
+        None => false,
+    };
+    let ctx = match exact {
+        true => crate::query::session_as_of(lake, &sql, now, &own_work()).await?,
+        false => run_session(lake, v, now).await?,
+    };
+    let plan = crate::engine::sql(&ctx, &sql).await?.into_unoptimized_plan();
+    if let (true, Some(t)) = (exact, touched) {
+        kept_as_written(&ctx);
+        let plan = to_touched(&plan, &table_ref(&v.source), t)?;
+        return Ok((ctx, plan));
     }
     let Some(t) = touched else { return Ok((ctx, plan)) };
     if !over_joins(&plan) {
@@ -4096,6 +4204,20 @@ fn restrict(plan: &LogicalPlan, touched: &Touched, cuts: Option<&Cuts>) -> Resul
     }
     ensure!(join_under(&k.low).is_none(), "a GROUP BY over joins is cut only where its shape's cuts say");
     within_span(cut_scan(plan, &|scan: &LogicalPlan| semi(&spanning(scan, touched)?, &k.by, touched))?)
+}
+
+/// `restrict` of a view of one table's rows, `of`, that a session reads as they were (`session_as_of`): such a read may be a query of its
+/// own (its rows and those changed since), with a join in it, so the view's keys are found over a table of its columns in its place.
+fn to_touched(plan: &LogicalPlan, of: &TableReference, touched: &Touched) -> Result<LogicalPlan> {
+    ensure!(touched.span.is_none(), "rows read as they were have no span");
+    let bare = |read: &LogicalPlan| {
+        let name = read.schema().iter().find_map(|(q, _)| q.cloned()).unwrap_or(of.clone());
+        let columns = datafusion::datasource::empty::EmptyTable::new(Arc::new(read.schema().as_arrow().clone()));
+        Ok(LogicalPlanBuilder::scan(name, datafusion::datasource::provider_as_source(Arc::new(columns)), None)?.build()?)
+    };
+    let plan = peeled(plan); // (rows are a set: the order is left out)
+    let by = keyed(&cut_read(plan, of, &bare)?).context("a view kept by key is a GROUP BY or windows within keys")?.by;
+    cut_read(plan, of, &|read: &LogicalPlan| semi(read, &by, touched))
 }
 
 /// `table` read where the run's span reads it (G1e): whole with no span, and where the span's column is another table's
@@ -4241,9 +4363,23 @@ fn kept_as_written(ctx: &SessionContext) {
     ctx.state_ref().write().config_mut().options_mut().optimizer.join_reordering = false;
 }
 
+/// The view's rows that a run's work replaces, or works its own out from (`old_rows`): none for rows that only go on.
+async fn replaced(lake: &Lake, view: &str, r: &Rerun, work: &Work, touched: Option<&Touched>, at: u64) -> Result<Vec<RecordBatch>> {
+    match work {
+        Work::On(_) => Ok(vec![]),
+        _ => old_rows(lake, view, work.by(r), touched, at).await,
+    }
+}
+
 /// The view's rows of the touched groups (or all of them) as of commit `at`, with their `_row_id`,
 /// `_created_at` and `_version`.
 pub(crate) async fn old_rows(lake: &Lake, view: &str, keys: &[String], touched: Option<&Touched>, at: u64) -> Result<Vec<RecordBatch>> {
+    let (ctx, plan) = kept_rows(lake, view, keys, touched, at).await?;
+    collected(&lake.node, &ctx, plan).await
+}
+
+/// `old_rows`, planned.
+async fn kept_rows(lake: &Lake, view: &str, keys: &[String], touched: Option<&Touched>, at: u64) -> Result<(SessionContext, LogicalPlan)> {
     let sql = format!("SELECT *, {ROW_ID}, {CREATED}, {VERSION} FROM {}", crate::write::sql_name(view));
     let ctx = session_for(lake, &sql, "", Some(at), &own_work()).await?;
     let mut plan = ctx.sql(&crate::sys::hide(&sql)).await?.into_unoptimized_plan(); // (`*` without the system columns)
@@ -4258,7 +4394,7 @@ pub(crate) async fn old_rows(lake: &Lake, view: &str, keys: &[String], touched: 
             ctx.state_ref().write().config_mut().options_mut().execution.parquet.pushdown_filters = true; // (their keys first)
         }
     }
-    collected(&lake.node, &ctx, plan).await
+    Ok((ctx, plan))
 }
 
 /// The view's rows `old` as a run reads them (`old_rows`), in one batch of its table's columns, then `_row_id`,

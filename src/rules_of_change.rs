@@ -589,20 +589,25 @@ fn chosen(rules: &ChangeRules, plan: &LogicalPlan, kept: &LogicalPlan, source: &
     // (a query that looks across its source's rows, which each write's rows alone can't answer)
     if let Some(what) = across(rules, kept, of) {
         // (windows within keys it selects: only the keys a change touches; `fits` holds only for them here)
-        // (first rows, each key's or of all: kept from the change while rows are only added, `top.rs`)
-        let top = crate::top::Top::of(kept).filter(|_| crate::rerun::unfollow(src).is_none());
+        // (first rows, each key's or of all, and windows that go on: kept from the change while rows are only added, `goes_on.rs`)
+        let adds = crate::goes_on::Adds::of(kept).filter(|_| crate::rerun::unfollow(src).is_none());
+        // (through joins: of the tables whose new rows only add to the joined ones, while the others stay as they are)
+        let added = |t: &crate::goes_on::Adds| match crate::top::grown(kept) {
+            Some(tables) => format!("while rows are only added to {}, and to no other table it reads, {}", tables.join(" or "), t.said()),
+            None => format!("while rows are only added, {}", t.said()),
+        };
         return match crate::rerun::keys(kept) {
-            Ok(keys) if fits => (Rule::ByKey, Some(match top.filter(|t| t.by == keys) {
+            Ok(keys) if fits => (Rule::ByKey, Some(match adds.filter(|t| t.by() == keys) {
                 Some(t) => {
                     topped(nodes, t.said());
-                    format!("{what}, each {}'s apart: the ones a delete or an update touches are worked out again; while rows are only added, {}", keys.join(", "), t.said())
+                    format!("{what}, each {}'s apart: the ones a delete or an update touches are worked out again; {}", keys.join(", "), added(&t))
                 }
                 None => format!("{what}, each {}'s apart: the ones a change touches are worked out again", keys.join(", ")),
             }), Some(Step::Across), Some(what)),
-            _ => match top.filter(|t| t.by.is_empty()) {
+            _ => match adds.filter(|_| crate::top::grown(kept).is_none_or(|tables| !tables.is_empty())) {
                 Some(t) => {
                     topped(nodes, t.said());
-                    (Rule::Whole, Some(format!("{what}: the whole query is run again after a delete or an update; while rows are only added, {}", t.said())), Some(Step::Across), Some(what))
+                    (Rule::Whole, Some(format!("{what}: the whole query is run again after a delete or an update; {}", added(&t))), Some(Step::Across), Some(what))
                 }
                 None => whole(what.clone(), Step::Across, what),
             },
@@ -1247,7 +1252,7 @@ mod tests {
             // each other branch of made's tree
             ("ranked", "SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 2", "full", k("ORDER BY or LIMIT over orders looks across its rows: the whole query is run again after a delete or an update; while rows are only added, the first 2 rows are kept from the change (an added row goes in only ahead of the 2nd)")),
             ("counted", "SELECT count(*) AS n FROM orders", "full", w("an aggregating view needs GROUP BY columns in its SELECT")),
-            ("running_total", "SELECT id, amount, sum(amount) OVER (ORDER BY id) AS running FROM o", "full", w("a window function over o looks across its rows")),
+            ("running_total", "SELECT id, amount, sum(amount) OVER (ORDER BY id) AS running FROM o", "full", k("a window function over o looks across its rows: the whole query is run again after a delete or an update; while rows are only added, its new rows go on from its last one (one that comes late, before a row it has, runs it whole)")),
             ("ordered", "SELECT id, amount FROM o ORDER BY id", "full", w("ORDER BY or LIMIT over o looks across its rows")),
             // (a table with a renamed column is read through `query::named`'s view: its source seen all the same)
             ("ranked_renamed", "SELECT id, total FROM ro ORDER BY total DESC LIMIT 2", "full", k("ORDER BY or LIMIT over ro looks across its rows: the whole query is run again after a delete or an update; while rows are only added, the first 2 rows are kept from the change (an added row goes in only ahead of the 2nd)")),

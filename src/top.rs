@@ -2,11 +2,13 @@
 //!
 //! `… WHERE r <= n` over `row_number()`, `rank()` or `dense_rank() OVER (PARTITION BY k ORDER BY o) AS r` (each
 //! bidder's last bid on each auction, each auction's top ten bids), and `ORDER BY o LIMIT n` (the ten biggest
-//! bids), over one table's rows read row by row. After rows were only added, a key's first n are the first n of
-//! its kept rows and the added ones: a row past a key's n-th stays past it as rows come. So a run reads the rows
-//! the change added (the view's query over them alone: their own first n of each key) and the view's rows of the
-//! keys those touch, never the table. A delete or an update can take a kept row out, and the row that then
-//! moves up is in the table alone: such a change works its keys out again from the table (`rerun.rs`).
+//! bids), over one table's rows read row by row, or those of several joined (ADR-164). After rows were only added,
+//! a key's first n are the first n of its kept rows and the added ones: a row past a key's n-th stays past it as
+//! rows come. So a run reads the rows the change added (the view's query over them alone: their own first n of each
+//! key) and the view's rows of the keys those touch, never the table. A delete or an update can take a kept row out,
+//! and the row that then moves up is in the table alone: such a change works its keys out again from the table
+//! (`rerun.rs`). Through joins the same holds of the rows one table gained, while the others stay as they were, where
+//! its rows only add to the joined ones (`grows_by`): each new order meets its product, and no order kept is another.
 //!
 //! The rule holds for ties too: `rank()` counts the rows ahead of a row, all of them kept when it is within n,
 //! and `dense_rank()` the values ahead of it, each held by a kept row; `row_number()` and `LIMIT` break a tie
@@ -16,7 +18,8 @@ use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt3
 use datafusion::arrow::compute::{concat_batches, filter_record_batch, lexsort_to_indices, take_record_batch, SortColumn, SortOptions};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::row::{RowConverter, Rows, SortField};
-use datafusion::common::ScalarValue;
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::{ScalarValue, TableReference};
 use datafusion::logical_expr::{Expr, LogicalPlan, Operator};
 use std::collections::HashSet;
 
@@ -48,9 +51,9 @@ pub enum Rank {
 }
 
 impl Top {
-    /// The first rows `plan` (a view's query, unoptimized) keeps, when it is a view of them over one table read row by row,
-    /// and each column its key and order read is one it selects as it is (so its own rows say which key and place each
-    /// is). None for any other query.
+    /// The first rows `plan` (a view's query, unoptimized) keeps, when it is a view of them over rows that some table's new ones
+    /// only add to (`grows`), and each column its key and order read is one it selects as it is (so its own rows say which key
+    /// and place each is). None for any other query.
     pub fn of(plan: &LogicalPlan) -> Option<Top> {
         let top = peeled(plan);
         limited(top).or_else(|| ranked(top)).filter(|t| t.n > 0 && (!t.order.is_empty() || t.commit.is_some()))
@@ -221,24 +224,23 @@ fn spelled(schema: &SchemaRef, b: &RecordBatch, c: &str) -> Result<ArrayRef> {
     Ok(crate::sql_order::one_spelling(schema.field(i), b.column(i))?)
 }
 
+/// The n of an `ORDER BY … LIMIT n` (no OFFSET) under `top`'s projections and aliases, the node that gives those rows, and its sort.
+fn cut(top: &LogicalPlan) -> Option<(usize, &LogicalPlan, &datafusion::logical_expr::Sort)> {
+    use datafusion::logical_expr::{FetchType, SkipType};
+    match under(top)? {
+        LogicalPlan::Limit(l) => {
+            let (SkipType::Literal(0), FetchType::Literal(Some(n)), LogicalPlan::Sort(s)) = (l.get_skip_type().ok()?, l.get_fetch_type().ok()?, l.input.as_ref()) else { return None };
+            Some((n.min(s.fetch.unwrap_or(n)), l.input.as_ref(), s))
+        }
+        p @ LogicalPlan::Sort(s) => Some((s.fetch?, p, s)),
+        _ => None,
+    }
+}
+
 /// `ORDER BY … LIMIT n` (no OFFSET) under the view's projections and aliases, over rows read row by row.
 fn limited(top: &LogicalPlan) -> Option<Top> {
-    let p = under(top)?;
-    let (n, sort) = match p {
-        LogicalPlan::Limit(l) => {
-            let skip = matches!(l.get_skip_type().ok()?, datafusion::logical_expr::SkipType::Literal(0));
-            let datafusion::logical_expr::FetchType::Literal(Some(n)) = l.get_fetch_type().ok()? else { return None };
-            let LogicalPlan::Sort(s) = l.input.as_ref() else { return None };
-            (skip.then_some(n.min(s.fetch.unwrap_or(n)))?, s)
-        }
-        LogicalPlan::Sort(s) => (s.fetch?, s),
-        _ => return None,
-    };
-    alone(&sort.input)?;
-    let node: &LogicalPlan = match p {
-        LogicalPlan::Limit(l) => l.input.as_ref(),
-        _ => p,
-    };
+    let (n, node, sort) = cut(top)?;
+    grows(&sort.input, None).then_some(())?;
     let order = sort.expr.iter().map(|s| match &s.expr {
         Expr::Column(c) => Some((shown(top, node, sort.input.schema().index_of_column(c).ok()?)?, SortOptions { descending: !s.asc, nulls_first: s.nulls_first })),
         _ => None,
@@ -261,7 +263,7 @@ fn ranked(top: &LogicalPlan) -> Option<Top> {
     };
     let width = win.input.schema().fields().len();
     (wf.params.filter.is_none() && down(&f.input, w, f.input.schema().index_of_column(&col).ok()?) == Some(width)).then_some(())?;
-    alone(&win.input)?;
+    grows(&win.input, None).then_some(())?;
     // (each column the view shows carried as it is from the window's rows: none worked out from the rank, which moves)
     (0..top.schema().fields().len()).all(|j| down(top, w, j).is_some()).then_some(())?;
     let column = |e: &Expr| match e {
@@ -274,7 +276,8 @@ fn ranked(top: &LogicalPlan) -> Option<Top> {
         Expr::Column(c) if own(&c.name) && !s.asc && column(&s.expr).is_none() => win.input.schema().index_of_column(c).ok(),
         _ => None,
     };
-    if let (true, [s, id @ ..]) = (n == 1 && rank == Rank::Row && !by.is_empty(), &wf.params.order_by[..]) {
+    // (over one table: the commits of two say nothing of which of their joined rows came last)
+    if let (Some(()), true, [s, id @ ..]) = (alone(&win.input), n == 1 && rank == Rank::Row && !by.is_empty(), &wf.params.order_by[..]) {
         if let (Some(at), [] | [_]) = (hidden(s, |c| c == crate::rerun::CHANGED), id) {
             let id = id.first().map(|s| hidden(s, |c| c.starts_with(crate::rerun::PLACED)));
             if id != Some(None) {
@@ -287,7 +290,7 @@ fn ranked(top: &LogicalPlan) -> Option<Top> {
 }
 
 /// `plan` under the ORDER BYs with no LIMIT at its top: its rows are a set.
-fn peeled(mut plan: &LogicalPlan) -> &LogicalPlan {
+pub(crate) fn peeled(mut plan: &LogicalPlan) -> &LogicalPlan {
     while let LogicalPlan::Sort(s) = plan {
         match s.fetch {
             None => plan = &s.input,
@@ -306,7 +309,7 @@ fn windowed(top: &LogicalPlan) -> Option<(&datafusion::logical_expr::Filter, &Lo
 }
 
 /// The node under `p`'s projections and aliases, when none of them reads other rows or answers otherwise as time passes.
-fn under(mut p: &LogicalPlan) -> Option<&LogicalPlan> {
+pub(crate) fn under(mut p: &LogicalPlan) -> Option<&LogicalPlan> {
     while let LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) = p {
         if p.expressions().iter().any(other) {
             return None;
@@ -318,7 +321,7 @@ fn under(mut p: &LogicalPlan) -> Option<&LogicalPlan> {
 
 /// Whether an expression reads other rows than its own (a subquery, an outer reference, a window or an aggregate), or
 /// may answer otherwise with nothing else changing (`now()`, `random()`).
-fn other(e: &Expr) -> bool {
+pub(crate) fn other(e: &Expr) -> bool {
     crate::optimize::any_in(e, &mut |e| matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) | Expr::OuterReferenceColumn(..) | Expr::WindowFunction(_) | Expr::AggregateFunction(_))
         || matches!(e, Expr::ScalarFunction(f) if f.func.signature().volatility != datafusion::logical_expr::Volatility::Immutable))
 }
@@ -360,8 +363,54 @@ fn alone(p: &LogicalPlan) -> Option<()> {
     }
 }
 
+/// Do new rows of table `of` (None: of some table) only add rows to what `p` gives, those it gave staying as they were? It is read row by
+/// row, or on a side of a join that keeps every row it is given: either of an inner one, the left of a LEFT JOIN (not the right: a match
+/// takes the place of a row padded with NULLs). Not of an as-of join: a later quote takes an earlier one's place.
+pub(crate) fn grows(p: &LogicalPlan, of: Option<&TableReference>) -> bool {
+    use datafusion::common::JoinType::*;
+    if of.is_some_and(|of| crate::rerun::lowest(p, of)) {
+        return true;
+    }
+    if p.expressions().iter().any(other) {
+        return false;
+    }
+    match p {
+        LogicalPlan::TableScan(_) => of.is_none(),
+        LogicalPlan::Projection(_) | LogicalPlan::Filter(_) | LogicalPlan::SubqueryAlias(_) => grows(p.inputs()[0], of),
+        LogicalPlan::Join(j) if !crate::asof::marked(j) => {
+            matches!(j.join_type, Inner | Left | LeftSemi | LeftAnti | LeftMark) && grows(&j.left, of) || matches!(j.join_type, Inner | Right | RightSemi | RightAnti | RightMark) && grows(&j.right, of)
+        }
+        _ => false,
+    }
+}
+
+/// Whether new rows of table `of` only add rows to those that `plan`'s first rows, or its windows, read (`Adds::of`), each by itself: it
+/// reads the table once, where its rows only add (`grows`). (Read twice, a new row meets the table's others.)
+pub fn grows_by(plan: &LogicalPlan, of: &TableReference) -> bool {
+    let mut reads = 0;
+    let _ = crate::optimize::steps_seen(plan, &mut |p| {
+        reads += usize::from(crate::rerun::lowest(p, of));
+        Ok(TreeNodeRecursion::Continue)
+    });
+    let top = peeled(plan);
+    let from = cut(top).map(|(_, _, s)| s.input.as_ref()).or_else(|| windowed(top).map(|(_, _, w)| w.input.as_ref())).or_else(|| crate::goes_on::beneath(top));
+    reads == 1 && from.is_some_and(|p| grows(p, Some(of)))
+}
+
+/// The tables of `plan`, a view that adds to its rows (`Adds::of`) over several, whose added rows its runs keep them from (`grows_by`): None over one table.
+pub fn grown(plan: &LogicalPlan) -> Option<Vec<String>> {
+    let mut read: Vec<TableReference> = vec![];
+    let _ = crate::optimize::steps_seen(plan, &mut |p| {
+        if let LogicalPlan::TableScan(t) = p {
+            read.extend((!read.contains(&t.table_name)).then(|| t.table_name.clone()));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    (read.len() > 1).then(|| read.iter().filter(|t| grows_by(plan, t)).map(|t| t.table().to_string()).collect())
+}
+
 /// The view's column that column `i` of `node` (a node under the view's top) is, carried as it is.
-fn shown(top: &LogicalPlan, node: &LogicalPlan, i: usize) -> Option<String> {
+pub(crate) fn shown(top: &LogicalPlan, node: &LogicalPlan, i: usize) -> Option<String> {
     (0..top.schema().fields().len()).find(|&j| down(top, node, j) == Some(i)).map(|j| top.schema().field(j).name().clone())
 }
 
