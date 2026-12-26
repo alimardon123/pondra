@@ -126,15 +126,37 @@ impl AnalyzerRule for Lifted {
                     over(&w.schema, LogicalPlan::Window(Window::try_new(window, below(&w.input, lifted)?)?))?
                 }
                 LogicalPlan::Sort(s) => {
-                    let input = reached(&s)?;
-                    let exprs = s.expr.into_iter().map(|o| Ok(SortExpr { expr: lift(o.expr)?, ..o })).collect::<Result<Vec<_>>>()?;
-                    over(s.input.schema(), LogicalPlan::Sort(Sort { expr: exprs, input: below(&input, lifted)?, fetch: s.fetch }))?
+                    let schema = s.input.schema().clone();
+                    let mut fresh = || {
+                        n += 1;
+                        format!("__pondra_lifted_{}", n - 1)
+                    };
+                    over(&schema, LogicalPlan::Sort(keyed(s, &mut fresh)?))?
                 }
                 plan => plan, // (`lifts` says which)
             }))
         })
         .data()
     }
+}
+
+/// `s` with each subquery its keys read worked out as a column of what it sorts, by a name `fresh` gives, and the keys over those.
+pub(crate) fn keyed(s: Sort, fresh: &mut dyn FnMut() -> String) -> Result<Sort> {
+    let (input, mut lifted) = (reached(&s)?, vec![]);
+    let keys = s.expr.into_iter().map(|o| {
+        let key = crate::optimize::expr_down(o.expr, &mut |e| {
+            if !correlated(&e, false) {
+                return Ok(Transformed::no(e));
+            }
+            let name = fresh();
+            lifted.push(e.alias(&name));
+            Ok(Transformed::yes(Expr::Column(Column::from_name(name))))
+        });
+        Ok(SortExpr { expr: key.data()?, ..o })
+    });
+    let expr = keys.collect::<Result<Vec<_>>>()?;
+    let input = if lifted.is_empty() { s.input } else { below(&input, lifted)? };
+    Ok(Sort { expr, input, fetch: s.fetch })
 }
 
 /// What `s` sorts, with the columns its subqueries read that the select list leaves out, where that list's own rows have them:

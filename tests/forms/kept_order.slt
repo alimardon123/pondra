@@ -467,3 +467,56 @@ NULL 453
 
 statement ok
 DROP TABLE lo
+
+# An order by a subquery of the row holds where another step reads the rows in turn
+statement ok
+CREATE TABLE ob_c (id INT PRIMARY KEY, name TEXT)
+
+statement ok
+INSERT INTO ob_c VALUES (1, 'z'), (2, 'y'), (3, 'x')
+
+statement ok
+CREATE TABLE ob_o (id INT PRIMARY KEY, c INT)
+
+statement ok
+INSERT INTO ob_o VALUES (10, 1), (11, 2), (12, 3), (13, NULL)
+
+query T
+SELECT array_agg(id) AS l FROM (SELECT o.id FROM ob_o o ORDER BY (SELECT c.name FROM ob_c c WHERE c.id = o.c) NULLS LAST) q
+----
+[12, 11, 10, 13]
+
+query T
+SELECT string_agg(id::text, ',') AS l FROM (SELECT o.id FROM ob_o o ORDER BY EXISTS (SELECT 1 FROM ob_c c WHERE c.id = o.c AND c.name < 'z') DESC, o.id DESC LIMIT 3) q
+----
+12,11,13
+
+query II
+SELECT count(*), sum(id) FROM ((SELECT o.id FROM ob_o o ORDER BY (SELECT c.name FROM ob_c c WHERE c.id = o.c) NULLS LAST LIMIT 2) UNION ALL (SELECT 1)) q
+----
+3 24
+
+query T
+SELECT array_agg(id) AS l FROM ((SELECT o.id FROM ob_o o ORDER BY (SELECT c.name FROM ob_c c WHERE c.id = o.c) NULLS LAST) UNION ALL (SELECT 1)) q
+----
+[12, 11, 10, 13, 1]
+
+query I
+WITH q AS (SELECT o.id FROM ob_o o ORDER BY (SELECT c.name FROM ob_c c WHERE c.id = o.c) NULLS LAST LIMIT 1) SELECT * FROM q UNION ALL SELECT 1 ORDER BY 1
+----
+1
+12
+
+query II
+SELECT id, row_number() OVER () AS r FROM (SELECT o.id FROM ob_o o ORDER BY (SELECT c.name FROM ob_c c WHERE c.id = o.c) NULLS LAST) q ORDER BY r
+----
+12 1
+11 2
+10 3
+13 4
+
+statement ok
+DROP TABLE ob_o
+
+statement ok
+DROP TABLE ob_c
