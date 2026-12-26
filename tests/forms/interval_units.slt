@@ -110,3 +110,86 @@ SELECT (TIMESTAMP '2024-01-31' - INTERVAL i DAY)::text, (DATE '2024-01-31' + INT
 
 statement ok
 DROP TABLE ivn
+
+# a window's frame by a number of units
+statement ok
+CREATE TABLE wfr AS SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 hour' AS ts FROM range(5) t(i)
+
+query III
+SELECT i, sum(i) OVER (ORDER BY ts RANGE BETWEEN INTERVAL 2 HOUR PRECEDING AND CURRENT ROW) AS a, count(*) OVER w AS b FROM wfr WINDOW w AS (ORDER BY ts RANGE BETWEEN INTERVAL 1 HOUR PRECEDING AND INTERVAL 1 HOUR FOLLOWING) ORDER BY i
+----
+0 0 2
+1 1 3
+2 3 3
+3 6 3
+4 9 2
+
+statement ok
+DROP TABLE wfr
+
+# range and generate_series over dates and times, a step after another by the calendar: a month's last too, and past 2262
+statement ok
+CREATE TABLE rgd AS SELECT * FROM (VALUES (1, DATE '2024-01-15', DATE '2024-05-01', INTERVAL '1 month'), (2, DATE '2024-01-31', DATE '2024-04-30', INTERVAL '1 month'), (3, DATE '2024-03-31', DATE '2024-01-01', INTERVAL '-1 month'), (4, DATE '2024-01-01', DATE '2024-01-05', INTERVAL '2 days'), (5, DATE '2024-01-01', NULL, INTERVAL '2 days'), (6, DATE '2024-01-05', DATE '2024-01-01', INTERVAL '2 days')) t(i, a, b, s)
+
+query IIT
+SELECT i, len(range(a, b, s)) AS n, list_transform(range(a, b, s), lambda x: x::DATE)::VARCHAR AS l FROM rgd ORDER BY i
+----
+1 4 [2024-01-15, 2024-02-15, 2024-03-15, 2024-04-15]
+2 4 [2024-01-31, 2024-02-29, 2024-03-29, 2024-04-29]
+3 3 [2024-03-31, 2024-02-29, 2024-01-29]
+4 2 [2024-01-01, 2024-01-03]
+5 NULL NULL
+6 0 []
+
+query IIT
+SELECT i, len(range(a::TIMESTAMP, b::TIMESTAMP, s)) AS n, range(a::TIMESTAMP, b::TIMESTAMP, s)::VARCHAR AS l FROM rgd ORDER BY i
+----
+1 4 ['2024-01-15 00:00:00', '2024-02-15 00:00:00', '2024-03-15 00:00:00', '2024-04-15 00:00:00']
+2 4 ['2024-01-31 00:00:00', '2024-02-29 00:00:00', '2024-03-29 00:00:00', '2024-04-29 00:00:00']
+3 3 ['2024-03-31 00:00:00', '2024-02-29 00:00:00', '2024-01-29 00:00:00']
+4 2 ['2024-01-01 00:00:00', '2024-01-03 00:00:00']
+5 NULL NULL
+6 0 []
+
+query IT
+SELECT i, x::DATE AS x FROM rgd, unnest(range(a, b, s)) AS u(x) ORDER BY i, x
+----
+1 2024-01-15
+1 2024-02-15
+1 2024-03-15
+1 2024-04-15
+2 2024-01-31
+2 2024-02-29
+2 2024-03-29
+2 2024-04-29
+3 2024-01-29
+3 2024-02-29
+3 2024-03-31
+4 2024-01-01
+4 2024-01-03
+
+query TI
+SELECT range(DATE '2024-01-01', DATE '2024-01-02', INTERVAL '6 hours')::VARCHAR AS l, len(range(TIMESTAMP '2024-01-01', TIMESTAMP '2024-01-02', INTERVAL '90 seconds')) AS n
+----
+['2024-01-01 00:00:00', '2024-01-01 06:00:00', '2024-01-01 12:00:00', '2024-01-01 18:00:00'] 960
+
+query TT
+SELECT range(TIMESTAMP '2300-01-01', TIMESTAMP '2300-01-03', INTERVAL '1 day')::VARCHAR AS a, range(TIMESTAMP '1500-01-31', TIMESTAMP '1500-04-01', INTERVAL '1 month')::VARCHAR AS b
+----
+['2300-01-01 00:00:00', '2300-01-02 00:00:00'] ['1500-01-31 00:00:00', '1500-02-28 00:00:00', '1500-03-28 00:00:00']
+
+query T
+SELECT x::VARCHAR AS x FROM range(TIMESTAMP '2300-01-01', TIMESTAMP '2300-01-03', INTERVAL '1 day') t(x) ORDER BY x
+----
+2300-01-01 00:00:00
+2300-01-02 00:00:00
+
+query T
+SELECT x::VARCHAR AS x FROM generate_series(DATE '1500-01-31', DATE '1500-04-01', INTERVAL '1 month') t(x) ORDER BY x
+----
+1500-01-31 00:00:00
+1500-02-28 00:00:00
+1500-03-28 00:00:00
+
+statement ok
+DROP TABLE rgd

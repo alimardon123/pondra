@@ -163,8 +163,9 @@ pub fn register(ctx: &SessionContext) {
 /// clients pass INTEGER ones (pgjdbc's type cache, Grafana's schema lookups), so any integer literal is
 /// taken as a BIGINT (and a NULL of one as NULL: no rows, as in Postgres). Its timestamps take only nanoseconds,
 /// so a timestamp literal of any other unit is taken as a nanosecond one of the same zone. What it hasn't is the list the
-/// function of the same name makes, a row an item (`listed`): numerics (`generate_series(1.1, 4, 1.3)`), and a step by an
-/// interval of parts both ways (`1 day -01:00`), which it took as one going back and gave no rows.
+/// function of the same name makes, a row an item (`listed`): numerics (`generate_series(1.1, 4, 1.3)`), a step by an
+/// interval of parts both ways (`1 day -01:00`), which it took as one going back and gave no rows, and dates and times past
+/// what nanoseconds hold (1677 to 2262).
 #[derive(Debug)]
 struct Series {
     name: &'static str,
@@ -183,11 +184,18 @@ impl Series {
 
 impl TableFunctionImpl for Series {
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
+        // (a day too many for nanoseconds: 2^63 of them are 106,751.99 days)
+        let far = args.exprs().iter().any(|e| match e {
+            Expr::Literal(v, _) if matches!(v.data_type(), DataType::Date32 | DataType::Timestamp(..)) => {
+                matches!(v.cast_to(&DataType::Date32), Ok(ScalarValue::Date32(Some(d))) if d.unsigned_abs() > 106_750)
+            }
+            _ => false,
+        });
         let widened = args.exprs().iter().map(|e| match e {
             Expr::Literal(v, _) if v.data_type().is_integer() && (v.is_null() || v.data_type() != DataType::Int64) => {
                 Ok(Expr::Literal(if v.is_null() { ScalarValue::Null } else { v.cast_to(&DataType::Int64)? }, None))
             }
-            Expr::Literal(v, _) if matches!(v.data_type(), DataType::Timestamp(unit, _) if unit != TimeUnit::Nanosecond) => {
+            Expr::Literal(v, _) if !far && matches!(v.data_type(), DataType::Timestamp(unit, _) if unit != TimeUnit::Nanosecond) => {
                 let DataType::Timestamp(_, zone) = v.data_type() else { unreachable!("a timestamp, by the guard") };
                 Ok(Expr::Literal(v.cast_to(&DataType::Timestamp(TimeUnit::Nanosecond, zone))?, None))
             }
@@ -202,10 +210,10 @@ impl TableFunctionImpl for Series {
             return Err(crate::duck_lists::no_step());
         }
         let both_ways = step.iter().any(|n| *n < 0) && step.iter().any(|n| *n > 0);
-        if both_ways || widened.iter().any(|e| matches!(e, Expr::Literal(v, _) if v.data_type().is_decimal())) {
+        if both_ways || far || widened.iter().any(|e| matches!(e, Expr::Literal(v, _) if v.data_type().is_decimal())) {
             // (a FROM's series over DATEs is of TIMESTAMPs, where the list is of DATEs)
             let dated = widened.into_iter().map(|e| match e {
-                Expr::Literal(v, _) if v.data_type() == DataType::Date32 => Ok(Expr::Literal(v.cast_to(&DataType::Timestamp(TimeUnit::Nanosecond, None))?, None)),
+                Expr::Literal(v, _) if v.data_type() == DataType::Date32 => Ok(Expr::Literal(v.cast_to(&DataType::Timestamp(TimeUnit::Microsecond, None))?, None)),
                 e => Ok(e),
             });
             return self.listed(dated.collect::<Result<Vec<_>>>()?, args.session());

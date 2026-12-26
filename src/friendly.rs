@@ -251,11 +251,11 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             name: "friendly.in_list",
             order: 53,
             words: vec![],
-            marks: vec![&["in", "["]],
+            marks: vec![&["in", "["], &["in", crate::passes::NAME]],
             literals: true,
             run: Run::Parse(Parse {
                 claims: "in [",
-                reads: &["SELECT 2 IN [1, 2]", "SELECT x NOT IN [1, 2] FROM t", "SELECT * FROM t WHERE x IN [1.0, 2.0] AND x > 0"],
+                reads: &["SELECT 2 IN [1, 2]", "SELECT x NOT IN [1, 2] FROM t", "SELECT * FROM t WHERE x IN [1.0, 2.0] AND x > 0", "SELECT 2 IN l, 'a' NOT IN u.tags FROM u"],
                 hook: Hook::Infix { next: in_list_next, read: in_list_read, settle: |_| {} },
             }),
         },
@@ -366,7 +366,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        crate::text::look(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\b(?:isnull|notnull)\b|\)\s*\.\s*[a-z_"]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\*\s*ilike\b|\*[^*]*\breplace\s*\(|\b(?:any|all|some)\s*\(|\bdistinct\s+from\s+'|'\s+is\s+(?:not\s+)?distinct\b|@@\w|\blocaltime(?:stamp)?\b|\binterval\s*(?:\(|-|[a-z_"$]|\d*\.\d|\d+\s+(?:quarter|millen))|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w")]\s*\.\s*\*"#)
+        crate::text::look(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\b(?:isnull|notnull)\b|\)\s*\.\s*[a-z_"]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\*\s*ilike\b|\*[^*]*\breplace\s*\(|\b(?:any|all|some)\s*\(|\bdistinct\s+from\s+'|'\s+is\s+(?:not\s+)?distinct\b|@@\w|\blocaltime(?:stamp)?\b|\binterval\s*(?:\(|-|[a-z_"$]|\d*\.\d|\d+\s+(?:quarter|millen|\w+\s+(?:preceding|following)))|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w")]\s*\.\s*\*"#)
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -714,14 +714,20 @@ fn signed_base(e: &mut Expr, op: UnaryOperator) {
 }
 
 /// DuckDB's `x IN [list]` and `x NOT IN [list]`, a list in brackets where SQL takes a parenthesis: `array_has(list, x)`,
-/// which DataFusion answers as DuckDB does (false where the list holds no `x`, NULL for a NULL `x`). IN binds where
+/// which DataFusion answers as DuckDB does (false where the list holds no `x`, NULL for a NULL `x`); and `x IN l`, a list by its
+/// name or a text (`'a' IN s`), `contains(l, x)`. IN binds where
 /// sqlparser's own IN does, `Precedence::Between` (`prec_value` in dialect/mod.rs: 20), and the list is read at that too.
 const IN_LIST: u8 = 20;
 
-/// Whether the tokens ahead are `IN [`, or `NOT IN [` (unquoted words, any case).
+/// Whether the tokens ahead are `IN [` or `IN l`, or `NOT IN` them (unquoted words, any case; `IN UNNEST(l)` is generic's own).
 fn in_list_next(p: &Parser) -> Option<u8> {
     let [a, b, c] = p.peek_tokens_ref::<3>();
-    ((word_is(a, "in") && matches!(b.token, Token::LBracket)) || (word_is(a, "not") && word_is(b, "in") && matches!(c.token, Token::LBracket))).then_some(IN_LIST)
+    let list = |t: &TokenWithSpan| match &t.token {
+        Token::LBracket => true,
+        Token::Word(w) => w.keyword != Keyword::UNNEST,
+        _ => false,
+    };
+    ((word_is(a, "in") && list(b)) || (word_is(a, "not") && word_is(b, "in") && list(c))).then_some(IN_LIST)
 }
 
 /// `x [NOT] IN [list]` as `array_has(list, x)`, NOT wrapped as NOT's (`Expr::Nested`).
@@ -729,7 +735,8 @@ fn in_list_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserError>
     in_list_next(p)?;
     let not = p.parse_keyword(Keyword::NOT);
     p.next_token(); // (the IN that `in_list_next` saw)
-    Some(p.parse_subexpr(IN_LIST).map(|list| negated(not, templated("array_has($_1, $_2)", &[list, left.clone()]))))
+    let holds = if p.peek_token_ref().token == Token::LBracket { "array_has($_1, $_2)" } else { "contains($_1, $_2)" };
+    Some(p.parse_subexpr(IN_LIST).map(|list| negated(not, templated(holds, &[list, left.clone()]))))
 }
 
 /// Whether the tokens ahead are `[NOT] IN (` and a list whose first value begins with a query in parentheses: one of those
@@ -3241,7 +3248,9 @@ fn interval_of(i: &Interval) -> Result<Option<Expr>> {
         Some(n) => {
             let whole = n.strip_prefix('-').unwrap_or(&n).bytes().all(|b| b.is_ascii_digit());
             if whole && i.last_field.is_none() && digits.is_none() && !matches!(least.as_str(), "quarter" | "millennium" | "millenium") && matches!(*i.value, Expr::Value(_)) {
-                return Ok(None); // (`INTERVAL '3' DAY`)
+                // (`INTERVAL '3' DAY`, as a window's frame takes it alone)
+                let quoted = || Expr::Interval(Interval { value: Box::new(Expr::value(Value::SingleQuotedString(n))), ..i.clone() });
+                return Ok(matches!(&*i.value, Expr::Value(v) if matches!(v.value, Value::Number(..))).then(quoted));
             }
             let least = if least == "millenium" { "millennium" } else { &least };
             let text = crate::interval_text::counted(&n, least, first == "minute" && least == "second", digits.map(|d| d as u32)).map_err(|e| crate::codes::coded(crate::interval_text::code(&e), e))?;
@@ -3443,6 +3452,7 @@ fn dot_calls(stmts: &mut [Statement], made: &dyn Fn(&Function) -> bool) {
                     f.name = ObjectName::from(vec![name]);
                     let first = parts.remove(0);
                     called(f, compound(Expr::Identifier(first), parts.into_iter().map(|i| AccessExpr::Dot(Expr::Identifier(i))).collect()));
+                    as_called(e);
                 }
                 Expr::CompoundFieldAccess { .. } if dot_called(e) => {
                     let Expr::CompoundFieldAccess { root, access_chain } = std::mem::replace(e, Expr::value(Value::Null)) else { unreachable!() };
@@ -3452,6 +3462,7 @@ fn dot_calls(stmts: &mut [Statement], made: &dyn Fn(&Function) -> bool) {
                             AccessExpr::Dot(Expr::Function(mut f)) if matches!(f.args, FunctionArguments::List(_)) => {
                                 called(&mut f, compound(on, std::mem::take(&mut pending)));
                                 on = Expr::Function(f);
+                                as_called(&mut on);
                             }
                             a => pending.push(a),
                         }
@@ -3462,6 +3473,14 @@ fn dot_calls(stmts: &mut [Statement], made: &dyn Fn(&Function) -> bool) {
             }
             ControlFlow::<()>::Continue(())
         });
+    }
+}
+
+/// A call of a function sqlparser reads in a grammar of its own (`trim(s)`, `ceil(x)`) as the tree its text reads as.
+fn as_called(e: &mut Expr) {
+    let own = matches!(e, Expr::Function(f) if ["ceil", "floor", "overlay", "substr", "substring", "trim"].contains(&function_name(f).as_str()));
+    if let Some(read) = own.then(|| expr(&crate::text::print(&*e)).ok()).flatten() {
+        *e = read;
     }
 }
 
@@ -6279,6 +6298,15 @@ mod tests {
         assert_eq!(read("SELECT 'abc'.length() AS b", &none), "SELECT length('abc') AS b");
         assert_eq!(read("SELECT y.lower().upper() FROM u", &none), "SELECT upper(lower(y)) FROM u");
         assert_eq!(read("SELECT upper(y).length() FROM u", &none), "SELECT length(upper(y)) FROM u");
+        // (a function sqlparser reads in a grammar of its own: the tree its text reads as)
+        for (sql, wrote) in [
+            ("SELECT s.trim(), u.s.substr(1, 2).upper(), ('a' || s).trim('a') FROM u", "SELECT TRIM(s), upper(SUBSTR(u.s, 1, 2)), TRIM(('a' || s), 'a') FROM u"),
+            ("SELECT x.ceil(), (x + 1).floor() FROM u", "SELECT CEIL(x), FLOOR((x + 1)) FROM u"),
+        ] {
+            let mut stmts = crate::parsed::once(sql).expect("parses");
+            dot_calls(&mut stmts, &none);
+            assert_eq!(stmts, crate::parsed::once(wrote).expect("parses"), "{sql}: {}", stmts[0]);
+        }
         assert_eq!(read("SELECT l.list_transform(x -> x + 1).list_sum() FROM t", &none), "SELECT list_sum(list_transform(l, x -> x + 1)) FROM t");
         // (a schema's own function, Pondra's, Postgres's catalogs' and BigQuery's SAFE.: as written)
         assert_eq!(read("SELECT s.f(x) FROM t", &|f| f.name.to_string() == "s.f"), "SELECT s.f(x) FROM t");
@@ -7250,9 +7278,13 @@ mod tests {
     /// An INTERVAL's text is cut at its unit, as Postgres and DuckDB cut it, and a number of units may be worked out.
     #[test]
     fn an_interval_is_read_in_its_unit() {
+        let call = |sql: &str| {
+            let mut e = expr(sql).unwrap();
+            expression(&mut e).map(|_| crate::text::print(&e))
+        };
         for (sql, read) in [
             ("INTERVAL '3' DAY", "INTERVAL '3' DAY"),
-            ("INTERVAL 3 DAYS", "INTERVAL 3 DAYS"),
+            ("INTERVAL 3 DAYS", "INTERVAL '3' DAYS"),
             ("INTERVAL '1.5' DAY", "INTERVAL '1 days'"),
             ("INTERVAL 1.5 HOUR", "INTERVAL '3600000000000 nanoseconds'"),
             ("INTERVAL -2 DAY", "INTERVAL '-2 days'"),
