@@ -117,13 +117,15 @@ impl<T: Clone> Work<T> {
         };
         if let Some(mut run) = run {
             self.waiting.woken.store(false, SeqCst);
-            if let Some(Poll::Ready(gave)) = run.as_mut().map(|work| work.as_mut().poll(&mut Context::from_waker(&self.waiting.clone().into()))) {
+            let gave = run.as_mut().map(|work| work.as_mut().poll(&mut Context::from_waker(&self.waiting.clone().into())));
+            let ends = matches!(gave, Some(Poll::Ready(_)));
+            if let Some(Poll::Ready(gave)) = gave {
                 let _ = self.done.set(gave.map_err(Arc::new));
                 *run = None;
-                self.waiting.woken.store(true, SeqCst);
             }
             drop(run);
-            if self.waiting.woken.load(SeqCst) {
+            // (once it is done, whatever `woken` says: another who asks just now sets that back, and has nothing to run on)
+            if ends || self.waiting.woken.load(SeqCst) {
                 self.waiting.wake_all();
             }
         }
@@ -297,6 +299,31 @@ mod tests {
         assert_eq!((first.0.load(SeqCst), second.0.load(SeqCst)), (1, 1), "both are told that it can go on");
         for told in [&second, &first] {
             assert!(matches!(asks(told, &mut all.get(|| unreachable!("asked for once"))), Poll::Ready(Ok(7))));
+        }
+    }
+
+    /// However threads meet in it, each has the work's answer: none is left asleep.
+    #[test]
+    fn everyone_who_asks_at_once_is_answered() {
+        use super::*;
+        let (to, from) = std::sync::mpsc::channel();
+        for _ in 0..if cfg!(debug_assertions) { 2_000 } else { 10_000 } {
+            let all = Arc::new(ForAll::<i32>::default());
+            for _ in 0..4 {
+                let (all, to) = (all.clone(), to.clone());
+                std::thread::spawn(move || {
+                    let mut again = 2;
+                    let work = std::future::poll_fn(move |cx| {
+                        again -= 1;
+                        cx.waker().wake_by_ref();
+                        if again > 0 { Poll::Pending } else { Poll::Ready(Ok(7)) }
+                    });
+                    to.send(futures::executor::block_on(all.get(|| work.boxed())).unwrap()).unwrap();
+                });
+            }
+            for _ in 0..4 {
+                assert_eq!(from.recv_timeout(std::time::Duration::from_secs(20)), Ok(7), "one was left asleep");
+            }
         }
     }
 
