@@ -1,0 +1,264 @@
+# What a statement of a transaction refuses, and which of a key's rows it keeps.
+# A row that a MERGE adds, or an upsert on another UNIQUE, whose primary key a row holds: refused by its own statement, not by COMMIT.
+statement ok
+CREATE TABLE it_k (k INT PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO it_k VALUES (1, 1), (2, 2)
+
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT s
+
+statement error 23505
+MERGE INTO it_k USING (SELECT 1 AS k, 4 AS v) AS s ON it_k.v = 77 WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.v)
+
+statement ok
+ROLLBACK TO s
+
+statement error 23505
+MERGE INTO it_k USING (VALUES (7, 1), (7, 2)) AS s(k, v) ON it_k.v = 77 WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.v)
+
+statement ok
+ROLLBACK TO s
+
+statement ok
+DELETE FROM it_k WHERE k = 1
+
+statement ok
+MERGE INTO it_k USING (SELECT 1 AS k, 4 AS v) AS s ON it_k.v = 77 WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.v)
+
+statement ok
+MERGE INTO it_k USING (VALUES (2, 20), (3, 30)) AS s(k, v) ON it_k.k = s.k WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.v)
+
+query II
+SELECT k, v FROM it_k ORDER BY k
+----
+1 4
+2 20
+3 30
+
+statement ok
+COMMIT
+
+query II
+SELECT k, v FROM it_k ORDER BY k
+----
+1 4
+2 20
+3 30
+
+statement ok
+CREATE TABLE it_u (id INT CONSTRAINT it_u_id PRIMARY KEY, b TEXT CONSTRAINT it_u_b UNIQUE, n INT)
+
+statement ok
+INSERT INTO it_u VALUES (1, 'a', 1), (2, 'c', 1)
+
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT s
+
+statement error 23505
+INSERT INTO it_u VALUES (1, 'z', 9) ON CONFLICT ON CONSTRAINT it_u_b DO NOTHING
+
+statement ok
+ROLLBACK TO s
+
+statement error 23505
+INSERT INTO it_u VALUES (2, 'y', 9) ON CONFLICT (b) DO UPDATE SET n = 5
+
+statement ok
+ROLLBACK TO s
+
+statement ok
+INSERT INTO it_u VALUES (3, 'a', 9) ON CONFLICT (b) DO UPDATE SET n = 5
+
+query ITI
+SELECT id, b, n FROM it_u ORDER BY id
+----
+1 a 5
+2 c 1
+
+statement ok
+COMMIT
+
+statement ok
+DROP TABLE it_u
+
+statement ok
+DROP TABLE it_k
+
+# SEQUENCE BY keeps the row of a key with the greatest value, between the statements of a transaction as outside one.
+statement ok
+CREATE TABLE it_s (id INT PRIMARY KEY, m TEXT, n INT) SEQUENCE BY n
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO it_s VALUES (1, 'five', 5), (2, 'one', 1)
+
+statement ok
+INSERT INTO it_s VALUES (1, 'four', 4), (2, 'two', 2) ON CONFLICT (id) DO UPDATE SET m = excluded.m, n = excluded.n
+
+query ITI
+SELECT id, m, n FROM it_s ORDER BY id
+----
+1 five 5
+2 two 2
+
+statement ok
+UPDATE it_s SET m = 'three', n = 3 WHERE id = 1
+
+statement ok
+UPDATE it_s SET m = 'six', n = 6 WHERE id = 2
+
+query ITI
+SELECT id, m, n FROM it_s ORDER BY id
+----
+1 five 5
+2 six 6
+
+statement ok
+COMMIT
+
+query ITI
+SELECT id, m, n FROM it_s ORDER BY id
+----
+1 five 5
+2 six 6
+
+statement ok
+BEGIN
+
+statement ok
+MERGE INTO it_s USING (VALUES (1, 'late', 2), (2, 'seven', 7), (3, 'new', 1)) AS s(id, m, n) ON it_s.id = s.id WHEN MATCHED THEN UPDATE SET m = s.m, n = s.n WHEN NOT MATCHED THEN INSERT (id, m, n) VALUES (s.id, s.m, s.n)
+
+query ITI
+SELECT id, m, n FROM it_s ORDER BY id
+----
+1 five 5
+2 seven 7
+3 new 1
+
+statement ok
+UPDATE it_s SET m = 'same' WHERE id = 1
+
+statement ok
+DELETE FROM it_s WHERE id = 2
+
+query ITI
+SELECT id, m, n FROM it_s ORDER BY id
+----
+1 same 5
+3 new 1
+
+statement ok
+COMMIT
+
+query ITI
+SELECT id, m, n FROM it_s ORDER BY id
+----
+1 same 5
+3 new 1
+
+# A view is no table to write to, inside a transaction either.
+statement ok
+CREATE VIEW it_v AS SELECT id FROM it_s
+
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT s
+
+statement error 42809
+INSERT INTO it_v VALUES (9)
+
+statement ok
+ROLLBACK TO s
+
+statement error 42809
+UPDATE it_v SET id = 1
+
+statement ok
+ROLLBACK TO s
+
+statement error 42809
+DELETE FROM it_v
+
+statement ok
+ROLLBACK
+
+statement ok
+DROP VIEW it_v
+
+statement ok
+DROP TABLE it_s
+
+# A row older than the one deleted does not bring its key back, inside a transaction as outside one.
+statement ok
+CREATE TABLE it_d (id INT PRIMARY KEY, m TEXT, n INT) SEQUENCE BY n
+
+statement ok
+INSERT INTO it_d VALUES (1, 'five', 5), (2, 'five', 5), (3, 'five', 5)
+
+statement ok
+DELETE FROM it_d WHERE id = 1
+
+statement ok
+INSERT INTO it_d VALUES (1, 'three', 3)
+
+query ITI
+SELECT id, m, n FROM it_d ORDER BY id
+----
+2 five 5
+3 five 5
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM it_d WHERE id = 2
+
+statement ok
+INSERT INTO it_d VALUES (2, 'three', 3)
+
+query ITI
+SELECT id, m, n FROM it_d ORDER BY id
+----
+3 five 5
+
+statement ok
+COMMIT
+
+query ITI
+SELECT id, m, n FROM it_d ORDER BY id
+----
+3 five 5
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO it_d VALUES (3, 'two', 2) ON CONFLICT (id) DO UPDATE SET m = excluded.m, n = excluded.n
+
+query ITI
+SELECT id, m, n FROM it_d ORDER BY id
+----
+3 five 5
+
+statement ok
+COMMIT
+
+query ITI
+SELECT id, m, n FROM it_d ORDER BY id
+----
+3 five 5
+
+statement ok
+DROP TABLE it_d

@@ -421,9 +421,10 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
                             (body, checked)
                         }
                     };
+                    // (its tables, columns and functions are there. Planned and no more: DataFusion's own PREPARE goes on to optimize
+                    // a plan that no analyzer has read, which refuses one that Pondra's rules make whole, `'10.1.2.3'::inet`)
                     let ctx = crate::query::session_for(lake, &body, "", None, scope).await?;
-                    ctx.execute_logical_plan(crate::engine::planned(&ctx, &checked).await?).await?; // (its parameters and their types agree; its tables are there)
-                    anyhow::Ok(())
+                    crate::engine::planned(&ctx, &checked).await.map(drop)
                 })
                 .await?;
             }
@@ -1502,10 +1503,15 @@ pub fn explains(sql: &str, parsed: impl FnOnce(&str) -> Option<String>) -> Resul
 fn filled(name: &str, kept: &str, values: Vec<Expr>, open: bool) -> Result<String> {
     let Some(Statement::Prepare { data_types, statement, .. }) = crate::parsed::once(kept)?.pop() else { bail!(crate::codes::coded("26000", format!("{name}: not a prepared statement (PREPARE {name} AS … makes one)"))) };
     let mut statement = *statement;
-    let mut args = Arguments { values, types: data_types, open, wrong: None };
+    let (given, takes) = (values.len(), data_types.len());
+    let mut args = Arguments { values, types: data_types, open, takes, wrong: None };
     let _ = crate::walk::visit_mut(&mut statement, &mut args);
     if let Some(e) = args.wrong {
         bail!(e);
+    }
+    if args.takes != given {
+        let words = format!("wrong number of parameters for prepared statement \"{name}\": it takes {}, and {given} were given (EXECUTE name(1, 'a') gives each $n its value, in order)", args.takes);
+        return Err(crate::codes::coded("42601", words));
     }
     Ok(crate::text::sql(&statement)) // (`text::sql`: a value's `''` and `\'` read back as written)
 }
@@ -1567,6 +1573,7 @@ struct Arguments {
     values: Vec<Expr>,
     types: Vec<ast::DataType>,
     open: bool, // (a NULL leaves its placeholder: `explains`)
+    takes: usize, // (how many values the statement takes: the types its PREPARE says, or its greatest `$n`)
     wrong: Option<String>,
 }
 
@@ -1579,10 +1586,8 @@ impl VisitorMut for Arguments {
             self.wrong = Some(format!("Unknown placeholder: {p} (the placeholders are $1, $2, … in order)"));
             return ControlFlow::Break(());
         };
-        let Some(value) = self.values.get(i - 1).cloned() else {
-            self.wrong = Some(format!("No value found for placeholder with name {p} (EXECUTE name(1, 'a') gives one value per placeholder, in order)"));
-            return ControlFlow::Break(());
-        };
+        self.takes = self.takes.max(i);
+        let Some(value) = self.values.get(i - 1).cloned() else { return ControlFlow::Continue(()) }; // (refused at the end: `filled`)
         let stays = self.open && matches!(&value, Expr::Value(v) if v.value == Value::Null);
         let value = if stays { e.clone() } else { value };
         *e = match self.types.get(i - 1) {

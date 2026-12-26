@@ -1,0 +1,216 @@
+# Statements that hold a query.
+# A MERGE's source and values, a prepared statement's query and a cursor's are read as the same query sent by itself: a uuid in
+# any letters, a jsonb text in any spelling, and what is JSON.
+statement ok
+CREATE TABLE js_a (k INT, v TEXT)
+
+statement ok
+INSERT INTO js_a VALUES (1, 'x'), (2, 'y')
+
+statement ok
+CREATE TABLE js_m (id INT, j JSON, u UUID, b JSONB)
+
+statement ok
+MERGE INTO js_m USING (SELECT 1 AS id, json_agg(k ORDER BY k) AS j FROM js_a) s ON js_m.id = s.id WHEN NOT MATCHED THEN INSERT (id, j, u) VALUES (s.id, s.j, 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')
+
+query ITTT
+SELECT id, j::text AS j, u, b::text AS b FROM js_m
+----
+1 [1, 2] a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 NULL
+
+statement ok
+MERGE INTO js_m AS m USING (SELECT 1 AS id, 'n' AS n) s ON m.id = s.id AND m.u = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' WHEN MATCHED THEN UPDATE SET j = json_build_object('id', m.id, 's', json_build_array(s.n, m.j)), b = '{"b":1,  "a":2}'
+
+query ITTT
+SELECT id, j::text AS j, u, b::text AS b FROM js_m
+----
+1 {"id" : 1, "s" : ["n", [1, 2]]} a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 {"a": 2, "b": 1}
+
+statement ok
+MERGE INTO js_m AS m USING (SELECT 1 AS id) s ON m.id = s.id WHEN MATCHED AND m.b = '{"a" : 2, "b":1.0}' THEN UPDATE SET id = 2
+
+statement ok
+MERGE INTO js_m AS m USING (SELECT 1 AS id) s ON m.id = s.id WHEN NOT MATCHED THEN INSERT (id, j) VALUES (s.id, to_json(s.id))
+
+query ITTT
+SELECT id, j::text AS j, u, b::text AS b FROM js_m ORDER BY id
+----
+1 1 NULL NULL
+2 {"id" : 1, "s" : ["n", [1, 2]]} a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 {"a": 2, "b": 1}
+
+statement ok
+PREPARE js_p AS SELECT json_agg(k ORDER BY k)::text AS j FROM js_a
+
+query T
+EXECUTE js_p
+----
+[1, 2]
+
+statement ok
+DEALLOCATE js_p
+
+statement ok
+PREPARE js_p (INT) AS SELECT id FROM js_m WHERE u = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' AND b = '{"a" : 2, "b":1.0}' AND id = $1
+
+query I
+EXECUTE js_p(2)
+----
+2
+
+statement ok
+DEALLOCATE js_p
+
+statement ok
+BEGIN
+
+statement ok
+DECLARE js_c CURSOR FOR SELECT json_agg(k ORDER BY k)::text AS j FROM js_a
+
+query T
+FETCH ALL FROM js_c
+----
+[1, 2]
+
+statement ok
+CLOSE js_c
+
+statement ok
+DECLARE js_c CURSOR FOR SELECT id FROM js_m WHERE u = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'
+
+query I
+FETCH ALL FROM js_c
+----
+2
+
+statement ok
+ROLLBACK
+
+statement ok
+EXPLAIN SELECT json_agg(k ORDER BY k) AS j FROM js_a
+
+statement ok
+EXPLAIN SELECT json_agg(a) FROM js_a AS a
+
+statement ok
+DROP TABLE js_m
+
+statement ok
+DROP TABLE js_a
+
+# The short forms in a cursor's query, and a prepared statement's types and values.
+statement ok
+CREATE TABLE cu_t (k INT, g TEXT)
+
+statement ok
+INSERT INTO cu_t VALUES (1, 'a'), (2, 'b'), (3, 'a')
+
+statement ok
+BEGIN
+
+statement ok
+DECLARE cu_c CURSOR FOR FROM cu_t SELECT g, sum(K) AS s GROUP BY ALL ORDER BY ALL
+
+query TI
+FETCH 1 FROM cu_c
+----
+a 4
+
+query TI
+FETCH ALL FROM cu_c
+----
+b 2
+
+statement ok
+CLOSE cu_c
+
+statement ok
+DECLARE cu_c CURSOR FOR FROM cu_t WHERE k > 1 ORDER BY k
+
+query IT
+FETCH ALL FROM cu_c
+----
+2 b
+3 a
+
+statement ok
+CLOSE cu_c
+
+statement ok
+DECLARE cu_c CURSOR FOR SELECT ARRAY(SELECT DISTINCT k FROM cu_t ORDER BY K DESC) AS ks
+
+query T
+FETCH ALL FROM cu_c
+----
+[3, 2, 1]
+
+statement ok
+CLOSE cu_c
+
+statement ok
+DECLARE cu_c CURSOR FOR SELECT * FROM (SELECT K, G FROM cu_t) PIVOT (sum(K) FOR G IN ('a', 'b'))
+
+query II
+FETCH ALL FROM cu_c
+----
+4 2
+
+statement ok
+ROLLBACK
+
+statement ok
+PREPARE cu_p AS SELECT '10.1.2.3'::inet < '10.1.2.4'::inet AS a, '1_000'::numeric = 1000 AS b
+
+query TT
+EXECUTE cu_p
+----
+true true
+
+statement ok
+DEALLOCATE cu_p
+
+statement ok
+PREPARE cu_p (INT, TEXT) AS SELECT k FROM cu_t WHERE k = $1
+
+query I
+EXECUTE cu_p(2, 'b')
+----
+2
+
+statement error 42601
+EXECUTE cu_p(2)
+
+statement ok
+DEALLOCATE cu_p
+
+statement ok
+PREPARE cu_p AS SELECT k FROM cu_t WHERE k = $1 AND g = $2
+
+query I
+EXECUTE cu_p(2, 'b')
+----
+2
+
+statement error 42601
+EXECUTE cu_p(2)
+
+statement error 42601
+EXECUTE cu_p(2, 'b', 3)
+
+statement ok
+DEALLOCATE cu_p
+
+statement ok
+PREPARE cu_p AS SELECT k, (SELECT max(u.k) FROM cu_t u WHERE u.k < t.k + 1) AS m FROM cu_t t ORDER BY (SELECT max(u.k) FROM cu_t u WHERE u.k < t.k + 1) DESC
+
+query II
+EXECUTE cu_p
+----
+3 3
+2 2
+1 1
+
+statement ok
+DEALLOCATE cu_p
+
+statement ok
+DROP TABLE cu_t

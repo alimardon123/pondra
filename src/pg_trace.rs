@@ -550,7 +550,8 @@ impl<'a> Trace<'a> {
         Trace { known, ctes: Default::default(), params: Default::default(), jsonb_params: Default::default(), json_params: Default::default(), typeof_: Default::default(), strings: Default::default(), jsonb_strings: Default::default(), placeholders: Default::default(), wraps: Default::default(), rows: Default::default(), aggregates: Default::default(), concats: Default::default(), refused: Default::default() }
     }
 
-    /// The columns `stmt` answers: a query's, or a write's RETURNING.
+    /// The columns `stmt` answers: a query's, or a write's RETURNING. The statement under an EXPLAIN, a PREPARE or a cursor's
+    /// DECLARE, a COPY's query and a MERGE are read as well, whose columns nobody asks.
     pub(crate) fn statement(&self, stmt: &Statement) -> Option<Cols> {
         match stmt {
             Statement::Query(q) => self.query(q),
@@ -628,6 +629,9 @@ impl<'a> Trace<'a> {
                 }),
                 _ => {}
             }
+        }
+        if let Some(ast::OutputClause::Output { select_items, .. } | ast::OutputClause::Returning { select_items, .. }) = &m.output {
+            self.walk_items(select_items, &rels);
         }
     }
 
