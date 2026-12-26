@@ -799,7 +799,7 @@ class Frame:
     def select(self, *exprs, **named):
         es = _exprs(_flat(exprs)) + [expr(v, sql=True).alias(k) for k, v in named.items()]
         keep = self._kept(None if any(e.sql == "*" for e in es) else {e.name for e in es})
-        return self._step(lambda r: f"SELECT {', '.join(map(_named, es))} FROM {r}", keep)
+        return self._step(lambda r: _firsts(f"SELECT {', '.join(map(_named, es))} FROM {r}", self._order), keep)
 
     def with_columns(self, *exprs, **named):
         """New columns, or new values of old ones where they are (Polars': SQL snippets need `AS name`)."""
@@ -1252,6 +1252,22 @@ def _items(listed):
     return re.findall(rf"(?:{_QUOTED}|[^,])+", listed)
 
 
+def _firsts(sql, order):
+    """A step over a sorted frame, with each first_value and last_value of a group taken in that sort (Polars' first and last):
+    SQL's aggregate reads its rows in no order unless it is told one. One with an ORDER BY or a window of its own keeps it."""
+    masked, out, at = re.sub(_QUOTED, lambda m: '"' * builtins.len(m.group(0)), _masked(sql)), [], 0  # (a bracket in a name closes nothing)
+    for m in re.finditer(r"(?i)\b(?:first|last)_value\(", masked) if order else ():
+        depth, end = 1, m.end()
+        while depth and end < builtins.len(masked):
+            depth += {"(": 1, ")": -1}.get(masked[end], 0)
+            end += 1
+        if re.search(r"(?i)\bORDER\s+BY\b", masked[m.end():end]) or re.match(r"(?i)\s*(?:(?:IGNORE|RESPECT)\s+NULLS\s+)?OVER\b", masked[end:]):
+            continue
+        out.append(f"{sql[at:end - 1]} ORDER BY {', '.join(o for o, _ in order)}")
+        at = end - 1
+    return "".join(out) + sql[at:]
+
+
 def _outermost(masked):
     """`_masked`'s text with what stands inside brackets blank too: its outermost level."""
     depth, out = 0, []
@@ -1316,7 +1332,7 @@ class GroupBy:
         cols = [_named(k) for k in self.keys] + [_named(e) for e in es]
         group = ", ".join(str(i + 1) for i in range(builtins.len(self.keys)))
         group = f"{self.sets} ({group})" if self.sets and group else group
-        return self.frame._step(lambda r: f"SELECT {', '.join(cols)} FROM {r}" + (f" GROUP BY {group}" if group else ""))
+        return self.frame._step(lambda r: _firsts(f"SELECT {', '.join(cols)} FROM {r}" + (f" GROUP BY {group}" if group else ""), self.frame._order))
 
     def len(self, name="len"):
         return self.agg(len().alias(name))

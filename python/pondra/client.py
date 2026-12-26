@@ -309,6 +309,7 @@ def _commit(folder):
 
 class Pondra(Statements):
     _in_transaction = False  # (inside `with con.transaction():`)
+    position = None  # where a subscription resumes (None: no mark yet)
 
     def __init__(self, url="http://127.0.0.1:8080", token=None, producer=None, timeout=300, headers=None, job=None, echo=True, user=None, password=None, ca=None, retry_secs=60):
         """`url`: a node, or several (a list, or separated by commas): any of a cluster's nodes

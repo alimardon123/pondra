@@ -301,8 +301,8 @@ class StrNs {
   toDatetime(format = null) { return format == null ? this._f("to_timestamp") : this._f("to_timestamp", format); }
 
   // --- verbs from tools/frame_verbs.json (tools/frame_verbs.py --write): don't edit by hand ---
-  toLowercase() { return new Expr(`lower(${this.e.sql})`, this.e.name); }
-  toUppercase() { return new Expr(`upper(${this.e.sql})`, this.e.name); }
+  toLowerCase() { return new Expr(`lower(${this.e.sql})`, this.e.name); }
+  toUpperCase() { return new Expr(`upper(${this.e.sql})`, this.e.name); }
   lenChars() { return new Expr(`character_length(${this.e.sql})`, this.e.name); }
   lenBytes() { return new Expr(`octet_length(${this.e.sql})`, this.e.name); }
   startsWith(prefix) { return new Expr(`starts_with(${this.e.sql}, ${expr(prefix).sql})`, this.e.name); }
@@ -669,7 +669,7 @@ export class Frame {
     const [items, aliases] = takeNamed(args);
     const es = [...exprs(flat(items)), ...aliases.map(([k, v]) => expr(v, true).alias(k))];
     const keep = this._kept(es.some((e) => e.sql === "*") ? undefined : new Set(es.map((e) => e.name)));
-    return this._step((r) => `SELECT ${es.map(named).join(", ")} FROM ${r}`, keep);
+    return this._step((r) => later([this._order], ([o]) => firsts(`SELECT ${es.map(named).join(", ")} FROM ${r}`, o)), keep);
   }
 
   /** New columns, or new values of old ones where they are. SQL snippets need `AS name`, or a name
@@ -1124,6 +1124,22 @@ function sortedMeasures(sql) {
 /** A list's items, as they are written (a name in quotes whole, whatever stands in it). */
 const itemsOf = (listed) => listed.match(/(?:"(?:[^"]|"")*"|[^,])+/g) ?? [];
 
+/** A step over a sorted frame, with each first_value and last_value of a group taken in that sort: as Python's `_firsts`. */
+const firsts = (sql, order) => {
+  if (!order) return sql;
+  const code = masked(sql).replace(/"(?:[^"]|"")*"/g, (name) => '"'.repeat(name.length)); // (a bracket in a name closes nothing)
+  let out = "", at = 0;
+  for (const m of code.matchAll(/\b(?:first|last)_value\(/gi)) {
+    const from = m.index + m[0].length;
+    let end = from;
+    for (let depth = 1; depth && end < code.length; end++) depth += code[end] === "(" ? 1 : code[end] === ")" ? -1 : 0;
+    if (/\bORDER\s+BY\b/i.test(code.slice(from, end)) || /^\s*(?:(?:IGNORE|RESPECT)\s+NULLS\s+)?OVER\b/i.test(code.slice(end))) continue;
+    out += `${sql.slice(at, end - 1)} ORDER BY ${order.map(([o]) => o).join(", ")}`;
+    at = end - 1;
+  }
+  return out + sql.slice(at);
+};
+
 /** `masked`'s text with what stands inside brackets blank too: its outermost level. */
 function outermost(code) {
   let depth = 0;
@@ -1183,7 +1199,7 @@ class GroupBy {
     const cols = [...this.keys.map(named), ...es.map(named)];
     const places = this.keys.map((_, i) => i + 1).join(", ");
     const group = this.sets && places ? `${this.sets} (${places})` : places;
-    return this.frame._step((r) => `SELECT ${cols.join(", ")} FROM ${r}${group ? ` GROUP BY ${group}` : ""}`);
+    return this.frame._step((r) => later([this.frame._order], ([o]) => firsts(`SELECT ${cols.join(", ")} FROM ${r}${group ? ` GROUP BY ${group}` : ""}`, o)));
   }
 
   len(name = "len") { return this.agg(len().alias(name)); }

@@ -91,6 +91,11 @@ def pipelines():
         lambda o, u, q: o.sort("price", "id", descending=[True, False]).limit(15), True)
     add("sort nulls_last, then filter and select (the sort kept)", lambda c, o, u, q: o.sort("qty", "id", nulls_last=True).filter(col("price") > 20).select("id", "qty").head(20),
         lambda o, u, q: o.sort("qty", "id", nulls_last=True).filter(pl.col("price") > 20).select("id", "qty").head(20), True)
+    add("sort, then first and last of each group", lambda c, o, u, q: o.sort("price", "id").group_by("user").agg(col("id").first().alias("a"), col("id").last().alias("b")),
+        lambda o, u, q: o.sort("price", "id").group_by("user").agg(pl.col("id").first().alias("a"), pl.col("id").last().alias("b")))
+    add("sort, then select(first, last), of a name with a bracket in it",
+        lambda c, o, u, q: o.rename({"id": "a) (b"}).sort("price", "a) (b", descending=True).select(col("a) (b").first().alias("a"), col("a) (b").last().alias("b")),
+        lambda o, u, q: o.rename({"id": "a) (b"}).sort("price", "a) (b", descending=True).select(pl.col("a) (b").first().alias("a"), pl.col("a) (b").last().alias("b")))
     add("sort + tail", lambda c, o, u, q: o.sort("price", "id").select("id", "price").tail(7), lambda o, u, q: o.sort("price", "id").select("id", "price").tail(7), True)
     add("pivot, one value and two", lambda c, o, u, q: o.pivot("item", index="user", values=["qty", "price"], aggregate_function="max"),
         lambda o, u, q: o.collect().pivot("item", index="user", values=["qty", "price"], aggregate_function="max", sort_columns=True).lazy())
