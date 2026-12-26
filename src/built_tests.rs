@@ -3,6 +3,7 @@
 
 mod answer {
     use crate::answer::*;
+    use crate::file_formats::Indexed;
     use datafusion::arrow::array::{Float64Array, Int64Array, StringViewArray};
     use datafusion::arrow::array::ArrayRef;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -833,7 +834,7 @@ mod file_formats {
         assert_eq!(named("vortex").is_some(), cfg!(feature = "vortex"), "Vortex's entry: only in a build with its feature");
         let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true), Field::new("s", DataType::Utf8, true)]));
         let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![Some(3), None, Some(-2)])), Arc::new(StringArray::from(vec!["b", "a", "c"]))];
-        let mut w = f.writer(schema.clone(), &[]).unwrap();
+        let mut w = f.writer(schema.clone(), &[], &Indexed::default()).unwrap();
         w.write(&RecordBatch::try_new(schema.clone(), columns).unwrap()).unwrap();
         assert!(w.bytes() > 0);
         let done = w.finish().unwrap();
