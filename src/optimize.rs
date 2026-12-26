@@ -126,6 +126,9 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     for r in rules.iter_mut().filter(|r| matches!(r.name(), "single_distinct_aggregation_to_group_by" | "decorrelate_lateral_join")) {
         *r = Arc::new(KeepTypes(r.clone()));
     }
+    for r in rules.iter_mut().filter(|r| r.name() == "propagate_empty_relation") {
+        *r = Arc::new(crate::apart::Sides(r.clone())); // (a union's one side left, by its columns' places)
+    }
     // (the rules that answer a part with no scan: never one that reads a table its reader reads in part, `KeepGuarded`)
     for r in rules.iter_mut().filter(|r| matches!(r.name(), "eliminate_filter" | "eliminate_limit" | "propagate_empty_relation" | "eliminate_join")) {
         *r = Arc::new(crate::query::KeepGuarded(r.clone()));
@@ -134,9 +137,9 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     for r in rules.iter_mut() {
         match r.name() {
             #[cfg(feature = "lake")]
-            "push_down_filter" => *r = Arc::new(crate::named_once::Filters(Arc::new(crate::kept_plans::Pushed(r.clone())))), // (not into a `Once`: `named_once`; a parameter's comparison as a value's)
+            "push_down_filter" => *r = Arc::new(crate::named_once::Filters(Arc::new(crate::stays::Stays(Arc::new(crate::kept_plans::Pushed(r.clone())))))), // (not into a `Once`: `named_once`; nor those that stay: `stays`; a parameter's comparison as a value's)
             #[cfg(not(feature = "lake"))]
-            "push_down_filter" => *r = Arc::new(crate::named_once::Filters(r.clone())),
+            "push_down_filter" => *r = Arc::new(crate::named_once::Filters(Arc::new(crate::stays::Stays(r.clone())))),
             "optimize_projections" => *r = Arc::new(crate::named_once::Columns(r.clone())), // (a `Once` cut for all its uses together)
             "eliminate_cross_join" => *r = Arc::new(crate::apart::CrossJoins(r.clone())),
             "extract_equijoin_predicate" => *r = Arc::new(crate::apart::Equals(r.clone())),

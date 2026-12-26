@@ -166,6 +166,18 @@ SELECT id, lead(valid_from, 1, '9999-12-31') OVER (PARTITION BY k ORDER BY valid
 3 9999-12-31 00:00:00
 4 9999-12-31 00:00:00
 
+query TT
+SELECT valid_to::text, id::text FROM oe_v WHERE id = 1 UNION ALL SELECT '0001-01-01', 'x' ORDER BY 2
+----
+2026-01-05 10:00:00 1
+0001-01-01 x
+
+query T
+SELECT unnest('{9999-12-31,2026-01-05 10:00}'::timestamp[])::text ORDER BY 1
+----
+2026-01-05 10:00:00
+9999-12-31 00:00:00
+
 query T
 SELECT x::text FROM (SELECT valid_to AS x FROM oe_v WHERE id < 3 UNION ALL SELECT '9999-12-30') q ORDER BY x
 ----
@@ -219,6 +231,39 @@ SELECT id, valid_to::text FROM oe_n ORDER BY 1
 2 2026-06-01 00:00:00
 3 9999-12-31 00:00:00
 4 9999-12-31 00:00:00
+
+# Pondra's own answers: a text's digits past the microsecond are cut, as its cast cuts them, and kept beside a TIMESTAMP(9)'s; a column of
+# texts is read as the moments they say, which Postgres refuses
+statement ok
+CREATE TABLE oe_s (id INT, at TIMESTAMP, says TEXT)
+
+statement ok
+INSERT INTO oe_s VALUES (1, '2026-01-05 10:00:00.123456', '9999-12-31'), (2, '9999-12-31', '2026-01-05 10:00:00.123456')
+
+query BB
+SELECT '2026-01-05 10:00:00.1234567'::timestamp = at, at = '2026-01-05 10:00:00.1234567' FROM oe_s WHERE id = 1
+----
+true true
+
+query BB
+SELECT '2026-01-05 10:00:00.1234567' < '2026-01-05 10:00:00.123456789'::timestamp(9), '2026-01-05 10:00:00.123456789' = '2026-01-05 10:00:00.123456789'::timestamp(9)
+----
+true true
+
+query I
+SELECT a.id FROM oe_s a JOIN oe_s b ON a.at = b.says ORDER BY 1
+----
+1
+2
+
+query I
+SELECT id FROM oe_s WHERE coalesce(at, says) <> says ORDER BY 1
+----
+1
+2
+
+statement ok
+DROP TABLE oe_s
 
 # What is no moment is refused
 statement error 22007
