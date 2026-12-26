@@ -714,6 +714,7 @@ mod passes {
                 (Phase::Refuse, "dialect_stmts.skip_locked"),
                 (Phase::Refuse, "pattern.refused"),
                 (Phase::Refuse, "create.toast"),
+                (Phase::Text, "whole_table.select"),
                 (Phase::Text, "friendly.text"),
                 (Phase::Wants, "collations.named"), // (a tree pass's look: COLLATE, taken, noticed or refused by its name)
                 (Phase::Wants, "headings.made"), // (a tree pass's look: the columns of a table made of a query, named as they were written)
