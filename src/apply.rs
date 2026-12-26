@@ -76,6 +76,7 @@ pub enum Verb {
     Test,
     Status,
     Capture,
+    Approve, // (`POST /approve {"plan": id, "note": …}`: an approver accepts a plan that waits, E3)
 }
 
 /// An apply, plan or test asked for: the project's files, as the command line sends them.
@@ -107,6 +108,8 @@ pub struct Ask {
     pub change: Option<String>, // a change reference: a pull request or ticket
     #[serde(default)]
     pub reason: Option<String>, // why, in the caller's words: an emergency's (E10)
+    #[serde(default)]
+    pub note: Option<String>, // an approval's: why it is accepted, in the approver's words (`Verb::Approve`)
 }
 
 /// The ATTACH that makes an environment's attachment: its url, then the options it sets (as ATTACH takes them).
@@ -1220,6 +1223,10 @@ async fn table_change(lake: &Lake, d: &Declared, m: &TableMeta, scope: &crate::r
 
 /// `POST /apply`: the plan, the apply, or the tests alone, of the project sent.
 pub async fn ask(app: &App, verb: Verb, ask: Ask, who: Who) -> Result<Value> {
+    if verb == Verb::Approve {
+        let id = ask.plan.clone().unwrap_or_default();
+        return approve(app, &id, ask.note, who).await;
+    }
     let applier = applier(&who.scope);
     if verb == Verb::Apply {
         authorize(app, who.clone(), applier).await?;
@@ -1691,14 +1698,6 @@ fn answer(verb: Verb, out: &Value) -> Result<Answer> {
     };
     let batch = datafusion::arrow::array::RecordBatch::try_from_iter(cols.iter().map(|c| (*c, col(c))))?;
     Ok(Answer::rows(vec![batch]))
-}
-
-/// The body of `POST /approve`: the plan's id, and a note for the record.
-#[derive(Deserialize)]
-pub struct ApproveBody {
-    pub plan: String,
-    #[serde(default)]
-    pub note: Option<String>,
 }
 
 /// `CALL approve('id', note => '…')`: an approver accepts a plan that waits (E3, A5). Its row: the plan, and whether it was

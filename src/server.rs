@@ -46,7 +46,7 @@ pub fn router(app: App) -> Router {
         .route("/whoami", get(whoami))
         .route("/plan", post(apply))
         .route("/apply", post(apply))
-        .route("/approve", post(approve))
+        .route("/approve", post(apply)) // (the same door: `apply::ask`'s `Verb::Approve`)
         .route("/test", post(apply))
         .route("/status", post(apply))
         .route("/capture", post(apply))
@@ -659,13 +659,7 @@ async fn secret(State(app): State<App>, who: Option<axum::Extension<crate::auth:
     Ok(Json(j!(crate::auth::lent_secret(&app.lake, credential.token(), &name, &who.scope).await?)))
 }
 
-/// `POST /approve {"plan": id, "note": …}`: an approver accepts a plan that waits for one (`apply::approve`, E3).
-async fn approve(State(app): State<App>, role: axum::Extension<crate::auth::Role>, who: axum::Extension<crate::auth::Principal>, headers: axum::http::HeaderMap, Json(body): Json<crate::apply::ApproveBody>) -> Result<Json<Value>, E> {
-    let who = crate::statement::Who::signed(who.0, role.0, crate::statement::owner(&app.lake, &app.auth, &headers));
-    Ok(Json(crate::apply::approve(&app, &body.plan, body.note, who).await?))
-}
-
-/// `POST /plan`, `/apply`, `/test`, `/status`, `/capture`: a project's files planned here, applied, its tests run,
+/// `POST /plan`, `/apply`, `/test`, `/status`, `/capture`, `/approve`: a project's files planned here, applied, its tests run,
 /// what differs from the database, or what writing it into the files takes (ADR-047 §4, ADR-060 §7), each with the
 /// same body.
 async fn apply(State(app): State<App>, uri: axum::http::Uri, role: axum::Extension<crate::auth::Role>, who: axum::Extension<crate::auth::Principal>, headers: axum::http::HeaderMap, Json(ask): Json<crate::apply::Ask>) -> Result<Json<Value>, E> {
@@ -675,6 +669,7 @@ async fn apply(State(app): State<App>, uri: axum::http::Uri, role: axum::Extensi
         Some("test") => Verb::Test,
         Some("status") => Verb::Status,
         Some("capture") => Verb::Capture,
+        Some("approve") => Verb::Approve, // (`{"plan": id, "note": …}`: an approver accepts a plan that waits, E3)
         _ => Verb::Apply,
     };
     let who = crate::statement::Who::signed(who.0, role.0, crate::statement::owner(&app.lake, &app.auth, &headers));
