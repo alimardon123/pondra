@@ -127,6 +127,7 @@ fn read_twice(q: &Query) -> Twice {
     };
     let given: Vec<String> = s.projection.iter().filter_map(|i| match i {
         SelectItem::ExprWithAlias { expr, alias } => Some(ident(alias)).filter(|name| !is_column(expr, name)),
+        SelectItem::UnnamedExpr(e) => named_within(e),
         _ => None,
     }).collect();
     if !q.locks.is_empty() || s.into.is_some() {
@@ -169,6 +170,25 @@ fn place(s: &Select, key: &Expr) -> Option<usize> {
     let at = s.projection.iter().position(|i| matches!(i, SelectItem::UnnamedExpr(e) if bare_key(e) == key))?;
     let one = |i: &SelectItem| matches!(i, SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } if !crate::headings::unnests(e));
     (s.projection[..=at].iter().all(one) && !crate::friendly::has_columns(s)).then_some(at + 1)
+}
+
+/// The name an item with no AS has where it is a subquery, or a cast of one: its column's, as the planner names it and as
+/// Postgres does (`SELECT (SELECT g.name FROM g WHERE g.id = t.g) FROM t ORDER BY t.name`).
+fn named_within(e: &Expr) -> Option<String> {
+    match bare_key(e) {
+        Expr::Cast { expr, .. } => named_within(expr),
+        Expr::Subquery(q) => match q.body.as_ref() {
+            SetExpr::Select(s) => match s.projection.first()? {
+                SelectItem::ExprWithAlias { alias, .. } => Some(ident(alias)),
+                SelectItem::UnnamedExpr(Expr::Identifier(i)) => Some(ident(i)),
+                SelectItem::UnnamedExpr(Expr::CompoundIdentifier(p)) => p.last().map(ident),
+                SelectItem::UnnamedExpr(e) => named_within(e),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The name a key a query doesn't select is selected under, numbered.
