@@ -3857,13 +3857,12 @@ pub(crate) struct Touched {
 
 impl Touched {
     /// Is a read of `table`'s rows of these keys quicker where it finds them by their keys first, and unpacks their other columns
-    /// then? It is where that leaves most of the file packed, as its largest file's pages tell: at up to `LEFT` of the work it took
-    /// 0.12 to 0.8 of the time, from a half on up to 1.26 (5 M rows, one number to a long text beside the key, 1 to 250 keys).
-    /// Each key is taken to have one row, and more than one in a thousand rows are in every page: nothing is asked.
+    /// then? It is where that leaves most of the file packed, as its largest file's pages tell (`keys_first::LEFT`). Each key is
+    /// taken to have one row, and with more than one in `keys_first::APART` rows every page has one: nothing is asked.
     pub(crate) async fn first_by_key(&self, lake: &Lake, table: &TableMeta, keys: &[String]) -> Result<bool> {
-        const LEFT: f64 = 0.45;
+        use crate::keys_first::{APART, LEFT};
         let rows: u64 = table.files.iter().map(|f| f.rows).sum();
-        let Some(largest) = table.files.iter().max_by_key(|f| f.rows).filter(|_| self.keys as u64 * 1_000 <= rows) else { return Ok(false) };
+        let Some(largest) = table.files.iter().max_by_key(|f| f.rows).filter(|_| self.keys as u64 * APART as u64 <= rows) else { return Ok(false) };
         let here = (self.keys as u64 * largest.rows).div_ceil(rows.max(1)) as usize;
         let by: Vec<&str> = keys.iter().map(String::as_str).collect();
         Ok(crate::serve::share_of(lake, largest, &by, here).await?.is_some_and(|s| s <= LEFT))

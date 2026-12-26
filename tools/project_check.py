@@ -13,12 +13,16 @@
   topic applied again has nothing to change; a pipeline in YAML or Python under objects/ is refused by name (1.1);
 - `pondra export` of prod, applied into an empty database, exports the same;
 - `pondra login` with no URL: the project's server;
-- `pondra apply test`: a clone made once and kept; `--fresh` makes it again; a name nobody declared is a branch of prod;
+- `pondra apply test`: a clone made once and kept; `--fresh` makes it again; a branch of prod takes [branch]; a name nobody declared, with no branch of it, is refused (`apply prdo`), and a misspelt key is refused by name;
 - `pondra apply fresh_prod`: a database nobody made is made on its server, and applied;
 - `pondra branch NAME`, `pondra branch` (the list), `pondra branch -d NAME`, `pondra diff`: a branch's view and rows;
 - `pondra status` and `pondra capture`: a table renamed outside an apply (a column too), a view made and one changed
   there are listed with who and when; capture writes them into the files, and the rename is a migration recorded as
   run where it was made, which the other database then runs (ADR-060 §7);
+- a migration that ran, edited: its plan refused by name; renamed, it is recorded under its new name and its statements don't
+  run again (the rows prove it); on prod, a table renamed outside an apply is captured as a migration recorded as run, and a
+  migration still to run that sorts before it isn't refused for it; on a pull request's fresh copy of prod, a migration that
+  sorts before one prod ran is refused by name (ADR-060 §7, migrations_due);
 - `pondra apply --watch --applies 2`: each save applied and tested; `--watch` on prod is refused;
 - `CALL plan(…)` and `CALL apply(…)` on a project kept in the workspace; `pondra.applies`;
 - the Python and JavaScript clients' `plan` and `apply` of a folder on this machine: the same files, the same plan;
@@ -55,14 +59,14 @@ def clients_checks(base, work, checks):
     sys.path.insert(0, os.path.join(HERE, "..", "python"))
     import pondra
     folder = os.path.join(work, "clients")
-    put(folder, "pondra.toml", '[project]\nname = "clients"\n\n[secrets]\nclients_key = "env:CLIENTS_KEY"\n')
+    put(folder, "pondra.toml", '[project]\nname = "clients"\n\n[env.prod.secrets]\nclients_key = "env:CLIENTS_KEY"\n')
     put(folder, "objects/clients.sql", "CREATE SCHEMA clients;\nCREATE TABLE clients.made (id BIGINT);\n")
     put(folder, "seeds/001-made.sql", "INSERT INTO clients.made VALUES (1), (2);\n")
     put(folder, "objects/.hidden/skipped.sql", "this is not SQL\n")  # (a dot name: not read)
-    os.environ["CLIENTS_KEY"] = "k"  # (a secret named in [secrets]: sent, never kept)
+    os.environ["CLIENTS_KEY"] = "k"  # (a secret in prod's own [env.prod.secrets]: sent with prod's apply, never kept)
     db = pondra.connect(f"{base}/db/prod")
-    planned = db.plan(folder)
-    applied = db.apply(folder)
+    planned = db.plan(folder, "prod")
+    applied = db.apply(folder, "prod")
     n = db.sql("SELECT count(*) AS n FROM clients.made").rows()[0]["n"]
     checks["Python: plan of a folder lists its steps and refuses nothing, apply makes them and loads the seed"] = \
         any(s["name"] == "clients.made" for s in planned["plan"]["steps"]) and not planned["plan"]["refused"] and applied["ok"] is True and n == 2
@@ -74,9 +78,9 @@ def clients_checks(base, work, checks):
     put(folder, "objects/view.sql", "CREATE VIEW clients.two AS SELECT count(*) AS n FROM clients.made;\n")
     script = (f"import {{ connect }} from {json.dumps(pathlib.Path(HERE, '..', 'js', 'index.js').resolve().as_uri())};\n"
               f"const db = connect({json.dumps(base + '/db/prod')});\n"
-              f"const before = await db.plan({json.dumps(folder)});\n"
-              f"const applied = await db.apply({json.dumps(folder)});\n"
-              f"const again = await db.plan({json.dumps(folder)});\n"
+              f"const before = await db.plan({json.dumps(folder)}, {{ env: 'prod' }});\n"
+              f"const applied = await db.apply({json.dumps(folder)}, {{ env: 'prod' }});\n"
+              f"const again = await db.plan({json.dumps(folder)}, {{ env: 'prod' }});\n"
               f"console.log(JSON.stringify({{ before: before.plan, applied, again: again.plan }}));\n")
     done = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, timeout=120)
     said = json.loads(done.stdout.strip().splitlines()[-1]) if done.returncode == 0 else None
@@ -195,7 +199,7 @@ def project_check(bin, work, port, checks):
     kept_test = os.path.join(proj, "tests", "views_kept_from_the_change.sql")
     checks["pondra init: tests/views_kept_from_the_change.sql, the test of views run whole, named in its answer"] = os.path.isfile(kept_test) \
         and "FROM pondra.flows WHERE refresh = 'full' AND moves IS NULL" in open(kept_test).read() and "views_kept_from_the_change.sql" in inited
-    base_toml = f'[project]\nname = "sales"\nserver = "{base}"\n\n[env.prod]\nvalues = {{ big = 100 }}\n\n[env.dev]\nvalues = {{ big = 50 }}\n'
+    base_toml = f'[project]\nname = "sales"\nserver = "{base}"\n\n[env.prod]\nvalues = {{ big = 100 }}\n\n[branch]\nvalues = {{ big = 50 }}\n'
     write("pondra.toml", base_toml)
     write("objects/schemas.sql", "CREATE SCHEMA sales;\n")
     write("objects/sales/orders.sql", "-- every order\nCREATE TABLE sales.orders (\n  id BIGINT,\n  amount DOUBLE\n);\n")
@@ -359,6 +363,44 @@ def project_check(bin, work, port, checks):
     checks["a materialized view changed: made again from the rows already there, with what follows it (↻)"] = "↻ materialized view sales.totals" in plan.replace("  ", " ") \
         and "sales.rollup" in plan and rows("prod", "SELECT twice FROM sales.totals ORDER BY odd") == [(2200.0,), (2000.0,)] and rows("prod", "SELECT sum(n) FROM sales.rollup") == [(20,)]
 
+    # A migration that ran is never changed: edited, its plan is refused by name. Renamed, it is recorded under its new name and
+    # its statements don't run again (the rows prove it: a second run would find no column to rename).
+    rename_src = open(os.path.join(proj, "migrations/002-rename.sql")).read()
+    write("migrations/002-rename.sql", rename_src.replace("DROP VIEW sales.big;", "DROP VIEW IF EXISTS sales.big;"))
+    edited = pondra("plan", "prod", ok=False)
+    write("migrations/002-rename.sql", rename_src)
+    checks["a migration that ran, edited: its plan refused by name, saying to put its text back"] = \
+        "migrations/002-rename.sql was changed after it ran here" in edited
+    if not checks["a migration that ran, edited: its plan refused by name, saying to put its text back"]:
+        checks["(edited)"] = edited
+    os.remove(os.path.join(proj, "migrations/002-rename.sql"))
+    write("migrations/002-renamed-orders.sql", rename_src)
+    renamed = pondra("plan", "prod")
+    applied_renamed = pondra("apply", "prod")
+    checks["a migration renamed after it ran: the plan records it under its new name, and its statements don't run again"] = \
+        "ran already as 002-rename.sql" in renamed and "recorded under its new name" in renamed and "Error" not in applied_renamed \
+        and rows("prod", "SELECT sum(total) FROM sales.orders") == [(2100.0,)]
+    if not checks["a migration renamed after it ran: the plan records it under its new name, and its statements don't run again"]:
+        checks["(renamed)"] = [renamed, applied_renamed]
+    # On prod, a table renamed outside an apply is captured as a migration recorded as run there, numbered after the others. A
+    # migration still to run that sorts before it is not refused for it (`captured`): 002a sorts before 003.
+    write("objects/sales/tmp.sql", "CREATE TABLE sales.tmp_cap (a INT);\n")
+    pondra("apply", "prod")
+    q("prod", "ALTER TABLE sales.tmp_cap RENAME TO tmp_cap2")
+    write("migrations/002a-pending.sql", "CREATE TABLE sales.pending_mig (x INT);\n")
+    cap_prod = pondra("capture", "--env", "prod", "sales.tmp_cap2")
+    captured_on_prod = glob.glob(os.path.join(proj, "migrations", "*-rename-tmp_cap2.sql"))
+    plan_prod = pondra("plan", "prod")
+    checks["a table renamed outside an apply on prod: captured as a migration recorded as run there, and a migration still to run before it isn't refused"] = \
+        len(captured_on_prod) == 1 and "recorded as run" in cap_prod and "sorts before" not in plan_prod and "002a-pending.sql" in plan_prod
+    if not checks["a table renamed outside an apply on prod: captured as a migration recorded as run there, and a migration still to run before it isn't refused"]:
+        checks["(capture on prod)"] = [cap_prod, captured_on_prod, plan_prod]
+    os.remove(os.path.join(proj, "migrations/002a-pending.sql"))
+    for m in captured_on_prod:
+        os.remove(m)
+    os.remove(os.path.join(proj, "objects/sales/tmp.sql"))
+    q("prod", "DROP TABLE sales.tmp_cap2")
+
     # A failed test fails the apply; a plan someone applied after is refused.
     write("tests/at_most_ten.sql", "SELECT count(*) FROM sales.orders HAVING count(*) > 10\n")
     failed = pondra("apply", "prod", ok=False)
@@ -467,9 +509,21 @@ def project_check(bin, work, port, checks):
     checks["pondra branch prod: refused, it's an environment"] = "is an environment" in pondra("branch", "prod", ok=False)
 
     # A name nobody declared is a branch of prod, and says so; its database is dropped again.
-    prdo = pondra("apply", "prdo")
-    checks["pondra apply prdo (a name nobody declared): a branch of prod, saying so"] = "prdo: made from prod" in prdo and rows("prdo", "SELECT sum(n) FROM sales.rollup") == [(20,)]
-    pondra("branch", "-d", "prdo")
+    # A name nobody declared, with no Git branch of that name, is no branch: it is refused, naming prod, and makes no database
+    prdo = pondra("apply", "prdo", ok=False)
+    checks["pondra apply prdo (a name nobody declared, no Git branch): refused, naming prod, and no database prdo made"] = \
+        "did you mean prod?" in prdo and "pondra branch prdo" in prdo and "prdo" not in db_names()
+    # A misspelt key is refused by name, by `pondra plan` and by the node's POST /plan (the same reader answers both)
+    write("pondra.toml", base_toml.replace("[env.prod]\n", "[env.prod]\nprotcted = true\n"))
+    typo_plan = pondra("plan", "prod", ok=False)
+    try:
+        call("POST", "/db/prod/plan", {"files": {"pondra.toml": base_toml.replace("[env.prod]\n", "[env.prod]\nprotcted = true\n")}, "env": "prod"})
+        posted = ""
+    except RuntimeError as e:
+        posted = str(e)
+    checks["protcted = true is refused by name: pondra plan, and POST /plan, both say did you mean protected?"] = \
+        "did you mean protected?" in typo_plan and "did you mean protected?" in posted
+    write("pondra.toml", base_toml)
 
     # A clone environment: made once from prod and kept; --fresh makes it again.
     write("pondra.toml", base_toml + '\n[env.test]\nclone = "prod"\nvalues = { big = 100 }\n')
@@ -481,6 +535,16 @@ def project_check(bin, work, port, checks):
     gone = rows("test", "SELECT count(*) FROM sales.orders WHERE id = 500") == [(0,)]
     checks["pondra apply test with [env.test] clone = \"prod\": made once from prod and kept (a row written there survives a second apply); --fresh makes it again (the row gone)"] = \
         "made from prod" in first and "made from" not in again and kept and "made from prod" in fresh_out and gone
+    # A pull request's fresh copy of prod: a migration sorting before one prod ran is refused by name (the copy carries prod's runs,
+    # and its base was made just now, so it ran there).
+    write("pondra.toml", base_toml + '\n[env.test]\nclone = "prod"\n')
+    write("migrations/000-early.sql", "CREATE TABLE sales.early (x INT);\n")
+    copy_out = pondra("apply", "test", "--fresh", ok=False)
+    os.remove(os.path.join(proj, "migrations/000-early.sql"))
+    checks["a migration sorting before one prod ran, on a pull request's fresh copy of prod: its apply refused by name"] = \
+        "migrations/000-early.sql sorts before migrations/002-renamed-orders.sql, which ran here already" in copy_out
+    if not checks["a migration sorting before one prod ran, on a pull request's fresh copy of prod: its apply refused by name"]:
+        checks["(fresh copy)"] = copy_out
     write("pondra.toml", base_toml)
 
     # The first apply to a database nobody made: a project of its own, whose environment has no clone.
@@ -506,7 +570,7 @@ def project_check(bin, work, port, checks):
         and git_now() == "orders-by-channel" and rows("orders_by_channel", "SELECT sum(n) FROM sales.rollup") == [(20,)]
     write("objects/sales/channels.sql", "CREATE VIEW sales.by_channel AS SELECT channel, count(*) AS n FROM sales.orders GROUP BY channel;\n")
     applied = pondra("apply")
-    checks["…applied with no ENV: its view made, its values [env.dev]'s"] = "orders_by_channel: apply" in applied and rows("orders_by_channel", "SELECT count(*) FROM sales.big") == [(15,)]
+    checks["…applied with no ENV: its view made, its values [branch]'s"] = "orders_by_channel: apply" in applied and rows("orders_by_channel", "SELECT count(*) FROM sales.big") == [(15,)]
     checks["…its task suspended"] = rows("orders_by_channel", "SELECT state FROM pondra.tasks WHERE name = 'sales.nightly'") == [("suspended",)]
     q("orders_by_channel", "INSERT INTO sales.orders VALUES (100, 5.0, 'web')")
     q("orders_by_channel", "DELETE FROM sales.orders WHERE id = 1")

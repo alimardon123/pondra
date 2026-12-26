@@ -215,6 +215,8 @@ def environments_check(bin, work, port, root):
     q("INSERT INTO kv VALUES (1, 'a'), (2, 'b'), (3, 'c')")
     q("CREATE TABLE ledger (id BIGINT, amount BIGINT, CONSTRAINT balanced EXPECT (sum(amount) >= 0))")  # (a whole-table rule)
     q("INSERT INTO ledger VALUES (1, 10), (2, -4)")
+    q("CREATE TABLE never (id BIGINT, amount DOUBLE)")  # (no key, and prod never changes a row of it)
+    q("INSERT INTO never VALUES (1, 10), (2, 20), (3, 30)")
     q("CREATE MATERIALIZED VIEW outgo (CONSTRAINT bounded EXPECT (sum(amount) >= -50)) AS SELECT id, amount FROM ledger WHERE amount < 0")  # (a view's)
     q("CREATE MATERIALIZED VIEW sales.totals AS SELECT id % 2 AS odd, count(*) AS n, sum(amount) AS s FROM sales.orders GROUP BY id % 2")
     prod.post("/tier")
@@ -262,12 +264,12 @@ def environments_check(bin, work, port, root):
         and rows(dev, "SELECT count(*) FROM secrets()") == [(0,)] and rows(prod, "SELECT count(*) FROM secrets()") == [(1,)] \
         and rows(dev, shared) == [(0, 0)] and rows(prod, shared) == [(1, 1)]
     # A database keeps the environment its first apply names: dev's, a clone of prod's, never prod's or test's.
-    dev.call("PUT", "/files/envs/pondra.toml", '[project]\nname = "envs"\n\n[env.prod]\n\n[env.dev]\n\n[env.test]\n')
+    dev.call("PUT", "/files/envs/pondra.toml", '[project]\nname = "envs"\n\n[env.prod]\n\n[branch]\n\n[env.test]\n')
     as_prod = refused(dev, "CALL apply('envs', env => 'prod')")
     checks["a clone never takes its base's env: dev's apply naming prod is refused (403, permission denied)"] = "403" in as_prod and "permission denied" in as_prod
-    dev.q("CALL apply('envs', env => 'dev')")
+    dev.q("CALL apply('envs', env => 'branch')")
     as_test = refused(dev, "CALL apply('envs', env => 'test')")
-    checks["dev's first apply named dev, so test is refused the same way"] = "403" in as_test and "permission denied" in as_test
+    checks["dev's first apply named branch, so test is refused the same way"] = "403" in as_test and "permission denied" in as_test
     deleted = "SELECT name FROM pondra.dropped WHERE kind = 'file'"
     checks["dev has prod's workspace files, and none prod deleted: pondra.dropped lists those in prod alone"] = \
         dev.get("/files/etl/orders.sql") == b"SELECT count(*) FROM sales.orders" and rows(dev, deleted) == [] and rows(prod, deleted) == [("etl/old.sql",)]
@@ -343,6 +345,22 @@ def environments_check(bin, work, port, root):
     kv = "SELECT _row_id, _version, id, v FROM kv ORDER BY id"
     totals_sql = "SELECT odd, n, s FROM sales.totals ORDER BY odd"
     dev.q("CREATE MATERIALIZED VIEW sales.mine AS SELECT id, amount FROM sales.orders WHERE amount > 100")
+    # (a table prod never changed a row of: what dev updated and deleted in it comes back as prod has it, and dev changes it again)
+    never, never_rows = "SELECT id, amount FROM never ORDER BY id", [(1, 10.0), (2, 20.0), (3, 30.0)]
+    dev.q("UPDATE never SET amount = 25 WHERE id = 2")
+    dev.q("DELETE FROM never WHERE id = 3")
+    dev.post("/tier")
+    changed = rows(dev, never)
+    dev.q("ALTER DATABASE dev REFRESH never")
+    back = rows(dev, never)
+    dev.q("UPDATE never SET amount = 26 WHERE id = 2")
+    again = rows(dev, never)
+    # (and with dev's old rows still in the log under that name, which the one made anew must not read)
+    dev.q("DELETE FROM never WHERE id = 3")
+    dev.q("ALTER DATABASE dev REFRESH never")
+    dev.q("DELETE FROM never WHERE id = 1")
+    checks["REFRESH of a table prod never changed a row of: every row as prod has it, and dev may change them again"] = \
+        changed == [(1, 10.0), (2, 25.0)] and back == never_rows and again == [(1, 10.0), (2, 26.0), (3, 30.0)] and rows(dev, never) == never_rows[1:] and rows(prod, never) == never_rows
     checks["REFRESH refused while dev has a view of the table prod doesn't, saying what to do"] = \
         "sales.mine" in refused(prod, "ALTER DATABASE dev REFRESH sales.orders")
     dev.q("DROP MATERIALIZED VIEW sales.mine")
@@ -928,7 +946,7 @@ def layout_b_check(bin, work, port):
         gates.append(Gate(moto_url, port + 44, counts, env=False))  # (prod's read-only key: reads acme-prod, writes nothing)
         prod = Folder(bin, "s3://acme-prod", port + 40, work, "prod-admin", s3_env(moto_url, key_prod)).start()
         dev = Folder(bin, "s3://acme-dev", port + 41, work, "dev-admin", s3_env(env_url, key_dev)).start()
-        put(proj, "pondra.toml", f'[project]\nname = "sales"\n\n[env.prod]\nserver = "{prod_url}"\n\n[env.dev]\nserver = "{dev_url}"\n')
+        put(proj, "pondra.toml", f'[project]\nname = "sales"\n\n[env.prod]\nserver = "{prod_url}"\n\n[branch]\nserver = "{dev_url}"\n')
         put(proj, "objects/schemas.sql", "CREATE SCHEMA sales;\n")
         put(proj, "objects/sales/orders.sql", "CREATE TABLE sales.orders (id BIGINT, amount DOUBLE);\n")
         put(proj, "seeds/001-first-orders.sql", "INSERT INTO sales.orders VALUES (1, 10.0), (2, 20.0);\n")
@@ -972,12 +990,12 @@ def layout_b_check(bin, work, port):
         put(proj, "objects/sales/big.sql", "CREATE VIEW sales.big AS SELECT * FROM sales.orders WHERE amount >= 15;\n")
         prod.q("CHECKPOINT", "prod")
         made_code, made = cli("apply", "pr-1", "--fresh", token=dev_tok, ok=None)
-        branch = rows(dev, "SELECT id, amount FROM sales.orders ORDER BY id", "pr_1")
+        branch = rows(dev, "SELECT id, amount FROM sales.orders ORDER BY id", "sales_pr_1")
         checks["pr-1 is made on dev's server from prod with ci's token: prod's rows, its folder in acme-dev with no data file, and nothing written to prod's bucket"] = \
-            branch == [(1, 10.0), (2, 20.0)] and parquet("s3://acme-dev/pr_1") == [] and counts["prod_writes"] == 0 \
-            or f"{branch}, files {parquet('s3://acme-dev/pr_1')}, writes {counts['prod_writes']}\n{made[-600:]}"
+            branch == [(1, 10.0), (2, 20.0)] and parquet("s3://acme-dev/sales_pr_1") == [] and counts["prod_writes"] == 0 \
+            or f"{branch}, files {parquet('s3://acme-dev/sales_pr_1')}, writes {counts['prod_writes']}\n{made[-600:]}"
         checks["pondra apply pr-1 --fresh with ci's token on dev: the view added (exit 0)"] = \
-            made_code == 0 and rows(dev, "SELECT id FROM sales.big ORDER BY id", "pr_1") == [(2,)] or made[-600:]
+            made_code == 0 and rows(dev, "SELECT id FROM sales.big ORDER BY id", "sales_pr_1") == [(2,)] or made[-600:]
         diff_code, diffed = cli("diff", "pr-1", token=dev_tok, ok=None)
         checks["pondra diff pr-1 with ci's token on dev: the new view, against prod's objects read through its attachment there (exit 0)"] = \
             diff_code == 0 and "- `+` objects/sales/big.sql" in diffed and "Objects: prod can't" not in diffed or diffed[-800:]

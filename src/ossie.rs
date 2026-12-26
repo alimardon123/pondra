@@ -344,7 +344,7 @@ pub const FROM: &str = "pondra.from_ossie('<an Ossie document, YAML or JSON>' [,
 /// `pondra.from_ossie(…)`'s arguments: the document, and the schema it goes into.
 pub fn of_call(args: &[ast::FunctionArg]) -> Result<(String, Option<String>)> {
     use datafusion::sql::sqlparser::ast::{DollarQuotedString, Value as V};
-    let a = crate::text::args("pondra.from_ossie", args).map_err(|e| coded("42601", format!("{e:#}: {FROM}")))?;
+    let a = crate::text::own_args("pondra.from_ossie", args).map_err(|e| coded("42601", format!("{e:#}: {FROM}")))?;
     let text = |what: &str, e: &Expr| match e {
         Expr::Value(v) => match &v.value {
             V::SingleQuotedString(s) | V::DollarQuotedString(DollarQuotedString { value: s, .. }) => Ok(s.clone()),

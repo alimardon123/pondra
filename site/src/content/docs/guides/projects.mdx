@@ -20,7 +20,11 @@ then makes the same database again on a branch, a test server or production.
   types;
 - `migrations/`: one-off steps, such as a rename or a backfill, each run once in each database, in
   name order, after the objects and columns an apply adds and before what it replaces. A new database
-  is made as `objects/` says now, so there they are recorded as run, not run;
+  is made as `objects/` says now, so there they are recorded as run, not run. A migration is kept by its print (its text
+  as written, comments, spacing and case aside): one edited after it ran is refused by name, and one renamed is recorded under
+  its new name and never run again. One that sorts before a migration already run is refused, so give it a later name
+  (files sort by their leading number, then their name). A migration that ran before this release kept no print, so it is
+  never found edited or renamed;
 - `seeds/`: the rows a new database starts with (`INSERT …`), loaded once when an apply makes it, in
   name order. A branch has its base's rows instead;
 - `tests/`: queries; any row one returns is a failure. They run after every apply (`--no-test` skips
@@ -98,12 +102,13 @@ Any command also takes `--url` and `--token`, or `PONDRA_TOKEN`, in place of a s
 
 `pondra.toml` names the project and where its databases are. Each `[env.NAME]` is a database a command
 can name, as in `pondra apply prod`. A name the file doesn't declare is a branch, and a branch's
-database takes the values of `[env.dev]`.
+database takes the values of `[branch]`.
 
 ```toml
 [project]
 name = "shop"
 server = "https://pondra.acme.com"   # every database here is /db/<name>
+pondra = ">=0.90"                    # the Pondra versions this project needs (checked on every command)
 
 [env.prod]
 protected = true                     # its objects change only by an apply
@@ -113,12 +118,13 @@ attach.events = { type = "kafka", url = "kafka://kafka.acme.internal:9092" }
 [env.test]
 clone = "prod"                       # made from prod once, then applied on each merge
 
-[env.dev]                            # what every branch takes
+[branch]                             # what every branch takes
 values = { min_order = 0 }
-
-[secrets]
-crm_token = "env:CRM_TOKEN"          # $crm_token, from the applying machine's environment
+secrets = { crm_token = "env:CRM_TOKEN" }  # $crm_token, from the applying machine's environment
 ```
+
+A file with `[env.dev]` and no `[branch]` is refused: `[env.dev]` is a stage of its own now, and what every branch
+takes goes under `[branch]`. A key nobody has is refused by name (`protcted` says `did you mean protected?`).
 
 - `server` (or an environment's own `server`, or `url`) says where a database is. A `lake` in place of
   a `url` is a folder or bucket the command starts a node for. `[env.local]` (or no entry at all) with
@@ -129,8 +135,11 @@ crm_token = "env:CRM_TOKEN"          # $crm_token, from the applying machine's e
 - `attach.NAME` (as above) attaches an outside lake or catalog. `read_only = true` attaches it read-only, and
   `endpoint` names an Iceberg catalog's endpoint, as ATTACH's options do.
 - `protected` is covered under [Protected production](#protected-production).
-- `[secrets]` takes a value from the applying machine's environment. It is never written to a database
-  or a file.
+- `secrets` takes a value from the applying machine's environment. It is never written to a database
+  or a file. Each environment names its own: `[env.prod.secrets]` or `secrets = { … }` under `[env.prod]`
+  is read only when prod is applied, and `[branch]`'s for a branch.
+- `database` names the environment's database when it is not the environment's name (`[env.test] database =
+  "finance_test"`). A pull request's database is `{project}_pr_{n}`, so two projects never share one.
 
 ## Plan a change
 
@@ -193,7 +202,7 @@ as rows (`mark`, `change`, `kind`, `name`, `what`), where `change` is one of `cr
 `replace`, `rebuild`, `migrate`, `record` (a migration a new database is marked as having run), `seed`,
 `drop`, `keep` or `refuse`. `CALL apply('shop', env => 'prod', test => true)` applies it.
 
-A database keeps the environment its first apply names (`env`, or `dev` for a branch): an apply naming another is refused (42501), and so is one naming an environment pondra.toml doesn't declare (22023). A clone never takes its base's environment, except `dev`; a restored database takes the one its first apply names.
+A database keeps the environment its first apply names (`env`, or `branch` for a branch): an apply naming another is refused (42501), and so is one naming an environment pondra.toml doesn't declare (22023). A clone never takes its base's environment, except `branch`; a restored database takes the one its first apply names.
 
 ## What an apply changes
 
@@ -422,7 +431,7 @@ applies `main` to test; and prod is applied once someone approves the `prod` env
 It also protects prod in pondra.toml, makes the users CI signs in as with fresh tokens, and stores
 them in GitHub through `gh`. Without `gh` it prints them once. Running it again rotates the tokens.
 
-- `ci` may clone the database your branches start from (`[env.dev] clone`, prod when none is named), for
+- `ci` may clone the database your branches start from (`[branch] clone`, prod when none is named), for
   the pull requests' databases. Its token is the repository's one secret.
 - `ci_test` may clone test's `clone`, and makes test, which it then owns. If you protect test too
   (`protected = true`), it gets APPLY on test.
