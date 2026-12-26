@@ -64,6 +64,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           keys_below.rs (a join's keys cut the rows an aggregate under it groups: invariant 437);
           nested_rows.rs (a nested loop join reads the side it holds once, into memory or to disk);
           keys_once.rs (the side of a semi join that only says which keys are there hands each on about once: invariant 594);
+          best_pages.rs (a top N over files runs first over the best pages of the best file: invariant 610);
           reuse.rs (a subplan that appears more than once alike runs once: invariant 477);
           eager.rs (a grouping by a dimension's text columns groups the big table by its keys first: invariant 478);
           another_value.rs (whether a key has another value, from its least and greatest: invariant 631);
@@ -80,6 +81,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           headings.rs (an answer's columns with no name, and those of a table made of a query, are headed as they were written);
           folded.rs (a name written without quotes is read in lower case, before a pass compares it: `text::folded`);
           star_names.rs (an item named as a column a `*` beside it gives: named apart once the planner refuses it);
+          twins.rs (`orders` and `staging.orders` in one statement with no alias: each is given its own before a column's table is looked for);
           beside_rows.rs (an item beside an `unnest` that is named as a column: the query is said in two);
           windows_by_batch.rs (row_number, ranks, lag, lead, first_value and aggregates over frames of sorted rows, answered a batch at a time: invariant 574);
           windows_whole.rs (window functions that read whole groups, MATCH_RECOGNIZE's and ntile, answered many groups at a time);
@@ -134,7 +136,7 @@ src/sim/  (redesign step 3) a whole cluster in one test, on paused time, its fau
 
 ## Invariants, by topic
 
-- `docs/agents/invariants/queries-and-spmd.md` (44): planning and running a query on every node, slices, shuffles and buckets, key ranges, hot columns, answers and the result cache (`spmd.rs`, `spmd/`, `query.rs`, `hot.rs`, `answer.rs`, `guard.rs`, `serve.rs`, `skew.rs`)
+- `docs/agents/invariants/queries-and-spmd.md` (46): planning and running a query on every node, slices, shuffles and buckets, key ranges, hot columns, answers and the result cache (`spmd.rs`, `spmd/`, `query.rs`, `hot.rs`, `answer.rs`, `guard.rs`, `serve.rs`, `skew.rs`)
 - `docs/agents/invariants/sql-where-it-comes-in.md` (15): what is rewritten before planning: macros, statements split, DuckDB's and Spark's spellings, the search path, variables, scripts (`routines.rs`, `friendly.rs`, `sparksql/`, `path.rs`, `vars.rs`, `script.rs`)
 - `docs/agents/invariants/sql-and-optimizer.md` (33): optimizer rules, joins, as-of joins, row patterns, numbers and their rounding, what runs learned (`optimize.rs`, `learned.rs`, `asof.rs`, `fsum.rs`, `literals.rs`, `matcher/`, `in_turn.rs`)
 - `docs/agents/invariants/views.md` (27): views, windows and watermarks, stream joins, flows, feeds, views run again by key or whole, measures and facts (`views.rs`, `rerun.rs`, `fresh.rs`, `finish.rs`, `measures.rs`, `facts.rs`, `feeds.rs`)
