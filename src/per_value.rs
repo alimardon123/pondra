@@ -7,7 +7,6 @@
 //! two rows that were looked up, never more than `MOST` in a table, and none for what takes less than a look-up does (`+`, `abs`),
 //! which the first batches' clock tells. A value that no row has may be refused (`10 / (k - 5)` at 5): then each row's is worked out, as before.
 use crate::checked::{Fast, Negated};
-use crate::clock::Instant;
 use datafusion::arrow::array::{Array, ArrayRef, ArrowPrimitiveType, AsArray, PrimitiveArray, UInt32Array};
 use datafusion::arrow::compute::{max, min, take};
 use datafusion::arrow::datatypes::{DataType, Date32Type, Field, FieldRef, Int16Type, Int32Type, Int64Type, Int8Type, Schema, UInt16Type, UInt32Type, UInt8Type};
@@ -198,7 +197,7 @@ impl PerValue {
             met.found += a.len();
             (table, each, met.looks)
         };
-        let start = Instant::now();
+        let start = crate::clock::now();
         let found = take(&table.answers, &places(a, &table)?, None).ok()?;
         if judged < JUDGED {
             let took = start.elapsed().as_nanos() as f64 / a.len() as f64;
@@ -241,7 +240,7 @@ impl PhysicalExpr for PerValue {
         if let Some(found) = self.looked_up(batch) {
             return Ok(ColumnarValue::Array(found));
         }
-        let start = Instant::now();
+        let start = crate::clock::now();
         let answer = self.e.evaluate(batch)?;
         if let Ok(mut met) = self.met.lock() {
             let each = start.elapsed().as_nanos() as f64 / batch.num_rows() as f64;
