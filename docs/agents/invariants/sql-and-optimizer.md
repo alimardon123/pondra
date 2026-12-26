@@ -427,3 +427,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    a key or more and `x`, a join's rows weighed as `JoinOrder` weighs them, no fewer rows than `y` has keys: fewer are looked up in
    `y` as they are.
    `cargo test --lib another_value::`, `a_few_keys_cut_a_big_table_before_its_join`
+632. **A pivot's branches are worked out for every row, so each is one that can't fail** (`pivoted.rs`). Aggregates of CASEs (or with
+   FILTERs) whose conditions read a few columns are made of a grouping by the keys and those columns first, then of the CASEs over
+   its groups. In one such group every row takes the same branch, so the answers are the same, NULLs too: the conditions read
+   nothing but what it is grouped by, no float (two zeros are one group) and nothing that draws anew. A branch is a column, a
+   literal, a widening cast, a sum or product of DECIMALs with room for every value (`safe`), and a sum's type is one whose sums
+   can't pass their own (`exact`): a division, or a BIGINT's sum, would fail for a row its condition leaves out.
+   `cargo test --lib pivoted::`, `tests/forms/pivots.slt`

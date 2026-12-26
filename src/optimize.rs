@@ -158,6 +158,7 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     }
     rules.insert(at, Arc::new(NullsDropped)); // (first: the joins it makes inner are the order's too)
     let grouped = rules.iter().position(|r| r.name() == "group_only_joined").map_or(rules.len(), |i| i + 1);
+    rules.insert(grouped, Arc::new(crate::pivoted::Pivoted::default())); // (after `Eager`: what it groups first may be a pivot)
     rules.insert(grouped, Arc::new(crate::eager::Eager)); // (after the join order: it groups the big table first)
     rules.insert(grouped, Arc::new(crate::another_value::AnotherValue::default())); // (after it too: by how big each side is)
     let marked = rules.iter().position(|r| r.name() == "decorrelate_predicate_subquery").unwrap_or(0);

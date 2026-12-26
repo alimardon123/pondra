@@ -244,6 +244,7 @@ mod another_value;
 mod apart;
 mod late_rows;
 mod eager;
+mod pivoted; // (a pivot of CASEs summed once by what its conditions read, then turned)
 mod morsels;
 mod median;
 mod nested_rows; // (the side a nested loop join holds is read once, in memory or on disk)

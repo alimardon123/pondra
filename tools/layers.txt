@@ -179,6 +179,7 @@ duck_scalars engine
 duck_text engine
 eager engine
 another_value engine
+pivoted engine
 engine engine
 expander engine
 explain engine

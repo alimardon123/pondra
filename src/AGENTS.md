@@ -67,6 +67,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           reuse.rs (a subplan that appears more than once alike runs once: invariant 477);
           eager.rs (a grouping by a dimension's text columns groups the big table by its keys first: invariant 478);
           another_value.rs (whether a key has another value, from its least and greatest: invariant 631);
+          pivoted.rs (a pivot of CASEs sums its rows once, by what the conditions read, then turns them: invariant 632);
           undrop.rs (a dropped definition kept, and UNDROP for each kind: invariant 479);
           few_groups.rs (a partial aggregate's few groups found with a table of its own: invariant 481);
           first_rows.rs (each group's first row held before the sort that a `row_number() … = 1` reads: invariant 571);
