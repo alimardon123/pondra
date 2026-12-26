@@ -85,7 +85,7 @@ pub(crate) fn placed(v: &mut ast::CreateView, mut place: impl FnMut(Named, &str)
     if let Some(after) = clauses.get_mut("after") {
         *after = crate::text::list_of(&crate::text::names(after).iter().map(|t| place(Named::Task, t)).collect::<Vec<_>>());
     }
-    if let Some(Ok(mut facts)) = clauses.get("facts").map(|f| serde_json::from_str::<Vec<crate::constraints::Constraint>>(f)) {
+    if let Some(Ok(mut facts)) = clauses.get("facts").map(|f| crate::from_json::read::<Vec<crate::constraints::Constraint>>(f)) {
         for (table, _) in facts.iter_mut().filter_map(|f| f.references.as_mut()) {
             *table = place(Named::Table, table);
         }

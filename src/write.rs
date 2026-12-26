@@ -152,7 +152,7 @@ pub(crate) enum Def {
 /// constraint, partitions, publishing (asked, or the node's `--publish`) or file format but Parquet's: what a transaction's
 /// CREATE TABLE keeps until its COMMIT (`txn::kept_ddl`, `entry_for`).
 pub(crate) fn deferrable(spec: &str) -> Result<bool> {
-    Ok(match serde_json::from_str::<TableSpec>(spec)? {
+    Ok(match crate::from_json::read::<TableSpec>(spec)? {
         TableSpec::Columns(_) => default_publish().is_empty(),
         TableSpec::Full { key, identity, constraints, expect, partition_by, publish, file_format, shown, table_format, .. } => {
             key.is_empty()
@@ -4287,7 +4287,7 @@ pub(crate) async fn view_told(lake: &Lake, sql: &mut String, text: &mut Option<S
     }
     let Ok(plan) = plan else { return };
     if let Some(checks) = checks {
-        let mut all: Vec<crate::rules::Expect> = serde_json::from_str(checks).unwrap_or_default();
+        let mut all: Vec<crate::rules::Expect> = crate::from_json::read(checks).unwrap_or_default();
         for e in all.iter_mut() {
             if let Some(told) = condition_told(lake, plan.schema(), &e.check, zone).await {
                 e.check = told;

@@ -1807,7 +1807,7 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
 /// The columns and files a write's members wrote (`write_last`), from their last step's replies (`exchange_step`): every
 /// member's columns alike, as a split INSERT's (`insert`).
 fn written(lake: &Lake, last: Last, table: &str) -> Result<crate::write::Written> {
-    gathered(lake, table, last.iter().map(|(reply, _)| Ok(serde_json::from_str::<crate::write::Written>(answered(reply).1)?)).collect())
+    gathered(lake, table, last.iter().map(|(reply, _)| Ok(crate::from_json::read::<crate::write::Written>(answered(reply).1)?)).collect())
 }
 
 /// What step `step`'s joins make of what the steps below sent them (`skew::adapt`), counted: joins gone broadcast after
@@ -1841,7 +1841,7 @@ fn merged_keys<'a>(job: &Job, f: &crate::join_filters::Join, keys: impl Iterator
     let cap = job.ctx.state().config_options().optimizer.hash_join_inlist_pushdown_max_size;
     let mut merged: Option<crate::join_filters::Keys> = None;
     for k in keys {
-        let Some(sent) = serde_json::from_str::<Option<crate::join_filters::Sent>>(k).ok().flatten() else { return Ok(None) };
+        let Some(sent) = crate::from_json::read::<Option<crate::join_filters::Sent>>(k).ok().flatten() else { return Ok(None) };
         let Some(one) = crate::join_filters::Keys::from_sent(&sent, &types, cap)? else { return Ok(None) };
         match merged.as_mut() {
             Some(m) => m.merge(one)?,

@@ -595,7 +595,7 @@ pub fn options(kv: &std::collections::BTreeMap<String, String>) -> Result<Option
     ensure!(join.as_ref().is_none_or(|j| j.within_secs.is_none() || !j.time.is_empty()), coded("22023", "within_secs needs time = '…': the column (or one per table) it bounds"));
     let sessions = kv.get("session").map(|t| Ok::<_, anyhow::Error>(Sessions { time: t.clone(), gap_secs: num("gap_secs", 1800)?, lateness_secs, keys: vec![], idle_secs })).transpose()?;
     let expect: Vec<Expect> = match kv.get("expect") {
-        Some(e) => serde_json::from_str(e).context("expect: a JSON list of {\"name\", \"check\", \"on\": \"keep\" | \"drop\" | \"fail\"}")?,
+        Some(e) => crate::from_json::read(e).context("expect: a JSON list of {\"name\", \"check\", \"on\": \"keep\" | \"drop\" | \"fail\"}")?,
         None => vec![],
     };
     let scd = scd_key(kv)?;
