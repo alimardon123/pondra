@@ -1028,6 +1028,7 @@ pub async fn databases(lake: &Lake, scope: &crate::rights::Scope) -> Result<data
     let mut rows = vec![];
     let mut lifts = vec![]; // (protected, lifted_at in µs, lifted_by), per row: a lifted protection shows until it is set again
     let mut bindings = vec![]; // (the database's default setting for a rename's readers, if it has one)
+    let mut approvals = vec![]; // (whether its plans wait for an approval: `approval`)
     // (why this lake's last move out of memory failed, as it stayed in memory; NULL otherwise)
     let failed = lake.node.move_failed.get().cloned();
     for (name, l) in &all {
@@ -1036,11 +1037,13 @@ pub async fn databases(lake: &Lake, scope: &crate::rights::Scope) -> Result<data
         let owner = b.as_ref().and_then(|b| b.owner.clone());
         rows.push((name.clone(), l.url.clone(), b.as_ref().map(|b| named(&b.base)), b.map(|b| b.at_ms as i64 * 1000), branches as i64, owner));
         bindings.push(l.cat.get::<crate::ddl::Binding>(crate::ddl::DEFAULT_KEY).await.ok().flatten().map(|b| b.word()));
+        // (a lifted protection is one `ALTER … SET (protected = false)` stamped; an approval has its own stamp, so it never reads as lifted)
         lifts.push(match crate::protect::of(l).await.ok().flatten() {
-            Some(p) if p.protected => (true, None, None),
-            Some(p) => (false, Some(p.at_ms as i64 * 1000), Some(p.by)),
-            None => (false, None, None),
+            Some(p) if p.protected || p.approval => (true, None, None),
+            Some(p) if p.at_ms > 0 => (false, Some(p.at_ms as i64 * 1000), Some(p.by)),
+            _ => (false, None, None),
         });
+        approvals.push(crate::protect::approval(l).await.unwrap_or(false));
     }
     let s = |f: &dyn Fn(&(String, String, Option<String>, Option<i64>, i64, Option<String>)) -> Option<String>| Arc::new(rows.iter().map(f).collect::<StringArray>()) as ArrayRef;
     Ok(datafusion::arrow::record_batch::RecordBatch::try_from_iter(vec![
@@ -1051,6 +1054,7 @@ pub async fn databases(lake: &Lake, scope: &crate::rights::Scope) -> Result<data
         ("branched_at", Arc::new(rows.iter().map(|r| r.3).collect::<TimestampMicrosecondArray>().with_timezone("UTC")) as ArrayRef),
         ("branches", Arc::new(rows.iter().map(|r| Some(r.4)).collect::<Int64Array>()) as ArrayRef),
         ("protected", Arc::new(lifts.iter().map(|l| Some(l.0)).collect::<BooleanArray>()) as ArrayRef),
+        ("approval", Arc::new(approvals.into_iter().map(Some).collect::<BooleanArray>()) as ArrayRef),
         ("lifted_at", Arc::new(lifts.iter().map(|l| l.1).collect::<TimestampMicrosecondArray>().with_timezone("UTC")) as ArrayRef),
         ("lifted_by", Arc::new(lifts.iter().map(|l| l.2.clone()).collect::<StringArray>()) as ArrayRef),
         ("binding", Arc::new(bindings.into_iter().collect::<StringArray>()) as ArrayRef),

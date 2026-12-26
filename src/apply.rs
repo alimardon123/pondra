@@ -209,6 +209,7 @@ pub(crate) struct Project {
     tests: Vec<(String, String)>,
     pub(crate) values: HashMap<String, Value>,
     protect: bool, // (the chosen environment's `protected`: the apply protects the database)
+    approval: bool, // (the chosen environment's `approval`: the apply turns the approval on, as `protected` is)
     pub(crate) asked: String, // (what was asked, in full: `asked`, the plan's id is made of it)
 }
 
@@ -295,9 +296,10 @@ pub(crate) fn project(ask: &Ask) -> Result<Project> {
     }
     let of = |dir: &str| ask.files.iter().filter(|(p, _)| p.starts_with(dir) && p.ends_with(".sql") && !p[dir.len()..].contains('/')).map(|(p, t)| (p[dir.len()..].to_string(), t.clone())).collect::<Vec<_>>();
     let protect = env.is_some_and(|e| e.protected);
+    let approval = env.is_some_and(|e| e.approval);
     let mut migrations = of("migrations/");
     migrations.sort_by_cached_key(|(f, _)| order_key(f)); // (the order they run in, and "sorts before" is judged by: `order_key`)
-    Ok(Project { name: toml.project.name, objects: ordered(objects), migrations, seeds: of("seeds/"), tests: of("tests/"), values, protect, asked })
+    Ok(Project { name: toml.project.name, objects: ordered(objects), migrations, seeds: of("seeds/"), tests: of("tests/"), values, protect, approval, asked })
 }
 
 fn first_line(sql: &str) -> String { sql.trim().lines().next().unwrap_or_default().chars().take(80).collect() }
@@ -1267,15 +1269,24 @@ pub(crate) async fn authorize(app: &App, who: Who, applier: bool) -> Result<()> 
 /// environment says so and it isn't yet (`[env.prod] protected = true`). An apply that failed protects nothing.
 async fn apply(app: &App, p: &Project, plan: &Plan, ask: &Ask, who: Who, applier: bool) -> Result<Value> {
     let record = making(app, p, plan, ask, who.clone(), applier).await?;
+    let (database, by) = (crate::ddl::lake_name(&app.lake), who.asker());
     let protects = p.protect && !crate::protect::protected(&app.lake).await?;
     if protects {
-        let by = who.asker();
-        let protect = crate::ddl::Ddl::Protect { database: crate::ddl::lake_name(&app.lake), on: true, by: caller(who) };
+        let protect = crate::ddl::Ddl::Protect { database: database.clone(), on: true, by: caller(who.clone()) };
         crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![protect]), None, false, &by).await?;
+    }
+    // (an environment's `approval` turns on once its apply has worked, as `protected` does; removing the key never turns it off)
+    let approves = p.approval && !crate::protect::approval(&app.lake).await?;
+    if approves {
+        let approval = crate::ddl::Ddl::Approval { database, set: Some(true), own: None, by: caller(who) };
+        crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![approval]), None, false, &by).await?;
     }
     let mut out = j!({"apply": record.n, "status": record.status, "steps": record.steps, "tests": record.tests, "ok": record.status == "ok"});
     if protects {
         out["protected"] = j!(true);
+    }
+    if approves {
+        out["approval"] = j!(true);
     }
     Ok(out)
 }
@@ -1656,7 +1667,7 @@ mod tests {
     #[test]
     fn the_plan_id_covers_all_that_was_asked() {
         let base = || Ask {
-            files: files(&[("pondra.toml", "[project]\nname = \"sales\"\n"), ("objects/t.sql", "CREATE TABLE t (a INT)"), ("tests/t.sql", "SELECT 1 WHERE false")]),
+            files: files(&[("pondra.toml", "[project]\nname = \"sales\"\n"), ("objects/t.sql", "CREATE TABLE t (a INT)"), ("tests/t.sql", "SELECT 1 WHERE false")]).into_iter().collect(),
             secrets: BTreeMap::from([("crm".to_string(), "one".to_string())]),
             ..Default::default()
         };
