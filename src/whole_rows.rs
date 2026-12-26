@@ -503,7 +503,7 @@ mod tests {
         ("SELECT count(b), count(b.*) FROM sales.b FULL JOIN a ON a.k = b.k", &["1|1"]),
         // (in a WITH RECURSIVE, whose own rows are rows too, and beside what the planner answers only when asked again)
         ("WITH RECURSIVE r AS (SELECT count(b.*) AS n, 1 AS d FROM a LEFT JOIN b ON a.k = b.k UNION ALL SELECT n, d + 1 FROM r WHERE d < 3 AND r IS NOT NULL) SELECT count(r), sum(n) FROM r", &["3|6"]),
-        ("WITH RECURSIVE r(n, d) AS (SELECT 1, 1 UNION SELECT n, d + 1 FROM r WHERE d < 3 AND NOT (r IS NULL)) SELECT count(*), sum(n) FROM r", &["3|3"]),
+        ("WITH RECURSIVE r(n, d) AS (SELECT 1 AS a, 1 AS b UNION SELECT n, d + 1 FROM r WHERE d < 3 AND NOT (r IS NULL)) SELECT count(*), sum(n) FROM r", &["3|3"]),
         ("WITH y AS (SELECT count(a) AS n FROM a), x AS (SELECT n, 1 AS n2 FROM y) SELECT count(x), count(b) FROM x, b", &["3|3"]),
         ("SELECT count(q), count(*) FROM (VALUES (DATE '2024-01-01', 1), ('2024-02-01', 2)) q(d, n)", &["2|2"]),
         ("SELECT count(q) FROM (SELECT 1, 1 UNION ALL SELECT 1, 1) q(x, y)", &["2"]),
