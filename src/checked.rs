@@ -871,12 +871,13 @@ enum Half {
 
 /// `sum`, the query's own over values of this type, as two functions, one over the other's answers: a grouping put below the query's
 /// (`eager.rs`) adds up rows that a join above it may drop, so a BIGINT's sum there is no refusal yet, however big. A DECIMAL's are
-/// `sum` both times. None for another's sum.
+/// `sum` both times, but for one whose sum has 38 digits: that is refused past them, so it stays above the join. None for another's sum.
 pub(crate) fn in_two(sum: &Arc<AggregateUDF>, of: &DataType) -> Option<[Arc<AggregateUDF>; 2]> {
     let checked = sum.inner().downcast_ref::<CheckedSum>().filter(|s| s.half.is_none())?;
     let half = |half| Arc::new(AggregateUDF::new_from_impl(CheckedSum { half: Some(half), ..checked.clone() }));
     Some(match of {
         DataType::Int64 | DataType::UInt64 => [half(Half::First), half(Half::Second(of.clone()))],
+        DataType::Decimal128(..) if matches!(sum.return_type(std::slice::from_ref(of)), Ok(DataType::Decimal128(38, _)) | Err(_)) => return None,
         _ => [sum.clone(), sum.clone()],
     })
 }
