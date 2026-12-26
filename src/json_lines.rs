@@ -242,17 +242,29 @@ impl Marks {
     }
 }
 
-/// A block's marks. (Loops with nothing between their steps: the compiler makes them compare sixteen bytes at once.)
+/// A block's marks. (Plain loops over arrays, with nothing between their steps: the compiler makes them compare sixteen bytes at once.
+/// `array::map` with a closure is a call a byte where the closure lands in another of the crate's code units.)
 #[inline(always)]
 fn marks(block: &[u8; BLOCK]) -> Marks {
-    // (each byte 0 or 1, eight of them side by side by one multiplication)
-    let bits = |is: [u8; BLOCK]| (0..8).fold(0, |m, i| m | (u64::from_le_bytes(is.as_chunks().0[i]).wrapping_mul(0x0102_0408_1020_4080) >> 56) << (8 * i));
-    let is = |b: u8, mark: u8| u8::from(b == mark);
-    Marks {
-        quotes: bits(block.map(|b| is(b, b'"'))),
-        others: bits(block.map(|b| is(b | 0x20, b'{') | is(b | 0x20, b'}') | is(b, b'\n') | is(b, b'\r'))), // (`[` is `{` but for 0x20, and `]` is `}`)
-        escapes: block.iter().fold(0, |m, b| m | is(*b, b'\\')) != 0,
+    let (mut quotes, mut others, mut escapes) = ([0; BLOCK], [0; BLOCK], 0);
+    for i in 0..BLOCK {
+        let b = block[i];
+        quotes[i] = u8::from(b == b'"');
+        escapes |= u8::from(b == b'\\');
+        // (`[` is `{` but for 0x20, and `]` is `}`)
+        others[i] = u8::from(b | 0x20 == b'{') | u8::from(b | 0x20 == b'}') | u8::from(b == b'\n') | u8::from(b == b'\r');
     }
+    Marks { quotes: bits(&quotes), others: bits(&others), escapes: escapes != 0 }
+}
+
+/// A bit for each byte, which is 0 or 1, the first the lowest: eight of them come side by side by one multiplication.
+#[inline(always)]
+fn bits(is: &[u8; BLOCK]) -> u64 {
+    let mut bits = 0;
+    for (i, eight) in is.as_chunks().0.iter().enumerate() {
+        bits |= (u64::from_le_bytes(*eight).wrapping_mul(0x0102_0408_1020_4080) >> 56) << (8 * i);
+    }
+    bits
 }
 
 fn is_space(b: u8) -> bool { matches!(b, b' ' | b'\t' | b'\n' | b'\r') }
