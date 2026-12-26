@@ -185,9 +185,6 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
     let t: Vec<String> = a.iter().map(|e| crate::text::print(*e)).collect();
     let epoch = |x: &str| format!("date_part('epoch', {x})");
     let digits = |x: &str| matches!(x.as_bytes(), [b'0'..=b'6']); // (how many a TIMESTAMP keeps past the second)
-    // (a moment as whole microseconds since 1970, exactly: its minute's epoch is a whole number a Float64 holds, and
-    // the microseconds within the minute an integer; `epoch(x) * 1000000` is a Float64 one step of which is 0.24 µs)
-    let micros = |x: &str| format!("(CAST(date_part('epoch', date_trunc('minute', {x})) AS BIGINT) * 1000000 + CAST(date_part('microsecond', {x}) AS BIGINT))");
     // (BigQuery's WEEK is WEEK(SUNDAY): the Sunday on or before, at midnight)
     let sunday = |x: &str| format!("date_trunc('day', {x}) - CAST(date_part('dow', {x}) AS BIGINT) * INTERVAL '1 day'");
     Ok(Some(match (name, a.len()) {
@@ -479,25 +476,10 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         }
         // (NULL where any of the b's is NULL, else a)
         ("constant_or_null", n) if n >= 2 => format!("CASE WHEN {} THEN NULL ELSE {} END", t[1..].iter().map(|b| format!("{b} IS NULL")).collect::<Vec<_>>().join(" OR "), t[0]),
-        // (DuckDB's whole parts from a to b, the part first, truncated toward zero: 23 hours is 0 days. Weeks and the
-        // smaller parts count the time between; months, quarters and years count whole months, `whole_months`)
+        // (DuckDB's whole parts from a to b, the part first, truncated toward zero: 23 hours is 0 days)
         ("datesub" | "date_sub", 3) => {
-            let Some(p) = part_word(a[0], name)? else { return Ok(None) };
-            let (x, y) = (format!("CAST({} AS TIMESTAMP(6))", t[1]), format!("CAST({} AS TIMESTAMP(6))", t[2]));
-            let months = format!("CASE WHEN {y} >= {x} THEN {} ELSE -{} END", whole_months(&x, &y), whole_months(&y, &x));
-            let span = |unit: i64| format!("(({} - {}) / {unit})", micros(&y), micros(&x));
-            match p {
-                "month" => months,
-                "quarter" => format!("(({months}) / 3)"),
-                "year" => format!("(({months}) / 12)"),
-                "week" => span(604800000000),
-                "day" => span(86400000000),
-                "hour" => span(3600000000),
-                "minute" => span(60000000),
-                "second" => span(1000000),
-                "millisecond" => span(1000),
-                _ => span(1),
-            }
+            let part = part_word(a[0], name)?; // (None: a column of parts)
+            format!("pondra_date_sub({}, {}, {})", part.map_or_else(|| t[0].to_string(), quote), t[1], t[2])
         }
         // (DuckDB's array_slice and list_slice take a string too, a slice of its characters, as its subscript does: the call
         // is the subscript, `x[from:to]`, which plans either, engine.rs's `Substrings`)
@@ -547,24 +529,18 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             None => return Ok(None),
         },
         // (BigQuery's, a day or shorter: TIMESTAMP_DIFF the whole parts from `b` to `a` (a DAY is 24 hours),
-        // DATETIME_DIFF the part's boundaries crossed (559 days from 2008-12-25 15:30 to 2010-07-07 10:20), each in
-        // whole microseconds)
+        // DATETIME_DIFF the part's boundaries crossed (559 days from 2008-12-25 15:30 to 2010-07-07 10:20))
         ("timestamp_diff" | "datetime_diff", 3) => {
             let Some(p) = bare_part(a[2]) else { return Ok(None) };
-            let scale = match p {
-                "day" => " / 86400000000",
-                "hour" => " / 3600000000",
-                "minute" => " / 60000000",
-                "second" => " / 1000000",
-                "millisecond" => " / 1000",
-                "microsecond" => "",
+            match (name, p) {
+                ("timestamp_diff", "day") => format!("(pondra_date_sub('hour', {}, {}) / 24)", t[1], t[0]),
+                (_, "day" | "hour" | "minute" | "second" | "millisecond" | "microsecond") => {
+                    let f = if name == "timestamp_diff" { "pondra_date_sub" } else { "pondra_date_diff" };
+                    format!("{f}('{p}', {}, {})", t[1], t[0])
+                }
+                ("datetime_diff", "month" | "quarter" | "year") => format!("pondra_date_diff('{p}', {}, {})", t[1], t[0]),
                 _ => return Ok(None),
-            };
-            let at = |x: &str| match name {
-                "datetime_diff" => micros(&format!("date_trunc('{p}', {x})")),
-                _ => micros(x),
-            };
-            format!("(({} - {}){scale})", at(t[0].as_str()), at(t[1].as_str()))
+            }
         }
         ("format_date" | "format_timestamp" | "format_datetime", 2) => format!("to_char({}, {})", t[1], t[0]),
         ("parse_date", 2) => format!("to_date({}, {})", t[1], t[0]),
@@ -635,15 +611,6 @@ fn list(a: &[&Expr]) -> String { a.iter().map(|e| crate::text::print(*e)).collec
 /// A list's values that aren't NULL, counted, as DuckDB's list_count counts them.
 fn count_of(l: &str) -> String { format!("array_length(array_filter({l}, __v -> __v IS NOT NULL))") }
 
-/// The whole months from `lo` to `hi` (no later), as DuckDB counts them: the month boundaries crossed, less one when `hi`'s
-/// day and time come before `lo`'s, where `lo`'s day is held to the last day of `hi`'s month (31 January to 30 April is 3).
-fn whole_months(lo: &str, hi: &str) -> String {
-    let part = |p: &str, x: &str| format!("CAST(date_part('{p}', {x}) AS BIGINT)");
-    let month = format!("date_trunc('month', {hi})");
-    let last = part("day", &format!("{month} + INTERVAL '1 month' - INTERVAL '1 day'"));
-    let held = format!("{month} + (least({}, {last}) - 1) * INTERVAL '1 day' + ({lo} - date_trunc('day', {lo}))", part("day", lo));
-    format!("({} * 12 + {} - ({} * 12 + {}) - CASE WHEN {hi} < {held} THEN 1 ELSE 0 END)", part("year", hi), part("month", hi), part("year", lo), part("month", lo))
-}
 /// DuckDB's string_agg of a list's items: joined by `sep`, NULLs passed over, and NULL when no item is there to join.
 fn joined(l: &str, sep: &str) -> String { format!("CASE WHEN {} > 0 THEN array_to_string({l}, {sep}) END", count_of(l)) }
 /// DuckDB's list_grade_up(list, direction, nulls): the 1-based positions that sort `l`, a tie in order, a NULL where
@@ -2148,10 +2115,10 @@ mod tests {
         assert_eq!(said("date_trunc(unit, d)"), None); // (a column of parts, and `d` a column)
         assert_eq!(said("datepart('month', d)"), None); // (Pondra's own)
         assert_eq!(said("FROM_UNIXTIME(n)"), None); // (Pondra's own)
-        let us = |x: &str| format!("(CAST(date_part('epoch', date_trunc('minute', {x})) AS BIGINT) * 1000000 + CAST(date_part('microsecond', {x}) AS BIGINT))");
-        assert_eq!(said("TIMESTAMP_DIFF(a, b, HOUR)").unwrap(), format!("(({} - {}) / 3600000000)", us("a"), us("b")));
-        assert_eq!(said("TIMESTAMP_DIFF(a, b, MICROSECOND)").unwrap(), format!("(({} - {}))", us("a"), us("b")));
-        assert_eq!(said("DATETIME_DIFF(a, b, DAY)").unwrap(), format!("(({} - {}) / 86400000000)", us("date_trunc('day', a)"), us("date_trunc('day', b)")));
+        assert_eq!(said("TIMESTAMP_DIFF(a, b, HOUR)").unwrap(), "pondra_date_sub('hour', b, a)");
+        assert_eq!(said("TIMESTAMP_DIFF(a, b, DAY)").unwrap(), "(pondra_date_sub('hour', b, a) / 24)");
+        assert_eq!(said("DATETIME_DIFF(a, b, DAY)").unwrap(), "pondra_date_diff('day', b, a)");
+        assert_eq!(said("DATETIME_DIFF(a, b, MONTH)").unwrap(), "pondra_date_diff('month', b, a)");
         assert_eq!(said("TIMESTAMP_DIFF(a, b, MONTH)"), None);
         assert_eq!(said("SAFE_DIVIDE(clicks, views)"), None); // (a function of its own, typed by its arguments: `register`)
         assert_eq!(said("DATEPART(week, d)").unwrap(), "CAST((CAST(date_part('doy', d) AS BIGINT) + CAST(date_part('dow', date_trunc('year', d)) AS BIGINT) + 6) / 7 AS INT)");

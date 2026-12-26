@@ -638,6 +638,7 @@ UNLISTED = {
     "expr": "frame.py's own helper (an Expr from a value or SQL), not one of Polars' names",
     "sql_type": "frame.py's own helper (a SQL type from a dtype), which client.py uses",
     "trailing_order": "frame.py's own helper (a query's last ORDER BY), which client.py uses",
+    "inner": "frame.py's own helper (a query as it goes inside another), which client.py uses",
 }
 
 
