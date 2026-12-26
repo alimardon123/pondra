@@ -11,11 +11,21 @@
 const PERFORMING: &str = "Error performing ";
 const ANSWERED: &str = "Server returned non-2xx status code: ";
 
+/// The browser page's own store says it plainly already (web/src/fetch.rs): `Generic web error: https://h/x answered 403 Forbidden`, or
+/// `Generic web error: error sending request for url (https://h/x): TypeError: Failed to fetch`.
+const PAGE: &str = "Generic web error: ";
+const UNREACHED: &str = "error sending request for url (";
+
 /// Beside a refusal: where the keys it was asked with come from.
 const KEYS: &str = " (its keys come from CREATE SECRET, or from the environment Pondra runs in)";
 
 /// `text` with each request that failed in it told so.
 pub fn told(text: &str) -> std::borrow::Cow<'_, str> {
+    if let Some((before, said)) = text.split_once(PAGE) {
+        let unreached = said.strip_prefix(UNREACHED).and_then(|r| r.split_once("): "));
+        let said = unreached.map_or(said.to_string(), |(url, why)| format!("{url} wasn't reached: {why}"));
+        return format!("{}{said}", unlabelled(before)).into();
+    }
     let Some((before, rest)) = text.split_once(PERFORMING) else { return text.into() };
     // (the inner request's: `Error performing list request: Error performing GET …`)
     let rest = rest.rsplit_once(PERFORMING).map_or(rest, |(_, r)| r);
@@ -24,7 +34,13 @@ pub fn told(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// The status a bucket or a web server refused a request in `text` with (403), if it answered.
-pub fn status(text: &str) -> Option<u16> { text.split_once(ANSWERED)?.1.get(..3)?.parse().ok() }
+pub fn status(text: &str) -> Option<u16> {
+    let said = match text.split_once(PAGE) {
+        Some((_, said)) => said.split_once(" answered ")?.1,
+        None => text.split_once(ANSWERED)?.1,
+    };
+    said.get(..3)?.parse().ok()
+}
 
 /// Whether `text` is a web server's that won't say which files it has: a listing is WebDAV's request, which few servers answer.
 pub fn lists_nothing(text: &str) -> bool { text.contains("Error performing PROPFIND ") && status(text).is_some() }
@@ -109,6 +125,9 @@ mod tests {
             ("Generic S3 error: Error performing HEAD https://b.s3.us-east-1.amazonaws.com/x in 90ms - Received redirect without LOCATION, this normally indicates an incorrectly configured region",
              "https://b.s3.us-east-1.amazonaws.com/x answered that it is kept in another region: say which (REGION in CREATE SECRET, or AWS_REGION where Pondra runs)", None),
             ("Object at location x not found: Error performing GET http://h/b/x in 1ms - Server returned non-2xx status code: 404 Not Found: ", "Object at location x not found: http://h/b/x answered 404 Not Found", Some(404)),
+            ("reading http://h/x: Generic outside the lake error: Generic web error: error sending request for url (http://h/x): TypeError: fetch failed",
+             "reading http://h/x: http://h/x wasn't reached: TypeError: fetch failed", None),
+            ("Object Store error: Generic outside the lake error: Generic web error: http://h/x answered 403 Forbidden", "http://h/x answered 403 Forbidden", Some(403)),
             ("writing t's file: Error performing itself", "writing t's file: Error performing itself", None),
             ("no table nope", "no table nope", None),
         ] {
