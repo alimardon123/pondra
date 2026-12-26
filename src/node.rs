@@ -9839,6 +9839,8 @@ mod tests {
                     ("SELECT id FROM plain WHERE id > $1 AND id > $2 ORDER BY id", vec![vec![big(5), big(10)], vec![big(5), big(10)], vec![big(20), big(10)], vec![big(5), big(10)]]),
                     ("SELECT name FROM low WHERE id < $1 ORDER BY id", vec![vec![int(3)], vec![int(3)], vec![int(100)], vec![int(3)]]),
                     ("SELECT name FROM first_city WHERE city = $1 ORDER BY id", vec![vec![text("c2")], vec![text("c2")], vec![text("c1")], vec![text("c2")]]),
+                    // (what a subquery gives for a row that has none of its rows, by a value over its groups)
+                    ("SELECT name FROM c WHERE (SELECT count(*) FROM o WHERE o.customer = c.id AND o.id > 190 HAVING count(*) >= $1) < 2 ORDER BY id", vec![vec![big(1)], vec![big(1)], vec![big(0)], vec![big(2)]]),
                     // (a text read by what it says)
                     ("SELECT id FROM raw WHERE b = $1 ORDER BY id", vec![vec![text("abc")], vec![text("abc")], vec![text("\\x6162")], vec![text("abc")]]),
                     ("SELECT id FROM o WHERE total IN ($1) ORDER BY id", vec![vec![text("1")], vec![text("1")], vec![text("1.005")], vec![text("2.00")]]),

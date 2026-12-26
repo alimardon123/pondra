@@ -413,3 +413,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    0.0), a NULL meets nothing. A condition that may fail on a row the others settle isn't looked up by (`undecided`). Under 24
    held rows, or refused memory, it is the nested loop. A spread query's steps know it as that (`spmd`: its line says `join_type=`).
    `cargo test --lib range_join::`, tests/forms/range_joins.slt
+629. **A kept plan answers as the values' own would** (`kept_plans.rs`, ADR-131). A statement's optimised plan is kept by its form
+   only where, with its own values back in, it reads as the plan those values gave; and only for forms where no other value
+   could have decided more than what is compared: each value stands beside a column in a comparison that takes it by its type,
+   no two bounds on one column, none over the groups of a subquery that reads the row outside it. It is taken only where its
+   tables, their keys and constraints, and its functions are those it was made from. No rows, files or grants are in it.
+   `cargo test --lib a_statement_sent_again_takes_the_plan_kept`

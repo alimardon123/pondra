@@ -1,0 +1,53 @@
+# ADR-131: a statement's plan is kept by its form
+
+**Date:** 2026-12-26 · **Status:** built (the logical plan; the physical one is a later step) · **Builds on:** ADR-036, 118, 122 and 125 (the lookups that need no plan)
+
+## Context
+
+An application sends the same few statements over and over, with other values. Each was planned from its text every time. Of a list page's 5 ms, the text and the optimizer took 1 to 2, and of one row's 2.7 ms, 0.9. Postgres keeps such a plan.
+The lookups that skip the plan altogether take one shape of statement each. This is for every other shape.
+
+## Decision
+
+1. **What is kept is the optimised logical plan**, with a typed placeholder where each value stands, by the statement's form: its text with the values apart, their names and types, the session's time zone, and whether its tables are read as anyone reads them. It holds no table's rows, files or grants: each table's
+   place is a hollow source.
+2. **A later statement is given that plan with its own values and its own tables put in**, and is planned to run as any other. Which files, row groups and rows are read, by which keys, in how many parts and in how much memory are worked out anew each time.
+3. **A plan is taken only where what it was made from still stands.** Each table is told as it was then (columns, key, constraints, the plan a keyed table is read by), each function is the one the plan calls, no value is NULL, each value is whole in the type its placeholder has, and where the plan has a join its tables are
+   about as big (half to twice). Else the statement is planned as any other.
+4. **A plan is kept only where it is, but for its values, the plan its own statement's values gave.** The statement is optimised both ways, and the two are compared as text. A plan that a value decided (`$1 = 'x' OR …`, a LIMIT, a fold) differs, and its form is planned each time.
+5. **What that comparison can't tell is what another value would have decided**, so the forms where one could are not kept:
+   - A value stands beside a column, in a comparison that takes it by its type alone. A text beside bytes, a DECIMAL or a moment is read by what it says.
+   - Two bounds on one column are not kept: which of them counts is the values' to say.
+   - A value over the groups of a subquery that reads the row outside it (`HAVING count(*) >= $1`) is not kept: such a subquery becomes a join by what its condition says of no rows, which each value may tell otherwise.
+   - A function that isn't immutable is folded as a statement is planned, so a form that calls one is not kept.
+6. **When.** At a form's second run, and after each try that kept nothing, once it has run twice as often again. A form may have eight plans (a table read from its log, its files or both).
+7. **Bounded:** 512 forms and 32 MB a lake, on the ledger with the other caches, and given back when memory is short.
+
+## Consequences
+
+- Measured on 4 cores, the pages of a shop's application over 100,000 orders, two optimised builds in turns, ms (2026-12-26):
+
+  | Page | before | now |
+  |---|---|---|
+  | one row through a function | 2.73 | 2.19 |
+  | the next page after a key | 5.92 | 4.52 |
+  | the same, with its joined names | 5.62 | 4.03 |
+  | rows whose key is in a subquery | 2.83 | 2.17 |
+  | a count beside each row | 3.66 | 2.82 |
+  | a WITH | 3.20 | 2.17 |
+  | a UNION | 2.91 | 2.14 |
+
+  The other sixteen pages are as before (0.97 to 1.03 on repeats): they are answered by a lookup, or their form is not kept.
+- Of 3,359 reads of tables in our own records, 92% would keep a plan.
+- A statement with a plan of its form costs nothing to look up but a hash; one without costs a count. The first run of a form is as it was, and the second takes one more optimizer pass.
+- Not kept yet: a LIMIT's value, a statement whose values are written in its text (psycopg2, Django), text beside a TIMESTAMP, an `IN` list of four values or more. Each is a next step, as is keeping the physical plan above its leaves (0.65 ms more).
+
+## What was weighed
+
+- *Keeping the physical plan first*, as DuckDB and Postgres do: more is saved, and more can be stale. Tried by hand, it froze how rows were read once files were cold.
+- *Trusting the placeholders to plan as the values do*, without the comparison: a wider plan would run where a value removed a branch.
+- *Fewer optimizer passes for a small statement*: only running a pass says whether it was needed.
+
+## Checks
+
+Invariant 629 (`docs/agents/invariants/sql-and-optimizer.md`): a kept plan answers as the values' own would. Its test, `a_statement_sent_again_takes_the_plan_kept_for_its_form`, asks 19 forms with other values, over tables in the log, in files, in both and changed, each beside the same statement with its values written in.

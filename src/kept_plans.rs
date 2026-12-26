@@ -273,6 +273,9 @@ async fn kept(ctx: &SessionContext, text: &str, tree: Option<&crate::context::Pa
         scans += matches!(p, LogicalPlan::TableScan(_)) as usize;
         false
     });
+    if of_no_rows(&plan) {
+        return Ok(Err("a value that says what a subquery gives for no rows"));
+    }
     let Some(plan) = typed(plan, params)? else { return Ok(Err("a value beside no column that takes it by its type alone")) };
     let plan = state.optimize(&crate::linked::paged(ctx, plan)?)?;
     let Some((plan, values)) = Hollowed::of(plan, &sources)? else { return Ok(Err("rows of no table it names")) };
@@ -291,6 +294,14 @@ async fn kept(ctx: &SessionContext, text: &str, tree: Option<&crate::context::Pa
 }
 
 fn parameter(id: String, t: DataType) -> Expr { Expr::Placeholder(Placeholder::new_with_field(id, Some(Arc::new(Field::new("", t, false))))) }
+
+/// Does a value stand over the groups of a subquery that reads the row outside it (`(SELECT count(*) … WHERE z.up = x.id HAVING
+/// count(*) >= $1)`)? Such a subquery is made a join by what its condition says of no rows at all, which this value may tell
+/// otherwise than another does (DataFusion's `decorrelate`: a count of none is 0).
+fn of_no_rows(plan: &LogicalPlan) -> bool {
+    let grouped = |p: &LogicalPlan| any_expr(p, &mut |e| matches!(e, Expr::Placeholder(_))) && any_step(p, &mut |p| matches!(p, LogicalPlan::Aggregate(_)));
+    any_step(plan, &mut |p| matches!(p, LogicalPlan::Subquery(s) if !s.outer_ref_columns.is_empty() && any_step(&s.subquery, &mut |p| grouped(p))))
+}
 
 /// `plan` with each parameter typed: as the column it is compared with, where both are numbers (as the optimizer turns a value to a
 /// column's type, which it can't for one it doesn't know), else as its value. None where one stands anywhere but beside a column in
