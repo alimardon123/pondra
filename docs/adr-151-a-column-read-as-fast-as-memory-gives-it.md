@@ -5,7 +5,7 @@
 ## Context
 
 A scan of columns held in memory first tells which rows go on: by a range (`narrow::within`: a day, a price) and by the keys of the
-joins above it (`kept_keys::among`: a bit for each value a key may hold). Both are one short loop over a column. Looked at one
+joins above it (`kept_keys::among`: a bit for each value a key may hold). Each is one short loop over a column. Looked at one
 function at a time, each of TPC-H's 22 queries weighing the same, the second was the largest cost of all: 7.4% of the CPU, 46% of
 q17's; the first was 2.6%.
 
@@ -17,16 +17,18 @@ Two things held them back:
 
 ## Decision
 
-1. **A loop over a column asks for the memory a page ahead** (`narrow::ahead`), 64 rows at a time. It is one instruction a cache
+1. **A loop over a column asks for the memory a page ahead** (`lanes::ahead`), 64 rows at a time. It is one instruction a cache
    line, which reads nothing, so it may name memory past the column's end.
-2. **Eight keys are looked up at once where the processor can** (`kept_keys::Eights`, AVX2, asked of the processor as the program
+2. **Eight keys are looked up at once where the processor can** (`lanes::Eights`, AVX2, asked of the processor as the program
    runs). The program still runs on any x86-64 processor, and what it does there is what it did. A key that has no bit, below the
    first or past the last, reads nothing and is kept, as before. A key of eight bytes, which a column holds only where its batch's
    values lie more than 2^32 apart, is still looked up alone.
-3. **A range's answers become bits by the instruction made for it** (`narrow::bits`: SSE2, which every x86-64 processor has), not by
+3. **A range's answers become bits by the instruction made for it** (`lanes::mask`: SSE2, which every x86-64 processor has), not by
    a multiplication for each eight.
 
-Neither is written for ARM: it has no load of eight places at once, and its own reading ahead isn't known to stop at a page here.
+The three are one module, `lanes`, the only one of the scans that names a processor's own instructions and so may use `unsafe`.
+
+None is written for ARM: it has no load of eight places at once, and its own reading ahead isn't known to stop at a page here.
 The page (WebAssembly) keeps the plain loops too.
 
 ## What it gives
@@ -48,3 +50,6 @@ TPC-DS: DSRATIO.
 - The eight keys' code with closures given to `map` and `fold`: a closure made in a function that has AVX2 has it too, so the
   library's function, which has not, can't take it in, and each key was a call. TPC-H was 1.03, q17 1.15. It is plain loops.
 - AVX-512, sixteen keys at once: no quicker than eight here, for the load of many places is the same.
+- The rows kept copied eight at a time, by a table of how to move eight values together, in place of writing each kept row's place
+  down and fetching from there: five times as quick a loop alone (0.5 to 0.1 ns a row, half of the rows kept), and TPC-H 0.996 over
+  25 rounds, which the 130 lines more aren't worth. The time goes to bringing the column from memory, which both do.
