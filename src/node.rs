@@ -5553,7 +5553,7 @@ mod tests {
             crate::format::set(&lake, crate::format::AUTHORS).await.unwrap();
             assert_eq!(crate::write::to_leader(&lake, Some(by.clone())).await, Some(by.clone()), "at AUTHORS it does");
             assert!(crate::write::to_leader(&lake, None::<crate::log::By>).await.is_none());
-            let change = crate::write::change_for(&lake, "DELETE FROM t".into(), "j", vec![], Some(by.clone())).await.unwrap();
+            let change = crate::write::change_for(&lake, "DELETE FROM t".into(), "j", vec![], Some(by.clone()), None).await.unwrap();
             let named = crate::change::Asked { by: Some(by), ..Default::default() };
             assert!(matches!(change, crate::write::Request::Change(c) if c.asked == Some(named)), "a change too, its settings not yet");
             marks.abort();
@@ -5575,7 +5575,7 @@ mod tests {
             for (n, v) in sets {
                 crate::set::config(n, Some(v.to_string()), false).unwrap();
             }
-            crate::write::change_for(lake, sql.into(), "j", vec![], by).await
+            crate::write::change_for(lake, sql.into(), "j", vec![], by, None).await
         };
         match crate::temp::SESSION.scope(Some(session), asked).await? {
             crate::write::Request::Change(c) => Ok(c.asked.unwrap_or_default()),
@@ -5653,7 +5653,7 @@ mod tests {
             let told = |zone: Option<&str>, sql: &str| {
                 let (lake, zone, sql) = (lake.clone(), zone.map(str::to_string), sql.to_string());
                 async move {
-                    match crate::set::in_zone(zone, crate::write::change_for(&lake, sql, "j", vec![], None)).await {
+                    match crate::set::in_zone(zone, crate::write::change_for(&lake, sql, "j", vec![], None, None)).await {
                         Ok(crate::write::Request::Change(c)) => c.asked.unwrap_or_default().settings.get(crate::set::ZONE).cloned().unwrap_or_else(|| "none".into()),
                         Ok(_) => panic!("a change"),
                         Err(e) => crate::codes::of(&e).to_string(),
@@ -21710,7 +21710,7 @@ mod tests {
             // (as `write::by_leader` sends it from the session's node; its leader's request has no session)
             let sent = |sql: &'static str, job: &'static str, placed: Option<u64>| {
                 let of = async {
-                    match crate::write::change_for(&app.lake, sql.into(), job, vec![], Some(node.author())).await.unwrap() {
+                    match crate::write::change_for(&app.lake, sql.into(), job, vec![], Some(node.author()), None).await.unwrap() {
                         crate::write::Request::Change(c) => c,
                         _ => panic!("a change"),
                     }

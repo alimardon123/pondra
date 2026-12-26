@@ -3952,7 +3952,7 @@ fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>,
                 }
             }
         }
-        let stmt = crate::protect::door(&app.lake, stmt, &by.name).await?; // (a project's objects in a protected database: an apply's only)
+        let stmt = crate::protect::door(&app.lake, stmt, by).await?; // (a project's objects in a protected database: an apply's only; a project's fence)
         if let Some(out) = crate::temp::statement(app, &stmt, files, by).await? {
             return Ok(out); // (the session's own tables and views: on this node, in memory; a temporary table has no identity column)
         }
@@ -4749,12 +4749,12 @@ async fn by_leader_body(app: &crate::app::App, stmt: Stmt, sql: String, job: Str
     let (sql, sent) = crate::change::for_leader(lake, &target, &stmt.table(), &local, &sql, files, &by.scope).await?;
     let Some(o) = other else {
         crate::users::node_key_in_hand(lake).await; // (the nodes' key, before a user's change goes to the leader)
-        let req = Box::pin(change_for(lake, sql, &job, sent, Some(by.author()))).await?;
+        let req = Box::pin(change_for(lake, sql, &job, sent, Some(by.author()), by.scope.fence())).await?;
         let mut out = post_as(&lake.node, &app.members.leader().addr, &req, by.as_user()).await?;
         crate::seq::told(&mut out, None);
         return Ok(out);
     };
-    let req = Box::pin(change_for(&o, sql, &job, sent, Some(by.author()))).await?; // (its author named once that database is at AUTHORS)
+    let req = Box::pin(change_for(&o, sql, &job, sent, Some(by.author()), by.scope.fence())).await?; // (its author named once that database is at AUTHORS)
     let mut out = deliver(&o.url, Some(req), &job, false, &lake.node).await.map_err(|e| crate::codes::there(e, &attached_as(&stmt)))?;
     crate::seq::told(&mut out, Some(&attached_as(&stmt)));
     seen_there(&o, Some(producer_key(&format!("sql:{job}")))).await;
@@ -5706,7 +5706,7 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
         let name = named.map_or_else(|| crate::auth::catalog_name(table), str::to_string);
         unfiltered_there(stmt, &name, named.is_some(), true, scope)?; // (its leader reads the rows it changes as the node does)
         let (sql, sent) = crate::change::for_leader(query, target, &stmt.table(), table, &sql, files, scope).await?; // (files here: this machine's)
-        return Ok(Some(Box::pin(change_for(target, sql, job, sent, author.cloned())).await?));
+        return Ok(Some(Box::pin(change_for(target, sql, job, sent, author.cloned(), scope.fence())).await?));
     }
     let meta = stored.as_ref().map(|m| m.logical_ref());
     let held_here = own_insert(stmt, named, scope); // (never written as files, kept as a file's row groups, or spread unread)
@@ -5876,7 +5876,7 @@ pub(crate) async fn to_leader<T>(lake: &Lake, told: Option<T>) -> Option<T> {
 /// setting may read otherwise is refused, and any other goes as it always did, naming its author as `to_leader` does. Where
 /// nobody leads the lake, this build does for the moment (`deliver`), which reads it all; the change then says its settings and
 /// no author, since a leader from before that finds it in the inbox first refuses such a body whole.
-pub(crate) async fn change_for(target: &Lake, sql: String, job: &str, sent: crate::change::Sent, by: Option<crate::log::By>) -> Result<Request> {
+pub(crate) async fn change_for(target: &Lake, sql: String, job: &str, sent: crate::change::Sent, by: Option<crate::log::By>, fence: Option<&crate::protect::Fence>) -> Result<Request> {
     let settings = crate::set::sent(target).await?;
     let told = Some(crate::change::Asked { by, placed: crate::log::placed(), ..Default::default() });
     let mut asked = to_leader(target, told).await.unwrap_or_default();
@@ -5885,6 +5885,10 @@ pub(crate) async fn change_for(target: &Lake, sql: String, job: &str, sent: crat
             asked.by = None; // (whoever leads next may be a node from before, which reads the author and skips the settings: with no author named it refuses the change whole)
         }
         asked.settings = settings;
+    }
+    if let Some(f) = fence {
+        crate::seq::fenced(target, &sql, f).await?;
+        asked.fence = Some(f.clone());
     }
     let asked = Some(asked).filter(|a| *a != Default::default()); // (nothing to say: the three parts every leader reads)
     Ok(Request::Change(ChangeBody { sql, job: job.into(), sent, asked }))
@@ -6338,7 +6342,7 @@ mod tests {
         // (its session's settings go with the author, or alone: `change_for` says them to a leader that reads them)
         let zone = crate::temp::Settings::from([(crate::set::ZONE.to_string(), "Asia/Karachi".to_string())]);
         for by in [None, Some(by.clone())] {
-            let zoned = asks(Some(crate::change::Asked { by, settings: zone.clone(), placed: None }));
+            let zoned = asks(Some(crate::change::Asked { by, settings: zone.clone(), ..Default::default() }));
             let four: serde_json::Value = serde_json::from_slice(&zoned.http()?.1)?;
             assert_eq!((four.as_array().map(Vec::len), four[3]["settings"][crate::set::ZONE].as_str()), (Some(4), Some("Asia/Karachi")));
             let (Request::Change(sent), (kind, body)) = (&zoned, zoned.inbox()?) else { panic!("a change") };

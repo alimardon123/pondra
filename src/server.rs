@@ -315,6 +315,13 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
             }
         };
     }
+    // (a project's fence holds SQL and the row doors. What else changes the lake over HTTP, an admin's routes, the Iceberg
+    // catalog's and the nodes' own, names what it changes its own way: refused whole, ADR-163)
+    if who.scope.fence().is_some() && !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD) && (needed == crate::auth::Role::Admin || ["/v1/", "/cluster/"].iter().any(|p| req.uri().path().starts_with(p))) {
+        let why = format!("permission denied: {} {} for a project with [project] schemas: use SQL, which is checked against them", req.method(), req.uri().path());
+        attempt.denied(&who.name, &why).await;
+        return error_response(Some(StatusCode::FORBIDDEN), &crate::codes::coded("42501", why));
+    }
     // (the cluster's routes are the nodes' own: their tokens, their key, the program that started this one, anyone at an
     // open node. A user's sign-in, a superuser's too, reaches only what `Auth::users_reach` names: the rest carry the
     // lake's keys (the commit stream, the replica log) or write what only the nodes write (a raw flush, the audit's own

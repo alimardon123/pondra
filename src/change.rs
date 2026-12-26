@@ -2200,6 +2200,9 @@ pub struct Asked {
     /// (`log::placed_for`): the node may not have seen a column move yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placed: Option<(String, u64)>,
+    /// The project's fence it was asked under (ADR-163), for the sequences it moves here by a view or a DEFAULT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<crate::protect::Fence>,
 }
 
 /// A change another node sent (`write::ChangeBody`), carried out here on its table's leader (`run`), the lake's lock held by
@@ -2207,7 +2210,11 @@ pub struct Asked {
 /// lead for a moment within one).
 pub async fn run_sent(lake: &Lake, seq: &Sequencer, b: crate::write::ChangeBody, scope: &crate::rights::Scope) -> Result<Value> {
     let (sent, asked) = (Arc::new(unpack(&b.sent)?), b.asked.unwrap_or_default());
-    let run = crate::query::SENT.scope(sent, run(lake, seq, &b.sql, None, &b.job, scope, asked.by.as_ref()));
+    let scope = match asked.fence {
+        Some(f) => scope.clone().fenced(f),
+        None => scope.clone(),
+    };
+    let run = crate::query::SENT.scope(sent, run(lake, seq, &b.sql, None, &b.job, &scope, asked.by.as_ref()));
     crate::seq::telling(asked.settings, crate::log::placed_as(asked.placed, run)).await
 }
 
