@@ -1434,8 +1434,8 @@ $$;
         checks["fence: a seed's write outside is refused"] = seed[0] != 200 and "project seedy works in seedy" in str(seed[1]) and finance() == was or str(seed)
         tests = {"tests/a.sql": "CALL sales.writes()"}
         got = [apply(tests, verb="/test"), apply(tests, test=True)]
-        checks["fence: a test that calls a procedure which writes outside fails, alone and in an apply"] = \
-            all(s == 200 and not o["ok"] and words in str(o["tests"]) for s, o in got) and finance() == was or str(got)[:600]
+        checks["fence: a test that calls a procedure which writes outside is refused before it runs, alone and in an apply"] = \
+            all(s == 200 and not o["ok"] and "a test only reads" in str(o["tests"]) for s, o in got) and finance() == was or str(got)[:600]
 
         # Declared outside: the plan says it, and nothing ran.
         out = {"objects/z.sql": "CREATE VIEW finance.mine AS SELECT 1 AS a;", "objects/ok.sql": "CREATE VIEW sales.unmade AS SELECT 1 AS a;"}
