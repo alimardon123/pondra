@@ -6821,6 +6821,9 @@ pub(crate) mod tests {
         assert!(!quiet_of(&[("d/3", "x"), ("s/3", &user), (QUIET, "true"), ("c", "9")]), "a table's rows, marked");
         assert!(!quiet_of(&[("p/audit-x", "1"), ("c", "9")]), "a producer only named like the audit log's");
         assert!(!quiet_of(&[("d/3", "x"), ("s/3", &audit), (&audit_p, "1"), ("v/a_view", "{}"), ("c", "9")]), "the audit log's rows with a view's entry");
+        // An installed extension's record moves `rest`, which the engine keeps its list of them by (`extension::listed`).
+        let xt = Delta { id: 9, puts: vec![("xt/words".into(), Bytes::from("{}")), ("c".into(), Bytes::from("9"))], deletes: vec![] };
+        assert!(!quiet(&xt) && tables_changed(&xt, Some(&[])).is_none(), "an extension's record");
         // A catalog hook's records follow their entries (the engine's folder records, `fu/`): as quiet as the entries.
         for h in catalog_hooks() {
             let record = format!("{}x/pondra$audit", h.records);

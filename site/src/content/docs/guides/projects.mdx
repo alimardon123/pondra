@@ -206,7 +206,7 @@ A database keeps the environment its first apply names (`env`, or `dev` for a br
 - **A sequence, an enum type and an index change in place too.** A sequence's options change with
   `ALTER SEQUENCE`, and its next value stays; one taken away is refused. A type's labels are only added
   at the end (`ALTER TYPE … ADD VALUE`), since files keep the labels they were written with. An index is
-  made again: nothing is built for it.
+  made again: each file written from then on carries what it builds.
 - **Anything else that changed is replaced.** A materialized view is made again from the rows already
   there: the old one answers until the new one is filled, then one commit swaps them (one fed by a topic, or
   published for other engines, is dropped first). One that other materialized views follow is made again with

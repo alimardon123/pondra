@@ -2478,7 +2478,7 @@ async fn index_kept(lake: &Lake, c: crate::index::Change) -> Result<Option<Value
     match crate::index::made(lake, &meta, c, &held, &freed).await? {
         Ok((name, mut index)) => {
             index.made_by = Some(made_by(&id)); // (its transaction's mark: a COMMIT sent again finds its own, `write_changes_in`)
-            let out = crate::index::answer_made(&name, &index.table);
+            let out = crate::index::answer_made(&name, &index, &meta);
             with_own(|t| t.kept.indexes.push(KeptIndex { name, index }))?.context(NO_SESSION)?;
             Ok(Some(out))
         }
