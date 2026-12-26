@@ -778,8 +778,9 @@ fn read_as(table_type: &str, inferred: &DataType, elsewhere: bool) -> Option<Str
 }
 
 /// The type a JSON key is read as, for its table column: a number as the table's type, exact and rounded as INSERT rounds one
-/// (`file_numbers::Number`), or as its own text into a text column. `inferred` is None for a key the sample didn't show, whose type must be
-/// said. None: as inferred, which INSERT casts (a key that was null in the whole sample is text).
+/// (`file_numbers::Number`), or as its own text into a text column; an object or a list into a column of text or JSON as its JSON text.
+/// `inferred` is None for a key the sample didn't show, whose type must be said. None: as inferred, which INSERT casts (a key that was
+/// null in the whole sample is text).
 fn json_as(table_type: &str, inferred: Option<&DataType>) -> Option<String> {
     use DataType as D;
     let t = crate::answer::dtype(table_type).ok()?;
@@ -787,6 +788,7 @@ fn json_as(table_type: &str, inferred: Option<&DataType>) -> Option<String> {
         None if t.is_nested() || t == D::Boolean => true,
         None if !t.is_numeric() => return Some("VARCHAR".into()), // (a date, a uuid, bytes: JSON has them as text, which INSERT casts)
         None | Some(D::Int64 | D::Float64) => t.is_numeric() || t.is_string(),
+        Some(i) if i.is_nested() && t.is_string() => return Some("VARCHAR".into()), // (an object or a list into text or JSON: its JSON text)
         Some(i) => i.is_string() && t.is_decimal(),
     };
     asked.then(|| crate::answer::cast_named(table_type))
@@ -1287,6 +1289,11 @@ mod tests {
         assert_eq!(json_as("Decimal128(38, 0)", Some(&DataType::Float64)), named("DECIMAL(38, 0)"));
         assert_eq!(json_as("Float64", Some(&DataType::Int64)), named("DOUBLE"));
         assert_eq!(json_as("Utf8", Some(&DataType::Int64)), named("VARCHAR"), "a number's own text");
+        let object = DataType::Struct(vec![datafusion::arrow::datatypes::Field::new("x", DataType::Utf8, true)].into());
+        for text in ["Utf8", "JSON", "VARIANT"] {
+            assert_eq!(json_as(text, Some(&object)), named("VARCHAR"), "an object's JSON text");
+        }
+        assert_eq!(json_as(&object.to_string(), Some(&object)), None);
         assert_eq!(json_as("Decimal128(9, 2)", Some(&DataType::Utf8)), named("DECIMAL(9, 2)"));
         assert_eq!(json_as("Int64", Some(&DataType::Utf8)), None, "INSERT refuses '2.5'");
         assert_eq!(json_as("Date32", Some(&DataType::Utf8)), None);
