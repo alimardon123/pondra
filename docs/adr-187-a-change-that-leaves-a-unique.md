@@ -1,4 +1,4 @@
-# ADR-177: a change that leaves a UNIQUE as it is
+# ADR-187: a change that leaves a UNIQUE as it is
 
 **Date:** 2026-12-26 · **Status:** accepted, built · **Goes on from:** ADR-057, ADR-067 §5, ADR-173
 

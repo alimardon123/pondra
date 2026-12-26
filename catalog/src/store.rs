@@ -1715,7 +1715,7 @@ impl TableMeta {
     }
 
     /// The UNIQUEs its leader checks (`enforced`), as one number: which a write says it gives no value of (`Looked::uniques`,
-    /// ADR-177). 0 with none.
+    /// ADR-187). 0 with none.
     pub fn uniques(&self) -> u64 {
         let mut said = self.constraints.iter().filter(|c| c.is_checked_unique()).flat_map(|c| c.columns.iter().flat_map(|n| n.bytes().chain([0])).chain([1])).peekable();
         match said.peek() {

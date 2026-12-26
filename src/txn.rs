@@ -5543,7 +5543,7 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: 
     };
     // (a keyed table's key change or one-row upsert: its keys were looked up as of the commit its rows were worked out from, under
     // its locks, which hold the keys it writes; rows of the table after that meet it)
-    // (and one of a table with a UNIQUE says that it gives none a value, so nothing is looked for: ADR-177)
+    // (and one of a table with a UNIQUE says that it gives none a value, so nothing is looked for: ADR-187)
     let keys = (uniques != 0 || stored.key_checked() && (upsert || sets_key(&meta, stmt))).then_some(crate::log::Looked { at, unlocked: false, alone, uniques });
     append_once(app, &writer, &stored, rows, job, hold, out, keys).await
 }
@@ -7817,7 +7817,7 @@ fn lock_keys(meta: &TableMeta, old: &[RecordBatch], new: &[RecordBatch]) -> Resu
 }
 
 /// May `stmt` give the key of a table (`meta`, by SQL's names) or a UNIQUE of its a value? If not, its rows' locks are all that
-/// orders it, and it goes the way of a table with a key alone (ADR-177). A row that runs out (its table's TTL) frees its values without
+/// orders it, and it goes the way of a table with a key alone (ADR-187). A row that runs out (its table's TTL) frees its values without
 /// a write, and an UPDATE that read it before brings them back: the leader's too.
 pub(crate) fn gives_unique(meta: &TableMeta, stmt: &Stmt) -> bool { meta.enforced() && (meta.ttl.is_some() || gives(meta, stmt, &meta.key) || given(meta, stmt).next().is_some()) }
 

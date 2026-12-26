@@ -1740,7 +1740,7 @@ async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: Reco
         }
     }
     // (the changes in flight of rows whose UNIQUEs they leave as they are land before this looks: one that lands after it would bring
-    // back a value this takes away, ADR-177)
+    // back a value this takes away, ADR-187)
     let _gate = match meta.enforced() && !meta.key.is_empty() {
         true => Some(crate::locks::close(lake, &[table.to_string()]).await?),
         false => None,

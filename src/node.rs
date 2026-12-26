@@ -23533,7 +23533,7 @@ mod tests {
     }
 
     /// A change that gives none of its table's UNIQUEs a value, nor its key, goes by its rows' locks as that of a table with a key
-    /// alone does (ADR-177): its leader carries out the others. What takes a value away without a row's lock, a loading door's rows,
+    /// alone does (ADR-187): its leader carries out the others. What takes a value away without a row's lock, a loading door's rows,
     /// waits for such a change that is on its way.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_change_that_gives_no_unique_a_value_goes_by_its_rows_locks() {
