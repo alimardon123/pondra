@@ -798,7 +798,7 @@ pub async fn drop_stale_staged(lake: &Lake, tables: &mut Vec<(String, TableMeta)
         .collect();
     for name in &stale {
         if crate::sys::staged_view(name) {
-            drop_view(lake, name, true, Removal::Replaced).await?; // (a staged view: its entries and tables, as a replace's drop takes them)
+            drop_view(lake, name, true, Removal::Together).await?; // (a staged view: its entries and tables, as a replace's drop takes them; a set's follow each other, and all go)
         } else {
             drop_table(lake, name, true, true, None, &[], crate::auth::NODE_USER).await?;
         }
