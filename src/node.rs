@@ -9832,24 +9832,29 @@ mod tests {
                     ("SELECT id FROM o WHERE customer IN ($1, $2) AND total <> $3 ORDER BY id", vec![vec![big(3), big(4), big(2)], vec![big(20), big(21), big(6)], vec![big(1), big(5), big(0)], vec![big(49), big(3), big(13)]]),
                     ("SELECT count(*) AS n FROM o", vec![vec![], vec![], vec![]]),
                 ],
+                // (what another value would have decided, of two bounds on a column, a view's among them, or whose answer moves)
                 false => vec![
-                    ("SELECT name FROM c WHERE $1 = 'all' OR city = $1 ORDER BY id", vec![vec![text("all")], vec![text("c1")], vec![text("all")], vec![text("c2")]]),
-                    // (what another value would have decided: which of two bounds on a column counts, a view's among them)
                     ("SELECT id FROM plain WHERE id > $1 AND id > 10 ORDER BY id", vec![vec![big(5)], vec![big(5)], vec![big(20)], vec![big(5)]]),
                     ("SELECT id FROM plain WHERE id > $1 AND id > $2 ORDER BY id", vec![vec![big(5), big(10)], vec![big(5), big(10)], vec![big(20), big(10)], vec![big(5), big(10)]]),
                     ("SELECT name FROM low WHERE id < $1 ORDER BY id", vec![vec![int(3)], vec![int(3)], vec![int(100)], vec![int(3)]]),
                     ("SELECT name FROM first_city WHERE city = $1 ORDER BY id", vec![vec![text("c2")], vec![text("c2")], vec![text("c1")], vec![text("c2")]]),
-                    // (what a subquery gives for a row that has none of its rows, by a value over its groups)
-                    ("SELECT name FROM c WHERE (SELECT count(*) FROM o WHERE o.customer = c.id AND o.id > 190 HAVING count(*) >= $1) < 2 ORDER BY id", vec![vec![big(1)], vec![big(1)], vec![big(0)], vec![big(2)]]),
-                    // (a text read by what it says)
-                    ("SELECT id FROM raw WHERE b = $1 ORDER BY id", vec![vec![text("abc")], vec![text("abc")], vec![text("\\x6162")], vec![text("abc")]]),
-                    ("SELECT id FROM o WHERE total IN ($1) ORDER BY id", vec![vec![text("1")], vec![text("1")], vec![text("1.005")], vec![text("2.00")]]),
-                    // (values worked out)
-                    ("SELECT id FROM o WHERE customer IN ($1, $1 + 1, $1 * 2) AND total > $2 % 7 ORDER BY id", vec![vec![int(3), big(9)], vec![int(20), big(6)], vec![int(1), big(0)], vec![int(49), big(13)]]),
-                    ("SELECT name FROM c WHERE name LIKE '%' || $1 || '%' AND id BETWEEN $2 AND $2 + 20 ORDER BY id", vec![vec![text("1"), int(3)], vec![text("n2"), int(9)], vec![text("%"), int(40)], vec![text("_4"), int(20)]]),
                     ("SELECT id FROM plain WHERE id > $1 AND now() IS NOT NULL ORDER BY id", vec![vec![big(47)], vec![big(48)], vec![big(49)]]),
                 ],
             };
+            // (values that are the plan's own: it is kept for each apart)
+            let own = || vec![
+                ("SELECT name FROM c WHERE id > $1 ORDER BY id LIMIT $2 OFFSET $3", vec![vec![int(3), big(2), big(0)], vec![int(3), big(5), big(0)], vec![int(9), big(2), big(3)]]),
+                ("SELECT $1 || name AS n, id FROM c WHERE id < $2 ORDER BY id", vec![vec![text("a"), int(3)], vec![text("b"), int(4)], vec![text("a"), int(5)]]),
+                ("SELECT name FROM c WHERE $1 = 'all' OR city = $1 ORDER BY id", vec![vec![text("all")], vec![text("c1")], vec![text("c2")]]),
+                // (what a subquery gives for a row that has none of its rows, by a value over its groups)
+                ("SELECT name FROM c WHERE (SELECT count(*) FROM o WHERE o.customer = c.id AND o.id > 190 HAVING count(*) >= $1) < 2 ORDER BY id", vec![vec![big(1)], vec![big(0)], vec![big(2)]]),
+                // (a text read by what it says)
+                ("SELECT id FROM raw WHERE b = $1 ORDER BY id", vec![vec![text("abc")], vec![text("\\x6162")]]),
+                ("SELECT id FROM o WHERE total IN ($1) ORDER BY id", vec![vec![text("1")], vec![text("1.005")], vec![text("2.00")]]),
+                // (values worked out)
+                ("SELECT id FROM o WHERE customer IN ($1, $1 + 1, $1 * 2) AND total > $2 % 7 ORDER BY id", vec![vec![int(3), big(9)], vec![int(20), big(6)], vec![int(1), big(0)], vec![int(49), big(13)]]),
+                ("SELECT name FROM c WHERE name LIKE '%' || $1 || '%' AND id BETWEEN $2 AND $2 + 20 ORDER BY id", vec![vec![text("1"), int(3)], vec![text("n2"), int(9)], vec![text("%"), int(40)], vec![text("_4"), int(20)]]),
+            ];
             let plans = app.lake.state::<crate::kept_plans::KeptPlans>().unwrap();
             let as_text = |sql: &str, values: &[datafusion::scalar::ScalarValue]| {
                 values.iter().enumerate().rev().fold(sql.to_string(), |s, (i, v)| s.replace(&format!("${}", i + 1), &match v {
@@ -9876,6 +9881,20 @@ mod tests {
                         assert_eq!(plans.taken() - before, kept as u64, "{state}: {sql}");
                     }
                 }
+                for (sql, runs) in own() {
+                    let sql = format!("{sql} -- {state}");
+                    for (i, values) in runs.iter().enumerate() {
+                        let fresh = ask(format!("{} {}", as_text(&sql, values), uuid::Uuid::new_v4()), vec![]).await;
+                        let before = plans.taken();
+                        for _ in 0..3 {
+                            assert_eq!(ask(sql.clone(), values.clone()).await, fresh, "{sql} {values:?}");
+                        }
+                        assert!(plans.taken() > before, "{sql} {values:?}: kept at its second run, for these values");
+                        for other in &runs[..i] {
+                            assert_eq!(ask(sql.clone(), other.clone()).await, ask(format!("{} {}", as_text(&sql, other), uuid::Uuid::new_v4()), vec![]).await, "{sql} {other:?}");
+                        }
+                    }
+                }
             }
             // (a value its column's type can't say is no kept plan's: 5,000,000,000 beside an INT, 2.5)
             let either = "SELECT id FROM o WHERE customer IN ($1, $2) AND total <> $3 ORDER BY id";
@@ -9884,14 +9903,7 @@ mod tests {
                 assert_eq!(ask(either.into(), values.to_vec()).await.lines().count() - 4, rows);
                 assert_eq!(plans.taken() - before, (rows == 7) as u64);
             }
-            // (nor for a LIMIT's value, or a NULL)
-            let page = "SELECT name FROM c WHERE id > $1 ORDER BY id LIMIT $2";
-            for _ in 0..4 {
-                for (from, most) in [(3, 2), (4, 5), (9, 2), (1, 5)] {
-                    let rows = ask(page.into(), vec![int(from), big(most)]).await;
-                    assert_eq!(rows, ask(format!("SELECT name FROM c WHERE id > {from} ORDER BY id LIMIT {most} -- {}", uuid::Uuid::new_v4()), vec![]).await, "{from} {most}");
-                }
-            }
+            // (nor a NULL)
             let one = "SELECT name FROM c WHERE id = $1 AND name <> $2";
             let before = plans.taken();
             for i in 1..6 {
@@ -9899,7 +9911,7 @@ mod tests {
             }
             assert_eq!(plans.taken() - before, 3, "kept at its second run");
             assert_eq!(ask(one.into(), vec![Int32(None), text("x")]).await.lines().count(), 4, "a NULL meets no row");
-            assert_eq!(plans.taken() - before, 3, "a NULL is planned, and so is a LIMIT's value");
+            assert_eq!(plans.taken() - before, 3, "a NULL is planned");
             // (a table changed, and another one of its name)
             let all = "SELECT * FROM plain WHERE id = $1";
             for i in 1..6 {

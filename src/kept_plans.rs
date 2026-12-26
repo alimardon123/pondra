@@ -12,7 +12,8 @@
 //! And a plan is kept only where it is, but for its values, the plan its statement's own values gave (`kept`): one where a value
 //! decides more than what is compared (`$1 = 'x' OR …`) would run a wider plan, so such a form is planned each time. What that
 //! can't tell is what another value would have decided. So each value stands beside a column, in a comparison that takes it by its
-//! type alone, not by what it says (`typed`): no text beside bytes or a DECIMAL, which are read by their digits and escapes.
+//! type alone, not by what it says (`typed`): no text beside bytes or a DECIMAL, which are read by their digits and escapes. Any
+//! other value (a LIMIT's, a select list's) is the plan's own: it is kept for statements that send the same one (`Kept::fixed`).
 use crate::engine::Params;
 use crate::ledger::{ByteLru, Charged};
 use crate::optimize::{any_expr, any_in, any_step, every_expr, expr_down, expr_up, exprs_mapped, inputs_mapped, named_exprs, subqueries_mapped};
@@ -33,9 +34,9 @@ use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::prelude::SessionContext;
 use datafusion::scalar::ScalarValue;
 use std::any::TypeId;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasher, Hash};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 /// The plans a lake keeps for its statements' forms, and how often each form not kept was asked lately.
@@ -52,7 +53,7 @@ pub struct KeptPlans {
 const MOST: (usize, usize) = (32 << 20, 512);
 /// The plans one form may have: a table read from its log, its files or both.
 const OF_A_FORM: usize = 8;
-/// The longest text and the most values a form may have (an `IN` list of thousands is planned each time).
+/// The longest text and the most values a form may have (an `IN` list of thousands is planned each time), and so the values fixed.
 const LONGEST: (usize, usize) = (16 << 10, 200);
 
 impl crate::lake_state::LakeState for KeptPlans {
@@ -92,14 +93,16 @@ struct Kept {
     plan: LogicalPlan,
     /// What each is worked out from: a part of the statement that reads its parameters and no column.
     values: Vec<Expr>,
+    /// The parameters whose values are written in it, as another might plan otherwise: it is taken for these values alone.
+    fixed: Vec<(String, ScalarValue)>,
     tables: Vec<Table>,
     /// Do its tables' sizes say how it is joined?
     joined: bool,
     functions: Functions,
     /// The columns the statement names, for its history (`history::named_columns`).
     columns: crate::history::Columns,
-    /// Was it taken by another statement yet?
-    used: AtomicBool,
+    /// How often it was taken by another statement, halved as its form's plans make room for one more.
+    used: AtomicU32,
 }
 
 /// `e`, which reads no column, worked out for `params`: each of the type its placeholder says; None where it isn't whole in it.
@@ -204,7 +207,7 @@ impl Asked<'_> {
                 crate::history::named(&k.columns);
                 #[cfg(test)]
                 self.home.taken.fetch_add(1, Relaxed);
-                if !k.used.swap(true, Relaxed) {
+                if k.used.fetch_add(1, Relaxed) == 0 {
                     self.home.asked.lock().unwrap().pop(&self.key()); // (its form's plans are worth making: the next is not waited for long)
                 }
                 return Some((state, plan));
@@ -243,7 +246,9 @@ impl Asked<'_> {
         let mut plans = self.home.kept.lock().unwrap();
         let mut of_form = plans.pop(&self.form).unwrap_or_default();
         if of_form.len() == OF_A_FORM {
-            of_form.remove(0);
+            let least = (0..OF_A_FORM).min_by_key(|&i| of_form[i].used.load(Relaxed)).expect("a form's plans"); // (the oldest of those)
+            of_form.remove(least);
+            of_form.iter().for_each(|k| k.used.store(k.used.load(Relaxed).div_ceil(2), Relaxed)); // (one taken once stays taken)
         }
         of_form.push(Arc::new(k));
         let bytes = self.form.text.len() + of_form.iter().map(|k| k.bytes()).sum::<usize>();
@@ -273,13 +278,18 @@ async fn kept(ctx: &SessionContext, text: &str, tree: Option<&crate::context::Pa
         scans += matches!(p, LogicalPlan::TableScan(_)) as usize;
         false
     });
-    if of_no_rows(&plan) {
-        return Ok(Err("a value that says what a subquery gives for no rows"));
+    let (mut free, mut own) = typed(plan.clone(), params)?;
+    over_groups(&plan, &mut own);
+    let fixed: Vec<_> = params.iter().filter(|(name, _)| own.contains(name)).cloned().collect();
+    if fixed.iter().map(|(_, v)| v.size()).sum::<usize>() > LONGEST.0 {
+        return Ok(Err("a long value that is the plan's own"));
     }
-    let Some(plan) = typed(plan, params)? else { return Ok(Err("a value beside no column that takes it by its type alone")) };
-    let plan = state.optimize(&crate::linked::paged(ctx, plan)?)?;
+    if !fixed.is_empty() {
+        free = typed(crate::optimize::plans_down(plan, &mut |p| named_exprs(p, &mut |e| written(e, &fixed)))?.data, params)?.0;
+    }
+    let plan = state.optimize(&crate::linked::paged(ctx, free)?)?;
     let Some((plan, values)) = Hollowed::of(plan, &sources)? else { return Ok(Err("rows of no table it names")) };
-    let k = Kept { plan, values, tables, joined: scans > 1, functions, columns, used: AtomicBool::new(false) };
+    let k = Kept { plan, values, fixed, tables, joined: scans > 1, functions, columns, used: AtomicU32::new(0) };
     // (with its own values and tables back in it, the plan they gave: else a value said more than the placeholder)
     let Some(again) = k.filled(ctx, &state, params).await else { return Ok(Err("a value it can't take")) };
     let (one, other) = (said(optimised), said(&again));
@@ -295,20 +305,46 @@ async fn kept(ctx: &SessionContext, text: &str, tree: Option<&crate::context::Pa
 
 fn parameter(id: String, t: DataType) -> Expr { Expr::Placeholder(Placeholder::new_with_field(id, Some(Arc::new(Field::new("", t, false))))) }
 
-/// Does a value stand over the groups of a subquery that reads the row outside it (`(SELECT count(*) … WHERE z.up = x.id HAVING
-/// count(*) >= $1)`)? Such a subquery is made a join by what its condition says of no rows at all, which this value may tell
-/// otherwise than another does (DataFusion's `decorrelate`: a count of none is 0).
-fn of_no_rows(plan: &LogicalPlan) -> bool {
-    let grouped = |p: &LogicalPlan| any_expr(p, &mut |e| matches!(e, Expr::Placeholder(_))) && any_step(p, &mut |p| matches!(p, LogicalPlan::Aggregate(_)));
-    any_step(plan, &mut |p| matches!(p, LogicalPlan::Subquery(s) if !s.outer_ref_columns.is_empty() && any_step(&s.subquery, &mut |p| grouped(p))))
+/// A parameter's name, as a request's values have it (`$1`: `1`).
+fn named(p: &Placeholder) -> String { p.id.trim_start_matches('$').to_string() }
+
+/// `e` with the value of each parameter among `fixed` in its place.
+fn written(e: Expr, fixed: &Params) -> datafusion::common::Result<Transformed<Expr>> {
+    expr_down(e, &mut |e| match &e {
+        Expr::Placeholder(p) => Ok(given(p, fixed).map_or_else(|| Transformed::no(e.clone()), |v| Transformed::yes(Expr::Literal(v.clone(), None)))),
+        _ => Ok(Transformed::no(e)),
+    })
+}
+
+/// Adds to `own` the parameters over the groups of a subquery that reads the row outside it (`(SELECT count(*) … WHERE z.up = x.id
+/// HAVING count(*) >= $1)`): it is made a join by what its condition says of no rows at all, which one value may tell otherwise
+/// than another does (DataFusion's `decorrelate`: a count of none is 0). (A keyed table's own plan groups its rows too, none of
+/// them picked by the row outside.)
+fn over_groups(plan: &LogicalPlan, own: &mut BTreeSet<String>) {
+    let picked = |p: &LogicalPlan| any_step(p, &mut |p| any_expr(p, &mut |e| matches!(e, Expr::OuterReferenceColumn(..))));
+    let mut grouped = |p: &LogicalPlan| {
+        if any_step(p, &mut |p| matches!(p, LogicalPlan::Aggregate(_)) && picked(p)) {
+            any_expr(p, &mut |e| {
+                if let Expr::Placeholder(p) = e {
+                    own.insert(named(p));
+                }
+                false
+            });
+        }
+        false
+    };
+    any_step(plan, &mut |p| matches!(p, LogicalPlan::Subquery(s) if !s.outer_ref_columns.is_empty() && any_step(&s.subquery, &mut grouped)));
 }
 
 /// `plan` with each parameter typed: as the column it is compared with, where both are numbers (as the optimizer turns a value to a
-/// column's type, which it can't for one it doesn't know), else as its value. None where one stands anywhere but beside a column in
-/// a WHERE's or a join's comparison, or where another value of its type may be taken otherwise (`taken_as`).
-fn typed(plan: LogicalPlan, params: &Params) -> Result<Option<LogicalPlan>> {
-    let (mut all, mut placed) = (0, 0);
-    every_expr(&plan, &mut |e| all += matches!(e, Expr::Placeholder(_)) as usize);
+/// column's type, which it can't for one it doesn't know), else as its value. And the names of those that stand anywhere but beside
+/// a column in a WHERE's or a join's comparison, or where another value of its type may be taken otherwise (`taken_as`).
+fn typed(plan: LogicalPlan, params: &Params) -> Result<(LogicalPlan, BTreeSet<String>)> {
+    let mut left: BTreeMap<String, usize> = BTreeMap::new(); // (how often each stands where it isn't typed)
+    every_expr(&plan, &mut |e| match e {
+        Expr::Placeholder(p) => *left.entry(named(p)).or_default() += 1,
+        _ => (),
+    });
     let mut down = |p: LogicalPlan| {
         if !matches!(p, LogicalPlan::Filter(_) | LogicalPlan::Join(_)) || !any_expr(&p, &mut |e| matches!(e, Expr::Placeholder(_))) {
             return Ok(Transformed::no(p));
@@ -317,8 +353,13 @@ fn typed(plan: LogicalPlan, params: &Params) -> Result<Option<LogicalPlan>> {
         p.inputs().iter().for_each(|i| schema.merge(i.schema()));
         let mut put = |v: &mut Expr, beside: &Expr, listed: bool| {
             if let Some(new) = operand(v, beside, &schema, listed, params) {
+                any_in(v, &mut |e| {
+                    if let Expr::Placeholder(p) = e {
+                        left.entry(named(p)).and_modify(|n| *n -= 1);
+                    }
+                    false
+                });
                 *v = new;
-                placed += 1;
             }
         };
         named_exprs(p, &mut |e| {
@@ -338,7 +379,7 @@ fn typed(plan: LogicalPlan, params: &Params) -> Result<Option<LogicalPlan>> {
         })
     };
     let plan = crate::optimize::plans_down(plan, &mut down)?.data;
-    Ok((placed == all).then_some(plan))
+    Ok((plan, left.into_iter().filter(|(_, n)| *n > 0).map(|(name, _)| name).collect()))
 }
 
 /// `v`, a parameter (or one a function reads as a uuid or a jsonb: `pg_trace::read_placeholder`), typed as it is compared with
@@ -565,7 +606,8 @@ impl Functions {
 impl Kept {
     /// The plan with `params` and the tables `ctx` has now in it; None where it doesn't fit them.
     async fn filled(&self, ctx: &SessionContext, state: &SessionState, params: &Params) -> Option<LogicalPlan> {
-        if !self.functions.stand(state) {
+        let own = |(name, v): &(String, ScalarValue)| params.iter().any(|(n, w)| n == name && w == v);
+        if !self.fixed.iter().all(own) || !self.functions.stand(state) {
             return None;
         }
         let values = self.values.iter().map(|e| worked(e, params, state).filter(|v| !v.is_null())).collect::<Option<Vec<_>>>()?;
@@ -590,7 +632,7 @@ impl Kept {
             });
             bytes
         };
-        4096 + of(&self.plan) + self.tables.iter().filter_map(|t| t.plan.as_ref()).map(of).sum::<usize>()
+        4096 + of(&self.plan) + self.fixed.iter().map(|(name, v)| name.len() + 2 * v.size()).sum::<usize>() + self.tables.iter().filter_map(|t| t.plan.as_ref()).map(of).sum::<usize>()
     }
 }
 
