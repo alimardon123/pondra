@@ -1,0 +1,159 @@
+//! A changed table's old rows, left out where its rows are read (ADR-020, ADR-180). An `UPDATE` or a `DELETE` leaves a
+//! row's old version in its file until a purge, so a read passes over every (`_row_id`, `_version`) that `{t}$deleted`
+//! names. They are held as one sorted list and asked for row by row, by a filter beside the query's own: a join of them
+//! moved every row of the table, with all its columns, to tell a few apart.
+use crate::optimize::STANDS; // (the filter's name: `stands(_row_id, _version)` is true of every row but the old ones)
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, BooleanBufferBuilder};
+use datafusion::arrow::datatypes::{DataType, Int64Type};
+use datafusion::common::{exec_err, Result, ScalarValue};
+use datafusion::logical_expr::{ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use std::sync::Arc;
+
+
+/// Old rows by (`_row_id`, `_version`): sorted, and which ids can be among them.
+pub(crate) struct OldRows {
+    rows: Vec<(i64, i64)>,
+    may: Vec<u64>, // (32 bits or more a row, each id's set: a row whose bit isn't is none of them)
+}
+
+impl OldRows {
+    /// Of `rows`, sorted.
+    pub(crate) fn of(rows: Vec<(i64, i64)>) -> OldRows {
+        debug_assert!(rows.is_sorted());
+        let mut may = vec![0u64; rows.len().div_ceil(2).next_power_of_two()];
+        for (id, _) in &rows {
+            let (word, bit) = place(*id, may.len());
+            may[word] |= bit;
+        }
+        OldRows { rows, may }
+    }
+
+    /// Those of these ids.
+    pub(crate) fn of_ids(&self, ids: std::ops::Range<i64>) -> impl Iterator<Item = (i64, i64)> + '_ {
+        let from = self.rows.partition_point(|(id, _)| *id < ids.start);
+        self.rows[from..].iter().take_while(move |(id, _)| *id < ids.end).copied()
+    }
+
+    /// Tells `found` the place of each of these rows that is an old one, in order. A NULL is no row's id.
+    pub(crate) fn each(&self, ids: &dyn Array, versions: &dyn Array, mut found: impl FnMut(usize)) {
+        let (ids, versions) = (ids.as_primitive::<Int64Type>(), versions.as_primitive::<Int64Type>());
+        let nulls = ids.null_count() + versions.null_count() > 0;
+        let mut next = 0; // (rows changed together stand together, in a file as in the list: the one after the last found is asked first)
+        for (i, (id, version)) in ids.values().iter().zip(versions.values()).enumerate() {
+            let (word, bit) = place(*id, self.may.len());
+            if self.may[word] & bit == 0 {
+                continue;
+            }
+            let row = (*id, *version);
+            if self.rows.get(next) != Some(&row) {
+                match self.rows.binary_search(&row) {
+                    Ok(at) => next = at,
+                    Err(_) => continue,
+                }
+            }
+            if !nulls || (ids.is_valid(i) && versions.is_valid(i)) {
+                found(i);
+            }
+            next += 1;
+        }
+    }
+}
+
+/// An id's bit among `words` words (a power of two): ids that follow one another have bits that do, so a file's rows
+/// read the bits in order. The block an id is of (its upper half, `sys::Ids`) moves its rows' bits apart from another's.
+fn place(id: i64, words: usize) -> (usize, u64) {
+    let id = id as u64;
+    let h = id.wrapping_add((id >> 32).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    ((h >> 6) as usize & (words - 1), 1 << (h & 63))
+}
+
+/// The condition that leaves `old` out of a table's rows. `of` names the list in the plan: the table, and the commits
+/// whose old rows it holds.
+pub(crate) fn stands(old: OldRows, of: String) -> Expr {
+    use datafusion::prelude::{col, lit};
+    let types = vec![DataType::Int64, DataType::Int64, DataType::Utf8];
+    let f = ScalarUDF::from(Stands { old: Arc::new(old), signature: Signature::exact(types, Volatility::Immutable) });
+    f.call(vec![col(crate::text::ROW_ID), col(crate::text::VERSION), lit(of)])
+}
+
+struct Stands {
+    old: Arc<OldRows>,
+    signature: Signature,
+}
+
+// (told apart by the list each holds, where it is: a plan compares and hashes its functions many times, a list can be long)
+impl PartialEq for Stands {
+    fn eq(&self, o: &Self) -> bool { Arc::ptr_eq(&self.old, &o.old) }
+}
+impl Eq for Stands {}
+impl std::hash::Hash for Stands {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) { Arc::as_ptr(&self.old).hash(h) }
+}
+impl std::fmt::Debug for Stands {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "Stands({} old rows)", self.old.rows.len()) }
+}
+
+impl ScalarUDFImpl for Stands {
+    fn name(&self) -> &str { STANDS }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Boolean) }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [ids, versions, ..] = &args.args[..] else { return exec_err!("{STANDS} takes a row's id and its version") };
+        let (ids, versions): (ArrayRef, ArrayRef) = (ids.to_array(args.number_rows)?, versions.to_array(args.number_rows)?);
+        let mut kept: Option<BooleanBufferBuilder> = None; // (made at the first old row: most batches have none)
+        self.old.each(ids.as_ref(), versions.as_ref(), |i| {
+            let kept = kept.get_or_insert_with(|| {
+                let mut every = BooleanBufferBuilder::new(ids.len());
+                every.append_n(ids.len(), true);
+                every
+            });
+            kept.set_bit(i, false);
+        });
+        Ok(match kept {
+            Some(mut kept) => ColumnarValue::Array(Arc::new(BooleanArray::from(kept.finish()))),
+            None => ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::array::Int64Array;
+
+    /// Every old row is found and no other, whatever order the rows come in: against a set of the pairs, over rows that
+    /// run on, rows in any order, several versions of one id, several blocks and NULLs.
+    #[test]
+    fn every_old_row_is_found_and_no_other() {
+        let mut seed = 7u64;
+        let mut draw = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        for round in 0..200 {
+            let (blocks, span) = (1 + draw(3) as i64, 1 + draw(5_000) as i64);
+            let mut old: Vec<(i64, i64)> = (0..draw(700)).map(|_| (((1 + draw(blocks as u64) as i64) << 32) + draw(span as u64) as i64, 1 + draw(4) as i64)).collect();
+            old.sort_unstable();
+            old.dedup();
+            let set: std::collections::HashSet<(i64, i64)> = old.iter().copied().collect();
+            let first = (1 + draw(blocks as u64) as i64) << 32;
+            let one = (round % 3 == 0).then(|| 1 + draw(4) as i64); // (a file's rows: ids that run on, of one version)
+            let null = round % 5 == 4;
+            let (ids, versions): (Vec<Option<i64>>, Vec<Option<i64>>) = (0..draw(3_000) as i64)
+                .map(|i| match one {
+                    Some(v) => (Some(first + i), Some(v)),
+                    None => (Some(((1 + draw(blocks as u64) as i64) << 32) + draw(span as u64) as i64), Some(1 + draw(4) as i64)),
+                })
+                .map(|(id, v)| (id.filter(|_| !null || draw(9) > 0), v.filter(|_| !null || draw(9) > 0)))
+                .unzip();
+            let held: Vec<usize> = (0..ids.len()).filter(|&i| ids[i].zip(versions[i]).is_some_and(|row| set.contains(&row))).collect();
+            let old = OldRows::of(old);
+            let mut found = vec![];
+            old.each(&Int64Array::from(ids), &Int64Array::from(versions), |i| found.push(i));
+            assert_eq!(found, held, "round {round}");
+            let some = first + draw(span as u64) as i64..first + draw(span as u64) as i64;
+            assert_eq!(old.of_ids(some.clone()).collect::<Vec<_>>(), old.rows.iter().copied().filter(|(id, _)| some.contains(id)).collect::<Vec<_>>());
+        }
+    }
+}

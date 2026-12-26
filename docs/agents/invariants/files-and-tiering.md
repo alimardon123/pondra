@@ -238,3 +238,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    there; a file written before the index has none and is read as before. Which columns have one is read from the index objects as a
    file begins, so a missing record means no filter, never a wrong answer. `cargo test --lib an_indexed_columns_files_have_a_filter`,
    `cargo test -p pondra-catalog an_index_adds_a_bloom_filter_and_nothing_else`
+655. **A changed table's old rows are asked for in one place** (`old_rows::OldRows`, ADR-180): a read's filter (`query::current`) and a
+   purge's places (`tier::positions_of`) ask the same sorted list, by (`_row_id`, `_version`) both. A row is an old one only where both
+   are in it: an id alone names the row's new version too. The filter's function carries its own list, so two reads of one table as of
+   two moments are two functions, and its last argument names the table and the commits. `cargo test --lib old_rows::`,
+   `harness.py changes`.

@@ -752,9 +752,9 @@ pub async fn raw(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta
 
 /// An append table whose rows have changed (`change.rs`): its rows but the old versions that
 /// `{t}$deleted` holds (every (`_row_id`, `_version`) in it) from the changes not yet purged out
-/// of its files (`tier::purge`). Those are few next to the table's rows, so they are held as a list;
-/// only the files whose ranges can hold one of them, and the log, go through the anti-join, and
-/// with none waiting the table reads as if it never changed.
+/// of its files (`tier::purge`). Those are few next to the table's rows, so they are held as a list
+/// that a filter asks (`old_rows.rs`); only the files whose ranges can hold one of them, and the
+/// log, go through it, and with none waiting the table reads as if it never changed.
 /// `at`: the commit the whole query reads as of, up to which `{t}$deleted` is read — a slice of a
 /// spread query may read none of the table's log itself (`upto` 0), but its files hold rows
 /// changed since.
@@ -776,10 +776,7 @@ async fn current(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta
         false => Some(raw(lake, ctx, name, &{ let mut entry = meta.clone(); entry.files = clean; entry }, Some(meta.tiered), scope).await?), // (the log goes with the touched files)
     };
     let touched = raw(lake, ctx, name, &{ let mut entry = meta; entry.files = touched; entry }, upto, scope).await?;
-    let (ids, versions): (Vec<i64>, Vec<i64>) = dead.into_iter().unzip();
-    let s = Arc::new(Schema::new(vec![Field::new("__id", DataType::Int64, false), Field::new("__v", DataType::Int64, false)]));
-    let gone = ctx.read_batch(RecordBatch::try_new(s, vec![Arc::new(Int64Array::from(ids)), Arc::new(Int64Array::from(versions))])?)?;
-    let live = gone.join(touched, JoinType::RightAnti, &["__id", "__v"], &[ROW_ID, VERSION], None)?;
+    let live = touched.filter(crate::old_rows::stands(crate::old_rows::OldRows::of(dead), format!("{name} {}..{}", meta.purged(), at.unwrap_or_default())))?;
     Ok(match clean {
         Some(clean) => clean.union(live)?,
         None => live,
@@ -1764,11 +1761,6 @@ impl Pruned {
         ctx.state_ref().write().config_mut().set_extension(self.sized().1); // (`known_in`)
         if let Some(seen) = seen {
             ctx.state_ref().write().config_mut().set_extension(seen);
-        }
-        if meta.changed {
-            // (the query this scan is part of may still swap the anti-join's sides: DataFusion
-            // refuses once a join has built its dynamic filter)
-            ctx.state_ref().write().config_mut().options_mut().set("datafusion.optimizer.enable_dynamic_filter_pushdown", "false").map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
         }
         let df = match meta.changed {
             true => current(&self.lake, &ctx, &self.name, meta, upto, self.at, self.deleted.as_ref(), scope).await.map_err(e)?,

@@ -2415,7 +2415,9 @@ impl PhysicalOptimizerRule for FilterShares {
             if check_support(f.predicate(), &f.input().schema()) {
                 return Ok(Transformed::no(p)); // (DataFusion sizes it from its columns' ranges)
             }
-            let Some(kept) = input_share(f.input(), &conds(f.predicate()))? else {
+            let conds = conds(f.predicate());
+            let nearly = conds.iter().all(|c| *c == Cond::Nearly).then_some(1.0);
+            let Some(kept) = nearly.map_or_else(|| input_share(f.input(), &conds), |all| Ok(Some(all)))? else {
                 return Ok(Transformed::no(p)); // (nothing known of its columns: DataFusion's guess stands, as before)
             };
             if self.apart && kept < 0.01 {
@@ -2548,11 +2550,18 @@ fn physical_cond(e: &Arc<dyn PhysicalExpr>) -> Cond<usize> {
         let within = Cond::Within(c, l.list().len());
         return if l.negated() { Cond::Not(vec![within]) } else { within };
     }
+    if e.downcast_ref::<datafusion::physical_expr::ScalarFunctionExpr>().is_some_and(|f| f.name() == STANDS) {
+        return Cond::Nearly;
+    }
     match e.downcast_ref::<NotExpr>() {
         Some(n) => Cond::Not(conds(n.arg())),
         None => Cond::Other,
     }
 }
+
+/// The function that leaves a changed table's old rows out of a read (`old_rows.rs`): a few of its rows, or a purge would
+/// have rewritten its files.
+pub(crate) const STANDS: &str = "stands";
 
 /// A global `min` / `max` hands the scans a filter of the rows that could still change its answer
 /// (DataFusion's `a < least so far OR b > greatest so far`), and the scans skip row groups and hot
@@ -3755,6 +3764,7 @@ enum Cond<K> {
     Within(K, usize),       // (the column is one of so many values)
     Any(Vec<Vec<Cond<K>>>), // (one of these conjunctions holds: an OR)
     Not(Vec<Cond<K>>),      // (this conjunction doesn't hold)
+    Nearly,                 // (every row but a few: `STANDS`)
     Other,
 }
 
@@ -3790,6 +3800,7 @@ fn share<K: Clone + Eq + std::hash::Hash>(facts: &impl Facts<K>, conds: &[Cond<K
             Cond::Within(k, n) => facts.distinct(k).map_or(THIRD, |d| (*n as f64 / d.max(1) as f64).min(1.0)),
             Cond::Any(sides) => 1.0 - sides.iter().map(|s| 1.0 - self::share(facts, s)).product::<f64>(),
             Cond::Not(side) => 1.0 - self::share(facts, side),
+            Cond::Nearly => 1.0,
             Cond::Other => THIRD,
         };
     }
