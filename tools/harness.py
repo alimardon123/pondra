@@ -37303,6 +37303,14 @@ def returning():
             return isinstance(got, int) and got == one_id("pb")
         check("the same prepared INSERT on a binary cursor gives an int id, the table's row for its name", binary_insert)
 
+        def prepared_by_name():
+            tags = [c.execute("INSERT INTO a BY NAME SELECT %s::int AS n, %s::text AS name", (i, f"by{i}"), prepare=True).statusmessage for i in (1, 2)]
+            back = c.execute("INSERT INTO a BY NAME SELECT %s::int AS n, %s::text AS name RETURNING name, n", (3, "by3"), prepare=True).fetchall()
+            rows = c.execute("SELECT name, n FROM a WHERE name LIKE 'by_' ORDER BY name").fetchall()
+            info["prepared INSERT ... BY NAME"] = {"tags": tags, "returned": back, "rows": rows}
+            return tags == ["INSERT 0 1"] * 2 and back == [("by3", 3)] and rows == [("by1", 1), ("by2", 2), ("by3", 3)]
+        check("a prepared INSERT ... BY NAME, with RETURNING and without, writes each column its query names", prepared_by_name)
+
         def http_return_star():
             rows = sql(A.port, "INSERT INTO a (name) VALUES ('h') RETURNING *")
             info["HTTP INSERT ... RETURNING *"] = rows
