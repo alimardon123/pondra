@@ -27,6 +27,8 @@ float each went through one that takes every form of them. Nearly every value of
    bucket's stay 16 MB, as each is a request, and so do Parquet's.
 7. **The last streams of a write are encoded on several cores** (`tier::write_until`, `running`): once fewer of them still run than there are cores, as
    a write of fewer streams than cores was from its start. A query whose rows all come out of two of its four parts has only those two to write.
+8. **What a value is written as is told by hand** (`reader/mod.rs`, `written_as`), where a file's types are inferred. The eight regexes that said it took
+   3 ms to make, in each process that reads a CSV, and ten times as long a value. A test holds the one against the others.
 
 ## What it gives
 
