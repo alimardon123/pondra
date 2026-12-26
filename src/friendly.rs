@@ -3509,8 +3509,7 @@ fn literal_texts(e: &Expr) -> Option<Vec<String>> {
 pub(crate) fn string_of(e: &Expr) -> Option<&str> { crate::untyped::quoted(e) }
 
 /// A date part as DuckDB, Snowflake and SQL Server spell it (`'day'`, `dd`, `HOURS`): its name in `date_trunc`, or
-/// None for any other expression (a column holding the part is DuckDB's, not taken). A string that isn't a part is
-/// refused by name, and so are the letters the databases read apart: `m` (DuckDB's minute, SQL Server's month), `y`
+/// None for any other expression. A string that isn't a part is refused by name, and so are the letters the databases read apart: `m` (DuckDB's minute, SQL Server's month), `y`
 /// (DuckDB's year, SQL Server's day of the year) and `w` (DuckDB's week, SQL Server's weekday).
 pub(crate) fn part_word(e: &Expr, call: &str) -> Result<Option<&'static str>> {
     let (w, word) = match e {
@@ -3520,24 +3519,10 @@ pub(crate) fn part_word(e: &Expr, call: &str) -> Result<Option<&'static str>> {
             None => return Ok(None),
         },
     };
-    let apart = |means: &str| crate::codes::coded("22023", format!("{call}: '{w}' is {means} in other databases: write the part's name (year, month, week, day, minute, …)"));
-    Ok(Some(match w.as_str() {
-        "m" => return Err(apart("DuckDB's minute and SQL Server's month")),
-        "y" => return Err(apart("DuckDB's year and SQL Server's day of the year")),
-        "w" => return Err(apart("DuckDB's week and SQL Server's weekday")),
-        "year" | "years" | "yr" | "yrs" | "yy" | "yyyy" => "year",
-        "quarter" | "quarters" | "q" | "qq" | "qtr" => "quarter",
-        "month" | "months" | "mon" | "mons" | "mm" => "month",
-        "week" | "weeks" | "wk" | "wks" | "ww" => "week",
-        "day" | "days" | "d" | "dd" | "dayofmonth" => "day",
-        "hour" | "hours" | "h" | "hh" | "hr" | "hrs" => "hour",
-        "minute" | "minutes" | "mi" | "min" | "mins" | "n" => "minute",
-        "second" | "seconds" | "s" | "ss" | "sec" | "secs" => "second",
-        "millisecond" | "milliseconds" | "ms" | "msec" | "msecs" => "millisecond",
-        "microsecond" | "microseconds" | "us" | "usec" | "usecs" | "mcs" => "microsecond",
-        _ if word => return Ok(None),
-        _ => return Err(crate::codes::coded("22023", format!("{call}: '{w}' isn't a date part here: year, quarter, month, week, day, hour, minute, second, millisecond or microsecond"))),
-    }))
+    match pondra_base::date_diff::part_named(&w, call)? {
+        None if !word => Err(pondra_base::date_diff::no_part(&w, call).into()),
+        part => Ok(part),
+    }
 }
 
 /// Whose format codes a `strftime` or `strptime` takes.
@@ -3665,36 +3650,13 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             format!("CASE WHEN {given} THEN named_struct({}) END", fields.join(", "))
         }
         ("date_diff" | "datediff", 3) => {
-            let Some(part) = part_word(a[0], name)? else { return Ok(None) };
+            let part = part_word(a[0], name)?; // (None: a column of parts)
             // (the part a bare word: Snowflake's and SQL Server's DATEDIFF, which count week boundaries, from Monday in
             // Snowflake and from Sunday in SQL Server; DuckDB's `date_diff('week', …)` counts whole weeks)
-            if part == "week" && matches!(a[0], Expr::Identifier(i) if i.quote_style.is_none()) {
+            if part == Some("week") && matches!(a[0], Expr::Identifier(i) if i.quote_style.is_none()) {
                 return Err(crate::codes::coded("22023", format!("{name}(week, a, b) counts Sundays crossed in SQL Server and Mondays in Snowflake, so it isn't guessed: date_diff('week', a, b) counts whole weeks, as DuckDB does, and date_diff('day', date_trunc('week', a), date_trunc('week', b)) / 7 the Mondays crossed")));
             }
-            let (from, to) = (&t[1], &t[2]);
-            let at = |p: &str, x: &Printed| format!("date_part('{p}', {x})");
-            let n = match part {
-                "year" => format!("{} - {}", at("year", to), at("year", from)),
-                "quarter" => format!("({} * 4 + {}) - ({} * 4 + {})", at("year", to), at("quarter", to), at("year", from), at("quarter", from)),
-                "month" => format!("({} * 12 + {}) - ({} * 12 + {})", at("year", to), at("month", to), at("year", from), at("month", from)),
-                _ => {
-                    let scale = match part {
-                        "day" | "week" => " / 86400",
-                        "hour" => " / 3600",
-                        "minute" => " / 60",
-                        "millisecond" => " * 1000",
-                        "microsecond" => " * 1000000",
-                        _ => "",
-                    };
-                    let unit = if part == "week" { "day" } else { part };
-                    let n = format!("round((date_part('epoch', date_trunc('{unit}', {to})) - date_part('epoch', date_trunc('{unit}', {from}))){scale})");
-                    match part {
-                        "week" => format!("trunc({n} / 7)"), // (whole weeks of the days between, as DuckDB counts them)
-                        _ => n,
-                    }
-                }
-            };
-            format!("CAST({n} AS BIGINT)")
+            format!("pondra_date_diff({}, {}, {})", part.map_or_else(|| t[0].to_string(), quote), t[1], t[2])
         }
         ("dateadd" | "date_add" | "timestampadd" | "timeadd", 3) => {
             let Some(part) = part_word(a[0], name)? else { return Ok(None) };
@@ -6244,19 +6206,19 @@ mod tests {
         assert_eq!(named, "CASE WHEN (s) IS NOT NULL THEN named_struct('y', coalesce(regexp_match(s, '((\\d+)-(\\d+))', 'i')[2], CASE WHEN (s) IS NOT NULL THEN '' END), 'm', coalesce(regexp_match(s, '((\\d+)-(\\d+))', 'i')[3], CASE WHEN (s) IS NOT NULL THEN '' END)) END");
         let short = call("regexp_extract(s, '(a)', ['x', 'y'])").unwrap_err().to_string();
         assert!(short.contains("the pattern has 1 groups for 2 names"), "{short}");
-        assert!(call("date_diff('week', a, b)").unwrap().starts_with("CAST(trunc(round((date_part('epoch', date_trunc('day', b))"));
-        assert_eq!(call("date_diff('day', a, b)").unwrap(), "CAST(round((date_part('epoch', date_trunc('day', b)) - date_part('epoch', date_trunc('day', a))) / 86400) AS BIGINT)");
-        assert_eq!(call("DATEDIFF(month, a, b)").unwrap(), "CAST((date_part('year', b) * 12 + date_part('month', b)) - (date_part('year', a) * 12 + date_part('month', a)) AS BIGINT)");
+        assert_eq!(call("date_diff('week', a, b)").unwrap(), "pondra_date_diff('week', a, b)");
+        assert_eq!(call("DATEDIFF(mm, a, b)").unwrap(), "pondra_date_diff('month', a, b)");
+        assert_eq!(call("date_diff('Decades', a, b)").unwrap(), "pondra_date_diff('decade', a, b)");
         assert_eq!(call("DATEADD(week, 2, ts)").unwrap(), "((ts) + CAST(2 AS BIGINT) * 7 * INTERVAL '1 day')");
         assert_eq!(call("date_add(d, INTERVAL 7 DAY)").unwrap(), "((d) + INTERVAL 7 DAY)");
         assert_eq!(call("date_sub(d, INTERVAL '1 month')").unwrap(), "((d) - INTERVAL '1 month')");
         assert_eq!(call("date_add(d, '1 day'::interval)").unwrap(), "((d) + '1 day'::INTERVAL)");
         assert_eq!(call("date_subtract(d, i)").unwrap(), "((d) - (i))");
-        // (Spark's own: its days as an INT, once; a column holding the part is left as written)
+        // (Spark's own: its days as an INT, once; the part may be a column)
         assert_eq!(call("date_add(d, 7)").unwrap(), "date_add(d, CAST(7 AS INT))");
         assert_eq!(call("date_add(d, CAST(7 AS INT))").unwrap(), "date_add(d, CAST(7 AS INT))");
         assert_eq!(call("datediff(b, a)").unwrap(), "datediff(b, a)");
-        assert_eq!(call("date_diff(unit, a, b)").unwrap(), "date_diff(unit, a, b)");
+        assert_eq!(call("date_diff(unit, a, b)").unwrap(), "pondra_date_diff(unit, a, b)");
         let m = call("date_diff('m', a, b)").unwrap_err();
         assert!(crate::codes::of(&m) == "22023" && m.to_string().contains("'m' is DuckDB's minute and SQL Server's month"), "{m:#}");
         assert!(call("DATEDIFF(y, a, b)").unwrap_err().to_string().contains("'y' is DuckDB's year and SQL Server's day of the year"));
