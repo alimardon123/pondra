@@ -57,7 +57,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           finish.rs (a grouped view's last step, applied as it is read: invariant 252) and rerun.rs (a
           view that runs its query again, by key or whole: invariant 253); held.rs (what a window holds
           counts in the query memory: invariant 414);
-          slides.rs (an aggregate that can't take a row back, over a frame whose first row moves);
+          slides.rs (an aggregate that can't take a row back, over a frame whose first row moves; sums of DOUBLEs over one);
           pairs.rs (corr, covar_samp, regr_slope and kin, over one too);
           modes.rs (the most frequent value: each value counted once for its group);
           own_order.rs (a list that sorts its own rows, beside one that has them in order);
@@ -68,7 +68,8 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           eager.rs (a grouping by a dimension's text columns groups the big table by its keys first: invariant 478);
           undrop.rs (a dropped definition kept, and UNDROP for each kind: invariant 479);
           few_groups.rs (a partial aggregate's few groups found with a table of its own: invariant 481);
-          first_rows.rs (each group's first row held before the sort that a `row_number() … = 1` reads: invariant 571);
+          first_rows.rs (each group's first row held before the sort that a `row_number() … = 1` reads, and best_rows.rs its best
+          few, that a `… <= 3` or a `rank()`'s does: invariant 571);
           first_values.rs (`first_value` and `last_value` of each group by keys packed into one number, which `arg_max` is: invariant 581);
           packed_sort.rs (a sort whose keys are packed into one number a row: invariant 573);
           collations.rs (COLLATE: taken where it names the order text has, else a notice or a refusal by name);
