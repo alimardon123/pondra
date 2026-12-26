@@ -177,8 +177,21 @@ fn place(s: &Select, key: &Expr) -> Option<usize> {
 pub(crate) fn named_within(e: &Expr) -> Option<String> {
     match bare_key(e) {
         Expr::Cast { expr, .. } => named_within(expr),
-        Expr::Subquery(q) => crate::friendly::item_name(crate::friendly::naming_select(q)?.projection.first()?).map(|(name, _)| name),
+        Expr::Subquery(q) => first_name(q),
         _ => None,
+    }
+}
+
+/// The name of `q`'s first column (`friendly::item_name`): through a `*` over one derived table too, as a query with a hidden key
+/// is written (`over_the_list`).
+fn first_name(q: &Query) -> Option<String> {
+    let s = crate::friendly::naming_select(q)?;
+    match (s.projection.first()?, &s.from[..]) {
+        (SelectItem::Wildcard(o), [TableWithJoins { relation: TableFactor::Derived { subquery, alias, .. }, joins }]) if joins.is_empty() && o.opt_rename.is_none() => {
+            let listed = alias.as_ref().and_then(|a| a.columns.first()).map(|c| ident(&c.name));
+            listed.or_else(|| first_name(subquery)).filter(|name| !crate::pg_trace::excluded(o).contains(name))
+        }
+        (item, _) => crate::friendly::item_name(item).map(|(name, _)| name),
     }
 }
 
