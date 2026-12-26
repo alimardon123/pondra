@@ -7477,7 +7477,7 @@ mod tests {
             assert_eq!(run("SELECT id FROM shop.t WHERE v = 21").await.unwrap(), "512");
             // (a row door's rows, COPY's among them: `Writer::shape`)
             let door = crate::writer::Writer::open_load(&here, theirs.clone(), "shop.t").await.map_err(anyhow::Error::from).unwrap();
-            let (batch, left_out) = door.read_sent(crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"v": 22}"#))).unwrap();
+            let (batch, left_out) = door.read_sent(&mut crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"v": 22}"#)), false).unwrap();
             let shaped = door.shape(crate::rules::Rows::Named(batch, left_out)).await.map_err(anyhow::Error::from).unwrap();
             assert_eq!(shaped.rows().column_by_name("id").unwrap().as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(0), 513, "a door's row");
             // (a table that no grant of theirs names is, to them, not there: `rights::Refusal::unseen`)
@@ -19920,10 +19920,10 @@ mod tests {
             }
             // (a door's marker into the parent: refused by name; a door's row into the child: 23503)
             let p_door = crate::writer::Writer::open_load(&app, node.clone(), "p").await.map_err(anyhow::Error::from).unwrap();
-            let (marker, _) = p_door.read_sent(crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"id": 1, "u": 1, "_deleted": true}"#))).unwrap();
+            let (marker, _) = p_door.read_sent(&mut crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"id": 1, "u": 1, "_deleted": true}"#)), false).unwrap();
             refused(p_door.shape(crate::rules::Rows::Named(marker.clone(), crate::rules::LeftOut::None)).await.map(|_| ()).map_err(anyhow::Error::from), "0A000");
             let c_door = crate::writer::Writer::open_load(&app, node.clone(), "c").await.map_err(anyhow::Error::from).unwrap();
-            let (row, _) = c_door.read_sent(crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"id": 7, "pid": 9, "pu": 9}"#))).unwrap();
+            let (row, _) = c_door.read_sent(&mut crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"id": 7, "pid": 9, "pu": 9}"#)), false).unwrap();
             let sent = match c_door.put(crate::rules::Rows::Named(row, crate::rules::LeftOut::None), door_src("door-c")).await {
                 Ok(q) => q.ack.await.map(|_| ()),
                 Err(e) => Err(anyhow::Error::from(e)),

@@ -59,3 +59,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (`smallint`, `bigint`; `numeric field overflow` for a decimal); never a quiet NULL, never Arrow's words. INSERT, a
    bulk INSERT, COPY INTO, the Postgres port's COPY, setval and a DEFAULT's check all cast through `casts::into`, and
    a new write path does too. `cargo test --lib casts:: codes::`, harness `loads`, `found`.
+654. **A row door refuses a name the table lacks, and never drops a value without a word** (`Writer::left_out`, `Writer::read_sent`,
+   ADR-177): `/append` (a node's, a page's) and DoPut answer 42703 in INSERT's words (`rules::rows::no_column`) for a column, or a
+   STRUCT's field however deep, that the table hasn't, and write nothing of the batch. They look at the table as it is now first
+   (`Writer::as_now`): a column added through another node may not be here yet. Only `ignore_unknown` leaves the name out.
+   Kafka's records and COPY INTO's JSON files leave it out, as said there.
+   `cargo test --lib a_key_with_no_column`, `a_field_a_cast_would_leave_out`; harness `alter`, `flight`, `followers`.

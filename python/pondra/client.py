@@ -881,10 +881,11 @@ class Pondra(Statements):
 
     # ------------------------------------------------------------ rows in, rows out
 
-    def append(self, table, data):
+    def append(self, table, data, ignore_unknown=False):
         """Append rows — a list of dicts, or a pandas / Polars / Arrow table — exactly once: sent
         again after a lost answer, on any node, it is recognised and not applied twice (for up to
-        the connection's `retry_secs`)."""
+        the connection's `retry_secs`). A name the table has no column for is refused, so a misspelt one
+        never loses its values; `ignore_unknown=True` leaves it out, for data with more in it than the table keeps."""
         body, ctype = _encode(data)
         _, name, made, free = self._mine()
         # (a producer's batch numbered below its last one is taken for one sent again, so appends at once (from several
@@ -897,7 +898,7 @@ class Pondra(Statements):
         own[1] += 1
         self.seq = own[1]
         try:
-            return json.loads(self._call("POST", f"/append/{table}?producer={own[0]}&seq={own[1]}", body, {"content-type": ctype}, again=True))
+            return json.loads(self._call("POST", f"/append/{table}?producer={own[0]}&seq={own[1]}{'&ignore_unknown=true' if ignore_unknown else ''}", body, {"content-type": ctype}, again=True))
         finally:
             free.append(own)
 

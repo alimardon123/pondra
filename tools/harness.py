@@ -4014,6 +4014,27 @@ def outbox():
     return f"outbox: a transaction's events reach Kafka only at COMMIT, never at ROLLBACK, both tables or neither through kill -9, a group's offset holds the log: all {len(checks)} checks pass"
 
 
+def lacked(port, q):
+    """A name the table has no column for is refused by /append (JSON, Arrow, Python's client), and nothing of its batch is written;
+    `ignore_unknown` leaves it out (ADR-177)."""
+    import pyarrow as pa
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "python"))
+    import pondra
+    db = pondra.connect(f"http://127.0.0.1:{port}")
+    q("CREATE TABLE lacks (id BIGINT, amount BIGINT, s STRUCT<a BIGINT>)")
+    typo, deep, good = {"id": 2, "amuont": 5}, {"id": 3, "s": {"a": 1, "b": 2}}, {"id": 1, "amount": 5, "s": {"a": 1}}
+    forms = {"JSON": lambda rows: rows, "Arrow": pa.Table.from_pylist}
+    said = {(form, name): _raises_text(lambda: db.append("lacks", of([good, {**good, **row}])))
+            for form, of in forms.items() for name, row in (("amuont", typo), ("b", deep))}
+    checks = {f"{form}: {name} is refused": f'column or field "{name}" of relation "lacks" does not exist' in str(e) and "ignore_unknown=true" in str(e) or e
+              for (form, name), e in said.items()}
+    checks["nothing of a refused batch is written"] = q("SELECT count(*) AS n FROM lacks")[0]["n"] == 0
+    for of in forms.values():
+        db.append("lacks", of([typo, deep]), ignore_unknown=True)
+    checks["ignore_unknown leaves the name out"] = q("SELECT id, amount, s FROM lacks ORDER BY id") == [{"id": 2}, {"id": 2}, {"id": 3, "s": {"a": 1}}, {"id": 3, "s": {"a": 1}}]
+    return checks
+
+
 def alter():
     """ALTER TABLE … ADD COLUMN under load: producers keep writing the old columns while a column
     is added; old rows (log and Parquet) read it as null, new ones carry it; keyed tables, views,
@@ -4058,6 +4079,7 @@ def alter():
         "lookup": call(A.port, "GET", "/lookup/users/1")[0].get("email") == "ann@x.io",
         "IF NOT EXISTS": again == {"table": "users", "unchanged": True},
         "a clash is refused": _raises(lambda: q("ALTER TABLE users ADD COLUMN name VARCHAR")),
+        **lacked(A.port, q),
     }
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import open_check
@@ -6341,6 +6363,8 @@ def flight():
         read_token_refused = False
     except (fl.FlightUnauthenticatedError, fl.FlightUnauthorizedError):  # (signed in, not allowed: unauthorized)
         read_token_refused = True
+    q("CREATE TABLE fewer (user VARCHAR, amount BIGINT)")
+    lacking = str(_raises_text(lambda: put(["fewer"], [batch(0)])))
     sql_ticket = fl.Ticket(json.dumps({"sql": "SELECT user, sum(amount) AS s FROM ev GROUP BY user ORDER BY user"}))
     by_user = client.do_get(sql_ticket, options=opts("r")).read_all()
     info = client.get_flight_info(fl.FlightDescriptor.for_command(json.dumps({"sql": "SELECT count(*) AS n FROM ev"})), opts("r"))
@@ -6387,6 +6411,7 @@ def flight():
         "a retried stream is applied once": len(again) == 10 and all(a["duplicate"] for a in again) and after_retry == {"n": 10000, "s": 1000 * sum(range(10))},
         "DoPut to a follower": len(via_follower) == 1 and not via_follower[0]["duplicate"],
         "a read token can't write": read_token_refused,
+        "a column the table lacks is refused, and nothing is written (ADR-177)": 'column "ts" of relation "fewer" does not exist' in lacking and q("SELECT count(*) AS n FROM fewer") == [{"n": 0}] or lacking,
         "DoGet SQL": by_user.num_rows == 10 and by_user.column_names == ["user", "s"],
         "GetFlightInfo + DoGet": info.schema.names == ["n"] and via_info == [{"n": 11000}],
         "ListFlights": "ev" in listed,
@@ -10258,6 +10283,12 @@ def followers():
     [x.kill() for x in (lead, fol)]
     checks["a node just started reads what it made through its leader: three CREATE TABLE … AS of a file, and a CREATE TABLE, its INSERT and a count"] = \
         made == [{"rows": 3000}] * 3 and plain[2] == [{"n": 2}]
+    q("CREATE TABLE widens (id BIGINT)")
+    for i in range(10):  # (a column the follower may not have heard of yet: `Writer::as_now`)
+        q(f"ALTER TABLE widens ADD COLUMN c{i} BIGINT")
+        call(A.port + 1, "POST", "/append/widens", json.dumps({"id": i, f"c{i}": 1}).encode())
+    checks["a column just added on the leader takes the rows a follower is sent for it"] = \
+        q("SELECT " + " + ".join(f"count(c{i})" for i in range(10)) + " AS n FROM widens") == [{"n": 10}]
     io = {"s3.endpoint": os.environ.get("AWS_ENDPOINT"), "s3.access-key-id": os.environ.get("AWS_ACCESS_KEY_ID"), "s3.secret-access-key": os.environ.get("AWS_SECRET_ACCESS_KEY"),
           "s3.region": os.environ.get("AWS_REGION", "auto"), "py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO"} if A.s3 else {}
     cat = load_catalog("pondra", type="rest", uri=f"http://127.0.0.1:{A.port + 1}", **io)  # (the follower)

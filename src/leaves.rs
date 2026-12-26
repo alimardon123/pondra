@@ -37,6 +37,26 @@ fn misread(from: &DataType, to: &DataType) -> bool {
     }
 }
 
+/// The first field of a STRUCT in `from`, however deep, that a cast to `to` finds no field for, and leaves out: by name where
+/// `to`'s are all there, else by position (as `towards` places them).
+pub fn left_out<'a>(from: &'a DataType, to: &DataType) -> Option<&'a str> {
+    let item = |t: &'a DataType| match t {
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) | DataType::Map(f, _) => Some(f.data_type()),
+        _ => None,
+    };
+    match (from, to) {
+        (DataType::Struct(fields), DataType::Struct(into)) => {
+            let named = into.iter().all(|t| fields.iter().any(|f| f.name() == t.name()));
+            fields.iter().enumerate().find_map(|(i, f)| match if named { into.iter().find(|t| t.name() == f.name()) } else { into.get(i) } {
+                Some(t) => left_out(f.data_type(), t.data_type()),
+                None => Some(f.name().as_str()),
+            })
+        }
+        (from, DataType::List(t) | DataType::LargeList(t) | DataType::FixedSizeList(t, _) | DataType::Map(t, _)) => left_out(item(from)?, t.data_type()),
+        _ => None,
+    }
+}
+
 /// `from` on its way to `to`: each leaf that is misread as `to` has it, the rest as it was. It is `from` where Arrow's cast
 /// reads every leaf right. A struct's fields go to the ones the cast takes them for: by name where `to`'s are all there,
 /// else by position.
@@ -326,6 +346,19 @@ mod tests {
         assert_eq!(of(texts(&[Some("soon"), Some("2024-01-05")]), true).unwrap().1.as_ref(), &Date32Array::from(vec![None, Some(19_727)]) as &dyn Array, "a TRY_CAST's");
         let wide = cast_as(&texts(&[Some("Jan 5 2024")]), &DataType::Date64, false).unwrap();
         assert_eq!(wide.as_primitive::<datafusion::arrow::datatypes::Date64Type>().value(0), 19_727 * 86_400_000);
+    }
+
+    /// The field `left_out` names is one the cast leaves out: by name, by position where the names differ, and inside a list or a map.
+    #[test]
+    fn a_field_a_cast_would_leave_out_is_named() {
+        let of = |names: &[&str]| DataType::Struct(names.iter().map(|n| Field::new(*n, DataType::Int32, true)).collect::<Vec<_>>().into());
+        let list = |t: DataType| DataType::List(Arc::new(Field::new("item", t, true)));
+        assert_eq!(left_out(&of(&["a", "b"]), &of(&["b", "a"])), None);
+        assert_eq!(left_out(&of(&["x", "a"]), &of(&["a"])), Some("x"));
+        assert_eq!(left_out(&of(&["x", "y"]), &of(&["a", "b"])), None, "by position: both have a place");
+        assert_eq!(left_out(&of(&["x", "y"]), &of(&["a"])), Some("y"), "by position: one has none");
+        assert_eq!(left_out(&list(of(&["a", "b"])), &list(of(&["a"]))), Some("b"));
+        assert_eq!(left_out(&DataType::Utf8, &of(&["a"])), None, "a text is read as the struct it writes");
     }
 
     /// A struct's fields go where the cast takes them, and a field the target doesn't have, or that reads right, is left.

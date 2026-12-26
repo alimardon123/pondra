@@ -634,15 +634,17 @@ export class Pondra extends Statements {
   }
 
   /** Append rows exactly once: sent again after a lost answer, on any node, it is recognised and
-   * not applied twice (for up to the connection's `retrySecs`). */
-  async append(table, rows) {
+   * not applied twice (for up to the connection's `retrySecs`). A name the table has no column for is refused, so
+   * a misspelt one never loses its values; `{ ignoreUnknown: true }` leaves it out, for rows with more in them than
+   * the table keeps. */
+  async append(table, rows, { ignoreUnknown = false } = {}) {
     const body = ndjson(rows); // (first: refused rows take no number)
     // (a producer's batch numbered below its last one is taken for one sent again, so appends at once, which may reach the
     // lake in any order, each have a producer of their own: the connection's, then `~2`, `~3`, …)
     const own = this.free.pop() ?? { name: ++this.named === 1 ? this.producer : `${this.producer}~${this.named}`, seq: 0 };
     this.seq = ++own.seq;
     try {
-      return await (await this.request("POST", `/append/${table}?producer=${own.name}&seq=${own.seq}`, body, "application/x-ndjson", true)).json();
+      return await (await this.request("POST", `/append/${table}?producer=${own.name}&seq=${own.seq}${ignoreUnknown ? "&ignore_unknown=true" : ""}`, body, "application/x-ndjson", true)).json();
     } finally {
       this.free.push(own);
     }

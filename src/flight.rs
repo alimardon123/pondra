@@ -834,8 +834,25 @@ fn append(app: &App, who: crate::auth::Principal, table: String, producer: Strin
             let queued = match b {
                 Ok(b) => {
                     // (the batch's rows, shaped for the table: a column it leaves out takes its DEFAULT)
-                    let given: Vec<String> = b.schema().fields().iter().map(|f| f.name().clone()).collect();
-                    let left_out = writer.left_out(&given);
+                    // (a column the table hasn't is looked for again in the table as it is now, then refused: `Writer::left_out`)
+                    let mut left_out = writer.left_out(&b.schema(), false);
+                    if left_out.as_ref().is_err_and(|e| crate::codes::of(e) == "42703") {
+                        match opened_or(&who, writer.as_now().await) {
+                            Ok(now) => writer = now,
+                            Err(e) => {
+                                let _ = acks_tx.send(Err(e)).await;
+                                break;
+                            }
+                        }
+                        left_out = writer.left_out(&b.schema(), false);
+                    }
+                    let left_out = match left_out {
+                        Ok(left_out) => left_out,
+                        Err(e) => {
+                            let _ = acks_tx.send(Err(worded(&who).status(who.scope.told(e)))).await;
+                            break;
+                        }
+                    };
                     let (seq, prev) = if producer.is_empty() { (0, None) } else { (first + i, (i > 0).then(|| first + i - 1)) };
                     writer.put_sent(b, left_out, producer.clone(), seq, prev).await.map_err(|r| match r {
                         crate::writer::Refused::Rights(e) => denied_as(&who, e),
