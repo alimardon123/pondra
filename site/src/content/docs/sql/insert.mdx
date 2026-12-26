@@ -76,7 +76,7 @@ SELECT * FROM deliveries ORDER BY item;
 ## Syntax
 
 ```sql norun
-INSERT [OR IGNORE | OR REPLACE] INTO table [AS x] [(column, …)]
+INSERT [OR IGNORE | OR REPLACE] INTO table [AS x] [(column, …) | BY NAME]
   VALUES (value, …), … | query
   [ON CONFLICT [(key)] DO NOTHING
     | DO UPDATE SET column = value [, …] [WHERE condition]]
@@ -90,6 +90,7 @@ A row with no column list gives the table's first columns in order, and the rest
 | [Rows you write out](#rows-you-write-out) | `VALUES`, with one bracket for each row. |
 | [A query](#a-query) | `INSERT … SELECT`: the rows a query gives. |
 | [Columns you name](#columns-you-name) | A list of columns. A column left out takes its default. |
+| [Columns by name](#columns-by-name) | `BY NAME` puts each column of a query in the table's column of its name. |
 | [DEFAULT](#default) | In `VALUES`, gives the column its default. |
 | [Skip a row whose key is taken](#skip-a-row-whose-key-is-taken) | `ON CONFLICT … DO NOTHING` skips the row. |
 | [Change the row that is there](#change-the-row-that-is-there) | `ON CONFLICT … DO UPDATE SET`, with `excluded` for the row you sent. |
@@ -187,6 +188,31 @@ you leave out takes its default.
     VALUES ('kiwi', 6);`}
   python={`# Only the item and count are known: the note takes its default
     db.write_table("stock", [{"item": "kiwi", "qty": 6}], mode="append")`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| jam  | 8   | ok   |
+| kiwi | 6   | new  |
+| pie  | 2   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
+```
+
+### Columns by name
+
+`BY NAME` puts each column of the query in the table's column of the same name, in whatever order they come. The table's
+other columns take their default, and a column the table lacks is refused.
+
+**When to use it:** the query gives its columns in another order than the table, or from a file whose columns move.
+
+<Ways
+  sql={`-- The count comes first here, and still lands in qty
+    INSERT INTO stock BY NAME
+    SELECT 6 AS qty, 'kiwi' AS item;`}
 />
 
 ```text
