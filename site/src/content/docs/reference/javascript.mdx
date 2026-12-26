@@ -196,7 +196,7 @@ Python and in JavaScript sends the same SQL text.
 |---|---|
 | `db.table(name)`, `db.sql(query)` | a table or a view, or a query, as a frame |
 | `db.readParquet(source, options)`, `db.readCsv`, `db.readJson`, `db.readNdjson`, `db.readDelta`, `db.readIceberg` | files as a frame, read where the node runs each time the frame runs: a path, a URL (`s3://`, `gs://`, `az://`, `https://`), a folder, a glob or a list of them. Options take Polars' names (`hasHeader`, `separator`, `hivePartitioning`, `snapshotId`) or SQL's `read_*` ones (`header`, `delim`) |
-| `await db.writeTable(name, data, { mode = "create" })` | rows into a table: a frame, a query's SQL text, or an array of row objects. `mode`: `"create"` (an error if the table is there), `"append"` or `"overwrite"`. An array's values make the new table's columns, and its rows are appended exactly once |
+| `await db.writeTable(name, data, { mode = "create" })` | rows into a table: a frame, a query's SQL text, or an array of row objects. `mode`: `"create"` (an error if the table is there), `"append"` (each column goes into the table's of its name, in any order) or `"overwrite"`. An array's values make the new table's columns, and its rows are appended exactly once |
 
 A frame's steps (`filter`, `select`, `withColumns`, `groupBy(…).agg(…)`, `join`, `sort`, `limit`,
 `unique`, …) and its sinks (`writeTable`, `writeParquet`, `toView`, `show`, `item`, `toArrow`) are

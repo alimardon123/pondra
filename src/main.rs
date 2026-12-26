@@ -7,7 +7,7 @@
 // on it. Elsewhere mimalloc.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[global_allocator]
-static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc; // (its options are built in: `.cargo/config.toml`)
+static ALLOC: pondra_platform::jemalloc::Cleared<tikv_jemallocator::Jemalloc> = pondra_platform::jemalloc::Cleared(tikv_jemallocator::Jemalloc); // (its options are built in: `.cargo/config.toml`)
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
