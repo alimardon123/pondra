@@ -1278,6 +1278,7 @@ mod tests {
     #[test]
     fn a_planned_call_knows_its_json_when_a_value_takes_the_columns_place() -> Result<()> {
         use datafusion::arrow::{datatypes::Schema, record_batch::RecordBatch};
+        use datafusion::common::ScalarValue;
         use datafusion::execution::FunctionRegistry;
         let ctx = SessionContext::new();
         register(&ctx);
@@ -1287,7 +1288,7 @@ mod tests {
             let args = if name == "to_json" { vec![args[1].clone()] } else { args.to_vec() };
             crate::checked::physical(&*ctx.state_ref().read(), ctx.udf(name)?.call(args), &DFSchema::try_from(schema.clone())?)
         };
-        let values = [("t", "{}".into()), ("doc", r#"{"a": 1}"#.into())].into();
+        let values = std::collections::HashMap::from([("t", ScalarValue::from("{}")), ("doc", ScalarValue::from(r#"{"a": 1}"#))]);
         let row = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)))?;
         for (name, answer) in [("to_json", r#"{"a": 1}"#), ("json_build_array", r#"["{}", {"a": 1}]"#), ("jsonb_build_object", r#"{"{}": {"a": 1}}"#)] {
             let e = datafusion::physical_expr_adapter::replace_columns_with_literals(call(name)?, &values)?;
