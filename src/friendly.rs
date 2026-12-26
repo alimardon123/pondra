@@ -135,9 +135,13 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             name: "friendly.locks",
             order: 4,
             words: vec!["key"],
-            marks: vec![],
+            marks: vec![
+                &["update", "limit"], &["share", "limit"], &["nowait", "limit"], &["locked", "limit"],
+                &["update", "offset"], &["share", "offset"], &["nowait", "offset"], &["locked", "offset"],
+                &["update", "fetch"], &["share", "fetch"], &["nowait", "fetch"], &["locked", "fetch"],
+            ],
             literals: true,
-            run: Run::Parse(Parse { claims: "for key", reads: &["SELECT * FROM t FOR NO KEY UPDATE", "SELECT * FROM t WHERE id = 1 FOR KEY SHARE NOWAIT"], hook: Hook::Statement(lock_words) }),
+            run: Run::Parse(Parse { claims: "for key", reads: &["SELECT * FROM t FOR NO KEY UPDATE", "SELECT * FROM t WHERE id = 1 FOR KEY SHARE NOWAIT", "DELETE FROM t WHERE id = (SELECT id FROM t ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1)"], hook: Hook::Statement(lock_words) }),
         },
         Pass {
             name: "friendly.spelled",
@@ -1663,18 +1667,58 @@ fn nothing_done(r: &Rest) -> Vec<Splice> {
 }
 
 /// Postgres's weaker row locks, `FOR NO KEY UPDATE` and `FOR KEY SHARE`, read as the `FOR UPDATE` and `FOR SHARE` generic
-/// reads: they take the same locks here (ADR-067 §3). A statement hook (`friendly.locks`).
+/// reads: they take the same locks here (ADR-067 §3). And a lock clause before the LIMIT, OFFSET or FETCH, which Postgres
+/// takes in either order (`FOR UPDATE SKIP LOCKED LIMIT 1`, as many a job queue has it), read after it, as generic does. A
+/// statement hook (`friendly.locks`).
 fn lock_words(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError>> {
     let r = Rest::of(p);
-    let mut edits = Vec::new();
-    for i in (0..r.len()).filter(|&i| r.is(i, Keyword::FOR)) {
-        if r.named(i + 1, "no") && r.named(i + 2, "key") && r.named(i + 3, "update") {
-            edits.push(r.splice(i + 1, i + 3, vec![]));
-        } else if r.named(i + 1, "key") && r.named(i + 2, "share") {
-            edits.push(r.splice(i + 1, i + 2, vec![]));
+    let (mut edits, mut i) = (Vec::new(), 0);
+    while i < r.len() {
+        // (the lock clauses that stand here in a row, as generic reads them)
+        let (mut at, mut locks, mut weaker) = (i, vec![], false);
+        while let Some((kind, end)) = lock_clause(&r, at) {
+            locks.extend([Piece::Same(at, at + 1), Piece::Same(kind, end)]);
+            weaker |= kind > at + 1;
+            at = end;
         }
+        if !locks.is_empty() {
+            let page = [Keyword::LIMIT, Keyword::OFFSET, Keyword::FETCH].iter().any(|&k| r.is(at, k));
+            let end = if page { r.level_end(at) } else { at };
+            if page {
+                locks.insert(0, Piece::Same(at, end));
+            }
+            if page || weaker {
+                edits.push(r.splice(i, end, locks));
+            }
+            at = end;
+        }
+        i = at.max(i + 1);
     }
     spliced(d, p, edits)
+}
+
+/// The lock clause at `at`: `FOR [NO KEY] UPDATE | [KEY] SHARE [OF t, …] [NOWAIT | SKIP LOCKED]`, as the place of its UPDATE
+/// or SHARE and the one after its end.
+fn lock_clause(r: &Rest, at: usize) -> Option<(usize, usize)> {
+    let kind = match r.is(at, Keyword::FOR) {
+        true if r.is(at + 1, Keyword::UPDATE) || r.is(at + 1, Keyword::SHARE) => at + 1,
+        true if r.named(at + 1, "key") && r.is(at + 2, Keyword::SHARE) => at + 2,
+        true if r.named(at + 1, "no") && r.named(at + 2, "key") && r.is(at + 3, Keyword::UPDATE) => at + 3,
+        _ => return None,
+    };
+    let mut end = kind + 1;
+    if r.is(end, Keyword::OF) {
+        end += 2;
+        while matches!(r.token(end), Token::Period | Token::Comma) {
+            end += 2;
+        }
+    }
+    if r.is(end, Keyword::NOWAIT) {
+        end += 1;
+    } else if r.is(end, Keyword::SKIP) && r.is(end + 1, Keyword::LOCKED) {
+        end += 2;
+    }
+    Some((kind, end))
 }
 
 /// DuckDB's FROM first with no SELECT and a clause of a select after its FROM list (`FROM t WHERE …`, GROUP BY, HAVING,

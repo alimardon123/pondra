@@ -109,3 +109,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    stored columns it reads (`check_by_stored`, `TableMeta::held_to`), as a name may move to another. `cargo test --lib
    a_check_kept_until_commit_meets_a_row_that_came_since`, `a_rule_rolled_back_leaves_no_trace`,
    `a_column_that_took_anothers_name_is_the_one_a_commit_looks_at`.
+646. **A read that passes over held rows answers only rows it holds, as they are under its locks** (`locks::passes_over`,
+   `Table::first_free`, `txn::lock_select`, ADR-166): the leader takes the first free of the keys the read found, in one look, and a
+   row that changed since is read again at the commit it was granted at. So of many workers each job goes to one, in the state it is
+   read in. A part of a statement that locks rows is a step before the parts that read it (`with_writes::hoisted`), and what can't be
+   locked so is refused, never read unlocked. `cargo test --lib workers_take_each_job_once`, `a_read_that_passes_over_held_rows`,
+   `a_part_that_locks_its_rows_is_a_step`; `harness.py txn`.

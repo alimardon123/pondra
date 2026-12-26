@@ -23392,11 +23392,31 @@ def waits():
     c1.execute("COMMIT")
     checks["SELECT … FOR UPDATE NOWAIT: a row another transaction holds is refused at once (55P03)"] = nowait == "55P03" and nowait_secs < 1
 
-    c2.execute("BEGIN")
-    skip_in = code(c2, "SELECT balance FROM accounts WHERE id = 19 FOR UPDATE SKIP LOCKED")
-    c2.execute("ROLLBACK")
-    skip_out = code(c2, "SELECT balance FROM accounts WHERE id = 19 FOR UPDATE SKIP LOCKED")
-    checks["SKIP LOCKED is refused by name (0A000), in a transaction and outside one"] = skip_in == "0A000" and skip_out == "0A000"
+    # SKIP LOCKED (ADR-166, invariant 646): the leader and a follower pass over a row held on the leader, and of six workers on
+    # the two nodes each job goes to one, by the statement a job queue sends.
+    c1.execute("BEGIN"); c1.execute("SELECT balance FROM accounts WHERE id = 18 FOR UPDATE")
+    skips = "SELECT id FROM accounts WHERE id IN (18, 19) ORDER BY id FOR UPDATE SKIP LOCKED"
+    passed_over = [c.execute(skips).fetchall() for c in (c2, pg(pgb))]
+    c1.execute("ROLLBACK")
+    checks["SELECT … FOR UPDATE SKIP LOCKED passes over a row another transaction holds, on the leader and through a follower"] = passed_over == [[(19,)]] * 2
+    q("CREATE TABLE jobs (id BIGINT PRIMARY KEY, state TEXT DEFAULT 'new', tries INT DEFAULT 0)")
+    q("INSERT INTO jobs (id) SELECT value FROM range(1, 121)")
+    took = []
+
+    def works(port):
+        c = pg(port)
+        while got := c.execute("WITH next AS MATERIALIZED (SELECT id FROM jobs WHERE state = %s ORDER BY id LIMIT 4 FOR UPDATE SKIP LOCKED) "
+                               "UPDATE jobs AS j SET state = 'on', tries = j.tries + 1 FROM next WHERE j.id = next.id RETURNING j.id", ("new",)).fetchall():
+            took.extend(r[0] for r in got)
+    crew = [threading.Thread(target=works, args=(port,)) for port in (pga, pgb) * 3]
+    for th in crew:
+        th.start()
+    for th in crew:
+        th.join()
+    left = q("SELECT state, tries, count(*) AS n FROM jobs GROUP BY state, tries")
+    info["jobs taken"], info["jobs left"] = len(took), left
+    checks["a queue's workers on both nodes take each of 120 jobs once (WITH … FOR UPDATE SKIP LOCKED, then UPDATE … RETURNING)"] = \
+        sorted(took) == list(range(1, 121)) and left == [{"state": "on", "tries": 1, "n": 120}]
 
     # Shared advisory locks and LISTEN/NOTIFY are Postgres's, not built here yet: a migration tool sends them first, so each is refused
     # by name (0A000, with the feature's words in the message), in a transaction of its own and outside one.

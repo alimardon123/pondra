@@ -190,6 +190,11 @@ mod dialect {
             ("SELECT * FROM (SELECT * FROM t USING SAMPLE reservoir(5 ROWS)) AS s", "SELECT * FROM (SELECT * FROM t WHERE pondra_sample('reservoir(5 ROWS)')) AS s"),
             ("SELECT * FROM t FOR NO KEY UPDATE", "SELECT * FROM t FOR UPDATE"),
             ("SELECT * FROM t WHERE id = 1 for key share nowait", "SELECT * FROM t WHERE id = 1 FOR SHARE NOWAIT"),
+            // (a lock clause before the page, as Postgres takes it too: at the end, in a subquery, over a schema's table, each of two)
+            ("SELECT * FROM t ORDER BY id FOR UPDATE LIMIT 1", "SELECT * FROM t ORDER BY id LIMIT 1 FOR UPDATE"),
+            ("DELETE FROM t WHERE id = (SELECT id FROM t ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING *", "DELETE FROM t WHERE id = (SELECT id FROM t ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *"),
+            ("SELECT * FROM t FOR NO KEY UPDATE OF t NOWAIT OFFSET 1 ROW FETCH FIRST ROW ONLY", "SELECT * FROM t OFFSET 1 ROW FETCH FIRST ROW ONLY FOR UPDATE OF t NOWAIT"),
+            ("SELECT * FROM t FOR SHARE NOWAIT FOR KEY SHARE LIMIT 2", "SELECT * FROM t LIMIT 2 FOR SHARE NOWAIT FOR SHARE"),
             ("FROM t WHERE x > 1", "SELECT * FROM t WHERE x > 1"),
             ("FROM t GROUP BY g HAVING count(*) > 1 ORDER BY g", "SELECT * FROM t GROUP BY g HAVING count(*) > 1 ORDER BY g"),
             ("SELECT * FROM (FROM t WHERE x > 1) AS s, (FROM u QUALIFY 1 = 1) AS v", "SELECT * FROM (SELECT * FROM t WHERE x > 1) AS s, (SELECT * FROM u QUALIFY 1 = 1) AS v"),
@@ -711,7 +716,6 @@ mod passes {
             [
                 (Phase::Refuse, "kept.refused"),
                 (Phase::Refuse, "dialect_stmts.refused"),
-                (Phase::Refuse, "dialect_stmts.skip_locked"),
                 (Phase::Refuse, "pattern.refused"),
                 (Phase::Refuse, "create.toast"),
                 (Phase::Text, "friendly.text"),
