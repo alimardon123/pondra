@@ -209,12 +209,12 @@ pub(crate) fn parse_expr(sql: &str) -> Result<Expr> {
 pub(crate) fn parse_query(sql: &str) -> Result<ast::Query> { Ok(*crate::parsed::query(sql)?) }
 
 /// A query that may start with FROM (DuckDB's `FROM t`, alone or as a subquery, a CTE or a view's, an INSERT's rows
-/// (`INSERT INTO t [(a, b)] FROM u`) or a side of a UNION, INTERSECT or EXCEPT). One it misses is planned with no
+/// (`INSERT INTO t [(a, b) | BY NAME] FROM u`) or a side of a UNION, INTERSECT or EXCEPT). One it misses is planned with no
 /// columns, so an INSERT's rows were all NULL (12-01: `INSERT INTO t FROM (SELECT 2 AS id)` wrote a row of NULLs).
 pub(crate) static FROM_FIRST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     crate::text::look(concat!(
         r#"(?is)(?:^|[(;]|\bas|\b(?:union|intersect|except)(?:\s+(?:all|distinct))?"#,
-        r#"|\binsert\s+(?:or\s+\w+\s+)?into\s+(?:"(?:[^"]|"")+"|[\w$-]+)(?:\s*\.\s*(?:"(?:[^"]|"")+"|[\w$-]+))*(?:\s*\([^()]*\))?)"#,
+        r#"|\binsert\s+(?:or\s+\w+\s+)?into\s+(?:"(?:[^"]|"")+"|[\w$-]+)(?:\s*\.\s*(?:"(?:[^"]|"")+"|[\w$-]+))*(?:\s+as\s+(?:"(?:[^"]|"")+"|\w+))?(?:\s*\([^()]*\)|\s+by\s+(?:name|position))?)"#,
         r"\s*(?:(?:--[^\n]*\n|/\*.*?\*/)\s*)*from\b"
     ))
 });
