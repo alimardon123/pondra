@@ -292,7 +292,8 @@ async function client(url, tlsUrl, dir) {
     const sent = (await db.sql("SELECT CAST($n AS VARCHAR) AS n, CAST($i AS VARCHAR) AS i, $b = X'00ff' AS b", { n: NaN, i: -Infinity, b: new Uint8Array([0, 255]) }))[0];
     await db.append("js_big", [{ id: 9007199254740995n, v: 4 }]);
     const appended = await db.sql("SELECT CAST(id AS VARCHAR) AS id FROM js_big WHERE v = 4");
-    const nan = await db.append("js_big", [{ id: 4, v: NaN }]).then(() => "appended", (e) => e.message);
+    await db.writeTable("js_bare", [{ id: 1, v: NaN, b: new Uint8Array([0, 255]) }, { id: 2, v: -Infinity, b: Buffer.from("a") }, { id: 3, v: 0.5, b: null }]);
+    const bare = (await db.sql("SELECT CAST(v AS VARCHAR) AS v, encode(b, 'hex') AS b FROM js_bare ORDER BY id")).map((r) => [r.v, r.b ?? null]);
     // (mixed ids, some past 2^53 as text: BIGINT when they fit 64 bits, DECIMAL(38, 0) when they don't; read back by their type and exact text)
     await db.writeTable("js_mix_big", [{ id: 3 }, { id: "9007199254740993" }, { id: "9007199254740992" }]);
     await db.writeTable("js_mix_dec", [{ id: 7 }, { id: "9007199254740993" }, { id: 2n ** 70n }]);
@@ -303,7 +304,7 @@ async function client(url, tlsUrl, dir) {
       mixed[t] = { type, ids: mixIds };
     }
     mixed.fraction = await db.writeTable("js_mix_no", [{ id: 1 }, { id: 1.5 }, { id: "9007199254740993" }]).then(() => "written", (e) => e.message);
-    return { ids, inner, byText, byBigInt, lookup, liveFirst, watched, sent, appended, nan, mixed };
+    return { ids, inner, byText, byBigInt, lookup, liveFirst, watched, sent, appended, bare, mixed };
   });
 
   await check("viewTemporary", async () => {

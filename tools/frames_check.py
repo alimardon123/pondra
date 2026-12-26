@@ -24,12 +24,13 @@
 
   frames_check.py [--only name,…] [--port 8830]      (pondra.spark vs PySpark: spark_check.py)
 """
-import argparse, contextlib, datetime as dt, io, json, math, os, random, shutil, subprocess, sys, tempfile, time
+import argparse, contextlib, datetime as dt, decimal, io, ipaddress, json, math, os, random, shutil, subprocess, sys, tempfile, time, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "python"))
 os.environ.setdefault("PONDRA_BIN", os.path.join(HERE, "..", "target", "release", "pondra"))
 
+import numpy as np
 import pandas as pd
 import polars as pl
 import pyarrow as pa
@@ -658,7 +659,7 @@ def literals(con):
     """A Python value as SQL, as a frame's `lit` and as a `$name` parameter (ADR-023): an aware datetime keeps its offset,
     bytes, numpy scalars and arrays, enums, UUIDs, paths, times and NULL-like pandas values are what they stand for, and
     a value with no SQL form is refused by name."""
-    import enum, numpy as np, pathlib, uuid
+    import enum, pathlib
 
     class E(str, enum.Enum):
         A = "x"
@@ -745,6 +746,32 @@ def addresses(con):
     return checks
 
 
+def appends(con):
+    """Rows as Python has them go in by `append` and come back the same: what JSON has no spelling for too (a date, a decimal,
+    bytes, NaN), in a list and a struct as well."""
+    hour = dt.timezone(dt.timedelta(hours=2))
+    types = "d DATE, t TIMESTAMP, z TIMESTAMPTZ, h TIME, n DECIMAL(9, 2), u UUID, b BYTEA, i INTERVAL, a INET, f DOUBLE, l DATE[], s STRUCT(x DECIMAL(9, 2), y DOUBLE)"
+    row = {"d": dt.date(2024, 1, 2), "t": dt.datetime(2024, 1, 2, 3, 4, 5, 6), "z": dt.datetime(2024, 1, 2, 3, 4, tzinfo=hour), "h": dt.time(3, 4, 5, 6),
+           "n": decimal.Decimal("1.50"), "u": uuid.UUID(int=7), "b": b"\x01\xff", "i": dt.timedelta(days=1, microseconds=5), "a": ipaddress.ip_address("::1"),
+           "f": math.inf, "l": [dt.date(2024, 1, 2), None], "s": {"x": decimal.Decimal("2.50"), "y": -math.inf}}
+    want = {**row, "u": str(row["u"]), "a": "::1"}
+    con.sql(f"CREATE TABLE appended ({types})")
+    con.append("appended", [row, {"f": math.nan}, {"d": None, "f": np.float64(0.5)}])
+    del want["i"]
+    rows = con.sql("SELECT * EXCLUDE (i), i = INTERVAL '1 day 5 microseconds' AS i FROM appended").rows()
+    first = next(r for r in rows if r["d"])
+    checks = {f"appended and read back: {k}": first[k] == v for k, v in {**want, "i": True}.items()}
+    checks["NaN and a NumPy number too"] = sorted(str(r["f"]) for r in rows if not r["d"]) == ["0.5", "nan"]
+    con.append("appended", con.sql("SELECT * EXCLUDE (i) FROM appended").rows())
+    checks["a table's rows() go in as they came"] = con.sql("SELECT count(*) AS n, count(DISTINCT z) AS z, count(DISTINCT f) AS f FROM appended").rows() == [{"n": 6, "z": 1, "f": 3}]
+    try:
+        con.append("appended", [{"d": object()}])
+        checks["a value no row can hold is refused by its type"] = False
+    except TypeError as e:
+        checks["a value no row can hold is refused by its type"] = "(object)" in str(e)
+    return checks
+
+
 def times():
     """Dates and times as Python's (`pondra.values`, by NumPy) are pyarrow's own, whatever the zone, the fold and the year."""
     from pondra.values import dicts, pylist
@@ -825,6 +852,9 @@ def main():
         shown = addresses(con)
         print(json.dumps({"addresses": shown}), flush=True)
         kept.update(shown)
+        added = appends(con)
+        print(json.dumps({"appends": added}), flush=True)
+        kept.update(added)
         timed = times()
         print(json.dumps({"times": timed}), flush=True)
         kept.update(timed)

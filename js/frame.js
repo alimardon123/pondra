@@ -57,7 +57,8 @@ function timestampText(d) {
   return `${iso.slice(0, 10)} ${iso.slice(11, 19)}${ms === "000" ? "" : `.${ms}000`}`;
 }
 
-const isBytes = (v) => v instanceof Uint8Array || v instanceof ArrayBuffer;
+export const isBytes = (v) => v instanceof Uint8Array || v instanceof ArrayBuffer;
+export const hex = (bytes) => Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
 
 /** A JavaScript value as a SQL literal. A whole number is an integer (write `.cast("DOUBLE")` for a
  * double); a fraction is a double, as frame.py writes Python floats. */
@@ -69,7 +70,7 @@ export function literal(v) {
   if (typeof v === "string") return `'${v.replaceAll("'", "''")}'`;
   if (v instanceof Date) return `TIMESTAMP '${timestampText(v)}'`;
   if (Array.isArray(v)) return `[${v.map((x) => literal(x)).join(", ")}]`;
-  if (isBytes(v)) return `X'${Array.from(new Uint8Array(v), (b) => b.toString(16).padStart(2, "0")).join("")}'`;
+  if (isBytes(v)) return `X'${hex(v)}'`;
   throw new TypeError(`${typeof v} isn't a SQL value here: use numbers, text, true or false, Dates, bytes, arrays or null`);
 }
 

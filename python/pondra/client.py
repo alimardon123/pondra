@@ -2,8 +2,11 @@
 beside it (`_child`). Queries become frames (`frame.py`); writes, scripts and procedures run at once."""
 import atexit
 import base64, contextlib
+import datetime
+import decimal
 import importlib.util
 import io
+import ipaddress
 import itertools
 import json
 import math
@@ -1512,9 +1515,42 @@ def _param(v):
     return {"sql": _literal(v)} if type(plain) is t else _param(plain)  # (the type, not `is`: a longdouble's item() is a new longdouble)
 
 
+def _json_value(v):
+    """What JSON has no spelling for, as `/append` reads it: a date, a time, a decimal, a UUID or an address as its text, bytes in
+    hexadecimal, an interval in microseconds, a set as a list, and a numpy scalar, an Enum or pandas' NA as `_plain` has them."""
+    plain = _plain(v)
+    if type(plain) is not type(v):
+        return plain
+    if isinstance(v, (datetime.date, datetime.time)):
+        return v.isoformat()
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        return bytes(v).hex()
+    if isinstance(v, datetime.timedelta):
+        return f"{v // datetime.timedelta(microseconds=1)} microseconds"
+    if isinstance(v, (decimal.Decimal, uuid.UUID, ipaddress.IPv4Address, ipaddress.IPv6Address)):
+        return str(v)
+    if isinstance(v, (set, frozenset)):
+        return list(v)
+    raise TypeError(f"append: {v!r} ({type(v).__name__}) is no value of a row")
+
+
+def _json_numbers(v):
+    """`v` with the floats JSON has no spelling for (NaN, the infinities) as their text."""
+    if isinstance(v, float) and not math.isfinite(v):
+        return str(v)
+    if isinstance(v, dict):
+        return {k: _json_numbers(x) for k, x in v.items()}
+    return [_json_numbers(x) for x in v] if isinstance(v, (list, tuple)) else v
+
+
 def _encode(data):
     if isinstance(data, (list, tuple)):
-        return "".join(json.dumps(r) + "\n" for r in data).encode(), "application/x-ndjson"
+        text = json.JSONEncoder(default=_json_value, allow_nan=False).encode
+        try:
+            rows = [text(r) for r in data]
+        except ValueError:
+            rows = [text(_json_numbers(r)) for r in data]
+        return "\n".join(rows).encode(), "application/x-ndjson"
     import pyarrow as pa
     data = _arrow(data)
     buf = io.BytesIO()

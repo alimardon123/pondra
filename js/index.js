@@ -15,7 +15,7 @@
 //   const top = db.table("events").filter(col("amount").gt(100)).groupBy("user").agg(col("amount").sum());
 //   for (const row of await top) …                       // a frame: a query, run when awaited (frame.js)
 import { NO_BODY, plainBody } from "./body.js";
-import { Frame, cellCondition, fromJson, isPlain, literal, quote, requestJson, scan, tableName } from "./frame.js";
+import { Frame, cellCondition, fromJson, hex, isBytes, isPlain, literal, quote, requestJson, scan, tableName } from "./frame.js";
 import { Statements } from "./statements.js";
 
 export { Expr, Frame, Merge, all, coalesce, col, concat, concatStr, count, first, fn, last, len, lit, max, mean, median, min, nUnique, sqlExpr, sum, when } from "./frame.js";
@@ -186,30 +186,31 @@ const dollar = (body) => {
 };
 
 // Rows as NDJSON. A Date goes as its UTC time without a zone, the text a TIMESTAMP reads (JSON's own
-// form would end in Z, which a TIMESTAMP has no place for).
+// form would end in Z, which a TIMESTAMP has no place for), and what JSON has no form for as the text `/append` reads exactly
+// into the column (src/json_rows.rs): a BigInt's digits, `NaN` and `Infinity`, bytes in hexadecimal.
 const ndjson = (rows) => rows.map((r) => JSON.stringify(r, function (k, v) {
-  if (typeof v === "bigint") return String(v); // (`/append` reads a number's text exactly into BIGINT and DECIMAL columns: src/json_rows.rs)
-  if (typeof v === "number" && !Number.isFinite(v)) throw new Error(`${k}: ${v} has no JSON form (NaN and the infinities are not sent)`);
-  return this[k] instanceof Date ? this[k].toISOString().replace("T", " ").replace("Z", "") : v;
+  const given = this[k]; // (as it was given: a Date and a Buffer have a JSON form of their own)
+  if (typeof v === "bigint" || (typeof v === "number" && !Number.isFinite(v))) return String(v);
+  if (isBytes(given)) return hex(given);
+  return given instanceof Date ? given.toISOString().replace("T", " ").replace("Z", "") : v;
 })).join("\n") + "\n";
 
 /** The SQL type of a column from its values: whole numbers BIGINT (DECIMAL past 64 bits), fractions and mixed numbers DOUBLE,
- * text VARCHAR, true and false BOOLEAN, dates TIMESTAMP. Nulls say nothing; a column of nothing is text. */
+ * text VARCHAR, true and false BOOLEAN, dates TIMESTAMP, bytes BYTEA. Nulls say nothing; a column of nothing is text. */
 function typeOfColumn(name, values) {
   const types = new Set();
   const big = []; // the whole numbers a Number can't hold: BigInts, and those that came as text, as an answer gives them
   let texts = false;
   for (const v of values) {
     if (v === null || v === undefined) continue;
-    if (typeof v === "number" && !Number.isFinite(v)) throw new Error(`${name}: ${v} has no JSON form (NaN and the infinities are not sent)`);
     if (typeof v === "string" && /^-?[1-9]\d{15,}$/.test(v) && !Number.isSafeInteger(Number(v))) {
       texts = true;
       big.push(BigInt(v));
       continue;
     }
-    const t = typeof v === "boolean" ? "BOOLEAN" : typeof v === "string" ? "VARCHAR" : v instanceof Date ? "TIMESTAMP"
+    const t = typeof v === "boolean" ? "BOOLEAN" : typeof v === "string" ? "VARCHAR" : v instanceof Date ? "TIMESTAMP" : isBytes(v) ? "BYTEA"
       : typeof v === "bigint" ? "BIGINT" : typeof v === "number" ? (Number.isSafeInteger(v) ? "BIGINT" : "DOUBLE") : null;
-    if (!t) throw new Error(`${name}: ${typeof v} values have no column type here (write text, numbers, booleans or dates)`);
+    if (!t) throw new Error(`${name}: ${typeof v} values have no column type here (write text, numbers, booleans, dates or bytes)`);
     if (typeof v === "bigint") big.push(v);
     types.add(t);
   }
