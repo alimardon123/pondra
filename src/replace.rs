@@ -596,7 +596,7 @@ pub(crate) async fn replaceable(lake: &Lake, name: &str) -> Result<()> {
         }
     }
     table_only(lake, name, "replaced").await?;
-    ensure!(!crate::sys::hidden(name), "{name} is written by Pondra alone");
+    ensure!(!crate::sys::hidden(name), crate::codes::coded("42809", format!("{name} is written by Pondra alone")));
     no_followers(lake, name, "they keep rows derived from what it holds").await
 }
 

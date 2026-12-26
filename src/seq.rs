@@ -196,7 +196,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                     return Ok(j!({"sequence": name, "exists": true}));
                 }
                 ensure!(replace, "relation \"{name}\" already exists (CREATE OR REPLACE SEQUENCE, or IF NOT EXISTS)");
-                ensure!(s.owned.is_none(), "sequence {name} numbers {}: it goes with its table", s.owned.unwrap_or_default());
+                ensure!(s.owned.is_none(), crate::codes::coded("42809", format!("sequence {name} numbers {}: it goes with its table", s.owned.unwrap_or_default())));
             }
             ensure!(!relation(lake, &name).await?, "relation \"{name}\" already exists: a table or view has the name");
             submit(lake, Op::Make { name: name.clone(), declared, owned: None }).await?;
@@ -208,9 +208,9 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                 return Ok(skipping(&name));
             };
             if let Some(to) = rename {
-                ensure!(s.owned.is_none(), "sequence {name} numbers {}: it is named with its table", s.owned.unwrap_or_default());
+                ensure!(s.owned.is_none(), crate::codes::coded("42809", format!("sequence {name} numbers {}: it is named with its table", s.owned.unwrap_or_default())));
                 if let Some((t, c)) = used_by(lake, &name).await? {
-                    bail!("cannot rename sequence {name}: {t}.{c} takes its DEFAULT from it by name");
+                    bail!(crate::codes::coded("2BP01", format!("cannot rename sequence {name}: {t}.{c} takes its DEFAULT from it by name")));
                 }
                 let to = crate::ddl::new_name(lake, &to).await?;
                 ensure!(!relation(lake, &to).await? && lake.cat.get::<Sequence>(&key(&to)).await?.is_none(), "relation \"{to}\" already exists");
@@ -221,7 +221,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             let all = [s.declared.clone(), declared.clone()].concat();
             let shape = shape(&all)?;
             if let Some(Some(n)) = restart {
-                ensure!((shape.min..=shape.max).contains(&n), "RESTART value ({n}) must be between MINVALUE ({}) and MAXVALUE ({})", shape.min, shape.max);
+                ensure!((shape.min..=shape.max).contains(&n), crate::codes::coded("22023", format!("RESTART value ({n}) must be between MINVALUE ({}) and MAXVALUE ({})", shape.min, shape.max)));
             }
             submit(lake, Op::Alter { name: name.clone(), declared, restart }).await?;
             Ok(j!({"sequence": name, "altered": true}))
@@ -231,9 +231,9 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             for n in names {
                 match there(lake, &n).await? {
                     Some((name, s)) => {
-                        ensure!(s.owned.is_none(), "sequence {name} numbers {}: it goes with its table (DROP TABLE … PURGE)", s.owned.unwrap_or_default());
+                        ensure!(s.owned.is_none(), crate::codes::coded("2BP01", format!("sequence {name} numbers {}: it goes with its table (DROP TABLE … PURGE)", s.owned.unwrap_or_default())));
                         if let Some((t, c)) = used_by(lake, &name).await? {
-                            bail!("cannot drop sequence {name}: {t}.{c} takes its DEFAULT from it");
+                            bail!(crate::codes::coded("2BP01", format!("cannot drop sequence {name}: {t}.{c} takes its DEFAULT from it")));
                         }
                         submit(lake, Op::Drop { name: name.clone() }).await?;
                         dropped.push(name);
@@ -761,7 +761,7 @@ pub fn put(expr: &str, taken: &mut HashMap<String, std::collections::VecDeque<i6
 
 /// The sequences a default names are there: a table isn't made over a missing one.
 pub async fn named_exist(lake: &Lake, expr: &str) -> Result<()> {
-    ensure!(!regex::Regex::new(r"(?i)\bsetval\s*\(").expect("a regex").is_match(expr), "DEFAULT {expr}: a default may take a sequence's next value, not set it");
+    ensure!(!regex::Regex::new(r"(?i)\bsetval\s*\(").expect("a regex").is_match(expr), crate::codes::coded("0A000", format!("DEFAULT {expr}: a default may take a sequence's next value, not set it")));
     for name in named(expr) {
         ours(lake, &name).await?;
     }

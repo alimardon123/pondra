@@ -59,7 +59,7 @@ counted twice. Give it a list of rows.
     await db.append("orders", [{ id: 6, item: "tea", qty: 1, amount: 3.5 }]);
     ```
   </TabItem>
-  <TabItem label="Shell">
+  <TabItem label="CLI">
     ```bash
     curl -s -X POST "http://localhost:8080/append/orders?producer=shop-1&seq=1" \
       -H 'content-type: application/x-ndjson' \

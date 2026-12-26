@@ -13,7 +13,7 @@ Use a view where you would otherwise run the same query again and again.
 
 Every form keeps a view the same way, since they all run the same core: a node on a server or in a cluster, a node in
 your program (`pondra.connect("lake")` in Python, `connect("lake")` in JavaScript, or a lake in memory), and a
-[page in the browser](/pondra/guides/browser/#a-page). A node in your program, or a kept page, keeps its views from the
+[page in the browser](/pondra/guides/browser/#send-it-sql). A node in your program, or a kept page, keeps its views from the
 change after it is opened again.
 
 `EMIT FINAL` keeps each time window once it is over, instead of its running total: see
@@ -370,7 +370,7 @@ deletes. `changes` adds every `UPDATE` and `DELETE`, each row with its `_change_
     await feed.return();
     ```
   </TabItem>
-  <TabItem label="Shell">
+  <TabItem label="CLI">
     ```bash norun
     curl -N "localhost:8080/watch/clicks"                 # new rows, as they commit (NDJSON)
     curl -N "localhost:8080/watch/clicks?changes=true"    # every change

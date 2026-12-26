@@ -199,22 +199,23 @@ fn ttl(e: &ast::Expr) -> Result<String> {
 /// '1 hour', '90 minutes', '1 day 12 hours', '2 weeks': in seconds. Months and years vary in
 /// length, so they are refused.
 pub(crate) fn seconds(text: &str) -> Result<u64> {
+    let wrong = || crate::codes::coded("22007", format!("an interval such as '1 hour', '30 minutes' or '7 days', not {text:?}"));
     let words: Vec<String> = text.to_lowercase().split_whitespace().map(String::from).collect();
-    ensure!(!words.is_empty() && words.len() % 2 == 0, "an interval such as '1 hour', '30 minutes' or '7 days', not {text:?}");
+    ensure!(!words.is_empty() && words.len() % 2 == 0, wrong());
     let mut total = 0u64;
     for pair in words.chunks(2) {
-        let n: u64 = pair[0].parse().map_err(|_| anyhow::anyhow!("an interval such as '1 hour', not {text:?}"))?;
+        let n: u64 = pair[0].parse().map_err(|_| wrong())?;
         let unit = match pair[1].trim_end_matches('s') {
             "second" | "sec" => 1,
             "minute" | "min" => 60,
             "hour" => 3600,
             "day" => 86_400,
             "week" => 604_800,
-            u => bail!("an interval in seconds, minutes, hours, days or weeks, not {u:?} ({text:?})"),
+            u => bail!(crate::codes::coded("22007", format!("an interval in seconds, minutes, hours, days or weeks, not {u:?} ({text:?})"))),
         };
-        total += n * unit;
+        total = n.checked_mul(unit).and_then(|s| total.checked_add(s)).ok_or_else(|| crate::codes::coded("22015", format!("{text:?} is too long an interval")))?;
     }
-    ensure!(total > 0, "an interval of at least a second, not {text:?}");
+    ensure!(total > 0, crate::codes::coded("22023", format!("an interval of at least a second, not {text:?}")));
     Ok(total)
 }
 

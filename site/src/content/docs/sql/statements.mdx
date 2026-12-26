@@ -766,7 +766,7 @@ USING (SELECT 4 AS id, 'di' AS name, 'pro' AS plan UNION ALL SELECT 2, 'bo', 'fr
 ON t.id = s.id
 WHEN MATCHED THEN UPDATE SET plan = s.plan
 WHEN NOT MATCHED THEN INSERT (id, name, plan) VALUES (s.id, s.name, s.plan);
-MERGE INTO users USING (SELECT 'pro' AS plan, 5 AS id, 'eve' AS name) AS s USING (id)
+MERGE INTO users USING (SELECT 'pro' AS plan, 7 AS id, 'eve' AS name) AS s USING (id)
 WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *;
 INSERT INTO users BY NAME SELECT 'free' AS plan, 6 AS id;
 INSERT INTO users VALUES (4, 'dee', 'free') ON CONFLICT (id) DO NOTHING;

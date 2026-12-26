@@ -81,7 +81,7 @@ fn parse(mut w: Words) -> Result<crate::users::Change> {
         }
         _ => {
             let if_not_exists = w.is("if") && { w.expect("not")?; w.expect("exists")?; true };
-            ensure!(!(replace && if_not_exists), "CREATE OR REPLACE … IF NOT EXISTS: one or the other");
+            ensure!(!(replace && if_not_exists), crate::codes::coded("42601", "CREATE OR REPLACE … IF NOT EXISTS: one or the other"));
             let name = named(&w.name()?)?;
             ensure!(w.sym('('), "CREATE IDENTITY PROVIDER {name} (ISSUER 'https://…', CLIENT_ID '…')");
             let mut given: HashMap<String, Vec<String>> = HashMap::new();
@@ -133,9 +133,9 @@ fn made(mut given: HashMap<String, Vec<String>>) -> Result<Provider> {
             Some(_) => bail!("{} takes one value", k.to_uppercase()),
         }
     };
-    let issuer = one("issuer")?.context("an identity provider needs its ISSUER, as its tokens name it: ISSUER 'https://acme.okta.com'")?;
+    let issuer = one("issuer")?.ok_or_else(|| crate::codes::coded("22023", "an identity provider needs its ISSUER, as its tokens name it: ISSUER 'https://acme.okta.com'"))?;
     ensure!(reachable(&issuer) && !issuer.contains(['?', '#']), "ISSUER {issuer}: an https:// address (http:// only on this machine), as the provider's tokens name it");
-    let client_id = one("client_id")?.filter(|c| !c.is_empty()).context("an identity provider needs the CLIENT_ID of Pondra's app there")?;
+    let client_id = one("client_id")?.filter(|c| !c.is_empty()).ok_or_else(|| crate::codes::coded("22023", "an identity provider needs the CLIENT_ID of Pondra's app there"))?;
     let secret = one("secret")?.map(|s| named(&s.to_lowercase())).transpose()?;
     let user_claim = one("user_claim")?.unwrap_or_else(|| "email".into());
     let roles_claim = one("roles_claim")?;
@@ -194,7 +194,8 @@ pub async fn create(lake: &Lake, name: String, p: Provider, replace: bool, if_no
     if let Some(s) = &p.secret {
         ensure!(lake.cat.get::<Value>(&format!("e/{s}")).await?.is_some(), "no secret {s} (CREATE SECRET {s} (TYPE generic, CLIENT_SECRET '…'))");
     }
-    let found = fetch(&p.issuer).await.with_context(|| format!("identity provider {name}: its issuer {} was asked for its keys", p.issuer))?;
+    let asked = |e: anyhow::Error| crate::codes::or("58030", e.context(format!("identity provider {name}: its issuer {} was asked for its keys", p.issuer)));
+    let found = fetch(&p.issuer).await.map_err(asked)?;
     let keys = found.1.len();
     let open = !crate::users::signed(lake).await && !crate::users::any(lake).await; // (a lake served with tokens is marked: invariant 379)
     let mut puts = vec![(provider_key(&name), json(&p))];
@@ -461,7 +462,7 @@ pub(crate) async fn discovery(issuer: &str) -> Result<Value> {
 /// document must name the issuer exactly as its tokens do).
 async fn fetch(issuer: &str) -> Result<(Value, Vec<Jwk>)> {
     let doc = get_json(&format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'))).await?;
-    ensure!(doc["issuer"].as_str() == Some(issuer), "its discovery document names issuer {}, not {issuer} (its tokens must name the issuer the document does)", doc["issuer"]);
+    ensure!(doc["issuer"].as_str() == Some(issuer), crate::codes::coded("22023", format!("its discovery document names issuer {}, not {issuer} (its tokens must name the issuer the document does)", doc["issuer"])));
     let uri = doc["jwks_uri"].as_str().context("its discovery document has no jwks_uri")?;
     let keys = jwks(&get_json(uri).await?);
     ensure!(!keys.is_empty(), "{uri} has no RSA or EC key for signatures");

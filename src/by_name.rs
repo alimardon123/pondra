@@ -163,7 +163,7 @@ impl Listed {
         crate::friendly::made_twice(rows)?; // (a name given twice goes to no one column)
         let probe = self.asks.over(format!("SELECT * FROM ({}) AS __by_name LIMIT 0", crate::text::print(&**rows)));
         if let Some(cols) = self.asks.ask(|| Ask::Columns(probe)) {
-            ensure!(!cols.is_empty(), "INSERT … BY NAME: the query has no columns to match by name");
+            ensure!(!cols.is_empty(), crate::codes::coded("42703", "INSERT … BY NAME: the query has no columns to match by name"));
             i.columns = cols.iter().map(|c| ObjectName::from(exact(&c.name))).collect();
             self.any = true;
         }
@@ -216,7 +216,9 @@ fn pairs(by: By, ours: &[String], theirs: &[String], table: &Option<Ident>, sour
     match by {
         By::Name => Ok(theirs.iter().map(|c| (c.clone(), c.clone())).collect()), // (one the table hasn't is refused by its name, as any list's)
         By::All => {
-            if let Some(c) = ours.iter().find(|c| !theirs.contains(c)) {
+            // (one spelled in other letters is found where the database's names ignore case, by the pass after this one, and refused by its
+            // name where they don't)
+            if let Some(c) = ours.iter().find(|c| !theirs.iter().any(|t| t.to_lowercase() == c.to_lowercase())) {
                 let said = format!("MERGE … SET * and INSERT * write every column of {table}, and {} has no column {c}: UPDATE BY NAME and INSERT BY NAME write those it has", source.value);
                 return Err(crate::codes::coded("42703", said));
             }

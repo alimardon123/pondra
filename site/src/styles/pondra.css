@@ -1,5 +1,5 @@
-/* The site's look: Starlight's, in the brand's fonts and colours (brand/: ADR-032), with calmer
-   headings, the three tabs in the header (components/Tabs.astro) and the home page's parts. */
+/* The site's look: Starlight's, in the brand's fonts and colours (brand/: ADR-032), with each
+   page a sheet on a tinted frame, the tabs in the header (components/Tabs.astro) and the home page's parts. */
 
 @font-face {
   font-family: 'Geist';
@@ -14,75 +14,193 @@
   font-display: swap;
 }
 
-/* The accent, from brand/colors.css, in dark (Starlight's first) and light. */
+/* The colours: the accent from brand/colors.css, and greys with a little of its green, in dark
+   (Starlight's first) and light. `--site-frame` is the tint a page's sheet lies on. */
 :root {
   --sl-color-accent-low: var(--pondra-accent-soft-dark);
   --sl-color-accent: var(--pondra-accent-dark);
   --sl-color-accent-high: var(--pondra-accent-strong-dark);
-  --sl-font: 'Geist', var(--sl-font-system);
-  --sl-font-mono: 'Geist Mono', var(--sl-font-system-mono);
-  --sl-content-width: 48rem;
-  --sl-line-height: 1.7;
-  --sl-text-h1: 2.25rem;
-  --sl-text-h2: 1.6rem;
-  --sl-text-h3: 1.25rem;
-  --sl-text-h4: 1.075rem;
-}
-@media (min-width: 72rem) {
-  :root { --sl-text-h1: 2.6rem; --sl-text-h2: 1.75rem; --sl-text-h3: 1.3rem; }
+  --sl-color-white: #E4EEEB;
+  --sl-color-gray-1: #D5E1DD;
+  --sl-color-gray-2: #C6D3CF;
+  --sl-color-gray-3: #9DB0AA;
+  --sl-color-gray-4: #5E726B;
+  --sl-color-gray-5: #2F403A;
+  --sl-color-gray-6: #1A2723;
+  --sl-color-black: #0B1311;
+  --site-frame: #12201C;
+  --site-line: #1F2D29;
+  --site-code: #0F1A17;
+  --sl-color-bg-inline-code: #1A2723;
+  --sl-color-text: var(--sl-color-gray-1);
 }
 :root[data-theme='light'] {
   --sl-color-accent-low: var(--pondra-accent-soft);
   --sl-color-accent: var(--pondra-accent);
   --sl-color-accent-high: var(--pondra-accent-strong);
+  --sl-color-white: #0F1F1B;
+  --sl-color-gray-1: #1A2C27;
+  --sl-color-gray-2: #2C403A;
+  --sl-color-gray-3: #50625D;
+  --sl-color-gray-4: #7F918B;
+  --sl-color-gray-5: #C4D5CF;
+  --sl-color-gray-6: #E8F0ED;
+  --sl-color-gray-7: #F1F6F4;
+  --sl-color-black: #FCFDFD;
+  --site-frame: #F1F6F4;
+  --site-line: #DCE7E3;
+  --site-code: #F6FAF9;
+  --sl-color-bg-inline-code: #EAF2EF;
+}
+:root, :root[data-theme='light'] {
+  --sl-color-bg-nav: var(--site-frame);
+  --sl-color-bg-sidebar: var(--site-frame);
+  --sl-color-hairline: var(--site-line);
+  --sl-color-hairline-light: var(--site-line);
+  --sl-color-hairline-shade: transparent;
+}
+
+/* Sizes. One scale of corners: a sheet 16px, a block in it 14px, what you press 10px. */
+:root {
+  --sl-font: 'Geist', var(--sl-font-system);
+  --sl-font-mono: 'Geist Mono', var(--sl-font-system-mono);
+  --sl-nav-height: 4.25rem;
+  --sl-sidebar-width: 17.5rem;
+  --sl-content-width: 50rem;
+  --sl-line-height: 1.65;
+  --sl-text-h1: 2.125rem;
+  --sl-text-h2: 1.625rem;
+  --sl-text-h3: 1.25rem;
+  --sl-text-h4: 1.075rem;
+  --site-edge: max(0px, (100vw - 95rem) / 2); /* (the page stops growing here, and sits in the middle) */
+  --site-gap: 0.75rem;
+  --site-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+@media (min-width: 50rem) { :root { --site-gap: 1.5rem; } }
+@media (min-width: 72rem) { :root { --sl-text-h1: 2.75rem; } }
+
+/* Every page but the first is a sheet on the tinted frame, with the header and the menu on the frame. */
+html:not([data-has-sidebar]) .page > .header { background: var(--sl-color-black); }
+[data-has-sidebar] body { background: var(--site-frame); }
+.page > .header { border: 0; }
+[data-has-sidebar] .main-pane { background: var(--sl-color-black); border-radius: 1rem; box-shadow: 0 0 0 1px var(--site-line); }
+[data-has-sidebar] .main-frame { padding-inline: var(--site-gap); padding-bottom: var(--site-gap); }
+[data-has-sidebar] .content-panel { padding-inline: 1.25rem; }
+[data-has-sidebar] .content-panel + .content-panel { border: 0; padding-top: 0; }
+@media (min-width: 50rem) {
+  .page > .header { padding-inline: calc(var(--site-edge) + 1.75rem); }
+  [data-has-sidebar] .sidebar-pane { inset-inline-start: var(--site-edge); border: 0; scrollbar-width: thin; scrollbar-gutter: auto; }
+  [data-has-sidebar] .main-frame { padding-inline: calc(var(--site-edge) + var(--sl-sidebar-width)) calc(var(--site-edge) + var(--site-gap)); }
+  [data-has-sidebar] .content-panel { padding-inline: 3rem; }
+  [data-has-sidebar] .content-panel:first-child { padding-top: 3rem; }
+}
+@media (min-width: 72rem) {
+  [data-has-sidebar] .main-frame > .lg\:sl-flex { background: var(--sl-color-black); border-radius: 1rem; box-shadow: 0 0 0 1px var(--site-line); min-height: calc(100dvh - var(--sl-nav-height) - var(--site-gap)); }
+  [data-has-sidebar] .main-pane { background: none; box-shadow: none; flex: 1; width: auto; min-width: 0; --sl-content-margin-inline: auto; }
+  [data-has-sidebar] .right-sidebar-container { width: 14rem; flex: none; }
+  [data-has-sidebar] .right-sidebar { position: sticky; top: var(--sl-nav-height); height: auto; max-height: calc(100dvh - var(--sl-nav-height)); padding-top: 2.5rem; border: 0; }
+  .right-sidebar-panel .sl-container { width: auto; max-width: none; }
 }
 
 /* Headings: tighter, so a page reads as one column of text rather than a stack of banners. */
-.sl-markdown-content :is(h1, h2, h3, h4) { letter-spacing: -0.015em; font-weight: 650; }
-.sl-markdown-content h2 { margin-top: 2.5rem; padding-top: 0.25rem; }
-.sl-markdown-content h3 { margin-top: 1.75rem; }
-h1#_top { letter-spacing: -0.025em; font-weight: 700; }
+.sl-markdown-content :is(h1, h2, h3, h4) { letter-spacing: -0.025em; font-weight: 600; text-wrap: balance; }
+.sl-markdown-content h2 { margin-top: 3.25rem; }
+.sl-markdown-content h3 { margin-top: 2.25rem; }
+h1#_top { letter-spacing: -0.04em; font-weight: 600; line-height: 1.08; text-wrap: balance; }
 
 /* The mark beside the title: a little closer than Starlight's gap. */
 .site-title { gap: 0.55rem; }
 .site-title img { height: 1.75rem; width: auto; }
 
-/* The three tabs. */
+/* The site's tabs, in the header. */
 .site-tabs { display: flex; gap: 0.25rem; align-items: center; }
 .site-tabs a {
-  color: var(--sl-color-gray-2);
-  text-decoration: none;
-  font-size: var(--sl-text-sm);
-  font-weight: 550;
-  padding: 0.4rem 0.75rem;
-  border-radius: 999px;
-}
-.site-tabs a:hover { color: var(--sl-color-white); background: var(--sl-color-gray-6); }
-.site-tabs a[aria-current='page'] { color: var(--sl-color-accent-high); background: var(--sl-color-accent-low); }
-.sidebar-tabs .site-tabs { padding-bottom: 0.75rem; margin-bottom: 0.5rem; border-bottom: 1px solid var(--sl-color-hairline); }
-
-/* The sidebar: groups named in small capitals, links a touch quieter until chosen. */
-.sidebar-content .group-label .large {
-  font-size: 0.72rem;
-  text-transform: uppercase;
-  letter-spacing: 0.07em;
-  font-weight: 650;
   color: var(--sl-color-gray-3);
+  text-decoration: none;
+  font-size: 0.95rem;
+  font-weight: 500;
+  padding: 0.45rem 0.8rem;
+  border-radius: 0.625rem;
+  transition: background 0.2s, color 0.2s;
 }
+.site-tabs a:hover { color: var(--sl-color-white); background: color-mix(in srgb, var(--sl-color-accent) 8%, transparent); }
+.site-tabs a[aria-current='page'] { color: var(--sl-color-accent-high); background: var(--sl-color-accent-low); }
+.sidebar-tabs .site-tabs { padding-bottom: 0.75rem; margin-bottom: 0.5rem; border-bottom: 1px solid var(--site-line); }
+
+/* The menu: a group is a row you open, its pages hang from a thin line. */
+.sidebar-content { padding-top: 0.75rem; }
+.sidebar-content summary { padding: 0.5rem 0.65rem; border-radius: 0.625rem; }
+.sidebar-content summary:hover { background: color-mix(in srgb, var(--sl-color-accent) 7%, transparent); }
+.sidebar-content .group-label .large { font-size: 0.95rem; font-weight: 500; color: var(--sl-color-white); }
+.sidebar-content .caret { color: var(--sl-color-gray-3); font-size: 1rem !important; }
+.sidebar-content .top-level > li + li { margin-top: 0.15rem; }
+.sidebar-content ul ul { margin-block: 0.15rem 0.6rem; }
+.sidebar-content ul ul li { margin-inline-start: 1rem; }
+.sidebar-content a { padding: 0.4rem 0.65rem; border-radius: 0.5rem; font-size: 0.9rem; color: var(--sl-color-gray-3); }
+.sidebar-content a.large { font-weight: 500; font-size: 0.95rem; color: var(--sl-color-white); }
+.sidebar-content a:hover { color: var(--sl-color-white); }
 .sidebar-content a[aria-current='page'],
 .sidebar-content a[aria-current='page']:is(:hover, :focus) {
   background: var(--sl-color-accent-low);
   color: var(--sl-color-accent-high);
-  font-weight: 600;
+  font-weight: 500;
 }
 
-/* Cards and link cards: rounder, lifted on hover. */
-.card, .sl-link-card { border-radius: 0.75rem; }
-.sl-link-card:hover { box-shadow: 0 2px 10px rgb(0 0 0 / 0.06); }
+/* Code: one quiet block, its kind above it (ec.config.mjs), and an answer tinted instead. */
+.expressive-code { margin-block: 1.4rem; }
+.expressive-code .frame { background: var(--site-code); border-radius: 0.875rem; box-shadow: 0 0 0 1px var(--site-line); overflow: hidden; }
+.expressive-code .frame pre { background: none; }
+.expressive-code [data-kind]::before {
+  content: attr(data-kind);
+  display: block;
+  padding: 1rem 1.5rem 0;
+  margin-bottom: -0.35rem;
+  font: 500 0.8125rem/1.2 var(--__sl-font);
+  color: var(--sl-color-gray-3);
+}
+.expressive-code [data-answer] { background: var(--sl-color-accent-low); box-shadow: none; }
+.expressive-code .copy button { opacity: 1; background: none; }
+.expressive-code .copy button:is(:hover, :focus-visible) { background: var(--sl-color-accent-low); }
+.expressive-code [data-answer] .copy { opacity: 0; transition: opacity 0.2s; }
+.expressive-code [data-answer]:is(:hover, :focus-within) .copy { opacity: 1; }
+.expressive-code .copy button div { opacity: 0; }
+.sl-markdown-content .expressive-code:has([data-kind]) + .expressive-code:has([data-answer]) { margin-top: -0.65rem; }
+
+/* The switch between the APIs: choosing one changes every example, on every page. */
+starlight-tabs .tablist-wrapper [role='tablist'] { gap: 0.15rem; border: 0; padding: 0.25rem; width: max-content; background: var(--site-frame); border-radius: 0.8rem; box-shadow: inset 0 0 0 1px var(--site-line); }
+starlight-tabs .tablist-wrapper { scrollbar-width: none; }
+starlight-tabs .tab { margin: 0; }
+starlight-tabs .tab > [role='tab'] { border: 0; box-shadow: none; padding: 0.4rem 0.9rem; border-radius: 0.6rem; font-size: 0.925rem; color: var(--sl-color-gray-3); transition: background 0.2s, color 0.2s; }
+starlight-tabs .tab > [role='tab']:hover { color: var(--sl-color-white); }
+starlight-tabs .tab > [role='tab'][aria-selected='true'] { background: var(--sl-color-black); color: var(--sl-color-accent-high); font-weight: 500; box-shadow: 0 0 0 1px var(--site-line); }
+starlight-tabs > [role='tabpanel'] { margin-top: 0.75rem; }
+starlight-tabs > [role='tabpanel'] > .expressive-code:first-child { margin-top: 0; }
+
+/* What is on this page, and the pages before and after. */
+.right-sidebar-panel h2 { font-size: 0.9rem; font-weight: 500; }
+.right-sidebar-panel li a { border-radius: 0; border-inline-start: 2px solid var(--site-line); padding-block: 0.3rem; font-size: 0.875rem; }
+.right-sidebar-panel li a[aria-current='true'] { border-color: var(--sl-color-accent); color: var(--sl-color-white); }
+.pagination-links a { border: 0; border-radius: 0.875rem; box-shadow: 0 0 0 1px var(--site-line); transition: background 0.2s; }
+.pagination-links a:hover { background: var(--sl-color-accent-low); }
+.pagination-links .link-title { font-size: 1.05rem; font-weight: 500; }
+
+/* Notes, cards and link cards: tinted, never boxed twice. */
+.starlight-aside { border: 0; border-radius: 0.875rem; padding: 1.1rem 1.4rem; }
+.starlight-aside--note, .starlight-aside--tip { background: var(--site-frame); }
+.starlight-aside--caution { background: color-mix(in srgb, var(--sl-color-orange-low) 45%, var(--sl-color-black)); }
+.starlight-aside--danger { background: color-mix(in srgb, var(--sl-color-red-low) 45%, var(--sl-color-black)); }
+.starlight-aside__title { font-size: 1rem; }
+.starlight-aside--note .starlight-aside__title, .starlight-aside--tip .starlight-aside__title { color: var(--sl-color-accent-high); }
+.card, .sl-link-card { border: 0; border-radius: 0.875rem; background: var(--site-frame); box-shadow: none; }
+.sl-link-card:hover { background: var(--sl-color-accent-low); }
+
+.sl-markdown-content :not(pre) > code { border-radius: 0.375rem; }
+.sl-markdown-content a code { color: var(--sl-color-accent-high); }
 
 /* Tables: quiet header, numbers lined up. */
 .sl-markdown-content table { font-variant-numeric: tabular-nums; }
-.sl-markdown-content th { font-weight: 600; }
+.sl-markdown-content :is(th, td) { border-bottom-color: var(--site-line); }
+.sl-markdown-content th { font-weight: 500; color: var(--sl-color-gray-3); }
 
 /* The home page. */
 .hero { padding-block: 3rem 2rem; }
@@ -127,9 +245,11 @@ h1#_top { letter-spacing: -0.025em; font-weight: 700; }
 .feature-index { display: grid; gap: 1.25rem 1.5rem; grid-template-columns: 1fr; margin: 1.5rem 0 2.5rem; }
 @media (min-width: 40rem) { .feature-index { grid-template-columns: repeat(2, 1fr); } }
 @media (min-width: 72rem) { .feature-index { grid-template-columns: repeat(3, 1fr); } }
-.feature-index section { border: 1px solid var(--sl-color-gray-5); border-radius: 0.75rem; padding: 0.9rem 1rem; }
+.feature-index section { background: var(--site-frame); border-radius: 0.875rem; padding: 0.9rem 1rem; }
 .feature-index .group { display: block; font-weight: 650; color: var(--sl-color-white); text-decoration: none; margin-bottom: 0.4rem; }
 .feature-index .group:hover { color: var(--sl-color-accent-high); }
 .feature-index ul { list-style: none; margin: 0; padding: 0; font-size: var(--sl-text-sm); line-height: 1.55; }
 .feature-index li a { color: var(--sl-color-gray-2); text-decoration: none; }
 .feature-index li a:hover { color: var(--sl-color-accent-high); text-decoration: underline; }
+
+@media (prefers-reduced-motion: reduce) { *, ::before, ::after { transition: none !important; } }
