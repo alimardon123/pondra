@@ -213,6 +213,8 @@ def misc_check(report, tmp):
         ("write_append", [{"id": 7, "name": "bo", "score": 0.25, "ok": False, "at": "2026-09-02T00:00:00"}, {"id": 9, "name": "cy", "score": 1.0, "ok": True}],
          "writeTable append: one more row"),
         ("write_frame", [r for r in everything if r["v"] > 2], "writeTable of a frame (readParquet, filtered): its rows"),
+        ("write_by_name", [{"id": 1, "qty": 100, "note": "none"}], "writeTable append of a frame: each column in the table's of its name"),
+        ("write_overwrite_fails", [{"why": "refused", "kept": 3}], "writeTable overwrite of a frame that fails: the old table as it was"),
     ]
     for key, want, text in rows_back:
         got_rows = got.get(key)
