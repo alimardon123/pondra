@@ -26,9 +26,13 @@ use datafusion::physical_plan::spill::SpillManager;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::{ChildrenPropertiesMode, EmptyRecordBatchStream, ExecutionPlan, ExecutionPlanProperties, ReplaceChildrenOptions};
-use futures::future::{BoxFuture, FutureExt, Shared};
+use futures::future::{BoxFuture, FutureExt};
 use futures::{StreamExt, TryStreamExt};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, TryLockError};
+use std::task::{Context, Poll, Wake, Waker};
 
 /// Puts it in every nested loop join.
 #[derive(Debug)]
@@ -60,8 +64,72 @@ impl Runs for Nested {
     fn metrics(&self) -> Option<MetricsSet> { self.0.known()?.join.metrics() }
 }
 
-/// What every partition of a step waits for, worked out once: it goes on where the partition that asked first goes away.
-pub(crate) struct ForAll<T>(OnceLock<Shared<BoxFuture<'static, Result<T, Arc<DataFusionError>>>>>);
+/// What every partition of a step waits for, worked out once. Whoever asks runs it on, where no other is doing so, and all
+/// are woken as it can go on: one that goes away halfway leaves it to the others, and one that stays but is never asked
+/// again holds up none of them. (A hash join's build side is one: its future stays in the plan when the join is dropped
+/// before it is built. `futures`' own `Shared` isn't enough: who asks while another runs the work, and after the work was
+/// woken, is told by nobody once that other goes away.)
+pub(crate) struct ForAll<T>(OnceLock<Arc<Work<T>>>);
+
+struct Work<T> {
+    run: Mutex<Option<BoxFuture<'static, Result<T>>>>, // (none once it is done)
+    done: OnceLock<Result<T, Arc<DataFusionError>>>,
+    waiting: Arc<Waiting>,
+}
+
+/// Who waits for the work: what it wakes. (Apart from the work, which holds its own waker: it would never be let go.)
+#[derive(Default)]
+struct Waiting {
+    wakers: Mutex<Vec<Waker>>,
+    woken: AtomicBool, // (since it was last run)
+}
+
+impl Waiting {
+    fn wake_all(&self) {
+        let all = std::mem::take(&mut *self.wakers.lock().unwrap_or_else(PoisonError::into_inner));
+        all.into_iter().for_each(Waker::wake);
+    }
+}
+
+impl Wake for Waiting {
+    fn wake(self: Arc<Self>) {
+        self.woken.store(true, SeqCst);
+        self.wake_all();
+    }
+}
+
+impl<T: Clone> Work<T> {
+    fn poll(&self, cx: &mut Context) -> Poll<Result<T>> {
+        let done = || self.done.get().map(|r| Poll::Ready(r.clone().map_err(DataFusionError::Shared)));
+        if let Some(done) = done() {
+            return done;
+        }
+        // (it waits before it looks: whoever runs the work now wakes who waits once it stops)
+        let mut wakers = self.waiting.wakers.lock().unwrap_or_else(PoisonError::into_inner);
+        if !wakers.iter().any(|w| w.will_wake(cx.waker())) {
+            wakers.push(cx.waker().clone());
+        }
+        drop(wakers);
+        let run = match self.run.try_lock() {
+            Ok(run) => Some(run),
+            Err(TryLockError::Poisoned(run)) => Some(run.into_inner()), // (it panicked: so does whoever asks for it again)
+            Err(TryLockError::WouldBlock) => None,
+        };
+        if let Some(mut run) = run {
+            self.waiting.woken.store(false, SeqCst);
+            if let Some(Poll::Ready(gave)) = run.as_mut().map(|work| work.as_mut().poll(&mut Context::from_waker(&self.waiting.clone().into()))) {
+                let _ = self.done.set(gave.map_err(Arc::new));
+                *run = None;
+                self.waiting.woken.store(true, SeqCst);
+            }
+            drop(run);
+            if self.waiting.woken.load(SeqCst) {
+                self.waiting.wake_all();
+            }
+        }
+        done().unwrap_or(Poll::Pending)
+    }
+}
 
 impl<T> Default for ForAll<T> {
     fn default() -> Self { ForAll(OnceLock::new()) }
@@ -72,12 +140,12 @@ impl<T> std::fmt::Debug for ForAll<T> {
 }
 
 impl<T: Clone + Send + Sync + 'static> ForAll<T> {
-    pub(crate) fn get(&self, work: impl FnOnce() -> BoxFuture<'static, Result<T>>) -> impl std::future::Future<Output = Result<T>> + Send + 'static {
-        let known = self.0.get_or_init(|| work().map(|r| r.map_err(Arc::new)).boxed().shared()).clone();
-        known.map(|r| r.map_err(DataFusionError::Shared))
+    pub(crate) fn get(&self, work: impl FnOnce() -> BoxFuture<'static, Result<T>>) -> impl Future<Output = Result<T>> + Send + 'static {
+        let work = self.0.get_or_init(|| Arc::new(Work { run: Mutex::new(Some(work())), done: OnceLock::new(), waiting: Arc::default() })).clone();
+        std::future::poll_fn(move |cx| work.poll(cx))
     }
 
-    pub(crate) fn known(&self) -> Option<&T> { self.0.get()?.peek()?.as_ref().ok() }
+    pub(crate) fn known(&self) -> Option<&T> { self.0.get()?.done.get()?.as_ref().ok() }
 }
 
 /// The join over the rows read.
@@ -197,6 +265,40 @@ mod tests {
     use datafusion::physical_plan::{collect, displayable};
     use datafusion::prelude::{SessionConfig, SessionContext};
     use std::sync::Arc;
+
+    /// Who asks for the work while another runs it is woken when the work was woken in between, though that other, woken
+    /// too, never asks again (a task dropped just then); and once the work is done, all have what it gave.
+    #[test]
+    fn one_who_asks_while_another_runs_it_is_woken() {
+        use super::*;
+        use std::sync::atomic::AtomicUsize;
+        #[derive(Default)]
+        struct Told(AtomicUsize);
+        impl Wake for Told {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, SeqCst);
+            }
+        }
+        let asks = |told: &Arc<Told>, of: &mut (dyn Future<Output = Result<i32>> + Unpin)| Pin::new(of).poll(&mut Context::from_waker(&told.clone().into()));
+        let (all, second) = (Arc::new(ForAll::<i32>::default()), Arc::new(Told::default()));
+        let (within, told) = (all.clone(), second.clone());
+        let mut runs = 0;
+        let work = std::future::poll_fn(move |cx| {
+            runs += 1;
+            if runs == 2 {
+                return Poll::Ready(Ok(7));
+            }
+            cx.waker().wake_by_ref();
+            assert!(asks(&told, &mut within.get(|| unreachable!("asked for once"))).is_pending(), "the first runs it");
+            Poll::Pending
+        });
+        let first = Arc::new(Told::default());
+        assert!(asks(&first, &mut all.get(|| work.boxed())).is_pending());
+        assert_eq!((first.0.load(SeqCst), second.0.load(SeqCst)), (1, 1), "both are told that it can go on");
+        for told in [&second, &first] {
+            assert!(matches!(asks(told, &mut all.get(|| unreachable!("asked for once"))), Poll::Ready(Ok(7))));
+        }
+    }
 
     async fn asked(ctx: &SessionContext, sql: &str) -> (String, String, usize) {
         let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
