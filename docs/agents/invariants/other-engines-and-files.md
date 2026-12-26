@@ -185,3 +185,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    answers from that one entry; `outside::publish_named` purges a torn table before its next version. `stamps::stamp` moves what
    torn versions changed to the purge's commit, so no history lists one. `harness.py every_table` ("a change never read half"),
    `a_torn_table_is_handed_out_whole`, `a_torn_table_tells_its_whole_version_and_its_purge_tells_its_own`.
+629. **A short way through a CSV gives what the long one gives** (ADR-158, the changed `arrow-csv`): `reader/plain.rs` splits only
+   whole records with the right number of fields and leaves any other to `csv_core` from its first byte, and `reader/values.rs`
+   reads only the plain spelling of a value and leaves any other, and every refusal, to `arrow_cast`. A new spelling there comes
+   with its comparison against the parser. A field is a `Span` of the record's data, cut at ASCII marks, and the data stays UTF-8
+   when doubled quotes are taken out, since a field is read unchecked. The crate's tests `test_plain_records_are_what_csv_core_reads`,
+   `a_plain_date_is_what_the_parser_reads` and those beside it (run as `docs/agents/raise-datafusion.md` says).
