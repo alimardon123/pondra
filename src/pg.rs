@@ -2497,6 +2497,9 @@ impl Copy {
         if !crate::text::first_word(sql).get(..4).is_some_and(|w| w.eq_ignore_ascii_case("copy")) {
             return None;
         }
+        if crate::text::begins(&crate::text::first_words(&crate::text::uncommented(sql), 2), &["COPY", "INTO"]) {
+            return None; // (`COPY INTO t FROM 's3://…'`: files to a table, likewise)
+        }
         if matches!(crate::ext::copy(sql), Ok(crate::write::Stmt::CopyTo(..))) {
             return None; // (`COPY … TO 's3://…'`: files anywhere, the statement every door runs: ADR-026)
         }

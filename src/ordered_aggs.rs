@@ -12,7 +12,8 @@ use crate::optimize::{any_exec, execs_up, wants, Looks, PhysicalLooks};
 use datafusion::arrow::datatypes::{DataType, FieldRef, Schema};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult};
-use datafusion::common::{Column, Result, ScalarValue};
+use datafusion::common::{Column, DFSchema, Result, ScalarValue};
+use datafusion::functions::core::named_struct;
 use datafusion::functions_aggregate::array_agg::ArrayAgg;
 use datafusion::functions_nested::{extract::array_element_udf, sort::array_sort_udf, string::array_to_string_udf};
 use datafusion::logical_expr::expr::AggregateFunction;
@@ -79,11 +80,15 @@ impl AggregateUDFImpl for Lists {
 /// asks for the rows in its order and can do nothing else, so two of them in one SELECT, each in its own, were refused
 /// (12-24), and it keeps each group's values one by one: 26 s of CPU for 3 M rows in 950,000 groups, and the list takes half a
 /// second. Alone and with no GROUP BY it stays: it holds `n` rows of all, and the list every one.
+///
+/// And `json_group_array(x ORDER BY y)`, `json_group_object(k, v ORDER BY y)` and Spark's `collect_list(x)` over rows in an order
+/// (`kept_order`) are written from the list: they can't be turned round (`reverse_expr`), and DataFusion sorts no rows for such
+/// an aggregate, nor says so (55.1, 12-26).
 #[derive(Debug)]
 pub struct OverLists;
 
 impl Looks for OverLists {
-    fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool { unsorted(e).is_some() || nth(e).is_some() }
+    fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool { unsorted(e).is_some() || nth(e).is_some() || in_turn(e).is_some() }
 }
 
 impl AnalyzerRule for OverLists {
@@ -113,6 +118,38 @@ fn nth(e: &Expr) -> Option<&AggregateFunction> {
     (f.func.name() == "nth_value" && !f.params.order_by.is_empty() && place()).then_some(f)
 }
 
+/// The function of `e`, one that takes its rows in the order it says and is written from their list.
+fn in_turn(e: &Expr) -> Option<&AggregateFunction> {
+    let Expr::AggregateFunction(f) = e else { return None };
+    (matches!(f.func.name(), "json_group_array" | "json_group_object" | "collect_list") && !f.params.order_by.is_empty() && !f.params.distinct).then_some(f)
+}
+
+/// `f`, an `in_turn` whose answer is of type `to`, as the list it is written from and what is written of `list`.
+fn from_rows(mut f: AggregateFunction, list: Expr, rows: &DFSchema, to: &DataType) -> Result<(AggregateFunction, Expr)> {
+    let json = |e: &Expr| -> Result<bool> { Ok(crate::pg_json_make::is_json_field(&*e.to_field(rows)?.1)) };
+    let args = &mut f.params.args;
+    let above = match f.func.name() {
+        "json_group_array" => crate::duck_json::of_list(list, false, json(&args[0])?),
+        "json_group_object" => {
+            let of_json = json(&args[1])?;
+            *args = vec![named_struct().call([lit("k"), args.remove(0), lit("v"), args.remove(0)].into())];
+            crate::duck_json::of_list(list, true, of_json)
+        }
+        // (Spark's leaves a NULL out, and of no rows is an empty list)
+        _ => {
+            let held = args[0].clone().is_not_null();
+            f.params.filter = Some(Box::new(match f.params.filter.take() {
+                Some(asked) => asked.and(held),
+                None => held,
+            }));
+            let list = cast(list, to.clone());
+            when(list.clone().is_not_null(), list).otherwise(lit(ScalarValue::new_default(to)?))?
+        }
+    };
+    f.func = Arc::new(lists());
+    Ok((f, above))
+}
+
 /// Whether Arrow sorts values of `field` as SQL does: not a JSONB, whose text is what is held, an interval, or a value of several.
 fn plain(field: &FieldRef) -> bool {
     let t = field.data_type();
@@ -129,6 +166,15 @@ fn over_lists(mut a: Aggregate) -> Result<Transformed<LogicalPlan>> {
     let mut any = false;
     for (i, e) in a.aggr_expr.iter_mut().enumerate() {
         let written = crate::kept_order::unnamed(e);
+        if let Some(f) = in_turn(written) {
+            let (of, field) = was.qualified_field(groups + i);
+            let name = format!("__pondra_list_{i}");
+            let (f, over) = from_rows(f.clone(), Expr::Column(Column::from_name(&name)), &rows, field.data_type())?;
+            above[groups + i] = over.alias_qualified(of.cloned(), field.name());
+            *e = Expr::AggregateFunction(f).alias(&name);
+            any = true;
+            continue;
+        }
         let (mut f, item) = match (unsorted(written), nth(written)) {
             (Some(f), _) if plain(&f.params.args[0].to_field(&rows)?.1) => (f.clone(), false),
             (_, Some(f)) if items => (f.clone(), true),

@@ -12,7 +12,6 @@ use datafusion::arrow::buffer::BooleanBuffer;
 use datafusion::arrow::compute::kernels::cmp::{eq, lt_eq};
 use datafusion::arrow::compute::{cast, interleave_record_batch, lexsort_to_indices, nullif, take_record_batch, SortColumn, SortOptions};
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
-use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::logical_expr::Operator;
 use crate::file_formats::{BlockIndex, Stored};
 use datafusion::scalar::ScalarValue;
@@ -533,8 +532,9 @@ impl Point {
             crate::answer::schema(&columns)
         };
         let (schema, read) = (schema_of(&shown)?, schema_of(&reads)?);
-        // (an INET and the like are marked as their type, so the answer shows its text; `read` stays as the row is read)
-        let schema = crate::column_types::parsing(schema, |n| shown.iter().position(|s| s == n).and_then(|i| meta.held_of(&names[i])));
+        // (a column of a column type's is marked as one, as a plan's is: an INET shows as its text, Arrow says a uuid's type; `read` stays as
+        // the row is read)
+        let schema = crate::column_types::typed(schema, |n| shown.iter().position(|s| s == n).and_then(|i| meta.held_of(&names[i])));
         let place = place_in(&table, &meta);
         let places = names.iter().map(|n| place(n)).collect();
         let p = Point { table, meta, names, shown, gives: Gives::Columns, asked, order, limit: None, offset: None, schema, read, rest: Default::default(), places, uses: Default::default() };
@@ -2241,7 +2241,7 @@ async fn rows_at(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, fo
 
 /// A file where it is, read through the store DataFusion uses for it.
 fn stored(lake: &Lake, f: &DataFile) -> Result<Stored> {
-    let url = ListingTableUrl::parse(lake.full(&f.path))?;
+    let url = crate::scan::listed(&lake.full(&f.path))?;
     Ok(Stored { store: lake.object_store(&url)?, path: url.prefix().clone(), bytes: f.bytes })
 }
 

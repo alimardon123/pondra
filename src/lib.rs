@@ -22,6 +22,7 @@ pub use pondra_base::clock;
 pub use pondra_base::node_state;
 pub use pondra_base::registry;
 pub use pondra_base::settings;
+use pondra_base::store_says;
 pub use pondra_base::lists;
 pub mod fsum;
 pub mod fvar;
@@ -147,6 +148,7 @@ mod matcher;
 mod pattern;
 mod lateral;
 mod unnest_deep;
+mod dotted_keys; // (`payload.userId`: a key read by a dot kept as it is written, before a name is folded)
 mod folded; // (a name written without quotes read in lower case, before a pass compares it)
 mod using; // (the one column a join by names makes, `USING (k)`: the front's pass)
 mod scopes; // (the walk of a statement's scopes, a query at a time: `Scopes`, which `using` implements)
@@ -249,15 +251,19 @@ mod same_names;
 mod apart;
 mod late_rows;
 mod eager;
+mod from_last; // (a top-N's first batch from its last row, where the newest came last)
+mod page_first; // (a page of a LEFT JOIN's rows, taken before the join)
 mod morsels;
 mod median;
 mod nested_rows; // (the side a nested loop join holds is read once, in memory or on disk)
 mod reuse;
 mod named_once;
+mod stays; // (the conditions that don't go below a step)
 use pondra_catalog::bounds;
 use pondra_catalog::data_file;
 use pondra_catalog::scan;
 use pondra_catalog::narrow;
+use pondra_catalog::lanes;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a page reads with it from step 4i-3)
 mod reach;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a page reads with it from step 4i-3)
@@ -391,6 +397,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] pub use pondra_catalog::members;
 #[cfg(feature = "lake")] pub mod node;
 #[cfg(feature = "lake")] mod objects;
+#[cfg(feature = "lake")] mod own_keys; // (what this machine signs its requests to a cloud with, found out before a bucket's store is made)
 #[cfg(feature = "lake")] use pondra_catalog::kinds; // (the catalog's kinds table: what each kind of object is, as the registry lists it)
 #[cfg(feature = "lake")] mod oom;
 #[cfg(all(feature = "doors", target_os = "linux", target_env = "gnu"))] pub use pondra_platform::jemalloc; // (its `Cleared` is `capi/`'s allocator too)

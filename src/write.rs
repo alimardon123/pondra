@@ -3157,7 +3157,7 @@ impl<'a> Load<'a> {
             }
         };
         let streams = crate::query::plan_parts(df).await?;
-        Ok(Load { lake, table, meta, columns, rules, streams, at, zone: zone_of(ctx), scope: crate::rights::Scope::of_session(ctx.state().config()) })
+        Ok(Load { lake, table, meta, columns, rules, streams, at, zone: zone_of(ctx), scope: crate::rights::Scope::of_session(ctx.state_ref().read().config()) })
     }
 
     /// Its rows shaped and written as Parquet into the table's folder: the columns, and the files. (Boxed, as `of` is.)
@@ -4337,7 +4337,7 @@ async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal
                     *text = told;
                 }
             }
-            Ddl::Constraint { table, change: Rule::AddCheck(_, check) | Rule::AddRule(crate::rules::Expect { check, .. }) }
+            Ddl::Constraint { table, change: Rule::AddCheck(_, check) | Rule::AddUnproven(_, check) | Rule::AddRule(crate::rules::Expect { check, .. }) }
             | Ddl::Index(crate::index::Change::Create { table, predicate: Some(check), .. })
             | Ddl::Users(Right::Grant { on: On::Table(table), rows: Some(check), .. } | Right::Revoke { on: On::Table(table), rows: Some(check), .. }) => {
                 let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { continue };

@@ -10,8 +10,8 @@ use datafusion::arrow::json as arrow_json;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::arrow::util::pretty::pretty_format_batches;
-use datafusion::logical_expr::Expr;
-use datafusion::prelude::{ident, DataFrame};
+use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder};
+use datafusion::prelude::ident;
 use serde_json::{json as j, Value};
 use std::sync::Arc;
 
@@ -555,8 +555,8 @@ impl Takes<'_> {
     /// statement's column types are marked on it first (`statement::run_once`, `type_names::of_field`).
     pub fn names_types(&self) -> bool { matches!(self, Takes::Format { format: Some("typed" | "agent"), .. }) }
 
-    /// Does it take a key lookup's answer (`statement::point_answer`)? JSON's, and the Postgres door's rows (`KeptRows`).
-    pub fn takes_point(&self) -> bool { matches!(self, Takes::Format { format: None | Some("json"), .. } | Takes::KeptRows) }
+    /// Does it take a key lookup's answer (`statement::pointed`)? A door's does, in any format, or as rows (`KeptRows`).
+    pub fn takes_point(&self) -> bool { !matches!(self, Takes::Rows) }
 
     /// The format a query's answer may go to its door in, in pieces as its plan makes them (`query::arm`): one that
     /// streams. None: collected. (An EXPLAIN is collected whatever its door takes: `statement::run_once` asks.)
@@ -1674,15 +1674,15 @@ pub fn read_schema_of<'a>(columns: impl IntoIterator<Item = (&'a str, &'a str)>)
     Ok(Arc::new(Schema::new(fields.collect::<Result<Vec<_>>>()?)))
 }
 
-/// `df`'s columns under the names SQL knows them by: each column `shown` keeps is named as `name_of` gives it. A column
+/// `plan`'s columns under the names SQL knows them by: each column `shown` keeps is named as `name_of` gives it. A column
 /// that keeps its name is passed as it is, never aliased to its own name, as SQL's planner does for `t.id AS id`:
 /// DataFusion 55's push_down_leaf_projections, which takes a JSON or struct field down to the scan, adds `?table?.id`
 /// beside such an alias's `id`, and refused the plan as ambiguous (`doc->'a'` on every keyed table, and on any table with
 /// a renamed column). Used by a node's tables (`query::named`).
 /// A column `sql_type` gives a type is read as that type (`relabel`): a mapped Delta table's struct, its fields' physical
 /// names as SQL's.
-pub fn renamed(df: DataFrame, name_of: impl Fn(&str) -> String, shown: impl Fn(&str) -> bool, sql_type: impl Fn(&str) -> Option<DataType>) -> datafusion::error::Result<DataFrame> {
-    let keep: Vec<Expr> = df.schema().fields().iter().filter(|f| shown(f.name())).map(|f| {
+pub fn renamed(plan: LogicalPlan, name_of: impl Fn(&str) -> String, shown: impl Fn(&str) -> bool, sql_type: impl Fn(&str) -> Option<DataType>) -> datafusion::error::Result<LogicalPlan> {
+    let keep: Vec<Expr> = plan.schema().fields().iter().filter(|f| shown(f.name())).map(|f| {
         let name = name_of(f.name());
         let column = ident(f.name());
         match sql_type(f.name()) {
@@ -1691,7 +1691,7 @@ pub fn renamed(df: DataFrame, name_of: impl Fn(&str) -> String, shown: impl Fn(&
             None => column.alias(name),
         }
     }).collect();
-    df.select(keep)
+    LogicalPlanBuilder::from(plan).project(keep)?.build()
 }
 
 /// `a` with its type's names as `to` says them: the same values, its structs' fields (at any depth, a list's items' too)
@@ -1759,16 +1759,16 @@ impl datafusion::logical_expr::ScalarUDFImpl for Relabel {
     }
 }
 
-/// `df` with the columns `order` names in that order, in the places they hold among its columns (a table's columns in SQL's
+/// `plan` with the columns `order` names in that order, in the places they hold among its columns (a table's columns in SQL's
 /// order, `TableMeta::sql_order`); the others (the system columns) where they are.
-pub fn reordered(df: DataFrame, order: &[String]) -> datafusion::error::Result<DataFrame> {
-    let names: Vec<String> = df.schema().fields().iter().map(|f| f.name().clone()).collect();
+pub fn reordered(plan: LogicalPlan, order: &[String]) -> datafusion::error::Result<LogicalPlan> {
+    let names: Vec<String> = plan.schema().fields().iter().map(|f| f.name().clone()).collect();
     let mut next = order.iter().filter(|c| names.contains(c));
     let list: Vec<Expr> = names.iter().map(|n| if order.contains(n) { next.next().unwrap_or(n) } else { n }).map(|n| ident(n)).collect();
-    df.select(list)
+    LogicalPlanBuilder::from(plan).project(list)?.build()
 }
 
-/// `b` with its columns as `reordered` puts a frame's: those `order` names in that order, in the places they hold.
+/// `b` with its columns as `reordered` puts a plan's: those `order` names in that order, in the places they hold.
 pub fn batch_reordered(b: &RecordBatch, order: &[String]) -> datafusion::error::Result<RecordBatch> {
     let schema = b.schema();
     let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
