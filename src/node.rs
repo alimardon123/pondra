@@ -16614,6 +16614,46 @@ mod tests {
         .await
     }
 
+    /// A materialized view's days and texts of a TIMESTAMPTZ are UTC's whoever makes it, writes or reads it, one kept by its groups' sums too,
+    /// whose last step was worked out in each reader's zone; and one made in another zone says so, where it matters.
+    #[tokio::test]
+    async fn a_materialized_views_days_are_utcs_whoever_reads_them() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let tashkent = async |sql: &str| crate::set::in_zone(Some("Asia/Tashkent".into()), crate::routines::with_notices(run_sql(&app, &node, sql))).await;
+            run_sql(&app, &node, "CREATE TABLE ev (g INT, at TIMESTAMPTZ); INSERT INTO ev VALUES (1, '2026-01-01 21:00:00+00'), (1, '2026-01-01 08:00:00+00'), (2, '2026-01-02 01:00:00+00')").await.unwrap();
+            for (name, sql, says) in [
+                ("days", "SELECT date_trunc('day', at) AS day, count(*) AS n FROM ev GROUP BY 1", true),
+                ("last_day", "SELECT g, max(at)::DATE AS day, max(at)::TEXT AS said FROM ev GROUP BY g", true),
+                ("each_day", "SELECT g, at::DATE AS day FROM ev", true),
+                ("theirs", "SELECT (at AT TIME ZONE 'Asia/Tashkent')::DATE AS day, count(*) AS n FROM ev GROUP BY 1", false),
+                ("groups", "SELECT g, count(*) AS n, max(at) AS last FROM ev WHERE at > '2026-01-01 03:00' GROUP BY g", false),
+            ] {
+                let (made, heard) = tashkent(&format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await;
+                made.unwrap_or_else(|e| panic!("{name}: {e:#}"));
+                assert_eq!(heard.iter().any(|n| n.text.contains("are UTC's, not Asia/Tashkent's")), says, "{name}");
+            }
+            tashkent("INSERT INTO ev VALUES (2, '2026-01-04 03:00')").await.0.unwrap(); // (22:00 on the 3rd in UTC)
+            let mut read = vec![];
+            for _ in 0..200 {
+                app.run_tasks().await.unwrap();
+                read.clear();
+                for sql in ["SELECT g, day::TEXT, said FROM last_day ORDER BY g", "SELECT g, day::TEXT FROM each_day ORDER BY 1, 2", "SELECT day::TEXT, n FROM theirs ORDER BY 1"] {
+                    let (here, there) = (run_sql(&app, &node, sql).await.unwrap(), tashkent(sql).await.0.unwrap());
+                    assert_eq!(here, there, "{sql}");
+                    read.push(here);
+                }
+                if read[0].contains("2026-01-03") && read[1].contains("2026-01-03") && read[2].contains("2026-01-04") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert_eq!(read, ["1 2026-01-01 2026-01-01 21:00:00+00\n2 2026-01-03 2026-01-03 22:00:00+00", "1 2026-01-01\n1 2026-01-01\n2 2026-01-02\n2 2026-01-03", "2026-01-01 1\n2026-01-02 2\n2026-01-04 1"]);
+        }
+        .await
+    }
+
     /// A write to a table a GROUP BY view joins works the groups it touches out from the tables' rows of those groups, where the view's keys
     /// say which they are, whatever joins them: an inner or outer join, three tables, a key of either side or worked out, two keys written
     /// in another order than they are shown, a key that may be NULL. Each is its query after every write.
