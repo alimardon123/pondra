@@ -15297,11 +15297,13 @@ mod tests {
             let text = |a: &Result<Vec<u8>, String>| a.as_ref().map(|b| String::from_utf8_lossy(b).into_owned()).map_err(|e| e.clone());
             for stage in ["in the log", "in files"] {
                 for sql in ["SELECT * FROM every WHERE id = 1", "SELECT * FROM every WHERE id = 2", "SELECT j, must AS m, id, n AS \"N\" FROM every WHERE id = 1", "SELECT * FROM every WHERE id = 3",
-                            "SELECT id, t, u FROM every WHERE id IN (1, 2)", "SELECT id, must, flag, small, r, d, n, t, day, at, zoned, clock, u, b, i, a, j, jb FROM every WHERE id = 1"] {
+                            "SELECT id, t, u FROM every WHERE id IN (1, 2) ORDER BY id", "SELECT id, must, flag, small, r, d, n, t, day, at, zoned, clock, u, b, i, a, j, jb FROM every WHERE id = 1"] {
                     let scope = &node.scope;
                     assert!(crate::statement::lookup(&app.lake, sql, &Default::default(), scope).await.unwrap().is_some(), "{sql}: a lookup");
+                    let planned = sql.replace("WHERE ", "WHERE true AND ");
+                    assert!(crate::statement::lookup(&app.lake, &planned, &Default::default(), scope).await.unwrap().is_none(), "{planned}: planned");
                     for (format, rows) in [("json", None), ("arrow", None), ("typed", None), ("typed", Some(50)), ("csv", None), ("tsv", None), ("ndjson", None), ("table", None), ("agent", None), ("parquet", None)] {
-                        let (got, want) = (asked(sql.into(), format, rows).await, asked(format!("{sql} AND true"), format, rows).await);
+                        let (got, want) = (asked(sql.into(), format, rows).await, asked(planned.clone(), format, rows).await);
                         if let ("parquet", Ok(got), Ok(want)) = (format, &got, &want) {
                             // (a file's own types and its rows: beside them it notes how a text lay in memory)
                             let read = |b: &[u8]| {
