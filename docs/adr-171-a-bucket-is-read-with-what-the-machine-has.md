@@ -1,4 +1,4 @@
-# ADR-170: a bucket is read with the keys the machine has, and as anybody where it has none
+# ADR-171: a bucket is read with the keys the machine has, and as anybody where it has none
 
 **Date:** 2026-12-26 · **Status:** accepted, built
 

@@ -1,4 +1,4 @@
-//! What this machine signs its requests to a cloud with where no secret says it (ADR-170): the keys of its environment, or
+//! What this machine signs its requests to a cloud with where no secret says it (ADR-171): the keys of its environment, or
 //! the role its cloud lends it. A machine with neither reads a bucket as anybody does, unsigned, so a public one answers and
 //! any other refuses at once: object_store on its own asks for a role that isn't there for 17 seconds, then fails. And a bucket
 //! whose region nobody said is asked for it.
