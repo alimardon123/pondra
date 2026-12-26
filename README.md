@@ -7,8 +7,9 @@ its last commit under `[patch.crates-io]`.
 
 - The first commit holds the crates as published on crates.io, each under its own licence (its `LICENSE` and `NOTICE` files).
 - The commits after it hold our changes: the same code once in a program, not once for each crate that uses it, a parsed
-  statement whose text reads back as the same statement, and two loops that take less time. One query's answer changes: `WITH RECURSIVE … UNION`
-  over three or more columns keeps each new row, where it lost some whose NULLs stood in other columns. Each file changed says so in its header.
+  statement whose text reads back as the same statement, and two loops that take less time. Two queries' answers change: `WITH RECURSIVE … UNION`
+  over three or more columns keeps each new row, where it lost some whose NULLs stood in other columns, and `GROUP BY k, k`
+  groups by one key, where a query around it was refused. Each file changed says so in its header.
 
 Why, and how a new version is made: `docs/adr-099-datafusion-with-our-changes.md`, `docs/adr-102-the-parser-with-our-changes.md` and
 `docs/agents/raise-datafusion.md` on `main`.

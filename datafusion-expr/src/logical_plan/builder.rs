@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! This module provides a builder for creating LogicalPlans
 
@@ -1297,7 +1298,11 @@ impl LogicalPlanBuilder {
         group_expr: impl IntoIterator<Item = impl Into<Expr>>,
         aggr_expr: impl IntoIterator<Item = impl Into<Expr>>,
     ) -> Result<Self> {
-        let group_expr = normalize_cols(group_expr, &self.plan)?;
+        // (a key given twice, `GROUP BY k, k` or `k, t.k`, is one key: the schema has it once, and what counted the
+        // keys by the list named columns that aren't there)
+        let mut group_expr = normalize_cols(group_expr, &self.plan)?;
+        let mut seen = std::collections::HashSet::new();
+        group_expr.retain(|e| seen.insert(e.clone()));
         let aggr_expr = normalize_cols(aggr_expr, &self.plan)?;
 
         let group_expr = if self.options.add_implicit_group_by_exprs {
