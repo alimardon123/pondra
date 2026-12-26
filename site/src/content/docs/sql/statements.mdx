@@ -752,7 +752,7 @@ two source rows is an error. `UPDATE … FROM` and `DELETE … USING` join the t
 
 A `MERGE` can write whole rows. `UPDATE SET *` and `INSERT *` give every column of the table the source's column of its name: a
 source that lacks one is refused (`42703`), and what it has beside them is left out. `BY NAME` writes the source's columns alone,
-and refuses one the table lacks. `BY POSITION` goes by order, and needs as many columns in both. (DuckDB's `*` goes by
+and refuses one the table lacks. `BY POSITION`, or `UPDATE` and `INSERT` with nothing after them as DuckDB writes them, goes by order and needs as many columns in both. (DuckDB's `*` goes by
 position too.)
 
 ```sql

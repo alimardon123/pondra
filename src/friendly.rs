@@ -1408,8 +1408,8 @@ fn using_sample(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Par
 ///   `CASE VALUE …` there as a named argument, JSON's `key VALUE value`, and fails at what follows. Quoted, as the name
 ///   it is.
 /// - Postgres's `INSERT INTO t AS x …` (`insert_alias`).
-/// - A write whose columns a word says: `INSERT INTO t BY NAME query`, a MERGE's `UPDATE SET *`, `INSERT BY NAME` and `USING s USING (id)`
-///   (`by_name.rs`).
+/// - A write whose columns a word says: `INSERT INTO t BY NAME query`, a MERGE's `UPDATE SET *`, `INSERT BY NAME`, bare `INSERT` and
+///   `USING s USING (id)` (`by_name.rs`).
 /// - A `MERGE`'s `WHEN … THEN DO NOTHING`, Postgres's and DuckDB's: `nothing_done`.
 ///
 /// The statement's own tokens are kept wherever the spelling keeps them, so an error points into the text. A statement

@@ -88,6 +88,25 @@ MERGE INTO mt USING ms USING (id) WHEN NOT MATCHED THEN INSERT BY POSITION
 statement error 42601
 MERGE INTO mt USING (SELECT 1 AS id, 'a' AS a, 1 AS b) USING (id) WHEN MATCHED THEN UPDATE SET *
 
+# UPDATE and INSERT with nothing after them go by position (DuckDB's shortest form)
+statement ok
+MERGE INTO mt USING (SELECT 60 AS x, 'sixty' AS y, 61 AS z UNION ALL SELECT 61, 'more', 62) AS s ON mt.id = s.x WHEN MATCHED THEN UPDATE WHEN NOT MATCHED THEN INSERT
+
+statement ok
+MERGE INTO mt USING (SELECT 60 AS x, 'again' AS y, 0 AS z) AS s ON mt.id = s.x WHEN MATCHED THEN UPDATE
+
+query ITI
+SELECT * FROM mt WHERE id >= 60 ORDER BY id
+----
+60 again 0
+61 more 62
+
+statement ok
+DELETE FROM mt WHERE id >= 60
+
+statement error 42601
+MERGE INTO mt USING ms USING (id) WHEN NOT MATCHED THEN INSERT
+
 # the same words in Spark SQL, and a GRANT's rows
 statement ok
 SET language = 'spark'
