@@ -1286,9 +1286,21 @@ def waiting_check(bin, work, port, root):
     reaches the outside from the branch until it is bound there (the stand-in counts the connections it takes). Bound here,
     each works: CREATE OR REPLACE CONNECTION, a plain ATTACH, POST /functions/{name}. An apply's `[branch] attach` binds one
     too, and a clone limited to a schema, which leaves its base's attachments out, attaches them again on its apply."""
-    drop, env = os.path.join(work, "wdrop"), {"PONDRA_PURGE_ROWS": "1"}  # (a connection's folder is the machine's own)
-    os.makedirs(drop, exist_ok=True)
-    open(os.path.join(drop, "data.csv"), "w").write("id\n1\n2\n")
+    drop, env = root + "/wdrop", {"PONDRA_PURGE_ROWS": "1"}
+    if drop.startswith("s3://"):  # (a lake in a bucket takes no folder: its nodes may run on other machines)
+        s3, bucket, prefix = bucket_of(drop)
+        s3.put_object(Bucket=bucket, Key=prefix + "/data.csv", Body=b"id\n1\n2\n")
+    else:
+        os.makedirs(drop, exist_ok=True)
+        open(os.path.join(drop, "data.csv"), "w").write("id\n1\n2\n")
+    crm = f"CONNECTION crm TYPE s3 WITH (url = '{drop}', secret = 'crm_keys')" if drop.startswith("s3://") else f"CONNECTION crm TYPE folder WITH (url = '{drop}')"
+
+    def crm_keys(n):
+        """The connection's own keys, which a bucket takes: a lake lends it none of its node's address."""
+        if drop.startswith("s3://"):
+            e = os.environ
+            n.q(f"CREATE OR REPLACE SECRET crm_keys (TYPE s3, KEY_ID '{e['AWS_ACCESS_KEY_ID']}', SECRET '{e['AWS_SECRET_ACCESS_KEY']}', "
+                f"REGION '{e.get('AWS_REGION', 'us-east-1')}', ENDPOINT '{e.get('AWS_ENDPOINT_URL') or e['AWS_ENDPOINT']}', URL_STYLE 'path', SCOPE '{drop}')")
     ext, ext2 = root + "/wext", root + "/wext2"  # (lakes attached by name)
     for d in (ext, ext2):
         n = Node(bin, d, port + 60, work, "--retain-secs", "1", env=env, token=False).start()
@@ -1313,7 +1325,8 @@ def waiting_check(bin, work, port, root):
     try:
         prod.q("CREATE SCHEMA sales")
         prod.q("CREATE TABLE sales.orders (id BIGINT)")
-        prod.q(f"CREATE CONNECTION crm TYPE folder WITH (url = '{drop}')")
+        crm_keys(prod)
+        prod.q(f"CREATE {crm}")
         prod.q(f"ATTACH '{ext}' AS ext")
         prod.q(f"ATTACH '{ext2}' AS ext2")
         prod.call("POST", "/functions/fx", fn)
@@ -1331,7 +1344,8 @@ def waiting_check(bin, work, port, root):
         checks["…and a read of an attached lake, with the words that name its own: %s" % m_att[-120:]] = "ext waits in this branch" in m_att and "ATTACH … AS ext" in m_att
         checks["…and none of them reaches the stand-in before it is bound"] = count[0] == seen
         checks["…while the base still reads them"] = rows(prod, "SELECT count(*) AS n FROM '@crm/data.csv'") == [(2,)] and rows(prod, "SELECT id FROM ext.t") == [(7,)]
-        dev.q(f"CREATE OR REPLACE CONNECTION crm TYPE folder WITH (url = '{drop}')")
+        crm_keys(dev)
+        dev.q(f"CREATE OR REPLACE {crm}")
         checks["…a connection works once the branch binds it (CREATE OR REPLACE CONNECTION)"] = rows(dev, "SELECT count(*) AS n FROM '@crm/data.csv'") == [(2,)]
         dev.q(f"ATTACH '{ext}' AS ext")
         checks["…an attached lake works once it is attached again (a plain ATTACH)"] = rows(dev, "SELECT id FROM ext.t") == [(7,)]
