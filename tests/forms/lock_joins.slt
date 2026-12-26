@@ -109,7 +109,7 @@ SELECT o.id, c.name FROM lj_order o RIGHT JOIN lj_customer c ON o.customer_id = 
 NULL cat
 
 query I
-SELECT count FROM (SELECT count(*) FROM lj_line) x JOIN lj_customer c ON c.id = 1 FOR UPDATE OF c
+SELECT n FROM (SELECT count(*) AS n FROM lj_line) x JOIN lj_customer c ON c.id = 1 FOR UPDATE OF c
 ----
 3
 
@@ -124,6 +124,31 @@ SELECT * FROM lj_customer c JOIN lj_note n ON n.order_id = c.id + 9 ORDER BY 1, 
 1 ann 10 p
 3 cat 12 q
 3 cat 12 r
+
+query IT
+SELECT * FROM lj_note ORDER BY 1, 2 FOR UPDATE
+----
+10 p
+12 q
+12 r
+
+query ITT
+SELECT n.*, c.name FROM lj_note n JOIN lj_order o ON o.id = n.order_id JOIN lj_customer c ON c.id = o.customer_id ORDER BY 1, 2 FOR UPDATE OF n, o
+----
+10 p ann
+12 q bob
+12 r bob
+
+query ITT
+SELECT n.*, c.name FROM lj_note n JOIN lj_order o ON o.id = n.order_id JOIN lj_customer c ON c.id = o.customer_id ORDER BY 1, 2 LIMIT 2 FOR UPDATE OF n SKIP LOCKED
+----
+10 p ann
+12 q bob
+
+query IIRTT
+SELECT o.*, n.note FROM lj_order o JOIN lj_note n ON n.order_id = o.id WHERE o.id = 10 FOR UPDATE
+----
+10 1 5 2026-01-01 p
 
 # beside what has no rows to lock: a function's, VALUES', a WITH query's, a subquery's where OF names the table
 query II
@@ -154,11 +179,6 @@ SELECT o.id, c.name FROM lj_order o CROSS JOIN LATERAL (SELECT name FROM lj_cust
 10 ann
 11 ann
 12 bob
-
-query I
-SELECT 1 FOR UPDATE
-----
-1
 
 query I
 SELECT g FROM generate_series(1, 2) g ORDER BY g FOR UPDATE

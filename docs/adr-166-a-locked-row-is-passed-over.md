@@ -39,6 +39,9 @@ which `passes` is for one table).
 
 - What has no rows of its own is passed over, as in Postgres: a function's rows, VALUES', a WITH query's. A subquery in FROM is refused
   (0A000) unless `OF` names the tables beside it; Postgres locks the rows inside it.
+- A table without a key is told by `_row_id`. A `*` beside that name would show every table's system columns, so it is written as the
+  columns it stands for (`stars_in_full`). Before this `SELECT * FROM t FOR UPDATE` over such a table answered four columns more. A `*`
+  whose columns nothing here can say (beside USING, or a function's rows) and a NATURAL JOIN are refused by name over such a table.
 - The side of an outer join that may be missing is locked where it is there. Postgres refuses to lock it at all; MySQL and Oracle do this.
 
 ## A part of a statement that locks its rows

@@ -23461,7 +23461,7 @@ def waits():
     checks["FOR NO KEY UPDATE and FOR KEY SHARE take the same lock here (exclusive, unlike Postgres's shared key lock): a NOWAIT of either is 55P03"] = no_key == "55P03" and key_share == "55P03"
 
     refused_shapes = []
-    for stmt in ("SELECT a.balance FROM accounts a JOIN prices p ON true WHERE a.id = 24 FOR UPDATE",
+    for stmt in ("SELECT a.balance FROM accounts a JOIN prices p ON true WHERE a.id = 24 GROUP BY a.balance FOR UPDATE",
                  "SELECT count(*) FROM accounts WHERE id = 24 GROUP BY id FOR UPDATE",
                  "SELECT DISTINCT balance FROM accounts WHERE id = 24 FOR UPDATE"):
         c2.execute("BEGIN")
@@ -23472,7 +23472,7 @@ def waits():
     sub_shape = code(c2, "SELECT balance FROM accounts WHERE id IN (SELECT id FROM accounts WHERE id = 24) FOR UPDATE")
     c2.execute("ROLLBACK")
     info["refused_shapes"] = refused_shapes + [sub_shape]
-    checks["SELECT … FOR UPDATE over a join, GROUP BY or DISTINCT is refused by name (0A000); a WHERE subquery runs"] = refused_shapes == ["0A000"] * 3 and sub_shape == "ok"
+    checks["SELECT … FOR UPDATE over a GROUP BY or DISTINCT is refused by name (0A000); a WHERE subquery runs"] = refused_shapes == ["0A000"] * 3 and sub_shape == "ok"
 
     orm = psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake")  # (not autocommit: psycopg opens each transaction)
     before25 = bal(25)

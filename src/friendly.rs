@@ -5197,7 +5197,7 @@ fn rename(s: &mut Select, cols: &[Column]) -> Result<()> {
 
 /// The items `*` stands for, with what is written after it (EXCLUDE, EXCEPT, REPLACE, RENAME): `cols`, each its name and
 /// what it is, in their order, under their names.
-fn star(o: &WildcardAdditionalOptions, cols: impl IntoIterator<Item = (String, Expr)>) -> Result<Vec<SelectItem>> {
+pub(crate) fn star(o: &WildcardAdditionalOptions, cols: impl IntoIterator<Item = (String, Expr)>) -> Result<Vec<SelectItem>> {
     if o.opt_ilike.is_some() || o.opt_alias.is_some() {
         bail!(crate::codes::coded("0A000", format!("*{o} isn't supported here; name the columns")));
     }

@@ -5866,7 +5866,7 @@ async fn lock_select(app: &crate::app::App, (level, ro, snapshot): (Level, bool,
     };
     let l = Locks { app, name, meta, owner: id, txn: true, locking: true, committed, most: None, wait, taken: &taken, scope };
     let one = if sources(q)?.len() == 1 { locking_one(q) } else { None };
-    let mut read = Locked { lake, one, q: with_keys(q, &tables), tables: &tables, committed, scope };
+    let mut read = Locked { lake, one, q: with_keys(&stars_in_full(q, &tables)?, &tables), tables: &tables, committed, scope };
     if skips(lock) {
         if !more.is_empty() {
             return Err(crate::codes::coded("0A000", "SKIP LOCKED passes over the rows of one table here: say which one with FOR UPDATE OF"));
@@ -5909,6 +5909,8 @@ struct Source {
     /// What `FOR UPDATE OF` calls it: its alias, or the table's own name.
     known: Option<Ident>,
     rows: Origin,
+    /// How it is joined to what stands before it.
+    joined: Option<ast::JoinConstraint>,
 }
 
 enum Origin {
@@ -5936,10 +5938,13 @@ fn sources(q: &Query) -> Result<Vec<Source>> {
 }
 
 fn joined_sources(t: &ast::TableWithJoins, found: &mut Vec<Source>) {
-    for relation in std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)) {
+    let joins = t.joins.iter().map(|j| (&j.relation, crate::pg_trace::constraint(&j.join_operator).cloned()));
+    for (relation, joined) in std::iter::once((&t.relation, None)).chain(joins) {
         let (rows, alias) = match relation {
             TableFactor::NestedJoin { table_with_joins, alias: None } => {
+                let first = found.len();
                 joined_sources(table_with_joins, found);
+                found[first].joined = joined;
                 continue;
             }
             TableFactor::Table { name, alias, args: None, .. } => (Origin::Table(name.clone()), alias),
@@ -5949,7 +5954,7 @@ fn joined_sources(t: &ast::TableWithJoins, found: &mut Vec<Source>) {
             _ => (Origin::Query, &None),
         };
         let own = match &rows { Origin::Table(name) => name.0.last().and_then(|p| p.as_ident().cloned()), _ => None };
-        found.push(Source { known: alias.as_ref().map(|a| a.name.clone()).or(own), rows });
+        found.push(Source { known: alias.as_ref().map(|a| a.name.clone()).or(own), rows, joined });
     }
 }
 
@@ -6029,6 +6034,15 @@ impl Locking {
         let key = stored.logical_ref().key.clone();
         let append = key.is_empty();
         Ok(Locking { name, stored, known, cols: if append { vec![crate::text::ROW_ID.to_string()] } else { key }, append })
+    }
+
+    /// Its column `c` as the read says it.
+    fn column(&self, c: &str) -> Expr {
+        let column = Ident::with_quote('"', c);
+        match &self.known {
+            Some(known) => Expr::CompoundIdentifier(vec![known.clone(), column]),
+            None => Expr::Identifier(column),
+        }
     }
 }
 
@@ -6153,6 +6167,44 @@ pub(crate) async fn locked_key(lake: &Lake, read: Option<&str>, name: &str, scop
     Ok(lookup_key(lake, read, &HashMap::new(), scope).await?.and_then(|(p, mut keys, checks)| (p.table == name && keys.len() == 1).then(|| (p, keys.remove(0), checks))))
 }
 
+/// `q` with each `*` of its list written as the columns it stands for, where a table it locks has no key: the rows of one are told by
+/// `_row_id` (`with_keys`), and beside that name a `*` would show the tables' other system columns, and a NATURAL JOIN compare them.
+fn stars_in_full(q: &Query, tables: &[Locking]) -> Result<Query> {
+    let (mut q, read) = (q.clone(), sources(q)?);
+    if !tables.iter().any(|t| t.append) {
+        return Ok(q);
+    }
+    let refused = |what: &str| crate::codes::coded("0A000", format!("{what} isn't taken here where it locks the rows of a table without a key: name its columns"));
+    if read.iter().any(|s| matches!(s.joined, Some(ast::JoinConstraint::Natural))) {
+        return Err(refused("a NATURAL JOIN"));
+    }
+    // (a column that USING makes of two is no table's, and nothing here says the columns of what isn't locked)
+    let every = read.len() == tables.len() && !read.iter().any(|s| matches!(s.joined, Some(ast::JoinConstraint::Using(_))));
+    let columns = |t: &Locking| t.stored.logical_ref().sql_order().into_iter().filter(|c| c != "_deleted").map(|c| (c.clone(), t.column(&c))).collect::<Vec<_>>();
+    let SetExpr::Select(s) = &mut *q.body else { return Ok(q) };
+    let mut list = vec![];
+    for item in std::mem::take(&mut s.projection) {
+        let (options, cols) = match &item {
+            SelectItem::Wildcard(o) => (o, every.then(|| tables.iter().flat_map(columns).collect())),
+            SelectItem::QualifiedWildcard(ast::SelectItemQualifiedWildcardKind::ObjectName(n), o) => {
+                let of = crate::text::object(n);
+                (o, tables.iter().find(|t| t.known.as_ref().is_none_or(|k| crate::text::ident(k) == of)).map(columns))
+            }
+            _ => {
+                list.push(item);
+                continue;
+            }
+        };
+        let cols: Vec<(String, Expr)> = cols.ok_or_else(|| refused("a `*` over a join"))?;
+        match *options == Default::default() {
+            true => list.extend(cols.into_iter().map(|(_, c)| SelectItem::UnnamedExpr(c))),
+            false => list.extend(crate::friendly::star(options, cols)?),
+        }
+    }
+    s.projection = list;
+    Ok(q)
+}
+
 /// `q` with the key columns (or `_row_id`s) of the tables it locks appended to its projection, aliased apart: its own columns, and
 /// what `ORDER BY 1` means, are as written. Its lock clause goes (`run_at` runs it as a read).
 fn with_keys(q: &Query, tables: &[Locking]) -> Query {
@@ -6160,12 +6212,7 @@ fn with_keys(q: &Query, tables: &[Locking]) -> Query {
     p.locks.clear();
     if let SetExpr::Select(s) = &mut *p.body {
         for (i, (t, c)) in tables.iter().flat_map(|t| t.cols.iter().map(move |c| (t, c))).enumerate() {
-            let column = Ident::with_quote('"', c.as_str());
-            let expr = match &t.known {
-                Some(known) => Expr::CompoundIdentifier(vec![known.clone(), column]),
-                None => Expr::Identifier(column),
-            };
-            s.projection.push(SelectItem::ExprWithAlias { expr, alias: Ident::with_quote('"', format!("pondra_key_{i}")) });
+            s.projection.push(SelectItem::ExprWithAlias { expr: t.column(c), alias: Ident::with_quote('"', format!("pondra_key_{i}")) });
         }
     }
     p

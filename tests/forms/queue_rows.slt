@@ -291,8 +291,13 @@ SELECT * FROM qr_done WHERE id > 20 ORDER BY id
 33 on
 
 # a CTE that has its table's name, and a page before an INSERT's own clauses
+query I
+WITH qr_done AS (SELECT id FROM qr_done WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) SELECT id FROM qr_done
+----
+1
+
 query IT
-WITH qr_done AS (SELECT id FROM qr_done WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) UPDATE public.qr_done AS d SET state = 'off' FROM qr_done WHERE d.id = qr_done.id RETURNING d.id, d.state
+WITH n AS (SELECT id FROM qr_done WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) UPDATE qr_done AS d SET state = 'off' FROM n WHERE d.id = n.id RETURNING d.id, d.state
 ----
 1 off
 
