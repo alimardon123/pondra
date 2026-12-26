@@ -16327,10 +16327,11 @@ mod tests {
                     "SELECT g, count(*) AS n, sum(x) AS s FROM {t} GROUP BY g ORDER BY g",
                     "SELECT x, n FROM {t} WHERE x < 5 AND n < 700 ORDER BY n",
                     "SELECT n, g, x FROM {t} WHERE {one}",
+                    "SELECT count(*) AS n, sum(x) AS s FROM {t} WHERE 60 / x = 60", // (a row that is replaced is never asked: one's x is 0)
                     "SELECT count(*) AS n, sum(a.x) AS s FROM {t} a JOIN {t} b ON a.n = b.n + 1 WHERE b.g >= 7",
                     "SELECT g, count(*) AS n, sum(x) AS s FROM {t} AT (VERSION => {then}) GROUP BY g ORDER BY g",
                 ] {
-                    if ask.contains("{then}") && then == 0 {
+                    if ask.contains("{then}") && then == 0 || ask.contains("60 / x") && i < 5 {
                         continue;
                     }
                     cold(&app).await;
@@ -16346,6 +16347,9 @@ mod tests {
                             continue;
                         }
                         for (how, frugal) in [("from files", false), ("again", false), ("frugal", true)] {
+                            if frugal && ask.contains("60 / x") {
+                                continue; // (DataFusion asks a filter of a join's rows before the join: the frugal form may fail on one)
+                            }
                             let ctx = crate::query::session_for(&app.lake, &sql, "", None, &node.scope).await.unwrap();
                             if frugal {
                                 crate::query::frugal(&ctx);
@@ -16353,7 +16357,7 @@ mod tests {
                             let plan = crate::engine::sql(&ctx, &sql).await.unwrap().create_physical_plan().await.unwrap();
                             let shown = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
                             assert!(frugal || !shown.contains("LeftAnti") && !shown.contains("RightAnti"), "{sql}\n{shown}");
-                            let rows = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await.unwrap();
+                            let rows = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await.unwrap_or_else(|e| panic!("after {step}, {how}: {sql}: {e}\n{shown}"));
                             let rows = datafusion::arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string();
                             if want.is_empty() {
                                 want = rows.clone();

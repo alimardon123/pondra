@@ -29,7 +29,7 @@ use crate::nested_rows::ForAll;
 use crate::row_keys::{self, RowKeys};
 use crate::shown::{Runs, ShownExec};
 use crate::unread::{Cell, Unread};
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions, UInt32Array};
 use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::config::ConfigOptions;
@@ -260,17 +260,15 @@ fn rest<T: Copy + Ord + Into<i64>>(sets: &[KeySet], held: &[T], less: i64, nulls
 
 /// The same by keys that are no numbers, `key` a batch's columns of them.
 fn others(sets: &[KeySet], key: &[ArrayRef], takes: Takes) -> Result<Kept> {
-    let hashes = row_keys::hashes(key)?;
-    let mut met = vec![0u64; hashes.len().div_ceil(64)];
-    for set in sets {
-        let KeySet::Rows(keys) = set else { return internal_err!("rows whose key is no number are left out by numbers") };
-        keys.met(key, &hashes, takes != Takes::Rest)?.into_iter().for_each(|(row, _)| met[row as usize / 64] |= 1 << (row % 64));
-    }
-    let none = met.iter().all(|word| *word == 0);
-    let met = BooleanBuffer::new(met.into(), 0, hashes.len());
+    let rows = |set: &'_ KeySet| match set {
+        KeySet::Rows(keys) => Ok(Arc::clone(keys)),
+        KeySet::Numbers(_) => internal_err!("rows whose key is no number are left out by numbers"),
+    };
+    let sets = sets.iter().map(rows).collect::<Result<Vec<_>>>()?;
+    let met = row_keys::met_by(&sets.iter().map(|keys| &**keys).collect::<Vec<_>>(), key, takes != Takes::Rest)?;
     Ok(match takes {
         Takes::Theirs => Kept::of(met),
-        _ if none => Kept::All,
+        _ if met.count_set_bits() == 0 => Kept::All,
         _ => Kept::of(!&met),
     })
 }
@@ -343,6 +341,31 @@ impl LeftOut {
     /// this is no more (`rest`).
     pub(crate) fn scanned(&self, key: &mut [Cell], ends: Option<(i64, i64)>) -> Result<Kept> {
         if self.off() || self.of.is_empty() && self.keys.get().is_none() { Ok(Kept::All) } else { self.rest(key, ends) }
+    }
+
+    /// Are its keys found by a hash? It takes longer than most filters: they go first (`unread::Sifted`).
+    pub(crate) fn by_hash(&self) -> bool { matches!(self.keys.get().and_then(|keys| keys.first()), Some(KeySet::Rows(_))) }
+
+    /// Those of the rows `kept` that stay, of a batch whose key's columns are `key`.
+    pub(crate) fn among(&self, key: &mut [Cell], kept: Kept) -> Result<Kept> {
+        let rows = key.first().map_or(0, |c| c.array.len());
+        let at = match kept {
+            Kept::All => return self.scanned(key, None),
+            Kept::At(at) => at,
+            Kept::Some(mask) => mask.set_indices().map(|i| i as u32).collect(),
+        };
+        let mut some = key.iter().map(|c| c.at(&at)).collect::<Result<Vec<_>>>()?;
+        let stay: UInt32Array = match self.scanned(&mut some, None)? {
+            Kept::All => at,
+            Kept::At(of) => of.values().iter().map(|&i| at.value(i as usize)).collect(),
+            Kept::Some(mask) => mask.set_indices().map(|i| at.value(i)).collect(),
+        };
+        if stay.len() * 5 <= rows {
+            return Ok(Kept::At(stay));
+        }
+        let mut mask = vec![0u64; rows.div_ceil(64)];
+        stay.values().iter().for_each(|&row| mask[row as usize / 64] |= 1 << (row % 64));
+        Ok(Kept::Some(BooleanBuffer::new(mask.into(), 0, rows)))
     }
 
     /// The rows of a batch that stay, by `key`, its key's columns as they are held; `ends`: a number's least and greatest, where known.

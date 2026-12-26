@@ -225,19 +225,26 @@ impl Held {
     }
 
     /// The i-th batch of the columns `projection` names (indexes into `columns`), as they are held.
-    pub(crate) fn batch(&self, projection: &[usize], i: usize) -> Unread { Unread { cells: projection.iter().map(|&c| self.columns[c].cell(i)).collect(), rows: self.rows[i] } }
+    pub(crate) fn batch(&self, projection: &[usize], i: usize) -> Unread { Unread::of(projection.iter().map(|&c| self.columns[c].cell(i)).collect(), self.rows[i]) }
 
-    /// The same, without the rows left out by their key (`left_out`), some columns of the file's each.
-    fn rest(&self, projection: &[usize], i: usize, out: &[Leaves]) -> datafusion::error::Result<Unread> {
+    /// The same, without the rows left out by their key (`left_out`), some columns of the file's each. `later`: those whose key is
+    /// found by a hash are there yet, and what they are to be left out by.
+    fn rest(&self, projection: &[usize], i: usize, out: &[Leaves], later: bool) -> datafusion::error::Result<Unread> {
         let mut b = self.batch(projection, i);
         b.cells.extend(out.iter().flat_map(|(key, _)| key.iter()).map(|&c| self.columns[c].cell(i)));
-        let mut at = projection.len();
+        let (mut at, mut hashed) = (projection.len(), vec![]);
         for (key, out) in out {
+            let own = at..at + key.len();
+            at = own.end;
+            if later && out.by_hash() {
+                hashed.push((own, out));
+                continue;
+            }
             let ends = if let [c] = key[..] { self.columns[c].ends(i) } else { None };
-            let stay = out.scanned(&mut b.cells[at..at + key.len()], ends)?;
+            let stay = out.scanned(&mut b.cells[own], ends)?;
             b = b.kept(stay, None)?;
-            at += key.len();
         }
+        b.later = hashed.into_iter().map(|(own, out)| (b.cells[own].to_vec(), out.clone())).collect();
         b.cells.truncate(projection.len());
         Ok(b)
     }
@@ -1501,8 +1508,9 @@ impl HotSource {
             })
     }
 
-    /// A partition's batches as they are held, but those its filters rule out by their ranges, and the rows left out by their key.
-    fn unread(&self, partition: usize) -> impl Iterator<Item = datafusion::error::Result<Unread>> + Send + use<> {
+    /// A partition's batches as they are held, but those its filters rule out by their ranges, and the rows left out by their key (`later`:
+    /// `Held::rest`'s).
+    fn unread(&self, partition: usize, later: bool) -> impl Iterator<Item = datafusion::error::Result<Unread>> + Send + use<> {
         let list = self.parts[partition].clone();
         let projection = self.projection_indices();
         let files = self.files.clone();
@@ -1537,7 +1545,7 @@ impl HotSource {
             if skip.as_mut().is_some_and(|s| !s.keep(i)) {
                 continue;
             }
-            return Some(files[file as usize].rest(&projection, batch as usize, out.get(file as usize).map_or(&[], |out| out)));
+            return Some(files[file as usize].rest(&projection, batch as usize, out.get(file as usize).map_or(&[], |out| out), later));
         })
     }
 
@@ -1612,10 +1620,11 @@ fn narrowed(plan: &Arc<dyn ExecutionPlan>) -> Option<&HotSource> {
 pub(crate) fn narrow(plan: &Arc<dyn ExecutionPlan>) -> bool { narrowed(plan).is_some() }
 
 /// Its partition's batches as they are held, for a step that reads few of their rows, and the keys it is to look them up by.
-pub(crate) fn unread(plan: &Arc<dyn ExecutionPlan>, partition: usize) -> Option<(crate::unread::Batches, Lookups)> {
+/// (`later`: `Held::rest`'s.)
+pub(crate) fn unread(plan: &Arc<dyn ExecutionPlan>, partition: usize, later: bool) -> Option<(crate::unread::Batches, Lookups)> {
     let s = narrowed(plan)?;
     let output = datafusion::physical_plan::metrics::MetricBuilder::new(&s.ran).output_rows(partition);
-    Some((Box::new(s.unread(partition).inspect(move |b| output.add(b.as_ref().map_or(0, |b| b.rows)))), s.lookups()))
+    Some((Box::new(s.unread(partition, later).inspect(move |b| output.add(b.as_ref().map_or(0, |b| b.rows)))), s.lookups()))
 }
 
 /// `plan` as a hot scan that looks up the keys of `join` with its `column`; None for another step, or where it doesn't pay
@@ -1731,7 +1740,7 @@ impl DataSource for HotSource {
         let output = datafusion::physical_plan::metrics::MetricBuilder::new(&self.ran).output_rows(partition);
         let keys = self.lookups();
         if !keys.0.is_empty() || !self.out.is_empty() {
-            let mut sift = crate::unread::Sift::new(Box::new(self.unread(partition)), projected.clone(), BATCH, None);
+            let mut sift = crate::unread::Sift::new(Box::new(self.unread(partition, false)), projected.clone(), BATCH, None);
             let sifted = futures::stream::poll_fn(move |cx| {
                 let got = sift.poll(cx, &mut |b| {
                     let kept = keys.cut(&b, crate::in_turn::Kept::All);
@@ -1746,7 +1755,7 @@ impl DataSource for HotSource {
             return Ok(Box::pin(datafusion::physical_plan::coop::cooperative(stream)));
         }
         let mut left = self.fetch; // (the rows a fetch has left)
-        let batches = self.unread(partition).map_while(move |b| {
+        let batches = self.unread(partition, false).map_while(move |b| {
             if left == Some(0) {
                 return None;
             }

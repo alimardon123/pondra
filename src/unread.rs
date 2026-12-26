@@ -8,7 +8,7 @@
 //!
 //! Where the scan both looks keys up and is filtered, whichever takes less time goes first (`First`): a year's orders are a
 //! seventh of them all, but those of the hundred customers a change is of are one in fifteen hundred, so their year is asked
-//! of those alone. A condition that may fail on a row goes first always: no key's lookup is to hide what it says.
+//! of those alone. So do the rows it leaves out by a key that takes a hash to find (`left_out`, `Unread::later`). A condition that may fail on a row goes first always: no key's lookup is to hide what it says.
 //!
 //! The rows, their order, their errors and the plan (`shown`) are the filter's own.
 use crate::clock::Instant;
@@ -64,6 +64,9 @@ impl Cell {
         Ok(self.array.clone())
     }
 
+    /// The rows `at` of it, as they are held.
+    pub fn at(&self, at: &UInt32Array) -> Result<Cell> { Ok(Cell { array: take(&self.array, at, None)?, ..self.clone() }) }
+
     /// The rows, `at` or all, whose value compares so with `than`, where that is told from how it is held (`narrow::compared`).
     fn compared(&self, at: Option<&UInt32Array>, op: Operator, than: &ArrayRef) -> Result<Option<BooleanBuffer>> {
         if matches!(self.from, Base::Itself) && self.of != DataType::Boolean {
@@ -113,16 +116,24 @@ fn flags(held: &BooleanArray, op: Operator, than: bool) -> Option<BooleanBuffer>
 pub(crate) struct Unread {
     pub cells: Vec<Cell>,
     pub rows: usize,
+    /// What some of its rows are to be left out by yet, each beside the columns of their key (`Unread::stay`).
+    pub later: Vec<(Vec<Cell>, Arc<LeftOut>)>,
 }
 
 impl From<RecordBatch> for Unread {
     fn from(b: RecordBatch) -> Unread {
         let rows = b.num_rows();
-        Unread { cells: b.columns().iter().map(|a| Cell::from(a.clone())).collect(), rows }
+        Unread::of(b.columns().iter().map(|a| Cell::from(a.clone())).collect(), rows)
     }
 }
 
 impl Unread {
+    /// `rows` rows, the columns `cells`.
+    pub fn of(cells: Vec<Cell>, rows: usize) -> Unread { Unread { cells, rows, later: vec![] } }
+
+    /// Those of the rows `kept` that aren't left out by their key.
+    fn stay(&mut self, kept: Kept) -> Result<Kept> { self.later.iter_mut().try_fold(kept, |kept, (key, out)| out.among(key, kept)) }
+
     /// The rows (`at`, or all) a condition is true on: it is given the columns it reads, which `schema` names.
     pub fn trues(&mut self, t: &Term, schema: &SchemaRef, at: Option<&UInt32Array>) -> Result<BooleanBuffer> {
         if let (Some((op, than)), &[c]) = (&t.than, &t.reads[..]) {
@@ -136,17 +147,17 @@ impl Unread {
         trues(t.narrow.evaluate(&read)?, rows)
     }
 
-    /// Its columns `out` (all of them: None) of the rows kept, still unread.
+    /// Its columns `out` (all of them: None) of the rows kept, still unread. (None are left out later: `stay` said which are kept.)
     pub fn kept(self, kept: Kept, out: Option<&[usize]>) -> Result<Unread> {
         let cells = match out {
             Some(out) => out.iter().map(|&c| self.cells[c].clone()).collect(),
             None => self.cells,
         };
         let of = |rows: usize, pick: &dyn Fn(&ArrayRef) -> Result<ArrayRef>| {
-            Ok(Unread { cells: cells.iter().map(|c| Ok(Cell { array: pick(&c.array)?, ..c.clone() })).collect::<Result<_>>()?, rows })
+            Ok(Unread::of(cells.iter().map(|c| Ok(Cell { array: pick(&c.array)?, ..c.clone() })).collect::<Result<_>>()?, rows))
         };
         match kept {
-            Kept::All => Ok(Unread { cells, rows: self.rows }),
+            Kept::All => Ok(Unread::of(cells, self.rows)),
             Kept::At(at) => of(at.len(), &|a| Ok(take(a, &at, None)?)),
             Kept::Some(mask) => {
                 let f = FilterBuilder::new(&BooleanArray::new(mask, None)).optimize().build();
@@ -166,7 +177,8 @@ impl Unread {
         let most = most.max(1);
         (0..self.rows.div_ceil(most).max(1)).map(move |i| {
             let (at, rows) = (i * most, most.min(self.rows - i * most));
-            Unread { cells: self.cells.iter().map(|c| Cell { array: c.array.slice(at, rows), ..c.clone() }).collect(), rows }
+            let cut = |cells: &[Cell]| cells.iter().map(|c| Cell { array: c.array.slice(at, rows), ..c.clone() }).collect();
+            Unread { cells: cut(&self.cells), rows, later: self.later.iter().map(|(key, out)| (cut(key), out.clone())).collect() }
         })
     }
 
@@ -181,11 +193,11 @@ pub(crate) type Batches = Box<dyn Iterator<Item = Result<Unread>> + Send>;
 pub(crate) const TURN: usize = 64;
 
 /// `plan`'s partition `p` where it is a scan of columns held narrow, and the keys to look its rows up by; None for any
-/// other step.
+/// other step. `later`: does the caller leave out the rows whose key is found by a hash itself (`Unread::stay`)?
 #[cfg(feature = "lake")]
-fn held(plan: &Arc<dyn ExecutionPlan>, p: usize, ctx: &TaskContext) -> Option<(Batches, Lookups)> {
+fn held(plan: &Arc<dyn ExecutionPlan>, p: usize, ctx: &TaskContext, later: bool) -> Option<(Batches, Lookups)> {
     let most = ctx.session_config().batch_size();
-    let (batches, keys) = crate::hot::unread(plan, p)?;
+    let (batches, keys) = crate::hot::unread(plan, p, later)?;
     let split = move |b: Result<Unread>| {
         let (b, e) = b.map_or_else(|e| (None, Some(Err(e))), |b| (Some(b), None));
         b.into_iter().flat_map(move |b| b.split(most)).map(Ok).chain(e)
@@ -193,7 +205,7 @@ fn held(plan: &Arc<dyn ExecutionPlan>, p: usize, ctx: &TaskContext) -> Option<(B
     Some((Box::new(batches.flat_map(split)), keys))
 }
 #[cfg(not(feature = "lake"))]
-fn held(_: &Arc<dyn ExecutionPlan>, _: usize, _: &TaskContext) -> Option<(Batches, Lookups)> { None }
+fn held(_: &Arc<dyn ExecutionPlan>, _: usize, _: &TaskContext, _: bool) -> Option<(Batches, Lookups)> { None }
 
 /// What a scan of columns held in memory waits for before its rows are read (`hot::ready`): None where it waits for nothing.
 #[cfg(feature = "lake")]
@@ -242,7 +254,7 @@ pub(crate) fn stream(plan: &Arc<dyn ExecutionPlan>, p: usize, ctx: Arc<TaskConte
         let plan = plan.clone();
         return Ok(async move { ready.await?; stream(&plan, p, ctx) }.try_flatten_stream().boxed());
     }
-    let Some((mut batches, keys)) = held(plan, p, &ctx) else { return Ok(rows(plan.execute(p, ctx)?)) };
+    let Some((mut batches, keys)) = held(plan, p, &ctx, false) else { return Ok(rows(plan.execute(p, ctx)?)) };
     let mut took = 0;
     Ok(poll_fn(move |cx| loop {
         took += 1;
@@ -296,27 +308,26 @@ impl Runs for Sifted {
             let rows = async move { ready.await?; own.execute(&plan, p, ctx) }.try_flatten_stream();
             return Ok(Box::pin(RecordBatchStreamAdapter::new(shown.schema(), rows)));
         }
-        let Some((batches, keys)) = held(f.input(), p, &ctx) else { return shown.clone().execute(p, ctx) };
+        // (a condition that may fail asks no row that is left out: the scan leaves them out itself then)
+        let turns = !self.fails;
+        let Some((batches, keys)) = held(f.input(), p, &ctx, turns) else { return shown.clone().execute(p, ctx) };
         let schema = shown.schema();
         let mut sift = Sift::new(batches, schema.clone(), f.batch_size(), f.fetch());
         let (turn, schemas, out) = (self.turn.clone(), self.schemas.clone(), f.projection().as_ref().map(|out| out.to_vec()));
         let baseline = BaselineMetrics::new(&self.metrics, p);
         let selectivity: RatioMetrics = MetricBuilder::new(&self.metrics).with_type(MetricType::Summary).ratio_metrics("selectivity", p);
         let mut first = First::default();
-        let turns = !self.fails;
         let sifted = move |cx: &mut Context<'_>| {
             let time = baseline.elapsed_compute().timer();
             let got = sift.poll(cx, &mut |mut b| {
                 selectivity.add_total(b.rows);
                 let of = b.rows;
                 let filter = |b: &mut Unread, kept| turn.kept(of, kept, &mut |i, t, at| t.settled(&mut |way, t| b.trues(t, &schemas[i][way], at)));
-                let kept = match turns && keys.told() {
+                let by_keys = |b: &mut Unread, kept| b.stay(keys.cut(b, kept));
+                let kept = match turns && (keys.told() || !b.later.is_empty()) {
                     true => first.of(of, |keys_first| match keys_first {
-                        true => {
-                            let kept = keys.cut(&b, Kept::All);
-                            filter(&mut b, kept)
-                        }
-                        false => filter(&mut b, Kept::All).map(|kept| keys.cut(&b, kept)),
+                        true => by_keys(&mut b, Kept::All).and_then(|kept| filter(&mut b, kept)),
+                        false => filter(&mut b, Kept::All).and_then(|kept| by_keys(&mut b, kept)),
                     })?,
                     false => filter(&mut b, Kept::All).map(|kept| keys.cut(&b, kept))?,
                 };
@@ -624,14 +635,14 @@ pub(crate) mod tests {
     #[test]
     fn a_column_no_condition_reads_is_made_wide_for_the_rows_kept_alone() {
         let b = batches().swap_remove(3);
-        let mut unread = Unread { cells: b.columns().iter().cloned().map(held).collect(), rows: 1000 };
+        let mut unread = Unread::of(b.columns().iter().cloned().map(held).collect(), 1000);
         assert!(unread.cells[1].array.data_type() != b.column(1).data_type(), "the price is held narrow");
         unread.cells[0].read(None).unwrap();
         assert_eq!(&unread.cells[0].array, b.column(0), "a column read whole is wide from then on");
         let at = UInt32Array::from(vec![4, 8, 900]);
         assert_eq!(&unread.cells[1].read(Some(&at)).unwrap(), &take(b.column(1), &at, None).unwrap());
         for (kept, rows) in [(Kept::At(at.clone()), at.clone()), (Kept::Some(BooleanBuffer::collect_bool(1000, |i| i % 3 == 0)), (0..1000).filter(|i| i % 3 == 0).collect()), (Kept::All, (0..1000).collect())] {
-            let all = Unread { cells: unread.cells.clone(), rows: 1000 };
+            let all = Unread::of(unread.cells.clone(), 1000);
             let some = all.kept(kept, Some(&[3, 1])).unwrap();
             assert_eq!(some.rows, rows.len());
             assert!(some.cells[1].array.data_type() != b.column(1).data_type() && some.cells[1].array.len() == rows.len(), "still narrow, and the rows kept alone");

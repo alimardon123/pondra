@@ -5,7 +5,7 @@
 //! anything is said of it. The keys stay in the batches they came in, uncopied: their hashes and places alone are put in order.
 use crate::kept_keys::told;
 use crate::left_out::whole;
-use datafusion::arrow::array::{Array, ArrayRef, UInt32Array};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, UInt32Array};
 use datafusion::arrow::buffer::BooleanBuffer;
 use datafusion::arrow::compute::kernels::cmp::{eq, not_distinct};
 use datafusion::arrow::compute::{concat, interleave, take};
@@ -16,7 +16,8 @@ use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::logical_expr::EmitTo;
 use datafusion::physical_plan::aggregates::group_values::{new_group_values, GroupValues};
 use datafusion::physical_plan::aggregates::order::GroupOrdering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
 
 /// May rows be told apart by this column, so that two values are one to SQL where they are the same bytes, and only there? (No float: -0.0
 /// is 0.0. No jsonb: 1.0 is 1. No interval: a month may be 30 days. Nothing nested.)
@@ -51,6 +52,107 @@ fn same(a: &[ArrayRef], b: &[ArrayRef], nulls: bool) -> Result<BooleanBuffer> {
     Ok(all)
 }
 
+/// A number that equal values share, told at a glance and not worth a hash: a number is its own, a text's is its length and first
+/// bytes. None for a column of another type.
+fn glances(a: &ArrayRef) -> Option<Vec<u64>> {
+    // (a view: 32 bits of length and the first 4 bytes, or a text of 12 bytes or fewer whole)
+    let text = |v: &u128| if *v as u32 <= 12 { *v as u64 ^ mixed((*v >> 64) as u64) } else { *v as u64 };
+    Some(match a.data_type() {
+        DataType::Utf8View => a.as_string_view().views().iter().map(text).collect(),
+        DataType::BinaryView => a.as_binary_view().views().iter().map(text).collect(),
+        of => match of.primitive_width()? {
+            4 => a.to_data().buffer::<u32>(0)[..a.len()].iter().map(|v| (*v).into()).collect(),
+            8 => a.to_data().buffer::<u64>(0)[..a.len()].to_vec(),
+            16 => a.to_data().buffer::<i128>(0)[..a.len()].iter().map(|v| *v as u64 ^ mixed((*v >> 64) as u64)).collect(),
+            _ => return None,
+        },
+    })
+}
+
+/// `n`, its bits spread over the high ones.
+fn mixed(n: u64) -> u64 { n.wrapping_mul(0x9E37_79B9_7F4A_7C15) }
+
+/// What tells most rows that are no key's at a glance at one column, where that tells most: of a million user ids, whose hashes take
+/// longer than all else a scan does, all but a few begin as none of a thousand does.
+#[derive(Debug)]
+struct Glance {
+    column: usize, // (the one of the keys' that tells most of them apart)
+    bits: Vec<u64>,
+    looked: AtomicUsize,
+    met: AtomicUsize,
+    off: AtomicBool, // (it told too few)
+}
+
+impl Glance {
+    /// One row in as many or more is told to be no key's, once so many were looked at: else it isn't worth its look.
+    const TELLS: usize = 4;
+    const TRIAL: usize = 50_000;
+
+    /// Of keys whose columns are `batches`.
+    fn of(batches: &[Vec<ArrayRef>], rows: usize) -> Option<Glance> {
+        let words = (rows * RowKeys::BITS / 64).next_power_of_two();
+        let of = |column: usize| {
+            let mut bits = vec![0u64; words];
+            for b in batches {
+                for at in glances(&b[column])?.into_iter().map(|g| high(mixed(g), words * 64)) {
+                    bits[at / 64] |= 1 << (at % 64);
+                }
+            }
+            Some((bits.iter().map(|word| word.count_ones()).sum::<u32>(), column, bits))
+        };
+        let (_, column, bits) = (0..batches.first()?.len()).filter_map(of).max_by_key(|(told, ..)| *told)?;
+        Some(Glance { column, bits, looked: AtomicUsize::new(0), met: AtomicUsize::new(0), off: AtomicBool::new(false) })
+    }
+
+    /// The rows of `key` that may be a key's: a NULL may be.
+    fn may(&self, key: &[ArrayRef]) -> Option<BooleanBuffer> {
+        if self.off.load(Relaxed) {
+            return None;
+        }
+        let (column, places) = (&key[self.column], self.bits.len() * 64);
+        let has = |g: u64| { let at = high(mixed(g), places); self.bits[at / 64] >> (at % 64) & 1 };
+        let words = glances(column)?.chunks(64).map(|some| some.iter().rev().fold(0, |all, g| all << 1 | has(*g))).collect::<Vec<u64>>();
+        let mut may = BooleanBuffer::new(words.into(), 0, column.len());
+        if let Some(valid) = column.nulls() {
+            may = &may | &!valid.inner();
+        }
+        let looked = self.looked.fetch_add(may.len(), Relaxed) + may.len();
+        let met = self.met.fetch_add(may.count_set_bits(), Relaxed) + may.count_set_bits();
+        self.off.store(looked >= Self::TRIAL && met * Self::TELLS > looked, Relaxed);
+        Some(may)
+    }
+}
+
+/// Which rows of `key`, a batch's key columns, are one of any of `sets`. `nulls`: is a NULL a key as any other? Else it meets nothing.
+pub(crate) fn met_by(sets: &[&RowKeys], key: &[ArrayRef], nulls: bool) -> Result<BooleanBuffer> {
+    let rows = key.first().map_or(0, |c| c.len());
+    let mut met = vec![0u64; rows.div_ceil(64)];
+    let sets: Vec<_> = sets.iter().filter(|set| !set.by_hash.is_empty()).collect();
+    if sets.is_empty() {
+        return Ok(BooleanBuffer::new_unset(rows));
+    }
+    let mut meets = |row: u32| met[row as usize / 64] |= 1 << (row % 64);
+    let glances = sets.iter().map(|set| set.glance.get_or_init(|| Glance::of(&set.batches, set.rows)).as_ref()?.may(key)).collect::<Option<Vec<_>>>();
+    let may = glances.and_then(|all| all.into_iter().reduce(|a, b| &a | &b)).filter(|may| may.count_set_bits() * Glance::TELLS <= rows);
+    match may.map(|may| UInt32Array::from_iter_values(may.set_indices().map(|i| i as u32))) {
+        Some(at) if at.is_empty() => {}
+        Some(at) => {
+            let some = key.iter().map(|c| Ok(take(c, &at, None)?)).collect::<Result<Vec<_>>>()?;
+            let hashes = hashes(&some)?;
+            for set in &sets {
+                set.met(&some, &hashes, nulls)?.into_iter().for_each(|(row, _)| meets(at.value(row as usize)));
+            }
+        }
+        None => {
+            let hashes = hashes(key)?;
+            for set in &sets {
+                set.met(key, &hashes, nulls)?.into_iter().for_each(|(row, _)| meets(row));
+            }
+        }
+    }
+    Ok(BooleanBuffer::new(met.into(), 0, rows))
+}
+
 /// Some rows' keys, to look others' up among them.
 #[derive(Debug, Default)]
 pub(crate) struct RowKeys {
@@ -60,6 +162,7 @@ pub(crate) struct RowKeys {
     by_hash: Vec<(u64, u32)>, // (each one's hash and place, those of a bucket side by side)
     buckets: Vec<u32>,        // (where each bucket begins there, by the hash's high bits)
     bits: Vec<u64>,           // (a bit for each hash, its place the high bits too: most rows that are none's are told by it)
+    glance: OnceLock<Option<Glance>>,
     _room: Option<MemoryReservation>,
 }
 
@@ -67,8 +170,8 @@ impl RowKeys {
     /// The bits a key takes: one row in as many has a key's bit and not the key.
     const BITS: usize = 16;
 
-    /// What a key takes beside its columns, about: its hash and place, twice as they are put in order, its bucket and its bits.
-    pub(crate) const BYTES: usize = 2 * 16 + 8 + 4;
+    /// What a key takes beside its columns, about: its hash and place, twice as they are put in order, its bucket and its bits, twice too (`Glance`).
+    pub(crate) const BYTES: usize = 2 * 16 + 8 + 2 * 4;
 
     /// Of every row of `batches`: a key that comes again is there again.
     pub(crate) fn of(batches: Vec<Vec<ArrayRef>>, room: Option<MemoryReservation>) -> Result<RowKeys> {
@@ -237,6 +340,46 @@ mod tests {
         assert!(few.batches.len() <= 64, "{} batches", few.batches.len());
         for keys in [few, RowKeys::of(all.chunks(300).map(batch).collect(), None)?] {
             assert_eq!(keys.met(&whole, &hashes(&whole)?, false)?, (0..3000).map(|i| (i, i)).collect::<Vec<_>>());
+        }
+        Ok(())
+    }
+
+    /// The rows that are a key of either of two sets are found, and no other, whether a glance tells most of them or none: by random
+    /// texts, by some that begin alike, by short ones, by a number beside one that says nothing, by a decimal, a NULL among them.
+    #[test]
+    fn a_glance_hides_no_row() -> Result<()> {
+        use datafusion::arrow::array::{Date32Array, Decimal128Array, StringArray};
+        let n = 60_000i64;
+        let spread = |i: i64| i.wrapping_mul(0x5851_F42D_4C95_7F2D).rotate_left(31);
+        let some = |i: i64| (i % 1000 != 7).then_some(i);
+        let texts = |of: &dyn Fn(i64) -> String| Arc::new(StringViewArray::from_iter((0..n).map(|i| some(i).map(of)))) as ArrayRef;
+        let days = Arc::new(Date32Array::from_iter((0..n).map(|i| some(i).map(|i| (i % 5) as i32)))) as ArrayRef;
+        for (key, tells) in [
+            (vec![texts(&|i| format!("{:016x}{i:016x}", spread(i)))], true),
+            (vec![texts(&|i| format!("the key of the row {i:08}"))], false),
+            (vec![texts(&|i| format!("{i:x}"))], true),
+            (vec![days.clone(), Arc::new(Int64Array::from_iter_values(0..n))], true),
+            (vec![Arc::new(Decimal128Array::from_iter((0..n).map(|i| some(i).map(|i| i as i128 * 250)))), days.clone()], true),
+            (vec![Arc::new(StringArray::from_iter_values((0..n).map(|i| i.to_string())))], false), // (no view: none to look at)
+        ] {
+            let of = |from: usize, rows: usize| key.iter().map(|c| c.slice(from, rows)).collect::<Vec<_>>();
+            let sets = [RowKeys::of(vec![of(0, 30), of(41_000, 100)], None)?, RowKeys::of(vec![of(8000, 90)], None)?, RowKeys::default()];
+            for nulls in [false, true] {
+                for from in (0..n as usize).step_by(7500) {
+                    let asked = of(from, 7500);
+                    let met = met_by(&sets.iter().collect::<Vec<_>>(), &asked, nulls)?;
+                    let own = |row: usize| matches!(from + row, 0..30 | 41_000..41_100 | 8000..8090);
+                    // (a row of a NULL is one of a set's where NULLs are values and it has one the same)
+                    let null = |row: usize| asked.iter().any(|c| c.is_null(row));
+                    let alike = |row: usize| (0..30).chain(41_000..41_100).chain(8000..8090).any(|k| key.iter().zip(&asked).all(|(c, a)| c.is_null(k) == a.is_null(row) && c.slice(k, 1).to_data() == a.slice(row, 1).to_data()));
+                    for row in 0..7500 {
+                        let want = if null(row) { nulls && alike(row) } else { own(row) };
+                        assert_eq!(met.value(row), want, "row {} of {:?}, nulls {nulls}", from + row, key.iter().map(|c| c.data_type()).collect::<Vec<_>>());
+                    }
+                }
+            }
+            let glance = sets[0].glance.get().and_then(|g| g.as_ref());
+            assert_eq!(glance.is_some_and(|g| !g.off.load(Relaxed)), tells, "{:?}", key[0].data_type());
         }
         Ok(())
     }
