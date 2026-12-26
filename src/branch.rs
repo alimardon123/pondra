@@ -16,6 +16,9 @@ use serde_json::{json as j, Value};
 use object_store::ObjectStoreExt;
 use std::collections::BTreeMap;
 
+mod withheld; // (the tables that come without rows, as the branch's maker may not read them: ADR-162)
+pub use withheld::{Maker, Reads};
+
 /// The database's identity (`Identity`): bound by its first apply, never changed; a clone never copies it (`make`); `applies::bind` binds it.
 pub(crate) const IDENTITY: &str = "z/identity";
 /// The environment every branch sends (`project::section`; `applies::bind`): a branch's own database takes `[branch]`.
@@ -85,6 +88,9 @@ pub struct Bases {
     /// (`apply::schemas_named`, refused). Empty: all taken.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<String>,
+    /// The base's tables that are here without its rows, as the branch's maker may not read them whole there (ADR-162).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withheld: Vec<String>,
 }
 
 impl Bases {
@@ -180,6 +186,9 @@ pub struct Pin {
     /// When its branch last listed this lake (CLONE, REFRESH), once a renewal has moved `at_ms` on (`newest`). None: at `at_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listed_ms: Option<u64>,
+    /// Whose rights here its rows are held to, now and at each REFRESH (ADR-162). None: a pin from before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker: Option<Maker>,
 }
 
 impl Pin {
@@ -201,6 +210,8 @@ pub struct CloneOf {
     pub owner: Option<String>, // (who makes it, stamped where the statement comes in: `door`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<Agent>, // (the node's own making of an agent branch, `agent::ready`; `stamp` clears it from any other)
+    #[serde(default, skip_serializing_if = "Reads::none")]
+    pub reads: Reads, // (the tables of `from` its maker reads whole, stamped by `door`: the others come without rows)
 }
 
 /// What the new lake's leader is asked to make of itself.
@@ -220,6 +231,8 @@ pub struct Make {
     pub owner_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<Agent>, // (its mark, carried from the statement's `CloneOf` by `create`)
+    #[serde(default, skip_serializing_if = "Reads::none")]
+    pub reads: Reads, // (the base's tables that come with their rows: missing, none do)
 }
 
 fn yes() -> bool { true }
@@ -403,12 +416,19 @@ pub async fn create(lake: &Lake, name: &str, if_not_exists: bool, dir: Option<St
         None => None,
     };
     let owner_name = of.owner.clone();
+    // (whom the base asks again at a REFRESH: a server elsewhere's is whoever signs in there, which `pin` finds itself)
+    let maker = match &of.owner {
+        Some(n) if base == lake.url => Maker::User(n.clone()),
+        _ if away.is_some() || of.reads == Reads::All => Maker::Whole,
+        _ => Maker::Nobody,
+    };
+    let mut who = of.owner.clone();
     // Pins first, then the branch's first commit, which reads its base at a version that holds
     // its pin: every file it lists is then kept.
     let mut lakes = inherited.lakes.clone();
     let mut pinned = vec![];
     let made = async {
-        let pinning = pin_in(lake, &base, &dir, None, None, away.is_some(), Some(asker)).await;
+        let pinning = pin_in(lake, &base, &dir, None, None, away.is_some(), Some(asker), Some(maker)).await;
         let p = match base == lake.url {
             true => pinning?,
             false => pinning.with_context(|| match &away {
@@ -417,10 +437,19 @@ pub async fn create(lake: &Lake, name: &str, if_not_exists: bool, dir: Option<St
             })?,
         };
         pinned.push((base.clone(), p.key.clone()));
+        // (a server elsewhere's rows go by what its own answer says: one from before says nothing, so none come)
+        let reads = match p.reads {
+            Some(there) => of.reads.clone().and(there),
+            None if away.is_some() => Reads::default(),
+            None => of.reads.clone(),
+        };
+        if away.is_some() {
+            who = p.who.or(Some("the token this server signs in there with".into()));
+        }
         let schemas = schemas_taken(&of, p.schemas)?; // (refused here, after the pin: the error path lets it go)
         for (id, b) in inherited.lakes.iter() {
             // (the key their pins give this branch, not the one its base gave it)
-            let key = pin_in(lake, &b.url, &dir, Some(b.ms), None, b.away(), Some(asker)).await?.key;
+            let key = pin_in(lake, &b.url, &dir, Some(b.ms), None, b.away(), Some(asker), Some(Maker::Nobody)).await?.key; // (never refreshed from: the branch's own base is)
             if let Some(e) = lakes.get_mut(id) {
                 e.key = key.clone();
                 e.sealed = None; // (the inherited sealed key is the base branch's, never ours)
@@ -435,7 +464,7 @@ pub async fn create(lake: &Lake, name: &str, if_not_exists: bool, dir: Option<St
         // (the bucket keys of the bases on other servers, which the branch reads with)
         let urls: Vec<String> = lakes.values().filter(|b| b.read_only).map(|b| b.url.clone()).collect();
         let secrets = crate::ext::lent(lake, &urls).await?;
-        let make = Make { base: base.clone(), me: dir.clone(), lakes, schemas, data: of.data, secrets, owner, owner_name, agent: of.agent.clone() };
+        let make = Make { base: base.clone(), me: dir.clone(), lakes, schemas, data: of.data, secrets, owner, owner_name, agent: of.agent.clone(), reads };
         Box::pin(crate::write::send(&dir, Request::Ddl(Ddl::Branch(make), None, None), &lake.node)).await
     }.await;
     let made = match made {
@@ -451,7 +480,9 @@ pub async fn create(lake: &Lake, name: &str, if_not_exists: bool, dir: Option<St
     };
     let attached = attach(lake, name, dir).await?;
     let mut out = j!({"database": name, "cloned": of.from, "tables": made["tables"], "dir": attached["dir"]});
-    let notes: Vec<&str> = gone.as_deref().into_iter().chain(made["notice"].as_str()).collect();
+    let names = |k: &str| made[k].as_array().map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect::<Vec<String>>()).unwrap_or_default();
+    let withheld = withheld::notice(&names("withheld"), &names("withheld_views"), who.as_deref().unwrap_or("its maker"), &of.from);
+    let notes: Vec<&str> = gone.as_deref().into_iter().chain(made["notice"].as_str()).chain(withheld.as_deref()).collect();
     if !notes.is_empty() {
         out["notice"] = notes.join("; ").into();
     }
@@ -508,22 +539,27 @@ struct Pinned {
     at_ms: u64,
     key: Option<String>,
     schemas: Option<Vec<String>>,
+    reads: Option<Reads>, // (the tables there the branch's maker reads whole now; None: a base from before, or a pin that doesn't say whose it is)
+    who: Option<String>,  // (the maker, as that lake names it)
 }
 
 /// Pin `branch` in the lake at `at`: here, or through its own leader (invariant 20), with `key` when
 /// it has one (a branch's renewal, `keyed`). `lease`: the branch is on another server (`pin`). `asker`: who asks for it
-/// (None: the node's own renewal, `renew`, which lists nothing).
-async fn pin_in(lake: &Lake, at: &str, branch: &str, ms: Option<u64>, key: Option<&str>, lease: bool, asker: Option<&crate::auth::Principal>) -> Result<Pinned> {
+/// (None: the node's own renewal, `renew`, which lists nothing). `maker`: whose branch it is, as it is made (`pin`).
+#[allow(clippy::too_many_arguments)]
+async fn pin_in(lake: &Lake, at: &str, branch: &str, ms: Option<u64>, key: Option<&str>, lease: bool, asker: Option<&crate::auth::Principal>, maker: Option<Maker>) -> Result<Pinned> {
     let renewed = asker.is_none();
     let v = match at == lake.url {
-        true => pin(lake, branch, ms, lease, None, renewed, asker).await?,
-        false => Box::pin(crate::write::send_as(at, Request::Ddl(Ddl::Pin { lake: branch.into(), ms, lease, release: None, renewed }, None, None), key, &lake.node)).await?, // (the receiver stamps its release)
+        true => pin(lake, branch, ms, lease, None, renewed, asker, maker).await?,
+        false => Box::pin(crate::write::send_as(at, Request::Ddl(Ddl::Pin { lake: branch.into(), ms, lease, release: None, renewed, maker }, None, None), key, &lake.node)).await?, // (the receiver stamps its release)
     };
     Ok(Pinned {
         ms: v["ms"].as_u64().context("a pin's time")?,
         at_ms: v["at_ms"].as_u64().unwrap_or(0),
         key: v["key"].as_str().map(String::from),
         schemas: v["schemas"].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect()),
+        reads: serde_json::from_value(v["reads"].clone()).ok(),
+        who: v["maker"].as_str().map(String::from),
     })
 }
 
@@ -539,8 +575,10 @@ async fn unpin_in(lake: &Lake, at: &str, branch: &str, key: Option<&str>) -> Res
 /// carries its own base's on) while `branch` is there. A lease (a branch on another server) goes when
 /// it isn't renewed (`lapse`). `release`: what the asking server said it runs (`said_release`), None for this server's own.
 /// `renewed`: the pin is kept on, by a branch that lists nothing now (`Pin::listed_ms`; an older server's renewal doesn't say
-/// so, and holds more). `asker`: who asks for it (None: the node's own renewal, `renew`).
-pub async fn pin(lake: &Lake, branch: &str, ms: Option<u64>, lease: bool, release: Option<String>, renewed: bool, asker: Option<&crate::auth::Principal>) -> Result<Value> {
+/// so, and holds more). `asker`: who asks for it (None: the node's own renewal, `renew`). `maker`: whose branch it is, said as
+/// it is made, and taken from a node alone; none said, a branch listing this lake again (REFRESH), whose maker the pin keeps.
+#[allow(clippy::too_many_arguments)]
+pub async fn pin(lake: &Lake, branch: &str, ms: Option<u64>, lease: bool, release: Option<String>, renewed: bool, asker: Option<&crate::auth::Principal>, maker: Option<Maker>) -> Result<Value> {
     let (key, now) = (pin_key(branch), crate::log::now_ms());
     let mut release = release;
     let mut ms = ms.unwrap_or(now.saturating_sub(MARGIN_MS));
@@ -555,21 +593,43 @@ pub async fn pin(lake: &Lake, branch: &str, ms: Option<u64>, lease: bool, releas
     };
     let mut by = me.clone();
     let mut listed_ms = None;
+    let made = maker.is_some();
+    // (whoever signs in here is the maker, whatever the statement says; a node, or its token, says whose it is)
+    let mut maker = maker.map(|said| match asker.and_then(person) {
+        Some(n) => Maker::User(n),
+        None if limited => Maker::Nobody,
+        None => said,
+    });
     if let Some(p) = lake.cat.get::<Pin>(&key).await? {
         listed_ms = renewed.then(|| p.listed_ms.unwrap_or(p.at_ms));
         ensure!(!limited || p.by == me, crate::codes::coded("42501", format!("permission denied: {branch} is pinned by another; a CLONE grant renews only the pins it made")));
         ms = ms.min(p.ms);
         lease |= p.lease;
+        maker = maker.or(p.maker).or(p.by.clone().map(Maker::User)); // (one from before says who may only clone alone)
         release = release.or(p.release); // (a renewal that says nothing keeps what the last one said)
         if !limited {
             by = p.by; // (a cluster's or an admin's renewal keeps who made the pin)
         }
     }
-    lake.cat.commit(vec![(key, json(&Pin { lake: branch.into(), ms, at_ms: now, lease, by, release, listed_ms }))], &[]).await?;
+    lake.cat.commit(vec![(key, json(&Pin { lake: branch.into(), ms, at_ms: now, lease, by, release, listed_ms, maker: maker.clone() }))], &[]).await?;
     let mut out = j!({"pinned": branch, "ms": ms, "at_ms": now, "key": key_for(lake, branch).await?});
     // (a user granted CLONE on some schemas only: the branch takes only those, and says so here)
     if let Some(s) = asker.and_then(|a| a.scope.clones()).filter(|s| !s.is_empty()) {
         out["schemas"] = j!(s);
+    }
+    // (what its maker reads whole now: as it signed in, when it makes the branch, since a provider's token may give it roles its
+    // record hasn't; by its record, when the branch lists this lake again. A renewal lists nothing, and is told nothing)
+    let reads = match (&maker, asker) {
+        _ if renewed => None,
+        (Some(_), Some(a)) if made => Some(Reads::here(lake, &a.scope).await?),
+        (Some(m), _) => Some(m.reads(lake).await?),
+        (None, _) => None,
+    };
+    if let Some(r) = reads {
+        out["reads"] = serde_json::to_value(r)?;
+    }
+    if let Some(Maker::User(n)) = &maker {
+        out["maker"] = j!(n);
     }
     Ok(out)
 }
@@ -642,6 +702,9 @@ pub async fn door(lake: &Lake, d: &mut Ddl, asker: &crate::auth::Principal) -> R
         false => user_door(lake, d, asker).await?,
     }
     stamp(d, asker);
+    if let Ddl::CreateDatabase { clone: Some(of), .. } = d {
+        of.reads = Reads::of_clone(lake, &of.from, &asker.scope).await?; // (here, where the asker's grants are: the leader and the base are asked as the node)
+    }
     Ok(())
 }
 
@@ -722,10 +785,11 @@ async fn drop_as(lake: &Lake, name: &str, if_exists: bool, me: &str) -> Result<(
 fn stamp(d: &mut Ddl, asker: &crate::auth::Principal) {
     let Ddl::CreateDatabase { clone: Some(of), .. } = d else { return };
     of.agent = None; // (a person's clone never carries the mark, even from a raw request)
-    if !asker.name.is_empty() && !asker.operator && !crate::users::BUILT_IN.contains(&asker.name.as_str()) {
-        of.owner = Some(asker.name.clone());
-    }
+    of.owner = person(asker).or(of.owner.take());
 }
+
+/// The person `asker` is: none for a token's, whoever runs the nodes, or no one.
+fn person(asker: &crate::auth::Principal) -> Option<String> { Some(&asker.name).filter(|n| !n.is_empty() && !asker.operator && !crate::users::BUILT_IN.contains(&n.as_str())).cloned() }
 
 /// Branches as readers of the lake they are made from (`pins`): their pins hold its files, a pin on lease lapses
 /// (`lapse`), and a pin whose branch is gone goes (`sweep`).
@@ -793,7 +857,7 @@ pub async fn renew(lake: &Lake) {
         for base in b.lakes.values().filter(|b| b.away()) {
             let renewed = async {
                 let Some(key) = base.key()? else { return Ok(()) };
-                pin_in(&l, &base.url, &b.me, None, Some(&key), true, None).await.map(|_| ()) // (the node's own renewal)
+                pin_in(&l, &base.url, &b.me, None, Some(&key), true, None, None).await.map(|_| ()) // (the node's own renewal)
             };
             if let Err(e) = renewed.await {
                 eprintln!("renewing {}'s pin in {}: {e:#} (a pin let go isn't made again: what the branch reads of it may be gone; DROP DATABASE it and CLONE again)", b.me, base.url);
@@ -822,7 +886,8 @@ pub async fn seal_keys(lake: &Lake) -> Result<()> {
 /// entry but what is the base's alone (secrets, its keys, its publishing and members, the pins of
 /// its own branches), the base's files listed where they are, its log tail copied, and the
 /// counters (commits, segments, row ids) carried on, so rows keep their `_row_id` and `_version`
-/// and what the branch writes numbers after them.
+/// and what the branch writes numbers after them. A table its maker may not read whole comes with no rows, and nothing of
+/// them is in what is copied (ADR-162).
 pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<Value> {
     if let Some(b) = lake.cat.get::<Bases>(BASES).await? {
         if b.base != m.base {
@@ -847,6 +912,10 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
     // (a clone limited to schemas takes no log: its rows are every schema's, and the rows not yet in files are folded into the
     // branch's own files as REFRESH does, `fold_into` below; each record is taken by `takes_key`)
     let limit = !m.schemas.is_empty();
+    // (nor does one whose maker doesn't read everything: the log holds the rows of every table, dropped ones too)
+    let fold = limit || m.reads != Reads::All;
+    let rows = withheld::Rows::of(&snap, &m.reads);
+    let empty = |name: &str| !m.data || rows.withholds(name);
     // (what a branch never takes: the kinds the registry marks `Leave` (a secret, a share and a
     // recipient, with their comments: a branch hands nothing to another company), and the catalog's
     // own keys, which no kind has)
@@ -862,7 +931,7 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
     // (a clone with rows keeps the loads of the folders it takes: `copy.rs`, a file loaded once a version)
     let loads: Vec<String> = snap.iter().filter_map(|(k, v)| {
         let name = k.strip_prefix("t/")?;
-        if !wanted(name) || name.starts_with("pondra$") {
+        if !wanted(name) || name.starts_with("pondra$") || empty(name) {
             return None;
         }
         let meta: TableMeta = serde_json::from_slice(v).ok()?;
@@ -889,7 +958,7 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
                     puts.push((k.clone(), v));
                 }
             }
-            "dp" if limit => {
+            "dp" if fold => { // (a failed test's words, or an error's, may hold rows)
                 if let Some(v) = limited_record(v, &m.schemas) {
                     puts.push((k.clone(), v));
                 }
@@ -902,24 +971,16 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
                 if let Some(f) = meta.kept_by() {
                     return Err(TableMeta::kept_elsewhere(name, f, "a branch of its database comes in a later piece")); // (a branch reads no table's files another format keeps)
                 }
-                // (a limited clone's rows not yet in files, folded into the branch's own as REFRESH folds them: `refresh_body`)
-                let tail = match limit && m.data && meta.tiered < end {
+                // (the rows not yet in files of a clone that takes no log, folded into the branch's own as REFRESH folds them: `refresh_body`)
+                let tail = match fold && !empty(name) && meta.tiered < end {
                     true => Some(crate::tier::fold_into(&base, lake, name, &meta, meta.tiered, end, scope).await?),
                     false => None,
                 };
-                match m.data {
-                    true => listed(&mut meta, &id),
-                    false => {
-                        (meta.files, meta.versions, meta.sealed, meta.tiered, meta.purges, meta.changed, meta.sketch, meta.rows_at, meta.folded_late) = (vec![], vec![], None, end, vec![], false, Default::default(), 0, 0);
-                        meta.past_from = (!crate::tier::upsert(&meta)).then_some((end, crate::log::now_ms())); // (empty, its past is its own: a keyed one's begins at its first round, `tier::keeps_past`)
-                    }
+                match empty(name) {
+                    false => listed(&mut meta, &id),
+                    true => withheld::emptied(&mut meta, end),
                 }
-                // (a FOREIGN KEY whose parent's schema isn't taken is a fact here, which no write is held to: checked, it would find none
-                // of its keys, and refuse every row that names one)
-                for c in meta.constraints.iter_mut().filter(|c| c.is_link() && c.references.as_ref().is_some_and(|(parent, _)| !wanted(parent))) {
-                    (c.enforced, c.on, c.held) = Default::default();
-                    loose.push(format!("{name}'s constraint {} is NOT ENFORCED in the branch, which doesn't take the table it references", c.name));
-                }
+                loose.extend(loosened(name, &mut meta, wanted, |t| m.data && rows.withholds(t)));
                 // (what the base deletes, publishes and shares is the base's: never the branch's)
                 (meta.garbage, meta.garbage_deletes, meta.replaced, meta.shares, meta.publish) = Default::default();
                 if let Some(tail) = tail {
@@ -933,6 +994,7 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
             }
             "v" | "q" | "w" | "k" | "ix" | "ty" if !wanted(name) => {} // (an index and an enum type are their schema's too)
             "ns" if !m.schemas.is_empty() && !m.schemas.iter().any(|s| s == name) => {}
+            "w" if rows.withholds_bound(k) => {}
             "p" | "g" | "w" if !m.data => {} // (`g/`: the expiries of `p/`'s marks, and the old marks' cursor)
             "j" => {
                 // (nothing in a branch reaches the outside on its own: ALTER TASK … RESUME)
@@ -959,7 +1021,7 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
     // the branch's log starts after it. (One before it that does hold some was put in files as this ran, and goes next: kept
     // alone, it would leave a hole that whoever reads the log from there passes over without a word.)
     let (mut segments, mut log) = (vec![], vec![]);
-    if m.data && !limit {
+    if m.data && !fold {
         for (k, v) in snap.range(crate::store::seg_key(tiered + 1)..crate::store::seg_key(next)) {
             let mut seg: crate::store::Segment = serde_json::from_slice(v).with_context(|| k.clone())?;
             let n: u64 = k[2..].parse()?;
@@ -1005,7 +1067,11 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
         true => snap.range("ns/".to_string().."ns0".to_string()).map(|(k, _)| k[3..].to_string()).filter(|n| !m.schemas.contains(n)).collect(),
         false => vec![],
     };
-    let me = Bases { base: m.base.clone(), at_ms: crate::log::now_ms(), me: m.me.clone(), lakes: m.lakes.clone(), schemas: m.schemas.clone(), data: m.data, owner: m.owner_name.clone(), agent: m.agent.clone(), made: Some(MadeWith { n, defs }), left_out };
+    let (withheld, withheld_views) = match m.data {
+        true => withheld::named(&snap, &rows, wanted),
+        false => Default::default(), // (it has no rows of any)
+    };
+    let me = Bases { base: m.base.clone(), at_ms: crate::log::now_ms(), me: m.me.clone(), lakes: m.lakes.clone(), schemas: m.schemas.clone(), data: m.data, owner: m.owner_name.clone(), agent: m.agent.clone(), made: Some(MadeWith { n, defs }), left_out, withheld: withheld.clone() };
     puts.push((BASES.into(), json(&me)));
     // (the base's entries are written for its format: the branch starts there, or is refused while a node from before runs, 12-13 audit L11)
     let at = snap.get("format").and_then(|v| serde_json::from_slice::<crate::format::Stamp>(v).ok()).map_or(0, |s| s.format);
@@ -1025,6 +1091,9 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
     let mut out = j!({"branch": lake.url, "of": m.base, "tables": tables});
     if !loose.is_empty() {
         out["notice"] = loose.join("; ").into();
+    }
+    if !withheld.is_empty() {
+        (out["withheld"], out["withheld_views"]) = (withheld.into(), withheld_views.into());
     }
     Ok(out)
 }
@@ -1199,8 +1268,9 @@ pub async fn databases(lake: &Lake, scope: &crate::rights::Scope) -> Result<data
 /// log are written into b's own files, with their ids and versions; b's own rows of them go. b's
 /// counters first move past the base's, so what b writes next numbers after what it took (a newer
 /// keyed file's `ord` is greater: invariant 5). A view of them that b defines otherwise than its
-/// base, or one keeping state of its own (a window, sessions, a stream join), is refused by name. `ask`: what `Ddl::Refresh`
-/// says. `asker`: who asks.
+/// base, or one keeping state of its own (a window, sessions, a stream join), is refused by name. What b's maker may not read
+/// whole in the base now is refused where it is named, else left as b has it, and a view of the rest comes with no rows
+/// (ADR-162). `ask`: what `Ddl::Refresh` says. `asker`: who asks.
 /// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
 pub fn refresh<'a>(lake: &'a Lake, seq: &'a crate::log::Sequencer, lock: &'a crate::lake_lock::LakeLock, ask: (Option<String>, Vec<String>, Option<u64>), asker: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> {
     Box::pin(refresh_body(lake, seq, lock, ask, asker))
@@ -1210,6 +1280,22 @@ pub fn refresh<'a>(lake: &'a Lake, seq: &'a crate::log::Sequencer, lock: &'a cra
 /// theirs).
 fn let_go(old: TableMeta, now_ms: u64) -> Vec<(String, u64)> {
     old.garbage.into_iter().chain(old.files.into_iter().filter(|f| split(&f.path).is_none()).map(|f| (f.path, now_ms))).collect()
+}
+
+/// A FOREIGN KEY of `meta` (table `name`) whose parent isn't `taken`, or is `empty` here as its rows are withheld, is a fact, which no
+/// write is held to: checked, it would find none of its keys, and refuse every row that names one. Returns the notices.
+fn loosened(name: &str, meta: &mut TableMeta, taken: impl Fn(&str) -> bool, empty: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut said = vec![];
+    for c in meta.constraints.iter_mut().filter(|c| c.is_link()) {
+        let why = match &c.references {
+            Some((parent, _)) if !taken(parent) => "doesn't take the table it references",
+            Some((parent, _)) if parent != name && empty(parent) => "has no rows of the table it references",
+            _ => continue,
+        };
+        (c.enforced, c.on, c.held) = Default::default();
+        said.push(format!("{name}'s constraint {} is NOT ENFORCED in the branch, which {why}", c.name));
+    }
+    said
 }
 
 /// `refresh`'s body, as its box polls it.
@@ -1224,7 +1310,7 @@ async fn refresh_body(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
         let pinned = match other.cat.get::<Bases>(BASES).await? {
             Some(b) if b.base == lake.url => {
                 let away = b.own().is_some_and(|(_, b)| b.away());
-                let at = pin_in(lake, &b.base, &b.me, None, None, away, Some(&crate::auth::Principal::node())).await?.at_ms;
+                let at = pin_in(lake, &b.base, &b.me, None, None, away, Some(&crate::auth::Principal::node()), None).await?.at_ms;
                 lake.cat.wait_durable(lake.cat.committed()).await; // (that leader reads the bucket)
                 Some(at)
             }
@@ -1239,7 +1325,7 @@ async fn refresh_body(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
     let away = me.own().is_some_and(|(_, b)| b.away());
     let at = match pinned {
         Some(at) => at,
-        None => pin_in(lake, &me.base, &me.me, None, key.as_deref(), away, Some(asker)).await?.at_ms,
+        None => pin_in(lake, &me.base, &me.me, None, key.as_deref(), away, Some(asker), None).await?.at_ms,
     };
     let base = Lake::open(&me.base, false, false, lake.node.clone()).await.with_context(|| format!("opening {}", me.base))?;
     let snap = snapshot(&base, &pin_key(&me.me), at).await?;
@@ -1380,7 +1466,7 @@ mod tests {
 
     #[test]
     fn a_pin_with_no_maker_has_no_by_key_and_old_pins_read_back() {
-        let p = Pin { lake: "_base/x".into(), ms: 1, at_ms: 2, lease: false, by: None, release: None, listed_ms: None };
+        let p = Pin { lake: "_base/x".into(), ms: 1, at_ms: 2, lease: false, by: None, release: None, listed_ms: None, maker: None };
         let v = serde_json::to_value(&p).unwrap();
         assert!(v.get("by").is_none(), "{v}");
         let old: Pin = serde_json::from_str(r#"{"lake":"_base/x","ms":1,"at_ms":2}"#).unwrap();
@@ -1420,7 +1506,7 @@ mod tests {
 
     #[test]
     fn said_release_fills_only_a_pin_with_none() {
-        let pin = |release: Option<String>| Ddl::Pin { lake: "b".into(), ms: None, lease: true, release, renewed: false };
+        let pin = |release: Option<String>| Ddl::Pin { lake: "b".into(), ms: None, lease: true, release, renewed: false, maker: None };
         let fill = |mut d: Ddl, s: &str| {
             said_release(&mut d, s.into());
             d
@@ -1459,11 +1545,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pondra-branch-pin-{}", uuid::Uuid::new_v4().simple()));
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
         let said = |p: Option<Pin>| p.and_then(|p| p.release);
-        pin(&lake, "b", None, true, Some("0.40.0".into()), false, None).await?;
+        pin(&lake, "b", None, true, Some("0.40.0".into()), false, None, None).await?;
         assert_eq!(said(lake.cat.get::<Pin>(&pin_key("b")).await?).as_deref(), Some("0.40.0"));
-        pin(&lake, "b", None, true, None, true, None).await?;
+        pin(&lake, "b", None, true, None, true, None, None).await?;
         assert_eq!(said(lake.cat.get::<Pin>(&pin_key("b")).await?).as_deref(), Some("0.40.0"), "a renewal that says nothing keeps it");
-        pin(&lake, "b", None, true, Some("0.41.0".into()), true, None).await?;
+        pin(&lake, "b", None, true, Some("0.41.0".into()), true, None, None).await?;
         assert_eq!(said(lake.cat.get::<Pin>(&pin_key("b")).await?).as_deref(), Some("0.41.0"), "a renewal that says more makes it so");
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
