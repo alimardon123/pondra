@@ -49,9 +49,10 @@ pub trait TableFileFormat: Sync + std::fmt::Debug {
     /// `scan`, if it is this format's, filtering its rows as it decodes them (a filter's columns first, the others only
     /// for the rows it keeps), when it doesn't already: what a wide scan is read with (`optimize::late`). None: as it is.
     fn filtering(&self, _scan: &DataSourceExec) -> Option<Arc<dyn ExecutionPlan>> { None }
-    /// Is at most `most` of the work left of reading `scan`, one that `filtering` gave, where the keys a join tells it keep the share `kept` of its
-    /// rows, lying anywhere? As the pages of its largest file tell, and a look at some of its rows. false: its format doesn't say.
-    fn worth<'a>(&self, _scan: &'a DataSourceExec, _ctx: &'a Arc<TaskContext>, _kept: f64, _most: f64) -> BoxFuture<'a, bool> { Box::pin(async { false }) }
+    /// Is at most `most` of the work left of reading `scan`, one that `filtering` gave, where the condition `keys` of its filter (its
+    /// `expression_id`: the keys a join tells it) keeps the share `kept` of its rows, lying anywhere? As the pages of its largest file tell,
+    /// and a look at some of its rows. false: its format doesn't say.
+    fn worth<'a>(&self, _scan: &'a DataSourceExec, _ctx: &'a Arc<TaskContext>, _keys: u64, _kept: f64, _most: f64) -> BoxFuture<'a, bool> { Box::pin(async { false }) }
     /// The pages of `column` (a table's column) in `file`, as the file's own column says them: the rows a scan of `file` reads by its
     /// range, each page's least and greatest value and its NULLs (`best_pages.rs`). None: the format says none, or not for this file.
     fn pages<'a>(&self, _scan: &'a DataSourceExec, _ctx: &'a Arc<TaskContext>, _file: &'a PartitionedFile, _column: &'a str) -> BoxFuture<'a, Option<Pages>> { Box::pin(async { None }) }

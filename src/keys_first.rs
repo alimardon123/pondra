@@ -102,8 +102,9 @@ impl Finds {
                 // (one that isn't read yet, and won't be soon, isn't waited for)
                 let told = if few.soon { Some(few.told.await) } else { few.told.now_or_never() };
                 let Some(Ok(keys)) = told.filter(|t| t.as_ref().is_ok_and(|&n| n > 0 && n.saturating_mul(APART) <= few.distinct)) else { continue };
+                let Some(id) = few.filter.expression_id() else { continue };
                 crate::join_filters::complete(&few.filter).await; // (the join says its keys right after it has read them)
-                if format.worth(first, &ctx, keys as f64 / few.distinct as f64, LEFT).await {
+                if format.worth(first, &ctx, id, keys as f64 / few.distinct as f64, LEFT).await {
                     return true;
                 }
             }
