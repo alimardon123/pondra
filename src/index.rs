@@ -435,7 +435,7 @@ impl Rebuilt {
     /// What its index, or all its table's, build now, or why nothing is built.
     pub(crate) async fn asks(&self, lake: &Lake) -> Result<std::result::Result<Indexed, String>> {
         let table = &self.table;
-        let Some(meta) = lake.cat.get::<TableMeta>(&table_key(table)).await? else { return Ok(Err(format!("{table} was dropped"))) };
+        let Some(meta) = lake.cat.get::<TableMeta>(&table_key(table)).await? else { return Err(crate::codes::coded("42P01", format!("{table} was dropped or renamed while its files were copied"))) };
         let indexes = match &self.index {
             None => on(lake, table).await?,
             Some(name) => lake.cat.get::<Index>(&key(name)).await?.into_iter().collect(),

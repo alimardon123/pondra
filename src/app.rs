@@ -1062,8 +1062,8 @@ impl App {
                 };
                 // (what a round landed is told before its error is: the files it let go are deleted in time)
                 if !matches!(landed, Ok(0)) {
-                    let _upkeep = self.upkeep().await;
-                    crate::outside::publish_all(lake).await?;
+                    let (_upkeep, mut failed) = (self.upkeep().await, vec![]);
+                    self.publish(&mut failed).await; // (`publish_all` names a table it couldn't tell of, and the next step tries again)
                 }
                 let landed = landed?;
                 rewritten += landed;
@@ -1088,13 +1088,18 @@ impl App {
         let entry = || self.lake.cat.get::<crate::store::TableMeta>(&key);
         let Some(meta) = entry().await? else { return Ok(()) };
         if meta.changed && turn.elapsed() >= Duration::from_secs(10) {
-            self.tier(0, false).await?;
+            if let Err(e) = self.tier(0, false).await {
+                eprintln!("tiering beside REINDEX {table}: {e:#}"); // (some table's: the paced round tells of it too, and this one's files are copied all the same)
+            }
             *turn = crate::clock::Instant::now();
         }
         let from = crate::clock::Instant::now();
         while entry().await?.is_some_and(|m| m.replaced.len() > NAMED) {
             anyhow::ensure!(from.elapsed() < Duration::from_secs(600), crate::codes::coded("55006", format!("REINDEX {table}: a reader, a clone or a pin still holds the files it replaced; what it copied stays: run it again for the rest")));
-            self.retain().await?;
+            {
+                let _upkeep = self.upkeep().await; // (it writes entries it read: under the lake's lock, as each round's does)
+                self.retain().await?;
+            }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         Ok(())

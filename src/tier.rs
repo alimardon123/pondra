@@ -457,6 +457,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, nodes: &[String], me:
         return Ok(None);
     }
     let (shape, was) = (Swap::shape(meta), meta.shadows);
+    let seen = if checking { lake.cat.committed() } else { 0 }; // (what it is checked for may be news to the node that writes it)
     if !meta.key.is_empty() && (generations >= 8 || stale || soon(meta, crate::log::now_ms())) {
         // Tables other engines read compact fully (they see keyed tables as of their last full
         // compaction); the rest merge size-tiered runs.
@@ -465,7 +466,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, nodes: &[String], me:
             true => (Kind::Compact { upto: meta.tiered, rows: 0 }, "compact"), // everything: one row per key, deletes dropped
             false => (Kind::Squash { files: run.clone() }, "squash"),
         };
-        let (history, merged): (Vec<DataFile>, Vec<DataFile>) = crate::pace::slice(&lake.node, kind, deal(lake, vec![Job::new(table, meta, job)], nodes, me)).await?.into_iter().partition(|f| f.until > 0);
+        let (history, merged): (Vec<DataFile>, Vec<DataFile>) = crate::pace::slice(&lake.node, kind, deal(lake, vec![Job { seen, ..Job::new(table, meta, job) }], nodes, me)).await?.into_iter().partition(|f| f.until > 0);
         let new: Vec<String> = merged.iter().map(|f| f.path.clone()).collect();
         // (its delete markers, kept to shadow what's older: positions of its own files, `shadow`)
         let mut after = meta.clone();

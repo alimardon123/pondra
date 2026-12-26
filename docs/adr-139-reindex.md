@@ -23,11 +23,24 @@ files are read as before until a merge happens to write them again, and a full-s
    memory a merge may take, and commits. Each copy lands by itself: one whose file changed meanwhile is let go and made again. Between two rounds
    the table's own upkeep has its turn: compaction, a changed table's folds and purges, publishing, and the old files' retention.
 5. **Two looks.** The second finds files committed since the first by a write that began before the index, or by a node of an older release, and copies
-   those on the leader.
+   those on the leader. (A node of an older release in the cluster copies a file as a merge writes it: the same rows, maybe sorted or cut anew.)
 
 ## What it costs and gives
 
-@@NUMBERS@@
+11.2 million real log lines (HDFS from Loghub) loaded before the index, four cores, local disk, each query a new `pondra sql` process in turns,
+medians of 5:
+
+| | no index | after REINDEX | loaded with the index |
+|---|---|---|---|
+| `LIKE '%blk_2961385741473448487%'` | 553 ms | **114 ms** | 115 ms |
+| `LIKE '%ERR-2471%'`, not there | 411 ms | **109 ms** | 99 ms |
+| `contains(message, '10.251.67.113:54778')` | 467 ms | **159 ms** | 159 ms |
+| `regexp_like(message, 'ERR-2471')` | 850 ms | **105 ms** | 104 ms |
+| `max(length(message))`, every row | 469 ms | 450 ms | 477 ms |
+
+The REINDEX took 5.9 s (12 s of CPU, 360 MB at most); a second one 0.03 s. The old files stay until their retention, so a table takes up to
+twice its room meanwhile. On three nodes, with an INSERT and a DELETE a time going to each of three tables during nine REINDEXes, every
+row was there once and no write failed.
 
 ## Not done
 

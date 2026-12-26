@@ -31,7 +31,11 @@ pub(crate) struct Work {
 pub(crate) struct Copies {
     swaps: Vec<Swap>,
     failed: Option<anyhow::Error>, // (a copy that failed, told once the others have landed)
+    _named: Option<BeingMerged>, // (until they have landed, a tier step leaves the table be where it would let one go)
 }
+
+/// The table went away while its files were copied.
+fn went(table: &str) -> anyhow::Error { crate::codes::coded("42P01", format!("{table} was dropped or renamed while its files were copied")) }
 
 impl Work {
     pub(crate) fn done(&self) -> bool { self.todo.is_empty() }
@@ -50,10 +54,10 @@ impl Work {
     async fn look_at(&mut self, lake: &Lake, files: &[DataFile], want: &Indexed) -> Result<()> {
         let ctx = lake.session();
         let new = files.iter().filter(|f| !self.good.contains(&f.path));
-        // (a file of another format, from before the table went back to Parquet, or one whose size isn't known, is copied unread)
+        // (a file of another format, from before the table went back to Parquet, another engine's, or one whose size isn't known, is copied unread)
         let looked = new.map(|f| {
             let ctx = &ctx;
-            async move { anyhow::Ok((f.path.clone(), f.bytes == 0 || !f.format.is_empty() || lacks(&*footer(lake, ctx, f).await?, want))) }
+            async move { anyhow::Ok((f.path.clone(), f.bytes == 0 || !f.format.is_empty() || f.lineage.is_some() || lacks(&*footer(lake, ctx, f).await?, want))) }
         });
         let looked: Vec<(String, bool)> = futures::stream::iter(looked.collect::<Vec<_>>()).buffer_unordered(FOOTERS).try_collect().await?;
         for (path, lacking) in looked {
@@ -83,16 +87,12 @@ impl Work {
     /// it finds none of `todo` in the table any more (merged since, say: a second look sees what took their place).
     /// A keyed table that others read is compacted whole instead, as its positions name the rows that newer files shadow.
     pub(crate) async fn copies(&mut self, lake: &Lake, table: &str, nodes: &[String], me: &str) -> Result<Copies> {
-        let none = Copies { swaps: vec![], failed: None };
-        let Some(meta) = lake.cat.get::<TableMeta>(&table_key(table)).await? else {
-            self.todo.clear();
-            return Ok(none);
-        };
-        let _named = BeingMerged::of(lake, table)?; // (a tier step leaves it be where it would let a copy go)
+        let _named = Some(BeingMerged::of(lake, table)?);
+        let meta = lake.cat.get::<TableMeta>(&table_key(table)).await?.ok_or_else(|| went(table))?;
         let mut files: Vec<DataFile> = meta.files.iter().filter(|f| self.todo.contains(&f.path)).cloned().collect();
         if !files.is_empty() && !meta.key.is_empty() && !meta.publish.is_empty() {
             let swap = merge(lake, table, &meta, nodes, me, true, true, &self.todo).await?;
-            return Ok(Copies { swaps: swap.into_iter().collect(), failed: None });
+            return Ok(Copies { swaps: swap.into_iter().collect(), failed: None, _named });
         }
         if files.is_empty() {
             let list = self.placed(lake, &meta).await?;
@@ -103,7 +103,7 @@ impl Work {
         }
         if files.is_empty() {
             self.todo.clear();
-            return Ok(none);
+            return Ok(Copies { swaps: vec![], failed: None, _named });
         }
         let (mut bytes, most) = (0, ROUND.1 * nodes.len().max(1) as u64);
         let taken = files.iter().take(ROUND.0).take_while(|f| { bytes += f.bytes; bytes - f.bytes < most }).count();
@@ -121,14 +121,14 @@ impl Work {
             async move { Ok(Swap { came: deal(lake, vec![job], nodes, me).await?, gone: vec![f], history: vec![], shape, shadows }) }
         })).buffer_unordered(at_once).collect().await;
         let (swaps, failed): (Vec<_>, Vec<_>) = made.into_iter().partition(|m| m.is_ok());
-        Ok(Copies { swaps: swaps.into_iter().filter_map(Result::ok).collect(), failed: failed.into_iter().find_map(Result::err) })
+        Ok(Copies { swaps: swaps.into_iter().filter_map(Result::ok).collect(), failed: failed.into_iter().find_map(Result::err), _named })
     }
 
     /// Swaps a round's copies in, under the lake's lock its caller holds, in one commit: each file whose record is still what
     /// was copied (`Swap::fits`; one that isn't is copied again by a later round). A file a manifest holds comes out of it, and
     /// the manifest's others go back into one. Returns how many files it took the place of.
     pub(crate) async fn land(&mut self, lake: &Lake, table: &str, made: Copies) -> Result<u64> {
-        let Copies { swaps, failed } = made;
+        let Copies { swaps, failed, _named } = made;
         let landed = match swaps.is_empty() {
             true => 0,
             false => self.swap_in(lake, table, swaps).await?,
@@ -139,8 +139,7 @@ impl Work {
     async fn swap_in(&mut self, lake: &Lake, table: &str, swaps: Vec<Swap>) -> Result<u64> {
         let Some(mut meta) = lake.cat.get::<TableMeta>(&table_key(table)).await? else {
             futures::future::join_all(swaps.into_iter().map(|s| s.let_go(lake))).await; // (dropped while they were copied)
-            self.todo.clear();
-            return Ok(0);
+            return Err(went(table));
         };
         let gone: HashSet<String> = swaps.iter().flat_map(|s| &s.gone).map(|f| f.path.clone()).collect();
         let inline: HashSet<String> = meta.files.iter().map(|f| f.path.clone()).collect();
@@ -154,8 +153,6 @@ impl Work {
         let mut landed = 0;
         for swap in swaps {
             let (gone, came): (Vec<String>, Vec<String>) = (swap.gone.iter().map(|f| f.path.clone()).collect(), swap.came.iter().map(|f| f.path.clone()).collect());
-            let shadows = swap.shadows && super::shadowing(&meta);
-            let swap = Swap { shadows, ..swap };
             if swap.onto(lake, &mut meta).await {
                 landed += gone.len() as u64;
                 if gone.iter().any(|p| !inline.contains(p)) {
@@ -167,6 +164,7 @@ impl Work {
         if landed == 0 {
             return Ok(0);
         }
+        meta.shadows &= super::shadowing(&meta); // (a keyed table published no longer: its copies left the positions behind)
         back.extend(meta.files.iter().filter(|f| self.copied.contains(&f.path) && (meta.stamped == 0 || f.since > 0)).map(|f| f.path.clone()));
         back.retain(|p| meta.files.iter().any(|f| f.path == *p));
         crate::manifest::seal_these(lake, table, &mut meta, &back).await?;
