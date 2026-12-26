@@ -89,8 +89,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 292. **A join builds a table a thread only where that gives the same rows** (`optimize::SharedBuilds`): a
    join whose side to build has a million rows or more, whose rows are then grouped by its keys
    alone, or a semi or anti join checking only its keys of a table of 50,000 rows or more for a
-   million rows or more (TPC-H q4), hashes both sides by the keys instead of building one table
-   every thread probes; never a NOT IN's (null-aware: its one table must see every NULL of the
+   million rows or more, hashes both sides by the keys instead of building one table every thread
+   probes (not where the other side's scan looks its keys up itself, 540: TPC-H q4); never a NOT IN's (null-aware: its one table must see every NULL of the
    subquery, as DataFusion keeps it), a HAVING's few groups (`HavingBuilds`) or a spread query's
    joins (its exchanges are the spread analysis's). `harness.py hot`: "NOT IN a subquery with a
    NULL keeps no row…" fails with a NOT IN hashed (the threads that never met the NULL keep their
@@ -396,11 +396,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    DataFusion's two steps. An item of such a list, `(array_agg(x ORDER BY y))[n]`, is its first or last row, or under a GROUP BY
    the list's item (`OverLists`): DataFusion's `nth_value` can take rows in one order alone, and two of them were refused.
    `cargo test --lib ordered_aggs::`, tests/forms/kept_order.slt, tests/forms/lists_in_order.slt
-579. **A ROLLUP's rows are looked up once while its groups are few** (`sets_once.rs`). A partial aggregate of grouping sets, one of
-   which is of all the keys, finds its groups by all of them in `few_groups`' table, and puts each group up once for each set, with
-   its states: rows as the partial aggregate's own, which the final one merges. (No second table of each set's groups: a
-   `PartialReduce` of grouping sets loses the set's column when it spills.) The rows left once there are too many groups go to
-   DataFusion's, which looks each row up by every set, and so does a partition of no rows (the grand total has a row there).
+579. **A ROLLUP's rows are looked up once, and its coarser sets among the finer one's groups** (`sets_once.rs`). A partial aggregate
+   of grouping sets, one of which is of all the keys, finds its groups by all of them as a plain GROUP BY does, and each other
+   set's among the groups of the set with the fewest keys more, from their states. What goes up are a partial aggregate's rows,
+   which the final one merges. So nothing spills here: a set whose memory is refused sends up the groups it has and begins
+   again (a `PartialReduce` of grouping sets loses the set's column when it spills), and one whose first rows are mostly groups
+   of their own sends the rest on as they come. A partition of no rows is DataFusion's (the grand total has a row there).
    DISTINCT and ordered aggregates, those that go by their rows' order (`kept_order::exec_in_turn`), and those whose state is a
    list, stay with DataFusion's.
    `cargo test --lib sets_once::`, `tests/forms/grouping_sets.slt`
