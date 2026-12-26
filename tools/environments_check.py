@@ -25,7 +25,7 @@ key of prod's bucket and prod's URL, clones a schema of it into its own bucket a
 Two gates in front of moto (`Gate`) refuse what dev's own key may not reach and what the read-only key
 may not write, and count it: the check asserts the counts.
 """
-import argparse, base64, glob, http.client, http.server, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
+import argparse, base64, glob, http.client, http.server, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -1234,6 +1234,105 @@ def limited_clone_check(bin, work, port, root):
     return checks
 
 
+def accept_counter(port):
+    """A stand-in server: it counts the connections it takes and closes each at once. A call a branch makes to it shows here."""
+    count, srv = [0], socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", port))
+    srv.listen(16)
+
+    def run():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            count[0] += 1
+            c.close()
+
+    threading.Thread(target=run, daemon=True).start()
+    return count, srv
+
+
+def waiting_check(bin, work, port, root):
+    """What a branch copies from its base and waits for (ADR-162, `branch::copied`): a connection, an attached lake and a
+    function's address are refused in the branch with the words that name the fix (55000), the base still works, and nothing
+    reaches the outside from the branch until it is bound there (the stand-in counts the connections it takes). Bound here,
+    each works: CREATE OR REPLACE CONNECTION, a plain ATTACH, POST /functions/{name}. An apply's `[branch] attach` binds one
+    too, and a clone limited to a schema, which leaves its base's attachments out, attaches them again on its apply."""
+    drop, env = os.path.join(work, "wdrop"), {"PONDRA_PURGE_ROWS": "1"}  # (a connection's folder is the machine's own)
+    os.makedirs(drop, exist_ok=True)
+    open(os.path.join(drop, "data.csv"), "w").write("id\n1\n2\n")
+    ext, ext2 = root + "/wext", root + "/wext2"  # (lakes attached by name)
+    for d in (ext, ext2):
+        n = Node(bin, d, port + 60, work, "--retain-secs", "1", env=env, token=False).start()
+        n.q("CREATE TABLE t (id BIGINT)")
+        n.q("INSERT INTO t VALUES (7)")
+        n.stop()
+    count, srv = accept_counter(port + 66)
+    stand = f"http://127.0.0.1:{port + 66}"
+    checks, fn = {}, {"flight": stand, "args": ["Int64"], "returns": "Int64"}
+
+    def rows(n, sql):
+        return [tuple(r.values()) for r in n.q(sql)]
+
+    def refused(n, sql):
+        try:
+            n.q(sql)
+            return ""
+        except Failed as e:
+            return str(e)
+
+    prod = Node(bin, root + "/wprod", port + 61, work, "--retain-secs", "1", env=env).start()
+    try:
+        prod.q("CREATE SCHEMA sales")
+        prod.q("CREATE TABLE sales.orders (id BIGINT)")
+        prod.q(f"CREATE CONNECTION crm TYPE folder WITH (url = '{drop}')")
+        prod.q(f"ATTACH '{ext}' AS ext")
+        prod.q(f"ATTACH '{ext2}' AS ext2")
+        prod.call("POST", "/functions/fx", fn)
+        checks["control: the base reads its connection's file, its attached lake, and calls its function (the stand-in counts the call)"] = \
+            rows(prod, "SELECT count(*) AS n FROM '@crm/data.csv'") == [(2,)] and rows(prod, "SELECT id FROM ext.t") == [(7,)] \
+            and bool(refused(prod, "SELECT fx(1)")) and count[0] > 0
+        prod.q("CREATE DATABASE wdev CLONE wprod")
+        dev = Node(bin, root + "/wdev", port + 62, work, "--retain-secs", "1", env=env, token=False).start()
+        seen = count[0]
+        m_conn = refused(dev, "SELECT count(*) FROM '@crm/data.csv'")
+        m_att = refused(dev, "SELECT id FROM ext.t")
+        m_fn = refused(dev, "SELECT fx(1)")
+        checks["a branch refuses each of the three, with the words that name the fix: %s" % m_conn[:100]] = \
+            "crm waits in this branch" in m_conn and "ext waits in this branch" in m_att and "fx waits in this branch" in m_fn \
+            and all("55000" in m for m in (m_conn, m_att, m_fn))
+        checks["…and none of them reaches the stand-in before it is bound"] = count[0] == seen
+        checks["…while the base still reads them"] = rows(prod, "SELECT count(*) AS n FROM '@crm/data.csv'") == [(2,)] and rows(prod, "SELECT id FROM ext.t") == [(7,)]
+        dev.q(f"CREATE OR REPLACE CONNECTION crm TYPE folder WITH (url = '{drop}')")
+        checks["…a connection works once the branch binds it (CREATE OR REPLACE CONNECTION)"] = rows(dev, "SELECT count(*) AS n FROM '@crm/data.csv'") == [(2,)]
+        dev.q(f"ATTACH '{ext}' AS ext")
+        checks["…an attached lake works once it is attached again (a plain ATTACH)"] = rows(dev, "SELECT id FROM ext.t") == [(7,)]
+        seen = count[0]
+        dev.call("POST", "/functions/fx", fn)
+        refused(dev, "SELECT fx(1)")
+        checks["…and a function works once defined here, reaching its server (the stand-in counts the call)"] = count[0] > seen
+        wproj = '[project]\nname = "wproj"\n\n[env.prod]\n\n[branch]\nattach.ext2 = { url = "%s" }\n\n[env.test]\n' % ext2
+        dev.call("PUT", "/files/wproj/pondra.toml", wproj)
+        dev.q("CALL apply('wproj', env => 'branch')")
+        checks["an apply with [branch] attach binds the attachment it names: it is waiting before, read after"] = \
+            rows(dev, "SELECT id FROM ext2.t") == [(7,)]
+        prod.q("CREATE DATABASE wlim CLONE wprod WITH (schemas = (sales))")
+        lim = Node(bin, root + "/wlim", port + 63, work, "--retain-secs", "1", env=env, token=False).start()
+        checks["a clone limited to a schema leaves its base's attachments out: %s" % [r["name"] for r in lim.q("SELECT name FROM pondra.databases")]] = \
+            "ext2" not in [r["name"] for r in lim.q("SELECT name FROM pondra.databases")]
+        lim.call("PUT", "/files/wproj/pondra.toml", wproj)
+        lim.q("CALL apply('wproj', env => 'branch')")
+        checks["…and its apply attaches the one the project names again"] = rows(lim, "SELECT id FROM ext2.t") == [(7,)]
+        lim.stop()
+        dev.stop()
+    finally:
+        prod.stop()
+        srv.close()
+    return checks
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--new", default=os.path.join(HERE, "..", "target", "release", "pondra"), help="this build's binary")
@@ -1249,7 +1348,8 @@ def main():
     parts = [lambda: across_check(new, work, a.port)] if a.across else [
         lambda: environments_check(new, work, a.port, root), lambda: signed_in_check(new, work, a.port, root),
         lambda: protect_check(new, work, a.port, root), lambda: layout_b_check(new, work, a.port), lambda: owners_check(new, work, a.port, root),
-        lambda: sealed_later_check(new, work, a.port, root), lambda: limited_clone_check(new, work, a.port, root)]
+        lambda: sealed_later_check(new, work, a.port, root), lambda: limited_clone_check(new, work, a.port, root),
+        lambda: waiting_check(new, work, a.port, root)]
     checks = {}
     try:
         for i, part in enumerate(parts):
