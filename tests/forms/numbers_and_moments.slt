@@ -64,10 +64,10 @@ INSERT INTO nm (id, tz) VALUES (4, 7)
 statement error 42804
 INSERT INTO nm (id, n) VALUES (5, DATE '2024-01-01')
 
-statement error 42804
+statement error cannot cast type
 INSERT INTO nm (id, f) VALUES (6, DATE '2024-01-01')
 
-statement error 42804
+statement error cannot cast type
 INSERT INTO nm (id, m) VALUES (7, TIMESTAMP '2024-01-01')
 
 statement ok

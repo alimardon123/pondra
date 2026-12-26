@@ -1,0 +1,262 @@
+# CREATE TABLE … (LIKE t), with what INCLUDING and EXCLUDING say of its defaults, its identity, its checks and its keys; a table made
+# of a query WITH NO DATA, or with a list of names alone; trim(LEADING FROM x). The answers are Postgres 16's.
+
+statement ok
+CREATE TABLE tl_a (id serial PRIMARY KEY, name text NOT NULL DEFAULT 'none' UNIQUE, qty numeric(8,2) CONSTRAINT tl_pos CHECK (qty > 0), tags int[], at timestamptz, len varchar(3))
+
+statement ok
+INSERT INTO tl_a (name, qty) VALUES ('first', 1.5)
+
+statement ok
+CREATE TABLE tl_plain (LIKE tl_a)
+
+query TTT
+SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_name = 'tl_plain' ORDER BY ordinal_position
+----
+id integer NO
+name text NO
+qty numeric YES
+tags ARRAY YES
+at timestamp with time zone YES
+len character varying YES
+
+statement ok
+INSERT INTO tl_plain (id, name, qty) VALUES (1, 'a', -1), (1, 'a', -1)
+
+statement error 23502
+INSERT INTO tl_plain (id, qty) VALUES (2, 3)
+
+statement error 23502
+INSERT INTO tl_plain (name) VALUES ('b')
+
+statement error 22001
+INSERT INTO tl_plain (id, name, len) VALUES (3, 'c', 'four')
+
+query ITR
+SELECT id, name, qty FROM tl_plain ORDER BY id, name
+----
+1 a -1
+1 a -1
+
+statement ok
+CREATE TABLE tl_defaults (LIKE tl_a INCLUDING DEFAULTS)
+
+statement ok
+INSERT INTO tl_defaults (qty) VALUES (-2)
+
+statement ok
+INSERT INTO tl_defaults (qty) VALUES (-3)
+
+query TTR
+SELECT id > 1 AS counted, name, qty FROM tl_defaults ORDER BY id
+----
+true none -2
+true none -3
+
+statement ok
+CREATE TABLE tl_all (LIKE tl_a INCLUDING ALL)
+
+statement ok
+INSERT INTO tl_all (name, qty) VALUES ('x', 1)
+
+statement error 23505
+INSERT INTO tl_all (name, qty) VALUES ('x', 2)
+
+statement error 23514
+INSERT INTO tl_all (name, qty) VALUES ('y', -2)
+
+statement error 23505
+INSERT INTO tl_all (id, name) SELECT id, 'z' FROM tl_all
+
+query TR
+SELECT name, qty FROM tl_all ORDER BY name
+----
+x 1
+
+statement ok
+CREATE TABLE tl_mixed (first int, LIKE tl_a INCLUDING ALL EXCLUDING INDEXES EXCLUDING DEFAULTS, last text DEFAULT 'end')
+
+query T
+SELECT column_name FROM information_schema.columns WHERE table_name = 'tl_mixed' ORDER BY ordinal_position
+----
+first
+id
+name
+qty
+tags
+at
+len
+last
+
+statement ok
+INSERT INTO tl_mixed (id, name, qty) VALUES (1, 'a', 1), (1, 'a', 2)
+
+statement error 23514
+INSERT INTO tl_mixed (id, name, qty) VALUES (1, 'a', 0)
+
+statement error 23502
+INSERT INTO tl_mixed (id, qty) VALUES (1, 4)
+
+query TITRT
+SELECT first, id, name, qty, last FROM tl_mixed ORDER BY qty
+----
+NULL 1 a 1 end
+NULL 1 a 2 end
+
+statement error 42701
+CREATE TABLE tl_two (LIKE tl_a, LIKE tl_a)
+
+statement error 42P01
+CREATE TABLE tl_none (LIKE tl_nothing)
+
+statement error 42701
+CREATE TABLE tl_twice (id int PRIMARY KEY, LIKE tl_defaults INCLUDING ALL)
+
+statement error 42601
+CREATE TABLE tl_word (LIKE tl_a INCLUDING NOTHING)
+
+statement ok
+CREATE VIEW tl_v AS SELECT id, name, qty * 2 AS twice, qty > 1 AS big FROM tl_a
+
+statement ok
+CREATE TABLE tl_ofview (LIKE tl_v INCLUDING ALL, extra date)
+
+query TT
+SELECT column_name, is_nullable FROM information_schema.columns WHERE table_name = 'tl_ofview' ORDER BY ordinal_position
+----
+id YES
+name YES
+twice YES
+big YES
+extra YES
+
+statement ok
+CREATE TABLE tl_ident (k int GENERATED ALWAYS AS IDENTITY, v text)
+
+statement ok
+CREATE TABLE tl_id1 (LIKE tl_ident)
+
+statement error 23502
+INSERT INTO tl_id1 (v) VALUES ('a')
+
+statement ok
+CREATE TABLE tl_id2 (LIKE tl_ident INCLUDING IDENTITY)
+
+statement ok
+INSERT INTO tl_id2 (v) VALUES ('a'), ('b')
+
+query IT
+SELECT k, v FROM tl_id2 ORDER BY k
+----
+1 a
+2 b
+
+statement error 428C9
+INSERT INTO tl_id2 (k, v) VALUES (9, 'c')
+
+statement ok
+CREATE TABLE "date" (d int NOT NULL)
+
+statement ok
+CREATE TABLE tl_date (LIKE "date")
+
+statement error 23502
+INSERT INTO tl_date VALUES (NULL)
+
+statement ok
+CREATE TEMP TABLE tl_temp (LIKE tl_plain INCLUDING ALL)
+
+statement error 23502
+INSERT INTO tl_temp (id, name) VALUES (1, NULL)
+
+statement ok
+CREATE TABLE IF NOT EXISTS tl_plain (LIKE tl_a INCLUDING ALL)
+
+statement ok
+CREATE TABLE tl_empty AS SELECT id, name, qty * 2 AS twice FROM tl_a WITH NO DATA
+
+query I
+SELECT count(*) FROM tl_empty
+----
+0
+
+query T
+SELECT column_name FROM information_schema.columns WHERE table_name = 'tl_empty' ORDER BY ordinal_position
+----
+id
+name
+twice
+
+statement ok
+CREATE TABLE tl_full AS SELECT id, name FROM tl_a ORDER BY id LIMIT 5 WITH DATA
+
+query IT
+SELECT * FROM tl_full
+----
+1 first
+
+statement ok
+CREATE TABLE tl_group (a, n) AS SELECT name, count(*) FROM tl_a GROUP BY name WITH NO DATA
+
+query ITT
+SELECT count(*), min(a), max(n) FROM tl_group
+----
+0 NULL NULL
+
+statement ok
+CREATE TABLE tl_named (who, "How Many") AS SELECT name, count(*), '{"a": 1}'::jsonb AS doc FROM tl_a GROUP BY name
+
+query TIT
+SELECT who, "How Many", doc->>'a' FROM tl_named
+----
+first 1 1
+
+query TT
+SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'tl_named' ORDER BY ordinal_position
+----
+who text
+How Many bigint
+doc jsonb
+
+statement ok
+CREATE TEMP TABLE IF NOT EXISTS tl_one (n) AS WITH q AS (SELECT 1 AS x) SELECT x FROM q UNION ALL SELECT 2 ORDER BY x
+
+query I
+SELECT sum(n) FROM tl_one
+----
+3
+
+statement error 42701
+CREATE TABLE tl_same (a, a) AS SELECT 1, 2
+
+statement error columns specified
+CREATE TABLE tl_more (a, b) AS SELECT 1
+
+statement ok
+CREATE TABLE tl_union AS WITH q AS (SELECT 1 AS x) SELECT x FROM q UNION ALL SELECT 2 WITH NO DATA
+
+query I
+SELECT count(*) FROM tl_union
+----
+0
+
+statement ok
+CREATE TEMP TABLE tl_tmp AS SELECT name FROM tl_a WITH NO DATA
+
+query I
+SELECT count(*) FROM tl_tmp
+----
+0
+
+statement ok
+CREATE MATERIALIZED VIEW tl_mv AS SELECT name, count(*) AS n FROM tl_a GROUP BY name WITH DATA
+
+query TI
+SELECT * FROM tl_mv
+----
+first 1
+
+query T
+SELECT concat_ws('|', trim(LEADING FROM '  a '), trim(TRAILING FROM '  a '), trim(FROM '  a '), trim(BOTH FROM 'xax', 'x'), trim(LEADING FROM 'xax', 'x'), 'end')
+----
+a |  a|a|a|ax|end

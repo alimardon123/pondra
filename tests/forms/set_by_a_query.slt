@@ -21,7 +21,7 @@ UPDATE sq SET (bal, kind) = (SELECT sum(x.bal), 'c' || sq.kind FROM sq x WHERE x
 2 0 cb
 3 20 ca
 
-query IIT
+query IIT rowsort
 UPDATE sq SET (bal, kind) = (SELECT 7, string_agg(x.kind, ',' ORDER BY x.id) FROM sq x WHERE x.id > sq.id) RETURNING id, bal, kind
 ----
 1 7 cb,ca

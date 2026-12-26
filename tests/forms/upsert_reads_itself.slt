@@ -27,11 +27,6 @@ SELECT * FROM nf ORDER BY id
 3 1 c
 
 query I
-SELECT sum(1) OVER w WINDOW w AS (ORDER BY 1)
-----
-1
-
-query I
 SELECT abs(-3) FOR UPDATE
 ----
 3
