@@ -3082,8 +3082,14 @@ impl Lake {
     /// error printed), its close (5 s at most), and the term with where the log ends (`terms::step_down`), once the close
     /// returned in time: nothing of this writer's comes after that file. A snapshot that its store is done with is written
     /// beside the term's (`Kv::snapshot_apart`): whoever leads next finds this one, or the one before it and a longer log.
+    /// A newer writer's fence met here ends what was ending, and is not said: the newer one writes its own snapshot.
     pub async fn leave(&self, term: Option<u64>) {
-        let failed = |e: anyhow::Error| eprintln!("the catalog's snapshot at the stop: {e:#}");
+        self.cat.closing.store(true, Relaxed); // (from its first step: one of four `pondra sql` at once, fenced at its snapshot, ended with 101 after its rows were in)
+        let failed = |e: anyhow::Error| {
+            if !e.downcast_ref::<kv::Error>().is_some_and(kv::Error::is_fenced) {
+                eprintln!("the catalog's snapshot at the stop: {e:#}");
+            }
+        };
         let taken = match term.filter(|_| !crate::memory_lake::in_memory(&self.url)) {
             // (what its loops committed until a moment ago is in the log by the snapshot's own flush: `snapshot_taken`)
             Some(n) => tokio::time::timeout(Duration::from_secs(10), self.cat.snapshot_taken(n, true)).await.unwrap_or(Ok(None)).unwrap_or_else(|e| { failed(e); None }),
@@ -4199,7 +4205,7 @@ pub struct Catalog {
     pub(crate) made_at: AtomicU32, // a lake this process made: the format it starts at (`format::first`), which its stamp may not say yet (`Minting::may`)
     kept: AtomicBool,             // leader: each write keeps its catalog hooks' records (`keep_records`)
     whole: AtomicBool,            // and they are whole and durable, so a reader may take them for the entries (`records_kept`)
-    closing: AtomicBool,          // its own node's stop closed it (`close`): an error from it is no fence
+    closing: AtomicBool,          // its own node's stop closes it (`Lake::leave`, `close`): an error from it is no fence
     staged: AtomicBool,           // a program of one statement: its commits are answered as the store takes them (`answer_staged`)
     life: Life,                   // what a fence restarts: its lake's (`fatal`)
     metrics: Arc<crate::metrics::Metrics>, // its node's, which count its records read and written
@@ -7204,27 +7210,28 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// A node's lifecycle that writes down what it was told, and unwinds on a restart as a library's node does.
+    #[derive(Default)]
+    struct Told(Mutex<Vec<String>>);
+    impl crate::lifecycle::Lifecycle for Told {
+        fn stop(&self, why: String) { self.0.lock().unwrap().push(why) }
+        fn restart(&self, why: &str, _: &[(&str, String)]) -> ! {
+            self.0.lock().unwrap().push(why.to_string());
+            std::panic::resume_unwind(Box::new(crate::lifecycle::Restarting(why.to_string())))
+        }
+        fn say(&self, _: &str) {}
+        fn one_off(&self) -> bool { false }
+        fn owns_process(&self) -> bool { false }
+        fn program(&self) -> anyhow::Result<std::path::PathBuf> { anyhow::bail!("a test starts no helpers") }
+        fn lead_elsewhere<'a>(&'a self, _: &'a str, _: &'a crate::reaches::Reaches) -> futures::future::BoxFuture<'a, anyhow::Result<()>> {
+            Box::pin(async { anyhow::bail!("a test leads no other lake") })
+        }
+    }
+
     /// A catalog closed under its node (a newer leader's fence) restarts that node by the lifecycle its lake was handed, never
     /// the process: of two nodes in one process (step 2's gate), the other is told nothing and goes on writing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fence_restarts_the_node_its_catalog_was_opened_in_and_no_other() -> Result<()> {
-        /// A node's lifecycle that writes down what it was told, and unwinds on a restart as a library's node does.
-        #[derive(Default)]
-        struct Told(Mutex<Vec<String>>);
-        impl crate::lifecycle::Lifecycle for Told {
-            fn stop(&self, why: String) { self.0.lock().unwrap().push(why) }
-            fn restart(&self, why: &str, _: &[(&str, String)]) -> ! {
-                self.0.lock().unwrap().push(why.to_string());
-                std::panic::resume_unwind(Box::new(crate::lifecycle::Restarting(why.to_string())))
-            }
-            fn say(&self, _: &str) {}
-            fn one_off(&self) -> bool { false }
-            fn owns_process(&self) -> bool { false }
-            fn program(&self) -> anyhow::Result<std::path::PathBuf> { anyhow::bail!("a test starts no helpers") }
-            fn lead_elsewhere<'a>(&'a self, _: &'a str, _: &'a crate::reaches::Reaches) -> futures::future::BoxFuture<'a, anyhow::Result<()>> {
-                Box::pin(async { anyhow::bail!("a test leads no other lake") })
-            }
-        }
         let lives = [Arc::new(Told::default()), Arc::new(Told::default())];
         let dirs = [0, 1].map(|_| std::env::temp_dir().join(format!("pondra-told-{}", uuid::Uuid::new_v4())));
         let mut cats = vec![];
@@ -7245,6 +7252,28 @@ pub(crate) mod tests {
         for dir in &dirs {
             std::fs::remove_dir_all(dir)?;
         }
+        Ok(())
+    }
+
+    /// A node that is leaving and finds a newer writer at the lake (its last snapshot is the first to hear of it) leaves: what it
+    /// wrote is in, so nothing starts again. One of four `pondra sql "INSERT …"` at once ended with 101 there, its row written
+    /// (its node was halted by then, and a halted node's restart only unwinds: `node::Native::retired`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fence_met_while_leaving_starts_nothing_again() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-leaving-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let (life, url) = (Arc::new(Told::default()), dir.to_string_lossy().into_owned());
+        let lake = Lake::open_as(&url, None, NodeState::new(life.clone())).await?;
+        lake.cat.commit(vec![("t/a".into(), b"1".to_vec())], &[]).await?;
+        lake.cat.wait_durable(lake.cat.committed()).await; // (as a node's stop waits first)
+        lake.cat.kv.close().await?; // (closed under the catalog, as a fence closes it: not by its own node's stop)
+        let left = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(lake.leave(Some(1)))).await;
+        assert!(left.is_ok(), "it unwound: {:?}", life.0.lock().unwrap());
+        assert!(life.0.lock().unwrap().is_empty(), "its node is told nothing");
+        let next = Lake::open_as(&url, None, NodeState::unhosted()).await?;
+        assert_eq!(next.cat.get_raw("t/a").await?.as_deref(), Some(&b"1"[..]), "what it wrote is in");
+        next.leave(None).await;
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
