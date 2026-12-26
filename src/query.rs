@@ -760,7 +760,6 @@ pub async fn raw(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta
 /// changed since.
 async fn current(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, upto: Option<u64>, at: Option<u64>, kept: Option<&Arc<TableMeta>>, scope: &crate::rights::Scope) -> Result<DataFrame> {
     use crate::sys::with_sys;
-    use crate::text::{ROW_ID, VERSION};
     let upto = upto.or(Some(lake.visible()));
     let at = at.or(upto); // (as of one commit: a change writes both. `at.or` of the `upto` given, None,
     // read every old row while the table's own were read to `visible`: a reader whose view is behind

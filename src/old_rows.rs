@@ -141,11 +141,13 @@ mod tests {
             let one = (round % 3 == 0).then(|| 1 + draw(4) as i64); // (a file's rows: ids that run on, of one version)
             let null = round % 5 == 4;
             let (ids, versions): (Vec<Option<i64>>, Vec<Option<i64>>) = (0..draw(3_000) as i64)
-                .map(|i| match one {
-                    Some(v) => (Some(first + i), Some(v)),
-                    None => (Some(((1 + draw(blocks as u64) as i64) << 32) + draw(span as u64) as i64), Some(1 + draw(4) as i64)),
+                .map(|i| {
+                    let (id, v) = match one {
+                        Some(v) => (first + i, v),
+                        None => (((1 + draw(blocks as u64) as i64) << 32) + draw(span as u64) as i64, 1 + draw(4) as i64),
+                    };
+                    ((!null || draw(9) > 0).then_some(id), (!null || draw(9) > 0).then_some(v))
                 })
-                .map(|(id, v)| (id.filter(|_| !null || draw(9) > 0), v.filter(|_| !null || draw(9) > 0)))
                 .unzip();
             let held: Vec<usize> = (0..ids.len()).filter(|&i| ids[i].zip(versions[i]).is_some_and(|row| set.contains(&row))).collect();
             let old = OldRows::of(old);
