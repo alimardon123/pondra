@@ -1821,6 +1821,8 @@ struct Friendly {
     outer: Vec<Vec<Column>>,
     /// Whether what is visited is a MATCH_RECOGNIZE's (`NAVIGATIONS`).
     matching: bool,
+    /// Whether two columns named alike in one list are left to the planner (`named_apart`).
+    left_alike: bool,
 }
 
 /// MATCH_RECOGNIZE's own calls, which its clause reads its match with: no other database's names for a function there. (Only
@@ -1830,11 +1832,17 @@ const NAVIGATIONS: [&str; 6] = ["first", "last", "prev", "next", "classifier", "
 /// The front's tree pass (`front::Trees`): DuckDB's and Snowflake's forms (`rewrite`), last.
 pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "friendly.rewrite", order: 60, looks: &["friendly.forms", "friendly.marked", "friendly.aliases", "friendly.methods"], run: tree } }
 
-fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], _: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> { Box::pin(rewrite(front, stmts)) }
+fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], facts: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
+    // (two columns named alike with no AS, `SELECT 1 a, 2 a`, are no look's: the planner refuses them, and `named_apart` names them)
+    let alike = facts.expands() || wants_aliases(crate::text::shape(facts.sql).as_str());
+    Box::pin(rewrite_with(front, stmts, Friendly { left_alike: !alike, ..Friendly::default() }))
+}
 
 /// `stmts` with every friendly form in them rewritten, asking the host what they need to know;
 /// whether any was.
-pub async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Statement]) -> Result<bool> {
+pub async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Statement]) -> Result<bool> { rewrite_with(host, stmts, Friendly::default()).await }
+
+async fn rewrite_with<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Statement], mut with: Friendly) -> Result<bool> {
     let before = stmts.to_vec();
     for s in stmts.iter_mut() {
         default_values(host, s).await?;
@@ -1860,7 +1868,7 @@ pub async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Stat
         series_names(s);
     }
     // (a stored view keeps its text: it is expanded as it is read, as its functions are)
-    crate::asks::walk(host, stmts, &mut Friendly::default()).await?;
+    crate::asks::walk(host, stmts, &mut with).await?;
     Ok(before != stmts)
 }
 
@@ -2017,7 +2025,9 @@ impl VisitorMut for Friendly {
                 star_fields(s, &cols)?;
                 rename(s, &cols)?;
             }
-            distinct_aliases(s);
+            if !self.left_alike {
+                distinct_aliases(s);
+            }
             sample(s)
         })())
     }

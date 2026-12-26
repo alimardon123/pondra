@@ -437,7 +437,7 @@ fn named(items: &mut [SelectItem], within: bool) -> bool {
     }).collect();
     let mut changed = false;
     let names: Vec<Option<String>> = items.iter().zip(&headings).map(|(item, h)| match (item, h) {
-        (SelectItem::UnnamedExpr(e), Heading::Text(text)) => Some(name_of(e, text.clone())),
+        (SelectItem::UnnamedExpr(e), Heading::Text(text)) if !(within && kept_name(e)) => Some(name_of(e, text.clone())),
         _ => None,
     }).collect();
     for ((item, heading), name) in items.iter_mut().zip(headings).zip(&names) {
@@ -452,6 +452,12 @@ fn named(items: &mut [SelectItem], within: bool) -> bool {
         changed = true;
     }
     changed
+}
+
+/// Whether the planner names `e` as Postgres does, so that a query about it may say the name at every door: a subquery by its column,
+/// `generate_series(1, 3)` by its function.
+fn kept_name(e: &Expr) -> bool {
+    crate::sort_names::named_within(e).is_some() || matches!(crate::sort_names::bare_key(e), Expr::Function(f) if called(f, "generate_series"))
 }
 
 /// Is `e` an `unnest`: of a struct, more columns than one.
@@ -584,6 +590,7 @@ mod tests {
             ("SELECT * FROM (SELECT max(b) FROM t) q(m), (SELECT * FROM t) r", ""),
             ("SELECT a FROM t WHERE a = (SELECT max(b) FROM t) AND EXISTS (SELECT max(b) FROM t)", ""),
             ("SELECT count(*) FROM (SELECT a, count(*) FROM t GROUP BY a) q", ""), // (the plan's own name for it)
+            ("SELECT * FROM (SELECT generate_series(1, 2), (SELECT g.v AS m FROM g) FROM t) q", ""), // (so are these)
             // (a key that says a function)
             ("SELECT a, count(*) FROM t GROUP BY a ORDER BY a, count DESC", "SELECT a, count(*) AS \"count\" FROM t GROUP BY a ORDER BY a, count DESC"),
             ("SELECT date_trunc('day', d), sum(b) FROM t GROUP BY date_trunc", "SELECT date_trunc('day', d) AS \"date_trunc\", sum(b) FROM t GROUP BY date_trunc"),
