@@ -395,7 +395,7 @@ pub(crate) async fn built(lake: &Lake, table: &str) -> Result<Indexed> {
 /// sql`), which keeps no records, from every index.
 async fn on(lake: &Lake, table: &str) -> Result<Vec<Index>> {
     if lake.node.life.one_off() && !lake.cat.records_kept() {
-        return Ok(lake.cat.scan::<Index>("ix/", "ix0").await?.into_iter().map(|(_, i)| i).filter(|i| i.table == table).collect());
+        return Ok(crate::records::Of::<Index>::new("ix/").all(&lake.cat).await?.into_iter().map(|(_, i)| i).filter(|i| i.table == table).collect());
     }
     let mut out = vec![];
     for k in crate::ddl::indexes_on(lake, table).await? {
