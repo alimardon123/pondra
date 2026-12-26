@@ -10,9 +10,11 @@
 //! still hold a row it keeps, most often none. Where the keys lie in no order nearly every page may, so a file whose pages
 //! say so is read whole, as it was. The other files are read as they were too, from the one queue the partitions share.
 //!
+//! A filter over the scan hands its rows on 8,192 at a time, or at its input's end. So the goes are the filter's: each is a run of
+//! its own, over the pages of that go, and what passes of the first go is with the sort before the next begins.
+//!
 //! The rows come in another order, and the sort above puts them in theirs. Not for a REAL or DOUBLE key: a page's greatest value
-//! says nothing of a NaN. Nor through a filter above the scan: it hands its rows on 8,192 at a time, so a first go that few pass
-//! leaves the sort with no bound.
+//! says nothing of a NaN.
 use crate::file_formats::{Page, Pages, TableFileFormat};
 use crate::optimize::any_exec;
 use crate::shown::{Runs, ShownExec};
@@ -21,7 +23,7 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::pruning::PrunableStatistics;
 use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
 use datafusion::common::tree_node::{Transformed, TransformedResult};
-use datafusion::common::{internal_datafusion_err, internal_err, Result, ScalarValue};
+use datafusion::common::{internal_datafusion_err, internal_err, JoinType, Result, ScalarValue};
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder};
 use datafusion::datasource::source::DataSourceExec;
@@ -30,8 +32,11 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::split_conjunction;
 use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::buffer::BufferExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -41,7 +46,7 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use futures::TryStreamExt;
 use std::cmp::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// The least bytes of a file worth two goes. (A test's are all small.)
 const LEAST: u64 = if cfg!(test) { 0 } else { 4 << 20 };
@@ -99,11 +104,13 @@ fn under(plan: &Arc<dyn ExecutionPlan>, top: &Top) -> Result<Option<Arc<dyn Exec
     if let Some(best) = Best::of(plan, top) {
         return Ok(Some(ShownExec::over(plan.clone(), Some(Arc::new(First(Arc::new(best)))))));
     }
-    if !(plan.is::<ProjectionExec>() || plan.is::<UnionExec>() || plan.is::<RepartitionExec>() || plan.is::<CoalescePartitionsExec>()) {
+    // (the rows of a file that newer ones in the log have changed: few, and what is left goes on as it comes)
+    let hides = plan.downcast_ref::<HashJoinExec>().is_some_and(|j| *j.join_type() == JoinType::RightAnti);
+    if !(hides || plan.is::<ProjectionExec>() || plan.is::<UnionExec>() || plan.is::<RepartitionExec>() || plan.is::<CoalescePartitionsExec>() || plan.is::<BufferExec>()) {
         return Ok(None);
     }
     let old: Vec<_> = plan.children().into_iter().cloned().collect();
-    let new = old.iter().map(|input| under(input, top)).collect::<Result<Vec<_>>>()?;
+    let new = old.iter().map(|input| if hides && !Arc::ptr_eq(input, &old[1]) { Ok(None) } else { under(input, top) }).collect::<Result<Vec<_>>>()?;
     if new.iter().all(Option::is_none) {
         return Ok(None);
     }
@@ -114,6 +121,9 @@ fn under(plan: &Arc<dyn ExecutionPlan>, top: &Top) -> Result<Option<Arc<dyn Exec
 #[derive(Debug)]
 struct Best {
     scan: Arc<dyn ExecutionPlan>,
+    /// The filters and projections over it that run with it, the highest first, and those of each go, whose rows are told together.
+    over: Vec<Arc<dyn ExecutionPlan>>,
+    ran: Mutex<Vec<Arc<dyn ExecutionPlan>>>,
     key: String,
     order: SortOptions,
     rows: usize, // (of the first go, at least)
@@ -131,7 +141,12 @@ enum Go {
 }
 
 impl Best {
-    fn of(scan: &Arc<dyn ExecutionPlan>, top: &Top) -> Option<Best> {
+    fn of(plan: &Arc<dyn ExecutionPlan>, top: &Top) -> Option<Best> {
+        let (mut scan, mut over) = (plan, vec![]);
+        while scan.is::<FilterExec>() || scan.is::<ProjectionExec>() {
+            over.push(scan.clone());
+            scan = scan.children().into_iter().next()?;
+        }
         let files = config(scan).filter(|c| ShownExec::as_is(scan) && c.limit.is_none() && !c.preserve_order && c.output_ordering.is_empty() && c.output_partitioning.is_none())?;
         let (source, parts) = (files.file_source(), files.file_groups.len());
         let filter = source.filter()?;
@@ -146,8 +161,22 @@ impl Best {
             return None;
         }
         let groups = (0..parts).rev().map(|i| FileGroup::new(others.split_off(i * others.len() / (i + 1)))).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>();
-        let others = groups.iter().any(|g| !g.is_empty()).then(|| read(files, groups));
-        Some(Best { scan: scan.clone(), key, order: top.order, rows: ROWS.max(top.keeps), firsts, others })
+        let mut best = Best { scan: scan.clone(), over, ran: Mutex::default(), key, order: top.order, rows: ROWS.max(top.keeps), firsts, others: None };
+        if groups.iter().any(|g| !g.is_empty()) {
+            best.others = Some(best.read(files, groups).ok()?);
+        }
+        Some(best)
+    }
+
+    /// The scan `files` over `groups` in place of its own files, under what is over it. (It counts its rows where that one does: they
+    /// share a source.)
+    fn read(&self, files: &FileScanConfig, groups: Vec<FileGroup>) -> Result<Arc<dyn ExecutionPlan>> {
+        let scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(FileScanConfigBuilder::from(files.clone()).with_file_groups(groups).build());
+        let plan = self.over.iter().rev().try_fold(scan, |input, p| replace_children_if_necessary(p.clone(), vec![input]))?;
+        if !self.over.is_empty() {
+            self.ran.lock().unwrap().push(plan.clone());
+        }
+        Ok(plan)
     }
 
     /// What partition `p` reads at `go`, and what it reads after that.
@@ -162,7 +191,7 @@ impl Best {
             Go::End => return Ok(None),
         };
         if let (Some((file, then)), Some(files)) = (file, config(&self.scan)) {
-            return Ok(Some((read(files, vec![FileGroup::new(vec![file])]).execute(0, ctx.clone())?, then)));
+            return Ok(Some((self.read(files, vec![FileGroup::new(vec![file])])?.execute(0, ctx.clone())?, then)));
         }
         self.others.as_ref().map(|others| Ok((others.execute(p, ctx.clone())?, Go::End))).transpose()
     }
@@ -171,7 +200,8 @@ impl Best {
     async fn first(&self, file: &PartitionedFile, ctx: &Arc<TaskContext>) -> Option<(PartitionedFile, Go)> {
         let scan = self.scan.downcast_ref::<DataSourceExec>().filter(|_| file.effective_size() >= LEAST)?;
         for format in crate::file_formats::all() {
-            let Some(Pages { rows, mut pages }) = format.pages(scan, ctx, file, &self.key).await else { continue };
+            let Some(Pages { rows, pages }) = format.pages(scan, ctx, file, &self.key).await else { continue };
+            let mut pages = self.may(pages)?;
             pages.sort_by(|a, b| order(&ends(a, self.order).0, &ends(b, self.order).0, self.order));
             let mut n = 0; // (of rows the sort takes before its NULLs)
             let best = pages.iter().position(|p| {
@@ -190,9 +220,18 @@ impl Best {
         None
     }
 
-    /// `file` read for those of its pages `left` that may hold a row the scan's filter, its bound as it is now, lets by. None: none may.
-    fn left(&self, file: PartitionedFile, format: &'static dyn TableFileFormat, mut left: Pages) -> Result<Option<PartitionedFile>> {
-        let Some((source, filter)) = config(&self.scan).and_then(|c| Some((c.file_source(), c.file_source().filter()?))) else { return internal_err!("a scan of files is another now") };
+    /// `file` read for those of its pages `left` that may still hold a row the sort keeps. None: none may.
+    fn left(&self, file: PartitionedFile, format: &'static dyn TableFileFormat, left: Pages) -> Result<Option<PartitionedFile>> {
+        let Some(pages) = self.may(left.pages) else { return internal_err!("a scan of files is another now") };
+        if pages.is_empty() {
+            return Ok(None);
+        }
+        only(format, &file, &pages, left.rows).map(Some).ok_or_else(|| internal_datafusion_err!("{} was read by its pages once, and can't be again", file.object_meta.location))
+    }
+
+    /// Those of `pages` that may hold a row the scan's filter, with its bound as it is now, lets by.
+    fn may(&self, mut pages: Vec<Page>) -> Option<Vec<Page>> {
+        let source = config(&self.scan)?.file_source();
         let schema = source.table_schema().table_schema();
         let known = |p: &Page| {
             let mut stats = Statistics::new_unknown(schema);
@@ -203,25 +242,17 @@ impl Best {
             }
             Arc::new(stats)
         };
-        let may = PruningPredicateBuilder::new().with_file_schema(schema.clone()).build(filter);
-        if let Some(may) = may.and_then(|m| m.prune(&PrunableStatistics::new(left.pages.iter().map(known).collect(), schema.clone())).ok()) {
+        let may = PruningPredicateBuilder::new().with_file_schema(schema.clone()).build(source.filter()?);
+        if let Some(may) = may.and_then(|m| m.prune(&PrunableStatistics::new(pages.iter().map(known).collect(), schema.clone())).ok()) {
             let mut may = may.into_iter();
-            left.pages.retain(|_| may.next().unwrap_or(true));
+            pages.retain(|_| may.next().unwrap_or(true));
         }
-        if left.pages.is_empty() {
-            return Ok(None);
-        }
-        only(format, &file, &left.pages, left.rows).map(Some).ok_or_else(|| internal_datafusion_err!("{} was read by its pages once, and can't be again", file.object_meta.location))
+        Some(pages)
     }
 }
 
 /// A scan of files' own config.
 fn config(scan: &Arc<dyn ExecutionPlan>) -> Option<&FileScanConfig> { scan.downcast_ref::<DataSourceExec>()?.data_source().downcast_ref() }
-
-/// The scan `files` over `groups` in place of its own files. (It counts its rows where that one does: they share a source.)
-fn read(files: &FileScanConfig, groups: Vec<FileGroup>) -> Arc<dyn ExecutionPlan> {
-    DataSourceExec::from_data_source(FileScanConfigBuilder::from(files.clone()).with_file_groups(groups).build())
-}
 
 /// `file` read for `pages` of it alone; it has `rows` rows.
 fn only(format: &dyn TableFileFormat, file: &PartitionedFile, pages: &[Page], rows: usize) -> Option<PartitionedFile> {
@@ -263,7 +294,14 @@ impl Runs for First {
         Ok(Box::pin(RecordBatchStreamAdapter::new(scan.schema(), goes.try_flatten())))
     }
 
-    fn metrics(&self) -> Option<MetricsSet> { self.0.scan.metrics() }
+    fn metrics(&self) -> Option<MetricsSet> {
+        if self.0.over.is_empty() {
+            return self.0.scan.metrics();
+        }
+        let mut all = MetricsSet::new();
+        self.0.ran.lock().unwrap().iter().filter_map(|p| p.metrics()).flatten().for_each(|m| all.push(m));
+        Some(all)
+    }
 }
 
 #[cfg(test)]

@@ -21,7 +21,7 @@ use datafusion::datasource::listing::PartitionedFile;
 use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use datafusion::common::tree_node::TreeNode;
 use datafusion::functions::core::getfield::GetFieldFunc;
-use datafusion::physical_expr::expressions::{Column, IsNotNullExpr, IsNullExpr};
+use datafusion::physical_expr::expressions::{CastExpr, Column, IsNotNullExpr, IsNullExpr};
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{split_conjunction, PhysicalExpr, ScalarFunctionExpr};
 use std::sync::Arc;
@@ -262,13 +262,15 @@ async fn pages_of(scan: &DataSourceExec, ctx: &Arc<TaskContext>, file: &Partitio
 }
 
 /// The name of the file's column that the table's column `column` is, as the scan's adapter reads it (a lake's files name a renamed
-/// column their own way, by field id). None unless it is a plain column: a cast, a literal, or a partition column is not.
+/// column their own way, by field id). None for one it lacks. (Its cast is of any two fields that differ, by their ids alone too:
+/// `same_type` says whether the values do.)
 fn file_column(files: &FileScanConfig, table: &SchemaRef, file: &Schema, column: &str) -> Option<String> {
     let index = table.index_of(column).ok()?;
     let default: Arc<dyn PhysicalExprAdapterFactory> = Arc::new(DefaultPhysicalExprAdapterFactory);
     let adapter = files.expr_adapter_factory.clone().unwrap_or(default);
     let found = adapter.create(table.clone(), Arc::new(file.clone())).ok()?.rewrite(Arc::new(Column::new(column, index))).ok()?;
-    Some(found.downcast_ref::<Column>()?.name().to_string())
+    let read = found.downcast_ref::<CastExpr>().map_or(&found, |c| c.expr());
+    Some(read.downcast_ref::<Column>()?.name().to_string())
 }
 
 /// Whether a column of the file of type `file` holds what the table's `key` type compares as (the three string types are one).
