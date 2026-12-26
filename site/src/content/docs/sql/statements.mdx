@@ -1495,7 +1495,7 @@ DROP MATERIALIZED VIEW spend_by_item;
 | Git folder | `CALL git_checkout('sales', repository => 'https://github.com/acme/sales', branch => 'main')`, `CALL git_commit('sales', 'message' [, paths => ['a.sql', …]])`, `CALL git_pull('sales')`, `CALL git_pull_request('sales', title => '…' [, base => 'main', body => '…'])`; `pondra.git_status('sales')` (or `CALL git_status`) lists what changed as rows (`path`, `change`, `branch`, `commit`). Each takes `secret => 'name'` ([Git folders](/pondra/guides/git/)) |
 | Run code once | `DO LANGUAGE python \| sql $$ … $$` (the language may come after the code, as in Postgres) |
 | Start | `START CALL p(args)`: runs it without waiting, and answers with the run's id (`AWAIT` it, or find it in `pondra.runs`) |
-| Task | `CREATE [OR REPLACE] TASK [IF NOT EXISTS] t SCHEDULE '5 minutes' \| 'cron 0 2 * * * UTC' AS CALL p(…)` ([Tasks](/pondra/guides/tasks/)) |
+| Task | `CREATE [OR REPLACE] TASK [IF NOT EXISTS] t SCHEDULE '5 minutes' \| 'cron 0 2 * * * UTC' AS CALL p(…)`: any statement, or a block, in `$$ … $$` or not ([Tasks](/pondra/guides/tasks/)) |
 | Task in a graph | `CREATE TASK t AFTER a, b [WHEN condition] [WITH (retries = 2, retry_delay = '1 minute', timeout = '1 hour', on_failure = p)] AS statement` ([Tasks](/pondra/guides/tasks/#run-tasks-in-order)) |
 | Run a task now | `EXECUTE TASK t [(name => value, …)]`: its graph, with values for its `$name`s |
 | A task's result | `pondra.result('t')`: what task `t` answered in the same run of its graph |

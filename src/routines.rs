@@ -660,7 +660,10 @@ pub(crate) fn carried(sql: &str) -> Option<Vec<crate::statement::Carried>> {
             let end = (when + 1..as_at).find(|&j| toks[j].3 && is_word(toks.get(j), "with") && matches!(toks.get(j + 1), Some((Token::LParen, ..)))).unwrap_or(as_at);
             out.push(part(&toks, when + 1, end, true)?);
         }
-        out.push(part(&toks, as_at + 1, toks.len(), false)?);
+        out.push(match toks.get(as_at + 1)?.0 {
+            Token::DollarQuotedString(_) | Token::SingleQuotedString(_) => routine_body(sql, &toks[as_at..], true)?.2,
+            _ => part(&toks, as_at + 1, toks.len(), false)?,
+        });
         return Some(out);
     }
     let body = routine_body(sql, &toks, what == Keyword::PROCEDURE);

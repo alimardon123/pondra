@@ -25,3 +25,31 @@ EXECUTE TASK tk_p (day => 1)
 
 statement ok
 DROP TASK tk_p
+
+# A task's statement in $$ … $$ or in quotes is the statement inside them, as a procedure's body is, in the session's language too.
+statement ok
+CREATE TABLE tk_done (n BIGINT)
+
+statement ok
+CREATE TASK tk_q SCHEDULE '1 hour' AS $$ INSERT INTO tk_done SELECT 1 $$
+
+statement ok
+EXECUTE TASK tk_q
+
+statement ok
+CREATE OR REPLACE TASK tk_q SCHEDULE '1 hour' AS 'INSERT INTO tk_done SELECT 2;'
+
+statement ok
+EXECUTE TASK tk_q
+
+query I
+SELECT n FROM tk_done ORDER BY n
+----
+1
+2
+
+statement ok
+DROP TASK tk_q
+
+statement ok
+DROP TABLE tk_done

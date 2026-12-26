@@ -939,7 +939,16 @@ pub fn task(p: &mut Parser, sql: &str) -> Result<(String, Task)> {
         task.with = task_options(p)?;
     }
     ensure!(p.parse_keyword(Keyword::AS), "AS statement is missing");
-    let body = sql[offset(sql, p.peek_token().span.start)..].trim();
+    let rest = offset(sql, p.peek_token().span.start);
+    let quoted = crate::routines::text_of(p)?;
+    let body = match &quoted {
+        None => sql[rest..].trim(),
+        Some(text) => {
+            let _ = p.consume_token(&Token::SemiColon);
+            ensure!(p.peek_token().token == Token::EOF, "nothing comes after a statement in quotes: found {}", p.peek_token());
+            text.trim()
+        }
+    };
     task.sql = body.strip_suffix(';').unwrap_or(body).trim_end().to_string();
     ensure!(!task.sql.is_empty(), "AS statement is missing");
     Ok((name, task))
@@ -1927,6 +1936,26 @@ mod tests {
         take(&mut folds, &mut out, &mut dones, (run(base + 60_000, "commit 9"), None, Some(Did::Wrote(1))));
         assert_eq!(out.len(), 1, "a run of another minute closes the open fold first");
         assert_eq!(out[0].notices.as_deref(), None, "a fold of one run that wrote nothing says nothing");
+    }
+
+    /// A task's statement in quotes is the statement inside them, as a procedure's body is; nothing comes after it.
+    #[test]
+    fn a_tasks_statement_may_be_in_quotes() {
+        let of = |sql: &str| {
+            let mut p = Parser::new(&datafusion::sql::sqlparser::dialect::GenericDialect {}).try_with_sql(sql).unwrap();
+            p.parse_keywords(&[Keyword::CREATE, Keyword::TASK]);
+            task(&mut p, sql).map(|(_, t)| t.sql).map_err(|e| e.to_string())
+        };
+        for (body, inside) in [
+            ("SELECT 'a;b';", "SELECT 'a;b'"),
+            ("$$ SELECT 'a'; $$;", "SELECT 'a'"),
+            ("$job$BEGIN\n  SELECT 1;\nEND$job$", "BEGIN\n  SELECT 1;\nEND"),
+            ("'INSERT INTO t VALUES (''é'')'", "INSERT INTO t VALUES ('é')"),
+        ] {
+            assert_eq!(of(&format!("CREATE TASK t SCHEDULE '1 hour' AS {body}")).as_deref(), Ok(inside), "{body}");
+        }
+        assert!(of("CREATE TASK t SCHEDULE '1 hour' AS $$SELECT 1$$ + 1").unwrap_err().contains("nothing comes after a statement in quotes"));
+        assert!(of("CREATE TASK t SCHEDULE '1 hour' AS $$ $$").unwrap_err().contains("AS statement is missing"));
     }
 
     #[test]
