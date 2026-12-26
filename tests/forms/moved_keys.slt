@@ -1,0 +1,44 @@
+# A row moved to another's key, where SEQUENCE BY has that one the newer: the table went on showing the other row twice and
+# the moved one nowhere. Refused, in a transaction and outside one; a move that sets the order too goes through, and an
+# event that comes late moves no row.
+statement ok
+CREATE TABLE mk_t (id INT PRIMARY KEY, m TEXT, n INT) SEQUENCE BY n
+
+statement ok
+INSERT INTO mk_t VALUES (1, 'a', 5), (2, 'b', 8)
+
+statement error 0A000 set n in the same UPDATE
+UPDATE mk_t SET id = id + 1
+
+statement ok
+BEGIN
+
+statement error 0A000 set n in the same UPDATE
+UPDATE mk_t SET id = 3 - id
+
+statement ok
+ROLLBACK
+
+query ITI
+SELECT * FROM mk_t ORDER BY id
+----
+1 a 5
+2 b 8
+
+statement ok
+UPDATE mk_t SET id = id + 1, n = n + 10
+
+statement ok
+UPDATE mk_t SET id = 9 WHERE id = 3
+
+statement ok
+INSERT INTO mk_t VALUES (2, 'late', 1) ON CONFLICT (id) DO UPDATE SET id = excluded.id, m = excluded.m, n = excluded.n
+
+query ITI
+SELECT * FROM mk_t ORDER BY id
+----
+2 a 15
+9 b 18
+
+statement ok
+DROP TABLE mk_t
