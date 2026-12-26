@@ -74,7 +74,9 @@ for (const name of Object.keys(mod)) {
   names.add(name);
   const value = mod[name];
   if (typeof value === 'function' && value.prototype) {
-    for (const m of Object.getOwnPropertyNames(value.prototype)) if (m !== 'constructor') names.add(`${name}.${m}`);
+    for (let of = value.prototype; of !== Object.prototype && of; of = Object.getPrototypeOf(of)) { // (inherited ones too: `Statements`')
+      for (const m of Object.getOwnPropertyNames(of)) if (m !== 'constructor') names.add(`${name}.${m}`);
+    }
   }
 }
 console.log(JSON.stringify([...names].sort()));
