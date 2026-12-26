@@ -11778,7 +11778,8 @@ mod tests {
     /// parents may have gone since, nor for a reader who sees some of the parent's rows.
     #[tokio::test]
     async fn a_page_over_a_foreign_key_is_taken_before_its_join() {
-        use crate::users::{Access, Grant, On, Privilege};
+        use crate::rights::Privilege;
+        use crate::users::{Access, Grant, On};
         async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
@@ -11823,7 +11824,7 @@ mod tests {
             let some = |rows: Option<&str>| Grant { privilege: Privilege::Select, on: On::Table("c".into()), columns: vec![], rows: rows.map(String::from) };
             let whole = Grant { privilege: Privilege::Select, on: On::Table("o".into()), columns: vec![], rows: None };
             for (rows, outer) in [(None, true), (Some("id > 4"), false)] {
-                let ann = crate::rights::Scope::granted(Arc::new(Access::granted(vec![whole.clone(), some(rows)])));
+                let ann = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(vec![whole.clone(), some(rows)])));
                 let sql = "SELECT o.id, c.name FROM o JOIN c ON c.id = o.c ORDER BY o.id LIMIT 5";
                 let ctx = crate::query::session_for(&app.lake, sql, "", None, &ann).await.unwrap();
                 let df = crate::engine::sql(&ctx, sql).await.unwrap();
