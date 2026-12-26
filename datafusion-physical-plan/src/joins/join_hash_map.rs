@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! This file contains the implementation of the `JoinHashMap` struct, which
 //! is used to store the mapping between hash values based on the build side
@@ -111,6 +112,20 @@ pub trait JoinHashMapType: Send + Sync {
         deleted_offset: usize,
     );
 
+    /// Adds a batch's rows, whose first is the map's row `offset`, from the last to the first, so that a key's rows are
+    /// met in their order. A row that `valid_keys` marks NULL is left out.
+    fn update_from_last(
+        &mut self,
+        hash_values: &[u64],
+        valid_keys: Option<&NullBuffer>,
+        offset: usize,
+    ) {
+        let rows = hash_values.iter().enumerate().rev();
+        let rows =
+            rows.filter(|(i, _)| valid_keys.is_none_or(|valid| valid.is_valid(*i)));
+        self.update_from_iter(Box::new(rows.map(|(i, hash)| (i + offset, hash))), 0);
+    }
+
     fn get_matched_indices<'a>(
         &self,
         iter: Box<dyn Iterator<Item = (usize, &'a u64)> + 'a>,
@@ -141,114 +156,160 @@ pub trait JoinHashMapType: Send + Sync {
     fn len(&self) -> usize;
 }
 
-pub struct JoinHashMapU32 {
-    // Stores hash value to last row index
-    map: HashTable<(u64, u32)>,
-    // Stores indices in chained list data structure
-    next: Vec<u32>,
+/// A table of the hashes of a join's keys: for each, the newest row that has it, counted from 1.
+pub trait NewestRows<T>: Send + Sync {
+    /// Makes `row` the newest of the rows with `hash`, and says which was before it.
+    fn put(&mut self, hash: u64, row: T) -> Option<T>;
+    /// The newest row with `hash`.
+    fn newest(&self, hash: u64) -> Option<T>;
+    /// How many hashes it holds.
+    fn hashes(&self) -> usize;
 }
 
-impl JoinHashMapU32 {
-    #[cfg(test)]
-    pub(crate) fn new(map: HashTable<(u64, u32)>, next: Vec<u32>) -> Self {
-        Self { map, next }
+/// An entry is the hash and the row.
+impl<T: Copy + Send + Sync> NewestRows<T> for HashTable<(u64, T)> {
+    #[inline(always)]
+    fn put(&mut self, hash: u64, row: T) -> Option<T> {
+        match self.entry(hash, |&(other, _)| hash == other, |&(other, _)| other) {
+            Occupied(mut entry) => Some(std::mem::replace(&mut entry.get_mut().1, row)),
+            Vacant(entry) => {
+                entry.insert((hash, row));
+                None
+            }
+        }
     }
+    #[inline(always)]
+    fn newest(&self, hash: u64) -> Option<T> {
+        self.find(hash, |&(other, _)| hash == other)
+            .map(|&(_, row)| row)
+    }
+    fn hashes(&self) -> usize {
+        self.len()
+    }
+}
 
-    pub fn with_capacity(cap: usize) -> Self {
+/// An entry is one number, half as large: the row in as many low bits as the rows need, and as many of the hash's low bits
+/// as fit above it.
+///
+/// Two hashes that look the same here are one for the whole table, so their rows share a chain, as those of two keys with one
+/// hash do, and the comparison of the keys tells them apart. That needs an entry to keep every bit of the hash that says where
+/// the table starts to look for it, its lowest ones: were one of them left out, the entry met first would depend on which
+/// others are there, and a row put in one chain could be looked for in another. [`PackedRows::MOST`] rows leave 33 bits of the
+/// hash, and their table starts at one of 2^32 places. (The table compares the hash's seven highest bits itself.)
+pub struct PackedRows {
+    entries: HashTable<u64>,
+    row_bits: u32,
+}
+
+impl PackedRows {
+    /// The most rows there is room for.
+    pub const MOST: usize = i32::MAX as usize;
+
+    fn with_capacity(rows: usize) -> Self {
+        assert!(rows <= Self::MOST, "{rows} rows need whole hashes");
         Self {
-            map: HashTable::with_capacity(cap),
-            next: vec![0; cap],
+            entries: HashTable::with_capacity(rows),
+            row_bits: usize::BITS - rows.leading_zeros(),
         }
     }
 }
 
-impl Debug for JoinHashMapU32 {
-    fn fmt(&self, _f: &mut fmt::Formatter) -> fmt::Result {
-        Ok(())
+impl NewestRows<u32> for PackedRows {
+    #[inline(always)]
+    fn put(&mut self, hash: u64, row: u32) -> Option<u32> {
+        let (row_bits, kept) = (self.row_bits, hash << self.row_bits);
+        let grown = |_: &u64| unreachable!("there is room for every row from the start");
+        match self
+            .entries
+            .entry(hash, |&entry| (entry ^ kept) >> row_bits == 0, grown)
+        {
+            Occupied(mut entry) => {
+                let before = std::mem::replace(entry.get_mut(), kept | u64::from(row));
+                Some((before ^ kept) as u32)
+            }
+            Vacant(entry) => {
+                entry.insert(kept | u64::from(row));
+                None
+            }
+        }
+    }
+    #[inline(always)]
+    fn newest(&self, hash: u64) -> Option<u32> {
+        let kept = hash << self.row_bits;
+        self.entries
+            .find(hash, |&entry| (entry ^ kept) >> self.row_bits == 0)
+            .map(|&entry| (entry ^ kept) as u32)
+    }
+    fn hashes(&self) -> usize {
+        self.entries.len()
     }
 }
 
-impl JoinHashMapType for JoinHashMapU32 {
-    fn extend_zero(&mut self, _: usize) {}
-
-    fn update_from_iter<'a>(
-        &mut self,
-        iter: Box<dyn Iterator<Item = (usize, &'a u64)> + Send + 'a>,
-        deleted_offset: usize,
-    ) {
-        update_from_iter::<u32>(&mut self.map, &mut self.next, iter, deleted_offset);
-    }
-
-    fn get_matched_indices<'a>(
-        &self,
-        iter: Box<dyn Iterator<Item = (usize, &'a u64)> + 'a>,
-        deleted_offset: Option<usize>,
-    ) -> (Vec<u32>, Vec<u64>) {
-        get_matched_indices::<u32>(&self.map, &self.next, iter, deleted_offset)
-    }
-
-    fn get_matched_indices_with_limit_offset(
-        &self,
-        hash_values: &[u64],
-        valid_keys: Option<&NullBuffer>,
-        limit: usize,
-        offset: MapOffset,
-        input_indices: &mut Vec<u32>,
-        match_indices: &mut Vec<u64>,
-    ) -> Option<MapOffset> {
-        get_matched_indices_with_limit_offset::<u32>(
-            &self.map,
-            &self.next,
-            hash_values,
-            valid_keys,
-            limit,
-            offset,
-            input_indices,
-            match_indices,
-        )
-    }
-
-    fn contain_hashes(&self, hash_values: &[u64]) -> BooleanArray {
-        contain_hashes(&self.map, hash_values)
-    }
-
-    fn is_empty(&self) -> bool {
-        self.map.is_empty()
-    }
-
-    fn len(&self) -> usize {
-        self.map.len()
-    }
-}
-
-pub struct JoinHashMapU64 {
+/// The map of a hash join's build side, made with room for each of its rows.
+pub struct JoinHashMap<M, T> {
     // Stores hash value to last row index
-    map: HashTable<(u64, u64)>,
-    // Stores indices in chained list data structure
-    next: Vec<u64>,
+    map: M,
+    // Stores indices in chained list data structure: empty until a second row has a key's hash
+    next: Vec<T>,
+    // The rows there is room for
+    rows: usize,
+}
+
+/// [`JoinHashMap`] of up to [`PackedRows::MOST`] rows
+pub type JoinHashMapU32 = JoinHashMap<PackedRows, u32>;
+/// [`JoinHashMap`] of more rows
+pub type JoinHashMapU64 = JoinHashMap<HashTable<(u64, u64)>, u64>;
+
+impl JoinHashMapU32 {
+    pub fn with_capacity(rows: usize) -> Self {
+        Self {
+            map: PackedRows::with_capacity(rows),
+            next: vec![],
+            rows,
+        }
+    }
 }
 
 impl JoinHashMapU64 {
     #[cfg(test)]
     pub(crate) fn new(map: HashTable<(u64, u64)>, next: Vec<u64>) -> Self {
-        Self { map, next }
+        let rows = next.len();
+        Self { map, next, rows }
     }
 
-    pub fn with_capacity(cap: usize) -> Self {
+    pub fn with_capacity(rows: usize) -> Self {
         Self {
-            map: HashTable::with_capacity(cap),
-            next: vec![0; cap],
+            map: HashTable::with_capacity(rows),
+            next: vec![],
+            rows,
         }
     }
 }
 
-impl Debug for JoinHashMapU64 {
+impl<M: NewestRows<T>, T: ArrowNativeType> JoinHashMap<M, T> {
+    #[inline(always)]
+    fn add(&mut self, row: usize, hash: u64) {
+        if let Some(before) = self.map.put(hash, T::usize_as(row + 1)) {
+            if self.next.is_empty() {
+                self.next = vec![T::usize_as(0); self.rows];
+            }
+            self.next[row] = before;
+        }
+    }
+}
+
+impl<M, T> Debug for JoinHashMap<M, T> {
     fn fmt(&self, _f: &mut fmt::Formatter) -> fmt::Result {
         Ok(())
     }
 }
 
-impl JoinHashMapType for JoinHashMapU64 {
+impl<M, T> JoinHashMapType for JoinHashMap<M, T>
+where
+    M: NewestRows<T>,
+    T: ArrowNativeType + Into<u64> + Sub<Output = T> + TryFrom<usize>,
+    <T as TryFrom<usize>>::Error: Debug,
+{
     fn extend_zero(&mut self, _: usize) {}
 
     fn update_from_iter<'a>(
@@ -256,7 +317,21 @@ impl JoinHashMapType for JoinHashMapU64 {
         iter: Box<dyn Iterator<Item = (usize, &'a u64)> + Send + 'a>,
         deleted_offset: usize,
     ) {
-        update_from_iter::<u64>(&mut self.map, &mut self.next, iter, deleted_offset);
+        assert_eq!(deleted_offset, 0, "nothing leaves a hash join's map");
+        iter.for_each(|(row, &hash)| self.add(row, hash));
+    }
+
+    fn update_from_last(
+        &mut self,
+        hash_values: &[u64],
+        valid_keys: Option<&NullBuffer>,
+        offset: usize,
+    ) {
+        for (i, &hash) in hash_values.iter().enumerate().rev() {
+            if valid_keys.is_none_or(|valid| valid.is_valid(i)) {
+                self.add(i + offset, hash);
+            }
+        }
     }
 
     fn get_matched_indices<'a>(
@@ -264,7 +339,7 @@ impl JoinHashMapType for JoinHashMapU64 {
         iter: Box<dyn Iterator<Item = (usize, &'a u64)> + 'a>,
         deleted_offset: Option<usize>,
     ) -> (Vec<u32>, Vec<u64>) {
-        get_matched_indices::<u64>(&self.map, &self.next, iter, deleted_offset)
+        get_matched_indices(&self.map, &self.next, iter, deleted_offset)
     }
 
     fn get_matched_indices_with_limit_offset(
@@ -276,7 +351,7 @@ impl JoinHashMapType for JoinHashMapU64 {
         input_indices: &mut Vec<u32>,
         match_indices: &mut Vec<u64>,
     ) -> Option<MapOffset> {
-        get_matched_indices_with_limit_offset::<u64>(
+        get_matched_indices_with_limit_offset(
             &self.map,
             &self.next,
             hash_values,
@@ -293,11 +368,11 @@ impl JoinHashMapType for JoinHashMapU64 {
     }
 
     fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.map.hashes() == 0
     }
 
     fn len(&self) -> usize {
-        self.map.len()
+        self.map.hashes()
     }
 }
 
@@ -305,7 +380,7 @@ use crate::joins::MapOffset;
 use crate::joins::chain::traverse_chain;
 
 pub fn update_from_iter<'a, T>(
-    map: &mut HashTable<(u64, T)>,
+    map: &mut impl NewestRows<T>,
     next: &mut [T],
     iter: Box<dyn Iterator<Item = (usize, &'a u64)> + Send + 'a>,
     deleted_offset: usize,
@@ -314,31 +389,15 @@ pub fn update_from_iter<'a, T>(
     <T as TryFrom<usize>>::Error: Debug,
 {
     for (row, &hash_value) in iter {
-        let entry = map.entry(
-            hash_value,
-            |&(hash, _)| hash_value == hash,
-            |&(hash, _)| hash,
-        );
-
-        match entry {
-            Occupied(mut occupied_entry) => {
-                // Already exists: add index to next array
-                let (_, index) = occupied_entry.get_mut();
-                let prev_index = *index;
-                // Store new value inside hashmap
-                *index = T::try_from(row + 1).unwrap();
-                // Update chained Vec at `row` with previous value
-                next[row - deleted_offset] = prev_index;
-            }
-            Vacant(vacant_entry) => {
-                vacant_entry.insert((hash_value, T::try_from(row + 1).unwrap()));
-            }
+        if let Some(before) = map.put(hash_value, T::try_from(row + 1).unwrap()) {
+            // Update chained Vec at `row` with previous value
+            next[row - deleted_offset] = before;
         }
     }
 }
 
 pub fn get_matched_indices<'a, T>(
-    map: &HashTable<(u64, T)>,
+    map: &impl NewestRows<T>,
     next: &[T],
     iter: Box<dyn Iterator<Item = (usize, &'a u64)> + 'a>,
     deleted_offset: Option<usize>,
@@ -354,9 +413,8 @@ where
 
     for (row_idx, hash_value) in iter {
         // Get the hash and find it in the index
-        if let Some((_, index)) = map.find(*hash_value, |(hash, _)| *hash_value == *hash)
-        {
-            let mut i = *index - one;
+        if let Some(index) = map.newest(*hash_value) {
+            let mut i = index - one;
             loop {
                 let match_row_idx = if let Some(offset) = deleted_offset {
                     let offset = T::try_from(offset).unwrap();
@@ -372,11 +430,11 @@ where
                 match_indices.push(match_row_idx.into());
                 input_indices.push(row_idx as u32);
                 // Follow the chain to get the next index value
-                let next_chain = next[match_row_idx.into() as usize];
-                if next_chain == zero {
+                let next_chain = next.get(match_row_idx.into() as usize);
+                let Some(&next_chain) = next_chain.filter(|&&row| row != zero) else {
                     // end of list
                     break;
-                }
+                };
                 i = next_chain - one;
             }
         }
@@ -387,7 +445,7 @@ where
 
 #[expect(clippy::too_many_arguments)]
 pub fn get_matched_indices_with_limit_offset<T>(
-    map: &HashTable<(u64, T)>,
+    map: &impl NewestRows<T>,
     next_chain: &[T],
     hash_values: &[u64],
     valid_keys: Option<&NullBuffer>,
@@ -408,7 +466,7 @@ where
 
     // Check if hashmap consists of unique values
     // If so, we can skip the chain traversal
-    if map.len() == next_chain.len() {
+    if next_chain.is_empty() || map.hashes() == next_chain.len() {
         let start = offset.0;
         let end = (start + limit).min(hash_values.len());
         for (i, &hash) in hash_values[start..end].iter().enumerate() {
@@ -416,9 +474,9 @@ where
             if valid_keys.is_some_and(|valid| valid.is_null(start + i)) {
                 continue;
             }
-            if let Some((_, idx)) = map.find(hash, |(h, _)| hash == *h) {
+            if let Some(idx) = map.newest(hash) {
                 input_indices.push(start as u32 + i as u32);
-                match_indices.push((*idx - one).into());
+                match_indices.push((idx - one).into());
             }
         }
         return if end == hash_values.len() {
@@ -464,8 +522,7 @@ where
         if valid_keys.is_some_and(|valid| valid.is_null(row_idx)) {
             continue;
         }
-        if let Some((_, idx)) = map.find(hash, |(h, _)| hash == *h) {
-            let idx: T = *idx;
+        if let Some(idx) = map.newest(hash) {
             let is_last = row_idx == hash_values_len - 1;
             if let Some(next_offset) = traverse_chain(
                 next_chain,
@@ -483,10 +540,9 @@ where
     None
 }
 
-pub fn contain_hashes<T>(map: &HashTable<(u64, T)>, hash_values: &[u64]) -> BooleanArray {
+pub fn contain_hashes<T>(map: &impl NewestRows<T>, hash_values: &[u64]) -> BooleanArray {
     let buffer = BooleanBuffer::collect_bool(hash_values.len(), |i| {
-        let hash = hash_values[i];
-        map.find(hash, |(h, _)| hash == *h).is_some()
+        map.newest(hash_values[i]).is_some()
     });
     BooleanArray::new(buffer, None)
 }
@@ -494,6 +550,70 @@ pub fn contain_hashes<T>(map: &HashTable<(u64, T)>, hash_values: &[u64]) -> Bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever the hashes share, each row is found by its own hash, a hash's rows first to last, and at most a few others with
+    /// them, which the comparison of the keys drops. (An entry that kept bits of the hash other than those that say where the
+    /// table starts lost row 1 of `three`.)
+    #[test]
+    fn every_row_is_found_by_its_hash() {
+        let three = [
+            20 * ((1 << 32) + 1),
+            5 * ((1 << 32) + 1),
+            1 << 63 | 4,
+            4 * ((1 << 32) + 1),
+        ];
+        let same = |k: u64| k * ((1 << 32) + 1);
+        let mut n = 1u64;
+        let mut any = |of: u64| {
+            n = n
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (n >> 33) % of
+        };
+        let mut tried = vec![three.to_vec()];
+        for _ in 0..3000 {
+            let (rows, low, high) = (1 + any(28), 1 + any(40), 1 + any(3));
+            tried.push(
+                (0..rows)
+                    .map(|_| {
+                        [
+                            any(low),
+                            same(any(low)),
+                            any(low) | any(high) << 40,
+                            any(low) | any(high) << 62,
+                        ][any(4) as usize]
+                    })
+                    .collect(),
+            );
+        }
+        for hashes in tried {
+            let maps: [Box<dyn JoinHashMapType>; 2] = [
+                Box::new(JoinHashMapU32::with_capacity(28.max(hashes.len()))),
+                Box::new(JoinHashMapU64::with_capacity(28.max(hashes.len()))),
+            ];
+            for (whole, mut map) in maps.into_iter().enumerate() {
+                map.update_from_last(&hashes, None, 0);
+                let (probe, build) =
+                    map.get_matched_indices(Box::new(hashes.iter().enumerate()), None);
+                for (row, hash) in hashes.iter().enumerate() {
+                    let found = probe
+                        .iter()
+                        .zip(&build)
+                        .filter(|(p, _)| **p as usize == row);
+                    let found: Vec<usize> = found.map(|(_, b)| *b as usize).collect();
+                    let equal: Vec<usize> =
+                        (0..hashes.len()).filter(|&b| hashes[b] == *hash).collect();
+                    let kept: Vec<usize> = found
+                        .iter()
+                        .copied()
+                        .filter(|&b| hashes[b] == *hash)
+                        .collect();
+                    assert_eq!(kept, equal, "{hashes:x?}: row {row}");
+                    assert!(whole == 0 || found == equal);
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_contain_hashes() {

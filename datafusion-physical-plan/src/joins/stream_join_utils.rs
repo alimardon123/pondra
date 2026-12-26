@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! This file contains common subroutines for symmetric hash join
 //! related functionality, used both in join calculations and optimization rules.
@@ -75,7 +76,7 @@ impl JoinHashMapType for PruningJoinHashMap {
     ) -> (Vec<u32>, Vec<u64>) {
         // Flatten the deque
         let next: Vec<u64> = self.next.iter().copied().collect();
-        get_matched_indices::<u64>(&self.map, &next, iter, deleted_offset)
+        get_matched_indices(&self.map, &next, iter, deleted_offset)
     }
 
     fn get_matched_indices_with_limit_offset(
@@ -89,7 +90,7 @@ impl JoinHashMapType for PruningJoinHashMap {
     ) -> Option<MapOffset> {
         // Flatten the deque
         let next: Vec<u64> = self.next.iter().copied().collect();
-        get_matched_indices_with_limit_offset::<u64>(
+        get_matched_indices_with_limit_offset(
             &self.map,
             &next,
             hash_values,
