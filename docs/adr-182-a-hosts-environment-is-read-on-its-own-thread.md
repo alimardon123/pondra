@@ -20,7 +20,7 @@ thread that goes on adding variables beside bucket queries, two runs in three di
 5. **One module reads the environment** (`base/src/env.rs`). A bucket's store is built from `own_keys::amazon`, `google` and `azure`, not by `from_env`, which reads the
    process's. `tools/per_node_check.py` fails any other read.
 
-It costs 4 µs a request, of the 200 or more that the shortest statement takes.
+It costs 3 µs a request where the environment has 60 names, of the 200 or more that the shortest statement takes.
 
 ## Rejected
 

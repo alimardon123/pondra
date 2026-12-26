@@ -189,7 +189,7 @@ async function js_bun() {
 // (buckets, of inprocess_check.py, runs this beside its stand-in) keys set after connect() are used by the next statement.
 async function js_keys() {
   const db = connect();
-  const total = () => db.sql("SELECT sum(id)::INT AS s FROM 's3://shut/a.csv'").then((r) => r.rows[0].s, (e) => e.message);
+  const total = () => db.sql("SELECT sum(id)::INT AS s FROM 's3://shut/a.csv'").then((rows) => Number(rows[0].s), (e) => e.message);
   const without = await total();
   Object.assign(process.env, { AWS_ACCESS_KEY_ID: "good", AWS_SECRET_ACCESS_KEY: "s" });
   const facts = { without, with: await total() };

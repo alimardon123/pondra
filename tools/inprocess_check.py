@@ -359,12 +359,14 @@ def child_buckets():
         beside.join()
         for name in [name for name in os.environ if name.startswith("PLACE_")]:  # (a program started below takes only so many)
             del os.environ[name]
-    db.close()
     del os.environ["AWS_ACCESS_KEY_ID"]
+    found["half"] = told(total("shut"))
+    db.close()
+    del os.environ["AWS_SECRET_ACCESS_KEY"]
     if RUNTIMES["node"]:
         js = subprocess.run([RUNTIMES["node"], MJS, "js_keys"], capture_output=True, text=True, timeout=120)
         found["js"] = next((json.loads(line[6:]) for line in js.stdout.splitlines() if line.startswith("FACTS ")), js.stderr[-500:])
-    os.environ["AWS_ACCESS_KEY_ID"] = "bad"
+    os.environ.update(AWS_ACCESS_KEY_ID="bad", AWS_SECRET_ACCESS_KEY="s")
     return {**found, "lake": told(lambda: refusal("s3://shut/lake"))}
 
 
@@ -656,6 +658,8 @@ def judge_buckets(f):
     yield plain and secs < 5 and asked == [["shut", False]], f"and any other refuses at once, in words: {said} in {secs:.1f} s"
     said, secs, asked = f["keys"]
     yield said == 6 and asked == [["shut", True]], f"keys set after that are used by the same connection: {said}, asked {asked}"
+    said, secs, asked = f["half"]
+    yield "AccessKeyId" in str(said) and "CREATE SECRET" in str(said) and secs < 5 and not asked, f"a secret key with no key id is refused at once, by the name that's missing: {said} in {secs:.1f} s"
     if "js" in f:
         js = f["js"]
         yield isinstance(js, dict) and "403" in str(js["without"]) and js["with"] == 6, f"so are they in Node.js: {js}"

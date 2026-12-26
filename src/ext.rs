@@ -940,6 +940,11 @@ fn build_following(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: For
     };
     let chain = p.is_none_or(lends_node);
     let nobody = chain && crate::own_keys::none(url.scheme());
+    // (half a key, or a value it can't read: whoever set it mends it, where a bucket that isn't reached is asked again for a minute)
+    let unmade = |e: object_store::Error| {
+        let said = e.to_string();
+        crate::codes::coded("22023", format!("{url}: {}{}", said.split_once(" error: ").map_or(said.as_str(), |(_, why)| why), crate::store_says::KEYS))
+    };
     let bucket = url.host_str().context("no bucket in the URL")?.to_string();
     let s3 = |endpoint: Option<String>| -> Result<Arc<dyn object_store::ObjectStore>> {
         let mut b = if chain { has_keys(url.as_str())?; crate::own_keys::amazon() } else { AmazonS3Builder::new().with_region(get("region").unwrap_or_else(|| "us-east-1".into())) };
@@ -969,7 +974,7 @@ fn build_following(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: For
         if let Some(t) = get("session_token") {
             b = b.with_token(t);
         }
-        Ok(Arc::new(b.with_virtual_hosted_style_request(get("url_style").as_deref() == Some("vhost")).build()?))
+        Ok(Arc::new(b.with_virtual_hosted_style_request(get("url_style").as_deref() == Some("vhost")).build().map_err(unmade)?))
     };
     Ok(match url.scheme() {
         #[cfg(all(feature = "doors", any(test, feature = "sim")))]
@@ -993,7 +998,7 @@ fn build_following(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: For
                 Some(turns) => b.with_config(K::Client(object_store::ClientConfigKey::PoolIdleTimeout), "15s").with_http_connector(turns.clone()),
                 None => b.with_http_connector(connector(Default::default())),
             };
-            Arc::new(b.build()?)
+            Arc::new(b.build().map_err(unmade)?)
         }
         "az" | "azure" | "abfs" | "abfss" => {
             use object_store::azure::AzureConfigKey as K;
@@ -1021,7 +1026,7 @@ fn build_following(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: For
                 Some(turns) => b.with_config(K::Client(object_store::ClientConfigKey::PoolIdleTimeout), "15s").with_http_connector(turns.clone()),
                 None => b.with_http_connector(connector(Default::default())),
             };
-            Arc::new(b.build()?)
+            Arc::new(b.build().map_err(unmade)?)
         }
         "http" | "https" => {
             // (a web address with no secret of its own, where the platform reads one itself: a page, through its browser's fetch)

@@ -17,7 +17,7 @@ const PAGE: &str = "Generic web error: ";
 const UNREACHED: &str = "error sending request for url (";
 
 /// Beside a refusal: where the keys it was asked with come from.
-const KEYS: &str = " (its keys come from CREATE SECRET, or from the environment Pondra runs in)";
+pub const KEYS: &str = " (its keys come from CREATE SECRET, or from the environment Pondra runs in)";
 
 /// `text` with each request that failed in it told so.
 pub fn told(text: &str) -> std::borrow::Cow<'_, str> {
