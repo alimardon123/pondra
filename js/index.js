@@ -1,5 +1,5 @@
 // Pondra from JavaScript: SQL, exactly-once appends, key lookups and change feeds, over a node's
-// HTTP API. No dependencies (Node 18+, Deno, Bun, or a web page). A lake connected here has its node in this
+// HTTP API. No dependencies (Node 20.16+, Deno, Bun, or a web page). A lake connected here has its node in this
 // process: the library, loaded with `process.dlopen`, or in a page the WebAssembly module (page.js), each when it
 // is first connected.
 //
@@ -20,22 +20,25 @@ import { Statements } from "./statements.js";
 
 export { Expr, Frame, Merge, all, coalesce, col, concat, concatStr, count, first, fn, last, len, lit, max, mean, median, min, nUnique, sqlExpr, sum, when } from "./frame.js";
 
+// This module never awaits at its top, so `require("pondra")` loads it too (Node 20.19 and later).
+
 // One of Node's own modules. Its name isn't written in the import(), so a bundler making a page's code doesn't look for it.
 const builtin = (name) => import(/* webpackIgnore: true */ /* @vite-ignore */ `node:${name}`);
 
-// A random id: Web Crypto's where it exists (browsers, Deno, Bun, Node 19 and later). Node 18 has it only
-// behind a flag, so there it is node:crypto's, loaded once.
-const randomUUID = globalThis.crypto?.randomUUID ? () => globalThis.crypto.randomUUID() : (await builtin("crypto")).randomUUID;
+/** The same at once. Undefined in a browser, and in a Node before 20.16. */
+const builtinNow = (name) => globalThis.process?.getBuiltinModule?.(`node:${name}`);
+// In a program (Node, Bun, Deno), not a web page: a lake is in this process, and files are this machine's.
+const inProgram = Boolean(globalThis.process?.versions?.node);
 
-// `pondra login` keeps a token per server in `$PONDRA_HOME/login.json` (else `~/.pondra/login.json`). Node, Bun and
-// Deno can read it; a browser has no such file, so there these modules are not loaded.
-const files = globalThis.process?.versions?.node ? await Promise.all([builtin("fs"), builtin("os"), builtin("path")]) : null;
+/** A random id. A page that isn't served over https has no `crypto.randomUUID`, but random bytes it has. */
+const randomUUID = () => crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
 
-/** The token `pondra login` kept for the server `url` is on: the longest saved server that `url` equals or starts
- * with and then `/` (as the command line picks it). Undefined when there is no such file, or none for `url`. */
+/** The token `pondra login` kept, in `$PONDRA_HOME/login.json` or else `~/.pondra/login.json`, for the server `url` is on: the longest
+ * saved server that `url` equals or starts with and then `/` (as the command line picks it). Undefined when there is no such file, as in
+ * a browser, or none for `url`. */
 function savedLogin(url) {
-  if (!files) return undefined;
-  const [fs, os, path] = files;
+  const [fs, os, path] = ["fs", "os", "path"].map(builtinNow);
+  if (!fs) return undefined;
   try {
     const home = globalThis.process.env.PONDRA_HOME || path.join(os.homedir(), ".pondra");
     const saved = JSON.parse(fs.readFileSync(path.join(home, "login.json"), "utf8"));
@@ -122,8 +125,8 @@ async function bodyOf(body, file) {
 /** A project folder's files, as the command line reads them: pondra.toml, the `.sql` files under objects/ at any
  * depth, and those at the top of migrations/, seeds/ and tests/. Dot names are skipped. Node only: a browser has no folder. */
 async function projectFiles(folder) {
-  if (!files) throw new Error("plan and apply read a project folder: use Node, Bun or Deno (a browser has no folder)");
-  const [fs, , path] = files;
+  const [fs, path] = ["fs", "path"].map(builtinNow);
+  if (!fs) throw new Error("plan and apply read a project folder: use Node 20.16 or later, Bun or Deno (a browser has no folder)");
   const toml = path.join(folder, "pondra.toml");
   if (!fs.existsSync(toml)) throw new Error(`${folder} holds no pondra.toml: pondra init starts a project, pondra export writes one from a database`);
   const out = { "pondra.toml": fs.readFileSync(toml, "utf8") };
@@ -810,8 +813,8 @@ let turn = Promise.resolve();
 /** Opens `lake` for `db` (connect()'s): another connection to the node held here, a node in this process,
  * or one beside it. */
 async function opening(db, lake, { python, port }, settings) {
-  if (!files && port !== undefined) throw new Error("connect(…, { port }): a web page listens on no port");
-  if (files && !lake.includes("://") && lake !== ":memory:") {
+  if (!inProgram && port !== undefined) throw new Error("connect(…, { port }): a web page listens on no port");
+  if (inProgram && !lake.includes("://") && lake !== ":memory:") {
     const { resolve } = await builtin("path");
     lake = resolve(lake); // (its node makes the folder, its user's alone)
   }
@@ -819,10 +822,10 @@ async function opening(db, lake, { python, port }, settings) {
   // (a setting as text, String(true) being "true"; a list, `attach: ["sales=/data/sales"]`, as it is)
   const given = Object.fromEntries(Object.entries(settings).filter(([, v]) => v != null).map(([k, v]) => [k, Array.isArray(v) ? v.map(String) : String(v)]));
   if (!(held && lake !== ":memory:" && held.lake === lake)) {
-    if (!files && held) throw new Error(`this page has ${held.lake} open, and holds one lake at a time: close its connections first`);
-    const addon = held || !files ? null : await nativeModule().catch(() => null); // (no library: a node beside this process)
+    if (!inProgram && held) throw new Error(`this page has ${held.lake} open, and holds one lake at a time: close its connections first`);
+    const addon = held || !inProgram ? null : await nativeModule().catch(() => null); // (no library: a node beside this process)
     // (a worker thread's connect() finds the library holding another thread's node: it says so, by name)
-    const opened = !files ? await (await import("./page.js")).inPage(lake, given) : addon && (await here(addon, lake, { python, port }, given).catch((e) => (/open in this process already/.test(e.message) ? null : Promise.reject(e))));
+    const opened = !inProgram ? await (await import("./page.js")).inPage(lake, given) : addon && (await here(addon, lake, { python, port }, given).catch((e) => (/open in this process already/.test(e.message) ? null : Promise.reject(e))));
     if (!opened) {
       const { attach = [], ...env } = given;
       return beside(db, lake, { python, port, flags: [attach].flat().flatMap((a) => ["--attach", a]), env: settingsEnv(env) });
@@ -903,7 +906,8 @@ async function beside(db, dir, { port, flags = [], timeout = 120, python = true,
     } catch {
       if (failed || node.exitCode !== null || Date.now() > until) {
         if (node.pid && node.exitCode === null) node.stdin.end(); // (still running: closing its input stops it, as close() does)
-        const said = fs.readFileSync(log, "utf8").split("\n").findLast((line) => line.trim())?.trim().replace(/^Error: /, "");
+        const lines = fs.readFileSync(log, "utf8").split("\n").map((line) => line.trim()).filter(Boolean);
+        const said = (lines.findLast((line) => /^error: /i.test(line)) ?? lines.at(-1))?.replace(/^error: /i, ""); // (a wrong flag's error has its help after it)
         throw new Error(`the node didn't start${said ? `: ${said}` : ""}; its log: ${log}`, failed ? { cause: failed } : undefined); // (a failed spawn, say; else the log says why)
       }
       continue;
