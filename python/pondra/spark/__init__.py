@@ -2811,6 +2811,9 @@ class _MergeBuilder:
         cols = [c for c in self.t.toDF().columns if c in self.s.columns]
         return self.whenNotMatchedInsert(condition, {c: f"{self._sa()}.{_quote(c)}" for c in cols})
 
+    def whenNotMatchedBySourceUpdate(self, condition=None, set=None):
+        return self._add(f"WHEN NOT MATCHED BY SOURCE{_when(condition)} THEN UPDATE SET {self._set(set)}")
+
     def whenNotMatchedBySourceDelete(self, condition=None):
         return self._add(f"WHEN NOT MATCHED BY SOURCE{_when(condition)} THEN DELETE")
 

@@ -940,13 +940,14 @@ export class Frame {
    * `write_table`. */
   async writeTable(name, { mode = "create" } = {}) {
     const text = await this.sql();
-    const into = mode === "append" ? `${name} (${(await this.columns()).map(quote).join(", ")})` : name;
+    const into = mode === "append" || mode === "upsert" ? `${name} (${(await this.columns()).map(quote).join(", ")})` : name;
     const bodies = new Map([
       ["create", `CREATE TABLE ${name} AS ${text}`],
       ["append", `INSERT INTO ${into} ${text}`],
+      ["upsert", `INSERT OR REPLACE INTO ${into} ${text}`], // (into a keyed table: a row whose key is there changes it)
       ["overwrite", `CREATE OR REPLACE TABLE ${name} AS ${text}`],
     ]);
-    if (!bodies.has(mode)) throw new Error(`mode ${mode}: create, append or overwrite`);
+    if (!bodies.has(mode)) throw new Error(`mode ${mode}: create, append, overwrite or upsert`);
     return this._con.sql(bodies.get(mode), this._params);
   }
 
@@ -985,16 +986,15 @@ export class Frame {
     return this._table;
   }
 
-  /** `UPDATE` the table: `update({ qty: 0 }, col("qty").isNull())`. */
-  update(set, where = null) {
-    const t = this._target("update");
-    const assign = Object.entries(set).map(([c, v]) => `${quote(c)} = ${expr(v, true).sql}`).join(", ");
-    return this._con.sql(`UPDATE ${t} SET ${assign}${where == null ? "" : ` WHERE ${expr(where, true).sql}`}`);
+  /** `UPDATE` the table: `update({ qty: 0, note: "DEFAULT" }, col("qty").isNull())`; "DEFAULT" is the column's own value.
+   * `returning`: the changed rows' columns to answer with ("*", a name or an expression, or an array). */
+  update(set, where = null, { returning = null } = {}) {
+    return this._con.sql(`UPDATE ${this._target("update")} SET ${assigned(set)}${filtered(where)}${returned(returning)}`);
   }
 
-  delete(where = null) {
-    const t = this._target("delete");
-    return this._con.sql(`DELETE FROM ${t}${where == null ? "" : ` WHERE ${expr(where, true).sql}`}`);
+  /** `DELETE` the table's rows where `where` holds; `returning` as `update`'s: the rows that went. */
+  delete(where = null, { returning = null } = {}) {
+    return this._con.sql(`DELETE FROM ${this._target("delete")}${filtered(where)}${returned(returning)}`);
   }
 
   /** `MERGE`, with Delta Lake's builder names: `whenMatchedUpdate({…})`, `whenNotMatchedInsert()`,
@@ -1069,10 +1069,8 @@ export class Merge {
     return this;
   }
 
-  _set(values) { return Object.entries(values).map(([c, v]) => `${quote(c)} = ${expr(v, true).sql}`).join(", "); }
-
   whenMatchedUpdate(set, { predicate = null } = {}) {
-    return this._add(`WHEN MATCHED${and(predicate)} THEN UPDATE SET ${this._set(set)}`);
+    return this._add(`WHEN MATCHED${and(predicate)} THEN UPDATE SET ${assigned(set)}`);
   }
 
   /** The target's columns the source has, in the target's order (a promise). */
@@ -1081,21 +1079,33 @@ export class Merge {
   }
 
   whenMatchedUpdateAll({ predicate = null } = {}) {
-    return this._add(later([this._common()], ([cs]) => `WHEN MATCHED${and(predicate)} THEN UPDATE SET ${this._set(Object.fromEntries(cs.map((c) => [c, col(`${this.s}.${c}`)])))}`));
+    return this._add(later([this._common()], ([cs]) => `WHEN MATCHED${and(predicate)} THEN UPDATE SET ${assigned(Object.fromEntries(cs.map((c) => [c, col(`${this.s}.${c}`)])))}`));
   }
 
   whenMatchedDelete({ predicate = null } = {}) {
     return this._add(`WHEN MATCHED${and(predicate)} THEN DELETE`);
   }
 
+  whenMatchedDoNothing({ predicate = null } = {}) { return this._add(`WHEN MATCHED${and(predicate)} THEN DO NOTHING`); }
+
   /** Insert these values (`{ col: expr }`), or, without them, every column the source has. */
   whenNotMatchedInsert(values = null, { predicate = null } = {}) {
-    const insert = (vs) => `WHEN NOT MATCHED${and(predicate)} THEN INSERT (${vs.map(([c]) => quote(c)).join(", ")}) VALUES (${vs.map(([, v]) => expr(v, true).sql).join(", ")})`;
+    const insert = (vs) => `WHEN NOT MATCHED${and(predicate)} THEN INSERT (${vs.map(([c]) => quote(c)).join(", ")}) VALUES (${vs.map(([, v]) => valued(v)).join(", ")})`;
     if (values !== null) return this._add(insert(Object.entries(values)));
     return this._add(later([this._common()], ([cs]) => insert(cs.map((c) => [c, col(`${this.s}.${c}`)]))));
   }
 
   whenNotMatchedInsertAll({ predicate = null } = {}) { return this.whenNotMatchedInsert(null, { predicate }); }
+
+  whenNotMatchedDoNothing({ predicate = null } = {}) { return this._add(`WHEN NOT MATCHED${and(predicate)} THEN DO NOTHING`); }
+
+  whenNotMatchedBySourceUpdate(set, { predicate = null } = {}) {
+    return this._add(`WHEN NOT MATCHED BY SOURCE${and(predicate)} THEN UPDATE SET ${assigned(set)}`);
+  }
+
+  whenNotMatchedBySourceDoNothing({ predicate = null } = {}) {
+    return this._add(`WHEN NOT MATCHED BY SOURCE${and(predicate)} THEN DO NOTHING`);
+  }
 
   whenNotMatchedBySourceDelete({ predicate = null } = {}) {
     return this._add(`WHEN NOT MATCHED BY SOURCE${and(predicate)} THEN DELETE`);
@@ -1117,6 +1127,12 @@ export class Merge {
 
   execute() { return this.run(); }
 }
+
+/** A value a write gives a column: an expression, or `DEFAULT`, which is a word of SQL's and no expression. */
+const valued = (v) => (typeof v === "string" && /^\s*default\s*$/i.test(v) ? "DEFAULT" : expr(v, true).sql);
+const assigned = (values) => Object.entries(values).map(([c, v]) => `${quote(c)} = ${valued(v)}`).join(", ");
+const filtered = (where) => (where === null || where === undefined ? "" : ` WHERE ${expr(where, true).sql}`);
+const returned = (columns) => (columns === null || columns === undefined ? "" : ` RETURNING ${exprs(columns).map(named).join(", ")}`);
 
 const and = (predicate) => (predicate === null || predicate === undefined ? "" : ` AND ${expr(predicate, true).sql}`);
 

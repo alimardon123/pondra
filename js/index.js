@@ -420,7 +420,7 @@ export class Pondra extends Statements {
    * `write_table`. Rows make the table's columns from their values (see `typeOfColumn`), then are
    * appended exactly once. */
   async writeTable(name, data, { mode = "create" } = {}) {
-    if (!["create", "append", "overwrite"].includes(mode)) throw new Error(`mode ${mode}: create, append or overwrite`);
+    if (!["create", "append", "overwrite", "upsert"].includes(mode)) throw new Error(`mode ${mode}: create, append, overwrite or upsert`);
     if (data instanceof Frame) return data.writeTable(name, { mode });
     if (typeof data === "string") {
       if (!isQuery(data)) throw new Error("writeTable(name, text): the text is a query (SELECT …)");
@@ -430,6 +430,10 @@ export class Pondra extends Statements {
     if (mode === "append") return data.length ? this.append(name, data) : null;
     if (!data.length) throw new Error("writeTable: no rows, so no columns to make the table with (write a frame, or some rows)");
     const columns = columnsOf(data);
+    if (mode === "upsert") {
+      const values = data.map((row) => `(${columns.map(([c]) => literal(row[c])).join(", ")})`).join(", ");
+      return this.sql(`INSERT OR REPLACE INTO ${name} (${columns.map(([c]) => quote(c)).join(", ")}) VALUES ${values}`);
+    }
     if (mode === "overwrite") await this.sql(`DROP TABLE IF EXISTS ${name}`);
     await this.sql(`CREATE TABLE ${name} (${columns.map(([c, t]) => `${quote(c)} ${t}`).join(", ")})`);
     return this.append(name, data);

@@ -281,14 +281,14 @@ print(top_rows.to_pandas().shape, top_rows.to_polars().height)
 | Method | Meaning |
 |---|---|
 | `to_view(name, temporary=False, materialized=False, replace=None, **options)` | save the frame as a view others read by name. `materialized=True` keeps it up to date, and `options` are a materialized view's: `lateness`, `scd` and the rest of [table options](/pondra/sql/table-options/#materialized-views). `temporary=True` keeps it to this connection |
-| `write_table(name, mode="create")` | rows into a table: `create` (`CREATE TABLE … AS`), `append` (`INSERT … SELECT`, a plain insert: into a keyed table a key it holds is refused, `23505`; `db.append` or `MERGE` replaces), `overwrite` (a new table in its place, in one commit: `CREATE OR REPLACE TABLE … AS`, so one that fails leaves the old table) |
+| `write_table(name, mode="create")` | rows into a table: `create` (`CREATE TABLE … AS`), `append` (`INSERT … SELECT`, a plain insert: into a keyed table a key it holds is refused, `23505`; `db.append` or `MERGE` replaces), `overwrite` (a new table in its place, in one commit: `CREATE OR REPLACE TABLE … AS`, so one that fails leaves the old table), `upsert` (`INSERT OR REPLACE`, into a keyed table: a row whose key is there changes it, in the columns the frame has; any other is a new row) |
 | `write_parquet(path, partition_by=None, mode=None)` | Parquet files: a file, or a folder if `path` ends in `/` or `partition_by` names columns |
 | `write_csv(path, separator=None, include_header=True, partition_by=None, mode=None)` | CSV files |
 | `write_json(path, partition_by=None, mode=None)` | JSON lines |
 | `write_delta(target, mode="error")` | a Delta table in a folder |
 | `write_iceberg(target, mode="error")` | an Iceberg table in a folder |
-| `update(set, where=None)` | `UPDATE` the table this frame is (`db.table(name)`) |
-| `delete(where=None)` | `DELETE` from it |
+| `update(set, where=None, returning=None)` | `UPDATE` the table this frame is (`db.table(name)`). A value is SQL text, an expression or a Python value, and `"DEFAULT"` is the column's own. `returning`: the changed rows' columns to answer with (`"*"`, a name or an expression, or a list) |
+| `delete(where=None, returning=None)` | `DELETE` from it; `returning` answers with the rows that went |
 | `merge(source, on, source_alias="s", target_alias="t")` | `MERGE`, built as Delta Lake's builder is |
 
 `sink_parquet`, `sink_csv`, `sink_ndjson` and `write_ndjson` are Polars' names for the file
@@ -302,11 +302,13 @@ builder has these steps, then `run()`:
 
 | Step | Meaning |
 |---|---|
-| `when_matched_update(set=None, predicate=None)` | update matched rows: `{"amount": col("s.amount")}` (`s` is the source, `t` the target) |
+| `when_matched_update(set, predicate=None)` | update matched rows: `{"amount": col("s.amount")}` (`s` is the source, `t` the target). `"DEFAULT"` is the column's own value |
 | `when_matched_update_all(predicate=None)` | update every column the source shares |
 | `when_matched_delete(predicate=None)` | delete matched rows |
 | `when_not_matched_insert(values=None, predicate=None)` | insert unmatched source rows; without `values`, every column the two share. Also `when_not_matched_insert_all` |
+| `when_not_matched_by_source_update(set, predicate=None)` | update target rows the source doesn't have |
 | `when_not_matched_by_source_delete(predicate=None)` | delete target rows the source doesn't have |
+| `when_matched_do_nothing(predicate=None)`, `when_not_matched_do_nothing`, `when_not_matched_by_source_do_nothing` | leave these rows alone. A row takes the first step that fits it, so this goes before the step it makes an exception to |
 | `run()` | run it. Also `execute()` |
 
 ```python

@@ -879,7 +879,7 @@ class Pondra(Statements):
 
     def write_table(self, name, data, mode="create"):
         """Rows into a table, as a frame's `write_table`: `data` is a frame, SQL, or pandas / Polars
-        / Arrow data (a list of dicts too); `mode` create, append or overwrite."""
+        / Arrow data (a list of dicts too); `mode` create, append, overwrite or upsert."""
         frame = data if isinstance(data, Frame) else Frame(self, data) if isinstance(data, str) else self.from_arrow(data)
         return frame.write_table(name, mode)
 

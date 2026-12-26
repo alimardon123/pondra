@@ -3,7 +3,8 @@
 same text as Python, a node takes it, and each statement a node knows has a method or a written reason.
 
 CASES is one story, a method after another on one new lake; every method is in it. A `Refused` is an argument the client
-itself turns away, so nothing reaches the node.
+itself turns away, so nothing reaches the node. WRITES are a table's UPDATE, DELETE and MERGE with all their options, the
+same way: in Python, in JavaScript, and what the table `w` holds after each.
 
   python3 tools/statements_check.py [--bin target/release/pondra] [--port 8860]
 """
@@ -114,6 +115,23 @@ CASES = [
 MADE = ["INSERT INTO orders (id, c) VALUES (1, 2)", "CREATE VIEW v AS SELECT id FROM orders", "CREATE MATERIALIZED VIEW m AS SELECT count(*) AS n FROM orders",
         "CREATE TASK nightly SCHEDULE '1 day' AS SELECT 1", "CREATE FUNCTION f(x) AS x + 1"]
 
+MERGE = 'MERGE INTO w AS t USING (SELECT * FROM news) AS s ON t."id" = s."id" '
+# (Python, JavaScript, the SQL both write, what w holds after it: id, n, s)
+WRITES = [
+    ('w.update({"n": "DEFAULT", "s": lit("it\'s")}, col("id") == 1)', 'w.update({ n: "DEFAULT", s: lit("it\'s") }, col("id").eq(1))',
+     """UPDATE w SET "n" = DEFAULT, "s" = 'it''s' WHERE ("id" = 1)""", [(1, 7, "it's"), (2, 2, "b"), (3, 3, "c")]),
+    ('w.update({"n": "n + 1"}, "id = 2", returning=["id", (col("n") * 10).alias("tens")])', 'w.update({ n: "n + 1" }, "id = 2", { returning: ["id", col("n").mul(10).alias("tens")] })',
+     'UPDATE w SET "n" = (n + 1) WHERE (id = 2) RETURNING "id", ("n" * 10) AS "tens"', [(1, 7, "it's"), (2, 3, "b"), (3, 3, "c")]),
+    ('w.delete("id = 3", returning="*")', 'w.delete("id = 3", { returning: "*" })', "DELETE FROM w WHERE (id = 3) RETURNING *", [(1, 7, "it's"), (2, 3, "b")]),
+    ('w.merge(news, on="id").when_matched_do_nothing("s.n > 100").when_matched_update({"n": "DEFAULT"}).when_not_matched_do_nothing("s.id = 9")'
+     '.when_not_matched_insert({"id": "s.id", "n": "DEFAULT"}).when_not_matched_by_source_do_nothing("t.id > 50").when_not_matched_by_source_update({"s": lit("gone")}).run()',
+     'w.merge(news, "id").whenMatchedDoNothing({ predicate: "s.n > 100" }).whenMatchedUpdate({ n: "DEFAULT" }).whenNotMatchedDoNothing({ predicate: "s.id = 9" })'
+     '.whenNotMatchedInsert({ id: "s.id", n: "DEFAULT" }).whenNotMatchedBySourceDoNothing({ predicate: "t.id > 50" }).whenNotMatchedBySourceUpdate({ s: lit("gone") }).run()',
+     MERGE + "WHEN MATCHED AND (s.n > 100) THEN DO NOTHING WHEN MATCHED THEN UPDATE SET \"n\" = DEFAULT WHEN NOT MATCHED AND (s.id = 9) THEN DO NOTHING "
+     "WHEN NOT MATCHED THEN INSERT (\"id\", \"n\") VALUES ((s.id), DEFAULT) WHEN NOT MATCHED BY SOURCE AND (t.id > 50) THEN DO NOTHING "
+     "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET \"s\" = 'gone'", [(1, 7, "gone"), (2, 7, "b"), (4, 7, None)]),
+]
+
 JS = """
 import { readFileSync } from "node:fs";
 const { Pondra } = await import(process.argv[1]);
@@ -123,6 +141,11 @@ db.sql = (text) => { said = text; return []; };
 const out = [];
 for (const [name, args] of JSON.parse(readFileSync(0, "utf8"))) {
   try { await db[name](...args); out.push([said, null]); } catch (e) { out.push([null, e.message]); }
+}
+const { col, lit } = await import(new URL("./frame.js", process.argv[1]));
+const w = db.table("w"), news = db.table("news");
+for (const write of JSON.parse(process.argv[2])) {
+  try { await new Function("w", "news", "col", "lit", `return ${write}`)(w, news, col, lit); out.push([said, null]); } catch (e) { out.push([null, e.message]); }
 }
 console.log(JSON.stringify(out));
 """
@@ -149,10 +172,29 @@ def in_python(name, args, options):
 def in_javascript():
     calls = [[camel(n), [*args, *([{k.rstrip("_"): v for k, v in options.items()}] if options else [])]] for n, args, options, _, _ in CASES]
     module = "file://" + os.path.abspath(os.path.join(HERE, "..", "js", "index.js"))
-    done = subprocess.run(["node", "--input-type=module", "-e", JS, module], input=json.dumps(calls), capture_output=True, text=True, timeout=60)
+    done = subprocess.run(["node", "--input-type=module", "-e", JS, module, json.dumps([js for _, js, _, _ in WRITES])], input=json.dumps(calls), capture_output=True, text=True, timeout=60)
     if done.returncode:
         raise SystemExit(f"FAIL node: {done.stderr[-2000:]}")
     return json.loads(done.stdout)
+
+
+def writes_in_python(db, write):
+    """A write of WRITES run: what it answers."""
+    from pondra import col, lit
+    return eval(write, {"w": db.table("w"), "news": db.table("news"), "col": col, "lit": lit})
+
+
+def writes_on_a_node(db, report):
+    db.create_table("w", {"id": "BIGINT", "n": "INT DEFAULT 7", "s": "TEXT"}, primary_key="id")
+    db.sql("INSERT INTO w VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 3, 'c')")
+    db.sql("CREATE TABLE news AS SELECT * FROM (VALUES (2, 5), (4, 4), (9, 9)) AS v(id, n)")
+    held = lambda: [tuple(r.values()) for r in db.sql("SELECT id, n, s FROM w ORDER BY id").rows()]
+    for python, _, sql, after in WRITES:
+        writes_in_python(db, python)
+        report(f"after {sql}", None if held() == after else f"w holds {held()}, meant {after}")
+    db.table("w").write_table("w2")
+    db.write_table("w", [{"n": 50, "id": 1}, {"n": 60, "id": 5}], mode="upsert")
+    report("an upsert changes the columns it has, and adds the rest", None if held() == [(1, 50, "gone"), (2, 7, "b"), (4, 7, None), (5, 60, None)] else held())
 
 
 def on_a_node(program, port, report):
@@ -178,6 +220,7 @@ def on_a_node(program, port, report):
             except Exception as e:  # noqa: BLE001 (said, and the story goes on)
                 report(f"a node takes {sql}", f"{type(e).__name__}: {str(e)[:300]}")
         report("the file's row is loaded, by copy_into", None if db.sql("SELECT id, c, d FROM copy").rows() == [{"id": 7, "c": 8, "d": "x"}] else "it isn't")
+        writes_on_a_node(db, report)
         found = statement_verbs.check([r["statement"] for r in db.sql("SELECT statement FROM pondra.statements").rows()])
         report("every statement has a method, or a reason", "\n     ".join(found) or None)
     finally:
@@ -200,7 +243,15 @@ def main():
     report("the files are the spec's", "\n     ".join(statement_verbs.check()) or None)
     untried = {v["py"] for v in statement_verbs.spec()["verbs"]} - {c[0] for c in CASES}
     report("each method is tried here", ", ".join(sorted(untried)) or None)
-    for (name, args, options, sql, _), js in zip(CASES, in_javascript()):
+    in_js = in_javascript()
+    for (python, _, sql, _), js in zip(WRITES, in_js[len(CASES):]):
+        import pondra
+        db, said = object.__new__(pondra.Pondra), []
+        db._run = lambda text, *_: said.append(text)
+        writes_in_python(db, python)
+        report("Python's write", wrong(sql, said[0], None))
+        report("JavaScript's write", wrong(sql, *js))
+    for (name, args, options, sql, _), js in zip(CASES, in_js):
         report(f"Python's {name}", wrong(sql, *in_python(name, args, options)))
         report(f"JavaScript's {camel(name)}", wrong(sql, *js))
     on_a_node(A.bin, A.port, report)

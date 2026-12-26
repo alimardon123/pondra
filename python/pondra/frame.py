@@ -1038,10 +1038,14 @@ class Frame:
     def write_table(self, name, mode="create"):
         """Its rows into a table: `create` (CREATE TABLE … AS), `append` (INSERT: each column into the table's of its
         name, whatever order the frame has them in, a column left out taking its default), `overwrite` (a new table in
-        its place, in one commit: CREATE OR REPLACE TABLE … AS, so a query that fails leaves the old table as it was)."""
+        its place, in one commit: CREATE OR REPLACE TABLE … AS, so a query that fails leaves the old table as it was),
+        `upsert` (INSERT OR REPLACE, into a keyed table: a row whose key is there changes it, in the columns the frame has;
+        any other is a new row)."""
+        if mode not in ("create", "append", "overwrite", "upsert"):
+            raise ValueError(f"mode {mode!r}: create, append, overwrite or upsert")
         t = _table_name(name)
-        into = f"{t} ({', '.join(map(_quote, self.columns))})" if mode == "append" else t
-        body = {"create": f"CREATE TABLE {t} AS {self.sql}", "append": f"INSERT INTO {into} {self.sql}",
+        into = f"{t} ({', '.join(map(_quote, self.columns))})" if mode in ("append", "upsert") else t
+        body = {"create": f"CREATE TABLE {t} AS {self.sql}", "append": f"INSERT INTO {into} {self.sql}", "upsert": f"INSERT OR REPLACE INTO {into} {self.sql}",
                 "overwrite": f"CREATE OR REPLACE TABLE {t} AS {self.sql}"}[mode]
         return self._con._run(body, self._params, self._sent)
 
@@ -1097,18 +1101,20 @@ class Frame:
             raise ValueError(f"{what} changes a table: con.table(name).{what}(…)")
         return self._table
 
-    def update(self, set, where=None):
-        t = self._target("update")
-        assign = ", ".join(f"{_quote(c)} = {expr(v, sql=True).sql}" for c, v in set.items())
-        return self._con._run(f"UPDATE {t} SET {assign}" + (f" WHERE {expr(where, sql=True).sql}" if where is not None else ""))
+    def update(self, set, where=None, returning=None):
+        """`UPDATE` the table: `update({"qty": 0, "note": "DEFAULT"}, "qty IS NULL")`. A value is SQL, an expression or a
+        Python value; "DEFAULT" is the column's own. `returning`: the changed rows' columns to answer with ("*", a name or
+        an expression, or a list)."""
+        return self._con._run(f"UPDATE {self._target('update')} SET {_assigned(set)}{_where(where)}{_returning(returning)}")
 
-    def delete(self, where=None):
-        t = self._target("delete")
-        return self._con._run(f"DELETE FROM {t}" + (f" WHERE {expr(where, sql=True).sql}" if where is not None else ""))
+    def delete(self, where=None, returning=None):
+        """`DELETE` the table's rows where `where` holds; `returning` as `update`'s: the rows that went."""
+        return self._con._run(f"DELETE FROM {self._target('delete')}{_where(where)}{_returning(returning)}")
 
     def merge(self, source, on, source_alias="s", target_alias="t"):
         """MERGE, with Delta Lake's builder names: `.when_matched_update({…})`,
-        `.when_not_matched_insert()`, `.when_not_matched_by_source_delete()`, then `.run()`."""
+        `.when_not_matched_insert()`, `.when_not_matched_by_source_delete()`, then `.run()`. The first clause that fits a
+        row is the one it takes, so a `…_do_nothing(predicate)` leaves some rows alone."""
         return Merge(self, source, on, source_alias, target_alias)
 
 
@@ -1181,11 +1187,8 @@ class Merge:
         self.whens.append(clause)
         return self
 
-    def _set(self, values):
-        return ", ".join(f"{_quote(c)} = {expr(v, sql=True).sql}" for c, v in values.items())
-
-    def when_matched_update(self, set=None, predicate=None):
-        return self._add(f"WHEN MATCHED{_and(predicate)} THEN UPDATE SET {self._set(set)}")
+    def when_matched_update(self, set, predicate=None):
+        return self._add(f"WHEN MATCHED{_and(predicate)} THEN UPDATE SET {_assigned(set)}")
 
     def when_matched_update_all(self, predicate=None):
         cols = [c for c in self.target.columns if c in self._source().columns]
@@ -1194,15 +1197,27 @@ class Merge:
     def when_matched_delete(self, predicate=None):
         return self._add(f"WHEN MATCHED{_and(predicate)} THEN DELETE")
 
+    def when_matched_do_nothing(self, predicate=None):
+        return self._add(f"WHEN MATCHED{_and(predicate)} THEN DO NOTHING")
+
     def when_not_matched_insert(self, values=None, predicate=None):
         if values is None:  # (every column the source has)
             values = {c: col(f"{self.s}.{c}") for c in self.target.columns if c in self._source().columns}
-        return self._add(f"WHEN NOT MATCHED{_and(predicate)} THEN INSERT ({', '.join(map(_quote, values))}) VALUES ({', '.join(expr(v, sql=True).sql for v in values.values())})")
+        return self._add(f"WHEN NOT MATCHED{_and(predicate)} THEN INSERT ({', '.join(map(_quote, values))}) VALUES ({', '.join(map(_value, values.values()))})")
 
     when_not_matched_insert_all = lambda self, predicate=None: self.when_not_matched_insert(None, predicate)
 
+    def when_not_matched_do_nothing(self, predicate=None):
+        return self._add(f"WHEN NOT MATCHED{_and(predicate)} THEN DO NOTHING")
+
+    def when_not_matched_by_source_update(self, set, predicate=None):
+        return self._add(f"WHEN NOT MATCHED BY SOURCE{_and(predicate)} THEN UPDATE SET {_assigned(set)}")
+
     def when_not_matched_by_source_delete(self, predicate=None):
         return self._add(f"WHEN NOT MATCHED BY SOURCE{_and(predicate)} THEN DELETE")
+
+    def when_not_matched_by_source_do_nothing(self, predicate=None):
+        return self._add(f"WHEN NOT MATCHED BY SOURCE{_and(predicate)} THEN DO NOTHING")
 
     def _source(self):
         return self.source if isinstance(self.source, Frame) else self.target._con.from_arrow(self.source)
@@ -1213,6 +1228,23 @@ class Merge:
         return self.target._con._run(sql, src._params, src._sent)
 
     execute = run
+
+
+def _value(v):
+    """A value a write gives a column: an expression, or `DEFAULT`, which is a word of SQL's and no expression."""
+    return "DEFAULT" if isinstance(v, str) and v.strip().upper() == "DEFAULT" else expr(v, sql=True).sql
+
+
+def _assigned(values):
+    return ", ".join(f"{_quote(c)} = {_value(v)}" for c, v in values.items())
+
+
+def _where(predicate):
+    return f" WHERE {expr(predicate, sql=True).sql}" if predicate is not None else ""
+
+
+def _returning(columns):
+    return f" RETURNING {', '.join(_named(_column(c)) for c in _flat([columns]))}" if columns is not None else ""
 
 
 def _and(predicate):

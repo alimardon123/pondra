@@ -731,6 +731,7 @@ print(here.read.table("menu_table").count())
 | `whenMatchedUpdate(condition, set)`, `whenMatchedUpdateAll(condition)` | updates the matched rows: the columns in `set`, or every column the two share |
 | `whenMatchedDelete(condition)` | deletes the matched rows |
 | `whenNotMatchedInsert(condition, values)`, `whenNotMatchedInsertAll(condition)` | inserts the source rows with no match: the `values`, or every column the two share |
+| `whenNotMatchedBySourceUpdate(condition, set)` | updates the target rows the source doesn't have |
 | `whenNotMatchedBySourceDelete(condition)` | deletes the target rows the source doesn't have |
 | `execute()` | runs the merge |
 
