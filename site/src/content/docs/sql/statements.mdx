@@ -43,7 +43,7 @@ Columns take these types. A list is written `type[]`, such as `REAL[]` for an em
 | `INTERVAL` | | a span of time, compared by its length: `24 hours` is `1 day` |
 | `type[]` | | a list of one type |
 | `MAP(K, V)` | | a map from keys of type `K` (never NULL) to values of type `V`, as `MAP {'a': 1}` and `map(keys, values)` make one: `m['a']` is its value for `'a'`, NULL where it has none |
-| `STRUCT(name type, …)` | | named fields, read as `(s).name` |
+| `STRUCT(name type, …)` | | named fields, read as `(s).name`: the field so named as written, else in any letters' case. A key of JSON is found as written, `(j).Name` |
 | `VECTOR(n)` | | exactly `n` numbers, for an embedding; another count is refused (`22000`) |
 | `FILE` | | a file a row points at: its path, version and content type, the bytes staying where they are |
 | an enum type, or `ENUM('a', 'b')` | | text, one of its labels ([enum types](#enum-types)) |

@@ -1313,7 +1313,8 @@ pub fn folded(sql: &str) -> Option<String> {
             Token::LParen | Token::LBrace | Token::LBracket => open.push((i, std::mem::take(&mut path))),
             Token::RParen | Token::RBrace | Token::RBracket => path = open.pop().is_some_and(|(from, path)| path && at(from) == Some(&Token::LBracket)),
             Token::Colon => path = !key && !slice(&solid, &open),
-            Token::Period => {}
+            // (a part of what a bracket closes, `(p::json).Customer`, `({Key: 1}).Key`: a struct's own keys and JSON's are as written)
+            Token::Period => path |= matches!(i.checked_sub(1).and_then(at), Some(Token::RParen | Token::RBracket | Token::RBrace)),
             Token::Word(w) => {
                 let first = |(from, _): &(usize, bool)| at(*from) == Some(&Token::LBrace) && (i == from + 1 || at(i - 1) == Some(&Token::Comma));
                 key = at(i + 1) == Some(&Token::Colon) && open.last().is_some_and(first);
@@ -1528,6 +1529,7 @@ mod tests {
             ("SELECT Id, \"Id\", 'Id' /* Id */ FROM T AS Año", "select id, \"Id\", 'Id' /* Id */ from t as año"),
             ("SELECT {Key: Val, 'K': Val}, struct_pack(Key := Val), Doc:Customer.Name[Id], Val::INT, $Day", "select {Key: val, 'K': val}, struct_pack(Key := val), doc:Customer.Name[id], val::int, $Day"),
             ("SELECT {A: Doc:X, B: Y}, Doc:Items[N].Name AS N, L[1:N], L[A:B], [Doc:X]", "select {A: doc:X, B: y}, doc:Items[n].Name as n, l[1:n], l[a:b], [doc:X]"),
+            ("SELECT (P::JSON).Customer.Id[N], ({Key: X}).Key, {Key: X}.Key, L[I].Name, (T).Id, F(X).Y AS Z", "select (p::json).Customer.Id[n], ({Key: x}).Key, {Key: x}.Key, l[i].Name, (t).Id, f(x).Y as z"),
             ("SELECT DATE, CAST(Date AS DATE), TIME '1:00' FROM (SELECT A AS DATE) T", "select date, cast(date as date), time '1:00' from (select a as date) t"),
             ("SELECT E'A\\n', X'FF', 0xFF, 1E5, Id", "select E'A\\n', X'FF', 0xFF, 1E5, id"),
         ] {

@@ -615,6 +615,7 @@ impl ExprPlanner for Substrings {
         match field.as_ref().map(|f| f.data_type()) {
             Ok(DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..)) => return Ok(crate::duck_lists::subscript(e)),
             Ok(DataType::Map(entries, _)) => return Ok(crate::duck_structs::subscript(e, entries, schema)),
+            Ok(DataType::Struct(fields)) => return Ok(PlannerResult::Original(crate::duck_structs::in_any_letters(e, fields))),
             _ => {}
         }
         let text = field.is_ok_and(|f| {
