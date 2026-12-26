@@ -1,0 +1,129 @@
+# A key of a JSON column, or a STRUCT's field, read by a dot, is as it is written (DuckDB's answers): it was looked for in lower case, so a
+# key with a capital was NULL with no word. And such an item is a column named by its last key, where a query over it names it.
+statement ok
+CREATE TABLE dk_ev (id INT, doc JSON, jb JSONB, st STRUCT("userId" INT, low INT, sub STRUCT("City" TEXT)))
+
+statement ok
+INSERT INTO dk_ev VALUES (1, '{"userId": 5, "user": {"Id": 7}, "Geo": {"cityName": "Oslo"}, "Tags": [{"Key": 1}], "Items": [1, 2]}', '{"userId": 6}', {userId: 7, low: 8, sub: {City: 'Rome'}}), (2, '{"userid": 9}', '{"userId": 4}', {userId: 1, low: 2, sub: {City: 'Bern'}})
+
+query IIIIII
+SELECT id, doc.userId, dk_ev.doc.userId, public.dk_ev.doc.userId, doc.userid, "doc"."userId" FROM dk_ev ORDER BY id
+----
+1 5 5 5 NULL 5
+2 NULL NULL NULL 9 NULL
+
+query IIIIT
+SELECT id, jb.userId, st.userId, st.USERID, st.sub.city FROM dk_ev ORDER BY id
+----
+1 6 7 7 Rome
+2 4 1 1 Bern
+
+query I
+SELECT id FROM dk_ev WHERE doc.userId = 5
+----
+1
+
+query I
+SELECT id FROM dk_ev WHERE jb.userId = 4 AND doc.userId IS NULL
+----
+2
+
+query I
+SELECT sum(jb.userId::int) FROM dk_ev
+----
+10
+
+query IT
+SELECT q.userId + 1 AS n, cityname FROM (SELECT doc.userId::int, doc.Geo.cityName FROM dk_ev WHERE id = 1) q
+----
+6 "Oslo"
+
+query I
+WITH q AS (SELECT jb.userId, id FROM dk_ev) SELECT userid FROM q ORDER BY id
+----
+6
+4
+
+query II
+SELECT jb.userId, count(*) FROM dk_ev GROUP BY jb.userId ORDER BY jb.userId
+----
+4 1
+6 1
+
+query II
+SELECT jb.userId, count(*) FROM dk_ev GROUP BY userId ORDER BY userId DESC
+----
+6 1
+4 1
+
+statement ok
+CREATE TABLE dk_u AS SELECT jb.userId, st.low FROM dk_ev
+
+query TI
+SELECT userId, low FROM dk_u ORDER BY low
+----
+4 2
+6 8
+
+statement ok
+CREATE VIEW dk_w AS SELECT id, doc.userId, st.low FROM dk_ev
+
+query II
+SELECT userId, low FROM dk_w ORDER BY id
+----
+5 8
+NULL 2
+
+statement ok
+CREATE MATERIALIZED VIEW dk_m AS SELECT jb.userId, count(*) AS n FROM dk_ev GROUP BY jb.userId
+
+query TI
+SELECT * FROM dk_m ORDER BY userId
+----
+4 1
+6 1
+
+statement ok
+INSERT INTO dk_ev VALUES (3, NULL, '{"userId": 4}', NULL)
+
+query TI
+SELECT userid, n FROM dk_m ORDER BY 1
+----
+4 2
+6 1
+
+statement ok
+REFRESH MATERIALIZED VIEW dk_m
+
+query TI
+SELECT userid, n FROM dk_m ORDER BY 1
+----
+4 2
+6 1
+
+query II
+UPDATE dk_ev SET id = 10 WHERE doc.userId = 5 RETURNING jb.userId, id
+----
+6 10
+
+# (a table's or an alias's part of a dotted name is folded, as its column's is)
+query II
+SELECT Dk_Ev.Id, E.Id FROM dk_ev JOIN dk_ev AS E USING (id) ORDER BY 1
+----
+2 2
+3 3
+10 10
+
+statement error 42703
+SELECT dk_nope.Id FROM dk_ev
+
+statement error 42703
+SELECT st.nope FROM dk_ev
+
+# (a key beside a column of its name)
+query TI
+SELECT * FROM (SELECT jb.id, id FROM dk_ev) q ORDER BY 2
+----
+NULL 2
+NULL 3
+NULL 10
