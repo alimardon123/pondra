@@ -24,7 +24,7 @@ lake = ["pondra-base/lake", "dep:http", "dep:reqwest", "tokio/full", "dep:toml",
 # What listens and how a node is run: the HTTP, Postgres, Kafka and Flight doors, the cluster's own calls, the command
 # line and the service. A module is `lake` unless it is one of these; what reaches outside to answer a statement (Python,
 # Git, another Kafka cluster, a function's Flight server) is lake, and on a page it is the platform's or refused by name.
-doors = ["lake", "pondra-base/doors", "dep:axum", "dep:clap", "dep:mimalloc", "dep:pgwire", "dep:tokio-util", "dep:windows-service", "dep:tikv-jemallocator", "dep:tower", "dep:http-body-util", "dep:http-body", "dep:log", "pondra-platform/doors", "pondra-catalog/doors"]
+doors = ["lake", "dep:arrow", "pondra-base/doors", "dep:axum", "dep:clap", "dep:mimalloc", "dep:pgwire", "dep:tokio-util", "dep:windows-service", "dep:tikv-jemallocator", "dep:tower", "dep:http-body-util", "dep:http-body", "dep:log", "pondra-platform/doors", "pondra-catalog/doors"]
 # The extension host: an installed extension's WebAssembly part runs in wasmtime (`wasm.rs`, ADR-075 §2). A build without
 # it (`--no-default-features --features server`, a lean one) refuses such a part by name, as a page does (`extension.rs`):
 # wasmtime and Cranelift are 6.5% of the shipped program's code (12-09, step 16's lean pass).
@@ -105,6 +105,7 @@ parquet.workspace = true
 datafusion.workspace = true
 datafusion-datasource = { version = "55.1", default-features = false } # (a JSON file's lines by byte ranges: `file_numbers.rs`; already built for datafusion)
 arrow-ipc = { version = "59", features = ["zstd", "lz4"] }
+arrow = { version = "59", default-features = false, features = ["ffi"], optional = true } # (Arrow's C data interface, which `capi/` hands rows over by: asked for here, so the program and the library are made of one Arrow)
 reqwest = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 tower = { version = "0.5", default-features = false, features = ["util"], optional = true } # (a library's request handed to the router: `library.rs`; already built for axum)

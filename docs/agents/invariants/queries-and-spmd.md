@@ -421,3 +421,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    be combined. The function that combines a column is the one a query's GROUP BY has for its type (`sql_order::extreme_of`: no analyzer sees this plan). `a_view_that_groups_combines_only_the_keys_that_came_since`, `a_range_meets_the_ranges_it_meets`.
 615. **A key found by its hash is compared itself before anything is said of its row** (`row_keys`, ADR-149): 64 bits are not the key. The columns compared are the key's own types, none whose equal values have different bytes
    (`row_keys::tells_apart`: no float, no jsonb, no interval). `a_row_is_found_by_its_whole_key`, `a_hash_is_no_key`, `a_key_of_any_kind_is_read_as_a_number_is`.
+639. **A statement reads every table as of the one moment it was planned** (`query::stands`): the entry of its `$deleted`, where its log starts and
+   where it ends are found as it is planned and go with the plan (`Pruned`, a slice's `Stood`), and a scan looks up nothing by the table's name. By then the
+   name may be another table's (CREATE OR REPLACE, or DROP and CREATE), whose `$deleted` holds none of the old rows and whose log starts later. The end of the
+   log is fixed first and the entry under the name asked after: still the table's (`Itself`), so each row under the name up to that end is its own. Where it
+   isn't, the read is refused (40001) and the statement planned again (`session_reading`), or, a member's part, run where it was asked. A keyed table's log
+   is read as it is planned, and asks once it is (`tail_bounded`).
+   `a_view_replaced_between_a_querys_plan_and_its_scan_is_read_whole`, `a_view_of_rows_replaced_between_a_querys_plan_and_its_scan_is_read_whole`,
+   `a_table_in_the_hot_log_made_again_between_a_querys_plan_and_its_scan_is_the_old_one`, `a_keyed_table_made_again_as_it_is_read_is_the_old_one_or_refused`,
+   `a_view_replaced_as_several_nodes_read_it_is_read_whole_or_refused`.

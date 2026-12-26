@@ -186,7 +186,7 @@ impl Newest {
     pub(crate) async fn of(lake: &Lake, name: &str, meta: &TableMeta, facts: Arc<Facts>, upto: Option<u64>) -> Result<Newest> {
         let schema = if meta.resets { meta.read_schema()? } else { facts.schema.clone() };
         let key = meta.key.iter().map(|c| Ok(schema.index_of(c)?)).collect::<Result<Vec<_>>>()?;
-        let log = match crate::query::whole_log(lake, name, meta, upto).await? {
+        let log = match crate::query::whole_log(lake, name, meta, upto, false).await? {
             None => None,
             Some((rows, bounds, tail)) => {
                 let upto = rows.iter().map(|b| b.num_rows()).sum();
