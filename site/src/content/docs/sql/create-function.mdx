@@ -136,7 +136,7 @@ A parameter after `=` (or after `DEFAULT`) is optional for the caller.
 ### Named arguments
 
 A caller names the parameter it gives, and leaves the others to their defaults. The names go before
-`=>`, and a positional value may come first.
+`=>` or `:=`, and a positional value may come first. `f(x = 1)` compares, as in Postgres.
 
 **When to use it:** a function has several defaults, and a call changes only one of them.
 
