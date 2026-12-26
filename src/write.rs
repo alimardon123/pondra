@@ -5553,7 +5553,18 @@ pub async fn through_bucket(dir: &str, req: Request, node: &Arc<NodeState>) -> R
 /// bucket alone: its leader didn't answer it (`by_inbox`), or would refuse it (`through_bucket`). `req` None is
 /// nothing to record (`lead_only`): the lake is led for the moment, and its inbox answered.
 fn deliver<'a>(dir: &'a str, req: Option<Request>, job: &'a str, one_off: bool, node: &'a Arc<NodeState>) -> futures::future::BoxFuture<'a, Result<Value>> {
-    delivered(dir, req, job, one_off, node, summary)
+    // (a flush's ack counts no rows: they are those that were sent)
+    let rows = match &req {
+        Some(Request::Flush(body)) => decode_flush(body.clone()).map(|f| f.rows()).ok(),
+        _ => None,
+    };
+    Box::pin(async move {
+        let mut out = delivered(dir, req, job, one_off, node, summary).await?;
+        if let Some(rows) = rows.filter(|_| out["committed"] == true) {
+            out["rows"] = rows.into();
+        }
+        Ok(out)
+    })
 }
 
 /// `deliver`, its caller hearing of the leader's answer (and whether it is a flush's) what `said` makes of it.

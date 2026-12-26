@@ -7246,6 +7246,9 @@ mod tests {
             here.lake.attach("far", far).unwrap();
             run("INSERT INTO far.t (v) VALUES (31)").await.unwrap_or_else(|e| panic!("{e:#}"));
             assert_eq!(run("SELECT id > 515 FROM far.t WHERE v = 31").await.unwrap(), "true");
+            let two = crate::routines::Request { sql: "INSERT INTO far.t (v) VALUES (32), (33)".into(), ..Default::default() };
+            let who = crate::routines::Who::signed(Principal::node(), crate::auth::Role::Admin, false);
+            assert_eq!(Box::pin(crate::statement::run_count(&here, two, crate::statement::How::NONE, who)).await.unwrap(), 2, "the rows its door counts");
             assert_eq!(run("SELECT count(*) - count(DISTINCT id) FROM shop.t").await.unwrap(), "0", "no number twice");
 
             // A row its CHECK refuses is told by the grants that name that table here, never by those on this lake's `t`

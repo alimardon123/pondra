@@ -1257,12 +1257,20 @@ pub fn numbered(sql: &str) -> Vec<(std::ops::Range<usize>, usize)> {
 pub fn folded(sql: &str) -> Option<String> {
     // (looked for by hand first: a bulk INSERT's rows are never tokenized for this)
     let mut named = false;
-    stretches(sql, |s, r| named |= !named && s == Stretch::Code && has_capitals(&sql[r]));
+    stretches(sql, |s, r| {
+        let typed = sql[r.end..].starts_with('\''); // (`DATE '2026-01-01'`)
+        named |= !named && s == Stretch::Code && has_capitals(&sql[r], typed);
+    });
     let tokens = named.then(|| tokens(sql)).flatten()?;
     let solid = tokens.solid();
     let at = |i: usize| solid.get(i).map(|t| t.token);
     // (each bracket still open: the token that opened it, and whether it stands in a path)
     let (mut open, mut path, mut key, mut edits): (Vec<(usize, bool)>, _, _, _) = (vec![], false, false, vec![]);
+    let word = |i: Option<usize>| match i.and_then(at) {
+        Some(Token::Word(w)) if w.quote_style.is_none() => w.value.as_str(),
+        _ => "",
+    };
+    let mut names = false;
     for (i, t) in solid.iter().enumerate() {
         match t.token {
             Token::LParen | Token::LBrace | Token::LBracket => open.push((i, std::mem::take(&mut path))),
@@ -1275,6 +1283,16 @@ pub fn folded(sql: &str) -> Option<String> {
                 let lower = w.value.to_lowercase();
                 if w.quote_style.is_none() && lower != w.value && lower.len() == t.end - t.start && !(path || key || at(i + 1) == Some(&Token::Assignment)) {
                     edits.push((t.start, t.end, lower));
+                    let is = |words: &[&str]| words.contains(&w.value.as_str());
+                    // (the type a cast is to: `CAST(x AS DATE)`)
+                    let cast = || word(i.checked_sub(1)) == "AS" && at(i + 1) == Some(&Token::RParen) && open.last().is_some_and(|(from, _)| CASTS.contains(&word(from.checked_sub(1))));
+                    let syntax = match at(i + 1) {
+                        _ if is(SYNTAX) => true,
+                        Some(Token::LParen) => is(CASTS),
+                        Some(Token::SingleQuotedString(_)) => is(TYPES),
+                        _ => cast(),
+                    };
+                    names |= !syntax;
                 }
                 path &= matches!(at(i + 1), Some(Token::Period | Token::LBracket));
                 continue;
@@ -1287,21 +1305,33 @@ pub fn folded(sql: &str) -> Option<String> {
         }
         key = false;
     }
-    if edits.is_empty() { None } else { spliced(sql, edits) }
+    if names { spliced(sql, edits) } else { None }
 }
+
+/// Words that are a statement's own syntax alone, never a name.
+const SYNTAX: &[&str] = &[
+    "SELECT", "FROM", "WHERE", "GROUP", "ORDER", "BY", "HAVING", "LIMIT", "AS", "ON", "AND", "OR", "NOT", "IN", "IS", "NULL", "JOIN", "LEFT", "INNER", "USING", "UNION", "ALL",
+    "DISTINCT", "CASE", "WHEN", "THEN", "ELSE", "END", "WITH", "VALUES", "INSERT", "INTO", "UPDATE", "SET", "DELETE", "CREATE", "TABLE", "ASC", "DESC", "BETWEEN", "LIKE", "OVER", "PARTITION",
+    "TRUE", "FALSE",
+];
+/// And those that are, before a bracket.
+const CASTS: &[&str] = &["CAST", "TRY_CAST"];
+/// And before a text.
+const TYPES: &[&str] = &["DATE", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "INTERVAL"];
 
 /// Whether a colon in the innermost of `open` parts a slice's places, `a[1:N]`: brackets after a value.
 fn slice(solid: &[Solid], open: &[(usize, bool)]) -> bool {
     open.last().is_some_and(|(from, _)| *from > 0 && solid[*from].token == &Token::LBracket && matches!(solid[from - 1].token, Token::Word(_) | Token::RParen | Token::RBracket))
 }
 
-/// Whether `code` has a word with a capital that may be a name: none that only a statement's own syntax is written with.
-fn has_capitals(code: &str) -> bool {
-    const SYNTAX: &[&str] = &[
-        "SELECT", "FROM", "WHERE", "GROUP", "ORDER", "BY", "HAVING", "LIMIT", "AS", "ON", "AND", "OR", "NOT", "IN", "IS", "NULL", "JOIN", "LEFT", "INNER", "USING", "UNION", "ALL",
-        "DISTINCT", "CASE", "WHEN", "THEN", "ELSE", "END", "WITH", "VALUES", "INSERT", "INTO", "UPDATE", "SET", "DELETE", "CREATE", "TABLE", "ASC", "DESC", "BETWEEN", "LIKE", "OVER", "PARTITION",
-    ];
-    code.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w.starts_with(|c: char| !c.is_ascii_digit()) && w.chars().any(char::is_uppercase) && !SYNTAX.contains(&w))
+/// Whether `code` has a word with a capital that may be a name: none of `SYNTAX`, nor one of `TYPES` at its end where it is `typed`,
+/// a text after it.
+fn has_capitals(code: &str, typed: bool) -> bool {
+    let apart = |c: char| !c.is_alphanumeric() && c != '_';
+    let code = code.trim_end();
+    let last = code.rsplit(apart).next().unwrap_or_default();
+    let code = if typed && TYPES.contains(&last) { &code[..code.len() - last.len()] } else { code };
+    code.split(apart).any(|w| w.starts_with(|c: char| !c.is_ascii_digit()) && w.chars().any(char::is_uppercase) && !SYNTAX.contains(&w))
 }
 
 /// `sql` with each edit `(start, end, with)` (byte ranges) made, two at one place in the order given; None when two overlap.
@@ -1461,11 +1491,12 @@ mod tests {
             ("SELECT Id, \"Id\", 'Id' /* Id */ FROM T AS Año", "select id, \"Id\", 'Id' /* Id */ from t as año"),
             ("SELECT {Key: Val, 'K': Val}, struct_pack(Key := Val), Doc:Customer.Name[Id], Val::INT, $Day", "select {Key: val, 'K': val}, struct_pack(Key := val), doc:Customer.Name[id], val::int, $Day"),
             ("SELECT {A: Doc:X, B: Y}, Doc:Items[N].Name AS N, L[1:N], L[A:B], [Doc:X]", "select {A: doc:X, B: y}, doc:Items[n].Name as n, l[1:n], l[a:b], [doc:X]"),
+            ("SELECT DATE, CAST(Date AS DATE), TIME '1:00' FROM (SELECT A AS DATE) T", "select date, cast(date as date), time '1:00' from (select a as date) t"),
             ("SELECT E'A\\n', X'FF', 0xFF, 1E5, Id", "select E'A\\n', X'FF', 0xFF, 1E5, id"),
         ] {
             assert_eq!(super::folded(sql).as_deref(), Some(want));
         }
-        for sql in ["SELECT a FROM t WHERE b = 'X' AND NOT c", "INSERT INTO t VALUES (1, 'It')", "select \"Id\"", "SELECT Id, 'unclosed"] {
+        for sql in ["SELECT a FROM t WHERE b = 'X' AND NOT c", "INSERT INTO t VALUES (1, 'It')", "INSERT INTO t VALUES (TRUE, DATE '2026-01-01', INTERVAL '1 DAY', CAST('1' AS INT))", "select \"Id\"", "SELECT Id, 'unclosed"] {
             assert_eq!(super::folded(sql), None, "{sql}");
         }
     }
