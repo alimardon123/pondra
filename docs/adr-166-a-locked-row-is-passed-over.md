@@ -1,4 +1,4 @@
-# ADR-167: a locked row is passed over, and a join and a part of a statement lock their rows
+# ADR-166: a locked row is passed over, and a join and a part of a statement lock their rows
 
 **Date:** 2026-12-26 · **Status:** accepted, built · **Goes on from:** ADR-067 (row locks), whose "Not now" had it
 

@@ -1,4 +1,4 @@
-//! The rows of a step written into the UPDATE or DELETE after it, as values (ADR-167): a job queue's `UPDATE jobs … FROM next
+//! The rows of a step written into the UPDATE or DELETE after it, as values (ADR-166): a job queue's `UPDATE jobs … FROM next
 //! WHERE jobs.id = next.id` is then the change of a few keys that it is, which needs no plan (`txn::point_change`), where
 //! planning a join with the step's rows took ten times as long.
 

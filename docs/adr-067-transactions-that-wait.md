@@ -351,7 +351,7 @@ thread's.
 
 ## Not now
 
-- `SKIP LOCKED` (built since: ADR-167), `FOR SHARE` as a shared lock (here it is exclusive, as `FOR UPDATE`
+- `SKIP LOCKED` (built since: ADR-166), `FOR SHARE` as a shared lock (here it is exclusive, as `FOR UPDATE`
   is), and locking reads over a join, GROUP BY or DISTINCT (refused by name). A single table's
   `SELECT … FOR UPDATE` locks the rows it reads (§3, `txn::locked_read`); a subquery in its WHERE is
   read at the transaction's snapshot and its table isn't locked, as in Postgres. Before this round

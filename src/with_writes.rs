@@ -7,7 +7,7 @@
 //! table that a write CTE before it writes is refused (0A000) before anything runs. Each part runs through `routines::one_of`, so
 //! each write meets the checks a lone one does.
 //!
-//! A part that locks its rows is a step too (ADR-167), as a job queue takes its next jobs: `WITH next AS (SELECT id FROM jobs
+//! A part that locks its rows is a step too (ADR-166), as a job queue takes its next jobs: `WITH next AS (SELECT id FROM jobs
 //! WHERE … LIMIT 5 FOR UPDATE SKIP LOCKED) UPDATE jobs SET … FROM next WHERE jobs.id = next.id RETURNING jobs.*`, and one in a
 //! subquery, `DELETE FROM jobs WHERE id IN (SELECT id FROM jobs … FOR UPDATE)`, taken out of it under a name of its own
 //! (`hoisted`). Each runs as a locking read does (`txn::locked_part`), and what reads its rows sees them as they are under
@@ -751,7 +751,7 @@ mod tests {
         }
     }
 
-    /// A part that locks its rows is a step (ADR-167): as job queues write it, a CTE; and a subquery's, taken out of it under a
+    /// A part that locks its rows is a step (ADR-166): as job queues write it, a CTE; and a subquery's, taken out of it under a
     /// name of its own, innermost first.
     #[test]
     fn a_part_that_locks_its_rows_is_a_step() {

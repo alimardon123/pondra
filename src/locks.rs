@@ -144,7 +144,7 @@ impl Table {
     }
 
     /// `owner` takes the first `want` of `keys`, in their order, that no other owner holds, and waits for none (`SKIP LOCKED`,
-    /// ADR-167): the places among `keys` of those that are its own now. None: it let its locks go (`Ask::Ended`). Asking renews
+    /// ADR-166): the places among `keys` of those that are its own now. None: it let its locks go (`Ask::Ended`). Asking renews
     /// its lease, and gives up a place it has in a queue, as `ask` does.
     fn first_free(&mut self, owner: &str, keys: &[String], want: usize, now: Instant) -> Option<Vec<usize>> {
         if self.is_ended(owner, now) {
@@ -858,7 +858,7 @@ async fn changed(l: &Locks<'_>, name: &str, meta: &TableMeta, at: u64, keys: &[V
 /// How many rows more than it wants a read that passes over held rows looks at first: those others hold are most often among them.
 const AHEAD: usize = 32;
 
-/// The passes of a locking read that passes over the rows others hold (`SKIP LOCKED`, ADR-167, invariant 646): `read(at, most)`
+/// The passes of a locking read that passes over the rows others hold (`SKIP LOCKED`, ADR-166, invariant 646): `read(at, most)`
 /// finds its rows as of commit `at`, the first `most` of them in its order (None: all), and says each one's key (None: a row
 /// of the transaction's own, nobody's to lock). The first `want` that no one else holds are locked, in one look at the
 /// leader's table, so workers that ask at once each get rows of their own. A row locked that changed after `at` is read again
@@ -1233,7 +1233,7 @@ mod tests {
         }
     }
 
-    /// `SKIP LOCKED`'s asking (ADR-167): the first keys no one else holds, in the order asked, and never a place in a queue.
+    /// `SKIP LOCKED`'s asking (ADR-166): the first keys no one else holds, in the order asked, and never a place in a queue.
     #[test]
     fn the_first_free_rows_are_taken_and_no_one_waits() {
         let (mut t, now) = (lease_table(), Instant::now());

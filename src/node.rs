@@ -21914,7 +21914,7 @@ mod tests {
         .await
     }
 
-    /// What a read that passes over held rows answers beside another transaction (ADR-167): the next free rows, however many are
+    /// What a read that passes over held rows answers beside another transaction (ADR-166): the next free rows, however many are
     /// held before them, its OFFSET's rows locked too and left out, its own rows as its own, and a row that another commit
     /// changed as it is now, or not at all; REPEATABLE READ refuses one (40001).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -23392,7 +23392,7 @@ def waits():
     c1.execute("COMMIT")
     checks["SELECT … FOR UPDATE NOWAIT: a row another transaction holds is refused at once (55P03)"] = nowait == "55P03" and nowait_secs < 1
 
-    # SKIP LOCKED (ADR-167, invariant 646): the leader and a follower pass over a row held on the leader, and of six workers on
+    # SKIP LOCKED (ADR-166, invariant 646): the leader and a follower pass over a row held on the leader, and of six workers on
     # the two nodes each job goes to one, by the statement a job queue sends.
     c1.execute("BEGIN"); c1.execute("SELECT balance FROM accounts WHERE id = 18 FOR UPDATE")
     skips = "SELECT id FROM accounts WHERE id IN (18, 19) ORDER BY id FOR UPDATE SKIP LOCKED"
