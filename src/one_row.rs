@@ -184,16 +184,19 @@ pub(crate) fn single(plan: &LogicalPlan) -> bool {
     }
 }
 
-/// Two sides of an `=` that a row holds.
-type Equal<'a> = (&'a Expr, &'a Expr);
+/// A column, and what a row's `=` says it is.
+type Asked<'a> = (Column, &'a Expr);
 
-/// The `=`s among the terms of `by`.
-fn equals(by: &Expr) -> impl Iterator<Item = Equal<'_>> {
-    split_conjunction(by).into_iter().filter_map(|t| match t {
-        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) => Some((left.as_ref(), right.as_ref())),
-        _ => None,
+/// The columns that the `=`s among the terms of `by` say a value of.
+fn equals(by: &Expr) -> impl Iterator<Item = Asked<'_>> {
+    split_conjunction(by).into_iter().flat_map(|t| match t {
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) => equal(left, right).collect(),
+        _ => vec![],
     })
 }
+
+/// What `l = r` says of each side that is a column.
+fn equal<'a>(l: &'a Expr, r: &'a Expr) -> impl Iterator<Item = Asked<'a>> { [(l, r), (r, l)].into_iter().filter_map(|(c, v)| Some((c.try_as_col()?.clone(), v))) }
 
 /// Whether WHEREs and joins give at most one row: each relation under them gives one, or is asked for one by its key, with
 /// what is no column's (a constant, the outer row's) or a column's of a relation found so already: `FROM orders o JOIN
@@ -207,7 +210,7 @@ fn found(plan: &LogicalPlan) -> bool {
     loop {
         let before = left.len();
         left.retain(|(relation, asked)| {
-            let one = by_key(relation, asked, &told) || !matches!(relation, LogicalPlan::Join(_)) && single(relation);
+            let one = by_key(relation, asked.clone(), &told) || !matches!(relation, LogicalPlan::Join(_)) && single(relation);
             if one {
                 told.push(relation.schema());
             }
@@ -222,14 +225,14 @@ fn found(plan: &LogicalPlan) -> bool {
 /// Puts in `out` each relation that `plan`, WHEREs and joins of them, reads, with the `=`s that choose its rows: those of
 /// `asked`, which are `plan`'s own, and of what is over it there. False where a join may give a relation's row more than once
 /// whatever the `=`s.
-fn relations<'a>(plan: &'a LogicalPlan, mut asked: Vec<Equal<'a>>, out: &mut Vec<(&'a LogicalPlan, Vec<Equal<'a>>)>) -> bool {
+fn relations<'a>(plan: &'a LogicalPlan, mut asked: Vec<Asked<'a>>, out: &mut Vec<(&'a LogicalPlan, Vec<Asked<'a>>)>) -> bool {
     match plan {
         LogicalPlan::Filter(f) => {
             asked.extend(equals(&f.predicate));
             relations(&f.input, asked, out)
         }
         LogicalPlan::Join(j) if crate::pushed::lateral(&j.right).is_none() => {
-            let on = || j.on.iter().map(|(l, r)| (l, r)).chain(j.filter.iter().flat_map(equals)).chain(asked.iter().copied()).collect::<Vec<_>>();
+            let on = || j.on.iter().flat_map(|(l, r)| equal(l, r)).chain(j.filter.iter().flat_map(equals)).chain(asked.iter().cloned()).collect::<Vec<_>>();
             // (a LEFT JOIN's ON chooses the right side's rows alone)
             match j.join_type {
                 JoinType::Inner => relations(&j.left, on(), out) && relations(&j.right, on(), out),
@@ -246,10 +249,10 @@ fn relations<'a>(plan: &'a LogicalPlan, mut asked: Vec<Equal<'a>>, out: &mut Vec
     }
 }
 
-/// Whether `asked` asks `relation` for one row by a key it tells (`true_keys::Relations`): each column of the key equal to one
-/// value, that one key alone can equal: not `id = 9007199254740993.0`, which more than one is as a DOUBLE, nor `id::text = …`,
-/// whose column isn't the key. (Not by a `row_number()`, the module's doc.)
-fn by_key(relation: &LogicalPlan, asked: &[Equal], told: &[&DFSchemaRef]) -> bool {
+/// Whether `asked` asks `relation` for one row by a key it, or the table it reads under other names, tells (`true_keys::Relations`):
+/// each column of the key equal to one value, that one key alone can equal: not `id = 9007199254740993.0`, which more than one
+/// is as a DOUBLE, nor `id::text = …`, whose column isn't the key. (Not by a `row_number()`, the module's doc.)
+fn by_key(relation: &LogicalPlan, asked: Vec<Asked>, told: &[&DFSchemaRef]) -> bool {
     let schema = relation.schema();
     let one = |v: &Expr, own: &Field| {
         let from = match v.column_refs() {
@@ -264,10 +267,19 @@ fn by_key(relation: &LogicalPlan, asked: &[Equal], told: &[&DFSchemaRef]) -> boo
     };
     let is = |i: &usize| {
         let (own, column) = (schema.field(*i), Column::from(schema.qualified_field(*i)));
-        asked.iter().any(|(l, r)| [(l, r), (r, l)].into_iter().any(|(k, v)| matches!(k, Expr::Column(c) if *c == column) && one(v, own)))
+        asked.iter().any(|(c, v)| *c == column && one(v, own))
     };
-    schema.functional_dependencies().iter().any(|d| d.mode == Dependency::Single && !d.nullable && !d.source_indices.is_empty() && d.source_indices.iter().all(is))
-        && !crate::optimize::any_step(relation, &mut |p| matches!(p, LogicalPlan::Window(_)))
+    if schema.functional_dependencies().iter().any(|d| d.mode == Dependency::Single && !d.nullable && !d.source_indices.is_empty() && d.source_indices.iter().all(is)) {
+        return !crate::optimize::any_step(relation, &mut |p| matches!(p, LogicalPlan::Window(_)));
+    }
+    // (a projection tells a key of its columns by one name of each alone, and none where a step over it takes another)
+    let below = |of: &dyn Fn(usize) -> Option<Column>| asked.iter().filter_map(|(c, v)| Some((of(schema.maybe_index_of_column(c)?)?, *v))).collect();
+    match relation {
+        LogicalPlan::Projection(p) => by_key(&p.input, below(&|i| p.expr[i].clone().unalias().try_as_col().cloned()), told),
+        LogicalPlan::SubqueryAlias(a) => by_key(&a.input, below(&|i| Some(Column::from(a.input.schema().qualified_field(i)))), told),
+        LogicalPlan::Filter(f) => by_key(&f.input, asked, told),
+        _ => false,
+    }
 }
 
 /// Whether `a` has one group: no GROUP BY, or one of columns that the WHERE under it has equal to a value each: one read of

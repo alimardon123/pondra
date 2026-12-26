@@ -11496,6 +11496,7 @@ mod tests {
                 ("k.a = 1.0::float8 AND k.b = o.b", false),
             ];
             let through = [
+                ("(SELECT (SELECT k.v FROM k WHERE k.a = n.v AND k.b = n.b) AS v FROM k n WHERE n.a = o.a AND n.b = o.b) k", true),
                 ("k n JOIN k ON k.a = n.v AND k.b = n.b WHERE n.a = o.a AND n.b = o.b", true),
                 ("k LEFT JOIN k n ON n.a = k.v AND n.b = k.b WHERE k.a = o.a AND k.b = 'x'", true),
                 ("k LEFT JOIN k n ON k.a = o.a AND k.b = 'x'", false),
