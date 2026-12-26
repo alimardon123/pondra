@@ -185,6 +185,27 @@ WITH x AS (SELECT a FROM a) SELECT count(*) FROM x
 ----
 3
 
+# In a WITH inside a WITH or a FROM's subquery too: each query reads the CTEs before it
+query I
+WITH z AS (WITH c AS (SELECT k FROM a) SELECT count(c) AS n FROM c) SELECT * FROM z
+----
+3
+
+query I
+WITH z AS (WITH x AS (SELECT a FROM a) SELECT count(x) AS n FROM x) SELECT * FROM z
+----
+3
+
+query I
+SELECT * FROM (WITH x AS (SELECT a FROM a) SELECT count(*) AS n FROM x) z
+----
+3
+
+query I
+WITH y AS (SELECT 1 AS one), z AS (WITH c AS (SELECT a FROM a), d AS (SELECT c FROM c) SELECT count(d) AS n FROM d) SELECT n + one FROM y, z
+----
+4
+
 query I
 SELECT count(x.*) FROM a, LATERAL (SELECT a.k + 1 AS q) x
 ----
