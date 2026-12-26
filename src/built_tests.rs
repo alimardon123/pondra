@@ -112,12 +112,14 @@ mod dialect {
         let dot = |sql: &str| [".trim", ".substr", ".ceil", ".floor", ".overlay"].iter().any(|f| crate::text::contains_ci(sql, f));
         // (a clause behind a select list with no FROM: `is_select_item_alias`)
         let clause = |want: &Result<Vec<Statement>, ParserError>| matches!(want, Err(ParserError::ParserError(e)) if ["CONFLICT", "UPDATE", "w "].iter().any(|w| e.contains(&format!("found: {w}"))));
+        // (`CREATE TABLE a (LIKE b INCLUDING ALL)`: `like_table`)
+        let like = |sql: &str| crate::text::contains_ci(sql, "CREATE TABLE") && crate::text::contains_ci(sql, "(LIKE ");
         // (a query's `WITH [NO] DATA`: `with_data`)
         let data = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("found: NO ") || e.contains("found: DATA ")) && crate::text::contains_ci(sql, "DATA");
         for sql in corpus.iter().filter(|sql| !names_a_column(sql)) {
             let want = generic(sql);
             // (`x ISNULL`, which GenericDialect reads as x's name: `null_test`)
-            if !using(&want, sql) && !star(&want, sql) && !dot(sql) && !clause(&want) && !data(&want, sql) && !crate::dialect::tests_null(crate::text::shape(sql).as_str()) {
+            if !using(&want, sql) && !star(&want, sql) && !dot(sql) && !clause(&want) && !data(&want, sql) && !like(sql) && !crate::dialect::tests_null(crate::text::shape(sql).as_str()) {
                 assert_eq!(Parser::parse_sql(&Generic, sql), want, "Generic reads otherwise: {sql}");
             }
         }
@@ -233,7 +235,7 @@ mod dialect {
         let e = crate::parsed::read("SELECT * FROM t USING SAMPLE 10% WHERE x > ORDER BY 1").unwrap_err().to_string();
         assert!(e.contains("found: BY at Line: 1, Column: 50"), "{e}");
         // (FROM first that generic reads, a FROM inside a call, a table named sample after Postgres's USING: not the hooks')
-        for sql in ["FROM t ORDER BY x", "SELECT trim(FROM ' a ')", "DELETE FROM t USING sample WHERE t.k = sample.k", "FROM t SELECT x WHERE x > 1"] {
+        for sql in ["FROM t ORDER BY x", "SELECT substring(s FROM 2) FROM t", "DELETE FROM t USING sample WHERE t.k = sample.k", "FROM t SELECT x WHERE x > 1"] {
             assert_eq!(parse(sql).1, Vec::<&str>::new(), "{sql}");
         }
     }
@@ -771,6 +773,7 @@ mod passes {
                 (Phase::Parse, "friendly.only"),
                 (Phase::Parse, "friendly.comprehension"),
                 (Phase::Parse, "friendly.lambda"),
+                (Phase::Parse, "friendly.trim_from"),
                 (Phase::Parse, "friendly.pivot"),
                 (Phase::Parse, "friendly.unpivot"),
                 (Phase::Parse, "friendly.power"),
