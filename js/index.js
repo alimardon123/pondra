@@ -187,15 +187,34 @@ const dollar = (body) => {
   return `${tag}${body}${tag}`;
 };
 
-// Rows as NDJSON. A Date goes as its UTC time without a zone, the text a TIMESTAMP reads (JSON's own
-// form would end in Z, which a TIMESTAMP has no place for), and what JSON has no form for as the text `/append` reads exactly
-// into the column (src/json_rows.rs): a BigInt's digits, `NaN` and `Infinity`, bytes in hexadecimal.
-const ndjson = (rows) => rows.map((r) => JSON.stringify(r, function (k, v) {
-  const given = this[k]; // (as it was given: a Date and a Buffer have a JSON form of their own)
-  if (typeof v === "bigint" || (typeof v === "number" && !Number.isFinite(v))) return String(v);
-  if (isBytes(given)) return hex(given);
-  return given instanceof Date ? given.toISOString().replace("T", " ").replace("Z", "") : v;
-})).join("\n") + "\n";
+/** A value as `/append` reads it, where JSON has no form of its own for it, or another: a Date as its UTC time without a zone, the
+ * text a TIMESTAMP reads (JSON's own form would end in Z, which a TIMESTAMP has no place for), and the rest as the text that is read
+ * exactly into the column (src/json_rows.rs): a BigInt's digits, `NaN` and `Infinity`, bytes in hexadecimal. A row or a list that holds
+ * one is copied, and any other value comes back as it is. (Before a plain JSON.stringify: one that asks a function about each value
+ * takes three times as long.) */
+function sendable(v) {
+  if (typeof v === "bigint") return String(v);
+  if (typeof v === "number") return Number.isFinite(v) ? v : String(v);
+  if (typeof v !== "object" || v === null) return v;
+  if (v instanceof Date) return v.toISOString().replace("T", " ").replace("Z", "");
+  if (isBytes(v)) return hex(v);
+  if (typeof v.toJSON === "function") return sendable(v.toJSON());
+  let own = v;
+  for (const k of Object.keys(v)) {
+    const to = sendable(v[k]);
+    if (to === v[k]) continue;
+    if (own === v) own = Array.isArray(v) ? v.slice() : { ...v };
+    own[k] = to;
+  }
+  return own;
+}
+
+// Rows as `/append` reads them: `list`, as one JSON list, which is less work for the node, else a text a row (a node of another
+// version, over HTTP, may take no list: before 0.91.0).
+const rowsText = (rows, list) => {
+  const sent = rows.map(sendable);
+  return list ? JSON.stringify(sent) : sent.map((r) => JSON.stringify(r)).join("\n") + "\n";
+};
 
 /** The SQL type of a column from its values: whole numbers BIGINT (DECIMAL past 64 bits), fractions and mixed numbers DOUBLE,
  * text VARCHAR, true and false BOOLEAN, dates TIMESTAMP, bytes BYTEA. Nulls say nothing; a column of nothing is text. */
@@ -288,6 +307,7 @@ export class Pondra extends Statements {
     this.ca = ca;
     this.trusting = null; // (the CA file read and trusted, once: the first request does it)
     this.fetch = fetcher ?? null; // (a fetch of the caller's; null: the global one)
+    this.inside = false; // (whether the node is in this process, and so of this client's version)
     this.held = null; // the node holding this connection's session, while one does (`x-pondra-session: held`)
     this.reached = false;
     this.jobs = 0;
@@ -614,13 +634,13 @@ export class Pondra extends Statements {
   /** Append rows exactly once: sent again after a lost answer, on any node, it is recognised and
    * not applied twice (for up to the connection's `retrySecs`). */
   async append(table, rows) {
-    const body = ndjson(rows); // (first: refused rows take no number)
+    const body = rowsText(rows, this.inside); // (first: refused rows take no number)
     // (a producer's batch numbered below its last one is taken for one sent again, so appends at once, which may reach the
     // lake in any order, each have a producer of their own: the connection's, then `~2`, `~3`, …)
     const own = this.free.pop() ?? { name: ++this.named === 1 ? this.producer : `${this.producer}~${this.named}`, seq: 0 };
     this.seq = ++own.seq;
     try {
-      return await (await this.request("POST", `/append/${table}?producer=${own.name}&seq=${own.seq}`, body, "application/x-ndjson", true)).json();
+      return await (await this.request("POST", `/append/${table}?producer=${own.name}&seq=${own.seq}`, body, this.inside ? "application/json" : "application/x-ndjson", true)).json();
     } finally {
       this.free.push(own);
     }
@@ -832,6 +852,7 @@ async function opening(db, lake, { python, port }, settings) {
   db.urls = [node.url];
   db.url = node.url;
   db.fetch = node.fetch;
+  db.inside = true;
   db.owner = node.owner;
   db.opened = () => { // (`close()`: the last connection to the node closes it)
     if (--node.connections) return Promise.resolve();
