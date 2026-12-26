@@ -1044,12 +1044,13 @@ class Frame:
         conditions = [_cell_condition(k, v) for k, v in cell.items()]
         if where is not None:
             conditions.append(f"({where})")
-        sql = f"WITH q AS ({self.sql})\nSELECT * FROM pondra.rows_behind(q.*)"
+        f = self._con._settled(self)
+        sql = f"WITH q AS ({f.sql})\nSELECT * FROM pondra.rows_behind(q.*)"
         if conditions:
             sql += " WHERE " + " AND ".join(conditions)
         if limit is not None:
             sql += f" LIMIT {int(limit)}"
-        return self._con._run(sql, self._params, self._sent).rows()
+        return self._con._run(sql, f._params, f._sent).rows()
 
     def item(self):
         """The one value of a one-row, one-column answer."""
@@ -1086,15 +1087,16 @@ class Frame:
         if temporary:
             self._con._temp[name.lower()] = self
             return self._con.table(name)
-        if self._sent:
+        f = self._con._settled(self)
+        if f._sent:
             raise ValueError("a view can't keep data sent from Python: write_table it first")
         if materialized:
             key = options.pop("primary_key", None)
             key = f" (PRIMARY KEY ({key if isinstance(key, str) else ', '.join(key)}))" if key else ""
             opts = " WITH (" + ", ".join(f"{k} = {_literal(v)}" for k, v in options.items()) + ")" if options else ""
-            self._con._run(f"CREATE MATERIALIZED VIEW {name}{key}{opts} AS {self.sql}", self._params)
+            self._con._run(f"CREATE MATERIALIZED VIEW {name}{key}{opts} AS {f.sql}", f._params)
         else:
-            self._con._run(f"CREATE {'OR REPLACE ' if replace is not False else ''}VIEW {name} AS {self.sql}", self._params)
+            self._con._run(f"CREATE {'OR REPLACE ' if replace is not False else ''}VIEW {name} AS {f.sql}", f._params)
         return self._con.table(name)
 
     def write_table(self, name, mode="create"):
@@ -1105,11 +1107,11 @@ class Frame:
         any other is a new row)."""
         if mode not in ("create", "append", "overwrite", "upsert"):
             raise ValueError(f"mode {mode!r}: create, append, overwrite or upsert")
-        t = _table_name(name)
-        into = f"{t} ({', '.join(map(_quote, self.columns))})" if mode in ("append", "upsert") else t
-        body = {"create": f"CREATE TABLE {t} AS {self.sql}", "append": f"INSERT INTO {into} {self.sql}", "upsert": f"INSERT OR REPLACE INTO {into} {self.sql}",
-                "overwrite": f"CREATE OR REPLACE TABLE {t} AS {self.sql}"}[mode]
-        return self._con._run(body, self._params, self._sent)
+        t, f = _table_name(name), self._con._settled(self)
+        into = f"{t} ({', '.join(map(_quote, f.columns))})" if mode in ("append", "upsert") else t
+        body = {"create": f"CREATE TABLE {t} AS {f.sql}", "append": f"INSERT INTO {into} {f.sql}", "upsert": f"INSERT OR REPLACE INTO {into} {f.sql}",
+                "overwrite": f"CREATE OR REPLACE TABLE {t} AS {f.sql}"}[mode]
+        return self._con._run(body, f._params, f._sent)
 
     def write_parquet(self, path, partition_by=None, mode=None):
         """Its rows into Parquet outside the lake (SQL's `COPY … TO`): a file, or a folder of files
@@ -1156,7 +1158,8 @@ class Frame:
         cols = [partition_by] if isinstance(partition_by, str) else list(partition_by or [])
         given = [f"FORMAT {format}"] + [f"PARTITION_BY ({', '.join(_quote(c) for c in cols)})"] * builtins.bool(cols) + ([mode.upper()] if mode else [])
         given += [f"{k.upper()} {_literal(v)}" for k, v in options.items() if v is not None]
-        return self._con._run(f"COPY ({self.sql}) TO {_literal(str(path))} ({', '.join(given)})", self._params, self._sent)
+        f = self._con._settled(self)
+        return self._con._run(f"COPY ({f.sql}) TO {_literal(str(path))} ({', '.join(given)})", f._params, f._sent)
 
     def _target(self, what):
         if not self._table:
@@ -1369,7 +1372,7 @@ class Merge:
         return self.source if isinstance(self.source, Frame) else self.target._con.from_arrow(self.source)
 
     def run(self):
-        src = self._source()
+        src = self.target._con._settled(self._source())
         sql = f"MERGE INTO {self.target._table} AS {self.t} USING ({src.sql}) AS {self.s} ON {self.on} " + " ".join(self.whens)
         return self.target._con._run(sql, src._params, src._sent)
 

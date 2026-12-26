@@ -454,6 +454,20 @@ def writes(con):
         time.sleep(0.1)
     checks["show() of an answer that isn't a frame's: a PIVOT, and a pondra.start, which starts its run once"] = \
         said.getvalue().startswith("+---+---+\n| k | 1 |\n+---+---+\n| a | 2 |\n+---+---+\n") and kept == [{"n": 7}]
+    # A frame whose SQL reads a Python name, written: only a read looked such a name up.
+    here_rows, here_frame = pa.table({"id": [1, 2], "qty": [5, 6]}), con.sql("SELECT 3 AS id, 7 AS qty")
+    both = con.sql("SELECT * FROM here_rows UNION ALL SELECT * FROM here_frame")
+    both.write_table("w_named_py")
+    with con.transaction():
+        both.write_table("w_named_py", "append")
+    con.sql("CREATE TABLE w_merged (id INT PRIMARY KEY, qty INT)")
+    con.table("w_merged").merge(both, on="id").when_not_matched_insert().run()
+    SparkSession(con).createDataFrame(here_rows).createOrReplaceTempView("spark_rows")
+    SparkSession(con).sql("SELECT * FROM spark_rows").write.mode("overwrite").saveAsTable("w_spark_py")
+    con.sql("SELECT id FROM here_frame").to_view("w_view_py")
+    checks["a frame whose SQL names Python's data, a frame or a temporary view: write_table (in a transaction too), merge, PySpark's saveAsTable, to_view"] = [
+        sorted(r["qty"] for r in con.table(t).rows()) for t in ("w_named_py", "w_merged", "w_spark_py")] == [[5, 5, 6, 6, 7, 7], [5, 6, 7], [5, 6]] \
+        and con.table("w_view_py").rows() == [{"id": 3}]
     checks["spark.sql of a SHOW and a DESCRIBE: its rows, and further steps on them"] = \
         shown.where("name = 'w'").count() == 1 and shown.columns == none.columns == ["name"] and none.collect() == [] \
         and [r["column_name"] for r in spark.sql("DESCRIBE w").select("column_name").collect()] == ["id", "user", "qty"]

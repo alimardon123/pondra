@@ -308,6 +308,8 @@ def _commit(folder):
 
 
 class Pondra(Statements):
+    _in_transaction = False  # (inside `with con.transaction():`)
+
     def __init__(self, url="http://127.0.0.1:8080", token=None, producer=None, timeout=300, headers=None, job=None, echo=True, user=None, password=None, ca=None, retry_secs=60):
         """`url`: a node, or several (a list, or separated by commas): any of a cluster's nodes
         answers, and a node that goes away or turns work away (stopping, or a leader cut off from
@@ -699,20 +701,40 @@ class Pondra(Statements):
         `format="table"` asks for. A name the lake doesn't have is looked for among this
         connection's temporary views and the Python names where the frame's SQL was written
         (DuckDB's rule)."""
+        out, _ = self._finding(frame, lambda f: self._post(f.sql, f._params, f._sent, format=format))
+        if format == "table":
+            return out.decode()
+        if out[:1] == b"[" or not _has_arrow():
+            return _json_rows(out)
+        import pyarrow as pa
+        return pa.ipc.open_stream(out).read_all() if out[:1] != b"{" else pa.table({})
+
+    def _settled(self, frame):
+        """`frame` for a statement that writes its rows, each Python name its SQL reads bound to what it is. Planned first
+        only where it may read one: a write tried and refused would end the caller's transaction."""
+        if not _names_python(frame, self._temp):
+            return frame
+        return self._finding(frame, lambda f: self._post(f._step(lambda r: f"SELECT * FROM {r} LIMIT 0").sql, f._params, f._sent))[1]
+
+    def _finding(self, frame, run):
+        """`run(frame)`, and the frame it ran as: each name the lake doesn't have bound to the Python one, then run again.
+        In a `transaction()` a savepoint takes the failed try back, which would end the transaction."""
+        kept = self._in_transaction and _names_python(frame, self._temp)
         for _ in range(32):
+            if kept:
+                self._run("SAVEPOINT pondra_names")
             try:
-                out = self._post(frame.sql, frame._params, frame._sent, format=format)
-                if format == "table":
-                    return out.decode()
-                if out[:1] == b"[" or not _has_arrow():
-                    return _json_rows(out)
-                import pyarrow as pa
-                return pa.ipc.open_stream(out).read_all() if out[:1] != b"{" else pa.table({})
+                out = run(frame), frame
+                if kept:
+                    self._run("RELEASE SAVEPOINT pondra_names")
+                return out
             except RuntimeError as e:
                 name = _missing(e)
                 value = name and self._lookup(name, frame._scopes)
                 if value is None:
                     raise
+                if kept:
+                    self._run("ROLLBACK TO SAVEPOINT pondra_names")
                 frame = _bound(frame, name, value)
         raise RuntimeError("too many names to look up")
 
@@ -951,6 +973,7 @@ class Pondra(Statements):
         reading its own writes, rolled back if the block raises. Another commit that changed one of
         its rows first refuses it: `PondraError` with `sqlstate == "40001"`; run the block again."""
         self._run("BEGIN")
+        self._in_transaction = True
         try:
             yield self
         except BaseException as e:
@@ -960,6 +983,8 @@ class Pondra(Statements):
                 except Exception:
                     pass  # (a ROLLBACK that fails doesn't hide the block's error)
             raise
+        finally:
+            self._in_transaction = False
         self._run("COMMIT")
 
     def save(self, target):
@@ -1440,7 +1465,7 @@ def _changes(sql):
 def _missing(error):
     """The table a planning error says isn't there (its last part), if that's what it says."""
     m = re.search(r"table '([^']+)' not found", str(error))
-    return m and m.group(1).split(".")[-1]
+    return m and "transaction is aborted" not in str(error) and m.group(1).split(".")[-1]
 
 
 def _attach(name, value, views, sent, params):
@@ -1471,6 +1496,14 @@ def _arrow(data):
     if isinstance(data, (pa.Table, pa.RecordBatch)):
         return data
     return pa.Table.from_pandas(data, preserve_index=False)
+
+
+def _names_python(frame, temporary=()):
+    """Whether a frame's SQL may name data or a frame of the Python it was written in, or one of the connection's
+    `temporary` views: found only when it runs (`_finding`)."""
+    text = frame.sql if "spark_sql(" in frame.sql else _code(frame.sql)  # (PySpark's own SQL is a string in ours)
+    words = set(re.findall(r"\w+", text.lower()))
+    return not words.isdisjoint(temporary) or any(k.lower() in words and (isinstance(v, Frame) or _data(v)) for where in frame._scopes for d in where for k, v in list(d.items()))
 
 
 def _bound(frame, name, value):

@@ -164,6 +164,7 @@ def wrong(meant, sql, error):
 def in_python(name, args, options):
     import pondra
     db, said = object.__new__(pondra.Pondra), []
+    db._temp = {}
     db.sql = db._run = said.append
     try:
         getattr(db, name)(*args, **options)
@@ -250,6 +251,7 @@ def main():
     for (python, _, sql, _), js in zip(WRITES, in_js[len(CASES):]):
         import pondra
         db, said = object.__new__(pondra.Pondra), []
+        db._temp = {}
         db._run = lambda text, *_: said.append(text)
         writes_in_python(db, python)
         report("Python's write", wrong(sql, said[0], None))
