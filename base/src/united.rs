@@ -17,11 +17,14 @@ pub fn united(types: &[DataType]) -> Option<DataType> {
     }
 }
 
-/// The type `types` unite as where it isn't DataFusion's own. (A moment beside a text is said always: where a CASE's or a UNION's values
-/// are coerced DataFusion takes nanoseconds, though `type_union_resolution` says otherwise.)
+/// The type `types` unite as where it isn't DataFusion's own, a text beside a TIMESTAMP too: DataFusion unites them where a CASE's or a
+/// UNION's values are coerced, in nanoseconds, though `type_union_resolution` has no type for them.
 pub fn won(types: &[DataType]) -> Option<DataType> {
-    let theirs = type_union_resolution(types)?;
-    Some(widest(&theirs, &types.iter().collect::<Vec<_>>())).filter(|ours| *ours != theirs || moment(types.iter()).is_some())
+    let Some(theirs) = type_union_resolution(types) else {
+        let read = |t: &DataType| said(t) || t.is_null() || matches!(t, DataType::Timestamp(..));
+        return moment(types.iter()).filter(|_| types.iter().all(read));
+    };
+    Some(widest(&theirs, &types.iter().collect::<Vec<_>>())).filter(|ours| *ours != theirs)
 }
 
 /// The type `types`, a column's values', unite as where they aren't one already: the planner says the first one's of it. None
@@ -132,8 +135,8 @@ mod tests {
         assert_eq!([cast(&Date32), cast(&micros), cast(&DataType::Int64)], [Some(micros.clone()), None, None]);
         assert_eq!(beside(&[Date32, DataType::Int64])(&Date32), None);
         for text in [DataType::Utf8, DataType::Utf8View] {
-            assert_eq!([one(&[micros.clone(), text.clone()]), beside(&[micros.clone(), text.clone()])(&text).unwrap()], [micros.clone(), micros.clone()]);
-            assert_eq!([won(&[micros.clone(), text.clone()]), won(&[text.clone(), DataType::Utf8])], [Some(micros.clone()), None]);
+            assert_eq!([won(&[micros.clone(), text.clone(), DataType::Null]), beside(&[micros.clone(), text.clone()])(&text)], [Some(micros.clone()), Some(micros.clone())]);
+            assert_eq!([won(&[text.clone(), DataType::Utf8]), won(&[micros.clone(), text.clone(), DataType::Int64])], [None, None]);
             assert_eq!([beside(&[Date32, text.clone()])(&text), beside(&[text.clone(), DataType::Int64])(&text)], [None, None]);
         }
         assert_eq!(beside(&[DataType::Float32, DataType::Decimal128(5, 2)])(&DataType::Decimal128(5, 2)), Some(DataType::Float64));

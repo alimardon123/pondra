@@ -126,6 +126,9 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     for r in rules.iter_mut().filter(|r| matches!(r.name(), "single_distinct_aggregation_to_group_by" | "decorrelate_lateral_join")) {
         *r = Arc::new(KeepTypes(r.clone()));
     }
+    for r in rules.iter_mut().filter(|r| r.name() == "propagate_empty_relation") {
+        *r = Arc::new(crate::apart::Sides(r.clone())); // (a union's one side left, by its columns' places)
+    }
     // (the rules that answer a part with no scan: never one that reads a table its reader reads in part, `KeepGuarded`)
     for r in rules.iter_mut().filter(|r| matches!(r.name(), "eliminate_filter" | "eliminate_limit" | "propagate_empty_relation" | "eliminate_join")) {
         *r = Arc::new(crate::query::KeepGuarded(r.clone()));

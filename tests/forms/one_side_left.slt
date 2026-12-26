@@ -1,0 +1,89 @@
+# A UNION ALL with one side left, the others' conditions never true: its rows are that side's, each column by its place
+# (`apart.rs`, `Sides`). A side that is a join of two tables with a column `b` answered `WHERE b = 3` by the other table's `b`.
+# Each answer is Postgres 16's.
+statement ok
+CREATE TABLE os_s (a INT, b INT, c INT)
+
+statement ok
+CREATE TABLE os_r (a INT, b INT, c INT)
+
+statement ok
+INSERT INTO os_s VALUES (1, 3, 1), (2, 4, 2), (3, 5, 3), (4, 3, NULL)
+
+statement ok
+INSERT INTO os_r VALUES (1, 7, 3), (2, 3, 3), (3, 3, 3)
+
+query III
+SELECT * FROM (SELECT * FROM os_r WHERE false UNION ALL SELECT x.a, y.b, x.c FROM os_s x JOIN os_r y ON x.a = y.a) q WHERE b = 3 ORDER BY a
+----
+2 3 2
+3 3 3
+
+query III
+SELECT * FROM (SELECT x.a, y.b, x.c FROM os_s x JOIN os_r y ON x.a = y.a UNION ALL SELECT * FROM os_r WHERE 1 = 2) q WHERE b = 3 ORDER BY a
+----
+2 3 2
+3 3 3
+
+query III
+SELECT * FROM (SELECT * FROM os_r WHERE current_date < DATE '2020-01-01' UNION ALL SELECT x.a, y.b, x.c FROM os_s x LEFT JOIN os_r y ON x.a = y.a) q WHERE b IS NULL
+----
+4 NULL NULL
+
+query I
+SELECT count(*) FROM (SELECT * FROM os_r LIMIT 0) z
+----
+0
+
+query II
+SELECT b, count(*) FROM (SELECT * FROM os_r WHERE a = 1 AND a = 2 UNION ALL SELECT x.a, y.b, x.c FROM os_s x JOIN os_r y ON x.a = y.a UNION ALL SELECT * FROM os_s WHERE false) q WHERE b > 3 OR b = 3 GROUP BY b ORDER BY b
+----
+3 2
+7 1
+
+query III
+SELECT * FROM (SELECT * FROM os_r WHERE false UNION ALL SELECT x.a, y.b, y.c FROM os_s x JOIN os_r y ON x.a = y.a) q WHERE c = 3 AND b = 7
+----
+1 7 3
+
+query II
+SELECT * FROM (SELECT a, b FROM os_r WHERE false UNION ALL SELECT x.b, x.a FROM os_s x) q WHERE b = 3
+----
+5 3
+
+query II
+SELECT * FROM (SELECT a, b FROM os_r WHERE false UNION SELECT y.b, x.a FROM os_s x JOIN os_r y USING (a)) q WHERE b > 1 ORDER BY 1, 2
+----
+3 2
+3 3
+
+query III
+WITH q AS (SELECT * FROM os_r WHERE false UNION ALL SELECT x.a, y.b, x.c FROM os_s x JOIN os_r y ON x.a = y.a) SELECT o.a, q.a, q.b FROM os_s o JOIN q ON q.b = o.b ORDER BY 1, 2
+----
+1 2 3
+1 3 3
+4 2 3
+4 3 3
+
+query I
+SELECT o.a FROM os_s o WHERE EXISTS (SELECT 1 FROM (SELECT * FROM os_r WHERE false UNION ALL SELECT x.a, y.b, x.c FROM os_s x JOIN os_r y ON x.a = y.a) q WHERE q.b = o.a) ORDER BY 1
+----
+3
+
+statement ok
+CREATE VIEW os_v AS SELECT 'old' AS kind, r.* FROM os_r r WHERE false UNION ALL SELECT 'new', q.* FROM (SELECT x.a, y.b, x.c FROM os_s x JOIN os_r y ON x.a = y.a) q
+
+query TIII
+SELECT * FROM os_v WHERE b = 3 AND kind = 'new' ORDER BY a
+----
+new 2 3 2
+new 3 3 3
+
+statement ok
+DROP VIEW os_v
+
+statement ok
+DROP TABLE os_r
+
+statement ok
+DROP TABLE os_s
