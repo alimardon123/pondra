@@ -769,6 +769,7 @@ async fn current(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta
     if dead.is_empty() {
         return raw(lake, ctx, name, meta, upto, scope).await;
     }
+    let of = format!("{name} {}..{}", meta.purged(), at.unwrap_or_default());
     let (touched, clean): (Vec<DataFile>, Vec<DataFile>) = meta.files.iter().cloned().partition(|f| crate::sys::holds(&dead, f));
     let meta = with_sys(meta);
     let clean = match clean.is_empty() {
@@ -776,7 +777,7 @@ async fn current(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta
         false => Some(raw(lake, ctx, name, &{ let mut entry = meta.clone(); entry.files = clean; entry }, Some(meta.tiered), scope).await?), // (the log goes with the touched files)
     };
     let touched = raw(lake, ctx, name, &{ let mut entry = meta; entry.files = touched; entry }, upto, scope).await?;
-    let live = touched.filter(crate::old_rows::stands(crate::old_rows::OldRows::of(dead), format!("{name} {}..{}", meta.purged(), at.unwrap_or_default())))?;
+    let live = touched.filter(crate::old_rows::stands(crate::old_rows::OldRows::of(dead), of))?;
     Ok(match clean {
         Some(clean) => clean.union(live)?,
         None => live,
