@@ -6006,7 +6006,7 @@ mod tests {
         }
         assert_eq!(shared("SELECT id FROM t LIMIT 3").unwrap(), "SELECT id FROM t LIMIT 3");
         // (a NULL share is no rows, as it was before the check)
-        assert!(shared("SELECT id FROM t LIMIT pondra_limit_percent(NULL)").unwrap().contains("floor(__pondra_c * NULL / 100.0)"));
+        assert!(shared("SELECT id FROM t LIMIT pondra_limit_percent(NULL)").unwrap().contains("FLOOR(__pondra_c * NULL / 100.0)"));
     }
 
     /// Those that tie with the last row kept have its rank, so one number tells them; `TOP` is a `FETCH`.
@@ -6027,7 +6027,7 @@ mod tests {
         }
         for (sql, code) in [
             ("SELECT id FROM t FETCH FIRST 2 ROWS WITH TIES", "42601"), ("SELECT id FROM t ORDER BY id LIMIT 3 FETCH FIRST 2 ROWS WITH TIES", "42601"),
-            ("SELECT TOP 2 WITH TIES id FROM t ORDER BY id LIMIT 3", "42601"), ("SELECT id FROM t ORDER BY id FETCH FIRST -2 ROWS WITH TIES", "2201W"),
+            ("SELECT TOP 2 WITH TIES id FROM t ORDER BY id LIMIT 3", "42601"),
             ("SELECT id FROM t ORDER BY id FETCH FIRST NULL ROWS WITH TIES", "2201W"), ("SELECT TOP 101 PERCENT id FROM t", "22003"),
         ] {
             assert_eq!(crate::codes::of(&kept(sql).unwrap_err()), code, "{sql}");

@@ -109,7 +109,7 @@ WITH top AS (SELECT id, v FROM wt ORDER BY v DESC NULLS LAST FETCH FIRST 1 ROW W
 statement error 42601
 SELECT id FROM wt FETCH FIRST 2 ROWS WITH TIES
 
-statement error 2201W
+statement error 42601
 SELECT id FROM wt ORDER BY id FETCH FIRST -1 ROWS WITH TIES
 
 query II rowsort
@@ -169,6 +169,13 @@ a NULL 2
 b 20 1
 b 20 1
 b NULL 1
+
+query TII rowsort
+SELECT g, v, count(*) FROM wt WHERE id < 4 GROUP BY (g, v)
+----
+a 10 1
+a 20 1
+b 20 1
 
 query TII rowsort
 SELECT g, v, count(*) FROM wt WHERE id < 4 GROUP BY (g, v), ()

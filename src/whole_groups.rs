@@ -4,7 +4,7 @@
 //! one set of their own, `GROUPING SETS ((id)), ROLLUP (id, c)`, which means the same and has nothing added to it. And the
 //! planner reads a place, `GROUP BY 1`, only where it stands plain: inside a set each is written as the item it names; and it
 //! refuses a key of several columns, `ROLLUP ((a, b), c)`, and a ROLLUP or CUBE among other sets, `GROUPING SETS (a, ROLLUP (b))`,
-//! which are written as the sets they stand for, and the key of no columns, `GROUP BY a, ()`, which adds nothing to a set.
+//! which are written as the sets they stand for. A key in brackets is its columns, `GROUP BY (a, b)`, and `()` none, as in Postgres.
 
 use crate::text;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -16,13 +16,13 @@ use datafusion::sql::sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, Functi
 use std::ops::ControlFlow;
 
 /// Whether `sql` may have such a GROUP BY.
-pub fn wanted(sql: &str) -> bool { text::has_word_ci(sql, &["rollup", "cube", "grouping"]) || no_columns(sql) }
+pub fn wanted(sql: &str) -> bool { text::has_word_ci(sql, &["rollup", "cube", "grouping"]) || in_brackets(sql) }
 
-/// May `sql` have the key of no columns: `()` that no name stands before, but BY (`now()` is a call)?
-fn no_columns(sql: &str) -> bool {
+/// May `sql` have a key in brackets, `(a, b)` or `()`: those that no name stands before, but BY (`now()` is a call)?
+fn in_brackets(sql: &str) -> bool {
     sql.match_indices('(').any(|(at, _)| {
         let before = sql[..at].trim_end();
-        sql[at + 1..].trim_start().starts_with(')') && (before.ends_with(',') || before.get(before.len().saturating_sub(2)..).is_some_and(|w| w.eq_ignore_ascii_case("by")))
+        before.ends_with(',') || before.get(before.len().saturating_sub(2)..).is_some_and(|w| w.eq_ignore_ascii_case("by"))
     }) && text::has_word_ci(sql, &["group"])
 }
 
@@ -50,7 +50,12 @@ impl VisitorMut for Places {
     fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<anyhow::Error> {
         let GroupByExpr::Expressions(by, _) = &mut s.group_by else { return ControlFlow::Continue(()) };
         let keys = by.len();
-        by.retain(|e| !matches!(e, Expr::Tuple(of) if of.is_empty()));
+        if by.iter().any(|e| matches!(e, Expr::Tuple(_))) {
+            *by = std::mem::take(by).into_iter().flat_map(|e| match e {
+                Expr::Tuple(of) => of,
+                e => vec![e],
+            }).collect();
+        }
         if by.is_empty() && keys > 0 {
             by.push(Expr::GroupingSets(vec![vec![]])); // (one group, of no rows too)
         }
@@ -248,12 +253,14 @@ mod tests {
             ("SELECT a FROM t GROUP BY ROLLUP (2)", Err("GROUP BY position 2 is not in select list")),
             ("SELECT a FROM t GROUP BY 0, ROLLUP (1)", Err("GROUP BY position 0 is not in select list")),
             ("SELECT a, a AS b FROM t GROUP BY ROLLUP (1, 2)", Err("ROLLUP, CUBE or GROUPING SETS of a twice")),
-            // (the key of no columns; sets among sets)
+            // (a key in brackets is its columns, and may have none; sets among sets)
+            ("SELECT a, b, count(*) FROM t GROUP BY (a, b)", Ok("GROUP BY a, b")),
+            ("SELECT a, b, count(*) FROM t GROUP BY (1, b), (), ROLLUP (c)", Ok("GROUP BY GROUPING SETS ((a, b)), ROLLUP (c)")),
             ("SELECT a, count(*) FROM t GROUP BY a, ()", Ok("GROUP BY a")),
             ("SELECT count(*) FROM t GROUP BY ( ), ()", Ok("GROUP BY GROUPING SETS (())")),
             ("SELECT a, b, count(*) FROM t GROUP BY GROUPING SETS (a, ROLLUP (1, b), CUBE ((a, 2)))", Ok("GROUP BY GROUPING SETS ((a), (a, b), (a), (), (a, b), ())")),
         ] {
-            assert!(super::wanted(sql) || !sql.contains("()") && !sql.contains("( )"), "{sql}");
+            assert!(super::wanted(sql) || !sql.contains("BY ("), "{sql}");
             let mut stmt = DFParser::parse_sql(sql).unwrap().pop_front().unwrap();
             let made = super::by_items(&mut stmt).map(|()| stmt.to_string());
             match want {
