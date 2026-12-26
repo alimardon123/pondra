@@ -264,7 +264,7 @@ fn build(sql: &str) -> Result<Option<WithWrites>> {
     if recursive && cte_writes > 0 {
         return Err(crate::codes::coded("0A000", RECURSIVE));
     }
-    let quoted = |i: &ast::Ident| i.quote_style.is_some() && i.value != i.value.to_lowercase();
+    let quoted = |i: &ast::Ident| i.quote_style.is_some() && i.value.chars().any(|c| c.is_ascii_uppercase());
     if let Some(c) = ctes.iter().find(|c| quoted(&c.alias.name)) {
         return Err(crate::codes::coded("0A000", format!("WITH … CTE \"{}\" is quoted and isn't all lowercase: the session registers names in lowercase, so it would not be found: write the name in lowercase", c.alias.name.value)));
     }
@@ -698,7 +698,7 @@ fn with_name(mut reads: Vec<String>, table: &str) -> Vec<String> {
 }
 
 /// A name's last part, lowercased: how the checks compare table names (`lake.schema.t` and `t` are one table here).
-fn last(name: &str) -> String { name.rsplit('.').next().unwrap_or(name).to_lowercase() }
+fn last(name: &str) -> String { name.rsplit('.').next().unwrap_or(name).to_ascii_lowercase() }
 
 #[cfg(test)]
 mod tests {

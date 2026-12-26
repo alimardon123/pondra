@@ -178,6 +178,8 @@ radix engine
 duck_scalars engine
 duck_text engine
 eager engine
+page_first engine
+from_last engine
 engine engine
 expander engine
 explain engine
@@ -188,6 +190,9 @@ file_shape engine
 file_numbers engine
 json_lines engine
 extension engine
+ext_requires engine
+clauses engine # (P1: an installed extension's clauses, read by the statement's doors)
+ext_jobs engine # (P3: an installed extension's jobs, its tasks and role, made and taken with its record)
 built_in_already engine
 table_formats engine
 outside engine
@@ -249,6 +254,7 @@ refusals engine
 lateral engine
 using engine
 scopes engine
+dotted_keys engine
 folded engine
 tried engine
 list_reduce engine
@@ -329,6 +335,7 @@ returning engine
 nested_rows engine
 reuse engine
 named_once engine
+stays engine
 routines engine
 rules engine
 rules_of_change engine

@@ -449,6 +449,7 @@ lake's tables, views, schemas, functions and keys. It also has the enum types (`
 A foreign key said `NOT ENFORCED` is said as Postgres 16 can read it, `FOREIGN KEY (customer_id) REFERENCES customers(id) NOT VALID`: rows
 that break it may be there, as only the child's writes are checked. An enforced one is said as Postgres says it, without `NOT VALID`,
 as Pondra holds it on both sides.
+A CHECK said `NOT VALID` is said the same way, ` NOT VALID` after its brackets (`CHECK ((a > 0)) NOT VALID`), with `convalidated` false, until `VALIDATE CONSTRAINT` has looked at its rows.
 That is what psql's backslash commands, SQLAlchemy, JDBC, ODBC and dbt read:
 
 ```bash

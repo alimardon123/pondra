@@ -28,7 +28,7 @@ fn name_of(url: &str) -> String {
     if crate::memory_lake::in_memory(url) {
         return "memory".into();
     }
-    url.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("lake").to_lowercase()
+    url.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("lake").to_ascii_lowercase()
 }
 
 #[cfg(test)]
