@@ -27,6 +27,8 @@ const MOST: i64 = 1 << 16;
 const PAID: usize = 32;
 /// A batch of fewer rows is worked out row by row.
 const FEW: usize = 512;
+/// The batches not looked up, one after another, after which only one in as many is asked: a column whose values lie far apart.
+const MISSED: u32 = 8;
 /// The batches looked up whose quickest says whether it is worth it (one may have waited for the processor).
 const JUDGED: u32 = 4;
 
@@ -73,6 +75,8 @@ struct Met {
     rows: usize,
     found: usize,
     made: usize,
+    /// The batches not looked up since the last that was.
+    missed: u32,
     /// The nanoseconds a row took worked out row by row; None before the first batch.
     each: Option<f64>,
     /// How many batches were looked up, and the least nanoseconds a row took of it.
@@ -173,11 +177,19 @@ impl PerValue {
     /// The answers for the rows of `batch`, looked up; None where they are to be worked out row by row.
     fn looked_up(&self, batch: &RecordBatch) -> Option<ArrayRef> {
         let a = batch.column(self.column);
-        let (table, each, judged) = {
+        let mut met = self.met.lock().ok()?;
+        met.rows += a.len();
+        let each = met.each.filter(|_| !met.off)?;
+        met.missed += 1;
+        if met.missed > MISSED && met.missed % MISSED != 0 {
+            return None;
+        }
+        // (the other cores' batches don't wait for this one's)
+        drop(met);
+        let start = crate::clock::now();
+        let (least, greatest) = bounds(a)?;
+        let (table, judged) = {
             let mut met = self.met.lock().ok()?;
-            let each = met.each.filter(|_| !met.off)?;
-            met.rows += a.len();
-            let (least, greatest) = bounds(a)?;
             let table = match &met.table {
                 Some(t) if t.first <= least && greatest <= t.last() => Arc::clone(t),
                 _ => {
@@ -195,9 +207,9 @@ impl PerValue {
                 }
             };
             met.found += a.len();
-            (table, each, met.looks)
+            met.missed = 0;
+            (table, met.looks)
         };
-        let start = crate::clock::now();
         let found = take(&table.answers, &places(a, &table)?, None).ok()?;
         if judged < JUDGED {
             let took = start.elapsed().as_nanos() as f64 / a.len() as f64;
