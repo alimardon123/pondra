@@ -133,7 +133,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    LATERAL`, `LEFT JOIN LATERAL … ON true` padded with NULL. Any other subquery that reads the outer row, a
    LATERAL's too, is DataFusion's where it joins one right (`correlated::stock`), and else is written to run
    once for all of the outer rows (`correlated.rs`, `pushed.rs`). Outer rows it reads twice must be the same
-   each time (`steady.rs`), or it is refused. `harness.py lateral`, `tests/forms/correlated.slt`.
+   each time (`steady.rs`), or they are held for both (`named_once::held`); in a recursive query it is refused.
+   `harness.py lateral`, `tests/forms/correlated.slt`, `tests/forms/outer_rows_held.slt`.
 415. **A number with an exponent is a whole decimal, and what a query is said to give is what it gives**
    (`optimize::WholeLiterals`, `query::run_schema`). DataFusion types `1e15` as a decimal of negative scale:
    Arrow's cast to a float divides by `10^scale` (`CAST(1e15 AS DOUBLE)` was `9.999999999999999e14`) and
@@ -225,8 +226,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    A WITH query named twice that draws its rows anew at each run (`random()`, a LIMIT whose order leaves ties:
    `steady::redrawn`) is held whatever it costs, as the rows must be the same (`named_once.rs`): it is planned whole on
    its own and is a leaf (`OnceExec`) to every rule above, which may push no bound or order into it; `reuse::Onces`, the
-   last rule, gives its uses one held copy.
-   `cargo test --lib reuse::` `cargo test --lib named_once::`
+   last rule, gives its uses one held copy. A plan with one is not kept for a later run (`fresh.rs`).
+   `cargo test --lib reuse::` `cargo test --lib named_once::` `cargo test --lib a_plan_that_holds_rows`
 478. **A grouping by a dimension's text columns groups the big table by its keys first** (`eager.rs`, eager aggregation).
    An aggregate over inner joins whose grouping names two text columns or more, or grouping sets, from whole tables
    that give no aggregate an argument and join by equalities (the dimensions), is planned as a grouping of the rest by
@@ -291,8 +292,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    table with NULLs in a UNIQUE column. `kept` puts their keys right, from the lowest node up: in
    each relation of a FROM as it is planned (`Relations`: the columns allowed beside a GROUP BY, a window's frame), and
    before each optimizer rule that reads keys (`ByKeys`), since the rules between make nodes anew. A new DataFusion rule
-   that reads `functional_dependencies()` goes in `BY_KEYS`; a rule of ours that does (`one_row.rs`, by `max_rows`) runs
-   where they were just put right. `cargo test --lib true_keys::`, tests/forms/true_keys.slt
+   that reads `functional_dependencies()` goes in `BY_KEYS`; a rule of ours that does (`one_row::by_key`) runs
+   where they were just put right. A lake's table tells its PRIMARY KEY at its name in the FROM, which a step made anew
+   from the one below it doesn't: values are put into the steps that read them alone (`bound.rs`), not by DataFusion's
+   `with_param_values`. `cargo test --lib true_keys::`, `a_parameter_makes_only_the_steps_over_it_anew`,
+   tests/forms/true_keys.slt, tests/forms/subqueries_by_key.slt
 522. **Rows are in the order their plan says** (`true_orders.rs`). A physical step says which of its columns hold one
    value, are equal or in order, and `EnsureRequirements` leaves out the sorts that makes needless. Three steps say too
    much: a GROUP BY of several GROUPING SETS (its input's word, though it leaves columns NULL), an outer join (of the
@@ -323,7 +327,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    peer by a row that is none, and a RANGE's last row by a key past it: a row's answer waits for them (`Run::pop_ready`). An
    aggregate's accumulator is the one DataFusion's window makes, given the same rows; a count, a sum or an average of whole
    numbers or DECIMALs is the difference of two running totals, finished by the aggregate itself from a partial state
-   (`window_frames::exact`), so a type joins those only where no rounding is in its sum. It names and shows itself as
+   (`window_frames::exact`), so a type joins those only where no rounding is in its sum. The sums of DOUBLEs a moving frame keeps
+   (`slides::Frame`: sum, avg, variances, corr and its kin) read their rows themselves, a batch at a time (`slides::ByRow`), by the
+   same steps. It names and shows itself as
    DataFusion's window, so what knows a window by its type and runs after it asks `windows_by_batch::functions` too
    (`held::key_columns`). A row held is counted once: by its batch while that waits, and then by the function that still reads it
    (`window_frames::Kept`), and what is held past two batches takes part in the pool (`held::Room`); every sort below merges on the
@@ -376,8 +382,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    group whatever happens: out of memory, it sorts what it holds with the rest of its input, which spills, and takes each
    group's first. Its groups are a GROUP BY's and its order the row format's, which sorts merge by; a key that says something else
    each time it is asked (`random()`) has no first row and is left alone. The rule runs before the one that places sorts and
-   exchanges, which puts a sort over the step where an order is asked for. `cargo test --lib first_rows::`,
-   tests/forms/first_rows.slt
+   exchanges, which puts a sort over the step where an order is asked for. A filter that keeps a group's best few (`<= 3`, a
+   `rank()`'s or `dense_rank()`'s, a page's with no PARTITION BY) gets the first step alone, under the window (`best_rows.rs`):
+   it only lets go of rows that others of its partition already put past the last number asked for, those that tie with the
+   last kept for the two ranks, so the window's answer hangs on nothing it does. A window that also computes a function that
+   reads other rows (`lead`, `count`) is left alone. `cargo test --lib first_rows:: best_rows::`, tests/forms/first_rows.slt,
+   best_rows.slt
 572. **Lists in an order come from rows sorted once** (`ordered_aggs::ListsInOrder`). An aggregation whose `array_agg`s and
    `string_agg`s say an order is one step: under a GROUP BY over its groups' rows sorted by group and then by the first list's
    order, with none over the partitions' sorted rows merged. A list that says another order holds its rows and sorts them when

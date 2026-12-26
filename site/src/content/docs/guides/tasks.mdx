@@ -14,22 +14,37 @@ the one before. The statement is usually a `CALL` of a procedure
 Some data and a procedure for the examples:
 
 ```sql
+-- Orders, each with its time
 CREATE TABLE orders (id BIGINT, ts TIMESTAMP);
+
+-- Three orders, on two days
 INSERT INTO orders VALUES
   (1, TIMESTAMP '2026-09-28 09:00:00'),
   (2, TIMESTAMP '2026-09-29 10:00:00'),
   (3, TIMESTAMP '2026-09-29 11:00:00');
+
+-- One row per day: how many orders
 CREATE TABLE order_counts (day DATE, orders BIGINT);
+
+-- Count one day's orders and store the count
 CREATE PROCEDURE count_day($day DATE) AS BEGIN
-  INSERT INTO order_counts SELECT $day, count(*) FROM orders WHERE ts::DATE = $day;
+  INSERT INTO order_counts
+  SELECT $day, count(*)
+  FROM orders
+  WHERE ts::DATE = $day;
 END;
 ```
 
 ## Run on a schedule
 
 ```sql
+-- Count yesterday's orders every night at two
 CREATE TASK nightly SCHEDULE 'cron 0 2 * * * UTC' AS CALL count_day(current_date - 1);
+
+-- Count today's orders every five minutes
 CREATE TASK refresh SCHEDULE '5 minutes' AS CALL count_day(current_date);
+
+-- The tasks and their state
 SHOW TASKS;
 ```
 
@@ -46,6 +61,7 @@ SHOW TASKS;
 - **Stop one** with `DROP TASK name`.
 
 ```sql
+-- Stop both schedules
 DROP TASK refresh;
 DROP TASK nightly;
 ```
@@ -59,19 +75,30 @@ time: a tick that comes while a task of the last run still runs waits for its en
 A task that never ends holds its graph: give it a `timeout`.
 
 ```sql
+-- The first task counts one day's orders, each night
 CREATE TASK count_orders SCHEDULE 'cron 0 2 * * * UTC' AS BEGIN
   DECLARE PARAMETER $day DATE = current_date - 1;
+
   SELECT count(*) FROM orders WHERE ts::DATE = $day;
 END;
+
+-- Store the count, with two retries and a one-hour timeout
 CREATE TASK load_counts AFTER count_orders
   WHEN pondra.result('count_orders') > 0
   WITH (retries = 2, retry_delay = '1 minute', timeout = '1 hour')
 AS BEGIN
   DECLARE PARAMETER $day DATE = current_date - 1;
+
   INSERT INTO order_counts VALUES ($day, pondra.result('count_orders'));
+
   RETURN (SELECT count(*) FROM order_counts);
 END;
-CREATE TASK report AFTER load_counts AS PRINT 'days loaded: ' || pondra.result('load_counts');
+
+-- Print how many days are loaded
+CREATE TASK report AFTER load_counts
+  AS PRINT 'days loaded: ' || pondra.result('load_counts');
+
+-- Run the graph now, for 2026-09-29
 EXECUTE TASK count_orders (day => DATE '2026-09-29');
 ```
 
@@ -106,6 +133,7 @@ has no ticks of its own, and after `RESUME` its ticks count from that moment: a 
 `EXECUTE TASK` starts runs the task it names, and the tasks after it that aren't suspended.
 
 ```sql
+-- Stop the task, then start it again
 ALTER TASK count_orders SUSPEND;
 ALTER TASK count_orders RESUME;
 ```
@@ -117,7 +145,11 @@ every task in one run of a graph. The columns are in
 [See what ran](/pondra/guides/functions-and-procedures/#see-what-ran).
 
 ```sql
-SELECT name, after, state, last_status, last_result FROM pondra.tasks;
+-- Each task, what it follows, and its last run
+SELECT name, after, state, last_status, last_result
+FROM pondra.tasks;
+
+-- Drop the graph, the last task first
 DROP TASK report;
 DROP TASK load_counts;
 DROP TASK count_orders;

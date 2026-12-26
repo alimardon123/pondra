@@ -780,33 +780,14 @@ fn noted(df: datafusion::dataframe::DataFrame) -> datafusion::dataframe::DataFra
 /// `sql`, `sql_from` and `rows_from`'s plan (`again`: `planned_in`).
 async fn planned_sql(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>, params: &Params, again: bool) -> anyhow::Result<datafusion::dataframe::DataFrame> {
     let (plan, state) = planned_with(ctx, sql, tree, again).await?;
-    let plan = bound(plan, params)?;
+    let plan = crate::bound::bound(plan, params)?;
     read_only().verify_plan(&plan)?;
     run_planned(ctx, plan, state).await
 }
 
-/// A statement's typed parameters (phase 6, step 8): each placeholder's value by its name without the `$` (`$1`'s is "1"),
-/// as DataFusion's `ParamValues::Map` looks one up.
+/// A statement's typed parameters (phase 6, step 8): each placeholder's value by its name without the `$` (`$1`'s is "1").
+/// (`bound` puts them into its plan.)
 pub type Params = [(String, datafusion::scalar::ScalarValue)];
-
-/// `plan` with each placeholder the value `params` gives it, put in before the analyzer sees the plan, so its types and
-/// casts are worked out as for the same value written in the text (`routines::typed` makes each one that constant). None
-/// given: the plan as it came. A placeholder given no value is refused as text binding refuses one (`routines::unbound`).
-fn bound(plan: LogicalPlan, params: &Params) -> anyhow::Result<LogicalPlan> {
-    if params.is_empty() {
-        return Ok(plan);
-    }
-    #[cfg(feature = "lake")] // (a page's doors send none)
-    {
-        let given: std::collections::HashSet<&str> = params.iter().map(|(k, _)| k.as_str()).collect(); // (an `IN` of 30,000 names each)
-        let mut missing: Vec<String> = plan.get_parameter_names()?.into_iter().filter(|n| !n.strip_prefix('$').is_some_and(|n| given.contains(n))).collect();
-        if !missing.is_empty() {
-            missing.sort(); // (a set's: said in one order)
-            return Err(crate::routines::unbound(&missing, None));
-        }
-    }
-    Ok(plan.with_param_values(params.to_vec())?)
-}
 
 /// A user's statement planned as `sql` plans it, refused unless `may` allows its plan. `may` runs before
 /// anything does: a `CREATE TABLE … AS` runs as it is planned.
@@ -891,6 +872,10 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
         }
         if let (Ok(stmt), true) = (&mut stmt, crate::short_lists::wanted(sql)) {
             crate::short_lists::made(stmt);
+        }
+        if let (Ok(Some(stmt)), true) = (stmt.as_mut().map(crate::untyped::tree), crate::star_names::of_a_table(sql)) {
+            let c = &state.config_options().catalog;
+            crate::star_names::in_full(stmt, [&c.default_catalog, &c.default_schema])?;
         }
         if let (Ok(stmt), true) = (&mut stmt, crate::quoted_numbers::may_quote_position(sql)) {
             crate::quoted_numbers::positions(stmt)?;
@@ -1299,7 +1284,7 @@ mod tests {
         let plan = ctx.state().create_logical_plan(&format!("SELECT 1 WHERE 7 IN ({})", (1..=30_000).map(|i| format!("${i}")).collect::<Vec<_>>().join(", "))).await.unwrap();
         let params: Vec<_> = (1..=30_000).map(|i: i64| (i.to_string(), ScalarValue::Int64(Some(i)))).collect();
         let t = std::time::Instant::now();
-        assert!(bound(plan, &params).unwrap().get_parameter_names().unwrap().is_empty());
+        assert!(crate::bound::bound(plan, &params).unwrap().get_parameter_names().unwrap().is_empty());
         assert!(t.elapsed() < std::time::Duration::from_secs(1), "{:?}", t.elapsed());
     }
 

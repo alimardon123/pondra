@@ -16,7 +16,10 @@ on disk, and the catalog stores only relative paths. So you can copy a lake from
 back, with any sync tool while its nodes are stopped, and it opens there as it was.
 
 ```bash norun
+# Copy the lake folder to the bucket
 aws s3 sync ./lake s3://my-bucket/lake
+
+# Serve the bucket as a lake
 pondra serve s3://my-bucket/lake
 ```
 
@@ -54,8 +57,18 @@ when it is needed. Views and task outputs are tables too, so they have folders u
 Make a table that publishes Delta and Iceberg, write a row, and look:
 
 ```sql
-CREATE TABLE orders (id BIGINT, item VARCHAR, amount DOUBLE) WITH (publish = 'delta,iceberg');
-INSERT INTO orders VALUES (1, 'tea', 7.0), (2, 'cake', 4.5);
+-- A table that publishes Delta and Iceberg
+CREATE TABLE orders (
+  id     BIGINT,
+  item   VARCHAR,
+  amount DOUBLE
+) WITH (publish = 'delta,iceberg');
+
+INSERT INTO orders VALUES
+  (1, 'tea', 7.0),
+  (2, 'cake', 4.5);
+
+-- Write the rows to Parquet now
 CHECKPOINT;
 ```
 
@@ -220,11 +233,15 @@ import deltalake
 import polars as pl
 from pyiceberg.table import StaticTable
 
+# Read the table as Delta, with pandas and with Polars
 print(deltalake.DeltaTable("lake/data/orders").to_pandas())
 print(pl.read_delta("lake/data/orders"))
 
+# Read the table as Iceberg, at the version in version-hint.text
 version = open("lake/data/orders/metadata/version-hint.text").read().strip()
-iceberg = StaticTable.from_metadata(os.path.abspath(f"lake/data/orders/metadata/v{version}.metadata.json"))
+iceberg = StaticTable.from_metadata(
+    os.path.abspath(f"lake/data/orders/metadata/v{version}.metadata.json")
+)
 print(iceberg.scan().to_arrow().to_pandas())
 ```
 
@@ -253,8 +270,14 @@ node's Iceberg REST catalog, since its Delta reader doesn't take the deletion ve
 Databricks and Athena read the same folders through their connectors, but were not tested here.
 
 ```sql norun
-SELECT item, sum(amount) FROM delta_scan('s3://my-bucket/lake/data/orders') GROUP BY item;
-SELECT count(*) FROM iceberg_scan('s3://my-bucket/lake/data/orders/metadata/v42.metadata.json');
+-- Sum the amounts per item, read from Delta
+SELECT item, sum(amount)
+FROM delta_scan('s3://my-bucket/lake/data/orders')
+GROUP BY item;
+
+-- Count the rows, read from Iceberg
+SELECT count(*)
+FROM iceberg_scan('s3://my-bucket/lake/data/orders/metadata/v42.metadata.json');
 ```
 
 Rules for outside readers:

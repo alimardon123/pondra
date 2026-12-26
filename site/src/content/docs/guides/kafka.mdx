@@ -26,16 +26,30 @@ key and timestamp. A column the row leaves out takes its `DEFAULT` (null if it h
 with no value for a `NOT NULL` column is refused with `INVALID_RECORD`.
 
 ```sql
-CREATE TABLE events (user VARCHAR, amount BIGINT, _key VARCHAR, _timestamp TIMESTAMP);
+CREATE TABLE events (
+  user       VARCHAR,
+  amount     BIGINT,
+  _key       VARCHAR,
+  _timestamp TIMESTAMP
+);
 ```
 
 ```python
 import json
 from confluent_kafka import Producer
 
+# Connect a producer to the local broker
 producer = Producer({"bootstrap.servers": "localhost:9092", "enable.idempotence": True})
+
+# Five events, under two keys
 for i in range(5):
-    producer.produce("events", key=f"u{i % 2}", value=json.dumps({"user": f"u{i % 2}", "amount": i}))
+    producer.produce(
+        "events",
+        key=f"u{i % 2}",
+        value=json.dumps({"user": f"u{i % 2}", "amount": i}),
+    )
+
+# Wait until they are sent
 producer.flush(10)
 ```
 
@@ -83,11 +97,34 @@ CREATE TABLE users (id BIGINT PRIMARY KEY, name VARCHAR, score DOUBLE);
 def change(op, before, after):
     return json.dumps({"op": op, "before": before, "after": after, "source": {"db": "shop"}})
 
-producer.produce("users", key=json.dumps({"id": 1}), value=change("c", None, {"id": 1, "name": "ann", "score": 1.0}))
-producer.produce("users", key=json.dumps({"id": 2}), value=change("c", None, {"id": 2, "name": "bob", "score": 2.0}))
-producer.produce("users", key=json.dumps({"id": 1}), value=change("u", {"id": 1}, {"id": 1, "name": "ann", "score": 10.0}))
-producer.produce("users", key=json.dumps({"id": 2}), value=change("d", {"id": 2, "name": "bob", "score": 2.0}, None))
-producer.produce("users", key=json.dumps({"id": 2}), value=None)     # Debezium's tombstone after a delete
+# Create two users
+producer.produce(
+    "users",
+    key=json.dumps({"id": 1}),
+    value=change("c", None, {"id": 1, "name": "ann", "score": 1.0}),
+)
+producer.produce(
+    "users",
+    key=json.dumps({"id": 2}),
+    value=change("c", None, {"id": 2, "name": "bob", "score": 2.0}),
+)
+
+# Update ann, then delete bob
+producer.produce(
+    "users",
+    key=json.dumps({"id": 1}),
+    value=change("u", {"id": 1}, {"id": 1, "name": "ann", "score": 10.0}),
+)
+producer.produce(
+    "users",
+    key=json.dumps({"id": 2}),
+    value=change("d", {"id": 2, "name": "bob", "score": 2.0}, None),
+)
+
+# Debezium's tombstone after a delete
+producer.produce("users", key=json.dumps({"id": 2}), value=None)
+
+# Wait until they are sent
 producer.flush(10)
 ```
 
@@ -104,16 +141,25 @@ A table with a `_value` column takes each record's value as it is, in any format
 Protobuf bytes. Query JSON in it with the JSON functions.
 
 ```sql
-CREATE TABLE lines (_key VARCHAR, _value VARCHAR, _timestamp TIMESTAMP);
+CREATE TABLE lines (
+  _key       VARCHAR,
+  _value     VARCHAR,
+  _timestamp TIMESTAMP
+);
 ```
 
 ```python
+# A plain text message, then a JSON one
 producer.produce("lines", key=b"k1", value=b"plain text, not JSON")
 producer.produce("lines", key=b"k2", value=b'{"event": "click", "n": 3}')
+
+# Wait until they are sent
 producer.flush(10)
 ```
 
-<Ways sql={`SELECT _key, _value->>'event' AS event, json_get_int(_value, 'n') AS n FROM lines ORDER BY _key`} />
+<Ways sql={`SELECT _key, _value->>'event' AS event, json_get_int(_value, 'n') AS n
+FROM lines
+ORDER BY _key`} />
 
 ```text
 _key  event  n
@@ -134,9 +180,16 @@ its deletes arrive as tombstones.
     ```python
     from confluent_kafka import Consumer
 
-    consumer = Consumer({"bootstrap.servers": "localhost:9092", "group.id": "billing",
-                         "auto.offset.reset": "earliest", "enable.auto.commit": False})
+    # Start at the first message, and commit by hand
+    consumer = Consumer({
+        "bootstrap.servers": "localhost:9092",
+        "group.id": "billing",
+        "auto.offset.reset": "earliest",
+        "enable.auto.commit": False,
+    })
     consumer.subscribe(["users"])
+
+    # Read up to five messages
     seen = []
     while len(seen) < 5:
         message = consumer.poll(5.0)
@@ -144,6 +197,8 @@ its deletes arrive as tombstones.
             break
         if message.error() is None:
             seen.append((message.key(), message.value()))
+
+    # Save the offsets, then close
     consumer.commit()
     consumer.close()
     seen
@@ -153,8 +208,16 @@ its deletes arrive as tombstones.
     ```python
     import kafka
 
-    consumer = kafka.KafkaConsumer("users", bootstrap_servers="localhost:9092", group_id=None,
-                                   auto_offset_reset="earliest", consumer_timeout_ms=3000)
+    # Read the topic from the start, and stop after three idle seconds
+    consumer = kafka.KafkaConsumer(
+        "users",
+        bootstrap_servers="localhost:9092",
+        group_id=None,
+        auto_offset_reset="earliest",
+        consumer_timeout_ms=3000,
+    )
+
+    # Each message's key and value
     [(m.key, m.value) for m in consumer]
     ```
   </TabItem>
@@ -188,8 +251,12 @@ With tokens on, Kafka clients authenticate with SASL/PLAIN: the user name picks 
 `TOPIC_AUTHORIZATION_FAILED`.
 
 ```python norun
-Producer({"bootstrap.servers": "node:9092", "security.protocol": "SASL_PLAINTEXT",
-          "sasl.mechanisms": "PLAIN", "sasl.username": "writer", "sasl.password": "<write token>"})
+# Connect a producer that writes with a token
+Producer({
+    "bootstrap.servers": "node:9092", "security.protocol": "SASL_PLAINTEXT",
+    "sasl.mechanisms": "PLAIN", "sasl.username": "writer",
+    "sasl.password": "<write token>",
+})
 ```
 
 With a certificate (`--tls-cert` and `--tls-key`), the Kafka port takes TLS too: clients use
@@ -245,11 +312,26 @@ sasl.oauthbearer.extensions=database=sales
 Pondra is also a Kafka *client*. A topic on any cluster is a table:
 
 ```sql norun
-CREATE SECRET kafka_prod (TYPE kafka, SECURITY_PROTOCOL 'SASL_SSL', SASL_MECHANISM 'PLAIN',
-                          USERNAME '…', PASSWORD '…', SCOPE 'kafka://broker1:9092,broker2:9092');
+-- A secret for the production brokers
+CREATE SECRET kafka_prod (
+  TYPE kafka,
+  SECURITY_PROTOCOL 'SASL_SSL',
+  SASL_MECHANISM 'PLAIN',
+  USERNAME '…',
+  PASSWORD '…',
+  SCOPE 'kafka://broker1:9092,broker2:9092'
+);
 
-SELECT * FROM 'kafka://broker1:9092,broker2:9092/orders' LIMIT 10;
-ATTACH 'kafka://broker1:9092,broker2:9092' AS k (TYPE kafka, SECRET kafka_prod);
+-- Ten rows of the topic, read by its path
+SELECT *
+FROM 'kafka://broker1:9092,broker2:9092/orders'
+LIMIT 10;
+
+-- Attach the cluster, then read the topic as a table
+ATTACH 'kafka://broker1:9092,broker2:9092' AS k
+  (TYPE kafka, SECRET kafka_prod);
+
+-- Ten rows of the attached topic
 SELECT * FROM k.orders LIMIT 10;
 ```
 
@@ -261,11 +343,23 @@ it, and only an admin makes one: its `SCOPE` is the whole list of brokers, as th
 You can try all of this without another cluster: Pondra's own Kafka port is a Kafka cluster.
 
 ```sql
-CREATE SECRET this_node (TYPE kafka, SECURITY_PROTOCOL 'PLAINTEXT', SCOPE 'kafka://localhost:9092');
+-- A secret for this node's own broker, without SASL
+CREATE SECRET this_node (
+  TYPE kafka,
+  SECURITY_PROTOCOL 'PLAINTEXT',
+  SCOPE 'kafka://localhost:9092'
+);
+
+-- Attach the local broker
 ATTACH 'kafka://localhost:9092' AS k (TYPE kafka);
 ```
 
-<Ways sql={`SELECT _partition, json_get_str(value, 'user') AS user, json_get_int(value, 'amount') AS amount FROM k.events ORDER BY amount LIMIT 3`} />
+<Ways sql={`SELECT _partition,
+  json_get_str(value, 'user') AS user,
+  json_get_int(value, 'amount') AS amount
+FROM k.events
+ORDER BY amount
+LIMIT 3`} />
 
 ```text
 _partition  user  amount
@@ -279,9 +373,16 @@ _partition  user  amount
 `COPY … TO` writes rows as records, with Kafka's own key partitioning by the column you name:
 
 ```sql
+-- Alerts with an id, a message and a level
 CREATE TABLE alerts (id BIGINT, msg VARCHAR, level VARCHAR);
-COPY (SELECT 1 AS id, 'disk full' AS msg, 'high' AS level UNION ALL SELECT 2, 'slow query', 'low')
-  TO 'kafka://localhost:9092/alerts' (FORMAT json, KEY id);
+
+-- Two alerts, written to the alerts topic
+COPY (
+  SELECT 1 AS id, 'disk full' AS msg, 'high' AS level
+  UNION ALL
+  SELECT 2, 'slow query', 'low'
+)
+TO 'kafka://localhost:9092/alerts' (FORMAT json, KEY id);
 ```
 
 <Ways sql={`SELECT id, msg FROM alerts ORDER BY id`} />
@@ -299,6 +400,7 @@ record once, through restarts and leader changes. The offsets read are committed
 this is exactly-once without Kafka's transactions.
 
 ```sql
+-- A view that keeps the orders from the topic
 CREATE MATERIALIZED VIEW orders_in AS
   SELECT json_get_str(value, 'user') AS user, json_get_int(value, 'amount') AS amount
   FROM k.events;
@@ -311,7 +413,10 @@ after the view is made. This waits until the five rows are there, then reads the
 import time
 import pondra
 
+# Connect to the node on this machine
 db = pondra.connect("http://localhost:8080")
+
+# Wait until the view has five orders
 while db.sql("SELECT count(*) AS n FROM orders_in").rows()[0]["n"] < 5:
     time.sleep(0.2)
 ```

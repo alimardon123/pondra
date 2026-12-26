@@ -688,6 +688,9 @@ impl ReuseExec {
     }
 }
 
+/// Whether `plan` holds the rows of a `Once`'s copy, which every later run of it would give again.
+pub(crate) fn holds(plan: &Arc<dyn ExecutionPlan>) -> bool { crate::optimize::any_exec(plan, &mut |p| p.downcast_ref::<ReuseExec>().is_some_and(ReuseExec::once)) }
+
 impl DisplayAs for ReuseExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "ReuseExec: uses={}", self.held.uses.load(Relaxed))

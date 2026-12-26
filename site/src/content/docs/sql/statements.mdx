@@ -108,11 +108,21 @@ columns take no enum. A type is listed in `pondra.objects`, shown by `SHOW CREAT
 described by `COMMENT ON TYPE`; over Postgres its columns are `text`.
 
 ```sql
+-- Three moods, from low to high
 CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+
+-- Who has which mood
 CREATE TABLE moods (who VARCHAR, feeling mood);
+
 INSERT INTO moods VALUES ('ann', 'happy'), ('bo', 'sad');
+
+-- A new mood between sad and ok
 ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
-SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FROM moods ORDER BY place;
+
+-- Each mood's place in the order
+SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place
+FROM moods
+ORDER BY place;
 ```
 
 ```text
@@ -123,6 +133,9 @@ SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FR
 ```
 
 ## Queries
+
+[SELECT](/pondra/sql/select/), [JOIN](/pondra/sql/join/) and [WITH](/pondra/sql/with/) have a page each, with every
+clause, an example and its answer.
 
 | Form | Meaning |
 |---|---|
@@ -195,7 +208,7 @@ SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FR
 | `'5 Jan 2024'::date`, `'2024/1/5 1:30 PM'::timestamp`, `'2024-01-05 10:30 EST'::timestamptz` | Postgres's reading of a date's and a timestamp's text: a month's name, a day of the week, `PM`, `BC`, a Julian day (`J2460315`), a run of digits, an offset, an abbreviation of a zone (at the offset it has today) or a region in any case. `now`, `today` and `infinity` as a text are refused by name (`0A000`): write `now()` or `current_date` |
 | `CAST(CAST(1e20 AS DOUBLE) AS VARCHAR)` | `1e+20`: a float's exponent with its sign and two digits (`1e-07`), as both bases write it |
 | `CAST(CAST('inf' AS DOUBLE) AS VARCHAR)` | `Infinity`, `-Infinity` and `NaN`, as Postgres writes them (DuckDB writes `inf` and `nan`, as a list's text here does: `[inf, nan]`) |
-| `SELECT x * 2 AS y FROM t WHERE y > 1` | a select's alias in its `WHERE` (a column of that name wins) |
+| `SELECT x * 2 AS y FROM t WHERE y > 1`, `SELECT x * 2 AS "Total" … WHERE "Total" > 1` | a select's alias in its `WHERE` (a column of that name wins) |
 | `SUMMARIZE t`, `SUMMARIZE SELECT …` | a row per column: its type, min and max, distinct values about, mean, spread, quartiles, count and NULLs |
 | `FROM t USING SAMPLE 10%` (or `n ROWS`), `FROM t TABLESAMPLE 10%`, `FROM t TABLESAMPLE (10)` (or `(n ROWS)`) | a sample: each row kept on its own, or `n` of them |
 | `1_000_000`, `s ^@ 'ab'`, `x IN [1, 2]`, `s GLOB 'p*'` | DuckDB's: a number with its digits grouped, `starts_with(s, 'ab')`, whether the list holds x (NULL for a NULL x), and a glob (`*` any run, `?` one character, `[…]` a class, `[!…]` not one of them; case counts) |
@@ -211,26 +224,72 @@ SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FR
 | `SELECT … FROM spark_sql('SELECT …')` | a query in Spark SQL's grammar, with Spark's functions (PySpark's `spark.sql` sends this) |
 
 ```sql
-CREATE TABLE orders (id BIGINT, item VARCHAR, qty INT, amount DOUBLE);
-INSERT INTO orders VALUES (1, 'tea', 2, 7.0), (2, 'cake', 1, 4.5), (3, 'tea', 1, 3.5);
+-- Orders, one row each
+CREATE TABLE orders (
+  id     BIGINT,
+  item   VARCHAR,
+  qty    INT,
+  amount DOUBLE
+);
+
+INSERT INTO orders VALUES
+  (1, 'tea', 2, 7.0),
+  (2, 'cake', 1, 4.5),
+  (3, 'tea', 1, 3.5);
+
+-- Two price series, to join by time
 CREATE TABLE trades (ts TIMESTAMP, sym VARCHAR, px DOUBLE);
 CREATE TABLE quotes (ts TIMESTAMP, sym VARCHAR, bid DOUBLE);
+
 INSERT INTO trades VALUES (TIMESTAMP '2026-09-28 10:00:05', 'ABC', 10.1);
-INSERT INTO quotes VALUES (TIMESTAMP '2026-09-28 10:00:00', 'ABC', 10.0), (TIMESTAMP '2026-09-28 10:00:09', 'ABC', 10.2);
-FROM orders SELECT item, sum(amount) AS total GROUP BY item ORDER BY total DESC;
+
+INSERT INTO quotes VALUES
+  (TIMESTAMP '2026-09-28 10:00:00', 'ABC', 10.0),
+  (TIMESTAMP '2026-09-28 10:00:09', 'ABC', 10.2);
+
+-- Revenue per item, biggest first
+FROM orders
+SELECT item, sum(amount) AS total
+GROUP BY item
+ORDER BY total DESC;
+
+-- Tea orders, in id order
 FROM orders WHERE item = 'tea' ORDER BY id;
-SELECT t.ts, t.px, q.bid FROM trades t ASOF JOIN quotes q MATCH_CONDITION (t.ts >= q.ts) ON t.sym = q.sym;
-SELECT t.ts, t.px, q.bid FROM trades t ASOF JOIN quotes q ON t.sym = q.sym AND t.ts >= q.ts;
+
+-- Each trade with the latest quote at or before it
+SELECT t.ts, t.px, q.bid
+FROM trades t
+ASOF JOIN quotes q MATCH_CONDITION (t.ts >= q.ts)
+ON t.sym = q.sym;
+
+-- The same join, with the time condition in ON
+SELECT t.ts, t.px, q.bid
+FROM trades t
+ASOF JOIN quotes q
+ON t.sym = q.sym AND t.ts >= q.ts;
+
+-- One column per item
 PIVOT orders ON item USING sum(amount);
-SELECT max(COLUMNS('qty|amount')), max_by(item, amount) AS biggest FROM orders ORDER BY ALL;
+
+-- The largest qty and amount, and the item with the top amount
+SELECT max(COLUMNS('qty|amount')), max_by(item, amount) AS biggest
+FROM orders
+ORDER BY ALL;
+
+-- Column statistics for orders
 SUMMARIZE orders;
+
+-- The tables there are
 SHOW TABLES;
 ```
 
 A struct's field is read with a dot after a parenthesis:
 
 ```sql
-SELECT ({'a': 1, 'b': 'two'}).b AS b, id FROM orders WHERE id = 1;
+-- Field b of a struct, next to the order's id
+SELECT ({'a': 1, 'b': 'two'}).b AS b, id
+FROM orders
+WHERE id = 1;
 ```
 
 ```text
@@ -260,6 +319,7 @@ An answer's columns are named as other engines name them:
 A cast with no name, and a column named twice:
 
 ```sql
+-- The id as text, then every column
 SELECT id::VARCHAR, * FROM orders WHERE id = 1;
 ```
 
@@ -268,6 +328,7 @@ SELECT id::VARCHAR, * FROM orders WHERE id = 1;
 ```
 
 ```sql
+-- The star repeats id, so the second one is renamed
 SELECT id, * FROM orders WHERE id = 1;
 ```
 
@@ -284,7 +345,14 @@ reads no frame (`rank()`, `lag(x)`) is as it was. Each row's frame is then worke
 so a frame of many rows costs as much again for each row.
 
 ```sql
-SELECT id, amount, avg(amount) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS neighbours FROM orders ORDER BY id;
+-- Each order's amount, and the average of its neighbours
+SELECT id, amount,
+  avg(amount) OVER (
+    ORDER BY id
+    ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW
+  ) AS neighbours
+FROM orders
+ORDER BY id;
 ```
 
 ```text
@@ -297,15 +365,35 @@ A parameter goes with the request, in JSON. The Python and JavaScript clients do
   <TabItem label="Python">
     ```python
     import pondra
+
+    # Connect to the node on this machine
     db = pondra.connect("http://localhost:8080")
-    print(db.sql("SELECT item, qty FROM orders WHERE amount > $min ORDER BY id", min=4).rows())
+
+    # Orders above a minimum amount, given as a parameter
+    rows = db.sql("""
+        SELECT item, qty
+        FROM orders
+        WHERE amount > $min
+        ORDER BY id
+    """, min=4).rows()
+    print(rows)
     ```
   </TabItem>
   <TabItem label="JavaScript">
     ```js
     import { connect } from "pondra";
+
+    // Connect to the node on this machine
     const db = connect("http://localhost:8080");
-    console.log(await db.sql("SELECT item, qty FROM orders WHERE amount > $min ORDER BY id", { min: 4 }));
+
+    // Orders above a minimum amount, given as a parameter
+    const rows = await db.sql(`
+      SELECT item, qty
+      FROM orders
+      WHERE amount > $min
+      ORDER BY id
+    `, { min: 4 });
+    console.log(rows);
     ```
   </TabItem>
 </Tabs>
@@ -367,11 +455,31 @@ the table's scan costs. `LEFT JOIN LATERAL … ON true` keeps a row whose list i
 NULL in the function's column.
 
 ```sql
+-- Baskets: an array of items, and a count n
 CREATE TABLE baskets (id BIGINT, items BIGINT[], n BIGINT);
-INSERT INTO baskets VALUES (1, [10, 20, 30], 2), (2, NULL, 1), (3, [], 3);
-SELECT b.id, u.item FROM baskets b, unnest(b.items) AS u(item) ORDER BY b.id, u.item;
-SELECT b.id, g FROM baskets b CROSS JOIN LATERAL generate_series(1, b.n) AS g ORDER BY b.id, g;
-SELECT b.id, u.item FROM baskets b LEFT JOIN LATERAL unnest(b.items) AS u(item) ON true ORDER BY b.id, u.item;
+
+INSERT INTO baskets VALUES
+  (1, [10, 20, 30], 2),
+  (2, NULL, 1),
+  (3, [], 3);
+
+-- One row per item in each basket
+SELECT b.id, u.item
+FROM baskets b, unnest(b.items) AS u(item)
+ORDER BY b.id, u.item;
+
+-- Rows 1 to n for each basket
+SELECT b.id, g
+FROM baskets b
+CROSS JOIN LATERAL generate_series(1, b.n) AS g
+ORDER BY b.id, g;
+
+-- A LEFT JOIN keeps the baskets with no items
+SELECT b.id, u.item
+FROM baskets b
+LEFT JOIN LATERAL unnest(b.items) AS u(item)
+ON true
+ORDER BY b.id, u.item;
 ```
 
 ```text
@@ -400,11 +508,28 @@ list, in a join's `ON`, under a `GROUP BY`, a window, a `DISTINCT`, a `UNION`, a
 `JOIN … ON` or `LEFT JOIN … ON`.
 
 ```sql
+-- Sales, and each one's place by amount
 CREATE TABLE sales (id BIGINT, day DATE, amount BIGINT);
-INSERT INTO sales VALUES (1, '2024-01-01', 10), (2, '2024-01-02', 30), (3, '2024-01-03', 20);
-SELECT s.id, (SELECT count(*) FROM sales p WHERE p.amount > s.amount) + 1 AS place,
-       (SELECT p.amount FROM sales p WHERE p.day < s.day ORDER BY p.day DESC LIMIT 1) AS before
-FROM sales s ORDER BY s.id;
+
+INSERT INTO sales VALUES
+  (1, '2024-01-01', 10),
+  (2, '2024-01-02', 30),
+  (3, '2024-01-03', 20);
+
+-- The place of each sale, and the amount the day before
+SELECT s.id,
+  (
+    SELECT count(*) FROM sales p WHERE p.amount > s.amount
+  ) + 1 AS place,
+  (
+    SELECT p.amount
+    FROM sales p
+    WHERE p.day < s.day
+    ORDER BY p.day DESC
+    LIMIT 1
+  ) AS before
+FROM sales s
+ORDER BY s.id;
 ```
 
 ```text
@@ -435,9 +560,14 @@ An `ORDER BY` in a subquery holds for what reads its rows in turn, as in Postgre
 gives (`array_agg(x ORDER BY y)`) comes first. A join gives its rows in no told order, so say one after it.
 
 ```sql
+-- Scores for three players
 CREATE TABLE scores (name TEXT, points BIGINT);
+
 INSERT INTO scores VALUES ('ana', 7), ('bo', 9), ('cy', 8);
-SELECT string_agg(name, ', ') AS ranked FROM (SELECT name FROM scores ORDER BY points DESC) s;
+
+-- All names in one text, best score first
+SELECT string_agg(name, ', ') AS ranked
+FROM (SELECT name FROM scores ORDER BY points DESC) s;
 ```
 
 ```text
@@ -459,22 +589,47 @@ one change, and `CREATE TABLE c CLONE t` copies it without copying a file. What 
 is in [A table's past](/pondra/guides/past/).
 
 ```sql
+-- Prices, then a version from before a change
 CREATE TABLE prices (item VARCHAR, price DOUBLE);
+
 INSERT INTO prices VALUES ('tea', 3.5), ('cake', 4.0);
+
+-- Remember the time before the change
 DECLARE $before TIMESTAMP = now();
+
+-- Tea gets a new price
 UPDATE prices SET price = 3.8 WHERE item = 'tea';
-SELECT item, price, _version FROM prices ORDER BY item;
-SELECT item, price FROM prices AT (TIMESTAMP => $before);
-SELECT n.item, w.price AS was, n.price AS now FROM prices n JOIN prices AT (TIMESTAMP => $before) w ON n.item = w.item;
+
+-- Current prices, with their version
+SELECT item, price, _version
+FROM prices
+ORDER BY item;
+
+-- Prices as they were before the change
+SELECT item, price
+FROM prices AT (TIMESTAMP => $before);
+
+-- Old and new price side by side
+SELECT n.item, w.price AS was, n.price AS now
+FROM prices n
+JOIN prices AT (TIMESTAMP => $before) w
+ON n.item = w.item;
+
+-- Clone the table as it is now
 CREATE TABLE prices_test CLONE prices;
+
+-- Put the table back to the old time
 RESTORE TABLE prices TO TIMESTAMP AS OF $before;
 ```
 
 ## Tables
 
+[CREATE TABLE](/pondra/sql/create-table/) and [ALTER TABLE](/pondra/sql/alter-table/) have a page each, with every option,
+an example and what it leaves.
+
 | Statement | Syntax |
 |---|---|
-| Create | `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] t (column type [NOT NULL] [DEFAULT expression] [CHECK (condition)] [PRIMARY KEY] [UNIQUE] [REFERENCES u (column) …] [MERGE sum\|count\|min\|max], … [, PRIMARY KEY (column, …)] [, [CONSTRAINT name] CHECK (condition) \| UNIQUE (column, …) \| FOREIGN KEY (column, …) REFERENCES u (column, …) [MATCH FULL] [ON DELETE \| ON UPDATE NO ACTION \| RESTRICT \| CASCADE \| SET NULL \| SET DEFAULT] [[NOT] DEFERRABLE [INITIALLY DEFERRED \| IMMEDIATE]] [NOT ENFORCED [ON VIOLATION DROP ROW \| FAIL]]]) [PARTITION BY expression] [CLUSTER BY (column, …)] [SEQUENCE BY column] [TTL column + INTERVAL '…'] [USING iceberg] [WITH (option = value, …)]`: the layout clauses in any order ([table options](/pondra/sql/table-options/)) |
+| [Create](/pondra/sql/create-table/) | `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] t (column type [NOT NULL] [DEFAULT expression] [CHECK (condition)] [PRIMARY KEY] [UNIQUE] [REFERENCES u (column) …] [MERGE sum\|count\|min\|max], … [, PRIMARY KEY (column, …)] [, [CONSTRAINT name] CHECK (condition) \| UNIQUE (column, …) \| FOREIGN KEY (column, …) REFERENCES u (column, …) [MATCH FULL] [ON DELETE \| ON UPDATE NO ACTION \| RESTRICT \| CASCADE \| SET NULL \| SET DEFAULT] [[NOT] DEFERRABLE [INITIALLY DEFERRED \| IMMEDIATE]] [NOT ENFORCED [ON VIOLATION DROP ROW \| FAIL]]]) [PARTITION BY expression] [CLUSTER BY (column, …)] [SEQUENCE BY column] [TTL column + INTERVAL '…'] [USING iceberg] [WITH (option = value, …)]`: the layout clauses in any order ([table options](/pondra/sql/table-options/)) |
 | Create like another | `CREATE TABLE t LIKE s`: an empty table with `s`'s columns and their types, as Postgres's does |
 | Create a transient table | `CREATE TRANSIENT TABLE t (…)`: the same as `CREATE TABLE`, for SQL written for Snowflake; and so is Postgres's `CREATE UNLOGGED TABLE t (…)`, whose rows are as safe as any table's |
 | Create from a query | `CREATE TABLE t AS SELECT …`, `CREATE TABLE t (a INT, b VARCHAR) AS VALUES …`, or `SELECT … INTO t FROM …` |
@@ -580,12 +735,29 @@ release before these checks stays a fact (`pondra.checks` lists it as `unchecked
 it again to check it. A view's `FOREIGN KEY` is always a fact.
 
 ```sql
+-- Teams
 CREATE TABLE teams (id BIGINT PRIMARY KEY);
-CREATE TABLE members (id BIGINT, email VARCHAR UNIQUE, team BIGINT REFERENCES teams (id) NOT ENFORCED ON VIOLATION DROP ROW);
+
+-- Members, each with an email and a team
+CREATE TABLE members (
+  id    BIGINT,
+  email VARCHAR UNIQUE,
+  team  BIGINT REFERENCES teams (id) NOT ENFORCED ON VIOLATION DROP ROW
+);
+
+-- Each id once per team
 ALTER TABLE members ADD CONSTRAINT one_handle UNIQUE (team, id);
+
 INSERT INTO teams VALUES (1);
-INSERT INTO members VALUES (1, 'a@x.io', 1), (2, 'b@x.io', 7);
-SELECT rule, failed_rows FROM pondra.checks WHERE object = 'members';
+
+INSERT INTO members VALUES
+  (1, 'a@x.io', 1),
+  (2, 'b@x.io', 7);
+
+-- Rules that failed for members
+SELECT rule, failed_rows
+FROM pondra.checks
+WHERE object = 'members';
 ```
 
 `RENAME TO` changes the name in place: no file is rewritten, rows still in the log stay the table's,
@@ -610,21 +782,55 @@ dropped last under that name, and is refused while another table has the name: r
 `DROP TABLE … PURGE`, or `retention = '0 seconds'`, keeps nothing.
 
 ```sql
+-- Users, one row per id
 CREATE TABLE users (id BIGINT PRIMARY KEY, name VARCHAR, plan VARCHAR);
-CREATE TABLE clicks (ts TIMESTAMP, user VARCHAR, url VARCHAR) PARTITION BY day(ts) CLUSTER BY (user);
-CREATE TABLE big_orders AS SELECT * FROM orders WHERE amount > 4;
+
+-- Clicks, split by day and clustered by user
+CREATE TABLE clicks (
+  ts   TIMESTAMP,
+  user VARCHAR,
+  url  VARCHAR
+)
+PARTITION BY day(ts)
+CLUSTER BY (user);
+
+-- A table filled from a query
+CREATE TABLE big_orders AS
+SELECT *
+FROM orders
+WHERE amount > 4;
+
+-- A transient table, as Snowflake's SQL writes it
 CREATE TRANSIENT TABLE drafts (id BIGINT);
-CREATE TABLE accounts (id BIGINT PRIMARY KEY, email VARCHAR NOT NULL, plan VARCHAR DEFAULT 'free', made TIMESTAMP DEFAULT now());
+
+-- Accounts, with a default plan and a time
+CREATE TABLE accounts (
+  id    BIGINT PRIMARY KEY,
+  email VARCHAR NOT NULL,
+  plan  VARCHAR DEFAULT 'free',
+  made  TIMESTAMP DEFAULT now()
+);
+
 INSERT INTO accounts (id, email) VALUES (1, 'ann@example.com');
+
+-- Change columns and names, and publish clicks as delta
 ALTER TABLE users ADD COLUMN age INT;
 ALTER TABLE users RENAME COLUMN age TO years;
 ALTER TABLE users ALTER COLUMN years TYPE BIGINT;
 ALTER TABLE users DROP COLUMN years;
 ALTER TABLE clicks SET (publish = 'delta');
 ALTER TABLE big_orders RENAME TO large_orders;
+
+-- Drop large_orders, and bring it back
 DROP TABLE large_orders;
+
+-- Bring large_orders back
 UNDROP TABLE large_orders;
+
+-- Drop it for good this time
 DROP TABLE large_orders PURGE;
+
+-- Empty accounts, and keep the table
 TRUNCATE accounts;
 ```
 
@@ -684,12 +890,26 @@ sequences go by the database's: `nextval('crm.invoice_no')`, `currval('crm.ticke
 may write the table may take them. A default of a table here can't name one (`0A000`).
 
 ```sql
+-- A counter that starts at 1000 and steps by 10
 CREATE SEQUENCE invoice_no START 1000 INCREMENT 10;
+
+-- Tickets, with an id that counts up by itself
 CREATE TABLE tickets (id BIGINT GENERATED ALWAYS AS IDENTITY, title VARCHAR);
+
 INSERT INTO tickets (title) VALUES ('printer jam'), ('no coffee');
-CREATE TABLE invoices (no BIGINT DEFAULT nextval('invoice_no'), amount DECIMAL(10, 2));
+
+-- Invoices take their number from the sequence
+CREATE TABLE invoices (
+  no     BIGINT DEFAULT nextval('invoice_no'),
+  amount DECIMAL(10, 2)
+);
+
 INSERT INTO invoices (amount) VALUES (12.50);
-SELECT * FROM tickets ORDER BY id;
+
+-- The tickets, in id order
+SELECT *
+FROM tickets
+ORDER BY id;
 ```
 
 ```text
@@ -720,8 +940,13 @@ is the table's `UNIQUE` constraint under that name, checked as one ([Tables](#ta
 INDEX name` drops it; on an expression, with `WHERE` or `INCLUDE`, it is refused.
 
 ```sql
+-- An index on the title
 CREATE INDEX ON tickets (title);
-SELECT name, definition FROM pondra.objects WHERE kind = 'index';
+
+-- The indexes the database has
+SELECT name, definition
+FROM pondra.objects
+WHERE kind = 'index';
 ```
 
 ```text
@@ -734,12 +959,12 @@ SELECT name, definition FROM pondra.objects WHERE kind = 'index';
 
 | Statement | Syntax |
 |---|---|
-| Insert | `INSERT INTO t [(column, …)] VALUES (…), …` or `INSERT INTO t [(column, …)] SELECT …`; without a column list, a row gives the table's first columns in order and the rest take their `DEFAULT` (NULL if they have none); on a keyed table, a key the table holds (or two rows of one key) is refused with `23505`, the whole statement |
+| [Insert](/pondra/sql/insert/) | `INSERT INTO t [(column, …)] VALUES (…), …` or `INSERT INTO t [(column, …)] SELECT …`; without a column list, a row gives the table's first columns in order and the rest take their `DEFAULT` (NULL if they have none); on a keyed table, a key the table holds (or two rows of one key) is refused with `23505`, the whole statement |
 | Insert, on a key that exists | `INSERT … ON CONFLICT (key) DO NOTHING`, or `… ON CONFLICT (key) DO UPDATE SET column = t.column + excluded.column` (Postgres's). `ON CONFLICT DO NOTHING`, with no columns, skips a row that breaks the key or any `UNIQUE`; `INSERT INTO t AS x …` names the table's row `x` in what follows |
 | The same, shorter | `INSERT OR IGNORE INTO t …` (`ON CONFLICT DO NOTHING`), `INSERT OR REPLACE INTO t …` (every column the rows give replaces the row's), as DuckDB and SQLite write them; MySQL's `INSERT IGNORE` too |
-| Update | `UPDATE t SET column = expression [, …] [FROM other o [JOIN … \| , …]] [WHERE condition]`; several at once, `SET (a, b) = (x, y)`, `= ROW (x, y)` or `= (SELECT x, y …)`, here, in `DO UPDATE SET` and in a `MERGE` |
-| Delete | `DELETE FROM t [USING other o [JOIN … \| , …]] [WHERE condition]` |
-| Merge | `MERGE INTO t [AS x] USING source [AS s] ON condition WHEN [NOT] MATCHED [BY SOURCE] [AND condition] THEN UPDATE SET … \| DELETE \| INSERT (…) VALUES (…) \| DO NOTHING` |
+| [Update](/pondra/sql/update/) | `UPDATE t SET column = expression [, …] [FROM other o [JOIN … \| , …]] [WHERE condition]`; several at once, `SET (a, b) = (x, y)`, `= ROW (x, y)` or `= (SELECT x, y …)`, here, in `DO UPDATE SET` and in a `MERGE` |
+| [Delete](/pondra/sql/delete/) | `DELETE FROM t [USING other o [JOIN … \| , …]] [WHERE condition]` |
+| [Merge](/pondra/sql/merge/) | `MERGE INTO t [AS x] USING source [AS s] ON condition WHEN [NOT] MATCHED [BY SOURCE] [AND condition] THEN UPDATE SET … \| DELETE \| INSERT (…) VALUES (…) \| DO NOTHING` |
 
 `UPDATE`, `DELETE` and `MERGE` work on every table, keyed or not. Each is one commit from one snapshot:
 it applies all or nothing, and a `job` id makes a retry a no-op. A row keeps its `_row_id` through a
@@ -749,24 +974,64 @@ two source rows is an error. `UPDATE … FROM` and `DELETE … USING` join the t
 `excluded.column` is the row you sent. MySQL's `ON DUPLICATE KEY UPDATE` is refused by name.
 
 ```sql
-INSERT INTO users VALUES (1, 'ann', 'free'), (2, 'bo', 'pro'), (3, 'cy', 'free');
-INSERT INTO users (id, name) SELECT id + 10, 'guest' FROM users;
+-- Three users, with a plan each
+INSERT INTO users VALUES
+  (1, 'ann', 'free'),
+  (2, 'bo', 'pro'),
+  (3, 'cy', 'free');
+
+-- A guest row for each user, with the id plus 10
+INSERT INTO users (id, name)
+SELECT id + 10, 'guest'
+FROM users;
+
+-- Ann upgrades to pro
 UPDATE users SET plan = 'pro' WHERE name = 'ann';
+
+-- The guest rows go
 DELETE FROM users WHERE name = 'guest';
+
+-- Merge: bo's plan changes, and di is added
 MERGE INTO users AS t
-USING (SELECT 4 AS id, 'di' AS name, 'pro' AS plan UNION ALL SELECT 2, 'bo', 'free') AS s
+USING (
+  SELECT 4 AS id, 'di' AS name, 'pro' AS plan
+  UNION ALL
+  SELECT 2, 'bo', 'free'
+) AS s
 ON t.id = s.id
 WHEN MATCHED THEN UPDATE SET plan = s.plan
 WHEN NOT MATCHED THEN INSERT (id, name, plan) VALUES (s.id, s.name, s.plan);
+
+-- Add dee, unless id 4 is there already
 INSERT INTO users VALUES (4, 'dee', 'free') ON CONFLICT (id) DO NOTHING;
+
+-- Visits, one row each
 CREATE TABLE visits (id BIGINT PRIMARY KEY, n BIGINT);
+
 INSERT INTO visits VALUES (1, 1), (2, 1);
-INSERT INTO visits VALUES (2, 1), (3, 1) ON CONFLICT (id) DO UPDATE SET n = visits.n + excluded.n;
+
+-- Visit 2 adds to its count, and visit 3 is new
+INSERT INTO visits VALUES (2, 1), (3, 1)
+ON CONFLICT (id) DO UPDATE SET n = visits.n + excluded.n;
+
+-- Upgrades, one row each
 CREATE TABLE upgrades (id BIGINT, plan VARCHAR);
+
 INSERT INTO upgrades VALUES (1, 'team'), (3, 'gone');
-UPDATE users SET plan = u.plan FROM upgrades u WHERE users.id = u.id AND u.plan <> 'gone';
-DELETE FROM users USING upgrades u WHERE users.id = u.id AND u.plan = 'gone';
+
+-- Each user takes the plan from upgrades, unless it is gone
+UPDATE users SET plan = u.plan
+FROM upgrades u
+WHERE users.id = u.id AND u.plan <> 'gone';
+
+-- Users with a gone upgrade are deleted
+DELETE FROM users USING upgrades u
+WHERE users.id = u.id AND u.plan = 'gone';
+
+-- Users after the changes
 SELECT * FROM users ORDER BY id;
+
+-- Visits after the upsert
 SELECT * FROM visits ORDER BY id;
 ```
 
@@ -779,8 +1044,13 @@ answers no row for a row it skips. With a `FROM` or a `USING`, the items are the
 name them, or write `users.*`. A bare `*`, which is both tables' columns in Postgres, is refused (`0A000`).
 
 ```sql
+-- Add ed, and return what was written
 INSERT INTO users VALUES (5, 'ed', 'free') RETURNING id, name;
+
+-- Change ed's plan, and return the whole row
 UPDATE users SET plan = 'pro' WHERE name = 'ed' RETURNING *;
+
+-- Delete ed, and return the id and plan
 DELETE FROM users WHERE name = 'ed' RETURNING id, plan;
 ```
 
@@ -795,12 +1065,18 @@ before the statement, so no other part may name a table that a write changes. Th
 other shapes (see [Refused by name](#refused-by-name)).
 
 ```sql
+-- Orders to move, and the table they go to
 CREATE TABLE orders_done (id BIGINT, item VARCHAR, qty INT, amount DOUBLE);
+
+-- Move the orders with no qty to orders_done
 WITH moved AS (DELETE FROM orders WHERE qty = 0 RETURNING *)
 INSERT INTO orders_done SELECT * FROM moved;
 
+-- Parents and children, two tables
 CREATE TABLE parent (id BIGINT, name VARCHAR);
 CREATE TABLE child (parent_id BIGINT, note VARCHAR);
+
+-- Write a parent and its child, and count the children
 WITH ins AS (INSERT INTO parent VALUES (1, 'a') RETURNING id),
      kid AS (INSERT INTO child SELECT id, 'x' FROM ins RETURNING *)
 SELECT count(*) AS n FROM kid;
@@ -824,8 +1100,12 @@ changes until the transaction ends, and another transaction that wants them wait
 [Transactions](/pondra/guides/change-rows/#transactions).
 
 ```sql
+-- Add a scone, in one transaction
 BEGIN;
+
 INSERT INTO orders VALUES (5, 'scone', 1, 3.0);
+
+-- Commit it, as one change
 COMMIT;
 ```
 
@@ -957,7 +1237,10 @@ one script's (statements sent together over HTTP).
   console tab, the Python or JavaScript client's connection, or one script's statements.
 
 ```sql
+-- Show the time in the zone +8
 SET TIME ZONE 8;
+
+-- A UTC time, shown in that zone
 SELECT TIMESTAMPTZ '2026-10-01T00:00:00Z' AS t;
 ```
 
@@ -967,9 +1250,19 @@ t
 ```
 
 ```sql
+-- People, and a prepared query for ages over a number
 CREATE TABLE people (id INT, name VARCHAR, age INT);
+
 INSERT INTO people VALUES (1, 'ann', 31), (2, 'bob', 25);
-PREPARE older (INT) AS SELECT name FROM people WHERE age > $1 ORDER BY name;
+
+-- Prepare the query, with a number to fill in
+PREPARE older (INT) AS
+SELECT name
+FROM people
+WHERE age > $1
+ORDER BY name;
+
+-- Run it with 30
 EXECUTE older (30);
 ```
 
@@ -981,10 +1274,18 @@ ann
 With `USE`, a name with one part is the session's schema's, so the last query reads `crm.leads`:
 
 ```sql
+-- A schema for the CRM tables
 CREATE SCHEMA crm;
+
+-- Leads, in that schema
 CREATE TABLE crm.leads (name VARCHAR);
+
 INSERT INTO crm.leads VALUES ('ann');
+
+-- Make crm the default schema
 USE crm;
+
+-- Leads, found without the crm prefix
 SELECT name FROM leads;
 ```
 
@@ -1061,17 +1362,42 @@ the session's schema's ([settings](#settings-and-prepared-statements)). Names ar
 and `-`.
 
 ```sql
+-- A schema for sales, with regions in it
 CREATE SCHEMA sales;
+
+-- Regions, with a code and a name
 CREATE TABLE sales.regions (code VARCHAR, name VARCHAR);
+
 INSERT INTO sales.regions VALUES ('eu', 'Europe');
+
+-- A second database, with an old orders table
 CREATE DATABASE archive;
+
+-- A table in the archive database
 CREATE TABLE archive.public.old_orders (id BIGINT, item VARCHAR);
+
 INSERT INTO archive.old_orders VALUES (0, 'scone');
-SELECT item FROM archive.old_orders UNION ALL SELECT item FROM orders;
+
+-- Old and new orders, in one list
+SELECT item
+FROM archive.old_orders
+UNION ALL
+SELECT item
+FROM orders;
+
+-- Detach archive, to attach it again
 DETACH archive;
+
+-- Attach archive under the name old
 ATTACH 'archive' AS old;
+
+-- Read the old orders under the name old
 SELECT * FROM old.old_orders;
+
+-- Detach old again
 DETACH old;
+
+-- Drop sales, with the regions in it
 DROP SCHEMA sales CASCADE;
 ```
 
@@ -1079,9 +1405,9 @@ DROP SCHEMA sales CASCADE;
 
 | Statement | Syntax |
 |---|---|
-| Stored view | `CREATE [OR REPLACE] VIEW [IF NOT EXISTS] v [(c1, c2, … \| PRIMARY KEY (…) NOT ENFORCED, UNIQUE (…) NOT ENFORCED, FOREIGN KEY (…) REFERENCES t (…) NOT ENFORCED)] AS SELECT …`: a query run over the tables as they are when read. It keeps its query as written, its `--` and `/* … */` comments and line breaks with it, and `SHOW CREATE` gives it so; when that text can't be kept (a view naming its columns in a list), the answer's notice says so and `SHOW CREATE` gives the query as it reads. A select list may name a measure with `expr AS MEASURE name` ([measures and key facts](/pondra/guides/measures/)), and an output may say what it means with `WITH (label = '…', …)` after its name ([say what it means](/pondra/guides/measures/#say-what-it-means)). `OR REPLACE` is how a stored view's query changes; `ALTER VIEW … AS SELECT` is refused. `CREATE OR REPLACE MATERIALIZED VIEW v` over a stored view makes the materialized view in its place: readers of `v` read the new one by name, and between the view's drop and the materialized view's make a reader gets `42P01`, then the view as it fills. Its comments, grants and meaning stay. A view with questions (`ALTER VIEW … DROP QUESTION` first) or hidden columns (`private`) refuses (`0A000`), and so does a materialized view that another materialized view or a task follows (`2BP01`) |
+| [Stored view](/pondra/sql/create-view/) | `CREATE [OR REPLACE] VIEW [IF NOT EXISTS] v [(c1, c2, … \| PRIMARY KEY (…) NOT ENFORCED, UNIQUE (…) NOT ENFORCED, FOREIGN KEY (…) REFERENCES t (…) NOT ENFORCED)] AS SELECT …`: a query run over the tables as they are when read. It keeps its query as written, its `--` and `/* … */` comments and line breaks with it, and `SHOW CREATE` gives it so; when that text can't be kept (a view naming its columns in a list), the answer's notice says so and `SHOW CREATE` gives the query as it reads. A select list may name a measure with `expr AS MEASURE name` ([measures and key facts](/pondra/guides/measures/)), and an output may say what it means with `WITH (label = '…', …)` after its name ([say what it means](/pondra/guides/measures/#say-what-it-means)). `OR REPLACE` is how a stored view's query changes; `ALTER VIEW … AS SELECT` is refused. `CREATE OR REPLACE MATERIALIZED VIEW v` over a stored view makes the materialized view in its place: readers of `v` read the new one by name, and between the view's drop and the materialized view's make a reader gets `42P01`, then the view as it fills. Its comments, grants and meaning stay. A view with questions (`ALTER VIEW … DROP QUESTION` first) or hidden columns (`private`) refuses (`0A000`), and so does a materialized view that another materialized view or a task follows (`2BP01`) |
 | Key facts | `ALTER VIEW v ADD [CONSTRAINT [IF NOT EXISTS] name] PRIMARY KEY (…) \| UNIQUE (…) \| FOREIGN KEY (…) REFERENCES t (…) NOT ENFORCED` and `ALTER VIEW v DROP CONSTRAINT [IF EXISTS] name`: facts about the view's rows, never checked. A materialized view takes the same with `ALTER MATERIALIZED VIEW` ([measures and key facts](/pondra/guides/measures/#key-facts-on-views)) |
-| Materialized view | `CREATE [OR REPLACE] MATERIALIZED VIEW [IF NOT EXISTS] v [([CONSTRAINT c] CHECK (condition) [ON VIOLATION DROP ROW \| FAIL] \| [CONSTRAINT c] EXPECT (condition), …)] [WITH (option = value, …)] [SCHEDULE '1 minute' \| 'cron 0 2 * * * UTC' \| AFTER task [, …]] AS SELECT … FROM t … [EMIT FINAL]`: kept up to date as rows arrive, or, for a view that runs its query again, at most once a `SCHEDULE`'s interval, at its cron ticks, or after the tasks it follows have ended well ([when it moves](/pondra/guides/views/#when-it-moves)); a view kept in each write's commit moves with every commit unless it names a schedule, and then it is kept by key where it can be, else run whole at each tick; it may follow another materialized view ([Flows](/pondra/guides/flows/)). Pondra picks how it is kept from its query (from each change, by key or run whole): `EXPLAIN CREATE MATERIALIZED VIEW` says which, and `CREATE` says it again in a notice. Its SELECT may hold measures (`… AS MEASURE m`, no GROUP BY): its other columns are its grain ([measures in a materialized view](/pondra/guides/measures/#in-a-materialized-view)). An output may say what it means with `WITH (label = '…', …)` after its name, as a view's does ([say what it means](/pondra/guides/measures/#say-what-it-means)). Its query may read a CTE (`WITH t AS (…)`) or a plain view: each is written in where it is read, as a subquery, and a plain view as it is when the materialized view is made. While the materialized view reads a plain view, that view can't be replaced, renamed or dropped (`2BP01`, naming the materialized view), and `SHOW CREATE` shows the query as written, its comments and line breaks too. A write in its `WITH` is refused (`0A000`). `EMIT FINAL` keeps each group of a time bucket (or `SESSION(ts, INTERVAL …)`, or a sliding window, `HOP(ts, INTERVAL slide, INTERVAL size)`) once it is over ([windows](/pondra/guides/windows/#windows-each-group-once-its-over)). `CREATE OR REPLACE VIEW v` over a materialized view makes the view in its place: its rows go, its comments, grants and meaning stay (a column's comment matches a view's for plain columns), and an index on it goes. Without `OR REPLACE`, a name taken by the other kind is `42P07`, saying which to replace; an external table is `42809` |
+| [Materialized view](/pondra/sql/create-materialized-view/) | `CREATE [OR REPLACE] MATERIALIZED VIEW [IF NOT EXISTS] v [([CONSTRAINT c] CHECK (condition) [ON VIOLATION DROP ROW \| FAIL] \| [CONSTRAINT c] EXPECT (condition), …)] [WITH (option = value, …)] [SCHEDULE '1 minute' \| 'cron 0 2 * * * UTC' \| AFTER task [, …]] AS SELECT … FROM t … [EMIT FINAL]`: kept up to date as rows arrive, or, for a view that runs its query again, at most once a `SCHEDULE`'s interval, at its cron ticks, or after the tasks it follows have ended well ([when it moves](/pondra/guides/views/#when-it-moves)); a view kept in each write's commit moves with every commit unless it names a schedule, and then it is kept by key where it can be, else run whole at each tick; it may follow another materialized view ([Flows](/pondra/guides/flows/)). Pondra picks how it is kept from its query (from each change, by key or run whole): `EXPLAIN CREATE MATERIALIZED VIEW` says which, and `CREATE` says it again in a notice. Its SELECT may hold measures (`… AS MEASURE m`, no GROUP BY): its other columns are its grain ([measures in a materialized view](/pondra/guides/measures/#in-a-materialized-view)). An output may say what it means with `WITH (label = '…', …)` after its name, as a view's does ([say what it means](/pondra/guides/measures/#say-what-it-means)). Its query may read a CTE (`WITH t AS (…)`) or a plain view: each is written in where it is read, as a subquery, and a plain view as it is when the materialized view is made. While the materialized view reads a plain view, that view can't be replaced, renamed or dropped (`2BP01`, naming the materialized view), and `SHOW CREATE` shows the query as written, its comments and line breaks too. A write in its `WITH` is refused (`0A000`). `EMIT FINAL` keeps each group of a time bucket (or `SESSION(ts, INTERVAL …)`, or a sliding window, `HOP(ts, INTERVAL slide, INTERVAL size)`) once it is over ([windows](/pondra/guides/windows/#windows-each-group-once-its-over)). `CREATE OR REPLACE VIEW v` over a materialized view makes the view in its place: its rows go, its comments, grants and meaning stay (a column's comment matches a view's for plain columns), and an index on it goes. Without `OR REPLACE`, a name taken by the other kind is `42P07`, saying which to replace; an external table is `42809` |
 | Temporary | `CREATE [OR REPLACE] TEMP TABLE [IF NOT EXISTS] t AS SELECT …`, `CREATE [OR REPLACE] TEMP VIEW [IF NOT EXISTS] v AS SELECT …`, and `CREATE [OR REPLACE] TEMP FUNCTION` (or `CREATE [OR REPLACE] TEMPORARY FUNCTION`) or `TEMP MACRO` ([temporary functions](/pondra/guides/functions-and-procedures/#temporary-functions)): a session's own. A temporary view with `AS MEASURE` is a [view with measures](/pondra/guides/measures/#measures-in-one-query-or-one-session) to the session |
 | Rename | `ALTER [MATERIALIZED] VIEW [IF EXISTS] v RENAME TO w [WITH (binding = 'object' \| 'name')]`: a stored view or a materialized view. A materialized view keeps its rows, its place in its source's flow, its comments, grants and indexes, and goes on following under the new name; plain views and materialized views reading it follow it as they follow a table (`binding`). Refused, naming them, for a streaming task or a materialized view that would stay on its name (`binding = 'name'`, or a rename inside a transaction), while it is still being filled, and for a view fed by a topic. A streaming task that follows it is carried (the task reads and writes the new name from the rename on; a task whose source is renamed must have read its newest rows first, or the rename is refused `55006`). A view kept by key with changes still to run is carried, and works every key out on its next run |
 | Move a column | `ALTER [MATERIALIZED] VIEW v ALTER [COLUMN] c FIRST` or `ALTER [MATERIALIZED] VIEW v ALTER [COLUMN] c AFTER b`. The view's query is written with its columns in the new order: each select list, every branch of a `UNION`, every row of a `VALUES`, and an `ORDER BY 2` or `GROUP BY 1` follows the column it names. It is kept only once it plans to the same columns in the new order, and `SHOW CREATE` gives it. The query as written moves too: each item takes its comments (on the lines above it, inside it, and after it on its line) where it goes; when they can't be moved, the answer's notice says so and `SHOW CREATE` gives the query as it reads. A materialized view keeps its rows and the query it runs, and so does `CREATE OR REPLACE MATERIALIZED VIEW` of the same query with only its columns in another order (and the same options); any other change works its rows out again. A view or materialized view with a `*` that reads it follows, as for a table. Refused for a view whose own `*` lists a table's columns (move the table's column instead), and for a materialized view that keeps windows once (`EMIT FINAL`), sessions, `MATCH_RECOGNIZE` matches or measures (its columns are its grain) |
@@ -1106,21 +1432,50 @@ transaction ends, and one made `ON COMMIT DROP` goes with the transaction that m
 end of the statements sent together (a query of several, a script), or of the one sent alone.
 
 ```sql
-CREATE VIEW tea_orders AS SELECT * FROM orders WHERE item = 'tea';
-CREATE OR REPLACE VIEW tea_orders AS SELECT * FROM orders WHERE item = 'tea' AND qty > 1;
-CREATE MATERIALIZED VIEW spend_by_item AS SELECT item, sum(amount) AS total, count(*) AS n FROM orders GROUP BY item;
+-- A view of the tea orders
+CREATE VIEW tea_orders AS
+SELECT *
+FROM orders
+WHERE item = 'tea';
+
+-- Replace it with the tea orders of more than one
+CREATE OR REPLACE VIEW tea_orders AS
+SELECT *
+FROM orders
+WHERE item = 'tea' AND qty > 1;
+
+-- Spend and count per item, kept up to date
+CREATE MATERIALIZED VIEW spend_by_item AS
+SELECT item, sum(amount) AS total, count(*) AS n
+FROM orders
+GROUP BY item;
+
+-- Another order, which the view picks up
 INSERT INTO orders VALUES (4, 'cake', 3, 13.5);
+
+-- The materialized view, updated
 SELECT * FROM spend_by_item ORDER BY item;
 ```
 
 ```python
-db.sql("CREATE TEMP TABLE picked AS SELECT id FROM orders WHERE qty > 1")
+# A temp table of the orders with qty over 1
+db.sql("""
+    CREATE TEMP TABLE picked AS
+    SELECT id FROM orders WHERE qty > 1
+""")
+
+# Items of the picked orders
 print(db.sql("SELECT o.item FROM orders o JOIN picked USING (id)").rows())
 ```
 
 ```sql
+-- Rename the view, then drop it
 ALTER VIEW tea_orders RENAME TO tea_only;
+
+-- Drop the renamed view
 DROP VIEW tea_only;
+
+-- Drop the materialized view
 DROP MATERIALIZED VIEW spend_by_item;
 ```
 
@@ -1162,21 +1517,51 @@ them. Every call of a procedure, and every file run, is a row of `pondra.runs`
 (see [system columns](/pondra/sql/system-tables/)).
 
 ```sql
-CREATE FUNCTION net(x DOUBLE, rate DOUBLE = 0.2) RETURNS DOUBLE RETURN x * (1 - rate);
-CREATE FUNCTION slug(t VARCHAR) RETURNS VARCHAR LANGUAGE python AS $$ return t.lower().replace(' ', '-') $$;
+-- A function with a default rate
+CREATE FUNCTION net(x DOUBLE, rate DOUBLE = 0.2) RETURNS DOUBLE
+RETURN x * (1 - rate);
+
+-- A function in Python, that makes a slug
+CREATE FUNCTION slug(t VARCHAR) RETURNS VARCHAR
+LANGUAGE python AS $$ return t.lower().replace(' ', '-') $$;
+
+-- A function with no types written
 CREATE FUNCTION double_it(x) AS x * 2;
+
+-- A procedure that adds an order, and counts them
 CREATE PROCEDURE log_order($item VARCHAR, $qty BIGINT = 1) AS BEGIN
   INSERT INTO orders VALUES (100, $item, $qty, 1.0);
+
+  -- Count the orders now
   SELECT count(*) AS orders FROM orders;
-END;
+
+  -- The end of the procedure
+  END;
+
+-- Call it with the default quantity, then by name
 CALL log_order('scone');
 CALL log_order(item => 'bun', qty => 3);
-DO LANGUAGE sql $$ INSERT INTO orders VALUES (101, 'roll', 1, 2.0); SELECT count(*) AS orders FROM orders $$;
+
+-- An anonymous block that adds one more order
+DO LANGUAGE sql $$
+  INSERT INTO orders VALUES (101, 'roll', 1, 2.0);
+
+  -- Count the orders now
+  SELECT count(*) AS orders FROM orders;
+$$;
+
+-- A task that calls the procedure every hour
 CREATE TASK hourly_scone SCHEDULE '60 minutes' AS CALL log_order('scone');
+
+-- Call the three functions
 SELECT net(10.0) AS net, slug('Hello World') AS slug, double_it(4) AS four;
+
+-- The functions, procedures and tasks there are
 SHOW USER FUNCTIONS;
 SHOW PROCEDURES;
 SHOW TASKS;
+
+-- Remove the task, the procedure and the functions
 DROP TASK hourly_scone;
 DROP PROCEDURE log_order;
 DROP FUNCTION net;
@@ -1206,7 +1591,10 @@ brought from them runs as it is:
 DuckDB's macro, with its default written as `r := 0.2`, and `IF NOT EXISTS`:
 
 ```sql
+-- A macro with a default rate
 CREATE MACRO IF NOT EXISTS taxed(x, r := 0.2) AS x * (1 + r);
+
+-- Tax on 100
 SELECT taxed(100) AS t;
 ```
 
@@ -1281,8 +1669,14 @@ and `ATTACH shop AS sales` attaches the tables it holds. Only an admin makes, ch
 | Grant | `GRANT READ ON CONNECTION name TO role`, or `WRITE` |
 
 ```sql
-CREATE CONNECTION drop_zone TYPE s3 WITH (url = 's3://bucket/incoming');
+-- A connection to an S3 bucket
+CREATE CONNECTION drop_zone TYPE s3
+WITH (url = 's3://bucket/incoming');
+
+-- Show how the connection was made
 SHOW CREATE CONNECTION drop_zone;
+
+-- Drop the connection
 DROP CONNECTION drop_zone;
 ```
 
@@ -1307,9 +1701,14 @@ DROP CONNECTION drop_zone;
 | What the lake learned | `SELECT * FROM pondra.learned` (from the history you may read): `object`, `kind` (`filter`), `about` (its conditions), `expected` and `actual` (the shares of its table's rows it was expected to keep and kept: the planner counts the filter as `actual` from then on), `runs`, `updated_at`; each fact as last seen |
 
 ```sql
+-- A role for analysts
 CREATE ROLE analysts;
+
+-- Make it a superuser, then take that back
 ALTER ROLE analysts SUPERUSER;
 ALTER ROLE analysts NOSUPERUSER;
+
+-- Drop the role
 DROP ROLE analysts;
 ```
 
@@ -1319,11 +1718,23 @@ too. Only a superuser (or the admin token) runs these. `MAX_QUERIES` and `STATEM
 tightest winning. See [security](/pondra/guides/security/#users-roles-and-grants).
 
 ```bash
+# A table, with two rows
 pondra sql --dir scratch "CREATE TABLE t (a BIGINT, region VARCHAR)"
 pondra sql --dir scratch "INSERT INTO t VALUES (1, 'eu'), (2, 'us')"
+
+# Copy the table to a Parquet file
 pondra sql --dir scratch "COPY (SELECT * FROM t) TO 'out.parquet'"
-pondra sql --dir scratch "COPY (SELECT * FROM t) TO 'by_region/' (FORMAT csv, PARTITION_BY (region), HEADER true)"
+
+# Copy it to CSV files, split by region
+pondra sql --dir scratch "
+  COPY (SELECT * FROM t) TO 'by_region/'
+    (FORMAT csv, PARTITION_BY (region), HEADER true)
+"
+
+# Count the rows in the Parquet file
 pondra sql --dir scratch "SELECT count(*) AS n FROM 'out.parquet'"
+
+# Load the file into a table, then append it again
 pondra sql --dir scratch "CREATE TABLE t_copy AS SELECT * FROM 'out.parquet'"
 pondra sql --dir scratch "INSERT INTO t_copy SELECT * FROM read_parquet('out.parquet')"
 ```
@@ -1336,12 +1747,28 @@ means `HEADER`, `'format.delimiter'` means `DELIMITER` and `'format.max_row_grou
 `ROW_GROUP_SIZE`. The DuckDB form, `(FORMAT csv, HEADER false)`, is taken too.
 
 ```bash
-pondra sql --dir scratch "COPY t TO 'words/' STORED AS CSV PARTITIONED BY (region) OPTIONS ('format.has_header' 'false')"
+pondra sql --dir scratch "
+  COPY t TO 'words/'
+    STORED AS CSV
+    PARTITIONED BY (region)
+    OPTIONS ('format.has_header' 'false')
+"
 ```
 
 ```sql
-CREATE SECRET sales (TYPE s3, KEY_ID 'your-key-id', SECRET 'your-secret', REGION 'eu-west-1', SCOPE 's3://my-bucket');
+-- A secret for one S3 bucket
+CREATE SECRET sales (
+  TYPE s3,
+  KEY_ID 'your-key-id',
+  SECRET 'your-secret',
+  REGION 'eu-west-1',
+  SCOPE 's3://my-bucket'
+);
+
+-- The secrets there are
 SELECT * FROM secrets();
+
+-- Drop the secret
 DROP SECRET sales;
 ```
 
@@ -1423,13 +1850,33 @@ copied, and `information_schema` lists the table as a `VIEW`.
   `read_parquet`.
 
 ```bash
+# A CSV file with two menu rows
 printf 'id,name\n1,tea\n2,cake\n' > menu.csv
+
+# Run these statements on the scratch database
 pondra scratch <<'SQL'
+-- A table that reads the CSV file
 CREATE EXTERNAL TABLE menu STORED AS CSV LOCATION 'menu.csv';
-SELECT * FROM menu ORDER BY id;
-CREATE EXTERNAL TABLE events (id INT, name VARCHAR) STORED AS CSV LOCATION 'events/' OPTIONS ('format.has_header' 'false');
+
+-- The menu, in id order
+SELECT *
+FROM menu
+ORDER BY id;
+
+-- A folder of CSV files, with no header row
+CREATE EXTERNAL TABLE events (id INT, name VARCHAR)
+STORED AS CSV
+LOCATION 'events/'
+OPTIONS ('format.has_header' 'false');
+
+-- Add two events, then read them back
 INSERT INTO events VALUES (1, 'one'), (2, 'two');
-SELECT * FROM events ORDER BY id;
+
+SELECT *
+FROM events
+ORDER BY id;
+
+-- Drop the menu table
 DROP TABLE menu
 SQL
 ```
@@ -1490,10 +1937,26 @@ file says what the table is, and running it changes only what differs. Its answe
 `created`, `unchanged`, or `altered` with each change.
 
 ```sql
-CREATE TABLE stock (sku VARCHAR PRIMARY KEY, qty BIGINT) CLUSTER BY (sku);
+-- A table of stock, clustered by sku
+CREATE TABLE stock (
+  sku VARCHAR PRIMARY KEY,
+  qty BIGINT
+)
+CLUSTER BY (sku);
+
+-- Notes on the table, and on qty
 COMMENT ON TABLE stock IS 'what the shop holds';
 COMMENT ON COLUMN stock.qty IS 'units on the shelf';
-CREATE OR ALTER TABLE stock (sku VARCHAR PRIMARY KEY, qty BIGINT, shelf VARCHAR) CLUSTER BY (sku);
+
+-- Make the table match this shape, with a shelf
+CREATE OR ALTER TABLE stock (
+  sku   VARCHAR PRIMARY KEY,
+  qty   BIGINT,
+  shelf VARCHAR
+)
+CLUSTER BY (sku);
+
+-- Show the statement that makes it
 SHOW CREATE TABLE stock;
 ```
 
@@ -1510,7 +1973,11 @@ COMMENT ON COLUMN stock.qty IS 'units on the shelf';
 ```
 
 ```sql
-SELECT kind, name, comment FROM pondra.objects WHERE schema = 'public' ORDER BY name;
+-- Objects in the public schema, by name
+SELECT kind, name, comment
+FROM pondra.objects
+WHERE schema = 'public'
+ORDER BY name;
 ```
 
 ## Maintenance
