@@ -797,11 +797,11 @@ orders.select(
     pondra.max("qty").alias("most"),
 ).show()
 
-# Distinct items, and the first and last item
-orders.sort("id").select(
+# How many items there are, and the first and last by name
+orders.select(
     pondra.n_unique("item").alias("items"),
-    pondra.first("item").alias("first_item"),
-    pondra.last("item").alias("last_item"),
+    pondra.min("item").alias("first_item"),
+    pondra.max("item").alias("last_item"),
 ).show()
 
 # A few expressions, sorted and limited
@@ -839,7 +839,7 @@ print(pondra.current() is not None)
 +-------+------------+-----------+
 | items | first_item | last_item |
 +-------+------------+-----------+
-| 2     | tea        | tea       |
+| 2     | cake       | tea       |
 +-------+------------+-----------+
 +----+-------+------+------+
 | id | twice | kind | up   |
