@@ -9,7 +9,9 @@ use datafusion::arrow::compute::cast;
 use datafusion::arrow::compute::kernels::temporal::{date_part, DatePart};
 use datafusion::arrow::datatypes::{DataType, Date32Type, Field, FieldRef, Float64Type, Int32Type, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, Time64MicrosecondType, TimeUnit, TimestampMicrosecondType};
 use datafusion::common::{exec_err, plan_err, DataFusionError, Result, ScalarValue};
-use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
+use datafusion::logical_expr::preimage::PreimageResult;
+use datafusion::logical_expr::simplify::SimplifyContext;
+use datafusion::logical_expr::{lit, ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
 use pondra_base::columnar;
 use std::hash::{Hash, Hasher};
@@ -98,6 +100,13 @@ impl ScalarUDFImpl for Part {
             _ => "a date or a timestamp",
         };
         Err(crate::codes::refused("42883", format!("{} takes {takes}, not {t}", self.name)))
+    }
+    /// `year(x) = 2026`, asked of `x` itself as `extract(year FROM x)` is.
+    fn preimage(&self, args: &[Expr], to: &Expr, info: &SimplifyContext) -> Result<PreimageResult> {
+        match (self.name, args, to.as_literal()) {
+            ("year", [x], Some(ScalarValue::Int64(Some(y)))) if i32::try_from(*y).is_ok() => SECONDS.preimage(&[lit("year"), x.clone()], &lit(*y as i32), info),
+            _ => Ok(PreimageResult::None),
+        }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         columnar::answered(args, |args| {
@@ -700,8 +709,13 @@ impl ScalarUDFImpl for Seconds {
             Ok(Arc::new(out.collect::<datafusion::arrow::array::Float64Array>()))
         })
     }
-    fn preimage(&self, args: &[datafusion::logical_expr::Expr], lit: &datafusion::logical_expr::Expr, info: &datafusion::logical_expr::simplify::SimplifyContext) -> Result<datafusion::logical_expr::preimage::PreimageResult> {
-        self.0.preimage(args, lit, info)
+    /// `extract(year FROM x) = 2026`, asked of `x` itself. (Not where the zone's clock has no such New Year, or two: a bound is NULL then.)
+    fn preimage(&self, args: &[Expr], to: &Expr, info: &SimplifyContext) -> Result<PreimageResult> {
+        Ok(match self.0.preimage(args, to, info)? {
+            // (`x` may be written twice: a `random()` in it would be asked twice)
+            PreimageResult::Range { interval, expr } if interval.lower().is_null() || interval.upper().is_null() || expr.is_volatile() => PreimageResult::None,
+            asked => asked,
+        })
     }
     fn documentation(&self) -> Option<&datafusion::logical_expr::Documentation> { self.0.documentation() }
 }
