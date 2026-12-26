@@ -87,6 +87,20 @@ pub async fn check(lake: &Lake, table: &str, meta: &TableMeta, old: Option<&Reco
     Ok(())
 }
 
+/// May the `new` rows, in the place of the `old`, give a UNIQUE of their table (`named`: by SQL's names) a value it hadn't? `check` reads
+/// the table for a row that has it, so a COMMIT of such rows waits for those on their way to it.
+pub(crate) fn gives(named: &TableMeta, old: &[RecordBatch], new: &[RecordBatch]) -> Result<bool> {
+    let one = |of: &[RecordBatch]| of.first().map(|b| datafusion::arrow::compute::concat_batches(&b.schema(), of)).transpose();
+    let (old, new) = (one(old)?, one(new)?);
+    let Some(new) = new.filter(|n| n.num_rows() > 0) else { return Ok(false) };
+    for c in named.constraints.iter().filter(|c| c.is_checked_unique()) {
+        if !keeps(old.as_ref(), &new, &c.columns)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Does each of the `new` rows have the value of `columns` that its own `old` version (by `_row_id`) has? It was that row's alone, so
 /// the table has no other to look for: most UPDATEs leave a UNIQUE as it is, or set it to what it was, as an ORM that writes every
 /// column does. A query a change costs more than all the rest of it.
