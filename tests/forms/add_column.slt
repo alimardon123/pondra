@@ -157,6 +157,24 @@ DELETE FROM ac3 WHERE id = 2
 statement ok
 ALTER TABLE ac3 ADD COLUMN c INT NOT NULL DEFAULT 7 AFTER id
 
+# (after a column named in quotes, with a default the front writes anew)
+statement ok
+CREATE TABLE "ac4" ("Id" INT, z INT)
+
+statement ok
+INSERT INTO ac4 VALUES (1, 2)
+
+statement ok
+ALTER TABLE ac4 ADD COLUMN At DATE DEFAULT '2024-01-01'::date AFTER "Id"
+
+query ITI
+SELECT * FROM ac4
+----
+1 2024-01-01 2
+
+statement ok
+DROP TABLE ac4
+
 query IITI
 SELECT * FROM ac3 ORDER BY id
 ----
