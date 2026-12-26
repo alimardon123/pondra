@@ -307,13 +307,123 @@ Pondra's own statements are read first, so a word Pondra already uses is refused
 are listed in `pondra.kinds` and `pondra.statements`. Anyone may run an extension's statement, each on its own (not
 inside `BEGIN` … `COMMIT`), and it runs as its caller: its `sql` has the caller's rights, so a reader's statement writes
 nothing, and keeping or dropping an object of its kind is an admin's, as defining any other object of the lake is.
-`UNINSTALL` is refused while objects of its kinds remain.
+`UNINSTALL` is refused while objects of its kinds remain, and `UNINSTALL name CASCADE` drops them too, for good.
 
 While it carries out a statement, an extension can ask read-only queries of its own through `request@1`
 (`pondra:request/request`'s `query(sql)`), answered as Arrow IPC stream bytes: a statement that sums a table before it
 answers, or reads the rows it reports on. A query runs as the statement's caller, so it sees only the rows they may
 read, and a write is refused: what a statement changes goes in its `{"sql": …}` answer. Only an extension that names
-statements imports it, and only `statement` may call it: a function takes the rows it needs as its arguments.
+statements or jobs imports it, and only those may call it: a function takes the rows it needs as its arguments.
+
+## Jobs
+
+An extension can do work on a schedule: sync a tool, or look at what came in. A job answers the SQL to
+run, in order, or nothing:
+
+```rust
+fn maps() -> Extension {
+    Extension::new("maps", "0.1")
+        .job("sync", "5 minutes", "new places into the lake", || {
+            Ok(vec!["INSERT INTO places SELECT * FROM incoming".to_string()])
+        })
+}
+
+pondra_extension::export_all!(maps);
+```
+
+`INSTALL` makes each job a [task](/pondra/guides/tasks/) named `<extension>_<job>`, and one role named
+as the extension, which every job runs as. The role may do nothing until you grant it what the jobs
+need, and a run without a grant fails saying so in `pondra.runs`:
+
+```sql norun
+-- Makes the task maps_sync and the role maps
+INSTALL maps FROM '/path/maps-0.1.wasm';
+
+-- What the job reads and writes
+GRANT SELECT ON incoming TO maps;
+GRANT INSERT ON places TO maps;
+
+-- maps_sync, every 5 minutes
+SHOW TASKS;
+
+-- Run it now
+EXECUTE TASK maps_sync;
+
+-- Stop it until RESUME
+ALTER TASK maps_sync SUSPEND;
+```
+
+The schedule is written as a task's is (`5 minutes`, `cron 0 2 * * * UTC`). If a run fails, or its
+node is lost, the job is asked again and each statement that already landed is passed over. So a job
+should work out what to do from the lake, and answer the same SQL while nothing changed: write `now()`
+in the SQL rather than a time the job worked out, which differs at each try and lands twice.
+Upgrade every node before you install an extension with jobs. `UNINSTALL` removes the tasks and the role.
+
+## Clauses
+
+An extension can add a word to SQL itself. It says the word, and turns a statement that has it into
+plain SQL:
+
+```rust
+Extension::new("sessions", "0.1")
+    .clause("SESSIONIZE", "a table's rows in sessions, with a session_id", sessionize)
+```
+
+```sql norun
+-- Adds the word SESSIONIZE
+INSTALL sessions FROM '/path/sessions-0.1.wasm';
+
+-- How many visits each user made: 30 minutes without a click ends one
+SELECT user, max(session_id) AS visits
+FROM clicks SESSIONIZE BY user GAP '30 minutes'
+GROUP BY user;
+```
+
+`sessionize(text, at)` gets the whole statement and the byte offsets of its word, outside strings,
+comments and quoted names. It answers the statement in Pondra's SQL, or the text as it came where the
+word is something else, such as a column. The clause then works wherever a statement does: in a CTE, a
+join, an `INSERT … SELECT`, a view or a task, over every connection. A view keeps the SQL the clause
+wrote, so it still answers after `UNINSTALL`.
+
+A procedure's body can use a clause too; a SQL function's or macro's can't.
+
+The function sees only the text: no network, files, secrets or queries, and its settings' defaults.
+A column with the clause's name is safe in quotes: `"sessionize"`.
+`INSTALL` refuses a word that SQL, Pondra, a function or another extension already uses. The words are
+in `pondra.statements`.
+
+## Building on another extension
+
+An extension that uses another's functions or objects names it, with a range of its versions:
+
+```rust
+Extension::new("tiles", "0.1")
+    .requires("geo", ">=1.2, <2")
+```
+
+```sql norun
+-- Refused: tiles requires geo >=1.2, <2, which isn't installed
+INSTALL tiles FROM '/path/tiles-0.1.wasm';
+
+-- With geo there first, both install
+INSTALL geo FROM '/path/geo-1.4.wasm';
+INSTALL tiles FROM '/path/tiles-0.1.wasm';
+
+-- The requires column of tiles says geo >=1.2, <2
+SHOW EXTENSIONS;
+
+-- Refused: tiles requires it
+UNINSTALL geo;
+
+-- Takes tiles too, and the objects of both
+UNINSTALL geo CASCADE;
+```
+
+A range is comparators (`>=`, `>`, `<=`, `<`, `=`) separated by commas, or a bare version: `1.2` is
+`>=1.2, <2`, and `0.3` is `>=0.3, <0.4`. An empty one takes any version. A new version of `geo` that
+`tiles` doesn't fit is refused as well, so what an extension requires is there for as long as it is.
+`INSTALL` never installs another extension for you, since each one's hosts, secrets and files are
+yours to grant.
 
 ## Aggregates
 
