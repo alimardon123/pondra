@@ -818,6 +818,9 @@ def streams(con):
         except Exception as e:
             return str(e)
     checks["and never ends as if it were whole"] = "closed before its end" in str(rest())
+    from pondra.spark import SparkSession
+    each = SparkSession(con).sql("SELECT i AS id, 'n' || i AS s FROM generate_series(1, 300000) g(i)")
+    checks["PySpark's toLocalIterator gives collect()'s rows"] = sorted(each.toLocalIterator(prefetchPartitions=True)) == sorted(each.collect())
     named = type("Named", (pd.DataFrame,), {})({"id": [6]}, index=["x"])
     checks["a subclass of a pandas DataFrame gives no index"] = con.from_arrow(named).rows() == [{"id": 6}]
     return checks

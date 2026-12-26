@@ -2319,19 +2319,20 @@ class DataFrame:
             t.columns = list(self._names_shown)
         return t
 
-    def collect(self):
-        t = self.toArrow()
+    def _rows(self, t):
+        """An Arrow table's rows as PySpark's."""
         names = self._names_shown or t.column_names
         convert = [_converts(f.type) for f in t.schema]
-        out = []
         for r in t.to_pylist():
             vals = list(r.values())
             if any(convert):
                 vals = [_py(v, f.type) if c else v for v, f, c in zip(vals, t.schema, convert)]
             row = Row(*vals)
             row.__fields__ = list(names)  # (two of one name kept, as PySpark's Row keeps them)
-            out.append(row)
-        return out
+            yield row
+
+    def collect(self):
+        return list(self._rows(self.toArrow()))
 
     def count(self):
         return self._new(self._settled()).select(Column("count(*)", "count")).collect()[0][0]
@@ -2421,8 +2422,13 @@ class DataFrame:
     def rdd(self):
         raise NotImplementedError("RDDs: use DataFrame methods, or spark.sql")
 
-    def toLocalIterator(self):
-        return iter(self.collect())
+    def toLocalIterator(self, prefetchPartitions=False):
+        """The rows one at a time, read a batch at a time as they are taken, so an answer larger than memory goes through a program."""
+        import pyarrow as pa
+        self._gather()
+        with self._shown().to_arrow_reader() as batches:
+            for batch in batches:
+                yield from self._rows(_client._shown(pa.Table.from_batches([batch])))
 
     def to_view(self, name, **kw):
         """Pondra's own: this DataFrame as a view (materialized=True: kept up to date as rows arrive)."""
