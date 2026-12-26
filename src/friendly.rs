@@ -157,6 +157,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                     "ALTER TABLE t SET TBLPROPERTIES (write.delete.mode = 'merge-on-read', c = 2)",
                     "SELECT top.amount FROM t AS top",
                     "SELECT x, * NOT ILIKE 'a%' FROM t",
+                    "SELECT t.* LIKE 'a%', (s).* SIMILAR TO 'b' FROM t",
                     "SELECT sum(CASE value WHEN 3 THEN 1 ELSE 0 END) AS n FROM range(0, 5)",
                     "INSERT INTO t AS x (id, n) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = x.n + excluded.n",
                     "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND s.v IS NULL THEN DO NOTHING WHEN MATCHED THEN DELETE",
@@ -1399,7 +1400,8 @@ fn using_sample(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Par
 ///   over the names, LIKE's pattern as an anchored regular expression (`%` and `_`; ILIKE without case), SIMILAR TO's as
 ///   written, matching anywhere in a name as DuckDB's does; NOT's as `COLUMNS(pondra_unlike('…'))`. Only a select item's
 ///   `*` (after SELECT, DISTINCT, ALL or a comma) before a string; one with ESCAPE is left for generic to refuse. A plain
-///   `* ILIKE 'p'` (Snowflake's too) generic reads: `select_forms` takes it.
+///   `* ILIKE 'p'` (Snowflake's too) generic reads: `select_forms` takes it. `t.* LIKE 'p'`, of a table or a STRUCT, keeps its
+///   star, with the pattern in an ILIKE's place (`STAR_PATTERNS`).
 /// - A column named `value` right after CASE or NOT in a call's parentheses (`sum(CASE value WHEN 3 THEN 1 END)`,
 ///   `coalesce(NOT value IS NULL, false)`; `range()` and `generate_series()` name their column `value`): generic reads
 ///   `CASE VALUE …` there as a named argument, JSON's `key VALUE value`, and fails at what follows. Quoted, as the name
@@ -1485,8 +1487,9 @@ fn respelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Parser
                 }
             }
         }
-        // (a select item's star before a pattern: generic reads only a plain `* ILIKE`, `select_forms`'s)
-        if matches!(r.token(i), Token::Mul) && i > 0 && (matches!(r.token(i - 1), Token::Comma) || [K::SELECT, K::DISTINCT, K::ALL].iter().any(|&k| r.is(i - 1, k))) {
+        // (a select item's star before a pattern: generic reads only a plain `* ILIKE`, `select_forms`'s and `star`'s)
+        let of = i > 1 && matches!(r.token(i - 1), Token::Period); // (`t.*`, `(s).*`)
+        if matches!(r.token(i), Token::Mul) && i > 0 && (of || matches!(r.token(i - 1), Token::Comma) || [K::SELECT, K::DISTINCT, K::ALL].iter().any(|&k| r.is(i - 1, k))) {
             let not = r.is(i + 1, K::NOT);
             let at = i + 1 + not as usize;
             let (how, lit) = match () {
@@ -1505,7 +1508,11 @@ fn respelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Parser
                     _ => like_regex(p, how == "ilike", None),
                 };
                 if let Ok(re) = re {
-                    let call = if not { format!("COLUMNS(pondra_unlike({}))", quote(&re)) } else { format!("COLUMNS({})", quote(&re)) };
+                    let call = match (of, not) {
+                        (true, not) => format!("* ILIKE {}", quote(&format!("{}{re}", STAR_PATTERNS[not as usize]))),
+                        (false, true) => format!("COLUMNS(pondra_unlike({}))", quote(&re)),
+                        (false, false) => format!("COLUMNS({})", quote(&re)),
+                    };
                     edits.push(r.splice(i, lit + 1, vec![Piece::Text(call)]));
                 }
             }
@@ -1772,6 +1779,21 @@ fn excluding(mut f: Function, mode: &str) -> Result<Function, ParserError> {
     let mark = crate::text::function("pondra_excluding", vec![x, Expr::value(Value::SingleQuotedString(mode.into()))]);
     *first = FunctionArg::Unnamed(FunctionArgExpr::Expr(mark));
     Ok(f)
+}
+
+/// What `respelled` writes before the regular expression that stands for the pattern of `t.* LIKE 'p'` and of `t.* NOT LIKE 'p'`,
+/// in the one pattern a star's tree holds, its ILIKE's (`star_pattern`).
+const STAR_PATTERNS: [&str; 2] = ["pondra_like:", "pondra_unlike:"];
+
+/// The names a star's ILIKE takes: its pattern, and whether a name is to match it.
+fn star_pattern(p: &str) -> Result<(Regex, bool)> {
+    let (re, like) = match STAR_PATTERNS.map(|m| p.strip_prefix(m)) {
+        [Some(re), _] => (re.to_string(), true),
+        [_, Some(re)] => (re.to_string(), false),
+        _ => (like_regex(p, true, None)?, true),
+    };
+    let read = Regex::new(&re).map_err(|e| crate::codes::coded("2201B", format!("*: its pattern is no regular expression ({})", e.to_string().lines().last().unwrap_or_default().trim())))?;
+    Ok((read, like))
 }
 
 /// A LIKE pattern as an anchored regular expression: `%` any run, `_` one character, the `escape` making the next character
@@ -5133,11 +5155,14 @@ fn replaces(s: &Select) -> bool {
     s.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(o) | SelectItem::QualifiedWildcard(_, o) if o.opt_replace.is_some()))
 }
 
+/// Whether a `*` has a RENAME or a pattern, which DataFusion passes by.
 fn renames(s: &Select) -> bool {
-    s.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(o) | SelectItem::QualifiedWildcard(_, o) if o.opt_rename.is_some()))
+    s.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(o) | SelectItem::QualifiedWildcard(_, o) if written_out(o)))
 }
 
-/// `* RENAME (a AS b)`: the columns `*` gives, in their order, the renamed ones under their new
+fn written_out(o: &WildcardAdditionalOptions) -> bool { o.opt_rename.is_some() || o.opt_ilike.is_some() }
+
+/// `* RENAME (a AS b)`, `t.* ILIKE 'a%'`: the columns the star gives, in their order, the renamed ones under their new
 /// names (and EXCLUDE, EXCEPT, REPLACE with it, as they are).
 fn rename(s: &mut Select, cols: &[Column]) -> Result<()> {
     unknown_options(s, cols)?;
@@ -5147,8 +5172,8 @@ fn rename(s: &mut Select, cols: &[Column]) -> Result<()> {
     let mut out = Vec::new();
     for item in std::mem::take(&mut s.projection) {
         let (o, of) = match &item {
-            SelectItem::Wildcard(o) if o.opt_rename.is_some() => (o, None),
-            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) if o.opt_rename.is_some() => (o, n.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone())),
+            SelectItem::Wildcard(o) if written_out(o) => (o, None),
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) if written_out(o) => (o, n.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone())),
             _ => {
                 out.push(item);
                 continue;
@@ -5168,12 +5193,13 @@ fn rename(s: &mut Select, cols: &[Column]) -> Result<()> {
     Ok(())
 }
 
-/// The items `*` stands for, with what is written after it (EXCLUDE, EXCEPT, REPLACE, RENAME): `cols`, each its name and
-/// what it is, in their order, under their names.
+/// The items `*` stands for, with what is written after it (a pattern, EXCLUDE, EXCEPT, REPLACE, RENAME): `cols`, each its name
+/// and what it is, in their order, under their names.
 fn star(o: &WildcardAdditionalOptions, cols: impl IntoIterator<Item = (String, Expr)>) -> Result<Vec<SelectItem>> {
-    if o.opt_ilike.is_some() || o.opt_alias.is_some() {
+    if o.opt_alias.is_some() {
         bail!(crate::codes::coded("0A000", format!("*{o} isn't supported here; name the columns")));
     }
+    let like = o.opt_ilike.as_ref().map(|i| star_pattern(&i.pattern)).transpose()?;
     let to: HashMap<String, Ident> = match &o.opt_rename {
         Some(RenameSelectItem::Single(r)) => [(r.ident.value.to_lowercase(), r.alias.clone())].into(),
         Some(RenameSelectItem::Multiple(rs)) => rs.iter().map(|r| (r.ident.value.to_lowercase(), r.alias.clone())).collect(),
@@ -5195,11 +5221,13 @@ fn star(o: &WildcardAdditionalOptions, cols: impl IntoIterator<Item = (String, E
         gone.extend(std::iter::once(&e.first_element).chain(&e.additional_elements).map(|i| i.value.to_lowercase()));
     }
     let replaced: HashMap<String, &Expr> = o.opt_replace.iter().flat_map(|r| r.items.iter().map(|i| (i.column_name.value.to_lowercase(), &i.expr))).collect();
-    let kept = cols.into_iter().filter(|(name, _)| !gone.contains(&name.to_lowercase()));
-    Ok(kept.map(|(name, is)| {
+    let kept = cols.into_iter().filter(|(name, _)| !gone.contains(&name.to_lowercase()) && like.as_ref().is_none_or(|(re, held)| re.is_match(name) == *held));
+    let out: Vec<SelectItem> = kept.map(|(name, is)| {
         let key = name.to_lowercase();
         SelectItem::ExprWithAlias { expr: replaced.get(&key).map_or(is, |e| (*e).clone()), alias: to.get(&key).cloned().unwrap_or_else(|| Ident::with_quote('"', name)) }
-    }).collect())
+    }).collect();
+    ensure!(like.is_none() || !out.is_empty(), crate::codes::coded("42703", "a star's pattern matches no column"));
+    Ok(out)
 }
 
 /// The select's aliases its WHERE names (DuckDB lets a WHERE use them): alias → expression,
@@ -6986,6 +7014,9 @@ mod tests {
         assert_eq!(read("SELECT s.* REPLACE (n AS a) FROM u", &[]).unwrap(), r#"SELECT n AS "a", s['b'] AS "b" FROM u"#);
         assert_eq!(read("SELECT s.* RENAME (a AS z) FROM u", &[]).unwrap(), r#"SELECT s['a'] AS z, s['b'] AS "b" FROM u"#);
         assert_eq!(crate::codes::of(&read("SELECT s.* EXCLUDE (nope) FROM u", &[]).unwrap_err()), "42703");
+        assert_eq!(read("SELECT s.* ILIKE 'B%' FROM u", &[]).unwrap(), r#"SELECT s['b'] AS "b" FROM u"#);
+        assert_eq!(read("SELECT s.* ILIKE 'pondra_unlike:^b$' FROM u", &[]).unwrap(), r#"SELECT s['a'] AS "a" FROM u"#);
+        assert_eq!(crate::codes::of(&read("SELECT s.* ILIKE 'z%' FROM u", &[]).unwrap_err()), "42703");
         assert_eq!(read("SELECT n, (l[1]).* EXCLUDE (b), (u).* FROM u", &[col("s", &["a", "b"]), col("s", &["s", "n"])]).unwrap(), r#"SELECT n, (l[1])['a'] AS "a", u.* FROM u"#);
         assert_eq!(crate::codes::of(&read("SELECT (n).* FROM u", &[col("s", &[])]).unwrap_err()), "42809");
         assert!(wanted("SELECT (s).* FROM u") && wanted("SELECT (s).\"a\" FROM u"));
