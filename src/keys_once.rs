@@ -28,6 +28,7 @@ use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::stats::Precision;
+use datafusion::common::utils::normalize_float_zero;
 use datafusion::common::{JoinSide, JoinType, Result, Statistics};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -210,7 +211,8 @@ impl Watch {
         if self.enough == Enough::Two && ids.iter().all(|&key| self.two[key]) {
             return Ok(vec![]); // (every batch but the first few, where keys are few)
         }
-        let column = self.of.evaluate(batch)?.into_array(batch.num_rows())?;
+        // (as a comparison takes a float: -0.0 is 0.0, and a NaN has its place among the others by its bits, as in the row format)
+        let column = normalize_float_zero(&self.of.evaluate(batch)?.into_array(batch.num_rows())?);
         let rows = self.converter.convert_columns(std::slice::from_ref(&column))?;
         let mut taken = vec![];
         for (row, &key) in ids.iter().enumerate() {
@@ -281,7 +283,7 @@ fn apart(join: &HashJoinExec, filter: &JoinFilter, side: JoinSide, schema: &Sche
     // (the types whose values are sorted as they are compared)
     let field = schema.field(index);
     let t = field.data_type();
-    let sorts = t.is_integer() || matches!(t, DataType::Decimal128(..) | DataType::Decimal256(..) | DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) | DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Boolean);
+    let sorts = t.is_integer() || t.is_floating() || matches!(t, DataType::Decimal128(..) | DataType::Decimal256(..) | DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) | DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Boolean);
     if !sorts {
         return None;
     }
@@ -571,7 +573,7 @@ mod tests {
 
     /// One comparison beside the keys answers as the whole join does, and the set keeps what the comparison needs of it: for
     /// each comparison and each way round, EXISTS and NOT EXISTS, over columns of every kind, over `a` with NULLs in the asked
-    /// side's column and over a subset where a key has one value or only NULLs. Not for a float, a cast, two comparisons or a sum.
+    /// side's column and over a subset where a key has one value or only NULLs. Not for a cast, two comparisons or a sum.
     #[tokio::test]
     async fn a_comparison_beside_the_keys_keeps_what_it_needs() {
         let (each, every) = (session(&[]), session(&["keys_once"]));
@@ -582,6 +584,7 @@ mod tests {
             ("a b", "w", "id"),
             ("a b", "c", "c"),
             ("a b", "d", "d"),
+            ("a b", "v", "v"), // (-0.0, 0.0 and NaN among them)
             ("(SELECT g, CASE WHEN id % 3 = 0 THEN NULL ELSE id END AS id FROM a) b", "id", "id"),
             ("(SELECT * FROM a WHERE id <= 150) b", "id", "id"),
         ];
@@ -596,7 +599,7 @@ mod tests {
                 }
             }
         }
-        for cmp in ["b.v <> a.v", "CAST(b.id AS DOUBLE) <> a.id", "b.id > a.id AND b.id < a.w", "b.id + 1 <> a.id"] {
+        for cmp in ["b.v + 1 <> a.v", "CAST(b.id AS DOUBLE) <> a.id", "b.id > a.id AND b.id < a.w", "b.id + 1 <> a.id"] {
             for not in ["", "NOT "] {
                 let sql = format!("SELECT count(*) FROM a WHERE {not}EXISTS (SELECT 1 FROM a b WHERE b.g = a.g AND {cmp})");
                 answers_alike(&each, &every, &sql, None).await;
