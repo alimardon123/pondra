@@ -18,11 +18,12 @@ use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, Time};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning, PlanProperties, RecordBatchStream};
 use futures::{Stream, StreamExt};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 /// A grant's filter on a table's rows, as its reader's scope gives it (`Scope::rows`: the reader's words filled in), and
@@ -153,6 +154,7 @@ pub struct GuardedExec {
     fetch: Option<usize>,
     props: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
+    ran: OnceLock<Arc<dyn ExecutionPlan>>, // the scan as it runs: its files' word lists asked (`word_lists`), which no rule reaches here
 }
 
 impl GuardedExec {
@@ -161,7 +163,7 @@ impl GuardedExec {
         // (its partitions are the scan's, but nothing is said of their rows' order or keys: those are the scan's own)
         let partitions = Partitioning::UnknownPartitioning(inner.output_partitioning().partition_count());
         let props = Arc::new(PlanProperties::new(EquivalenceProperties::new(schema), partitions, inner.pipeline_behavior(), inner.boundedness()));
-        Ok(GuardedExec { table, told, inner, filter, kept, fetch, props, metrics: ExecutionPlanMetricsSet::new() })
+        Ok(GuardedExec { table, told, inner, filter, kept, fetch, props, metrics: ExecutionPlanMetricsSet::new(), ran: OnceLock::new() })
     }
 }
 
@@ -202,8 +204,15 @@ impl ExecutionPlan for GuardedExec {
     }
 
     fn execute(&self, partition: usize, task: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        let ran = match self.ran.get() {
+            Some(ran) => ran.clone(),
+            None => {
+                let ran = crate::word_lists::WordLists::in_step().optimize(self.inner.clone(), task.session_config().options())?;
+                self.ran.get_or_init(|| ran).clone()
+            }
+        };
         Ok(Box::pin(Shown {
-            input: self.inner.execute(partition, task)?,
+            input: ran.execute(partition, task)?,
             filter: self.filter.clone(),
             kept: self.kept.clone(),
             table: self.table.clone(),
@@ -272,6 +281,15 @@ impl Stream for Shown {
 
 impl RecordBatchStream for Shown {
     fn schema(&self) -> SchemaRef { self.schema.clone() }
+}
+
+/// What the guarded scans in `plan` ran, with their numbers, which their reader is never shown.
+#[cfg(test)]
+pub(crate) fn ran_inside(plan: &Arc<dyn ExecutionPlan>) -> String {
+    match plan.downcast_ref::<GuardedExec>() {
+        Some(g) => g.ran.get().map_or(String::new(), |ran| datafusion::physical_plan::display::DisplayableExecutionPlan::with_metrics(ran.as_ref()).indent(true).to_string()),
+        None => plan.children().into_iter().map(ran_inside).collect(),
+    }
 }
 
 #[cfg(test)]
