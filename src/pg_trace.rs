@@ -26,10 +26,7 @@ pub(crate) const JSON_MAKERS: &[&str] = &["to_json", "to_jsonb", "row_to_json", 
     "jsonb_build_array", "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg"];
 
 /// Whether `sql` calls a JSON maker (`JSON_MAKERS`), as a name followed by `(`. Only a statement with one has its arguments traced.
-pub(crate) fn makes_json(sql: &str) -> bool {
-    static CALL: crate::text::Look = crate::text::Look::new(JSON_MAKERS, || regex::Regex::new(&format!(r"(?i)\b(?:{})\s*\(", JSON_MAKERS.join("|"))).expect("a regex"));
-    CALL.is_match(sql)
-}
+pub(crate) fn makes_json(sql: &str) -> bool { crate::text::calls_any(sql, |name| JSON_MAKERS.contains(&name)) }
 
 /// What a maker's argument is, for the JSON it writes. A whole row is `Row`, a JSON value `Json` (wrapped as its type prints
 /// it), anything else `Value`. An aggregate's elements are written by it: `json` and `row` elements are JSON text already.

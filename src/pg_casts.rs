@@ -588,8 +588,8 @@ fn names_a_type_with(sql: &str, first_looks: bool) -> bool {
     // (a set function, `set_names`: one in a FROM that reads a column is LATERAL's, `lateral::functions`; JSON's give a
     // document's rows and a text's its parts, `pg_json_sets::sets`; Postgres's `pg_options_to_table` and `pg_partition_tree` are the FROM calls
     // `from_calls` writes)
-    static SET_FUNCTION: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(&format!(r"(?i)\b(?:{})\s*\(", set_names().join("|"))).expect("a regex"));
-    if SET_FUNCTION.is_match(code) || makes_json(code) {
+    static SET_FUNCTIONS: LazyLock<std::collections::HashSet<&str>> = LazyLock::new(|| set_names().into_iter().collect());
+    if crate::text::calls_any(code, |name| SET_FUNCTIONS.contains(name)) || makes_json(code) {
         return true;
     }
     // (`||` merges two jsonb documents: a statement with one is read when it may name a table or JSON, since a
