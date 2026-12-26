@@ -11,7 +11,7 @@
 //! (`null_test`), and DuckDB's `s.trim()` (`dot_call`).
 use crate::sorts::Sorts;
 use crate::passes::{Hook, Parse};
-use datafusion::sql::sqlparser::ast::{AccessExpr, Expr, ObjectName, Statement};
+use datafusion::sql::sqlparser::ast::{Expr, ObjectName, Statement};
 use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect, PostgreSqlDialect, Precedence};
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
@@ -345,7 +345,7 @@ impl Dialect for Fallback {
                 return Some(read);
             }
         }
-        literal(parser)
+        literal(parser).or_else(|| dot_call(parser))
     }
 
     fn get_next_precedence(&self, parser: &Parser) -> Option<Result<u8, ParserError>> {
@@ -399,7 +399,7 @@ impl Dialect for Generic {
     // (Postgres's `(s).*`, a STRUCT's fields: `friendly::value_fields`)
     fn supports_select_expr_star(&self) -> bool { true }
 
-    fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> { literal(parser) }
+    fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> { literal(parser).or_else(|| dot_call(parser)) }
 
     fn get_next_precedence(&self, parser: &Parser) -> Option<Result<u8, ParserError>> { infix_next(parser) }
 
@@ -410,53 +410,33 @@ impl Dialect for Generic {
     generic_methods!();
 }
 
-/// What both dialects read behind an expression that GenericDialect doesn't (`null_test`, `dot_call`), at its precedence.
-fn infix_next(p: &Parser) -> Option<Result<u8, ParserError>> {
-    match &p.peek_token_ref().token {
-        Token::Word(_) => null_test(p).map(|(at, _)| Ok(at)),
-        Token::LParen if dot_call(p) => Some(Ok(GenericDialect {}.prec_value(Precedence::Period))),
-        _ => None,
-    }
-}
+/// What both dialects read behind an expression that GenericDialect doesn't (`null_test`), at its precedence.
+fn infix_next(p: &Parser) -> Option<Result<u8, ParserError>> { null_test(p).map(|(at, _)| Ok(at)) }
 
 fn infix_read(p: &mut Parser, x: &Expr) -> Option<Result<Expr, ParserError>> {
-    if p.peek_token_ref().token == Token::LParen {
-        return if dot_call(p) { dot_called(p, x) } else { None };
-    }
     let (_, null) = null_test(p)?;
     p.next_token();
     let x = Box::new(x.clone());
     Some(Ok(if null { Expr::IsNull(x) } else { Expr::IsNotNull(x) }))
 }
 
-/// Whether the `(` at `p`'s place calls a function sqlparser reads in a grammar of its own (`trim(BOTH …)`), behind a dot:
-/// DuckDB's `s.trim()`, `s.substr(1, 2)`, of which GenericDialect reads the name alone.
-fn dot_call(p: &Parser) -> bool {
+/// A call behind a dot of a function that sqlparser reads in a grammar of its own (`trim(BOTH …)`): DuckDB's `s.trim()` and
+/// `s.substr(1, 2)`, whose first argument is what stands before the dot, read as any function's call is. GenericDialect
+/// refused the first, and took the second's arguments for a text and a place in it.
+fn dot_call(p: &mut Parser) -> Option<Result<Expr, ParserError>> {
     use Keyword::{CEIL, FLOOR, OVERLAY, SUBSTR, SUBSTRING, TRIM};
-    if !matches!(&p.get_current_token().token, Token::Word(w) if matches!(w.keyword, CEIL | FLOOR | OVERLAY | SUBSTR | SUBSTRING | TRIM)) {
-        return false;
+    let [name, open] = p.peek_tokens_ref::<2>();
+    let Token::Word(w) = &name.token else { return None };
+    if !matches!(w.keyword, CEIL | FLOOR | OVERLAY | SUBSTR | SUBSTRING | TRIM) || open.token != Token::LParen {
+        return None;
     }
-    let before = (0..p.index() - 1).rev().map(|i| &p.token_at(i).token).find(|t| !matches!(t, Token::Whitespace(_)));
-    before == Some(&Token::Period)
-}
-
-/// `x`, whose last name is a function's, called with the arguments at `p`'s place, and what follows that call.
-fn dot_called(p: &mut Parser, x: &Expr) -> Option<Result<Expr, ParserError>> {
-    let call = match x.clone() {
-        Expr::CompoundIdentifier(parts) => p.parse_function(ObjectName::from(parts)),
-        Expr::CompoundFieldAccess { root, mut access_chain } => {
-            let Some(AccessExpr::Dot(Expr::Identifier(name))) = access_chain.pop() else { return None };
-            p.parse_function(ObjectName::from(vec![name])).map(|f| {
-                access_chain.push(AccessExpr::Dot(f));
-                Expr::CompoundFieldAccess { root, access_chain }
-            })
-        }
-        _ => return None,
-    };
-    Some(call.and_then(|x| match x {
-        Expr::CompoundFieldAccess { root, access_chain } => p.parse_compound_expr(*root, access_chain),
-        x => p.parse_compound_expr(x, vec![]),
-    }))
+    let name = w.to_ident(name.span);
+    let before = (0..p.index()).rev().map(|i| &p.token_at(i).token).find(|t| !matches!(t, Token::Whitespace(_)));
+    if before != Some(&Token::Period) {
+        return None;
+    }
+    p.next_token();
+    Some(p.parse_function(ObjectName::from(vec![name])))
 }
 
 /// Postgres's and DuckDB's `x ISNULL` and `x NOTNULL` at `p`'s place behind an expression: at which precedence, IS's own, and

@@ -2152,6 +2152,7 @@ mod tests {
         let arm = regex::Regex::new(r#"(?m)^        \(((?:"[a-z_0-9]+"\s*\|\s*)*"[a-z_0-9]+")\s*,"#).unwrap();
         let word = regex::Regex::new(r#""([a-z_0-9]+)""#).unwrap();
         let mut taken: Vec<&str> = arm.captures_iter(body).flat_map(|c| word.captures_iter(c.get(1).unwrap().as_str()).map(|w| w.get(1).unwrap().as_str()).collect::<Vec<_>>()).collect();
+        taken.extend(UNITS.iter().map(|(_, name, _)| *name).filter(|n| !n.is_empty())); // (`to_days(n)`, of one arm's guard)
         taken.sort_unstable();
         taken.dedup();
         let mut listed = NAMES.to_vec();
