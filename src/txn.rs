@@ -1390,6 +1390,26 @@ pub fn own_in(lake: &Lake, name: &str) -> Option<Option<Arc<TableMeta>>> {
     .flatten()
 }
 
+/// `all`, the indexes that `lake` has, as this session's open transaction has them: none on a table it dropped, those on one it
+/// renamed under its new name, and the ones it made, which are its own until COMMIT (`KeptIndex`).
+pub(crate) fn indexes_in(lake: &Lake, all: &mut Vec<(String, crate::index::Index)>) {
+    if unowned() {
+        return;
+    }
+    with_txn(|t| {
+        if !t.lake.upgrade().is_some_and(|l| std::ptr::eq(&*l, lake)) {
+            return;
+        }
+        all.retain(|(_, i)| !t.kept.dropped.iter().any(|d| d.name == i.table));
+        for (_, i) in all.iter_mut() {
+            if let Some(r) = t.kept.renamed.iter().find(|r| !r.made && r.from == i.table) {
+                i.table = r.to.clone();
+            }
+        }
+        all.extend(t.kept.indexes.iter().map(|k| (crate::index::key(&k.name), k.index.clone())));
+    });
+}
+
 /// The tables this session's open transaction made or altered in `lake` (its own entries), and the ones it dropped and didn't
 /// make again (`own_in`), for a statement that reads or lists every table (`query::session_reading`, `pg_catalog`). Empty
 /// outside a transaction and under `at_once`.

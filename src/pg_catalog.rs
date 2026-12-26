@@ -951,9 +951,9 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
     let functions = routines.iter().filter(|(_, schema, ..)| public(schema)).map(|(_, _, name, _)| name.clone());
     let whole = texts.then(|| crate::path::Whole::new(lake, &visible, functions, types.iter().filter(|t| public(&t.schema)).map(|t| t.name.clone()), scope)).flatten();
     let mut indexes = vec![];
-    for (k, mut i) in lake.cat.scan::<crate::index::Index>("ix/", "ix0").await? {
+    for (k, mut i) in crate::index::every(lake).await? {
         let Some(r) = rels.iter().find(|r| r.oid == oid("r", &i.table)) else { continue };
-        let meta = lake.cat.meta(&crate::store::table_key(&i.table)).await?;
+        let meta = crate::write::entry_as_read(lake, None, &i.table).await?;
         if hidden.get(&r.oid).is_some_and(|gone| i.names_hidden(meta.as_deref(), |c| gone.iter().any(|g| g == c))) {
             continue; // (its definition would name a column its reader may not read, 11-09 audit M2)
         }

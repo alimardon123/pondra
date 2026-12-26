@@ -4214,11 +4214,12 @@ async fn truncate_each(app: &crate::app::App, tables: Vec<String>, how: Emptied,
 async fn those_there(app: &crate::app::App, tables: Vec<String>) -> Result<Vec<String>> {
     let mut out = vec![];
     for t in tables {
-        let gone = Stmt::Delete(t.clone(), None);
-        let (other, name) = crate::ddl::resolve(&app.lake, &t).await?;
-        let lake = other.as_deref().unwrap_or(&app.lake);
-        // (a view is there too: its DELETE says that it is no table)
-        let there = crate::temp::own(&gone) || entry_as_read(&app.lake, other.as_deref(), &name).await?.is_some() || lake.cat.get_raw(&crate::ddl::query_key(&name)).await?.is_some();
+        let there = schema_there(&app.lake, &t).await? && {
+            let (other, name) = crate::ddl::resolve(&app.lake, &t).await?;
+            let lake = other.as_deref().unwrap_or(&app.lake);
+            // (a view is there too: its DELETE says that it is no table)
+            crate::temp::own(&Stmt::Delete(t.clone(), None)) || entry_as_read(&app.lake, other.as_deref(), &name).await?.is_some() || lake.cat.get_raw(&crate::ddl::query_key(&name)).await?.is_some()
+        };
         match there {
             true => out.push(t),
             false => crate::routines::heard(crate::answer::Notice::notice(format!("table \"{t}\" does not exist, skipping"))),
@@ -4427,7 +4428,59 @@ async fn analyzed_view(lake: &Lake, sql: String, scope: &crate::rights::Scope) -
     Ok(state.analyzer().execute_and_check(plan, state.config_options(), |_, _| {})?)
 }
 
+/// What `d` names that needn't be there: a `DROP … IF EXISTS`'s, or an ALTER's of an index or a sequence. (A table's or a view's is passed
+/// over before it is read: `routines::skipped`.)
+fn may_be_gone(d: &crate::ddl::Ddl) -> &[String] {
+    use crate::{ddl::Ddl, index::Change as Index, seq::Change as Seq, types::Change as Type};
+    match d {
+        Ddl::DropTable { name, if_exists: true, .. }
+        | Ddl::DropView { name, if_exists: true }
+        | Ddl::Index(Index::Rename { name, if_exists: true, .. })
+        | Ddl::Sequence(Seq::Alter { name, if_exists: true, .. } | Seq::Own { name, if_exists: true, .. }) => std::slice::from_ref(name),
+        Ddl::Index(Index::Drop { names, if_exists: true }) | Ddl::Sequence(Seq::Drop { names, if_exists: true }) | Ddl::Type(Type::Drop { names, if_exists: true }) => names,
+        _ => &[],
+    }
+}
+
+/// `stmt` without the names of `may_be_gone` in a schema that isn't there: nothing of them is, as in Postgres, and its notice says so.
+/// None: it has no other. A node that follows its leader looks again once it has what the leader committed.
+async fn in_schemas_there(app: &crate::app::App, mut stmt: Stmt) -> Result<Option<Stmt>> {
+    use crate::{ddl::Ddl, index::Change as Index, seq::Change as Seq, types::Change as Type};
+    let Stmt::Ddl(ds) = &mut stmt else { return Ok(Some(stmt)) };
+    let mut gone = std::collections::BTreeSet::new();
+    for n in ds.iter().flat_map(may_be_gone).filter(|n| n.contains('.')) {
+        if !schema_there(&app.lake, n).await? && {
+            seen_here(app).await;
+            !schema_there(&app.lake, n).await?
+        } {
+            gone.insert(n.clone());
+        }
+    }
+    if gone.is_empty() {
+        return Ok(Some(stmt));
+    }
+    for n in &gone {
+        crate::routines::heard(crate::answer::Notice::notice(format!("schema \"{}\" does not exist, skipping", n.rsplit('.').nth(1).unwrap_or(n))));
+    }
+    ds.retain(|d| may_be_gone(d).is_empty() || may_be_gone(d).iter().any(|n| !gone.contains(n)));
+    for d in ds.iter_mut() {
+        if let Ddl::Index(Index::Drop { names, .. }) | Ddl::Sequence(Seq::Drop { names, .. }) | Ddl::Type(Type::Drop { names, .. }) = d {
+            names.retain(|n| !gone.contains(n));
+        }
+    }
+    Ok((!ds.is_empty()).then_some(stmt))
+}
+
+/// Is the schema, or the attached lake, of `name` there?
+async fn schema_there(lake: &Lake, name: &str) -> Result<bool> {
+    match crate::ddl::resolve(lake, name).await {
+        Err(e) if crate::codes::of(&e) == "3F000" => Ok(false),
+        found => found.map(|_| true),
+    }
+}
+
 async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+    let Some(stmt) = in_schemas_there(app, stmt).await? else { return Ok(j!({"exists": false})) };
     identity(&app.lake, &stmt).await?; // (every SQL write's identity, before the DDL and transaction splits: autocommit and transactions both meet it)
     let stmt = constants_told(&app.lake, stmt, by).await?;
     let stmt = entry_alone(app, stmt, job.as_deref()).await?; // (an ALTER of a type the entry carries alone is a DDL, kept by a transaction as one)
