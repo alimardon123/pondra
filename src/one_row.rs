@@ -198,34 +198,41 @@ fn equals(by: &Expr) -> impl Iterator<Item = Asked<'_>> {
 /// What `l = r` says of each side that is a column.
 fn equal<'a>(l: &'a Expr, r: &'a Expr) -> impl Iterator<Item = Asked<'a>> { [(l, r), (r, l)].into_iter().filter_map(|(c, v)| Some((c.try_as_col()?.clone(), v))) }
 
+/// A relation that WHEREs and joins read, and the `=`s that choose its rows.
+struct Read<'a> {
+    relation: &'a LogicalPlan,
+    asked: Vec<Asked<'a>>,
+    /// Those (by their places) of the side that each outer join it is on the other side of keeps.
+    after: Vec<std::ops::Range<usize>>,
+}
+
 /// Whether WHEREs and joins give at most one row: each relation under them gives one, or is asked for one by its key, with
 /// what is no column's (a constant, the outer row's) or a column's of a relation found so already: `FROM orders o JOIN
-/// customers c ON c.id = o.customer WHERE o.id = 7`.
+/// customers c ON c.id = o.customer WHERE o.id = 7`. One that an outer join fills with NULLs is found only once all it keeps
+/// is: whether its row is there goes by the row beside it, so a value of it isn't one before that (`FROM l LEFT JOIN r ON r.id = 5
+/// AND l.flag WHERE l.id = coalesce(r.x, 7)`).
 fn found(plan: &LogicalPlan) -> bool {
-    let mut left = vec![];
-    if !relations(plan, vec![], &mut left) {
+    let mut all = vec![];
+    if !relations(plan, vec![], &mut all) {
         return false;
     }
+    let mut is = vec![false; all.len()];
     let mut told: Vec<&DFSchemaRef> = vec![];
-    loop {
-        let before = left.len();
-        left.retain(|(relation, asked)| {
-            let one = by_key(relation, asked.clone(), &told) || !matches!(relation, LogicalPlan::Join(_)) && single(relation);
-            if one {
-                told.push(relation.schema());
-            }
-            !one
+    while is.contains(&false) {
+        let next = all.iter().enumerate().position(|(i, Read { relation, asked, after })| {
+            !is[i] && after.iter().cloned().flatten().all(|k| is[k]) && (by_key(relation, asked.clone(), &told) || !matches!(relation, LogicalPlan::Join(_)) && single(relation))
         });
-        if left.is_empty() || left.len() == before {
-            return left.is_empty();
-        }
+        let Some(i) = next else { return false };
+        is[i] = true;
+        told.push(all[i].relation.schema());
     }
+    true
 }
 
 /// Puts in `out` each relation that `plan`, WHEREs and joins of them, reads, with the `=`s that choose its rows: those of
 /// `asked`, which are `plan`'s own, and of what is over it there. False where a join may give a relation's row more than once
 /// whatever the `=`s.
-fn relations<'a>(plan: &'a LogicalPlan, mut asked: Vec<Asked<'a>>, out: &mut Vec<(&'a LogicalPlan, Vec<Asked<'a>>)>) -> bool {
+fn relations<'a>(plan: &'a LogicalPlan, mut asked: Vec<Asked<'a>>, out: &mut Vec<Read<'a>>) -> bool {
     match plan {
         LogicalPlan::Filter(f) => {
             asked.extend(equals(&f.predicate));
@@ -233,17 +240,25 @@ fn relations<'a>(plan: &'a LogicalPlan, mut asked: Vec<Asked<'a>>, out: &mut Vec
         }
         LogicalPlan::Join(j) if crate::pushed::lateral(&j.right).is_none() => {
             let on = || j.on.iter().flat_map(|(l, r)| equal(l, r)).chain(j.filter.iter().flat_map(equals)).chain(asked.iter().cloned()).collect::<Vec<_>>();
-            // (a LEFT JOIN's ON chooses the right side's rows alone)
-            match j.join_type {
-                JoinType::Inner => relations(&j.left, on(), out) && relations(&j.right, on(), out),
-                JoinType::Left => relations(&j.right, on(), out) && relations(&j.left, asked, out),
-                JoinType::Right => relations(&j.left, on(), out) && relations(&j.right, asked, out),
-                JoinType::LeftSemi | JoinType::LeftAnti => relations(&j.left, asked, out),
-                _ => false,
+            let (kept, filled) = match j.join_type {
+                JoinType::Inner => return relations(&j.left, on(), out) && relations(&j.right, on(), out),
+                JoinType::LeftSemi | JoinType::LeftAnti => return relations(&j.left, asked, out),
+                JoinType::Left => (&j.left, &j.right),
+                JoinType::Right => (&j.right, &j.left),
+                _ => return false,
+            };
+            // (its ON chooses the filled side's rows alone)
+            let (on, from) = (on(), out.len());
+            if !relations(kept, asked, out) {
+                return false;
             }
+            let to = out.len();
+            let both = relations(filled, on, out);
+            out[to..].iter_mut().for_each(|r| r.after.push(from..to));
+            both
         }
-        plan => {
-            out.push((plan, asked));
+        relation => {
+            out.push(Read { relation, asked, after: vec![] });
             true
         }
     }
