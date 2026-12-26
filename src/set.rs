@@ -1716,6 +1716,9 @@ mod tests {
             assert!(c == "55P02" && why.contains("is the node's, not a session's: start the node with") && why.contains(how), "{why}");
             assert_eq!(code(n, "default").map(|c| c.0), Some("55P02"), "whatever the value");
         }
+        // (a join of DataFusion's that loses an outer join's rows: `planner_options.slt`)
+        assert_eq!(code("datafusion.optimizer.enable_piecewise_merge_join", "true").map(|c| c.0), Some("0A000"));
+        assert_eq!(code("datafusion.optimizer.enable_piecewise_merge_join", "false").map(|c| c.0), None);
         let (c, why) = code("Cache_MB", "512").expect("a name a setting had");
         assert!(c == "42704" && why == "cache_mb is now memory_cache_mb: a setting's old name is refused, not read", "{why}");
         for (n, v, what) in [("statement_timeout", "soon", "a number and its unit"), ("lock_timeout", "-1", "a number and its unit"), ("idle_in_transaction_session_timeout", "a while", "a number and its unit"), ("idle_session_timeout", "soon", "a number and its unit"), ("default_transaction_read_only", "maybe", "on or off")] {
