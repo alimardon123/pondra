@@ -190,6 +190,9 @@ Two clauses decide how a table's files are written, and they combine with a key.
 <Ways sql={`CREATE TABLE events (id BIGINT, user VARCHAR, amount DOUBLE, ts TIMESTAMP)
   PARTITION BY day(ts) CLUSTER BY (user);`} />
 
+A filter on a time cut to its day or month skips files as a range of the time does:
+`date_trunc('month', ts) = '2026-04-01'`, `CAST(ts AS DATE) = '2026-04-09'`, `year(ts) = 2026`.
+
 Both can change later, for the files written from then on (see `ALTER TABLE` below); a keyed table's
 `PARTITION BY` can't.
 
