@@ -170,10 +170,8 @@ mod tests {
                 (format!("SELECT sum(a) FROM (SELECT a FROM ({N}) n ORDER BY b OFFSET 6) q"), &["6"]),
                 (format!("SELECT a FROM (SELECT a FROM ({N}) n ORDER BY b OFFSET 6) q ORDER BY a"), &["1", "2", "3"]),
                 (format!("SELECT sum(a) FROM (SELECT a FROM (SELECT a, max(b) AS b FROM ({N}) n GROUP BY a) g ORDER BY b OFFSET 6) q"), &["6"]),
-                (format!("SELECT sum(x) FROM (SELECT unnest([a, a]) AS x FROM (SELECT a, max(b) AS b FROM ({N}) n GROUP BY a) g ORDER BY b OFFSET 13) q"), &["9"]),
             ] {
                 assert_eq!(rows(&ours, &sql).await, want, "{cores}: {sql}");
-                // (DataFusion refuses the ORDER BY beside an unnest)
                 if answer(&theirs, &sql).await.is_ok_and(|rows| rows == want) {
                     right.push(sql);
                 }

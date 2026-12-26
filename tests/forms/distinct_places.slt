@@ -187,8 +187,8 @@ SELECT DISTINCT ON (3) COLUMNS('a|b'), c FROM dp ORDER BY 3 DESC, 1 LIMIT 2
 query II
 SELECT DISTINCT ON (count(*)) a, count(*) FROM dp GROUP BY a ORDER BY count(*), 1
 ----
-1 2
 NULL 1
+1 2
 
 statement ok
 CREATE TABLE dr (a INT, b INT, c TEXT)
