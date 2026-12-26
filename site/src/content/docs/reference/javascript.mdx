@@ -194,7 +194,7 @@ Read a missing key as `null`: `row.x ?? null`. This client doesn't put the nulls
 
 | Method | Returns |
 |---|---|
-| `await db.append(table, rows)` | appends an array of objects exactly once: a retry after a lost answer is recognised and not applied twice. A `BigInt` is sent in full; NaN and the infinities are refused. Answers with `{ seg, duplicate, conflict, row, ms, block }`, as the [Python client](/pondra/reference/python/#writing-rows) explains them. A node that is down, or turns the request away before running it, hands the append to the next node, for up to `retrySecs`. Any other refusal, such as `23514` for a CHECK, is thrown at once. Appends started together (`Promise.all`) each have a name of their own while under way (`db.producer`, then `~2`, `~3`…) |
+| `await db.append(table, rows)` | appends an array of objects exactly once: a retry after a lost answer is recognised and not applied twice. A `BigInt` is sent in full, and a `Date`, bytes (a `Uint8Array`), NaN and the infinities go in as they are. Answers with `{ seg, duplicate, conflict, row, ms, block }`, as the [Python client](/pondra/reference/python/#writing-rows) explains them. A node that is down, or turns the request away before running it, hands the append to the next node, for up to `retrySecs`. Any other refusal, such as `23514` for a CHECK, is thrown at once. Appends started together (`Promise.all`) each have a name of their own while under way (`db.producer`, then `~2`, `~3`…) |
 | `await db.lookup(table, key)` | the current row of one key of a keyed table, or `null` |
 
 The other writes of rows are SQL: `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY`.
