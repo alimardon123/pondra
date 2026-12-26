@@ -305,9 +305,9 @@ fn own_rows(mut rows: SendableRecordBatchStream) -> SendableRecordBatchStream {
 /// Returns whether anything changed.
 const MERGE_BYTES: u64 = 256 << 20; // input a merge job takes at most
 
-/// Has a table's tidying fallen behind its writes (R1)? Small files past twice a merge's width (8), or as many generations of
-/// a keyed table's files: then its merges and compactions aren't held back by the pacer (`pace`), so they keep up.
-fn behind(small: usize, generations: usize) -> bool { small >= 16 || generations >= 16 }
+/// Has a table's tidying fallen behind its writes (R1)? Small files of one size (`class`) past twice a merge's width (8), or as
+/// many generations of a keyed table's files: then its merges and compactions aren't held back by the pacer (`pace`), so they keep up.
+fn behind(alike: usize, generations: usize) -> bool { alike >= 16 || generations >= 16 }
 
 /// `now_anyway` (`CHECKPOINT`): a keyed table that publishes is compacted whatever it holds, so
 /// other engines see its rows as they are now.
@@ -447,9 +447,20 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, nodes: &[String], me:
     let small: Vec<DataFile> = meta.files.iter().filter(|f| f.bytes < 64 << 20 && f.rows < 4_000_000).cloned().collect();
     let generations = meta.files.iter().map(|f| f.ord).collect::<std::collections::BTreeSet<_>>().len();
     let stale = now_anyway && !meta.publish.is_empty() && (generations > 1 || meta.files.iter().any(|f| !f.whole)) || !meta.key.is_empty() && !older.is_empty();
+    // Small files of one partition merge together (so each file keeps one): 8 of about one
+    // size at a time (`class`), and all of them before they're sealed (manifests never change,
+    // so they'd stay small).
+    let sealing: std::collections::HashSet<&str> = crate::manifest::to_seal(meta).iter().map(|f| f.path.as_str()).collect();
+    // (and of one spec: a merge of files split by an earlier one writes them under the table's own, `run`)
+    let mut alike: BTreeMap<(u32, &str, bool, u32), Vec<DataFile>> = BTreeMap::new();
+    small.iter().for_each(|f| {
+        let sealing = sealing.contains(f.path.as_str());
+        alike.entry((f.spec, f.part.as_str(), sealing, if sealing { 0 } else { class(f.bytes) })).or_default().push(f.clone())
+    });
+    let behind = behind(alike.values().map(Vec::len).max().unwrap_or(0), generations);
     // (its merges and compactions wait out the pacer's rest while the node's foreground runs, unless it fell behind or the
     // work is asked for now: `pace`, R1)
-    if !now_anyway && !checking && !stale && !lake.node.pacer.due() && !behind(small.len(), generations) {
+    if !now_anyway && !checking && !stale && !lake.node.pacer.due() && !behind {
         return Ok(None);
     }
     let (shape, was) = (Swap::shape(meta), meta.shadows);
@@ -473,17 +484,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, nodes: &[String], me:
     if !meta.key.is_empty() || !(small.len() >= 2 || meta.files.iter().any(mostly_deleted) || !older.is_empty()) {
         return Ok(None);
     }
-    // Small files of one partition merge together (so each file keeps one): 8 of about one
-    // size at a time (`class`), and all of them before they're sealed (manifests never change,
-    // so they'd stay small).
-    let sealing: std::collections::HashSet<&str> = crate::manifest::to_seal(meta).iter().map(|f| f.path.as_str()).collect();
-    // (and of one spec: a merge of files split by an earlier one writes them under the table's own, `run`)
-    let mut by_part: BTreeMap<(u32, &str, bool, u32), Vec<DataFile>> = BTreeMap::new();
-    small.iter().for_each(|f| {
-        let sealing = sealing.contains(f.path.as_str());
-        by_part.entry((f.spec, f.part.as_str(), sealing, if sealing { 0 } else { class(f.bytes) })).or_default().push(f.clone())
-    });
-    let mut groups: Vec<Vec<DataFile>> = by_part.into_iter().flat_map(|((_, _, sealing, _), g)| {
+    let mut groups: Vec<Vec<DataFile>> = alike.into_iter().flat_map(|((_, _, sealing, _), g)| {
         let (least, most) = if sealing { (2, 32) } else { (8, 8) };
         if g.len() < least {
             return vec![];
@@ -511,7 +512,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, nodes: &[String], me:
     let jobs: Vec<Job> = groups.iter().map(|g| Job::new(table, meta, Kind::Merge { files: g.clone() })).collect();
     // (one after another on a node, each with the row group it reads and the one it writes, unless its caller or the table's
     // writes wait for them: nobody waits for a round's, and beside a load two held an eighth of its memory, ADR-117)
-    let a_node = if now_anyway || checking || behind(small.len(), generations) { usize::MAX } else { 1 };
+    let a_node = if now_anyway || checking || behind { usize::MAX } else { 1 };
     let came = crate::pace::slice(&lake.node, "merge", deal_in_turn(lake, jobs, nodes, me, a_node)).await?;
     Ok(Some(Swap { gone: groups.concat(), came, history: vec![], shape, shadows: was }))
 }
@@ -1083,11 +1084,12 @@ fn run(files: &[DataFile]) -> Vec<DataFile> {
     by_age.into_iter().filter(|f| f.ord >= from).collect()
 }
 
-/// A small file's size class, each 4× the last (under 4 MB, under 16, under 64). A merge's file
-/// moves up a class, so it waits for others of its size instead of being merged again with every
-/// new one: merging the newest files into everything before them rewrote a streamed table every
-/// minute or so, and every query read it cold from Parquet until the hot columns had it again.
-fn class(bytes: u64) -> u32 { (bytes >> 20).max(1).ilog2() / 2 }
+/// A small file's size class, each 8× the last (under 128 KB, 1 MB, 8 MB, 64 MB), as many as a merge takes files. So a merge's
+/// file moves up a class, and waits for others of its size instead of being merged again with every new one: merging the newest
+/// files into everything before them rewrote a streamed table every minute or so, and every query read it cold from Parquet until
+/// the hot columns had it again. (With one class for all under 4 MB, a table given 1,000 rows a second wrote its last 2 MB again
+/// every 7 seconds.)
+fn class(bytes: u64) -> u32 { (bytes >> 14).max(1).ilog2() / 3 }
 
 /// Swap `old` files for `new` ones; the old ones are deleted after the retention period.
 fn replace(meta: &mut TableMeta, old: &[DataFile], new: Vec<DataFile>) {
@@ -3681,6 +3683,30 @@ mod tests {
         Ok(())
     }
 
+
+    /// A stream of small files is written again a few times in all, each merge's file waiting for others of its size (`class`),
+    /// and few of them stay: 5,000 of 20 KB, 100 MB in all.
+    #[test]
+    fn a_stream_of_small_files_is_written_again_a_few_times() {
+        let (mut files, mut written, mut most) = (BTreeMap::<u32, Vec<u64>>::new(), 0, 0);
+        for _ in 0..5_000 {
+            let mut new = 20 << 10;
+            while new < 64 << 20 {
+                let alike = files.entry(class(new)).or_default();
+                alike.push(new);
+                if alike.len() < 8 {
+                    break;
+                }
+                new = std::mem::take(alike).iter().sum();
+                written += new;
+            }
+            most = most.max(files.values().map(Vec::len).sum());
+        }
+        assert!(written <= 5 * 5_000 * (20 << 10) && most <= 28, "{written} bytes written again, {most} files at once");
+        for bytes in [16 << 10, 100 << 10, 128 << 10, 1 << 20, 7 << 20] {
+            assert!(class(8 * bytes) > class(bytes), "eight files of {bytes} bytes make one of a larger size");
+        }
+    }
 
     /// A fold lands on an entry that is as it read it (`folds_as`), whatever a merge, a purge, a bulk write or a commit's
     /// stamps wrote there meanwhile; a change to anything else, or to its mark, has it folded again. A keyed table's

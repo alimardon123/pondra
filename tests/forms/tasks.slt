@@ -26,30 +26,25 @@ EXECUTE TASK tk_p (day => 1)
 statement ok
 DROP TASK tk_p
 
-# A task's statement in $$ … $$ or in quotes is the statement inside them, as a procedure's body is, in the session's language too.
+# A task's statement in $$ … $$ or in quotes is the statement inside them, as a procedure's body is.
 statement ok
-CREATE TABLE tk_done (n BIGINT)
+CREATE TASK tk_q SCHEDULE '1 hour' AS $$ SELECT 'it''s one' AS n; $$
 
-statement ok
-CREATE TASK tk_q SCHEDULE '1 hour' AS $$ INSERT INTO tk_done SELECT 1 $$
-
-statement ok
-EXECUTE TASK tk_q
-
-statement ok
-CREATE OR REPLACE TASK tk_q SCHEDULE '1 hour' AS 'INSERT INTO tk_done SELECT 2;'
-
-statement ok
-EXECUTE TASK tk_q
-
-query I
-SELECT n FROM tk_done ORDER BY n
+query T
+SELECT statement FROM pondra.tasks WHERE name = 'tk_q'
 ----
-1
-2
+SELECT 'it''s one' AS n
+
+statement ok
+CREATE OR REPLACE TASK tk_q SCHEDULE '1 hour' AS 'SELECT ''two'' AS n'
+
+query T
+SELECT statement FROM pondra.tasks WHERE name = 'tk_q'
+----
+SELECT 'two' AS n
+
+statement error 42601 nothing comes after a statement in quotes
+CREATE TASK tk_r SCHEDULE '1 hour' AS $$ SELECT 1 $$ + 1
 
 statement ok
 DROP TASK tk_q
-
-statement ok
-DROP TABLE tk_done

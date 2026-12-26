@@ -3807,6 +3807,14 @@ async fn a_spread_querys_subquery_leaves_its_share_hot_on_every_member_too() {
                 }
             }
         };
+        // (the loads run on threads of their own, which the sim's clock doesn't wait for: ten of its seconds went by in the moment
+        // that a busy machine left them none, 12-26)
+        let real = |all: bool| {
+            if !all {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            all
+        };
         // (t's shares hot first, by the query without its subquery: what each member holds of t alone)
         run("SELECT a.v, count(*) AS n FROM t a JOIN t b ON a.k = b.k + 1 GROUP BY a.v ORDER BY a.v").await;
         c.until("every member holds its share of t hot", Duration::from_secs(10), || async {
@@ -3814,7 +3822,7 @@ async fn a_spread_querys_subquery_leaves_its_share_hot_on_every_member_too() {
             for m in 0..3 {
                 all &= hot(m).await > 0.0;
             }
-            all
+            real(all)
         }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         let mut before = vec![];
         for m in 0..3 {
@@ -3828,7 +3836,7 @@ async fn a_spread_querys_subquery_leaves_its_share_hot_on_every_member_too() {
             for m in 0..3 {
                 all &= hot(m).await > before[m];
             }
-            all
+            real(all)
         }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
     }
 }
