@@ -815,8 +815,13 @@ impl OptimizerRule for PushDownFilter {
         // predicates on rows that have already been filtered out.
         let (new_predicates, reorder_changed) = reorder_predicates(new_predicates);
 
-        let count_changed = old_predicate_len != new_predicates.len();
-        if count_changed || reorder_changed {
+        // (the simplified ones come in an order of their own, put back here as it was)
+        let changed = old_predicate_len != new_predicates.len()
+            || (reorder_changed
+                && new_predicates
+                    .iter()
+                    .ne(split_conjunction(&filter.predicate)));
+        if changed {
             let Some(new_predicate) = conjunction(new_predicates) else {
                 // new_predicates is empty - remove the filter entirely
                 // Return the child plan without the filter
@@ -825,6 +830,20 @@ impl OptimizerRule for PushDownFilter {
             filter.predicate = new_predicate;
         }
 
+        let mut pushed = self.push_down(filter, config)?;
+        // (a filter that stays where it is, with fewer conditions or in another order, changed)
+        pushed.transformed |= changed;
+        Ok(pushed)
+    }
+}
+
+impl PushDownFilter {
+    /// Pushes the conditions of `filter` below its input, as far as they go in one step
+    fn push_down(
+        &self,
+        mut filter: Filter,
+        config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
         // If the child has a fetch (limit) or skip (offset), pushing a filter
         // below it would change semantics: the limit/offset should apply before
         // the filter, not after.
@@ -3214,6 +3233,31 @@ mod tests {
           TableScan: test
         "
         )
+    }
+
+    /// The cheap condition goes first, and the rule says that it changed the plan
+    #[test]
+    fn filter_that_stays_in_another_order_is_transformed() -> Result<()> {
+        let plan = table_scan_with_pushdown_provider_builder(
+            TableProviderFilterPushDown::Unsupported,
+            vec![],
+            None,
+        )?
+        .filter(col("b").like(lit("x%")).and(col("a").eq(lit(1i64))))?
+        .build()?;
+        let rewrite =
+            |plan| PushDownFilter::new().rewrite(plan, &OptimizerContext::new());
+
+        let ordered = rewrite(plan)?;
+        assert!(ordered.transformed);
+        assert_snapshot!(ordered.data,
+        @r#"
+        Filter: a = Int64(1) AND b LIKE Utf8("x%")
+          TableScan: test
+        "#,
+        );
+        assert!(!rewrite(ordered.data)?.transformed);
+        Ok(())
     }
 
     #[test]
