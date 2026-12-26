@@ -4,6 +4,9 @@
 //! a TIMESTAMP(6); one with a time zone other than UTC by the zone's local time, as DataFusion cuts it. An interval's fields
 //! smaller than the part go, each field for itself (a week is 7 of its days, as DuckDB has it: Postgres refuses it). A time
 //! of day, and a part that isn't one of these, stay DataFusion's.
+//!
+//! A filter on a cut column is asked of the column itself (`asked_of`): `date_trunc('day', ts) = '2026-04-09'` is from that day's first
+//! moment to before the next one's, so files, pages and batches are passed over by it, as they are by a range of `ts` written by hand.
 
 use crate::codes::refused;
 use crate::columnar;
@@ -13,10 +16,13 @@ use datafusion::arrow::datatypes::{
     DataType, Field, FieldRef, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
     TimestampNanosecondType, TimestampSecondType,
 };
-use datafusion::common::{exec_err, plan_err, Result};
+use datafusion::common::{exec_err, plan_err, Result, ScalarValue};
+use datafusion::logical_expr::interval_arithmetic::Interval;
+use datafusion::logical_expr::preimage::PreimageResult;
+use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
-use datafusion::logical_expr::{ColumnarValue, Documentation, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature};
+use datafusion::logical_expr::{ColumnarValue, Documentation, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature};
 use std::sync::Arc;
 
 const DAY: i64 = 86_400;
@@ -93,6 +99,37 @@ impl Part {
         }
     }
 
+    /// As long as one of this part can be, in a unit that a second has `each` of: so far on from its first moment is in the next one.
+    fn longest(self, each: i64) -> Option<i64> {
+        let days = match self {
+            Part::Even(nanos) => return Some((nanos / (NANOS / each)).max(1)),
+            Part::Day => 1,
+            Part::Week => 7,
+            Part::Months(n) => 31 * n,
+            Part::Years(n, _) => 366 * n,
+        };
+        (days * DAY).checked_mul(each)
+    }
+
+    /// Whether every zone cuts to it alike: only an hour, and what is longer, is the zone's own.
+    fn alike(self) -> bool { matches!(self, Part::Even(n) if n < 3_600 * NANOS) }
+
+    /// The moments cut to what `at` is cut to by `zone`'s local time: the first of them, and the first after them. None past the range,
+    /// and where the zone's clock shows one of the two twice, or never: beside it a later moment can be cut to an earlier part.
+    fn around(self, at: i64, each: i64, zone: Option<&str>) -> Option<(i64, i64)> {
+        use chrono::{DateTime, TimeZone};
+        let next = |first: i64, each: i64| Some(self.cut(first.checked_add(self.longest(each)?)?, each));
+        let Some(zone) = zone.filter(|z| !is_utc(z) && !self.alike()) else {
+            let first = self.cut(at, each);
+            return Some((first, next(first, each)?));
+        };
+        let zone: Tz = zone.parse().ok()?;
+        let local = zone.from_utc_datetime(&DateTime::from_timestamp(at.div_euclid(each), 0)?.naive_utc()).naive_local();
+        let first = self.cut(local.and_utc().timestamp(), 1);
+        let moment = |local: i64| zone.from_local_datetime(&DateTime::from_timestamp(local, 0)?.naive_utc()).single()?.timestamp().checked_mul(each);
+        Some((moment(first)?, moment(next(first, 1)?)?))
+    }
+
     fn cut_interval(self, i: IntervalMonthDayNano) -> IntervalMonthDayNano {
         let whole = |n: i32, of: i64| n - (n as i64 % of) as i32; // (towards zero, as Postgres's)
         match self {
@@ -161,14 +198,42 @@ fn cut(part: Part, x: &ArrayRef, zone: Option<&str>) -> Result<ArrayRef> {
 fn moments<T: ArrowPrimitiveType<Native = i64>>(x: &ArrayRef, part: Part, each: i64, zone: Option<&str>) -> Result<ArrayRef> {
     let a = x.as_primitive::<T>();
     let cut: PrimitiveArray<T> = match zone.filter(|z| !is_utc(z)) {
-        // (an hour, and anything longer, is the zone's own; what is shorter is alike in every zone)
-        Some(zone) if !matches!(part, Part::Even(n) if n < 3_600 * NANOS) => {
+        Some(zone) if !part.alike() => {
             let zone: Tz = zone.parse()?;
             a.try_unary(|at| cut_in_zone(part, at, each, zone).ok_or_else(|| refused("22008", "timestamp out of range")))?
         }
         _ => a.unary(|at| part.cut(at, each)),
     };
     Ok(Arc::new(cut.with_data_type(x.data_type().clone())))
+}
+
+/// What a filter `f(x) = to` asks of `x` itself, where `f` cuts a moment down: from the first moment cut to what `to` is to before the
+/// first after them, which `around` tells of `to` (and of how many of its unit a second has). A `to` that is no cut is no answer of `f`'s: the
+/// range is empty, and lies where the next cut begins. `x` is a column, or one cast to a moment; a DATE is asked by its days.
+pub fn asked_of(x: &Expr, to: &Expr, info: &SimplifyContext, around: &dyn Fn(i64, i64) -> Option<(i64, i64)>) -> Result<PreimageResult> {
+    let moment = info.get_data_type(x)?;
+    let column = match x {
+        Expr::Cast(c) => c.expr.as_ref(),
+        x => x,
+    };
+    let (Expr::Column(_), DataType::Timestamp(unit, zone), Some(to)) = (column, &moment, to.as_literal().filter(|to| to.data_type() == moment)) else {
+        return Ok(PreimageResult::None);
+    };
+    let each = match unit {
+        TimeUnit::Second => 1,
+        TimeUnit::Millisecond => 1_000,
+        TimeUnit::Microsecond => 1_000_000,
+        TimeUnit::Nanosecond => NANOS,
+    };
+    let ScalarValue::Int64(Some(to)) = to.cast_to(&DataType::Int64)? else { return Ok(PreimageResult::None) };
+    let Some((first, next)) = around(to, each).filter(|(first, next)| (*first..*next).contains(&to)) else { return Ok(PreimageResult::None) };
+    let (first, day) = (if to == first { first } else { next }, DAY * each);
+    let dated = zone.is_none() && first % day == 0 && next % day == 0 && info.get_data_type(column)? == DataType::Date32;
+    let bound = |at: i64| match dated {
+        true => ScalarValue::Int32(Some((at / day) as i32)).cast_to(&DataType::Date32),
+        false => ScalarValue::Int64(Some(at)).cast_to(&moment),
+    };
+    Ok(PreimageResult::Range { expr: if dated { column } else { x }.clone(), interval: Box::new(Interval::try_new(bound(first)?, bound(next)?)?) })
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -279,6 +344,26 @@ impl ScalarUDFImpl for Trunc {
             _ => Ok(SortProperties::Unordered),
         }
     }
+
+    fn preimage(&self, args: &[Expr], to: &Expr, info: &SimplifyContext) -> Result<PreimageResult> {
+        let text = |e: &Expr| e.as_literal().and_then(|v| v.try_as_str().flatten().map(str::to_string));
+        let (part, x, zone) = match args {
+            [part, x] => (part, x, None),
+            [part, x, zone] => match text(zone) {
+                Some(zone) => (part, x, Some(zone)),
+                None => return Ok(PreimageResult::None),
+            },
+            _ => return Ok(PreimageResult::None),
+        };
+        let own = match info.get_data_type(x)? {
+            DataType::Timestamp(_, zone) => zone,
+            _ => None,
+        };
+        match text(part).and_then(|p| Part::of(&p)) {
+            Some(part) => asked_of(x, to, info, &|at, each| part.around(at, each, zone.as_deref().or(own.as_deref()))),
+            None => Ok(PreimageResult::None),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -286,7 +371,6 @@ mod tests {
     use super::*;
     use datafusion::arrow::array::{Int64Array, StringArray, TimestampMicrosecondArray};
     use datafusion::arrow::compute::cast;
-    use datafusion::common::ScalarValue;
 
     const PARTS: &[&str] = &["microsecond", "millisecond", "second", "minute", "hour", "day", "week", "month", "quarter", "year"];
 
@@ -345,6 +429,38 @@ mod tests {
             let micros = |(y, m, d): (i64, i64, i64), more: i64| Arc::new(TimestampMicrosecondArray::from(vec![(first_of(y, m) + d - 1) * DAY * 1_000_000 + more])) as ArrayRef;
             assert_eq!(&call(&ours(), part, micros(at, 37_000_000_001)).unwrap(), &micros(want, 0), "{part} of {at:?}");
         }
+    }
+
+    /// The moments `around` gives are those cut alike, and all before them are cut to less, in every unit and beside a zone's changes: New
+    /// York's at 02:00, St. John's at a minute past midnight (to 2011), which puts a day's first minute before its evening again.
+    #[test]
+    fn what_is_cut_alike_lies_together() {
+        let mut found = 0;
+        for (unit, each) in [(TimeUnit::Second, 1), (TimeUnit::Millisecond, 1_000), (TimeUnit::Microsecond, 1_000_000), (TimeUnit::Nanosecond, NANOS)] {
+            for zone in [None, Some("+00:00"), Some("America/New_York"), Some("+05:30"), Some("America/St_Johns"), Some("Asia/Samarkand")] {
+                // (from 2005 to 2008, 7 hours and some minutes apart, and beside St. John's change of 2006-10-29 02:31 UTC minute by minute)
+                let near = 1_162_089_060i64;
+                let seconds: Vec<i64> = (0..4_000i64).map(|i| 1_104_537_600 + i * 25_261).chain((-400..400).map(|i| near + i * 60 - 1)).chain((-400..400).map(|i| near + i * 60)).collect();
+                let counts: ArrayRef = Arc::new(seconds.iter().map(|s| s * each).collect::<Int64Array>());
+                let x = cast(&counts, &DataType::Timestamp(unit, zone.map(Arc::from))).unwrap();
+                for name in ["second", "hour", "day", "week", "month", "quarter", "year", "decade"] {
+                    let cut = cast(&call(&ours(), name, x.clone()).unwrap(), &DataType::Int64).unwrap();
+                    let cut = cut.as_any().downcast_ref::<Int64Array>().unwrap();
+                    for i in (0..seconds.len()).step_by(61) {
+                        let Some((first, next)) = Part::of(name).unwrap().around(seconds[i] * each, each, zone) else { continue };
+                        found += 1;
+                        assert_eq!(first, cut.value(i), "{name} of {} in {zone:?}", seconds[i]);
+                        for (s, c) in seconds.iter().zip(cut.values()) {
+                            assert_eq!((first..next).contains(&(s * each)), *c == first, "{name} of {} in {zone:?}, and of {s}", seconds[i]);
+                            assert_eq!(s * each < first, *c < first, "{name} of {} in {zone:?}, and of {s}", seconds[i]);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found > 15_000, "{found} of them"); // (all but those beside a change)
+        assert_eq!(Part::Day.around(1_162_089_060 - 3_600, 1, Some("America/St_Johns")), None, "a day whose first minute comes twice");
+        assert_eq!(Part::Years(1_000, 1).around(0, NANOS, None), None, "a millennium of nanoseconds");
     }
 
     #[test]
