@@ -584,9 +584,8 @@ impl SchemaProvider for First {
 
     fn register_table(&self, name: String, table: Arc<dyn TableProvider>) -> datafusion::common::Result<Option<Arc<dyn TableProvider>>> { self.own.register_table(name, table) }
 
-    fn deregister_table(&self, name: &str) -> datafusion::common::Result<Option<Arc<dyn TableProvider>>> {
-        if self.own.table_exist(name) { self.own.deregister_table(name) } else { self.public.deregister_table(name) }
-    }
+    // (the lake's of the name stays where it is, read as `public.t`)
+    fn deregister_table(&self, name: &str) -> datafusion::common::Result<Option<Arc<dyn TableProvider>>> { self.own.deregister_table(name) }
 
     fn table_exist(&self, name: &str) -> bool { self.own.table_exist(name) || self.public.table_exist(name) }
 }
