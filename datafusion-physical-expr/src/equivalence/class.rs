@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 use std::any::Any;
 use std::fmt::Display;
@@ -22,7 +23,7 @@ use std::sync::Arc;
 use std::vec::IntoIter;
 
 use super::ProjectionMapping;
-use crate::expressions::Literal;
+use crate::expressions::{Column, Literal};
 use crate::physical_expr::add_offset_to_expr;
 use crate::projection::ProjectionTargets;
 use crate::{PhysicalExpr, PhysicalExprRef, PhysicalSortExpr, PhysicalSortRequirement};
@@ -708,6 +709,14 @@ impl EquivalenceGroup {
         let mut new_constants = vec![];
         let mut new_classes = IndexMap::<_, EquivalenceClass>::new();
         for (source, targets) in mapping.iter() {
+            // A column of no class equals nothing else and is no constant: with one target
+            // it makes no class. Most projected columns are such.
+            if targets.len() == 1
+                && source.downcast_ref::<Column>().is_some()
+                && self.get_equivalence_class(source).is_none()
+            {
+                continue;
+            }
             // We need to find equivalent projected expressions. For example,
             // consider a table with columns `[a, b, c]` with `a` == `b`, and
             // projection `[a + c, b + c]`. To conclude that `a + c == b + c`,
