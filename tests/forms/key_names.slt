@@ -96,3 +96,29 @@ query I
 WITH q AS (SELECT max(length) + 1 FROM t) SELECT "max(length) + 1" FROM q
 ----
 10
+
+# in a WITH or a FROM too, whose column has its own name outside
+query TT
+WITH q AS (SELECT lower(name), upper(name) FROM t ORDER BY upper DESC LIMIT 2) SELECT * FROM q ORDER BY 1
+----
+abcdef ABCDEF
+x X
+
+query II
+SELECT * FROM (SELECT a, sum(length) FROM t GROUP BY a ORDER BY sum LIMIT 1) q
+----
+2 7
+
+query TI
+WITH q AS (SELECT upper(name), count(*) FROM t WHERE a < 3 GROUP BY upper) SELECT * FROM q ORDER BY 1
+----
+AB 1
+ABC 1
+ABCD 1
+
+query T rowsort
+WITH q AS (SELECT DISTINCT ON (upper) upper(name) FROM t WHERE a < 3 ORDER BY upper) SELECT * FROM q
+----
+AB
+ABC
+ABCD

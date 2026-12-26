@@ -308,7 +308,7 @@ fn keys_named(q: &mut Query) -> bool {
     }
     let Some(items) = list_mut(q) else { return false };
     let names: Vec<Option<String>> = items.iter().map(|item| match (item, heading(item)) {
-        (SelectItem::ExprWithAlias { alias, .. }, _) => Some(ident(alias)),
+        (SelectItem::ExprWithAlias { expr, alias }, _) => as_text(expr, alias).or_else(|| Some(ident(alias))),
         (_, Heading::Column(name)) => Some(name),
         (SelectItem::UnnamedExpr(e), Heading::Text(_)) => function(e),
         _ => None,
@@ -317,15 +317,42 @@ fn keys_named(q: &mut Query) -> bool {
         return false; // (its columns may have the name too)
     }
     let mut changed = false;
+    let mut called: Vec<(String, Ident)> = vec![]; // (a key, and the name its item has already: `within`'s)
     for (item, name) in items.iter_mut().zip(&names) {
-        if let (SelectItem::UnnamedExpr(e), Some(n)) = (&*item, name) {
-            if column(e).is_none() && keys.contains(n) && names.iter().filter(|other| *other == name).count() == 1 {
+        let Some(n) = name.as_ref().filter(|n| keys.contains(n) && names.iter().filter(|other| other.as_ref() == Some(*n)).count() == 1) else { continue };
+        match &*item {
+            SelectItem::UnnamedExpr(e) if column(e).is_none() => {
                 *item = SelectItem::ExprWithAlias { expr: e.clone(), alias: Ident::with_quote('"', n) };
                 changed = true;
             }
+            SelectItem::ExprWithAlias { alias, .. } if ident(alias) != *n => called.push((n.clone(), alias.clone())),
+            _ => {}
         }
     }
-    changed
+    if called.is_empty() {
+        return changed;
+    }
+    let to = |e: &mut Expr| if let Some((_, name)) = key(e).and_then(|k| called.iter().find(|(n, _)| *n == k)) { *e = Expr::Identifier(name.clone()) };
+    if let Some(OrderByKind::Expressions(keys)) = q.order_by.as_mut().map(|o| &mut o.kind) {
+        keys.iter_mut().for_each(|k| to(&mut k.expr));
+    }
+    if let SetExpr::Select(s) = &mut *q.body {
+        if let GroupByExpr::Expressions(by, _) = &mut s.group_by {
+            by.iter_mut().for_each(to);
+        }
+        if let Some(Distinct::On(on)) = &mut s.distinct {
+            on.iter_mut().for_each(to);
+        }
+    }
+    true
+}
+
+/// The function that an item is called by though it is named: by its own text, as `within` names it (`upper(name) AS "upper(name)"`).
+fn as_text(e: &Expr, alias: &Ident) -> Option<String> {
+    match heading(&SelectItem::UnnamedExpr(e.clone())) {
+        Heading::Text(text) if text == alias.value => function(e),
+        _ => None,
+    }
 }
 
 /// The name of the function that `e` is a call of, which is what Postgres calls a column with no name. (Of those written with
