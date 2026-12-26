@@ -414,4 +414,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    the key is enforced and proven (not NOT VALID), its ON holds each of its columns to its own of the parent's and says nothing else, the
    parent is the whole table and both are read as of one commit (`query::links_of`: another version, a row filter, a transaction
    that wrote say none), and the orders that name no customer are left out by a filter.
-   `cargo test --lib a_page_over_a_foreign_key`, tests/forms/page_linked.slt
+   What would take a parent and leave its child is refused or checked (TRUNCATE, a TTL, SWAP, CREATE OR REPLACE: 0A000; RESTORE: 23503),
+   and a child brought back by UNDROP has its key unproven.
+   `cargo test --lib a_page_over_a_foreign_key` (both tests), tests/forms/page_linked.slt
