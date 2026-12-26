@@ -3247,6 +3247,10 @@ mod tests {
                 "SELECT count(*) FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
                 "SELECT c.name AS cname, count(*) AS n FROM orders o JOIN customers c ON c.id = o.customer WHERE o.customer = 1 GROUP BY c.name",
                 "SELECT o.id AS name, c.name FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
+                // (a first table of which nothing is read: its rows count all the same)
+                "SELECT c.name AS cname FROM orders o, customers c WHERE o.id = 1 AND c.id = 1",
+                "SELECT c.name AS cname FROM orders o, customers c WHERE o.item = 1 AND c.id = 1",
+                "SELECT count(*) AS n FROM orders o, customers c WHERE o.item = 1 AND c.id = 1",
                 "SELECT o.id, c.name AS cname FROM orders o LEFT JOIN customers c ON c.id = o.customer WHERE o.id = 1 AND c.id = 1",
                 "SELECT c.id, r.name AS rname FROM customers c, regions r WHERE r.id = c.region AND c.id = 1 AND r.id = 1",
                 "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE c.id = o.customer AND c.name = 'ann' AND o.id = 1",

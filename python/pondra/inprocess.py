@@ -283,15 +283,18 @@ def connect(target=None, token=None, python=True, port=None, **settings):
     if "://" not in lake and lake != ":memory:":
         lake = os.path.abspath(lake)  # (its node makes the folder, its user's alone)
     here = _LIB is None or _LIB_PID == os.getpid()  # (a fork's child can't use the library its parent loaded: its nodes go beside it)
-    settings = {name: _text(value) for name, value in settings.items() if value is not None}
+    # (a setting as text; a list, `attach=["sales=/data/sales"]`, as it is)
+    settings = {name: [_text(v) for v in value] if isinstance(value, (list, tuple)) else _text(value) for name, value in settings.items() if value is not None}
     if here and _HELD and lake != ":memory:" and _HELD["lake"] == lake:  # (the same lake again: another connection, as DuckDB gives)
         others = [name for name, value in {**settings, **({"port": port} if port else {})}.items() if _HELD["settings"].get(name) != value]
         if others:
             raise RuntimeError(f"{lake} is open in this process, with the settings of its first connect(): leave out {', '.join(others)}, or close its connections first")
         return _connection(token)
     if not here or _HELD or not (_LIB or os.path.isfile(_path())):
-        env = {**{f"PONDRA_{name.upper()}": value for name, value in settings.items()}, "PONDRA_GIVEN": ",".join(settings)}
-        return client._child(lake, port, token, python=python, env=env)
+        attach = settings.pop("attach", [])  # (an option of `pondra serve`, not a setting: `library.rs` takes it apart too)
+        flags = [flag for place in ([attach] if isinstance(attach, str) else attach) for flag in ("--attach", place)]
+        env = {**{f"PONDRA_{name.upper()}": str(value) for name, value in settings.items()}, "PONDRA_GIVEN": ",".join(settings)}
+        return client._child(lake, port, token, flags=flags, python=python, env=env)
     return _open(lake, token, python, port, settings)
 
 
