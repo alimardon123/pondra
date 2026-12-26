@@ -709,7 +709,6 @@ impl Loading<'_> {
             // file whose first rows are all `{}` has rows, though none names a column yet: it goes on with the table's)
             return Ok(Some(self.answer(p, 0)));
         }
-        let decimals: Vec<usize> = given.iter().enumerate().filter(|(_, (c, _))| types.iter().any(|(n, t)| n == c && t.starts_with("DECIMAL"))).map(|(i, _)| i).collect();
         let query = match &p.reader {
             Some((format, reader)) if !types.is_empty() => crate::routines::expand(lake, &reader_query(format, &[&p.url], reader, &types), scope).await?,
             _ => p.query.clone(),
@@ -733,7 +732,7 @@ impl Loading<'_> {
                         let place = place_of(lake, &p.url, dialect, Some(cell), scope).await;
                         crate::codes::coded(crate::codes::of(&e), format!("{} ({place})", crate::codes::words(&e)))
                     }
-                    None => refused_at(lake, &query, &p.url, dialect, &decimals, e, scope).await,
+                    None => refused_at(lake, &p.url, dialect, &given, e, scope).await,
                 });
             }
         };
