@@ -802,7 +802,8 @@ print("first:", taken.rows())
 # The second takes the next two in one statement, which marks them as its own
 taken = second.sql("""
     WITH next AS (
-        SELECT id FROM jobs WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED
+        SELECT id FROM jobs WHERE state = 'new'
+        ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED
     )
     UPDATE jobs SET state = 'running' FROM next WHERE jobs.id = next.id RETURNING jobs.id
 """)
