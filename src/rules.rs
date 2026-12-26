@@ -510,13 +510,29 @@ pub fn free_name(base: &str, taken: &dyn Fn(&str) -> bool) -> String {
     (0u32..).map(|n| if n == 0 { base.to_string() } else { format!("{base}{n}") }).find(|c| !taken(c)).unwrap_or_else(|| base.to_string())
 }
 
+/// Why a table's DEFAULT or CHECK (`what`) can't be `text`, where it says who asks (`current_user`, `session_user`,
+/// `current_role`): it is worked out where rows are written, for many users' at once, and no one's name is at hand there. It
+/// was the name of whoever made the table, for every user's rows.
+pub fn who_asks(what: &str, text: &str) -> Option<anyhow::Error> {
+    let e = crate::parsed::expression(text).ok()?; // (one that doesn't parse is refused by its planning)
+    let mut said = None;
+    let _ = crate::walk::visit_expressions(&e, |x| {
+        said = crate::path::who_word(x);
+        if said.is_some() { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+    });
+    said.map(|word| crate::codes::coded("0A000", format!("{what} can't say {word} yet: write it in each INSERT (INSERT INTO t (id, owner) VALUES (1, {word}))")))
+}
+
 /// Why an expression can't be a row's rule, in Postgres's words and codes, `words` being what it is (`check constraint`, or
 /// `transform expression` for an ALTER COLUMN … TYPE's USING): a subquery (0A000), a window call (42P20), an aggregate (42803)
-/// and a call that gives rows (0A000). A check's aggregate goes in EXPECT, and its subquery is step 9's. None: a row's rule.
+/// and a call that gives rows (0A000); of a check, who asks too (`who_asks`). A check's aggregate goes in EXPECT, and its subquery is step 9's. None: a row's rule.
 pub fn not_a_row_rule(check: &str, words: &str) -> Option<anyhow::Error> {
     use datafusion::sql::sqlparser::ast::{Expr, ObjectName};
     let e = crate::parsed::expression(check).ok()?; // (one that doesn't parse is refused by its planning)
     let of_check = words == "check constraint"; // (a check's own hints; the others are Postgres's words alone)
+    if let Some(refused) = of_check.then(|| who_asks("a CHECK", check)).flatten() {
+        return Some(refused);
+    }
     let plural = format!("{words}s");
     let name_of = |n: &ObjectName| n.0.last().map(|p| p.to_string().trim_matches('"').to_lowercase()).unwrap_or_default();
     let aggregate = |n: &ObjectName| {
@@ -1518,6 +1534,8 @@ mod tests {
         assert_eq!(code("id IN (SELECT id FROM t)").as_deref(), Some("0A000"));
         assert_eq!(code("EXISTS (SELECT 1)").as_deref(), Some("0A000"));
         assert_eq!(code("amount > 0 AND lower(code) <> 'x'"), None);
+        assert_eq!(code("owner = current_user").as_deref(), Some("0A000"));
+        assert_eq!(code("owner <> 'current_user' AND \"session_user\" > 0"), None);
         // (an ALTER COLUMN … TYPE's USING is refused in Postgres's words for a transform expression)
         let using = |c: &str| not_a_row_rule(c, "transform expression").map(|e| (crate::codes::of(&e).to_string(), crate::codes::words(&e)));
         assert_eq!(using("(SELECT 5)").map(|e| e.0), Some("0A000".into()));
@@ -1526,6 +1544,7 @@ mod tests {
         assert_eq!(using("generate_series(1, 2)").map(|e| e.0), Some("0A000".into()));
         assert_eq!(using("(SELECT 5)").map(|e| e.1).as_deref(), Some("cannot use subquery in transform expression"));
         assert_eq!(using("a + 1"), None);
+        assert_eq!(using("coalesce(a, session_user)"), None);
         assert!(crate::codes::words(&not_a_row_rule("count(*) > 1", "check constraint").expect("refused")).contains("goes in EXPECT"));
     }
 }

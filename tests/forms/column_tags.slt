@@ -290,3 +290,49 @@ SELECT object, column_name, tag, source FROM pondra.tags WHERE inherited AND obj
 ----
 again_seen name pii again_from.phone
 again_to phone pii again_from.phone
+
+# A view over pondra.tags is read as often as pondra.tags is: finding the tags that columns take plans the lake's views, this
+# one too, and it asked for the tags again, without end: the node ended.
+statement ok
+CREATE VIEW tags_told AS SELECT object, column_name, tag, source FROM pondra.tags WHERE inherited AND object = 'again_to'
+
+query TTTT
+SELECT * FROM tags_told
+----
+again_to phone pii again_from.phone
+
+query TTTT
+SELECT object, column_name, tag, source FROM pondra.tags WHERE inherited AND object IN ('again_to', 'tags_told')
+----
+again_to phone pii again_from.phone
+
+query T
+SELECT source FROM tags_told
+----
+again_from.phone
+
+# … and so does a view over pondra.health, which reads the tags too, and a view over such a view.
+statement ok
+CREATE VIEW health_told AS SELECT table_name, fact FROM pondra.health WHERE table_name = 'nowhere'
+
+statement ok
+CREATE VIEW told_again AS SELECT t.tag, count(h.fact) AS facts FROM tags_told t LEFT JOIN health_told h ON h.table_name = t.object GROUP BY t.tag
+
+query TI
+SELECT * FROM told_again
+----
+pii 0
+
+query I
+SELECT count(*) FROM health_told
+----
+0
+
+statement ok
+DROP VIEW told_again
+
+statement ok
+DROP VIEW health_told
+
+statement ok
+DROP VIEW tags_told
