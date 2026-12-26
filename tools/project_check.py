@@ -1041,6 +1041,102 @@ def project_check(bin, work, port, checks):
     emergency = subprocess.run([bin, "apply", "prod", "--token", tokens["releaser"], "--emergency", "prod is down"], cwd=proj, env=env, capture_output=True, text=True, timeout=300)
     checks["--emergency by an APPLY holder: refused, saying whoever runs the nodes makes one"] = emergency.returncode != 0 and "whoever runs the nodes" in emergency.stdout + emergency.stderr
 
+    # The release path (ADR-136): `[project] release` names the stages in order, and each takes only what the stage before passed:
+    # these files, with its tests, as an ok record of the stage before. A project of its own, `rel`, whose stages are rel_test and
+    # rel_prod on this server. (Approval, and a clone of test, are checked by the unit tests: applies.rs, apply.rs.)
+    rel = os.path.join(work, "rel")
+    os.makedirs(rel)
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=rel, env=env, check=True)
+
+    def run_rel(*args):
+        return subprocess.run([bin, *args], cwd=rel, env=env, capture_output=True, text=True, timeout=300)
+
+    def commit_rel(msg):
+        subprocess.run(["git", "add", "-A"], cwd=rel, env=env, check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", msg], cwd=rel, env=env, check=True)
+
+    def said(r):
+        return r.stdout + r.stderr
+
+    put(rel, "pondra.toml", f'[project]\nname = "rel"\nserver = "{base}"\nrelease = ["test", "prod"]\n\n[env.test]\ndatabase = "rel_test"\n\n[env.prod]\ndatabase = "rel_prod"\n')
+    put(rel, "objects/schemas.sql", "CREATE SCHEMA r;\n")
+    table_a = "CREATE TABLE r.t (a INT);\n"
+    put(rel, "objects/r/t.sql", table_a)
+    put(rel, "tests/no_negative.sql", "SELECT * FROM r.t WHERE a < 0\n")
+    commit_rel("the first files")
+
+    first = run_rel("apply", "prod")
+    checks["release path: prod is refused before test has run here, saying test isn't a stage here yet"] = \
+        first.returncode != 0 and "test isn't a stage of this project here" in said(first)
+    t_a = run_rel("apply", "test")
+    p_a = run_rel("apply", "prod")
+    checks["release path: test then prod passes; prod's record says what passed (test 1)"] = \
+        t_a.returncode == 0 and p_a.returncode == 0 and rows("rel_prod", "SELECT id, env, status, passed FROM pondra.applies ORDER BY id") == [(1, "prod", "ok", "test 1")]
+
+    # Each state below changes only tests/marker.sql (a comment and a query that finds no row), so the schema stays put and
+    # the files differ: the path compares the files, the tests and the stage before's record of them.
+    def state(tag, extra=None):
+        put(rel, "tests/marker.sql", f"-- {tag}\nSELECT * FROM r.t WHERE a < 0\n")
+        if extra is not None:
+            put(rel, extra[0], extra[1])
+        commit_rel(f"state {tag}")
+
+    # B: a file changed since test ran is refused by plan and apply; once test has run B, prod takes it.
+    state("B")
+    plan_b = run_rel("plan", "prod")
+    apply_b = run_rel("apply", "prod")
+    checks["release path: a file changed since test ran: plan and apply both refused, naming test and the commit"] = \
+        plan_b.returncode != 0 and apply_b.returncode != 0 and "prod takes what passed test, and these files (git " in said(apply_b) \
+        and "didn't: pondra apply test" in said(plan_b) and "refused" in said(plan_b)
+    b_test = run_rel("apply", "test")
+    checks["release path: once test has passed the changed files, prod takes them"] = b_test.returncode == 0 and run_rel("apply", "prod").returncode == 0
+
+    # An older commit that test passed goes to prod: C is tested after B, prod stays at A, and B's files go on from A.
+    state("C")
+    run_rel("apply", "test")
+    state("B-again")
+    put(rel, "tests/marker.sql", "-- B\nSELECT * FROM r.t WHERE a < 0\n")
+    commit_rel("back to the marker of B")
+    back = run_rel("apply", "prod")
+    checks["release path: an older commit that test passed goes to prod (its newest record of those files says so)"] = back.returncode == 0 \
+        and rows("rel_prod", "SELECT passed FROM pondra.applies ORDER BY id DESC LIMIT 1") == [("test 2",)]
+
+    state("failing", ("tests/fails.sql", "SELECT 1 AS x\n"))
+    failing = run_rel("apply", "test")
+    fails_prod = run_rel("apply", "prod")
+    checks["release path: a failed test run is refused by prod: test failed on these files (apply N)"] = failing.returncode != 0 \
+        and "test failed on these files (apply " in said(fails_prod) and fails_prod.returncode != 0
+
+    os.remove(os.path.join(rel, "tests", "fails.sql"))
+    state("passing-again")
+    run_rel("apply", "test")
+    checks["release path: the same files tested again pass: prod takes them"] = run_rel("apply", "prod").returncode == 0
+
+    # --no-test: test applies these files with no tests, so prod refuses them; running the tests puts them right.
+    state("no-tests")
+    no_tests = run_rel("apply", "test", "--no-test")
+    without = run_rel("apply", "prod")
+    checks["release path: --no-test's files are refused by prod: test applied these files without its tests (apply N)"] = \
+        no_tests.returncode == 0 and without.returncode != 0 and "test applied these files without its tests (apply " in said(without)
+    run_rel("apply", "test")
+    checks["release path: the tested files then reach prod"] = run_rel("apply", "prod").returncode == 0
+
+    # An emergency goes past the path, and says why.
+    state("emergency")
+    emergency = run_rel("apply", "prod", "--emergency", "prod is down")
+    checks["release path: an emergency goes past the path (its reason kept)"] = emergency.returncode == 0 \
+        and rows("rel_prod", "SELECT kind, reason FROM pondra.applies ORDER BY id DESC LIMIT 1") == [("emergency", "prod is down")]
+
+    # A file that drops `release`: the plan says the path changes after this apply, and this apply is still checked against it.
+    put(rel, "pondra.toml", f'[project]\nname = "rel"\nserver = "{base}"\n\n[env.test]\ndatabase = "rel_test"\n\n[env.prod]\ndatabase = "rel_prod"\n')
+    state("no-release")
+    dropped = run_rel("plan", "prod")
+    checks["release path: release taken out of the file: the plan says the path changes after this apply, and still refuses the untested files"] = \
+        "the release path changes after this apply: test, prod becomes none" in said(dropped) and "didn't: pondra apply test" in said(dropped)
+    run_rel("apply", "test")
+    checks["release path: once test has run the file's new files, prod takes them with no path (from the apply after)"] = \
+        run_rel("apply", "prod").returncode == 0 and run_rel("plan", "prod").returncode == 0
+
     server.terminate()
     server.wait(10)
     return checks
