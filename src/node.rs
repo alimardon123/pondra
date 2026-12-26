@@ -27572,19 +27572,21 @@ mod tests {
             ("c", "WITH x AS (INSERT INTO t VALUES (3) RETURNING id) SELECT * FROM x WHERE false"),
             ("d", "-- no such row\nSELECT * FROM t WHERE id < 0;\n"),
             ("e", "SET TIME ZONE 'UTC'; SELECT * FROM t WHERE id < 0"),
-            // (a word of a string or of a comment writes nothing, and what is made in its session goes with it)
+            // (a word of a string or of a comment writes nothing)
             ("f", "SELECT * FROM t WHERE id::text = 'for update' -- for update later"),
             ("g", "CREATE TEMP TABLE x AS SELECT 1 AS id; INSERT INTO x VALUES (2); DELETE FROM x WHERE id = 1; SELECT * FROM x WHERE id = 1"),
             ("h", "PREPARE q AS SELECT * FROM t; EXECUTE q"),
             ("i", "PREPARE q AS INSERT INTO t VALUES (4); EXECUTE q"),
-            ("j", "CREATE TEMP TABLE t (id INT); INSERT INTO public.t VALUES (5); SELECT * FROM t"),
+            // (a temporary table hides the database's own only until it is dropped, so a test makes none)
+            ("j", "CREATE TEMP TABLE t AS SELECT 5 AS id; DROP TABLE t; DELETE FROM t; SELECT 1 AS x WHERE false"),
+            ("k", "CALL gone()"),
         ];
         let mut files: std::collections::BTreeMap<String, String> = tests.iter().map(|(f, sql)| (format!("tests/{f}.sql"), sql.to_string())).collect();
         files.insert("pondra.toml".into(), "[project]\nname = \"sales\"\n".into());
         let ask = crate::apply::Ask { files, ..Default::default() };
         let said = crate::apply::ask(&app, crate::apply::Verb::Test, ask, crate::routines::Who::signed(node.clone(), node.role, false)).await.unwrap();
         let ok: Vec<bool> = said["tests"].as_array().unwrap().iter().map(|t| t["ok"] == true).collect();
-        assert_eq!(ok, [false, false, false, true, true, true, true, true, false, false], "{said}");
+        assert_eq!(ok, [false, false, false, true, true, true, false, true, false, false, false], "{said}");
         assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM t").await.unwrap(), "0", "{said}");
     }
 

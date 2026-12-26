@@ -1339,50 +1339,20 @@ async fn plan_again(lake: &Lake, p: &Project, shown: &Plan, branch: bool, scope:
     Ok(again)
 }
 
-/// Does nothing that `sql` does stay in the database: its statements read, set something of their session, or make and change temporary
-/// tables, views and functions?
-fn leaves_nothing(sql: &str) -> bool {
-    use crate::write::Stmt;
-    use datafusion::sql::sqlparser::ast::Statement;
-    let (mut own, mut prepared) = (BTreeSet::new(), BTreeSet::new()); // (the tables and views it made, and its prepared reads)
-    let mut leaves = |one: &str| match crate::write::parse(one) {
-        Some(Stmt::Create(c)) if c.temporary => {
-            own.insert(crate::text::object(&c.name));
-            true
-        }
-        Some(Stmt::TempView(name, ..)) => {
-            own.insert(name);
-            true
-        }
-        Some(Stmt::TempRoutine(..) | Stmt::CopyTo(..)) => true,
-        Some(s @ (Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_))) => own.contains(crate::temp::bare(&s.table())),
-        Some(Stmt::Ddl(d)) => d.iter().all(|d| matches!(d, crate::ddl::Ddl::DropTable { name, .. } | crate::ddl::Ddl::DropView { name, .. } if own.contains(crate::temp::bare(name)))),
-        Some(_) => false,
-        None if crate::set::is(one) => match crate::parsed::read(one).ok().and_then(|mut read| read.pop()) {
-            Some(Statement::Prepare { name, statement, .. }) => {
-                prepared.insert(crate::text::ident(&name));
-                crate::statement::plain_statement(&crate::text::sql(&statement))
-            }
-            Some(Statement::Execute { name: Some(name), immediate: false, .. }) => prepared.contains(&crate::text::object(&name)),
-            Some(Statement::Execute { .. }) => false,
-            _ => !crate::extension::is(one),
-        },
-        None => crate::statement::plain_statement(one) || crate::vars::change(one).is_some() || crate::text::control(one).is_some(),
-    };
-    crate::routines::split(sql).iter().all(|one| leaves(one))
-}
-
-/// Every test: its query's rows (none is a pass), as the caller. One that does more than read is refused, not run: it runs on the
-/// database itself, where what it wrote would stay.
+/// Every test: its query's rows (none is a pass), as the caller at a door that reads only (`Principal::reading`): a test runs on
+/// the live database, after every apply, so a file that writes in any of its statements is refused before the first runs, as MCP's
+/// query tool refuses it.
 async fn tests(app: &App, p: &Project, who: Who) -> Result<Vec<Value>> {
+    let who = Who::signed(who.asker().reading(), who.role, who.files);
     let mut out = vec![];
     for (file, sql) in &p.tests {
-        if !leaves_nothing(sql) {
-            out.push(j!({"test": file, "ok": false, "error": "a test only reads: it runs on this database, where what it wrote would stay. Write the rows it needs in the query itself (VALUES) or in a temporary table, or test a branch"}));
-            continue;
-        }
-        let got = script(app, sql, &p.values, who.clone(), None);
-        out.push(match got.await {
+        let got = match crate::statement::writes(sql) {
+            true => Err(crate::statement::refused(sql).unwrap_or_else(|| {
+                crate::codes::coded("25006", "a test only reads, and this file changes data, the lake or a transaction, or CALLs a procedure, which may: put its rows in seeds/, or write them in the query (WITH … AS (VALUES …))")
+            })),
+            false => script(app, sql, &p.values, who.clone(), None).await,
+        };
+        out.push(match got {
             Ok(w) if w.is_rows() => {
                 let rows = w.rows;
                 let n: usize = rows.iter().map(|b| b.num_rows()).sum();
