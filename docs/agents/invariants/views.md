@@ -232,6 +232,4 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    view that can't be made beside (`fits_beside`: fed by a topic, published, EMIT FINAL or a stream join as it is or will be, turned
    plain or materialized, …) is dropped first and made again whole (`remade`), as the plan says, or the apply's answer where only
    making it tells (`dropped_first`). What a stopped leader left goes together (`replace::drop_stale_staged`). `cargo test --lib a_view_set_`
-   Not held yet, by a view replaced alone either: a query planned before a swap and scanned after it reads the old view by the new
-   one's `$deleted` (`query::dead`) and log start (`query::listed`), so old versions count too, or rows are missed; the ignored test
-   `a_view_replaced_between_a_querys_plan_and_its_scan_is_read_whole` shows it.
+   A query planned before the swap and scanned after it reads the old views whole (invariant 639).

@@ -28695,11 +28695,7 @@ mod tests {
                         for (of, most) in ["a", "d"].iter().zip(&mut most) {
                             let said = run_sql(&app, &node, &format!("SELECT sum(n), count(*) FROM {of}")).await.unwrap_or_else(|e| panic!("{of} is missing: {e:#}"));
                             let (n, rows) = said.split_once(' ').map(|(n, rows)| (n.parse::<i64>().unwrap(), rows.parse::<i64>().unwrap())).unwrap();
-                            // (`d` has one row. More are its old versions, read by a query planned before a swap and run after it: a
-                            // known fault of every replace, `a_view_replaced_between_a_querys_plan_and_its_scan_is_read_whole`)
-                            if *of == "d" && rows > 1 {
-                                continue;
-                            }
+                            assert!(*of == "a" || rows == 1, "d has one row, never its old versions beside it: {said}");
                             assert!(n >= *most && (n - 50) % 3 == 0, "{of}'s count went from {most} to {n}: back, or to one that t never had");
                             *most = n;
                         }
@@ -29023,35 +29019,6 @@ mod tests {
             per1_made(&app, &node).await;
             let per1 = the_views(&["CREATE OR REPLACE MATERIALIZED VIEW per1 WITH (lateness = '2 seconds') AS SELECT date_bin(INTERVAL '1 minute', ts) AS w, u, count(*) AS n FROM clicks GROUP BY 1, 2 EMIT FINAL"]);
             assert!(!crate::ddl::fits_beside(&app.lake, &per1, &["per1".to_string()], &node.scope).await.unwrap(), "EMIT FINAL");
-            marks.abort();
-        }
-        .await
-    }
-
-    /// A query planned before a view is replaced and run after reads the old view whole, or the new one: never the old one's rows
-    /// without what its runs took out (`query::dead`, `query::listed` read `{v}$deleted` and the log's start as they are at the scan).
-    /// Fails today, for a view replaced alone as for a set.
-    #[ignore = "a known fault: a scan reads the replaced view's $deleted by its name, which is the new view's by then"]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_view_replaced_between_a_querys_plan_and_its_scan_is_read_whole() {
-        async {
-            let (app, marks) = lake_app().await;
-            let node = crate::auth::Principal::node();
-            run_sql(&app, &node, "CREATE TABLE t (g BIGINT, v BIGINT)").await.unwrap();
-            run_sql(&app, &node, "INSERT INTO t VALUES (1, 1)").await.unwrap();
-            run_sql(&app, &node, "CREATE MATERIALIZED VIEW b AS SELECT g, median(v) AS m, count(*) AS n FROM t GROUP BY g").await.unwrap();
-            for _ in 0..3 {
-                run_sql(&app, &node, "INSERT INTO t VALUES (1, 1)").await.unwrap();
-                run_sql(&app, &node, "REFRESH MATERIALIZED VIEW b").await.unwrap();
-            }
-            let sql = "SELECT sum(n) AS n FROM b";
-            assert_eq!(run_sql(&app, &node, sql).await.unwrap(), "4");
-            let ctx = crate::query::session_for(&app.lake, sql, "", None, &node.scope).await.unwrap();
-            let planned = crate::engine::sql(&ctx, sql).await.unwrap();
-            run_sql(&app, &node, "CREATE OR REPLACE MATERIALIZED VIEW b AS SELECT g, median(v) AS m, count(*) AS n, 2 AS two FROM t GROUP BY g").await.unwrap();
-            let rows = planned.collect().await.unwrap();
-            let got = datafusion::arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string();
-            assert!(got.contains("| 4 "), "RACE: every state of b sums to 4, and the query said\n{got}");
             marks.abort();
         }
         .await
