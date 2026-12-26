@@ -817,13 +817,13 @@ def project_check(bin, work, port, checks):
     checks["after the drop, CI's next apply makes test with the new token, owned by ci_test_sales (exit 0)"] = \
         as_ci(test_rot, "apply", "test").returncode == 0 and rows("prod", "SELECT owner FROM pondra.databases WHERE name = 'test'") == [("ci_test_sales",)]
 
-    # A workflow that differs is kept and said so; --force writes ours. The workflow of before (pondra.yml) is kept and said
-    # too, since it is not what we wrote then (both would run).
+    # A workflow that differs is kept and said so; --force writes ours. The workflow of before (pondra.yml) is named
+    # and left (both would run).
     write(".github/workflows/pondra-sales.yml", "# mine\n" + ours)
     write(".github/workflows/pondra.yml", "# an old one, by hand\n")
     differs = pondra("ci", "init")
     kept = "• kept .github/workflows/pondra-sales.yml: yours differs (--force writes ours)" in differs and open(wf_path).read() == "# mine\n" + ours \
-        and "• .github/workflows/pondra.yml is there too: both would run; remove the one you don't want" in differs \
+        and "• .github/workflows/pondra.yml is from before the workflow carried the project's name: both would run" in differs \
         and given("secret", "set", "PONDRA_DEV_TOKEN_SALES") == dev_rot
     pondra("ci", "init", "--force")
     checks["pondra ci init: a workflow that differs is kept and said so, pondra.yml is said to be there too; --force writes ours"] = \

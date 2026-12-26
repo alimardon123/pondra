@@ -19,77 +19,6 @@ use anyhow::{ensure, Context, Result};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
-/// The workflow `pondra ci init` writes, in three parts: the pull requests and the merge's test job
-/// (in `workflow`), then prod, which waits for test when there is one. `@VERSION@` is this pondra.
-const WORKFLOW_TOP: &str = r##"# Pondra (pondra ci init): each pull request gets a branch of prod with its code applied and
-# tested, and the diff on the pull request; a merge to main applies to test; an approval in
-# GitHub's "prod" environment applies the same commit to prod.
-name: pondra
-on:
-  pull_request:
-    types: [opened, synchronize, reopened, closed]
-  push:
-    branches: [main]
-concurrency: pondra-${{ github.event.pull_request.number || github.ref }}
-jobs:
-  pull-request:
-    if: github.event_name == 'pull_request' && github.event.action != 'closed'
-    runs-on: ubuntu-latest
-    env:
-      PONDRA_TOKEN: ${{ secrets.PONDRA_DEV_TOKEN }}
-    steps:
-      - uses: actions/checkout@v4
-      - run: pip install pondra==@VERSION@
-      - run: pondra apply pr-${{ github.event.number }} --fresh
-      - run: pondra diff pr-${{ github.event.number }} >> "$GITHUB_STEP_SUMMARY"
-  closed:
-    if: github.event_name == 'pull_request' && github.event.action == 'closed'
-    runs-on: ubuntu-latest
-    env:
-      PONDRA_TOKEN: ${{ secrets.PONDRA_DEV_TOKEN }}
-    steps:
-      - uses: actions/checkout@v4
-      - run: pip install pondra==@VERSION@
-      - run: pondra branch -d pr-${{ github.event.number }}
-"##;
-
-const WORKFLOW_TEST: &str = r##"  test:
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    environment: test
-    env:
-      PONDRA_TOKEN: ${{ secrets.PONDRA_TEST_TOKEN }}
-    steps:
-      - uses: actions/checkout@v4
-      - run: pip install pondra==@VERSION@
-      - run: pondra apply test
-"##;
-
-const WORKFLOW_PROD: &str = r##"    runs-on: ubuntu-latest
-    environment: prod
-    env:
-      PONDRA_TOKEN: ${{ secrets.PONDRA_PROD_TOKEN }}
-    steps:
-      - uses: actions/checkout@v4
-      - run: pip install pondra==@VERSION@
-      - run: pondra apply prod
-"##;
-
-/// The workflow of before (`.github/workflows/pondra.yml`, this pondra's template of the version it names): only to
-/// recognise a file that is ours, which `write_workflow` then replaces. The test job and prod's `needs` only with [env.test].
-fn legacy_workflow(version: &str, test: bool) -> String {
-    let mut y = String::from(WORKFLOW_TOP);
-    if test {
-        y.push_str(WORKFLOW_TEST);
-    }
-    y.push_str("  prod:\n    if: github.event_name == 'push'\n");
-    if test {
-        y.push_str("    needs: test\n");
-    }
-    y.push_str(WORKFLOW_PROD);
-    y.replace("@VERSION@", version)
-}
-
 /// The workflow `pondra ci init` writes for project `name`, in one file of its own (`pondra-{name}.yml`): the pull requests
 /// and the merge's test job, then prod, which waits for test when there is one. `sub` is the project's folder under the Git
 /// root ("" at the root): its jobs run there, and the workflow runs only for changes in it. With an approval in pondra.toml
@@ -103,17 +32,17 @@ fn workflow(name: &str, version: &str, sub: &str, test: bool, approval: bool) ->
         false => "      - run: pondra apply prod\n",
         true => PROD_APPROVAL,
     };
-    let mut y = WORKFLOW_NEW.replace("@PATHS@", &paths).replace("@DEFAULTS@", &defaults);
+    let mut y = WORKFLOW_TOP.replace("@PATHS@", &paths).replace("@DEFAULTS@", &defaults);
     if test {
-        y.push_str(WORKFLOW_NEW_TEST);
+        y.push_str(WORKFLOW_TEST);
     }
-    y.push_str(WORKFLOW_NEW_PROD);
+    y.push_str(WORKFLOW_PROD);
     y.replace("@PROD_APPLY@", prod_apply).replace("@NAME@", name).replace("@DEV@", &dev_secret(name)).replace("@VERSION@", version).replace("@NEEDS@", if test { "    needs: test\n" } else { "" })
 }
 
 /// The workflow's top (the pull requests and the merge's trigger) and its jobs, filled in by `workflow`: `@NAME@` the
 /// project's name, `@DEV@` its pull requests' secret, `@VERSION@` this pondra, `@PATHS@` and `@DEFAULTS@` the folder's.
-const WORKFLOW_NEW: &str = r##"# Pondra (pondra ci init): each pull request gets a branch of prod with its code applied and tested, and the diff on
+const WORKFLOW_TOP: &str = r##"# Pondra (pondra ci init): each pull request gets a branch of prod with its code applied and tested, and the diff on
 # the pull request; a merge to main applies to test; an approval in GitHub's "@NAME@-prod" environment applies the same
 # commit to prod (or, with an approval in Pondra, prod's plan waits for `pondra approve`).
 name: pondra @NAME@
@@ -145,7 +74,7 @@ concurrency: pondra-@NAME@-${{ github.event.pull_request.number || github.ref }}
       - run: pondra branch -d pr-${{ github.event.number }}
 "##;
 
-const WORKFLOW_NEW_TEST: &str = r##"  test:
+const WORKFLOW_TEST: &str = r##"  test:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     environment: @NAME@-test
@@ -157,7 +86,7 @@ const WORKFLOW_NEW_TEST: &str = r##"  test:
       - run: pondra apply test
 "##;
 
-const WORKFLOW_NEW_PROD: &str = r##"  prod:
+const WORKFLOW_PROD: &str = r##"  prod:
     if: github.event_name == 'push'
 @NEEDS@    runs-on: ubuntu-latest
     environment: @NAME@-prod
@@ -207,7 +136,7 @@ pub async fn init(at: &Where, opts: &Opts) -> Result<()> {
     let dir = Path::new(&at.project);
     ensure!(dir.join("pondra.toml").exists(), "no pondra.toml here: pondra init first");
     let toml = read_toml(dir)?;
-    let name = project_name(&toml)?.to_string(); // (refused before anything changes: the users and the workflow carry it)
+    let name = project_name(&toml)?; // (refused before anything changes: the users and the workflow carry it)
     let host = host(dir, opts)?;
     let (root, sub) = layout(dir);
     let mut wrote = vec![];
@@ -316,8 +245,7 @@ fn offers(dir: &Path, repo: String, approvers: Option<&str>) -> Result<GitHub> {
 
 /// Step 1: `.github/workflows/pondra-{name}.yml` under the Git root (GitHub reads the root's workflows only). A file that is
 /// ours already is said to be; one that differs is kept (and said so) unless `force` writes ours over it. The workflow of
-/// before, `pondra.yml`, is removed when it is what we wrote then, and kept (and said) when it is not. Returns the files
-/// this step wrote or removed, for the `git add` that follows.
+/// before, `pondra.yml`, is named and left. Returns the files this step wrote, for the `git add` that follows.
 fn write_workflow(root: &Path, name: &str, ours: &str, force: bool) -> Result<Vec<PathBuf>> {
     let dir = root.join(".github/workflows");
     let path = dir.join(format!("pondra-{name}.yml"));
@@ -338,26 +266,10 @@ fn write_workflow(root: &Path, name: &str, ours: &str, force: bool) -> Result<Ve
             touched.push(path.clone());
         }
     }
-    let before = dir.join("pondra.yml");
-    if let Ok(text) = std::fs::read_to_string(&before) {
-        if is_legacy(&text) {
-            std::fs::remove_file(&before)?;
-            say(&format!("✓ pondra.yml replaced by pondra-{name}.yml\n"));
-            touched.push(before);
-        } else {
-            say("• .github/workflows/pondra.yml is there too: both would run; remove the one you don't want\n");
-        }
+    if dir.join("pondra.yml").exists() {
+        say("• .github/workflows/pondra.yml is from before the workflow carried the project's name: both would run, so remove it once it has nothing of yours\n");
     }
     Ok(touched)
-}
-
-/// Whether `text` is the workflow of before, this pondra's old template at the version the file names, with or without
-/// the test job: a file that is ours, and one that is edited is not.
-fn is_legacy(text: &str) -> bool {
-    let Some(version) = text.lines().find_map(|l| l.split_once("pip install pondra==").map(|(_, v)| v.trim().to_string())) else {
-        return false;
-    };
-    [true, false].into_iter().any(|test| legacy_workflow(&version, test) == text)
 }
 
 /// The Git root the workflow goes under, and the project's folder relative to it ("" at the root, or with no Git yet).
@@ -374,8 +286,7 @@ fn git_text(dir: &Path, args: &[&str]) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
 
-/// `path` as the folder the person runs this from names it: a relative path `git add` takes there. A file that is gone
-/// (a removed workflow) is named by its folder.
+/// `path` as the folder the person runs this from names it: a relative path `git add` takes there.
 fn from_here(path: &Path) -> String {
     let (Ok(here), Some(folder), Some(file)) = (std::env::current_dir().and_then(|d| d.canonicalize()), path.parent(), path.file_name()) else {
         return path.display().to_string();
@@ -458,10 +369,11 @@ enum Made {
     Waiting,
 }
 
-/// The project's name, which its CI users and its workflow carry: refused when pondra.toml has none.
-fn project_name(toml: &Toml) -> Result<&str> {
+/// The project's name as CI's users, secret, environments and workflow file carry it, spelled as a database's: refused when
+/// pondra.toml has none.
+fn project_name(toml: &Toml) -> Result<String> {
     ensure!(!toml.project.name.is_empty(), "pondra.toml's [project] name is empty: CI's users carry it");
-    Ok(&toml.project.name)
+    Ok(database(&toml.project.name))
 }
 
 /// Whether pondra.toml asks for an approval on prod (`[env.prod] approval = true`): its plans wait for one in Pondra.
@@ -472,13 +384,13 @@ fn prod_approves(toml: &Toml) -> bool {
 /// The user CI signs in as at one stage (`pr`, `test`, `prod`): `ci_{stage}_{p}`, p the project's database name. The stage
 /// comes first, so project `sales`'s test user is never project `sales_test`'s.
 fn ci_user_of(toml: &Toml, stage: &str) -> Result<String> {
-    Ok(format!("ci_{stage}_{}", database(project_name(toml)?)))
+    Ok(format!("ci_{stage}_{}", project_name(toml)?))
 }
 
 /// The repository's secret of the pull requests' token: every project of a repository shares its secrets, so it has the
 /// project's name (`PONDRA_DEV_TOKEN_SALES`).
 fn dev_secret(name: &str) -> String {
-    format!("PONDRA_DEV_TOKEN_{}", database(name).to_uppercase())
+    format!("PONDRA_DEV_TOKEN_{}", name.to_uppercase())
 }
 
 /// Steps 3 and 4: the users CI signs in as, `ci_prod_{p}` for prod, `ci_pr_{p}` on the server branches are made on (it may
@@ -524,8 +436,9 @@ async fn ci_users(at: &Where, toml: &Toml, run: &mut Run) -> Result<()> {
             1 => old[0].clone(),
             _ => format!("{} and {}", old[..old.len() - 1].join(", "), old[old.len() - 1]),
         };
+        let drops = old.iter().map(|u| format!("DROP USER {u}")).collect::<Vec<_>>().join("; ");
         say(&format!(
-            "• {list} {} from before CI's users carried the project. Until you run DROP USER {list} (and gh secret delete PONDRA_DEV_TOKEN), every pull request can still clone all of {}. Databases they made (test, open pull requests') stay theirs: drop each once, CI makes it again. Keep them if another project here still uses them.\n",
+            "• {list} {} from before CI's users carried the project. Until you run {drops} (and gh secret delete PONDRA_DEV_TOKEN), every pull request can still clone all of {}. Databases they made (test, open pull requests') stay theirs: drop each once, CI makes it again. Keep them if another project here still uses them.\n",
             if old.len() == 1 { "is" } else { "are" },
             database_of(toml, "prod"),
         ));
@@ -675,8 +588,8 @@ async fn link(at: &Where, toml: &Toml, w: &Waiting) -> Result<()> {
 /// The tokens printed for the person to place, where gh can't (shown once): on GitHub with gh missing, or for another
 /// host's CI, in words that host's CI understands. A token this run didn't make isn't printed: its secret stays as it is.
 fn shown(tokens: &Tokens, toml: &Toml, github: bool) {
-    let name = toml.project.name.as_str(); // (validated by `init` before anything changed)
-    let dev = dev_secret(name);
+    let name = project_name(toml).unwrap_or_default(); // (refused by `init` before anything changed)
+    let dev = dev_secret(&name);
     let gate = if prod_approves(toml) { "prod's plan is approved in Pondra" } else { "prod with required reviewers" };
     let all: Vec<String> = [(dev.as_str(), &tokens.dev), ("PONDRA_TEST_TOKEN", &tokens.test), ("PONDRA_PROD_TOKEN", &tokens.prod)]
         .into_iter()
@@ -708,7 +621,7 @@ fn github(dir: &Path, gh_at: &GitHub, toml: &Toml, tokens: &Tokens) -> Result<()
     let repo = &gh_at.repo;
     let name = project_name(toml)?;
     let approved = prod_approves(toml); // (its approval is in Pondra: GitHub asks nobody, one approval not two)
-    let dev = dev_secret(name);
+    let dev = dev_secret(&name);
     let prod_env = format!("{name}-prod");
     let mut unplaced: Vec<String> = vec![]; // (NAME=value, each a token gh didn't take)
     let mut missing: Vec<String> = vec![]; // (what didn't take effect)
@@ -851,7 +764,7 @@ mod tests {
         assert_eq!(ci_user_of(&sales_test, "prod").unwrap(), "ci_prod_sales_test");
         // the stage comes first: project sales's test user is not sales_test's prod one, nor its test one
         assert_ne!(ci_user_of(&sales, "test").unwrap(), ci_user_of(&sales_test, "test").unwrap());
-        assert_eq!(dev_secret("Sales Team"), "PONDRA_DEV_TOKEN_SALES_TEAM");
+        assert_eq!(dev_secret(&project_name(&toml("Sales Team")).unwrap()), "PONDRA_DEV_TOKEN_SALES_TEAM");
         let err = ci_user_of(&toml(""), "prod").unwrap_err();
         assert_eq!(format!("{err:#}"), "pondra.toml's [project] name is empty: CI's users carry it");
     }
@@ -874,16 +787,6 @@ mod tests {
         let approved = workflow("sales", "0.0.0", "", true, true);
         assert!(approved.contains("code=0; pondra apply prod || code=$?") && approved.contains("\"$code\" = 3"), "{approved}");
         assert!(approved.contains("pondra approve --env prod, then run this job again") && !approved.contains("      - run: pondra apply prod\n"));
-    }
-
-    #[test]
-    fn the_workflow_of_before_is_recognised_only_as_we_wrote_it() {
-        for test in [true, false] {
-            let old = legacy_workflow("0.1.0", test);
-            assert!(is_legacy(&old), "ours, with test {test}");
-            assert!(!is_legacy(&format!("# mine\n{old}")), "an edited one is kept");
-        }
-        assert!(!is_legacy("name: something else\n"), "no pondra version: not ours");
     }
 
     #[test]
