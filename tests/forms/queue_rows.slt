@@ -323,7 +323,7 @@ statement error 0A000
 SELECT queue FROM qr_jobs GROUP BY queue FOR UPDATE SKIP LOCKED
 
 statement error 0A000
-SELECT id FROM qr_jobs UNION SELECT id FROM qr_done FOR UPDATE
+SELECT id FROM qr_jobs UNION SELECT id FROM qr_done FOR UPDATE SKIP LOCKED
 
 statement ok
 BEGIN READ ONLY
