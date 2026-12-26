@@ -1172,7 +1172,7 @@ fn templated(template: &str, parts: &[Expr]) -> Expr { crate::expander::filled(t
 /// DuckDB's `a ASOF [LEFT [OUTER]] JOIN b ON a.k = b.k AND a.t >= b.t`, and its `USING (k, t)`, read as `a ASOF JOIN b
 /// MATCH_CONDITION (pondra_duckdb_asof) ON …` (`…_left` for LEFT), the marker `asof::as_of_tree` takes the inequality of
 /// for Snowflake's MATCH_CONDITION, keeping a row with no match only for LEFT, as DuckDB does: generic reads Snowflake's
-/// form alone. A statement hook (`friendly.asof`).
+/// form alone, which may say LEFT too. A statement hook (`friendly.asof`).
 fn asof_on(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError>> {
     let r = Rest::of(p);
     let mut edits = Vec::new();
@@ -1188,10 +1188,12 @@ fn asof_on(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserEr
         if !r.is(j, Keyword::JOIN) {
             continue;
         }
-        let on = r.level(j + 1).find(|&k| r.is(k, Keyword::ON) || r.is(k, Keyword::MATCH_CONDITION) || r.is(k, Keyword::USING));
-        let Some(on) = on.filter(|&k| r.is(k, Keyword::ON) || r.is(k, Keyword::USING)) else { continue };
+        let Some(on) = r.level(j + 1).find(|&k| r.is(k, Keyword::ON) || r.is(k, Keyword::MATCH_CONDITION) || r.is(k, Keyword::USING)) else { continue };
         if left {
             edits.push(r.splice(i + 1, j, vec![]));
+        }
+        if r.is(on, Keyword::MATCH_CONDITION) {
+            continue; // (Snowflake's own keeps a row with no match, so its LEFT says what it does)
         }
         let marker = if left { "pondra_duckdb_asof_left" } else { "pondra_duckdb_asof" };
         edits.push(r.splice(on, on, vec![Piece::Text(format!("MATCH_CONDITION ({marker})"))]));

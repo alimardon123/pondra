@@ -612,6 +612,7 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
             Some((format, _)) if format == "json" => json_columns(&given, &mut names, &cols, &meta, &table_types),
             _ => vec![],
         };
+        let filled = &names[given.len().min(names.len())..]; // (the keys the sample didn't show, which a DEFAULT may fill)
         if names.is_empty() {
             // (a file with no rows: an empty one, or of blank lines, reads no columns; nothing is written or recorded for it. A JSON
             // file whose first rows are all `{}` has rows, though none names a column yet: it goes on with the table's)
@@ -620,7 +621,7 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
         }
         let decimals: Vec<usize> = given.iter().enumerate().filter(|(_, (c, _))| types.iter().any(|(n, t)| n == c && t.starts_with("DECIMAL"))).map(|(i, _)| i).collect();
         let query = match &p.reader {
-            Some((format, reader)) if !types.is_empty() => crate::routines::expand(lake, &reader_query(format, &p.url, reader, &types), &by.scope).await?,
+            Some((format, reader)) if !types.is_empty() => crate::routines::expand(lake, &defaults_in(reader_query(format, &p.url, reader, &types), filled, &meta, &table_types), &by.scope).await?,
             _ => p.query,
         };
         // (the columns whose texts INSERT's cast reads, each with its table column's type)
@@ -793,10 +794,11 @@ fn json_as(table_type: &str, inferred: Option<&DataType>) -> Option<String> {
 }
 
 /// The columns a JSON file is read with (`read_json`'s `types`): the sample's keys as `json_as` has them, and each column of the table that the
-/// sample didn't show, which `names`, the INSERT's columns, gets too. Not one with a DEFAULT or an identity: named, it would be NULL in every row without the key.
+/// sample didn't show, which `names`, the INSERT's columns, gets too (one with a DEFAULT has it in a row without the key, `defaults_in`). Not an
+/// identity column: named, it would be NULL in every row without the key.
 fn json_columns(given: &[(String, DataType)], names: &mut Vec<String>, cols: &[String], meta: &TableMeta, table_types: &BTreeMap<String, String>) -> Vec<(String, String)> {
     let mut types: Vec<(String, String)> = given.iter().filter_map(|(c, inferred)| Some((c.clone(), json_as(table_types.get(c)?, Some(inferred))?))).collect();
-    let plain = |c: &String| meta.list().columns.iter().any(|m| !m.dropped && m.name == *c && m.default.is_none() && m.identity.is_none());
+    let plain = |c: &String| meta.list().columns.iter().any(|m| !m.dropped && m.name == *c && m.identity.is_none());
     for c in cols.iter().filter(|c| !given.iter().any(|(g, _)| g == *c) && plain(*c)) {
         if let Some(t) = table_types.get(c).and_then(|t| json_as(t, None)) {
             types.push((c.clone(), t)); // (after the others: `read_json` gives the keys it adds in this order, last)
@@ -804,6 +806,20 @@ fn json_columns(given: &[(String, DataType)], names: &mut Vec<String>, cols: &[S
         }
     }
     types
+}
+
+/// The `query` of a JSON file with the DEFAULT of each of `columns` that has one where a row has no value for it: its sample showed no such key,
+/// so most of its rows have none (a key first seen past the sample lost its values until 12-26).
+fn defaults_in(query: String, columns: &[String], meta: &TableMeta, table_types: &BTreeMap<String, String>) -> String {
+    let given: Vec<String> = columns.iter().filter_map(|c| {
+        let (default, to) = (crate::rules::rows::default_sql(meta, c)?, crate::answer::cast_named(table_types.get(c)?));
+        let c = crate::text::quoted(c);
+        Some(format!("coalesce(CAST({c} AS {to}), CAST({default} AS {to})) AS {c}"))
+    }).collect();
+    match (given.is_empty(), query.strip_prefix("SELECT * ")) {
+        (false, Some(from)) => format!("SELECT * REPLACE ({}) {from}", given.join(", ")),
+        _ => query,
+    }
 }
 
 /// A loaded file as a person reads it: the lake's own by its place in the lake (`files/d/a.csv`), another by its URL.

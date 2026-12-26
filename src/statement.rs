@@ -680,8 +680,8 @@ pub(crate) fn writes_rows(one: &str) -> bool {
 /// or several statements. Such a statement is answered from a read, and a `pondra sql` process leaves it to a guest that
 /// reads (`node::Guest::Reads`).
 pub(crate) fn plain_statement(one: &str) -> bool {
-    if writes_rows(one) {
-        return false; // (told by its first word, however long it is)
+    if writes_rows(one) || crate::text::head(one) == "restore" {
+        return false; // (told by its first word, however long it is; `RESTORE TABLE` is a MERGE once read, `past::restore`)
     }
     let one = &*crate::text::uncommented(one);
     !crate::write::checkpoint(one) && !routines::runs_procedure(one) && crate::write::parse(one).is_none() && !routines::several(one) && crate::text::control(one).is_none() && !crate::set::is(one) && crate::with_writes::of(one).is_none() && crate::cursors::of(one).is_none()
@@ -2131,6 +2131,15 @@ mod tests {
             }
         }
         assert!(found.is_empty(), "these start SQL outside statement::run (call run, or run_rows inside the node): {found:?}");
+    }
+
+    /// `RESTORE TABLE` writes, a MERGE once read, so a lone `pondra sql` opens a guest that may write for it.
+    #[test]
+    fn a_restore_is_no_read() {
+        use crate::lifecycle::Guest;
+        for (sql, guest) in [("RESTORE TABLE t TO VERSION AS OF 1", Guest::Writes), ("-- back\nrestore table t to version as of 1", Guest::Writes), ("SELECT restore FROM t", Guest::Reads)] {
+            assert!(super::guest_for(sql) == guest, "{sql}");
+        }
     }
 
     /// A caller inside the node is answered from no door's results cache and keeps nothing in one, whole.

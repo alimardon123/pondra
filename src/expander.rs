@@ -1217,6 +1217,15 @@ impl VisitorMut for Expander<'_> {
     }
 
     fn post_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<Self::Break> {
+        if let TableFactor::Function { name, args, alias, with_ordinality, .. } = t {
+            // (`LATERAL f(o.x)` is `f(o.x)`, which sees the tables before it too, as in Postgres)
+            if self.find(name, Kind::Table).is_some() {
+                let args = Some(ast::TableFunctionArgs { args: std::mem::take(args), settings: None });
+                *t = TableFactor::Table {
+                    name: name.clone(), alias: alias.take(), args, with_hints: vec![], version: None, with_ordinality: *with_ordinality, partitions: vec![], json_path: None, sample: None, index_hints: vec![],
+                };
+            }
+        }
         if let (TableFactor::Table { name, args: None, .. }, false) = (&mut *t, self.outside.is_empty()) {
             let parts: Vec<String> = object(name).split('.').map(str::to_string).collect();
             match crate::ext_names::attached_table(self.outside, &parts) {
@@ -1268,7 +1277,7 @@ impl VisitorMut for Expander<'_> {
             *t = TableFactor::Derived { lateral: false, subquery: Box::new(q), alias, sample: None };
             return ControlFlow::Continue(());
         }
-        let TableFactor::Table { name, alias, args: Some(args), .. } = t else { return ControlFlow::Continue(()) };
+        let TableFactor::Table { name, alias, args: Some(args), with_ordinality, .. } = t else { return ControlFlow::Continue(()) };
         let Some((found, r)) = self.find(name, Kind::Table) else { return ControlFlow::Continue(()) };
         if r.python() {
             return match self.whole(&found, r, &args.args) {
@@ -1291,6 +1300,11 @@ impl VisitorMut for Expander<'_> {
                 parse_query(&format!("SELECT {select} FROM ({}) AS {ROWS}({})", crate::text::print(&q), cols.iter().map(|(c, _)| quoted(c)).collect::<Vec<_>>().join(", ")))
             }
             None => Ok(q),
+        });
+        // (`f(x) WITH ORDINALITY`, Postgres's: each row's place as a last column. It was left out unsaid until 12-26)
+        let q = q.and_then(|q| match *with_ordinality {
+            true => parse_query(&format!("SELECT *, row_number() OVER () AS ordinality FROM ({}) AS {ROWS}", crate::text::print(&q))),
+            false => Ok(q),
         });
         let q = match q {
             Ok(q) => q,

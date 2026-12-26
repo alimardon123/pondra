@@ -320,6 +320,14 @@ pub(crate) fn command() -> clap::Command {
     })
 }
 
+/// An argument that begins with a SQL comment (`-- the day's orders`, a line, and its query) as a text and no flag: with a space before it.
+fn commented(arg: std::ffi::OsString) -> std::ffi::OsString {
+    match arg.to_str() {
+        Some(a) if a.strip_prefix("--").is_some_and(|c| c.starts_with(char::is_whitespace)) => format!(" {a}").into(),
+        _ => arg,
+    }
+}
+
 /// `args` parsed as `run` parses its command line (`pondra server install` checks a service's options with it).
 pub(crate) fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Cli, clap::Error> {
     let m = command().try_get_matches_from(args)?;
@@ -500,7 +508,7 @@ fn mistyped(word: &str, c: &str) -> bool {
 async fn run() -> anyhow::Result<()> {
     crate::env::refuse_renamed()?; // (a setting's old name in the environment: said before anything reads one)
     crate::env::refuse_unknown()?;
-    let matches = command().try_get_matches().unwrap_or_else(|e| {
+    let matches = command().try_get_matches_from(std::env::args_os().map(commented)).unwrap_or_else(|e| {
         // (a lake and a statement, as `duckdb file "SELECT 1"` takes them)
         let args: Vec<String> = std::env::args().skip(1).collect();
         if let ([lake, statement], clap::error::ErrorKind::ArgumentConflict) = (&args[..], e.kind()) {
@@ -879,6 +887,16 @@ mod tests {
             }
         }
         assert!(changed.is_empty(), "{} changed: diff each with tests/fixtures/help/, and copy it there if that is meant", changed.join(", "));
+    }
+
+    /// A statement may begin with a comment; a flag is still a flag, and `--` alone ends them.
+    #[test]
+    fn a_statement_that_begins_with_a_comment_is_no_flag() {
+        let read = |args: &[&str]| super::command().try_get_matches_from(args.iter().map(|a| super::commented(a.into())));
+        let query = |args: &[&str]| read(args).unwrap().subcommand().unwrap().1.get_one::<String>("query").cloned().unwrap();
+        assert_eq!(query(&["pondra", "sql", "--lake", "l", "-- one\nSELECT 1"]).trim(), "-- one\nSELECT 1");
+        assert_eq!(query(&["pondra", "sql", "--", "-- one\nSELECT 1"]).trim(), "-- one\nSELECT 1");
+        assert!(read(&["pondra", "sql", "--lak", "l", "SELECT 1"]).is_err());
     }
 
     /// A setting's flag is given only when it is on the command line, as it was written there; else the environment holds.
