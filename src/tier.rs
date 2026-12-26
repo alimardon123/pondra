@@ -2588,7 +2588,7 @@ impl Encoding {
         let ((stats, bounds), nulls, sketch) = (crate::bounds::kept(&seen.ranges(done.stats.as_ref()), typed), Some(seen.nulls()), sketches.map(|s| s.done()).unwrap_or_default());
         let (bytes, sizes, split_offsets) = (done.bytes.len() as u64, done.stats.sizes(), done.stats.split_offsets());
         let buf = done.bytes;
-        Ok((buf, DataFile { rows: rows as u64, bytes, stats, bounds, sizes, nulls, sketch, sys, split_offsets, format: crate::file_formats::recorded(format), ..Default::default() }))
+        Ok((buf, DataFile { rows: rows as u64, bytes, stats, bounds, sizes, nulls, sketch, sys, split_offsets, format: crate::file_formats::recorded(format), words: done.words, ..Default::default() }))
     }
 
     /// The file finished and put in the table's folder, and its hot columns held there (a table whose
