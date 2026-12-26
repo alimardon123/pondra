@@ -51,6 +51,20 @@ mod null_builder;
 
 pub(crate) use metrics::GroupByMetrics;
 
+/// The half of a hash that an entry of 8 bytes holds beside its group's index: a table of groups is that small, and values
+/// that share a half are told apart by the values themselves.
+#[inline]
+fn hash_half(hash: u64) -> u32 {
+    hash as u32
+}
+
+/// The hash that such an entry goes into its table by, from the half alone: a table's place is the low bits, its tag the
+/// highest.
+#[inline]
+fn spread(half: u32) -> u64 {
+    (half as u64) << 32 | half as u64
+}
+
 /// Stores the group values during hash aggregation.
 ///
 /// # Background
