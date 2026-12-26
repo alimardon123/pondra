@@ -19,7 +19,7 @@ c. "connect() while a node is open here: the same lake another connection to it 
    the other still answering), another lake and another memory lake a node each beside this process, a URL a
    connection; local() and open() warn that they go at 1.0"
 d. "a misspelt setting is refused naming the nearest; a session's settings (`settings=`) are SET as it opens, and one SET
-   refuses refuses the open by name"
+   refuses refuses the open by name; a bucket that refuses the keys refuses it at once"
 e. "a setting changed on a later open is refused naming it"
 f. "50 opens and closes leave no threads or open files, and each close takes under 100 ms" (Linux)
 g. "a fork's child: its parent's connection refused by name, connect() there a node beside it; the parent still
@@ -271,6 +271,32 @@ def child_second():
         shutil.rmtree(scratch, ignore_errors=True)
 
 
+def refused_keys():
+    """What connect() says of a lake in a bucket that refuses its keys, and the seconds it took: a bucket's stand-in, here."""
+    import http.server, threading
+
+    class Refuses(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            said = b"<Error><Code>InvalidAccessKeyId</Code><Message>The key you provided does not exist.</Message></Error>"
+            self.send_response(403)
+            self.send_header("content-length", str(len(said)))
+            self.end_headers()
+            self.wfile.write(said)
+
+        do_PUT = do_POST = do_DELETE = do_GET
+
+        def log_message(self, *_): pass
+
+    bucket = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Refuses)
+    threading.Thread(target=bucket.serve_forever, daemon=True).start()
+    os.environ.update(AWS_ENDPOINT_URL=f"http://127.0.0.1:{bucket.server_port}", AWS_ALLOW_HTTP="true", AWS_REGION="us-east-1", AWS_ACCESS_KEY_ID="none", AWS_SECRET_ACCESS_KEY="none")
+    t0 = time.monotonic()
+    try:
+        return refusal("s3://nowhere/lake"), time.monotonic() - t0
+    finally:
+        bucket.shutdown()
+
+
 def child_misspelt():
     import pondra
     scratch = tempfile.mkdtemp(prefix="inprocess-check-")
@@ -282,7 +308,7 @@ def child_misspelt():
         db = pondra.connect(lake, settings={"default_file_format": "PARQUET", "application_name": "check's"})
         shown = [list(db.sql(f"SHOW {n}").rows()[0].values())[0] for n in ("default_file_format", "application_name")]
         db.close()
-        return {"message": message, "refused": refused, "address": address, "shown": shown}
+        return {"message": message, "refused": refused, "address": address, "shown": shown, "keys": refused_keys()}
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
@@ -547,6 +573,9 @@ def judge_misspelt(f):
     said, made = f["address"]
     yield said is not None and "restarted" not in said and "http://localhost:8080" in said and "localhost:8080" not in made, f"a server's address with no http:// is no new lake: {said or 'opened'}, {made} there"
     yield f["shown"] == ["parquet", "check's"], f"settings= SETs the session's, as it opens: SHOW gives {f['shown']}"
+    said, secs = f["keys"]
+    once = (said or "").count("InvalidAccessKeyId") == 1 and "s3://nowhere/lake" in said
+    yield once and secs < 5, f"a bucket that refuses the keys is said once, at once: after {secs:.1f} s, {said or 'opened'}"
 
 
 def judge_changed(f):
