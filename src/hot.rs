@@ -232,7 +232,7 @@ impl Held {
         let mut b = self.batch(projection, i);
         b.cells.extend(out.iter().map(|&(c, _)| self.columns[c].cell(i)));
         for (at, (c, out)) in out.iter().enumerate() {
-            let stay = out.rest(&b.cells[projection.len() + at], self.columns[*c].ends(i))?;
+            let stay = out.scanned(&b.cells[projection.len() + at], self.columns[*c].ends(i))?;
             b = b.kept(stay, None)?;
         }
         b.cells.truncate(projection.len());
@@ -1613,10 +1613,14 @@ pub(crate) fn asked(plan: &Arc<dyn ExecutionPlan>, column: usize, join: &crate::
     Some(DataSourceExec::from_data_source(HotSource { keys: Arc::new(keys), ..s.clone() }))
 }
 
-/// `plan` as a hot scan that leaves out the rows whose `column` is one of `out`; None for another step.
+/// `plan` as a hot scan that leaves out the rows whose `column` is one of `out`; None for another step, or a column that isn't
+/// looked up by its number (the join's own may be a wider one, cast from it).
 pub(crate) fn leaving(plan: &Arc<dyn ExecutionPlan>, column: usize, out: &Arc<LeftOut>) -> Option<Arc<dyn ExecutionPlan>> {
     let s = plan.downcast_ref::<DataSourceExec>()?.data_source().downcast_ref::<HotSource>().filter(|s| s.fetch.is_none())?;
     let column = *s.projection_indices().get(column)?;
+    if !crate::kept_keys::told(s.schema.field(column).data_type()) {
+        return None;
+    }
     let out = s.out.iter().cloned().chain([(column, out.clone())]).collect();
     Some(DataSourceExec::from_data_source(HotSource { out: Arc::new(out), stats: stats_for(s.parts.len()), ..s.clone() }))
 }
