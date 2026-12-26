@@ -203,6 +203,7 @@ mod one_row;
 mod short_lists; // (an alias's or a WITH's list of names, shorter than what it names)
 mod true_keys;
 mod whole_groups; // (a GROUP BY's plain keys beside ROLLUP and its like, a set of their own before DataFusion plans it)
+mod dropped_clauses; // (a FILTER, DISTINCT or OVER beside a function that takes none, refused before DataFusion plans it without)
 mod whole_windows; // (each window call's whole window, written out before DataFusion plans it)
 mod whole_rows; // (a FROM item's name as its row, where the planner refuses it: Postgres's; `planned_in`)
 mod whole_table; // (`TABLE t`, a query of all a table's rows: `SELECT * FROM t` before a parse)
