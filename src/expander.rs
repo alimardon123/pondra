@@ -333,6 +333,18 @@ fn output_names(q: &mut ast::Query) -> bool {
 /// Whether `e` casts a value: DataFusion names it as the value.
 fn is_cast(e: &Expr) -> bool { matches!(e, Expr::Cast { .. } | Expr::TypedString(_)) }
 
+/// Whether `e` is a JSON operator with its path or key written beside it, both of which are in its name (`pg_json::planner`).
+fn path(e: &Expr) -> bool {
+    use ast::BinaryOperator as Op;
+    let Expr::BinaryOp { op, right, .. } = e else { return false };
+    let Expr::Value(v) = right.as_ref() else { return false };
+    match op {
+        Op::Arrow | Op::LongArrow | Op::HashArrow | Op::HashLongArrow | Op::HashMinus | Op::AtArrow | Op::ArrowAt | Op::Question | Op::QuestionAnd | Op::QuestionPipe => v.value != ast::Value::Null,
+        Op::Minus => matches!(v.value, ast::Value::SingleQuotedString(_)),
+        _ => false,
+    }
+}
+
 /// Whether `e` reads a subquery, which DataFusion names `(<subquery>)` whatever it reads.
 fn is_subquery(e: &Expr) -> bool { matches!(e, Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. }) }
 
@@ -659,12 +671,12 @@ fn select_names(body: &mut ast::SetExpr, sorted: &[String]) -> bool {
                 }
                 // (as written only where DataFusion can't have named another item so: it names a subquery
                 // by its column, a literal by its type, `Int64(1)`, and a cast by what it casts; but `NULL`,
-                // `count(*)` and `t.a + t.b` as they are written)
-                let unlike = key.0 || crate::walk::visit_expressions(e, |x| match x {
-                    Expr::Value(v) if v.value != ast::Value::Null => ControlFlow::Break(()),
-                    x if is_cast(x) || is_subquery(x) => ControlFlow::Break(()),
-                    _ => ControlFlow::Continue(()),
-                }).is_break();
+                // `count(*)`, `t.a + t.b` and `t.j ->> 'k'` (`path`) as they are written)
+                let mut literals = 0;
+                let unlike = key.0 || crate::walk::visit_expressions(e, |x| {
+                    literals += i32::from(matches!(x, Expr::Value(v) if v.value != ast::Value::Null)) - i32::from(path(x));
+                    if is_cast(x) || is_subquery(x) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+                }).is_break() || literals > 0;
                 let written = e.to_string();
                 let name = (usize::from(!unlike)..).map(|i| if i == 0 { written.clone() } else { format!("{written}_{i}") })
                     .find(|m| !names.iter().any(|x| x.as_deref() == Some(m.as_str()))).expect("a free name");

@@ -250,6 +250,7 @@ mod kept_keys;
 mod keys_first;
 mod best_pages;
 mod same_names;
+mod same_values; // (whether a plan whose select lists were moved still gives the values it gave)
 mod apart;
 mod late_rows;
 mod eager;

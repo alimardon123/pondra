@@ -253,6 +253,7 @@ kept_keys engine
 keys_first engine
 best_pages engine
 same_names engine
+same_values engine
 kept engine
 kept_order engine
 refusals engine
