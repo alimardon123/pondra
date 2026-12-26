@@ -389,8 +389,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `rank()`'s or `dense_rank()`'s, a page's with no PARTITION BY) gets the first step alone, under the window (`best_rows.rs`):
    it only lets go of rows that others of its partition already put past the last number asked for, those that tie with the
    last kept for the two ranks, so the window's answer hangs on nothing it does. A window that also computes a function that
-   reads other rows (`lead`, `count`) is left alone. `cargo test --lib first_rows:: best_rows::`, tests/forms/first_rows.slt,
-   best_rows.slt
+   reads other rows (`lead`, `count`) is left alone. DataFusion's own rule for such a filter, a heap for each partition
+   (`WindowTopN`, `enable_window_topn`), is left out: it took a filter on another column for the ranking's, kept too many rows of a
+   key named twice in PARTITION BY, panicked over a ranking with no ORDER BY of its own, and its heaps don't spill.
+   `cargo test --lib first_rows:: best_rows:: a_rankings_first_rows`, tests/forms/first_rows.slt, best_rows.slt
 572. **Lists in an order come from rows sorted once** (`ordered_aggs::ListsInOrder`). An aggregation whose `array_agg`s and
    `string_agg`s say an order is one step: under a GROUP BY over its groups' rows sorted by group and then by the first list's
    order, with none over the partitions' sorted rows merged. A list that says another order holds its rows and sorts them when
