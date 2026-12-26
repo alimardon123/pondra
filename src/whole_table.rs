@@ -55,6 +55,8 @@ fn is_query(tokens: &[Solid], i: usize) -> bool {
         }),
         (_, Some(K::AS)) => !(0..last).rev().take_while(|&j| !matches!(tokens[j].token, Token::SemiColon)).any(|j| matches!(word(j), Some(K::MACRO | K::FUNCTION))),
         (_, Some(K::EXPLAIN)) => true,
+        // (`DECLARE c CURSOR FOR TABLE t`)
+        (_, Some(K::FOR)) => (0..last).rev().take_while(|&j| !matches!(tokens[j].token, Token::SemiColon)).last().and_then(word) == Some(K::DECLARE),
         (_, Some(K::ANALYZE | K::VERBOSE)) => (0..last).rev().map(word).find(|w| !matches!(w, Some(K::ANALYZE | K::VERBOSE))) == Some(Some(K::EXPLAIN)),
         (_, Some(K::ALL | K::DISTINCT)) => after_set(before(last, 1)),
         (_, Some(K::NAME)) if before(last, 1) == Some(K::BY) => true,
@@ -88,6 +90,7 @@ mod tests {
             ("INSERT INTO b BY NAME TABLE c", "INSERT INTO b BY NAME SELECT * FROM c"),
             ("EXPLAIN ANALYZE VERBOSE TABLE t", "EXPLAIN ANALYZE VERBOSE SELECT * FROM t"),
             ("EXPLAIN (FORMAT text) TABLE t", "EXPLAIN (FORMAT text) SELECT * FROM t"),
+            ("DECLARE c CURSOR WITH HOLD FOR TABLE t", "DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t"),
             ("COPY (TABLE t) TO 'f.csv'", "COPY (SELECT * FROM t) TO 'f.csv'"),
         ] {
             assert_eq!(crate::passes::get().text(sql).unwrap(), want);
