@@ -18,7 +18,8 @@ query had half of the answer already: it grouped such a side by its keys before 
 1. **The side that only says which keys are there hands on a row of each** (`keys_once::KeysOnce`): the right of a LEFT SEMI, ANTI or MARK join, the left of a RIGHT one.
    A set of the keys met so far drops the rows whose key was handed on. What the join's own filter reads of that side counts as key too.
 2. **It is a filter, not a GROUP BY.** Rows go on as they come, so nothing waits, and the join doesn't mind a key that comes twice. So the set may be let go of at any time: past a
-   million keys, where the query's memory has no room for it, or once 32,768 rows show that few keys repeat (under eight rows a key). A wrong guess costs that look, never an answer.
+   million keys or 256 MB of them, where the query's memory has no room for it, or once 32,768 rows show that few keys repeat (under eight rows a key), whatever the catalog told. A wrong
+   guess costs that look, never an answer.
 3. **What the tables know decides first.** Where the catalog's counts of values tell of fewer than eight rows a key, or fewer than four rows asked a key, the join is left as it was: a few rows
    asked of many meet few repeats. A GROUP BY's groups are left too.
 4. **It comes before the joins' sides are picked, and says how few rows it hands on.** So the few keys become the join's table, and the big side stays where it lies, with no exchange. A
