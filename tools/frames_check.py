@@ -796,6 +796,25 @@ def streams(con):
             return e.sqlstate, "Divide by zero" in str(e)
     for name, read in {"rows": late.rows, "a table": late.to_arrow, "batches": lambda: late.to_arrow_reader().read_all()}.items():
         checks[f"a query that fails after its first rows says why: {name}"] = why(read) == ("22012", True)
+    here = pondra.connect(":memory:")
+    fails = "SELECT 10 / (290000 - i) AS q FROM generate_series(1, 300000) g(i)"
+    for form in ("json", "csv", "arrow"):
+        checks[f"in this process too: {form}"] = why(lambda: here._post(fails, format=form)) == ("22012", True)
+    left = here.sql("SELECT i FROM generate_series(1, 10000000) g(i)").to_arrow_reader()
+    with here.sql("SELECT i FROM generate_series(1, 10000000) g(i)").to_arrow_reader() as batches:
+        next(batches)
+    at = time.time()
+    here.close()
+    checks["a reader left open holds up no close()"] = time.time() - at < 10
+
+    def rest():
+        try:
+            return sum(b.num_rows for b in left)
+        except Exception as e:
+            return str(e)
+    checks["and never ends as if it were whole"] = "closed before its end" in str(rest())
+    named = type("Named", (pd.DataFrame,), {})({"id": [6]}, index=["x"])
+    checks["a subclass of a pandas DataFrame gives no index"] = con.from_arrow(named).rows() == [{"id": 6}]
     return checks
 
 

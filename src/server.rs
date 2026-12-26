@@ -668,6 +668,9 @@ fn respond(r: crate::answer::Settled, format: Option<&str>, node: &crate::node_s
         Settled::Pieces(h) if ends == Ends::Trailers => {
             return ([("content-type", crate::answer::content_type(format)), ("trailer", TRAILERS)], pieces_with_trailers(h, node)).into_response();
         }
+        Settled::Pieces(h) if ends == Ends::Said => {
+            return ([("content-type", crate::answer::content_type(format)), (LATE, IN_BODY)], pieces(h, node, ends)).into_response(); // (its client looks for the last words only here)
+        }
         Settled::Pieces(h) => pieces(h, node, ends),
         Settled::Said(v) => return Json(v).into_response(),
         Settled::Sent => return StatusCode::NO_CONTENT.into_response(),
@@ -677,6 +680,10 @@ fn respond(r: crate::answer::Settled, format: Option<&str>, node: &crate::node_s
 
 /// The trailers an answer in pieces ends with, for a client that takes them (`pieces_with_trailers`).
 const TRAILERS: &str = "x-pondra-sqlstate, x-pondra-error, x-pondra-notices";
+
+/// The header by which a client says that it looks for an answer's last words, and an answer that it may end with them.
+const LATE: &str = "x-pondra-late-error";
+const IN_BODY: &str = "in-body";
 
 /// How an answer in pieces ends that fails after its first rows were sent.
 #[derive(Clone, Copy, PartialEq)]
@@ -697,7 +704,7 @@ impl Ends {
         let says = |name: &str, value: &str| headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|t| t.trim().eq_ignore_ascii_case(value));
         match says("te", "trailers") {
             true => Ends::Trailers,
-            false if says("x-pondra-late-error", "in-body") => Ends::Said,
+            false if says(LATE, IN_BODY) => Ends::Said,
             false => Ends::Cut,
         }
     }

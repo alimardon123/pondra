@@ -1027,7 +1027,7 @@ class Frame:
 
     def to_arrow_reader(self):
         """Run it: a pyarrow RecordBatchReader, each batch read from the node as it is taken, so an answer larger than memory goes
-        through a program a batch at a time. The query ends when the reader is closed."""
+        through a program a batch at a time. The query ends when the reader is closed or let go."""
         _installed("pyarrow", "to_arrow_reader()")
         return self._con._frame_reader(self)
 

@@ -18,6 +18,7 @@ import threading
 import urllib.parse
 import uuid
 import warnings
+import weakref
 
 from . import client
 
@@ -169,7 +170,8 @@ class _Body(io.RawIOBase):
 
     def _next(self, take=ctypes.string_at):
         """The body's next piece, as `take` takes it from its address and length while the library holds it (a copy of its
-        bytes), or None at its end. A body whose work failed before its end is an error, never a shorter body."""
+        bytes), or None at its end. A body whose work failed before its end, or that was closed before it, is an error, never a
+        shorter body."""
         piece = Piece()
 
         def read(answer):
@@ -177,7 +179,10 @@ class _Body(io.RawIOBase):
             return got, take(piece.data, piece.len) if got == 1 else None
 
         while True:
-            got, taken = self._slice(read) or (0, None)
+            said = self._slice(read)
+            if said is None:
+                raise ValueError("the answer was closed before its end")
+            got, taken = said
             if got == 0:
                 return None
             if got == 1:
@@ -192,7 +197,7 @@ class _Body(io.RawIOBase):
         return pa.Table.from_batches(batches) if batches else pa.table({})
 
     def reader(self):
-        """The same as a pyarrow reader: each batch is asked of the node as it is taken, and the query ends with the reader."""
+        """The same as a pyarrow reader: each batch is asked of the node as it is taken, and the query ends as the reader is let go."""
         import pyarrow as pa
         first = self._next(_batch)
 
@@ -209,6 +214,8 @@ class _Body(io.RawIOBase):
 
     def readinto(self, buffer):
         if self._at == len(self._piece):
+            if self._answer is None:  # (a watch that its caller closed: its lines end)
+                return 0
             piece = self._next()
             if piece is None:
                 return 0
@@ -290,6 +297,7 @@ def opener(db):
             if status >= 400:  # (raised as `_call` reads a refusal: its code, headers and body)
                 raise client._Refused(status, head, body.readall())
             if stream:
+                db._bodies.add(body)
                 answered, body = Response(status, head, body if head.get("content-type") == _BATCHES else io.BufferedReader(body)), None
                 return answered
             return Response(status, head, _Given(body.table()) if head.get("content-type") == _BATCHES else io.BytesIO(body.readall()))
@@ -349,7 +357,7 @@ def _connection(token):
     db = client.Pondra(_HELD["url"], token)
     db.owner, db._handle, db._pid = _HELD["owner"], _HELD["handle"], os.getpid()
     db.lake = _HELD["lake"]  # (where the lake is: a folder, a bucket's URL, or ":memory:")
-    db._inproc = opener(db)
+    db._inproc, db._bodies = opener(db), weakref.WeakSet()  # (the answers still read as they come: `close` ends them)
     _HELD["connections"] += 1
     atexit.register(db.close)
     return db
@@ -367,6 +375,8 @@ def close(db):
     are its parent's, and the child must not stop them."""
     if db._pid != os.getpid():
         return
+    for body in list(getattr(db, "_bodies", ())):  # (a reader or a watch left open: the node would wait for its request to end)
+        body.close()
     if db._handle is not None and db._handle == _HELD.get("handle"):
         _HELD["connections"] -= 1
         if not _HELD["connections"]:

@@ -82,7 +82,7 @@ async function* linesOf(body) {
 const LAST_WORDS = "\nx-pondra-error: ";
 
 /** `r`, an answer sent in pieces, whose body fails with what its last line says where the query failed after its first rows were sent
- * (`last_words` in src/server.rs, for a request with `x-pondra-late-error`). */
+ * (`last_words` in src/server.rs, where the answer's `x-pondra-late-error` says that it may). */
 function told(r) {
   const reader = r.body.getReader();
   const ends = []; // (its last pieces, 64 KB of them at least)
@@ -386,7 +386,7 @@ export class Pondra extends Statements {
         const said = r.headers.get("x-pondra-notices");
         this.notices = said ? JSON.parse(said) : [];
         if (this.onNotice) this.notices.forEach((n) => this.onNotice(n));
-        if (r.ok) return r.body && path.startsWith("/sql") && !r.headers.get("content-length") ? told(r) : r;
+        if (r.ok) return r.body && r.headers.get("x-pondra-late-error") ? told(r) : r;
         const sqlstate = r.headers.get("x-pondra-sqlstate") || "XX000"; // (Postgres's code: 23514 a CHECK, 40001 try again…)
         error = Object.assign(new Error(`${r.status}: ${(await r.text()).slice(0, 500)}`), { sqlstate, status: r.status });
         this._holds(session, url, path, r, sqlstate);

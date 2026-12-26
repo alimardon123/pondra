@@ -2390,7 +2390,7 @@ async fn send_rest(out: Vec<RecordBatch>, mut stream: datafusion::physical_plan:
             Ok(vec![])
         }
         Err(e) => {
-            tell(&tx, &why, crate::codes::coded(crate::codes::of(&e), format!("{e:#}")));
+            tell(&tx, &why, crate::codes::coded(crate::codes::of(&e), crate::codes::words(&e))); // (as it would be refused before its first rows)
             Err(e)
         }
     }

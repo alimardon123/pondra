@@ -1,7 +1,7 @@
 """The client: `connect()` to a node over HTTP, or to a lake, its node in this process (`inprocess.py`) or
 beside it (`_child`). Queries become frames (`frame.py`); writes, scripts and procedures run at once."""
 import atexit
-import base64, collections, contextlib, copy
+import base64, collections, contextlib
 import importlib.util
 import io
 import itertools
@@ -181,18 +181,14 @@ _LAST_WORDS = b"\nx-pondra-error: "
 
 
 def _late(end, headers):
-    """A node sent an answer's first rows, and then its query failed: the last line of the body says why (`last_words` in src/server.rs, for
-    a request with `x-pondra-late-error`). It as the refusal it would have been before them, or None where `end`, the body's last bytes,
-    isn't such a line."""
-    if end[-2:] != b"}\n":  # (as every whole answer: nothing more is looked at)
+    """A node sent an answer's first rows, and then its query failed: the last line of the body says why (`last_words` in src/server.rs, where
+    the answer's `x-pondra-late-error` says that it may). It as the refusal it would have been before them, or None where `end`, the body's
+    last bytes, isn't such a line."""
+    at = end.rfind(_LAST_WORDS, max(0, len(end) - 65536)) if end[-2:] == b"}\n" and headers.get("x-pondra-late-error") else -1
+    if at < 0:
         return None
-    try:
-        said = json.loads(end[end.rindex(_LAST_WORDS, max(0, len(end) - 65536)) + len(_LAST_WORDS):])
-        head = copy.copy(headers)
-        head["x-pondra-sqlstate"] = said["sqlstate"]
-        return _Refused(said["status"], head, said["error"].encode())
-    except (ValueError, KeyError, TypeError):
-        return None
+    said = json.loads(end[at + len(_LAST_WORDS):])
+    return _Refused(said["status"], {**{k.lower(): v for k, v in headers.items()}, "x-pondra-sqlstate": said["sqlstate"]}, said["error"].encode())
 
 
 class _Request:
@@ -513,7 +509,7 @@ class Pondra(Statements):
             else:
                 self._reached = True
                 self._holds(session, url, path, r.headers)
-                if not stream:
+                if not stream or path.startswith("/sql"):  # (a watch's answer has none)
                     self._heard(r.headers)
                 return out
             if held:  # (the session's node: its transaction, temporary tables, settings and variables may have gone with it)
@@ -808,7 +804,7 @@ class Pondra(Statements):
         """A frame's rows as a pyarrow reader, its batches read from the node as they are taken (names found as `_frame_rows` does)."""
         import pyarrow as pa
         out, _ = self._finding(frame, lambda f: self._post(f.sql, f._params, f._sent, format="arrow", stream=True))
-        return out.reader() if hasattr(out, "reader") else pa.ipc.open_stream(_Taken(out))
+        return _closing(out.reader() if hasattr(out, "reader") else pa.ipc.open_stream(_Taken(out)))
 
     def _settled(self, frame):
         """`frame` for a statement that writes its rows, each Python name its SQL reads bound to what it is. Planned first
@@ -1581,13 +1577,17 @@ def _attach(name, value, views, sent, params):
         sent[name] = _arrow(value)
 
 
+def _pandas(v):
+    """pandas' own data, or a subclass of it (a GeoDataFrame)."""
+    return any(c.__module__.split(".")[0] == "pandas" for c in type(v).__mro__)
+
+
 def _data(v):
-    """pandas, Polars or Arrow data, or another library's that gives an Arrow stream (what SQL may name by its Python name; not
-    pyarrow's reader of batches, which is read only once)."""
-    kind = type(v).__module__.split(".")[0]
-    if kind in ("pandas", "polars", "pyarrow"):
+    """pandas, Polars or Arrow data, or another library's that gives an Arrow stream: what SQL may name by its Python name. Not what is
+    read only once (pyarrow's reader of batches, an iterator): a frame may run again."""
+    if _pandas(v) or type(v).__module__.split(".")[0] in ("polars", "pyarrow"):
         return hasattr(v, "__len__") or type(v).__name__ == "LazyFrame"
-    return hasattr(type(v), "__arrow_c_stream__")
+    return hasattr(type(v), "__arrow_c_stream__") and not hasattr(type(v), "__next__")
 
 
 def _arrow(data):
@@ -1600,9 +1600,16 @@ def _arrow(data):
         return data.to_arrow()
     if isinstance(data, (pa.Table, pa.RecordBatch)):
         return data
-    if hasattr(data, "__arrow_c_stream__") and type(data).__module__.split(".")[0] != "pandas":  # (pandas' own stream has its index too)
+    if hasattr(data, "__arrow_c_stream__") and not _pandas(data):  # (pandas' own stream has its index too)
         return pa.RecordBatchReader.from_stream(data).read_all()
     return pa.Table.from_pandas(data, preserve_index=False)
+
+
+def _closing(reader):
+    """A pyarrow reader whose `close()` (and `with`) lets go of what it reads from. One over a Python source only marks nothing: read
+    through Arrow's C stream, closing it releases the stream, and the source with it."""
+    import pyarrow as pa
+    return pa.RecordBatchReader.from_stream(reader)
 
 
 def _names_python(frame, temporary=()):

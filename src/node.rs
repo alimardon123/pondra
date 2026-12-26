@@ -23577,6 +23577,7 @@ mod tests {
                     let ask = |sql: &str| super::run::request("POST", &format!("/sql?format={format}"), &[(header.into(), asks.into())], sql.into(), None).unwrap();
                     let answer = crate::server::router(app.clone()).oneshot(ask("SELECT 10 / (290000 - i) AS q FROM t")).await.unwrap();
                     assert_eq!(answer.status(), 200, "its first rows came");
+                    assert_eq!(answer.headers().contains_key("x-pondra-late-error"), asks == "in-body", "a client is told to look only where it asked");
                     let (mut body, mut bytes, mut trailers, mut cut) = (answer.into_body(), vec![], None, false);
                     while let (false, Some(frame)) = (cut, body.frame().await) {
                         match frame.map(|f| f.into_data()) {
