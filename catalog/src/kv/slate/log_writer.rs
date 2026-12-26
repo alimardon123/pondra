@@ -834,6 +834,24 @@ mod tests {
         Ok(())
     }
 
+    /// Such a view moves ahead to a log of more files than one statement's reader takes too: nodes killed over and over leave one
+    /// with no snapshot, and a follower started beside its leader waited 10 s for the leader's flush (CI's `extensions`, 12-26).
+    #[tokio::test]
+    async fn a_view_that_skips_the_log_moves_ahead_to_a_long_one() -> anyhow::Result<()> {
+        let store: Store = Arc::new(InMemory::new());
+        let w = slate::Writer::open(store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
+        for c in 1..=slate::LOG_FILES + 10 {
+            w.write(&puts(&[("c", &c.to_string())]), &[]).await?;
+            w.db.flush_with_options(slatedb::config::FlushOptions { flush_type: slatedb::config::FlushType::Wal }).await?; // (a file each, now)
+        }
+        assert!(crate::kv::snapshot::opened(&store, false, None).await?.is_none(), "more than one statement's reader takes");
+        let r = slate::Reader::open(store.clone(), true, None, Duration::from_secs(60)).await?;
+        assert_eq!(r.get("c", false).await?, None, "the store's manifest doesn't have it");
+        r.ahead().await?;
+        assert_eq!(r.get("c", false).await?, Some(Bytes::from((slate::LOG_FILES + 10).to_string())), "the log's last commit");
+        Ok(())
+    }
+
     /// What a writer on the log wrote is not in a view that skips the log. Such a view moves ahead to it (`Kv::ahead`), answers every read from
     /// there, and goes on from the store once the store has as much. A writer that stops with a follower it never opened the store for opens it then.
     #[tokio::test]
