@@ -11,6 +11,8 @@ functions and procedures. A query comes back as a **frame**, which the
 
 ```python
 import pondra
+
+# Connect to the node on this machine
 db = pondra.connect("http://localhost:8080")
 ```
 
@@ -70,7 +72,14 @@ sent again (its first send plus `retry_secs`, as `auto-until<seconds>-…`), and
 until then plus two minutes, a day at most, so a resend is applied once.
 
 ```python norun
-db = pondra.connect(["http://10.0.0.1:8080", "http://10.0.0.2:8080", "http://10.0.0.3:8080"])
+nodes = [
+    "http://10.0.0.1:8080",
+    "http://10.0.0.2:8080",
+    "http://10.0.0.3:8080",
+]
+
+# Connect to the three nodes at once
+db = pondra.connect(nodes)
 ```
 
 While a node holds the connection's session (a transaction, temporary tables, `SET`, variables, the
@@ -82,6 +91,7 @@ db = pondra.connect("https://lake.example.com", token="your-token")
 ```
 
 ```python
+# A scratch lake, with a memory limit
 lake = pondra.connect("scratch", memory_gb=2)
 print(lake.sql("SELECT 1 AS one").rows())
 lake.close()
@@ -103,7 +113,13 @@ lake.close()
 | `db.console_url` | the console in a browser, as this connection. A lake's node that `connect()` opened answers only this program, so the link carries its key (`#key=…`) and works while the node runs: keep it to yourself, as a token |
 
 ```python
-print(db.urls == [db.url], db.producer.startswith("py-"), db.session != "", db.notices)
+# What the connection knows about itself
+print(
+    db.urls == [db.url],
+    db.producer.startswith("py-"),
+    db.session != "",
+    db.notices,
+)
 ```
 
 ```text
@@ -133,15 +149,35 @@ Pondra also finds Python names in the code that called it: a DataFrame called `e
 `extra`. `job`: a write retried with the same job is applied once.
 
 ```python
-db.sql("CREATE TABLE IF NOT EXISTS orders (id BIGINT, item VARCHAR, qty INT, amount DOUBLE)")
-db.append("orders", [{"id": 1, "item": "tea", "qty": 2, "amount": 7.0},
-                     {"id": 2, "item": "cake", "qty": 1, "amount": 4.5}])
+# A table, then two rows added to it
+db.sql(
+    """
+    CREATE TABLE IF NOT EXISTS orders (
+      id     BIGINT,
+      item   VARCHAR,
+      qty    INT,
+      amount DOUBLE
+    )
+    """
+)
+db.append(
+    "orders",
+    [
+        {"id": 1, "item": "tea", "qty": 2, "amount": 7.0},
+        {"id": 2, "item": "cake", "qty": 1, "amount": 4.5},
+    ],
+)
 
+# Rows over a minimum amount, with the value passed as $min
 print(db.sql("SELECT * FROM orders WHERE amount > $min ORDER BY id", min=5).rows())
 
+# A pandas frame, inserted by name
 import pandas as pd
+
 extra = pd.DataFrame({"id": [3], "item": ["tea"], "qty": [1], "amount": [3.5]})
 print(db.sql("INSERT INTO orders SELECT * FROM extra"))
+
+# Count the rows, and run a query with a parameter
 print(db.sql("SELECT count(*) AS n FROM orders").item())
 print(db.run("SELECT $x + 1 AS y", x=41).rows())
 ```
@@ -156,9 +192,15 @@ print(db.run("SELECT $x + 1 AS y", x=41).rows())
 A variable is the connection's, from SQL or from Python:
 
 ```python
+# A date variable in the session, and a minimum amount
 db.sql("DECLARE $since DATE = DATE '2026-09-01'")
 db.vars.top = 5
-print(db.vars.since, db.sql("SELECT item FROM orders WHERE amount > $top ORDER BY id").rows())
+print(
+    db.vars.since,
+    db.sql("SELECT item FROM orders WHERE amount > $top ORDER BY id").rows(),
+)
+
+# The names and values of the session's variables
 print(list(db.vars.keys()), list(db.vars.items()))
 ```
 
@@ -197,6 +239,7 @@ printf 'id;name\n1;tea\n2;cake\n' > sales.csv
 ```
 
 ```python
+# Read the semicolon-separated file
 db_files = pondra.connect("scratch")
 print(db_files.read_csv("sales.csv", separator=";").rows())
 db_files.close()
@@ -210,14 +253,26 @@ The readers take the sources SQL's `read_*` functions take. `scan_*` and `read_n
 methods under Polars' names, and `pondra.read_*` reads through the current connection:
 
 ```python
+# Files and tables written from one connection
 here = pondra.connect("py-files")
 here.sql("COPY (SELECT 1 AS id, 'tea' AS item) TO 'menu.parquet' (FORMAT parquet)")
 here.sql("COPY (SELECT 2 AS id, 'cake' AS item) TO 'menu.json' (FORMAT json)")
 here.sql("SELECT 3 AS id, 'milk' AS item").write_delta("menu_delta")
 here.sql("SELECT 4 AS id, 'juice' AS item").write_iceberg("menu_iceberg")
-print(here.read_parquet("menu.parquet").rows(), here.scan_parquet("menu.parquet").rows())
-print(here.read_json("menu.json").rows(), here.read_ndjson("menu.json").rows(), here.scan_ndjson("menu.json").rows())
+
+# Read each one back, eagerly and lazily
+print(
+    here.read_parquet("menu.parquet").rows(),
+    here.scan_parquet("menu.parquet").rows(),
+)
+print(
+    here.read_json("menu.json").rows(),
+    here.read_ndjson("menu.json").rows(),
+    here.scan_ndjson("menu.json").rows(),
+)
 print(here.read_delta("menu_delta").rows(), here.read_iceberg("menu_iceberg").rows())
+
+# The module reads too, and the current connection is this one
 print(pondra.read_parquet("menu.parquet").rows(), pondra.current().url == here.url)
 here.close()
 ```
@@ -242,14 +297,32 @@ block of row ids they were given. `duplicate` is true for a retry that was alrea
 `conflict` is true when the write's `prev` didn't match. `ms` is the commit's time in milliseconds.
 
 ```python
+# Write a whole table, then append rows to it
 print(db.write_table("orders_copy", db.table("orders")))
-print(db.write_table("orders_copy", [{"id": 9, "item": "juice", "qty": 1, "amount": 2.0}], mode="append"))
+print(
+    db.write_table(
+        "orders_copy",
+        [{"id": 9, "item": "juice", "qty": 1, "amount": 2.0}],
+        mode="append",
+    )
+)
 
+# A table with a primary key, and rows looked up by key
 db.sql("CREATE TABLE users (id BIGINT PRIMARY KEY, name VARCHAR)")
 print(db.append("users", [{"id": 7, "name": "ann"}]))
 print(db.lookup("users", 7), db.lookup("users", 8))
 
-db.sql("CREATE TABLE seats (row_no BIGINT, seat VARCHAR, who VARCHAR, PRIMARY KEY (row_no, seat))")
+# A key of two columns, looked up as text
+db.sql(
+    """
+    CREATE TABLE seats (
+      row_no BIGINT,
+      seat   VARCHAR,
+      who    VARCHAR,
+      PRIMARY KEY (row_no, seat)
+    )
+    """
+)
 db.append("seats", [{"row_no": 3, "seat": "B", "who": "ann"}])
 print(db.lookup("seats", "3,B"))
 ```
@@ -268,6 +341,7 @@ last append:
 ```python
 import pyarrow as pa
 
+# An Arrow table becomes a frame
 print(db.from_arrow(pa.table({"id": [1, 2], "item": ["tea", "cake"]})).rows())
 print(db.seq)
 ```
@@ -284,11 +358,17 @@ words. It writes the SQL and runs it, so the rules, the rights and the errors ar
 [SQL](/pondra/sql/statements/). The answer is the statement's; the `show_` methods and `describe_table` give frames.
 
 ```python
+# A schema and a table in it, then one more column
 db.create_schema("shop", if_not_exists=True)
-db.create_table("shop.visits", {"id": "BIGINT", "page": "TEXT NOT NULL", "secs": "INT"}, primary_key="id")
+db.create_table(
+    "shop.visits",
+    {"id": "BIGINT", "page": "TEXT NOT NULL", "secs": "INT"},
+    primary_key="id",
+)
 db.alter_table("shop.visits", add_column={"country": "TEXT"}, set={"label": "Visits"})
 db.comment_on("table", "shop.visits", "One row a page seen")
 
+# A role that reads only some of its rows
 db.create_role("partners", if_not_exists=True)
 db.grant("select", on="shop.visits", to="partners", where="country = 'PT'")
 
@@ -389,8 +469,14 @@ others read by name, and returns it as a frame. `query` is SQL or a frame.
 | `**options` | the options of a materialized view: `primary_key`, `scd`, `sequence_by`, `delete_when`, `track`, `lateness`, `idle`, `join`, `time`, `within_secs`. See [table options](/pondra/sql/table-options/#materialized-views) |
 
 ```python
+# A view, and a materialized view of totals
 db.view("big_orders", "SELECT * FROM orders WHERE amount > 5")
-spend = db.view("spend", "SELECT item, sum(qty) AS qty FROM orders GROUP BY item", materialized=True)
+
+spend = db.view(
+    "spend",
+    "SELECT item, sum(qty) AS qty FROM orders GROUP BY item",
+    materialized=True,
+)
 print(spend.sort("item").rows())
 ```
 
@@ -403,8 +489,16 @@ A view made with `temporary=True` is this connection's only, until `close()`. `r
 again under the same name:
 
 ```python
+# A temporary view, then replaced with a new filter
 db.view("big_temp", "SELECT * FROM orders WHERE amount > 4", temporary=True)
-db.view("big_temp", "SELECT * FROM orders WHERE amount > 9", temporary=True, replace=True)
+
+db.view(
+    "big_temp",
+    "SELECT * FROM orders WHERE amount > 9",
+    temporary=True,
+    replace=True,
+)
+
 print(db.sql("SELECT count(*) AS n FROM big_temp").rows())
 ```
 
@@ -443,30 +537,60 @@ use the connection its caller lent it, with the caller's rights. A function has 
 `pondra.sql` in it raises an error, because a query may run it over millions of rows.
 
 ```bash
+# Write the job file, then run it
 cat > jobs.py <<'EOF'
 import re
 from datetime import date
 import pondra
 
+# Connect to the node on this machine
 db = pondra.connect("http://localhost:8080")
-db.sql("CREATE TABLE sales (day DATE, item VARCHAR, qty INT)")
-db.sql("INSERT INTO sales VALUES (DATE '2026-09-27', 'tea', 2), (DATE '2026-09-27', 'cake', 1), (DATE '2026-09-28', 'tea', 5)")
 
+# A table of sales, with three rows
+db.sql("CREATE TABLE sales (day DATE, item VARCHAR, qty INT)")
+db.sql(
+    """
+    INSERT INTO sales VALUES
+      (DATE '2026-09-27', 'tea', 2),
+      (DATE '2026-09-27', 'cake', 1),
+      (DATE '2026-09-28', 'tea', 5)
+    """
+)
+
+# A function that makes a URL slug
 @db.function
 def slug(title: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
 
+
+# A procedure that prints and returns the top items of a day
 @db.procedure
 def report(day: date, top: int = 1):
-    rows = pondra.sql("SELECT item, sum(qty) AS sold FROM sales WHERE day = $day GROUP BY item ORDER BY sold DESC LIMIT $top", day=day, top=top).rows()
+    rows = pondra.sql(
+        """
+        SELECT item, sum(qty) AS sold
+        FROM sales
+        WHERE day = $day
+        GROUP BY item
+        ORDER BY sold DESC
+        LIMIT $top
+        """,
+        day=day,
+        top=top,
+    ).rows()
     print(f"{day}: {len(rows)} item(s)")
     return rows
 
+# Call the function from SQL and from Python
 print(db.sql("SELECT slug('Hello, World!') AS s").rows())
 print(slug("Hello, World!"))
+
+# Call the procedure, then read its notices
 print(db.call("report", date(2026, 9, 27)).rows())
 print(db.notices)
 EOF
+
+# Run the job file
 python jobs.py
 ```
 
@@ -484,12 +608,26 @@ The first `2026-09-27: 1 item(s)` line is the notice, printed as it came back. T
 `create_function` and `create_procedure` take code as a string:
 
 ```python
+# Two functions: one doubles a number, one returns pairs
 db.create_function("twice", "return x * 2", params={"x": "BIGINT"}, returns="BIGINT")
-db.create_function("pairs", "return [(1, 'a'), (2, 'b')]", returns={"n": int, "s": str})
-print(db.sql("SELECT twice(4) AS v").rows(), db.sql("SELECT * FROM pairs() ORDER BY n").rows())
+db.create_function(
+    "pairs",
+    "return [(1, 'a'), (2, 'b')]",
+    returns={"n": int, "s": str},
+)
 
+# Call both from SQL
+print(
+    db.sql("SELECT twice(4) AS v").rows(),
+    db.sql("SELECT * FROM pairs() ORDER BY n").rows(),
+)
+
+# A secret, and a procedure that reads its keys
 db.sql("CREATE SECRET api (TYPE generic, token 'placeholder')")
-db.create_procedure("peek", "print(sorted(pondra.secret('api')))\nreturn [{'keys': 2}]")
+db.create_procedure(
+    "peek",
+    "print(sorted(pondra.secret('api')))\nreturn [{'keys': 2}]",
+)
 print(db.call("peek").rows())
 ```
 
@@ -511,6 +649,7 @@ print(db.call("peek").rows())
 | `run.wait(timeout=None, every=0.2)` | poll until it ends, then give the row; raises the run's error if it failed, and `TimeoutError` after `timeout` seconds |
 
 ```python
+# Start the procedure without waiting, then wait for it
 run = db.call("peek", wait=False)
 print(run.wait()["status"])
 ```
@@ -540,10 +679,16 @@ procedure's `plpy.execute` runs SQL as its caller, with the caller's rights.
 `plpy.subtransaction()` raises `NotImplementedError`: a procedure's statements aren't nested.
 
 ```python
+# A procedure in PL/Python: a query, a prepared statement and a notice
 db.create_procedure("archive", """
+# Count the orders
 rows = plpy.execute("SELECT count(*) AS n FROM orders")
+
+# Double the count with a prepared statement
 plan = plpy.prepare("SELECT $1 AS doubled", ["bigint"])
 doubled = plan.execute([rows[0]["n"] * 2])[0]["doubled"]
+
+# Say how many orders there are, and return both numbers
 plpy.notice(f"{rows[0]['n']} orders, {rows.nrows()} row, columns {rows.colnames()}")
 return [{"n": rows[0]["n"], "doubled": doubled}]
 """)
@@ -560,21 +705,41 @@ print(db.call("archive").rows())
 for SQL, and `plpy.error` raises `plpy.Error`:
 
 ```python
+# A procedure that logs, quotes and catches errors
 db.create_procedure("names_demo", """
+# Remember a flag for later calls
 plpy.GD["seen"] = True
+
+# Messages at each level
 plpy.info("info line")
 plpy.warning("warning line")
 plpy.debug("debug line goes to the node's log")
+
+# The first item, from a cursor
 first = [r["item"] for r in plpy.cursor("SELECT item FROM orders ORDER BY id")][0]
-quoted = plpy.quote_literal("O'Brien") + " " + plpy.quote_ident("order items") + " " + plpy.quote_nullable(None)
+
+# Quote a value, a name and a null
+quoted = (
+    plpy.quote_literal("O'Brien")
+    + " "
+    + plpy.quote_ident("order items")
+    + " "
+    + plpy.quote_nullable(None)
+)
+
+# An error is caught, and its text kept
 try:
     plpy.error("stopped here")
 except plpy.Error as e:
     caught = str(e)
 return [{"first": first, "quoted": quoted, "caught": caught, "seen": plpy.GD["seen"]}]
 """)
+
+# Run it, then read its notices
 print(db.call("names_demo").rows())
 print(db.notices)
+
+# Check which routines exist
 print("archive" in db.routines(), "names_demo" in db.routines())
 ```
 
@@ -597,10 +762,12 @@ After a row or an answer, `db.position` is where to resume. Both run until you s
 out of the loop, or call `.close()` on the generator.
 
 ```python
+# Stop after the first change, to show it
 for row in db.watch("orders", after=0):
     print(row)
     break
 
+# Stop after the first live result
 for rows in db.live("SELECT count(*) AS n FROM orders"):
     print(rows)
     break
@@ -639,11 +806,14 @@ name that isn't there, `position` is where it stood in the text you sent, counti
 as Postgres does. It is `None` for an error that stood at no one spot.
 
 ```python
+# A check refuses a negative quantity
 db.sql("CREATE TABLE stock (sku VARCHAR, qty BIGINT CHECK (qty >= 0))")
 try:
     db.sql("INSERT INTO stock VALUES ('tea', -1)")
 except pondra.PondraError as e:
     print(e.sqlstate, e.position)
+
+# A typo in the SQL raises too
 try:
     db.sql("SELECT sku FORM stock").rows()
 except pondra.PondraError as e:
@@ -664,8 +834,11 @@ sends `[secrets]`' values from this machine's environment. `apply` plans first a
 the plan refuses something. `test=True` runs `tests/` after.
 
 ```python norun
+# Plan the changes to sales for dev
 plan = db.plan("sales", env="dev")
-print(plan["plan"]["steps"])                    # what an apply would do
+print(plan["plan"]["steps"])  # what an apply would do
+
+# Apply them as a test run
 done = db.apply("sales", env="dev", test=True)
 print(done["ok"], done.get("tests"))
 ```
@@ -677,6 +850,7 @@ variables of its `DO LANGUAGE python` blocks. It also stops a lake's node once n
 connection is a context manager:
 
 ```python
+# A connection that closes itself when the block ends
 with pondra.connect("http://localhost:8080") as session:
     print(session.sql("SELECT 1 AS one").rows())
 ```
@@ -707,6 +881,7 @@ it is, as `duckdb.sql` runs on DuckDB's default connection.
 | `pondra.__version__` | the package's version |
 
 ```python
+# A query through the module, and its version
 print(pondra.sql("SELECT count(*) AS n FROM orders").rows())
 print("pondra", pondra.__version__)
 ```
@@ -720,19 +895,44 @@ The module's functions work on the current connection. Aggregates and expression
 
 ```python
 orders = db.table("orders")
-orders.select(pondra.mean("amount").alias("avg"), pondra.median("amount").alias("mid"),
-              pondra.max("qty").alias("most")).show()
-orders.sort("id").select(pondra.n_unique("item").alias("items"), pondra.first("item").alias("first_item"),
-              pondra.last("item").alias("last_item")).show()
-orders.select(pondra.col("id"), pondra.sql_expr("qty * 2").alias("twice"),
-              pondra.coalesce(pondra.col("item"), pondra.lit("none")).alias("kind"),
-              pondra.fn.upper(pondra.col("item")).alias("up")).sort("id").limit(2).show()
-orders.select(pondra.col("id"),
-              pondra.concat_str([pondra.col("item"), pondra.lit("!")]).alias("loud"),
-              pondra.when(pondra.col("qty") > 1).then(pondra.lit("many"))
-              .otherwise(pondra.lit("one")).alias("size")).sort("id").limit(2).show()
-print(isinstance(pondra.col("qty"), pondra.Expr),
-      isinstance(orders.group_by("item"), pondra.GroupBy))
+
+# Averages, medians and the biggest quantity
+orders.select(
+    pondra.mean("amount").alias("avg"),
+    pondra.median("amount").alias("mid"),
+    pondra.max("qty").alias("most"),
+).show()
+
+# Distinct items, and the first and last item
+orders.sort("id").select(
+    pondra.n_unique("item").alias("items"),
+    pondra.first("item").alias("first_item"),
+    pondra.last("item").alias("last_item"),
+).show()
+
+# A few expressions, sorted and limited
+orders.select(
+    pondra.col("id"),
+    pondra.sql_expr("qty * 2").alias("twice"),
+    pondra.coalesce(pondra.col("item"), pondra.lit("none")).alias("kind"),
+    pondra.fn.upper(pondra.col("item")).alias("up"),
+).sort("id").limit(2).show()
+
+# Text and a label, from a condition
+orders.select(
+    pondra.col("id"),
+    pondra.concat_str([pondra.col("item"), pondra.lit("!")]).alias("loud"),
+    pondra.when(pondra.col("qty") > 1)
+    .then(pondra.lit("many"))
+    .otherwise(pondra.lit("one"))
+    .alias("size"),
+).sort("id").limit(2).show()
+
+# Each object is its own class, and there is a current connection
+print(
+    isinstance(pondra.col("qty"), pondra.Expr),
+    isinstance(orders.group_by("item"), pondra.GroupBy),
+)
 print(pondra.current() is not None)
 ```
 

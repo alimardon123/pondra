@@ -16,6 +16,7 @@ See [names](/pondra/reference/names/).
 ```js
 import { connect } from "pondra";
 
+// Connect to the node on this machine
 const db = connect("http://localhost:8080");
 console.log(await db.sql("SELECT 1 AS one"));
 ```
@@ -77,7 +78,11 @@ tables, settings, variables), calls go to it alone; if it goes, the next call fa
 `08006`.
 
 ```js norun
-const db = connect(["http://10.0.0.1:8080", "http://10.0.0.2:8080", "http://10.0.0.3:8080"]);
+const db = connect([
+  "http://10.0.0.1:8080",
+  "http://10.0.0.2:8080",
+  "http://10.0.0.3:8080",
+]);
 ```
 
 Because this program started the node, its SQL may read and write files on this machine
@@ -87,6 +92,7 @@ in the temp folder: one that doesn't start throws `the node didn't start; its lo
 ```js
 import { connect } from "pondra";
 
+// A scratch lake, with a memory limit
 const db = connect("scratch", { memory_gb: 2 });
 console.log(await db.sql("SELECT 1 AS one"));
 await db.close();
@@ -117,9 +123,13 @@ A parameter is a number, a `BigInt`, a string, a boolean, `null`, a `Date`, byte
 import { connect } from "pondra";
 
 const db = connect("http://localhost:8080");
+
+// A date variable, and a top value
 await db.sql("DECLARE $since DATE = DATE '2026-09-01'");
 await db.setVariable("top", 2);
 console.log(await db.vars());
+
+// Both variables in one query
 console.log(await db.sql("SELECT $since + 1 AS next, $top * 10 AS t"));
 ```
 
@@ -132,9 +142,27 @@ console.log(await db.sql("SELECT $since + 1 AS next, $top * 10 AS t"));
 import { connect } from "pondra";
 
 const db = connect("http://localhost:8080");
+
+// A table, with two rows added to it
 await db.sql("CREATE TABLE orders (id BIGINT, item VARCHAR, amount DOUBLE)");
-console.log(await db.append("orders", [{ id: 1, item: "tea", amount: 7.0 }, { id: 2, item: "cake", amount: 4.5 }]));
-console.log(await db.sql("SELECT item, sum(amount) AS total FROM orders WHERE amount > $min GROUP BY item ORDER BY item", { min: 1 }));
+console.log(
+  await db.append("orders", [
+    { id: 1, item: "tea", amount: 7.0 },
+    { id: 2, item: "cake", amount: 4.5 },
+  ]),
+);
+
+// Totals over an amount, with $min set
+console.log(
+  await db.sql(
+    `SELECT item, sum(amount) AS total
+     FROM orders
+     WHERE amount > $min
+     GROUP BY item
+     ORDER BY item`,
+    { min: 1 },
+  ),
+);
 console.log(await db.run("SELECT $x + 1 AS y", { x: 41 }));
 ```
 
@@ -175,6 +203,8 @@ The other writes of rows are SQL: `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY`.
 import { connect } from "pondra";
 
 const db = connect("http://localhost:8080");
+
+// A table with a key, and rows looked up by it
 await db.sql("CREATE TABLE users (id BIGINT PRIMARY KEY, name VARCHAR)");
 await db.append("users", [{ id: 7, name: "ann" }]);
 console.log(await db.lookup("users", 7), await db.lookup("users", 8));
@@ -195,11 +225,20 @@ are the same as in [SQL](/pondra/sql/statements/). `await` gives the statement's
 import { connect } from "pondra";
 
 const db = connect("http://localhost:8080");
+// A schema and a table in it, then one more column
 await db.createSchema("shop", { if_not_exists: true });
-await db.createTable("shop.visits", { id: "BIGINT", page: "TEXT NOT NULL", secs: "INT" }, { primary_key: "id" });
-await db.alterTable("shop.visits", { add_column: { country: "TEXT" }, set: { label: "Visits" } });
+await db.createTable(
+  "shop.visits",
+  { id: "BIGINT", page: "TEXT NOT NULL", secs: "INT" },
+  { primary_key: "id" },
+);
+await db.alterTable("shop.visits", {
+  add_column: { country: "TEXT" },
+  set: { label: "Visits" },
+});
 await db.commentOn("table", "shop.visits", "One row a page seen");
 
+// A role that reads only some of its rows
 await db.createRole("partners", { if_not_exists: true });
 await db.grant("select", { on: "shop.visits", to: "partners", where: "country = 'PT'" });
 
@@ -310,12 +349,22 @@ those of the [Python frames](/pondra/reference/frames/), named as nodejs-polars 
 import { connect, col } from "pondra";
 
 const db = connect("http://localhost:8080");
-const totals = db.table("orders").groupBy("item").agg(col("amount").sum().alias("total")).sort("item");
+
+// Totals per item, sorted by item
+const totals = db
+  .table("orders")
+  .groupBy("item")
+  .agg(col("amount").sum().alias("total"))
+  .sort("item");
 console.log(await totals);
 console.log(await db.table("orders").filter(col("amount").gt(5)).select("item"));
+
+// Save two tables, then join them
 await db.writeTable("totals", totals);
 await db.writeTable("notes", [{ id: 1, text: "first" }]);
-console.log(await db.sql("SELECT count(*) AS n FROM totals JOIN notes ON true").item());
+console.log(
+  await db.sql("SELECT count(*) AS n FROM totals JOIN notes ON true").item(),
+);
 ```
 
 ```text
@@ -337,11 +386,16 @@ import { connect } from "pondra";
 
 const db = connect("http://localhost:8080");
 await db.sql("CREATE TABLE ledger (id BIGINT, amount DOUBLE)");
+
+// A transaction sees its own writes
 const total = await db.transaction(async (tx) => {
   await tx.sql("INSERT INTO ledger VALUES (1, 5.0), (2, 2.5)");
-  return (await tx.sql("SELECT sum(amount) AS total FROM ledger"))[0].total; // its own writes
+  // Its own writes are seen inside it
+  return (await tx.sql("SELECT sum(amount) AS total FROM ledger"))[0].total;
 });
 console.log(total);
+
+// A transaction that throws is rolled back
 try {
   await db.transaction(async (tx) => {
     await tx.sql("INSERT INTO ledger VALUES (3, 9.0)");
@@ -380,11 +434,23 @@ A function is called from SQL.
 import { connect } from "pondra";
 
 const db = connect("http://localhost:8080");
-await db.sql("CREATE PROCEDURE report(day VARCHAR) LANGUAGE sql AS $$ SELECT count(*) AS n, $day AS day FROM orders; $$");
+
+// A SQL procedure that counts the orders for a day
+await db.sql(`
+  CREATE PROCEDURE report(day VARCHAR) LANGUAGE sql AS $$
+    SELECT count(*) AS n, $day AS day FROM orders;
+  $$
+`);
+
+// Call it now, then start it and wait for it
 console.log(await db.call("report", "2026-09-27"));
 const run = await db.start("report", "2026-09-28");
 await db.wait(run);
-console.log(await db.sql(`SELECT routine, status FROM pondra.runs WHERE id = '${run}'`));
+
+// Its status, from the runs table
+console.log(
+  await db.sql(`SELECT routine, status FROM pondra.runs WHERE id = '${run}'`),
+);
 ```
 
 ```text
@@ -399,9 +465,22 @@ JavaScript sends its code as text or as a file, through `createFunction` and `cr
 import { connect } from "pondra";
 
 const db = connect("http://localhost:8080");
-await db.createFunction("twice", { params: { x: "INT" }, returns: "INT", language: "sql", body: "SELECT x * 2" });
+
+// A SQL function that doubles, and a procedure that adds a row
+await db.createFunction("twice", {
+  params: { x: "INT" },
+  returns: "INT",
+  language: "sql",
+  body: "SELECT x * 2",
+});
 await db.sql("CREATE TABLE doubled (a INT)");
-await db.createProcedure("add_row", { params: { n: "INT" }, language: "sql", body: "INSERT INTO doubled VALUES ($n)" });
+await db.createProcedure("add_row", {
+  params: { n: "INT" },
+  language: "sql",
+  body: "INSERT INTO doubled VALUES ($n)",
+});
+
+// Call the procedure, then use the function
 await db.call("add_row", 21);
 console.log(await db.sql("SELECT twice(a) AS v FROM doubled"));
 console.log(Object.keys(await db.routines()).includes("twice"));
@@ -430,8 +509,11 @@ reads it as a frame.
 import { connect } from "pondra";
 
 const db = connect("http://localhost:8080");
+
+// A view, and a materialized view of totals
 console.log(await db.view("big_orders", "SELECT * FROM orders WHERE amount > 5"));
-console.log(await db.view("spend", "SELECT item, sum(amount) AS total FROM orders GROUP BY item", { materialized: true }));
+const spend = "SELECT item, sum(amount) AS total FROM orders GROUP BY item";
+console.log(await db.view("spend", spend, { materialized: true }));
 ```
 
 ```text
@@ -461,10 +543,14 @@ Both run until you leave the loop: a `break` ends the stream on the node.
 import { connect } from "pondra";
 
 const db = connect("http://localhost:8080");
+
+// Stop after the first change, to show it
 for await (const row of db.watch("orders", { after: 0 })) {
   console.log(row);
   break;
 }
+
+// Stop after the first live result
 for await (const rows of db.live("SELECT count(*) AS n FROM orders")) {
   console.log(rows);
   break;
@@ -497,12 +583,18 @@ The members are read from the connection. `request` is for a path the methods do
 import { connect } from "pondra";
 
 const db = connect("http://localhost:8080");
+
+// The node's URLs, producer and session
 console.log(db.urls.length, db.producer.startsWith("js-"));
 console.log(db.session !== "", db.notices, db.seq, db.held);
+
+// Set a variable, read it, and reset it
 await db.setVariable("top", 2);
 console.log(await db.getVariable("top"), await db.getVariable("nope"));
 await db.resetVariable("top");
 console.log(await db.getVariable("top"));
+
+// A raw request to the HTTP API
 const stats = await db.request("GET", "/stats");
 console.log(stats.status);
 await db.close();
@@ -526,7 +618,9 @@ when the plan refuses something. `test: true` runs `tests/` after.
 
 ```js norun
 const plan = await db.plan("sales", { env: "dev" });
-console.log(plan.plan.steps);                   // what an apply would do
+console.log(plan.plan.steps); // what an apply would do
+
+// Apply them as a test run
 const done = await db.apply("sales", { env: "dev", test: true });
 console.log(done.ok, done.tests);
 ```
@@ -541,6 +635,8 @@ node once no other connection to it is open; a node beside this process gets 15 
 import { connect } from "pondra";
 
 const db = connect("http://localhost:8080");
+
+// A temporary table of the big orders
 await db.sql("CREATE TEMP TABLE picked AS SELECT * FROM orders WHERE amount > 5");
 console.log(await db.sql("SELECT count(*) AS n FROM picked"));
 await db.close();
