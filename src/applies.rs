@@ -606,6 +606,25 @@ mod approval_tests {
         assert_eq!(refused(keep(&lake, true, 1, &bytes(&claim("sales", "p1", "a1")), "bo").await.err().unwrap()), "42501");
     }
 
+    /// Two claims of one approved plan sent at once (two nodes, one plan): `keep` takes no lock of its own, so they go through the
+    /// leader's path, `write::apply_once`, which takes the lake's lock for a `Ddl::Apply` as `ddl_here` does. One claim runs the
+    /// plan; the other is refused (its plan is spent, or an apply is under way), and exactly one record is running.
+    #[tokio::test]
+    async fn two_claims_of_one_approved_plan_leave_one_running() {
+        let lake = lake().await;
+        let here = crate::ddl::lake_name(&lake);
+        crate::protect::set_approval(&lake, &here, Some(true), None, "ann").await.unwrap();
+        keep(&lake, false, 0, &kept("p1", "sales", 0, "a1"), "bo").await.unwrap();
+        keep(&lake, false, 0, &json(&j!({"approve": {"id": "p1"}})), "ann").await.unwrap();
+        let lock = crate::lake_lock::LakeLock::of(&lake);
+        let by = crate::auth::Principal::of(crate::auth::Role::Admin);
+        let ask = || crate::ddl::Ddl::Apply { claim: true, after: 0, record: bytes(&claim("sales", "p1", "a1")) };
+        let (first, second) = tokio::join!(crate::write::apply_once(&lake, &lock, ask(), &by, None), crate::write::apply_once(&lake, &lock, ask(), &by, None));
+        assert_eq!([first.is_ok(), second.is_ok()].iter().filter(|ok| **ok).count(), 1, "one claim wins, the other is refused");
+        let running = records(&lake).await.unwrap().iter().filter(|r| r.status == "running").count();
+        assert_eq!(running, 1, "exactly one record is running");
+    }
+
     #[tokio::test]
     async fn an_emergency_and_nothing_to_change_pass_without_an_approval() {
         let lake = lake().await;
