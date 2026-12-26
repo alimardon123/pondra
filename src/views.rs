@@ -561,6 +561,9 @@ pub fn retired(kv: &std::collections::BTreeMap<String, String>) -> Result<()> {
     Ok(())
 }
 
+/// Do these options make a view that takes each row once, in runs that append (EMIT FINAL, windows, sessions, a stream join)?
+pub(crate) fn appending(kv: &std::collections::BTreeMap<String, String>) -> bool { ["emit", "window", "session", "join"].iter().any(|k| kv.contains_key(*k)) }
+
 pub fn options(kv: &std::collections::BTreeMap<String, String>) -> Result<Options> {
     const KNOWN: [&str; 23] = ["lateness", "idle", "emit", "window", "size_secs", "slide_secs", "lateness_secs", "session", "gap_secs", "join", "time", "within_secs", "expect", "history", "sequence_by", "delete_when", "refresh", "lag", "scd", "track", KEY, "schedule", "after"];
     if let Some(k) = kv.keys().find(|k| !KNOWN.contains(&k.as_str())) {
