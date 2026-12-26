@@ -663,6 +663,7 @@ static HEADS: LazyLock<Vec<Head>> = LazyLock::new(|| heads(&[
     (r"(?:alter|drop) task @", Fam::Task, false),
     (r"execute task @", Fam::Task, false),
     (r"copy into @", Fam::Relation, false),
+    (r#"alter share [\w"]+ (?:add|remove)(?: table)? @"#, Fam::Relation, false),
 ]));
 
 /// The heads that count only when sqlparser can't read the statement (its names are then left alone otherwise).
@@ -1445,6 +1446,7 @@ mod tests {
             (&HEADS, "ALTER SEQUENCE IF EXISTS s OWNED BY \"T\" . id", "s,\"T\""),
             (&HEADS, "ALTER SEQUENCE a.s RESTART WITH 5", "a.s"),
             (&HEADS, "ALTER SEQUENCE s OWNED BY NONE", "s"),
+            (&HEADS, "ALTER SHARE acme ADD TABLE t PARTITION (c = 'x') AS u.t", "t"),
             (&HEADS, "EXECUTE TASK tk (day => 1)", "tk"),
             (&HEADS, "REFRESH MATERIALIZED VIEW CONCURRENTLY m", "m"),
             (&LATE, "CREATE SEQUENCE s START WITH 100 INCREMENT BY 10", "s"),
