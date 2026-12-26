@@ -8109,7 +8109,7 @@ mod tests {
             let e = run_sql(&app, &node, "SELECT * FROM mine").await.expect_err("gone with its transaction");
             assert_eq!(crate::codes::of(&e), "42P01", "{e:#}");
             // (a savepoint from before the column went in at once: its rows are read again, and the column stays)
-            steps(&["BEGIN", "SELECT * FROM t WHERE id = 2 FOR UPDATE", "SAVEPOINT s", "ALTER TABLE t ADD COLUMN f INT DEFAULT 1", "CREATE VIEW seen AS SELECT f FROM t", "ROLLBACK TO s", "UPDATE t SET c = 71 WHERE id = 2", "COMMIT"]).await;
+            steps(&["BEGIN", "SELECT * FROM t WHERE id = 2 FOR UPDATE", "SAVEPOINT s", "ALTER TABLE t ADD COLUMN f INT DEFAULT 1", "CREATE SEQUENCE seen", "ROLLBACK TO s", "UPDATE t SET c = 71 WHERE id = 2", "COMMIT"]).await;
             assert_eq!(run("SELECT * FROM t").await, "2 71 8 11 1");
             // (a key whose parent's row is the transaction's own: a DDL that runs at once would leave it in the lake, and a ROLLBACK take the row)
             for sql in ["CREATE TABLE up (id BIGINT PRIMARY KEY)", "CREATE TABLE down (up BIGINT)", "INSERT INTO down VALUES (7)"] {
