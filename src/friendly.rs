@@ -5113,7 +5113,6 @@ fn unknown_options(s: &Select, cols: &[Column]) -> Result<()> {
     if cols.is_empty() {
         return Ok(()); // (nothing tells what the FROM's are)
     }
-    let of_name = |n: &ObjectName| n.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone());
     for item in &s.projection {
         let (o, table) = match item {
             SelectItem::Wildcard(o) => (o, None),
