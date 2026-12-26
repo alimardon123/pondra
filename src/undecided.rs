@@ -116,13 +116,13 @@ pub(crate) fn may_fail(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
     let itself = |e: &Arc<dyn PhysicalExpr>| match e.downcast_ref::<BinaryExpr>() {
         Some(b) => match b.op() {
             Eq | NotEq | Lt | LtEq | Gt | GtEq | IsDistinctFrom | IsNotDistinctFrom | And | Or => false,
-            Divide => !divides(b.right()) && !(b.right().downcast_ref::<Literal>().is_some_and(|l| not_zero(l.value())) && roomy(b, schema)),
-            Modulo => !divides(b.right()),
-            Plus | Minus | Multiply => !roomy(b, schema),
+            Divide | Modulo => !divides(b.right()),
+            Plus | Minus | Multiply => !roomy([e, b.left(), b.right()], schema),
             _ => true,
         },
         None => match e.downcast_ref::<CastExpr>() {
             Some(c) => !c.expr().data_type(schema).is_ok_and(|from| answers(&from, c.cast_type())),
+            None if crate::divide::sides(e).is_some_and(|(a, b)| b.downcast_ref::<Literal>().is_some_and(|b| not_zero(b.value())) && roomy([e, a, b], schema)) => false,
             None => !(e.is::<Column>() || e.is::<Literal>() || e.is::<IsNullExpr>() || e.is::<IsNotNullExpr>() || e.is::<ScalarSubqueryExpr>() || crate::one_row::or_null_of(e) || e.is::<NotExpr>() || e.is::<InListExpr>() || e.is::<LikeExpr>() || e.is::<CaseExpr>() || e.is::<TryCastExpr>()),
         },
     };
@@ -131,10 +131,7 @@ pub(crate) fn may_fail(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
 
 /// Whether the type of a DECIMAL's sum, difference, product or quotient has room for every one of its two sides' values: each has the
 /// digits its values need, unless they were more than the 38 there are.
-fn roomy(b: &BinaryExpr, schema: &Schema) -> bool {
-    let decimal = |e: &dyn PhysicalExpr| matches!(e.data_type(schema), Ok(DataType::Decimal128(p, _)) if p < 38);
-    decimal(b) && decimal(b.left().as_ref()) && decimal(b.right().as_ref())
-}
+fn roomy(all: [&Arc<dyn PhysicalExpr>; 3], schema: &Schema) -> bool { all.iter().all(|e| matches!(e.data_type(schema), Ok(DataType::Decimal128(p, _)) if p < 38)) }
 
 fn not_zero(v: &ScalarValue) -> bool { matches!(v, ScalarValue::Decimal128(Some(v), ..) if *v != 0) }
 
@@ -305,14 +302,15 @@ mod tests {
         use datafusion::arrow::datatypes::Field;
         let schema = Schema::new(vec![Field::new("d", DataType::Decimal128(7, 2), true), Field::new("n", DataType::Int64, true)]);
         let (d, n) = (|| col("d", &schema).unwrap(), || col("n", &schema).unwrap());
+        let over = |a, b| Arc::new(datafusion::physical_expr::ScalarFunctionExpr::try_new(Arc::clone(&crate::divide::DIVIDE), vec![a, b], &schema, Default::default()).unwrap()) as Arc<dyn PhysicalExpr>;
         let number = |v: i128| lit(ScalarValue::Decimal128(Some(v), 20, 0));
         let sum = || op(op(d(), Operator::Minus, d()), Operator::Plus, op(d(), Operator::Multiply, d()));
         let product = || op(sum(), Operator::Multiply, op(sum(), Operator::Multiply, sum()));
         for (e, fails) in [
             (sum(), false),
-            (op(sum(), Operator::Divide, number(2)), false),
-            (op(sum(), Operator::Divide, number(0)), true),
-            (op(sum(), Operator::Divide, d()), true),
+            (over(sum(), number(2)), false),
+            (over(sum(), number(0)), true),
+            (over(sum(), d()), true),
             (product(), true),
             (op(n(), Operator::Plus, n()), true),
         ] {
