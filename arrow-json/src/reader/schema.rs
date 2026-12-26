@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-160.
 
 use super::ValueIter;
 use arrow_schema::{ArrowError, DataType, Field, Fields, Schema};
@@ -33,46 +34,45 @@ enum InferredType {
 }
 
 impl InferredType {
-    fn merge(&mut self, other: InferredType) -> Result<(), ArrowError> {
-        match (self, other) {
-            (InferredType::Array(s), InferredType::Array(o)) => {
-                s.merge(*o)?;
+    /// The type of one value.
+    fn of(value: &Value) -> Self {
+        let scalar = |t: DataType| InferredType::Scalar(HashSet::from([t]));
+        match value {
+            Value::Null => InferredType::Any,
+            Value::Bool(_) => scalar(DataType::Boolean),
+            Value::Number(n) if n.is_i64() => scalar(DataType::Int64),
+            Value::Number(_) => scalar(DataType::Float64),
+            Value::String(_) => scalar(DataType::Utf8),
+            Value::Array(array) => {
+                let mut element = InferredType::Any;
+                array.iter().for_each(|v| element.merge(InferredType::of(v)));
+                InferredType::Array(Box::new(element))
             }
-            (InferredType::Scalar(self_hs), InferredType::Scalar(other_hs)) => {
-                other_hs.into_iter().for_each(|v| {
-                    self_hs.insert(v);
+            Value::Object(map) => {
+                let mut fields = HashMap::new();
+                map.iter().for_each(|(k, v)| {
+                    fields.insert(k.clone(), InferredType::of(v));
                 });
-            }
-            (InferredType::Object(self_map), InferredType::Object(other_map)) => {
-                for (k, v) in other_map {
-                    self_map.entry(k).or_insert(InferredType::Any).merge(v)?;
-                }
-            }
-            (s @ InferredType::Any, v) => {
-                *s = v;
-            }
-            (_, InferredType::Any) => {}
-            // convert a scalar type to a single-item scalar array type.
-            (InferredType::Array(self_inner_type), other_scalar @ InferredType::Scalar(_)) => {
-                self_inner_type.merge(other_scalar)?;
-            }
-            (s @ InferredType::Scalar(_), InferredType::Array(mut other_inner_type)) => {
-                other_inner_type.merge(s.clone())?;
-                *s = InferredType::Array(other_inner_type);
-            }
-            // incompatible types
-            (s, o) => {
-                return Err(ArrowError::JsonError(format!(
-                    "Incompatible type found during schema inference: {s:?} v.s. {o:?}",
-                )));
+                InferredType::Object(fields)
             }
         }
-
-        Ok(())
     }
 
-    fn is_none_or_any(ty: Option<&Self>) -> bool {
-        matches!(ty, Some(Self::Any) | None)
+    /// The type that holds the values of both: where one is a list or an object and the other is not, text, which each is
+    /// read into as its JSON text (`Tape::json`).
+    fn merge(&mut self, other: InferredType) {
+        match (self, other) {
+            (InferredType::Array(s), InferredType::Array(o)) => s.merge(*o),
+            (InferredType::Scalar(s), InferredType::Scalar(o)) => s.extend(o),
+            (InferredType::Object(s), InferredType::Object(o)) => {
+                for (k, v) in o {
+                    s.entry(k).or_insert(InferredType::Any).merge(v);
+                }
+            }
+            (s @ InferredType::Any, v) => *s = v,
+            (_, InferredType::Any) => {}
+            (s, _) => *s = InferredType::Scalar(HashSet::from([DataType::Utf8])),
+        }
     }
 }
 
@@ -121,11 +121,6 @@ fn generate_fields(spec: &HashMap<String, InferredType>) -> Result<Fields, Arrow
     spec.iter()
         .map(|(k, types)| Ok(Field::new(k, generate_datatype(types)?, true)))
         .collect()
-}
-
-/// Generate schema from JSON field names and inferred data types
-fn generate_schema(spec: HashMap<String, InferredType>) -> Result<Schema, ArrowError> {
-    Ok(Schema::new(generate_fields(&spec)?))
 }
 
 /// Infer the fields of a JSON file by reading the first n records of the file, with
@@ -209,230 +204,22 @@ pub fn infer_json_schema<R: BufRead>(
     Ok((schema, values.record_count()))
 }
 
-fn set_object_scalar_field_type(
-    field_types: &mut HashMap<String, InferredType>,
-    key: &str,
-    ftype: DataType,
-) -> Result<(), ArrowError> {
-    if InferredType::is_none_or_any(field_types.get(key)) {
-        field_types.insert(key.to_string(), InferredType::Scalar(HashSet::new()));
-    }
-
-    match field_types.get_mut(key).unwrap() {
-        InferredType::Scalar(hs) => {
-            hs.insert(ftype);
-            Ok(())
-        }
-        // in case of column contains both scalar type and scalar array type, we convert type of
-        // this column to scalar array.
-        scalar_array @ InferredType::Array(_) => {
-            let mut hs = HashSet::new();
-            hs.insert(ftype);
-            scalar_array.merge(InferredType::Scalar(hs))?;
-            Ok(())
-        }
-        t => Err(ArrowError::JsonError(format!(
-            "Expected scalar or scalar array JSON type, found: {t:?}",
-        ))),
-    }
-}
-
-fn infer_scalar_array_type(array: &[Value]) -> Result<InferredType, ArrowError> {
-    let mut hs = HashSet::new();
-
-    for v in array {
-        match v {
-            Value::Null => {}
-            Value::Number(n) => {
-                if n.is_i64() {
-                    hs.insert(DataType::Int64);
-                } else {
-                    hs.insert(DataType::Float64);
-                }
-            }
-            Value::Bool(_) => {
-                hs.insert(DataType::Boolean);
-            }
-            Value::String(_) => {
-                hs.insert(DataType::Utf8);
-            }
-            Value::Array(_) | Value::Object(_) => {
-                return Err(ArrowError::JsonError(format!(
-                    "Expected scalar value for scalar array, got: {v:?}"
-                )));
-            }
-        }
-    }
-
-    Ok(InferredType::Scalar(hs))
-}
-
-fn infer_nested_array_type(array: &[Value]) -> Result<InferredType, ArrowError> {
-    let mut inner_ele_type = InferredType::Any;
-
-    for v in array {
-        match v {
-            Value::Array(inner_array) => {
-                inner_ele_type.merge(infer_array_element_type(inner_array)?)?;
-            }
-            x => {
-                return Err(ArrowError::JsonError(format!(
-                    "Got non array element in nested array: {x:?}"
-                )));
-            }
-        }
-    }
-
-    Ok(InferredType::Array(Box::new(inner_ele_type)))
-}
-
-fn infer_struct_array_type(array: &[Value]) -> Result<InferredType, ArrowError> {
-    let mut field_types = HashMap::new();
-
-    for v in array {
-        match v {
-            Value::Object(map) => {
-                collect_field_types_from_object(&mut field_types, map)?;
-            }
-            _ => {
-                return Err(ArrowError::JsonError(format!(
-                    "Expected struct value for struct array, got: {v:?}"
-                )));
-            }
-        }
-    }
-
-    Ok(InferredType::Object(field_types))
-}
-
-fn infer_array_element_type(array: &[Value]) -> Result<InferredType, ArrowError> {
-    match array.iter().take(1).next() {
-        None => Ok(InferredType::Any), // empty array, return any type that can be updated later
-        Some(a) => match a {
-            Value::Array(_) => infer_nested_array_type(array),
-            Value::Object(_) => infer_struct_array_type(array),
-            _ => infer_scalar_array_type(array),
-        },
-    }
-}
-
-fn collect_field_types_from_object(
-    field_types: &mut HashMap<String, InferredType>,
-    map: &serde_json::map::Map<String, Value>,
-) -> Result<(), ArrowError> {
-    for (k, v) in map {
-        match v {
-            Value::Array(array) => {
-                let ele_type = infer_array_element_type(array)?;
-
-                if InferredType::is_none_or_any(field_types.get(k)) {
-                    match ele_type {
-                        InferredType::Scalar(_) => {
-                            field_types.insert(
-                                k.to_string(),
-                                InferredType::Array(Box::new(InferredType::Scalar(HashSet::new()))),
-                            );
-                        }
-                        InferredType::Object(_) => {
-                            field_types.insert(
-                                k.to_string(),
-                                InferredType::Array(Box::new(InferredType::Object(HashMap::new()))),
-                            );
-                        }
-                        InferredType::Any | InferredType::Array(_) => {
-                            // set inner type to any for nested array as well
-                            // so it can be updated properly from subsequent type merges
-                            field_types.insert(
-                                k.to_string(),
-                                InferredType::Array(Box::new(InferredType::Any)),
-                            );
-                        }
-                    }
-                }
-
-                match field_types.get_mut(k).unwrap() {
-                    InferredType::Array(inner_type) => {
-                        inner_type.merge(ele_type)?;
-                    }
-                    // in case of column contains both scalar type and scalar array type, we
-                    // convert type of this column to scalar array.
-                    field_type @ InferredType::Scalar(_) => {
-                        field_type.merge(ele_type)?;
-                        *field_type = InferredType::Array(Box::new(field_type.clone()));
-                    }
-                    t => {
-                        return Err(ArrowError::JsonError(format!(
-                            "Expected array json type, found: {t:?}",
-                        )));
-                    }
-                }
-            }
-            Value::Bool(_) => {
-                set_object_scalar_field_type(field_types, k, DataType::Boolean)?;
-            }
-            Value::Null => {
-                // we treat json as nullable by default when inferring, so just
-                // mark existence of a field if it wasn't known before
-                if !field_types.contains_key(k) {
-                    field_types.insert(k.to_string(), InferredType::Any);
-                }
-            }
-            Value::Number(n) => {
-                if n.is_i64() {
-                    set_object_scalar_field_type(field_types, k, DataType::Int64)?;
-                } else {
-                    set_object_scalar_field_type(field_types, k, DataType::Float64)?;
-                }
-            }
-            Value::String(_) => {
-                set_object_scalar_field_type(field_types, k, DataType::Utf8)?;
-            }
-            Value::Object(inner_map) => {
-                if let InferredType::Any = field_types.get(k).unwrap_or(&InferredType::Any) {
-                    field_types.insert(k.to_string(), InferredType::Object(HashMap::new()));
-                }
-                match field_types.get_mut(k).unwrap() {
-                    InferredType::Object(inner_field_types) => {
-                        collect_field_types_from_object(inner_field_types, inner_map)?;
-                    }
-                    t => {
-                        return Err(ArrowError::JsonError(format!(
-                            "Expected object json type, found: {t:?}",
-                        )));
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
 /// Infer the fields of a JSON file by reading all items from the JSON Value Iterator.
 ///
 /// The following type coercion logic is implemented:
 /// * `Int64` and `Float64` are converted to `Float64`
-/// * Lists and scalars are coerced to a list of a compatible scalar
-/// * All other cases are coerced to `Utf8` (String)
-///
-/// Note that the above coercion logic is different from what Spark has, where it would default to
-/// String type in case of List and Scalar values appeared in the same field.
-///
-/// The reason we diverge here is because we don't have utilities to deal with JSON data once it's
-/// interpreted as Strings. We should match Spark's behavior once we added more JSON parsing
-/// kernels in the future.
+/// * All other cases are coerced to `Utf8` (String), as Spark has them: a list or an object beside a value of another kind is read
+///   as its JSON text
 pub fn infer_json_schema_from_iterator<I, V>(value_iter: I) -> Result<Schema, ArrowError>
 where
     I: Iterator<Item = Result<V, ArrowError>>,
     V: Borrow<Value>,
 {
-    let mut field_types: HashMap<String, InferredType> = HashMap::new();
+    let mut field_types = InferredType::Object(HashMap::new());
 
     for record in value_iter {
         match record?.borrow() {
-            Value::Object(map) => {
-                collect_field_types_from_object(&mut field_types, map)?;
-            }
+            record @ Value::Object(_) => field_types.merge(InferredType::of(record)),
             value => {
                 return Err(ArrowError::JsonError(format!(
                     "Expected JSON record to be an object, found {value:?}"
@@ -441,7 +228,10 @@ where
         };
     }
 
-    generate_schema(field_types)
+    match generate_datatype(&field_types)? {
+        DataType::Struct(fields) => Ok(Schema::new(fields)),
+        _ => unreachable!("records merge into a record"),
+    }
 }
 
 #[cfg(test)]
@@ -628,6 +418,28 @@ mod tests {
             re.err().unwrap().to_string(),
             "Json error: Not valid JSON: expected value at line 1 column 1",
         );
+    }
+
+    /// A field of several kinds is text: a list or an object goes in it as its JSON text.
+    #[test]
+    fn a_field_of_several_kinds_is_text() {
+        let text = DataType::Utf8;
+        let object = |t: &DataType| DataType::Struct(vec![Field::new("a", t.clone(), true)].into());
+        for (data, wanted) in [
+            (r#"{"p": [1, 2]} {"p": 5}"#, text.clone()),
+            (r#"{"p": 5} {"p": [1, 2]}"#, text.clone()),
+            (r#"{"p": {"a": 1}} {"p": null} {"p": [1]}"#, text.clone()),
+            (r#"{"p": {"a": 1}} {"p": "x"} {"p": {"a": 2}}"#, text.clone()),
+            (r#"{"p": {"a": 1}} {"p": {"a": {"b": 1}}}"#, object(&text)),
+            (r#"{"p": [1, {"a": 1}]}"#, list_type_of(text.clone())),
+            (r#"{"p": [[1], 2]}"#, list_type_of(text.clone())),
+            (r#"{"p": [1, true]}"#, list_type_of(text.clone())),
+            (r#"{"p": [{"a": 1}, null, {"a": 0.5}]}"#, list_type_of(object(&DataType::Float64))),
+        ] {
+            let (schema, records) = infer_json_schema_from_seekable(Cursor::new(data.replace("} {", "}\n{")), None).unwrap();
+            assert_eq!(schema.field(0).data_type(), &wanted, "{data}");
+            assert_eq!(records, data.matches("\"p\"").count());
+        }
     }
 
     #[test]

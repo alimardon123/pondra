@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-160.
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -24,7 +25,7 @@ use arrow_schema::ArrowError;
 use itoa;
 use ryu;
 
-use crate::reader::tape::{Tape, TapeElement};
+use crate::reader::tape::{Nested, Tape, TapeElement};
 use crate::reader::{ArrayDecoder, DecoderContext};
 
 const TRUE: &str = "true";
@@ -49,12 +50,17 @@ impl<O: OffsetSizeTrait> StringArrayDecoder<O> {
 impl<O: OffsetSizeTrait> ArrayDecoder for StringArrayDecoder<O> {
     fn decode(&mut self, tape: &Tape<'_>, pos: &[u32]) -> Result<ArrayRef, ArrowError> {
         let coerce_primitive = self.coerce_primitive;
+        let as_json = coerce_primitive && !self.ignore_type_conflicts; // (else null)
 
-        let mut data_capacity = 0;
+        let (mut data_capacity, mut nested) = (0, Nested::default());
         for p in pos {
             match tape.get(*p) {
                 TapeElement::String(idx) => {
                     data_capacity += tape.get_string(idx).len();
+                }
+                // (an object or a list, as its JSON text)
+                TapeElement::StartObject(_) | TapeElement::StartList(_) if as_json => {
+                    data_capacity += nested.write(tape, *p);
                 }
                 TapeElement::Null => {}
                 TapeElement::True if coerce_primitive => {
@@ -98,6 +104,9 @@ impl<O: OffsetSizeTrait> ArrayDecoder for StringArrayDecoder<O> {
             match tape.get(*p) {
                 TapeElement::String(idx) => {
                     builder.append_value(tape.get_string(idx));
+                }
+                TapeElement::StartObject(_) | TapeElement::StartList(_) if as_json => {
+                    builder.append_value(nested.take());
                 }
                 TapeElement::Null => builder.append_null(),
                 TapeElement::True if coerce_primitive => {

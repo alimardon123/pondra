@@ -1383,6 +1383,38 @@ mod tests {
         );
     }
 
+    /// An object or a list in a column of text is its JSON text, as Postgres's json_populate_record has it: what a JSON parser reads
+    /// from it is what stood in the file, however deep it goes.
+    #[test]
+    fn an_object_or_a_list_in_a_column_of_text_is_its_json_text() {
+        let deep = format!("{}{}", "[".repeat(200_000), "]".repeat(200_000));
+        let odd = r#"{"q\"uo\\te": "tab\t line\n \u0001 é \ud83d\ude00 /", "a": [], "b": {}, "n": [1, -0.50e3, true, false, null, {"x": [[]]}], "a": 2}"#;
+        let given = [odd, r#"[ {"a":1,"b":[2 ,3]} , "x" ]"#, "\"text\"", "1.50", "true", "null", "{}", deep.as_str()];
+        let wanted = [
+            Some(r#"{"q\"uo\\te": "tab\t line\n \u0001 é 😀 /", "a": [], "b": {}, "n": [1, -0.50e3, true, false, null, {"x": [[]]}], "a": 2}"#),
+            Some(r#"[{"a": 1, "b": [2, 3]}, "x"]"#),
+            Some("text"),
+            Some("1.50"),
+            Some("true"),
+            None,
+            Some("{}"),
+            Some(deep.as_str()),
+        ];
+        let rows: String = given.iter().map(|v| format!("{{\"t\": {v}, \"n\": 1}}\n")).collect();
+        for t in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+            let schema = Arc::new(Schema::new(vec![Field::new("t", t.clone(), true)]));
+            let read = |coerce| {
+                let mut reader = ReaderBuilder::new(schema.clone()).with_coerce_primitive(coerce).build(Cursor::new(rows.as_bytes())).unwrap();
+                reader.next().unwrap()
+            };
+            let texts = arrow_cast::cast(read(true).unwrap().column(0), &DataType::Utf8).unwrap();
+            assert_eq!(texts.as_string::<i32>().iter().collect::<Vec<_>>(), wanted, "{t}");
+            assert!(read(false).unwrap_err().to_string().contains("expected string got {"), "{t}");
+        }
+        let (kept, given): (serde_json::Value, serde_json::Value) = (serde_json::from_str(wanted[0].unwrap()).unwrap(), serde_json::from_str(odd).unwrap());
+        assert_eq!(kept, given);
+    }
+
     #[test]
     fn test_coercing_primitive_into_string() {
         let buf = r#"
@@ -3129,7 +3161,7 @@ mod tests {
             parse(nested_object_json, StructMode::ListOnly)
                 .unwrap_err()
                 .to_string(),
-            "Json error: expected [ got {\"a\": {\"b\": [1, 2]\"c\": {\"d\": 3}}}".to_owned()
+            "Json error: expected [ got {\"a\": {\"b\": [1, 2], \"c\": {\"d\": 3}}}".to_owned()
         );
         assert_eq!(
             parse(nested_mixed_json, StructMode::ListOnly)

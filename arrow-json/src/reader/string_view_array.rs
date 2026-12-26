@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-160.
 
 use std::fmt::Write;
 use std::sync::Arc;
@@ -23,7 +24,7 @@ use arrow_array::builder::GenericByteViewBuilder;
 use arrow_array::types::StringViewType;
 use arrow_schema::ArrowError;
 
-use crate::reader::tape::{Tape, TapeElement};
+use crate::reader::tape::{Nested, Tape, TapeElement};
 use crate::reader::{ArrayDecoder, DecoderContext};
 
 const TRUE: &str = "true";
@@ -46,7 +47,8 @@ impl StringViewArrayDecoder {
 impl ArrayDecoder for StringViewArrayDecoder {
     fn decode(&mut self, tape: &Tape<'_>, pos: &[u32]) -> Result<ArrayRef, ArrowError> {
         let coerce = self.coerce_primitive;
-        let mut data_capacity = 0;
+        let as_json = coerce && !self.ignore_type_conflicts; // (else null)
+        let (mut data_capacity, mut nested) = (0, Nested::default());
         for &p in pos {
             // note that StringView is different that StringArray in that only
             // "long" strings (longer than 12 bytes) are stored in the buffer.
@@ -57,6 +59,13 @@ impl ArrayDecoder for StringViewArrayDecoder {
                     // Only increase capacity if the string length is greater than 12 bytes
                     if s.len() > 12 {
                         data_capacity += s.len();
+                    }
+                }
+                // (an object or a list, as its JSON text)
+                TapeElement::StartObject(_) | TapeElement::StartList(_) if as_json => {
+                    let len = nested.write(tape, p);
+                    if len > 12 {
+                        data_capacity += len;
                     }
                 }
                 TapeElement::Null => {
@@ -119,6 +128,9 @@ impl ArrayDecoder for StringViewArrayDecoder {
             match tape.get(p) {
                 TapeElement::String(idx) => {
                     builder.append_value(tape.get_string(idx));
+                }
+                TapeElement::StartObject(_) | TapeElement::StartList(_) if as_json => {
+                    builder.append_value(nested.take());
                 }
                 TapeElement::Null => {
                     builder.append_null();

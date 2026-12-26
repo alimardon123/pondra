@@ -103,6 +103,32 @@ pub struct Tape<'a> {
     num_rows: usize,
 }
 
+/// `s` as a JSON string, with what JSON has to escape escaped.
+fn quoted(out: &mut String, s: &str) {
+    out.push('"');
+    let mut from = 0;
+    for (at, b) in s.bytes().enumerate() {
+        if b >= b' ' && b != b'"' && b != b'\\' {
+            continue;
+        }
+        out.push_str(&s[from..at]);
+        from = at + 1;
+        match b {
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            8 => out.push_str("\\b"),
+            12 => out.push_str("\\f"),
+            b'"' | b'\\' => out.extend(['\\', b as char]),
+            _ => {
+                let _ = write!(out, "\\u{b:04x}");
+            }
+        }
+    }
+    out.push_str(&s[from..]);
+    out.push('"');
+}
+
 impl<'a> Tape<'a> {
     /// Returns the string for the given string index
     #[inline]
@@ -145,74 +171,95 @@ impl<'a> Tape<'a> {
         self.num_rows
     }
 
-    /// Serialize the tape element at index `idx` to `out` returning the next field index
-    fn serialize(&self, out: &mut String, idx: u32) -> u32 {
-        match self.get(idx) {
-            TapeElement::StartObject(end) => {
-                out.push('{');
-                let mut cur_idx = idx + 1;
-                while cur_idx < end {
-                    cur_idx = self.serialize(out, cur_idx);
-                    out.push_str(": ");
-                    cur_idx = self.serialize(out, cur_idx);
-                }
-                out.push('}');
-                return end + 1;
-            }
-            TapeElement::EndObject(_) => out.push('}'),
-            TapeElement::StartList(end) => {
-                out.push('[');
-                let mut cur_idx = idx + 1;
-                while cur_idx < end {
-                    cur_idx = self.serialize(out, cur_idx);
-                    if cur_idx < end {
+    /// Writes the element at `idx` to `out` as JSON text, spaced as Postgres's `jsonb` is.
+    pub fn json(&self, out: &mut String, idx: u32) {
+        // (a loop: a text may open as many lists as it has bytes)
+        let mut open: Vec<(bool, usize)> = vec![]; // whether each is an object, and how many keys and values it has had
+        let mut i = idx as usize;
+        loop {
+            let element = self.elements[i];
+            i += 1;
+            if matches!(element, TapeElement::EndObject(_) | TapeElement::EndList(_)) {
+                out.push(if matches!(element, TapeElement::EndObject(_)) { '}' } else { ']' });
+                open.pop();
+            } else {
+                if let Some((object, had)) = open.last_mut() {
+                    if *object && *had % 2 == 1 {
+                        out.push_str(": ");
+                    } else if *had > 0 {
                         out.push_str(", ");
                     }
+                    *had += 1;
                 }
-                out.push(']');
-                return end + 1;
+                // (a number of 64 bits takes two elements)
+                let mut two = |high: u32| {
+                    i += 1;
+                    match self.elements[i - 1] {
+                        TapeElement::I32(low) => u64::from(high) << 32 | u64::from(low as u32),
+                        TapeElement::F32(low) => u64::from(high) << 32 | u64::from(low),
+                        _ => unreachable!(),
+                    }
+                };
+                let _ = match element {
+                    TapeElement::StartObject(_) => {
+                        open.push((true, 0));
+                        out.write_char('{')
+                    }
+                    TapeElement::StartList(_) => {
+                        open.push((false, 0));
+                        out.write_char('[')
+                    }
+                    TapeElement::String(s) => {
+                        quoted(out, self.get_string(s));
+                        Ok(())
+                    }
+                    TapeElement::Number(n) => out.write_str(self.get_string(n)),
+                    TapeElement::True => out.write_str("true"),
+                    TapeElement::False => out.write_str("false"),
+                    TapeElement::Null => out.write_str("null"),
+                    TapeElement::I64(high) => write!(out, "{}", two(high as u32) as i64),
+                    TapeElement::F64(high) => write!(out, "{}", f64::from_bits(two(high))),
+                    TapeElement::I32(val) => write!(out, "{val}"),
+                    TapeElement::F32(val) => write!(out, "{}", f32::from_bits(val)),
+                    TapeElement::EndObject(_) | TapeElement::EndList(_) => unreachable!(),
+                };
             }
-            TapeElement::EndList(_) => out.push(']'),
-            TapeElement::String(s) => {
-                out.push('"');
-                out.push_str(self.get_string(s));
-                out.push('"')
-            }
-            TapeElement::Number(n) => out.push_str(self.get_string(n)),
-            TapeElement::True => out.push_str("true"),
-            TapeElement::False => out.push_str("false"),
-            TapeElement::Null => out.push_str("null"),
-            TapeElement::I64(high) => match self.get(idx + 1) {
-                TapeElement::I32(low) => {
-                    let val = ((high as i64) << 32) | (low as u32) as i64;
-                    let _ = write!(out, "{val}");
-                    return idx + 2;
-                }
-                _ => unreachable!(),
-            },
-            TapeElement::I32(val) => {
-                let _ = write!(out, "{val}");
-            }
-            TapeElement::F64(high) => match self.get(idx + 1) {
-                TapeElement::F32(low) => {
-                    let val = f64::from_bits(((high as u64) << 32) | low as u64);
-                    let _ = write!(out, "{val}");
-                    return idx + 2;
-                }
-                _ => unreachable!(),
-            },
-            TapeElement::F32(val) => {
-                let _ = write!(out, "{}", f32::from_bits(val));
+            if open.is_empty() {
+                return;
             }
         }
-        idx + 1
     }
 
     /// Returns an error reading index `idx`
     pub fn error(&self, idx: u32, expected: &str) -> ArrowError {
         let mut out = String::with_capacity(64);
-        self.serialize(&mut out, idx);
+        self.json(&mut out, idx);
         ArrowError::JsonError(format!("expected {expected} got {out}"))
+    }
+}
+
+/// The objects and lists of a column of text, as their JSON text ([`Tape::json`]): written one after another, then taken in that order.
+#[derive(Default)]
+pub struct Nested {
+    text: String,
+    ends: Vec<usize>,
+    taken: usize,
+}
+
+impl Nested {
+    /// Writes the one at `idx`, and says how long it is.
+    pub fn write(&mut self, tape: &Tape<'_>, idx: u32) -> usize {
+        let from = self.text.len();
+        tape.json(&mut self.text, idx);
+        self.ends.push(self.text.len());
+        self.text.len() - from
+    }
+
+    /// The next one.
+    pub fn take(&mut self) -> &str {
+        let from = if self.taken == 0 { 0 } else { self.ends[self.taken - 1] };
+        self.taken += 1;
+        &self.text[from..self.ends[self.taken - 1]]
     }
 }
 
