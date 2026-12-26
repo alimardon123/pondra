@@ -48,10 +48,8 @@ jobs:
           SHA: ${{ fromJSON(inputs.plan).sha }}
         # (waited for while that run builds: a soak labelled with the pull request's `ci` starts at once)
         run: bash tools/ci_artifact.sh linux-x64 "$SHA" && tar -xzf dist/pondra-linux-x64.tar.gz pondra
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: ./.github/actions/rust
         if: fromJSON(inputs.plan).binary != 'ci'
-        with:
-          toolchain: stable
       - name: Or build from source (for heap, with jemalloc's heap profiling)
         if: fromJSON(inputs.plan).binary != 'ci'
         env:

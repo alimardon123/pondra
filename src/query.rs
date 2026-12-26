@@ -854,7 +854,12 @@ async fn read_files(lake: &Lake, ctx: &SessionContext, files: Vec<&DataFile>, me
     if !crate::hot::of(lake).on() {
         return files_once(lake, ctx, &files, meta, schema).await;
     }
-    Ok(ctx.read_table(Arc::new(hot_files(lake, files.into_iter().cloned().collect(), meta, schema, known_in(ctx), None, vec![])))?)
+    // (the files of one round of a keyed table hold a key once)
+    let known = match &meta.key[..] {
+        [key] if files.iter().all(|f| f.ord == files[0].ord) => crate::hot::each_once(known_in(ctx), key),
+        _ => known_in(ctx),
+    };
+    Ok(ctx.read_table(Arc::new(hot_files(lake, files.into_iter().cloned().collect(), meta, schema, known, None, vec![])))?)
 }
 
 /// What the catalog knows of the columns of the table whose read `ctx` plans (`Pruned::planned`), by name.

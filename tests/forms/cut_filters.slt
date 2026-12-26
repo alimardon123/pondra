@@ -1,0 +1,54 @@
+# A filter on a cut time is asked of the time itself, as a range of it (base/src/date_trunc.rs `asked_of`): each count here is the
+# one the filter gives row by row. Every comparison and every cut, asked both ways: date_bins.rs `a_cut_times_filter_is_asked_of_the_time`.
+statement ok
+CREATE TABLE seen (id BIGINT, ts TIMESTAMP, tz TIMESTAMPTZ, d DATE)
+
+statement ok
+INSERT INTO seen VALUES (1, '2025-12-31 23:59:59.999999', '2025-12-31 23:59:59.999999+00', '2025-12-31'), (2, '2026-01-01 00:00', '2026-01-01 00:00+00', '2026-01-01'),
+  (3, '2026-01-01 23:59:59.999999', '2026-01-01 23:59:59.999999+00', '2026-01-31'), (4, '2026-01-02 00:00', '2026-01-02 00:00+00', '2026-02-01'), (5, NULL, NULL, NULL)
+
+query T
+SELECT string_agg(id::VARCHAR, ' ' ORDER BY id) FROM seen WHERE date_trunc('day', ts) = '2026-01-01'
+----
+2 3
+
+query T
+SELECT string_agg(id::VARCHAR, ' ' ORDER BY id) FROM seen WHERE date_trunc('day', ts) <> '2026-01-01'
+----
+1 4
+
+# a moment that no day begins with: no row's day is it, and every row's is before it or after it
+query TTT
+SELECT (SELECT count(*) FROM seen WHERE date_trunc('day', ts) = '2026-01-01 05:00'), (SELECT string_agg(id::VARCHAR, ' ' ORDER BY id) FROM seen WHERE date_trunc('day', ts) < '2026-01-01 05:00'),
+  (SELECT string_agg(id::VARCHAR, ' ' ORDER BY id) FROM seen WHERE '2026-01-01 05:00' <= date_trunc('day', ts))
+----
+0 1 2 3 4
+
+query T
+SELECT string_agg(id::VARCHAR, ' ' ORDER BY id) FROM seen WHERE date_trunc('month', d) = '2026-01-01'
+----
+2 3
+
+query T
+SELECT string_agg(id::VARCHAR, ' ' ORDER BY id) FROM seen WHERE date_trunc('day', tz) IN ('2026-01-01 00:00+00', '2026-01-02 00:00+00')
+----
+2 3 4
+
+# New York's New Year is at 5 in UTC
+query T
+SELECT string_agg(id::VARCHAR, ' ' ORDER BY id) FROM seen WHERE date_trunc('day', tz, 'America/New_York') = '2025-12-31 05:00+00'
+----
+1 2
+
+query T
+SELECT string_agg(id::VARCHAR, ' ' ORDER BY id) FROM seen WHERE date_bin(INTERVAL '1 hour', ts) = '2026-01-01 23:00'
+----
+3
+
+query T
+SELECT string_agg(id::VARCHAR, ' ' ORDER BY id) FROM seen WHERE year(ts) = 2025 OR extract(year FROM d) = 2025
+----
+1
+
+statement ok
+DROP TABLE seen
