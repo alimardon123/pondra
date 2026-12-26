@@ -17399,6 +17399,58 @@ mod tests {
         meta.fed.values().flatten().cloned().collect()
     }
 
+    /// A row is the same row by whichever door it comes: `/append`'s JSON and COPY INTO of a file read a uuid, a decimal and a
+    /// date as INSERT reads their texts, and a delete marker finds its row by any spelling of its uuid (invariant 663).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rows_by_any_door_are_the_rows_insert_writes() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let outside = std::env::temp_dir().join(format!("pondra-doors-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&outside).unwrap();
+            // (a uuid in upper case and in braces, a decimal past its scale, a day in words: each door's rows, beside INSERT's)
+            let rows = [("A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11", "1.256", "2 Jan 2024"), ("{a0eebc999c0b4ef8bb6d6bb9bd380a12}", "-0.005", "2024-01-03")];
+            let json: String = rows.iter().map(|(u, d, day)| format!("{{\"u\": \"{u}\", \"d\": {d}, \"day\": \"{day}\"}}\n")).collect();
+            let csv: String = rows.iter().map(|(u, d, day)| format!("{u},{d},{day}\n")).collect();
+            std::fs::write(outside.join("r.json"), &json).unwrap();
+            std::fs::write(outside.join("r.csv"), format!("u,d,day\n{csv}")).unwrap();
+            let append = async |t: &str, body: String| {
+                let w = crate::writer::Writer::open_load(&app, node.clone(), t).await.map_err(anyhow::Error::from).unwrap();
+                let (b, left_out) = w.read_sent(crate::writer::Sent::Json(body.into())).unwrap();
+                w.put_sent(b, left_out, format!("doors-{t}"), 1, None).await.map_err(anyhow::Error::from).unwrap().ack.await.unwrap();
+            };
+            let mut kept = vec![];
+            for t in ["inserted", "appended", "from_json", "from_csv"] {
+                run_sql(&app, &node, &format!("CREATE TABLE {t} (u UUID, d DECIMAL(9,2), day DATE)")).await.unwrap();
+                match t {
+                    "inserted" => {
+                        let values: Vec<String> = rows.iter().map(|(u, d, day)| format!("('{u}', {d}, '{day}')")).collect();
+                        run_sql(&app, &node, &format!("INSERT INTO {t} VALUES {}", values.join(", "))).await.unwrap();
+                    }
+                    "appended" => append(t, json.clone()).await,
+                    file => {
+                        let at = outside.join(file.replace("from_", "r.")).display().to_string();
+                        crate::ext::scope(true, run_sql(&app, &node, &format!("COPY INTO {t} FROM '{at}'"))).await.unwrap_or_else(|e| panic!("{t}: {e:#}"));
+                    }
+                }
+                kept.push(run_sql(&app, &node, &format!("SELECT u, d, day FROM {t} ORDER BY u")).await.unwrap());
+            }
+            assert_eq!(kept[0], "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 1.26 2024-01-02\na0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12 -0.01 2024-01-03");
+            assert!(kept.iter().all(|k| *k == kept[0]), "{kept:?}");
+            // (a marker finds the row by the uuid, however it is spelled; a value that is none is refused)
+            run_sql(&app, &node, "CREATE TABLE keyed (u UUID PRIMARY KEY, d DECIMAL(9,2))").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO keyed SELECT u, d FROM inserted").await.unwrap();
+            append("keyed", r#"{"u": "A0EEBC999C0B4EF8BB6D6BB9BD380A11", "_deleted": true}"#.to_string()).await;
+            assert_eq!(run_sql(&app, &node, "SELECT u FROM keyed").await.unwrap(), "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12");
+            let w = crate::writer::Writer::open_load(&app, node.clone(), "inserted").await.map_err(anyhow::Error::from).unwrap();
+            let refused = w.read_sent(crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"u": "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a13", "day": "31 Feb 2024"}"#))).err().expect("no such day");
+            assert!(crate::codes::of(&refused) == "22P02" && format!("{refused:#}").contains("31 Feb 2024"), "{refused:#}");
+            std::fs::remove_dir_all(&outside).ok();
+            marks.abort();
+        }
+        .await;
+    }
+
     /// A keyed temporary table's `_deleted` (`TableMeta::marker`) is left out of what its reads show, as a lake table's is
     /// (`query::named`), and read where a statement names it; an append table's columns are as they were (12-15, L3's
     /// finding over the Postgres door: `SELECT *` gave an extra `_deleted` column, all NULL).
