@@ -11989,9 +11989,9 @@ mod tests {
             chores_on(&app).await;
             run_sql(&app, &node, "GRANT SELECT ON notes TO chores").await.unwrap();
             let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
-            crate::branch::pin(&app.lake, &me, None, false, None, false, Some(&node)).await.unwrap();
+            crate::branch::pin(&app.lake, &me, None, false, None, false, Some(&node), None).await.unwrap();
             let branch = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
-            let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None };
+            let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None, reads: crate::branch::Reads::All };
             crate::branch::make(&branch, made, &crate::rights::Scope::everything()).await.unwrap();
             let task = branch.cat.get::<crate::runs::Task>(&crate::runs::task_key("chores_sweep")).await.unwrap().expect("the job's task is in the branch");
             assert!(task.suspended, "a branch's job waits for RESUME");
