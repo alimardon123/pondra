@@ -1,0 +1,125 @@
+# MERGE's words for a whole row: UPDATE SET *, INSERT *, BY NAME, BY POSITION, and USING (a key) for its ON
+statement ok
+CREATE TABLE mt (id INTEGER PRIMARY KEY, a VARCHAR, b INTEGER DEFAULT 7)
+
+statement ok
+INSERT INTO mt VALUES (1, 'x', 1), (2, 'y', 2)
+
+statement ok
+CREATE TABLE ms (b INTEGER, a VARCHAR, id INTEGER, op VARCHAR)
+
+statement ok
+INSERT INTO ms VALUES (20, 'n', 2, 'u'), (30, 'm', 3, 'i')
+
+statement ok
+MERGE INTO mt USING ms ON mt.id = ms.id WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *
+
+query ITI
+SELECT * FROM mt ORDER BY id
+----
+1 x 1
+2 n 20
+3 m 30
+
+statement ok
+MERGE INTO mt AS t USING (SELECT 3 AS id, 'q' AS a UNION ALL SELECT 4, 'r') AS s ON t.id = s.id WHEN MATCHED THEN UPDATE BY NAME WHEN NOT MATCHED THEN INSERT BY NAME
+
+query ITI
+SELECT * FROM mt ORDER BY id
+----
+1 x 1
+2 n 20
+3 q 30
+4 r 7
+
+statement ok
+MERGE INTO mt USING (SELECT 5, 'five', 50) AS s(k, v, w) ON mt.id = s.k WHEN NOT MATCHED THEN INSERT BY POSITION
+
+statement ok
+MERGE INTO mt USING (SELECT 5 AS k, 'cinq' AS v, 55 AS w) AS s ON mt.id = s.k WHEN MATCHED AND s.w > 50 THEN UPDATE BY POSITION
+
+query ITI
+SELECT * FROM mt WHERE id = 5
+----
+5 cinq 55
+
+# USING (id) for an ON
+statement ok
+MERGE INTO mt USING (SELECT 1 AS id, 'one' AS a) AS s USING (id) WHEN MATCHED THEN UPDATE SET a = s.a WHEN NOT MATCHED BY SOURCE AND mt.id > 4 THEN DELETE
+
+query ITI
+SELECT * FROM mt ORDER BY id
+----
+1 one 1
+2 n 20
+3 q 30
+4 r 7
+
+# after a WITH, with a condition, and nothing done by one clause
+statement ok
+WITH src AS (SELECT 1 AS id, 'uno' AS a, 11 AS b, 'x' AS op) MERGE INTO mt USING src USING (id) WHEN MATCHED AND src.op = 'd' THEN DO NOTHING WHEN MATCHED THEN UPDATE SET *
+
+query ITI
+SELECT * FROM mt WHERE id = 1
+----
+1 uno 11
+
+statement ok
+PREPARE mp AS MERGE INTO mt USING (SELECT $1::int AS id, $2 AS a, 0 AS b) AS s USING (id) WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *
+
+statement ok
+EXECUTE mp (6, 'six')
+
+query ITI
+SELECT * FROM mt WHERE id = 6
+----
+6 six 0
+
+# what is refused: a column of the table the source hasn't, one the table hasn't, another number of columns, a source with no name
+statement error 42703
+MERGE INTO mt USING (SELECT 1 AS id, 'a' AS a) AS s USING (id) WHEN MATCHED THEN UPDATE SET *
+
+statement error 42703
+MERGE INTO mt USING ms USING (id) WHEN MATCHED THEN UPDATE BY NAME
+
+statement error 42601
+MERGE INTO mt USING ms USING (id) WHEN NOT MATCHED THEN INSERT BY POSITION
+
+statement error 42601
+MERGE INTO mt USING (SELECT 1 AS id, 'a' AS a, 1 AS b) USING (id) WHEN MATCHED THEN UPDATE SET *
+
+# the same words in Spark SQL, and a GRANT's rows
+statement ok
+SET language = 'spark'
+
+statement ok
+MERGE INTO mt USING ms ON mt.id = ms.id WHEN MATCHED AND ms.op = "d" THEN DO NOTHING WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *
+
+statement ok
+INSERT INTO mt BY NAME SELECT "spark" AS a, 8 AS id
+
+statement ok
+INSERT INTO TABLE mt BY NAME SELECT "table" AS a, 9 AS id
+
+query ITI
+SELECT * FROM mt ORDER BY id
+----
+1 uno 11
+2 n 20
+3 m 30
+4 r 7
+6 six 0
+8 spark 7
+9 table 7
+
+statement ok
+CREATE ROLE merger
+
+statement ok
+GRANT SELECT ON mt TO merger WHERE a = "spark"
+
+statement ok
+REVOKE SELECT ON mt FROM merger WHERE a = "spark"
+
+statement ok
+SET language = 'pondra'

@@ -1,0 +1,118 @@
+# INSERT … BY NAME: the query's columns go to the table's of their names, in every place an INSERT is read, and a name the table lacks or one given twice is refused
+statement ok
+CREATE TABLE bn (id INTEGER PRIMARY KEY, name VARCHAR, "Size" INTEGER DEFAULT 7)
+
+statement ok
+INSERT INTO bn BY NAME SELECT 'a' AS name, 1 AS id
+
+statement ok
+INSERT INTO bn BY NAME (SELECT 'b' AS name, 2 AS id)
+
+statement ok
+INSERT INTO bn BY NAME FROM (SELECT 3 AS "Size", 3 AS id)
+
+statement ok
+INSERT INTO bn BY NAME WITH s AS (SELECT 4 AS id) SELECT id FROM s
+
+query ITI
+SELECT * FROM bn ORDER BY id
+----
+1 a 7
+2 b 7
+3 NULL 3
+4 NULL 7
+
+# after a WITH, with an alias, an ON CONFLICT, a RETURNING, OR REPLACE
+statement ok
+WITH s AS (SELECT 5 AS id, 'e' AS name) INSERT INTO bn BY NAME SELECT name, id FROM s
+
+statement ok
+INSERT INTO bn AS x BY NAME SELECT 'f' AS name, 5 AS id ON CONFLICT (id) DO UPDATE SET name = x.name || excluded.name
+
+query ITI
+INSERT INTO bn BY NAME SELECT 'g' AS name, 6 AS id RETURNING id, name, "Size"
+----
+6 g 7
+
+statement ok
+INSERT OR REPLACE INTO bn BY NAME SELECT 'h' AS name, 6 AS id
+
+query ITI
+SELECT * FROM bn WHERE id > 4 ORDER BY id
+----
+5 ef 7
+6 h 7
+
+# in a PREPARE, its values by place
+statement ok
+PREPARE bnp AS INSERT INTO bn BY NAME SELECT $2 AS name, $1 AS id
+
+statement ok
+EXECUTE bnp (7, 'p')
+
+query IT
+SELECT id, name FROM bn WHERE id > 6
+----
+7 p
+
+# BY POSITION is an INSERT's own way
+statement ok
+INSERT INTO bn BY POSITION SELECT 9, 'i', 1
+
+statement ok
+INSERT INTO bn BY POSITION VALUES (10, 'j', 2)
+
+query ITI
+SELECT * FROM bn WHERE id > 8 ORDER BY id
+----
+9 i 1
+10 j 2
+
+# a column the table hasn't is refused by its name, and a name given twice
+statement error 42703
+INSERT INTO bn BY NAME SELECT 11 AS id, 1 AS other
+
+statement error 42701
+INSERT INTO bn BY NAME SELECT 11 AS id, 'x' AS name, 'y' AS name
+
+# a FROM with no SELECT is its *
+statement ok
+CREATE TABLE bns AS SELECT 'z' AS name, 20 AS id
+
+statement ok
+INSERT INTO bn BY NAME FROM bns
+
+statement ok
+INSERT INTO bn (name, id) FROM (SELECT 'zz', 21) AS q
+
+query ITI
+SELECT * FROM bn WHERE id > 19 ORDER BY id
+----
+20 z 7
+21 zz 7
+
+# a comment between a statement's first words changes nothing
+statement ok
+CREATE /* a */ TABLE /* b */ bnt /* c */ (id INTEGER PRIMARY KEY, t TIMESTAMP) TTL t + INTERVAL '1 day'
+
+statement ok
+CREATE /* a */ TABLE bnq (id INTEGER PRIMARY KEY, n INTEGER) SEQUENCE BY n
+
+statement ok
+INSERT /* a */ INTO bnq /* b */ BY /* c */ NAME SELECT 1 AS n, 2 AS id
+
+query II
+SELECT id, n FROM bnq
+----
+2 1
+
+statement ok
+DROP /* a */ TABLE bnq
+
+statement ok
+UNDROP /* a */ TABLE bnq
+
+query II
+SELECT id, n FROM bnq
+----
+2 1
