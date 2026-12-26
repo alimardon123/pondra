@@ -3584,6 +3584,9 @@ impl Size {
     /// What is known of the column of this name.
     fn known(&self, name: &str) -> Known { self.columns.get(name).copied().unwrap_or_default() }
 
+    /// The least and the greatest value of the column of this name, as numbers, by its table's counts.
+    pub(crate) fn bound(&self, name: &str) -> Option<(f64, f64)> { self.known(name).bound }
+
     /// How many groups `keys` may make of it, at most; None where nothing is known of one.
     pub(crate) fn groups(&self, keys: &[Expr]) -> Option<u64> {
         keys.iter().try_fold(1u64, |all, k| Some(all.saturating_mul(self.of(k)?.max(1))))

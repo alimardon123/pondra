@@ -2148,7 +2148,8 @@ pub async fn collect(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>) -> Re
 /// `collect`, for the query a door sends (`App::run_query`): once `arm`ed, its answer goes to the door in pieces
 /// past `stream_bytes()` (`send_rest`), and no batches come back here (`handed` says how many rows went).
 pub async fn collect_or_send(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>) -> Result<Vec<RecordBatch>> {
-    let takes = PIECES.try_with(|p| p.armed.lock().unwrap_or_else(|e| e.into_inner()).clone()).ok().flatten();
+    // (a plan that rests on its tables' counts may yet fail, and be run again: none of its answer goes before all of it is there)
+    let takes = PIECES.try_with(|p| p.armed.lock().unwrap_or_else(|e| e.into_inner()).clone()).ok().flatten().filter(|_| !crate::frugal::rests());
     crate::spawns::light(light(&plan), gather(plan, task, takes)).await
 }
 
@@ -3566,24 +3567,40 @@ pub fn frugal(ctx: &SessionContext) {
     crate::frugal::mark(o);
 }
 
-/// Whether `ctx` is a frugal retry's session (`frugally` made it), for a caller that must know it is the second try.
-pub fn retrying(ctx: &SessionContext) -> bool {
-    let state = ctx.state_ref();
-    let state = state.read();
-    crate::frugal::is_on(state.config().options())
+/// Whether what runs is a second try (`frugally`'s), for a caller that must know what the first may have left.
+pub fn retrying() -> bool { crate::frugal::tried() == Some(false) }
+
+/// Run `work` on `ctx` within memory (`within_memory`), and once more, with no plan resting on its tables' counts, where one that did
+/// was refused for a number past its type (`undecided::safe_early`), or for an answer past the memory, which such a plan holds whole
+/// (`collect_or_send`). An answer half sent is never run again: its client has the first
+/// rows. The paths that run a query for someone go through it: a door's query (`app::App::run_query`),
+/// `CREATE TABLE … AS` and `INSERT … SELECT` (`write::write_files`) and a node's share of one (`spmd::insert_share`),
+/// and `COPY … TO` a file or a Delta or Iceberg table (`copy::copy_to`). Not a Kafka topic (records sent are sent),
+/// and not the shares of a spread query or COPY: when one fails, the coordinator runs it again from its own node.
+pub async fn frugally<T, F: std::future::Future<Output = Result<T>>>(node: &crate::node_state::NodeState, ctx: &SessionContext, work: impl Fn(SessionContext) -> F) -> Result<T> {
+    let rests = &std::sync::atomic::AtomicBool::new(false);
+    let noted = |ctx| {
+        let work = &work;
+        async move {
+            let r = work(ctx).await;
+            rests.store(crate::frugal::rests(), std::sync::atomic::Ordering::Relaxed);
+            r
+        }
+    };
+    match within_memory(node, ctx, true, &noted).await {
+        Err(e) if rests.load(std::sync::atomic::Ordering::Relaxed) && matches!(crate::codes::of(&e), "22003" | "53200") && handed().is_none() => within_memory(node, ctx, false, &work).await,
+        r => r,
+    }
 }
 
 /// Run `work` on `ctx`, and once more when it ran out of memory: on a frugal copy of `ctx` (`frugal`), which
 /// shares its catalogs, so the retry reads the tables the first try registered at the same snapshot, and changes
 /// only its own options (`ctx` itself is never changed). Out of memory is the pool refusing (`exhausted`), or the
 /// node's memory watch stopping the first try (`panics::first_try`: what grows without asking the pool, as a
-/// median's copies of its values do). An answer half sent is never run again: its client has the first rows. The paths that run a query for someone go through it: a door's query (`app::App::run_query`),
-/// `CREATE TABLE … AS` and `INSERT … SELECT` (`write::write_files`) and a node's share of one (`spmd::insert_share`),
-/// and `COPY … TO` a file or a Delta or Iceberg table (`copy::copy_to`). Not a Kafka topic (records sent are sent),
-/// and not the shares of a spread query or COPY: when one fails, the coordinator runs it again from its own node.
-pub async fn frugally<T, F: std::future::Future<Output = Result<T>>>(node: &crate::node_state::NodeState, ctx: &SessionContext, work: impl Fn(SessionContext) -> F) -> Result<T> {
+/// median's copies of its values do). `first`: whether this is a first try (`frugal::trying`).
+async fn within_memory<T, F: std::future::Future<Output = Result<T>>>(node: &crate::node_state::NodeState, ctx: &SessionContext, first: bool, work: &impl Fn(SessionContext) -> F) -> Result<T> {
     let (mut one_part, mut stopped) = (false, false);
-    match crate::panics::first_try(crate::frugal::trying(true, work(ctx.clone())), |r| matches!(r, Err(e) if exhausted(e) && handed().is_none())).await {
+    match crate::panics::first_try(crate::frugal::trying(first, async { work(ctx.clone()).await }), |r| matches!(r, Err(e) if exhausted(e) && handed().is_none())).await {
         Ok(Err(e)) if exhausted(&e) && handed().is_none() => one_part = merging_a_sort(&e),
         Ok(r) => return r,
         Err(crate::panics::Stopped::Again) if handed().is_none() => stopped = true, // (the watch stopped the first try, and its memory has gone)
@@ -3605,7 +3622,7 @@ pub async fn frugally<T, F: std::future::Future<Output = Result<T>>>(node: &crat
     if one_part {
         copy.state_ref().write().config_mut().options_mut().execution.target_partitions = 1;
     }
-    retried(node, stopped, crate::frugal::trying(false, work(copy)).await)
+    retried(node, stopped, crate::frugal::trying(false, async { work(copy).await }).await)
 }
 
 /// A frugal retry's answer (`frugally`). When the watch stopped the first try (`stopped`) and the retry, holding half the
@@ -5110,10 +5127,12 @@ mod tests {
             let ctx = SessionContext::new_with_config(datafusion::prelude::SessionConfig::new().with_target_partitions(4));
             let tries = std::sync::Mutex::new(vec![]);
             let out = frugally(&crate::node_state::NodeState::unhosted(), &ctx, |c| {
-                let mut tries = tries.lock().expect("the tries");
-                tries.push((c.state().config().target_partitions(), retrying(&c)));
-                let first = tries.len() == 1;
-                async move { if first { Err(refused(what)) } else { Ok(()) } }
+                let (tries, refused) = (&tries, &refused);
+                async move {
+                    let mut tries = tries.lock().expect("the tries");
+                    tries.push((c.state().config().target_partitions(), retrying()));
+                    if tries.len() == 1 { Err(refused(what)) } else { Ok(()) }
+                }
             }).await;
             assert!(out.is_ok(), "{what}: the retry answers");
             assert_eq!(*tries.lock().expect("the tries"), vec![(4, false), (parts, true)], "{what}");

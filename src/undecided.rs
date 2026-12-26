@@ -18,7 +18,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::cast::as_boolean_array;
 use datafusion::common::{DFSchema, Result, ScalarValue};
-use datafusion::logical_expr::{ColumnarValue, Expr, Operator};
+use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, Operator};
 use datafusion::physical_expr::create_physical_expr;
 use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr, Literal, NotExpr, TryCastExpr};
 use datafusion::physical_expr::scalar_subquery::ScalarSubqueryExpr;
@@ -26,7 +26,7 @@ use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_plan::PhysicalExpr;
 use crate::balanced;
 use crate::in_turn::trues;
-use crate::optimize::{any_value, number};
+use crate::optimize::{any_value, number, Size};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -105,24 +105,63 @@ fn all(parts: Exprs, op: Operator) -> Arc<dyn PhysicalExpr> {
 /// Whether an expression gives a value for every row of `schema`, whatever is in it, so that it may be worked out for rows that the
 /// query as written doesn't ask it of: an aggregate's FILTER, where `checked.rs` works it out as a condition (`a > 0 AND 100 / b > 2`
 /// over (NULL, 0) is no error there), a CASE's branch, a join's rows before the join drops them.
-pub(crate) fn safe(e: &Expr, schema: &DFSchema) -> bool {
-    create_physical_expr(e, schema, &Default::default(), &Default::default()).is_ok_and(|p| !may_fail(&p, schema.as_arrow()))
+pub(crate) fn safe(e: &Expr, schema: &DFSchema) -> bool { safe_by(e, schema, &|_| None) }
+
+/// `safe`, where a column's values are no bigger than `most` says of its name.
+fn safe_by(e: &Expr, schema: &DFSchema, most: &dyn Fn(&str) -> Option<f64>) -> bool {
+    create_physical_expr(e, schema, &Default::default(), &Default::default()).is_ok_and(|p| !fails(&p, &Rows { schema: schema.as_arrow(), most }))
+}
+
+/// Whether `e`, an aggregate's argument, may be worked out before the query's joins, for rows they drop too (`adds`: and added up),
+/// and fails on none: by its types (`safe`), or by what `counts`, those rows' own, say of its columns, and then whether it rests on
+/// them (true). None where it may fail. TPC-DS q99's `ship_date - sold_date` are BIGINTs, whose difference may pass 64 bits; but
+/// their table's lie between 2,450,815 and 2,453,005. Counts are near the truth, not the truth (a row in the log isn't in them): so
+/// only a first try goes by them (`frugal::rest`).
+pub(crate) fn safe_early<'a>(e: &Expr, schema: &DFSchema, counts: &dyn Fn() -> Option<&'a Size>, adds: bool) -> Option<bool> {
+    let safe = safe(e, schema);
+    let most = |name: &str| counts()?.bound(name).map(|(least, greatest)| 2.0 * least.abs().max(greatest.abs()) + 1.0); // (as much again for rows to come)
+    match crate::frugal::tried() {
+        None => safe.then_some(false), // (a member's step, or a change's rows)
+        Some(_) if safe && (!adds || sums(e, schema)) => Some(false),
+        Some(first) => (first && (safe || safe_by(e, schema, &most))).then_some(true),
+    }
+}
+
+/// Whether no sum of 2^32 values of `e`, or of fewer, is past its type, by the types alone. A whole number's is kept in 128 bits
+/// (`checked::in_two`).
+fn sums(e: &Expr, schema: &DFSchema) -> bool {
+    let sum = datafusion::functions_aggregate::expr_fn::sum(e.clone()).get_type(schema);
+    let e = create_physical_expr(e, schema, &Default::default(), &Default::default()).ok();
+    let size = e.and_then(|e| size(&e, &Rows { schema: schema.as_arrow(), most: &|_| None }, 32));
+    match sum {
+        Ok(t @ DataType::Decimal128(..)) => size.zip(room(&t)).is_some_and(|(size, room)| size * 2f64.powi(32) <= room),
+        t => t.is_ok(),
+    }
+}
+
+/// The rows an expression is asked of: their types, and how big each column's values are at the most, their signs aside, where more is
+/// known of that than its type says.
+struct Rows<'a> {
+    schema: &'a Schema,
+    most: &'a dyn Fn(&str) -> Option<f64>,
 }
 
 /// Whether `e` may fail on some row: whatever isn't known here to answer on every one (a division, a cast that not every value
 /// fits, a function). A subquery's value is there before any row is read, and a scan skips files by it where it stands alone.
-pub(crate) fn may_fail(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
+pub(crate) fn may_fail(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool { fails(e, &Rows { schema, most: &|_| None }) }
+
+fn fails(e: &Arc<dyn PhysicalExpr>, rows: &Rows) -> bool {
     use Operator::*;
     let itself = |e: &Arc<dyn PhysicalExpr>| match e.downcast_ref::<BinaryExpr>() {
         Some(b) => match b.op() {
             Eq | NotEq | Lt | LtEq | Gt | GtEq | IsDistinctFrom | IsNotDistinctFrom | And | Or => false,
             Divide | Modulo => !divides(b.right()),
-            Plus | Minus | Multiply => !fits(e, schema),
+            Plus | Minus | Multiply => !fits(e, rows),
             _ => true,
         },
         None => match e.downcast_ref::<CastExpr>() {
-            Some(c) => !c.expr().data_type(schema).is_ok_and(|from| answers(&from, c.cast_type())),
-            None if crate::divide::sides(e).is_some() => !fits(e, schema),
+            Some(c) => !c.expr().data_type(rows.schema).is_ok_and(|from| answers(&from, c.cast_type())),
+            None if crate::divide::sides(e).is_some() => !fits(e, rows),
             None => !(e.is::<Column>() || e.is::<Literal>() || e.is::<IsNullExpr>() || e.is::<IsNotNullExpr>() || e.is::<ScalarSubqueryExpr>() || crate::one_row::or_null_of(e) || e.is::<NotExpr>() || e.is::<InListExpr>() || e.is::<LikeExpr>() || e.is::<CaseExpr>() || e.is::<TryCastExpr>()),
         },
     };
@@ -131,9 +170,9 @@ pub(crate) fn may_fail(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
 
 /// Whether a sum, a difference, a product or a DECIMAL's quotient has room in its type whatever its columns hold: `price * (1 - discount)`
 /// has, a sum of two BIGINTs hasn't.
-fn fits(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
-    let room = e.data_type(schema).ok().and_then(|t| room(&t));
-    size(e, schema, 32).zip(room).is_some_and(|(size, room)| size < room * 0.999) // (a double is only near)
+fn fits(e: &Arc<dyn PhysicalExpr>, rows: &Rows) -> bool {
+    let room = e.data_type(rows.schema).ok().and_then(|t| room(&t));
+    size(e, rows, 32).zip(room).is_some_and(|(size, room)| size < room * 0.999) // (a double is only near)
 }
 
 /// What the values of a type of signed whole numbers or DECIMALs are all smaller than, their signs aside.
@@ -146,12 +185,12 @@ fn room(t: &DataType) -> Option<f64> {
     }
 }
 
-/// How big a whole number or a DECIMAL of `e` may be, its sign aside, by its columns' types and its constants; None where that isn't known,
-/// or it is a sum of more than `deep` steps.
-fn size(e: &Arc<dyn PhysicalExpr>, schema: &Schema, deep: usize) -> Option<f64> {
+/// How big a whole number or a DECIMAL of `e` may be, its sign aside, by what is known of its columns and its constants; None where that isn't
+/// known, or it is a sum of more than `deep` steps.
+fn size(e: &Arc<dyn PhysicalExpr>, rows: &Rows, deep: usize) -> Option<f64> {
     let deep = deep.checked_sub(1)?;
-    let (of, constant) = (|e| size(e, schema, deep), |e: &Arc<dyn PhysicalExpr>| number(e.downcast_ref::<Literal>()?.value()).map(f64::abs));
-    let most = room(&e.data_type(schema).ok()?)?;
+    let (of, constant) = (|e| size(e, rows, deep), |e: &Arc<dyn PhysicalExpr>| number(e.downcast_ref::<Literal>()?.value()).map(f64::abs));
+    let most = room(&e.data_type(rows.schema).ok()?)?;
     if let Some(b) = e.downcast_ref::<BinaryExpr>() {
         return match b.op() {
             Operator::Plus | Operator::Minus => Some(of(b.left())? + of(b.right())?),
@@ -162,8 +201,14 @@ fn size(e: &Arc<dyn PhysicalExpr>, schema: &Schema, deep: usize) -> Option<f64> 
     if let Some((a, b)) = crate::divide::sides(e) {
         return Some(of(a)? / constant(b).filter(|b| *b > 0.0)?);
     }
+    if let Some(c) = e.downcast_ref::<CaseExpr>() {
+        return c.when_then_expr().iter().map(|(_, then)| then).chain(c.else_expr()).try_fold(0.0, |most: f64, e| Some(most.max(of(e)?)));
+    }
+    if let Some(c) = e.downcast_ref::<Column>() {
+        return Some((rows.most)(c.name()).map_or(most, |known| known.min(most)));
+    }
     match e.downcast_ref::<CastExpr>() {
-        Some(c) if crate::casts::widens(&c.expr().data_type(schema).ok()?, c.cast_type()) => of(c.expr()),
+        Some(c) if crate::casts::widens(&c.expr().data_type(rows.schema).ok()?, c.cast_type()) => of(c.expr()),
         _ => Some(constant(e).unwrap_or(most)),
     }
 }

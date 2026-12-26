@@ -236,7 +236,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    of counts (0 for none), a least of least values and a greatest of greatest by the query's own functions (DataFusion's
    lose a NaN), an integer's average as its sum over its count. A BIGINT's first sums are kept in 128 bits, whatever rows
    the joins drop, and the second is refused past its range as the query's own (`checked::in_two`): DataFusion's wraps
-   round, and answered -9223372036854750810 (12-26). A grouping with no aggregate (a DISTINCT, which would be grouped again and again), DISTINCT, FILTER or ORDER BY
+   round, and answered -9223372036854750810 (12-26). No argument may fail on a row the joins drop (650). A grouping with no aggregate (a DISTINCT, which would be grouped again and again), DISTINCT, FILTER or ORDER BY
    inside an aggregate, any other aggregate, a filtered dimension, and one text column alone (TPC-DS q05 was 8% slower)
    leave the plan as it was. Where the rest's groups are found by their keys' places (`few_groups::near`: whole numbers,
    8,192 groups or fewer, 16 rows each) it is grouped first by any number of keys, whatever the dimensions give the
@@ -463,3 +463,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    one of their own, are not kept: the rest of the input goes to DataFusion's partial aggregate, as all of it does whose groups aren't
    known to be few (481: TPC-DS q57 found 8,192 of its 76,000 first and was 4% slower).
    `cargo test --lib texts::`, `few_groups::`
+650. **A plan that rests on its tables' counts may fail, never answer wrong, and its statement is then run again without them**
+   (`undecided::safe_early`, `frugal::rest`, `query::frugally`). A grouping put before the joins (478) works its arguments out for rows
+   the joins drop, so none may fail on one: by the types, or, for `a - b` of two BIGINTs, by the least and greatest value the table's
+   counts give each column. A row in the log may lie outside those. The arithmetic is checked as everywhere, so such a row fits all the
+   same or is refused (22003); and a first try that rests on counts and is refused is planned again by the types alone, and answers, or
+   fails, as it is written. Only a first try goes by counts (`frugal::trying`, which `frugally` alone says): nothing runs a member's step,
+   a change's rows or a kept plan again, and members must plan alike. None of such an answer is handed to its door before all of it is
+   there (`collect_or_send`), and one the memory can't hold whole is run again too. A page's staged INSERT goes by the types alone: what
+   it has staged can't be taken back.
+   `cargo test --lib a_number_past_its_type_early_has_the_statement_run_as_written`, `safe_early_by_counts_only_in_a_first_try`
