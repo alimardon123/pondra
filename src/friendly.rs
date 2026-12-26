@@ -76,6 +76,9 @@ const CALLS: &[&str] = &[
     "make_interval", "regr_avgx", "regr_avgy", "any_value", "printf",
 ];
 
+/// The functions that give quantiles of their first argument's values, in an order of its own (`within_group`).
+const QUANTILES: &[&str] = &["quantile", "quantile_cont", "quantile_disc", "percentile_cont", "percentile_disc", "approx_percentile_cont", "approx_percentile_cont_with_weight"];
+
 /// Postgres's bytea-only functions (`pg_bytea`), whose string literal reads as a bytea: a look's and a trigger's.
 const TAKES_BYTEA: &[&str] = crate::pg_bytea::TAKES_BYTEA;
 
@@ -94,6 +97,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
     ];
     forms.extend(CALLS);
     forms.extend(crate::dialect_fns::NAMES);
+    forms.extend(QUANTILES);
     forms.extend(tables);
     vec![
         // (a digit group's trigger: a digit and `_` in a row, as every group has, `1_000`, `1.000_5`; a radix's, `0x`, `0o`, `0b`)
@@ -369,7 +373,9 @@ fn wants_forms(sql: &str) -> bool {
     static PAREN_VIEW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^\s*create\s+(?:or\s+replace\s+)?materialized\s+view\b.*?\bas\s*\(").expect("a regex"));
     // (a call of one of Postgres's bytea-only functions, whose string literal `expression` reads as a bytea)
     static BYTEA_CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)\b(?:{})\s*\(", TAKES_BYTEA.join("|"))).expect("a regex"));
-    WORDS.is_match(sql) || PAREN_VIEW.is_match(sql) || BYTEA_CALL.is_match(sql) || OURS_CALL.is_match(sql) || TYPES.is_match(sql)
+    // (a quantile with an ORDER BY after it, which may be its own)
+    static ORDERED: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?is)\b(?:{})\s*\(.*\border\s+by\b", QUANTILES.join("|"))).expect("a regex"));
+    ORDERED.is_match(sql) || WORDS.is_match(sql) || PAREN_VIEW.is_match(sql) || BYTEA_CALL.is_match(sql) || OURS_CALL.is_match(sql) || TYPES.is_match(sql)
 }
 
 /// A form a rewrite takes that a symbol marks: a zone, an exponent, a bytea, an array literal, a JSONPath.
@@ -3448,8 +3454,20 @@ fn args(f: &Function) -> Vec<&Expr> {
 /// SQL Server's and Snowflake's `string_agg(x, sep) WITHIN GROUP (ORDER BY y)` (`listagg` too, which is `string_agg` here):
 /// the ORDER BY is the aggregate's own, as `string_agg(x, sep ORDER BY y)` takes it. And Postgres's `mode() WITHIN GROUP
 /// (ORDER BY x)`, DuckDB's `mode(x)`. Other aggregates keep their WITHIN GROUP.
+///
+/// `quantile_cont(x, 0.5 ORDER BY y DESC)` gives a quantile of x's values, as DuckDB does, which reads only the direction of one
+/// key: the planner took y's for them.
 fn within_group(f: &mut Function) -> Result<()> {
     let n = function_name(f);
+    if let (true, FunctionArguments::List(FunctionArgumentList { args, clauses, .. })) = (QUANTILES.contains(&n.as_str()), &mut f.args) {
+        let ordered = clauses.iter().position(|c| matches!(c, FunctionArgumentClause::OrderBy(_)));
+        if let (Some(at), [FunctionArg::Unnamed(FunctionArgExpr::Expr(x)), _, ..]) = (ordered, &args[..]) {
+            match &mut clauses[at] {
+                FunctionArgumentClause::OrderBy(by) if by.len() == 1 => by[0].expr = x.clone(),
+                _ => drop(clauses.remove(at)),
+            }
+        }
+    }
     if n == "mode" && f.within_group.len() == 1 && args(f).is_empty() {
         // (the first of the values that tie, by the order it says: with DESC the greatest, which `spark_mode` reads so; or the least)
         if f.within_group[0].options.asc == Some(false) {
@@ -6659,6 +6677,10 @@ mod tests {
         assert_eq!(call("STRING_AGG(status, ', ') WITHIN GROUP (ORDER BY id)").unwrap(), "string_agg(status, ', ' ORDER BY id)");
         assert_eq!(call("LISTAGG(status, ',') WITHIN GROUP (ORDER BY id DESC)").unwrap(), "string_agg(status, ',' ORDER BY id DESC)");
         assert_eq!(call("percentile_cont(0.5) WITHIN GROUP (ORDER BY amount)").unwrap(), "percentile_cont(0.5) WITHIN GROUP (ORDER BY amount)");
+        // (the values are the first argument's, whatever it is ordered by: 12-26 they were the order's)
+        assert_eq!(call("quantile_cont(d, 0.5 ORDER BY z DESC)").unwrap(), "quantile_cont(d, 0.5 ORDER BY d DESC)");
+        assert_eq!(call("quantile_disc(d + 1, [0.1, 0.9] ORDER BY z, y)").unwrap(), "quantile_disc(d + 1, [0.1, 0.9])");
+        assert!(wanted("SELECT quantile_cont(abs(d), 0.5\n ORDER BY z) FROM t") && !wanted("SELECT quantile_cont(d, 0.5) FROM t"));
         assert_eq!(call("mode() WITHIN GROUP (ORDER BY status)").unwrap(), "spark_mode(status)");
         assert_eq!(call("mode() WITHIN GROUP (ORDER BY status DESC)").unwrap(), "spark_mode() WITHIN GROUP (ORDER BY status DESC)");
         assert_eq!(call("(a, b) OVERLAPS (c, INTERVAL '1 day')").unwrap(), "pondra_overlaps(a, b, c, INTERVAL '1 day')");

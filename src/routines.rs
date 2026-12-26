@@ -1363,7 +1363,7 @@ pub(crate) fn one_boxed<'a>(app: &'a App, sql: &'a str, who: Who, job: Option<St
 /// `stmt`, the write that `sql` was read as before it came here (`forms::write`), as `one` runs `sql`: none of the statements `one`
 /// looks for first (a transaction's word, one that commits as it goes, a locking read, a script's) is a write of rows.
 pub(crate) fn write_boxed<'a>(app: &'a App, sql: &'a str, stmt: Stmt, who: &'a Who, job: Option<String>) -> futures::future::BoxFuture<'a, Result<Answer>> {
-    Box::pin(crate::context::scope(guarded(app, who.by.as_ref(), who.scope.shows_code(), sql, Box::pin(wrote(app, sql, stmt, who, job)))))
+    Box::pin(crate::context::scope(crate::ext::anew(guarded(app, who.by.as_ref(), who.scope.shows_code(), sql, Box::pin(wrote(app, sql, stmt, who, job))))))
 }
 
 /// What the write `stmt`, `sql` parsed, answers, by who may write it.
@@ -1378,7 +1378,7 @@ async fn wrote(app: &App, sql: &str, stmt: Stmt, who: &Who, job: Option<String>)
 
 /// Run one statement here as the caller could have sent it (the audit log told: `audit.rs`).
 pub async fn one(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Answer> {
-    crate::context::scope(one_in(app, sql, who, job)).await // (each statement of a script or a procedure: read in a context of its own)
+    crate::context::scope(crate::ext::anew(one_in(app, sql, who, job))).await // (each statement of a script or a procedure: read in a context of its own)
 }
 
 async fn one_in(app: &App, sent: &str, who: Who, job: Option<String>) -> Result<Answer> {
