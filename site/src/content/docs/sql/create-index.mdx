@@ -24,8 +24,8 @@ after: SELECT name, definition FROM pondra.objects WHERE kind = 'index' ORDER BY
 import Connect from '../../../components/Connect.astro';
 import Ways from '../../../components/Ways.astro';
 
-An **index** names columns of a table. Pondra keeps its definition, so migrations and ORMs run as they are, and
-builds nothing: every file already knows the range of each column's values, and a filter skips files by it. A
+An **index** names columns of a table. Each file written while it exists carries a Bloom filter for those columns, so
+`title = 'lamp out'` skips the parts of a file that can't hold it. A
 **sequence** hands out numbers, one each, across the whole cluster. A **type** of kind `ENUM` is a
 column's text that may only take the labels you name.
 
@@ -72,7 +72,7 @@ SELECT * FROM tickets ORDER BY id;
 ## Syntax
 
 ```sql norun
--- An index: its definition is kept, and nothing is built for it
+-- An index: each file written from then on carries a Bloom filter for its columns
 CREATE [UNIQUE] INDEX [IF NOT EXISTS] [name] ON table [USING method]
   (column | (expression) [ASC | DESC] [NULLS FIRST | LAST], …)
   [INCLUDE (column, …)] [WHERE condition];
@@ -116,7 +116,7 @@ DROP TYPE [IF EXISTS] name [, …] [CASCADE | RESTRICT];
 | [A name](#name-an-index) | Names the index. Left out, it is `table_columns_idx`. |
 | [IF NOT EXISTS](#name-an-index) | Does nothing when an index of that name is there. |
 | [A unique index](#a-unique-index) | `UNIQUE` makes the index a constraint on the columns. |
-| [A method](#a-method) | `USING` names the method. Only `btree` is taken. |
+| [A method](#a-method) | `USING` names the method: `btree` or `hash`. |
 | [Order and nulls](#order-and-nulls) | `ASC`, `DESC`, `NULLS FIRST` and `NULLS LAST` for each column. |
 | [An expression](#an-expression) | A column is replaced by an expression in brackets. |
 | [INCLUDE](#include-columns) | Columns the index carries along, without keying on them. |
@@ -176,8 +176,8 @@ hold no value twice. A unique index on an expression, with `WHERE` or `INCLUDE`,
 
 ### A method
 
-`USING method` names the way the index is kept. `btree` is the only one taken, which is also the
-default. The vector and text methods are refused by name.
+`USING method` names the kind of index. `btree` and `hash` build the same Bloom filter an index with no method does. Another
+method, such as `gin`, is kept and builds nothing yet. The vector and text methods are refused by name.
 
 **When to use it:** an ORM or a migration writes `USING btree`, and it must run as it is.
 
@@ -649,7 +649,7 @@ WHERE kind = 'type' AND name IN ('feeling', 'ticket_state');
 ## What it answers
 
 Over HTTP, each statement answers with the name it changed, and what it did. A `CREATE INDEX` also says
-that nothing is built for it.
+what is built for each column, or why nothing is.
 
 ```text
 {"index":"tickets_title_idx","on":"tickets","notice":"…"}
@@ -663,8 +663,13 @@ that nothing is built for it.
 
 ### Indexes
 
-- An index is kept as an object, and nothing is built for it. A notice says so, because every file keeps its columns'
-  ranges, which a filter skips files by. `CLUSTER BY` orders a table's rows to keep them narrow.
+- An index builds a Bloom filter for a plain column of text, whole numbers, decimals or bytes. It helps `c = …` on a value
+  that may lie anywhere in the table, such as an order's id or a customer's name.
+- Dates, times, floats and booleans get no filter, because every file already keeps each column's range and skips by it.
+  An expression and a JSON column build nothing either. The statement's notice names the reason.
+- Files written before the index are read as they were. They get their filter when a merge writes them again.
+- A filter takes about two bytes for each distinct value. Leave it out for a column the rows are already ordered by, such as
+  one in `CLUSTER BY`, where the ranges do the same work.
 - An index is listed in `pondra.objects` and `pg_indexes`, and `SHOW CREATE INDEX` writes it back. It follows a renamed
   table or column, and it goes when its table, or a column it names, is dropped.
 - A unique index is a `UNIQUE` constraint on columns. On an expression, with `WHERE` or `INCLUDE`, or with a method other

@@ -188,7 +188,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    a vital loop's panic, the catalog's compactor failing and a lake newer than the build stop the
    node with the reason (`node::failed`), and every request is then 57P03 with it until it is
    opened again. A supervisor thread restarts it after 0.5, 1, 2, 4 and 8 s, and gives up after five
-   restarts within a minute. The program (`pondra serve <lake>`, `Host::program`) restarts its node in place
+   restarts within a minute. A first start that fails is said at once in every form, with no retry: whoever opened it may
+   have the keys or the name wrong. The program (`pondra serve <lake>`, `Host::program`) restarts its node in place
    the same way, unless its executable file changed since it started (an upgrade put another binary there:
    then the restart runs the new one by exec), and it never gives up: it keeps the last pause; a failure
    ends the program with its reason, as `node/kept.rs`'s supervisor says (ADR-077). A process static that is a `Mutex` is read with
@@ -247,8 +248,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    temporary directory unless that is tmpfs, else the user's cache folder. An object is in one tier only:
    writing it to one takes the other's copy away. The folder goes when the lake is let go, and one whose
    lock is free is swept by the next spill. A spilled file is read in pieces of 8 MB, each one blocking
-   call (a file's own stream reads 8 KB a call: 1.4x slower). `cargo test --lib memory::`; TPC-H SF5 in a
-   2.5 GB container loads and answers (the build before was killed).
+   call, and a file on this machine that a query names in pieces of 1 MB (`buckets::streamed`,
+   `folders::pieces`). A file's own stream reads 8 KB a call, each handed to another thread:
+   queries over a spilled lake took 1.4x as long, a CSV's count 2.6x. So `into_stream` is for a look at
+   a file's first rows only. `cargo test --lib memory::`; TPC-H SF5 in a 2.5 GB container loads and
+   answers (the build before was killed).
 309. **A lake moves whole or not at all** (`memory::set_location`, `settle`, `node::Move`): `ALTER DATABASE
    … SET LOCATION` copies every object while the node serves; then its host drains and stops the node,
    copies again what changed by e-tag and takes away what went, and only then lets the lake in memory go

@@ -1,25 +1,29 @@
 ---
-title: Joins over streams
-description: Pair the rows of two streams as they arrive, and join a stream to a table as of each row's own event time with ASOF JOIN.
+title: Join two streams
+description: Pair the rows of two tables as they arrive, within a time window, whichever table's row comes first.
 ---
 
-import { Aside } from '@astrojs/starlight/components';
+Use a stream join when two tables fill up at different times, and each row should meet the other table's rows
+whichever arrives first. Each pair is made once. The view keeps the pairs as the rows come in.
 
-Use a stream join when two tables fill up at different times and each row should meet the other
-table's rows, whichever arrives first. Use an as-of join to give each row the other table's row as it
-was at the row's own event time.
+**When to use it:** orders and their payments arrive on their own schedules, and you want each payment paired with its order.
 
-## Join two streams
+For each row's nearest row in time, such as a trade and the price before it, use [Join by nearest time](/pondra/guides/nearest-time/).
 
-`join = 'streams'` pairs a row of either table with the other table's rows when it arrives and
-with those that arrive after it, each pair once, in whichever order they come. `within_secs`
-bounds how far apart in time a pair may be, so only that much of the other table is read.
+The examples start from two empty tables, orders and payments. Each one has its own event time.
 
 ```sql
--- Orders and their payments, each with its own event time
+-- Orders and payments, each with its own event time
 CREATE TABLE orders (id BIGINT, amount DOUBLE, ts TIMESTAMP);
 CREATE TABLE payments (order_id BIGINT, paid DOUBLE, ts TIMESTAMP);
+```
 
+## Join on a key
+
+`ON o.id = p.order_id` pairs each payment with the order that has its id. The view is a materialized view with
+`join = 'streams'`, which names the event-time column and the window of the join:
+
+```sql
 -- Pair each payment with its order, within ten minutes
 CREATE MATERIALIZED VIEW paid
 WITH (join = 'streams', time = 'ts', within_secs = 600) AS
@@ -28,7 +32,11 @@ WITH (join = 'streams', time = 'ts', within_secs = 600) AS
   JOIN payments p
     ON o.id = p.order_id
    AND p.ts BETWEEN o.ts AND o.ts + INTERVAL '10 minutes';
+```
 
+Rows arrive in any order. Payment 1 comes before its order, and still pairs with it:
+
+```sql
 -- Payment 1 comes before its order
 INSERT INTO payments VALUES (1, 9.5, '2026-09-29 10:00:30');
 
@@ -37,86 +45,91 @@ INSERT INTO orders VALUES
   (1, 9.5, '2026-09-29 10:00:00'),
   (2, 4.0, '2026-09-29 10:00:10');
 
--- Payment 2 arrives late, and payment 3 has no order
-INSERT INTO payments VALUES
-  (2, 4.0, '2026-09-29 10:03:00'),
-  (3, 1.0, '2026-09-29 10:30:00');
+-- Payment 2 arrives three minutes after its order
+INSERT INTO payments VALUES (2, 4.0, '2026-09-29 10:03:00');
 ```
 
-```bash
-sleep 2
-```
+A stream join is kept a moment behind its rows, so the Python block waits a second before it reads the view:
 
-```sql
-SELECT * FROM paid ORDER BY id;
-```
+```python
+import time
 
-```text
-id  amount  paid
-1   9.5     9.5
-2   4.0     4.0
-```
+import pondra
 
-Payment 1 arrived before its order and still paired with it. Payment 3 has no order.
+db = pondra.connect("http://localhost:8080")
 
-<Aside type="caution">
-Stream joins run on the leader alone, and start from the moment the view is made.
-</Aside>
-
-## As-of joins
-
-`ASOF JOIN` gives each row the other table's row as it was at that moment: the latest quote at
-or before each trade. `MATCH_CONDITION` takes `>=`, `>`, `<=` or `<`; a row with no match gets
-NULLs.
-
-```sql
--- Quotes and trades, each with its own event time
-CREATE TABLE quotes (sym VARCHAR, ts TIMESTAMP, price DOUBLE);
-CREATE TABLE trades (id BIGINT, sym VARCHAR, ts TIMESTAMP, qty BIGINT);
-
--- Three quotes for ABC, a minute apart
-INSERT INTO quotes VALUES
-  ('ABC', '2026-09-29 09:30:00', 10.0),
-  ('ABC', '2026-09-29 09:31:00', 11.0),
-  ('ABC', '2026-09-29 09:32:00', 12.0);
-
--- Three trades, and XYZ has no quote
-INSERT INTO trades VALUES
-  (1, 'ABC', '2026-09-29 09:30:30', 5),
-  (2, 'ABC', '2026-09-29 09:31:45', 2),
-  (3, 'XYZ', '2026-09-29 09:31:45', 2);
-
--- Price each trade with the latest quote before it
-SELECT t.id, t.qty, q.price, t.qty * q.price AS value
-FROM trades t
-ASOF JOIN quotes q
-  MATCH_CONDITION (t.ts >= q.ts)
-  ON t.sym = q.sym
-ORDER BY t.id;
+# Give the join a moment to take the rows, then read the pairs
+time.sleep(1)
+db.sql("SELECT * FROM paid ORDER BY id").show()
 ```
 
 ```text
-id  qty  price  value
-1   5    10.0   50.0
-2   2    11.0   22.0
-3   2
++----+--------+------+
+| id | amount | paid |
++----+--------+------+
+| 1  | 9.5    | 9.5  |
+| 2  | 4.0    | 4.0  |
++----+--------+------+
 ```
 
-Put the same query in a materialized view and each new trade is priced as of its own event time,
-even when it arrives after a newer quote:
+## Limit the wait
+
+`within_secs = 600` and the `BETWEEN` line both say the same thing: a payment pairs with an order only up to ten
+minutes after it. So the join reads only that much of the other table for each row, not all of it.
 
 ```sql
--- Price each new trade as of its own time
-CREATE MATERIALIZED VIEW priced AS
-  SELECT t.id, t.qty, q.price, t.qty * q.price AS value
-  FROM trades t
-  ASOF JOIN quotes q
-    MATCH_CONDITION (t.ts >= q.ts)
-    ON t.sym = q.sym;
+-- An order at 10:00, and its payment half an hour later
+INSERT INTO orders VALUES (3, 1.0, '2026-09-29 10:00:00');
+INSERT INTO payments VALUES (3, 1.0, '2026-09-29 10:30:00');
 ```
 
-<Aside type="caution">
-A quote that arrives after a trade of its time doesn't reach that trade. A keyed table keeps only
-its latest row per key, so an as-of join against one gives the latest, not the row of that
-moment: keep a table's history as rows for that.
-</Aside>
+```python
+# Give the join a moment, then read the pairs again
+time.sleep(1)
+db.sql("SELECT * FROM paid ORDER BY id").show()
+```
+
+```text
++----+--------+------+
+| id | amount | paid |
++----+--------+------+
+| 1  | 9.5    | 9.5  |
+| 2  | 4.0    | 4.0  |
++----+--------+------+
+```
+
+Order 3 and its payment are both there, but thirty minutes apart, so they don't pair.
+
+## Rows with no partner
+
+A row with no partner is left out of the view. Order 3 has no pair, and the view doesn't show it, although the row is
+in `orders`. When a payment for it comes within ten minutes, the pair appears.
+
+```sql
+-- Orders, and the pairs the view has
+SELECT
+  (SELECT count(*) FROM orders) AS orders,
+  (SELECT count(*) FROM paid) AS pairs;
+```
+
+```text
++--------+-------+
+| orders | pairs |
++--------+-------+
+| 3      | 2     |
++--------+-------+
+```
+
+## Good to know
+
+- A stream join keeps only the rows that arrive after the view is made, so make the view before the rows come in.
+- It runs on the leader alone.
+- `within_secs` needs `time`: the column both tables have as their event time. [Table options](/pondra/sql/table-options/#stream-joins) lists both.
+- Each join is inner: a row with no partner is never in the view.
+
+## Related
+
+- [Join by nearest time](/pondra/guides/nearest-time/): each row with the latest row of another table before it.
+- [Keep a view current](/pondra/guides/views/): the views a stream join is made of.
+- [Count in time windows](/pondra/guides/windows/): totals over the rows of a stream, by minute or visit.
+- [Table options](/pondra/sql/table-options/#stream-joins): every option of a stream join.

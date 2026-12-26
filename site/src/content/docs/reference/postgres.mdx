@@ -11,7 +11,7 @@ run exactly as `POST /sql` runs them, so anything SQL does works here.
 
 The port also answers Postgres's catalog (`pg_catalog` and `information_schema`), so psql's `\dt`, `\d`,
 `\dv`, `\dn`, `\df`, `\l` and `\du` work, and so do SQLAlchemy's inspector, pgjdbc (DBeaver, DataGrip,
-Metabase), psqlODBC (Tableau, Excel) and dbt-postgres. [dbt and BI tools](/pondra/guides/dbt-and-bi/) has
+Metabase), psqlODBC (Tableau, Excel) and dbt-postgres. [BI and SQL tools](/pondra/guides/bi-tools/) has
 the settings. Over HTTP (`POST /sql`, the console, `pondra sql`), a query that names the catalog itself,
 `pg_catalog.pg_tables` or `FROM pg_tables`, reads the same `pg_catalog`.
 
@@ -23,9 +23,9 @@ pondra serve lake --pg 127.0.0.1:5432
 
 | Setting | Value |
 |---|---|
-| host, port | the address of `--pg` |
+| host, port | the address of `--pg`. A list of hosts, `host=10.0.0.1,10.0.0.2`, is tried in order on the one port, as libpq does: the first node that answers takes the connection |
 | database | any name on a node that serves one lake. `SELECT current_database()` gives the lake's name. On a [folder of lakes](/pondra/guides/server/), the database in the connection picks the lake. The name of an [attached lake](/pondra/sql/create-database/) starts the session in it, and no `SET search_path` leaves it |
-| user, password | with no tokens set and no user who signs in, anything. Otherwise a [user](/pondra/guides/security/#users-roles-and-grants) and its password, signed in with SCRAM-SHA-256 as Postgres does it (a user with only tokens gives one as its password); or `reader`, `writer` or `admin` and that role's token. With an [identity provider](/pondra/guides/single-sign-on/), a user with no password gives the provider's token as its password, or, when the provider says `POSTGRES 'oauth'`, signs in with OAuth (`OAUTHBEARER`: psql 18's `oauth_issuer` and `oauth_client_id`) |
+| user, password | with no tokens set and no user who signs in, anything. Otherwise a [user](/pondra/guides/users/) and its password, signed in with SCRAM-SHA-256 as Postgres does it (a user with only tokens gives one as its password); or `reader`, `writer` or `admin` and that role's token. With an [identity provider](/pondra/guides/single-sign-on/), a user with no password gives the provider's token as its password, or, when the provider says `POSTGRES 'oauth'`, signs in with OAuth (`OAUTHBEARER`: psql 18's `oauth_issuer` and `oauth_client_id`) |
 | SSL | with a certificate (`--tls-cert`, `--tls-key`), `sslmode=require` from other machines (`prefer` works too: it takes TLS when the node offers it). `sslmode=disable` works from this machine only: a plain connection from another machine gets `FATAL 28000` and the reason. Without a certificate, `sslmode=require` is refused. See [TLS](/pondra/guides/security/#tls) |
 
 `SELECT version()` answers `PostgreSQL 16.0 (Pondra on Apache DataFusion)`, and `SHOW server_version` answers `16.0`.
@@ -180,10 +180,16 @@ Over HTTP, MCP and Flight SQL each statement of a script is its own commit. Send
 | `EXPLAIN (FORMAT JSON) query` | the plan in Postgres's JSON, one row of type `json`: each step's `Node Type`, `Plan Rows`, `Total Cost`, `Output` and `Plans`, and a join's `Join Type`, as plan viewers and sqlx's `query!` read them. Postgres's other options are taken beside a `FORMAT` of `JSON` or `TEXT`, and say nothing where a plan here has nothing to say; `ANALYZE` with `JSON`, and `XML` and `YAML`, are refused (`0A000`) |
 | `EXPLAIN EXECUTE p(1)` | the plan of the statement a `PREPARE`, or a driver's Parse, gave the name. A value that is `NULL` is planned as a parameter in the JSON plan, as in Postgres's generic plan |
 
+A query for one key of a keyed table skips planning, and so do the lookups that libraries send. Django, Rails,
+Hibernate, SQLAlchemy and Prisma may name the table before each column, add an alias, a cast or a `LIMIT`, or ask with
+`IN (1)`, and the lookup still skips planning. So do an `UPDATE` or a `DELETE` of one key, a `SELECT … FOR UPDATE` of
+one, and `SELECT 1` asking whether a key is there. [Look one row up](/pondra/guides/keys/#look-one-row-up) shows the
+same lookup from Python.
+
 A connection is a session: `CREATE TEMP TABLE`, temporary views, settings, prepared statements and
 cursors are the connection's own, and end when it closes. Its startup parameters are its settings from the first statement, and what `RESET`
 goes back to; `client_encoding`, `TimeZone`, `DateStyle` and the others Postgres reports are reported to the client as they change. So do its Python variables: `DO LANGUAGE python` blocks on one connection share
-them ([Functions and procedures](/pondra/guides/functions-and-procedures/#cells-that-share-variables)). A request with several statements, separated by `;`, runs them in order, as [one transaction](#several-statements-sent-as-one).
+them ([Functions and procedures](/pondra/guides/scripts/#cells-that-share-variables)). A request with several statements, separated by `;`, runs them in order, as [one transaction](#several-statements-sent-as-one).
 `DateStyle` is `ISO, MDY`: a date's text is read month first, `03/04/2024` as 4 March. A `SET` or a connection that asks for another order is refused (`0A000`); `to_date('03/04/2024', 'DD/MM/YYYY')` reads such a text.
 Text is UTF-8: a client that would ask for another encoding, as `psql` does in a LATIN1 or WIN1252 locale, connects with `PGCLIENTENCODING=UTF8`, or `client_encoding=UTF8` in its connection string.
 
@@ -232,7 +238,7 @@ NOTICE:  orders: 2
 DO
 ```
 
-See [Functions and procedures](/pondra/guides/functions-and-procedures/#run-code-once-do) for what a
+See [Functions and procedures](/pondra/guides/scripts/#run-code-once-do) for what a
 block can return, and how it fails.
 
 ## Parameters
@@ -444,15 +450,18 @@ with psycopg.connect("host=localhost port=5432 user=admin dbname=lake") as conn:
 ## The catalog
 
 Drivers and tools look at Postgres's catalog when they connect and when you browse. Pondra answers
-`pg_catalog` (`pg_type`, `pg_class`, `pg_namespace`, `pg_attribute`, `pg_index`, `pg_constraint`,
-`pg_proc`, `pg_database`, `pg_roles` and the other tables they read) and `information_schema`, with the
-lake's tables, views, schemas, functions and keys. It also has the enum types (`pg_enum`), the sequences
+`pg_catalog` (`pg_type`, `pg_class`, `pg_namespace`, `pg_attribute`, `pg_index`, `pg_constraint`, `pg_tables`,
+`pg_views`, `pg_matviews`, `pg_proc`, `pg_database`, `pg_roles` and the other tables they read) and `information_schema`
+(`tables`, `columns`, `views`, `schemata`, `routines`, `table_constraints`, `key_column_usage`), with the lake's tables,
+views, schemas, functions and keys. An object keeps its `oid` over a restart, so a tool that remembers one finds the
+same table again. Functions such as `format_type`, `pg_get_viewdef`, `pg_get_constraintdef` and `pg_table_is_visible` answer too. It also has the enum types (`pg_enum`), the sequences
 (`pg_sequence`), `CHECK` constraints and identity columns, so a tool shows them as it would for Postgres.
 `pg_proc` and `information_schema.routines` list the built-in functions too, under `pg_catalog`, so psql's
 `\dfS` and a tool's function list show them.
 A foreign key said `NOT ENFORCED` is said as Postgres 16 can read it, `FOREIGN KEY (customer_id) REFERENCES customers(id) NOT VALID`: rows
 that break it may be there, as only the child's writes are checked. An enforced one is said as Postgres says it, without `NOT VALID`,
 as Pondra holds it on both sides.
+A CHECK said `NOT VALID` is said the same way, ` NOT VALID` after its brackets (`CHECK ((a > 0)) NOT VALID`), with `convalidated` false, until `VALIDATE CONSTRAINT` has looked at its rows.
 That is what psql's backslash commands, SQLAlchemy, JDBC, ODBC and dbt read:
 
 ```bash
@@ -509,7 +518,7 @@ These connect and query, run in this repository's tests or checked by hand:
 | SQLAlchemy (`postgresql+psycopg2` and `postgresql+psycopg`) | the inspector: schemas, tables, views, columns, primary keys; pandas' `to_sql` and `read_sql` |
 | pgjdbc, psqlODBC | catalog calls and queries: DBeaver, DataGrip, Metabase, Tableau and Excel connect through them |
 | Npgsql 4.0 and 8 (.NET) | the types it loads on connecting, `GetSchema`, parameters, arrays and decimals: Power BI Desktop's PostgreSQL connector uses it |
-| dbt-postgres | seeds, models, snapshots and tests. See [dbt and BI tools](/pondra/guides/dbt-and-bi/) |
+| dbt-postgres | seeds, models, snapshots and tests. See [Use dbt](/pondra/guides/dbt/) |
 | postgres_fdw (a Postgres's own contrib) | `IMPORT FOREIGN SCHEMA`, queries with their filters, aggregates and joins pushed down, prepared `$1`, `INSERT`, `UPDATE`, `DELETE`, `ANALYZE`, a join with the Postgres's own tables, and `use_remote_estimate`: keep Postgres, and query the lake from it |
 
 ```python

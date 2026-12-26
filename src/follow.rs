@@ -362,6 +362,66 @@ fn lakes(app: &crate::app::App) -> Vec<(String, Arc<Lake>)> {
     [(String::new(), app.lake.clone())].into_iter().chain(attached).collect()
 }
 
+/// `/watch`'s query: where the rows start (`after`, default: from now on), whether each batch ends with a `{"_after": N}` line to
+/// resume from, and whether the change feed is followed (`changes`: old versions too, and what each row is).
+#[derive(serde::Deserialize)]
+pub struct WatchParams {
+    pub after: Option<u64>, // default: from now on (earlier: a replay, as far back as the log is kept)
+    #[serde(default)]
+    pub marks: bool, // after each batch of rows, a `{"_after": N}` line: resume with `?after=N`
+    #[serde(default)]
+    pub changes: bool, // the change feed (`change::feed`): old versions too, and what each row is
+}
+
+/// New rows of `name` as NDJSON, pushed the moment they commit (a view's rows included); with `changes`, its changes: UPDATE's
+/// and DELETE's too, with the rows' system columns. Refused before any line is made, as the caller is told: no one signed in, no
+/// privilege on the table (`may`), a name that isn't there, a view or a GROUP BY view's partial rows (`watchable`). The lines go on
+/// until the caller's sign-in ends (`until`), or the node's door closes (`Drain::endless`); a page drops them, or ends them, the same way.
+pub async fn watch(app: &crate::app::App, name: &str, p: WatchParams, who: Option<crate::auth::Principal>, header: Option<String>) -> anyhow::Result<impl Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static> {
+    let may_follow = who.as_ref().map_or_else(|| Err(crate::codes::coded("42501", format!("permission denied: no one signed in to follow {name}"))), |w| may(w, name));
+    may_follow?;
+    // (before the stream starts, so a name that isn't there, a view, or a GROUP BY view's partial rows answers its code, not 200)
+    watchable(&app.lake, name).await?;
+    // (as `rights::follow_until` checks the caller again: one of the nodes' own, and its `Authorization`)
+    let operator = who.as_ref().is_some_and(|w| w.operator);
+    let revoked = until(app.clone(), who, operator, header, name);
+    let after = p.after.unwrap_or_else(|| app.lake.visible());
+    let kind = if p.changes { Kind::Changes } else { Kind::Rows };
+    let marks = p.marks;
+    let node = app.lake.node.clone(); // (its door closing ends the watch: `Drain::endless`)
+    let lake = app.lake.clone();
+    let took = Arc::new(Mutex::new(Held::default())); // (the last step's lines, held for the watches still to take them)
+    let table = name.to_string();
+    let rows = steps(app.lake.clone(), table.clone(), after, kind).then(move |step| {
+        let (lake, name, took) = (lake.clone(), table.clone(), took.clone());
+        async move {
+            let Step { rows, from, to } = step?;
+            // (written once for every watch at this step: `Shared`; a table that moved a column in SQL's order)
+            let write = {
+                let (lake, name) = (lake.clone(), name.clone());
+                move || async move { Ok::<_, anyhow::Error>(bytes::Bytes::from(ndjson(&sql_ordered(&lake, &name, rows).await?)?)) }
+            };
+            let (lines, held) = lake.state::<Watched>()?.0.once(&lake, &name, (from, to, kind), bytes::Bytes::len, write).await?;
+            *took.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = held;
+            Ok::<_, anyhow::Error>(match marks && !lines.is_empty() {
+                true => bytes::Bytes::from([lines.as_ref(), format!("{{\"_after\":{to}}}\n").as_bytes()].concat()),
+                false => lines,
+            })
+        }
+    });
+    let rows = futures::TryStreamExt::map_err(rows, |e| std::io::Error::other(e.to_string())).filter(|c| std::future::ready(!matches!(c, Ok(b) if b.is_empty())));
+    Ok(node.drain.endless(rows.take_until(revoked)))
+}
+
+/// A table's rows (`tail`'s, the change feed's) with its columns in SQL's order (`TableMeta::sql_order`), the system
+/// columns where they are; as they are for a table that never moved a column.
+async fn sql_ordered(lake: &Lake, table: &str, batches: Vec<RecordBatch>) -> anyhow::Result<Vec<RecordBatch>> {
+    let Some(meta) = lake.table_meta_if(table).await?.filter(|m| m.moved()) else { return Ok(batches) };
+    batches.iter().map(|b| meta.in_sql_order(b)).collect()
+}
+
+fn ndjson(batches: &[RecordBatch]) -> anyhow::Result<Vec<u8>> { crate::answer::json_lines(batches) }
+
 #[cfg(test)]
 mod tests {
     use super::*;

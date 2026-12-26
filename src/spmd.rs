@@ -803,12 +803,12 @@ pub async fn copy_share(lake: &Lake, s: &Slice, target: &crate::copy::Target, sc
 /// latest this node sees. Rows tiered into files after it are in them still: the query keeps them out itself (`WHERE
 /// _version <= …`), as a filling's does.
 #[allow(clippy::too_many_arguments)]
-pub async fn insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, stamp: Option<(crate::log::Reserved, &crate::log::To)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<crate::write::Written>> {
+pub async fn insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, stamp: Option<&crate::write::Stamp<'_>>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<crate::write::Written>> {
     let Some(shares) = writers(lake, over, me, sql, as_of, scope).await? else { return shuffled_insert(lake, over, me, sql, table, stamp, as_of, scope).await };
     let mut stamps = vec![];
     for i in 0..shares.len() {
         stamps.push(match stamp {
-            Some((r, to)) => Some(crate::log::Reserved { block: if i == 0 { r.block } else { to.block().await? }, ..r }),
+            Some(stamp) => stamp.share(i).await?,
             None => None,
         });
     }
@@ -867,7 +867,7 @@ fn forced() -> bool { SPREAD.try_with(|forced| *forced).unwrap_or(false) }
 /// wrote (a final ORDER BY, LIMIT or aggregate: `writable`), or it wouldn't pay (`guard`, as for a query) unless the
 /// statement asked to spread.
 #[allow(clippy::too_many_arguments)]
-async fn shuffled_insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, stamp: Option<(crate::log::Reserved, &crate::log::To)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<crate::write::Written>> {
+async fn shuffled_insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, stamp: Option<&crate::write::Stamp<'_>>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<crate::write::Written>> {
     if over.live < 2 {
         return Ok(None);
     }
@@ -1355,7 +1355,7 @@ async fn shared_body(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Re
     {
         for (t, meta) in &s.whole {
             let meta = Arc::new(sys(meta.clone()));
-            let mut inner = crate::query::named(&ctx, crate::query::table_view_once(lake, &ctx, t, meta.clone(), Some(s.upto), scope).await?, &meta, deleted)?;
+            let mut inner = crate::query::named(crate::query::table_view_once(lake, &ctx, t, meta.clone(), Some(s.upto), scope).await?, &meta, deleted)?;
             if let Some(h) = &meta.history {
                 inner = crate::views::history_view(&ctx, inner, h, sys_cols).await?; // (as `session_for` reads it)
             }
@@ -1411,7 +1411,7 @@ async fn shared_body(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Re
         // (a range's column is a stored name, as the files and the slice's scan know it: `ranges::named`)
         let meta = Arc::new({ let mut entry = (*base).clone(); entry.files = p.files.clone(); entry.tiered = after; entry.purges = purges; entry });
         let pruned = Pruned { lake: lake.arc(), name: p.table.clone(), meta: meta.clone(), facts, manifests: Some(p.manifests.clone()), upto: Some(upto), at: Some(s.upto), share, range: p.range.clone(), own: Default::default(), scope: scope.clone(), deleted: None, splits: (!p.splits.is_empty()).then(|| p.splits.clone()), logged };
-        let table = crate::query::named(&ctx, Arc::new(pruned), &meta, deleted)?;
+        let table = crate::query::named(Arc::new(pruned), &meta, deleted)?;
         ctx.deregister_table(table_ref(&p.table))?;
         ctx.register_table(table_ref(&p.table), table)?;
     }
@@ -1443,7 +1443,7 @@ fn hashed(p: &Arc<dyn ExecutionPlan>) -> bool { p.name() == "RepartitionExec" &&
 /// with too few nodes left for that, the query runs here instead. With `write`, its members write its rows into that
 /// table's folder (`shuffled_insert`).
 #[allow(clippy::too_many_arguments)]
-async fn shuffle(lake: &Lake, nodes: &[String], me: &str, sql: &str, tree: Option<&crate::context::Parsed>, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, write: Option<(&str, Option<(crate::log::Reserved, &crate::log::To)>)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<Out>> {
+async fn shuffle(lake: &Lake, nodes: &[String], me: &str, sql: &str, tree: Option<&crate::context::Parsed>, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, write: Option<(&str, Option<&crate::write::Stamp<'_>>)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<Out>> {
     let mut live: Vec<String> = nodes.to_vec();
     for _ in 0..3 {
         let mine = live.iter().position(|n| n == me).context("not a member")?;
@@ -1582,7 +1582,7 @@ pub async fn keeps_session(lake: &Lake) -> bool {
 /// One attempt, planned each way in turn (`How`) until one splits correctly — and pays (`guard`:
 /// the ways after it move more). Keyed tables, and tables of attached lakes, are always read whole.
 #[allow(clippy::too_many_arguments)]
-async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tree: Option<&crate::context::Parsed>, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, write: Option<(&str, Option<(crate::log::Reserved, &crate::log::To)>)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<Out>> {
+async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tree: Option<&crate::context::Parsed>, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, write: Option<(&str, Option<&crate::write::Stamp<'_>>)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<Out>> {
     let mut began = crate::clock::Instant::now(); // (the slices' and the plan's times, in the statement's trace)
     let ext = crate::ext::of(lake, tables, scope).await?;
     let slice = Slice { analyze, own: scope.nodes_own(), tree: tree.cloned(), ..Slice::of(lake, sql, tables, &ext, 0) };
@@ -1591,7 +1591,7 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tree
     if let Some((table, stamp)) = write {
         for (i, w) in writes.iter_mut().enumerate() {
             let stamp = match stamp {
-                Some((r, to)) => Some(crate::log::Reserved { block: if i == 0 { r.block } else { to.block().await? }, ..r }),
+                Some(stamp) => stamp.share(i).await?,
                 None => None,
             };
             *w = Some(Write { table: table.to_string(), stamp });
@@ -3490,7 +3490,7 @@ async fn step(lake: &Lake, s: &Slice, sh: &Shuffle, scope: &crate::rights::Scope
 /// Around that pushdown, as one node runs them around its own, a join's keys cut the rows an aggregate or a costly filter
 /// on its probe side works on (`KeysBelow::in_step` just before, `KeysUnused` just after; step 11.8c): they cut only rows
 /// the step itself reads. And as there, last, no part of a join waits for one nobody reads (`OneReport`), and a scan looks a
-/// join's keys up before it hands its rows on (`KeysInScan::in_step`).
+/// join's keys up before it hands its rows on (`KeysInScan::in_step`), or finds its rows by them (`KeysFirst::in_step`).
 fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     use datafusion::physical_optimizer::PhysicalOptimizerRule;
     let state = job.ctx.state();
@@ -3510,7 +3510,8 @@ fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<
         }
     };
     let top = crate::one_report::OneReport.optimize(crate::keys_below::KeysUnused.optimize(top, &config)?, &config)?;
-    Ok(crate::kept_keys::KeysInScan::in_step().optimize(top, &config)?)
+    let top = crate::kept_keys::KeysInScan::in_step().optimize(top, &config)?;
+    Ok(crate::keys_first::KeysFirst::in_step().optimize(top, &config)?)
 }
 
 /// How long a probe step that waits for its join's build keys (`waits`) waits at most: past it, it runs as it would
@@ -4203,7 +4204,7 @@ fn named(stmts: &[datafusion::sql::sqlparser::ast::Statement]) -> Vec<String> {
         tables: Vec<String>,
         ctes: std::collections::HashSet<String>,
     }
-    fn name(i: &Ident) -> String { if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() } } // (as SQL resolves it)
+    fn name(i: &Ident) -> String { crate::text::ident(i) } // (as SQL resolves it)
     impl Visitor for Names {
         type Break = ();
         fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {

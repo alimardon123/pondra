@@ -1,80 +1,83 @@
 ---
-title: Vectors, files and models
-description: Search by meaning with vector columns, keep files next to your tables, call models from SQL, read JSON, and run your own model behind Arrow Flight.
+title: Search by meaning and call models
+description: Store vectors and search them by meaning, keep files beside your tables, and call models from SQL.
+setup: |
+  DROP TABLE IF EXISTS notes;
+  CREATE TABLE notes (id BIGINT, body VARCHAR, v REAL[]);
+  INSERT INTO notes VALUES
+    (1, 'green tea with honey', [1.0, 0.0, 0.0, 0.0]),
+    (2, 'chocolate cake recipe', [0.0, 1.0, 0.0, 0.0]),
+    (3, 'black tea and lemon', [1.0, 0.0, 0.0, 1.0])
+after:
 ---
 
-import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+import { Aside } from '@astrojs/starlight/components';
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
 
-A column can hold more than numbers and text. Pondra has **vector columns** for "most like this"
-searches, **files** that live in the lake beside the tables, **models** you call from SQL, and
-**JSON** you read in place. Nothing here needs another service: the binary carries the functions,
-and your models stay wherever you run them.
+A column can hold a vector, which is a list of numbers that stands for a note's meaning. A query sorts by how close two
+vectors are. Files can sit beside the tables in the lake, and models can be called from SQL. Nothing here needs another
+service: the program carries the functions, and your models run wherever you keep them.
 
-## Search by meaning
+| You want | Use |
+|---|---|
+| to find the notes most like a question | [Search](#search) |
+| to fill vectors from a model | [Call a model](#call-a-model) |
+| to keep a file next to its row | [Keep files](#keep-files) |
+| a model of your own, behind a server | [Your own model](#your-own-model) |
 
-A vector is a `REAL[]` column. To search, sort by how close each vector is to the one you have.
-Start with a table of notes:
-
-```sql
--- Three notes, with no vectors yet
-CREATE TABLE notes (id BIGINT, body VARCHAR, v REAL[]);
-
-INSERT INTO notes (id, body) VALUES
-  (1, 'green tea with honey'),
-  (2, 'chocolate cake recipe'),
-  (3, 'black tea and lemon');
-```
-
-The vectors come from a model: `ai_embed` calls one from SQL (below), or you compute them anywhere and
-write them like any other column. This page uses a tiny stand-in that counts four words, so the
-example runs without a model. A real `embed` has the same shape and a model in its body.
+The examples start from three notes. Each vector here is a small stand-in: it counts four words (tea, cake, coffee and
+lemon) in the note. A model's vectors are longer, and they have the same shape.
 
 ```sql
--- A stand-in model: count four words in the text
-CREATE OR REPLACE FUNCTION embed(t VARCHAR) RETURNS REAL[] LANGUAGE python AS $$
-    words = t.lower().split()
-    return [float(words.count(w)) for w in ("tea", "cake", "coffee", "lemon")]
-$$;
-
--- Fill in every note's vector
-UPDATE notes SET v = embed(body);
+-- The notes, with the vector of each
+SELECT id, body, v FROM notes ORDER BY id;
 ```
 
-Now "most like this" is an `ORDER BY`. `cosine_similarity` is 1 for the same direction and 0 for
-unrelated; `cosine_distance`, `l2_distance` and `dot_product` are there too, under DuckDB's names
-as well (`array_cosine_similarity`, `array_distance`, …).
+```text
++----+-----------------------+----------------------+
+| id | body                  | v                    |
++----+-----------------------+----------------------+
+| 1  | green tea with honey  | [1.0, 0.0, 0.0, 0.0] |
+| 2  | chocolate cake recipe | [0.0, 1.0, 0.0, 0.0] |
+| 3  | black tea and lemon   | [1.0, 0.0, 0.0, 1.0] |
++----+-----------------------+----------------------+
+```
 
-<Tabs syncKey="lang">
-  <TabItem label="SQL">
-    ```sql
-    -- The two notes most like "tea please"
-    SELECT id, body, cosine_similarity(v, embed('tea please')) AS score
+<Connect />
+
+## Store vectors
+
+A vector is a `REAL[]` column, and it is written like any other column: in an `INSERT`, from a query, or with `UPDATE`.
+A list in SQL is `[1.0, 0.0, 0.0, 0.0]`. From Python, `db.append("notes", data)` writes a pandas, Polars or Arrow table of vectors the same way.
+
+Vector columns are kept as vectors when a table is written to Delta, and `read_delta` reads them back as vectors.
+[Other engines](/pondra/guides/other-engines/) says what each engine sees.
+
+## Search
+
+`cosine_similarity` is 1 for two vectors that point the same way, 0 for unrelated ones, and -1 for opposite ones. A search
+sorts by it, highest first. The question is a vector too, from the same model. Here the question "tea please" is
+`[1.0, 0.0, 0.0, 0.0]`, the stand-in for "tea".
+
+<Ways
+  ours
+  sql={`-- The two notes most like "tea please"
+    SELECT id, body, cosine_similarity(v, [1.0, 0.0, 0.0, 0.0]) AS score
     FROM notes
     ORDER BY score DESC
-    LIMIT 2;
-    ```
-  </TabItem>
-  <TabItem label="Python">
-    ```python
-    import pondra
-    db = pondra.connect("http://localhost:8080")
-
-    # The question as a vector: a list of floats
-    query = db.sql("SELECT embed('tea please') AS q").item()
+    LIMIT 2`}
+  python={`# The question as a vector: a list of floats
+    query = [1.0, 0.0, 0.0, 0.0]
 
     # The two notes most like it
-    db.sql(
-        """
+    db.sql("""
     SELECT id, body, cosine_similarity(v, $q) AS score
     FROM notes
     ORDER BY score DESC
     LIMIT 2
-    """,
-        q=query,
-    ).rows()
-    ```
-  </TabItem>
-</Tabs>
+    """, q=query).show()`}
+/>
 
 ```text
 +----+----------------------+--------------------+
@@ -85,39 +88,49 @@ as well (`array_cosine_similarity`, `array_distance`, …).
 +----+----------------------+--------------------+
 ```
 
-A vector from Python goes in as a parameter, and a table of vectors from pyarrow, numpy or pandas is
-written as any table is:
-
-```python
-import pyarrow as pa
-
-# Add one note, with its vector
-db.append("notes", pa.table({
-    "id": [4],
-    "body": ["iced tea"],
-    "v": pa.array([[1.0, 0.0, 0.0, 0.0]], pa.list_(pa.float32())),
-}))
-
-# How many notes there are now
-db.sql("SELECT count(*) AS n FROM notes").item()
-```
-
-```text
-4
-```
-
-Vector columns publish to Delta and Iceberg as `array` and `list`, so other engines read them back
-(see [other engines](/pondra/guides/other-engines/)).
+`cosine_distance` and `l2_distance` are smaller for nearer vectors, so they sort with `ORDER BY … ASC`, the default.
+DuckDB's names for these functions work too. [Vectors](/pondra/sql/functions/#vectors) lists them with their answers.
 
 <Aside type="caution">
-There is no vector index yet. A search is exact and compares every vector the `WHERE` leaves, so
-filter first (by date, by customer) when you can.
+There is no vector index yet, so a search compares every vector that the `WHERE` leaves. Filter first, by date or by
+customer, when you can.
 </Aside>
 
-## Files next to your tables
+## Call a model
 
-Put an image, a PDF, an audio clip or a model in the lake with `PUT`, and the bytes sit beside the
-tables. A table's row keeps the path; a query reads the bytes only where it needs them.
+`ai_complete` and `ai_embed` call an OpenAI-compatible endpoint: your own Ollama or vLLM, or a hosted one. Pondra carries
+no model. The node reads the endpoint's address from `PONDRA_AI_URL`, so start the node with it:
+
+```bash norun
+PONDRA_AI_URL=http://localhost:11434/v1 pondra serve lake
+```
+
+With the endpoint in place, a model fills the vectors, and answers a question in SQL:
+
+```sql norun
+-- A short summary of each note, from the model
+SELECT id, ai_complete('Summarize in five words: ' || body) AS summary
+FROM notes;
+
+-- Embed the notes that have no vector yet
+UPDATE notes SET v = ai_embed(body) WHERE v IS NULL;
+```
+
+A second argument names the model: `ai_complete(prompt, 'llama3.2')`. Each distinct text in a batch is asked once. A row
+whose call still fails is `NULL`, so one bad row doesn't lose the query. [Models](/pondra/sql/functions/#models) lists the
+settings, such as `PONDRA_AI_KEY` and the default models.
+
+<Aside type="caution">
+With no endpoint listening, every row is `NULL` and the query still succeeds. If a model function is `NULL` for every row,
+check `PONDRA_AI_URL` first. A model call costs what the endpoint charges, for every row the query reaches. Put a `WHERE` and
+a `LIMIT` before it, and save an embedding with `UPDATE` rather than computing it in each search.
+</Aside>
+
+## Keep files
+
+`PUT` puts an image, a PDF, an audio clip or a model into the lake. The bytes sit beside the tables, and a row keeps the
+file's path. A query reads the bytes only where it needs them. [HTTP](/pondra/reference/http/#files) has `GET` and `DELETE`
+too.
 
 ```bash
 # Put two files in the lake: one from disk, one typed here
@@ -136,129 +149,26 @@ curl -s localhost:8080/files/docs/hello.txt
 hello
 ```
 
-`files('prefix')` lists what is there, and `file_read(path)` gives one file's bytes as a `BINARY`
-value. A prefix or path may start with `files/`, the folder the lake keeps files in, or leave it out:
-`files('docs/')` and `files('files/docs/')` list the same files.
+`files('docs/')` lists the files under a prefix, and `file_read(path)` gives one file's bytes as a `BINARY` value.
 
-```sql
-SELECT path, size FROM files('docs/') ORDER BY path;
-```
+To keep the bytes in the table itself, fill a `BYTEA` column from `file_read`. The
+[binary functions](/pondra/sql/functions/#binary-data) take either one: a length, a checksum, a part of it.
 
-```text
-path                  size
-files/docs/hello.txt  5
-files/docs/notes.txt  21
-```
+A CSV, JSON or Parquet file among the lake's files reads as a table too, by its name, as
+[Query files and other lakes](/pondra/guides/files-and-other-lakes/) shows.
 
-Keep a table of your files, and work with the bytes in SQL. `byte_length`, `substr`, `sha256`, `md5`,
-`encode` and `decode` take bytes, and `decode(bytes)` reads them as text:
+## Your own model
 
-```sql
--- A table of the files, with a checksum of each
-CREATE TABLE documents AS
-SELECT path, size, encode(sha256(file_read(path)), 'hex') AS sha
-FROM files('files/docs/');
+For a model that must stay loaded, or that runs on a GPU, register a process of your own as a function. Pondra sends it
+the rows as one Arrow batch, with the arguments as the columns `arg0`, `arg1` and so on. The process sends back one column
+of the same length. A crash or a slow batch in that process can't take a node down, and the program carries none of it.
 
--- Each file's length and text
-SELECT path, byte_length(file_read(path)) AS bytes, decode(file_read(path)) AS text
-FROM documents
-ORDER BY path;
-```
-
-```text
-path                  bytes  text
-files/docs/hello.txt  5      hello
-files/docs/notes.txt  21     a second, longer file
-```
-
-To keep bytes in a column of their own, declare it `BYTEA` (`BINARY`, `VARBINARY` and `BLOB` mean the
-same) and fill it with `file_read`, `decode`, or a `bytes` value from Python:
-
-```sql
--- A table of raw bytes, filled from the hello file
-CREATE TABLE blobs (id BIGINT, raw BYTEA);
-
-INSERT INTO blobs
-SELECT 1, file_read(path)
-FROM files('files/docs/')
-WHERE path LIKE '%hello%';
-
--- The length of each blob, in bytes
-SELECT id, byte_length(raw) AS n FROM blobs;
-```
-
-```text
-id  n
-1   5
-```
-
-A CSV, JSON or Parquet file among them reads as a table too, by its whole location (`GET /objects`
-says where the lake's files are). Whoever may read the lake may read its files this way, as `GET
-/files/…` and `file_read` do; nothing else of the lake's folder. The console opens one in a tab,
-as a table you can edit (CSV and JSON) and save back in place.
-
-<Aside type="caution">
-- A path that exists isn't written again blind: a `PUT` without `If-Match` returns `409`. To replace
-  it, send the version a `GET` gave (its `etag`) as `If-Match`. If the file changed since, the `PUT`
-  returns `412` (see [Files](/pondra/reference/http/#files)).
-- `file_read` of a path that isn't there is `NULL`. It returns files up to 256 MB, eight at a time.
-- String functions other than `substr` and `byte_length` need `decode(…)` first. A cast to text is Postgres's:
-  `\x` and the bytes in hex.
-</Aside>
-
-## Models in SQL
-
-`ai_complete` and `ai_embed` call any OpenAI-compatible endpoint: your own vLLM or Ollama, or a
-hosted one. Pondra carries no model, so the binary stays small and the GPU stays outside it. Start
-the node with the endpoint's address:
-
-```bash norun
-PONDRA_AI_URL=http://localhost:11434/v1 pondra serve lake
-```
-
-```sql norun
--- A short summary of each ticket, from the model
-SELECT id, ai_complete('Summarize in five words: ' || body) AS summary
-FROM tickets;
-
--- Embed the tickets that have no vector yet
-UPDATE tickets SET v = ai_embed(body) WHERE v IS NULL;
-
--- The five tickets closest to a question
-SELECT id, body
-FROM tickets
-ORDER BY cosine_distance(v, ai_embed('printer problems'))
-LIMIT 5;
-```
-
-A second argument names the model: `ai_complete(prompt, 'llama3.2')`. Sorting by a distance,
-smallest first, leaves rows with no vector yet at the end; sorting by `cosine_similarity …
-DESC` puts them first, as `DESC` puts every `NULL` first. Each distinct text in a batch is asked once
-and embeddings go many to a request; a node keeps at most `PONDRA_AI_CALLS` requests in flight and
-tries one again after a `429`, a `5xx` or a lost connection. A row whose call still fails is
-`NULL`, so one bad row doesn't lose the query. The
-[reference](/pondra/sql/functions/#models) lists the settings (`PONDRA_AI_KEY` and the default
-models).
-
-<Aside type="caution">
-With no endpoint listening, every row comes back `NULL` and the query still succeeds. If a model
-function is `NULL` for every row, check `PONDRA_AI_URL` first. A model call costs what the endpoint
-charges, for every row the query reaches, so put a `WHERE` and a `LIMIT` before it, and save an
-embedding with `UPDATE` rather than computing it in each search.
-</Aside>
-
-## Your own model behind Arrow Flight
-
-For a model that must stay loaded, or run on a GPU, register a process of your own as a function.
-Pondra sends it the rows it has as one Arrow batch (the arguments are columns `arg0`, `arg1`, …) and
-reads back one column of the same length. A crash or a slow batch in that process can't take a node
-down, and the binary carries none of it.
-
-This server is a function `caption` of bytes. In real life it is a program you run on its own; here
-it starts in a thread so the page is self-contained:
+This example's server is a function `caption`, which takes bytes. In real use it is a program you run on its own. Here it
+starts in a thread, so the example runs as it stands:
 
 ```python
 import threading
+
 import pyarrow as pa
 import pyarrow.flight as flight
 import requests
@@ -298,8 +208,9 @@ reply.json()
 {'function': 'caption'}
 ```
 
-The function is in the lake's catalog, so it works on every node, in any query, as soon as it is made
-(and stops working as soon as `DELETE /functions/caption` drops it). It can take another function's
+Registering a function is for an admin: `POST /functions/{name}` takes the admin token when the node has one. The
+function is then in the lake's catalog, so every node runs it in any query, as soon as it is made. `DELETE
+/functions/caption` removes it. The server has to be reachable from every node. The function takes another function's
 answer, such as `file_read`:
 
 ```sql
@@ -310,53 +221,29 @@ ORDER BY path;
 ```
 
 ```text
-path                  caption
-files/docs/hello.txt  a file of 5 bytes
-files/docs/notes.txt  a file of 21 bytes
++----------------------+--------------------+
+| path                 | caption            |
++----------------------+--------------------+
+| files/docs/hello.txt | a file of 5 bytes  |
+| files/docs/notes.txt | a file of 21 bytes |
++----------------------+--------------------+
 ```
 
-`GET /functions` lists these functions and `DELETE /functions/caption` removes one. The server has to
-be reachable from every node. For code that doesn't need its own process,
-[Python functions](/pondra/guides/functions-and-procedures/) run on the nodes and need nothing set up.
+For code that doesn't need a process of its own, [Python functions](/pondra/guides/functions-and-procedures/) run on the
+nodes and need nothing set up. [Functions you bring](/pondra/sql/functions/#functions-you-bring) has the server's protocol.
 
-## JSON in a column
+## Good to know
 
-Keep a JSON document in a `JSON` column (a `VARIANT` or `VARCHAR` column works too) and
-read it where it lies. Each function takes the document and a path: keys for objects, positions for
-arrays.
+- A `PUT` to a path that already holds a file is refused with `409`. To replace it, send the version that a `GET` gave
+  (its `etag`) as `If-Match`. If the file has changed since, the `PUT` returns `412`.
+- `file_read` of a path that isn't there is `NULL`. It returns files up to 256 MB, and reads eight of them at a time.
+- A row with no vector yet sorts last by `… ASC`, and first by `… DESC`, as every `NULL` does. Add `NULLS LAST`, or
+  `WHERE v IS NOT NULL`.
+- The vector functions give `NULL` for a `NULL` argument, and for a cosine of a vector of zeros, which has no direction.
 
-```sql
--- A table of JSON events
-CREATE TABLE events (id BIGINT, payload JSON);
+## Related
 
-INSERT INTO events VALUES
-  (1, '{"user": {"name": "ann", "tags": ["a", "b"]}, "amount": 4.5, "ok": true}'),
-  (2, '{"user": {"name": "bo", "tags": []}, "amount": 2.0, "ok": false}');
-
--- Read the fields out of each payload
-SELECT id,
-  json_get_str(payload, 'user', 'name') AS name,
-  json_get_str(payload, 'user', 'tags', 0) AS first_tag,
-  json_get_float(payload, 'amount') AS amount,
-  json_length(payload, 'user', 'tags') AS tags
-FROM events
-WHERE json_contains(payload, 'user')
-ORDER BY id;
-```
-
-```text
-id  name  first_tag  amount  tags
-1   ann   a          4.5     2
-2   bo    NULL       2.0     0
-```
-
-`payload ->> 'amount'` reads any value as text, and `->` steps into a nested one. A path that isn't
-there is `NULL`. The typed getters (`json_get_str`, `json_get_int`, `json_get_float`,
-`json_get_bool`) don't convert, so a number read with `json_get_str` is `NULL`: use `->>` and `CAST`
-when you don't know the type. The [functions reference](/pondra/sql/functions/#json) has the
-full list. A [Kafka](/pondra/guides/kafka/) topic's values, and a Debezium feed, are read the same way.
-
-<Aside type="caution">
-A `JSON` column holds JSON text and refuses text that isn't JSON. A `VARIANT` or `VARCHAR` column takes any text. Documents are parsed when
-read, so a filter on a field reads and parses each document.
-</Aside>
+- [Query files and other lakes](/pondra/guides/files-and-other-lakes/): files, buckets and other engines' tables, read in place.
+- [Keep AI agents' traces](/pondra/guides/agent-traces/): store what your agents did, and ask questions about it.
+- [Write your own functions](/pondra/guides/functions-and-procedures/): your own logic, run on the nodes.
+- [SQL functions](/pondra/sql/functions/): every function by name, with its settings.

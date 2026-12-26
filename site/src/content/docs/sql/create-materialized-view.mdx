@@ -183,14 +183,14 @@ Only the name and `AS SELECT` are needed. Everything else is optional.
 | [CHECK … ON VIOLATION DROP ROW](#drop-the-rows-that-break-a-rule) | Leaves out a row that breaks the rule, and counts it. |
 | [CHECK](#refuse-the-write-that-breaks-a-rule) | Refuses the write that brings a row that breaks the rule. The default. |
 | [EXPECT](#count-the-rows-that-break-a-rule) | Keeps a row that breaks the rule, and counts it. |
-| [PRIMARY KEY](/pondra/guides/flows/#the-newest-row-per-key-scd-type-1) | Keeps each key's newest row. |
-| [scd](/pondra/guides/flows/#history-per-key-scd-type-2) | With a key, `scd = 2` keeps every version of each key. `scd = 0` keeps its first row. |
-| [sequence_by](/pondra/guides/flows/#history-per-key-scd-type-2) | The column that says which row of a key is the newer one. |
+| [PRIMARY KEY](/pondra/guides/history/#keep-only-the-newest-row-per-key) | Keeps each key's newest row. |
+| [scd](/pondra/guides/history/#keep-it-as-a-view) | With a key, `scd = 2` keeps every version of each key. `scd = 0` keeps its first row. |
+| [sequence_by](/pondra/guides/history/#keep-it-as-a-view) | The column that says which row of a key is the newer one. |
 | [track](/pondra/sql/table-options/#materialized-views) | With `scd = 2`, the columns whose change opens a new version. |
 | [delete_when](/pondra/sql/table-options/#materialized-views) | A row that this condition holds for ends its key, and is not shown. |
 | [join, time, within_secs](/pondra/sql/table-options/#stream-joins) | Pairs the rows of two tables as they arrive, within a time of each other. |
 | [start](/pondra/sql/table-options/#materialized-views) | For a view over a Kafka topic, where to start reading. |
-| [label](/pondra/guides/measures/#say-what-it-means) | `WITH (label = '…')` after an output says what it means. |
+| [label](/pondra/sql/measures/#say-what-it-means) | `WITH (label = '…')` after an output says what it means. |
 | [EMIT FINAL](#each-window-once-it-is-over) | Keeps each window or session once it is over. |
 | [lateness](#lateness) | How far out of order a row may arrive and still count. |
 | [idle](#idle-time) | Moves the watermark on when a stream goes quiet. |
@@ -198,7 +198,7 @@ Only the name and `AS SELECT` are needed. Everything else is optional.
 | [SESSION](#sessions) | One key's rows, split where the gap between them is too long. |
 | [SCHEDULE '1 minute'](#every-interval) | Moves the view at most once each interval. |
 | [SCHEDULE 'cron …', AFTER task](#cron-and-tasks) | Moves the view at each cron tick, or once a task has ended well. |
-| [Measures](/pondra/guides/measures/#in-a-materialized-view) | An `AS MEASURE` column in its select, with no `GROUP BY`. |
+| [Measures](/pondra/sql/measures/#in-a-materialized-view) | An `AS MEASURE` column in its select, with no `GROUP BY`. |
 | [EXPLAIN](#see-how-it-would-be-kept) | Says how the view would be kept, and makes nothing. |
 | [view_check](#check-it-against-its-query) | The rows where the view and its query now differ. |
 | [REFRESH](#refresh-it-now) | Runs a view that runs its query again, now. |
@@ -1041,17 +1041,20 @@ The view is made, and the answer says what kept it and how to see more:
 - Pondra picks how each view is kept from its query. [`EXPLAIN`](#see-how-it-would-be-kept) says which before
   the view is made, and `pondra.flows` says it afterwards.
 - The query may read a CTE (`WITH t AS (…)`), a plain view, or a measure (`AS MEASURE`, when there is no
-  `GROUP BY`). See [Measures](/pondra/guides/measures/#in-a-materialized-view).
+  `GROUP BY`). See [Measures](/pondra/sql/measures/#in-a-materialized-view).
 
 - A view with a hidden column (`WITH (private = true)`) can't become a materialized view until the column is shown: `ALTER VIEW v ALTER COLUMN … SET (private = false)` shows it.
 - `CREATE OR REPLACE` is refused while another materialized view reads the view it would replace. The error names that view, so you can drop it first.
 - `view_check` is refused for a view that keeps each group once it is over (`EMIT FINAL`): a fresh run would have the groups still open too.
 - `ALTER MATERIALIZED VIEW … ADD CONSTRAINT` gives it the same key facts as a view. They are never checked.
+- A window view counts its late rows in `pondra.flows`, and doesn't keep them apart. A session view doesn't count them.
+- For a total over the last five minutes at any time you read it, keep a view of each minute, and add five of them up with a
+  window: `sum(n) OVER (PARTITION BY user ORDER BY minute RANGE BETWEEN INTERVAL '4 minutes' PRECEDING AND CURRENT ROW)`.
 
 ## Related
 
 - [Keep a view current](/pondra/guides/views/): the guide.
 - [How a view is kept](/pondra/concepts/views/): the three ways, what each costs, and when it moves.
-- [Windows and sessions](/pondra/guides/windows/): lateness, idle time and the rows that arrive late.
+- [Count in time windows](/pondra/guides/windows/): lateness, idle time and the rows that arrive late.
 - [CREATE VIEW](/pondra/sql/create-view/): a view that keeps its query and no rows.
 - [Flows](/pondra/guides/flows/): the checks, the newest row per key and history per key.

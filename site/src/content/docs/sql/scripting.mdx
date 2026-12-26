@@ -533,10 +533,14 @@ RETURN $total;
   `ELSEIF` does.
   `AWAIT ALL` is `AWAIT`, which waits for every statement started. `$x := value` is `$x = value`, and
   `DECLARE $x type := value` is `DECLARE $x type = value`.
+- A variable holds one value: a number, text, a date, bytes, a list or a struct, not a map. It is worked out once, when it
+  is set, and bound wherever it is used.
+- `BEGIN;` and `BEGIN TRANSACTION` start a transaction. `BEGIN` followed by a statement starts a block.
+- A script's end waits for every `ASYNC` statement it started, and `AWAIT ALL` fails with the first one's error.
 
 ## Related
 
 - [CREATE PROCEDURE and CALL](/pondra/sql/create-procedure/): a script you name and call again, with
   `DO` for a block you run once.
 - [CREATE TASK](/pondra/sql/create-task/): a script that runs on a schedule, or after other tasks.
-- [Scripts and variables](/pondra/guides/scripts/): a guide to the same statements, with more examples.
+- [Script in SQL](/pondra/guides/scripts/): a guide to the same statements, with more examples.

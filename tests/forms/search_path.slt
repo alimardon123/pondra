@@ -1,0 +1,255 @@
+# What a statement makes or names with no schema is the search path's, whatever words the statement is in: those sqlparser reads,
+# those it doesn't, a function's own text and a name in a string. (12-26: a sequence with options, an external table and a table
+# with SEQUENCE BY were made in public; the others looked there.)
+statement ok
+CREATE SCHEMA sp
+
+statement ok
+CREATE TABLE gone (id INT)
+
+statement ok
+SET search_path = sp
+
+# a sequence, its options in any order; ALTER and OWNED BY
+statement ok
+CREATE TABLE owner (id INT)
+
+statement ok
+CREATE SEQUENCE s1 START WITH 100 INCREMENT BY 10
+
+query I
+SELECT nextval('s1')
+----
+100
+
+query I
+SELECT nextval('sp.s1')
+----
+110
+
+statement ok
+CREATE OR REPLACE SEQUENCE s1 START 7 INCREMENT 2
+
+query I
+SELECT nextval('s1')
+----
+7
+
+statement ok
+ALTER SEQUENCE s1 OWNED BY owner.id
+
+statement ok
+ALTER SEQUENCE s1 RESTART WITH 50
+
+query I
+SELECT nextval('s1')
+----
+50
+
+# a table's own clauses, its columns' types and parents
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok')
+
+statement ok
+CREATE TABLE parent (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO parent VALUES (1)
+
+statement ok
+CREATE TABLE child (id INT PRIMARY KEY, p INT REFERENCES parent, m mood, n INT) SEQUENCE BY n
+
+statement ok
+INSERT INTO child VALUES (1, 1, 'ok', 5)
+
+statement ok
+INSERT INTO child VALUES (1, 1, 'sad', 4) ON CONFLICT (id) DO UPDATE SET m = excluded.m, n = excluded.n
+
+query IITI
+SELECT * FROM child
+----
+1 1 ok 5
+
+statement error 23503
+INSERT INTO child VALUES (2, 9, 'ok', 5)
+
+# CREATE OR ALTER, a table and a view
+statement ok
+CREATE OR ALTER TABLE t (id INT, v TEXT)
+
+statement ok
+INSERT INTO t VALUES (1, 'a'), (2, 'b')
+
+statement ok
+CREATE OR ALTER TABLE t (id INT, v TEXT, w INT)
+
+query ITT
+SELECT * FROM t ORDER BY id
+----
+1 a NULL
+2 b NULL
+
+statement ok
+CREATE OR ALTER VIEW tv AS SELECT id * 10 AS x FROM t
+
+statement ok
+CREATE OR ALTER VIEW tv AS SELECT id * 100 AS x FROM t
+
+query I
+SELECT * FROM tv ORDER BY x
+----
+100
+200
+
+# clones
+statement ok
+CREATE TABLE c1 SHALLOW CLONE t
+
+statement ok
+CREATE TABLE IF NOT EXISTS c2 SHALLOW CLONE t
+
+query II
+SELECT (SELECT count(*) FROM c1), (SELECT count(*) FROM c2)
+----
+2 2
+
+# files: an external table, COPY INTO
+put sp/a.csv
+id,v
+7,x
+8,y
+
+statement ok
+CREATE EXTERNAL TABLE ext (id INT, v TEXT) STORED AS CSV LOCATION 'sp/a.csv' OPTIONS ('format.has_header' 'true')
+
+query IT
+SELECT * FROM ext
+----
+7 x
+8 y
+
+statement ok
+COPY INTO t FROM 'sp/a.csv'
+
+query IT
+SELECT id, v FROM t ORDER BY id
+----
+1 a
+2 b
+7 x
+8 y
+
+# a function's body, in quotes or not, a table's or a value's
+statement ok
+CREATE FUNCTION f1() RETURNS BIGINT LANGUAGE sql AS $$ SELECT count(*) FROM t $$
+
+statement ok
+CREATE FUNCTION f2(n INT) RETURNS TABLE (id INT, v TEXT) LANGUAGE sql AS $$ SELECT id, v FROM t WHERE id <= n $$
+
+statement ok
+CREATE FUNCTION f3() RETURNS BIGINT RETURN (SELECT count(*) FROM t)
+
+statement ok
+CREATE FUNCTION f4() RETURNS BIGINT LANGUAGE sql AS 'SELECT f1() + 1'
+
+# DuckDB's, with no types: a macro's other name
+statement ok
+CREATE FUNCTION f5(n) AS (SELECT count(*) FROM t) + n
+
+statement ok
+CREATE OR REPLACE FUNCTION f5(n) AS (SELECT count(*) FROM t) * 10 + n
+
+query TT
+SELECT schema, name FROM pondra.objects WHERE name IN ('f1', 'f5') ORDER BY 2
+----
+sp f1
+sp f5
+
+query III
+SELECT f1(), f3(), f4()
+----
+4 4 5
+
+query IT
+SELECT * FROM f2(1)
+----
+1 a
+
+# names in strings
+statement ok
+CREATE TABLE da (x INT, y TEXT)
+
+statement ok
+CREATE TABLE db (x INT, y TEXT)
+
+statement ok
+INSERT INTO da VALUES (1, 'a'), (2, 'b')
+
+statement ok
+INSERT INTO db VALUES (2, 'c')
+
+query TIT
+SELECT _change_type, x, y FROM pondra.diff('da', 'db') ORDER BY 1, 2
+----
+delete 1 a
+delete 2 b
+insert 2 c
+
+query TI
+SELECT _change_type, x FROM pondra.diff((SELECT x FROM da), (SELECT x FROM db)) ORDER BY 1, 2
+----
+delete 1
+
+# a task by its name, with values
+statement ok
+CREATE TASK tk SCHEDULE '1 hour' AS SELECT 1
+
+statement error 42703
+EXECUTE TASK tk (nope => 1)
+
+# what it all made is there, and nothing in public
+query T
+SELECT table_name FROM information_schema.tables WHERE table_schema = 'sp' ORDER BY 1
+----
+c1
+c2
+child
+da
+db
+ext
+owner
+parent
+t
+tv
+
+query T
+SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY 1
+----
+gone
+
+# read from elsewhere, a function reads where it was made
+statement ok
+SET search_path = public
+
+query III
+SELECT sp.f1(), sp.f3(), sp.f4()
+----
+4 4 5
+
+query IT
+SELECT * FROM sp.f2(1)
+----
+1 a
+
+statement error 42703
+EXECUTE TASK sp.tk (nope => 1)
+
+query IT
+SELECT * FROM sp.f2(1)
+----
+1 a
+
+query I
+SELECT sp.f5(1)
+----
+41

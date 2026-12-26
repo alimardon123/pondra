@@ -1,131 +1,198 @@
 ---
-title: Observability
-description: Every statement in pondra.history, the plans of slow ones, the nodes' state at GET /stats, and counters for Prometheus at GET /metrics.
+title: Watch a node
+description: Check that a node is up, read its numbers, and find the statements that cost the most.
+setup: |
+  DROP TABLE IF EXISTS orders;
+  CREATE TABLE orders (id BIGINT, item VARCHAR, amount DOUBLE);
+  INSERT INTO orders VALUES (1, 'tea', 7.0), (2, 'cake', 4.5), (3, 'tea', 3.5)
 ---
 
-import { Aside } from '@astrojs/starlight/components';
-import Ways from '../../../components/Ways.astro';
+A node tells you three things: whether it is up, what each statement did, and how its numbers change. Each
+statement is a row of `pondra.history`, which you read with SQL. The node's state is at `GET /stats`, and its
+counters are at `GET /metrics`, in the format Prometheus reads. Recording never makes a statement wait: its row
+is written a second or so after the statement ends.
 
-A lake keeps a record of what it does in three places. Every statement is a row of `pondra.history`,
-which you read with SQL. Each node's state is at `GET /stats`, and its counters are at `GET /metrics`,
-in the format Prometheus reads. Recording never makes a statement wait: its row is written a second or so after the
-statement ends, off the statement's own path.
+**When to use it:** pick the question you have.
 
-| To find out | Look at |
+| You want to know | Use |
 |---|---|
-| What ran, who ran it, through which door, and how long it took | `pondra.history` |
-| Why a statement was slow | its `plan` and `trace` in `pondra.history`, and a line in the node's log |
-| Whether the nodes are up, and who leads | `GET /stats`, and `GET /ready` |
-| How many requests, rows and queries a node handled | `GET /metrics` |
-| Who did what, and what was refused | `pondra.audit`, in [Security](/pondra/guides/security/#the-audit-log) |
+| whether the node is up, and who leads | [Is it up](#is-it-up) |
+| the numbers to chart, or to alert on | [The numbers to watch](#the-numbers-to-watch) |
+| which statements were slow | [Slow queries](#slow-queries) |
+| what traces the node sends | [Traces](#traces) |
+| what a query cost in CPU, bytes and memory | [Each query's cost](#each-querys-cost) |
+| who did what, and what was refused | the [audit log](/pondra/guides/audit-log/) |
 
-## Every statement is a row of pondra.history
-
-Each statement a door is sent is one row: from SQL over HTTP, Postgres, Arrow Flight, MCP, the shell
-or a client. The row holds who ran it, through which door, on which node and in which session, when
-it started, how long it took, how many rows it answered and how it ended. [System tables](/pondra/sql/system-tables/)
-lists every column.
-
-Set up a table to query:
+The examples use one table of orders:
 
 ```sql
--- Three orders, to see in the history
-CREATE TABLE orders (id BIGINT, item VARCHAR, amount DOUBLE);
-
-INSERT INTO orders VALUES
-  (1, 'tea', 7.0),
-  (2, 'cake', 4.5),
-  (3, 'tea', 3.5);
-```
-
-Run a query, then read the history. The row shows up a second or so later, so the example waits:
-
-```python
-import pondra
-import time
-
-# Connect to the node on this machine
-db = pondra.connect("http://localhost:8080")
-
-# Run a query, then give the history a moment to record it
-db.sql(
-    "SELECT item, sum(amount) AS total FROM orders GROUP BY item ORDER BY item"
-).rows()
-time.sleep(2)
-
-# The last three statements the node recorded
-for row in db.sql(
-    "SELECT door, class, outcome, statement "
-    "FROM pondra.history ORDER BY at DESC LIMIT 3"
-).rows():
-    print(row)
+-- Every order, in id order
+SELECT * FROM orders ORDER BY id;
 ```
 
 ```text
-{'door': 'http', 'class': 'read', 'outcome': 'ok', 'statement': 'SELECT item, sum(amount) AS total FROM orders GROUP BY item ORDER BY item'}
-{'door': 'http', 'class': 'write', 'outcome': 'ok', 'statement': "INSERT INTO orders VALUES\n  (1, 'tea', 7.0),\n  (2, 'cake', 4.5),\n  (3, 'tea', 3.5)"}
-{'door': 'http', 'class': 'ddl', 'outcome': 'ok', 'statement': 'CREATE TABLE orders (id BIGINT, item VARCHAR, amount DOUBLE)'}
++----+------+--------+
+| id | item | amount |
++----+------+--------+
+| 1  | tea  | 7.0    |
+| 2  | cake | 4.5    |
+| 3  | tea  | 3.5    |
++----+------+--------+
 ```
 
-`class` says what kind of statement it was (`read`, `write`, `ddl`, `function`, `role` or `misc`), and
-`outcome` says whether it worked. A failed statement is always kept, with its `error`. An admin reads every row; anyone
-else reads only their own.
+## Is it up
 
-To count the statements of one kind:
+`GET /healthz` answers while the process runs, and `GET /ready` while the node can serve:
 
-<Ways sql={`SELECT class, count(*) AS n
-FROM pondra.history
-WHERE statement LIKE 'INSERT INTO orders%'
-GROUP BY class;`} />
+| Endpoint | Answers | Use it for |
+|---|---|---|
+| `GET /healthz` | `ok` while the process runs | liveness: start the node again if it fails |
+| `GET /ready` | `ready` when the node can serve | readiness: send work only while it passes |
+
+Neither needs a token. `/ready` answers `503` while the node stops, while it catches up with its leader after it
+starts, and when it can't reach the bucket. [Upgrade without stopping](/pondra/guides/upgrades/) uses it to move
+a node safely.
+
+```bash
+# Is the node alive, and is it ready
+curl -s localhost:8080/healthz; echo
+curl -s localhost:8080/ready; echo
+```
 
 ```text
-+-------+---+
-| class | n |
-+-------+---+
-| write | 1 |
-+-------+---+
+ok
+ready
 ```
 
-### Group the runs of one query
+`GET /stats` says the node's role, who leads, and which nodes are live. Its `version` and `format` give the
+release and the lake's format:
 
-`statement` is the text as you sent it, with secrets hidden: before any rewriting, such as a macro's
-expansion. The plan shows what actually ran. `fingerprint` is the same text with its literals taken out, so the
-runs of one query, with different values, share a fingerprint. Group by it to find the queries that take
-the most time:
+```bash
+# The node's role, from the state a load balancer can poll
+curl -s localhost:8080/stats | grep -o '"role":"[a-z]*"'
+```
+
+```text
+"role":"leader"
+```
+
+## The numbers to watch
+
+`GET /metrics` gives every counter and gauge of the node, counted since it started. Read them with SQL, or let
+Prometheus gather them. [Metrics](/pondra/reference/metrics/) lists every one, and says which ones to watch.
+
+### Read them with SQL
+
+`pondra.metrics` has a row for each number. Its names leave out the `pondra_` at the start:
 
 ```sql
--- The slowest queries, by average time
-SELECT fingerprint, count(*) AS runs, avg(ms) AS avg_ms, max(misestimate) AS worst
-FROM pondra.history
-WHERE outcome = 'ok'
-GROUP BY fingerprint
-ORDER BY avg_ms DESC LIMIT 5;
+-- The query counters, and whether each one counts up or holds a level
+SELECT name, kind
+FROM pondra.metrics
+WHERE name LIKE 'queries%'
+ORDER BY name;
 ```
 
-```text other
-+------------------+------+--------+-------+
-| fingerprint      | runs | avg_ms | worst |
-+------------------+------+--------+-------+
-| 744cf046bdd2687a | 1    | 8.0    |       |
-| ffeec5e2586360b5 | 1    | 4.0    |       |
-| 2c4138e9020fdb72 | 1    | 3.0    |       |
-+------------------+------+--------+-------+
+```text
++----------------------------------+---------+
+| name                             | kind    |
++----------------------------------+---------+
+| queries_running                  | gauge   |
+| queries_stopped_for_memory_total | counter |
+| queries_total                    | counter |
+| queries_waiting                  | gauge   |
++----------------------------------+---------+
 ```
 
-`misestimate` is set for a query that took 100 ms or more: how many times more, or fewer, rows its
-worst join produced than the planner expected. `40` means forty times off. `plan_id` is the shape of the
-plan that ran, and `reads` and `writes` name the tables and views a statement used. `read_ids` and
-`write_ids` hold the same objects' lasting ids, place by place (the `id` of `pondra.objects`), so a table
-renamed or replaced since is still found: NULL where a name is no object here.
+### Read them with Prometheus
 
-A read that ran on one node also says what it used: `cpu_ms` is its operators' compute time, summed over
-every step and thread (so it can be more than `ms`), `bytes_read` the bytes its scans read from Parquet files,
-and `peak_memory` the most its statement's memory held at once, in bytes. Rows still in the log and columns
-already in memory are read without touching a file, so they add no `bytes_read`. Writes, DDL, `CALL`, `DO`
-and reads spread over several nodes leave the three NULL. The reads that cost the most CPU this week:
+Each metric has a `# HELP` line that says what it counts:
+
+```bash
+# What three of the query counters count
+curl -s localhost:8080/metrics \
+  | grep '^# HELP pondra_queries_\(total\|running\|waiting\)'
+```
+
+```text
+# HELP pondra_queries_total SQL queries run here
+# HELP pondra_queries_running SQL queries running here now, each on one of PONDRA_QUERIES' turns
+# HELP pondra_queries_waiting SQL queries waiting here for a turn
+```
+
+With tokens on, `/metrics` needs a read token. A user who signs in reads it too, without the whole process's
+metrics. The Helm chart sets Prometheus up for a cluster ([Run on Kubernetes](/pondra/guides/kubernetes/#check-it)).
+
+### Start with these
+
+A counter only grows, so watch how fast it grows. A gauge is a level, so watch the level. Start with:
+
+- `pondra_query_errors_total`: queries that failed. Watch for a rise above the usual rate.
+- `pondra_queries_waiting`: queries waiting for a turn. Above zero for long, the node is short of turns.
+- `pondra_background_failures_total`: upkeep that failed, such as merges or task runs. Any rise needs a look.
+
+Set alerts on these in Prometheus. [Metrics](/pondra/reference/metrics/#which-to-watch) has two rules to start from.
+
+### When queries wait for a turn
+
+A node runs a set number of queries at once, and the next ones wait their turn
+([many queries at once](/pondra/guides/memory-and-disk/#many-queries-at-once)). One that waits too long is refused with
+SQLSTATE `53300` (HTTP `429`). Then try again, or send the query to another node.
+
+If `pondra_queries_waiting` stays above zero, spread the queries over more nodes, or raise `PONDRA_QUERIES` if
+the node's memory allows it. A query keeps its turn until its answer is sent. When its client reads nothing for a
+second, the turn goes to the next query in line.
+
+### OpenTelemetry
+
+A node can push the same metrics to an OpenTelemetry collector, over OTLP with JSON. Nothing is sent until an
+endpoint is set, and [Metrics](/pondra/reference/metrics/#with-opentelemetry) shows the settings with a node.
+
+A collector that refuses a push, or can't be reached, doesn't stop the node. The failure counts in
+`pondra_background_failures_total{job="telemetry"}`, and the push waits, 1 second and then twice as long each
+time, up to 30 seconds. The same page lists every `OTEL_` setting.
+
+## Slow queries
+
+A statement slower than `PONDRA_SLOW_MS` (1000 ms by default) keeps its plan in its row. The plan shows each step
+with the rows the planner expected beside the rows the step gave, and the time it took. The node also writes a
+line to its log, `slow statement: …`, with the time, the user, the door and the statement. A statement that ran
+across several nodes keeps its trace too: how long each node took for its share.
+
+[See why a query is slow](/pondra/guides/slow-queries/) reads a slow plan step by step.
+
+## Traces
+
+A node sends a span for each statement a door was sent, for each background job's run that did work, and for
+each model call. The spans go to `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` if it is set, else to `/v1/traces` under the
+base URL. [Metrics](/pondra/reference/metrics/#spans) lists each span and what it carries.
+
+A span whose statement failed has the error status. Neither the statement's text nor an error's message is
+sent, since either can hold data. A model's prompt and answer are never sent.
+
+A caller can name its own trace, so that the statement's span is a child of the caller's span. Send a W3C
+`traceparent` header with HTTP, `_meta.traceparent` in an MCP `tools/call`, or the `traceparent` gRPC metadata
+of an Arrow Flight call. A statement can also name it in a comment at its end, as sqlcommenter writes it:
 
 ```sql
--- The queries that used the most CPU this week
+-- A statement that belongs to the trace named in its comment
+SELECT 1 AS n /*traceparent='00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01'*/;
+```
+
+A request's own `traceparent` wins over the comment. A statement with neither starts a trace of its own. A span
+that finds the queue full is dropped, and counted in `pondra_spans_dropped_total`.
+
+## Each query's cost
+
+Every statement a door is sent is one row of `pondra.history`. The row says who ran it, through which door, on
+which node and in which session, when it started, how long it took, how many rows it answered and how it ended.
+A failed statement is kept with its `error`. Admins read every row, and anyone else reads their own.
+
+`fingerprint` is the statement's text with its literal values taken out, so the runs of one query share it. Group
+by it to find the queries that cost most. This one ranks this week's reads by CPU:
+
+```sql
+-- The reads that used the most CPU this week
 SELECT fingerprint,
   count(*) AS runs,
   sum(cpu_ms) AS cpu_ms,
@@ -134,280 +201,51 @@ SELECT fingerprint,
 FROM pondra.history
 WHERE class = 'read' AND at > now() - INTERVAL '7 days'
 GROUP BY fingerprint
-ORDER BY cpu_ms DESC LIMIT 5;
+ORDER BY cpu_ms DESC
+LIMIT 5;
 ```
 
-Every statement also says the requests it made of the lake's bucket on its node, the ones a bucket bills and
-rate-limits: `object_reads` (a HEAD too), `object_lists`, `object_writes` and `object_deletes`. A commit's write of
-the log is the node's own, since one write carries many statements' commits, so it isn't in them; the node's totals
-are on `GET /metrics` as `pondra_object_requests_total`. A read spread over several nodes leaves them NULL: each
-member's are its own. `EXPLAIN ANALYZE` says a query's in a `Bucket requests` row. The statements that asked the
-bucket most this week:
+`cpu_ms` is the compute time of the query's steps, summed over every thread, so it can exceed `ms`. `bytes_read`
+counts the bytes its scans read from Parquet files, and `peak_memory` the most memory the statement held at once.
+Writes, DDL, `CALL`, `DO`, and reads spread over several nodes leave all three empty.
+
+A read also says where its bytes came from: `memory_bytes` (this node's memory), `ssd_bytes` (its SSD tier) and
+`bucket_bytes` (the bucket). Every statement counts the requests it made of the bucket, in `object_reads`,
+`object_lists`, `object_writes` and `object_deletes`. The statements that asked the bucket most this week:
 
 ```sql
--- The queries that made the most object requests this week
+-- The statements that made the most bucket requests this week
 SELECT fingerprint,
   count(*) AS runs,
   sum(object_reads + object_lists + object_writes + object_deletes) AS requests
 FROM pondra.history
 WHERE at > now() - INTERVAL '7 days'
 GROUP BY fingerprint
-ORDER BY requests DESC NULLS LAST LIMIT 5;
+ORDER BY requests DESC NULLS LAST
+LIMIT 5;
 ```
 
-Each statement also says where the bytes of the lake's files it read came from: `memory_bytes` (this node's
-memory), `ssd_bytes` (its SSD tier) and `bucket_bytes` (the bucket). `EXPLAIN ANALYZE` says them in a `Bytes read`
-row. (All of it for a lake in a bucket: a folder's files are read as they lie, and not counted.) The reads that went to the bucket most this week:
+A read spread over several nodes leaves these empty: each node counts its own share. `EXPLAIN ANALYZE` shows
+the figures in its `Bucket requests` and `Bytes read` rows.
 
-```sql
--- Bytes read from the bucket, and from the SSD cache
-SELECT fingerprint,
-  count(*) AS runs,
-  sum(bucket_bytes) AS from_bucket,
-  sum(ssd_bytes) AS from_ssd
-FROM pondra.history
-WHERE class = 'read' AND at > now() - INTERVAL '7 days'
-GROUP BY fingerprint
-ORDER BY from_bucket DESC NULLS LAST LIMIT 5;
-```
+A query that took 100 ms or more also says how far its estimates were off. `misestimate` is how many times more,
+or fewer, rows its worst join produced than the planner expected: `40` means forty times off. `plan_id` is the
+shape of the plan that ran. `reads` and `writes` name the tables and views a statement used. `read_ids` and
+`write_ids` hold the same objects' lasting ids, so a table renamed since is still found.
 
-One statement fills at most a quarter of the SSD tier with files it reads for the first time; past that it reads them
-from the bucket without keeping them, so a big one-off scan doesn't push out what every dashboard reads. A file read
-that way is kept the next time another statement reads it.
+The history is set with `PONDRA_HISTORY`, `PONDRA_SLOW_MS`, `PONDRA_HISTORY_RATE` and `PONDRA_HISTORY_DAYS`.
+[Environment variables](/pondra/reference/environment/) gives each one's default.
 
-## Slow statements keep their plan
+## Good to know
 
-A statement slower than `PONDRA_SLOW_MS` (1000 ms by default) keeps its plan in its row. The plan shows
-each step with the rows the planner expected beside the rows the step gave, and its time. A statement
-that ran across several nodes also keeps its `trace`: how long each node took for its share. The node
-writes a line to its log as well (`slow statement: …`), with the time, the user, the door and the statement.
+- Past `PONDRA_HISTORY_RATE` rows a second, the fast statements that went well are counted in one row, with
+  `class = 'skipped'`. Slow and failed statements are always written.
+- `pondra.history` keeps `PONDRA_HISTORY_DAYS` days of rows. The number is read when the table is first made.
+- A node sends OTLP over HTTP with JSON only. An SDK's default, `http/protobuf` or `grpc`, fails each metrics push,
+  and the node's log names the variable to change.
 
-To see one, here is a function that takes over a second, as a slow step in a real query would:
+## Related
 
-```sql
--- A Python function that naps for 1.2 seconds
-CREATE FUNCTION nap(x BIGINT) RETURNS BIGINT LANGUAGE python AS $$
-import time
-time.sleep(1.2)
-return x
-$$;
-```
-
-```python
-# Run the slow function, then give the history a moment
-db.sql("SELECT nap(1) AS x").rows()
-time.sleep(2)
-
-# Was it recorded as slow, and does it have a plan?
-print(db.sql(
-    "SELECT ms >= 1000 AS slow, plan IS NOT NULL AS has_plan "
-    "FROM pondra.history WHERE statement LIKE 'SELECT%nap%'"
-).rows())
-```
-
-```text
-[{'slow': True, 'has_plan': True}]
-```
-
-The plan is text, one line per step. Here is the plan of the slow statement above:
-
-```python
-# The plan of the latest slow query
-for row in db.sql(
-    "SELECT plan FROM pondra.history WHERE ms >= 1000 ORDER BY at DESC LIMIT 1"
-).rows():
-    print(row["plan"])
-```
-
-```text
-ProjectionExec: expr=[__async_fn_0@0 as x], metrics=[output_rows=1, elapsed_compute=4.36µs, output_bytes=8.0 B, output_batches=1, expr_0_eval_time=1.99µs]
-  AsyncFuncExec: async_expr=[async_expr(name=__async_fn_0, expr=nap(1))], metrics=[output_rows=1, elapsed_compute=1ns, output_bytes=8.0 B, output_batches=1]
-    PlaceholderRowExec: expected_rows=1, metrics=[]
-```
-
-## Queries take turns
-
-A node runs `PONDRA_QUERIES` queries at once (four a core, and at least 16). A query that comes while
-they are all busy waits its turn, in the order the queries came, for up to `PONDRA_QUEUE_SECS` (60 by
-default). Past that it is refused with SQLSTATE `53300` (HTTP `429`): try again, or send it to another
-node. Two gauges in `GET /metrics` show the line: `pondra_queries_running` and `pondra_queries_waiting`.
-Watch the waiting one. If it stays above zero, the node has more queries than its turns: spread the
-queries over more nodes, or raise `PONDRA_QUERIES` if the node's memory allows it.
-
-A query keeps its turn until its answer is sent. When its client reads nothing for a second (a driver
-that fetches a few rows at a time, a download that stalls), its turn goes to the next in line, and it
-waits for another when the client reads on.
-
-## Settings
-
-These variables are set on the node, with `pondra serve` or in its environment. They're all listed in
-[Environment variables](/pondra/reference/environment/).
-
-| Variable | Default | What it does |
-|---|---|---|
-| `PONDRA_HISTORY` | on | `off`: the node writes no rows to `pondra.history` |
-| `PONDRA_SLOW_MS` | `1000` | a statement this slow keeps its plan and trace, and writes a line to the log |
-| `PONDRA_HISTORY_RATE` | `500` | at most this many rows a second a node writes. Past it, the fast statements that went well are counted in one row, with `class = 'skipped'`. Slow and failed statements are always written |
-| `PONDRA_HISTORY_DAYS` | `7` | how many days of history are kept. Read when the table is first made |
-
-Nothing waits for the history. A statement hands its row to a writer on its own node, so a slow disk
-or a busy bucket delays the rows, never the statement.
-
-## Counters for Prometheus: GET /metrics
-
-`GET /metrics` answers this node's counters since it started, in Prometheus' text format. Each one has
-a `# HELP` line that says what it counts:
-
-```bash
-curl -s localhost:8080/metrics | grep '^# HELP pondra_quer'
-```
-
-```text
-# HELP pondra_queries_total SQL queries run here
-# HELP pondra_query_errors_total SQL queries that failed
-# HELP pondra_queries_running SQL queries running here now, each on one of PONDRA_QUERIES' turns
-# HELP pondra_queries_waiting SQL queries waiting here for a turn
-# HELP pondra_query_seconds_total time spent in SQL queries
-# HELP pondra_queries_stopped_for_memory_total queries stopped (answered 53200) because the node was nearly out of memory (PONDRA_MEMORY_MAX_GB); a first try stopped and run again frugally is not counted, one that can't be run again is
-```
-
-The counters cover the rows a node took into the log, the queries it ran and how many failed, the time
-spent in queries, the queries it spread across the nodes, the files a query read and the ones it skipped
-by their ranges, and the requests it made to the bucket. `pondra_object_requests_total` is split by
-`op` (`write`, `list`, `delete`, `read`): what a bucket bills and rate-limits. With tokens on, a read
-token is needed to read `/metrics`. A user who signs in reads it too, without the whole process's metrics (the queries'
-turns, the buckets' turns, the AI endpoint's requests, the process's memory, jemalloc's count): those are the nodes'. [Deploy](/pondra/guides/deploy/) shows a Prometheus scrape of a cluster.
-The same metrics are rows of [`pondra.metrics`](/pondra/sql/system-tables/#metrics), for a client or a form that
-reads by SQL.
-
-On the leader, `pondra_producer_marks` counts the producers' marks kept in the catalog and `pondra_mark_expiries` the expiry keys that remove them: both stay flat under steady writes, as each mark goes once its window is up.
-
-[Metrics](/pondra/reference/metrics/) lists every one, and which to watch.
-
-## OpenTelemetry
-
-A node can also push the same metrics to an OpenTelemetry collector, over OTLP with JSON. Nothing is sent
-unless an endpoint is set. The variables are OpenTelemetry's own, and the node reads them as the standard does:
-
-| Variable | Default | What it does |
-|---|---|---|
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | none | the collector's base URL. The node posts its metrics to `/v1/metrics` under it |
-| `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | none | the full URL the metrics are posted to, taken as it is. It wins over the base URL |
-| `OTEL_EXPORTER_OTLP_HEADERS` | none | headers sent with each push, as `k=v,k2=v2`. Each value is percent-decoded, so `abc%20d` is `abc d`. A push follows a redirect only on its endpoint's own scheme, host and port, so these headers never reach another host |
-| `OTEL_METRIC_EXPORT_INTERVAL` | `60000` | how often a node pushes, in milliseconds |
-| `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` | how long a push may take, in milliseconds |
-| `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL`, `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` | `http/json` | the protocol: the metrics' and the spans' own win over the general one. A node sends `http/json` only: any other (an SDK's default `http/protobuf`, or `grpc`) fails each metrics push, or for the spans sends none, saying so once in the node's log; the message names the variable |
-| `OTEL_SDK_DISABLED` | `false` | `true` sends nothing, whatever else is set |
-| `OTEL_SERVICE_NAME` | `pondra` | the service's name in the resource |
-| `OTEL_RESOURCE_ATTRIBUTES` | none | more resource attributes, as `k=v,k2=v2` |
-| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | none | the full URL the spans are posted to, taken as it is. It wins over the base URL, under which the spans go to `/v1/traces` |
-| `OTEL_BSP_MAX_QUEUE_SIZE` | `2048` | how many finished spans may wait to be sent. One more is dropped and counted |
-| `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` | `512` | the most spans one POST carries; once this many wait, they are sent at once, not at the next 10-second look |
-| `OTEL_TRACES_SAMPLER` | `parentbased_always_on` | which traces are kept: `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off` or `parentbased_traceidratio`. Any other name is the default |
-| `OTEL_TRACES_SAMPLER_ARG` | `1.0` | the share of traces the ratio samplers keep, from 0 to 1 |
-
-The metrics are the ones `GET /metrics` gives, with the same names (`pondra_` and the name): a counter is sent as a
-cumulative sum that starts at the node's start, and a gauge as a gauge, each with its labels. The resource carries
-`service.name`, `service.version`, `service.instance.id` (the node's id), `pondra.lake` (the lake's name) and the
-attributes of `OTEL_RESOURCE_ATTRIBUTES`, whose values are percent-decoded as the headers' are. The node's own keys win
-over that list's, except `service.name`: it is `OTEL_SERVICE_NAME` when that is set, else the list's, else `pondra`.
-The node looks at the clock every 10 seconds and pushes once the export interval has passed since its last push, so
-with the default a collector gets a push a minute. A node that serves several lakes pushes for each lake, told apart by
-`pondra.lake`, as `GET /metrics` answers for each: the node-wide entries come once in each lake's push. A
-[folder of lakes](/pondra/guides/server/) runs each database it has started as a node of its own in one process, and each
-pushes as its own instance, so the process's own entries (`pondra_resident_bytes`, `pondra_queries_running`,
-`pondra_queries_waiting`, `pondra_bucket_turns`, `pondra_bucket_turns_most`, `pondra_ai_requests_total`) come once for
-each of them: read those by their largest value across `pondra.lake`, not their sum. The push goes out with the
-system's certificates and proxy settings, and never with the node's tokens.
-
-A collector that refuses a push, or can't be reached, does not stop the node. The failure counts in
-`pondra_background_failures_total{job="telemetry"}`, and the push waits, 1 second and then twice as long each
-time, up to 30 seconds, before it tries again.
-
-```bash norun
-# Send metrics to a collector every 30 seconds
-export OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
-export OTEL_EXPORTER_OTLP_HEADERS='authorization=Bearer%20abc123'
-export OTEL_METRIC_EXPORT_INTERVAL=30000
-
-# Serve the lake with that setting
-pondra serve --dir s3://my-bucket/lake
-```
-
-A collector that takes OTLP over HTTP on port 4318 needs its receiver turned on:
-
-```yaml norun
-receivers:
-  otlp:
-    protocols:
-      http:
-        endpoint: 0.0.0.0:4318
-exporters:
-  debug: {}
-service:
-  pipelines:
-    metrics:
-      receivers: [otlp]
-      exporters: [debug]
-    traces:
-      receivers: [otlp]
-      exporters: [debug]
-```
-
-### Traces
-
-A node also sends spans to the same collector, over OTLP with JSON: one for each statement a door was sent, and one for each
-background job's run that did work. Nothing is sent unless an endpoint is set. The spans go to the traces endpoint
-(`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, as it is), else to the base URL's `/v1/traces`, with the headers and the resource the
-metrics have. [Metrics](/pondra/reference/metrics/#spans) lists the spans and what each one carries.
-
-A span whose statement failed has the status error. Neither the statement's text nor an error's message is sent: the text is
-opt-in in the database conventions, and an error can quote data.
-
-A model call's span has the status error when its call failed. Its prompt and the model's answer are never sent, as a
-statement's text is not.
-
-A request can name its trace. Its statement's span then belongs to the caller's trace and is a child of the caller's span.
-The caller sends a W3C `traceparent` in the `traceparent` header at HTTP, in `_meta.traceparent` of an MCP `tools/call`, and
-as the `traceparent` gRPC metadata of an Arrow Flight call. A statement can also name it in a comment at its end, as
-sqlcommenter writes it: `SELECT … /*traceparent='00-…-01'*/`. That is how the Postgres port takes one. A request's own
-traceparent wins over the comment. A statement with neither starts its own trace.
-
-`OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` decide which traces are kept. A parent-based sampler follows the caller's
-sampling flag where there is a caller. A trace that is not kept makes no span at all.
-
-The finished spans wait in a queue of `OTEL_BSP_MAX_QUEUE_SIZE` (2048 by default), and each push, every 10 seconds, sends
-what is queued, at most `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` spans (512) a POST. Once that many wait, the push runs at once, so a burst of statements
-is sent as it comes. A statement never waits for the queue. A span that finds the queue full is dropped, and so is a batch whose
-send failed; both are counted in `pondra_spans_dropped_total`. Each lake has its queue, so a folder of lakes holds up to that
-many spans for each database it has started.
-
-## The state of a node: GET /stats
-
-`GET /stats` needs no token, so a load balancer can poll it. Where the node asks for a sign-in, a caller
-with none isn't told `lake`, `leader`, `nodes` and `releases`. It answers as JSON:
-
-- `lake` is the lake's name, and `role` is `leader`, `follower` or `reader` (a read-only node, which never
-  leads, runs tasks or takes writes).
-- `leader` is the address of the leader and `term` its election number. `nodes` lists the live nodes.
-- `hwm` is the newest commit this node has seen, and `version` and `format` are the release and the
-  lake's format.
-- On the leader, `commits`, `commit_ms_p50` and `commit_ms_p95` say how long recent commits took, and
-  `untiered_rows` how many rows wait to become Parquet.
-
-```bash
-curl -s localhost:8080/stats | python3 -c '
-import json, sys
-s = json.load(sys.stdin)
-print(s["lake"], s["role"], len(s["nodes"]))
-'
-```
-
-```text
-lake leader 1
-```
-
-Two probes sit beside it. `GET /healthz` answers `ok` while the process runs. `GET /ready` answers
-`ready` when the node can serve, and `503` while it is stopping, while it catches up with its leader
-after it starts, or when it can't reach the bucket.
-
+- [See why a query is slow](/pondra/guides/slow-queries/): reading a plan, and finding a slow statement after it ran.
+- [Metrics](/pondra/reference/metrics/): every number and span, which to watch, and two alert rules.
+- [HTTP API](/pondra/reference/http/): every field of `/stats`, and the reason `/ready` gives for each `503`.

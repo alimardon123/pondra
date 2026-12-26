@@ -92,8 +92,8 @@ Only the name and `AS SELECT` are needed. Everything else is optional.
 | [Column names](#name-the-columns) | Names the view's columns, in the order given. |
 | [TEMP or TEMPORARY](#a-temporary-view) | A view that only this connection can read, and that ends with it. |
 | [AS MEASURE](#a-measure) | A named measure in the select list, worked out at each group's grain. |
-| [Labels](/pondra/guides/measures/#say-what-it-means) | `WITH (label = '…')` after a column says what it means. |
-| [Key facts](/pondra/guides/measures/#key-facts-on-views) | `CREATE VIEW v (PRIMARY KEY (…) NOT ENFORCED) AS …`, or `ALTER VIEW … ADD PRIMARY KEY`, `UNIQUE` or `FOREIGN KEY` later, and `DROP CONSTRAINT` removes one: facts about the rows, never checked. |
+| [Labels](/pondra/sql/measures/#say-what-it-means) | `WITH (label = '…')` after a column says what it means. |
+| [Key facts](/pondra/sql/measures/#key-facts-on-views) | `CREATE VIEW v (PRIMARY KEY (…) NOT ENFORCED) AS …`, or `ALTER VIEW … ADD PRIMARY KEY`, `UNIQUE` or `FOREIGN KEY` later, and `DROP CONSTRAINT` removes one: facts about the rows, never checked. |
 | [Rename](#rename-the-view) | `ALTER VIEW … RENAME TO`: the view keeps its query under the new name. |
 | [Move a column](#move-a-column) | `ALTER VIEW … ALTER COLUMN … FIRST` or `AFTER`: puts a column in another place in the view. |
 | [DROP VIEW](#drop-the-view) | Removes the view. Its query goes with it, and no rows are lost, since it holds none. |
@@ -479,17 +479,18 @@ The view is made, and the answer names it:
 
 - A view keeps no rows. Each read runs its query over the tables as they are, so a row written now is in the
   next read. To keep the rows, use a [materialized view](/pondra/sql/create-materialized-view/).
+- A view can read other views, and a big one is read by every node of a cluster, as any query is.
 - `ALTER VIEW … AS SELECT` is refused. Change a view's query with `CREATE OR REPLACE VIEW`.
 - `current_user` in a view, a function or a procedure is whoever reads or calls it, not who made it.
 - A name a table has is refused: a view can't take a table's name, and a table can't take a view's.
 - `ALTER VIEW … ALTER COLUMN` is refused for a view whose `*` lists the columns of the table it reads. Write its columns out with `CREATE OR REPLACE VIEW` instead.
 - A temporary view ends with its connection, and no other session sees it. Make it again on the next one.
 - Key facts, such as `ALTER VIEW … ADD PRIMARY KEY`, describe the rows for readers and tools. They are never
-  checked, so a row that breaks one is not refused. See [measures and key facts](/pondra/guides/measures/#key-facts-on-views).
+  checked, so a row that breaks one is not refused. See [measures and key facts](/pondra/sql/measures/#key-facts-on-views).
 
 ## Related
 
 - [CREATE MATERIALIZED VIEW](/pondra/sql/create-materialized-view/): the same query, with its rows kept up to date.
 - [Keep a view current](/pondra/guides/views/): a view that keeps its rows.
-- [Measures](/pondra/guides/measures/): measures in a view, by name and at any grain.
+- [Define a measure once](/pondra/guides/measures/): measures in a view, by name and at any grain.
 - [EXPLAIN](/pondra/sql/explain/): how a materialized view would be kept, before it is made.

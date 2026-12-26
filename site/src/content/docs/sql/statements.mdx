@@ -133,7 +133,7 @@ You can query it too, with an example of each statement: `SELECT * FROM pondra.s
 | `CREATE EXTERNAL TABLE` | a stored view of files (DataFusion's words) | [CREATE EXTERNAL TABLE](/pondra/sql/create-external-table/) |
 | `CREATE FUNCTION` | a function: SQL, or Python (LANGUAGE python) | [CREATE FUNCTION](/pondra/sql/create-function/) |
 | `CREATE IDENTITY PROVIDER` | an identity provider whose tokens sign users in (ADR-062) | [CREATE IDENTITY PROVIDER](/pondra/sql/create-identity-provider/) |
-| `CREATE INDEX` | an index, kept as it is written (nothing is built for it) | [CREATE INDEX, SEQUENCE and TYPE](/pondra/sql/create-index/) |
+| `CREATE INDEX` | an index, kept as it is written; each file written from then on carries what it builds (a Bloom filter for a column) | [CREATE INDEX, SEQUENCE and TYPE](/pondra/sql/create-index/) |
 | `CREATE OR ALTER …` | a table made or altered to the columns given, a view made anew | [CREATE TABLE](/pondra/sql/create-table/) |
 | `CREATE OR REPLACE EXTERNAL TABLE` | a stored view of files, in place of one of its name | [CREATE EXTERNAL TABLE](/pondra/sql/create-external-table/) |
 | `CREATE OR REPLACE FUNCTION` | a function, in place of one of its name | [CREATE FUNCTION](/pondra/sql/create-function/) |
@@ -183,4 +183,4 @@ You can query it too, with an example of each statement: `SELECT * FROM pondra.s
 
 - [What is not supported](/pondra/sql/not-supported/): what Pondra refuses, and what to write instead.
 - [Coming from Postgres or DuckDB](/pondra/sql/differences/): where the same query answers differently.
-- [Functions](/pondra/sql/functions/) and [data types](/pondra/sql/types/).
+- [SQL functions](/pondra/sql/functions/) and [data types](/pondra/sql/types/).

@@ -46,6 +46,8 @@ from layers import SOURCES  # (the crates' source folders, once: the root's, bas
 BIN = os.environ.get("PONDRA_BIN") or os.path.join(ROOT, "target", "release", "pondra")
 DOC_PORTS = {"http": 8080, "pg": 5432, "kafka": 9092, "flight": 8815}  # (what the docs say)
 PORTS = dict(DOC_PORTS)  # (where this run's node listens: --offset moves them, for runs side by side)
+MOVED = {}  # (a port the docs say -> the one it is in this run)
+NODE_PORTS = [*range(8081, 8100), 5486, 8816, 9450, 9486]  # (where the pages' own nodes listen: moved with them)
 RUN = {"sql", "python", "py", "js", "javascript", "bash", "sh", "shell"}
 BLOCK_SECS = 300  # (the longest a Python block may run)
 FETCH_REFUSES = {1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080}  # (ports Node's fetch won't call)
@@ -246,10 +248,13 @@ def js_env(work):
 
 def shifted(code):
     """The example as it runs here: the docs' ports moved by --offset."""
-    for name, port in DOC_PORTS.items():
-        if PORTS[name] != port:
-            code = re.sub(rf"(?<![\d]){port}(?![\d])", str(PORTS[name]), code)
-    return code
+    return re.sub(r"(?<!\d)\d{4}(?!\d)", lambda m: MOVED.get(m[0], m[0]), code)
+
+
+def as_said(out):
+    """What an example answered, with the ports the docs say (`shifted` undone)."""
+    back = {here: said for said, here in MOVED.items()}
+    return re.sub(r"(?<!\d)\d{4}(?!\d)", lambda m: back.get(m[0], m[0]), out)
 
 
 def start_node(work):
@@ -270,6 +275,17 @@ def stop_node(node):
         node.wait(timeout=20)
     except subprocess.TimeoutExpired:
         node.kill()
+
+
+def stop_left(work):
+    """What a page's examples started in its folder and left running, stopped: a failed example never reaches the one that
+    stops its nodes, and their ports would fail the next run. (Where there is no /proc, they stay.)"""
+    for pid in filter(str.isdigit, os.listdir("/proc") if os.path.isdir("/proc") else []):
+        try:
+            if (os.readlink(f"/proc/{pid}/cwd") + os.sep).startswith(os.path.realpath(work) + os.sep):
+                os.kill(int(pid), 9)
+        except OSError:
+            pass  # (gone already, or not ours)
 
 
 def cell(value):
@@ -307,7 +323,7 @@ def answered(way, out, want):
 # a write went (`seg`). The rest is as shown,
 # and `…` in what is shown stands for anything.
 VARIES = re.compile(r"\b\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d(?::?\d\d)?)?|\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b|\b[0-9a-f]{12,}\b|\b[0-9a-f]{8}…|\b\d{13,16}\b"
-                    r"|\b\d+(?:\.\d+)? ?[mµ]?s\b|\b0\.\d+\.\d+\b(?!\.)|(?:seg|rows_tiered|untiered_rows)['\"]: ?\d+")
+                    r"|\b\d+(?:\.\d+)? ?[mµ]?s\b|\b0\.\d+\.\d+\b(?!\.)|(?:seg|rows_tiered|untiered_rows)['\"]?: ?\d+")
 
 
 def shown_under(found, given, line, headings):
@@ -374,10 +390,9 @@ def differs(shown, out):
 def write_shown(path, unlike):
     """Each answer that isn't the page's, in the place of the one it shows (`at`: the line of its `text` fence)."""
     lines = open(path, encoding="utf-8").read().split("\n")
-    back = {str(PORTS[n]): str(p) for n, p in DOC_PORTS.items()}
     for at, out, _ in sorted(unlike, reverse=True):
         end = next(n for n in range(at, len(lines)) if lines[n].strip() == "```")
-        out = re.sub(r"(?<!\d)\d{4}(?!\d)", lambda m: back.get(m[0], m[0]), out.strip("\n"))
+        out = as_said(out.strip("\n"))
         margin = lines[end][:len(lines[end]) - 3]
         lines[at:end] = [(margin + line).rstrip() for line in out.split("\n")]
     open(path, "w", encoding="utf-8").write("\n".join(lines))
@@ -498,6 +513,7 @@ def check_page(path, verbose, way_label=None):
             py.stdin.close()
             py.wait(timeout=30)
         stop_node(node)
+        stop_left(work)
         shutil.rmtree(work, ignore_errors=True)
     return report
 
@@ -658,7 +674,7 @@ GENERATED = {  # name: (its page, the rows' query, the table's head, a row's cel
         lambda r: (f"{r['kind']} {r['letter']}".strip(), ", ".join(code_span(n) for n in r["names"].split("; "))),
     ),
     "about:options": (
-        os.path.join(DOCS, "guides", "measures.mdx"),
+        os.path.join(DOCS, "sql", "measures.mdx"),
         "SELECT option, holds, about, on, later FROM pondra.about_options ORDER BY later IS NOT NULL, option",
         ("Option", "Value", "Said of", "What it says"),
         lambda r: (code_span(r["option"]), r["holds"], r["on"], prose(r["about"] if r.get("later") is None else f"{r['about']}; refused by name until it {r['later']}")),
@@ -1281,6 +1297,7 @@ def main():
     a = ap.parse_args()
     for name in PORTS:
         PORTS[name] = DOC_PORTS[name] + a.offset
+    MOVED.update({str(port): str(port + a.offset) for port in [*DOC_PORTS.values(), *NODE_PORTS]})
     if PORTS["http"] in FETCH_REFUSES:
         sys.exit(f"--offset {a.offset} puts HTTP on {PORTS['http']}, a port Node's fetch refuses: pick another offset")
     if a.write_glossary:

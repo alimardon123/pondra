@@ -5,7 +5,7 @@
 
 use crate::branch::{Identity, BRANCH_ENV, IDENTITY};
 use crate::store::{json, Lake};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
 use std::collections::BTreeMap;
@@ -16,22 +16,80 @@ const STALE_MS: u64 = 120_000;
 
 pub(crate) fn record_key(n: u64) -> String { format!("dp/{n:010}") }
 
-/// The one rule for a database's environment: `asked` (the env an apply names) is bound by the first apply, and
-/// refused for another. `Ok(None)`: nothing to bind. Pure: `ask` checks it, `keep` binds it under the lock.
-pub(crate) fn bind(db: &str, have: Option<&Identity>, asked: Option<&str>, by: &str, now: u64) -> Result<Option<Identity>> {
-    let Some(asked) = asked else { return Ok(None) };
-    if let Some(env) = have.and_then(|h| h.env.as_deref()) {
-        if env.eq_ignore_ascii_case(asked) {
-            return Ok(None);
-        }
-        return Err(crate::codes::coded("42501", format!("permission denied: {db} is {env}'s database (its first apply named it), so an apply here can't name env => '{asked}': apply {asked} to its own database")));
+// (stored keys keep the old word, deploy: "dm" and "df" are the lake's format, and a rename must not move them)
+/// A migration a project has run: `dm/project/file`, whose value is the time it ran (a number, as before prints).
+pub(crate) fn migration_key(project: &str, file: &str) -> String { format!("dm/{project}/{file}") }
+
+/// A migration's print beside its key: its fingerprint as written (no values, no secrets), and whether `capture` recorded it.
+pub(crate) fn migration_print_key(project: &str, file: &str) -> String { format!("df/{project}/{file}") }
+
+/// What the lake keeps of a migration's print (`migration_print_key`): `captured` is set when `capture` recorded the file
+/// after the others, which the order rule must not count (it would refuse an earlier migration that is still to run).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub(crate) struct Print {
+    pub(crate) print: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) captured: bool,
+}
+
+/// A migration a project has run, by its file name (`ran`): when it ran, and its print. None for one that ran before prints
+/// were kept, which is never found edited or renamed (invariant 595).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Ran {
+    pub(crate) at_ms: u64,
+    pub(crate) print: Option<String>,
+    pub(crate) captured: bool,
+}
+
+/// Each migration a project has run, by file name, read as `plan` reads an apply's keys: the times (`dm/`) and the prints (`df/`).
+pub(crate) async fn ran(lake: &Lake, project: &str) -> Result<BTreeMap<String, Ran>> {
+    let times = lake.cat.scan_raw(&format!("dm/{project}/"), &format!("dm/{project}0")).await?;
+    let prints = lake.cat.scan_raw(&format!("df/{project}/"), &format!("df/{project}0")).await?;
+    let mut out = BTreeMap::new();
+    for (k, raw) in times {
+        let file = k[4 + project.len()..].to_string(); // (`dm/project/`: the file's name)
+        let at_ms: u64 = serde_json::from_slice(&raw)?;
+        let print: Option<Print> = match prints.get(&migration_print_key(project, &file)) {
+            Some(raw) => Some(serde_json::from_slice(raw)?),
+            None => None,
+        };
+        out.insert(file, Ran { at_ms, print: print.as_ref().map(|p| p.print.clone()), captured: print.is_some_and(|p| p.captured) });
     }
-    if have.is_some_and(|h| h.not.iter().any(|n| n.eq_ignore_ascii_case(asked))) {
+    Ok(out)
+}
+
+/// The one rule for a database's environment and project: `asked` (the env an apply names) is bound by the first apply,
+/// and refused for another; `project` (the first project that applies) is recorded when none is. An older release bound
+/// a branch's database as `dev`: a record with no project may rebind it to `branch`. `Ok(None)`: nothing to change.
+/// Pure: `ask` checks it, `keep` binds it under the lock.
+pub(crate) fn bind(db: &str, have: Option<&Identity>, asked: Option<&str>, project: Option<&str>, by: &str, now: u64) -> Result<Option<Identity>> {
+    let kept = have.and_then(|h| h.env.clone());
+    let unbound = have.is_none_or(|h| h.project.is_none());
+    let rebind = kept.as_deref() == Some("dev") && asked == Some(BRANCH_ENV) && unbound;
+    if let (Some(env), Some(asked)) = (kept.as_deref(), asked) {
+        if !env.eq_ignore_ascii_case(asked) && !rebind {
+            return Err(crate::codes::coded("42501", format!("permission denied: {db} is {env}'s database (its first apply named it), so an apply here can't name env => '{asked}': apply {asked} to its own database")));
+        }
+    }
+    if kept.is_none() && have.is_some_and(|h| h.not.iter().any(|n| asked.is_some_and(|a| n.eq_ignore_ascii_case(a)))) {
+        let asked = asked.unwrap_or_default();
         return Err(crate::codes::coded("42501", format!("permission denied: {db} was cloned from {asked}'s database, so it is never {asked}: apply it as its own environment (a branch's is {BRANCH_ENV}), and {asked} to its own database")));
+    }
+    let env = match (kept, asked) {
+        (Some(_), _) if rebind => Some(BRANCH_ENV.to_string()),
+        (Some(env), _) => Some(env),
+        (None, asked) => asked.map(str::to_string),
+    };
+    let project = have.and_then(|h| h.project.clone()).or_else(|| project.map(str::to_string));
+    if env.is_none() && project.is_none() {
+        return Ok(None);
+    }
+    if have.is_some_and(|h| h.env == env && h.project == project) {
+        return Ok(None);
     }
     let id = have.map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), |h| h.id.clone());
     let not = have.map(|h| h.not.clone()).unwrap_or_default();
-    Ok(Some(Identity { id, env: Some(asked.to_string()), not, at_ms: now, by: by.into() }))
+    Ok(Some(Identity { id, env, not, project, at_ms: now, by: by.into() }))
 }
 
 /// A table as an apply left it: its folder, which a rename keeps, and each live column's stored name
@@ -126,6 +184,48 @@ struct Held {
     alive_ms: u64,
 }
 
+/// A migration's entry, as the caller sends it: its key, its print (none from an older node: `dm/` alone), `was` when the file is
+/// a rename of one that ran (the old name), and `captured` (`capture` recorded it).
+#[derive(Deserialize)]
+struct Entry {
+    migration: String,
+    #[serde(default)]
+    print: Option<String>,
+    #[serde(default)]
+    was: Option<String>,
+    #[serde(default)]
+    captured: bool,
+}
+
+/// Leader: a migration ran (or is recorded, a new database's or a rename's). Its key and print are written in this one commit,
+/// the print's key derived from the migration's here, never taken from the caller. A rename (`was`) moves both keys to the new
+/// name with the old one's time, and deletes the old keys in the same commit: the old name can't be run again.
+async fn migration(lake: &Lake, e: Entry, now: u64) -> Result<Value> {
+    let key = e.migration.clone();
+    let (project, file) = key[3..].split_once('/').context("a migration's key is dm/project/file")?;
+    let mut at = now;
+    let mut captured = e.captured;
+    let mut gone: Vec<String> = vec![];
+    if let Some(was) = e.was.as_deref() {
+        ensure!(!was.contains('/') && was != file, "migrations/{file} can only be renamed from another file's name");
+        let old = migration_key(project, was);
+        let old_print = migration_print_key(project, was);
+        if let Some(t) = lake.cat.get::<u64>(&old).await? {
+            (at, gone) = (t, vec![old]);
+        }
+        if let Some(p) = lake.cat.get::<Print>(&old_print).await? {
+            captured |= p.captured; // (a file `capture` recorded stays one: the order rule still doesn't count it)
+            gone.push(old_print);
+        }
+    }
+    let mut puts = vec![(key.clone(), json(&at))];
+    if let Some(print) = e.print {
+        puts.push((migration_print_key(project, file), json(&Print { print, captured })));
+    }
+    lake.cat.commit(puts, &gone).await?;
+    Ok(j!({"migration": key}))
+}
+
 /// Leader, under the lake's lock: an apply's entry. A claim (`claim`) takes the next number when
 /// the newest apply is still `after` and none is under way; else it writes the record, a
 /// migration done, or that the apply under way is alive. Its answer names the number `deploy`: nodes send
@@ -133,10 +233,10 @@ struct Held {
 pub async fn keep(lake: &Lake, claim: bool, after: u64, record: &[u8]) -> Result<Value> {
     let now = crate::log::now_ms();
     let v: Value = serde_json::from_slice(record)?;
-    if let Some(k) = v["migration"].as_str() {
-        ensure!(k.starts_with("dm/"), "not a migration's entry");
-        lake.cat.commit(vec![(k.to_string(), json(&now))], &[]).await?;
-        return Ok(j!({"migration": k}));
+    if v.get("migration").is_some() {
+        let e: Entry = serde_json::from_value(v)?;
+        ensure!(e.migration.starts_with("dm/"), "not a migration's entry");
+        return migration(lake, e, now).await;
     }
     let mut r: Record = serde_json::from_value(v)?;
     if r.status == "alive" {
@@ -157,7 +257,7 @@ pub async fn keep(lake: &Lake, claim: bool, after: u64, record: &[u8]) -> Result
     }
     ensure!(newest == after, "apply {newest} ran since that plan: plan again");
     let mut puts = vec![];
-    if let Some(id) = bind(&crate::ddl::lake_name(lake), lake.cat.get::<Identity>(IDENTITY).await?.as_ref(), r.env.as_deref(), &r.who, now)? {
+    if let Some(id) = bind(&crate::ddl::lake_name(lake), lake.cat.get::<Identity>(IDENTITY).await?.as_ref(), r.env.as_deref(), Some(&r.project), &r.who, now)? {
         puts.push((IDENTITY.into(), json(&id)));
     }
     for mut old in all.into_iter().filter(|r| r.status == "running") {
@@ -199,20 +299,20 @@ mod tests {
 
     #[test]
     fn what_a_database_is_binds_once() {
-        let bound = bind("sales", None, Some("prod"), "ann", 1).unwrap().unwrap();
-        assert!(bind("sales", Some(&bound), Some("prod"), "", 0).unwrap().is_none());
-        assert!(bind("sales", Some(&bound), Some("PROD"), "", 0).unwrap().is_none());
-        assert_eq!(crate::codes::of(&bind("sales", Some(&bound), Some("dev"), "", 0).err().expect("refused")), "42501");
-        assert!(bind("sales", Some(&bound), None, "", 0).unwrap().is_none());
+        let bound = bind("sales", None, Some("prod"), None, "ann", 1).unwrap().unwrap();
+        assert!(bind("sales", Some(&bound), Some("prod"), None, "", 0).unwrap().is_none());
+        assert!(bind("sales", Some(&bound), Some("PROD"), None, "", 0).unwrap().is_none());
+        assert_eq!(crate::codes::of(&bind("sales", Some(&bound), Some("dev"), None, "", 0).err().expect("refused")), "42501");
+        assert!(bind("sales", Some(&bound), None, None, "", 0).unwrap().is_none());
         // a clone never takes its base's environment, and is never its base's name; `dev` is a branch's own
         let clone = Identity::of_clone(Some(bound.clone()), "prod", "", 0);
         assert!(clone.not.iter().any(|n| n == "prod") && clone.env.is_none() && clone.id != bound.id);
-        assert_eq!(crate::codes::of(&bind("sales_copy", Some(&clone), Some("prod"), "", 0).err().expect("refused")), "42501");
-        let dev = bind("sales_copy", Some(&clone), Some("dev"), "", 0).unwrap().unwrap();
+        assert_eq!(crate::codes::of(&bind("sales_copy", Some(&clone), Some("prod"), None, "", 0).err().expect("refused")), "42501");
+        let dev = bind("sales_copy", Some(&clone), Some("branch"), Some("sales"), "", 0).unwrap().unwrap();
         // a branch of that one still binds dev
         let inner = Identity::of_clone(Some(dev), "add_discounts", "", 0);
-        assert!(bind("sales_copy", Some(&inner), Some("dev"), "", 0).unwrap().is_some());
-        assert_eq!(Identity::of_clone(None, "dev", "", 0).not, Vec::<String>::new(), "a base named dev adds nothing");
+        assert!(bind("sales_copy", Some(&inner), Some("branch"), None, "", 0).unwrap().is_some());
+        assert_eq!(Identity::of_clone(None, "branch", "", 0).not, Vec::<String>::new(), "a base named branch adds nothing");
     }
 
     /// An old record (no apply fields) still parses; a record with them keeps them and writes only what is set.

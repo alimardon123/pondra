@@ -1,71 +1,35 @@
 ---
-title: Keyed tables
-description: Tables with a PRIMARY KEY that keep one current row per key, and the merge, TTL and event-time options that go with them.
+title: How rows are kept by key
+description: Why the newest row of a key is quick to find and to change.
 ---
 
-import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+import { Aside } from '@astrojs/starlight/components';
 
-A table with a `PRIMARY KEY` keeps one current row per key. A plain `INSERT` of a key the table already
-holds is refused, as Postgres refuses it; to replace a key's row, upsert it. Use a keyed table for the
-latest state of things (users, devices, prices, counters). A table without a key is an **append
-table**: it keeps every row you write.
+A table with a `PRIMARY KEY` keeps one current row for each key. A write with a key the table already holds replaces
+that row, and the old version stays in the files until they are rewritten. A table without a key is an append table: it
+keeps every row you write. For the jobs, see [Give rows a key](/pondra/guides/keys/).
 
-## Make one, and replace a key
+## What a key does
+
+A plain `INSERT` of a key the table holds is refused, as in Postgres. An upsert (`INSERT OR REPLACE`, or `ON CONFLICT`)
+replaces the row instead. A key's columns can't be `NULL`.
 
 ```sql
--- One row per user, keyed by id
+-- Users, one current row for each id
 CREATE TABLE users (
-  id    BIGINT PRIMARY KEY,
-  name  VARCHAR,
-  plan  VARCHAR
+  id   BIGINT PRIMARY KEY,
+  name VARCHAR,
+  plan VARCHAR
 );
 
 INSERT INTO users VALUES
   (1, 'ann', 'free'),
   (2, 'bob', 'free');
-```
 
-A plain `INSERT` of key 1 again is refused, with the same words Postgres uses:
+-- Ann's new row replaces the old one under her key
+INSERT OR REPLACE INTO users VALUES (1, 'ann', 'pro');
 
-```text other
-ERROR:  duplicate key value violates unique constraint "users_pkey"
-DETAIL:  Key (id)=(1) already exists.
-```
-
-To replace the row, upsert it: `INSERT OR REPLACE` from SQL, or a client's `append`, which replaces a
-key's row too:
-
-<Tabs syncKey="lang">
-  <TabItem label="SQL">
-    ```sql
-    INSERT OR REPLACE INTO users VALUES (1, 'ann', 'pro');
-    ```
-  </TabItem>
-  <TabItem label="Python">
-    ```python
-    import pondra
-
-    # Connect to the node on this machine
-    db = pondra.connect("http://localhost:8080")
-
-    # Ann's row is replaced by the same key
-    db.append("users", [{"id": 1, "name": "ann", "plan": "pro"}])
-    ```
-  </TabItem>
-  <TabItem label="JavaScript">
-    ```js
-    import { connect } from "pondra";
-
-    // Connect to the node on this machine
-    const db = connect("http://localhost:8080");
-
-    // Ann's row is replaced by the same key
-    await db.append("users", [{ id: 1, name: "ann", plan: "pro" }]);
-    ```
-  </TabItem>
-</Tabs>
-
-```sql
+-- One row for each key
 SELECT * FROM users ORDER BY id;
 ```
 
@@ -78,150 +42,43 @@ SELECT * FROM users ORDER BY id;
 +----+------+------+
 ```
 
-Key 1 has one row, not two. A key's columns are `NOT NULL`: a row without its key is refused. To keep
-the row that is there instead of replacing it, or to add to it, use
-[`INSERT … ON CONFLICT`](/pondra/guides/change-rows/#add-a-row-or-change-the-one-that-is-there).
-
-
-## Add a key to a table with rows
-
-`ALTER TABLE t ADD PRIMARY KEY (column, …)` makes an append table keyed, as Postgres's adds a key, and as
-`pg_dump` and `pgbench -i` send it after loading the rows:
+A `DELETE` doesn't remove the row at once. It adds a delete marker for the key, and reads leave the key out. The
+marker's `_deleted` column is in [the system columns](/pondra/sql/system-tables/). An `UPDATE` that changes a key column
+moves the row to its new key in one commit. The key is checked when the whole statement is done, so
+`UPDATE users SET id = id + 1` can shift every key at once, where Postgres may refuse it row by row.
 
 ```sql
--- Accounts, with no key yet
-CREATE TABLE accounts (id BIGINT, owner VARCHAR, balance BIGINT);
-
-INSERT INTO accounts VALUES
-  (1, 'ann', 100),
-  (2, 'bob', 50);
-
--- Make id the key, now the rows are in
-ALTER TABLE accounts ADD PRIMARY KEY (id);
-```
-
-The rows must give each key once and leave no key column NULL: a key two rows give is refused with
-`23505` (`could not create unique index "accounts_pkey"`, naming the key), and a NULL with `23502`, and
-the table stays as it was. Then the table is written again under its key, in one commit, a set of rows at
-a time however big it is. It keeps everything else: its columns, defaults, checks, constraints, layout and
-options, its identity columns' numbering, its comments and tags, and its grants, indexes and the views that
-read it. A table read as of before the `ALTER` (`accounts AT (…)`) reads the rows as they were, while its
-past is kept. A write to the table while its rows are written again refuses the `ALTER` with `40001`:
-run it again. A table in a share, or one a materialized view or a task follows, is refused by name: take
-it out, add the key, and put it back.
-## Change and delete rows
-
-`UPDATE`, `DELETE` and `MERGE` work on keyed tables as on any table. A deleted key leaves a marker
-that hides its older rows. `SELECT *` leaves the marker's `_deleted` column out unless you name it.
-
-```sql
--- Bob leaves the table
+-- Bob leaves: his key gets a delete marker
 DELETE FROM users WHERE id = 2;
 
--- Ann moves to the team plan
-UPDATE users SET plan = 'team' WHERE id = 1;
+-- Ann's row moves from key 1 to key 10
+UPDATE users SET id = 10 WHERE id = 1;
 
--- The rows left
-SELECT * FROM users;
+-- The rows that are left
+SELECT id, name, plan FROM users ORDER BY id;
 ```
 
 ```text
 +----+------+------+
 | id | name | plan |
 +----+------+------+
-| 1  | ann  | team |
+| 10 | ann  | pro  |
 +----+------+------+
 ```
 
-An `UPDATE` that sets a key column moves the row to its new key: the old key is deleted and the new one
-written in one commit, and the row keeps its `_row_id` and `_created_at`. A new key another row holds is
-refused (`23505`), and so are two rows given one key. The key is checked once the statement is done, as
-the SQL standard says, so `UPDATE t SET id = id + 1` and a swap of two keys work in one statement where
-Postgres can refuse them row by row. A `MERGE`'s `UPDATE SET` and an `ON CONFLICT … DO UPDATE SET` of a
-key column move rows the same way.
+## Look one up
 
-```sql
--- Move ann's row from key 1 to key 10
-UPDATE users SET id = 10 WHERE id = 1;
+A lookup by key skips SQL planning. The node reads the log tail first, then the files newest first. In each file it
+reads one cached row group, because each file is sorted by key and has a Bloom filter on the key. A statement that is shaped like a key lookup takes the same path, such as a
+`WHERE id = 10` or a `DELETE` of one key. A condition on other stored columns, such as `plan = 'pro'`, can be answered from
+the table's columns in memory, for up to 2,000 rows found. Anything else is planned as any query is.
 
--- And back to key 1
-UPDATE users SET id = 1 WHERE id = 10;
+```bash
+curl -s localhost:8080/lookup/users/10
 ```
-
-[Change rows](/pondra/guides/change-rows/) covers `MERGE` and the change feed.
-
-## Look up one key
-
-A lookup by key skips SQL planning. It reads the log tail, then the files newest first, each narrowed
-to one cached row group that is sorted by key.
-
-<Tabs syncKey="lang">
-  <TabItem label="SQL">
-    ```sql
-    SELECT * FROM users WHERE id = 1;
-    ```
-  </TabItem>
-  <TabItem label="Python">
-    ```python
-    print(db.lookup("users", 1))
-    ```
-  </TabItem>
-  <TabItem label="JavaScript">
-    ```js
-    import { connect } from "pondra";
-
-    // Connect to the node on this machine
-    const db = connect("http://localhost:8080");
-
-    // The row with key 1
-    console.log(await db.lookup("users", 1));
-    ```
-  </TabItem>
-  <TabItem label="CLI">
-    ```bash
-    curl -s localhost:8080/lookup/users/1
-    ```
-  </TabItem>
-</Tabs>
-
-Each one returns key 1's row: `ann`, on the `team` plan. From `curl` it is JSON:
 
 ```text
-[{"id":1,"name":"ann","plan":"team"}]
-```
-
-An application's library may write the statement its own way: Django, Rails, Hibernate, SQLAlchemy and Prisma name the
-table before each column, add an alias, a cast or a `LIMIT`, or ask with `IN (1)`. All of these skip planning too, and so
-does an `UPDATE` or a `DELETE` of one key, a `SELECT … FOR UPDATE` of one, and the `SELECT 1` that asks whether a key is there:
-
-```sql
--- A lookup of one key, as a library may write it
-SELECT "users"."id", "users"."name"
-FROM "users"
-WHERE "users"."id" = 1
-LIMIT 21;
-
--- An update of one key
-UPDATE "users"
-SET "plan" = 'team'
-WHERE "users"."id" IN (1);
-
--- Is key 1 there?
-SELECT 1 AS one FROM "users" WHERE "users"."id" = 1 LIMIT 1;
-```
-
-A condition may ask more of the row its key finds: that a column is, or isn't, `NULL` or a value (`deleted_at IS NULL`,
-`plan <> 'free'`), or that a whole number is less, greater or `BETWEEN` two. So a write that takes the last one in stock only once
-is a lookup too:
-
-```sql
--- A product and its stock
-CREATE TABLE products (id INT PRIMARY KEY, stock INT);
-
-INSERT INTO products VALUES (1, 3);
-
--- Take one in stock, only if there is one
-UPDATE products SET stock = stock - 1 WHERE id = 1 AND stock >= 1;
+[{"id":10,"name":"ann","plan":"pro"}]
 ```
 
 Measured with 2 million keys on one 2-vCPU machine, with the load generator on the same machine:
@@ -232,204 +89,10 @@ Measured with 2 million keys on one 2-vCPU machine, with the load generator on t
 | On a read-only node, local disk | 0.14 ms | 35,600 a second (p99 6.4 ms) |
 | On a read-only node, Cloudflare R2 (500,000 keys) | 0.14 ms | 31,800 a second (p99 4.0 ms) |
 
-## Find rows by another column
-
-An application's other question is for a parent's rows: a customer's orders, a post's comments. There is no index to make for
-it. While the table's columns are held in memory, which a query of them does by itself, a condition on any stored column is answered
-from there and skips planning too:
-
-```sql
--- Ten team users, highest id first
-SELECT id, name
-FROM users
-WHERE plan = 'team'
-ORDER BY id DESC
-LIMIT 10;
-
--- How many are on the team plan
-SELECT count(*) FROM users WHERE plan = 'team';
-```
-
-It takes `=`, `IN`, `= ANY` and `IS [NOT] NULL` joined by `AND`, and beside one of these `<>`, or `<`, `>` and `BETWEEN` of whole
-numbers (the next page is `AND id < 900`), an `ORDER BY` of stored columns, `LIMIT` and `OFFSET`, up to 2,000 rows found. Anything else is planned as any query is, with the same answer.
-
-## Read a row with its parent's columns
-
-An order with its customer's name is two lookups by key, and is answered as two, with no planning:
-
-```sql
--- Customers, and the orders they place
-CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR);
-
--- Orders name their customer by id
-CREATE TABLE orders (
-  id       INT PRIMARY KEY,
-  customer INT,
-  total    DECIMAL(10, 2)
-);
-
-INSERT INTO customers VALUES (5, 'Ann');
-INSERT INTO orders VALUES (77, 5, 19.90);
-
--- Each order with its customer's name
-SELECT o.id, o.total, c.name
-FROM orders o
-JOIN customers c ON c.id = o.customer
-WHERE o.id = 77;
-```
-
-```text
-+----+-------+------+
-| id | total | name |
-+----+-------+------+
-| 77 | 19.90 | Ann  |
-+----+-------+------+
-```
-
-The first table's rows are found by its key or by another column, with an `ORDER BY` and a `LIMIT` of its columns. Each table joined
-after it, with `JOIN` or `LEFT JOIN`, is read by its whole key. A condition on a joined table, or any other join, is planned.
-
-## Add up numbers: merge tables
-
-Give a keyed table's columns `MERGE` and the rows for a key combine instead of replacing each
-other. Each column except the key takes `sum`, `count`, `min` or `max`, and `CREATE` refuses a table
-that leaves one out.
-
-```sql
--- Each user's total and count add up
-CREATE TABLE spend (
-  user  VARCHAR PRIMARY KEY,
-  total BIGINT MERGE sum,
-  n     BIGINT MERGE sum
-);
-
-INSERT INTO spend VALUES
-  ('ann', 5, 1),
-  ('bob', 3, 1);
-
--- A second purchase by ann
-INSERT INTO spend VALUES ('ann', 7, 1);
-
--- Each user's sums
-SELECT * FROM spend ORDER BY user;
-```
-
-```text
-+------+-------+---+
-| user | total | n |
-+------+-------+---+
-| ann  | 12    | 2 |
-| bob  | 3     | 1 |
-+------+-------+---+
-```
-
-A materialized view with `GROUP BY` is a merge table. It keeps one row of running totals per key,
-and any number of nodes can update it at once, with no shuffle between them.
-Its table is a merge table, so `UPDATE` and `DELETE` on it are refused (`0A000`). Change the view's source
-table instead: the view takes the change in, and adds it up.
-
-```sql
--- Clicks per user, with the totals kept as they arrive
-CREATE TABLE clicks (user VARCHAR, amount BIGINT);
-
--- A view that keeps the totals current
-CREATE MATERIALIZED VIEW per_user AS
-SELECT user, sum(amount) AS total, count(*) AS n
-FROM clicks
-GROUP BY user;
-
-INSERT INTO clicks VALUES
-  ('ann', 5),
-  ('bob', 3),
-  ('ann', 7);
-
--- The totals per user
-SELECT * FROM per_user ORDER BY user;
-```
-
-```text
-+------+-------+---+
-| user | total | n |
-+------+-------+---+
-| ann  | 12    | 2 |
-| bob  | 3     | 1 |
-+------+-------+---+
-```
-
-[Streaming](/pondra/guides/windows/) has the views that group by time windows.
-
-## Expire rows with a TTL
-
-`TTL column + INTERVAL '…'` hides rows whose timestamp column is older than that. A full
-compaction deletes them from the files.
-
-```sql
--- Sessions, with the time each was last seen
-CREATE TABLE sessions (
-  id   VARCHAR PRIMARY KEY,
-  seen TIMESTAMP,
-  who  VARCHAR
-)
--- Hidden an hour after they were seen
-TTL seen + INTERVAL '1 hour';
-
-INSERT INTO sessions VALUES
-  ('a', now(), 'ann'),
-  ('b', TIMESTAMP '2020-01-01 00:00:00', 'bob');
-
--- The sessions still shown
-SELECT id, who FROM sessions ORDER BY id;
-```
-
-```text
-+----+-----+
-| id | who |
-+----+-----+
-| a  | ann |
-+----+-----+
-```
-
-Change it later with `ALTER TABLE sessions TTL seen + INTERVAL '2 hours'`.
-
-## Keep the latest event, not the last to arrive
-
-By default the last row written for a key wins. With `SEQUENCE BY`, the row with the greatest value
-in that column wins, however late it arrives. This is what Flink calls deduplication by event time.
-
-```sql
--- The current reading per sensor, by event time
-CREATE TABLE readings (
-  sensor VARCHAR PRIMARY KEY,
-  ts     TIMESTAMP,
-  temp   DOUBLE
-) SEQUENCE BY ts;
-
-INSERT INTO readings VALUES ('s1', TIMESTAMP '2026-09-29 10:00:00', 20.0);
-
--- A late reading with an older time
-INSERT OR REPLACE INTO readings VALUES ('s1', TIMESTAMP '2026-09-29 09:00:00', 18.0);
-
--- The newest reading per sensor
-SELECT * FROM readings;
-```
-
-```text
-+--------+---------------------+------+
-| sensor | ts                  | temp |
-+--------+---------------------+------+
-| s1     | 2026-09-29T10:00:00 | 20.0 |
-+--------+---------------------+------+
-```
-
-The 09:00 row arrived last, but the 10:00 row is current. Reads, folds, compactions and deletes all
-follow the same rule. A read costs more: 200,000 keys spread over five generations of files and the
-log read in 0.14 s, where reading by arrival takes 0.03 s.
-
 ## How the files are kept
 
-A keyed table is a small log-structured merge tree. Each tiering round writes one new file with the
-newest version of every key it saw, and a read takes the newest version of each key across the files
-and the log tail:
+A keyed table is a small log-structured merge tree. Each tiering round writes one new file with the newest version of
+every key it saw. A read takes the newest version of each key across the files and the log tail:
 
 ```text
 newest   log tail    a=5
@@ -440,19 +103,20 @@ oldest   file 1      a=1   c=0   d=7
 a read   a=5   b=9   c=1   d=7
 ```
 
-Files are written sorted by key, with a Bloom filter on the key and small row groups, so a lookup
-opens one row group instead of a file.
+Once the newest 4 files are of similar size, that run is merged: going back while each older file is at most twice the
+size of what is newer. A table that has been quiet for 30 seconds merges its small newest files from 2 on, and a
+published one waits for 8 and merges them all. Delete markers stay, so a merged file still hides the older versions.
+Only when the run reaches the oldest file is the whole table rewritten. That is when deleted rows, and rows past their
+[time to live](/pondra/guides/expire/), disappear from the files. A table with one file and nothing newer in the log
+already has one row per key, so it reads like plain Parquet.
 
-Once the newest 4 files are of similar size, that run is merged: going back while each older
-file is at most twice the size of what is newer. A table that has been quiet for 30 seconds merges its
-small newest files from 2 on, and a published one waits for 8 and merges them all. Delete markers stay, so the merged file still hides
-the older versions. Only when the run reaches the oldest file is the whole table rewritten, and that
-is when deleted rows and rows past their TTL disappear. A table with one file and nothing newer in
-the log already has one row per key, so it reads like plain Parquet.
+A round costs what its new rows cost, not the table's size. On a table of 2 million keys with 60 rounds of updates, this
+writes 3 times less than rewriting the table every round: 17.9 MB against 53.4 MB for full rewrites. That was measured on
+an earlier version with `tools/keyed_bench.py`.
 
-The cost of a round follows the new rows, not the table's size. On a table of 2 million keys with 60
-rounds of updates, this writes 3 times less than rewriting the table every round. That was measured on
-an earlier version with `tools/keyed_bench.py`: 17.9 MB against 53.4 MB for full rewrites.
+With [`SEQUENCE BY`](/pondra/sql/create-table/#sequence-by), the newest row of a key is the one with the greatest value in
+that column, not the last one written. Reads, folds, compactions and deletes all follow that rule. It costs more to read:
+200,000 keys spread over five generations of files and the log read in 0.14 s, where reading by arrival takes 0.03 s.
 
 Three rounds of updating 1,000 keys leave three files and 1,000 rows:
 
@@ -492,19 +156,21 @@ SELECT count(*) AS keys, min(n) AS lowest FROM counters;
 +------+--------+
 ```
 
-```bash
-ls lake/data/counters | wc -l
-```
+How other engines read these files is in [the lake's format](/pondra/concepts/lake-format/#read-it-with-other-engines).
 
-```text
-3
-```
+## Totals by key
 
-## Partition and cluster a keyed table
+A merge table combines the rows that share a key, instead of replacing them. Each column that isn't in the key names how
+its values combine: `sum`, `count`, `min` or `max`. A materialized view with `GROUP BY` is a merge table too. It keeps one
+row of running totals per key, and any number of nodes can update it at once, with no shuffle between them. Because its
+rows combine as they are read, a merge table takes no `UPDATE` or `DELETE` (`0A000`). Change the view's source table
+instead, and the view adds the change up. For the job, see [Give rows a key](/pondra/guides/keys/#add-up-numbers-by-key).
 
-A key goes together with `PARTITION BY` and `CLUSTER BY`. Each tiering round writes a file per
-partition, sorted by the cluster columns and then the key. A newer row for a key hides an older one
-in any partition, so a row that moves to another day still has one current version.
+## Partition a keyed table
+
+With `PARTITION BY` and `CLUSTER BY`, each tiering round writes a file per partition, sorted by the cluster columns and
+then by the key. A newer row for a key hides an older one in any partition. So a row that moves to another day still has
+one current version.
 
 ```sql
 -- Each visit has one row, keyed by id
@@ -538,33 +204,24 @@ SELECT id, page FROM visits ORDER BY id;
 +----+------+
 ```
 
-Row 1 moved from the 28th to the 29th and is still one row.
-
-## Other engines and keyed tables
-
-A plain keyed table (no `order_by`, no merge columns) publishes to Delta and Iceberg every tiering
-round. Its older versions and deletes are written as positions, so other engines see its rows as they
-are now. A keyed table with `order_by` or merge columns (`MERGE sum`, and a GROUP BY view's table) publishes
-only as one generation, which a full compaction makes. Other engines see it as of its last full compaction, which comes when 8 tiering rounds
-pile up. `CHECKPOINT` compacts a published keyed table so they see it as it is now.
+The syntax of each clause is in [CREATE TABLE](/pondra/sql/create-table/#partition-by), and the layout choices are in
+[Lay out tables](/pondra/guides/layout/).
 
 <Aside type="caution">
-- A change (`UPDATE`, `DELETE`, `MERGE`) to a table is refused while a view follows it that can't take
-  a row back: one that emits windows, sessions or matches once, a view that pairs two streams' rows, or
-  a streaming task. Other views follow the change
+- A change (`UPDATE`, `DELETE`, `MERGE`) to a table is refused while a view follows it that can't take a row back, such as
+  one that emits windows once or a streaming task. Other views follow the change
   ([Views follow](/pondra/concepts/views/#when-rows-change)).
-- An `ASOF JOIN` looks up a table's rows. A keyed table keeps only its latest row per key, so the
-  join gives the latest row, not the one from that moment. Keep a table's history as an append table.
-- A plain keyed table takes other engines' writes through the Iceberg REST catalog as upserts and deletes
-  (see [Other engines](/pondra/guides/other-engines/)). A keyed table with `order_by` or merge columns
-  refuses them by name.
-- Pondra's own reads of a keyed table don't prune by partition yet: a newer row in another partition
-  may hide an older one. Outside engines reading the compacted table do prune.
+- An [`ASOF JOIN`](/pondra/sql/join/#asof-join) looks up a table's rows. A keyed table keeps only its latest row per key, so
+  the join gives the latest row, not the one from that moment. Keep a table's history as an append table.
+- Pondra's own reads of a keyed table don't prune by partition yet. A newer row in another partition may hide an older
+  one. Outside engines that read the compacted table do prune.
 </Aside>
 
-## Design notes
+## Related
 
-[ADR-006](https://github.com/alimardon123/pondra/blob/main/docs/adr-006-serving-and-lsm.md) explains
-the merge tree and the serving reads.
-[ADR-021](https://github.com/alimardon123/pondra/blob/main/docs/adr-021-fewer-objects-and-streams.md)
-covers keys with `PARTITION BY` and `CLUSTER BY`.
+- [Give rows a key](/pondra/guides/keys/): the jobs: make, replace, look up, keep the latest and add up.
+- [Let old rows expire](/pondra/guides/expire/): a time to live for a keyed table.
+- [CREATE TABLE](/pondra/sql/create-table/): `PRIMARY KEY`, `SEQUENCE BY`, `TTL` and `MERGE` as clauses.
+- Design notes: [ADR-006](https://github.com/alimardon123/pondra/blob/main/docs/adr-006-serving-and-lsm.md) explains the merge
+  tree and the serving reads, and [ADR-021](https://github.com/alimardon123/pondra/blob/main/docs/adr-021-fewer-objects-and-streams.md)
+  covers keys with `PARTITION BY` and `CLUSTER BY`.

@@ -1,24 +1,27 @@
 ---
 title: Single sign-on
-description: Let people sign in with the company's account (Okta, Entra ID, Google, Keycloak, Auth0) in the console, on the command line, and from every driver and client, with IT's groups as roles.
+description: Let people sign in with your company's accounts.
 ---
 
-import { Tabs, TabItem, Aside, Steps } from '@astrojs/starlight/components';
+import { Aside } from '@astrojs/starlight/components';
 
-Single sign-on lets people use their company account instead of a password you hand out. You add the
-company's identity provider once, and every door accepts its tokens. That covers the console, `pondra login`,
-the Python and JavaScript clients, Postgres drivers and psql 18, Kafka, Arrow Flight and MCP. When someone
-leaves the company, IT turns their account off and they can't get in.
+Single sign-on lets people use their company account instead of a password you hand out. You add the company's
+identity provider once, and every door of the node accepts its tokens: the console, `pondra login`, the Python and
+JavaScript clients, Postgres drivers, Kafka, Arrow Flight and MCP. When someone leaves the company, IT turns their
+account off, and they can't get in.
 
-Any provider that speaks OpenID Connect works. This page shows Okta, Entra ID, Google and Keycloak.
+Any provider that speaks OpenID Connect works. The examples use Okta, and the provider sections below cover Entra ID,
+Google, Keycloak and Auth0.
+
+**When to use it:** a company wants its staff to sign in with their own accounts, and not with passwords from you.
 
 ## Add your provider
 
-First register Pondra as an application at your provider (see [your provider's setup](#your-providers-setup)).
-That gives you an issuer, a client ID and usually a client secret. Then a superuser adds the provider:
+Register Pondra as an application at your provider first. That gives you an issuer, a client ID and usually a client
+secret. Then a superuser adds the provider, with the secret kept in the lake:
 
 ```sql norun
--- Okta's client secret, kept as a secret
+-- Okta's client secret, kept as a secret of the lake
 CREATE SECRET okta_client (TYPE generic, CLIENT_SECRET 'the-client-secret');
 
 -- Okta as the sign-in provider
@@ -32,89 +35,124 @@ CREATE IDENTITY PROVIDER okta (
 );
 ```
 
-The node asks the issuer for its signing keys right away, so a mistyped issuer is refused now rather than at
-everyone's sign-in. The client secret stays sealed in its [secret](/pondra/guides/security/#secrets), never in
-the provider. Every option is listed in [CREATE IDENTITY PROVIDER](/pondra/sql/create-identity-provider/).
+The node asks the issuer for its signing keys as the statement runs, so a mistyped issuer is refused at once, not at
+everyone's sign-in. The client secret stays sealed in its [secret](/pondra/guides/secrets/), never in the provider.
+Every option is in [CREATE IDENTITY PROVIDER](/pondra/sql/create-identity-provider/).
 
 <Aside type="caution" title="After this, everyone signs in">
-A lake with an identity provider is a lake people sign in to. If the node had no tokens, it answers no one
-unsigned from then on. Keep an admin token, or make one with `pondra token --dir LAKE`, so you can still get in
-as an administrator.
+A lake with an identity provider is a lake people sign in to. If the node had no tokens, it answers no one unsigned
+from then on. Keep an admin token, or make one with `pondra token --dir LAKE`, so you can still get in as an
+administrator.
 </Aside>
 
-Change a provider with `CREATE OR REPLACE IDENTITY PROVIDER`; `ALTER` is refused. `DROP IDENTITY PROVIDER okta`
-ends every session it made at once.
+To change a provider, write `CREATE OR REPLACE IDENTITY PROVIDER` with every option again. Dropping one ends every
+session it made.
+
+Each provider needs Pondra registered as an app there. What each one needs:
+
+### Okta
+
+- Make an OIDC web application, with your console's address plus `/sso/callback` as its sign-in redirect URI.
+- Use a custom authorization server, such as `default`: its issuer is `https://acme.okta.com/oauth2/default`. The org
+  server's tokens are only for Okta's own APIs. Put its audience (`api://default`) in `AUDIENCE`.
+- For groups as roles, add a `groups` claim to the server's tokens, and say `ROLES_CLAIM 'groups'`.
+- For psql 18, add a native application with the device authorization grant, and use its client ID as psql's
+  `oauth_client_id`.
+
+### Entra ID
+
+- The issuer is `https://login.microsoftonline.com/<tenant-id>/v2.0`. Set `requestedAccessTokenVersion` to `2` in the
+  manifest, and under *Expose an API* add a scope to `SCOPES`: `SCOPES 'openid profile email api://<client-id>/pondra'`.
+- Entra names the user in `preferred_username`, and in `email` only when you add it as an optional claim: say
+  `USER_CLAIM 'preferred_username'`. App roles arrive in the `roles` claim: `ROLES_CLAIM 'roles'`. The `groups` claim
+  holds group IDs, not names.
+- For psql 18, turn on *Allow public client flows* and use the same client ID.
+
+### Google
+
+- Make a Web application OAuth client, with `/sso/callback` as an authorized redirect URI. Put its client secret in a
+  secret, and name it in `SECRET`.
+- The issuer is `https://accounts.google.com`. Keep `USERS 'listed'`, because anyone with a Google account could
+  otherwise sign in.
+- The console and `pondra login` work. Google's access tokens aren't JWTs, so they are refused by name. A driver sends
+  a Google ID token instead, and psql 18's device flow can't sign in through Google.
+
+### Keycloak
+
+- In your realm, make a confidential OpenID Connect client, `pondra`, with *Standard flow* on and `/sso/callback` as a
+  valid redirect URI.
+- The issuer is `https://sso.acme.com/realms/acme`. Add an **Audience** mapper, such as `api://pondra`, and list that
+  audience in `AUDIENCE`.
+- Keycloak keeps a realm's roles at `realm_access.roles`: say `ROLES_CLAIM 'realm_access.roles'`.
+- For psql 18, make a public client, `pondra-cli`, with the device authorization grant on and the same Audience mapper.
+- Tested against Keycloak 26.8.
+
+### Auth0
+
+- The audience is the API's identifier. Custom claims are named by their URL: `ROLES_CLAIM 'https://acme.com/roles'`.
 
 ## Who may sign in
 
-By default (`USERS 'listed'`) only the people you make a user for may sign in, each with that user's own grants.
-The user's name is what the token's `email` claim says, in lower case. Such a user has no password:
+By default (`USERS 'listed'`), only the people you make a user for may sign in, each with that user's own grants. The
+user's name is the token's `email` claim in lower case. Such a user has no password.
 
-```sql norun
--- A user for ana@acme.com
+```sql
+-- A schema for the sales tables
+CREATE SCHEMA sales;
+
+-- A user for ana@acme.com, with no password
 CREATE USER "ana@acme.com";
 
--- The user may read the sales schema
-GRANT SELECT ON sales TO "ana@acme.com";
+-- Ana may read the sales schema
+GRANT SELECT ON SCHEMA sales TO "ana@acme.com";
 ```
 
-To let anyone the provider vouches for in, say `USERS 'any'`. Such a person gets `public`'s grants and the
-roles their token claims, and no user is made for them. `ROLES_CLAIM` names the claim holding IT's groups. Each
-value that names a role here makes the person a member of that role for that sign-in, and other values are
+To let in anyone the provider vouches for, set `USERS 'any'` on the provider. Such a person gets `public`'s grants
+and the roles their token claims, and no user is made for them. `ROLES_CLAIM` names the claim that holds IT's groups.
+Each value that names a role here makes the person a member of that role for that sign-in, and other values are
 ignored. So IT decides who is in which group, and you grant to the roles:
 
-```sql norun
--- A role that reads the sales tables
+```sql
+-- The group that IT names in the groups claim, as a role
 CREATE ROLE analysts;
 
--- The role reads every table of sales
+-- Members of analysts read every table of sales
 GRANT SELECT ON ALL TABLES IN SCHEMA sales TO analysts;
-
--- Okta again, with the groups claim as the roles
-CREATE OR REPLACE IDENTITY PROVIDER okta (
-  ISSUER 'https://acme.okta.com/oauth2/default',
-  CLIENT_ID '0oa1b2c3d4',
-  SECRET 'okta_client',
-  AUDIENCE ('api://default'),
-  ROLES_CLAIM 'groups',
-  USERS 'any',
-  LABEL 'Okta'
-);
 ```
 
 <Aside type="caution" title="'any' is for your company's own provider">
-Use `USERS 'any'` only with a provider that holds just your company's accounts. At a provider anyone may sign up
-to (Google's `accounts.google.com`, a public Auth0 tenant), every account there would get in. Use `'listed'`
+Use `USERS 'any'` only with a provider that holds only your company's accounts. At a provider anyone may sign up to,
+such as Google's `accounts.google.com` or a public Auth0 tenant, every account there would get in. Use `'listed'`
 there.
 </Aside>
 
-A token signs someone in only when it is signed by one of the provider's keys, its `iss` is exactly the issuer,
-its `aud` is the `CLIENT_ID` or one of the `AUDIENCE`s, it hasn't expired, and its `email` is verified.
-`USER_CLAIM` picks another claim to name the user, such as `preferred_username`. You may add several providers,
-for example one for people and one for services, or two companies'. The first one, by name, that signs a token's
-user in is the one used.
+`USER_CLAIM` names another claim for the user's name, such as `preferred_username`. You may add several providers, for
+example one for people and one for services, or one for each of two companies. The first one, by name, that signs a
+token's user in is the one used.
 
-## Signing in, door by door
+## The console
 
-### The console
+The console's sign-in dialog shows a button for each provider, labelled "Sign in with Okta" (its `LABEL`). The browser
+goes to the provider and comes back to the console, signed in for `PONDRA_SESSION_HOURS` hours (12 by default).
 
-The console's sign-in dialog shows a button for each provider, "Sign in with Okta" (its `LABEL`). The browser goes
-to the provider and comes back to the console, signed in for `PONDRA_SESSION_HOURS` (12). Register this redirect
-URI at the provider: the address people open the console at, plus `/sso/callback`. For example,
+Register this redirect URI at the provider: the address people open the console at, plus `/sso/callback`. For example,
 `https://pondra.acme.com/sso/callback`, or `https://pondra.acme.com/db/sales/sso/callback` for one database of a
 [folder of lakes](/pondra/guides/server/).
 
-Behind a load balancer, list it in `PONDRA_TRUSTED_PROXIES`, so the node builds the redirect URI from the
-address the browser used.
+Behind a load balancer, list it in
+[`PONDRA_TRUSTED_PROXIES`](/pondra/reference/environment/), so the node builds the redirect URI from the address the
+browser used.
 
-### The command line and the clients
+## Clients and drivers
 
-`pondra login` opens the browser to the provider. Once you are signed in there, the node's page asks you to continue
-to the command line (so a link someone else made can't sign them in as you), and the session is kept in
-`~/.pondra/login.json`:
+### The command line
+
+`pondra login` opens the browser to the provider. Once you are signed in there, the node's page asks you to continue to
+the command line, so a link someone else made can't sign you in as yourself. The session is kept in
+`~/.pondra/login.json`. When the lake has several providers, name one with `--provider`.
 
 ```bash norun
-# Sign in to the lake
+# Sign in to the lake through its provider
 pondra login https://pondra.acme.com
 
 # Name the provider when the lake has several
@@ -126,49 +164,37 @@ signed in to https://pondra.acme.com (ana@acme.com, read)
 ```
 
 Then `pondra run`, the [project commands](/pondra/guides/projects/), and the Python and JavaScript clients use that
-session for that server when you give them no token:
+session for that server when you give them no token.
+
+### Python and JavaScript
 
 ```python norun
 import pondra
 
 # The session that pondra login kept
 db = pondra.connect("https://pondra.acme.com")
-```
 
-A program that has a provider's token of its own sends it as a bearer token, through any client or plain HTTP:
-
-```python norun
+# A program that has a provider's token of its own sends it as a bearer token
 db = pondra.connect("https://pondra.acme.com", token=access_token)
 ```
 
 ### Postgres drivers
 
-By default a Postgres driver sends the provider's token as the password, with the user's name. This works with
-every driver and BI tool, as on Azure's and AWS's Postgres:
+By default, a Postgres driver sends the provider's token as the password, with the user's name. Every driver and BI tool
+accepts that, as on Azure's and AWS's Postgres:
 
 ```bash norun
+# The token as the password, with the user's name
 PGPASSWORD="$ACCESS_TOKEN" psql \
   "host=pondra.acme.com user=ana@acme.com dbname=lake sslmode=require"
 ```
 
-A token is longer than some tools allow in their password box. psql 18 can fetch a token itself instead. Say
-`POSTGRES 'oauth'` on the provider, and register a public client at the provider that may use the device
-authorization grant (psql's client ID, below `pondra-cli`):
-
-```sql norun
--- Okta, also for the Postgres door
-CREATE OR REPLACE IDENTITY PROVIDER okta (
-  ISSUER 'https://acme.okta.com/oauth2/default',
-  CLIENT_ID '0oa1b2c3d4',
-  SECRET 'okta_client',
-  AUDIENCE ('api://default'),
-  ROLES_CLAIM 'groups',
-  LABEL 'Okta',
-  POSTGRES 'oauth'
-);
-```
+A token is longer than some tools allow in their password box. psql 18 can fetch a token itself instead. Register a
+public client, `pondra-cli`, that may use the device authorization grant. Then say `POSTGRES 'oauth'` on the provider,
+with `CREATE OR REPLACE IDENTITY PROVIDER` and every option again.
 
 ```bash norun
+# psql asks the provider for a code, and waits for the sign-in
 psql "host=pondra.acme.com user=ana@acme.com dbname=lake sslmode=require \
 oauth_issuer=https://acme.okta.com/oauth2/default oauth_client_id=pondra-cli"
 ```
@@ -177,100 +203,48 @@ oauth_issuer=https://acme.okta.com/oauth2/default oauth_client_id=pondra-cli"
 Visit https://acme.okta.com/activate and enter the code: BCDF-GHJK
 ```
 
-You open that address, enter the code and sign in, and psql connects. With `POSTGRES 'oauth'`, a user with no
-password signs in only through OAuth (Postgres 18's `OAUTHBEARER`), so their other drivers need libpq 18 with
-OAuth too. An older driver is refused with a message saying so. Leave the default when people's tools are
-older. A user with a password still signs in with it.
+You open that address, enter the code and sign in, and psql connects. A user with no password signs in only through
+OAuth, so their other drivers need libpq 18 with OAuth too. An older driver is refused with a message that says so.
+Leave the default when people's tools are older. A user with a password still signs in with it. The option is in
+[CREATE IDENTITY PROVIDER](/pondra/sql/create-identity-provider/#postgres-sign-in).
 
-### Kafka, Flight and MCP
+### Kafka, Arrow Flight and MCP
 
 - **Kafka** clients use SASL `OAUTHBEARER`, and fetch tokens from the provider themselves (librdkafka's
   `sasl.oauthbearer.method=oidc`). `PLAIN` takes a user's name and a token as its password. See
   [Kafka's protocol](/pondra/reference/kafka-protocol/).
-- **Arrow Flight** and ADBC send a bearer token, or the user's name and a token as the password in their
-  handshake.
+- **Arrow Flight** and ADBC send a bearer token, or the user's name and a token as the password in their handshake.
 - **MCP** clients find the provider at `GET /.well-known/oauth-protected-resource` and send a bearer token. See
   [agents](/pondra/guides/agents/).
 
-## Your provider's setup
+## When it is refused
 
-<Tabs>
-  <TabItem label="Okta">
-    <Steps>
-    1. Make an **OIDC web application**. Its sign-in redirect URI is your console's address plus `/sso/callback`.
-       Keep its client ID and client secret.
-    2. Use a custom authorization server, such as `default`: its issuer is `https://acme.okta.com/oauth2/default`.
-       The org server's access tokens are only for Okta's own APIs.
-    3. Its audience (`api://default` for `default`) goes in `AUDIENCE`, so drivers' access tokens are taken.
-    4. For groups as roles, add a `groups` claim to the authorization server's ID and access tokens, and say
-       `ROLES_CLAIM 'groups'`.
-    5. For psql 18, add an **OIDC native application** with the Device Authorization grant. Its client ID is
-       psql's `oauth_client_id`.
-    </Steps>
-  </TabItem>
-  <TabItem label="Entra ID">
-    <Steps>
-    1. Register an application. Add a **Web** redirect URI (your console's address plus `/sso/callback`), and a
-       client secret under *Certificates & secrets*.
-    2. The issuer is `https://login.microsoftonline.com/<tenant-id>/v2.0`, and the client ID is the application
-       (client) ID.
-    3. Set `requestedAccessTokenVersion` to `2` in the manifest, so access tokens carry that issuer. Under
-       *Expose an API*, add a scope, and put it in the provider's `SCOPES`
-       (`SCOPES 'openid profile email api://<client-id>/pondra'`). Then the tokens psql and drivers get are for
-       Pondra and carry the client ID as their audience.
-    4. Entra's tokens name the user in `preferred_username`, and in `email` only when you add it as an optional
-       claim: say `USER_CLAIM 'preferred_username'`.
-    5. For roles, define **app roles** and assign them to groups. They arrive in the `roles` claim:
-       `ROLES_CLAIM 'roles'`. The `groups` claim holds groups' IDs, not their names.
-    6. For psql 18, turn on *Allow public client flows* (the device code flow), and use the same client ID.
-    </Steps>
-  </TabItem>
-  <TabItem label="Google">
-    <Steps>
-    1. Make an OAuth client of type **Web application**, with your console's address plus `/sso/callback` as an
-       authorized redirect URI. Google needs its client secret: put it in a secret and name it in `SECRET`.
-    2. The issuer is `https://accounts.google.com`.
-    3. Keep `USERS 'listed'`: anyone with a Google account could otherwise sign in.
-    </Steps>
-    The console and `pondra login` work. Google's access tokens aren't JWTs, so they are refused by name. A
-    driver sends a Google ID token for the client instead, and psql 18's device flow can't sign in through Google.
-  </TabItem>
-  <TabItem label="Keycloak">
-    <Steps>
-    1. In your realm, make a confidential OpenID Connect client, `pondra`, with *Standard flow* on and your
-       console's address plus `/sso/callback` as a valid redirect URI. Keep its client secret.
-    2. The issuer is `https://sso.acme.com/realms/acme`.
-    3. Add an **Audience** mapper to the client, so its access tokens carry an audience Pondra takes, such as
-       `api://pondra`, and list it in `AUDIENCE`.
-    4. Keycloak keeps a realm's roles at `realm_access.roles`: say `ROLES_CLAIM 'realm_access.roles'`.
-    5. For psql 18, make a public client, `pondra-cli`, with *OAuth 2.0 Device Authorization Grant* on and the same
-       Audience mapper.
-    </Steps>
-    Pondra's own checks run against Keycloak 26.8 (`tools/harness.py keycloak`).
-  </TabItem>
-</Tabs>
+A token signs someone in only when one of the provider's keys signed it, its `iss` is exactly the issuer, its `aud` is
+the `CLIENT_ID` or one of the `AUDIENCE`s, it hasn't expired, and its `email` is verified (with the default
+`USER_CLAIM 'email'`). Someone who isn't a user here is refused too, unless `USERS` is `'any'`. Every door says why. Each refusal goes to the [audit log](/pondra/guides/audit-log/), and the latest ones are
+one query away:
 
-For **Auth0**, the audience is the API's identifier, and custom claims are named by URL:
-`ROLES_CLAIM 'https://acme.com/roles'`.
-
-## When a sign-in is refused
-
-Every door says why a token was refused: it expired, it is for another audience or issuer, its email isn't
-verified, or it names someone who isn't a user here. Each refusal is in the [audit log](/pondra/guides/security/#the-audit-log):
-
-```sql norun
+```sql
 -- The refused sign-ins, latest first
 SELECT at, "user", door, message
 FROM pondra.audit
 WHERE outcome = 'refused'
-ORDER BY at DESC LIMIT 5;
+ORDER BY at DESC
+LIMIT 5;
 ```
 
-<Aside type="caution" title="What single sign-on doesn't do yet">
-- A provider whose tokens aren't JWTs (Google's access tokens, some providers' defaults) is refused by name. Send
-  its ID token, or set it to issue JWT access tokens.
-- The provider doesn't push users and groups to Pondra (SCIM). `USERS 'any'` with `ROLES_CLAIM` takes groups as
+## Good to know
+
+- A provider whose access tokens aren't JWTs (Google's, and some providers' defaults) is refused by name. Send its ID
+  token instead, or set the provider to issue JWT access tokens.
+- The provider doesn't push users and groups to Pondra (SCIM). `USERS 'any'` with `ROLES_CLAIM` takes the groups as
   they are at each sign-in instead.
 - A key the provider takes away stops signing people in within the hour, when the node fetches its keys again. A
   session made earlier lasts until it ends.
-</Aside>
+
+## Related
+
+- [CREATE IDENTITY PROVIDER](/pondra/sql/create-identity-provider/): every option, and how to change or drop a provider.
+- [Keep secrets](/pondra/guides/secrets/): where the provider's client secret is kept.
+- [Users, roles and grants](/pondra/guides/users/): the users and roles a sign-in is matched to.
+- [Read the audit log](/pondra/guides/audit-log/): every sign-in, and each refusal, with its reason.

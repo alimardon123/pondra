@@ -532,10 +532,14 @@ with the run's id at once, and the run goes on in the background.
 - `CREATE TASK` refuses a graph with two starts or a loop. A graph has one start, and its tasks run in
   order.
 - `DROP TASK` refuses a task that another task runs after (`2BP01`), and names it.
+- A tick that comes while the graph's last run still goes on waits for it to end. Of several that came, the latest runs.
+- A run's values are worked out once, as it starts. Every task in the run sees the same `$day`, through retries and a
+  failover, even when the run crosses midnight.
+- `EXECUTE TASK` is refused while the last run it started is still going.
 
 ## Related
 
-- [Tasks](/pondra/guides/tasks/): the guide, with a graph run as a whole, and how a tick is kept once.
+- [Run tasks on a schedule](/pondra/guides/tasks/): the guide, with a graph run as a whole, and how a tick is kept once.
 - [CREATE PROCEDURE and CALL](/pondra/sql/create-procedure/): the job a task calls.
 - [DO and scripting](/pondra/sql/scripting/): the statements a task's body can use.
 - [Keep a view current](/pondra/guides/views/): often a view does the job of a task that follows a table.

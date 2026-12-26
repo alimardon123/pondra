@@ -1,0 +1,197 @@
+---
+title: Join by nearest time
+description: Match each row with the last one before it, such as a trade with its price.
+setup: |
+  DROP TABLE IF EXISTS trades;
+  DROP TABLE IF EXISTS quotes;
+  CREATE TABLE quotes (sym VARCHAR, ts TIMESTAMP, price DOUBLE, PRIMARY KEY (sym, ts));
+  INSERT INTO quotes VALUES
+    ('ABC', '2026-09-29 09:30:00', 10.0),
+    ('ABC', '2026-09-29 09:31:00', 11.0),
+    ('ABC', '2026-09-29 09:32:00', 12.0);
+  CREATE TABLE trades (id BIGINT, sym VARCHAR, ts TIMESTAMP, qty BIGINT);
+  INSERT INTO trades VALUES
+    (1, 'ABC', '2026-09-29 09:30:30', 5),
+    (2, 'ABC', '2026-09-29 09:31:45', 2),
+    (3, 'XYZ', '2026-09-29 09:31:45', 2)
+after:
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+An as-of join gives each row the nearest row of another table that came before it, by time. A trade gets the
+quote that was current when it was made, even though the quotes came in on their own schedule. Use it when two
+series are recorded at different moments, and each row needs the other's latest value.
+
+| You want | Use |
+|---|---|
+| the latest row before each row | [Price each trade with the quote before it](#price-each-trade-with-the-quote-before-it) |
+| rows matched only within one key | [Join within one key](#join-within-one-key) |
+| the next row after each row | [Match with the next quote instead](#match-with-the-next-quote-instead) |
+
+The examples start from the trades that were made, and the quotes for each symbol:
+
+```sql
+-- Every trade, in id order
+SELECT * FROM trades ORDER BY id;
+```
+
+```text
++----+-----+---------------------+-----+
+| id | sym | ts                  | qty |
++----+-----+---------------------+-----+
+| 1  | ABC | 2026-09-29T09:30:30 | 5   |
+| 2  | ABC | 2026-09-29T09:31:45 | 2   |
+| 3  | XYZ | 2026-09-29T09:31:45 | 2   |
++----+-----+---------------------+-----+
+```
+
+```sql
+-- Every quote, by symbol and time
+SELECT * FROM quotes ORDER BY sym, ts;
+```
+
+```text
++-----+---------------------+-------+
+| sym | ts                  | price |
++-----+---------------------+-------+
+| ABC | 2026-09-29T09:30:00 | 10.0  |
+| ABC | 2026-09-29T09:31:00 | 11.0  |
+| ABC | 2026-09-29T09:32:00 | 12.0  |
++-----+---------------------+-------+
+```
+
+<Connect />
+
+## Price each trade with the quote before it
+
+`MATCH_CONDITION` says which way the time is compared. `t.ts >= q.ts` takes the last quote at or before each trade.
+`ON` names the key that both rows must share:
+
+<Ways ours sql={`-- Each trade, with the latest quote at or before it
+SELECT t.id, t.qty, q.price
+FROM trades t
+ASOF JOIN quotes q
+  MATCH_CONDITION (t.ts >= q.ts)
+  ON t.sym = q.sym
+ORDER BY t.id`} python={`# Each trade, with the latest quote at or before it
+(
+    db.table("trades")
+    .join_asof(db.table("quotes"), on="ts", by="sym")
+    .select("id", "qty", "price")
+    .sort("id")
+    .show()
+)`} javascript={`// Each trade, with the latest quote at or before it
+console.log(
+  await db
+    .table("trades")
+    .joinAsof(db.table("quotes"), { on: "ts", by: "sym" })
+    .select("id", "qty", "price")
+    .sort("id")
+    .rows(),
+);`} />
+
+```text
++----+-----+-------+
+| id | qty | price |
++----+-----+-------+
+| 1  | 5   | 10.0  |
+| 2  | 2   | 11.0  |
+| 3  | 2   |       |
++----+-----+-------+
+```
+
+The third trade is for XYZ, which has no quotes, so its price is empty. [Keep the trades with no quote](#keep-the-trades-with-no-quote)
+covers that case.
+
+Put the join in a [materialized view](/pondra/guides/views/), and each new trade is priced as of its own time, even
+when its quote arrives after a newer one. A quote that arrives after a trade doesn't change that trade's price.
+
+## Join within one key
+
+`ON` is what keeps a trade to the quotes of its own symbol. Leave it out, and the latest quote of any symbol counts:
+
+```sql
+-- No key: the XYZ trade gets the latest ABC quote
+SELECT t.id, t.qty, q.price
+FROM trades t
+ASOF JOIN quotes q
+  MATCH_CONDITION (t.ts >= q.ts)
+ORDER BY t.id;
+```
+
+```text
++----+-----+-------+
+| id | qty | price |
++----+-----+-------+
+| 1  | 5   | 10.0  |
+| 2  | 2   | 11.0  |
+| 3  | 2   | 11.0  |
++----+-----+-------+
+```
+
+## Keep the trades with no quote
+
+With `MATCH_CONDITION`, a row with no earlier match is kept, and its columns from the other table are empty. This is
+the form the examples above use. Put the time in `ON` instead, with no `MATCH_CONDITION`, and the same join keeps
+only the rows that match:
+
+```sql
+-- The same join with the time in ON: the trades with no quote go
+SELECT t.id, t.qty, q.price
+FROM trades t
+ASOF JOIN quotes q
+  ON t.sym = q.sym AND t.ts >= q.ts
+ORDER BY t.id;
+```
+
+```text
++----+-----+-------+
+| id | qty | price |
++----+-----+-------+
+| 1  | 5   | 10.0  |
+| 2  | 2   | 11.0  |
++----+-----+-------+
+```
+
+## Match with the next quote instead
+
+Turn the comparison round to take the first quote at or after each trade: `t.ts <= q.ts`.
+
+```sql
+-- Each trade, with the first quote at or after it
+SELECT t.id, t.qty, q.price
+FROM trades t
+ASOF JOIN quotes q
+  MATCH_CONDITION (t.ts <= q.ts)
+  ON t.sym = q.sym
+ORDER BY t.id;
+```
+
+```text
++----+-----+-------+
+| id | qty | price |
++----+-----+-------+
+| 1  | 5   | 11.0  |
+| 2  | 2   | 12.0  |
+| 3  | 2   |       |
++----+-----+-------+
+```
+
+`>` and `<` take the quote strictly before or after, so a quote at the same moment as the trade is left out.
+
+## Good to know
+
+- With the time in `ON`, `ASOF LEFT JOIN` keeps the rows that have no match. `MATCH_CONDITION` always keeps them, so it is
+  written with `ASOF JOIN` alone.
+- A keyed table keeps only its latest row for each key. Join against quotes keyed by symbol alone, and a trade gets the
+  latest quote of the symbol, not the one of its own moment. Key the quotes by symbol and time, as above, to keep each one.
+- The join's rows come in no set order. Add an `ORDER BY` to the rows you show.
+
+## Related
+
+- [JOIN](/pondra/sql/join/#asof-join): every form of `ASOF JOIN`, with its options.
+- [Join two streams](/pondra/guides/stream-joins/): rows from two tables matched as they arrive, within a time window.
+- [Keep a view current](/pondra/guides/views/): the join as a materialized view, kept with each new row.
+- [Python's frames](/pondra/reference/frames/#joins): `join_asof`, with its `by` and `strategy` options.

@@ -251,7 +251,7 @@ mod os {
         let user = sudo_user().filter(|_| system).map(|(u, ..)| format!("User={u}\n")).unwrap_or_default();
         let text = format!(
             "# Made by `pondra server install` (ADR-041); `pondra server uninstall --name {name}` removes it.\n\
-             [Unit]\nDescription=Pondra node ({name})\nDocumentation=https://alimardon123.github.io/pondra/guides/deploy/\n\
+             [Unit]\nDescription=Pondra node ({name})\nDocumentation=https://alimardon123.github.io/pondra/guides/service/\n\
              After=network-online.target\nWants=network-online.target\n\n\
              [Service]\nExecStart={start}\n{user}Restart=always\nRestartSec=2\n\
              # (SIGTERM: a leader hands its term on at once; acknowledged writes are already durable)\n\

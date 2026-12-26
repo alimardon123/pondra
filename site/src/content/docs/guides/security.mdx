@@ -1,25 +1,22 @@
 ---
-title: Security
-description: Turn on read, write and admin tokens for every door, make users and roles with grants down to columns, hold them to quotas, keep an audit log, take TLS at every door, and keep secrets, code and the network in their place.
+title: Turn on sign-in and TLS
+description: A node that others can reach always asks who they are. Give each person and program a token.
 ---
 
-import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
-import Ways from '../../../components/Ways.astro';
+import { Aside } from '@astrojs/starlight/components';
 
-A node with no tokens lets everyone do everything, which is right for a lake on your laptop or on a
-private network. To share it, start the node with **tokens**. There are three, one for each role, and
-every door checks them: HTTP, the Python and JavaScript clients, Postgres, Kafka, Arrow Flight, MCP
-and the Iceberg REST catalog.
+A node on your own machine can run with no sign-in. A node that others reach must ask who they are at every door.
+This page turns sign-in on with tokens, makes the first admin, adds TLS, and shows what each door checks.
+
+**When to use it:** before a node listens beyond this machine, or before a second node joins it.
 
 <Aside type="caution" title="A node with no tokens is for this machine">
 A node with no tokens is open only on a loopback address (127.0.0.1, the default): there it is an
 administrator to every process on the machine. A node that listens beyond this machine is never open.
-With no token, its leader makes the lake's first user, `pondra`, before it serves anyone, and prints
-that user's token once at start; `pondra token --dir LAKE` makes another. A web page you visit
-**cannot** drive an open node or read its answers, because a browser's cross-site request, and a
-request whose host could have been rebound to the node, are refused. Only the node's own console page, opened from the node's
-own address, may drive it. To let another tool in, give the node a token. This holds only for an
-open node; with tokens on, a browser can't carry one cross-site, so the token check does the work.
+A web page you visit **cannot** drive an open node or read its answers, because a browser's cross-site request,
+and a request whose host could have been rebound to the node, are refused. Only the node's own console page,
+opened from the node's own address, may drive it. To let another tool in, give the node a token. This holds only
+for an open node; with tokens on, a browser can't carry one cross-site, so the token check does the work.
 </Aside>
 
 | Role | May |
@@ -31,12 +28,37 @@ open node; with tokens on, a browser can't carry one cross-site, so the token ch
 With tokens on, a request with no token or a wrong one is refused (`401`). Only `GET /stats`, a
 health check, stays open.
 
-## Turn tokens on
+## The first admin
 
-Make three random tokens and one key for secrets (below), and start a node with them in its
-environment. A token given as a flag would show in the process list, so use the environment. Every
-node of a cluster needs the same three. This page's node listens on 8086, with Postgres on 5486,
-Kafka on 9486 and Flight on 8816.
+A node that others can reach, started with no token, makes its first user before it serves anyone. That user is
+`pondra`, a superuser. The node prints its token once, at start, and keeps only a hash of it.
+
+The example listens on every address, for five seconds, only to show that message. A node that others reach
+gets tokens, as the next section shows.
+
+```bash
+# A node that others can reach, with no token: it makes its first user
+timeout 5 pondra serve first-lake --addr 0.0.0.0:8097 > first.log 2>&1 || true
+head -3 first.log
+```
+
+```text
+This lake now asks everyone to sign in: it is served on 0.0.0.0:8097 with no token.
+Its first user is pondra, a superuser. Its token (shown once, kept only as a hash):
+  pt_…
+```
+
+Keep that token somewhere safe. `pondra token --dir LAKE` makes another, for any user of the lake. It works on the
+lake's folder, not through a node, so whoever can write that folder can make a token for anyone. Protect the folder
+as you would the admin token.
+
+The rest of this page gives a node its own tokens, which is the better start: [Tokens](#tokens) shows how.
+
+## Tokens
+
+A token is a key for one role. Make three, and one key for secrets, then start a node that reads them from its
+environment. A token given as a flag would show in the process list, so use the environment. The examples use
+this node, which listens on 8086, with Postgres on 5486, Kafka on 9486 and Flight on 8816.
 
 ```bash
 # Make the tokens and the key, in a file
@@ -63,8 +85,8 @@ echo $! > secure.pid
 until curl -sf localhost:8086/stats > /dev/null; do sleep 0.3; done
 ```
 
-The rest of this page reads the tokens from that file. In your own code they come from wherever you
-keep secrets.
+The rest of this page reads the tokens from that file. In your own code they come from wherever you keep
+secrets. The admin makes a table, the writer adds a row, and the reader reads it:
 
 ```python
 import re
@@ -78,10 +100,8 @@ tokens = {
     )
 }
 
-# A connection for a role, or for a user by name
-def connect(role=None, user=None, password=None):
-    if user:  # a user signs in with its name and password
-        return pondra.connect("http://localhost:8086", user=user, password=password)
+# A connection that signs in with a role's token
+def connect(role):
     return pondra.connect("http://localhost:8086", token=tokens[role])
 
 # The admin makes a table, the writer adds a row, the reader reads it
@@ -94,121 +114,28 @@ connect("read").sql("SELECT * FROM notes").rows()
 [{'id': 1, 'body': 'first'}]
 ```
 
-## A token at every door
+<Aside type="caution">
+A token is the whole login, for everything: a read token reads every table. Give people [users](/pondra/guides/users/)
+with grants instead, and keep tokens for programs. To rotate a token, restart every node with the new values.
+</Aside>
 
-Each client sends the token its own way, and it means the same thing everywhere.
+## Check every way in
 
-<Tabs syncKey="lang">
-  <TabItem label="Python">
-    ```python
-    (
-        pondra.connect("http://localhost:8086", token=tokens["read"])
-        .sql("SELECT count(*) AS n FROM notes")
-        .rows()
-    )
-    ```
-  </TabItem>
-  <TabItem label="JavaScript">
-    ```js
-    import { readFileSync } from "node:fs";
-    import { connect } from "pondra";
+Each door takes the same tokens, and each sends them its own way. The table gives the way for each door. The
+reference page of each has its examples.
 
-    // The read token, from the file
-    const token = readFileSync("tokens.env", "utf8")
-      .match(/PONDRA_READ_TOKEN=(\S+)/)[1];
+| Door | Sign in with | A role that may not write |
+|---|---|---|
+| HTTP, and the console at `/` ([reference](/pondra/reference/http-requests/#roles)) | `Authorization: Bearer` with a token, or a user's name and password (Basic). `POST /login` gives a session | `403`. No token, or a wrong one, `401` |
+| Python and JavaScript ([Python](/pondra/reference/python/), [JavaScript](/pondra/reference/javascript/)) | `token=` in `connect()`, or `user=` and `password=` | the same error as HTTP |
+| Postgres, `--pg` ([reference](/pondra/reference/postgres/#connect)) | the user name `reader`, `writer` or `admin`, with that token as the password. Or a user and its password, by SCRAM-SHA-256 | refused, as over HTTP |
+| Kafka, `--kafka` ([reference](/pondra/reference/kafka-protocol/#tokens)) | SASL/PLAIN, with the role or user name and its token or password | a produce from `reader` fails with `TOPIC_AUTHORIZATION_FAILED` |
+| Arrow Flight, `--flight` ([reference](/pondra/reference/flight/#tokens)) | a handshake with basic authentication, or a `Bearer` header | `this token may not write` |
+| MCP, `POST /mcp` ([reference](/pondra/reference/mcp/#tokens)) | `Authorization: Bearer`. An [agent](/pondra/guides/agents/#choose-what-it-may-do) has the rights of its token | a `read` token can't write |
+| Iceberg REST ([reference](/pondra/reference/iceberg-rest/#tokens)) | `Authorization: Bearer`, PyIceberg's `token=`, or an `iceberg` secret for DuckDB | a write token can't make, rename or drop a table (`403`) |
 
-    // A connection with that token
-    const db = connect("http://localhost:8086", { token });
-
-    // Count the rows
-    console.log(await db.sql("SELECT count(*) AS n FROM notes"));
-    ```
-  </TabItem>
-  <TabItem label="psql">
-    Over Postgres the **user name** picks the role (`reader`, `writer` or `admin`) and the password is
-    that role's token.
-    ```bash
-    # Count the rows through the Postgres door, with the read token
-    . ./tokens.env
-    PGPASSWORD=$PONDRA_READ_TOKEN psql -h localhost -p 5486 -U reader \
-      -c "SELECT count(*) AS n FROM notes"
-    ```
-  </TabItem>
-</Tabs>
-
-```text
-+---+
-| n |
-+---+
-| 1 |
-+---+
-```
-
-**Arrow Flight** takes a handshake with the token as the password, as ADBC and pyarrow's
-`authenticate_basic_token` send it:
-
-```python
-import json
-import pyarrow.flight as flight
-
-# Connect to the Flight door, and sign in with the read token
-client = flight.FlightClient("grpc://localhost:8816")
-header = client.authenticate_basic_token("reader", tokens["read"])
-
-# Ask for the count as a ticket
-ticket = flight.Ticket(json.dumps({"sql": "SELECT count(*) AS n FROM notes"}).encode())
-
-# Read the answer
-client.do_get(ticket, flight.FlightCallOptions(headers=[header])).read_all().to_pylist()
-```
-
-```text
-[{'n': 1}]
-```
-
-**Kafka** takes SASL/PLAIN: the user name is the role and the password is its token. A reader that
-tries to produce is refused. This prints what each producer's delivery report said:
-
-```python
-import json
-from confluent_kafka import Producer
-
-def produce(user, token):
-    outcome = []
-
-    # A producer that signs in as the user
-    producer = Producer({
-        "bootstrap.servers": "localhost:9486",
-        "security.protocol": "SASL_PLAINTEXT",
-        "sasl.mechanisms": "PLAIN",
-        "sasl.username": user,
-        "sasl.password": token,
-    })
-    producer.produce(
-        "notes",
-        value=json.dumps({"id": 2, "body": "via kafka"}),
-        on_delivery=lambda error, message: outcome.append(error),
-    )
-    producer.flush(10)
-    return outcome[0]
-
-# The writer's message goes through, the reader's is refused
-produce("writer", tokens["write"]), produce("reader", tokens["read"])
-```
-
-```text
-(None, KafkaError{code=TOPIC_AUTHORIZATION_FAILED,val=29,str="Broker: Topic authorization failed"})
-```
-
-The writer's `None` is success. MCP takes the same `Authorization: Bearer` header, so an AI agent has the rights of its token ([AI agents](/pondra/guides/agents/)): give it a
-read token and it can look but not write. The Iceberg REST catalog takes the token as its `token`
-(PyIceberg) or an `iceberg` secret (DuckDB): see [other engines](/pondra/guides/other-engines/).
-`pondra run --url …` sends `PONDRA_TOKEN`. `pondra sql --dir`, beside a node with tokens, asks for the admin token
-(`PONDRA_ADMIN_TOKEN`), for a read too.
-
-## What each role is refused
-
-Try each role on each kind of statement:
+A user signs in at each door with its name and password. [Single sign-on](/pondra/guides/single-sign-on/) lets
+people sign in with a company account instead. To see the three roles at HTTP, and a request with no token:
 
 ```python
 import requests
@@ -242,7 +169,7 @@ for label, headers in [
 ```
 
 ```text
-read  SELECT count(*) AS n FROM notes               [{'n': 2}]
+read  SELECT count(*) AS n FROM notes               [{'n': 1}]
 read  INSERT INTO notes VALUES (3, 'from a reader') this token may not write: it needs a write token, or a user granted a write
 write INSERT INTO notes VALUES (3, 'from a writer') ok
 write CREATE TABLE more (id BIGINT)                 this token may not change the lake's tables, views, schemas, routines or users: it needs an admin token, or a superuser
@@ -251,525 +178,22 @@ no token    401
 wrong token 401
 ```
 
-## Code runs as its caller
-
-A Python function or procedure runs code on the node's machine, so **only an admin makes one**, and
-only an admin runs a `DO` block, which is code run once. A
-procedure then runs with the rights of whoever calls it, not of whoever wrote it: a reader can call a
-procedure that writes, and the write is refused.
-
-```python
-# Make the procedure, as the admin
-connect("admin").sql("""CREATE PROCEDURE add_note(text VARCHAR) LANGUAGE python AS $$
-    pondra.sql("INSERT INTO notes VALUES (100, $text)", text=text)
-    return "added"
-$$""")
-
-# Who may make a procedure, and who may call one
-print(attempt("write", "CREATE PROCEDURE sneaky() LANGUAGE python AS $$ return 1 $$"))
-print(attempt("read", "CALL add_note('by a reader')"))
-print(attempt("write", "CALL add_note('by a writer')"))
-```
-
-```text
-this token may not change the lake's tables, views, schemas, routines or users: it needs an admin token, or a superuser
-add_note: PondraError: 403: this token may not write: it needs a write token, or a user granted a write
-  line 2: pondra.sql("INSERT INTO notes VALUES (100, $text)", text=text)
-[{'add_note': 'added'}]
-```
-
-That makes a procedure a way to hand out a narrow power: a reader can't insert, but an admin can write
-a procedure and let readers call it. It can only do what its caller may. Functions have no connection
-back to the lake at all. See [functions and procedures](/pondra/guides/functions-and-procedures/).
-
-Since a procedure's code is the node's own, `--python` is guarded. A node without an admin token
-refuses it unless it listens on `127.0.0.1` (`pondra.connect("lake")` passes its own):
-
-```bash
-timeout 20 pondra serve open-lake --addr 0.0.0.0:8087 --python auto 2>&1 | head -1
-```
-
-```text
-Error: --python lets whoever makes a procedure run code on this machine: set --admin-token, or listen on 127.0.0.1
-```
-
-## Users, roles and grants
-
-Tokens are three keys shared by everyone with the same role. **Users** sign in as themselves and may
-do what they are granted, down to a table's columns. A superuser makes them in SQL; the admin token is
-one:
-
-```python
-# A table of salaries, with two rows
-admin = connect("admin")
-admin.sql("CREATE TABLE salaries (id BIGINT, name VARCHAR, pay DOUBLE)")
-admin.sql("INSERT INTO salaries VALUES (1, 'ann', 100.0), (2, 'bob', 120.0)")
-
-# A user with a password, and a role that reads some columns
-admin.sql("CREATE USER ann PASSWORD 'correct-horse-battery'")
-admin.sql("CREATE ROLE staff")
-admin.sql("GRANT SELECT (id, name) ON salaries TO staff")
-admin.sql("GRANT SELECT ON notes TO staff")
-admin.sql("GRANT staff TO ann")
-
-# Ann signs in, and reads the columns her role may see
-ann = connect(user="ann", password="correct-horse-battery")
-ann.sql("SELECT id, name FROM salaries ORDER BY id").rows()
-```
-
-```text
-[{'id': 1, 'name': 'ann'}, {'id': 2, 'name': 'bob'}]
-```
-
-A column or a write she isn't granted is refused, saying which, as Postgres says it (a column only
-where her statement names it: `*` tells her none of the others). A table she isn't granted reads as not found, as
-one that isn't there does. A filter on a column she may not read is refused too, since its answer would tell:
-
-```python
-def attempt_as(db, sql):
-    try:
-        # A query runs when its rows are asked for
-        getattr(db.sql(sql), "rows", list)()
-        return "ran"
-    except Exception as e:
-        # The message, without the HTTP status
-        return str(e).split(" (GRANT")[0].split(": ", 1)[1]
-
-# Ann's reads and writes, each checked
-print(attempt_as(ann, "SELECT * FROM salaries"))
-print(attempt_as(ann, "SELECT name FROM salaries WHERE pay > 110"))
-print(attempt_as(ann, "INSERT INTO notes VALUES (2, 'second')"))
-```
-
-```text
-permission denied: SELECT on salaries
-permission denied: SELECT (pay) on salaries
-permission denied: INSERT on notes
-```
-
-On a node with no tokens, the first user who signs in is a `SUPERUSER` (another is refused): from then on everyone signs in, and only
-a superuser can make more. If its password is lost, stop the node and run
-`pondra sql --dir LAKE "CREATE USER … PASSWORD '…' SUPERUSER"` on its lake.
-
-| Statement | Does |
-|---|---|
-| `CREATE USER u PASSWORD '…' [SUPERUSER]` | a user who signs in (a superuser may do everything, as the admin token) |
-| `CREATE ROLE r` | grants to give users together |
-| `ALTER USER u PASSWORD '…'`, `ALTER USER u SUPERUSER \| NOSUPERUSER` | a new password; superuser or not |
-| `DROP USER u`, `DROP ROLE r` | gone, at once on every node |
-| `GRANT SELECT [(a, b)] \| INSERT \| UPDATE \| DELETE \| ALL ON t TO r` | a table or view, or some of its columns |
-| `GRANT … ON SCHEMA s` or `ON ALL TABLES IN SCHEMA s` | every table of a schema, now and later |
-| `GRANT … ON ALL TABLES` | every table of the lake (and of the lakes attached to it) |
-| `GRANT SELECT ON t TO r WHERE condition` | some of a table's rows ([below](#a-grants-rows)) |
-| `GRANT USAGE ON SECRET s TO r` | queries may read the URLs its scope covers (below) |
-| `GRANT CLONE ON DATABASE d TO r`, `GRANT APPLY ON DATABASE d TO r` | make [branches](/pondra/guides/environments/#branches-and-environments-on-a-team) of it; [apply a project](/pondra/guides/projects/#protected-production) to it when it is protected |
-| `GRANT r TO u`, `REVOKE r FROM u`, `REVOKE … FROM r` | roles held, and grants taken back |
-| `GRANT … TO public` | every user |
-| `CREATE TOKEN t FOR USER u [EXPIRES IN '90 days']`, `DROP TOKEN t FOR u` | a token for a script or a service, shown once |
-| `SELECT * FROM pondra.users`, `pondra.grants` | who there is, and what each holds (a user sees its own) |
-
-A user signs in at every door: over HTTP with its name and password (Basic) or a token (`Bearer`);
-`POST /login` gives a **session**, a token the lake signs and any node checks, for 12 hours
-(`PONDRA_SESSION_HOURS`), which the console uses; Postgres clients sign in with SCRAM-SHA-256, as
-they do with Postgres (a user with only tokens gives one as its password); Kafka's SASL/PLAIN takes
-the name and password; Flight's handshake turns them into a session. A token sent as the password
-signs in its own user under any name, at every door, and the audit log names both (`a token signed
-in svc under the name anyone`); Postgres takes one where it asks for the password plainly, from a
-user with no password, since SCRAM can't carry a token. A token sent as the password never counts as
-a wrong guess, and a password has at least 8 characters and can't begin `pt_`, `ps_`, `pn_` or `pb_`, the forms of Pondra's tokens.
-A password is kept only as SCRAM's verifier and a token as its hash, so the catalog gives neither away. Ten wrong passwords for a
-user from one address within a minute lock that address out of that user until the minute ends (`429`). Behind a load
-balancer, name it in [`PONDRA_TRUSTED_PROXIES`](/pondra/reference/environment/), so each client is counted apart. An answer that goes on
-(`/watch`, a live query, Flight's follow stream, the commit stream) ends as soon as its sign-in may no longer
-have it, on every node: the user dropped, its grant revoked or its superuser taken away end it with that
-statement's commit, and its session or token running out ends it then. A Kafka connection and a Postgres
-connection are asked again at their next fetch or statement, which is refused.
-
-```python
-# A token for ann that expires in 30 days
-token = admin.sql("CREATE TOKEN nightly FOR USER ann EXPIRES IN '30 days'")["token"]
-
-# Read with the token
-(
-    pondra.connect("http://localhost:8086", token=token)
-    .sql("SELECT name FROM salaries ORDER BY id")
-    .rows()
-)
-```
-
-```text
-[{'name': 'ann'}, {'name': 'bob'}]
-```
-
-People may also sign in with the company's account instead of a password: add its identity provider
-(Okta, Entra ID, Google, Keycloak), and its tokens sign them in at every door. See
-[single sign-on](/pondra/guides/single-sign-on/).
-
-Once a user who signs in exists, a node with no tokens set refuses whoever doesn't sign in, too.
-Listings show a user what it may read: `information_schema.tables`, `pondra.tables`, the console's
-Data tree. A stream of a table's rows (Kafka, Flight's log, `/watch`, a key lookup, another engine
-through the Iceberg catalog) needs every column of it. SELECT on all of a materialized view also shows
-the rows its expectations left out, every column of each, in
-[`pondra.rejects`](/pondra/sql/system-tables/#flows-and-checks): a view of
-`CHECK (region = 'EU') ON VIOLATION DROP ROW` shows its readers every non-EU row too.
-
-### A grant's rows
-
-A grant may hold some of a table's rows only: those where its condition holds. Postgres keeps such a filter
-as a policy on the table; here it is the grant's, so one statement says who reads what:
-
-```python
-# A regional table, and two grants that filter its rows
-admin.sql("CREATE TABLE regional (id BIGINT, region VARCHAR, owner VARCHAR)")
-admin.sql(
-    "INSERT INTO regional VALUES (1, 'eu', 'bob'), (2, 'us', 'ann'), (3, 'us', 'bob')"
-)
-admin.sql("GRANT SELECT ON regional TO staff WHERE region = 'eu'")
-admin.sql("GRANT SELECT ON regional TO staff WHERE owner = current_user")
-
-# Ann's rows, before and after a revoke
-print(ann.sql("SELECT id FROM regional ORDER BY id").rows())
-admin.sql("REVOKE SELECT ON regional FROM staff WHERE region = 'eu'")
-print(ann.sql("SELECT id FROM regional ORDER BY id").rows())
-```
-
-```text
-[{'id': 1}, {'id': 2}]
-[{'id': 2}]
-```
-
-- The condition reads its own row only: the table's columns, literals, immutable functions, `current_user`
-  (or `current_role`, `session_user`), which is whoever reads, and `current_roles()`, the reader's roles, direct
-  and inherited, as an array of their names. One grant then serves every group:
-  `GRANT SELECT ON docs TO staff WHERE array_has_any(groups, current_roles())`, or `'finance' = ANY(current_roles())`
-  for one; a role granted or taken away counts at the reader's next statement. No subquery, aggregate, window, parameter or function
-  that may answer otherwise each time (`random()`, `now()`). It is checked when it is granted, and kept as written
-  again from its parse (`pondra.grants` shows it, in the `rows` column).
-- It is a table's: on a view, a schema or every table it is refused. `GRANT ALL ON t TO r WHERE condition` gives
-  each of SELECT, INSERT, UPDATE and DELETE that filter.
-- A reader's grants on one table add up: the rows any of their filters holds for, and every row if one grant has
-  none. Columns add up apart from rows, as in Postgres, so a grant of other columns with no filter shows every row
-  of those columns.
-- Rows a reader may not see never reach its query: counts, sums and joins are of its rows only, and a condition
-  that would fail on a hidden row (`1 / (amount - 1)`) never fails its query. `EXPLAIN` says a grant's filter is
-  there, and doesn't show it. The planner's counts of a filtered table are unknown to its reader.
-- A stream of the whole table (Kafka, `/watch`, `/lookup`, Flight's log, another engine through the Iceberg catalog)
-  is refused to a reader a filter holds, saying to read it with SELECT.
-- A writer a filter holds changes only rows it reads: an UPDATE, DELETE or MERGE leaves a hidden row as it is, and
-  a MERGE's insert of a key a hidden row holds is refused as any taken key is (23505), so that row isn't replaced. An
-  upsert's key a hidden row holds conflicts as in Postgres: `ON CONFLICT DO NOTHING` skips that row, and `DO UPDATE`
-  is refused (42501), whatever its `WHERE` (Postgres tries the `WHERE` on the hidden row first; Pondra never runs a
-  writer's expression on a row it can't read). A load
-  whose rows replace their keys' rows (COPY, Flight or Kafka into a keyed table) is refused to them, naming SQL's ways,
-  and so is an INSERT into a merge table, whose rows add up by key as they're read.
-- UPDATE's and DELETE's own filters (`GRANT UPDATE ON t TO r WHERE condition`) say which rows a writer changes: its
-  UPDATE or DELETE changes the rows both its SELECT filter and that one hold, and leaves the rest as they are, as
-  Postgres's policy `USING` does; a MERGE's UPDATE and DELETE clauses keep theirs. An UPDATE whose new version its
-  filter doesn't hold is refused (42501), as Postgres's `WITH CHECK`, and so is one whose new version its SELECT filter
-  doesn't hold, a MERGE's or an upsert's too: no write moves a row out of what its writer may read. A subquery of the same table in the statement
-  reads those rows too.
-- INSERT's filter says which rows a writer adds: each row an INSERT, a MERGE's insert or an upsert proposes must meet
-  it, or the statement is refused (42501) and writes nothing, as Postgres's `WITH CHECK`. Such an INSERT's rows are
-  worked out where it runs, to be checked. A load (COPY FROM STDIN, Flight, Kafka, an Iceberg engine's commit, the
-  HTTP `/insert`) doesn't check them, so it is refused to that writer, naming SQL's INSERT.
-- Another database's table (`lake.notes`, attached or on the same server) is written by that database's leader, which
-  reads the rows an UPDATE, DELETE or MERGE changes as itself, where this database's grants aren't checked. So a
-  write of it under a grant here that filters its rows (its INSERT, UPDATE or DELETE filter, or for a change its
-  SELECT filter) is refused (`0A000`), and nothing is written: grant the writer in that database instead. An
-  agent's INSERT into its own branch is the exception: its grants here are its grants there, and each row is checked
-  here (`WRITES TO BRANCH`, [below](#quotas)).
-- `REVOKE … WHERE condition` takes back the grant of that filter only, and is refused (`42704`) with the filters held
-  when none is that one; `REVOKE` without one, every grant of the privilege.
-- `CREATE POLICY` and `ALTER TABLE … ROW LEVEL SECURITY` are refused, naming this: a table no grant filters is read
-  whole by whoever may read it, so there is nothing to switch on.
-
-## Secrets
-
-A password or key for something else, such as a bucket, a Kafka cluster or an SMTP server, goes in a
-**secret**. Only an admin makes one. It is kept in the lake encrypted with AES-256-GCM, with a key of
-its own, which the lake's master key wraps; SQL can list its name, type and scope, never its values:
-
-```python
-# The admin makes a secret, and the read role lists it without its password
-connect("admin").sql(
-    "CREATE SECRET mail (TYPE generic, HOST 'smtp.example.com', "
-    "PASSWORD 'not-a-real-password')"
-)
-connect("read").sql("SELECT * FROM secrets()").rows()
-```
-
-```text
-[{'name': 'mail', 'type': 'generic', 'scope': None}]
-```
-
-The same list is one statement through any door, and it never shows a value:
-
-<Ways sql={`SELECT * FROM secrets();`} />
-
-Only the code of a procedure reads the values, with `pondra.secret("mail")`, and any of them the
-procedure prints or fails with is blanked out (`***`) in its notices, errors and run log. A URL a query
-reads (`s3://…`, `https://…`) uses the secret whose scope covers it, and a URL no secret covers is
-refused.
-
-A user's queries use a secret only with `GRANT USAGE ON SECRET s TO …`. And anyone signed in may
-bring their own for a session: `CREATE TEMPORARY SECRET s (TYPE s3, …)` lives in the node's memory for
-that session (a Postgres connection, a client's connection), is used before the lake's, and is written
-nowhere. One a user who isn't an admin makes reads with its own keys, on the public internet: never
-with the node's own credentials (`PROVIDER credential_chain`), never a topic, and never an address of the
-node's machine or network, whether it is written in the URL, given as an `ENDPOINT` or is a name that
-resolves there. What lives on your own network is reached through an admin's `CREATE SECRET … SCOPE '…'`,
-granted with `USAGE`. A secret's `SCOPE` covers a URL only whole or followed by a path: `s3://data` doesn't
-cover `s3://data-other`.
-
-The node's own cloud identity (its environment's keys, or the machine's role) is lent only by a secret that says
-so, `PROVIDER credential_chain`. A secret without keys, and a connection with no secret, read anonymously, as a
-public bucket is read. A database made by `CLONE` never holds that identity: a secret made in one, lasting or
-temporary, brings its own keys, even its maker's, who is its superuser.
-
-The master key is `PONDRA_SECRET_KEY`, and **every node of a cluster needs the same one**: a node
-with another key stops with `was sealed with another master key`. Without it the admin token is the master key;
-to change that token, start the leader with the new one and the old as `PONDRA_ADMIN_TOKEN_PREVIOUS`. With
-neither, a node makes a key for its machine at `~/.pondra/secret.key`, which is enough for nodes that share that file; nodes on one volume
-give its path as `PONDRA_SHARED_KEY_FILE`, which makes it their master key (Compose's do). Better, a key
-service keeps it: `PONDRA_KMS_COMMAND` names a command the node runs with `wrap` or `unwrap` and a data
-key on its input (a short script over `aws kms`, `gcloud kms`, `az keyvault key` or Vault's
-`transit`), so the master key is never in a file, a variable or the lake. To change the master key,
-start the nodes with the new one and the old as `PONDRA_SECRET_KEY_PREVIOUS`: the leader rewraps every
-secret's key when it starts (the values aren't touched), and the old key can then go.
-
-The master key seals the lake's own keys too: the one sessions are signed with, and the one nodes call
-each other with. A lake made with a master key its nodes share (`PONDRA_SECRET_KEY`, an admin token, a key service or
-`PONDRA_SHARED_KEY_FILE`) has them sealed from its first
-write. One made without has them sealed when its leader next starts with one, once every node runs a
-release that reads them sealed (the lake's format moves to 3). They are made new as they are sealed,
-since the ones kept in the clear could be read from the bucket: everyone signs in again, and the other
-nodes take the new ones from the bucket within seconds. So a key that only reads the bucket, such
-as a backup's or another environment's, can't sign anyone in. A branch on another server keeps the
-key its pin was given before then. Since anyone who copied the old keys could make that key too, it
-only renews the pin, so the branch keeps reading; it never lets the pin go. Once that branch is
-dropped, its pin lapses after `PONDRA_PIN_LEASE_SECS`. `GET /stats` says which in its `keys`
-field: `"sealed"`, `"clear"` (kept in the clear), or `"none"` until the lake makes them. The key made
-for one machine never seals them, since a node on another machine couldn't open them.
-
-## Quotas
-
-A user may be held to a **quota** on each node: `MAX_QUERIES n`, how many of its statements run at
-once (the rest wait their turn, 30 seconds at most), and `STATEMENT_TIMEOUT`, how long one may run
-before it is stopped. `PONDRA_USER_QUERIES` and `PONDRA_USER_STATEMENT_TIMEOUT` (as `statement_timeout` is written: a bare number is milliseconds) set them for every
-user without its own; `0` lifts one. Tokens and superusers have none.
-
-```python
-# Ann may run two queries, and each may take one second at most
-admin.sql("ALTER USER ann MAX_QUERIES 2 STATEMENT_TIMEOUT '1 second'")
-
-# A query that runs too long is stopped
-print(attempt_as(
-    ann, "SELECT sum(v) AS s FROM generate_series(1, 4000000000) AS g(v)"
-))
-
-# The settings, as the admin reads them
-print(admin.sql(
-    "SELECT name, max_queries, statement_timeout "
-    "FROM pondra.users WHERE name = 'ann'"
-).rows())
-```
-
-```text
-quota: ann's statements run at most 1 s (STATEMENT_TIMEOUT); this one was stopped
-[{'name': 'ann', 'max_queries': 2, 'statement_timeout': '1 second'}]
-```
-
-A write stopped this way may still land if it was already committing, as with Postgres's
-`statement_timeout` on a remote commit.
-
-A role's options reach its members, and the tightest wins: a member runs at most the fewest
-statements at once, each for the shortest time, that it, a role it holds or `public` sets, so
-nothing a member sets lifts a role's (each member's statements are counted on their own). One more
-option makes a role an agent's guardrail: **`READ ONLY`**, which reads and writes nothing to the
-lake, whatever it is granted, at every door: CLONE makes it no branch, and it drops none. Its session's temporary tables and `$variables` still
-work, and a `CALL` runs, each of its statements checked as the caller's. `READ WRITE` takes it back.
-
-```python
-# A read-only role with four queries, granted to ann
-admin.sql("CREATE ROLE agent READ ONLY MAX_QUERIES 4")
-admin.sql("GRANT INSERT ON notes TO ann")
-admin.sql("GRANT agent TO ann")
-
-# While the role is held, writes are refused and reads are not
-print(attempt_as(ann, "INSERT INTO notes VALUES (3, 'third')"))
-print(attempt_as(ann, "SELECT count(*) AS n FROM notes"))
-
-# Without the role, the write goes through
-admin.sql("REVOKE agent FROM ann")
-print(attempt_as(ann, "INSERT INTO notes VALUES (3, 'third')"))
-```
-
-```text
-permission denied: ann is READ ONLY (an option of its own or of a role it holds), so it may not write
-ran
-ran
-```
-
-**`MAX_ROWS n`** holds each answer sent to a member to n rows: past them the answer is cut, and
-every door says so. Over HTTP the `x-pondra-cut` header names the rows it was cut at and a notice
-says why; Postgres sends a WARNING before the rows; an Arrow or Flight SQL stream's schema carries
-`pondra.cut`; MCP's answer has the notice. Only rows sent back are cut: an `INSERT … SELECT`, a
-`CREATE TABLE … AS` and a refresh run whole. A write's own answer is rows sent back, so its
-`RETURNING` rows and a writing `WITH`'s answer are cut as a query's are, while the write itself runs
-whole (Postgres's tag says the rows it wrote, but a portal read a few rows at a time counts its last
-Execute's, as Postgres's does; the WARNING says the rows sent were cut). A script
-under such a role sees a short answer, so it reads the header. A stream of a table's rows has no end to
-cut at, so a member under `MAX_ROWS` is refused one (`42501`) at every door: `/watch`, MCP's `changes`,
-a Kafka fetch, a Flight follow and the Iceberg catalog's files. It queries the table instead, with a
-`LIMIT`. A key's one row (`/lookup`) is never cut, so it is served.
-
-```python
-# A read-write role that returns three rows at most
-admin.sql("ALTER ROLE agent READ WRITE MAX_ROWS 3")
-admin.sql("GRANT agent TO ann")
-
-# Ten rows are asked for, and three come back, cut
-answer = requests.post(
-    "http://localhost:8086/sql",
-    data="SELECT v FROM generate_series(1, 10) AS g(v)",
-    auth=("ann", "correct-horse-battery"),
-)
-print(len(answer.json()), answer.headers["x-pondra-cut"])
-admin.sql("REVOKE agent FROM ann")
-```
-
-```text
-3 3
-```
-
-**`MAX_MEMORY '2 GB'`** holds what a member's running statements on a node hold of its query memory
-together, not each one's (`KB`, `MB`, `GB` or `TB`, with or without a space; `0` lifts it). Past it a
-sort, a join or an aggregation that can spill to disk spills and answers; anything else is refused
-(SQLSTATE 53200) naming the option, while the other users' queries run on.
-
-```python
-# The role gets 64 KB of memory
-admin.sql("ALTER ROLE agent MAX_ROWS 0 MAX_MEMORY '64 KB'")
-admin.sql("GRANT agent TO ann")
-
-# A sort that needs more memory than that
-sort = (
-    "SELECT max(r) AS r "
-    "FROM (SELECT row_number() OVER (ORDER BY md5(v::text)) AS r "
-    "FROM generate_series(1, 100000) AS g(v))"
-)
-
-# Ann's sort is refused, the admin's runs
-print(attempt_as(ann, sort).split("memory pool: ")[-1].split(" (")[0])
-print(attempt_as(admin, sort))
-admin.sql("REVOKE agent FROM ann")
-```
-
-```text
-MAX_MEMORY 64 KB, which holds ann
-ran
-```
-
-**`WRITES TO BRANCH`** sends a member's writes to a branch of its own, never to the lake. The branch is
-named `<name>_agent`, with the member's name lower-cased and every other character written as `_`. It is a
-clone of this database that the node makes when the member signs in, and its files are shared until they
-are written. The member's sessions start there (`current_database()` names it), and it reads and writes
-the branch with the grants it holds here. A write it sends to this database by name is refused (SQLSTATE
-42501) and the refusal names the branch. The doors that write rows straight to a table write its branch
-too: `/append`, Flight's DoPut, and `COPY … FROM STDIN`. A Kafka topic is this database's table, so a
-produce is refused. In a transaction, a write to its branch runs at once, as a commit of its own, and a
-notice says that `ROLLBACK` won't undo it: the branch is the member's sandbox already. A filter on the rows its
-grants here let it insert holds on its branch too: an INSERT's rows (SQL's, `/append`'s, DoPut's, COPY's) are worked
-out here and each must meet it (42501). An UPDATE, DELETE or MERGE of its branch's table under a filter is refused
-(0A000), as for any other database's table ([above](#a-grants-rows)). Its branch is read
-like any database, `ann_agent.public.notes`, by the member and by this database's superusers, who review
-its work from here. **`EXPIRING '1 day'`** drops the branch once that long has passed since its last use (the
-leader checks hourly): with its files when it holds no writes of its own, else kept for 7 days, so
-`UNDROP DATABASE ann_agent` brings it back (after `DROP DATABASE ann_agent PURGE` of a fresh one, if the
-member signed in since). The next sign-in makes a fresh one. **`NO WRITES TO BRANCH`**
-takes the option back. **`READ ONLY`** beside it wins: such a member writes nowhere and gets no branch. A
-superuser takes no role options. No one else may make, attach or restore a database by a member's branch
-name (SQLSTATE 42710).
-
-```python
-# The role's writes go to a branch
-admin.sql("ALTER ROLE agent MAX_MEMORY '0' WRITES TO BRANCH")
-admin.sql("GRANT agent TO ann")
-
-# Ann's insert runs on the branch
-print(attempt_as(ann, "INSERT INTO notes VALUES (4, 'fourth')"))
-
-# The lake has no row 4, and the branch has one
-print(
-    admin.sql("SELECT count(*) AS n FROM notes WHERE id = 4").rows(),
-    admin.sql("SELECT count(*) AS n FROM ann_agent.public.notes WHERE id = 4").rows(),
-)
-admin.sql("REVOKE agent FROM ann")
-
-# Remove the branch
-admin.sql("DROP DATABASE ann_agent PURGE")
-```
-
-```text
-ran
-[{'n': 0}] [{'n': 1}]
-```
-
-**`MEASURE_CHECKS ERROR | NOTICE | OFF`** says how a query that likely counts wrong is told: as a warning (`NOTICE`), as an
-error that refuses it before it runs (`ERROR`, SQLSTATE 42000, with the warning's words), or not at all (`OFF`): see
-the measures guide's [checks on a query](/pondra/guides/measures/#checks-on-a-query). The
-strictest of the role's level, its user's and the session's `measure_checks` setting wins, so a session may tighten
-what its role says but never loosen it. A user or role that `WRITES TO BRANCH` is `ERROR` unless it says otherwise
-itself (`MEASURE_CHECKS OFF` beside it): another role's `OFF` doesn't undo that default.
-
-## The audit log
-
-**`pondra.audit`** says who did what, through which door and from where, and what came of it.
-Only a superuser reads it. By default it keeps every change to users, roles, grants, tokens and
-secrets (`role`), every other change to what exists (`ddl`), every procedure call and `DO` block
-(`function`), and every refusal: a sign-in that failed, a statement its rights or its quota didn't
-cover. A refusal that names one of the lake's users is always written. One that names none of them,
-or no user at all, is written up to 60 a minute from one client (an IPv6 one's /64); past that a row
-says how many weren't, once the minute has ended. `PONDRA_AUDIT` chooses the classes, as pgaudit does: `role`, `ddl`, `function`, `write` (rows
-written), `read` (queries), `misc` (`SET`, `BEGIN`), `all` or `off`. A protected database
-(`ALTER DATABASE … SET (protected = true)`) also keeps every row write, whatever the classes, unless the log is
-`off`: its rows change outside an apply, so each change is kept. Rows are kept 90 days
-(`PONDRA_AUDIT_DAYS`). A statement that makes a user, a token or a secret is kept with its quoted
-values as `'***'`:
-
-```python
-# Ann's changes, and the statements about her, from the audit
-for row in admin.sql("""
-    SELECT "user", door, class, statement, outcome
-    FROM pondra.audit
-    WHERE "user" = 'ann' OR statement LIKE '%USER ann%'
-    ORDER BY at
-""").rows():
-    print(row)
-```
-
-```text
-{'user': 'admin', 'door': 'http', 'class': 'role', 'statement': "CREATE USER ann PASSWORD '***'", 'outcome': 'ok'}
-{'user': 'ann', 'door': 'http', 'class': 'read', 'statement': 'SELECT * FROM salaries', 'outcome': 'refused'}
-{'user': 'ann', 'door': 'http', 'class': 'read', 'statement': 'SELECT name FROM salaries WHERE pay > 110', 'outcome': 'refused'}
-{'user': 'ann', 'door': 'http', 'class': 'write', 'statement': "INSERT INTO notes VALUES (2, 'second')", 'outcome': 'refused'}
-{'user': 'admin', 'door': 'http', 'class': 'role', 'statement': "CREATE TOKEN nightly FOR USER ann EXPIRES IN '***'", 'outcome': 'ok'}
-{'user': 'admin', 'door': 'http', 'class': 'role', 'statement': "ALTER USER ann MAX_QUERIES 2 STATEMENT_TIMEOUT '***'", 'outcome': 'ok'}
-{'user': 'ann', 'door': 'http', 'class': 'read', 'statement': 'SELECT sum(v) AS s FROM generate_series(1, 4000000000) AS g(v)', 'outcome': 'refused'}
-{'user': 'ann', 'door': 'http', 'class': 'write', 'statement': "INSERT INTO notes VALUES (3, 'third')", 'outcome': 'refused'}
-```
-
-Each row also has the time (`at`), the address it came from (`from`), the error (`message`), how
-long it took (`ms`) and the node that wrote it.
+A Python function or procedure runs code on the node's machine. So a node with no tokens starts Python only when it
+listens on `127.0.0.1`: beyond that, `pondra serve --python` stops with an error that names `--admin-token`.
+[Who it runs as](/pondra/guides/functions-and-procedures/#who-it-runs-as) says whose rights a function or a procedure has.
 
 ## TLS
 
-**Encryption at rest and in transit.** The bucket encrypts every object at rest: S3, R2, Google Cloud Storage and Azure all do by default, with their own keys. To use your own KMS key on S3, give the lake's nodes `AWS_SSE_KMS_KEY_ID`, or give a secret `KMS_KEY_ID` beside its `REGION` for another bucket: each object written is then encrypted with that key. In transit, the doors and the nodes speak TLS, as below.
+With a certificate and its key, every door takes TLS on its own port: HTTPS, Postgres's `sslmode=require`, Kafka's
+`security.protocol=SSL` and Flight's `grpc+tls`. A plain connection is then taken only from the node's own machine,
+so a password or a token doesn't cross a network in the clear. With `PONDRA_TLS=optional`, a plain connection is
+taken from anywhere: a token may then cross in the clear, and a password never does.
 
-With a certificate and its key, every door takes TLS on its own port: HTTPS, Postgres's
-`sslmode=require`, Kafka's `security.protocol=SSL` and Flight's `grpc+tls`. A plain connection is
-then taken only from the node's own machine (`PONDRA_TLS=optional` takes it from anywhere), so a
-password or a token never crosses a network in the clear. A certificate for one node:
+The bucket encrypts every object at rest. S3, R2, Google Cloud Storage and Azure do so by default, with their own
+keys. To use your own KMS key on S3, give the nodes `AWS_SSE_KMS_KEY_ID`, or give a secret `KMS_KEY_ID` beside its
+`REGION` for another bucket. Each object written is then encrypted with that key.
+
+A certificate for one node:
 
 ```bash
 # A self-signed certificate for this machine
@@ -794,80 +218,72 @@ curl -s --cacert node.pem https://127.0.0.1:8096/sql \
 [{"hello":"over TLS"}]
 ```
 
-Clients trust it as they trust any server's: the system's authorities, or the file itself
-(`pondra.connect(url, ca="node.pem")`, `sslrootcert=node.pem`, `NODE_EXTRA_CA_CERTS` for
-JavaScript, `tls_root_certs` for pyarrow's Flight).
+Clients trust it as they trust any server's: the system's authorities, or the file itself. Python takes
+`ca="node.pem"` in `connect()`, and the [clients' references](/pondra/reference/python/) name the others.
 
-```python
-print(
-    pondra.connect("https://127.0.0.1:8096", ca="node.pem")
-    .sql("SELECT 'from Python' AS hello")
-    .rows()
-)
-```
+A renewed certificate needs no restart when the nodes trust an authority (`--tls-ca`, below): the node reads the two
+files once a second at most, and shows the new pair from then. A pair whose key isn't the certificate's is refused,
+and the node keeps the one before. Without an authority, a new certificate takes a restart of every node.
 
-```text
-[{'hello': 'from Python'}]
-```
+## Between nodes
 
-**A renewed certificate needs no restart** when the nodes trust an authority (`--tls-ca`, below). The
-node looks at the two files when a connection comes, once a second at most. When they change
-(certbot's renewal, a Kubernetes Secret mounted again), it shows the new certificate from then, and its calls to the other
-nodes show it too. A pair whose key isn't the certificate's is refused, the node says so in its log
-once, and it keeps showing the one before. Without an authority, each node trusts the certificate it
-shows, so a new one takes a restart of every node.
+The nodes of a cluster need the same three tokens and the same master key, `PONDRA_SECRET_KEY`. A node with another
+key can't open what the lake sealed. [Keep secrets](/pondra/guides/secrets/#change-the-key) says how to change it.
 
-The nodes of a cluster share the certificate, and call each other over HTTPS. Give them an
-authority too (`--tls-ca` or `PONDRA_TLS_CA`, a PEM file) and they show their certificates to each
-other: **mutual TLS**. A request made with the nodes' own key is then taken only over a connection
-whose certificate that authority signed, so the key alone, taken from a node, opens nothing.
+The nodes share the certificate, and call each other over HTTPS. Give them an authority too (`--tls-ca` or
+`PONDRA_TLS_CA`, a PEM file), and they show their certificates to each other: **mutual TLS**. A request made with
+the nodes' own key is then taken only over a connection whose certificate that authority signed, so the key alone,
+taken from a node, opens nothing.
 
 ```bash
+# Stop the TLS node
 kill $(cat tls.pid)
 ```
 
-## A request can't stop a node
+## What a request can't do to a node
 
-A request that hits a bug in the node, at any door, is answered as an error (`internal error: …`,
-HTTP 500, SQLSTATE `XX000`) and the node goes on serving. Only the work the node can't do without
-(committing, tiering, following the leader) still stops it on a broken invariant, as before: a
-crashed writer restarts and reloads its state from the catalog. Every door's parser is fuzzed with
-malformed input (`tools/fuzz_doors.py`).
+A request that hits a bug in the node, at any door, is answered as an error (`internal error: …`, HTTP 500,
+SQLSTATE `XX000`), and the node goes on serving. Only the work the node can't do without (committing, tiering,
+following the leader) still stops it on a broken invariant. A crashed writer restarts and reloads its state from
+the catalog.
 
-## What a node's SQL can't touch
-
-Whatever the token, SQL sent to a node never reads or writes the node's own disk: no `COPY … TO` to a
-path, no `SELECT * FROM '/data/notes.parquet'` (a relative name, `'notes.parquet'`, is one of the lake's own files). Only the program that started a node (the shell,
-`pondra.connect("lake")`) does that, by a key only it knows.
+SQL sent to a node never reads or writes the node's own disk, whatever the token. There is no `COPY … TO` to a path,
+and no `SELECT * FROM '/data/notes.parquet'`. A relative name, `'notes.parquet'`, is one of the lake's own files.
+Only the program that started a node reads the disk: the shell, or `pondra.connect("lake")`, with a key only it knows.
 
 ```python
-print(attempt("admin", "SELECT * FROM '/data/notes.parquet'"))
+try:
+    connect("admin").sql("SELECT * FROM '/data/notes.parquet'").rows()
+except RuntimeError as error:
+    print(str(error).split(": ", 1)[1])
 ```
 
 ```text
 /data/notes.parquet is a path on the server's own disk, which a client reads only through a node it started itself (the `pondra` shell, `pondra sql`, `connect()` of a lake): read it there, or from a bucket (s3://, gs://, az://, https://)
 ```
 
-A file in a bucket or at a URL needs a secret that covers it, and that is how a node reads other
-people's data: see [files and other lakes](/pondra/guides/files-and-other-lakes/).
+A file in a bucket or at a URL needs a secret that covers it. That is how a node reads other people's data: see
+[files and other lakes](/pondra/guides/files-and-other-lakes/).
 
-## What tokens don't do
+## Good to know
 
-<Aside type="caution">
+- **Tokens guard nodes, not the bucket.** Anyone with the bucket's own credentials can run `pondra sql --dir s3://…`
+  and read the lake with no node at all. Give people read-only bucket keys, and keep the keys as secret as the data.
+- **Quotas are each node's.** A user held to 4 statements at once may run 4 on each node. [Limit what a user may
+  use](/pondra/guides/quotas/) has them all.
+- **A view doesn't yet lend its owner's rights.** A user who reads a view needs SELECT on what the view reads.
+- **Python needs an admin token, or a node on this machine.** Without either, `--python` is refused at start. The
+  [command line reference](/pondra/reference/cli/) has the flag.
 
-- **Tokens guard nodes, not the bucket.** With the bucket's own credentials anyone runs `pondra sql
-  --dir s3://…` and reads the lake with no node at all, so give people read-only bucket keys, and
-  keep the keys as secret as the data.
-- **A token is the whole login, for everything.** A read token reads every table: give people users
-  instead, with grants. Rotate a token by restarting every node with the new values.
-- **Masks** come later. A view doesn't yet lend its owner's rights: a user reading
-  one needs SELECT on what it reads.
-- **Quotas are each node's.** A user held to 4 statements at once may run 4 on each node.
+## Related
 
-</Aside>
-
-Stop the node when you're done:
+- [Users, roles and grants](/pondra/guides/users/): people, each with a sign-in and rights of its own.
+- [Limit which rows a user sees](/pondra/guides/row-limits/): a grant that holds some rows only.
+- [Keep secrets](/pondra/guides/secrets/): the keys a node reads, sealed in the lake.
+- [Read the audit log](/pondra/guides/audit-log/): who signed in, and what each one did.
+- [Environment variables](/pondra/reference/environment/): every setting named on this page, with its default.
 
 ```bash
+# Stop the node when you're done
 kill $(cat secure.pid)
 ```

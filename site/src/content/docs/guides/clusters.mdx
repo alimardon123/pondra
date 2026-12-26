@@ -1,14 +1,16 @@
 ---
-title: Clusters
-description: Run several nodes on one lake for more writers, more readers and failover, and try the whole thing on one machine.
+title: "Add nodes: a cluster"
+description: Start another node on the same bucket, and it joins.
 ---
 
-import { Aside } from '@astrojs/starlight/components';
+A cluster is nodes started on the same lake, with no coordinator and no member list. The nodes find each other
+through the lake, one orders the commits, and any of them takes over when it stops.
 
-A cluster is **nodes started on the same lake**. There is nothing else to set up: no coordinator
-service and no member list. The nodes find each other through the lake, one of them orders the
-commits, and any of them takes over if it dies. Use a cluster when one node isn't enough writers or
-readers, or when the lake shouldn't stop if a machine does.
+**When to use it:** one node isn't enough writers or readers, or the lake must outlive a machine.
+
+## Add one
+
+Start the same command on another machine. Give it the same lake, and the address the other nodes reach it at.
 
 ```bash norun
 # on each machine: the same lake, and the address the other nodes reach it at
@@ -17,8 +19,7 @@ pondra serve s3://my-bucket/lake --addr 10.0.0.2:8080
 pondra serve s3://my-bucket/lake --addr 10.0.0.3:8080 --reader
 ```
 
-The first node up leads. The others follow. A `--reader` node answers SQL and never leads, so
-read-only bucket keys are enough for it. Nodes started at the same instant agree on one leader.
+The first node up leads, the others follow, and nodes started at the same instant agree on one leader.
 
 | Role | What it does |
 |---|---|
@@ -26,17 +27,17 @@ read-only bucket keys are enough for it. Nodes started at the same instant agree
 | **Follower** | Takes writes and queries like the leader and passes the ordering to it. Runs its share of [streaming tasks](/pondra/sql/create-task/#a-task-that-follows-a-table) and of big queries. |
 | **Reader** | SQL only. Any number of them, next to the writers. |
 
-## Try it on one machine
+Every door is per node: `--pg`, `--kafka` and `--flight` run on each node you start.
 
-A folder is a lake too, so a cluster on your laptop is the same command with a port for each node.
-This starts three nodes and a reader in the background. Three nodes get replicated acks by default (see [Failover](#failover)):
+**On one machine,** a folder is a lake too, so each node is the same command with its own port. This starts three
+nodes and a reader in the background:
 
 ```bash
 # A folder, then three nodes in the background
 mkdir -p cluster
-for i in 1 2 3; do
-  nohup pondra serve cluster/lake --addr 127.0.0.1:808$i > cluster/node$i.log 2>&1 &
-  echo $! > cluster/node$i.pid
+for port in 8081 8082 8083; do
+  nohup pondra serve cluster/lake --addr 127.0.0.1:$port > cluster/$port.log 2>&1 &
+  echo $! > cluster/$port.pid
   sleep 1
 done
 
@@ -73,12 +74,11 @@ roles()
 {8081: ('leader', 1), 8082: ('follower', 1), 8083: ('follower', 1), 8084: ('reader', 1)}
 ```
 
-## Write to any node
+## Any node takes any request
 
-Every node takes writes, so point producers and clients at any of them, or at a name that reaches
-all. A follower does the work of the write and the leader only records where it went. A write is
-visible on every node a few milliseconds after it is acknowledged, and a follower shows its own
-client's writes at once: a `SELECT` after an `INSERT` on the same node sees the row.
+Every node takes writes, so point producers and clients at any of them. A follower does the work of the write
+and the leader only records where it went. A write is visible on every node a few milliseconds after it is
+acknowledged, and a follower shows its own client's writes at once.
 
 ```python
 import pondra
@@ -106,123 +106,63 @@ FROM generate_series(1, 30000) t(i)
 [30000, 30000, 30000, 30000]
 ```
 
-That wrote through the third node and read on all four. A reader says no to a write:
+That wrote through the third node and read on all four.
 
-```python
-# A reader refuses a write
-try:
-    nodes[3].sql("INSERT INTO events VALUES (0, 'x', 0.0)")
-except RuntimeError as e:
-    print(e)
-```
+A machine that can reach the bucket but not the leader still writes: its request goes into the lake's `inbox/`
+folder, and the leader records it within a second or so. [Keep the lake in a bucket](/pondra/guides/object-storage/#try-it-without-an-account)
+runs `pondra sql` with no node at all.
 
-```text
-400: read-only node
-```
+## When a query uses them all
 
-## Big queries use every node
+A query over big tables can run across the nodes. Each node reads its share of the files, and the answer is
+the same as on one node, whatever order the rows of a `DOUBLE` sum arrive in. A node spreads a query only when
+that is faster. It weighs the bytes the plan would move, at the speed of its slowest link to the other nodes,
+against the time the other nodes would save, so a slow network never makes a query slower.
 
-A query over big tables can run across the nodes: each reads its share of the files, and the answer
-is the same as on one node. A node spreads a query only when that is faster. It weighs the bytes the
-plan would move, at the speed of its slowest link to the other nodes, against the time the other
-nodes would save, so a slow network never makes a query slower. `?spread=1` spreads a query anyway and
-`?spread=0` keeps it on the node. `GET /metrics` counts them ([Observability](/pondra/guides/observability/) has every counter).
+`?spread=1` spreads a query anyway, and `?spread=0` keeps it on the node. Ask node 3 to spread a count of each
+user's rows:
 
-```python
-# Count and total each user's rows
-query = """
-SELECT user, count(*) AS n, round(sum(amount)) AS total
+```bash
+# Count each user's rows, spread over the nodes
+curl -s 'localhost:8083/sql?spread=1' --data-binary @- <<'SQL'
+SELECT user, count(*) AS n
 FROM events
 GROUP BY user
 ORDER BY user
-"""
-
-# Ask node 3 to spread the query over the nodes
-rows = requests.post("http://localhost:8083/sql?spread=1", data=query).json()
-
-# The metric that counts the spread queries
-counts = [
-    line
-    for line in requests.get("http://localhost:8083/metrics").text.splitlines()
-    if line.startswith("pondra_spread_queries_total")
-]
-
-# The rows, and the count
-rows, counts
+SQL
 ```
 
 ```text
-([{'user': 'u0', 'n': 10000, 'total': 225022500.0},
-  {'user': 'u1', 'n': 10000, 'total': 224992500.0},
-  {'user': 'u2', 'n': 10000, 'total': 225007500.0}],
- ['pondra_spread_queries_total 1'])
+[{"user":"u0","n":10000},{"user":"u1","n":10000},{"user":"u2","n":10000}]
 ```
 
-Big writes use every node too. An `INSERT … SELECT` or a `CREATE TABLE … AS` over a big table is
-written by every node at once, each node writing its own share's files. The leader records them in
-one commit, so the rows, their row ids and a retried job's answer are what one node would give. A
-query that shuffles (a `GROUP BY`, a join of two big tables) is written the same way where spreading
-it pays, as a query would be: each node writes the rows its last step makes, so each group lands in
-one node's files, once. A node lost on the way is stood in for, and the files it wrote are never
-recorded. A query whose rows have to come together on one node at the end (an `ORDER BY`, a `LIMIT`)
-is written from one node.
+`GET /metrics` counts them as `pondra_spread_queries_total`, and [Watch a node](/pondra/guides/observability/) has every counter.
 
-<Aside type="caution">
-A query that can't be split correctly runs on one node instead: `NOT IN` over a subquery on big
-data, a `LIMIT` inside such a subquery, and a window over all rows. A keyed table is read whole on
-every node, since a key's versions are spread over the files, and a query over keyed tables alone runs on one node.
-</Aside>
+Big writes use every node too. An `INSERT … SELECT` or a `CREATE TABLE … AS` over a big table is written by
+every node at once, each to its own share of the files. The leader records them in one commit, so the answer
+is what one node would give. A query whose rows must come together on one node, such as an `ORDER BY`, is
+written from one node.
 
-## Serverless, from any machine
+A query that can't be split correctly runs on one node instead: `NOT IN` over a subquery on big data, a
+`LIMIT` inside a subquery on big data, and a window over all rows. A keyed table is read whole on every node,
+and a query over keyed tables alone runs on one node.
 
-`pondra sql` needs no node: any machine with the binary and access to the lake reads it directly, and
-writes do their own work. When a cluster is running, the leader only records what the write made.
-When nobody is running, `pondra sql` leads for the moment it takes.
+## When the leader stops
+
+If the leader dies, the nodes that are left ask each other whether they still hear it. If none do, one of them
+claims the next term and leads: about five seconds after a crash, or at once after a clean stop (Ctrl-C or
+SIGTERM). A leader that comes back finds it was replaced, and follows.
+
+`--ack` decides when a write is acknowledged, and every node needs the same setting. With `--ack replicated`, a
+write is acknowledged once `--replicas` nodes hold it (default 2), and the bucket gets it a moment later. That
+survives any one node dying, not the leader and every holder dying together. [Freshness and guarantees](/pondra/concepts/freshness-and-guarantees/)
+sets the `--ack` modes side by side.
+
+Kill the leader in the middle of a write and see what happens:
 
 ```bash
-# Write one row to the lake, from this machine
-pondra sql --dir cluster/lake "INSERT INTO events VALUES (30001, 'u1', 1.5)"
-
-# Count the rows, the same way
-pondra sql --dir cluster/lake "SELECT count(*) AS n FROM events"
-```
-
-```text
-{"rows":1}
-+-------+
-| n     |
-+-------+
-| 30001 |
-+-------+
-```
-
-A machine that can reach the bucket but not the leader, in another network or another company,
-still writes: its request goes into the lake's `inbox/` and the leader records it within a second
-or so. A read-only key still reads.
-
-## Failover
-
-If a leader dies, the nodes that are left ask each other whether they still hear it. If none do,
-one claims the next term and leads, about five seconds after a crash and at once after a clean
-stop (Ctrl-C or SIGTERM). A leader that comes back finds it has been replaced and follows.
-
-`--ack` chooses when a write is acknowledged, and every node needs the same setting:
-
-| `--ack` | Acknowledged when | Time to ack |
-|---|---|---|
-| `auto` (default) | `replicated` once the lake has 3 or more nodes, `durable` until then | about 4 ms in a cluster of 3 or more, as durable below |
-| `durable` | the write is in the bucket | a millisecond on local disk, 0.25 to 0.7 s on S3 or R2 |
-| `replicated` | `--replicas` nodes hold it (default 2: the leader's memory and a follower's disk) | about 4 ms on any storage |
-
-`SHOW ack` says what an ack promises on a node now; `/stats` has it as `ack`. A session may ask for durable
-acks alone, whatever the nodes' `--ack`: after `SET ack = 'durable'`, each of its writes is answered once it is
-in the bucket (a transaction's at its `COMMIT`), and `RESET ack` leaves it to the nodes' again.
-
-With `replicated` the bucket gets the write a moment later. It survives any one node dying, but not
-the leader and every holder dying within that moment. Kill the leader mid-flight and see:
-
-```bash
-kill -9 $(cat cluster/node1.pid)
+# Kill the first node, which leads
+kill -9 $(cat cluster/8081.pid)
 ```
 
 ```python
@@ -246,55 +186,75 @@ sorted(role for role, term in roles((8081, 8082, 8083)).values())
 ['down', 'follower', 'leader']
 ```
 
-Node 1 was the leader. Now one of the other two is, on a later term, and nothing acknowledged was lost.
-A write that reached a follower in the seconds before it learned of the new leader was answered
-with an error, not acknowledged: send it again (with the same `producer` and `seq`, or `job`, it
-is applied once). Writes go through either node:
+Node 1 was the leader. Now one of the others leads, on a later term, and nothing acknowledged was lost. A write that
+reached a follower just before it learned of the new leader got an error, not an acknowledgement. Send it again with
+the same `producer` and `seq`, or the same `job`, and it is applied once. Writes go through either node:
 
 ```python
-# Write through a survivor, then count on both
+# Write through a survivor
 alive = nodes[1:3]
-alive[1].sql("INSERT INTO events VALUES (30002, 'u2', 3.0)")
+alive[1].sql("INSERT INTO events VALUES (30001, 'u2', 3.0)")
+
+# The other node has the row a few milliseconds later
+time.sleep(1)
+
+# Count on both
 [node.sql("SELECT count(*) FROM events").item() for node in alive]
 ```
 
 ```text
-[30002, 30002]
+[30001, 30001]
 ```
 
-A reader node follows the new leader within about a second after a failover. A node running statements when its leader
-changes lets them answer first (up to `PONDRA_FOLLOW_DRAIN_SECS`), along with the spread parts it runs for other nodes'
-queries. A node running a client's statement leaves the next term to another node for 3 s, and one running only spread
-parts for 1 s, so the node that claims is an idle one where it can be. Give your clients every node's address so they carry on by themselves, and see
-[What Pondra survives](/pondra/concepts/failures/) for the bucket, disks and each door.
+A reader follows the new leader within about a second. A node running statements when its leader changes lets
+them answer first (up to `PONDRA_FOLLOW_DRAIN_SECS`). A node running a client's statement leaves the next term to
+another node for 3 s, and one running only spread parts for 1 s. Give your clients every node's address, so
+they carry on by themselves. [What Pondra survives](/pondra/concepts/failures/) says what each failure does.
 
-Stop what is left when you're done:
+## Read-only nodes
+
+A node started with `--reader` answers SQL and never leads, so read-only bucket keys are enough for it.
+
+A write sent to a reader is refused:
+
+```python
+# A reader refuses a write
+try:
+    nodes[3].sql("INSERT INTO events VALUES (0, 'x', 0.0)")
+except RuntimeError as e:
+    print(e)
+```
+
+```text
+400: read-only node
+```
+
+## Take one away
+
+A node that stops with Ctrl-C or SIGTERM hands over at once, and a killed one in about five seconds. Stop what the
+examples started:
 
 ```bash
-kill $(cat cluster/node2.pid cluster/node3.pid cluster/reader.pid)
+# Stop the two nodes that are left, and the reader
+kill $(cat cluster/8082.pid cluster/8083.pid cluster/reader.pid)
 ```
 
-## Other things clusters do
+A laptop can join and leave the same way. After a full shutdown, the first node started leads at once.
+[Streaming tasks](/pondra/sql/create-task/#a-task-that-follows-a-table) with `shards` are dealt to the live
+nodes, and move when the membership changes.
 
-- **Attached lakes:** each cluster leads its own lake, and every cluster reads the others
-  (`--attach sales=s3://my-bucket/sales`, or `ATTACH` in SQL), which is how one lake's commit
-  rate is split over several. A write to `sales.orders` is recorded by that lake's leader. See
-  [tables](/pondra/guides/tables/).
-- **Many lakes on one machine** can share a port: `pondra serve` on [a folder of lakes](/pondra/guides/server/)
-  serves each as a database. Each database can lead a cluster of its own
-  ([clusters of one database](/pondra/guides/server/#clusters-of-one-database)).
-- **Laptops** can join with `pondra serve` or `--reader` and leave again. After a full shutdown the
-  first node started leads at once.
-- **Streaming tasks** with `shards` are dealt to the live nodes, and move when membership changes
-  ([streaming](/pondra/sql/create-task/#a-task-that-follows-a-table)).
-- **Every door** is on every node: `--pg`, `--kafka` and `--flight` are per node, so give each node
-  the ones its clients use.
+## Good to know
 
-<Aside type="caution">
-All commits of one lake go through one leader in one sequence. That work is only metadata, but past
-many thousands of commits a second the answer is several lakes, not more nodes. The biggest
-cluster measured is three machines in one data centre
-([Performance](/pondra/concepts/performance/#more-than-one-machine)). There is no transaction across
-lakes, and Kafka consumer-group membership lives in the leader's memory, so after a failover
-consumers rejoin.
-</Aside>
+- All commits of one lake go through one leader. Past many thousands of commits a second, the answer is several
+  lakes, not more nodes. The biggest cluster measured is
+  three machines in one data centre ([Performance](/pondra/concepts/performance/#more-than-one-machine)).
+  [Attached lakes](/pondra/guides/files-and-other-lakes/) give each lake its own leader.
+- There is no transaction across lakes. Kafka consumer-group membership lives in the leader's memory, so after
+  a failover the consumers rejoin.
+
+## Related
+
+- [Keep the lake in a bucket](/pondra/guides/object-storage/): the bucket, its keys, and what each request costs.
+- [Set memory and disk](/pondra/guides/memory-and-disk/): how much a node uses, and what happens at the limit.
+- [What it survives](/pondra/concepts/failures/): what each failure does to the bucket, the disks and each door.
+- 

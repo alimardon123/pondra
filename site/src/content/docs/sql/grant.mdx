@@ -743,10 +743,11 @@ A statement that changes something answers with a JSON line over HTTP:
 
 ## Related
 
-- [Security](/pondra/guides/security/): tokens for each role, users with grants down to columns and rows, and
-  quotas in depth.
+- [Users, roles and grants](/pondra/guides/users/): the same, one job at a time, down to some columns.
+- [Limit which rows a user sees](/pondra/guides/row-limits/): `GRANT … WHERE`, by example.
+- [Limit what a user may use](/pondra/guides/quotas/): statements, time, memory and rows.
 - [Single sign-on](/pondra/guides/single-sign-on/): let people sign in with a company account, and map its
   groups to roles.
-- [System tables](/pondra/sql/system-tables/): `pondra.users` and `pondra.grants`, the lists these statements
+- [System columns and tables](/pondra/sql/system-tables/): `pondra.users` and `pondra.grants`, the lists these statements
   change.
 - [CREATE SECRET](/pondra/sql/create-secret/): the secrets a `GRANT USAGE` gives access to.

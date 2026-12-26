@@ -272,7 +272,8 @@ branch do not reach the lake, and the lake's writes do not reach the branch.
 ```
 
 `WITH (schemas = (s, …))` copies only the schemas named, and `WITH NO DATA` copies the tables without
-their rows.
+their rows. Rows that the base hasn't written to files yet, and the workspace's files, are copied. The base's other files
+are read where they are.
 
 ### Bring a branch up to date
 
@@ -363,6 +364,8 @@ ALTER DATABASE scratch SET LOCATION 'scratch_lake';
 Drops a branch, its folder and all. The branch is kept for 7 days, and `UNDROP DATABASE` brings it back
 until then. `PURGE` deletes it at once. A branch with branches of its own is refused.
 
+A user who isn't an admin drops only the branches they made.
+
 **When to use it:** a branch has done its job and is no longer needed.
 
 <Ways ours
@@ -452,8 +455,20 @@ ATTACH 'https://catalog.example.com/api/catalog' AS pol
 SELECT * FROM pol.sales.orders o JOIN orders p ON o.id = p.id;
 ```
 
-A catalog that lends keys to its files is asked for them. AWS Glue and S3 Tables are attached the same way,
-with an `s3` secret and `ENDPOINT_TYPE`. See [files and other lakes](/pondra/guides/files-and-other-lakes/).
+A catalog that lends keys to its files is asked for them. `ACCESS_DELEGATION_MODE none` uses your own secret for the
+files instead. AWS Glue and S3 Tables are attached with an `s3` secret and an `ENDPOINT_TYPE`:
+
+```sql norun
+-- AWS Glue: the account's catalog
+ATTACH '123456789012' AS glue (TYPE iceberg, ENDPOINT_TYPE glue, SECRET aws);
+
+-- S3 Tables: one table bucket
+ATTACH 'arn:aws:s3tables:eu-west-1:123456789012:bucket/lake' AS s3t
+  (TYPE iceberg, ENDPOINT_TYPE s3_tables, SECRET aws);
+```
+
+A folder of Delta tables, laid out as `folder/schema/table`, is attached with `TYPE delta`. An `INSERT` into an attached
+Delta or Iceberg table is that format's own commit. Iceberg v2 tables are written, and v1 and v3 are only read.
 
 ### Attach a lake on another server
 
@@ -648,8 +663,8 @@ A statement that changes something answers with a JSON line over HTTP, for examp
 
 ## Related
 
-- [Tables](/pondra/guides/tables/): reading across lakes, and an attachment's place in a cluster.
-- [Branches and environments](/pondra/guides/environments/): branches a team makes and drops, and production
+- [Make a table](/pondra/guides/tables/): reading across lakes, and an attachment's place in a cluster.
+- [Try changes on a branch](/pondra/guides/environments/): branches a team makes and drops, and production
   kept apart.
-- [Files and other lakes](/pondra/guides/files-and-other-lakes/): Iceberg, Delta and Glue catalogs in detail.
-- [System tables](/pondra/sql/system-tables/): the `pondra` tables that list the lake's databases, such as `pondra.databases`.
+- [Query files and other lakes](/pondra/guides/files-and-other-lakes/): Iceberg, Delta and Glue catalogs in detail.
+- [System columns and tables](/pondra/sql/system-tables/): the `pondra` tables that list the lake's databases, such as `pondra.databases`.

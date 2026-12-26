@@ -1,34 +1,19 @@
 ---
-title: Write an extension
-description: Write SQL functions and table functions in Rust, build them once to a WebAssembly file, and install it with one statement.
+title: Add an extension
+description: Add SQL functions written in Rust, built to one WebAssembly file that every node runs.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
 
-An **extension** adds functions to SQL that you write in Rust. You build it once to a `.wasm` file, and
-an admin installs it with one statement. After that every node and every session has its functions.
-From 1.0, every later 1.x loads the same file, with no rebuild of Pondra or of the extension. Before
-1.0 a release may change what an extension is built against, and its notes say so
-([What stays stable](/pondra/reference/stability/)).
+An **extension** adds functions to SQL, written in Rust. You build it once to a `.wasm` file, and an admin installs
+that file with one statement. Then every node and every session has its functions.
 
-```sql norun
--- Install the extension from the bucket
-INSTALL hello FROM 's3://my-bucket/hello-0.1.wasm';
+**When to use it:** SQL has no function for the job, and you can write one in Rust, such as a lookup in a web
+service.
 
--- Its functions, in a query
-SELECT greet(name), add(2, 3) FROM people;
+## Write one
 
--- Its table function
-SELECT * FROM count_to(3);
-```
-
-Each call runs in a sandbox of its own. It reaches no files, no network and no secrets but those its
-`INSTALL` grants, and it has a memory cap and a time limit. A call that misbehaves fails its query, and the node goes on.
-
-## The functions
-
-Start a library crate and depend on `pondra-extension`, the kit (in Pondra's repository at
-`extensions/kit`):
+Start a library crate, and depend on `pondra-extension`, the kit in Pondra's repository at `extensions/kit`:
 
 ```toml
 [package]
@@ -49,8 +34,7 @@ strip = true
 panic = "abort"
 ```
 
-Write each function as a closure over plain Rust values. The kit takes the SQL types from the
-closure's signature:
+Write each function as a closure over plain Rust values. The kit takes the SQL types from the closure's signature:
 
 ```rust
 use pondra_extension::Extension;
@@ -60,10 +44,13 @@ fn hello() -> Extension {
         .scalar("greet", |name: String| format!("hello, {name}"))
         .scalar("add", |a: i64, b: i64| a + b)
         .scalar("initials", |name: Option<String>| {
-            name.map(|n| n.split_whitespace().filter_map(|w| w.chars().next()).collect::<String>())
+            name.map(|n| {
+                let words = n.split_whitespace();
+                words.filter_map(|w| w.chars().next()).collect::<String>()
+            })
         })
         .scalar("checked_div", |a: i64, b: i64| {
-            if b == 0 { Err("checked_div: division by zero".to_string()) } else { Ok(a / b) }
+            if b == 0 { Err("division by zero".to_string()) } else { Ok(a / b) }
         })
         .table("count_to", ["i", "square"], |n: i64| (1..=n).map(|i| (i, i * i)))
 }
@@ -79,15 +66,30 @@ pondra_extension::export!(hello);
 | `String` | `VARCHAR` |
 | `Option<T>` | the same type, with `NULL` as `None` |
 
-- **NULL:** when an argument is a plain type, a `NULL` gives `NULL` and the closure isn't called, as
-  SQL's own functions do. Take an `Option` to see the `NULL` yourself. Answer `None` for `NULL`.
+- **NULL:** with a plain type, a `NULL` gives `NULL` and the closure isn't called, as in SQL. Take an `Option` to
+  see the `NULL` yourself.
 - **Errors:** answer `Result<T, String>`. An `Err` fails the query with your words (`38000`).
-- **Table functions:** give an iterator of tuples, one value per column, named by the list in
-  `table`. Its rows go to the query a thousand at a time, as the query reads them, so a table
-  function never has to hold all its rows. Read one as `SELECT * FROM name(…)` with literal arguments.
-- **Deterministic unless you say so:** call `.volatile()` after a function whose answer can change
-  between calls with the same arguments. Volatile functions run for each batch, never once for the
-  whole query.
+- **Table functions:** give an iterator of tuples, one value per column, named by the list in `table`. The rows go
+  to the query a thousand at a time, so a table function never holds all its rows. Call it with literal arguments.
+- **Deterministic unless you say so:** call `.volatile()` after a function whose answer can change between calls
+  with the same arguments. Such a function runs for each batch, never once for the whole query.
+
+### Settings
+
+An extension can have settings of its own. Declare each with its type (`text`, `int`, `float` or `bool`), its
+default and one line on what it does, and read it with `setting`:
+
+```rust
+Extension::new("h3", "0.1")
+    .setting("resolution", "int", Some("7"), "the cell size cell() picks")
+    .scalar("cell", |lat: f64, lon: f64| {
+        let text = pondra_extension::setting("resolution");
+        let resolution: i64 = text.and_then(|r| r.parse().ok()).unwrap_or(7);
+        to_cell(lat, lon, resolution)
+    })
+```
+
+A session sets them with `SET h3.resolution = 9`, and `RESET` gives the default back ([SET](/pondra/sql/set/)).
 
 ## Build it
 
@@ -107,266 +109,117 @@ wasm-tools component new target/wasm32-unknown-unknown/release/hello.wasm \
   -o hello-0.1.wasm
 ```
 
-One file runs everywhere Pondra does: Linux, macOS and Windows, on x86 and ARM. Each node compiles
-it once per Pondra release and keeps the compiled code in its cache folder (`PONDRA_CACHE_DIR`).
+One file runs everywhere Pondra does: Linux, macOS and Windows, on x86 and ARM. Each node compiles it once per
+Pondra release and keeps the compiled code in its cache folder (`PONDRA_CACHE_DIR`).
 
 ## Install it
 
+An admin installs an extension with one statement, from a path on the node's machine, a URL or a bucket:
+
 ```sql norun
--- A file on the node's machine, run in pondra sql
+-- A file on the node's machine
 INSTALL hello FROM '/path/on/the/node/hello-0.1.wasm';
 
--- Install from a web address, at a version
-INSTALL hello FROM 'https://example.com/hello-0.1.wasm' VERSION '0.1';
-
--- What is installed
+-- The extensions on the node, with what each may reach
 SHOW EXTENSIONS;
-
--- Remove it
-UNINSTALL hello;
 ```
 
-Only an admin installs an extension, and only on a node started with
-`PONDRA_ALLOW_UNSIGNED_EXTENSIONS=true`, since Pondra checks no signatures yet; a node runs one only when it
-was started with it too. A path is read only by a node the shell, `pondra sql` or `connect()` started, set with
-the variable; through a server, install from a URL or a bucket. The lake keeps the file, so a cluster, a branch and a backup all carry it, and
-each node checks the file's hash as it loads it. A function name that another function already has is
-refused (`42723`). The full rules are in the [SQL reference](/pondra/sql/statements/).
+A node loads an unsigned extension only when it was started with `PONDRA_ALLOW_UNSIGNED_EXTENSIONS=true`, since
+Pondra checks no signatures yet. The lake keeps the file, so a cluster, a branch and a backup carry it, and each node
+checks its hash as it loads it. Every option of `INSTALL` is in the [INSTALL reference](/pondra/sql/install/).
 
-## Logs and the clock
+## What it may reach
 
-An extension reaches only what Pondra offers it. The log and the clock need no grant:
+An extension reaches nothing outside its sandbox, unless the admin grants it on `INSTALL`. Each call also has a memory
+cap and a time limit. A call that misbehaves fails its query, and the node goes on.
+
+### Logs and the clock
+
+The log and the clock need no grant:
 
 ```rust
-pondra_extension::log("took the slow path");   // a line in the node's log, with the extension's name
-let t = pondra_extension::now_micros();         // microseconds since 1970
+// A line in the node's log, with the extension's name
+pondra_extension::log("took the slow path");
+
+// Microseconds since 1970
+let t = pondra_extension::now_micros();
 ```
 
-A call writes at most 100 log lines. Every function of an extension that reads the clock is
-volatile, whatever it says, so a query spread over several nodes never mixes their times into one
-answer.
+A call writes at most 100 log lines. Every function that reads the clock is volatile, so a query spread over several
+nodes never mixes their times into one answer.
 
-Each capability carries its own version (`pondra:log/log@1.0.0`, `pondra:clock/clock@1.0.0`,
-`pondra:http/http@1.0.0`). From 1.0,
-later releases add new capabilities beside these and never take one away, so a file built for 1.0 keeps
-loading; before 1.0 a release may change one, and its notes say so. A file built for a later Pondra
-that needs a capability this one lacks is refused at `INSTALL`, naming it and this Pondra's version:
-`hello (hello-0.2.wasm) needs pondra:http/http@2.0.0, which Pondra 1.0.0 doesn't offer …`. What every 1.x
-keeps, and how long a part it deprecates lasts, is the [extension contract](https://github.com/alimardon123/pondra/blob/main/docs/extension-contract.md).
+### Requests
 
-## Requests
-
-An extension can ask a web service for what it needs: name the hosts it reaches, and send requests over
-HTTPS.
+An extension can call a web service over HTTPS. Name the hosts it reaches, and send the requests:
 
 ```rust
 Extension::new("maps", "0.1")
     .network(["api.maps.example"])
     .scalar("place", |code: String| -> Result<String, String> {
-        let r = pondra_extension::get(&format!("https://api.maps.example/places/{code}")).map_err(|e| format!("{e:?}"))?;
+        let url = format!("https://api.maps.example/places/{code}");
+        let r = pondra_extension::get(&url).map_err(|e| format!("{e:?}"))?;
         Ok(String::from_utf8_lossy(&r.body).into_owned())
     })
 ```
 
-The admin grants those hosts as they install it, and an extension that names a host its `INSTALL`
-doesn't grant is refused, saying the `WITH` to write:
+The admin grants the host on `INSTALL ... WITH (network = 'api.maps.example')`, and an extension that names a host
+it isn't granted is refused, with the `WITH` to write ([grants](/pondra/sql/install/#grant-the-hosts-it-reaches)).
 
-```sql norun
--- Install with the network it may call
-INSTALL maps FROM '/path/maps-0.1.wasm' WITH (network = 'api.maps.example');
+- A request reaches only a granted host (and its port, unless it is 443), and only an address of the public internet.
+  A redirect is followed only to a granted host.
+- It has what is left of its call's time, less a tenth for the function to answer, and its call's memory. Past them
+  it answers `TimedOut` or `TooBig`. A host with no grant answers `NotGranted`.
+- `fetch` sends any method, headers and body. Pondra writes `host`, `content-length`, `transfer-encoding` and
+  `connection` itself.
+- Every function that sends requests is volatile, since a server may answer two calls two ways.
 
--- Its network column says which host it may call
-SHOW EXTENSIONS;
-```
+### Secrets
 
-A request reaches only a host its grant names (with the port, unless it is 443), only at an address
-of the public internet, each name checked as it resolves; a redirect is followed only to a granted host.
-It has what is left of its call's time, less a tenth for the function to answer without it, and its
-call's memory: past them it answers `TimedOut` or `TooBig`, and a host no grant
-names `NotGranted`, with the `WITH` that would grant it. `fetch` sends any method, headers and body;
-`host`, `content-length`, `transfer-encoding` and `connection` are Pondra's to write. Every function
-of an extension that sends requests is volatile, since a server may answer two calls two ways.
-
-## Settings
-
-An extension can have settings of its own, which a session sets under its name. Declare each with its
-type (`text`, `int`, `float` or `bool`), its default and one line on it, and read it with `setting`:
-
-```rust
-Extension::new("h3", "0.1")
-    .setting("resolution", "int", Some("7"), "the cell size cell() picks")
-    .scalar("cell", |lat: f64, lon: f64| {
-        let resolution: i64 = pondra_extension::setting("resolution").and_then(|r| r.parse().ok()).unwrap_or(7);
-        to_cell(lat, lon, resolution)
-    })
-```
-
-```sql norun
--- Wrong types and undeclared names are refused
-SET h3.resolution = 9;
-
--- Its calls read 9 in this session, 7 in the others
-SELECT cell(52.5, 13.4);
-
--- 9 here; SHOW ALL lists it with the others
-SHOW h3.resolution;
-
--- Its default again, or SET h3.resolution = DEFAULT
-RESET h3.resolution;
-```
-
-Every call of one query reads the values its session had as the query was planned, and a query of a
-session that set one runs on the node the session is on.
-
-## Secrets
-
-An extension that signs in to a service reads the key from one of the lake's secrets, which the admin
-lends it by name. Name each secret it reads, and read it with `secret`:
+An extension that signs in to a service reads its key from a secret of the lake. The admin lends the secret by name,
+and the extension names it:
 
 ```rust
 Extension::new("maps", "0.1")
     .network(["api.maps.example"])
     .secret("maps_key")
     .scalar("place", |code: String| -> Result<String, String> {
-        let key = pondra_extension::secret("maps_key")?.into_iter().find(|(k, _)| k == "token").map(|(_, v)| v);
+        let fields = pondra_extension::secret("maps_key")?;
+        let key = fields.into_iter().find(|(k, _)| k == "token").map(|(_, v)| v);
+        let bearer = format!("Bearer {}", key.unwrap_or_default());
         let r = pondra_extension::fetch(&pondra_extension::Request {
             method: "GET".into(),
             url: format!("https://api.maps.example/places/{code}"),
-            headers: vec![("authorization".into(), format!("Bearer {}", key.unwrap_or_default()))],
+            headers: vec![("authorization".into(), bearer)],
             body: vec![],
         }).map_err(|e| format!("{e:?}"))?;
         Ok(String::from_utf8_lossy(&r.body).into_owned())
     })
 ```
 
-```sql norun
--- A secret for the maps token
-CREATE SECRET maps_key (TYPE generic, TOKEN '…');
+Lend a secret only to an extension you trust with it: what it reads, it can send to any host it reaches. The
+extension reads the secret's fields by name (`token`, `key_id`, `secret`, and so on). A grant lends the lake's secret
+of that name, never a session's temporary one, and the caller needs no right on it. The grant is
+`WITH (secrets = 'maps_key')` ([grants](/pondra/sql/install/#grant-the-secrets-it-reads)).
 
--- Install with the network and the secret it may use
-INSTALL maps FROM '/path/maps-0.1.wasm' WITH (
-  network = 'api.maps.example',
-  secrets = 'maps_key'
-);
+### Files
 
--- Its secrets column says maps_key
-SHOW EXTENSIONS;
-```
-
-An extension that names a secret its `INSTALL` doesn't lend is refused, and the refusal names every
-grant it needs in one `WITH`: what an extension reads, it can send to any host it reaches, so lend a
-secret only to an extension you trust with it. `secret` answers the secret's fields by their names
-(`token`, `key_id`, `secret`, …, and `type`) as the lake keeps them when the query is planned, so a
-secret made again is read by the next query, and a dropped one answers why not. A grant lends the lake's
-secret of that name, never a session's temporary one, and whoever calls the extension's functions needs
-no right on the secret: its value goes to the extension, not to them.
-
-## Files
-
-An extension can read files outside the lake by URL, a byte range at a time: name the places it reads
-from, and read with `file_size` and `read_file`:
+An extension can read files outside the lake, a byte range at a time. Name the places it reads from, then read with
+`file_size` and `read_file`:
 
 ```rust
 Extension::new("tiles", "0.1")
     .files(["s3://maps/tiles/"])
     .scalar("tile_bytes", |z: i64, x: i64, y: i64| -> Result<i64, String> {
-        Ok(pondra_extension::file_size(&format!("s3://maps/tiles/{z}/{x}/{y}.png"))? as i64)
+        let url = format!("s3://maps/tiles/{z}/{x}/{y}.png");
+        Ok(pondra_extension::file_size(&url)? as i64)
     })
 ```
 
-```sql norun
--- Install with the files it may read
-INSTALL tiles FROM '/path/tiles-0.1.wasm' WITH (files = 's3://maps/');
-
--- Its files column says s3://maps/
-SHOW EXTENSIONS;
-```
-
-A place is a URL prefix (`s3://`, `gs://`, `az://`, `https://`, …) or a connection's (`@tiles/…`),
-never a path on the node's own disk, and an `INSTALL` that doesn't grant a prefix of each place the
-extension names is refused, saying the `WITH` to write. A read must pass two checks: the file is under
-a granted place, and whoever's query calls the function may read it, as their own `read_parquet` would
-(a secret that covers it for them, or a connection granted to them). Each read has what is left of its
-call's time and memory. Every function of an extension that reads files is volatile, and a query that
-calls one runs on the node it was asked of.
-
-## Kinds of object and statements
-
-An extension can add a kind of object and the statements that keep it. Its `describe()` names them:
-
-```json
-"kinds": [{"name": "widget", "about": "a widget", "schema": {"type": "object", "required": ["size"],
-           "properties": {"size": {"type": "integer"}, "color": {"type": "string"}}}}],
-"statements": [{"words": ["CREATE", "WIDGET"], "about": "keeps a widget"}, {"words": ["DROP", "WIDGET"]}]
-```
-
-and it exports `statement(words, text)` (the `extension-with-statements` world in `wit/extension.wit`), which answers
-what the statement means as JSON: `{"put": {"kind": "widget", "name": "w1", "definition": {…}}}` keeps an object once
-its definition fits the kind's schema, `{"drop": {…}}` drops one, and `{"sql": ["…"]}` runs statements as the caller.
-Pondra's own statements are read first, so a word Pondra already uses is refused at `INSTALL`. The kinds and statements
-are listed in `pondra.kinds` and `pondra.statements`. Anyone may run an extension's statement, each on its own (not
-inside `BEGIN` … `COMMIT`), and it runs as its caller: its `sql` has the caller's rights, so a reader's statement writes
-nothing, and keeping or dropping an object of its kind is an admin's, as defining any other object of the lake is.
-`UNINSTALL` is refused while objects of its kinds remain.
-
-While it carries out a statement, an extension can ask read-only queries of its own through `request@1`
-(`pondra:request/request`'s `query(sql)`), answered as Arrow IPC stream bytes: a statement that sums a table before it
-answers, or reads the rows it reports on. A query runs as the statement's caller, so it sees only the rows they may
-read, and a write is refused: what a statement changes goes in its `{"sql": …}` answer. Only an extension that names
-statements imports it, and only `statement` may call it: a function takes the rows it needs as its arguments.
-
-## Aggregates
-
-An extension can add an aggregate, such as a geometric mean. Its `describe()` names the columns each group's state is
-kept in:
-
-```json
-"aggregates": [{"name": "geo_mean", "arguments": ["Float64"], "returns": "Float64", "state": ["Float64", "Int64"]}]
-```
-
-and it exports `update`, `merge` and `finish` (the `extension-with-aggregates` world in `wit/extension.wit`). Pondra
-keeps the states, a row of the `state` columns for each group, NULL for a new one; the extension keeps nothing between
-calls. For each batch, `update(name, states, rows)` is given the states of the groups the batch touches and the rows,
-each with a last column naming its group, and answers their new states. `merge` folds in the states of partial aggregates
-from other nodes the same way, and `finish(name, states)` answers each group's value. `tests/extensions/folds` is a
-whole example. An aggregate works with `GROUP BY`, without it, and over a window's frame.
-
-## File formats
-
-An extension can add a file format. Its `describe()` names it, the endings of its files' names, and the options it takes:
-
-```json
-"file_formats": [{"name": "csvw", "suffixes": ["csvw"], "options": ["delim", "header"], "about": "CSV in an extension"}]
-```
-
-and it exports `infer`, `read-open`, `read-chunk`, `read-close`, `write-open`, `write-batch` and `write-finish` (the
-`extension-with-file-formats` world in `wit/extension.wit`). Once it is installed, its files are read as Parquet's and
-CSV's are, at every door:
-
-```sql norun
--- Read one CSVW file, by its suffix
-SELECT * FROM 'sales.csvw';
-
--- Read a folder of them, with the delimiter
-SELECT * FROM read_csvw('exports/', delim => ';');
-
--- A table over the folder
-CREATE EXTERNAL TABLE sales STORED AS csvw LOCATION 'exports/';
-
--- Write a query's rows out, partitioned by region
-COPY (SELECT * FROM orders) TO 's3://bucket/out/' (FORMAT csvw, PARTITION_BY region);
-```
-
-A file's columns come from `infer`, given the first 1 MiB of the first file. Each file is then read whole by one instance
-of the extension: Pondra reads it in pieces of 8 MiB and passes each to `read-chunk`, which answers the rows those bytes
-complete as Arrow IPC. A row cut by a piece's end waits in the extension for the next piece, so a read holds one piece and
-a row, whatever the file's size. A format's name and endings can't be ones Pondra reads already (`csv`, `.parquet`, `.gz`),
-and its files aren't read compressed.
-
-`COPY … TO` writes the format as it writes CSV: one file (`'out.csvw'`), a folder of files (`'out/'`), or folders by
-value (`PARTITION_BY`), with the format's own options. Each file is written by one instance: `write-open`, then
-`write-batch` for each batch of rows, whose bytes are appended to the file, and `write-finish` for its last bytes. A file
-whose write fails isn't put. `tests/extensions/csvw` is a whole example.
+A place is a URL prefix (`s3://`, `gs://`, `az://`, `https://`) or a connection's (`@tiles/…`), never a path on the
+node's own disk. A read must pass two checks: the file is under a granted place, and whoever's query calls the
+function may read it, as their own `read_parquet` would. Every function that reads files is volatile, and a query that
+calls one runs on the node it was asked of. The grant is `WITH (files = 's3://maps/')`
+([grants](/pondra/sql/install/#grant-the-files-it-reads)).
 
 ## Limits
 
@@ -376,11 +229,29 @@ whose write fails isn't put. `tests/extensions/csvw` is a whole example.
 | `PONDRA_EXTENSION_SECS` | `30` | one batch's time; past it the call fails with `57014` |
 | `PONDRA_EXTENSION_FILE_MB` | `64` | the size of a `.wasm` file at `INSTALL` |
 
-A node runs at most one extension call per core at once. Further calls wait their turn, each on a
-thread of its own, so the node's other queries go on while slow calls run.
+A node runs at most one extension call per core at once. Further calls wait their turn, each on a thread of its own,
+so the node's other queries go on while slow calls run. Every variable is in the [settings reference](/pondra/reference/environment/).
 
-<Aside>
-Not in 0.90: an index of published extensions with signatures, and
-extensions in the browser page (which refuses `INSTALL` by name). See the
-[roadmap](https://github.com/alimardon123/pondra/blob/main/docs/roadmap.md).
+<Aside type="note">
+Not yet: an index of published extensions with signatures, and extensions in the browser page, which refuses `INSTALL`
+by name. See the [roadmap](https://github.com/alimardon123/pondra/blob/main/docs/roadmap.md).
 </Aside>
+
+## Good to know
+
+- From 1.0, a file built for 1.0 keeps loading in every later 1.x, with no rebuild. Before 1.0 a release may change what
+  an extension is built against, and its notes say so ([What stays stable](/pondra/reference/stability/)).
+  What every 1.x keeps is the [extension contract](https://github.com/alimardon123/pondra/blob/main/docs/extension-contract.md).
+- An extension can also add a file format, an aggregate or a statement:
+  [Add a file format or a statement](/pondra/guides/extension-formats/).
+- An extension can also do work on a schedule, and build on another extension:
+  [Jobs and requirements](/pondra/guides/extension-jobs/).
+- A file that needs a capability this Pondra doesn't offer is refused at `INSTALL`, and the message names it.
+- A call over its memory or time limit fails its query with `53200` or `57014`, and the node goes on.
+
+## Related
+
+- [Add a file format or a statement](/pondra/guides/extension-formats/): what an extension adds beyond functions.
+- [Jobs and requirements](/pondra/guides/extension-jobs/): work on a schedule, and one extension built on another.
+- [INSTALL](/pondra/sql/install/): the statement, its grants and what it answers.
+- [SET, SHOW and PREPARE](/pondra/sql/set/): the settings a session sets, an extension's among them.

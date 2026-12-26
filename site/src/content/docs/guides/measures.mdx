@@ -1,1360 +1,243 @@
 ---
-title: Measures and key facts
-description: Define a metric once in a view with MEASURE, so every query, BI tool and agent gets it right at any grain, and record a view's keys as facts.
+title: Define a measure once
+description: Save what "revenue" means in a view, and ask for it by any column, at any level.
+setup: |
+  DROP VIEW IF EXISTS margins;
+  DROP VIEW IF EXISTS depot_stock;
+  DROP VIEW IF EXISTS shipping;
+  DROP TABLE IF EXISTS held;
+  DROP TABLE IF EXISTS shipments;
+  CREATE TABLE shipments (id BIGINT PRIMARY KEY, depot VARCHAR, shipped_on DATE, fee DOUBLE, cost DOUBLE, status VARCHAR);
+  INSERT INTO shipments VALUES (1, 'north', DATE '2025-02-10', 12, 7, 'delivered'), (2, 'north', DATE '2026-02-03', 20, 11, 'delivered'), (3, 'north', DATE '2026-02-03', 8, 5, 'delivered'), (4, 'south', DATE '2026-02-04', 15, 9, 'delivered'), (5, 'south', DATE '2026-02-05', 30, 18, 'lost'), (6, 'north', DATE '2026-02-05', 25, 14, 'delivered');
+  CREATE VIEW shipping AS SELECT date_trunc('quarter', shipped_on) AS quarter, depot, sum(fee) AS MEASURE fees, count(*) AS MEASURE shipments, fees / shipments AS MEASURE per_shipment FROM shipments WHERE status <> 'lost';
+  ALTER VIEW shipping SET (time = 'quarter');
+  CREATE TABLE held (day DATE, depot VARCHAR, parcels BIGINT);
+  INSERT INTO held VALUES (DATE '2026-02-02', 'north', 40), (DATE '2026-02-02', 'south', 10), (DATE '2026-02-03', 'north', 44), (DATE '2026-02-03', 'south', 12), (DATE '2026-02-04', 'north', 41);
+  CREATE VIEW depot_stock AS SELECT day, depot, sum(parcels) AS MEASURE parcels_held WITH (over_time = 'last') FROM held;
+  ALTER VIEW depot_stock SET (time = 'day');
+  CREATE VIEW margins AS SELECT depot, sum(fee) AS MEASURE fees WITH (private = true), sum(cost) AS MEASURE costs WITH (private = true), fees - costs AS MEASURE margin FROM shipments
+after:
 ---
 
-import { Aside } from '@astrojs/starlight/components';
+import Connect from '../../../components/Connect.astro';
 import Ways from '../../../components/Ways.astro';
 
-A measure is a number a view says once: revenue, customers, revenue per customer. You write it in the
-view's `SELECT` as `AS MEASURE`. A query then asks for it by name, and Pondra works it out at that
-query's own grain. Revenue per customer by region is the region's revenue over its distinct
-customers, never an average of the view's rows.
+A measure is a number that a view says once, such as a depot's fees. You write it in the view's `SELECT` as
+`AS MEASURE`, and a query asks for it by name, at the query's own grain.
 
-A view can also say which of its columns are keys, as facts: `PRIMARY KEY`, `UNIQUE` and `FOREIGN KEY`,
-each `NOT ENFORCED`. Nothing checks a fact. Tools read them to learn how the rows relate.
+**When to use it:** a dashboard, a report and an agent all ask for the same number, and none should write its own `sum`.
 
-## Define a measure
-
-Two tables: customers have a key, and orders point at them.
+The examples start from six shipments of a courier:
 
 ```sql
--- Customers, with the region each one is in
-CREATE TABLE customers (
-  id     BIGINT PRIMARY KEY,
-  name   VARCHAR,
-  region VARCHAR
-);
-
-INSERT INTO customers VALUES
-  (1, 'ann', 'north'),
-  (2, 'bob', 'north'),
-  (3, 'cy', 'south');
-
--- Orders, with when each was placed and how much it was
-CREATE TABLE orders (
-  id          BIGINT,
-  customer_id BIGINT,
-  ordered_at  TIMESTAMP,
-  amount      DOUBLE,
-  status      VARCHAR
-);
-
-INSERT INTO orders VALUES
-  (1, 1, TIMESTAMP '2026-01-05 09:00:00', 10.0, 'paid'),
-  (2, 1, TIMESTAMP '2026-01-05 15:00:00', 20.0, 'paid'),
-  (3, 2, TIMESTAMP '2026-01-06 11:00:00', 30.0, 'paid'),
-  (4, 3, TIMESTAMP '2026-01-06 12:00:00', 40.0, 'open'),
-  (5, 3, TIMESTAMP '2026-01-07 08:00:00', 50.0, 'void');
+-- Every shipment, with its fee and cost
+SELECT * FROM shipments ORDER BY id;
 ```
-
-Now the view. The plain columns are its dimensions: the things a query groups by. The `AS MEASURE`
-columns are its measures, each named once.
-
-```sql
--- Three measures over the orders, void ones left out
-CREATE VIEW sales AS
-SELECT o.ordered_at::date AS day, c.region, o.status,
-       sum(o.amount)                 AS MEASURE revenue,
-       count(DISTINCT o.customer_id) AS MEASURE customers,
-       revenue / customers           AS MEASURE per_customer
-FROM orders o LEFT JOIN customers c ON o.customer_id = c.id
-WHERE o.status <> 'void';
-```
-
-A view with measures is an ordinary view. You list it, grant it, comment on it and drop it the same way.
-Its `FROM` may be a subquery, and its parts may be a `WITH` before its `SELECT` (`WITH paid AS (…) SELECT …
-FROM paid`): each is read where it is named. A measure reads the same in a subquery, a `UNION`, a `WITH`,
-`CREATE TABLE … AS`, `INSERT … SELECT`, `MERGE`, a macro, a function and a procedure as it does alone.
-
-## Query a measure at any grain
-
-Name the measure with `MEASURE(name)` beside the columns you want to see. The query groups by those
-columns, so it needs no `GROUP BY`. By region:
-
-<Ways sql={`SELECT region,
-  MEASURE(revenue) AS revenue,
-  MEASURE(customers) AS customers,
-  MEASURE(per_customer) AS per_customer
-FROM sales
-ORDER BY region`} />
 
 ```text
-[{"region":"north","revenue":60.0,"customers":2,"per_customer":30.0},{"region":"south","revenue":40.0,"customers":1,"per_customer":40.0}]
++----+-------+------------+------+------+-----------+
+| id | depot | shipped_on | fee  | cost | status    |
++----+-------+------------+------+------+-----------+
+| 1  | north | 2025-02-10 | 12.0 | 7.0  | delivered |
+| 2  | north | 2026-02-03 | 20.0 | 11.0 | delivered |
+| 3  | north | 2026-02-03 | 8.0  | 5.0  | delivered |
+| 4  | south | 2026-02-04 | 15.0 | 9.0  | delivered |
+| 5  | south | 2026-02-05 | 30.0 | 18.0 | lost      |
+| 6  | north | 2026-02-05 | 25.0 | 14.0 | delivered |
++----+-------+------------+------+------+-----------+
 ```
 
-By day:
+<Connect />
 
-<Ways sql={`SELECT day,
-  MEASURE(revenue) AS revenue,
-  MEASURE(customers) AS customers
-FROM sales
-ORDER BY day`} />
+## Define it
+
+The plain columns are the view's dimensions, the things a query groups by. Each `AS MEASURE` is a measure.
+
+<Ways ours
+  sql={`-- Fees and shipments by quarter and depot, lost ones left out
+CREATE OR REPLACE VIEW shipping AS
+  SELECT date_trunc('quarter', shipped_on) AS quarter, depot,
+    sum(fee) AS MEASURE fees,
+    count(*) AS MEASURE shipments,
+    fees / shipments AS MEASURE per_shipment
+  FROM shipments
+  WHERE status <> 'lost'`} then={`-- The view as it is: its columns, and each measure for each quarter and depot
+SELECT * FROM shipping ORDER BY quarter, depot`} />
 
 ```text
-+------------+---------+-----------+
-| day        | revenue | customers |
-+------------+---------+-----------+
-| 2026-01-05 | 30.0    | 1         |
-| 2026-01-06 | 70.0    | 2         |
-+------------+---------+-----------+
++---------------------+-------+------+-----------+--------------------+
+| quarter             | depot | fees | shipments | per_shipment       |
++---------------------+-------+------+-----------+--------------------+
+| 2025-01-01T00:00:00 | north | 12.0 | 1         | 12.0               |
+| 2026-01-01T00:00:00 | north | 53.0 | 3         | 17.666666666666668 |
+| 2026-01-01T00:00:00 | south | 15.0 | 1         | 15.0               |
++---------------------+-------+------+-----------+--------------------+
 ```
 
-Over every row, with no other column:
+A view with measures is an ordinary view. Every form of `MEASURE` is in [Measures and key facts](/pondra/sql/measures/).
 
-<Ways sql={`SELECT MEASURE(revenue) AS revenue,
-  MEASURE(customers) AS customers,
-  MEASURE(per_customer) AS per_customer
-FROM sales`} />
+## Ask at any level
+
+Name the measure with `MEASURE(name)` beside the columns you want, and the query needs no `GROUP BY`:
+
+<Ways ours
+  sql={`-- Each depot's fees and shipments
+SELECT depot,
+  MEASURE(fees) AS fees,
+  MEASURE(shipments) AS shipments
+FROM shipping
+ORDER BY depot`} />
 
 ```text
-[{"revenue":100.0,"customers":3,"per_customer":33.333333333333336}]
++-------+------+-----------+
+| depot | fees | shipments |
++-------+------+-----------+
+| north | 65.0 | 4         |
+| south | 15.0 | 1         |
++-------+------+-----------+
 ```
 
-A ratio is computed over its group. The `per_customer` for `north` is the north's revenue over its two
-distinct customers. Pondra never averages the view's own `per_customer` values, which would give a
-different number.
+With no column beside it, `MEASURE(fees)` is worked out over every row: 80.0. BI tools often send `sum(fees)`
+with a `GROUP BY`, and get the same numbers. The [reference](/pondra/sql/measures/#query-a-measure-at-any-grain) has the rest.
 
-`GROUP BY` is optional, and the answer is the same with it: `… FROM sales GROUP BY region` gives the rows
-above. Write it for `ROLLUP`, `CUBE` or `GROUPING SETS`, or to group by a column the query doesn't show.
+## Running totals and last year
 
-BI tools and agents often send `sum(revenue)`, `max(revenue)` or the bare name `revenue`, usually with a
-`GROUP BY`. Each of them gets the measure, at the grain of the columns beside it. `MEASURE`, `AGG` and `AGGREGATE` are the same
-thing.
+A running total, or the same period a year before, needs the view's time column: `ALTER VIEW shipping SET (time = 'quarter')` names it. A quarter with no rows is still a row.
 
-## Read the view as it is
-
-Read as stored, a view with measures shows its default form: its dimensions and each measure, grouped by
-every dimension. A preview in a BI tool, or Postgres's catalog, sees a normal table with these columns, so
-those tools need no special client.
-
-<Ways sql={`SELECT * FROM sales ORDER BY day, region, status`} />
+<Ways ours
+  sql={`-- Fees quarter by quarter: so far, this year and the year before
+SELECT quarter,
+  MEASURE(fees) AS fees,
+  MEASURE(fees) AT (WHERE quarter <= CURRENT quarter) AS so_far,
+  ytd(fees) AS this_year,
+  previous(fees, 'year') AS last_year
+FROM shipping
+GROUP BY quarter
+ORDER BY quarter`} />
 
 ```text
-+------------+--------+--------+---------+-----------+--------------+
-| day        | region | status | revenue | customers | per_customer |
-+------------+--------+--------+---------+-----------+--------------+
-| 2026-01-05 | north  | paid   | 30.0    | 1         | 30.0         |
-| 2026-01-06 | north  | paid   | 30.0    | 1         | 30.0         |
-| 2026-01-06 | south  | open   | 40.0    | 1         | 40.0         |
-+------------+--------+--------+---------+-----------+--------------+
++---------------------+------+--------+-----------+-----------+
+| quarter             | fees | so_far | this_year | last_year |
++---------------------+------+--------+-----------+-----------+
+| 2025-01-01T00:00:00 | 12.0 | 12.0   | 12.0      |           |
+| 2025-04-01T00:00:00 |      | 12.0   | 12.0      |           |
+| 2025-07-01T00:00:00 |      | 12.0   | 12.0      |           |
+| 2025-10-01T00:00:00 |      | 12.0   | 12.0      |           |
+| 2026-01-01T00:00:00 | 68.0 | 80.0   | 68.0      | 12.0      |
++---------------------+------+--------+-----------+-----------+
 ```
 
-## Measures in one query or one session
+`so_far` adds up to this quarter, `this_year` from January, and `last_year` is the same quarter a year before.
+The [reference](/pondra/sql/measures/#running-totals-and-periods) has `rolling` and the rest.
 
-A `SELECT` with `AS MEASURE` runs on its own too. It answers at its own grain: grouped by its plain
-columns, each measure worked out per group, which is what a view with measures shows read as it is. Its
-own `ORDER BY` and `LIMIT` then order and cut those rows.
+## A balance on its last day
 
-<Ways ours sql={`SELECT c.region, sum(o.amount) AS MEASURE revenue
-FROM orders o
-LEFT JOIN customers c ON o.customer_id = c.id
-WHERE o.status <> 'void'
-ORDER BY revenue DESC
-LIMIT 1`} />
+Most measures add up, but a balance does not: a depot's parcels at the end of a week are that week's balance. The
+`held` table has north with 40, 44 and 41 parcels on the 2nd, 3rd and 4th, and south 10 and 12 on the 2nd and 3rd.
+`over_time = 'last'` makes a group's value its value on the last day:
+
+<Ways ours
+  sql={`-- A depot's parcels, kept as they are on its last day
+CREATE OR REPLACE VIEW depot_stock AS
+  SELECT day, depot,
+    sum(parcels) AS MEASURE parcels_held WITH (over_time = 'last')
+  FROM held`} then={`-- Each depot's parcels on its last day
+SELECT depot, MEASURE(parcels_held) AS parcels_held
+FROM depot_stock
+GROUP BY depot
+ORDER BY depot`} />
 
 ```text
-[{"region":"north","revenue":60.0}]
++-------+--------------+
+| depot | parcels_held |
++-------+--------------+
+| north | 41           |
+| south | 12           |
++-------+--------------+
 ```
 
-A `WITH` part holding measures is a view with measures for that one query, so a slicing can be tried
-before anything is kept. Its readers ask for its measures at their own grain, as they would a view's:
+North's last day is the fourth, so its balance is 41. South's last day is the third, when it held 12.
 
-<Ways ours sql={`WITH s AS (
-  SELECT o.ordered_at::date AS day, c.region,
-    sum(o.amount) AS MEASURE revenue,
-    count(DISTINCT o.customer_id) AS MEASURE customers
-  FROM orders o
-  LEFT JOIN customers c ON o.customer_id = c.id
-  WHERE o.status <> 'void'
-)
-SELECT region,
-  MEASURE(revenue) AS revenue,
-  MEASURE(customers) AS customers
-FROM s
-ORDER BY region`} />
+## The rows behind a number
+
+`pondra.rows_behind` gives the rows that one number is made of. Name the measure after its view, as `shipping.fees`,
+and filter with `WHERE` on the view's columns. These are the shipments behind north's fees in early 2026:
+
+<Ways ours
+  sql={`-- The shipments behind north's fees in the first quarter of 2026
+SELECT _measure, quarter, depot, fee
+FROM pondra.rows_behind(shipping.fees)
+WHERE depot = 'north' AND quarter = TIMESTAMP '2026-01-01'
+ORDER BY fee DESC`} />
 
 ```text
-[{"region":"north","revenue":60.0,"customers":2},{"region":"south","revenue":40.0,"customers":1}]
++----------+---------------------+-------+------+
+| _measure | quarter             | depot | fee  |
++----------+---------------------+-------+------+
+| fees     | 2026-01-01T00:00:00 | north | 25.0 |
+| fees     | 2026-01-01T00:00:00 | north | 20.0 |
+| fees     | 2026-01-01T00:00:00 | north | 8.0  |
++----------+---------------------+-------+------+
 ```
 
-A `TEMP VIEW` holding measures is one for the session: a procedure's, a pipeline step's, or a Postgres
-connection's. Both are made as a view with measures is: no `ORDER BY` of their own, each join onto a key,
-and the same refusals below.
+Their fees add up to north's 53. Each row also names its `_table` and the commit that wrote it, in `_version`. The
+[reference](/pondra/sql/measures/#the-rows-behind-a-number) has every form.
 
-```sql norun
--- A temporary view of the orders' revenue
-CREATE TEMP VIEW by_status AS
-  SELECT o.ordered_at::date AS day, o.status, sum(o.amount) AS MEASURE revenue
-  FROM orders o;
+## Who may see it
 
--- Its revenue by status
-SELECT status, MEASURE(revenue) FROM by_status;
-```
+Some measures are only steps for others. `private = true` hides one from every reader:
 
-A temporary view's columns can't say what they mean (`WITH (label = …)`): nothing keeps what a session's
-view says, so make it a view to say it.
-
-## A measure at another context
-
-A query's group and its `WHERE` are a measure's context: `MEASURE(revenue)` by region is each region's
-revenue over the rows the `WHERE` keeps. `AT (…)` after a measure changes that context for that one
-use, so a share of the total or a grand total sits in the same row as the number it is compared with.
-
-| You write | The measure is worked out over |
-|---|---|
-| `MEASURE(m) AT (ALL)` | every row of the view, whatever the query groups by or filters |
-| `MEASURE(m) AT (ALL region)` | the query's group and `WHERE`, less what they say about `region`; list more dimensions with commas |
-| `MEASURE(m) AT (ALL VISIBLE)` | every row the query's `WHERE` keeps, whatever it groups by |
-| `MEASURE(m) AT (SET day = CURRENT day - INTERVAL '1 day')` | the query's group and `WHERE`, with `day` set to the day before the group's |
-| `MEASURE(m) AT (WHERE day <= CURRENT day)` | the rows the condition keeps, and only those: here every day up to the group's, a running total |
-
-Each region's share of all revenue:
-
-<Ways ours sql={`SELECT region,
-  MEASURE(revenue) AS revenue,
-  MEASURE(revenue) / MEASURE(revenue) AT (ALL region) AS share
-FROM sales
-GROUP BY region
-ORDER BY region`} />
+<Ways ours
+  sql={`-- Fees and costs are private: margin reads them, readers do not
+CREATE OR REPLACE VIEW margins AS
+  SELECT depot,
+    sum(fee) AS MEASURE fees WITH (private = true),
+    sum(cost) AS MEASURE costs WITH (private = true),
+    fees - costs AS MEASURE margin
+  FROM shipments`} then={`-- A reader sees the depot and the margin, not the fees or the costs
+SELECT * FROM margins ORDER BY depot`} />
 
 ```text
-[{"region":"north","revenue":60.0,"share":0.6},{"region":"south","revenue":40.0,"share":0.4}]
-```
-
-`ALL` with a dimension keeps the rest of the group. Each region's day beside its region's total over
-every day:
-
-<Ways ours sql={`SELECT region, day,
-  MEASURE(revenue) AS revenue,
-  MEASURE(revenue) AT (ALL day) AS region_total
-FROM sales
-GROUP BY region, day
-ORDER BY region, day`} />
-
-```text
-[{"region":"north","day":"2026-01-05","revenue":30.0,"region_total":60.0},{"region":"north","day":"2026-01-06","revenue":30.0,"region_total":60.0},{"region":"south","day":"2026-01-06","revenue":40.0,"region_total":40.0}]
-```
-
-`ALL` also takes away the query's `WHERE`, and `VISIBLE` puts it back. Paid revenue by day, beside all
-revenue and all paid revenue:
-
-<Ways ours sql={`SELECT day,
-  MEASURE(revenue) AS paid,
-  MEASURE(revenue) AT (ALL) AS total,
-  MEASURE(revenue) AT (ALL VISIBLE) AS paid_total
-FROM sales
-WHERE status = 'paid'
-GROUP BY day
-ORDER BY day`} />
-
-```text
-+------------+------+-------+------------+
-| day        | paid | total | paid_total |
-+------------+------+-------+------------+
-| 2026-01-05 | 30.0 | 100.0 | 60.0       |
-| 2026-01-06 | 30.0 | 100.0 | 60.0       |
-+------------+------+-------+------------+
-```
-
-A view can keep a measure at another context, as a measure of its own. Then every query, BI tool and
-agent asking for `share` gets the same share:
-
-```sql
--- Revenue, and each region's share of it
-CREATE VIEW sales_share AS
-SELECT o.ordered_at::date AS day, c.region,
-       sum(o.amount)                      AS MEASURE revenue,
-       revenue / revenue AT (ALL region)  AS MEASURE share
-FROM orders o LEFT JOIN customers c ON o.customer_id = c.id
-WHERE o.status <> 'void';
-```
-
-North's share of each day's revenue. The `WHERE` picks the north, and `ALL region` in the measure takes
-that away for the total it divides by:
-
-<Ways sql={`SELECT day, MEASURE(share) AS share
-FROM sales_share
-WHERE region = 'north'
-GROUP BY day
-ORDER BY day`} />
-
-```text
-+------------+---------------------+
-| day        | share               |
-+------------+---------------------+
-| 2026-01-05 | 1.0                 |
-| 2026-01-06 | 0.42857142857142855 |
-+------------+---------------------+
-```
-
-`SET` moves the context along a dimension, and `WHERE` gives it a condition of its own. `CURRENT day` is the
-group's day. Revenue by day, beside the day before and the running total:
-
-<Ways ours sql={`SELECT day,
-  MEASURE(revenue) AS revenue,
-  MEASURE(revenue) AT (SET day = CURRENT day - INTERVAL '1 day') AS day_before,
-  MEASURE(revenue) AT (WHERE day <= CURRENT day) AS running
-FROM sales
-GROUP BY day
-ORDER BY day`} />
-
-```text
-+------------+---------+------------+---------+
-| day        | revenue | day_before | running |
-+------------+---------+------------+---------+
-| 2026-01-05 | 30.0    |            | 30.0    |
-| 2026-01-06 | 70.0    | 30.0       | 100.0   |
-+------------+---------+------------+---------+
-```
-
-A context with no rows gives `NULL`, as the first day's `day_before` does. `WHERE` replaces the query's own
-`WHERE` and group; put `VISIBLE` after it to keep the query's `WHERE` too. `CURRENT d` needs a value of `d` for
-the group: `d` in `GROUP BY`, or a `WHERE d = …` that pins it. Without one it is refused by name rather than
-read as `NULL`. A view keeps `SET` and `WHERE` as it keeps `ALL`:
-`revenue AT (SET day = CURRENT day - INTERVAL '7 days') AS MEASURE week_ago`.
-
-`SHOW CREATE VIEW` writes `AT (…)` back as you wrote it. Each changed context is one more read of the
-view's rows, joined to the query's groups on their keys. A `WHERE` that reads `CURRENT` joins each group to the
-rows it keeps, so its cost grows with the groups times their rows. So a measure such as `count(DISTINCT …)` stays
-exact at any context, and a query with no `AT` costs what it did before.
-
-## A calendar for running totals
-
-A running total by day has one row for each day that has rows. Name the view's time column, and a running or
-rolling total takes its days from a calendar instead, so a day with no rows is still a row:
-
-```sql
--- Page views, with a count measure on a view
-CREATE TABLE page_views (seen_at TIMESTAMP, page VARCHAR);
-
-INSERT INTO page_views VALUES
-  ('2026-03-01 10:00', 'home'),
-  ('2026-03-01 11:00', 'home'),
-  ('2026-03-03 09:00', 'docs');
-
--- The views measure, by day
-CREATE VIEW traffic AS
-  SELECT seen_at::date AS day, page, count(*) AS MEASURE views
-  FROM page_views;
-
--- Name day as the view's time
-ALTER VIEW traffic SET (time = 'day');
-```
-
-<Ways ours sql={`SELECT day,
-  MEASURE(views) AS views,
-  MEASURE(views) AT (WHERE day <= CURRENT day) AS so_far
-FROM traffic
-GROUP BY day
-ORDER BY day`} />
-
-```text
-+------------+-------+--------+
-| day        | views | so_far |
-+------------+-------+--------+
-| 2026-03-01 | 2     | 2      |
-| 2026-03-02 |       | 2      |
-| 2026-03-03 | 1     | 3      |
-+------------+-------+--------+
-```
-
-The calendar runs from the first day the query's rows have to the last, crossed with the other columns it
-groups by. It is on when the query groups by the time column and a measure's `AT (WHERE …)` reads
-`CURRENT` of it. Its step is read from the time column's expression: `x::date` is a day, and
-`date_trunc('month', x)` is a month (also `week`, `quarter` and `year`). For a column whose expression doesn't
-say, such as a `DATE` column as it is, write `x::date` in the view, or there is no calendar and the rows'
-days are the groups. `pondra.calendar` lists the days, so a dashboard can use the same ones:
-
-<Ways sql={`SELECT * FROM pondra.calendar(traffic)`} />
-
-```text
-+------------+
-| day        |
-+------------+
-| 2026-03-01 |
-| 2026-03-02 |
-| 2026-03-03 |
-+------------+
-```
-
-`pondra.calendar(traffic, 'month')` gives the months instead. `SHOW CREATE VIEW` writes the time column back,
-and `CREATE OR REPLACE VIEW` keeps it while the view still has the column.
-
-### Year to date, the period before, a rolling window
-
-Three short spellings read a measure over the time column, at the rest of the group's context: a row grouped by
-region and day is that region's, and the query's WHERE holds. Only the time column's condition changes, as `SET`
-changes it:
-
-| Written | Is |
-|---|---|
-| `ytd(m)` | `m` over `day >= date_trunc('year', CURRENT day) AND day <= CURRENT day` |
-| `previous(m, 'year')` | `m AT (SET day = CURRENT day - INTERVAL '1 year')` |
-| `rolling(m, '12 months')` | `m` over `day > CURRENT day - INTERVAL '12 months' AND day <= CURRENT day` |
-
-`AT (WHERE …)` written by hand is different: its WHERE is the whole context, so
-`m AT (WHERE day <= CURRENT day)` grouped by region is every region's running total, and
-`m AT (WHERE region = CURRENT region AND day <= CURRENT day)` is each region's.
-
-<Ways sql={`SELECT day,
-  MEASURE(views) AS views,
-  ytd(views) AS this_year,
-  rolling(views, '2 days') AS two_days,
-  previous(views, 'day') AS day_before
-FROM traffic
-GROUP BY day
-ORDER BY day`} />
-
-```text
-+------------+-------+-----------+----------+------------+
-| day        | views | this_year | two_days | day_before |
-+------------+-------+-----------+----------+------------+
-| 2026-03-01 | 2     | 2         | 2        |            |
-| 2026-03-02 |       | 2         | 2        | 2          |
-| 2026-03-03 | 1     | 3         | 1        |            |
-+------------+-------+-----------+----------+------------+
-```
-
-`day` is the view's time column. `time => 'ship_day'` names another date column for one use:
-`ytd(revenue, time => 'ship_day')`. A length is a count and a unit (`day`, `week`, `month`, `quarter` or
-`year`): `'year'`, `'2 quarters'`, `'12 months'`. They are read wherever `AT` is: in a query, with the
-measure bare or in `MEASURE(…)`, and in a view, as in `ytd(revenue) AS MEASURE revenue_ytd`. The view's text keeps
-them as written. `AT`'s rules hold too: the query groups by the time column, so `CURRENT day` has a value. Over a
-measure, the three names are always these spellings. A function of your own named `previous` runs over anything else,
-and over a measure when you call it by its schema's name: `mine.previous(…)`.
-
-## A balance at its last day
-
-Most measures add up: a week's revenue is the sum of its days'. A balance, a stock level or a head count
-doesn't: a week's balance is the balance on its last day. Say how such a measure adds up over the view's time
-column with `over_time`, after the measure's name or by `ALTER VIEW … ALTER COLUMN … SET (over_time = …)`:
-
-```sql
--- Balances per day, account and region
-CREATE TABLE balances (
-  day     DATE,
-  account VARCHAR,
-  region  VARCHAR,
-  amount  DOUBLE
-);
-
-INSERT INTO balances VALUES
-  ('2026-03-01', 'a1', 'north', 100),
-  ('2026-03-01', 'a2', 'north', 50),
-  ('2026-03-02', 'a1', 'north', 120),
-  ('2026-03-02', 'a3', 'south', 20),
-  ('2026-03-03', 'a3', 'south', 30);
-
--- A balance measure, with over_time set to last
-CREATE VIEW accounts AS
-  SELECT day, region, account, sum(amount) AS MEASURE balance WITH (over_time = 'last')
-  FROM balances;
-
--- Name day as the view's time
-ALTER VIEW accounts SET (time = 'day');
-```
-
-<Ways sql={`SELECT region, balance
-FROM accounts
-GROUP BY region
-ORDER BY region`} />
-
-```text
-[{"region":"north","balance":120.0},{"region":"south","balance":30.0}]
-```
-
-North's last day is the 2nd, where only a1 has a row, so north's balance is a1's 120: the total at the
-group's last day, not each account's own last row. `over_time` takes one of three words:
-
-| `over_time` | A group's value |
-|---|---|
-| `'last'` | the measure over the rows at the group's last time |
-| `'first'` | the measure over the rows at its first time |
-| `'avg'` | the average of the measure at each of its times |
-
-Grouped by the time column itself, each group has one time, so the measure is worked out as any other. A row
-whose time is NULL is at no time and is left out. A measure that reads one (`balance / accounts`) takes its
-value, and `AT (…)` works with it: `MEASURE(balance) AT (ALL region)` is the whole view's balance on its last
-day. A view with no time column can't say which day is last, so a query of such a measure is refused (42P17)
-until `ALTER VIEW … SET (time = …)` names one. An Ossie model leaves it out of its metrics and says so at
-its head: only Pondra's own statements, which it carries, make it again.
-
-## A measure only other measures read
-
-A measure can be a step that other measures build on, with no meaning of its own to show. Say
-`private = true` after its name, or with `ALTER VIEW … ALTER COLUMN … SET (private = true)`:
-
-```sql
--- Revenue, spend and margin, with revenue kept private
-CREATE TABLE sold (region VARCHAR, amount DOUBLE, cost DOUBLE);
-
-INSERT INTO sold VALUES
-  ('north', 100, 60),
-  ('north', 50, 20),
-  ('south', 30, 10);
-
--- A view with three measures
-CREATE VIEW margins AS
-SELECT region,
-  sum(amount) AS MEASURE revenue WITH (private = true),
-  sum(cost) AS MEASURE spend,
-  revenue - spend AS MEASURE margin
-FROM sold;
-```
-
-<Ways sql={`SELECT * FROM margins ORDER BY region`} />
-
-```text
-[{"region":"north","spend":80.0,"margin":70.0},{"region":"south","spend":10.0,"margin":20.0}]
-```
-
-`margin` reads `revenue`, and nothing else does: `SELECT *`, `DESCRIBE`, `information_schema`,
-`pondra.parts`, MCP's `describe` and an Ossie model leave it out, and a query that names it is refused as
-for a measure the view doesn't have (42703). The view's own definition keeps it, so `SHOW CREATE` writes it
-back. `private` is said of a measure only: said of a dimension it is refused (42809). `private = false`
-makes it an ordinary measure again.
-
-## Measures of several views
-
-Revenue lives in `sales` and support tickets in another view. To see them side by side, join the two views on
-the dimension they share. Pondra works out each view's measures at the query's grain first, then joins the
-answers, so no row is counted twice. This is called drilling across.
-
-Two dimensions are the same one when both link to one key. Say so with a `FOREIGN KEY` fact on each view:
-
-```sql
--- Regions, keyed by code
-CREATE TABLE regions (code VARCHAR PRIMARY KEY, name VARCHAR);
-
-INSERT INTO regions VALUES
-  ('north', 'North'),
-  ('south', 'South'),
-  ('east', 'East');
-
--- Support tickets, with their region
-CREATE TABLE tickets (id BIGINT, region VARCHAR);
-
-INSERT INTO tickets VALUES
-  (1, 'north'),
-  (2, 'north'),
-  (3, 'east');
-
--- A view of the tickets, counted by region
-CREATE VIEW support AS
-  SELECT region, count(*) AS MEASURE tickets
-  FROM tickets;
-
--- Both views point at the regions table
-ALTER VIEW sales ADD FOREIGN KEY (region) REFERENCES regions (code) NOT ENFORCED;
-ALTER VIEW support ADD FOREIGN KEY (region) REFERENCES regions (code) NOT ENFORCED;
-```
-
-<Ways sql={`SELECT region, revenue, tickets
-FROM sales
-FULL JOIN support USING (region)
-GROUP BY region
-ORDER BY region`} />
-
-```text
-[{"region":"east","tickets":1},{"region":"north","revenue":60.0,"tickets":2},{"region":"south","revenue":40.0}]
-```
-
-- **The join you write is kept.** `FULL JOIN` keeps a region either view has, as above. `JOIN` keeps only the
-  regions both have, and `LEFT` or `RIGHT JOIN` keeps one view's. `ON s.region = t.area` works the same as
-  `USING` when the names differ. A third view joins the same way.
-- **GROUP BY names the dimensions the views share.** Without one, the query groups by the shared dimensions
-  its items name.
-- **A WHERE on a shared dimension filters every view.** To filter one view by a column of its own, filter it
-  alone first: `WITH paid AS (SELECT * FROM sales WHERE status = 'paid') SELECT … FROM paid FULL JOIN support …`.
-- **Any measure works**, including `MEASURE(revenue) AT (ALL region)` and an expression over two views'
-  measures, such as `revenue / tickets`. HAVING and ORDER BY work as in a query of one view.
-- **A view's own key counts too.** A view with `PRIMARY KEY (code) NOT ENFORCED` is that key, so another
-  view's `FOREIGN KEY (region) REFERENCES that_view (code)` links to it.
-
-A join of two dimensions that no fact links to one key is refused. The message names the fact to add (42P17).
-
-`pondra.bus_matrix()` shows which views can be joined on what. Each view with measures is a row, and each key
-its dimensions link to is a column. A cell names the dimension that links to the key. Both the matrix and the
-join check read the same facts, so they always agree. The matrix lists only the views you may read.
-
-<Ways sql={`SELECT * FROM pondra.bus_matrix() WHERE regions IS NOT NULL`} />
-
-```text
-[{"view":"sales","measures":"revenue, customers, per_customer","regions":"region"},{"view":"support","measures":"tickets","regions":"region"}]
++-------+--------+
+| depot | margin |
++-------+--------+
+| north | 28.0   |
+| south | 18.0   |
++-------+--------+
 ```
 
 ## Ask for measures by name
 
-`pondra.measures` writes the query above for you. Give it the view, the measures by name, and, if you
-want them, the columns to break them down by, a condition, an order and a limit:
+`pondra.measures` writes the query for you, from the view, its measures and a few options. Python and JavaScript
+have a method of their own:
 
-```sql
--- The same as the query below, made by a function
-SELECT *
-FROM pondra.measures(
-  'sales',
-  ['revenue', 'customers'],
-  by => ['region'],
-  where => 'status = ''paid''',
-  order => ['revenue DESC'],
-  limit => 2
-);
-```
-
-That call becomes this query, which Pondra runs as it would run the one you write yourself:
-
-```sql
--- The same, written as a query
-SELECT region,
-  MEASURE(revenue) AS revenue,
-  MEASURE(customers) AS customers
-FROM sales
-WHERE status = 'paid'
-GROUP BY region
-ORDER BY revenue DESC
-LIMIT 2;
-```
+<Ways ours
+  sql={`-- The best depot by fees, written for you
+SELECT * FROM pondra.measures('shipping', ['fees', 'shipments'],
+  by => ['depot'], order => ['fees DESC'], limit => 1)`} python={`# The best depot by fees, written for you
+print(db.measures("shipping", ["fees", "shipments"], by="depot",
+    order="fees DESC", limit=1))`} javascript={`// The best depot by fees, written for you
+console.log(await db.measures("shipping", ["fees", "shipments"],
+  { by: "depot", order: "fees DESC", limit: 1 }));`} />
 
 ```text
-[{"region":"north","revenue":60.0,"customers":2}]
++-------+------+-----------+
+| depot | fees | shipments |
++-------+------+-----------+
+| north | 65.0 | 4         |
++-------+------+-----------+
 ```
 
-`by`, `where`, `order` and `limit` are each optional, and a single measure may be given as its name
-alone. An argument Pondra doesn't have, a call with no measure, a `limit` under 1, or a measure the view
-doesn't have is refused by name.
+The command line's `pondra measures` and MCP's `measures` tool ask the same. The
+[reference](/pondra/sql/measures/#ask-for-measures-by-name) lists the arguments.
 
-MCP's `measures` tool writes the same query, and its answer gives the rows and the `sql` it wrote, so an
-agent can read how a number was asked. The shell's [`pondra measures`](/pondra/reference/cli/#pondra-measures), Python's and JavaScript's `db.measures(…)` ask the same, and the shell prints the query before its answer.
+## Good to know
 
-A view can keep the call. This one answers with the revenue of each region every time it is read:
+- A view with measures can't have a `GROUP BY`: its plain columns are its grouping (`42P17`).
+- A measure has no value on one row, so put it in a `HAVING` rather than a `WHERE` (`42803`).
+- A balance needs the view's time column, named by `ALTER VIEW … SET (time = …)` (`42P17`).
 
-```sql
--- A view made by the function
-CREATE VIEW top_regions AS
-SELECT * FROM pondra.measures('sales', ['revenue'], by => ['region']);
+## Related
 
--- Its rows, by region
-SELECT * FROM top_regions ORDER BY region;
-```
-
-## The rows behind a number
-
-`pondra.rows_behind` gives the rows that one number of a measure is made of. Give it the measure, named after
-its view, as `sales.revenue`. Then filter the rows with `WHERE`, on the view's columns: the values of the columns
-the number is broken down by. With no `WHERE`, they are the rows behind the total.
-
-```sql
--- The rows behind one region's revenue on one day
-SELECT *
-FROM pondra.rows_behind(sales.revenue)
-WHERE region = 'north' AND day = DATE '2026-01-05';
-```
-
-Each row carries:
-
-- `_measure`: the measure whose aggregate reads the row, such as `revenue`. When several aggregates read the
-  same rows, it names them all: `revenue, customers`.
-- the view's columns, by name (`region`, `day`, `status`).
-- the columns the measure's aggregates read, named by their last part: `o.amount` comes out as `amount`.
-- `_table`: the table the row is in, as the view writes it (`orders`).
-- `_row_id` and `_version`: the row's id, and the commit that wrote it.
-
-```text
-+----------+------------+--------+--------+--------+--------+------------+----------+
-| _measure | day        | region | status | amount | _table | _row_id    | _version |
-+----------+------------+--------+--------+--------+--------+------------+----------+
-| revenue  | 2026-01-05 | north  | paid   | 10.0   | orders | 4294967299 | 2        |
-| revenue  | 2026-01-05 | north  | paid   | 20.0   | orders | 4294967300 | 2        |
-+----------+------------+--------+--------+--------+--------+------------+----------+
-```
-
-The row ids and versions are your own lake's. Aggregating the rows with the measure's own aggregate gives the number:
-`SELECT sum(amount) FROM pondra.rows_behind(sales.revenue) WHERE region = 'north'` is the number
-`MEASURE(revenue)` gives for north. The outer query's `WHERE` and `LIMIT` do the filtering and the cutting, so
-`... WHERE status = 'paid' LIMIT 10` gives ten of the paid rows.
-
-Many numbers at once work the same way. This gives the rows behind the revenue of two regions, and their sum:
-
-```sql
--- The total and the count of those rows
-SELECT sum(amount) AS s, count(*) AS n
-FROM pondra.rows_behind(sales.revenue)
-WHERE region IN ('north', 'south');
-```
-
-The name works as a column's does: the measure is its last part, and the parts before it are the view's name as
-`FROM` writes it, so a view in another schema or database is `crm.sales.revenue` or `shop.crm.sales.revenue`. Write
-`.*` in place of the measure, `pondra.rows_behind(sales.*)`, and the rows come out for each measure of the view, with
-`_measure` naming them. A view's name alone, `pondra.rows_behind(sales)`, is short for `sales.*`. A longer name is
-never read as a whole view: `pondra.rows_behind(crm.sales)` asks for the measure `sales` of a view `crm`, and the
-error says to write `crm.sales.*` when `crm.sales` is the view.
-
-A measure with a `FILTER` gives only the rows its `FILTER` keeps. A measure made of other measures, such as
-`per_customer` (`revenue / customers`), gives one set of rows for each distinct `FILTER`. Measures whose
-aggregates share a `FILTER`, or have none, share one set, so the rows of `per_customer` are the rows of
-`revenue` and `customers`, and `_measure` says `revenue, customers`.
-
-A row can be read again as it was when its commit was made:
-
-```sql
-SELECT amount FROM orders AT (VERSION => 4) WHERE _row_id = 17;
-```
-
-Python's `db.rows_behind("sales.revenue", region="north")`, JavaScript's
-`await db.rowsBehind("sales.revenue", { region: "north" })` and MCP's `rows_behind` tool ask the
-same. The tool answers `sql`, the call it ran, beside its rows.
-
-A result you already have can be asked the same way in Python. Each measure in it is one the rows come from:
-
-```python
-import pondra
-
-# Connect to the node on this machine
-db = pondra.connect("http://localhost:8080")
-
-# Revenue by region, as a frame
-by_region = db.sql("SELECT region, MEASURE(revenue) AS revenue FROM sales")
-
-# The rows behind the north region's revenue
-north = by_region.rows_behind(region="north")
-```
-
-Some calls are refused by name. These are a measure that reads columns of more than one table, since a row
-then has no one `_version`; a measure whose table is not a table of the lake; a measure or a column the
-view doesn't have; a name that is not a view with measures or a `WITH` query; two names where one is asked
-for; and any argument after the name, since the query's own `WHERE` and `LIMIT` filter and cut the rows.
-
-The same rows come from a query that selects, filters, joins and groups, with no view. Name the query with `WITH`,
-then point at its column: each column holding an aggregate is a measure, named by its alias. Its non-aggregate
-columns are its dimensions, named by their alias or by the last part of the column (`c.region` is `region`).
-
-```sql
--- Revenue by region, in a CTE, then the rows behind the north
-WITH q AS (
-  SELECT c.region, sum(o.amount) AS revenue
-  FROM orders o
-  LEFT JOIN customers c ON o.customer_id = c.id
-  WHERE o.status <> 'void'
-  GROUP BY c.region
-)
-SELECT *
-FROM pondra.rows_behind(q.revenue)
-WHERE region = 'north';
-```
-
-`pondra.rows_behind(q.*)` gives the rows behind every aggregate of the query, together, and `_measure` names
-them all (`total, orders_n`). A `WITH` query is read before a view of the same name, as in any query.
-
-A `WITH` query over a view with measures gives that view's measure, under the query's own `WHERE`:
-
-```sql
--- Paid revenue in a CTE, then the rows behind the north
-WITH q AS (
-  SELECT region, MEASURE(revenue) AS r
-  FROM sales
-  WHERE status = 'paid'
-)
-SELECT *
-FROM pondra.rows_behind(q.r)
-WHERE region = 'north';
-```
-
-Such a query is refused by name, with a message that says what it holds: a `WITH` of its own, a `UNION`, `INTERSECT` or
-`EXCEPT` (no `SELECT` of its own), a `DISTINCT`, a window function, a subquery, a `FROM` list, a join other than
-`JOIN` or `LEFT JOIN` (a `RIGHT`, `FULL` or `CROSS` join), `ROLLUP`, `CUBE` or `GROUPING SETS`, no aggregate, a `*`,
-or a `GROUP BY` naming a column it doesn't show. The refusal's code is 0A000 (feature not supported).
-
-A measure at another context gives the rows of the cell its context makes, since those are the rows it adds up.
-The query's `WHERE` is the cell, and `_measure` says which context each row is for. A share gives the cell's own
-rows and, beside them, the rows of the total it divides by:
-
-<Ways sql={`SELECT _measure, count(*) AS n, sum(amount) AS amount
-FROM pondra.rows_behind(sales_share.share)
-WHERE region = 'north'
-GROUP BY _measure
-ORDER BY _measure`} />
-
-```text
-[{"_measure":"revenue","n":3,"amount":60.0},{"_measure":"revenue AT (ALL region)","n":4,"amount":100.0}]
-```
-
-For `revenue AT (SET day = CURRENT day - INTERVAL '7 days') AS MEASURE week_ago`, the rows behind north's cell of
-the 20th are north's rows of the 13th. `CURRENT day` is the cell's day, so the `WHERE` names it (`day = …`);
-without it the call is refused (42803).
-A balance ([`over_time = 'last'`](#a-balance-at-its-last-day)) gives the rows at the cell's last day, `'first'`
-those at its first, and `'avg'` every row of the cell.
-
-## Say what it means
-
-A measure's name says what it adds up. Its label, the other words people use for it, how to show it and
-what agents should know say what it means. Set them on any column of a view, a materialized view or a table,
-a measure included, with `SET (…)`, and take one off with `RESET (…)`:
-
-```sql
--- Give revenue a label, synonyms, a format and instructions
-ALTER VIEW sales ALTER COLUMN revenue SET (
-  label = 'Net revenue',
-  synonyms = ['sales', 'turnover'],
-  format = 'currency',
-  unit = 'USD',
-  instructions = 'Paid and open orders; void ones never count.'
-);
-
--- Give region synonyms, then take them away again
-ALTER VIEW sales ALTER COLUMN region SET (synonyms = ['area', 'territory']);
-ALTER VIEW sales ALTER COLUMN region RESET (synonyms);
-
--- The definition of the view, as it is now
-SHOW CREATE VIEW sales;
-```
-
-A view's outputs, and a materialized view's, can say it where the view is made, with `WITH (…)` after the
-output's name, a measure's included:
-
-```sql
--- Synonyms and a comment on a column, and labels on a measure
-CREATE VIEW regional_sales AS
-SELECT
-  c.region AS region
-    WITH (synonyms = ['area', 'territory'], comment = 'where the customer is'),
-  sum(o.amount) AS MEASURE revenue
-    WITH (label = 'Revenue', format = 'currency', unit = 'USD')
-FROM orders o
-LEFT JOIN customers c ON o.customer_id = c.id;
-```
-
-```sql
--- A daily total, with labels and a currency format
-CREATE MATERIALIZED VIEW daily AS
-SELECT date_trunc('day', ordered_at) AS day WITH (label = 'Day'),
-  sum(amount) AS total WITH (label = 'Total', format = 'currency', unit = 'USD')
-FROM orders
-GROUP BY 1;
-```
-
-It is kept as the `ALTER COLUMN` form keeps it, so the view's query is plain SQL. Only the outputs of a view's
-own `SELECT` take it: anywhere else, in a temporary view or in a view that names its columns in a list after its
-name, it is refused by name; there, say it with `ALTER … ALTER COLUMN`.
-
-`SHOW CREATE` writes them back as these statements, after the view's own. `CREATE OR REPLACE VIEW` keeps
-what each column still there means, sets what its outputs say inline over it, and a rename or a clone takes it along. A table keeps it on the column
-itself, through a rename of the column. A key no one knows is refused by name, and so is one that comes in a
-later step, never ignored.
-
-A view, a materialized view, a table and a schema say what they mean the same way, without `ALTER COLUMN`:
-a label, synonyms and instructions, and for a table or a view its `hierarchy`, its drill levels from the
-coarsest down, which dashboards and agents break a number down along. Each level is a column of its own:
-
-```sql
--- Labels and instructions for the view
-ALTER VIEW sales SET (
-  label = 'Sales',
-  instructions = 'One row per order; void orders never count.'
-);
-
--- Synonyms and a hierarchy for the customers
-ALTER TABLE customers SET (
-  synonyms = ['accounts', 'clients'],
-  hierarchy = 'region > name'
-);
-
--- A label and a comment for the orders
-ALTER TABLE orders SET (
-  label = 'Orders',
-  comment = 'One row per order, as the shop sent it'
-);
-
--- Drop the label again
-ALTER TABLE orders RESET (label);
-
--- A schema, with its own instructions
-CREATE SCHEMA crm;
-
--- The schema's instructions
-ALTER SCHEMA crm SET (
-  instructions = 'The fiscal year starts on 1 April. A customer is a paying account.'
-);
-```
-
-In a cluster being upgraded, a table's, a view's or a schema's own meaning waits until every node runs a release
-that keeps it (lake format 12): until then it is refused (0A000). A column's meaning doesn't wait.
-
-A table's `SET (…)` also sets its options (`ttl`, `publish`, …), and its `RESET (…)` takes them off, so no
-key is both; a list of both kinds is refused, naming which is which. `CREATE OR REPLACE` of a view or a materialized view keeps what it and its
-columns still there mean, and drops a hierarchy that names a column the new query lacks. `pondra.about_options`
-lists the keys:
-
-{/* about:options */}
-| Option | Value | Said of | What it says |
-|---|---|---|---|
-| `binding` | one of 'object' or 'name' | views | what a rename of what this view reads does to it: 'object' follows the object through renames, 'name' stays on the name |
-| `format` | text | columns | how a value is shown (currency, percent, accounting) |
-| `hierarchy` | columns, coarsest first: 'a > b; c > d' | tables and views | its drill levels, coarsest first, which dashboards and agents break a number down along |
-| `instructions` | text | columns, tables, views, schemas and every other kind | guidance for agents (only paid orders count; the fiscal year starts in April) |
-| `label` | text | columns, tables, views, schemas and every other kind | the name people see (Net revenue) |
-| `over_time` | one of 'last', 'first' or 'avg' | measures | how a measure of a balance or a level adds up over the view's time column: its value at the group's last or first time, or the average over its times, not the sum over every row |
-| `private` | true or false | measures | a measure only the view's other measures read: queries, SELECT * and the listings (find, describe, MCP, the published metrics) don't show it |
-| `synonyms` | a list of text | columns, tables, views, schemas and every other kind | other words people use for it, which find matches |
-| `time` | a column | views | its time column, a dimension of the view: running and rolling totals (AT (WHERE day &lt;= CURRENT day)) take their periods from its calendar, so a period with no rows is still one |
-| `unit` | text | columns | what a number counts (USD, ms, orders) |
-{/* /about:options */}
-
-`comment` is a key of every one of them too: `SET (comment = '…')` writes what `COMMENT ON` writes, so
-the two are one field, and `SHOW CREATE` gives it back as `COMMENT ON`.
-
-Agents and tools read it where they read the tables and columns. MCP's `list_tables` puts each key beside
-the table's or the column's name (a view lists the columns that say what they mean) and gives what the schemas
-of those tables say under `schemas`. `find` matches a label and synonyms, so an agent asked about turnover finds
-`revenue` and one asked about clients finds `customers`. [`pondra.parts`](/pondra/sql/system-tables/#parts-and-finding-things)
-and `pondra.objects` have a column for each key:
-
-```sql
--- The labels and synonyms of revenue
-SELECT name, label, synonyms, unit
-FROM pondra.parts
-WHERE object = 'sales' AND name = 'revenue';
-
--- Everything that matches the word turnover
-SELECT kind, name, matched FROM pondra.find('turnover', kind => 'measure');
-
--- Everything with a label or with instructions
-SELECT kind, name, label, instructions
-FROM pondra.objects
-WHERE label IS NOT NULL OR instructions IS NOT NULL;
-```
-
-## Tag it
-
-A tag marks a table, a view, a materialized view, a schema or a column of one as one of a kind: `certified`,
-`deprecated`, `pii`. It is a name, and a value where one helps. There is nothing to make first: a tag is there
-once something carries it.
-
-```sql
--- Tags on a column, a view and a schema, then one tag goes
-ALTER TABLE customers ALTER COLUMN name SET TAG pii;
-ALTER VIEW sales SET TAG certified, domain = 'sales';
-ALTER SCHEMA crm SET TAG owner = 'growth';
-ALTER VIEW sales UNSET TAG domain;
-
--- The view's definition, with its tags
-SHOW CREATE VIEW sales;
-```
-
-A tag's name is written as a column's is: `PII` and `pii` are one tag, `"PII"` another. Databricks'
-`SET TAGS ('pii', 'domain' = 'sales')` and `UNSET TAGS ('pii')` read the same, each name as written. `SHOW CREATE`
-writes them back as `SET TAG`, after what the thing means, and they go wherever what it means goes. Who may tag a
-thing is who may say what it means. `tags` is no key of `SET (…)`: it is refused there, pointing at `SET TAG`, and
-so is a tag given twice in one statement or a value that isn't a quoted string.
-
-[`pondra.tags`](/pondra/sql/system-tables/#parts-and-finding-things) lists them, a row a tag, and MCP's
-`list_tables` gives each table's, view's, column's and schema's under `tags`, beside what it means:
-
-```sql
--- Every tag, by object and column
-SELECT kind, object, column_name, tag, value
-FROM pondra.tags
-ORDER BY object, column_name, tag;
-```
-
-A column's tags follow its values. A view's column, or a table's column filled from a tagged one, takes its tags.
-`pondra.tags` shows such a tag as `inherited`, with the column it is set on
-([how](/pondra/sql/system-tables/#parts-and-finding-things)), so a copy of an email stays `pii`.
-
-## Ask it
-
-A verified question is a question in words and the query that answers it, kept on a view or a schema.
-Agents learn from them how this database's numbers are asked for, and people find them as they find the
-rest. The query names its numbers with `MEASURE(…)`, so a question never writes out what a number means
-itself:
-
-```sql
--- A question on the view, answered by a query
-ALTER VIEW sales ADD QUESTION top_regions 'Which regions sell most?' AS
-  SELECT region, MEASURE(revenue) AS revenue
-  FROM sales
-  ORDER BY revenue DESC
-  LIMIT 5;
-
--- A question on the schema
-ALTER SCHEMA crm ADD QUESTION IF NOT EXISTS revenue_total 'What is our revenue?' AS
-  SELECT MEASURE(revenue) AS revenue
-  FROM sales;
-
--- The questions there are
-SELECT object, name, comment AS question, definition
-FROM pondra.parts
-WHERE kind = 'question';
-
--- Remove the schema's question
-ALTER SCHEMA crm DROP QUESTION IF EXISTS revenue_total;
-```
-
-The query is planned as it is added, so one that names a table, a column or a measure that isn't there is
-refused then, and so is one that names no measure. A name already taken is refused too: there is no
-`OR REPLACE`, so `DROP QUESTION` it and `ADD` it again. A question is kept with its view or schema:
-`SHOW CREATE` writes it back, `CREATE OR REPLACE VIEW` keeps it, and it goes with a rename, a clone and a
-drop. [`pondra.parts`](/pondra/sql/system-tables/#parts-and-finding-things) lists each as a part of kind
-`question`, its words as its comment and its query as its definition, and `pondra.find` finds it by its
-words. Only a view and a schema of its own keep questions; `public` has none.
-
-An agent over [MCP](/pondra/reference/mcp/) gets them with the `questions` tool, each with its query.
-
-## What is refused
-
-A measure is refused where it would count a row twice or has no single value per row. Each refusal says
-what to write instead, and carries a code a client can read at every door: 42P17 for a view with measures that
-can't be as written (its shape, a join not onto a key, measures that name each other), 42803 for a measure where it
-has no value (in a `WHERE` or a `GROUP BY`, inside an aggregate, beside a `*`), 42703 for a measure the view doesn't
-have, and 0A000 for what isn't taken yet (a join beside a measure, a measure with a `FILTER`, a measure with `AT (…)` in a
-materialized view):
-
-| You write | Refused with | Write instead |
-|---|---|---|
-| `SELECT region, MEASURE(revenue) AS r FROM sales WHERE revenue > 5 GROUP BY region` | `measure revenue has no value per row: filter it in HAVING` | `HAVING MEASURE(revenue) > 5` after the `GROUP BY` |
-| `SELECT region, sum(revenue * 2) AS x FROM sales GROUP BY region` | `measure revenue inside sum(...): use MEASURE(revenue) alone, or a measure of its own` | `MEASURE(revenue) * 2`, or a measure of its own in the view |
-| `SELECT MEASURE(revenue) FROM sales s JOIN customers c ON s.region = c.region` | `a query with measures reads its view alone: join inside the view, where its joins are checked` | Put the join in the view's `FROM` |
-| `SELECT MEASURE(nothing) FROM sales` | `no measure nothing in sales (its measures: revenue, customers, per_customer)` | The name of one of the view's measures |
-| `CREATE VIEW … AS SELECT status, sum(amount) AS MEASURE m FROM orders GROUP BY status` | `a view with measures has no GROUP BY: its dimensions are its grouping` | Drop the `GROUP BY`: the plain columns are the grouping |
-| `CREATE VIEW … FROM orders o LEFT JOIN customers c ON o.status = c.region` | `customers is joined on (region), not on a key ((id)): a join in a view with measures must be many-to-one` | Join on the table's key: `ON o.customer_id = c.id` |
-| `CREATE VIEW … FROM orders o LEFT JOIN orders o2 ON o.id = o2.id` | `orders has no key (a PRIMARY KEY or UNIQUE; NOT ENFORCED is enough): a join to it could count rows twice` | Join only onto a table or view that has a key |
-| `SELECT status, region AT (ALL) FROM sales GROUP BY status, region` | `AT (…) follows a measure of sales, not region` | `AT` after `MEASURE(…)`: a plain column has one value per row already |
-| `SELECT region FROM sales WHERE MEASURE(revenue) AT (ALL) > 50 GROUP BY region` | `AT (…) gives a measure's value: use it in the SELECT list, HAVING or ORDER BY, not WHERE` | `HAVING MEASURE(revenue) AT (ALL) > 50` |
-| `SELECT region, MEASURE(revenue) AT (ALL city) FROM sales GROUP BY region` | `AT (ALL city): no dimension city in sales (its dimensions: day, region, status)` | One of the view's dimensions |
-| `SELECT region, MEASURE(revenue) FILTER (WHERE status = 'paid') AS paid FROM sales GROUP BY region` | `measure(revenue) FILTER (WHERE …) isn't taken: a measure is read over its group's context, so write MEASURE(revenue) AT (SET d = v) for one value of a dimension the query doesn't group by …` | `MEASURE(revenue) AT (SET status = 'paid')` (while `status` isn't grouped), or a boolean dimension in the view and `AT (SET that = true)` |
-| `SELECT region, MEASURE(revenue) AT (SET day = CURRENT day - INTERVAL '1 day') AS r FROM sales GROUP BY region` | `CURRENT day needs day in GROUP BY, or WHERE day = …: it is the group's value of day` | `GROUP BY region, day`, or a `WHERE day = …` that pins the day |
-| `SELECT region, balance FROM accounts GROUP BY region` (no time column) | `measure balance adds up over time as over_time = 'last' says, and accounts has no time column to say which time is last: ALTER VIEW accounts SET (time = 'day')` | Name the view's time column |
-| `SELECT region, revenue, tickets FROM sales JOIN support USING (region) GROUP BY region` (no fact on `support`) | `views with measures join on dimensions that link to one key: support.region has no link to regions.code, as sales.region has: ALTER VIEW support ADD FOREIGN KEY (region) REFERENCES regions (code) NOT ENFORCED` | Add the fact the message names |
-| `SELECT region, revenue, tickets FROM sales JOIN support USING (region) WHERE status = 'paid' GROUP BY region` | `WHERE sales.status: status is a dimension of sales alone, …` | Filter `sales` alone first, in a `WITH` query |
-| `CREATE VIEW … AS WITH RECURSIVE r AS (…) SELECT n, count(*) AS MEASURE c FROM r` | `a view with measures has no WITH RECURSIVE: make the recursive part a view of its own` | A plain view of the recursive query, and the view with measures over it |
-
-### In a materialized view
-
-A materialized view can hold measures too, written as a view's, with no GROUP BY: its other columns are its grain.
-It keeps each measure worked out at its grain from each change, as a GROUP BY view keeps its groups (an average its
-sum and count), so `SELECT * FROM daily` reads them without reading the rows under it, and `SHOW CREATE` gives its
-query as written. A query naming one of its measures reads it as it reads a view's: at its own grain, and from the view's
-stored rows: every measure whose parts it keeps (sums, counts, minimums, maximums, averages, variances and expressions over
-them), at its grain or coarser, kept in each commit. A distinct count, a median, a private measure, a read inside a
-transaction or by a user with limited grants, or a view kept by key or on a schedule, is worked out from the rows under it,
-so a measure gives the same answer either way.
-
-## Key facts on views
-
-A view can say its keys as facts, the way a table does. Nothing checks them, because a view holds no rows
-of its own to check.
-
-```sql
--- A view with a primary key, not enforced
-CREATE VIEW customer_list (PRIMARY KEY (id) NOT ENFORCED) AS
-  SELECT id, name, region
-  FROM customers;
-
--- A unique key on name, not enforced either
-ALTER VIEW customer_list
-  ADD CONSTRAINT customer_list_name_key UNIQUE (name) NOT ENFORCED;
-
--- The view's definition, with its keys
-SHOW CREATE VIEW customer_list;
-```
-
-```text
-[{"definition":"CREATE VIEW customer_list (\n  CONSTRAINT customer_list_pkey PRIMARY KEY (id) NOT ENFORCED,\n  CONSTRAINT customer_list_name_key UNIQUE (name) NOT ENFORCED\n) AS\nSELECT id, name, region\n  FROM customers;"}]
-```
-
-- `ALTER VIEW v DROP CONSTRAINT name` removes one. `ALTER VIEW v ADD CONSTRAINT IF NOT EXISTS name …`
-  adds nothing when the name is there, so a file of them runs twice safely.
-- `CREATE OR REPLACE VIEW` keeps the facts while their columns are still in the view. One that drops a
-  column a fact names is refused, and the message says which `DROP CONSTRAINT` to run first.
-- `FOREIGN KEY (col) REFERENCES t (col) NOT ENFORCED` works the same way.
-
-The facts show in `SHOW CREATE VIEW`, in [`pondra.parts`](/pondra/sql/system-tables/#parts-and-finding-things)
-as `key` and `link` parts, and in Postgres's `pg_constraint`, where BI tools read relationships. A measure's
-join onto a view takes the view's `PRIMARY KEY` as a key.
-
-To find every measure and key in a lake, use `pondra.find` (see the [system tables](/pondra/sql/system-tables/#parts-and-finding-things)),
-or let an agent do it through MCP (see [agents](/pondra/guides/agents/#find-what-the-data-means)).
-To see one measure in full, `pondra.describe('sales.revenue')` gives its expression, what it means, its view's tags and the tables the view reads ([describing a name](/pondra/sql/system-tables/#describing-a-name)).
-
-## Checks on a query
-
-A query can be good SQL and still count wrong. Pondra reads each query for three such slips and tells you with a
-warning (SQLSTATE `01000`), leaving the answer as it is:
-
-| The query | What it is told |
-|---|---|
-| `SELECT sum(o.amount) FROM orders o JOIN lines l ON l.order_id = o.id` | `sum(o.amount) counts each orders row once per lines row: lines.order_id is a foreign key to orders.id (one to many). Add it up before the join, or ask a measure view` |
-| `SELECT region, sum(amount) FROM orders GROUP BY region`, where `sales` has `sum(amount) AS MEASURE revenue` over `orders` | `sum(amount) over orders is the measure revenue of sales: SELECT MEASURE(revenue) … FROM sales` |
-| `SELECT * FROM orders_old`, after `ALTER TABLE orders_old SET TAG deprecated = 'use orders'` | `orders_old is tagged deprecated: use orders` |
-
-- Only key facts say a join is one to many: a `PRIMARY KEY` or `UNIQUE` on `orders.id`, and a `FOREIGN KEY` on
-  `lines.order_id` that references it (`NOT ENFORCED` is enough). A join no fact speaks of is never told, and neither
-  is `min`, `max`, `count(*)` or `count(DISTINCT …)`, which a repeated row doesn't change.
-- A measure is offered only where its view reads that table alone, with no `WHERE` of its own, and the query doesn't
-  read the view. A private measure is never offered.
-- A deprecated table or view is told where the query names it, not where a view the query reads does.
-
-The warning is a Postgres `WARNING` notice, HTTP's `x-pondra-notices` header and part of MCP's answer. How strongly
-a query is told is the `measure_checks` setting and the role option
-[`MEASURE_CHECKS`](/pondra/guides/security/#quotas): `notice` (the default), `error` (the query is refused before it
-runs, SQLSTATE `42000`, in the warning's words) or `off`. The strictest of the role's and the session's holds, so a
-session may make itself stricter and never looser, and a role that `WRITES TO BRANCH`, an agent's, is `ERROR` unless
-it says otherwise. `SHOW measure_checks` gives the session's:
-
-```sql
--- Make the measure checks errors
-SET measure_checks = 'error';
-
--- Read the setting back
-SHOW measure_checks;
-```
-
-## Draw the schema
-
-`SHOW CREATE SCHEMA` writes a schema again as SQL. With `WITH (format = 'mermaid')` it draws it instead, as one
-[Mermaid](https://mermaid.js.org/syntax/entityRelationshipDiagram.html) `erDiagram` in its `definition`, which GitHub,
-GitLab and most Markdown viewers draw.
-
-```sql
--- A schema for the shop
-CREATE SCHEMA shop;
-
--- Customers, with a key and a unique email
-CREATE TABLE shop.customers (
-  id    BIGINT,
-  email VARCHAR,
-  PRIMARY KEY (id) NOT ENFORCED,
-  UNIQUE (email) NOT ENFORCED
-);
-
--- Orders, and the customer each one is for
-CREATE TABLE shop.orders (
-  id          BIGINT,
-  customer_id BIGINT,
-  amount      DOUBLE,
-  PRIMARY KEY (id) NOT ENFORCED,
-  FOREIGN KEY (customer_id) REFERENCES shop.customers (id) NOT ENFORCED
-);
-
--- A view with a revenue measure
-CREATE VIEW shop.sales AS
-  SELECT customer_id, sum(amount) AS MEASURE revenue
-  FROM shop.orders;
-
--- The schema as a Mermaid diagram
-SHOW CREATE SCHEMA shop WITH (format = 'mermaid');
-```
-
-Its `definition`:
-
-```text
-erDiagram
-    customers
-    orders
-    orders }o..|| customers : "orders_customer_id_fkey"
-```
-
-- `level = 'conceptual'`, the default, draws the tables and views that have a key or a link, and their links.
-- `level = 'logical'` draws every table and view of the schema with its columns and their types. A column of a key
-  is marked `PK` (`UK` for a `UNIQUE` one), a link's column `FK`, and a measure shows its expression.
-- A link is drawn many to one, or one to one when its columns are its own table's key; solid when its table's key
-  holds its columns, dashed when not. Whether a column may be NULL isn't drawn.
-- A link to a table of another schema draws that table by its name, with nothing inside.
-- What is drawn is what you may see: a column you may not read isn't drawn, and neither is a key or link that names one.
-- `format = 'sql'` is the default and gives the statements, as `SHOW CREATE SCHEMA shop` does. A `level` with it is
-  refused (`42601`), and so is an unknown format or level (`22023`) or a format for a kind it doesn't draw (`0A000`).
-  `pondra.kinds` lists every other format (`WHERE "is" = 'format'`), with the `SHOW CREATE` statements that take it.
-
-```sql
-SHOW CREATE SCHEMA shop WITH (format = 'mermaid', level = 'logical');
-```
-
-```text
-erDiagram
-    customers {
-        bigint id PK
-        text email UK
-    }
-    orders {
-        bigint id PK
-        bigint customer_id FK
-        double_precision amount
-    }
-    sales {
-        bigint customer_id
-        double_precision revenue "measure sum(amount)"
-    }
-    orders }o..|| customers : "orders_customer_id_fkey"
-```
-
-## Write it as an Ossie model
-
-[Apache Ossie](https://ossie.apache.org/) (incubating) is the open format other tools read a semantic model in: YAML
-of datasets, their fields and keys, the relationships between them, and metrics. `WITH (format = 'ossie')` writes a
-schema as one, or `SHOW CREATE VIEW v WITH (format = 'ossie')` one view.
-
-```sql
-SHOW CREATE SCHEMA shop WITH (format = 'ossie');
-```
-
-```yaml
-# Apache Ossie 0.3.0.dev0: schema shop of database lake, written by Pondra
-version: 0.3.0.dev0
-name: shop
-datasets:
-- name: customers
-  source: lake.shop.customers
-  primary_key:
-  - id
-  unique_keys:
-  - - email
-  fields:
-  - name: id
-    expression:
-      sql: id
-    datatype: Integer
-  - name: email
-    expression:
-      sql: email
-    datatype: String
-  nonportable_extensions:
-  - vendor_name: PONDRA
-    data:
-      sql: |-
-        CREATE TABLE shop.customers (
-          id bigint,
-          email text,
-          CONSTRAINT customers_pkey PRIMARY KEY (id) NOT ENFORCED,
-          CONSTRAINT customers_email_key UNIQUE (email) NOT ENFORCED
-        );
-- name: orders
-  source: lake.shop.orders
-  primary_key:
-  - id
-  fields:
-  - name: id
-    expression:
-      sql: id
-    datatype: Integer
-  - name: customer_id
-    expression:
-      sql: customer_id
-    datatype: Integer
-  - name: amount
-    expression:
-      sql: amount
-    datatype: Float
-  nonportable_extensions:
-  - vendor_name: PONDRA
-    data:
-      sql: |-
-        CREATE TABLE shop.orders (
-          id bigint,
-          customer_id bigint,
-          amount double precision,
-          CONSTRAINT orders_pkey PRIMARY KEY (id) NOT ENFORCED,
-          CONSTRAINT orders_customer_id_fkey FOREIGN KEY (customer_id) REFERENCES shop.customers(id) NOT ENFORCED
-        );
-- name: sales
-  source: lake.shop.orders
-  fields:
-  - name: customer_id
-    expression:
-      sql: customer_id
-    datatype: Integer
-  metrics:
-  - name: revenue
-    expression:
-      sql: sum(source.amount)
-    datatype: Float
-  nonportable_extensions:
-  - vendor_name: PONDRA
-    data:
-      sql: |-
-        CREATE VIEW shop.sales AS
-        SELECT customer_id, sum(amount) AS MEASURE revenue FROM shop.orders;
-relationships:
-- name: orders_customer_id_fkey
-  from: orders
-  to: customers
-  from_columns:
-  - customer_id
-  to_columns:
-  - id
-```
-
-- The model is the schema: its comment is the `description`, and its instructions, synonyms and questions are the
-  `ai_context`.
-- Each table and view is a dataset, its key facts its `primary_key` and `unique_keys`, each column that isn't a measure
-  a field with its `datatype`.
-- A view with measures over one table is written over that table, as Ossie means a model: the table (with the view's
-  `WHERE`, as a query) is its `source`, each field is its expression and each measure a metric of its aggregate,
-  the table's columns written `source.c` and a measure it names written out. A view with measures over a join is its
-  own `source`, each measure `AGG(source.m)`.
-- A measure at another context (`AT (…)`), or one naming one, is worked out over other rows than its group's, which no
-  Ossie metric can say: it is left out of the metrics, the head says so, and the `PONDRA` statements make it again.
-- Links between the schema's tables are its `relationships`. One to a table of another schema can't be, and the
-  document's head says so in a comment, as it says anything else it leaves out.
-- Each dataset carries the statements that make it again (labels, formats, tags and questions too) under
-  `nonportable_extensions`, vendor `PONDRA`, which other tools keep as they are.
-- What is written is what you may see, as for the diagram, and a view's code only if you may see code.
-- The version written is the spec's current draft, `0.3.0.dev0`. `format = 'ossie'` takes no `level` (`42601`).
-
-### Read a model in
-
-`pondra.from_ossie('<document>' [, into => 'schema'])` reads an Ossie document, YAML or JSON, and gives the statements
-that make it here: one row for each thing it holds, with its `kind`, its `item`, its `outcome` (`kept`, `changed` or
-`dropped`), the `reason`, and the `statement`. Nothing runs: read the rows, then run the statements.
-
-```sql
--- Read an OSSIE file as measures and questions
-SELECT outcome, item, coalesce(statement, reason) AS what
-FROM pondra.from_ossie($$
-version: 0.3.0.dev0
-name: web
-datasets:
-  - name: orders
-    source: shop.orders
-    primary_key: [id]
-    fields:
-      - {name: id, expression: {sql: id}}
-      - {name: customer_id, expression: {sql: customer_id}}
-    metrics:
-      - {name: revenue, expression: {sql: SUM(source.amount)}}
-    ai_context:
-      synonyms: [purchases]
-      examples: [Who spends most?]
-$$);
-```
-
-```text
-[{"outcome":"kept","item":"web","what":"CREATE SCHEMA IF NOT EXISTS web"},
- {"outcome":"kept","item":"web.orders","what":"CREATE VIEW web.orders (PRIMARY KEY (id) NOT ENFORCED) AS SELECT id, customer_id, SUM(source.amount) AS MEASURE revenue FROM shop.orders AS source"},
- {"outcome":"dropped","item":"web.orders","what":"ai_context's examples: a question here is its words and the query that answers it (ALTER … ADD QUESTION name 'words' AS SELECT …)"},
- {"outcome":"kept","item":"web.orders","what":"ALTER VIEW web.orders SET (synonyms = ['purchases'])"},
- {"outcome":"kept","item":"web.orders.id","what":"a column of the view"},
- {"outcome":"kept","item":"web.orders.customer_id","what":"a column of the view"},
- {"outcome":"kept","item":"web.orders.revenue","what":"a measure of the view"}]
-```
-
-A row with no `statement` says why in its `reason`: the fields and the metric are in the view's statement, and the
-example question is dropped.
-
-- A dataset becomes a view over its source, which the view names `source`: each field a column, each metric a
-  measure, its keys the view's key facts, its `description` a comment, and its `ai_context` instructions and synonyms
-  (and a field's `label`) what it means.
-- A model's metric of one dataset becomes that dataset's measure (`changed`). One across datasets is `dropped`, saying
-  which it reads: a measure is one view's.
-- A relationship becomes a link, `ALTER VIEW … ADD CONSTRAINT … FOREIGN KEY (…) REFERENCES … NOT ENFORCED`, written
-  from its many side.
-- An example question is `dropped`: a question here is its words and the query that answers it. So is another
-  vendor's `nonportable_extensions`, by the vendor's name, and anything else Ossie holds that nothing here says.
-- Without `into`, a dataset Pondra wrote gives back the statements it was written from, its labels, formats, tags
-  and questions too. With `into`, each one is made from its Ossie parts, in that schema.
-- A document from elsewhere brings no statement of its own. A `source` is a table's name or one query that only
-  reads, written back as it parses; anything else drops its dataset. Statements under vendor `PONDRA` are taken only
-  when each is one `SHOW CREATE` writes for that dataset (its `CREATE`, a `COMMENT ON` it or its columns, an `ALTER`
-  that says what it means); else that row is `dropped` and the dataset is made from its Ossie parts.
-- The older shape is read too (0.1.1's `semantic_model` list, `dialects` and `custom_extensions`). An expression only
-  in another dialect is kept as written and marked `changed`.
-- A document that isn't YAML or JSON is refused (`22P02`), and so is `into` for a document of several models (`22023`).
+- [Measures and key facts](/pondra/sql/measures/): every form of `MEASURE`, each option, tags, keys and the refusals.
+- [Connect an AI agent](/pondra/guides/agents/): how an agent asks for a number by name.

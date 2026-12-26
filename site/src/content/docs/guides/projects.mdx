@@ -1,36 +1,26 @@
 ---
-title: Projects
-description: Keep what every object in a database is in a folder of files, then plan, apply, test, capture and export it; protect production, and set up CI with pondra ci init.
+title: Keep a project in files
+description: Describe a database's objects in files, see what an apply would change, then apply it and run its tests.
 ---
 
-import Ways from '../../../components/Ways.astro';
+A project is a folder, usually in Git, that says what every object in a database is: its tables, views,
+functions, roles and grants. `pondra plan` shows what an apply would change, and `pondra apply` makes the
+database match the folder. The same folder makes the same database again on a branch, a test server or production.
 
-A project is a folder, usually in Git, that says what every object in a database is: its tables,
-views, functions, roles and grants. `pondra plan` shows what an apply would change, `pondra apply`
-makes the database match the folder, and `pondra test` runs the queries in `tests/`. The same folder
-then makes the same database again on a branch, a test server or production.
+**When to use it:** a database must exist in more than one place, or its changes should be read as text
+before they land.
 
 ## Start a project
 
-`pondra init` makes the folder:
+`pondra init` makes the folder, with `pondra.toml`, and these folders:
 
-- `pondra.toml`: the project's name and its environments ([below](#pondratoml));
-- `objects/`: `CREATE` statements and `GRANT`s, in any layout, several to a file: tables, views,
-  materialized views, functions, macros, procedures, tasks, secrets, roles, sequences, indexes and enum
-  types;
-- `migrations/`: one-off steps, such as a rename or a backfill, each run once in each database, in
-  name order, after the objects and columns an apply adds and before what it replaces. A new database
-  is made as `objects/` says now, so there they are recorded as run, not run;
-- `seeds/`: the rows a new database starts with (`INSERT …`), loaded once when an apply makes it, in
-  name order. A branch has its base's rows instead;
-- `tests/`: queries; any row one returns is a failure. They run after every apply (`--no-test` skips
-  them). `pondra init` writes one, `views_kept_from_the_change.sql`: it fails on each materialized
-  view that [runs its whole query again](/pondra/concepts/views/#see-how-it-would-be-kept) as its
-  tables change, naming it and why (one on a `SCHEDULE` or `AFTER` a task is left out). Delete it to
-  allow one.
+- `objects/`: `CREATE` statements and `GRANT`s, in any layout, several to a file.
+- `seeds/`: the rows a new database starts with. They load once, when an apply makes the database.
+- `migrations/` and `tests/`: one-off steps, and queries. [Migrations](#migrations) and [Tests](#tests) have them.
 
-`pondra init` also writes a `.gitignore` that leaves out `lake/`, the folder that
-[`pondra apply local`](#pondratoml) uses for this machine's own database.
+It also writes a `.gitignore` that leaves out `lake/`, this machine's own database.
+
+The example makes a project with a table, a view, a seed and a test, then applies it to a local node:
 
 ```bash
 # Make the project, with its first objects and seed rows
@@ -64,41 +54,10 @@ local: apply 1
   console: http://127.0.0.1:8080/
 ```
 
-Every apply is recorded in `pondra.applies`, with the commit it was of:
+### Name the environments
 
-<Ways sql={`SELECT id, project, status FROM pondra.applies ORDER BY id;`} />
-
-```text
-id | project | status
----+---------+-------
- 1 | shop    | ok
-```
-
-A caller may say what the apply is (`kind`), its `tag`, its CI `run`, its `change` reference and, for an emergency, its
-`reason`; the record keeps them with the plan it applied.
-
-## Sign in to a server
-
-`pondra login` keeps a token for each server that `pondra.toml` names, for every command after it.
-With no URL it signs in to each of them. It asks for a token, or opens the browser where the server has
-[single sign-on](/pondra/guides/single-sign-on/). `--user` signs in as a user with its
-password instead (`PONDRA_PASSWORD`, or asked for).
-
-```bash norun
-# Asks for a token, kept in ~/.pondra
-pondra login https://pondra.acme.com
-
-# Or log in as a user, with the user's password
-pondra login https://pondra.acme.com --user ali
-```
-
-Any command also takes `--url` and `--token`, or `PONDRA_TOKEN`, in place of a saved login.
-
-## pondra.toml
-
-`pondra.toml` names the project and where its databases are. Each `[env.NAME]` is a database a command
-can name, as in `pondra apply prod`. A name the file doesn't declare is a branch, and a branch's
-database takes the values of `[env.dev]`.
+`pondra.toml` says where each database is. Each `[env.NAME]` is a database that a command can name, as in
+`pondra apply prod`:
 
 ```toml
 [project]
@@ -108,33 +67,25 @@ server = "https://pondra.acme.com"   # every database here is /db/<name>
 [env.prod]
 protected = true                     # its objects change only by an apply
 values = { min_order = 10 }          # what $min_order is in prod's statements
-attach.events = { type = "kafka", url = "kafka://kafka.acme.internal:9092" }
 
 [env.test]
 clone = "prod"                       # made from prod once, then applied on each merge
 
-[env.dev]                            # what every branch takes
+[branch]                             # what every branch takes
 values = { min_order = 0 }
-
-[secrets]
-crm_token = "env:CRM_TOKEN"          # $crm_token, from the applying machine's environment
 ```
 
-- `server` (or an environment's own `server`, or `url`) says where a database is. A `lake` in place of
-  a `url` is a folder or bucket the command starts a node for. `[env.local]` (or no entry at all) with
-  `pondra apply local` is this machine's own lake in `lake/`, with no server.
-- `clone` names the database a branch or `[env.test]` is made from. It is made the first time a command
-  needs it, with no data copied.
-- `values` are what `$name` stands for in the statements of that environment.
-- `attach.NAME` (as above) attaches an outside lake or catalog. `read_only = true` attaches it read-only, and
-  `endpoint` names an Iceberg catalog's endpoint, as ATTACH's options do.
-- `protected` is covered under [Protected production](#protected-production).
-- `[secrets]` takes a value from the applying machine's environment. It is never written to a database
-  or a file.
+- **`[branch]` is for every branch**: a Git branch whose name the file doesn't declare takes its `values` and `clone`.
+- **`clone` names the database** that a branch or `[env.test]` starts as, made with no data copied.
+- **`secrets` belongs to one environment.** Each value is read from the applying machine's environment, sent only
+  with that environment's apply, and never written down.
+- **A misspelled key is refused**, with the key it may have meant: `protcted` answers `did you mean protected?`.
+- [pondra.toml](/pondra/reference/cli/#pondratoml) lists every key.
 
-## Plan a change
+## See the plan
 
-`pondra plan` shows what `pondra apply` would do, and changes nothing. Change a file, then plan:
+`pondra plan` shows what `pondra apply` would do, and changes nothing. Change a file, then plan. This change
+adds a column, and changes the view:
 
 ```bash
 # Add a column to the orders, and change the big view
@@ -155,111 +106,119 @@ local: after apply 1
   ~ view       sales.big     replaced
 ```
 
-Apply again and nothing changes. A plan that is refused (below) says why, and `pondra apply` doesn't run
-it.
+A refused plan says why, and the apply doesn't run it.
 
 ## Apply it
 
-`pondra apply` plans, applies each step, then runs `tests/`. It exits with 1 when a step or a test
-fails. The steps are the ones the plan showed: if someone applied in between, the apply is refused, and
-you plan again.
+`pondra apply` makes the plan, applies each step, then runs `tests/`. It exits with 1 when a step or a test fails.
+The steps are the ones the plan showed. If someone applied in between, the apply is refused, and you plan again.
+Each apply is recorded in `pondra.applies`, with the commit it was made from.
 
 ```bash
-cd shop
-
 # Apply the change to the local node
+cd shop
+pondra apply --url http://127.0.0.1:8080
+```
+
+- `--watch` applies again on every save of the project's files, until Ctrl-C. It never applies to production,
+  to `main` or to a protected database.
+- `--no-test` skips `tests/`, and `--prune` drops the objects that the project no longer declares.
+- `--fresh` makes a branch, or `[env.test]`, again from its `clone`. The [command line](/pondra/reference/cli/#pondra-plan-apply-and-the-projects-commands)
+  lists every flag.
+
+### What an apply changes
+
+- **A table changes in place** by columns added at the end, types widened while no view reads the column, and its
+  options. Sequences, enum types and indexes change in place too. A renamed or dropped column is refused, with the
+  migration to write. An apply never loses data unasked.
+- **A view that changed is replaced.** A materialized view is made again from the rows already there. The old one
+  answers until the new one is filled, and then one commit swaps them. A view or share made by hand on top of it
+  has to be made again by you.
+- **Each object has one owner.** Drift is listed, and the apply puts it back. An apply changes only its own project's
+  objects. One apply runs at a time, from the plan it showed, and if it stops half way, applying again finishes it.
+
+A project kept in the workspace applies from SQL too: `CALL plan('shop', env => 'prod')` lists the plan as rows,
+and `CALL apply('shop', env => 'prod', test => true)` applies it.
+
+## Tests
+
+`tests/` holds queries. Each should return no rows: any row it returns is a failure. The tests run after every
+apply, and `pondra test` runs them alone. This one fails when a sale has no amount:
+
+```bash
+# A test that fails when a sale has no amount
+cd shop
+echo "SELECT * FROM sales.orders WHERE amount IS NULL" > tests/amount_known.sql
+
+# Run the tests on the local node
+pondra test --url http://127.0.0.1:8080
+```
+
+```text
+local:
+  ✓ tests      3 passed
+```
+
+`pondra init` also writes `views_kept_from_the_change.sql`. It fails on each materialized view that
+[runs its whole query again](/pondra/concepts/views/#see-how-it-would-be-kept) as its tables change. Delete it to allow one.
+
+## Migrations
+
+A migration is a step that runs once in each database, in name order, after the objects and columns an apply adds.
+Use one for what a declaration can't say, such as a backfill. A new database is made as `objects/` says now, so its
+migrations are recorded as run, and none runs.
+
+Pondra knows a migration by its text, so one that is renamed doesn't run again. One that was edited after it ran is
+refused by name, and so is a new one whose name sorts before a migration already run: give it a later number.
+
+This one fills in the channel of the orders made before the column existed. It runs after the change in
+[See the plan](#see-the-plan):
+
+```bash
+# A backfill: the orders made before the channel was known
+cd shop
+echo "UPDATE sales.orders SET channel = 'web' WHERE channel IS NULL;" \
+  > migrations/001-channel-web.sql
+
+# Apply it: the migration runs once here
 pondra apply --url http://127.0.0.1:8080
 ```
 
 ```text
-local: apply 2
-  ~ table      sales.orders  ADD COLUMN channel text
-  ~ view       sales.big     replaced
-  ✓ tests      2 passed
+local: apply 3
+  ▶ migration  001-channel-web.sql  ran
+  ✓ tests      3 passed
   console: http://127.0.0.1:8080/
 ```
 
-The apply's options:
+## Someone changed it by hand
 
-- `--watch` applies again on every save of the project's files until Ctrl-C. It never applies to
-  production, to `main` or to a protected database.
-- `--fresh` makes a clone (a branch, or `[env.test]`) again from the database it is cloned from.
-- `--no-test` skips `tests/`; `--prune` drops the objects the project no longer declares.
-
-Every command and flag is in the [command line reference](/pondra/reference/cli/).
-
-A project kept in the workspace applies from SQL too. `CALL plan('shop', env => 'prod')` lists the plan
-as rows (`mark`, `change`, `kind`, `name`, `what`), where `change` is one of `create`, `alter`,
-`replace`, `rebuild`, `migrate`, `record` (a migration a new database is marked as having run), `seed`,
-`drop`, `keep` or `refuse`. `CALL apply('shop', env => 'prod', test => true)` applies it.
-
-A database keeps the environment its first apply names (`env`, or `dev` for a branch): an apply naming another is refused (42501), and so is one naming an environment pondra.toml doesn't declare (22023). A clone never takes its base's environment, except `dev`; a restored database takes the one its first apply names.
-
-## What an apply changes
-
-- **A table changes in place** only by columns added at the end, columns put in another order, types
-  widened (while no view reads the column and no materialized view the table) and its options. A column renamed or dropped, or a type changed otherwise,
-  is refused with the migration to write
-  (`ALTER TABLE … RENAME COLUMN …`): a declaration can't tell a rename from a drop and an add, and an
-  apply never loses data unasked. The plan names the views that read the table: the migration drops
-  them first, and the apply makes them again after it.
-- **A sequence, an enum type and an index change in place too.** A sequence's options change with
-  `ALTER SEQUENCE`, and its next value stays; one taken away is refused. A type's labels are only added
-  at the end (`ALTER TYPE … ADD VALUE`), since files keep the labels they were written with. An index is
-  made again: nothing is built for it.
-- **Anything else that changed is replaced.** A materialized view is made again from the rows already
-  there: the old one answers until the new one is filled, then one commit swaps them (one fed by a topic, or
-  published for other engines, is dropped first). One that other materialized views follow is made again with
-  them: all of them, or none if one can't be made. If the
-  server stops in the middle, apply again. A view that follows it, a comment or a share made by hand, which
-  no file of the project says, has to be made again then.
-- **Drift shows.** An object an apply made and someone changed by hand is listed, and the apply puts it
-  back.
-- **One apply at a time**, from the plan it showed. Each statement runs under its own part of the
-  apply's job, so an apply that stopped half way finishes when it runs again.
-- **Each object has one owner.** An apply changes only what its own project made; another project's
-  objects, and objects people made by hand, are left alone. An object the project no longer declares is
-  kept unless you apply with `--prune`.
-- **Not yet:** Python files in `objects/`.
-
-## Changes made in the database
-
-A change made straight in a database (a `CREATE` in a SQL cell, psql, a BI tool) is not written into
-the files on its own: the files say what every database should be, and only you know which change made
-by hand should stay. `pondra status` lists what differs, as `git status` does, and `pondra capture`
-writes the chosen objects into the files. An apply that replaces a hand change keeps the statement it replaced in
-its record (`replaced`), so a hand version is never lost.
-
-Here a view is made by hand, and a column is added to a table, after the apply above:
+A change made straight in a database is not written into the files on its own. `pondra status` lists what differs,
+as `git status` does, and who changed each line and when. Here a view is made by hand, and a column is added,
+after the apply above:
 
 ```bash
 cd shop
 
-# Change the database outside an apply
+# Change the database outside an apply: a view and a column
 curl -s -o /dev/null -X POST http://localhost:8080/sql \
-  -d "CREATE VIEW sales.scratch AS SELECT count(*) AS n FROM sales.orders"
-curl -s -o /dev/null -X POST http://localhost:8080/sql \
-  -d "ALTER TABLE sales.orders ADD COLUMN note VARCHAR"
+  -d "CREATE VIEW sales.scratch AS SELECT count(*) AS n FROM sales.orders;
+      ALTER TABLE sales.orders ADD COLUMN note VARCHAR"
 
 # Show what differs from the files
 pondra status --url http://127.0.0.1:8080
 ```
 
 ```text
-local: after apply 2
+local: after apply 3
 Changed outside an apply (pondra capture NAME writes it into the files, pondra apply puts it back):
   ~ table      sales.orders   columns changed outside an apply: added note
 Untracked (pondra capture NAME):
   ? view       sales.scratch  made outside an apply: in no project's files
 ```
 
-Each line changed outside an apply also says who changed it and when, from `pondra.history`, once the
-node has written the statement there (a second or so after it ran).
-
-`pondra capture` writes what is listed into the files: each object's statement as the database has it
-(the author's own text, when one statement made it), a new file for an untracked object, and the
-declaration taken out of the files for a dropped one. Name the objects to write them alone, as
-`pondra capture sales.scratch`.
+`pondra capture` writes what is listed into the files: each object's statement as the database has it, and a new
+file for an untracked one. Name objects to write only those, as `pondra capture sales.scratch`:
 
 ```bash
 cd shop
@@ -276,172 +235,26 @@ local: captured into the files
   wrote objects/sales.sql
   wrote objects/sales/scratch.sql
   git diff shows the change; commit it, and pondra apply makes it everywhere else
-local: after apply 2
+local: after apply 3
   nothing differs: the database is the files
 ```
 
-A table renamed in the database, or a column renamed or dropped in it, is not a change to write as it
-is: the files would then say the old name while the database has the new one. `pondra status` lists it
-as renamed (`↷`), and `pondra capture` writes a migration for it, `migrations/NNN-rename-….sql`, which
-renames the table or column in the databases that still have the old names. The migration is recorded
-as run where it was made, since it already is there; the other databases run it on their next apply,
-before what follows the rename. Views that read the table are dropped by the migration and made again
-by the apply after it.
+A commit makes what `pondra capture` wrote the project's, and `pondra apply` then matches the other databases to it.
+A renamed table or column is not written as it is: `pondra status` lists it as renamed (`↷`),
+and `pondra capture` writes a migration that renames it in the databases that still have the old name.
 
-Git shows what `pondra capture` wrote, and a commit makes it the project's: `pondra apply` then makes
-the other databases match it.
+`pondra export DIR` writes a database's objects as a project's files, so a database built by hand becomes a project.
+The [command line](/pondra/reference/cli/#pondra-plan-apply-and-the-projects-commands) has it.
 
-## Export a database
+## Good to know
 
-`pondra export DIR` writes a database's objects as a project's files, so a database built by hand in
-the console becomes a project in one command:
+- **Python files in `objects/` are not read yet.** A renamed or dropped column is refused, with its migration named.
+- **A database keeps the environment its first apply names.** An apply naming another is refused with `42501`, and
+  one naming an environment that `pondra.toml` doesn't declare with `22023`.
+- **On a protected database, objects change only by an apply.** [Deploy from CI](/pondra/guides/deploy-from-ci/#protect-production)
+  shows how.
 
-```bash
-# Export the database as project files
-pondra export exported --url http://127.0.0.1:8080
+## Related
 
-# List the files it wrote
-find exported -type f | sort
-```
-
-```text
-local: 5 files in exported
-exported/objects/sales/big.sql
-exported/objects/sales/orders.sql
-exported/objects/sales/scratch.sql
-exported/objects/schemas.sql
-exported/pondra.toml
-```
-
-## Compare with another database
-
-`pondra diff` compares an environment with the database it was made from (its clone, else prod): what
-differs in the objects, and in the rows of each table both have, written as Markdown. It is the
-summary a pull request shows. `pondra.diff` in SQL compares two tables; see
-[Branches and environments](/pondra/guides/environments/#compare-two-databases).
-
-```bash norun
-# A branch against prod: what this pull request changes
-pondra diff pr-12 > diff.md
-
-# Or against another database
-pondra diff pr-12 --against test
-```
-
-## Protected production
-
-On a protected database, a project's objects change only by an apply. Its objects are what its last
-finished apply left: tables, views, roles and grants. A change to one is refused by name, an admin
-included, unless an apply makes it. Rows still change, and people still make, change and drop their own
-objects, in the project's schema too:
-
-```text
-permission denied: table sales.orders is project shop's, and prod is protected: change it in the project and apply it (or an admin lifts the protection: ALTER DATABASE prod SET (protected = false))
-```
-
-### Columns people still read
-
-On a protected database, `DROP COLUMN` and `RENAME COLUMN` are also refused (`2BP01`) while
-`pondra.history` holds statements that read the column and went well, in the days it keeps
-(`PONDRA_HISTORY_DAYS`, 7). The refusal says how many users ran how many, and the query that names them. A view, materialized view or
-task that reads the column refuses it on every database, as before. A `deprecated` tag on the column or
-its table that holds a date lets the change through once that date has passed, so its readers are told
-first (each query that reads a deprecated table is told so):
-
-```sql norun
--- Dropping a column that people still read is refused
-ALTER TABLE sales.orders DROP COLUMN country;
--- ERROR 2BP01: country of sales.orders was read in the last 7 days
---   by 2 users (443 statements):
---   tell them first, ALTER TABLE sales.orders ALTER COLUMN country
---     SET TAG deprecated = 'YYYY-MM-DD', and change it once that day has passed;
---   who read it: SELECT "user", count(*) FROM pondra.history
---     WHERE array_has(columns, 'sales.orders.country') GROUP BY 1
---     (a superuser sees every user's)
-
--- Tag it deprecated first, with the day it may go
-ALTER TABLE sales.orders ALTER COLUMN country SET TAG deprecated = '2027-01-31';
-```
-
-A branch of the database (`CREATE DATABASE dev CLONE prod`) is not protected: there the same readers
-come back as a notice and the change goes ahead, so a project sees them before its apply. `ALTER COLUMN … TYPE`
-is never held back, with a `USING` neither, so tell a column's readers yourself before a type they would notice.
-
-A user granted APPLY can apply to the database without being an admin, so a CI account needs no admin
-token. APPLY is granted on the database alone, not on a schema or a table:
-
-```sql norun
-GRANT APPLY ON DATABASE prod TO ci_prod;
-```
-
-The project says which environment is protected, and the first apply to it protects the database once
-it has finished:
-
-```toml
-[env.prod]
-protected = true                     # its objects change only by an apply, once one has finished
-```
-
-On a protected database an apply needs APPLY or the node's own operator (its tokens and key). A
-superuser without APPLY is refused. Lifting the protection is an admin's statement, and it is audited.
-It shows in `pondra.databases` until the database is protected again:
-
-```sql norun
--- An admin lifts the protection, which is written to pondra.audit
-ALTER DATABASE prod SET (protected = false);
-
--- Put it back when the fix is in
-ALTER DATABASE prod SET (protected = true);
-```
-
-<Ways sql={`SELECT name, protected, lifted_at, lifted_by FROM pondra.databases;`} />
-
-```text
-name | protected | lifted_at | lifted_by
------+-----------+-----------+----------
-lake |     false |           |
-```
-
-A branch of a protected database isn't protected: `CREATE DATABASE dev CLONE prod` gives dev a database
-whose objects change as dev's own, and prod keeps its protection.
-
-## Continuous integration
-
-`pondra ci init` sets up CI for the project in one command. It writes `.github/workflows/pondra.yml`,
-in which each pull request's database is made fresh from prod, applied, tested and compared; a merge
-applies `main` to test; and prod is applied once someone approves the `prod` environment:
-
-```yaml
-- run: pondra apply pr-${{ github.event.number }} --fresh
-- run: pondra diff pr-${{ github.event.number }} >> "$GITHUB_STEP_SUMMARY"
-```
-
-It also protects prod in pondra.toml, makes the users CI signs in as with fresh tokens, and stores
-them in GitHub through `gh`. Without `gh` it prints them once. Running it again rotates the tokens.
-
-- `ci` may clone the database your branches start from (`[env.dev] clone`, prod when none is named), for
-  the pull requests' databases. Its token is the repository's one secret.
-- `ci_test` may clone test's `clone`, and makes test, which it then owns. If you protect test too
-  (`protected = true`), it gets APPLY on test.
-- `ci_prod` may only apply to prod.
-
-A pull request's job runs the workflow file from the pull request's own branch, with the repository's
-secrets. So test's and prod's tokens are secrets of GitHub environments named `test` and `prod`, which
-take jobs from `main` only. Prod's environment also waits for an approval: yours, or a team's with
-`--approvers org/team`. Once more than one person can push, whoever started the job can't approve it.
-A pull request can then reach only `ci`'s token, and with it neither test nor prod.
-
-```bash norun
-pondra ci init
-```
-
-`ci init` asks GitHub what the repository's plan offers before it changes anything. A private
-repository has environments on GitHub Pro, Team and Enterprise, and required reviewers on Enterprise
-only. Whatever the plan doesn't offer is named, and a token it couldn't store is printed once, for you
-to keep where only `main`'s jobs read it.
-
-On another host (GitLab, Forgejo, Gitea, or none), `ci init --host none` writes no workflow file. It
-makes the same users and prints their tokens and the commands each job runs, for your CI to run. It
-chooses this by itself when the `origin` remote is not on GitHub.
-
-Branches on a team are in [Branches and environments](/pondra/guides/environments/#branches-and-environments-on-a-team).
+- [Try changes on a branch](/pondra/guides/environments/): the database a project makes, as a branch.
+- [Deploy from CI](/pondra/guides/deploy-from-ci/): the same apply, run by your Git host for each pull request.

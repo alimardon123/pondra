@@ -1,0 +1,205 @@
+---
+title: Append rows from your code, once
+description: Send rows from a program in small batches. A retry after a lost answer never writes the same rows twice.
+setup: |
+  DROP TABLE IF EXISTS orders;
+  CREATE TABLE orders (id BIGINT, item VARCHAR, qty INT, amount DOUBLE);
+  INSERT INTO orders VALUES (1, 'tea', 2, 7.0), (2, 'cake', 1, 4.5), (3, 'pie', 1, 4.0)
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+`append` sends rows from your program to a table, a batch at a time. Each batch goes in once. If an answer is lost and
+the batch is sent again, the node recognises it and writes nothing. The Python and JavaScript clients keep the
+bookkeeping for you, so you pass the rows and nothing else.
+
+**When to use it:** a program or a service writes rows as they happen, and a retry must never count a row twice.
+
+| You have | Use |
+|---|---|
+| Python or JavaScript, with rows in a list | `db.append`, in [Append rows](#append-rows) |
+| another language, or `curl` | `POST /append/{table}`, in [Retry safely](#retry-safely) |
+| a SQL script | [INSERT](/pondra/sql/insert/), with a [job](#load-a-batch-once-with-a-job) for a retry |
+
+The examples start from the orders the table holds so far:
+
+```sql
+-- The orders the table holds so far
+SELECT * FROM orders ORDER BY id;
+```
+
+```text
++----+------+-----+--------+
+| id | item | qty | amount |
++----+------+-----+--------+
+| 1  | tea  | 2   | 7.0    |
+| 2  | cake | 1   | 4.5    |
+| 3  | pie  | 1   | 4.0    |
++----+------+-----+--------+
+```
+
+## Append rows
+
+Give `append` a table name and a list of rows. Each row is an object, with the table's column names as its keys. A key
+the table has no column for is left out with no error, and a column you don't give takes its default, or `NULL`.
+
+```python
+import pondra
+
+db = pondra.connect("http://localhost:8080")
+
+# Two orders from the shop's till, as a list of rows
+db.append(
+    "orders",
+    [
+        {"id": 4, "item": "coffee", "qty": 1, "amount": 3.0},
+        {"id": 5, "item": "juice", "qty": 2, "amount": 5.0},
+    ],
+)
+
+print(db.sql("SELECT count(*) AS n FROM orders").item())
+```
+
+```text
+5
+```
+
+```js
+import { connect } from "pondra";
+
+const db = connect("http://localhost:8080");
+
+// One more order, as an object
+await db.append("orders", [{ id: 6, item: "tea", qty: 1, amount: 3.5 }]);
+
+console.log(await db.sql("SELECT count(*) AS n FROM orders"));
+```
+
+```text
+[ { n: 6 } ]
+```
+
+From any other language, `POST /append/orders` takes one JSON object for each row, one row to a line. Python's
+`append` also takes a pandas, Polars or Arrow table, and an Arrow table goes over HTTP as an Arrow stream
+(`application/vnd.apache.arrow.stream`). [Load a DataFrame](/pondra/guides/load-dataframes/) shows those.
+
+```bash
+# One order, sent with a producer name and a sequence number
+curl -s -X POST "localhost:8080/append/orders?producer=shop-1&seq=1" \
+  -H 'content-type: application/x-ndjson' \
+  -d '{"id": 7, "item": "cake", "qty": 3, "amount": 13.5}'
+```
+
+```text
+{"seg":6,"duplicate":false,"conflict":false,"row":0,"ms":0,"block":0}
+```
+
+## Name the producer
+
+Each producer has a name, and it numbers its batches with `seq`, counting from 1. A node that has committed a batch
+answers a repeat of it with `duplicate: true`. The Python and JavaScript clients keep one name for each connection and
+number the batches themselves. `db.producer` and `db.seq` show them.
+
+```python
+# The name this connection writes under, and the number of its last batch
+print(db.producer.startswith("py-"), db.seq)
+```
+
+```text
+True 1
+```
+
+A `seq` of 0 is refused with `400`, and the error says why: 0 would be taken for a batch already written. Arrow
+Flight has the same rule. A producer's `seq` counts in each table it writes, so in another table it starts from 1 again.
+
+## Retry safely
+
+A producer whose answer was lost sends the same batch again, to any node, until it is acknowledged. The first node that
+committed the batch answers the repeat with `duplicate: true` and writes nothing. So the rows are there once.
+
+```bash
+# The row to send
+row='{"id": 8, "item": "pie", "qty": 1, "amount": 4.0}'
+
+# Send it twice, as a retry would
+for attempt in 1 2; do
+  curl -s -w '\n' -X POST "localhost:8080/append/orders?producer=shop-2&seq=1" \
+    -H 'content-type: application/x-ndjson' \
+    -d "$row"
+done
+```
+
+```text
+{"seg":7,"duplicate":false,"conflict":false,"row":0,"ms":0,"block":0}
+{"seg":0,"duplicate":true,"conflict":false,"row":0,"ms":0,"block":0}
+```
+
+If you write your own producer, send its batches in order, with one request in flight at a time. The clients do this
+for you, and they wait a little longer after each failed try.
+
+<Aside type="caution">
+An append with no `producer` is applied every time it is sent. Send it again after a lost answer and the rows are there
+twice: at least once, like a Kafka producer that isn't idempotent. Give the append a `producer` and a `seq` when a repeat
+must not count.
+</Aside>
+
+## Load a batch once with a job
+
+A write that isn't an append can be made exactly-once too: give it a job name. A retry with the same name changes
+nothing. This is how a nightly load is made safe to run twice.
+
+```python
+# The same load, as a job named for its night
+load = """
+INSERT INTO orders
+SELECT 20000 + value, 'nightly', 1, 2.0
+FROM generate_series(1, 50)
+"""
+print(db.sql(load, job="load-2026-12-25"))
+
+# A retry of the same job: nothing is written
+print(db.sql(load, job="load-2026-12-25"))
+```
+
+```text
+{'rows': 50}
+{'duplicate': True}
+```
+
+Over HTTP the name is a query parameter, `POST /sql?job=load-2026-12-25`, and `POST /insert/orders?job=…` with a `SELECT`
+as its body does the same for a bulk insert. Keep the same name for the retry. A name is
+remembered for 64 days, and a name that starts with `auto-` is the clients' own, kept for about two minutes. The
+[HTTP reference](/pondra/reference/http-requests/#retry-a-write-safely) has the details.
+
+## Many small writes
+
+Many small batches don't make many small files. Committed rows are folded into a Parquet file for each table each time the lake
+tiers its newest rows, so a stream of small appends doesn't leave a file for every append. The same holds for many
+`INSERT … VALUES` statements. [What is in the lake's folder](/pondra/concepts/lake-format/) shows how the files are kept.
+
+## Wait until it is visible
+
+A write is acknowledged once it is safe. On one node, that means it is in the bucket: about 5 ms on local disk,
+and 0.3 to 0.7 s in a bucket, by how far away it is. From then on, every query on every node sees it, and
+materialized views already include it. A lake of three or more nodes acknowledges a write once two nodes hold it
+instead (`--ack replicated` does the same on any size), which is much faster on a far bucket. The
+[Freshness and guarantees](/pondra/concepts/freshness-and-guarantees/) page has the measurements and the small window
+that comes with replicated acknowledgements.
+
+Over HTTP, a request with `after=` a write's `seg` waits until the node has that write, so a read sees what was
+appended. The [HTTP reference](/pondra/reference/http/) lists it with the other parameters.
+
+## Good to know
+
+- Each batch must fit the node's memory, and a body may be up to 1 GiB. Send a big load in parts.
+- An `append` into a table with a key replaces the row that has the same key, so it works as an upsert. The
+  [Give rows a key](/pondra/guides/keys/) explains keys.
+- A `write_table` in `"append"` mode is a plain insert instead, and it refuses a key the table holds (`23505`).
+  [Load a DataFrame](/pondra/guides/load-dataframes/) covers it.
+
+## Related
+
+- [Load CSV, JSON and Parquet files](/pondra/guides/load-data/): rows from files, added to a table.
+- [Load a DataFrame](/pondra/guides/load-dataframes/): pandas, Polars and Arrow data, into a new table or an old one.
+- [What you can count on](/pondra/concepts/freshness-and-guarantees/): when a write is safe, and who sees it.
+- [HTTP API](/pondra/reference/http/): the `POST /append` request and its answers.

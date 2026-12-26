@@ -242,7 +242,7 @@ Keeps every column of `*`, and swaps the named ones for a value you compute.
     console.log(
       await db
         .table("orders")
-        .withColumns(col("item").str.toUppercase())
+        .withColumns(col("item").str.toUpperCase())
         .sort("id")
         .rows(),
     );`}
@@ -335,7 +335,7 @@ Gives columns new names, and keeps the rest of `*`.
 ```
 
 `* LIKE`, `* ILIKE`, `* NOT LIKE` and `* SIMILAR TO` pick the columns of `*` whose names match, and
-`COLUMNS(c -> c LIKE 'i%')` does the same with a lambda. More on them is in [the functions page](/pondra/sql/functions/).
+`COLUMNS(c -> c LIKE 'i%')` does the same with a lambda. `t.* LIKE 'i%'` does it for one table of a join. More on them is in [the functions page](/pondra/sql/functions/).
 
 ### Start with FROM
 
@@ -1299,7 +1299,7 @@ names of its columns, so give each a name of its own: one name for two columns i
 - A column that is neither grouped nor summed is refused, and so is a misspelled column. The error names the
   column it may have meant.
 - `FETCH FIRST n ROWS ONLY` is `LIMIT n`, and so is `OFFSET m ROWS FETCH NEXT n ROWS ONLY` with an `OFFSET`. `LIMIT 25%` gives a quarter of the rows, rounded down, and a share
-  over 100% is refused (`22003`).
+  over 100% is refused (`22003`). `FETCH` takes no `PERCENT` and no `WITH TIES`.
 - `* LIKE 'i%'`, `* ILIKE`, `* NOT LIKE`, `* SIMILAR TO` and DuckDB's `#1` for the first column are also
   accepted.
 - A name that two columns of a subquery share can't be read from outside it (`42702`): name each with `AS`.
@@ -1311,5 +1311,5 @@ names of its columns, so give each a name of its own: one name for two columns i
 
 - [JOIN](/pondra/sql/join/): put the rows of two tables into one `SELECT`.
 - [WITH](/pondra/sql/with/): give a query a name, and select from it.
-- [Functions](/pondra/sql/functions/): the expressions that go in the list and the conditions.
-- [Query guide](/pondra/guides/query/): run a `SELECT` from SQL, Python, JavaScript or psql.
+- [SQL functions](/pondra/sql/functions/): the expressions that go in the list and the conditions.
+- [Query tables](/pondra/guides/query/): run a `SELECT` from SQL, Python, JavaScript or psql.

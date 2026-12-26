@@ -156,7 +156,7 @@ One 135 MB file holds the engine, every protocol and the console. There is no JV
 The same program and the same tables each time. Start in a script, and move to a cluster when you need one.
 
 <ul>
-<Shape of="program" title="In your program" href="/pondra/start/first-lake/" code='pondra.connect("lake")'>A library in your own process. No server to start.</Shape>
+<Shape of="program" title="In your program" href="/pondra/concepts/ways-to-run/" code='pondra.connect("lake")'>A library in your own process. No server to start.</Shape>
 <Shape of="memory" title="In memory" href="/pondra/reference/python/" code="pondra.connect()">The same library with no folder to keep. Gone when you close it.</Shape>
 <Shape of="page" title="In a web page" href="/pondra/guides/browser/" code="pondra_web.js">WebAssembly in the browser. The data stays with the reader.</Shape>
 <Shape of="server" title="On a server" href="/pondra/guides/server/" code="pondra serve lake">One node that programs, BI tools and people share.</Shape>
@@ -260,7 +260,7 @@ north   342     2052
 <h2>One lake behind everything</h2>
 
 <div class="tiles">
-<Tools title="Your tools already speak to it" href="/pondra/guides/dbt-and-bi/" />
+<Tools title="Your tools already speak to it" href="/pondra/guides/bi-tools/" />
 <div class="tile">
 
 <h3>[Read any table as it was](/pondra/guides/past/)</h3>
@@ -282,7 +282,7 @@ green tea  4.2
 </div>
 <div class="tile">
 
-<h3>[Each reader sees their own rows](/pondra/guides/security/#a-grants-rows)</h3>
+<h3>[Each reader sees their own rows](/pondra/guides/row-limits/)</h3>
 
 A condition on a grant holds on every way in.
 
@@ -308,21 +308,21 @@ id  region  owner
 <h2>Find your way by topic</h2>
 
 <Topic title="Tables" text="Parquet files plus a log of the newest rows, in a folder or a bucket.">
-- [Keys](/pondra/guides/tables/#a-keyed-table-primary-key)
-- [Partitions](/pondra/guides/tables/#lay-out-the-files)
-- [Constraints](/pondra/guides/tables/#require-a-value-not-null-and-default)
-- [Rows that expire](/pondra/guides/tables/#expire-old-rows-ttl)
-- [Schemas](/pondra/guides/tables/#group-tables-in-schemas)
+- [Keys](/pondra/guides/keys/)
+- [Partitions](/pondra/guides/layout/)
+- [Constraints](/pondra/guides/rules/)
+- [Rows that expire](/pondra/guides/expire/)
+- [Schemas](/pondra/guides/schemas/#schemas)
 </Topic>
 <Topic title="Load" text="Files, folders, DataFrames, Kafka topics and other databases, each row once.">
-- [CSV, JSON, Parquet](/pondra/guides/load-data/#load-files)
-- [COPY INTO](/pondra/guides/load-data/#load-a-folder-with-copy-into)
-- [Appends](/pondra/guides/load-data/#append-rows-from-code)
+- [CSV, JSON, Parquet](/pondra/guides/load-data/)
+- [COPY INTO](/pondra/guides/load-folder/)
+- [Appends](/pondra/guides/append/)
 - [Kafka](/pondra/guides/kafka/)
 - [Debezium](/pondra/guides/change-data-capture/)
 </Topic>
 <Topic title="Query" text="Postgres's SQL with DuckDB's short forms, on one node or many.">
-- [DuckDB's short forms](/pondra/guides/query/#write-it-as-duckdb-does)
+- [DuckDB's short forms](/pondra/guides/query/#short-forms)
 - [Every SELECT clause](/pondra/sql/select/)
 - [Row patterns](/pondra/sql/row-patterns/)
 - [Measures](/pondra/guides/measures/)
@@ -343,50 +343,50 @@ id  region  owner
 - [Live queries](/pondra/guides/live-queries/)
 </Topic>
 <Topic title="Code" text="Functions, procedures, scripts and scheduled tasks, in SQL and Python.">
-- [Python functions](/pondra/guides/functions-and-procedures/#python-functions)
+- [Python functions](/pondra/guides/functions-and-procedures/#a-python-function-one-value-at-a-time)
 - [PySpark names](/pondra/guides/pyspark/)
 - [Frames](/pondra/guides/dataframes/)
 - [Tasks](/pondra/guides/tasks/)
 - [Extensions](/pondra/guides/extensions/)
 </Topic>
 <Topic title="AI" text="Search by meaning, call models from SQL, and keep files beside rows.">
-- [Vectors](/pondra/guides/ai-and-files/#search-by-meaning)
-- [Model calls](/pondra/guides/ai-and-files/#models-in-sql)
-- [Files](/pondra/guides/ai-and-files/#files-next-to-your-tables)
+- [Vectors](/pondra/guides/ai-and-files/#search)
+- [Model calls](/pondra/guides/ai-and-files/#call-a-model)
+- [Files](/pondra/guides/ai-and-files/#keep-files)
 - [Agents](/pondra/guides/agents/)
 - [Agent traces](/pondra/guides/agent-traces/)
 </Topic>
 <Topic title="Work together" text="Branches of a whole database, projects kept in files, and one command for CI.">
 - [Branches](/pondra/guides/environments/)
-- [Plan and apply](/pondra/guides/projects/#plan-a-change)
-- [CI](/pondra/guides/projects/#continuous-integration)
+- [Plan and apply](/pondra/guides/projects/#see-the-plan)
+- [CI](/pondra/guides/deploy-from-ci/#the-one-command)
 - [Git folders](/pondra/guides/git/)
 </Topic>
 <Topic title="Run it" icon="Run" text="On a laptop, in your program, in a web page, on a server, as a cluster.">
 - [Install](/pondra/start/install/)
 - [Shell](/pondra/start/shell/)
 - [Any bucket](/pondra/guides/object-storage/)
-- [Containers](/pondra/guides/deploy/)
+- [Containers](/pondra/guides/docker/)
 - [Backups](/pondra/guides/backups/)
 </Topic>
 <Topic title="Connect" text="Postgres drivers, BI tools, dbt, Arrow Flight, Kafka clients and agents.">
 - [HTTP](/pondra/reference/http/)
 - [Postgres](/pondra/reference/postgres/)
-- [dbt](/pondra/guides/dbt-and-bi/#dbt)
+- [dbt](/pondra/guides/dbt/)
 - [MCP](/pondra/reference/mcp/)
 - [Iceberg REST](/pondra/reference/iceberg-rest/)
 </Topic>
 <Topic title="Share" text="Tables other engines read as Delta or Iceberg, and shares for other companies.">
-- [Delta](/pondra/guides/other-engines/#read-with-delta-readers)
-- [Iceberg](/pondra/guides/other-engines/#read-with-iceberg-readers)
+- [Delta](/pondra/guides/other-engines/#publish-as-delta)
+- [Iceberg](/pondra/guides/other-engines/#publish-as-iceberg)
 - [Delta Sharing](/pondra/guides/sharing/)
-- [Other lakes](/pondra/guides/files-and-other-lakes/#other-engines-tables)
+- [Other lakes](/pondra/guides/files-and-other-lakes/#delta-tables)
 </Topic>
 <Topic title="Security" text="Users, roles and grants, the same on every way in.">
-- [Row filters](/pondra/guides/security/#a-grants-rows)
+- [Row filters](/pondra/guides/row-limits/)
 - [Single sign-on](/pondra/guides/single-sign-on/)
-- [Secrets](/pondra/guides/security/#secrets)
-- [Audit log](/pondra/guides/security/#the-audit-log)
+- [Secrets](/pondra/guides/secrets/)
+- [Audit log](/pondra/guides/audit-log/)
 - [TLS](/pondra/guides/security/#tls)
 </Topic>
 

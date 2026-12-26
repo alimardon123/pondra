@@ -20,11 +20,12 @@
 //! join that builds one table is asked (`CollectLeft`): its probe side is read once that is built. The plan's text is as
 //! it was (`shown`). A plan run again from the start, as a recursive query's step is each round, tells and looks up nothing.
 use crate::in_turn::Kept;
+use crate::lanes::{ahead, Eights};
 use crate::narrow::Base;
 use crate::optimize::rows;
 use crate::shown::{Runs, ShownExec};
 use crate::unread::{Cell, Unread};
-use datafusion::arrow::array::{Array, ArrayRef, UInt32Array};
+use datafusion::arrow::array::{Array, ArrayRef, ArrowNativeTypeOp, UInt32Array};
 use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::config::ConfigOptions;
@@ -178,7 +179,7 @@ impl KeptKeys {
 /// change asks for few: that none of the 64 is asked for is a look at a word or two of the bits, not 64 looks (a customer's
 /// change reads all the line items by their order). Where most blocks do have one, or a block's keys are apart, no more are
 /// looked at so.
-fn among<T: Copy + Ord + Into<i64>>(held: &[T], less: i64, bits: &[u64], nulls: Option<&NullBuffer>, kept: Kept) -> Kept {
+fn among<T: ArrowNativeTypeOp + Ord + Into<i64>>(held: &[T], less: i64, bits: &[u64], nulls: Option<&NullBuffer>, kept: Kept) -> Kept {
     let at = |key: T| Into::<i64>::into(key).wrapping_sub(less) as usize;
     let has = |key: T| bits.get(at(key) / 64).map_or(1, |word| word >> (at(key) % 64) & 1);
     let all = match kept {
@@ -194,6 +195,7 @@ fn among<T: Copy + Ord + Into<i64>>(held: &[T], less: i64, bits: &[u64], nulls: 
             near(at(least), at(most)) && bits.get(at(least) / 64..=at(most) / 64).is_some_and(|words| words.iter().all(|word| *word == 0))
         }
     };
+    let eights = Eights::of::<T>(less, bits);
     let mut worth = TRIES; // (a block passed over pays for one looked at in vain)
     let words = held.chunks(64).map(|block| {
         if worth > 0 {
@@ -203,7 +205,11 @@ fn among<T: Copy + Ord + Into<i64>>(held: &[T], less: i64, bits: &[u64], nulls: 
             }
             worth -= 1;
         }
-        block.iter().rev().fold(0, |word, &key| word << 1 | has(key)) // (from the last row: a shift by one takes a third of one by the row's place)
+        let whole = <&[T; 64]>::try_from(block).ok().inspect(|block| ahead(block));
+        match (&eights, whole) {
+            (Some(eights), Some(block)) => eights.look(block),
+            _ => block.iter().rev().fold(0, |word, &key| word << 1 | has(key)), // (from the last row: a shift by one takes a third of one by the row's place)
+        }
     });
     let mut mask = BooleanBuffer::new(words.collect::<Vec<u64>>().into(), 0, held.len());
     for also in [nulls.map(|n| n.inner()), all.as_ref()].into_iter().flatten() {
@@ -331,13 +337,10 @@ impl PhysicalOptimizerRule for KeysInScan {
             return Ok(plan);
         }
         crate::optimize::execs_up(plan, &mut |p| {
-            let Some(j) = p.downcast_ref::<HashJoinExec>().filter(|j| asks(j)) else { return Ok(Transformed::no(p)) };
-            let [(key, probed)] = j.on() else { return Ok(Transformed::no(p)) };
-            let Some(column) = column(probed) else { return Ok(Transformed::no(p)) };
             let join = Asks::of(&p);
-            let Some(probe) = asked(j.right(), column, &join)? else { return Ok(Transformed::no(p)) };
+            let (Some(probe), Some(j)) = (looked_up(&join)?, p.downcast_ref::<HashJoinExec>()) else { return Ok(Transformed::no(p)) };
             let build = j.left().clone();
-            let tells = Tells { build: build.clone(), key: key.clone(), to: join.to.take() };
+            let tells = Tells { build: build.clone(), key: j.on()[0].0.clone(), to: join.to.take() };
             Ok(Transformed::yes(replace_children_if_necessary(p.clone(), vec![ShownExec::over(build, Some(Arc::new(tells))), probe])?))
         })
         .data()
@@ -346,6 +349,19 @@ impl PhysicalOptimizerRule for KeysInScan {
     fn name(&self) -> &str { "keys_in_scan" }
 
     fn schema_check(&self) -> bool { true }
+}
+
+/// The probe side of a hash join, its scans looking up the join's keys; None where they don't, or where it doesn't pay.
+fn looked_up(join: &Asks) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let Some(j) = join.join.downcast_ref::<HashJoinExec>().filter(|j| asks(j)) else { return Ok(None) };
+    let [(_, probed)] = j.on() else { return Ok(None) };
+    column(probed).map_or(Ok(None), |column| asked(j.right(), column, join))
+}
+
+/// Whether the scans of `join`'s probe side look its keys up (`KeysInScan`) as it is now, one table built: for a rule before that
+/// one which would build a table a thread (`optimize::SharedBuilds`).
+pub(crate) fn pays(join: &Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<bool> {
+    Ok(config.optimizer.enable_join_dynamic_filter_pushdown && looked_up(&Asks::of(join))?.is_some())
 }
 
 /// The column whose numbers are what `e` is, made longer at most.
@@ -377,7 +393,7 @@ fn asked(plan: &Arc<dyn ExecutionPlan>, at: usize, join: &Asks) -> Result<Option
         let at = j.projection.as_ref().map_or(Some(at), |p| p.get(at).copied());
         let probe = match j.join_type() {
             JoinType::Inner => at.and_then(|at| at.checked_sub(j.left().schema().fields().len())),
-            JoinType::RightSemi => at,
+            JoinType::RightSemi | JoinType::RightAnti => at, // (a row it leaves out it leaves out by the row's own key and values)
             _ => None,
         };
         let Some(probe) = probe else { return Ok(None) };
@@ -628,6 +644,26 @@ mod tests {
         ] {
             let (plan, _) = ran(&ctx, sql).await;
             assert_eq!(format!("{plan:?}").contains("Tells {"), asks, "{sql}\n{}", displayable(plan.as_ref()).indent(true));
+        }
+    }
+
+    /// A semi join of a big table that a table a thread would build (`optimize::SharedBuilds`: 50,000 rows looked up a million times)
+    /// builds one, whose keys the scan of its other side then looks up: TPC-H q4. Not where the scan can't, or its keys leave most rows.
+    #[tokio::test]
+    async fn a_semi_join_whose_keys_the_scan_looks_up_builds_one_table() {
+        let rows = |of: std::ops::Range<i64>, every: i64| RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from_iter_values(of.map(|n| n * every))) as ArrayRef)]).unwrap();
+        let batches: Vec<RecordBatch> = (0..125).map(|b| rows(b * 8000..(b + 1) * 8000, 1)).collect();
+        for (every, pushed, mode, read) in [(20, true, "CollectLeft", 50_000), (20, false, "Partitioned", 1_000_000), (4, true, "Partitioned", 1_000_000)] {
+            let ctx = session_of(&batches, "");
+            ctx.register_batch("orders", rows(0..1_000_000 / every, every)).unwrap();
+            ctx.sql(&format!("SET datafusion.optimizer.enable_join_dynamic_filter_pushdown = {pushed}")).await.unwrap();
+            let (plan, counted) = ran(&ctx, "SELECT count(*) FROM orders WHERE EXISTS (SELECT 1 FROM t WHERE t.k = orders.k)").await;
+            assert!(counted.contains(&(1_000_000 / every).to_string()), "{counted}");
+            fn scans(p: &Arc<dyn ExecutionPlan>) -> usize {
+                if p.name() == "DataSourceExec" { p.metrics().and_then(|m| m.output_rows()).unwrap_or(0) } else { p.children().into_iter().map(scans).max().unwrap_or(0) }
+            }
+            let text = displayable(plan.as_ref()).indent(true).to_string();
+            assert!(text.contains(&format!("mode={mode}, join_type=LeftSemi")) && scans(&plan) == read, "{}\n{text}", scans(&plan));
         }
     }
 

@@ -430,7 +430,7 @@ print(info.schema.names, info.endpoints[0].ticket.ticket)
 
 With no tokens set and no user who signs in, anyone may do anything. Otherwise the role comes from
 a token, as it does for [HTTP](/pondra/reference/http-requests/#roles), or a
-[user's](/pondra/guides/security/#users-roles-and-grants) grants. Send it in one of two ways:
+[user's](/pondra/guides/users/) grants. Send it in one of two ways:
 
 - a header `authorization: Bearer <token>` on every call (a token, a user's token or session), or
 - a handshake with basic authentication: a user's name and password (the answer is a session for

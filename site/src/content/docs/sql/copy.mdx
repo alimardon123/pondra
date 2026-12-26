@@ -358,7 +358,7 @@ a machine: the `pondra` shell and `pondra sql`, as below. A bucket is written wi
 
 `FORMAT` says which file the rows become. `parquet`, `csv`, `json` and `arrow` are single files or folders of them.
 `delta` and `iceberg` write a table that other engines read. An installed extension can add a format too, and
-`FORMAT` takes its name: see [File formats](/pondra/guides/extensions/#file-formats).
+`FORMAT` takes its name: see [File formats](/pondra/guides/extension-formats/#file-formats).
 
 **When to use it:** another tool reads the rows, such as Spark, DuckDB or a BI tool.
 
@@ -582,13 +582,20 @@ why. `COPY … TO` answers how many rows it wrote and where.
   `42501`, so the Python, JavaScript and PySpark clients that connect to a node are refused too. A Python connection
   that opens a folder, `pondra.connect("folder")`, is the owner. A `COPY … TO` into the lake's own folder is refused.
 - `COPY … FROM STDIN` is refused over HTTP (`0A000`). Use psql, a Postgres driver, or `POST /append/table` instead.
+- A Delta or Iceberg folder that is empty gets a new table. One that holds a table is refused without `APPEND` or
+  `OVERWRITE`.
+- In CSV, NULL is an empty field and an empty text is `""`. Bytes are written as `\x00ff` in CSV and JSON, and JSON's NaN
+  and infinities as text. A Parquet file holds an `INTERVAL` or `INET` column as its text. A name that ends in `.tsv`
+  gets tabs.
 - DataFusion's words work in `COPY … TO` as well: `STORED AS`, `PARTITIONED BY` and `OPTIONS`, in which `'format.has_header'`,
   `'format.delimiter'` and `'format.max_row_group_size'` mean `HEADER`, `DELIMITER` and `ROW_GROUP_SIZE`.
+  Its writers' other options pass through too, such as `'format.compression' 'zstd(10)'`. One that isn't the format's is
+  refused.
 
 ## Related
 
-- [Load data](/pondra/guides/load-data/): the ways rows get into a table, with `COPY INTO` as one of them.
-- [Files and other lakes](/pondra/guides/files-and-other-lakes/): reading and writing files, in buckets and in other
+- [Load CSV, JSON and Parquet files](/pondra/guides/load-data/): the ways rows get into a table, with `COPY INTO` as one of them.
+- [Query files and other lakes](/pondra/guides/files-and-other-lakes/): reading and writing files, in buckets and in other
   engines' tables.
 - [INSERT](/pondra/sql/insert/): adds rows you write out, or rows a query gives.
-- [Postgres](/pondra/reference/postgres/): the Postgres port that takes `COPY … FROM STDIN` from psql and drivers.
+- [Postgres port](/pondra/reference/postgres/): the Postgres port that takes `COPY … FROM STDIN` from psql and drivers.

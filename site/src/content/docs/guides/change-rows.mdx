@@ -83,6 +83,33 @@ DeltaTable.forName(spark, "stock").update(
 +------+-----+-------------+
 ```
 
+A condition can also test the row's own columns. `item` is the key, so this names one row, and the test makes the change
+happen only while a pie is left: the sale of the last one changes nothing.
+
+<Ways sql={`-- Sell one pie, only if there is one left
+UPDATE stock
+SET qty = qty - 1
+WHERE item = 'pie' AND qty >= 1`} python={`# Sell one pie, only if there is one left
+db.table("stock").update(
+    where=(col("item") == "pie") & (col("qty") >= 1),
+    set={"qty": col("qty") - 1},
+)`} pyspark={`# Sell one pie, only if there is one left
+DeltaTable.forName(spark, "stock").update(
+    condition=(F.col("item") == "pie") & (F.col("qty") >= 1),
+    set={"qty": F.col("qty") - 1},
+)`} />
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   |      |
+| jam  | 8   |      |
+| pie  | 1   |      |
+| tea  | 10  |      |
++------+-----+------+
+```
+
 [UPDATE](/pondra/sql/update/) has every way to set a column.
 
 ## Delete the rows that match

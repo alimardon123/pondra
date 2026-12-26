@@ -57,7 +57,59 @@ The node sends the same metrics, and a span for each statement, to a collector y
 OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 pondra serve lake
 ```
 
-[Observability](/pondra/guides/observability/#opentelemetry) has the other settings.
+The variables are OpenTelemetry's own, and the node reads them as the standard does:
+
+| Variable | What it does |
+|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | the collector's base URL. Metrics go to `/v1/metrics` under it, and spans to `/v1/traces` |
+| `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | the full URL for the metrics, taken as it is. It wins over the base URL |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | the same for the spans |
+| `OTEL_EXPORTER_OTLP_HEADERS` | headers sent with each push, as `k=v,k2=v2`, each value percent-decoded. A redirect is followed only on the same scheme, host and port, so they never reach another host |
+| `OTEL_METRIC_EXPORT_INTERVAL` | how often the node pushes, in milliseconds: `60000` |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | how long a push may take, in milliseconds: `10000` |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | the protocol, `http/json`, the only one a node sends. With another, each metrics push fails and no span is sent, and the log names the variable. `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` and `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` win over it |
+| `OTEL_SDK_DISABLED` | `true` sends nothing, whatever else is set: `false` |
+| `OTEL_SERVICE_NAME` | the service's name in the resource: `pondra` |
+| `OTEL_RESOURCE_ATTRIBUTES` | more resource attributes, as `k=v,k2=v2` |
+| `OTEL_BSP_MAX_QUEUE_SIZE` | how many finished spans may wait to be sent: `2048` |
+| `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` | the most spans in one request: `512` |
+| `OTEL_TRACES_SAMPLER` | which traces are kept: `always_on`, `always_off`, `traceidratio`, or one of them with `parentbased_` in front. `parentbased_always_on` when unset, or for any other name |
+| `OTEL_TRACES_SAMPLER_ARG` | the share of traces a ratio sampler keeps, from 0 to 1: `1.0` |
+
+A value after a colon is the default.
+
+A collector that takes OTLP over HTTP on port 4318 needs its receiver turned on:
+
+```yaml norun
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+exporters:
+  debug: {}
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      exporters: [debug]
+    traces:
+      receivers: [otlp]
+      exporters: [debug]
+```
+
+- **Metrics** keep the names `GET /metrics` gives them. A counter goes as a cumulative sum from the node's start, and a
+  gauge as a gauge. The node pushes once the interval has passed, and looks at the clock every 10 seconds.
+- **The resource** carries `service.name`, `service.version`, `service.instance.id` (the node's id), `pondra.lake` (the
+  lake's name) and what `OTEL_RESOURCE_ATTRIBUTES` names. The node's own keys win over that list's, but for
+  `service.name`: that is `OTEL_SERVICE_NAME`, else the list's, else `pondra`.
+- **Several lakes** are told apart by `pondra.lake`, one push for each. In a [folder of lakes](/pondra/guides/server/#several-databases)
+  each database is an instance of its own, so numbers of the whole process, such as `pondra_resident_bytes`, come once for
+  each: read the largest, not the sum.
+- **Spans** wait in a queue for each lake. A full batch goes at once, and the rest every 10 seconds. A span that finds the queue
+  full is dropped, as is a batch that failed to send, and `pondra_spans_dropped_total` counts both. A statement never waits for it.
+- **Sampling** follows the caller's flag where a request named its trace, with a `parentbased` sampler.
+- The push uses the system's certificates and proxy settings, and never the node's tokens.
 
 ## Which to watch
 
@@ -92,7 +144,9 @@ groups:
 ## Every metric
 
 These are the metrics of every node, wherever it runs. A node that serves others adds its role, the nodes of the
-cluster, its commits and the size of the tables: `curl localhost:8080/metrics` shows those too.
+cluster, its commits and the size of the tables: `curl localhost:8080/metrics` shows those too. On the leader,
+`pondra_producer_marks` and `pondra_mark_expiries` count the marks that make a repeated write apply once: both stay flat
+under steady writes.
 
 {/* metrics */}
 | Metric | Kind | What it counts |
@@ -167,6 +221,6 @@ the `traceparent` header, gets its span inside that trace.
 
 ## Related
 
-- [Observability](/pondra/guides/observability/): the history of statements, slow ones, and the state of each node.
+- [Watch a node](/pondra/guides/observability/): the history of statements, slow ones, and the state of each node.
 - [System tables](/pondra/sql/system-tables/#metrics): the columns of `pondra.metrics`.
 - [Environment variables](/pondra/reference/environment/): the settings behind these numbers.

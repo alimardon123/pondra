@@ -1,440 +1,283 @@
 ---
-title: Other engines
-description: Publish tables as Delta Lake and Iceberg so DuckDB, Polars, Spark and others read them, and let engines make tables and append to them through the Iceberg REST catalog.
+title: Share tables with other engines
+description: Publish a table as Delta or Iceberg, and Spark, DuckDB, Polars and others read it where it is, or write to it.
 ---
 
-import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+import { Aside } from '@astrojs/starlight/components';
 
-A Pondra table can also be a **Delta Lake** table and an **Iceberg** table, in the same folder as
-its Parquet files. They are open formats, so engines that read Delta Lake or Iceberg read them without
-knowing Pondra. The readers this project tests against are Spark 4, DuckDB, Polars, delta-rs and
-PyIceberg. Engines can also attach the node's **Iceberg REST catalog** by URL,
-make tables there, append to them and change their rows with their own compute. Use this page to hand a table to a
-team that uses other tools.
+A Pondra table can also be a Delta Lake table and an Iceberg table, in the same folder as its Parquet files. Engines
+that read those formats read the table without knowing Pondra. Engines that speak Iceberg's REST catalog also find the
+node's tables by name, and can read, append and change them.
 
-## Publish a table
+| You have | Use |
+|---|---|
+| a tool that reads Delta Lake files | [Publish as Delta](#publish-as-delta) |
+| a tool that reads Iceberg files, or finds tables by name | [Publish as Iceberg](#publish-as-iceberg) and [Through the catalog](#through-the-catalog) |
+| an engine that should write rows to the table | [Let another engine write](#let-another-engine-write) |
 
-Publishing is per table, in `CREATE TABLE`. Pondra keeps the Delta log and the Iceberg metadata
-current as the table changes.
+## Publish as Delta
+
+Publishing is an option of the table, set in `CREATE TABLE`. Pondra keeps the Delta log current as the table changes.
+The examples use a table of sensor readings, published as Delta and Iceberg:
 
 ```sql
--- A table that publishes Delta and Iceberg
-CREATE TABLE events (
-  user   VARCHAR,
-  amount BIGINT,
-  ts     TIMESTAMP
+-- Sensor readings, published as Delta and Iceberg
+CREATE TABLE readings (
+  sensor  VARCHAR,
+  celsius DOUBLE,
+  ts      TIMESTAMP
 )
-WITH (publish = 'delta,iceberg');
+WITH (publish = (delta, iceberg));
 
-INSERT INTO events VALUES
-  ('ann', 5, '2026-09-29 10:00:00'),
-  ('bob', 7, '2026-09-29 10:01:00'),
-  ('ann', 2, '2026-09-29 10:02:00');
-```
+-- Three readings, from two sensors
+INSERT INTO readings VALUES
+  ('a', 21.5, '2026-12-01 10:00:00'),
+  ('b', 19.0, '2026-12-01 10:05:00'),
+  ('a', 22.0, '2026-12-01 10:10:00');
 
-`publish` is `'delta'`, `'iceberg'` or both. Change it later with
-`ALTER TABLE events SET (publish = 'delta')`; turning a format off deletes its metadata, so nobody
-reads a stale copy. `pondra serve --publish delta,iceberg` publishes every new table by default.
-Adding a table to a share turns its Delta publishing on, since the sharing door hands out versions
-of its Delta log ([Sharing](/pondra/guides/sharing/)).
-
-The table is a folder at `<lake>/data/<table>`, on disk or in a bucket:
-
-```text other
-lake/data/events/
-  <uuid>.parquet
-  _delta_log/00000000000000000000.json …     the Delta table
-  metadata/v1.metadata.json …                the Iceberg table
-```
-
-Other engines see a table **as of the last tiering round**: about a second after a write on local
-disk, and a few seconds on object storage. `--tier-secs` (default 10) is how often a busy table is
-tiered at most; Pondra's own queries always see every commit at once. What they see is always a whole
-version: never a row that an `UPDATE` changed beside its old self, or one that a `DELETE` took out.
-`CHECKPOINT` tiers every table now, so an engine sees the rows without waiting for the next round:
-
-```sql
+-- Write the rows to files now, so other engines see them
 CHECKPOINT;
+
+-- The readings, in the order they were taken
+SELECT sensor, celsius, ts FROM readings ORDER BY ts;
 ```
 
-## Read with Delta readers
+```text
++--------+---------+---------------------+
+| sensor | celsius | ts                  |
++--------+---------+---------------------+
+| a      | 21.5    | 2026-12-01T10:00:00 |
+| b      | 19.0    | 2026-12-01T10:05:00 |
+| a      | 22.0    | 2026-12-01T10:10:00 |
++--------+---------+---------------------+
+```
 
-These read `lake/data/events` directly:
+`publish` takes `delta`, `iceberg`, or both. Change it with `ALTER TABLE readings SET (publish = delta)`. Turning a
+format off deletes its metadata, so no one reads a stale copy. A node started with `--publish delta,iceberg` publishes
+every new table. [Table options](/pondra/sql/table-options/) has the rest.
 
-<Tabs syncKey="engine">
-  <TabItem label="DuckDB">
-    ```python
-    import duckdb
+The table is a folder at `lake/data/readings`, on disk or in a bucket: `<uuid>.parquet` holds the rows, `_delta_log/`
+the Delta table and `metadata/` the Iceberg table ([the lake's folders](/pondra/concepts/lake-format/#the-folder)).
 
-    # Totals per user, read from the Delta files
-    duckdb.sql("""
-        SELECT user, sum(amount) AS total
-        FROM delta_scan('lake/data/events')
-        GROUP BY user
-        ORDER BY user
-    """).fetchall()
-    ```
-  </TabItem>
-  <TabItem label="Polars">
-    ```python
-    import polars as pl
+Other engines see a table **as of the last tiering round**: about a second after a write on local disk, a few seconds on
+object storage. `--tier-secs` (10 by default) is how often a busy table is tiered, at most. The examples need
+`pip install duckdb deltalake polars pyiceberg pandas`.
 
-    # Totals per user, from the Delta table
-    (
-        pl.scan_delta("lake/data/events")
-        .group_by("user")
-        .agg(pl.col("amount").sum())
-        .sort("user")
-        .collect()
-    )
-    ```
-  </TabItem>
-  <TabItem label="delta-rs">
-    ```python
-    from deltalake import DeltaTable
-
-    # The same table as a pandas frame
-    DeltaTable("lake/data/events").to_pandas()
-    ```
-  </TabItem>
-  <TabItem label="Spark">
-    ```python norun
-    # Totals per user, read from the bucket
-    (
-        spark.read.format("delta").load("s3://my-bucket/lake/data/events")
-        .groupBy("user")
-        .sum("amount")
-        .show()
-    )
-    ```
-  </TabItem>
-</Tabs>
-
-A lake in a bucket is the same with the bucket's path and that engine's own credentials:
-`delta_scan('s3://my-bucket/lake/data/events')`.
-
-## Read with Iceberg readers
-
-Attach the node's REST catalog and the tables are found by name, with no paths. The namespace
-`default` is the lake's `public` schema; each other schema, and each attached lake, is a namespace
-of its own.
-
-<Tabs syncKey="engine">
-  <TabItem label="DuckDB">
-    ```python
-    import duckdb
-
-    # Connect DuckDB to the node as an Iceberg catalog
-    con = duckdb.connect()
-    con.execute(
-        "ATTACH 'pondra' AS lake "
-        "(TYPE iceberg, ENDPOINT 'http://localhost:8080', AUTHORIZATION_TYPE 'none')"
-    )
-
-    # Totals per user
-    con.execute(
-        "SELECT user, sum(amount) AS total FROM lake.default.events "
-        "GROUP BY user ORDER BY user"
-    ).fetchall()
-    ```
-  </TabItem>
-  <TabItem label="PyIceberg">
-    ```python
-    from pyiceberg.catalog import load_catalog
-
-    # The node's Iceberg REST catalog
-    catalog = load_catalog("pondra", type="rest", uri="http://localhost:8080")
-
-    # The tables in the default schema
-    print(catalog.list_tables("default"))
-
-    # Read the events table as a pandas frame
-    catalog.load_table("default.events").scan().to_pandas()
-    ```
-  </TabItem>
-  <TabItem label="Polars">
-    ```python
-    import polars as pl
-
-    # Totals per user, from the Iceberg table
-    (
-        pl.scan_iceberg("lake/data/events")
-        .group_by("user")
-        .agg(pl.col("amount").sum())
-        .sort("user")
-        .collect()
-    )
-    ```
-  </TabItem>
-  <TabItem label="Spark">
-    ```bash norun
-    spark-sql \
-      --conf spark.sql.catalog.lake=org.apache.iceberg.spark.SparkCatalog \
-      --conf spark.sql.catalog.lake.type=rest \
-      --conf spark.sql.catalog.lake.uri=http://node:8080 \
-      -e "SELECT user, sum(amount) FROM lake.default.events GROUP BY user"
-    ```
-  </TabItem>
-</Tabs>
-
-You can also point a reader at the table's metadata file. Its number is in
-`metadata/version-hint.text`:
+### Read it with DuckDB
 
 ```python
 import duckdb
 
-# The current metadata file, from the version hint
-version = open("lake/data/events/metadata/version-hint.text").read().strip()
-
-# Rows in the current version of the table
-duckdb.sql(
-    f"SELECT count(*) "
-    f"FROM iceberg_scan('lake/data/events/metadata/v{version}.metadata.json')"
-).fetchall()
+# Total per sensor, read from the Delta files
+query = """
+    SELECT sensor, sum(celsius) AS total
+    FROM delta_scan('lake/data/readings')
+    GROUP BY sensor
+    ORDER BY sensor
+"""
+print(duckdb.sql(query).fetchall())
 ```
 
-With tokens on, give the catalog the read token: `load_catalog(…, token="…")` in PyIceberg, and
-in DuckDB `CREATE SECRET t (TYPE iceberg, TOKEN '…')` with `SECRET t` in the `ATTACH`.
+### Read it with Polars, delta-rs and Spark
 
-Polars' `scan_iceberg` and other Iceberg readers that need field ids work too, because the table's
-Parquet files carry them.
+Polars reads it with `pl.scan_delta("lake/data/readings")`, and delta-rs with `DeltaTable("lake/data/readings")`, whose
+`to_pandas()` gives the rows as a pandas frame. Spark reads a bucket's table with `spark.read.format("delta").load(…)`,
+with that engine's own credentials.
 
-## Append from another engine
+## Publish as Iceberg
 
-Through the REST catalog, other engines **append** to a table with their own compute. The files a
-commit adds become the table's where the writer put them: the node reads each file's Parquet footer
-once, checks it against the table, and records it. It never copies the rows, so an append of any
-size costs the node about what a 10-row one does (a million rows: 0.01 s of its CPU, against 0.24 s
-to copy them). The rows get their row ids and versions from the commit, and the Delta copy and
-every reader see them. So this is Pondra's catalog, not a second one.
+With `publish` set to `iceberg`, or to both, the Iceberg table sits in the same folder, under `metadata/`.
+`version-hint.text` holds the number of the current version. DuckDB reads one version by path, with
+`iceberg_scan('lake/data/readings/metadata/v<N>.metadata.json')`. Polars reads the table's folder, and finds the
+current version itself: `pl.scan_iceberg("lake/data/readings")`.
+
+Readers that need Iceberg's field IDs work too. On a bucket, an engine without the bucket's keys can have the catalog [sign its requests](/pondra/reference/iceberg-rest/#engines-without-the-buckets-keys).
+
+PyIceberg can also read the folder with no catalog. It opens the version that `version-hint.text` names:
 
 ```python
-import datetime as dt
-import pyarrow as pa
+import os
+
+from pyiceberg.table import StaticTable
+
+# The current version's number is in version-hint.text
+version = open("lake/data/readings/metadata/version-hint.text").read().strip()
+table = StaticTable.from_metadata(
+    os.path.abspath(f"lake/data/readings/metadata/v{version}.metadata.json")
+)
+
+# The readings as they are in that version
+print(table.scan().to_arrow().to_pandas())
+```
+
+```text
+  sensor  celsius                  ts
+0      a     21.5 2026-12-01 10:00:00
+1      b     19.0 2026-12-01 10:05:00
+2      a     22.0 2026-12-01 10:10:00
+```
+
+## Through the catalog
+
+Every node serves the Iceberg REST catalog on its HTTP port, with no flag to set. Attach it and the tables are found by
+name. The namespace `default` is the lake's `public` schema. Each other schema, and each attached lake, is a namespace
+of its own. [The REST catalog reference](/pondra/reference/iceberg-rest/) lists every endpoint.
+
+### PyIceberg
+
+```python
 from pyiceberg.catalog import load_catalog
 
 # The node's Iceberg REST catalog
 catalog = load_catalog("pondra", type="rest", uri="http://localhost:8080")
 
-# One new row, with its time
-rows = pa.table({
-    "user": ["cy"],
-    "amount": pa.array([9], pa.int64()),
-    "ts": pa.array([dt.datetime(2026, 9, 29, 11, 0)], pa.timestamp("us")),
-})
-
-# Append it to the table
-catalog.load_table("default.events").append(rows)
+# The tables in the default schema, and the readings as a pandas frame
+print(catalog.list_tables("default"))
+print(catalog.load_table("default.readings").scan().to_pandas())
 ```
 
-```sql
-SELECT user, amount FROM events ORDER BY ts;
-```
-
-```text
-user  amount
-ann   5
-bob   7
-ann   2
-cy    9
-```
-
-Spark does the same through the catalog: `INSERT INTO lake.default.events SELECT …` or
-`df.writeTo("lake.default.events").append()`.
-
-Each commit lands once: a writer whose snapshot is stale gets `409` and retries on top of the new
-version, and a commit sent twice is applied once. The table the writer loads again still lists the
-snapshot it started from, even when a later version merged or rewrote that snapshot's files, for
-half of `--retain-secs` after that version, while those files are surely kept: the writer looks it
-up before it tries again.
-
-**Checked, from each file's footer:** its row count is the one its manifest says, its columns have
-the table's types, a `NOT NULL` column holds no NULL, and in a partitioned table the file holds one
-partition value. A file that fails is refused by name, and nothing of the commit is recorded.
-
-**Followed as written.** Materialized views, streaming tasks, the change feed, `/watch` and Kafka
-topics take an append's rows from its files, in the same commit that records them.
-
-**Copied instead, as a bulk `INSERT` would:** an append to a table with a renamed or dropped
-column (Delta readers match columns by name, and the table's files keep the names they were
-written under), a bucket in its `partition_by`, or a rule or type a file's footer can't show, such as a
-`CHECK` or a `varchar(n)` ([the whole list](/pondra/reference/iceberg-rest/#appending)).
-
-**Refused:** another engine's compaction (Pondra merges its tables' files itself).
-
-## Change rows from another engine
-
-Other engines change a table's rows through the catalog too, both ways Iceberg has:
-
-- **Copy-on-write**, Iceberg's default: Spark's `DELETE`, `UPDATE` and `MERGE`, PyIceberg's `delete`
-  and `overwrite`. The commit takes the files it rewrote out of the table and adds the new ones,
-  which are recorded as written.
-- **Merge-on-read**: DuckDB's `DELETE` and `UPDATE`, and Spark with the table's `write.delete.mode`,
-  `write.update.mode` and `write.merge.mode` set to `merge-on-read` (`ALTER TABLE … SET
-  TBLPROPERTIES` from Spark, or in Pondra's SQL). The commit adds position-delete files, which are taken as written: reads skip the
-  rows they name without decoding them. Nothing is rewritten until a file is a tenth deleted; then
-  Pondra's maintenance rewrites it without them.
-
-Rows in a file the change left alone keep their row ids; rows it rewrote get new ones, since
-Iceberg v2 sees a change as a delete and an insert. Pondra's own `UPDATE`, `DELETE` and `MERGE` are
-published the same way: as Iceberg position-delete files and Delta deletion vectors, not rewritten
-files.
+### DuckDB
 
 ```python
-catalog.load_table("default.events").delete("user = 'cy'")
-```
+import duckdb
 
-```sql
-SELECT user, amount FROM events ORDER BY ts;
-```
-
-```text
-user  amount
-ann   5
-bob   7
-ann   2
-```
-
-- **Against the table as Pondra has it.** A change that takes files out is refused with `409`
-  when the table has rows the writer couldn't read in its last published version (rows still in
-  the log, or changed by Pondra's own `UPDATE`): the node writes them into files and publishes at
-  once, and the writer reads the table again and runs Iceberg's own conflict checks before it
-  retries. So a `DELETE` from Spark never misses a row Pondra took before it. (A change that
-  matches no file at all commits nothing, so rows only in the log escape it: `CHECKPOINT` first,
-  or change them with Pondra's SQL.)
-- **Pondra's upkeep never fails a writer.** A change planned before Pondra merged or rewrote the
-  files it names (writers retry with the new version, having checked it only rewrote files) is
-  carried over to the files that hold those rows now, by their row ids. A row changed since fails
-  it with `409`, as it should.
-- **Followed as written:** views take the rows a change deletes back, and the change feed shows
-  them as `delete` rows.
-- **Refused by name:** a change to a table followed by a view that keeps each window, session or match once (`EMIT FINAL`), pairs two
-  streams or runs a subquery row by row, or by a streaming task; one to a table with a renamed or
-  dropped column or a `bucket` in its `partition_by` (change those with Pondra's SQL); and equality-delete files on an append table
-  (Spark writes position deletes).
-
-A rollback from an engine (Spark's `rollback_to_snapshot`, PyIceberg's `set_current_snapshot`) runs as
-[`RESTORE TABLE`](/pondra/guides/past/).
-
-### Several tables at once
-
-Iceberg's multi-table transactions (`POST /v1/transactions/commit`) are one Pondra commit: every
-table's change, or none. If one table changed since the writer read it, the whole transaction is
-refused with `409` and no table changes. A keyed table's changes go a table at a time.
-
-### Keyed tables
-
-An engine writing to a keyed table (a `PRIMARY KEY`) writes **upserts**: each row it appends is its
-key's newest version. Its deletes delete keys: a copy-on-write `DELETE`, a merge-on-read position
-delete of a key's current version, and an equality delete on the key columns (what Flink's upsert
-mode writes) all become delete markers. These go through the log, like Pondra's own writes, so views
-and the change feed see them as upserts and deletes; the node tiers and publishes the table before it
-answers. A keyed table that combines each key's rows (`order_by`, or a view's `GROUP BY`) refuses
-other engines' changes by name.
-
-**Schema changes** come through the catalog as `ALTER TABLE` does them (an admin's, when tokens are
-set): Spark's `ALTER TABLE … ADD COLUMN` and PyIceberg's `update_schema` add a column (at the end,
-optional), rename one, widen its type or drop it, and no file is rewritten. A required column added,
-columns reordered, a narrower type or a changed key are refused by name.
-
-### Make a table through the catalog
-
-An engine can make, rename and drop tables there too, as `CREATE TABLE`, `ALTER TABLE … RENAME TO`
-and `DROP TABLE` do (with an admin token, when tokens are set). The schema's types become Pondra's, a
-required field is `NOT NULL`, identifier fields are the key, a partition spec is `partition_by`
-(one field: the column, or its year, month, day or hour) and a write order is `cluster_by`. (To
-write a partitioned table, PyIceberg needs its `pyiceberg-core` extra: `pip install
-"pyiceberg[pyiceberg-core]"`.)
-
-```python
-from pyiceberg.schema import Schema
-from pyiceberg.types import NestedField, LongType, StringType, TimestampType
-from pyiceberg.partitioning import PartitionSpec, PartitionField
-from pyiceberg.transforms import DayTransform
-
-# A table of clicks, partitioned by day
-clicks = catalog.create_table(
-    "default.clicks",
-    schema=Schema(
-        NestedField(1, "ts", TimestampType()),
-        NestedField(2, "page", StringType()),
-        NestedField(3, "ms", LongType()),
-    ),
-    partition_spec=PartitionSpec(
-        PartitionField(
-            source_id=1,
-            field_id=1000,
-            transform=DayTransform(),
-            name="ts_day",
-        )
-    ),
+# Attach the node to DuckDB as an Iceberg catalog
+con = duckdb.connect()
+con.execute(
+    "ATTACH 'pondra' AS lake (TYPE iceberg, ENDPOINT 'http://localhost:8080', "
+    "AUTHORIZATION_TYPE 'none')"
 )
 
-# Two clicks, one per day
-clicks.append(pa.table({
-    "ts": pa.array(
-        [dt.datetime(2026, 9, 28, 9), dt.datetime(2026, 9, 29, 9)],
-        pa.timestamp("us"),
-    ),
-    "page": ["/", "/docs"],
-    "ms": pa.array([120, 80], pa.int64()),
-}))
+# Total per sensor, through the catalog
+print(
+    con.execute(
+        "SELECT sensor, sum(celsius) AS total FROM lake.default.readings "
+        "GROUP BY sensor ORDER BY sensor"
+    ).fetchall()
+)
+```
+
+### Spark
+
+Spark's catalog settings (the Iceberg runtime, the `rest` type and the node's URI) are on
+[the REST catalog reference](/pondra/reference/iceberg-rest/#other-engines).
+
+With tokens on, a reader sends the read token: `token="…"` in PyIceberg's `load_catalog`, or a DuckDB secret,
+`CREATE SECRET t (TYPE iceberg, TOKEN '…')`, named in the `ATTACH`. Trino reads through the same catalog, and Snowflake speaks its API
+([what was tested](/pondra/reference/iceberg-rest/#other-engines)).
+
+An engine can make tables through the catalog too, and the schema's types become Pondra's. Writing to a partitioned
+table needs PyIceberg's `pyiceberg-core` extra (`pip install "pyiceberg[pyiceberg-core]"`). [Making tables](/pondra/reference/iceberg-rest/#making-tables)
+lists the types and partition specs.
+
+## Let another engine write
+
+An engine writes its own files, and the node records them. Measured, a million rows cost 0.01 s of CPU, against 0.24 s to copy.
+
+### Append from PyIceberg
+
+```python
+import datetime as dt
+
+import pyarrow as pa
+
+# One more reading, with its time
+rows = pa.table(
+    {
+        "sensor": ["c"],
+        "celsius": pa.array([18.5], pa.float64()),
+        "ts": pa.array([dt.datetime(2026, 12, 1, 11, 0)], pa.timestamp("us")),
+    }
+)
+
+# Append it to the table
+catalog.load_table("default.readings").append(rows)
 ```
 
 ```sql
-SELECT page, ms FROM clicks ORDER BY ts;
+-- The reading PyIceberg added is there
+SELECT sensor, celsius FROM readings ORDER BY ts;
 ```
 
 ```text
-page   ms
-/      120
-/docs  80
++--------+---------+
+| sensor | celsius |
++--------+---------+
+| a      | 21.5    |
+| b      | 19.0    |
+| a      | 22.0    |
+| c      | 18.5    |
++--------+---------+
 ```
 
-An Iceberg table whose files are already in the lake's folder is added with the catalog's `register`, or with
-`CREATE TABLE … USING iceberg FROM '…'`: its versions stay in Iceberg's own metadata
-([Iceberg REST catalog](/pondra/reference/iceberg-rest/#which-tables)).
+Spark does the same with `INSERT INTO lake.default.readings SELECT …`, or `df.writeTo("lake.default.readings").append()`.
 
-**A table's layout is published for writers to follow:** its `partition_by` as the Iceberg partition
-spec (so PyIceberg and Spark write a file per day, here), a `cluster_by` on one column as its sort
-order, and a keyed table's key as its identifier fields. After `ALTER TABLE … SET (partition_by = …)`,
-every spec the table's files were written under is listed, and each file is under its own.
+A commit lands once, even when it is sent twice. A stale writer gets `409` and retries on the new version. Each file is
+checked from its footer before it is recorded, and [the list](/pondra/reference/iceberg-rest/#appending) has the appends
+that are copied instead. Materialized views, streaming tasks, the change feed and Kafka topics take the rows in the same
+commit.
+
+### Change rows from another engine
+
+Iceberg has two ways for an engine to change rows:
+
+- **Copy-on-write**, Iceberg's default: Spark's `DELETE`, `UPDATE` and `MERGE`, and PyIceberg's `delete` and `overwrite`.
+- **Merge-on-read**: DuckDB's `DELETE` and `UPDATE`, and Spark with `write.delete.mode` (and its update and merge twins)
+  set to `merge-on-read`. Reads skip the deleted rows without decoding them. Pondra's maintenance rewrites a file once
+  [`PONDRA_PURGE_ROWS`](/pondra/reference/environment/) rows, or a tenth of the table, are waiting.
+
+```python
+# Delete the readings of sensor c
+catalog.load_table("default.readings").delete("sensor = 'c'")
+```
+
+```sql
+-- The reading of sensor c is gone
+SELECT sensor, celsius FROM readings ORDER BY ts;
+```
+
+```text
++--------+---------+
+| sensor | celsius |
++--------+---------+
+| a      | 21.5    |
+| b      | 19.0    |
+| a      | 22.0    |
++--------+---------+
+```
+
+A change that takes files out is answered `409` until the node has published the rows it would miss, so a `DELETE`
+never misses a row Pondra took first. [The list](/pondra/reference/iceberg-rest/#appending) has what is refused.
+
+A keyed table takes an engine's writes as upserts, and its deletes delete keys ([keyed tables](/pondra/concepts/keyed-tables/)).
+Schema changes reach the table with no file rewritten, and a rollback from an engine runs as
+[`RESTORE TABLE`](/pondra/guides/past/). `POST /v1/transactions/commit` makes several tables' changes one commit.
+
+## What each one sees
+
+- **Types.** `SMALLINT`, `TINYINT` and lists of lists publish to Delta only; `TIME`, `INTERVAL`, `MAP` and unsigned integers to neither.
+- **History.** The last 100 Delta versions and 100 Iceberg snapshots are listed. A merge's old files go after `--retain-secs`.
+- **A keyed table** shows one row for each key. A plain one publishes at every tiering round. One with `order_by` or merge
+  columns publishes when `CHECKPOINT` compacts it.
+- **Plain Parquet readers** see replaced files and old versions of a key too, so read through Delta, Iceberg or Pondra.
+- **Deleted rows** are deletion vectors and position-delete files. delta-rs's `to_pandas()` refuses them; `QueryBuilder` reads them.
 
 <Aside type="caution">
-Write through Pondra or through the REST catalog, never into the `_delta_log` or `metadata` folders
-yourself: Pondra's catalog is the truth, and a version it didn't write is overwritten by its next.
-A Delta writer commits by writing the log itself, and Pondra offers no Delta catalog for writers
-(none it can test here), so engines write Iceberg to Pondra, not Delta.
+Write through Pondra or the REST catalog, never into `_delta_log` or `metadata`: a version Pondra didn't write is overwritten
+by its next one. [The lake's rules](/pondra/concepts/lake-format/#read-it-with-other-engines) say the same.
 </Aside>
 
-## What other engines see
+## Good to know
 
-- **The latest version, plus a little history:** 100 Delta versions and 100 Iceberg snapshots.
-  Files replaced by compaction are deleted after `--retain-secs` (60 by default), so time travel
-  further back than that fails.
-- **Column types:** integers, floats, strings, booleans, dates, timestamps, binary, decimals, `UUID`, JSON,
-  `VARIANT`, `INET`, enums, lists, structs and vectors publish. `TIME`, `INTERVAL` and `MAP` columns don't, and
-  `SMALLINT` and lists of lists publish as Delta only. A format a table can't be published in is refused by name
-  where you ask for it (`WITH (publish = …)`, `ALTER TABLE … SET`, adding it to a share), and a
-  table that `--publish` would publish is left out of that format with a notice. That goes for a
-  column of another type, and for two kinds of materialized view whose files don't hold the rows
-  they answer with: one finished as it is read (an average, a variance, a `HAVING`) and a history
-  view.
-- **Keyed tables** publish every tier round, like append tables: the older versions a round replaces
-  and its delete markers become position deletes (Delta deletion vectors), so readers see one row per
-  key. A keyed table with `order_by`, or with `MERGE` columns (`MERGE sum`, and a `GROUP BY` view's
-  table), publishes only when it holds one generation, which a full compaction makes. `CHECKPOINT`
-  compacts such a table and publishes it up to date.
-- **Deleted rows** are Iceberg position-delete files and Delta deletion vectors. PyIceberg, DuckDB,
-  Polars and Spark read them, and so does delta-rs's `QueryBuilder`; its `to_pyarrow_table`
-  doesn't read deletion vectors yet, and refuses the table.
-- **Schema changes follow.** `ADD COLUMN`, renames and drops reach Delta (column mapping) and
-  Iceberg (field ids) without rewriting files.
-- **A table rename** (`ALTER TABLE … RENAME TO`) keeps the Delta and Iceberg copies readable: the
-  table's folder stays where it is, and the Iceberg catalog lists the table by its new name.
-- **Plain Parquet readers** can read `data/<table>/*.parquet`, but they see replaced files and, for
-  keyed tables, old versions of a key. Only the Delta log, the Iceberg metadata or Pondra itself
-  gives the right answer.
+- Other engines see a table as of its last tiering round, so `CHECKPOINT` brings them up to date at once.
+- A format a table can't hold is refused by name, with the SQLSTATE `0A000` (HTTP `501`), and nothing is created.
+- The REST catalog refuses an engine's commit with `400`, and says why. That covers equality deletes on an append table,
+  another engine's compaction, and any write to a keyed table with `order_by` or merge columns.
+  [The list](/pondra/reference/iceberg-rest/#appending) has the rest.
+- With tokens on, a reader needs the read token, and a writer the write token. Too few rights gets `403`.
 
-To go the other way, reading other engines' tables from Pondra, see
-[files and other lakes](/pondra/guides/files-and-other-lakes/).
+## Related
+
+- [Share data with another company](/pondra/guides/sharing/): read-only shares of chosen tables, for people outside your company.
+- [Query files and other lakes](/pondra/guides/files-and-other-lakes/): reading other engines' tables from Pondra.
+- [What is in the lake's folder](/pondra/concepts/lake-format/): what each folder holds, and the rules for outside readers.

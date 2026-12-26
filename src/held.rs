@@ -436,7 +436,16 @@ impl DisplayAs for LeanExec {
             Lean::Own => Ok(()),
             Lean::Named => write!(f, ": few string buffers"),
             Lean::Valued(c) => write!(f, ": batches with a value of {}", self.input.schema().field(*c).name()),
-            Lean::EachKey(each) => write!(f, ": each [{}] about once", each.keys.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(", ")),
+            Lean::EachKey(each) => {
+                write!(f, ": each [{}] about once", each.keys.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(", "))?;
+                let Some(apart) = &each.apart else { return Ok(()) };
+                let what = match apart.enough {
+                    crate::keys_once::Enough::Two => "two values of",
+                    crate::keys_once::Enough::Least => "its least",
+                    crate::keys_once::Enough::Greatest => "its greatest",
+                };
+                write!(f, ", {what} {}", apart.of)
+            }
         }
     }
 }
@@ -457,7 +466,10 @@ impl ExecutionPlan for LeanExec {
 
     fn apply_expressions(&self, f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>) -> Result<TreeNodeRecursion> {
         match &self.how {
-            Lean::EachKey(each) => datafusion::physical_plan::apply_expression_roots(&each.keys, f),
+            Lean::EachKey(each) => {
+                let roots: Vec<Arc<dyn PhysicalExpr>> = each.keys.iter().chain(each.apart.as_ref().map(|a| &a.of)).cloned().collect();
+                datafusion::physical_plan::apply_expression_roots(&roots, f)
+            }
             _ => Ok(TreeNodeRecursion::Continue),
         }
     }
@@ -900,13 +912,14 @@ mod tests {
     }
 
     /// Nothing after it moves a window: `few_groups::FewGroups` and `one_report::OneReport` each wrap a step where it is,
-    /// `packed_sort::PackedSorts` stands in a sort's place, `nans::NanBounds` marks a scan's filter, `kept_keys::KeysInScan` wraps a join's build side and gives a scan its keys, and
-    /// `reuse::Onces` puts a held WITH's copy where its leaf stands.
+    /// `packed_sort::PackedSorts` stands in a sort's place, `nans::NanBounds` marks a scan's filter, `kept_keys::KeysInScan` and
+    /// `keys_first::KeysFirst` wrap a join's build side and give a scan its keys, `best_pages::BestPages` and `from_last::FromLast` have
+    /// a top-N's scan read its rows another way, and `reuse::Onces` puts a held WITH's copy where its leaf stands.
     #[test]
     fn the_window_rule_is_the_last_physical_rule() {
         let names: Vec<String> = crate::optimize::physical_rules().iter().map(|r| r.name().to_string()).collect();
         let at = names.iter().position(|n| n == "held_windows").expect("held_windows");
-        assert_eq!(names[at + 1..], ["few_groups", "nan_bounds", "range_joins", "nested_rows", "packed_sorts", "keys_once_sent", "one_report", "keys_in_scan", "Onces"], "{names:?}");
+        assert_eq!(names[at + 1..], ["few_groups", "nan_bounds", "range_joins", "nested_rows", "packed_sorts", "keys_once_sent", "one_report", "keys_in_scan", "keys_first", "best_pages", "from_last", "Onces"], "{names:?}");
         assert!(["lean_sorts", "lean_builds"].iter().all(|r| names.iter().any(|n| n == r)), "{names:?}");
     }
 

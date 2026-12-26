@@ -1,50 +1,104 @@
 ---
-title: Pondra in a browser
-description: Run SQL inside a web page with no server, on files people drop, tables kept across reloads, a lake's tables over the web, and a node for the rest.
+title: Run Pondra in a web page
+description: Run SQL in a web page with no server, on files people drop, with tables kept after a reload.
 ---
 
-import { Aside } from '@astrojs/starlight/components';
+The engine is Pondra built for WebAssembly, and it runs in a browser tab with no server. You control it from
+JavaScript, the language of web pages, with the same SQL and the same client as in Node. The `pondra` command line
+stays on your machine: it can't reach into a browser tab.
 
-You write the same SQL as everywhere else, and send it from JavaScript, the language of web pages. The
-`pondra` command line stays on your machine: it can't reach into a browser tab.
+**When to use it:** a page must query data with SQL, and the data can stay in the reader's browser, or come from
+a node that the page asks.
 
-A page is Pondra's engine built for WebAssembly. It runs in a browser tab, or in Node, on one thread, with no
-server. It takes the requests a node takes and gives the answers a node gives: `POST /sql`, files under
-`/files/`, and `GET /objects`. SQL means the same on a page as on a node. What a page can't do, it refuses by name
-with the node's SQLSTATE.
+## Connect
 
-## Get the module
+```bash norun
+npm install pondra
+```
 
-The module is two files, `pondra_web.js` and `pondra_web_bg.wasm`. Each release carries them in
+`connect()` opens a lake in the page's memory. `connect("shop")` keeps one in this browser under that name, so a reload
+finds it again:
+
+```js norun
+import { connect, col } from "pondra";
+
+// A lake this browser keeps
+const db = connect("shop");
+
+// A table and two rows, in SQL
+await db.sql("CREATE TABLE IF NOT EXISTS drinks (id INT PRIMARY KEY, name TEXT)");
+await db.sql("INSERT OR REPLACE INTO drinks VALUES (1, 'tea'), (2, 'coffee')");
+
+// Read them back with SQL, or a step at a time
+console.log(await db.sql("SELECT * FROM drinks ORDER BY id").rows());
+console.log(await db.table("drinks").filter(col("id").gt(1)).rows());
+```
+
+```text other
+[ { id: 1, name: 'tea' }, { id: 2, name: 'coffee' } ]
+[ { id: 2, name: 'coffee' } ]
+```
+
+Every method of the [JavaScript client](/pondra/reference/javascript/) works here. `live` keeps a list or a chart current
+as the tables change:
+
+```js norun
+// Print the number of drinks now, and again after each change
+for await (const rows of db.live("SELECT count(*) AS n FROM drinks")) {
+  console.log(rows);
+}
+```
+
+- **The engine downloads once**, about 19 MB, on the first `connect()`.
+- **Vite and webpack** need nothing set up. With esbuild, copy `node_modules/pondra/pondra_web_bg.wasm.gz` beside the
+  bundle.
+- **With no build step**, import it from npm's public mirror:
+  `import { connect } from "https://cdn.jsdelivr.net/npm/pondra/index.js"`.
+- **A page holds one lake at a time.** Close it with `await db.close()` before you open another.
+- **For a lake in a bucket**, connect to its node: `connect("https://pondra.example.com")`.
+
+The rest of this page is about `Page`, the engine's own interface, which `connect()` uses. You need it to join a node's
+lake, to give the engine files, or to run it without the client.
+
+## The engine alone
+
+The engine is two files, `pondra_web.js` and `pondra_web_bg.wasm`. Each release carries them in
 `pondra-web.tar.gz`:
 
 ```bash norun
+# Download the release's engine, and unpack its two files
 curl -LO \
   https://github.com/alimardon123/pondra/releases/latest/download/pondra-web.tar.gz
 tar xzf pondra-web.tar.gz
 ```
 
 Serve both files from your site, side by side. To build them from the source instead, run
-`bash tools/web_build.sh`, which writes them to `web/pkg/`. It needs Rust's `wasm32-unknown-unknown` target and
-`wasm-bindgen`'s command line.
+`bash tools/web_build.sh` in a checkout. It writes them to `web/pkg/`, and needs Rust's
+`wasm32-unknown-unknown` target and `wasm-bindgen`'s command line.
 
-## Send it SQL
+### Send it SQL
 
-The small `sql` function here is the only JavaScript a page needs. It hands the engine a request, as a client would
-hand one to a server:
+The small `sql` function below hands the engine a request, as a client
+hands one to a server:
 
 ```js norun
+// Load the engine, pondra_web_bg.wasm, from beside its script
 import init, { Page } from './pondra_web.js';
 
-await init(); // loads the engine, pondra_web_bg.wasm, from beside the module
+await init();
 
 // An empty lake in this tab
 const page = new Page();
 
-// Sends SQL to the engine and gives its answer back: all you need from here on.
+// Sends SQL to the engine and gives its answer back
 async function sql(text, format = 'csv') {
+  // The request a node gets: POST /sql, with the format in the path
   const answer = await page.request('POST', `/sql?format=${format}`, {}, text);
+
+  // The answer's body is bytes, so read them as text
   const body = new TextDecoder().decode(answer.body);
+
+  // An error answer carries its SQLSTATE, then its words
   if (answer.status !== 200) {
     throw new Error(`${answer.headers['x-pondra-sqlstate']}: ${body}`);
   }
@@ -60,60 +114,62 @@ console.log(await sql('SELECT * FROM t ORDER BY id'));
 `page.request(method, path, headers, body)` is one request, as to a node. `headers` is a plain object, and `body`
 is text, bytes (a `Uint8Array` or an `ArrayBuffer`) or nothing. The answer is `{status, headers, body}`, with
 `body` as a `Uint8Array`. `format=` is a node's: `json` (the default), `csv`, `ndjson` or `arrow`, among others
-([HTTP API](/pondra/reference/http/)). An error answer carries its SQLSTATE in `x-pondra-sqlstate` and its words
-in the body.
+([HTTP API](/pondra/reference/http/)). A page takes the requests a node takes: `POST /sql`, files under `/files/`,
+and `GET /objects`. What it can't do, it refuses by name with the node's SQLSTATE.
 
-Tables are made, written and dropped as on a node. `PRIMARY KEY`, `UNIQUE`, `CHECK` and `VARCHAR(n)` refuse
-the rows a node refuses, with the same codes (`23505`, `23514`, `22001`). A row narrower than its table, and a
-`DEFAULT` in `VALUES`, take the column's default; a row wider than its columns is refused (`42601`).
+A page takes the SQL a node takes. Each statement's rules and its error codes are on its own page in the
+[SQL reference](/pondra/sql/create-table/). This table says only what a page takes:
 
-A page keeps identity columns, `GENERATED … AS IDENTITY` and `SERIAL`, as a node does. Each table counts its own:
-an INSERT that leaves the column out, or says `DEFAULT`, takes the next number, and an `ALWAYS` column given a value
-is refused (`428C9`). A kept page keeps the count, and a table dropped and made again starts it over.
+| Works as on a node | A page refuses it |
+|---|---|
+| [Tables](/pondra/sql/create-table/), with keys, `UNIQUE`, `CHECK` and `VARCHAR(n)` | [`CREATE SECRET`](/pondra/sql/create-secret/) |
+| Identity columns, `GENERATED … AS IDENTITY` and `SERIAL` | Functions and procedures in Python |
+| [Views](/pondra/sql/create-view/), and [`DROP … CASCADE`](/pondra/sql/drop/) | [`INSTALL`](/pondra/sql/install/) |
+| [Materialized views](/pondra/guides/views/), kept as on a node | [`ATTACH`](/pondra/sql/create-database/) and `CREATE DATABASE` |
+| [Enum types](/pondra/sql/types/) | [Backups](/pondra/sql/backup/) |
+| [`ALTER TABLE`](/pondra/sql/alter-table/) | `COPY … TO` a file, and `COPY … FROM` |
+| [Transactions](/pondra/guides/transactions/) | |
 
-Views are made and dropped as on a node. A view reads its tables as they are when it is read, and it can read
-another view. `DROP TABLE` refuses a table that a view reads (`2BP01`), and `DROP TABLE … CASCADE` drops those views
-too. A kept page keeps its views.
+A page refuses a bad row with the node's code: `23505` for a key, `23514` for a `CHECK`, `22001` for a `VARCHAR(n)`
+that is too long. Each identity column counts on its own. To load a file, use `COPY INTO` for a file the page was
+given. [`pondra.flows`](/pondra/sql/system-tables/) lists how each materialized view is kept.
 
-[Materialized views](/pondra/guides/views/) are kept as on a node. An `INSERT`, `UPDATE` or `DELETE` the page
-acknowledges is already in a view kept from the change, and in a view of that view, and `pondra.flows` says how each
-is kept. A view that runs whole (a median, a top N) catches up a moment after the commit, as on a node. Checks
-(`CHECK … ON VIOLATION DROP ROW`, `EXPECT`) count and keep their rows in `pondra.checks` and `pondra.rejects`. A
-kept page keeps its materialized views, and keeps them from the change after a reload.
+A transaction, or a variable that `DECLARE` makes, needs a session. Send the same `x-pondra-session` header with
+each request. [HTTP requests](/pondra/reference/http-requests/) says what an id may hold.
+
+### Rows and changes without SQL
+
+A page also has a node's four short requests. `POST /append/{table}` adds rows, and `GET /lookup/{table}/{key}` gives one
+row by its key. `GET /watch/{table}` streams a table's new rows, and `/live` a query's answer each time it changes. The
+last two go on until you cancel them or close the page, so their `body` is a `ReadableStream` of JSON lines:
 
 ```js norun
-// A table, and a materialized view of its totals per region
-await sql('CREATE TABLE sales (region VARCHAR, amount BIGINT)');
-await sql(`CREATE MATERIALIZED VIEW by_region AS
-  SELECT region, count(*) AS n, sum(amount) AS total FROM sales GROUP BY region`);
+// Follow a count, and print it again after each change
+const query = encodeURIComponent('SELECT count(*) AS n FROM t');
+const live = await page.request('GET', `/live?sql=${query}`);
 
-// Three sales in, then the view read
-await sql("INSERT INTO sales VALUES ('eu', 10), ('us', 5), ('eu', 7)");
-
-// Rows per region: eu has 2 orders, 17; us has 1, 5
-console.log(await sql('SELECT * FROM by_region ORDER BY region'));
+// Each line is one answer: {"at":3,"rows":[{"n":2}]}
+for await (const line of live.body.pipeThrough(new TextDecoderStream())) {
+  console.log(line);
+}
 ```
 
-Enum types are made as on a node, `CREATE TYPE mood AS ENUM ('sad', 'ok')`, and so is a column's own
-`ENUM('a', 'b')`. A column of one holds text and refuses a value its labels don't list (`22P02`), and so does a cast
-(`'ok'::mood`). `ALTER TYPE … ADD VALUE` adds a label, `RENAME TO` renames the type, and `DROP TYPE` refuses a type a
-column uses (`2BP01`). A kept page keeps its types.
+These four read and write the page's own tables, never those of its node.
 
-`ALTER TABLE` adds, drops and renames columns, and renames the table (`RENAME TO`, and `ALTER VIEW … RENAME TO` for a
-view). A column added takes a `NOT NULL`, a `DEFAULT` and an identity, as on a node, and no `CHECK` or `UNIQUE`: add those
-after it. A rename takes the table's rules along (its key, its
-`UNIQUE` and its `CHECK`s read the column by its new name), and a dropped column takes its `UNIQUE` and `CHECK`s with
-it. A column that a view reads isn't dropped until the view is, and one that a materialized view
-reads isn't renamed either. A column's type and default change, and constraints are added, as on a node. `TRUNCATE t` empties a table.
+### In Node
 
-Transactions work as on a node: `BEGIN` … `COMMIT` keeps the writes between them, `ROLLBACK` undoes them, and
-`SAVEPOINT`, `ROLLBACK TO` and `RELEASE` work within one. A statement that fails fails its transaction: the ones after
-it are refused (`25P02`) until `ROLLBACK`. `BEGIN READ ONLY` refuses writes (`25006`). `ROLLBACK`
-undoes DDL too, as on a node. A kept page keeps a transaction's tables when it commits. A transaction, or a variable
-that `DECLARE` makes, needs a session: send the same `x-pondra-session` header with each request, an id of 8 to 128
-letters, digits, `-` or `_`.
+The same engine runs in Node, given the bytes of its `.wasm` file:
 
-## Files people give it
+```js norun
+// Node reads the engine's file from disk, where a browser fetches it
+import { readFile } from 'node:fs/promises';
+import init, { Page } from './pondra_web.js';
+
+await init({ module_or_path: await readFile('pondra_web_bg.wasm') });
+const page = new Page(); // an empty lake, as in the browser
+```
+
+## Files people drop
 
 A file put under `/files/` is read by its name, as on a node. It can be CSV, Parquet, JSON or Arrow:
 
@@ -121,41 +177,47 @@ A file put under `/files/` is read by its name, as on a node. It can be CSV, Par
 // Upload the chosen file, then count its rows
 const input = document.querySelector('input[type=file]');
 input.onchange = async () => {
+  // Keep the file in the page under its own name
   const file = input.files[0];
   await page.request('PUT', `/files/${file.name}`, {}, await file.arrayBuffer());
+
+  // Read it by its name, as a query reads any file
   console.log(await sql(`SELECT count(*) AS n FROM '${file.name}'`));
 };
 ```
 
 `CREATE TABLE orders AS FROM 'orders.csv'` copies a file into a table of the page's own, which stays when the
 file is deleted (`DELETE /files/orders.csv`). `GET /files/{name}` gives a file back with its `etag`. A `PUT` to a
-name that has a file is refused (`409`) unless it sends `If-Match` with that `etag`, and then it replaces the file
-only if nobody changed it since (`412` otherwise). `GET /objects` lists the page's tables with their rows and
-bytes, and its views.
+name that has a file is refused (`409`) unless it sends `If-Match` with that `etag`, and then only if nobody
+changed it since (`412` otherwise).
 
-## Keep tables across reloads
+## Keep tables after a reload
 
 `new Page()` holds its tables in memory, so they are gone when the tab closes. `Page.kept()` keeps them in the
 site's private file system in the browser (OPFS), so a reload finds them again:
 
 ```js norun
-// Open the kept folder, and warn about the files left out
-const page = await Page.kept('pondra'); // (the folder: 'pondra' when none is given)
+// Open the kept folder, 'pondra' when none is given
+const page = await Page.kept('pondra');
+
+// Warn about each file the page left out, and why
 for (const { file, why } of page.unread()) console.warn(`left out ${file}: ${why}`);
 ```
 
-- A folder belongs to one page at a time. Another tab, or another page in this tab, that asks for the same
-  folder is refused until `page.free()` is called or the tab closes or reloads. A module holds one page at a time, so a
-  second page in this tab goes in a Worker, with another folder.
-- A kept file the page couldn't read is left as it is, and `page.unread()` names it and says why. The page opens
-  with the tables it could read. A write to the left-out table is refused (`55000`) while its file is there.
+- **A folder belongs to one page at a time.** Another tab, or another page in this tab, that asks for the same
+  folder is refused until `page.free()`, or the tab closes or reloads. A second page in this tab goes in a Worker.
+- **A kept page keeps what it had:** its tables, views, enum types, materialized views, and the count of each
+  identity column. A table dropped and made again starts its count over. A materialized view is kept from the
+  change after a reload, and a transaction's tables are kept when it commits.
+- **A kept file the page couldn't read is left as it is.** `page.unread()` names it and says why. The page opens
+  with the tables it could read, and a write to the left-out table is refused (`55000`) while its file is there.
   Clearing the site's data in the browser removes it.
-- Where there is no OPFS (Node, or a browser without it), `Page.kept` rejects before it reads anything.
+- **Where there is no OPFS** (Node, or a browser without it), `Page.kept` rejects before it reads anything.
 
-## A lake's tables over the web
+## Read a lake
 
-A lake's [published Delta tables](/pondra/guides/other-engines/) are files that any web server can serve. A
-page reads them with `read_delta`, at their latest version or at any earlier one. It opens only the files that a
+A lake's [published Delta tables](/pondra/guides/other-engines/) are files that any web server can serve. A page
+reads them with `read_delta`, at their latest version or at any earlier one. It opens only the files that a
 filter's ranges need:
 
 ```sql norun
@@ -170,18 +232,20 @@ FROM read_delta('https://data.example.com/lake/orders', version => 3);
 ```
 
 A single file reads by its URL, as in `FROM 'https://data.example.com/orders.parquet'`. The web server must allow
-the page's origin (CORS). A read from the end of a file also needs it to expose `Content-Range`
-(`Access-Control-Expose-Headers: Content-Range`), and the page names the header when it can't see it.
+the page's origin (CORS), and expose `Content-Range` (`Access-Control-Expose-Headers: Content-Range`) for a read
+from the end of a file.
 
-## A page with a node
+## Share the work with a node
+
+### With a node's tables
 
 Given a node, a page answers the tables it has and asks the node for the rest:
 
 ```js norun
-// Open a page that reaches a node, with its token
+// Open a page that reaches a node, with the token of the person using it
 const page = new Page({ node: 'https://pondra.example.com', token });
 
-// Join the page's table with the node's table
+// Join the page's table with the node's table, and sum per order
 await sql(`
   SELECT o.id, sum(s.amount) AS total
   FROM orders o
@@ -192,101 +256,89 @@ await sql(`
 
 Here `orders` is the page's own table and `sales` is the node's. The page sends the rows of its tables with the
 query, and the node answers. It sends at most `web_send_mb` (64 MB), and refuses a bigger query with `54000`
-before sending anything. `CREATE TABLE copy AS SELECT * FROM sales` makes a page table from the node's rows.
+before sending anything. `CREATE TABLE copy AS SELECT * FROM sales` makes a page table from the node's rows. The
+page refuses a write into the node's tables. Give it the token of the person using it, never a shared one.
 
-- The page refuses a write into the node's tables and a query that joins a file with them (`0A000`). Make a
-  table of the file first.
-- The node must name the page's origin in [`PONDRA_WEB_ORIGINS`](/pondra/reference/environment/).
-- Give the page the token of the person using it, never a shared one, since whoever runs the page can read it.
+### With a node's lake
 
-## A page in a node's lake
-
-`Page.join(url, session)` opens a node's own lake in the page. The page reads every table there itself, and sends each
-write to the node:
+`Page.join(url, session)` opens a node's own lake in the page. The page reads every table there itself, and sends
+each write to the node:
 
 ```js norun
-// Log in for a session token, and open the page with it
+// Log in on the node for a session, which the page joins with
 const login = await fetch('https://pondra.example.com/login', {
   method: 'POST',
   body: JSON.stringify({ user: 'ana', password }),
 });
 const { token: session } = await login.json(); // (a ps_ session)
 
+// Open the node's lake in the page with that session
 const page = await Page.join('https://pondra.example.com', session);
 
-// Count the orders per region
+// Count the orders per region, read in the page
 console.log(await sql('SELECT region, count(*) FROM orders GROUP BY region'));
 ```
 
-- **Reads run on the page.** It follows the lake's commits as they happen, so a query sees each write within the
-  stream's delay, with no polling. It reads the lake's files through the node, so the page holds no bucket
-  credentials and the bucket needs no CORS.
-- **Writes go to the node** as the node's own statements, under the page's sign-in. Each one comes back to the page on
-  the stream. When a superuser's page runs `INSERT INTO t SELECT …`, the page works out the rows and hands them to the node
-  as files, which the node checks and writes.
-- **It joins with an admin's session** from the node's `POST /login` (a `ps_` one), never a token. The page holds no key
-  of the lake's or the nodes', and never the lake's secrets, users or shares. `https` is required, except to
-  `localhost`. `url` is the node's origin, with no path. `node` and `token` in the options are refused.
-- **A transaction is refused** by name, since the page holds none of the node's.
+- **Reads run on the page.** It follows the lake's commits as they happen, within the stream's delay, with no
+  polling. It reads the lake's files through the node, so the page holds no bucket credentials.
+- **Writes go to the node,** as its own statements, under the page's sign-in, and come back on the stream. A
+  superuser's `INSERT INTO t SELECT …` hands the node the rows as files, which it checks and writes.
+- **It joins with an admin's session** from `POST /login` (a `ps_` one), never a token. The page holds no key, secret, user
+  or share of the node's. `https` is required, except to `localhost`, and `url` is the origin with no path.
+  `node` and `token` are refused.
 - **A tab's own file** (a `blob:` URL from `URL.createObjectURL`) is read by the page alone, as
-  `read_csv('blob:…')`, never by its bare name. A page joined by a superuser loads one into a table with
+  `read_csv('blob:…')`. A superuser's joined page loads one into a table with
   `INSERT INTO t SELECT … FROM read_csv('blob:…')`. Any other user loads the file through a client of the node.
-- The node must name the page's origin in [`PONDRA_WEB_ORIGINS`](/pondra/reference/environment/).
-- A joined page never leads, serves or takes work, so closing its tab changes nothing in the cluster.
+- **A joined page never leads, serves or takes work,** so closing its tab changes nothing in the cluster. The node
+  must name the page's origin in [`PONDRA_WEB_ORIGINS`](/pondra/reference/environment/), as for a node's tables.
 
 ## Memory and settings
 
-A page stops the query that grows it past its memory line with `53200`, rather than let the tab crash. The line
-is `memory_max_gb` if given. Otherwise it is three eighths of the device's memory when the browser says it
-(`navigator.deviceMemory`), 1 GB on a phone or tablet whose browser doesn't say it, and 3 GB anywhere else. A
-node's answer that is bigger than the room the page has left is refused the same way, before it is read.
+A page stops a query that grows past its memory line with `53200`, so the tab doesn't crash. The line is
+`memory_max_gb` if you give it. Otherwise it is three eighths of the device's memory when the browser says it
+(`navigator.deviceMemory`), 1 GB on a phone or tablet that doesn't, and 3 GB anywhere else. A node's answer that is
+bigger than the room left is refused the same way, before it is read.
 
-Every key of the options other than `node` and `token` is a setting, named as in
-[Environment](/pondra/reference/environment/) without `PONDRA_` and in lower case:
+Every option of `new Page` other than `node` and `token` is a setting, named as in
+[Environment](/pondra/reference/environment/), without `PONDRA_` and in lower case. Settings belong to the module: the
+first page given any fixes them, and a later page given other values is refused by name.
 
 ```js norun
+// A page that may use 1 GB, and send a node at most 16 MB with a query
 const page = new Page({ memory_max_gb: 1, web_send_mb: 16 });
 ```
 
-Settings belong to the module, not to one page. The first page given any fixes them, and a later page given
-other values is refused by name.
-
-### Bigger than memory, in a Worker
-
-A page in a dedicated Worker spills to the site's private file system (OPFS), as a node spills to its disk. A sort,
-an aggregate or a join that grows past the page's memory line then writes to one spill file and reads it back, so
-the query finishes rather than stopping with `53200`. A page on the main thread can't spill, because the browser
-gives the file handle it needs only to a Worker:
+A page in a dedicated Worker can also spill to the site's private storage, as a node spills to its disk. A sort, an
+aggregate or a join that is bigger than memory then finishes:
 
 ```js norun
-// worker.js, started with new Worker('./worker.js', { type: 'module' })
+// worker.js, started with new Worker('worker.js', { type: 'module' })
 import init, { Page } from './pondra_web.js';
 
 await init();
+
+// At most 2 GB of spilled rows
 const page = new Page({ spill_gb: 2 });
 ```
 
-The spill file takes at most `spill_gb`. Without that setting, it takes half of the space the site has free, so that a
-kept page's tables keep the other half. A query that needs more is refused with `53100`. The file is
-`.pondra-spill/<id>` in the site's folder, and the next page removes any file that a closed tab left there.
+Without `spill_gb`, it may take half of the space the site has free. A query that needs more is refused with `53100`.
+The browser gives the file this needs only to a Worker, so a page on the main thread can't spill.
 
-## In Node
+## What a page cannot do
 
-The same module runs in Node, given the bytes of its `.wasm` file:
+- **No cloud keys.** A page holds none, so an address in a bucket (`s3://`, `gs://`, `az://`) is refused. Read a
+  public file by its `https://` address instead.
+- **No transactions in a joined page.** The page holds none of the node's, so a transaction is refused by name.
+- **No query that joins a file with a node's tables** (`0A000`). Make a page table from the file first.
 
-```js norun
-import { readFile } from 'node:fs/promises';
-import init, { Page } from './pondra_web.js';
+## Good to know
 
-await init({ module_or_path: await readFile('pondra_web_bg.wasm') });
-const page = new Page();
-```
+- A query that would send more than `web_send_mb` to a node is refused with `54000` before anything is sent.
+- A write into a table that a kept folder left out is refused with `55000` until its file is back.
+- A `PUT` to a file that exists is refused with `409` unless it sends the current `etag` as `If-Match`.
 
-## What a page doesn't do yet
+## Related
 
-<Aside>
-These are a node's, and a page refuses them by name: `CREATE SECRET`, functions and procedures in Python, `INSTALL`,
-`ATTACH`, `CREATE DATABASE`, backups, `COPY … TO` a file and `COPY … FROM` (use `COPY INTO` for a file the page was given).
-A page has no cloud keys, so an address in a bucket (`s3://`, `gs://`, `az://`) is refused too: read a public file by its
-`https://` address.
-</Aside>
+- [Keep a view current](/pondra/guides/views/): materialized views, kept the same way on a page and on a node.
+- [Query files and other lakes](/pondra/guides/files-and-other-lakes/): `read_delta` and the other file readers.
+- [Environment variables](/pondra/reference/environment/): every setting, with its default and its name.

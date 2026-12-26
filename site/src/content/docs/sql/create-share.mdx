@@ -235,6 +235,8 @@ A recipient is a company. It has a profile, with the address of this node and a 
 
 Lists the tables a share holds, with the partitions each one shares and whether it keeps its history. `SHOW SHARES`
 lists the shares, `SHOW RECIPIENTS` the recipients, and `DESCRIBE SHARE s` (or `SHOW ALL IN SHARE s`) the tables of one.
+`SHOW CREATE SHARE s` answers the statements that make it again, with its tables and grants. `COMMENT ON SHARE s IS '…'`
+describes it, and `pondra.shares`, `pondra.recipients` and `pondra.objects` list the same for queries.
 
 **When to use it:** you need to check what a company can read before you grant it a share.
 
@@ -366,7 +368,7 @@ attached name, as `name.public.table`.
 
 **When to use it:** a partner reads its own copy of a share in its own tools.
 
-A partner that has the endpoint and the token, rather than the whole profile, attaches with those instead:
+A profile with more than one share needs `SHARE 'name'` to pick one. A partner that has the endpoint and the token, rather than the whole profile, attaches with those instead:
 
 ```sql norun
 -- The share's address and the recipient's token, in place of the profile
@@ -508,12 +510,21 @@ A statement that changes something answers with a JSON line over HTTP:
   tables and grants, and replacing a recipient would end its token.
 - `ALTER RECIPIENT … ROTATE TOKEN` ends the old token at once, and answers a new profile.
 - A table you drop leaves every share it was in. A table you rename keeps its share, under the name it is shared as.
+- A materialized view that `CREATE OR REPLACE` or `pondra apply` changes stays in its shares, with its new rows. A tool
+  that replaces a table by swapping names, as dbt's table models do, needs it added again after each rebuild.
+- Rows you update or delete reach the recipient as Delta's deletion vectors, which pandas (delta-sharing 1.1 or later),
+  Spark and Pondra read. A client that can't read them is refused that table, never given deleted rows.
+- On a bucket, the links are signed with the lake's own credentials, so those must be able to sign: an access key, a
+  service account's key or an account key.
+- A keyed table in a share keeps its older versions only in its Delta log from then on.
+- An attached share's links are followed on the provider's own address, or on the public internet with no proxy, never
+  on an address of your own network.
 - Every request at the sharing door is a row of `pondra.audit`, with the recipient, the table and how it ended.
 
 ## Related
 
-- [Share a table](/pondra/guides/sharing/): the whole job, from the table to the recipient's own tools.
+- [Share data with another company](/pondra/guides/sharing/): the whole job, from the table to the recipient's own tools.
 - [CREATE CONNECTION](/pondra/sql/create-connection/): a named place outside the lake, which a share's tables can
   come from.
-- [Users and grants](/pondra/sql/grant/): the grants a user holds on tables, which a share does not change.
-- [System tables](/pondra/sql/system-tables/): `pondra.shares` and `pondra.recipients`, the lists these statements change.
+- [CREATE USER, ROLE and GRANT](/pondra/sql/grant/): the grants a user holds on tables, which a share does not change.
+- [System columns and tables](/pondra/sql/system-tables/): `pondra.shares` and `pondra.recipients`, the lists these statements change.

@@ -1,239 +1,335 @@
 ---
-title: Scripts and variables
-description: Hold values in SQL with DECLARE and $name, then branch, loop, handle errors and run statements at the same time, the same from every door.
+title: Script in SQL
+description: Hold values in variables, branch and loop, handle errors and run statements at once, in one script.
+setup: |
+  DROP TABLE IF EXISTS batches;
+  DROP TABLE IF EXISTS members;
+  CREATE TABLE members (id BIGINT, name VARCHAR, plan VARCHAR, credit BIGINT);
+  INSERT INTO members VALUES
+    (1, 'ann', 'free', 0),
+    (2, 'bo', 'pro', 5),
+    (3, 'cy', 'pro', 0),
+    (4, 'dee', 'free', 2)
 ---
 
-A **variable** holds a value for the statements after it. A **script** is SQL with control flow on
-top: branches, loops, error handlers and statements that run at the same time. Use them when a job
-has steps that depend on a value from an earlier step. Each statement's syntax is in
-[DO and scripting](/pondra/sql/scripting/).
+A script is SQL with control flow on top: values held in variables, branches, loops, error handlers and statements
+that run at once. Use one when a job has steps that depend on a value from an earlier step. A script is one request,
+so its variables live until it ends. The syntax of each statement is in [DO and scripting](/pondra/sql/scripting/).
 
-## Variables
+**When to use it:** a count from one step decides the next, or the same steps repeat over many rows.
 
-A variable holds one value: a number, text, a date, bytes, a list or a struct (not yet a map). It
-belongs to a session, as settings do: a Postgres connection, a client's connection, the shell, or one
-script's statements sent together. A procedure and a file run have their own.
+The examples start from these members. Their credit is what each one can still spend:
 
 ```sql
--- Two days of amounts
-CREATE TABLE daily (day DATE, amount DOUBLE);
-
-INSERT INTO daily VALUES
-  (DATE '2026-09-29', 10),
-  (DATE '2026-09-30', 20);
-
--- A variable holds the day
-DECLARE $day DATE = DATE '2026-09-30';
-
--- One day earlier from now on
-$day = $day - 1;
-
--- The total for that day
-SELECT $day, sum(amount) AS total
-FROM daily
-WHERE day = $day;
+-- The members, one row for each
+SELECT * FROM members ORDER BY id;
 ```
 
 ```text
-$day       | total
-2026-09-29 | 10.0
++----+------+------+--------+
+| id | name | plan | credit |
++----+------+------+--------+
+| 1  | ann  | free | 0      |
+| 2  | bo   | pro  | 5      |
+| 3  | cy   | pro  | 0      |
+| 4  | dee  | free | 2      |
++----+------+------+--------+
 ```
 
-- **Declare, then set.** `DECLARE $day DATE = …` makes a variable, with its type and value both
-  optional. `$day = …` sets it later (`SET $day = …` works too). `RESET $day` forgets it.
-- **Worked out once.** The value is computed when it is set and bound wherever `$day` is used. It is
-  never pasted into the text: `$day = current_date - 1` is one day for every statement after it.
-- **A type holds.** A declared type is applied to each value the variable takes, and a value that
-  can't be cast to it is refused.
-- **Read it the DuckDB way** with `getvariable('day')`, which is NULL when there is none.
-- **Look at them** with `SELECT * FROM pondra.variables`: name, value, type and whether it was declared.
-- **A column with no name** that uses a variable is named as written: `$day`, `$day + 1`.
-- **`SET name = value`** without a `$` is a session setting, not a variable: see
-  [Settings](/pondra/sql/set/).
-- **Where it lives.** A variable belongs to a session or a script. A `DECLARE` sent with no session
-  is refused, saying it needs one.
-- **Parameters** are variables a caller may set. A file's `DECLARE PARAMETER` is covered in
-  [Run files as jobs](/pondra/guides/workspace/#parameters-declared).
-- **In Python**, `db.vars.day` is `$day` ([Python client](/pondra/reference/python/)).
+## Variables
 
-## Scripts
-
-A script runs the same from the console, a `.sql` file, `POST /sql`, psql and every Postgres driver,
-MCP, the clients' `db.sql`, a SQL procedure and a task. Each statement in it runs as it would on its
-own: a query still spreads over the nodes, and a write still goes to the leader.
-
-A first script, with a branch, a loop, a handler and a `SELECT` at the end:
+`DECLARE $name` holds a value for the statements after it, in the same script. `$name = value` sets it later.
+Its type and its value are both optional. A declared type is applied to each value the variable takes.
 
 ```sql
--- A table with one missing amount
-CREATE TABLE staged (id BIGINT, amount DOUBLE);
-
-INSERT INTO staged VALUES (1, 10), (2, 20), (3, NULL);
-
--- Fill the missing amounts with zero, if there are any
-DECLARE $missing = (
+-- The number of pro members, worked out once
+DECLARE $pro BIGINT = (
   SELECT count(*)
-  FROM staged
-  WHERE amount IS NULL
+  FROM members
+  WHERE plan = 'pro'
 );
 
-IF $missing > 0 THEN
-  PRINT 'filling ' || $missing || ' missing amounts';
+-- One more pro member joins
+$pro = $pro + 1;
 
-  UPDATE staged SET amount = 0 WHERE amount IS NULL;
-END IF;
+-- The count after the change
+SELECT $pro AS pro;
+```
 
--- Add up the amounts, one row at a time
-DECLARE $total = 0;
-FOR r IN (SELECT id, amount FROM staged ORDER BY id) DO
-  $total = $total + $r.amount;
+```text
++-----+
+| pro |
++-----+
+| 3   |
++-----+
+```
+
+`getvariable('pro')` reads a variable as DuckDB does, and `pondra.variables` lists the session's. In Python,
+`db.vars.pro` is `$pro`. `RESET $pro` forgets it.
+
+## Branch and loop
+
+`IF … THEN … END IF` runs the first branch whose condition holds. `FOR r IN (query) DO … END FOR` runs one pass for
+each row, and `$r.column` is that row's value.
+
+```sql
+-- Top up each member with less than 3 credit by 2, one row at a time
+FOR r IN (
+  SELECT id, credit
+  FROM members
+  WHERE credit < 3
+  ORDER BY id
+) DO
+  UPDATE members
+  SET credit = credit + 2
+  WHERE id = $r.id;
 END FOR;
 
--- Check the total, and print when it is too small
+-- Say so if the free plan has more than one member
+DECLARE $free BIGINT = (
+  SELECT count(*)
+  FROM members
+  WHERE plan = 'free'
+);
+
+IF $free > 1 THEN
+  PRINT 'free members: ' || $free;
+END IF;
+
+-- The members after the top-up
+SELECT id, name, credit FROM members ORDER BY id;
+```
+
+```text
+free members: 2
++----+------+--------+
+| id | name | credit |
++----+------+--------+
+| 1  | ann  | 2      |
+| 2  | bo   | 5      |
+| 3  | cy   | 2      |
+| 4  | dee  | 4      |
++----+------+--------+
+```
+
+`WHILE`, `REPEAT` and `LOOP` repeat too, and `LEAVE` and `ITERATE` end or pass a loop, which can have a label.
+[DO and scripting](/pondra/sql/scripting/#loops) has each one.
+
+## Handle an error
+
+`BEGIN … EXCEPTION WHEN name THEN … END` runs its statements, and the handler catches the errors its name gives.
+Inside a handler, `$error` is the message and `$sqlstate` is the code. `OTHERS` catches every error.
+
+```sql
+-- Check that the members hold at least 20 credit in all
 BEGIN
-  ASSERT $total > 100, 'only ' || $total;
+  ASSERT (SELECT sum(credit) FROM members) >= 20,
+    'only ' || (SELECT sum(credit) FROM members) || ' credit';
+
+-- The check failed: say why, and let the script go on
 EXCEPTION WHEN assert_failure THEN
   PRINT 'checked: ' || $error;
 END;
 
--- The total
-SELECT $total AS total;
+-- The script goes on after the handler
+SELECT count(*) AS members FROM members;
 ```
 
 ```text
-total
-30.0
+checked: only 13 credit
++---------+
+| members |
++---------+
+| 4       |
++---------+
 ```
 
-### Branch and loop
+`ASSERT condition, 'text'` raises an error unless the condition holds, and `RAISE 'text %', $x` raises one of your own.
+Each `%` takes a value. Their codes are `P0004` and `P0001`.
 
-- **Branches** are `IF … THEN … ELSEIF … ELSE … END IF` (`ELSIF` too) and `CASE`, by value or by
-  condition: `CASE $x WHEN 1 THEN … END CASE`.
-- **Loops** are `WHILE … DO … END WHILE` (while the condition holds), `REPEAT … UNTIL … END REPEAT`
-  (until it holds), `LOOP … END LOOP` (until `LEAVE`), and `FOR $r IN (query) DO … END FOR`, which
-  gives one row at a time: `$r.column` is its value.
-- **`LEAVE label`** ends a loop or a block and **`ITERATE label`** goes on with the next pass, for a
-  loop with a label: `outer: WHILE … DO … END WHILE outer`.
-- **`END` closes any block.** `END IF`, `END WHILE`, `END FOR`, `END LOOP` and `END CASE` say which
-  block they close, and one that names another kind is refused at its line.
-- **Conditions and values** are SQL expressions. `EXISTS (SELECT …)` and subqueries work in them.
-- **Transactions.** `BEGIN;` and `BEGIN TRANSACTION` still start a transaction. `BEGIN` followed by a
-  statement starts a block.
-- **`RETURN value`** stops the script, and the value is the script's answer.
-- **`PRINT`** writes a notice: the console's Messages, psql's `NOTICE`, the clients' `notices`.
+## Build a statement
 
-### Handle errors
+`EXECUTE IMMEDIATE` runs a statement that is made as text, from variables. Its `USING` values are bound as `$1`, `$2`,
+and never pasted into the text. `IDENTIFIER(value)` turns a value into a table name.
 
-- **A block** (`BEGIN … EXCEPTION WHEN … THEN … END`) catches the errors its handlers name. A
-  block's `DECLARE`s end with it.
-- **Names** are Postgres's codes or names: `'40001'`, `serialization_failure`, `division_by_zero`, or
-  `OTHERS` (or `SQLEXCEPTION`) for every error.
-- **Inside a handler**, `$error` is the message and `$sqlstate` is the code.
-- **`RAISE 'text %', $x`** raises an error with code `P0001`, each `%` taking a value. **`RAISE`**
-  alone raises the handled error again.
-- **`ASSERT cond, 'text'`** raises `P0004` unless the condition holds.
-
-### Build SQL from text
-
-`EXECUTE IMMEDIATE` runs a statement that is made as text, from variables. Its `USING` values are
-bound as `$1`, `$2`, … and never pasted into the text. `INTO` puts the first row's values into
-variables. `IDENTIFIER(value)` turns a value into a table or column name, where a name goes. For a
-statement whose text doesn't change, run many times, `PREPARE` names it once and `EXECUTE` runs it
-with its values ([Settings and prepared statements](/pondra/sql/set/)).
+**When to use it:** the table or the filter is not known until the script runs.
 
 ```sql
--- A table of amounts
-CREATE TABLE amounts (id BIGINT, amount DOUBLE);
+-- The plan to count, and the credit a member must have more than
+DECLARE $plan VARCHAR = 'pro';
+DECLARE $most BIGINT = 2;
+DECLARE $n BIGINT;
 
-INSERT INTO amounts VALUES (1, 10), (2, 20), (3, 30);
+-- Count the members that match, from text made now
+EXECUTE IMMEDIATE 'SELECT count(*) FROM members WHERE plan = $1 AND credit > $2'
+  INTO $n USING $plan, $most;
 
--- The table's name is a variable, and so is the count
-DECLARE $table = 'amounts';
-DECLARE $big BIGINT;
-
--- Count the amounts above 15, from text made at run time
-EXECUTE IMMEDIATE 'SELECT count(*) FROM ' || $table
-  || ' WHERE amount > $1' INTO $big USING 15;
-
--- Both counts, the second on the table named in the variable
-SELECT $big AS big, (SELECT count(*) FROM IDENTIFIER($table)) AS all_rows;
+-- The count, and the members in the table named in a variable
+SELECT $n AS n, (SELECT count(*) FROM IDENTIFIER('members')) AS all_members;
 ```
 
 ```text
-big | all_rows
-2   | 3
++---+-------------+
+| n | all_members |
++---+-------------+
+| 1 | 4           |
++---+-------------+
 ```
 
-A procedure's answer goes into variables the same way, its first row's values:
+## Run several at once
+
+`FOR … PARALLEL n` runs up to `n` passes at once, from 1 to 64. `ASYNC` starts a statement and goes on, and
+`AWAIT` waits for it. `$last = ASYNC …` keeps its handle, and `AWAIT ALL` waits for every statement started.
+
+**When to use it:** the passes are independent, and each one waits on the disk or the network.
 
 ```sql
--- A procedure that returns the biggest amount
-CREATE PROCEDURE biggest() AS BEGIN
-  SELECT max(amount) AS top FROM amounts;
-END;
+-- A table of loaded batches
+CREATE OR REPLACE TABLE batches (part BIGINT, members BIGINT);
 
--- Its first row goes into $top
-CALL biggest() INTO $top;
-
--- Show it
-SELECT $top AS top;
-```
-
-```text
-top
-30.0
-```
-
-### Run statements at the same time
-
-A backfill a few passes at a time, and two statements beside each other:
-
-```sql
--- A table of loaded parts
-CREATE TABLE loads (part BIGINT, rows BIGINT);
-
--- Six passes, three at a time, each counting the staged rows
-FOR p IN (SELECT value AS n FROM generate_series(1, 6)) PARALLEL 3 DO
-  INSERT INTO loads VALUES ($p.n, (SELECT count(*) FROM staged));
+-- Four passes, two at a time, each counting the members
+FOR p IN (SELECT value AS n FROM generate_series(1, 4)) PARALLEL 2 DO
+  INSERT INTO batches VALUES ($p.n, (SELECT count(*) FROM members));
 END FOR;
 
--- A load that runs at once
-ASYNC INSERT INTO loads VALUES (7, 0);
-
--- A load whose handle is kept in $last
-$last = ASYNC INSERT INTO loads VALUES (8, 0);
-
--- Wait for the handle, then for everything else
+-- One more batch that runs beside the others, and is waited for
+$last = ASYNC INSERT INTO batches VALUES (5, 0);
 AWAIT $last;
-AWAIT ALL;
 
--- How many parts, and how many rows
-SELECT count(*) AS parts, sum(rows) AS rows FROM loads;
+-- How many batches, and how many members they counted
+SELECT count(*) AS batches, sum(members) AS members FROM batches;
 ```
 
 ```text
-parts | rows
-8     | 18
++---------+---------+
+| batches | members |
++---------+---------+
+| 5       | 16      |
++---------+---------+
 ```
 
-- **`FOR r IN (query) PARALLEL n DO … END FOR`** runs up to `n` passes at once, from 1 to 64.
-- **`ASYNC statement`** starts a statement, or a block, and goes on. **`$h = ASYNC statement`** keeps
-  its handle in `$h`.
-- **`AWAIT`** waits for every statement started. **`AWAIT $h, …`** waits for the ones named: handles,
-  or the run ids of `START CALL`, which wait for a procedure or a file that `START CALL` began from
-  any session.
-- **Each pass gets a copy of the variables.** What a pass or an `ASYNC` statement sets stays its own,
-  so pass results on through tables.
-- **A failure stops the loop.** Once a pass fails, no new one starts, and the loop fails with its
-  error. `AWAIT $h` fails with that statement's error, and `AWAIT ALL` fails with the first `ASYNC`
-  failure's error. A script's end waits for everything it started.
-- **Not in a transaction.** `PARALLEL` and `ASYNC` can't run inside `BEGIN … COMMIT`, since their
-  passes would share it.
-- **`LEAVE` and `RETURN` can't end a `PARALLEL` loop**, since its passes run apart. `ITERATE` ends
-  one pass.
+Each pass gets a copy of the variables, so pass results on through tables. A failed pass stops the loop, and no new
+one starts.
 
-### Run again without writing twice
+## Run it again safely
 
-A script run again with the same job (`?job=…` over HTTP, or a task's tick) writes each statement
-once, loops, passes and `ASYNC` statements included. A task's graph works the same way: see
-[Tasks](/pondra/guides/tasks/).
+A script run again under the same job name writes each statement once, loops and `ASYNC` statements included. The
+second call does nothing. Tasks do the same on a schedule: see [Run tasks on a schedule](/pondra/guides/tasks/).
+
+```python
+import pondra
+
+# Connect to the node on this machine
+db = pondra.connect("http://localhost:8080")
+
+# The same script, sent twice under one job name
+script = """
+UPDATE members SET credit = credit + 1 WHERE plan = 'pro';
+SELECT count(*) AS pro FROM members WHERE plan = 'pro';
+"""
+print(db.sql(script, job="credit-2026-12-26").rows())
+print(db.sql(script, job="credit-2026-12-26").rows())
+```
+
+```text
+[{'pro': 2}]
+[{'pro': 2}]
+```
+
+Over HTTP, the same job is `POST /sql?job=credit-2026-12-26`, with the same statements in the body.
+
+A script that stopped half way runs only what has not run yet. So a `DELETE` that found nothing the first time doesn't
+delete the rows a later `INSERT` of the script wrote, a `CREATE TABLE` it made isn't refused for the table, and a
+`BEGIN … COMMIT` that committed isn't applied again. A `RETURNING` statement whose rows went with the first answer is
+passed over. If it is the script's last statement, the script is refused, and names it.
+
+## Run code once: DO
+
+`DO` runs a block of code once, and stores nothing: there is no name, and nothing to `CALL` later. In a Python block,
+`db` is the caller's connection. Its last line, when it is a value, is the answer. When the code will run again, make
+a [procedure](/pondra/guides/procedures/) of it instead.
+
+```sql
+-- Count the members of each plan in Python, once
+DO LANGUAGE python $$
+rows = db.sql(
+    "SELECT plan, count(*) AS n FROM members GROUP BY plan ORDER BY plan"
+).rows()
+
+# How many plans there are
+print(len(rows), "plans")
+
+# The rows are the answer
+rows
+$$;
+```
+
+```text
+2 plans
++------+---+
+| plan | n |
++------+---+
+| free | 2 |
+| pro  | 2 |
++------+---+
+```
+
+A SQL block runs its statements in order and answers with the last one:
+
+```sql
+-- A block of SQL: the pro members, with their credit
+DO LANGUAGE sql $$
+  SELECT name, credit
+  FROM members
+  WHERE plan = 'pro'
+  ORDER BY name
+$$;
+```
+
+```text
++------+--------+
+| name | credit |
++------+--------+
+| bo   | 6      |
+| cy   | 3      |
++------+--------+
+```
+
+Only an admin may run a `DO` block, since its code can do anything the node can. Python needs a node started with
+`--python`. What Python prints comes back as notices, and a block with nothing to return answers `{"called": "do"}`.
+
+### Cells that share variables
+
+In a session, `DO LANGUAGE python` blocks share one Python namespace, as a notebook's cells do: what one block makes,
+the next one sees. A session is a console page, a Postgres connection, or an HTTP client that sends the
+`x-pondra-session` header. The Python and JavaScript clients send one, so their blocks share variables too.
+
+```python
+# A block that keeps a total in a variable
+db.sql("""DO LANGUAGE python $$
+total = db.sql('SELECT sum(credit) FROM members').item()
+$$""")
+
+# Read the variable in the next block
+print(db.sql("DO LANGUAGE python $$\nround(total * 2, 1)\n$$").rows())
+```
+
+```text
+[{'value': 30}]
+```
+
+## Good to know
+
+- A `DECLARE` sent with no session is refused, since a variable belongs to a session or a script.
+- `PARALLEL` and `ASYNC` can't run inside `BEGIN … COMMIT`, since their passes would share it. `LEAVE` and `RETURN`
+  can't end a `PARALLEL` loop, and `ITERATE` ends one pass.
+- One Python block runs at a time in a session. A session's Python ends with the session, after `PONDRA_SESSION_IDLE_SECS`
+  (3600) seconds idle, or when it grows past `PONDRA_WORKER_MB` (2048) MB. The next block then starts empty, and a notice
+  says so.
+
+## Related
+
+- [DO and scripting](/pondra/sql/scripting/): every statement of a script, with each option.
+- [Write procedures](/pondra/guides/procedures/): a script you name, call and start in the background.
+- [Run tasks on a schedule](/pondra/guides/tasks/): a script that runs on a clock, or after other tasks.
+- [Python in SQL](/pondra/guides/scripts/#run-code-once-do): more on the Python blocks.

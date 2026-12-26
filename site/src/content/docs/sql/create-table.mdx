@@ -198,7 +198,7 @@ Each column has a name and a type: a whole number, a decimal, text, a date or a 
 ```
 
 The names are Postgres's: `VARCHAR` shows as `character varying`, and `DECIMAL(10, 2)` as `numeric`. Each type,
-and what a value of it looks like, is in the [tables guide](/pondra/guides/tables/#create-a-table).
+and what a value of it looks like, is in the [tables guide](/pondra/sql/types/).
 
 ### NOT NULL
 
@@ -382,7 +382,7 @@ The primary key names each row. Two rows can't share a key, and the key's column
 column, as here, or as a clause of its own, such as `PRIMARY KEY (id, day)`, for a key of several columns.
 
 **When to use it:** a table where each row is one thing, such as a user, and a new row for it replaces the old one.
-The [tables guide](/pondra/guides/tables/#a-keyed-table-primary-key) shows what a key does to writes.
+The [tables guide](/pondra/guides/keys/) shows what a key does to writes.
 
 <Ways
   sql={`-- Users, one row each, found by id
@@ -1124,5 +1124,5 @@ with `"exists":true`:
 
 - [ALTER TABLE](/pondra/sql/alter-table/): add, drop and rename columns, and add rules, once the table exists.
 - [Table options](/pondra/sql/table-options/): every `WITH` option and layout clause, with its values and defaults.
-- [Tables guide](/pondra/guides/tables/): the kinds of table, with examples of each.
-- [System tables](/pondra/sql/system-tables/): what lists the tables, their columns and their definitions.
+- [Make a table](/pondra/guides/tables/): the kinds of table, with examples of each.
+- [System columns and tables](/pondra/sql/system-tables/): what lists the tables, their columns and their definitions.

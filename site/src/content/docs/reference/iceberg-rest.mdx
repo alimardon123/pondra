@@ -300,6 +300,13 @@ engine's own conflict checks pass over); a row changed since is a `409`. A commi
 snapshot id already recorded is answered as done and applied once. A transaction is one commit: a
 `409` for any of its tables refuses all of them.
 
+- **A writer's own snapshot stays listed** for half of `--retain-secs` after a later version merged or rewrote its files,
+  so the writer finds it when it looks before it tries again.
+- **Row ids:** rows in files a change left alone keep theirs, and rows it rewrote get new ones, as Iceberg v2 sees a
+  change as a delete and an insert.
+- **A change whose filter matches no published file** sends no commit, so rows still in the log are not looked at. Run
+  `CHECKPOINT` first.
+
 ## Making tables
 
 `POST /v1/namespaces/{ns}/tables` makes the table as `CREATE TABLE` would, published as Iceberg (and
@@ -312,6 +319,57 @@ in whatever else its `publish` property names), and answers its first version:
 | `identifier-field-ids` | `PRIMARY KEY` |
 | a partition spec of one field: `identity`, `year`, `month`, `day`, `hour` | `PARTITION BY col`, `PARTITION BY day(col)`… |
 | a write order of columns, ascending | `CLUSTER BY (col, …)` |
+
+This makes a table partitioned by day, and writes a file for each day. Writing to a partitioned table needs PyIceberg's
+`pyiceberg-core` extra: `pip install "pyiceberg[pyiceberg-core]"`.
+
+```python
+import datetime as dt
+
+import pyarrow as pa
+from pyiceberg.partitioning import PartitionField, PartitionSpec
+from pyiceberg.schema import Schema
+from pyiceberg.transforms import DayTransform
+from pyiceberg.types import LongType, NestedField, StringType, TimestampType
+
+# A table of clicks, partitioned by day
+clicks = catalog.create_table(
+    "default.clicks",
+    schema=Schema(
+        NestedField(1, "ts", TimestampType()),
+        NestedField(2, "page", StringType()),
+        NestedField(3, "ms", LongType()),
+    ),
+    partition_spec=PartitionSpec(
+        PartitionField(
+            source_id=1, field_id=1000, transform=DayTransform(), name="ts_day"
+        )
+    ),
+)
+
+# Two clicks, one on each day
+clicks.append(
+    pa.table(
+        {
+            "ts": pa.array(
+                [dt.datetime(2026, 9, 28, 9), dt.datetime(2026, 9, 29, 9)],
+                pa.timestamp("us"),
+            ),
+            "page": ["/", "/docs"],
+            "ms": pa.array([120, 80], pa.int64()),
+        }
+    )
+)
+```
+
+```sql
+-- The clicks, read in Pondra
+SELECT page, ms FROM clicks ORDER BY ts;
+```
+
+```text
+[{"page":"/","ms":120},{"page":"/docs","ms":80}]
+```
 
 Other types (`struct`, `map`, `uuid`, `time`, `fixed`), a spec of more than one field or by `bucket`
 or `truncate`, and a descending order are refused by name. A staged create (Spark's `CREATE TABLE … AS SELECT`, PyIceberg's
@@ -361,8 +419,8 @@ print(con.sql(query).fetchall())
 
 ## Other engines
 
-Spark 4 with Iceberg 1.10 reads and appends the same way. Trino and Snowflake speak the same API;
-they are not tested here.
+Spark 4 with Iceberg 1.10 reads and appends the same way. Trino reads through the catalog too,
+and its answers were checked against Pondra's. Snowflake speaks the same API, and was not tested here.
 
 ```bash norun
 # The Iceberg extensions, for Spark's session

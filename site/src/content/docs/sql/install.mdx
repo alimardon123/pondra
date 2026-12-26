@@ -39,7 +39,7 @@ SHOW EXTENSIONS [LIKE 'pattern'];
 SELECT * FROM extensions();
 
 -- Removes an installed extension
-UNINSTALL [IF EXISTS] name;
+UNINSTALL [IF EXISTS] name [CASCADE | RESTRICT];
 
 -- Postgres's extensions, which Pondra has built in
 CREATE EXTENSION [IF NOT EXISTS] name;
@@ -60,7 +60,7 @@ COMMENT ON EXTENSION name IS '…';
 | [WITH secrets](#grant-the-secrets-it-reads) | The lake's secrets it may read. |
 | [WITH files](#grant-the-files-it-reads) | The places outside the lake it may read files from. |
 | [SHOW EXTENSIONS](#show-what-is-installed) | Lists each extension, with its version and grants. |
-| [UNINSTALL](#remove-one) | Removes an installed extension. |
+| [UNINSTALL](#remove-one) | Removes an installed extension. `CASCADE` takes what depends on it too. |
 | [DuckDB's names](#duckdbs-names) | `INSTALL httpfs` and the others: built in, so a notice only. |
 | [Postgres's names](#postgress-names) | `CREATE EXTENSION` of `pgcrypto` and the others: built in too. |
 
@@ -200,13 +200,13 @@ ORDER BY name;
 ```
 
 The full list has these columns: `name`, `version`, `sha256`, `bytes`, `installed_from`, `installed_by`,
-`installed_at`, `signed_by`, `built_in`, `network`, `secrets` and `files`.
+`installed_at`, `signed_by`, `built_in`, `network`, `secrets`, `files` and `requires`.
 
 ## Remove one
 
-`UNINSTALL` removes an installed extension. It is refused while objects of the extension's kinds remain, and the
-message names them. Removing an extension that is not installed is an error, unless `IF EXISTS` is given, which
-answers a notice.
+`UNINSTALL` removes an installed extension, with the tasks and the role of its jobs. It is refused while another extension
+requires it or objects of its kinds remain, and the message names them. `CASCADE` takes those too, for good. Removing an
+extension that is not installed is an error, unless `IF EXISTS` is given, which answers a notice.
 
 **When to use it:** an extension is no longer used on the node.
 
@@ -216,6 +216,9 @@ UNINSTALL hello;
 
 -- Removes it if it is there, and says so if it is not
 UNINSTALL IF EXISTS hello;
+
+-- Removes geo, the extensions that require it, and the objects of them all
+UNINSTALL geo CASCADE;
 ```
 
 ## Extensions built in
@@ -288,6 +291,11 @@ A statement that changes something answers with a JSON line over HTTP:
   Drop the routine, or install a file with other names.
 - A file that needs a capability this Pondra doesn't offer is refused at `INSTALL` (`0A000`), and the message names the
   capability.
+- An extension that requires another is refused until that one is there at a version that fits. `INSTALL` never installs
+  another extension for you. A new version that an installed extension doesn't fit is refused as well.
+- A clause's word that SQL, Pondra or another extension already uses is refused at `INSTALL`.
+- An extension with jobs makes a task for each, and one role they run as. [`GRANT`](/pondra/sql/grant/) that role what the
+  jobs read and write.
 - If a file on the node's disk is changed after it is installed, the extension won't load (`XX001`). `INSTALL` the
   file again.
 - A call that uses more than `PONDRA_EXTENSION_MB` of memory fails with `53200`, and one batch that runs past
@@ -296,6 +304,6 @@ A statement that changes something answers with a JSON line over HTTP:
 
 ## Related
 
-- [Write an extension](/pondra/guides/extensions/): what an extension's author writes, builds and grants.
+- [Add an extension](/pondra/guides/extensions/): what an extension's author writes, builds and grants.
 - [CREATE FUNCTION](/pondra/sql/create-function/): functions written in SQL, which an extension's names can't reuse.
-- [SET](/pondra/sql/set/): sets an extension's own settings in a session, as `SET name.setting`.
+- [SET, SHOW and PREPARE](/pondra/sql/set/): sets an extension's own settings in a session, as `SET name.setting`.

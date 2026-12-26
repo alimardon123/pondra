@@ -1,19 +1,17 @@
 ---
-title: Object storage
-description: Run a lake on S3, R2, MinIO, Google Cloud Storage or Azure, with the credentials, the local SSD cache, the request costs and how fresh each reader is.
+title: Keep the lake in a bucket
+description: Put the lake in S3, R2, Google Cloud, Azure or another bucket, and learn what it costs.
 ---
 
 import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
 
-A lake is a folder, and a folder can be a bucket. `s3://bucket/prefix` in place of a folder is the only
-change from a local lake: the layout is the same, so you can copy a lake between disk and a bucket with any sync
-tool while its nodes are stopped, and it opens as it was. The bucket is the platform and the binary
-is compute anyone brings: nodes, laptops and `pondra sql` all read and write the same lake.
+A lake can live in a bucket instead of a folder. Give a node an `s3://`, `gs://` or `az://` address in place of
+the folder, and it keeps the whole lake there. The layout is the same, so a lake copies between disk and a bucket
+with any sync tool while its nodes are stopped. Nodes, laptops and `pondra sql` all read and write the same lake.
 
-## Point a node at a bucket
+**When to use it:** the lake must outlive its machines, or several machines must read and write the same lake.
 
-A node reads its credentials from the environment, the way each cloud's own tools do, so they never
-appear on the command line or in SQL.
+## Each provider's address
 
 <Tabs syncKey="cloud">
   <TabItem label="AWS S3">
@@ -66,37 +64,69 @@ appear on the command line or in SQL.
 </Tabs>
 
 Run the same command on more machines to make a [cluster](/pondra/guides/clusters/). The store needs
-**conditional writes** (put-if-absent), which is how nodes elect a leader: S3, R2, MinIO, GCS and
-Azure have them. `abfs://` and `abfss://` URLs work for Azure too.
-
-A node needs to read, write, list and delete under its prefix. A `--reader` node and `pondra sql`
-queries write nothing, so read-only credentials are enough for them. Data in **other** buckets is read
-with a `CREATE SECRET` instead (see [files and other lakes](/pondra/guides/files-and-other-lakes/)).
-
-Pondra deletes the files it no longer needs, so the bucket wants no rule that expires objects: such a rule
-would delete a table's live files. One rule is worth having. A node killed while it writes a big file
-leaves an unfinished upload, which no listing shows and the store may bill. Have the bucket abort uploads left
-unfinished for a day or more: on S3 that is the lifecycle action
-[`AbortIncompleteMultipartUpload`](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html).
+**conditional writes** (put-if-absent), which is how nodes elect a leader. S3, R2, MinIO, GCS and Azure have them.
+`abfs://` and `abfss://` URLs work for Azure too.
 
 <Aside type="caution">
-Cloudflare R2 is tested against real buckets. S3-compatible servers, Google Cloud Storage and
-Azure are tested against emulators (MinIO's protocol, a simulated GCS, Azurite), so try your own
-bucket with a scratch prefix first. Give each lake its own prefix: two clusters on one prefix would
-fight over the same leader.
+Cloudflare R2 is tested against real buckets. S3-compatible servers, Google Cloud Storage and Azure are tested
+against emulators (MinIO's protocol, a simulated GCS, Azurite), so try your own bucket with a scratch prefix first.
+Give each lake its own prefix: two clusters on one prefix would fight over the same leader.
 </Aside>
 
-## Try it without a cloud account
+## Keys
 
-MinIO in a container is the usual stand-in for a bucket. Here it is moto's S3 server, which pip
-installs: any S3-compatible endpoint behaves the same.
+A node reads its credentials from the environment, the way each cloud's own tools do, so they never appear on the
+command line or in SQL. A node needs to read, write, list and delete under its prefix. A `--reader` node and
+`pondra sql` write nothing, so read-only credentials are enough for them. Data in **other** buckets is read with a
+[secret](/pondra/guides/files-and-other-lakes/) instead.
+
+Pondra deletes the files it no longer needs, so the bucket wants no rule that expires objects. One rule is worth
+having: a node killed mid-write leaves an unfinished upload, which no listing shows and the store may bill. Have the
+bucket abort uploads left unfinished for a day or more. On S3 that is the lifecycle action
+[`AbortIncompleteMultipartUpload`](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html).
+
+## The disk cache
+
+Parquet files never change, so a node keeps copies of the ones it reads on its own disk. The next read comes from
+there, not from a round trip to the bucket. The cache holds recent objects and the catalog's tables. It is only for
+lakes on object storage, and you can delete it at any time.
+
+`--cache-dir` says where it goes. The default is a `pondra-cache-<uid>` folder in the temporary directory, readable
+by its owner alone. `--cache-gb` says how much. With a `--cache-dir`, it is the disk's room, up to 80% of the disk.
+Without one, it is a quarter of the free disk, and 20 GB at most. `0` turns it off.
+
+A node also keeps decoded columns in memory for the tables it queries most. [Set memory and disk](/pondra/guides/memory-and-disk/)
+covers those caches and the memory they share.
+
+## What requests cost
+
+A bucket bills writes and lists most, reads less, and deletes not at all. A node counts each kind, and
+`GET /metrics` has `pondra_object_requests_total` by `op`. Here is what a node asks of the bucket:
+
+- **A small write** is about one object write. Writes up to 64 KB ride inside the catalog commit, so a typical
+  insert makes no data object at all. That is also its latency: one object write, 0.3 to 0.7 s on R2, and less on
+  local disk or S3 Express One Zone.
+- **A query** makes no writes, lists or deletes. It only reads, and it reads nothing the cache holds. A
+  `pondra sql` run opens the lake anew, so a serverless query has a floor of a few sequential requests. A running
+  node keeps the catalog in memory.
+- **Tiering** turns new rows into Parquet at most every `--tier-secs` (default 10): a few writes per busy table.
+  A larger number is fewer requests, and older data for other engines.
+- **A running leader** writes one small object every 10 s to say it's alive, and looks at the inbox bell once a
+  second with a `HEAD`, a cheap kind of request. An idle lake costs about 8,600 writes a day, and a list now and then.
+- **Compaction** merges small files (eight into one) and deletes the old ones after `--retain-secs` (60 by default).
+
+[Try it](#try-it-without-an-account) counts the requests of one insert.
+
+## Try it without an account
+
+MinIO in a container is the usual stand-in for a bucket. Here it is moto's S3 server, which pip installs. Any
+S3-compatible endpoint behaves the same way.
 
 ```bash norun
 pip install 'moto[server]'
 ```
 
-Start the fake bucket, make a bucket in it, and keep the settings in a file so each command sees the
-same ones:
+Start the fake bucket, make a bucket in it, and keep the settings in a file, so each command sees the same ones:
 
 ```bash
 # Start a fake S3 on port 9450, with a bucket
@@ -148,43 +178,23 @@ db.sql("SELECT user, count(*) AS n FROM events GROUP BY user ORDER BY user").row
 [{'user': 'u0', 'n': 3333}, {'user': 'u1', 'n': 3334}, {'user': 'u2', 'n': 3333}]
 ```
 
-The rows are objects in the bucket. Tiering has turned them into a Parquet file under
-`data/events/`, next to the catalog and the leader's election marks:
+The rows are objects in the bucket. Tiering has turned them into Parquet files under `data/events/`, next to the
+catalog and the leader's election marks. The bucket's top folders:
 
-```python
-import time
-import boto3
-
-# Wait for a tiering round on the node
-time.sleep(2)
-
-# A client for the fake S3
-s3 = boto3.client(
-    "s3",
-    endpoint_url="http://localhost:9450",
-    region_name="us-east-1",
-    aws_access_key_id="demo",
-    aws_secret_access_key="demo",
-)
-
-# The object keys in the bucket
-keys = [
-    o["Key"]
-    for o in s3.list_objects_v2(Bucket="my-bucket", Prefix="lake/")["Contents"]
-]
-
-# The top folders, and whether a Parquet file is among the keys
-sorted({key.split("/")[1] for key in keys}), [
-    key for key in keys if key.endswith(".parquet")
-] != []
+```bash
+# The top folders of the lake in the bucket
+curl -s 'localhost:9450/my-bucket?list-type=2&prefix=lake/' \
+  | grep -o '<Key>lake/[^/]*' | sort -u
 ```
 
 ```text
-(['catalog', 'cluster', 'data'], True)
+<Key>lake/catalog
+<Key>lake/cluster
+<Key>lake/data
 ```
 
-**No node needed.** Any machine with the binary and the bucket's credentials reads the lake
-directly, and its writes do their own work while the leader records them:
+**No node needed.** Any machine with the binary and the bucket's credentials reads the lake directly. Its writes
+do their own work, and the leader records them. When no node is running, `pondra sql` leads for the moment it takes:
 
 ```bash
 . ./s3.env
@@ -205,56 +215,7 @@ pondra sql --dir s3://my-bucket/lake "INSERT INTO events VALUES (10001, 'u1', 1.
 {"rows":1}
 ```
 
-Each `pondra sql` run opens the lake anew, reading its catalog's snapshot and the log after it, so a
-serverless query has a floor of a few sequential requests. The
-[freshness page](/pondra/concepts/freshness-and-guarantees/) has the times measured. A running node keeps the
-catalog in memory.
-
-## The SSD cache
-
-Parquet files never change, so a node keeps copies of the ones it reads on its own disk and reads
-them from there the next time, instead of paying a round trip and a request for each. The cache
-holds recent objects and the catalog's tables, is only for lakes on object storage, and can be
-deleted at any time. `--cache-dir` says where (default: a folder in the temp directory) and
-`--cache-gb` how much (with a `--cache-dir`, the disk's room by default, up to 80% of the disk; without one,
-a quarter of the free disk, 20 GB at most; 0 turns it off).
-
-```python
-from pathlib import Path
-
-# The Parquet folders the node wrote to its cache
-sorted(
-    {
-        str(p.relative_to("cache").parent)
-        for p in Path("cache").rglob("*.parquet")
-        if "$" not in p.parent.name
-    }
-)
-```
-
-```text
-['my-bucket_lake-…/data/events']
-```
-
-A node also keeps decoded columns in memory for the tables it queries most, so a repeated query
-reads neither the bucket nor the file. See [performance](/pondra/concepts/performance/).
-
-## What a request costs
-
-A bucket bills writes and lists most, reads less and deletes not at all, and a node counts each:
-`GET /metrics` has `pondra_object_requests_total` by `op`. What a node asks of the bucket:
-
-- **A small write** is about one object write. Flushes up to 64 KB ride inside the catalog commit, so a
-  typical insert makes no data object at all. That is also the write's latency: one object write,
-  0.3 to 0.7 s on R2, and less on local disk or S3 Express One Zone.
-- **A query** is no writes, no lists and no deletes: reads only, and none for what the cache holds.
-- **Tiering** turns new rows into Parquet at most every `--tier-secs` (default 10), a few writes per
-  busy table. A larger number is fewer requests and older data for other engines.
-- **A running leader** writes one small object every 10 s to say it's alive, and looks at the inbox
-  bell once a second with a `HEAD`, a cheap kind of request. An idle lake costs about 8,600 writes a
-  day, and a list now and then.
-- **Compaction** merges small files (eight into one) and deletes the old ones after
-  `--retain-secs` (60 by default).
+**Count the requests of one insert.** The counter is per process, so add the nodes up.
 
 ```python
 import re
@@ -270,43 +231,26 @@ def object_requests():
         )
     }
 
-# Requests before one insert
-before = object_requests()
-db.sql("INSERT INTO events VALUES (10002, 'u2', 3.0)")
 
-# Requests made by the insert, per kind
-after = object_requests()
-{op: after[op] - before[op] for op in after}
+# The requests made during one insert, per kind
+def insert_costs(id):
+    before = object_requests()
+    db.sql(f"INSERT INTO events VALUES ({id}, 'u2', 3.0)")
+    after = object_requests()
+    return {op: after[op] - before[op] for op in after}
+
+# The cheapest of ten: the others can share their moment with housekeeping
+min((insert_costs(10002 + i) for i in range(10)), key=lambda c: sum(c.values()))
 ```
 
 ```text
 {'write': 1, 'list': 0, 'delete': 0, 'read': 0}
 ```
 
-The commit is one write. Now and then a second shows up, when the node's own housekeeping lands in
-the same moment. The counter is per process, so add the nodes up. With `--ack replicated` the ack comes from
-followers in about 4 ms whatever the storage, and the bucket gets the write a moment later in the
-same catalog commit, so it costs latency, not requests. See [clusters](/pondra/guides/clusters/#failover).
-
-## How fresh is it
-
-| A reader | Sees a write | Note |
-|---|---|---|
-| A node (`pondra serve`, `--reader`) | milliseconds after the ack | its catalog follows the leader's commit stream |
-| `pondra sql`, no node | once it is in the bucket | every acknowledged write with `--ack durable` |
-| Delta and Iceberg readers | after the next tiering round | about a tenth of a second on local disk (the median at the default `--tier-secs 10`), 3 to 4 s on a nearby R2 bucket, 7 to 10 s on a far one |
-
-An acknowledged write is durable in the default mode: it is in the bucket when the ack returns. The
-numbers for R2 are the project's own measurements from a machine in North America (one writer:
-299 ms median and 732 ms at p99 for `durable`, 4 ms for `replicated`). Yours depend on the bucket's
-distance, so measure before you plan around them.
-
-<Aside type="caution">
-A lake's commits go through one leader, and its acknowledgement waits for one object-store write.
-On a far bucket that is a second or more per acknowledged batch, so batch your writes and use more
-producers rather than more small inserts, or use `--ack replicated`, which survives any one node
-failing but not the leader and every holder failing in the same moment.
-</Aside>
+The commit is one write. More show up when the node's own housekeeping lands in the same moment. With
+`--ack replicated` the ack comes from followers in about 4 ms whatever the storage, and the bucket gets the write a
+moment later in the same catalog commit. So it costs latency, not requests. [Clusters](/pondra/guides/clusters/#when-the-leader-stops)
+has the `--ack` modes.
 
 Stop the node and the fake bucket when you're done:
 
@@ -314,9 +258,24 @@ Stop the node and the fake bucket when you're done:
 # Stop the node
 kill $(cat node.pid)
 
-# Wait a second
+# Give it a moment to hand over
 sleep 1
 
 # Stop the fake S3
 kill $(cat s3.pid)
 ```
+
+## Good to know
+
+- On a far bucket, each acknowledged batch waits for an object-store write, a second or more. So batch your writes
+  and use more producers rather than more small inserts, or use `--ack replicated`, which survives any one node
+  failing but not the leader and every holder together.
+- One statement fills at most a quarter of the disk cache with files it reads for the first time, so a big one-off scan
+  doesn't push out what every dashboard reads.
+- How soon each reader sees a write is in [Freshness and guarantees](/pondra/concepts/freshness-and-guarantees/).
+
+## Related
+
+- [Add nodes: a cluster](/pondra/guides/clusters/): more nodes on the same bucket, and what happens when one stops.
+- [Set memory and disk](/pondra/guides/memory-and-disk/): the memory and disk a node uses, and its caches.
+- [Query files and other lakes](/pondra/guides/files-and-other-lakes/): reading data in buckets the lake doesn't own.

@@ -376,6 +376,8 @@ curl -s localhost:8080/files/notes/a.txt
 hello
 ```
 
+- Each save is kept in the lake under `files/.versions/<path>/<ms>.<who>`, where `<ms>` is the time in milliseconds and
+  `<who>` the user who saved it. That `<ms>.<who>` is the version's `id`.
 - The newest 50 versions of a file are kept for 90 days (`PONDRA_FILE_VERSIONS` and `PONDRA_FILE_VERSIONS_DAYS`), for files up to 64 MB.
 - [`pondra.dropped`](/pondra/sql/system-tables/#dropped-objects-and-deleted-files) lists the deleted files, and `UNDROP FILE 'notes/a.txt'` brings one back too.
 - Every node reads the new bytes at its next statement.
@@ -605,7 +607,7 @@ beside `objects`, is the folder of the lake's own files.
 | Method and path | Role | What it does |
 |---|---|---|
 | `/db/{name}`, `/db/{name}/{*rest}` | as the path needs | every path on this page, for one database |
-| any other path | as the path needs | the same for the default database (`--default`) |
+| any other path | as the path needs | the same for the default database: `--default`, else `lake`, else the only one |
 | `GET /databases` | read | the databases |
 | `POST /databases` | admin | makes one: `{"name": "hr"}` |
 | `DELETE /databases/{name}` | admin | drops one, and keeps it for 7 days. `?purge=true` deletes it at once, and `?if_exists=true` says nothing if there is none |
@@ -626,7 +628,7 @@ curl -s localhost:8080/databases
 [{"name":"sales","running":true,"default":true}]
 ```
 
-A database starts at its first request. The answer is `404` with the reason when it can't start, and `502` when it stops answering.
+A client written for a node of one lake works unchanged, as its paths name no database. A database starts at its first request. The answer is `404` with the reason when it can't start, and `502` when it stops answering.
 
 ## Delta Sharing
 
@@ -673,5 +675,5 @@ Every request is a row of `pondra.audit`, and so is every refusal.
 ## Related
 
 - [Sign-in, answers and errors](/pondra/reference/http-requests/): what is the same for every path.
-- [Python](/pondra/reference/python/) and [JavaScript](/pondra/reference/javascript/): clients that do all of this for you.
+- [Python client](/pondra/reference/python/) and [JavaScript](/pondra/reference/javascript/): clients that do all of this for you.
 - [Metrics](/pondra/reference/metrics/): the numbers behind `/metrics`.

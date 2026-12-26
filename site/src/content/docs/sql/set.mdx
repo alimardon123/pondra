@@ -610,8 +610,8 @@ ORDER BY id;
   memory is set when it starts.
 - A `SET` inside a transaction is undone by `ROLLBACK`. `SET LOCAL` sent alone, with no transaction open, changes
   nothing, and says so with a warning (`25P01`).
-- A view or a task keeps the names it was made with: one made under `USE crm` still reads `crm`'s tables from another
-  schema.
+- A view, a function in SQL or a task keeps the names it was made with: one made under `USE crm` still reads `crm`'s tables
+  from another schema. Postgres looks up the names in a function's body in its caller's schema.
 - `DISCARD ALL` clears the session's settings, prepared statements, variables and temporary tables. It is refused
   inside a transaction. `DISCARD TEMP` drops only the temporary tables, views and functions, `DISCARD SEQUENCES` the
   sequences' `currval` and `lastval`, and `DISCARD PLANS` does nothing here, since each statement is planned as it runs.

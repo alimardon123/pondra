@@ -1,0 +1,192 @@
+---
+title: Run as a system service
+description: Start a node with its machine, let the system restart it, and stop it when nobody uses it.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+`pondra server` keeps a node running on a machine. It starts at boot, starts again if the node stops,
+and stops the node cleanly. It uses the system's own manager, systemd, launchd or Windows's service
+manager, so there is nothing else to install. [Run a server](/pondra/guides/server/) says what the node does.
+
+**When to use it:** a server, a VM or a workstation should run a node after a reboot, with no Docker.
+
+```bash norun
+# Install the node as a service, with its serve options
+pondra server install [--name NAME] [serve options…]
+
+# Show whether it runs
+pondra server status [--name NAME]
+
+# Remove the service
+pondra server uninstall [--name NAME]
+```
+
+- **The options after `install` are `pondra serve`'s.** `pondra server install --help` lists them. A
+  mistake is said when you install, not in a log at boot.
+- **`--name`** is the service's name, `pondra` by default: letters, digits, `-` and `_`. Several nodes on one
+  machine need a name each, with their own ports and lakes.
+- **The lake** is `lake` under the folder you ran `install` from, unless you name one with `--lake`,
+  `--lakes` or a path. Other relative paths in the options are relative to that folder too.
+- **Variables.** The service keeps the variables that start with `PONDRA_`, `AWS_`, `AZURE_` and `GOOGLE_`
+  and are set in the terminal you install from. Set the tokens, the secrets key and the bucket's
+  credentials first. They are saved in the service's settings file.
+
+On Linux and macOS, `sudo` has a `PATH` and an environment of its own. If it can't find `pondra`, run
+`sudo "$(command -v pondra)" server install`. Keep your variables with `sudo -E`:
+
+```bash norun
+# The bucket's keys and region, for this session
+export AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… AWS_REGION=us-east-1
+
+# Install the named node on the lake in the bucket
+sudo -E pondra server install --name edge --lake s3://my-bucket/lake \
+  --addr 10.0.0.1:8080
+```
+
+## systemd
+
+On Linux, install the node and check that it runs:
+
+```bash norun
+# Install the node as a service
+sudo pondra server install --addr 0.0.0.0:8080 --pg 0.0.0.0:5432
+
+# Check that it runs
+pondra server status
+```
+
+With `sudo`, it is a system service, `/etc/systemd/system/pondra.service`, started at boot and run as the
+user who called `sudo` (as root only if you were root). Without `sudo`, it is a user service,
+`~/.config/systemd/user/pondra.service`. The command then turns on lingering (`loginctl enable-linger`),
+so the service starts at boot and survives your logging out. If systemd refuses, the service runs only
+while you are logged in, and `sudo loginctl enable-linger $USER` fixes that.
+
+systemd starts the node again two seconds after it ends, and gives a stop 60 seconds (`TimeoutStopSec`).
+
+## macOS and Windows
+
+On macOS, install the node the same way, with `sudo` for a system service:
+
+```bash norun
+# Install the node as a service
+sudo pondra server install --addr 0.0.0.0:8080 --pg 0.0.0.0:5432
+
+# Check that it runs
+pondra server status
+```
+
+With `sudo`, it is a launchd daemon, `/Library/LaunchDaemons/pondra.plist`, started at boot and run as the
+user who called `sudo`. Without `sudo`, it is a launchd agent, `~/Library/LaunchAgents/pondra.plist`,
+started when you log in. launchd keeps it alive and gives a stop 60 seconds (`ExitTimeOut`).
+
+On Windows, open a terminal as Administrator. Set what the node needs, then install:
+
+```powershell norun
+# The admin token, for this session
+$env:PONDRA_ADMIN_TOKEN = "…"
+
+# Install the node as a service, and check it
+pondra server install --addr 0.0.0.0:8080 --pg 0.0.0.0:5432
+pondra server status
+```
+
+It is a Windows service named `pondra`, shown as "Pondra (pondra)" in Services. It starts at boot and runs
+as LocalSystem. The service manager runs a small supervisor, which runs the node, starts it again whenever
+it ends, and stops it by closing its standard input. If Windows shuts down, it waits up to 60 seconds for
+the node. The settings file is readable only by SYSTEM and Administrators, so run `status` and `uninstall`
+from an Administrator terminal too.
+
+### Package managers
+
+<Aside type="caution">
+The Homebrew formula, the winget manifests and the Scoop manifest are prepared but **not published
+yet**. They come with a later release. Until then, install with the
+[installers, pip or npm](/pondra/start/install/), and use `pondra server` to keep a node running.
+</Aside>
+
+When they are out, they put the `pondra` program on your machine, and nothing more:
+
+```bash norun
+# macOS: install with Homebrew, then start it as a service
+brew install alimardon123/pondra/pondra
+brew services start pondra
+
+# Windows: install with winget
+winget install Pondra.Pondra
+```
+
+```powershell norun
+# Scoop: add the bucket, then install
+scoop bucket add pondra https://github.com/alimardon123/scoop-pondra
+scoop install pondra/pondra
+```
+
+`brew services start pondra` runs a node on a lake of its own at `http://127.0.0.1:8080`. winget and
+Scoop install `pondra.exe` and put it on your `PATH`.
+
+## Logs
+
+| Service | Where the log is |
+|---|---|
+| systemd, system service | `journalctl -u pondra` |
+| systemd, user service | `journalctl --user -u pondra` |
+| launchd daemon | `/Library/Logs/pondra/pondra.log` |
+| launchd agent | `~/Library/Logs/pondra/pondra.log` |
+| Windows service | `%ProgramData%\pondra\logs\pondra.log` |
+
+`pondra server status` prints where the logs are. On Windows, a log past 64 MB becomes `pondra.log.1`,
+and one old log is kept.
+
+## Update it
+
+- **Install again with the same name** to change the options or the variables. The service stops, takes
+  the new ones, and starts.
+- **The binary** is the one you installed, by its path. Put a newer one at that path, and the next start
+  runs it.
+- **The settings file** is `/etc/pondra/services/pondra.json` after `sudo`, and
+  `~/.config/pondra/services/pondra.json` otherwise. On Windows it is
+  `%ProgramData%\pondra\services\pondra.json`. A new `install` is how you change it.
+- **`status`** says whether the service runs, the `pondra serve` command it runs, and the node's role,
+  term and leader as `/stats` gives them.
+- **`uninstall`** stops and removes the service. The lake and its logs stay.
+
+## A node that runs only while used
+
+`pondra serve --idle-exit SECS` stops the node, as SIGTERM does, once nobody has used it for SECS and it
+has nothing left to tier. Run it where the platform starts it again on the next request, and the machine
+is billed only while there is work. Cloud Run with its minimum instances at 0, Fly Machines with
+`auto_stop_machines` and `auto_start_machines`, Knative, or a systemd socket in front of the node all do
+that. A leader gives its term back as it stops, so the next start leads at once.
+
+```bash norun
+pondra serve --lake s3://my-bucket/lake --addr 0.0.0.0:8080 --idle-exit 300
+```
+
+These count as use: an HTTP or Flight request until its answer has been sent (a watch or a live query for
+as long as it streams), an open Postgres or Kafka connection, even one that sends nothing, and a run of a
+procedure or task. A cluster's own calls between nodes and the health checks (`/healthz`, `/ready`,
+`/stats`, `/metrics`) don't count. A leader also waits until its log is tiered, so other engines see every
+row once it has stopped.
+
+A lake with a task on a schedule keeps its leader up, since tasks run only while a node does. The node says
+so once in its log. Suspend the task (`ALTER TASK … SUSPEND`) and run it from the platform's own scheduler
+with `pondra sql --lake LAKE "EXECUTE TASK name"`, or keep a node running.
+
+Don't give `--idle-exit` to a node that `pondra server`, Compose or the chart runs. They start a node that
+stops again at once. A [folder of lakes](/pondra/guides/server/#several-databases) refuses it, because each
+database's node already stops when idle (`PONDRA_DATABASE_IDLE_SECS`). The same setting is
+`PONDRA_IDLE_EXIT_SECS` in the environment.
+
+## Good to know
+
+- On Linux and macOS, the settings file is readable by the service's user alone. Set tokens and keys in
+  your terminal before `install`, not in a file you share.
+- `pondra service` works as another name for `pondra server`.
+- The system managers wait 60 seconds for a stop. [Run in Docker](/pondra/guides/docker/#stop-cleanly) has the table.
+
+## Related
+
+- [Run a server](/pondra/guides/server/): the node's doors, tokens and databases.
+- [Run in Docker](/pondra/guides/docker/): the same node in a container, with Compose for three.
+- [Run on Kubernetes](/pondra/guides/kubernetes/): the node as a StatefulSet that the cluster restarts.

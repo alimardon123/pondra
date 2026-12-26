@@ -452,6 +452,7 @@ it as it was.
   shows on the next read. `information_schema` lists the table as a `VIEW`.
 - A folder with no files is an empty table when the columns are declared. Without declared columns, a path with no
   files is an error: `no file matches …`.
+- `INSERT` adds a file to a table over a folder. `UPDATE`, `DELETE` and `ALTER` are refused.
 - `STORED AS DELTA` and `STORED AS ICEBERG` are refused. Pondra reads Parquet, CSV, JSON and Arrow here.
 - A path on the node's machine is read and written only by the program that started the node: the shell, or
   `pondra.connect("lake")`. A client over the network that names one is refused, and a URL needs a
@@ -462,5 +463,5 @@ it as it was.
 
 - [CREATE TABLE](/pondra/sql/create-table/): tables that Pondra keeps, with rows of their own.
 - [COPY](/pondra/sql/copy/): loads files into a table once each, when the rows should be kept in the lake.
-- [Names](/pondra/reference/names/): a path or a URL in a query, when no table is needed at all.
+- [Names for reading and writing](/pondra/reference/names/): a path or a URL in a query, when no table is needed at all.
 - [CREATE SECRET](/pondra/sql/create-secret/): the secret a URL needs before its files can be read.

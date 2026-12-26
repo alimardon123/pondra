@@ -201,6 +201,8 @@ A transaction belongs to a session. A Postgres connection is one, and an HTTP cl
 ### Undo everything with ROLLBACK
 
 `ROLLBACK` drops every write since `BEGIN`. Nothing from the transaction is kept. `ABORT` and `ROLLBACK TRAN` do the same.
+Its `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE` are undone with the writes, except the ones that run at once (see
+[What belongs to it](#what-belongs-to-it)).
 `ROLLBACK AND CHAIN` drops the writes and begins the next transaction at once, at the same level and mode.
 
 **When to use it:** a check in your program fails part way through, and the writes so far must not stay.

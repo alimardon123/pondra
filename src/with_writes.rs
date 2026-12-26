@@ -129,7 +129,7 @@ fn build(sql: &str) -> Result<Option<WithWrites>> {
     if scan.locks {
         return Err(crate::codes::coded("0A000", LOCKS));
     }
-    let quoted = |i: &ast::Ident| i.quote_style.is_some() && i.value != i.value.to_lowercase();
+    let quoted = |i: &ast::Ident| i.quote_style.is_some() && i.value.chars().any(|c| c.is_ascii_uppercase());
     if let Some(c) = with.cte_tables.iter().find(|c| quoted(&c.alias.name)) {
         return Err(crate::codes::coded("0A000", format!("WITH … CTE \"{}\" is quoted and isn't all lowercase: the session registers names in lowercase, so it would not be found: write the name in lowercase", c.alias.name.value)));
     }

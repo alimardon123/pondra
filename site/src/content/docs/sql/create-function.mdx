@@ -611,12 +611,18 @@ names it if it did.
   those too. `DROP MACRO` is refused the same way while a view calls the macro, and its message says to use `DROP FUNCTION … CASCADE`.
 - A function's body may name its parameters as `name` or `$name`. Any other `$name` is refused when the function is made.
 - A Python function can't be `TEMP`, since it is the lake's.
+- An argument is the caller's value, even when the body reads a table with a column of that name. When the query and the
+  body read the same table under the same name, the call is refused: give the query's an alias (`FROM orders AS o`).
+- A function that calls another uses it as it is when the query runs, and so does a view. A materialized view keeps the
+  function as it was when the view was made.
+- A stored view or a lake function can't call a temporary function, since its other readers don't have it. A
+  `CREATE TEMP VIEW` can.
 
 ## Related
 
-- [Functions and procedures](/pondra/guides/functions-and-procedures/): the guide, with Python functions,
+- [Write your own functions](/pondra/guides/functions-and-procedures/): the guide, with Python functions,
   secrets and the rights a call runs with.
 - [CREATE PROCEDURE and CALL](/pondra/sql/create-procedure/): a job you call, rather than a value you use.
-- [Functions](/pondra/sql/functions/): the functions Pondra ships, to try before you write one.
+- [SQL functions](/pondra/sql/functions/): the functions Pondra ships, to try before you write one.
 - [Python reference](/pondra/reference/python/#functions-and-procedures): `create_function` and
   `@db.function` in full.

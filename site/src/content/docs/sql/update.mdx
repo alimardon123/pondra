@@ -438,6 +438,9 @@ zeros.
 
 - A row keeps its `_row_id` through a change. Its old version stays hidden from every read.
 - `UPDATE` works on every table, with a key or without one.
+- An `UPDATE` that sets a key column moves the row to its new key. The row keeps its `_row_id` and `_created_at`. Two
+  rows given one key are refused (`23505`) and nothing changes. The key is checked when the statement is done, so
+  `SET id = id + 1` and a swap of two keys work in one statement.
 - With a `FROM`, `RETURNING *` is refused (`0A000`), since it would mean the other table's columns too. Write
   `RETURNING users.*` for the changed table's own columns, or name them one by one.
 - A change is one commit made from one snapshot. Two changes to the same rows, from different nodes at once, don't

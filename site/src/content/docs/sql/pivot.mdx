@@ -591,6 +591,7 @@ ORDER BY shop, item;
 
 ## Good to know
 
+- Without `IN (…)`, a `PIVOT` first runs a query to find the values. Name them when the columns must stay the same.
 - `PIVOT … ON` takes one column. `ON item, qty` is a syntax error.
 - The `ON` form is a statement of its own. `CREATE VIEW … AS PIVOT` is a syntax error too: in a view or a table,
   write the standard `FROM … PIVOT (…)` form.
@@ -604,6 +605,6 @@ ORDER BY shop, item;
 ## Related
 
 - [SELECT](/pondra/sql/select/): the `GROUP BY` and the aggregates a pivot uses.
-- [Query](/pondra/guides/query/#write-it-as-duckdb-does): PIVOT and UNPIVOT among the other forms Pondra takes from DuckDB.
+- [Query](/pondra/guides/query/#short-forms): PIVOT and UNPIVOT among the other forms Pondra takes from DuckDB.
 - [CREATE VIEW](/pondra/sql/create-view/): keep a report with its items named, so its columns stay the same.
-- [PySpark](/pondra/reference/pyspark/): its `unpivot` and `melt` methods, and why `pivot` raises.
+- [PySpark names](/pondra/reference/pyspark/): its `unpivot` and `melt` methods, and why `pivot` raises.

@@ -132,6 +132,13 @@ with psycopg.connect(dsn, autocommit=True) as conn:
 23505 Key (item)=(tea) already exists.
 ```
 
+psql shows the same error in Postgres's words: the message names the constraint, and the detail gives the key that is taken.
+
+```text other
+ERROR:  duplicate key value violates unique constraint "stock_pkey"
+DETAIL:  Key (item)=(tea) already exists.
+```
+
 ## When to try again
 
 | Codes | Try again? |
@@ -139,7 +146,7 @@ with psycopg.connect(dsn, autocommit=True) as conn:
 | `40001`, `40P01` | Yes, the whole transaction. It wrote nothing. |
 | `55P03`, `55006`, `53300`, `57P01`, `57P03`, `08001` | Yes, after a moment. |
 | `40003`, `08006` | Only if the write can't land twice: look first, or send it with a [job id](/pondra/sql/insert/#a-job-id). |
-| `58030`, `53100`, `53200` | Once the disk, the bucket or the memory is in order. |
+| `58030`, `HV00N`, `53100`, `53200` | Once the disk, the bucket or the memory is in order. |
 | every other code | No. The same statement gives the same error. |
 
 The Python and JavaScript clients try again by themselves where it is safe.
@@ -315,6 +322,7 @@ Nothing is wrong with your statement. The clients try most of these again by the
 | `08001` | 503 | No node answered. | Check the address, and that the node runs. |
 | `08P01` | 503 | The client sent a message that breaks the protocol. | Update the driver. |
 | `58030` | 503 | The disk or the bucket gave an error of its own. | Check them, then send the statement again. |
+| `HV00N` | 503 | A bucket or web address outside the lake wasn't reached, or didn't answer. | Check the URL and the network, then send the statement again. |
 | `XX000` | 500 | A fault in Pondra. | [Report it](https://github.com/alimardon123/pondra/issues) with the statement and the message. |
 | `XX001` | 500 | An installed extension's file isn't the one that was installed. | `INSTALL` it again. |
 
@@ -334,5 +342,5 @@ Raised by a script, a procedure, a Python function or an extension.
 
 - [What is not supported](/pondra/sql/not-supported/): each refusal, and what to write instead.
 - [HTTP API](/pondra/reference/http-requests/#every-status): what each status means.
-- [Transactions](/pondra/sql/begin/): locks, isolation, and what to run again.
+- [BEGIN and COMMIT](/pondra/sql/begin/): locks, isolation, and what to run again.
 - [Scripting](/pondra/sql/scripting/#handle-an-error): handlers in SQL.

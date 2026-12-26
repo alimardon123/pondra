@@ -257,6 +257,46 @@ SELECT * FROM prices;
 +------+-------+
 ```
 
+### Check a table before people read it
+
+Rows from outside may be wrong, so put them where nobody reads yet. A [clone](/pondra/guides/past/#copy-without-copying-files)
+is a copy of the table that copies no files. Write to the clone, check it, then swap the two names in one commit.
+
+```sql
+-- A copy that shares the files of prices
+CREATE TABLE prices_next CLONE prices;
+
+INSERT INTO prices_next VALUES ('cake', 5);
+
+-- Check it: how many prices make no sense?
+SELECT count(*) AS wrong FROM prices_next WHERE price <= 0;
+
+-- None, so the clone becomes the table
+ALTER TABLE prices SWAP WITH prices_next;
+
+-- People read both prices
+SELECT * FROM prices ORDER BY item;
+```
+
+```text
++-------+
+| wrong |
++-------+
+| 0     |
++-------+
++------+-------+
+| item | price |
++------+-------+
+| cake | 5     |
+| tea  | 4     |
++------+-------+
+```
+
+The old rows are now under `prices_next`. If the new ones turn out wrong, the same `SWAP` puts the old ones back.
+[Swap two tables](/pondra/sql/alter-table/#swap-two-tables) says which tables can be swapped.
+
+### What a transaction doesn't undo
+
 A few statements run at once even inside a transaction, and `ROLLBACK` doesn't undo them. The node says so in a notice.
 [Tables in a transaction](/pondra/sql/begin/#tables-in-a-transaction) lists which.
 

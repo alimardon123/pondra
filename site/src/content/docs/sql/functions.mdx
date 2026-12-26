@@ -188,6 +188,9 @@ A `JSON` or `JSONB` value reads by the same path a `STRUCT`, a `MAP` or a list d
 a value as text. An array's positions count from 0, as `->` and Postgres's `jsonb` subscripts count; a list's count from
 1, as Postgres's arrays and DuckDB's lists do.
 
+A key after a dot is read as you write it, capitals too: `payload.userId` is `payload -> 'userId'`. The answer's column has
+its name as any name without quotes, in lower case, so `SELECT userId FROM (SELECT payload.userId FROM events) e` finds it.
+
 ```sql
 -- Tickets, with a JSON document and a list of tags
 CREATE TABLE tickets (id BIGINT, doc JSONB, tags VARCHAR[]);
@@ -1115,6 +1118,8 @@ after the struct or with `struct_extract`. A name the struct lacks is refused.
 | `map_concat(m1, m2)` | the entries of both maps | `map_concat(MAP {'a': 1}, MAP {'b': 2})` is `{a: 1, b: 2}` |
 | `map_contains_entry(m, k, v)`, `map_contains_value(m, v)` | true for a key with that value, or for any key with `v` | `map_contains_value(MAP {'a': 1}, 1)` is `true` |
 | `s.*`, `unnest(s)` | a struct's fields as columns, named by the fields | `SELECT s.* FROM (SELECT {'a': 1, 'b': 'two'} AS s) t` gives the columns `a` and `b` |
+| `(e).*` | the same for any expression that gives a struct, as in Postgres | `SELECT (jsonb_each('{"a": 1}')).*` gives the columns `key` and `value` |
+| `s.* EXCLUDE (…)`, `REPLACE`, `RENAME` | a struct's fields but some, or with one changed or renamed, as after a table's `*` | `SELECT s.* EXCLUDE (b) FROM (SELECT {'a': 1, 'b': 'two'} AS s) t` gives the column `a` |
 
 ```sql
 -- A struct's field, and a map's value for a key
@@ -1212,6 +1217,7 @@ the same, are on the [names page](/pondra/reference/names/).
 | `read_parquet(url…)` | Parquet files |
 | `read_csv(url…)` | CSV files |
 | `read_json(url…)` | JSON files: an object a line, one list of objects, or objects over several lines |
+| `read_arrow(url…)` | Arrow's IPC files, `.arrow` and `.feather` |
 | `read_delta(url)` | a Delta Lake table |
 | `read_iceberg(url)` | an Iceberg table |
 
@@ -1244,6 +1250,12 @@ A URL is a path, a glob (`sales/*.csv`), a list (`['a.csv', 'b.csv']`) or an `s3
   several lines).
 - `new_line => '\r'` (`read_csv`) is only needed for files whose lines end in `\r`.
 - `all_varchar => true` (`read_csv`) reads every column as text, with no type inference.
+- The files of one folder may have their columns in another order: a CSV's are matched by the names in each file's
+  header, whatever their letters' case.
+- A Parquet file's `INTERVAL` column is refused when it is read, since its months would be lost: write it as text in the
+  file, and cast it back.
+- A Delta or Iceberg table is read with its deletion vectors, column mapping, checkpoints and position and equality
+  deletes. A feature Pondra doesn't read is refused by name.
 
 A CSV column's type is inferred from the first 1,000 lines: `BOOLEAN`, `BIGINT`, `DOUBLE`, `DATE`, `TIMESTAMP`,
 `TIMESTAMPTZ`, or `VARCHAR` for anything else. Times that name their zone (`2024-03-01T00:00:00Z`,

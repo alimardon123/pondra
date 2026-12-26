@@ -370,11 +370,14 @@ A read with `AT` answers rows, as any query does. Over HTTP, `ALTER TABLE … SE
   newest row, so `AT` refuses it. So do a merge table and a keyed table with a `ttl`.
 - `AT` reads only this lake's own tables. Another lake's table is read by a node of that lake.
 - With `retention = '0 seconds'`, nothing is kept: an earlier version is gone at the next purge.
+- `AT` works wherever a table does: in a join, in a view, in `CREATE TABLE … AS` and in `INSERT … SELECT`. A table that a
+  view or a subquery itself reads `AT (…)` keeps its own moment.
+- A view over files or a topic, which keep no past, is refused, and the error names them.
 
 ## Related
 
-- [Change rows](/pondra/guides/change-rows/): how a change keeps the version it replaces.
+- [Update, delete and merge](/pondra/guides/change-rows/): how a change keeps the version it replaces.
 - [RESTORE and CLONE](/pondra/sql/restore/): putting a table back, and copying one without copying its files.
-- [A table's past](/pondra/guides/past/): the guide to `AT`, `RESTORE`, `UNDROP` and `CLONE`.
+- [Read and restore the past](/pondra/guides/past/): the guide to `AT`, `RESTORE`, `UNDROP` and `CLONE`.
 - [Table options](/pondra/sql/table-options/): `retention` and the other options a table is made with.
 - [SET, SHOW and PREPARE](/pondra/sql/set/): `DECLARE` and the variables a `$name` reads.

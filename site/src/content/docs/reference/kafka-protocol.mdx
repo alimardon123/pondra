@@ -174,7 +174,8 @@ Many batches can be in flight on one connection. Transactions (`transactional.id
 
 A consumer reads a table's log: its rows in the order they were committed, for as long as the log
 keeps them. A record's value is the row as JSON. A keyed table's key is its key columns, as
-`{"id": 1}`, and a delete arrives as a tombstone, a record with a null value.
+`{"id": 1}`, and a delete arrives as a tombstone, a record with a null value. The records of a table with no primary
+key have no key.
 
 ```python
 from kafka import KafkaConsumer
@@ -354,7 +355,7 @@ keeps asking for the topic's metadata until its timeout.
 ## Tokens
 
 With no tokens set and no user who signs in, anyone may connect and do anything. Otherwise a client
-logs in with SASL/PLAIN: a [user](/pondra/guides/security/#users-roles-and-grants) with its password
+logs in with SASL/PLAIN: a [user](/pondra/guides/users/) with its password
 (or one of its tokens), or `reader`, `writer` or `admin` with that role's token, as for
 [Postgres](/pondra/reference/postgres/#connect). With an [identity provider](/pondra/guides/single-sign-on/), a
 client logs in with SASL/OAUTHBEARER and the provider's token (librdkafka's `sasl.oauthbearer.method=oidc`), or
@@ -396,7 +397,7 @@ database (`--default`, else `lake`, else the only one). Under SASL/OAUTHBEARER, 
 `database=sales` names it, and none means the default. With no sign-in (a server open on 127.0.0.1),
 it is the default. Every connection of a client signs in the same way. A sign-in to a database that
 doesn't exist fails with 58 and says so; a database that is starting again closes the connection.
-The client settings are in [Kafka](/pondra/guides/kafka/#on-a-database-server).
+Topics are the tables of the database the client signed in to.
 
 ```properties
 # Java, PLAIN: the user name names the database

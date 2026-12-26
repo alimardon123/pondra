@@ -1,133 +1,124 @@
 ---
-title: Files and other lakes
-description: Read and write Parquet, CSV, JSON, Delta and Iceberg on disk, in buckets or over HTTPS, and attach other engines' tables.
+title: Query files and other lakes
+description: Read Parquet, CSV and JSON files, Delta tables and Iceberg tables where they are, with no copy.
+setup: |
+  DROP TABLE IF EXISTS orders_files
+after:
 ---
 
-import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+import Connect from '../../../components/Connect.astro';
 import Ways from '../../../components/Ways.astro';
 
-Files, other engines' tables and Kafka topics are tables wherever SQL takes one. You can query them,
-join them with your own tables, copy them into the lake, and write query results back out to them, in
-SQL, Python, PySpark and JavaScript.
+Pondra reads a file, a folder of files, or a table that another tool wrote, where it lies. The name goes where a table
+name goes, and each query reads what is in the files at that moment. Nothing is copied into the lake. To copy rows in,
+see [Load CSV, JSON and Parquet files](/pondra/guides/load-data/).
 
-The examples read and write files in the current folder. Only programs that run on your machine may do
-that, so they use the [shell](/pondra/start/shell/) (`pondra files` opens a lake named `files`) and
-`connect()`, which opens a lake for your program with its node in it. A node from `pondra serve` refuses to read its own
-disk for a client's SQL, whoever asks. Files in buckets and on HTTPS work through any node (below).
+| You have | Use |
+|---|---|
+| one file, or a pattern of them | [Name a file](#name-a-file) |
+| a folder that other tools fill | [A folder of files](#a-folder-of-files) |
+| files in a bucket, or on the web | [In a bucket](#in-a-bucket) |
+| a Delta table | [Delta tables](#delta-tables) |
+| an Iceberg table or catalog | [Iceberg tables and catalogs](#iceberg-tables-and-catalogs) |
+| a short name for a folder | [Give a file a name](#give-a-file-a-name) |
 
-## Files to read
-
-This makes an `orders` table and writes it out as a folder of Parquet files split by region, a CSV file
-and a JSON lines file. `COPY … TO` is explained under [Write files](#write-files).
+The examples start from two day files of orders. They go into the lake's own files, which a node keeps in its `files/`
+folder, with `PUT`:
 
 ```bash
-# Make the orders table, and write it out as files
-pondra files <<'SQL'
--- One row per sale, with its region and day
-CREATE TABLE orders (
-  id     BIGINT,
-  region VARCHAR,
-  item   VARCHAR,
-  amount DOUBLE,
-  day    DATE
-);
+# Two day files of orders, with a header line each
+printf 'id,item,region,amount\n1,tea,eu,7.0\n2,cake,us,4.5\n' > day1.csv
+printf 'id,item,region,amount\n3,pie,eu,9.0\n4,tea,us,3.5\n' > day2.csv
 
-INSERT INTO orders VALUES
-  (1, 'eu', 'tea',  7.0, DATE '2026-09-27'),
-  (2, 'us', 'cake', 4.5, DATE '2026-09-27'),
-  (3, 'eu', 'pie',  9.0, DATE '2026-09-28'),
-  (4, 'us', 'tea',  3.5, DATE '2026-09-28');
-
--- Write the orders as Parquet, one folder per region
-COPY (SELECT * FROM orders)
-TO 'export/orders/' (FORMAT parquet, PARTITION_BY (region));
-
--- The eu orders as CSV, with a header line
-COPY (SELECT * FROM orders WHERE region = 'eu')
-TO 'export/eu.csv' (FORMAT csv, HEADER true);
-
--- All orders as JSON
-COPY (SELECT * FROM orders)
-TO 'export/orders.json' (FORMAT json)
-SQL
+# Put both in the lake's files, in a folder named orders
+curl -s -T day1.csv localhost:8080/files/orders/day1.csv
+curl -s -T day2.csv localhost:8080/files/orders/day2.csv
 ```
 
-## Read files
+```sql
+-- Every order in the folder, read as one table
+SELECT * FROM read_csv('orders/') ORDER BY id;
+```
 
-Name a file, a folder, a glob or a list where SQL takes a table. Reading is `read_parquet`, `read_csv`,
-`read_json` and `read_arrow` (Arrow's IPC files, `.arrow`, `.feather`), in SQL and in every client.
+```text
++----+------+--------+--------+
+| id | item | region | amount |
++----+------+--------+--------+
+| 1  | tea  | eu     | 7.0    |
+| 2  | cake | us     | 4.5    |
+| 3  | pie  | eu     | 9.0    |
+| 4  | tea  | us     | 3.5    |
++----+------+--------+--------+
+```
 
-<Tabs syncKey="lang">
-  <TabItem label="CLI">
-    ```bash
-    # Totals per region, from the Parquet folder
-    pondra files <<'SQL'
+<Connect />
+
+## Name a file
+
+Give the file's name to a reader: `read_csv`, `read_parquet` or `read_json`. The reader finds the columns and their types
+in the file. A bare quoted name in `FROM` picks the reader by the file's ending. The shell reads its own disk, not the
+lake's files, so these examples have no shell tab.
+
+<Ways
+  without={`CLI`}
+  sql={`-- The orders of one day file, in order
+    SELECT id, item, amount
+    FROM read_csv('orders/day1.csv')
+    ORDER BY id`}
+  python={`# The orders of one day file, in order
+    (
+      db.read_csv("orders/day1.csv")
+      .select("id", "item", "amount")
+      .sort("id")
+      .show()
+    )`}
+  pyspark={`# The orders of one day file, in order
+    (
+      spark.read.csv("orders/day1.csv", header=True, inferSchema=True)
+      .select("id", "item", "amount")
+      .orderBy("id")
+      .show()
+    )`}
+/>
+
+```text
++----+------+--------+
+| id | item | amount |
++----+------+--------+
+| 1  | tea  | 7.0    |
+| 2  | cake | 4.5    |
++----+------+--------+
+```
+
+A name can stand for more than one file:
+
+| You name | Example |
+|---|---|
+| one file | `'orders/day1.csv'`, or `read_csv('orders/day1.csv')` |
+| a folder | `read_csv('orders/')`: every file of that format in it |
+| a pattern | `read_csv('orders/*.csv')`: `**` goes through subfolders |
+| a list | `read_csv(['orders/day1.csv', 'orders/day2.csv'])` |
+
+Options come after the names, such as `delim => ';'` for a CSV with semicolons, or `header => false` for one without a
+header line. [Table functions](/pondra/sql/functions/#files-outside-the-lake) lists each reader's options, and
+[Names for reading and writing](/pondra/reference/names/) gives each client's name for the same reader.
+
+## A folder of files
+
+A folder name reads every file of that format in the folder. The query reads them again each time it runs, so a file
+added tomorrow is read by the same query. A file that lacks a column the others have is refused, unless
+`union_by_name => true` reads NULL there. A folder named `region=eu/` reads as a table with a `region` column when you
+add `hive_partitioning => true`.
+
+<Ways
+  ours
+  without={`CLI`}
+  sql={`-- Orders and amount per region, from every file in the folder
     SELECT region, count(*) AS orders, sum(amount) AS total
-    FROM read_parquet('export/orders/', hive_partitioning => true)
+    FROM read_csv('orders/')
     GROUP BY region
-    ORDER BY region
-    SQL
-    ```
-  </TabItem>
-  <TabItem label="Python">
-    ```python
-    import pondra
-    from pondra import col
-
-    # A node on ./pylake, started by this program
-    db = pondra.connect("pylake")
-
-    # Read the Parquet folder as a table
-    orders = db.read_parquet("export/orders/", hive_partitioning=True)
-
-    # Total amount per region
-    print(
-        orders.group_by("region")
-        .agg("count(*) AS orders", col("amount").sum().alias("total"))
-        .sort("region")
-        .rows()
-    )
-    ```
-  </TabItem>
-  <TabItem label="PySpark">
-    ```python
-    from pondra.spark import SparkSession, functions as F
-
-    # A Spark session on the same node
-    spark = SparkSession(db)
-
-    # Read the same files, and total them by region
-    df = spark.read.parquet("export/orders/")
-    print(
-        df.groupBy("region")
-        .agg(F.count("*").alias("orders"), F.sum("amount").alias("total"))
-        .orderBy("region")
-        .collect()
-    )
-    ```
-  </TabItem>
-  <TabItem label="JavaScript">
-    ```js
-    import { connect } from "pondra";
-
-    // A node in the jslake folder
-    const db = connect("jslake");
-
-    // Total amount per region
-    console.log(
-      await db.sql(`
-        SELECT region, count(*) AS orders, sum(amount) AS total
-        FROM read_parquet('export/orders/', hive_partitioning => true)
-        GROUP BY region
-        ORDER BY region
-      `)
-    );
-
-    // Close the node
-    await db.close();
-    ```
-  </TabItem>
-</Tabs>
+    ORDER BY region`}
+/>
 
 ```text
 +--------+--------+-------+
@@ -138,149 +129,24 @@ Name a file, a folder, a glob or a list where SQL takes a table. Reading is `rea
 +--------+--------+-------+
 ```
 
-In Python, `db.read_parquet`, `read_csv`, `read_json` return frames; Polars' `scan_parquet`, `scan_csv`
-and `scan_ndjson` are the same functions, and DuckDB's `parquet_scan`, `read_csv_auto` and
-`read_json_auto` work in SQL. [Names](/pondra/reference/names/) lists them all.
+## In a bucket
 
-### What you can name
+S3, R2, MinIO and other S3-compatible stores, Google Cloud Storage, Azure, and `https://` addresses take the same names.
+A node reads a bucket with a [secret](/pondra/sql/create-secret/) whose scope covers the address. An admin makes the
+secret once. The keys stay in the lake, and no query shows them.
 
-| To read | Write |
-|---|---|
-| One file | `'orders.parquet'`, or `read_parquet('orders.parquet')`. A bare name picks its format by extension: `.parquet`, `.csv`, `.tsv`, `.json`, `.jsonl`, `.ndjson` |
-| A folder | `read_parquet('export/orders/')`: every file in it |
-| A glob | `'export/orders/**/*.parquet'`: `**` goes through subfolders, `*` matches within a name |
-| A list | `read_parquet(['jan.parquet', 'feb.parquet'])` |
-| Hive folders | `read_parquet('export/orders/', hive_partitioning => true)`: `region=eu/` folders become a `region` column |
-
-CSV takes `delim => ';'` and `header => false`, and `comment => '#'` to skip lines that start with it. Left out, the
-delimiter, the comment mark and the header line are found from the file, as DuckDB finds them. Named arguments use `=>`. Files added to a folder, or
-changed under their name, are read as they are by the next statement: nothing is cached from before.
-
-A Parquet file's `INTERVAL` column is refused when it is read, since its months would be lost: write it as text in the file, and cast it back. The file's other columns read as usual.
-
-To choose the columns and their types, say so with `columns`: a CSV's are matched by position, JSON's and
-Parquet's by name. `hive_types` does the same for the `key=value` folders, and turns on
-`hive_partitioning`:
-
-```bash
-# Totals per region and day, with the types given
-pondra files <<'SQL'
-SELECT region, day, sum(amount) AS total
-FROM read_parquet(
-  'export/orders/',
-  hive_types => {'region': 'VARCHAR'},
-  columns    => {'amount': 'DOUBLE', 'day': 'DATE'}
-)
-GROUP BY region, day
-ORDER BY region, day
-SQL
-```
-
-The columns of CSV and JSON files are guessed from their first 1,000 rows (and first 16 files). A later value that doesn't fit is refused, and so is, when a query reads every column, a JSON key the first rows don't have (in JSON, a fraction in a column of whole numbers is cut to its whole part instead). Name such a column: `types => {'note': 'VARCHAR'}`, or every one with `columns`. `union_by_name => true` leaves out the JSON keys the first rows don't have, and so does a `types` with a `STRUCT` in it.
-
-Files of one folder may have their columns in another order: they are matched by the names in each file's first line, whatever their letters' case. A file without one of them is refused, or gives NULL there with `union_by_name => true`.
-
-## A name for files
-
-`CREATE EXTERNAL TABLE` gives files a table's name, so a query says `FROM orders_files` and not
-`FROM read_parquet(…, …)`. It is DataFusion's statement. In Pondra it makes a stored view: the
-`read_parquet`, `read_csv` or `read_json` call, kept under that name. Nothing is copied, and the files
-stay where they are.
-
-```bash
-# Tables over files, read and written in place
-pondra files <<'SQL'
--- A table over the Parquet folder, split by region
-CREATE EXTERNAL TABLE orders_files (
-  id     BIGINT,
-  item   VARCHAR,
-  amount DOUBLE,
-  region VARCHAR
-)
-STORED AS PARQUET
-PARTITIONED BY (region)
-LOCATION 'export/orders/';
-
--- Totals per region from that table
-SELECT region, sum(amount) AS total
-FROM orders_files
-GROUP BY region
-ORDER BY region;
-
--- A table over a folder of CSV files, with no header
-CREATE EXTERNAL TABLE drop_box (id INT, item VARCHAR)
-STORED AS CSV
-LOCATION 'drop_box/'
-OPTIONS ('format.has_header' 'false');
-
--- Two rows written into the folder
-INSERT INTO drop_box VALUES (1, 'tea'), (2, 'cake');
-
--- The rows of the folder
-SELECT * FROM drop_box ORDER BY id;
-
--- Drop the table over the drop box
-DROP TABLE drop_box
-SQL
-```
-
-- **Columns.** Say them in brackets, as here, and each is read as the type you give. Leave them out and the
-  table has the files' own schema.
-- **Folders.** A `LOCATION` that is a folder reads every file of that format in it, each time you query.
-  `PARTITIONED BY (region)` takes `region` from the `region=…/` folders.
-- **`INSERT`.** Into a table whose `LOCATION` is a folder, it writes a new file in that folder, in the
-  table's format (into `region=…/` folders, for a partitioned one). `UPDATE`, `DELETE` and `ALTER` are
-  refused.
-- **`DROP TABLE`** drops the name. The files stay.
-
-[CREATE EXTERNAL TABLE](/pondra/sql/create-external-table/) has the options and what is refused.
-
-## Copy files into the lake
-
-Because a file is a table, everything that reads a table can read one:
-
-```bash
-# Copy the eu rows of two files into one table
-pondra files <<'SQL'
-CREATE TABLE eu_orders AS SELECT * FROM 'export/eu.csv';
-
-INSERT INTO eu_orders SELECT * FROM read_json('export/orders.json') WHERE region = 'eu';
-
--- How many rows came in
-SELECT count(*) AS n FROM eu_orders
-SQL
-```
-
-```text
-{"rows":2}
-{"rows":2}
-+---+
-| n |
-+---+
-| 4 |
-+---+
-```
-
-[Load data](/pondra/guides/load-data/) has more on loading.
-
-## Files in buckets and over HTTPS
-
-The same names work on `s3://` (AWS, R2, MinIO and anything S3-compatible), `gs://`, `az://` or
-`abfss://`, and `http(s)://`, through any node, and a glob's files are shared out over the nodes of a
-cluster as a table's are. A node reads a URL with the **secret** that covers it. An admin makes one, and
-the credentials never appear in SQL that queries run:
-
-<Ways sql={`CREATE SECRET sales_s3 (
-  TYPE s3,
-  KEY_ID 'my-key-id',
-  SECRET 'my-secret',
-  REGION 'eu-west-1',
-  SCOPE 's3://my-bucket'
-);`} />
-
-```sql
-SELECT * FROM secrets();
-```
+<Ways
+  ours
+  sql={`-- The key for one bucket, kept sealed in the lake
+    CREATE OR REPLACE SECRET sales_s3 (
+      TYPE s3,
+      KEY_ID 'my-key-id',
+      SECRET 'my-secret',
+      REGION 'eu-west-1',
+      SCOPE 's3://my-bucket'
+    )`}
+  then={`SELECT name, type, scope FROM secrets() ORDER BY name`}
+/>
 
 ```text
 +----------+------+----------------+
@@ -290,268 +156,129 @@ SELECT * FROM secrets();
 +----------+------+----------------+
 ```
 
-`CREATE SECRET` takes `TYPE s3` (or `r2`), `gcs`, `azure`, `http` (a bearer token), `iceberg` (a REST
-catalog), `kafka`, `share` (a Delta Sharing server), `pondra`, `git` or `generic`. An `s3` secret's `KMS_KEY_ID` encrypts what is written to the bucket with that KMS key ([Security](/pondra/guides/security/#tls)). A secret's `SCOPE` is the URL it covers, with what follows it after a `/`, `?` or `#`, and a URL uses the secret
-with the longest matching scope. A URL no secret covers is refused, except to the program that started
-the node (the shell, or a lake's `connect()`), which reads it with the node's own environment (`AWS_*`, Google's and
-Azure's). Secrets are kept in the lake encrypted, with a key only the nodes hold (`PONDRA_SECRET_KEY`, or
-a file beside the node). SQL can list a secret's name, type and scope, and never its values.
-
-```sql
-DROP SECRET sales_s3;
-```
-
-With a secret in place, reading is the same as for local files:
+`secrets()` lists the names, types and scopes, and never the values. `DROP SECRET sales_s3` removes one.
+[CREATE SECRET](/pondra/sql/create-secret/) has each type's fields. With the secret in place, a bucket reads like a
+local folder:
 
 ```sql norun
 -- Totals from Parquet files in an S3 bucket
-SELECT region, sum(amount)
+SELECT region, sum(amount) AS total
 FROM 's3://my-bucket/2026/*.parquet'
 GROUP BY region;
-
--- Rows of CSV files in a Google Cloud bucket
-SELECT * FROM read_csv('gs://my-drop/orders_*.csv', delim => ';');
-
--- Events per day, in an Azure folder
-SELECT day, count(*)
-FROM read_parquet('az://lake/events/', hive_partitioning => true)
-GROUP BY day;
-
--- Rows of a JSON feed on the web
-SELECT * FROM read_json('https://example.com/feed.ndjson');
 ```
 
-## Other engines' tables
+The shell, or the program whose `connect()` started the node, needs no secret: a URL that none covers is read with the
+machine's own `AWS_*`, Google or Azure credentials, or its cloud role. With none of those it is read without keys, so
+a public bucket needs no setup. Anyone else is refused.
 
-Delta Lake and Iceberg tables written by Spark, Databricks, delta-rs, PyIceberg or Trino are read as
-they are, including deletion vectors, column mapping, checkpoints, and Iceberg's position and equality
-deletes. An Iceberg table brought from Hive, whose files lack its partition columns or its field ids, reads
-with the values and names its metadata gives. A feature Pondra doesn't read is refused by name, never read wrongly.
+A glob over a bucket is shared out over the nodes of a [cluster](/pondra/guides/clusters/), as a table is.
+
+## Delta tables
+
+A Delta table that Spark, Databricks or delta-rs wrote is read where it is. `read_delta` reads its latest version, or
+the one that `version => n` names. Deletion vectors are read as they are, and [Other engines](/pondra/guides/other-engines/)
+says what each engine sees.
+
+A folder on the machine belongs to the node's owner, so these examples are shell blocks: `pondra lake` is the owner's shell,
+as `pondra sql` and `connect()` are. The block writes three orders as a Delta table, then reads it back. A folder of Delta
+tables attaches with `ATTACH 'warehouse' AS wh (TYPE delta)`, and its tables are `wh.schema.table`
+([CREATE DATABASE](/pondra/sql/create-database/)). [Write results to files](/pondra/guides/write-files/) explains the write.
 
 ```bash
-# Write a Delta table, append to it, and read its versions
-pondra files <<'SQL'
--- Write the orders as a Delta table
-COPY (SELECT id, item, amount FROM orders)
-TO 'lakehouse/orders_delta/' (FORMAT delta);
+# Three orders as a Delta table, then the rows now and in version 1
+pondra lake <<'SQL'
+-- The first version: three orders, in a folder laid out as schema/table
+COPY (
+  SELECT * FROM (VALUES (1, 'tea', 7.0), (2, 'cake', 4.5), (3, 'pie', 9.0))
+    AS t (id, item, amount)
+)
+TO 'warehouse/sales/orders/' (FORMAT delta);
 
--- Append four more rows to it
-COPY (SELECT id + 100 AS id, item, amount FROM orders)
-TO 'lakehouse/orders_delta/' (FORMAT delta, APPEND);
+-- A second version: one more order, appended
+COPY (SELECT 4 AS id, 'tea' AS item, 3.5 AS amount)
+TO 'warehouse/sales/orders/' (FORMAT delta, APPEND);
 
--- The rows now, and the rows in version 1
-SELECT count(*) AS rows_now
-FROM read_delta('lakehouse/orders_delta/');
+-- The rows now, and the rows of version 1
+SELECT count(*) AS rows_now FROM read_delta('warehouse/sales/orders/');
 
 SELECT count(*) AS rows_v1
-FROM read_delta('lakehouse/orders_delta/', version => 1)
+FROM read_delta('warehouse/sales/orders/', version => 1);
 SQL
 ```
 
 ```text
-{"rows":4,"version":1}
-{"rows":4,"version":2}
+{"rows":3,"version":1}
+{"rows":1,"version":2}
 +----------+
 | rows_now |
 +----------+
-| 8        |
+| 4        |
 +----------+
 +---------+
 | rows_v1 |
 +---------+
-| 4       |
+| 3       |
 +---------+
 ```
 
-`read_iceberg('folder')` does the same for an Iceberg table (its folder, or a metadata file), and takes
-`snapshot_from_id` or `version` for an older state. In Python they are `db.read_delta(path)` and
-`db.read_iceberg(path)`; in PySpark, `spark.read.format("delta").load(path)`. DuckDB's `delta_scan` and
-`iceberg_scan` work too.
+## Iceberg tables and catalogs
 
-To use a whole warehouse, attach it: a folder of Delta or Iceberg tables laid out as
-`<folder>/<schema>/<table>`, or an Iceberg REST catalog. Its tables are `name.schema.table`, and you can
-join them with your own.
+`read_iceberg` reads an Iceberg table from its folder, or from one of its metadata files. `version` or
+`snapshot_from_id` read an older state, as the [table functions](/pondra/sql/functions/#files-outside-the-lake) list.
 
-```bash
-# A Delta table in a warehouse, joined with the lake's orders
-pondra files <<'SQL'
--- Write the orders as a Delta table in the warehouse folder
-COPY (SELECT id, item, amount FROM orders)
-TO 'warehouse/sales/orders/' (FORMAT delta);
+A catalog lists a warehouse's tables. [Create database](/pondra/sql/create-database/#attach-an-iceberg-catalog) attaches
+an Iceberg REST catalog by its URL, with a secret of type `iceberg`, and AWS Glue and S3 Tables with an `s3` secret and an
+`ENDPOINT_TYPE`. The tables read as `name.schema.table`. A catalog can lend keys for a table's files, and Pondra asks for
+them by default. `ACCESS_DELEGATION_MODE none` in the `ATTACH` uses your own secret for the files instead.
 
--- Attach the folder as a warehouse
-ATTACH 'warehouse' AS wh (TYPE delta);
+## Give a file a name
 
--- Each row with its region from orders
-SELECT o.id, o.item, r.region
-FROM wh.sales.orders o
-JOIN orders r USING (id)
-ORDER BY o.id;
+`CREATE EXTERNAL TABLE` gives a name to files that stay where they are. A query says `FROM orders_files` instead of
+spelling out the reader, and no rows are copied. Name the columns and their types in brackets, and each one is read as
+the type you give. Leave them out, and the table has the files' own columns.
 
--- Add one row to the Delta table
-INSERT INTO wh.sales.orders SELECT 10 AS id, 'juice' AS item, 2.5 AS amount;
-
--- Count its rows
-SELECT count(*) AS n FROM wh.sales.orders;
-
--- Detach the warehouse
-DETACH wh
-SQL
-```
-
-```text
-{"rows":4,"version":1}
-{"attached":"wh","type":"delta","url":"warehouse"}
-+----+------+--------+
-| id | item | region |
-+----+------+--------+
-| 1  | tea  | eu     |
-| 2  | cake | us     |
-| 3  | pie  | eu     |
-| 4  | tea  | us     |
-+----+------+--------+
-{"rows":1,"version":2}
-+---+
-| n |
-+---+
-| 5 |
-+---+
-{"detached":"wh"}
-```
-
-`INSERT` into an attached Delta table is a Delta commit, and into an Iceberg table an Iceberg commit
-(through its catalog for a REST catalog), exactly-once with a job id. A REST catalog is attached with its
-URL and a secret:
-
-```sql norun
--- Attach a catalog over HTTP, with a secret
-ATTACH 'https://catalog.example.com/api/catalog' AS pol
-  (TYPE iceberg, SECRET polaris);
-
--- Each order with its row in the local table
-SELECT *
-FROM pol.sales.orders o
-JOIN orders p ON o.id = p.id;
-```
-
-AWS Glue and S3 Tables are attached with an `s3` secret and its region. The first text is the account's number for
-Glue, and the table bucket's ARN for S3 Tables:
-
-```sql norun
--- A secret for AWS
-CREATE SECRET aws (TYPE s3, KEY_ID '…', SECRET '…', REGION 'eu-west-1');
-
--- Attach an AWS Glue catalog
-ATTACH '123456789012' AS glue
-  (TYPE iceberg, ENDPOINT_TYPE glue, SECRET aws);
-
--- Attach an S3 Tables bucket
-ATTACH 'arn:aws:s3tables:eu-west-1:123456789012:bucket/lake' AS s3t
-  (TYPE iceberg, ENDPOINT_TYPE s3_tables, SECRET aws);
-```
-
-A catalog that lends keys to a table's files is asked for them. `ACCESS_DELEGATION_MODE none` in the `ATTACH`
-uses your own secret for the files instead.
-
-<Aside type="caution">
-`UPDATE`, `DELETE` and `MERGE` into another engine's table aren't supported yet, and `INSERT` writes
-Iceberg v2 tables only (v1 and v3 are read, not written). Attaching Postgres and MySQL databases isn't
-built yet.
-</Aside>
-
-## Write files
-
-`COPY (query) TO 'path' (FORMAT …)` writes a query's rows outside the lake: `parquet`, `csv`, `json`
-(lines), `arrow`, `delta` or `iceberg`. A path that ends in `/` is a folder. Anything else is one file.
-
-```bash
-# Write query results as Parquet, CSV and folders
-pondra files <<'SQL'
--- Orders above 4, as one compressed Parquet file
-COPY (SELECT * FROM orders WHERE amount > 4)
-TO 'out/big.parquet' (FORMAT parquet, COMPRESSION zstd);
-
--- The whole table as CSV, with ; between the fields
-COPY orders
-TO 'out/orders.csv' (FORMAT csv, HEADER true, DELIMITER ';');
-
--- The orders in a folder per day
-COPY (SELECT * FROM orders)
-TO 'out/by_day/' (FORMAT parquet, PARTITION_BY (day));
-
--- Overwrite that folder with one order
-COPY (SELECT * FROM orders WHERE id = 1)
-TO 'out/by_day/' (FORMAT parquet, OVERWRITE)
-SQL
-```
-
-```text
-{"copied":3,"to":"out/big.parquet"}
-{"copied":4,"to":"out/orders.csv"}
-{"copied":4,"to":"out/by_day/"}
-{"copied":1,"to":"out/by_day/"}
-```
-
-- `PARTITION_BY` writes Hive-style folders (`day=2026-09-27/`).
-- In CSV a null is an empty field and an empty string `""` (in a file of one column both are `""`, since an empty line is no row). Bytes are written `\x00ff` in CSV and JSON, and JSON's `NaN` and infinities as text (`"NaN"`, `"Infinity"`, `"-Infinity"`). A name ending in `.tsv` is written with tabs when you give no `FORMAT`, and a Parquet file holds an `INTERVAL` or `INET` column as its text.
-- `COPY` takes DataFusion's words too, `STORED AS CSV PARTITIONED BY (day) OPTIONS ('format.has_header' 'false')`
-  in place of the brackets: see [COPY](/pondra/sql/copy/). Its
-  writers' own options pass through as DataFusion names them (`'format.compression' 'zstd(10)'`,
-  `'format.data_page_row_count_limit' '1000'`, `'format.quote_style' 'Always'`, …); one that isn't
-  the format's is refused.
-- A folder that already holds files is refused unless you say `OVERWRITE` (replace them) or `APPEND`.
-  For `delta` and `iceberg`, an empty folder gets a new table, and one that holds a table takes `APPEND`
-  or `OVERWRITE`.
-- On a cluster, a big result written to a folder is written by every node, each its own share's files.
-
-In Python, frames write with `write_parquet`, `write_csv`, `write_json`, `write_delta` and
-`write_iceberg` (Polars' `sink_*` are the same), and PySpark's writer works as usual:
-
-<Tabs syncKey="lang">
-  <TabItem label="Python">
-    ```python
-    # Orders above 4
-    big = orders.filter(col("amount") > 4)
-
-    # Write them as Parquet, then as Delta
-    big.write_parquet("out/big/")
-    big.write_delta("out/big_delta", mode="overwrite")
-
-    # Read the Delta table back
-    print(db.read_delta("out/big_delta").rows())
-    ```
-  </TabItem>
-  <TabItem label="PySpark">
-    ```python
-    # Orders above 4, written as Delta
-    (
-        df.filter("amount > 4")
-        .write.mode("overwrite")
-        .format("delta")
-        .save("out/spark_delta")
+<Ways
+  ours
+  without={`CLI`}
+  sql={`-- A name for the orders folder, with its columns and types
+    CREATE EXTERNAL TABLE orders_files (
+      id     BIGINT,
+      item   VARCHAR,
+      region VARCHAR,
+      amount DOUBLE
     )
+    STORED AS CSV
+    LOCATION 'orders/'`}
+  then={`SELECT region, sum(amount) AS total
+    FROM orders_files
+    GROUP BY region
+    ORDER BY region`}
+/>
 
-    # Write the orders in a folder per region
-    df.write.partitionBy("region").mode("overwrite").parquet("out/spark_parts/")
-    ```
-  </TabItem>
-</Tabs>
-
-A Delta or Iceberg folder written this way is a table that Spark, DuckDB, delta-rs and PyIceberg read.
-
-## Kafka topics
-
-A Kafka cluster is attached like a warehouse, with a `kafka` secret if it needs credentials. Its topics
-are tables, and `COPY … TO` writes rows to a topic. [Kafka](/pondra/guides/kafka/) has the rest.
-
-```sql norun
--- Attach a Kafka cluster, with its secret
-ATTACH 'kafka://broker1:9092,broker2:9092' AS k
-  (TYPE kafka, SECRET kafka_prod);
-
--- Ten rows of the orders topic
-SELECT * FROM k.orders LIMIT 10;
-
--- Send the alerts table to a topic, keyed by id
-COPY alerts TO 'kafka://broker1:9092/alerts' (FORMAT json, KEY id);
+```text
++--------+-------+
+| region | total |
++--------+-------+
+| eu     | 16.0  |
+| us     | 8.0   |
++--------+-------+
 ```
+
+A table over files keeps its files. `DROP TABLE` removes only the name. The options, `PARTITIONED BY`, and what the table
+refuses are on [CREATE EXTERNAL TABLE](/pondra/sql/create-external-table/).
+
+## Good to know
+
+- A path on the machine itself is refused over HTTP. The error says a client reads such a path only through a node it
+  started itself. Read it in the shell (`pondra lake`), or with `pondra.connect(folder)`.
+- A value that doesn't fit its column stops the read of the whole folder, and the error names the column. Find the file
+  with the value, and fix it.
+- `UPDATE`, `DELETE` and `MERGE` into another engine's table are refused, and so are `UPDATE`, `DELETE` and `ALTER` on a
+  table over files. Reads, `AT` and `INSERT` work on a Delta table, and each refusal says what is allowed.
+
+## Related
+
+- [Load CSV, JSON and Parquet files](/pondra/guides/load-data/): copy the rows of files into a table, once each.
+- [Write results to files](/pondra/guides/write-files/): the other way round, from a query to files.
+- [Share tables with other engines](/pondra/guides/other-engines/): what Spark, DuckDB and the other engines see in your tables.
+- [Take rows from Kafka clients](/pondra/guides/kafka/): a Kafka cluster is attached like a warehouse, and its topics are tables.

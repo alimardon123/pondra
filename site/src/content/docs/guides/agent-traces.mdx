@@ -1,18 +1,22 @@
 ---
-title: Agent traces
-description: Keep the spans of your AI agents' runs (model calls, tool calls, their tokens and cost) in one table named after OpenTelemetry's fields, and ask which runs cost most, failed or were slow.
+title: Keep AI agents' traces
+description: Store each step your agents took, then ask what failed, what was slow and what it cost.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
 
-An agent's run is a trace: a tree of spans, one for each model call, tool call or step, each with its
-start, its end, its tokens and its cost. Keep them in one table whose columns are named after
-OpenTelemetry's span fields and its conventions for AI calls. Spans from any OpenTelemetry exporter or
-collector then map to the table by name, and each question below is a plain query.
+An agent's run is a trace: a tree of spans, one for each model call, tool call or step. Each span has its start,
+its end, its tokens and its cost. You keep them in one table whose columns are named after OpenTelemetry's span
+fields and its conventions for AI calls, so spans from an OpenTelemetry exporter or collector map to it by name.
 
-## The table
+**When to use it:** you want to know which runs of your agents cost most, failed or were slow.
+
+## Send traces
+
+The table has one row for each span:
 
 ```sql
+-- One row per span of an agent's run
 CREATE TABLE spans (
   trace_id       VARCHAR NOT NULL,
   span_id        VARCHAR NOT NULL,
@@ -46,10 +50,11 @@ CREATE TABLE spans (
 | `attributes` | every other attribute, by its OpenTelemetry name | the span's attributes |
 | `events` | the span's events, as `[{"name": …, "time": …, "attributes": {…}}]` | its events |
 
-Spans arrive once they end. Append them as JSON lines (`POST /append/spans`) or through the Kafka
-door, as [loading data](/pondra/guides/load-data/) shows, or insert them:
+Spans arrive once they end. Append them as JSON lines (`POST /append/spans`) or through the Kafka door, as
+[loading data](/pondra/guides/load-data/) shows. Or insert them, as here:
 
 ```sql
+-- Run t1: an agent call, a model call, a tool call that fails, and a second model call
 INSERT INTO spans VALUES
   ('t1', 's1', NULL, 'invoke_agent', '2026-12-01 10:00:00Z',
    '2026-12-01 10:00:09Z', 'OK', NULL, NULL, NULL, NULL, 'ana', 'c1',
@@ -67,73 +72,11 @@ INSERT INTO spans VALUES
    MAP {}, NULL);
 ```
 
-## Ask the traces
+### Send a span in two parts
 
-One run, span by span:
-
-```sql
--- Each span of run t1, in the order they began
-SELECT span_id, parent_span_id, name, end_time - start_time AS took, status
-FROM spans
-WHERE trace_id = 't1'
-ORDER BY start_time, span_id;
-```
-
-What each model cost, by day:
-
-```sql
--- What each model cost, by day
-SELECT date_trunc('day', start_time) AS day,
-  model,
-  sum(input_tokens) AS input_tokens,
-  sum(output_tokens) AS output_tokens,
-  sum(cost) AS cost
-FROM spans
-WHERE model IS NOT NULL
-GROUP BY ALL
-ORDER BY day, model;
-```
-
-Which tools fail, and how long they take:
-
-```sql
--- Which tools fail, and how long they take
-SELECT attributes['gen_ai.tool.name'] AS tool,
-  count(*) AS calls,
-  count(*) FILTER (WHERE status = 'ERROR') AS failed,
-  max(end_time - start_time) AS slowest
-FROM spans
-WHERE attributes['gen_ai.tool.name'] IS NOT NULL
-GROUP BY ALL
-ORDER BY failed DESC;
-```
-
-What went wrong in one conversation, with each error's message:
-
-```sql
--- What went wrong in one conversation, with each error's message
-SELECT trace_id, name,
-  events -> 0 -> 'attributes' ->> 'exception.message' AS message
-FROM spans
-WHERE session_id = 'c1'
-  AND status = 'ERROR';
-```
-
-```text
-trace_id  name                 message
-t1        execute_tool search  timed out
-```
-
-<Aside>
-Prompts and answers can be long. Keep them in the span's events or in a table of their own keyed by
-`span_id`, so a question over the spans reads none of them.
-</Aside>
-
-## Spans that arrive in parts
-
-Some frameworks send a span's start when it starts and its end when it ends. Don't update the row when
-the end comes: append each part to a table of its own, and join them in a view. An append only adds rows,
-where an update has to find the row it changes and replace it.
+Some frameworks send a span's start when it starts and its end when it ends. Don't update the row when the end
+comes: append each part to a table of its own, and join them in a view. An append only adds rows, where an
+update has to find the row it changes and replace it.
 
 ```sql
 -- The start of each span, appended when it starts
@@ -181,6 +124,7 @@ SELECT s.trace_id,
 FROM span_starts s
 LEFT JOIN span_ends e USING (trace_id, span_id);
 
+-- The start of span s1 of run t2
 INSERT INTO span_starts VALUES
   ('t2', 's1', NULL, 'invoke_agent', '2026-12-01 11:00:00Z', 'ana', 'c2', MAP {});
 
@@ -189,8 +133,6 @@ SELECT span_id, end_time, status
 FROM spans_so_far
 WHERE trace_id = 't2';
 ```
-
-A span still running shows no `end_time` and the status `UNSET`:
 
 ```text
 span_id  end_time  status
@@ -214,3 +156,109 @@ WHERE trace_id = 't2';
 span_id  end_time              status
 s1       2026-12-01T11:00:04Z  OK
 ```
+
+## Ask them
+
+Each question is a query over `spans`. Which tools fail, and how long they take:
+
+```sql
+-- Which tools fail, and how long they take
+SELECT attributes['gen_ai.tool.name'] AS tool,
+  count(*) AS calls,
+  count(*) FILTER (WHERE status = 'ERROR') AS failed,
+  max(end_time - start_time) AS slowest
+FROM spans
+WHERE attributes['gen_ai.tool.name'] IS NOT NULL
+GROUP BY ALL
+ORDER BY failed DESC;
+```
+
+```text
++--------+-------+--------+----------+
+| tool   | calls | failed | slowest  |
++--------+-------+--------+----------+
+| search | 1     | 1      | 00:00:05 |
++--------+-------+--------+----------+
+```
+
+<Aside>
+Prompts and answers can be long. Keep them in the span's events, or in a table of their own keyed by `span_id`, so a
+question over the spans reads none of them.
+</Aside>
+
+## Follow one run
+
+One run, span by span, in the order they began:
+
+```sql
+-- Each span of run t1, in the order they began
+SELECT span_id, parent_span_id, name, end_time - start_time AS took, status
+FROM spans
+WHERE trace_id = 't1'
+ORDER BY start_time, span_id;
+```
+
+```text
++---------+----------------+---------------------+----------+--------+
+| span_id | parent_span_id | name                | took     | status |
++---------+----------------+---------------------+----------+--------+
+| s1      |                | invoke_agent        | 00:00:09 | OK     |
+| s2      | s1             | chat                | 00:00:03 | OK     |
+| s3      | s1             | execute_tool search | 00:00:05 | ERROR  |
+| s4      | s1             | chat                | 00:00:01 | OK     |
++---------+----------------+---------------------+----------+--------+
+```
+
+## Cost and errors
+
+What each model cost, by day:
+
+```sql
+-- What each model cost, by day
+SELECT date_trunc('day', start_time) AS day,
+  model,
+  sum(input_tokens) AS input_tokens,
+  sum(output_tokens) AS output_tokens,
+  sum(cost) AS cost
+FROM spans
+WHERE model IS NOT NULL
+GROUP BY ALL
+ORDER BY day, model;
+```
+
+```text
++----------------------+---------+--------------+---------------+--------+
+| day                  | model   | input_tokens | output_tokens | cost   |
++----------------------+---------+--------------+---------------+--------+
+| 2026-12-01T00:00:00Z | model-a | 1200         | 300           | 0.0081 |
+| 2026-12-01T00:00:00Z | model-b | 1500         | 120           | 0.0012 |
++----------------------+---------+--------------+---------------+--------+
+```
+
+What went wrong in one conversation, with each error's message:
+
+```sql
+-- What went wrong in one conversation, with each error's message
+SELECT trace_id, name,
+  events -> 0 -> 'attributes' ->> 'exception.message' AS message
+FROM spans
+WHERE session_id = 'c1'
+  AND status = 'ERROR';
+```
+
+```text
+trace_id  name                 message
+t1        execute_tool search  timed out
+```
+
+## Good to know
+
+- `cost` is a number you fill in. Pondra stores it, and it doesn't price the tokens for you.
+- An error's message is read from the span's `exception` event, as OpenTelemetry records it. A span without that
+  event shows no message.
+- A span that is still running has no row in `spans` until its end arrives. To see it sooner, use two parts.
+
+## Related
+
+- [Connect an AI agent](/pondra/guides/agents/): the tools an agent gets, and the rights of its token.
+- [Load CSV, JSON and Parquet files](/pondra/guides/load-data/): how spans reach the table from JSON lines and Kafka.

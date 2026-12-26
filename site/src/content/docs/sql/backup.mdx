@@ -205,6 +205,17 @@ RESTORE DATABASE shop_copy FROM 'backups/shop' LOCATION 'restored/shop_copy';
 {"restored":"/…/restored/shop_copy","from":"/…/backups/shop","run":"2026-12-26T04:04:29.831Z","tables":1,"copied":0,"copied_bytes":0,"attached":"shop_copy"}
 ```
 
+## What a copy holds
+
+| Goes with every run | Stays behind |
+|---|---|
+| tables, and dropped ones still kept for `UNDROP`; rows not yet in files; each table's past, for `AT` | the keys nodes sign sessions with: users of a restored database sign in again |
+| views, materialized views, functions, procedures, tasks, sequences, indexes, types, comments | what the database published as Delta and Iceberg: a restored one publishes again |
+| users, roles, grants, sealed secrets, shares and recipients | the pins its branches hold |
+| the workspace's files, as the newest run found them | the databases attached to it: back each one up on its own |
+
+A copy keeps its branches' base files as its own, so it never needs the database it was branched from.
+
 ## Read it in place
 
 `ATTACH 'place' AS name` attaches the copy under a name, and its tables read as those of any database. No new
@@ -347,6 +358,6 @@ and lists the tasks it suspended:
 
 ## Related
 
-- [Backups](/pondra/guides/backups/): the how-to: nightly copies, restores, and what a copy holds.
-- [Past versions](/pondra/guides/past/): `AT`, `UNDROP` and `CLONE`, which undo smaller losses without a copy.
+- [Back up and restore](/pondra/guides/backups/): the how-to: nightly copies, restores, and what a copy holds.
+- [Read and restore the past](/pondra/guides/past/): `AT`, `UNDROP` and `CLONE`, which undo smaller losses without a copy.
 - [pondra backup and restore](/pondra/reference/cli/#pondra-backup-and-pondra-restore): the same from the command line, with no node running.

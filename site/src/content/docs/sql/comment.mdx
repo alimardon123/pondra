@@ -201,7 +201,7 @@ same comment, and a comment follows its object when the object is renamed.
 
 A label is the name people see. Synonyms are other words for the same thing, so that a search for one finds
 the other. `SET (…)` sets them, and `RESET (…)` takes them off. The keys `format`, `unit`, `hierarchy`, `time`
-and `binding`, and a measure's `over_time` and `private`, are set the same way. [Measures](/pondra/guides/measures/#say-what-it-means)
+and `binding`, and a measure's `over_time` and `private`, are set the same way. [Measures](/pondra/sql/measures/#say-what-it-means)
 lists each one and what it does.
 
 ### Labels and synonyms
@@ -545,7 +545,7 @@ datasets:
         ALTER VIEW shelf ADD QUESTION total 'How many units are there?' AS SELECT MEASURE(units) AS units FROM shelf;
 ```
 
-[Read a model in](/pondra/guides/measures/#read-a-model-in) with `pondra.from_ossie`, which returns a row for each
+[Read a model in](/pondra/sql/measures/#read-a-model-in) with `pondra.from_ossie`, which returns a row for each
 thing the model holds, and what became of it.
 
 ## Whole jobs
@@ -619,7 +619,7 @@ A question answers with what was done to it, `added`, `dropped` or `not there`:
 
 ## Related
 
-- [Measures](/pondra/guides/measures/): how a view's measures are named, tagged and asked, in depth.
+- [Define a measure once](/pondra/guides/measures/): how a view's measures are named, tagged and asked, in depth.
 - [System tables](/pondra/sql/system-tables/#every-object): `pondra.objects`, `pondra.parts` and `pondra.tags`, which the examples read, and `pondra.kinds`, which lists the statements each kind takes.
-- [AI agents](/pondra/guides/agents/): what an agent reads from the labels, comments and questions.
-- [Backups](/pondra/guides/backups/): copies of a whole database, with everything on this page in them.
+- [Connect an AI agent](/pondra/guides/agents/): what an agent reads from the labels, comments and questions.
+- [Back up and restore](/pondra/guides/backups/): copies of a whole database, with everything on this page in them.

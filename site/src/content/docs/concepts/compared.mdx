@@ -1,6 +1,6 @@
 ---
-title: Pondra compared
-description: Where Pondra fits next to Spark, Flink, Fluss, DuckDB, Databricks and Snowflake, and where each of them is the better choice.
+title: Compared with other tools
+description: Pondra beside DuckDB, Spark, Flink, Fluss, Databricks and Snowflake, and when each is the better choice.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -8,11 +8,11 @@ import { Aside } from '@astrojs/starlight/components';
 Pondra puts a stream log, a lakehouse and a SQL engine in one binary, to replace Kafka, Flink, Spark
 and a metastore for the common jobs. It is new, and it doesn't replace them all. This page puts it next
 to the tools you may be choosing between, says what each one is, and says where each one is stronger. The numbers are in
-[Performance](/pondra/concepts/performance/).
+[How fast it is](/pondra/concepts/performance/).
 
 ## The short answer
 
-Where Pondra measured ahead of Spark and Flink ([Performance](/pondra/concepts/performance/) has each
+Where Pondra measured ahead of Spark and Flink ([How fast it is](/pondra/concepts/performance/) has each
 number's machine and date):
 
 - **Batch SQL:** TPC-H at scale factor 1 ran about 12 times faster than Spark 4.2 on one machine (4.5 s
@@ -46,12 +46,39 @@ Where it is not there yet:
 
 | | What it is | Pick it over Pondra when | Pick Pondra when |
 |---|---|---|---|
+| **DuckDB** (and Polars, Daft) | An analytical engine in your process | You want an embedded engine with a mature ecosystem, or its own format's speed | You also need ingest, streaming and serving, or more than one machine |
 | **Spark** | A distributed batch and streaming engine, with DataFrame APIs in Python, Scala, Java and R | You need thousands of machines, Scala or Java jobs, hundreds of connectors, or a managed platform | The work is SQL-shaped, one small cluster does it, and you don't want a JVM cluster |
 | **Flink** | A stateful stream processor | You need timers, Top-N by event time, a watermark per partition or very large keyed state | SQL views, windows, joins, deduplication and patterns in rows cover it, and you want no checkpoints and no Kafka underneath |
 | **Fluss** | Streaming storage: a columnar log and primary-key tables, tiered to a lake | You want its proven scale and its Flink integration | You want the same ideas without ZooKeeper, TabletServers and a Flink tiering job |
-| **DuckDB** (and Polars, Daft) | An analytical engine in your process | You want an embedded engine with a mature ecosystem, or its own format's speed | You also need ingest, streaming and serving, or more than one machine |
 | **Databricks** | A managed lakehouse platform | You want a managed platform, Unity Catalog governance, notebooks, ML and AI tools | You want to run it yourself, cheaply, from one binary |
 | **Snowflake** | A managed cloud data warehouse | You want a managed warehouse with mature governance | You want open files in your own bucket, and streaming |
+
+## DuckDB, Polars and Daft
+
+DuckDB is an analytical database that runs inside your process, on one machine. MotherDuck runs it
+as a service. Pondra isn't built on it: its engine is its own, in Rust, over Apache Arrow and DataFusion.
+
+**Where DuckDB is stronger:**
+
+- It is the reference for single-machine SQL, with a mature ecosystem and extensions.
+- It reads Parquet files faster: TPC-H at scale factor 1 in 1.72 s against Pondra's 2.48 s (DuckDB 2.0.1, 4 cores,
+  2026-12-24), and ClickBench's 10 million rows in 9.96 s against 11.03 s (DuckDB 2.0.0, 2026-10-31). On ClickBench it is ahead from its own
+  tables too, 6.50 s against 7.79 s. It loads tables faster as well.
+- It is smaller: its Python package is a 24.9 MB download and 70 MB on disk, against 57.5 MB and 135 MB for Pondra's one
+  program, which holds the server, every protocol and TLS too (Linux, 2026-12-26).
+
+**Where Pondra fits:**
+
+- From memory it is ahead on TPC-H: 0.75 s against 0.89 s for DuckDB 2.0.1's own tables (2026-12-24).
+- It is ahead where the work is in the expressions (ClickBench's regular expression, q29: 1.56 s
+  against DuckDB 2.0.0's 3.05 s), and on a bucket with nothing cached: TPC-H SF1's 22 queries over
+  Parquet files on R2 take 14.1 s, against DuckDB 2.0.0's 15.4 s (2026-11-02), and 4.3 s from Pondra's own tables.
+- It also ingests, streams, serves and spreads a query over machines.
+- It speaks their words. `read_parquet`, `delta_scan`, `CREATE MACRO` and `ASOF JOIN` work as in
+  DuckDB, and `pondra.frame` uses Polars' method names.
+
+DuckDB is also a reader of Pondra's tables: it reads the Delta and Iceberg tables Pondra publishes, and
+attaches Pondra's Iceberg REST catalog.
 
 ## Spark
 
@@ -143,33 +170,6 @@ top-level project in August 2026 and released 1.0 on 2026-09-21. You pair it wit
 Fluss's roadmap moves toward Pondra's design: writes straight to S3 with diskless servers, and no
 ZooKeeper.
 
-## DuckDB, Polars and Daft
-
-DuckDB is an analytical database that runs inside your process, on one machine. MotherDuck runs it
-as a service.
-
-**Where DuckDB is stronger:**
-
-- It is the reference for single-machine SQL, with a mature ecosystem and extensions.
-- It reads Parquet files faster: TPC-H at scale factor 1 in 1.72 s against Pondra's 2.48 s (DuckDB 2.0.1, 4 cores,
-  2026-12-24), and ClickBench's 10 million rows in 9.96 s against 11.03 s (DuckDB 2.0.0, 2026-10-31). On ClickBench it is ahead from its own
-  tables too, 6.50 s against 7.79 s. It loads tables faster as well.
-- It is smaller: its Python package is a 24.9 MB download and 70 MB on disk, against 57.5 MB and 135 MB for Pondra's one
-  program, which holds the server, every protocol and TLS too (Linux, 2026-12-26).
-
-**Where Pondra fits:**
-
-- From memory it is ahead on TPC-H: 0.75 s against 0.89 s for DuckDB 2.0.1's own tables (2026-12-24).
-- It is ahead where the work is in the expressions (ClickBench's regular expression, q29: 1.56 s
-  against DuckDB 2.0.0's 3.05 s), and on a bucket with nothing cached: TPC-H SF1's 22 queries over
-  Parquet files on R2 take 14.1 s, against DuckDB 2.0.0's 15.4 s (2026-11-02), and 4.3 s from Pondra's own tables.
-- It also ingests, streams, serves and spreads a query over machines.
-- It speaks their words. `read_parquet`, `delta_scan`, `CREATE MACRO` and `ASOF JOIN` work as in
-  DuckDB, and `pondra.frame` uses Polars' method names.
-
-DuckDB is also a reader of Pondra's tables: it reads the Delta and Iceberg tables Pondra publishes, and
-attaches Pondra's Iceberg REST catalog.
-
 ## Databricks
 
 Databricks is a managed lakehouse platform: Spark, Delta Lake, Unity Catalog, SQL warehouses, and ML and
@@ -246,16 +246,16 @@ Pondra hasn't been measured against Snowflake.
   changes in natively, are on the roadmap and not built. Debezium events through the Kafka port work.
 - **BI tools and JDBC.** dbt, psql, SQLAlchemy, pgjdbc, psqlODBC and ADBC are tested against the Postgres
   port, and so is Npgsql, the driver in Power BI Desktop's PostgreSQL connector
-  ([dbt and BI tools](/pondra/guides/dbt-and-bi/)).
+  ([BI tools](/pondra/guides/bi-tools/)).
 - **Streaming.** No timers or Top-N by event time, and one watermark per source.
 - **Maturity.** Pondra is new and hasn't run in production for years. Its tests are a start:
   every door fuzzed, a 24-hour run on a real bucket with nodes stopped and killed (nothing lost or written twice), and queries that
   keep their answers when machines of a cluster are killed.
 </Aside>
 
-## Where to read more
+## Related
 
-[Performance](/pondra/concepts/performance/) has every number behind this page.
+[How fast it is](/pondra/concepts/performance/) has every number behind this page.
 [The comparison notes](https://github.com/alimardon123/pondra/blob/main/docs/comparison-spark-flink-fluss.md)
 have the item-by-item comparison with Fluss 1.0, what Fluss, Flink, Spark, Databricks and Snowflake are
 building next, the plan for each gap, and the sources.

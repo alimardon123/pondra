@@ -1,145 +1,121 @@
 ---
-title: Query
-description: Run SQL against a lake from SQL, Python, JavaScript or psql, with parameters, scripts, formats, EXPLAIN and queries spread over nodes.
+title: Query tables
+description: Ask in SQL and get rows, a DataFrame, Arrow or a file.
+setup: |
+  DROP TABLE IF EXISTS orders;
+  DROP TABLE IF EXISTS users;
+  CREATE TABLE orders (id BIGINT, user_id BIGINT, item VARCHAR, qty INT, amount DOUBLE, ts TIMESTAMP);
+  INSERT INTO orders VALUES
+    (1, 1, 'tea', 2, 7.0, TIMESTAMP '2026-09-27 09:00:00'),
+    (2, 2, 'cake', 1, 4.5, TIMESTAMP '2026-09-27 10:30:00'),
+    (3, 1, 'tea', 1, 3.5, TIMESTAMP '2026-09-28 08:15:00'),
+    (4, 3, 'pie', 2, 9.0, TIMESTAMP '2026-09-28 12:00:00');
+  CREATE TABLE users (id BIGINT PRIMARY KEY, name VARCHAR, city VARCHAR);
+  INSERT INTO users VALUES (1, 'ann', 'Tashkent'), (2, 'bob', 'Paris'), (3, 'cy', 'Rome')
+after:
 ---
 
-import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+import Connect from '../../../components/Connect.astro';
 import Ways from '../../../components/Ways.astro';
 
-Pondra's SQL is [Apache DataFusion's](https://datafusion.apache.org/user-guide/sql/index.html): the
-Postgres-style SQL you know, with joins, subqueries, CTEs, window functions and the usual functions,
-plus DuckDB's conveniences (`FROM t`, `SELECT * EXCLUDE (…)`, `GROUP BY ALL`, [and more](#write-it-as-duckdb-does)). Pondra adds its own
-statements (`MERGE`, `ASOF JOIN`, `CREATE MATERIALIZED VIEW`) and functions, which the other guides cover.
+A query reads tables, views and files, and gives back the rows it finds. You write the SQL once. Each client
+then chooses the form of the answer: rows, a DataFrame, Arrow or a file.
 
-Here is some data for the examples:
+**When to use it:** a program, a notebook or a dashboard needs an answer from the lake.
 
-```sql
--- Orders, one row per item bought
-CREATE TABLE orders (
-  id      BIGINT,
-  user_id BIGINT,
-  item    VARCHAR,
-  qty     INT,
-  amount  DOUBLE,
-  ts      TIMESTAMP
-);
+| You want | Use |
+|---|---|
+| an answer written in SQL | [Ask](#ask) |
+| SQL with the shortcuts DuckDB users write | [Short forms](#short-forms) |
+| the same query with a value filled in at run time | [Parameters](#parameters) |
+| the rows as a list, a DataFrame, Arrow or a file | [Get the answer your way](#get-the-answer-your-way) |
+| the same answer again without a second computation | [Ask again quickly](#ask-again-quickly) |
 
-INSERT INTO orders VALUES
-  (1, 1, 'tea',  2, 7.0, TIMESTAMP '2026-09-27 09:00:00'),
-  (2, 2, 'cake', 1, 4.5, TIMESTAMP '2026-09-27 10:30:00'),
-  (3, 1, 'tea',  1, 3.5, TIMESTAMP '2026-09-28 08:15:00'),
-  (4, 3, 'pie',  2, 9.0, TIMESTAMP '2026-09-28 12:00:00');
-
--- Users, keyed by id
-CREATE TABLE users (
-  id   BIGINT PRIMARY KEY,
-  name VARCHAR,
-  city VARCHAR
-);
-
-INSERT INTO users VALUES
-  (1, 'ann', 'Tashkent'),
-  (2, 'bob', 'Paris'),
-  (3, 'cy', 'Rome');
-```
-
-## Run a query
-
-<Tabs syncKey="lang">
-  <TabItem label="SQL">
-    ```sql
-    -- Items sold, and what they earned
-    SELECT item, sum(qty) AS items, sum(amount) AS total
-    FROM orders
-    GROUP BY item
-    ORDER BY total DESC;
-    ```
-  </TabItem>
-  <TabItem label="Python">
-    ```python
-    import pondra
-
-    # Connect to the node on this machine
-    db = pondra.connect("http://localhost:8080")
-
-    # Items sold, in name order
-    print(
-        db.sql("""
-        SELECT item, sum(qty) AS items
-        FROM orders
-        GROUP BY item
-        ORDER BY item
-        """).rows()
-    )
-    ```
-  </TabItem>
-  <TabItem label="JavaScript">
-    ```js
-    import { connect } from "pondra";
-
-    // Connect to the node on this machine
-    const db = connect("http://localhost:8080");
-
-    // Items sold, in name order
-    console.log(
-      await db.sql(`
-        SELECT item, sum(qty) AS items
-        FROM orders
-        GROUP BY item
-        ORDER BY item
-      `)
-    );
-    ```
-  </TabItem>
-  <TabItem label="psql">
-    ```bash
-    # Items sold, through psql
-    psql -h localhost -p 5432 \
-      -c "SELECT item, sum(qty) AS items FROM orders GROUP BY item ORDER BY item"
-    ```
-  </TabItem>
-</Tabs>
-
-`psql` needs the Postgres port (`pondra serve --pg 0.0.0.0:5432`); so do psycopg, SQLAlchemy and
-other Postgres clients.
-
-## Write it as DuckDB does
-
-Pondra takes the SQL DuckDB users write, and answers it as DuckDB does. It works the same in a
-view, over Postgres and on a query spread over several nodes:
+The examples start from two tables: the orders people placed, and the users who placed them. Each table is
+shown as it is before the examples run.
 
 ```sql
--- Pivot the amounts, one column per item
-PIVOT orders ON item USING sum(amount) GROUP BY user_id;
-
--- Unpivot the qty and amount columns into rows
-UNPIVOT (SELECT id, qty, amount FROM orders) ON qty, amount INTO NAME field VALUE value;
-
--- Smallest of each column, and the item with the biggest amount
-SELECT min(COLUMNS('qty|amount')), max_by(item, amount) AS biggest
-FROM orders;
-
--- Lists built from the quantities
-SELECT id,
-  [q * 2 FOR q IN [qty, qty + 1] IF q > 2] AS doubled,
-  list_transform([qty], x -> x + 1) AS plus
-FROM orders;
-
--- Twice the amount, kept when above ten
-SELECT amount * 2 AS twice FROM orders WHERE twice > 10;
-
--- Summary of every column
-SUMMARIZE orders;
-
--- Count about half the rows, at random
-SELECT count(*) FROM orders USING SAMPLE 50%;
+-- Every order, in id order
+SELECT * FROM orders ORDER BY id;
 ```
 
-`SELECT *` can leave columns out and rename others in one go, and `ORDER BY ALL` sorts by every column:
+```text
++----+---------+------+-----+--------+---------------------+
+| id | user_id | item | qty | amount | ts                  |
++----+---------+------+-----+--------+---------------------+
+| 1  | 1       | tea  | 2   | 7.0    | 2026-09-27T09:00:00 |
+| 2  | 2       | cake | 1   | 4.5    | 2026-09-27T10:30:00 |
+| 3  | 1       | tea  | 1   | 3.5    | 2026-09-28T08:15:00 |
+| 4  | 3       | pie  | 2   | 9.0    | 2026-09-28T12:00:00 |
++----+---------+------+-----+--------+---------------------+
+```
 
-<Ways ours sql={`SELECT * EXCLUDE (ts) RENAME (amount AS total)
+```sql
+-- Every user, in id order
+SELECT * FROM users ORDER BY id;
+```
+
+```text
++----+------+----------+
+| id | name | city     |
++----+------+----------+
+| 1  | ann  | Tashkent |
+| 2  | bob  | Paris    |
+| 3  | cy   | Rome     |
++----+------+----------+
+```
+
+<Connect />
+
+## Ask
+
+Write the query as you would in any SQL database. Pondra answers with the rows, and each client shows them in its
+own way. The example sums the items sold, and what they earned, by item:
+
+<Ways sql={`-- Items sold, and what they earned
+SELECT item, sum(qty) AS items, sum(amount) AS total
 FROM orders
-ORDER BY ALL;`} />
+GROUP BY item
+ORDER BY total DESC`} />
+
+```text
++------+-------+-------+
+| item | items | total |
++------+-------+-------+
+| tea  | 3     | 10.5  |
+| pie  | 2     | 9.0   |
+| cake | 1     | 4.5   |
++------+-------+-------+
+```
+
+A statement that is not a query, such as `CREATE` or `INSERT`, runs at once and reports its outcome. The
+[change rows](/pondra/guides/change-rows/) guide shows the writes.
+
+## Short forms
+
+Pondra reads the SQL that DuckDB users write, and answers it as DuckDB does. `FROM` can come first, so `FROM orders`
+alone reads every column. A clause can follow it directly:
+
+<Ways ours sql={`-- Orders of more than one item, in id order
+FROM orders
+WHERE qty > 1
+ORDER BY id`} />
+
+```text
++----+---------+------+-----+--------+---------------------+
+| id | user_id | item | qty | amount | ts                  |
++----+---------+------+-----+--------+---------------------+
+| 1  | 1       | tea  | 2   | 7.0    | 2026-09-27T09:00:00 |
+| 4  | 3       | pie  | 2   | 9.0    | 2026-09-28T12:00:00 |
++----+---------+------+-----+--------+---------------------+
+```
+
+`SELECT *` can leave columns out and rename others in one go. `ORDER BY ALL` sorts by every column, from the left:
+
+<Ways ours sql={`-- Without the time, with the amount called total
+SELECT * EXCLUDE (ts) RENAME (amount AS total)
+FROM orders
+ORDER BY ALL`} />
 
 ```text
 +----+---------+------+-----+-------+
@@ -152,104 +128,31 @@ ORDER BY ALL;`} />
 +----+---------+------+-----+-------+
 ```
 
-The standard's `PIVOT (… FOR … IN (…))` and `UNPIVOT (… FOR … IN (…))` work too, and so do
-`FETCH FIRST n ROWS ONLY`, `TABLESAMPLE`, `LAMBDA x: …`, `arg_max`, `arg_min`, `min_by`, `list()`,
-`string_split`, `json_extract` and `json_extract_string`, `strftime`, `strptime`, `epoch`, `regexp_extract`,
-`date_diff('day', a, b)` (and Snowflake's `DATEDIFF(day, a, b)` and `DATEADD(day, 7, ts)`), `({'a': 1}).a`, and DuckDB's
-`ASOF JOIN … ON a.k = b.k AND a.t >= b.t` (only matched rows; `ASOF LEFT JOIN` keeps the rest).
-
-<Aside type="caution">
-A `PIVOT` without `IN (…)` finds its values with a query of its own when it runs; name them with `IN
-('a', 'b')` in a view whose values may change. `PIVOT` takes one column `ON`, and `FETCH` takes no
-`PERCENT` or `WITH TIES`.
-</Aside>
-
-## What a query sees
-
-A query reads the lake's Parquet files and the newest rows, which have not become Parquet yet, as one
-snapshot: everything committed up to one moment, never half of a commit. A SQL write is in the answer
-as soon as its statement returns, on the node that took it, and other nodes see it a few
-milliseconds later ([freshness and guarantees](/pondra/concepts/freshness-and-guarantees/)). So
-there is nothing to refresh, and no difference between "old" and "new" rows.
-
-Tables join across schemas and attached lakes as one query, keyed tables included:
-
-<Ways sql={`SELECT u.name, o.item, o.amount,
-       rank() OVER (PARTITION BY u.name ORDER BY o.amount DESC) AS rank
-FROM orders o
-JOIN users u ON u.id = o.user_id
-ORDER BY u.name, rank;`} />
-
-```text
-+------+------+--------+------+
-| name | item | amount | rank |
-+------+------+--------+------+
-| ann  | tea  | 7.0    | 1    |
-| ann  | tea  | 3.5    | 2    |
-| bob  | cake | 4.5    | 1    |
-| cy   | pie  | 9.0    | 1    |
-+------+------+--------+------+
-```
-
-`FROM orders` alone means `SELECT * FROM orders`, and `FROM orders SELECT item, qty` picks columns.
-A clause after the `FROM` works the same way, so `FROM orders WHERE qty > 1 ORDER BY id` is
-`SELECT * FROM orders WHERE qty > 1 ORDER BY id`:
-
-<Ways ours sql={`FROM orders
-WHERE qty > 1
-ORDER BY id;`} />
+[SELECT](/pondra/sql/select/) has the rest, such as `GROUP BY ALL`, `COLUMNS()` and `USING SAMPLE`. [PIVOT](/pondra/sql/pivot/)
+turns a column's values into columns.
 
 ## Parameters
 
-Write `$name` in the SQL and pass the values separately. The node binds each value; it is never pasted
-into the text, so a value can't change the statement.
+Write `$name` where a value goes, and pass the value beside the query. The node binds the value to the query, so
+a value can't change the statement itself.
 
-<Tabs syncKey="lang">
-  <TabItem label="Python">
-    ```python
-    # The query, with $min left for the node to bind
-    query = """
-    SELECT item, sum(qty) AS n
-    FROM orders
-    WHERE amount >= $min
-    GROUP BY item
-    ORDER BY item
-    """
+```python
+import pondra
 
-    # Only the orders of at least 4, summed by item
-    print(db.sql(query, min=4).rows())
-    ```
-  </TabItem>
-  <TabItem label="JavaScript">
-    ```js
-    import { connect } from "pondra";
+db = pondra.connect("http://localhost:8080")
 
-    // Connect to the node on this machine
-    const db = connect("http://localhost:8080");
+# The query, with $min left for the node to fill in
+query = """
+SELECT item, sum(qty) AS n
+FROM orders
+WHERE amount >= $min
+GROUP BY item
+ORDER BY item
+"""
 
-    // The query, with $min left for the node to bind
-    const query = `
-      SELECT item, sum(qty) AS n
-      FROM orders
-      WHERE amount >= $min
-      GROUP BY item
-      ORDER BY item
-    `;
-
-    // Only the orders of at least 4, summed by item
-    console.log(await db.sql(query, { min: 4 }));
-    ```
-  </TabItem>
-  <TabItem label="CLI">
-    ```bash
-    curl -s -X POST http://localhost:8080/sql -H 'content-type: application/json' \
-      -d '{"sql": "SELECT item, sum(qty) AS n FROM orders WHERE amount >= $min'\
-    ' GROUP BY item ORDER BY item", "params": {"min": 4}}'
-    ```
-  </TabItem>
-</Tabs>
-
-Each gives the same three rows, in its own format. Python's:
+# Only the orders of at least 4, counted by item
+db.sql(query, min=4).show()
+```
 
 ```text
 +------+---+
@@ -261,90 +164,31 @@ Each gives the same three rows, in its own format. Python's:
 +------+---+
 ```
 
-In Python, keyword arguments that name a frame or a pandas, Polars or Arrow table are that data in the
-SQL (`{name}`); every other keyword is a `$name` parameter. Over psql, drivers use their own `$1`
-placeholders.
+In JavaScript, `await db.sql(query, { min: 4 })` runs the same query and gives the same rows.
 
-## Run a script
+Over HTTP, send the SQL with its values as JSON: `{"sql": "…", "params": {…}}`. In Python, a keyword argument that
+names a frame, or pandas, Polars or Arrow data, is a table in the SQL. Every other keyword is a `$name` value.
+[Python's queries](/pondra/reference/python/#queries) has the details.
 
-`POST /sql` takes several statements, runs them in order, and answers with the last one's rows or
-outcome. The same goes for a `.sql` file, with `$name` parameters filled from the arguments:
+## Get the answer your way
 
-<Tabs syncKey="lang">
-  <TabItem label="Python">
-    ```python
-    # A view of each day's total, then the days over $min
-    script = """
-    CREATE OR REPLACE VIEW day_totals AS
-      SELECT date_trunc('day', ts) AS day, sum(amount) AS total
-      FROM orders
-      GROUP BY 1;
-
-    SELECT *
-    FROM day_totals
-    WHERE total >= $min
-    ORDER BY day;
-    """
-
-    # Run the script, with $min set to 12
-    print(db.run(script, min=12).rows())
-    ```
-
-    ```text
-    [{'day': datetime.datetime(2026, 9, 28, 0, 0), 'total': 12.5}]
-    ```
-  </TabItem>
-  <TabItem label="CLI">
-    ```bash
-    # The script, in a file
-    cat > daily.sql <<'SQL'
-    CREATE OR REPLACE VIEW day_totals AS
-      SELECT date_trunc('day', ts) AS day, sum(amount) AS total
-      FROM orders
-      GROUP BY 1;
-
-    SELECT *
-    FROM day_totals
-    WHERE total >= $min
-    ORDER BY day;
-    SQL
-
-    # Run the file, with $min set to 12
-    pondra run daily.sql --url http://localhost:8080 --min 12
-    ```
-
-    ```text
-    +---------------------+-------+
-    | day                 | total |
-    +---------------------+-------+
-    | 2026-09-28T00:00:00 | 12.5  |
-    +---------------------+-------+
-    ```
-  </TabItem>
-</Tabs>
-
-`db.run` also takes the name of a `.sql` file, and in JavaScript `db.run("daily.sql", { min: 12 })` does
-the same. `pondra run daily.sql lake --min 12` starts a node on the lake for the run instead; give a
-lake or `--url`, not both. The [shell page](/pondra/start/shell/) has its options.
-
-## Get the answer as rows, a DataFrame or Arrow
-
-`db.sql(...)` in Python gives a lazy frame: it runs when you ask for the rows.
+In Python, `db.sql` gives a frame, which runs when you ask for its rows. Until then, the query costs nothing. One
+frame gives the rows as a list, as a text table, or as a DataFrame or Arrow table:
 
 ```python
+import pondra
+
+db = pondra.connect("http://localhost:8080")
+
 # A frame of the orders, not yet read
 frame = db.sql("SELECT id, item, amount FROM orders ORDER BY id")
 
-# The first two rows, as a list of dicts
+# The first two rows, as a list of dicts, then as a text table
 print(frame.rows()[:2])
-
-# A text table
 frame.show()
 
-# The same rows, as each library's table
-frame.to_pandas()     # a pandas DataFrame (needs pyarrow)
-frame.to_polars()     # a Polars DataFrame
-frame.to_arrow()      # a pyarrow Table
+# The same rows as a pandas DataFrame, a Polars DataFrame and an Arrow table
+print(len(frame.to_pandas()), frame.to_polars().height, frame.to_arrow().num_rows)
 ```
 
 ```text
@@ -357,49 +201,27 @@ frame.to_arrow()      # a pyarrow Table
 | 3  | tea  | 3.5    |
 | 4  | pie  | 9.0    |
 +----+------+--------+
+4 4 4
 ```
 
-Over HTTP, `format` picks the answer's shape: `json` (the default: an array of row objects, with
-nulls left out), `table` (text, as the shell prints it), or `arrow` (an Arrow IPC stream, which
-pyarrow, Polars and DuckDB read directly). The [HTTP API](/pondra/reference/http/#run-sql) lists the rest, files to
-download among them.
+Over HTTP, `format` picks the shape of the answer. The default is `json`, an array of row objects. `table` is a text
+table, as the shell prints it. `arrow` is an Arrow stream that pyarrow, Polars and DuckDB read directly. `csv`,
+`parquet` and `xlsx` send a file to save. The [HTTP requests](/pondra/reference/http-requests/#choose-the-form-of-the-answer)
+page lists every form.
+
+## Ask again quickly
+
+A node keeps a query's answer until a commit changes one of the tables the query reads. A dashboard that asks
+the same thing every second costs one computation per change. A query that asks for the time or for randomness
+(`now()`, `random()`), reads a file outside the lake, calls a Python function or reads a temporary table is never
+kept. A transaction uses kept answers while it has only read. Once it writes, or runs at `REPEATABLE READ`, it
+reads for itself.
+
+If a slightly old answer will do, say how old it may be with `stale_ms`. A kept answer up to that many
+milliseconds old is sent, even after newer commits:
 
 ```bash
-# The first two rows, as a text table
-curl -s -X POST "http://localhost:8080/sql?format=table" \
-  -d "SELECT item, qty FROM orders ORDER BY id LIMIT 2"
-
-# The rows as Arrow, read and printed by Python
-curl -s -X POST "http://localhost:8080/sql?format=arrow" \
-  -d "SELECT item, qty FROM orders ORDER BY id" \
-  | python3 -c "
-import sys, pyarrow.ipc as ipc
-print(ipc.open_stream(sys.stdin.buffer).read_all().to_pydict())"
-```
-
-```text
-+------+-----+
-| item | qty |
-+------+-----+
-| tea  | 2   |
-| cake | 1   |
-+------+-----+
-{'item': ['tea', 'cake', 'tea', 'pie'], 'qty': [2, 1, 1, 2]}
-```
-
-## Repeated queries
-
-A node remembers a query's answer until the next commit to the tables it reads, so a dashboard that asks
-the same thing every second costs one computation per change. Queries that ask for the time or randomness
-(`now()`, `random()`), read files outside the lake, call a Python function, or read a temporary table are
-never remembered. A transaction takes remembered answers while it has only read. Once it writes, or
-under `REPEATABLE READ`, it reads for itself.
-
-If a slightly old answer is fine, say how old with `stale_ms`, and a cached answer up to that many
-milliseconds old is returned even after newer commits:
-
-```bash
-# The same count, with stale_ms set
+# The same count, and an answer up to five seconds old is fine
 curl -s -X POST "http://localhost:8080/sql?stale_ms=5000" \
   -d "SELECT count(*) AS n FROM orders"
 ```
@@ -408,82 +230,49 @@ curl -s -X POST "http://localhost:8080/sql?stale_ms=5000" \
 [{"n":4}]
 ```
 
-## Explain a query
+## What a query sees
 
-`EXPLAIN` shows the plan as it will run, with the rows the planner expects from each step
-(`expected_rows`). `EXPLAIN ANALYZE` runs the query and adds the rows each step really gave
-(`output_rows`) and what it cost, so a step whose rows are far from what was expected stands out:
+A query reads the lake's files and its newest rows as one snapshot: everything committed up to one moment, and
+never half of a commit. A write is in the answer as soon as its statement returns, on the node that took it. The
+other nodes see it a few milliseconds later. [Freshness and guarantees](/pondra/concepts/freshness-and-guarantees/)
+has the numbers.
 
-```python
-# Print each part of the plan
-for row in db.sql("EXPLAIN SELECT item, sum(qty) FROM orders GROUP BY item").rows():
-    print(row["plan_type"])
-    print(row["plan"])
-```
+A query can join tables from several schemas and attached lakes, keyed tables included. This one names each
+order's user, and ranks each user's orders by amount:
 
-```text
-logical_plan
-Aggregate: groupBy=[[orders.item]], aggr=[[sum(CAST(orders.qty AS Int64))]]
-  TableScan: orders projection=[item, qty]
-physical_plan
-AggregateExec: mode=FinalPartitioned, gby=[item@0 as item], aggr=[sum(orders.qty)], expected_rows=3
-  RepartitionExec: partitioning=Hash([item@0], 4), input_partitions=1, expected_rows=3
-    AggregateExec: mode=Partial, gby=[item@0 as item], aggr=[sum(orders.qty)], expected_rows=3
-      DataSourceExec: partitions=1, partition_sizes=[1], expected_rows=4
-```
-
-On a cluster, `EXPLAIN ANALYZE` of a query that runs across the nodes runs it across them too. Its first row
-(`Plan with Metrics`) is what this node did with the others' results; then one row for each step on each member
-(`step 0, member 1`), with what each exchange brought it from each member (`rows_from_2`, `bytes_from_2`,
-`wait_from_2`: the time it waited for them).
-
-Every statement is kept in `pondra.history`, with its plan when it was slow: see [Observability](/pondra/guides/observability/).
-
-Queries also teach the planner. A query of 100 ms or more notes each filter on a table that kept far more or far fewer of its
-rows than the planner expected, such as two conditions that go together (every Paris customer is in
-France). `pondra.learned` lists what the lake has learned so, each as last seen:
-
-```sql
--- The learned numbers: expected against actual
-SELECT object, about, expected, actual, runs
-FROM pondra.learned;
-```
-
-A node started with `PONDRA_LEARN=on` also plans with them: the next time a query filters that table
-the same way, it counts the share the run measured instead of its estimate, so a join starts from the
-customers that are really few. Every node of a query spread over several plans with the facts the
-first node planned with. Now and then a query that uses them is planned without them once more, and
-timed: if it runs slower with them twice in a row, they are set aside for it. A query asked again with
-another comment is the same query. It is off by default because on TPC-H and TPC-DS it made no query
-faster.
-
-## Queries across several nodes
-
-With several nodes on one lake, a query over a big table runs on all of them: each node reads its share
-of the files, and the coordinator collects the answers. You don't ask for it. The node that receives the
-query first compares what spreading would move over the network with the time the query takes on one
-node, and spreads it only when that pays. `?spread=1` spreads a query anyway and `?spread=0` keeps it on
-one node:
-
-```bash
-# The same count, on one node and not spread
-curl -s -X POST "http://localhost:8080/sql?spread=0" \
-  -d "SELECT count(*) AS n FROM orders"
-```
+<Ways sql={`-- Each order with its user's name, and the rank of each order for that user
+SELECT u.name, o.item, o.amount,
+  rank() OVER (PARTITION BY u.name ORDER BY o.amount DESC) AS rank
+FROM orders o
+JOIN users u ON u.id = o.user_id
+ORDER BY u.name, rank`} />
 
 ```text
-[{"n":4}]
++------+------+--------+------+
+| name | item | amount | rank |
++------+------+--------+------+
+| ann  | tea  | 7.0    | 1    |
+| ann  | tea  | 3.5    | 2    |
+| bob  | cake | 4.5    | 1    |
+| cy   | pie  | 9.0    | 1    |
++------+------+--------+------+
 ```
 
-Answers are the same on one node and on many, and a sum over `DOUBLE` comes out the same whatever
-order its rows arrive in. Queries that need more memory than `--memory-gb` allows (72% of the
-machine's by default, the node's caches included) spill to disk. A window over whole partitions of a table (`avg(x) OVER (PARTITION BY k)`,
-`count(*) OVER ()`) holds no rows at all: it is answered as a `GROUP BY` joined back to the table read again.
-[Clusters](/pondra/guides/clusters/) covers running several nodes.
+[Query files and other lakes](/pondra/guides/files-and-other-lakes/) joins tables that live outside this lake. A query
+over a big table can also run on every node of a cluster: see [Big queries use every node](/pondra/guides/clusters/#when-a-query-uses-them-all).
 
-<Aside type="caution">
-Spreading has been tested with several nodes on one machine, where every answer equals a single node's.
-Across a real network the gain depends on the link between the nodes, which is why the check above
-exists. Two shapes still run on one node: a `LIMIT` inside a subquery over sliced data, and
-order-preserving shuffles.
-</Aside>
+## Good to know
+
+- A query's rows come in no set order. Add an `ORDER BY` to any query whose rows you show or read in turn.
+- A `$name` with no value is refused before the query runs: `no value for $min`. Give it a value, or declare it
+  with `DECLARE $min = …`, as [scripts](/pondra/guides/scripts/) do.
+- Postgres clients read the same SQL, once the node has its Postgres port (`pondra serve --pg 0.0.0.0:5432`). They
+  send their values as `$1`, `$2` and so on. [The Postgres protocol](/pondra/reference/postgres/) lists what works.
+
+## Related
+
+- [SELECT](/pondra/sql/select/): every clause a query takes, and each DuckDB form.
+- [Script in SQL](/pondra/guides/scripts/): several statements in order, with values from the ones before.
+- [See why a query is slow](/pondra/guides/slow-queries/): the plan of a query, and how to read the numbers in it.
+- [Python's queries](/pondra/reference/python/#queries) and [JavaScript's queries](/pondra/reference/javascript/#queries):
+  every method a client has for asking.

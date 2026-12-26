@@ -28,10 +28,11 @@ pub static HOSTED: crate::registry::BuiltIn = crate::registry::BuiltIn {
             b.folder = Some(crate::folders::folder);
             b.spill = Some(crate::folders::spill);
             b.file_url = Some(crate::folders::file_url);
+            b.streamed = Some(streamed);
         }
         b.share = Some(crate::budget::share);
         b.answered = Some(crate::budget::answered);
-        b.reader = Some(|s| Arc::new(crate::bridge::Bridge(s)) as Arc<dyn object_store_df::ObjectStore>);
+        b.reader = Some(|s| Arc::new(crate::bridge::Bridge::lakes(s)) as Arc<dyn object_store_df::ObjectStore>);
         r.section_mut::<crate::calls::Dials>().native = Some(crate::dial::native); // (HTTP between nodes, or a page's)
         r.section_mut::<crate::calls::Dials>().joined = Some(crate::dial::joined); // (a joined page's, to its node)
         r.section_mut::<crate::calls::Dials>().who = Some(crate::format::headers); // (who calls: ADR-039)
@@ -48,6 +49,18 @@ pub static HOSTED: crate::registry::BuiltIn = crate::registry::BuiltIn {
         metrics.add(&TURNS_MOST);
     },
 };
+
+/// `buckets::streamed` on a machine: a file a megabyte a call.
+#[cfg(feature = "doors")]
+fn streamed(got: object_store_df::GetResult) -> crate::buckets::Pieces {
+    use futures::{StreamExt, TryStreamExt};
+    match got.payload {
+        object_store_df::GetResultPayload::File(file, _) => crate::folders::pieces(file, got.range, crate::folders::STEP)
+            .map_err(|e| object_store_df::Error::Generic { store: "file", source: Box::new(e) })
+            .boxed(),
+        _ => got.into_stream(),
+    }
+}
 
 /// Each bucket's and branch base's turns (`budget::turns`): the process's, as the budget is.
 fn turns(most: bool) -> Vec<crate::node_metrics::Sample> {
@@ -85,13 +98,19 @@ fn bucket(at: &At, params: Option<&BTreeMap<String, String>>) -> Result<Store> {
     if params.is_none() {
         crate::ext::has_keys(at.root)?;
     }
+    let (nobody, region) = (crate::own_keys::none(at.scheme), crate::own_keys::region(at.bucket)); // (`own_keys::look`, as the node started)
     Ok(match (params, at.scheme) {
         #[cfg(all(feature = "doors", any(test, feature = "sim")))]
         (None, "sim") => crate::sim::store::open(at)?, // (the sim's members' one bucket, each through its own faults)
         (Some(_), _) => crate::ext::build(&url::Url::parse(at.root)?, params, crate::ext::For::Lake(crate::net::StoreConnector(Arc::new(turns()))))?,
-        (None, "s3") => Arc::new(crate::store::with_kms(AmazonS3Builder::from_env(), crate::store::sse_kms_from_env()).with_bucket_name(at.bucket).with_allow_http(true).with_config(AmazonS3ConfigKey::Client(idle), after).with_http_connector(turns()).build()?),
-        (None, "gs") => Arc::new(GoogleCloudStorageBuilder::from_env().with_bucket_name(at.bucket).with_config(GoogleConfigKey::Client(idle), after).with_http_connector(turns()).build()?),
-        (None, _) => Arc::new(MicrosoftAzureBuilder::from_env().with_url(at.root).with_config(AzureConfigKey::Client(idle), after).with_http_connector(turns()).build()?),
+        (None, "s3") => {
+            let b = crate::store::with_kms(AmazonS3Builder::from_env(), crate::store::sse_kms_from_env()).with_bucket_name(at.bucket).with_allow_http(true).with_config(AmazonS3ConfigKey::Client(idle), after);
+            let b = match region { Some(r) => b.with_region(r), None => b };
+            let b = if nobody { b.with_skip_signature(true) } else { b };
+            Arc::new(b.with_http_connector(turns()).build()?)
+        }
+        (None, "gs") => Arc::new(if nobody { GoogleCloudStorageBuilder::from_env().with_skip_signature(true) } else { GoogleCloudStorageBuilder::from_env() }.with_bucket_name(at.bucket).with_config(GoogleConfigKey::Client(idle), after).with_http_connector(turns()).build()?),
+        (None, _) => Arc::new(if nobody { MicrosoftAzureBuilder::from_env().with_skip_signature(true) } else { MicrosoftAzureBuilder::from_env() }.with_url(at.root).with_config(AzureConfigKey::Client(idle), after).with_http_connector(turns()).build()?),
     })
 }
 
