@@ -110,8 +110,8 @@ pub fn unread(s: &Statement) -> Result<()> {
 fn made(c: &ast::CreateTable) -> Result<()> {
     let ast::CreateTable {
         // (read: the columns and their constraints, the options, the query, and those that `write::parse` refuses itself)
-        or_replace, temporary, external: _, global: _, if_not_exists: _, name, columns, constraints: _, hive_formats: _, table_options: _, file_format: _, location: _, query: _,
-        like: _, clone, version: _, on_commit: _, partition_by: _, cluster_by: _,
+        or_replace, temporary, external: _, global, if_not_exists: _, name, columns, constraints: _, hive_formats: _, table_options: _, file_format: _, location: _, query: _,
+        like: _, clone, version, on_commit: _, partition_by: _, cluster_by: _,
         // (what a table here is anyway)
         transient: _, strict: _, without_rowid: _,
         // (read by a dialect that no door parses with)
@@ -123,9 +123,9 @@ fn made(c: &ast::CreateTable) -> Result<()> {
     let whole = "one table holds all the rows, and PARTITION BY (column) or CLUSTER BY (column) puts those of a value together";
     if let Some(from) = clone {
         // (`CREATE TABLE [IF NOT EXISTS] c [SHALLOW] CLONE t` is read ahead of this tree (`core_statements::clone_table`): what comes here says a word more,
-        // and the table made of it had neither columns nor rows, in place of the one that OR REPLACE names)
+        // and the table made of it had neither columns nor rows, in place of the one that OR REPLACE names. TRANSIENT alone changes nothing)
         let (replace, temp) = (if *or_replace { " OR REPLACE" } else { "" }, if *temporary { " TEMP" } else { "" });
-        return Err(no(format!("CREATE TABLE {name} CLONE {from} takes no other word but IF NOT EXISTS: write CREATE{replace}{temp} TABLE {name} AS SELECT * FROM {from}, or DROP TABLE {name} first")));
+        ensure!(!or_replace && !temporary && global.is_none() && version.is_none() && columns.is_empty(), no(format!("CREATE TABLE {name} CLONE {from} takes no other word but TRANSIENT and IF NOT EXISTS: write CREATE{replace}{temp} TABLE {name} AS SELECT * FROM {from}, or DROP TABLE {name} first")));
     }
     ensure!(inherits.is_none(), no(format!("CREATE TABLE {name} … INHERITS: no table inherits another's columns or rows; write the columns, or CREATE TABLE {name} LIKE parent")));
     ensure!(partition_of.is_none() && for_values.is_none(), no(format!("CREATE TABLE {name} PARTITION OF …: a partition isn't a table of its own here; {whole}")));
@@ -299,8 +299,8 @@ mod tests {
             ("CREATE TABLE t (a INT) INHERITS (p)", "CREATE TABLE t LIKE parent"),
             ("CREATE OR REPLACE TABLE t CLONE p", "write CREATE OR REPLACE TABLE t AS SELECT * FROM p, or DROP TABLE t first"),
             ("CREATE TEMP TABLE t CLONE s.p", "write CREATE TEMP TABLE t AS SELECT * FROM s.p"),
-            ("CREATE TRANSIENT TABLE t CLONE p", "takes no other word but IF NOT EXISTS"),
-            ("CREATE LOCAL TABLE t CLONE p", "takes no other word but IF NOT EXISTS"),
+            ("CREATE OR REPLACE TRANSIENT TABLE t CLONE p", "takes no other word but TRANSIENT and IF NOT EXISTS"),
+            ("CREATE LOCAL TABLE t CLONE p", "takes no other word but TRANSIENT and IF NOT EXISTS"),
             ("CREATE SCHEMA s CLONE p", "WITH (schemas = (p))"),
             ("CREATE TABLE t PARTITION OF p FOR VALUES FROM (1) TO (9)", "a partition isn't a table of its own here"),
             ("CREATE TABLE t PARTITION OF p DEFAULT", "a partition isn't a table of its own here"),

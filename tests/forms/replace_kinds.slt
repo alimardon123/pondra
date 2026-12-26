@@ -103,6 +103,19 @@ CREATE OR REPLACE TABLE rk_kept CLONE rk_from
 statement error 0A000 write CREATE TEMP TABLE rk_temp AS SELECT * FROM rk_from
 CREATE TEMP TABLE rk_temp CLONE rk_from
 
+# (TRANSIENT, Snowflake's, changes nothing: it made a table with no column and no row)
+statement ok
+CREATE TRANSIENT TABLE rk_transient CLONE rk_from
+
+statement ok
+CREATE TRANSIENT TABLE IF NOT EXISTS rk_transient CLONE rk_kept
+
+query IT
+SELECT id, s FROM rk_transient ORDER BY id
+----
+1 a
+2 b
+
 statement error 0A000 a schema isn't cloned by itself
 CREATE SCHEMA rk_schema CLONE public
 
