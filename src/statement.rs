@@ -1055,6 +1055,11 @@ impl Lookup {
 /// table's rows of the key (a filter of typed values, never text) are combined as every read combines them, on one thread.
 /// Its columns as `SELECT *` shows them. No rows: no such key.
 pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, who: &crate::auth::Principal) -> Result<Vec<RecordBatch>> {
+    crate::query::again(|| key_row_once(lake, name, key, who)).await
+}
+
+/// `key_row`, refused (40001) where the table is replaced as it is read.
+async fn key_row_once(lake: &crate::store::Lake, name: &str, key: &str, who: &crate::auth::Principal) -> Result<Vec<RecordBatch>> {
     use datafusion::prelude::{lit, Expr};
     let scope = &who.scope;
     crate::rights::may_via(who, crate::rights::Action::SelectAll, crate::rights::Object::Table(name), crate::rights::Via::Sql)?; // (a user's: the whole row. One row, an answer MAX_ROWS never cuts: asked as SQL, `rights::uncut`)
@@ -1080,7 +1085,7 @@ pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, who: &cra
     }
     let on = meta.key.iter().zip(crate::serve::typed(&meta, &parts)?).map(|(c, v)| Expr::Column(datafusion::common::Column::from_name(c)).eq(lit(v))).reduce(Expr::and).expect("(a key has a column)");
     let ctx = lake.session_with(1);
-    ctx.register_table("__key", crate::query::raw(lake, &ctx, name, &meta, None, scope).await?.filter(on)?.into_view())?;
+    ctx.register_table("__key", crate::query::raw(lake, &ctx, name, &meta, None, false, scope).await?.filter(on)?.into_view())?;
     let named = |c: &str| datafusion::sql::sqlparser::ast::Ident::with_quote('"', c).to_string();
     let sql = match meta.merge.is_empty() {
         // Upsert table: the newest version of the key wins (no window over the whole table).
