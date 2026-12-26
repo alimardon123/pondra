@@ -19,7 +19,8 @@ pub(crate) fn record_key(n: u64) -> String { format!("dp/{n:010}") }
 /// A plan that waits for an approval (E3): `pa/<id>`, a `Kept`. Its files are one object beside it (`plan_file`).
 pub(crate) fn kept_key(id: &str) -> String { format!("pa/{id}") }
 
-/// A kept plan's files: one object, the map of path to text, written before `pa/<id>` and taken back when its keep fails.
+/// A kept plan's files: one object, the map of path to text, written before `pa/<id>`. A keep that fails leaves them (the plan may
+/// be kept already, by an ask whose answer was lost). The claim that uses the plan deletes them after its commit.
 pub(crate) fn plan_file(id: &str) -> String { format!("{}plan-{id}.json", crate::files::APPLIES) }
 
 /// The folder every kept plan's files are in (`plan_file`), as a branch's listing names it.
