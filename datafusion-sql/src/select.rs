@@ -636,6 +636,15 @@ impl SqlToRel<'_> {
         let mut intermediate_plan = input;
         let mut intermediate_expr_groups = expr_groups;
 
+        // Fast path if there are none (the names compared below are dear to write)
+        let mut exprs = intermediate_expr_groups.iter().flatten();
+        if !exprs.any(has_unnest_expr_recursively) {
+            return Ok(RewrittenUnnestExprGroups {
+                plan: intermediate_plan,
+                expr_groups: intermediate_expr_groups,
+            });
+        }
+
         loop {
             let mut unnest_columns = IndexMap::new();
             // from which columns used for projection, before the unnest happen

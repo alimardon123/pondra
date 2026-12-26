@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! Simplify expressions optimizer rule and implementation
 
@@ -77,6 +78,11 @@ impl SimplifyExpressions {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
+        // (a table's scan has no other expressions)
+        if matches!(&plan, LogicalPlan::TableScan(scan) if scan.filters.is_empty()) {
+            return Ok(Transformed::no(plan));
+        }
+
         let schema = if let LogicalPlan::Dml(DmlStatement {
             op: WriteOp::MergeInto(_),
             table_name,

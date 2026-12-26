@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! [`WindowUDF`]: User Defined Window Functions
 
@@ -82,7 +83,8 @@ impl Display for WindowUDF {
 
 impl PartialEq for WindowUDF {
     fn eq(&self, other: &Self) -> bool {
-        self.inner.dyn_eq(other.inner.as_ref() as &dyn Any)
+        Arc::ptr_eq(&self.inner, &other.inner)
+            || self.inner.dyn_eq(other.inner.as_ref() as &dyn Any)
     }
 }
 
