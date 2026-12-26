@@ -9817,6 +9817,8 @@ mod tests {
             run("INSERT INTO plain SELECT i, 'v' || i FROM generate_series(1, 50) g(i)").await;
             run("CREATE TABLE raw (id INT, b BYTEA)").await;
             run("INSERT INTO raw VALUES (1, 'abc'), (2, 'ab')").await;
+            run("CREATE TABLE days (id INT, d DATE, ts TIMESTAMP, tz TIMESTAMPTZ)").await;
+            run("INSERT INTO days SELECT i, DATE '2026-01-01' + i, TIMESTAMP '2026-01-01' + i * INTERVAL '7 hours', TIMESTAMPTZ '2026-01-01 00:00Z' + i * INTERVAL '7 hours' FROM generate_series(1, 30) g(i)").await;
             run("CREATE VIEW low AS SELECT * FROM c WHERE id < 5").await;
             run("CREATE VIEW first_city AS SELECT * FROM c WHERE city = 'c1'").await;
             let (int, big, text) = (|v| Int32(Some(v)), |v| Int64(Some(v)), |v: &str| Utf8(Some(v.into())));
@@ -9831,6 +9833,13 @@ mod tests {
                     ("SELECT name FROM c WHERE name LIKE $1 AND id BETWEEN $2 AND $3 ORDER BY id", vec![vec![text("%1%"), int(3), int(23)], vec![text("n2%"), int(9), int(29)], vec![text("%"), int(40), int(41)], vec![text("_4"), int(20), int(40)]]),
                     ("SELECT id FROM o WHERE customer IN ($1, $2) AND total <> $3 ORDER BY id", vec![vec![big(3), big(4), big(2)], vec![big(20), big(21), big(6)], vec![big(1), big(5), big(0)], vec![big(49), big(3), big(13)]]),
                     ("SELECT count(*) AS n FROM o", vec![vec![], vec![], vec![]]),
+                    // (a longer list, a value said twice in it; a moment's text, as each type reads it; a function's)
+                    ("SELECT id FROM o WHERE customer IN ($1, $2, $3, $4, $5) ORDER BY id", vec![vec![big(3), big(4), big(2), big(9), big(8)], vec![big(20), big(21), big(20), big(6), big(1)], vec![big(100), big(101), big(102), big(103), big(104)]]),
+                    ("SELECT id FROM days WHERE d >= $1::date AND d < $2::date ORDER BY id", vec![vec![text("2026-01-04"), text("2026-01-09")], vec![text("2026-1-9"), text("20260112")], vec![text("2026-01-09"), text("2026-01-04")]]),
+                    ("SELECT id FROM days WHERE d IN ($1, $2, $3, $4) ORDER BY id", vec![vec![text("2026-01-04"), text("2026-01-09"), text("2026-01-05"), text("2026-02-09")], vec![text("2026-01-07"), text("2026-01-09"), text("2026-01-15"), text("2026-01-19")]]),
+                    ("SELECT id FROM days WHERE ts >= $1 ORDER BY id DESC LIMIT 3", vec![vec![text("2026-01-03 04:00:00")], vec![text("2026-1-3 4:00")], vec![text("2026-01-01T07:00:00.0000009")], vec![text("2300-01-01")]]),
+                    ("SELECT id FROM days WHERE tz < $1::timestamptz ORDER BY id", vec![vec![text("2026-01-03 04:00:00+02")], vec![text("2026-01-02 04:00")], vec![text("2026-01-01T07:00:00.000001Z")]]),
+                    ("SELECT name FROM c WHERE upper(name) LIKE upper($1) ORDER BY id", vec![vec![text("%n1%")], vec![text("N2%")], vec![text("%4")]]),
                 ],
                 // (what another value would have decided, of two bounds on a column, a view's among them, or whose answer moves)
                 false => vec![

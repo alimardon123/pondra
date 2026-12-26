@@ -29,8 +29,8 @@ use datafusion::common::{Constraints, DFSchema, TableReference};
 use datafusion::datasource::{provider_as_source, source_as_provider};
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::expr::{Cast, Placeholder};
-use datafusion::logical_expr::utils::{conjunction, split_conjunction_owned};
-use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, TableSource, Volatility};
+use datafusion::logical_expr::utils::{conjunction, split_binary, split_conjunction_owned};
+use datafusion::logical_expr::{in_list, ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, TableSource, Volatility};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::prelude::SessionContext;
 use datafusion::scalar::ScalarValue;
@@ -212,14 +212,17 @@ impl Asked<'_> {
         let kept = self.home.kept.lock().unwrap().get(&self.form).cloned()?;
         let state = crate::engine::statement_state(ctx);
         for k in kept.iter() {
-            if let Some(plan) = k.filled(ctx, &state, &self.params).await {
-                crate::history::named(&k.columns);
-                #[cfg(test)]
-                self.home.taken.fetch_add(1, Relaxed);
-                if k.used.fetch_add(1, Relaxed) == 0 {
-                    self.home.asked.lock().unwrap().pop(&self.key()); // (its form's plans are worth making: the next is not waited for long)
+            match k.filled(ctx, &state, &self.params).await {
+                Ok(plan) => {
+                    crate::history::named(&k.columns);
+                    #[cfg(test)]
+                    self.home.taken.fetch_add(1, Relaxed);
+                    if k.used.fetch_add(1, Relaxed) == 0 {
+                        self.home.asked.lock().unwrap().pop(&self.key()); // (its form's plans are worth making: the next is not waited for long)
+                    }
+                    return Some((state, plan));
                 }
-                return Some((state, plan));
+                Err(why) => traced(&self.form.text, "a kept plan isn't taken", why),
             }
         }
         None
@@ -234,8 +237,8 @@ impl Asked<'_> {
         let tree = tree.filter(|_| matches!(self.params, Cow::Borrowed(_))); // (the parse is of the text as it was sent)
         match kept(ctx, &self.form.text, tree, &self.params, optimised).await {
             Ok(Ok(k)) => self.put(k),
-            Ok(Err(why)) => traced(&self.form.text, why),
-            Err(e) => traced(&self.form.text, &format!("{e:#}")),
+            Ok(Err(why)) => traced(&self.form.text, "no plan kept", why),
+            Err(e) => traced(&self.form.text, "no plan kept", &format!("{e:#}")),
         }
     }
 
@@ -268,9 +271,9 @@ impl Asked<'_> {
     }
 }
 
-fn traced(text: &str, why: &str) {
+fn traced(text: &str, what: &str, why: &str) {
     if crate::env::is_set("PONDRA_TRACE_QUERY") {
-        eprintln!("no plan kept: {why}: {text}");
+        eprintln!("{what}: {why}: {text}");
     }
 }
 
@@ -297,11 +300,18 @@ async fn kept(ctx: &SessionContext, text: &str, tree: Option<&crate::context::Pa
     if !fixed.is_empty() {
         free = typed(crate::optimize::plans_down(plan, &mut |p| named_exprs(p, &mut |e| written(e, &fixed)))?.data, params)?.0;
     }
+    if !fixed.is_empty() {
+        traced(text, "a plan is kept for its own values", &fixed.iter().map(|(name, v)| format!("${name} = {v}")).collect::<Vec<_>>().join(", "));
+    }
     let plan = state.optimize(&crate::linked::paged(ctx, free)?)?;
+    let plan = crate::optimize::plans_down(plan, &mut |p| exprs_mapped(p, &mut listed))?.data;
     let Some((plan, values)) = Hollowed::of(plan, &sources)? else { return Ok(Err("rows of no table it names")) };
     let k = Kept { plan, values, fixed, tables, joined: scans > 1, functions, columns, used: AtomicU32::new(0) };
     // (with its own values and tables back in it, the plan they gave: else a value said more than the placeholder)
-    let Some(again) = k.filled(ctx, &state, params).await else { return Ok(Err("a value it can't take")) };
+    let again = match k.filled(ctx, &state, params).await {
+        Ok(plan) => plan,
+        Err(why) => return Ok(Err(why)),
+    };
     let (one, other) = (said(optimised), said(&again));
     if one != other {
         if crate::env::is_set("PONDRA_TRACE_QUERY") {
@@ -392,19 +402,58 @@ fn typed(plan: LogicalPlan, params: &Params) -> Result<(LogicalPlan, BTreeSet<St
     Ok((plan, left.into_iter().filter(|(_, n)| *n > 0).map(|(name, _)| name).collect()))
 }
 
-/// `v`, a parameter (or one a function reads as a uuid or a jsonb: `pg_trace::read_placeholder`), typed as it is compared with
-/// `beside`; None for anything else, and where `beside` is no column's or takes a value by more than its type.
+/// `e` with each `x = $1 OR x = $2 OR …` in it a list again, `x IN ($1, $2, …)`, as long as a list of values stays one: a list
+/// of parameters is planned as comparisons (`in_list_of_rows`), for two lists met there would be told apart by their names.
+fn listed(e: Expr) -> datafusion::common::Result<Transformed<Expr>> {
+    fn one(e: &Expr) -> Option<(&Expr, &Expr)> {
+        match e {
+            Expr::BinaryExpr(b) if b.op == Operator::Eq && of_parameters(&b.right) => Some((&b.left, &b.right)),
+            _ => None,
+        }
+    }
+    expr_down(e, &mut |e| {
+        if !matches!(&e, Expr::BinaryExpr(b) if b.op == Operator::Or) {
+            return Ok(Transformed::no(e));
+        }
+        let Some(parts) = split_binary(&e, Operator::Or).into_iter().map(one).collect::<Option<Vec<_>>>() else { return Ok(Transformed::no(e)) };
+        let x = parts[0].0;
+        let most = if matches!(x, Expr::Column(_)) { 3 } else { 1 }; // (the most that are planned as comparisons: `ShortenInListSimplifier`)
+        if parts.len() <= most || !parts.iter().all(|(y, _)| *y == x) {
+            return Ok(Transformed::no(e));
+        }
+        let list = in_list(x.clone(), parts.iter().map(|(_, v)| (*v).clone()).collect(), false);
+        Ok(Transformed::new(list, true, TreeNodeRecursion::Jump))
+    })
+}
+
+/// `v`, a parameter (or one that a cast or a function reads: `$1::date`, `upper($1)`, `pg_trace::read_placeholder`'s uuid or
+/// jsonb), typed as it is compared with `beside`; None for anything else, and where `beside` is no column's or takes a value by
+/// more than its type.
 fn operand(v: &Expr, beside: &Expr, schema: &DFSchema, listed: bool, params: &Params) -> Option<Expr> {
     if !beside.any_column_refs() || parametered(beside) {
         return None;
     }
     let own = |p: &Placeholder| given(p, params).map(ScalarValue::data_type);
+    let as_sent = || Some(expr_up(v.clone(), &mut |e| Ok(match &e {
+        Expr::Placeholder(p) => own(p).map_or_else(|| Transformed::no(e.clone()), |t| Transformed::yes(parameter(p.id.clone(), t))),
+        _ => Transformed::no(e),
+    })).ok()?.data);
     match v {
-        Expr::Placeholder(p) => Some(parameter(p.id.clone(), taken_as(own(p)?, &beside.to_field(schema).ok()?.1, listed)?)),
-        Expr::ScalarFunction(_) if of_parameters(v) => Some(expr_up(v.clone(), &mut |e| Ok(match &e {
-            Expr::Placeholder(p) => own(p).map_or_else(|| Transformed::no(e.clone()), |t| Transformed::yes(parameter(p.id.clone(), t))),
-            _ => Transformed::no(e),
-        })).ok()?.data),
+        Expr::Placeholder(p) => {
+            let column = beside.to_field(schema).ok()?.1;
+            let (own, moment) = (own(p)?, matches!(column.data_type(), DataType::Timestamp(..)));
+            let t = taken_as(own.clone(), &column, listed)?;
+            Some(match own.is_string() && moment {
+                true => Expr::Cast(Cast::new(Box::new(parameter(p.id.clone(), own)), column.data_type().clone())), // (the moment it says, as the column has it)
+                false => parameter(p.id.clone(), t),
+            })
+        }
+        Expr::Cast(c) if matches!(*c.expr, Expr::Placeholder(_)) => {
+            let to = c.field.data_type();
+            taken_as(to.clone(), &beside.to_field(schema).ok()?.1, listed).filter(|t| t == to)?;
+            as_sent()
+        }
+        Expr::ScalarFunction(_) if of_parameters(v) => as_sent(),
         _ => None,
     }
 }
@@ -417,11 +466,12 @@ fn taken_as(own: DataType, column: &Field, listed: bool) -> Option<DataType> {
     let number = |t: &DataType| t.is_integer() || t.is_decimal() || *t == DataType::Float64 && !listed;
     let t = column.data_type();
     let plain = column.metadata().get(crate::type_names::MARK).is_none_or(|m| m.starts_with("varchar"));
-    let text = t.is_string() || matches!(t, DataType::Date32 | DataType::Timestamp(_, None)) || matches!(t, DataType::Timestamp(..)) && crate::set::clock().is_none();
+    let zoned = matches!(t, DataType::Timestamp(_, Some(_))) && crate::set::clock().is_some();
+    let text = t.is_string() || matches!(t, DataType::Date32 | DataType::Timestamp(..));
     match own {
-        _ if !plain => None,
+        _ if !plain || zoned => None,
         DataType::Utf8 => text.then_some(own),
-        DataType::Boolean => (own == *t).then_some(own),
+        DataType::Boolean | DataType::Date32 | DataType::Timestamp(..) => (own == *t).then_some(own),
         own => (number(&own) && number(t)).then(|| t.clone()),
     }
 }
@@ -615,17 +665,21 @@ impl Functions {
 
 impl Kept {
     /// The plan with `params` and the tables `ctx` has now in it; None where it doesn't fit them.
-    async fn filled(&self, ctx: &SessionContext, state: &SessionState, params: &Params) -> Option<LogicalPlan> {
+    async fn filled(&self, ctx: &SessionContext, state: &SessionState, params: &Params) -> Result<LogicalPlan, &'static str> {
         let own = |(name, v): &(String, ScalarValue)| params.iter().any(|(n, w)| n == name && w == v);
-        if !self.fixed.iter().all(own) || !self.functions.stand(state) {
-            return None;
+        if !self.fixed.iter().all(own) {
+            return Err("it is another value's own");
         }
-        let values = self.values.iter().map(|e| worked(e, params, state).filter(|v| !v.is_null())).collect::<Option<Vec<_>>>()?;
+        if !self.functions.stand(state) {
+            return Err("a function it calls is another now");
+        }
+        let values = self.values.iter().map(|e| worked(e, params, state).filter(|v| !v.is_null())).collect::<Option<Vec<_>>>().ok_or("a value it can't take")?;
         let mut sources = Vec::with_capacity(self.tables.len());
         for t in &self.tables {
-            sources.push(t.reads(ctx.table_provider(t.name.clone()).await.ok()?, self.joined)?);
+            let now = ctx.table_provider(t.name.clone()).await.ok();
+            sources.push(now.and_then(|p| t.reads(p, self.joined)).ok_or("a table it reads is another now")?);
         }
-        fill(self.plan.clone(), &values, &sources).ok().map(|p| p.data)
+        fill(self.plan.clone(), &values, &sources).map(|p| p.data).map_err(|_| "its values don't fit in it")
     }
 
     /// About the memory it holds: neither exact nor costly.
