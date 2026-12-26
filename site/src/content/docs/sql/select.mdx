@@ -1294,8 +1294,8 @@ names of its columns, so give each a name of its own: one name for two columns i
   query whose rows you show.
 - An empty value (NULL) sorts above every value, so `DESC` puts NULLs first, as Postgres does. Add
   `NULLS LAST` to put them at the end.
-- `WHERE` can read a name from the list, such as `WHERE tens > 15` when `tens` is an alias. A column of that
-  name wins.
+- `WHERE` can read a name from the list, such as `WHERE tens > 15` when `tens` is an alias, or `WHERE "Total" > 1`
+  for a quoted one. A column of that name wins.
 - A column that is neither grouped nor summed is refused, and so is a misspelled column. The error names the
   column it may have meant.
 - `FETCH FIRST n ROWS ONLY` is `LIMIT n`, and so is `OFFSET m ROWS FETCH NEXT n ROWS ONLY` with an `OFFSET`. `LIMIT 25%` gives a quarter of the rows, rounded down, and a share
