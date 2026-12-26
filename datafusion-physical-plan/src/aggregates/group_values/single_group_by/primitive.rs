@@ -16,7 +16,7 @@
 // under the License.
 // Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
-use crate::aggregates::group_values::{GroupValues, hash_half, spread};
+use crate::aggregates::group_values::GroupValues;
 use arrow::array::types::{IntervalDayTime, IntervalMonthDayNano};
 use arrow::array::{
     ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, NullBufferBuilder, PrimitiveArray,
@@ -96,6 +96,18 @@ macro_rules! hash_float {
 }
 
 hash_float!(f16, f32, f64);
+
+/// The half of a hash that an entry holds.
+#[inline]
+fn hash_half(hash: u64) -> u32 {
+    hash as u32
+}
+
+/// The hash an entry goes into the table by, from the half alone: its place is the low bits, its tag the highest.
+#[inline]
+fn spread(half: u32) -> u64 {
+    (half as u64) << 32 | half as u64
+}
 
 /// A value in two parts, so that a table can keep a small one, and leave the other out while it is the same for every value.
 pub trait Halves: Copy {
