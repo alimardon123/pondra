@@ -185,21 +185,29 @@ impl Best {
     /// Whether few of a partition's rows are likely to be left, by those that wait, `seen` of them, and not most of each batch held
     /// till the next one's are better.
     fn likely(&self, waiting: &[RecordBatch], seen: usize) -> Result<bool> {
-        let groups = if self.by.is_empty() {
-            1.0
-        } else {
-            let mut hashes = vec![];
-            let mut some = vec![];
-            for batch in waiting {
-                some.clear();
-                some.resize(batch.num_rows(), 0);
-                create_hashes(&worked(&self.by, batch)?, &RandomState::with_seed(42), &mut some)?;
-                hashes.append(&mut some);
-            }
-            in_all(crate::hll::distinct(hashes) as f64, seen as f64, self.expected.max(seen) as f64)
-        };
-        let best = groups * self.most.n as f64;
-        Ok(best <= FEW * self.expected.max(seen) as f64 && (best <= HELD * self.rows as f64 || !self.climbs(waiting)?))
+        let n = self.most.n as f64;
+        // (the first batch's groups are enough to tell that much of each is held)
+        if self.climbs(waiting)? && self.groups(&waiting[..1])? as f64 * n > HELD * self.rows as f64 {
+            return Ok(false);
+        }
+        let groups = in_all(self.groups(waiting)? as f64, seen as f64, self.expected.max(seen) as f64);
+        Ok(groups * n <= FEW * self.expected.max(seen) as f64)
+    }
+
+    /// About how many groups the rows that wait are of.
+    fn groups(&self, waiting: &[RecordBatch]) -> Result<u64> {
+        if self.by.is_empty() {
+            return Ok(1);
+        }
+        let mut hashes = vec![];
+        let mut some = vec![];
+        for batch in waiting {
+            some.clear();
+            some.resize(batch.num_rows(), 0);
+            create_hashes(&worked(&self.by, batch)?, &RandomState::with_seed(42), &mut some)?;
+            hashes.append(&mut some);
+        }
+        Ok(crate::hll::distinct(hashes))
     }
 
     /// Whether the rows that wait come from the worst to the best, by three of each batch: each group's newest rows, of a table in the
