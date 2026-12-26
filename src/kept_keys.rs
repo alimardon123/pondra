@@ -373,11 +373,13 @@ fn asked(plan: &Arc<dyn ExecutionPlan>, at: usize, join: &Asks) -> Result<Option
     } else if let Some(a) = plan.downcast_ref::<AggregateExec>().filter(|a| a.group_expr().is_single() && a.limit_options().is_none()) {
         a.group_expr().expr().get(at).and_then(|(e, _)| column(e))
     } else if let Some(j) = plan.downcast_ref::<HashJoinExec>() {
-        // (from its probe side alone: the build side is read before the join above has its keys, or without need)
+        // (from its probe side alone: the build side is read before the join above has its keys, or without need. An outer or an
+        // anti join of that side answers each of its rows by itself: one the join above drops may as well not come. TPC-DS q78's
+        // sales that never came back, of one year)
         let at = j.projection.as_ref().map_or(Some(at), |p| p.get(at).copied());
         let probe = match j.join_type() {
-            JoinType::Inner => at.and_then(|at| at.checked_sub(j.left().schema().fields().len())),
-            JoinType::RightSemi => at,
+            JoinType::Inner | JoinType::Right => at.and_then(|at| at.checked_sub(j.left().schema().fields().len())),
+            JoinType::RightSemi | JoinType::RightAnti => at,
             _ => None,
         };
         let Some(probe) = probe else { return Ok(None) };
@@ -577,6 +579,9 @@ mod tests {
             // (a scan under a filter, or under the keys' own step, counts the rows it read, not those it hands up)
             ("SELECT x.i, x.p, dim.name FROM (SELECT * FROM t UNION ALL SELECT * FROM t WHERE i % 2 = 0) x JOIN dim USING (k)", false),
             ("SELECT t.i, t.p FROM t JOIN dim USING (k) JOIN far ON far.s = t.s", true),
+            // (under a join that keeps its rows, or those with no key there)
+            ("SELECT t.i, t.p, dim.name FROM t LEFT JOIN far ON far.s = t.s JOIN dim ON dim.k = t.k WHERE far.d IS NULL", true),
+            ("SELECT x.i, x.p, dim.name FROM (SELECT * FROM t WHERE NOT EXISTS (SELECT 1 FROM far WHERE far.s = t.s)) x JOIN dim ON dim.k = x.k", true),
             // (a key of as many values as rows)
             ("SELECT t.k, t.p, few_i.name FROM t JOIN few_i USING (i)", true),
             ("SELECT t.p, few_i.name FROM t JOIN few_i USING (i) JOIN dim USING (k)", true),

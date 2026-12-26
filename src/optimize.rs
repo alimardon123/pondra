@@ -8,7 +8,7 @@ use datafusion::logical_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion::logical_expr::utils::{can_hash, conjunction, disjunction, find_valid_equijoin_key_pair, split_binary, split_conjunction};
 use datafusion::logical_expr::expr::{Exists, InSubquery, SetComparison};
 use datafusion::logical_expr::expr_schema::cast_subquery;
-use datafusion::logical_expr::logical_plan::Values;
+use datafusion::logical_expr::logical_plan::{FetchType, Values};
 use datafusion::logical_expr::{ExprSchemable, build_join_schema, Aggregate, Expr, Filter, Join, JoinConstraint, JoinType, LogicalPlan, LogicalPlanBuilder, Operator, Projection, Subquery, SubqueryAlias};
 use datafusion::optimizer::{analyzer::{type_coercion::TypeCoercionRewriter, Analyzer, AnalyzerRule}, optimizer::ApplyOrder, Optimizer, OptimizerConfig, OptimizerRule};
 use datafusion::common::config::ConfigOptions;
@@ -2509,8 +2509,12 @@ fn physical_cond(e: &Arc<dyn PhysicalExpr>) -> Cond<usize> {
             None => column(e.downcast_ref::<CastExpr>()?.expr()),
         }
     }
-    fn value(e: &Arc<dyn PhysicalExpr>) -> Option<&datafusion::common::ScalarValue> {
+    fn literal(e: &Arc<dyn PhysicalExpr>) -> Option<&datafusion::common::ScalarValue> {
         e.downcast_ref::<Literal>().map(|l| l.value())
+    }
+    // (one for every row: a literal's, or one that isn't known yet, as a subquery's)
+    fn value(e: &Arc<dyn PhysicalExpr>) -> Option<Option<&datafusion::common::ScalarValue>> {
+        literal(e).map(Some).or_else(|| datafusion::physical_expr::utils::collect_columns(e).is_empty().then_some(None))
     }
     if let Some(b) = e.downcast_ref::<BinaryExpr>() {
         if *b.op() == Operator::Or {
@@ -2527,11 +2531,11 @@ fn physical_cond(e: &Arc<dyn PhysicalExpr>) -> Cond<usize> {
         return match op {
             Operator::Eq => Cond::Equal(c),
             Operator::NotEq => Cond::Not(vec![Cond::Equal(c)]),
-            op => number(v).and_then(|v| bounds(op, v)).map_or(Cond::Other, |(lo, hi)| Cond::Bound(c, lo, hi)),
+            op => v.and_then(number).and_then(|v| bounds(op, v)).map_or(Cond::Other, |(lo, hi)| Cond::Bound(c, lo, hi)),
         };
     }
     if let Some(l) = e.downcast_ref::<InListExpr>() {
-        let (Some(c), true) = (column(l.expr()), l.list().iter().all(|v| value(v).is_some())) else { return Cond::Other };
+        let (Some(c), true) = (column(l.expr()), l.list().iter().all(|v| literal(v).is_some())) else { return Cond::Other };
         let within = Cond::Within(c, l.list().len());
         return if l.negated() { Cond::Not(vec![within]) } else { within };
     }
@@ -2997,13 +3001,13 @@ fn having(p: &Arc<dyn ExecutionPlan>) -> bool {
 /// that table, before the joins: like a WHERE filter would, rather than after the joins have
 /// multiplied its rows (TPC-H q18 joins 57 orders instead of 6 million lineitems). Always for
 /// subqueries that reduce their input (an aggregate or a limit); any other only onto a table no
-/// bigger than what it is joined to, or one its keys cut to fewer rows than that (`cuts`): a semi
-/// join against a big table is better left after the joins that shrink its other side. Through a
-/// projection that passes the columns it reads as they are, only by such a cut: the keys
-/// `GroupOnlyJoined` puts over a grouping's joins go down them too. TPC-DS q64's `cs_ui` joined
-/// all 1.4 million catalog returns to 14 million catalog sales before its 72 items kept 1
-/// thousand of them, at each of its two uses, and a spread query sent the returns whole to every
-/// node for it (74 MB on 3 nodes, 12-05).
+/// bigger than what it is joined to, one its keys cut to fewer rows than that (`cuts`), or one that
+/// join cuts none of (`first`): a semi join against a big table is better left after the joins that
+/// shrink its other side. Through a projection that passes the columns it reads as they are, only by
+/// such a cut: the keys `GroupOnlyJoined` puts over a grouping's joins go down them too. TPC-DS q64's
+/// `cs_ui` joined all 1.4 million catalog returns to 14 million catalog sales before its 72 items
+/// kept 1 thousand of them, at each of its two uses, and a spread query sent the returns whole to
+/// every node for it (74 MB on 3 nodes, 12-05).
 /// Before the join order is chosen, which then knows the table is cut (`size`).
 #[derive(Debug)]
 struct SemiJoinDown;
@@ -3058,20 +3062,24 @@ impl OptimizerRule for SemiJoinDown {
         // read it (TPC-DS q58's one week of dates: 0.8 s, DuckDB 0.05 s), not the big one whose rows
         // the joins above cut first.
         let reduced = any_own_step(set, &mut |p| matches!(p, LogicalPlan::Aggregate(_) | LogicalPlan::Limit(_)));
-        // (a side its keys cut to fewer rows than the other side's: as many of its rows as the keys are a share of its
-        // values; the most values of a column it is matched on, a key's rows matching one value of each. Keys of a table
-        // and its filters alone, whose rows `size` counts by the filters' share: a join's or a grouping's rows it guesses,
-        // and TPC-DS q10's customers who bought, store sales of four months, it counted as 120)
-        let cuts = |m: &Size, o: &Size| {
-            let values = on.iter().filter_map(|(_, x)| match x { Expr::Column(c) => m.distinct.get(&c.name).copied(), _ => None }).max();
-            !anti && filtered_table(set) && matches!((size(set), values), (Some(s), Some(v)) if v > 0 && m.rows as f64 * (s.rows as f64 / v as f64).min(1.0) <= o.rows as f64)
-        };
+        let kept = |m: &Size| m.share_in(size(set)?.rows, on.iter().map(|(_, x)| x));
+        // (a side its keys cut to fewer rows than the other side's. Keys of a table and its filters alone, whose rows `size`
+        // counts by the filters' share: a join's or a grouping's rows it guesses, and TPC-DS q10's customers who bought, store
+        // sales of four months, it counted as 120)
+        let cuts = |m: &Size, o: &Size| !anti && filtered_table(set) && kept(m).is_some_and(|k| m.rows as f64 * k <= o.rows as f64);
         // (through a projection, only a cut: a join's own size, the bigger of its sides', is no measure of what its
         // filtered side keeps, and TPC-DS q10's customers who bought, sent down onto the half million customers before the
         // county filter of their addresses kept 6 thousand, were 1.2x as slow on one node; q30, q32 and q92 likewise)
         let sizes = size(mine).zip(size(other));
+        // (or keys that cut some, before a join with a table that cuts none, having a row for each value of its key: TPC-DS q14's
+        // `cross_items` looked up the brands of all 2.9 million store sales, then kept its three years' 1.6 million)
+        let whole = |m: &Size, o: &Size| match &inner.on[..] {
+            [(l, r)] => inner.filter.is_none() && filtered_table(other) && m.share_in(o.rows, [if Arc::ptr_eq(mine, &inner.left) { l } else { r }].into_iter()) == Some(1.0),
+            _ => false,
+        };
+        let first = |m: &Size, o: &Size| !anti && on.len() == 1 && whole(m, o) && kept(m).is_some_and(|k| k < 1.0);
         let by_size = passed.is_none() && (reduced || sizes.as_ref().is_some_and(|(a, b)| a.rows <= b.rows));
-        if !by_size && !sizes.as_ref().is_some_and(|(a, b)| cuts(a, b)) {
+        if !by_size && !sizes.as_ref().is_some_and(|(a, b)| cuts(a, b) || first(a, b)) {
             return Ok(Transformed::no(plan));
         }
         let (left, right) = match Arc::ptr_eq(mine, &inner.left) {
@@ -3496,6 +3504,13 @@ impl Size {
         Size { rows, distinct: self.distinct.iter().map(|(c, &n)| (c.clone(), n.min(rows))).collect(), spans: self.spans.clone(), learned: false, keys: self.keys.clone(), bounds: self.bounds.clone() }
     }
 
+    /// The part of its rows a set of `keys` rows keeps, matched on `columns`: what the keys are of a column's values, the one
+    /// with the most, for a key's rows match one value of each. `None` where no column's values are known.
+    fn share_in<'a>(&self, keys: u64, columns: impl Iterator<Item = &'a Expr>) -> Option<f64> {
+        let values = columns.filter_map(|x| match x { Expr::Column(c) => self.distinct.get(&c.name).copied(), _ => None }).max();
+        values.filter(|&v| v > 0).map(|v| (keys as f64 / v as f64).min(1.0))
+    }
+
     /// A table's size, its keys found: the columns whose distinct values are as many as its rows.
     fn whole(rows: u64, distinct: std::collections::HashMap<String, u64>, spans: std::collections::HashMap<String, (f64, f64)>) -> Size {
         let keys = distinct.iter().filter(|(_, &n)| n >= rows && rows > 0).map(|(c, &n)| (c.clone(), n)).collect();
@@ -3833,7 +3848,7 @@ fn cond(e: &Expr) -> Cond<String> {
         },
         Expr::BinaryExpr(b) if b.op == Operator::Or => Cond::Any(split_binary(e, Operator::Or).into_iter().map(all).collect()),
         Expr::BinaryExpr(b) => {
-            let is_value = |e: &Expr| matches!(e, Expr::Literal(..));
+            let is_value = |e: &Expr| !e.any_column_refs(); // (one for every row: a literal, a parameter, a subquery of one value)
             let (c, v, op) = match (column(&b.left), &*b.right, b.op.swap()) {
                 (Some(c), r, _) if is_value(r) => (c, &*b.right, b.op),
                 (_, _, Some(op)) if is_value(&b.left) => match column(&b.right) {
@@ -3926,8 +3941,14 @@ fn size(plan: &LogicalPlan) -> Option<Size> {
         }
         LogicalPlan::Projection(p) => size(&p.input)?,
         LogicalPlan::SubqueryAlias(a) => size(&a.input)?,
-        LogicalPlan::Sort(s) => size(&s.input)?,
-        LogicalPlan::Limit(l) => size(&l.input)?,
+        LogicalPlan::Sort(s) => match (size(&s.input)?, s.fetch) {
+            (input, Some(most)) => input.cut(input.rows.min(most as u64)),
+            (input, None) => input,
+        },
+        LogicalPlan::Limit(l) => match (size(&l.input)?, l.get_fetch_type()) {
+            (input, Ok(FetchType::Literal(Some(most)))) => input.cut(input.rows.min(most as u64)),
+            (input, _) => input,
+        },
         LogicalPlan::Aggregate(a) if a.group_expr.is_empty() => rows(1),
         LogicalPlan::Aggregate(a) => groups(&size(&a.input)?),
         LogicalPlan::Distinct(datafusion::logical_expr::Distinct::All(input)) => groups(&size(input)?),
@@ -3945,8 +3966,11 @@ fn size(plan: &LogicalPlan) -> Option<Size> {
             Size { distinct, ..all.clone() }.cut(all.rows)
         }
         LogicalPlan::Join(j) if matches!(j.join_type, JoinType::LeftSemi | JoinType::RightSemi) => {
-            let (kept, set) = if j.join_type == JoinType::LeftSemi { (size(&j.left)?, size(&j.right)?) } else { (size(&j.right)?, size(&j.left)?) };
-            kept.cut(kept.rows.min(set.rows)) // (a set of keys keeps at most a row for each, of a table with one row a key)
+            let left = j.join_type == JoinType::LeftSemi;
+            let (table, set) = if left { (size(&j.left)?, size(&j.right)?) } else { (size(&j.right)?, size(&j.left)?) };
+            let kept = table.share_in(set.rows, j.on.iter().map(|(l, r)| if left { l } else { r }));
+            // (where no column's values are known, at most a row for each key, as of a table with one row a key)
+            table.cut(kept.map_or(table.rows.min(set.rows), |share| (table.rows as f64 * share).ceil() as u64))
         }
         LogicalPlan::Join(j) if j.join_type == JoinType::LeftAnti => size(&j.left)?,
         LogicalPlan::Join(j) if j.join_type == JoinType::RightAnti => size(&j.right)?,
@@ -4114,6 +4138,10 @@ mod tests {
         assert!((month * 73_049.0 - 30.0).abs() < 1.0, "{month}");
         assert!((kept(&dates, &[&col("d_year").eq(lit(1999))]) - 1.0 / 201.0).abs() < 1e-12);
         assert_eq!(kept(&dates, &[&col("d_year").is_not_null()]), 0.3);
+        // (a subquery's one value is one of them, whichever it is: TPC-DS q58's week of a day)
+        let one = datafusion::logical_expr::scalar_subquery(Arc::new(datafusion::logical_expr::LogicalPlanBuilder::values(vec![vec![lit(1999)]]).unwrap().build().unwrap()));
+        assert_eq!(kept(&dates, &[&col("d_year").eq(one.clone())]), 1.0 / 201.0);
+        assert_eq!(kept(&dates, &[&one.eq(col("d_year"))]), 1.0 / 201.0);
     }
 
     /// An OR keeps what either side keeps, a NOT what its side leaves, and a name is a value too.
@@ -4862,7 +4890,29 @@ mod tests {
         let most = ctx.sql(&sql(90)).await?.into_optimized_plan()?;
         let over = probed(&most).expect("the items' keys");
         assert!(over.contains("Inner Join") && over.contains("TableScan: returns"), "keys of most items stay over the join:\n{over}");
+        // (TPC-DS q14's `cross_items`: of a DISTINCT that shows only items, a year's orders cut the sales before the join with every
+        // item, which then only asks which items were sold)
+        ctx.register_table("orders", table(1_600_000, &[("o_order", 1_600_000, 1_600_000), ("o_year", 5, 5)]))?;
+        let sold = ctx.sql("SELECT DISTINCT i_price FROM sales, items, orders WHERE s_item = i_item AND s_order = o_order AND o_year = 3").await?.into_optimized_plan()?;
+        let text = sold.display_indent().to_string();
+        assert!(!text.contains("Inner Join") && text.matches("Semi Join").count() == 2, "{text}");
+        // (a LIMIT's rows are counted as what it says, over a sort that took it in too)
+        for sql in ["SELECT i_item FROM items LIMIT 7", "SELECT i_item FROM items ORDER BY i_price LIMIT 7"] {
+            assert_eq!(size(&ctx.sql(sql).await?.into_optimized_plan()?).map(|s| s.rows), Some(7), "{sql}");
+        }
         Ok(())
+    }
+
+    /// What a semi join leaves is its keys' share of the values they are matched on.
+    #[test]
+    fn a_set_of_keys_keeps_its_share() {
+        let values = [("item", 1_000u64), ("order", 50_000)].map(|(c, n)| (c.to_string(), n)).into_iter().collect();
+        let sales = Size::whole(200_000, values, Default::default());
+        let (item, order) = (col("item"), col("order"));
+        assert_eq!(sales.share_in(10, [&item].into_iter()), Some(0.01));
+        assert_eq!(sales.share_in(5_000, [&item].into_iter()), Some(1.0));
+        assert_eq!(sales.share_in(5_000, [&item, &order].into_iter()), Some(0.1), "by the column with the most values");
+        assert_eq!(sales.share_in(5_000, [&col("price")].into_iter()), None);
     }
 
     /// A rule of these tests: its look finds the steps `kind` names, its analyze counts its runs, and `wraps` puts a
