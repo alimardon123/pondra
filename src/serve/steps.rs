@@ -21,10 +21,12 @@ pub(super) fn merged(stmt: &Statement) -> Option<Statement> {
     if steps.iter().enumerate().any(|(i, (n, _))| steps[..i].iter().any(|(m, _)| ident(m) == ident(n))) {
         return None; // (refused)
     }
+    let mut any = false;
     while let Some((name, step)) = read(&q, &mut steps) {
         write_in(&mut q, name.as_ref(), step)?;
+        any = true;
     }
-    steps.is_empty().then(|| Statement::Query(Box::new(q)))
+    (any && steps.is_empty()).then(|| Statement::Query(Box::new(q)))
 }
 
 fn bare(a: &TableAlias) -> bool { a.columns.is_empty() && a.at.is_none() }
