@@ -66,6 +66,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           keys_once.rs (the side of a semi join that only says which keys are there hands each on about once: invariant 594);
           best_pages.rs (a top N over files runs first over the best pages of the best file: invariant 610);
           left_out.rs (a join that leaves rows out by key, done by the scan: invariant 612); newest.rs (a keyed table as one scan: 613); combined.rs (a kept GROUP BY's answers as one scan: 614); by_days.rs (`ts::DATE = …` asked of `ts`);
+          word_lists.rs (a scan of files reads only the rows whose word lists may hold what its filter asks: ADR-138);
           reuse.rs (a subplan that appears more than once alike runs once: invariant 477);
           eager.rs (a grouping by a dimension's text columns groups the big table by its keys first: invariant 478);
           another_value.rs (whether a key has another value, from its least and greatest: invariant 631);
@@ -144,7 +145,7 @@ src/sim/  (redesign step 3) a whole cluster in one test, on paused time, its fau
 - `docs/agents/invariants/views.md` (31): views, windows and watermarks, stream joins, flows, feeds, views run again by key or whole, measures and facts (`views.rs`, `rerun.rs`, `counted.rs`, `fresh.rs`, `finish.rs`, `measures.rs`, `facts.rs`, `feeds.rs`)
 - `docs/agents/invariants/writes-and-ddl.md` (38): writes, changes, DDL, the registry of kinds, sequences, indexes, constraints, COPY (`write.rs`, `ddl.rs`, `change.rs`, `objects.rs`, `seq.rs`, `index.rs`, `constraints.rs`, `copy.rs`, `defaults.rs`)
 - `docs/agents/invariants/sessions-and-transactions.md` (11): a session's settings and temporary tables, transactions, row locks and advisory locks (`txn.rs`, `locks.rs`, `advisory.rs`, `set.rs`, `temp.rs`)
-- `docs/agents/invariants/types-and-values.md` (6): enum, VARCHAR(n), uuid and JSON columns, casts, a value its column can't take (`types.rs`, `casts.rs`, `pg_json*.rs`, `defaults.rs`)
+- `docs/agents/invariants/types-and-values.md` (7): enum, VARCHAR(n), uuid and JSON columns, casts, a value its column can't take, a name the table lacks (`types.rs`, `casts.rs`, `pg_json*.rs`, `defaults.rs`)
 - `docs/agents/invariants/other-engines-and-files.md` (28): Iceberg and Delta, files read by name, adopted files, catalogs attached from outside (`iceberg.rs`, `adopt.rs`, `ext.rs`, `catalogs.rs`, `cache.rs`)
 - `docs/agents/invariants/procedures-python-and-workspace.md` (26): procedures and functions, Python workers, tasks and their runs, the workspace's files (`routines.rs`, `python.rs`, `pyfn.rs`, `runs.rs`, `workspace.rs`, `files.rs`)
 - `docs/agents/invariants/doors-and-sign-in.md` (37): the HTTP, Postgres, Kafka and Flight doors, the one check at every door, users, tokens, TLS, single sign-on, error codes (`server.rs`, `auth.rs`, `users.rs`, `pg.rs`, `pg_catalog.rs`, `kafka.rs`, `tls.rs`, `sso.rs`, `codes.rs`)

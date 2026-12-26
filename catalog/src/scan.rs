@@ -268,6 +268,25 @@ pub fn sized(f: &crate::data_file::DataFile, schema: &Schema) -> bool {
     schema.fields().iter().all(|c| c.data_type().primitive_width().is_some() || f.sizes.contains_key(c.name()))
 }
 
+/// `files` by the bucket each is in, in the order each is first met: a scan reads one store, and a branch's table can hold
+/// files of its base's bucket and of its own (ADR-047). One group, without looking further, where no file names another lake.
+pub fn by_store<'a>(full: impl Fn(&str) -> String, files: &[&'a crate::data_file::DataFile]) -> Vec<Vec<&'a crate::data_file::DataFile>> {
+    let away = |p: &str| p.contains("://") || crate::store::base_path(p).is_some();
+    if files.is_empty() || !files.iter().any(|f| away(&f.path)) {
+        return if files.is_empty() { vec![] } else { vec![files.to_vec()] };
+    }
+    let mut out: Vec<(String, Vec<&crate::data_file::DataFile>)> = vec![];
+    for f in files {
+        let at = full(&f.path);
+        let store = at.split_once("://").map_or(String::new(), |(scheme, rest)| format!("{scheme}://{}", rest.split('/').next().unwrap_or_default()));
+        match out.iter_mut().find(|(s, _)| *s == store) {
+            Some((_, group)) => group.push(f),
+            None => out.push((store, vec![f])),
+        }
+    }
+    out.into_iter().map(|(_, group)| group).collect()
+}
+
 /// A lake's own files with nothing to leave out (no deletes, no lineage to add), as one scan planned from their entries
 /// alone: each file's size, rows and ranges are the catalog's, so planning reads no footer (step 5 piece 14b). `full`: a
 /// file's place (`Lake::full`). Its ranges are exact (the writer's own, `bounds::kept`, or a footer's that says so:
@@ -296,7 +315,7 @@ pub fn own(full: impl Fn(&str) -> String, files: &[&crate::data_file::DataFile],
         fn exact(v: &datafusion::common::stats::Precision<datafusion::common::ScalarValue>) -> datafusion::common::stats::Precision<datafusion::common::ScalarValue> {
             match v { Inexact(x) => Exact(x.clone()), v => v.clone() }
         }
-        Ok(File { key: key_of(&full(&f.path), &url)?, size: f.bytes, rows: f.rows, partition: vec![], deleted: None, range: None, only: None, bytes: None, stats: Arc::new(stats), modified: None, format: crate::file_formats::of(f)?, groups: f.split_offsets.clone() })
+        Ok(File { key: key_of(&full(&f.path), &url)?, size: f.bytes, rows: f.rows, partition: vec![], deleted: None, range: None, only: None, bytes: None, stats: Arc::new(stats), modified: None, format: crate::file_formats::of(f)?, groups: f.split_offsets.clone(), words: f.words.clone() })
     }).collect::<Result<Vec<_>>>()?;
     Ok(Files { store, file_schema: schema.clone(), partition: vec![], files, adapter: None, row: None })
 }
@@ -374,7 +393,7 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
             return Err(crate::codes::coded("0A000", format!("{}: its rows have no row ids yet, and a column only its partition gives: read it without _row_id", f.path)));
         }
         let stats = Arc::new(with_constants(statistics(f, rows, counted, gone.as_ref().map_or(0, |g| g.len()), table.is_none(), &file_schema), &constants));
-        let whole = File { key, size: f.bytes, rows, partition, deleted: gone, range: None, only: None, bytes: None, stats, modified: f.modified, format: crate::file_formats::parquet(), groups: f.split_offsets.clone() };
+        let whole = File { key, size: f.bytes, rows, partition, deleted: gone, range: None, only: None, bytes: None, stats, modified: f.modified, format: crate::file_formats::parquet(), groups: f.split_offsets.clone(), words: f.words.clone() };
         match cuts.as_ref().and_then(|c| c.by.get(&f.path)) {
             // (a split of it: its share of the rows, and no count of them a statistic could answer for the whole file)
             Some(cut) => out.extend(cut.iter().map(|&(from, to)| File { bytes: Some((from, to)), stats: Arc::new(with_constants(share(&whole.stats, to - from, f.bytes), &constants)), ..whole.clone() })),
@@ -426,7 +445,10 @@ pub fn cut(mut files: Files, of: &[&crate::data_file::DataFile], cuts: &std::col
 /// so a NaN in it shows. A footer's leaves NaN out. And where the file's row groups start, if its entry says
 /// (`DataFile::split_offsets`): what `morsels` can share out.
 #[derive(Default)]
-pub struct RangesOfRows(pub Vec<u64>);
+pub struct RangesOfRows {
+    pub starts: Vec<u64>, // where its row groups start (`DataFile::split_offsets`)
+    pub words: Vec<String>, // the columns whose word lists it carries (`DataFile::words`: `word_lists.rs` asks them)
+}
 
 /// A member's splits of the files `read` lists (step 11.9: `table_formats::Split`), by each file's path: the byte ranges
 /// it reads of each, the rest of the file another member's. In a scan's session, given by `query::Pruned`, which refuses
@@ -1014,6 +1036,7 @@ pub struct File {
     pub modified: Option<i64>, // its listing's time, nanoseconds (`DataFile::modified`); a lake file's none
     pub format: &'static dyn crate::file_formats::TableFileFormat, // what it is written in (`file_formats::of`)
     pub groups: Vec<u64>, // where its row groups start, if its entry says (`DataFile::split_offsets`)
+    pub words: Vec<String>, // the columns whose word lists it carries (`DataFile::words`; none for another format's file)
 }
 
 #[async_trait::async_trait]
@@ -1078,7 +1101,7 @@ impl Files {
                 e_tag: None,
                 version: None,
             })
-            .with_partition_values(f.partition.clone()).with_extension(RangesOfRows(f.groups));
+            .with_partition_values(f.partition.clone()).with_extension(RangesOfRows { starts: f.groups, words: f.words });
             if f.partition.iter().all(|v| !v.is_null()) {
                 pf = pf.with_statistics(f.stats.clone()); // (a NULL folder's value would be taken for one without NULLs)
             }
@@ -1260,6 +1283,18 @@ mod tests {
     use datafusion::arrow::array::{AsArray, Int64Array};
     use datafusion::arrow::datatypes::{DataType, Int64Type};
     use datafusion::arrow::record_batch::RecordBatch;
+
+    /// A branch's table with files in its base's bucket and in its own is read a bucket at a time: one scan reads one store.
+    #[test]
+    fn files_of_two_buckets_are_read_apart() {
+        let file = |p: &str| crate::data_file::DataFile { path: p.into(), ..Default::default() };
+        let (base, own, more) = (file("_base/ab/t/1.parquet"), file("t/2.parquet"), file("_base/ab/t/3.parquet"));
+        let full = |p: &str| crate::store::base_path(p).map_or_else(|| format!("s3://dev/x/{p}"), |(_, rest)| format!("s3://prod/{rest}"));
+        let paths = |files: &[&crate::data_file::DataFile]| by_store(full, files).iter().map(|g| g.iter().map(|f| f.path.clone()).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert_eq!(paths(&[&base, &own, &more]), [vec!["_base/ab/t/1.parquet", "_base/ab/t/3.parquet"], vec!["t/2.parquet"]]);
+        assert_eq!(paths(&[&own]), [vec!["t/2.parquet"]]);
+        assert!(paths(&[]).is_empty());
+    }
 
     /// A member's splits of one of another engine's files (step 11.9): one Parquet file of 10 row groups cut into 3 and
     /// into 7 ranges at cuts that fall inside row groups, each range read alone, reads every row once across them; and a

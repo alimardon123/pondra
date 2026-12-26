@@ -268,7 +268,7 @@ pub(crate) async fn newer_there(lake: &Lake, table: &str, stored: &TableMeta, ro
     let ctx = lake.session();
     ctx.register_batch("__pondra_rows", RecordBatch::try_from_iter_with_nullable(asked)?)?;
     let named = crate::txn::stored_as(lake, table);
-    ctx.register_table("__pondra_held", crate::query::raw(lake, &ctx, named.as_deref().unwrap_or(table), stored, Some(upto), &checks()).await?.into_view())?;
+    ctx.register_table("__pondra_held", crate::query::raw(lake, &ctx, named.as_deref().unwrap_or(table), stored, Some(upto), false, &checks()).await?.into_view())?;
     let on = stored.key.iter().map(|c| format!("t.{0} = n.{0}", quoted(c))).collect::<Vec<_>>().join(" AND ");
     let o = quoted(order);
     let sql = format!("SELECT 1 FROM __pondra_held AS t JOIN __pondra_rows AS n ON {on} AND (t.{o} > n.{o} OR n.{o} IS NULL AND t.{o} IS NOT NULL) LIMIT 1");
