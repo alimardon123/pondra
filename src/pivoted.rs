@@ -224,7 +224,7 @@ fn pays(a: &Aggregate, keys: &[Expr], saved: u64) -> bool {
     let Some(input) = weighed(&a.input) else { return false };
     let Some(groups) = keys.iter().try_fold(1u64, |all, k| Some(all.saturating_mul(input.of(k)?.max(1)))) else { return false };
     let near = groups <= MOST as u64 && keys.iter().all(|k| k.get_type(a.input.schema()).is_ok_and(|t| by_place(&t)));
-    let worth = if near { 2 } else { 5 + groups / 65_536 };
+    let worth = if near { 2 } else { 5 + groups / 60_000 };
     input.rows >= ROWS.max(groups.saturating_mul(ROWS_A_GROUP)) && saved >= worth
 }
 
