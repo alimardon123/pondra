@@ -10,7 +10,7 @@
 //! ids, a file adopted with its lineage). Other engines read a published table's files, so a table in it publishes
 //! nothing (`outside::refused`).
 
-use super::{FileStats, Finished, Rows, TableFileFormat, TableWriter};
+use super::{FileStats, Finished, Indexed, Rows, TableFileFormat, TableWriter};
 use anyhow::{anyhow, Result};
 use datafusion::arrow::array::Array;
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
@@ -47,7 +47,7 @@ impl TableFileFormat for Vortex {
     fn ending(&self) -> &'static str { "vortex" }
     fn about(&self) -> &'static str { "Vortex, a columnar format a table names with file_format = 'vortex': built only with the vortex feature, which is off by default" }
     /// (`keys`: Vortex keeps its own zone maps for every column, and has no bloom filters to ask for)
-    fn writer(&self, schema: SchemaRef, _keys: &[String]) -> Result<Box<dyn TableWriter>> { Ok(Box::new(Writer::new(schema)?)) }
+    fn writer(&self, schema: SchemaRef, _keys: &[String], _indexed: &Indexed) -> Result<Box<dyn TableWriter>> { Ok(Box::new(Writer::new(schema)?)) }
     fn reader(&self, _: &dyn Session) -> Arc<dyn FileFormat> { Arc::new(VortexFormat::new_with_options(SESSION.clone(), VortexTableOptions::default())) }
     /// (Vortex's own selection: the rows' places, which its scan reads only the chunks of)
     fn select(&self, file: PartitionedFile, rows: &Rows) -> Option<PartitionedFile> {
@@ -230,7 +230,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true), Field::new("s", DataType::Utf8, true)]));
         let dir = std::env::temp_dir().join(format!("pondra-vortex-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut w = VORTEX.writer(schema.clone(), &[]).unwrap();
+        let mut w = VORTEX.writer(schema.clone(), &[], &Indexed::default()).unwrap();
         for from in [0i64, 1000] {
             let columns: Vec<ArrayRef> = vec![
                 Arc::new(Int64Array::from_iter_values(from..from + 1000)),

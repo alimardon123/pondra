@@ -34,7 +34,7 @@
 use crate::store::{DataFile, Lake, Lineage, TableMeta};
 use crate::kept_keys::{KeptKeys, Lookups};
 use crate::unread::{Cell, Unread};
-use datafusion::datasource::listing::{ListingTable, ListingTableConfig, ListingTableUrl};
+use datafusion::datasource::listing::{ListingTable, ListingTableConfig};
 use anyhow::{Context, Result};
 use datafusion::arrow::array::{new_null_array, Array, ArrayData, ArrayRef, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, TimestampMicrosecondArray};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
@@ -1194,7 +1194,7 @@ impl TableProvider for HotFiles {
             crate::metrics::add(&self.lake.node.metrics.footers_planned, footed.len() as u64);
             let by_format = crate::file_formats::by_format(footed.iter().copied()).map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
             for (format, footed) in by_format {
-                let urls = footed.iter().map(|f| ListingTableUrl::parse(self.lake.full(&f.path))).collect::<Result<Vec<_>, _>>()?;
+                let urls = footed.iter().map(|f| crate::scan::listed(&self.lake.full(&f.path))).collect::<Result<Vec<_>, _>>()?;
                 let options = crate::file_formats::listing(format, state);
                 let config = ListingTableConfig::new_with_multi_paths(urls).with_listing_options(options).with_schema(self.schema.clone());
                 let table = ListingTable::try_new(config)?.with_cache(state.runtime_env().cache_manager.get_file_statistic_cache());

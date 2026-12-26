@@ -4,7 +4,7 @@
 //! Worker of its own (a Worker is a module of its own).
 #![recursion_limit = "256"] // (`kept` awaits the core's lake open, whose future is many awaits deep: as the core's own `lib.rs` says)
 
-use pondra::page::Node;
+use pondra::page::{Node, Opened, LINES};
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 
@@ -118,7 +118,9 @@ impl Page {
     /// `request('PUT', '/files/t.csv', {'If-Match': '"v"'}, bytes)`. `headers` is a plain object of the request's
     /// headers (or undefined or null for none); `body` is text, bytes (a Uint8Array or an ArrayBuffer) or nothing. The
     /// answer is `{status, headers, body}`: `headers` a plain object of the answer's (`content-type` on every one,
-    /// `x-pondra-sqlstate` on an error with a SQLSTATE, `etag` on a file), `body` a Uint8Array.
+    /// `x-pondra-sqlstate` on an error with a SQLSTATE, `etag` on a file), `body` a Uint8Array. `/watch/{table}` and `/live`
+    /// answer lines that go on: their `body` is a ReadableStream of bytes, which `cancel()` or the page's `close` ends. So
+    /// `new Response(answer.body, answer)` takes either.
     pub async fn request(&self, method: String, path: String, headers: JsValue, body: JsValue) -> Result<JsValue, JsValue> {
         let headers = header_pairs(&headers)?;
         let body: Vec<u8> = match body.as_string() {
@@ -131,21 +133,25 @@ impl Page {
             },
         };
         self.settle().await;
-        let answer = self.0.request(&method, &path, &headers, body.into()).await;
+        let (status, headers, body) = match self.0.open(&method, &path, &headers, body.into()).await {
+            Opened::Whole(answer) => (answer.status, answer.headers, js_sys::Uint8Array::from(&answer.body[..]).into()),
+            Opened::Lines(lines) => (200, vec![("content-type", LINES.to_string())], js::readable(lines)?),
+        };
         let out = js_sys::Object::new();
-        js_sys::Reflect::set(&out, &"status".into(), &answer.status.into())?;
+        js_sys::Reflect::set(&out, &"status".into(), &status.into())?;
         let answered = js_sys::Object::new();
-        for (name, value) in &answer.headers {
+        for (name, value) in &headers {
             js_sys::Reflect::set(&answered, &(*name).into(), &value.as_str().into())?;
         }
         js_sys::Reflect::set(&out, &"headers".into(), &answered)?;
-        js_sys::Reflect::set(&out, &"body".into(), &js_sys::Uint8Array::from(&answer.body[..]).into())?;
+        js_sys::Reflect::set(&out, &"body".into(), &body)?;
         Ok(out.into())
     }
 
     /// Ends the page's member on the core's lake: its loops, its catalog, its term and its lake in memory, so another page
-    /// can open in this module. A page that is already closed has nothing to end. wasm-bindgen holds this page mutably
-    /// while `close` runs, so a `request` that is still running panics: await the requests first.
+    /// can open in this module. An answer that goes on (`/watch`, `/live`) ends too. A page that is already closed has nothing to
+    /// end. wasm-bindgen holds this page mutably while `close` runs, so a `request` that is still running panics: await the requests
+    /// first.
     pub async fn close(&mut self) {
         let spilled = self.2.take().and_then(spill::Spills::detach); // (the core's factory taken back first)
         self.0.close().await;

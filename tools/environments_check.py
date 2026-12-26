@@ -1296,7 +1296,7 @@ def waiting_check(bin, work, port, root):
         except Failed as e:
             return str(e)
 
-    prod = Node(bin, root + "/oprod", port + 61, work, "--retain-secs", "1", env=env).start()
+    prod = Node(bin, root + "/bprod", port + 61, work, "--retain-secs", "1", env=env).start()
     try:
         prod.q("CREATE SCHEMA sales")
         prod.q("CREATE TABLE sales.orders (id BIGINT)")
@@ -1307,8 +1307,8 @@ def waiting_check(bin, work, port, root):
         checks["control: the base reads its connection's file, its attached lake, and calls its function (the stand-in counts the call)"] = \
             rows(prod, "SELECT count(*) AS n FROM '@crm/data.csv'") == [(2,)] and rows(prod, "SELECT id FROM ext.t") == [(7,)] \
             and bool(refused(prod, "SELECT fx(1)")) and count[0] > 0
-        prod.q("CREATE DATABASE odev CLONE oprod")
-        dev = Node(bin, root + "/odev", port + 62, work, "--retain-secs", "1", env=env, token=False).start()
+        prod.q("CREATE DATABASE bdev CLONE bprod")
+        dev = Node(bin, root + "/bdev", port + 62, work, "--retain-secs", "1", env=env, token=False).start()
         seen = count[0]
         m_conn = refused(dev, "SELECT count(*) FROM '@crm/data.csv'")
         m_att = refused(dev, "SELECT id FROM ext.t")
@@ -1331,8 +1331,8 @@ def waiting_check(bin, work, port, root):
         dev.q("CALL apply('wproj', env => 'branch')")
         checks["an apply with [branch] attach binds the attachment it names: it is waiting before, read after"] = \
             rows(dev, "SELECT id FROM ext2.t") == [(7,)]
-        prod.q("CREATE DATABASE olim CLONE oprod WITH (schemas = (sales))")
-        lim = Node(bin, root + "/olim", port + 63, work, "--retain-secs", "1", env=env, token=False).start()
+        prod.q("CREATE DATABASE blim CLONE bprod WITH (schemas = (sales))")
+        lim = Node(bin, root + "/blim", port + 63, work, "--retain-secs", "1", env=env, token=False).start()
         checks["a clone limited to a schema leaves its base's attachments out: %s" % [r["name"] for r in lim.q("SELECT name FROM pondra.databases")]] = \
             "ext2" not in [r["name"] for r in lim.q("SELECT name FROM pondra.databases")]
         lim.call("PUT", "/files/wproj/pondra.toml", wproj)

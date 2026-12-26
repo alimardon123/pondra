@@ -13,7 +13,7 @@ Several teams' projects share a database. A plan refuses an object another proje
 3. **One check, by name, where every statement comes in.** `protect::outside`, first in `protect::door`, lists what a statement changes and refuses (42501) what is outside. Its matches have no catch-all arm: a new statement doesn't build until it is placed. Grants on the project's tables and schemas pass; users, shares, extensions, databases and their settings are an admin's.
 4. **The other doors.** `/append`, `/insert`, Kafka, Flight and COPY ask `rights::may_in`. Any other HTTP request that changes something by an admin's route, the Iceberg catalog or `/cluster/` is refused whole: use SQL.
 5. **Sequences** are asked as they move (`seq::may_move`), so a view or a DEFAULT that calls `nextval('finance.s')` is refused too. A change a follower sends its leader carries the fence (`change::Asked`); a sequence it names as it runs is refused there (0A000).
-6. **A task keeps its fence** (`runs::Task::fence`): set from its maker's scope and never from the request, asked at each run, its WHEN, its values and its failure's procedure. A node from before would run it unfenced, so the first one moves the lake to format 41 (`FENCED`).
+6. **A task keeps its fence** (`runs::Task::fence`): set from its maker's scope and never from the request, asked at each run, its WHEN, its values and its failure's procedure. A node from before would run it unfenced, so the first one moves the lake to format 40 (`FENCED`).
 7. **The plan says it first.** A step outside, or a schema another project's last finished apply lists, refuses the plan before anything runs. A task whose fence isn't what the project gives now is made again.
 
 ## Consequences
