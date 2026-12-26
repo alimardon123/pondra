@@ -65,7 +65,7 @@ pub fn shape(declared: &[Opt]) -> Result<Shape> {
         None | Some("bigint" | "int8" | "long") => "BIGINT",
         Some("integer" | "int" | "int4") => "INTEGER",
         Some("smallint" | "int2" | "short") => "SMALLINT",
-        Some(t) => bail!("a sequence counts in smallint, integer or bigint, not {t}"),
+        Some(t) => bail!(crate::codes::coded("22023", format!("a sequence counts in smallint, integer or bigint, not {t}"))),
     };
     let (lo, hi) = match as_type {
         "SMALLINT" => (i16::MIN as i64, i16::MAX as i64),
@@ -73,15 +73,15 @@ pub fn shape(declared: &[Opt]) -> Result<Shape> {
         _ => (i64::MIN, i64::MAX),
     };
     let increment = last(|o| if let Opt::Increment(n) = o { Some(Some(*n)) } else { None }).flatten().unwrap_or(1);
-    ensure!(increment != 0, "INCREMENT must not be zero");
+    ensure!(increment != 0, crate::codes::coded("22023", "INCREMENT must not be zero"));
     let min = last(|o| if let Opt::Min(n) = o { Some(*n) } else { None }).flatten().unwrap_or(if increment > 0 { 1 } else { lo });
     let max = last(|o| if let Opt::Max(n) = o { Some(*n) } else { None }).flatten().unwrap_or(if increment > 0 { hi } else { -1 });
-    ensure!(lo <= min && max <= hi, "MINVALUE ({min}) and MAXVALUE ({max}) must be within {as_type}'s range");
-    ensure!(min < max, "MINVALUE ({min}) must be less than MAXVALUE ({max})");
+    ensure!(lo <= min && max <= hi, crate::codes::coded("22023", format!("MINVALUE ({min}) and MAXVALUE ({max}) must be within {as_type}'s range")));
+    ensure!(min < max, crate::codes::coded("22023", format!("MINVALUE ({min}) must be less than MAXVALUE ({max})")));
     let start = last(|o| if let Opt::Start(n) = o { Some(Some(*n)) } else { None }).flatten().unwrap_or(if increment > 0 { min } else { max });
-    ensure!((min..=max).contains(&start), "START value ({start}) must be between MINVALUE ({min}) and MAXVALUE ({max})");
+    ensure!((min..=max).contains(&start), crate::codes::coded("22023", format!("START value ({start}) must be between MINVALUE ({min}) and MAXVALUE ({max})")));
     let cache = last(|o| if let Opt::Cache(n) = o { Some(Some(*n)) } else { None }).flatten().unwrap_or(1);
-    ensure!(cache >= 1, "CACHE ({cache}) must be greater than zero");
+    ensure!(cache >= 1, crate::codes::coded("22023", format!("CACHE ({cache}) must be greater than zero")));
     let cycle = declared.iter().rev().find_map(|o| if let Opt::Cycle(c) = o { Some(*c) } else { None }).unwrap_or(false);
     Ok(Shape { start, increment, min, max, cache, cycle, as_type })
 }

@@ -443,11 +443,11 @@ fn calls(sql: &str) -> Result<Vec<(Range<usize>, String, Option<String>)>> {
         let (text, named) = match &args[..] {
             [Token::SingleQuotedString(t)] => (t.clone(), None),
             [Token::SingleQuotedString(t), Token::Comma, Token::Word(w), Token::RArrow, Token::SingleQuotedString(k)] if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("kind") => (t.clone(), Some(k.clone())),
-            _ => bail!("pondra.find('words' [, kind => 'column']): the words to look for, in quotes"),
+            _ => bail!(crate::codes::coded("22023", "pondra.find('words' [, kind => 'column']): the words to look for, in quotes")),
         };
-        ensure!(!text.trim().is_empty(), "pondra.find: give the words to look for");
+        ensure!(!text.trim().is_empty(), crate::codes::coded("22023", "pondra.find: give the words to look for"));
         if let Some(k) = &named {
-            ensure!(known_kind(k), "pondra.find: no kind {k} (pondra.kinds lists them)");
+            ensure!(known_kind(k), crate::codes::coded("22023", format!("pondra.find: no kind {k} (pondra.kinds lists them)")));
         }
         out.push((at, text, named));
     }
@@ -628,7 +628,7 @@ fn asks<'a>(app: &'a crate::statement::App, scope: &'a crate::rights::Scope, nam
 /// `find`'s arguments as its call, with the words and the kind quoted as SQL reads them.
 fn find_call(args: &Value) -> Result<String> {
     let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
-    let text = args["text"].as_str().context("find takes text: the words to look for")?;
+    let text = args["text"].as_str().ok_or_else(|| crate::codes::coded("22023", "find takes text: the words to look for"))?;
     let kind = args["kind"].as_str().map(|k| format!(", kind => {}", quote(k))).unwrap_or_default();
     Ok(format!("SELECT * FROM pondra.find({}{kind})", quote(text)))
 }
@@ -638,11 +638,11 @@ fn find_call(args: &Value) -> Result<String> {
 /// and its `%`, `_` and `\` escaped, so they match themselves.
 fn values_call(args: &Value) -> Result<String> {
     let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
-    let object = args["object"].as_str().context("values takes object: the table or view, as SQL names it")?;
-    let column = args["column"].as_str().context("values takes column: the column to read")?;
-    let text = args["text"].as_str().context("values takes text: words in the value")?;
+    let object = args["object"].as_str().ok_or_else(|| crate::codes::coded("22023", "values takes object: the table or view, as SQL names it"))?;
+    let column = args["column"].as_str().ok_or_else(|| crate::codes::coded("22023", "values takes column: the column to read"))?;
+    let text = args["text"].as_str().ok_or_else(|| crate::codes::coded("22023", "values takes text: words in the value"))?;
     let limit = args["limit"].as_i64().unwrap_or(20);
-    ensure!(limit >= 1, "values takes a limit of at least 1");
+    ensure!(limit >= 1, crate::codes::coded("22023", "values takes a limit of at least 1"));
     let limit = limit.min(200);
     let object = object.split('.').map(quote_ident).collect::<Vec<_>>().join(".");
     let column = quote_ident(column);
@@ -655,7 +655,7 @@ fn values_call(args: &Value) -> Result<String> {
 
 /// `describe`'s argument as its call: `pondra.describe('name')`, the name a literal with `'` doubled.
 fn describe_call(args: &Value) -> Result<String> {
-    let name = args["name"].as_str().context("describe takes name: a table or view, or one of its parts (crm.sales.revenue)")?;
+    let name = args["name"].as_str().ok_or_else(|| crate::codes::coded("22023", "describe takes name: a table or view, or one of its parts (crm.sales.revenue)"))?;
     Ok(format!("SELECT * FROM pondra.describe('{}')", name.replace('\'', "''")))
 }
 
