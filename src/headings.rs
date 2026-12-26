@@ -188,7 +188,7 @@ fn list_mut(q: &mut Query) -> Option<&mut Vec<SelectItem>> {
 
 /// The look of `tree_pass`: a CREATE with a SELECT in it, a query in parentheses, or a key that is a function's name.
 pub(crate) fn pass() -> crate::passes::Pass {
-    let words = vec!["^create", "^select", "^with", "^from", "by", "distinct"];
+    let words = vec!["select", "^with", "^from", "by", "distinct"];
     crate::passes::Pass { name: "headings.made", order: 3, words, marks: vec![], literals: false, run: crate::passes::Run::Wants(wanted) }
 }
 
@@ -200,7 +200,8 @@ fn wanted(sql: &str) -> bool {
     ];
     let made = || crate::text::first_word(sql).get(..6).is_some_and(|w| w.eq_ignore_ascii_case("create")) && crate::text::contains_any_ci(sql, &["select"]);
     let within = || WITHIN.captures_iter(sql).any(|c| !c.get(1).is_some_and(|w| NO_TABLE.iter().any(|o| w.as_str().eq_ignore_ascii_case(o))));
-    sql.contains("--") || sql.contains("/*") || made() || within() || keyed(sql)
+    let commented = || (sql.contains("--") || sql.contains("/*")) && crate::text::has_word_ci(sql, &["select"]);
+    commented() || made() || within() || keyed(sql)
 }
 
 /// Is a key of an ORDER BY, a GROUP BY or a DISTINCT ON in `sql` a name that is called somewhere in it (`ORDER BY count`)?
