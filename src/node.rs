@@ -9920,6 +9920,13 @@ mod tests {
                     }
                 }
             }
+            // (a list of values as drivers send it, an array: as its IN, with the plan of as many)
+            let any = |v: [i64; 4]| format!("SELECT id FROM o WHERE customer = ANY('{{{}}}'::int4[]) AND customer <> ALL(ARRAY[{}]) ORDER BY id", v[..3].iter().map(i64::to_string).collect::<Vec<_>>().join(","), v[3]);
+            let before = plans.taken();
+            for v in [[1, 2, 3, 2], [4, 5, 6, 7], [7, 8, 90, 8], [9, 9, 9, 9]] {
+                assert_eq!(ask(any(v), vec![]).await, ask(format!("{} -- {}", any(v), uuid::Uuid::new_v4()), vec![]).await, "{v:?}");
+            }
+            assert_eq!(plans.taken() - before, 2, "kept at its second run");
             // (a value its column's type can't say is no kept plan's: 5,000,000,000 beside an INT, 2.5)
             let either = "SELECT id FROM o WHERE customer IN ($1, $2) AND total <> $3 ORDER BY id";
             for (values, rows) in [([big(3), big(5_000_000_000), big(0)], 4), ([big(3), big(4), big(2)], 7)] {
