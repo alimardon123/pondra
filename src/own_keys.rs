@@ -97,9 +97,9 @@ pub(crate) async fn look(url: &str, params: Option<&BTreeMap<String, String>>) {
 }
 
 /// The region that bucket `name` of Amazon's says it is in.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "doors")]
 async fn asked(name: &str) -> Option<String> { object_store::aws::resolve_bucket_region(name, &ClientOptions::new().with_timeout(5 * ANSWERS)).await.ok() }
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(feature = "doors"))]
 async fn asked(_: &str) -> Option<String> { None } // (a page looks for none: `look`)
 
 /// `look`, for a lake at `dir`, reached as `reaches` say.
