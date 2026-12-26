@@ -21816,7 +21816,7 @@ def begin():
             c.execute(f"INSERT INTO {t('ao')} VALUES (3, 30)")
             c.execute(f"CREATE SEQUENCE {t('ao')}_x")  # (runs at once: the ALTER first)
             c.execute("COMMIT")
-            r["at once"] = (cols(o, t("ao")), rows(o, t("ao")), len(rows(o, f"{t('ao')}_x", "z")), any(f"So did the ALTER TABLE of {t('ao')}" in m for m in notes))
+            r["at once"] = (cols(o, t("ao")), rows(o, t("ao")), o.execute(f"SELECT nextval('{t('ao')}_x')").fetchone()[0], any(f"So did the ALTER TABLE of {t('ao')}" in m for m in notes))
         t3[door] = r
     # ... and its statements read the table as it is now (READ COMMITTED): rows another session adds after the ALTER, tiered and
     # their log let go meanwhile, read from where they are, with the ALTER's column. Its own node, which keeps no log once tiered.
