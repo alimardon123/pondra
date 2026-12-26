@@ -1529,7 +1529,7 @@ mod tests {
             assert_eq!(once_mark(Some(""), &rename), None);
             assert_eq!(once_mark(Some("j3"), &rename).as_deref(), Some("ddl:j3:rename_table"));
             assert_eq!(once_mark(Some("j3"), &Ddl::RefreshView { name: "x".into() }), None);
-            assert_eq!(once_mark(Some("j3"), &Ddl::Pin { lake: "x".into(), ms: None, lease: false, release: None, renewed: false }), None);
+            assert_eq!(once_mark(Some("j3"), &Ddl::Pin { lake: "x".into(), ms: None, lease: false, release: None, renewed: false, maker: None }), None);
             assert_eq!(once_mark(Some("j3"), &Ddl::Staged { name: "x".into(), job: "j3".into(), step: Step::Swap }), None);
         }
         .await
@@ -24438,9 +24438,9 @@ mod tests {
             for renewed in [false, true] {
                 let (app, marks) = lake_app().await;
                 let (branch, now) = ("memory://no-such-branch", crate::log::now_ms());
-                let old = crate::branch::Pin { lake: branch.into(), ms: now - 3 * 3_600_000, at_ms: now - 2 * 3_600_000, lease: false, by: None, release: None, listed_ms: None };
+                let old = crate::branch::Pin { lake: branch.into(), ms: now - 3 * 3_600_000, at_ms: now - 2 * 3_600_000, lease: false, by: None, release: None, listed_ms: None, maker: None };
                 app.lake.cat.commit(vec![(crate::branch::pin_key(branch), crate::store::json(&old))], &[]).await.unwrap();
-                crate::branch::pin(&app.lake, branch, None, false, None, renewed, Some(&node)).await.unwrap();
+                crate::branch::pin(&app.lake, branch, None, false, None, renewed, Some(&node), None).await.unwrap();
                 let files = ["data/nobody/_delta_log/00000000000000000000.json", "data/nobody/g.parquet"];
                 for f in files {
                     put_x(&app, f).await;
@@ -24514,9 +24514,9 @@ mod tests {
             let gone = async |path: &str| object_store::ObjectStoreExt::delete(&app.lake.store, &object_store::path::Path::from(path)).await.unwrap();
             let branch = async || {
                 let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
-                crate::branch::pin(&app.lake, &me, None, false, None, false, Some(&node)).await.unwrap();
+                crate::branch::pin(&app.lake, &me, None, false, None, false, Some(&node), None).await.unwrap();
                 let branch = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
-                let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None };
+                let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None, reads: crate::branch::Reads::All };
                 crate::branch::make(&branch, made, &crate::rights::Scope::everything()).await.map(|_| branch)
             };
             let backup = async || {
@@ -24571,9 +24571,9 @@ mod tests {
             assert!(!past.is_empty(), "it keeps a past");
             for data in [true, false] {
                 let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
-                crate::branch::pin(&app.lake, &me, None, false, None, false, Some(&node)).await.unwrap();
+                crate::branch::pin(&app.lake, &me, None, false, None, false, Some(&node), None).await.unwrap();
                 let branch = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
-                let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data, secrets: vec![], owner: None, owner_name: None, agent: None };
+                let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data, secrets: vec![], owner: None, owner_name: None, agent: None, reads: crate::branch::Reads::All };
                 crate::branch::make(&branch, made, &crate::rights::Scope::everything()).await.unwrap();
                 let meta = of(&branch).await;
                 let named: Vec<String> = meta.versions.iter().map(|f| f.path.clone()).collect();
@@ -24669,9 +24669,9 @@ mod tests {
             }
             for (schemas, data, held) in [(vec![], true, vec!["by_whom", "in_shop", "part_of"]), (vec!["sales".to_string()], true, vec!["in_shop", "part_of"]), (vec!["sales".to_string()], false, vec!["in_shop", "part_of"])] {
                 let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
-                crate::branch::pin(&app.lake, &me, None, false, None, false, Some(&node)).await.unwrap();
+                crate::branch::pin(&app.lake, &me, None, false, None, false, Some(&node), None).await.unwrap();
                 let branch = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
-                let make = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas, data, secrets: vec![], owner: None, owner_name: None, agent: None };
+                let make = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas, data, secrets: vec![], owner: None, owner_name: None, agent: None, reads: crate::branch::Reads::All };
                 let made = crate::branch::make(&branch, make, &crate::rights::Scope::everything()).await.unwrap();
                 let orders = branch.cat.meta(&crate::store::table_key("sales.orders")).await.unwrap().expect("its table");
                 assert_eq!(orders.links().map(|c| c.name.as_str()).collect::<Vec<_>>(), held);
@@ -24696,10 +24696,10 @@ mod tests {
             assert!(format!("{err:#}").contains("ice's versions are kept by iceberg"), "{err:#}");
             // (a branch made of this lake: its base's pin written, as `pin_in` writes it, so the make reads the base)
             let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
-            let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None, listed_ms: None };
+            let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None, listed_ms: None, maker: None };
             app.lake.cat.commit(vec![(crate::branch::pin_key(&me), crate::store::json(&pin))], &[]).await.unwrap();
             let branch = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
-            let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None };
+            let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None, reads: crate::branch::Reads::All };
             let err = crate::branch::make(&branch, made, &crate::rights::Scope::everything()).await.unwrap_err();
             assert_eq!(crate::codes::of(&err), "0A000");
             assert!(format!("{err:#}").contains("ice's versions are kept by iceberg"), "{err:#}");
@@ -24811,18 +24811,18 @@ mod tests {
             crate::format::require(&app.lake, crate::format::JOINED_KEYS, "a test's base").await.unwrap();
             let at = crate::format::of(&app.lake.cat).await.unwrap().format;
             let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
-            let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None, listed_ms: None };
+            let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None, listed_ms: None, maker: None };
             app.lake.cat.commit(vec![(crate::branch::pin_key(&me), crate::store::json(&pin))], &[]).await.unwrap();
             let branch = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
-            let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None };
+            let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None, reads: crate::branch::Reads::All };
             crate::branch::make(&branch, made, &crate::rights::Scope::everything()).await.unwrap();
             assert!(crate::format::of(&branch.cat).await.unwrap().format >= at);
             let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
-            let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None, listed_ms: None };
+            let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None, listed_ms: None, maker: None };
             app.lake.cat.commit(vec![(crate::branch::pin_key(&me), crate::store::json(&pin))], &[]).await.unwrap();
             let branch2 = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
             crate::format::as_if_a_node_knew(&branch2, at - 1);
-            let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None };
+            let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None, reads: crate::branch::Reads::All };
             let err = crate::branch::make(&branch2, made, &crate::rights::Scope::everything()).await.unwrap_err();
             assert!(format!("{err:#}").contains(&format!("format {at}")), "{err:#}");
             marks.abort();
@@ -28312,7 +28312,7 @@ mod tests {
             run_sql(&app, &node, "INSERT INTO ice VALUES (4)").await.unwrap();
             let (ids, ts) = snapshots_of(&own_metadata(&app, "ice").await.1);
             assert_eq!((ids.len(), ts.len()), (4, 4));
-            let pin = crate::branch::Pin { lake: "memory://no-such-branch".into(), ms: pin_ms, at_ms: crate::log::now_ms(), lease: false, by: None, release: None, listed_ms: None };
+            let pin = crate::branch::Pin { lake: "memory://no-such-branch".into(), ms: pin_ms, at_ms: crate::log::now_ms(), lease: false, by: None, release: None, listed_ms: None, maker: None };
             app.lake.cat.commit(vec![("pn/i9g".to_string(), crate::store::json(&pin))], &[]).await.unwrap();
             let held = crate::pins::held(&app.lake).await.unwrap();
             assert_eq!(held.map(|h| h.0), Some(pin_ms), "the pin is the oldest moment held: {held:?}");

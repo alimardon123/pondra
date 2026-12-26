@@ -1304,7 +1304,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             Stmt::Ddl(vec![unless(v.if_not_exists, &name, "relation", Ddl::CreateView { name: name.clone(), sql, replace: v.or_replace, facts, text, about })])
         }
         Statement::CreateDatabase { db_name, if_not_exists, location, clone, .. } => {
-            let clone = clone.map(|c| crate::branch::CloneOf { from: object(&c).to_lowercase(), schemas: vec![], data: true, owner: None, agent: None });
+            let clone = clone.map(|c| crate::branch::CloneOf { from: object(&c).to_lowercase(), schemas: vec![], data: true, owner: None, agent: None, reads: Default::default() });
             Stmt::Ddl(vec![Ddl::CreateDatabase { name: object(&db_name).to_lowercase(), if_not_exists, dir: location, clone }])
         }
         Statement::DetachDuckDBDatabase { if_exists, database_alias, .. } => Stmt::Ddl(vec![Ddl::Detach { name: ident(&database_alias), if_exists }]),
@@ -5769,7 +5769,7 @@ pub async fn reserve(lake: &Lake) -> Option<crate::log::Reserved> {
 /// sent with (`apply_once`).
 pub async fn ddl_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, d: crate::ddl::Ddl, by: &crate::auth::Principal, job: Option<&str>) -> Result<Value> {
     match d {
-        crate::ddl::Ddl::Refresh { database, tables, pinned } => crate::branch::refresh(lake, seq, lock, (database, tables, pinned), by).await,
+        crate::ddl::Ddl::Refresh { database, tables, pinned, reads } => crate::branch::refresh(lake, seq, lock, (database, tables, pinned, reads), by).await,
         crate::ddl::Ddl::SetLocation { database, to } => crate::memory::set_location(lake, &database, &to, &by.scope).await, // (copies outside the lake's lock: `memory.rs`)
         crate::ddl::Ddl::RefreshView { name } => crate::rerun::refresh_here(lake, &name).await, // (it waits for the view's run, which takes the lock)
         d @ (crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. }) => Box::pin(crate::backup::statement(lake, Some(lock), d, &by.scope)).await, // (on the heap, as in `sent_one`; a request the leader takes: its own owner, beside its lock)

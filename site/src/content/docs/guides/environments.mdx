@@ -220,13 +220,18 @@ pondra branch -d orders-by-channel
   another); prod starts empty on its server. Test is then kept, with whatever QA adds to it; `--fresh`
   makes a clone again from where it came from. The console's `git_checkout` of a branch makes the
   branch's database the same way ([Git folders](/pondra/guides/git/#branches)).
-- **A branch is its maker's.** `GRANT CLONE ON DATABASE prod TO developers` is all a developer needs to
-  make one, and only its maker or an admin drops it. Its maker is its superuser, a user made here or
+- **A branch is its maker's.** `GRANT CLONE ON DATABASE prod TO developers` lets a developer make one (with `GRANT
+  SELECT` on what they work with, below), and only its maker or an admin drops it. Its maker is its superuser, a user made here or
   someone [single sign-on](/pondra/guides/single-sign-on/) lets in with `USERS 'any'` (the grant then
   goes to a role its groups name). A branch a token makes (`admin`, `writer`) has no maker: an admin
   drops it. Test and the pull requests' databases are CI's.
   A branch a CLONE grant makes lives beside the database it is made from (no `LOCATION`, which is a
   superuser's), and its maker renews only the pins it made.
+- **A branch shows its maker no row they can't read in its base.** CLONE lets someone make a branch; `SELECT` decides
+  which tables come with their rows. A table the maker may not read whole (some columns, some rows, or not at all)
+  comes empty, with its definition, and the clone names it: `without rows, as ann may not read them whole in prod:
+  hr.pay (GRANT SELECT ON … TO ann)`. A materialized view goes by its own grant. `REFRESH` asks again: a table granted
+  since comes whole, and one still not readable is refused by name, or skipped and named when no table is.
   Each project's CI is in [Continuous integration](/pondra/guides/projects/#continuous-integration).
 - **A branch's tasks wait to be resumed.** A task made in a branch or in test starts suspended, as the
   tasks it was cloned with do, so nothing in a branch reaches the outside on a schedule. `ALTER TASK name
@@ -256,15 +261,18 @@ server = "https://dev.acme.com"
 
 Dev's nodes never hold a key that writes production's bucket, yet a branch of production on dev still
 copies no data. Dev reads production's files with a key that only reads them, and asks production's
-leader to pin the tables it branches, with a token that may do nothing else. [`pondra ci init`](/pondra/guides/projects/#continuous-integration)
+leader to pin the tables it branches, with a token of a user that may only clone and read them. [`pondra ci init`](/pondra/guides/projects/#continuous-integration)
 makes that token's user on production and prints what to run on each other server, which by hand is:
 
 ```sql norun
--- On production: a user that may only clone
+-- On production: a user that may only clone, and read what it clones
 CREATE USER ci_link;
 
 -- Let the user clone the production database
 GRANT CLONE ON DATABASE prod TO ci_link;  -- or ON SCHEMA sales: just those
+
+-- The tables whose rows branches on dev may have: the others come empty
+GRANT SELECT ON ALL TABLES TO ci_link;  -- or ON SCHEMA sales: just those
 
 -- A token that answers the clone, shown once
 CREATE TOKEN clone FOR USER ci_link;

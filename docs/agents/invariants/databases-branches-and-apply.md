@@ -240,4 +240,17 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    plan of a change that hasn't passed is never kept. A plan's id does not cover the path; the record keeps the files, `tested`,
    `passed` and the path it ran with. Judged by the unit tests of `apply::files_hash` and `envs::release_path`, and by
    `tools/project_check.py`'s release-path checks, which fail without the check.
-641. **What reaches outside waits in a clone until the branch binds it: a connection, an attached lake, an outside catalog or a function's address copied from its base is refused (55000) while it waits, and only a bind here clears the mark** (`branch::copied`, `branch::waits`, `ADR-162`). `make` marks each base copy of `cn/`, `a/`, `o/` and `f/` (not an attachment at a moment, not an agent's branch, not an attachment over a connection, which waits with it); the openings refuse by the one helper's words; CREATE OR REPLACE and ALTER CONNECTION, a plain ATTACH over the entry, POST `/functions/{name}` and an apply's own statement clear it. `apply.rs` skips an attachment only when it is present and not waiting. Judged by `tools/environments_check.py`'s `waiting_check`: each of the four is refused with its words in a branch, works in its base, and works once bound; a stand-in server counts no request from the branch before binding.
+640. **In a branch, its maker reads through SQL no row of the base that they may not read in the base** (`branch::door`,
+   `branch/withheld.rs`, `make`, `refresh_body`, ADR-162): a table they don't read whole there (every column, every row) comes with no
+   rows, and none is in the branch's catalog, log or files. It goes by a list of what may come, stamped where the statement comes in: a
+   missing list, a table made since it and a hidden table whose owner isn't known are withheld. A hidden table goes as its owner
+   (`Rows::owner_of`), and the log is folded, never copied, unless the maker reads everything. The base's pin keeps the maker, whose
+   rights a REFRESH asks again there; a base on another server goes by the user its pin is asked with. `cargo test --lib withheld`;
+   `environments_check.py` (`withheld_check`, and `--across`: "a base on another server goes by the rights of the user…").
+641. **What reaches outside waits in a clone until the branch binds it: a connection, an attached lake, an outside catalog or a function's address
+   copied from its base is refused (55000) while it waits, and only a bind here clears the mark** (`branch::copied`, `branch::waits`, `ADR-162`).
+   `make` marks each base copy of `cn/`, `a/`, `o/` and `f/` (not an attachment at a moment, not an agent's branch, not an attachment over a
+   connection, which waits with it); the openings refuse by the one helper's words; CREATE OR REPLACE and ALTER CONNECTION, a plain ATTACH over the
+   entry, POST `/functions/{name}` and an apply's own statement clear it. `apply.rs` skips an attachment only when it is present and not waiting.
+   Judged by `tools/environments_check.py`'s `waiting_check`: each of the four is refused with its words in a branch, works in its base, and works
+   once bound; a stand-in server counts no request from the branch before binding.
