@@ -5080,7 +5080,9 @@ impl Unique {
     /// since are.
     async fn held(&mut self, lake: &Lake, table: &str, stored: &TableMeta, rows: &RecordBatch, texts: &[String]) -> Result<Option<String>> {
         self.asked += 1;
-        if self.read.is_none() && self.asked < AT_HAND {
+        // (a keyed COPY's rows stand in for the table's of their keys, whose values nobody read: the query below leaves those rows out)
+        let copied = with_txn(|t| t.tables.get(table).is_some_and(|c| !c.loads.is_empty())).unwrap_or(false);
+        if self.read.is_none() && self.asked < AT_HAND && !copied {
             if let Some(held) = crate::constraints::held_at_hand(lake, table, stored, &self.own.key, rows).await? {
                 return Ok(held);
             }
