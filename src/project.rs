@@ -1146,15 +1146,23 @@ fn run_link() -> Option<String> {
     }
 }
 
-/// `pondra approve ID`: the node accepts the plan that waits (`POST /approve`, as `CALL approve`), as the approver's sign-in
-/// says. Then `pondra apply` runs it.
+/// `pondra approve ID`: the plan is read first (`pondra.plans`), so the approver sees its steps; then the node accepts it
+/// (`POST /approve`, as `CALL approve`), as the approver's sign-in says. Then `pondra apply` runs it.
 async fn approve_env(at: &Where, id: &str, note: Option<String>) -> Result<(String, bool)> {
     let dir = Path::new(&at.project);
     let toml = read_toml(dir)?;
     let env = env_of(at, &toml, dir)?;
     let node = node(at, &toml, &env).await?;
+    let found = node.sql(&format!("SELECT steps FROM pondra.plans WHERE id = '{}'", id.replace('\'', "''"))).await?;
+    let steps: Vec<Value> = match found.get(0).map(|r| &r["steps"]) {
+        Some(Value::String(text)) => serde_json::from_str(text)?,
+        Some(Value::Array(list)) => list.clone(),
+        _ => vec![],
+    };
     node.post("/approve", json!({"plan": id, "note": note})).await?;
-    Ok((format!("{env}: plan {id} approved: pondra apply --env {env} runs it\n"), true))
+    let mut out = if steps.is_empty() { "  nothing to change\n".to_string() } else { steps_text(&steps) };
+    out.push_str(&format!("{env}: plan {id} approved: pondra apply --env {env} runs it\n"));
+    Ok((out, true))
 }
 
 /// Asks an environment's node `rel` with the project's files, as `pondra plan` does (a database that is a clone is
