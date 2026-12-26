@@ -1,0 +1,198 @@
+# A field, a key or a path is read beside the scan where it is one of a column (src/apart.rs `Leaves`), and a value worked out on
+# the way, a default document, a cast text, a struct made of a quotient, where its select list is: below the LEFT JOIN, the filter or
+# the LIMIT that list reads from it was NULL for a row without a match, or refused for a row left out (12-26). Postgres 16's
+# answers, and DuckDB's for a STRUCT and a MAP.
+statement ok
+CREATE TABLE wo_d (id INT, x INT)
+
+statement ok
+INSERT INTO wo_d VALUES (1, 0), (2, 5), (3, 2), (4, 1)
+
+statement ok
+CREATE TABLE wo_q (id INT, j JSONB, t TEXT)
+
+statement ok
+INSERT INTO wo_q VALUES (1, '{"k": "a"}', '{"k": "a"}'), (2, '{"k": null}', 'none of it'), (3, NULL, '{"k": "c"}')
+
+# A default document stands for one that isn't there: its path is read from it, not from the row the join didn't find
+query IT
+SELECT id, j ->> 'k' AS k FROM (SELECT d.id, coalesce(q.j, '{"k": "none"}') AS j FROM wo_d d LEFT JOIN wo_q q ON q.id = d.id) z ORDER BY id
+----
+1 a
+2 NULL
+3 none
+4 none
+
+query I
+SELECT id FROM (SELECT d.id, coalesce(q.j, '{"k": "none"}') AS j FROM wo_d d LEFT JOIN wo_q q ON q.id = d.id) z WHERE j ->> 'k' = 'none' ORDER BY id
+----
+3
+4
+
+query TI
+SELECT j ->> 'k' AS k, count(*) AS n FROM (SELECT d.id, coalesce(q.j, '{"k": "none"}') AS j FROM wo_d d LEFT JOIN wo_q q ON q.id = d.id) z GROUP BY j ->> 'k' ORDER BY k NULLS FIRST
+----
+NULL 1
+a 1
+none 2
+
+query IT
+SELECT id, j ->> 'k' AS k FROM (SELECT d.id, jsonb_build_object('k', coalesce(q.id, -1)) AS j FROM wo_d d LEFT JOIN wo_q q ON q.id = d.id) z ORDER BY id
+----
+1 1
+2 2
+3 3
+4 -1
+
+query ITT
+SELECT id, j ->> 'k' AS k, j2 ->> 'k' AS k2 FROM (SELECT d.id, CASE WHEN q.id IS NULL THEN '{"k": "new"}' ELSE q.j END AS j, q.j AS j2 FROM wo_d d LEFT JOIN wo_q q ON q.id = d.id) z ORDER BY id
+----
+1 a a
+2 NULL NULL
+3 NULL NULL
+4 new NULL
+
+query IT
+SELECT q.id, j ->> 'k' AS k FROM (SELECT q.id, coalesce(q.j, '{"k": "none"}') AS j FROM wo_q q FULL JOIN (SELECT 9 AS id) o ON o.id = q.id) q ORDER BY 1, 2
+----
+1 a
+2 NULL
+3 none
+NULL none
+
+# A document is read only where the filter below kept its row, and only of the rows a limit took
+query T
+SELECT q.j ->> 'k' AS k FROM (SELECT t::jsonb AS j FROM wo_q WHERE t LIKE '{%') q ORDER BY 1
+----
+a
+c
+
+query T
+SELECT (q.j -> 'k')::text AS k FROM (SELECT t::jsonb AS j FROM (SELECT t FROM wo_q ORDER BY id LIMIT 1) p) q
+----
+"a"
+
+query T
+SELECT q.j ->> 'k' AS k FROM (SELECT q.t::jsonb AS j FROM wo_d d JOIN wo_q q ON q.id = d.id AND q.id <> 2) q ORDER BY 1
+----
+a
+c
+
+query T
+SELECT j ->> 'v' AS v FROM (SELECT jsonb_build_object('v', 10 / x) AS j FROM (SELECT x FROM wo_d WHERE x <> 0) q) z ORDER BY 1
+----
+10
+2
+5
+
+query I
+SELECT count(DISTINCT v) AS n FROM (SELECT j ->> 'v' AS v FROM (SELECT jsonb_build_object('v', random()) AS j FROM (SELECT DISTINCT x > 1 AS g FROM wo_d) q) z) y
+----
+2
+
+# Two paths of a WITH query that is read twice
+query TTI
+WITH w AS (SELECT id, j FROM wo_q ORDER BY id LIMIT 2) SELECT a.j ->> 'k' AS a, (b.j -> 'k')::text AS b, b.id FROM w a JOIN w b ON a.id = b.id ORDER BY 3
+----
+a "a" 1
+NULL null 2
+
+query TTI
+WITH w AS (SELECT id, j, t FROM wo_q ORDER BY id LIMIT 1) SELECT w.j ->> 'k' AS a, (SELECT max(w.t) FROM w) AS t, (SELECT count(*) FROM w) AS n FROM w
+----
+a {"k": "a"} 1
+
+query TI
+WITH w AS (SELECT id, j FROM wo_q ORDER BY id LIMIT 2) SELECT j ->> 'k' AS a, (SELECT sum(id) FROM w) AS n FROM w ORDER BY id
+----
+a 3
+NULL 3
+
+statement ok
+DROP TABLE wo_q
+
+statement ok
+DROP TABLE wo_d
+
+# The same of a STRUCT and a MAP
+statement ok
+CREATE TABLE wo_s (id INT, s STRUCT(a INT, b TEXT))
+
+statement ok
+INSERT INTO wo_s VALUES (1, {'a': 5, 'b': 'x'}), (2, {'a': NULL, 'b': 'y'}), (3, NULL)
+
+statement ok
+CREATE TABLE wo_d (id INT, x INT)
+
+statement ok
+INSERT INTO wo_d VALUES (1, 0), (2, 5), (3, 2), (4, 1)
+
+query II
+SELECT id, s.a FROM (SELECT d.id, coalesce(q.s, {'a': 9, 'b': 'z'}) AS s FROM wo_d d LEFT JOIN wo_s q ON q.id = d.id) z ORDER BY 1
+----
+1 5
+2 NULL
+3 9
+4 9
+
+query II
+SELECT id, s.a FROM (SELECT d.id, struct_pack(a := (SELECT count(*) FROM wo_s c WHERE c.id = d.x)) AS s FROM wo_d d) z ORDER BY 1
+----
+1 0
+2 0
+3 1
+4 1
+
+query II
+SELECT id, m['k'] AS k FROM (SELECT d.id, map(['k'], [coalesce(q.id, -1)]) AS m FROM wo_d d LEFT JOIN wo_s q ON q.id = d.id) z ORDER BY 1
+----
+1 1
+2 2
+3 3
+4 -1
+
+query II
+SELECT id, s.a FROM (SELECT id, struct_pack(a := v) AS s FROM (SELECT d.id, coalesce(q.v, 0) AS v FROM wo_d d LEFT JOIN (SELECT id, 5 AS v FROM wo_s) q ON q.id = d.id) p) z ORDER BY 1
+----
+1 5
+2 5
+3 5
+4 0
+
+query I
+SELECT s.a FROM (SELECT struct_pack(a := 10 / x) AS s FROM (SELECT x FROM wo_d WHERE x <> 0) q) z ORDER BY 1
+----
+2
+5
+10
+
+query II
+SELECT z.id, q.id AS q FROM (SELECT d.id, coalesce(q.s, {'a': 5, 'b': 'z'}) AS s FROM wo_d d LEFT JOIN wo_s q ON q.id = d.id) z JOIN wo_s q ON q.s.a = z.s.a ORDER BY 1
+----
+1 1
+3 1
+4 1
+
+query ITI
+WITH w AS (SELECT id, s FROM wo_s ORDER BY id LIMIT 2) SELECT a.s.a AS a, b.s.b AS b, b.id FROM w a JOIN w b ON a.id = b.id ORDER BY 3
+----
+5 x 1
+NULL y 2
+
+query IT
+WITH w AS (SELECT id, s FROM wo_s ORDER BY id LIMIT 2) SELECT s.a AS a, (SELECT max(s.b) FROM w) AS n FROM w ORDER BY 1
+----
+5 y
+NULL y
+
+query I
+SELECT s.t FROM (SELECT struct_pack(t := n) AS s FROM (WITH w AS (SELECT id, x FROM wo_d ORDER BY x DESC LIMIT 2) SELECT x, (SELECT sum(x) FROM w) AS n FROM w) q) z
+----
+7
+7
+
+statement ok
+DROP TABLE wo_s
+
+statement ok
+DROP TABLE wo_d
