@@ -7542,10 +7542,10 @@ def streams():
     q = lambda s, port=A.port: sql(port, s)
     base = 1_790_000_000 // 3600 * 3600
     iso = lambda s: datetime.datetime.fromtimestamp(s, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    q("CREATE TABLE orders (id BIGINT, amount DOUBLE, ts TIMESTAMP)")
-    q("CREATE TABLE payments (order_id BIGINT, paid DOUBLE, ts TIMESTAMP)")
-    q("""CREATE MATERIALIZED VIEW paid WITH (join = 'streams', time = 'ts', within_secs = 600) AS
-         SELECT o.id, o.amount, p.paid FROM orders o JOIN payments p ON o.id = p.order_id AND p.ts BETWEEN o.ts AND o.ts + INTERVAL '10 minutes'""")
+    q("CREATE TABLE orders (id BIGINT, amount DOUBLE, \"Ts\" TIMESTAMP)")  # (named in quotes: the join finds it as it is stored)
+    q("CREATE TABLE payments (order_id BIGINT, paid DOUBLE, \"Ts\" TIMESTAMP)")
+    q("""CREATE MATERIALIZED VIEW paid WITH (join = 'streams', time = 'Ts', within_secs = 600) AS
+         SELECT o.id, o.amount, p.paid FROM orders o JOIN payments p ON o.id = p.order_id AND p."Ts" BETWEEN o."Ts" AND o."Ts" + INTERVAL '10 minutes'""")
     rng, want, orders, payments = random.Random(5), set(), [], []
     for i in range(300):
         t = base + i * 7
