@@ -349,6 +349,7 @@ struct Txn {
     turned: u64,            // how often rows kept before were changed in their places, not added to (`Unique::follow`)
     reads: BTreeMap<String, Reads>,
     marks: Vec<Mark>,       // its savepoints, oldest first (ADR-067 §9)
+    part: u32,              // how many it took so far: the part of it that takes locks now (`locks::Req::part`)
     kept: Kept,             // the DDL it keeps until COMMIT (`Kept`)
     staged: Vec<Staged>,   // the tables its CREATE TABLEs made under hidden names (`made_as`): dropped at its end, unless COMMIT named them
     failed: Option<String>,
@@ -639,11 +640,12 @@ impl Drop for Opened {
     }
 }
 
-/// A savepoint: the transaction's kept writes and reads as they were when it was taken. ROLLBACK TO puts them back; the
-/// row locks taken since stay held until the transaction ends.
+/// A savepoint: the transaction's kept writes and reads as they were when it was taken. ROLLBACK TO puts them back, and lets go
+/// of the row locks taken since (ADR-184).
 #[derive(Clone)]
 struct Mark {
     name: String,
+    part: u32, // (the locks taken since are of this part of the transaction, or a later one: `Txn::part`)
     tables: BTreeMap<String, Changes>,
     reads: BTreeMap<String, Reads>,
     kept: Kept,
@@ -3152,7 +3154,7 @@ async fn word_in(app: &crate::app::App, s: &str, word: &str, sql: &str, job: Opt
         "BEGIN" => begin(app, s, sql, false, job).await,
         "SAVEPOINT" => savepoint(s, sql),
         "RELEASE" => release_savepoint(s, sql),
-        "ROLLBACK TO" => rollback_to(s, sql),
+        "ROLLBACK TO" => rollback_to(s, sql).await,
         "ROLLBACK" if held(&at, s) && !implicit => {
             end(&at, s);
             Ok(("ROLLBACK", None))
@@ -3180,7 +3182,8 @@ fn savepoint(s: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
     let name = savepoint_name(sql)?;
     on_open(s, "SAVEPOINT", "SAVEPOINT", |t| {
         refused(t, || None)?;
-        t.marks.push(Mark { name, tables: t.tables.clone(), reads: t.reads.clone(), kept: t.kept.clone(), keys: key_columns_of(t), sets: t.owed.sets.clone(), waits: t.waits.clone(), moved: false });
+        t.part += 1;
+        t.marks.push(Mark { name, part: t.part, tables: t.tables.clone(), reads: t.reads.clone(), kept: t.kept.clone(), keys: key_columns_of(t), sets: t.owed.sets.clone(), waits: t.waits.clone(), moved: false });
         Ok(())
     })
 }
@@ -3201,13 +3204,14 @@ fn release_savepoint(s: &str, sql: &str) -> Result<(&'static str, Option<String>
 
 /// `ROLLBACK [WORK] TO [SAVEPOINT] name`: the kept writes and reads go back to the savepoint, which stays, and a failed
 /// state is cleared, so the transaction goes on. The session's settings are as they were then too. Row locks taken since
-/// stay held until it ends (ADR-067 §9).
-fn rollback_to(s: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
+/// are let go of (ADR-184).
+async fn rollback_to(s: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
     let name = savepoint_name(sql)?;
-    let mut then = None;
+    let (mut then, mut locked) = (None, None);
     let out = on_open(s, "ROLLBACK TO SAVEPOINT", "ROLLBACK", |t| {
         let i = mark_of(t, &name)?;
-        let Mark { tables, reads, kept, keys, sets, waits, .. } = t.marks[i].clone();
+        let Mark { part, tables, reads, kept, keys, sets, waits, .. } = t.marks[i].clone();
+        locked = t.locked.then(|| (place(t), part));
         // (the savepoint's tables alone: one of a name since may be another, with another key)
         t.by_key = keys.iter().map(|(name, key)| Ok((name.clone(), ByKey::of(key, tables.get(name))?))).collect::<Result<_>>()?;
         (t.tables, t.reads, t.kept, t.waits) = (tables, reads, kept, waits);
@@ -3222,6 +3226,9 @@ fn rollback_to(s: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
     })?;
     if let (Some(n), Some((now, then))) = (crate::temp::here(), then) {
         n.at.set(s, |x| back(&mut x.settings, &now, &then)); // (past the book's lock: `After`)
+    }
+    if let Some((place, part)) = locked {
+        crate::locks::back_to(place, part).await;
     }
     Ok(out)
 }
@@ -3389,7 +3396,7 @@ fn start(app: &crate::app::App, s: &str, level: Level, read_only: bool, job: Opt
     let id = uuid::Uuid::new_v4().simple().to_string(); // (fresh each time: a leader refuses locks to an id that ended)
     let txn = Txn {
         id, job, again: false, lake: Arc::downgrade(&app.lake), level, read_only, snapshot: app.lake.visible(), ran: implicit.is_some(), leader: leader_of(app), protocol,
-        locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), turned: 0, reads: BTreeMap::new(), marks: vec![], kept: Kept::default(), staged: vec![], failed: None,
+        locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), turned: 0, reads: BTreeMap::new(), marks: vec![], part: 0, kept: Kept::default(), staged: vec![], failed: None,
         used: Instant::now(), idle, busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit, inserted: 0, waits: Waits::default(),
     };
     book.txns.insert(s.to_string(), txn);
@@ -4048,6 +4055,9 @@ fn is_setting(sql: &str) -> bool {
 
 // ---------------------------------------------------------------- the idle end, and locks let go
 
+/// The part of the session's transaction `owner` that takes a lock now (`Txn::part`): 0 for any other owner.
+pub fn part_of(owner: &str) -> u32 { with_txn(|t| if t.id == owner { t.part } else { 0 }).unwrap_or(0) }
+
 fn place(t: &Txn) -> Place { (t.lake.clone(), t.leader.clone(), t.id.clone()) }
 
 /// Ends open transaction `t` where it stands (its idle time ran out, `upkeep`, or its node stops, `stop`): its writes are
@@ -4679,13 +4689,25 @@ async fn upsert_point(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Ar
         return Ok(None); // (a lookup finds the row of one spelling alone)
     }
     let (key, proposed, inserted) = (&key, &proposed, &inserted);
-    let (done, at, keys) = passes(l, snapshot, |at| async move {
-        let Some(meta) = entry_now(l).await? else { return Ok((None, vec![])) };
-        let found = or_sql(l, upsert_row(l, &meta, key, proposed, inserted, at, m.alias(), p).await)?;
-        let keys = if found.is_some() { vec![key.clone()] } else { vec![] };
-        Ok((found, keys))
-    })
-    .await?;
+    // (a row that a transaction's DO NOTHING leaves as it is isn't locked: two that each find a customer there don't wait for each other)
+    let stays = |found: &Option<(Vec<RecordBatch>, Vec<RecordBatch>)>| p.update.is_none() && l.txn && found.as_ref().is_some_and(|(_, new)| new.is_empty());
+    let (mut start, stays) = (snapshot, &stays);
+    let (done, at, keys) = loop {
+        let (done, at, keys) = passes(l, start, |at| async move {
+            let Some(meta) = entry_now(l).await? else { return Ok((None, vec![])) };
+            let found = or_sql(l, upsert_row(l, &meta, key, proposed, inserted, at, m.alias(), p).await)?;
+            let keys = if found.is_some() && !stays(&found) { vec![key.clone()] } else { vec![] };
+            Ok((found, keys))
+        })
+        .await?;
+        match stays(&done) && l.locking {
+            true => match looked_past(l, key, at).await? {
+                Some(moved) => start = moved,
+                None => break (done, at, keys),
+            },
+            false => break (done, at, keys),
+        }
+    };
     let Some((old, mut new)) = done else { return Ok(None) };
     let found = match old.is_empty() {
         false => shape_new(writer, &old, &mut new).await?, // (a held row's new version, by the SET: a row no one holds takes `inserted`, shaped)
@@ -4703,6 +4725,16 @@ async fn upsert_point(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Ar
     let mut found = found;
     let old = crate::change::kept_back(stored, writer.rules(), old, &mut found)?;
     Ok(Some(((old, new, at, keys), found)))
+}
+
+/// Waits for the transaction that holds `key`'s lock, if one does, and locks nothing (ADR-184): it may delete the row that was there at
+/// commit `at`. The commit to look again at, where the row changed since; None: it is as it was.
+async fn looked_past(l: &Locks<'_>, key: &[String], at: u64) -> Result<Option<u64>> {
+    let keys = [key.to_vec()];
+    l.taken.store(true, Ordering::SeqCst);
+    mark_locked(); // (set first, as `locks::passes` does: a wait that fails has a place to give up)
+    let free = crate::locks::pass_by(l.app, &l.owner, &crate::locks::resources(l.name, &keys), l.wait).await?;
+    Ok(crate::locks::changed(l, l.name, l.meta, at, &keys).await?.then_some(free))
 }
 
 /// One pass of `upsert_point` as of commit `at`, under the key's lock: `(old, new)` as `change_keys` gives them, with a key no
@@ -8777,7 +8809,7 @@ mod tests {
         Txn {
             id: id.into(), job: None, again: false, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), turned: 0, reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0, waits: Waits::default(),
+            marks: vec![], part: 0, kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0, waits: Waits::default(),
         }
     }
 
@@ -8879,7 +8911,7 @@ mod tests {
         let txn = |state: State, used: Instant, busy: usize| Txn {
             id: "t".into(), job: None, again: false, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), turned: 0, reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used, idle: Idle::of(&a, "ann~b"), busy, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0, waits: Waits::default(),
+            marks: vec![], part: 0, kept: Kept::default(), staged: vec![], failed: None, used, idle: Idle::of(&a, "ann~b"), busy, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0, waits: Waits::default(),
         };
         a.book.lock().unwrap().txns.insert("ann~b".into(), txn(State::Open, Instant::now(), 0));
         // (d and e are old too: a statement of d runs, and e's client is answered, so neither is quiet)
@@ -8957,7 +8989,7 @@ mod tests {
         let txn = Txn {
             id: "t".into(), job: None, again: false, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), turned: 0, reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0, waits: Waits::default(),
+            marks: vec![], part: 0, kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0, waits: Waits::default(),
         };
         at.book.lock().unwrap().txns.insert("ann~t".into(), txn);
         let here = Some(crate::temp::Named::new("ann~t".into(), at.clone()));

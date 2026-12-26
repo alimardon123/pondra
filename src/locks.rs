@@ -75,7 +75,8 @@ fn party(owner: &str) -> &str { owner.split_once('/').map_or(owner, |(p, _)| p) 
 pub struct Table {
     lease: Duration,
     locks: HashMap<String, Lock>,
-    held: HashMap<String, HashSet<String>>, // owner → the keys it holds
+    held: HashMap<String, HashMap<String, u32>>, // owner → the keys it holds, each with the part of its transaction that took it
+    parts: HashMap<String, u32>,            // owner → the part it is in (`Req::part`; none: 0)
     leases: HashMap<String, Instant>,       // owner → until when its locks last
     ended: HashMap<String, Instant>,        // owner → until when it is refused: it let its locks go
     waiting: HashMap<String, (String, u64)>, // owner → the key it waits for, and its place's token
@@ -110,6 +111,7 @@ impl Table {
             lease,
             locks: HashMap::new(),
             held: HashMap::new(),
+            parts: HashMap::new(),
             leases: HashMap::new(),
             ended: HashMap::new(),
             waiting: HashMap::new(),
@@ -214,18 +216,35 @@ impl Table {
 
     /// `release` for an owner that asks once and never again (`writing`): nothing of it is kept.
     fn let_go(&mut self, owner: &str, now: Instant) {
-        for key in self.held.remove(owner).unwrap_or_default() {
-            if let Some(lock) = self.locks.get_mut(&key) {
-                if lock.holder.as_deref() == Some(owner) {
-                    lock.holder = None;
-                }
-            }
-            self.settle(&key, now);
-        }
+        self.back_to(owner, 0, now);
+        self.held.remove(owner);
+        self.parts.remove(owner);
         self.leases.remove(owner);
         self.outside.remove(owner);
         self.unwait(owner, now); // (its transaction is over, so a wait it has fails)
         self.leave_all(owner);
+    }
+
+    /// `owner`'s next locks are of `part` of its transaction (`Req::part`).
+    fn in_part(&mut self, owner: &str, part: u32) {
+        match part {
+            0 => self.parts.remove(owner),
+            n => self.parts.insert(owner.to_string(), n),
+        };
+    }
+
+    /// `owner` lets go of the locks it took in `part` of its transaction and after it (ADR-184). One it had before stays, asked for again
+    /// since or not.
+    fn back_to(&mut self, owner: &str, part: u32, now: Instant) {
+        let Some(keys) = self.held.get_mut(owner) else { return };
+        let gone: Vec<String> = keys.iter().filter(|(_, taken)| **taken >= part).map(|(key, _)| key.clone()).collect();
+        for key in gone {
+            self.held.get_mut(owner).and_then(|keys| keys.remove(&key));
+            if let Some(lock) = self.locks.get_mut(&key).filter(|l| l.holder.as_deref() == Some(owner)) {
+                lock.holder = None;
+            }
+            self.settle(&key, now);
+        }
     }
 
     /// `owner` stops appending to `table` (`leave`), or to every table (`release`). A closer waiting for its append goes on.
@@ -359,7 +378,7 @@ impl Table {
             if w.grant.send(()).is_ok() {
                 lock.holder = Some(w.owner.clone());
                 self.leases.insert(w.owner.clone(), now + lease);
-                self.held.entry(w.owner.clone()).or_default().insert(key.to_string());
+                self.held.entry(w.owner.clone()).or_default().insert(key.to_string(), self.parts.get(&w.owner).copied().unwrap_or(0));
                 if self.waiting.get(&w.owner).is_some_and(|(_, t)| *t == w.token) {
                     self.waiting.remove(&w.owner);
                 }
@@ -373,7 +392,7 @@ impl Table {
     /// Gives `key` to `owner` (it is free), with its lease from `now`.
     fn grant(&mut self, owner: &str, key: &str, now: Instant) {
         self.locks.entry(key.to_string()).or_default().holder = Some(owner.to_string());
-        self.held.entry(owner.to_string()).or_default().insert(key.to_string());
+        self.held.entry(owner.to_string()).or_default().insert(key.to_string(), self.parts.get(owner).copied().unwrap_or(0));
         self.leases.insert(owner.to_string(), now + self.lease);
     }
 
@@ -447,6 +466,7 @@ impl Table {
         self.flying.values_mut().for_each(|owners| owners.retain(|o| leases.contains_key(o))); // (a lapsed appender is answered)
         self.flying.retain(|_, owners| !owners.is_empty());
         self.outside.retain(|o| leases.contains_key(o));
+        self.parts.retain(|o, _| leases.contains_key(o));
         let keys: Vec<String> = self.locks.keys().cloned().collect();
         for key in keys {
             self.settle(&key, now);
@@ -730,7 +750,19 @@ pub struct Req {
     /// Take this many of `keys` at most, in their order, passing over those others hold (`take_free`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub want: Option<usize>,
+    /// The part of its transaction that takes `keys`: how many savepoints came before it (`txn::part_of`), or `PASSING`.
+    #[serde(default, skip_serializing_if = "is_first")]
+    pub part: u32,
+    /// Let go of the locks taken in this part and after it (`Table::back_to`). (A leader from before 0.91 lets go of none: they stay till
+    /// the transaction ends.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub back_to: Option<u32>,
 }
+
+fn is_first(part: &u32) -> bool { *part == 0 }
+
+/// The part of who waits for a row and keeps no lock on it: what it takes is let go of as soon as it has it (`pass_by`).
+const PASSING: u32 = u32::MAX;
 
 impl Req {
     /// Take `keys` for `owner`, waiting at most `wait` for each (None: as long as it takes); with `flight`, then append
@@ -756,21 +788,28 @@ impl Req {
     }
 
     fn empty() -> Req {
-        Req { owner: String::new(), keys: vec![], wait_ms: None, release: false, renew: false, owners: vec![], flight: None, want: None }
+        Req { owner: String::new(), keys: vec![], wait_ms: None, release: false, renew: false, owners: vec![], flight: None, want: None, part: 0, back_to: None }
     }
 }
 
 /// The leader's side of `POST /cluster/lock`.
 pub async fn serve(lake: &Lake, r: Req) -> Result<Taken> {
-    if let Some(want) = r.want {
-        return take_free(lake, &r.owner, &r.keys, want);
-    }
     if r.release {
         release(lake, &r.owner);
     } else if r.renew {
         renew(lake, &r.owners);
+    } else if let Some(part) = r.back_to {
+        table(lake)?.lock().unwrap().back_to(&r.owner, part, Instant::now());
     } else {
-        take(&lake.node, lake, &r.owner, &r.keys, r.wait_ms.map(Duration::from_millis), r.flight.as_deref()).await?;
+        table(lake)?.lock().unwrap().in_part(&r.owner, r.part);
+        if let Some(want) = r.want {
+            return take_free(lake, &r.owner, &r.keys, want);
+        }
+        let took = take(&lake.node, lake, &r.owner, &r.keys, r.wait_ms.map(Duration::from_millis), r.flight.as_deref()).await;
+        if r.part == PASSING {
+            table(lake)?.lock().unwrap().back_to(&r.owner, PASSING, Instant::now()); // (what it took before one it couldn't have, too)
+        }
+        took?;
     }
     Ok(Taken::All(lake.visible()))
 }
@@ -956,7 +995,7 @@ where
 /// Did one of the rows `keys` of table `name`, locked now, change after commit `at`, so that they are to be read again (READ
 /// COMMITTED)? Also where the log forgot commits after `at` while the locks waited (invariant 554). A REPEATABLE READ is refused
 /// instead (40001); what the log forgot is its COMMIT's to check (`txn::forgotten`).
-async fn changed(l: &Locks<'_>, name: &str, meta: &TableMeta, at: u64, keys: &[Vec<String>]) -> Result<bool> {
+pub(crate) async fn changed(l: &Locks<'_>, name: &str, meta: &TableMeta, at: u64, keys: &[Vec<String>]) -> Result<bool> {
     let read = Reads { floor: Some(at), keys: HashMap::new(), of: None };
     match crate::txn::conflicts(&l.app.lake, name, meta, &read, &keys.iter().cloned().collect()).await {
         Ok(()) => Ok(l.committed && !keys.is_empty() && !crate::txn::log_since(&l.app.lake, name, at).await?),
@@ -1033,35 +1072,45 @@ where
     }
 }
 
-/// Takes `keys` for `owner`, here or at its leader (ADR-067 §4), and returns the commit they were granted at, which this
+/// Takes `resources` for `owner`, here or at its leader (ADR-067 §4), and returns the commit they were granted at, which this
 /// node has committed up to when it returns. A write waits as `wait` says. With `flight`, the owner then registers as
 /// appending to that table, in the same request.
 pub async fn take_on(app: &crate::app::App, owner: &str, resources: &[String], wait: Option<Duration>, flight: Option<&str>) -> Result<u64> {
-    let leader = app.seq.is_none().then(|| app.members.leader().addr.clone());
-    take_at(&app.lake, leader.as_deref(), owner, resources, wait, flight).await
+    Ok(asked(app, Req { part: crate::txn::part_of(owner), ..Req::take(owner, resources, wait, flight) }).await?.at())
 }
 
-/// `take_on` for a caller that has a lake and knows its `leader` (None: this node).
-pub async fn take_at(lake: &Lake, leader: Option<&str>, owner: &str, resources: &[String], wait: Option<Duration>, flight: Option<&str>) -> Result<u64> {
-    let Some(addr) = leader else {
-        take(&lake.node, lake, owner, resources, wait, flight).await?;
-        return Ok(lake.visible());
-    };
-    let at = ask(&lake.node, addr, &Req::take(owner, resources, wait, flight)).await?.at();
-    wait_visible(lake, at).await?; // (an advisory lock's too: the statement after it reads what its last holder committed)
-    Ok(at)
+/// Waits until no other owner holds one of `resources`, as `take_on` does, and locks none that `owner` hadn't: a row that a statement
+/// only looks at (`txn::looked_past`), so who comes after it doesn't wait for its transaction.
+pub async fn pass_by(app: &crate::app::App, owner: &str, resources: &[String], wait: Option<Duration>) -> Result<u64> {
+    Ok(asked(app, Req { part: PASSING, ..Req::take(owner, resources, wait, None) }).await?.at())
 }
 
-/// Takes the first `want` of `resources`, rows of one table, that no one else holds, for `owner`, here or at its leader, which
-/// this node has caught up with when it returns (`take_free`).
+/// Takes the first `want` of `resources`, rows of one table, that no one else holds, for `owner` (`take_free`).
 async fn take_free_on(app: &crate::app::App, owner: &str, resources: &[String], want: usize) -> Result<Taken> {
-    if app.seq.is_some() {
-        return take_free(&app.lake, owner, resources, want);
-    }
-    let addr = app.members.leader().addr.clone();
-    let taken = ask(&app.lake.node, &addr, &Req::free(owner, resources, want)).await?;
-    wait_visible(&app.lake, taken.at()).await?;
+    asked(app, Req { part: crate::txn::part_of(owner), ..Req::free(owner, resources, want) }).await
+}
+
+async fn asked(app: &crate::app::App, r: Req) -> Result<Taken> {
+    let leader = app.seq.is_none().then(|| app.members.leader().addr.clone());
+    ask_at(&app.lake, leader.as_deref(), r).await
+}
+
+/// What the `leader` (None: this node) answers to `r`, once this node has caught up with it.
+pub async fn ask_at(lake: &Lake, leader: Option<&str>, r: Req) -> Result<Taken> {
+    let Some(addr) = leader else { return serve(lake, r).await };
+    let taken = ask(&lake.node, addr, &r).await?;
+    wait_visible(lake, taken.at()).await?; // (an advisory lock's too: the statement after it reads what its last holder committed)
     Ok(taken)
+}
+
+/// `ROLLBACK TO` a savepoint: the locks taken in `part` of the transaction at `place` and after it are let go of, as Postgres does. Its
+/// leader not answering is no error: they last till the transaction ends.
+pub async fn back_to((lake, leader, owner): Place, part: u32) {
+    if let Some(lake) = lake.upgrade() {
+        // (not a `release`, which a leader from before 0.91 would read as one of them all)
+        let r = Req { back_to: Some(part), ..Req::take(&owner, &[], Some(Duration::ZERO), None) };
+        let _ = ask_at(&lake, leader.as_ref().map(|(addr, _)| addr.as_str()), r).await;
+    }
 }
 
 /// The leader `lake` was opened under (None: this node). It never changes: a node whose leader does starts again with its lake opened anew.
