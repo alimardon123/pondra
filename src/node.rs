@@ -11671,7 +11671,7 @@ mod tests {
             let node = crate::auth::Principal::node();
             let (app, node) = (&app, &node);
             let run = |sql: String| async move { run_sql(app, node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) };
-            for sql in ["CREATE TABLE k (a INT, b TEXT, v INT, PRIMARY KEY (a, b))", "CREATE TABLE o (id INT, a BIGINT, b TEXT)", "INSERT INTO k VALUES (1, 'x', 5), (2, 'y', 6)", "INSERT INTO o VALUES (1, 1, 'x'), (2, 1, 'y')", "CHECKPOINT"] {
+            for sql in ["CREATE TABLE k (a INT, b TEXT, v INT, PRIMARY KEY (a, b))", "CREATE TABLE o (id INT, a BIGINT, b TEXT)", "INSERT INTO k VALUES (1, 'x', 5), (2, 'y', 6)", "INSERT INTO o VALUES (1, 1, 'x'), (2, 1, 'y')", "UPDATE k SET v = 7 WHERE a = 1"] {
                 run(sql.into()).await;
             }
             let by = [
@@ -11688,10 +11688,22 @@ mod tests {
                 ("k LEFT JOIN k n ON n.a = k.v AND n.b = k.b WHERE k.a = o.a AND k.b = 'x'", true),
                 ("k LEFT JOIN k n ON k.a = o.a AND k.b = 'x'", false),
                 ("k n JOIN k ON k.a = n.v WHERE n.a = o.a AND n.b = o.b", false),
+                // (which row `n` is, or none, goes by the row of `k` beside it)
+                ("k LEFT JOIN k n ON n.a = o.a AND n.b = 'x' AND k.v > 1 WHERE k.a = coalesce(n.v, 7::int) AND k.b = 'x'", false),
+                ("k n RIGHT JOIN k ON n.a = o.a AND n.b = 'x' AND k.v > 1 WHERE k.a = coalesce(n.v, 7::int) AND k.b = 'x'", false),
+                ("k m LEFT JOIN k n ON n.a = m.v AND n.b = 'x' JOIN k ON k.a = coalesce(n.v, 7::int) AND k.b = 'x' WHERE m.a = o.a AND m.b = 'y'", true),
             ];
-            for (from, joined) in by.map(|(by, joined)| (format!("k WHERE {by}"), joined)).into_iter().chain(through.map(|(from, joined)| (from.to_string(), joined))) {
-                let plan = run(format!("EXPLAIN SELECT o.id, (SELECT k.v FROM {from}) AS v FROM o")).await;
-                assert_eq!(!["pondra_one_row", "AggregateExec", "WindowAgg"].iter().any(|step| plan.contains(step)), joined, "{from}\n{plan}");
+            let all: Vec<(String, bool)> = by.map(|(by, joined)| (format!("k WHERE {by}"), joined)).into_iter().chain(through.map(|(from, joined)| (from.to_string(), joined))).collect();
+            for in_files in [false, true] {
+                if in_files {
+                    run("CHECKPOINT".into()).await;
+                }
+                // (a read of the log groups by the key itself: the newest version of each row)
+                let steps = &["pondra_one_row", "WindowAgg", "AggregateExec"][..if in_files { 3 } else { 2 }];
+                for (from, joined) in &all {
+                    let plan = run(format!("EXPLAIN SELECT o.id, (SELECT k.v FROM {from}) AS v FROM o")).await;
+                    assert_eq!(!steps.iter().any(|step| plan.contains(step)), *joined, "{from}, in files: {in_files}\n{plan}");
+                }
             }
             marks.abort();
         }

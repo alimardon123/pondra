@@ -150,10 +150,12 @@ impl RelationPlanner for Relations {
         let plan = context.plan(relation);
         ASKED.set(false);
         let mut plan = plan?;
-        // (one that says a key itself, as a read of a table's log does by its own GROUP BY, says more)
-        let says = |plan: &LogicalPlan| plan.schema().functional_dependencies().iter().any(|d| d.mode == Dependency::Single);
-        if let Some(key) = key_read(&plan, table).filter(|_| !says(&plan)) {
-            plan = telling(plan, key.clone(), key)?;
+        if let Some(key) = key_read(&plan, table) {
+            // (a read of the table's log tells its other columns too, by its own GROUP BY, which takes the key for one that may be
+            // NULL)
+            let says = |d: &&FunctionalDependence| d.mode == Dependency::Single && d.source_indices.len() == key.len() && d.source_indices.iter().all(|i| key.contains(i));
+            let tells = plan.schema().functional_dependencies().iter().find(says).map_or(key.clone(), |d| d.target_indices.clone());
+            plan = telling(plan, key, tells)?;
         }
         let plan = crate::pushed::outer_named(plan)?;
         let plan = match names.is_empty() {

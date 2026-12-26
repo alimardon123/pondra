@@ -828,3 +828,62 @@ DROP TABLE sk_p
 
 statement ok
 DROP TABLE sk_f
+
+# Which row a LEFT JOIN's other side has, or none, goes by the row beside it: a value of it that a NULL gives too isn't one
+statement ok
+CREATE TABLE sk_l (id INT PRIMARY KEY, flag BOOLEAN, v TEXT)
+
+statement ok
+CREATE TABLE sk_r (id INT PRIMARY KEY, x INT)
+
+statement ok
+CREATE TABLE sk_one (n INT PRIMARY KEY)
+
+statement ok
+INSERT INTO sk_l VALUES (1, true, 'a'), (7, false, 'b')
+
+statement ok
+INSERT INTO sk_r VALUES (5, 1)
+
+statement ok
+INSERT INTO sk_one VALUES (1)
+
+statement error 21000
+SELECT o.n, (SELECT l.v FROM sk_l l LEFT JOIN sk_r r ON r.id = 5 AND l.flag WHERE l.id = coalesce(r.x, 7::int) AND o.n > 0) FROM sk_one o
+
+statement error 21000
+SELECT o.n, (SELECT l.v FROM sk_r r RIGHT JOIN sk_l l ON r.id = 5 AND l.flag WHERE l.id = coalesce(r.x, 7::int) AND o.n > 0) FROM sk_one o
+
+statement error 21000
+SELECT o.n, (SELECT l.v FROM sk_l l LEFT JOIN sk_r r ON r.id = 5 AND l.flag JOIN sk_l c ON c.id = coalesce(r.x, 7::int) WHERE l.id = c.id AND o.n > 0) FROM sk_one o
+
+query IT
+SELECT o.n, (SELECT l.v || c.v FROM sk_l l LEFT JOIN sk_r r ON r.id = 5 AND l.flag JOIN sk_l c ON c.id = coalesce(r.x, 7::int) WHERE l.id = o.n) FROM sk_one o
+----
+1 aa
+
+statement ok
+CHECKPOINT
+
+statement error 21000
+SELECT o.n, (SELECT l.v FROM sk_l l LEFT JOIN sk_r r ON r.id = 5 AND l.flag WHERE l.id = coalesce(r.x, 7::int) AND o.n > 0) FROM sk_one o
+
+statement error 21000
+SELECT o.n, (SELECT l.v FROM sk_r r RIGHT JOIN sk_l l ON r.id = 5 AND l.flag WHERE l.id = coalesce(r.x, 7::int) AND o.n > 0) FROM sk_one o
+
+statement error 21000
+SELECT o.n, (SELECT l.v FROM sk_l l LEFT JOIN sk_r r ON r.id = 5 AND l.flag JOIN sk_l c ON c.id = coalesce(r.x, 7::int) WHERE l.id = c.id AND o.n > 0) FROM sk_one o
+
+query IT
+SELECT o.n, (SELECT l.v || c.v FROM sk_l l LEFT JOIN sk_r r ON r.id = 5 AND l.flag JOIN sk_l c ON c.id = coalesce(r.x, 7::int) WHERE l.id = o.n) FROM sk_one o
+----
+1 aa
+
+statement ok
+DROP TABLE sk_l
+
+statement ok
+DROP TABLE sk_r
+
+statement ok
+DROP TABLE sk_one
