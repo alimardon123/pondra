@@ -1129,16 +1129,123 @@ class _Conf:
         self._spark._conf.pop(key, None)
 
 
+def _unticked(name):
+    return name[1:-1].replace("``", "`") if name[:1] == "`" else name.strip('"')
+
+
+def _like(name, pattern):
+    """Whether Spark's `pattern` for a list of names (`*` for anything, `|` between choices, any case) takes this one."""
+    return pattern is None or any(re.fullmatch(".*".join(map(re.escape, p.strip().split("*"))), name, re.I) for p in pattern.split("|"))
+
+
 class _Catalog:
+    """`spark.catalog`: what the lake holds, and the statements that change it, under PySpark's names. A database is a schema."""
+
     def __init__(self, spark):
         self.spark = spark
 
-    def listTables(self, dbName=None):
-        rows = self.spark.con.sql("SELECT table_schema AS db, table_name AS name, table_type AS kind FROM information_schema.tables WHERE table_schema <> 'information_schema'").rows()
-        return [Row(name=r["name"], database=r["db"], tableType=r["kind"], isTemporary=False) for r in rows if dbName is None or r["db"] == dbName]
+    def _named(self, name, dbName=None):
+        """A table's name as (its schema, itself): `sales.orders`, or `orders` in the current one."""
+        parts = [_unticked(p) for p in name.split(".")]
+        return (parts[-2] if len(parts) > 1 else dbName or self.currentDatabase()), parts[-1]
 
-    def tableExists(self, name, dbName=None):
-        return any(t.name == name.split(".")[-1] for t in self.listTables(dbName))
+    def _one(self, found, kind, name):
+        if not found:
+            raise errors.AnalysisException(f"[{kind}_NOT_FOUND] The {kind.lower().replace('_or_', ' or ')} `{name}` cannot be found.", "3F000" if kind == "SCHEMA" else "42P01")
+        return found[0]
+
+    def currentCatalog(self):
+        return self.spark.con.sql("SELECT current_database() AS d").item()
+
+    def currentDatabase(self):
+        return self.spark.con.sql("SELECT current_schema() AS s").item()
+
+    def setCurrentDatabase(self, dbName):
+        self.spark.con._run(f"USE {_quote(dbName)}")
+
+    def listDatabases(self, pattern=None):
+        rows = self.spark.con.sql("SELECT catalog_name AS catalog, schema_name AS name FROM information_schema.schemata WHERE catalog_name = current_database()").rows()
+        return [Row(name=r["name"], catalog=r["catalog"], description=None, locationUri=None) for r in rows
+                if r["name"] not in ("information_schema", "pg_catalog") and not r["name"].startswith("pg_temp_") and _like(r["name"], pattern)]
+
+    def databaseExists(self, dbName):
+        return any(d.name.lower() == dbName.lower() for d in self.listDatabases())
+
+    def getDatabase(self, dbName):
+        return self._one([d for d in self.listDatabases() if d.name.lower() == dbName.lower()], "SCHEMA", dbName)
+
+    def createDatabase(self, dbName, ifNotExists=False, properties=None):
+        if properties:
+            raise ValueError("createDatabase(properties=…) isn't taken: a schema has none here")
+        self.spark.con.create_schema(dbName, if_not_exists=ifNotExists)
+
+    def dropDatabase(self, dbName, ifExists=False, cascade=False):
+        self.spark.con.drop_schema(dbName, if_exists=ifExists, cascade=cascade)
+
+    def listTables(self, dbName=None, pattern=None):
+        """The tables and views of a schema (the current one), and the session's temporary views."""
+        db = (dbName or self.currentDatabase()).lower()
+        rows = self.spark.con.sql("SELECT table_schema AS db, table_name AS name, table_type AS kind FROM information_schema.tables WHERE table_catalog = current_database()").rows()
+        found = [Row(name=r["name"], database=r["db"], tableType=r["kind"], isTemporary=False) for r in rows if r["db"].lower() == db]
+        found += [Row(name=n, database=None, tableType="TEMPORARY", isTemporary=True) for n in self.spark.con._temp]
+        return [t for t in found if _like(t.name, pattern)]
+
+    def getTable(self, tableName):
+        db, name = self._named(tableName)
+        found = [t for t in self.listTables(db) if t.name.lower() == name.lower() and ("." not in tableName or not t.isTemporary)]
+        return self._one(sorted(found, key=lambda t: not t.isTemporary), "TABLE_OR_VIEW", tableName)  # (a temporary view hides a table)
+
+    def tableExists(self, tableName, dbName=None):
+        db, name = self._named(tableName, dbName)
+        return any(t.name.lower() == name.lower() and (not t.isTemporary or not dbName and "." not in tableName) for t in self.listTables(db))
+
+    def listColumns(self, tableName, dbName=None):
+        table = self.spark.table(tableName if dbName is None else f"{dbName}.{tableName}")
+        return [Row(name=n, description=None, dataType=t, nullable=table.schema.field(n).nullable) for n, t in table.dtypes]
+
+    def createTable(self, tableName, path=None, source=None, schema=None, description=None, **options):
+        if path or source or options or schema is None:
+            raise ValueError("spark.catalog.createTable takes a name, a schema and a description: files elsewhere are read with spark.read, or CREATE EXTERNAL TABLE in SQL")
+        new = DeltaTable.create(self.spark).tableName(tableName).addColumns(schema)
+        (new.comment(description) if description else new).execute()
+        return self.spark.table(tableName)
+
+    def dropTable(self, tableName, ifExists=False, purge=False):
+        if purge:
+            raise ValueError("dropTable(purge=True) isn't taken: a dropped table can come back (UNDROP TABLE) until the lake cleans up")
+        self.spark.con.drop_table(tableName, if_exists=ifExists)
+
+    def dropView(self, viewName, ifExists=False):
+        self.spark.con.drop_view(viewName, if_exists=ifExists)
+
+    def truncateTable(self, tableName):
+        self.spark.con.truncate_table(tableName)
+
+    def analyzeTable(self, tableName, noScan=False):
+        self.spark.con.analyze(tableName)
+
+    def getCreateTableString(self, tableName, asSerde=False):
+        return self.spark.con.show_create_table(tableName).item()
+
+    def listFunctions(self, dbName=None, pattern=None):
+        rows = self.spark.con.sql("SELECT name, about FROM pondra.functions").rows()
+        return [Row(name=r["name"], catalog=None, namespace=None, description=r["about"], isTemporary=False) for r in rows if _like(r["name"], pattern)]
+
+    def functionExists(self, functionName, dbName=None):
+        return any(f.name.lower() == functionName.lower() for f in self.listFunctions())
+
+    # The lake and its nodes keep what is read by themselves, and every read sees the newest commit (as `DataFrame.cache` says).
+    def cacheTable(self, tableName, storageLevel=None):
+        self.getTable(tableName)
+
+    def uncacheTable(self, tableName):
+        self.getTable(tableName)
+
+    def refreshTable(self, tableName):
+        self.getTable(tableName)
+
+    def clearCache(self):
+        pass
 
     def dropTempView(self, name):
         return self.spark.con._temp.pop(name.lower(), None) is not None
@@ -2287,6 +2394,9 @@ class DataFrame:
     def write(self):
         return _Writer(self)
 
+    def writeTo(self, table):
+        return _WriterV2(self, table)
+
     @property
     def rdd(self):
         raise NotImplementedError("RDDs: use DataFrame methods, or spark.sql")
@@ -2683,17 +2793,15 @@ class _Writer:
     def saveAsTable(self, name):
         self.df._gather()
         f, con = _written(self.df._f), self.df.spark.con
-        if self.parts:
-            raise ValueError("saveAsTable with partitionBy: make the table with partition_by (CREATE TABLE … WITH (partition_by = '…'))")
         if self.how == "append":
             try:
-                return f.write_table(name, "append")
+                return _append(con, f, name)
             except RuntimeError as e:
                 if "no table" not in str(e):
                     raise
         if self.how == "ignore" and self.df.spark.catalog.tableExists(name):
             return None
-        return self.df._f.write_table(name, "overwrite" if self.how == "overwrite" else "create")  # (a new table: the frame's own types)
+        return _create_as(con, self.df._f, name, self.how == "overwrite", self.parts)  # (a new table: the frame's own types)
 
     def insertInto(self, name, overwrite=False):
         self.df._gather()
@@ -2707,10 +2815,7 @@ class _Writer:
         # transaction (`with con.transaction():`), whose COMMIT stays the caller's. One that fails leaves the rows.
         # (its columns by place, as insertInto takes them, each named: a MERGE's `*` from its own target names the target's
         # row ids too)
-        t, cols = _table_name(name), ['"' + c.replace('"', '""') + '"' for c in f.columns]
-        return self.df.spark.con._run(
-            f"MERGE INTO {t} USING (SELECT {', '.join(cols)} FROM ({f.sql}) AS _f) AS _s ON false "
-            f"WHEN NOT MATCHED THEN INSERT VALUES ({', '.join('_s.' + c for c in cols)}) WHEN NOT MATCHED BY SOURCE THEN DELETE", f._params, f._sent)
+        return _replace_rows(self.df.spark.con, f, name)
 
     def save(self, path=None, format=None, mode=None, partitionBy=None, **options):
         self.df._gather()
@@ -2762,6 +2867,107 @@ class _Writer:
         return self.format("delta").save(path, mode=mode)
 
 
+def _plainly(name):
+    """A name as it is, quoted where SQL needs it."""
+    return name if re.fullmatch(r"[a-z_][a-z0-9_]*", name) else _quote(name)
+
+
+def _with(parts, options=None):
+    """The `WITH (…)` of a table being made: its options, and the columns it is partitioned by."""
+    given = {**(options or {}), **({"partition_by": ", ".join(map(_plainly, parts))} if parts else {})}
+    return f" WITH ({', '.join(f'{_plainly(k)} = {_literal(v)}' for k, v in given.items())})" if given else ""
+
+
+def _create_as(con, f, name, replace=False, parts=(), options=None):
+    """A frame's rows as a new table."""
+    return con._run(f"CREATE {'OR REPLACE ' * bool(replace)}TABLE {_table_name(name)}{_with(parts, options)} AS {f.sql}", f._params, f._sent)
+
+
+def _append(con, f, name):
+    """A frame's rows into a table, each column into the table's of its name, whatever its case, as PySpark appends."""
+    try:
+        return f.write_table(name, "append")
+    except RuntimeError as e:
+        if getattr(e, "sqlstate", None) != "42703":
+            raise
+        theirs = con.table(name).columns
+        cased = [_match(c, theirs) or c for c in f.columns]
+        if cased == f.columns:
+            raise
+    return f.rename(dict(zip(f.columns, cased))).write_table(name, "append")
+
+
+def _replace_rows(con, f, name, condition=None):
+    """A frame's rows in place of the table's, or of those `condition` holds for, in one MERGE: by place, and with a
+    condition into the columns of their names."""
+    cols = list(map(_quote, f.columns))
+    into = f" ({', '.join(cols)})" if condition is not None else ""
+    return con._run(
+        f"MERGE INTO {_table_name(name)} USING (SELECT {', '.join(cols)} FROM ({f.sql}) AS _f) AS _s ON false "
+        f"WHEN NOT MATCHED THEN INSERT{into} VALUES ({', '.join('_s.' + c for c in cols)}) WHEN NOT MATCHED BY SOURCE{_when(condition)} THEN DELETE", f._params, f._sent)
+
+
+class _WriterV2:
+    """`df.writeTo(name)`: a table made (`create`), made anew (`replace`, `createOrReplace`), added to by column name
+    (`append`), or with the rows a condition holds for replaced (`overwrite`)."""
+
+    def __init__(self, df, name):
+        df._gather()
+        self.df, self.name, self.parts, self.opts = df, name, [], {}
+
+    def using(self, provider):
+        if provider.lower() not in ("delta", "iceberg", "parquet", "pondra"):
+            raise ValueError(f"writeTo(…).using({provider!r}): a table of the lake is Pondra's own, which Delta's and Iceberg's readers read too")
+        return self
+
+    def tableProperty(self, property, value):
+        self.opts[property] = value
+        return self
+
+    def option(self, key, value):
+        raise ValueError(f"writeTo(…).option({key!r}) isn't taken: a table's options go in tableProperty")
+
+    def options(self, **options):
+        for k, v in options.items():
+            self.option(k, v)
+        return self
+
+    def partitionedBy(self, col, *cols):
+        self.parts = [_unticked(c) if isinstance(c, str) else c._name for c in (col, *cols)]
+        return self
+
+    def clusterBy(self, col, *cols):
+        self.opts["cluster_by"] = ", ".join(map(_plainly, (col, *cols)))
+        return self
+
+    def create(self):
+        _create_as(self.df.spark.con, self.df._f, self.name, False, self.parts, self.opts)
+
+    def createOrReplace(self):
+        _create_as(self.df.spark.con, self.df._f, self.name, True, self.parts, self.opts)
+
+    def replace(self):
+        self.df.spark.catalog.getTable(self.name)
+        self.createOrReplace()
+
+    def append(self):
+        self._rows_only("append")
+        _append(self.df.spark.con, _written(self.df._f), self.name)
+
+    def overwrite(self, condition):
+        self._rows_only("overwrite")
+        con, f = self.df.spark.con, _written(self.df._f)
+        theirs = con.table(self.name).columns
+        _replace_rows(con, f.rename({c: _match(c, theirs) or c for c in f.columns}), self.name, condition)
+
+    def overwritePartitions(self):
+        raise NotImplementedError("writeTo(…).overwritePartitions(): say which rows go: overwrite(F.col('day') == '2026-01-01')")
+
+    def _rows_only(self, how):
+        if self.parts or self.opts:
+            raise ValueError(f"writeTo(…).{how}(): partitionedBy, clusterBy and tableProperty are for a table being made")
+
+
 class DeltaTable:
     """`delta.tables.DeltaTable`: updates, deletes and MERGE of a table, as Delta on Spark writes them."""
 
@@ -2775,6 +2981,56 @@ class DeltaTable:
     @classmethod
     def forPath(cls, spark, path):
         raise NotImplementedError("DeltaTable.forPath: a Pondra table goes by its name (DeltaTable.forName)")
+
+    @classmethod
+    def create(cls, spark=None):
+        """A table made column by column: `DeltaTable.create(spark).tableName("t").addColumn("id", "BIGINT").execute()`."""
+        return DeltaTableBuilder(spark, "CREATE TABLE")
+
+    @classmethod
+    def createIfNotExists(cls, spark=None):
+        return DeltaTableBuilder(spark, "CREATE TABLE IF NOT EXISTS")
+
+    @classmethod
+    def createOrReplace(cls, spark=None):
+        return DeltaTableBuilder(spark, "CREATE OR REPLACE TABLE")
+
+    @classmethod
+    def replace(cls, spark=None):
+        return DeltaTableBuilder(spark, "CREATE OR REPLACE TABLE", there=True)
+
+    def restoreToVersion(self, version):
+        return self._restored(version=version)
+
+    def restoreToTimestamp(self, timestamp):
+        return self._restored(timestamp=str(timestamp))
+
+    def _restored(self, **to):
+        answer = self.spark.con.restore_table(self.name, **to)  # (its counts, as the one-row DataFrame Delta gives)
+        return self.spark.createDataFrame([{k: v for k, v in answer.items() if isinstance(v, (int, float, str))}])
+
+    def clone(self, target, isShallow=False, replace=False, properties=None):
+        """A new table that starts as a copy of this one (`CREATE TABLE … CLONE`), by name."""
+        if properties or replace:
+            raise ValueError("DeltaTable.clone(replace=…, properties=…) isn't taken: drop the target first, and set the new table's options with ALTER TABLE … SET")
+        self.spark.con.clone_table(target, self.name, shallow=isShallow)
+        return DeltaTable(self.spark, target)
+
+    def vacuum(self, retentionHours=None):
+        """Nothing to do: the lake removes files that nothing reads by itself, and `VACUUM` says so."""
+        if retentionHours is not None:
+            raise ValueError("DeltaTable.vacuum(retentionHours) isn't taken: a table's `retention` option says how long its past is kept")
+        self.spark.con._run(f"VACUUM {_table_name(self.name)}")
+        return self.spark.createDataFrame([], "path string")
+
+    def optimize(self):
+        raise NotImplementedError("DeltaTable.optimize: the lake joins small files by itself, in a table's cluster_by order")
+
+    def history(self, limit=None):
+        raise NotImplementedError("DeltaTable.history: read the changes themselves, each with its _version: spark.sql('SELECT * FROM changes(t)')")
+
+    def detail(self):
+        raise NotImplementedError("DeltaTable.detail: a table's rows and bytes are in spark.sql('SELECT * FROM pondra.tables')")
 
     def alias(self, name):
         return DeltaTable(self.spark, self.name, name)
@@ -2792,6 +3048,65 @@ class DeltaTable:
 
     def merge(self, source, condition):
         return _MergeBuilder(self, source, condition)
+
+
+class DeltaTableBuilder:
+    """`DeltaTable.create(spark)`: a new table's name, columns and options, one call each, then `execute()`."""
+
+    def __init__(self, spark, verb, there=False):
+        self.spark, self.verb, self.there = spark or SparkSession.getActiveSession(), verb, there
+        self.name, self.cols, self.opts, self.parts, self.says = None, [], {}, [], None
+
+    def tableName(self, identifier):
+        self.name = identifier
+        return self
+
+    def location(self, location):
+        raise NotImplementedError("DeltaTable.create(…).location: a lake's table is in the lake; df.write.format('delta').save(path) writes one elsewhere")
+
+    def comment(self, comment):
+        self.says = comment
+        return self
+
+    def addColumn(self, colName, dataType=None, nullable=True, generatedAlwaysAs=None, generatedByDefaultAs=None, comment=None):
+        if generatedAlwaysAs is not None or generatedByDefaultAs is not None:
+            raise NotImplementedError("DeltaTable.create(…).addColumn(generatedAlwaysAs=…): make the table in SQL (GENERATED … AS IDENTITY)")
+        if not isinstance(colName, str):  # (a StructField)
+            colName, dataType, nullable = colName.name, colName.dataType, colName.nullable
+        said = f" COMMENT {_literal(comment)}" if comment else ""
+        self.cols.append(f"{_quote(colName)} {_type(dataType)}{'' if nullable else ' NOT NULL'}{said}")
+        return self
+
+    def addColumns(self, cols):
+        if isinstance(cols, str):
+            for name, t in zip(*_schema(cols)):
+                self.addColumn(name, t)
+            return self
+        for c in getattr(cols, "fields", cols):
+            self.addColumn(c)
+        return self
+
+    def partitionedBy(self, *cols):
+        self.parts = _flat(cols)
+        return self
+
+    def clusterBy(self, *cols):
+        self.opts["cluster_by"] = ", ".join(map(_plainly, _flat(cols)))
+        return self
+
+    def property(self, key, value):
+        self.opts[key] = value
+        return self
+
+    def execute(self):
+        if self.name is None or not self.cols:
+            raise ValueError("DeltaTable.create(…): give it tableName(…) and addColumn(…) first")
+        if self.there:
+            self.spark.catalog.getTable(self.name)
+        self.spark.con._run(f"{self.verb} {_table_name(self.name)} ({', '.join(self.cols)}){_with(self.parts, self.opts)}")
+        if self.says:
+            self.spark.con.comment_on("TABLE", self.name, self.says)
+        return DeltaTable.forName(self.spark, self.name)
 
 
 def _written(f):
@@ -2859,5 +3174,5 @@ def _when(c):
 
 
 # Every method of these raises a node's errors as pondra.spark.errors names them (AnalysisException, …).
-for _cls in (SparkSession, DataFrame, GroupedData, _Pivoted, _Writer, _Reader, _Catalog, _Na, DeltaTable, _MergeBuilder, UserDefinedFunction):
+for _cls in (SparkSession, DataFrame, GroupedData, _Pivoted, _Writer, _WriterV2, _Reader, _Catalog, _Na, DeltaTable, DeltaTableBuilder, _MergeBuilder, UserDefinedFunction):
     errors.surfacing_class(_cls)

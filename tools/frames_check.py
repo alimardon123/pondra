@@ -273,6 +273,52 @@ def sorts(con):
 
 # ---------------------------------------------------------------- 4. writes from frames
 
+def spark_tables(spark):
+    """PySpark's ways to make and list tables: writeTo, saveAsTable in any letter case, spark.catalog and Delta's builder."""
+    from pondra.spark import DeltaTable, functions as F
+    cat, rows = spark.catalog, lambda t: [tuple(r) for r in spark.table(t).orderBy("id").collect()]
+    two = spark.createDataFrame([(1, "a"), (2, "b")], "id bigint, s string")
+    turned = spark.createDataFrame([("c", 3)], "S string, ID bigint")  # (its columns in another order and case)
+
+    def refused(f):
+        try:
+            f()
+        except (RuntimeError, ValueError, NotImplementedError) as e:
+            return type(e).__name__
+    checks = {}
+    two.writeTo("sp_a").partitionedBy("s").tableProperty("retention", "7 days").create()
+    made = cat.getCreateTableString("sp_a")
+    checks["writeTo(…).create() with its partition and property"] = "PARTITION BY s" in made and "retention = '7 days'" in made
+    turned.write.mode("append").saveAsTable("sp_a")
+    turned.writeTo("sp_a").append()
+    checks["an append finds the table's columns whatever their case"] = rows("sp_a") == [(1, "a"), (2, "b"), (3, "c"), (3, "c")]
+    turned.writeTo("sp_a").overwrite(F.col("id") >= 2)
+    checks["writeTo(…).overwrite(condition) replaces the rows it holds for"] = rows("sp_a") == [(1, "a"), (3, "c")]
+    checks["writeTo's create of a table that is there, append and replace of one that isn't, are refused"] = \
+        [refused(two.writeTo("sp_a").create), refused(two.writeTo("sp_no").append), refused(two.writeTo("sp_no").replace)] == ["AnalysisException"] * 3
+    two.write.partitionBy("s").mode("overwrite").saveAsTable("sp_a")
+    checks["saveAsTable with partitionBy"] = "PARTITION BY s" in cat.getCreateTableString("sp_a") and rows("sp_a") == [(1, "a"), (2, "b")]
+    made = DeltaTable.create(spark).tableName("sp_b").addColumn("id", "BIGINT", nullable=False).addColumns("d date, x int").clusterBy("id").comment("made here").execute()
+    checks["DeltaTable.create(…)"] = made.toDF().dtypes == [("id", "bigint"), ("d", "date"), ("x", "int")] and "CLUSTER BY (id)" in cat.getCreateTableString("sp_b") \
+        and refused(DeltaTable.create(spark).tableName("sp_b").addColumn("id", "BIGINT").execute) == "AnalysisException"
+    checks["DeltaTable.clone"] = DeltaTable.forName(spark, "sp_a").clone("sp_c").toDF().count() == 2
+    here = cat.currentDatabase()
+    cat.createDatabase("sp_db")
+    two.writeTo("sp_db.only_there").create()
+    checks["a table is found in its own schema only"] = [cat.tableExists("only_there"), cat.tableExists("sp_db.only_there"), cat.tableExists("only_there", "sp_db")] == [False, True, True]
+    cat.setCurrentDatabase("sp_db")
+    there = (cat.currentDatabase(), [t.name for t in cat.listTables() if not t.isTemporary])
+    cat.setCurrentDatabase(here)
+    checks["setCurrentDatabase and listTables"] = there == ("sp_db", ["only_there"])
+    cat.dropDatabase("sp_db", cascade=True)
+    checks["dropDatabase and databaseExists"] = [cat.databaseExists("sp_db"), cat.databaseExists(here)] == [False, True]
+    checks["listColumns, listTables by a pattern"] = [(c.name, c.dataType) for c in cat.listColumns("sp_a")] == [("id", "bigint"), ("s", "string")] \
+        and sorted(t.name for t in cat.listTables(pattern="SP_*|zz")) == ["sp_a", "sp_b", "sp_c"]
+    cat.dropTable("sp_b")
+    checks["dropTable, getTable of none"] = not cat.tableExists("sp_b") and refused(lambda: cat.getTable("sp_b")) == "AnalysisException"
+    return checks
+
+
 def writes(con):
     """Frames and PySpark's names write as SQL does: CREATE TABLE … AS, INSERT, UPDATE, DELETE, and
     MERGE built with Delta Lake's names (delta-rs's and Delta on Spark's), against a model."""
@@ -291,6 +337,7 @@ def writes(con):
     SparkSession(con).sql("SELECT 4 AS qty, 400 AS id, 'p' AS x").write.insertInto("w_named")  # (PySpark's insertInto: by place)
     checks["an append puts each column in the table's of its name"] = [tuple(r.values()) for r in con.table("w_named").sort("id").rows()] == \
         [(1, 100, None), (2, 9, "n"), (3, 300, None), (4, 400, "p")]
+    checks.update(spark_tables(SparkSession(con)))
     # spark.read's options for a table: the moment it is read at (they were dropped with no word), any other refused by name
     then = str(con.sql("SELECT now() AS t").item())
     time.sleep(0.05)
