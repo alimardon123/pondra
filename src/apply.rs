@@ -1406,7 +1406,7 @@ pub async fn call(app: &App, name: &str, args: &[datafusion::sql::sqlparser::ast
         _ => Verb::Plan,
     };
     let applying = verb == Verb::Apply;
-    let a = crate::text::args(name, args)?;
+    let a = crate::text::own_args(name, args)?;
     ensure!(!a.given.is_empty(), crate::codes::coded("22023", format!("{name}: the project's folder in the workspace ('files/sales')")));
     if a.given.len() > 1 || a.named.iter().any(|(n, _)| !["env", "test", "prune", "commit"].contains(&n.as_str())) {
         bail!(crate::codes::coded("22023", format!("{name}('files/sales', env => 'prod'{}): the project's folder in the workspace, then env (and test, prune) by name", if applying { ", test => true" } else { "" })));
