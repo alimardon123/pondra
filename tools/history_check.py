@@ -263,7 +263,7 @@ def history_check(bin, work, port):
         time.sleep(0.05)
 
     snap()
-    for step in ["INSERT INTO h SELECT x, 'v0' FROM generate_series(1, 300) AS s(x)",  # (files, by a bulk INSERT)
+    for step in ["INSERT INTO h SELECT x, 'v0' FROM generate_series(1, 300) AS s(x)",
                  "INSERT INTO h VALUES (1001, 'log'), (1002, 'log')", "UPDATE h SET v = 'u1' WHERE id % 10 = 0", "tier",
                  "DELETE FROM h WHERE id % 7 = 0", "UPDATE h SET v = 'u2' WHERE id % 10 = 0", "INSERT INTO h VALUES (1003, 'log')", "tier",
                  "MERGE INTO h USING (SELECT 5 AS id, 'm' AS v UNION ALL SELECT 2000, 'new') s ON h.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)",
@@ -354,8 +354,8 @@ def history_check(bin, work, port):
 
     # CLONE: the source's files listed where they are, none copied; each table's writes its own.
     q("CREATE TABLE src (id BIGINT, v VARCHAR)")
-    for i in range(9):  # (nine small files: the next round merges them)
-        q(f"INSERT INTO src SELECT x, 'f{i}' FROM generate_series({i * 100 + 1}, {i * 100 + 100}) AS s(x)")
+    for i in range(9):  # (nine small files, each of more rows than go through the log: the next round merges them)
+        q(f"INSERT INTO src SELECT x + CASE WHEN x <= 100 THEN {i * 100} ELSE {i * 10_000 + 10_000} END, 'f{i}' FROM generate_series(1, 9000) AS s(x)")
     q("UPDATE src SET v = 'changed' WHERE id % 50 = 0")
     q("INSERT INTO src VALUES (5001, 'in the log')")
     before_clone = n.get("/stats")["hwm"]
@@ -367,7 +367,7 @@ def history_check(bin, work, port):
     files = lambda t: sorted(f for f in os.listdir(os.path.join(lake, "data", t)) if f.endswith(".parquet"))
     src_files = files("src")
     checks["CREATE TABLE c CLONE t: t's rows (ids, changes, those in the log), no file copied"] = \
-        cloned == source and len(source) == 901 and not copied and len(src_files) >= 9
+        cloned == source and len(source) == 81_001 and not copied and len(src_files) >= 9
     q("INSERT INTO cl VALUES (7001, 'clone')")
     q("UPDATE cl SET v = 'clone changed' WHERE id = 1")
     q("DELETE FROM src WHERE id = 2")
@@ -383,8 +383,8 @@ def history_check(bin, work, port):
     q("DROP TABLE src PURGE")
     after = rows("SELECT count(*), count(DISTINCT _row_id), sum(id) FROM cl")
     checks["a clone and its source change apart; their merges and expiry, and the source dropped, take none of the other's files; refused: publishing a clone, its past before the clone"] = \
-        apart == [(900, 902, "f0", "clone changed")] and "is a clone" in published and "its past is kept from version" in past \
-        and still and merged and after == [(902, 902, sum(r[1] for r in source) + 7001)]
+        apart == [(81_000, 81_002, "f0", "clone changed")] and "is a clone" in published and "its past is kept from version" in past \
+        and still and merged and after == [(81_002, 81_002, sum(r[1] for r in source) + 7001)]
 
     # ALTER TABLE … SWAP WITH (write-audit-publish): two tables alike but for their rows exchange names.
     q("CREATE TABLE ow (id BIGINT, v VARCHAR)")

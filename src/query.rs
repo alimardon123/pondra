@@ -3599,6 +3599,18 @@ pub fn retrying(ctx: &SessionContext) -> bool {
     crate::frugal::is_on(state.config().options())
 }
 
+/// `df` run, for a writer that takes its plan's parts side by side in one task: a stream for each, in its part's order, worked out in
+/// a task of its own, on the queries' runtime, as a SELECT's parts are. Polled where they are taken, all of them were worked out on
+/// one core. A stream let go ends its task, and one no part of which is asked for is a batch or two ahead, no more. On a page, or on
+/// a runtime of one thread, they are polled where they are taken.
+pub async fn plan_parts(df: DataFrame) -> Result<Vec<datafusion::execution::SendableRecordBatchStream>> {
+    let parts = df.execute_stream_partitioned().await?;
+    Ok(match parts.len() {
+        0 | 1 => parts,
+        _ => crate::spawns::starts_on_queries(|| parts.into_iter().map(|part| datafusion::physical_plan::common::spawn_buffered(part, 1)).collect()),
+    })
+}
+
 /// Run `work` on `ctx`, and once more when it ran out of memory: on a frugal copy of `ctx` (`frugal`), which
 /// shares its catalogs, so the retry reads the tables the first try registered at the same snapshot, and changes
 /// only its own options (`ctx` itself is never changed). Out of memory is the pool refusing (`exhausted`), or the
