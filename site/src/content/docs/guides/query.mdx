@@ -153,15 +153,14 @@ ORDER BY ALL;`} />
 ```
 
 The standard's `PIVOT (… FOR … IN (…))` and `UNPIVOT (… FOR … IN (…))` work too, and so do
-`FETCH FIRST n ROWS ONLY`, `TABLESAMPLE`, `LAMBDA x: …`, `arg_max`, `arg_min`, `min_by`, `list()`,
+`FETCH FIRST n ROWS ONLY` and `WITH TIES`, `TABLESAMPLE`, `LAMBDA x: …`, `arg_max`, `arg_min`, `min_by`, `list()`,
 `string_split`, `json_extract` and `json_extract_string`, `strftime`, `strptime`, `epoch`, `regexp_extract`,
 `date_diff('day', a, b)` (and Snowflake's `DATEDIFF(day, a, b)` and `DATEADD(day, 7, ts)`), `({'a': 1}).a`, and DuckDB's
 `ASOF JOIN … ON a.k = b.k AND a.t >= b.t` (only matched rows; `ASOF LEFT JOIN` keeps the rest).
 
 <Aside type="caution">
 A `PIVOT` without `IN (…)` finds its values with a query of its own when it runs; name them with `IN
-('a', 'b')` in a view whose values may change. `PIVOT` takes one column `ON`, and `FETCH` takes no
-`PERCENT` or `WITH TIES`.
+('a', 'b')` in a view whose values may change. `PIVOT` takes one column `ON`.
 </Aside>
 
 ## What a query sees

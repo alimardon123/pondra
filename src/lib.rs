@@ -22,6 +22,7 @@ pub use pondra_base::clock;
 pub use pondra_base::node_state;
 pub use pondra_base::registry;
 pub use pondra_base::settings;
+use pondra_base::store_says;
 pub use pondra_base::lists;
 pub mod fsum;
 pub mod fvar;
@@ -206,6 +207,7 @@ mod true_keys;
 mod whole_groups; // (a GROUP BY's plain keys beside ROLLUP and its like, a set of their own before DataFusion plans it)
 mod whole_windows; // (each window call's whole window, written out before DataFusion plans it)
 mod whole_rows; // (a FROM item's name as its row, where the planner refuses it: Postgres's; `planned_in`)
+mod whole_table; // (`TABLE t`, a query of all a table's rows: `SELECT * FROM t` before a parse)
 mod unnest_rows; // (a volatile item beside an unnest drawn for each row it makes, as Postgres draws it: `optimize::analyzer_rules_with`)
 #[cfg(feature = "lake")] mod numbers_in_turn;
 #[cfg(feature = "lake")] mod numbers_in_order;
@@ -262,6 +264,7 @@ use pondra_catalog::bounds;
 use pondra_catalog::data_file;
 use pondra_catalog::scan;
 use pondra_catalog::narrow;
+use pondra_catalog::lanes;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a page reads with it from step 4i-3)
 mod reach;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a page reads with it from step 4i-3)
@@ -394,6 +397,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] pub use pondra_catalog::members;
 #[cfg(feature = "lake")] pub mod node;
 #[cfg(feature = "lake")] mod objects;
+#[cfg(feature = "lake")] mod own_keys; // (what this machine signs its requests to a cloud with, found out before a bucket's store is made)
 #[cfg(feature = "lake")] use pondra_catalog::kinds; // (the catalog's kinds table: what each kind of object is, as the registry lists it)
 #[cfg(feature = "lake")] mod oom;
 #[cfg(all(feature = "doors", target_os = "linux", target_env = "gnu"))] pub use pondra_platform::jemalloc; // (its `Cleared` is `capi/`'s allocator too)
