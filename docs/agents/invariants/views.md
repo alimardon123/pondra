@@ -235,4 +235,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `windows_go_on_from_each_keys_last_row`, `a_tie_at_a_keys_last_rows`.
 618. **A window kept once is changed by the joined tables' writes until it is kept, and never after** (`once`, `View::looks_up` on `{v}$open`, ADR-170):
    each group a write came too late for counts one late row (`late_groups`). Only the first table's time says when a group is over; another
-   table's is refused by name. `windows_kept_once_take_the_writes_to_the_tables_they_join`.
+   table's is refused by name. A window is cut in a commit of its own, then read as of it: a write sequenced before it is in the window, one
+   packed before it and sequenced after goes back (`log::Owes::marked`) and is late. `windows_kept_once_take_the_writes_to_the_tables_they_join`,
+   `a_write_beside_a_windows_cut_is_in_it_or_late`.

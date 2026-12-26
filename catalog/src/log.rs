@@ -67,6 +67,9 @@ pub trait Owes: Send + Sync {
     /// back from them, M18b2), and the table they follow: a flush packed before one of those was written goes back to be
     /// packed again (`commit`, 0).
     fn joins(&self, _table: &str) -> Option<(&str, &[String])> { None }
+    /// The table by whose marks the rows it derives for `table` were judged (the windows a view keeps once: a row for one that is
+    /// cut is late): a flush packed before one of its marks moved goes back too.
+    fn marked(&self, _table: &str) -> Option<&str> { None }
 }
 
 /// The registry's commit hooks, in the order their extensions add them.
@@ -2010,6 +2013,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
                 let reworks = p.rows > 0 && joins.iter().any(|t| writes.contains(t.as_str()));
                 stale |= joins.iter().any(|t| since(t)) || reworks && since(source);
             }
+            stale |= p.rows > 0 && owes.iter().filter_map(|o| o.marked(&p.table)).any(|t| since(t));
         }
         if stale {
             replies.push((reply, Outcome::Retry(vec![])));
@@ -2135,7 +2139,9 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
             continue;
         }
         seqs.extend(mine);
-        touched.extend(f.parts.iter().enumerate().filter(|(i, p)| p.rows > 0 && !bad.contains(i)).map(|(_, p)| p.table.clone()));
+        // (a part that moves its producer's mark with no rows writes its table too: what was judged by that mark goes back, `Owes::marked`)
+        let writes = |p: &Part| p.rows > 0 || p.src.as_ref().is_some_and(|s| s.prev.is_some());
+        touched.extend(f.parts.iter().enumerate().filter(|(i, p)| writes(p) && !bad.contains(i)).map(|(_, p)| p.table.clone()));
         if !f.checked {
             loaded.extend(f.parts.iter().enumerate().filter(|(i, p)| carries(p) && !bad.contains(i)).map(|(_, p)| p.table.clone()));
         }
