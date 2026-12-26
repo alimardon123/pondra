@@ -291,6 +291,7 @@ numbers_in_order engine
 oom engine
 checked engine
 first_rows engine
+keys_once engine
 packed_sort engine
 range_join engine
 window_frames engine
