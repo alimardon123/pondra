@@ -204,3 +204,30 @@ SELECT * FROM fk ORDER BY "Id"
 1 1 a
 2 2 z
 3 1 c
+
+# A field after a bracket is read as it is written, as a path after a colon is: a struct's own keys and JSON's keep their capitals (DuckDB's answers). A STRUCT whose field differs in its letters' case alone has it too, as Postgres's `(addr).City`.
+query II
+SELECT ('{"Customer": {"Id": 5}, "customer": 6}'::json).Customer.Id, ('{"Customer": 5, "customer": 6}'::json).customer
+----
+5 6
+
+query IIII
+SELECT ({Key: 1}).Key, ({Key: 1}).key, ({Key: {Sub: 2}}).Key.Sub, ([{Key: 3}])[1].Key
+----
+1 1 2 3
+
+statement ok
+CREATE TABLE fo_t (id INT, doc JSON, addr STRUCT(City TEXT, "Zip" INT))
+
+statement ok
+INSERT INTO fo_t VALUES (1, '{"Name": "Ann", "name": "bob"}', {city: 'Paris', Zip: 75})
+
+query TTTTTIII
+SELECT (doc).Name, (doc).name, (doc)."Name", (addr).City, (addr).city, (addr).Zip, (addr)."Zip", addr['zip'] FROM fo_t
+----
+Ann bob Ann Paris Paris 75 75 75
+
+query II
+SELECT (S).Key, (Q.S).Key FROM (SELECT {Key: 1} AS s) Q
+----
+1 1
