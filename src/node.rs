@@ -15964,7 +15964,7 @@ mod tests {
         async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
-            let rows = "SELECT value AS id, value / 3 AS was, CASE WHEN value % 40000 < 5 THEN NULL ELSE value END AS some, 't' || lpad(value::VARCHAR, 7, '0') AS name, value * 7919 % 200003 AS mixed, value / 8.0 AS d FROM range(200003)";
+            let rows = "SELECT value AS id, value / 3 AS was, CASE WHEN value % 40000 < 5 THEN NULL ELSE value END AS some, 't' || lpad(value::VARCHAR, 7, '0') AS name, value * 7919 % 200003 AS mixed, (value / 8.0)::DOUBLE AS d FROM range(200003)";
             for sql in [
                 format!("CREATE TABLE logs AS {rows}"),
                 format!("CREATE TABLE wide AS SELECT *, {} FROM ({rows})", (0..12).map(|i| format!("id + {i} AS c{i}")).collect::<Vec<_>>().join(", ")),
@@ -15982,25 +15982,28 @@ mod tests {
                 }
             }
             let read = regex::Regex::new(r"DataSourceExec: file_groups.*?output_rows=([0-9.]+)( K)?").unwrap();
-            for (key, few) in [
-                ("at DESC", true),
-                ("at", true),
-                ("at DESC, mixed", true),
-                ("some DESC NULLS LAST", true),
-                ("some NULLS LAST", true),
-                ("name DESC", true),
-                ("mixed", false),
-                ("mixed DESC", false),
-                ("d DESC", false),
-                ("was NULLS LAST", false),
-                ("some DESC NULLS FIRST", false),
+            for (at, key, few) in [
+                ("", "at DESC", true),
+                ("", "at", true),
+                ("", "at DESC, mixed", true),
+                ("", "some DESC NULLS LAST", true),
+                ("", "some NULLS LAST", true),
+                ("", "name DESC", true),
+                ("", "mixed", false),
+                ("", "mixed DESC", false),
+                ("", "d DESC", false),
+                ("", "was NULLS LAST", false),
+                ("", "some DESC NULLS FIRST", false),
+                ("WHERE mixed % 2 = 0", "at DESC", true),
+                ("WHERE at < 30000 AND mixed > 5", "at DESC", true),
+                ("WHERE mixed < 40", "at DESC", false), // (the best pages have fewer such rows than are kept)
             ] {
                 for table in ["logs", "wide", "keyed"] {
-                    for page in ["LIMIT 10", "LIMIT 7 OFFSET 2500"] {
-                        let sql = format!("SELECT * FROM {table} ORDER BY {key}, id {page}");
+                    for page in ["LIMIT 10", "LIMIT 7 OFFSET 1000"] {
+                        let sql = format!("SELECT * FROM {table} {at} ORDER BY {key}, id {page}");
                         let (first, how) = key.split_once(' ').map_or((key, ""), |(first, how)| (first, how));
                         let other = if first == "name" { "name || ''".to_string() } else { format!("{first} + 0") };
-                        let plain = format!("SELECT * FROM {table} ORDER BY {other} {how}, id {page}");
+                        let plain = format!("SELECT * FROM {table} {at} ORDER BY {other} {how}, id {page}");
                         cold(&app).await;
                         let told = run_sql(&app, &node, &format!("EXPLAIN ANALYZE {sql}")).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
                         let most = read.captures_iter(&told).map(|c| c[1].parse::<f64>().unwrap() * if c.get(2).is_some() { 1e3 } else { 1.0 }).fold(0.0, f64::max);

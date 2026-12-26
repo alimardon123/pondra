@@ -393,3 +393,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    Whoever waits for a join's keys waits by `join_filters::complete`, which listens before it looks: DataFusion's `wait_complete` looks first, and
    a filter completed in between leaves it waiting for ever.
    `a_joins_few_keys_are_looked_up_in_the_files_first`, `a_filter_completed_as_it_is_waited_for_is_heard_of`.
+610. **A top N run twice reads each row once, and the bound of the first run never meets its own rows** (`best_pages`, ADR-143): the first run takes some
+   pages of one file, the second the rest of that file and all others, so a step between the sort and the scan must say of each row by itself what
+   becomes of it (`best_pages::way`: no aggregate, no limit, no join whose other side is big). The sort lets go of a row that ties with its bound, and
+   the first run's last row is that tie: its rows go past the second's sort, into the one that takes both.
+   `a_top_n_reads_the_best_pages_of_a_file_first`.

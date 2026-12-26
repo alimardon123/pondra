@@ -13,18 +13,24 @@ is on its way.
 
 ## Decision
 
-1. **Each partition reads its first file in two goes** (`best_pages::BestPages`): first the pages with the best values of the first ORDER BY column, 32,768 rows of them or what the top N keeps; then,
-   by the bound the sort has by that time, those of the others that may still hold a row it keeps. That is none of them where the file lies in the order asked for, or near it.
-2. **The file says its pages** (`TableFileFormat::pages`: rows, least, greatest, NULLs), and is read for some of its rows (`TableFileFormat::only`). A format that says none is read as it was.
-3. **A file whose pages overlap is read whole, as it was**: where more than half its rows lie in pages that may hold a row better than the worst of the first go. The page index is read for nothing then, which is
-   what a scan reads as it opens a file anyway.
-4. **Only the first file of each partition.** The others are opened when there is a bound, from the queue the partitions share, as before.
-5. **Not** for a REAL or DOUBLE key (a page's greatest value says nothing of a NaN), a key a file holds as another type, or a scan under a filter of its own above it: that hands its rows on 8,192 at a
-   time, so a first go that few of pass leaves the sort with no bound.
+1. **The sort runs twice** (`best_pages::BestPages`). First over the pages with the best values of the first ORDER BY column alone, 32,768 rows of the file with the best of all. The N rows
+   it finds give the bound. Then the sort runs as planned over all the rest, by that bound: the files, row groups and pages past it go unread, which is all of them where the files lie in
+   the order asked for, or near it. The first run's rows and the second's are sorted once more.
+2. **Through what lies between the sort and the scan**: filters, projections, and the join that hides what newer rows in the log have changed. Each says of a row by itself whether it stays, so
+   the rows may come in two parts. `WHERE level = 'error' ORDER BY ts DESC LIMIT 10` is as quick as the query without it, as long as 10 of the 32,768 rows pass; where fewer do, the second run
+   has no bound and reads the rest, each page still read once.
+3. **The file says its pages** (`TableFileFormat::pages`: rows, least, greatest, NULLs), and is read for some of its rows (`TableFileFormat::only`). A format that says none is read as it was.
+4. **A file whose pages overlap is read as it was**, in one run: where more than half its rows lie in pages that may hold a row better than the worst of the first run. The page index is read
+   for nothing then, which a scan reads as it opens a file anyway.
+5. **Not** for a REAL or DOUBLE key (a page's greatest value says nothing of a NaN), a key a file holds as another type, a LIMIT over 32,768 rows, or files of less than 4 MB together.
+
+The rows of the first run don't go through the second's sort: it lets go of a row that ties with its bound, as one of those it has met holds that place, and the first run's last row is
+that tie. So a sort of its own takes both.
 
 ## Rejected
 
 - **Files cut into row groups of 100,000 rows.** Every scan would pay for it: more, smaller dictionaries and more requests. The pages were there.
 - **A sorted scan** (the file's order told to the planner, so that a LIMIT stops it). A file is seldom sorted all through: a log's rows come nearly in order.
-- **Reading page after page, best first, until none is left that may hold a better row.** The fewest pages, and as many requests, one waiting for the other: over a bucket that is slower than two goes.
-
+- **Two goes inside the scan**, the sort run once: built first. What lies between holds rows back (a filter hands them on 8,192 at a time, an exchange reads ahead), so the second go
+  could begin before the sort had seen a row of the first.
+- **Reading page after page, best first, until none is left that may hold a better row.** The fewest pages, and as many requests, one waiting for the other: over a bucket that is slower than two runs.

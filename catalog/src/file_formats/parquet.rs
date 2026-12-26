@@ -220,9 +220,9 @@ fn work_left(meta: &ParquetMetaData, by: &[&str], read: Option<&[&str]>, kept: f
     (all > 0.0).then(|| some / all)
 }
 
-/// `Parquet::pages`: the pages of `column` (a table's column) in the one row group that `file`'s range reads, as the file's own
-/// column says them. None where the file has more or fewer row groups in range, lacks the column, has NULLs it doesn't count
-/// or bounds it can't give, or has no page index (a page's bounds are then taken for what they aren't).
+/// `Parquet::pages`: the pages of `column` (a table's column) in the row groups that `file`'s range reads, as the file's own
+/// column says them. None where the file lacks the column, has NULLs it doesn't count or bounds it can't give, or has no page
+/// index (a page's bounds are then taken for what they aren't).
 async fn pages_of(scan: &DataSourceExec, ctx: &Arc<TaskContext>, file: &PartitionedFile, column: &str) -> Option<Pages> {
     if file.extensions.contains::<ParquetAccessPlan>() {
         return None;
@@ -230,7 +230,7 @@ async fn pages_of(scan: &DataSourceExec, ctx: &Arc<TaskContext>, file: &Partitio
     let (files, parquet) = scan.downcast_to_file_source::<ParquetSource>()?;
     let meta = paged(ctx, files, file).await.ok()?;
     let range = file.range.as_ref().map_or((0, u64::MAX), |r| (r.start.max(0) as u64, r.end.max(0) as u64));
-    let &[group] = groups_within(&meta, &[range]).as_slice() else { return None };
+    let groups = groups_within(&meta, &[range]);
     let descr = meta.file_metadata().schema_descr();
     let file_schema = parquet_to_arrow_schema(descr, meta.file_metadata().key_value_metadata()).ok()?;
     let table = parquet.table_schema().table_schema();
@@ -240,15 +240,19 @@ async fn pages_of(scan: &DataSourceExec, ctx: &Arc<TaskContext>, file: &Partitio
         return None;
     }
     let (ci, oi) = (meta.column_index()?, meta.offset_index()?);
-    let groups = [group];
     let converter = StatisticsConverter::try_new(&name, &file_schema, descr).ok()?;
     let (mins, maxes, nulls) = (converter.data_page_mins(ci, oi, &groups).ok()?, converter.data_page_maxes(ci, oi, &groups).ok()?, converter.data_page_null_counts(ci, oi, &groups).ok()?);
-    let locations = oi.get(group)?.get(leaf(&meta, &name)?)?.page_locations();
-    let spans = page_rows(locations, usize::try_from(meta.row_groups().get(group)?.num_rows()).ok()?)?;
+    let (leaf, mut base, mut spans) = (leaf(&meta, &name)?, 0, vec![]);
+    for (i, group) in meta.row_groups().iter().enumerate() {
+        let rows = usize::try_from(group.num_rows()).ok()?;
+        if groups.contains(&i) {
+            spans.extend(page_rows(oi.get(i)?.get(leaf)?.page_locations(), rows)?.into_iter().map(|(from, n)| (base + from, n)));
+        }
+        base += rows;
+    }
     if nulls.null_count() > 0 || [mins.len(), maxes.len(), nulls.len()].iter().any(|&n| n != spans.len()) {
         return None; // (a NULL count not known is 0 to nothing: NULLS FIRST would lose its rows)
     }
-    let base: usize = meta.row_groups()[..group].iter().map(|g| g.num_rows().max(0) as usize).sum();
     let mut pages = Vec::with_capacity(spans.len());
     for (i, &(from, n)) in spans.iter().enumerate() {
         let (min, max) = (ScalarValue::try_from_array(mins.as_ref(), i).ok()?, ScalarValue::try_from_array(maxes.as_ref(), i).ok()?);
@@ -256,7 +260,7 @@ async fn pages_of(scan: &DataSourceExec, ctx: &Arc<TaskContext>, file: &Partitio
         if nulls > n || (nulls < n && (min.is_null() || max.is_null())) {
             return None; // (a page of values with no bounds: it can't be ordered)
         }
-        pages.push(Page { rows: base + from..base + from + n, min, max, nulls });
+        pages.push(Page { rows: from..from + n, min, max, nulls });
     }
     Some(Pages { rows: meta.file_metadata().num_rows().max(0) as usize, pages })
 }
