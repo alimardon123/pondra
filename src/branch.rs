@@ -81,6 +81,10 @@ pub struct Bases {
     pub agent: Option<Agent>, // (whose WRITES TO BRANCH branch it is, and when it expires: `agent::mine`, `agent::expire`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made: Option<MadeWith>, // (what it was made with: `own_writes`; none for a branch made by an older release)
+    /// The base's schemas a clone limited to some did not take (`make`): what a pull request's own apply may not use
+    /// (`apply::schemas_named`, refused). Empty: all taken.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<String>,
 }
 
 impl Bases {
@@ -231,6 +235,98 @@ pub(crate) fn pin_key(branch: &str) -> String { format!("pn/{}", id_of(branch)) 
 /// Is `name` (a table or view, `schema.t` or `t`) in the schemas a clone took (none: all)?
 fn took(schemas: &[String], name: &str) -> bool {
     schemas.is_empty() || schemas.iter().any(|s| s == name.split_once('.').map_or(crate::text::PUBLIC, |(s, _)| s))
+}
+
+/// What a clone limited to some schemas takes of a registered prefix (`limited`). `BySchema`: each record by its object's
+/// schema (`takes_key`). `Whole`: as it is, as today. `Filtered`: a part of it cut where `make` reads it (`dp`, `u`, `ld`).
+/// `Out`: nothing (the logs, which are folded into the branch's own files instead; sign-ins; attachments; pins; files).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Share { BySchema, Whole, Filtered, Out }
+
+/// What a clone limited to schemas takes of prefix `p`. A prefix nobody classes stays out (`classed`, and its test).
+pub(crate) fn limited(p: &str) -> Share { classed(p).unwrap_or(Share::Out) }
+
+/// The class of each prefix the registry holds (`records::prefixes`), or None for one not classed here. A unit test walks the
+/// registry and fails on one that is missing, so a new prefix is decided on when it is added.
+fn classed(p: &str) -> Option<Share> {
+    use Share::*;
+    Some(match p {
+        // (a comment or a fact (`cm`, `ab`) is its object's: `object_taken`)
+        "ns/" | "t/" | "q/" | "v/" | "sq/" | "ix/" | "ty/" | "r/" | "j/" | "k/" | "cm/" | "ab/" => BySchema,
+        // (what a pull request needs to run the migrations it has run: `dm`, `df`; the producers' and views' marks, and the
+        // database's settings and the lake's format: none holds a row, a file or code)
+        "dm/" | "df/" | "p/" | "g/" | "w/" | "tg/" | "format" | "binding" | "defaults" | "c" | "n" | "b" => Whole,
+        // (a user's record: its roles and their grants on what came, no sign-in; a project's applies: its objects and shapes of
+        // the schemas taken; the loads of the tables taken, `ld`)
+        "u/" | "dp/" | "ld/" => Filtered,
+        // (the logs (`s/`, `d/`): their rows are every schema's, so the rows not yet in files are folded instead; sign-ins, keys,
+        // secrets, shares, attachments, pins, plans waiting, locks, dropped definitions, workspace-bound records, feeds, replicas)
+        "s/" | "d/" | "jt/" | "pn/" | "pa/" | "dl" | "bs" | "a/" | "cn/" | "o/" | "xo/" | "xt/" | "ex/" | "e/" | "sh/" | "sr/" | "ip/"
+        | "zb/" | "x/" | "i/" | "f/" | "wu/" | "fd/" | "dt/" | "dk/" | "rf/" | "fu/" | "dep/" | "z/auth" | "z/protect" | "z/signed"
+        | "z/identity" | "bk" | "quiet" | "m" | "mt" => Out,
+        _ => return None,
+    })
+}
+
+/// Whether a clone limited to `schemas` takes the record `key`: nothing of a prefix that is `Out`, a record of another schema
+/// out, and the `Whole` and `Filtered` ones taken (`make` cuts the `Filtered` ones where it reads them).
+pub(crate) fn takes_key(key: &str, schemas: &[String]) -> bool {
+    let Some(p) = crate::records::prefix_of(key) else { return false };
+    let name = &key[p.len().min(key.len())..];
+    match limited(p) {
+        Share::Out => false,
+        Share::Whole | Share::Filtered => true,
+        Share::BySchema => match p {
+            "ns/" => schemas.iter().any(|s| s == name),
+            "cm/" | "ab/" => object_taken(name, schemas),
+            _ => took(schemas, name),
+        },
+    }
+}
+
+/// Whether a comment or fact about `rest` (`family/name`, as `cm/` and `ab/` key it) is of an object a clone takes: a column's
+/// by its table, a kind's by its name when every kind of its family is one `BySchema` keeps (`cm/relation/sales.t`).
+fn object_taken(rest: &str, schemas: &[String]) -> bool {
+    let Some((family, name)) = rest.split_once('/') else { return false };
+    match family {
+        "column" => took(schemas, name.split('/').next().unwrap_or_default()),
+        "schema" => schemas.iter().any(|s| s == name),
+        _ => {
+            let kinds: Vec<&'static str> = all_kinds().filter(|k| k.family == family).map(|k| k.prefix).collect();
+            !kinds.is_empty() && kinds.iter().all(|p| limited(p) == Share::BySchema) && took(schemas, name)
+        }
+    }
+}
+
+/// A user's record as a clone limited to `schemas` takes it (`u/`): none for a user who signs in (the maker's is written by
+/// `make` itself), and a role without its sign-in (no verifier, no tokens) with the grants on what came only (a grant of the
+/// lake, a secret, a database or an extension's object is none of a branch's).
+fn limited_user(v: &[u8], schemas: &[String]) -> Option<Vec<u8>> {
+    use crate::users::{On, User};
+    let mut u: User = serde_json::from_slice(v).ok()?;
+    if u.login {
+        return None;
+    }
+    u.verifier = None;
+    u.tokens.clear();
+    u.grants.retain(|g| match &g.on {
+        On::Table(t) => took(schemas, t),
+        On::Schema(s) => schemas.iter().any(|x| x == s),
+        On::Lake | On::Secret(_) | On::Database(_) | On::Object { .. } => false,
+    });
+    Some(json(&u))
+}
+
+/// An apply record as a clone limited to `schemas` takes it (`dp/`): its objects and shapes of those schemas, and no steps,
+/// tests or error (what a project did to the schemas it doesn't take is none of the branch's).
+fn limited_record(v: &[u8], schemas: &[String]) -> Option<Vec<u8>> {
+    let mut r: crate::applies::Record = serde_json::from_slice(v).ok()?;
+    r.objects.retain(|k, _| k.split_once(' ').is_some_and(|(_, n)| took(schemas, n)));
+    r.shapes.retain(|n, _| took(schemas, n));
+    r.steps.clear();
+    r.tests.clear();
+    r.error = None;
+    Some(json(&r))
 }
 
 /// `_base/<id>/rest` as (id, rest): the lake reads such a path in the base (`store::base_path`).
@@ -747,6 +843,9 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
     let (commit, next, block) = (number("c"), number("n").max(1), number("b"));
     let end = next - 1;
     let wanted = |name: &str| took(&m.schemas, name);
+    // (a clone limited to schemas takes no log: its rows are every schema's, and the rows not yet in files are folded into the
+    // branch's own files as REFRESH does, `fold_into` below; each record is taken by `takes_key`)
+    let limit = !m.schemas.is_empty();
     // (what a branch never takes: the kinds the registry marks `Leave` (a secret, a share and a
     // recipient, with their comments: a branch hands nothing to another company), and the catalog's
     // own keys, which no kind has)
@@ -782,7 +881,18 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
         let (prefix, name) = k.split_once('/').map_or((k.as_str(), ""), |(p, n)| (p, n));
         match prefix {
             _ if deny.iter().any(|d| k.starts_with(d)) => {}
+            _ if limit && !takes_key(k, &m.schemas) => {}
             "u" if away => {}
+            "u" if limit => {
+                if let Some(v) = limited_user(v, &m.schemas) {
+                    puts.push((k.clone(), v));
+                }
+            }
+            "dp" if limit => {
+                if let Some(v) = limited_record(v, &m.schemas) {
+                    puts.push((k.clone(), v));
+                }
+            }
             "ld" if !m.data || !loads.iter().any(|p| k.starts_with(p.as_str())) => {}
             "c" | "n" | "b" | "m" | "mt" | BASES | "format" | crate::store::QUIET | crate::backup::KEY => {} // (a clone of a backup is a database of its own)
             "t" if !totals.contains(k) && (name.starts_with("pondra$") || !wanted(name)) => {} // (the run log, audit, history: the branch's own)
@@ -806,6 +916,12 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
                 }
                 // (what the base deletes, publishes and shares is the base's: never the branch's)
                 (meta.garbage, meta.garbage_deletes, meta.replaced, meta.shares, meta.publish) = Default::default();
+                if limit && m.data && meta.tiered < end {
+                    // (the rows not yet in files, folded into the branch's own files as REFRESH folds them: `refresh_body`)
+                    let tail = crate::tier::fold_into(&base, lake, name, &meta, meta.tiered, end, scope).await?;
+                    meta.files.extend(tail);
+                    meta.tiered = end;
+                }
                 tiered = tiered.min(meta.tiered);
                 marks.insert(name, meta.tiered);
                 tables += usize::from(!totals.contains(k));
@@ -818,6 +934,9 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
                 // (nothing in a branch reaches the outside on its own: ALTER TASK … RESUME)
                 let mut task: crate::runs::Task = serde_json::from_slice(v).with_context(|| k.clone())?;
                 task.suspended = true;
+                if limit {
+                    task.after.retain(|a| took(&m.schemas, a)); // (an `after` link to a task left out goes)
+                }
                 puts.push((k.clone(), json(&task)));
             }
             _ => puts.push((k.clone(), v.to_vec())),
@@ -836,7 +955,7 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
     // the branch's log starts after it. (One before it that does hold some was put in files as this ran, and goes next: kept
     // alone, it would leave a hole that whoever reads the log from there passes over without a word.)
     let (mut segments, mut log) = (vec![], vec![]);
-    if m.data {
+    if m.data && !limit {
         for (k, v) in snap.range(crate::store::seg_key(tiered + 1)..crate::store::seg_key(next)) {
             let mut seg: crate::store::Segment = serde_json::from_slice(v).with_context(|| k.clone())?;
             let n: u64 = k[2..].parse()?;
@@ -870,13 +989,20 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
     ensure!(!segments.iter().any(|(n, needed, _, _)| *needed && *n <= from), "log segment {from} of {} went as its log was copied: make the branch again", base.url);
     puts.extend(segments.into_iter().filter(|(n, _, _, _)| *n > from).map(|(_, _, k, v)| (k, v)));
     // The workspace's files (their current versions): a project's code, as the base has it. One deleted since is left out.
-    let files = workspace(&base).await?.into_iter().map(|p| (p, 0, false));
-    copy_all(files.chain(crate::extension::files(&snap).into_iter().map(|p| (p, 0, true))).collect()).await?; // (and each installed extension's file, as its record names it)
+    // (a clone limited to schemas takes no file: the project's code and the extensions' are the base's, and not a branch's to read)
+    if !limit {
+        let files = workspace(&base).await?.into_iter().map(|p| (p, 0, false));
+        copy_all(files.chain(crate::extension::files(&snap).into_iter().map(|p| (p, 0, true))).collect()).await?; // (and each installed extension's file, as its record names it)
+    }
     let n = next.max(lake.cat.get::<u64>("n").await?.unwrap_or(0));
     puts.push(("n".into(), json(&n)));
     puts.push(("b".into(), json(&block.max(lake.cat.get::<u64>("b").await?.unwrap_or(0)))));
     let defs = definitions(puts.iter().map(|(k, v)| (k.as_str(), v.as_slice())));
-    let me = Bases { base: m.base.clone(), at_ms: crate::log::now_ms(), me: m.me.clone(), lakes: m.lakes.clone(), schemas: m.schemas.clone(), data: m.data, owner: m.owner_name.clone(), agent: m.agent.clone(), made: Some(MadeWith { n, defs }) };
+    let left_out: Vec<String> = match limit {
+        true => snap.range("ns/".to_string().."ns0".to_string()).map(|(k, _)| k[3..].to_string()).filter(|n| !m.schemas.contains(n)).collect(),
+        false => vec![],
+    };
+    let me = Bases { base: m.base.clone(), at_ms: crate::log::now_ms(), me: m.me.clone(), lakes: m.lakes.clone(), schemas: m.schemas.clone(), data: m.data, owner: m.owner_name.clone(), agent: m.agent.clone(), made: Some(MadeWith { n, defs }), left_out };
     puts.push((BASES.into(), json(&me)));
     // (the base's entries are written for its format: the branch starts there, or is refused while a node from before runs, 12-13 audit L11)
     let at = snap.get("format").and_then(|v| serde_json::from_slice::<crate::format::Stamp>(v).ok()).map_or(0, |s| s.format);
@@ -1394,5 +1520,46 @@ mod tests {
         assert!(!worked(Some(&made), 5, 8), "same segment and definitions");
         assert!(worked(Some(&made), 6, 8), "rows written");
         assert!(worked(Some(&made), 5, 9), "a definition changed");
+    }
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::*;
+
+    /// Every prefix the registry holds is classed here: a new one is decided on when it is added, not left to `Out` by default.
+    #[test]
+    fn every_registered_prefix_is_classed() {
+        let missing: Vec<&str> = crate::records::prefixes().into_iter().filter(|p| classed(p).is_none()).collect();
+        assert!(missing.is_empty(), "not classed for a clone limited to schemas (branch.rs `classed`): {missing:?}");
+    }
+
+    #[test]
+    fn a_prefix_nobody_registers_stays_out() {
+        assert_eq!(limited("zz/"), Share::Out);
+    }
+
+    #[test]
+    fn a_record_is_taken_by_its_objects_schema() {
+        let s = vec!["sales".to_string(), "public".to_string()];
+        assert!(takes_key("t/sales.orders", &s));
+        assert!(takes_key("t/orders", &s), "a name with no schema is public's");
+        assert!(!takes_key("t/hr.pay", &s));
+        assert!(!takes_key("ns/hr", &s));
+        assert!(takes_key("ns/sales", &s));
+        assert!(!takes_key("cm/relation/hr.pay", &s));
+        assert!(takes_key("cm/relation/sales.orders", &s));
+        assert!(!takes_key("cm/column/hr.pay/id", &s));
+        assert!(takes_key("cm/column/sales.orders/id", &s));
+        assert!(!takes_key("cm/user/ali", &s), "a user's comment is none of a schema's");
+    }
+
+    /// The logs, sign-ins, keys, attachments, pins and files are none of a limited clone's: no record of them is taken.
+    #[test]
+    fn logs_sign_ins_and_attachments_are_out() {
+        let s = vec!["sales".to_string()];
+        for k in ["s/000000000001", "d/000000000001", "a/lake", "z/auth", "pn/x", "bs", "x/t/1", "i/t/1", "xo/ext/r/f", "sh/share", "e/key", "dl"] {
+            assert!(!takes_key(k, &s), "{k} must stay out of a clone limited to schemas");
+        }
     }
 }
