@@ -21,7 +21,7 @@
 //! What is kept never depends on who writes or reads it: a CHECK, a DEFAULT, a generated column, a grant's filter on rows
 //! and a view's rows are worked out in sessions of the node's own, in UTC. A time one of them writes is its maker's, as
 //! Postgres keeps it: a DEFAULT's (`default_in`), and a condition's or a view's query's (`Constants`), kept as the instant.
-use crate::optimize::{wants, Looks};
+use crate::optimize::{any_expr, Looks};
 use chrono::{DateTime, LocalResult, Offset, TimeDelta, TimeZone, Utc};
 use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, FixedSizeListArray, Int64Array, LargeListArray, ListArray, PrimitiveArray, StringArray};
@@ -29,7 +29,7 @@ use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, Schema, TimeUnit, TimestampMicrosecondType};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::expr::{Cast, ScalarFunction, TryCast};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
@@ -629,6 +629,9 @@ pub(crate) fn dated(t: &DataType) -> bool {
     matches!(t, DataType::Date32 | DataType::Date64)
 }
 
+/// Whether a type is a TIMESTAMPTZ (or a list of them) labelled with a zone that isn't UTC's.
+pub(crate) fn of_another(t: &DataType) -> bool { matches!(leaf(t), DataType::Timestamp(_, Some(z)) if !is_utc(Some(z))) }
+
 /// Whether a type is a TIMESTAMPTZ.
 fn zoned(t: &DataType) -> bool {
     matches!(t, DataType::Timestamp(_, Some(_)))
@@ -683,10 +686,10 @@ fn as_it_was(e: Expr, was: Option<DataType>, schema: &DFSchema) -> Expr {
     }
 }
 
-/// `plan` with the expressions of each step `rule` looks at rewritten by `f`, under the names they had.
-fn rewritten(rule: &dyn Looks, plan: LogicalPlan, config: &ConfigOptions, f: &dyn Fn(Expr, &DFSchema) -> Result<Transformed<Expr>>) -> Result<LogicalPlan> {
+/// `plan` with the expressions of each step that has one `looked` is true of rewritten by `f`, under the names they had.
+fn rewritten(looked: fn(&Expr) -> bool, plan: LogicalPlan, f: &dyn Fn(Expr, &DFSchema) -> Result<Transformed<Expr>>) -> Result<LogicalPlan> {
     crate::optimize::plans_told(plan, &mut |plan| {
-        if !wants(rule, &plan, config) {
+        if !any_expr(&plan, &mut |e| looked(e)) {
             return Ok(Transformed::no(plan));
         }
         let schema = crate::casts::plan_schema(&plan)?;
@@ -698,6 +701,28 @@ fn rewritten(rule: &dyn Looks, plan: LogicalPlan, config: &ConfigOptions, f: &dy
         })
     })
     .data()
+}
+
+/// The zone `plan`'s TIMESTAMPTZs are read in, where they need reading: the session's; and in a session in UTC, UTC, where the
+/// plan reads a column that names another (`names_another`).
+fn read_in(plan: &LogicalPlan, config: &ConfigOptions) -> Result<Option<String>> {
+    if let Some(zone) = elsewhere(config) {
+        return Ok(Some(zone));
+    }
+    let mut another = false;
+    plan.apply_with_subqueries(|step| {
+        another |= names_another(step);
+        Ok(if another { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    })?;
+    Ok(another.then(|| session_text(config)))
+}
+
+/// Whether a step reads a table that has a TIMESTAMPTZ labelled with a zone that isn't UTC's: a frame's, a Parquet file's, or
+/// that of a table made from one. Its label says where its rows were made, not whose clock a query reads: Arrow's casts and
+/// functions would read that one's, in a session in UTC too.
+fn names_another(step: &LogicalPlan) -> bool {
+    let LogicalPlan::TableScan(scan) = step else { return false };
+    scan.projected_schema.fields().iter().any(|f| of_another(f.data_type()))
 }
 
 /// The operands type coercion would pair in UTC, paired in the session's zone before it runs. A DATE compared with a
@@ -712,15 +737,19 @@ fn compares(op: &Operator) -> bool {
     matches!(op, Operator::Eq | Operator::NotEq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq | Operator::IsDistinctFrom | Operator::IsNotDistinctFrom)
 }
 
-impl Looks for Paired {
-    fn looks_in(&self, e: &Expr, config: &ConfigOptions) -> bool {
-        let pairs = match e {
-            Expr::BinaryExpr(b) => compares(&b.op) || b.op == Operator::Minus,
-            Expr::Between(_) | Expr::InList(_) => true,
-            _ => false,
-        };
-        pairs && !is_utc(config.execution.time_zone.as_deref())
+/// Whether `e` pairs operands, as `Paired` looks at them.
+fn pairs(e: &Expr) -> bool {
+    match e {
+        Expr::BinaryExpr(b) => compares(&b.op) || b.op == Operator::Minus,
+        Expr::Between(_) | Expr::InList(_) => true,
+        _ => false,
     }
+}
+
+impl Looks for Paired {
+    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool { names_another(step) }
+
+    fn looks_in(&self, e: &Expr, config: &ConfigOptions) -> bool { pairs(e) && !is_utc(config.execution.time_zone.as_deref()) }
 }
 
 impl AnalyzerRule for Paired {
@@ -729,10 +758,10 @@ impl AnalyzerRule for Paired {
     }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        match elsewhere(config) {
+        match read_in(&plan, config)? {
             Some(zone) => {
                 let zone: Arc<str> = zone.into();
-                rewritten(self, plan, config, &|e, schema| Ok(paired(e, schema, &zone)))
+                rewritten(pairs, plan, &|e, schema| Ok(paired(e, schema, &zone)))
             }
             None => Ok(plan),
         }
@@ -798,19 +827,24 @@ fn among(types: &[DataType]) -> Option<DataType> {
 }
 
 /// The one place a plan's TIMESTAMPTZs meet the session's zone (the module's text): the casts, calls and sums after type
-/// coercion, in a session that isn't in UTC. Running it again changes nothing.
+/// coercion, in a session that isn't in UTC or a plan that reads a column labelled with another zone (`read_in`). Running it
+/// again changes nothing.
 #[derive(Debug)]
 pub struct InZone;
 
-impl Looks for InZone {
-    fn looks_in(&self, e: &Expr, config: &ConfigOptions) -> bool {
-        let reads = match e {
-            Expr::Cast(_) | Expr::TryCast(_) | Expr::ScalarFunction(_) => true,
-            Expr::BinaryExpr(b) => matches!(b.op, Operator::Plus | Operator::Minus),
-            _ => false,
-        };
-        reads && !is_utc(config.execution.time_zone.as_deref())
+/// Whether `e` may read a clock, as `InZone` looks at it.
+fn reads(e: &Expr) -> bool {
+    match e {
+        Expr::Cast(_) | Expr::TryCast(_) | Expr::ScalarFunction(_) => true,
+        Expr::BinaryExpr(b) => matches!(b.op, Operator::Plus | Operator::Minus),
+        _ => false,
     }
+}
+
+impl Looks for InZone {
+    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool { names_another(step) }
+
+    fn looks_in(&self, e: &Expr, config: &ConfigOptions) -> bool { reads(e) && !is_utc(config.execution.time_zone.as_deref()) }
 }
 
 impl AnalyzerRule for InZone {
@@ -819,8 +853,8 @@ impl AnalyzerRule for InZone {
     }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        match Here::new(config) {
-            Some(here) => rewritten(self, plan, config, &|e, schema| Ok(here.read(e, schema))),
+        match read_in(&plan, config)?.and_then(|zone| Here::new(zone, config)) {
+            Some(here) => rewritten(reads, plan, &|e, schema| Ok(here.read(e, schema))),
             None => Ok(plan),
         }
     }
@@ -850,9 +884,8 @@ struct Here {
 }
 
 impl Here {
-    /// None in a session in UTC (or whose zone is none Arrow knows: its casts say so, as they did).
-    fn new(config: &ConfigOptions) -> Option<Here> {
-        let text = elsewhere(config)?;
+    /// The session's, its zone's text `text`; None for one Arrow doesn't know (its casts say so, as they did).
+    fn new(text: String, config: &ConfigOptions) -> Option<Here> {
         let zone = session(&text).ok()?;
         let shift = |minus| ScalarUDF::new_from_impl(Shift { session: text.clone(), minus, signature: Signature::any(2, Volatility::Immutable) });
         Some(Here {
@@ -1340,6 +1373,41 @@ mod tests {
             assert_eq!((crate::codes::of(&why), why.to_string()), ("22023", format!("invalid value for parameter \"TimeZone\": \"{wrong}\"")));
         }
         assert!(zone_text("GMT-02:00").is_err(), "AT TIME ZONE's words are its own");
+    }
+
+    /// A column's label (a frame's or a file's `Europe/Paris`) never says whose clock a query reads: the same instants labelled
+    /// with it and with UTC's answer alike, in a session in UTC and in another, in a table's column they are put in too.
+    #[tokio::test]
+    async fn a_columns_own_zone_is_read_as_any_other_columns() {
+        use datafusion::arrow::array::TimestampMicrosecondArray;
+        let at = [Some(1_711_839_723_000_000), Some(1_719_835_200_000_000), None]; // (2024-03-30 23:02:03 and 2024-07-01 12:00, UTC)
+        let of = |zone: &str| Arc::new(TimestampMicrosecondArray::from(at.to_vec()).with_timezone(zone)) as ArrayRef;
+        for zone in ["UTC", "America/New_York"] {
+            let ctx = session_in(zone).await;
+            for (name, label) in [("p", "Europe/Paris"), ("u", "+00:00")] {
+                let list = Arc::new(ListArray::from_iter_primitive::<TimestampMicrosecondType, _, _>([Some([at[0]]), Some([at[1]]), None])) as ArrayRef;
+                let list = cast(&list, &DataType::List(Arc::new(Field::new("item", DataType::Timestamp(TimeUnit::Microsecond, Some(label.into())), true)))).unwrap();
+                ctx.register_batch(name, RecordBatch::try_from_iter([("v", of(label)), ("l", list)]).unwrap()).unwrap();
+            }
+            for e in [
+                "CAST(v AS DATE)", "CAST(v AS VARCHAR)", "CAST(v AS TIMESTAMP)", "CAST(v AS TIME)", "TRY_CAST(v AS DATE)", "CAST(date_trunc('day', v) AS VARCHAR)", "date_part('hour', v)", "to_char(v, '%d %H')",
+                "CAST(v + INTERVAL '1 day' AS VARCHAR)", "CAST(v - INTERVAL '1 month' AS VARCHAR)", "v = '2024-03-30 23:02:03+00'", "v >= DATE '2024-03-31'", "v BETWEEN DATE '2024-03-30' AND DATE '2024-03-31'",
+                "v IN (TIMESTAMPTZ '2024-03-30 23:02:03+00')", "CAST(v - (SELECT min(v) FROM u) AS VARCHAR)", "concat(v, '')", "CAST(l AS VARCHAR)",
+            ] {
+                let mut seen = vec![];
+                for t in ["p", "u"] {
+                    let rows = ctx.sql(&format!("SELECT {e} AS x FROM {t}")).await.unwrap_or_else(|x| panic!("{e} of {t}: {x}")).collect().await.unwrap_or_else(|x| panic!("{e} of {t}: {x}"));
+                    seen.push(datafusion::arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string());
+                }
+                assert_eq!(seen[0], seen[1], "{e} in {zone}");
+            }
+            let plan = ctx.sql("SELECT v FROM u WHERE v > TIMESTAMPTZ '2024-01-01 00:00+00'").await.unwrap().into_optimized_plan().unwrap().display_indent().to_string();
+            assert!(!plan.contains("pondra_"), "nothing to read: {plan}");
+        }
+        for t in [DataType::Date32, DataType::Utf8, PLAIN, DataType::Time64(TimeUnit::Microsecond), DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into()))] {
+            let into = |label: &str| crate::rules::fit::strict_from(&of(label), &Field::new("v", of(label).data_type().clone(), true), &Field::new("c", t.clone(), true)).unwrap();
+            assert_eq!(&into("Europe/Paris"), &into("+00:00"), "put into a {t}");
+        }
     }
 
     /// A session in `zone` with an empty table `t` of a TIMESTAMPTZ, a TIMESTAMP and a DATE.

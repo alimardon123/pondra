@@ -73,7 +73,8 @@ pub fn strict_from(c: &ArrayRef, from: &datafusion::arrow::datatypes::Field, f: 
     if let Some(read) = crate::casts::zoned(c, from, f.data_type()) {
         return read;
     }
-    let Some(zone) = from.metadata().get(crate::zones::GIVEN_IN) else { return strict_to(c, f) };
+    // (a column labelled with a zone of its own, a frame's or a file's, that no session gave: read in UTC, as any other is)
+    let Some(zone) = from.metadata().get(crate::zones::GIVEN_IN).map(String::as_str).or_else(|| crate::zones::of_another(c.data_type()).then_some("+00:00")) else { return strict_to(c, f) };
     // (a list's text, `{2024-03-01 00:00}`, first as the list of texts it writes)
     let text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8);
     let listed = text(c.data_type()) && !matches!(f.data_type(), DataType::Timestamp(..)) && crate::zones::holds_instants(f.data_type());
