@@ -480,7 +480,7 @@ pub async fn unclaimed(lake: &Lake, name: &str) -> Result<()> {
 
 /// A statement that changes what the lake holds, not its rows: the leader carries it out.
 #[derive(Serialize, Deserialize, Clone)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(remote = "Self", rename_all = "snake_case")]
 pub enum Ddl {
     CreateSchema { name: String, if_not_exists: bool, #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")] defaults: std::collections::BTreeMap<String, String> }, // (`defaults`: CREATE SCHEMA … WITH (default_table_format = …), `set.rs`)
     DropSchema { name: String, if_exists: bool, cascade: bool },
@@ -571,6 +571,7 @@ pub enum Ddl {
     Type(crate::types::Change),                              // CREATE TYPE … AS ENUM, ALTER TYPE, DROP TYPE (`types.rs`)
     Constraint { table: String, change: crate::constraints::Change }, // ALTER TABLE … ADD | DROP CONSTRAINT (`constraints.rs`)
 }
+pondra_base::kind_inside!(Ddl, "op");
 
 /// One step of a staged replace (`Ddl::Staged`, audit 12-10 M1): `Make` holds the statement's `Ddl::Replacing` as sent; `Swap` takes
 /// the staged view's place in one commit; `Drop` lets the staged view go. `Unmake` lets go of the view of this id that a plain CREATE made and
