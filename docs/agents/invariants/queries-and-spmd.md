@@ -407,3 +407,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    becomes of it (`best_pages::way`: no aggregate, no limit, no join whose other side is big). The sort lets go of a row that ties with its bound, and
    the first run's last row is that tie: its rows go past the second's sort, into the one that takes both.
    `a_top_n_reads_the_best_pages_of_a_file_first`.
+653. **A column's rows read a zone, or the calendar, through `zone_clock`** (`Clock`, `Kept`; ADR-176): `zones::Rows`, `date_trunc::Cuts` and
+   `date_trunc::days` ask once for the rows of one day or stretch, and give a clock change's rows to the zone's own rules, so a new function of
+   local time uses them and never `offset_from_utc_datetime` for each row. `Clock` goes by an offset that both ends of 18 hours share: no zone has
+   left one and come back sooner than 167. What a filter on a function of a moment asks of the moment itself (`date_trunc::asked_of`) is a range
+   that starts and ends at moments cut to themselves, and nothing where the clock reads a day's start twice or never.
+   `a_clock_says_what_its_zones_rules_say`, `many_rows_are_moved_as_each_is`, `a_filter_on_a_day_is_asked_of_the_moment`.
