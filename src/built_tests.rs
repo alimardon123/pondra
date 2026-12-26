@@ -3,7 +3,6 @@
 
 mod answer {
     use crate::answer::*;
-    use crate::file_formats::Indexed;
     use datafusion::arrow::array::{Float64Array, Int64Array, StringViewArray};
     use datafusion::arrow::array::ArrayRef;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -632,6 +631,8 @@ mod passes {
         let mut missed: Vec<String> = vec![];
         let ran = std::cell::Cell::new(0);
         for sql in &corpus {
+            let [by_words, by_table] = s.fired_both(sql);
+            assert_eq!(by_words, by_table, "a short text's triggers, read word by word and by the automaton's table: {sql}");
             let look = |text: &str, phase: Phase, missed: &mut Vec<String>| {
                 let fired = fired(text);
                 for (_, p) in s.all().iter().enumerate().filter(|(i, p)| p.phase() == phase && !fired.has(*i)) {

@@ -4431,8 +4431,8 @@ def finishes_on_three():
     q = lambda s, spread: call(at, "POST", f"/sql?spread={spread}", s.encode())
     q("CREATE TABLE sales (region VARCHAR, store INT, amount DOUBLE, price DECIMAL(10, 2), ok BOOLEAN, ts TIMESTAMP)", 0)
     q("CREATE MATERIALIZED VIEW stats AS SELECT region, avg(amount) AS mean, stddev(amount) AS sd FROM sales GROUP BY region HAVING count(*) > 1", 0)
-    for k in range(6):  # (six files: a share for each node)
-        q("INSERT INTO sales " + SALES_ROWS.format(k * 5000 + 1, k * 5000 + 5000), 0)
+    for k in range(6):  # (six files, each of more rows than go through the log: a share for each node)
+        q("INSERT INTO sales " + SALES_ROWS.format(k * 10_000 + 1, k * 10_000 + 10_000), 0)
     while len(call(at, "GET", "/stats").get("nodes", ())) < 3:  # (every node heard from)
         time.sleep(0.2)
     joined = "SELECT s.region, s.mean, s.sd, count(*) AS n, sum(x.amount) AS total FROM sales x JOIN stats s ON x.region = s.region GROUP BY 1, 2, 3 ORDER BY 1"
@@ -4476,7 +4476,7 @@ def finishes():
       "variance(amount) AS v FROM orders GROUP BY customer HAVING count(*) >= 1")
     read = lambda name: q(f"SELECT * FROM {name}{order[name]}") if name in order else None
     adhoc = lambda name: q(f"SELECT * FROM ({views[name]}){order[name]}") if order[name] else q(views[name])
-    q("INSERT INTO sales " + SALES_ROWS.format(601, 3000))  # a bulk INSERT: files, the views derived from their rows
+    q("INSERT INTO sales " + " UNION ALL ".join([SALES_ROWS.format(601, 3000)] * 4))  # a bulk INSERT (9,600 rows, more than go through the log): files, the views derived from their rows
     q("INSERT INTO sales VALUES ('south', 9, NULL, NULL, NULL, TIMESTAMP '2026-10-04 01:00:00'), ('south', 9, 4.5, 1.25, true, TIMESTAMP '2026-10-04 01:00:01'), "
       "(NULL, 1, 2.0, 3.50, false, TIMESTAMP '2026-10-04 01:00:02')")  # through the log: a NULL key, a NULL value, a group of one
     time.sleep(2)  # (tiered: merged rows from files and the log both)
@@ -4742,7 +4742,7 @@ def refreshed():
     same = lambda: {name: _bykey_same(q, name, query, by, secs=2 if not later else 30) for name, (query, by) in views.items()}
     made = same()  # (CREATE waited for the first run: no polling)
     later = True
-    q("INSERT INTO orders " + ORDER_ROWS.format(501, 2500))  # a bulk INSERT: a file commit
+    q("INSERT INTO orders " + ORDER_ROWS.format(501, 9500))  # a bulk INSERT (more rows than go through the log): a file commit
     q("INSERT INTO orders VALUES ('south', 'c1', NULL, 196.5, TIMESTAMP '2026-10-05 00:00:00'), (NULL, 'c4', 'k2', 1.5, TIMESTAMP '2026-10-05 02:00:00')")
     q("INSERT OR REPLACE INTO prices VALUES (2, 25), (5, 50)")  # (an upsert and a new key)
     inserted = same()
@@ -4989,7 +4989,7 @@ def bykey():
     later = False
     made = same()  # (CREATE waited for the first run: no polling)
     later = True
-    q("INSERT INTO orders " + ORDER_ROWS.format(501, 3000))  # a bulk INSERT: a file commit
+    q("INSERT INTO orders " + ORDER_ROWS.format(501, 9500))  # a bulk INSERT (more rows than go through the log): a file commit
     q("INSERT INTO orders VALUES ('south', 'c1', NULL, 3.5, TIMESTAMP '2026-10-05 00:00:00'), ('south', 'z9', 'k1', 8.5, TIMESTAMP '2026-10-05 01:00:00'), "
       "(NULL, 'c4', 'k2', 1.5, TIMESTAMP '2026-10-05 02:00:00')")  # through the log: a new group, a NULL key
     inserted = same()
@@ -9859,7 +9859,7 @@ def ids():
     node.kill()
     node.start()
     q("INSERT INTO t VALUES (300)")
-    q("INSERT INTO t SELECT value FROM generate_series(1000, 1999)")  # (a bulk INSERT: files, a block of its own)
+    q("INSERT INTO t SELECT value FROM generate_series(1000, 10999)")  # (a bulk INSERT, more rows than go through the log: files, a block of its own)
     after = q("SELECT (SELECT _row_id >> 32 FROM t WHERE i = 300) AS restarted, (SELECT min(_row_id >> 32) FROM t WHERE i >= 1000) AS bulk_lo, (SELECT max(_row_id >> 32) FROM t WHERE i >= 1000) AS bulk_hi")
     # (later, not next: a node that starts to lead sweeps the monitors at once, through a producer of its own, whose block
     # may come first: monitors.rs, #1489)
@@ -9921,7 +9921,8 @@ def rewrites():
     cat = load_catalog("pondra", type="rest", uri=f"http://127.0.0.1:{A.port + 1}", **io)
     checks = {}
     q("CREATE TABLE t (id BIGINT, v VARCHAR) WITH (publish = 'iceberg,delta')")
-    q("INSERT INTO t SELECT value, 'own' FROM generate_series(1, 100)")  # (Pondra's own file: a bulk INSERT)
+    q("INSERT INTO t SELECT value, 'own' FROM generate_series(1, 100)")
+    q("CHECKPOINT")  # (Pondra's own file)
     for lo in (101, 151):  # (two files of PyIceberg's)
         cat.load_table("default.t").append(pa.table({"id": pa.array(range(lo, lo + 50), pa.int64()), "v": ["theirs"] * 50}))
     ids = {r["id"]: r["_row_id"] for r in q("SELECT id, _row_id FROM t")}
@@ -10264,7 +10265,8 @@ def followers():
     q("CREATE TABLE ev (id BIGINT, g VARCHAR, amount DOUBLE) WITH (publish = 'iceberg')")
     q("CREATE MATERIALIZED VIEW per_g AS SELECT g, count(*) AS n, sum(amount) AS total FROM ev GROUP BY g")
     q("CREATE MATERIALIZED VIEW big AS SELECT id, g, amount FROM ev WHERE amount >= 500")
-    q("INSERT INTO ev SELECT value, 'g' || (value % 3), value * 1.0 FROM generate_series(0, 99)")  # (a bulk INSERT: files)
+    q("INSERT INTO ev SELECT value, 'g' || (value % 3), value * 1.0 FROM generate_series(0, 99)")  # (through the log)
+    q("CHECKPOINT")  # (a file before PyIceberg reads the table: rows that become one between its read and its DELETE refuse it)
     n = 20_000 if A.s3 else 100_000
     rows = lambda lo, hi: pa.table({"id": pa.array(range(lo, hi), pa.int64()), "g": [f"g{i % 3}" for i in range(lo, hi)], "amount": pa.array([float(i) for i in range(lo, hi)])})
     until(lambda: _try(lambda: cat.load_table("default.ev")) is not None, True, 30)
@@ -10274,7 +10276,7 @@ def followers():
     views = lambda: (q("SELECT g, n, total FROM per_g ORDER BY g"), q("SELECT count(*) AS n, sum(id) AS s FROM big"))
     want = lambda: (q("SELECT g, count(*) AS n, sum(amount) AS total FROM ev GROUP BY g ORDER BY g"), q("SELECT count(*) AS n, sum(id) AS s FROM ev WHERE amount >= 500"))
     appended = until(views, want(), 20)
-    checks["two views follow a bulk INSERT and a PyIceberg append, its file where PyIceberg wrote it, each commit's rows its _version"] = appended == want() \
+    checks["two views follow an INSERT … SELECT and a PyIceberg append, its file where PyIceberg wrote it, each commit's rows its _version"] = appended == want() \
         and appended[0][0]["n"] == (n + 100 + 2) // 3 and versions == [{"v": 1, "n": n}] and any("/data/ev/data/" in f for f in files)
     cat.load_table("default.ev").delete("id < 50 or id >= 1000")
     deleted = until(views, want(), 20)
@@ -13040,7 +13042,7 @@ def colorder():
         all(r["status"] == 200 for r in began) and committed["status"] == 200 and until(lambda: q("SELECT a, b, c FROM race_add"), [{"a": 1, "b": 2}], 10) == [{"a": 1, "b": 2}]
     # (the same while an autocommitted one runs: its rows are where they go, so they are taken. An INSERT … SELECT's files
     # lack the new column, so the leader has them written again: 40001, as for a move, not an internal error)
-    for kind, ins in (("values", f"INSERT INTO race_add_{{}} VALUES (1, (SELECT 2 + z FROM {slow} s))"), ("select", f"INSERT INTO race_add_{{}} SELECT 1 + z, 2 FROM {slow} s")):
+    for kind, ins in (("values", f"INSERT INTO race_add_{{}} VALUES (1, (SELECT 2 + z FROM {slow} s))"), ("select", f"INSERT INTO race_add_{{}} SELECT 1 + z, 2 FROM {slow} s CROSS JOIN range(0, 9000)")):
         table = f"race_add_{kind}"
         q(f"CREATE TABLE {table} (a BIGINT, b BIGINT)")
         until(lambda: names(table, A.port + 1), ["a", "b"], 10)
@@ -31090,7 +31092,7 @@ def whole_rules():
                         ("and puts it back", "UPDATE regions SET open = true WHERE region = 's'"),
                         ("a max of 150", "INSERT INTO src VALUES (7, 150, 'n')"),
                         ("it deleted", "DELETE FROM src WHERE id = 7"),
-                        ("a bulk INSERT … SELECT", "INSERT INTO src SELECT value, 1, 'n' FROM range(1000, 1003)")):
+                        ("a bulk INSERT … SELECT", "INSERT INTO src SELECT value, CASE WHEN value < 1003 THEN 1 ELSE 0 END, 'n' FROM range(1000, 11000)")):
         info.setdefault("view_writes", {})[label] = q(stmt)
         view_step(label)
     checks["a materialized view's whole-table rules (a row view, its CHECK leaving rows out, and a row view over a join) hold after its filling and every write after (INSERT, UPDATE, DELETE, a write to the joined table and back, a max deleted, a bulk INSERT … SELECT) as the same conditions over the view say"] = \
@@ -42726,7 +42728,8 @@ def kept():
     checks = {}
 
     q(f"CREATE TABLE k AS FROM '{f}'", B)  # (through the follower)
-    q(f"CREATE TABLE w AS SELECT * FROM '{f}' WHERE true", B)  # (a WHERE: written as today)
+    q(f"CREATE TABLE w AS SELECT * FROM '{f}' WHERE true", B)  # (a WHERE: written as today, its few rows through the log)
+    q("CHECKPOINT", B)
     kept_files = data(lake, "k")
     checks["k's files are the file's own pages recompressed in our ZSTD, the system columns as ours, no Arrow schema, a written file's field ids, the source's three row groups"] = bool(kept_files) \
         and all(props(p)["codecs"] <= OURS and props(p)["sys_codecs"] <= OURS and not props(p)["arrow"] and props(p)["ids"] == WITH_SYS for p in kept_files) \
@@ -42789,7 +42792,7 @@ def kept():
     q("ALTER TABLE k RENAME TO k2")
     checks["a kept table renamed: its rows as before"] = q(summary.format("k2")) == before
 
-    t96 = write("int96.parquet", pa.table({"ts": pa.array([datetime.datetime(2026, 1, d) for d in (1, 2, 3)], pa.timestamp("us")), "n": pa.array([1, 2, 3], pa.int64())}), use_deprecated_int96_timestamps=True)
+    t96 = write("int96.parquet", pa.table({"ts": pa.array([datetime.datetime(2026, 1, 1 + n % 3) for n in range(9000)], pa.timestamp("us")), "n": pa.array(range(9000), pa.int64())}), use_deprecated_int96_timestamps=True)  # (more rows than go through the log: ADR-156)
     tns = write("ns.parquet", pa.table({"ts": pa.array([datetime.datetime(2026, 1, d) for d in (1, 2, 3)], pa.timestamp("ns")), "n": pa.array([1, 2, 3], pa.int64())}))
     tl = write("list.parquet", pa.table({"xs": pa.array([[1, 2], [3], []], pa.list_(pa.int64())), "n": pa.array([1, 2, 3], pa.int64())}))
     cases = {

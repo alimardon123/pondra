@@ -94,6 +94,10 @@ pub struct DataFile {
     /// kept per file reads as it did (`file_formats::of`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub format: String,
+    /// The columns (stored names) whose word lists the file carries (`file_formats/words.rs`, read by `parquet::word_lists`):
+    /// a `LIKE` reads only the rows that may match in them. None: the file is read whole.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<String>,
     /// The commit (the catalog's `c`) that put it in its table's record (`store::stamp`), so a version of the table is the
     /// files it then held (`TableMeta::files_at`). 0: put there before the lake was format 17 (`format::STAMPS`).
     #[serde(default, skip_serializing_if = "is_zero")]
