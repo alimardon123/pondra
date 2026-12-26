@@ -1,0 +1,99 @@
+# Between a number and a DATE, a TIME or a timestamp there is no cast, as in Postgres (its answers) and DuckDB: the count that Arrow
+# holds a moment as is no answer, and a TIME column took a count that no TIME has (-5), which no query could read again.
+statement error 42846
+SELECT 7::DATE
+
+statement error 42846
+SELECT 7::TIME
+
+statement error 42846
+SELECT 7::TIMESTAMP
+
+statement error 42846
+SELECT 7::TIMESTAMPTZ
+
+statement error 42846
+SELECT 7.5::TIMESTAMP
+
+statement error 42846
+SELECT DATE '2024-01-01'::INT
+
+statement error 42846
+SELECT TIMESTAMP '2024-01-01'::BIGINT
+
+statement error 42846
+SELECT TIMESTAMP '2024-01-01'::DOUBLE PRECISION
+
+statement error 42846
+SELECT TIMESTAMP '2024-01-01'::NUMERIC(30, 2)
+
+statement error 42846
+SELECT TIME '10:00'::INT
+
+statement error 42846
+SELECT 7::BYTEA
+
+statement error 42883
+SELECT TIMESTAMP '2024-01-01' > 7
+
+query TI
+SELECT DATE '2024-01-01' + 7 AS d, DATE '2024-01-08' - DATE '2024-01-01' AS n
+----
+2024-01-08 7
+
+query T
+SELECT NULL::INT::TEXT::DATE AS d
+----
+NULL
+
+statement ok
+CREATE TABLE nm (id INT, v TIME, d DATE, ts TIMESTAMP, tz TIMESTAMPTZ, n BIGINT, f DOUBLE PRECISION, m NUMERIC(20, 2))
+
+statement error 42804
+INSERT INTO nm (id, v) VALUES (1, -5)
+
+statement error 42804
+INSERT INTO nm (id, d) VALUES (2, 7)
+
+statement error 42804
+INSERT INTO nm (id, ts) VALUES (3, 7)
+
+statement error 42804
+INSERT INTO nm (id, tz) VALUES (4, 7)
+
+statement error 42804
+INSERT INTO nm (id, n) VALUES (5, DATE '2024-01-01')
+
+statement error 42804
+INSERT INTO nm (id, f) VALUES (6, DATE '2024-01-01')
+
+statement error 42804
+INSERT INTO nm (id, m) VALUES (7, TIMESTAMP '2024-01-01')
+
+statement ok
+INSERT INTO nm (id, v, d, ts, tz) VALUES (8, '10:00', '2024-01-02', '2024-01-02 03:04:05', '2024-01-02 03:04:05+00'), (9, NULL, NULL, NULL, NULL)
+
+statement error 42804
+INSERT INTO nm (id, ts) SELECT 10, id FROM nm
+
+statement ok
+INSERT INTO nm (id, ts) SELECT 11, d FROM nm WHERE id = 8
+
+statement error 42804
+UPDATE nm SET ts = 5 WHERE id = 8
+
+statement error 42804
+UPDATE nm SET d = id WHERE id = 8
+
+statement ok
+UPDATE nm SET d = d + 1 WHERE id = 8
+
+query ITTT
+SELECT id, v, d, ts::text FROM nm ORDER BY id
+----
+8 10:00:00 2024-01-03 2024-01-02 03:04:05
+9 NULL NULL NULL
+11 NULL NULL 2024-01-02 00:00:00
+
+statement ok
+DROP TABLE nm

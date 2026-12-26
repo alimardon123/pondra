@@ -148,7 +148,10 @@ fn fold(e: &Expr, ctx: &SimplifyContext, zoned: bool) -> Option<ScalarValue> {
             if crate::engine::bytes(&v.data_type()) && !crate::engine::bytes(c.field.data_type()) {
                 return None;
             }
-            // (as the planned path's `casts::Rounds` reads it; a cast that fails is the planned path's error to report)
+            // (as the planned path's `casts::Rounds` reads it; a cast that fails, or that there is none of, is the planned path's error to report)
+            if crate::casts::apart(&v.data_type(), c.field.data_type()) {
+                return None;
+            }
             let cast = crate::leaves::cast_as(&v.to_array().ok()?, c.field.data_type(), false).ok()?;
             ScalarValue::try_from_array(&cast, 0).ok()
         }
@@ -165,6 +168,9 @@ fn typed(mut rows: Vec<Vec<ScalarValue>>, target: &Schema) -> Option<Vec<Vec<Sca
         for (v, f) in row.iter_mut().zip(crate::write::by_position(target)) {
             let t = f.data_type();
             if t.is_floating() || t.is_decimal() {
+                if crate::casts::apart(&v.data_type(), t) {
+                    return None; // (a DATE for a DOUBLE: the planned path's to refuse)
+                }
                 *v = ScalarValue::try_from_array(&crate::leaves::cast_as(&v.to_array().ok()?, t, false).ok()?, 0).ok()?; // (the float nearest to it)
             }
         }
