@@ -105,15 +105,15 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
                 ast::Value::Number(n, _) => n.parse::<usize>().ok().and_then(|n| n.checked_sub(1)),
                 _ => None,
             },
-            ast::Expr::Identifier(i) if place(g).is_none() => names.iter().position(|n| *n == name(i)),
+            ast::Expr::Identifier(i) if place(g).is_none() => names.iter().position(|n| *n == crate::text::ident(i)),
             _ => items.iter().position(|e| same(e, g)),
         };
         match at.filter(|&i| i < items.len()) {
             Some(i) => key[i] = true,
             None => {
                 let own = match g {
-                    ast::Expr::Identifier(i) => Some(name(i)),
-                    ast::Expr::CompoundIdentifier(p) => p.last().map(name),
+                    ast::Expr::Identifier(i) => Some(crate::text::ident(i)),
+                    ast::Expr::CompoundIdentifier(p) => p.last().map(crate::text::ident),
                     _ => None,
                 };
                 let free = |n: &String| !names.contains(n) && hidden.iter().all(|(_, h)| h != n);
@@ -167,7 +167,7 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
                     _ => None,
                 };
                 *x = match ((self.0)(x), own) {
-                    (Some(column), own) => ast::Expr::Identifier(own.filter(|i| name(i) == column).unwrap_or_else(|| ast::Ident::with_quote('"', column))),
+                    (Some(column), own) => ast::Expr::Identifier(own.filter(|i| crate::text::ident(i) == column).unwrap_or_else(|| ast::Ident::with_quote('"', column))),
                     (None, Some(own)) => ast::Expr::Identifier(own),
                     (None, None) => return ControlFlow::Continue(()),
                 };
@@ -193,7 +193,7 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
     let mut order_by = q.order_by.clone();
     if let Some(ast::OrderBy { kind: ast::OrderByKind::Expressions(es), .. }) = &mut order_by {
         // (a name of the SELECT's list is that item: SQL's rule for ORDER BY)
-        for o in es.iter_mut().filter(|o| !matches!(&o.expr, ast::Expr::Identifier(i) if names.contains(&name(i)))) {
+        for o in es.iter_mut().filter(|o| !matches!(&o.expr, ast::Expr::Identifier(i) if names.contains(&crate::text::ident(i)))) {
             o.expr = finish_of(&o.expr)?;
         }
     }
@@ -408,7 +408,6 @@ fn args(f: &ast::Function) -> Vec<ast::Expr> {
 }
 
 /// An unquoted name as SQL means it (lower case); a quoted one as written.
-pub(crate) fn name(i: &ast::Ident) -> String { if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() } }
 
 fn alias(e: ast::Expr, n: &str) -> ast::SelectItem { ast::SelectItem::ExprWithAlias { expr: e, alias: ast::Ident::with_quote('"', n) } }
 
@@ -672,8 +671,8 @@ mod tests {
         // (the FROM has these columns, in this order)
         let place = |e: &ast::Expr| {
             let of = match e {
-                ast::Expr::Identifier(i) => name(i),
-                ast::Expr::CompoundIdentifier(p) => name(p.last()?),
+                ast::Expr::Identifier(i) => crate::text::ident(i),
+                ast::Expr::CompoundIdentifier(p) => crate::text::ident(p.last()?),
                 _ => return None,
             };
             ["v", "k", "t"].iter().position(|c| *c == of)

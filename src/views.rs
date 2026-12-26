@@ -1519,7 +1519,7 @@ pub(crate) async fn finished(lake: &Lake, ctx: &datafusion::prelude::SessionCont
     // (which column of its FROM a name of the query is)
     let from = top_aggregate(plan).map(|a| a.inputs()[0].schema().clone());
     let place = |e: &ast::Expr| {
-        let part = crate::finish::name;
+        let part = crate::text::ident;
         let (table, column) = match e {
             ast::Expr::Identifier(i) => (None, part(i)),
             ast::Expr::CompoundIdentifier(p) => {
