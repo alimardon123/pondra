@@ -11360,6 +11360,16 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM swept WHERE who = 'chores'").await.unwrap(), "1", "the one that landed doesn't again");
             job(answer(&[twice, twice])).await.unwrap();
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM swept WHERE n = 7").await.unwrap(), "2", "the same text twice in one answer lands twice");
+
+            // a try that stops at its second statement, tried again once that one can run: the first landed once
+            let (landed, late) = ("INSERT INTO swept VALUES (5, 'first')", "INSERT INTO later VALUES (1)");
+            assert!(job(answer(&[landed, late])).await.is_err(), "there is no table later yet");
+            run_sql(&app, &node, "CREATE TABLE later (id BIGINT)").await.unwrap();
+            run_sql(&app, &node, "GRANT INSERT ON later TO chores").await.unwrap();
+            let who = chores_who(&app).await; // (each try reads its role anew)
+            crate::ext_host::answered(&app, "chores", &r, "job sweep", "EXTENSION JOB chores.sweep", answer(&[landed, late]), &who, Some(id.into()), true).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM swept WHERE n = 5").await.unwrap(), "1", "the first statement landed at the first try only");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM later").await.unwrap(), "1", "the second at the second");
             marks.abort();
         }
         .await

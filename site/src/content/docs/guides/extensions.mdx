@@ -307,8 +307,9 @@ ALTER TASK maps_sync SUSPEND;  -- until RESUME
 
 The schedule is written as a task's is (`5 minutes`, `cron 0 2 * * * UTC`). If a run fails, or its
 node is lost, the job is asked again and each statement that already landed is passed over. So a job
-should work out what to do from the lake, and answer the same SQL while nothing changed. `UNINSTALL`
-removes the tasks and the role.
+should work out what to do from the lake, and answer the same SQL while nothing changed: write `now()`
+in the SQL rather than a time the job worked out, which differs at each try and lands twice.
+Upgrade every node before you install an extension with jobs. `UNINSTALL` removes the tasks and the role.
 
 ## Building on another extension
 

@@ -375,6 +375,8 @@ impl Extension {
 
     /// A job: a task of the extension's own, run as its role every `every` (a SCHEDULE: `'1 hour'`, `'cron 0 2 * * *'`). `run`
     /// answers the SQL to run, in order; an empty list is nothing to do. INSTALL makes it a task named `<extension>_<name>`.
+    /// A tick that failed halfway is tried again, and a statement that landed is known by its text and passed over: so answer
+    /// the same text for the same work. A time worked out here differs at each try and lands twice; write `now()` in the SQL.
     /// Needs `export_with_jobs!`.
     pub fn job(mut self, name: &str, every: &str, about: &str, run: impl Fn() -> Result<Vec<String>, String> + 'static) -> Self {
         self.jobs.push(Job { name: name.into(), every: every.into(), about: about.into(), run: Box::new(run) });

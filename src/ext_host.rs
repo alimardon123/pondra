@@ -1515,6 +1515,7 @@ mod job_tests {
     async fn first_user_still_answers_after_an_install_with_jobs() -> Result<()> {
         let lake = lake().await?;
         chores(&lake).await?;
+        assert!(!crate::users::any(&lake).await, "a job's role turns no sign-in on");
         assert!(crate::users::first_user(&lake).await?.is_some(), "a lake whose only role is a job's still has no user");
         Ok(())
     }

@@ -31,4 +31,8 @@ it, with that person's rights or the node's. Pick P3 of the review of 21 Decembe
 - A project's files leave out the tasks and the role: `INSTALL` makes them.
 - A job is one call, with `PONDRA_EXTENSION_SECS`: a long sync works in slices, one a tick.
 - The leader runs jobs, so it must allow the extension (`PONDRA_ALLOW_UNSIGNED_EXTENSIONS`), as any node that runs its functions.
+- A job that works out a time in the part and writes it in its SQL answers another text at each try, so that statement can land twice: `now()` in
+  the SQL is the way.
+- In a rolling upgrade an older node that takes a job's tick reads its text as SQL and records a failed run, with nothing written. Upgrade every
+  node, then INSTALL an extension with jobs.
 - A lake with no such extension writes and reads what it did.

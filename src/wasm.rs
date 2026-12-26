@@ -1559,7 +1559,7 @@ mod tests {
     fn a_part_with_jobs_says_them_and_answers_them() {
         let c = load(CHORES, "chores-test").unwrap();
         assert_eq!(c.jobs.iter().map(|j| (j.name.as_str(), j.every.as_str())).collect::<Vec<_>>(), [("sweep", "1 hour"), ("idle", "1 day")]);
-        assert_eq!(c.job("sweep", Limits::now()).unwrap(), serde_json::json!({"sql": ["INSERT INTO swept SELECT count(*) AS n FROM notes"]}));
+        assert_eq!(c.job("sweep", Limits::now()).unwrap(), serde_json::json!({"sql": ["INSERT INTO swept SELECT count(*) AS n, current_user AS who FROM notes"]}));
         assert_eq!(c.job("idle", Limits::now()).unwrap(), serde_json::json!({"sql": []}), "nothing to do is an empty list");
         let e = c.job("nope", Limits::now()).unwrap_err();
         assert!(format!("{e:#}").contains("has no job nope"), "{e:#}");
