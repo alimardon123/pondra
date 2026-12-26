@@ -1410,4 +1410,80 @@ mod tests {
         })
         .await
     }
+
+    /// `current_user` in what a view, a macro or a function stores is whoever reads or calls it, whichever door made it and
+    /// whichever reads it: the port wrote its maker's name in, so a view of each user's own rows showed the maker's to every
+    /// user, and what HTTP made couldn't be read at the port. No reader is given another's kept answer. A materialized view
+    /// and a new table's rows are their maker's, and a table's DEFAULT and CHECK can't say it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_is_stored_says_who_reads_it() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            for sql in ["CREATE USER ann PASSWORD 'long enough' SUPERUSER", "CREATE USER bob PASSWORD 'long enough' SUPERUSER", "CREATE TABLE mine (id BIGINT, owner TEXT)", "INSERT INTO mine VALUES (1, 'ann'), (2, 'bob'), (3, 'pondra')"] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let ask = |user: &'static str, door: &'static str, sql: String| async move {
+                let by = crate::users::principal(&app.lake, user).await.unwrap().at(door, None);
+                match door {
+                    "postgres" => crate::pg_catalog::speaking_as(user, true, run_as(app, by, &crate::pg_catalog::rewrite(&sql, user, "public"))).await,
+                    _ => run_as(app, by, &sql).await,
+                }
+            };
+            for (door, n) in [("postgres", "p"), ("http", "h")] {
+                for sql in [
+                    "CREATE VIEW v_N AS SELECT id, current_user AS me FROM mine WHERE owner = session_user",
+                    "CREATE VIEW vv_N AS SELECT * FROM v_N",
+                    "CREATE MACRO m_N() AS current_user",
+                    "CREATE MACRO t_N() AS TABLE SELECT id FROM mine WHERE owner = current_role",
+                    "CREATE FUNCTION f_N() RETURNS TEXT LANGUAGE sql RETURN current_user",
+                    "CREATE VIEW vm_N AS SELECT m_N() || f_N() AS me",
+                    "CREATE VIEW va_N AS SELECT 1 AS me",
+                    "CREATE OR REPLACE VIEW va_N AS SELECT current_user AS me",
+                    "CREATE TABLE made_N AS SELECT current_user AS me",
+                    "CREATE MATERIALIZED VIEW kept_N AS SELECT id FROM mine WHERE owner = current_user",
+                ] {
+                    let sql = sql.replace("_N", &format!("_{n}"));
+                    ask("ann", door, sql.clone()).await.unwrap_or_else(|e| panic!("{door}: {sql}: {e:#}"));
+                }
+                for (sql, code) in [
+                    ("CREATE TABLE no_N (id BIGINT, who TEXT DEFAULT current_user)", "0A000"),
+                    ("CREATE TABLE no_N (id BIGINT, who TEXT, CHECK (who <> session_user))", "0A000"),
+                    ("ALTER TABLE mine ADD COLUMN who TEXT DEFAULT current_user", "0A000"),
+                    ("ALTER TABLE mine ALTER COLUMN owner SET DEFAULT current_role", "0A000"),
+                    ("ALTER TABLE mine ADD CONSTRAINT own CHECK (owner <> current_user)", "0A000"),
+                ] {
+                    let e = ask("ann", door, sql.replace("_N", &format!("_{n}"))).await.expect_err(sql);
+                    assert!(crate::codes::of(&e) == code && format!("{e:#}").contains("yet: "), "{door}: {sql}: {e:#}");
+                }
+            }
+            for _ in 0..2 { // (asked again: a kept answer is the same user's)
+                for (user, id) in [("ann", "1"), ("bob", "2")] {
+                    for door in ["postgres", "http"] {
+                        for n in ["p", "h"] {
+                            for (sql, answer) in [
+                                ("SELECT * FROM v_N", format!("{id}|{user}")),
+                                ("SELECT * FROM vv_N", format!("{id}|{user}")),
+                                ("SELECT m_N() AS a, f_N() AS b", format!("{user}|{user}")),
+                                ("SELECT * FROM t_N()", id.to_string()),
+                                ("SELECT * FROM vm_N", format!("{user}{user}")),
+                                ("SELECT * FROM va_N", user.to_string()),
+                                ("SELECT * FROM made_N", "ann".to_string()),
+                                ("SELECT * FROM kept_N", "1".to_string()),
+                                ("SELECT count(*) FROM mine WHERE id IN (SELECT id FROM v_N) AND owner = current_user", "1".to_string()),
+                            ] {
+                                let sql = sql.replace("_N", &format!("_{n}"));
+                                let got = texts(&ask(user, door, sql.clone()).await.unwrap_or_else(|e| panic!("{user} at {door}: {sql}: {e:#}")), &[]);
+                                assert_eq!(got, [answer], "{user} at {door}: {sql}");
+                            }
+                        }
+                    }
+                }
+            }
+            let ann = crate::users::principal(&app.lake, "ann").await.unwrap().at("http", None);
+            for (sql, kept) in [("SELECT * FROM mine", true), ("SELECT * FROM v_p", false), ("SELECT * FROM vv_h", false), ("SELECT * FROM vm_p", false), ("SELECT * FROM kept_p", true)] {
+                assert_eq!(app.remembers(sql, &ann.scope).await.is_some(), kept, "{sql}");
+            }
+        })
+        .await
+    }
 }
