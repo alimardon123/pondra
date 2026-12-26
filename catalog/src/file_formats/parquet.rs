@@ -1868,7 +1868,7 @@ mod tests {
         let indexed = Indexed { blooms: vec![], words: vec!["s".into()] };
         let batch = |from: usize| -> Result<RecordBatch> {
             let ids = Int64Array::from_iter_values((from..from + 50_000).map(|k| k as i64));
-            let s = StringArray::from_iter_values((from..from + 50_000).map(|k| format!("row {k}")));
+            let s = StringArray::from_iter_values((from..from + 50_000).map(|k| format!("row {}", k / 100)));
             Ok(RecordBatch::try_new(schema.clone(), vec![Arc::new(ids) as ArrayRef, Arc::new(s)])?)
         };
         let (mut whole, mut taken) = (PARQUET.writer(schema.clone(), &keys, &indexed)?, PARQUET.writer(schema.clone(), &keys, &indexed)?);
