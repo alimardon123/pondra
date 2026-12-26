@@ -9034,7 +9034,8 @@ mod tests {
         // (an INSERT … ON CONFLICT's key is ON, then a column and its value: a row id's key is one part, and a keyed table's
         // key is its key's, which may be of three texts, the first of them ON)
         let texts = |k: &[&str]| k.iter().map(|k| k.to_string()).collect::<Vec<_>>();
-        let (append, keyed) = (TableMeta::default(), TableMeta { key: texts(&["state", "city", "zip"]), ..Default::default() });
+        let (append, mut keyed) = (TableMeta::default(), TableMeta::default());
+        keyed.key = texts(&["state", "city", "zip"]);
         let key = on_key(&append, &texts(&["id"]), &texts(&["5"]));
         assert_eq!(key, ["ON", "id", "5"]);
         assert!(is_on(&append, &key) && !is_on(&append, &texts(&["5"])));
