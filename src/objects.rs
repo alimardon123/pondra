@@ -376,6 +376,9 @@ fn tasks<'a>(lake: &'a Lake, scope: &'a Scope, form: Form) -> BoxFuture<'a, Resu
         let mut out = vec![];
         for (name, l) in lakes_for(lake, scope, form).await {
             for (k, t) in l.cat.scan::<crate::runs::Task>("j/", "j0").await? {
+                if form == Form::Made && matches!(t.runs(), crate::runs::Runs::Job { .. }) {
+                    continue; // (an extension's job is INSTALL's, not a project's file: a project's files never make it)
+                }
                 out.push(Object::new("task", &name, &k[2..], (name == here && scope.shows_code()).then(|| task_sql(&name_sql(&k[2..]), &t))));
             }
         }
@@ -426,17 +429,28 @@ fn providers<'a>(lake: &'a Lake, scope: &'a Scope, _form: Form) -> BoxFuture<'a,
     })
 }
 
-fn users<'a>(lake: &'a Lake, scope: &'a Scope, _form: Form) -> BoxFuture<'a, Result<Vec<Object>>> {
+fn users<'a>(lake: &'a Lake, scope: &'a Scope, form: Form) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
         let here = crate::naming::lake_name(lake);
         if !scope.sees(crate::rights::Object::Lake) {
             return Ok(vec![]); // (an admin's to list: a user sees itself in pondra.users)
         }
-        let all = lake.cat.scan::<crate::users::User>("u/", "u0").await?;
-        Ok(all.into_iter().filter(|(k, _)| &k[2..] != "public").map(|(k, u)| match u.login {
-            true => Object::new("user", &here, &k[2..], None), // (a password or token can't be shown)
-            false => Object::new("role", &here, &k[2..], Some(format!("CREATE ROLE {}", ident(&k[2..])))),
-        }).collect())
+        let mut out = vec![];
+        for (k, u) in lake.cat.scan::<crate::users::User>("u/", "u0").await? {
+            let who = &k[2..];
+            if who == "public" {
+                continue;
+            }
+            // (an installed extension's job role is INSTALL's, not a project's file: a project's files never make it)
+            if form == Form::Made && !u.login && crate::users::of_extension(lake, who).await? {
+                continue;
+            }
+            out.push(match u.login {
+                true => Object::new("user", &here, who, None), // (a password or token can't be shown)
+                false => Object::new("role", &here, who, Some(format!("CREATE ROLE {}", ident(who)))),
+            });
+        }
+        Ok(out)
     })
 }
 
@@ -977,7 +991,8 @@ fn view_columns<'a>(lake: &'a Lake, view: &'a str, scope: &'a Scope) -> BoxFutur
 /// Does carrying out `d` drop or rename something a comment may be on?
 pub fn moves(d: &Ddl) -> bool {
     matches!(d, Ddl::Sequence(_) | Ddl::Index(_) | Ddl::Type(_) | Ddl::DropTable { .. } | Ddl::ReplaceTable { .. } | Ddl::DropView { .. } | Ddl::Replacing { .. } | Ddl::Remade { .. } | Ddl::CreateView { replace: true, .. } | Ddl::DropSchema { .. } | Ddl::DropRoutine { .. } | Ddl::DropTask { .. } | Ddl::DropSecret { .. } | Ddl::Staged { .. }
-        | Ddl::Detach { .. } | Ddl::DropDatabase { .. } | Ddl::RenameTable { .. } | Ddl::AlterColumn { .. } | Ddl::Users(_) | Ddl::Entry { .. })
+        | Ddl::Detach { .. } | Ddl::DropDatabase { .. } | Ddl::RenameTable { .. } | Ddl::AlterColumn { .. } | Ddl::Users(_) | Ddl::Entry { .. }
+        | Ddl::InstallExtension { .. } | Ddl::UninstallExtension { .. })
         || matches!(d, Ddl::Shares(c) if c.drops())
 }
 

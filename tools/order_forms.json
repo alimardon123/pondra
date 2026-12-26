@@ -1,6 +1,11 @@
 {
-  "about": "Queries that end with a sort, over oo (id, a, r), and the columns a step after each may sort by again (null: none, so the inner sort is what keeps the order). frames_check.py runs them in Python and PySpark, js_frames_check.py in JavaScript.",
+  "about": "Queries that end with a sort, over oo (id, a, r), and the columns a step after each may sort by again (null: none, so the inner sort is what keeps the order). frames_check.py runs them in Python and PySpark, js_frames_check.py in JavaScript. `measures`: SELECTs with measures and a sort of their own, and how many rows of each a show of 3 takes (its own LIMIT stays).",
   "table": "CREATE OR REPLACE TABLE oo AS SELECT value AS id, (value * 37) % 101 AS a, 'r' || value AS r, (value * 41) % 103 AS \"Price (USD)\", (value * 43) % 107 AS \"a, (b\" FROM generate_series(1, 100)",
+  "measures": [
+    ["SELECT id % 7 AS g, sum(a) AS MEASURE total FROM oo ORDER BY total DESC", 3],
+    ["SELECT id % 7 AS g, sum(a) AS MEASURE total FROM oo ORDER BY g LIMIT 5;", 5],
+    ["SELECT id % 7 AS g, sum(a) AS MEASURE total FROM oo ORDER BY g -- by group", 3]
+  ],
   "forms": [
     ["SELECT id, r FROM oo ORDER BY a", null],
     ["SELECT id AS k FROM oo ORDER BY id", null],

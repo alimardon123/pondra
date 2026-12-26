@@ -791,7 +791,28 @@ pub struct Task {
     pub owner: Option<String>,
 }
 
+/// What a task runs (P3): the SQL its `sql` holds, or a job of an installed extension, which INSTALL makes and only it writes
+/// (`EXTENSION JOB maps.sync`: its `sql` is that text, read by `Task::runs`). Neither name has a `.`, so the first one parts them.
+pub(crate) enum Runs<'a> {
+    Sql(&'a str),
+    Job { extension: &'a str, job: &'a str },
+}
+
+impl Runs<'_> {
+    /// The `sql` a job's task holds: `EXTENSION JOB ` then the extension and the job, apart by the one `.`.
+    pub(crate) fn text(extension: &str, job: &str) -> String { format!("EXTENSION JOB {extension}.{job}") }
+}
+
 impl Task {
+    /// What it runs (`Runs`): a job, when its `sql` is an `EXTENSION JOB` text, else its statement. Read from `sql` alone, so an
+    /// older leader's record needs no field it doesn't know.
+    pub(crate) fn runs(&self) -> Runs<'_> {
+        match self.sql.strip_prefix("EXTENSION JOB ").and_then(|rest| rest.split_once('.')) {
+            Some((extension, job)) => Runs::Job { extension, job },
+            None => Runs::Sql(&self.sql),
+        }
+    }
+
     /// What its owner signs (`signed`): all of it but its mark, `suspended`, which ALTER TASK changes and which says only
     /// whether it runs, never what it does, and its lasting id, which the catalog's write gives it after the signing.
     /// `name` is its catalog name (`task_key`'s).
@@ -871,7 +892,7 @@ pub const TASKS: Of<Task> = Of::new("j/");
 pub fn task_key(name: &str) -> String { TASKS.key(name) }
 /// A task's last tick (`Tick`): when it last ran, and how.
 const LAST_TICKS: Of<Tick> = Of::new("jt/");
-fn tick_key(name: &str) -> String { LAST_TICKS.key(name) }
+pub(crate) fn tick_key(name: &str) -> String { LAST_TICKS.key(name) }
 
 /// The tasks' runs in the catalog (`records`), beside the task kind's `j/`.
 pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: LAST_TICKS.prefix, owner: "runs", holds: "a task's last tick: when it last ran (tick_key)" }];
@@ -899,6 +920,17 @@ fn owners(lake: &Lake, mark: Option<&str>, what: &str) -> bool { mark.zip(signed
 
 pub const USAGE: &str = "CREATE TASK name SCHEDULE 'cron 0 2 * * * UTC' | '5 minutes' | AFTER task, … [WHEN condition] [WITH (retries = 2, retry_delay = '1 minute', timeout = '1 hour', on_failure = procedure)] AS statement";
 
+/// Is `text` a schedule a task can run on: one `every` reads, that comes at some time? Refused 22023 otherwise, saying why.
+/// A task's SCHEDULE and an extension's job's `every` are both read here, so both are refused alike.
+pub fn schedule_ok(text: &str) -> Result<()> {
+    // (a schedule the user wrote wrong is 22023, not a server error: what it takes is in the message)
+    let e = every(text).map_err(|e| crate::codes::coded("22023", format!("SCHEDULE: {e:#}")))?;
+    if next_after(&e, now_ms()) == u64::MAX {
+        return Err(crate::codes::coded("22023", format!("SCHEDULE {text:?} never comes: no day in the next 25 years has it")));
+    }
+    Ok(())
+}
+
 /// The rest of `CREATE TASK` (`sql`: the whole statement): its name, `SCHEDULE [=] '…'` or `AFTER
 /// a, b`, `WHEN cond`, `WITH (…)` and `AS` what it runs, as written (a script too).
 pub fn task(p: &mut Parser, sql: &str) -> Result<(String, Task)> {
@@ -908,11 +940,7 @@ pub fn task(p: &mut Parser, sql: &str) -> Result<(String, Task)> {
     if crate::routines::word(p, "schedule") {
         let _ = p.consume_token(&Token::Eq);
         task.schedule = crate::routines::text_of(p)?.context("the schedule is a string: SCHEDULE '5 minutes'")?;
-        // (a schedule the user wrote wrong is 22023, not a server error: what it takes is in the message)
-        let e = every(&task.schedule).map_err(|e| crate::codes::coded("22023", format!("SCHEDULE: {e:#}")))?;
-        if next_after(&e, now_ms()) == u64::MAX {
-            return Err(crate::codes::coded("22023", format!("SCHEDULE {:?} never comes: no day in the next 25 years has it", task.schedule)));
-        }
+        schedule_ok(&task.schedule)?;
     } else if crate::routines::word(p, "after") {
         loop {
             task.after.push(crate::text::object(&p.parse_object_name(false)?));
@@ -1199,14 +1227,35 @@ pub(crate) fn one_start(all: &HashMap<String, Task>, after: &[String]) -> Result
     Ok(())
 }
 
+/// Is this lake a branch? A branch's tasks wait for `ALTER TASK … RESUME`, as those it was cloned with do (`branch::make`):
+/// nothing in a branch reaches the outside on its own (`create_task`, and an extension's jobs too: `ext_jobs`).
+pub(crate) async fn in_branch(lake: &Lake) -> Result<bool> { Ok(lake.cat.get::<crate::branch::Bases>(crate::branch::BASES).await?.is_some()) }
+
+/// Refuses a change to a task that is an installed extension's job (2BP01): INSTALL and UNINSTALL make and remove those, and
+/// SUSPEND, RESUME and EXECUTE go on as they do. It holds only while that extension is installed and still lists the job: an
+/// older leader's UNINSTALL leaves its tasks behind, and those are any task.
+pub(crate) async fn refuse_job(lake: &Lake, name: &str, task: &Task) -> Result<()> {
+    let Runs::Job { extension, job } = task.runs() else { return Ok(()) };
+    let listed = crate::extension::listed(lake).await?.iter().any(|(n, r)| n == extension && r.jobs.iter().any(|j| j.name == job));
+    match listed {
+        true => Err(crate::codes::coded("2BP01", format!("task {} is the extension {extension}'s job: ALTER TASK {} SUSPEND stops it, UNINSTALL {extension} removes it", crate::objects::name_sql(name), crate::objects::name_sql(name)))),
+        false => Ok(()),
+    }
+}
+
 /// Leader: keep a task (`ddl::apply`); its first tick is the first after now.
 pub async fn create_task(lake: &Lake, name: &str, mut task: Task, replace: bool) -> Result<serde_json::Value> {
     let name = crate::ddl::new_name(lake, name).await?;
     let old = lake.cat.get::<Task>(&task_key(&name)).await?;
     ensure!(replace || old.is_none(), "task {name} already exists (CREATE OR REPLACE TASK)");
-    // A branch's tasks wait for `ALTER TASK … RESUME`, as those it was cloned with do (`branch::make`):
-    // nothing in a branch reaches the outside on its own. One replaced keeps the state it had.
-    let branch = lake.cat.get::<crate::branch::Bases>(crate::branch::BASES).await?.is_some();
+    if let Runs::Job { .. } = task.runs() {
+        return Err(crate::codes::coded("42501", "EXTENSION JOB is written by INSTALL alone"));
+    }
+    if let Some(o) = &old {
+        refuse_job(lake, &name, o).await?;
+    }
+    // (one replaced keeps the state it had, in a branch)
+    let branch = in_branch(lake).await?;
     if branch {
         task.suspended = old.map_or(true, |o| o.suspended);
     }
@@ -1233,10 +1282,14 @@ pub async fn create_task(lake: &Lake, name: &str, mut task: Task, replace: bool)
 /// `DROP TASK name`, by `by`: a scheduled task (`j/`) or a streaming one made over HTTP (`k/`, `tasks.rs`).
 pub async fn drop_task(lake: &Lake, name: &str, if_exists: bool, by: &str) -> Result<serde_json::Value> {
     let name = crate::ddl::local(lake, name).ok_or_else(|| crate::codes::coded("0A000", format!("{name}: not this lake's")))?;
-    let (streaming, scheduled) = (crate::tasks::exists(lake, &name).await?, lake.cat.get::<Task>(&task_key(&name)).await?.is_some());
+    let old = lake.cat.get::<Task>(&task_key(&name)).await?;
+    let (streaming, scheduled) = (crate::tasks::exists(lake, &name).await?, old.is_some());
     if !streaming && !scheduled {
         ensure!(if_exists, crate::codes::coded("42704", format!("no task {name}")));
         return Ok(serde_json::json!({"dropped": false}));
+    }
+    if let Some(o) = &old {
+        refuse_job(lake, &name, o).await?;
     }
     if scheduled {
         let waiting = crate::ddl::waiting(lake, &name).await?;
@@ -1326,11 +1379,40 @@ impl Drop for Ran {
     }
 }
 
+/// One try of a task's run (`run_tick`): its SQL as the node's own, or its extension's job as the job's role, which is read
+/// now, so a grant made between tries counts (`job_who`). A job is asked for its SQL and carried out as `ext_host` does it,
+/// under the run's id `id`.
+async fn attempt(app: &App, runs: &Runs<'_>, sql: &str, tick: &Tick, id: &str, who: &Who) -> Result<crate::answer::Whole> {
+    match runs {
+        Runs::Sql(_) => {
+            let req = crate::routines::Request { sql: sql.to_string(), params: tick.params.clone(), ..Default::default() };
+            crate::statement::run_rows(app, req, crate::statement::How { job: Some(id), ..crate::statement::How::NONE }, who.clone()).await
+        }
+        Runs::Job { extension, job } => {
+            let role = job_who(&app.lake, extension).await?;
+            let host = crate::extension::Hosts::get().ok_or_else(|| crate::codes::coded("0A000", crate::extension::no_host()))?;
+            (host.job)(app, extension, job, &role, Some(id.to_string())).await?.whole().await
+        }
+    }
+}
+
+/// The role an installed extension's job runs as, read at the start of each try: the extension's own role, signed in as itself
+/// at the task's door, so the job is its role's and no node's (`rights.rs`). A role that signs in is refused (55000): only a
+/// role runs a job.
+async fn job_who(lake: &Lake, extension: &str) -> Result<Who> {
+    if crate::users::signs_in(lake, extension).await? {
+        return Err(crate::codes::coded("55000", format!("{extension} signs in as a user: only a role runs a job, and the job's role is {extension}")));
+    }
+    let p = crate::users::principal(lake, extension).await?.at("task", None);
+    Ok(Who::signed(p.clone(), p.role, false))
+}
+
 /// Run a task's tick: `WHEN`, then what it runs, with its graph's values and the results of the
 /// tasks before it, tried again as `retries` says (the same job: what a try wrote lands once), each
 /// try within `timeout`; then its line in the run log, then the tick marked done, with how it went.
 async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick, parent: Option<String>) {
     let job = format!("task:{name}:{}", tick.at);
+    let runs = task.runs();
     let who = Who { by: None, ..Who::signed(crate::auth::Principal::node(), Role::Admin, false) }; // (the schedule's: the node's own, signed in by no one)
     // (what started it: the tick it followed, when its graph's ended well at this tick, else an ask, else its own tick. An
     // EXECUTE TASK on a follower is asked, and names no parent run: its graph's run never happened)
@@ -1359,11 +1441,13 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick, parent: Option
         Ok(true) => Ok(None),
         Err(e) => Err(e),
         Ok(false) => {
-            let sql = results(&app.lake, &task.sql, tick.at).await;
+            let sql = match runs {
+                Runs::Sql(text) => results(&app.lake, text, tick.at).await,
+                Runs::Job { .. } => String::new(),
+            };
             let mut tries = 0;
             loop {
-                let req = crate::routines::Request { sql: sql.clone(), params: tick.params.clone(), ..Default::default() };
-                let go = CALLER.scope(caller.clone(), crate::statement::run_rows(app, req, crate::statement::How { job: Some(&job), ..crate::statement::How::NONE }, who.clone()));
+                let go = CALLER.scope(caller.clone(), attempt(app, &runs, &sql, &tick, &job, &who));
                 let (out, said) = crate::routines::with_notices(async {
                     match task.with.timeout {
                         Some(s) => crate::landing::unless(crate::landing::Landing::inside(), Box::pin(go), tokio::time::sleep(Duration::from_secs(s))).await.unwrap_or_else(|| Err(anyhow::anyhow!("timed out after {s} s"))),
@@ -1387,9 +1471,12 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick, parent: Option
     };
     // A task that runs as no one's is refused a path on the server's own disk (`ext::owners_only`): one made before tasks
     // carried their owner's mark (#308), or by another, says how it becomes the owner's (audit 11-01 L11).
-    let out = out.map_err(|e| match crate::codes::of(&e) == "42501" && !crate::ext::owner() {
-        true => crate::codes::coded("42501", format!("{}. Task {name} runs as no one's: only a task its owner made (CREATE OR REPLACE TASK {name} … from the owner's shell: `pondra`, `pondra sql`, `connect()`), on its schedule or the owner's EXECUTE TASK, runs as the owner", crate::codes::words(&e))),
-        false => e,
+    // (a job's role sees a table it has no privilege on as no table at all, 42P01, by design (`rights::may`): that is the missing
+    // GRANT too, so the job's hint names it)
+    let out = out.map_err(|e| match (crate::codes::of(&e), runs) {
+        (code @ ("42501" | "42P01"), Runs::Job { extension, job }) => crate::codes::coded(code, format!("{}. The job {job} runs as the role {extension}: GRANT it what it needs", crate::codes::words(&e))),
+        ("42501", Runs::Sql(_)) if !crate::ext::owner() => crate::codes::coded("42501", format!("{}. Task {name} runs as no one's: only a task its owner made (CREATE OR REPLACE TASK {name} … from the owner's shell: `pondra`, `pondra sql`, `connect()`), on its schedule or the owner's EXECUTE TASK, runs as the owner", crate::codes::words(&e))),
+        _ => e,
     });
     if let Err(e) = &out {
         eprintln!("task {name}, tick {}: {e:#}", tick.at);

@@ -19,11 +19,11 @@ An apply re-plans and runs in one go. Nobody sees production's plan before it ha
 9. **A dirty tree is refused.** On a protected database an apply needs a commit: a tree with changes that aren't in one is refused (55000). An emergency, and a database that isn't protected yet, are let through as before.
 10. **A spent approval.** A claim uses the approval up, whether the apply then succeeds or not. When the newest apply failed or stopped and was an approved one, the waiting answer and the refusal say so, and approving the new plan finishes the work.
 11. **What is kept, and who reads it.** A kept plan's files are one object. `GET /files/…` and `files('…')` refuse a file under `files/.deploys/` to a caller who may not see code (42501), as they refuse a routine's code. `pondra.plans` (id, project, env, commit, caller, time, steps, approver, approval time, note) shows steps' SQL to whoever may see code, and others see what changes and its name. `pondra.applies` gains plan, kind, tag, run, change, reason and approver at its end.
-12. **Format 40.** Turning `approval` on for the first time raises the lake's format to 40 (39 is promised to the letter-case setting), as formats 9 to 12 were. The first use raises it; a lake never goes back. Every node must be upgraded before that, because an older node refuses a format it doesn't know. A lake that never turns `approval` on keeps its format.
+12. **Format 39.** Turning `approval` on for the first time raises the lake's format to 39, as formats 9 to 12 were. The first use raises it; a lake never goes back. Every node must be upgraded before that, because an older node refuses a format it doesn't know. A lake that never turns `approval` on keeps its format.
 
 ## What changes for a lake and its users
 
-- A protected database that gets `approval` moves to format 40. Upgrade every node of the cluster first.
+- A protected database that gets `approval` moves to format 39. Upgrade every node of the cluster first.
 - An apply to an approved database no longer runs in one go: the first `pondra apply prod` prints the plan and waits. Someone with APPROVE runs `pondra approve <id> --env prod` (or `CALL approve('<id>')`), then the apply runs again.
 - Emergency applies are recorded with their reason, the approver's name is empty, and both are in `pondra.applies`.
 
