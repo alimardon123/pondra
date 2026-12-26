@@ -394,7 +394,7 @@ fn asked(plan: &Arc<dyn ExecutionPlan>, at: usize, join: &Asks) -> Result<Option
         let Some(right) = asked(j.right(), probe, join)? else { return Ok(None) };
         return Ok(Some(replace_children_if_necessary(plan.clone(), vec![j.left().clone(), right])?));
     } else if plan.is::<BufferExec>() || plan.is::<CoalescePartitionsExec>() || plan.is::<RepartitionExec>() || plan.is::<UnionExec>()
-        || plan.is::<crate::spmd::ShareExec>() || plan.is::<crate::keys_below::KeysExec>() {
+        || plan.is::<crate::spmd::ShareExec>() || plan.is::<crate::keys_below::KeysExec>() || plan.is::<crate::held::LeanExec>() {
         Some(at)
     } else {
         None
