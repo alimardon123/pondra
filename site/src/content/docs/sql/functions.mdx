@@ -161,6 +161,8 @@ are named as Postgres names them (`text`, `bigint`, `ARRAY`).
 ## JSON
 
 A JSON document is a `VARCHAR` column, or a `JSON` (or `VARIANT`) column, which holds JSON text.
+A JSON file, `append` and `POST /append` put an object or a list into one as it is, `{"id": 1, "doc": {"plan": "pro"}}`; a string there is taken as
+JSON text.
 Operators and functions read it by a path: keys for objects, positions for arrays. A path that
 isn't there gives `NULL`.
 
@@ -967,6 +969,8 @@ A URL is a path, a glob (`sales/*.csv`), a list (`['a.csv', 'b.csv']`) or an `s3
   repeated name comes out as `a_1`. A column with a value like `01234` is text.
 - A JSON file's form is found from its start: `format` says it (`'array'` for one list of objects, `'unstructured'` for objects over
   several lines).
+- A JSON field that is of several kinds, an object in one row and a list or a number in another, is text: an object or a list comes
+  as its JSON text, which `->` and `->>` read.
 - `new_line => '\r'` (`read_csv`) is only needed for files whose lines end in `\r`.
 - `all_varchar => true` (`read_csv`) reads every column as text, with no type inference.
 

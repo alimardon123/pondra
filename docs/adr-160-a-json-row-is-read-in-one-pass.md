@@ -23,6 +23,9 @@ took for 216 MB, 636 were left when no column at all was read. Everything that t
    one list, one whose objects lie over several lines, a compressed one. It can't be cut into pieces for every core before it is read. So one task
    cuts it into megabytes that end where an object does (`json_lines::whole_rows`), and each is decoded on a core of its own, the rows in the file's order.
    The cut looks at 64 bytes at a time: which of them lie in strings, and which of the rest are brackets or line ends.
+7. **An object or a list in a column of text is its JSON text**, spaced as Postgres's `jsonb` is (`Tape::json`): in a `JSON` column too, by `append`, a
+   file or Kafka, where it was refused. It is what Postgres's `json_populate_record` does. **And a field that is of several kinds is guessed to be text**
+   (`InferredType::merge`), where such a file was refused. DuckDB guesses `JSON`; with text, a string stays as it is and `->>` reads the others all the same.
 
 ## What it gives
 

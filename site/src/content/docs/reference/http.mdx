@@ -236,7 +236,8 @@ curl -s -X POST 'http://localhost:8080/sql?format=table' \
 `POST /append/{table}?producer=NAME&seq=N[&prev=M]`: the body is newline-delimited JSON, one row
 per line, or an Arrow IPC stream with `Content-Type: application/vnd.apache.arrow.stream`. A
 column left out takes its `DEFAULT`, or null, and a key the table has no column for is left out of the row with no error,
-so a misspelt name loses its values: write each name as the table has it. `producer` names the writer and `seq` counts its
+so a misspelt name loses its values: write each name as the table has it. An object or a
+list goes into a `JSON` or text column as its JSON text. `producer` names the writer and `seq` counts its
 appends, from 1 (`seq=0` is refused), so a retry with the same `producer` and `seq` is recognised
 and not applied twice. The count is the table's: the same `producer` counts again from 1 in another
 table, and in a table dropped and made again under the same name. `prev` is a compare-and-swap: the
