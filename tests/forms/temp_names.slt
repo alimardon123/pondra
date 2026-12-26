@@ -1,0 +1,484 @@
+# A session's temporary table and the lake's of one name: a bare name is the temporary one, `public.t` the lake's and `pg_temp.t`
+# the temporary one, in reads and writes. Each answer below, up to the last heading, is Postgres 16's. (12-26: `public.t` read the
+# temporary one, an UPDATE of `public.t` added its rows to the lake's, and `CREATE TEMP TABLE t AS SELECT … FROM t` came out empty.)
+
+statement ok
+CREATE TABLE base (id INT PRIMARY KEY, x INT)
+
+statement ok
+INSERT INTO base VALUES (1, 1), (2, 2)
+
+statement ok
+CREATE TABLE plain (id INT, x INT)
+
+statement ok
+INSERT INTO plain VALUES (1, 1), (2, 2)
+
+statement ok
+CREATE VIEW v AS SELECT id, x + 100 AS y FROM plain
+
+# Made of the table it hides: the lake's, which is what the name means until it is there
+statement ok
+CREATE TEMP TABLE base AS SELECT id, x * 10 AS x FROM base
+
+query II
+SELECT * FROM base ORDER BY id
+----
+1 10
+2 20
+
+query II
+SELECT * FROM public.base ORDER BY id
+----
+1 1
+2 2
+
+query II
+SELECT * FROM pg_temp.base ORDER BY id
+----
+1 10
+2 20
+
+statement ok
+CREATE TEMP TABLE plain (id INT, x INT)
+
+statement ok
+INSERT INTO plain VALUES (1, 70), (8, 80)
+
+query III
+SELECT a.id, a.x, b.x FROM plain a JOIN public.plain b ON a.id = b.id
+----
+1 70 1
+
+query I
+SELECT x FROM plain WHERE id IN (SELECT id FROM public.plain) ORDER BY x
+----
+70
+
+query I
+SELECT x FROM public.plain WHERE id NOT IN (SELECT id FROM plain) ORDER BY x
+----
+2
+
+query III
+SELECT (SELECT sum(x) FROM plain) AS mine, (SELECT sum(x) FROM public.plain) AS theirs, (SELECT sum(x) FROM pg_temp.plain) AS mine_too
+----
+150 3 150
+
+# The lake's view reads the lake's table, whatever the session has
+query II
+SELECT * FROM v ORDER BY id
+----
+1 101
+2 102
+
+query II
+SELECT v.y, plain.x FROM v JOIN plain ON v.id = plain.id
+----
+101 70
+
+query I
+WITH plain AS (SELECT 5 AS id) SELECT id FROM plain
+----
+5
+
+query I
+WITH plain AS (SELECT 5 AS id) SELECT id FROM pg_temp.plain ORDER BY id
+----
+1
+8
+
+query I
+SELECT plain.x FROM public.plain ORDER BY 1
+----
+1
+2
+
+query I
+SELECT public.plain.x FROM public.plain ORDER BY 1
+----
+1
+2
+
+# A write of the lake's table is of its rows alone
+statement ok
+UPDATE public.base SET x = x + 1000
+
+statement ok
+UPDATE public.plain SET x = x + 1000 WHERE id < 3
+
+query II
+SELECT * FROM public.base ORDER BY id
+----
+1 1001
+2 1002
+
+query II
+SELECT * FROM public.plain ORDER BY id
+----
+1 1001
+2 1002
+
+query II
+SELECT * FROM base ORDER BY id
+----
+1 10
+2 20
+
+query II
+SELECT * FROM plain ORDER BY id
+----
+1 70
+8 80
+
+statement ok
+UPDATE public.plain p SET x = t.x FROM plain t WHERE t.id = p.id
+
+query II
+SELECT * FROM public.plain ORDER BY id
+----
+1 70
+2 1002
+
+statement ok
+UPDATE plain p SET x = t.x FROM public.plain t WHERE t.id = p.id
+
+query II
+SELECT * FROM plain ORDER BY id
+----
+1 70
+8 80
+
+statement ok
+UPDATE plain SET x = (SELECT max(x) FROM public.plain) WHERE id = 8
+
+query II
+SELECT * FROM plain ORDER BY id
+----
+1 70
+8 1002
+
+statement ok
+DELETE FROM public.plain WHERE x = 1002
+
+statement ok
+DELETE FROM public.base WHERE id = 1
+
+query II
+SELECT * FROM public.plain ORDER BY id
+----
+1 70
+
+query II
+SELECT * FROM public.base ORDER BY id
+----
+2 1002
+
+statement ok
+MERGE INTO public.base b USING base s ON b.id = s.id WHEN MATCHED THEN UPDATE SET x = s.x WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.x)
+
+query II
+SELECT * FROM public.base ORDER BY id
+----
+1 10
+2 20
+
+statement ok
+MERGE INTO base b USING public.plain s ON b.id = s.id WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.x)
+
+query II
+SELECT * FROM base ORDER BY id
+----
+2 20
+
+query II
+SELECT * FROM public.plain ORDER BY id
+----
+1 70
+
+statement ok
+INSERT INTO public.plain SELECT id, x FROM plain
+
+statement ok
+INSERT INTO plain SELECT id + 100, x FROM public.plain
+
+query II
+SELECT * FROM public.plain ORDER BY id, x
+----
+1 70
+1 70
+8 1002
+
+query II
+SELECT * FROM plain ORDER BY id, x
+----
+1 70
+8 1002
+101 70
+101 70
+108 1002
+
+statement ok
+INSERT INTO pg_temp.plain VALUES (9, 9)
+
+statement ok
+UPDATE pg_temp.plain SET x = 90 WHERE id = 9
+
+statement ok
+DELETE FROM pg_temp.plain WHERE id > 100
+
+query II
+SELECT * FROM plain ORDER BY id, x
+----
+1 70
+8 1002
+9 90
+
+# A table made in pg_temp is the session's
+statement ok
+CREATE TABLE pg_temp.made (a INT)
+
+statement ok
+INSERT INTO made VALUES (3)
+
+query I
+SELECT * FROM pg_temp.made
+----
+3
+
+statement error 42P01
+SELECT * FROM public.made
+
+statement error 42P01
+SELECT * FROM pg_temp.v
+
+statement error 42P01
+SELECT * FROM plain, nosuch
+
+# A temporary view hides the lake's as a table does
+statement ok
+CREATE TEMP VIEW v AS SELECT id, x + 5000 AS y FROM plain
+
+query II
+SELECT * FROM v ORDER BY id, y
+----
+1 5070
+8 6002
+9 5090
+
+query II
+SELECT * FROM public.v ORDER BY id, y
+----
+1 170
+1 170
+8 1102
+
+query II
+SELECT * FROM pg_temp.v ORDER BY id, y
+----
+1 5070
+8 6002
+9 5090
+
+statement ok
+CREATE VIEW over_public AS SELECT id, x FROM public.plain
+
+query II
+SELECT * FROM over_public ORDER BY id, x
+----
+1 70
+1 70
+8 1002
+
+statement ok
+CREATE TABLE copied AS SELECT * FROM public.plain
+
+query I
+SELECT count(*) FROM copied
+----
+3
+
+query II
+SELECT plain.* FROM plain JOIN public.base ON plain.id = base.id ORDER BY 1
+----
+1 70
+
+query I
+SELECT count(plain.*) FROM plain
+----
+3
+
+statement ok
+DROP VIEW v
+
+query II
+SELECT * FROM v ORDER BY id, y
+----
+1 170
+1 170
+8 1102
+
+statement ok
+DROP TABLE pg_temp.plain
+
+query II
+SELECT * FROM plain ORDER BY id, x
+----
+1 70
+1 70
+8 1002
+
+# A foreign key is looked at in the lake's table, a temporary one of its name aside
+statement ok
+CREATE TABLE child (id INT PRIMARY KEY, of INT REFERENCES public.base (id))
+
+statement ok
+INSERT INTO child VALUES (1, 2)
+
+statement ok
+CREATE TEMP TABLE child (id INT, of INT)
+
+statement error 23503
+DELETE FROM public.base WHERE id = 2
+
+statement error 23503
+UPDATE public.base SET id = 20 WHERE id = 2
+
+statement error 23514
+ALTER TABLE public.child ADD CONSTRAINT small CHECK (of < 2)
+
+statement ok
+ALTER TABLE public.child ADD CONSTRAINT ok CHECK (of < 3)
+
+statement error 23505
+INSERT INTO public.child VALUES (1, 1)
+
+statement ok
+TRUNCATE public.child
+
+statement ok
+DROP TABLE public.child
+
+query I
+SELECT count(*) FROM child
+----
+0
+
+statement ok
+DROP TABLE child
+
+statement error 42P01
+SELECT count(*) FROM child
+
+# Ours: OR REPLACE, made of the one it replaces; a query that fails leaves the old one
+statement ok
+CREATE TABLE t (id INT, x INT)
+
+statement ok
+INSERT INTO t VALUES (1, 1), (2, 2)
+
+statement ok
+CREATE OR REPLACE TEMP TABLE t AS SELECT id, x * 10 AS x FROM t
+
+statement ok
+CREATE OR REPLACE TEMP TABLE t AS SELECT id, x + 1 AS x FROM t
+
+query II
+SELECT * FROM t ORDER BY id
+----
+1 11
+2 21
+
+statement error 22012
+CREATE OR REPLACE TEMP TABLE t AS SELECT 1 / 0 AS id FROM t
+
+query II
+SELECT * FROM t ORDER BY id
+----
+1 11
+2 21
+
+statement error 23505
+CREATE TEMP TABLE bad (id INT PRIMARY KEY) AS SELECT 1 AS id UNION ALL SELECT 1
+
+statement error 42P01
+SELECT * FROM bad
+
+# What the lake keeps can't read a temporary table, and reads the lake's beside one
+statement ok
+CREATE MATERIALIZED VIEW m AS SELECT sum(x) AS s FROM public.t
+
+query I
+SELECT * FROM m
+----
+3
+
+statement error 42P16
+CREATE MATERIALIZED VIEW m2 AS SELECT sum(x) AS s FROM t
+
+# A star by either name, and two of one bare name in one FROM
+query II
+SELECT public.t.* FROM public.t ORDER BY 1
+----
+1 1
+2 2
+
+statement error 42P01
+SELECT public.t.* FROM t ORDER BY 1
+
+query II
+SELECT count(t.*), count(DISTINCT x) FROM public.t
+----
+2 2
+
+query I
+SELECT t.x FROM t, public.t t2 WHERE t.id = t2.id ORDER BY 1
+----
+11
+21
+
+# A write that gives its rows back, and one that names a column the other table has
+query II
+UPDATE public.t SET x = 0 WHERE x = 1 RETURNING *
+----
+1 0
+
+query I
+DELETE FROM public.t WHERE x = 0 RETURNING id
+----
+1
+
+statement error 42703
+UPDATE t SET y = 1
+
+statement error 42703
+UPDATE public.t SET y = 1
+
+# In a transaction, and after the temporary tables are gone
+statement ok
+BEGIN
+
+statement ok
+UPDATE public.t SET x = 77 WHERE id = 2
+
+query II
+SELECT * FROM public.t ORDER BY 1
+----
+2 77
+
+query II
+SELECT * FROM t ORDER BY 1
+----
+1 11
+2 21
+
+statement ok
+ROLLBACK
+
+statement ok
+DISCARD TEMP
+
+query II
+SELECT * FROM t ORDER BY 1
+----
+2 2
