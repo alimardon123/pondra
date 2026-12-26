@@ -33,13 +33,14 @@ const FEW: usize = 1024;
 /// A batch of fewer rows goes as it is.
 const LEAST: usize = 64;
 
-/// The rule (the module's doc): last of all but those that only change how a sort holds its rows.
+/// The rule (the module's doc): last of all, but for a WITH query held for its uses.
 #[derive(Debug)]
 pub struct FromLast;
 
-/// How the input of `plan`, a top-N, hands up its rows; None where they go as they are.
+/// How the input of `plan`, a top-N, hands up its rows; None where they go as they are, and where it runs another way (over its
+/// scan's best pages first: `best_pages`).
 fn turned(plan: &Arc<dyn ExecutionPlan>) -> Option<(&Arc<dyn ExecutionPlan>, Turned)> {
-    let sort = plan.downcast_ref::<SortExec>().filter(|s| s.fetch().is_some_and(|n| n <= FEW))?;
+    let sort = plan.downcast_ref::<SortExec>().filter(|s| ShownExec::as_is(plan) && s.fetch().is_some_and(|n| n <= FEW))?;
     let (by, input) = (sort.expr().first(), sort.input());
     let plain = |t: &DataType| t.is_primitive() || matches!(t, DataType::Boolean | DataType::Utf8View | DataType::BinaryView);
     // (rows said to be in some order stay in it)
