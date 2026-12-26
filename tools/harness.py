@@ -17323,9 +17323,10 @@ def _lake_keys():
     said = lambda what: sum(what in open(f.log).read() for f in pair)
     sealed_new = until(lambda: said("made new (the ones in the clear"), 1, 90)
     # (the other takes them while it runs, and says so; or it raced for the term too, was fenced and started again (an
-    # exec), and read them from the bucket as it started, saying nothing (node.rs): its writes below show it has them)
+    # exec, or a node beside it in its process), and read them from the bucket as it started, saying nothing (node.rs): its
+    # writes below show it has them)
     def has_new(log):
-        return "made new (the ones in the clear" not in log and ("took the lake's new keys from the bucket" in log or "restarting to rejoin the cluster" in log)
+        return "made new (the ones in the clear" not in log and any(w in log for w in ("took the lake's new keys from the bucket", "restarting to rejoin the cluster", "a node beside this one follows it"))
     took_new = until(lambda: sum(has_new(open(f.log).read()) for f in pair), 1, 30)
     wrote = [until(lambda i=i: as_(A.port + i, basic, "INSERT INTO t VALUES (%d)" % (i + 10)), {"rows": 1}, 60) for i in (1, 2)]
     logs = [open(f.log).read() for f in pair]
