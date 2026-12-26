@@ -704,8 +704,12 @@ impl Loading<'_> {
         let df = crate::engine::sql(&crate::query::session_for(lake, &p.query, "", None, scope).await?, &p.query).await?;
         let Reading { names, types, given } = self.reading(p, df.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect(), false)?;
         if names.is_empty() {
-            // (a file with no rows: an empty one, or of blank lines, reads no columns; nothing is written or recorded for it. A JSON
-            // file whose first rows are all `{}` has rows, though none names a column yet: it goes on with the table's)
+            // (a file with no rows: an empty one, or of blank lines, which can't be counted, reads no columns; nothing is written or
+            // recorded for it. A JSON file whose first rows are all `{}` has rows, though none names a column yet: it goes on with the
+            // table's that have no DEFAULT. Where there are none, or a query reads the file, its rows are refused, never left out)
+            let rows = df.count().await.unwrap_or(0);
+            let (table, file) = (self.table, shown_file(lake, &p.url));
+            ensure!(rows == 0, crate::codes::coded("22P02", format!("{file} has {rows} rows, and the first of them name no column of {table}: name its columns, INSERT INTO {table} (…) SELECT … FROM read_json('…', columns => {{…}})")));
             return Ok(Some(self.answer(p, 0)));
         }
         let decimals: Vec<usize> = given.iter().enumerate().filter(|(_, (c, _))| types.iter().any(|(n, t)| n == c && t.starts_with("DECIMAL"))).map(|(i, _)| i).collect();
