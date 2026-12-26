@@ -196,14 +196,33 @@ pub fn closing(s: &str) -> Option<usize> {
             b'(' => depth += 1,
             b')' if depth == 1 => return Some(i),
             b')' => depth = depth.checked_sub(1)?,
-            q @ (b'\'' | b'"') => i += 1 + b[i + 1..].iter().position(|&c| c == q)?, // (a doubled quote is two strings in a row)
-            b'-' if b.get(i + 1) == Some(&b'-') => i += b[i..].iter().position(|&c| c == b'\n')?,
-            b'/' if b.get(i + 1) == Some(&b'*') => i += comment_end(&s[i..]) - 1,
+            c if MARKS[c as usize] && differs(s, i) => return closing_by_tokens(s),
+            c if MARKS[c as usize] => if let Some((end, _)) = quiet_at(s, i) {
+                i = end;
+                continue;
+            },
             _ => {}
         }
         i += 1;
     }
     None
+}
+
+/// `closing` where the tokenizer alone says what is quoted (`E'it\') x'`).
+fn closing_by_tokens(s: &str) -> Option<usize> {
+    let (mut found, mut depth) = (None, 0usize);
+    stretches(s, |stretch, r| {
+        let code = if stretch == Stretch::Code && found.is_none() { r } else { 0..0 };
+        for i in code {
+            match s.as_bytes()[i] {
+                b'(' => depth += 1,
+                b')' if depth <= 1 => return found = found.or(Some((depth == 1).then_some(i))),
+                b')' => depth -= 1,
+                _ => {}
+            }
+        }
+    });
+    found.flatten()
 }
 
 /// The first `n` words of `sql` past its leading comments, upper-cased, with a `;` at its end taken off: the words
@@ -1955,6 +1974,19 @@ mod tests {
         assert_eq!(solid, ["SELECT", "a", ",", "b"]);
         let long = format!("SELECT '{}'", "x".repeat(crate::parsed::LONGEST));
         assert_eq!(tokens(&long).expect("tokenized").toks.len(), 3, "a text past LONGEST is tokenized, not kept");
+    }
+
+    /// A `(` is closed by the `)` that no quote, comment or dollar body holds.
+    #[test]
+    fn a_bracket_is_closed_past_what_is_quoted() {
+        let rest = " AS x) TO STDOUT";
+        for one in ["1", "(1 + (2))", "')'", "'it''s)'", "\")\"", "$$)$$", "$$it's$$", "$a$($$)$a$", "E'it\\') x'", "$$($$ || E'\\')'", "1 /* ) /* ) */ */", "1 -- )\n"] {
+            let sql = format!("(SELECT {one}{rest}");
+            assert_eq!(super::closing(&sql), Some(sql.len() - " TO STDOUT".len() - 1), "{sql}");
+        }
+        for open in ["(SELECT 1", "(SELECT ')'", "(SELECT E'\\')'", "(SELECT $$)$$", "(SELECT 1 -- )"] {
+            assert_eq!(super::closing(open), None, "{open}");
+        }
     }
 
     #[test]
