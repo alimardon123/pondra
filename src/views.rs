@@ -3776,7 +3776,12 @@ pub(crate) fn merges(plan: &LogicalPlan, up: Option<(&str, &TableMeta)>) -> Resu
         }
         ensure!(ok, rollup(source, m));
     }
-    let plain = "an aggregating view must be a plain SELECT … GROUP BY (no HAVING, ORDER BY or LIMIT)";
+    let asks = |e: &Expr| crate::optimize::any_in(e, &mut |e| matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)));
+    let mut above = std::iter::successors(Some(plan), |p| p.inputs().first().copied()).take_while(|p| !matches!(p, LogicalPlan::Aggregate(_)));
+    let plain = match above.any(|p| p.expressions().iter().any(asks)) {
+        true => "a subquery among its answers, in its HAVING or its ORDER BY reads other rows than its groups'",
+        false => "an aggregating view must be a plain SELECT … GROUP BY (no HAVING, ORDER BY or LIMIT)",
+    };
     let LogicalPlan::Projection(p) = plan else { bail!(plain) };
     ensure!(matches!(p.input.as_ref(), LogicalPlan::Aggregate(_)), plain);
     let mut shown = std::collections::HashSet::new();

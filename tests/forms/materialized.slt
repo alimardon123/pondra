@@ -931,8 +931,8 @@ query IIRRR
 SELECT g, n, s, a, d FROM measured ORDER BY g
 ----
 1 2 3.5 1.75 0.75
-2 2 6.0 3.0 1.0
-3 1 8.0 8.0 0.0
+2 2 6 3 1
+3 1 8 8 0
 4 1 NULL NULL NULL
 
 statement ok
@@ -941,9 +941,9 @@ REFRESH MATERIALIZED VIEW doubled
 query IR
 SELECT g, twice FROM doubled ORDER BY g
 ----
-1 7.0
-2 12.0
-3 16.0
+1 7
+2 12
+3 16
 4 NULL
 
 statement ok
@@ -957,9 +957,13 @@ SELECT g, m, n FROM among ORDER BY g
 ----
 2 7 6
 
-query TT
-SELECT name, refresh FROM pondra.flows WHERE name IN ('above', 'among', 'measured') ORDER BY name
+query TTT
+SELECT name, refresh, split_part(reason, ':', 1) FROM pondra.flows WHERE name IN ('above', 'among') ORDER BY name
 ----
-above full
-among full
-measured incremental
+above full a subquery among its answers, in its HAVING or its ORDER BY reads other rows than its groups'
+among full a subquery among its answers, in its HAVING or its ORDER BY reads other rows than its groups'
+
+query T
+SELECT refresh FROM pondra.flows WHERE name = 'measured'
+----
+incremental
