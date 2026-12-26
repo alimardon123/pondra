@@ -12,6 +12,12 @@ FROM f SELECT g, sum(x) GROUP BY ALL ORDER BY ALL
 a 3
 b 5
 
+# (a group of GROUP BY ALL named again by its expression)
+query TI
+SELECT upper(g) AS u, sum(x) AS n FROM f GROUP BY ALL HAVING upper(g) <> 'B' ORDER BY upper(g)
+----
+A 3
+
 query T rowsort
 SELECT * EXCLUDE (x) FROM f
 ----

@@ -133,7 +133,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `{t}$deleted` rows passed to `derive` only). The change feed, `/watch`, Kafka topics and tasks
    read a file commit's rows from its files (`Lake::filed_rows`, `deleted_rows`, `query::tail_of`),
    a big one a piece at a time. A bulk INSERT stamps its files' system columns only when nothing
-   follows the table (`write::stamp`); files stamped under a reserved commit meeting a table
+   follows the table (`write::Stamp`); files stamped under a reserved commit meeting a table
    followed since go again without them (`write::AGAIN`). `harness.py followers`.
 161. **A published version never looks like a change it isn't** (`iceberg::publish`,
    `delta::publish`): a file listed again is an existing entry with the sequence number and snapshot
@@ -185,3 +185,21 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    answers from that one entry; `outside::publish_named` purges a torn table before its next version. `stamps::stamp` moves what
    torn versions changed to the purge's commit, so no history lists one. `harness.py every_table` ("a change never read half"),
    `a_torn_table_is_handed_out_whole`, `a_torn_table_tells_its_whole_version_and_its_purge_tells_its_own`.
+629. **A short way through a CSV gives what the long one gives** (ADR-158, the changed `arrow-csv`): `reader/plain.rs` splits only
+   whole records with the right number of fields and leaves any other to `csv_core` from its first byte, and `reader/values.rs`
+   reads only the plain spelling of a value and leaves any other, and every refusal, to `arrow_cast`. A new spelling there comes
+   with its comparison against the parser. A field is a `Span` of the record's data, cut at ASCII marks, and the data stays UTF-8
+   when doubled quotes are taken out, since a field is read unchecked. The crate's tests `test_plain_records_are_what_csv_core_reads`,
+   `a_plain_date_is_what_the_parser_reads` and those beside it (run as `docs/agents/raise-datafusion.md` says).
+635. **A short way through JSON gives what the long one gives** (ADR-160, the changed `arrow-json`): `reader/tape/plain.rs` reads a
+   row that is whole and right, or puts back all it wrote and leaves the row to the tape's states, which word every refusal. A
+   key's number on the tape stands for one text in a batch, so whoever remembers a key by it (`struct_array.rs`, `met`) forgets
+   it with the tape. Values are left out only where a key without a column is (`with_keys`: not strict, objects only), and a text
+   left out is still refused when it is no UTF-8. The crate's `rows_are_read_as_the_states_read_them` and those beside it.
+630. **Files loaded together are loaded as each would be alone** (ADR-159, `copy::Loading::together`, `write::load_together`, `file_parts.rs`): a COPY INTO's next small
+   files go in one INSERT only where they fill the same columns read as the same types, by each one's own sample, into a table a bulk INSERT writes files for and
+   does no more (`Loading::plain`). The plan must have one whole file to a part, with only columns worked out over it (`file_of_each`): a file's rows are its part's,
+   counted there. Its commit holds each file's job mark and record, or nothing. Any refusal sends them the one way there was, a file at a time, which says
+   which file, line and value it was, so a new refusal needs no words here; an answer lost is the statement's error. What a load does beside its rows, says by
+   its job, or asks of the rows of one load, belongs in `plain`'s list. A leader
+   from before never gets one (`/cluster/files/together`): it would keep the rows and lose the marks. `small_files_are_loaded_in_one_commit_as_one_by_one`.

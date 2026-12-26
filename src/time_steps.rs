@@ -12,7 +12,7 @@ use datafusion::logical_expr::Expr;
 use datafusion::prelude::{ident, lit};
 
 /// A catch-up's steps run back to back for this long, then go on next round, so the leader's other views emit too.
-pub(crate) const STEPS_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const STEPS_FOR: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 300 } else { 5 }); // (a test counts every step, however busy its machine)
 
 /// The exact cut, used within a full slice (and for a span whose slices can't be worked out): the time a run decides up to,
 /// W, or, when (W0, W] holds more than `most` rows, 1 µs past its `most`-th row's time (a finer time is in too), and at

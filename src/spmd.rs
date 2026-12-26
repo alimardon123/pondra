@@ -803,12 +803,12 @@ pub async fn copy_share(lake: &Lake, s: &Slice, target: &crate::copy::Target, sc
 /// latest this node sees. Rows tiered into files after it are in them still: the query keeps them out itself (`WHERE
 /// _version <= …`), as a filling's does.
 #[allow(clippy::too_many_arguments)]
-pub async fn insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, stamp: Option<(crate::log::Reserved, &crate::log::To)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<crate::write::Written>> {
+pub async fn insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, stamp: Option<&crate::write::Stamp<'_>>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<crate::write::Written>> {
     let Some(shares) = writers(lake, over, me, sql, as_of, scope).await? else { return shuffled_insert(lake, over, me, sql, table, stamp, as_of, scope).await };
     let mut stamps = vec![];
     for i in 0..shares.len() {
         stamps.push(match stamp {
-            Some((r, to)) => Some(crate::log::Reserved { block: if i == 0 { r.block } else { to.block().await? }, ..r }),
+            Some(stamp) => stamp.share(i).await?,
             None => None,
         });
     }
@@ -848,7 +848,7 @@ pub(crate) fn gathered(lake: &Lake, table: &str, shares: Vec<Result<crate::write
         }
     };
     let columns = wrote.first().map(|w| w.columns.clone()).unwrap_or_default();
-    Ok(crate::write::Written { columns, files: wrote.into_iter().flat_map(|w| w.files).collect(), checked, of: of.into_iter().next() })
+    Ok(crate::write::Written { columns, files: wrote.into_iter().flat_map(|w| w.files).collect(), checked, of: of.into_iter().next(), loads: vec![] })
 }
 
 tokio::task_local! {
@@ -867,7 +867,7 @@ fn forced() -> bool { SPREAD.try_with(|forced| *forced).unwrap_or(false) }
 /// wrote (a final ORDER BY, LIMIT or aggregate: `writable`), or it wouldn't pay (`guard`, as for a query) unless the
 /// statement asked to spread.
 #[allow(clippy::too_many_arguments)]
-async fn shuffled_insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, stamp: Option<(crate::log::Reserved, &crate::log::To)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<crate::write::Written>> {
+async fn shuffled_insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, stamp: Option<&crate::write::Stamp<'_>>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<crate::write::Written>> {
     if over.live < 2 {
         return Ok(None);
     }
@@ -1443,7 +1443,7 @@ fn hashed(p: &Arc<dyn ExecutionPlan>) -> bool { p.name() == "RepartitionExec" &&
 /// with too few nodes left for that, the query runs here instead. With `write`, its members write its rows into that
 /// table's folder (`shuffled_insert`).
 #[allow(clippy::too_many_arguments)]
-async fn shuffle(lake: &Lake, nodes: &[String], me: &str, sql: &str, tree: Option<&crate::context::Parsed>, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, write: Option<(&str, Option<(crate::log::Reserved, &crate::log::To)>)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<Out>> {
+async fn shuffle(lake: &Lake, nodes: &[String], me: &str, sql: &str, tree: Option<&crate::context::Parsed>, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, write: Option<(&str, Option<&crate::write::Stamp<'_>>)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<Out>> {
     let mut live: Vec<String> = nodes.to_vec();
     for _ in 0..3 {
         let mine = live.iter().position(|n| n == me).context("not a member")?;
@@ -1582,7 +1582,7 @@ pub async fn keeps_session(lake: &Lake) -> bool {
 /// One attempt, planned each way in turn (`How`) until one splits correctly — and pays (`guard`:
 /// the ways after it move more). Keyed tables, and tables of attached lakes, are always read whole.
 #[allow(clippy::too_many_arguments)]
-async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tree: Option<&crate::context::Parsed>, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, write: Option<(&str, Option<(crate::log::Reserved, &crate::log::To)>)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<Out>> {
+async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tree: Option<&crate::context::Parsed>, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, write: Option<(&str, Option<&crate::write::Stamp<'_>>)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<Out>> {
     let mut began = crate::clock::Instant::now(); // (the slices' and the plan's times, in the statement's trace)
     let ext = crate::ext::of(lake, tables, scope).await?;
     let slice = Slice { analyze, own: scope.nodes_own(), tree: tree.cloned(), ..Slice::of(lake, sql, tables, &ext, 0) };
@@ -1591,7 +1591,7 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tree
     if let Some((table, stamp)) = write {
         for (i, w) in writes.iter_mut().enumerate() {
             let stamp = match stamp {
-                Some((r, to)) => Some(crate::log::Reserved { block: if i == 0 { r.block } else { to.block().await? }, ..r }),
+                Some(stamp) => stamp.share(i).await?,
                 None => None,
             };
             *w = Some(Write { table: table.to_string(), stamp });
@@ -2986,8 +2986,7 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
             Some(Whole)
         }
         "SortExec" | "SortExec(TopK)" | "GlobalLimitExec" => (one? == Whole).then_some(Whole),
-        // (a ranking's top K of each partition, `optimize::LoneRanking`, keeps them as its window does: each partition's rows on one node)
-        "BoundedWindowAggExec" | "WindowAggExec" | "PartitionedTopKExec" => match single {
+        "BoundedWindowAggExec" | "WindowAggExec" => match single {
             true => (one? == Whole).then_some(Whole), // (a window over all rows)
             false => matches!(one?, Keyed | Whole).then_some(one?),
         },
@@ -3003,7 +3002,7 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
 /// all; one this list doesn't know keeps the lost part whole on one stand-in, which is only slower. Not `order_sensitivity()`:
 /// DataFusion 55's says every aggregate without an ORDER BY is insensitive, `array_agg` included. DOUBLE sums are order-free
 /// here (`fsum.rs`, `fvar.rs`); a DISTINCT one isn't. A top K or a limit carries a `fetch()` (`SortExec(TopK)`, a coalesce
-/// with one), which is what keeps it off the list; `PartitionedTopKExec` reports none, but it isn't on the list either.
+/// with one), which is what keeps it off the list.
 fn by_rows(p: &Arc<dyn ExecutionPlan>) -> bool {
     if matches!(p.name(), "ShareExec" | "WholeExec") {
         return true;
@@ -3511,7 +3510,8 @@ fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<
     };
     let top = crate::one_report::OneReport.optimize(crate::keys_below::KeysUnused.optimize(top, &config)?, &config)?;
     let top = crate::kept_keys::KeysInScan::in_step().optimize(top, &config)?;
-    Ok(crate::keys_first::KeysFirst::in_step().optimize(top, &config)?)
+    let top = crate::keys_first::KeysFirst::in_step().optimize(top, &config)?;
+    Ok(crate::word_lists::WordLists::in_step().optimize(top, &config)?)
 }
 
 /// How long a probe step that waits for its join's build keys (`waits`) waits at most: past it, it runs as it would
@@ -4487,7 +4487,7 @@ mod tests {
         };
         let columns = |t: &str| vec![("i".to_string(), t.to_string())];
         let failed = ["t/a.parquet", "t/b.parquet"];
-        let wrote = |columns: Vec<(String, String)>, files: Vec<DataFile>| crate::write::Written { columns, files, checked: Default::default(), of: None };
+        let wrote = |columns: Vec<(String, String)>, files: Vec<DataFile>| crate::write::Written { columns, files, checked: Default::default(), of: None, loads: vec![] };
         let shares = vec![Ok(wrote(columns("Int64"), vec![put(failed[0]).await])), Err(anyhow::anyhow!("a node stopped")), Ok(wrote(columns("Int64"), vec![put(failed[1]).await]))];
         assert!(gathered(&lake, "t", shares).is_err_and(|e| e.to_string() == "a node stopped"), "the failed share's error");
         assert!(settled(&failed, 0).await, "the other shares' files are deleted: {} left", there(&failed).await);
@@ -5497,26 +5497,6 @@ mod tests {
         let mut exchanges = vec![];
         assert_eq!(spread(&p, &mut exchanges), Some(Spread::Keyed));
         assert!(at(&exchanges, &p).is_some(), "past a join of two shuffled sides: sent");
-    }
-
-    /// A ranking's top K of each partition (`optimize::LoneRanking`) spreads as a window over its partitions does: each
-    /// node keeps the top K of the partitions sent to it, by key. Over rows not sent by key, a partition's rows are on
-    /// every node, and it doesn't. TPC-DS q67 ran on one node with it, its top K refused (GCP 12-12d).
-    #[test]
-    fn a_rankings_top_k_of_each_partition_spreads_as_its_window_does() {
-        use datafusion::arrow::compute::SortOptions;
-        use datafusion::arrow::datatypes::{DataType, Field, Schema};
-        use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
-        use datafusion::physical_plan::{empty::EmptyExec, expressions::Column, repartition::RepartitionExec};
-        use datafusion::physical_plan::sorts::partitioned_topk::{PartitionedTopKExec, WindowFnKind};
-        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true), Field::new("v", DataType::Int64, true)]));
-        let col = |name: &str, at: usize| Arc::new(Column::new(name, at)) as Arc<dyn datafusion::physical_plan::PhysicalExpr>;
-        let sales = Arc::new(ShareExec::new(Arc::new(EmptyExec::new(schema.clone()).with_partitions(2)), "store_sales", 4_000_000, None, None).unwrap()) as Arc<dyn ExecutionPlan>;
-        let order = || LexOrdering::new([PhysicalSortExpr::new_default(col("k", 0)), PhysicalSortExpr::new(col("v", 1), SortOptions { descending: true, nulls_first: true })]).unwrap();
-        let top = |input: Arc<dyn ExecutionPlan>| Arc::new(PartitionedTopKExec::try_new(input, order(), 1, 100, WindowFnKind::Rank).unwrap()) as Arc<dyn ExecutionPlan>;
-        let keyed = Arc::new(RepartitionExec::try_new(sales.clone(), Partitioning::Hash(vec![col("k", 0)], 4)).unwrap()) as Arc<dyn ExecutionPlan>;
-        assert_eq!(spread(&top(keyed), &mut vec![]), Some(Spread::Keyed), "over its rows sent by key");
-        assert_eq!(spread(&top(sales), &mut vec![]), None, "over each node's share as it is");
     }
 
     /// A lost member's parts cut into shares (`dealt_again`): each file, split and manifest of a table dealt by size is in exactly

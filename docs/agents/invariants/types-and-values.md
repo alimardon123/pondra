@@ -58,4 +58,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    range 22003 `value "…" is out of range for type integer`, a number out of range 22003 `integer out of range`
    (`smallint`, `bigint`; `numeric field overflow` for a decimal); never a quiet NULL, never Arrow's words. INSERT, a
    bulk INSERT, COPY INTO, the Postgres port's COPY, setval and a DEFAULT's check all cast through `casts::into`, and
-   a new write path does too. `cargo test --lib casts:: codes::`, harness `loads`, `found`.
+   a new write path does too. A value of a CSV or JSON file that its column doesn't take is refused where the file is read
+   (`file_refusals`), so a query of the file says the same words, with the file, the column and, where the column's type is
+   the guess of the first rows, the option that names another. `cargo test --lib casts:: codes:: file_refusals::`, harness
+   `loads`, `found`.

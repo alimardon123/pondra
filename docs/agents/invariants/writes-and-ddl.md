@@ -33,7 +33,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    once: every change counts".
 64. **`INSERT … VALUES` goes through the log** (`write::through_log`): a Parquet file per INSERT
    piled up (200 one-row INSERTs, 215 files), and a bucket bills and rate-limits every object.
-   Bulk `INSERT … SELECT` still writes Parquet itself (`harness.py files`).
+   Bulk `INSERT … SELECT` still writes Parquet itself (`harness.py files`), once its rows are more
+   than a few (626).
 70. **`pondra sql` takes a block of row ids from a reachable leader before a bulk INSERT writes**
    (`write::reserve`): unstamped files are rewritten by the leader to add them, which made loading
    TPC-H 4× slower on round 19 (`harness.py files`: the leader writes nothing but its commits).
@@ -229,7 +230,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    retry, a second statement and a failover to one load; the record `ld/{folder}/{sha256(file)}` is
    written in the commit that records the file's rows, and the old version's job mark deleted there.
    Records follow the table's folder through renames, drops and clones, and go 64 days after their load
-   (`PONDRA_LOAD_RETENTION_SECS`). `harness.py loads`.
+   (`PONDRA_LOAD_RETENTION_SECS`). Small files that read alike land in one commit,
+   each with its own mark and record, all or none (invariant 630). `harness.py loads`.
 395. **RETURNING answers the rows the write worked out, never rows read back** (`returning.rs`: `wrote`
    from `write::run_listed`, `txn::autocommit_as`, `insert_as` and `txn::statement`). A change the
    leader would work out (`write::changes`) runs as a transaction of its own (`txn::alone`) in the
@@ -388,3 +390,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `set_constraints_immediate_looks_at_what_waits`.
 605. **What an installed extension requires is installed, at a version that fits, for as long as it is** (`extension::needs_met`, `extension::uninstall`, `ext_requires.rs`, ADR-140): the leader asks it of the catalog as it keeps or drops the record, never the node that read the file, whose catalog may lag. An INSTALL that would leave another extension's range unmet is refused as an UNINSTALL is (2BP01), a cycle too (42P17), and CASCADE takes the extensions and the objects of their kinds in one commit, so no reader sees one without what it requires. What runs an extension doesn't ask again.
    `cargo test --lib an_extension_waits_for_what_it_requires`, `a_cascade_takes_the_objects_of_its_kinds`, `harness.py extensions`.
+626. **An `INSERT … SELECT` whose query ends within 8,192 rows and 1 MB goes into the log, by the way `VALUES` goes** (`few::came`,
+   `write::rows_or_files`, `Writer::insert`; ADR-156): on a node, by `/insert`, and from a guest or into another database (`write::prepare`).
+   Its first rows are read, and many go on as they came, so nothing is planned, read or cast twice. Its commit number is reserved only
+   once files are written (`write::Stamp`): a reservation is a commit. Whichever way, the job's one mark is `job:{job}`: a resend whose
+   rows are many by then is a duplicate still. A new way to write a query's rows asks `rows_or_files`, not `write_files`, where the
+   table is there already. `cargo test --lib few::`, `a_small_insert_of_a_query_goes_into_the_log`.
+627. **A load's plan is run by `query::plan_parts`**, a task for each of its parts, never by `execute_stream_partitioned` alone: polled where
+   the writers take them, every part was worked out on their task's one core (a load whose WHERE did the work: 1,883 ms, with 1,914 of
+   CPU; ADR-156). One node's filling of a view does take them in one task, on purpose: it runs beside the node's readers.

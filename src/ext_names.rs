@@ -2,6 +2,7 @@
 //! them with the same listing, footers and reader (`data_files`, `read`); `ext.rs` adds the other engines' tables and the secrets.
 use pondra_base::sorts::Sorts;
 use crate::data_file::DataFile;
+use crate::file_refusals::Said;
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use datafusion::common::{parsers::CompressionTypeVariant, DataFusionError, GetExt};
@@ -33,10 +34,12 @@ pub fn version(spec: &Spec) -> Result<Option<i64>> {
 
 /// Might `sql` name files? (A cheap test, before anything is parsed.)
 pub fn mentions(sql: &str) -> bool {
-    static FILES: crate::text::Look = crate::text::Look::new(&["'", "read_", "scan"], || {
-        crate::text::look(r"(?i)'(s3|r2|gs|gcs|az|azure|abfss?|https?)://|\b(from|join|using)\s+'|\b(read_parquet|parquet_scan|read_csv|read_csv_auto|read_json|read_json_auto|read_ndjson|read_arrow|read_delta|read_iceberg|delta_scan|iceberg_scan)\s*\(")
-    });
-    FILES.is_match(sql)
+    static QUOTED: crate::text::Look = crate::text::Look::new(&["'"], || crate::text::look(r"(?i)'(?:s3|r2|gs|gcs|az|azure|abfss?|https?)://|\b(?:from|join|using)\s+'"));
+    let reader = |name: &str| match name.strip_prefix("read_") {
+        Some(format) => ["parquet", "csv", "csv_auto", "json", "json_auto", "ndjson", "arrow", "delta", "iceberg"].contains(&format),
+        None => ["parquet_scan", "delta_scan", "iceberg_scan"].contains(&name),
+    };
+    QUOTED.is_match(sql) || crate::text::calls_any(sql, reader)
 }
 
 /// The options `file_format` reads for CSV (DuckDB's names). `all_varchar` reads every column as text, with no type
@@ -475,7 +478,7 @@ pub(crate) fn file_format(spec: &Spec, state: &dyn datafusion::catalog::Session)
         "json" => {
             let guessed = !spec.options.contains_key("columns") && o("union_by_name").is_none_or(|v| v == "false") && o("types").is_none_or(|t| !["STRUCT(", "STRUCT<"].iter().any(|s| t.to_uppercase().contains(s)));
             let whole = whole_json(spec)?;
-            Arc::new(crate::file_numbers::Json { format: JsonFormat::default().with_file_compression_type(compression(spec)?), guessed, whole })
+            Arc::new(crate::file_numbers::Json { format: JsonFormat::default().with_file_compression_type(compression(spec)?), guessed, whole, said: Said::of(&spec.options) })
         }
         "arrow" => Arc::new(datafusion::datasource::file_format::arrow::ArrowFormat),
         "csv" => {
@@ -503,7 +506,7 @@ pub(crate) fn file_format(spec: &Spec, state: &dyn datafusion::catalog::Session)
             if let Some(n) = o("newlines_in_values") {
                 f = f.with_newlines_in_values(n != "false"); // (a value over lines: the file is read whole, no range of it cut)
             }
-            Arc::new(crate::file_numbers::Csv { format: f })
+            Arc::new(crate::file_numbers::Csv { format: f, said: Said::of(&spec.options) })
         }
         f => match state.config().get_extension::<Formats>().and_then(|added| added.0.get(f).cloned()) {
             Some(added) => (added.make)(&spec.options.iter().filter(|(k, _)| added.options.contains(k)).map(|(k, v)| (k.clone(), v.clone())).collect())?,
@@ -649,7 +652,13 @@ pub async fn listed(state: &SessionState, spec: &Spec, places: &(dyn Fn(&str) ->
         let named = glob.as_ref().map(|_| places(&raw_of(&url))).unwrap_or_default(); // (the file of that very name: `q[1].csv`, which its glob doesn't match)
         let mut objects: Vec<(ListingTableUrl, ObjectMeta)> = vec![];
         for at in kept_at(&url, places)? {
-            let mut there: Vec<ObjectMeta> = at.list_all_files(&state, store.as_ref(), &wanted).await?.try_collect().await?;
+            let list = async { at.list_all_files(&state, store.as_ref(), &wanted).await?.try_collect().await };
+            let mut there: Vec<ObjectMeta> = match list.await {
+                // (asked after the file itself, which isn't there)
+                Err(e) if glob.is_none() && !u.ends_with('/') && crate::store_says::lists_nothing(&e.to_string()) => vec![],
+                Err(e) if crate::store_says::lists_nothing(&e.to_string()) => return Err(crate::codes::coded("0A000", format!("{u}: this web server doesn't list its files: name each one"))),
+                there => there?,
+            };
             if let Some(g) = &glob {
                 // (a file's name below its folder, and for one a lake keeps with a mark escaped, the name it was put under)
                 let below = |name: &str, folder: &Path| g.matches_with(name.strip_prefix(folder.as_ref()).unwrap_or_default().trim_start_matches('/'), within);
@@ -1098,13 +1107,14 @@ pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str, &[String])],
     let stored = crate::answer::schema(&fields.iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect::<Vec<_>>())?; // (as the files hold it)
     let mut in_files = if spec.format == "parquet" { Arc::new(datafusion::arrow::datatypes::Schema::new(fields)) } else { stored };
     // (`columns` declares them all, `types` those it names, `"at" TIMESTAMP`, COPY INTO's among them)
-    let guessed = |f: &Field| !spec.options.contains_key("columns") && !spec.options.get("types").is_some_and(|t| t.contains(&format!("{} ", crate::text::quoted(f.name()))));
+    let said = Said::of(&spec.options);
+    let guessed = |f: &Field| said.guessed(f.name());
     let written = |f: &Field| spec.format == "csv" && matches!(f.data_type(), DataType::Timestamp(_, None) | DataType::Date32) && !guessed(f); // (read as the texts the file writes)
     let read_as = |f: &Field| match (spec.format.as_str(), f.data_type()) {
         _ if written(f) => DataType::Utf8,
         ("csv", DataType::Date32) if guessed(f) => DataType::Date64, // (a DATE that the sample guessed is read with its time, which `Days` refuses: Arrow's reader drops it without a word)
         ("csv" | "json", t) if t.is_decimal() => DataType::Utf8, // (its number's text, for `file_numbers::Number`)
-        ("json", t) if t.is_integer() && !guessed(f) => DataType::Utf8, // (Arrow's JSON reader cuts 1.9 to 1)
+        ("json", t) if t.is_integer() && !guessed(f) => DataType::Utf8, // (1.9 is 2, as a cast rounds it: Arrow's reader refuses it)
         (_, t) => t.clone(),
     };
     if in_files.fields().iter().any(|f| read_as(f) != *f.data_type()) {
@@ -1160,7 +1170,7 @@ pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str, &[String])],
             let read = if spec.format == "arrow" { None } else { held.field_with_name(f.name()).ok().map(Field::data_type) };
             let value = match (there, union) {
                 (true, _) if spec.format == "csv" && read == Some(&DataType::Date64) => ScalarUDF::from(Days::of(f.name())).call(vec![ident(f.name())]),
-                (true, _) if read == Some(&DataType::Utf8) && (f.data_type().is_decimal() || f.data_type().is_integer()) => ScalarUDF::from(crate::file_numbers::Number::of(f.data_type())).call(vec![ident(f.name())]),
+                (true, _) if read == Some(&DataType::Utf8) && (f.data_type().is_decimal() || f.data_type().is_integer()) => ScalarUDF::from(crate::file_numbers::Number::of(f.name(), f.data_type())).call(vec![ident(f.name())]),
                 (true, _) => ident(f.name()),
                 (false, true) => lit(datafusion::common::ScalarValue::Null),
                 (false, false) => return Err(crate::codes::coded("42703", format!("{file} has no column {}, which the files beside it have: union_by_name => true gives NULL there", f.name()))),
@@ -1771,7 +1781,7 @@ mod tests {
     }
 
     /// A CSV read with its text column as text and its integer column as an integer keeps `007`, and a value the integer
-    /// won't take is the reader's error, which `casts::parse_refusal` reads as Postgres's refusal.
+    /// won't take is refused in Postgres's words, with its file and its column (`file_refusals`).
     #[tokio::test]
     async fn csv_columns_are_read_as_the_types_given() {
         use datafusion::arrow::array::StringArray;
@@ -1786,8 +1796,7 @@ mod tests {
         let zip = batches[0].column_by_name("zip").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
         assert_eq!(zip.value(0), "007");
         let err = read_files(&ctx, &[("mem:///c/b.csv", "", WHOLE)], &schema, &spec).await.unwrap().collect().await.unwrap_err();
-        let refusal = crate::casts::parse_refusal(&err.to_string()).expect("the reader's refusal, in its words");
-        assert_eq!(crate::codes::words(&anyhow::Error::from(refusal)), r#"invalid input syntax for type integer: "2.5""#);
+        assert_eq!(crate::codes::words(&anyhow::Error::from(err)), r#"invalid input syntax for type integer: "2.5" (b.csv, column n, whose type is guessed from the first rows: name it, read_csv(…, types => {'n': 'DOUBLE'}))"#);
     }
 
     /// A CSV column whose sampled times name their zone is a TIMESTAMPTZ and holds their instants; one whose times name none is

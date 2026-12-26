@@ -458,6 +458,15 @@ mod tests {
         assert_eq!(b.column(0).as_string::<i32>().iter().collect::<Vec<_>>(), [Some("5"), Some("true"), Some("2.50"), Some("1e3"), None, Some("x")]);
     }
 
+    /// An object or a list goes into a column of text, as JSON's columns are, as its JSON text.
+    #[test]
+    fn json_an_object_in_a_string_column_is_its_text() {
+        let s = table_of(&[("s", DataType::Utf8View)]);
+        let body = lines(&[r#"{"s": {"b":1, "a": [1,{"x":null}], "a":"é\n"}}"#, r#"{"s": [ ]}"#, r#"{"s": "{\"a\":1}"}"#]);
+        let b = from_json(&body, &s).unwrap();
+        assert_eq!(b.column(0).as_string_view().iter().collect::<Vec<_>>(), [Some(r#"{"b": 1, "a": [1, {"x": null}], "a": "é\n"}"#), Some("[]"), Some(r#"{"a":1}"#)]);
+    }
+
     #[test]
     fn json_refusals_name_what_they_refuse() {
         // A body that isn't JSON is refused in arrow's own words.

@@ -188,7 +188,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    a vital loop's panic, the catalog's compactor failing and a lake newer than the build stop the
    node with the reason (`node::failed`), and every request is then 57P03 with it until it is
    opened again. A supervisor thread restarts it after 0.5, 1, 2, 4 and 8 s, and gives up after five
-   restarts within a minute. The program (`pondra serve <lake>`, `Host::program`) restarts its node in place
+   restarts within a minute. A first start that fails is said at once in every form, with no retry: whoever opened it may
+   have the keys or the name wrong. The program (`pondra serve <lake>`, `Host::program`) restarts its node in place
    the same way, unless its executable file changed since it started (an upgrade put another binary there:
    then the restart runs the new one by exec), and it never gives up: it keeps the last pause; a failure
    ends the program with its reason, as `node/kept.rs`'s supervisor says (ADR-077). A process static that is a `Mutex` is read with
@@ -212,12 +213,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    does; on the library's own runtime, never the caller's thread (a host's thread may have 512 KB of
    stack, invariant 195); while the node starts, restarts or has failed, 503 with 57P03 and the
    reason. Its body comes a piece at a time as the node writes it (`pondra_read`, one or two pieces
-   ahead), each copied out before the next, so the library never holds a second copy of an answer: 10 M rows into
-   pandas take `pondra.open()` 1.77 s and 517 MB, `local()` 2.22 s and 524 MB with its node's (the median of five). Answers that stream for ever (`/live`,
+   ahead), so the library never holds a second copy of an answer. Tables beside a request, and an Arrow answer's
+   batches, cross as they lie in memory (`capi/src/handed.rs`, `pondra_request_rows`, ADR-128): **nothing of the host's
+   outlives its request**, so a statement that may keep rows reads a copy (`statement::ran_body`, the one place), and an answer
+   to a request that brought tables is copied on its way out. Answers that stream for ever (`/live`,
    `/watch`) go to the loopback door. Every C entry
    catches a panic (unwinding across `extern "C"` is undefined) and says why through
    `pondra_last_error`. A child forked after `open` is refused by name, the request and an open
-   alike: it shares its parent's node. `tools/inprocess_check.py`: SQL, frames, pandas, a file on
+   alike: it shares its parent's node. `tools/inprocess_check.py`: SQL, frames, pandas, every type as over HTTP, no memory of the host's kept, a file on
    this machine, a live query, a lake reopened, a second open, a misspelt or changed setting, 50
    opens and closes (threads, files and idle wakeups back where they were), a fork.
 306. **The packages run the library through a launcher, and the library is found where it was installed**
@@ -247,8 +250,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    temporary directory unless that is tmpfs, else the user's cache folder. An object is in one tier only:
    writing it to one takes the other's copy away. The folder goes when the lake is let go, and one whose
    lock is free is swept by the next spill. A spilled file is read in pieces of 8 MB, each one blocking
-   call (a file's own stream reads 8 KB a call: 1.4x slower). `cargo test --lib memory::`; TPC-H SF5 in a
-   2.5 GB container loads and answers (the build before was killed).
+   call, and a file on this machine that a query names in pieces of 1 MB (`buckets::streamed`,
+   `folders::pieces`). A file's own stream reads 8 KB a call, each handed to another thread:
+   queries over a spilled lake took 1.4x as long, a CSV's count 2.6x. So `into_stream` is for a look at
+   a file's first rows only. `cargo test --lib memory::`; TPC-H SF5 in a 2.5 GB container loads and
+   answers (the build before was killed).
 309. **A lake moves whole or not at all** (`memory::set_location`, `settle`, `node::Move`): `ALTER DATABASE
    … SET LOCATION` copies every object while the node serves; then its host drains and stops the node,
    copies again what changed by e-tag and takes away what went, and only then lets the lake in memory go
