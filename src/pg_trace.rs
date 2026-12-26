@@ -1101,9 +1101,11 @@ impl<'a> Trace<'a> {
     /// then stays, and is made a row, a STRUCT, where the planner finds no column of it (`whole_rows`).
     fn whole(&self, i: &ast::Ident, rels: &[Rel]) -> Option<Whole> {
         let name = ident(i);
+        let star = crate::whole_rows::by_a_star(&name);
+        let name = star.map_or(name.clone(), str::to_string);
         let rel = rels.iter().find(|r| r.names.contains(&name))?;
         let has_column = |r: &Rel| r.cols.as_ref().is_some_and(|cols| cols.iter().any(|(c, ..)| *c == name));
-        if rels.iter().any(|r| has_column(r)) {
+        if star.is_none() && rels.iter().any(|r| has_column(r)) {
             return None;
         }
         let told = |r: &Rel| r.cols.as_ref().is_some_and(|cols| sure(cols) == cols.len());

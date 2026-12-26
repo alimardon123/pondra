@@ -3,6 +3,10 @@
 //! makes `count(1)`, counts the rows with no `b` where both databases count the rows with a `b`. Here the planner's refusal of
 //! `count(b.*)` (`counts`) is taken, and each statement the planner refuses for a name is written with the rows those names are
 //! (`written`, from `engine`'s `planned_in`): an ordinary statement pays nothing.
+//!
+//! Postgres says a row by a star too, wherever a value stands: `row_to_json(t.*)`, `WHERE a.* IS DISTINCT FROM b.*`,
+//! `md5(t.*::text)`. The parser reads a star in a list alone, so such a one is written in the text, before a parse, as a name that
+//! no column has (`starred`, `STAR`), which the planner refuses and `written` makes the row.
 
 use datafusion::execution::SessionState;
 use datafusion::common::TableReference;
@@ -12,11 +16,147 @@ use datafusion::sql::parser::Statement as DfStatement;
 use datafusion::sql::sqlparser::ast;
 use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 use datafusion::sql::sqlparser::ast::helpers::attached_token::AttachedToken;
+use datafusion::sql::sqlparser::keywords::Keyword as K;
+use datafusion::sql::sqlparser::tokenizer::Token;
 use futures::future::BoxFuture;
+use std::borrow::Cow;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use crate::text;
+use crate::text::{self, Solid};
+
+/// What a relation's name ends in where the statement says its row by a star: no column's name does, so it is the row that is
+/// meant, a column called as the relation is or not.
+const STAR: char = '\u{1}';
+
+/// Such a name in a text.
+static NAMED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new("\"((?:[^\"]|\"\")*)\u{1}\"").expect("a regex"));
+
+/// The relation whose row `name` is by a star.
+pub(crate) fn by_a_star(name: &str) -> Option<&str> { name.strip_suffix(STAR) }
+
+/// The name of a column that `i` alone gives a query: a row said by a star is called as its relation is.
+pub(crate) fn name_of(i: &ast::Ident) -> String {
+    let name = text::ident(i);
+    by_a_star(&name).map(str::to_string).unwrap_or(name)
+}
+
+/// `text`, SQL or a refusal's words, with each such name as the statement has it: `t.*`.
+pub(crate) fn as_said(text: String) -> String {
+    match text.contains(STAR) {
+        true => NAMED.replace_all(&text, |c: &regex::Captures| format!("{}.*", text::name_text(&c[1].replace("\"\"", "\"")))).into_owned(),
+        false => text,
+    }
+}
+
+/// A refusal with such a name in it, in the statement's words.
+pub(crate) fn told(e: datafusion::error::DataFusionError) -> datafusion::error::DataFusionError {
+    match e.to_string() {
+        said if said.contains(STAR) => crate::codes::refused("42703", as_said(said)),
+        _ => e,
+    }
+}
+
+/// The front's pass (`passes.rs`) over a text with a star after a dot.
+pub(crate) fn pass() -> crate::passes::Pass {
+    crate::passes::Pass { name: "whole_rows.starred", order: 35, words: vec![], marks: vec![&[".", "*"]], literals: false, run: crate::passes::Run::Text(starred) }
+}
+
+/// `sql` with each `t.*` that is a value, and no item of a list, as a name of its own (`STAR`).
+fn starred(sql: &str) -> anyhow::Result<Cow<'_, str>> {
+    // (after a comparison's sign, a word, a bracket or a comma, or before a sign: a star right after SELECT is a list's, most are)
+    static MAY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        let name = r#"(?:(?:"[^"]*"|\w+)\s*\.\s*)+\*"#;
+        crate::text::look(&format!(r"(?i)\.\s*\*\s*(?:::|[=<>!]|is\b|in\b|not\s+in\b)|(?:[=<>(\[:]|\b(?:from|and|or|not|where|on|having|when|then|else|by|distinct|all)\b)\s*\(*\s*{name}|,\s*{name}\s*(?:[),\]]|order\b|asc\b|desc\b)"))
+    });
+    if !MAY.is_match(sql) {
+        return Ok(Cow::Borrowed(sql));
+    }
+    let Some(tokens) = text::tokens(sql) else { return Ok(Cow::Borrowed(sql)) };
+    let t = tokens.solid();
+    let mut edits = vec![];
+    for star in 2..t.len() {
+        let Token::Word(name) = t[star - 2].token else { continue };
+        if !matches!((t[star - 1].token, t[star].token), (Token::Period, Token::Mul)) {
+            continue;
+        }
+        let mut first = star - 2;
+        while first >= 2 && matches!((t[first - 1].token, t[first - 2].token), (Token::Period, Token::Word(_))) {
+            first -= 2;
+        }
+        if !(first > 0 && matches!(t[first - 1].token, Token::Period)) && is_value(&t, first, star) {
+            let name = if name.quote_style.is_some() { name.value.clone() } else { name.value.to_ascii_lowercase() };
+            edits.push((t[first].start, t[star].end, text::quoted(&format!("{name}{STAR}"))));
+        }
+    }
+    Ok(match edits.is_empty() {
+        true => Cow::Borrowed(sql),
+        false => text::spliced(sql, edits).map_or(Cow::Borrowed(sql), Cow::Owned),
+    })
+}
+
+/// The word that token `i` is, if it is one without quotes.
+fn word(t: &[Solid], i: usize) -> Option<K> {
+    match t.get(i)?.token {
+        Token::Word(w) if w.quote_style.is_none() => Some(w.keyword),
+        _ => None,
+    }
+}
+
+/// Is the star of tokens `first` to `last`, which are `t.*` or that in brackets, a value: compared or cast, an argument of a call, an
+/// item of a list in brackets, a key to sort or partition by? Else it is an item of a SELECT's or a RETURNING's list, or none that a
+/// row may be (`GROUP BY t.*`, `count(t.*)`, `COLUMNS(t.*)`; `row(t.*)`, whose fields are the row's own, is refused).
+fn is_value(t: &[Solid], first: usize, last: usize) -> bool {
+    let word = |i: usize| word(t, i);
+    let signed = |i: usize| matches!(t.get(i).map(|t| t.token), Some(Token::Eq | Token::DoubleEq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq));
+    let after = last + 1;
+    if signed(after) || matches!(t.get(after).map(|t| t.token), Some(Token::DoubleColon)) || matches!(word(after), Some(K::IS | K::IN)) || word(after) == Some(K::NOT) && word(after + 1) == Some(K::IN) {
+        return true;
+    }
+    let Some(before) = first.checked_sub(1) else { return false };
+    if signed(before) || matches!(t[before].token, Token::RArrow | Token::Assignment) {
+        return true;
+    }
+    match word(before) {
+        Some(K::AND | K::OR | K::NOT | K::WHERE | K::ON | K::HAVING | K::QUALIFY | K::WHEN | K::THEN | K::ELSE) => return true,
+        Some(K::FROM) => return before >= 2 && word(before - 1) == Some(K::DISTINCT) && matches!(word(before - 2), Some(K::IS | K::NOT)), // (`IS DISTINCT FROM t.*`)
+        _ => {}
+    }
+    // (back to what opens the list it is in)
+    let mut depth = 0;
+    for j in (0..first).rev() {
+        match t[j].token {
+            Token::RParen | Token::RBracket | Token::RBrace => depth += 1,
+            Token::LParen | Token::LBracket | Token::LBrace if depth > 0 => depth -= 1,
+            Token::LBracket | Token::LBrace => return true,
+            Token::LParen => {
+                let alone = first == j + 1 && matches!(t.get(after).map(|t| t.token), Some(Token::RParen));
+                let called = match j.checked_sub(1).map(|j| t[j].token) {
+                    Some(Token::Word(w)) if w.quote_style.is_some() || !BEFORE_BRACKETS.contains(&w.keyword) => Some(w.value.to_ascii_lowercase()),
+                    _ => None,
+                };
+                return match called {
+                    Some(name) => !["count", "columns", "row", "struct"].contains(&name.as_str()),
+                    None => alone && is_value(t, j, after),
+                };
+            }
+            Token::SemiColon if depth == 0 => return false,
+            _ if depth > 0 => {}
+            _ => match word(j) {
+                Some(K::SELECT | K::RETURNING | K::VALUES | K::SET | K::FROM) => return false,
+                Some(K::BY) => return j > 0 && matches!(word(j - 1), Some(K::ORDER | K::PARTITION)),
+                _ => {}
+            },
+        }
+    }
+    false
+}
+
+/// The words a bracket after which is no call's.
+const BEFORE_BRACKETS: &[K] = &[
+    K::SELECT, K::DISTINCT, K::ALL, K::ANY, K::SOME, K::FROM, K::WHERE, K::AND, K::OR, K::NOT, K::ON, K::HAVING, K::QUALIFY, K::WHEN, K::THEN, K::ELSE, K::CASE, K::IN, K::BETWEEN, K::LIKE, K::IS, K::BY, K::USING,
+    K::VALUES, K::AS, K::JOIN, K::LATERAL, K::RETURNING, K::SET, K::OVER, K::FILTER, K::LIMIT, K::OFFSET, K::INTO, K::EXISTS, K::UNION, K::EXCEPT, K::INTERSECT, K::EXCLUDE, K::REPLACE,
+];
 
 /// Whether the planner's words refuse a name (`No field named X`), which `written` may answer.
 pub(crate) fn refused(said: &str) -> bool { said.contains("No field named ") }
@@ -48,6 +188,9 @@ struct Item {
     /// The parts of its whole name: a table's with no alias as the FROM writes it (`sales.orders`), else `name` alone.
     whole: Vec<String>,
     padded: bool,
+    /// Whether it is a call that gives a value a row (`generate_series(1, 3)`, `unnest(l)`): its row is that value, as Postgres has it,
+    /// under whatever name (`AS g(x)`).
+    value: bool,
     /// The item as `SELECT * FROM <item> LIMIT 0`, under the WITH it sits in.
     probe: ast::Query,
     columns: Option<Vec<String>>,
@@ -148,12 +291,22 @@ fn scope_of(body: &ast::SetExpr, with: &dyn Fn(&ast::TableFactor) -> Option<ast:
             ast::TableFactor::Table { name, alias: None, .. } => crate::star_names::parts(name),
             _ => None,
         };
+        let value = gives_a_value(&factor);
         match (item_name(&factor), probe_of(with(&factor), factor)) {
-            (Some(name), Some(probe)) => scope.items.push(Item { whole: whole.unwrap_or_else(|| vec![name.clone()]), name, padded, probe, columns: None }),
+            (Some(name), Some(probe)) => scope.items.push(Item { whole: whole.unwrap_or_else(|| vec![name.clone()]), name, padded, value, probe, columns: None }),
             _ => scope.opaque = true,
         }
     }
     scope
+}
+
+/// Whether `f` is `generate_series(…)` or the `unnest` of one list, with no number beside each value.
+fn gives_a_value(f: &ast::TableFactor) -> bool {
+    match f {
+        ast::TableFactor::Table { name, args: Some(_), with_ordinality: false, .. } => matches!(text::object(name).as_str(), "generate_series" | "unnest"),
+        ast::TableFactor::UNNEST { array_exprs, with_offset: false, with_ordinality: false, .. } => array_exprs.len() == 1,
+        _ => false,
+    }
 }
 
 /// The FROM items of the SELECTs of `body` (a set operation's both sides, not a parenthesised query's: that one is its own), and the
@@ -244,7 +397,10 @@ async fn columns_of(state: &SessionState, probe: ast::Query) -> Option<Vec<Strin
         // (what a statement's other refusals are answered by: a VALUES of two types, two columns of one name)
         Err(_) => crate::engine::probed(state, &sql).await.ok()?,
     };
-    let names: Vec<String> = plan.schema().fields().iter().map(|f| f.name().to_string()).collect();
+    let mut names: Vec<String> = plan.schema().fields().iter().map(|f| f.name().to_string()).collect();
+    if names.len() > text::NAMES.len() && text::NAMES.iter().all(|n| names.iter().any(|name| name == n)) {
+        names.retain(|n| !text::NAMES.contains(&n.as_str())); // (the table a write changes, which the write reads with what Pondra keeps of each row)
+    }
     (!names.is_empty()).then_some(names)
 }
 
@@ -276,7 +432,7 @@ async fn written_once(state: &SessionState, tree: &mut ast::Statement, said: &st
     let mut scopes = gather.scopes;
     // (a column no table has, a slip nearly always: its refusal costs no look at the tables)
     let refused = |name: &str| [format!("No field named {name}."), format!("No field named {}.", text::quoted(name))].iter().any(|w| said.contains(w));
-    if !scopes.iter().flat_map(|s| &s.items).any(|it| refused(&it.name) || refused(&it.whole.join("."))) {
+    if !said.contains(STAR) && !scopes.iter().flat_map(|s| &s.items).any(|it| refused(&it.name) || refused(&it.whole.join("."))) {
         return false;
     }
     for item in scopes.iter_mut().flat_map(|s| s.items.iter_mut()) {
@@ -294,9 +450,12 @@ async fn written_once(state: &SessionState, tree: &mut ast::Statement, said: &st
 #[derive(Default)]
 struct Write {
     scopes: Vec<Scope>,
-    /// The index of the next query to be entered, and the indexes of those open, innermost last.
+    /// The index of the next query to be entered, and the indexes of those open, innermost last, each with whether the walk is in its
+    /// SELECT list: an alias of the list is a name of the query's own after it, and in the list none.
     next: usize,
-    open: Vec<usize>,
+    open: Vec<(usize, bool)>,
+    /// What stands in each open SELECT up to its FROM, which is read before the rest (`pre_visit_select`).
+    lists: Vec<(Option<ast::Distinct>, Option<ast::Top>, Vec<ast::SelectItem>)>,
     /// The parameters of the lambdas open, and each lambda's count of them before it.
     lambdas: Vec<String>,
     lambda_marks: Vec<usize>,
@@ -309,7 +468,7 @@ impl Write {
     /// The item a bare name counts (`count(b)`): the innermost query's own item of that name, as `item` reads it. An item of an
     /// outer query is no row of this one: its total is the outer query's, so the call is left to be refused (`outer_totals`).
     fn count_item(&self, name: &str) -> Option<&Item> {
-        let scope = self.scopes.get(*self.open.last()?)?;
+        let scope = self.scopes.get(self.open.last()?.0)?;
         if scope.items.iter().any(|it| it.name == name) {
             self.item(name)
         } else {
@@ -320,7 +479,7 @@ impl Write {
     /// The item a qualifier names in the innermost query (`b.*`, `sales.b.*`), whatever its columns: a count of it reads none where
     /// no join pads it. An outer query's item is left as `count_item` leaves it.
     fn own_relation(&self, name: &[String]) -> Option<&Item> {
-        let scope = self.scopes.get(*self.open.last()?)?;
+        let scope = self.scopes.get(self.open.last()?.0)?;
         let only = |is: &dyn Fn(&[String]) -> bool| {
             let mut named = scope.items.iter().filter(|it| is(&it.whole));
             named.next().filter(|_| named.next().is_none())
@@ -329,15 +488,17 @@ impl Write {
     }
 
     /// The FROM item a bare name stands for, if it is one: the innermost query with a column, an alias or a lambda's parameter of
-    /// that name decides it (a column wins), else the one item of that name it reads. Anything unclear is None.
+    /// that name decides it (a column wins), else the one item of that name it reads. Said by a star (`STAR`), it is the item whatever
+    /// else has the name. Anything unclear is None.
     fn item(&self, name: &str) -> Option<&Item> {
-        if self.lambdas.iter().any(|l| l == name) {
+        let (name, star) = by_a_star(name).map_or((name, false), |name| (name, true));
+        if !star && self.lambdas.iter().any(|l| l == name) {
             return None;
         }
-        for &i in self.open.iter().rev() {
+        for &(i, list) in self.open.iter().rev() {
             let scope = self.scopes.get(i)?;
             let column = |it: &Item| it.columns.as_ref().map_or(true, |cs| cs.iter().any(|c| c == name));
-            if scope.opaque || scope.aliases.iter().any(|a| a == name) || scope.items.iter().any(column) {
+            if !star && (scope.opaque || !list && scope.aliases.iter().any(|a| a == name) || scope.items.iter().any(column)) {
                 return None;
             }
             let mut named = scope.items.iter().filter(|it| it.name == name);
@@ -349,6 +510,16 @@ impl Write {
         }
         None
     }
+
+    /// Says whether the walk is in the innermost query's SELECT list.
+    fn in_list(&mut self, list: bool) {
+        if let Some(open) = self.open.last_mut() {
+            open.1 = list;
+        }
+    }
+
+    /// Whether a query open here reads an item of that name.
+    fn knows(&self, name: &str) -> bool { self.open.iter().filter_map(|&(i, _)| self.scopes.get(i)).flat_map(|s| &s.items).any(|it| it.name == name) }
 
     /// `count(b)` and `count(b.*)`, without DISTINCT, count the rows: `count(*)` for an item no join pads, which reads no column,
     /// else the rows with a value in some column. With DISTINCT the row itself is counted (`row`). The call's FILTER, OVER and
@@ -390,13 +561,31 @@ impl ast::VisitorMut for Write {
     type Break = ();
 
     fn pre_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
-        self.open.push(self.next);
+        self.open.push((self.next, false));
         self.next += 1;
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
         self.open.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, s: &mut ast::Select) -> ControlFlow<()> {
+        let mut list = (s.distinct.take(), s.top.take(), std::mem::take(&mut s.projection));
+        let _ = crate::walk::visit_mut(&mut list.0, self);
+        let _ = crate::walk::visit_mut(&mut list.1, self);
+        self.in_list(true);
+        let _ = crate::walk::visit_mut(&mut list.2, self);
+        self.in_list(false);
+        self.lists.push(list);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_select(&mut self, s: &mut ast::Select) -> ControlFlow<()> {
+        if let Some(list) = self.lists.pop() {
+            (s.distinct, s.top, s.projection) = list;
+        }
         ControlFlow::Continue(())
     }
 
@@ -430,7 +619,13 @@ impl ast::VisitorMut for Write {
             ast::Expr::Identifier(_) if self.left_fns.contains(&true) => {}
             ast::Expr::Identifier(id) => {
                 let name = text::ident(id);
-                if let Some(new) = self.item(&name).and_then(|item| parse(&row(item))) {
+                let new = match (self.item(&name), by_a_star(&name)) {
+                    (Some(item), _) => item.columns.as_ref().and_then(|_| parse(&row(item))),
+                    // (no relation of that name: a STRUCT's column, or a name that the planner refuses as any other)
+                    (None, Some(name)) if !self.knows(name) => Some(ast::Expr::Identifier(ast::Ident::with_quote('"', name))),
+                    _ => None,
+                };
+                if let Some(new) = new {
                     *e = new;
                     self.changed = true;
                 }
@@ -453,8 +648,12 @@ fn every(item: &Item, test: &str) -> String {
     columns.iter().map(|c| format!("{} {test}", column(item, c))).collect::<Vec<_>>().join(" AND ")
 }
 
-/// The row of `item`: `named_struct` of its columns by name, and for a padded item NULL where no column has a value.
+/// The row of `item`: `named_struct` of its columns by name, and for a padded item NULL where no column has a value; the value, of an
+/// item that gives one a row.
 fn row(item: &Item) -> String {
+    if let (true, Some([c])) = (item.value, item.columns.as_deref()) {
+        return column(item, c);
+    }
     let fields: Vec<String> = item.columns.as_deref().unwrap_or(&[]).iter().map(|c| format!("{}, {}", text::plain_lit(c), column(item, c))).collect();
     let row = format!("named_struct({})", fields.join(", "));
     match item.padded {
@@ -476,6 +675,9 @@ mod tests {
     /// `b(k, w)` = (1,5),(2,NULL),(9,7); `price(price)` = 1, NULL, 3; `total(v)` = 10, 20.
     const CASES: &[(&str, &[&str])] = &[
         ("SELECT a.k, count(b.*) FROM a LEFT JOIN b ON a.k = b.k GROUP BY 1 ORDER BY 1", &["1|1", "2|1", "3|0"]),
+        ("SELECT price \"price\", \"price\u{1}\" FROM price WHERE price = 1", &["1|{price: 1}"]),
+        ("SELECT CAST(a AS VARCHAR) AS a FROM a WHERE k = 1", &["{k: 1, v: 10}"]),
+        ("SELECT g + 1, \"g\u{1}\" FROM generate_series(1, 2) AS g(x)", &["2|1", "3|2"]),
         ("SELECT a.k, count(b) FROM a LEFT JOIN b ON a.k = b.k GROUP BY 1 ORDER BY 1", &["1|1", "2|1", "3|0"]),
         ("SELECT count(a.*), count(b.*), count(DISTINCT b.*) FROM a FULL JOIN b ON a.k = b.k", &["3|3|3"]),
         ("SELECT a.k FROM a LEFT JOIN b ON a.k = b.k WHERE b IS NULL", &["3"]),
@@ -535,6 +737,34 @@ mod tests {
         }
         out.sort();
         Ok(out)
+    }
+
+    /// A star that is a value is a name of its own, and one of a list, a count's or of another's form stays.
+    #[test]
+    fn a_star_where_a_value_stands_is_a_row() {
+        for (sql, want) in [
+            ("SELECT row_to_json(t.*) FROM t", "SELECT row_to_json(<t>) FROM t"),
+            ("SELECT json_agg(DISTINCT s.\"T\".*), f(1, t.*), f(t . *, 1) FROM t", "SELECT json_agg(DISTINCT <T>), f(1, <t>), f(<t>, 1) FROM t"),
+            ("SELECT a.*, json_agg(a.* ORDER BY a.id) FROM a", "SELECT a.*, json_agg(<a> ORDER BY a.id) FROM a"),
+            ("SELECT a.id FROM a JOIN b ON a.* = b.* WHERE a.* IS DISTINCT FROM b.* AND NOT (a.*) IS NULL", "SELECT a.id FROM a JOIN b ON <a> = <b> WHERE <a> IS DISTINCT FROM <b> AND NOT (<a>) IS NULL"),
+            ("SELECT md5(T.*::text), (t.*)::text, ARRAY[t.*], {'r': t.*} FROM t", "SELECT md5(<t>::text), (<t>)::text, ARRAY[<t>], {'r': <t>} FROM t"),
+            ("SELECT id FROM t ORDER BY t.* DESC", "SELECT id FROM t ORDER BY <t> DESC"),
+            ("SELECT rank() OVER (PARTITION BY a, t.* ORDER BY t.*) FROM t", "SELECT rank() OVER (PARTITION BY a, <t> ORDER BY <t>) FROM t"),
+            ("SELECT CASE WHEN a THEN t.* ELSE t.* END FROM t WHERE t.* IN (SELECT u FROM u)", "SELECT CASE WHEN a THEN <t> ELSE <t> END FROM t WHERE <t> IN (SELECT u FROM u)"),
+            ("MERGE INTO t USING s ON t.a = s.a WHEN MATCHED AND t.* IS DISTINCT FROM s.* THEN DELETE", "MERGE INTO t USING s ON t.a = s.a WHEN MATCHED AND <t> IS DISTINCT FROM <s> THEN DELETE"),
+        ] {
+            let written = super::starred(sql).unwrap();
+            assert_eq!(super::NAMED.replace_all(&written, "<$1>"), want, "{sql}");
+            assert!(crate::parsed::read(&written).is_ok(), "{written}");
+        }
+        for sql in [
+            "SELECT t.* FROM t", "SELECT DISTINCT t.*, u.* FROM t, u", "SELECT DISTINCT ON (a) t.* FROM t", "SELECT (t.*) FROM t", "SELECT (SELECT t.* FROM t)", "SELECT a IN (SELECT t.* FROM t) FROM u",
+            "SELECT count(t.*), count(DISTINCT t.*) FROM t", "SELECT t.* EXCLUDE (a), COLUMNS(t.*) FROM t", "DELETE FROM t USING u WHERE t.a = u.a RETURNING t.*, u.*", "SELECT t.* LIKE 'a%' FROM t",
+            "SELECT * FROM t GROUP BY t.*", "SELECT a.b * 2, (a.b) * (3), 't.* = 1', count(*) FROM a -- t.* = u.*", "SELECT (s).*, (f(x)).* FROM t", "SELECT row(t.*) FROM t", "INSERT INTO t VALUES (t.*)",
+        ] {
+            assert_eq!(super::starred(sql).unwrap(), sql);
+        }
+        assert_eq!(super::as_said(format!("to_json(\"t{0}\") = \"a\".\"My \"\"T{0}\"", super::STAR)), "to_json(t.*) = \"a\".\"My \"\"T\".*");
     }
 
     #[tokio::test]

@@ -719,6 +719,7 @@ mod passes {
                 (Phase::Refuse, "pattern.refused"),
                 (Phase::Refuse, "create.toast"),
                 (Phase::Text, "whole_table.select"),
+                (Phase::Text, "whole_rows.starred"), // (`t.*` where a value stands: its row)
                 (Phase::Text, "friendly.text"),
                 (Phase::Wants, "dotted_keys.quoted"), // (a look of the front's own: a key of a JSON column or a STRUCT's field read by a dot)
                 (Phase::Wants, "collations.named"), // (a tree pass's look: COLLATE, taken, noticed or refused by its name)

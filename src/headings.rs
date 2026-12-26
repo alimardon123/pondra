@@ -444,7 +444,7 @@ fn unnamed(sql: &str) -> Option<String> {
         if let SelectItem::ExprWithAlias { expr, alias } = item {
             let numbered = |k: &str| k.is_empty() || k.strip_prefix('_').is_some_and(|k| k.bytes().all(|b| b.is_ascii_digit()));
             let given = |name: String| alias.quote_style == Some('"') && alias.value.strip_prefix(&name).is_some_and(numbered);
-            if given(crate::text::print(expr)) || given(crate::pg_names::colname(expr)) {
+            if given(text_of(expr)) || given(crate::pg_names::colname(expr)) {
                 *item = SelectItem::UnnamedExpr(expr.clone());
             }
         }
@@ -506,11 +506,14 @@ fn heading(item: &SelectItem) -> Heading {
     match item {
         SelectItem::ExprWithAlias { .. } => Heading::Plan,
         SelectItem::UnnamedExpr(e) if of_columns(e) => Heading::Spread,
-        SelectItem::UnnamedExpr(e) if unnests(e) => Heading::Unnest(crate::text::print(e)),
-        SelectItem::UnnamedExpr(e) => column(e).map_or_else(|| Heading::Text(crate::text::print(e)), Heading::Column),
+        SelectItem::UnnamedExpr(e) if unnests(e) => Heading::Unnest(text_of(e)),
+        SelectItem::UnnamedExpr(e) => column(e).map_or_else(|| Heading::Text(text_of(e)), Heading::Column),
         _ => Heading::Spread,
     }
 }
+
+/// The text of `e` as the statement has it.
+fn text_of(e: &Expr) -> String { crate::whole_rows::as_said(crate::text::print(e)) }
 
 /// The function that a front's text writes for another language's generator (Spark's `explode`, `sparksql/generate.rs`), which a
 /// later pass writes as its columns, each with its name (`col`; `pos`, `col`).
@@ -529,7 +532,7 @@ pub(crate) fn called(f: &datafusion::sql::sqlparser::ast::Function, name: &str) 
 /// The name of the column that `e` is, or of the field of one, or of the measure (`MEASURE(revenue)`); a cast of it has its name.
 fn column(e: &Expr) -> Option<String> {
     if let Some(name) = crate::text::column_of(e) {
-        return Some(ident(name));
+        return Some(crate::whole_rows::name_of(name));
     }
     match e {
         Expr::CompoundFieldAccess { access_chain, .. } => match access_chain.last() {

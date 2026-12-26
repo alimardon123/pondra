@@ -89,7 +89,7 @@ pub(crate) fn colname(e: &Expr) -> String {
 /// (`(SELECT * FROM t)`'s first column), so `of` gives up on the statement.
 fn figure(e: &Expr) -> (String, u8) {
     match e {
-        Expr::Identifier(i) => (ident(i), 2),
+        Expr::Identifier(i) => (crate::whole_rows::name_of(i), 2),
         Expr::CompoundIdentifier(p) => (p.last().map(ident).unwrap_or_default(), 2),
         // (`(t).f` and `t[1].f`: the last field's name; `x[1]` is x's)
         Expr::CompoundFieldAccess { root, access_chain } => match access_chain.iter().rev().find_map(field) {
