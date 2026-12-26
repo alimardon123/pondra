@@ -244,6 +244,24 @@ SELECT o.id, (SELECT c.up AS id FROM oh_b c WHERE c.id = o.b)::text FROM oh_o o 
 4 NULL
 5 NULL
 
+query II
+SELECT o.id, (SELECT (SELECT g.id FROM oh_b g WHERE g.id = c.up) FROM oh_b c WHERE c.id = o.b ORDER BY c.id DESC LIMIT 1) FROM oh_o o ORDER BY 1
+----
+1 2
+2 NULL
+3 1
+4 NULL
+5 NULL
+
+query II
+SELECT o.id, (SELECT * FROM (SELECT c.up FROM oh_b c WHERE c.id = o.b) AS q(id)) FROM oh_o o ORDER BY 1
+----
+1 2
+2 NULL
+3 1
+4 NULL
+5 NULL
+
 statement error 42702
 SELECT q.id FROM (SELECT o.id, (SELECT (SELECT g.id FROM oh_b g WHERE g.id = c.up) FROM oh_b c WHERE c.id = o.b) FROM oh_o o) q
 
