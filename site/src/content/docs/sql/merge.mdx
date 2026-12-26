@@ -106,8 +106,8 @@ USING source [AS s] ON condition | USING (column, …)
   UPDATE SET column = value [, …] | UPDATE SET * | UPDATE BY NAME | UPDATE BY POSITION
   | DELETE | DO NOTHING]
 [WHEN NOT MATCHED [AND condition] THEN
-  INSERT [(column, …)] VALUES (value, …) | INSERT * | INSERT BY NAME | INSERT BY POSITION
-  | DO NOTHING]
+  INSERT [(column, …)] VALUES (value, …) | INSERT *
+  | INSERT BY NAME | INSERT BY POSITION | DO NOTHING]
 [WHEN NOT MATCHED BY SOURCE [AND condition] THEN
   UPDATE SET column = value [, …] | DELETE | DO NOTHING]
 [RETURNING item, …];

@@ -1076,7 +1076,10 @@ UPDATE users SET plan = 'pro' WHERE name = 'ed' RETURNING *;
 
 -- Delete ed, and return the id and plan
 DELETE FROM users WHERE name = 'ed' RETURNING id, plan;
-MERGE INTO users AS t USING (VALUES (1, 'gold'), (7, 'free')) AS s(id, plan) ON t.id = s.id
+
+-- Set two users' plans, and return what was done with each
+MERGE INTO users AS t
+USING (VALUES (1, 'gold'), (7, 'free')) AS s(id, plan) ON t.id = s.id
 WHEN MATCHED THEN UPDATE SET plan = s.plan
 WHEN NOT MATCHED THEN INSERT (id, plan) VALUES (s.id, s.plan)
 RETURNING merge_action(), t.id, t.name, s.plan;
