@@ -19,7 +19,10 @@ DataFusion's [`datafusion-spark`](https://crates.io/crates/datafusion-spark)), s
 SQL keeps its words:
 
 ```sql
-SELECT format_string('%s x %d', 'tea', 3) AS said, pmod(-7, 3) AS m, parse_url('https://example.com/a?q=1', 'HOST') AS host;
+-- Format a string, the modulo, and a host from a URL
+SELECT format_string('%s x %d', 'tea', 3) AS said,
+  pmod(-7, 3) AS m,
+  parse_url('https://example.com/a?q=1', 'HOST') AS host;
 ```
 
 ```text
@@ -113,7 +116,11 @@ A query in Spark's grammar, `spark_sql('…')`, calls Spark's where it says the 
 name:
 
 ```sql
-SELECT floor(2.5) AS pondra, spark_floor(2.5) AS spark, s.* FROM spark_sql('SELECT floor(-2.5) AS f, substring("Spark SQL", -3) AS s') s;
+-- Floor and substring, from Pondra and from Spark's SQL
+SELECT floor(2.5) AS pondra,
+  spark_floor(2.5) AS spark,
+  s.*
+FROM spark_sql('SELECT floor(-2.5) AS f, substring("Spark SQL", -3) AS s') s;
 ```
 
 ```text
@@ -127,8 +134,13 @@ To make the plain names Spark's for a whole session, make Spark SQL its language
 of the week counts Sunday as 1, not 0:
 
 ```sql
+-- Switch this session to Spark's rules
 SET language = 'spark';
-SELECT floor(2.5) AS f, substring('Spark SQL', -3) AS tail, extract(dow FROM DATE '2020-01-05') AS sunday;
+
+-- Spark's floor, substring and day of the week
+SELECT floor(2.5) AS f,
+  substring('Spark SQL', -3) AS tail,
+  extract(dow FROM DATE '2020-01-05') AS sunday;
 ```
 
 `spark_sql_text('…'[, zone])` gives the Pondra SQL that statements in Spark's grammar run as, Pondra's own statements
@@ -177,10 +189,20 @@ a value as text. An array's positions count from 0, as `->` and Postgres's `json
 1, as Postgres's arrays and DuckDB's lists do.
 
 ```sql
+-- Tickets, with a JSON document and a list of tags
 CREATE TABLE tickets (id BIGINT, doc JSONB, tags VARCHAR[]);
-INSERT INTO tickets VALUES (1, '{"customer": {"name": "ann"}, "items": [{"sku": "A1"}, {"sku": "B7"}]}', ['urgent', 'web']);
 
-SELECT doc.customer.name, doc['items'][1]['sku'], doc.items[0] ->> 'sku' AS first_sku, tags[1] AS first_tag
+INSERT INTO tickets VALUES (
+  1,
+  '{"customer": {"name": "ann"}, "items": [{"sku": "A1"}, {"sku": "B7"}]}',
+  ['urgent', 'web']
+);
+
+-- A field of the document, the second sku, and the first tag
+SELECT doc.customer.name,
+  doc['items'][1]['sku'],
+  doc.items[0] ->> 'sku' AS first_sku,
+  tags[1] AS first_tag
 FROM tickets;
 ```
 
@@ -204,12 +226,17 @@ and `jsonb` values, and text that holds JSON, and the `jsonb` ones answer as `js
 `jsonb_typeof` and `jsonb_array_length` say what a document holds:
 
 ```sql
+-- Carts, with a JSON document each
 CREATE TABLE carts (id BIGINT, doc JSONB);
+
 INSERT INTO carts VALUES
   (1, '{"items": [{"sku": "A1", "qty": 2}, {"sku": "B7", "qty": 1}]}'),
   (2, '{"items": []}');
 
-SELECT id, jsonb_typeof(doc -> 'items') AS kind, jsonb_array_length(doc -> 'items') AS count
+-- The kind of items, and how many there are
+SELECT id,
+  jsonb_typeof(doc -> 'items') AS kind,
+  jsonb_array_length(doc -> 'items') AS count
 FROM carts;
 ```
 
@@ -217,6 +244,7 @@ FROM carts;
 each element, none for an empty array:
 
 ```sql
+-- One row per item in each cart
 SELECT id, jsonb_array_elements(doc -> 'items') AS item
 FROM carts;
 ```
@@ -224,8 +252,11 @@ FROM carts;
 `jsonb_to_recordset` gives one row per object. Name the columns and their types after the alias:
 
 ```sql
+-- Rows from a JSON list, with a sku and a qty
 SELECT *
-FROM jsonb_to_recordset('[{"sku": "A1", "qty": 2}, {"sku": "B7"}]') AS line(sku TEXT, qty INT);
+FROM jsonb_to_recordset(
+  '[{"sku": "A1", "qty": 2}, {"sku": "B7"}]'
+) AS line(sku TEXT, qty INT);
 ```
 
 A call in a `FROM` clause works over literals, as the last example does, and over a column of the same
@@ -233,6 +264,7 @@ query, as Postgres takes it. It makes its rows for each row of the query, with `
 a comma:
 
 ```sql
+-- Each cart's items, one row each
 SELECT carts.id, item.value
 FROM carts
 CROSS JOIN LATERAL jsonb_array_elements(carts.doc -> 'items') AS item;
@@ -263,15 +295,18 @@ The functions below read the same documents. Each takes the document, then a pat
 | `json_union_to_text(v)` | the JSON text of a value from `json_get` or `json_from_scalar`: a string keeps its quotes |
 
 ```sql
+-- Events, with a JSON payload each
 CREATE TABLE events (id BIGINT, payload VARCHAR);
+
 INSERT INTO events VALUES
   (1, '{"user": {"name": "ann"}, "amount": 4.5, "tags": ["a", "b"]}'),
   (2, '{"user": {"name": "bo"}, "amount": 2.0, "tags": []}');
 
+-- Some fields, for the events with a user
 SELECT id,
-       json_get_str(payload, 'user', 'name') AS name,
-       payload ->> 'amount' AS amount,
-       json_length(payload, 'tags') AS tags
+  json_get_str(payload, 'user', 'name') AS name,
+  payload ->> 'amount' AS amount,
+  json_length(payload, 'tags') AS tags
 FROM events
 WHERE json_contains(payload, 'user')
 ORDER BY id;
@@ -286,16 +321,22 @@ id  name  amount  tags
 Operators read the same kind of document. Each row here is one order:
 
 ```sql
+-- Orders, with a JSON document each
 CREATE TABLE orders (id BIGINT, doc JSON);
+
 INSERT INTO orders VALUES
-  (1, '{"customer": {"name": "ann"}, "items": [{"sku": "tea", "qty": 2}], "note": null}'),
+  (
+    1,
+    '{"customer": {"name": "ann"}, "items": [{"sku": "tea", "qty": 2}], "note": null}'
+  ),
   (2, '{"customer": {"name": "bo"}, "items": [], "note": "rush"}');
 
+-- The customer, and the first item's sku and qty
 SELECT id,
-       doc -> 'customer' AS customer,
-       doc -> 'customer' ->> 'name' AS name,
-       doc -> 'items' -> 0 -> 'sku' AS first_sku,
-       doc #>> '{items,0,qty}' AS first_qty
+  doc -> 'customer' AS customer,
+  doc -> 'customer' ->> 'name' AS name,
+  doc -> 'items' -> 0 -> 'sku' AS first_sku,
+  doc #>> '{items,0,qty}' AS first_qty
 FROM orders
 WHERE doc ->> 'note' IS DISTINCT FROM 'nothing'
 ORDER BY id;
@@ -308,10 +349,12 @@ id  customer          name  first_sku  first_qty
 ```
 
 ```sql
-SELECT id, doc @> '{"customer": {"name": "bo"}}' AS is_bo,
-       doc ? 'note' AS has_note,
-       doc ?| ARRAY['sku', 'items'] AS has_one,
-       doc ?& ARRAY['customer', 'note'] AS has_both
+-- Containment, key tests and key lists, for each order
+SELECT id,
+  doc @> '{"customer": {"name": "bo"}}' AS is_bo,
+  doc ? 'note' AS has_note,
+  doc ?| ARRAY['sku', 'items'] AS has_one,
+  doc ?& ARRAY['customer', 'note'] AS has_both
 FROM orders
 ORDER BY id;
 ```
@@ -334,10 +377,11 @@ id
 The same answers by their Postgres names:
 
 ```sql
+-- The same tests, written as functions
 SELECT jsonb_contains(doc, '{"customer": {"name": "bo"}}') AS is_bo,
-       jsonb_exists_all(doc, ARRAY['customer', 'note']) AS has_both,
-       json_object_field(doc, 'customer') AS customer,
-       jsonb_array_element(doc -> 'items', 0) AS first_item
+  jsonb_exists_all(doc, ARRAY['customer', 'note']) AS has_both,
+  json_object_field(doc, 'customer') AS customer,
+  jsonb_array_element(doc -> 'items', 0) AS first_item
 FROM orders
 ORDER BY id;
 ```
@@ -365,10 +409,11 @@ A text that isn't JSON gives `NULL` from `->`, `->>`, `#>` and `#>>` where they 
 number, text or boolean:
 
 ```sql
+-- Parts of each event, as JSON text
 SELECT id,
-       json_union_to_text(json_get(payload, 'user')) AS user_json,
-       json_union_to_text(json_from_scalar(CAST(4.5 AS DOUBLE))) AS amount_json,
-       json_union_to_text(json_from_scalar('tea')) AS name_json
+  json_union_to_text(json_get(payload, 'user')) AS user_json,
+  json_union_to_text(json_from_scalar(CAST(4.5 AS DOUBLE))) AS amount_json,
+  json_union_to_text(json_from_scalar('tea')) AS name_json
 FROM events
 ORDER BY id;
 ```
@@ -402,12 +447,16 @@ every column is NULL (`ON true`, or a condition on none of its columns) reads NU
 an object of NULLs.
 
 ```sql
+-- People, one of them with no document
 CREATE TABLE people (id BIGINT, name VARCHAR, doc JSON);
+
 INSERT INTO people VALUES
   (1, 'ann', '{"tags": ["a", "b"]}'),
   (2, 'bo', NULL);
 
-SELECT json_agg(t ORDER BY t.id) FROM (SELECT id, name FROM people) t;
+-- All the people as one JSON list
+SELECT json_agg(t ORDER BY t.id)
+FROM (SELECT id, name FROM people) t;
 ```
 
 ```text
@@ -418,8 +467,12 @@ SELECT json_agg(t ORDER BY t.id) FROM (SELECT id, name FROM people) t;
 `json_build_object` nests a JSON column's document, and `coalesce` gives an empty array for no rows:
 
 ```sql
-SELECT json_build_object('id', id, 'doc', doc) AS row FROM people ORDER BY id;
+-- Each person as a JSON object
+SELECT json_build_object('id', id, 'doc', doc) AS row
+FROM people
+ORDER BY id;
 
+-- An object with the people over id 10, or an empty list
 SELECT json_build_object('items', coalesce(json_agg(t), '[]')) AS answer
 FROM (SELECT id, name FROM people WHERE id > 10) t;
 ```
@@ -457,15 +510,23 @@ A path is a text array such as `'{plan,tier}'`, or `ARRAY['plan', 'tier']`. A st
 or a position in an array, where a negative position counts from the end.
 
 ```sql
+-- Profiles, with a JSON document each
 CREATE TABLE profiles (id BIGINT, doc JSONB);
+
 INSERT INTO profiles VALUES
   (1, '{"name": "ann", "tags": ["a", "b"], "plan": {"tier": "free", "seats": null}}'),
   (2, '{"name": "bo", "tags": [], "plan": null}');
 
+-- Ann's plan tier becomes pro
 UPDATE profiles SET doc = jsonb_set(doc, '{plan,tier}', '"pro"') WHERE id = 1;
+
+-- Every profile gets a seen flag
 UPDATE profiles SET doc = doc || '{"seen": true}';
 
-SELECT id, doc FROM profiles ORDER BY id;
+-- The profiles after the updates
+SELECT id, doc
+FROM profiles
+ORDER BY id;
 ```
 
 ```text
@@ -478,10 +539,14 @@ Keys come out in the order `jsonb` keeps them: shorter keys first, then by their
 and a path, and drop the nulls:
 
 ```sql
+-- Remove ann's tags, and the seats of her plan
 UPDATE profiles SET doc = doc - 'tags' WHERE id = 1;
 UPDATE profiles SET doc = doc #- '{plan,seats}' WHERE id = 1;
 
-SELECT id, jsonb_strip_nulls(doc) AS without_nulls FROM profiles ORDER BY id;
+-- The profiles, without the null values
+SELECT id, jsonb_strip_nulls(doc) AS without_nulls
+FROM profiles
+ORDER BY id;
 ```
 
 ```text
@@ -493,9 +558,12 @@ id  without_nulls
 The same functions on a document written in the query:
 
 ```sql
+-- Insert, remove and delete parts of JSON, as text
 SELECT jsonb_insert('{"tags": ["a", "b"]}', '{tags,1}', '"x"', true)::text AS inserted,
-       jsonb_delete_path('{"plan": {"tier": "free", "seats": 2}}', '{plan,seats}')::text AS removed,
-       jsonb_delete('{"a": 1, "b": 2}', 'b')::text AS deleted;
+  jsonb_delete_path(
+    '{"plan": {"tier": "free", "seats": 2}}', '{plan,seats}'
+  )::text AS removed,
+  jsonb_delete('{"a": 1, "b": 2}', 'b')::text AS deleted;
 ```
 
 ```text
@@ -506,7 +574,10 @@ inserted                   removed                       deleted
 `jsonb_pretty` writes a document one member to a line, indented by four spaces:
 
 ```sql
-SELECT jsonb_pretty(doc) AS indented FROM profiles WHERE id = 2;
+-- Profile 2, indented
+SELECT jsonb_pretty(doc) AS indented
+FROM profiles
+WHERE id = 2;
 ```
 
 ```text
@@ -548,14 +619,19 @@ another order.
 An array literal, `[1.0, 0.0, 0.0]`, is a vector, so "most like this" is an `ORDER BY`:
 
 ```sql
+-- Documents, with a vector each
 CREATE TABLE docs (id BIGINT, title VARCHAR, v REAL[]);
+
 INSERT INTO docs VALUES
   (1, 'tea', [1.0, 0.0, 0.0]),
   (2, 'cake', [0.0, 1.0, 0.0]),
   (3, 'coffee', [0.9, 0.1, 0.0]);
 
+-- The two titles nearest to the vector of tea
 SELECT title, cosine_similarity(v, [1.0, 0.0, 0.0]) AS score
-FROM docs ORDER BY score DESC LIMIT 2;
+FROM docs
+ORDER BY score DESC
+LIMIT 2;
 ```
 
 ```text
@@ -567,6 +643,7 @@ coffee  0.9938837341719244
 `array_dot_product` and `list_dot_product` are the same function as `dot_product`:
 
 ```sql
+-- The dot product of two vectors
 SELECT array_dot_product([1.0, 2.0, 3.0], [4.0, 5.0, 6.0]) AS dot;
 ```
 
@@ -595,7 +672,10 @@ A session is a Postgres connection, or a client that sends an `x-pondra-session`
 connection that called `nextval`:
 
 ```sql
+-- A sequence that counts from 100 in steps of 10
 CREATE SEQUENCE ticket_no START 100 INCREMENT 10;
+
+-- The next number
 SELECT nextval('ticket_no') AS n;
 ```
 
@@ -606,7 +686,11 @@ n
 
 ```python
 import pondra
+
+# Connect to the node on this machine
 db = pondra.connect("http://localhost:8080")
+
+# The next number, then the current one
 print(db.sql("SELECT nextval('ticket_no') AS n").rows())
 print(db.sql("SELECT currval('ticket_no') AS c").rows())
 ```
@@ -619,6 +703,7 @@ print(db.sql("SELECT currval('ticket_no') AS c").rows())
 `setval` moves the sequence. The next `nextval` after this one is 510, because the increment is 10:
 
 ```sql
+-- Set the sequence to 500
 SELECT setval('ticket_no', 500) AS value;
 ```
 
@@ -628,6 +713,7 @@ value
 ```
 
 ```sql
+-- The next number after 500
 SELECT nextval('ticket_no') AS n;
 ```
 
@@ -659,7 +745,11 @@ tries one again after a `429`, a `5xx` or a lost connection. A row whose call st
 [`/metrics`](/pondra/reference/http/) counts the requests answered, failed and tried again.
 
 ```sql norun
-SELECT id, ai_complete('Summarize in five words: ' || body) AS summary FROM tickets;
+-- Summarize each ticket, with an AI call
+SELECT id, ai_complete('Summarize in five words: ' || body) AS summary
+FROM tickets;
+
+-- Embed the tickets that have no vector yet
 UPDATE tickets SET v = ai_embed(body) WHERE v IS NULL;
 ```
 
@@ -688,7 +778,10 @@ curl -s -X PUT http://localhost:8080/files/docs/hello.txt --data-binary 'hello w
 ```
 
 ```sql
-SELECT path, size, byte_length(file_read(path)) AS bytes, decode(file_read(path)) AS text
+-- The files, with their size and text
+SELECT path, size,
+  byte_length(file_read(path)) AS bytes,
+  decode(file_read(path)) AS text
 FROM files('docs/');
 ```
 
@@ -717,7 +810,9 @@ and `BLOB` are the same type). These functions take it:
 | `CAST(b AS VARCHAR)` | `\x` and the bytes in hex, as Postgres writes them, which `CAST(… AS BYTEA)` reads back |
 
 ```sql
-SELECT md5(file_read(path)) AS md5, encode(sha256(file_read(path)), 'hex') AS sha256
+-- Checksums of each file
+SELECT md5(file_read(path)) AS md5,
+  encode(sha256(file_read(path)), 'hex') AS sha256
 FROM files('files/docs/');
 ```
 
@@ -727,7 +822,9 @@ md5                               sha256
 ```
 
 ```sql
-SELECT decode(substr(file_read(path), 1, 5)) AS word, byte_length(substring(file_read(path) FROM 7)) AS rest
+-- The first five bytes, and the length of the rest
+SELECT decode(substr(file_read(path), 1, 5)) AS word,
+  byte_length(substring(file_read(path) FROM 7)) AS rest
 FROM files('files/docs/');
 ```
 
@@ -760,10 +857,11 @@ These answer as Postgres 16 answers them, NULLs, refusals and error codes includ
 | Intervals | `make_interval(days => 5, hours => 2)` (its parts by name or in order, 0 where left out), `justify_hours`, `justify_days`, `justify_interval`, `avg`, `sum`, and `*`, `/` and `-` of an interval |
 
 ```sql
+-- A match, a formatted price, a replaced array and an interval
 SELECT regexp_substr('order A12, order B7', '[A-Z][0-9]+', 1, 2) AS code,
-       to_char(1234567.891, 'FM9,999,990.00') AS price,
-       array_replace(ARRAY[1, 2, 5, 2], 2, 9) AS replaced,
-       CAST(justify_hours(INTERVAL '27 hours') AS VARCHAR) AS waited;
+  to_char(1234567.891, 'FM9,999,990.00') AS price,
+  array_replace(ARRAY[1, 2, 5, 2], 2, 9) AS replaced,
+  CAST(justify_hours(INTERVAL '27 hours') AS VARCHAR) AS waited;
 ```
 
 ```text
@@ -780,9 +878,12 @@ and `$` match at each line. A pattern can't look ahead or refer back (`(?=…)`,
 `uuid_extract_timestamp(id)` reads that time back. pgcrypto's `digest` and `hmac` answer without an extension:
 
 ```sql
+-- A random id, and a time-sorted one
 SELECT gen_random_uuid() AS id, uuidv7() AS sorted_id;
+
+-- A digest and a signature of a text
 SELECT encode(digest('order 7', 'sha256'), 'hex') AS digest,
-       encode(hmac('order 7', 'my key', 'sha256'), 'hex') AS signature;
+  encode(hmac('order 7', 'my key', 'sha256'), 'hex') AS signature;
 ```
 
 ## Dates and times
@@ -794,6 +895,7 @@ with no zone, as DataFusion, Spark and DuckDB's `strptime` do. `to_timestamp_sec
 that names a zone, the answer is UTC's time of day:
 
 ```sql
+-- A time with +02:00, read as UTC
 SELECT to_timestamp('2020-09-08T13:42:29+02:00') AS ts;
 ```
 
@@ -806,9 +908,18 @@ A `TIMESTAMPTZ` column, and `now()`, are still `TIMESTAMPTZ`, an instant in UTC.
 column with `to_timestamp(…)` works:
 
 ```sql
+-- Pings, with a time zone each
 CREATE TABLE pings (id BIGINT, at TIMESTAMPTZ);
-INSERT INTO pings VALUES (1, '2020-09-08 09:00:00+00'), (2, '2020-09-08 13:00:00+02');
-SELECT id FROM pings WHERE at < to_timestamp('2020-09-08T12:00:00+02:00') ORDER BY id;
+
+INSERT INTO pings VALUES
+  (1, '2020-09-08 09:00:00+00'),
+  (2, '2020-09-08 13:00:00+02');
+
+-- The pings before 12:00 at +02:00
+SELECT id
+FROM pings
+WHERE at < to_timestamp('2020-09-08T12:00:00+02:00')
+ORDER BY id;
 ```
 
 ```text
@@ -880,8 +991,18 @@ printf 'id,name\n1,tea\n2,cake\n' > sales.csv
 
 ```python
 import pondra
+
+# Connect to the scratch database
 db = pondra.connect("scratch")
-print(db.sql("SELECT * FROM read_csv('sales.csv', header => true) ORDER BY id").rows())
+
+# Read the CSV file, sorted by id
+print(db.sql("""
+    SELECT *
+    FROM read_csv('sales.csv', header => true)
+    ORDER BY id
+""").rows())
+
+# Close the connection
 db.close()
 ```
 
@@ -892,8 +1013,17 @@ db.close()
 A file with a comment line and its own delimiter, read with the columns and types you name:
 
 ```bash
+# A CSV file with a comment line and semicolons
 printf '# exported by the till\nid;name\n1;tea\n2;cake\n' > till.csv
-pondra sql --dir scratch "SELECT * FROM read_csv('till.csv', delim => ';', comment => '#', columns => {'id': 'BIGINT', 'name': 'VARCHAR'})"
+
+# Read it with the delimiter and the comment set
+pondra sql --dir scratch "
+  SELECT *
+  FROM read_csv('till.csv',
+    delim => ';',
+    comment => '#',
+    columns => {'id': 'BIGINT', 'name': 'VARCHAR'})
+"
 ```
 
 ```text
@@ -927,9 +1057,16 @@ which you can find in `pondra.runs` (see [system columns](/pondra/sql/system-tab
 list. As a statement, `START CALL p(args)` does the same.
 
 ```sql
+-- A table that a procedure writes a row to
 CREATE TABLE stamps (n BIGINT);
+
+-- A procedure that adds one row to stamps
 CREATE PROCEDURE stamp() LANGUAGE sql AS $$ INSERT INTO stamps VALUES (1); $$;
+
+-- Start the procedure as a run, and get its run id
 SELECT pondra.start('stamp') AS run_id;
+
+-- The same, started as a statement
 START CALL stamp();
 ```
 
@@ -944,6 +1081,7 @@ digits from one run to the next. Sums of integers and decimals, and `sum(DISTINC
 DataFusion's own.
 
 ```sql
+-- Sum three tenths, as doubles
 SELECT sum(CAST(x AS DOUBLE)) AS total FROM (VALUES (0.1), (0.2), (0.3)) AS t(x);
 ```
 
@@ -955,6 +1093,7 @@ total
 Added up one pair at a time, the same three numbers give a different last digit:
 
 ```sql
+-- Added one by one, the total is not exact
 SELECT CAST(0.1 AS DOUBLE) + CAST(0.2 AS DOUBLE) + CAST(0.3 AS DOUBLE) AS added_up;
 ```
 
@@ -977,6 +1116,7 @@ import pyarrow as pa
 import pyarrow.flight as fl
 import pondra
 
+# A Flight server that upper-cases each text it gets
 class Shout(fl.FlightServerBase):
     def do_exchange(self, context, descriptor, reader, writer):
         column = reader.read_all().column(0).to_pylist()
@@ -984,12 +1124,23 @@ class Shout(fl.FlightServerBase):
         writer.begin(answer.schema)
         writer.write_table(answer)
 
+# Start it in the background, on any free port
 server = Shout("grpc://127.0.0.1:0")   # port 0: any free port
 threading.Thread(target=server.serve, daemon=True).start()
 
-body = {"flight": f"http://127.0.0.1:{server.port}", "args": ["Utf8"], "returns": "Utf8"}
-urllib.request.urlopen(urllib.request.Request("http://localhost:8080/functions/shout", data=json.dumps(body).encode(), method="POST"))
+# Register shout as a function that calls the server
+body = {
+    "flight": f"http://127.0.0.1:{server.port}",
+    "args": ["Utf8"],
+    "returns": "Utf8",
+}
+urllib.request.urlopen(urllib.request.Request(
+    "http://localhost:8080/functions/shout",
+    data=json.dumps(body).encode(),
+    method="POST",
+))
 
+# Connect, then call shout
 db = pondra.connect("http://localhost:8080")
 print(db.sql("SELECT shout('tea') AS s").rows())
 ```
@@ -1019,10 +1170,17 @@ description and an example too. A few others are read as part of the SQL itself,
 | The session and the rest | `alias`, `constant_or_null`, `current_database`, `current_role`, `current_schema`, `getvariable` |
 
 ```sql
-SELECT arg_max(item, price) AS dearest, count_if(price > 2) AS over_two, geomean(price) AS mean
+-- Aggregates over a small table of prices
+SELECT arg_max(item, price) AS dearest,
+  count_if(price > 2) AS over_two,
+  geomean(price) AS mean
 FROM (VALUES ('tea', 2.0), ('cake', 8.0)) t(item, price);
-SELECT list_transform([1, 2, 3], x -> x * 10) AS tens, monthname(DATE '2026-12-24') AS month,
-       time_bucket(INTERVAL '1 hour', TIMESTAMP '2026-12-24 10:42:00') AS hour, strftime(DATE '2026-12-24', '%d/%m') AS day;
+
+-- Lambdas, month names, time buckets and dates
+SELECT list_transform([1, 2, 3], x -> x * 10) AS tens,
+  monthname(DATE '2026-12-24') AS month,
+  time_bucket(INTERVAL '1 hour', TIMESTAMP '2026-12-24 10:42:00') AS hour,
+  strftime(DATE '2026-12-24', '%d/%m') AS day;
 ```
 
 DuckDB's bit strings, `VARIANT` and spatial functions, `enum_range` and its kin, `hash`, `union_value` and `pg_size_pretty` aren't here:

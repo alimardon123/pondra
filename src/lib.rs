@@ -208,6 +208,7 @@ mod unnest_rows; // (a volatile item beside an unnest drawn for each row it make
 mod set_all;
 mod checked;
 mod decimal_sums;
+mod bound; // (a statement's parameters put into its plan)
 mod undecided; // (an AND's and an OR's parts, each worked out on the rows the others leave)
 mod optimize;
 mod or_ranges;
@@ -234,6 +235,7 @@ mod zones;
 mod similar_to;
 mod pg_regex; // (Postgres's regex escapes the regex crate refuses, as its patterns and SIMILAR TO's)
 mod held;
+mod keys_once; // (the side of a semi join hands each key on about once)
 mod keys_below;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (as `narrow`: the scan it asks is the lake's)
 mod kept_keys;

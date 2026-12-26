@@ -1,0 +1,26 @@
+---
+// What Pondra weighs beside Spark and Flink. The numbers are concepts/performance.mdx's, "Small on disk and in memory".
+const { title } = Astro.props as { title: string };
+const charts = [
+  { name: 'Memory when idle', unit: 'MB', rows: [['Pondra', 44], ['Spark', 538], ['Flink', 585]] },
+  { name: 'From start to the first answer', unit: 's', rows: [['Pondra', 0.03], ['Spark', 6.8], ['Flink', 6.1]] },
+] as { name: string; unit: string; rows: [string, number][] }[];
+---
+
+<section class="light">
+  <div>
+    <h2>{title}</h2>
+    <slot />
+  </div>
+  <div>
+    {charts.map(({ name, unit, rows }) => {
+      const most = Math.max(...rows.map(([, n]) => n));
+      return (
+        <>
+          <h3>{name}</h3>
+          <dl>{rows.map(([who, n]) => <div><dt>{who}</dt><dd><i style={`width: ${Math.max((n / most) * 100, 0.8)}%`} /><span>{n} {unit}</span></dd></div>)}</dl>
+        </>
+      );
+    })}
+  </div>
+</section>
