@@ -372,6 +372,43 @@ lake |     false |           |
 A branch of a protected database isn't protected: `CREATE DATABASE dev CLONE prod` gives dev a database
 whose objects change as dev's own, and prod keeps its protection.
 
+## Approval before an apply
+
+A protected database can also wait for an approval. Its owner turns it on once:
+
+```sql
+ALTER DATABASE prod SET (approval = true);
+```
+
+From then on an apply on prod doesn't run at once. It makes the plan, keeps it, and answers with the plan's id and
+its steps, and nothing changes. The plan is kept with its files, under the id it has now. Someone who holds APPROVE
+on prod accepts it, and the apply runs:
+
+```sql
+GRANT APPROVE ON DATABASE prod TO leads;      -- by an admin; APPROVE reads no rows
+CALL approve('3f9c2a7b1e4d8c05', note => 'checked the orders change');
+CALL apply(plan => '3f9c2a7b1e4d8c05');       -- the caller also needs APPLY
+```
+
+The same is `POST /approve {"plan": id, "note": "…"}` and then `POST /apply {"plan": id}`. The plan that runs is
+the one that was kept, with its files and its values as they were. A plan's id covers all of it: a changed file,
+`$value`, test or secret makes a new plan, and needs a new approval. An approval is spent by the apply it starts.
+If that apply fails, the next plan waits for an approval of its own, and the answer says so.
+
+- Whoever makes a plan can't approve it when `(self_approval = false)` is set on the database.
+- A superuser without APPROVE is refused, as an admin is on a protected database without APPLY. Whoever runs the
+  nodes and an open lake approve as they apply.
+- `approval` turns `protected` on too, so lifting `protected` first is refused. `protected` alone needs no approval.
+- On a protected database an apply needs a commit: a tree with changes that aren't in one is refused. An emergency
+  apply (`kind = "emergency"` with a reason, from whoever runs the nodes) runs without an approval and is recorded
+  with its reason. Any other use of that kind is refused.
+- `pondra.plans` lists each kept plan, who made it, its steps and who approved it, and `pondra.applies` names the
+  plan, the kind, the tag, the change and the approver of each apply.
+
+Turning approval on for the first time moves the lake to format 40. Upgrade every node before you do it: a node from
+before reads the protection without its approval and would let an unapproved plan through. A lake that never turns
+it on keeps its format.
+
 ## Continuous integration
 
 `pondra ci init` sets up CI for the project in one command. It writes `.github/workflows/pondra.yml`,

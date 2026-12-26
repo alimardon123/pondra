@@ -296,6 +296,7 @@ a superuser can make more. If its password is lost, stop the node and run
 | `GRANT SELECT ON t TO r WHERE condition` | some of a table's rows ([below](#a-grants-rows)) |
 | `GRANT USAGE ON SECRET s TO r` | queries may read the URLs its scope covers (below) |
 | `GRANT CLONE ON DATABASE d TO r`, `GRANT APPLY ON DATABASE d TO r` | make [branches](/pondra/guides/environments/#branches-and-environments-on-a-team) of it; [apply a project](/pondra/guides/projects/#protected-production) to it when it is protected |
+| `GRANT APPROVE ON DATABASE d TO r` | accept a plan that waits for an approval on it (ADR-135), and read no rows; it is not APPLY: whoever approves a plan need not be whoever applies it ([approval](/pondra/guides/projects/#approval-before-an-apply)) |
 | `GRANT r TO u`, `REVOKE r FROM u`, `REVOKE … FROM r` | roles held, and grants taken back |
 | `GRANT … TO public` | every user |
 | `CREATE TOKEN t FOR USER u [EXPIRES IN '90 days']`, `DROP TOKEN t FOR u` | a token for a script or a service, shown once |
