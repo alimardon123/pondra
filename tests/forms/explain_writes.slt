@@ -1,0 +1,106 @@
+# EXPLAIN of a statement that writes: the plan of the query whose rows it takes, and nothing written
+statement ok
+CREATE TABLE ew (id INTEGER PRIMARY KEY, v INTEGER, w VARCHAR DEFAULT 'd')
+
+statement ok
+CREATE TABLE ews (id INTEGER, v INTEGER)
+
+statement ok
+INSERT INTO ew VALUES (1, 10, 'a'), (2, 20, 'b')
+
+statement ok
+INSERT INTO ews VALUES (2, 200), (3, 300)
+
+statement ok
+EXPLAIN INSERT INTO ew VALUES (3, 30, DEFAULT)
+
+statement ok
+EXPLAIN INSERT INTO ew (id, v) SELECT * FROM ews ON CONFLICT (id) DO UPDATE SET v = excluded.v
+
+statement ok
+EXPLAIN INSERT INTO ew BY NAME SELECT id, v FROM ews
+
+statement ok
+EXPLAIN INSERT INTO ew SELECT id FROM ews RETURNING id
+
+statement ok
+EXPLAIN WITH s AS (SELECT * FROM ews) INSERT INTO ew (v, id) SELECT v, id FROM s
+
+statement ok
+EXPLAIN UPDATE ew SET v = v + 1, w = DEFAULT WHERE id = 1
+
+statement ok
+EXPLAIN UPDATE ew AS e SET (v, w) = (SELECT s.v, 'x' FROM ews s WHERE s.id = e.id) RETURNING *
+
+statement ok
+EXPLAIN UPDATE ew SET v = s.v FROM ews s WHERE s.id = ew.id
+
+statement ok
+EXPLAIN VERBOSE DELETE FROM ew WHERE v > 10
+
+statement ok
+EXPLAIN DELETE FROM ew USING ews s WHERE s.id = ew.id RETURNING ew.id
+
+statement ok
+EXPLAIN MERGE INTO ew USING ews s ON s.id = ew.id WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)
+
+statement ok
+EXPLAIN MERGE INTO ew USING ews s USING (id) WHEN MATCHED AND s.v > 5 THEN DELETE WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v = 0
+
+statement ok
+EXPLAIN CREATE TABLE ew2 AS SELECT * FROM ew
+
+# nothing of them was run
+query IIT
+SELECT * FROM ew ORDER BY id
+----
+1 10 a
+2 20 b
+
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_name = 'ew2'
+----
+0
+
+# a write that would be refused is refused here by its table, its columns and its width; and one that would have to run
+statement error 42P01
+EXPLAIN INSERT INTO nosuch VALUES (1)
+
+statement error 42703
+EXPLAIN INSERT INTO ew (id, nosuch) VALUES (1, 2)
+
+statement error 42601
+EXPLAIN INSERT INTO ew (id, v) SELECT *, 1 FROM ews
+
+statement error 42601
+EXPLAIN INSERT INTO ew SELECT *, 1, 2 FROM ews
+
+statement error 42P01
+EXPLAIN UPDATE nosuch SET v = 1
+
+statement error 42703
+EXPLAIN UPDATE ew SET nosuch = 1
+
+statement error 42601
+EXPLAIN UPDATE ew SET v = 1, v = 2
+
+statement error 42703
+EXPLAIN DELETE FROM ew WHERE nosuch = 1
+
+statement error 0A000
+EXPLAIN DELETE FROM ew WHERE id = 1 LIMIT 1
+
+statement error 42703
+EXPLAIN MERGE INTO ew USING ews s ON s.id = ew.nosuch WHEN MATCHED THEN DELETE
+
+statement error 0A000
+EXPLAIN ANALYZE UPDATE ew SET v = 1
+
+statement error 0A000
+EXPLAIN ANALYZE CREATE TABLE ew2 AS SELECT 1 AS a
+
+query IIT
+SELECT * FROM ew ORDER BY id
+----
+1 10 a
+2 20 b
