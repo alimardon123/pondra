@@ -23028,7 +23028,7 @@ def round7():
 
 def waits():
     """ADR-067 (transactions that wait): READ COMMITTED is the default, and a write locks the rows it
-    changes on the leader until its transaction ends. Checked: SHOW says what runs, and SERIALIZABLE is
+    changes on the leader until its transaction ends, whatever its table is (ADR-173). Checked: SHOW says what runs, and SERIALIZABLE is
     refused by name; a write waits for another transaction's keyed row and append row, and writers
     queued for one row are served first come, first served; a READ COMMITTED statement reads a commit
     made after BEGIN, a REPEATABLE READ one doesn't; two transactions each waiting for the other's row:
@@ -23154,6 +23154,33 @@ def waits():
     waiting = th.is_alive()
     c1.execute("COMMIT"); th.join(30); c2.execute("COMMIT")
     checks["an append row: the same wait, by its _row_id, and the balance left: 1000 + 5 + 5"] = waiting and w["code"] == "ok" and bal(4) == 1010
+
+    # A held row is waited for whatever its table is, in a transaction and outside one, through the leader and a follower (ADR-173):
+    # one with a UNIQUE, one with no key. The holder read it FOR UPDATE and writes what it worked out from that; the other's change
+    # comes after it, so neither is lost. All at once, a table each; a change under a lock_timeout is 55P03.
+    held_rows = {}
+    def beside(made, door, port, inside):
+        t, a, b = f"held_{len(made)}_{door}_{int(inside)}", pg(), pg(port)
+        a.execute(f"CREATE TABLE {t} ({made})"); a.execute(f"INSERT INTO {t} VALUES (1, 'a', 100), (2, 'b', 100)")
+        a.execute("BEGIN")
+        v = a.execute(f"SELECT v FROM {t} WHERE id = 1 FOR UPDATE").fetchone()[0]
+        b.execute("SET lock_timeout = '200ms'"); timed = code(b, f"UPDATE {t} SET v = v - 50 WHERE id = 1"); b.execute("SET lock_timeout = 0")
+        free = code(b, f"UPDATE {t} SET v = v + 1 WHERE id = 2")
+        if inside:
+            b.execute("BEGIN")
+        th, w = in_thread(b, f"UPDATE {t} SET v = v - 50 WHERE id = 1")
+        time.sleep(0.5)
+        waiting = th.is_alive()
+        a.execute(f"UPDATE {t} SET v = {v - 10} WHERE id = 1"); ends = [code(a, "COMMIT")]
+        th.join(30)
+        ends += [code(b, "COMMIT")] if inside else []
+        held_rows[(made, door, inside)] = (timed, free, waiting, w.get("code"), set(ends), [r[0] for r in a.execute(f"SELECT v FROM {t} ORDER BY id").fetchall()])
+    ths = [threading.Thread(target=beside, args=(made, door, port, inside)) for made in ("id BIGINT PRIMARY KEY, u TEXT UNIQUE, v BIGINT", "id BIGINT, u TEXT UNIQUE, v BIGINT", "id BIGINT, u TEXT, v BIGINT")
+           for door, port in (("leader", pga), ("follower", pgb)) for inside in (False, True)]
+    [t.start() for t in ths]; [t.join(60) for t in ths]
+    info["held_rows"] = {" / ".join(map(str, k)): str(v) for k, v in held_rows.items()}
+    checks["a row held FOR UPDATE is waited for whatever its table is (a UNIQUE, no key), by an UPDATE in a transaction and outside one, on the leader and a follower: no update is lost, another row's goes in at once, and lock_timeout is 55P03"] = \
+        len(held_rows) == 12 and all(v == ("55P03", "ok", True, "ok", {"ok"}, [40, 101]) for v in held_rows.values())
 
     # What a statement reads: READ COMMITTED reads what committed after BEGIN; REPEATABLE READ doesn't.
     c1.execute("BEGIN")
@@ -23392,11 +23419,31 @@ def waits():
     c1.execute("COMMIT")
     checks["SELECT … FOR UPDATE NOWAIT: a row another transaction holds is refused at once (55P03)"] = nowait == "55P03" and nowait_secs < 1
 
-    c2.execute("BEGIN")
-    skip_in = code(c2, "SELECT balance FROM accounts WHERE id = 19 FOR UPDATE SKIP LOCKED")
-    c2.execute("ROLLBACK")
-    skip_out = code(c2, "SELECT balance FROM accounts WHERE id = 19 FOR UPDATE SKIP LOCKED")
-    checks["SKIP LOCKED is refused by name (0A000), in a transaction and outside one"] = skip_in == "0A000" and skip_out == "0A000"
+    # SKIP LOCKED (ADR-166, invariant 646): the leader and a follower pass over a row held on the leader, and of six workers on
+    # the two nodes each job goes to one, by the statement a job queue sends.
+    c1.execute("BEGIN"); c1.execute("SELECT balance FROM accounts WHERE id = 18 FOR UPDATE")
+    skips = "SELECT id FROM accounts WHERE id IN (18, 19) ORDER BY id FOR UPDATE SKIP LOCKED"
+    passed_over = [c.execute(skips).fetchall() for c in (c2, pg(pgb))]
+    c1.execute("ROLLBACK")
+    checks["SELECT … FOR UPDATE SKIP LOCKED passes over a row another transaction holds, on the leader and through a follower"] = passed_over == [[(19,)]] * 2
+    q("CREATE TABLE queued (id BIGINT PRIMARY KEY, state TEXT DEFAULT 'new', tries INT DEFAULT 0)")
+    q("INSERT INTO queued (id) SELECT value FROM range(1, 121)")
+    took = []
+
+    def works(port):
+        c = pg(port)
+        while got := c.execute("WITH next AS MATERIALIZED (SELECT id FROM queued WHERE state = %s ORDER BY id LIMIT 4 FOR UPDATE SKIP LOCKED) "
+                               "UPDATE queued AS j SET state = 'on', tries = j.tries + 1 FROM next WHERE j.id = next.id RETURNING j.id", ("new",)).fetchall():
+            took.extend(r[0] for r in got)
+    crew = [threading.Thread(target=works, args=(port,)) for port in (pga, pgb) * 3]
+    for th in crew:
+        th.start()
+    for th in crew:
+        th.join()
+    left = q("SELECT state, tries, count(*) AS n FROM queued GROUP BY state, tries")
+    info["jobs taken"], info["jobs left"] = len(took), left
+    checks["a queue's workers on both nodes take each of 120 jobs once (WITH … FOR UPDATE SKIP LOCKED, then UPDATE … RETURNING)"] = \
+        sorted(took) == list(range(1, 121)) and left == [{"state": "on", "tries": 1, "n": 120}]
 
     # Shared advisory locks and LISTEN/NOTIFY are Postgres's, not built here yet: a migration tool sends them first, so each is refused
     # by name (0A000, with the feature's words in the message), in a transaction of its own and outside one.
@@ -23441,7 +23488,7 @@ def waits():
     checks["FOR NO KEY UPDATE and FOR KEY SHARE take the same lock here (exclusive, unlike Postgres's shared key lock): a NOWAIT of either is 55P03"] = no_key == "55P03" and key_share == "55P03"
 
     refused_shapes = []
-    for stmt in ("SELECT a.balance FROM accounts a JOIN prices p ON true WHERE a.id = 24 FOR UPDATE",
+    for stmt in ("SELECT a.balance FROM accounts a JOIN prices p ON true WHERE a.id = 24 GROUP BY a.balance FOR UPDATE",
                  "SELECT count(*) FROM accounts WHERE id = 24 GROUP BY id FOR UPDATE",
                  "SELECT DISTINCT balance FROM accounts WHERE id = 24 FOR UPDATE"):
         c2.execute("BEGIN")
@@ -23452,7 +23499,7 @@ def waits():
     sub_shape = code(c2, "SELECT balance FROM accounts WHERE id IN (SELECT id FROM accounts WHERE id = 24) FOR UPDATE")
     c2.execute("ROLLBACK")
     info["refused_shapes"] = refused_shapes + [sub_shape]
-    checks["SELECT … FOR UPDATE over a join, GROUP BY or DISTINCT is refused by name (0A000); a WHERE subquery runs"] = refused_shapes == ["0A000"] * 3 and sub_shape == "ok"
+    checks["SELECT … FOR UPDATE over a GROUP BY or DISTINCT is refused by name (0A000); a WHERE subquery runs"] = refused_shapes == ["0A000"] * 3 and sub_shape == "ok"
 
     orm = psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake")  # (not autocommit: psycopg opens each transaction)
     before25 = bal(25)

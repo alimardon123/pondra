@@ -22252,6 +22252,347 @@ mod tests {
         .await
     }
 
+    /// Workers that take their next jobs at once, each as a job queue on Postgres does (invariant 646): every job is taken once, by
+    /// one of them, its state is what it was as it was taken, and none waits for another: over a keyed table and one without a
+    /// key, by an UPDATE from a WITH, a DELETE by a subquery, and a SELECT in a transaction with a write of each row after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn workers_take_each_job_once_and_wait_for_none() {
+        async {
+            let (app, marks) = lake_app_from(1_000_000).await;
+            const JOBS: usize = 60;
+            for (key, takes) in [
+                ("BIGINT PRIMARY KEY", "WITH next AS (SELECT id FROM q WHERE state = 'new' ORDER BY priority, id LIMIT 3 FOR UPDATE SKIP LOCKED) UPDATE q SET state = 'on', tries = tries + 1 FROM next WHERE q.id = next.id RETURNING q.id"),
+                ("BIGINT", "UPDATE q SET state = 'on', tries = tries + 1 WHERE id IN (SELECT id FROM q WHERE state = 'new' ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 2) RETURNING id"),
+                ("BIGINT PRIMARY KEY", "DELETE FROM q WHERE id = (SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id"),
+                ("BIGINT", "SELECT id FROM q WHERE state = 'new' ORDER BY priority, id LIMIT 2 FOR NO KEY UPDATE SKIP LOCKED"),
+            ] {
+                let ask = |session: String, sql: String| {
+                    let app = &app;
+                    async move { in_session_rows(app, &session, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+                };
+                ask("a".into(), format!("CREATE TABLE q (id {key}, priority INT, state TEXT DEFAULT 'new', tries INT DEFAULT 0)")).await;
+                ask("a".into(), format!("INSERT INTO q (id, priority) SELECT i, i % 3 FROM generate_series(1, {JOBS}) AS s (i)")).await;
+                let worker = |w: usize| {
+                    async move {
+                        let (me, mut took) = (format!("w{w}"), vec![]);
+                        loop {
+                            let selects = takes.starts_with("SELECT");
+                            if selects {
+                                ask(me.clone(), "BEGIN".into()).await;
+                            }
+                            let ids: Vec<usize> = ask(me.clone(), takes.into()).await.lines().filter_map(|id| id.parse().ok()).collect();
+                            if selects {
+                                for id in &ids {
+                                    ask(me.clone(), format!("UPDATE q SET state = 'on', tries = tries + 1 WHERE id = {id}")).await;
+                                }
+                                ask(me.clone(), "COMMIT".into()).await;
+                            }
+                            if ids.is_empty() {
+                                return took;
+                            }
+                            took.extend(ids);
+                        }
+                    }
+                };
+                // (one holds the first job all along, and no worker waits for it: they take the others)
+                ask("holds".into(), "BEGIN".into()).await;
+                assert_eq!(ask("holds".into(), "SELECT id FROM q ORDER BY priority, id LIMIT 1 FOR UPDATE".into()).await, "3", "{takes}");
+                let mut took: Vec<usize> = futures::future::join_all((0..6).map(worker)).await.concat();
+                took.sort();
+                let others: Vec<usize> = (1..=JOBS).filter(|i| *i != 3).collect();
+                assert_eq!(took, others, "{takes}");
+                ask("holds".into(), "ROLLBACK".into()).await;
+                assert_eq!(worker(9).await, vec![3], "{takes}: free again");
+                let left = ask("a".into(), "SELECT state, tries, count(*) FROM q GROUP BY state, tries".into()).await;
+                assert_eq!(left, if takes.starts_with("DELETE") { String::new() } else { format!("on 1 {JOBS}") }, "{takes}");
+                ask("a".into(), "DROP TABLE q".into()).await;
+            }
+            marks.abort();
+        }
+        .await
+    }
+
+    /// What a read that passes over held rows answers beside another transaction (ADR-166): the next free rows, however many are
+    /// held before them, its OFFSET's rows locked too and left out, its own rows as its own, and a row that another commit
+    /// changed as it is now, or not at all; REPEATABLE READ refuses one (40001).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_read_that_passes_over_held_rows_answers_the_next_free_ones() {
+        async {
+            let (app, marks) = lake_app_from(1_000_000).await;
+            for key in ["BIGINT PRIMARY KEY", "BIGINT"] {
+                let ask = |session: &'static str, sql: &'static str| {
+                    let app = &app;
+                    async move { in_session_rows(app, session, sql).await.map(|r| r.replace('\n', ", ")).unwrap_or_else(|e| crate::codes::of(&e).to_string()) }
+                };
+                in_session_rows(&app, "a", &format!("CREATE TABLE q (id {key}, v INT)")).await.unwrap();
+                ask("a", "INSERT INTO q SELECT i, i FROM generate_series(1, 400) AS s (i)").await;
+                ask("a", "BEGIN").await;
+                assert_eq!(ask("a", "SELECT count(*) FROM (SELECT id FROM q ORDER BY id LIMIT 200 FOR UPDATE) AS x").await, "200", "{key}");
+                let next = "SELECT id FROM q ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED";
+                assert_eq!(ask("b", next).await, "201, 202", "{key}: past 200 held ones");
+                assert_eq!(ask("a", next).await, "1, 2", "{key}: its own aren't passed over");
+                ask("b", "BEGIN").await;
+                assert_eq!(ask("b", "SELECT id FROM q ORDER BY id LIMIT 1 OFFSET 2 FOR UPDATE SKIP LOCKED").await, "203", "{key}");
+                assert_eq!(ask("c", next).await, "204, 205", "{key}: the OFFSET's are locked too");
+                assert_eq!(ask("c", "SELECT id FROM q WHERE id IN (1, 201, 399) ORDER BY id DESC FOR UPDATE SKIP LOCKED").await, "399", "{key}: no LIMIT");
+                assert_eq!(ask("c", "SELECT v FROM q WHERE id = 7 FOR UPDATE SKIP LOCKED").await, "", "{key}: one key, held");
+                assert_eq!(ask("c", "SELECT v FROM q WHERE id = 300 FOR UPDATE SKIP LOCKED").await, "300", "{key}: one key, free");
+                assert_eq!(ask("c", "SELECT id FROM q ORDER BY id LIMIT 0 FOR UPDATE SKIP LOCKED").await, "", "{key}");
+                assert_eq!(ask("c", "SELECT id FROM q ORDER BY id LIMIT -1 FOR UPDATE SKIP LOCKED").await, "2201W", "{key}");
+                assert_eq!(ask("c", "SELECT id FROM q ORDER BY id OFFSET -1 FOR UPDATE SKIP LOCKED").await, "2201X", "{key}");
+                assert_eq!(ask("c", "SELECT x.id FROM q AS x JOIN q AS y ON x.id = y.id FOR UPDATE SKIP LOCKED").await, "0A000", "{key}: never answered with held rows in it");
+                ask("b", "ROLLBACK").await;
+                // (changed by a commit since the statement's transaction began: as it is now, and gone where it no longer matches)
+                ask("c", "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+                ask("c", "SELECT count(*) FROM q").await;
+                ask("a", "UPDATE q SET v = v + 1000 WHERE id <= 2").await;
+                ask("a", "COMMIT").await;
+                assert_eq!(ask("b", "SELECT id, v FROM q WHERE v > 1 ORDER BY v LIMIT 1 FOR UPDATE SKIP LOCKED").await, "3 3", "{key}");
+                assert_eq!(ask("b", "SELECT id, v FROM q WHERE v > 1000 ORDER BY v FOR UPDATE SKIP LOCKED").await, "1 1001, 2 1002", "{key}");
+                assert_eq!(ask("c", next).await, "40001", "{key}: changed since its snapshot");
+                ask("c", "ROLLBACK").await;
+                // (a lock taken in a WITH or a subquery is kept to its transaction's end, and a lone statement's to its own)
+                ask("a", "BEGIN").await;
+                assert_eq!(ask("a", "WITH l (k) AS (SELECT id FROM q ORDER BY id LIMIT 1 FOR UPDATE) SELECT k + 1 FROM l").await, "2", "{key}");
+                assert_eq!(ask("b", next).await, "2, 3", "{key}");
+                assert_eq!(ask("b", "UPDATE q SET v = 0 WHERE id = (SELECT id FROM q ORDER BY id LIMIT 1 FOR UPDATE NOWAIT)").await, "55P03", "{key}");
+                ask("a", "ROLLBACK").await;
+                assert_eq!(ask("b", "UPDATE q SET v = 0 WHERE id = (SELECT id FROM q ORDER BY id LIMIT 1 FOR UPDATE NOWAIT) RETURNING id, v").await, "1 0", "{key}");
+                assert_eq!(ask("b", next).await, "1, 2", "{key}");
+                ask("a", "DROP TABLE q").await;
+            }
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A locking read of a join locks the rows of each table it joins, or of those its `OF` names, as an ORM's
+    /// `select_for_update` sends it; and reads them as they are under the locks. A table with a key, and one without.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_joins_rows_are_locked_table_by_table() {
+        async {
+            let (app, marks) = lake_app_from(1_000_000).await;
+            for key in ["BIGINT PRIMARY KEY", "BIGINT"] {
+                let ask = |session: &'static str, sql: &'static str| {
+                    let app = &app;
+                    async move { in_session_rows(app, session, sql).await.map(|r| r.replace('\n', ", ")).unwrap_or_else(|e| crate::codes::of(&e).to_string()) }
+                };
+                for sql in [
+                    format!("CREATE TABLE c (id {key}, name TEXT)"),
+                    format!("CREATE TABLE o (id {key}, c BIGINT, v INT)"),
+                    "INSERT INTO c VALUES (1, 'a'), (2, 'b'), (3, 'c')".into(),
+                    "INSERT INTO o VALUES (10, 1, 0), (11, 1, 0), (12, 2, 0), (13, NULL, 0)".into(),
+                    "CREATE SCHEMA IF NOT EXISTS s".into(),
+                    format!("CREATE TABLE s.c (id {key}, name TEXT)"),
+                    "INSERT INTO s.c VALUES (2, 'y'), (3, 'z')".into(),
+                ] {
+                    in_session_rows(&app, "a", &sql).await.unwrap();
+                }
+                let held = |table: &'static str, id: i64| {
+                    let app = &app;
+                    async move {
+                        let one = format!("SELECT id FROM {table} WHERE id = {id} FOR UPDATE NOWAIT");
+                        in_session_rows(app, "b", &one).await.is_err_and(|e| crate::codes::of(&e) == "55P03")
+                    }
+                };
+                // (each table's rows, and no other's)
+                ask("a", "BEGIN").await;
+                assert_eq!(ask("a", "SELECT o.id, c.name FROM o JOIN c ON o.c = c.id WHERE o.id = 10 FOR UPDATE").await, "10 a", "{key}");
+                assert_eq!([held("o", 10).await, held("c", 1).await, held("o", 11).await, held("c", 2).await], [true, true, false, false], "{key}");
+                assert_eq!(ask("b", "SELECT o.id FROM o JOIN c ON o.c = c.id ORDER BY 1 FOR UPDATE NOWAIT").await, "55P03", "{key}");
+                assert_eq!(ask("b", "SELECT o.id FROM o JOIN c ON o.c = c.id ORDER BY 1 LIMIT 2 FOR UPDATE OF o SKIP LOCKED").await, "11, 12", "{key}");
+                ask("a", "ROLLBACK").await;
+                // (those OF names, on either side of an outer join; what isn't there has no row to lock)
+                ask("a", "BEGIN").await;
+                assert_eq!(ask("a", "SELECT x.id, y.name FROM o AS x LEFT JOIN c AS y ON x.c = y.id WHERE x.id > 11 ORDER BY 1 FOR UPDATE OF x").await, "12 b, 13 ", "{key}");
+                assert_eq!([held("o", 12).await, held("o", 13).await, held("c", 2).await, held("o", 11).await], [true, true, false, false], "{key}");
+                assert_eq!(ask("a", "SELECT c.id, o.id FROM c LEFT JOIN o ON o.c = c.id WHERE c.id > 1 ORDER BY 1 FOR UPDATE").await, "2 12, 3 ", "{key}");
+                assert_eq!([held("c", 2).await, held("c", 3).await, held("c", 1).await], [true, true, false], "{key}");
+                ask("a", "ROLLBACK").await;
+                // (one table under two names)
+                ask("a", "BEGIN").await;
+                assert_eq!(ask("a", "SELECT x.id, y.id FROM o AS x JOIN o AS y ON x.c = y.c AND x.id < y.id FOR UPDATE").await, "10 11", "{key}");
+                assert_eq!([held("o", 10).await, held("o", 11).await, held("o", 12).await], [true, true, false], "{key}");
+                ask("a", "ROLLBACK").await;
+                // (two schemas' tables of one name)
+                for (of, locked) in [("", [true, true]), ("OF c", [true, false]), ("OF c SKIP LOCKED", [true, false])] {
+                    ask("a", "BEGIN").await;
+                    let twins = format!("SELECT s.c.name, public.c.name FROM s.c JOIN c ON s.c.id = public.c.id + 1 WHERE s.c.id = 3 FOR UPDATE {of}");
+                    assert_eq!(in_session_rows(&app, "a", &twins).await.unwrap(), "z b", "{key} {of}");
+                    assert_eq!([held("s.c", 3).await, held("c", 2).await, held("s.c", 2).await, held("c", 3).await], [locked[0], locked[1], false, false], "{key} {of}");
+                    ask("a", "ROLLBACK").await;
+                }
+                // (it waits for a row of either, and reads what its holder committed)
+                ask("a", "BEGIN").await;
+                ask("a", "UPDATE c SET name = 'A' WHERE id = 1").await;
+                let waits = ask("b", "SELECT o.id, c.name FROM o JOIN c ON o.c = c.id WHERE o.id = 11 FOR UPDATE");
+                let ends = async {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    ask("a", "COMMIT").await
+                };
+                assert_eq!(tokio::join!(waits, ends).0, "11 A", "{key}");
+                // (and a change a transaction's snapshot doesn't hold is refused)
+                ask("b", "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+                ask("b", "SELECT count(*) FROM o").await;
+                ask("a", "UPDATE c SET name = 'z' WHERE id = 2").await;
+                assert_eq!(ask("b", "SELECT o.id FROM o JOIN c ON o.c = c.id WHERE o.id = 12 FOR UPDATE").await, "40001", "{key}");
+                ask("b", "ROLLBACK").await;
+                for t in ["o", "c", "s.c"] {
+                    in_session_rows(&app, "a", &format!("DROP TABLE {t}")).await.unwrap();
+                }
+            }
+            marks.abort();
+        }
+        .await
+    }
+
+    /// Two writers that give one new value to a UNIQUE wait for each other, as Postgres's do: the second is refused at its statement once
+    /// the first commits, and goes on where that rolls back. A value a committed row has is refused at once, even one that another
+    /// transaction asked for before and was refused (ADR-174, invariant 650).
+    #[tokio::test]
+    async fn two_that_give_a_unique_one_new_value_wait_for_each_other() {
+        async {
+            let (app, marks) = lake_app_from(1_000_000).await;
+            let app = &app;
+            // (what a write says: "ok", or its SQLSTATE)
+            let ask = |session: &'static str, sql: &'static str| async move { in_session_rows(app, session, sql).await.map_or_else(|e| crate::codes::of(&e), |_| "ok") };
+            for made in ["id BIGINT PRIMARY KEY, u TEXT, v BIGINT, UNIQUE (u)", "id BIGINT, u TEXT UNIQUE, v BIGINT", "id BIGINT PRIMARY KEY, v BIGINT, u TEXT, UNIQUE (v, u)"] {
+                in_session_rows(app, "a", &format!("CREATE TABLE t ({made})")).await.unwrap();
+                // (what gives the value; how it ends; the one that waits, and its answer; the rows with it then)
+                for (first, end, second, answer, then) in [
+                    ("INSERT INTO t (id, u, v) VALUES (5, 'n', 0)", "COMMIT", "INSERT INTO t (id, u, v) VALUES (6, 'n', 0)", "23505", "5 0"),
+                    ("INSERT INTO t (id, u, v) VALUES (5, 'n', 0)", "ROLLBACK", "INSERT INTO t (id, u, v) VALUES (6, 'n', 0)", "ok", "6 0"),
+                    ("UPDATE t SET u = 'n' WHERE id = 1", "COMMIT", "UPDATE t SET u = 'n' WHERE id = 2", "23505", "1 0"),
+                    ("UPDATE t SET u = 'n' WHERE id = 1", "ROLLBACK", "INSERT INTO t (id, u, v) SELECT 6, 'n', 0", "ok", "6 0"),
+                    ("INSERT INTO t (id, u, v) VALUES (5, 'n', 0)", "COMMIT", "INSERT INTO t (id, u, v) VALUES (6, 'n', 0) ON CONFLICT DO NOTHING", "ok", "5 0"),
+                    ("INSERT INTO t (id, u, v) VALUES (5, 'n', 0)", "ROLLBACK", "INSERT INTO t (id, u, v) VALUES (6, 'n', 0) ON CONFLICT DO NOTHING", "ok", "6 0"),
+                    ("INSERT INTO t (id, u, v) VALUES (5, 'n', 0)", "COMMIT", "MERGE INTO t USING (SELECT 6 AS id, 'n' AS u) s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, u, v) VALUES (s.id, s.u, 0)", "23505", "5 0"),
+                ] {
+                    for inside in [false, true] {
+                        let what = format!("{made}: {first}, {end}, {second}, inside {inside}");
+                        ask("a", "DELETE FROM t").await;
+                        assert_eq!(ask("a", "INSERT INTO t (id, u, v) VALUES (1, 'a', 0), (2, 'b', 0)").await, "ok", "{what}");
+                        ask("a", "BEGIN").await;
+                        assert_eq!(ask("a", first).await, "ok", "{what}");
+                        // (another value goes in meanwhile, and so does a NULL: it is no other's)
+                        assert_eq!(ask("c", "INSERT INTO t (id, u, v) VALUES (8, 'm', 0), (9, NULL, 0)").await, "ok", "{what}");
+                        ask("c", "SET lock_timeout = '40ms'").await;
+                        assert_eq!(ask("c", second).await, "55P03", "{what}");
+                        let began = crate::clock::Instant::now();
+                        let waits = async {
+                            if inside {
+                                ask("b", "BEGIN").await;
+                            }
+                            let out = (ask("b", second).await, began.elapsed());
+                            if inside {
+                                ask("b", "COMMIT").await;
+                            }
+                            out
+                        };
+                        let ends = async {
+                            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                            in_session_rows(app, "a", end).await.unwrap();
+                        };
+                        let ((said, took), ()) = tokio::join!(waits, ends);
+                        assert!(took.as_millis() >= 80 && said == answer, "{what}: after {took:?}, {said}");
+                        assert_eq!(in_session_rows(app, "a", "SELECT id, v FROM t WHERE u = 'n'").await.unwrap(), then, "{what}");
+                    }
+                }
+                // (each asks for a value that is there, takes the refusal back and goes on, as get_or_create does, the two in turns: none waits)
+                ask("a", "DELETE FROM t").await;
+                ask("a", "INSERT INTO t (id, u, v) VALUES (1, 'a', 0), (2, 'b', 0)").await;
+                for s in ["a", "b"] {
+                    ask(s, "SET lock_timeout = '40ms'").await;
+                    ask(s, "BEGIN").await;
+                    ask(s, "SAVEPOINT p").await;
+                }
+                for (s, sql) in [("a", "INSERT INTO t (id, u, v) VALUES (11, 'a', 0)"), ("b", "INSERT INTO t (id, u, v) VALUES (12, 'b', 0)"), ("a", "INSERT INTO t (id, u, v) VALUES (13, 'b', 0)"), ("b", "INSERT INTO t (id, u, v) VALUES (14, 'a', 0)")] {
+                    assert_eq!((ask(s, sql).await, ask(s, "ROLLBACK TO p").await), ("23505", "ok"), "{made}: {s}, {sql}");
+                }
+                assert_eq!(ask("c", "INSERT INTO t (id, u, v) VALUES (15, 'a', 0)").await, "23505", "{made}: outside a transaction");
+                for sql in ["COMMIT", "SET lock_timeout = 0"] {
+                    ask("a", sql).await;
+                    ask("b", sql).await;
+                }
+                ask("a", "DROP TABLE t").await;
+            }
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A row that a transaction changed or locked is waited for by any other write of it, whatever its table is: one with a UNIQUE, one
+    /// without a key, both; from a transaction and from outside one. The writer works its change out again on what was committed, so none is
+    /// lost and none refused (ADR-173, invariant 649).
+    #[tokio::test]
+    async fn a_held_row_is_waited_for_whatever_its_table_is() {
+        async {
+            let (app, marks) = lake_app_from(1_000_000).await;
+            let app = &app;
+            let ask = |session: &'static str, sql: &'static str| async move { in_session_rows(app, session, sql).await.map(|r| r.replace('\n', ", ")).unwrap_or_else(|e| crate::codes::of(&e).to_string()) };
+            for made in ["id BIGINT PRIMARY KEY, u TEXT UNIQUE, v BIGINT", "id BIGINT, u TEXT UNIQUE, v BIGINT", "id BIGINT, u TEXT, v BIGINT", "id BIGINT PRIMARY KEY, u TEXT, v BIGINT"] {
+                in_session_rows(app, "a", &format!("CREATE TABLE t ({made})")).await.unwrap();
+                ask("a", "INSERT INTO t VALUES (1, 'a', 0), (2, 'b', 0), (3, 'c', 0)").await;
+                // (what holds it; how it ends; the change that waits; the row then)
+                for (hold, end, change, then) in [
+                    ("UPDATE t SET v = v + 1 WHERE id = 1", "COMMIT", "UPDATE t SET v = v + 10 WHERE id = 1", "1 a 11"),
+                    ("UPDATE t SET v = v + 1 WHERE id = 1", "ROLLBACK", "UPDATE t SET v = v + 10 WHERE id = 1", "1 a 10"),
+                    ("UPDATE t SET v = v + 1 WHERE id = 1", "COMMIT", "UPDATE t SET v = v + 10 WHERE u = 'a'", "1 a 11"),
+                    ("UPDATE t SET u = 'z' WHERE id = 1", "COMMIT", "UPDATE t SET v = v + 10 WHERE u = 'a'", "1 z 0"),
+                    ("SELECT v FROM t WHERE id = 1 FOR UPDATE", "COMMIT", "UPDATE t SET v = v + 10 WHERE id < 3", "1 a 10"),
+                    ("UPDATE t SET v = v + 1 WHERE id = 1", "COMMIT", "MERGE INTO t USING (SELECT 1 AS id) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = t.v + 10", "1 a 11"),
+                    ("UPDATE t SET v = v + 1 WHERE id = 1", "COMMIT", "DELETE FROM t WHERE id = 1 AND v = 0", "1 a 1"),
+                ] {
+                    for inside in [false, true] {
+                        ask("a", "UPDATE t SET u = 'a', v = 0 WHERE id = 1").await;
+                        ask("a", "BEGIN").await;
+                        ask("a", hold).await;
+                        // (another row's change goes in meanwhile, and one that may not wait is refused)
+                        assert_eq!(ask("c", "UPDATE t SET v = v + 1 WHERE id = 3 RETURNING id").await, "3", "{made}: {hold}");
+                        ask("c", "SET lock_timeout = '50ms'").await;
+                        assert_eq!(ask("c", change).await, "55P03", "{made}: {hold}, {change}");
+                        let began = crate::clock::Instant::now();
+                        let waits = async {
+                            if inside {
+                                ask("b", "BEGIN").await;
+                            }
+                            let out = in_session_rows(app, "b", change).await;
+                            let took = began.elapsed();
+                            if inside {
+                                in_session_rows(app, "b", "COMMIT").await.unwrap();
+                            }
+                            out.unwrap_or_else(|e| panic!("{made}: {hold}, {change}: {e:#}"));
+                            took
+                        };
+                        let ends = async {
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            in_session_rows(app, "a", end).await.unwrap();
+                        };
+                        let (took, ()) = tokio::join!(waits, ends);
+                        assert!(took.as_millis() >= 100, "{made}: {hold}, {change}: it waited {took:?}");
+                        assert_eq!(ask("a", "SELECT id, u, v FROM t WHERE id = 1").await, then, "{made}: {hold}, {end}, {change}, inside {inside}");
+                    }
+                }
+                // (counters of many writers at once, in transactions and not)
+                ask("a", "UPDATE t SET v = 0").await;
+                let writers = (0..6).map(|w| async move {
+                    let s = ["w0", "w1", "w2", "w3", "w4", "w5"][w];
+                    for _ in 0..4 {
+                        let sql = if w % 2 == 0 { vec!["UPDATE t SET v = v + 1 WHERE id = 2"] } else { vec!["BEGIN", "UPDATE t SET v = v + 1 WHERE id = 2", "COMMIT"] };
+                        for sql in sql {
+                            in_session_rows(app, s, sql).await.unwrap_or_else(|e| panic!("{made}: {s}, {sql}: {e:#}"));
+                        }
+                    }
+                });
+                futures::future::join_all(writers).await;
+                assert_eq!(ask("a", "SELECT v FROM t WHERE id = 2").await, "24", "{made}");
+                ask("a", "DROP TABLE t").await;
+            }
+            marks.abort();
+        }
+        .await
+    }
+
     /// A write whose locks waited for longer than the log is kept works its rows out again, at the commit they were granted at
     /// (invariant 554): what the log forgot meanwhile may have changed them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

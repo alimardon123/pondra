@@ -3042,8 +3042,8 @@ mod tests {
             wire.sql(sql).await;
         }
         for (sql, answer) in [
-            ("SELECT t.v + o.w FROM t JOIN o ON t.id = o.id FOR UPDATE", "15"),
-            ("SELECT t.v + o.w FROM t JOIN o ON t.id = o.id FOR UPDATE OF t NOWAIT", "15"),
+            ("SELECT s.v + o.w FROM (SELECT * FROM t) AS s JOIN o ON s.id = o.id FOR UPDATE", "15"),
+            ("SELECT v FROM (SELECT * FROM t WHERE id = 1) AS s FOR UPDATE NOWAIT", "10"),
             ("SELECT v FROM seen FOR UPDATE", "20"),
         ] {
             wire.holds([
@@ -3053,7 +3053,12 @@ mod tests {
                 (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
             ]).await;
         }
-        wire.holds([(vec![query("SELECT v FROM (SELECT v FROM t WHERE id = 1 FOR UPDATE) AS one")], "E 0A000, Z I")]).await;
+        wire.holds([
+            (vec![query("SELECT v FROM (SELECT v FROM t WHERE id = 1 FOR UPDATE) AS one")], "T, D 10, C SELECT 1, Z I"), // (a part that locks: `with_writes`)
+            (vec![query("BEGIN")], "C BEGIN, Z T"),
+            (vec![query("SELECT t.v + o.w FROM t JOIN o ON t.id = o.id FOR UPDATE OF t NOWAIT")], "T, D 15, C SELECT 1, Z T"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+        ]).await;
         wire.close();
     }
 

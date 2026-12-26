@@ -4,8 +4,16 @@
 //! named or not, and the rows a write returns are bound by its name (`query::SENT`) for the parts after it. All of it is one
 //! commit: in the caller's transaction, or one of its own (`txn::as_one`), so a part that fails writes nothing. Every part sees
 //! the data as it was before the statement, as Postgres's one snapshot shows it, so a statement where a part reads or writes a
-//! table that another write CTE writes is refused (0A000) before anything runs. Each part runs through `routines::one_of`, so
+//! table that a write CTE before it writes is refused (0A000) before anything runs. Each part runs through `routines::one_of`, so
 //! each write meets the checks a lone one does.
+//!
+//! A part that locks its rows is a step too (ADR-166), as a job queue takes its next jobs: `WITH next AS (SELECT id FROM jobs
+//! WHERE … LIMIT 5 FOR UPDATE SKIP LOCKED) UPDATE jobs SET … FROM next WHERE jobs.id = next.id RETURNING jobs.*`, and one in a
+//! subquery, `DELETE FROM jobs WHERE id IN (SELECT id FROM jobs … FOR UPDATE)`, taken out of it under a name of its own
+//! (`hoisted`). Each runs as a locking read does (`txn::locked_part`), and what reads its rows sees them as they are under
+//! their locks. With one, every CTE is a step, so the locks are taken in WITH order.
+
+mod as_values;
 
 use crate::app::App;
 use crate::returning;
@@ -15,7 +23,7 @@ use crate::text::{ident, object, write_of};
 use anyhow::Result;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::sql::sqlparser::ast::{self, FromTable, Query, SetExpr, Statement, TableFactor, TableObject, Visitor, With};
+use datafusion::sql::sqlparser::ast::{self, FromTable, Query, SetExpr, Statement, TableFactor, TableObject, Visitor, VisitorMut, With};
 use std::ops::ControlFlow;
 use std::sync::{Arc, LazyLock};
 
@@ -25,14 +33,19 @@ static WRITE_WORD: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r
 const NESTED: &str = "a write CTE inside a subquery or a CTE's own WITH isn't taken here: write it in the top WITH";
 const MERGE_CTE: &str = "MERGE as a CTE isn't taken here: write the MERGE as the statement itself";
 const RECURSIVE: &str = "a write CTE in WITH RECURSIVE isn't taken here: write it in a WITH that isn't RECURSIVE";
-const LOCKS: &str = "FOR UPDATE or FOR SHARE in a WITH with a write isn't taken here: lock the rows in a SELECT of their own";
+const RECURSIVE_LOCK: &str = "FOR UPDATE or FOR SHARE in WITH RECURSIVE isn't taken here: write it in a WITH that isn't RECURSIVE";
+const WITH_AROUND: &str = "a query that locks rows isn't taken here where it reads the WITH of a subquery it stands in: write that WITH at the start of the statement";
+/// What the rows of a locked read taken out of a subquery go by, with its number (`hoisted`).
+const LOCKED: &str = "pondra_locked_";
 const NO_TABLE: &str = "a write in a WITH that writes something other than a table isn't taken here";
 
-/// A WITH that writes, taken apart: its steps in order, then the rest (the main statement, with the steps taken out of its WITH).
+/// A WITH that writes, or a statement a part of which locks rows, taken apart: its steps in order, then the rest (the main statement, with the steps taken out of its WITH).
 pub struct WithWrites {
     steps: Vec<Step>,
     /// The main statement as the steps leave it: a query, or a write (`INSERT`, `UPDATE`, `DELETE` or `MERGE`).
     rest: String,
+    /// Does the main statement lock its rows (a query's own FOR UPDATE, after a WITH)?
+    rest_locks: bool,
     /// The command's words for the answer: the main statement's, or `SELECT` for a query (`kind`).
     tag: &'static str,
     /// What each part reads and writes, the steps' in order and the rest's last, as `clash` checks them.
@@ -43,10 +56,12 @@ pub struct WithWrites {
     sql: String,
 }
 
-/// One step, in the order they run: a write CTE, or a plain CTE that runs first.
+/// One step, in the order they run: a write CTE, a read that locks its rows, or a plain CTE that runs first.
 enum Step {
     /// A write CTE: its statement (with its RETURNING, if any), the name its rows go by, its column list.
     Write { name: String, sql: String, returns: bool, columns: Vec<String> },
+    /// A read that locks its rows: a CTE, with its column list, or one taken out of a subquery (`hoisted`).
+    Locked { name: String, sql: String, columns: Vec<String> },
     /// A plain CTE run first, as `WITH [RECURSIVE] … SELECT * FROM name`, so a recursive one and its column list survive.
     Rows { name: String, sql: String },
 }
@@ -76,11 +91,11 @@ fn skips(stmt: &Statement) -> bool {
     i.ignore || matches!(i.or, Some(ast::SqliteOnConflict::Ignore)) || matches!(&i.on, Some(ast::OnInsert::OnConflict(c)) if matches!(c.action, ast::OnConflictAction::DoNothing))
 }
 
-/// Counts a statement's queries that write, and whether any of them locks rows, as the walk meets them.
+/// Counts a statement's queries that write, and those that lock their rows, as the walk meets them.
 #[derive(Default)]
 struct Scan {
     writes: usize,
-    locks: bool,
+    locks: usize,
 }
 
 impl Visitor for Scan {
@@ -88,15 +103,118 @@ impl Visitor for Scan {
 
     fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
         self.writes += usize::from(write_of(q).is_some());
-        self.locks |= !q.locks.is_empty();
+        self.locks += usize::from(!q.locks.is_empty());
         ControlFlow::Continue(())
     }
 }
 
-/// `sql` as a WITH that writes, or a WITH before a write: None when it is neither. Err: refused (0A000), with the words that
-/// say why, before anything runs. Reads no table and no view (`run` checks those with the node): it parses and nothing more.
+/// Takes the lock clause off a query that reads one of the CTEs it knows alone: Postgres locks a query's tables, and a CTE's rows
+/// are none's.
+struct NoTable(Vec<String>);
+
+impl NoTable {
+    /// Over a query with a WITH: a CTE knows those before it (all of them beside RECURSIVE), its main query every one. So in
+    /// `WITH jobs AS (SELECT … FROM jobs FOR UPDATE)` it is the table's rows that are locked.
+    fn within(q: &mut Query) {
+        let Some(mut with) = q.with.take() else { return };
+        let mut known = NoTable(vec![]);
+        if with.recursive {
+            known.0.extend(with.cte_tables.iter().map(|c| ident(&c.alias.name)));
+        }
+        for c in &mut with.cte_tables {
+            let _ = crate::walk::visit_mut(&mut *c.query, &mut known);
+            known.0.push(ident(&c.alias.name));
+        }
+        let _ = crate::walk::visit_mut(q, &mut known);
+        q.with = Some(with);
+    }
+}
+
+impl VisitorMut for NoTable {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+        let reads_cte = |s: &ast::Select| match s.from.as_slice() {
+            [ast::TableWithJoins { relation: TableFactor::Table { name, .. }, joins }] => joins.is_empty() && self.0.contains(&object(name)),
+            _ => false,
+        };
+        if !q.locks.is_empty() && matches!(&*q.body, SetExpr::Select(s) if reads_cte(s)) {
+            q.locks.clear();
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// `NoTable::within` each query of a statement that has a WITH.
+struct EachWith;
+
+impl VisitorMut for EachWith {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+        NoTable::within(q);
+        ControlFlow::Continue(())
+    }
+}
+
+/// Takes the reads that lock their rows out of a statement's subqueries, innermost first: each becomes a step, and what stood
+/// there reads its rows by the step's name. One that reads the outer statement's columns has none there to read: refused as it
+/// runs (`locked`). One that reads the WITH of a subquery around it breaks the walk.
+struct Hoist {
+    steps: Vec<(String, Query)>,
+    /// How many were taken before, from the statement's other parts.
+    before: usize,
+    /// The WITH of each query around, outermost first, taken off while the walk is in it, and the names it gives there.
+    around: Vec<(Option<With>, Vec<String>)>,
+}
+
+impl VisitorMut for Hoist {
+    type Break = ();
+
+    /// (its WITH's queries first, each of which knows those before it, or beside RECURSIVE every one)
+    fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+        let mut with = q.with.take();
+        let ctes = with.as_mut().map(|w| (w.recursive, &mut w.cte_tables));
+        let known = ctes.iter().filter(|(recursive, _)| *recursive).flat_map(|(_, ctes)| ctes.iter()).map(|c| ident(&c.alias.name)).collect();
+        self.around.push((None, known));
+        for c in ctes.into_iter().flat_map(|(_, ctes)| ctes) {
+            crate::walk::visit_mut(&mut *c.query, self)?;
+            self.around.last_mut().expect("its own").1.push(ident(&c.alias.name));
+        }
+        self.around.last_mut().expect("its own").0 = with;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+        q.with = self.around.pop().and_then(|(with, _)| with);
+        if !q.locks.is_empty() {
+            if self.around.iter().any(|(_, known)| !known.is_empty()) && relations(q).iter().any(|r| self.around.iter().any(|(_, known)| known.contains(r))) {
+                return ControlFlow::Break(());
+            }
+            let name = format!("{LOCKED}{}", self.before + self.steps.len() + 1);
+            let named = crate::parsed::generic(&format!("SELECT * FROM {name}")).ok().and_then(|mut read| read.pop());
+            if let Some(Statement::Query(read)) = named {
+                self.steps.push((name, std::mem::replace(q, *read)));
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// The locking reads of `part`'s subqueries, taken out of it (`Hoist`), after the `before` of its statement's other parts.
+fn hoisted<P: ast::VisitMut>(part: &mut P, before: usize) -> Result<Vec<(String, Query)>> {
+    let mut hoist = Hoist { steps: vec![], before, around: vec![] };
+    match crate::walk::visit_mut(part, &mut hoist) {
+        ControlFlow::Break(()) => Err(crate::codes::coded("0A000", WITH_AROUND)),
+        ControlFlow::Continue(()) => Ok(hoist.steps),
+    }
+}
+
+/// `sql` as a WITH that writes, a WITH before a write, or a statement a part of which locks rows: None when it is none of
+/// them (a SELECT … FOR UPDATE with no other part is `txn::locked_read`'s). Err: refused (0A000), with the words that say
+/// why, before anything runs. Reads no table and no view (`run` checks those with the node): it parses and nothing more.
 pub fn of(sql: &str) -> Option<Result<WithWrites>> {
-    if crate::text::head(sql) != "with" || !WRITE_WORD.is_match(sql) {
+    if !(crate::text::head(sql) == "with" && WRITE_WORD.is_match(sql)) && !crate::txn::may_lock(sql) {
         return None; // (nearly every statement: not parsed here)
     }
     match build(sql) {
@@ -106,44 +224,83 @@ pub fn of(sql: &str) -> Option<Result<WithWrites>> {
     }
 }
 
-/// `of`'s work: the statement taken apart, or None when it is neither a WITH that writes nor a WITH before a write.
+/// Does `sql` write in a WITH (one refused counts)?
+pub fn writes(sql: &str) -> bool { of(sql).is_some_and(|w| w.map_or(true, |w| w.parts.iter().any(|p| p.write.is_some()))) }
+
+/// `of`'s work: the statement taken apart, or None when it is none of those.
 fn build(sql: &str) -> Result<Option<WithWrites>> {
-    let Some(Statement::Query(q)) = crate::pg_types::one(sql) else { return Ok(None) };
-    let Some(with) = q.with.clone() else { return Ok(None) };
+    let Some(mut stmt) = crate::pg_types::one(sql) else { return Ok(None) };
+    if crate::txn::may_lock(sql) {
+        let _ = crate::walk::visit_mut(&mut stmt, &mut EachWith);
+    }
     let mut scan = Scan::default();
-    let _ = crate::walk::visit(&*q, &mut scan);
-    let cte_writes = with.cte_tables.iter().filter(|c| write_of(&c.query).is_some()).count();
-    let top = cte_writes + usize::from(write_of(&q).is_some());
-    if scan.writes > top {
+    let _ = crate::walk::visit(&stmt, &mut scan);
+    let with = match &mut stmt {
+        Statement::Query(q) => q.with.take(),
+        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => None,
+        _ => return Ok(None),
+    };
+    // (the main statement, its WITH taken off: a query, or the write the query is)
+    let mut main = match &stmt {
+        Statement::Query(q) => write_stmt(q).cloned().unwrap_or(stmt),
+        _ => stmt,
+    };
+    let main_locks = matches!(&main, Statement::Query(q) if !q.locks.is_empty());
+    let (recursive, token) = with.as_ref().map_or((false, None), |w| (w.recursive, Some(w.with_token.clone())));
+    let ctes = with.map(|w| w.cte_tables).unwrap_or_default();
+    let cte_writes = ctes.iter().filter(|c| write_of(&c.query).is_some()).count();
+    let writes = !matches!(main, Statement::Query(_));
+    if scan.writes > cte_writes + usize::from(writes) {
         return Err(crate::codes::coded("0A000", NESTED));
     }
-    if top == 0 {
+    // (a lock the main query has with no WITH before it is a locking read's)
+    let locks = scan.locks > usize::from(main_locks && token.is_none());
+    if !locks && (token.is_none() || !writes && cte_writes == 0) {
         return Ok(None);
     }
-    if with.cte_tables.iter().any(|c| write_of(&c.query) == Some("MERGE")) {
+    if ctes.iter().any(|c| write_of(&c.query) == Some("MERGE")) {
         return Err(crate::codes::coded("0A000", MERGE_CTE));
     }
-    if with.recursive && cte_writes > 0 {
+    if recursive && cte_writes > 0 {
         return Err(crate::codes::coded("0A000", RECURSIVE));
     }
-    if scan.locks {
-        return Err(crate::codes::coded("0A000", LOCKS));
-    }
     let quoted = |i: &ast::Ident| i.quote_style.is_some() && i.value != i.value.to_lowercase();
-    if let Some(c) = with.cte_tables.iter().find(|c| quoted(&c.alias.name)) {
+    if let Some(c) = ctes.iter().find(|c| quoted(&c.alias.name)) {
         return Err(crate::codes::coded("0A000", format!("WITH … CTE \"{}\" is quoted and isn't all lowercase: the session registers names in lowercase, so it would not be found: write the name in lowercase", c.alias.name.value)));
     }
-    let body = write_stmt(&q);
-    let last_write = with.cte_tables.iter().rposition(|c| write_of(&c.query).is_some());
-    // (a write main that isn't `INSERT … SELECT` runs the plain CTEs after the last write first; the other mains keep them)
-    let moved = matches!(body, Some(Statement::Insert(ins)) if ins.source.as_ref().is_some_and(|s| !matches!(*s.body, SetExpr::Values(_))));
-    let tail_steps = body.is_some() && !moved;
+    let last_write = ctes.iter().rposition(|c| write_of(&c.query).is_some());
+    // (a write main that isn't `INSERT … SELECT` runs the plain CTEs after the last write first; the other mains keep them,
+    // but where a part locks its rows)
+    let moved = matches!(&main, Statement::Insert(ins) if ins.source.as_ref().is_some_and(|s| !matches!(*s.body, SetExpr::Values(_))));
+    let all_steps = locks || (writes && !moved);
     let (mut steps, mut parts, mut tail, mut names) = (vec![], vec![], vec![], vec![]);
-    for (i, c) in with.cte_tables.iter().enumerate() {
+    let mut taken_out = 0;
+    let mut take_out = |found: Vec<(String, Query)>, steps: &mut Vec<Step>, parts: &mut Vec<Part>| {
+        taken_out += found.len();
+        for (name, q) in found {
+            parts.push(Part { reads: relations(&q), write: None });
+            steps.push(Step::Locked { name, sql: crate::text::sql(&Statement::Query(Box::new(q))), columns: vec![] });
+        }
+        taken_out
+    };
+    let mut before = 0;
+    for (i, mut c) in ctes.into_iter().enumerate() {
         let name = ident(&c.alias.name);
         names.push(name.clone());
-        let before_last = last_write.is_some_and(|k| i < k);
-        let after_last = last_write.is_none_or(|k| i > k);
+        let columns = || c.alias.columns.iter().map(|d| ident(&d.name)).collect::<Vec<_>>();
+        let own = std::mem::take(&mut c.query.locks);
+        if locks {
+            before = take_out(hoisted(&mut *c.query, before)?, &mut steps, &mut parts);
+        }
+        if recursive && (before > 0 || !own.is_empty()) {
+            return Err(crate::codes::coded("0A000", RECURSIVE_LOCK));
+        }
+        if !own.is_empty() {
+            c.query.locks = own;
+            parts.push(Part { reads: relations(&*c.query), write: None });
+            steps.push(Step::Locked { name, columns: columns(), sql: crate::text::sql(&Statement::Query(c.query)) });
+            continue;
+        }
         match write_stmt(&c.query) {
             Some(stmt) => {
                 let table = target(stmt).ok_or_else(|| crate::codes::coded("0A000", NO_TABLE))?;
@@ -151,72 +308,80 @@ fn build(sql: &str) -> Result<Option<WithWrites>> {
                     name,
                     sql: crate::text::sql(&Statement::Query(c.query.clone())), // (with its own WITH, if it has one)
                     returns: returns(stmt),
-                    columns: c.alias.columns.iter().map(|d| ident(&d.name)).collect(),
+                    columns: columns(),
                 });
                 parts.push(Part { reads: with_name(relations(&*c.query), &table), write: Some(Write::of(stmt, table)) });
             }
-            None if before_last || (after_last && tail_steps) => {
-                steps.push(Step::Rows { name, sql: format!("WITH {}{} SELECT * FROM {}", if with.recursive { "RECURSIVE " } else { "" }, c, c.alias.name) });
+            None if all_steps || last_write.is_some_and(|k| i < k) => {
+                steps.push(Step::Rows { name, sql: format!("WITH {}{} SELECT * FROM {}", if recursive { "RECURSIVE " } else { "" }, c, c.alias.name) });
                 parts.push(Part { reads: relations(&*c.query), write: None });
             }
-            None if after_last => tail.push(c.clone()),
-            None => {}
+            None => tail.push(c),
         }
     }
-    let rest_stmt = match body {
-        Some(Statement::Insert(ins)) if moved => {
-            let mut ins = ins.clone();
-            if let (false, Some(src)) = (tail.is_empty(), ins.source.as_mut()) {
-                // (the plain CTEs go before any WITH the source has, as Postgres reads them: RECURSIVE kept)
-                let own = src.with.take();
-                let recursive = with.recursive || own.as_ref().is_some_and(|w| w.recursive);
-                let mut cte_tables = tail.clone();
-                cte_tables.extend(own.into_iter().flat_map(|w| w.cte_tables));
-                src.with = Some(With { with_token: with.with_token.clone(), recursive, cte_tables });
+    if locks {
+        // (its own lock clause is its own to run: `txn::locked_part`)
+        let own = match &mut main { Statement::Query(q) => std::mem::take(&mut q.locks), _ => vec![] };
+        take_out(hoisted(&mut main, before)?, &mut steps, &mut parts);
+        if let Statement::Query(q) = &mut main {
+            q.locks = own;
+        }
+    }
+    if let (false, Some(with_token)) = (tail.is_empty(), token) {
+        match &mut main {
+            Statement::Insert(ins) => {
+                if let Some(src) = ins.source.as_mut() {
+                    // (the plain CTEs go before any WITH the source has, as Postgres reads them: RECURSIVE kept)
+                    let own = src.with.take();
+                    let recursive = recursive || own.as_ref().is_some_and(|w| w.recursive);
+                    tail.extend(own.into_iter().flat_map(|w| w.cte_tables));
+                    src.with = Some(With { with_token, recursive, cte_tables: tail });
+                }
             }
-            Statement::Insert(ins)
+            Statement::Query(q) => q.with = Some(With { with_token, recursive, cte_tables: tail }),
+            _ => {}
         }
-        Some(s) => s.clone(),
-        None => {
-            let mut q2 = (*q).clone();
-            q2.with = (!tail.is_empty()).then(|| With { with_token: with.with_token.clone(), recursive: with.recursive, cte_tables: tail.clone() });
-            Statement::Query(Box::new(q2))
-        }
-    };
-    let rest_part = match target(&rest_stmt) {
-        Some(table) => Part { reads: with_name(relations(&rest_stmt), &table), write: Some(Write::of(&rest_stmt, table)) },
-        None => Part { reads: relations(&rest_stmt), write: None },
-    };
-    parts.push(rest_part);
+    }
+    parts.push(match target(&main) {
+        Some(table) => Part { reads: with_name(relations(&main), &table), write: Some(Write::of(&main, table)) },
+        None => Part { reads: relations(&main), write: None },
+    });
     // (a CTE without RETURNING runs, but nothing may name it: its rows aren't there to read)
+    let read_by_another = |parts: &[Part], i: usize, name: &String| parts.iter().enumerate().any(|(j, p)| j != i && p.reads.contains(name));
     for (i, s) in steps.iter().enumerate() {
         if let Step::Write { name, returns: false, .. } = s {
-            if parts.iter().enumerate().any(|(j, p)| j != i && p.reads.contains(name)) {
+            if read_by_another(&parts, i, name) {
                 return Err(crate::codes::coded("0A000", format!("WITH query \"{name}\" does not have a RETURNING clause")));
             }
         }
     }
+    // (a CTE that locks rows and that nothing names doesn't run, as in Postgres: the last first, so one only it names goes too)
+    for i in (0..steps.len()).rev() {
+        if matches!(&steps[i], Step::Locked { name, .. } if !read_by_another(&parts, i, name)) {
+            steps.remove(i);
+            parts.remove(i);
+        }
+    }
     let reads: Vec<Vec<String>> = parts.iter().map(|p| p.reads.clone()).collect();
     clash(&parts, &reads)?;
-    let tag = match &rest_stmt {
+    let tag = match &main {
         Statement::Insert(_) => "INSERT",
         Statement::Update(_) => "UPDATE",
         Statement::Delete(_) => "DELETE",
         Statement::Merge(_) => "MERGE",
         _ => "SELECT",
     };
-    Ok(Some(WithWrites { steps, rest: crate::text::sql(&rest_stmt), tag, parts, names, sql: sql.to_string() }))
+    Ok(Some(WithWrites { steps, rest: crate::text::sql(&main), rest_locks: main_locks, tag, parts, names, sql: sql.to_string() }))
 }
 
-/// The check that no write CTE's table is read or written by another part, the main statement included, as the parts read it
-/// (`reads`: through views too, when `run` asks). Each part sees the data as it was before the statement, so a part that changed
-/// a table could not be read by another part. The main statement's own write is not checked as a writer: the steps before it
-/// have run, and it reads its own target as a lone statement does.
+/// The check that no write CTE's table is read or written by a part after it, the main statement included, as the parts read it
+/// (`reads`: through views too, when `run` asks). Each part sees the data as it was before the statement, and one that runs after
+/// a write would see that write. A part before it has read the table by then (`WITH was AS (SELECT … FROM t), now AS (UPDATE t …)`).
 fn clash(parts: &[Part], reads: &[Vec<String>]) -> Result<()> {
     for (i, p) in parts.iter().enumerate().take(parts.len().saturating_sub(1)) {
         let Some(w) = &p.write else { continue };
         let table = last(&w.table);
-        if reads.iter().enumerate().any(|(j, r)| j != i && r.contains(&table)) {
+        if reads.iter().skip(i + 1).any(|r| r.contains(&table)) {
             return Err(crate::codes::coded("0A000", format!("WITH … {}: another part of the statement reads or writes {}, which would see it as it was before the statement; read or change it in a statement after this one", w.said, w.table)));
         }
     }
@@ -232,18 +397,18 @@ impl WithWrites {
 
     /// Each part's text, the steps' in order and the rest's last.
     fn texts(&self) -> Vec<&str> {
-        self.steps.iter().map(|s| match s { Step::Write { sql, .. } | Step::Rows { sql, .. } => sql.as_str() }).chain(std::iter::once(self.rest.as_str())).collect()
+        self.steps.iter().map(|s| match s { Step::Write { sql, .. } | Step::Locked { sql, .. } | Step::Rows { sql, .. } => sql.as_str() }).chain(std::iter::once(self.rest.as_str())).collect()
     }
 }
 
-/// Runs a WITH that writes: the checks that need the node, then its steps and rest in one transaction (the caller's, or one of
+/// Runs a WITH that writes, or a statement that locks rows in a part of it: the checks that need the node, then its steps and rest in one transaction (the caller's, or one of
 /// its own: `txn::as_one`). A statement with no step to run first is a lone write, and runs as one. Where its client was told
 /// its columns (`returning::promise`), one that answers others now is refused before that transaction commits, so nothing of it
 /// is written: asked of the answer itself, as asking ahead of the steps would plan each of them once more at every run. Its
 /// parts are asked nothing, as a step's RETURNING answers the next part, not the client.
 pub async fn run(app: &App, w: &WithWrites, who: Who, job: Option<String>) -> Result<Answer> {
     names(app, w, &who.scope).await?;
-    if w.steps.is_empty() {
+    if w.steps.is_empty() && !w.rest_locks {
         return routines::one_of(app, &w.rest, who, job, false).await; // (a lone write: its own checks, and its job's; cut by its caller)
     }
     temps(w)?;
@@ -294,6 +459,10 @@ pub async fn columns(app: &App, w: &WithWrites, scope: &crate::rights::Scope) ->
                 let Some(schema) = crate::query::SENT.scope(given, write_columns(app, sql, scope)).await? else { continue };
                 sent.push((name.clone(), renamed(vec![RecordBatch::new_empty(schema)], name, cols)?));
             }
+            Step::Locked { name, sql, columns: cols } => {
+                let schema = crate::query::SENT.scope(given, planned(app, sql, scope)).await?;
+                sent.push((name.clone(), renamed(vec![RecordBatch::new_empty(schema)], name, cols)?));
+            }
             Step::Rows { name, sql } => {
                 let schema = crate::query::SENT.scope(given, planned(app, sql, scope)).await?;
                 sent.push((name.clone(), vec![RecordBatch::new_empty(schema)]));
@@ -317,7 +486,8 @@ async fn steps(app: &App, w: &WithWrites, who: Who) -> Result<Answer> {
         let scope = Arc::new(sent.clone());
         match step {
             Step::Write { name, sql, returns, columns } => {
-                let out = crate::query::SENT.scope(scope, routines::one_of(app, sql, who.clone(), None, false)).await?;
+                let sql = as_values::written(sql, &sent).map_or(std::borrow::Cow::Borrowed(sql), std::borrow::Cow::Owned);
+                let out = crate::query::SENT.scope(scope, routines::one_of(app, &sql, who.clone(), None, false)).await?;
                 if *returns {
                     let rows = match out.whole().await? {
                         w if w.is_rows() => w.rows,
@@ -326,20 +496,35 @@ async fn steps(app: &App, w: &WithWrites, who: Who) -> Result<Answer> {
                     sent.push((name.clone(), renamed(rows, name, columns)?));
                 }
             }
+            Step::Locked { name, sql, columns } => {
+                let rows = crate::query::SENT.scope(scope, locked(app, name, sql, &who)).await?;
+                sent.push((name.clone(), renamed(rows, name, columns)?));
+            }
             Step::Rows { name, sql } => {
                 let rows = crate::query::SENT.scope(scope, rows_of(app, sql, who.clone())).await?;
                 sent.push((name.clone(), rows));
             }
         }
     }
+    let values = as_values::written(&w.rest, &sent);
     let scope = Arc::new(sent);
     crate::query::SENT.scope(scope, async {
         match w.rest_writes() {
-            true => routines::one_of(app, &w.rest, who, None, false).await, // (cut by its caller, `routines::one_of`)
+            true => routines::one_of(app, values.as_deref().unwrap_or(&w.rest), who, None, false).await, // (cut by its caller, `routines::one_of`)
+            false if w.rest_locks => Ok(Answer::rows(crate::txn::locked_part(app, &w.rest, &who).await?)),
             false => Ok(Answer::rows(rows_of(app, &w.rest, who).await?)),
         }
     })
     .await
+}
+
+/// The rows of a step that locks them (`txn::locked_part`). One taken out of a subquery reads no column of the statement it
+/// stood in, and an unknown one says so.
+async fn locked(app: &App, name: &str, sql: &str, who: &Who) -> Result<Vec<RecordBatch>> {
+    crate::txn::locked_part(app, sql, who).await.map_err(|e| match name.starts_with(LOCKED) && crate::codes::of(&e) == "42703" {
+        true => crate::codes::coded("42703", format!("{e} (a subquery that locks rows runs before the statement it is in, and can't read its columns)")),
+        false => e,
+    })
 }
 
 /// A query's rows as `routines::one_of` answers one: with this node's files when its caller may read them (`files`).
@@ -521,7 +706,7 @@ mod tests {
 
     /// The names of the steps, in order.
     fn step_names(w: &WithWrites) -> Vec<&str> {
-        w.steps.iter().map(|s| match s { Step::Write { name, .. } | Step::Rows { name, .. } => name.as_str() }).collect()
+        w.steps.iter().map(|s| match s { Step::Write { name, .. } | Step::Locked { name, .. } | Step::Rows { name, .. } => name.as_str() }).collect()
     }
 
     /// The code `sql` is refused with, or None when it is taken or is neither a WITH that writes nor one before a write.
@@ -587,7 +772,8 @@ mod tests {
             ("WITH c AS (SELECT * FROM (WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d) AS x) SELECT * FROM c", "top WITH"),
             ("WITH d AS (WITH e AS (DELETE FROM archive RETURNING *) DELETE FROM orders RETURNING *) SELECT * FROM d", "top WITH"),
             ("WITH d AS (DELETE FROM orders WHERE id = 1) SELECT * FROM d", "does not have a RETURNING clause"),
-            ("WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d FOR UPDATE", "FOR UPDATE"),
+            ("WITH RECURSIVE l AS (SELECT * FROM orders FOR UPDATE) SELECT * FROM l", "WITH RECURSIVE"),
+            ("WITH d AS (DELETE FROM orders RETURNING *), l AS (SELECT * FROM orders FOR UPDATE) SELECT * FROM l, d", "DELETE FROM orders"),
             ("WITH \"Mixed\" AS (DELETE FROM orders RETURNING *) SELECT * FROM \"Mixed\"", "isn't all lowercase"),
             ("WITH d AS (DELETE FROM orders WHERE id = 3 RETURNING *) SELECT * FROM orders", "DELETE FROM orders"),
             ("WITH a AS (DELETE FROM orders RETURNING *), b AS (INSERT INTO orders VALUES (1, 'x', 1) RETURNING *) SELECT * FROM b", "DELETE FROM orders"),
@@ -598,13 +784,59 @@ mod tests {
             assert_eq!(crate::codes::of(&e), "0A000", "{sql}");
             assert!(e.to_string().contains(words), "{sql}: {e}");
         }
-        assert_eq!(refused("WITH d AS (DELETE FROM orders WHERE id = 1 RETURNING *) SELECT * FROM d FOR SHARE"), Some("0A000"));
+    }
+
+    /// A part that locks its rows is a step (ADR-166): as job queues write it, a CTE; and a subquery's, taken out of it under a
+    /// name of its own, innermost first.
+    #[test]
+    fn a_part_that_locks_its_rows_is_a_step() {
+        let step = |sql: &str| {
+            let w = of(sql).unwrap_or_else(|| panic!("not taken apart: {sql}")).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let steps: Vec<String> = w.steps.iter().map(|s| match s {
+                Step::Write { name, sql, .. } => format!("{name} writes {sql}"),
+                Step::Locked { name, sql, columns } => format!("{name}({}) locks {sql}", columns.join(", ")),
+                Step::Rows { name, .. } => format!("{name} reads"),
+            }).collect();
+            (steps, w.rest, w.rest_locks)
+        };
+        let one = |s: &str| vec![s.to_string()];
+        let next = "WITH next AS (SELECT id FROM jobs WHERE state = 'new' ORDER BY id LIMIT 5 FOR UPDATE SKIP LOCKED) UPDATE jobs AS j SET state = 'on' FROM next WHERE j.id = next.id RETURNING j.id";
+        assert_eq!(step(next), (one("next() locks SELECT id FROM jobs WHERE state = 'new' ORDER BY id LIMIT 5 FOR UPDATE SKIP LOCKED"), "UPDATE jobs AS j SET state = 'on' FROM next WHERE j.id = next.id RETURNING j.id".into(), false));
+        assert_eq!(of(next).unwrap().unwrap().kind().prefix(), "UPDATE");
+        let inside = "DELETE FROM jobs WHERE id = (SELECT id FROM jobs ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id";
+        assert_eq!(step(inside), (one("pondra_locked_1() locks SELECT id FROM jobs ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"), "DELETE FROM jobs WHERE id = (SELECT * FROM pondra_locked_1) RETURNING id".into(), false));
+        // (every CTE is a step beside a lock, before the locks of the statement after them; each lock in its own place)
+        let (steps, rest, own) = step("WITH q(name) AS (SELECT 'a'), l(k) AS (SELECT id FROM a WHERE x IN (SELECT x FROM b FOR SHARE) FOR UPDATE) SELECT * FROM c WHERE id IN (SELECT k FROM l) AND name IN (SELECT name FROM q) FOR UPDATE NOWAIT");
+        assert_eq!(steps, vec!["q reads", "pondra_locked_1() locks SELECT x FROM b FOR SHARE", "l(k) locks SELECT id FROM a WHERE x IN (SELECT * FROM pondra_locked_1) FOR UPDATE"]);
+        assert!(own && rest.ends_with("FOR UPDATE NOWAIT") && !rest.contains("WITH"), "{rest}");
+        let (steps, ..) = step("INSERT INTO done SELECT * FROM (SELECT * FROM a FOR UPDATE) AS x WHERE id IN (SELECT id FROM b FOR UPDATE)");
+        assert_eq!(steps.len(), 2, "{steps:?}");
+        // (a CTE that has its table's name locks the table's rows, and one after it reads the CTE)
+        let named = "WITH jobs AS (SELECT id FROM jobs ORDER BY id LIMIT 1 FOR UPDATE), again AS (SELECT id FROM jobs FOR UPDATE) UPDATE public.jobs SET state = 'on' FROM jobs JOIN again USING (id) WHERE public.jobs.id = again.id";
+        assert_eq!(step(named).0, vec!["jobs() locks SELECT id FROM jobs ORDER BY id LIMIT 1 FOR UPDATE", "again reads"]);
+        // (one nothing names doesn't run, nor one only it names)
+        assert_eq!(step("WITH a AS (SELECT * FROM t FOR UPDATE), b AS (SELECT * FROM t WHERE id IN (SELECT id FROM a) FOR UPDATE) SELECT 1"), (vec![], "SELECT 1".into(), false));
+        // (a SELECT … FOR UPDATE alone is a locking read's, and a CTE's rows are no table's to lock, as in Postgres)
+        for plain in ["SELECT * FROM t FOR UPDATE", "SELECT * FROM t WHERE id IN (SELECT id FROM u) FOR UPDATE", "WITH c AS (SELECT 1 AS id) SELECT * FROM c FOR UPDATE", "SELECT 'for update' FROM t"] {
+            assert!(of(plain).is_none(), "{plain}");
+        }
+        // (wherever its WITH stands: no table's in a subquery's or a CTE's own either, and the table it is named as where it reads that)
+        assert!(of("SELECT * FROM (WITH c AS (SELECT 1 AS id) SELECT * FROM c FOR UPDATE) AS x").is_none());
+        let (steps, rest, _) = step("SELECT * FROM (WITH t AS (SELECT id FROM t FOR UPDATE) SELECT * FROM t FOR UPDATE) AS x");
+        assert_eq!((steps, rest.as_str()), (one("pondra_locked_1() locks SELECT id FROM t FOR UPDATE"), "SELECT * FROM (WITH t AS (SELECT * FROM pondra_locked_1) SELECT * FROM t) AS x"));
+        assert_eq!(step("WITH n AS (WITH c AS (SELECT 1 AS id) SELECT t.id FROM t JOIN c USING (id) FOR UPDATE OF t) SELECT * FROM n").0, one("n() locks WITH c AS (SELECT 1 AS id) SELECT t.id FROM t JOIN c USING(id) FOR UPDATE OF t"));
+        assert_eq!(refused("SELECT * FROM (WITH c AS (SELECT 1 AS id) SELECT * FROM (SELECT t.id FROM t JOIN c USING (id) FOR UPDATE OF t) AS y) AS x"), Some("0A000"));
+        assert_eq!(step("WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d FOR UPDATE"), (one("d writes DELETE FROM orders RETURNING *"), "SELECT * FROM d".into(), false));
+        assert!(writes(next) && writes(inside) && !writes("WITH l AS (SELECT * FROM t FOR UPDATE) SELECT * FROM l"));
     }
 
     #[test]
     fn a_write_cte_may_read_its_own_table_and_plain_queries_are_neither() {
         assert_eq!(refused("WITH d AS (DELETE FROM orders WHERE id IN (SELECT id FROM orders) RETURNING *) SELECT * FROM d"), None);
         assert!(of("WITH d AS (DELETE FROM orders WHERE id IN (SELECT id FROM orders) RETURNING *) SELECT * FROM d").unwrap().is_ok());
+        // (a part before the write has read its table by then, as a statement that answers a row as it was and as it is)
+        let was = of("WITH was AS (SELECT * FROM orders), now AS (UPDATE orders SET status = 'x' RETURNING *) SELECT was.status, now.status FROM was JOIN now ON was.id = now.id").unwrap().unwrap();
+        assert_eq!(step_names(&was), vec!["was", "now"]);
         assert!(of("WITH c AS (SELECT 1) SELECT * FROM c").is_none());
         assert!(of("SELECT 1").is_none());
         assert!(of("WITH c AS (SELECT updated_at FROM t) SELECT * FROM c").is_none());

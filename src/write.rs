@@ -4730,8 +4730,26 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
 /// can't. (Boxed where it is made: one copy of its body and its drop glue in the program, step 16.)
 fn by_leader<'a>(app: &'a crate::app::App, stmt: Stmt, sql: String, job: String, files: bool, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> { Box::pin(by_leader_body(app, stmt, sql, job, files, by)) }
 
-/// `by_leader`'s body, as its box polls it.
+/// `by_leader`'s body, as its box polls it. Where a transaction holds the lock of a row it changes, it runs as a transaction of its own,
+/// which waits for that row and works it out again as it is then (ADR-173); one of more rows than are locked waits for none.
 async fn by_leader_body(app: &crate::app::App, stmt: Stmt, sql: String, job: String, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+    use crate::change::WAITS;
+    let waits = !crate::txn::open() && crate::txn::leader_needed(app).is_ok();
+    match WAITS.scope(waits, at_its_leader(app, stmt, &sql, &job, files, by)).await {
+        Err(e) if waits && crate::codes::of(&e) == "55P03" => {
+            let again = || parse(&sql).context("not a write");
+            match Box::pin(crate::txn::narrow(crate::txn::alone(app, &sql, again()?, Some(job.clone()), files, by))).await {
+                // (or one that a transaction can't hold: its rows pass what one keeps in memory. Nothing of it was written)
+                Err(e) if e.is::<crate::locks::Wide>() || matches!(crate::codes::of(&e), "0A000" | "53200") => at_its_leader(app, again()?, &sql, &job, files, by).await,
+                out => out,
+            }
+        }
+        out => out,
+    }
+}
+
+/// The change as its leader carries it out: here, or sent to it.
+async fn at_its_leader(app: &crate::app::App, stmt: Stmt, sql: &str, job: &str, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     let lake = &app.lake;
     let (other, local) = crate::ddl::resolve(lake, &stmt.table()).await?;
     if let (None, Some(seq)) = (&other, &app.seq) {
@@ -4739,23 +4757,24 @@ async fn by_leader_body(app: &crate::app::App, stmt: Stmt, sql: String, job: Str
         // (a MERGE's own parse, an upsert's among them, handed on: its SQL is its print, which the change would parse back to
         // it, printing it twice more. An UPDATE's or DELETE's SQL is written anew, `change_sql`: parsed there, as before)
         let parsed = matches!(stmt, Stmt::Merge(_)).then_some(stmt);
-        return crate::change::FILES.scope(files, crate::change::run(lake, seq, &sql, parsed, &job, &by.scope, Some(&by.author()))).await;
+        return crate::change::FILES.scope(files, crate::change::run(lake, seq, sql, parsed, job, &by.scope, Some(&by.author()))).await;
     }
     if let Some(o) = &other {
         unfiltered_there(&stmt, &crate::auth::catalog_name(&stmt.table()), true, true, &by.scope)?; // (its leader reads the rows it changes as the node does)
         crate::users::across_write(&app.lake, o, &attached_as(&stmt), &local, &stmt, &by.scope).await?; // (that lake's own sign-in)
     }
     let target = other.clone().unwrap_or_else(|| lake.arc());
-    let (sql, sent) = crate::change::for_leader(lake, &target, &stmt.table(), &local, &sql, files, &by.scope).await?;
+    let (sql, sent) = crate::change::for_leader(lake, &target, &stmt.table(), &local, sql, files, &by.scope).await?;
     let Some(o) = other else {
         crate::users::node_key_in_hand(lake).await; // (the nodes' key, before a user's change goes to the leader)
-        let req = Box::pin(change_for(lake, sql, &job, sent, Some(by.author()))).await?;
+        let req = Box::pin(change_for(lake, sql, job, sent, Some(by.author()))).await?;
         let mut out = post_as(&lake.node, &app.members.leader().addr, &req, by.as_user()).await?;
         crate::seq::told(&mut out, None);
         return Ok(out);
     };
-    let req = Box::pin(change_for(&o, sql, &job, sent, Some(by.author()))).await?; // (its author named once that database is at AUTHORS)
-    let mut out = deliver(&o.url, Some(req), &job, false, &lake.node).await.map_err(|e| crate::codes::there(e, &attached_as(&stmt)))?;
+    // (another database's locks are its own nodes' to wait for)
+    let req = Box::pin(crate::change::WAITS.scope(false, change_for(&o, sql, job, sent, Some(by.author())))).await?; // (its author named once that database is at AUTHORS)
+    let mut out = deliver(&o.url, Some(req), job, false, &lake.node).await.map_err(|e| crate::codes::there(e, &attached_as(&stmt)))?;
     crate::seq::told(&mut out, Some(&attached_as(&stmt)));
     seen_there(&o, Some(producer_key(&format!("sql:{job}")))).await;
     Ok(out)
@@ -5878,7 +5897,8 @@ pub(crate) async fn to_leader<T>(lake: &Lake, told: Option<T>) -> Option<T> {
 /// no author, since a leader from before that finds it in the inbox first refuses such a body whole.
 pub(crate) async fn change_for(target: &Lake, sql: String, job: &str, sent: crate::change::Sent, by: Option<crate::log::By>) -> Result<Request> {
     let settings = crate::set::sent(target).await?;
-    let told = Some(crate::change::Asked { by, placed: crate::log::placed(), ..Default::default() });
+    let waits = crate::change::WAITS.try_with(|w| *w).unwrap_or(false);
+    let told = Some(crate::change::Asked { by, placed: crate::log::placed(), waits, ..Default::default() });
     let mut asked = to_leader(target, told).await.unwrap_or_default();
     if tells(target, &sql, &settings).await? {
         if !settings.is_empty() && !crate::format::at_zones(&target.cat).await {
@@ -6337,7 +6357,7 @@ mod tests {
         // (its session's settings go with the author, or alone: `change_for` says them to a leader that reads them)
         let zone = crate::temp::Settings::from([(crate::set::ZONE.to_string(), "Asia/Karachi".to_string())]);
         for by in [None, Some(by.clone())] {
-            let zoned = asks(Some(crate::change::Asked { by, settings: zone.clone(), placed: None }));
+            let zoned = asks(Some(crate::change::Asked { by, settings: zone.clone(), ..Default::default() }));
             let four: serde_json::Value = serde_json::from_slice(&zoned.http()?.1)?;
             assert_eq!((four.as_array().map(Vec::len), four[3]["settings"][crate::set::ZONE].as_str()), (Some(4), Some("Asia/Karachi")));
             let (Request::Change(sent), (kind, body)) = (&zoned, zoned.inbox()?) else { panic!("a change") };
