@@ -106,8 +106,8 @@ fn filed(f: crate::objects::Filed) -> Response {
 
 /// `GET /files/<path>`: that object's bytes, its version (`etag`, for `If-Match`) and a content
 /// type by its name. `?versions`: the versions it keeps, newest first; `?version=<id>`: one's bytes.
-async fn get_file(State(app): State<App>, Path(path): Path<String>, Query(q): Query<HashMap<String, String>>) -> Result<Response, E> {
-    Ok(filed(crate::objects::file(&app.lake, &path, &q).await?))
+async fn get_file(State(app): State<App>, Path(path): Path<String>, who: Option<axum::Extension<crate::auth::Principal>>, Query(q): Query<HashMap<String, String>>) -> Result<Response, E> {
+    Ok(filed(crate::objects::file(&app.lake, &path, &q, &signed_of(who).scope).await?))
 }
 
 /// `POST /files/<path>?restore=<id>`: that version made the file again (itself kept as the newest).

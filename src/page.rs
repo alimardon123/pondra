@@ -678,7 +678,7 @@ impl Page {
         let done = Box::pin(async move {
             match method {
                 "PUT" => crate::files::put(lake, name, if_match, body, &lake_principal()).await,
-                "GET" => crate::files::get(lake, name, &q).await,
+                "GET" => crate::files::get(lake, name, &q, &lake_principal().scope).await, // (the page's own admin token: its scope is whole)
                 "POST" => crate::files::restore(lake, name, &q, &lake_principal()).await,
                 _ => crate::files::remove(lake, name, &lake_principal().name).await, // (DELETE)
             }
