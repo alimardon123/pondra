@@ -9879,6 +9879,13 @@ mod tests {
                         let before = plans.taken();
                         ask(sql.into(), runs[1].clone()).await;
                         assert_eq!(plans.taken() - before, kept as u64, "{state}: {sql}");
+                        // (and its values written in its text, as psycopg2 sends them)
+                        for values in runs.iter().chain(&runs).filter(|_| kept) {
+                            assert_eq!(ask(as_text(sql, values), vec![]).await, ask(sql.into(), values.clone()).await, "{state}: {sql} {values:?}");
+                        }
+                        let before = plans.taken();
+                        ask(as_text(sql, &runs[1]), vec![]).await;
+                        assert_eq!(plans.taken() - before, kept as u64, "{state}: {}", as_text(sql, &runs[1]));
                     }
                 }
                 for (sql, runs) in own() {

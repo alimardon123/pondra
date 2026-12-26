@@ -1,5 +1,6 @@
-//! A statement's optimised plan, kept by its form: its text with the values apart (`$1`), as a driver prepares it. An
-//! application sends the same few statements over and over, and planning each anew was up to a third of its time.
+//! A statement's optimised plan, kept by its form: its text with the values apart (`$1`), as a driver prepares it, or as they are
+//! taken out of a text that says them (`text_form`). An application sends the same few statements over and over, and planning
+//! each anew was up to a third of its time.
 //!
 //! What is kept is the logical plan the optimizer made, with a typed placeholder where each value stands and no table's rows,
 //! files or grants in it (`Hollow`). A later statement of the form is given that plan with its own values and its own tables put
@@ -34,10 +35,13 @@ use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::prelude::SessionContext;
 use datafusion::scalar::ScalarValue;
 use std::any::TypeId;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasher, Hash};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+
+mod text_form;
 
 /// The plans a lake keeps for its statements' forms, and how often each form not kept was asked lately.
 pub struct KeptPlans {
@@ -181,7 +185,8 @@ struct Functions {
 pub(crate) struct Asked<'a> {
     home: Arc<KeptPlans>,
     form: Form,
-    params: &'a Params,
+    /// Its values: a driver's, or those its text says (`text_form`).
+    params: Cow<'a, Params>,
 }
 
 /// `query` with `params`, if its plan is one to keep: a door's query planned by no setting of its session's own but its time
@@ -191,9 +196,13 @@ pub(crate) fn asked<'a>(lake: &Lake, ctx: &SessionContext, query: &str, params: 
     if !fits || crate::learned::on() || crate::set::any() || crate::query::retrying(ctx) || crate::explain::asked(query) {
         return None;
     }
+    let (text, params) = match params.is_empty().then(|| text_form::apart(query)).flatten() {
+        Some((text, values)) => (text, Cow::Owned(values)),
+        None => (query.to_string(), Cow::Borrowed(params)),
+    };
     let mut types: Vec<_> = params.iter().map(|(name, v)| (name.clone(), v.data_type())).collect();
     types.sort_unstable_by(|a, b| a.0.cmp(&b.0)); // (a request's come in any order)
-    let form = Form { text: query.to_string(), types, zone: crate::set::zone(), anyone: crate::txn::reads_as_anyone() };
+    let form = Form { text, types, zone: crate::set::zone(), anyone: crate::txn::reads_as_anyone() };
     Some(Asked { home: lake.state::<KeptPlans>().ok()?, form, params })
 }
 
@@ -203,7 +212,7 @@ impl Asked<'_> {
         let kept = self.home.kept.lock().unwrap().get(&self.form).cloned()?;
         let state = crate::engine::statement_state(ctx);
         for k in kept.iter() {
-            if let Some(plan) = k.filled(ctx, &state, self.params).await {
+            if let Some(plan) = k.filled(ctx, &state, &self.params).await {
                 crate::history::named(&k.columns);
                 #[cfg(test)]
                 self.home.taken.fetch_add(1, Relaxed);
@@ -222,7 +231,8 @@ impl Asked<'_> {
         if !self.due() {
             return;
         }
-        match kept(ctx, &self.form.text, tree, self.params, optimised).await {
+        let tree = tree.filter(|_| matches!(self.params, Cow::Borrowed(_))); // (the parse is of the text as it was sent)
+        match kept(ctx, &self.form.text, tree, &self.params, optimised).await {
             Ok(Ok(k)) => self.put(k),
             Ok(Err(why)) => traced(&self.form.text, why),
             Err(e) => traced(&self.form.text, &format!("{e:#}")),
