@@ -865,7 +865,7 @@ Databricks' `SHOW TABLES DROPPED`, `SHOW VOLUMES …` and `UNDROP … WITH ID`, 
 | `suspended` | true while `ALTER MATERIALIZED VIEW … SUSPEND` holds it still |
 | `reads` | other tables its query reads, or null |
 | `checks` | how many checks it has |
-| `late_rows` | an `EMIT FINAL` view's rows that came for a group already kept, or for a `MATCH_RECOGNIZE` behind its watermark; null for other views |
+| `late_rows` | an `EMIT FINAL` view's rows that came for a group already kept, one for each such group a write to a table it joins changes, or for a `MATCH_RECOGNIZE` its rows behind the watermark; null for other views |
 | `error` | why its runs keep failing: the last error, once two runs in a row failed; null while they work |
 | `definition` | its query |
 

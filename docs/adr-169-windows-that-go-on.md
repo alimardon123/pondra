@@ -1,4 +1,4 @@
-# ADR-167: a view's windows go on from each key's last row
+# ADR-169: a view's windows go on from each key's last row
 
 **Date:** 2026-12-26 · **Status:** accepted, built · **Builds on:** ADR-120 (first rows kept from the change), ADR-164 (which tables' rows only add), ADR-145 (a run that adds to the last one's rows)
 

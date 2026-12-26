@@ -105,6 +105,29 @@ SELECT count(*) FROM vc_dips
 ----
 0
 
+# Over a join, the first table's time says when a group is over (ADR-170): another table's is refused by name, not read as the
+# first one's column of that name; and the join is written in the view's own query, not under it
+statement ok
+CREATE TABLE vc.vc_paid (id BIGINT, paid BIGINT, ts TIMESTAMP)
+
+statement ok
+CREATE TABLE vc.vc_placed (id BIGINT, region TEXT, ts TIMESTAMP)
+
+statement error 42P17 and o\.ts is o's: group by a time of p's, or name o first
+CREATE MATERIALIZED VIEW vc_minutes AS SELECT date_bin(INTERVAL '1 minute', o.ts) AS m, sum(p.paid) AS paid FROM vc.vc_paid p JOIN vc.vc_placed o ON o.id = p.id GROUP BY 1 EMIT FINAL
+
+statement error 42P17 and o\.ts is o's
+CREATE MATERIALIZED VIEW vc_minutes AS SELECT window_start, sum(p.paid) AS paid FROM vc.vc_paid p JOIN vc.vc_placed o ON o.id = p.id GROUP BY HOP(o.ts, INTERVAL '1 minute', INTERVAL '5 minutes') EMIT FINAL
+
+statement ok
+CREATE MATERIALIZED VIEW vc_minutes WITH (lateness = '1 minute') AS SELECT date_bin(INTERVAL '1 minute', p.ts) AS m, o.region, sum(p.paid) AS paid FROM vc.vc_paid p JOIN vc.vc_placed o ON o.id = p.id GROUP BY 1, 2 EMIT FINAL
+
+statement ok
+CREATE MATERIALIZED VIEW vc_joined AS SELECT p.id, p.paid, p.ts, o.region FROM vc.vc_paid p JOIN vc.vc_placed o ON o.id = p.id
+
+statement error 0A000 in vc_late's own query
+CREATE MATERIALIZED VIEW vc_late AS SELECT date_bin(INTERVAL '1 minute', ts) AS m, sum(paid) AS paid FROM vc_joined GROUP BY 1 EMIT FINAL
+
 # EXPLAIN CREATE reads the statement as CREATE does
 statement ok
 EXPLAIN CREATE MATERIALIZED VIEW vc_asked SCHEDULE '1 hour' AS SELECT id, vc_twice(amount) AS doubled FROM vc.vc_orders

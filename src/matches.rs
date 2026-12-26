@@ -51,6 +51,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, o: Options, scope: &crat
     if let Some(u) = crate::rerun::unfollow(&src) {
         return Err(coded("0A000", format!("{}, so {name} follows its rows as they come: write it from a table of plain rows", u.said(&source))));
     }
+    crate::views::holds_joined(lake, name, &source, &src).await?;
     let time_type = column_type(&src, &open.time)?;
     takes(time_type.starts_with("Timestamp") || time_type.starts_with("Date"), format!("ORDER BY {} takes a date or a timestamp, as the event time", open.time))?;
     let part: Vec<(String, String)> = open.part.iter().map(|p| Ok((p.clone(), column_type(&src, p)?))).collect::<Result<_>>()?;

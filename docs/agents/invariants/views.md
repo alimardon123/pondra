@@ -229,3 +229,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    commits since (`rerun::added`), so a row of a later commit read already, from a file a load or a tier round put there between the
    run's number and its read, stood there twice (12-26: 21 looks of 251 beside loads and updates).
    `cargo test --lib a_first_rows_view_never_holds_a_row_twice`
+617. **A window's new rows go on from their key's last row only when every one comes past it** (`goes_on`, ADR-169): a row before it, or beside it
+   where a place, a `lag` or a ROWS frame reads one row at a time and the view shows no `row_number()` to tell which came first, has its keys worked
+   out from the table. Never a running total of a FLOAT or a DOUBLE: added in another order, its last digits differ from the query's.
+   `windows_go_on_from_each_keys_last_row`, `a_tie_at_a_keys_last_rows`.
+618. **A window kept once is changed by the joined tables' writes until it is kept, and never after** (`once`, `View::looks_up` on `{v}$open`, ADR-170):
+   each group a write came too late for counts one late row (`late_groups`). Only the first table's time says when a group is over; another
+   table's is refused by name. `windows_kept_once_take_the_writes_to_the_tables_they_join`.

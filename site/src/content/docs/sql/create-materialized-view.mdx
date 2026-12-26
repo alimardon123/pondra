@@ -570,6 +570,9 @@ ALTER MATERIALIZED VIEW per_minute SET (lateness = '1 minute');
 
 `RESET (lateness)` takes it back to none. What the view has kept stays as it is.
 
+Over a join, the first table's rows move the watermark, and a row of the joined table counts in every
+window that is still open: see [windows over a join](/pondra/guides/windows/#windows-over-a-join).
+
 ### Idle time
 
 `idle` moves the watermark on with the clock once no newer row has come for that long. The last window of a

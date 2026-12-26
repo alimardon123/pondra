@@ -211,7 +211,8 @@ A view kept by key replaces its rows as it works their groups out again, and so 
 follows it row by row. A view of either takes those rows back: one row by row, a `GROUP BY` of sums
 and counts, or one kept by key itself (a `max` over it is). What takes each row once is refused
 by name (`0A000`): a window or session with `EMIT FINAL`, a stream join and a pattern view. Make
-those from the table the view kept by key reads.
+those from the table the view kept by key reads. A window with `EMIT FINAL` over a view that joins
+tables is refused too: [write the join in its own query](/pondra/guides/windows/#windows-over-a-join).
 
 Windows split by a column the view selects are kept by key too, a key at a time: the latest row of
 each user, the top three of each page. So are windows over tables joined on that column, such as

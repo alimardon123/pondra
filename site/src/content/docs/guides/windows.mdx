@@ -154,6 +154,45 @@ ALTER MATERIALIZED VIEW per_minute SET (lateness = '1 minute');
 
 `RESET (lateness)` takes it back to none.
 
+### Windows over a join
+
+Over a join, the rows of the first table in the `FROM` say when a window is over, so the time you
+group by is that table's. A row of the other table counts in every window that is still open, also
+when it comes after the rows it joins:
+
+```sql
+CREATE TABLE players (user VARCHAR, team VARCHAR);
+
+-- Taps per team and minute
+CREATE MATERIALIZED VIEW per_team WITH (lateness = '10 seconds') AS
+SELECT date_bin(INTERVAL '1 minute', t.ts) AS minute, p.team, count(*) AS n
+FROM taps t JOIN players p ON p.user = t.user
+GROUP BY 1, 2
+EMIT FINAL;
+
+-- A tap, then its player's team, then a tap that ends the first one's minute
+INSERT INTO taps VALUES ('cem', '2026-09-29 10:05:10');
+INSERT INTO players VALUES ('cem', 'red');
+INSERT INTO taps VALUES ('cem', '2026-09-29 10:07:00');
+```
+
+```bash
+sleep 2
+```
+
+```sql
+SELECT minute, team, n FROM per_team ORDER BY minute, team;
+```
+
+```text
+minute               team  n
+2026-09-29T10:05:00  red   1
+```
+
+A window that is kept stays as it is. `late_rows` counts one for each window that a write to the
+joined table came too late for. A joined view, or a table of another lake, is looked up as each row
+of the first table arrives, and its later changes don't count: `CREATE` says so.
+
 ### When the stream goes quiet
 
 The watermark moves with the rows, so the last group of a stream that stops waits for the next

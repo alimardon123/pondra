@@ -1256,7 +1256,7 @@ mod tests {
             ("ordered", "SELECT id, amount FROM o ORDER BY id", "full", w("ORDER BY or LIMIT over o looks across its rows")),
             // (a table with a renamed column is read through `query::named`'s view: its source seen all the same)
             ("ranked_renamed", "SELECT id, total FROM ro ORDER BY total DESC LIMIT 2", "full", k("ORDER BY or LIMIT over ro looks across its rows: the whole query is run again after a delete or an update; while rows are only added, the first 2 rows are kept from the change (an added row goes in only ahead of the 2nd)")),
-            ("running_renamed", "SELECT id, total, sum(total) OVER (ORDER BY id) AS running FROM ro", "full", w("a window function over ro looks across its rows")),
+            ("running_renamed", "SELECT id, total, sum(total) OVER (ORDER BY id) AS running FROM ro", "full", k("a window function over ro looks across its rows: the whole query is run again after a delete or an update; while rows are only added, its new rows go on from its last one (one that comes late, before a row it has, runs it whole)")),
             ("sizes", "SELECT n, count(*) AS groups FROM (SELECT g, count(*) AS n FROM o GROUP BY g) AS s GROUP BY n", "full", w("a GROUP BY under it over o looks across its rows")),
             ("above_avg", "SELECT id, amount FROM o WHERE amount > (SELECT avg(amount) FROM o)", "full", w("it reads o twice")),
             // (a subquery over another table: a change of m says nothing of the rows it changes here, so it runs whole, V1)
@@ -1278,7 +1278,7 @@ mod tests {
             ("q4", "SELECT q.category, avg(q.final) AS avg_final FROM (SELECT max(b.price) AS final, a.category FROM auction a JOIN bid b ON a.id = b.auction AND b.date_time BETWEEN a.date_time AND a.expires GROUP BY a.id, a.category) q GROUP BY q.category", "full", w("a GROUP BY under it over auction looks across its rows")),
             ("q5", "SELECT c.w, c.auction, c.num FROM q5_counts c JOIN (SELECT w, max(num) AS maxn FROM q5_counts GROUP BY w) m ON c.w = m.w AND c.num >= m.maxn", "full", w("it reads q5_counts twice")),
             ("q8", "SELECT p.id, p.name, p.w AS starttime FROM (SELECT id, name, date_bin(INTERVAL '10 seconds', date_time) AS w FROM person GROUP BY 1, 2, 3) p JOIN (SELECT seller, date_bin(INTERVAL '10 seconds', date_time) AS w FROM auction GROUP BY 1, 2) a ON p.id = a.seller AND p.w = a.w", "full", w("a GROUP BY under it over person looks across its rows")),
-            ("q9", "SELECT id, item_name, seller, category, auction, bidder, price, bid_date_time FROM (SELECT a.id, a.item_name, a.seller, a.category, b.auction, b.bidder, b.price, b.date_time AS bid_date_time, row_number() OVER (PARTITION BY a.id ORDER BY b.price DESC, b.date_time ASC) AS rownum FROM auction a JOIN bid b ON a.id = b.auction AND b.date_time BETWEEN a.date_time AND a.expires) WHERE rownum <= 1", "by key", k("a window function over auction looks across its rows, each id's apart: the ones a change touches are worked out again")),
+            ("q9", "SELECT id, item_name, seller, category, auction, bidder, price, bid_date_time FROM (SELECT a.id, a.item_name, a.seller, a.category, b.auction, b.bidder, b.price, b.date_time AS bid_date_time, row_number() OVER (PARTITION BY a.id ORDER BY b.price DESC, b.date_time ASC) AS rownum FROM auction a JOIN bid b ON a.id = b.auction AND b.date_time BETWEEN a.date_time AND a.expires) WHERE rownum <= 1", "by key", k("a window function over auction looks across its rows, each id's apart: the ones a delete or an update touches are worked out again; while rows are only added to auction or bid, and to no other table it reads, each key's first row is kept from the change (an added row goes in only ahead of its key's first)")),
             ("q13", "SELECT b.auction, b.bidder, b.price, b.date_time, s.label FROM bid b JOIN side_input s ON b.auction % 10000 = s.id", "incremental", None),
             // random_views.py's joins (`{x}` = 50, `{c}` = 'a')
             ("j_rows", "SELECT o.id, o.c, o.amount, m.who FROM o JOIN m ON o.g = m.g WHERE o.c <> 'a'", "incremental", None),
@@ -1307,6 +1307,7 @@ mod tests {
             "newest" => " (PRIMARY KEY (id))",
             _ => "",
         };
+        let mut moved = vec![];
         for (name, sql, refresh, reason) in shapes {
             let create = format!("CREATE MATERIALIZED VIEW {name}{} AS {sql}", keyed(name));
             let Some(Stmt::Ddl(ds)) = crate::write::parse(&create) else { panic!("{create}") };
@@ -1324,7 +1325,9 @@ mod tests {
             crate::ddl::apply(&lake, d, &crate::auth::Principal::node()).await?;
             let v = lake.cat.get::<View>(&crate::views::view_key(name)).await?.with_context(|| format!("no view {name}"))?;
             let today = (v.rerun.as_ref().map_or("incremental", |r| if r.full.is_some() { "full" } else { "by key" }).to_string(), v.rerun.as_ref().map(|r| r.reason.clone()));
-            assert_eq!(today, (refresh.to_string(), reason), "{name}: made's way, as G1a pinned it: {sql}");
+            if today != (refresh.to_string(), reason.clone()) {
+                moved.push(format!("{name}: {today:?}, not {:?}", (refresh, reason)));
+            }
             let got = way(&plan, &source);
             let noted = || note(source.kept.as_ref().map_or(&plan, |(k, _)| k), &looks_up);
             assert_eq!((got.refresh().to_string(), got.reason.clone()), today, "{name}: the walk picks what made picked: {sql}\n{:#?}", got.nodes);
@@ -1351,6 +1354,7 @@ mod tests {
                 _ => {}
             }
         }
+        assert!(moved.is_empty(), "made's way, as G1a pinned it:\n{}", moved.join("\n"));
         Ok(())
     }
 

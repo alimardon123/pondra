@@ -16605,7 +16605,103 @@ mod tests {
         .await
     }
 
-    /// A view of windows whose new rows go on from each key's last one (ADR-167) is kept from the rows that came while they are past
+    /// Windows kept once over a join: a write to a table they join counts in the groups that are open, however late after the rows it
+    /// joins, and once as late for each group kept already, which stays; of an append table, a keyed one, the far side of an outer
+    /// join, under a sliding window, and where the view was made over rows. (They were joined as the first table's rows came, and
+    /// never again: a payment before its order counted in no window.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn windows_kept_once_take_the_writes_to_the_tables_they_join() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE p (order_id BIGINT, paid BIGINT, ts TIMESTAMP)").await;
+            run("CREATE TABLE o (id BIGINT, region BIGINT, ts TIMESTAMP)").await;
+            run("CREATE TABLE r (id BIGINT PRIMARY KEY, name VARCHAR)").await;
+            run("INSERT INTO r VALUES (1, 'EU'), (2, 'US')").await;
+            let bin = "date_bin(INTERVAL '1 minute', p.ts)";
+            let views = [
+                ("inner_o", format!("SELECT {bin} AS m, sum(p.paid) AS paid, count(*) AS n FROM p JOIN o ON o.id = p.order_id"), "GROUP BY 1"),
+                ("both", format!("SELECT {bin} AS m, r.name, sum(p.paid) AS paid, max(o.ts) AS placed FROM p JOIN o ON o.id = p.order_id JOIN r ON r.id = o.region"), "GROUP BY 1, 2"),
+                ("left_o", format!("SELECT {bin} AS m, count(*) AS n, count(o.id) AS found, avg(p.paid) AS mean FROM p LEFT JOIN o ON o.id = p.order_id"), "GROUP BY 1"),
+                ("among", format!("SELECT {bin} AS m, count(*) AS n FROM p WHERE order_id IN (SELECT id FROM o WHERE region = 1)"), "GROUP BY 1"),
+            ];
+            let made = async |suffix: &str| {
+                for (name, query, by) in &views {
+                    run(&format!("CREATE MATERIALIZED VIEW {name}{suffix} WITH (lateness = '10 minutes') AS {query} {by} EMIT FINAL")).await;
+                    filled(&app, &crate::once::open(&format!("{name}{suffix}"))).await;
+                }
+            };
+            made("").await;
+            run("CREATE MATERIALIZED VIEW slides WITH (lateness = '10 minutes') AS SELECT window_start AS m, sum(p.paid) AS paid FROM p JOIN o ON o.id = p.order_id GROUP BY HOP(p.ts, INTERVAL '1 minute', INTERVAL '2 minutes') EMIT FINAL").await;
+            for sql in [
+                "INSERT INTO p VALUES (1, 70, '2026-01-01 10:00:30'), (2, 9, '2026-01-01 10:01:10'), (4, 1000, '2026-01-01 10:01:30')",
+                "INSERT INTO o VALUES (1, 1, '2026-01-01 09:00:00')",
+                "INSERT INTO p VALUES (1, 5, '2026-01-01 10:00:40')",
+                "INSERT INTO o VALUES (2, 1, '2026-01-01 10:01:00'), (3, 2, '2026-01-01 10:02:00')",
+                "INSERT INTO o VALUES (5, 2, '2026-01-01 10:03:00')",
+            ] {
+                run(sql).await;
+            }
+            made("_later").await;
+            for sql in ["UPDATE r SET name = 'Europe' WHERE id = 1", "UPDATE o SET region = 2 WHERE id = 2", "INSERT INTO p VALUES (3, 3, '2026-01-01 10:02:10'), (5, 4, '2026-01-01 10:02:20')", "DELETE FROM o WHERE id = 5"] {
+                run(sql).await;
+            }
+            // (each view's groups as its query has them now, all of them still open)
+            let mut kept = vec![];
+            for (name, query, by) in &views {
+                kept.push((name, run(&format!("SELECT * FROM ({query} {by}) ORDER BY ALL")).await));
+                crate::views::emit_all(&app).await.unwrap();
+                assert_eq!(run(&format!("SELECT count(*) AS c FROM {name}")).await, "0", "{name}: every group is open");
+            }
+            run("INSERT INTO p VALUES (3, 30, '2026-01-01 11:00:00')").await; // (time moves past them)
+            for (name, want) in &kept {
+                for suffix in ["", "_later"] {
+                    emit_until(&app, &node, &format!("SELECT * FROM {name}{suffix} ORDER BY ALL"), want).await;
+                }
+            }
+            assert_eq!(kept[0].1, "2026-01-01T10:00:00 75 2\n2026-01-01T10:01:00 9 1\n2026-01-01T10:02:00 3 1", "a payment before its order counts");
+            emit_until(&app, &node, "SELECT m, paid FROM slides ORDER BY m", "2026-01-01T09:59:00 75\n2026-01-01T10:00:00 84\n2026-01-01T10:01:00 12\n2026-01-01T10:02:00 3").await;
+            let late = async |name: &str| run(&format!("SELECT late_rows FROM pondra.flows WHERE name = '{name}'")).await;
+            assert_eq!((late("inner_o").await, late("both").await), ("0".to_string(), "0".to_string()));
+
+            // An order for a payment whose minute is kept already, and a region's name: late for those, in time for the open one.
+            run("INSERT INTO o VALUES (4, 1, '2026-01-01 10:01:00')").await;
+            run("UPDATE r SET name = 'America' WHERE id = 2").await;
+            run("INSERT INTO p VALUES (4, 40, '2026-01-01 11:00:10')").await;
+            let open = run(&format!("SELECT * FROM ({} {}) WHERE m >= '2026-01-01 11:00:00' ORDER BY ALL", views[1].1, views[1].2)).await;
+            assert_eq!(open, "2026-01-01T11:00:00 America 30 2026-01-01T10:02:00\n2026-01-01T11:00:00 Europe 40 2026-01-01T10:01:00");
+            run("INSERT INTO p VALUES (9, 1, '2026-01-01 12:00:00')").await;
+            for suffix in ["", "_later"] {
+                emit_until(&app, &node, &format!("SELECT * FROM both{suffix} ORDER BY ALL"), &format!("{}\n{open}", kept[1].1)).await;
+                emit_until(&app, &node, &format!("SELECT * FROM inner_o{suffix} ORDER BY ALL"), &format!("{}\n2026-01-01T11:00:00 70 2", kept[0].1)).await;
+            }
+            assert_eq!(late("inner_o").await, "1", "the minute the order came too late for");
+            assert_eq!(late("among").await, "1", "of the groups its whole query was worked out for, the one that is another now");
+            assert_eq!(late("both").await, "5", "that minute, and the two the name was in, as they were and as they are now");
+            run("UPDATE o SET ts = '2026-01-01 08:00:00' WHERE id = 1").await;
+            assert_eq!((late("inner_o").await, late("both").await), ("1".to_string(), "6".to_string()), "a column that only one of them reads");
+
+            // What can't be: another table's time, a change of the first table's rows, and the join under it as a view of its own.
+            let refused = async |sql: &str| run_sql(&app, &node, sql).await.err().map(|e| (crate::codes::of(&e), format!("{e:#}"))).unwrap_or_else(|| panic!("{sql}: taken"));
+            let (code, said) = refused("CREATE MATERIALIZED VIEW x AS SELECT date_bin(INTERVAL '1 minute', o.ts) AS m, count(*) AS n FROM p JOIN o ON o.id = p.order_id GROUP BY 1 EMIT FINAL").await;
+            assert!(code == "42P17" && said.contains("o.ts is o's"), "{code} {said}");
+            for under in ["SELECT p.paid, o.ts FROM p JOIN o ON o.id = p.order_id", "SELECT p.paid, p.ts - INTERVAL '1 hour' AS ts FROM p", "SELECT p.ts AS made, p.paid, o.ts FROM p JOIN (o JOIN r ON r.id = o.region) ON o.id = p.order_id"] {
+                let (code, said) = refused(&format!("CREATE MATERIALIZED VIEW x AS SELECT date_bin(INTERVAL '1 minute', j.ts) AS m, sum(j.paid) AS paid FROM ({under}) j GROUP BY 1 EMIT FINAL")).await;
+                assert!(code == "42P17" && said.contains("a bucket of its ts as it is there"), "{under}: {code} {said}");
+            }
+            run("CREATE MATERIALIZED VIEW named_under AS SELECT date_bin(INTERVAL '1 minute', j.ts) AS m, avg(j.paid) AS paid FROM (SELECT p.paid, o.region, p.ts FROM p JOIN o ON o.id = p.order_id WHERE p.paid > 1) j GROUP BY 1 EMIT FINAL").await;
+            assert_eq!(refused("UPDATE p SET paid = 0").await.0, "2BP01");
+            run("CREATE MATERIALIZED VIEW live AS SELECT p.order_id, p.paid, p.ts, o.region FROM p JOIN o ON o.id = p.order_id").await;
+            let (code, said) = refused("CREATE MATERIALIZED VIEW x AS SELECT date_bin(INTERVAL '1 minute', ts) AS m, sum(paid) AS paid FROM live GROUP BY 1 EMIT FINAL").await;
+            assert!(code == "0A000" && said.contains("live joins o") && said.contains("in x's own query"), "{code} {said}");
+            run("INSERT INTO o VALUES (6, 1, '2026-01-01 12:00:00')").await;
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A view of windows whose new rows go on from each key's last one (ADR-169) is kept from the rows that came while they are past
     /// their keys' last ones, and worked out by key, or whole, after a late one: beside its query after each kind of write.
     #[tokio::test]
     async fn windows_go_on_from_each_keys_last_row() {

@@ -1,6 +1,6 @@
 //! Windows whose new rows go on from each key's last one: a running total or count, a row's place, the least so far, a moving average, the
 //! value `n` rows before (`sum(x) OVER (PARTITION BY k ORDER BY at)`, `row_number()`, `lag(x)`), over rows that a table's new ones only
-//! add to (`top::grows`, ADR-167).
+//! add to (`top::grows`, ADR-169).
 //!
 //! Where each row that came is past its key's last one in the windows' order, no row the view holds changes, and what the new ones are
 //! follows from the key's last rows as the view shows them: a total goes on from the last total, a lag reads the last value. So a run reads
@@ -8,9 +8,9 @@
 //! every row after it: its run works the keys out again from the table (`rerun.rs`), as one after an update or a delete does.
 use crate::top::{grows, other, peeled, shown, under, Top};
 use anyhow::{bail, Context, Result};
-use datafusion::arrow::array::{ArrayRef, RecordBatch};
+use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array, RecordBatch};
 use datafusion::arrow::compute::{concat_batches, SortOptions};
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
 use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::expr::{WindowFunction, WindowFunctionParams};
@@ -121,6 +121,7 @@ impl GoesOn {
             let x = w.params.args.first().cloned();
             out.push(match (r, x) {
                 (Reads::Answer(_), x) if counts(&w) => match x {
+                    Some(Expr::Literal(v, _)) if v.is_null() => lit(0_i64),
                     Some(x) if !matches!(x, Expr::Literal(..)) => case(x.is_null()).when(lit(true), lit(0_i64)).otherwise(lit(1_i64))?,
                     _ => lit(1_i64), // (a row's place, `count(*)`)
                 },
@@ -136,7 +137,8 @@ impl GoesOn {
     fn answers(&self, win: &Window, j: usize) -> DataType { win.schema.field(win.input.schema().fields().len() + j).data_type().clone() }
 
     /// Each key's last rows of `view` (a plan of its rows, by its own columns), `back` of them, shaped as `came`'s: NULL for a column no
-    /// window reads. (And one more where a tie matters and nothing says which of two is the later: `both` looks for one.)
+    /// window reads; and `nth`, 1 a key's last. (One row more where a tie matters and nothing says which of two is the later: `both` looks
+    /// for one.)
     pub fn last(&self, plan: &LogicalPlan, view: LogicalPlan) -> Result<LogicalPlan> {
         let (_, _, win) = windows(plan).context("windows")?;
         let (at, names) = (self.places(win)?, self.by.iter().chain(self.order.iter().map(|(c, _)| c)).collect::<Vec<_>>());
@@ -168,6 +170,7 @@ impl GoesOn {
                 Reads::Rows(_, None) => lit(1_i64),
             }.alias(format!("a{j}")));
         }
+        out.push(cast(ident(nth), DataType::Int64).alias("nth"));
         Ok(last.project(out)?.build()?)
     }
 
@@ -191,8 +194,8 @@ impl GoesOn {
         }).collect()
     }
 
-    /// `came` and `last` as one set of rows, `last`'s marked (`theirs`), where each row that came is past every one of its key's in `last`,
-    /// and none of those are tied where it matters; else None.
+    /// `came` and `last` as one set of rows, where each row that came is past every one of its key's in `last`, and none of those are tied
+    /// where it matters; else None. Each with its `turn`, which orders tied rows: `last`'s below 0, the earlier the lower, and 0 those that came.
     pub fn both(&self, plan: &LogicalPlan, came: &[RecordBatch], last: &[RecordBatch]) -> Result<Option<Vec<RecordBatch>>> {
         let (_, _, win) = windows(plan).context("windows")?;
         let Some(first) = came.first() else { return Ok(None) };
@@ -204,6 +207,7 @@ impl GoesOn {
             });
             Ok(concat_batches(&schema, &fitted.collect::<Result<Vec<_>>>()?)?)
         };
+        let before = last.iter().flat_map(|b| b.columns()[b.num_columns() - 1].as_primitive::<Int64Type>().values().iter().map(|n| -n)).collect::<Vec<_>>();
         let (came, last) = (fit(came)?, fit(last)?);
         let at = self.places(win)?;
         let (keys, places) = at.split_at(self.by.len());
@@ -224,12 +228,13 @@ impl GoesOn {
         if !k.iter().zip(&o).all(|(k, o)| farthest.get(&k[..]).is_none_or(|far| &o[..] > *far)) {
             return Ok(None);
         }
-        let marked = Arc::new(Schema::new(schema.fields().iter().map(|f| f.as_ref().clone()).chain([Field::new("theirs", DataType::Boolean, false)]).collect::<Vec<_>>()));
-        let mark = |b: RecordBatch, theirs: bool| -> Result<RecordBatch> {
-            let mark = Arc::new(datafusion::arrow::array::BooleanArray::from(vec![theirs; b.num_rows()])) as ArrayRef;
-            Ok(RecordBatch::try_new(marked.clone(), b.columns().iter().cloned().chain([mark]).collect())?)
+        let turned = Arc::new(Schema::new(schema.fields().iter().map(|f| f.as_ref().clone()).chain([Field::new("turn", DataType::Int64, false)]).collect::<Vec<_>>()));
+        let turn = |b: RecordBatch, turns: Vec<i64>| -> Result<RecordBatch> {
+            let turns = Arc::new(Int64Array::from(turns)) as ArrayRef;
+            Ok(RecordBatch::try_new(turned.clone(), b.columns().iter().cloned().chain([turns]).collect())?)
         };
-        Ok(Some(vec![mark(last, true)?, mark(came, false)?]))
+        let new = vec![0; came.num_rows()];
+        Ok(Some(vec![turn(last, before)?, turn(came, new)?]))
     }
 
     /// The view's new rows: `plan` over the rows `both`, its windows as they are but for a place and a count, which go on as sums of ones.
@@ -246,6 +251,7 @@ impl GoesOn {
             for s in &mut p.order_by {
                 s.expr = of(&s.expr)?;
             }
+            p.order_by.push(col("turn").sort(true, false)); // (no two rows that came are told apart by it: a tie of theirs stays one)
             let mut fun = w.fun.clone();
             if matches!(r, Reads::Answer(_)) && counts(&w) {
                 if w.fun.name() == "row_number" {
@@ -257,7 +263,7 @@ impl GoesOn {
             }
             answers.push(Expr::WindowFunction(Box::new(WindowFunction { fun, params: p })).alias(format!("w{j}")));
         }
-        let new = LogicalPlanBuilder::from(both).window(answers)?.filter(Expr::Not(Box::new(col("theirs"))))?;
+        let new = LogicalPlanBuilder::from(both).window(answers)?.filter(col("turn").eq(lit(0_i64)))?;
         let shown = win.schema.iter().enumerate().map(|(i, (q, f))| match i.checked_sub(width) {
             None => col(format!("c{i}")).alias_qualified(q.cloned(), f.name()),
             Some(j) => cast(col(format!("w{j}")), self.answers(win, j)).alias_qualified(q.cloned(), f.name()),
@@ -406,6 +412,7 @@ mod tests {
         };
         assert_eq!(on("sum(n) OVER w AS s").await.as_deref(), Some("109, 1109, 57"));
         assert_eq!(on("row_number() OVER w AS r, lag(n) OVER w AS l").await.as_deref(), Some("2 7, 4 5, 5 100"));
+        assert_eq!(on("row_number() OVER w AS r, lag(n) OVER w AS l, lag(n, 2) OVER w AS m, count(NULL) OVER w AS s").await.as_deref(), Some("2 7  7, 4 5 4 9, 5 100 5 9"), "the tied ones in their places' order; a count of nothing adds none");
         assert_eq!(on("lag(n) OVER w AS l").await, None);
         assert_eq!(on("sum(n) OVER (PARTITION BY k ORDER BY at ROWS UNBOUNDED PRECEDING) AS s").await, None);
     }

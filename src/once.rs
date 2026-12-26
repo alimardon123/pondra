@@ -11,13 +11,18 @@
 //! seconds')` waits for rows that much out of order; `WITH (idle = '1 minute')` moves time on
 //! with the clock once no row has come for that long, so a quiet source's last group is kept too.
 //! Rows later than that are counted (`pondra.flows`' `late_rows`) and stay in their table.
+//!
+//! Over a join, the first table's rows say when a group is over (`elsewhere`). A write to another table it reads changes the
+//! groups that are still open, as a live view's (`View::looks_up`), and counts once for each it comes too late for
+//! (`late_groups`); a group kept already stays as it was kept.
 use crate::codes::coded;
 use crate::store::*;
 use crate::views::{Once, Options, Sessions, View};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::array::{Array, ArrayRef, RecordBatch};
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
-use datafusion::common::ScalarValue;
+use datafusion::common::{Column, ScalarValue};
+use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::sql::sqlparser::ast;
 use std::collections::HashMap;
@@ -109,6 +114,7 @@ fn hop(s: &ast::Select, stmts: &[ast::Statement], written: &str) -> Result<Optio
     let Some(found) = by.iter().find(|e| is(e)) else { return Ok(None) };
     let form = "HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes'): its time column, how often a window starts, and how long each is";
     let args = arguments(found);
+    args.first().map_or(Ok(()), |t| elsewhere(s, t))?;
     let time = match &args[..] {
         [ast::Expr::Identifier(t), _, _] => name(t),
         [ast::Expr::CompoundIdentifier(p), _, _] => name(p.last().expect("a part")),
@@ -121,7 +127,7 @@ fn hop(s: &ast::Select, stmts: &[ast::Statement], written: &str) -> Result<Optio
     }
     let pane = |t: &str| format!("date_bin(INTERVAL '{}', {t})", span(slide));
     let parse = |e: &str| crate::parsed::expression(e);
-    let t = crate::objects::ident(&time);
+    let t = args[0].to_string(); // (as written: `p.ts`, where another table it joins has a `ts` too)
     let made = [parse(&pane(&t))?, parse(&format!("{} + INTERVAL '{}'", pane(&t), span(size)))?];
     let mut stmts = stmts.to_vec();
     let ast::Statement::Query(q) = &mut stmts[0] else { unreachable!() };
@@ -184,6 +190,7 @@ fn session(s: &ast::Select, stmts: &mut [ast::Statement]) -> Result<Option<(Stri
     let is = |e: &ast::Expr| matches!(e, ast::Expr::Function(f) if matches!(f.name.to_string().to_lowercase().as_str(), "session" | "session_window"));
     let Some(found) = by.iter().find(|e| is(e)) else { return Ok(None) };
     let args = arguments(found);
+    args.first().map_or(Ok(()), |t| elsewhere(s, t))?;
     let time = match &args[..] {
         [ast::Expr::Identifier(t), _] => name(t),
         [ast::Expr::CompoundIdentifier(p), _] => name(p.last().expect("a part")),
@@ -309,6 +316,37 @@ fn grows(e: &ast::Expr) -> Grows {
     }
 }
 
+/// The first table a query reads, which its view follows, as its columns are written (`p` of `payments p`), and those it joins.
+fn read(s: &ast::Select) -> Option<(String, Vec<String>)> {
+    let called = |t: &ast::TableFactor| match t {
+        ast::TableFactor::Table { name: n, alias, .. } => alias.as_ref().map(|a| name(&a.name)).or_else(|| n.0.last().and_then(|p| p.as_ident()).map(name)),
+        ast::TableFactor::Derived { alias, .. } => alias.as_ref().map(|a| name(&a.name)),
+        _ => None,
+    };
+    let mut read = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).map(called);
+    let first = read.next()??;
+    let others = read.flatten().filter(|t| *t != first).collect();
+    Some((first, others))
+}
+
+/// The time `e` is written over, where it is another table's than the first (`o.ts`): its rows don't say when a group is over, and
+/// the first may have a column of that name too, whose time would be taken for it. As its refusal says it.
+fn elsewhere(s: &ast::Select, e: &ast::Expr) -> Result<()> {
+    let Some((first, others)) = read(s) else { return Ok(()) };
+    let mut found = None;
+    let _ = crate::walk::visit_expressions(e, |x| {
+        if let ast::Expr::CompoundIdentifier(p) = x {
+            let of = p.len().checked_sub(2).map(|i| name(&p[i])).filter(|t| others.contains(t));
+            found = found.take().or(of.map(|t| (t, x.to_string())));
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    match found {
+        None => Ok(()),
+        Some((t, column)) => Err(coded("42P17", format!("EMIT FINAL: the rows of {first}, the first table in the FROM, say when a group is over, and {column} is {t}'s: group by a time of {first}'s, or name {t} first"))),
+    }
+}
+
 /// The GROUP BY's time bucket: the view's column it is, the source's timestamp column it grows
 /// with, and the expression over that column alone (written `"ts"`).
 fn window(s: &ast::Select, src: &TableMeta) -> Result<(String, String, String)> {
@@ -321,7 +359,7 @@ fn window(s: &ast::Select, src: &TableMeta) -> Result<(String, String, String)> 
         ast::SelectItem::UnnamedExpr(e) => Some((None, e.clone())),
         _ => None,
     }).collect();
-    let (mut found, mut repeats) = (vec![], vec![]);
+    let (mut found, mut repeats, mut others) = (vec![], vec![], None);
     for g in by {
         let item = match g {
             ast::Expr::Identifier(i) => projected.iter().find(|(n, _)| n.as_deref() == Some(&name(i))).cloned().or(Some((Some(name(i)), g.clone()))),
@@ -332,6 +370,10 @@ fn window(s: &ast::Select, src: &TableMeta) -> Result<(String, String, String)> 
             _ => Some(projected.iter().find(|(_, e)| e.to_string() == g.to_string()).cloned().unwrap_or((None, g.clone()))),
         };
         let Some((column, e)) = item else { continue };
+        if let Err(refused) = elsewhere(s, &e) {
+            others = others.or((!matches!(e, ast::Expr::CompoundIdentifier(_))).then_some(refused));
+            continue; // (a key of another table's: no time of this view's)
+        }
         match grows(&e) {
             Grows::With(t) if timestamp(&t) => found.push((column, t, e)),
             Grows::No if named(&e).iter().any(|c| timestamp(c)) => repeats.push(e.to_string()),
@@ -341,7 +383,10 @@ fn window(s: &ast::Select, src: &TableMeta) -> Result<(String, String, String)> 
     let (column, time, mut e) = match found.len() {
         1 => found.remove(0),
         0 if !repeats.is_empty() => bail!(coded("42P17", format!("EMIT FINAL: {} comes back round, so its groups are never over. Group by a time that only grows: date_trunc('hour', ts), date_bin(INTERVAL '5 minutes', ts), CAST(ts AS DATE)", repeats[0]))),
-        0 => bail!(coded("42P17", "EMIT FINAL keeps each group once it's over: GROUP BY a time bucket of a timestamp column, such as date_trunc('minute', ts) AS minute")),
+        0 => {
+            let of = read(s).filter(|(_, others)| !others.is_empty()).map_or(String::new(), |(first, _)| format!(" of {first}, the first table in the FROM"));
+            return Err(others.unwrap_or_else(|| coded("42P17", format!("EMIT FINAL keeps each group once it's over: GROUP BY a time bucket of a timestamp column{of}, such as date_trunc('minute', ts) AS minute"))));
+        }
         _ => bail!(coded("42P17", format!("EMIT FINAL: one time bucket in the GROUP BY, not {} and {}", found[0].2, found[1].2))),
     };
     let column = column.ok_or_else(|| coded("42P17", format!("EMIT FINAL: name the window in the SELECT, as {e} AS window_start")))?;
@@ -428,11 +473,7 @@ pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &
     if hi.is_null() || (done > 0 && lo == hi) {
         return Ok(Did::Nothing);
     }
-    let node = crate::auth::Principal::node().scope; // (the node's own work)
-    let ctx = crate::query::session_for(lake, "", "", None, &node).await?;
-    let meta: Arc<TableMeta> = Arc::new(lake.cat.get(&table_key(view)).await?.with_context(|| format!("no table {view}"))?);
-    let open = crate::query::table_view_once(lake, &ctx, view, meta.clone(), None, &node).await?;
-    ctx.register_table("__open", crate::query::named(&ctx, open, &meta, false)?)?;
+    let (ctx, meta) = opened(lake, view, None).await?;
     if let Some(h) = &o.hop {
         let rows = crate::engine::sql(&ctx, &windows(&meta, o, h, (done > 0).then_some(&lo), &hi)?).await?.collect().await?;
         let n = rows.iter().map(RecordBatch::num_rows).sum::<usize>() as u64;
@@ -516,6 +557,95 @@ pub async fn late(lake: &Lake, view: &str, v: &View, o: &Once, rows: &[RecordBat
     Ok(Some(late_batch(&o.into, v.fill.as_ref().map_or("", |f| f.id.as_str()), n)?))
 }
 
+/// The groups kept already that a write to a table `v` joins changes: each counted late once, as the write's rows are of no time the view
+/// goes by. `now`: rows of `{v}$open` it adds, or, with `touched` (their keys), the rows those groups have now in place of what they had.
+pub async fn late_groups(lake: &Lake, view: &str, v: &View, o: &Once, now: &RecordBatch, touched: Option<&RecordBatch>) -> Result<Option<RecordBatch>> {
+    let done: u64 = lake.cat.get(&producer_key(&format!("emit:{}", crate::views::job_id(view, v)))).await?.unwrap_or(0);
+    if done == 0 {
+        return Ok(None);
+    }
+    let lo = marks(&planned(lake, &v.source, o).await?, &[done as i64])?.remove(0);
+    let kept = |b: &RecordBatch| -> Result<RecordBatch> {
+        let times = datafusion::arrow::compute::cast(b.column_by_name(&o.column).with_context(|| format!("no column {}", o.column))?, &lo.data_type())?;
+        Ok(datafusion::arrow::compute::filter_record_batch(b, &datafusion::arrow::compute::kernels::cmp::lt(&times, &lo.to_scalar()?)?)?)
+    };
+    let now = kept(now)?;
+    let n = match touched.map(kept).transpose()? {
+        None => now.num_rows(),
+        Some(touched) if touched.num_rows() == 0 => 0,
+        Some(touched) => {
+            let (ctx, meta) = opened(lake, view, Some(lake.visible())).await?;
+            let was = ctx.table("__open").await?.filter(datafusion::prelude::ident(&o.column).lt(datafusion::prelude::lit(lo.clone())))?.collect().await?;
+            changed(&meta, &touched, &was, &now)?
+        }
+    };
+    match n as i64 {
+        0 => Ok(None),
+        n => Ok(Some(late_batch(&o.into, v.fill.as_ref().map_or("", |f| f.id.as_str()), n)?)),
+    }
+}
+
+/// How many of the groups `touched` have other rows in `now` than in `was` (rows of `meta`'s columns, any others of `was` left alone).
+fn changed(meta: &TableMeta, touched: &RecordBatch, was: &[RecordBatch], now: &RecordBatch) -> Result<usize> {
+    use datafusion::arrow::row::{RowConverter, SortField};
+    use std::collections::HashSet;
+    let schema = meta.schema()?;
+    let converter = |s: &Schema| Ok::<_, anyhow::Error>(RowConverter::new(s.fields().iter().map(|f| SortField::new(f.data_type().clone())).collect())?);
+    let at = meta.key.iter().map(|k| Ok(schema.index_of(k)?)).collect::<Result<Vec<_>>>()?;
+    let (keys, all) = (converter(&schema.project(&at)?)?, converter(&schema)?);
+    let mut sides: [HashSet<(Vec<u8>, Vec<u8>)>; 2] = Default::default();
+    for (side, rows) in [(0, was), (1, std::slice::from_ref(now))] {
+        for b in rows {
+            let b = crate::query::conform(b, &schema)?;
+            let (k, r) = (keys.convert_columns(b.project(&at)?.columns())?, all.convert_columns(b.columns())?);
+            sides[side].extend((0..b.num_rows()).map(|i| (k.row(i).as_ref().to_vec(), r.row(i).as_ref().to_vec())));
+        }
+    }
+    let of = touched.project(&meta.key.iter().map(|k| Ok(touched.schema().index_of(k)?)).collect::<Result<Vec<_>>>()?)?;
+    let of = keys.convert_columns(crate::query::cast_as(&of, &Arc::new(schema.project(&at)?))?.columns())?;
+    let touched: HashSet<&[u8]> = of.iter().map(|r| r.data()).collect();
+    let [was, now] = &sides;
+    Ok(was.symmetric_difference(now).map(|(k, _)| &k[..]).filter(|k| touched.contains(k)).collect::<HashSet<_>>().len())
+}
+
+/// `{v}$open`'s rows as of `upto` (None: now), as `__open` in a session of their own, and its entry.
+pub(crate) async fn opened(lake: &Lake, view: &str, upto: Option<u64>) -> Result<(datafusion::prelude::SessionContext, Arc<TableMeta>)> {
+    let node = crate::auth::Principal::node().scope; // (the node's own work)
+    let ctx = crate::query::session_for(lake, "", "", None, &node).await?;
+    let meta: Arc<TableMeta> = Arc::new(lake.cat.get(&table_key(view)).await?.with_context(|| format!("no table {view}"))?);
+    let open = crate::query::table_view_once(lake, &ctx, view, meta.clone(), upto, &node).await?;
+    ctx.register_table("__open", crate::query::named(&ctx, open, &meta, false)?)?;
+    Ok((ctx, meta))
+}
+
+/// Refuses a view whose groups go by anything but `o.time` as `source` has it (`is_time`): a time of another table's under a subquery, or one
+/// renamed or worked out there, isn't what the watermark is of, and its groups would be kept too soon, or never.
+pub(crate) fn by_its_time(plan: &LogicalPlan, o: &Once, source: &str) -> Result<()> {
+    let Some(LogicalPlan::Aggregate(a)) = crate::views::top_aggregate(plan) else { return Ok(()) }; // (`merges` refuses it)
+    let of = crate::query::table_ref(source);
+    let time = |e: &Expr| e.column_refs().into_iter().any(|c| is_time(&a.input, c, &of, &o.time));
+    match a.group_expr.iter().any(time) {
+        true => Ok(()),
+        false => Err(coded("42P17", format!("EMIT FINAL: the rows of {source}, the first table in the FROM, say when a group is over: group by a bucket of its {} as it is there, not of another table's or of one worked out in a subquery", o.time))),
+    }
+}
+
+/// Whether column `c` of `plan`'s rows is `time` of the table `of`, through projections that only name it, filters and joins.
+fn is_time(plan: &LogicalPlan, c: &Column, of: &datafusion::common::TableReference, time: &str) -> bool {
+    if crate::rerun::names(plan, of) {
+        return c.name == time;
+    }
+    let Ok(i) = plan.schema().index_of_column(c) else { return false };
+    match plan {
+        LogicalPlan::Projection(p) => p.expr.get(i).is_some_and(|e| match e.clone().unalias_nested().data {
+            Expr::Column(c) => is_time(&p.input, &c, of, time),
+            _ => false,
+        }),
+        LogicalPlan::SubqueryAlias(a) => is_time(&a.input, &Column::from(a.input.schema().qualified_field(i)), of, time),
+        _ => plan.inputs().iter().any(|p| p.schema().has_column(c) && is_time(p, c, of, time)),
+    }
+}
+
 /// `n` late rows of `view` (its fill `id`), as a `pondra$expectations` row: the count `pondra.flows` shows.
 pub fn late_batch(view: &str, id: &str, n: i64) -> Result<RecordBatch> {
     use datafusion::arrow::array::{Int64Array, StringArray};
@@ -573,6 +703,26 @@ mod tests {
     fn bucket(sql: &str) -> Result<(String, String, String)> {
         let src = TableMeta::with_columns(vec![("ts".into(), "Timestamp(Microsecond, None)".into()), ("user".into(), "Utf8".into()), ("n".into(), "Int64".into())]);
         window(&select(sql)?.0, &src)
+    }
+
+    /// Over a join, the first table's times are the view's: one written as another table's is named, never taken for the first's column
+    /// of that name; a plain key of another table's is a key like any other.
+    #[test]
+    fn a_window_of_a_join_is_the_first_tables() {
+        let w = |sql: &str| bucket(sql).map(|(c, t, e)| format!("{c}|{t}|{e}")).map_err(|e| e.to_string());
+        let join = "FROM c JOIN orders o ON o.id = c.n";
+        assert_eq!(w(&format!("SELECT date_trunc('minute', c.ts) AS m, o.ts AS placed, count(*) {join} GROUP BY 1, 2")).unwrap(), "m|ts|date_trunc('minute', \"ts\")");
+        let refused = w(&format!("SELECT date_trunc('minute', o.ts) AS m, count(*) {join} GROUP BY 1")).unwrap_err();
+        assert!(refused.contains("o.ts is o's") && refused.contains("the rows of c"), "{refused}");
+        let refused = w(&format!("SELECT date_trunc('minute', placed_at) AS m, count(*) {join} GROUP BY 1")).unwrap_err();
+        assert!(refused.contains("a timestamp column of c, the first table"), "{refused}");
+        let asked = |by: &str| select(&format!("SELECT o.region, count(*) AS n {join} GROUP BY o.region, {by}")).unwrap();
+        let (s, stmts) = asked("HOP(o.ts, INTERVAL '1 minute', INTERVAL '5 minutes')");
+        assert!(hop(&s, &stmts, "").err().unwrap().to_string().contains("o.ts is o's"));
+        let (s, stmts) = asked("HOP(c.ts, INTERVAL '1 minute', INTERVAL '5 minutes')");
+        assert!(hop(&s, &stmts, "").unwrap().unwrap().0.contains("date_bin(INTERVAL '1 minute', c.ts) AS window_start"));
+        let (s, mut stmts) = asked("SESSION(o.ts, INTERVAL '5 minutes')");
+        assert!(session(&s, &mut stmts).err().unwrap().to_string().contains("o.ts is o's"));
     }
 
     #[test]

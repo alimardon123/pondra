@@ -4771,8 +4771,14 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
     if !plain {
         // (every group: the ones it holds, and the ones its query gives now)
         let named = keys.iter().map(|k| format!("\"{}\"", k.replace('"', "\"\""))).collect::<Vec<_>>().join(", ");
-        let held = format!("SELECT {named} FROM {}", crate::write::sql_name(target));
-        let held = frame_rows(&lake.node, session_for(lake, &held, "", Some(at), scope).await?.sql(&held).await?).await?;
+        let held = match crate::sys::hidden(target) {
+            true => crate::once::opened(lake, target, Some(at)).await?.0.sql(&format!("SELECT {named} FROM __open")).await?, // (no session finds it by name)
+            false => {
+                let held = format!("SELECT {named} FROM {}", crate::write::sql_name(target));
+                session_for(lake, &held, "", Some(at), scope).await?.sql(&held).await?
+            }
+        };
+        let held = frame_rows(&lake.node, held).await?;
         for b in held.iter().chain(&frame_rows(&lake.node, now.clone()).await?) {
             let idx = keys.iter().map(|k| b.schema().index_of(k)).collect::<std::result::Result<Vec<_>, _>>()?;
             touched.push(b.project(&idx)?);

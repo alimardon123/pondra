@@ -1190,11 +1190,17 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
         crate::routines::heard(crate::answer::Notice::notice(format!("{name} reads more than one table: it is worked out by key at each tick ({words}) once every node runs a release that knows the lake's format {}; until then its whole query runs again at each tick. Make it again then to work it out by key", crate::format::JOINED_KEYS)));
     }
     let mut way = crate::rules_of_change::way(&plan, &seen);
+    if let Some(o) = &keep {
+        crate::once::by_its_time(&plan, o, &source)?;
+    }
+    if let (Some(o), Some(u)) = (&keep, upstream.as_ref().filter(|u| by_source(u, &src))) {
+        return Err(coded("0A000", format!("{source} joins {}, so a write to {} changes rows {source} has, and EMIT FINAL keeps each group once: write that join in {}'s own query (SELECT … FROM a JOIN b ON … GROUP BY … EMIT FINAL), whose open groups take such a write", u.looks_up.join(", "), if u.looks_up.len() == 1 { "it" } else { "one of them" }, o.into)));
+    }
     // (a view kept from each change that reads a table beside its source no write's rows reach runs whole (`Source::unfollowed`),
     // and `way` is asked again with that. Only for a plain view that isn't a newest-row one (`looks_up_of` mustn't plan its
     // query) and isn't scheduled: a view with history, checks, EMIT FINAL or windows looks such a table up as each row
-    // arrives, which the view says once)
-    let can = !partial && replaced_by.is_none() && upstream.as_ref().is_none_or(|u| u.ids) && emit.is_none() && keep.is_none() && history.is_none();
+    // arrives, which the view says once; EMIT FINAL's only one no write's rows reach, as a view's or another lake's table)
+    let can = !partial && replaced_by.is_none() && upstream.as_ref().is_none_or(|u| u.ids) && emit.is_none() && history.is_none();
     if way.step.is_none() && newest.is_none() && moves.words(lag_secs).is_none() {
         if let Ok((_, planned, _, _, _, merge)) = &kept {
             if plain {
@@ -1395,7 +1401,7 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
 /// The tables view `name` (its query as written, `written`, as `planned` plans it, and the columns `merge` adds up) looks
 /// up as each write arrives (`View::looks_up`, M18b), with `rows`: whether it is a row view of joins (M18c,
 /// `rules_of_change::plain_joins`). Else none: `can` is false when something else stops it (a source of partial rows or
-/// worked out as it is read, a view kept by key, one of each key's newest row, a view without ids, windows, EMIT FINAL or
+/// worked out as it is read, a view kept by key, one of each key's newest row, a view without ids, windows or
 /// history: never a view run again, whose query's shape this reads), and `checks` says it has EXPECT checks, which only a
 /// row view's rows can test. Each of this lake, not a view's, read whole (`followable_tables`).
 #[allow(clippy::too_many_arguments)]
@@ -1717,6 +1723,7 @@ pub(crate) fn table_checked(meta: &TableMeta, table: &str, producer: &str, found
 async fn create_sessions(lake: &Lake, name: &str, sql: &str, source: String, src: &TableMeta, mut s: Sessions, from: Vec<String>, scope: &crate::rights::Scope) -> Result<()> {
     ensure!(timestamp(src, &s.time), coded("42703", format!("sessions: {} is not a timestamp column of {source}", s.time)));
     ensure!(s.gap_secs > 0, coded("22023", "sessions: the gap must be at least a second"));
+    holds_joined(lake, name, &source, src).await?;
     let with = sessionized(sql)?;
     let ctx = crate::query::over_ctx(lake, &source, extended(src, &s.time)?, vec![], &with, scope).await?;
     let plan = crate::engine::sql(&ctx, &with).await?.logical_plan().clone();
@@ -2607,7 +2614,10 @@ async fn follows_body(lake: &Lake, table: &str, append: bool, old: bool, read: &
         let name = view.as_str();
         read.push(name.to_string());
         let meta: TableMeta = lake.cat.get(&table_key(name)).await?.context("view without table")?;
-        match unfollowable(lake, &v, &meta, append).await? {
+        // (EMIT FINAL's view takes the writes to the tables it joins: the groups still open are worked out again, and those kept
+        // stay as they were)
+        let joined = v.once.is_some() && v.source != table;
+        match if joined { None } else { unfollowable(lake, &v, &meta, append).await? } {
             Some(w) => not.push(format!("view {} ({w})", v.shown(name))),
             None => {
                 let rework = v.inline() && !meta.merge.is_empty() && (v.looks_up.iter().any(|t| t == table) || (old && !subtracts(&meta)));
@@ -2647,6 +2657,15 @@ async fn marked(lake: &Lake, views: &[String]) -> Result<()> {
     }
     if !puts.is_empty() {
         lake.cat.commit(puts, &[]).await?;
+    }
+    Ok(())
+}
+
+/// A view of sessions or of matches (`name`) over a row view of joined tables (`source`, `by_source`) takes each of its rows once: from
+/// then on a write to a table that view joins, which changes rows it has, is refused (`can_follow_joined`). Said as it is made.
+pub(crate) async fn holds_joined(lake: &Lake, name: &str, source: &str, src: &TableMeta) -> Result<()> {
+    if let Some(u) = lake.cat.get::<View>(&view_key(source)).await?.filter(|u| by_source(u, src)) {
+        crate::routines::heard(crate::answer::Notice::notice(format!("{source} joins {0}, and {name} takes each row of {source} once: from now on a write to {0} is refused while {name} is there. A join of two streams (WITH (join = 'streams', time = …, within_secs = …)) takes both tables' writes", u.looks_up.join(", "))));
     }
     Ok(())
 }
@@ -2807,7 +2826,7 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
         // M18b, and a flush whose view rows read the source as it was goes back to be packed again (catalog log.rs
         // `reworks && since(source)`).
         let alone: Option<String> = match joined.as_slice() {
-            [(t, back, _)] if !meta.merge.is_empty() && !by_source(&v, &meta) && v.once.is_none() && back.iter().all(|b| b.num_rows() == 0)
+            [(t, back, _)] if !meta.merge.is_empty() && !by_source(&v, &meta) && back.iter().all(|b| b.num_rows() == 0)
                 && rows.iter().flatten().all(|(b, _)| b.num_rows() == 0) && old.is_empty() => {
                 let plain = lake.cat.get::<TableMeta>(&table_key(t)).await?.is_some_and(|m| m.key.is_empty() && m.merge.is_empty());
                 let (_, node) = own_work(lake);
@@ -2830,6 +2849,14 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
             let run = by_run(rows.iter().flatten().cloned().collect(), false).into_iter().map(|(r, _)| r).collect::<Vec<_>>().join(", ");
             let new: Vec<RecordBatch> = rows.into_iter().flatten().map(|(b, _)| b).filter(|b| b.num_rows() > 0).collect();
             let (marks, now, was) = rework(lake, &target, &v, &meta, &old, &new, joined, followed.contains(&target)).await?;
+            if let Some(o) = &v.once {
+                // (its source's rows for groups kept already, or, in a commit with none, the groups kept that this write changes)
+                let late = match crate::once::late(lake, &target, &v, o, &new).await? {
+                    Some(l) => Some(l),
+                    None => crate::once::late_groups(lake, &target, &v, o, &now, Some(&marks)).await?,
+                };
+                out.extend(late.map(|l| (EXPECTED.to_string(), l)));
+            }
             let (kept, also, rejected) = expected(&target, &v, &meta.typed_schema()?, now, false, &run)?;
             out.push((target.clone(), datafusion::arrow::compute::concat_batches(&marks.schema(), &[marks.clone(), crate::query::conform(&kept, &marks.schema())?])?));
             out.extend(also);
@@ -2848,12 +2875,15 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
                     None => view_rows(lake, &v, &meta, &rows, false).await?,
                 };
                 let (kept, also, rejected) = expected(&target, &v, &meta.typed_schema()?, rows_now, false, &run)?;
+                if let (Some(o), Some(_)) = (&v.once, &alone) {
+                    parts.extend(crate::once::late_groups(lake, &target, &v, o, &kept, None).await?.map(|l| (EXPECTED.to_string(), l, String::new())));
+                }
                 parts.push((target.clone(), kept, run.clone()));
                 parts.extend(also.into_iter().map(|(t, b)| (t, b, String::new())));
                 if let (Some(r), Some(with_id)) = (rejected, takes) {
                     parts.push((crate::rejects::TABLE.to_string(), crate::rejects::as_taken(r, with_id)?, String::new()));
                 }
-                if let Some(o) = &v.once {
+                if let (Some(o), None) = (&v.once, &alone) {
                     parts.extend(crate::once::late(lake, &target, &v, o, &rows).await?.map(|l| (EXPECTED.to_string(), l, String::new()))); // (rows for groups already kept)
                 }
             }
