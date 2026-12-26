@@ -5496,6 +5496,38 @@ pub async fn by_name<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Res
     Ok(Some(format!("{into} ({}) {rows}", cols.iter().map(|c| name(&c.name)).collect::<Vec<_>>().join(", "))))
 }
 
+// ---------------------------------------------------------------- DESCRIBE, SHOW and SUMMARIZE in a FROM
+
+/// DuckDB's `FROM (DESCRIBE t)`, `(SUMMARIZE t)` and `(SHOW TABLES)`, as a query of their rows: each as the query the statement
+/// itself is answered by. None where `sql` has none.
+pub async fn told_within<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Result<Option<String>> {
+    static TOLD: crate::text::Look = crate::text::Look::new(&["describe", "summarize", "show"], || Regex::new(r"(?i)\(\s*(?:describe|summarize|show)\b").expect("a regex"));
+    if !TOLD.is_match(sql) {
+        return Ok(None);
+    }
+    let Some(tokens) = crate::text::tokens(sql) else { return Ok(None) };
+    let solid = tokens.solid();
+    let is = |i: usize, among: &[&str]| matches!(solid.get(i).map(|t| t.token), Some(Token::Word(w)) if w.quote_style.is_none() && among.iter().any(|k| w.value.eq_ignore_ascii_case(k)));
+    let mut edits = vec![];
+    for i in 1..solid.len() {
+        if !matches!(solid[i].token, Token::LParen) || !is(i + 1, &["describe", "summarize", "show"]) || !(is(i - 1, &["from", "join", "as"]) || matches!(solid[i - 1].token, Token::Comma)) {
+            continue;
+        }
+        let Some(end) = crate::text::closing(&sql[solid[i].start..]).map(|n| solid[i].start + n) else { continue };
+        let own = match crate::front::Host::own(host, &sql[solid[i + 1].start..end]).await? {
+            crate::front::Own::Answer(q) => Some(q),
+            crate::front::Own::Go(said) => match (summarize(host, &said).await?, describe(host, &said).await?) {
+                (None, None) => show_columns(host, &said).await?,
+                (summary, columns) => summary.or(columns),
+            },
+        };
+        if let Some(q) = own {
+            edits.push((solid[i].end, end, q));
+        }
+    }
+    Ok(if edits.is_empty() { None } else { crate::text::spliced(sql, edits) })
+}
+
 // ---------------------------------------------------------------- SUMMARIZE
 
 /// DuckDB's `SUMMARIZE t` (or `SUMMARIZE SELECT …`): a row per column (its type, least and
