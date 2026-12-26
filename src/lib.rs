@@ -124,6 +124,7 @@ mod duck_dates;
 mod duck_structs;
 mod duck_math;
 mod date_bins;
+mod days;
 mod quantiles;
 mod modes; // (mode(x): each value counted once for its group, in one table of all the groups')
 mod duck_aggs;
@@ -233,6 +234,8 @@ mod first_rows; // (each group's first row held before the sort of a `row_number
 mod nans;
 mod one_report;
 mod true_orders;
+mod cut_first; // (a LIMIT's and an OFFSET's rows are cut before another order sorts them: where `true_orders` has the sorts placed)
+mod merge_joins; // (a sort-merge join's condition reads the columns it names: a query run again when memory ran out has them)
 mod struct_nulls;
 mod zeros_in;
 mod sql_order;
