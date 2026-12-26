@@ -2661,8 +2661,8 @@ class _Writer:
     def insertInto(self, name, overwrite=False):
         self.df._gather()
         f = _written(self.df._f)
-        if not overwrite:
-            return f.write_table(name, "append")
+        if not overwrite:  # (by place, as PySpark's: saveAsTable's append goes by name)
+            return self.df.spark.con._run(f"INSERT INTO {_table_name(name)} {f.sql}", f._params, f._sent)
         # The table kept, its rows replaced by the frame's in one statement, as PySpark's overwrite is: a MERGE that inserts
         # every row of the frame and deletes every row it had. One statement reads the frame as of its start, so a frame
         # that reads the table itself (`spark.table("t").filter(…)`) gives the rows it had (BEGIN; DELETE; INSERT read the
