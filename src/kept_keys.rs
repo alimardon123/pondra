@@ -20,11 +20,12 @@
 //! join that builds one table is asked (`CollectLeft`): its probe side is read once that is built. The plan's text is as
 //! it was (`shown`). A plan run again from the start, as a recursive query's step is each round, tells and looks up nothing.
 use crate::in_turn::Kept;
+use crate::lanes::{ahead, Eights};
 use crate::narrow::Base;
 use crate::optimize::rows;
 use crate::shown::{Runs, ShownExec};
 use crate::unread::{Cell, Unread};
-use datafusion::arrow::array::{Array, ArrayRef, UInt32Array};
+use datafusion::arrow::array::{Array, ArrayRef, ArrowNativeTypeOp, UInt32Array};
 use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::config::ConfigOptions;
@@ -178,7 +179,7 @@ impl KeptKeys {
 /// change asks for few: that none of the 64 is asked for is a look at a word or two of the bits, not 64 looks (a customer's
 /// change reads all the line items by their order). Where most blocks do have one, or a block's keys are apart, no more are
 /// looked at so.
-fn among<T: Copy + Ord + Into<i64>>(held: &[T], less: i64, bits: &[u64], nulls: Option<&NullBuffer>, kept: Kept) -> Kept {
+fn among<T: ArrowNativeTypeOp + Ord + Into<i64>>(held: &[T], less: i64, bits: &[u64], nulls: Option<&NullBuffer>, kept: Kept) -> Kept {
     let at = |key: T| Into::<i64>::into(key).wrapping_sub(less) as usize;
     let has = |key: T| bits.get(at(key) / 64).map_or(1, |word| word >> (at(key) % 64) & 1);
     let all = match kept {
@@ -194,6 +195,7 @@ fn among<T: Copy + Ord + Into<i64>>(held: &[T], less: i64, bits: &[u64], nulls: 
             near(at(least), at(most)) && bits.get(at(least) / 64..=at(most) / 64).is_some_and(|words| words.iter().all(|word| *word == 0))
         }
     };
+    let eights = Eights::of::<T>(less, bits);
     let mut worth = TRIES; // (a block passed over pays for one looked at in vain)
     let words = held.chunks(64).map(|block| {
         if worth > 0 {
@@ -203,7 +205,11 @@ fn among<T: Copy + Ord + Into<i64>>(held: &[T], less: i64, bits: &[u64], nulls: 
             }
             worth -= 1;
         }
-        block.iter().rev().fold(0, |word, &key| word << 1 | has(key)) // (from the last row: a shift by one takes a third of one by the row's place)
+        let whole = <&[T; 64]>::try_from(block).ok().inspect(|block| ahead(block));
+        match (&eights, whole) {
+            (Some(eights), Some(block)) => eights.look(block),
+            _ => block.iter().rev().fold(0, |word, &key| word << 1 | has(key)), // (from the last row: a shift by one takes a third of one by the row's place)
+        }
     });
     let mut mask = BooleanBuffer::new(words.collect::<Vec<u64>>().into(), 0, held.len());
     for also in [nulls.map(|n| n.inner()), all.as_ref()].into_iter().flatten() {
@@ -383,11 +389,13 @@ fn asked(plan: &Arc<dyn ExecutionPlan>, at: usize, join: &Asks) -> Result<Option
     } else if let Some(a) = plan.downcast_ref::<AggregateExec>().filter(|a| a.group_expr().is_single() && a.limit_options().is_none()) {
         a.group_expr().expr().get(at).and_then(|(e, _)| column(e))
     } else if let Some(j) = plan.downcast_ref::<HashJoinExec>() {
-        // (from its probe side alone: the build side is read before the join above has its keys, or without need)
+        // (from its probe side alone: the build side is read before the join above has its keys, or without need. An outer or an
+        // anti join of that side answers each of its rows by itself: one the join above drops may as well not come. TPC-DS q78's
+        // sales that never came back, of one year)
         let at = j.projection.as_ref().map_or(Some(at), |p| p.get(at).copied());
         let probe = match j.join_type() {
-            JoinType::Inner => at.and_then(|at| at.checked_sub(j.left().schema().fields().len())),
-            JoinType::RightSemi | JoinType::RightAnti => at, // (a row it leaves out it leaves out by the row's own key and values)
+            JoinType::Inner | JoinType::Right => at.and_then(|at| at.checked_sub(j.left().schema().fields().len())),
+            JoinType::RightSemi | JoinType::RightAnti => at,
             _ => None,
         };
         let Some(probe) = probe else { return Ok(None) };
@@ -587,6 +595,9 @@ mod tests {
             // (a scan under a filter, or under the keys' own step, counts the rows it read, not those it hands up)
             ("SELECT x.i, x.p, dim.name FROM (SELECT * FROM t UNION ALL SELECT * FROM t WHERE i % 2 = 0) x JOIN dim USING (k)", false),
             ("SELECT t.i, t.p FROM t JOIN dim USING (k) JOIN far ON far.s = t.s", true),
+            // (under a join that keeps its rows, or those with no key there)
+            ("SELECT t.i, t.p, dim.name FROM t LEFT JOIN far ON far.s = t.s JOIN dim ON dim.k = t.k WHERE far.d IS NULL", true),
+            ("SELECT x.i, x.p, dim.name FROM (SELECT * FROM t WHERE NOT EXISTS (SELECT 1 FROM far WHERE far.s = t.s)) x JOIN dim ON dim.k = x.k", true),
             // (a key of as many values as rows)
             ("SELECT t.k, t.p, few_i.name FROM t JOIN few_i USING (i)", true),
             ("SELECT t.p, few_i.name FROM t JOIN few_i USING (i) JOIN dim USING (k)", true),

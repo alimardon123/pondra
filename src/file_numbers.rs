@@ -245,7 +245,7 @@ impl FileOpener for Opener {
             let (at, size) = (file.object_meta.location, file.object_meta.size);
             let bytes = match file.range {
                 Some(r) => AlignedBoundaryStream::new(store, at, r.start as u64, r.end as u64, size, b'\n').await?.boxed(),
-                None => file_bytes(store, at, size).await?,
+                None => crate::buckets::streamed(store.get(&at).await?),
             };
             let bytes = compression.convert_stream(bytes.map_err(DataFusionError::from).boxed())?;
             let bytes = (if whole { lines(bytes) } else { bytes }).fuse();
@@ -406,7 +406,7 @@ impl ObjectStore for Checked {
         let got = self.inner.get_opts(at, options).await?;
         let (meta, bytes, attributes) = (got.meta.clone(), got.range.clone(), got.attributes.clone());
         let (range, name) = (self.range.clone(), at.filename().unwrap_or_default().to_string());
-        let read = got.into_stream().and_then(move |chunk| {
+        let read = crate::buckets::streamed(got).and_then(move |chunk| {
             let passes = range.lock().unwrap_or_else(PoisonError::into_inner).passes(&chunk);
             let words = || format!("a quoted value of {name} holds line ends: {LINES_IN_VALUES}");
             futures::future::ready(if passes { Ok(chunk) } else { Err(datafusion::object_store::Error::Generic { store: "csv", source: Box::new(Coded("22P04", words())) }) })
@@ -427,7 +427,7 @@ impl ObjectStore for Checked {
 
 /// A file's columns from its first `most` objects, and how many it has of them. `whole`: they aren't one a line (`json_lines::lines`).
 async fn first_objects(store: &Arc<dyn ObjectStore>, object: &ObjectMeta, compression: FileCompressionType, whole: bool, most: usize) -> Result<(Schema, usize)> {
-    let bytes = file_bytes(store.clone(), object.location.clone(), object.size).await?;
+    let bytes = crate::buckets::streamed(store.get(&object.location).await?);
     let bytes = compression.convert_stream(bytes.map_err(DataFusionError::from).boxed())?;
     let mut pieces = if whole { lines(bytes) } else { bytes };
     let (mut head, mut objects, mut blank) = (vec![], 0, true);
@@ -443,14 +443,6 @@ async fn first_objects(store: &Arc<dyn ObjectStore>, object: &ObjectMeta, compre
         head.extend_from_slice(&piece);
     }
     Ok(infer_json_schema(head.as_slice(), Some(most))?)
-}
-
-/// A file's bytes from its start: the store's own stream, or a local file's 4 MB at a time.
-async fn file_bytes(store: Arc<dyn ObjectStore>, at: Path, size: u64) -> datafusion::object_store::Result<BoxStream<'static, datafusion::object_store::Result<Bytes>>> {
-    Ok(match store.get(&at).await? {
-        got if matches!(got.payload, GetResultPayload::Stream(_)) => got.into_stream(),
-        _ => pieces(store, at, size), // (a local file: its own stream comes 8 KB a step)
-    })
 }
 
 /// A key no column has, which the strict reader refuses (`column 'k' missing from schema`, with `whilst decoding field 'o': `
@@ -470,15 +462,6 @@ fn late_key(e: ArrowError) -> DataFusionError {
         Some(top) => format!("{}.{key}: a key the first rows don't have: name {top}'s type, read_json(…, types => {{'{top}': 'STRUCT(…)'}}) (STRUCT(…)[] for a list of them), or every column you want, columns => {{…}}, or leave such keys out, union_by_name => true", objects.join(".")),
     };
     DataFusionError::External(Box::new(crate::codes::Violation(words, "22P02")))
-}
-
-/// A file read 4 MB at a time.
-fn pieces(store: Arc<dyn ObjectStore>, at: Path, size: u64) -> BoxStream<'static, datafusion::object_store::Result<Bytes>> {
-    const PIECE: u64 = 4 << 20;
-    futures::stream::iter((0..size).step_by(PIECE as usize)).then(move |from| {
-        let (store, at) = (store.clone(), at.clone());
-        async move { store.get_range(&at, from..size.min(from + PIECE)).await }
-    }).boxed()
 }
 
 #[cfg(test)]

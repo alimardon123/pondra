@@ -131,7 +131,7 @@ impl Shaped {
     pub fn expected(&self) -> &Expected { &self.expected }
 
     /// The rows and what their checks found, taken out of the `Shaped`: whoever commits the rows commits the findings with
-    /// them, or refuses the write (`Expected::unreached`).
+    /// them.
     pub fn into_parts(self) -> (RecordBatch, Expected) { (self.rows, self.expected) }
 
     /// The rows their checks' findings make, as their write's commit takes them (`log::Append::also`): set by the caller that
@@ -410,15 +410,6 @@ impl Expected {
             }
         }
         Ok(())
-    }
-
-    /// At a write whose commit doesn't take the findings yet (step 9 Q1a-2's paths): refused when there are any, so no count
-    /// or row left out is lost. No table has such checks before Q1a-3 brings their words.
-    pub fn unreached(&self, table: &str) -> Result<()> {
-        match self.is_empty() {
-            true => Ok(()),
-            false => Err(crate::codes::coded("0A000", format!("{table}'s EXPECT and ON VIOLATION DROP ROW checks don't reach this way of writing yet"))),
-        }
     }
 }
 

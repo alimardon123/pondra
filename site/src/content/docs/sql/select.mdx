@@ -233,7 +233,7 @@ Keeps every column of `*`, and swaps the named ones for a value you compute.
     console.log(
       await db
         .table("orders")
-        .withColumns(col("item").str.toUppercase())
+        .withColumns(col("item").str.toUpperCase())
         .sort("id")
         .rows(),
     );`}

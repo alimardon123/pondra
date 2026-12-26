@@ -923,6 +923,12 @@ fn refused(lake: &Lake, leader: &str, status: u16, words: String, lives: bool) {
     lake.refused_by_leader(why, lives);
 }
 
+/// The commit stream of the lake that `leader` leads, or why it keeps it from this node. (`published`: its reader asks the bucket only
+/// for what the leader says is there, `Kv::heard`.)
+pub async fn stream_of(node: &crate::node_state::NodeState, leader: &str) -> Result<crate::calls::Reply> {
+    crate::calls::call(node, leader, Call::get("/cluster/log?published")).await.and_then(crate::calls::Reply::checked)
+}
+
 /// Follower or read-only node: follow the leader's commit stream (see `store.rs`). If it breaks,
 /// reconnect; meanwhile reads stay where the stream was, just a little behind. A follower
 /// (`replica`) of a leader that replicates commits also keeps every change on local disk and
@@ -976,8 +982,7 @@ pub fn mirror(lake: Arc<Lake>, leader: String, follows: Option<u64>, me: String,
     let open = move || -> futures::future::BoxFuture<'static, std::result::Result<crate::calls::Reply, members::Open>> {
         let (down, node, leader) = (down_open.clone(), node_open.clone(), leader.clone());
         Box::pin(async move {
-            // (`published`: its reader asks the bucket only for what the leader says is there: `Kv::heard`)
-            match crate::calls::call(&node, &leader, Call::get("/cluster/log?published")).await.and_then(crate::calls::Reply::checked) {
+            match stream_of(&node, &leader).await {
                 Ok(r) => {
                     down.store(false, std::sync::atomic::Ordering::Relaxed);
                     Ok(r)
