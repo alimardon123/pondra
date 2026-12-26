@@ -34,7 +34,15 @@ One core, a file of 3,000,000 rows and 216 MB (an integer, a date, a text, an am
 | One column | 655 | 208 |
 | None (a count) | 636 | 173 |
 
-TABLE
+The same file in queries (4 cores, no server), best of four, in ms (CPU in brackets), DuckDB 2.0 beside it:
+
+| | As published | Now | DuckDB |
+|---|---|---|---|
+| `count(*)` | 212 (756) | 77 (269) | 110 (310) |
+| An aggregate of each column | 285 (1,022) | 161 (606) | 312 (1,003) |
+| One column's sum | 222 (802) | 87 (319) | 204 (633) |
+| Into a table | 561 (1,845) | 403 (1,328) | 344 (1,109) |
+LISTS
 
 ## Rejected
 
