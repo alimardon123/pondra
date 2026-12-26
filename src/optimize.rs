@@ -2370,7 +2370,7 @@ impl PhysicalOptimizerRule for LoneRanking {
         let always = config.optimizer.enable_window_topn;
         let cut = match always {
             true => self.0.optimize(plan.clone(), config)?,
-            false if crate::frugal::runs_again(config) && any_exec(&plan, &mut |p| p.is::<BoundedWindowAggExec>()) => {
+            false if crate::frugal::runs_again() && any_exec(&plan, &mut |p| p.is::<BoundedWindowAggExec>()) => {
                 let mut on = config.clone();
                 on.optimizer.enable_window_topn = true;
                 self.0.optimize(plan.clone(), &on)?
@@ -4701,21 +4701,20 @@ mod tests {
         let s = ctx.table_provider("s").await.unwrap();
         ctx.register_table("few", Arc::new(Told(s.clone(), 3))).unwrap();
         ctx.register_table("many", Arc::new(Told(s, 1_000))).unwrap();
+        let first_try = async |ctx: &_, sql: &str| crate::frugal::trying(true, plan_text(ctx, sql)).await;
         let by = |table: &str, ranking: &str| format!("SELECT * FROM (SELECT c, v, {ranking}() OVER (PARTITION BY c ORDER BY v DESC) AS rk FROM {table}) WHERE rk <= 5 ORDER BY c, rk, v");
         for ranking in ["rank", "row_number"] {
-            assert!(plan_text(&ctx, &by("few", ranking)).await.contains("PartitionedTopKExec"));
+            assert!(first_try(&ctx, &by("few", ranking)).await.contains("PartitionedTopKExec"));
             let mut answers = vec![];
             for table in ["few", "many", "s"] {
-                assert!(table == "few" || !plan_text(&ctx, &by(table, ranking)).await.contains("PartitionedTopKExec"), "{table}");
-                answers.push(datafusion::arrow::util::pretty::pretty_format_batches(&ctx.sql(&by(table, ranking)).await.unwrap().collect().await.unwrap()).unwrap().to_string());
+                assert!(table == "few" || !first_try(&ctx, &by(table, ranking)).await.contains("PartitionedTopKExec"), "{table}");
+                let rows = crate::frugal::trying(true, async { ctx.sql(&by(table, ranking)).await.unwrap().collect().await.unwrap() }).await;
+                answers.push(datafusion::arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string());
             }
             assert!(answers[0].lines().count() > 20 && answers.iter().all(|a| *a == answers[0]), "{answers:?}");
         }
-        let frugal = datafusion::prelude::SessionContext::new_with_state(ctx.state());
-        crate::query::frugal(&frugal);
-        for ctx in [frugal, crate::query::once(datafusion::prelude::SessionContext::new_with_state(ctx.state()))] {
-            assert!(!plan_text(&ctx, &by("few", "rank")).await.contains("PartitionedTopKExec"));
-        }
+        assert!(!plan_text(&ctx, &by("few", "rank")).await.contains("PartitionedTopKExec"));
+        assert!(!crate::frugal::trying(false, plan_text(&ctx, &by("few", "rank"))).await.contains("PartitionedTopKExec"));
     }
 
     /// A ranking's filter over many partitions answers under a small pool by default: its top K by a sort, which spills.

@@ -92,8 +92,7 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
     }
     let query = crate::routines::expand(lake, query, scope).await?; // (the files, macros and FROM-first queries it reads)
     if let Some(copy_to) = crate::ext::sink(to) {
-        let ctx = crate::query::once(crate::query::session_for(lake, &query, "", None, scope).await?);
-        let df = crate::engine::sql(&ctx, &query).await?;
+        let df = crate::engine::sql(&crate::query::session_for(lake, &query, "", None, scope).await?, &query).await?;
         return copy_to(lake, df, to, options, scope).await; // (rows as records: a topic's; not retried, as records sent are sent)
     }
     ensure!(!options.contains_key("key"), crate::codes::coded("22023", "KEY is a Kafka topic's (COPY … TO 'kafka://brokers/topic')"));

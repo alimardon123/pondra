@@ -3541,17 +3541,11 @@ pub(crate) async fn peaked<T>(lake: &Pool, run: impl std::future::Future<Output 
 
 /// `kept`, a lake's session state of `partitions`, over the pool of the job's run being made over that lake's (`peaked`):
 /// `over` makes it from that pool, once a run (a state the lake makes again meanwhile, after a CREATE FUNCTION, is the next
-/// run's), and its statements, which nothing runs again frugally, are marked so (`frugal::runs_again`). None outside a run,
-/// or for another lake.
+/// run's). None outside a run, or for another lake.
 pub(crate) fn job_state(kept: &SessionState, partitions: usize, over: impl FnOnce(Pool) -> SessionState) -> Option<SessionState> {
     let job = JOB_PEAK.try_with(|j| j.clone()).ok().filter(|j| same_pool(&j.lake, &kept.runtime_env().memory_pool))?;
     let mut states = job.states.lock().unwrap();
-    let made = || {
-        let mut state = over(job.peak.clone());
-        crate::frugal::mark_once(state.config_mut().options_mut());
-        state
-    };
-    Some(states.entry(partitions).or_insert_with(made).clone())
+    Some(states.entry(partitions).or_insert_with(|| over(job.peak.clone())).clone())
 }
 
 fn same_pool(a: &Pool, b: &Pool) -> bool { std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)) }
@@ -3572,13 +3566,6 @@ pub fn frugal(ctx: &SessionContext) {
     crate::frugal::mark(o);
 }
 
-/// A session whose statement doesn't go through [`frugally`]: a change's rows, a COPY's to a topic. Nothing runs it again when it is
-/// refused memory, so each of its steps is one that spills (`frugal::runs_again`).
-pub fn once(ctx: SessionContext) -> SessionContext {
-    crate::frugal::mark_once(ctx.state_ref().write().config_mut().options_mut());
-    ctx
-}
-
 /// Whether `ctx` is a frugal retry's session (`frugally` made it), for a caller that must know it is the second try.
 pub fn retrying(ctx: &SessionContext) -> bool {
     let state = ctx.state_ref();
@@ -3596,7 +3583,7 @@ pub fn retrying(ctx: &SessionContext) -> bool {
 /// and not the shares of a spread query or COPY: when one fails, the coordinator runs it again from its own node.
 pub async fn frugally<T, F: std::future::Future<Output = Result<T>>>(node: &crate::node_state::NodeState, ctx: &SessionContext, work: impl Fn(SessionContext) -> F) -> Result<T> {
     let (mut one_part, mut stopped) = (false, false);
-    match crate::panics::first_try(work(ctx.clone()), |r| matches!(r, Err(e) if exhausted(e) && handed().is_none())).await {
+    match crate::panics::first_try(crate::frugal::trying(true, work(ctx.clone())), |r| matches!(r, Err(e) if exhausted(e) && handed().is_none())).await {
         Ok(Err(e)) if exhausted(&e) && handed().is_none() => one_part = merging_a_sort(&e),
         Ok(r) => return r,
         Err(crate::panics::Stopped::Again) if handed().is_none() => stopped = true, // (the watch stopped the first try, and its memory has gone)
@@ -3618,7 +3605,7 @@ pub async fn frugally<T, F: std::future::Future<Output = Result<T>>>(node: &crat
     if one_part {
         copy.state_ref().write().config_mut().options_mut().execution.target_partitions = 1;
     }
-    retried(node, stopped, work(copy).await)
+    retried(node, stopped, crate::frugal::trying(false, work(copy)).await)
 }
 
 /// A frugal retry's answer (`frugally`). When the watch stopped the first try (`stopped`) and the retry, holding half the

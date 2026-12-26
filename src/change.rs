@@ -688,7 +688,7 @@ async fn session(lake: &Lake, sql: &str, upto: u64, scope: &crate::rights::Scope
         ctx.deregister_table(PROPOSED_TABLE)?;
         ctx.register_table(PROPOSED_TABLE, Arc::new(datafusion::datasource::MemTable::try_new(rows.schema(), vec![vec![(*rows).clone()]])?))?;
     }
-    Ok(crate::query::once(ctx))
+    Ok(ctx)
 }
 
 /// The rows an INSERT … ON CONFLICT proposes for `name`, worked out as a plain INSERT's rows are: from the statement's own trees
