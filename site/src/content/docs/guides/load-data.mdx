@@ -45,7 +45,7 @@ FROM generate_series(1, 1000);
 - The `SELECT` can read any table, view, or file (see below). An `INSERT` into a name no table has is
   refused (42P01), as in Postgres and DuckDB; `CREATE TABLE new_table AS SELECT …` makes a table from a
   query.
-- Many small `INSERT … VALUES` statements don't make many small files: the rows are gathered into one
+- Many small `INSERT` statements don't make many small files: the rows are gathered into one
   file per table each time the lake tiers its newest rows to Parquet.
 - Into a keyed table, a plain `INSERT` of a key the table holds is refused; `append`, `COPY` and Kafka
   replace the row (see [Tables](/pondra/guides/tables/)).

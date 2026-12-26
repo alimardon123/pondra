@@ -25,7 +25,31 @@ the files' encoding used the others. `CREATE TABLE … AS SELECT … WHERE regex
    node's share of either. A part is a batch or two ahead of its writer, no more, and its rows keep their order.
 6. **The same from every way in**: a node's SQL, `/insert`, `pondra sql` on a lake with no node, another database's table.
 
-MEASURED_AFTER
+## What it gives
+
+One program with each change turned off and on, 4 cores, best of 4 runs, both orders. Inserting one row again and again, ms each over the first
+and the eighth hundred inserts (`VALUES`: 1.2 in memory, 2.1 in a folder):
+
+| | before | after |
+|---|---|---|
+| `SELECT 1, 2.0, 'x'`, in memory | 4.7, 28.9 | 2.2, 2.1 |
+| a one-row frame, in memory | 5.4, 24.2 | 2.3, 2.4 |
+| `SELECT 1, 2.0, 'x'`, in a folder | 7.5, 28.3 | 3.5, 3.5 |
+| a frame's 1,000 rows, in memory (the first and the fourth hundred) | 6.6, 17.9 | 3.1, 2.8 |
+
+Loads into a table of three columns from one of 6 M rows, in memory (a folder's are the same within 5%):
+
+| | before | after | CPU |
+|---|---|---|---|
+| `WHERE regexp_like(…)`, 1 row in 270 kept | 1,032 ms | 270 ms | 1,049 → 1,049 ms |
+| two columns cast from text | 1,336 ms | 801 ms | 2,632 → 2,571 ms |
+| a `GROUP BY` of 50,000 keys | 113 ms | 75 ms | 283 → 266 ms |
+| arithmetic on a column | 535 ms | 493 ms | 1,506 → 1,450 ms |
+| all 6 M rows as they are | 431 ms | 448 ms | 1,210 → 1,256 ms |
+| 1 M rows as they are | 88 ms | 83 ms | 213 → 229 ms |
+| a frame's 3 M rows | 266 ms | 279 ms | 501 → 518 ms |
+
+The last three are level: their runs differ by more from one to the next. The most memory a load held was the same.
 
 ## Rejected
 
