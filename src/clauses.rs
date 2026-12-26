@@ -106,7 +106,7 @@ impl Time<'_> {
         };
         let whole = crate::env::secs("PONDRA_EXTENSION_SECS");
         let ends = *self.ends.get_or_insert_with(|| crate::clock::Instant::now() + quota.timeout.map_or(whole, |t| t.min(whole)));
-        let left = ends.saturating_duration_since(crate::clock::Instant::now());
+        let left = ends.duration_since(crate::clock::Instant::now());
         anyhow::ensure!(!left.is_zero(), coded("57014", "the statement's clauses took all the time it has"));
         call(left.as_secs_f64()).await
     }
