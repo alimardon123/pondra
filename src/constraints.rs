@@ -251,7 +251,28 @@ pub async fn held_of(lake: &Lake, table: &str, rows: &RecordBatch, on: &[String]
 /// grant may narrow and no temporary table or view of the caller's may stand before (`temp::aside`). `sql` is Pondra's own text,
 /// read as Pondra's SQL, where `"a"` is a column.
 pub(crate) async fn every_row(lake: &Lake, sql: &str, at: u64) -> Result<datafusion::prelude::SessionContext> {
-    crate::temp::aside(crate::query::session_for(lake, sql, "", Some(at), &crate::auth::Principal::node().scope)).await
+    crate::temp::aside(crate::query::session_for(lake, sql, "", Some(at), &checks())).await
+}
+
+/// The scope a check reads the lake in: the node's own.
+fn checks() -> crate::rights::Scope { crate::auth::Principal::node().scope }
+
+/// Whether `table`, whose entry `stored` has a SEQUENCE BY, holds as of `upto` a newer record by that order for the key of one of
+/// `rows` (SQL's names): a row, or the mark of a deleted one, which no read shows and every later row of the key is held against.
+pub(crate) async fn newer_there(lake: &Lake, table: &str, stored: &TableMeta, rows: &RecordBatch, upto: u64) -> Result<bool> {
+    let Some(order) = &stored.order else { return Ok(false) };
+    let asked = stored.key.iter().chain([order]).map(|c| {
+        let given = rows.column_by_name(stored.name_of(c)).cloned();
+        Ok((c.as_str(), given.ok_or_else(|| anyhow::anyhow!("no column {c}"))?, true))
+    }).collect::<Result<Vec<_>>>()?;
+    let ctx = lake.session();
+    ctx.register_batch("__pondra_rows", RecordBatch::try_from_iter_with_nullable(asked)?)?;
+    let named = crate::txn::stored_as(lake, table);
+    ctx.register_table("__pondra_held", crate::query::raw(lake, &ctx, named.as_deref().unwrap_or(table), stored, Some(upto), &checks()).await?.into_view())?;
+    let on = stored.key.iter().map(|c| format!("t.{0} = n.{0}", quoted(c))).collect::<Vec<_>>().join(" AND ");
+    let o = quoted(order);
+    let sql = format!("SELECT 1 FROM __pondra_held AS t JOIN __pondra_rows AS n ON {on} AND (t.{o} > n.{o} OR n.{o} IS NULL AND t.{o} IS NOT NULL) LIMIT 1");
+    Ok(crate::engine::sql(&ctx, &sql).await?.collect().await?.iter().any(|b| b.num_rows() > 0))
 }
 
 /// `sql`'s one count (its first column, a count(*)) as the node reads it as of `at` (`every_row`): 0 with no row.

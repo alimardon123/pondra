@@ -980,7 +980,7 @@ async fn a_followers_write_whose_answer_is_lost_isnt_said_to_be_safe_to_send_aga
             ("/cluster/txn", "UPDATE a SET x = x + 1 WHERE id = 2 RETURNING id", "SELECT x AS n FROM a WHERE id = 2"),
             ("/cluster/change", "UPDATE a SET x = x + 1 WHERE id = 1", "SELECT x AS n FROM a WHERE id = 1"),
             ("/cluster/change", "MERGE INTO a USING (SELECT 3 AS id) s ON a.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (3, 0)", "SELECT count(*) AS n FROM a WHERE id = 3"),
-            ("/cluster/files", "INSERT INTO a SELECT i, 0 FROM generate_series(10, 10) AS s(i)", "SELECT count(*) AS n FROM a WHERE id = 10"),
+            ("/cluster/files", "INSERT INTO a SELECT i, 0 FROM generate_series(10000, 19000) AS s(i)", "SELECT count(*) AS n FROM a WHERE id = 10000"),
             ("/cluster/change", "INSERT INTO u VALUES (1)", "SELECT count(*) AS n FROM u"),
             ("/cluster/ddl/once", "CREATE SCHEMA s", "SELECT count(*) AS n FROM information_schema.schemata WHERE schema_name = 's'"),
         ] {
@@ -995,7 +995,7 @@ async fn a_followers_write_whose_answer_is_lost_isnt_said_to_be_safe_to_send_aga
         assert!(wrong.is_empty(), "seed {seed}: {wrong:#?}");
         for (path, sql, n) in [
             ("/cluster/change", "UPDATE a SET x = x + 1 WHERE id = 1", "SELECT x AS n FROM a WHERE id = 1"),
-            ("/cluster/files", "INSERT INTO a SELECT i, 2 FROM generate_series(20, 20) AS s(i)", "SELECT count(*) + 1 AS n FROM a WHERE id = 20"),
+            ("/cluster/files", "INSERT INTO a SELECT i, 2 FROM generate_series(20000, 29000) AS s(i)", "SELECT count(*) + 1 AS n FROM a WHERE id = 20000"),
         ] {
             c.faults(1).lose_answer(path);
             let named = format!("/sql?job=nightly{path}");
