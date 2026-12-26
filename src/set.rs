@@ -960,6 +960,10 @@ fn refused(n: &str, value: &str) -> Option<(&'static str, String)> {
     if n == "intervalstyle" && crate::interval_text::Style::named(value).is_none() {
         return Some(("22023", format!("invalid value for parameter \"IntervalStyle\": \"{value}\": it takes postgres, postgres_verbose, sql_standard or iso_8601")));
     }
+    // (it leaves out an outer join's rows that meet none, and panics where the comparison has both sides in one of its values)
+    if n == "datafusion.optimizer.enable_piecewise_merge_join" && !["false", "off", "0", "no"].contains(&v.as_str()) {
+        return Some(("0A000", format!("{n} = {value}: DataFusion's join by one comparison loses rows of an outer join: use a join by a range as it is, which looks its rows up (RangeJoinExec in EXPLAIN)")));
+    }
     let s = s?;
     if !s.reads(value) {
         return Some(("22023", format!("invalid value for parameter \"{n}\": \"{value}\": it takes {}", s.kind.what())));

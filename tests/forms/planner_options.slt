@@ -1,4 +1,4 @@
-# Rows numbered in no order, as a subquery's LIMIT and row_number() OVER (PARTITION BY k) number them, where a session turns
+# What a session may turn on of DataFusion's planner answers as without it. Rows numbered in no order, as a subquery's LIMIT and row_number() OVER (PARTITION BY k) number them, where a session turns
 # enable_window_topn on: its heaps keep the least of an order, and panicked where there is none.
 
 statement ok
@@ -32,3 +32,10 @@ SELECT k, count(*) FROM (SELECT k, row_number() OVER (PARTITION BY k) AS n FROM 
 
 statement ok
 RESET datafusion.optimizer.enable_window_topn
+
+# (DataFusion's other way to join by one comparison lost the rows of an outer join that meet none)
+statement error 0A000
+SET datafusion.optimizer.enable_piecewise_merge_join = true
+
+statement ok
+SET datafusion.optimizer.enable_piecewise_merge_join = false
