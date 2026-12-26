@@ -3,7 +3,7 @@
  * is read too). It writes the statement and runs it, so everything the node checks or refuses is the same by both ways. The
  * methods are made from tools/statement_verbs.json, Python's (python/pondra/statements.py) from the same lines; above
  * them is what they are made of. */
-import { literal, quote, tableName } from "./frame.js";
+import { literal, quote, tableName, valued } from "./frame.js";
 
 const absent = (v) => v === null || v === undefined;
 
@@ -44,8 +44,8 @@ function pairs(options, between) {
   for (const [k, v] of Object.entries(options ?? {})) {
     if (!/^[A-Za-z_]\w*$/.test(k)) throw new TypeError(`${JSON.stringify(k)}: not the name of an option`);
     if (absent(v)) continue;
-    // (these are lists of columns or expressions, which SQL reads from one text)
-    out.push(`${k}${between}${literal(["partition_by", "cluster_by", "order_by"].includes(k) && Array.isArray(v) ? v.join(", ") : v)}`);
+    // (these are lists of columns, expressions or formats, which SQL reads from one text)
+    out.push(`${k}${between}${literal(["partition_by", "cluster_by", "order_by", "publish"].includes(k) && Array.isArray(v) ? v.join(", ") : v)}`);
   }
   return out.join(", ") || null;
 }
@@ -55,11 +55,21 @@ function pairs(options, between) {
 const as = {
   table: given(tableName), // (`orders`, `sales.orders`)
   name: given(quote), // (one name, as it is: a user, a role, a tag)
+  tables: given((v) => several(v).map(tableName).join(", ")),
   names: given((v) => several(v).map(quote).join(", ")),
   drops: given((v) => several(v).map(quote)),
   adds: given((v) => Object.entries(v).map(([n, t]) => `${quote(n)} ${t}`)),
   columns: given((v) => as.adds(v).join(", ")),
   types: given((v) => Object.entries(v).map(([n, t]) => `${quote(n)} TYPE ${t}`)),
+  defaults: given((v) => Object.entries(v).map(([n, d]) => `${quote(n)} SET DEFAULT ${typeof d === "string" ? d : valued(d)}`)),
+  /** Where a column goes: `{ city: "first" }`, `{ city: "after id" }`. A statement moves one. */
+  moves: given((v) => {
+    if (Object.keys(v).length !== 1) throw new TypeError("move_column: one column a call");
+    const [[name, place]] = Object.entries(v);
+    const after = /^after\s+(\S.*)$/i.exec(place);
+    if (!after && place.trim().toLowerCase() !== "first") throw new TypeError(`${JSON.stringify(place)}: \`first\`, or \`after\` and a column's name`);
+    return after ? `${quote(name)} AFTER ${quote(after[1])}` : `${quote(name)} FIRST`;
+  }),
   renames: given((v) => Object.entries(v).map(([from, to]) => `${quote(from)} TO ${quote(to)}`)),
   text: given((v) => literal(v instanceof Date ? v.toISOString() : String(v))),
   nullable: literal,
@@ -74,6 +84,9 @@ const as = {
   },
   sql: given(String),
   superuser: given((v) => (v ? "SUPERUSER" : "NOSUPERUSER")),
+  access: given((v) => (v ? "READ ONLY" : "READ WRITE")),
+  branch: given((v) => (typeof v === "string" ? `WRITES TO BRANCH EXPIRING ${literal(v)}` : v ? "WRITES TO BRANCH" : "NO WRITES TO BRANCH")),
+  equals: given((v) => Object.entries(v).map(([c, x]) => `${quote(c)} = ${literal(x)}`).join(", ")),
   tags: given((v) => Object.entries(v).map(([k, t]) => (absent(t) ? literal(k) : `${literal(k)} = ${literal(t)}`)).join(", ")),
   flag: (v) => (v ? "" : null),
 
@@ -85,7 +98,7 @@ const as = {
 
   /** What a grant is on: a table, or `schema sales`, `all tables in schema sales`, `share acme`. */
   object: given((v) => {
-    const kind = /^(all \w+ in schema|table|schema|database|share)\s+(?=\S)/i.exec(v);
+    const kind = /^(all \w+ in schema|table|schema|database|share|secret|connection)\s+(?=\S)/i.exec(v);
     return kind ? `${kind[1].toUpperCase()} ${tableName(v.slice(kind[0].length))}` : tableName(v);
   }),
 
@@ -120,19 +133,22 @@ export class Statements {
     return this.sql(statement("CREATE TABLE[ IF NOT EXISTS{if_not_exists}] {name}[ SHALLOW{shallow}] CLONE {source}", { name: as.table(name), source: as.table(source), shallow: as.flag(shallow), if_not_exists: as.flag(if_not_exists) }));
   }
 
-  /** Changes a table. In one call, any of `add_column`, `drop_column`, `rename_column`, `alter_type`, `set` and `reset`; or one of
-   * `rename_to`, `set_tags` and `unset_tag`. A tag with no value is null.
+  /** Changes a table. In one call, any of `add_column`, `drop_column`, `rename_column`, `alter_type`, `set_default` (a value is
+   * SQL, or `lit(…)`), `drop_default`, `set_not_null`, `drop_not_null`, `add_constraint` (each name with its SQL), `drop_constraint`,
+   * `set` and `reset`; or one of `move_column` (`first`, or `after id`), `rename_constraint`, `validate_constraint`, `rename_to`,
+   * `set_tags` and `unset_tag`. A tag with no value is null.
    * `db.alterTable("orders", { add_column: { note: "TEXT" }, rename_column: { qty: "quantity" }, set: { retention: "7 days" } })` */
   async alterTable(name, given = {}) {
-    const { if_exists, add_column, drop_column, rename_column, alter_type, rename_to, set, reset, set_tags, unset_tag } = keywords(given, ["if_exists", "add_column", "drop_column", "rename_column", "alter_type", "rename_to", "set", "reset", "set_tags", "unset_tag"]);
-    one({ add_column, drop_column, rename_column, alter_type, set, reset }, { rename_to }, { set_tags }, { unset_tag });
-    return this.sql(statement("ALTER TABLE[ IF EXISTS{if_exists}] {name} {actions}", { name: as.table(name), if_exists: as.flag(if_exists), actions: actions(["ADD COLUMN {}", as.adds(add_column)], ["DROP COLUMN {}", as.drops(drop_column)], ["RENAME COLUMN {}", as.renames(rename_column)], ["ALTER COLUMN {}", as.types(alter_type)], ["RENAME TO {}", as.table(rename_to)], ["SET ({})", as.settings(set)], ["RESET ({})", as.words(reset)], ["SET TAGS ({})", as.tags(set_tags)], ["UNSET TAG {}", as.names(unset_tag)]) }));
+    const { if_exists, add_column, drop_column, rename_column, alter_type, set_default, drop_default, set_not_null, drop_not_null, add_constraint, drop_constraint, move_column, rename_constraint, validate_constraint, rename_to, set, reset, set_tags, unset_tag } = keywords(given, ["if_exists", "add_column", "drop_column", "rename_column", "alter_type", "set_default", "drop_default", "set_not_null", "drop_not_null", "add_constraint", "drop_constraint", "move_column", "rename_constraint", "validate_constraint", "rename_to", "set", "reset", "set_tags", "unset_tag"]);
+    one({ add_column, drop_column, rename_column, alter_type, set_default, drop_default, set_not_null, drop_not_null, add_constraint, drop_constraint, set, reset }, { move_column }, { rename_constraint }, { validate_constraint }, { rename_to }, { set_tags }, { unset_tag });
+    return this.sql(statement("ALTER TABLE[ IF EXISTS{if_exists}] {name} {actions}", { name: as.table(name), if_exists: as.flag(if_exists), actions: actions(["ADD COLUMN {}", as.adds(add_column)], ["DROP COLUMN {}", as.drops(drop_column)], ["RENAME COLUMN {}", as.renames(rename_column)], ["ALTER COLUMN {}", as.types(alter_type)], ["ALTER COLUMN {}", as.defaults(set_default)], ["ALTER COLUMN {} DROP DEFAULT", as.drops(drop_default)], ["ALTER COLUMN {} SET NOT NULL", as.drops(set_not_null)], ["ALTER COLUMN {} DROP NOT NULL", as.drops(drop_not_null)], ["ADD CONSTRAINT {}", as.adds(add_constraint)], ["DROP CONSTRAINT {}", as.drops(drop_constraint)], ["ALTER COLUMN {}", as.moves(move_column)], ["RENAME CONSTRAINT {}", as.renames(rename_constraint)], ["VALIDATE CONSTRAINT {}", as.name(validate_constraint)], ["RENAME TO {}", as.table(rename_to)], ["SET ({})", as.settings(set)], ["RESET ({})", as.words(reset)], ["SET TAGS ({})", as.tags(set_tags)], ["UNSET TAG {}", as.names(unset_tag)]) }));
   }
 
-  /** Drops a table; `undropTable` brings it back. `cascade`: the views that read it too. */
+  /** Drops a table, or a list of them in one commit; `undropTable` brings it back. `cascade`: the views that read it too. `purge`:
+   * its files now, so nothing brings it back. */
   async dropTable(name, given = {}) {
-    const { if_exists, cascade } = keywords(given, ["if_exists", "cascade"]);
-    return this.sql(statement("DROP TABLE[ IF EXISTS{if_exists}] {name}[ CASCADE{cascade}]", { name: as.table(name), if_exists: as.flag(if_exists), cascade: as.flag(cascade) }));
+    const { if_exists, cascade, purge } = keywords(given, ["if_exists", "cascade", "purge"]);
+    return this.sql(statement("DROP TABLE[ IF EXISTS{if_exists}] {name}[ CASCADE{cascade}][ PURGE{purge}]", { name: as.tables(name), if_exists: as.flag(if_exists), cascade: as.flag(cascade), purge: as.flag(purge) }));
   }
 
   /** Brings a dropped table back, with its rows. */
@@ -217,6 +233,12 @@ export class Statements {
     return this.sql(statement("DROP SCHEMA[ IF EXISTS{if_exists}] {name}[ CASCADE{cascade}]", { name: as.table(name), if_exists: as.flag(if_exists), cascade: as.flag(cascade) }));
   }
 
+  /** Brings a dropped schema back, with what was in it. */
+  async undropSchema(name, given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
+    return this.sql(statement("UNDROP SCHEMA {name}", { name: as.table(name) }));
+  }
+
   /** Changes what is said of a schema: one of `set`, `reset`, `set_tags` and `unset_tag`.
    * `db.alterSchema("sales", { set: { instructions: "Amounts are in euros" } })` */
   async alterSchema(name, given = {}) {
@@ -238,6 +260,12 @@ export class Statements {
     return this.sql(statement("DROP DATABASE[ IF EXISTS{if_exists}] {name}[ PURGE{purge}]", { name: as.table(name), if_exists: as.flag(if_exists), purge: as.flag(purge) }));
   }
 
+  /** Brings a dropped database back. */
+  async undropDatabase(name, given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
+    return this.sql(statement("UNDROP DATABASE {name}", { name: as.table(name) }));
+  }
+
   /** Another lake, or a Delta, Iceberg or Kafka source, read here as the database `name`. */
   async attach(source, name, given = {}) {
     const { ...options } = keywords(given);
@@ -256,16 +284,18 @@ export class Statements {
     return this.sql(statement("BACKUP DATABASE[ {name}] TO {place}[ WITH ({options})]", { place: as.text(place), name: as.table(name), options: as.settings(options) }));
   }
 
-  /** A user who signs in with a name and a password. */
+  /** A user who signs in with a name and a password. Its limits: `max_queries`, `statement_timeout` (`5 minutes`), `max_rows` and
+   * `max_memory` (`2 GB`), 0 for none; `measure_checks` is `error`, `notice` or `off`; `read_only`; `writes_to_branch`, true or how
+   * long a branch is kept (`1 day`). */
   async createUser(name, given = {}) {
-    const { password, superuser, if_not_exists } = keywords(given, ["password", "superuser", "if_not_exists"]);
-    return this.sql(statement("CREATE USER[ IF NOT EXISTS{if_not_exists}] {name}[ PASSWORD {password}][ SUPERUSER{superuser}]", { name: as.name(name), password: as.text(password), superuser: as.flag(superuser), if_not_exists: as.flag(if_not_exists) }));
+    const { password, superuser, if_not_exists, max_queries, statement_timeout, max_rows, max_memory, measure_checks, read_only, writes_to_branch } = keywords(given, ["password", "superuser", "if_not_exists", "max_queries", "statement_timeout", "max_rows", "max_memory", "measure_checks", "read_only", "writes_to_branch"]);
+    return this.sql(statement("CREATE USER[ IF NOT EXISTS{if_not_exists}] {name}[ PASSWORD {password}][ SUPERUSER{superuser}][ MAX_QUERIES {max_queries}][ STATEMENT_TIMEOUT {statement_timeout}][ MAX_ROWS {max_rows}][ MAX_MEMORY {max_memory}][ MEASURE_CHECKS {measure_checks}][ {read_only}][ {writes_to_branch}]", { name: as.name(name), password: as.text(password), superuser: as.flag(superuser), if_not_exists: as.flag(if_not_exists), max_queries: as.number(max_queries), statement_timeout: as.text(statement_timeout), max_rows: as.number(max_rows), max_memory: as.text(max_memory), measure_checks: as.words(measure_checks), read_only: as.access(read_only), writes_to_branch: as.branch(writes_to_branch) }));
   }
 
-  /** A new password for a user, or whether they are a superuser. */
+  /** A new password for a user, whether they are a superuser, or the limits `createUser` takes. */
   async alterUser(name, given = {}) {
-    const { password, superuser } = keywords(given, ["password", "superuser"]);
-    return this.sql(statement("ALTER USER {name}[ PASSWORD {password}][ {superuser}]", { name: as.name(name), password: as.text(password), superuser: as.superuser(superuser) }));
+    const { password, superuser, max_queries, statement_timeout, max_rows, max_memory, measure_checks, read_only, writes_to_branch } = keywords(given, ["password", "superuser", "max_queries", "statement_timeout", "max_rows", "max_memory", "measure_checks", "read_only", "writes_to_branch"]);
+    return this.sql(statement("ALTER USER {name}[ PASSWORD {password}][ {superuser}][ MAX_QUERIES {max_queries}][ STATEMENT_TIMEOUT {statement_timeout}][ MAX_ROWS {max_rows}][ MAX_MEMORY {max_memory}][ MEASURE_CHECKS {measure_checks}][ {read_only}][ {writes_to_branch}]", { name: as.name(name), password: as.text(password), superuser: as.superuser(superuser), max_queries: as.number(max_queries), statement_timeout: as.text(statement_timeout), max_rows: as.number(max_rows), max_memory: as.text(max_memory), measure_checks: as.words(measure_checks), read_only: as.access(read_only), writes_to_branch: as.branch(writes_to_branch) }));
   }
 
   /** Drops a user, with their tokens and grants. */
@@ -274,10 +304,17 @@ export class Statements {
     return this.sql(statement("DROP USER[ IF EXISTS{if_exists}] {name}", { name: as.name(name), if_exists: as.flag(if_exists) }));
   }
 
-  /** A role: its members have what it is granted (`grantRole`). */
+  /** A role: its members have what it is granted (`grantRole`), and its limits, which are those `createUser` takes.
+   * `db.createRole("analyst", { max_rows: 100000, statement_timeout: "5 minutes" })` */
   async createRole(name, given = {}) {
-    const { if_not_exists } = keywords(given, ["if_not_exists"]);
-    return this.sql(statement("CREATE ROLE[ IF NOT EXISTS{if_not_exists}] {name}", { name: as.name(name), if_not_exists: as.flag(if_not_exists) }));
+    const { if_not_exists, max_queries, statement_timeout, max_rows, max_memory, measure_checks, read_only, writes_to_branch } = keywords(given, ["if_not_exists", "max_queries", "statement_timeout", "max_rows", "max_memory", "measure_checks", "read_only", "writes_to_branch"]);
+    return this.sql(statement("CREATE ROLE[ IF NOT EXISTS{if_not_exists}] {name}[ MAX_QUERIES {max_queries}][ STATEMENT_TIMEOUT {statement_timeout}][ MAX_ROWS {max_rows}][ MAX_MEMORY {max_memory}][ MEASURE_CHECKS {measure_checks}][ {read_only}][ {writes_to_branch}]", { name: as.name(name), if_not_exists: as.flag(if_not_exists), max_queries: as.number(max_queries), statement_timeout: as.text(statement_timeout), max_rows: as.number(max_rows), max_memory: as.text(max_memory), measure_checks: as.words(measure_checks), read_only: as.access(read_only), writes_to_branch: as.branch(writes_to_branch) }));
+  }
+
+  /** Whether a role's members are superusers, or the limits `createUser` takes. */
+  async alterRole(name, given = {}) {
+    const { superuser, max_queries, statement_timeout, max_rows, max_memory, measure_checks, read_only, writes_to_branch } = keywords(given, ["superuser", "max_queries", "statement_timeout", "max_rows", "max_memory", "measure_checks", "read_only", "writes_to_branch"]);
+    return this.sql(statement("ALTER ROLE {name}[ {superuser}][ MAX_QUERIES {max_queries}][ STATEMENT_TIMEOUT {statement_timeout}][ MAX_ROWS {max_rows}][ MAX_MEMORY {max_memory}][ MEASURE_CHECKS {measure_checks}][ {read_only}][ {writes_to_branch}]", { name: as.name(name), superuser: as.superuser(superuser), max_queries: as.number(max_queries), statement_timeout: as.text(statement_timeout), max_rows: as.number(max_rows), max_memory: as.text(max_memory), measure_checks: as.words(measure_checks), read_only: as.access(read_only), writes_to_branch: as.branch(writes_to_branch) }));
   }
 
   /** Drops a role and what was granted to it. */
@@ -287,8 +324,8 @@ export class Statements {
   }
 
   /** Lets a user or a role do something, on some `columns` only or on the rows where `where` holds. `on` is a table, or says its
-   * kind: `schema sales`, `all tables in schema sales`, `share acme`. `to` is a name or a list of them, `public`, or for a share
-   * `recipient acme`.
+   * kind: `schema sales`, `all tables in schema sales`, `share acme`, `secret shop`, `connection incoming`. `to` is a name or a list
+   * of them, `public`, or for a share `recipient acme`.
    * `db.grant("select", { on: "orders", to: "ana", where: "region = 'EU'" })` */
   async grant(privileges, given = {}) {
     const { on, to, columns, where } = keywords(given, ["on", "to", "columns", "where"]);
@@ -341,11 +378,25 @@ export class Statements {
     return this.sql(statement("DROP SECRET[ IF EXISTS{if_exists}] {name}", { name: as.table(name), if_exists: as.flag(if_exists) }));
   }
 
+  /** Brings a dropped secret back, for 7 days after it went. */
+  async undropSecret(name, given = {}) {
+    keywords(given, []); // (it has none: one that is given is refused, not dropped)
+    return this.sql(statement("UNDROP SECRET {name}", { name: as.table(name) }));
+  }
+
   /** A place outside the lake, by a name.
    * `db.createConnection("incoming", "s3", { url: "s3://shop/in" })` */
   async createConnection(name, type, given = {}) {
-    const { replace, ...options } = keywords(given);
-    return this.sql(statement("CREATE[ OR REPLACE{replace}] CONNECTION {name} TYPE {type}[ WITH ({options})]", { name: as.table(name), type: as.words(type), replace: as.flag(replace), options: as.settings(options) }));
+    const { replace, if_not_exists, ...options } = keywords(given);
+    return this.sql(statement("CREATE[ OR REPLACE{replace}] CONNECTION[ IF NOT EXISTS{if_not_exists}] {name} TYPE {type}[ WITH ({options})]", { name: as.table(name), type: as.words(type), replace: as.flag(replace), if_not_exists: as.flag(if_not_exists), options: as.settings(options) }));
+  }
+
+  /** Changes a connection: one of `set`, `reset` and `rename_to`.
+   * `db.alterConnection("incoming", { set: { url: "s3://shop/in2" } })` */
+  async alterConnection(name, given = {}) {
+    const { if_exists, set, reset, rename_to } = keywords(given, ["if_exists", "set", "reset", "rename_to"]);
+    one({ set }, { reset }, { rename_to });
+    return this.sql(statement("ALTER CONNECTION[ IF EXISTS{if_exists}] {name} {actions}", { name: as.table(name), if_exists: as.flag(if_exists), actions: actions(["SET ({})", as.settings(set)], ["RESET ({})", as.words(reset)], ["RENAME TO {}", as.table(rename_to)]) }));
   }
 
   /** Drops a connection. */
@@ -356,15 +407,17 @@ export class Statements {
 
   /** A share: tables that people outside the lake may read, over Delta Sharing. */
   async createShare(name, given = {}) {
-    const { comment } = keywords(given, ["comment"]);
-    return this.sql(statement("CREATE SHARE {name}[ COMMENT {comment}]", { name: as.table(name), comment: as.text(comment) }));
+    const { comment, if_not_exists } = keywords(given, ["comment", "if_not_exists"]);
+    return this.sql(statement("CREATE SHARE[ IF NOT EXISTS{if_not_exists}] {name}[ COMMENT {comment}]", { name: as.table(name), comment: as.text(comment), if_not_exists: as.flag(if_not_exists) }));
   }
 
-  /** Puts a table in a share, or takes one out. */
+  /** Puts a table in a share, or takes one out. Of the table added: only its rows of one `partition`, under another name
+   * (`shared_as`), and with its history.
+   * `db.alterShare("acme", { add_table: "orders", partition: { region: "EU" }, shared_as: "sales.orders_eu" })` */
   async alterShare(name, given = {}) {
-    const { add_table, remove_table } = keywords(given, ["add_table", "remove_table"]);
+    const { add_table, remove_table, partition, shared_as, with_history } = keywords(given, ["add_table", "remove_table", "partition", "shared_as", "with_history"]);
     one({ add_table }, { remove_table });
-    return this.sql(statement("ALTER SHARE {name}[ ADD TABLE {add_table}][ REMOVE TABLE {remove_table}]", { name: as.table(name), add_table: as.table(add_table), remove_table: as.table(remove_table) }));
+    return this.sql(statement("ALTER SHARE {name}[ ADD TABLE {add_table}][ PARTITION ({partition})][ AS {shared_as}][ WITH HISTORY{with_history}][ REMOVE TABLE {remove_table}]", { name: as.table(name), add_table: as.table(add_table), remove_table: as.table(remove_table), partition: as.equals(partition), shared_as: as.table(shared_as), with_history: as.flag(with_history) }));
   }
 
   /** Drops a share; its tables stay. */
@@ -378,6 +431,14 @@ export class Statements {
   async createRecipient(name, given = {}) {
     const { comment, expires_in, if_not_exists } = keywords(given, ["comment", "expires_in", "if_not_exists"]);
     return this.sql(statement("CREATE RECIPIENT[ IF NOT EXISTS{if_not_exists}] {name}[ COMMENT {comment}][ EXPIRES IN {expires_in}]", { name: as.table(name), comment: as.text(comment), expires_in: as.text(expires_in), if_not_exists: as.flag(if_not_exists) }));
+  }
+
+  /** A new token for a recipient (`rotate_token`): the answer's `profile` is shown this once, and the old token ends.
+   * `db.alterRecipient("them", { rotate_token: true, expires_in: "90 days" })` */
+  async alterRecipient(name, given = {}) {
+    const { expires_in, rotate_token } = keywords(given, ["expires_in", "rotate_token"]);
+    one({ rotate_token });
+    return this.sql(statement("ALTER RECIPIENT {name} {actions}[ EXPIRES IN {expires_in}]", { name: as.table(name), expires_in: as.text(expires_in), actions: actions(["ROTATE TOKEN", as.flag(rotate_token)]) }));
   }
 
   /** Drops a recipient, whose token ends. */
