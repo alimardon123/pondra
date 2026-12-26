@@ -1137,6 +1137,31 @@ def project_check(bin, work, port, checks):
     checks["release path: once test has run the file's new files, prod takes them with no path (from the apply after)"] = \
         run_rel("apply", "prod").returncode == 0 and run_rel("plan", "prod").returncode == 0
 
+    # With an approval: a plan that hasn't passed is never kept, one that has waits with what passed on it.
+    head = f'[project]\nname = "rel"\nserver = "{base}"\nrelease = ["test", "prod"]\n\n[env.test]\ndatabase = "rel_test"\n\n[env.prod]\ndatabase = "rel_prod"\n'
+    put(rel, "pondra.toml", head + "approval = true\n")
+    state("approval on")
+    run_rel("apply", "test")
+    on = run_rel("apply", "prod")
+    state("wants approval")
+    untested = run_rel("apply", "prod")
+    none_kept = rows("rel_prod", "SELECT count(*) FROM pondra.plans WHERE approved_by IS NULL")
+    run_rel("apply", "test")
+    waits = run_rel("apply", "prod")
+    kept = rows("rel_prod", "SELECT id, passed FROM pondra.plans WHERE approved_by IS NULL")
+    checks["release path: with an approval, an untested plan is refused and not kept; a tested one waits (exit 3) with the test's apply on it"] = \
+        on.returncode == 0 and untested.returncode not in (0, 3) and "didn't: pondra apply test" in said(untested) and none_kept == [(0,)] \
+        and waits.returncode == 3 and len(kept) == 1 and kept[0][1].startswith("passed test (apply ") or f"{on.returncode} {said(on)[-300:]} {untested.returncode} {none_kept} {waits.returncode} {said(waits)[-300:]} {kept}"
+
+    # A project with no tests: applying it asks for them, and there are none to fail.
+    for f in ("no_negative.sql", "marker.sql"):
+        os.remove(os.path.join(rel, "tests", f))
+    put(rel, "pondra.toml", head)
+    commit_rel("no tests")
+    bare = run_rel("apply", "test")
+    checks["release path: a project with no tests passes the stage by its apply alone"] = bare.returncode == 0 \
+        and "didn't: pondra apply test" not in said(run_rel("plan", "prod"))
+
     server.terminate()
     server.wait(10)
     return checks
