@@ -476,8 +476,10 @@ run it again, so the tokens already in GitHub keep working; `pondra ci init --ro
 
 The users are named for the project (`sales` here), so two projects on one server never share one:
 
-- `ci_pr_sales` may clone the database your branches start from (`[branch] clone`, prod when none is named),
-  for the pull requests' databases. Its token is the repository's secret `PONDRA_DEV_TOKEN_SALES`.
+- `ci_pr_sales` may clone the schemas the project's files name that the database your branches start from
+  has (`[branch] clone`, prod when none is named), plus `public`, for the pull requests' databases. Its token
+  is the repository's secret `PONDRA_DEV_TOKEN_SALES`. `ci init` prints which schemas those are, and it
+  names a schema the project uses that the database lacks, or a view that reads one outside the set.
 - `ci_test_sales` may clone test's `clone`, and makes test, which it then owns. If you protect test too
   (`protected = true`), it gets APPLY on test.
 - `ci_prod_sales` may only apply to prod.
@@ -487,6 +489,14 @@ secrets. So test's and prod's tokens are secrets of GitHub environments named `s
 which take jobs from `main` only. Prod's environment also waits for an approval: yours, or a team's with
 `--approvers org/team`. Once more than one person can push, whoever started the job can't approve it.
 A pull request can then reach only `ci_pr_sales`'s token, and with it neither test nor prod.
+
+What CI may clone, every author of a pull request may read: through SQL, and in the branch's own folder in
+the bucket. A pull request that uses a schema CI didn't clone is refused by its plan, and names the
+`ci init` that lets CI clone it. Views, `COPY` and tests over `files/…` don't work in a pull request's
+database, since its files aren't copied. Reviewers sign in to a pull request's database with a token of its
+maker, not as themselves. On a server started with `--python`, a pull request's code runs as the node's own
+user and can read what that user can: use a server of its own for branches there. Open pull requests'
+databases keep all of prod until they are made again.
 
 With `approval = true` under `[env.prod]`, prod's plans wait for an approval in Pondra instead
 (`GRANT APPROVE ON DATABASE prod TO …`): prod's job then stops with a notice, `pondra approve --env prod`
