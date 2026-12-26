@@ -7,8 +7,10 @@
 //! any other is an item of the list with a name of its own, which the answer leaves out: `SELECT * EXCLUDE (k) FROM (SELECT
 //! -v AS v, v + 1 AS k FROM t) ORDER BY k`. In the list a name is the FROM's column where it has one, else an alias before it
 //! (`friendly.rewrite`), which is just what a key reads. So the FROM's columns are asked for only to tell whether anything
-//! is to do: when a key names an alias alone. Left as written: a key beside DISTINCT or GROUP BY ALL that the list doesn't
-//! have (both databases refuse the first), and a SELECT that locks its rows.
+//! is to do: when a key names an alias alone. A key beside DISTINCT that is an item of the list is always said by it (`SELECT
+//! DISTINCT upper(s) AS u FROM t ORDER BY upper(s)` sorts by `u`), since DataFusion sorts the rows DISTINCT left, which have
+//! the list's columns alone. Left as written: a key beside DISTINCT or GROUP BY ALL that the list doesn't have (both databases
+//! refuse the first), and a SELECT that locks its rows.
 use crate::asks::{Ask, Asking, Asks};
 use crate::text::ident;
 use anyhow::Result;
@@ -128,7 +130,13 @@ fn read_twice(q: &Query) -> Twice {
         SelectItem::UnnamedExpr(e) => named_within(e),
         _ => None,
     }).collect();
-    if given.is_empty() || !q.locks.is_empty() || s.into.is_some() {
+    if !q.locks.is_empty() || s.into.is_some() {
+        return Twice::No;
+    }
+    if matches!(s.distinct, Some(Distinct::Distinct)) && keys.iter().any(|k| in_the_list(s, bare_key(&k.expr))) {
+        return Twice::Yes;
+    }
+    if given.is_empty() {
         return Twice::No;
     }
     let mut alone = Vec::new();
@@ -149,6 +157,19 @@ fn read_twice(q: &Query) -> Twice {
         true => Twice::No,
         false => Twice::If(alone, s.from.iter().map(crate::text::print).collect::<Vec<_>>().join(", ")),
     }
+}
+
+/// Is `key`, more than a name, an item of `s`'s list?
+fn in_the_list(s: &Select, key: &Expr) -> bool {
+    !matches!(key, Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_))
+        && s.projection.iter().any(|i| matches!(i, SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } if bare_key(e) == key))
+}
+
+/// Where the list has `key`, an item with no name, counted from 1; None too where an item up to it may be more columns than one.
+fn place(s: &Select, key: &Expr) -> Option<usize> {
+    let at = s.projection.iter().position(|i| matches!(i, SelectItem::UnnamedExpr(e) if bare_key(e) == key))?;
+    let one = |i: &SelectItem| matches!(i, SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } if !crate::headings::unnests(e));
+    (s.projection[..=at].iter().all(one) && !crate::friendly::has_columns(s)).then_some(at + 1)
 }
 
 /// The name an item with no AS has where it is a subquery, or a cast of one: its column's, as the planner names it and as
@@ -226,6 +247,7 @@ pub(crate) fn keys(q: &Query, alias: Option<&Ident>, list_reads_aliases: bool) -
     let can_hide = select.is_some_and(|s| s.distinct.is_none() && !matches!(s.group_by, GroupByExpr::All(_)));
     // (a `*` may give a column the name of an item beside it, which outside is then neither: the key is hidden, not named)
     let starred = select.is_some_and(|s| s.projection.iter().any(|p| matches!(p, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))));
+    let by_name = crate::friendly::limits_percent(q); // (`LIMIT 25%` reads its keys as the answer's columns, each by a name)
     let same = |a: &Ident, b: &Ident| ident(a) == ident(b);
     let column = |name: &Ident| match alias {
         Some(alias) => Expr::CompoundIdentifier(vec![alias.clone(), name.clone()]),
@@ -241,9 +263,10 @@ pub(crate) fn keys(q: &Query, alias: Option<&Ident>, list_reads_aliases: bool) -
             Expr::Identifier(i) if named.iter().any(|(n, _)| same(n, i)) => column(i),
             // (DuckDB's `ORDER BY ALL`, as GenericDialect reads it: a word, which a pass of its own may take; left as it is)
             Expr::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("all") => return None,
-            e => match named.iter().find(|(_, x)| *x == Some(e)).filter(|_| !(starred && can_hide)) {
-                Some((n, _)) => column(n),
-                None => {
+            e => match (named.iter().find(|(_, x)| x.map(bare_key) == Some(e)).filter(|_| !(starred && can_hide)), select.filter(|_| !by_name).and_then(|s| place(s, e))) {
+                (Some((n, _)), _) => column(n),
+                (None, Some(at)) => crate::friendly::number(at),
+                (None, None) => {
                     let shadows = |e: &Expr| {
                         let mut found = false;
                         let _ = crate::walk::visit_expressions(e, |x: &Expr| {
@@ -278,18 +301,8 @@ fn over_the_list(q: &mut Query) -> bool {
     }
     let mut list = crate::text::query_of(*std::mem::replace(&mut q.body, Box::new(crate::text::select_of(vec![], vec![], None))));
     let exclude = hide(&mut list, hidden);
-    let over = |q: Query, opt_exclude| {
-        let from = TableWithJoins { relation: TableFactor::Derived { lateral: false, subquery: Box::new(q), alias: None, sample: None }, joins: vec![] };
-        crate::text::select_of(vec![SelectItem::Wildcard(WildcardAdditionalOptions { opt_exclude, ..Default::default() })], vec![from], None)
-    };
-    // (`LIMIT 25%` numbers the rows by the keys, so it is taken where they are)
-    if crate::friendly::limits_percent(q) {
-        let mut some = crate::text::query_of(over(list, None));
-        some.limit_clause = q.limit_clause.take();
-        some.order_by = order.clone();
-        list = some;
-    }
-    *q.body = over(list, exclude);
+    let from = TableWithJoins { relation: TableFactor::Derived { lateral: false, subquery: Box::new(list), alias: None, sample: None }, joins: vec![] };
+    *q.body = crate::text::select_of(vec![SelectItem::Wildcard(WildcardAdditionalOptions { opt_exclude: exclude, ..Default::default() })], vec![from], None);
     q.order_by = order;
     true
 }
@@ -319,12 +332,13 @@ mod tests {
         for (sql, want, asked) in [
             // (a key the list has is its column there)
             ("SELECT g, sum(v) AS v FROM t GROUP BY g ORDER BY sum(v) DESC, g", "SELECT g, sum(v) AS v FROM t GROUP BY g ORDER BY v DESC, g", 1),
-            ("SELECT DISTINCT -v AS v FROM t ORDER BY -v", "SELECT DISTINCT -v AS v FROM t ORDER BY v", 1),
+            ("SELECT DISTINCT -v AS v FROM t ORDER BY -v", "SELECT DISTINCT -v AS v FROM t ORDER BY v", 0),
+            ("SELECT DISTINCT (-v) AS q, g FROM t ORDER BY g, (-v) DESC", "SELECT DISTINCT (-v) AS q, g FROM t ORDER BY g, q DESC", 0),
+            // (one with no name by its place, where that is known)
+            ("SELECT DISTINCT g, -v FROM t ORDER BY -v", "SELECT DISTINCT g, -v FROM t ORDER BY 2", 0),
             // (any other is hidden beside it; one of the table's by its name needs no question)
             ("SELECT -v AS v FROM t ORDER BY v + 1 DESC NULLS LAST LIMIT 2", "SELECT * EXCLUDE (__pondra_order_0) FROM (SELECT -v AS v, v + 1 AS __pondra_order_0 FROM t) ORDER BY __pondra_order_0 DESC NULLS LAST LIMIT 2", 1),
             ("WITH c AS (SELECT 1) SELECT -v AS v FROM t ORDER BY t.v, (v), 1, w", "WITH c AS (SELECT 1) SELECT * EXCLUDE (__pondra_order_0, __pondra_order_1) FROM (SELECT -v AS v, t.v AS __pondra_order_0, w AS __pondra_order_1 FROM t) ORDER BY __pondra_order_0, v, 1, __pondra_order_1", 0),
-            // (a share of the rows is taken where the keys are)
-            ("SELECT -v AS v FROM t ORDER BY t.v LIMIT pondra_limit_percent(50)", "SELECT * EXCLUDE (__pondra_order_0) FROM (SELECT * FROM (SELECT -v AS v, t.v AS __pondra_order_0 FROM t) ORDER BY __pondra_order_0 LIMIT pondra_limit_percent(50)) ORDER BY __pondra_order_0", 0),
             ("SELECT * FROM (SELECT -v AS v FROM t ORDER BY abs(v) LIMIT 1) AS q ORDER BY v", "SELECT * FROM (SELECT * EXCLUDE (__pondra_order_0) FROM (SELECT -v AS v, abs(v) AS __pondra_order_0 FROM t) ORDER BY __pondra_order_0 LIMIT 1) AS q ORDER BY v", 1),
         ] {
             assert_eq!(out(sql, "g v w"), (want.to_string(), asked), "{sql}");
@@ -335,6 +349,11 @@ mod tests {
             ("SELECT -v AS a FROM t ORDER BY a + 1", 1), // (no column `a`: the alias)
             ("SELECT -v AS a FROM t ORDER BY v + 1, t.v", 0),
             ("SELECT DISTINCT -v AS v FROM t ORDER BY t.v", 0),
+            ("SELECT DISTINCT *, -v FROM t ORDER BY -v", 0),
+            ("SELECT DISTINCT unnest(st), -v FROM t ORDER BY -v", 0),
+            ("SELECT DISTINCT COLUMNS('v'), -v FROM t ORDER BY -v", 0),
+            ("SELECT DISTINCT -v AS q FROM t ORDER BY -v, w", 0),
+            ("SELECT DISTINCT v AS q FROM t ORDER BY t.v, 1", 0),
             ("SELECT -v AS v FROM t GROUP BY ALL ORDER BY v + 1", 1),
             ("SELECT -v AS v FROM t UNION SELECT 1 ORDER BY v + 1", 0),
             ("SELECT -v AS v FROM t ORDER BY t.v FOR UPDATE", 0),
