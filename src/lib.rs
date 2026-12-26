@@ -205,6 +205,7 @@ mod unnest_rows; // (a volatile item beside an unnest drawn for each row it make
 mod set_all;
 mod checked;
 mod decimal_sums;
+mod bound; // (a statement's parameters put into its plan)
 mod undecided; // (an AND's and an OR's parts, each worked out on the rows the others leave)
 mod optimize;
 mod or_ranges;
