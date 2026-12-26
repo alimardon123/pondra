@@ -194,7 +194,7 @@ impl Named {
 }
 
 /// A name's parts, where all of them are words.
-fn parts(name: &ObjectName) -> Option<Vec<String>> { name.0.iter().map(|p| p.as_ident().map(ident)).collect() }
+pub(crate) fn parts(name: &ObjectName) -> Option<Vec<String>> { name.0.iter().map(|p| p.as_ident().map(ident)).collect() }
 
 #[cfg(test)]
 mod tests {

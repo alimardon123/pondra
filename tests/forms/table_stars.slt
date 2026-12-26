@@ -134,3 +134,65 @@ SELECT orders.*, cust.* FROM orders JOIN cust USING (a) ORDER BY 1
 ----
 1 2 1 x
 3 4 3 y
+
+# A count of a schema's table's rows, where an outer join leaves some without one (Postgres 16's answers).
+statement ok
+CREATE TABLE sales.a (k INT)
+
+statement ok
+CREATE TABLE sales.b (k INT, v INT)
+
+statement ok
+CREATE TABLE hr.b (k INT, v INT)
+
+statement ok
+INSERT INTO sales.a VALUES (1), (2), (3)
+
+statement ok
+INSERT INTO sales.b VALUES (1, 1), (2, NULL)
+
+statement ok
+INSERT INTO hr.b VALUES (3, 5)
+
+query II
+SELECT a.k, count(b.*) FROM sales.a LEFT JOIN sales.b ON a.k = b.k GROUP BY a.k ORDER BY a.k
+----
+1 1
+2 1
+3 0
+
+query II
+SELECT a.k, count(sales.b.*) FROM sales.a LEFT JOIN sales.b ON a.k = b.k GROUP BY a.k ORDER BY a.k
+----
+1 1
+2 1
+3 0
+
+query III
+SELECT count(a.*), count(b.*), count(*) FROM sales.a FULL JOIN hr.b ON a.k = b.k AND b.v > 9
+----
+3 1 4
+
+query I
+SELECT count(DISTINCT b.*) FROM sales.a LEFT JOIN sales.b ON a.k = b.k
+----
+2
+
+query III
+SELECT a.k, count(sales.b.*) AS s, count(hr.b.*) AS h FROM sales.a LEFT JOIN sales.b ON a.k = sales.b.k LEFT JOIN hr.b ON a.k = hr.b.k GROUP BY a.k ORDER BY a.k
+----
+1 1 0
+2 1 0
+3 0 1
+
+query I
+SELECT count(b.*) FROM sales.b
+----
+2
+
+query II
+SELECT a.k, count(b) FROM sales.a LEFT JOIN sales.b ON a.k = b.k GROUP BY a.k ORDER BY a.k
+----
+1 1
+2 1
+3 0
