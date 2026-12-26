@@ -19,6 +19,7 @@ use object_store_df::{
     CopyOptions, Error, GetOptions, GetRange, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
 };
+use crate::bridge::Bridge;
 use crate::ledger::{ByteLru, Charged};
 use std::collections::HashSet;
 use std::ops::Range;
@@ -375,6 +376,7 @@ fn keep_outside(key: String, entry: Entry) {
 #[derive(Debug)]
 pub struct CachedStore {
     inner: Arc<dyn object_store::ObjectStore>,
+    bridge: fn(Arc<dyn object_store::ObjectStore>) -> Bridge, // (as a lake's bucket, or as a place outside)
     cache: Mutex<ByteLru<String, Entry>>, // objects' ranges, at most `max_bytes` of them
     tiers: std::sync::RwLock<Vec<(String, Arc<Disk>)>>, // each lake's SSD tier, by its prefix as `lakes` keeps it: its own, and a base's (`add_lake`)
     lakes: std::sync::RwLock<Vec<String>>, // the prefix of each lake read through it (`a/b/`, or `` at the bucket's root)
@@ -416,14 +418,14 @@ impl Charged for CachedStore {
 impl CachedStore {
     pub fn new(inner: Arc<dyn object_store::ObjectStore>, max_bytes: usize, disk: Option<(Arc<Disk>, String)>, prefix: &str) -> Self {
         let id = uuid::Uuid::new_v4().simple().to_string();
-        let this = Self { inner, cache: Mutex::new(ByteLru::new(max_bytes)), tiers: Default::default(), lakes: Default::default(), id, blocks: Arc::new(tokio::sync::Semaphore::new(BLOCKS_A_STORE)), flights: Default::default(), seen: Mutex::new(ByteLru::new(SEEN_BYTES)) };
+        let this = Self { inner, bridge: Bridge::lakes, cache: Mutex::new(ByteLru::new(max_bytes)), tiers: Default::default(), lakes: Default::default(), id, blocks: Arc::new(tokio::sync::Semaphore::new(BLOCKS_A_STORE)), flights: Default::default(), seen: Mutex::new(ByteLru::new(SEEN_BYTES)) };
         this.add_lake(prefix, disk.map(|(d, _)| d)); // (the prefix in `disk` is the lake's own, as `prefix`)
         this
     }
 
     /// A store of files outside any lake (a bucket `CREATE SECRET` covers, a web server).
     pub fn files(inner: Arc<dyn object_store::ObjectStore>) -> Self {
-        Self { inner, cache: Mutex::new(ByteLru::new(0)), tiers: Default::default(), lakes: Default::default(), id: uuid::Uuid::new_v4().simple().to_string(), blocks: Arc::new(tokio::sync::Semaphore::new(BLOCKS_A_STORE)), flights: Default::default(), seen: Mutex::new(ByteLru::new(SEEN_BYTES)) }
+        Self { inner, bridge: Bridge::outside, cache: Mutex::new(ByteLru::new(0)), tiers: Default::default(), lakes: Default::default(), id: uuid::Uuid::new_v4().simple().to_string(), blocks: Arc::new(tokio::sync::Semaphore::new(BLOCKS_A_STORE)), flights: Default::default(), seen: Mutex::new(ByteLru::new(SEEN_BYTES)) }
     }
 
     /// The bytes of objects' ranges held in memory now (at most `max_bytes`).
@@ -432,7 +434,7 @@ impl CachedStore {
     /// An object outside the lakes: a byte range of the version last listed, from memory or
     /// fetched as that version; anything else (a whole object, a HEAD, one never listed) as it is.
     async fn outside_get(&self, location: &Path, mut options: GetOptions) -> Result<GetResult> {
-        let bridge = crate::bridge::Bridge(self.inner.clone());
+        let bridge = (self.bridge)(self.inner.clone());
         let at = format!("{}|{location}", self.id);
         let seen = OUTSIDE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).seen.get(&at).cloned();
         let (Some((listed, e_tag)), Some(range), false) = (seen, options.range.clone(), options.head) else {
@@ -466,7 +468,7 @@ impl CachedStore {
     /// fetched again all it read). The blocks not here are fetched side by side (`BLOCKS_A_RANGE` at once, and
     /// `BLOCKS_A_STORE` from this store). None for a range under a quarter of a block that its blocks don't all hold:
     /// fetched as it is (a footer's few KB aren't worth a block).
-    async fn in_blocks(&self, bridge: &crate::bridge::Bridge, location: &Path, options: &GetOptions, at: &str, listed: &str, r: Range<u64>) -> Result<Option<Entry>> {
+    async fn in_blocks(&self, bridge: &Bridge, location: &Path, options: &GetOptions, at: &str, listed: &str, r: Range<u64>) -> Result<Option<Entry>> {
         let Some(size) = listed.rsplit_once(':').and_then(|(_, n)| n.parse::<u64>().ok()) else { return Ok(None) }; // (`version`)
         if r.start >= r.end || r.end > size {
             return Ok(None);
@@ -512,7 +514,7 @@ impl CachedStore {
 
     /// Range `whole` of a lake's file, fetched as pieces of a `BLOCK` side by side (`side_by_side`) and put together.
     async fn in_pieces(&self, location: &Path, whole: Range<u64>) -> Result<Entry> {
-        let bridge = crate::bridge::Bridge(self.inner.clone());
+        let bridge = (self.bridge)(self.inner.clone());
         let pieces = (whole.start..whole.end).step_by(BLOCK as usize).map(|at| at..(at + BLOCK).min(whole.end));
         let got = self.side_by_side(&bridge, location, &GetOptions::default(), pieces).await?; // (a lake's file never changes)
         let mut all = bytes::BytesMut::with_capacity((whole.end - whole.start) as usize);
@@ -522,7 +524,7 @@ impl CachedStore {
 
     /// `ranges` of a file, each with `options` (a version to match, if any), fetched side by side: `BLOCKS_A_RANGE` at
     /// once, and `BLOCKS_A_STORE` from this store; in `ranges`' order.
-    async fn side_by_side(&self, bridge: &crate::bridge::Bridge, location: &Path, options: &GetOptions, ranges: impl Iterator<Item = Range<u64>>) -> Result<Vec<Entry>> {
+    async fn side_by_side(&self, bridge: &Bridge, location: &Path, options: &GetOptions, ranges: impl Iterator<Item = Range<u64>>) -> Result<Vec<Entry>> {
         stream::iter(ranges)
             .map(|r| {
                 let mut o = options.clone();
@@ -565,10 +567,10 @@ impl CachedStore {
     fn in_lake(&self, location: &Path, sub: &str) -> bool { inside(&self.lakes.read().unwrap(), location, sub) }
 
     /// Not a lake's object: DataFusion may write it (COPY … TO beside a lake, never into one).
-    fn outside(&self, location: &Path) -> Result<crate::bridge::Bridge> {
+    fn outside(&self, location: &Path) -> Result<Bridge> {
         match self.in_lake(location, "") {
             true => Err(Error::PermissionDenied { path: location.to_string(), source: "a lake's objects are written by Pondra alone".into() }),
-            false => Ok(crate::bridge::Bridge(self.inner.clone())),
+            false => Ok((self.bridge)(self.inner.clone())),
         }
     }
 
@@ -766,7 +768,7 @@ impl ObjectStore for CachedStore {
             return self.outside_get(location, options).await;
         }
         if !self.in_lake(location, "data/") || renewed(location.as_ref()) {
-            return crate::bridge::Bridge(self.inner.clone()).get_opts(location, options).await; // (the lake's other objects: its own client's)
+            return (self.bridge)(self.inner.clone()).get_opts(location, options).await; // (the lake's other objects: its own client's)
         }
         let key = cache_key(location, &options.range, options.head);
         // (the exact key first; else the file's whole entry, if it is kept, cut to what is asked, both under one lock.
@@ -794,7 +796,7 @@ impl ObjectStore for CachedStore {
     async fn put_opts(&self, at: &Path, data: PutPayload, o: PutOptions) -> Result<PutResult> { self.outside(at)?.put_opts(at, data, o).await }
     async fn put_multipart_opts(&self, at: &Path, o: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> { self.outside(at)?.put_multipart_opts(at, o).await }
     fn delete_stream(&self, at: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
-        let (inner, lakes) = (self.inner.clone(), self.lakes.read().unwrap().clone());
+        let (inner, bridge, lakes) = (self.inner.clone(), self.bridge, self.lakes.read().unwrap().clone());
         at.then(move |p| {
             let (inner, lakes) = (inner.clone(), lakes.clone());
             async move {
@@ -803,16 +805,16 @@ impl ObjectStore for CachedStore {
                     return Err(Error::PermissionDenied { path: p.to_string(), source: "a lake's objects are deleted by Pondra alone".into() });
                 }
                 let one = stream::once(std::future::ready(Ok(p.clone()))).boxed();
-                crate::bridge::Bridge(inner).delete_stream(one).next().await.unwrap_or(Ok(p))
+                bridge(inner).delete_stream(one).next().await.unwrap_or(Ok(p))
             }
         }).boxed()
     }
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
         let (id, lakes) = (self.id.clone(), self.lakes.read().unwrap().clone());
-        crate::bridge::Bridge(self.inner.clone()).list(prefix).inspect(move |m| m.iter().for_each(|m| saw(&id, &lakes, m))).boxed() // (files outside the lake)
+        (self.bridge)(self.inner.clone()).list(prefix).inspect(move |m| m.iter().for_each(|m| saw(&id, &lakes, m))).boxed() // (files outside the lake)
     }
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
-        let r = crate::bridge::Bridge(self.inner.clone()).list_with_delimiter(prefix).await?;
+        let r = (self.bridge)(self.inner.clone()).list_with_delimiter(prefix).await?;
         r.objects.iter().for_each(|m| self.saw(m));
         Ok(r)
     }

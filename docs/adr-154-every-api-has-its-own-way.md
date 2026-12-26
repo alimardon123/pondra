@@ -37,8 +37,3 @@ wrote requests to a `Page` by hand.
 
 `tools/connect_check.mjs` makes the package as a release does and runs a new user's first steps on it, with no process
 (`tools/web_check.mjs` runs it in CI) and, with `--browser`, in Chromium.
-
-## Not covered yet
-
-`append`, `lookup`, `watch`, `live` and writing an array of rows answer 404 in a page: its engine has no such routes.
-The merge builders' missing options and the reshaping of frames come next.
