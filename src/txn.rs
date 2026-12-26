@@ -5347,19 +5347,16 @@ enum Tried {
 /// Appends an autocommitted write's rows, made for `stored`, once: its answer `out`, unless its job was in already. `keys` is when
 /// its keys were looked up (`Src::keys`): rows that came in after it meet the write (`Tried::Met`).
 #[allow(clippy::too_many_arguments)]
-async fn append_once(writer: &crate::writer::Writer, stored: &Arc<TableMeta>, rows: crate::rules::Shaped, job: Job<'_>, hold: &mut Hold, out: Value, keys: Option<crate::log::Looked>) -> Result<Tried> {
+async fn append_once(app: &crate::app::App, writer: &Arc<crate::writer::Writer>, stored: &Arc<TableMeta>, rows: crate::rules::Shaped, job: Job<'_>, hold: &mut Hold, out: Value, keys: Option<crate::log::Looked>) -> Result<Tried> {
     pause_for_tests().await;
     let src = crate::log::Src { producer: format!("sql:{}", job.id), seq: 1, prev: None, door: false, for_table: stored.whose(), by: None, keys };
-    hold.sending(); // (from here its locks go with its answer, not before: the next writer must see this append)
-    let sent = async { writer.queue(rows, src).await?.ack.await };
+    // (from here its locks go with its answer, not before: the next writer must see this append)
+    let writer = writer.clone();
+    let sent = hold.append(&app.lake.node, async move { writer.queue(rows, src).await?.ack.await });
     match sent.await {
         Ok(ack) if ack.met => Ok(Tried::Met),
         Ok(ack) => Ok(Tried::Done(if ack.duplicate { j!({"duplicate": true}) } else { out })),
-        Err(e) if crate::log::unanswered(&e) => {
-            hold.lost(); // (no answer came: the append may still land, so its locks wait for their lease)
-            Err(e)
-        }
-        Err(e) if crate::codes::of(&e) == "40001" => Ok(Tried::Refused(e, stored.clone())),
+        Err(e) if crate::codes::of(&e) == "40001" && !crate::log::unanswered(&e) => Ok(Tried::Refused(e, stored.clone())),
         Err(e) => Err(e),
     }
 }
@@ -5395,7 +5392,7 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: 
         }
     }
     let l = Locks { app, name: &name, meta: &meta, owner: owner.to_string(), txn: false, locking: true, committed: true, most: Some(LOCK_MAX), wait: lock_wait(), taken, scope };
-    let writer = statement_writer(app, by, &name, &stored, stmt, false)?;
+    let writer = Arc::new(statement_writer(app, by, &name, &stored, stmt, false)?);
     // (where views kept from each change follow the table (`TableMeta::taken_back`), its change goes to the leader (`write::changes_in`);
     // one this node worked out before it saw them is routed there as it is queued (`log::routed`), or refused as stale, so the views
     // are handed the rows it replaces either way)
@@ -5429,7 +5426,7 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: 
     // (a keyed table's key change or one-row upsert: its keys were looked up as of the commit its rows were worked out from, under
     // its locks, which hold the keys it writes; rows of the table after that meet it)
     let keys = (stored.key_checked() && (upsert || sets_key(&meta, stmt))).then_some(crate::log::Looked { at, unlocked: false, alone });
-    append_once(&writer, &stored, rows, job, hold, out, keys).await
+    append_once(app, &writer, &stored, rows, job, hold, out, keys).await
 }
 
 /// A plain INSERT outside a transaction (`autocommit`). Its rows are worked out and their keys locked as an UPDATE's are, so two
@@ -5451,7 +5448,7 @@ async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: &str
     let Stmt::Insert(_, sql) = stmt else { bail!("not an INSERT") };
     let files = crate::change::FILES.try_with(|f| *f).unwrap_or(false);
     let l = Locks { app, name: &name, meta: &meta, owner: owner.to_string(), txn: false, locking: true, committed: true, most: None, wait: lock_wait(), taken, scope };
-    let writer = statement_writer(app, by, &name, &stored, stmt, true)?;
+    let writer = Arc::new(statement_writer(app, by, &name, &stored, stmt, true)?);
     let (rows, _, locked) = insert_rows(&l, &writer, sql, lake.visible(), files).await?;
     // (the keys are looked up as of this commit, which is read before `key_check` reads the table: a commit after it that wrote
     // one of the keys is found by the leader, `Ack::met`. Over `LOCK_MAX` keys nothing is locked: `unlocked`)
@@ -5467,7 +5464,7 @@ async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: &str
     let mut met = 0;
     loop {
         // (no rows, no keys: an INSERT … WHERE NOT EXISTS that finds nothing new meets no one)
-        match append_once(&writer, &stored, rows.clone(), job, hold, j!({"rows": n}), (n > 0).then_some(looked)).await? {
+        match append_once(app, &writer, &stored, rows.clone(), job, hold, j!({"rows": n}), (n > 0).then_some(looked)).await? {
             Tried::Met if !looked.unlocked => return Ok(Tried::Met), // (under its locks: `autocommit` runs it again, as a refusal)
             Tried::Met if met == 4 => return Err(crate::locks::Wide.into()),
             Tried::Met => met += 1,

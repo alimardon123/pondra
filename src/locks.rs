@@ -987,30 +987,33 @@ pub fn release_all(at: &crate::temp::Sessions) {
 }
 
 /// A statement's row locks as one owner (ADR-067 §7). Dropped before its append is sent (the statement failed, or was
-/// cancelled), they go at once. Once the append is on its way they go with its answer (`finish`), or with the lease if no
+/// cancelled), they go at once. Once the append is on its way (`append`) they go with its answer (`finish`), or with the lease if no
 /// answer comes back: releasing before the append lands would let the next writer work from a snapshot without it.
 /// An answer is any reply of the leader or the sequencer, a refusal included; a request that fails in transit, or a
 /// reply that is lost, is no answer (`lost`), and then the locks are kept until the lease ends (nothing renews them after
 /// `finish`), since the append may still commit.
+#[derive(Default)]
 pub struct Hold {
     place: Option<Place>,
-    sent: bool,
     lost: bool,
 }
 
 impl Hold {
-    pub fn new(place: Place) -> Hold {
-        Hold { place: Some(place), sent: false, lost: false }
-    }
+    pub fn new(place: Place) -> Hold { Hold { place: Some(place), lost: false } }
 
-    /// The append is on its way: from here the locks are `finish`'s, or the lease's.
-    pub fn sending(&mut self) {
-        self.sent = true;
-    }
-
-    /// The append's answer never came back: its locks wait for their lease (see `Hold`).
-    pub fn lost(&mut self) {
-        self.lost = true;
+    /// Sends the statement's append and waits for its answer. It is heard though the statement is dropped meanwhile, as when its
+    /// client goes away (`Tasks::to_its_end`), and the locks go with it all the same: to the end of their lease every writer of
+    /// the rows would wait for them, and every one that closes the table (`close`) be refused.
+    pub async fn append(&mut self, node: &NodeState, append: impl Future<Output = Result<crate::log::Ack>> + Send + 'static) -> Result<crate::log::Ack> {
+        let mut hold = std::mem::take(self);
+        let (hold, said) = node.tasks.to_its_end(crate::landing::carried(async move {
+            hold.lost = true; // (until it is answered)
+            let said = append.await;
+            hold.lost = said.as_ref().is_err_and(crate::log::unanswered);
+            (hold, said)
+        })).await;
+        *self = hold;
+        said
     }
 
     /// The statement is over: its append was answered (or refused), or it made none. Its locks go if it took any, unless
@@ -1027,7 +1030,7 @@ impl Hold {
 impl Drop for Hold {
     fn drop(&mut self) {
         if let Some(place) = self.place.take() {
-            if !self.sent {
+            if !self.lost {
                 release_place(place);
             }
         }
@@ -1584,17 +1587,40 @@ mod tests {
         release(&lake, "B");
     }
 
+    /// Its answer lets them go, though the statement is dropped before it comes (its client went away): else each writer of its rows
+    /// and each COMMIT to its table waited for the lease's end.
     #[tokio::test]
     async fn a_sent_append_keeps_its_locks_until_its_answer() {
         let lake = Lake::open(&format!("memory://test-locks-{}", uuid::Uuid::new_v4()), true, false, NodeState::unhosted()).await.expect("a lake");
-        take(&crate::node_state::NodeState::unhosted(), &lake, "A", &["k".to_string()], None, None).await.expect("A takes k");
-        let mut hold = Hold::new((Arc::downgrade(&lake), None, "A".to_string()));
-        hold.sending();
-        let refused = take(&crate::node_state::NodeState::unhosted(), &lake, "B", &["k".to_string()], Some(Duration::ZERO), None).await.expect_err("B is refused: A's append may still land");
-        assert_eq!(crate::codes::of(&refused), "55P03");
-        hold.finish(true); // (the append is answered)
-        take(&crate::node_state::NodeState::unhosted(), &lake, "B", &["k".to_string()], Some(Duration::ZERO), None).await.expect("B takes k once A's answer came");
-        release(&lake, "B");
+        let node = NodeState::unhosted();
+        for left in [false, true] {
+            take(&node, &lake, "A", &["k".to_string()], None, Some("x")).await.expect("A takes k, appending to x");
+            let mut hold = Hold::new((Arc::downgrade(&lake), None, "A".to_string()));
+            let (answer, answered) = oneshot::channel();
+            let mut append = Box::pin(async {
+                let said = hold.append(&node, async { Ok(answered.await?) }).await;
+                hold.finish(true);
+                said
+            });
+            assert!(futures::poll!(&mut append).is_pending());
+            let mut append = Some(append);
+            if left {
+                append = None;
+            }
+            tokio::task::yield_now().await;
+            let refused = take(&node, &lake, "B", &["k".to_string()], Some(Duration::ZERO), None).await.expect_err("B is refused: A's append may still land");
+            assert_eq!(crate::codes::of(&refused), "55P03");
+            answer.send(crate::log::Ack::default()).expect("it is waited for");
+            match append {
+                Some(append) => drop(append.await.expect("its answer")),
+                None => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+            take(&node, &lake, "B", &["k".to_string()], Some(Duration::ZERO), None).await.expect("B takes k once A's answer came");
+            let closes = tokio::time::timeout(TICK, close(&lake, &["x".to_string()])).await;
+            drop(closes.expect("nothing appends to x").expect("the gate"));
+            release(&lake, "B");
+            table(&lake).expect("its table").lock().unwrap().ended.clear(); // (A and B once more)
+        }
     }
 
     #[tokio::test]
@@ -1602,8 +1628,8 @@ mod tests {
         let lake = Lake::open(&format!("memory://test-locks-{}", uuid::Uuid::new_v4()), true, false, NodeState::unhosted()).await.expect("a lake");
         take(&crate::node_state::NodeState::unhosted(), &lake, "A", &["k".to_string()], None, Some("x")).await.expect("A takes k, appending to x");
         let mut hold = Hold::new((Arc::downgrade(&lake), None, "A".to_string()));
-        hold.sending();
-        hold.lost(); // (the request failed in transit: the leader may still commit it)
+        let lost = hold.append(&NodeState::unhosted(), async { Err(crate::log::Refusal { why: "the request failed in transit: the leader may still commit it".into(), lost: true }.into()) }).await;
+        assert!(lost.is_err_and(|e| crate::log::unanswered(&e)));
         hold.finish(true);
         let refused = take(&crate::node_state::NodeState::unhosted(), &lake, "B", &["k".to_string()], Some(Duration::ZERO), None).await.expect_err("B is refused: A's append may still land");
         assert_eq!(crate::codes::of(&refused), "55P03");
