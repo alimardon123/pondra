@@ -28,7 +28,7 @@ pub fn table_factor(lake: &str, t: &mut ast::TableFactor) -> Result<bool> {
     if !crate::text::object(name).eq_ignore_ascii_case("changes") {
         return Ok(false);
     }
-    let a = crate::text::args("changes", &args.args).map_err(|_| crate::codes::coded("42601", SHAPE))?;
+    let a = crate::text::own_args("changes", &args.args).map_err(|_| crate::codes::coded("42601", SHAPE))?;
     let table = match (a.given.as_slice(), a.named.is_empty()) {
         ([ast::Expr::Identifier(i)], true) => crate::text::ident(i),
         ([ast::Expr::CompoundIdentifier(parts)], true) => parts.iter().map(crate::text::ident).collect::<Vec<_>>().join("."),

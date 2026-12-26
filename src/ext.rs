@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::ext_names::{attached_table, is, names, spec, Attached, Spec};
 use crate::ext_names::{is_blob, scheme};
+use crate::rules::rows::GIVEN;
 use crate::text::quoted;
 use crate::ext_names::{file_format, listed};
 
@@ -238,12 +239,12 @@ pub async fn view_write(lake: &Lake, stmt: &crate::write::Stmt, scope: &crate::r
         let n = quoted(f.name());
         let t = f.data_type().to_string().replace('\'', "''");
         match given.contains(f.name()) {
-            true => format!("arrow_cast(s.{n}, '{t}') AS {n}"),
+            true => format!("arrow_cast({GIVEN}.{n}, '{t}') AS {n}"),
             false => format!("arrow_cast(NULL, '{t}') AS {n}"),
         }
     }).collect::<Vec<_>>().join(", ");
     let aliases = given.iter().map(|n| quoted(n)).collect::<Vec<_>>().join(", ");
-    let rows = format!("SELECT {select} FROM ({query}) AS s({aliases})");
+    let rows = format!("SELECT {select} FROM ({query}) AS {GIVEN}({aliases})");
     let mut options = BTreeMap::from([("format".to_string(), spec.format.clone()), ("append".to_string(), "true".to_string())]);
     if let Some(c) = spec.options.get("compression") {
         options.insert("compression".into(), c.clone()); // (a folder of compressed files gets compressed ones: named as they are read)
