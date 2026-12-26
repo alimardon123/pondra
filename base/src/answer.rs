@@ -1391,7 +1391,7 @@ pub fn ipc(batches: &[RecordBatch]) -> Result<Vec<u8>> {
 }
 
 /// `b` in memory of its own, none of it shared with the arrays it came from.
-pub fn owned(b: &RecordBatch) -> Result<RecordBatch> { with_columns(b, b.columns().iter().map(own_column).collect::<Result<_>>()?) }
+pub fn owned(b: &RecordBatch) -> Result<RecordBatch> { of_columns(b, b.columns().iter().map(own_column).collect::<Result<_>>()?) }
 
 /// `owned` of each of a table's batches, the columns copied side by side where the process has cores free (`spawns::helpers`). As many batches
 /// as came: rows that come in one are read, and written, in their order (ADR-132).
@@ -1410,14 +1410,14 @@ pub fn all_owned(rows: &[RecordBatch]) -> Result<Vec<RecordBatch>> {
         })
     })?;
     let mut copies = copies.into_iter().flatten();
-    rows.iter().map(|b| with_columns(b, copies.by_ref().take(b.num_columns()).collect())).collect()
+    rows.iter().map(|b| of_columns(b, copies.by_ref().take(b.num_columns()).collect())).collect()
 }
 
 /// The least bytes of a table whose copy is shared out over threads (`all_owned`): a thread's start costs what copying some 300 KB does.
 const OWNED_APART: usize = 4 << 20;
 
 /// `b` with these columns, as many rows (also with no column).
-fn with_columns(b: &RecordBatch, columns: Vec<ArrayRef>) -> Result<RecordBatch> {
+fn of_columns(b: &RecordBatch, columns: Vec<ArrayRef>) -> Result<RecordBatch> {
     let options = datafusion::arrow::array::RecordBatchOptions::new().with_row_count(Some(b.num_rows()));
     Ok(RecordBatch::try_new_with_options(b.schema(), columns, &options)?)
 }
