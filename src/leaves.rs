@@ -326,7 +326,7 @@ pub(crate) fn read(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::{Int32Array, Int64Array, ListArray, StructArray};
+    use datafusion::arrow::array::{Date32Array, Int32Array, Int64Array, ListArray, StructArray};
     use datafusion::arrow::datatypes::{Field, IntervalMonthDayNanoType, IntervalUnit, TimeUnit};
 
     const INTERVAL: DataType = DataType::Interval(IntervalUnit::MonthDayNano);
