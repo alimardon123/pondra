@@ -358,7 +358,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:{calls})\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_"]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\*\s*ilike\b|\*[^*]*\breplace\s*\(|\b(?:any|all|some)\s*\(|\bdistinct\s+from\s+'|'\s+is\s+(?:not\s+)?distinct\b|@@\w|\blocaltime(?:stamp)?\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w")]\s*\.\s*\*"#, calls = [CALLS, crate::dialect_fns::NAMES].concat().join("|"))).expect("a regex")
+        crate::text::look(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_"]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\*\s*ilike\b|\*[^*]*\breplace\s*\(|\b(?:any|all|some)\s*\(|\bdistinct\s+from\s+'|'\s+is\s+(?:not\s+)?distinct\b|@@\w|\blocaltime(?:stamp)?\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w")]\s*\.\s*\*"#)
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -366,18 +366,20 @@ fn wants_forms(sql: &str) -> bool {
     static TYPES: LazyLock<Regex> = LazyLock::new(|| {
         let names: Vec<&str> = DUCKDB_TYPES.iter().map(|(n, _)| *n).chain(OTHER_TYPES.iter().map(|t| t.name)).collect();
         let t = format!(r"(?:{}|timestamp(?:tz|_ntz)?|time\s+with\s+time\s+zone|vector|interval|float\s*\(\s*\d+)", names.join("|")); // (and pgvector's VECTOR(n): `vector`; an INTERVAL's text: `interval_text`; FLOAT(n))
-        Regex::new(&format!(r"(?i)(?:\bas\s+|::\s*){t}\b|\b{t}\s*'|(?:^|;)\s*(?:--[^\n]*\n\s*)*(?:create|alter|declare)\b[^;]*\b{t}\b")).expect("a regex")
+        crate::text::look(&format!(r"(?i)(?:\bas\s+|::\s*){t}\b|\b{t}\s*'|(?:^|;)\s*(?:--[^\n]*\n\s*)*(?:create|alter|declare)\b[^;]*\b{t}\b"))
     });
-    // (another database's function Pondra refuses by name: the names `dialect_fns::OURS` lists, as calls)
-    static OURS_CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)\b(?:{})\s*\(", crate::dialect_fns::OURS.iter().map(|f| f.name).collect::<Vec<_>>().join("|"))).expect("a regex"));
     // (a materialized view whose query is in parentheses, dbt's `AS (SELECT …)`: nothing else in its
     // text is a friendly form, so `unparen` is what it needs)
     static PAREN_VIEW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^\s*create\s+(?:or\s+replace\s+)?materialized\s+view\b.*?\bas\s*\(").expect("a regex"));
-    // (a call of one of Postgres's bytea-only functions, whose string literal `expression` reads as a bytea)
-    static BYTEA_CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)\b(?:{})\s*\(", TAKES_BYTEA.join("|"))).expect("a regex"));
-    // (a quantile with an ORDER BY after it, which may be its own)
-    static ORDERED: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?is)\b(?:{})\s*\(.*\border\s+by\b", QUANTILES.join("|"))).expect("a regex"));
-    ORDERED.is_match(sql) || WORDS.is_match(sql) || PAREN_VIEW.is_match(sql) || BYTEA_CALL.is_match(sql) || OURS_CALL.is_match(sql) || TYPES.is_match(sql)
+    // (the calls the rewrites take, those of another database that Pondra refuses by name, and those of Postgres's bytea-only
+    // functions, whose string literal `expression` reads as a bytea)
+    static CALLED: LazyLock<HashSet<&str>> = LazyLock::new(|| {
+        let ours = crate::dialect_fns::OURS.iter().map(|f| f.name);
+        [CALLS, crate::dialect_fns::NAMES, TAKES_BYTEA].into_iter().flatten().copied().chain(ours).collect()
+    });
+    // (a quantile with an ORDER BY, which may be its own)
+    let ordered = || crate::text::contains_any_ci(sql, &["order"]) && crate::text::calls_any(sql, |name| QUANTILES.contains(&name));
+    crate::text::calls_any(sql, |name| CALLED.contains(name)) || ordered() || WORDS.is_match(sql) || PAREN_VIEW.is_match(sql) || TYPES.is_match(sql)
 }
 
 /// A form a rewrite takes that a symbol marks: a zone, an exponent, a bytea, an array literal, a JSONPath.
@@ -389,7 +391,7 @@ fn wants_marked(sql: &str) -> bool {
     // after `->` or `->>` (`payload->>'$.a'`, DuckDB's and MySQL's), a national string `N'…'`, a bitwise NOT `~x`
     // (a `~` where an expression starts, not Postgres's `a ~ 'regex'`), DuckDB's `#n`, and `AT TIME ZONE`)
     static MORE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'|(?:^|[(,=<>+\-*/%|&^]|\b(?:select|where|and|or|not|then|else|when|by|on|having|return))\s*~[^~*=]|(?:^|[^\w#])#\d|\bat\s+time\s+zone\b"#).expect("a regex")
+        crate::text::look(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'|(?:^|[(,=<>+\-*/%|&^]|\b(?:select|where|and|or|not|then|else|when|by|on|having|return))\s*~[^~*=]|(?:^|[^\w#])#\d|\bat\s+time\s+zone\b"#)
     });
     MORE.is_match(sql)
 }
@@ -397,7 +399,7 @@ fn wants_marked(sql: &str) -> bool {
 /// A function called after a dot, `y.upper()`, `'abc'.length()`, `f(x).g()`, `s.f(x)`: `methods` tells a schema's
 /// function from DuckDB's dot call once the text is parsed.
 fn wants_methods(sql: &str) -> bool {
-    static DOT_CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?:([^\W\d]\w*)|[\w"')\]])\s*\.\s*[^\W\d]\w*\s*\("#).expect("a regex"));
+    static DOT_CALL: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r#"(?:([^\W\d]\w*)|[\w"')\]])\s*\.\s*[^\W\d]\w*\s*\("#));
     // (a schema's call, `pondra.diff(…)`, `pg_catalog.upper(…)`, is no dot call: `qualified_call` leaves it as written)
     DOT_CALL.captures_iter(sql).any(|c| c.get(1).is_none_or(|w| !SCHEMAS.iter().any(|s| s.eq_ignore_ascii_case(w.as_str()))))
 }
@@ -475,9 +477,9 @@ fn with_and_write(sql: &str) -> bool { sql.trim_start().get(..4).is_some_and(|w|
 /// Whether a name given with AS is given with AS again, or is a word before it in its select's list (`SELECT x, 1 AS x`):
 /// two columns that may be named alike (`distinct_aliases`).
 fn alias_twice(sql: &str) -> bool {
-    static AS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bas\s+("(?:[^"]|"")*"|[^\W\d]\w*)"#).expect("a regex"));
+    static AS: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r#"(?i)\bas\s+("(?:[^"]|"")*"|[^\W\d]\w*)"#));
     static SELECT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bselect\b").expect("a regex"));
-    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\W\d]\w*").expect("a regex"));
+    static WORD: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r"[^\W\d]\w*"));
     let mut given = HashSet::new();
     AS.captures_iter(sql).any(|c| {
         let (Some(all), Some(name)) = (c.get(0), c.get(1)) else { return false };
@@ -495,10 +497,10 @@ fn alias_twice(sql: &str) -> bool {
 /// list, or in that select's WHERE (`later_aliases`, `aliases`). One walk over the text's words, which knows the parentheses it is
 /// in: a subquery's FROM doesn't end the list it is an item of. A name after a dot is a column of what stands before it.
 fn alias_read_again(sql: &str) -> bool {
-    static AS: crate::text::Look = crate::text::Look::new(&["as"], || Regex::new(r#"(?i)\bas\s+(?:"|[^\W\d])"#).expect("a regex"));
+    static AS: crate::text::Look = crate::text::Look::new(&["as"], || crate::text::look(r#"(?i)\bas\s+(?:"|[^\W\d])"#));
     // (strings and comments are read whole, so that no word or parenthesis in them counts)
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?s)[Ee]'(?:[^'\\]|\\.)*'|'[^']*'|--[^\n]*|/\*.*?\*/|"(?:[^"]|"")*"|[^\W\d]\w*|[()]"#).expect("a regex")
+        crate::text::look(r#"(?s)[Ee]'(?:[^'\\]|\\.)*'|'[^']*'|--[^\n]*|/\*.*?\*/|"(?:[^"]|"")*"|[^\W\d]\w*|[()]"#)
     });
     if !crate::text::contains_any_ci(sql, &["select"]) || !AS.is_match(sql) {
         return false;
@@ -5672,7 +5674,7 @@ fn described(sql: &str) -> Option<String> {
 /// name, as `INSERT INTO t (y, id) SELECT …` names them. None for any other text.
 pub async fn by_name<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Result<Option<String>> {
     static BY_NAME: crate::text::Look = crate::text::Look::new(&["insert"], || {
-        Regex::new(r#"(?is)^(\s*insert\s+(?:or\s+\w+\s+)?into\s+(?:"(?:[^"]|"")+"|[\w$-]+)(?:\s*\.\s*(?:"(?:[^"]|"")+"|[\w$-]+))*)\s+by\s+name\s+(.+?)\s*;?\s*$"#).expect("a regex")
+        crate::text::look(r#"(?is)^(\s*insert\s+(?:or\s+\w+\s+)?into\s+(?:"(?:[^"]|"")+"|[\w$-]+)(?:\s*\.\s*(?:"(?:[^"]|"")+"|[\w$-]+))*)\s+by\s+name\s+(.+?)\s*;?\s*$"#)
     });
     let Some(m) = BY_NAME.captures(sql) else { return Ok(None) };
     let (into, rows) = (&m[1], &m[2]);

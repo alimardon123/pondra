@@ -45,9 +45,9 @@ fn wanted(sql: &str) -> bool {
 
 fn says(sql: &str) -> bool {
     const NAME: &str = r#"(?:"[^"]*"|[\w$]+)"#;
-    static LONG: crate::text::Look = crate::text::Look::new(&["."], || regex::Regex::new(&format!(r"{NAME}\s*\.\s*{NAME}\s*\.\s*{NAME}")).expect("a regex"));
+    static LONG: crate::text::Look = crate::text::Look::new(&["."], || crate::text::look(&format!(r"{NAME}\s*\.\s*{NAME}\s*\.\s*{NAME}")));
     static PLACES: crate::text::Look = crate::text::Look::new(&["."], || {
-        regex::Regex::new(&format!(r"(?i)(?:\b(?:from|join|using|update|into|only)\b|,)[\s(]*({NAME}\s*\.\s*({NAME}))")).expect("a regex")
+        crate::text::look(&format!(r"(?i)(?:\b(?:from|join|using|update|into|only)\b|,)[\s(]*({NAME}\s*\.\s*({NAME}))"))
     });
     if LONG.is_match(sql) || unnamed(sql) {
         return true;
