@@ -391,7 +391,7 @@ impl ExecutionPlan for NewestExec {
             Ok::<_, DataFusionError>(rows.map(move |b| {
                 let _time = time.elapsed_compute().timer();
                 let b = Unread::from(b?);
-                let stay = out.rest(&b.cells[key], None)?;
+                let stay = out.scanned(&b.cells[key], None)?;
                 let b = b.kept(stay, Some(&keep))?.whole(&to)?;
                 time.record_output(b.num_rows());
                 Ok(b)

@@ -33,7 +33,8 @@ use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult};
-use datafusion::common::{internal_err, JoinSide, JoinType, NullEquality, Result, ScalarValue};
+use datafusion::common::utils::memory::RecordBatchMemoryCounter;
+use datafusion::common::{internal_err, HashSet, JoinSide, JoinType, NullEquality, Result, ScalarValue};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::equivalence::AcrossPartitions;
@@ -101,39 +102,55 @@ impl KeysRead {
 #[derive(Debug)]
 pub(crate) struct Keys {
     least_first: Vec<i64>, // (each once)
-    /// For each key a bit, its place the high bits of the key times a big odd number: a row whose bit isn't set has none of them.
-    /// Made for a batch that isn't in the key's order.
-    bits: OnceLock<Vec<u64>>,
+    look: OnceLock<Look>,  // (made for a batch that isn't in the key's order)
     _room: Option<MemoryReservation>, // (none: another's count has them)
 }
 
-/// The bits for each key, at least: one row in as many has a key's bit and not the key.
-const BITS: usize = 16;
+/// The keys as a row in no order is looked up among them.
+#[derive(Debug)]
+enum Look {
+    /// A bit for each number from the least key on: keys that lie close.
+    Close(Vec<u64>),
+    /// A bit for each key, its place the high bits of the key times a big odd number, so most rows that have none of them are told by it; and the keys.
+    Apart(Vec<u64>, HashSet<i64>),
+}
+
+impl Look {
+    /// The bits a key takes: of keys that lie close at most so many, of others at least; one row in as many has a key's bit and not the key.
+    const CLOSE: u64 = 128;
+    const APART: usize = 16;
+
+    fn of(keys: &[i64]) -> Look {
+        let set = |bits: &mut Vec<u64>, at: usize| bits[at / 64] |= 1 << (at % 64);
+        let span = keys.first().zip(keys.last()).map_or(0, |(least, most)| most.abs_diff(*least));
+        if span < keys.len() as u64 * Look::CLOSE {
+            let mut bits = vec![0; span as usize / 64 + 1];
+            keys.iter().for_each(|k| set(&mut bits, k.abs_diff(keys[0]) as usize));
+            return Look::Close(bits);
+        }
+        let mut bits = vec![0; (keys.len() * Look::APART / 64).next_power_of_two()];
+        let words = bits.len();
+        keys.iter().for_each(|k| set(&mut bits, place(*k, words)));
+        Look::Apart(bits, keys.iter().copied().collect())
+    }
+}
+
+/// The place of a key's bit among those of `words` words.
+fn place(key: i64, words: usize) -> usize { ((key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - (words * 64).trailing_zeros())) as usize }
 
 impl Keys {
-    /// What a key takes, its bits too.
-    pub(crate) const BYTES: usize = 8 + BITS / 4;
+    /// What a key takes, about: itself, its bits, and in a set.
+    pub(crate) const BYTES: usize = 8 + 4 + 20;
 
     pub(crate) fn new(mut keys: Vec<i64>, room: Option<MemoryReservation>) -> Result<Keys> {
-        keys.sort(); // (lists in order one after another are joined, not sorted)
-        keys.dedup();
         room.iter().try_for_each(|room| room.try_resize(keys.len() * Keys::BYTES))?;
-        Ok(Keys { least_first: keys, bits: OnceLock::new(), _room: room })
+        keys.sort(); // (in order already, or lists in order one after another, which are joined and not sorted)
+        keys.dedup();
+        Ok(Keys { least_first: keys, look: OnceLock::new(), _room: room })
     }
 
     /// These and `more`.
     pub(crate) fn and(&self, more: Vec<i64>) -> Result<Keys> { Keys::new([&self.least_first[..], &more[..]].concat(), None) }
-
-    fn bits(&self) -> &[u64] {
-        self.bits.get_or_init(|| {
-            let mut bits = vec![0u64; (self.least_first.len() * BITS / 64).next_power_of_two()];
-            for &key in &self.least_first {
-                let at = place(key, bits.len());
-                bits[at / 64] |= 1 << (at % 64);
-            }
-            bits
-        })
-    }
 
     /// Whether any lies there.
     pub(crate) fn any_between(&self, ends: (i64, i64)) -> bool { !self.between(ends).is_empty() }
@@ -149,9 +166,6 @@ impl Keys {
 impl PartialEq<Vec<i64>> for Keys {
     fn eq(&self, all: &Vec<i64>) -> bool { self.least_first == *all }
 }
-
-/// The place of a key's bit among those of `words` words.
-fn place(key: i64, words: usize) -> usize { ((key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - (words * 64).trailing_zeros())) as usize }
 
 /// The rows of a batch that stay: none of a key of `sets`. `held` are their keys less `less`; `ends`: the least and greatest, where known.
 fn rest<T: Copy + Ord + Into<i64>>(sets: &[Arc<Keys>], held: &[T], less: i64, nulls: Option<&NullBuffer>, ends: Option<(i64, i64)>) -> Kept {
@@ -176,21 +190,19 @@ fn rest<T: Copy + Ord + Into<i64>>(sets: &[Arc<Keys>], held: &[T], less: i64, nu
                     at += 1;
                 }
             }
-            continue;
-        }
-        let bits = keys.bits();
-        let set = |of: T| {
-            let at = place(key(of), bits.len());
-            bits[at / 64] >> (at % 64) & 1
-        };
-        for (word, some) in stay.iter_mut().zip(held.chunks(64)) {
-            let mut maybe = some.iter().rev().fold(0, |all, of| all << 1 | set(*of));
-            while maybe != 0 {
-                let i = maybe.trailing_zeros();
-                maybe &= maybe - 1;
-                if own.binary_search(&key(some[i as usize])).is_ok() {
-                    *word &= !(1 << i);
+        } else {
+            match keys.look.get_or_init(|| Look::of(&keys.least_first)) {
+                Look::Close(bits) => {
+                    let least = keys.least_first[0];
+                    cut(&mut stay, held, |of| {
+                        let at = key(of).wrapping_sub(least) as u64;
+                        usize::try_from(at / 64).ok().and_then(|at| bits.get(at)).map_or(0, |word| word >> (at % 64) & 1)
+                    }, |_| true)
                 }
+                Look::Apart(bits, all) => cut(&mut stay, held, |of| {
+                    let at = place(key(of), bits.len());
+                    bits[at / 64] >> (at % 64) & 1
+                }, |of| all.contains(&key(of))),
             }
         }
     }
@@ -202,6 +214,20 @@ fn rest<T: Copy + Ord + Into<i64>>(sets: &[Arc<Keys>], held: &[T], less: i64, nu
         stay = &stay | &!nulls.inner();
     }
     if stay.count_set_bits() == held.len() { Kept::All } else { Kept::of(stay) }
+}
+
+/// Takes from `stay`, a bit a row, the rows of `held` that `maybe` (1 or 0) and then `is` say are to go.
+fn cut<T: Copy>(stay: &mut [u64], held: &[T], maybe: impl Fn(T) -> u64, is: impl Fn(T) -> bool) {
+    for (word, some) in stay.iter_mut().zip(held.chunks(64)) {
+        let mut left = some.iter().rev().fold(0, |all, of| all << 1 | maybe(*of));
+        while left != 0 {
+            let i = left.trailing_zeros();
+            left &= left - 1;
+            if is(some[i as usize]) {
+                *word &= !(1 << i);
+            }
+        }
+    }
 }
 
 /// How many of `all`, which are in order, come before the first that isn't `so`: looked for in steps that double, as it is near.
@@ -242,14 +268,15 @@ impl LeftOut {
         })
     }
 
+    /// The rows of a batch that stay, for a scan: all of them where a join above leaves them out, which told no keys or whose scan
+    /// this is no more (`rest`).
+    pub(crate) fn scanned(&self, key: &Cell, ends: Option<(i64, i64)>) -> Result<Kept> {
+        if self.off() || self.of.is_empty() && self.keys.get().is_none() { Ok(Kept::All) } else { self.rest(key, ends) }
+    }
+
     /// The rows of a batch that stay, by `key`, its key's column as it is held; `ends`: its least and greatest key, where known.
-    pub(crate) fn rest(&self, key: &Cell, ends: Option<(i64, i64)>) -> Result<Kept> {
-        let keys = match self.keys.get() {
-            _ if self.off() => return Ok(Kept::All),
-            Some(keys) => keys,
-            None if self.of.is_empty() => return Ok(Kept::All),
-            None => return internal_err!("rows are left out by keys that were not read"),
-        };
+    fn rest(&self, key: &Cell, ends: Option<(i64, i64)>) -> Result<Kept> {
+        let Some(keys) = self.keys.get() else { return internal_err!("rows are left out by keys that weren't read") };
         let less = match key.from {
             Base::Itself => 0,
             Base::Least(least) => least as i64,
@@ -266,18 +293,18 @@ impl LeftOut {
 #[derive(Debug)]
 struct Build {
     plan: Arc<dyn ExecutionPlan>,
-    read: ForAll<Arc<Vec<Read>>>,
+    read: ForAll<Arc<Read>>,
 }
 
 impl Build {
     fn of(j: &HashJoinExec) -> Arc<Build> { Arc::new(Build { plan: j.left().clone(), read: ForAll::default() }) }
 }
 
-/// A batch of it: the keys, a NULL none, and the columns the join's condition reads.
+/// Its rows: the columns the join's condition reads, and each key, the least first, with its batch and place there (a NULL is none).
 #[derive(Debug)]
 struct Read {
-    keys: Vec<Option<i64>>,
-    beside: RecordBatch,
+    beside: Vec<RecordBatch>,
+    keys: Vec<(i64, u32, u32)>,
     _room: MemoryReservation,
 }
 
@@ -322,6 +349,10 @@ impl Without {
         if !told(&key.data_type(&j.left().schema()).ok()?) || !told(j.right().schema().field(at).data_type()) {
             return None;
         }
+        // (it is asked of every build row here, and by the join of those alone whose key the other side has)
+        if j.filter().is_some_and(|f| crate::undecided::may_fail(f.expression(), f.schema())) {
+            return None;
+        }
         let given = |input: &Arc<dyn ExecutionPlan>| {
             let own = j.filter().into_iter().flat_map(|f| f.column_indices());
             own.map(|c| match c.side {
@@ -347,27 +378,26 @@ impl Without {
         let with = ctx.clone();
         let read = self.build.read.get(move || async move {
             let mut rows = plan.execute(0, with.clone())?;
-            let mut all = vec![];
+            let room = MemoryConsumer::new("KeysLeftOut").register(with.memory_pool());
+            let (mut keys, mut held, mut counter) = (vec![], vec![], RecordBatchMemoryCounter::new());
             while let Some(b) = rows.try_next().await? {
-                let keys = whole(&key.evaluate(&b)?.into_array(b.num_rows())?)?;
+                let own = whole(&key.evaluate(&b)?.into_array(b.num_rows())?)?;
                 let beside = b.project(&beside)?;
-                let room = MemoryConsumer::new("KeysLeftOut").register(with.memory_pool());
-                room.try_grow(keys.len() * 16 + beside.get_array_memory_size())?;
-                all.push(Read { keys, beside, _room: room });
+                room.try_grow(own.len() * size_of::<(i64, u32, u32)>() + counter.count_batch(&beside))?;
+                keys.extend(own.into_iter().enumerate().filter_map(|(i, k)| Some((k?, held.len() as u32, i as u32))));
+                held.push(beside);
             }
-            Ok(Arc::new(all))
+            keys.sort_unstable(); // (once, for all the inputs)
+            Ok(Arc::new(Read { beside: held, keys, _room: room }))
         }.boxed());
         let to: Vec<_> = self.inputs.iter().map(|i| (i.given.clone(), i.out.clone())).collect();
         let pool = ctx.memory_pool().clone();
         self.ready.get(move || async move {
             let read = read.await?;
             for (given, out) in to {
-                let mut keys = vec![];
-                for b in read.iter() {
-                    let counts = filter.as_ref().map(|f| counts(f, &given, &b.beside)).transpose()?;
-                    let mine = b.keys.iter().enumerate().filter(|(i, _)| counts.as_ref().is_none_or(|c| c.value(*i)));
-                    keys.extend(mine.filter_map(|(_, k)| *k));
-                }
+                let counts = filter.as_ref().map(|f| read.beside.iter().map(|b| counts(f, &given, b)).collect::<Result<Vec<_>>>()).transpose()?;
+                let mine = read.keys.iter().filter(|(_, b, i)| counts.as_ref().is_none_or(|c| c[*b as usize].value(*i as usize)));
+                let keys = mine.map(|(k, ..)| *k).collect();
                 let room = MemoryConsumer::new("KeysLeftOut").register(&pool);
                 _ = out.keys.set(vec![Arc::new(Keys::new(keys, Some(room))?)]); // (a copy of the join may have: the same)
             }
@@ -442,7 +472,7 @@ impl Runs for Without {
             Ok::<_, datafusion::common::DataFusionError>(rows.map(move |b| {
                 let _time = time.elapsed_compute().timer();
                 let b = Unread::from(b?);
-                let kept = if scans { Kept::All } else { out.rest(&b.cells[key], None)? };
+                let kept = if scans && !out.off() { Kept::All } else { out.rest(&b.cells[key], None)? }; // (a scan that stopped meanwhile: the rest are left out here)
                 let b = b.kept(kept, columns.as_deref())?.whole(&to)?;
                 time.record_output(b.num_rows());
                 Ok(b)
@@ -499,8 +529,8 @@ impl PhysicalOptimizerRule for LeavesOut {
 #[cfg(all(test, feature = "lake"))]
 mod tests {
     use super::*;
-    use crate::unread::tests::{held, ran, session_of};
-    use datafusion::arrow::array::{Date32Array, Int16Array, Int32Array, Int64Array, StringArray};
+    use crate::unread::tests::{held, ran, rows_of, session_of};
+    use datafusion::arrow::array::{Date32Array, Int16Array, Int32Array, Int64Array, Int8Array, StringArray, UInt32Array};
     use datafusion::prelude::SessionContext;
 
     /// The keys, as a join told them.
@@ -557,11 +587,13 @@ mod tests {
     fn session(without: &str) -> SessionContext {
         let batches: Vec<RecordBatch> = (0..40i64).map(|b| {
             let of = move || b * 1000..b * 1000 + 1000;
-            let columns: [(&str, ArrayRef); 5] = [
+            let columns: [(&str, ArrayRef); 7] = [
                 ("k", Arc::new(Int64Array::from_iter_values(of()))),
                 ("u", Arc::new(Int64Array::from_iter(of().map(|i| (i % 11 != 0).then_some(i * 7919 % 40_000))))),
                 ("d", Arc::new(Date32Array::from_iter_values(of().map(|i| (i % 900) as i32)))),
                 ("v", Arc::new(Int64Array::from_iter_values(of().map(|i| i % 100)))),
+                ("w", Arc::new(UInt32Array::from_iter_values(of().map(|i| 3_000_000_000 + i as u32)))),
+                ("tiny", Arc::new(Int8Array::from_iter_values(of().map(|i| (i % 100) as i8)))),
                 ("s", Arc::new(StringArray::from_iter_values(of().map(|i| format!("text {i}"))))),
             ];
             RecordBatch::try_from_iter(columns).unwrap()
@@ -571,6 +603,7 @@ mod tests {
             ("k", Arc::new(Int64Array::from(vec![Some(7), Some(3001), None, Some(39_999), Some(7), Some(50_000)])) as ArrayRef),
             ("part", Arc::new(Int64Array::from(vec![0, 1, 0, 2, 1, 0])) as ArrayRef),
             ("i", Arc::new(Int32Array::from(vec![7, 8, 9, 10, 11, 12])) as ArrayRef),
+            ("w", Arc::new(Int64Array::from_iter_values((0..6).map(|i| 3_000_000_005 + i * 7))) as ArrayRef),
             ("d", Arc::new(Date32Array::from(vec![1, 2, 3, 899, 900, 901])) as ArrayRef),
             ("s", Arc::new(StringArray::from(vec!["text 1", "text 2", "x", "y", "z", ""])) as ArrayRef),
         ]).unwrap();
@@ -598,6 +631,11 @@ mod tests {
             (format!("{whole} (SELECT 1 FROM few WHERE few.k = t.k) AND NOT EXISTS (SELECT 1 FROM few WHERE few.part = t.v)"), true, 2),
             // (a condition with one value for each input of the union, as a keyed table's files)
             ("SELECT p, count(*), sum(v) FROM (SELECT k, v, 0 AS p FROM t WHERE v < 9 UNION ALL SELECT k, v, 1 AS p FROM t UNION ALL SELECT k, v, 2 AS p FROM t) x WHERE NOT EXISTS (SELECT 1 FROM few WHERE few.k = x.k AND few.part < x.p) GROUP BY p".into(), true, 3),
+            // (a column held as another type than it is joined as: its scan leaves none out, the join does)
+            (format!("{whole} (SELECT 1 FROM few WHERE few.w = t.w)"), true, 0),
+            (format!("{whole} (SELECT 1 FROM few WHERE few.k = t.tiny)"), true, 0),
+            // (a condition that fails on a row whose key the other side doesn't have, which no join asks it of)
+            ("SELECT p, count(*), sum(v) FROM (SELECT k, v, 0 AS p FROM t UNION ALL SELECT k, v, 1 AS p FROM t) x WHERE NOT EXISTS (SELECT 1 FROM few WHERE few.k = x.k AND 7 / (few.k - 50000) < x.p) GROUP BY p ORDER BY p".into(), false, 0),
             // (no value for all its rows; another type; two keys; a NOT IN)
             ("SELECT count(*), sum(v) FROM t WHERE NOT EXISTS (SELECT 1 FROM few WHERE few.k = t.k AND few.part < t.v)".into(), false, 0),
             (format!("{whole} (SELECT 1 FROM few WHERE few.s = t.s)"), false, 0),
@@ -613,6 +651,11 @@ mod tests {
             let said = format!("{plan:?}");
             assert_eq!(said.contains("Without {"), so, "{sql}\n{}", text(&plan));
             assert_eq!(said.matches("scans: true").count(), scans, "{sql}\n{}", text(&plan));
+            // (run again, and itself once more after a copy of it was made ready to run anew)
+            let anew = datafusion::physical_plan::execution_plan::reset_plan_states(plan.clone()).unwrap();
+            for plan in [anew, plan] {
+                assert_eq!(rows_of(&now, plan).await, want, "{sql}, run again");
+            }
         }
     }
 }
