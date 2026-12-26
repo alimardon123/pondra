@@ -3082,11 +3082,13 @@ impl Lake {
     /// error printed), its close (5 s at most), and the term with where the log ends (`terms::step_down`), once the close
     /// returned in time: nothing of this writer's comes after that file. A snapshot that its store is done with is written
     /// beside the term's (`Kv::snapshot_apart`): whoever leads next finds this one, or the one before it and a longer log.
-    /// A newer writer's fence met here ends what was ending, and is not said: the newer one writes its own snapshot.
+    /// A newer writer's fence met here ends what was ending, and is not said where all this one committed is in the bucket: the
+    /// newer one read it there, and writes its own snapshot.
     pub async fn leave(&self, term: Option<u64>) {
         self.cat.closing.store(true, Relaxed); // (from its first step: one of four `pondra sql` at once, fenced at its snapshot, ended with 101 after its rows were in)
         let failed = |e: anyhow::Error| {
-            if !e.downcast_ref::<kv::Error>().is_some_and(kv::Error::is_fenced) {
+            let kept = *self.cat.durable.borrow() >= self.cat.committed();
+            if !(kept && e.downcast_ref::<kv::Error>().is_some_and(kv::Error::is_fenced)) {
                 eprintln!("the catalog's snapshot at the stop: {e:#}");
             }
         };
