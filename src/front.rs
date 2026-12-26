@@ -369,7 +369,7 @@ pub async fn expand<H: Host + 'static>(host: &H, sql: &str, views: &HashMap<Stri
 /// The front. (Boxed where it is made, step 16: one copy of its body for each host, not one in each codegen unit that awaits
 /// it.)
 pub fn expand_front<'a, H: Host + 'static>(host: &'a H, sql: &'a str, views: &'a HashMap<String, String>) -> BoxFuture<'a, Result<Expanded>> {
-    Box::pin(expand_front_body(host, sql, views))
+    Box::pin(crate::asks::once(expand_front_body(host, sql, views)))
 }
 
 /// The front, as `expand_front`'s box polls it:
