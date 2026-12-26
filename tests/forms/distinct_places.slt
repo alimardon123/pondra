@@ -174,10 +174,100 @@ NULL v
 query III
 SELECT DISTINCT ON (2) * REPLACE (b % 2 AS b) FROM dp ORDER BY 2, 1, 3
 ----
-1 2 y
+1 0 y
+1 1 x
 
 query III
 SELECT DISTINCT ON (3) COLUMNS('a|b'), c FROM dp ORDER BY 3 DESC, 1 LIMIT 2
 ----
 2 1 z
 1 2 y
+
+# its keys in any order, and those the ORDER BY doesn't name after it (Postgres 16's answers)
+query II
+SELECT DISTINCT ON (count(*)) a, count(*) FROM dp GROUP BY a ORDER BY count(*), 1
+----
+1 2
+NULL 1
+
+statement ok
+CREATE TABLE dr (a INT, b INT, c TEXT)
+
+statement ok
+INSERT INTO dr VALUES (1, 1, 'x'), (1, 2, 'y'), (2, 1, 'Z'), (2, 1, 'z'), (3, 5, 'X'), (3, 4, 'x')
+
+query II
+SELECT DISTINCT ON (count(*)) a, count(*) FROM dr GROUP BY a ORDER BY count(*) DESC, a DESC
+----
+3 2
+
+query II
+SELECT DISTINCT ON (2) a, count(*) FROM dr WHERE b < 5 GROUP BY a ORDER BY 2, 1
+----
+3 1
+1 2
+
+query ITI
+SELECT DISTINCT ON (lower(c), a) a, lower(c), b FROM dr ORDER BY a, lower(c), b DESC
+----
+1 x 1
+1 y 2
+2 z 1
+3 x 5
+
+query II
+SELECT DISTINCT ON (a, b) a, b FROM dr ORDER BY a DESC
+----
+3 4
+3 5
+2 1
+1 1
+1 2
+
+query II
+SELECT DISTINCT ON (a, b) a, b FROM dr ORDER BY b DESC
+----
+3 5
+3 4
+1 2
+1 1
+2 1
+
+query II
+SELECT DISTINCT ON (a, a) a, b FROM dr ORDER BY a, b
+----
+1 1
+2 1
+3 4
+
+query TII
+SELECT DISTINCT ON (low, a) lower(c) AS low, a, b FROM dr ORDER BY a, low DESC, b
+----
+y 1 2
+x 1 1
+z 2 1
+x 3 4
+
+query TII
+SELECT DISTINCT ON (1, 2) lower(c) AS low, a, b FROM dr ORDER BY 2 DESC, 1, 3
+----
+x 3 4
+z 2 1
+x 1 1
+y 1 2
+
+query IIT
+SELECT DISTINCT ON (2, 3) * FROM dr ORDER BY 3, b, a DESC
+----
+3 5 X
+2 1 Z
+1 1 x
+3 4 x
+1 2 y
+2 1 z
+
+statement error 42P10
+SELECT DISTINCT ON (a) a, b FROM dr ORDER BY b
+
+statement error 42P10
+SELECT DISTINCT ON (a, b) a, b, c FROM dr ORDER BY a, c, b
