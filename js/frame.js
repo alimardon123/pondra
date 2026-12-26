@@ -301,8 +301,8 @@ class StrNs {
   toDatetime(format = null) { return format == null ? this._f("to_timestamp") : this._f("to_timestamp", format); }
 
   // --- verbs from tools/frame_verbs.json (tools/frame_verbs.py --write): don't edit by hand ---
-  toLowercase() { return new Expr(`lower(${this.e.sql})`, this.e.name); }
-  toUppercase() { return new Expr(`upper(${this.e.sql})`, this.e.name); }
+  toLowerCase() { return new Expr(`lower(${this.e.sql})`, this.e.name); }
+  toUpperCase() { return new Expr(`upper(${this.e.sql})`, this.e.name); }
   lenChars() { return new Expr(`character_length(${this.e.sql})`, this.e.name); }
   lenBytes() { return new Expr(`octet_length(${this.e.sql})`, this.e.name); }
   startsWith(prefix) { return new Expr(`starts_with(${this.e.sql}, ${expr(prefix).sql})`, this.e.name); }
@@ -669,7 +669,7 @@ export class Frame {
     const [items, aliases] = takeNamed(args);
     const es = [...exprs(flat(items)), ...aliases.map(([k, v]) => expr(v, true).alias(k))];
     const keep = this._kept(es.some((e) => e.sql === "*") ? undefined : new Set(es.map((e) => e.name)));
-    return this._step((r) => `SELECT ${es.map(named).join(", ")} FROM ${r}`, keep);
+    return this._step((r) => later([this._order], ([o]) => firsts(`SELECT ${es.map(named).join(", ")} FROM ${r}`, o)), keep);
   }
 
   /** New columns, or new values of old ones where they are. SQL snippets need `AS name`, or a name
@@ -986,16 +986,19 @@ export class Frame {
   // back to SQL, and writes
 
   /** A view others read by name, made now (`CREATE VIEW`; `materialized`: kept up to date; `temporary`:
-   * this connection's only, and never materialized). `replace: false` refuses to replace one that exists.
+   * this connection's only, and never materialized). `replace: false` refuses to replace one that exists;
+   * a materialized one is replaced with `replace: true` only. `if_not_exists: true`: one that is there stays as it is.
    * Resolves to the node's answer for the CREATE; a refusal rejects here, naming what the node refused.
    * Read the view with `db.table(name)`: a frame is a query, and awaiting one reads its rows. */
-  async toView(name, { temporary = false, materialized = false, replace = null, ...options } = {}) {
+  async toView(name, { temporary = false, materialized = false, replace = null, ifNotExists = false, if_not_exists = ifNotExists, ...options } = {}) {
+    if (if_not_exists && replace) throw new Error("if_not_exists and replace: one or the other");
     if (temporary && materialized) throw new Error("temporary and materialized: a temporary view is this connection's alone, and the lake keeps a materialized one");
     const opts = Object.entries(options);
     if (opts.length && !materialized) throw new Error(`${opts.map(([k]) => k).join(", ")}: options of a materialized view ({ materialized: true })`);
     const withs = opts.length ? ` WITH (${opts.map(([k, v]) => `${k} = ${literal(v)}`).join(", ")})` : "";
-    const head = materialized ? `CREATE MATERIALIZED VIEW ${name}${withs} AS`
-      : `CREATE ${replace === false ? "" : "OR REPLACE "}${temporary ? "TEMP " : ""}VIEW ${name} AS`;
+    const unless = if_not_exists ? "IF NOT EXISTS " : "";
+    const head = materialized ? `CREATE ${replace ? "OR REPLACE " : ""}MATERIALIZED VIEW ${unless}${name}${withs} AS`
+      : `CREATE ${replace === false || if_not_exists ? "" : "OR REPLACE "}${temporary ? "TEMP " : ""}VIEW ${unless}${name} AS`;
     const text = await this.sql();
     return this._con.sql(`${head} ${text}`, this._params);
   }
@@ -1124,6 +1127,22 @@ function sortedMeasures(sql) {
 /** A list's items, as they are written (a name in quotes whole, whatever stands in it). */
 const itemsOf = (listed) => listed.match(/(?:"(?:[^"]|"")*"|[^,])+/g) ?? [];
 
+/** A step over a sorted frame, with each first_value and last_value of a group taken in that sort: as Python's `_firsts`. */
+const firsts = (sql, order) => {
+  if (!order) return sql;
+  const code = masked(sql).replace(/"(?:[^"]|"")*"/g, (name) => '"'.repeat(name.length)); // (a bracket in a name closes nothing)
+  let out = "", at = 0;
+  for (const m of code.matchAll(/\b(?:first|last)_value\(/gi)) {
+    const from = m.index + m[0].length;
+    let end = from;
+    for (let depth = 1; depth && end < code.length; end++) depth += code[end] === "(" ? 1 : code[end] === ")" ? -1 : 0;
+    if (/\bORDER\s+BY\b/i.test(code.slice(from, end)) || /^\s*(?:(?:IGNORE|RESPECT)\s+NULLS\s+)?OVER\b/i.test(code.slice(end))) continue;
+    out += `${sql.slice(at, end - 1)} ORDER BY ${order.map(([o]) => o).join(", ")}`;
+    at = end - 1;
+  }
+  return out + sql.slice(at);
+};
+
 /** `masked`'s text with what stands inside brackets blank too: its outermost level. */
 function outermost(code) {
   let depth = 0;
@@ -1183,7 +1202,7 @@ class GroupBy {
     const cols = [...this.keys.map(named), ...es.map(named)];
     const places = this.keys.map((_, i) => i + 1).join(", ");
     const group = this.sets && places ? `${this.sets} (${places})` : places;
-    return this.frame._step((r) => `SELECT ${cols.join(", ")} FROM ${r}${group ? ` GROUP BY ${group}` : ""}`);
+    return this.frame._step((r) => later([this.frame._order], ([o]) => firsts(`SELECT ${cols.join(", ")} FROM ${r}${group ? ` GROUP BY ${group}` : ""}`, o)));
   }
 
   len(name = "len") { return this.agg(len().alias(name)); }
@@ -1266,7 +1285,7 @@ export class Merge {
 }
 
 /** A value a write gives a column: an expression, or `DEFAULT`, which is a word of SQL's and no expression. */
-const valued = (v) => (typeof v === "string" && /^\s*default\s*$/i.test(v) ? "DEFAULT" : expr(v, true).sql);
+export const valued = (v) => (typeof v === "string" && /^\s*default\s*$/i.test(v) ? "DEFAULT" : expr(v, true).sql);
 const assigned = (values) => Object.entries(values).map(([c, v]) => `${quote(c)} = ${valued(v)}`).join(", ");
 const filtered = (where) => (where === null || where === undefined ? "" : ` WHERE ${expr(where, true).sql}`);
 const returned = (columns) => (columns === null || columns === undefined ? "" : ` RETURNING ${exprs(columns).map(named).join(", ")}`);
