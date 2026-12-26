@@ -1,6 +1,6 @@
 {
   "name": "pondra",
-  "version": "0.90.1",
+  "version": "0.90.2",
   "description": "Pondra, a Streamhouse in one binary: the binary for your platform, a JavaScript client for Node and web pages, and the engine for a browser (SQL, exactly-once appends, change feeds)",
   "type": "module",
   "main": "index.js",

@@ -281,7 +281,7 @@ def query_sorts(con):
     con.sql(cases["table"])
     steps = {"limit": lambda f: f.limit(3), "limit, filter": lambda f: f.limit(3).filter("1 = 1"),
              "filter, limit": lambda f: f.filter("1 = 1").limit(3), "limit, limit": lambda f: f.limit(3).limit(2)}
-    doors = {"Python": lambda q: con.sql(q), "PySpark": lambda q: SparkSession(con).sql(q)}
+    doors = {"Python": lambda q: con.sql(q), "PySpark": lambda q: SparkSession(con).sql(q.replace('"', "`"))}
     wrong = []
     for query, carried in cases["forms"]:
         order = trailing_order(query)

@@ -1,0 +1,198 @@
+# A table's star, t.*, by a part of the table's name, as its columns are named (Postgres 16's answers)
+statement ok
+CREATE SCHEMA sales
+
+statement ok
+CREATE SCHEMA hr
+
+statement ok
+CREATE TABLE sales.orders (a INT PRIMARY KEY, b INT)
+
+statement ok
+CREATE TABLE sales.cust (a INT PRIMARY KEY, n TEXT)
+
+statement ok
+CREATE TABLE hr.orders (a INT, z INT)
+
+statement ok
+CREATE TABLE plain (a INT, c INT)
+
+statement ok
+INSERT INTO sales.orders VALUES (1, 2), (3, 4)
+
+statement ok
+INSERT INTO sales.cust VALUES (1, 'x'), (3, 'y')
+
+statement ok
+INSERT INTO hr.orders VALUES (1, 9)
+
+statement ok
+INSERT INTO plain VALUES (3, 30)
+
+# a table of a schema, by its own name, as its columns are named
+query II
+SELECT orders.* FROM sales.orders ORDER BY a
+----
+1 2
+3 4
+
+query IIT
+SELECT orders.*, cust.n FROM sales.orders JOIN sales.cust ON orders.a = cust.a ORDER BY 1
+----
+1 2 x
+3 4 y
+
+query ITII
+SELECT cust.*, plain.* FROM (sales.orders JOIN sales.cust ON orders.a = cust.a) JOIN plain ON plain.a = cust.a
+----
+3 y 3 30
+
+query I
+SELECT count(orders.*) FROM sales.orders
+----
+2
+
+query I
+SELECT q.b FROM (SELECT orders.* FROM sales.orders) q ORDER BY 1
+----
+2
+4
+
+query IT
+WITH w AS (SELECT cust.* FROM sales.cust) SELECT w.* FROM w ORDER BY a
+----
+1 x
+3 y
+
+query II
+SELECT plain.a, (SELECT count(orders.*) FROM sales.orders WHERE orders.a = plain.a) FROM plain
+----
+3 1
+
+# by more than the FROM has
+query II
+SELECT public.plain.* FROM plain
+----
+3 30
+
+query II
+SELECT plain.* FROM public.plain
+----
+3 30
+
+# an alias is the table's only name; one named as another table is itself
+query II
+SELECT o.* FROM sales.orders o ORDER BY a
+----
+1 2
+3 4
+
+statement error 42P01
+SELECT orders.* FROM sales.orders o
+
+query IT
+SELECT orders.* FROM sales.cust orders JOIN hr.orders o ON o.a = orders.a
+----
+1 x
+
+query IT
+SELECT orders.* FROM sales.cust AS orders, plain ORDER BY 1
+----
+1 x
+3 y
+
+# two tables of one name
+query III
+SELECT sales.orders.*, hr.orders.z FROM sales.orders JOIN hr.orders ON sales.orders.a = hr.orders.a
+----
+1 2 9
+
+statement error 42P09
+SELECT orders.* FROM sales.orders JOIN hr.orders ON sales.orders.a = hr.orders.a
+
+statement error 42P01
+SELECT nosuch.* FROM sales.orders
+
+# with a search path, whose schema the name doesn't say
+statement ok
+SET search_path = sales
+
+query II
+SELECT orders.* FROM orders ORDER BY a
+----
+1 2
+3 4
+
+query II
+SELECT orders.* FROM sales.orders ORDER BY a
+----
+1 2
+3 4
+
+query IIIT
+SELECT orders.*, cust.* FROM orders JOIN cust USING (a) ORDER BY 1
+----
+1 2 1 x
+3 4 3 y
+
+# A count of a schema's table's rows, where an outer join leaves some without one (Postgres 16's answers).
+statement ok
+CREATE TABLE sales.a (k INT)
+
+statement ok
+CREATE TABLE sales.b (k INT, v INT)
+
+statement ok
+CREATE TABLE hr.b (k INT, v INT)
+
+statement ok
+INSERT INTO sales.a VALUES (1), (2), (3)
+
+statement ok
+INSERT INTO sales.b VALUES (1, 1), (2, NULL)
+
+statement ok
+INSERT INTO hr.b VALUES (3, 5)
+
+query II
+SELECT a.k, count(b.*) FROM sales.a LEFT JOIN sales.b ON a.k = b.k GROUP BY a.k ORDER BY a.k
+----
+1 1
+2 1
+3 0
+
+query II
+SELECT a.k, count(sales.b.*) FROM sales.a LEFT JOIN sales.b ON a.k = b.k GROUP BY a.k ORDER BY a.k
+----
+1 1
+2 1
+3 0
+
+query III
+SELECT count(a.*), count(b.*), count(*) FROM sales.a FULL JOIN hr.b ON a.k = b.k AND b.v > 9
+----
+3 1 4
+
+query I
+SELECT count(DISTINCT b.*) FROM sales.a LEFT JOIN sales.b ON a.k = b.k
+----
+2
+
+query III
+SELECT a.k, count(sales.b.*) AS s, count(hr.b.*) AS h FROM sales.a LEFT JOIN sales.b ON a.k = sales.b.k LEFT JOIN hr.b ON a.k = hr.b.k GROUP BY a.k ORDER BY a.k
+----
+1 1 0
+2 1 0
+3 0 1
+
+query I
+SELECT count(b.*) FROM sales.b
+----
+2
+
+query II
+SELECT a.k, count(b) FROM sales.a LEFT JOIN sales.b ON a.k = b.k GROUP BY a.k ORDER BY a.k
+----
+1 1
+2 1
+3 0
