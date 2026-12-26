@@ -78,10 +78,11 @@ fn unnamed(sql: &str) -> bool {
     })
 }
 
-/// A table's whole name, its schema said: `public.orders` of `orders`; without its database where that is `here`.
+/// A table's whole name, its schema said: `public.orders` of `orders` (`pg_temp.orders` of one of the session's own); without its
+/// database where that is `here`.
 fn whole(name: &[String], here: &str) -> Vec<String> {
     match name {
-        [one] => vec![PUBLIC.to_string(), one.clone()],
+        [one] => vec![if crate::temp::holds(one) { crate::text::TEMP } else { PUBLIC }.to_string(), one.clone()],
         [db, rest @ ..] if rest.len() > 1 && db == here => rest.to_vec(),
         _ => name.to_vec(),
     }

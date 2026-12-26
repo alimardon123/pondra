@@ -333,6 +333,12 @@ pub fn plain_lit(s: &str) -> String { format!("'{}'", ast::escape_single_quote_s
 
 pub const PUBLIC: &str = "public";
 
+/// The schema of a session's own tables and views, as Postgres names it: `pg_temp.t` (`temp.rs`).
+pub const TEMP: &str = "pg_temp";
+
+/// Where a name with no schema is looked for in a statement that names one of the session's own: there first, then in public.
+pub const TEMP_FIRST: &str = "pg_temp, public";
+
 /// A plain lower-case word (`a_1`, `_x`): a name SQL reads bare, as it is written, and the only name a function made outside
 /// SQL may have (an extension's, a Flight server's), so that a call reads it as itself.
 pub fn plain(n: &str) -> bool { n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') }

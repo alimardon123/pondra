@@ -4041,7 +4041,7 @@ pub async fn constraints_set(app: &crate::app::App, names: &[ObjectName], deferr
         let full = crate::text::object(name);
         let (within, short) = match full.rsplit_once('.') {
             Some((schema, short)) => (format!("c.connamespace = {}::regnamespace", plain_lit(&crate::objects::ident(schema))), short),
-            None => ("pg_table_is_visible(c.conrelid)".to_string(), full.as_str()),
+            None => ("n.nspname = ANY (current_schemas(true))".to_string(), full.as_str()), // (a table behind a temporary one of its name too)
         };
         let rows = app.query(&format!("SELECT c.condeferrable, n.nspname, r.relname FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid JOIN pg_namespace n ON n.oid = r.relnamespace WHERE c.conname = {} AND {within}", plain_lit(short)), None, scope).await?;
         let mut found = vec![];
