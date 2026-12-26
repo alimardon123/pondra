@@ -4575,7 +4575,7 @@ async fn changing(l: &Locks<'_>, rules: &Arc<crate::rules::Table>, stmt: &Stmt, 
         if let Stmt::Merge(m) = stmt {
             // (an INSERT … ON CONFLICT locks the values of its conflict target it writes, where that isn't the key: a second one for the
             // same value waits for the first, and then reads its row)
-            let values = value_keys(meta, m.conflict_sets(meta).iter(), &old, &new);
+            let values = value_keys(meta, rules, m.conflict_sets(meta).iter(), &old, &new);
             if keys.len() + values.len() <= LOCK_MAX {
                 keys.extend(values);
             }
@@ -5076,8 +5076,8 @@ async fn unique_values(lake: &Lake, name: &str, stored: &TableMeta, stmt: Option
 /// other as two that change one row do (ADR-174): once the first commits, the second is refused at its statement (23505), and it goes
 /// on if the first rolled back. Whether it waited, so the values are to be looked for again. Where another holds one, the table is
 /// asked first: a value that a committed row has is refused at once, whoever else asked for it.
-async fn hold_values(l: &Locks<'_>, stored: &TableMeta, stmt: &Stmt, old: &[RecordBatch], new: &[RecordBatch]) -> Result<bool> {
-    let keys = value_keys(l.meta, given(l.meta, stmt), old, new);
+async fn hold_values(l: &Locks<'_>, stored: &TableMeta, rules: &crate::rules::Table, stmt: &Stmt, old: &[RecordBatch], new: &[RecordBatch]) -> Result<bool> {
+    let keys = value_keys(l.meta, rules, given(l.meta, stmt), old, new);
     if !l.locking || keys.is_empty() || keys.len() > LOCK_MAX {
         return Ok(false);
     }
@@ -5261,7 +5261,7 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
             (changed, found)
         }
     };
-    let waited = stored.enforced() && Box::pin(hold_values(&l, &stored, stmt, &old, &new)).await?;
+    let waited = stored.enforced() && Box::pin(hold_values(&l, &stored, writer.rules(), stmt, &old, &new)).await?;
     // (where its refusal can be taken and the transaction go on: one of a statement's own, or a pipeline's, ends with it, and is checked there)
     if waited || stored.enforced() && with_txn(|t| !t.marks.is_empty() || (!t.alone && t.implicit.is_none())).unwrap_or(false) {
         Box::pin(unique_values(lake, &name, &stored, Some(stmt), &old, &new)).await?;
@@ -6780,6 +6780,14 @@ pub async fn alone(app: &crate::app::App, sql: &str, stmt: crate::write::Stmt, j
     Ok(out.unwrap_or_else(|| j!({"duplicate": true})))
 }
 
+/// `alone` for a write that came by its door already (`write::by_leader`): an INSERT's columns are in the table's own order by then,
+/// and its identities have their numbers.
+pub(crate) async fn placed(app: &crate::app::App, stmt: &Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+    let skips = matches!(stmt, Stmt::Merge(m) if m.skips());
+    let out = as_one(app, job, skips, || async { statement(app, stmt, files, by).await?.context(NO_SESSION) }).await?;
+    Ok(out.unwrap_or_else(|| j!({"duplicate": true})))
+}
+
 /// Runs `body` as one transaction of its own, committed when it returns: BEGIN, the body and COMMIT, in the caller's session (none
 /// open there, or refused, 25000: its temporary tables and settings are read as the body's own would be), or one of its own. A job names the commit,
 /// so a commit sent again is a duplicate (None), and what it wrote lands nowhere. A COMMIT refused with 40001 runs the body again,
@@ -6802,7 +6810,7 @@ where
     let caller = crate::temp::current();
     let own = caller.is_none().then(|| crate::temp::Owned::script(&app.lake, "")).flatten(); // (a session of its own, which no client names)
     let s = caller.clone().or_else(|| own.as_ref().map(|o| o.named().name)).context(NO_SESSION)?;
-    let job = job.map(|j| as_job(&j));
+    let (named, job) = (job.clone(), job.map(|j| as_job(&j)));
     let run = async {
         let mut tries = 0;
         let moved = crate::temp::peek(&s, |x| Some(x.moved.clone())).unwrap_or_default();
@@ -6829,7 +6837,14 @@ where
                     Some((at, s.clone(), id))
                 });
                 let _busy = Busy { of, begun: false, left: false }; // (left halfway, the transaction begun here is rolled back: `Ends`)
-                began(Some(ends.id.clone()), body()).await?
+                match began(Some(ends.id.clone()), body()).await {
+                    // (sent twice, the second waited for the first's rows, and meets what it did, its key say: it is done)
+                    Err(e) => match &named {
+                        Some(j) if committed(&app.lake, j, "").await? => return Ok(None),
+                        _ => return Err(e),
+                    },
+                    out => out?,
+                }
             };
             let sent = match commit(app, &s).await {
                 Ok((tag, warning, _)) if tag == "ROLLBACK" || warning.as_deref() == Some(crate::rules::txn::NONE_OPEN) => {
@@ -7062,6 +7077,12 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
     let own_mark = c.job.as_ref().filter(|j| !rows_alone || named(j)).map(|j| format!("txn:{j}:"));
     if let Some(p) = &own_mark {
         if lake.cat.get::<u64>(&producer_key(p)).await?.is_some() {
+            return Ok(j!({"committed": true, "duplicate": true}));
+        }
+    }
+    // (or sent again, and carried out by the leader as a change: the first, refused for a held row, comes here once it had its locks)
+    if let Some(j) = c.job.as_ref().filter(|_| rows_alone).and_then(|j| j.strip_prefix("job-")) {
+        if crate::write::sent(lake, j).await? {
             return Ok(j!({"committed": true, "duplicate": true}));
         }
     }
@@ -7675,23 +7696,24 @@ fn given<'a>(meta: &'a TableMeta, stmt: &'a Stmt) -> impl Iterator<Item = &'a Ve
 }
 
 /// What a change its leader works out holds as it is written (`locks::writing`): its rows, and the values it gives.
-pub(crate) fn held_keys(meta: &TableMeta, stmt: &Stmt, old: &[RecordBatch], new: &[RecordBatch]) -> Result<Keys> {
+pub(crate) fn held_keys(meta: &TableMeta, rules: &crate::rules::Table, stmt: &Stmt, old: &[RecordBatch], new: &[RecordBatch]) -> Result<Keys> {
     let mut keys = write_keys(meta, old, new)?;
     if let Stmt::Merge(m) = stmt {
-        keys.extend(value_keys(meta, m.conflict_sets(meta).iter(), old, new));
+        keys.extend(value_keys(meta, rules, m.conflict_sets(meta).iter(), old, new));
     }
-    keys.extend(value_keys(meta, given(meta, stmt), old, new));
+    keys.extend(value_keys(meta, rules, given(meta, stmt), old, new));
     Ok(keys)
 }
 
 /// The values that a statement's `new` rows give each of `sets`, columns that no two rows may share, as keys to lock (`on_key`): a
-/// UNIQUE's (`hold_values`), an ON CONFLICT's target (ADR-067 §3, N7). Not one its `old` rows had, whose locks are the rows'; nor a
-/// NULL, which meets no other; nor a STRUCT, which has no text.
-fn value_keys<'a>(meta: &TableMeta, sets: impl Iterator<Item = &'a Vec<String>>, old: &[RecordBatch], new: &[RecordBatch]) -> Keys {
+/// UNIQUE's (`hold_values`), an ON CONFLICT's target (ADR-067 §3, N7). Each as the table holds it (`typed::as_held`: a VARCHAR(3)'s
+/// 'abc ' is 'abc'), which a change's rows aren't yet. Not one its `old` rows had, whose locks are the rows'; nor a NULL, which meets no
+/// other; nor a STRUCT, which has no text.
+fn value_keys<'a>(meta: &TableMeta, rules: &crate::rules::Table, sets: impl Iterator<Item = &'a Vec<String>>, old: &[RecordBatch], new: &[RecordBatch]) -> Keys {
     let mut keys: Keys = vec![];
     for columns in sets {
-        let of = |b: &RecordBatch| keys_of(&valued(&picked(&meta.to_logical(b).unwrap_or_else(|_| b.clone()), columns, meta)?)?, columns);
-        let of = |rows: &[RecordBatch]| rows.iter().filter(|b| b.num_rows() > 0).map(of).collect::<Result<Vec<_>>>().map(|k| k.concat());
+        let of = |b: &RecordBatch| values_in(&crate::rules::typed::as_held(rules, picked(&meta.to_logical(b).unwrap_or_else(|_| b.clone()), columns, meta)?, true)?, columns);
+        let of = |rows: &[RecordBatch]| rows.iter().filter(|b| b.num_rows() > 0).map(of).collect::<Result<Vec<_>>>().map(|k| k.into_iter().flatten().flatten().collect::<Keys>());
         let (Ok(had), Ok(give)) = (of(old), of(new)) else { continue };
         let had: HashSet<_> = had.into_iter().collect();
         keys.extend(give.iter().filter(|v| !had.contains(*v)).map(|v| on_key(meta, columns, v)));
@@ -7699,6 +7721,12 @@ fn value_keys<'a>(meta: &TableMeta, sets: impl Iterator<Item = &'a Vec<String>>,
     keys.sort();
     keys.dedup();
     keys
+}
+
+/// Each row of `b`'s values of `columns`, as a key's texts (`keys_of`); None where one of them is NULL, which meets no other row's.
+fn values_in(b: &RecordBatch, columns: &[String]) -> Result<Vec<Option<Vec<String>>>> {
+    let whole = |i: usize| columns.iter().all(|c| b.column_by_name(c).is_some_and(|c| c.is_valid(i)));
+    Ok(keys_of(b, columns)?.into_iter().enumerate().map(|(i, values)| whole(i).then_some(values)).collect())
 }
 
 /// The key of a value of `columns` (`value_keys`): what says that it is one, then each column, by its name, with its value.
@@ -7739,7 +7767,7 @@ pub(crate) async fn conflicts(lake: &Lake, table: &str, meta: &TableMeta, reads:
         }
         // (an INSERT … ON CONFLICT's conflict targets: the log rows that hold one, each as the commit that wrote it)
         for columns in &targets {
-            changed.extend(keys_of(b, columns)?.iter().map(|values| on_key(meta, columns, values)).zip(commits(b, false)?));
+            changed.extend(values_in(b, columns)?.iter().zip(commits(b, false)?).filter_map(|(values, n)| Some((on_key(meta, columns, values.as_ref()?), n))));
         }
     }
     for (row, n) in changed {
@@ -7822,7 +7850,7 @@ async fn forgotten_body(lake: &Lake, table: &str, meta: &TableMeta, reads: &Read
         let cols = columns.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
         let sql = format!("SELECT {cols}, {v} FROM {} WHERE {v} > {from}", crate::write::sql_name(table), v = crate::text::VERSION);
         for b in crate::engine::sql(&crate::constraints::every_row(lake, &sql, at).await?, &sql).await?.collect().await? {
-            now.extend(keys_of(&b, &columns)?.iter().map(|values| on_key(meta, &columns, values)).zip(commits(&b, true)?));
+            now.extend(values_in(&b, &columns)?.iter().zip(commits(&b, true)?).filter_map(|(values, n)| Some((on_key(meta, &columns, values.as_ref()?), n))));
         }
     }
     let changed = |k: &Vec<String>| now.get(k).map_or(was.contains(k), |v| *v > reads.point(k));

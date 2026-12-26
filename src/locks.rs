@@ -81,6 +81,7 @@ pub struct Table {
     aside: HashMap<String, String>, // party → its owner with a name of its own that waits (read through waiting, so an old one says nothing)
     flying: HashMap<String, HashSet<String>>, // table → the owners appending to it, past their row locks (`enter`)
     closed: HashMap<String, usize>,         // table → the writers closing it (`close`): no new appender enters
+    outside: HashSet<String>,               // the owners a closed table keeps out (`enter`): none has read the rows it holds yet
     tokens: u64,
     swept: Instant,
 }
@@ -105,6 +106,7 @@ impl Table {
             aside: HashMap::new(),
             flying: HashMap::new(),
             closed: HashMap::new(),
+            outside: HashSet::new(),
             tokens: 0,
             swept: Instant::now(),
         }
@@ -169,15 +171,19 @@ impl Table {
         Some(got)
     }
 
-    /// `owner`, which holds none yet, takes all of `keys`, or none where another holds one of them: that key.
+    /// `owner`, a writer that has their table closed and holds none yet, takes all of `keys`, or none where another holds one of
+    /// them: that key. One held by who waits for the table to open stays that one's, which reads its row once this commit is in.
     fn all_free(&mut self, owner: &str, keys: &[String], now: Instant) -> Option<String> {
+        let mut free = vec![];
         for key in keys {
             self.settle(key, now);
-            if self.locks.get(key).is_some_and(|l| l.holder.is_some()) {
-                return Some(key.clone());
+            match self.locks.get(key).and_then(|l| l.holder.as_ref()) {
+                None => free.push(key),
+                Some(h) if self.outside.contains(h) => (),
+                Some(_) => return Some(key.clone()),
             }
         }
-        keys.iter().for_each(|key| self.grant(owner, key, now));
+        free.into_iter().for_each(|key| self.grant(owner, key, now));
         None
     }
 
@@ -190,6 +196,12 @@ impl Table {
     /// `owner` lets go of every lock it holds, and of its place in any queue (its commit or end). It is refused
     /// for a lease's time after that.
     pub fn release(&mut self, owner: &str, now: Instant) {
+        self.let_go(owner, now);
+        self.ended.insert(owner.to_string(), now + self.lease);
+    }
+
+    /// `release` for an owner that asks once and never again (`writing`): nothing of it is kept.
+    fn let_go(&mut self, owner: &str, now: Instant) {
         for key in self.held.remove(owner).unwrap_or_default() {
             if let Some(lock) = self.locks.get_mut(&key) {
                 if lock.holder.as_deref() == Some(owner) {
@@ -199,7 +211,7 @@ impl Table {
             self.settle(&key, now);
         }
         self.leases.remove(owner);
-        self.ended.insert(owner.to_string(), now + self.lease);
+        self.outside.remove(owner);
         self.unwait(owner, now); // (its transaction is over, so a wait it has fails)
         self.leave_all(owner);
     }
@@ -217,8 +229,10 @@ impl Table {
     pub fn enter(&mut self, owner: &str, table: &str, now: Instant) -> bool {
         let appending = self.flying.get(table).is_some_and(|owners| owners.contains(owner));
         if !appending && self.closed.get(table).is_some_and(|n| *n > 0) {
+            self.outside.insert(owner.to_string());
             return false;
         }
+        self.outside.remove(owner);
         self.renew(owner, now);
         self.flying.entry(table.to_string()).or_default().insert(owner.to_string());
         true
@@ -379,6 +393,7 @@ impl Table {
         let leases = &self.leases;
         self.flying.values_mut().for_each(|owners| owners.retain(|o| leases.contains_key(o))); // (a lapsed appender is answered)
         self.flying.retain(|_, owners| !owners.is_empty());
+        self.outside.retain(|o| leases.contains_key(o));
         let keys: Vec<String> = self.locks.keys().cloned().collect();
         for key in keys {
             self.settle(&key, now);
@@ -429,7 +444,7 @@ pub fn count(lake: &Lake) -> usize {
 pub(crate) struct Writing(Arc<Mutex<Table>>, String);
 
 impl Drop for Writing {
-    fn drop(&mut self) { self.0.lock().unwrap().release(&self.1, Instant::now()); }
+    fn drop(&mut self) { self.0.lock().unwrap().let_go(&self.1, Instant::now()); }
 }
 
 /// Holds `keys`, the rows such a change of table `name` writes, so who locks one of them meanwhile waits for its commit; or refuses it
@@ -1303,8 +1318,16 @@ mod tests {
         assert_eq!(t.all_free("w", &keys, now), None);
         let waits = waiting(t.ask("c", &keys[2], now)).is_some();
         assert!(waits && t.held["w"].len() == 3);
-        t.release("w", now);
+        t.let_go("w", now);
         assert!(granted(t.ask("c", &keys[2], now)), "let go, the next in line has it");
+        assert!(!t.ended.contains_key("w") && !t.leases.contains_key("w") && !t.held.contains_key("w"), "and nothing of it is kept");
+        // (who waits for the table to open has read nothing yet: its row is no one else's to wait for)
+        t.close("t");
+        assert!(!t.enter("c", "t", now));
+        assert!(t.all_free("w", &keys, now).is_none() && t.holds(&keys[2], "c") && t.held["w"].len() == 2);
+        t.let_go("w", now);
+        t.open("t");
+        assert!(t.enter("c", "t", now) && t.all_free("w", &keys, now).is_some(), "it appends now");
     }
 
     /// The leader's answers, over the wire: one from before 0.91 is the commit alone, and so is one to it.

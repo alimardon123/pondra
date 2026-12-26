@@ -4738,7 +4738,7 @@ async fn by_leader_body(app: &crate::app::App, stmt: Stmt, sql: String, job: Str
     match WAITS.scope(waits, at_its_leader(app, stmt, &sql, &job, files, by)).await {
         Err(e) if waits && crate::codes::of(&e) == "55P03" => {
             let again = || parse(&sql).context("not a write");
-            match Box::pin(crate::txn::narrow(crate::txn::alone(app, &sql, again()?, Some(job.clone()), files, by))).await {
+            match Box::pin(crate::txn::narrow(crate::txn::placed(app, &again()?, Some(job.clone()), files, by))).await {
                 // (or one that a transaction can't hold: its rows pass what one keeps in memory. Nothing of it was written)
                 Err(e) if e.is::<crate::locks::Wide>() || matches!(crate::codes::of(&e), "0A000" | "53200") => at_its_leader(app, again()?, &sql, &job, files, by).await,
                 out => out,
