@@ -5847,7 +5847,7 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
                 Some(entry) => match rows_or_files(target, &ctx, table, sql, job, &stamp).await? {
                     Some(Ran::Few(raw, at)) => {
                         let rules = entry.rules()?;
-                        let rows = crate::rules::shape(&rules, table, positional(&rules, raw), crate::rules::How::Load, &crate::defaults::Node::at(target, scope, at)).await?; // (as a VALUES's above)
+                        let rows = crate::rules::shape(&rules, table, positional(&rules, raw), crate::rules::How::Insert, &crate::defaults::Node::at(target, scope, at)).await?; // (as `Writer::insert`)
                         return Ok(Some(flush_of(target, table, entry, rows, format!("job:{job}"), author).await?));
                     }
                     Some(Ran::Files(f)) => Some(f),

@@ -115,4 +115,24 @@ mod tests {
         let Came::Many(on) = came(vec![never, stream(vec![Ok(batch(0, 5)), Ok(batch(5, ROWS as i64))])]).await else { panic!("many") };
         assert_eq!(on.len(), 2);
     }
+
+    /// A statement stopped while its first rows are read lets go of them, and its parts' tasks end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stopped_one_lets_its_parts_go() {
+        let held = Arc::new(());
+        let part = |held: Arc<()>| {
+            let rows = futures::stream::iter([Ok(batch(0, 3))]).chain(futures::stream::pending()).inspect(move |_| drop(held.clone()));
+            datafusion::physical_plan::common::spawn_buffered(Box::pin(RecordBatchStreamAdapter::new(batch(0, 0).schema(), rows)), 1)
+        };
+        let parts = vec![part(held.clone()), part(held.clone())];
+        assert_eq!(Arc::strong_count(&held), 3);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), came(parts)).await.is_err(), "they go on for ever");
+        for _ in 0..500 {
+            if Arc::strong_count(&held) == 1 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("a part goes on: {} hold its rows", Arc::strong_count(&held) - 1);
+    }
 }

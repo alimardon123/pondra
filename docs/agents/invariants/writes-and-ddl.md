@@ -392,4 +392,4 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    table is there already. `cargo test --lib few::`, `a_small_insert_of_a_query_goes_into_the_log`.
 627. **A load's plan is run by `query::plan_parts`**, a task for each of its parts, never by `execute_stream_partitioned` alone: polled where
    the writers take them, every part was worked out on their task's one core (a load whose WHERE did the work: 1,883 ms, with 1,914 of
-   CPU; ADR-156). A view's filling does take them in one task, on purpose: it runs beside a node's readers.
+   CPU; ADR-156). One node's filling of a view does take them in one task, on purpose: it runs beside the node's readers.

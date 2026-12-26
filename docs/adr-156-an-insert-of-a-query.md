@@ -61,6 +61,6 @@ The last three are level: their runs differ by more from one to the next. The mo
 
 ## Not covered
 
-A transaction's `INSERT … SELECT` already keeps its rows for the log until COMMIT. A view's filling still reads its parts in one task: a node does
-it beside its readers, which would share their cores with it. `CREATE TABLE … AS`, `COPY INTO`, a view's filling and an INSERT spread
+A transaction's `INSERT … SELECT` already keeps its rows for the log until COMMIT. One node's filling of a view still reads its
+parts in one task, beside the node's readers; a filling spread over the nodes is worked out as a load is. `CREATE TABLE … AS`, `COPY INTO`, a view's filling and an INSERT spread
 over the nodes write files however few their rows, as they did.
