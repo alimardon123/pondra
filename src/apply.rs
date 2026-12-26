@@ -675,7 +675,11 @@ mod export_tests {
 /// The lake's objects as a project's files (`pondra export`): `pondra.toml`, a file per schema's
 /// object under `objects/`, roles and their grants in `objects/access.sql`. Secrets stay out (their
 /// values are the environment's), and so do users.
-pub async fn export(lake: &Lake) -> Result<BTreeMap<String, String>> {
+pub async fn export(lake: &Lake) -> Result<BTreeMap<String, String>> { export_with(lake, None).await }
+
+/// `export`, of the objects of `schemas` only when it is given (a user granted CLONE on some schemas reads those, and nothing
+/// of a grant, a role or an attachment: `export_here`, `export_attached`). `public` is one of `schemas` when it is named.
+async fn export_with(lake: &Lake, schemas: Option<&[String]>) -> Result<BTreeMap<String, String>> {
     let now = current(lake).await?;
     let mut files: BTreeMap<String, String> = BTreeMap::new();
     let mut add = |path: String, sql: &str| {
@@ -688,14 +692,20 @@ pub async fn export(lake: &Lake) -> Result<BTreeMap<String, String>> {
     };
     for (k, c) in &now {
         let (word, name) = split_key(k);
+        if schemas.is_some_and(|s| !in_schemas(word, name, s)) {
+            continue;
+        }
         add(path_of(word, name), &c.sql);
     }
-    for g in grants(lake).await? {
-        add("objects/access.sql".into(), &g);
+    let whole = schemas.is_none();
+    if whole {
+        for g in grants(lake).await? {
+            add("objects/access.sql".into(), &g);
+        }
     }
     let name = crate::ddl::lake_name(lake);
     let mut attached = vec![];
-    for (n, a) in lake.cat.scan::<crate::ddl::Attachment>("a/", "a0").await?.into_iter().filter(|(_, a)| a.at.is_none()) {
+    for (n, a) in lake.cat.scan::<crate::ddl::Attachment>("a/", "a0").await?.into_iter().filter(|(_, a)| a.at.is_none() && whole) {
         // (a database at a moment, `attach_at.rs`, is a database of this one's as it was: not an environment's)
         attached.push((n[2..].to_string(), serde_json::to_string(&a.dir)?));
     }
@@ -708,8 +718,22 @@ pub async fn export(lake: &Lake) -> Result<BTreeMap<String, String>> {
 /// so only whoever is shown code gets it (S27: `pondra diff` and `pondra export` as an admin, APPLY or CLONE ON
 /// DATABASE); an attached database is `export_attached`'s.
 pub async fn export_here(lake: &Lake, scope: &crate::rights::Scope) -> Result<BTreeMap<String, String>> {
-    ensure!(scope.shows_code(), "permission denied: this database's export (its routines' code, tasks and grants) is an admin's, or needs APPLY or CLONE on it");
-    export(lake).await
+    if scope.shows_code() {
+        return export(lake).await;
+    }
+    // (a user granted CLONE on some schemas reads those schemas' objects, which its clone holds: no grant, role or attachment)
+    let schemas = scope.clones().filter(|s| !s.is_empty());
+    ensure!(schemas.is_some(), "permission denied: this database's export (its routines' code, tasks and grants) is an admin's, or needs APPLY or CLONE on it");
+    export_with(lake, schemas.as_deref()).await
+}
+
+/// Whether an object of kind `word` named `name` is in `schemas`: a schema by its name, any other by its schema (`public`
+/// when it names none).
+fn in_schemas(word: &str, name: &str, schemas: &[String]) -> bool {
+    match word {
+        "schema" => schemas.iter().any(|s| s == name),
+        _ => schemas.iter().any(|s| s == name.split_once('.').map_or(crate::text::PUBLIC, |(s, _)| s)),
+    }
 }
 
 /// `GET /export?database=prod`: a database attached here, as a project's files. `pondra diff` compares a branch
@@ -719,7 +743,10 @@ pub async fn export_attached(lake: &Lake, name: &str, scope: &crate::rights::Sco
     ensure!(scope.clones_of(name), "permission denied: {name}'s objects are read here with CLONE on it (GRANT CLONE ON DATABASE {name} TO …)");
     let other = lake.attached.read().unwrap().iter().find(|(n, _)| n == name).map(|(_, l)| l.clone());
     let other = other.ok_or_else(|| crate::codes::coded("3D000", format!("database \"{name}\" isn't attached here")))?;
-    export(&other).await
+    // (what this branch took of it, the schemas its link let it clone when it was made (`Bases.schemas`): a branch of some schemas
+    // shows those only, as the link may clone them, and no grant, role or attachment; a branch of all of it shows all)
+    let taken = lake.cat.get::<crate::branch::Bases>(crate::branch::BASES).await?.map(|b| b.schemas).filter(|s| !s.is_empty());
+    export_with(&other, taken.as_deref()).await
 }
 
 // ---------------------------------------------------------------- the schemas a project names
