@@ -94,6 +94,7 @@ pub async fn keep(lake: &Lake, name: &str, from: &str, version: Option<String>, 
         secrets,
         files,
         settings: part.settings.clone(),
+        requires: part.requires.clone(),
     })
 }
 
@@ -972,7 +973,8 @@ const HOST: crate::extension::Host = crate::extension::Host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::extension::{files, install, setting, uninstall};
+    use crate::extension::{file_key, files, install, setting, uninstall};
+    use crate::ext_requires::Requires;
 
     /// An installed kind's objects are checked against its schema's small part (type, required, properties, enum, items), the
     /// first place one doesn't fit named; other words of a schema are passed over.
@@ -1029,11 +1031,11 @@ mod tests {
         assert_eq!(named, [format!("ext/words/0.1/{}.wasm", first.sha256)]);
         assert_eq!(lake.object(&named[0]).await?.to_vec(), WORDS, "the file is kept where its record says");
 
-        assert_eq!(uninstall(&lake, "words", false).await?["removed"], true);
+        assert_eq!(uninstall(&lake, "words", false, false).await?["removed"], true);
         assert!(listed(&lake).await?.is_empty());
-        let e = uninstall(&lake, "words", false).await.err().unwrap();
+        let e = uninstall(&lake, "words", false, false).await.err().unwrap();
         assert_eq!((crate::codes::of(&e), format!("{e:#}")), ("42704", "extension words is not installed".to_string()));
-        assert_eq!(uninstall(&lake, "words", true).await?["removed"], false, "IF EXISTS takes nothing and says so");
+        assert_eq!(uninstall(&lake, "words", true, false).await?["removed"], false, "IF EXISTS takes nothing and says so");
         // (a part that reaches hosts is installed only when its INSTALL grants each: step 15-4)
         let e = keep(&lake, "fetched", "/data/fetched-0.1.wasm", None, Grants { network: vec!["api.other.example".into()], ..Grants::default() }, FETCHED.to_vec(), "").await.err().unwrap();
         assert_eq!((crate::codes::of(&e), format!("{e:#}")), ("42501", "fetched (fetched-0.1.wasm) reaches example.com: grant it as you install it, INSTALL fetched FROM '/data/fetched-0.1.wasm' WITH (network = 'api.other.example, example.com')".to_string()));
@@ -1116,6 +1118,73 @@ mod tests {
     #[cfg(feature = "lake")]
     const FETCHED: &[u8] = include_bytes!("../tests/fixtures/extensions/fetched-0.1.wasm");
 
+    /// `tests/extensions/leans` (tools/extension_fixture.sh): requirements, of words at 0.1.
+    #[cfg(feature = "lake")]
+    const LEANS: &[u8] = include_bytes!("../tests/fixtures/extensions/leans-0.1.wasm");
+
+    /// `tests/extensions/widgets` (tools/extension_fixture.sh): a kind of object.
+    #[cfg(feature = "lake")]
+    const WIDGETS: &[u8] = include_bytes!("../tests/fixtures/extensions/widgets-0.1.wasm");
+
+    /// An extension waits for what its `requires` names, at a version that fits: INSTALL refuses it until that is installed
+    /// (42704 when none is, 55000 when another version is), and a record of what it requires at a version it doesn't fit is
+    /// refused (2BP01); UNINSTALL refuses the one it requires (2BP01, naming it), and CASCADE takes it too. The file of a
+    /// record of words at 0.2 is other bytes (its hash is the record's, so `install` finds them the same).
+    #[cfg(feature = "lake")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_extension_waits_for_what_it_requires() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-extension-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let words = keep(&lake, "words", "/data/words-0.1.wasm", None, Grants::default(), WORDS.to_vec(), "").await?;
+        let leans = keep(&lake, "leans", "/data/leans-0.1.wasm", None, Grants::default(), LEANS.to_vec(), "").await?;
+        assert_eq!(leans.requires, [Requires { name: "words".into(), version: "0.1".into() }], "its record keeps what it requires");
+        let refused = |e: anyhow::Error| (crate::codes::of(&e).to_string(), format!("{e:#}"));
+        assert_eq!(refused(install(&lake, "leans", leans.clone()).await.err().unwrap()), ("42704".into(), "leans requires words 0.1, which isn't installed: INSTALL words first".into()));
+        // (a record of words at 0.2: other bytes under their own hash, which `the_file` reads back)
+        let other = b"words, at 0.2".to_vec();
+        let sha = crate::text::hex(&crate::text::sha256(&other));
+        lake.put(&file_key("words", "0.2", &sha), other).await?;
+        let at_02 = Installed { version: "0.2".into(), sha256: sha, ..words.clone() };
+        install(&lake, "words", at_02.clone()).await?;
+        assert_eq!(refused(install(&lake, "leans", leans.clone()).await.err().unwrap()), ("55000".into(), "leans requires words 0.1, and words 0.2 is installed: INSTALL a version of words that fits".into()));
+        install(&lake, "words", words.clone()).await?;
+        install(&lake, "leans", leans.clone()).await?;
+        assert_eq!(refused(uninstall(&lake, "words", false, false).await.err().unwrap()), ("2BP01".into(), "extension words is required by leans: UNINSTALL words CASCADE takes them too".into()));
+        assert_eq!(refused(install(&lake, "words", at_02).await.err().unwrap()), ("2BP01".into(), "leans requires words 0.1: words 0.2 doesn't fit it".into()));
+        assert_eq!(uninstall(&lake, "words", false, true).await?["notice"], "UNINSTALL words took the extension leans", "CASCADE says what it took");
+        assert!(listed(&lake).await?.is_empty());
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// UNINSTALL takes the objects of the kinds an extension adds only with CASCADE, which takes them in the same commit as
+    /// the extension and names them in its notice; without it the objects refuse the UNINSTALL, naming them and saying so.
+    #[cfg(feature = "lake")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cascade_takes_the_objects_of_its_kinds() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-extension-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let widgets = keep(&lake, "widgets", "/data/widgets-0.1.wasm", None, Grants::default(), WIDGETS.to_vec(), "").await?;
+        install(&lake, "widgets", widgets).await?;
+        for of in ["widget/w1", "big widget/w2"] {
+            lake.cat.commit(vec![(format!("xo/widgets/{of}"), crate::store::json(&serde_json::json!({"size": 3})))], &[]).await?;
+        }
+        let e = uninstall(&lake, "widgets", false, false).await.err().unwrap();
+        assert_eq!(format!("{e:#}"), "extension widgets still has 2 objects of its kinds (big widget w2, widget w1): drop them first, or UNINSTALL widgets CASCADE");
+        // (an extension that requires it goes too, with it: one commit, one notice)
+        let leans = keep(&lake, "leans", "/data/leans-0.1.wasm", None, Grants::default(), LEANS.to_vec(), "").await?;
+        install(&lake, "leans", Installed { requires: vec![Requires { name: "widgets".into(), version: String::new() }], ..leans }).await?;
+        let before = lake.cat.version();
+        assert_eq!(uninstall(&lake, "widgets", false, true).await?["notice"], "UNINSTALL widgets took the extension leans and 2 objects (big widget w2, widget w1)");
+        assert_eq!(lake.cat.version(), before + 1, "in one commit");
+        assert!(listed(&lake).await?.is_empty());
+        assert!(lake.cat.scan::<serde_json::Value>("xo/", "xo0").await?.is_empty(), "the objects are gone with the extension");
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     /// No more extension calls run at once than `CALLS`: the rest wait their turn.
     #[cfg(feature = "lake")]
     #[test]
@@ -1165,7 +1234,7 @@ mod tests {
         assert!(run("SELECT * FROM series(2500) LIMIT 3").await?.iter().map(|b| b.num_rows()).sum::<usize>() == 3, "a query that stops reading lets the call go");
         let e = run("SELECT boom(1)").await.err().unwrap();
         assert_eq!((crate::codes::of(&e), crate::codes::words(&e)), ("38000", "words's boom: boom always fails".to_string()));
-        uninstall(&lake, "words", false).await?;
+        uninstall(&lake, "words", false, false).await?;
         assert!(run("SELECT word_count('a b')").await.is_err(), "uninstalled: no such function");
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
@@ -1253,7 +1322,7 @@ mod tests {
         assert!(format!("{e:#}").contains("delimiter isn't csvw's option (delim, header"), "{e:#}");
         let e = copy("SELECT 1 AS a".into(), o("x.csvw.gz"), &[]).await.unwrap_err();
         assert!(format!("{e:#}").contains("not compressed"), "{e:#}");
-        uninstall(&lake, "csvw", false).await?;
+        uninstall(&lake, "csvw", false, false).await?;
         let e = run(&lake, false, "SELECT * FROM 'sales.csvw'").await.unwrap_err();
         assert!(format!("{e:#}").contains("which format?"), "uninstalled: {e:#}");
         lake.cat.close().await?;

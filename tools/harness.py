@@ -26622,7 +26622,7 @@ def extensions():
     by the variable's name, and runs none another node installed. A record a raw request built, and a file swapped under its
     hash, are refused. An installed extension adds a kind of object and statements (step 15-5's gate): listed on every node,
     its objects kept once they fit the kind's schema, its SQL run as the caller, an admin's, not inside a transaction, and
-    its UNINSTALL refused while its objects remain. A part that reaches hosts is installed only when its INSTALL grants each
+    its UNINSTALL refused while its objects remain. One that requires another waits for it, and goes with it (P2). A part that reaches hosts is installed only when its INSTALL grants each
     (step 15-4), and its requests reach only those, over HTTPS, at public addresses; a session sets a part's settings under
     its name, and its calls read them; the secrets its INSTALL lends it are read as the lake keeps them, by any caller; and
     it reads files only under the places its INSTALL grants, and of those only what its caller may read; a statement asks
@@ -26836,6 +26836,21 @@ def extensions():
             seen == [{"n": 7}] and "38000" in setting and "a statement's query reads" in setting
         e = refused("UNINSTALL widgets")
         checks["UNINSTALL is refused while its kinds have objects, naming them (2BP01)"] = "2BP01" in e and "widget w1" in e
+        # (P2, invariant 605: `leans` requires words 0.1, so it waits for words, words stays while it is there, and CASCADE takes
+        # both, asked of a node that isn't the leader's)
+        q("UNINSTALL words")
+        early = refused(f"INSTALL leans FROM '{fixtures}/leans-0.1.wasm'", 1)
+        q(f"INSTALL words FROM '{fixture}'")
+        q(f"INSTALL leans FROM '{fixtures}/leans-0.1.wasm'", 1)
+        checks["an extension that requires another is refused until that one is installed, naming it (42704), then runs on every node, and SHOW EXTENSIONS says what it requires"] = \
+            "42704" in early and "leans requires words 0.1, which isn't installed" in early and \
+            all(until(lambda i=i: q("SELECT twice(21) AS n", i), [{"n": 42}], 15) == [{"n": 42}] for i in range(3)) and \
+            q("SELECT requires FROM extensions() WHERE name = 'leans'", 2) == [{"requires": "words 0.1"}]
+        e, took = refused("UNINSTALL words", 1), q("UNINSTALL words CASCADE", 2)
+        there = lambda i: q("SELECT name FROM extensions() WHERE name IN ('words', 'leans')", i)
+        checks["UNINSTALL of an extension another requires is refused naming it (2BP01); CASCADE, asked of any node, takes both on every node"] = \
+            "2BP01" in e and "required by leans" in e and "took the extension leans" in json.dumps(took) and all(until(lambda i=i: there(i), [], 15) == [] for i in range(3))
+        q(f"INSTALL words FROM '{fixture}'")
         q("DROP WIDGET w1", 2)
         q("UNINSTALL widgets")
         gone = lambda: [r["statement"] for r in q("SELECT statement FROM pondra.statements WHERE extension = 'widgets'", 1)]

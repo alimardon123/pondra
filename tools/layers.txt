@@ -188,6 +188,7 @@ file_shape engine
 file_numbers engine
 json_lines engine
 extension engine
+ext_requires engine
 built_in_already engine
 table_formats engine
 outside engine

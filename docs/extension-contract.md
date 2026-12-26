@@ -23,9 +23,9 @@ removes or changes one of these fails.
   (a JSON Schema of an object, of which a host reads `type`, `properties`, `required`, `items` and `enum`); each
   statement's `words` and `about`; each file format's `name`, `suffixes`, `options` and `about`; `network`, the hosts
   a part that imports `http` reaches; `secrets`, the names of the lake's secrets a part that imports `secret` reads;
-  `files`, the places a part that imports `files` reads from; and
-  each setting's `name`, `type`, `default` and `about`. The JSON only grows, and a host passes over fields it doesn't
-  know, so an extension may say more than the host it runs on reads.
+  `files`, the places a part that imports `files` reads from; each setting's `name`, `type`, `default` and `about`; and
+  `requires`, the installed extensions it needs, each a `name` and a `version` range (below). The JSON only grows, and a
+  host passes over fields it doesn't know, so an extension may say more than the host it runs on reads.
 - **How a request is sent** (`http@1`): `fetch` takes a method, an `https://` URL, headers and a body, and answers the
   status, headers and whole body, or why there was none (`not-granted`, `refused`, `timed-out`, `too-big`, `failed`). It
   reaches only a host its grants name, written as the URL has it with its port unless that is 443, and only at an address
@@ -117,6 +117,11 @@ comes at 1.3, as ADR-075 has it). It names the parts here so that a 1.x adds the
 - **New powers are additions:** a new capability is a new import; a changed one is an `@2` beside its `@1`, which stays. A
   new kind of export (an aggregate, a file format) is a new export: a host that doesn't know it loads the rest.
 - **An extension's own version is semver** (`describe()`'s `version`). `INSTALL … VERSION 'v'` asks for one exactly.
+- **What an extension requires is there while it is** (`describe()`'s `requires`, ADR-140): `INSTALL` refuses it until each
+  one is installed at a version that fits its range, and no `INSTALL` or `UNINSTALL` of another leaves it without them;
+  `UNINSTALL name CASCADE` takes the extensions that require `name` and the objects of all their kinds, in one commit.
+  A range is comparators (`>=1.2, <2`), a bare version (Cargo's caret: `1.2` is `>=1.2, <2`) or empty (any version). It
+  compares the three numbers alone: a pre-release is passed over, so `2.0.0-rc1` doesn't fit `<2`.
 
 ## How long a deprecated part lasts
 

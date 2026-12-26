@@ -332,11 +332,20 @@ pub struct Extension {
     secrets: Vec<String>,
     files: Vec<String>,
     settings: Vec<(String, &'static str, Option<String>, String)>,
+    requires: Vec<(String, String)>,
 }
 
 impl Extension {
     /// An extension of this name and version, with no functions yet.
-    pub fn new(name: &str, version: &str) -> Self { Extension { name: name.into(), version: version.into(), functions: vec![], network: vec![], secrets: vec![], files: vec![], settings: vec![] } }
+    pub fn new(name: &str, version: &str) -> Self { Extension { name: name.into(), version: version.into(), functions: vec![], network: vec![], secrets: vec![], files: vec![], settings: vec![], requires: vec![] } }
+
+    /// An installed extension this one needs, at a version in `version`'s range (`>=1.2, <2`; a bare `1.2` is `>=1.2, <2`;
+    /// empty: any). It is installed only once that one is, at a fitting version, and no INSTALL or UNINSTALL leaves it
+    /// without it (`UNINSTALL … CASCADE` takes it too).
+    pub fn requires(mut self, name: &str, version: &str) -> Self {
+        self.requires.push((name.into(), version.into()));
+        self
+    }
 
     /// The hosts its requests reach (`api.example.com`, with `:port` when it isn't 443): it is installed only when its
     /// INSTALL grants each, `WITH (network = 'api.example.com')`.
@@ -410,7 +419,8 @@ impl Extension {
         }).collect();
         let secrets = self.secrets.iter().map(|n| text(n)).collect::<Vec<_>>().join(", ");
         let files = self.files.iter().map(|p| text(p)).collect::<Vec<_>>().join(", ");
-        format!("{{\"name\": {}, \"version\": {}, \"network\": [{network}], \"secrets\": [{secrets}], \"files\": [{files}], \"settings\": [{}], \"functions\": [{}]}}", text(&self.name), text(&self.version), settings.join(", "), functions.join(", "))
+        let requires: Vec<String> = self.requires.iter().map(|(n, v)| format!("{{\"name\": {}, \"version\": {}}}", text(n), text(v))).collect();
+        format!("{{\"name\": {}, \"version\": {}, \"network\": [{network}], \"secrets\": [{secrets}], \"files\": [{files}], \"settings\": [{}], \"requires\": [{}], \"functions\": [{}]}}", text(&self.name), text(&self.version), settings.join(", "), requires.join(", "), functions.join(", "))
     }
 }
 

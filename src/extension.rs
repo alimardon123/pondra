@@ -91,6 +91,10 @@ pub struct Installed {
     /// extension's name, `SET h3.resolution = 9` (`setting`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settings: Vec<SettingAdded>,
+    /// The installed extensions it needs, each with a range of their versions, as its `describe()` said (P2): INSTALL refuses
+    /// it until they are there, and no INSTALL or UNINSTALL leaves it without them (`ext_requires`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<crate::ext_requires::Requires>,
 }
 
 /// One of an extension's settings: its name (a lower-case word, set under the extension's: `h3.resolution`), the type its
@@ -200,7 +204,7 @@ enum Origin {
 }
 
 /// A statement's words: the verb, the name (lower case), what it is from, its version and its grants (`WITH (key = 'value',
-/// …)`, keys lower-cased), and `IF EXISTS` for an UNINSTALL.
+/// …)`, keys lower-cased), `IF EXISTS` for an UNINSTALL, and `CASCADE` (its dependents go too; `RESTRICT`, the default, is not).
 #[derive(Debug)]
 struct Ask {
     verb: Verb,
@@ -209,6 +213,7 @@ struct Ask {
     version: Option<String>,
     with: Vec<(String, String)>,
     if_exists: bool,
+    cascade: bool,
 }
 
 /// A host a grant or a `describe()` names (step 15-4): a lower-case name or IPv4 address, or an IPv6 address in brackets,
@@ -310,6 +315,11 @@ fn read(tokens: &[Token]) -> Option<Ask> {
     }
     let name = name_of(at(i))?.to_lowercase();
     i += 1;
+    let mut cascade = false;
+    if verb == Verb::Uninstall && (keyword(at(i), "cascade") || keyword(at(i), "restrict")) {
+        cascade = keyword(at(i), "cascade");
+        i += 1;
+    }
     let (mut from, mut version, mut with) = (None, None, vec![]);
     if verb == Verb::Install {
         if keyword(at(i), "from") {
@@ -337,7 +347,7 @@ fn read(tokens: &[Token]) -> Option<Ask> {
             }
         }
     }
-    (i == words.len()).then_some(Ask { verb, name, from, version, with, if_exists })
+    (i == words.len()).then_some(Ask { verb, name, from, version, with, if_exists, cascade })
 }
 
 /// Is this token the keyword `word` (and not a quoted identifier of that name)?
@@ -471,7 +481,7 @@ pub fn write(sql: &str) -> Option<Stmt> {
     let ask = read_sql(sql).filter(writes)?;
     let Grants { network, secrets, files } = granted(&ask).ok()?; // (`writes` asked it: a WITH that isn't one is `answer`'s to refuse)
     let d = match (ask.verb, ask.from) {
-        (Verb::Uninstall, _) => Ddl::UninstallExtension { name: ask.name, if_exists: ask.if_exists },
+        (Verb::Uninstall, _) => Ddl::UninstallExtension { name: ask.name, if_exists: ask.if_exists, cascade: ask.cascade },
         (_, Some(Origin::Source(from))) => Ddl::FetchExtension { name: ask.name, from, version: ask.version, network, secrets, files },
         _ => return None,
     };
@@ -696,8 +706,8 @@ pub async fn calls(lake: &Lake, sql: &str, which: impl Fn(&Installed, &Described
     }
 }
 
-/// The leader keeps a record (`Ddl::InstallExtension`): the same file already installed is answered "unchanged"; any other
-/// replaces the record there, if any.
+/// The leader keeps a record (`Ddl::InstallExtension`): the same file, asking the same of the others, already installed is
+/// answered "unchanged"; any other replaces the record there, if any, once what it requires is installed (`needs_met`).
 /// A record is checked again here, whoever sent it (`fetch` from any node, or a raw `/cluster/ddl` request): its file is in
 /// the lake under its hash (`the_file`), and its functions' names are free (`clash`).
 #[cfg(feature = "lake")]
@@ -706,34 +716,106 @@ pub async fn install(lake: &Lake, name: &str, record: Installed) -> Result<serde
     #[cfg(feature = "wasm-host")]
     clash(lake, name, &record.functions, &record.kinds, &record.statements, &record.file_formats).await?;
     if let Some(have) = lake.cat.get::<Installed>(&key(name)).await? {
-        if have.sha256 == record.sha256 {
+        if have.sha256 == record.sha256 && have.requires == record.requires {
             return Ok(serde_json::json!({"extension": name, "unchanged": true, "notice": format!("{name} is unchanged: the same file is installed ({})", have.version)}));
         }
     }
+    needs_met(&listed(lake).await?, name, &record.version, &record.requires)?;
     let out = serde_json::json!({"extension": name, "version": record.version, "sha256": record.sha256});
     lake.cat.commit(vec![(key(name), json(&record))], &[]).await?;
     Ok(out)
 }
 
-/// The leader drops a record (`Ddl::UninstallExtension`). Its bytes stay: they are named by their hash, and nothing else is
-/// removed. Not installed: 42704, or a notice with `IF EXISTS`. One whose kinds still have objects is refused naming them
-/// (2BP01): drop them first.
+/// What an extension needs is there when it is installed (P2), checked by the leader (`install`; `keep` asks nothing: its
+/// node's catalog may lag). Asked in this order: it needs itself (by its name or through others: 42P17); what it requires is
+/// installed, each at a version that fits (42704 when one isn't, else 55000, all named); and every extension that requires it
+/// still fits its version (2BP01). `installed` may hold its own old record: that one is not asked.
 #[cfg(feature = "lake")]
-pub async fn uninstall(lake: &Lake, name: &str, if_exists: bool) -> Result<serde_json::Value> {
+fn needs_met(installed: &[(String, Installed)], name: &str, version: &str, requires: &[crate::ext_requires::Requires]) -> Result<()> {
+    let others: Vec<(String, Installed)> = installed.iter().filter(|(o, _)| o != name).cloned().collect();
+    if let Some(q) = requires.iter().find(|q| q.name == name) {
+        return Err(coded("42P17", format!("{name} requires {q}: an extension can't need itself")));
+    }
+    let back = crate::ext_requires::dependents(&others, name);
+    if let Some(q) = requires.iter().find(|q| back.contains(&q.name)) {
+        return Err(coded("42P17", format!("{name} requires {q}, which needs {name} through others: an extension can't need itself")));
+    }
+    let missing = crate::ext_requires::unmet(&others, requires);
+    if !missing.is_empty() {
+        let code = if missing.iter().any(|(_, have)| have.is_none()) { "42704" } else { "55000" };
+        let parts: Vec<String> = missing
+            .iter()
+            .map(|(q, have)| match have {
+                None => format!("{q}, which isn't installed: INSTALL {} first", q.name),
+                Some(v) => format!("{q}, and {} {v} is installed: INSTALL a version of {} that fits", q.name, q.name),
+            })
+            .collect();
+        return Err(coded(code, format!("{name} requires {}", parts.join("; "))));
+    }
+    for (other, r) in &others {
+        if let Some(q) = r.requires.iter().find(|q| q.name == name && !crate::ext_requires::fits(version, &q.version)) {
+            return Err(coded("2BP01", format!("{other} requires {q}: {name} {version} doesn't fit it")));
+        }
+    }
+    Ok(())
+}
+
+/// The keys of the objects of an extension's kinds (`xo/<name>/<kind>/<name>`), read from the catalog.
+#[cfg(feature = "lake")]
+async fn object_keys(lake: &Lake, name: &str) -> Result<Vec<String>> {
+    let prefix = format!("xo/{name}/");
+    Ok(lake.cat.scan::<serde_json::Value>(&prefix, &format!("xo/{name}0")).await?.into_iter().map(|(k, _)| k).collect())
+}
+
+/// An object's key as the words name it: `widget w1` (its kind, a space, its name: a kind has spaces).
+#[cfg(feature = "lake")]
+fn object_label(key: &str) -> String { key.splitn(3, '/').nth(2).unwrap_or_default().replacen('/', " ", 1) }
+
+/// A list of objects as a refusal or a notice names them: the first five, then `, …`.
+#[cfg(feature = "lake")]
+fn named_objects(keys: &[String]) -> String {
+    let first: Vec<String> = keys.iter().take(5).map(|k| object_label(k)).collect();
+    format!("{}{}", first.join(", "), if keys.len() > 5 { ", …" } else { "" })
+}
+
+/// The leader drops a record (`Ddl::UninstallExtension`). Its bytes stay: they are named by their hash, and nothing else is
+/// removed. Not installed: 42704, or a notice with `IF EXISTS`. Refused (2BP01), naming them, while other extensions require
+/// it or its kinds have objects; `cascade` takes those extensions, and the objects of all their kinds, in the same commit.
+#[cfg(feature = "lake")]
+pub async fn uninstall(lake: &Lake, name: &str, if_exists: bool, cascade: bool) -> Result<serde_json::Value> {
     if lake.cat.get::<Installed>(&key(name)).await?.is_none() {
         if !if_exists {
             return Err(coded("42704", format!("extension {name} is not installed")));
         }
         return Ok(serde_json::json!({"extension": name, "removed": false, "notice": format!("extension {name} is not installed, skipping")}));
     }
-    let prefix = format!("xo/{name}/");
-    let left: Vec<String> = lake.cat.scan::<serde_json::Value>(&prefix, &format!("xo/{name}0")).await?.into_iter().map(|(k, _)| k[prefix.len()..].replacen('/', " ", 1)).collect();
-    if !left.is_empty() {
-        let named = left.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
-        return Err(coded("2BP01", format!("extension {name} still has {} object{} of its kinds ({named}{}): drop them first", left.len(), if left.len() == 1 { "" } else { "s" }, if left.len() > 5 { ", …" } else { "" })));
+    let dependent = crate::ext_requires::dependents(&listed(lake).await?, name);
+    if !dependent.is_empty() && !cascade {
+        return Err(coded("2BP01", format!("extension {name} is required by {}: UNINSTALL {name} CASCADE takes them too", dependent.join(", "))));
     }
-    lake.cat.commit(vec![], &[key(name)]).await?;
-    Ok(serde_json::json!({"extension": name, "removed": true}))
+    let taken: Vec<String> = std::iter::once(name.to_string()).chain(dependent.iter().cloned()).collect();
+    let mut objects = vec![];
+    for x in &taken {
+        objects.extend(object_keys(lake, x).await?);
+    }
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    if !objects.is_empty() && !cascade {
+        return Err(coded("2BP01", format!("extension {name} still has {} object{} of its kinds ({}): drop them first, or UNINSTALL {name} CASCADE", objects.len(), plural(objects.len()), named_objects(&objects))));
+    }
+    let mut took = vec![];
+    if !dependent.is_empty() {
+        took.push(format!("the extension{} {}", plural(dependent.len()), dependent.join(", ")));
+    }
+    if !objects.is_empty() {
+        took.push(format!("{} object{} ({})", objects.len(), plural(objects.len()), named_objects(&objects)));
+    }
+    let removals: Vec<String> = taken.iter().map(|x| key(x)).chain(objects).collect();
+    lake.cat.commit(vec![], &removals).await?;
+    let mut out = serde_json::json!({"extension": name, "removed": true});
+    if !took.is_empty() {
+        out["notice"] = format!("UNINSTALL {name} took {}", took.join(" and ")).into();
+    }
+    Ok(out)
 }
 
 /// Where an extension's file is kept: `ext/<name>/<version>/<sha256>.wasm`, in the lake whose record names it.
@@ -917,7 +999,8 @@ fn statement_rows(lake: &dyn std::any::Any) -> Vec<serde_json::Value> {
 /// `extensions()`: each extension's name, version, file's hash and size, where it came from, who installed it and when,
 /// which key signed it (`signed_by`, NULL when unsigned), whether it is built in (the DuckDB names, with the version
 /// `built in`), and what its grants give it: the hosts it reaches (`network`), the secrets it reads, by name (`secrets`),
-/// and the places it reads files from (`files`, step 15-4). `SHOW EXTENSIONS` reads it.
+/// and the places it reads files from (`files`, step 15-4), and what it requires of the others (`requires`, P2, `; `-apart
+/// since a range has commas). `SHOW EXTENSIONS` reads it.
 #[cfg(feature = "lake")]
 pub fn register(ctx: &datafusion::prelude::SessionContext, lake: std::sync::Weak<Lake>) {
     ctx.register_udtf("extensions", Arc::new(Listing(lake)));
@@ -960,6 +1043,7 @@ impl datafusion::catalog::TableProvider for Extensions {
             Field::new("network", DataType::Utf8, true),
             Field::new("secrets", DataType::Utf8, true),
             Field::new("files", DataType::Utf8, true),
+            Field::new("requires", DataType::Utf8, true),
         ]))
     }
     fn table_type(&self) -> datafusion::datasource::TableType { datafusion::datasource::TableType::View }
@@ -983,6 +1067,7 @@ impl datafusion::catalog::TableProvider for Extensions {
             Arc::new(rows.iter().map(|(_, r)| r.as_ref().filter(|r| !r.network.is_empty()).map(|r| r.network.join(", "))).collect::<StringArray>()),
             Arc::new(rows.iter().map(|(_, r)| r.as_ref().filter(|r| !r.secrets.is_empty()).map(|r| r.secrets.join(", "))).collect::<StringArray>()),
             Arc::new(rows.iter().map(|(_, r)| r.as_ref().filter(|r| !r.files.is_empty()).map(|r| r.files.join(", "))).collect::<StringArray>()),
+            Arc::new(rows.iter().map(|(_, r)| r.as_ref().filter(|r| !r.requires.is_empty()).map(|r| r.requires.iter().map(|q| q.to_string()).collect::<Vec<_>>().join("; "))).collect::<StringArray>()),
         ];
         let batch = datafusion::arrow::record_batch::RecordBatch::try_new(self.schema(), columns)?;
         datafusion::catalog::MemTable::try_new(self.schema(), vec![vec![batch]])?.scan(state, projection, &[], None).await
@@ -1102,6 +1187,11 @@ mod tests {
         let a = asked("UNINSTALL words");
         assert_eq!((a.verb, a.name.as_str(), a.if_exists), (Verb::Uninstall, "words", false));
         assert!(asked("UNINSTALL IF EXISTS Words").if_exists);
+        // (CASCADE takes the dependents and their objects, RESTRICT (the default) doesn't; neither reads anywhere else)
+        assert!(asked("UNINSTALL words CASCADE").cascade && asked("uninstall if exists words cascade;").cascade);
+        assert!(!asked("UNINSTALL words RESTRICT").cascade && !asked("UNINSTALL words").cascade);
+        assert!(read_sql("UNINSTALL a CASCADE b").is_none(), "a name after CASCADE is no statement");
+        assert!(read_sql("UNINSTALL a CASCADE RESTRICT").is_none() && read_sql("INSTALL a CASCADE").is_none(), "one of the two, after the name, and UNINSTALL only");
         let a = asked("INSTALL maps FROM '/data/maps.wasm' VERSION '1.0' WITH (Network = 'api.maps.example, Tiles.Example:8443')");
         assert_eq!(granted(&a).unwrap().network, ["api.maps.example", "tiles.example:8443"], "its grants, lower-cased");
         assert_eq!(a.version.as_deref(), Some("1.0"));
@@ -1183,6 +1273,14 @@ mod tests {
         assert_eq!(file_of("https://x.org/a/words-0.2.wasm?sig=1"), "words-0.2.wasm");
         assert_eq!(file_of("/data/words-0.1.wasm"), "words-0.1.wasm");
         assert!(valid("words") && valid("my-ext_2") && !valid("a/b") && !valid("") && !valid("Words"));
+    }
+
+    /// `UNINSTALL … CASCADE` is written with its flag, which the leader reads (`ddl::Ddl::UninstallExtension`).
+    #[cfg(feature = "lake")]
+    #[test]
+    fn an_uninstall_cascade_is_written_with_its_flag() {
+        assert!(matches!(write("UNINSTALL words CASCADE"), Some(Stmt::Ddl(d)) if matches!(&d[..], [Ddl::UninstallExtension { cascade: true, .. }])));
+        assert!(matches!(write("UNINSTALL words"), Some(Stmt::Ddl(d)) if matches!(&d[..], [Ddl::UninstallExtension { cascade: false, .. }])));
     }
 
     /// A setting's value is kept as its part reads it, of its type or refused (`SettingAdded::taken`).

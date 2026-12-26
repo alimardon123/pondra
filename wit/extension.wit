@@ -23,7 +23,9 @@ world extension {
   /// them, `"settings": [{"name": "resolution", "type": "int", "default": "7", "about": "…"}]` (`text`, `int`, `float` or
   /// `bool`). A part that imports `secret` names the secrets it reads, `"secrets": ["maps_key"]`: it is installed only when
   /// `INSTALL … WITH (secrets = '…')` grants each of them. A part that imports `files` may name the places it reads,
-  /// `"files": ["s3://maps/"]`: it is installed only when `INSTALL … WITH (files = '…')` grants a prefix of each.
+  /// `"files": ["s3://maps/"]`: it is installed only when `INSTALL … WITH (files = '…')` grants a prefix of each. A part
+  /// that needs another installed extension names it with a range of its versions, `"requires": [{"name": "geo", "version":
+  /// ">=1.2, <2"}]` (empty or absent: any version): INSTALL refuses it until that one is there at a fitting version.
   export describe: func() -> string;
 
   /// Runs the scalar function `name` over one batch: Arrow IPC stream bytes in, a column per argument in the types

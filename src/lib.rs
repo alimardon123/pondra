@@ -59,6 +59,7 @@ mod kept_order;
 // The statements refused by their words, each with what to write instead: the registry's refusals section.
 mod refusals;
 pub mod extension;
+#[cfg_attr(not(feature = "wasm-host"), allow(dead_code))] mod ext_requires; // (what an installed extension requires of the others, P2: INSTALL and UNINSTALL check it)
 #[cfg(feature = "lake")] mod pg_crypto; // (gen_random_bytes and hmac: the host's crypto, its own set of functions)
 pub mod built_in_already; // (Postgres's built-in extensions and OWNER TO notices: set.rs asks it, as it asks `extension`)
 pub mod ext_names;

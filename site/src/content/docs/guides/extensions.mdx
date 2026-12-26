@@ -268,13 +268,37 @@ Pondra's own statements are read first, so a word Pondra already uses is refused
 are listed in `pondra.kinds` and `pondra.statements`. Anyone may run an extension's statement, each on its own (not
 inside `BEGIN` … `COMMIT`), and it runs as its caller: its `sql` has the caller's rights, so a reader's statement writes
 nothing, and keeping or dropping an object of its kind is an admin's, as defining any other object of the lake is.
-`UNINSTALL` is refused while objects of its kinds remain.
+`UNINSTALL` is refused while objects of its kinds remain, and `UNINSTALL name CASCADE` drops them too, for good.
 
 While it carries out a statement, an extension can ask read-only queries of its own through `request@1`
 (`pondra:request/request`'s `query(sql)`), answered as Arrow IPC stream bytes: a statement that sums a table before it
 answers, or reads the rows it reports on. A query runs as the statement's caller, so it sees only the rows they may
 read, and a write is refused: what a statement changes goes in its `{"sql": …}` answer. Only an extension that names
 statements imports it, and only `statement` may call it: a function takes the rows it needs as its arguments.
+
+## Building on another extension
+
+An extension that uses another's functions or objects names it, with a range of its versions:
+
+```rust
+Extension::new("tiles", "0.1")
+    .requires("geo", ">=1.2, <2")
+```
+
+```sql norun
+INSTALL tiles FROM '/path/tiles-0.1.wasm';   -- refused: tiles requires geo >=1.2, <2, which isn't installed
+INSTALL geo FROM '/path/geo-1.4.wasm';
+INSTALL tiles FROM '/path/tiles-0.1.wasm';
+SHOW EXTENSIONS;                             -- its requires column says geo >=1.2, <2
+UNINSTALL geo;                               -- refused: tiles requires it
+UNINSTALL geo CASCADE;                       -- takes tiles too, and the objects of both
+```
+
+A range is comparators (`>=`, `>`, `<=`, `<`, `=`) separated by commas, or a bare version: `1.2` is
+`>=1.2, <2`, and `0.3` is `>=0.3, <0.4`. An empty one takes any version. A new version of `geo` that
+`tiles` doesn't fit is refused as well, so what an extension requires is there for as long as it is.
+`INSTALL` never installs another extension for you, since each one's hosts, secrets and files are
+yours to grant.
 
 ## Aggregates
 

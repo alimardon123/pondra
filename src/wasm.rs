@@ -157,6 +157,8 @@ pub struct Loaded {
     pub secrets: Vec<String>,
     pub files: Vec<String>,
     pub settings: Vec<crate::extension::SettingAdded>,
+    /// What it requires of the other installed extensions (P2, `describe()`'s `requires`): INSTALL checks it (`extension`).
+    pub requires: Vec<crate::ext_requires::Requires>,
     given: Given,
     pre: ExtensionPre<Held>,
     tables: Option<tables::ExtensionWithTablesPre<Held>>,
@@ -458,7 +460,7 @@ pub fn load(bytes: &[u8], sha256: &str) -> Result<Loaded> {
         Ok(said) => said,
         Err(e) => return Err(stopped(&store, limits, "the extension", "describe()", e)),
     };
-    let Said { name, version, mut functions, kinds, statements, formats, asks, secrets, files, settings } = described(&said)?;
+    let Said { name, version, mut functions, kinds, statements, formats, asks, secrets, files, settings, requires } = described(&said)?;
     if imports.iter().any(|i| VOLATILE.contains(&i.as_str())) {
         functions.iter_mut().for_each(|f| f.volatile = true);
     }
@@ -502,7 +504,7 @@ pub fn load(bytes: &[u8], sha256: &str) -> Result<Loaded> {
             coded("22023", format!("{name}'s describe() names file formats ({}), but it doesn't export infer, read-open, read-chunk, read-close, write-open, write-batch and write-finish: {e:#}", named.join(", ")))
         })?),
     };
-    Ok(Loaded { name, version, functions, kinds, statements, formats, asks, secrets, files, settings, given, pre, tables, said, folds, formatted })
+    Ok(Loaded { name, version, functions, kinds, statements, formats, asks, secrets, files, settings, requires, given, pre, tables, said, folds, formatted })
 }
 
 /// What `describe()` says.
@@ -517,6 +519,7 @@ struct Said {
     secrets: Vec<String>,
     files: Vec<String>,
     settings: Vec<crate::extension::SettingAdded>,
+    requires: Vec<crate::ext_requires::Requires>,
 }
 
 /// `describe()`'s JSON: the name, version and functions, each type Arrow's as written (`Int64`, `Utf8`), and the kinds of
@@ -607,6 +610,33 @@ fn described(json: &str) -> Result<Said> {
         }
         files.push(place);
     }
+    // (what it requires of the other installed extensions: each a name, and a range of its versions, which INSTALL checks
+    // is installed at a fitting version: P2. A range is empty for any version, and a name is its own word, named once)
+    if !v["requires"].is_null() && !v["requires"].is_array() {
+        return Err(coded("22023", "describe()'s \"requires\" isn't a list: [{\"name\": …, \"version\": …}]".to_string()));
+    }
+    let own = text(&v, "name")?;
+    let mut requires: Vec<crate::ext_requires::Requires> = vec![];
+    for r in v["requires"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        let Some(name) = r["name"].as_str() else { return Err(coded("22023", format!("describe()'s \"requires\" has an entry with no name: {r}"))) };
+        let version = match &r["version"] {
+            serde_json::Value::Null => String::new(),
+            other => other.as_str().map(str::to_string).ok_or_else(|| coded("22023", format!("describe()'s \"requires\" gives {name} a version that isn't text: {other}")))?,
+        };
+        if !crate::extension::valid(name) {
+            return Err(coded("22023", format!("describe()'s \"requires\" names {name:?}: an extension's name is letters, digits, _ and -")));
+        }
+        if name == own {
+            return Err(coded("22023", format!("describe() requires its own name ({name}): an extension needs the others")));
+        }
+        if !crate::ext_requires::range_ok(&version) {
+            return Err(coded("22023", format!("describe()'s \"requires\" gives {name} the version {version:?}: a range is comparators such as >=1.2, <2, or a bare version (1.2 is >=1.2, <2)")));
+        }
+        if requires.iter().any(|q| q.name == name) {
+            return Err(coded("22023", format!("describe()'s \"requires\" names {name} twice: name it once, with its range")));
+        }
+        requires.push(crate::ext_requires::Requires { name: name.to_string(), version });
+    }
     // (its own settings, each a lower-case word of one of the types a setting takes, its default of that type: step 15-4)
     let mut settings: Vec<crate::extension::SettingAdded> = vec![];
     for e in v["settings"].as_array().map(Vec::as_slice).unwrap_or_default() {
@@ -628,7 +658,7 @@ fn described(json: &str) -> Result<Said> {
         setting.default = default.transpose()?;
         settings.push(setting);
     }
-    Ok(Said { name: text(&v, "name")?, version: text(&v, "version")?, functions, kinds, statements, formats, asks, secrets, files, settings })
+    Ok(Said { name: text(&v, "name")?, version: text(&v, "version")?, functions, kinds, statements, formats, asks, secrets, files, settings, requires })
 }
 
 impl Loaded {
@@ -1485,6 +1515,23 @@ mod tests {
         assert!(said(r#""file_formats": [{"name": "csvw", "suffixes": [".csvw"]}]"#).unwrap().contains("lower-case words"), "an ending, without its dot");
         assert!(said(r#""file_formats": [{"name": "csvw"}]"#).is_none(), "neither suffixes nor options: a format read by read_csvw alone");
         assert_eq!(said(r#""kinds": [{"name": "big widget", "schema": {"type": "object"}}], "statements": [{"words": ["MAKE", "BIG", "WIDGET"]}]"#), None);
+    }
+
+    /// What a part requires (P2, `describe()`'s `requires`) is read as a list of names, each once, with a range that reads (or
+    /// none, for any version); a name that isn't an extension's, its own name, or a range that doesn't read is refused.
+    #[test]
+    fn a_requires_not_well_formed_is_refused() {
+        let said = |extra: &str| described(&format!(r#"{{"name": "tiles", "version": "1", "functions": [], {extra}}}"#)).map(|s| s.requires).map_err(|e| format!("{e:#}"));
+        let ok = said(r#""requires": [{"name": "geo", "version": ">=1.2, <2"}, {"name": "h3"}]"#).unwrap();
+        assert_eq!(ok, [crate::ext_requires::Requires { name: "geo".into(), version: ">=1.2, <2".into() }, crate::ext_requires::Requires { name: "h3".into(), version: String::new() }]);
+        assert!(said(r#""note": "none""#).unwrap().is_empty() && said(r#""requires": []"#).unwrap().is_empty() && said(r#""requires": null"#).unwrap().is_empty());
+        assert!(said(r#""requires": {"name": "geo"}"#).unwrap_err().contains("isn't a list"));
+        assert!(said(r#""requires": [{"version": "1"}]"#).unwrap_err().contains("no name"));
+        assert!(said(r#""requires": [{"name": "geo", "version": 2}]"#).unwrap_err().contains("isn't text"));
+        assert!(said(r#""requires": [{"name": "Geo"}]"#).unwrap_err().contains("letters, digits, _ and -"));
+        assert!(said(r#""requires": [{"name": "tiles"}]"#).unwrap_err().contains("its own name"));
+        assert!(said(r#""requires": [{"name": "geo", "version": ">=1,"}]"#).unwrap_err().contains("a range is comparators"));
+        assert!(said(r#""requires": [{"name": "geo"}, {"name": "geo", "version": "1"}]"#).unwrap_err().contains("names geo twice"));
     }
 
     /// Each part in tests/fixtures/extensions/released/ was built for an earlier Pondra and stays as it was
