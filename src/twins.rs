@@ -90,19 +90,26 @@ fn whole(name: &[String], here: &str) -> Vec<String> {
 
 /// An item of a FROM: its name as it is written (its alias, where it has one; nothing where it has no name), a table's whole name where
 /// that is one, and the alias it is given here. `within`: a subquery with no name, by its place among them, and what it reads, whose
-/// names the planner keeps.
+/// names the planner keeps. `target`: the table a statement writes, which the plan of its rows calls by the last part of its name
+/// alone (`change::merge_from`), so that `DELETE FROM public.b USING s.b WHERE public.b.k = s.b.k` deleted every row.
 #[derive(Clone)]
 struct Item {
     written: Vec<String>,
     table: Option<Vec<String>>,
     to: Option<Ident>,
     within: Option<(usize, Vec<Item>)>,
+    target: bool,
 }
 
 impl Item {
     /// Whether the planner takes `said` for this item's: the parts that both have are alike.
     fn taken(&self, said: &[String]) -> bool {
         !self.written.is_empty() && !said.is_empty() && self.written.iter().rev().zip(said.iter().rev()).all(|(a, b)| a == b)
+    }
+
+    /// Whether the planner takes `other`, an item of the same FROM (`here`) or of an outer query's, for this one.
+    fn beside(&self, other: &Item, here: bool) -> bool {
+        self.taken(&other.written) || here && (self.target || other.target) && !self.written.is_empty() && self.written.last() == other.written.last()
     }
 
     fn shown(&self) -> String { self.table.as_ref().unwrap_or(&self.written).join(".") }
@@ -151,20 +158,24 @@ pub(crate) fn apart(stmt: &mut Statement, here: &str) -> Result<bool> {
 }
 
 impl Walk<'_> {
-    /// Walks a statement: what an UPDATE, a DELETE or a MERGE reads, then all that reads it.
-    fn keep(&mut self) {
+    /// `shown` is what an UPDATE, a DELETE or a MERGE writes.
+    fn target(&mut self, shown: &mut [Item]) {
+        if let Some(first) = shown.first_mut() {
+            first.target = true;
+        }
         if let Some(w) = &mut self.writes {
             w.kept = w.given.len();
         }
     }
 
+    /// Walks a statement: what an UPDATE, a DELETE or a MERGE reads, then all that reads it.
     fn statement(&mut self, s: &mut Statement) {
         let mut shown = vec![];
         // (their FROMs are walked here, and are out of the way of the walk of the rest)
         let taken = match s {
             Statement::Update(u) => {
                 shown = self.joined(&mut u.table, &[]);
-                self.keep();
+                self.target(&mut shown);
                 match &mut u.from {
                     Some(UpdateTableFromKind::BeforeSet(list) | UpdateTableFromKind::AfterSet(list)) => self.from(list, &mut shown),
                     None => vec![],
@@ -173,12 +184,12 @@ impl Walk<'_> {
             Statement::Delete(d) => {
                 let (FromTable::WithFromKeyword(list) | FromTable::WithoutKeyword(list)) = &mut d.from;
                 *list = self.from(list, &mut shown);
-                self.keep();
+                self.target(&mut shown);
                 d.using.as_mut().map_or(vec![], |list| self.from(list, &mut shown))
             }
             Statement::Merge(m) => {
                 shown = self.factor(&mut m.table, &[]);
-                self.keep();
+                self.target(&mut shown);
                 shown.extend(self.factor(&mut m.source, &[]));
                 vec![]
             }
@@ -249,7 +260,7 @@ impl Walk<'_> {
     }
 
     fn item_of(&mut self, written: Vec<String>, table: Option<Vec<String>>, to: Option<Ident>) -> Item {
-        let item = Item { written, table, to, within: None };
+        let item = Item { written, table, to, within: None, target: false };
         self.items.push(item.clone());
         item
     }
@@ -265,7 +276,7 @@ impl Walk<'_> {
                         let (at, within) = a.within.as_ref()?;
                         (here || within.iter().any(|w| w.taken(&b.written))).then_some(*at)
                     }));
-                    if one.written.len().max(other.written.len()) < 2 || !one.taken(&other.written) {
+                    if one.written.len().max(other.written.len()) < 2 || !one.beside(other, here) {
                         continue;
                     }
                     if one.table != other.table {
@@ -423,7 +434,7 @@ impl crate::friendly::Names for Walk<'_> {
 impl Scopes for Walk<'_> {
     type Shown = Item;
     fn state(&mut self) -> &mut State<Item> { &mut self.state }
-    fn untold(&self) -> Item { Item { written: vec![], table: None, to: None, within: None } }
+    fn untold(&self) -> Item { Item { written: vec![], table: None, to: None, within: None, target: false } }
     fn changed(&mut self) {}
     fn sees_before(&self) -> bool { true } // (one that says no LATERAL may read what is before it too: `lateral.rs`)
     fn cte(&mut self, alias: &TableAlias, _: Option<Vec<Col>>) { self.state.ctes.push((ident(&alias.name), None)); }
@@ -509,6 +520,14 @@ mod tests {
         ("SELECT s.b.*, public.b.*, count(s.b.*) FROM b, s.b WHERE s.b.l[1] = 1", "SELECT s_b.*, b.*, count(s_b.*) FROM b, s.b AS s_b WHERE s_b.l[1] = 1"),
         ("DELETE FROM b USING s.b WHERE public.b.k = s.b.k RETURNING s.b.*", "DELETE FROM b USING s.b AS s_b WHERE b.k = s_b.k RETURNING s_b.*"),
         ("SELECT * FROM b, s.b", "SELECT * FROM b, s.b AS s_b"),
+        // (a write's table is known by the last part of its name, and so is told from another of as many parts)
+        ("DELETE FROM public.b USING s.b WHERE public.b.k = s.b.k", "DELETE FROM public.b AS public_b USING s.b WHERE public_b.k = s.b.k"),
+        ("UPDATE r.b SET w = s.b.w FROM s.b WHERE r.b.k = s.b.k RETURNING r.b.*", "UPDATE r.b AS r_b SET w = s.b.w FROM s.b WHERE r_b.k = s.b.k RETURNING r_b.*"),
+        (
+            "MERGE INTO public.b USING s.b ON public.b.k = s.b.k WHEN MATCHED THEN UPDATE SET w = s.b.w",
+            "MERGE INTO public.b AS public_b USING s.b ON public_b.k = s.b.k WHEN MATCHED THEN UPDATE SET w = s.b.w",
+        ),
+        ("DELETE FROM public.b USING s.c WHERE public.b.k = s.c.k", ""),
         // (a subquery with no name has its tables' names)
         ("SELECT * FROM (SELECT * FROM b) JOIN s.b USING (k)", "SELECT * FROM (SELECT * FROM b) AS unnamed_subquery JOIN s.b USING(k)"),
         ("SELECT b.w FROM (SELECT * FROM b), b", "SELECT b.w FROM (SELECT * FROM b) AS unnamed_subquery, b"),
@@ -561,6 +580,7 @@ mod tests {
             "SELECT s_b.w FROM a JOIN b ON a.k = b.k JOIN s.b AS s_b ON a.k = s_b.k",
         ),
         ("SELECT b.* FROM s.b, r.b", "table reference \"b\" is ambiguous: write s.b or r.b, or give each an alias"),
+        ("DELETE FROM public.b USING b WHERE public.b.k = b.w", "table name \"b\" specified more than once: give one of them an alias"),
         ("SELECT * FROM b, public.b", "table name \"b\" specified more than once: give one of them an alias"),
         ("UPDATE b SET w = 1 FROM s.b WHERE b.k = s.b.k", "table reference \"b\" is ambiguous: write public.b or s.b, or give each an alias"),
     ];

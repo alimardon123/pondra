@@ -411,8 +411,10 @@ impl crate::lake_state::LakeState for Noted {
 /// its query reads that its target's entry doesn't name yet, added by the leader (`Ddl::Fed`), planned under the writer's
 /// `scope`, so a write that was refused, or rolled back, notes nothing; a session's temporary table it reads is none of the
 /// lake's (`of_query`). Best kept: a query that doesn't plan here notes nothing, and never stops the write.
-pub(crate) async fn note(app: &crate::app::App, w: Write, scope: &crate::rights::Scope) {
+pub(crate) async fn note(app: &crate::app::App, mut w: Write, scope: &crate::rights::Scope) {
     let Ok(noted) = app.lake.state::<Noted>() else { return };
+    let Ok((None, target)) = crate::ddl::resolve(&app.lake, &w.target).await else { return }; // (`public.t` is `t`; another database's keeps its own)
+    w.target = target;
     let Ok(Some(meta)) = app.lake.cat.meta(&table_key(&w.target)).await else { return };
     // (one that names a session's temporary table or view reads the session's, not the lake's of that name)
     let own = w.texts().any(crate::temp::mentioned);
