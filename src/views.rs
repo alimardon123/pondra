@@ -2708,10 +2708,10 @@ pub async fn row_views(lake: &Lake, table: &str) -> Result<Vec<(String, TableMet
 
 /// The view's query as planned, its source read as a plain table (how the source keeps its rows, a GROUP BY view's
 /// combining read with its markers, is the source's own): what it reads is its definition's, whoever asks (the node's
-/// own scope).
+/// own scope), so the lake's tables, whatever the session that changes one has under a name of theirs (`set::of_node`).
 async fn plan(lake: &Lake, v: &View) -> Result<LogicalPlan> {
     let src: TableMeta = lake.cat.get(&table_key(&v.source)).await?.with_context(|| format!("no table {}", v.source))?;
-    over_plain(lake, &v.sql, &v.source, &src, &crate::auth::Principal::node().scope).await
+    crate::set::of_node(Box::pin(over_plain(lake, &v.sql, &v.source, &src, &crate::auth::Principal::node().scope))).await
 }
 
 /// Query `sql` planned over its source `source` (`src`) read as a plain table of its columns, the other tables it reads as

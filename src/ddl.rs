@@ -4544,7 +4544,8 @@ async fn published_after_move(lake: &Lake, m: &TableMeta, readers: &[String]) ->
 /// the lake keeps (or one a column's move rewrote from it), whose shape is the lake's, whoever moves the column.
 pub(crate) async fn view_outputs(lake: &Lake, sql: &str) -> Result<Vec<(String, datafusion::arrow::datatypes::DataType, bool)>> {
     let node = &crate::auth::Principal::node().scope;
-    let (_, df) = plan_of(lake, &crate::routines::expand(lake, sql, node).await?, node).await?;
+    let planned = async { plan_of(lake, &crate::routines::expand(lake, sql, node).await?, node).await };
+    let (_, df) = Box::pin(crate::set::of_node(planned)).await?;
     Ok(df.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone(), f.is_nullable())).collect())
 }
 
@@ -4619,7 +4620,7 @@ async fn place_view_column(lake: &Lake, name: &str, column: &str, place: &Place)
 
 /// Whether `text` reads as the view's query `now` (`authored::proved`), as the node's own scope proves it.
 async fn proved_as_node(lake: &Lake, text: &str, now: &str, materialized: bool) -> bool {
-    crate::authored::proved(lake, text, now, materialized, &crate::auth::Principal::node().scope).await
+    Box::pin(crate::set::of_node(crate::authored::proved(lake, text, now, materialized, &crate::auth::Principal::node().scope))).await
 }
 
 /// A view's query as written (`authored.rs`) with its columns moved as its query's were, proved again over the moved
@@ -4757,7 +4758,7 @@ async fn reorder_materialized(lake: &Lake, name: &str, mut v: crate::views::View
     // (its query as written: the statement's own when it is made again (CREATE OR REPLACE), else its columns moved too. Both are
     // proved over `written`, the query the view has once the change below sets its `written` to it)
     let (authored, notice) = match text {
-        Some(t) if crate::authored::proved(lake, &t, &written, true, &crate::auth::Principal::node().scope).await => (Some(crate::authored::Authored { text: t, of: written.clone() }), None),
+        Some(t) if proved_as_node(lake, &t, &written, true).await => (Some(crate::authored::Authored { text: t, of: written.clone() }), None),
         Some(t) => (None, crate::authored::commented(&t).then_some(crate::authored::UNKEPT)),
         None => authored_moved(lake, &authored, &query, order, &written, true).await,
     };
@@ -4999,7 +5000,7 @@ async fn keep_readers_body(lake: &Lake, name: &str, column: &str, was: Vec<(Stri
 /// own, as `view_outputs`: the queries of what reads a table, kept by the lake.
 /// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
 fn outputs_over<'a>(lake: &'a Lake, sql: &'a str, over: &'a [(String, Vec<(String, String)>)]) -> futures::future::BoxFuture<'a, Result<Vec<String>>> {
-    Box::pin(outputs_over_body(lake, sql, over))
+    Box::pin(crate::set::of_node(outputs_over_body(lake, sql, over)))
 }
 
 /// `outputs_over`'s body, as its box polls it.
