@@ -93,7 +93,7 @@ def pipelines():
     add("sort, then first and last of each group", lambda c, o, u, q: o.sort("price", "id").group_by("user").agg(col("id").first().alias("a"), col("id").last().alias("b")),
         lambda o, u, q: o.sort("price", "id").group_by("user").agg(pl.col("id").first().alias("a"), pl.col("id").last().alias("b")))
     add("sort, then select(first, last), of a name with a bracket in it",
-        lambda c, o, u, q: o.rename({"id": "a) (b"}).sort("price", "a) (b", descending=True).select(col("a) (b").first().alias("a"), col("a) (b").last().alias("b")),
+        lambda c, o, u, q: o.rename({"id": "a) (b"}).sort("price", col("a) (b"), descending=True).select(col("a) (b").first().alias("a"), col("a) (b").last().alias("b")),
         lambda o, u, q: o.rename({"id": "a) (b"}).sort("price", "a) (b", descending=True).select(pl.col("a) (b").first().alias("a"), pl.col("a) (b").last().alias("b")))
     add("join inner", lambda c, o, u, q: o.join(u, on="user"), lambda o, u, q: o.join(u, on="user"))
     add("join left", lambda c, o, u, q: o.join(u, on="user", how="left"), lambda o, u, q: o.join(u, on="user", how="left"))
