@@ -484,6 +484,10 @@ def static_check(report):
             bad = re.findall(r'^(?:import|export)\b[^\n]*\bfrom\s+["\']node:[^\n]*$', f.read(), re.M)
         report.check(not bad, f"js/{name}: no static node: import (its Node modules load when a call needs them)" if not bad
                      else f"js/{name}: static node: import {bad[0]!r}")
+    # (a module that awaits at its top can't be required, and most Node programs still start with require)
+    index = os.path.realpath(os.path.join(HERE, "..", "js", "index.js"))
+    done = subprocess.run(["node", "-e", f"const {{ connect, col }} = require({json.dumps(index)}); console.log(typeof connect, typeof col)"], capture_output=True, text=True, timeout=60)
+    report.check(done.stdout.strip() == "function function", 'require("pondra") loads the client' if done.stdout.strip() == "function function" else f"require: {done.stderr.strip()[-300:]!r}")
 
 
 def printed_check(report):

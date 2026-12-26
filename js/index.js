@@ -1,5 +1,5 @@
 // Pondra from JavaScript: SQL, exactly-once appends, key lookups and change feeds, over a node's
-// HTTP API. No dependencies (Node 18+, Deno, Bun, or a web page). A lake connected here has its node in this
+// HTTP API. No dependencies (Node 20.16+, Deno, Bun, or a web page). A lake connected here has its node in this
 // process: the library, loaded with `process.dlopen`, or in a page the WebAssembly module (page.js), each when it
 // is first connected.
 //
@@ -20,22 +20,23 @@ import { Statements } from "./statements.js";
 
 export { Expr, Frame, Merge, all, coalesce, col, concat, concatStr, count, first, fn, last, len, lit, max, mean, median, min, nUnique, sqlExpr, sum, when } from "./frame.js";
 
+// This module never awaits at its top, so `require("pondra")` loads it too (Node 20.19 and later).
+
 // One of Node's own modules. Its name isn't written in the import(), so a bundler making a page's code doesn't look for it.
 const builtin = (name) => import(/* webpackIgnore: true */ /* @vite-ignore */ `node:${name}`);
 
-// A random id: Web Crypto's where it exists (browsers, Deno, Bun, Node 19 and later). Node 18 has it only
-// behind a flag, so there it is node:crypto's, loaded once.
-const randomUUID = globalThis.crypto?.randomUUID ? () => globalThis.crypto.randomUUID() : (await builtin("crypto")).randomUUID;
+/** The same at once. Undefined in a browser, and in a Node before 20.16. */
+const builtinNow = (name) => globalThis.process?.getBuiltinModule?.(`node:${name}`);
 
-// `pondra login` keeps a token per server in `$PONDRA_HOME/login.json` (else `~/.pondra/login.json`). Node, Bun and
-// Deno can read it; a browser has no such file, so there these modules are not loaded.
-const files = globalThis.process?.versions?.node ? await Promise.all([builtin("fs"), builtin("os"), builtin("path")]) : null;
+/** A random id. A page that isn't served over https has no `crypto.randomUUID`, but random bytes it has. */
+const randomUUID = () => crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
 
-/** The token `pondra login` kept for the server `url` is on: the longest saved server that `url` equals or starts
- * with and then `/` (as the command line picks it). Undefined when there is no such file, or none for `url`. */
+/** The token `pondra login` kept, in `$PONDRA_HOME/login.json` or else `~/.pondra/login.json`, for the server `url` is on: the longest
+ * saved server that `url` equals or starts with and then `/` (as the command line picks it). Undefined when there is no such file, as in
+ * a browser, or none for `url`. */
 function savedLogin(url) {
-  if (!files) return undefined;
-  const [fs, os, path] = files;
+  const [fs, os, path] = ["fs", "os", "path"].map(builtinNow);
+  if (!fs) return undefined;
   try {
     const home = globalThis.process.env.PONDRA_HOME || path.join(os.homedir(), ".pondra");
     const saved = JSON.parse(fs.readFileSync(path.join(home, "login.json"), "utf8"));
@@ -103,8 +104,8 @@ async function bodyOf(body, file) {
 /** A project folder's files, as the command line reads them: pondra.toml, the `.sql` files under objects/ at any
  * depth, and those at the top of migrations/, seeds/ and tests/. Dot names are skipped. Node only: a browser has no folder. */
 async function projectFiles(folder) {
-  if (!files) throw new Error("plan and apply read a project folder: use Node, Bun or Deno (a browser has no folder)");
-  const [fs, , path] = files;
+  const [fs, path] = ["fs", "path"].map(builtinNow);
+  if (!fs) throw new Error("plan and apply read a project folder: use Node 20.16 or later, Bun or Deno (a browser has no folder)");
   const toml = path.join(folder, "pondra.toml");
   if (!fs.existsSync(toml)) throw new Error(`${folder} holds no pondra.toml: pondra init starts a project, pondra export writes one from a database`);
   const out = { "pondra.toml": fs.readFileSync(toml, "utf8") };
