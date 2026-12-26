@@ -6778,6 +6778,49 @@ mod tests {
 
     /// A view over a table with a renamed column is read through `query::named`'s view, not its scan: its window and its
     /// ORDER BY … LIMIT still look across the table's rows, so each write works them out whole, and a DELETE is allowed.
+    /// A run of a view that keeps first rows reads its table exactly as of its commit (invariant 616): rows that came since and lie in
+    /// files already are the next run's, which adds them to those kept, and one read by both was there twice.
+    #[tokio::test]
+    async fn a_first_rows_view_never_holds_a_row_twice() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE bids (id BIGINT, item INT, price INT)").await;
+            run("INSERT INTO bids SELECT i, i % 3, i FROM generate_series(1, 60) g(i)").await;
+            let views = [
+                ("best", "SELECT id, item, price FROM (SELECT *, row_number() OVER (PARTITION BY item ORDER BY price DESC) AS n FROM bids) WHERE n <= 3"),
+                ("top", "SELECT id, item, price FROM bids ORDER BY price DESC LIMIT 5"),
+            ];
+            for (name, sql) in views {
+                run(&format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await;
+                app.run_tasks().await.unwrap();
+                let v: crate::views::View = app.lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                let now = app.lake.visible();
+                run("INSERT INTO bids SELECT i, i % 3, i FROM (SELECT max(id) + 1 AS i FROM bids)").await;
+                let newest = run("SELECT max(id) FROM bids").await;
+                for how in ["in a file of its own", "in the round's"] {
+                    if how == "in the round's" {
+                        app.tier_all(0).await.unwrap();
+                    }
+                    let (rows, _) = crate::rerun::worked_out_at(&app.lake, &v, now, None).await.unwrap();
+                    let shown = datafusion::arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string();
+                    assert!(!shown.contains(&format!(" {} ", newest.trim())), "{name}, a row of a later commit {how}:\n{shown}");
+                    if name == "best" {
+                        // (and by the keys a change touched, two of the three)
+                        let keys = datafusion::arrow::record_batch::RecordBatch::try_from_iter([("__k0", std::sync::Arc::new(datafusion::arrow::array::Int32Array::from(vec![0, 1])) as datafusion::arrow::array::ArrayRef)]).unwrap();
+                        let (cut, _) = crate::rerun::worked_out_at(&app.lake, &v, now, Some(&crate::rerun::scan(vec![keys]).unwrap())).await.unwrap();
+                        let lines = |bs: &[_]| datafusion::arrow::util::pretty::pretty_format_batches(bs).unwrap().to_string().lines().filter(|l| l.contains(" | 0 ") || l.contains(" | 1 ")).map(str::to_string).collect::<std::collections::BTreeSet<_>>();
+                        assert_eq!((lines(&cut).len(), lines(&cut)), (6, lines(&rows)), "{how}");
+                    }
+                }
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// A change's rows, in SQL's columns, take that view's place (`rerun::cut_read`): the first rows kept from an insert
     /// and the keys a window partitioned by the renamed column works out come out of the column's values, not NULLs (a
     /// GROUP BY on it, kept from each change, too). After every write each equals its query, and the refresh each takes
@@ -16145,6 +16188,391 @@ mod tests {
                 let opened = read.captures(&told).map(|c| (c[1].parse::<usize>().unwrap(), c[2].parse::<usize>().unwrap()));
                 assert!(opened.is_some_and(|(all, read)| all == 6 && read <= 2), "{order}: the first file sets the bound, the others are pruned as they open: {told}");
             }
+        }
+        .await
+    }
+
+    /// A keyed table whose newer rows are in the log or in a later file leaves the rows they replace out by their keys
+    /// (`left_out`): after each round of upserts, updates and deletes it answers what a table with no key does that had the same
+    /// done to it by hand, whatever its key's type and its files' order, from its files and from memory.
+    #[tokio::test]
+    async fn a_keyed_table_leaves_out_the_rows_replaced_since() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: String| run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            let row = |key: &str, x: &str| format!("SELECT {key} AS id, value % 50 AS g, {x} AS x, 'text ' || value AS s");
+            // (a key in order; one of 32 bits in files kept in another column's order; days; and one of two columns, joined as before.
+            // Beside each, some of its keys)
+            let tables = [
+                ("wide", "id BIGINT PRIMARY KEY, g BIGINT, x BIGINT, s VARCHAR", "", "value * 3 - 5000", "id BETWEEN 100 AND 7000"),
+                ("narrow", "id INT PRIMARY KEY, g BIGINT, x BIGINT, s VARCHAR", " WITH (cluster_by = 'x')", "(value * 7919 % 30011)::INT", "id < 4000"),
+                ("days", "id DATE PRIMARY KEY, g BIGINT, x BIGINT, s VARCHAR", "", "DATE '1800-01-01' + value::INT", "id >= DATE '1840-01-01'"),
+                ("pair", "id BIGINT, g BIGINT, x BIGINT, s VARCHAR, PRIMARY KEY (id, g)", "", "value", "id IN (0, 5, 10, 41, 19000)"),
+            ];
+            let mut then = vec![]; // (an answer, and the version it was of)
+            for (t, columns, with, key, _) in tables {
+                run(format!("CREATE TABLE {t} ({columns}){with}")).await;
+                run(format!("INSERT INTO {t} {} FROM range(20000)", row(key, "value * 31 % 1009"))).await;
+                run(format!("CREATE TABLE {t}_plain AS {} FROM range(20000)", row(key, "value * 31 % 1009"))).await;
+            }
+            run("CHECKPOINT".into()).await;
+            for round in 0..3 {
+                for (t, _, _, key, _) in tables {
+                    // (rows replaced, some twice, and new ones; rows moved to another value; rows gone, some of which come back)
+                    let news = |of: &str| format!("{} FROM {of}", row(key, &format!("-value - {round}")));
+                    for of in [format!("range({}, 21000, 41)", round * 11), format!("range({}, 1000, 5)", round)] {
+                        run(format!("DELETE FROM {t}_plain WHERE id IN (SELECT id FROM ({}))", news(&of))).await;
+                        run(format!("INSERT INTO {t}_plain {}", news(&of))).await;
+                        run(format!("INSERT OR REPLACE INTO {t} {}", news(&of))).await;
+                    }
+                    for t in [t.to_string(), format!("{t}_plain")] {
+                        run(format!("DELETE FROM {t} WHERE x BETWEEN {} AND {}", round * 100 + 500, round * 100 + 510)).await;
+                        run(format!("UPDATE {t} SET s = 'moved' WHERE x = {}", round + 7)).await;
+                    }
+                }
+                for files in [false, true] {
+                    if files && round < 2 {
+                        run("CHECKPOINT".into()).await; // (another file of newer rows, beside the ones before it)
+                    }
+                    for (t, _, _, _, some) in tables {
+                        for held in [false, true] {
+                            for sql in [
+                                "SELECT count(*), sum(x), min(id), max(id), count(DISTINCT s), min(s), max(s) FROM {t}",
+                                "SELECT g, count(*), sum(x) FROM {t} WHERE x > 100 GROUP BY g ORDER BY g",
+                                "SELECT * FROM {t} WHERE s LIKE '%77' ORDER BY x, id, g LIMIT 20",
+                                "SELECT * FROM {t} ORDER BY id DESC, g LIMIT 20",
+                                "SELECT count(*), sum(a.x + b.x) FROM {t} a JOIN {t} b ON a.id = b.id AND a.g = b.g WHERE b.x < 300",
+                                &format!("SELECT count(*), sum(x), max(s) FROM {{t}} WHERE {some}"),
+                                &format!("SELECT id, g, x FROM {{t}} WHERE {some} AND x % 7 < 5 ORDER BY id, g LIMIT 50"),
+                                "SELECT count(*) FROM {t}",
+                            ] {
+                                if !held {
+                                    cold(&app).await;
+                                }
+                                let got = run(sql.replace("{t}", t)).await;
+                                assert_eq!(got, run(sql.replace("{t}", &format!("{t}_plain"))).await, "round {round}, {t}, held {held}: {sql}");
+                            }
+                        }
+                    }
+                    let sql = |at: &str| format!("SELECT count(*), sum(x), min(s), max(s), sum(length(s)) FROM wide{at}");
+                    then.push((run(sql("")).await, sql(&format!(" AT (VERSION => {})", app.lake.visible()))));
+                }
+            }
+            // (as of an earlier commit, over the log and the files as they were then)
+            for (was, sql) in &then {
+                assert_eq!(run(sql.clone()).await, *was, "{sql}");
+            }
+            // (the scan itself leaves them out: it gives fewer rows than the table's files hold)
+            run("CHECKPOINT".into()).await;
+            run("INSERT OR REPLACE INTO wide SELECT id, g, 0, 'new' FROM wide_plain WHERE id % 2 = 0".into()).await;
+            let told = run("EXPLAIN ANALYZE SELECT sum(x), max(s) FROM wide".into()).await;
+            let scan = regex::Regex::new(r"DataSourceExec:.*expected_rows=(\d{5}), metrics=\[output_rows=([0-9.]+) K").unwrap();
+            let read = scan.captures(&told).map(|c| (c[1].parse::<f64>().unwrap(), c[2].parse::<f64>().unwrap() * 1e3));
+            assert!(read.is_some_and(|(has, gave)| has > 15_000.0 && gave < has * 0.6), "half of its files' rows were replaced: {told}");
+        }
+        .await
+    }
+
+    /// A keyed table's one scan (`newest`), where its rows are read otherwise than whole: a filter on one column and another selected,
+    /// the first read after a write; as of a commit whose rows were replaced since; two clones of one file in one query, each with
+    /// rows deleted since; and by a run that was out of memory and is tried again (`query::frugally`), which reads by a join.
+    #[tokio::test]
+    async fn a_keyed_tables_scan_reads_no_other_columns_or_tables_rows() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE few (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT)").await;
+            run("INSERT INTO few VALUES (1, 500, 1), (2, 3, 2)").await;
+            let then = app.lake.visible();
+            assert_eq!(run("SELECT b FROM few WHERE a > 100").await, run("SELECT 1 AS b").await);
+            run("INSERT OR REPLACE INTO few VALUES (1, 5, 3)").await;
+            assert_eq!(run("SELECT count(*) AS n FROM (SELECT * FROM few WHERE a > 100)").await, run("SELECT 0 AS n").await);
+            assert_eq!(run(&format!("SELECT b FROM few AT (VERSION => {then}) WHERE a > 100")).await, run("SELECT 1 AS b").await);
+
+            run("CREATE TABLE t (id BIGINT PRIMARY KEY, g BIGINT, x BIGINT)").await;
+            run("INSERT INTO t SELECT value, value % 3, value FROM range(9000)").await;
+            run("CHECKPOINT").await;
+            run("CREATE TABLE c CLONE t").await;
+            run("DELETE FROM t WHERE id < 100").await;
+            run("DELETE FROM c WHERE id >= 100").await;
+            cold(&app).await;
+            let both = "SELECT count(*) AS n, sum(x) AS x FROM (SELECT g, sum(x) AS x, count(*) AS n FROM t GROUP BY g UNION ALL SELECT g, sum(x), count(*) FROM c GROUP BY g) s";
+            assert_eq!(run(both).await, run("SELECT 6 AS n, sum(value)::BIGINT AS x FROM range(9000)").await);
+
+            // (newer files whose keys lie among an older one's, and rows in the log)
+            for (from, to) in [(200, 4000), (300, 3000)] {
+                run(&format!("INSERT OR REPLACE INTO t SELECT value * 2, 7, -value FROM range({from}, {to})")).await;
+                run("DELETE FROM t WHERE id % 1000 = 6").await;
+                run("CHECKPOINT").await;
+            }
+            run("INSERT OR REPLACE INTO t SELECT value * 3, 8, 1 FROM range(500)").await;
+            run("DELETE FROM t WHERE id % 1000 = 9").await;
+            for sql in [
+                "SELECT g, count(*), sum(x) FROM t GROUP BY g ORDER BY g",
+                "SELECT u.x, u.id FROM t AS u WHERE u.id BETWEEN 590 AND 620 ORDER BY 2",
+                "SELECT count(*) FROM t",
+                "SELECT g FROM t WHERE x = (SELECT max(x) FROM t WHERE g = 7) OR id IN (SELECT x FROM t WHERE x < 5) ORDER BY id",
+                "SELECT count(*), sum(a.x) FROM t a JOIN t b ON a.id = b.id + 1 WHERE b.g = 7",
+            ] {
+                let mut answers = vec![];
+                for frugal in [false, true] {
+                    let ctx = crate::query::session_for(&app.lake, sql, "", None, &node.scope).await.unwrap();
+                    if frugal {
+                        crate::query::frugal(&ctx);
+                    }
+                    let plan = crate::engine::sql(&ctx, sql).await.unwrap().create_physical_plan().await.unwrap();
+                    let shown = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
+                    assert_eq!(shown.contains("LeftAnti") || shown.contains("RightAnti"), frugal, "{sql}\n{shown}");
+                    let rows = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await.unwrap();
+                    answers.push(datafusion::arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string());
+                }
+                assert_eq!(answers[0], answers[1], "{sql}");
+            }
+        }
+        .await
+    }
+
+    /// A table whose key is a text, or two columns, is read as one whose key is a whole number (ADR-149): each beside the same rows
+    /// keyed so, after each of many changes, in memory and not, in a frugal session and as of an older commit.
+    #[tokio::test]
+    async fn a_key_of_any_kind_is_read_as_a_number_is() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            // (a table, its key's columns, what they are of a number `n`, and which row is asked for)
+            let tables = [
+                ("numbers", "id BIGINT", "{n}", "id = 606"),
+                ("texts", "id VARCHAR", "'the key of the row ' || {n}", "id = 'the key of the row 606'"),
+                ("pairs", "a DATE, b VARCHAR", "DATE '2026-01-01' + ({n} % 40)::INT, 'b' || {n} / 40", "a = DATE '2026-01-07' AND b = 'b15'"),
+                ("times", "t TIMESTAMP, c DECIMAL(20,2)", "TIMESTAMP '2026-01-01 00:00:00' + ({n} % 7) * INTERVAL '1 hour', {n} / 4.0", "t = TIMESTAMP '2026-01-01 04:00:00' AND c = 151.5"),
+            ];
+            for (table, columns, ..) in tables {
+                let key: Vec<_> = columns.split(", ").filter_map(|c| c.split(' ').next()).collect();
+                run(&format!("CREATE TABLE {table} ({columns}, n BIGINT, g BIGINT, x BIGINT, PRIMARY KEY ({}))", key.join(", "))).await;
+            }
+            let steps = [
+                "INSERT INTO {t} SELECT {k}, n, n % 3, n FROM (SELECT value AS n FROM range(6000)) r",
+                "CHECKPOINT",
+                "INSERT OR REPLACE INTO {t} SELECT {k}, n, 7, -n FROM (SELECT value * 2 AS n FROM range(100, 3100)) r",
+                "DELETE FROM {t} WHERE n % 1000 = 6",
+                "CHECKPOINT",
+                "INSERT OR REPLACE INTO {t} SELECT {k}, n, 8, 1 FROM (SELECT value * 3 AS n FROM range(500)) r",
+                "CHECKPOINT",
+                "INSERT OR REPLACE INTO {t} SELECT {k}, n, 9, 2 FROM (SELECT value * 5 AS n FROM range(130)) r",
+                "UPDATE {t} SET x = x + 1 WHERE n BETWEEN 600 AND 620",
+                "DELETE FROM {t} WHERE n % 1000 = 9",
+            ];
+            let mut then = 0;
+            for (i, step) in steps.iter().enumerate() {
+                for (table, _, of, _) in tables {
+                    run(&step.replace("{t}", table).replace("{k}", &of.replace("{n}", "n"))).await;
+                }
+                if i == 6 {
+                    then = app.lake.visible();
+                }
+                for ask in [
+                    "SELECT g, count(*) AS n, sum(x) AS s FROM {t} GROUP BY g ORDER BY g",
+                    "SELECT x, n FROM {t} WHERE x < 5 AND n < 700 ORDER BY n",
+                    "SELECT n, g, x FROM {t} WHERE {one}",
+                    "SELECT count(*) AS n, sum(x) AS s FROM {t} WHERE 60 / x = 60", // (a row that is replaced is never asked: one's x is 0)
+                    "SELECT count(*) AS n, sum(a.x) AS s FROM {t} a JOIN {t} b ON a.n = b.n + 1 WHERE b.g >= 7",
+                    "SELECT g, count(*) AS n, sum(x) AS s FROM {t} AT (VERSION => {then}) GROUP BY g ORDER BY g",
+                ] {
+                    if ask.contains("{then}") && then == 0 || ask.contains("60 / x") && i < 5 {
+                        continue;
+                    }
+                    cold(&app).await;
+                    let mut want = String::new();
+                    for (table, _, _, one) in tables {
+                        let sql = ask.replace("{t}", table).replace("{one}", one).replace("{then}", &then.to_string());
+                        if ask.contains("{then}") {
+                            let rows = run(&sql).await; // (as of an older commit: a door's own work)
+                            if want.is_empty() {
+                                want = rows.clone();
+                            }
+                            assert_eq!(rows, want, "after {step}: {sql}");
+                            continue;
+                        }
+                        for (how, frugal) in [("from files", false), ("again", false), ("frugal", true)] {
+                            if frugal && ask.contains("60 / x") {
+                                continue; // (DataFusion asks a filter of a join's rows before the join: the frugal form may fail on one)
+                            }
+                            let ctx = crate::query::session_for(&app.lake, &sql, "", None, &node.scope).await.unwrap();
+                            if frugal {
+                                crate::query::frugal(&ctx);
+                            }
+                            let plan = crate::engine::sql(&ctx, &sql).await.unwrap().create_physical_plan().await.unwrap();
+                            let shown = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
+                            assert!(frugal || !shown.contains("LeftAnti") && !shown.contains("RightAnti"), "{sql}\n{shown}");
+                            let rows = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await.unwrap_or_else(|e| panic!("after {step}, {how}: {sql}: {e}\n{shown}"));
+                            let rows = datafusion::arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string();
+                            if want.is_empty() {
+                                want = rows.clone();
+                            }
+                            assert_eq!(rows, want, "after {step}, {how}: {sql}\n{shown}");
+                        }
+                    }
+                }
+            }
+        }
+        .await
+    }
+
+    /// A view of more columns than a file keeps ranges of (32) has its markers past them: a file says nothing of them then, and they
+    /// are looked for in it, so a group worked out again or gone is no more what it was.
+    #[tokio::test]
+    async fn a_wide_views_markers_are_found_in_its_files() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            let rows = async |sql: &str| datafusion::arrow::util::pretty::pretty_format_batches(&app.query(sql, Some("0"), &node.scope).await.unwrap()).unwrap().to_string();
+            run("CREATE TABLE t (g BIGINT, x BIGINT)").await;
+            run("INSERT INTO t SELECT value % 500, value FROM range(2000)").await;
+            let wide = |n: i32| format!("SELECT g, count(*) AS n, min(x) AS least, {} FROM t GROUP BY g", (0..n).map(|i| format!("sum(x + {i}) AS s{i}")).collect::<Vec<_>>().join(", "));
+            for n in [22, 29, 40] {
+                run(&format!("CREATE MATERIALIZED VIEW v{n} AS {}", wide(n))).await;
+            }
+            for step in ["CHECKPOINT", "DELETE FROM t WHERE g < 5 OR x < 20", "UPDATE t SET x = -x WHERE g = 77", "CHECKPOINT", "INSERT INTO t VALUES (3, 3), (78, 1)", "CHECKPOINT"] {
+                run(step).await;
+                for n in [22, 29, 40] {
+                    let of = |from: &str| format!("SELECT g, n, least, s0, s{} FROM {from} AS v WHERE g < 100 ORDER BY g", n - 1);
+                    assert_eq!(rows(&of(&format!("v{n}"))).await, rows(&of(&format!("({})", wide(n)))).await, "v{n} after {step}");
+                }
+            }
+        }
+        .await
+    }
+
+    /// A view that groups is read as one scan (`combined`): the rows of the keys that only its biggest generation of files has as they
+    /// are, the others' combined. Each question of it answers as the view's query does over its source, after each of many small
+    /// changes: groups added, touched again, emptied and come back, worked out again (`tops` and `days`, whose tables then hold markers),
+    /// a NULL one too; with files in memory and not, in a frugal session, and where the keys only grow. And once its files are in
+    /// memory, few of its rows are combined.
+    #[tokio::test]
+    async fn a_view_that_groups_combines_only_the_keys_that_came_since() {
+        use datafusion::arrow::util::pretty::pretty_format_batches;
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE t (g BIGINT, d DATE, x BIGINT NOT NULL)").await;
+            run("INSERT INTO t SELECT CASE WHEN value % 997 = 0 THEN NULL ELSE value * 7919 % 4000 END, DATE '2026-01-01' + (value / 80)::INT, value % 100 FROM range(8000)").await;
+            let views = [
+                ("adds", "SELECT g, count(*) AS n, sum(x) AS s, avg(x) AS a, sum(x::DECIMAL(12,2) + 0.5) AS dec FROM t GROUP BY g"),
+                ("tops", "SELECT g, count(*) AS n, sum(x) AS s, min(x) AS a, max(x) AS dec FROM t GROUP BY g"),
+                ("days", "SELECT d AS g, count(*) AS n, sum(x) AS s, sum(g) AS a, count(g) AS dec FROM t GROUP BY d"),
+                // (keys that are no whole number, ADR-149: a text, and two columns, a NULL in either)
+                ("names", "SELECT 'the group ' || g AS g, count(*) AS n, sum(x) AS s, min(x) AS a, max(x) AS dec FROM t GROUP BY 'the group ' || g"),
+                ("pairs", "SELECT g, CASE WHEN x % 3 <> 0 THEN 'x' || (x % 3) END AS h, count(*) AS n, sum(x) AS s, avg(x) AS a, sum(x::DECIMAL(12,2) + 0.5) AS dec FROM t GROUP BY g, CASE WHEN x % 3 <> 0 THEN 'x' || (x % 3) END"),
+            ];
+            for (name, sql) in views {
+                run(&format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await;
+            }
+            let asked = [
+                "SELECT * FROM {v} AS v ORDER BY g NULLS LAST{h}",
+                "SELECT count(*), sum(n), sum(s) FROM {v} AS v",
+                "SELECT s, g FROM {v} AS v WHERE s > 150 ORDER BY s DESC, g NULLS FIRST LIMIT 7",
+                "SELECT dec, a FROM {v} AS v WHERE n < 2 ORDER BY g NULLS LAST{h}",
+                "SELECT n, s FROM {v} AS v WHERE g IS NULL ORDER BY n, s",
+                "SELECT * FROM {v} AS v WHERE g = {k} ORDER BY g{h}",
+                "SELECT count(*), sum(n), sum(s) FROM {v} AS v WHERE g > {k} AND s < 5000",
+                "SELECT count(*), sum(p.s) FROM {v} AS p JOIN {v} AS q ON p.g = q.g WHERE q.s > 90",
+            ];
+            // (the greatest of a JSON's values is by what they are, and not by their text)
+            for sql in ["CREATE TABLE ends (g BIGINT PRIMARY KEY, most JSONB MERGE max, least JSONB MERGE min)", "INSERT INTO ends VALUES (1, '9', '9'), (2, '100', '100')", "CHECKPOINT"] {
+                run(sql).await;
+            }
+            run("INSERT INTO ends VALUES (1, '10', '10'), (2, '20', '20')").await;
+            assert_eq!(run("SELECT most, least FROM ends ORDER BY g").await, "10 9\n100 20");
+            let steps = [
+                "SELECT 1",
+                "INSERT INTO t SELECT value * 7919 % 4200, DATE '2026-04-11' + (value / 100)::INT, -value FROM range(300)",
+                "INSERT INTO t VALUES (NULL, NULL, 1000), (5, DATE '2026-01-01', 7), (50000, DATE '2027-01-01', 9)",
+                "CHECKPOINT",
+                "one place",
+                "DELETE FROM t WHERE g BETWEEN 100 AND 130 OR g IS NULL",
+                "INSERT INTO t SELECT value, DATE '2027-01-02', 3 FROM range(90, 110)",
+                "CHECKPOINT",
+                "UPDATE t SET g = NULL WHERE g = 19",
+                "DELETE FROM t WHERE d < DATE '2026-01-03'",
+                "CHECKPOINT",
+                "UPDATE t SET x = x + 1, g = g + 1 WHERE g < 40",
+                "INSERT INTO t VALUES (105, DATE '2027-01-01', -9), (NULL, DATE '2026-04-11', 2)",
+            ];
+            let plan = async |sql: &str, frugal: bool| {
+                let ctx = crate::query::session_for(&app.lake, sql, "", None, &node.scope).await.unwrap();
+                if frugal {
+                    crate::query::frugal(&ctx);
+                }
+                (crate::engine::sql(&ctx, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")).create_physical_plan().await.unwrap_or_else(|e| panic!("{sql}: {e:#}")), ctx)
+            };
+            let answer = async |sql: &str, frugal: bool| {
+                let (plan, ctx) = plan(sql, frugal).await;
+                let shown = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
+                let rows = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}\n{shown}"));
+                pretty_format_batches(&rows).unwrap().to_string()
+            };
+            let files = async |name: &str| {
+                let m = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.unwrap().unwrap();
+                m.files.iter().map(|f| (f.ord, f.since, f.rows)).collect::<Vec<_>>()
+            };
+            for step in steps {
+                if step == "one place" {
+                    // (as a view's filling and the first fold beside it can have: `newest::Newest::of`)
+                    for (name, _) in views {
+                        let mut m: crate::store::TableMeta = app.lake.cat.get(&crate::store::table_key(name)).await.unwrap().unwrap();
+                        assert!(m.files.len() > 1, "{name}: {:?}", files(name).await);
+                        let last = m.files.iter().map(|f| f.ord).max().unwrap();
+                        m.files.iter_mut().for_each(|f| f.ord = last);
+                        app.lake.cat.commit(vec![(crate::store::table_key(name), crate::store::json(&m))], &[]).await.unwrap();
+                    }
+                } else {
+                    run(step).await;
+                }
+                for ask in asked {
+                    let of = |name: &str, view: &str| {
+                        let k = match name { "days" => "DATE '2026-01-04'", "names" => "'the group 105'", _ => "105" };
+                        ask.replace("{v}", view).replace("{k}", k).replace("{h}", if name == "pairs" { ", h NULLS LAST" } else { "" })
+                    };
+                    let mut wants = vec![];
+                    for (name, sql) in views {
+                        wants.push(answer(&of(name, &format!("({sql})")), false).await);
+                    }
+                    cold(&app).await;
+                    for ((name, _), want) in views.iter().zip(&wants) {
+                        let ask = of(name, name);
+                        for (how, frugal) in [("from files", false), ("again", false), ("frugal", true)] {
+                            let got = answer(&ask, frugal).await;
+                            let apart: Vec<_> = got.lines().zip(want.lines()).filter(|(got, want)| got != want).take(3).collect();
+                            assert!(got == *want, "after {step}, {how}: {ask}\n{apart:#?}\nfiles {:?}", files(name).await);
+                        }
+                    }
+                }
+            }
+            // (the loads these reads begin are done)
+            for (name, _) in views {
+                let _ = answer(&format!("SELECT sum(s) FROM {name}"), false).await;
+            }
+            for _ in 0..2000 {
+                if crate::hot::of(&app.lake).usage().2 > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }
+            let told = async |sql: &str| datafusion::physical_plan::displayable(plan(sql, false).await.0.as_ref()).indent(false).to_string();
+            for (name, marked, apart) in [("adds", false, true), ("tops", true, true), ("days", true, false), ("names", true, true), ("pairs", false, true)] { // (`days` has few rows)
+                assert_eq!(app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.unwrap().unwrap().resets, marked, "{name}");
+                let shown = told(&format!("SELECT sum(s) FROM {name}")).await;
+                assert!(shown.contains("newer=") == apart && shown.contains("shared=") == apart && shown.contains("past its markers") == marked, "{name}: {shown}");
+            }
+            // (one group's few rows are filtered and then combined, whichever batches they are in; most groups' are told apart as all are)
+            let one = told("SELECT s FROM adds WHERE g = 105").await;
+            assert!(!one.contains("newer=") && one.rfind("FilterExec") > one.rfind("AggregateExec"), "{one}");
+            let most = told("SELECT s FROM adds WHERE g > 105").await;
+            assert!(most.contains("newer="), "{most}");
         }
         .await
     }

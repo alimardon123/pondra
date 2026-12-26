@@ -8,12 +8,14 @@
 //! A median holds every value of its group, which a spill can't help. `MiddleRows` answers a GROUP BY over medians
 //! from a sort instead: each group's values numbered in order, the one or two in the middle kept. A hash join holds its
 //! build side, which can't spill: over one partition, where DataFusion's planner makes every join a hash join,
-//! `SpillingJoins` makes it a sort-merge join, as the planner does over more.
+//! `SpillingJoins` makes it a sort-merge join, as the planner does over more. A keyed table's scan holds the keys of its newer
+//! files; `KeyedByJoin` reads them by a join again.
 use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::config::{ConfigExtension, ConfigOptions};
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{extensions_options, Column, DFSchema, NullEquality, Result};
+use datafusion::error::DataFusionError;
 use datafusion::functions_aggregate::expr_fn::count;
 use datafusion::functions_aggregate::sum::sum_udaf;
 use datafusion::functions_window::expr_fn::row_number;
@@ -80,6 +82,38 @@ impl PhysicalOptimizerRule for SpillingJoins {
     fn name(&self) -> &str { "spilling_joins" }
 
     fn schema_check(&self) -> bool { true }
+}
+
+/// A keyed table's scan (`newest`) in a frugal session, as the join of its files that says the same: what is left out goes by keys the
+/// scan holds in memory, and a join of them goes to disk. It runs first, before a filter or a column is asked of the scan.
+#[derive(Debug)]
+pub struct KeyedByJoin;
+
+impl OptimizerRule for KeyedByJoin {
+    fn name(&self) -> &str { "pondra_keyed_by_join" }
+
+    fn apply_order(&self) -> Option<ApplyOrder> { Some(ApplyOrder::BottomUp) }
+
+    fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+        let LogicalPlan::TableScan(scan) = &plan else { return Ok(Transformed::no(plan)) };
+        if !is_on(&config.options()) {
+            return Ok(Transformed::no(plan));
+        }
+        let source = datafusion::datasource::source_as_provider(&scan.source)?;
+        let rows = match (source.downcast_ref::<crate::newest::Newest>(), source.downcast_ref::<crate::combined::Combined>()) {
+            (Some(rows), _) => rows.by_join(),
+            (_, Some(rows)) => rows.by_query(),
+            _ => Ok(None),
+        };
+        let Some(rows) = rows.map_err(|e| DataFusionError::External(e.into()))? else { return Ok(Transformed::no(plan)) };
+        let from = rows.schema().clone();
+        let columns = scan.projected_schema.iter().map(|(q, f)| {
+            let (of, _) = from.qualified_field_with_unqualified_name(f.name())?;
+            Ok(Expr::Column(Column::new(of.cloned(), f.name())).alias_qualified(q.cloned(), f.name()))
+        });
+        let new = LogicalPlanBuilder::from(rows).project(columns.collect::<Result<Vec<_>>>()?)?.build()?;
+        Ok(if same_fields(&new, &plan) { Transformed::yes(new) } else { Transformed::no(plan) })
+    }
 }
 
 /// The aggregates a window can be answered with as a GROUP BY. Each gives every row of a partition the same answer,

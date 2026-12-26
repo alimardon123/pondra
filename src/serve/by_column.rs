@@ -282,7 +282,7 @@ impl Part {
     fn batch(&self, b: usize, n: usize) -> Unread {
         match &self.rows {
             Rows::File(held) => held.batch(&(0..n).collect::<Vec<_>>(), b),
-            Rows::Log(rows) => Unread { cells: rows.columns()[..n].iter().map(|a| Cell::from(a.clone())).collect(), rows: rows.num_rows() },
+            Rows::Log(rows) => Unread::of(rows.columns()[..n].iter().map(|a| Cell::from(a.clone())).collect(), rows.num_rows()),
         }
     }
 

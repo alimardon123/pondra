@@ -315,6 +315,7 @@ pub struct Tail {
     bounds: Vec<Lazy>, // (one a batch of `rows`, in their order)
     ranges: Arc<Ranges>, // (its columns', over all of `rows`)
     ends: Vec<(u64, usize)>, // each segment with rows of the table, and the rows up to its end
+    replaced: Arc<crate::newest::Replaced>, // (of a keyed table's: which rows a later one of their key replaced, once asked)
     /// The rows of a tail read by column (`only`) that fill a batch or more, held small (`hot::Piece`), oldest first.
     pieces: Vec<Span>,
     bytes: usize,
@@ -356,6 +357,11 @@ impl Tail {
         out.into_iter().unzip()
     }
 
+    /// Of its first `upto` rows, which are the newest of their `key`, some columns' places, and their keys (`newest::Replaced`).
+    pub(crate) fn newest(&self, key: &[usize], upto: usize) -> Result<(datafusion::arrow::buffer::BooleanBuffer, crate::left_out::KeySet)> {
+        self.replaced.newest(&self.rows, self.ends.last().map_or(0, |e| e.1), key, upto)
+    }
+
     /// Column `i`'s least and greatest value in its rows (`log_rows::Ranges`).
     pub(crate) fn range(&self, i: usize) -> Option<(datafusion::common::ScalarValue, datafusion::common::ScalarValue)> { self.ranges.of(i, &self.rows, &self.bounds) }
 
@@ -394,6 +400,7 @@ impl Tail {
             }
         }
         self.bytes += new.iter().map(|b| b.get_array_memory_size()).sum::<usize>();
+        self.bytes += if self.of.1.0 { new.iter().map(|b| b.num_rows()).sum::<usize>() * crate::newest::Replaced::BYTES } else { 0 };
         let mut same = self.rows.len(); // (batches kept as they are, with their bounds)
         self.rows.extend(new);
         // The small batches at the end become one once they would fill it, or are many: a query a segment copies nothing, and
@@ -842,10 +849,16 @@ async fn sources_body(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Tabl
         let df = read_files(lake, ctx, meta.files.iter().collect(), meta, &schema).await?;
         files.push(if keyed { df.with_column("_ord", lit(0u64))? } else { df });
     }
-    let (form, _, sys) = log_form(meta)?; // (`sys`: `sys::with_sys`; the table's own schema, so every batch agrees)
-    let Some((batches, _, tail)) = tail_bounded(lake, name, meta.tiered, upto, keyed, sys, &form, None).await? else { return Ok((None, files)) };
+    let Some((batches, _, tail)) = whole_log(lake, name, meta, upto).await? else { return Ok((None, files)) };
     debug_assert!(tail.pieces.is_empty(), "a whole read of the log has no pieces (`only` is not set)");
     Ok((Some(ctx.read_table(Arc::new(LogRows { schema: batches[0].schema(), batches, tail, known: known_in(ctx) }))?), files))
+}
+
+/// A table's rows in the log past its files, up to segment `upto`, in all of its columns, a keyed table's with `_ord`
+/// (`tail_bounded`); None: there are none. (Its own schema, so every batch agrees; with the system columns where `meta` has them.)
+pub(crate) async fn whole_log(lake: &Lake, name: &str, meta: &TableMeta, upto: Option<u64>) -> Result<Option<(Vec<RecordBatch>, Vec<Option<Lazy>>, Arc<Tail>)>> {
+    let (form, keyed, sys) = log_form(meta)?;
+    tail_bounded(lake, name, meta.tiered, upto, keyed, sys, &form, None).await
 }
 
 /// Parquet files as one read: through the hot columns (`hot.rs`) when they're on, which read a
@@ -865,7 +878,7 @@ async fn read_files(lake: &Lake, ctx: &SessionContext, files: Vec<&DataFile>, me
 /// What the catalog knows of the columns of the table whose read `ctx` plans (`Pruned::planned`), by name.
 fn known_in(ctx: &SessionContext) -> Arc<std::collections::HashMap<String, crate::hot::Known>> { ctx.state_ref().read().config().get_extension().unwrap_or_default() }
 
-fn hot_files(lake: &Lake, files: Vec<DataFile>, meta: &TableMeta, schema: &SchemaRef, known: Arc<std::collections::HashMap<String, crate::hot::Known>>, cuts: Option<Arc<crate::scan::Ranges>>, log: Vec<crate::hot::Piece>) -> crate::hot::HotFiles {
+pub(crate) fn hot_files(lake: &Lake, files: Vec<DataFile>, meta: &TableMeta, schema: &SchemaRef, known: Arc<std::collections::HashMap<String, crate::hot::Known>>, cuts: Option<Arc<crate::scan::Ranges>>, log: Vec<crate::hot::Piece>) -> crate::hot::HotFiles {
     let meta = { let mut t = TableMeta::with_list(meta.list().clone()); t.key = meta.key.clone(); t }; // (what reading a file takes of its table)
     crate::hot::HotFiles { lake: lake.arc(), files, schema: schema.clone(), meta, known, cuts, log }
 }
@@ -905,13 +918,16 @@ async fn plain_scan(lake: &Lake, state: &dyn datafusion::catalog::Session, name:
 /// reads of a table's newest commits then skip the batches outside its keys and versions whether or not a tiering round
 /// has filed them first (J8 P8, keys at SF1: a by-key run's key-range read took 1,951,296 rows of the tail where the same
 /// read of files took 1,353,280). A column's bounds are worked out on the first scan that asks for them, and kept.
-fn kept_by_bounds(tail: Vec<RecordBatch>, bounds: &[Option<Lazy>], filters: &[Expr], schema: &SchemaRef) -> Vec<RecordBatch> {
-    let asks = filters.iter().any(|f| f.column_refs().iter().any(|c| schema.field_with_name(&c.name).is_ok_and(|field| crate::scan::has_bounds(field.data_type()))));
-    if tail.is_empty() || !asks {
-        return tail;
-    }
-    let keep = crate::scan::may_match(&TailBounds { batches: &tail, bounds, schema }, filters, schema);
+pub(crate) fn kept_by_bounds(tail: Vec<RecordBatch>, bounds: &[Option<Lazy>], filters: &[Expr], schema: &SchemaRef) -> Vec<RecordBatch> {
+    let Some(keep) = held_by_bounds(&tail, bounds, filters, schema) else { return tail };
     tail.into_iter().zip(keep).filter(|(_, k)| *k).map(|(b, _)| b).collect()
+}
+
+/// Which of them those are; None: all, by filters that ask for no column with bounds. (`tail` as the log has it, every column and
+/// row of a batch, as its bounds are kept for all who read the log.)
+pub(crate) fn held_by_bounds(tail: &[RecordBatch], bounds: &[Option<Lazy>], filters: &[Expr], schema: &SchemaRef) -> Option<Vec<bool>> {
+    let asks = filters.iter().any(|f| f.column_refs().iter().any(|c| schema.field_with_name(&c.name).is_ok_and(|field| crate::scan::has_bounds(field.data_type()))));
+    (asks && !tail.is_empty()).then(|| crate::scan::may_match(&TailBounds { batches: tail, bounds, schema }, filters, schema))
 }
 
 /// A log tail's batches as the containers `scan::may_match` decides over: each column's least or greatest value in each
@@ -1009,7 +1025,12 @@ fn empty(ctx: &SessionContext, meta: &TableMeta) -> Result<DataFrame> {
 /// rows whose key no newer source has — an anti-join against the newer keys, which are usually
 /// few (the log tail and recent files) — and only the log tail is deduplicated itself. A table
 /// that is one compacted file reads as that file.
-async fn upsert_view(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
+/// `facts`: its version's, where it is read as one scan (`newest::reads`).
+async fn upsert_view(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, facts: Option<Arc<Facts>>, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
+    if let Some(facts) = facts {
+        let rows = crate::newest::Newest::of(lake, name, meta, facts, upto).await?;
+        return Ok(live_frame(meta, ctx.read_table(Arc::new(rows))?)?.into_view());
+    }
     let (tail, files) = sources(lake, ctx, name, meta, upto, scope).await?;
     match newest_rows(lake, meta, tail, files).await? {
         Some(rows) => Ok(rows.into_view()),
@@ -1040,14 +1061,16 @@ pub(crate) async fn newest_rows(lake: &Lake, meta: &TableMeta, tail: Option<Data
 /// the merge for a fifth of their CPU: l1-wip/upsert-cost-1130.md). A filter on the key reaches every scan, through the
 /// join and the grouping. Built with DataFusion's frames, so a read plans no SQL text (12-14 upsert profile: planning it
 /// was 7% of a keyed upsert).
-fn newest_frame(meta: &TableMeta, parts: Vec<DataFrame>) -> Result<DataFrame> {
+fn newest_frame(meta: &TableMeta, parts: Vec<DataFrame>) -> Result<DataFrame> { live_frame(meta, newest_of(meta, parts)?) }
+
+/// The same, deleted rows too.
+pub(crate) fn newest_of(meta: &TableMeta, parts: Vec<DataFrame>) -> Result<DataFrame> {
     use datafusion::common::{Column, JoinType, TableReference};
     use datafusion::functions_aggregate::expr_fn::min;
     let cols = || meta.columns().map(|(c, _)| ident(c)).collect::<Vec<Expr>>();
     let n = parts.len();
     if n == 1 {
-        let only = parts.into_iter().next().expect("one part").select(cols())?;
-        return live_frame(meta, only);
+        return Ok(parts.into_iter().next().expect("one part").select(cols())?);
     }
     const PLACE: &str = "__part";
     let tagged = |what: &dyn Fn() -> Vec<Expr>, parts: &[DataFrame]| -> Result<DataFrame> {
@@ -1062,8 +1085,7 @@ fn newest_frame(meta: &TableMeta, parts: Vec<DataFrame>) -> Result<DataFrame> {
     let named = Expr::Column(Column::from_name(least.schema_name().to_string())).alias(PLACE);
     let newest = tagged(&keys, &parts[..n - 1])?.aggregate(keys(), vec![least])?.select(keys().into_iter().chain([named]).collect::<Vec<_>>())?.alias("n")?;
     let on: Vec<Expr> = meta.key.iter().map(|k| of("s", k).eq(of("n", k))).chain([of("n", PLACE).lt(of("s", PLACE))]).collect();
-    let kept = rows.join_on(newest, JoinType::LeftAnti, on)?.select(meta.columns().map(|(c, _)| of("s", c)).collect::<Vec<_>>())?;
-    live_frame(meta, kept)
+    Ok(rows.join_on(newest, JoinType::LeftAnti, on)?.select(meta.columns().map(|(c, _)| of("s", c)).collect::<Vec<_>>())?)
 }
 
 /// `live`'s filter on a frame (its condition parsed as SQL, so "live" keeps one definition).
@@ -1456,7 +1478,7 @@ pub async fn table_view(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Ar
             (&resolved, false) // (I9b: no system columns, no log)
         }
     };
-    let facts = match meta.key.is_empty() {
+    let facts = match meta.key.is_empty() || crate::newest::reads(lake, meta) {
         true => Some(facts(lake, meta, sys).await?), // (kept for every query that plans this version of the table)
         false => None,
     };
@@ -1481,14 +1503,14 @@ pub async fn aside_view(lake: &Lake, name: &str, meta: &Arc<TableMeta>, deleted:
 }
 
 pub async fn table_view_once(lake: &Lake, ctx: &SessionContext, name: &str, meta: Arc<TableMeta>, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
-    let facts = match meta.key.is_empty() {
+    let facts = match meta.key.is_empty() || crate::newest::reads(lake, &meta) {
         true => Some(Arc::new(facts_once(lake, &meta, false).await?)),
         false => None,
     };
     view(lake, ctx, name, &meta, false, facts, upto, scope).await
 }
 
-/// A table's view, over its facts (an append table's; none for a keyed one).
+/// A table's view, over its facts (an append table's, or those of a keyed one read as one scan).
 /// (Boxed where it is made, step 16: one copy of its body in the program, not one in each codegen unit that awaits it.)
 fn view<'a>(lake: &'a Lake, ctx: &'a SessionContext, name: &'a str, meta: &'a Arc<TableMeta>, sys: bool, facts: Option<Arc<Facts>>, upto: Option<u64>, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<Arc<dyn TableProvider>>> {
     Box::pin(view_body(lake, ctx, name, meta, sys, facts, upto, scope))
@@ -1501,7 +1523,15 @@ async fn view_body(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<Tab
         false => meta.clone(),
     };
     if !meta.key.is_empty() && meta.merge.is_empty() && meta.order.is_none() {
-        return upsert_view(lake, ctx, name, &meta, upto, scope).await; // (by event time: every source's rows grouped by key, below)
+        return upsert_view(lake, ctx, name, &meta, facts, upto, scope).await; // (by event time: every source's rows grouped by key, below)
+    }
+    if let Some(facts) = facts.clone().filter(|_| !meta.merge.is_empty()) {
+        let (aux, rows) = (lake.session(), crate::newest::Newest::of(lake, name, &meta.reading(), facts, upto).await?);
+        let current = live_frame(&meta, aux.read_table(Arc::new(crate::combined::Combined::of(rows, &aux)?))?)?;
+        return match &meta.finish {
+            None => Ok(current.into_view()),
+            Some(f) => crate::finish::finished(&aux, current, f).await,
+        };
     }
     if let Some(facts) = facts {
         let logged = mostly_logged(lake, name, &meta, &facts, upto).await?;
@@ -1629,7 +1659,7 @@ impl crate::ledger::Charged for FactsKept {
     fn gives_back(&self) -> bool { true }
 }
 
-/// An append table version's `Facts` as its queries plan it, kept per version of its entry (`FactsMemo`) in its lake's
+/// A table version's `Facts` as its queries plan it, kept per version of its entry (`FactsMemo`) in its lake's
 /// state: a table that has not changed is planned from the same facts by every query.
 pub async fn facts(lake: &Lake, meta: &Arc<TableMeta>, sys: bool) -> Result<Arc<Facts>> {
     let kept = lake.state::<FactsKept>().ok();

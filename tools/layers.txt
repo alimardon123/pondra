@@ -240,6 +240,8 @@ stamp_text engine
 json_rows engine
 keys_below engine
 kept_keys engine
+left_out engine
+row_keys engine
 keys_first engine
 best_pages engine
 same_names engine
@@ -261,6 +263,8 @@ late_rows engine
 layout engine
 learned engine
 log_rows engine
+newest engine
+combined engine
 links engine
 lineage engine
 column_lineage engine
@@ -370,6 +374,7 @@ tasks engine
 temp engine
 tier engine
 bound engine
+by_days engine
 by_key engine
 time_steps engine
 top engine

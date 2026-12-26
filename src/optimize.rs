@@ -166,9 +166,12 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     rules.insert(0, Arc::new(crate::frugal::WholePartition));
     #[cfg(feature = "lake")] // (a node's only, as WholePartition is)
     rules.insert(0, Arc::new(crate::frugal::MiddleRows));
+    #[cfg(feature = "lake")] // (before both, which look at what is read; a node's only)
+    rules.insert(0, Arc::new(crate::frugal::KeyedByJoin));
     let pushed = rules.iter().position(|r| r.name() == "push_down_filter").unwrap_or(0);
     rules.insert(pushed, Arc::new(ValuesRight)); // (just before: the filter pushdown merges one column's comparisons)
     let simplified = rules.iter().position(|r| r.name() == "simplify_expressions").unwrap_or(0);
+    rules.insert(simplified + 1, Arc::new(crate::by_days::ByDays)); // (just after, once it has folded the days: the pushdown sees a range of a column)
     rules.insert(simplified, Arc::new(DecimalIdentities)); // (just before: the simplifier's `x * 0` and `x % 1` of a DECIMAL)
     rules.insert(simplified, Arc::new(crate::checked::Constants)); // (before the simplifier folds a constant's overflow wrapped)
     let shared = rules.iter().position(|r| r.name() == "common_sub_expression_eliminate").unwrap_or(0);
@@ -2320,6 +2323,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(post, looked(Arc::new(crate::reuse::Reuse))); // (before the joins' dynamic filters come down, which a held copy takes none of: `reuse::keyed`)
     rules.push(looked(Arc::new(crate::kept_keys::KeysInScan::default()))); // (last: nothing after it moves a join or a scan)
     rules.push(looked(Arc::new(crate::keys_first::KeysFirst::default()))); // (as it, and for scans of files: the filters are in them)
+    rules.push(looked(Arc::new(crate::left_out::LeavesOut::default()))); // (after both, which look for a join's scans as they are)
     rules.push(looked(Arc::new(crate::best_pages::BestPages))); // (after it: a scan it reads another way is left as it is)
     rules.push(looked(Arc::new(crate::reuse::Onces))); // (last of all: a WITH query held for its uses is no other rule's to change)
     rules
@@ -2475,7 +2479,7 @@ fn input_share(input: &Arc<dyn ExecutionPlan>, conds: &[Cond<usize>]) -> Result<
         let stats = StatisticsContext::new().compute(part.as_ref(), &StatisticsArgs::new())?;
         counted.push((stats.num_rows.get_value().map_or(0.0, |&n| n as f64), share(stats.as_ref(), conds)));
     }
-    if counted.iter().all(|&(_, share)| share == blind) {
+    if blind < 1.0 && counted.iter().all(|&(_, share)| share == blind) {
         return Ok(None);
     }
     let rows: f64 = counted.iter().map(|&(n, _)| n).sum();
@@ -2520,6 +2524,7 @@ fn physical_cond(e: &Arc<dyn PhysicalExpr>) -> Cond<usize> {
     fn value(e: &Arc<dyn PhysicalExpr>) -> Option<&datafusion::common::ScalarValue> {
         e.downcast_ref::<Literal>().map(|l| l.value())
     }
+    let is_mark = |e: &Arc<dyn PhysicalExpr>| e.downcast_ref::<PhysicalColumn>().is_some_and(|c| c.name() == DELETED);
     if let Some(b) = e.downcast_ref::<BinaryExpr>() {
         if *b.op() == Operator::Or {
             return Cond::Any(datafusion::physical_expr::utils::split_disjunction(e).into_iter().map(conds).collect());
@@ -2535,6 +2540,7 @@ fn physical_cond(e: &Arc<dyn PhysicalExpr>) -> Cond<usize> {
         return match op {
             Operator::Eq => Cond::Equal(c),
             Operator::NotEq => Cond::Not(vec![Cond::Equal(c)]),
+            Operator::IsDistinctFrom if is_mark(b.left()) => Cond::kept(),
             op => number(v).and_then(|v| bounds(op, v)).map_or(Cond::Other, |(lo, hi)| Cond::Bound(c, lo, hi)),
         };
     }
@@ -3752,6 +3758,16 @@ enum Cond<K> {
     Other,
 }
 
+/// The mark of a keyed table's deleted row, which each read of the table leaves out (`_deleted IS NOT TRUE`).
+const DELETED: &str = "_deleted";
+
+impl<K> Cond<K> {
+    /// A condition nearly every row meets, as a keyed table's rows aren't deleted ones (`DELETED`): a merge takes those out for
+    /// good. Counted as a condition nothing is known of, it made a table of 4 M rows one of 800,000, beside which another was the
+    /// side to build a join's hash table on.
+    fn kept() -> Cond<K> { Cond::Any(vec![vec![]]) }
+}
+
 /// What an estimate knows of a filter's input: its rows, and each column's distinct values and
 /// least and greatest value (as numbers: `number`).
 trait Facts<K> {
@@ -3816,6 +3832,17 @@ fn kept(s: &Size, conds: &[&Expr]) -> f64 {
     share(s, &conds.iter().map(|e| cond(e)).collect::<Vec<_>>())
 }
 
+/// About the share of a table's rows that `filters` keep, by what `stats` know of its columns, those of `schema`.
+pub(crate) fn filters_keep(filters: &[Expr], schema: &datafusion::arrow::datatypes::Schema, stats: &datafusion::common::Statistics) -> f64 {
+    struct Named<'a>(&'a datafusion::arrow::datatypes::Schema, &'a datafusion::common::Statistics);
+    impl Facts<String> for Named<'_> {
+        fn rows(&self) -> u64 { Facts::<usize>::rows(self.1) }
+        fn distinct(&self, k: &String) -> Option<u64> { self.1.distinct(&self.0.index_of(k).ok()?) }
+        fn span(&self, k: &String) -> Option<(f64, f64)> { self.1.span(&self.0.index_of(k).ok()?) }
+    }
+    share(&Named(schema, stats), &filters.iter().flat_map(split_conjunction).map(cond).collect::<Vec<_>>())
+}
+
 /// A logical plan's condition as the estimates count it.
 fn cond(e: &Expr) -> Cond<String> {
     fn literal(e: &Expr) -> Option<f64> {
@@ -3839,6 +3866,7 @@ fn cond(e: &Expr) -> Cond<String> {
             (Some(c), Some(lo), Some(hi)) => Cond::Not(vec![Cond::Bound(c, lo, hi)]),
             _ => Cond::Other,
         },
+        Expr::IsNotTrue(e) if column(e).is_some_and(|c| c == DELETED) => Cond::kept(),
         Expr::BinaryExpr(b) if b.op == Operator::Or => Cond::Any(split_binary(e, Operator::Or).into_iter().map(all).collect()),
         Expr::BinaryExpr(b) => {
             let is_value = |e: &Expr| matches!(e, Expr::Literal(..));
@@ -4122,6 +4150,7 @@ mod tests {
         assert!((month * 73_049.0 - 30.0).abs() < 1.0, "{month}");
         assert!((kept(&dates, &[&col("d_year").eq(lit(1999))]) - 1.0 / 201.0).abs() < 1e-12);
         assert_eq!(kept(&dates, &[&col("d_year").is_not_null()]), 0.3);
+        assert_eq!(kept(&dates, &[&col(DELETED).is_not_true()]), 1.0); // (a keyed table's rows aren't deleted ones)
     }
 
     /// An OR keeps what either side keeps, a NOT what its side leaves, and a name is a value too.

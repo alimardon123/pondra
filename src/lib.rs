@@ -213,6 +213,7 @@ mod bound; // (a statement's parameters put into its plan)
 mod undecided; // (an AND's and an OR's parts, each worked out on the rows the others leave)
 mod optimize;
 mod or_ranges;
+mod by_days; // (a filter on a moment's date asked of the moment: a range of a column)
 mod shown;
 mod in_turn;
 mod unread;
@@ -241,6 +242,8 @@ mod keys_once; // (the side of a semi join hands each key on about once)
 mod keys_below;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (as `narrow`: the scan it asks is the lake's)
 mod kept_keys;
+mod left_out;
+mod row_keys;
 mod keys_first;
 mod best_pages;
 mod same_names;
@@ -338,6 +341,8 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod layout;
 #[cfg(feature = "lake")] mod learned;
 #[cfg(feature = "lake")] mod log_rows;
+#[cfg(feature = "lake")] mod newest;
+#[cfg(feature = "lake")] mod combined;
 #[cfg(feature = "lake")] mod usage; // (`pondra.usage`: each table's and view's statements from the history, step 12)
 #[cfg(feature = "lake")] mod read_by; // (who read a column lately: Q4, a protected database's DROP or RENAME COLUMN waits for them, step 12)
 #[cfg(feature = "lake")] mod table_metrics; // (`pondra.table_metrics`: each table's versions as its files tell them, step 12)
