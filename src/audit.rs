@@ -232,6 +232,9 @@ fn called<F: Future>(reading: crate::readings::Reading, f: F) -> impl Future<Out
 /// Inside a client statement, a statement of its own begins: the call's reading goes (`Call`). False outside one.
 fn round() -> bool { INSIDE.try_with(|c| drop(c.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take())).is_ok() }
 
+/// Is this inside a client statement, which has its turn (`users::Quota`) already?
+pub(crate) fn inside() -> bool { INSIDE.try_with(|_| ()).is_ok() }
+
 tokio::task_local! {
     static STOP: Arc<AtomicBool>; // (a statement's stop flag: set when the statement is dropped before its work ends)
 }

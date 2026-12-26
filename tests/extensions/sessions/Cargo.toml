@@ -1,0 +1,22 @@
+# A Pondra extension with jobs (P3), written with the kit (`extensions/kit`): `sweep` every hour and `idle` every day, the
+# fixture of `src/extension.rs`'s job tests. Built to tests/fixtures/extensions/chores-0.1.wasm by tools/extension_fixture.sh.
+[package]
+name = "sessions"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pondra-extension = { path = "../../../extensions/kit" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[workspace]

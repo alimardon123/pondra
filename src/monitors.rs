@@ -305,7 +305,7 @@ async fn marks(lake: &Lake) -> Result<Marks> {
     let Some(meta) = lake.cat.meta(&table_key(TABLE)).await? else { return Ok(Marks::default()) };
     let node = crate::auth::Principal::node().scope; // (the node's own records)
     let ctx = crate::query::session_for(lake, "", "", None, &node).await?;
-    ctx.register_table("__kept", crate::query::named(&ctx, crate::query::table_view(lake, &ctx, TABLE, &meta, false, None, &node).await?, &meta, false)?)?;
+    ctx.register_table("__kept", crate::query::named(crate::query::table_view(lake, &ctx, TABLE, &meta, false, None, &node).await?, &meta, false)?)?;
     let mut marks = Marks::default();
     // (a failed count's row, with its `note`, is no count: the sweep tries it again. A monitors table from before the
     // column holds no such row)
