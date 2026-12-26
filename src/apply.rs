@@ -32,7 +32,7 @@ use crate::routines::Who;
 use crate::app::App;
 use crate::branch::{Identity, IDENTITY}; // (what a database is: `branch` keeps it, as a clone makes it)
 use crate::envs::{Toml, BRANCH};
-use crate::applies::{bind, kept_key, last_finished, migration_key, plan_file, ran, records, spent, split_key, Kept, Ran, Record, Shape, LOCK}; // (an apply's record, as the lake keeps it)
+use crate::applies::{bind, kept_key, last_finished, migration_key, plan_file, ran, records, spent, split_key, Kept, Passed, Ran, Record, Shape, LOCK}; // (an apply's record, as the lake keeps it)
 use crate::store::{json, Lake, TableMeta};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::tokenizer::Token;
@@ -216,6 +216,9 @@ pub(crate) struct Project {
     protect: bool, // (the chosen environment's `protected`: the apply protects the database)
     approval: bool, // (the chosen environment's `approval`: the apply turns the approval on, as `protected` is)
     pub(crate) asked: String, // (what was asked, in full: `asked`, the plan's id is made of it)
+    pub(crate) files: String, // (the files' hash: `files_hash`, what a release path compares)
+    pub(crate) release: Option<Vec<String>>, // (the stages `[project] release` names, in order)
+    pub(crate) databases: BTreeMap<String, String>, // (each declared environment's database, by its name: `envs::database_of`)
 }
 
 impl Project {
@@ -249,6 +252,23 @@ pub(crate) fn later_object(path: &str) -> Option<&'static str> {
 pub(crate) fn asked(ask: &Ask) -> Result<String> {
     let secrets: BTreeMap<&String, String> = ask.secrets.iter().map(|(n, v)| (n, crate::users::sha256(v))).collect();
     Ok(crate::users::sha256(&serde_json::to_string(&(&ask.files, &ask.env, ask.prune, secrets))?))
+}
+
+/// The hash of the files a project is made of (ADR-136): sha256 over each file `project` reads, sorted by path, each as the line
+/// `path<TAB>sha256` with its text's `\r\n` read as `\n`. Those files: pondra.toml, objects/*.sql, and the .sql files directly in
+/// migrations/, seeds/ and tests/. Another file (a query beside them that `CALL apply` finds) is not in it. A secret's value
+/// is not seen here: a `$name`'s value that changes is not a change of the files.
+pub(crate) fn files_hash(files: &BTreeMap<String, String>) -> String {
+    let mut lines = String::new();
+    for (path, text) in files.iter().filter(|(p, _)| reads(p)) {
+        lines.push_str(&format!("{path}\t{}\n", crate::users::sha256(&text.replace("\r\n", "\n"))));
+    }
+    crate::users::sha256(&lines)
+}
+
+/// Whether `project` reads the file at `path` (the rule `files_hash` takes its files by).
+fn reads(path: &str) -> bool {
+    path == "pondra.toml" || (path.starts_with("objects/") && path.ends_with(".sql")) || ["migrations/", "seeds/", "tests/"].iter().any(|dir| path.strip_prefix(dir).is_some_and(|f| f.ends_with(".sql") && !f.contains('/')))
 }
 
 pub(crate) fn project(ask: &Ask) -> Result<Project> {
@@ -304,7 +324,8 @@ pub(crate) fn project(ask: &Ask) -> Result<Project> {
     let approval = env.is_some_and(|e| e.approval);
     let mut migrations = of("migrations/");
     migrations.sort_by_cached_key(|(f, _)| order_key(f)); // (the order they run in, and "sorts before" is judged by: `order_key`)
-    Ok(Project { name: toml.project.name, objects: ordered(objects), migrations, seeds: of("seeds/"), tests: of("tests/"), values, protect, approval, asked })
+    let databases = toml.env.keys().map(|e| (e.clone(), crate::envs::database_of(&toml, e))).collect();
+    Ok(Project { name: toml.project.name, objects: ordered(objects), migrations, seeds: of("seeds/"), tests: of("tests/"), values, protect, approval, asked, files: files_hash(&ask.files), release: toml.project.release, databases })
 }
 
 fn first_line(sql: &str) -> String { sql.trim().lines().next().unwrap_or_default().chars().take(80).collect() }
@@ -871,6 +892,10 @@ pub struct Plan {
     objects: BTreeMap<String, String>, // key → fingerprint, for the record
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub new: bool, // (a brand-new database: `new_database`)
+    #[serde(skip)]
+    pub(crate) passed: Option<Passed>, // (the stage's apply that let this one through a release path: `released`)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>, // (what the plan says besides its steps: a release path that changes after this apply)
 }
 
 /// The plan for `p` here, as the database is now.
@@ -1090,7 +1115,7 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
     let steps = first;
     let objects: BTreeMap<String, String> = p.objects.iter().map(|d| (d.key(), d.print.clone())).collect();
     let id = plan_id(&steps, &refused, after, &p.asked)?;
-    Ok(Plan { id, asked: p.asked.clone(), after, steps, refused, tests: p.tests.len(), objects, new })
+    Ok(Plan { id, asked: p.asked.clone(), after, steps, refused, tests: p.tests.len(), objects, new, passed: None, notes: vec![] })
 }
 
 /// A plan's id: what it does (its steps and refusals), the apply it follows, and what was asked (`asked`). Two plans that do
@@ -1355,6 +1380,11 @@ pub async fn ask(app: &App, verb: Verb, ask: Ask, who: Who) -> Result<Value> {
         Verb::Apply if ask.files.is_empty() => ask.plan.clone(),
         _ => None,
     };
+    // (an approved plan was let through when it was kept: it isn't checked again, its claim copies what it kept: `claim_approval`)
+    let approved = match &kept_id {
+        Some(id) => app.lake.cat.get::<Kept>(&kept_key(id)).await?.is_some_and(|k| k.approval.is_some()),
+        None => false,
+    };
     let ask = match kept_id {
         Some(id) => kept_ask(app, &id, ask).await?,
         None => ask,
@@ -1366,8 +1396,19 @@ pub async fn ask(app: &App, verb: Verb, ask: Ask, who: Who) -> Result<Value> {
         return Ok(j!({"tests": tests, "ok": ok}));
     }
     let branch = crate::branch::is_clone(&app.lake).await?;
-    let plan = plan(&app.lake, &p, ask.prune, branch, &who.scope).await?;
+    let mut plan = plan(&app.lake, &p, ask.prune, branch, &who.scope).await?;
+    if matches!(verb, Verb::Plan | Verb::Apply) && !approved {
+        // (after the plan's id is made: a refusal here says in the plan's `refused` and never changes its id, `plan_again`)
+        match released(app, &ask, &p).await {
+            Ok(passed) => plan.passed = passed,
+            Err(e) if verb == Verb::Plan && crate::codes::of(&e) == "55000" => plan.refused.push(crate::codes::words(&e)),
+            Err(e) => return Err(e),
+        }
+    }
     if verb == Verb::Plan {
+        if let Some(note) = path_note(&app.lake, &p).await? {
+            plan.notes.push(note);
+        }
         return Ok(j!({"plan": plan, "project": p.name, "ok": plan.refused.is_empty()}));
     }
     if let Some(shown) = &ask.plan {
@@ -1381,6 +1422,68 @@ pub async fn ask(app: &App, verb: Verb, ask: Ask, who: Who) -> Result<Value> {
         }
     }
     apply(app, &p, &plan, &ask, who, applier).await
+}
+
+/// The release path the project goes by now (ADR-136): the `release` of this database's last finished record of the project, else
+/// (no record yet: the first apply trusts the file) the file's. A record with none means none: the file's list governs from the
+/// apply after the one that changed it, so removing `release` never ends a check in one step. Empty: no path.
+async fn governing(lake: &Lake, p: &Project) -> Result<Vec<String>> {
+    let all = records(lake).await?;
+    Ok(match last_finished(&all).get(&p.name) {
+        Some(r) => r.release.clone().unwrap_or_default(),
+        None => p.release.clone().unwrap_or_default(),
+    })
+}
+
+/// The words a plan says when the release path changes after this apply (ADR-136): the one that governs now, and the file's.
+async fn path_note(lake: &Lake, p: &Project) -> Result<Option<String>> {
+    let now = governing(lake, p).await?;
+    let file = p.release.clone().unwrap_or_default();
+    if now == file {
+        return Ok(None);
+    }
+    let words = |list: &[String]| if list.is_empty() { "none".to_string() } else { list.join(", ") };
+    Ok(Some(format!("the release path changes after this apply: {} becomes {}", words(&now), words(&file))))
+}
+
+/// What a stage takes from its release path (ADR-136, `[project] release`): an apply of a stage passes only what the stage before
+/// it passed, these files, with its tests. The stage is the database's own environment (its `Identity`), else the one asked. None:
+/// no path, the first stage, a stage not on the path (a branch, `local`), or an emergency (which goes past it, `guard` still says who
+/// may make one). Else the stage before's apply that passed, by `Passed`. Refused (55000) with words that name no other stage's
+/// apply but that one, and say which record is newest.
+async fn released(app: &App, ask: &Ask, p: &Project) -> Result<Option<Passed>> {
+    if ask.kind.as_deref() == Some("emergency") {
+        return Ok(None);
+    }
+    let path = governing(&app.lake, p).await?;
+    if path.is_empty() {
+        return Ok(None);
+    }
+    let bound = app.lake.cat.get::<Identity>(IDENTITY).await?.and_then(|i| i.env);
+    let Some(stage) = bound.or_else(|| ask.env.clone()) else {
+        return Err(crate::codes::coded("55000", "name the stage: env => 'prod'"));
+    };
+    let Some(at) = path.iter().position(|e| *e == stage).filter(|at| *at > 0) else {
+        return Ok(None);
+    };
+    let before = &path[at - 1];
+    let not_here = || crate::codes::coded("55000", format!("{before} isn't a stage of this project here"));
+    let db = p.databases.get(before).cloned().unwrap_or_else(|| before.clone());
+    let Some(there) = crate::ddl::database(&app.lake, &db).await? else {
+        return Err(not_here());
+    };
+    there.refresh().await?; // (an attached lake follows a moment after its catalog changes)
+    if there.cat.get::<Identity>(IDENTITY).await?.and_then(|i| i.env).as_deref() != Some(before.as_str()) {
+        return Err(not_here());
+    }
+    let git = ask.commit.as_deref().map(|c| format!(" (git {})", c.trim_end_matches("-dirty").chars().take(7).collect::<String>())).unwrap_or_default();
+    let newest = records(&there).await?.into_iter().rev().find(|r| r.project == p.name && r.files == p.files && r.env.as_deref() == Some(before.as_str()) && r.status != "running");
+    match newest {
+        Some(r) if r.status == "ok" && r.tested => Ok(Some(Passed { env: before.clone(), id: r.n })),
+        Some(r) if r.status == "ok" => Err(crate::codes::coded("55000", format!("{before} applied these files without its tests (apply {})", r.n))),
+        Some(r) => Err(crate::codes::coded("55000", format!("{before} failed on these files (apply {})", r.n))),
+        None => Err(crate::codes::coded("55000", format!("{stage} takes what passed {before}, and these files{git} didn't: pondra apply {before}"))),
+    }
 }
 
 /// What an apply is refused before it is planned to make (A7, E10). An emergency (`kind => 'emergency'`) needs its reason, and
@@ -1452,6 +1555,9 @@ async fn keep_plan(app: &App, p: &Project, plan: &Plan, ask: &Ask, who: &Who, ap
         who: caller(who.clone()),
         at_ms: crate::log::now_ms(),
         approval: None,
+        files: p.files.clone(),
+        passed: plan.passed.clone(),
+        release: p.release.clone(),
     };
     let by = raised(who.clone(), applier).asker();
     let body = crate::ddl::Ddl::Apply { claim: false, after: 0, record: json(&j!({"kept": kept})) };
@@ -1534,7 +1640,7 @@ async fn claim_to_record(app: &App, p: &Project, plan: &Plan, ask: &Ask, who: Wh
     let by = &who.asker();
     // (the plan the claim runs is the one made here, never the caller's word: `asked` and `nothing` let the leader judge it, E3)
     let nothing = plan.steps.iter().all(|s| s.change == "keep");
-    let mut record = Record { project: p.name.clone(), env: ask.env.clone(), commit: ask.commit.clone(), who: caller(who.clone()), started_ms: crate::log::now_ms(), status: "running".into(), new: plan.new, plan: Some(plan.id.clone()), asked: Some(plan.asked.clone()), nothing, kind: ask.kind.clone(), tag: ask.tag.clone(), run: ask.run.clone(), change: ask.change.clone(), reason: ask.reason.clone(), ..Default::default() };
+    let mut record = Record { project: p.name.clone(), env: ask.env.clone(), commit: ask.commit.clone(), who: caller(who.clone()), started_ms: crate::log::now_ms(), status: "running".into(), new: plan.new, plan: Some(plan.id.clone()), asked: Some(plan.asked.clone()), nothing, kind: ask.kind.clone(), tag: ask.tag.clone(), run: ask.run.clone(), change: ask.change.clone(), reason: ask.reason.clone(), files: p.files.clone(), release: p.release.clone(), passed: plan.passed.clone(), ..Default::default() };
     let claimed = crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Apply { claim: true, after: plan.after, record: json(&record) }]), None, false, by).await?;
     // (the leader's answer keeps `keep`'s old key, "deploy": see there)
     record.n = claimed["deploy"].as_u64().context("an apply number")?;
@@ -1638,6 +1744,7 @@ async fn statements(app: &App, p: &Project, plan: &Plan, record: &mut Record, wh
             record.status = "tests_failed".into();
         }
     }
+    record.tested = test && record.status == "ok"; // (what the next stage of a release path takes: ADR-136)
     Ok(())
 }
 
@@ -1999,6 +2106,37 @@ mod tests {
         assert_ne!(f("CREATE VIEW v AS SELECT 'a'"), f("CREATE VIEW v AS SELECT 'A'"));
         let values = HashMap::from([("min".to_string(), j!(10))]);
         assert_ne!(fingerprint("CREATE VIEW v AS SELECT * FROM t WHERE a > $min", &values, &none.1), fingerprint("CREATE VIEW v AS SELECT * FROM t WHERE a > $min", &HashMap::from([("min".to_string(), j!(20))]), &none.1));
+    }
+
+    #[test]
+    fn the_files_hash_is_the_files_a_project_reads_and_no_other() {
+        let files = |list: &[(&str, &str)]| -> BTreeMap<String, String> { list.iter().map(|(f, t)| (f.to_string(), t.to_string())).collect() };
+        let base = files(&[("pondra.toml", "[project]\nname = \"s\"\n"), ("objects/t.sql", "CREATE TABLE t (a int)"), ("migrations/001.sql", "SELECT 1"), ("seeds/a.sql", "INSERT INTO t VALUES (1)"), ("tests/x.sql", "SELECT 1")]);
+        let hash = files_hash(&base);
+        assert_eq!(hash, files_hash(&base.clone()), "the same files, the same hash");
+        // (a file's order in the map is none of it: the map is sorted by path, the print is that order)
+        let shuffled = files(&[("tests/x.sql", "SELECT 1"), ("seeds/a.sql", "INSERT INTO t VALUES (1)"), ("migrations/001.sql", "SELECT 1"), ("objects/t.sql", "CREATE TABLE t (a int)"), ("pondra.toml", "[project]\nname = \"s\"\n")]);
+        assert_eq!(hash, files_hash(&shuffled));
+        // one byte of a read file changes it
+        let mut one = base.clone();
+        one.insert("objects/t.sql".into(), "CREATE TABLE t (a int) ".into());
+        assert_ne!(hash, files_hash(&one), "a byte");
+        // a path is in it: the same text under another name
+        let mut moved = base.clone();
+        let text = moved.remove("seeds/a.sql").unwrap();
+        moved.insert("seeds/b.sql".into(), text);
+        assert_ne!(hash, files_hash(&moved), "a rename");
+        // CRLF is LF: a checkout on Windows is the same files
+        let mut crlf = base.clone();
+        crlf.insert("pondra.toml".into(), "[project]\r\nname = \"s\"\r\n".into());
+        assert_eq!(hash, files_hash(&crlf), "\\r\\n reads as \\n");
+        // a query beside the folders, or a file in a sub-folder of migrations/, is not read: not in the hash
+        let mut stray = base.clone();
+        stray.insert("reports/q.sql".into(), "SELECT 2".into());
+        stray.insert("migrations/old/002.sql".into(), "SELECT 3".into());
+        stray.insert("README.md".into(), "text".into());
+        assert_eq!(hash, files_hash(&stray), "a stray query file is not in it");
+        assert_eq!(files_hash(&BTreeMap::new()), crate::users::sha256(""), "no files: the hash of nothing");
     }
 
     #[test]
