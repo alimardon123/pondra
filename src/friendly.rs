@@ -145,7 +145,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             words: vec!["percent", "tablesample", "struct", "materialized", "filter", "tblproperties", "top", "like", "ilike", "similar", "value", "using", "nothing"],
             // (an INSERT with an alias, not each INSERT: a hook's trigger has its text parsed once more, a bulk INSERT's too)
             marks: vec![&["%"], &["insert", "into", crate::passes::NAME, "as"], &["insert", "into", "table", crate::passes::NAME, "as"],
-                &["into", crate::passes::NAME, "by"], &["into", "table", crate::passes::NAME, "by"]],
+                &["into", crate::passes::NAME, "by"], &["into", "table", crate::passes::NAME, "by"], &["update", "set", "*"], &["update", "by"], &["insert", "*"], &["insert", "by"]],
             literals: true,
             run: Run::Parse(Parse {
                 claims: "spelled",
@@ -161,6 +161,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                     "SELECT sum(CASE value WHEN 3 THEN 1 ELSE 0 END) AS n FROM range(0, 5)",
                     "INSERT INTO t AS x (id, n) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = x.n + excluded.n",
                     "INSERT INTO t BY NAME SELECT 1 AS id",
+                    "MERGE INTO t USING s USING (id) WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT BY NAME",
                     "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND s.v IS NULL THEN DO NOTHING WHEN MATCHED THEN DELETE",
                 ],
                 hook: Hook::Statement(respelled),
@@ -1407,7 +1408,8 @@ fn using_sample(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Par
 ///   `CASE VALUE …` there as a named argument, JSON's `key VALUE value`, and fails at what follows. Quoted, as the name
 ///   it is.
 /// - Postgres's `INSERT INTO t AS x …` (`insert_alias`).
-/// - DuckDB's and Spark's `INSERT INTO t BY NAME query` (`by_name::marked`).
+/// - A write whose columns a word says: `INSERT INTO t BY NAME query`, a MERGE's `UPDATE SET *`, `INSERT BY NAME` and `USING s USING (id)`
+///   (`by_name.rs`).
 /// - A `MERGE`'s `WHEN … THEN DO NOTHING`, Postgres's and DuckDB's: `nothing_done`.
 ///
 /// The statement's own tokens are kept wherever the spelling keeps them, so an error points into the text. A statement
@@ -1418,6 +1420,7 @@ fn respelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Parser
     use Keyword as K;
     let r = Rest::of(p);
     let mut edits = nothing_done(&r);
+    edits.extend(crate::by_name::merged(&r));
     let word = |i: usize| matches!(r.token(i), Token::Word(w) if w.quote_style.is_none());
     // (where a `%` ends a share, not a remainder: the statement's end, a bracket's, or a clause after it)
     let ends = |k: usize, clauses: &[Keyword]| matches!(r.token(k), Token::EOF | Token::SemiColon | Token::RParen) || clauses.iter().any(|&c| r.is(k, c));
