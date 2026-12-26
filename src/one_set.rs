@@ -20,7 +20,6 @@ use datafusion::logical_expr::{
     Projection, Signature, Volatility,
 };
 use datafusion::optimizer::{optimizer::ApplyOrder, OptimizerConfig, OptimizerRule};
-use datafusion::physical_expr::create_physical_expr;
 use datafusion::functions::core::expr_fn::get_field;
 use hashbrown::hash_table::{Entry, HashTable};
 use std::mem::size_of;
@@ -543,13 +542,6 @@ struct Shared {
     members: Vec<(usize, Expr)>,
 }
 
-/// Whether a FILTER can be worked out for every row without an error. `checked.rs` works a FILTER out as a condition, where
-/// a NULL settles an AND: `a > 0 AND 100 / b > 2` over (NULL, 0) is no error there. An argument of the set is worked out for
-/// every row, and there it would say "Divide by zero", so a FILTER that may fail stays where it is.
-fn safe(f: &Expr, schema: &DFSchema) -> bool {
-    create_physical_expr(f, schema, &Default::default(), &Default::default()).is_ok_and(|p| !crate::undecided::may_fail(&p, schema.as_arrow()))
-}
-
 /// `e` as a count that can share a set: `count(DISTINCT x)` over a plain column of a held type, no ORDER BY and no null
 /// treatment, and a FILTER (if any) that isn't volatile, is of type BOOLEAN and is `safe`. None for any other expression.
 fn candidate(e: &Expr, schema: &DFSchema) -> Option<Count> {
@@ -568,7 +560,7 @@ fn candidate(e: &Expr, schema: &DFSchema) -> Option<Count> {
     let keep = match &params.filter {
         None => lit(true),
         Some(f) => {
-            if f.is_volatile() || f.get_type(schema).ok()? != DataType::Boolean || !safe(f, schema) {
+            if f.is_volatile() || f.get_type(schema).ok()? != DataType::Boolean || !crate::undecided::safe(f, schema) {
                 return None;
             }
             (**f).clone()

@@ -17,8 +17,9 @@ use datafusion::arrow::datatypes::{DataType, FieldRef, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::cast::as_boolean_array;
-use datafusion::common::{Result, ScalarValue};
-use datafusion::logical_expr::{ColumnarValue, Operator};
+use datafusion::common::{DFSchema, Result, ScalarValue};
+use datafusion::logical_expr::{ColumnarValue, Expr, Operator};
+use datafusion::physical_expr::create_physical_expr;
 use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr, Literal, NotExpr, TryCastExpr};
 use datafusion::physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use datafusion::physical_expr_common::physical_expr::is_volatile;
@@ -101,6 +102,13 @@ fn all(parts: Exprs, op: Operator) -> Arc<dyn PhysicalExpr> {
     }
 }
 
+/// Whether an expression gives a value for every row of `schema`, whatever is in it, so that it may be worked out for rows that the
+/// query as written doesn't ask it of: an aggregate's FILTER, where `checked.rs` works it out as a condition (`a > 0 AND 100 / b > 2`
+/// over (NULL, 0) is no error there), a CASE's branch, a join's rows before the join drops them.
+pub(crate) fn safe(e: &Expr, schema: &DFSchema) -> bool {
+    create_physical_expr(e, schema, &Default::default(), &Default::default()).is_ok_and(|p| !may_fail(&p, schema.as_arrow()))
+}
+
 /// Whether `e` may fail on some row: whatever isn't known here to answer on every one (a division, a cast that not every value
 /// fits, a function). A subquery's value is there before any row is read, and a scan skips files by it where it stands alone.
 pub(crate) fn may_fail(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
@@ -108,7 +116,9 @@ pub(crate) fn may_fail(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
     let itself = |e: &Arc<dyn PhysicalExpr>| match e.downcast_ref::<BinaryExpr>() {
         Some(b) => match b.op() {
             Eq | NotEq | Lt | LtEq | Gt | GtEq | IsDistinctFrom | IsNotDistinctFrom | And | Or => false,
-            Divide | Modulo => !divides(b.right()),
+            Divide => !divides(b.right()) && !(b.right().downcast_ref::<Literal>().is_some_and(|l| not_zero(l.value())) && roomy(b, schema)),
+            Modulo => !divides(b.right()),
+            Plus | Minus | Multiply => !roomy(b, schema),
             _ => true,
         },
         None => match e.downcast_ref::<CastExpr>() {
@@ -118,6 +128,15 @@ pub(crate) fn may_fail(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
     };
     any_value(e, &mut |e| itself(e))
 }
+
+/// Whether the type of a DECIMAL's sum, difference, product or quotient has room for every one of its two sides' values: each has the
+/// digits its values need, unless they were more than the 38 there are.
+fn roomy(b: &BinaryExpr, schema: &Schema) -> bool {
+    let decimal = |e: &dyn PhysicalExpr| matches!(e.data_type(schema), Ok(DataType::Decimal128(p, _)) if p < 38);
+    decimal(b) && decimal(b.left().as_ref()) && decimal(b.right().as_ref())
+}
+
+fn not_zero(v: &ScalarValue) -> bool { matches!(v, ScalarValue::Decimal128(Some(v), ..) if *v != 0) }
 
 /// Whether any whole number is divided by `e`: a constant that is neither 0 nor -1 (the least number has no negation).
 fn divides(e: &Arc<dyn PhysicalExpr>) -> bool {
@@ -277,6 +296,30 @@ mod tests {
         let number = op(cast(col("s", &schema)?, &schema, DataType::Int64)?, Operator::Gt, lit(10_i64));
         let told = in_turn(op(number, Operator::And, Arc::clone(&more)), &schema, true)?;
         assert!(told.transformed && parts(&told.data, Operator::And).iter().any(|p| p == &more));
+        Ok(())
+    }
+
+    /// A DECIMAL's sum, product or quotient by a number has room for every value, but for one whose digits were cut to 38 and one by 0.
+    #[test]
+    fn a_decimals_sum_doesnt_fail() -> Result<()> {
+        use datafusion::arrow::datatypes::Field;
+        let schema = Schema::new(vec![Field::new("d", DataType::Decimal128(7, 2), true), Field::new("n", DataType::Int64, true)]);
+        let (d, n) = (|| col("d", &schema).unwrap(), || col("n", &schema).unwrap());
+        let number = |v: i128| lit(ScalarValue::Decimal128(Some(v), 20, 0));
+        let sum = || op(op(d(), Operator::Minus, d()), Operator::Plus, op(d(), Operator::Multiply, d()));
+        let product = || op(sum(), Operator::Multiply, op(sum(), Operator::Multiply, sum()));
+        for (e, fails) in [
+            (sum(), false),
+            (op(sum(), Operator::Divide, number(2)), false),
+            (op(sum(), Operator::Divide, number(0)), true),
+            (op(sum(), Operator::Divide, d()), true),
+            (product(), true),
+            (op(n(), Operator::Plus, n()), true),
+        ] {
+            assert_eq!(may_fail(&e, &schema), fails, "{e}");
+        }
+        let widest = sum().data_type(&schema)?;
+        assert!(matches!(widest, DataType::Decimal128(p, _) if p < 38) && matches!(product().data_type(&schema)?, DataType::Decimal128(38, _)), "{widest}");
         Ok(())
     }
 
