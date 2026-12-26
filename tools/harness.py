@@ -30982,11 +30982,17 @@ def whole_rules():
             "CHECK": pg_err(ca, "CREATE TABLE z (a BIGINT, CHECK (sum(a) > 0))"),
             "outside": pg_err(ca, "CREATE TABLE z2 (a BIGINT, EXPECT (sum(a) > a))"),
             "DISTINCT": pg_err(ca, "CREATE TABLE z3 (a BIGINT, EXPECT (count(DISTINCT a) > 0))"),
-            "type": pg_err(ca, "CREATE TABLE w (a INT, EXPECT (sum(a) > 0))") or pg_err(ca, "ALTER TABLE w ALTER COLUMN a TYPE BIGINT"),
         }
-    info["refused"] = refused
-    checks["refused in Postgres's codes: a keyed table's (0A000), an aggregate in a CHECK (42803), a column outside an aggregate (42803), count(DISTINCT) (0A000), a type change of a column one reads (0A000)"] = \
-        refused == {"keyed": "0A000", "CHECK": "42803", "outside": "42803", "DISTINCT": "0A000", "type": "0A000"}
+        info["refused"] = refused
+        checks["refused in Postgres's codes: a keyed table's (0A000), an aggregate in a CHECK (42803), a column outside an aggregate (42803), count(DISTINCT) (0A000)"] = \
+            refused == {"keyed": "0A000", "CHECK": "42803", "outside": "42803", "DISTINCT": "0A000"}
+        # (a type change of a column one reads writes the rows again: its totals start at them, in the column's new type)
+        retyped = [pg_err(ca, s) for s in ("CREATE TABLE w (a INT, CONSTRAINT below EXPECT (sum(a) < 3000000000))", "INSERT INTO w VALUES (5)", "ALTER TABLE w ALTER COLUMN a TYPE BIGINT")]
+        for s in ("SELECT 1", "INSERT INTO w VALUES (3000000000)", "UPDATE w SET a = a - 6 WHERE a = 5", "DELETE FROM w WHERE a > 5"):
+            retyped.append(pg_err(ca, s) if s.startswith("SELECT") else pg_err(ca, s) or of("w").get("below"))
+    info["retyped"] = retyped
+    checks["a type change of a column a whole-table rule reads: its totals start at the rows as they are then, and follow the writes after, past the old type's range"] = \
+        retyped == [None] * 4 + [False, True, True]
     # Step 9 Q1b-3: a materialized view's whole-table rules, kept as its rows come and go: a row view (its filling brings the
     # rows there; a row its CHECK leaves out counts for nothing) and a row view over a join (a write to the joined table
     # takes rows out of it and puts them back). After every step each rule holds as the same condition over the view says,
@@ -31061,11 +31067,12 @@ def whole_rules():
     q("CREATE USER boss PASSWORD 'boss-password-1' SUPERUSER")
     for s in ["CREATE USER ann PASSWORD 'ann-password-1'", "CREATE USER bob PASSWORD 'bob-password-1'", "GRANT SELECT (id) ON t TO ann", "GRANT SELECT ON t TO bob"]:
         ask(boss, s)
+    ask(boss, "ALTER TABLE t ADD CONSTRAINT ids EXPECT (max(id) > 0)")  # (the one that reads no column but ann's)
     seen_bob = ask(bob, "SELECT rule, failed_rows, holds FROM pondra.checks WHERE object = 't' ORDER BY rule")
     seen_ann = ask(ann, "SELECT rule, holds FROM pondra.checks WHERE object = 't' ORDER BY rule")
     info["seen"] = {"bob": seen_bob, "ann": seen_ann}
-    checks["a reader of the whole table sees whether a whole-table rule holds; a reader of part of it, the rule but not that"] = \
-        norm(seen_bob) == now and isinstance(seen_ann, list) and [{"rule": r["rule"], "holds": r.get("holds")} for r in seen_ann] == [{"rule": r["rule"], "holds": None} for r in now]
+    checks["a reader of the whole table sees whether a whole-table rule holds; a reader of some of its columns, the rules that name no other column, but not that"] = \
+        norm(seen_bob) == sorted(now + [{"rule": "ids", "failed_rows": None, "holds": True}], key=lambda r: r["rule"]) and seen_ann == [{"rule": "ids"}]
     # (what they cost: COPY of 1,000,000 rows into a table with a whole-table rule against one without; best of two each)
     data = "".join(f"{i}\t{i % 1000000}\n" for i in range(1_000_000)).encode()
     took = {"plain": [], "whole": []}

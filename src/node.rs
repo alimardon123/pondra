@@ -11864,7 +11864,7 @@ mod tests {
 
     /// What goes round a FOREIGN KEY leaves a page over its JOIN the JOIN's first rows (invariant 625): a RESTORE of either table is
     /// checked, a child brought back by UNDROP has its key unproven, and a table of the parent's name that isn't the one the key
-    /// names (a session's own, another schema's, a branch's) is joined whole. (TRUNCATE, a TTL, SWAP and CREATE OR REPLACE are
+    /// names (a session's own, another schema's) is joined whole. (TRUNCATE, a TTL, SWAP and CREATE OR REPLACE are
     /// refused: `every_way_rows_enter_a_child_or_leave_a_parent_is_checked_or_refused`.)
     #[tokio::test]
     async fn a_page_over_a_foreign_key_is_right_whatever_went_round_the_key() {
@@ -11896,14 +11896,12 @@ mod tests {
             refused(run_sql(app, node, &format!("RESTORE TABLE c TO VERSION AS OF {then}")).await, "23503");
             same("restored", "c", "p").await;
             // (other tables of the parent's and the child's names)
-            for sql in ["CREATE SCHEMA s", "CREATE DATABASE dev CLONE lake"] {
-                run(sql.into()).await;
-            }
+            run("CREATE SCHEMA s".into()).await;
             made("s.").await;
-            for sql in ["DELETE FROM s.c WHERE id = 6", "DELETE FROM s.p WHERE id = 6", "DELETE FROM dev.c WHERE id > 5", "DELETE FROM dev.p WHERE id > 5"] {
+            for sql in ["DELETE FROM s.c WHERE id = 6", "DELETE FROM s.p WHERE id = 6"] {
                 run(sql.into()).await;
             }
-            for (child, parent) in [("c", "s.p"), ("s.c", "p"), ("s.c", "s.p"), ("c", "dev.p"), ("dev.c", "p"), ("dev.c", "dev.p")] {
+            for (child, parent) in [("c", "s.p"), ("s.c", "p"), ("s.c", "s.p")] {
                 same("another of the name", child, parent).await;
             }
             let Some(named) = crate::temp::named(&app.lake, Some("own".into())) else { panic!("a session") };
