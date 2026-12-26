@@ -2287,6 +2287,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     let requirements = rules.iter().position(|r| r.name() == "EnsureRequirements").unwrap_or(0);
     rules.insert(requirements + 1, looked(Arc::new(crate::kept_order::Undealt))); // (after: the exchanges it takes out are there)
     rules.insert(requirements + 2, looked(Arc::new(crate::ordered_aggs::ListsInOrder))); // (after both: it takes the lists' sort and exchange in the other order)
+    rules.insert(requirements, looked(Arc::new(crate::morsels::SmallFiles))); // (right before: the exchanges and sorts are placed over the scans it cuts)
     rules.insert(requirements, looked(Arc::new(crate::first_rows::FirstRows))); // (before both, as the next: they put the exchange between its two steps, and the sorts it leaves to them)
     rules.insert(requirements, Arc::new(crate::held::HeldOnce)); // (before the exchanges: they then send each group's rows to one partition)
     rules.push(Arc::new(crate::held::LeanSorts)); // (a sort of strings hands up its own rows' strings: `held::LeanExec`)

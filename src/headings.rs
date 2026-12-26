@@ -201,17 +201,27 @@ fn tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statemen
 }
 
 /// The columns of each table and view that `stmts` make of a query named (`named`). Whether any was.
-fn made(stmts: &mut [Statement]) -> bool {
-    let mut changed = false;
-    for stmt in stmts {
-        let query = match stmt {
-            Statement::CreateTable(c) if c.columns.is_empty() => c.query.as_deref_mut(),
-            Statement::CreateView(v) if v.columns.is_empty() => Some(&mut *v.query),
-            _ => None,
-        };
-        changed |= query.and_then(list_mut).is_some_and(|items| named(items));
+pub(crate) fn made(stmts: &mut [Statement]) -> bool {
+    stmts.iter_mut().fold(false, |changed, stmt| items_made(stmt).is_some_and(|items| named(items)) || changed)
+}
+
+/// The SELECT list that names the columns of a table or a view that `stmt` makes of a query with no list of its own.
+fn items_made(stmt: &mut Statement) -> Option<&mut Vec<SelectItem>> {
+    let query = match stmt {
+        Statement::CreateTable(c) if c.columns.is_empty() => c.query.as_deref_mut(),
+        Statement::CreateView(v) if v.columns.is_empty() => Some(&mut *v.query),
+        _ => None,
+    };
+    query.and_then(list_mut)
+}
+
+/// The names `made` gave the columns of `stmt`, given to those of `again`, the same statement read with its names in lower case.
+pub(crate) fn kept(stmt: &mut Statement, again: &mut Statement) {
+    for (was, now) in items_made(stmt).into_iter().flatten().zip(items_made(again).into_iter().flatten()) {
+        if let (SelectItem::ExprWithAlias { alias, .. }, SelectItem::UnnamedExpr(expr)) = (was, &*now) {
+            *now = SelectItem::ExprWithAlias { expr: expr.clone(), alias: alias.clone() };
+        }
     }
-    changed
 }
 
 /// Does the door that makes a view of `query` name a column of it (`name_of`): made again at another, it may have another name.

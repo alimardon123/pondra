@@ -984,7 +984,7 @@ pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, who: &cra
     let scope = &who.scope;
     crate::rights::may_via(who, crate::rights::Action::SelectAll, crate::rights::Object::Table(name), crate::rights::Via::Sql)?; // (a user's: the whole row. One row, an answer MAX_ROWS never cuts: asked as SQL, `rights::uncut`)
     let meta = lake.table_meta(name).await?;
-    anyhow::ensure!(!meta.key.is_empty(), "{name} has no key: use /sql");
+    anyhow::ensure!(!meta.key.is_empty(), crate::codes::coded("42809", format!("{name} has no key: use /sql")));
     let parts: Vec<String> = key.split(',').map(str::to_string).collect();
     if parts.len() != meta.key.len() {
         // (invalid_parameter_value: a key of too few parts once read every row with the parts it had)
@@ -999,7 +999,9 @@ pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, who: &cra
         let shown = crate::answer::schema_of(meta.columns().filter(|(c, _)| *c != "_deleted"))?; // (as `SELECT *` shows it)
         let row = crate::serve::lookup(lake, name, &meta, &parts).await?.map(|r| crate::query::conform(&r, &shown)).transpose()?; // (by name: a row from before an ADD COLUMN lacks it)
         let row = row.map(|r| meta.to_logical(&r).and_then(in_order)).transpose()?;
-        return Ok(row.into_iter().collect());
+        if row.is_some() || !crate::serve::spelled_otherwise(&meta, &parts) {
+            return Ok(row.into_iter().collect());
+        }
     }
     let on = meta.key.iter().zip(crate::serve::typed(&meta, &parts)?).map(|(c, v)| Expr::Column(datafusion::common::Column::from_name(c)).eq(lit(v))).reduce(Expr::and).expect("(a key has a column)");
     let ctx = lake.session_with(1);
@@ -1756,7 +1758,7 @@ pub fn is_tool(name: &str) -> bool { tool_set(name).is_some() }
 pub async fn ask_tool(app: &App, scope: &crate::rights::Scope, name: &str, args: &serde_json::Value) -> Result<Asked> {
     match tool_set(name) {
         Some(set) => (set.asks)(app, scope, name, args).await,
-        None => anyhow::bail!("no tool {name}"),
+        None => anyhow::bail!(crate::codes::coded("42883", format!("no tool {name}"))),
     }
 }
 
@@ -1970,9 +1972,9 @@ async fn sql_as(app: App, p: SqlParams, role: crate::auth::Role, by: crate::auth
 /// lake rather than rows sent with it, which would never change.
 pub(crate) async fn one_read(app: &App, mut req: Request, scope: &crate::rights::Scope) -> Result<String> {
     in_its_language(spoken(scope), &mut req)?; // (the session's, as `run`)
-    anyhow::ensure!(req.tables.is_empty(), "a live query reads the lake: rows sent with it would never change");
+    anyhow::ensure!(req.tables.is_empty(), crate::codes::coded("0A000", "a live query reads the lake: rows sent with it would never change"));
     let sql = routines::prepare(&app.lake, &req.sql, &req.params, &req.views, scope).await?;
-    anyhow::ensure!(routines::split(&sql).len() == 1 && crate::write::parse(&sql).is_none(), "a live query is one query");
+    anyhow::ensure!(routines::split(&sql).len() == 1 && crate::write::parse(&sql).is_none(), crate::codes::coded("0A000", "a live query is one query: send one SELECT"));
     Ok(sql)
 }
 

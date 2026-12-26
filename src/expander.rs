@@ -202,7 +202,7 @@ pub fn names(r: &Routine) -> Vec<&str> { r.params.iter().map(|p| p.name.as_str()
 pub(crate) fn parse_expr(sql: &str) -> Result<Expr> {
     let mut p = crate::parsed::part(sql)?;
     let e = crate::parsed::next_expression(&mut p)?;
-    ensure!(p.peek_token().token == Token::EOF, "{sql}: more than one expression");
+    ensure!(p.peek_token().token == Token::EOF, crate::codes::coded("42601", format!("{sql}: more than one expression")));
     Ok(e)
 }
 
@@ -686,7 +686,7 @@ fn select_names(body: &mut ast::SetExpr, sorted: &[String]) -> bool {
 /// value (`AS $$ SELECT x * 2 $$`), or a scalar subquery (`AS $$ SELECT max(v) FROM t WHERE k =
 /// x $$`).
 pub(crate) fn scalar_body(body: &str) -> Result<Expr> {
-    let text = query_text(body);
+    let text = &*crate::folded::body(query_text(body));
     if !is_query(text) {
         return parse_expr(text);
     }
@@ -831,7 +831,7 @@ impl<'a> Expander<'a> {
                     (_, None) | (Some(Whose::Both), _) => of.push(name),
                     (Some(Whose::Right | Whose::RightAlone), _) => of = vec![name],
                     (Some(_), _) => {}
-                    (None, Some(first)) => bail!("{c} is a column of {} and {}: name it with its table", first.as_ref().map(|n| n.to_string()).unwrap_or_default(), name.as_ref().map(|n| n.to_string()).unwrap_or_default()),
+                    (None, Some(first)) => bail!(crate::codes::coded("42702", format!("{c} is a column of {} and {}: name it with its table", first.as_ref().map(|n| n.to_string()).unwrap_or_default(), name.as_ref().map(|n| n.to_string()).unwrap_or_default()))),
                 }
             }
             let unknown = unknown(relations.len());
@@ -907,7 +907,7 @@ impl<'a> Expander<'a> {
     /// The body with the arguments in its parameters' places (`p`, or `$1`), cast to their types,
     /// its own function calls expanded; and the arguments.
     fn call<T: ast::VisitMut + ast::Visit>(&self, name: &str, r: &Routine, args: &[FunctionArg], mut body: T) -> Result<(T, Vec<Expr>)> {
-        ensure!(self.depth < 16, "{name}: functions calling functions 16 deep (a loop?)");
+        ensure!(self.depth < 16, crate::codes::coded("54001", format!("{name}: functions calling functions 16 deep (a loop?)")));
         let mut values = arguments_by(name, r, args, |d| self.default(name, r, d))?;
         if crate::text::mentions(&r.body, "from") {
             let theirs = names_in(&body);
@@ -922,7 +922,7 @@ impl<'a> Expander<'a> {
                     ControlFlow::<()>::Continue(())
                 });
                 if let Some(q) = clash.filter(|_| !queries_in(v)) {
-                    bail!("{name}'s argument {} is a column of {q}, and {name} reads {q} too: name it otherwise in the query (FROM {q} AS x)", crate::text::print(&*v));
+                    bail!(crate::codes::coded("42702", format!("{name}'s argument {} is a column of {q}, and {name} reads {q} too: name it otherwise in the query (FROM {q} AS x)", crate::text::print(&*v))));
                 }
             }
         }
@@ -946,7 +946,7 @@ impl<'a> Expander<'a> {
             size += param(e).map_or(0, |(k, _)| sizes[k]);
             ControlFlow::<()>::Continue(())
         });
-        ensure!(size <= 1 << 20, "{name}: its arguments come to over 1 MB of SQL written into its body (a parameter used many times, by functions calling functions); pass the value once, from a CTE");
+        ensure!(size <= 1 << 20, crate::codes::coded("54000", format!("{name}: its arguments come to over 1 MB of SQL written into its body (a parameter used many times, by functions calling functions); pass the value once, from a CTE")));
         // (a SQL function's aggregate over a parameter is the engine's own: quoted, so an outer column in it is not a total of
         // the outer query, `outer_totals`; a macro's is the outer query's, as DuckDB reads it)
         if r.language == "sql" {
@@ -972,7 +972,7 @@ impl<'a> Expander<'a> {
             n += 1;
             if n > LARGEST { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
         });
-        ensure!(n <= LARGEST, "{name}: written out, it is over {LARGEST} expressions (functions calling functions several times each); work a value out once, in a CTE");
+        ensure!(n <= LARGEST, crate::codes::coded("54000", format!("{name}: written out, it is over {LARGEST} expressions (functions calling functions several times each); work a value out once, in a CTE")));
         Ok((body, r.params.iter().map(|p| values[&p.name].clone()).collect()))
     }
 }
@@ -1256,7 +1256,7 @@ impl VisitorMut for Expander<'_> {
         if let TableFactor::Table { name, alias, args: None, .. } = t {
             let Some(sql) = self.views.get(&object(name)) else { return ControlFlow::Continue(()) };
             static NONE: std::sync::LazyLock<HashMap<String, String>> = std::sync::LazyLock::new(HashMap::new);
-            let mut q = match parse_query(sql) {
+            let mut q = match parse_query(&crate::folded::body(sql)) {
                 Ok(q) => q,
                 Err(e) => return ControlFlow::Break(e.context(format!("{name}"))),
             };
@@ -1283,7 +1283,7 @@ impl VisitorMut for Expander<'_> {
                 Err(e) => ControlFlow::Break(e),
             };
         }
-        let q = parse_query(query_text(&r.body)).and_then(|body| self.call(&found, r, &args.args, body)).and_then(|(q, _)| match &r.returns {
+        let q = parse_query(&crate::folded::body(query_text(&r.body))).and_then(|body| self.call(&found, r, &args.args, body)).and_then(|(q, _)| match &r.returns {
             // (RETURNS TABLE: its columns, by place, as their types)
             Some(ret) => {
                 let cols = columns_of(ret)?;
@@ -1312,16 +1312,16 @@ fn arguments_by(name: &str, r: &Routine, given: &[FunctionArg], default: impl Fn
     let a = args(name, given)?;
     let mut out = HashMap::new();
     for (i, e) in a.given.into_iter().enumerate() {
-        let p = r.params.get(i).map(|p| p.name.clone()).with_context(|| format!("{name} takes {} arguments", r.params.len()))?;
+        let p = r.params.get(i).map(|p| p.name.clone()).ok_or_else(|| crate::codes::coded("42883", format!("{name} takes {} arguments", r.params.len())))?;
         out.insert(p, e.clone());
     }
     for (p, e) in a.named {
-        ensure!(r.params.iter().any(|q| q.name == p), "{name} has no parameter {p}");
-        ensure!(out.insert(p.clone(), e.clone()).is_none(), "{name}: {p} given twice");
+        ensure!(r.params.iter().any(|q| q.name == p), crate::codes::coded("42883", format!("{name} has no parameter {p}")));
+        ensure!(out.insert(p.clone(), e.clone()).is_none(), crate::codes::coded("42601", format!("{name}: {p} given twice")));
     }
     for p in &r.params {
         if !out.contains_key(&p.name) {
-            let d = p.default.as_deref().with_context(|| format!("{name}: no value for {}", p.name))?;
+            let d = p.default.as_deref().ok_or_else(|| crate::codes::coded("42883", format!("{name}: no value for {}", p.name)))?;
             out.insert(p.name.clone(), default(d)?);
         }
     }

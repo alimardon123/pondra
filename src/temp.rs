@@ -634,7 +634,7 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
             if *quiet && has(&s, name, false) {
                 return Ok(Some(j!({"view": name, "temporary": true, "exists": true}))); // (IF NOT EXISTS)
             }
-            ensure!(*replace || !has(&s, name, false), "temporary view {name} exists (CREATE OR REPLACE TEMP VIEW replaces it)");
+            ensure!(*replace || !has(&s, name, false), crate::codes::coded("42P07", format!("temporary view {name} exists (CREATE OR REPLACE TEMP VIEW replaces it)")));
             let mut sql = sql.clone();
             if let Some(zone) = crate::set::clock() {
                 Box::pin(crate::write::view_told(&app.lake, &mut sql, &mut None, None, &zone, &by.scope)).await; // (a later SET TIME ZONE doesn't move its times)
@@ -662,7 +662,7 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
             if *quiet && had {
                 return Ok(Some(j!({what: name, "temporary": true, "exists": true}))); // (IF NOT EXISTS)
             }
-            ensure!(*replace || !had, "temporary {what} {name} exists (CREATE OR REPLACE TEMP {} replaces it)", what.to_uppercase());
+            ensure!(*replace || !had, crate::codes::coded("42710", format!("temporary {what} {name} exists (CREATE OR REPLACE TEMP {} replaces it)", what.to_uppercase())));
             let r = crate::routines::temporary(&app.lake, name, (**r).clone(), &by.scope).await?;
             with(&s, true, |x| Ok(x.routines.insert(name.clone(), r)))?;
             return Ok(Some(j!({what: name, "temporary": true})));
@@ -674,7 +674,7 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
                 if *quiet && x.secrets.contains_key(name) {
                     return Ok(false); // (IF NOT EXISTS)
                 }
-                ensure!(*replace || !x.secrets.contains_key(name), "temporary secret {name} exists (CREATE OR REPLACE TEMPORARY SECRET replaces it)");
+                ensure!(*replace || !x.secrets.contains_key(name), crate::codes::coded("42710", format!("temporary secret {name} exists (CREATE OR REPLACE TEMPORARY SECRET replaces it)")));
                 x.secrets.insert(name.clone(), secret);
                 Ok(true)
             })?;
@@ -683,13 +683,13 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
         Stmt::Ddl(d) => {
             for d in d {
                 if let Ddl::CreateView { name, sql, .. } | Ddl::CreateMaterialized { name, sql, .. } = d {
-                    ensure!(!mentioned(sql), "view {name} reads a temporary table or view, which ends with the session: CREATE TEMP VIEW {name} …");
+                    ensure!(!mentioned(sql), crate::codes::coded("42P16", format!("view {name} reads a temporary table or view, which ends with the session: CREATE TEMP VIEW {name} …")));
                     if let Some(f) = called(sql) {
-                        bail!("view {name} calls {f}, a temporary function, which ends with the session: CREATE TEMP VIEW {name} …");
+                        bail!(crate::codes::coded("42P16", format!("view {name} calls {f}, a temporary function, which ends with the session: CREATE TEMP VIEW {name} …")));
                     }
                 }
                 if let Some((name, f)) = match d { Ddl::CreateRoutine { name, routine, .. } => called(&routine.body).map(|f| (name, f)), _ => None } {
-                    bail!("{name} calls {f}, a temporary function, which ends with the session: CREATE TEMP FUNCTION {name} …");
+                    bail!(crate::codes::coded("42P16", format!("{name} calls {f}, a temporary function, which ends with the session: CREATE TEMP FUNCTION {name} …")));
                 }
             }
             if !own(stmt) {
@@ -722,15 +722,15 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
 async fn create(app: &App, s: &str, c: &ast::CreateTable, files: bool, scope: &crate::rights::Scope) -> Result<Value> {
     let name = crate::text::object(&c.name);
     ensure!(!name.contains('.'), "{name}: a temporary table's name has no schema (it is the session's)");
-    ensure!(!(c.or_replace && c.if_not_exists), "CREATE OR REPLACE TEMP TABLE … IF NOT EXISTS: one or the other");
+    ensure!(!(c.or_replace && c.if_not_exists), crate::codes::coded("42601", "CREATE OR REPLACE TEMP TABLE … IF NOT EXISTS: one or the other"));
     if has(s, &name, true) && !c.or_replace {
-        ensure!(c.if_not_exists, "temporary table {name} exists");
+        ensure!(c.if_not_exists, crate::codes::coded("42P07", format!("temporary table {name} exists")));
         return Ok(j!({"table": name, "temporary": true, "unchanged": true}));
     }
     let spec: Value = serde_json::from_str(&crate::write::create_spec(c, &app.lake, files, scope).await?)?;
     let key: Vec<String> = serde_json::from_value(spec["key"].clone()).unwrap_or_default(); // (PRIMARY KEY: checked as rows come, `check_key`)
-    ensure!(spec["merge"].as_object().is_none_or(|m| m.is_empty()), "{name}: a merge table is a lake table's (a temporary table keeps its rows as they come)");
-    ensure!(spec["enums"].as_object().is_none_or(|e| e.is_empty()), "{name}: a temporary table's columns are plain types (an enum column is a lake table's)");
+    ensure!(spec["merge"].as_object().is_none_or(|m| m.is_empty()), crate::codes::coded("0A000", format!("{name}: a merge table is a lake table's (a temporary table keeps its rows as they come)")));
+    ensure!(spec["enums"].as_object().is_none_or(|e| e.is_empty()), crate::codes::coded("0A000", format!("{name}: a temporary table's columns are plain types (an enum column is a lake table's)")));
     if spec["expect"].as_array().is_some_and(|e| !e.is_empty()) {
         // (its writes don't carry what such checks find: nothing would count or keep their rows)
         return Err(crate::codes::coded("0A000", format!("{name}: a temporary table's EXPECT and ON VIOLATION DROP ROW checks aren't taken yet (a lake table's are; CHECK (…) is)")));
@@ -750,7 +750,7 @@ async fn create(app: &App, s: &str, c: &ast::CreateTable, files: bool, scope: &c
     }
     let columns: Vec<(String, String)> = serde_json::from_value(spec["columns"].clone())?;
     let columns = columns.iter().map(|(n, t)| Ok((n.clone(), crate::answer::type_name(&crate::answer::stored(&crate::answer::dtype(t)?))))).collect::<Result<Vec<_>>>()?;
-    ensure!(columns.iter().all(|(c, _)| !crate::text::NAMES.contains(&c.as_str())), "{}: system columns (every table has them)", crate::text::NAMES.join(", "));
+    ensure!(columns.iter().all(|(c, _)| !crate::text::NAMES.contains(&c.as_str())), crate::codes::coded("42701", format!("{}: system columns (every table has them)", crate::text::NAMES.join(", "))));
     let sql_types: std::collections::BTreeMap<String, String> = serde_json::from_value(spec["sql_types"].clone()).unwrap_or_default(); // (a uuid, JSON or VARCHAR(n) column: its values checked as a lake table's are)
     let not_null: Vec<String> = serde_json::from_value(spec["not_null"].clone()).unwrap_or_default();
     let defaults: std::collections::BTreeMap<String, String> = serde_json::from_value(spec["defaults"].clone()).unwrap_or_default();
@@ -852,7 +852,7 @@ fn apply(s: &str, name: &str, gone: HashSet<i64>, new: Vec<crate::rules::Shaped>
         let (rows, next) = changed(&meta, &rules, name, &old, &gone, &new, next, version + 1)?;
         let others: usize = h.at.all.lock().unwrap().iter().flat_map(|(k, x)| x.tables.iter().filter(move |(n, _)| k != s || *n != name)).map(|(_, t)| t.bytes()).sum();
         let bytes: usize = rows.iter().map(|b| b.get_array_memory_size()).sum();
-        ensure!(others + bytes <= *BUDGET, "temporary tables on this node would hold {} MB, past PONDRA_TEMP_MB ({} MB): a lake table holds more", (others + bytes) >> 20, *BUDGET >> 20);
+        ensure!(others + bytes <= *BUDGET, crate::codes::coded("53400", format!("temporary tables on this node would hold {} MB, past PONDRA_TEMP_MB ({} MB): a lake table holds more", (others + bytes) >> 20, *BUDGET >> 20)));
         let put = with(s, true, |x| {
             let t = x.tables.get_mut(name).with_context(|| format!("no temporary table {name}"))?;
             if t.version != version {

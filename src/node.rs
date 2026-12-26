@@ -7496,6 +7496,24 @@ mod tests {
             here.lake.attach("far", far).unwrap();
             run("INSERT INTO far.t (v) VALUES (31)").await.unwrap_or_else(|e| panic!("{e:#}"));
             assert_eq!(run("SELECT id > 515 FROM far.t WHERE v = 31").await.unwrap(), "true");
+            // (what its door counts: the rows of the table itself; and an UPDATE by key finds the rows sent there by their ids, which
+            // they keep)
+            let ids = "SELECT string_agg(_row_id::text, ' ' ORDER BY k) FROM far.keyed WHERE k > 100";
+            let mut before = None;
+            for (sql, n) in [
+                ("INSERT INTO far.t (v) VALUES (32), (33)", 2),
+                ("INSERT INTO far.keyed (k, v) VALUES (101, 1), (102, 2), (103, 3)", 3),
+                ("UPDATE far.keyed SET v = 9 WHERE k = 103", 1),
+                ("UPDATE far.keyed SET v = 9 WHERE k IN (101, 102, 103)", 3),
+            ] {
+                let who = crate::routines::Who::signed(Principal::node(), crate::auth::Role::Admin, false);
+                let asked = crate::routines::Request { sql: sql.into(), ..Default::default() };
+                assert_eq!(Box::pin(crate::statement::run_count(&here, asked, crate::statement::How::NONE, who)).await.unwrap(), n, "{sql}");
+                if sql.contains("keyed") {
+                    let now = run(ids).await.unwrap();
+                    assert_eq!(*before.get_or_insert_with(|| now.clone()), now, "{sql}");
+                }
+            }
             assert_eq!(run("SELECT count(*) - count(DISTINCT id) FROM shop.t").await.unwrap(), "0", "no number twice");
 
             // A row its CHECK refuses is told by the grants that name that table here, never by those on this lake's `t`
@@ -9784,6 +9802,10 @@ mod tests {
                 "INSERT INTO ms VALUES ('it''s', 1)",
                 r#"CREATE TABLE oc (a BIGINT, "it's" TEXT, ts BIGINT, PRIMARY KEY (a, "it's")) WITH (order_by = 'ts')"#,
                 "INSERT INTO oc VALUES (1, 'x', 2), (1, 'y', 3)",
+                "CREATE TABLE fk (f DOUBLE PRIMARY KEY, v BIGINT)",
+                "INSERT INTO fk VALUES (CAST('-0' AS DOUBLE), 1), (2, 2)",
+                "CREATE TABLE ik (i INTERVAL PRIMARY KEY, v BIGINT)",
+                "INSERT INTO ik VALUES (INTERVAL '1 day', 1), (INTERVAL '2 days', 2)",
             ] {
                 run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
@@ -9794,6 +9816,9 @@ mod tests {
             assert_eq!(row("md", "2026-12-19").await.unwrap(), "2026-12-19 3", "a date key: its partial rows combined");
             assert_eq!(row("ms", "it's").await.unwrap(), "it's 1", "a quote in a text key");
             assert_eq!(row("oc", "1,x").await.unwrap(), "1 x 2", "an ordered table's two-part key: its row, not its neighbour's");
+            for (t, k, want) in [("fk", "0", "-0.0 1"), ("fk", "-0", "-0.0 1"), ("fk", "2.0", "2.0 2"), ("fk", "3", ""), ("ik", "24 hours", "1 days 1"), ("ik", "2 days", "2 days 2"), ("ik", "3 days", "")] {
+                assert_eq!(row(t, k).await.unwrap(), want, "{t} {k}: the row SQL's `=` finds, however the key is written");
+            }
             let e = row("oc", "1").await.expect_err("a key of one part of two");
             assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
             let e = row("md", "not a date").await.expect_err("a value its column's type can't read");
@@ -30591,6 +30616,69 @@ mod tests {
             }
             other("INSERT INTO key_first (pid) VALUES (lastval())").await.unwrap();
             assert_eq!(run("SELECT pid = id FROM key_first ORDER BY id DESC LIMIT 1").await.unwrap(), "true");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A statement its writer got wrong is refused with a code that says how (`codes::kind`: a 4xx over HTTP, the Postgres
+    /// port's own code), never as an internal error, which says the server failed: a name that isn't there or is taken, a
+    /// thing of another kind, words that don't read, a value an option doesn't take.
+    #[tokio::test]
+    async fn a_callers_mistake_is_never_an_internal_error() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| run_sql(&app, &node, sql);
+            for sql in [
+                "CREATE TABLE a (id BIGINT PRIMARY KEY, n BIGINT, v VARCHAR, ts TIMESTAMP)", "CREATE TABLE b (id BIGINT, v VARCHAR, ts TIMESTAMP)",
+                "CREATE MATERIALIZED VIEW mv AS SELECT v, count(*) AS c FROM a GROUP BY v", "CREATE SEQUENCE sq", "CREATE MACRO dbl(x) AS x * 2",
+                "CREATE TASK tk SCHEDULE '1 day' AS SELECT 1", "CREATE SHARE sh",
+            ] {
+                run(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let mut wrong = vec![];
+            for (code, all) in [
+                // (what a name names isn't there)
+                ("42704", &["DROP TASK nope", "DROP SECRET nope", "DROP SHARE nope", "DROP RECIPIENT nope", "ALTER SHARE nope ADD TABLE b", "DETACH nope",
+                            "COMMENT ON SEQUENCE nope IS 'x'", "CREATE TASK t2 AFTER nope AS SELECT 1", "GRANT SELECT ON SHARE sh TO RECIPIENT nope", "AWAIT 'nope'"][..]),
+                ("42703", &["SELECT COLUMNS('zz') FROM a", "CREATE MATERIALIZED VIEW m2 (PRIMARY KEY (zz)) AS SELECT id, v FROM b"]),
+                ("42883", &["SELECT dbl()", "SELECT dbl(1, 2)", "SELECT dbl(y => 1)", "COMMENT ON FUNCTION nope IS 'x'", "CALL run()"]),
+                ("3D000", &["CREATE DATABASE x CLONE nope", "ALTER DATABASE nope REFRESH a", "DROP SEQUENCE nodb.x.y"]),
+                // (it is there already)
+                ("42P07", &["CREATE MATERIALIZED VIEW a AS SELECT v, count(*) AS c FROM b GROUP BY v"]),
+                ("42701", &["CREATE TABLE c (id INT, id INT)"]),
+                // (it is another kind of thing)
+                ("42809", &["DROP TABLE mv", "ALTER MATERIALIZED VIEW a DETACH"]),
+                // (words that don't read)
+                ("42P01", &["COMMENT ON TABLE nope IS 'x'", "COMMENT ON VIEW nope IS 'x'"]),
+                ("3F000", &["COMMENT ON SCHEMA nope IS 'x'"]),
+                ("42601", &["ALTER TASK tk", "GRANT USAGE ON SCHEMA public TO rl", "COMMENT ON TABLE a IS 5", "CREATE TASK t2 AS SELECT 1",
+                            "CREATE USER u PASSWORD", "ALTER SEQUENCE sq", "BACKUP DATABASE", "IF true THEN SELECT 1", "PRINT", "LEAVE", "CREATE TYPE m AS ENUM ()", "CREATE OR REPLACE TABLE IF NOT EXISTS c (id INT)",
+                            "INSERT INTO b VALUES (1, 'x', NULL) ON CONFLICT DO UPDATE SET v = 'x'", "SELECT * FROM a ASOF JOIN b ON a.id = b.id", "REFRESH MATERIALIZED VIEW"]),
+                ("42P02", &["DECLARE PARAMETER $q INT; SELECT $q", "SELECT $1"]),
+                // (a value it doesn't take)
+                ("22023", &["CREATE MATERIALIZED VIEW m2 WITH (nope = 1) AS SELECT v, count(*) AS c FROM a GROUP BY v", "COPY a TO 'x.csv' (NOPE 1)", "ALTER SEQUENCE sq RESTART WITH -5", "ALTER SEQUENCE sq INCREMENT BY 0",
+                            "CREATE SECRET g (TYPE git, TOKEN 'x')",
+                            "SELECT * FROM a AT (TIMESTAMP => NULL)"]),
+                ("22007", &["CREATE MATERIALIZED VIEW m2 WITH (lateness = 'x') AS SELECT v, count(*) AS c FROM a GROUP BY v"]),
+                ("22015", &["CREATE MATERIALIZED VIEW m2 WITH (lateness = '9999999999999999999 weeks') AS SELECT v, count(*) AS c FROM a GROUP BY v"]),
+                ("0Z002", &["RAISE"]),
+                ("42P17", &["CREATE MATERIALIZED VIEW m2 AS SELECT v, count(*) AS c FROM b GROUP BY v EMIT FINAL"]),
+                // (it can't be done)
+                ("0A000", &["DO LANGUAGE nope $$ x $$", "CREATE MATERIALIZED VIEW m2 AS SELECT nextval('sq') AS r, id FROM a", "ALTER TABLE a RENAME TO nodb.x.y"]),
+                ("42P16", &["CREATE OR ALTER TABLE a (id BIGINT PRIMARY KEY)"]),
+                ("42712", &["SELECT * FROM a, a", "WITH x AS (SELECT 1), x AS (SELECT 2) SELECT * FROM x"]),
+            ] {
+                for sql in all {
+                    match run(sql).await {
+                        Ok(a) => wrong.push(format!("{sql}: answered {a}")),
+                        Err(e) if crate::codes::of(&e) == code => {}
+                        Err(e) => wrong.push(format!("{sql}: {}, not {code}: {e:#}", crate::codes::of(&e))),
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
             marks.abort();
         }
         .await

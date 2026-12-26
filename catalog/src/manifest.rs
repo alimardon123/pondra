@@ -158,6 +158,18 @@ pub fn sizes(md: &ParquetMetaData) -> std::collections::BTreeMap<String, u64> {
     out
 }
 
+/// Where the row groups of a file start, as the footer `md` says (`DataFile::split_offsets`): of a file of several in under 1 MB,
+/// which a scan shares among the cores by them (`morsels`). A bigger one it cuts by its bytes. Of very many (`STARTS`) every second or
+/// third and so on, so its entry stays short: a cut between any two is as good.
+pub fn split_offsets(md: &ParquetMetaData) -> Vec<u64> {
+    const STARTS: usize = 32;
+    let groups = md.row_groups();
+    match groups.len() > 1 && groups.iter().map(|g| g.compressed_size()).sum::<i64>() < 1 << 20 {
+        true => groups.iter().step_by(groups.len().div_ceil(STARTS)).filter_map(|g| Some(g.columns().first()?.byte_range().0)).collect(),
+        false => vec![],
+    }
+}
+
 /// A type whose files keep a range (floats too, from their rows: Parquet leaves NaN out of its own).
 pub fn orderable(t: &DataType) -> bool {
     t.is_integer() || t.is_floating() || matches!(t, DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 | DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) | DataType::Decimal128(..) | DataType::Boolean)

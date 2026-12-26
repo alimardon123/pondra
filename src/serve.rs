@@ -153,6 +153,12 @@ pub(crate) fn spelled_twice(meta: &TableMeta, key: &[String]) -> bool {
     meta.key.iter().zip(key).any(|(c, v)| v.parse::<f64>().is_ok_and(|x| x == 0.0 || x.is_nan()) && float(c))
 }
 
+/// May a key, its parts as they are written, equal a stored one that a lookup of it doesn't find: a float's zero or NaN
+/// (`spelled_twice`), or an interval ('24 hours' equals a stored '1 day')? SQL compares then.
+pub(crate) fn spelled_otherwise(meta: &TableMeta, key: &[String]) -> bool {
+    spelled_twice(meta, key) || meta.columns().any(|(n, t)| t.starts_with("Interval") && meta.key.iter().any(|k| k == n))
+}
+
 /// A key part typed by its column's type name, with no type parse and no cast: a whole number as digits, or a text, which
 /// is most keys. None for anything else, and for any step that fails (a sign alone, a number out of its type's range): the
 /// parse and the cast then decide, and say what they always said. Every value it types, they type the same.
@@ -1634,8 +1640,8 @@ async fn tail_hits(lake: &Lake, table: &str, meta: &TableMeta, keys: &[ArrayRef]
     for (n, (seg, by_batch)) in by_seg {
         let rows = lake.segment_rows(n, &seg, table).await?;
         for (b, found) in by_batch {
-            let batch = rows.get(b).context("a segment's batch is missing")?;
-            let against = Against::new(batch, &names, keys)?;
+            let batch = with_ids(&rows, b, n)?;
+            let against = Against::new(&batch, &names, keys)?;
             for (j, i) in found {
                 match against.equal(i, j) {
                     true => out[j] = Some(Hit::Log { rows: batch.clone(), i, n, b, ms: seg.ts_ms }),
@@ -1650,20 +1656,31 @@ async fn tail_hits(lake: &Lake, table: &str, meta: &TableMeta, keys: &[ArrayRef]
             if !seg.parts.contains_key(table) {
                 continue;
             }
-            for (b, batch) in lake.segment_rows(n, &seg, table).await?.iter().enumerate().rev() {
+            let rows = lake.segment_rows(n, &seg, table).await?;
+            for (b, batch) in rows.iter().enumerate().rev() {
                 let js: Vec<usize> = collided.iter().copied().filter(|&j| out[j].is_none()).collect();
                 if js.is_empty() {
                     return Ok(());
                 }
                 for (&j, found) in js.iter().zip(last_matches(batch, 0, &names, keys, &js)?) {
                     if let Some(i) = found {
-                        out[j] = Some(Hit::Log { rows: batch.clone(), i, n, b, ms: seg.ts_ms });
+                        out[j] = Some(Hit::Log { rows: with_ids(&rows, b, n)?, i, n, b, ms: seg.ts_ms });
                     }
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Batch `b` of segment `n`'s `rows`, its rows' ids as a read of the table gives them (`row_stamps::identified`): what another
+/// database's INSERT sent carries none, and an UPDATE by key then took its row for a new one, and counted it twice.
+fn with_ids(rows: &[RecordBatch], b: usize, n: u64) -> Result<RecordBatch> {
+    let batch = rows.get(b).context("a segment's batch is missing")?;
+    match batch.column_by_name(crate::text::ROW_ID) {
+        Some(ids) if ids.null_count() == 0 => Ok(batch.clone()),
+        _ => crate::row_stamps::identified(batch, n, rows[..b].iter().map(|b| b.num_rows() as u64).sum()),
+    }
 }
 
 /// `lookup`, with the row's `_version` (the commit that wrote it) and `_created_at` (µs): what a
