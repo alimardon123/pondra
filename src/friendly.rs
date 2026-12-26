@@ -4163,8 +4163,17 @@ pub(crate) fn calls_written(e: &mut Expr) {
     });
 }
 
-/// One expression's own forms.
+/// One expression's own forms (a call's FILTER goes with what it is written as: `dropped_clauses`).
 fn expression(e: &mut Expr) -> Result<()> {
+    let filtered = match e {
+        Expr::Function(f) if f.filter.is_some() => Some(crate::text::object(&f.name)),
+        _ => None,
+    };
+    respelt(e)?;
+    filtered.map_or(Ok(()), |name| crate::dropped_clauses::kept(&name, e))
+}
+
+fn respelt(e: &mut Expr) -> Result<()> {
     // (`x = ANY(list)`, `x <> ALL(list)`, `x LIKE ANY (…)`: `any_of`)
     if let Some(call) = over_a_list(e) {
         *e = call;
@@ -4860,16 +4869,10 @@ fn pivot(t: &TableFactor, found: Option<Vec<Column>>) -> Result<TableFactor> {
     let mut items = Vec::new();
     for (v, label) in &values {
         for a in aggregate_functions {
-            let Expr::Function(f) = &a.expr else { bail!(crate::codes::coded("42601", "PIVOT's aggregates are calls: sum(x), count(*)")) };
-            let mut f = f.clone();
-            let only = format!("{} = {v}", Printed(col));
-            f.filter = Some(Box::new(expr(&match &f.filter {
-                Some(w) => format!("({}) AND {only}", Printed(w)),
-                None => only,
-            })?));
+            let total = total_where(&a.expr, &format!("{} = {v}", Printed(col)))?;
             let agg = match default_on_null {
-                Some(d) => format!("COALESCE({}, {})", crate::text::print(&f), Printed(d)),
-                None => crate::text::print(&f),
+                Some(d) => format!("COALESCE({}, {})", Printed(&total), Printed(d)),
+                None => crate::text::print(&total),
             };
             let named = match (&a.alias, aggregate_functions.len()) {
                 (Some(n), _) => format!("{label}_{}", n.value),
@@ -4882,6 +4885,42 @@ fn pivot(t: &TableFactor, found: Option<Vec<Column>>) -> Result<TableFactor> {
     ensure!(!items.is_empty(), crate::codes::coded("22023", "PIVOT: no values to pivot on"));
     let q = query(&format!("SELECT * EXCLUDE ({}), {} FROM {} GROUP BY ALL", used.join(", "), items.join(", "), crate::text::print(&**table)))?;
     Ok(TableFactor::Derived { lateral: false, subquery: Box::new(q), alias: alias.clone(), sample: None })
+}
+
+/// `total`, a PIVOT's, of the rows where `only` holds: the condition is each aggregate's own, wherever it stands in the total
+/// (`coalesce(sum(x), 0)`, `round(avg(x), 1)`), beside a FILTER it has. A call the engine has no function for, a user's, is the
+/// aggregate where there is no other.
+fn total_where(total: &Expr, only: &str) -> Result<Expr> {
+    let named = |f: &Function| crate::text::object(&f.name);
+    let has = |v: &FunctionArguments, is: &dyn Fn(&Function) -> bool| crate::walk::visit_expressions(v, |e| match e {
+        Expr::Function(f) if is(f) => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    }).is_break();
+    let aggregate = |f: &Function| crate::engine::own_aggregate(&named(f));
+    let users = |f: &Function| !crate::engine::own_functions().contains(&named(f));
+    for is in [&aggregate as &dyn Fn(&Function) -> bool, &users] {
+        let (mut total, mut found) = (total.clone(), false);
+        let narrowed = crate::walk::visit_expressions_mut(&mut total, |e| match e {
+            Expr::Function(f) if is(f) && !has(&f.args, is) => {
+                found = true;
+                or_break((|| {
+                    f.filter = Some(Box::new(match f.filter.take() {
+                        Some(w) => expr(&format!("({}) AND {only}", Printed(&w)))?,
+                        None => expr(only)?,
+                    }));
+                    Ok(())
+                })())
+            }
+            _ => ControlFlow::Continue(()),
+        });
+        if let ControlFlow::Break(e) = narrowed {
+            return Err(e);
+        }
+        if found {
+            return Ok(total);
+        }
+    }
+    bail!(crate::codes::coded("42803", format!("PIVOT … USING takes a total, sum(x) or round(avg(x), 1): {} adds nothing up", Printed(total))))
 }
 
 /// The standard's UNPIVOT as two lists unnested side by side: `(SELECT * EXCLUDE (a, b),
@@ -6348,6 +6387,22 @@ mod tests {
         let e = unalias(&mut stmts[0]).expect_err("a UNION's ORDER BY naming a relation");
         let (code, text) = (crate::codes::of(&e).to_string(), e.to_string());
         assert_eq!((code.as_str(), text.as_str()), ("42P01", "invalid reference to FROM-clause entry for table \"t\": write x, the alias it has here"));
+    }
+
+    /// A pivot's condition is its aggregate's, also inside another call: `coalesce(sum(x), 0) FILTER (…)` was every value's total.
+    #[test]
+    fn a_pivots_condition_is_its_aggregates() {
+        for (total, said) in [
+            ("sum(x)", "sum(x) FILTER (WHERE g = 1)"),
+            ("coalesce(sum(x), 0)", "coalesce(sum(x) FILTER (WHERE g = 1), 0)"),
+            ("round(sum(x) FILTER (WHERE a OR b) / count(*), 1)", "round(sum(x) FILTER (WHERE (a OR b) AND g = 1) / count(*) FILTER (WHERE g = 1), 1)"),
+            ("round(my_total(x), 1)", "round(my_total(x) FILTER (WHERE g = 1), 1)"),
+            ("string_agg(upper(k), ',')", "string_agg(upper(k), ',') FILTER (WHERE g = 1)"),
+        ] {
+            assert_eq!(crate::text::print(&total_where(&expr(total).unwrap(), "g = 1").unwrap()), said, "{total}");
+        }
+        let e = total_where(&expr("round(x, 1)").unwrap(), "g = 1").unwrap_err().to_string();
+        assert!(e.contains("round(x, 1) adds nothing up"), "{e}");
     }
 
     /// DuckDB's PIVOT and UNPIVOT statements read as the old text pass wrote them (`reordered`), its clauses in any case,
