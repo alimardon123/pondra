@@ -20,13 +20,13 @@ use crate::store::{Lake, TableMeta};
 use crate::txn::{Keys, Reads};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use crate::clock::Instant;
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 
 /// How often a waiter looks again at its lock: a lapsed lease gives way within this.
 const TICK: Duration = Duration::from_millis(50);
@@ -80,9 +80,18 @@ pub struct Table {
     waiting: HashMap<String, (String, u64)>, // owner → the key it waits for, and its place's token
     aside: HashMap<String, String>, // party → its owner with a name of its own that waits (read through waiting, so an old one says nothing)
     flying: HashMap<String, HashSet<String>>, // table → the owners appending to it, past their row locks (`enter`)
-    closed: HashMap<String, usize>,         // table → the writers closing it (`close`): no new appender enters
+    closed: HashMap<String, BTreeSet<u64>>, // table → the writers closing it (`close`), numbered as they came: no new appender enters
+    at_gate: HashMap<String, Vec<AtGate>>,  // table → who waits to append to it while it is closed
+    left: Arc<Notify>, // (told as an appender leaves: a closer looks again)
     tokens: u64,
     swept: Instant,
+}
+
+/// An appender that found its table closed: the number it came by (`Table::tokens`, as the closers' are), and what tells it that it is in.
+struct AtGate {
+    owner: String,
+    came: u64,
+    let_in: oneshot::Sender<()>,
 }
 
 /// The answer to asking for a lock.
@@ -105,6 +114,8 @@ impl Table {
             aside: HashMap::new(),
             flying: HashMap::new(),
             closed: HashMap::new(),
+            at_gate: HashMap::new(),
+            left: Arc::default(),
             tokens: 0,
             swept: Instant::now(),
         }
@@ -197,14 +208,20 @@ impl Table {
         self.flying.values_mut().for_each(|owners| {
             owners.remove(owner);
         });
+        self.has_left();
+    }
+
+    /// An appender has left: a table with none left is forgotten, and the closers look again.
+    fn has_left(&mut self) {
         self.flying.retain(|_, owners| !owners.is_empty());
+        self.left.notify_waiters();
     }
 
     /// `owner` registers as appending to `table`, now that its row locks are its own (`take`). One already appending
     /// goes on; a new one waits while a writer has `table` closed (`close`), and `false` says so. Asking renews its lease.
     pub fn enter(&mut self, owner: &str, table: &str, now: Instant) -> bool {
         let appending = self.flying.get(table).is_some_and(|owners| owners.contains(owner));
-        if !appending && self.closed.get(table).is_some_and(|n| *n > 0) {
+        if !appending && self.closed.contains_key(table) {
             return false;
         }
         self.renew(owner, now);
@@ -218,7 +235,7 @@ impl Table {
         if let Some(owners) = self.flying.get_mut(table) {
             owners.remove(owner);
         }
-        self.flying.retain(|_, owners| !owners.is_empty());
+        self.has_left();
     }
 
     /// Does an owner with a lease that lasts append to `table`? A closer waits for it.
@@ -226,18 +243,47 @@ impl Table {
         self.flying.get(table).is_some_and(|owners| owners.iter().any(|o| self.leases.get(o).is_some_and(|until| *until > now)))
     }
 
-    /// One more writer closes `table` to new appends (`close`); `open` undoes it.
-    fn close(&mut self, table: &str) {
-        *self.closed.entry(table.to_string()).or_default() += 1;
+    /// A place at `table`'s gate, which `enter` found closed: told once `owner` appends to it (`open`).
+    fn wait_at_gate(&mut self, owner: &str, table: &str) -> oneshot::Receiver<()> {
+        let (let_in, opened) = oneshot::channel();
+        self.tokens += 1;
+        self.at_gate.entry(table.to_string()).or_default().push(AtGate { owner: owner.to_string(), came: self.tokens, let_in });
+        opened
     }
 
-    fn open(&mut self, table: &str) {
-        let left = self.closed.get_mut(table).map(|n| {
-            *n -= 1;
-            *n
+    /// One more writer closes `tables` to new appends (`close`), by the number it gets; `open` undoes it.
+    fn close(&mut self, tables: &[String]) -> u64 {
+        self.tokens += 1;
+        for t in tables {
+            self.closed.entry(t.clone()).or_default().insert(self.tokens);
+        }
+        self.tokens
+    }
+
+    /// Must closer `n` of `table` wait: for an append in flight, or an appender that came before it and hasn't been let in yet?
+    fn busy(&self, table: &str, n: u64, now: Instant) -> bool {
+        self.appending(table, now) || self.at_gate.get(table).is_some_and(|w| w.iter().any(|w| w.came < n && !w.let_in.is_closed()))
+    }
+
+    /// Closer `n` opens `table`: who came before every closer that is left enters now. COMMITs that overlap, each closing the table as
+    /// the last one lands, would never leave it open to an appender else.
+    fn open(&mut self, table: &str, n: u64, now: Instant) {
+        let first = self.closed.get_mut(table).and_then(|closers| {
+            closers.remove(&n);
+            closers.first().copied()
         });
-        if left == Some(0) {
+        if first.is_none() {
             self.closed.remove(table);
+        }
+        let (enter, wait): (Vec<_>, Vec<_>) = self.at_gate.remove(table).unwrap_or_default().into_iter().partition(|w| first.is_none_or(|n| w.came < n));
+        if !wait.is_empty() {
+            self.at_gate.insert(table.to_string(), wait);
+        }
+        for w in enter {
+            if w.let_in.send(()).is_ok() {
+                self.renew(&w.owner, now);
+                self.flying.entry(table.to_string()).or_default().insert(w.owner);
+            }
         }
     }
 
@@ -498,22 +544,32 @@ pub async fn take(node: &NodeState, lake: &Lake, owner: &str, keys: &[String], w
 /// closed (its lease renewed meanwhile, so the locks it holds last), as long as `wait` says.
 async fn enter(node: &NodeState, t: &Arc<Mutex<Table>>, owner: &str, table: &str, wait: Option<Duration>) -> Result<()> {
     let deadline = wait.map(|w| Instant::now() + w);
-    loop {
-        {
-            let mut t = t.lock().unwrap();
-            let now = Instant::now();
-            if t.enter(owner, table, now) {
-                return Ok(());
-            }
-            t.renew(owner, now);
+    let mut opened = {
+        let mut t = t.lock().unwrap();
+        let now = Instant::now();
+        if t.enter(owner, table, now) {
+            return Ok(());
         }
+        t.renew(owner, now);
+        t.wait_at_gate(owner, table)
+    };
+    loop {
         if ends_waits(node) {
             return Err(coded("57P01", STOPPED));
         }
+        let left = deadline.map_or(TICK, |d| d.saturating_duration_since(Instant::now()).min(TICK));
+        if tokio::time::timeout(left, &mut opened).await.is_ok() {
+            return Ok(()); // (`Table::open` let it in)
+        }
+        let mut t = t.lock().unwrap(); // (`open` lets in under it: what it hasn't yet, it won't once this gives up)
+        if opened.try_recv().is_ok() {
+            return Ok(());
+        }
         if deadline.is_some_and(|d| Instant::now() >= d) {
+            opened.close();
             return Err(coded("55P03", format!("canceling statement due to lock timeout: {table} is being written")));
         }
-        tokio::time::sleep(TICK).await;
+        t.renew(owner, Instant::now());
     }
 }
 
@@ -1172,12 +1228,14 @@ impl Drop for Hold {
 pub struct Gate {
     t: Arc<Mutex<Table>>,
     tables: Vec<String>,
+    n: u64,
 }
 
 impl Drop for Gate {
     fn drop(&mut self) {
         let mut t = self.t.lock().unwrap();
-        self.tables.iter().for_each(|n| t.open(n));
+        let now = Instant::now();
+        self.tables.iter().for_each(|table| t.open(table, self.n, now));
     }
 }
 
@@ -1188,31 +1246,32 @@ static NO_GATE: LazyLock<bool> = LazyLock::new(|| crate::env::is_set("PONDRA_TES
 /// closes `tables` before it reads or checks them (ADR-067 §7). No autocommitted write enters them meanwhile, and the
 /// appends already in flight are waited for, so what the writer reads includes them all. An autocommitted write works its
 /// rows out first and appends them after, so without the gate a change made between the two would be overwritten. Hold
-/// the gate until the commit is made: dropping it opens the tables again. An appender whose lease lapses (60 s) no longer
+/// the gate until the commit is made: dropping it opens the tables again, first to the appenders that came before the next closer, which
+/// waits for them in its turn, so neither COMMITs nor autocommitted writes keep the others out. An appender whose lease lapses (60 s) no longer
 /// holds the gate. The wait is `GATE_WAIT` at most: the closer holds the lake's lock meanwhile, and an append whose answer
 /// was lost keeps its table busy to its lease, so past that the writer is refused (40001) and the lake goes on.
 pub async fn close(lake: &Lake, tables: &[String]) -> Result<Gate> {
     let t = table(lake)?;
     if *NO_GATE {
-        return Ok(Gate { t, tables: vec![] });
+        return Ok(Gate { t, tables: vec![], n: 0 });
     }
-    {
-        let mut table = t.lock().unwrap();
-        tables.iter().for_each(|n| table.close(n));
-    }
-    let gate = Gate { t: t.clone(), tables: tables.to_vec() }; // (opened when dropped, however the wait below ends)
+    let n = t.lock().unwrap().close(tables);
+    let gate = Gate { t: t.clone(), tables: tables.to_vec(), n }; // (opened when dropped, however the wait below ends)
     let until = Instant::now() + GATE_WAIT;
+    let leaves = t.lock().unwrap().left.clone();
     loop {
+        let mut left = std::pin::pin!(leaves.notified());
+        left.as_mut().enable(); // (listening before it looks: an appender that leaves between the two is heard)
         let busy = {
             let table = t.lock().unwrap();
             let now = Instant::now();
-            tables.iter().find(|n| table.appending(n, now)).cloned()
+            tables.iter().find(|name| table.busy(name, n, now)).cloned()
         };
         let Some(busy) = busy else { return Ok(gate) };
         if Instant::now() >= until {
             return Err(crate::codes::coded("40001", format!("could not serialize access due to concurrent update of {busy}: a write to it outside a transaction is still in flight (try again)")));
         }
-        tokio::time::sleep(TICK).await;
+        let _ = tokio::time::timeout(TICK, left).await; // (a lease that lapses tells no one)
     }
 }
 
@@ -1541,13 +1600,25 @@ mod tests {
     fn a_closed_table_admits_no_new_appender_until_it_opens() {
         let (mut t, now) = (lease_table(), Instant::now());
         assert!(t.enter("A", "x", now), "an appender enters an open table");
-        t.close("x");
+        let x = ["x".to_string()];
+        let first = t.close(&x);
         assert!(!t.enter("B", "x", now), "a new appender waits while the table is closed");
         assert!(t.enter("A", "x", now), "one already appending goes on");
         assert!(t.appending("x", now), "A's append is what a closer waits for");
         t.leave("A", "x");
         assert!(!t.appending("x", now), "once A left, a closer need not wait for it");
-        t.open("x");
+        let (mut c, gone) = (t.wait_at_gate("C", "x"), t.wait_at_gate("D", "x"));
+        drop(gone);
+        let second = t.close(&x);
+        let mut e = t.wait_at_gate("E", "x");
+        assert!(!t.busy("x", first, now) && t.busy("x", second, now), "the second closer waits for C, which came before it");
+        t.open("x", first, now);
+        assert!(c.try_recv().is_ok() && t.appending("x", now), "C appends as the first opens, with the second waiting");
+        assert!(e.try_recv().is_err(), "E came after the second");
+        t.leave("C", "x");
+        assert!(!t.busy("x", second, now), "D stopped waiting, and E is let in after it");
+        t.open("x", second, now);
+        assert!(e.try_recv().is_ok());
         assert!(t.enter("B", "x", now), "open again: B enters");
     }
 
@@ -1595,6 +1666,44 @@ mod tests {
         drop(gate);
         waiting.await.expect("the task").expect("B enters once the gate opens");
         release(&lake, "B");
+    }
+
+    /// Who waits at a gate goes on as soon as it may, not at its next look (`TICK`): a COMMIT waits for the appends in flight with
+    /// the lake's turn in its hand, and every other writer of the lake waits behind it. An appender gets in between two closers.
+    #[tokio::test]
+    async fn a_gate_is_passed_as_soon_as_it_can_be() {
+        let lake = Lake::open(&format!("memory://test-locks-{}", uuid::Uuid::new_v4()), true, false, NodeState::unhosted()).await.expect("a lake");
+        let appends = |owner: String| {
+            let lake = lake.clone();
+            async move { take(&crate::node_state::NodeState::unhosted(), &lake, &owner, &[], None, Some("x")).await }
+        };
+        let closes = || {
+            let lake = lake.clone();
+            tokio::spawn(async move { close(&lake, &["x".to_string()]).await })
+        };
+        let soon = || tokio::time::sleep(Duration::from_millis(1));
+        tokio::time::pause(); // (from here the clock moves only while every task waits for it)
+        let start = tokio::time::Instant::now();
+        for round in 0..20 {
+            let (first, next) = (format!("A{round}"), format!("B{round}"));
+            appends(first.clone()).await.expect("the first appends to x");
+            let closer = closes();
+            soon().await;
+            release(&lake, &first);
+            let gate = closer.await.expect("the task").expect("the gate");
+            let waiting = tokio::spawn(appends(next.clone()));
+            soon().await;
+            let closer = closes(); // (before the first opens, as COMMITs overlap: the one that waited is in all the same)
+            soon().await;
+            assert!(!closer.is_finished(), "it came after an appender that waits");
+            drop(gate);
+            waiting.await.expect("the task").expect("the next enters");
+            soon().await;
+            assert!(!closer.is_finished(), "the closer after it waits for its append");
+            release(&lake, &next);
+            closer.await.expect("the task").expect("the gate");
+        }
+        assert!(start.elapsed() < TICK * 4, "20 rounds of four waits: {:?}", start.elapsed());
     }
 
     #[tokio::test]
