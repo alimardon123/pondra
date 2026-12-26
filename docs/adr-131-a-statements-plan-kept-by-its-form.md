@@ -49,4 +49,4 @@ The lookups that skip the plan altogether take one shape of statement each. This
 
 ## Checks
 
-Invariant 629 (`docs/agents/invariants/sql-and-optimizer.md`): a kept plan answers as the values' own would. Its test, `a_statement_sent_again_takes_the_plan_kept_for_its_form`, asks 21 forms with other values, over tables in the log, in files, in both and changed, each beside the same statement with its values written in.
+Invariant 633 (`docs/agents/invariants/sql-and-optimizer.md`): a kept plan answers as the values' own would. Its test, `a_statement_sent_again_takes_the_plan_kept_for_its_form`, asks 21 forms with other values, over tables in the log, in files, in both and changed, each beside the same statement with its values written in.
