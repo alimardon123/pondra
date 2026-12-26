@@ -7,7 +7,7 @@ import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
 
 A materialized view is a query the node keeps current as rows arrive and change. Most views take each
 new row, and each change, in the same commit as the rows, so a read never lags behind its table. A few,
-such as a median, a top N or a window over every row (`row_number()`), catch up a moment after the commit: see
+such as a median, a top N or a window (`row_number()`), catch up a moment after the commit: see
 [kept by key](#medians-and-distinct-counts-kept-by-key) and [run whole](#anything-else-run-whole).
 Use a view where you would otherwise run the same query again and again.
 
@@ -241,12 +241,39 @@ bob   home      2
 Each key's first rows (`row_number()`, `rank()` or `dense_rank()` kept under `<= n`, as `last_click`
 is) and a top N of all rows (`ORDER BY … LIMIT n`, below) are kept from the change while rows are
 only added: a run reads the added rows and the view's own rows of their keys, never the table, as a
-row goes in only ahead of its key's n-th. An `UPDATE` or `DELETE` of the table works its keys out
-again from it, or a top N whole. `pondra.flows` says so in its `reason`.
+row goes in only ahead of its key's n-th. That holds through a join too, such as the three dearest
+orders of each region, while rows are added to one of its tables at a time. An `UPDATE` or `DELETE` of
+the table works its keys out again from it, or a top N whole. `pondra.flows` says so in its `reason`.
+
+A running total, a row's number, the value before it or the average of the last ten rows is kept from
+the change too, while rows come in the window's order: a new row goes on from its key's last row in the
+view. Select the columns the window is split and ordered by, as the view finds its last rows by them.
+
+```sql
+-- Each user's spending so far
+CREATE MATERIALIZED VIEW spent AS
+  SELECT user, ts, amount, sum(amount) OVER (PARTITION BY user ORDER BY ts) AS so_far
+  FROM clicks;
+
+-- Every row, with the total up to it
+SELECT * FROM spent ORDER BY user, ts;
+```
+
+```text
+user  ts                   amount  so_far
+ann   2026-09-29 10:00:05  1       1
+ann   2026-09-29 10:01:10  3       4
+ann   2026-09-29 10:02:00  5       9
+bob   2026-09-29 10:00:40  2       2
+```
+
+A row that comes late, an `UPDATE` or a `DELETE` works its keys out again from the table, and so does
+every commit where the total is of a `DOUBLE`. With no `PARTITION BY` there is one total, and those run the
+whole query again.
 
 ### Anything else: run whole
 
-Every other query is a materialized view too: a top N (`ORDER BY … LIMIT`) after an `UPDATE` or `DELETE`, a window over every row,
+Every other query is a materialized view too: a top N (`ORDER BY … LIMIT`) after an `UPDATE` or `DELETE`, a window over every row (but a running total whose rows come in order, above),
 a `UNION`, a `RIGHT` or `FULL` join, a `WITH RECURSIVE`, a subquery over its own table, a median across a join that moves with every commit, a filter on `now()`, or a table's changes
 (`changes(t)`) or its past (`t AT (…)`). A view with no `GROUP BY` whose subquery reads another table (`IN`, `EXISTS`, a scalar subquery), or a join of another materialized view (unless that view is kept row by row and comes first in the join), runs whole too. Its query
 runs whole again after a commit changes a table it reads, at most so often that its runs take a
