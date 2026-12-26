@@ -1,4 +1,4 @@
-# ADR-156: a query is planned in fewer rounds, and what was worked out is not worked out again
+# ADR-157: a query is planned in fewer rounds, and what was worked out is not worked out again
 
 **Date:** 2026-12-26 · **Status:** accepted, built · **Builds on:** ADR-099 (DataFusion with changes of our own)
 
@@ -29,7 +29,7 @@ some hundred rules, no one of them over a tenth. Three things in it were work do
 
 The first rests on each rule saying rightly whether it changed the plan. Four of DataFusion's didn't: two filters or two limits made
 one, a limit written anew, `NOT IN` of a few values spelled out, and an equality's sides swapped. They do now, and a debug build stops
-at a rule that doesn't, so every unit test that plans a query checks all of them, ours too (invariant 626).
+at a rule that doesn't, so every unit test that plans a query checks all of them, ours too (invariant 628).
 
 ## What it gives
 

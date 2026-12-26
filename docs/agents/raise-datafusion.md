@@ -1,6 +1,6 @@
 # Raising DataFusion or Arrow, with our changes to them
 
-Use this when a crate named under `[patch.crates-io]` in `Cargo.toml` gets a new version, or when our own change to one changes. Why we hold changes, and what they are: `docs/adr-099-datafusion-with-our-changes.md`, `docs/adr-102-the-parser-with-our-changes.md`, `docs/adr-150-hash-tables-of-half-the-size.md` and `docs/adr-156-a-plan-in-fewer-rounds.md`.
+Use this when a crate named under `[patch.crates-io]` in `Cargo.toml` gets a new version, or when our own change to one changes. Why we hold changes, and what they are: `docs/adr-099-datafusion-with-our-changes.md`, `docs/adr-102-the-parser-with-our-changes.md`, `docs/adr-150-hash-tables-of-half-the-size.md` and `docs/adr-157-a-plan-in-fewer-rounds.md`.
 
 The changed crates are on a branch of this repository that shares no history with main and holds nothing else. Its first commit is the crates as crates.io publishes them, the ones after it are our changes, and both manifests (`Cargo.toml`, `web/Cargo.toml`) name the last commit in full. Never push to that branch again once main names its commit: a new version is a new branch, and a tag of its own holds each commit main has named, so an older checkout builds after the branch is gone.
 
