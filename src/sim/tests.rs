@@ -1734,6 +1734,23 @@ async fn an_insert_by_position_right_after_a_column_move_keeps_the_new_order() {
     }
 }
 
+/// Rows sent to a follower for a table its leader made a moment ago: the follower, whose stream brings the table half a second
+/// late, waits for what its leader has before it says there is none (42P01). A name no node has is still refused.
+#[tokio::test(start_paused = true)]
+async fn rows_sent_to_a_follower_right_after_its_leader_made_the_table_go_in() {
+    for seed in seeds() {
+        let c = three(seed).await;
+        c.faults(2).everywhere(Odds { fail: 0.0, lost: 0.0, slow: Duration::from_millis(500) });
+        for k in 0..20 {
+            c.sql(0, &format!("CREATE TABLE t{k} (id BIGINT)")).await.unwrap();
+            let (status, said) = c.ask(2, "POST", &format!("/append/t{k}"), b"{\"id\": 1}".to_vec()).await.unwrap();
+            assert_eq!(status, 200, "seed {seed}: t{k}: {}\n{}", String::from_utf8_lossy(&said), c.met());
+        }
+        let (status, said) = c.ask(2, "POST", "/append/none", b"{\"id\": 1}".to_vec()).await.unwrap();
+        assert!(status == 404 && String::from_utf8_lossy(&said).contains("no table none"), "seed {seed}: {status} {}", String::from_utf8_lossy(&said));
+    }
+}
+
 /// How many rows member `m` sees with `seq = k`, or none while it can't say.
 async fn seen_with(c: &Cluster, m: usize, k: i64) -> Option<i64> {
     let a = c.sql(m, &format!("SELECT count(*) AS n FROM events WHERE seq = {k}")).await.ok()?;
