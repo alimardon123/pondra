@@ -178,6 +178,7 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     rules.push(Arc::new(crate::zeros_in::ZerosIn)); // (after the simplifier, which makes ORed `=`s of a column one IN list)
     rules.push(Arc::new(crate::multiply::Products)); // (a DECIMAL product in native integers when its values are small)
     rules.push(Arc::new(CheapFirst));
+    rules.push(Arc::new(crate::one_set::OneSet)); // (after the GROUP BY of a COUNT(DISTINCT) is made: counts under FILTERs share a set)
     rules.push(Arc::new(AsyncBelow)); // (last: after COUNT(DISTINCT) became a GROUP BY)
     rules
 }
@@ -1742,9 +1743,14 @@ impl OptimizerRule for GroupOnlyJoined {
 fn filtered_leaf(p: &Arc<LogicalPlan>, col: &Column) -> Option<LogicalPlan> {
     match p.as_ref() {
         LogicalPlan::Join(j) if j.join_type == JoinType::Inner => [&j.left, &j.right].into_iter().find(|s| s.schema().has_column(col)).and_then(|s| filtered_leaf(s, col)),
-        LogicalPlan::Filter(f) if matches!(f.input.as_ref(), LogicalPlan::TableScan(_)) => Some(p.as_ref().clone()),
+        LogicalPlan::Filter(f) if matches!(f.input.as_ref(), LogicalPlan::TableScan(t) if !recursive(t)) => Some(p.as_ref().clone()),
         _ => None,
     }
+}
+
+/// Is `t` a recursive query's read of its own rows, which it may have one of.
+fn recursive(t: &datafusion::logical_expr::TableScan) -> bool {
+    datafusion::datasource::source_as_provider(&t.source).is_ok_and(|p| p.is::<datafusion::catalog::cte_worktable::CteWorkTable>())
 }
 
 /// `p` (through aliases, projections and HAVING filters, down to a grouping by `col`) with the
@@ -2299,6 +2305,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.push(Arc::new(crate::held::Windows)); // (last: nothing after it moves a window)
     rules.push(looked(Arc::new(crate::few_groups::FewGroups::default()))); // (after it: a partial aggregate's groups found with a table of its own while they're few, once nothing moves it)
     rules.push(looked(Arc::new(crate::nans::NanBounds))); // (every filter, a dynamic one too, is in its scan)
+    rules.push(Arc::new(crate::range_join::Rule)); // (and those it leaves a nested loop:)
     rules.push(Arc::new(crate::nested_rows::Rule)); // (the joins are where they will run)
     rules.push(Arc::new(crate::packed_sort::PackedSorts)); // (last of those that know a sort by its type)
     rules.push(looked(Arc::new(crate::one_report::OneReport))); // (last: the joins have their filters and are where they will run)

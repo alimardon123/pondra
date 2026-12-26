@@ -146,7 +146,7 @@ fn by_words(sql: &str) -> &'static str {
         "CREATE" | "ALTER" | "DROP" if about(&["USER", "ROLE", "TOKEN", "SECRET", "SHARE", "RECIPIENT", "PROVIDER"]) => "role",
         "ATTACH" if sql.to_uppercase().contains("TOKEN") => "role", // (a share's profile: its token is a secret)
         "ALTER" if about(&["DATABASE"]) && sql.to_lowercase().contains("protected") => "role", // (who may change a protected database's projects: ADR-058)
-        "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "ATTACH" | "DETACH" | "COMMENT" | "UNDROP" | "OPTIMIZE" | "VACUUM" | "CHECKPOINT" | "INSTALL" | "UNINSTALL" => "ddl",
+        "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "ATTACH" | "DETACH" | "COMMENT" | "UNDROP" | "OPTIMIZE" | "VACUUM" | "CHECKPOINT" | "INSTALL" | "UNINSTALL" | "BACKUP" | "RESTORE" | "REFRESH" => "ddl",
         "FORCE" if about(&["INSTALL"]) => "ddl", // (FORCE INSTALL: an extension, as INSTALL is)
         "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY" | "UPSERT" => "write",
         "WITH" if crate::with_writes::of(sql).is_some() => "write", // (`WITH d AS (DELETE …) INSERT …`: its writes, by their CTEs)
@@ -797,6 +797,7 @@ mod tests {
         assert_eq!(class("ALTER DATABASE dev REFRESH t"), "ddl");
         assert_eq!(class("CREATE TABLE t (a INT)"), "ddl");
         assert_eq!((class("INSTALL words FROM 'https://x.org/words.wasm'"), class("force install words"), class("UNINSTALL words")), ("ddl", "ddl", "ddl"));
+        assert_eq!((class("BACKUP DATABASE lake TO 's3://b/x'"), class("RESTORE TABLE t TO VERSION AS OF 3"), class("REFRESH MATERIALIZED VIEW m")), ("ddl", "ddl", "ddl"));
         assert_eq!(class("LOAD words"), "read");
         assert_eq!(class("insert into t values (1)"), "write");
         assert_eq!(class("CALL p(1)"), "function");

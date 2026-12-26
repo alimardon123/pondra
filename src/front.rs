@@ -376,6 +376,7 @@ pub fn expand_front<'a, H: Host + 'static>(host: &'a H, sql: &'a str, views: &'a
 async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashMap<String, String>) -> Result<Expanded> {
     // (the registry's passes, each where its trigger is in the text, `passes.rs`: first the refusals, by name and with what
     // to write (1.1's statements, `kept.rs`; another database's, `dialect_stmts.rs`; MATCH_RECOGNIZE's SUBSET, `pattern.rs`))
+    let (given, sql) = (sql, &*crate::text::uncommented(sql)); // (a comment beside a SHOW or a DESCRIBE changes nothing; every place in it stays)
     let (passes, input) = (crate::passes::get(), sql);
     let fired = passes.refuse(sql)?;
     let sql = &match Host::own(host, sql).await? {
@@ -408,7 +409,8 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
     let as_written = || {
         Ok(match crate::expander::named_apart(sql) {
             Some(apart) => Expanded { headings: crate::headings::written(sql), ..Expanded::of_text(apart) },
-            None => Expanded { text: sql.to_string(), tree: None, sent: Places::of(sql, input), headings: None }, // (the caller's own, unless a text pass or the host's statements changed it)
+            // (the caller's own, its comments with it for the history, unless a text pass or the host's statements changed it)
+            None => Expanded { text: if sql == input { given } else { sql }.to_string(), tree: None, sent: Places::of(sql, input), headings: None },
         })
     };
     let measure_views = Host::measure_views(host, sql).await?;

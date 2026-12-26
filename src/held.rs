@@ -880,7 +880,7 @@ mod tests {
     fn the_window_rule_is_the_last_physical_rule() {
         let names: Vec<String> = crate::optimize::physical_rules().iter().map(|r| r.name().to_string()).collect();
         let at = names.iter().position(|n| n == "held_windows").expect("held_windows");
-        assert_eq!(names[at + 1..], ["few_groups", "nan_bounds", "nested_rows", "packed_sorts", "one_report", "keys_in_scan", "Onces"], "{names:?}");
+        assert_eq!(names[at + 1..], ["few_groups", "nan_bounds", "range_joins", "nested_rows", "packed_sorts", "one_report", "keys_in_scan", "Onces"], "{names:?}");
         assert!(["lean_sorts", "lean_builds"].iter().all(|r| names.iter().any(|n| n == r)), "{names:?}");
     }
 

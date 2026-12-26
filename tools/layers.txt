@@ -245,6 +245,7 @@ kept_order engine
 refusals engine
 lateral engine
 using engine
+scopes engine
 folded engine
 tried engine
 list_reduce engine
@@ -275,6 +276,7 @@ advisory engine
 median engine
 morsels engine
 multiply engine
+one_set engine
 once engine
 one_row engine
 short_lists engine
@@ -290,6 +292,7 @@ checked engine
 best_rows engine
 first_rows engine
 packed_sort engine
+range_join engine
 window_frames engine
 first_values engine
 windows_by_batch engine

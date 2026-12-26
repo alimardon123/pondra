@@ -416,7 +416,7 @@ pub const CORE: &[Setting] = &[
         `/watch/{t}?after=N` replays every change since N (upserts and deletes of keyed tables included). 0: only `--retain-secs`.").shows("0")
         .on(Topic::Housekeeping, r#"keep the log this many seconds as a change feed: `/watch/{table}?after=N` and Kafka consumers can replay every change since then. The same as `--changelog-secs`"#),
     node("PONDRA_CODEC", Text, No)
-        .on(Topic::Memory, r#"how data files are compressed: `zstd` (level 1: small files every engine reads), `lz4` (cheapest to decode; Trino and Athena don't read it), `snappy` or `none`"#)
+        .on(Topic::Memory, r#"how data files are compressed: `zstd` (level 1: small files every engine reads), `lz4` (cheapest to decode; Trino and Athena don't read it), `snappy` or `none`. A Snappy file loaded into a lake in memory stays Snappy"#)
         .says_default(r#"`zstd`"#),
     node("PONDRA_CONFIG_DIR", Path, No)
         .on(Topic::Memory, r#"where a node keeps what it keeps for its machine: the console's [settings](/pondra/start/console/#settings) (`console.json`) and the Python chosen in it (`python.txt`)"#)
@@ -703,6 +703,8 @@ pub const CORE: &[Setting] = &[
         .on(Topic::Access, r#"the token a program presents: `pondra run` (`--token`), a write made with `pondra sql`, and a node's calls to other nodes, which use it before the admin token"#),
     command("PONDRA_TRIES", Int, Is("0"))
         .on(Topic::SetByPondra, r#"set by `pondra sql`: how many times a write has started over after another node took the lake"#),
+    starter("PONDRA_GIVEN", Text, No)
+        .on(Topic::SetByPondra, r#"set by `pondra.connect("lake", …)` and `connect("lake", {…})` in JavaScript, for a node they start beside the program: the names of the settings it was given, so that a misspelt one is refused"#),
     starter("PONDRA_NODE_KEY", Secret, No)
         .on(Topic::SetByPondra, r#"set by `pondra serve`, from the lake's own key, when this isn't set: the key nodes call each other with when no admin or other token is set. Every node of a lake has the same one"#),
     starter("PONDRA_OWNER_KEY", Secret, No)
