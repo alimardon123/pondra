@@ -745,6 +745,33 @@ def addresses(con):
     return checks
 
 
+def times():
+    """Dates and times as Python's (`pondra.values`, by NumPy) are pyarrow's own, whatever the zone, the fold and the year."""
+    from pondra.values import dicts, pylist
+    r, year = random.Random(3), 365 * 86400
+
+    def column(t, low, high):
+        kind = pa.int32() if pa.types.is_date32(t) else pa.int64()
+        return pa.chunked_array([pa.array([None if r.random() < 0.1 else r.randint(low, high) for _ in range(500)], kind).cast(t) for _ in range(3)])
+
+    def whole(vs):
+        return [(type(v), v, getattr(v, "tzinfo", None), getattr(v, "fold", None)) for v in vs]
+    zones = (None, "UTC", "+02:00", "America/New_York", "Asia/Kolkata", "Australia/Lord_Howe")
+    columns = {"date": column(pa.date32(), -700_000, 2_900_000), "none": pa.chunked_array([pa.array([None], pa.date32())]), "empty": pa.chunked_array([], pa.date32())}
+    columns.update({f"{unit} {zone}": column(pa.timestamp(unit, zone), -60 * year * k, 80 * year * k) for unit, k in (("s", 1), ("us", 10**6)) for zone in zones})
+    checks = {f"a column's values are pyarrow's: {name}": whole(pylist(c)) == whole(c.to_pylist()) for name, c in columns.items()}
+    t = pa.table({"a": range(1500), "d": columns["date"], "at": columns["us UTC"], "s": [[1]] * 1500})
+    checks["a table's rows are pyarrow's, their keys in its order"] = dicts(t) == t.to_pylist() and list(dicts(t)[0]) == t.column_names
+    two = pa.Table.from_arrays([columns["date"], columns["us None"]], ["x", "x"])
+    checks["and those of two columns of one name"] = dicts(two) == two.to_pylist()
+    try:
+        pylist(pa.chunked_array([pa.array([2**31 - 1], pa.int32()).cast(pa.date32())]))
+        checks["a year Python has no date for is refused"] = False
+    except OverflowError:
+        checks["a year Python has no date for is refused"] = True
+    return checks
+
+
 def main():
     import frame_verbs  # (tools/frame_verbs.py: both frame files' generated verbs match the spec, or this stops here)
     frame_verbs.check_or_exit()
@@ -798,6 +825,9 @@ def main():
         shown = addresses(con)
         print(json.dumps({"addresses": shown}), flush=True)
         kept.update(shown)
+        timed = times()
+        print(json.dumps({"times": timed}), flush=True)
+        kept.update(timed)
         if not only:  # (PySpark's own examples, on a node of their own; its ratchet is in spark_golden/baseline.json)
             golden = subprocess.run([sys.executable, os.path.join(HERE, "spark_golden", "check.py"), "--port", str(A.port + 10)])
             kept["pyspark's docstring examples (spark_golden/check.py)"] = golden.returncode == 0

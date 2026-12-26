@@ -242,6 +242,7 @@ def apply(head, parts):
     table function, once, answering rows."""
     import pyarrow as pa
     from pondra import client
+    from pondra.values import pylist
     args = pa.ipc.open_stream(parts[0]).read_all()
     out = pa.ipc.open_stream(parts[1]).schema
     key, (compiled, entry) = code(head)
@@ -265,7 +266,7 @@ def apply(head, parts):
                 nulls = pc.or_(*[pc.is_null(args.column(i)) for i in range(args.num_columns)]) if args.num_columns > 1 else pc.is_null(args.column(0))
                 values = pc.if_else(nulls, pa.scalar(None, ret), values)
         else:
-            cols = [[_json_in(v, i < len(wanted) and wanted[i]) for v in args.column(i).to_pylist()] for i in range(args.num_columns)]
+            cols = [[_json_in(v, i < len(wanted) and wanted[i]) for v in pylist(args.column(i))] for i in range(args.num_columns)]
             rows = zip(*cols) if cols else [()] * n
             strict = head.get("strict")
             values = to_array([None if strict and any(v is None for v in r) else f(*r) for r in rows], ret, n, head.get("json_returns"))

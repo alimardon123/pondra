@@ -23,6 +23,7 @@ import weakref
 
 from .. import client as _client
 from ..frame import Frame, _literal, _quote, _cast_sql, _table_name, sql_expr, trailing_order
+from ..values import pylist
 from . import errors, types
 from .udtf import AnalyzeArgument
 
@@ -2321,10 +2322,8 @@ class DataFrame:
         names = self._names_shown or t.column_names
         convert = [_converts(f.type) for f in t.schema]
         out = []
-        for r in t.to_pylist():
-            vals = list(r.values())
-            if any(convert):
-                vals = [_py(v, f.type) if c else v for v, f, c in zip(vals, t.schema, convert)]
+        columns = [[_py(v, f.type) for v in pylist(c)] if converts else pylist(c) for c, f, converts in zip(t.columns, t.schema, convert)]
+        for vals in zip(*columns) if columns else [()] * t.num_rows:
             row = Row(*vals)
             row.__fields__ = list(names)  # (two of one name kept, as PySpark's Row keeps them)
             out.append(row)

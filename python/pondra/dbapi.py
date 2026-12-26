@@ -19,6 +19,7 @@ import re
 import time
 
 from .client import PondraError, _GONE, _code, _has_arrow, _shown, connect as _connect, _error_kind
+from .values import pylist
 
 apilevel = "2.0"
 threadsafety = 1  # threads may share this module, not a connection
@@ -175,7 +176,7 @@ def _python_values(column):
     import pyarrow as pa
     if pa.types.is_interval(column.type):
         return [_interval(v) for v in column.to_pylist()]
-    return column.to_pylist()
+    return pylist(column)
 
 
 def _type_code(t):

@@ -24,6 +24,8 @@ import re
 import socket
 import uuid
 
+from .values import dicts
+
 _ids = itertools.count(1)
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -1035,7 +1037,7 @@ class Frame:
     def rows(self):
         """Its rows, as dicts (with no pyarrow here, as the node's JSON gives them)."""
         r = self._con._frame_rows(self)
-        return r if isinstance(r, list) else _shown(r).to_pylist()
+        return r if isinstance(r, list) else dicts(_shown(r))
 
     def rows_behind(self, where=None, limit=None, **cell):
         """The rows behind this frame's numbers: `WITH q AS (<this query>) SELECT * FROM pondra.rows_behind(q.*)`, the cell's keywords

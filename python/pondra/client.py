@@ -22,6 +22,7 @@ import warnings
 
 from .frame import _AS_IS, Frame, _installed, _literal, _plain, _quote, _shown, inner, sql_type, trailing_order
 from .statements import Statements
+from .values import dicts
 
 _names = itertools.count(1)
 _last = None  # the newest connection (what `%%sql` cells and `pondra.sql` use)
@@ -136,7 +137,7 @@ class Result:
         return _installed("polars", "to_polars()").from_arrow(_shown(self.to_arrow()))
 
     def rows(self):
-        return self._rows if self._rows is not None else _shown(self.to_arrow()).to_pylist()
+        return self._rows if self._rows is not None else dicts(_shown(self.to_arrow()))
 
     def show(self, n=20):
         """Its first `n` rows, as a text table (as a frame's `show`)."""
