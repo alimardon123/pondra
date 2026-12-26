@@ -66,30 +66,35 @@ struct Scope {
 #[derive(Default)]
 struct Gather {
     scopes: Vec<Scope>,
-    /// The CTEs of the queries around the one entered, and whether any of them is RECURSIVE.
-    ctes: Vec<ast::Cte>,
+    /// The CTEs the query entered may read, each with where its query stands in the statement, and whether any of them is RECURSIVE.
+    ctes: Vec<(usize, ast::Cte)>,
     recursive: bool,
-    /// Each open query's CTE count and RECURSIVE flag before it: what leaving it puts back.
-    open: Vec<(usize, bool)>,
+    /// Each open query's CTE count and RECURSIVE flag before it, and the CTEs it can't read: what leaving it puts back.
+    open: Vec<(usize, bool, Vec<(usize, ast::Cte)>)>,
 }
 
 impl ast::Visitor for Gather {
     type Break = ();
 
     fn pre_visit_query(&mut self, q: &ast::Query) -> ControlFlow<()> {
-        self.open.push((self.ctes.len(), self.recursive));
+        let at = |q: &ast::Query| std::ptr::from_ref(q) as usize;
+        // (a CTE's own query reads the CTEs before it: one that read itself could never be planned, so its items had no columns)
+        let own = self.ctes.iter().position(|(i, _)| *i == at(q)).filter(|_| !self.recursive);
+        let hidden = own.map_or_else(Vec::new, |i| self.ctes.split_off(i));
+        self.open.push((self.ctes.len(), self.recursive, hidden));
         if let Some(with) = &q.with {
-            self.ctes.extend(with.cte_tables.iter().cloned());
+            self.ctes.extend(with.cte_tables.iter().map(|c| (at(&c.query), c.clone())));
             self.recursive |= with.recursive;
         }
-        let with = (!self.ctes.is_empty()).then(|| ast::With { with_token: AttachedToken::empty(), recursive: self.recursive, cte_tables: self.ctes.clone() });
+        let with = (!self.ctes.is_empty()).then(|| ast::With { with_token: AttachedToken::empty(), recursive: self.recursive, cte_tables: self.ctes.iter().map(|(_, c)| c.clone()).collect() });
         self.scopes.push(scope_of(&q.body, with));
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
-        if let Some((n, recursive)) = self.open.pop() {
+        if let Some((n, recursive, hidden)) = self.open.pop() {
             self.ctes.truncate(n);
+            self.ctes.extend(hidden);
             self.recursive = recursive;
         }
         ControlFlow::Continue(())
@@ -208,42 +213,19 @@ async fn written_in(state: &SessionState, stmt: &mut DfStatement, said: &str) ->
     if matches!(tree, ast::Statement::Update(_) | ast::Statement::Delete(_) | ast::Statement::Merge(_)) {
         return false;
     }
-    // (a WITH's CTEs are written first, in turn: a probe of a name reads the CTEs before it as they are written)
+    // (a name of a CTE whose own query names a row is written once that query is: each round writes what the one before let be read)
     let mut changed = false;
-    if let ast::Statement::Query(q) = tree {
-        changed = ctes_in_turn(state, q, said).await;
-    }
-    written_once(state, tree, said).await || changed
-}
-
-/// The CTEs of `q`'s WITH written in the order it gives them: each one's query as a statement of its own, under the CTEs before
-/// it. A RECURSIVE WITH, and a CTE with a WITH of its own, are left to the pass over the whole statement. Whether any was written.
-async fn ctes_in_turn(state: &SessionState, q: &mut ast::Query, said: &str) -> bool {
-    let Some(mut with) = q.with.take() else { return false };
-    let mut changed = false;
-    if !with.recursive {
-        for i in 0..with.cte_tables.len() {
-            let mut own = (*with.cte_tables[i].query).clone();
-            if own.with.is_some() {
-                continue;
-            }
-            own.with = (i > 0).then(|| ast::With { with_token: AttachedToken::empty(), recursive: false, cte_tables: with.cte_tables[..i].to_vec() });
-            let mut stmt = ast::Statement::Query(Box::new(own));
-            if written_once(state, &mut stmt, said).await {
-                if let ast::Statement::Query(mut done) = stmt {
-                    done.with = None;
-                    with.cte_tables[i].query = done;
-                    changed = true;
-                }
-            }
+    for _ in 0..16 {
+        if !written_once(state, tree, said).await {
+            break;
         }
+        changed = true;
     }
-    q.with = Some(with);
     changed
 }
 
-/// `written_in` for one statement, its CTEs as they are: each name of a FROM item that `said` refuses is written as its row, the
-/// planner's columns of the items deciding it. Whether any name was written.
+/// One round of `written_in`: each name of a FROM item that `said` refuses is written as its row, the planner's columns of the
+/// items deciding it. Whether any name was written.
 async fn written_once(state: &SessionState, tree: &mut ast::Statement, said: &str) -> bool {
     let mut gather = Gather::default();
     let _ = crate::walk::visit(&*tree, &mut gather);
