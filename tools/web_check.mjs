@@ -150,6 +150,7 @@ async function openInNode() {
       if (!chosen) throw new Error(`Node has no page ${on}: a kept page is in a browser`);
       return chosen.request(method, path, headers, body);
     },
+    lines: (path, steps, on = 'pondra') => readLines(pages.get(on), path, steps),
     // The module's wasm memory (one instance here, shared by its pages): its size in bytes.
     memoryBytes: () => memory.buffer.byteLength,
     // The 100 MB check's CSV, made in Node by `w4Csv`: its blob URL, and the rows, sum and bytes the generator counts.
@@ -267,6 +268,7 @@ async function openInBrowser() {
         if (!chosen) throw new Error(`the browser has no page ${on}: a check makes it first`);
         return requestInBrowser(chosen, method, path, headers, body, on);
       },
+      lines: (path, steps, on = 'pondra') => tabs.get(on).evaluate(`(${readLines})(window[${JSON.stringify(on)}], ${JSON.stringify(path)}, ${JSON.stringify(steps)})`),
       tab,
       withNode: async (name, url) => pageWithNode(await tab(name), name, url),
       // The same check as Node's `oneAtATime`, on the page's own tab: the module's one page is freed (not closed: its member ends
@@ -340,6 +342,42 @@ async function requestInBrowser(page, method, path, headers, body, on = 'pondra'
     { method, path, headers, body: sent, on },
   );
   return { ...answer, body: Uint8Array.from(answer.body) };
+}
+
+// An answer that goes on (`/watch`, `/live`), read where its page lives, since a ReadableStream doesn't cross into a browser's page:
+// each of `steps` runs its `sql` on the page and reads on until its `until` has come. Then a read that waits is cancelled, which ends
+// it with no error. Gives the answer's status, its content type, the text read, and whether that last read ended.
+async function readLines(page, path, steps) {
+  const answer = await page.request('GET', path);
+  const read = async () => {
+    const response = new Response(answer.body, answer); // (as a client takes it, bytes or lines alike)
+    if (response.status !== 200) return { text: await response.text() };
+    const [reader, words] = [response.body.getReader(), new TextDecoder()];
+    let text = '';
+    for (const { sql, until } of steps) {
+      if (sql) await page.request('POST', '/sql', {}, sql);
+      while (!text.includes(until)) {
+        const { done, value } = await reader.read();
+        if (done) return { text, ended: 'before its time' };
+        text += words.decode(value, { stream: true });
+      }
+    }
+    const waiting = reader.read();
+    await reader.cancel();
+    return { text, ended: (await waiting).done };
+  };
+  const late = new Promise((_, no) => setTimeout(() => no(new Error(`${path}: its lines didn't come within 30 s`)), 30000));
+  return { status: answer.status, type: answer.headers['content-type'], ...(await Promise.race([read(), late])) };
+}
+
+// `readLines` as a check: the text holds what each step waits for, the answer is NDJSON, and it ends as it is cancelled.
+async function linesCheck(name, path, steps, on = 'pondra') {
+  const got = await target.lines(path, steps, on).catch((e) => ({ error: String(e) }));
+  if (got.status === 200 && got.type === 'application/x-ndjson' && got.ended === true) passed++;
+  else {
+    failed.push(name);
+    console.error(`${name}: ${JSON.stringify(got).slice(0, 500)}`);
+  }
 }
 
 // A page of the browser, given its node: `window[name]` is a Page with the node at `url`, made as `window.pondra` is.
@@ -1483,6 +1521,19 @@ if (objects) {
   });
 }
 
+// The routes a client calls beside SQL, as a node answers them: rows sent (`/append`), one row by its key (`/lookup`), a table's new
+// rows as they come (`/watch`), and a query's answer each time it changes (`/live`).
+const sentTo = await ask('CREATE TABLE sent', 'POST', '/sql', undefined, 'CREATE TABLE sent (id INT PRIMARY KEY, a INT)');
+if (sentTo) judge('CREATE TABLE sent', sentTo, { status: 200, sqlstate: null });
+const appended = await ask('POST /append/sent', 'POST', '/append/sent?producer=p&seq=1', { 'content-type': 'application/x-ndjson' }, '{"id":1,"a":10}\n');
+if (appended) judge('POST /append/sent', appended, { status: 200, sqlstate: null, type: JSON_TYPE });
+const looked = await ask('GET /lookup/sent/1', 'GET', '/lookup/sent/1');
+if (looked) judge('GET /lookup/sent/1', looked, { status: 200, sqlstate: null, type: JSON_TYPE, out: '[{"id":1,"a":10}]' });
+await linesCheck('GET /watch/sent', '/watch/sent?after=0', [{ until: '"id":1' }, { sql: 'INSERT INTO sent VALUES (2, 20)', until: '"id":2' }]);
+await linesCheck('GET /live', `/live?sql=${encodeURIComponent('SELECT count(*) AS n FROM sent')}`, [{ until: '"n":2' }, { sql: 'INSERT INTO sent VALUES (3, 30)', until: '"n":3' }]);
+const dropped = await ask('DROP TABLE sent', 'POST', '/sql', undefined, 'DROP TABLE sent');
+if (dropped) judge('DROP TABLE sent', dropped, { status: 200, sqlstate: null });
+
 // An Arrow answer PUT back as a file, and counted by SQL as a file.
 const arrow = await ask('arrow answer', 'POST', '/sql?format=arrow', undefined, 'SELECT * FROM orders');
 if (arrow) judge('arrow answer', arrow, { status: 200, sqlstate: null, type: 'application/vnd.apache.arrow.stream' });
@@ -2012,6 +2063,14 @@ async function joinChecks(target, a, b) {
   // (d) A transaction is refused by name: each statement is the node's own, run on its own.
   const begun = await ask('joined: BEGIN', 'POST', '/sql', undefined, 'BEGIN', 'joined');
   if (begun) judge('joined: BEGIN', begun, { status: 501, sqlstate: '0A000', says: 'a transaction through a client of the node' });
+
+  // (d2) A joined page sends its rows by SQL, and its lines follow what its node commits.
+  const appendJoined = await ask('joined: POST /append', 'POST', '/append/sent', undefined, '{"id":1}\n', 'joined');
+  if (appendJoined) judge('joined: POST /append', appendJoined, { status: 501, sqlstate: '0A000', says: 'a page that joined a node writes through it' });
+  const sentJoined = await ask('joined: CREATE TABLE sent', 'POST', '/sql', undefined, 'CREATE TABLE sent (id INT PRIMARY KEY, a INT)', 'joined');
+  if (sentJoined) judge('joined: CREATE TABLE sent', sentJoined, { status: 200, sqlstate: null });
+  await linesCheck('joined: GET /watch/sent', '/watch/sent?after=0', [{ sql: 'INSERT INTO sent VALUES (1, 10)', until: '"id":1' }], 'joined');
+  await linesCheck('joined: GET /live', `/live?sql=${encodeURIComponent('SELECT count(*) AS n FROM sent')}`, [{ until: '"n":1' }, { sql: 'INSERT INTO sent VALUES (2, 20)', until: '"n":2' }], 'joined');
 
   // (e) Nothing secret reaches the page or the catalog a page reads: no secret, no user, and z/auth has no value.
   const objects = await ask('joined: GET /objects', 'GET', '/objects', undefined, undefined, 'joined');
