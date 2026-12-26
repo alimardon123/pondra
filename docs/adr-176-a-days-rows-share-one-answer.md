@@ -27,6 +27,9 @@ A filter on a moment's day, `WHERE created_at::date = '2026-04-09'`, did all of 
    DataFusion passes over files by a cast as the query runs, and by no function.
 5. **`+ INTERVAL` on a time with no zone is whole numbers in the changed `arrow-array`**, where the sum is; far from any year in use, and in a zone with
    rules, chrono says it as before.
+6. **A column's own label never says whose clock is read.** A frame's or a Parquet file's column can be labelled `Europe/Paris`, and a table made from it
+   keeps that. Arrow reads such a column on Paris's clock, so in a session in UTC its `::date`, its hour and its text were Paris's while its `::timestamp`
+   and `to_char` were UTC's. Where a plan reads one (`zones::of_another`), the one place that reads clocks (ADR-086) works in a session in UTC too.
 
 ## What it gives
 
