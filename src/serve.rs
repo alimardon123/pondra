@@ -532,8 +532,9 @@ impl Point {
             crate::answer::schema(&columns)
         };
         let (schema, read) = (schema_of(&shown)?, schema_of(&reads)?);
-        // (an INET and the like are marked as their type, so the answer shows its text; `read` stays as the row is read)
-        let schema = crate::column_types::parsing(schema, |n| shown.iter().position(|s| s == n).and_then(|i| meta.held_of(&names[i])));
+        // (a column of a column type's is marked as one, as a plan's is: an INET shows as its text, Arrow says a uuid's type; `read` stays as
+        // the row is read)
+        let schema = crate::column_types::typed(schema, |n| shown.iter().position(|s| s == n).and_then(|i| meta.held_of(&names[i])));
         let place = place_in(&table, &meta);
         let places = names.iter().map(|n| place(n)).collect();
         let p = Point { table, meta, names, shown, gives: Gives::Columns, asked, order, limit: None, offset: None, schema, read, rest: Default::default(), places, uses: Default::default() };
