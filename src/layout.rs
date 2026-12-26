@@ -88,7 +88,7 @@ pub fn clauses(sql: &str) -> Result<Cow<'_, str>> {
             if depth == 1 && k > start && is(k, "MERGE") && matches!(solid.get(k + 1).map(|t| &t.token), Some(Token::Word(_))) {
                 let Some(Token::Word(c)) = solid.get(start).map(|t| &t.token) else { continue };
                 let Some(Token::Word(f)) = solid.get(k + 1).map(|t| &t.token) else { continue };
-                let c = if c.quote_style.is_some() { c.value.clone() } else { c.value.to_lowercase() };
+                let c = if c.quote_style.is_some() { c.value.clone() } else { c.value.to_ascii_lowercase() };
                 merge.push(format!("{}:{}", crate::text::listed(&c), f.value.to_lowercase()));
                 cut.push((solid[k - 1].end, solid[k + 1].end)); // (` MERGE sum`)
             }

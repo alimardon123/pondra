@@ -676,7 +676,7 @@ pub(crate) async fn by_version(lake: &crate::store::Lake, ctx: &datafusion::prel
     let deleted = crate::sys::deleted(source);
     if let (true, Some(dmeta)) = (meta.changed, lake.cat.get::<TableMeta>(&table_key(&deleted)).await?) {
         let t = crate::query::table_view_once(lake, ctx, &deleted, Arc::new(crate::sys::with_sys(&dmeta)), Some(upto), scope).await?;
-        add(pick(within(ctx.read_table(crate::query::named(ctx, t, &dmeta, false)?)?)?)?)?;
+        add(pick(within(ctx.read_table(crate::query::named(t, &dmeta, false)?)?)?)?)?;
     }
     let out = crate::change::taken_out(lake, source, after, Some(upto)).await?;
     if out.iter().any(|b| b.num_rows() > 0) {

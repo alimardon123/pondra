@@ -541,7 +541,7 @@ pub enum Ddl {
     DropSecret { name: String, if_exists: bool, #[serde(default, skip_serializing_if = "std::ops::Not::not")] purge: bool }, // (PURGE: not kept, and the copies earlier drops kept go too)
     FetchExtension { name: String, from: String, version: Option<String>, #[serde(default, skip_serializing_if = "Vec::is_empty")] network: Vec<String>, #[serde(default, skip_serializing_if = "Vec::is_empty")] secrets: Vec<String>, #[serde(default, skip_serializing_if = "Vec::is_empty")] files: Vec<String> }, // INSTALL name FROM 'file or URL' [WITH (network = '…', secrets = '…', files = '…')]: the node that got it reads the file, then sends the record (`extension.rs`)
     InstallExtension { name: String, record: crate::extension::Installed }, // the record of an extension, kept by the leader (ADR-075 §6: `extension.rs`)
-    UninstallExtension { name: String, if_exists: bool }, // UNINSTALL name: the leader drops its record (`extension.rs`)
+    UninstallExtension { name: String, if_exists: bool, #[serde(default, skip_serializing_if = "std::ops::Not::not")] cascade: bool }, // UNINSTALL name [CASCADE]: the leader drops its record, and its dependents' with CASCADE (`extension.rs`)
     CreateTask { name: String, task: crate::runs::Task, replace: bool }, // CREATE TASK … SCHEDULE … AS … (ADR-027: `runs.rs`)
     DropTask { name: String, if_exists: bool },
     ExecuteTask { name: String, params: std::collections::HashMap<String, Value> }, // EXECUTE TASK name (…): a tick claimed now (ADR-045)
@@ -907,7 +907,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
         }
         Ddl::DropTable { name, if_exists, purge, made_by } => drop_table(lake, &name, if_exists, purge, made_by.as_deref(), &[], &by.user()).await,
         Ddl::Undrop { name } => undrop(lake, &new_name(lake, &name).await?, by).await,
-        Ddl::UndropKept { kind, name } if kind == "database" => undrop_database(lake, &name.to_lowercase(), by).await,
+        Ddl::UndropKept { kind, name } if kind == "database" => undrop_database(lake, &crate::text::database(&name), by).await,
         Ddl::UndropKept { kind, name } => crate::undrop::undrop(lake, &kind, &crate::undrop::named(lake, &kind, &name).await?, by).await,
         Ddl::Clone { name, from } => clone(lake, &new_name(lake, &name).await?, &from).await,
         Ddl::CreateView { name, sql, replace, facts, text, about } => create_view(lake, &name, sql, replace, false, facts, text, about, &by.scope).await,
@@ -1064,7 +1064,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
         Ddl::CreateSecret { name, params, replace, if_not_exists } => crate::ext::create(lake, &name, params, replace, if_not_exists).await,
         Ddl::DropSecret { name, if_exists, purge } => crate::ext::drop(lake, &name, if_exists, purge, &by.user()).await,
         Ddl::InstallExtension { name, record } => crate::extension::install(lake, &name, record).await,
-        Ddl::UninstallExtension { name, if_exists } => crate::extension::uninstall(lake, &name, if_exists).await,
+        Ddl::UninstallExtension { name, if_exists, cascade } => crate::extension::uninstall(lake, &name, if_exists, cascade).await,
         Ddl::FetchExtension { name, .. } => anyhow::bail!("INSTALL {name} FROM is read by the node the statement reached, not the leader"),
         Ddl::CreateTask { name, task, replace } => crate::runs::create_task(lake, &name, task, replace).await,
         Ddl::DropTask { name, if_exists } => crate::runs::drop_task(lake, &name, if_exists, &by.user()).await,
@@ -1407,7 +1407,7 @@ pub async fn attach_found(home: &Lake, folder: &str) -> Vec<String> {
     });
     let mut found = vec![];
     for (name, dir) in lakes {
-        let (name, Ok(dir)) = (name.to_lowercase(), full(&dir)) else { continue };
+        let (name, Ok(dir)) = (crate::text::database(&name), full(&dir)) else { continue };
         let taken = dir == home.url || check(&name).is_err() || name == lake_name(home)
             || home.attached.read().unwrap().iter().any(|(n, _)| *n == name)
             || !matches!(home.cat.get::<Attachment>(&attachment_key(&name)).await, Ok(None))
@@ -2110,7 +2110,9 @@ fn read_by(entry: &str, value: &[u8]) -> Option<Reads> {
         r.sql(&q.sql, "reads");
     } else if entry.starts_with("j/") {
         let t: crate::runs::Task = serde_json::from_slice(value).ok()?;
-        r.run(&t.sql);
+        if let crate::runs::Runs::Sql(sql) = t.runs() {
+            r.run(sql); // (an extension's job reads no SQL of its own: its text is `EXTENSION JOB`, so no table is read by it)
+        }
         r.after = t.after;
         if let Some(when) = &t.when {
             r.sql(when, "reads");
@@ -2165,7 +2167,7 @@ fn sql_of(entry: &str, value: &[u8]) -> Option<String> {
     } else if entry.starts_with("q/") {
         serde_json::from_slice::<StoredView>(value).ok().map(|q| q.sql)
     } else if entry.starts_with("j/") {
-        serde_json::from_slice::<crate::runs::Task>(value).ok().map(|t| t.sql)
+        serde_json::from_slice::<crate::runs::Task>(value).ok().and_then(|t| if let crate::runs::Runs::Sql(sql) = t.runs() { Some(sql.to_string()) } else { None })
     } else if entry.starts_with("k/") {
         serde_json::from_slice::<crate::tasks::Task>(value).ok().map(|t| t.sql)
     } else {
@@ -2483,6 +2485,7 @@ async fn clone(lake: &Lake, name: &str, from: &str) -> Result<Value> {
             // (its checks are its own: counted under ids of their own, its whole-table rules' totals from the rows it starts with,
             // which are t's now, none coming)
             m.expect.iter_mut().for_each(|e| e.id = uuid::Uuid::new_v4().to_string());
+            m.unproven.iter_mut().for_each(|(_, id)| *id = uuid::Uuid::new_v4().to_string()); // (a VALIDATE under way on the source never takes the clone's marks for its own)
             let rows = m.to_rules()?.schema;
             for e in &m.expect {
                 puts.extend(crate::views::rule_table(lake, e, &rows, Some(&from)).await?);
@@ -3436,6 +3439,17 @@ pub(crate) async fn reader_keys(lake: &Lake, name: &str) -> Result<std::collecti
     reader_keys_in(lake, name, lake.cat.records_kept()).await
 }
 
+/// The index objects (their `ix/` keys) on table `table`, from the `dep/` records of its indexes alone: `reader_keys` derives
+/// every reader's records on a node that doesn't keep them, which a file begun on every write does not want. A missing
+/// record only means no filter (`index::built`), never a wrong answer.
+pub(crate) async fn indexes_on(lake: &Lake, table: &str) -> Result<Vec<String>> {
+    let folder = format!("{DEPENDS}{}/", folder_part(table));
+    let mut out: Vec<String> = records_under(lake, &[format!("{folder}ix/")], true).await?.into_iter().filter_map(|(k, _)| k.strip_prefix(&folder).map(str::to_string)).collect();
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
 /// The tables whose links name `name` (the `t/` keys of `reader_keys`).
 pub(crate) async fn linked(lake: &Lake, name: &str) -> Result<Vec<String>> {
     Ok(reader_keys(lake, name).await?.iter().filter_map(|k| k.strip_prefix("t/")).map(str::to_string).collect())
@@ -3973,7 +3987,8 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
             m.cluster.retain(|c| *c != stored);
             m.merge.remove(&stored);
             crate::constraints::without_column(m, &stored); // (its UNIQUE and the facts naming it go with it, as in Postgres)
-            m.checks.retain(|(_, condition)| !crate::rules::alter::check_reads(condition, column)); // (and its checks)
+            m.checks.retain(|(_, condition)| !crate::rules::alter::check_reads(condition, column)); // (and its checks, with the marks of those said NOT VALID)
+            m.unproven.retain(|(check, _)| m.checks.iter().any(|(name, _)| name == check));
             m.expect.retain(|e| !crate::rules::alter::check_reads(&e.check, column));
             m.drop_column(&stored);
             j!({"dropped": column})
@@ -5912,6 +5927,17 @@ fn reads(lake: &Lake, sql: &str, t: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A table's readers leave out an extension's job: its task's text is `EXTENSION JOB`, not SQL, so no table is read by it
+    /// (`read_by`, `sql_of`), while an ordinary task's SQL is read as it always was.
+    #[test]
+    fn a_tables_readers_leave_out_an_extensions_job() {
+        let job = serde_json::to_vec(&crate::runs::Task { schedule: "1 hour".into(), sql: "EXTENSION JOB chores.sweep".into(), ..Default::default() }).unwrap();
+        assert!(read_by("j/chores_sweep", &job).is_none_or(|r| r.names.is_empty() && r.unparsed.is_empty()), "an extension's job reads no SQL");
+        assert!(sql_of("j/chores_sweep", &job).is_none(), "its text is not SQL");
+        let plain = serde_json::to_vec(&crate::runs::Task { schedule: "1 hour".into(), sql: "INSERT INTO t SELECT 1".into(), ..Default::default() }).unwrap();
+        assert_eq!(sql_of("j/nightly", &plain).as_deref(), Some("INSERT INTO t SELECT 1"), "an ordinary task is read as SQL");
+    }
+
     use super::*;
 
     #[test]

@@ -57,12 +57,12 @@ pub fn parts(name: &str) -> Vec<String> {
     static PART: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#""(?:[^"]|"")*"|[^."\s]+"#).expect("a regex"));
     PART.find_iter(name).map(|m| match m.as_str().strip_prefix('"').and_then(|p| p.strip_suffix('"')) {
         Some(quoted) => quoted.replace("\"\"", "\""),
-        None => m.as_str().to_lowercase(),
+        None => m.as_str().to_ascii_lowercase(),
     }).collect()
 }
 
-/// A database's name as written (`"Dev"`, `dev`): a database is named in lower case, quoted or not.
-pub fn database(name: &str) -> String { name.trim_matches('"').to_lowercase() }
+/// A database's name as written (`"Dev"`, `dev`): a database is named in lower case, quoted or not (its ASCII letters, as `ident`'s).
+pub fn database(name: &str) -> String { name.trim_matches('"').to_ascii_lowercase() }
 
 /// A list's items as written, `text` cut at its commas: not at one in a quoted name (`"Reg,ion"`) or in parentheses
 /// (`bucket(16, id)`). Trimmed, the empty ones left out. A quote inside a name (`5" pipe`) opens none, nor does one that
@@ -111,8 +111,9 @@ pub fn listed(name: &str) -> String {
 /// `names` as a list's text, which `names` reads back.
 pub fn list_of(names: &[String]) -> String { names.iter().map(|n| listed(n)).collect::<Vec<_>>().join(", ") }
 
-/// One part of a name: as written if quoted, else in lower case.
-pub fn ident(i: &ast::Ident) -> String { if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() } }
+/// One part of a name: as written if quoted, else in lower case: its ASCII letters, as DataFusion and Postgres (a UTF-8 database)
+/// have it, so `Ödeme` is `Ödeme`.
+pub fn ident(i: &ast::Ident) -> String { if i.quote_style.is_some() { i.value.clone() } else { i.value.to_ascii_lowercase() } }
 
 /// The column that `e` is, by its last name: `region`, `c.region`, and `e.user`, which the parser reads as a call of `user` (a
 /// function of no arguments) and SQL plans as the column.
@@ -1324,8 +1325,8 @@ pub fn folded(sql: &str) -> Option<String> {
             Token::Word(w) => {
                 let first = |(from, _): &(usize, bool)| at(*from) == Some(&Token::LBrace) && (i == from + 1 || at(i - 1) == Some(&Token::Comma));
                 key = at(i + 1) == Some(&Token::Colon) && open.last().is_some_and(first);
-                let lower = w.value.to_lowercase();
-                if w.quote_style.is_none() && lower != w.value && lower.len() == t.end - t.start && !(path || key || at(i + 1) == Some(&Token::Assignment)) {
+                let lower = w.value.to_ascii_lowercase();
+                if w.quote_style.is_none() && lower != w.value && !(path || key || at(i + 1) == Some(&Token::Assignment)) {
                     edits.push((t.start, t.end, lower));
                     let is = |words: &[&str]| words.contains(&w.value.as_str());
                     // (the type a cast is to: `CAST(x AS DATE)`)
@@ -1375,7 +1376,7 @@ fn has_capitals(code: &str, typed: bool) -> bool {
     let code = code.trim_end();
     let last = code.rsplit(apart).next().unwrap_or_default();
     let code = if typed && TYPES.contains(&last) { &code[..code.len() - last.len()] } else { code };
-    code.split(apart).any(|w| w.starts_with(|c: char| !c.is_ascii_digit()) && w.chars().any(char::is_uppercase) && !SYNTAX.contains(&w))
+    code.split(apart).any(|w| w.starts_with(|c: char| !c.is_ascii_digit()) && w.contains(|c: char| c.is_ascii_uppercase()) && !SYNTAX.contains(&w))
 }
 
 /// `sql` with each edit `(start, end, with)` (byte ranges) made, two at one place in the order given; None when two overlap.
@@ -1537,6 +1538,7 @@ mod tests {
             ("SELECT {A: Doc:X, B: Y}, Doc:Items[N].Name AS N, L[1:N], L[A:B], [Doc:X]", "select {A: doc:X, B: y}, doc:Items[n].Name as n, l[1:n], l[a:b], [doc:X]"),
             ("SELECT (P::JSON).Customer.Id[N], ({Key: X}).Key, {Key: X}.Key, L[I].Name, (T).Id, F(X).Y AS Z", "select (p::json).Customer.Id[n], ({Key: x}).Key, {Key: x}.Key, l[i].Name, (t).Id, f(x).Y as z"),
             ("SELECT DATE, CAST(Date AS DATE), TIME '1:00' FROM (SELECT A AS DATE) T", "select date, cast(date as date), time '1:00' from (select a as date) t"),
+            ("SELECT ÖDEME, Ödeme FROM İşler T", "select Ödeme, Ödeme from İşler t"),
             ("SELECT E'A\\n', X'FF', 0xFF, 1E5, Id", "select E'A\\n', X'FF', 0xFF, 1E5, id"),
         ] {
             assert_eq!(super::folded(sql).as_deref(), Some(want));

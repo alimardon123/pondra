@@ -234,6 +234,27 @@ pub(crate) fn url_of(path: &str) -> Result<url::Url> {
     Ok(url::Url::parse(path)?)
 }
 
+/// A listed file's URL (`Found::full`, a `DataFile`'s path) as text that parses back to the same file: in its path, what a URL
+/// decodes (`%`), ends at (`?`, `#`), turns into `/` (`\`) or a reader takes for a glob (`*`, `[`) is escaped. A path with no
+/// scheme is a filesystem path, which `ListingTableUrl::parse` reads as it is, so it is returned as it is.
+pub fn as_url(full: &str) -> String {
+    let Some(i) = full.find("://") else { return full.to_string() };
+    let at = full[i + 3..].find('/').map_or(full.len(), |j| i + 3 + j); // (the address before it stays: `[::1]`)
+    let mut out = full[..at].to_string();
+    for c in full[at..].chars() {
+        match c {
+            '%' | '?' | '#' | '\\' | '*' | '[' => out.push_str(&format!("%{:02X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A file's address (`Lake::full`, a `DataFile`'s path) as DataFusion lists it: by its name as it is (`as_url`).
+pub fn listed(full: &str) -> datafusion::error::Result<datafusion::datasource::listing::ListingTableUrl> {
+    datafusion::datasource::listing::ListingTableUrl::parse(as_url(full))
+}
+
 /// A path on this machine as a `file://` URL, if it is one: the platform's folders say (`Buckets::file_url`). None where it
 /// has none (a page in a browser: its files are `mem://` and the web's).
 fn file_url(path: &str) -> Option<url::Url> {
@@ -489,7 +510,7 @@ async fn without_equal(ctx: &datafusion::prelude::SessionContext, mut df: datafu
         let mut gone: Option<datafusion::prelude::DataFrame> = None;
         let parted = deletes.iter().any(|(.., part)| !part.is_empty()); // (only a set with a partitioned delete asks the partition)
         for (path, seq, part) in deletes {
-            let rows = ctx.read_parquet(path.as_str(), datafusion::prelude::ParquetReadOptions::default().skip_metadata(false)).await?; // (with its fields' ids)
+            let rows = ctx.read_parquet(as_url(&path), datafusion::prelude::ParquetReadOptions::default().skip_metadata(false)).await?; // (with its fields' ids)
             let mut wanted = vec![lit(seq).alias("__pondra_dseq")];
             if partitioned {
                 wanted.push(lit(part).alias(PART));
@@ -814,7 +835,7 @@ pub(crate) async fn gone(ctx: &datafusion::prelude::SessionContext, lists: &[Vec
 async fn positions(ctx: &datafusion::prelude::SessionContext, lists: &[Vec<Delete>]) -> Result<std::collections::HashMap<String, Vec<u64>>> {
     use datafusion::arrow::array::{AsArray, Array};
     let mut wanted: Vec<String> = lists.iter().flatten().filter_map(|d| match d {
-        Delete::Positions { path, .. } => Some(path.clone()),
+        Delete::Positions { path, .. } => Some(as_url(path)),
         _ => None,
     }).collect();
     wanted.sort();
@@ -868,7 +889,7 @@ async fn deleted(ctx: &datafusion::prelude::SessionContext, deletes: &[Delete], 
 
 /// `size` bytes of an object from `offset`.
 async fn range(ctx: &datafusion::prelude::SessionContext, path: &str, offset: u64, size: u64) -> Result<bytes::Bytes> {
-    let url = datafusion::datasource::listing::ListingTableUrl::parse(path)?;
+    let url = listed(path)?;
     let store = ctx.runtime_env().object_store(&url)?;
     Ok(datafusion::object_store::ObjectStoreExt::get_range(&store, &datafusion::object_store::path::Path::parse(url.prefix().as_ref())?, offset..offset + size).await?)
 }

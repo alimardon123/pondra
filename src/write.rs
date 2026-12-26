@@ -3063,7 +3063,7 @@ async fn write_rows_as_body(lake: &Lake, ctx: &SessionContext, table: &str, meta
     use datafusion::arrow::datatypes::DataType;
     use datafusion::prelude::{cast as cast_to, Expr};
     let given = df.schema().columns(); // (the table's first columns, by position: the others are left out)
-    let scope = crate::rights::Scope::of_session(ctx.state().config()); // (whom the DEFAULTs' `nextval`s move for: the session's, `session_for`)
+    let scope = crate::rights::Scope::of_session(ctx.state_ref().read().config()); // (whom the DEFAULTs' `nextval`s move for: the session's, `session_for`)
     // (the query's start: a left-out column's `DEFAULT now()` is the `now()` its SELECT gives)
     let at = df.clone().into_parts().0.execution_props().query_execution_start_time;
     let (columns, df, rules) = match &meta {
@@ -4238,7 +4238,7 @@ async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal
                     *text = told;
                 }
             }
-            Ddl::Constraint { table, change: Rule::AddCheck(_, check) | Rule::AddRule(crate::rules::Expect { check, .. }) }
+            Ddl::Constraint { table, change: Rule::AddCheck(_, check) | Rule::AddUnproven(_, check) | Rule::AddRule(crate::rules::Expect { check, .. }) }
             | Ddl::Index(crate::index::Change::Create { table, predicate: Some(check), .. })
             | Ddl::Users(Right::Grant { on: On::Table(table), rows: Some(check), .. } | Right::Revoke { on: On::Table(table), rows: Some(check), .. }) => {
                 let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { continue };
@@ -4835,7 +4835,7 @@ async fn stage_insert(app: &crate::app::App, table: &str, names: &[String], quer
             if next.load(std::sync::atomic::Ordering::Relaxed) == 0 {
                 // (no rows: one file of none, so the node answers it as any INSERT of none)
                 let stored = crate::answer::storable(&RecordBatch::new_empty(schema))?.schema();
-                stage_put(lake, dir, crate::file_formats::parquet::PARQUET.writer(stored, &[])?, next).await?;
+                stage_put(lake, dir, crate::file_formats::parquet::PARQUET.writer(stored, &[], &Default::default())?, next).await?;
             }
             Ok(names)
         }
@@ -4874,7 +4874,7 @@ async fn stage_stream(lake: &Lake, dir: &str, schema: SchemaRef, mut rows: dataf
         // (as Parquet holds it: an INTERVAL as its text, which the node's INSERT casts back exactly, as a tier file's is)
         let batch = crate::answer::storable(&RecordBatch::try_new(schema.clone(), batch.columns().to_vec())?)?;
         if open.is_none() {
-            open = Some(crate::file_formats::parquet::PARQUET.writer(batch.schema(), &[])?); // (the properties `write_files`' files have: no system columns, no statistics kept)
+            open = Some(crate::file_formats::parquet::PARQUET.writer(batch.schema(), &[], &Default::default())?); // (the properties `write_files`' files have: no system columns, no statistics kept)
         }
         let w = open.as_mut().expect("a file is open");
         w.write(&batch)?;
