@@ -1,8 +1,13 @@
-//! A condition that the files prove for every row is taken out of its filter while the plan is made: `WHERE day = '2024-06-01'`
-//! over the files of that day alone (the others were passed over), `WHERE ts >= '2020-01-01'` over a table that begins later,
-//! `WHERE id IS NOT NULL` over a column without a NULL. A file's least and greatest value and its count of NULLs are in the
-//! catalog (`scan::Files`), so this reads nothing. The condition's column then isn't read for it, no row is compared, and where
-//! no condition is left DataFusion answers `count(*)`, `min` and `max` from the same statistics.
+//! What the catalog says of a table's files isn't read from them: each file's row count, its columns' least and greatest values,
+//! and which of them hold no NULL (`scan::own`), all of it known while the plan is made.
+//!
+//! **A condition that every row meets goes out of its filter** (`without`): `WHERE day = '2024-06-01'` over the files of that day
+//! alone (the others were passed over), `WHERE ts >= '2020-01-01'` over a table that begins later, `WHERE id IS NOT NULL`. Its
+//! column isn't read for it, and no row is compared.
+//!
+//! **`count`, `min` and `max` of no GROUP BY take those files' answers as they stand** (`told`), and read only the others: the
+//! file in which `WHERE ts >= x` begins, a file with deleted rows, the rows no file holds yet. (DataFusion's own rule answers
+//! from statistics only where they tell all of it, so one fresh row, or any filter, had it read every file.)
 //!
 //! Only what is exact is believed: `Precision::Exact` of a column whose values order as the comparison kernels order them
 //! (`or_ranges::ordered`: no floats, whose NaN is in no file's least and greatest). A filter over a UNION, a table's files
@@ -12,34 +17,48 @@ use crate::or_ranges::{compare, ordered};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{Transformed, TransformedResult};
-use datafusion::common::{ColumnStatistics, Result, ScalarValue};
-use datafusion::logical_expr::Operator;
+use datafusion::common::{ColumnStatistics, Result, ScalarValue, Statistics};
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder};
+use datafusion::datasource::source::DataSourceExec;
+use datafusion::logical_expr::{Operator, StatisticsArgs};
+use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::conjunction;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, InListExpr, IsNotNullExpr, Literal};
 use datafusion::physical_expr::utils::split_conjunction;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
+use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
+use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-/// Each filter without the conditions its input's statistics prove (the module's doc). The first rule of all: the filters are as
-/// they were written, and the rules after it see a plan that never had them.
+/// Each filter without the conditions its input's statistics prove, and each count, min and max with its files' own answers (the
+/// module's doc). The first rule of all: the filters are as they were written, and the rules after it see a plan that never had more.
 #[derive(Debug)]
 pub struct Proven;
 
 impl crate::optimize::PhysicalLooks for Proven {
     fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool {
-        crate::optimize::any_exec(plan, &mut |p| p.downcast_ref::<FilterExec>().is_some_and(|f| split_conjunction(f.predicate()).into_iter().any(asks)))
+        crate::optimize::any_exec(plan, &mut |p| match (p.downcast_ref::<FilterExec>(), p.downcast_ref::<AggregateExec>()) {
+            (Some(f), _) => split_conjunction(f.predicate()).into_iter().any(asks),
+            (_, Some(a)) => ends_of(a),
+            _ => false,
+        })
     }
 }
 
 impl PhysicalOptimizerRule for Proven {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         crate::optimize::execs_up(plan, &mut |p| {
-            let Some(f) = p.downcast_ref::<FilterExec>() else { return Ok(Transformed::no(p)) };
-            Ok(match without(f, f.input())? {
+            let less = match (p.downcast_ref::<FilterExec>(), p.downcast_ref::<AggregateExec>()) {
+                (Some(f), _) => without(f, f.input())?,
+                (_, Some(a)) if ends_of(a) => told(&p, a)?,
+                _ => None,
+            };
+            Ok(match less {
                 Some(less) => Transformed::yes(less),
                 None => Transformed::no(p),
             })
@@ -76,6 +95,151 @@ fn without(f: &FilterExec, input: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<
         0 => Some(Arc::clone(input)),
         _ => Some(over(f, conjunction(left), input)?),
     })
+}
+
+/// Whether `a` is the first half of counts, mins and maxes of all its rows, no GROUP BY, no FILTER: what files can tell.
+fn ends_of(a: &AggregateExec) -> bool {
+    *a.mode() == AggregateMode::Partial
+        && a.group_expr().is_empty()
+        && !a.aggr_expr().is_empty()
+        && a.filter_expr().iter().all(Option::is_none)
+        && a.aggr_expr().iter().all(|f| !f.is_distinct() && matches!(f.fun().name(), "count" | "min" | "max") && f.state_fields().is_ok_and(|s| s.len() == 1))
+}
+
+/// `a` with the answers of the files whose statistics tell them as one row of its states, beside the aggregate of what is left.
+/// None where no file's do, or where they tell all of it: DataFusion's own rule then answers.
+fn told(plan: &Arc<dyn ExecutionPlan>, a: &AggregateExec) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let whole = a.input().partition_statistics(None)?;
+    if a.aggr_expr().iter().all(|f| answer(f, &whole).is_some()) {
+        return Ok(None);
+    }
+    let schema = a.input().schema();
+    let mut files = Files { asked: a.aggr_expr(), told: vec![] };
+    let columns: Vec<usize> = (0..schema.fields().len()).collect();
+    let left = files.taken(a.input(), &columns, &[])?;
+    if files.told.is_empty() {
+        return Ok(None);
+    }
+    let all = Statistics::try_merge_iter(&files.told, &schema)?;
+    let states = a.aggr_expr().iter().zip(a.schema().fields()).map(|(f, state)| {
+        let value = answer(f, &all).and_then(|v| v.cast_to(state.data_type()).ok());
+        value.map(|v| ProjectionExpr { expr: Arc::new(Literal::new(v)), alias: state.name().clone() })
+    });
+    let Some(states) = states.collect::<Option<Vec<_>>>() else { return Ok(None) };
+    let row: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(states, Arc::new(PlaceholderRowExec::new(a.schema())))?);
+    Ok(Some(match left {
+        Some(left) => UnionExec::try_new(vec![row, Arc::clone(plan).with_new_children(vec![left])?])?,
+        None => row,
+    }))
+}
+
+/// `f` of the rows `s` is of, where it says it.
+fn answer(f: &AggregateFunctionExpr, s: &Statistics) -> Option<ScalarValue> {
+    f.fun().value_from_stats(&StatisticsArgs { statistics: s, return_type: f.field().data_type(), is_distinct: false, exprs: &f.expressions() })
+}
+
+/// The files of an aggregate's input whose own statistics answer it.
+struct Files<'a> {
+    asked: &'a [Arc<AggregateFunctionExpr>],
+    /// Each one's, of the aggregate's input's columns.
+    told: Vec<Statistics>,
+}
+
+impl Files<'_> {
+    /// What is left to read of `plan` once the files that tell their answers are out of it, None for nothing; `columns`: which of its
+    /// columns each of the aggregate's input is, and `conditions`, of its columns, those its rows still have to meet.
+    fn taken(&mut self, plan: &Arc<dyn ExecutionPlan>, columns: &[usize], conditions: &[Arc<dyn PhysicalExpr>]) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let same = || Ok(Some(Arc::clone(plan)));
+        let one = |left: Option<Arc<dyn ExecutionPlan>>| left.map(|l| Arc::clone(plan).with_new_children(vec![l])).transpose();
+        if let Some(f) = plan.downcast_ref::<FilterExec>() {
+            if f.projection().is_some() || f.fetch().is_some() {
+                return same();
+            }
+            let all: Vec<_> = conditions.iter().chain(split_conjunction(f.predicate())).cloned().collect();
+            return one(self.taken(f.input(), columns, &all)?);
+        }
+        if let Some(p) = plan.downcast_ref::<ProjectionExec>() {
+            // (a list of columns: what an earlier step needs of this one)
+            let of = |i: usize| p.expr().get(i).and_then(|e| e.expr.downcast_ref::<Column>()).cloned();
+            let below = columns.iter().map(|&i| of(i).map(|c| c.index())).collect::<Option<Vec<_>>>();
+            let mut known = true;
+            let conditions = conditions.iter().map(|e| {
+                crate::optimize::values_up(Arc::clone(e), &mut |e| {
+                    let Some(c) = e.downcast_ref::<Column>() else { return Ok(Transformed::no(e)) };
+                    let c = of(c.index());
+                    known &= c.is_some();
+                    Ok(c.map_or(Transformed::no(e), |c| Transformed::yes(Arc::new(c) as _)))
+                })
+                .data()
+            });
+            let conditions = conditions.collect::<Result<Vec<_>>>()?;
+            return match below {
+                Some(below) if known => one(self.taken(p.input(), &below, &conditions)?),
+                _ => same(),
+            };
+        }
+        if let Some(u) = plan.downcast_ref::<UnionExec>() {
+            let left = u.inputs().iter().map(|part| self.taken(part, columns, conditions)).collect::<Result<Vec<_>>>()?;
+            let mut left: Vec<_> = left.into_iter().flatten().collect();
+            return match left.len() {
+                0 => Ok(None),
+                1 => Ok(left.pop()),
+                _ => UnionExec::try_new(left).map(Some),
+            };
+        }
+        let scan = plan.downcast_ref::<DataSourceExec>().and_then(|d| d.data_source().downcast_ref::<FileScanConfig>());
+        match scan {
+            Some(scan) => self.scanned(plan, scan, columns, conditions),
+            None => same(),
+        }
+    }
+
+    /// `taken` of a scan of files.
+    fn scanned(&mut self, plan: &Arc<dyn ExecutionPlan>, scan: &FileScanConfig, columns: &[usize], conditions: &[Arc<dyn PhysicalExpr>]) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let source = scan.file_source();
+        // (which column of the files each of the scan's is)
+        let of = match source.projection() {
+            Some(p) => p.as_ref().iter().map(|e| e.expr.downcast_ref::<Column>().map(Column::index)).collect::<Option<Vec<_>>>(),
+            None => Some((0..plan.schema().fields().len()).collect()),
+        };
+        let (Some(of), None, None) = (of, source.filter(), scan.limit) else { return Ok(Some(Arc::clone(plan))) };
+        let had = self.told.len();
+        let mut left = vec![];
+        for group in &scan.file_groups {
+            let mut kept = vec![];
+            for file in group.files() {
+                match file.statistics.as_ref().and_then(|s| self.of_file(s, &of, columns, conditions)) {
+                    Some(answers) => self.told.push(answers),
+                    None => kept.push(file.clone()),
+                }
+            }
+            if !kept.is_empty() {
+                left.push(FileGroup::new(kept));
+            }
+        }
+        if self.told.len() == had {
+            return Ok(Some(Arc::clone(plan)));
+        }
+        if left.is_empty() {
+            return Ok(None);
+        }
+        let known: Vec<_> = left.iter().flat_map(|g| g.files()).filter_map(|f| f.statistics.clone()).collect();
+        let schema = source.table_schema().table_schema();
+        let stats = match known.len() == left.iter().map(FileGroup::len).sum::<usize>() {
+            true => Statistics::try_merge_iter(known.iter().map(|s| s.as_ref()), schema)?,
+            false => Statistics::new_unknown(schema),
+        };
+        Ok(Some(DataSourceExec::from_data_source(FileScanConfigBuilder::from(scan.clone()).with_file_groups(left).with_statistics(stats).build())))
+    }
+
+    /// What one file says of the aggregate's input's columns, where every row of it meets `conditions` and it answers all that is asked.
+    fn of_file(&self, s: &Statistics, of: &[usize], columns: &[usize], conditions: &[Arc<dyn PhysicalExpr>]) -> Option<Statistics> {
+        let column = |i: usize| of.get(i).and_then(|&i| s.column_statistics.get(i)).cloned();
+        let scanned = (0..of.len()).map(column).collect::<Option<Vec<_>>>()?;
+        let own = Statistics { num_rows: s.num_rows, total_byte_size: Precision::Absent, column_statistics: columns.iter().map(|&i| scanned.get(i).cloned()).collect::<Option<_>>()? };
+        let whole = conditions.iter().all(|c| met(c, &scanned)) && self.asked.iter().all(|f| answer(f, &own).is_some());
+        whole.then_some(own)
+    }
 }
 
 /// `f` with `predicate` over `input`.
@@ -240,6 +404,53 @@ mod tests {
     fn the_others_of_a_filter_stay() {
         assert_eq!(left(col("a").gt(lit(9i64)).and(col("a").lt(lit(15i64))).and(col("t").eq(lit("b")))), "a@0 < 15");
         assert_eq!(left(col("d").gt(lit(1.5)).and(col("a").is_not_null())), "d@3 > 1.5");
+    }
+
+    /// A plan of `SELECT count(*), max(a) FROM …` as the planner makes it, `input` its rows.
+    fn count_and_max(input: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+        use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+        use datafusion::physical_plan::aggregates::PhysicalGroupBy;
+        let schema = input.schema();
+        let one = |f, e, alias: &str| Arc::new(AggregateExprBuilder::new(f, vec![e]).schema(schema.clone()).alias(alias).build().unwrap());
+        let star = Arc::new(Literal::new(datafusion::common::utils::expr::COUNT_STAR_EXPANSION));
+        let a = Arc::new(Column::new("a", schema.index_of("a").unwrap()));
+        let asked = vec![one(datafusion::functions_aggregate::count::count_udaf(), star, "n"), one(datafusion::functions_aggregate::min_max::max_udaf(), a, "most")];
+        let first = AggregateExec::try_new(AggregateMode::Partial, PhysicalGroupBy::default(), asked.clone(), vec![None, None], input, schema.clone()).unwrap();
+        Arc::new(AggregateExec::try_new(AggregateMode::Final, PhysicalGroupBy::default(), asked, vec![None, None], Arc::new(first), schema).unwrap())
+    }
+
+    /// A scan of a file for each of `files`, its rows' `a` from the first to the second value.
+    fn files(files: &[(i64, i64)]) -> Arc<dyn ExecutionPlan> {
+        let one = |&(least, greatest): &(i64, i64)| {
+            let mut s = Statistics::new_unknown(&schema());
+            s.num_rows = Precision::Exact((greatest - least + 1) as usize);
+            s.column_statistics[0] = ColumnStatistics { null_count: Precision::Exact(0), min_value: Precision::Exact(least.into()), max_value: Precision::Exact(greatest.into()), ..ColumnStatistics::new_unknown() };
+            datafusion::datasource::listing::PartitionedFile::new(format!("f{least}"), 1).with_statistics(Arc::new(s))
+        };
+        let groups = files.iter().map(|f| FileGroup::new(vec![one(f)])).collect();
+        DataSourceExec::from_data_source(FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(ParquetSource::new(schema()))).with_file_groups(groups).build())
+    }
+
+    fn shown(plan: Arc<dyn ExecutionPlan>) -> String {
+        let done = crate::optimize::PhysicalLooked(Arc::new(Proven)).optimize(plan, &ConfigOptions::new()).unwrap();
+        datafusion::physical_plan::displayable(done.as_ref()).indent(false).to_string()
+    }
+
+    #[test]
+    fn files_that_tell_their_counts_and_ends_are_not_read() {
+        let plan = shown(count_and_max(filter(col("a").gt_eq(lit(15i64)), files(&[(1, 10), (11, 20), (21, 30), (31, 35)]))));
+        assert!(plan.contains("15 as n[count], 35 as most[max]") && plan.contains("FilterExec: a@0 >= 15"), "two files told whole: {plan}");
+        assert!(plan.contains("f1") && plan.contains("f11") && !plan.contains("f21") && !plan.contains("f31"), "the two the condition cuts are read: {plan}");
+        let fresh = shown(count_and_max(UnionExec::try_new(vec![files(&[(1, 10), (11, 20)]), unknown()]).unwrap()));
+        assert!(fresh.contains("20 as n[count], 20 as most[max]") && !fresh.contains("f1"), "the files beside fresh rows: {fresh}");
+    }
+
+    #[test]
+    fn an_aggregate_the_files_cannot_tell_reads_them() {
+        for input in [filter(col("gaps").gt(lit(1i64)), files(&[(1, 10), (11, 20)])), filter(col("a").gt(lit(100i64)), files(&[(1, 10), (11, 20)])), unknown()] {
+            let plan = shown(count_and_max(input));
+            assert!(!plan.contains("PlaceholderRowExec") && !plan.contains("UnionExec"), "{plan}");
+        }
     }
 
     #[test]
