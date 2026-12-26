@@ -266,7 +266,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    the rest of the input, that batch first, goes to DataFusion's partial aggregate, whose numbers EXPLAIN ANALYZE adds
    to its own: a partial aggregate may send a group up twice, and the final one merges them. `FewGroups`, last of the
    physical rules, does so for a partial aggregate of one grouping set over input in no order, with no limit, no dynamic
-   filter and no DISTINCT or ordered aggregate, whose keys are fixed-width, boolean or view columns, two or more of
+   filter and no DISTINCT or ordered aggregate (a key that a filter gives one value in every row is no order: our DataFusion's
+   `AggregateExec` leaves it out, where the published one finds such input's groups a row at a time: TPC-DS q78 0.70 of the time, q39
+   0.76), whose keys are fixed-width, boolean or view columns, two or more of
    them or one string (one fixed-width key DataFusion finds about as fast); it stays that aggregate to everything that
    looks at a plan (`shown`, 480). TPC-H SF10 hot, both nodes up and
    interleaved in both orders: q1 0.89-0.92x with the rule on against off in one program (0.93x against main); q4, q5
