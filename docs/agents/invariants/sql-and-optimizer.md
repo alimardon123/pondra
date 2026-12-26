@@ -444,3 +444,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    puts the keys right that way). A debug build stops at such a rule: every unit test that plans a query checks all of them.
    `cargo test -p datafusion-optimizer --lib a_rule_is_asked_again_only_of_a_plan_it_has_not_seen`, in the
    copy's own workspace (`docs/agents/raise-datafusion.md`, step 4)
+638. **A sort with a LIMIT tells the scan the worst row it still takes, whatever the LIMIT** (ADR-161, the changed
+   `datafusion-physical-plan`, `topk/kept.rs`). Rows gather and the best `k` are picked out now and then, so the bound may lag a
+   quarter of `k` rows behind, and is never better than the worst of the best `k`. It is known as soon as `k` rows are there, up
+   to 4,096 rows it is exact after each batch, and so it is for rows that come in the order of the first keys, where the sort
+   stops once a batch is past it. Rows that tie by every key stay in the order they came. `cargo test -p datafusion-physical-plan
+   --lib topk` in the copy's own workspace, `cargo test --lib a_top_n_of_the_newest_rows_reads_the_newest_file_alone`
