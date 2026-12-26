@@ -152,8 +152,18 @@ mod tests {
     use super::*;
     use crate::machine::own_work;
 
-    /// A big zeroed block's pages are there once the block is: reading and then writing one asks the kernel for nothing. (Of the system's
-    /// allocator, which leaves the clearing to the kernel as jemalloc does.)
+    /// The program's allocator without its crate: jemalloc's own calls. (The system's won't do: the compiler knows it, and makes an
+    /// allocation written over with zeros the `calloc` that `Cleared` goes round.)
+    struct Jemalloc;
+
+    // SAFETY: jemalloc's blocks, freed as they were made. (Aligned to 16, all this test asks.)
+    unsafe impl GlobalAlloc for Jemalloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 { tikv_jemalloc_sys::malloc(layout.size()).cast() }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 { tikv_jemalloc_sys::calloc(1, layout.size()).cast() }
+        unsafe fn dealloc(&self, block: *mut u8, _: Layout) { tikv_jemalloc_sys::free(block.cast()) }
+    }
+
+    /// A big zeroed block's pages are there once the block is: reading and then writing one asks the kernel for nothing.
     #[test]
     fn a_big_zeroed_block_has_its_pages() {
         let faults = || {
@@ -161,7 +171,7 @@ mod tests {
             // SAFETY: `getrusage` fills the struct it is given.
             unsafe { libc::getrusage(libc::RUSAGE_THREAD, used.as_mut_ptr()); used.assume_init().ru_minflt }
         };
-        let (cleared, layout) = (Cleared(std::alloc::System), Layout::from_size_align(64 << 20, 8).unwrap());
+        let (cleared, layout) = (Cleared(Jemalloc), Layout::from_size_align(64 << 20, 8).unwrap());
         // SAFETY: the block is freed as it was made, and every access is inside it.
         unsafe {
             let block = cleared.alloc_zeroed(layout);
