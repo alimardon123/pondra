@@ -409,3 +409,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    0.0), a NULL meets nothing. A condition that may fail on a row the others settle isn't looked up by (`undecided`). Under 24
    held rows, or refused memory, it is the nested loop. A spread query's steps know it as that (`spmd`: its line says `join_type=`).
    `cargo test --lib range_join::`, tests/forms/range_joins.slt
+620. **A join's table keeps every bit of a hash that says where to look for it** (`PackedRows` in our copy of
+   `datafusion-physical-plan`, ADR-150). An entry of 8 bytes has the row in its low bits and the hash's lowest bits above it. Two
+   keys that look the same there are one key to the table, always: with a bit that names the place left out, which of two entries
+   is met first depends on what else is in the table, and a row put in one chain is looked for in another. Whoever reads a match
+   compares the keys. `cargo test -p datafusion-physical-plan --lib every_row_is_found_by_its_hash`, in the copy's own workspace
+   (`docs/agents/raise-datafusion.md`, step 4)
+621. **`GroupValues::intern` numbers groups in the order their first rows come** (`group_values/` in the same copy, ADR-150). A
+   `WITH RECURSIVE … UNION` keeps the rows whose numbers go up: with entries of half a hash, a row that shared one was numbered
+   after its batch, and the rows between were lost. An entry holds the whole hash, or what its equality is decided by.
+   `cargo test -p datafusion-physical-plan --lib groups_are_numbered_in_the_order_they_are_met`
