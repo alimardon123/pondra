@@ -383,7 +383,7 @@ fn asked(plan: &Arc<dyn ExecutionPlan>, at: usize, join: &Asks) -> Result<Option
         let at = j.projection.as_ref().map_or(Some(at), |p| p.get(at).copied());
         let probe = match j.join_type() {
             JoinType::Inner => at.and_then(|at| at.checked_sub(j.left().schema().fields().len())),
-            JoinType::RightSemi => at,
+            JoinType::RightSemi | JoinType::RightAnti => at, // (a row it leaves out it leaves out by the row's own key and values)
             _ => None,
         };
         let Some(probe) = probe else { return Ok(None) };
