@@ -305,3 +305,73 @@ DROP TABLE jp_us
 
 statement ok
 DROP TABLE jp_ev
+
+# A column worked out under the name it had below, beside a path of another: its select list was dropped, and the column was read as
+# it was before
+statement ok
+CREATE TABLE wo_p (id INT, price DOUBLE, n INT, j JSONB)
+
+statement ok
+INSERT INTO wo_p VALUES (1, 1.5, 4, '{"k": "b"}'), (2, 2.5, 5, '{"k": "a"}'), (3, 4, 6, NULL)
+
+statement ok
+CREATE VIEW wo_v AS SELECT * FROM wo_p
+
+statement ok
+CREATE VIEW wo_w AS SELECT id, price * 2 AS price, n / 2 AS n, coalesce(j, '{"k": "none"}') AS j FROM wo_v
+
+query RIT
+SELECT price, n, j ->> 'k' AS k FROM wo_w ORDER BY k
+----
+5 2 a
+3 2 b
+8 3 none
+
+query TRI
+SELECT j ->> 'k', sum(price), max(n) FROM wo_w GROUP BY 1 ORDER BY 1
+----
+a 5 2
+b 3 2
+none 8 3
+
+query RRI
+SELECT a.price, b.price, b.n FROM wo_w a JOIN wo_w b ON a.j ->> 'k' = b.j ->> 'k' WHERE a.price > 3 ORDER BY 1
+----
+5 5 2
+8 8 3
+
+query T
+WITH y AS (SELECT id, j FROM wo_p), o AS (SELECT id, coalesce(j, '{"k": "none"}') AS j FROM y) SELECT j ->> 'k' FROM (SELECT * FROM o ORDER BY id DESC, j ->> 'k' LIMIT 2) p
+----
+none
+a
+
+query IR
+SELECT id, price FROM (SELECT id, -price AS price, j FROM wo_v) q WHERE j ->> 'k' = 'a' AND price < 0
+----
+2 -2.5
+
+statement ok
+CREATE MATERIALIZED VIEW wo_m AS SELECT j ->> 'k' AS k, price FROM wo_w
+
+statement ok
+REFRESH MATERIALIZED VIEW wo_m
+
+query TR
+SELECT * FROM wo_m ORDER BY k
+----
+a 5
+b 3
+none 8
+
+statement ok
+DROP MATERIALIZED VIEW wo_m
+
+statement ok
+DROP VIEW wo_w
+
+statement ok
+DROP VIEW wo_v
+
+statement ok
+DROP TABLE wo_p

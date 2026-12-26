@@ -25,7 +25,9 @@
 //! On its way down it goes through a subquery's select list, where the column is a value worked out: the path of
 //! `coalesce(q.doc, '{"k": "none"}')`. That one it took on below what the subquery reads too: under a LEFT JOIN, whose row
 //! without a match then gave NULL for `none`; under a filter, `10 / x` for the rows it leaves out (12-26). Such a value stays
-//! at that select list (`stays`), and only a field, key or path of a column goes further. Nor does one go into a
+//! at that select list (`stays`), and only a field, key or path of a column goes further. And a list that works a column out under
+//! the name it had below (`SELECT price * 2 AS price, doc`) was dropped once a path was moved below it, so `price` was read as it
+//! was before (12-26): the rule sees another name there (`remade`). Nor does one go into a
 //! WITH query named twice, whose rows both read: each found the other's columns there. And what the rule makes of a select
 //! list may give its columns in another order, where a join over it reads them by place: a view joined by a path of its
 //! document lost the column beside it (`No field named v.id`). They are given in the order they had.
@@ -42,6 +44,7 @@
 use crate::optimize::{any_expr, any_in, any_step, expr_up, exprs_mapped, plans_down, plans_told, plans_up};
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, DFSchemaRef, JoinType, NullEquality, Result};
+use datafusion::logical_expr::expr::Alias;
 use datafusion::logical_expr::{EmptyRelation, Expr, ExpressionPlacement, ExprSchemable, LogicalPlan, Projection};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use std::collections::{HashMap, HashSet};
@@ -240,17 +243,19 @@ impl Leaves {
     fn further(&self, p: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
         let run = |p| self.0.rewrite(p, config);
         let LogicalPlan::Projection(list) = &p else { return run(p) };
-        if list.expr.iter().any(stays) {
+        let hides: Vec<bool> = list.expr.iter().zip(list.schema.fields()).map(|(e, f)| stays(e) || remade(e, f.name(), list.input.schema())).collect();
+        if hides.contains(&true) {
             // (what stays goes by a name the rule doesn't know while it moves the rest)
-            let hidden = list.expr.iter().map(|e| match e {
-                Expr::Alias(a) if stays(e) => a.expr.as_ref().clone().alias(format!("__pondra{}", a.name)),
-                e => e.clone(),
+            let hidden = list.expr.iter().zip(&hides).zip(list.schema.fields()).map(|((e, hides), f)| match hides {
+                true => e.clone().unalias().alias(format!("__pondra{}", f.name())),
+                false => e.clone(),
             }).collect();
             let out = self.further(LogicalPlan::Projection(Projection::try_new(hidden, list.input.clone())?), config)?;
             return Ok(match out.data {
                 LogicalPlan::Projection(rest) if out.transformed && rest.expr.len() == list.expr.len() => {
-                    let named = rest.expr.into_iter().zip(&list.expr).map(|(e, was)| match was {
-                        Expr::Alias(a) if stays(was) => e.unalias().alias(&a.name),
+                    let named = rest.expr.into_iter().zip(hides).zip(&list.expr).zip(list.schema.iter()).map(|(((e, hides), was), (q, f))| match (hides, was) {
+                        (true, Expr::Alias(a)) => Expr::Alias(Alias { expr: Box::new(e.unalias()), ..a.clone() }),
+                        (true, _) => e.unalias().alias_qualified(q.cloned(), f.name()),
                         _ => e,
                     }).collect();
                     Transformed::yes(LogicalPlan::Projection(Projection::try_new(named, rest.input)?))
@@ -280,6 +285,12 @@ fn taken(e: &Expr) -> Option<&str> {
 fn stays(e: &Expr) -> bool {
     let Expr::Alias(a) = e else { return false };
     taken(e).is_some() && !matches!(a.expr.placement(), ExpressionPlacement::MoveTowardsLeafNodes | ExpressionPlacement::Column)
+}
+
+/// Whether `e`, an item called `name`, is worked out under the name of a column `below` its select list (`price * 2 AS price`). The
+/// rule tells a list from the step it moved the fields into by their names alone, and dropped such a list: `price` was the column's.
+fn remade(e: &Expr, name: &str, below: &DFSchema) -> bool {
+    taken(e).is_none() && !matches!(e, Expr::Column(_)) && below.fields().iter().any(|f| f.name() == name)
 }
 
 /// A select list or a name: the rows of what it reads, each as it came.
@@ -525,6 +536,9 @@ mod tests {
             ("SELECT id, get_field(s, 'a') FROM (SELECT d.id, coalesce(q.s, named_struct('a', 9)) AS s FROM d LEFT JOIN q ON q.id = d.id) z ORDER BY 1", &["1,7", "2,8", "3,9"][..]),
             ("SELECT id, get_field(s, 'a'), get_field(o, 'a') FROM (SELECT d.id, coalesce(q.s, named_struct('a', 9)) AS s, q.o FROM d LEFT JOIN q ON q.id = d.id) z ORDER BY 1", &["1,7,8", "2,8,9", "3,9,"]),
             ("SELECT id, get_field(s, 'a') FROM (SELECT id, named_struct('a', v) AS s FROM (SELECT d.id, coalesce(q.id, 0) AS v FROM d LEFT JOIN q ON q.id = d.id) p) z ORDER BY 1", &["1,1", "2,2", "3,0"]),
+            // (a column worked out under its own name, beside a field that goes below it)
+            ("SELECT id, get_field(s, 'a') FROM (SELECT id * 2 AS id, s FROM (SELECT * FROM q) p) z ORDER BY 1", &["2,7", "4,8"]),
+            ("SELECT id, get_field(s, 'a') FROM (SELECT id, coalesce(s, named_struct('a', 9)) AS s FROM (SELECT d.id, q.s FROM d LEFT JOIN q ON q.id = d.id) p ORDER BY id, get_field(s, 'a') LIMIT 3) z ORDER BY 1", &["1,7", "2,8", "3,9"]),
             // (what is read for a join's ON, whose own columns' places are its sides'; DataFusion gives this one too)
             ("SELECT z.id, d.x FROM d JOIN (SELECT id, o FROM q) z ON d.x = get_field(z.o, 'b') ORDER BY 1", &["1,0", "2,0"]),
         ] {
