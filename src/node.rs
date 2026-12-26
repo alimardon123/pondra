@@ -16382,11 +16382,213 @@ mod tests {
             // (a top N over the same filter: the right rows, and the rows it skips)
             let top = "SELECT id FROM t WHERE c LIKE '%rarewordxyz%' ORDER BY id DESC LIMIT 5";
             assert_eq!(run_sql(&app, &node, top).await.unwrap(), run_sql(&app, &node, &top.replace("c LIKE", "concat(c, '') LIKE")).await.unwrap());
+            // (the top N's own EXPLAIN ANALYZE says the rows its lists left out: after a cold start, as no file is held in memory)
+            cold(&app).await;
+            let told = run_sql(&app, &node, &format!("EXPLAIN ANALYZE {top}")).await.unwrap();
+            assert!(metric(&told, "word_lists_rows_skipped=") > 0, "a top N skips rows too: {told}");
             // (a table with no index has no lists to ask: the scan has no such metric)
             run_sql(&app, &node, "CREATE TABLE u (id BIGINT, c TEXT)").await.unwrap();
             run_sql(&app, &node, "INSERT INTO u SELECT value, 'lorem ' || value FROM range(1, 1001)").await.unwrap();
             let none = run_sql(&app, &node, "EXPLAIN ANALYZE SELECT count(*) FROM u WHERE c LIKE '%rare%'").await.unwrap();
             assert!(!none.contains("word_lists_"), "{none}");
+        }
+        .await
+    }
+
+    /// The sum of a metric's values in an EXPLAIN ANALYZE (each partition's line of it, e.g. `word_lists_rows_skipped=`): 0 when the plan has none.
+    fn metric(plan: &str, name: &str) -> u64 {
+        plan.split(name).skip(1).filter_map(|r| r.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u64>().ok()).sum()
+    }
+
+    /// `sql`'s EXPLAIN ANALYZE, planned over `partitions` partitions (as `best_pages`' test plans a big table's scans) for `who`.
+    async fn analyzed(app: &crate::app::App, who: &crate::auth::Principal, partitions: usize, sql: &str) -> String {
+        let ctx = crate::query::session_for(&app.lake, sql, "", None, &who.scope).await.unwrap();
+        ctx.state_ref().write().config_mut().options_mut().execution.target_partitions = partitions;
+        let batches = crate::engine::sql(&ctx, &format!("EXPLAIN ANALYZE {sql}")).await.unwrap().collect().await.unwrap();
+        datafusion::arrow::util::pretty::pretty_format_batches(&batches).unwrap().to_string()
+    }
+
+    /// The answer of `sql` as the statement runs it (`run_sql`), with the failure's text when it has none.
+    async fn answer_of(app: &crate::app::App, who: &crate::auth::Principal, sql: &str) -> String {
+        run_sql(app, who, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"))
+    }
+
+    /// `c` as a reference form that no word list is asked for, and that keeps NULLs (`concat(c, '')` would turn them to '').
+    fn plain_of(col: &str) -> String { format!("(CASE WHEN {col} IS NULL THEN NULL ELSE concat({col}, '') END)") }
+
+    /// The filters of the sweep, each over the text column `{c}` (asked as it is, and as `plain_of` gives it for the reference).
+    const FILTERS: [&str; 12] = [
+        "{c} LIKE '%rarewordxyz%'",
+        "{c} ILIKE '%RAREWORDXYZ%'",
+        "contains({c}, 'rarewordxyz')",
+        "ends_with({c}, '250')",
+        "{c} ~ 'rarewordxyz'",
+        "regexp_like({c}, 'rarewordxyz', 'i')",
+        "{c} LIKE '%needle%' AND id < 1000",
+        "{c} LIKE '%rarewordxyz%' OR {c} LIKE '%dolor 1234%'",
+        "NOT ({c} LIKE '%rarewordxyz%')",
+        "{c} LIKE '%needle rarewordxyz%'",
+        "{c} LIKE '%rare_ordxyz%'",
+        "{c} LIKE '%lorem%'",
+    ];
+
+    /// Each of `FILTERS` over `from` (a table, or a table as of a version), asked as it is and as its reference: the same answer.
+    async fn sweep(app: &crate::app::App, who: &crate::auth::Principal, from: &str, col: &str) {
+        for filter in FILTERS {
+            let asked = filter.replace("{c}", col);
+            let reference = filter.replace("{c}", &plain_of(col));
+            let got = answer_of(app, who, &format!("SELECT count(*), sum(id) FROM {from} WHERE {asked}")).await;
+            assert_eq!(got, answer_of(app, who, &format!("SELECT count(*), sum(id) FROM {from} WHERE {reference}")).await, "{filter} over {from}");
+        }
+    }
+
+    /// A file written by one INSERT and tiered: a file each, as the lake's own writes make them.
+    async fn tiered(app: &crate::app::App, node: &crate::auth::Principal, sql: &str) {
+        run_sql(app, node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+        app.tier_all(0).await.unwrap();
+    }
+
+    /// Word lists over every file of a table, whatever the file's history: one file by each INSERT and tier, rows deleted from one by
+    /// position, a column renamed under a file, an index dropped before the last. Every answer equals the answer over the reference form.
+    #[tokio::test]
+    async fn word_lists_never_change_an_answer() {
+        async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            lake.cat.keep_records().await.unwrap();
+            let node = crate::auth::Principal::node();
+            // (a NULL in every seventh row, a needle in every 500th)
+            let text = "CASE WHEN value % 7 = 0 THEN NULL WHEN value % 500 = 0 THEN 'needle rarewordxyz ' || value ELSE 'lorem ipsum dolor ' || value END";
+            let insert = |from: i64, to: i64| format!("INSERT INTO t SELECT value, TIMESTAMP '2026-01-01 00:00:00' + value * INTERVAL '1 second', {text}, value % 5 FROM range({from}, {to})");
+            run_sql(&app, &node, "CREATE TABLE t (id BIGINT, ts TIMESTAMP, c TEXT, k BIGINT)").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE small (k BIGINT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO small VALUES (1), (3)").await.unwrap();
+            tiered(&app, &node, &insert(1, 2001)).await; // A: before the index
+            run_sql(&app, &node, "CREATE INDEX ix_c ON t USING gin (c gin_trgm_ops)").await.unwrap();
+            tiered(&app, &node, &insert(2001, 4001)).await; // B
+            tiered(&app, &node, &insert(4001, 6001)).await; // C
+            tiered(&app, &node, &insert(6001, 8001)).await; // D: rows deleted from it below
+            // (the files' lists: A has none, B to D carry c's)
+            let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap();
+            assert_eq!(meta.files.iter().filter(|f| f.words == ["c"]).count(), 3, "three files with lists");
+            assert_eq!(meta.files.iter().filter(|f| f.words.is_empty()).count(), 1, "one file without");
+            let before_delete = lake.visible();
+            run_sql(&app, &node, "DELETE FROM t WHERE id IN (6100, 6200, 7000)").await.unwrap();
+            sweep(&app, &node, "t", "c").await;
+            sweep(&app, &node, &format!("t VERSION AS OF {before_delete}"), "c").await;
+            // (a top N by ts, and a join with a small table)
+            let top = |col: &str| format!("SELECT id FROM t WHERE {col} LIKE '%rarewordxyz%' ORDER BY ts LIMIT 5");
+            let joined = |col: &str| format!("SELECT count(*), sum(id) FROM t JOIN small ON t.k = small.k WHERE {col} LIKE '%rarewordxyz%'");
+            assert_eq!(answer_of(&app, &node, &top("c")).await, answer_of(&app, &node, &top(&plain_of("c"))).await, "a top N by ts");
+            assert_eq!(answer_of(&app, &node, &joined("c")).await, answer_of(&app, &node, &joined(&plain_of("c"))).await, "a join with a small table");
+            // (a file after the rename, with the index still there; then the index is dropped for the last file)
+            run_sql(&app, &node, "ALTER TABLE t RENAME COLUMN c TO d").await.unwrap();
+            tiered(&app, &node, &insert(8001, 9001)).await; // E
+            run_sql(&app, &node, "DROP INDEX ix_c").await.unwrap();
+            tiered(&app, &node, &insert(9001, 10001)).await; // F
+            sweep(&app, &node, "t", "d").await;
+            assert_eq!(answer_of(&app, &node, &top("d")).await, answer_of(&app, &node, &top(&plain_of("d"))).await, "a top N by ts, renamed");
+            assert_eq!(answer_of(&app, &node, &joined("d")).await, answer_of(&app, &node, &joined(&plain_of("d"))).await, "a join, renamed");
+            // (a user with a row filter on k: the same answers, as the filter leaves them)
+            run_sql(&app, &node, "CREATE USER ann PASSWORD 'ann-password-1'").await.unwrap();
+            run_sql(&app, &node, "GRANT SELECT ON t TO ann WHERE k < 3").await.unwrap();
+            let ann = crate::users::principal(&lake, "ann").await.unwrap();
+            sweep(&app, &ann, "t", "d").await;
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A materialized view's text column, with a CREATE INDEX … USING gin on it, asks its lists like a table's: the answer is right, and
+    /// the rows a rare needle's lists leave out are counted (`word_lists_rows_skipped=`).
+    #[tokio::test]
+    async fn a_materialized_views_word_lists_are_asked() {
+        async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            lake.cat.keep_records().await.unwrap();
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE src (id BIGINT, c TEXT)").await.unwrap();
+            run_sql(&app, &node, "CREATE MATERIALIZED VIEW mv AS SELECT id, c FROM src").await.unwrap();
+            run_sql(&app, &node, "CREATE INDEX ix_mv ON mv USING gin (c gin_trgm_ops)").await.unwrap();
+            // (the rows reach the view after its index: the needle is in the first 300 of 20,000, so whole stretches of the file leave out)
+            run_sql(&app, &node, "INSERT INTO src SELECT value, CASE WHEN value <= 300 THEN 'needle rarewordxyz ' || value ELSE 'lorem ipsum dolor ' || value END FROM range(1, 20001)").await.unwrap();
+            app.tier_all(0).await.unwrap();
+            let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("mv")).await.unwrap().unwrap();
+            assert!(meta.files.iter().any(|f| f.words == ["c"]), "the view's rows went to a file with its lists");
+            const SQL: &str = "SELECT count(*) FROM mv WHERE c LIKE '%rarewordxyz%'";
+            // (the plan first, before any other scan of the file: a file read again may be held in memory with no lists to ask)
+            let told = run_sql(&app, &node, &format!("EXPLAIN ANALYZE {SQL}")).await.unwrap();
+            assert!(metric(&told, "word_lists_rows_skipped=") > 0, "a rare needle skips rows: {told}");
+            cold(&app).await;
+            assert_eq!(answer_of(&app, &node, SQL).await, answer_of(&app, &node, &SQL.replace("c LIKE", "concat(c, '') LIKE")).await, "the answer");
+            assert_eq!(answer_of(&app, &node, SQL).await.trim(), "300", "the needle is in 300 rows");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A file of 200,000 rows read by several partitions by byte ranges is asked once: its lists are read once (`word_lists_files=1`), the
+    /// rows they leave out are counted, and the answer is right.
+    #[tokio::test]
+    async fn a_big_files_ranges_ask_its_lists_once() {
+        async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            lake.cat.keep_records().await.unwrap();
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE big (id BIGINT, c TEXT)").await.unwrap();
+            run_sql(&app, &node, "CREATE INDEX ix_big ON big USING gin (c gin_trgm_ops)").await.unwrap();
+            // (wide rows, so the file is big enough to be cut into ranges; the needle is in the first 300)
+            run_sql(&app, &node, "INSERT INTO big SELECT value, CASE WHEN value <= 300 THEN 'needle rarewordxyz ' || value ELSE repeat(to_hex(value * 2654435761), 16) END FROM range(1, 200001)").await.unwrap();
+            app.tier_all(0).await.unwrap();
+            const SQL: &str = "SELECT count(*) FROM big WHERE c LIKE '%rarewordxyz%'";
+            cold(&app).await;
+            let told = analyzed(&app, &node, 4, SQL).await;
+            assert!(regex::Regex::new(r":\d+\.\.\d+").unwrap().is_match(&told), "the file is read by byte ranges: {told}");
+            assert_eq!(metric(&told, "word_lists_files="), 1, "the file's lists are asked once: {told}");
+            assert!(metric(&told, "word_lists_rows_skipped=") > 0, "{told}");
+            cold(&app).await;
+            assert_eq!(answer_of(&app, &node, SQL).await.trim(), "300", "the answer");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A file whose word list is damaged is read whole, and its answers are right: the bytes of the list are overwritten in the stored
+    /// file, and the file is put back under its path.
+    #[tokio::test]
+    async fn a_file_whose_word_list_is_damaged_is_read_whole() {
+        async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            lake.cat.keep_records().await.unwrap();
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE dmg (id BIGINT, c TEXT)").await.unwrap();
+            run_sql(&app, &node, "CREATE INDEX ix_dmg ON dmg USING gin (c gin_trgm_ops)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO dmg SELECT value, CASE WHEN value <= 300 THEN 'needle rarewordxyz ' || value ELSE 'lorem ipsum dolor ' || value END FROM range(1, 20001)").await.unwrap();
+            app.tier_all(0).await.unwrap();
+            let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("dmg")).await.unwrap().unwrap();
+            let path = meta.files.iter().find(|f| f.words == ["c"]).expect("the file with its lists").path.clone();
+            let bytes = lake.object(&path).await.unwrap();
+            let len = bytes.len() as u64;
+            let footer = datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes.clone()).unwrap().metadata().clone();
+            let spans = crate::file_formats::parquet::word_lists(&footer, "c", len).expect("c's word lists");
+            let mut damaged = bytes.to_vec();
+            for span in &spans {
+                for b in &mut damaged[span.start as usize..span.end as usize] {
+                    *b ^= 0xA5;
+                }
+            }
+            lake.delete(&path).await;
+            lake.put(&path, damaged).await.unwrap();
+            cold(&app).await;
+            const SQL: &str = "SELECT count(*), sum(id) FROM dmg WHERE c LIKE '%rarewordxyz%'";
+            let told = analyzed(&app, &node, 1, SQL).await;
+            assert_eq!(metric(&told, "word_lists_rows_skipped="), 0, "a damaged list leaves no row out: {told}");
+            cold(&app).await;
+            assert_eq!(answer_of(&app, &node, SQL).await, answer_of(&app, &node, &SQL.replace("c LIKE", "concat(c, '') LIKE")).await, "the answer, read whole");
+            marks.abort();
         }
         .await
     }

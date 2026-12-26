@@ -579,6 +579,11 @@ impl PhysicalOptimizerRule for WordLists {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::datatypes::Field;
+    use datafusion::execution::runtime_env::RuntimeEnv;
+    use datafusion::execution::FunctionRegistry;
+    use datafusion::physical_expr::expressions::{col, NotExpr};
+    use datafusion::prelude::{SessionConfig, SessionContext};
 
     /// A bitmap of the rows in `ranges` (of `n`).
     fn bits(ranges: &[Range<usize>], n: usize) -> Vec<bool> { (0..n).map(|i| ranges.iter().any(|r| r.contains(&i))).collect() }
@@ -620,5 +625,144 @@ mod tests {
                 assert!(list.windows(2).all(|w| w[0].end < w[1].start), "sorted and disjoint: {list:?}");
             }
         }
+    }
+
+    /// What `ask` gives, as it can be compared: each word's column and its needle's Debug (`Needle` has no equality; its Debug is its
+    /// shape), and how the words are put together.
+    type Shape = Option<(Vec<(String, String)>, String)>;
+
+    fn shown(a: Option<Ask>) -> Shape {
+        a.map(|a| (a.words.iter().map(|w| (w.column.clone(), format!("{:?}", w.needle))).collect(), format!("{:?}", a.how)))
+    }
+
+    /// The shape of the words `(column, needle)` put together as `how` says (`Word(0)`, `All([…])`, `Any([…])`).
+    fn want(words: Vec<(&str, String)>, how: &str) -> Shape {
+        Some((words.into_iter().map(|(c, n)| (c.to_string(), n)).collect(), how.to_string()))
+    }
+
+    /// The shape of a LIKE or ILIKE (`fold`) needle of `pattern`, and of a `contains` or plain regular expression's, as built here.
+    fn like_of(pattern: &str, fold: bool) -> String { format!("{:?}", Needle::like(pattern, fold).expect("a needle")) }
+    fn text_of(literal: &str, fold: bool) -> String { format!("{:?}", Needle::text(literal, fold).expect("a needle")) }
+
+    /// The columns the filters are over: two texts, an integer, and a text marked as JSON (its lists are not asked).
+    fn schema() -> Schema {
+        let json = Field::new("j", DataType::Utf8, true).with_metadata(HashMap::from([(crate::pg_functions::MARK.to_string(), "json".to_string())]));
+        Schema::new(vec![Field::new("c", DataType::Utf8, true), Field::new("l", DataType::LargeUtf8, true), Field::new("n", DataType::Int64, true), json])
+    }
+
+    fn column(name: &str) -> Arc<dyn PhysicalExpr> { col(name, &schema()).expect("a column of the schema") }
+
+    fn string(s: Option<&str>) -> Arc<dyn PhysicalExpr> { Arc::new(Literal::new(ScalarValue::Utf8(s.map(String::from)))) }
+
+    fn int(v: i64) -> Arc<dyn PhysicalExpr> { Arc::new(Literal::new(ScalarValue::Int64(Some(v)))) }
+
+    fn binary(a: Arc<dyn PhysicalExpr>, op: Operator, b: Arc<dyn PhysicalExpr>) -> Arc<dyn PhysicalExpr> { Arc::new(BinaryExpr::new(a, op, b)) }
+
+    /// `e LIKE pattern` (`NOT LIKE` when `negated`, ILIKE when `fold`).
+    fn like(e: Arc<dyn PhysicalExpr>, pattern: Arc<dyn PhysicalExpr>, negated: bool, fold: bool) -> Arc<dyn PhysicalExpr> { Arc::new(LikeExpr::new(negated, fold, e, pattern)) }
+
+    /// `column LIKE pattern` over a column of the schema, the pattern a text (NULL when None).
+    fn like_column(name: &str, pattern: Option<&str>, negated: bool, fold: bool) -> Arc<dyn PhysicalExpr> { like(column(name), string(pattern), negated, fold) }
+
+    /// `CAST(column AS to)`, with no options.
+    fn cast(name: &str, to: DataType) -> Arc<dyn PhysicalExpr> { Arc::new(CastExpr::new(column(name), to, None)) }
+
+    /// A call of the function `name` of `ctx`'s session (as the engine's SQL plans it), over `args`.
+    fn call(ctx: &SessionContext, name: &str, args: Vec<Arc<dyn PhysicalExpr>>) -> Arc<dyn PhysicalExpr> {
+        let fun = ctx.udf(name).expect("a function of the session");
+        Arc::new(ScalarFunctionExpr::new(name, fun, args, Arc::new(Field::new(name, DataType::Boolean, true)), Arc::new(ConfigOptions::default())))
+    }
+
+    /// Each filter the scan's planner gives, with what `ask` must say of it (None: nothing to ask).
+    #[test]
+    fn what_a_filter_asks() {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        let (rare, big) = ("%rarewordxyz%", 5);
+        let cases: Vec<(&str, Arc<dyn PhysicalExpr>, Shape)> = vec![
+            // LIKE and ILIKE, a column each way: a text, a large text
+            ("c LIKE '%rarewordxyz%'", like_column("c", Some(rare), false, false), want(vec![("c", like_of(rare, false))], "Word(0)")),
+            ("c ILIKE '%RAREWORDXYZ%'", like_column("c", Some("%RAREWORDXYZ%"), false, true), want(vec![("c", like_of("%RAREWORDXYZ%", true))], "Word(0)")),
+            ("l LIKE '%rarewordxyz%' (a large text)", like_column("l", Some(rare), false, false), want(vec![("l", like_of(rare, false))], "Word(0)")),
+            // what asks nothing: NOT LIKE, a needle too short to list, a NULL pattern, an integer, a JSON text, a pattern that is a column
+            ("c NOT LIKE '%rarewordxyz%'", like_column("c", Some(rare), true, false), None),
+            ("c LIKE '%ab%' (no word of three)", like_column("c", Some("%ab%"), false, false), None),
+            ("c LIKE NULL", like_column("c", None, false, false), None),
+            ("n LIKE '%rarewordxyz%' (an integer)", like_column("n", Some(rare), false, false), None),
+            ("j LIKE '%rarewordxyz%' (a JSON column)", like_column("j", Some(rare), false, false), None),
+            ("c LIKE l (a column as the pattern)", like(column("c"), column("l"), false, false), None),
+            ("NOT c LIKE '%rarewordxyz%'", Arc::new(NotExpr::new(like_column("c", Some(rare), false, false))), None),
+            // AND: a side that asks nothing is left out; both sides that ask are both kept
+            (
+                "n > 5 AND c LIKE '%rarewordxyz%'",
+                binary(binary(column("n"), Operator::Gt, int(big)), Operator::And, like_column("c", Some(rare), false, false)),
+                want(vec![("c", like_of(rare, false))], "All([Word(0)])"),
+            ),
+            (
+                "c LIKE '%rarewordxyz%' AND n > 5",
+                binary(like_column("c", Some(rare), false, false), Operator::And, binary(column("n"), Operator::Gt, int(big))),
+                want(vec![("c", like_of(rare, false))], "All([Word(0)])"),
+            ),
+            (
+                "c LIKE '%rarewordxyz%' AND l LIKE '%otherword%'",
+                binary(like_column("c", Some(rare), false, false), Operator::And, like_column("l", Some("%otherword%"), false, false)),
+                want(vec![("c", like_of(rare, false)), ("l", like_of("%otherword%", false))], "All([Word(0), Word(1)])"),
+            ),
+            // OR: both sides must ask
+            (
+                "c LIKE '%alphaxx%' OR c LIKE '%betaxx%'",
+                binary(like_column("c", Some("%alphaxx%"), false, false), Operator::Or, like_column("c", Some("%betaxx%"), false, false)),
+                want(vec![("c", like_of("%alphaxx%", false)), ("c", like_of("%betaxx%", false))], "Any([Word(0), Word(1)])"),
+            ),
+            (
+                "c LIKE '%rarewordxyz%' OR n > 5 (one side asks nothing)",
+                binary(like_column("c", Some(rare), false, false), Operator::Or, binary(column("n"), Operator::Gt, int(big))),
+                None,
+            ),
+            // nested: the words of a failed OR are dropped, the AND keeps the rest
+            (
+                "(c LIKE '%aaaa%' OR c LIKE '%bbbb%') AND l LIKE '%cccc%'",
+                binary(
+                    binary(like_column("c", Some("%aaaa%"), false, false), Operator::Or, like_column("c", Some("%bbbb%"), false, false)),
+                    Operator::And,
+                    like_column("l", Some("%cccc%"), false, false),
+                ),
+                want(vec![("c", like_of("%aaaa%", false)), ("c", like_of("%bbbb%", false)), ("l", like_of("%cccc%", false))], "All([Any([Word(0), Word(1)]), Word(2)])"),
+            ),
+            (
+                "(c LIKE '%aaaa%' OR n > 5) AND l LIKE '%cccc%'",
+                binary(
+                    binary(like_column("c", Some("%aaaa%"), false, false), Operator::Or, binary(column("n"), Operator::Gt, int(big))),
+                    Operator::And,
+                    like_column("l", Some("%cccc%"), false, false),
+                ),
+                want(vec![("l", like_of("%cccc%", false))], "All([Word(0)])"),
+            ),
+            // a CAST between the text types asks the text's column; a CAST of an integer does not
+            ("CAST(c AS LargeUtf8) LIKE '%rarewordxyz%'", like(cast("c", DataType::LargeUtf8), string(Some(rare)), false, false), want(vec![("c", like_of(rare, false))], "Word(0)")),
+            ("CAST(n AS VARCHAR) LIKE '%rarewordxyz%'", like(cast("n", DataType::Utf8), string(Some(rare)), false, false), None),
+            // `~`: a plain pattern asks, one with a metacharacter does not; `~*` folds
+            ("c ~ 'rareword'", binary(column("c"), Operator::RegexMatch, string(Some("rareword"))), want(vec![("c", text_of("rareword", false))], "Word(0)")),
+            ("c ~ 'rare.word'", binary(column("c"), Operator::RegexMatch, string(Some("rare.word"))), None),
+            ("c ~ '^rareword'", binary(column("c"), Operator::RegexMatch, string(Some("^rareword"))), None),
+            ("c ~* 'rareword'", binary(column("c"), Operator::RegexIMatch, string(Some("rareword"))), want(vec![("c", text_of("rareword", true))], "Word(0)")),
+            // regexp_like: no flags, '' and 'i' ask; 'x' asks nothing
+            ("regexp_like(c, 'rareword')", call(&ctx, "regexp_like", vec![column("c"), string(Some("rareword"))]), want(vec![("c", text_of("rareword", false))], "Word(0)")),
+            ("regexp_like(c, 'rareword', '')", call(&ctx, "regexp_like", vec![column("c"), string(Some("rareword")), string(Some(""))]), want(vec![("c", text_of("rareword", false))], "Word(0)")),
+            ("regexp_like(c, 'rareword', 'i')", call(&ctx, "regexp_like", vec![column("c"), string(Some("rareword")), string(Some("i"))]), want(vec![("c", text_of("rareword", true))], "Word(0)")),
+            ("regexp_like(c, 'rareword', 'x')", call(&ctx, "regexp_like", vec![column("c"), string(Some("rareword")), string(Some("x"))]), None),
+            ("regexp_like(c, 'rare.word')", call(&ctx, "regexp_like", vec![column("c"), string(Some("rare.word"))]), None),
+            // contains and ends_with: the text is the needle, whole
+            ("contains(c, 'rareword')", call(&ctx, "contains", vec![column("c"), string(Some("rareword"))]), want(vec![("c", text_of("rareword", false))], "Word(0)")),
+            ("ends_with(c, 'rareword')", call(&ctx, "ends_with", vec![column("c"), string(Some("rareword"))]), want(vec![("c", text_of("rareword", false))], "Word(0)")),
+        ];
+        // (every case is checked, and the wrong ones are all named together)
+        let wrong: Vec<String> = cases
+            .into_iter()
+            .filter_map(|(label, filter, expected)| {
+                let got = shown(ask(&filter, &schema()));
+                (got != expected).then(|| format!("{label}: asked {got:?}, want {expected:?}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{} filters ask otherwise:\n{}", wrong.len(), wrong.join("\n"));
     }
 }
