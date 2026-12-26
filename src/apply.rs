@@ -1469,8 +1469,16 @@ async fn released(app: &App, ask: &Ask, p: &Project) -> Result<Option<Passed>> {
     let before = &path[at - 1];
     let not_here = || crate::codes::coded("55000", format!("{before} isn't a stage of this project here"));
     let db = p.databases.get(before).cloned().unwrap_or_else(|| before.clone());
-    let Some(there) = crate::ddl::database(&app.lake, &db).await? else {
-        return Err(not_here());
+    let there = match crate::ddl::database(&app.lake, &db).await? {
+        Some(there) => there,
+        None => {
+            // (a database made on this server after this node started is not attached yet: it is the folder beside this one)
+            let dir = crate::ddl::beside(&app.lake.url, &db);
+            if !dir.contains("://") && !std::path::Path::new(&dir).is_dir() {
+                return Err(not_here());
+            }
+            crate::ddl::attach(&app.lake, &db, &dir, false, false).await?
+        }
     };
     there.refresh().await?; // (an attached lake follows a moment after its catalog changes)
     if there.cat.get::<Identity>(IDENTITY).await?.and_then(|i| i.env).as_deref() != Some(before.as_str()) {
