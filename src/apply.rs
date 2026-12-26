@@ -1350,13 +1350,18 @@ async fn keep_plan(app: &App, p: &Project, plan: &Plan, ask: &Ask, who: &Who, ap
 /// Whether the caller holds APPLY on this database (a user granted it: `rights::Scope::applies`).
 pub(crate) fn applier(scope: &crate::rights::Scope) -> bool { scope.applies() }
 
+/// The rule for a protected database's APPLY (`authorize`) and APPROVE (`approve`) alike: a user holding the right, whoever
+/// runs the nodes (their tokens, their key, the program that started them), or an open lake. A superuser without the right
+/// is refused: on a protected database its own rights are the ones that count (`protect.rs`).
+pub(crate) fn protected_right(holds: bool, operator: bool, open: bool) -> bool { holds || operator || open }
+
 /// Who may apply. On a database that isn't protected: an admin, or an APPLY holder. On a protected one
 /// (`protect.rs`): an APPLY holder, whoever runs the nodes (their tokens, their key, the program that
 /// started them), or an open lake; a superuser without APPLY is refused.
 pub(crate) async fn authorize(app: &App, who: Who, applier: bool) -> Result<()> {
     let db = crate::ddl::lake_name(&app.lake);
     match crate::protect::protected(&app.lake).await? {
-        true => ensure!(applier || who.scope.operator() || app.open().await, "permission denied: {db} is protected: an apply needs APPLY (GRANT APPLY ON DATABASE {db} TO …), or an admin lifts the protection first (ALTER DATABASE {db} SET (protected = false))"),
+        true => ensure!(protected_right(applier, who.scope.operator(), app.open().await), "permission denied: {db} is protected: an apply needs APPLY (GRANT APPLY ON DATABASE {db} TO …), or an admin lifts the protection first (ALTER DATABASE {db} SET (protected = false))"),
         false if !(who.role >= crate::auth::Role::Admin || applier) =>
             return Err(crate::codes::coded("42501", "permission denied: an apply changes what the database is, so it needs an admin token or APPLY (a plan or a test runs as you are)")),
         false => {}
@@ -1721,7 +1726,7 @@ async fn call_approve(app: &App, args: &[datafusion::sql::sqlparser::ast::Functi
 /// `authorize` refuses one on a protected database. The leader decides (`applies::keep`); the line it leaves is class `role`.
 pub async fn approve(app: &App, id: &str, note: Option<String>, who: Who) -> Result<Value> {
     let db = crate::ddl::lake_name(&app.lake);
-    ensure!(who.scope.approves() || who.scope.operator() || app.open().await, crate::codes::coded("42501", format!("permission denied: approving a plan needs APPROVE (GRANT APPROVE ON DATABASE {db} TO …)")));
+    ensure!(protected_right(who.scope.approves(), who.scope.operator(), app.open().await), crate::codes::coded("42501", format!("permission denied: approving a plan needs APPROVE (GRANT APPROVE ON DATABASE {db} TO …)")));
     let by = crate::auth::Principal { role: crate::auth::Role::Admin, scope: held(), ..who.asker() }.asking();
     let body = crate::ddl::Ddl::Apply { claim: false, after: 0, record: json(&j!({"approve": {"id": id, "note": note}})) };
     let out = crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![body]), None, false, &by).await;
@@ -1738,6 +1743,16 @@ mod tests {
     use super::*;
     use crate::envs::Attach;
     use crate::applies::{keep, migration_key, migration_print_key, record_key};
+
+    /// The rule for a protected database's APPLY and APPROVE: a superuser without the right is refused; whoever runs the
+    /// nodes, and an open lake, pass.
+    #[test]
+    fn a_protected_right_is_held_or_run_by_the_nodes_or_open() {
+        assert!(!protected_right(false, false, false), "a superuser without the grant is refused");
+        assert!(protected_right(true, false, false), "a user holding the right passes");
+        assert!(protected_right(false, true, false), "whoever runs the nodes passes");
+        assert!(protected_right(false, false, true), "an open lake passes");
+    }
 
     /// The token lent to a Python procedure that a migration calls signs in whoever applies (`Who::lend`), here a user
     /// with APPLY who may only read: under its own name, with the apply's admin's rights (`raised`), its requests the

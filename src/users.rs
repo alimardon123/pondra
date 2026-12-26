@@ -2369,6 +2369,10 @@ mod tests {
         let ann = principal(&lake, "ann").await?;
         assert!(ann.scope.approves(), "the grant is APPROVE on the database");
         assert!(ann.scope.holds(&crate::rights::Privilege::Select, "t", false).is_none(), "APPROVE alone reads no rows");
+        // (SHOW GRANTS' privilege column is the privilege's name, as REVOKE spells it back)
+        assert_eq!(crate::rights::Privilege::Approve.to_string(), "APPROVE", "SHOW GRANTS names APPROVE");
+        assert!(matches!(crate::write::parse("REVOKE APPROVE ON DATABASE prod FROM leads"), Some(crate::write::Stmt::Ddl(_))), "REVOKE APPROVE takes it back");
+        assert_eq!(crate::rights::Privilege::of("approve"), crate::rights::Privilege::Approve, "the word is APPROVE's");
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
