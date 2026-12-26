@@ -176,6 +176,7 @@ pub(crate) async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mu
             false => None,
         };
         read |= crate::pg_json_sets::sets(s, columns.as_ref())?; // (set-returning functions: a document's rows, or a text's parts, before the casts they may read)
+        read |= crate::friendly::lists_as_ins(s); // (`id = ANY('{…}')` over a list written out, whose strings are read as an IN's are)
         read |= crate::pg_trace::rewrite(host, s).await?; // (strings read as uuids, pg_typeof, JSON makers' arguments)
     }
     for s in stmts.iter_mut() {
@@ -568,7 +569,7 @@ pub fn placed(sql: &str) -> bool {
 /// an array type, a set function (which may read a column: `lateral::functions`; Postgres's `pg_options_to_table` and
 /// `pg_partition_tree` are among them, as `from_calls` writes them), a JSON maker's call, a `||` that may meet a jsonb
 /// document, a string compared with a column that reads it as jsonb (a document, or JSON written otherwise than jsonb
-/// writes it) are parsed too (a compared placeholder: `placed`).
+/// writes it), a list in a text (`= ANY ('{…}')`) are parsed too (a compared placeholder: `placed`).
 pub fn names_a_type(sql: &str) -> bool { names_a_type_with(sql, true) }
 
 /// `names_a_type`'s body, with its two first looks where `first_looks` (`no_string_reads_as_jsonb`, `may_name_a_type`): the
@@ -583,6 +584,11 @@ fn names_a_type_with(sql: &str, first_looks: bool) -> bool {
     // `REAL[3]`, and `VECTOR(3)`, which is one, where a string may be cast to it)
     static SIZED: crate::text::Look = crate::text::Look::new(&["[", "vector"], || regex::Regex::new(r"(?i)\[\s*\d+\s*\]|\bvector\s*\(").expect("a regex"));
     if code.contains("[]") || (code.contains('\'') && SIZED.is_match(code)) {
+        return true;
+    }
+    // (a list in a text, `id = ANY ('{…}')`: its items are read as the column they are compared with reads them, as an IN's are)
+    static LISTED: crate::text::Look = crate::text::Look::new(&["any", "some", "all"], || regex::Regex::new(r"(?i)\b(?:any|some|all)\s*[(\s]+'").expect("a regex"));
+    if LISTED.is_match(code) {
         return true;
     }
     // (a set function, `set_names`: one in a FROM that reads a column is LATERAL's, `lateral::functions`; JSON's give a
@@ -957,7 +963,8 @@ mod tests {
             assert!(names_a_type(sql), "{sql}");
         }
         // (a canonical scalar compares as written, and a string that isn't JSON is not read)
-        for sql in ["SELECT 1 FROM t WHERE doc = 'x'", "SELECT 1 FROM t WHERE doc = '100'", r#"SELECT 1 FROM t WHERE doc = '"x"'"#,
+        assert!(names_a_type("SELECT 1 FROM t WHERE id = any ( '{a,b}')") && names_a_type("SELECT 1 FROM t WHERE id <> ALL(('{a}'))"), "a list in a text");
+        for sql in ["SELECT 1 FROM t WHERE id = ANY(tags)", "SELECT 1 FROM t WHERE doc = 'x'", "SELECT 1 FROM t WHERE doc = '100'", r#"SELECT 1 FROM t WHERE doc = '"x"'"#,
             "SELECT 1 FROM t WHERE name = 'it''s'", "INSERT INTO t VALUES (1, '1e2')"] {
             assert!(!names_a_type(sql), "{sql}");
         }
