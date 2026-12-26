@@ -482,3 +482,136 @@ query II
 SELECT * FROM t ORDER BY 1
 ----
 2 2
+
+# What the lake keeps over its own table follows that table, whatever the session that writes it holds
+statement ok
+CREATE TABLE kept (id INT PRIMARY KEY, g INT, v INT)
+
+statement ok
+INSERT INTO kept VALUES (1, 1, 10), (2, 1, 20), (3, 2, 5)
+
+statement ok
+CREATE TABLE added (g INT, v INT)
+
+statement ok
+INSERT INTO added VALUES (1, 10), (1, 20), (2, 5)
+
+statement ok
+CREATE MATERIALIZED VIEW kept_sums AS SELECT g, sum(v) AS s, max(v) AS m, count(*) AS n FROM kept GROUP BY g
+
+statement ok
+CREATE MATERIALIZED VIEW kept_rows AS SELECT id, v * 2 AS w FROM public.kept WHERE v > 5
+
+statement ok
+CREATE MATERIALIZED VIEW added_sums AS SELECT g, sum(v) AS s, max(v) AS m FROM added GROUP BY g
+
+statement ok
+CREATE MATERIALIZED VIEW both_kept AS SELECT k.id, a.v FROM kept k JOIN added a ON a.g = k.g
+
+statement ok
+CREATE TEMP TABLE kept (g INT)
+
+statement ok
+INSERT INTO kept VALUES (100)
+
+statement ok
+CREATE TEMP TABLE added (v INT)
+
+statement ok
+UPDATE public.kept SET v = 11 WHERE id = 1
+
+statement ok
+DELETE FROM public.kept WHERE id = 2
+
+statement ok
+INSERT INTO public.kept VALUES (4, 2, 50)
+
+statement ok
+INSERT INTO public.added VALUES (2, 7)
+
+statement ok
+DELETE FROM public.added WHERE v = 20
+
+statement ok
+MERGE INTO public.added USING (SELECT 1 AS g) x ON added.g = x.g WHEN MATCHED THEN UPDATE SET v = added.v + 1
+
+statement ok
+REFRESH MATERIALIZED VIEW both_kept
+
+query IIII
+SELECT * FROM kept_sums ORDER BY g
+----
+1 11 11 1
+2 55 50 2
+
+query II
+SELECT * FROM kept_rows ORDER BY id
+----
+1 22
+4 100
+
+query III
+SELECT * FROM added_sums ORDER BY g
+----
+1 11 11
+2 12 7
+
+query II
+SELECT * FROM both_kept ORDER BY 1, 2
+----
+1 11
+3 5
+3 7
+4 5
+4 7
+
+# ... and so do a view's columns when one it reads is renamed, and the tags they take from it
+statement ok
+CREATE TABLE people (id INT, mail TEXT)
+
+statement ok
+INSERT INTO people VALUES (1, 'a@b.c')
+
+statement ok
+ALTER TABLE people ALTER COLUMN mail SET TAG pii
+
+statement ok
+CREATE TEMP TABLE people (x INT)
+
+statement ok
+CREATE VIEW mails AS SELECT id, mail AS m FROM public.people
+
+statement error 42P16
+CREATE VIEW mine AS SELECT x FROM people
+
+statement ok
+ALTER TABLE public.people RENAME COLUMN mail TO email
+
+query IT
+SELECT * FROM mails
+----
+1 a@b.c
+
+query TTT
+SELECT object, column_name, source FROM pondra.tags WHERE inherited AND object = 'mails'
+----
+mails m people.email
+
+# A constraint is found by its own schema, though a temporary table stands before its table
+statement ok
+CREATE TABLE waits (id INT PRIMARY KEY, of INT CONSTRAINT waits_of REFERENCES public.kept (id) DEFERRABLE INITIALLY DEFERRED)
+
+statement ok
+CREATE TEMP TABLE waits (x INT)
+
+statement ok
+BEGIN
+
+statement ok
+SET CONSTRAINTS waits_of IMMEDIATE
+
+statement error 23503
+INSERT INTO public.waits VALUES (1, 99)
+
+statement ok
+ROLLBACK
