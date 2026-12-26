@@ -1,0 +1,416 @@
+---
+title: CREATE VIEW
+description: Name a query so others can read it by name, and run it each time it is read.
+setup: |
+  DROP VIEW IF EXISTS tea_orders;
+  DROP VIEW IF EXISTS named_orders;
+  DROP VIEW IF EXISTS tea_now;
+  DROP VIEW IF EXISTS item_sales;
+  DROP VIEW IF EXISTS scratch;
+  CREATE OR REPLACE TABLE orders (
+    id BIGINT, item VARCHAR, qty INT, amount DECIMAL(8,2)
+  );
+  INSERT INTO orders VALUES
+    (1, 'tea', 2, 6.50), (2, 'cake', 1, 4.00),
+    (3, 'tea', 1, 3.25), (4, 'pie', 3, 9.00)
+after: SELECT id, item, amount FROM tea_orders ORDER BY id
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+`CREATE VIEW` names a query. Only the query is stored, not its rows: each time the view is read, the query
+runs over the tables as they are then. Use it for a query you read often, when it must always be current
+and the cost of running it each time is fine.
+
+Here is the most common use, a view of one item's orders:
+
+<Ways
+  sql={`-- The orders of tea, by name
+    CREATE VIEW tea_orders AS
+      SELECT id, item, amount
+      FROM orders
+      WHERE item = 'tea';`}
+  python={`# The orders of tea, by name
+    db.view(
+        "tea_orders",
+        "SELECT id, item, amount FROM orders WHERE item = 'tea'",
+    )`}
+  javascript={`// The orders of tea, by name
+    await db.view(
+      "tea_orders",
+      "SELECT id, item, amount FROM orders WHERE item = 'tea'"
+    );`}
+/>
+
+```text
++----+------+--------+
+| id | item | amount |
++----+------+--------+
+| 1  | tea  | 6.50   |
+| 3  | tea  | 3.25   |
++----+------+--------+
+```
+
+In the examples, `orders` is what was sold. Each example starts from these rows:
+
+```sql
+-- What was sold
+SELECT * FROM orders ORDER BY id;
+```
+
+```text
++----+------+-----+--------+
+| id | item | qty | amount |
++----+------+-----+--------+
+| 1  | tea  | 2   | 6.50   |
+| 2  | cake | 1   | 4.00   |
+| 3  | tea  | 1   | 3.25   |
+| 4  | pie  | 3   | 9.00   |
++----+------+-----+--------+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+CREATE [OR REPLACE] [TEMP | TEMPORARY] VIEW [IF NOT EXISTS] view
+  [(column, …)]
+  AS SELECT …;
+```
+
+Only the name and `AS SELECT` are needed. Everything else is optional.
+
+| Option | What it does |
+|---|---|
+| [A query](#a-query) | Any `SELECT`, named. It runs each time the view is read. |
+| [OR REPLACE](#replace-the-query) | Replaces the view of that name with the new query. |
+| [IF NOT EXISTS](#make-it-unless-it-exists) | Makes the view only when the name is free. |
+| [Column names](#name-the-columns) | Names the view's columns, in the order given. |
+| [TEMP or TEMPORARY](#a-temporary-view) | A view that only this connection can read, and that ends with it. |
+| [AS MEASURE](#a-measure) | A named measure in the select list, worked out at each group's grain. |
+| [Labels](/pondra/guides/measures/#say-what-it-means) | `WITH (label = '…')` after a column says what it means. |
+| [Key facts](/pondra/guides/measures/#key-facts-on-views) | `ALTER VIEW … ADD PRIMARY KEY`, `UNIQUE` or `FOREIGN KEY`: facts about the rows, never checked. |
+| [Rename](/pondra/sql/statements/#views) | `ALTER VIEW … RENAME TO`: the view keeps its query under the new name. |
+| [DROP VIEW](#drop-the-view) | Removes the view. Its query goes with it, and no rows are lost, since it holds none. |
+
+## Make it
+
+### A query
+
+Any `SELECT` can be named. Readers then use the view's name where they would put the query.
+
+**When to use it:** a query is written in many places, and you want one place to change it.
+
+<Ways
+  sql={`-- The orders of tea, by name
+    CREATE VIEW tea_orders AS
+      SELECT id, item, amount
+      FROM orders
+      WHERE item = 'tea';`}
+  python={`# The orders of tea, by name
+    db.view(
+        "tea_orders",
+        "SELECT id, item, amount FROM orders WHERE item = 'tea'",
+    )`}
+  javascript={`// The orders of tea, by name
+    await db.view(
+      "tea_orders",
+      "SELECT id, item, amount FROM orders WHERE item = 'tea'"
+    );`}
+  after={`SELECT id, item, amount FROM tea_orders ORDER BY id`}
+/>
+
+```text
++----+------+--------+
+| id | item | amount |
++----+------+--------+
+| 1  | tea  | 6.50   |
+| 3  | tea  | 3.25   |
++----+------+--------+
+```
+
+### Replace the query
+
+`OR REPLACE` gives the view a new query under the same name. Readers keep using the name, and see the new
+answer. The Python and JavaScript methods replace an existing view by default.
+
+**When to use it:** the question changes, and readers should not have to change their queries.
+
+<Ways
+  sql={`-- Only the tea orders of more than one
+    CREATE OR REPLACE VIEW tea_orders AS
+      SELECT id, item, amount
+      FROM orders
+      WHERE item = 'tea' AND qty > 1;`}
+  python={`# Only the tea orders of more than one
+    db.view(
+        "tea_orders",
+        """
+        SELECT id, item, amount FROM orders
+        WHERE item = 'tea' AND qty > 1
+        """,
+    )`}
+  javascript={`// Only the tea orders of more than one
+    await db.view(
+      "tea_orders",
+      "SELECT id, item, amount FROM orders "
+        + "WHERE item = 'tea' AND qty > 1"
+    );`}
+  after={`SELECT id, item, amount FROM tea_orders ORDER BY id`}
+/>
+
+```text
++----+------+--------+
+| id | item | amount |
++----+------+--------+
+| 1  | tea  | 6.50   |
++----+------+--------+
+```
+
+### Make it unless it exists
+
+`IF NOT EXISTS` makes the view only when no object has its name. A script that runs twice then leaves the
+first view as it is.
+
+**When to use it:** a setup script runs on every start, and must not fail the second time.
+
+<Ways
+  sql={`-- Make the view, unless the name is taken
+    CREATE VIEW IF NOT EXISTS tea_orders AS
+      SELECT id, item, amount
+      FROM orders
+      WHERE item = 'tea';`}
+  after={`SELECT id, item, amount FROM tea_orders ORDER BY id`}
+/>
+
+```text
++----+------+--------+
+| id | item | amount |
++----+------+--------+
+| 1  | tea  | 6.50   |
+| 3  | tea  | 3.25   |
++----+------+--------+
+```
+
+### Name the columns
+
+A list of names after the view's name gives its columns their own names, in the order given. The query's own
+names are not used for them.
+
+**When to use it:** a report reads columns by names that its readers understand, not the table's.
+
+<Ways
+  sql={`-- The orders, with the names the report uses
+    CREATE VIEW named_orders (order_id, product, paid) AS
+      SELECT id, item, amount
+      FROM orders;`}
+  after={`SELECT order_id, product, paid FROM named_orders ORDER BY order_id`}
+/>
+
+```text
++----------+---------+------+
+| order_id | product | paid |
++----------+---------+------+
+| 1        | tea     | 6.50 |
+| 2        | cake    | 4.00 |
+| 3        | tea     | 3.25 |
+| 4        | pie     | 9.00 |
++----------+---------+------+
+```
+
+## Temporary
+
+### A temporary view
+
+`TEMP VIEW` makes a view that only this connection can read. It ends when the connection closes, and it
+doesn't show to other sessions. Each client has its own way to make one.
+
+**When to use it:** a step of your own program needs a named query, and nobody else should see it.
+
+The same view, from SQL, Python, JavaScript and PySpark. Each one makes it in its own connection, then reads it
+there:
+
+```sql
+-- The tea orders, for this connection only
+CREATE TEMP VIEW tea_now AS
+  SELECT id, item, amount
+  FROM orders
+  WHERE item = 'tea';
+
+-- Read it on this connection
+SELECT id, item, amount FROM tea_now ORDER BY id;
+```
+
+```text
++----+------+--------+
+| id | item | amount |
++----+------+--------+
+| 1  | tea  | 6.50   |
+| 3  | tea  | 3.25   |
++----+------+--------+
+```
+
+```python
+import pondra
+
+# Connect to the node on this machine
+db = pondra.connect("http://localhost:8080")
+
+# The tea orders, for this connection only
+db.view(
+    "tea_now",
+    "SELECT id, item, amount FROM orders WHERE item = 'tea'",
+    temporary=True,
+)
+
+# Read it on this connection
+print(db.sql("SELECT id, item, amount FROM tea_now ORDER BY id").rows())
+```
+
+```js
+import { connect } from "pondra";
+
+// Connect to the node on this machine
+const db = connect("http://localhost:8080");
+
+// The tea orders, for this connection only
+await db.view(
+  "tea_now",
+  "SELECT id, item, amount FROM orders WHERE item = 'tea'",
+  { temporary: true }
+);
+
+// Read it on this connection
+console.log(await db.sql("SELECT id, item, amount FROM tea_now ORDER BY id"));
+```
+
+```python
+from pondra.spark import SparkSession
+
+# Connect to the node on this machine
+spark = SparkSession.builder.remote("http://localhost:8080").getOrCreate()
+
+# The tea orders, for this session only
+tea = spark.table("orders").filter("item = 'tea'")
+tea.createOrReplaceTempView("tea_now")
+
+# Read it in this session
+spark.sql("SELECT id, item, amount FROM tea_now ORDER BY id").show()
+```
+
+A temporary view can't be a materialized view. To keep it current, make a [materialized view](/pondra/sql/create-materialized-view/) instead.
+
+## Measures
+
+### A measure
+
+`expr AS MEASURE name` in a view's select list names a measure. The plain columns are the ones a query can
+group by, and each measure is worked out at the grain the query asks for. A short example, in a view of the
+orders by item:
+
+**When to use it:** a figure such as revenue should be defined once, and read by item, by day or in total.
+
+```sql
+-- Revenue per item, as a measure
+CREATE VIEW item_sales AS
+  SELECT item, sum(amount) AS MEASURE revenue
+  FROM orders;
+
+-- Revenue of each item
+SELECT item, MEASURE(revenue) AS revenue
+FROM item_sales
+ORDER BY item;
+```
+
+```text
++------+---------+
+| item | revenue |
++------+---------+
+| cake | 4.00    |
+| pie  | 9.00    |
+| tea  | 9.75    |
++------+---------+
+```
+
+The [measures guide](/pondra/guides/measures/) has the full set: several measures in one view, measures over a
+join, and how a measure reads at each grain.
+
+## Drop
+
+### Drop the view
+
+`DROP VIEW IF EXISTS` removes a view. Its query goes with it. A view holds no rows, so nothing is lost, and the
+tables it read are left as they are.
+
+**When to use it:** the view is no longer read, or its query has moved elsewhere.
+
+```sql
+-- A view, made and then removed
+CREATE VIEW scratch AS
+  SELECT id, item
+  FROM orders;
+
+-- Remove it, and its query
+DROP VIEW IF EXISTS scratch;
+```
+
+## Whole jobs
+
+### A report with named columns
+
+A report team reads the tea orders under names of their own. The view is changed in place when the question
+changes, and the old names still work for the readers who use them.
+
+```sql
+-- The tea orders under the report's names
+CREATE OR REPLACE VIEW named_orders (order_id, product, paid) AS
+  SELECT id, item, amount
+  FROM orders
+  WHERE item = 'tea';
+
+-- Only the tea orders of more than one
+CREATE OR REPLACE VIEW named_orders (order_id, product, paid) AS
+  SELECT id, item, amount
+  FROM orders
+  WHERE item = 'tea' AND qty > 1;
+
+-- The report's rows
+SELECT order_id, product, paid
+FROM named_orders
+ORDER BY order_id;
+```
+
+```text
++----------+---------+------+
+| order_id | product | paid |
++----------+---------+------+
+| 1        | tea     | 6.50 |
++----------+---------+------+
+```
+
+## What it answers
+
+The view is made, and the answer names it:
+
+```text
+{"view":"tea_orders"}
+```
+
+## Good to know
+
+- A view keeps no rows. Each read runs its query over the tables as they are, so a row written now is in the
+  next read. To keep the rows, use a [materialized view](/pondra/sql/create-materialized-view/).
+- `ALTER VIEW … AS SELECT` is refused. Change a view's query with `CREATE OR REPLACE VIEW`.
+- A name a table has is refused: a view can't take a table's name, and a table can't take a view's.
+- A temporary view ends with its connection, and no other session sees it. Make it again on the next one.
+- Key facts, such as `ALTER VIEW … ADD PRIMARY KEY`, describe the rows for readers and tools. They are never
+  checked, so a row that breaks one is not refused. See [measures and key facts](/pondra/guides/measures/#key-facts-on-views).
+
+## Related
+
+- [CREATE MATERIALIZED VIEW](/pondra/sql/create-materialized-view/): the same query, with its rows kept up to date.
+- [Views kept current](/pondra/guides/views/): how each kind of view is kept, and when it moves.
+- [Measures](/pondra/guides/measures/): measures in a view, by name and at any grain.
+- [Statements](/pondra/sql/statements/#views): every view statement, with its errors.

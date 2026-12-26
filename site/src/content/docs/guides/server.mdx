@@ -28,14 +28,32 @@ mean: `pondra serve --lakes /srv/data` serves exactly this folder of lakes and g
 Make two lakes in a folder, serve the folder, and ask one database about the other:
 
 ```bash
-pondra sql --dir data/sales "CREATE TABLE orders AS SELECT 1 AS id, 10.5 AS amount UNION ALL SELECT 2, 20.0"
-pondra sql --dir data/crm "CREATE TABLE customers AS SELECT 1 AS id, 'ann' AS name UNION ALL SELECT 2, 'bob'"
+# Two databases, each with a table
+pondra sql --dir data/sales "
+  CREATE TABLE orders AS
+  SELECT 1 AS id, 10.5 AS amount
+  UNION ALL
+  SELECT 2, 20.0
+"
+pondra sql --dir data/crm "
+  CREATE TABLE customers AS
+  SELECT 1 AS id, 'ann' AS name
+  UNION ALL
+  SELECT 2, 'bob'
+"
 
+# Start the node, and wait until it answers
 pondra serve data --addr 127.0.0.1:8088 &
 until curl -s 127.0.0.1:8088/databases > /dev/null; do sleep 0.2; done
 
+# The databases, then a join across them
 curl -s 127.0.0.1:8088/databases
-curl -s 127.0.0.1:8088/db/sales/sql -d "SELECT c.name, o.amount FROM orders o JOIN crm.customers c ON c.id = o.id ORDER BY o.id"
+curl -s 127.0.0.1:8088/db/sales/sql -d "
+  SELECT c.name, o.amount
+  FROM orders o
+  JOIN crm.customers c ON c.id = o.id
+  ORDER BY o.id
+"
 kill %1
 ```
 
@@ -70,7 +88,10 @@ recovery after a crash.
     ```python norun
     import pondra
 
+    # Connect to one database, with the token
     sales = pondra.connect("http://host:8080/db/sales", token=TOKEN)
+
+    # The total of its orders
     sales.sql("SELECT sum(amount) FROM orders").item()
     ```
   </TabItem>
@@ -78,13 +99,17 @@ recovery after a crash.
     ```js norun
     import { connect } from "pondra";
 
+    // Connect to one database, with the token
     const sales = connect("http://host:8080/db/sales", { token: TOKEN });
+
+    // The total of its orders
     console.log(await sales.sql("SELECT sum(amount) AS total FROM orders"));
     ```
   </TabItem>
-  <TabItem label="Shell">
+  <TabItem label="CLI">
     ```bash norun
-    curl -H "Authorization: Bearer $TOKEN" host:8080/db/sales/sql -d 'SELECT sum(amount) FROM orders'
+    curl -H "Authorization: Bearer $TOKEN" host:8080/db/sales/sql \
+      -d 'SELECT sum(amount) FROM orders'
     ```
   </TabItem>
   <TabItem label="psql">
@@ -96,10 +121,22 @@ recovery after a crash.
     With `--flight 0.0.0.0:8815`, a call names its database in a `database` header:
 
     ```python norun
-    import json, pyarrow.flight as fl
+    import json
+    import pyarrow.flight as fl
+
+    # Connect to the Flight door
     client = fl.FlightClient("grpc://host:8815")
-    options = fl.FlightCallOptions(headers=[(b"authorization", f"Bearer {TOKEN}".encode()), (b"database", b"sales")])
+
+    # The token and the database, as headers
+    options = fl.FlightCallOptions(headers=[
+        (b"authorization", f"Bearer {TOKEN}".encode()),
+        (b"database", b"sales"),
+    ])
+
+    # The query, as a ticket
     ticket = fl.Ticket(json.dumps({"sql": "SELECT sum(amount) AS total FROM orders"}))
+
+    # Read the answer
     print(client.do_get(ticket, options).read_all())
     ```
   </TabItem>
@@ -118,7 +155,8 @@ recovery after a crash.
 Start the Kafka port with `--kafka`, and say where clients reach it with `--kafka-advertise`:
 
 ```bash norun
-pondra serve data --addr 0.0.0.0:8080 --kafka 0.0.0.0:9092 --kafka-advertise 10.0.0.5:9092 --admin-token "$TOKEN"
+pondra serve data --addr 0.0.0.0:8080 --kafka 0.0.0.0:9092 \
+  --kafka-advertise 10.0.0.5:9092 --admin-token "$TOKEN"
 ```
 
 A Kafka client has no database field, so its sign-in names one. The user name `sales/ann` signs in
@@ -133,7 +171,10 @@ database's tables, as on a node of one lake. The settings for each client are in
 From any database, in SQL:
 
 ```sql norun
+-- A database for HR
 CREATE DATABASE hr;
+
+-- Remove it again
 DROP DATABASE hr;
 ```
 
@@ -156,6 +197,7 @@ DROP DATABASE hr;
 Every database sees the others as `name.schema.table`, so one query can join them:
 
 ```sql norun
+-- Spend per customer, joining the crm database
 SELECT c.name, sum(o.amount) AS spent
 FROM orders o
 JOIN crm.customers c ON c.id = o.customer_id
@@ -179,7 +221,8 @@ are every database's. A user signs in to one database, and is nobody in the othe
   granted some tables still needs a grant naming its table there:
 
 ```sql norun
-GRANT SELECT ON crm.customers TO ann;   -- made in sales: ann reads crm.customers through sales
+-- Made in sales: ann reads crm.customers through sales
+GRANT SELECT ON crm.customers TO ann;
 ```
 
 `ON ALL TABLES` and `ON SCHEMA` grants cover their own database's tables only. The same holds at
@@ -202,7 +245,8 @@ pondra serve s3://bucket/data/sales --addr 10.0.0.6:8080
 The folder of lakes can be a bucket's prefix, as a lake can:
 
 ```bash norun
-pondra serve --lakes s3://bucket/data --addr 0.0.0.0:8080 --pg 0.0.0.0:5432 --admin-token "$TOKEN"
+pondra serve --lakes s3://bucket/data --addr 0.0.0.0:8080 --pg 0.0.0.0:5432 \
+  --admin-token "$TOKEN"
 ```
 
 Each lake under the prefix (`s3://bucket/data/sales`, …) is a database, `CREATE DATABASE hr` makes

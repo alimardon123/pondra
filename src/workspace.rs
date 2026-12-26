@@ -25,38 +25,38 @@ const USAGE: &str = "run('etl/orders.sql', day => DATE '2026-09-29'): the file, 
 
 /// The file's path and its parameters' values (one row), worked out once, as the caller.
 pub async fn arguments(app: &App, args: &[FunctionArg], scope: &crate::rights::Scope) -> Result<(String, RecordBatch)> {
-    let a = crate::text::args("run", args)?;
-    let [file] = &a.given[..] else { bail!(USAGE) };
+    let a = crate::text::own_args("run", args)?;
+    let [file] = &a.given[..] else { bail!(crate::codes::coded("42883", USAGE)) };
     let mut select = vec![format!("CAST(({}) AS VARCHAR) AS \"file to run\"", crate::text::print(*file))];
     select.extend(a.named.iter().map(|(n, e)| format!("({}) AS \"{}\"", crate::text::print(*e), n.replace('"', "\"\""))));
     let rows = app.query(&format!("SELECT {}", select.join(", ")), Some("0"), scope).await.context("run's arguments")?;
     let row = datafusion::arrow::compute::concat_batches(&rows[0].schema(), &rows)?;
     let path = datafusion::arrow::compute::cast(row.column(0), &datafusion::arrow::datatypes::DataType::Utf8)?; // (VARCHAR is Utf8View)
-    let path = path.as_any().downcast_ref::<StringArray>().filter(|p| !p.is_null(0)).map(|p| p.value(0).to_string()).context(USAGE)?;
+    let path = path.as_any().downcast_ref::<StringArray>().filter(|p| !p.is_null(0)).map(|p| p.value(0).to_string()).ok_or_else(|| crate::codes::coded("22004", USAGE))?;
     Ok((path, row.project(&(1..row.num_columns()).collect::<Vec<_>>())?))
 }
 
 /// Run a file of the lake's, logged: its outcome is its last statement's, expression's or cell's.
 pub async fn run(app: &App, args: &[FunctionArg], who: Who, job: Option<String>, id: Option<String>) -> Result<Answer> {
-    ensure!(who.depth < 16, "run: files running files 16 deep (a loop?)");
+    ensure!(who.depth < 16, crate::codes::coded("54001", "run: files running files 16 deep (a loop?)"));
     let (path, row) = arguments(app, args, &who.scope).await?;
     let path = match crate::lake_files::under_files(&path)? {
         p if p.starts_with("files/notebooks/") && p.matches('/').count() == 2 && !p.ends_with(".ipynb") => latest(app, &p).await?, // (a notebook by name: its newest version)
         p => p,
     };
     let kind = path.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
-    ensure!(matches!(kind.as_str(), "sql" | "py" | "ipynb"), "run: {path}: a .sql, .py or .ipynb file runs");
+    ensure!(matches!(kind.as_str(), "sql" | "py" | "ipynb"), crate::codes::coded("22023", format!("run: {path}: a .sql, .py or .ipynb file runs")));
     let (bytes, version) = app.lake.file(&path).await.map_err(|e| match e.downcast_ref::<object_store::Error>() {
-        Some(object_store::Error::NotFound { .. }) => anyhow::anyhow!("run: no file {path}"),
+        Some(object_store::Error::NotFound { .. }) => crate::codes::coded("42704", format!("run: no file {path}")),
         _ => e,
     })?;
-    let text = String::from_utf8(bytes.to_vec()).with_context(|| format!("run: {path} is not text"))?;
+    let text = String::from_utf8(bytes.to_vec()).map_err(|_| crate::codes::coded("22023", format!("run: {path} is not text")))?;
     if let Some(takes) = parameters(&path, &text)? {
         for f in row.schema().fields() {
             let names = takes.iter().map(|p| format!("{}{}", if kind == "py" { "" } else { "$" }, p.name)).collect::<Vec<_>>();
             let list = if names.is_empty() { "it takes none".to_string() } else { format!("it takes {}", names.join(", ")) };
             let why = if kind == "py" { "its # %% tags=[\"parameters\"] cell sets them" } else { "a plain DECLARE is the file's own variable, DECLARE PARAMETER one a run may give" };
-            ensure!(takes.iter().any(|p| p.name == *f.name()), "run: {path} has no parameter {} ({list}); {why}", f.name());
+            ensure!(takes.iter().any(|p| p.name == *f.name()), crate::codes::coded("42P02", format!("run: {path} has no parameter {} ({list}); {why}", f.name())));
         }
     }
     let runs_python = kind == "py" || kind == "ipynb" && notebook(&text)?.iter().any(|c| c.python);
@@ -113,7 +113,7 @@ async fn latest(app: &App, notebook: &str) -> Result<String> {
         return Ok(format!("{notebook}.ipynb"));
     }
     let found: Vec<object_store::ObjectMeta> = app.lake.store.list(Some(&crate::store::file_place(&format!("{notebook}/")))).try_collect().await?;
-    found.into_iter().map(|m| m.location.to_string()).filter(|p| p.ends_with(".ipynb")).max().with_context(|| format!("run: no notebook {notebook} (none saved)"))
+    found.into_iter().map(|m| m.location.to_string()).filter(|p| p.ends_with(".ipynb")).max().ok_or_else(|| crate::codes::coded("42704", format!("run: no notebook {notebook} (none saved)")))
 }
 
 /// A notebook's code cells, in order: each SQL (`%%sql`) or Python, which one takes the
@@ -352,10 +352,10 @@ pub async fn parameters_in(lake: &crate::store::Lake, sql: &str) -> Result<Optio
         };
         let path = crate::lake_files::under_files(file)?;
         let (bytes, _) = lake.file(&path).await.map_err(|e| match e.downcast_ref::<object_store::Error>() {
-            Some(object_store::Error::NotFound { .. }) => anyhow::anyhow!("pondra.parameters: no file {path}"),
+            Some(object_store::Error::NotFound { .. }) => crate::codes::coded("42704", format!("pondra.parameters: no file {path}")),
             _ => e,
         })?;
-        let text = String::from_utf8(bytes.to_vec()).with_context(|| format!("pondra.parameters: {path} is not text"))?;
+        let text = String::from_utf8(bytes.to_vec()).map_err(|_| crate::codes::coded("22023", format!("pondra.parameters: {path} is not text")))?;
         out.push_str(&sql[last..at.start]);
         out.push_str(&rows(&parameters(&path, &text)?.unwrap_or_default()));
         last = at.end;

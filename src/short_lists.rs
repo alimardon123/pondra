@@ -4,7 +4,7 @@
 
 use crate::codes::refused;
 use crate::text;
-use datafusion::common::Result;
+use datafusion::common::{DataFusionError, Result};
 use datafusion::logical_expr::{Expr as Planned, LogicalPlan, LogicalPlanBuilder};
 use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast::{Cte, Expr, Ident, Query, SelectItem, SetExpr, TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins, VisitorMut, WildcardAdditionalOptions};
@@ -18,10 +18,22 @@ pub fn taken(relation: &mut TableFactor) -> Vec<TableAliasColumnDef> {
     }
 }
 
+/// The lists a statement's own text has (a write's, a table function's), by the name of what they name: each is as long as
+/// that, or a value would be left out unsaid. With what one that isn't is refused as, from the names' number and the columns'.
+const WHOLE: [(&str, fn(usize, usize) -> DataFusionError); 3] = [
+    (crate::rules::rows::GIVEN, crate::rules::rows::planned_width_refused),
+    (crate::rules::said::WHOLE, crate::rules::said::width_refused),
+    (crate::expander::ROWS, crate::expander::width_refused),
+];
+
 /// `plan`, a relation under its alias, with its first columns under the `names` listed.
 pub fn named(plan: LogicalPlan, names: Vec<String>) -> Result<LogicalPlan> {
     let LogicalPlan::SubqueryAlias(under) = plan else { return Ok(plan) };
     let columns = under.input.schema().columns();
+    let whole = WHOLE.iter().find(|(name, _)| under.alias.table() == *name);
+    if let Some((_, refused)) = whole.filter(|_| names.len() != columns.len()) {
+        return Err(refused(names.len(), columns.len()));
+    }
     if names.len() > columns.len() {
         return Err(refused("42P10", format!("table \"{}\" has {} columns available but {} columns specified", under.alias, columns.len(), names.len())));
     }

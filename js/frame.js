@@ -545,7 +545,7 @@ export class Frame {
   }
 
   static fromSql(con, query, params = {}) {
-    return new Frame(con, query, { params, order: trailingOrder(query) });
+    return new Frame(con, inner(query), { params, order: trailingOrder(query) });
   }
 
   // what it is
@@ -1001,29 +1001,81 @@ export class Frame {
   }
 }
 
-/** A query's sort, if it ends with one by columns (`ORDER BY u.tier DESC`): SQL drops the ORDER BY of a
- * query that becomes a CTE, so the steps after it put it back. */
+/** A statement with each of its strings and comments blank, every other character where it was. */
+const masked = (sql, text = " ") => sql.replace(/"(?:[^"]|"")*"|'(?:[^']|'')*'|--[^\n]*|\/\*[\s\S]*?\*\/|\$(\w*)\$[\s\S]*?\$\1\$/g, (m) => (m[0] === '"' ? m : (/^['$]/.test(m) ? text : " ").repeat(m.length)));
+
+/** A query as it goes inside another: no `;` at its end, and a comment there closed by a line's end. */
+export function inner(sql) {
+  const code = masked(sql, "x");
+  const end = code.replace(/[\s;]+$/, "").length;
+  if (code.slice(end).includes(";")) return sql.slice(0, end);
+  return sql.slice(end).trim() ? `${sql}\n` : sql;
+}
+
+const NAME = '"(?:[^"]|"")+"|\\w+';
+// An item of a SELECT with a name of its own, `AS` or not (`a + b`, `x AND y` and `NOT a` have none).
+const NAMED = new RegExp(`(?:\\bAS\\s+|(?<=[\\w)\\]"])(?<!\\b(?:AND|OR|NOT|IS|IN|LIKE|FROM|DIV))\\s+)(${NAME})$`, "is");
+const nameOf = (word) => (word.startsWith('"') ? word.slice(1, -1).replaceAll('""', '"') : word.toLowerCase());
+
+/** The sort a query ends with (`ORDER BY tier DESC`), for the steps after it to say again, or null: where it sorts by
+ * anything but its own output columns, which is all a step after it can name. (The node keeps an inner query's order as far
+ * as it can; said again, it is sure.) As Python's `trailing_order`. */
 export function trailingOrder(sql) {
-  const masked = sql.replace(/'(?:[^']|'')*'|--[^\n]*|\/\*[\s\S]*?\*\/|\$(\w*)\$[\s\S]*?\$\1\$/g, (m) => " ".repeat(m.length));
-  const pattern = /[()]|\bORDER\s+BY\b/gi;
+  const code = outermost(masked(sql));
+  const top = []; // (the words of its outermost level, each with its place)
   let depth = 0;
-  let at = null;
-  for (const m of masked.matchAll(pattern)) {
+  for (const m of code.matchAll(/"(?:[^"]|"")*"|[()]|\b(?:SELECT|FROM|JOIN|UNION|INTERSECT|EXCEPT|ORDER\s+BY)\b/gi)) {
     depth += m[0] === "(" ? 1 : m[0] === ")" ? -1 : 0;
-    if (depth === 0 && m[0] !== "(" && m[0] !== ")") at = m.index + m[0].length;
+    if (depth === 0 && !'()"'.includes(m[0][0])) top.push({ word: m[0].toUpperCase().split(/\s/)[0], start: m.index, to: m.index + m[0].length });
   }
-  if (at === null) return null;
-  const clause = masked.slice(at).split(/\b(?:LIMIT|OFFSET)\b|;/i)[0];
+  const last = top.map((t) => t.word).lastIndexOf("ORDER");
+  if (last < 0) return null;
+  const known = output(code, top.slice(0, last), top[last].start);
   const out = [];
-  for (const item of clause.split(",")) {
-    const m = /^\s*(?:\w+\.)?("(?:[^"]|"")+"|\w+)\s*(ASC|DESC)?\s*(NULLS\s+(?:FIRST|LAST))?\s*$/is.exec(item);
-    if (!m || /^\d+$/.test(m[1])) return null; // (a position or an expression: not known after the step)
-    const name = m[1].startsWith('"') ? m[1].slice(1, -1).replaceAll('""', '"') : m[1].toLowerCase();
-    const way = (m[2] || "ASC").toUpperCase();
-    const nulls = m[3] ? m[3].toUpperCase().replace(/\s+/g, " ") : way === "ASC" ? "NULLS LAST" : "NULLS FIRST";
-    out.push([`${quote(name)} ${way} ${nulls}`, name]);
+  for (const item of itemsOf(code.slice(top[last].to).split(/\b(?:LIMIT|OFFSET)\b|;/i)[0])) {
+    const m = new RegExp(`^\\s*((?:\\w+\\.)?(${NAME}))\\s*(ASC|DESC)?\\s*(NULLS\\s+(?:FIRST|LAST))?\\s*$`, "is").exec(item);
+    // (a position, an expression, or a column the query doesn't give)
+    if (!m || /^\d+$/.test(m[2]) || m[1].toUpperCase() === "ALL" || !known(m[1], nameOf(m[2]))) return null;
+    const way = (m[3] || "ASC").toUpperCase();
+    const nulls = m[4] ? m[4].toUpperCase().replace(/\s+/g, " ") : way === "ASC" ? "NULLS LAST" : "NULLS FIRST";
+    out.push([`${quote(nameOf(m[2]))} ${way} ${nulls}`, nameOf(m[2])]);
   }
   return out;
+}
+
+/** A list's items, as they are written (a name in quotes whole, whatever stands in it). */
+const itemsOf = (listed) => listed.match(/(?:"(?:[^"]|"")*"|[^,])+/g) ?? [];
+
+/** `masked`'s text with what stands inside brackets blank too: its outermost level. */
+function outermost(code) {
+  let depth = 0;
+  return code.split(/("(?:[^"]|"")*"|[()[\]{}])/).map((part) => {
+    if (/^[)\]}]$/.test(part)) depth--;
+    const shown = depth && !/^[()[\]{}]$/.test(part) ? " ".repeat(part.length) : part;
+    if (/^[([{]$/.test(part)) depth++;
+    return shown;
+  }).join("");
+}
+
+/** Whether what a query sorts by, as written and as a name, is surely the output column of that name: the words of its
+ * outermost level say what it selects. */
+function output(code, top, end) {
+  const words = top.map((t) => t.word);
+  if (top.some(({ word, to }) => word === "UNION" || word === "INTERSECT" || (word === "EXCEPT" && !code.slice(to).trimStart().startsWith("(")))) {
+    return (written) => !written.includes("."); // (a set operation is sorted by its output columns alone)
+  }
+  const at = words.lastIndexOf("SELECT");
+  if (at < 0 && words[0] !== "FROM") return () => false;
+  const listed = at < 0 ? "*" : code.slice(top[at].to, top.slice(at).find((t) => t.word === "FROM")?.start ?? end).replace(/^\s*DISTINCT\b(?!\s+ON\b)/i, "");
+  const items = itemsOf(listed).map((i) => i.trim());
+  const tables = code.slice(top.find((t) => t.word === "FROM")?.to ?? end, end).split(/\b(?:WHERE|GROUP)\b/i)[0];
+  const whole = items.some((i) => /^(?:\w+\.)?\*$/.test(i)) && !words.includes("JOIN") && !tables.includes(",");
+  const plain = new Set(items.filter((i) => new RegExp(`^(?:\\w+\\.)*(?:${NAME})$`).test(i)).map((i) => i.replace(/("(?:[^"]|"")*")|\s/g, "$1")));
+  const alias = new Set(items.map((i) => NAMED.exec(i)).filter(Boolean).map((m) => nameOf(m[1])));
+  const names = new Set([...plain].map((p) => nameOf(new RegExp(`(?:${NAME})$`).exec(p)[0])));
+  return (written, name) => (written.includes(".") // (the table's column, which an alias of its name hides in the output)
+    ? !alias.has(name) && (whole || plain.has(written))
+    : whole || names.has(name) || alias.has(name));
 }
 
 /** A sort turned around, for `unique`'s `keep: "last"`: each key's direction and nulls side flipped. */

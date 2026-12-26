@@ -21,6 +21,7 @@ the kernel does or when you call `close()`, and the lake stays. The first cell o
 ```python
 import pondra
 
+# Start a node on the lake in this folder
 db = pondra.connect("notebook-lake")
 ```
 
@@ -37,10 +38,26 @@ Make some data. Put a frame in the last line of a cell and the notebook shows it
 table. Nothing runs until then, so a frame is cheap to build up:
 
 ```python
-db.sql("CREATE TABLE orders (id BIGINT, user VARCHAR, item VARCHAR, qty INT, price DOUBLE)")
-db.sql("""INSERT INTO orders VALUES
-  (1, 'ann', 'tea', 2, 3.5), (2, 'bob', 'cake', 1, 4.5), (3, 'ann', 'tea', 1, 3.5), (4, 'cy', 'coffee', 3, 3.0)""")
+# One row per order line
+db.sql("""
+CREATE TABLE orders (
+  id    BIGINT,
+  user  VARCHAR,
+  item  VARCHAR,
+  qty   INT,
+  price DOUBLE
+)
+""")
 
+db.sql("""
+INSERT INTO orders VALUES
+  (1, 'ann', 'tea', 2, 3.5),
+  (2, 'bob', 'cake', 1, 4.5),
+  (3, 'ann', 'tea', 1, 3.5),
+  (4, 'cy', 'coffee', 3, 3.0)
+""")
+
+# Show the orders, sorted by id
 db.table("orders").sort("id")
 ```
 
@@ -60,18 +77,30 @@ test or a scheduled job. This runs the cells above, magics and all:
 ```python
 from IPython.core.interactiveshell import InteractiveShell
 
+# Give the cells this notebook's db and pondra
 shell = InteractiveShell.instance()
 shell.user_ns.update(db=db, pondra=pondra)
 
+# The cells, in the order a notebook runs them
 cells = [
     "%load_ext pondra",
-    "%%sql top <<\nSELECT user, sum(qty * price) AS spent FROM orders GROUP BY user ORDER BY spent DESC",
-    "@db.function\ndef shout(text: str) -> str:\n    return text.upper() + '!'",
+    """%%sql top <<
+SELECT user, sum(qty * price) AS spent
+FROM orders
+GROUP BY user
+ORDER BY spent DESC""",
+    """@db.function
+def shout(text: str) -> str:
+    return text.upper() + '!'""",
     "%sql SELECT id, shout(item) AS item FROM orders ORDER BY id",
 ]
+
+# Run each cell, and stop at the first error
 for source in cells:
     run = shell.run_cell(source)
     run.raise_error()
+
+# The spenders, then the shouted items
 shell.user_ns["top"].rows(), run.result.rows()
 ```
 
@@ -86,5 +115,6 @@ stays open until a cell's `COMMIT` or `ROLLBACK`.
 Stop the node when you're done, or let the kernel end:
 
 ```python
+# Stop the node
 db.close()
 ```

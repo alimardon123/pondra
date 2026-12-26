@@ -15,6 +15,8 @@
 //! The `Once` is made only for a WITH query named twice, that holds such a step and reads no outer row. A query named once, or
 //! one named twice with nothing that redraws, is left as it is. A view inlined twice shares its inner plans, so a WITH query
 //! named once inside it is counted once; a view's own top is a new plan at each use, so a view is never held here.
+//!
+//! The rows a subquery reads its outer values of a second time are held the same way, where they may be others then (`held`).
 
 use crate::optimize::{any_step, plans_down, plans_typed};
 use crate::pushed::{open, subquery};
@@ -82,6 +84,10 @@ fn as_once(plan: &LogicalPlan) -> Option<&Once> {
 pub(crate) fn is_once(plan: &LogicalPlan) -> bool {
     as_once(plan).is_some()
 }
+
+/// `plan`, which a rule puts in the plan twice, so that both read the same rows of it (`outer_rows`). It reads no row of a query
+/// around it.
+pub(crate) fn held(plan: LogicalPlan) -> LogicalPlan { once(plan) }
 
 /// `input` under a new `Once`.
 fn once(input: LogicalPlan) -> LogicalPlan {

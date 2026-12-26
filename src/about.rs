@@ -754,7 +754,7 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
         return other(lake, c, comment).await;
     }
     let (other, name) = crate::ddl::resolve(lake, &c.name).await?;
-    ensure!(other.is_none(), "{name} is an attached lake's: describe it from a node of that lake");
+    ensure!(other.is_none(), crate::codes::coded("0A000", format!("{name} is an attached lake's: describe it from a node of that lake")));
     let materialized = lake.cat.get::<Value>(&crate::views::view_key(&name)).await?.is_some();
     let view = lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&name)).await?.filter(|v| !v.external);
     let is = match (&view, materialized) {
@@ -943,7 +943,7 @@ async fn schema(lake: &Lake, c: Change, comment: Option<Option<String>>) -> Resu
 async fn other(lake: &Lake, c: Change, comment: Option<Option<String>>) -> Result<Value> {
     let kind = c.kind.clone().context("the kind of object")?;
     let Some(noted) = crate::objects::noted_as(lake, &kind, &c.name).await? else {
-        return Err(crate::codes::coded("42704", format!("no {kind} {}", c.name)));
+        return Err(crate::codes::or("42704", anyhow::anyhow!("no {kind} {}", c.name)));
     };
     let key = meant_key(&noted);
     let about = changed(lake.cat.get::<About>(&key).await?.unwrap_or_default(), &c);

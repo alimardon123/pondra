@@ -30,40 +30,45 @@ export default defineConfig({
       social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/alimardon123/pondra' }],
       editLink: { baseUrl: 'https://github.com/alimardon123/pondra/edit/main/site/' },
       customCss: ['../brand/colors.css', './src/styles/pondra.css'],
-      expressiveCode: { themes: ['github-dark-default', 'github-light-default'], defaultProps: { wrap: true, hangingIndent: 2, overridesByLang: { 'text,txt,plaintext,ansi': { wrap: false } } }, styleOverrides: { borderRadius: '0.6rem', codeFontSize: '0.85rem', frames: { shadowColor: 'transparent' } } },
-      components: { Header: './src/components/Header.astro', Sidebar: './src/components/Sidebar.astro' },
+      components: { Header: './src/components/Header.astro', Sidebar: './src/components/Sidebar.astro', Hero: './src/components/Hero.astro' },
       routeMiddleware: './src/tabs.ts',
-      // The three tabs (src/tabs.ts): each top-level group is one, with its own sidebar. site/PAGES.md
-      // says what each page covers; a new page goes in the group of its kind (site/STYLE.md).
+      // The four sections (src/tabs.ts): each top-level group is one tab, with its own menu, and a group in it
+      // has its icon in src/icons.json. A page keeps its address when its place in the menu changes, so old
+      // links still land. site/PAGES.md says what each page covers.
       sidebar: [
-        { label: 'Docs', items: [
-          { label: 'Get started', items: ['start/install', 'start/first-lake', 'start/features', 'start/tour', 'start/shell', 'start/console'] },
-          { label: 'Data', collapsed: true, items: ['guides/tables', 'guides/load-data', 'guides/query', 'guides/measures', 'guides/change-rows', 'guides/past', 'guides/files-and-other-lakes'] },
-          { label: 'Streams', collapsed: true, items: ['guides/views', 'guides/windows', 'guides/stream-joins', 'guides/flows', 'guides/kafka', 'guides/change-data-capture'] },
-          { label: 'Python and code', collapsed: true, items: ['guides/sql-and-python', 'guides/dataframes', 'guides/pyspark', 'guides/functions-and-procedures', 'guides/extensions', 'guides/scripts', 'guides/workspace', 'guides/tasks', 'guides/notebooks'] },
-          { label: 'Teams', collapsed: true, items: ['guides/environments', 'guides/projects', 'guides/git', 'guides/sharing', 'guides/security', 'guides/single-sign-on'] },
-          { label: 'Connect', collapsed: true, items: ['guides/agents', 'guides/agent-traces', 'guides/dbt-and-bi', 'guides/other-engines', 'guides/ai-and-files', 'guides/browser'] },
-          { label: 'Operate', collapsed: true, items: ['guides/clusters', 'guides/object-storage', 'guides/server', 'guides/deploy', 'guides/upgrades', 'guides/backups', 'guides/observability'] },
+        { label: 'Start', items: [
+          { label: 'First steps', collapsed: true, items: ['start/install', 'start/first-lake', 'start/tour', 'start/shell', 'start/console', 'start/features'] },
           { label: 'How it works', collapsed: true, items: ['concepts/how-it-works', 'concepts/lake-format', 'concepts/keyed-tables', 'concepts/freshness-and-guarantees', 'concepts/failures', 'concepts/performance', 'concepts/compared', 'concepts/design-notes'] },
         ] },
-        { label: 'SQL', items: [
-          'sql',
-          { label: 'Language', items: ['sql/statements', 'sql/functions', 'sql/row-patterns', 'sql/table-options'] },
-          { label: 'Catalog', items: ['sql/system-tables', 'sql/glossary'] },
+        { label: 'Guides', items: [
+          { label: 'Tables', collapsed: true, items: ['guides/tables'] },
+          { label: 'Load', collapsed: true, items: ['guides/load-data', 'guides/kafka', 'guides/change-data-capture'] },
+          { label: 'Query', collapsed: true, items: ['guides/query', 'guides/files-and-other-lakes', 'guides/measures'] },
+          { label: 'Change', collapsed: true, items: ['guides/change-rows', 'guides/past'] },
+          { label: 'Views', collapsed: true, items: ['guides/views', 'guides/windows', 'guides/stream-joins', 'guides/flows'] },
+          { label: 'Code', collapsed: true, items: ['guides/sql-and-python', 'guides/dataframes', 'guides/pyspark', 'guides/functions-and-procedures', 'guides/scripts', 'guides/workspace', 'guides/tasks', 'guides/notebooks', 'guides/extensions'] },
+          { label: 'AI', collapsed: true, items: ['guides/agents', 'guides/agent-traces', 'guides/ai-and-files'] },
+          { label: 'Work together', collapsed: true, items: ['guides/environments', 'guides/projects', 'guides/git'] },
+          { label: 'Connect', collapsed: true, items: ['guides/dbt-and-bi', 'guides/browser'] },
+          { label: 'Share', collapsed: true, items: ['guides/other-engines', 'guides/sharing'] },
         ] },
-        { label: 'APIs', items: [
-          'reference',
-          { label: 'Clients', items: ['reference/python', 'reference/frames', 'reference/pyspark', 'reference/javascript', 'reference/names'] },
-          { label: 'Command line', items: ['reference/cli'] },
-          { label: 'For AI agents', items: ['reference/agent-guide'] },
-          { label: 'Protocols', items: ['reference/http', 'reference/postgres', 'reference/flight', 'reference/kafka-protocol', 'reference/iceberg-rest', 'reference/mcp'] },
-          { label: 'Configuration', items: ['reference/environment'] },
-          { label: 'Compatibility', items: ['reference/stability'] },
+        { label: 'Operate', items: [
+          { label: 'Run', collapsed: true, items: ['guides/server', 'guides/deploy'] },
+          { label: 'Scale', collapsed: true, items: ['guides/clusters', 'guides/object-storage'] },
+          { label: 'Security', collapsed: true, items: ['guides/security', 'guides/single-sign-on'] },
+          { label: 'Look after', collapsed: true, items: ['guides/observability', 'guides/backups', 'guides/upgrades'] },
+        ] },
+        { label: 'Reference', items: [
+          { label: 'SQL', collapsed: true, items: ['sql', { slug: 'sql/statements', label: 'Every statement' }, 'sql/functions', 'sql/row-patterns', 'sql/table-options', 'sql/system-tables'] },
+          { label: 'Statements', collapsed: true, items: ['sql/select', 'sql/join', 'sql/with', 'sql/insert', 'sql/update', 'sql/delete', 'sql/merge', 'sql/create-table', 'sql/alter-table', 'sql/create-view', 'sql/create-materialized-view'] },
+          { label: 'Clients', collapsed: true, items: ['reference/python', 'reference/frames', 'reference/pyspark', 'reference/javascript', 'reference/names', 'reference/cli'] },
+          { label: 'Protocols', collapsed: true, items: ['reference', 'reference/http', 'reference/postgres', 'reference/flight', 'reference/kafka-protocol', 'reference/iceberg-rest', 'reference/mcp', 'reference/agent-guide'] },
+          { label: 'Look up', collapsed: true, items: ['reference/environment', 'sql/glossary', 'reference/stability'] },
         ] },
       ],
     }),
   ],
-  // Pages that moved when the site took its three tabs (2026-10): old links still land.
+  // Pages that moved in 2026-10: old links still land.
   redirects: {
     '/reference/sql': '/pondra/sql/statements/',
     '/reference/functions': '/pondra/sql/functions/',

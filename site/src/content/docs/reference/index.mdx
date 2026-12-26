@@ -25,7 +25,8 @@ HTTP, the Iceberg REST catalog, Delta Sharing, MCP and the console share the nod
 Postgres, Flight and Kafka ports are off until a flag turns them on:
 
 ```bash norun
-pondra serve lake --addr 0.0.0.0:8080 --pg 0.0.0.0:5432 --flight 0.0.0.0:8815 --kafka 0.0.0.0:9092
+pondra serve lake --addr 0.0.0.0:8080 --pg 0.0.0.0:5432 \
+  --flight 0.0.0.0:8815 --kafka 0.0.0.0:9092
 ```
 
 ## The same statement, any door
@@ -36,15 +37,20 @@ curl -s localhost:8080/sql -d "SELECT 1 + 1 AS two"
 
 ```python
 import pondra
+
+# Connect to the node, and run a query
 db = pondra.connect("http://localhost:8080")
 print(db.sql("SELECT 1 + 1 AS two").rows())
 ```
 
 ```js
 import { connect } from "pondra";
+
+// Connect to the node, and run a query
 const db = connect("http://localhost:8080");
 console.log(await db.sql("SELECT 1 + 1 AS two"));
 ```
 
 An error carries Postgres's code (its SQLSTATE) through every door: in HTTP's `x-pondra-sqlstate`
-header, Flight's metadata, a Postgres error, and the clients' `sqlstate`.
+header, Flight's metadata, a Postgres error, and the clients' `sqlstate`. `XX000`, HTTP's status 500,
+says that Pondra itself failed. Any other code is about the statement, its data or the moment.

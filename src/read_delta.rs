@@ -290,7 +290,7 @@ pub async fn shared(reach: &impl Reach, root: &str, version: Option<i64>, record
     match record {
         Some((lake, table, meta)) => {
             let at = version.map(|v| u64::try_from(v).map_err(|_| anyhow::anyhow!("no version {v}"))).transpose()?;
-            served(lake, table, meta, at).await?.context("Delta has no type for one of its columns")
+            served(lake, table, meta, at).await?.ok_or_else(|| crate::codes::coded("0A000", "Delta has no type for one of its columns: cast it in a materialized view, and share that"))
         }
         None => replay(reach, root, version).await,
     }
@@ -394,7 +394,7 @@ pub async fn replay(reach: &impl Reach, root: &str, version: Option<i64>) -> Res
     let newest = commits.keys().chain(checkpoints.keys()).max().copied().or(known.as_ref().map(|l| l.version));
     let upto = match version {
         Some(v) => v,
-        None => newest.with_context(|| format!("{root}: no Delta table there (no _delta_log/)"))?,
+        None => newest.ok_or_else(|| crate::codes::coded("42P01", format!("{root}: no Delta table there (no _delta_log/)")))?,
     };
     ensure!(newest.is_some_and(|n| n >= upto), "{root}: the table has no version {upto} yet");
     if let Some(l) = known.as_ref().filter(|l| l.version == upto) {
@@ -409,7 +409,7 @@ pub async fn replay(reach: &impl Reach, root: &str, version: Option<i64>) -> Res
         },
     };
     for v in log.version + 1..=upto {
-        let name = commits.get(&v).with_context(|| format!("{root}: the log has no commit {v} (its retention removed it?)"))?;
+        let name = commits.get(&v).ok_or_else(|| crate::codes::coded("22023", format!("{root}: the log has no commit {v} (its retention removed it?)")))?;
         for a in lines(&crate::reach::get(reach, &format!("{root}/_delta_log/{name}")).await?)? {
             log.apply(&a, v as u64, false);
         }
@@ -572,7 +572,7 @@ async fn apply_commits(reach: &impl Reach, root: &str, log: &mut Log, version: O
     while version.is_none_or(|v| k <= v) {
         let Some((tip, body)) = commit(reach, root, k).await? else {
             return match version {
-                _ if k == 0 && newest < 0 => bail!("{root}: no Delta table there (no _delta_log/)"),
+                _ if k == 0 && newest < 0 => bail!(crate::codes::coded("42P01", format!("{root}: no Delta table there (no _delta_log/)"))),
                 None => Ok(first),
                 Some(v) if k > newest => bail!("{root}: the table has no version {v} yet"),
                 Some(_) => bail!("{root}: the log has no commit {k} (its retention removed it?)"),

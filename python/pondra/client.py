@@ -20,7 +20,7 @@ import urllib.parse
 import uuid
 import warnings
 
-from .frame import _AS_IS, Frame, _installed, _literal, _plain, _quote, _shown, sql_type, trailing_order
+from .frame import _AS_IS, Frame, _installed, _literal, _plain, _quote, _shown, inner, sql_type, trailing_order
 
 _names = itertools.count(1)
 _last = None  # the newest connection (what `%%sql` cells and `pondra.sql` use)
@@ -513,6 +513,7 @@ class Pondra:
         text = re.sub(r"\{(\w+)\}", lambda m: m.group(1) if m.group(1) in frames else m.group(0), query)
         scopes = ((frames, caller.f_locals, caller.f_globals),)
         if _is_query(text):
+            text = inner(text)
             f = Frame(self, text, params=params, scopes=scopes, order=trailing_order(text))
             for name, v in frames.items():
                 f = _bound(f, name.lower(), v)
@@ -1241,7 +1242,8 @@ def connect(target=None, token=None, *, settings=None, **options):
     A lake's node runs in this process (`inprocess.py`): no server, no second process. Its SQL may read
     files on this machine, its Python procedures run with this Python (`python=False`: none), it
     listens on 127.0.0.1 at `port=` (any free one if none: the console's, and other programs'), and
-    `options` are its settings by name (`memory_gb=2` is PONDRA_MEMORY_GB). A process holds one such
+    `options` are its settings by name (`memory_gb=2` is PONDRA_MEMORY_GB), and `attach=` other lakes to
+    read as `sales.orders` (`"sales=/data/sales"`, or a list of them). A process holds one such
     node, and the same lake connected again is another connection to it. Another lake connected while
     it is open gets a node of its own beside this process, which stops with it; so does every lake
     where this install has no library. The node closes with `close()`, or when Python exits.

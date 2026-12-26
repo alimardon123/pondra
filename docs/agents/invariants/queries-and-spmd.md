@@ -173,8 +173,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    above. A fetch turns skipping off. A dynamic filter is looked at again as it moves, soon at
    first and then ever later (a top-N moves its bound after every batch, and each look costs about
    a batch). A top-N reads the batches in its first key's order (`TopFirst`, through filters,
-   projections and exchanges; DataFusion's own sort pushdown stops at a filter), never a scan with
-   a fetch, and its sort stays above: only the batches' order changes. The source never shows its
+   projections and exchanges; DataFusion's own sort pushdown stops at a filter), floats and text by their
+   batches' first and last rows, never a scan with a fetch, and its sort stays above: only the batches' order changes. The source never shows its
    predicate (`apply_expressions`): a join builds its dynamic filter only for a plan that shows it, and
    building them made TPC-H from memory a tenth slower. `harness.py hot`: a range of the time, a
    top-N either way (through a filter too) and a key skip batches, and NULL-sensitive filters over
@@ -368,7 +368,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `WHERE customer = 77`, with an ORDER BY of stored columns and a page, or its `count(*)`, is looked up in the held columns
    with no plan. A row counts only when no newer part of the table (a newer file, the log, a later row of the log) holds its
    key, whether that newer row meets the condition or not: a row moved to another customer, deleted or written again is gone from
-   the old one's. A transaction that wrote the table reads its own rows with them (585). What isn't sure is a plan's: files that took
+   the old one's. Only where the key's own columns alone are asked is a newer row of a key looked for among the rows found, those that delete with them: it meets
+   the condition as the older one does. A transaction that wrote the table reads its own rows with them (585). What isn't sure is a plan's: files that took
    rows, or let them go, after the commit it reads as of, a column not held, a row filter, a cap on rows, a transaction that altered the
    table or reads a snapshot of its own, a session that sorts NULLs its way. A remembered answer comes first, so the same statement again
    costs what it did. Its columns are headed as a plan's are, `COUNT(*)` and `1` by their own text (`an_answer_with_no_plan_is_headed_as_it_was_written`).
@@ -387,3 +388,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    by another column in a transaction that wrote the table is the lake's rows less every key the transaction changed, and its own that meet
    the WHERE (`txn::met_here`). `a_change_by_another_column_changes_what_the_planned_one_does`,
    `a_point_by_another_column_is_the_plans_for_a_capped_filtered_or_changing_reader`, `tests/forms/change_by_column.slt`.
+586. **What is worked out over the rows found is what a plan of the whole statement answers** (`serve::worked`, ADR-125): the rows are
+   567's, or 584's joined to them, every one that meets what of the WHERE a look can ask, and the rest of the statement, with what is left of the WHERE, runs over them in the types a scan gives them.
+   What is left of an outer join's ON has no place there, so it is planned. Its plan is kept by its
+   text, so it takes nothing that a session, a user or a moment changes: the functions of `KNOWN` alone, no parameter outside the
+   WHERE, and only a session in the lake's own settings and UTC. Each run starts every step anew (`fresh::renew`: the first rows of a sort
+   keep a bound, which would drop another parent's rows). What goes wrong in it is planned whole.
+   `a_point_by_another_column_answers_what_the_plan_answers`, `a_join_by_key_answers_what_the_plan_answers`,
+   `tests/forms/worked_out.slt`, `tests/forms/worked_joins.slt`.

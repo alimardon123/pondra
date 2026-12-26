@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::ext_names::{attached_table, is, names, spec, Attached, Spec};
 use crate::ext_names::{is_blob, scheme};
+use crate::rules::rows::GIVEN;
 use crate::text::quoted;
 use crate::ext_names::{file_format, listed};
 
@@ -137,7 +138,7 @@ fn read_here(u: &str) -> Result<()> {
 pub fn external(c: &datafusion::sql::parser::CreateExternalTable) -> Result<crate::ddl::Ddl> {
     use datafusion::sql::sqlparser::ast::Value as V;
     let name = crate::text::object(&c.name);
-    ensure!(!c.temporary, "CREATE TEMPORARY EXTERNAL TABLE: make a temporary view of the files (CREATE TEMP VIEW {name} AS SELECT * FROM read_parquet('…'))");
+    ensure!(!c.temporary, crate::codes::coded("0A000", format!("CREATE TEMPORARY EXTERNAL TABLE: make a temporary view of the files (CREATE TEMP VIEW {name} AS SELECT * FROM read_parquet('…'))")));
     let stored = c.file_type.to_lowercase();
     let (format, function) = match stored.as_str() {
         "parquet" => ("parquet", "read_parquet".to_string()),
@@ -146,7 +147,7 @@ pub fn external(c: &datafusion::sql::parser::CreateExternalTable) -> Result<crat
         "arrow" => ("arrow", "read_arrow".to_string()),
         // (a format an installed extension adds, read by its `read_<format>(…)`, which names it when none does: step 15-6)
         f if crate::ext_names::word_ok(f) && !["delta", "iceberg", "kafka", "share"].contains(&f) => (f, format!("read_{f}")),
-        f => bail!("files stored as {f}: Pondra reads Parquet, CSV, JSON (objects a line, a list of them, or objects over lines), Arrow, and the formats installed extensions add"),
+        f => bail!(crate::codes::coded("0A000", format!("files stored as {f}: Pondra reads Parquet, CSV, JSON (objects a line, a list of them, or objects over lines), Arrow, and the formats installed extensions add"))),
     };
     let added = !["parquet", "csv", "json", "arrow"].contains(&format);
     let text = |s: &str| format!("'{}'", s.replace('\'', "''"));
@@ -172,12 +173,12 @@ pub fn external(c: &datafusion::sql::parser::CreateExternalTable) -> Result<crat
             ("csv" | "json", "compression" | "file_compression_type") => args.push(format!("compression => {}", text(&v))), // (read as its reader reads: `ext_names::compression`)
             (_, k) if added && crate::ext_names::word_ok(k) => args.push(format!("{k} => {}", text(&v))), // (the extension's format's own: checked as `read_<format>(…)` is read)
             (_, k) if WRITING.contains(&k) || (format == "parquet" && (PARQUET_WRITING.contains(&k) || k.starts_with("content_defined_chunking") || PARQUET_TUNING.contains(&k))) => {} // (how files are written, or read faster: not what is read)
-            _ => bail!("CREATE EXTERNAL TABLE … OPTIONS ('{k}' …): Pondra doesn't read files with it{}", if format == "csv" { " (CSV takes format.has_header, format.delimiter, format.quote, format.escape, format.comment and format.terminator)" } else { "" }),
+            _ => bail!(crate::codes::coded("22023", format!("CREATE EXTERNAL TABLE … OPTIONS ('{k}' …): Pondra doesn't read files with it{}", if format == "csv" { " (CSV takes format.has_header, format.delimiter, format.quote, format.escape, format.comment and format.terminator)" } else { "" }))),
         }
     }
-    ensure!(!(c.or_replace && c.if_not_exists), "CREATE OR REPLACE EXTERNAL TABLE … IF NOT EXISTS: one or the other");
+    ensure!(!(c.or_replace && c.if_not_exists), crate::codes::coded("42601", "CREATE OR REPLACE EXTERNAL TABLE … IF NOT EXISTS: one or the other"));
     let urls = c.locations.iter().map(|l| located(l)).collect::<Result<Vec<_>>>()?;
-    ensure!(!urls.is_empty(), "CREATE EXTERNAL TABLE {name}: where are its files? (LOCATION '…')");
+    ensure!(!urls.is_empty(), crate::codes::coded("42601", format!("CREATE EXTERNAL TABLE {name}: where are its files? (LOCATION '…')")));
     let parts: Vec<String> = c.table_partition_cols.iter().map(|p| crate::text::object_of(p)).collect();
     let own = |col: &&datafusion::sql::sqlparser::ast::ColumnDef| !parts.contains(&crate::text::ident(&col.name));
     let typed = |cols: Vec<&datafusion::sql::sqlparser::ast::ColumnDef>| cols.iter().map(|col| format!("{}: {}", text(&crate::text::ident(&col.name)), text(&crate::write::sql_type(&col.data_type)))).collect::<Vec<_>>().join(", ");
@@ -220,11 +221,11 @@ pub async fn view_write(lake: &Lake, stmt: &crate::write::Stmt, scope: &crate::r
     let expanded = crate::routines::expand_stored(lake, &view.sql, scope).await?;
     let spec = match &self::names(&expanded)[..] {
         [one] => spec(one).context("its files")?,
-        _ => bail!("{name}: a view of several reads"),
+        _ => bail!(crate::codes::coded("42809", format!("{name}: a view of several reads"))),
     };
     let folder = match &spec.urls[..] {
         [u] if u.ends_with('/') => u.clone(),
-        _ => bail!("INSERT INTO {name}: it reads {} — a view of a folder takes INSERTs, each a new file in it (LOCATION '…/')", spec.urls.join(", ")),
+        _ => bail!(crate::codes::coded("42809", format!("INSERT INTO {name}: it reads {} — a view of a folder takes INSERTs, each a new file in it (LOCATION '…/')", spec.urls.join(", ")))),
     };
     // Its columns, in order and by type: the rows go as the view reads them (the files' order is
     // CSV's, their names Parquet's and JSON's).
@@ -238,12 +239,12 @@ pub async fn view_write(lake: &Lake, stmt: &crate::write::Stmt, scope: &crate::r
         let n = quoted(f.name());
         let t = f.data_type().to_string().replace('\'', "''");
         match given.contains(f.name()) {
-            true => format!("arrow_cast(s.{n}, '{t}') AS {n}"),
+            true => format!("arrow_cast({GIVEN}.{n}, '{t}') AS {n}"),
             false => format!("arrow_cast(NULL, '{t}') AS {n}"),
         }
     }).collect::<Vec<_>>().join(", ");
     let aliases = given.iter().map(|n| quoted(n)).collect::<Vec<_>>().join(", ");
-    let rows = format!("SELECT {select} FROM ({query}) AS s({aliases})");
+    let rows = format!("SELECT {select} FROM ({query}) AS {GIVEN}({aliases})");
     let mut options = BTreeMap::from([("format".to_string(), spec.format.clone()), ("append".to_string(), "true".to_string())]);
     if let Some(c) = spec.options.get("compression") {
         options.insert("compression".into(), c.clone()); // (a folder of compressed files gets compressed ones: named as they are read)
@@ -258,7 +259,7 @@ pub async fn view_write(lake: &Lake, stmt: &crate::write::Stmt, scope: &crate::r
     }
     match spec.options.get("hive_types") {
         Some(h) => _ = options.insert("partition_by".into(), crate::text::list_of(&crate::write::declared(h).await?.iter().map(|f| f.name().clone()).collect::<Vec<_>>())), // (its folders' keys: a folder a value)
-        None => ensure!(spec.options.get("hive_partitioning").is_none_or(|v| v == "false"), "INSERT INTO {name}: its folders' keys aren't declared (CREATE EXTERNAL TABLE {name} (…, day DATE) … PARTITIONED BY (day))"),
+        None => ensure!(spec.options.get("hive_partitioning").is_none_or(|v| v == "false"), crate::codes::coded("22023", format!("INSERT INTO {name}: its folders' keys aren't declared (CREATE EXTERNAL TABLE {name} (…, day DATE) … PARTITIONED BY (day))"))),
     }
     Ok(Some((rows, folder, options)))
 }
@@ -1024,8 +1025,8 @@ fn build_following(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: For
             let b = HttpBuilder::new().with_url(url.as_str()).with_client_options(options);
             Arc::new(b.with_http_connector(connector(headers)).build()?)
         }
-        "blob" => bail!("a blob: URL is a browser tab's own file: only that tab's page reads it"), // (`register_blob` reads one; no store is built for it)
-        s => bail!("{s}:// isn't read (s3, r2, gs, az, abfss, https)"),
+        "blob" => bail!(crate::codes::coded("0A000", "a blob: URL is a browser tab's own file: only that tab's page reads it; read the file from the page, or give the node a URL it reaches")), // (`register_blob` reads one; no store is built for it)
+        s => bail!(crate::codes::coded("0A000", format!("{s}:// isn't read (s3, r2, gs, az, abfss, https)"))),
     })
 }
 
@@ -1142,17 +1143,17 @@ async fn attach_as(lake: &Lake, name: &str, url: &str, kind: &str, options: BTre
         (None, Some(t)) => return Err(crate::registry::left_out(&format!("ATTACH … (ENDPOINT_TYPE {t}) needs Iceberg's catalogs"))),
         (None, None) => {} // (a REST catalog's ATTACH is the same without it: its reads say what they need)
     }
-    ensure!(!lake.attached.read().unwrap().iter().any(|(n, _)| n == name) && name != crate::ddl::lake_name(lake), "{name} is a lake's name here: attach under another name");
+    ensure!(!lake.attached.read().unwrap().iter().any(|(n, _)| n == name) && name != crate::ddl::lake_name(lake), crate::codes::coded("42710", format!("{name} is a lake's name here: attach under another name")));
     // A REST catalog is reached with the secret whose scope covers it (never one named anywhere else).
     // An AWS catalog's secret covers its buckets, not its endpoint, so it isn't checked against it.
     if let Some(secret) = options.get("secret").filter(|_| !options.contains_key("endpoint_type")) {
         let at = options.get("endpoint").unwrap_or(&url.to_string()).clone();
-        let found = list(lake).await?.into_iter().find(|(n, _)| n == secret).with_context(|| format!("no secret {secret}"))?;
-        ensure!(covering(&[found.clone()], &at, scope).is_some(), "secret {secret}'s SCOPE doesn't cover {at} (CREATE OR REPLACE SECRET {secret} (…, SCOPE '{at}'))");
+        let found = list(lake).await?.into_iter().find(|(n, _)| n == secret).ok_or_else(|| crate::codes::coded("42704", format!("no secret {secret}")))?;
+        ensure!(covering(&[found.clone()], &at, scope).is_some(), crate::codes::coded("22023", format!("secret {secret}'s SCOPE doesn't cover {at} (CREATE OR REPLACE SECRET {secret} (…, SCOPE '{at}'))")));
     }
     let a = Attached { kind: kind.into(), url: url.trim_end_matches('/').into(), options, connection: connection.map(str::to_string) };
     if let Some(had) = lake.cat.get::<Attached>(&attached_key(name)).await? {
-        ensure!(had.url == a.url && had.kind == a.kind, "{name} is attached already, to {}", had.url);
+        ensure!(had.url == a.url && had.kind == a.kind, crate::codes::coded("42710", format!("{name} is attached already, to {}", had.url)));
         return Ok(serde_json::json!({"attached": name, "unchanged": true}));
     }
     lake.cat.commit(vec![(attached_key(name), json(&a))], &[]).await?;
@@ -1372,7 +1373,7 @@ fn kind(t: &str) -> Result<(&'static [&'static str], &'static [&'static str])> {
         "git" => (&["token", "provider", "scope"], &["http", "https"]), // (a person's git host token: `git.rs`; never read as a file's secret)
         "kafka" => (&["security_protocol", "sasl_mechanism", "username", "password", "scope"], &["kafka"]),
         "generic" => (&[], &[]), // (any settings: for procedures, `pondra.secret(name)`)
-        t => bail!("secrets of TYPE {t}: s3, r2, gcs, azure, http, iceberg, share, kafka, pondra, git or generic"),
+        t => bail!(crate::codes::coded("22023", format!("secrets of TYPE {t}: s3, r2, gcs, azure, http, iceberg, share, kafka, pondra, git or generic"))),
     })
 }
 
@@ -1392,7 +1393,7 @@ pub(crate) fn read_attach(sql: &str) -> Result<crate::write::Stmt> {
             crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Attach { name: crate::text::ident(&schema_name), dir, read_only: false, endpoint: None }])
         }
         Some(s) => crate::write::Stmt::Refused("0A000", format!("This feature is not implemented: Unsupported SQL statement: {s}")),
-        None => bail!("ATTACH 'dir' AS name"),
+        None => bail!(crate::codes::coded("42601", "ATTACH 'dir' AS name")),
     })
 }
 
@@ -1783,17 +1784,17 @@ fn copy_into_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Op
 /// A secret's type, scope and values, checked, and sealed (`made`).
 fn made(name: &str, mut params: BTreeMap<String, String>) -> Result<Secret> {
     crate::ddl::check(name)?;
-    let t = params.remove("type").context("which TYPE? (s3, r2, gcs, azure, http or generic)")?.to_lowercase();
+    let t = params.remove("type").ok_or_else(|| crate::codes::coded("22023", "which TYPE? (s3, r2, gcs, azure, http or generic)"))?.to_lowercase();
     let (known, schemes) = kind(&t)?;
     if let Some(k) = params.keys().find(|k| !known.is_empty() && !known.contains(&k.as_str())) {
-        bail!("a {t} secret has no {k}: {}", known.join(", "));
+        bail!(crate::codes::coded("22023", format!("a {t} secret has no {k}: {}", known.join(", "))));
     }
     let scope = params.remove("scope");
-    ensure!(t != "git" || scope.is_some(), "a git secret says where its token may go: SCOPE 'https://github.com/acme'");
+    ensure!(t != "git" || scope.is_some(), crate::codes::coded("22023", "a git secret says where its token may go: SCOPE 'https://github.com/acme'"));
     if let Some(s) = &scope {
         ensure!(!is_blob(s), crate::codes::coded("0A000", format!("{s}: a blob: URL is a browser tab's own file: only that tab's page reads it, so no secret's SCOPE may be one: give the secret a URL the node reaches")));
-        ensure!(!schemes.is_empty(), "a {t} secret has no SCOPE: it is sent to no URL by itself, what names it (a procedure's pondra.secret, a connection's or a channel's SECRET) reads its values");
-        ensure!(scheme(s).is_some_and(|x| schemes.contains(&x)), "a {t} secret's SCOPE is a URL of {}", schemes.iter().map(|s| format!("{s}://")).collect::<Vec<_>>().join(" or "));
+        ensure!(!schemes.is_empty(), crate::codes::coded("22023", format!("a {t} secret has no SCOPE: it is sent to no URL by itself, what names it (a procedure's pondra.secret, a connection's or a channel's SECRET) reads its values")));
+        ensure!(scheme(s).is_some_and(|x| schemes.contains(&x)), crate::codes::coded("22023", format!("a {t} secret's SCOPE is a URL of {}", schemes.iter().map(|s| format!("{s}://")).collect::<Vec<_>>().join(" or "))));
     }
     let (sealed, key) = seal_new(&serde_json::to_vec(&params)?)?;
     Ok(Secret { object_id: Default::default(), kind: t, scope, sealed, key: Some(key), temporary: false, trusted: false, lent: false })
@@ -1834,8 +1835,8 @@ pub async fn temporary(lake: &Lake, name: &str, params: BTreeMap<String, String>
     not_in_clone(lake, name, &params).await?;
     let trusted = owner() || by.role >= crate::auth::Role::Admin;
     if !trusted {
-        ensure!(!lends_node(&params), "PROVIDER credential_chain reads with the node's own credentials, which only an admin lends: CREATE SECRET {name} (…, PROVIDER credential_chain, SCOPE '…') and GRANT USAGE ON SECRET {name}");
-        ensure!(!params.get("type").is_some_and(|t| t.eq_ignore_ascii_case("kafka")), "a temporary secret of TYPE kafka is an admin's: a topic's brokers name others to connect to, anywhere");
+        ensure!(!lends_node(&params), crate::codes::coded("42501", format!("PROVIDER credential_chain reads with the node's own credentials, which only an admin lends: CREATE SECRET {name} (…, PROVIDER credential_chain, SCOPE '…') and GRANT USAGE ON SECRET {name}")));
+        ensure!(!params.get("type").is_some_and(|t| t.eq_ignore_ascii_case("kafka")), crate::codes::coded("42501", "a temporary secret of TYPE kafka is an admin's: a topic's brokers name others to connect to, anywhere"));
     }
     Ok(Secret { temporary: true, trusted, ..made(name, params)? })
 }
@@ -1854,7 +1855,7 @@ pub async fn create(lake: &Lake, name: &str, params: BTreeMap<String, String>, r
     if let Some(b) = scope.as_deref().and_then(bucket).filter(|_| secret.kind != "git") { // (git tokens: each person has their own for the same host)
         for (other, s) in list(lake).await? {
             let same = s.kind != "git" && s.scope.as_deref().is_some_and(|o| bucket(o).as_deref() == Some(b.as_str()));
-            ensure!(other == name || !same, "{b} already has secret {other} for {}: a bucket is read with one secret (one SCOPE in it)", s.scope.unwrap_or_default());
+            ensure!(other == name || !same, crate::codes::coded("42710", format!("{b} already has secret {other} for {}: a bucket is read with one secret (one SCOPE in it)", s.scope.unwrap_or_default())));
         }
     }
     lake.cat.commit(vec![(secret_key(name), json(&secret))], &[]).await?;
@@ -1867,7 +1868,7 @@ pub async fn drop(lake: &Lake, name: &str, if_exists: bool, purge: bool, by: &st
     let kept = if purge { crate::undrop::kept_keys(lake, "secret", name).await? } else { vec![] };
     let here = lake.cat.get::<Secret>(&secret_key(name)).await?.is_some();
     if !here && kept.is_empty() {
-        ensure!(if_exists, "no secret {name}");
+        ensure!(if_exists, crate::codes::coded("42704", format!("no secret {name}")));
     }
     let puts = if here && !purge { crate::undrop::aside(lake, "secret", name, &[secret_key(name)], by).await? } else { vec![] };
     let gone: Vec<String> = kept.iter().cloned().chain(here.then(|| secret_key(name))).collect();
@@ -1919,7 +1920,7 @@ fn within(url: &str, scope: &str) -> bool {
 /// A secret's values by its name, for a procedure's code (`auth::lent_secret`): its settings, and
 /// `type` and `scope`.
 pub async fn reveal(lake: &Lake, name: &str, scope: &crate::rights::Scope) -> Result<BTreeMap<String, String>> {
-    let (name, s) = list(lake).await?.into_iter().find(|(n, _)| n == name).with_context(|| format!("no secret {name} (CREATE SECRET {name} (TYPE generic, …))"))?;
+    let (name, s) = list(lake).await?.into_iter().find(|(n, _)| n == name).ok_or_else(|| crate::codes::coded("42704", format!("no secret {name} (CREATE SECRET {name} (TYPE generic, …))")))?;
     ensure!(usable(&name, &s, scope), "permission denied: USAGE on secret {name} (GRANT USAGE ON SECRET {name} TO …)");
     let mut values = open(&name, &s)?;
     values.entry("type".into()).or_insert(s.kind.clone());

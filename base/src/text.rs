@@ -579,36 +579,41 @@ pub fn local_in(lake: &str, name: &str) -> Option<String> {
     }
 }
 
-/// A call's arguments as written: those by position, then those by name (`day => …`, `day := …`, or DuckDB's `day = …`: no
-/// such call takes a comparison), each name once. Every procedure and table function of Pondra's own reads its arguments
-/// through this, so `=>` means one thing everywhere.
+/// A call's arguments as written: those by position, then those by name (`day => …`, `day := …`), each name once.
 pub struct Args<'a> {
     pub given: Vec<&'a Expr>,
     pub named: Vec<(String, &'a Expr)>,
 }
 
-/// `what` names the call in errors (`run`, `read_csv`, …).
-pub fn args<'a>(what: &str, args: &'a [FunctionArg]) -> Result<Args<'a>> {
+/// The arguments of a call of a user's function, macro or procedure, whose `f(a = 1)` compares, as in Postgres and DuckDB.
+/// `what` names the call in errors.
+pub fn args<'a>(what: &str, args: &'a [FunctionArg]) -> Result<Args<'a>> { args_by(what, args, false) }
+
+/// Those of a procedure or a table function of Pondra's own (`run`, `read_csv`, …), which take DuckDB's `header = true` as a
+/// name too: none of them takes a comparison.
+pub fn own_args<'a>(what: &str, args: &'a [FunctionArg]) -> Result<Args<'a>> { args_by(what, args, true) }
+
+fn args_by<'a>(what: &str, args: &'a [FunctionArg], equals: bool) -> Result<Args<'a>> {
     let mut out = Args { given: vec![], named: vec![] };
     for a in args {
         let (name, e) = match a {
             FunctionArg::Named { name, arg: FunctionArgExpr::Expr(e), .. } | FunctionArg::ExprNamed { name: Expr::Identifier(name), arg: FunctionArgExpr::Expr(e), .. } => (Some(name), e),
             FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => match e {
-                Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } => match &**left {
+                Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } if equals => match &**left {
                     Expr::Identifier(name) => (Some(name), &**right),
                     _ => (None, e),
                 },
                 _ => (None, e),
             },
-            _ => bail!("{what}: an argument is an expression, or name => expression"),
+            _ => bail!(crate::codes::coded("42601", format!("{what}: an argument is an expression, or name => expression"))),
         };
         let Some(name) = name else {
-            ensure!(out.named.is_empty(), "{what}: arguments by position come before those by name");
+            ensure!(out.named.is_empty(), crate::codes::coded("42601", format!("{what}: arguments by position come before those by name")));
             out.given.push(e);
             continue;
         };
         let n = ident(name);
-        ensure!(!out.named.iter().any(|(m, _)| *m == n), "{what}: {n} given twice");
+        ensure!(!out.named.iter().any(|(m, _)| *m == n), crate::codes::coded("42601", format!("{what}: {n} given twice")));
         out.named.push((n, e));
     }
     Ok(out)
@@ -627,8 +632,8 @@ const BESIDE: [&str; 4] = ["_ord", "_reset", "_dead_at", "_dead_in"];
 
 /// Refused where a table (`keyed`: one with a key) can't have a column of this name.
 pub fn column_free(column: &str, keyed: bool) -> Result<()> {
-    ensure!(!NAMES.contains(&column) && column != "_old_version", "{} are system columns: every table has them (`SELECT _row_id, * FROM t`)", NAMES.join(", "));
-    ensure!(!keyed || !BESIDE.contains(&column), "a table with a key can't have a column named {column}, which its reads use for themselves: name it something else");
+    ensure!(!NAMES.contains(&column) && column != "_old_version", crate::codes::coded("42701", format!("{} are system columns: every table has them (`SELECT _row_id, * FROM t`)", NAMES.join(", "))));
+    ensure!(!keyed || !BESIDE.contains(&column), crate::codes::coded("42P16", format!("a table with a key can't have a column named {column}, which its reads use for themselves: name it something else")));
     Ok(())
 }
 /// Iceberg v3's row lineage: a row's `_row_id` (as Pondra's own is named) and the sequence number of the commit that last
@@ -1289,24 +1294,43 @@ pub fn numbered(sql: &str) -> Vec<(std::ops::Range<usize>, usize)> {
 pub fn folded(sql: &str) -> Option<String> {
     // (looked for by hand first: a bulk INSERT's rows are never tokenized for this)
     let mut named = false;
-    stretches(sql, |s, r| named |= !named && s == Stretch::Code && has_capitals(&sql[r]));
+    stretches(sql, |s, r| {
+        let typed = sql[r.end..].starts_with('\''); // (`DATE '2026-01-01'`)
+        named |= !named && s == Stretch::Code && has_capitals(&sql[r], typed);
+    });
     let tokens = named.then(|| tokens(sql)).flatten()?;
     let solid = tokens.solid();
     let at = |i: usize| solid.get(i).map(|t| t.token);
     // (each bracket still open: the token that opened it, and whether it stands in a path)
     let (mut open, mut path, mut key, mut edits): (Vec<(usize, bool)>, _, _, _) = (vec![], false, false, vec![]);
+    let word = |i: Option<usize>| match i.and_then(at) {
+        Some(Token::Word(w)) if w.quote_style.is_none() => w.value.as_str(),
+        _ => "",
+    };
+    let mut names = false;
     for (i, t) in solid.iter().enumerate() {
         match t.token {
             Token::LParen | Token::LBrace | Token::LBracket => open.push((i, std::mem::take(&mut path))),
             Token::RParen | Token::RBrace | Token::RBracket => path = open.pop().is_some_and(|(from, path)| path && at(from) == Some(&Token::LBracket)),
             Token::Colon => path = !key && !slice(&solid, &open),
-            Token::Period => {}
+            // (a part of what a bracket closes, `(p::json).Customer`, `({Key: 1}).Key`: a struct's own keys and JSON's are as written)
+            Token::Period => path |= matches!(i.checked_sub(1).and_then(at), Some(Token::RParen | Token::RBracket | Token::RBrace)),
             Token::Word(w) => {
                 let first = |(from, _): &(usize, bool)| at(*from) == Some(&Token::LBrace) && (i == from + 1 || at(i - 1) == Some(&Token::Comma));
                 key = at(i + 1) == Some(&Token::Colon) && open.last().is_some_and(first);
                 let lower = w.value.to_lowercase();
                 if w.quote_style.is_none() && lower != w.value && lower.len() == t.end - t.start && !(path || key || at(i + 1) == Some(&Token::Assignment)) {
                     edits.push((t.start, t.end, lower));
+                    let is = |words: &[&str]| words.contains(&w.value.as_str());
+                    // (the type a cast is to: `CAST(x AS DATE)`)
+                    let cast = || word(i.checked_sub(1)) == "AS" && at(i + 1) == Some(&Token::RParen) && open.last().is_some_and(|(from, _)| CASTS.contains(&word(from.checked_sub(1))));
+                    let syntax = match at(i + 1) {
+                        _ if is(SYNTAX) => true,
+                        Some(Token::LParen) => is(CASTS),
+                        Some(Token::SingleQuotedString(_)) => is(TYPES),
+                        _ => cast(),
+                    };
+                    names |= !syntax;
                 }
                 path &= matches!(at(i + 1), Some(Token::Period | Token::LBracket));
                 continue;
@@ -1319,21 +1343,33 @@ pub fn folded(sql: &str) -> Option<String> {
         }
         key = false;
     }
-    if edits.is_empty() { None } else { spliced(sql, edits) }
+    if names { spliced(sql, edits) } else { None }
 }
+
+/// Words that are a statement's own syntax alone, never a name.
+const SYNTAX: &[&str] = &[
+    "SELECT", "FROM", "WHERE", "GROUP", "ORDER", "BY", "HAVING", "LIMIT", "AS", "ON", "AND", "OR", "NOT", "IN", "IS", "NULL", "JOIN", "LEFT", "INNER", "USING", "UNION", "ALL",
+    "DISTINCT", "CASE", "WHEN", "THEN", "ELSE", "END", "WITH", "VALUES", "INSERT", "INTO", "UPDATE", "SET", "DELETE", "CREATE", "TABLE", "ASC", "DESC", "BETWEEN", "LIKE", "OVER", "PARTITION",
+    "TRUE", "FALSE",
+];
+/// And those that are, before a bracket.
+const CASTS: &[&str] = &["CAST", "TRY_CAST"];
+/// And before a text.
+const TYPES: &[&str] = &["DATE", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "INTERVAL"];
 
 /// Whether a colon in the innermost of `open` parts a slice's places, `a[1:N]`: brackets after a value.
 fn slice(solid: &[Solid], open: &[(usize, bool)]) -> bool {
     open.last().is_some_and(|(from, _)| *from > 0 && solid[*from].token == &Token::LBracket && matches!(solid[from - 1].token, Token::Word(_) | Token::RParen | Token::RBracket))
 }
 
-/// Whether `code` has a word with a capital that may be a name: none that only a statement's own syntax is written with.
-fn has_capitals(code: &str) -> bool {
-    const SYNTAX: &[&str] = &[
-        "SELECT", "FROM", "WHERE", "GROUP", "ORDER", "BY", "HAVING", "LIMIT", "AS", "ON", "AND", "OR", "NOT", "IN", "IS", "NULL", "JOIN", "LEFT", "INNER", "USING", "UNION", "ALL",
-        "DISTINCT", "CASE", "WHEN", "THEN", "ELSE", "END", "WITH", "VALUES", "INSERT", "INTO", "UPDATE", "SET", "DELETE", "CREATE", "TABLE", "ASC", "DESC", "BETWEEN", "LIKE", "OVER", "PARTITION",
-    ];
-    code.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w.starts_with(|c: char| !c.is_ascii_digit()) && w.chars().any(char::is_uppercase) && !SYNTAX.contains(&w))
+/// Whether `code` has a word with a capital that may be a name: none of `SYNTAX`, nor one of `TYPES` at its end where it is `typed`,
+/// a text after it.
+fn has_capitals(code: &str, typed: bool) -> bool {
+    let apart = |c: char| !c.is_alphanumeric() && c != '_';
+    let code = code.trim_end();
+    let last = code.rsplit(apart).next().unwrap_or_default();
+    let code = if typed && TYPES.contains(&last) { &code[..code.len() - last.len()] } else { code };
+    code.split(apart).any(|w| w.starts_with(|c: char| !c.is_ascii_digit()) && w.chars().any(char::is_uppercase) && !SYNTAX.contains(&w))
 }
 
 /// `sql` with each edit `(start, end, with)` (byte ranges) made, two at one place in the order given; None when two overlap.
@@ -1493,11 +1529,13 @@ mod tests {
             ("SELECT Id, \"Id\", 'Id' /* Id */ FROM T AS Año", "select id, \"Id\", 'Id' /* Id */ from t as año"),
             ("SELECT {Key: Val, 'K': Val}, struct_pack(Key := Val), Doc:Customer.Name[Id], Val::INT, $Day", "select {Key: val, 'K': val}, struct_pack(Key := val), doc:Customer.Name[id], val::int, $Day"),
             ("SELECT {A: Doc:X, B: Y}, Doc:Items[N].Name AS N, L[1:N], L[A:B], [Doc:X]", "select {A: doc:X, B: y}, doc:Items[n].Name as n, l[1:n], l[a:b], [doc:X]"),
+            ("SELECT (P::JSON).Customer.Id[N], ({Key: X}).Key, {Key: X}.Key, L[I].Name, (T).Id, F(X).Y AS Z", "select (p::json).Customer.Id[n], ({Key: x}).Key, {Key: x}.Key, l[i].Name, (t).Id, f(x).Y as z"),
+            ("SELECT DATE, CAST(Date AS DATE), TIME '1:00' FROM (SELECT A AS DATE) T", "select date, cast(date as date), time '1:00' from (select a as date) t"),
             ("SELECT E'A\\n', X'FF', 0xFF, 1E5, Id", "select E'A\\n', X'FF', 0xFF, 1E5, id"),
         ] {
             assert_eq!(super::folded(sql).as_deref(), Some(want));
         }
-        for sql in ["SELECT a FROM t WHERE b = 'X' AND NOT c", "INSERT INTO t VALUES (1, 'It')", "select \"Id\"", "SELECT Id, 'unclosed"] {
+        for sql in ["SELECT a FROM t WHERE b = 'X' AND NOT c", "INSERT INTO t VALUES (1, 'It')", "INSERT INTO t VALUES (TRUE, DATE '2026-01-01', INTERVAL '1 DAY', CAST('1' AS INT))", "select \"Id\"", "SELECT Id, 'unclosed"] {
             assert_eq!(super::folded(sql), None, "{sql}");
         }
     }

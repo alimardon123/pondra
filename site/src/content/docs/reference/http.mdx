@@ -34,7 +34,10 @@ read. A user who signs in with `POST /login` gets a token of their own, sent the
 inside its handler, such as a write statement's, are listed where the route is.
 
 ```bash norun
-curl -s -H "Authorization: Bearer $PONDRA_TOKEN" -X POST http://localhost:8080/sql -d "SELECT 1"
+curl -s \
+  -H "Authorization: Bearer $PONDRA_TOKEN" \
+  -X POST http://localhost:8080/sql \
+  -d "SELECT 1"
 ```
 
 ## Status codes
@@ -74,7 +77,11 @@ among a script's statements, counted from the script's start; a statement in a p
 block says none, since its text isn't the one you sent.
 
 ```bash
-curl -s -i -X POST http://localhost:8080/sql -d "SELECT 1 FORM t" | grep -i "^HTTP\|x-pondra-sqlstate\|x-pondra-position"
+# A bad statement: the status and the error headers
+curl -s -i -X POST http://localhost:8080/sql -d "SELECT 1 FORM t" \
+  | grep -i "^HTTP\|x-pondra-sqlstate\|x-pondra-position"
+
+# A missing file, and a missing page: their status codes
 curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8080/files/no/such.txt
 curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8080/sql/pages/none
 ```
@@ -151,11 +158,22 @@ the answer knows it, and reading a page needs the read token, as `/sql` does.
 ```python
 import json, urllib.request
 
-def post(sql):
-    return json.load(urllib.request.urlopen(urllib.request.Request("http://localhost:8080/sql?format=typed", sql.encode(), method="POST")))
 
+# Send SQL, and get the answer as typed JSON
+def post(sql):
+    request = urllib.request.Request(
+        "http://localhost:8080/sql?format=typed", sql.encode(), method="POST"
+    )
+    return json.load(urllib.request.urlopen(request))
+
+
+# The first page of the rows, then a later page
 first = post("SELECT value AS n FROM range(0, 25000)")
-more = json.load(urllib.request.urlopen(f"http://localhost:8080/sql/pages/{first['pages']}?from=20000&rows=10000"))
+more = json.load(
+    urllib.request.urlopen(
+        f"http://localhost:8080/sql/pages/{first['pages']}?from=20000&rows=10000"
+    )
+)
 print(first["total"], len(first["rows"]), len(more["rows"]), more["rows"][0])
 ```
 
@@ -176,11 +194,23 @@ anything, where without the header it would run it in a new, empty session. Star
 after that. Pondra's own clients do this for you.
 
 ```bash
-curl -s -X POST http://localhost:8080/sql -d "CREATE TABLE events (user VARCHAR, amount BIGINT)"
-curl -s -X POST http://localhost:8080/sql -d "INSERT INTO events VALUES ('ann', 5), ('bo', 7)"
-curl -s -X POST http://localhost:8080/sql -d "SELECT user, sum(amount) AS total FROM events GROUP BY user ORDER BY user"
-curl -s -X POST http://localhost:8080/sql -H 'content-type: application/json' -d '{"sql": "SELECT * FROM events WHERE amount > $min", "params": {"min": 5}}'
-curl -s -X POST 'http://localhost:8080/sql?format=table' -d "SELECT * FROM events ORDER BY user"
+# Create a table, and add two rows
+curl -s -X POST http://localhost:8080/sql \
+  -d "CREATE TABLE events (user VARCHAR, amount BIGINT)"
+curl -s -X POST http://localhost:8080/sql \
+  -d "INSERT INTO events VALUES ('ann', 5), ('bo', 7)"
+
+# A total per user, as JSON
+curl -s -X POST http://localhost:8080/sql \
+  -d "SELECT user, sum(amount) AS total FROM events GROUP BY user ORDER BY user"
+
+# Parameters go in a JSON body
+curl -s -X POST http://localhost:8080/sql -H 'content-type: application/json' \
+  -d '{"sql": "SELECT * FROM events WHERE amount > $min", "params": {"min": 5}}'
+
+# The same query, as a table of text
+curl -s -X POST 'http://localhost:8080/sql?format=table' \
+  -d "SELECT * FROM events ORDER BY user"
 ```
 
 ```text
@@ -229,10 +259,20 @@ it and writes the rows as Parquet, and the table is made if it doesn't exist. Th
 `{"rows": N}`, or `{"duplicate": true}` if this `job` was already applied.
 
 ```bash
-curl -s -X POST 'http://localhost:8080/append/events?producer=p1&seq=1' -H 'content-type: application/x-ndjson' --data-binary $'{"user":"cy","amount":3}\n{"user":"di","amount":4}\n'
-curl -s -X POST 'http://localhost:8080/append/events?producer=p1&seq=1' --data-binary $'{"user":"cy","amount":3}\n'
-curl -s -X POST 'http://localhost:8080/insert/events_copy?job=copy-1' -d "SELECT * FROM events"
-curl -s -X POST 'http://localhost:8080/insert/events_copy?job=copy-1' -d "SELECT * FROM events"
+# Append two rows, with a producer and a sequence number
+curl -s -X POST 'http://localhost:8080/append/events?producer=p1&seq=1' \
+  -H 'content-type: application/x-ndjson' \
+  --data-binary $'{"user":"cy","amount":3}\n{"user":"di","amount":4}\n'
+
+# The same producer and sequence number, sent again
+curl -s -X POST 'http://localhost:8080/append/events?producer=p1&seq=1' \
+  --data-binary $'{"user":"cy","amount":3}\n'
+
+# Insert the rows of a query, as a job; the same job again after it
+curl -s -X POST 'http://localhost:8080/insert/events_copy?job=copy-1' \
+  -d "SELECT * FROM events"
+curl -s -X POST 'http://localhost:8080/insert/events_copy?job=copy-1' \
+  -d "SELECT * FROM events"
 ```
 
 ```text
@@ -267,10 +307,24 @@ source), `key` (the target's primary key, to make it an upsert table), `shards` 
 `shard_by` (a column, needed when `shards` is more than 1). The answer is `{"task": name}`.
 
 ```bash
-curl -s -X POST http://localhost:8080/tables/points -d '{"columns": [["id", "Int64"], ["label", "Utf8"]], "key": ["id"]}'
-curl -s -X POST http://localhost:8080/tables/ticks -d '[["ts", "Timestamp(Microsecond, None)"], ["amount", "Float64"]]'
-curl -s -X POST 'http://localhost:8080/views/spend?lateness=1%20minute' -d "SELECT date_bin(INTERVAL '1 hour', ts) AS hour, sum(amount) AS total FROM ticks GROUP BY 1 EMIT FINAL"
-curl -s -X POST http://localhost:8080/tasks/per_user -d '{"source": "events", "target": "per_user", "sql": "SELECT user, sum(amount) AS total FROM events GROUP BY user", "key": ["user"]}'
+# Two tables: one with a key, one with a time column
+curl -s -X POST http://localhost:8080/tables/points \
+  -d '{"columns": [["id", "Int64"], ["label", "Utf8"]], "key": ["id"]}'
+curl -s -X POST http://localhost:8080/tables/ticks \
+  -d '[["ts", "Timestamp(Microsecond, None)"], ["amount", "Float64"]]'
+
+# Hourly totals, with rows up to a minute late
+curl -s -X POST 'http://localhost:8080/views/spend?lateness=1%20minute' -d "
+SELECT date_bin(INTERVAL '1 hour', ts) AS hour, sum(amount) AS total
+FROM ticks
+GROUP BY 1
+EMIT FINAL"
+
+# A task that keeps per-user totals in a table
+curl -s -X POST http://localhost:8080/tasks/per_user \
+  -d '{"source": "events", "target": "per_user",
+       "sql": "SELECT user, sum(amount) AS total FROM events GROUP BY user",
+       "key": ["user"]}'
 ```
 
 ```text
@@ -313,11 +367,18 @@ that can't be watched sends its own `{"id": …, "error": …}` line while the o
 most, so a page that shows several live answers (the console's) needs this.
 
 ```bash
+# A point, by its key
 curl -s http://localhost:8080/lookup/points/1
+
+# Watch the table and live counts, for up to two seconds each
 curl -s --max-time 2 'http://localhost:8080/watch/events?after=0&marks=true' || true
-curl -s --max-time 2 -G http://localhost:8080/live --data-urlencode 'sql=SELECT count(*) AS n FROM events' || true
+curl -s --max-time 2 -G http://localhost:8080/live \
+  --data-urlencode 'sql=SELECT count(*) AS n FROM events' || true
 curl -s --max-time 2 http://localhost:8080/live -H 'content-type: application/json' \
-  -d '{"queries": [{"id": "n", "sql": "SELECT count(*) AS n FROM events"}, {"id": "one", "sql": "SELECT 1 AS one"}]}' || true
+  -d '{"queries": [
+         {"id": "n", "sql": "SELECT count(*) AS n FROM events"},
+         {"id": "one", "sql": "SELECT 1 AS one"}
+       ]}' || true
 ```
 
 ```text
@@ -372,13 +433,29 @@ console's Workspace shows them and edits them in place.
 Read them from SQL with `files()` and `file_read()`, see [functions](/pondra/sql/functions/#files).
 
 ```bash
+# Write a file, then read it back
 curl -s -X PUT http://localhost:8080/files/notes/a.txt --data-binary 'hello'
 curl -s http://localhost:8080/files/notes/a.txt; echo
-v=$(curl -sI http://localhost:8080/files/notes/a.txt | tr -d '\r' | sed -n 's/^etag: //ip')
-curl -s -X PUT http://localhost:8080/files/notes/a.txt -H "If-Match: $v" --data-binary 'hello again'
-curl -s -X PUT http://localhost:8080/files/notes/a.txt -H "If-Match: $v" --data-binary 'too late'; echo
+
+# Keep the file's tag, then write with it
+v=$(
+  curl -sI http://localhost:8080/files/notes/a.txt \
+    | tr -d '\r' \
+    | sed -n 's/^etag: //ip'
+)
+curl -s -X PUT http://localhost:8080/files/notes/a.txt -H "If-Match: $v" \
+  --data-binary 'hello again'
+
+# A write with an old tag is refused
+curl -s -X PUT http://localhost:8080/files/notes/a.txt -H "If-Match: $v" \
+  --data-binary 'too late'; echo
+
+# Delete the file, then restore its first version
 curl -s -X DELETE http://localhost:8080/files/notes/a.txt
-first=$(curl -s "http://localhost:8080/files/notes/a.txt?versions" | python3 -c "import json, sys; print(json.load(sys.stdin)[-1]['id'])")
+first=$(
+  curl -s "http://localhost:8080/files/notes/a.txt?versions" \
+    | python3 -c "import json, sys; print(json.load(sys.stdin)[-1]['id'])"
+)
 curl -s -X POST "http://localhost:8080/files/notes/a.txt?restore=$first" > /dev/null
 curl -s http://localhost:8080/files/notes/a.txt; echo
 ```
@@ -493,13 +570,16 @@ lake's own keys are kept: `sealed` by the master key, `clear`, or `none` until t
 release, by address). On a node with tokens, a request with no token gets no `lake`, `leader`, `nodes` or `releases`.
 
 ```bash
+# The node's stats, then its metrics
 curl -s http://localhost:8080/stats
 curl -s http://localhost:8080/metrics | head -3
+
+# Write the rows out to files now
 curl -s -X POST http://localhost:8080/tier
 ```
 
 ```text
-{"lake":"lake","role":"leader","leader":"127.0.0.1:8080","term":1,"nodes":["127.0.0.1:8080"],"hwm":8,"shard_runs":1,"python_workers":0,"live_queries":0,"version":"0.90.0","owner":false,"format":38,"keys":"clear","background_failures":{},"signed":false,"move_failed":null,"ack":{"mode":"auto","copies":1,"promise":"durable: a write is acknowledged once it is in the bucket (--ack auto: replicated once the lake has 3 or more nodes, durable until then)"},"releases":{"127.0.0.1:8080":"0.90.0"},"offers":{"127.0.0.1:8080":[]},"row_locks":0,"untiered_rows":0,"commits":11,"commit_ms_p50":1.28899,"commit_ms_p95":2.365491}
+{"lake":"lake","role":"leader","leader":"127.0.0.1:8080","term":1,"nodes":["127.0.0.1:8080"],"hwm":8,"shard_runs":1,"python_workers":0,"live_queries":0,"version":"0.90.2","owner":false,"format":38,"keys":"clear","background_failures":{},"signed":false,"move_failed":null,"ack":{"mode":"auto","copies":1,"promise":"durable: a write is acknowledged once it is in the bucket (--ack auto: replicated once the lake has 3 or more nodes, durable until then)"},"releases":{"127.0.0.1:8080":"0.90.2"},"offers":{"127.0.0.1:8080":[]},"row_locks":0,"untiered_rows":0,"commits":11,"commit_ms_p50":1.28899,"commit_ms_p95":2.365491}
 # HELP pondra_role 1 for this node's role
 # TYPE pondra_role gauge
 pondra_role{role="leader"} 1
@@ -524,6 +604,7 @@ A database's node starts when its first request comes. If it can't start, the re
 with the reason, and if a running node stops answering, `502`.
 
 ```bash norun
+# A database's stats, and a query on it
 curl -s http://localhost:8080/db/sales/stats
 curl -s -X POST http://localhost:8080/db/sales/sql -d "SELECT count(*) FROM orders"
 ```

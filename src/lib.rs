@@ -112,6 +112,7 @@ mod diff_steps;
 mod expander;
 mod front;
 mod beside_rows;
+mod twins;
 mod headings;
 use pondra_base::codes;
 use pondra_base::needs;
@@ -208,6 +209,7 @@ mod unnest_rows; // (a volatile item beside an unnest drawn for each row it make
 mod set_all;
 mod checked;
 mod decimal_sums;
+mod bound; // (a statement's parameters put into its plan)
 mod undecided; // (an AND's and an OR's parts, each worked out on the rows the others leave)
 mod optimize;
 mod or_ranges;
@@ -222,6 +224,7 @@ mod window_frames; // (an aggregate over a frame of the rows around each, for `w
 mod windows_whole; // (a window whose functions read whole groups, answered many groups at a time)
 mod first_values; // (`first_value` and `last_value` of each group by packed keys: `arg_max`)
 mod windows_by_batch; // (a window over rows sorted by group, answered a batch at a time: DataFusion's stays for the rest)
+mod best_rows; // (each group's best few rows held before the sort of a `row_number() … <= 3`: beside `first_rows`)
 mod first_rows; // (each group's first row held before the sort of a `row_number() … = 1`)
 mod nans;
 mod one_report;
@@ -234,6 +237,7 @@ mod zones;
 mod similar_to;
 mod pg_regex; // (Postgres's regex escapes the regex crate refuses, as its patterns and SIMILAR TO's)
 mod held;
+mod keys_once; // (the side of a semi join hands each key on about once)
 mod keys_below;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (as `narrow`: the scan it asks is the lake's)
 mod kept_keys;

@@ -1,0 +1,842 @@
+---
+title: JOIN
+description: Put the rows of two tables side by side by a key, a condition or the time, and keep the matches.
+setup: |
+  CREATE OR REPLACE TABLE users (user_id BIGINT, name VARCHAR, city VARCHAR);
+  INSERT INTO users VALUES (1, 'ann', 'Tashkent'), (2, 'bob', 'Paris'), (3, 'cy', 'Rome'), (4, 'dee', 'Oslo');
+  CREATE OR REPLACE TABLE orders (id BIGINT, user_id BIGINT, item VARCHAR, amount DOUBLE);
+  INSERT INTO orders VALUES (1, 1, 'tea', 7.0), (2, 1, 'cake', 4.5), (3, 2, 'tea', 3.5), (4, 3, 'coffee', 9.0), (5, 9, 'pie', 6.0);
+  CREATE OR REPLACE TABLE trades (ts TIMESTAMP, sym VARCHAR, px DOUBLE);
+  INSERT INTO trades VALUES (TIMESTAMP '2026-09-28 10:00:05', 'ABC', 10.1), (TIMESTAMP '2026-09-28 10:00:12', 'ABC', 10.4), (TIMESTAMP '2026-09-28 10:00:07', 'XYZ', 55.0);
+  CREATE OR REPLACE TABLE quotes (ts TIMESTAMP, sym VARCHAR, bid DOUBLE);
+  INSERT INTO quotes VALUES (TIMESTAMP '2026-09-28 10:00:00', 'ABC', 10.0), (TIMESTAMP '2026-09-28 10:00:09', 'ABC', 10.2), (TIMESTAMP '2026-09-28 10:00:06', 'XYZ', 54.8)
+after:
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+`JOIN` puts the rows of one table next to the rows of another, where a key or a condition says they belong
+together. Use it whenever an answer needs columns from two tables, such as an order's user's name.
+
+Each order with its user's name:
+
+<Ways
+  sql={`-- Each order with its user's name
+    SELECT o.id, o.item, u.name
+    FROM orders o
+    JOIN users u ON u.user_id = o.user_id
+    ORDER BY o.id;`}
+  python={`# Each order with its user's name
+    (
+        db.table("orders")
+        .join(db.table("users"), left_on="user_id", right_on="user_id")
+        .select("id", "item", "name")
+        .sort("id")
+        .show()
+    )`}
+  pyspark={`# Each order with its user's name
+    (
+        spark.table("orders")
+        .alias("o")
+        .join(
+            spark.table("users").alias("u"),
+            F.col("o.user_id") == F.col("u.user_id"),
+        )
+        .select(F.col("o.id"), F.col("o.item"), F.col("u.name"))
+        .orderBy(F.col("o.id"))
+        .show()
+    )`}
+  javascript={`// Each order with its user's name
+    console.log(
+      await db
+        .table("orders")
+        .join(db.table("users"), {
+          leftOn: "user_id",
+          rightOn: "user_id",
+        })
+        .select("id", "item", "name")
+        .sort("id")
+        .rows(),
+    );`}
+/>
+
+```text
++----+--------+------+
+| id | item   | name |
++----+--------+------+
+| 1  | tea    | ann  |
+| 2  | cake   | ann  |
+| 3  | tea    | bob  |
+| 4  | coffee | cy   |
++----+--------+------+
+```
+
+The examples start from two tables. `users` has one row for each user, and `orders` one row for each item
+bought. Order 5 belongs to user 9, who is not in `users`:
+
+```sql
+-- The users, one row each
+SELECT * FROM users ORDER BY user_id;
+
+-- The orders, one row each
+SELECT * FROM orders ORDER BY id;
+```
+
+```text
++---------+------+----------+
+| user_id | name | city     |
++---------+------+----------+
+| 1       | ann  | Tashkent |
+| 2       | bob  | Paris    |
+| 3       | cy   | Rome     |
+| 4       | dee  | Oslo     |
++---------+------+----------+
++----+---------+--------+--------+
+| id | user_id | item   | amount |
++----+---------+--------+--------+
+| 1  | 1       | tea    | 7.0    |
+| 2  | 1       | cake   | 4.5    |
+| 3  | 2       | tea    | 3.5    |
+| 4  | 3       | coffee | 9.0    |
+| 5  | 9       | pie    | 6.0    |
++----+---------+--------+--------+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+-- Rows that match, with the key given by ON or by USING
+SELECT columns
+FROM left_table
+[INNER | LEFT | RIGHT | FULL] JOIN right_table
+  { ON condition | USING (column, …) };
+
+-- Every row of the left table with every row of the right
+SELECT columns
+FROM left_table
+CROSS JOIN right_table;
+
+-- The rows of the left table that have a match, or have none
+SELECT columns
+FROM left_table
+LEFT { SEMI | ANTI } JOIN right_table
+  ON condition;
+
+-- Each row with the nearest earlier row of the other table, by time
+SELECT columns
+FROM left_table
+ASOF [LEFT] JOIN right_table
+  MATCH_CONDITION (left.time >= right.time)
+  ON condition;
+```
+
+`LATERAL` goes in front of a subquery or a function in the `FROM`, as shown [below](#lateral).
+
+| Option | What it does |
+|---|---|
+| [INNER JOIN](#inner-join) | Keeps the rows that match on both sides. A `JOIN` alone is an inner join. |
+| [LEFT JOIN](#left-join) | Keeps every row of the left table, with NULLs where nothing matches. |
+| [RIGHT JOIN](#right-join) | Keeps every row of the right table, with NULLs where nothing matches. |
+| [FULL JOIN](#full-join) | Keeps every row of both tables, with NULLs where nothing matches. |
+| [CROSS JOIN](#cross-join) | Pairs every row with every row. A comma between tables in `FROM` does the same. |
+| [ON](#on) | Says which rows match, by any condition. |
+| [USING](#using) | Says which columns match, by name, and keeps each one once. |
+| [LEFT SEMI JOIN](#left-semi-join) | Keeps the left rows that have a match, with the left table's columns only. |
+| [LEFT ANTI JOIN](#left-anti-join) | Keeps the left rows that have no match. |
+| [LATERAL](#lateral) | A subquery or a function that reads the row of the table before it. |
+| [ASOF JOIN](#asof-join) | Joins each row to the nearest earlier row of the other table, by time. |
+| [NATURAL JOIN](#good-to-know) | Joins on every column the two tables share, so it is listed in [Good to know](#good-to-know). |
+
+## Keep the matches
+
+### INNER JOIN
+
+Keeps the rows that match on both sides, and drops the rest.
+
+**When to use it:** you want only the rows that have a partner, such as orders with a known user.
+
+<Ways
+  sql={`-- Orders with a user, and the user's name
+    SELECT o.id, o.item, u.name
+    FROM orders o
+    INNER JOIN users u ON u.user_id = o.user_id
+    ORDER BY o.id;`}
+  python={`# Orders with a user, and the user's name
+    (
+        db.table("orders")
+        .join(
+            db.table("users"),
+            left_on="user_id",
+            right_on="user_id",
+            how="inner",
+        )
+        .select("id", "item", "name")
+        .sort("id")
+        .show()
+    )`}
+  pyspark={`# Orders with a user, and the user's name
+    (
+        spark.table("orders")
+        .alias("o")
+        .join(
+            spark.table("users").alias("u"),
+            F.col("o.user_id") == F.col("u.user_id"),
+            "inner",
+        )
+        .select(F.col("o.id"), F.col("o.item"), F.col("u.name"))
+        .orderBy(F.col("o.id"))
+        .show()
+    )`}
+  javascript={`// Orders with a user, and the user's name
+    console.log(
+      await db
+        .table("orders")
+        .join(db.table("users"), {
+          leftOn: "user_id",
+          rightOn: "user_id",
+          how: "inner",
+        })
+        .select("id", "item", "name")
+        .sort("id")
+        .rows(),
+    );`}
+/>
+
+```text
++----+--------+------+
+| id | item   | name |
++----+--------+------+
+| 1  | tea    | ann  |
+| 2  | cake   | ann  |
+| 3  | tea    | bob  |
+| 4  | coffee | cy   |
++----+--------+------+
+```
+
+### LEFT JOIN
+
+Keeps every row of the left table. Where the right table has no match, its columns are NULL.
+
+**When to use it:** every order is wanted, even one whose user is unknown.
+
+<Ways
+  sql={`-- Every order, with the user's name where there is one
+    SELECT o.id, o.item, u.name
+    FROM orders o
+    LEFT JOIN users u ON u.user_id = o.user_id
+    ORDER BY o.id;`}
+  python={`# Every order, with the user's name where there is one
+    (
+        db.table("orders")
+        .join(
+            db.table("users"),
+            left_on="user_id",
+            right_on="user_id",
+            how="left",
+        )
+        .select("id", "item", "name")
+        .sort("id")
+        .show()
+    )`}
+  pyspark={`# Every order, with the user's name where there is one
+    (
+        spark.table("orders")
+        .alias("o")
+        .join(
+            spark.table("users").alias("u"),
+            F.col("o.user_id") == F.col("u.user_id"),
+            "left",
+        )
+        .select(F.col("o.id"), F.col("o.item"), F.col("u.name"))
+        .orderBy(F.col("o.id"))
+        .show()
+    )`}
+  javascript={`// Every order, with the user's name where there is one
+    console.log(
+      await db
+        .table("orders")
+        .join(db.table("users"), {
+          leftOn: "user_id",
+          rightOn: "user_id",
+          how: "left",
+        })
+        .select("id", "item", "name")
+        .sort("id")
+        .rows(),
+    );`}
+/>
+
+```text
++----+--------+------+
+| id | item   | name |
++----+--------+------+
+| 1  | tea    | ann  |
+| 2  | cake   | ann  |
+| 3  | tea    | bob  |
+| 4  | coffee | cy   |
+| 5  | pie    |      |
++----+--------+------+
+```
+
+### RIGHT JOIN
+
+Keeps every row of the right table. Where the left table has no match, its columns are NULL.
+
+**When to use it:** every user is wanted, including those with no order.
+
+<Ways
+  sql={`-- Every user, with the item of each of their orders
+    SELECT o.id, o.item, u.name
+    FROM orders o
+    RIGHT JOIN users u ON u.user_id = o.user_id
+    ORDER BY u.user_id, o.id;`}
+  python={`# Every user, with the item of each of their orders
+    (
+        db.table("orders")
+        .join(
+            db.table("users"),
+            left_on="user_id",
+            right_on="user_id",
+            how="right",
+        )
+        .sort("user_id", "id")
+        .select("id", "item", "name")
+        .show()
+    )`}
+  pyspark={`# Every user, with the item of each of their orders
+    (
+        spark.table("orders")
+        .alias("o")
+        .join(
+            spark.table("users").alias("u"),
+            F.col("o.user_id") == F.col("u.user_id"),
+            "right",
+        )
+        .orderBy(F.col("u.user_id"), F.col("o.id"))
+        .select(F.col("o.id"), F.col("o.item"), F.col("u.name"))
+        .show()
+    )`}
+  javascript={`// Every user, with the item of each of their orders
+    console.log(
+      await db
+        .table("orders")
+        .join(db.table("users"), {
+          leftOn: "user_id",
+          rightOn: "user_id",
+          how: "right",
+        })
+        .sort(["user_id", "id"])
+        .select("id", "item", "name")
+        .rows(),
+    );`}
+/>
+
+```text
++----+--------+------+
+| id | item   | name |
++----+--------+------+
+| 1  | tea    | ann  |
+| 2  | cake   | ann  |
+| 3  | tea    | bob  |
+| 4  | coffee | cy   |
+|    |        | dee  |
++----+--------+------+
+```
+
+### FULL JOIN
+
+Keeps every row of both tables. A row with no match on one side has NULLs for that side's columns.
+
+**When to use it:** you want to see what does not line up on either side, such as an order with no user and a
+user with no order.
+
+<Ways
+  sql={`-- Every order and every user, matched where they can be
+    SELECT o.id, o.item, u.name
+    FROM orders o
+    FULL JOIN users u ON u.user_id = o.user_id
+    ORDER BY o.id NULLS LAST, u.user_id;`}
+  python={`# Every order and every user, matched where they can be
+    (
+        db.table("orders")
+        .join(
+            db.table("users"),
+            left_on="user_id",
+            right_on="user_id",
+            how="full",
+        )
+        .sort("id", nulls_last=True)
+        .select("id", "item", "name")
+        .show()
+    )`}
+  pyspark={`# Every order and every user, matched where they can be
+    (
+        spark.table("orders")
+        .alias("o")
+        .join(
+            spark.table("users").alias("u"),
+            F.col("o.user_id") == F.col("u.user_id"),
+            "full",
+        )
+        .select(F.col("o.id"), F.col("o.item"), F.col("u.name"))
+        .orderBy(F.col("o.id").asc_nulls_last(), F.col("u.name"))
+        .show()
+    )`}
+  javascript={`// Every order and every user, matched where they can be
+    console.log(
+      await db
+        .table("orders")
+        .join(db.table("users"), {
+          leftOn: "user_id",
+          rightOn: "user_id",
+          how: "full",
+        })
+        .sort("id", { nullsLast: true })
+        .select("id", "item", "name")
+        .rows(),
+    );`}
+/>
+
+```text
++----+--------+------+
+| id | item   | name |
++----+--------+------+
+| 1  | tea    | ann  |
+| 2  | cake   | ann  |
+| 3  | tea    | bob  |
+| 4  | coffee | cy   |
+| 5  | pie    |      |
+|    |        | dee  |
++----+--------+------+
+```
+
+### CROSS JOIN
+
+Pairs every row of the left table with every row of the right. There is no key, so the result has as many
+rows as the two tables multiplied.
+
+**When to use it:** every combination is wanted, such as each user on each day of a schedule.
+
+<Ways
+  sql={`-- Every user on each of two days
+    SELECT u.name, v.day
+    FROM users u
+    CROSS JOIN (VALUES ('mon'), ('tue')) AS v(day)
+    ORDER BY u.name, v.day;`}
+  python={`# Every user on each of two days
+    days = db.sql("SELECT * FROM (VALUES ('mon'), ('tue')) AS v(day)")
+    (
+        db.table("users")
+        .join(days, how="cross")
+        .select("name", "day")
+        .sort("name", "day")
+        .show()
+    )`}
+  pyspark={`# Every user on each of two days
+    days = spark.sql("SELECT * FROM (VALUES ('mon'), ('tue')) AS v(day)")
+    (
+        spark.table("users")
+        .crossJoin(days)
+        .select("name", "day")
+        .orderBy("name", "day")
+        .show()
+    )`}
+  javascript={`// Every user on each of two days
+    const days = db.sql("SELECT * FROM (VALUES ('mon'), ('tue')) AS v(day)");
+    console.log(
+      await db
+        .table("users")
+        .join(days, { how: "cross" })
+        .select("name", "day")
+        .sort(["name", "day"])
+        .rows(),
+    );`}
+/>
+
+```text
++------+-----+
+| name | day |
++------+-----+
+| ann  | mon |
+| ann  | tue |
+| bob  | mon |
+| bob  | tue |
+| cy   | mon |
+| cy   | tue |
+| dee  | mon |
+| dee  | tue |
++------+-----+
+```
+
+## Say which columns match
+
+### ON
+
+Says which rows match, by any condition over the two rows. It can compare several columns, use a range, or
+test one side alone.
+
+**When to use it:** the match needs more than equal columns, such as an order that counts only when it is big.
+
+<Ways
+  sql={`-- Every order, with the user's name only for an order of 4.0 or more
+    SELECT o.id, o.item, u.name
+    FROM orders o
+    LEFT JOIN users u
+      ON u.user_id = o.user_id AND o.amount >= 4.0
+    ORDER BY o.id;`}
+/>
+
+```text
++----+--------+------+
+| id | item   | name |
++----+--------+------+
+| 1  | tea    | ann  |
+| 2  | cake   | ann  |
+| 3  | tea    |      |
+| 4  | coffee | cy   |
+| 5  | pie    |      |
++----+--------+------+
+```
+
+Order 3 stays in the answer with no name, because its amount fails the condition. A `LEFT JOIN` keeps the
+left row either way.
+
+### USING
+
+Says the columns to match by name. Each one is kept once, where an `ON` would keep both.
+
+**When to use it:** the key has the same name on both sides, such as `user_id`.
+
+<Ways
+  sql={`-- Orders with a user, the key kept once
+    SELECT id, item, name
+    FROM orders
+    JOIN users USING (user_id)
+    ORDER BY id;`}
+  python={`# Orders with a user, the key kept once
+    (
+        db.table("orders")
+        .join(db.table("users"), on="user_id")
+        .select("id", "item", "name")
+        .sort("id")
+        .show()
+    )`}
+  pyspark={`# Orders with a user, the key kept once
+    (
+        spark.table("orders")
+        .join(spark.table("users"), "user_id")
+        .select("id", "item", "name")
+        .orderBy("id")
+        .show()
+    )`}
+  javascript={`// Orders with a user, the key kept once
+    console.log(
+      await db
+        .table("orders")
+        .join(db.table("users"), { on: "user_id" })
+        .select("id", "item", "name")
+        .sort("id")
+        .rows(),
+    );`}
+/>
+
+```text
++----+--------+------+
+| id | item   | name |
++----+--------+------+
+| 1  | tea    | ann  |
+| 2  | cake   | ann  |
+| 3  | tea    | bob  |
+| 4  | coffee | cy   |
++----+--------+------+
+```
+
+## Filter by a match
+
+### LEFT SEMI JOIN
+
+Keeps the left rows that have a match on the right. The right table's columns are not in the answer, and
+each row appears once, even when it has several matches.
+
+**When to use it:** you want the orders of known users, and not the users' own columns.
+
+<Ways
+  sql={`-- Orders whose user is known
+    SELECT o.id, o.item
+    FROM orders o
+    LEFT SEMI JOIN users u ON u.user_id = o.user_id
+    ORDER BY o.id;`}
+  python={`# Orders whose user is known
+    (
+        db.table("orders")
+        .join(
+            db.table("users"),
+            left_on="user_id",
+            right_on="user_id",
+            how="semi",
+        )
+        .select("id", "item")
+        .sort("id")
+        .show()
+    )`}
+  pyspark={`# Orders whose user is known
+    (
+        spark.table("orders")
+        .alias("o")
+        .join(
+            spark.table("users").alias("u"),
+            F.col("o.user_id") == F.col("u.user_id"),
+            "left_semi",
+        )
+        .select(F.col("o.id"), F.col("o.item"))
+        .orderBy(F.col("o.id"))
+        .show()
+    )`}
+  javascript={`// Orders whose user is known
+    console.log(
+      await db
+        .table("orders")
+        .join(db.table("users"), {
+          leftOn: "user_id",
+          rightOn: "user_id",
+          how: "semi",
+        })
+        .select("id", "item")
+        .sort("id")
+        .rows(),
+    );`}
+/>
+
+```text
++----+--------+
+| id | item   |
++----+--------+
+| 1  | tea    |
+| 2  | cake   |
+| 3  | tea    |
+| 4  | coffee |
++----+--------+
+```
+
+### LEFT ANTI JOIN
+
+Keeps the left rows that have no match on the right. It is the opposite of a semi join, and the right table's
+columns are not in the answer.
+
+**When to use it:** you want the orders with no known user, to fix or to report.
+
+<Ways
+  sql={`-- Orders whose user is not in users
+    SELECT o.id, o.item
+    FROM orders o
+    LEFT ANTI JOIN users u ON u.user_id = o.user_id
+    ORDER BY o.id;`}
+  python={`# Orders whose user is not in users
+    (
+        db.table("orders")
+        .join(
+            db.table("users"),
+            left_on="user_id",
+            right_on="user_id",
+            how="anti",
+        )
+        .select("id", "item")
+        .sort("id")
+        .show()
+    )`}
+  pyspark={`# Orders whose user is not in users
+    (
+        spark.table("orders")
+        .alias("o")
+        .join(
+            spark.table("users").alias("u"),
+            F.col("o.user_id") == F.col("u.user_id"),
+            "left_anti",
+        )
+        .select(F.col("o.id"), F.col("o.item"))
+        .orderBy(F.col("o.id"))
+        .show()
+    )`}
+  javascript={`// Orders whose user is not in users
+    console.log(
+      await db
+        .table("orders")
+        .join(db.table("users"), {
+          leftOn: "user_id",
+          rightOn: "user_id",
+          how: "anti",
+        })
+        .select("id", "item")
+        .sort("id")
+        .rows(),
+    );`}
+/>
+
+```text
++----+------+
+| id | item |
++----+------+
+| 5  | pie  |
++----+------+
+```
+
+## Join to a row that depends on another
+
+### LATERAL
+
+A subquery or a function in the `FROM` that reads the row of the table before it. For each row of the left table,
+the subquery runs with that row's values, so it can take that user's own last orders.
+
+**When to use it:** each row needs its own few results, such as each user's two newest orders.
+
+<Ways
+  sql={`-- Each user's two newest orders, users with none included
+    SELECT u.name, last.id, last.item
+    FROM users u
+    LEFT JOIN LATERAL (
+      SELECT o.id, o.item
+      FROM orders o
+      WHERE o.user_id = u.user_id
+      ORDER BY o.id DESC
+      LIMIT 2
+    ) AS last ON true
+    ORDER BY u.user_id, last.id DESC;`}
+/>
+
+```text
++------+----+--------+
+| name | id | item   |
++------+----+--------+
+| ann  | 2  | cake   |
+| ann  | 1  | tea    |
+| bob  | 3  | tea    |
+| cy   | 4  | coffee |
+| dee  |    |        |
++------+----+--------+
+```
+
+`LEFT JOIN LATERAL … ON true` keeps `dee`, who has no orders, with NULLs. A `CROSS JOIN LATERAL` would leave
+`dee` out. `RIGHT JOIN` and `FULL JOIN` can't take a `LATERAL`.
+
+### ASOF JOIN
+
+Joins each row to the nearest earlier row of the other table, by time, with the same key. Each trade gets the
+quote that was current when it happened.
+
+**When to use it:** two series are recorded at different moments, and each row needs the other's latest value.
+
+<Ways
+  ours
+  sql={`-- Each trade, with the latest quote at or before it
+    SELECT t.ts, t.sym, t.px, q.bid
+    FROM trades t
+    ASOF JOIN quotes q
+      MATCH_CONDITION (t.ts >= q.ts)
+      ON t.sym = q.sym
+    ORDER BY t.ts;`}
+  python={`# Each trade, with the latest quote at or before it
+    (
+        db.table("trades")
+        .join_asof(db.table("quotes"), on="ts", by="sym")
+        .select("ts", "sym", "px", "bid")
+        .sort("ts")
+        .show()
+    )`}
+  javascript={`// Each trade, with the latest quote at or before it
+    console.log(
+      await db
+        .table("trades")
+        .joinAsof(db.table("quotes"), { on: "ts", by: "sym" })
+        .select("ts", "sym", "px", "bid")
+        .sort("ts")
+        .rows(),
+    );`}
+/>
+
+```text
++---------------------+-----+------+------+
+| ts                  | sym | px   | bid  |
++---------------------+-----+------+------+
+| 2026-09-28T10:00:05 | ABC | 10.1 | 10.0 |
+| 2026-09-28T10:00:07 | XYZ | 55.0 | 54.8 |
+| 2026-09-28T10:00:12 | ABC | 10.4 | 10.2 |
++---------------------+-----+------+------+
+```
+
+PySpark has no as-of join, so its tab sends the SQL through `spark.con.sql`.
+
+## Whole jobs
+
+Several clauses together. Each job is one statement, with its rows under it.
+
+### Orders with no user, and users with no order
+
+A full join finds the rows that have no partner on either side.
+
+```sql
+-- Rows that match on neither side
+SELECT o.id AS order_id, u.user_id, u.name
+FROM orders o
+FULL JOIN users u ON u.user_id = o.user_id
+WHERE o.id IS NULL OR u.user_id IS NULL
+ORDER BY o.id NULLS LAST, u.user_id;
+```
+
+```text
++----------+---------+------+
+| order_id | user_id | name |
++----------+---------+------+
+| 5        |         |      |
+|          | 4       | dee  |
++----------+---------+------+
+```
+
+### Spend per user, with 0 for a user who bought nothing
+
+A left join keeps every user, and `coalesce` turns the missing total into 0.
+
+```sql
+-- Spend per user, every user listed
+SELECT u.name, coalesce(sum(o.amount), 0) AS spent
+FROM users u
+LEFT JOIN orders o ON o.user_id = u.user_id
+GROUP BY u.name
+ORDER BY u.name;
+```
+
+```text
++------+-------+
+| name | spent |
++------+-------+
+| ann  | 11.5  |
+| bob  | 3.5   |
+| cy   | 9.0   |
+| dee  | 0.0   |
++------+-------+
+```
+
+## Good to know
+
+- A condition on the right table in `WHERE` also drops the rows with no match, since NULL is not true. In
+  `LEFT JOIN users u … WHERE u.name <> 'bob'`, the order with no user goes too. Put the condition in `ON`
+  to keep those rows.
+- A `JOIN` with neither `ON` nor `USING` is a cross join: every pair of rows. Give the key, or write `CROSS
+  JOIN` so the reader sees it.
+- `NATURAL JOIN` joins on every column the two tables share. A column added later with a name that matches
+  changes the answer, so write `USING` for the key you mean.
+- Two tables of one name in two schemas, as `FROM orders JOIN staging.orders`, are two tables: say the schema of each
+  column (`public.orders.id = staging.orders.id`), or give each table an alias. `orders.id` alone is refused then
+  (`table reference "orders" is ambiguous`, 42P09), as Postgres refuses it.
+- A join gives its rows in no set order. Add an `ORDER BY` to any join whose rows you show.
+- `ASOF JOIN` keeps only the rows that have an earlier match, and `ASOF LEFT JOIN` keeps the rest with NULLs.
+  The `MATCH_CONDITION` form and the `ON a.k = b.k AND a.ts >= b.ts` form give the same answer.
+
+## Related
+
+- [SELECT](/pondra/sql/select/): the clauses that go with a join, such as `WHERE`, `GROUP BY` and `ORDER BY`.
+- [WITH](/pondra/sql/with/): give a join a name, and read it in later steps.
+- [Python's frames](/pondra/reference/frames/#joins): `join` and `join_asof`, and the `how` each one takes.
+- [Every query form](/pondra/sql/statements/#queries): the other forms a `FROM` takes, and their refusals.

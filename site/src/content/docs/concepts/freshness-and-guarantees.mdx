@@ -32,9 +32,14 @@ CREATE TABLE events (user VARCHAR, amount BIGINT);
 ```
 
 ```bash
+# Two rows in a file
 printf '{"user":"ann","amount":5}\n{"user":"bob","amount":3}\n' > batch.ndjson
+
+# Send the same batch twice: the second is a duplicate
 for attempt in 1 2; do
-  curl -s -X POST "localhost:8080/append/events?producer=shop&seq=1" --data-binary @batch.ndjson | grep -o '"duplicate":[a-z]*'
+  curl -s -X POST "localhost:8080/append/events?producer=shop&seq=1" \
+    --data-binary @batch.ndjson \
+    | grep -o '"duplicate":[a-z]*'
 done
 ```
 
@@ -70,7 +75,11 @@ same id is a new write.
   <TabItem label="Python">
     ```python
     import pondra
+
+    # Connect to the node on this machine
     db = pondra.connect("http://localhost:8080")
+
+    # Send the same insert twice under one job id
     db.sql("INSERT INTO events VALUES ('cy', 9)", job="load-2026-09-29")
     print(db.sql("INSERT INTO events VALUES ('cy', 9)", job="load-2026-09-29"))
     ```
@@ -79,10 +88,13 @@ same id is a new write.
     {'duplicate': True}
     ```
   </TabItem>
-  <TabItem label="Shell">
+  <TabItem label="CLI">
     ```bash
+    # Send the same insert twice under one job id
     for attempt in 1 2; do
-      curl -s -X POST "localhost:8080/sql?job=load-b" --data-binary "INSERT INTO events VALUES ('dee', 1)"; echo
+      curl -s -X POST "localhost:8080/sql?job=load-b" \
+        --data-binary "INSERT INTO events VALUES ('dee', 1)"
+      echo
     done
     ```
 
@@ -124,7 +136,9 @@ that sets `SET ack = 'durable'` waits for the bucket whatever the nodes' `--ack`
 | It does not survive | | The leader and every holder dying in the same moment, before the bucket has the write (up to a second, and one bucket write: 0.3 to 0.7 s on R2) |
 
 ```bash norun
-pondra serve s3://my-bucket/lake --ack replicated --addr 10.0.0.1:8080
+pondra serve s3://my-bucket/lake \
+  --ack replicated \
+  --addr 10.0.0.1:8080
 ```
 
 <Aside type="caution">

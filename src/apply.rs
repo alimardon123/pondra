@@ -280,8 +280,8 @@ pub(crate) fn project(ask: &Ask) -> Result<Project> {
         Some(t) => toml::from_str(t).context("pondra.toml")?,
         None => Toml::default(),
     };
-    ensure!(!toml.project.name.is_empty(), "pondra.toml says the project's name: [project] name = \"sales\" (pondra init writes one)");
-    ensure!(toml.project.name.chars().all(|c| c.is_alphanumeric() || "_-".contains(c)), "a project's name is letters, digits, _ and -");
+    ensure!(!toml.project.name.is_empty(), crate::codes::coded("22023", "pondra.toml says the project's name: [project] name = \"sales\" (pondra init writes one)"));
+    ensure!(toml.project.name.chars().all(|c| c.is_alphanumeric() || "_-".contains(c)), crate::codes::coded("22023", "a project's name is letters, digits, _ and -"));
     if let Some(e) = ask.env.as_ref().filter(|e| !toml.env.contains_key(*e)) {
         // (the CLI sends only a declared name: `project::section`)
         let list = if toml.env.is_empty() { "none".to_string() } else { toml.env.keys().cloned().collect::<Vec<_>>().join(", ") };
@@ -309,7 +309,7 @@ pub(crate) fn project(ask: &Ask) -> Result<Project> {
             let sql = if kind.is("materialized view") { crate::undrop::unasked(&sql) } else { sql };
             let d = Declared { kind, name, print: fingerprint(&sql, &values, &ask.secrets), sql: sql.trim().trim_end_matches(';').trim_end().to_string(), file: path.clone() };
             if let Some(other) = seen.insert(d.key(), path.clone()) {
-                bail!("{} is declared twice: in {other} and in {path}", d.key());
+                bail!(crate::codes::coded("42710", format!("{} is declared twice: in {other} and in {path}", d.key())));
             }
             objects.push(d);
         }
@@ -327,7 +327,7 @@ fn declarable() -> String { crate::objects::all_kinds().filter(|k| k.project.is_
 /// What a statement in `objects/` makes, and its name inside the database. None: nothing (a
 /// comment alone).
 pub(crate) fn head(sql: &str) -> Result<Option<(Kind, String)>> {
-    let Some(tokens) = crate::text::tokens(sql) else { bail!("not SQL the plan can read") };
+    let Some(tokens) = crate::text::tokens(sql) else { bail!(crate::codes::coded("42601", "not SQL the plan can read")) };
     let solid = tokens.solid_refs();
     if solid.is_empty() {
         return Ok(None);
@@ -343,13 +343,13 @@ pub(crate) fn head(sql: &str) -> Result<Option<(Kind, String)>> {
             return Ok(Some((Kind::Grant, sql.trim().trim_end_matches(';')[5..].split_whitespace().collect::<Vec<_>>().join(" ")))); // (named by what it grants: `SELECT ON TABLE t TO analyst`)
         }
         "create" => i += 1,
-        "attach" => bail!("an attached lake or catalog is each environment's: [env.prod] attach.events = {{ type = \"kafka\", url = \"…\" }} in pondra.toml"),
-        _ => bail!("objects/ holds what objects are (CREATE …, GRANT …); the rows a new database starts with go in seeds/, one-off changes in migrations/"),
+        "attach" => bail!(crate::codes::coded("22023", "an attached lake or catalog is each environment's: [env.prod] attach.events = { type = \"kafka\", url = \"…\" } in pondra.toml")),
+        _ => bail!(crate::codes::coded("0A000", "objects/ holds what objects are (CREATE …, GRANT …); the rows a new database starts with go in seeds/, one-off changes in migrations/")),
     }
     if word(i) == "or" && word(i + 1) == "replace" {
         i += 2;
     }
-    ensure!(!matches!(word(i).as_str(), "temp" | "temporary"), "a temporary object is a session's, not a project's");
+    ensure!(!matches!(word(i).as_str(), "temp" | "temporary"), crate::codes::coded("0A000", "a temporary object is a session's, not a project's: leave TEMPORARY out"));
     // The registry says what a project can't declare, and why (`objects::Kind::project`). (By the
     // statement's word: a kind of two words, `materialized view`, is one a project declares.)
     if let Some(why) = crate::objects::kind(&word(i)).and_then(|k| k.project) {
@@ -364,7 +364,7 @@ pub(crate) fn head(sql: &str) -> Result<Option<(Kind, String)>> {
             i += 1;
             Kind::named("view") // (a view of files: `CREATE EXTERNAL TABLE`)
         }
-        ("unique", "index") => bail!("a UNIQUE goes in its table's statement (UNIQUE (a, b)), so a project keeps it with the table"),
+        ("unique", "index") => bail!(crate::codes::coded("0A000", "write a UNIQUE in its table's statement (UNIQUE (a, b)): a project keeps it with the table")),
         (w, _) => match Kind::of(w).filter(|k| matches!(k, Kind::Object(_))) {
             Some(kind) => kind,
             None => bail!("CREATE {}: a project declares {} and grants", w.to_uppercase(), declarable()),
@@ -377,16 +377,16 @@ pub(crate) fn head(sql: &str) -> Result<Option<(Kind, String)>> {
     let (parts, last) = dotted(&solid, i)?;
     let name = if kind.is("index") {
         // (an index is in its table's schema: its name is the table's, and the table comes after ON)
-        ensure!(parts.len() == 1, "an index is named without a schema: it is in its table's");
+        ensure!(parts.len() == 1, crate::codes::coded("42602", "an index is named without a schema: it is in its table's"));
         ensure!(word(last + 1) == "on", "a project names an index as CREATE INDEX name ON table (column)");
         let table = dotted(&solid, last + 2)?.0;
-        ensure!(table.len() <= 2, "{}: a project names objects without their database (sales.orders), as each environment is one", table.join("."));
+        ensure!(table.len() <= 2, crate::codes::coded("42602", format!("{}: a project names objects without their database (sales.orders), as each environment is one", table.join("."))));
         crate::text::join(if table.len() == 2 { table[0].as_str() } else { crate::text::PUBLIC }, &parts[0])
     } else {
         match &parts[..] {
             [t] => t.clone(),
             [s, t] if !kind.is("schema") => crate::text::join(s, t),
-            _ => bail!("{}: a project names objects without their database (sales.orders), as each environment is one", parts.join(".")),
+            _ => bail!(crate::codes::coded("42602", format!("{}: a project names objects without their database (sales.orders), as each environment is one", parts.join(".")))),
         }
     };
     Ok(Some((kind, name)))
@@ -398,7 +398,7 @@ fn dotted(solid: &[&Token], at: usize) -> Result<(Vec<String>, usize)> {
     loop {
         match solid.get(i) {
             Some(Token::Word(w)) => parts.push(if w.quote_style.is_some() { w.value.clone() } else { w.value.to_lowercase() }),
-            _ => bail!("its name is missing"),
+            _ => bail!(crate::codes::coded("42602", "its name is missing")),
         }
         match solid.get(i + 1) {
             Some(Token::Period) => i += 2,
@@ -1144,9 +1144,9 @@ pub async fn ask(app: &App, verb: Verb, ask: Ask, who: Who) -> Result<Value> {
         return Ok(j!({"plan": plan, "project": p.name, "ok": plan.refused.is_empty()}));
     }
     if let Some(shown) = &ask.plan {
-        ensure!(*shown == plan.id, "the database changed since that plan (someone applied, or changed what the project makes): plan again");
+        ensure!(*shown == plan.id, crate::codes::coded("55000", "the database changed since that plan (someone applied, or changed what the project makes): plan again"));
     }
-    ensure!(plan.refused.is_empty(), "the plan refuses: {}", plan.refused.join("; "));
+    ensure!(plan.refused.is_empty(), crate::codes::coded("55000", format!("the plan refuses: {}", plan.refused.join("; "))));
     apply(app, &p, &plan, &ask, who, applier).await
 }
 
@@ -1279,7 +1279,7 @@ async fn statements(app: &App, p: &Project, plan: &Plan, record: &mut Record, wh
     if !once.is_empty() {
         let branch = crate::branch::is_clone(&app.lake).await?;
         let again = plan_again(&app.lake, p, plan, branch, &who.scope).await?;
-        ensure!(again.refused.is_empty(), "after the migrations, the plan refuses: {}", again.refused.join("; "));
+        ensure!(again.refused.is_empty(), crate::codes::coded("55000", format!("after the migrations, the plan refuses: {}", again.refused.join("; "))));
         steps = again.steps;
     }
     for (i, s) in steps.iter().filter(|s| s.mark != "▶" && s.mark != "!").enumerate() {
@@ -1401,14 +1401,14 @@ pub async fn call(app: &App, name: &str, args: &[datafusion::sql::sqlparser::ast
     let verb = match name.to_ascii_lowercase().rsplit('.').next().unwrap_or_default() {
         "apply" => Verb::Apply,
         "status" => Verb::Status,
-        "capture" => bail!("capture writes the project's files: run pondra capture where they are (or POST /capture)"),
+        "capture" => bail!(crate::codes::coded("0A000", "capture writes the project's files: run pondra capture where they are (or POST /capture)")),
         _ => Verb::Plan,
     };
     let applying = verb == Verb::Apply;
-    let a = crate::text::args(name, args)?;
-    ensure!(!a.given.is_empty(), "{name}: the project's folder in the workspace ('files/sales')");
+    let a = crate::text::own_args(name, args)?;
+    ensure!(!a.given.is_empty(), crate::codes::coded("22023", format!("{name}: the project's folder in the workspace ('files/sales')")));
     if a.given.len() > 1 || a.named.iter().any(|(n, _)| !["env", "test", "prune", "commit"].contains(&n.as_str())) {
-        bail!("{name}('files/sales', env => 'prod'{}): the project's folder in the workspace, then env (and test, prune) by name", if applying { ", test => true" } else { "" });
+        bail!(crate::codes::coded("22023", format!("{name}('files/sales', env => 'prod'{}): the project's folder in the workspace, then env (and test, prune) by name", if applying { ", test => true" } else { "" })));
     }
     let mut select = vec![format!("CAST(({}) AS VARCHAR) AS folder", crate::text::print(a.given[0]))];
     select.extend(a.named.iter().map(|(n, e)| format!("({}) AS {n}", crate::text::print(*e))));
@@ -1433,7 +1433,7 @@ pub async fn call(app: &App, name: &str, args: &[datafusion::sql::sqlparser::ast
         }
         files.insert(rel, String::from_utf8(app.lake.object(&path).await?.to_vec()).with_context(|| format!("{path} isn't text"))?);
     }
-    ensure!(files.contains_key("pondra.toml"), "{folder} holds no pondra.toml: a project's folder (pondra export, or pondra init)");
+    ensure!(files.contains_key("pondra.toml"), crate::codes::coded("22023", format!("{folder} holds no pondra.toml: a project's folder (pondra export, or pondra init)")));
     let a = Ask { files, env: v["env"].as_str().map(String::from), commit: v["commit"].as_str().map(String::from), test: v["test"] == true, prune: v["prune"] == true, ..Default::default() };
     let out = ask(app, verb, a, who).await?;
     // (what a refusal is, as a row: the refused lines of a plan or a status)

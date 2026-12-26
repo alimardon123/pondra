@@ -14,21 +14,21 @@ collector then map to the table by name, and each question below is a plain quer
 
 ```sql
 CREATE TABLE spans (
-  trace_id VARCHAR NOT NULL,
-  span_id VARCHAR NOT NULL,
+  trace_id       VARCHAR NOT NULL,
+  span_id        VARCHAR NOT NULL,
   parent_span_id VARCHAR,
-  name VARCHAR,
-  start_time TIMESTAMPTZ,
-  end_time TIMESTAMPTZ,
-  status VARCHAR,
-  model VARCHAR,
-  input_tokens BIGINT,
-  output_tokens BIGINT,
-  cost DOUBLE,
-  user_id VARCHAR,
-  session_id VARCHAR,
-  attributes MAP(VARCHAR, VARCHAR),
-  events JSON
+  name           VARCHAR,
+  start_time     TIMESTAMPTZ,
+  end_time       TIMESTAMPTZ,
+  status         VARCHAR,
+  model          VARCHAR,
+  input_tokens   BIGINT,
+  output_tokens  BIGINT,
+  cost           DOUBLE,
+  user_id        VARCHAR,
+  session_id     VARCHAR,
+  attributes     MAP(VARCHAR, VARCHAR),
+  events         JSON
 );
 ```
 
@@ -51,15 +51,20 @@ door, as [loading data](/pondra/guides/load-data/) shows, or insert them:
 
 ```sql
 INSERT INTO spans VALUES
-  ('t1', 's1', NULL, 'invoke_agent', '2026-12-01 10:00:00Z', '2026-12-01 10:00:09Z', 'OK',
-   NULL, NULL, NULL, NULL, 'ana', 'c1', MAP {'gen_ai.agent.name': 'helper'}, NULL),
-  ('t1', 's2', 's1', 'chat', '2026-12-01 10:00:00Z', '2026-12-01 10:00:03Z', 'OK',
-   'model-a', 1200, 300, 0.0081, 'ana', 'c1', MAP {}, NULL),
-  ('t1', 's3', 's1', 'execute_tool search', '2026-12-01 10:00:03Z', '2026-12-01 10:00:08Z', 'ERROR',
-   NULL, NULL, NULL, NULL, 'ana', 'c1', MAP {'gen_ai.tool.name': 'search'},
-   '[{"name": "exception", "time": "2026-12-01T10:00:08Z", "attributes": {"exception.message": "timed out"}}]'),
-  ('t1', 's4', 's1', 'chat', '2026-12-01 10:00:08Z', '2026-12-01 10:00:09Z', 'OK',
-   'model-b', 1500, 120, 0.0012, 'ana', 'c1', MAP {}, NULL);
+  ('t1', 's1', NULL, 'invoke_agent', '2026-12-01 10:00:00Z',
+   '2026-12-01 10:00:09Z', 'OK', NULL, NULL, NULL, NULL, 'ana', 'c1',
+   MAP {'gen_ai.agent.name': 'helper'}, NULL),
+  ('t1', 's2', 's1', 'chat', '2026-12-01 10:00:00Z',
+   '2026-12-01 10:00:03Z', 'OK', 'model-a', 1200, 300, 0.0081, 'ana', 'c1',
+   MAP {}, NULL),
+  ('t1', 's3', 's1', 'execute_tool search', '2026-12-01 10:00:03Z',
+   '2026-12-01 10:00:08Z', 'ERROR', NULL, NULL, NULL, NULL, 'ana', 'c1',
+   MAP {'gen_ai.tool.name': 'search'},
+   '[{"name": "exception", "time": "2026-12-01T10:00:08Z", ' ||
+   '"attributes": {"exception.message": "timed out"}}]'),
+  ('t1', 's4', 's1', 'chat', '2026-12-01 10:00:08Z',
+   '2026-12-01 10:00:09Z', 'OK', 'model-b', 1500, 120, 0.0012, 'ana', 'c1',
+   MAP {}, NULL);
 ```
 
 ## Ask the traces
@@ -67,33 +72,51 @@ INSERT INTO spans VALUES
 One run, span by span:
 
 ```sql
+-- Each span of run t1, in the order they began
 SELECT span_id, parent_span_id, name, end_time - start_time AS took, status
-FROM spans WHERE trace_id = 't1' ORDER BY start_time, span_id;
+FROM spans
+WHERE trace_id = 't1'
+ORDER BY start_time, span_id;
 ```
 
 What each model cost, by day:
 
 ```sql
-SELECT date_trunc('day', start_time) AS day, model,
-  sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens, sum(cost) AS cost
-FROM spans WHERE model IS NOT NULL
-GROUP BY ALL ORDER BY day, model;
+-- What each model cost, by day
+SELECT date_trunc('day', start_time) AS day,
+  model,
+  sum(input_tokens) AS input_tokens,
+  sum(output_tokens) AS output_tokens,
+  sum(cost) AS cost
+FROM spans
+WHERE model IS NOT NULL
+GROUP BY ALL
+ORDER BY day, model;
 ```
 
 Which tools fail, and how long they take:
 
 ```sql
-SELECT attributes['gen_ai.tool.name'] AS tool, count(*) AS calls,
-  count(*) FILTER (WHERE status = 'ERROR') AS failed, max(end_time - start_time) AS slowest
-FROM spans WHERE attributes['gen_ai.tool.name'] IS NOT NULL
-GROUP BY ALL ORDER BY failed DESC;
+-- Which tools fail, and how long they take
+SELECT attributes['gen_ai.tool.name'] AS tool,
+  count(*) AS calls,
+  count(*) FILTER (WHERE status = 'ERROR') AS failed,
+  max(end_time - start_time) AS slowest
+FROM spans
+WHERE attributes['gen_ai.tool.name'] IS NOT NULL
+GROUP BY ALL
+ORDER BY failed DESC;
 ```
 
 What went wrong in one conversation, with each error's message:
 
 ```sql
-SELECT trace_id, name, events -> 0 -> 'attributes' ->> 'exception.message' AS message
-FROM spans WHERE session_id = 'c1' AND status = 'ERROR';
+-- What went wrong in one conversation, with each error's message
+SELECT trace_id, name,
+  events -> 0 -> 'attributes' ->> 'exception.message' AS message
+FROM spans
+WHERE session_id = 'c1'
+  AND status = 'ERROR';
 ```
 
 ```text
@@ -113,18 +136,58 @@ the end comes: append each part to a table of its own, and join them in a view. 
 where an update has to find the row it changes and replace it.
 
 ```sql
-CREATE TABLE span_starts (trace_id VARCHAR, span_id VARCHAR, parent_span_id VARCHAR, name VARCHAR,
-  start_time TIMESTAMPTZ, user_id VARCHAR, session_id VARCHAR, attributes MAP(VARCHAR, VARCHAR));
-CREATE TABLE span_ends (trace_id VARCHAR, span_id VARCHAR, end_time TIMESTAMPTZ, status VARCHAR, model VARCHAR,
-  input_tokens BIGINT, output_tokens BIGINT, cost DOUBLE, events JSON);
+-- The start of each span, appended when it starts
+CREATE TABLE span_starts (
+  trace_id       VARCHAR,
+  span_id        VARCHAR,
+  parent_span_id VARCHAR,
+  name           VARCHAR,
+  start_time     TIMESTAMPTZ,
+  user_id        VARCHAR,
+  session_id     VARCHAR,
+  attributes     MAP(VARCHAR, VARCHAR)
+);
+
+-- The end of each span, appended when it ends
+CREATE TABLE span_ends (
+  trace_id      VARCHAR,
+  span_id       VARCHAR,
+  end_time      TIMESTAMPTZ,
+  status        VARCHAR,
+  model         VARCHAR,
+  input_tokens  BIGINT,
+  output_tokens BIGINT,
+  cost          DOUBLE,
+  events        JSON
+);
+
+-- Each span so far: an end not yet appended is UNSET
 CREATE VIEW spans_so_far AS
-  SELECT s.trace_id, s.span_id, s.parent_span_id, s.name, s.start_time, e.end_time,
-    coalesce(e.status, 'UNSET') AS status, e.model, e.input_tokens, e.output_tokens, e.cost,
-    s.user_id, s.session_id, s.attributes, e.events
-  FROM span_starts s LEFT JOIN span_ends e USING (trace_id, span_id);
+SELECT s.trace_id,
+  s.span_id,
+  s.parent_span_id,
+  s.name,
+  s.start_time,
+  e.end_time,
+  coalesce(e.status, 'UNSET') AS status,
+  e.model,
+  e.input_tokens,
+  e.output_tokens,
+  e.cost,
+  s.user_id,
+  s.session_id,
+  s.attributes,
+  e.events
+FROM span_starts s
+LEFT JOIN span_ends e USING (trace_id, span_id);
+
 INSERT INTO span_starts VALUES
   ('t2', 's1', NULL, 'invoke_agent', '2026-12-01 11:00:00Z', 'ana', 'c2', MAP {});
-SELECT span_id, end_time, status FROM spans_so_far WHERE trace_id = 't2';
+
+-- The span has no end yet, so its status is UNSET
+SELECT span_id, end_time, status
+FROM spans_so_far
+WHERE trace_id = 't2';
 ```
 
 A span still running shows no `end_time` and the status `UNSET`:
@@ -137,8 +200,14 @@ s1                 UNSET
 Once its end is appended, the same query shows both:
 
 ```sql
-INSERT INTO span_ends VALUES ('t2', 's1', '2026-12-01 11:00:04Z', 'OK', NULL, NULL, NULL, NULL, NULL);
-SELECT span_id, end_time, status FROM spans_so_far WHERE trace_id = 't2';
+-- Append the end of span s1
+INSERT INTO span_ends VALUES
+  ('t2', 's1', '2026-12-01 11:00:04Z', 'OK', NULL, NULL, NULL, NULL, NULL);
+
+-- The same query now shows the end
+SELECT span_id, end_time, status
+FROM spans_so_far
+WHERE trace_id = 't2';
 ```
 
 ```text

@@ -21,7 +21,13 @@ type Plan = (Arc<dyn ExecutionPlan>, Arc<TaskContext>, usize); // (and about the
 /// What a lake keeps for its flushes (invariant 301): each query's plans over a flush's new rows, kept to run again
 /// (`keep`), by `Key`. A cache on the lake's line (`cache`): at most 512 keys
 /// and `MOST` bytes, the least recently used going first, and the memory watch takes it back as it takes the others.
-pub struct Plans(Mutex<ByteLru<Key, Vec<Plan>>>);
+pub struct Plans(Kept);
+
+/// Plans kept to run again, by `Key`.
+pub(crate) type Kept = Mutex<ByteLru<Key, Vec<Plan>>>;
+
+/// None kept yet, and at most 512 keys and `MOST` bytes ever.
+pub(crate) fn kept() -> Kept { Mutex::new(ByteLru::new(MOST).with_count(512)) }
 
 /// A kept plan's key: its kind, query, partitions and the functions' fingerprint, and its rows' fields, compared field by
 /// field (`query::Form`: a printed field's metadata comes in an order of its own each time).
@@ -35,7 +41,7 @@ impl crate::lake_state::LakeState for Plans {
     const NAME: &'static str = "fresh";
     const ABOUT: &'static str = "the plans of its views' and feeds' queries over a flush's new rows, kept to run again";
     fn make() -> Self {
-        Plans(Mutex::new(ByteLru::new(MOST).with_count(512)))
+        Plans(kept())
     }
     fn cache(self: Arc<Self>) -> Option<Arc<dyn Charged>> {
         Some(self)
@@ -52,19 +58,24 @@ impl Charged for Plans {
 /// plan first (a row-by-row view carries its ids through it; `kind` names what it does). Another
 /// table it reads, or a function that may answer otherwise next time (`now()`), plans it afresh.
 pub async fn run(lake: &Lake, source: &str, s: SchemaRef, rows: &[RecordBatch], sql: &str, kind: &str, prepare: impl FnOnce(LogicalPlan) -> Result<LogicalPlan>) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+    run_in(&lake.state::<Plans>()?.0, lake, source, (s, rows), sql, kind, prepare).await
+}
+
+/// `run`, its plan kept in `plans`.
+pub(crate) async fn run_in(plans: &Kept, lake: &Lake, source: &str, (s, rows): (SchemaRef, &[RecordBatch]), sql: &str, kind: &str, prepare: impl FnOnce(LogicalPlan) -> Result<LogicalPlan>) -> Result<(SchemaRef, Vec<RecordBatch>)> {
     // (the rows are converted only in the columns the plan reads: a value that can't be read in a column nobody reads goes
     // unseen. The rows passed their table's rules before (`rules::fit`), so a query that does read it refuses it, as the table would)
     let parts = if rows.iter().map(|b| b.num_rows()).sum::<usize>() < 1 << 17 { 1 } else { lake.partitions() }; // (a flush's rows: one; a view's filling: every core)
     let functions = lake.cat.scan_raw("f/", "f0").await?; // (a function replaced is planned again)
-    let (plans, key) = (lake.state::<Plans>()?, (format!("{kind}\0{sql}\0{parts}\0{:x}", fingerprint(&functions)), s.fields().clone()));
+    let key = (format!("{kind}\0{sql}\0{parts}\0{:x}", fingerprint(&functions)), s.fields().clone());
     // (a kept plan is taken out while it runs, so two runs at once never share its operators' state, a window's held
     // rows among it: a run that finds none plans afresh. Taken out here, not cloned: the lock is not held while it runs)
-    let taken = plans.0.lock().unwrap().get_mut(&key).and_then(Vec::pop);
+    let taken = plans.lock().unwrap().get_mut(&key).and_then(Vec::pop);
     if let Some((plan, task, bytes)) = taken {
         let renewed = renew(&plan, rows)?;
         let schema = renewed.schema();
         let out = datafusion::physical_plan::collect(renewed, task.clone()).await?;
-        keep(&plans, key, (plan, task, bytes)); // (the plan taken out, not the copy that ran: that one holds these rows; a run that failed keeps none)
+        keep(plans, key, (plan, task, bytes)); // (the plan taken out, not the copy that ran: that one holds these rows; a run that failed keeps none)
         return Ok((schema, out));
     }
     // (planned as the node's own work: a view's, a task's or a feed's rows, which read what its definition reads, whoever
@@ -88,11 +99,12 @@ pub async fn run(lake: &Lake, source: &str, s: SchemaRef, rows: &[RecordBatch], 
     if crate::env::is_set("PONDRA_TRACE_RERUN") {
         eprintln!("fresh: {source}\n{}", datafusion::physical_plan::display::DisplayableExecutionPlan::with_metrics(physical.as_ref()).indent(true));
     }
-    if alone && steady(&plan) {
+    // (a held copy keeps the rows of its first run, which a kept plan would give again: `named_once`)
+    if alone && steady(&plan) && !crate::reuse::holds(&physical) {
         // (kept only now that its run succeeded: the copy kept shares the windows' state with `physical`, which ran)
         let (plan, task) = (renew(&physical, &[])?, kept_task(&task)); // (holding none of these rows, nor its lake)
         let bytes = bytes_of(&plan, &task);
-        keep(&plans, key, (plan, task, bytes));
+        keep(plans, key, (plan, task, bytes));
     }
     Ok((physical.schema(), out))
 }
@@ -100,9 +112,9 @@ pub async fn run(lake: &Lake, source: &str, s: SchemaRef, rows: &[RecordBatch], 
 /// Keeps a plan for the next run of its key, at most 8 a key (writes packed side by side each find one, and plan
 /// nothing), charged what its plans hold. (A plan taken out to run leaves its key's charge as it was until it is kept
 /// again: a moment's count too high, never too low.)
-fn keep(plans: &Plans, key: Key, kept: Plan) {
+fn keep(plans: &Kept, key: Key, kept: Plan) {
     let gone = {
-        let mut plans = plans.0.lock().unwrap();
+        let mut plans = plans.lock().unwrap();
         let mut of_key = plans.pop(&key).unwrap_or_default();
         if of_key.len() < 8 {
             of_key.push(kept);
@@ -159,8 +171,7 @@ fn registered_none(ctx: &SessionContext) -> bool {
 /// as it is made, and a kept plan would keep that time.
 fn steady(plan: &LogicalPlan) -> bool {
     let mut changing = |e: &Expr| matches!(e, Expr::ScalarFunction(f) if f.func.signature().volatility != Volatility::Immutable);
-    // (a `Once` holds the rows of its first run, which a kept plan would give again: `named_once`)
-    !crate::optimize::any_step(plan, &mut |p| crate::optimize::any_expr(p, &mut changing) || crate::named_once::is_once(p))
+    !crate::optimize::any_step(plan, &mut |p| crate::optimize::any_expr(p, &mut changing))
 }
 
 /// `plan` over `rows`: its leaf holding them, every other operator's state reset, as DataFusion
@@ -336,6 +347,25 @@ mod tests {
         let plans = lake.state::<Plans>()?;
         let kept = plans.0.lock().unwrap().iter().flat_map(|(_, p)| p.iter().map(|(plan, _, _)| datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string())).collect::<Vec<_>>();
         assert!(kept.iter().any(|p| p.contains("KeysExec")), "the kept plan has the join's keys filter the grouped rows: {kept:?}");
+        lake.cat.close().await?;
+        drop(lake);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A plan that holds rows for two steps of it (`named_once`) isn't kept: its next run would give the first run's again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_plan_that_holds_rows_is_planned_each_run() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-fresh-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let s: SchemaRef = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)]));
+        let sql = "SELECT max(q.n) AS n FROM (SELECT o.x, (SELECT max(g.value) FROM generate_series(1, 9) g WHERE g.value <= o.x) AS n FROM (SELECT x FROM t LIMIT 5) o) q";
+        for x in [3, 7, 5] {
+            let rows = [RecordBatch::try_new(s.clone(), vec![Arc::new(Int64Array::from(vec![x]))])?];
+            let (_, out) = run(&lake, "t", s.clone(), &rows, sql, "", Ok).await?;
+            assert_eq!(out[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), x);
+        }
+        assert_eq!(lake.state::<Plans>()?.0.lock().unwrap().len(), 0, "no plan is kept");
         lake.cat.close().await?;
         drop(lake);
         let _ = std::fs::remove_dir_all(&dir);
