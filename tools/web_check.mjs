@@ -19,7 +19,7 @@
 // the nodes' CPU (Linux) and the page's wasm memory around it.
 // A module holds one page at a time, so each check frees the page it made before the next makes one. A check that needs a
 // page while another lives has a tab of its own, on the bare page (`/?bare`: the module with no page of its own).
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -1739,7 +1739,7 @@ async function lakeChecks(dir) {
     ['lake read_delta of /none', `SELECT * FROM read_delta('http://127.0.0.1:${web.port}/none')`, { error: true, says: 'no Delta table there' }],
     ['lake read_parquet of a folder', `SELECT * FROM read_parquet('${at}/')`, { status: 501, sqlstate: '0A000' }],
     ['lake a file not there', `SELECT * FROM '${at}/nope.parquet'`, { status: 404, sqlstate: '42P01' }],
-    ['lake read_delta with nothing listening', `SELECT * FROM read_delta('http://127.0.0.1:${nobody}/x')`, { status: 503, sqlstate: '58030' }],
+    ['lake read_delta with nothing listening', `SELECT * FROM read_delta('http://127.0.0.1:${nobody}/x')`, { status: 503, sqlstate: 'HV00N', says: "/_last_checkpoint wasn't reached: " }],
   ];
   for (const [name, text, want] of refusals) {
     const answer = await ask(name, 'POST', '/sql?format=csv', undefined, text);
@@ -2504,6 +2504,14 @@ try {
   }
 } finally {
   await target.close();
+}
+// connect() of the npm package, over this module (tools/connect_check.mjs: a process of its own, as a module holds one page).
+const connected = spawnSync(process.execPath, [join(dirname(fileURLToPath(import.meta.url)), 'connect_check.mjs'), '--pkg', pkg, ...(IN_BROWSER ? ['--browser'] : [])], { encoding: 'utf8' });
+const connects = connected.stdout.split('\n').filter(l => l.startsWith('ok '));
+passed += connects.length;
+if (connected.status !== 0 || !connects.length) {
+  failed.push('connect()');
+  console.error(`${connected.stdout}${connected.stderr}`);
 }
 // A line of the page's budget: the sum of `dir`'s files' first lines (bytes, `_` or `,` between digits allowed, a sign for
 // a cut).

@@ -270,15 +270,13 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                             }
                         }
                     }
-                    Ok(Err(e)) if program.is_some() && first.is_some() => {
-                        // (the program's first start failed: said at once, with no retry, so `pondra serve` with its port taken fails with the error)
-                        return failed_until_closed(&set, format!("{e:#}"), events, first.take(), true).await;
-                    }
-                    Ok(Err(e)) if e.downcast_ref::<crate::format::Newer>().is_some() || crate::memory_lake::torn(&e) => {
+                    // (the first start failed, or no try will open it: a newer lake, a place a move didn't finish. Said at once in every
+                    // form, with no retry: keys a bucket refuses, a name mistyped, a port taken)
+                    Ok(Err(e)) if first.is_some() || e.downcast_ref::<crate::format::Newer>().is_some() || crate::memory_lake::torn(&e) => {
                         let_go(&mut options);
-                        return failed_until_closed(&set, format!("{e:#}"), events, first.take(), program.is_some()).await; // (no try will open it: nor a place a move didn't finish)
+                        return failed_until_closed(&set, crate::codes::words(&e), events, first.take(), program.is_some()).await;
                     }
-                    Ok(Err(e)) => format!("{e:#}"), // (`Node::open` gave back what it took)
+                    Ok(Err(e)) => crate::codes::words(&e), // (`Node::open` gave back what it took)
                     Err(p) => {
                         halt(&held, None);
                         match p.downcast::<Restarting>() {

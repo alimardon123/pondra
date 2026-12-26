@@ -73,10 +73,26 @@ pub async fn run(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'
 /// Postgres door's: 3c-2); the Postgres door's COPY and Flight's EndTransaction call `durably`.
 /// (12-02 audit H4: the Postgres door answered its writes, COMMIT and COPY without it, so two nodes lost could lose one.)
 async fn acked(app: &App, sql: &str, job: Option<&str>) -> Result<()> {
-    if crate::set::durable() && writes(sql) {
-        durably(app, job).await?;
+    if crate::set::durable() {
+        if wrote(app, sql).await {
+            durably(app, job).await?;
+        }
     }
     Ok(())
+}
+
+/// Did `sql`, which ran, write? As `writes` says it of each statement with its clauses read (`WITH … INSERT … SESSIONIZE …` is a write
+/// only then). A part that can't be asked again now fails nothing: its statement is taken for a write, and waited for.
+pub(crate) async fn wrote(app: &App, sql: &str) -> bool {
+    if writes(sql) || crate::extension::no_clauses(&app.lake) {
+        return writes(sql);
+    }
+    for one in routines::split(sql) {
+        if clauses_read(app, &one, None).await.map_or(true, |read| read.is_some_and(|read| writes(&read))) {
+            return true;
+        }
+    }
+    false
 }
 
 /// A write just answered, once every write acknowledged so far is in the bucket, when its session asked for durable acks
@@ -168,12 +184,56 @@ fn ran<'a>(app: &'a App, req: Request, how: How<'a>, who: Who, takes: Takes<'a>,
     Box::pin(ran_body(app, req, how, who, takes, as_sent))
 }
 
+/// `sql`, one statement, with the installed extensions' clauses read into Pondra's SQL (`clauses::read`), for a door that classes a
+/// text before it runs it: None when nothing changed.
+pub(crate) async fn clauses_read(app: &App, sql: &str, by: Option<&crate::auth::Principal>) -> Result<Option<String>> { crate::clauses::read(&app.lake, sql, by).await }
+
+/// The installed extensions' clauses read into Pondra's SQL (`clauses::read`, P1) in the request's text, and in each of its frames
+/// (`views`). True when nothing changed the text: the caller's own.
+async fn read_clauses(app: &App, req: &mut Request, who: &Who, sql_too: bool) -> Result<bool> {
+    let mut own = true;
+    if sql_too {
+        if let Some(sql) = read_text(app, who, &req.sql).await? {
+            (req.sql, own) = (sql, false);
+        }
+    }
+    for view in req.views.values_mut() {
+        if let Some(sql) = read_text(app, who, view).await? {
+            (*view, own) = (sql, false);
+        }
+    }
+    Ok(own)
+}
+
+/// One statement read by the installed clauses, as it is about to run for `who`: its change, if any. One a clause made a write is
+/// refused at a door that only reads (25006), which asked that of the text sent. A refusal goes through `routines::guarded`, so it
+/// is audited and fails the transaction as a refused statement does.
+pub(crate) async fn read_text(app: &App, who: &Who, sql: &str) -> Result<Option<String>> {
+    let read = match clauses_read(app, sql, who.by.as_ref()).await {
+        Ok(Some(read)) if who.scope.reads_only_door() && is_write(&read) => {
+            Err(crate::codes::coded("25006", "this changes data once its clause is read, and it was sent to a door that only reads: send it as a write"))
+        }
+        read => read,
+    };
+    match read {
+        Err(e) => routines::guarded(app, who.by.as_ref(), who.scope.shows_code(), sql, async move { Err(e) }).await,
+        read => read,
+    }
+}
+
 /// `ran`'s body, as its box polls it.
-async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>, as_sent: bool) -> Result<Ran> {
+async fn ran_body(app: &App, mut req: Request, how: How<'_>, who: Who, takes: Takes<'_>, as_sent: bool) -> Result<Ran> {
     if let Some(seg) = how.after {
         let mut hwm = app.lake.hwm.subscribe();
         let _ = tokio::time::timeout(Duration::from_secs(30), async { while app.lake.visible() < seg { hwm.changed().await.ok()?; } Some(()) }).await;
     }
+    // (the clauses of the installed extensions, read into Pondra's SQL before a key lookup, whose table's alias a clause's word could be:
+    // a text the Postgres door read already is not read again)
+    // (known at once where there is none, and boxed where there is: held inline, its future is copied with every statement's)
+    let as_sent = match crate::extension::no_clauses(&app.lake) {
+        true => as_sent,
+        false => Box::pin(read_clauses(app, &mut req, &who, how.read.is_none())).await? && as_sent,
+    };
     if let Some(answer) = point_first(app, &req, &who, takes, how.placed).await? {
         return Ok(Ran::Plain(Some(answer)));
     }
@@ -573,7 +633,7 @@ fn carried(one: &str) -> Option<Vec<Carried>> {
     static DECLARE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?is)^declare\s+(?:"[^"]+"|\w+)\s+(?:\w+\s+)*?cursor\s+(?:with(?:out)?\s+hold\s+)?for\s+"#).expect("a regex"));
     static PREPARE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?is)^prepare\s+(?:"[^"]+"|\w+)\s*(?:\([^)]*\))?\s*as\s+"#).expect("a regex"));
     static COPY: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)^copy\s*\(").expect("a regex"));
-    static VALUE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)^(?:\$|set\s+\$|set\s+variable\s+\$?|declare\s+(?:parameter\s+)?\$)[a-z_]\w*\b[^=;]*?(?::=|=|\bto\b|\bdefault\b)\s*").expect("a regex"));
+    static VALUE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)^(?:\$|set\s+\$|set\s+variable\s+\$?|declare\s+(?:parameter\s+)?\$)[^\W\d]\w*\b[^=;]*?(?::=|=|\bto\b|\bdefault\b)\s*").expect("a regex"));
     let s = crate::text::first_word(one);
     let lead = one.len() - s.len();
     let end = one.trim_end().trim_end_matches(';').trim_end().len();
@@ -691,7 +751,26 @@ pub(crate) fn plain_statement(one: &str) -> bool {
 /// nothing (`txn::may_lock`: a lock is the leader's to give), or an export (`COPY … TO`)? Then its process opens a guest
 /// that reads (`node::Guest::Reads`), and claims nothing; anything else may write. The sim's guest asks the same (`sim::cluster::Cluster::guest`).
 pub(crate) fn reads_only(sql: &str) -> bool {
-    single_statement(sql).is_some_and(|one| plain_statement(&one) && !crate::txn::may_lock(&one)) || matches!(crate::write::parse(sql), Some(crate::write::Stmt::CopyTo(..)))
+    single_statement(sql).is_some_and(|one| plain_statement(&one) && !crate::txn::may_lock(&one) && !unread_write(&one)) || matches!(crate::write::parse(sql), Some(crate::write::Stmt::CopyTo(..)))
+}
+
+/// May `one` be a write that only an installed extension's clause makes readable (`clauses.rs`)? Asked with no lake open yet, so by
+/// its words: a text the parser refuses that begins as no query does, or a WITH that says a write. (One that is only a mistake
+/// opens a guest that writes, and is refused there.)
+fn unread_write(one: &str) -> bool { !crate::text::first_word(one).is_empty() && !begins_a_query(one) && crate::parsed::refuses(one) }
+
+/// Does `one` begin as a query does, by its words alone? A WITH or an EXPLAIN does when it says no write.
+pub(crate) fn begins_a_query(one: &str) -> bool {
+    // (a loop, not a call per '(': a text of ten thousand of them would take as many frames)
+    let mut one = crate::text::first_word(one);
+    while let Some(inner) = one.strip_prefix('(') {
+        one = crate::text::first_word(inner);
+    }
+    match crate::text::head(one).as_str() {
+        "select" | "values" | "from" | "table" | "show" | "describe" | "summarize" => true,
+        "with" | "explain" => !["insert", "update", "delete", "merge"].iter().any(|w| crate::text::mentions(one, w)),
+        _ => false,
+    }
 }
 
 /// What a program's guest is for, by the text it is given (`pondra sql`'s, and the sim's guest).
@@ -845,7 +924,7 @@ async fn read_point(lake: &crate::store::Lake, table: &str) -> Result<Option<u64
 
 /// A key lookup sent as SQL (`serve::Point`), answered ahead of the front, a plan and a script: its parameters bound from
 /// the request (a prepared point plan, worked out once for its text whatever values it is sent with), audited as sent.
-/// Only where nothing the front writes in could change what it reads, and its door takes JSON or the Postgres door's rows (`takes_point`): no search path of the
+/// Only where nothing the front writes in could change what it reads, for a door's answer (`takes_point`): no search path of the
 /// session's (`path.rs`) unless its door placed the text's names by it, or found none, already (`How::placed`: the Postgres door's, Q4), no temporary table, no client's tables or frames, no transaction (in one: `point_in_txn`, inside the transaction's guard). A text the front makes a lookup still is one, after it (`query`). L2's numbers, 12-02: a lookup sent with
 /// its key as a parameter took the script's path (2.9 ms to 5.6 at p50, 16 while writes landed), one sent as a literal
 /// the front's (3.4 ms where `/lookup` took 2.9).
@@ -857,24 +936,21 @@ async fn point_first(app: &App, req: &Request, who: &Who, takes: Takes<'_>, plac
     let Some(l) = lookup(&app.lake, sent, &req.params, &who.scope).await? else { return Ok(None) };
     crate::query::mark("a key lookup");
     let Some(row) = audit::statement(app, who.by.as_ref(), sent, l.rows(&app.lake)).await? else { return Ok(None) };
-    Ok(Some(pointed(app, takes, row, "a key lookup")?))
-}
-
-/// A key lookup's row as `takes` takes an answer (phase 0): written as JSON, or for the Postgres door (`KeptRows`) the
-/// row, which the door types as it types any query's (`pg_types::typed`, by the statement's columns).
-fn point_answer(takes: Takes<'_>, row: RecordBatch) -> Result<crate::answer::Answer> {
-    Ok(match takes {
-        Takes::KeptRows => crate::answer::Answer::rows(vec![row]),
-        _ => crate::answer::Answer::written(Some("json"), empty(), crate::answer::json([&row])?.into()),
-    })
+    Ok(Some(pointed(app, &crate::front::Expanded::of_text(sent.to_string()), &who.scope, takes, row, "a key lookup").await?))
 }
 
 /// A key lookup's row, answered (phase 0): noted as the plan chosen (`why`), counted as the foreground the pacer watches
-/// (`pace::slice`), as `takes` takes it (`point_answer`). `point_first`, `point_in_txn` and `query` answer one so.
-fn pointed(app: &App, takes: Takes<'_>, row: RecordBatch, why: &'static str) -> Result<crate::answer::Answer> {
+/// (`pace::slice`), as `takes` takes a query's answer (`written`; the Postgres door's, `KeptRows`, as rows, which it types itself),
+/// its columns' types marked where the header names them. `front`: its statement. `point_first`, `point_in_txn` and `query` answer
+/// one so.
+async fn pointed(app: &App, front: &crate::front::Expanded, scope: &crate::rights::Scope, takes: Takes<'_>, row: RecordBatch, why: &'static str) -> Result<crate::answer::Answer> {
     crate::chosen::note(|| why.into());
     crate::metrics::add(&app.lake.node.metrics.begun, 1);
-    point_answer(takes, row)
+    let rows = match takes.names_types() {
+        true => Box::pin(stamp(app, front, scope, vec![row])).await, // (boxed, so a lookup's future stays small)
+        false => vec![row],
+    };
+    Ok(written(rows, takes, &app.lake, scope)?.1)
 }
 
 /// Might `sent` be a key lookup in a transaction (`point_in_txn`)? Its words only, before any future is made: a SELECT
@@ -896,7 +972,7 @@ async fn point_in_txn(app: &App, sent: &str, params: &HashMap<String, serde_json
     // each of the guard's layers holds the future it takes: inline, it made `one_statement`'s future 14 KB, not 7)
     let read = routines::guarded(app, who.by.as_ref(), who.scope.shows_code(), sent, Box::pin(async {
         match l.rows(&app.lake).await? {
-            Some(row) => Ok(Some(pointed(app, takes, row, "a key lookup")?)),
+            Some(row) => Ok(Some(pointed(app, &crate::front::Expanded::of_text(sent.to_string()), &who.scope, takes, row, "a key lookup").await?)),
             // (its row changed since the snapshot: planned as the plain path plans it; boxed, as rare and large)
             None => Box::pin(async {
                 let sent = &routines::bind_given(sent, params)?;
@@ -1087,6 +1163,10 @@ pub async fn describe(app: &App, sql: &str, given: Option<&HashMap<String, serde
 
 async fn describe_in(app: &App, sql: &str, given: Option<&HashMap<String, serde_json::Value>>, scope: &crate::rights::Scope) -> Result<Described> {
     let read = as_pondra(sql, scope)?;
+    let read = match crate::clauses::read(&app.lake, &read, None).await? {
+        Some(clauses) => Cow::Owned(clauses), // (a clause read into Pondra's SQL: the columns are its statement's, as its run has them)
+        None => read,
+    };
     let read = match given {
         None => read,
         Some(given) => Cow::Owned(routines::bind(&read, &crate::vars::values(given))?),
@@ -1223,7 +1303,7 @@ async fn query_bound(app: &App, front: &crate::front::Expanded, params: &crate::
     if takes.takes_point() && !crate::temp::mentioned(one) {
         if let Some(l) = lookup(&app.lake, one, &HashMap::new(), scope).await? {
             if let Some(row) = l.rows(&app.lake).await? {
-                return Ok(Some(pointed(app, takes, row, "a key lookup, as the front wrote it")?)); // a key lookup: no planning (phase 0)
+                return Ok(Some(pointed(app, front, scope, takes, row, "a key lookup, as the front wrote it").await?)); // a key lookup: no planning (phase 0)
             }
         }
     }
@@ -1972,6 +2052,15 @@ async fn sql_as(app: App, p: SqlParams, role: crate::auth::Role, by: crate::auth
 pub(crate) async fn one_read(app: &App, mut req: Request, scope: &crate::rights::Scope) -> Result<String> {
     in_its_language(spoken(scope), &mut req)?; // (the session's, as `run`)
     anyhow::ensure!(req.tables.is_empty(), crate::codes::coded("0A000", "a live query reads the lake: rows sent with it would never change"));
+    // (the installed extensions' clauses, in the text and the frames, read into Pondra's SQL: `clauses::read`)
+    if let Some(sql) = crate::clauses::read(&app.lake, &req.sql, None).await? {
+        req.sql = sql;
+    }
+    for view in req.views.values_mut() {
+        if let Some(sql) = crate::clauses::read(&app.lake, view, None).await? {
+            *view = sql;
+        }
+    }
     let sql = routines::prepare(&app.lake, &req.sql, &req.params, &req.views, scope).await?;
     anyhow::ensure!(routines::split(&sql).len() == 1 && crate::write::parse(&sql).is_none(), crate::codes::coded("0A000", "a live query is one query: send one SELECT"));
     Ok(sql)
@@ -2006,7 +2095,9 @@ pub(crate) async fn shared_json(app: &App, sql: &str, scope: &crate::rights::Sco
 /// is set lower, so it goes in pieces? (Written whole it would only wait for its last byte before its first: a 6 MB answer
 /// over Flight took 17% longer.)
 pub(crate) fn big(batches: &[RecordBatch]) -> bool {
-    crate::query::answer_bytes(batches) > crate::app::Results::BIGGEST.min(crate::query::stream_bytes())
+    let most = crate::app::Results::BIGGEST.min(crate::query::stream_bytes());
+    // (a few rows cut from a large block hold on to all of it, and are few still: a key lookup's one row)
+    crate::query::answer_bytes(batches) > most && batches.iter().map(crate::answer::size).sum::<usize>() > most
 }
 
 #[cfg(test)]
@@ -2364,5 +2455,23 @@ mod tests {
         for sql in ["WITH m AS (DELETE FROM t RETURNING *) SELECT * FROM m", "SELECT updated FROM t", "insertion", ""] {
             assert!(!super::writes_rows(sql), "{sql}");
         }
+    }
+
+    /// A statement with a clause that only an installed extension reads is classed by its words before it is read (no lake is open
+    /// here): `WITH … INSERT … SESSIONIZE` and `CREATE VIEW … SESSIONIZE` don't read and may write (`Guest::Writes`), a SELECT with
+    /// the clause reads, and the statements the other tests name keep their classes.
+    #[test]
+    fn a_clause_s_statement_is_classed_by_its_words_before_it_is_read() {
+        use crate::lifecycle::Guest;
+        for sql in ["WITH s AS (SELECT user, ts FROM t) INSERT INTO out SELECT user FROM s SESSIONIZE BY user GAP '30 minutes'", "CREATE VIEW v AS SELECT user FROM t SESSIONIZE BY user GAP '30 minutes'"] {
+            assert!(!super::reads_only(sql), "{sql}: taken for a read before it is read: `acked` and the doors ask of the text read");
+            assert_eq!(super::guest_for(sql), Guest::Writes, "{sql}");
+            assert!(super::leads_first(sql), "a write that may land leads first: {sql}");
+        }
+        let read = "SELECT user FROM t SESSIONIZE BY user GAP '30 minutes'";
+        assert!(super::reads_only(read) && !super::is_write(read), "{read}");
+        assert_eq!(super::guest_for(read), Guest::Reads);
+        assert_eq!(super::guest_for("INSERT INTO t VALUES (1)"), Guest::WritesOnce, "a write of rows, as before");
+        assert_eq!(super::guest_for("SELECT 1"), Guest::Reads, "a plain query, as before");
     }
 }
