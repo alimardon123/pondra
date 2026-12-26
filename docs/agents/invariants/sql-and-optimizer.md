@@ -466,3 +466,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `WITH RECURSIVE … UNION` keeps the rows whose numbers go up: with entries of half a hash, a row that shared one was numbered
    after its batch, and the rows between were lost. An entry holds the whole hash, or what its equality is decided by.
    `cargo test -p datafusion-physical-plan --lib groups_are_numbered_in_the_order_they_are_met`
+661. **A table read a second time for its keys has those the join meets** (`GroupOnlyJoined`, `optimize.rs`: a filtered table's keys
+   cut a grouping before its join). Its filter gives the same rows each time (`random() < 0.5` is another draw), and the keys
+   match as the join's do: under `IS NOT DISTINCT FROM` a NULL key's group is kept.
+   `cargo test --release --lib a_few_keys_cut_a_big_table_before_its_join`, and `tests/forms/distinct_from.slt`
