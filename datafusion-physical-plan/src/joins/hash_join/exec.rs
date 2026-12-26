@@ -2405,8 +2405,11 @@ async fn collect_left_input(
         BooleanBufferBuilder::new(0)
     };
 
-    let unmatchable = matchable_join_keys(&left_values, null_equality)
-        .map_or(0, |valid| valid.null_count());
+    let unvisited = match with_visited_indices_bitmap {
+        true => matchable_join_keys(&left_values, null_equality)
+            .map_or(num_rows, |valid| num_rows - valid.null_count()),
+        false => 0,
+    };
 
     let map = Arc::new(join_hash_map);
 
@@ -2445,7 +2448,7 @@ async fn collect_left_input(
         batch,
         values: left_values,
         visited_indices_bitmap: Mutex::new(visited_indices_bitmap),
-        unvisited: AtomicUsize::new(num_rows - unmatchable),
+        unvisited: AtomicUsize::new(unvisited),
         probe_threads_counter: AtomicUsize::new(probe_threads_count),
         _reservation: reservation,
         bounds,
@@ -6284,6 +6287,36 @@ mod tests {
         // wait_complete() should return immediately
         dynamic_filter.wait_complete().await;
 
+        Ok(())
+    }
+
+    /// One build side is every partition's, so its filter waits for none of them: a sibling
+    /// may be dropped before it is polled, by a join above that needs no more rows.
+    #[tokio::test]
+    async fn a_dropped_partition_holds_up_no_other() -> Result<()> {
+        let rows = |b: &Vec<i32>| build_table_i32(("a", b), ("b", b), ("c", b));
+        let (left, one, other) = (rows(&vec![1, 2]), rows(&vec![1]), rows(&vec![2]));
+        let schema = left.schema();
+        let left = TestMemoryExec::try_new_exec(&[vec![left]], schema.clone(), None)?;
+        let right =
+            TestMemoryExec::try_new_exec(&[vec![one], vec![other]], schema.clone(), None)?;
+        let on = vec![(
+            Arc::new(Column::new_with_schema("b", &schema)?) as _,
+            Arc::new(Column::new_with_schema("b", &schema)?) as _,
+        )];
+        let (join, filter) =
+            hash_join_with_dynamic_filter(left, right, on, JoinType::Inner)?;
+
+        let task_ctx = Arc::new(TaskContext::default());
+        let never_polled = join.execute(1, Arc::clone(&task_ctx))?;
+        let polled = tokio::spawn(common::collect(join.execute(0, task_ctx)?));
+        drop(never_polled);
+        let batches = tokio::time::timeout(std::time::Duration::from_secs(10), polled)
+            .await
+            .expect("the partition waits for its dropped sibling")
+            .expect("the task ends")?;
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+        filter.wait_complete().await;
         Ok(())
     }
 
