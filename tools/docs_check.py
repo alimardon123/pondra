@@ -348,6 +348,11 @@ def alone(out):
     return "\n".join(line[1:-1] for line in lines[3:-1]) if re.fullmatch(r"\+-+\+", lines[0]) else out
 
 
+# Where a plan reads its rows from: the log while they are new, a Parquet file once the node has written them to one,
+# which it does by its own clock
+SCANS = re.compile(r"(DataSourceExec: )(?:partitions=\d+, partition_sizes=\[[\d, ]*\]|file_groups=.*?file_type=parquet)")
+
+
 def differs(shown, out):
     """What a page shows and what its example answered, where they aren't the same: a diff, or None. The last table
     is looked at where a page shows one for each statement, since a script answers with its last."""
@@ -360,6 +365,9 @@ def differs(shown, out):
     plain = lambda t: re.sub(r"[+|]|--+|(?m:^\s*-\s*$)|\bNULL\b|\bnull\b|\s", "", t)  # (a client's rules and spaces, and how it shows a NULL)
     if re.fullmatch(".*?".join(re.escape(part) for part in plain(want).split("…")), plain(got), re.S):
         return None
+    here = [SCANS.sub(r"\1#", t) for t in (shown, out)]
+    if here != [shown, out]:
+        return differs(*here)
     return "\n".join(list(difflib.unified_diff(want.split("\n"), got.split("\n"), "the page shows", "it answers", lineterm="", n=0))[:40])
 
 
