@@ -86,7 +86,7 @@ const LAST_WORDS = "\nx-pondra-error: ";
 function told(r) {
   const reader = r.body.getReader();
   const ends = []; // (its last pieces, 64 KB of them at least)
-  let held = 0;
+  let held = 0, failed;
   const body = new ReadableStream({
     async pull(to) {
       const { value, done } = await reader.read();
@@ -101,13 +101,17 @@ function told(r) {
         const text = new TextDecoder().decode(await new Blob(ends).arrayBuffer()), at = text.lastIndexOf(LAST_WORDS);
         let said;
         try { said = at >= 0 && JSON.parse(text.slice(at + LAST_WORDS.length)); } catch {}
-        if (said) throw Object.assign(new Error(`${said.status}: ${said.error}`), { sqlstate: said.sqlstate, status: said.status });
+        if (said) throw failed = Object.assign(new Error(`${said.status}: ${said.error}`), { sqlstate: said.sqlstate, status: said.status });
       }
       to.close();
     },
     cancel: (why) => reader.cancel(why),
   });
-  return new Response(body, { status: r.status, headers: r.headers });
+  const answer = new Response(body, { status: r.status, headers: r.headers });
+  for (const whole of ["arrayBuffer", "blob", "json", "text"]) {
+    answer[whole] = () => Response.prototype[whole].call(answer).catch((e) => { throw failed ?? e; }); // (Chromium says "Failed to fetch" of any body that fails)
+  }
+  return answer;
 }
 
 /** A call's arguments, `[how it is named, value]` each, and as the parameters `$p0`, `$p1`…: a last plain object is

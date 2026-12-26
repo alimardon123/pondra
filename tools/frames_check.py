@@ -794,8 +794,13 @@ def streams(con):
             return read() and None
         except pondra.PondraError as e:
             return e.sqlstate, "Divide by zero" in str(e)
-    for name, read in {"rows": late.rows, "a table": late.to_arrow, "batches": lambda: late.to_arrow_reader().read_all()}.items():
+    for name, read in {"rows": late.rows, "a table": late.to_arrow}.items():
         checks[f"a query that fails after its first rows says why: {name}"] = why(read) == ("22012", True)
+    try:
+        said = late.to_arrow_reader().read_all() and ""
+    except OSError as e:  # (a stream of Arrow data tells an error by its text alone)
+        said = str(e)
+    checks["a query that fails after its first rows says why: a reader"] = "Divide by zero" in said
     here = pondra.connect(":memory:")
     fails = "SELECT 10 / (990000 - i) AS q FROM generate_series(1, 1000000) g(i)"
     for form in ("json", "csv", "arrow"):
