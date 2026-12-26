@@ -928,10 +928,13 @@ ORDER BY id;
 | Drop | `DROP INDEX [IF EXISTS] name [, …]` |
 
 An index is an object like a table's others: listed in `pondra.objects` and `pg_indexes`, shown by
-`SHOW CREATE INDEX`, described by `COMMENT ON INDEX`. Nothing is built for it, and a notice says so:
-every file keeps its columns' ranges, which a filter skips files and row groups by, and
-`CLUSTER BY` orders a table's rows to keep those ranges narrow. So a schema copied from Postgres,
-an ORM's migrations or dbt's indexes run as they are. An index is in its table's schema, shares
+`SHOW CREATE INDEX`, described by `COMMENT ON INDEX`. Each data file written while it exists carries
+what it builds, and a notice says what that is: a Bloom filter for a plain column of text, whole numbers
+or decimals, so `c = …` skips row groups; a column whose ranges already serve (dates, times, floats,
+booleans), an expression, JSON and the other methods build nothing, and the notice names the reason.
+Files written before an index, or with none, are read as they were. A filter takes about two
+bytes a distinct value, so index ids and names that lie anywhere in the table, not a column its
+rows are ordered by. So a schema copied from Postgres, an ORM's migrations or dbt's indexes run as they are. An index is in its table's schema, shares
 names with tables, views and sequences, follows a renamed table or column, and goes with its table
 or a column it names. Left without a name it is called `{table}_{columns}_idx`. Vector and text
 indexes (`USING hnsw`, `ivfflat`, `bm25`) are refused by name. `CREATE UNIQUE INDEX [IF NOT EXISTS]
@@ -1615,7 +1618,7 @@ SELECT taxed(100) AS t;
 | A session's own | `CREATE [OR REPLACE] TEMPORARY SECRET [IF NOT EXISTS] name (…)`, or `CREATE [OR REPLACE] TEMP SECRET`: in the node's memory for this session only, used before the lake's |
 | Drop a secret | `DROP [PERSISTENT \| TEMPORARY] SECRET [IF EXISTS] name [PURGE]`: kept sealed for 7 days for `UNDROP SECRET name`; `PURGE` keeps nothing and lets go of the copies earlier drops of the name kept, for a key that leaked |
 | Install an extension | `[FORCE] INSTALL name FROM 'path or URL' [VERSION 'v'] [WITH (network = 'host, …', secrets = 'name, …', files = 'place, …')]`: a WebAssembly component, kept in the lake by its SHA-256; `VERSION` must be the one the file says; `network` grants the hosts its requests reach, `secrets` the lake's secrets it reads, `files` the places it reads files from |
-| List and drop extensions | `SHOW EXTENSIONS [LIKE 'pattern']` (or `SELECT * FROM extensions()`), `UNINSTALL [IF EXISTS] name` |
+| List and drop extensions | `SHOW EXTENSIONS [LIKE 'pattern']` (or `SELECT * FROM extensions()`), `UNINSTALL [IF EXISTS] name [CASCADE \| RESTRICT]`: refused while another extension requires it or objects of its kinds remain, unless `CASCADE`, which takes those too |
 | Postgres's built-in extensions | `CREATE EXTENSION [IF NOT EXISTS] name`, `DROP EXTENSION [IF EXISTS] name`, `ALTER EXTENSION name UPDATE`, `COMMENT ON EXTENSION name IS …` of `plpgsql`, `pgcrypto`, `uuid-ossp` or `vector`: a notice, with nothing to install, as their functions are built in. `CREATE EXTENSION` of another name is refused (`0A000`) with the `INSTALL` to write, and a `DROP` or an `ALTER` of one is too (`42704`) |
 
 `COPY table TO …` is short for `COPY (SELECT * FROM table) TO …`. A URL needs a secret whose `SCOPE`
@@ -2054,7 +2057,7 @@ Every statement this build takes, with what it does and the extension that adds 
 | `CREATE EXTERNAL TABLE` | a stored view of files (DataFusion's words) | core |
 | `CREATE FUNCTION` | a function: SQL, or Python (LANGUAGE python) | core |
 | `CREATE IDENTITY PROVIDER` | an identity provider whose tokens sign users in (ADR-062) | sso |
-| `CREATE INDEX` | an index, kept as it is written (nothing is built for it) | core |
+| `CREATE INDEX` | an index, kept as it is written; each file written from then on carries what it builds (a Bloom filter for a column) | core |
 | `CREATE OR ALTER …` | a table made or altered to the columns given, a view made anew | core |
 | `CREATE OR REPLACE EXTERNAL TABLE` | a stored view of files, in place of one of its name | core |
 | `CREATE OR REPLACE FUNCTION` | a function, in place of one of its name | core |
@@ -2158,7 +2161,7 @@ follow this table, as the node lists them.
 | `UNIQUE NULLS NOT DISTINCT` | refused (`0A000`): a `UNIQUE` column holds any number of `NULL`s; write plain `UNIQUE` |
 | `DEFERRABLE` on a `UNIQUE`, a `PRIMARY KEY` or a key said `NOT ENFORCED`; a column list after `ON DELETE SET NULL` or `SET DEFAULT` (`ON DELETE SET NULL (a)`) or after `ON UPDATE` `SET NULL` or `SET DEFAULT` | refused (`0A000`), by name: leave it out. Only a `FOREIGN KEY` that Pondra enforces can wait for `COMMIT`, and a key's action sets every column of the key |
 | another engine's commit into a table with a `UNIQUE` | refused, by name: its files are not checked on the leader, as every other door's rows are |
-| `CREATE UNIQUE INDEX` on an expression, or with `WHERE` or `INCLUDE`; `CREATE INDEX … USING hnsw \| ivfflat \| bm25` | refused by name ([Indexes](#indexes): a unique index on columns is a `UNIQUE` constraint; any other index is kept, nothing is built) |
+| `CREATE UNIQUE INDEX` on an expression, or with `WHERE` or `INCLUDE`; `CREATE INDEX … USING hnsw \| ivfflat \| bm25` | refused by name ([Indexes](#indexes): a unique index on columns is a `UNIQUE` constraint; any other index is kept, and builds what its columns allow) |
 | `SAVEPOINT` or `RELEASE` outside a transaction | refused (`25P01`): `SAVEPOINT can only be used in transaction blocks` |
 | `ROLLBACK TO` an unknown savepoint | refused (`3B001`) and the transaction fails until its `ROLLBACK` |
 | `SERIALIZABLE`, in `BEGIN`, `SET TRANSACTION` or a session's default | refused (`0A000`): REPEATABLE READ is snapshot isolation, which allows write skew |
