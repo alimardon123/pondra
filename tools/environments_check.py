@@ -215,6 +215,8 @@ def environments_check(bin, work, port, root):
     q("INSERT INTO kv VALUES (1, 'a'), (2, 'b'), (3, 'c')")
     q("CREATE TABLE ledger (id BIGINT, amount BIGINT, CONSTRAINT balanced EXPECT (sum(amount) >= 0))")  # (a whole-table rule)
     q("INSERT INTO ledger VALUES (1, 10), (2, -4)")
+    q("CREATE TABLE never (id BIGINT, amount DOUBLE)")  # (no key, and prod never changes a row of it)
+    q("INSERT INTO never VALUES (1, 10), (2, 20), (3, 30)")
     q("CREATE MATERIALIZED VIEW outgo (CONSTRAINT bounded EXPECT (sum(amount) >= -50)) AS SELECT id, amount FROM ledger WHERE amount < 0")  # (a view's)
     q("CREATE MATERIALIZED VIEW sales.totals AS SELECT id % 2 AS odd, count(*) AS n, sum(amount) AS s FROM sales.orders GROUP BY id % 2")
     prod.post("/tier")
@@ -343,6 +345,17 @@ def environments_check(bin, work, port, root):
     kv = "SELECT _row_id, _version, id, v FROM kv ORDER BY id"
     totals_sql = "SELECT odd, n, s FROM sales.totals ORDER BY odd"
     dev.q("CREATE MATERIALIZED VIEW sales.mine AS SELECT id, amount FROM sales.orders WHERE amount > 100")
+    # (a table prod never changed a row of: what dev updated and deleted in it comes back as prod has it, and dev changes it again)
+    never, never_rows = "SELECT id, amount FROM never ORDER BY id", [(1, 10.0), (2, 20.0), (3, 30.0)]
+    dev.q("UPDATE never SET amount = 25 WHERE id = 2")
+    dev.q("DELETE FROM never WHERE id = 3")
+    dev.post("/tier")
+    changed = rows(dev, never)
+    dev.q("ALTER DATABASE dev REFRESH never")
+    back = rows(dev, never)
+    dev.q("UPDATE never SET amount = 26 WHERE id = 2")
+    checks["REFRESH of a table prod never changed a row of: every row as prod has it, and dev may change them again"] = \
+        changed == [(1, 10.0), (2, 25.0)] and back == never_rows and rows(dev, never) == [(1, 10.0), (2, 26.0), (3, 30.0)] and rows(prod, never) == never_rows
     checks["REFRESH refused while dev has a view of the table prod doesn't, saying what to do"] = \
         "sales.mine" in refused(prod, "ALTER DATABASE dev REFRESH sales.orders")
     dev.q("DROP MATERIALIZED VIEW sales.mine")
