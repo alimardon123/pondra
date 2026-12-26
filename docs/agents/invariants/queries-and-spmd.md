@@ -142,7 +142,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    literal or a parameter); Postgres answers it before anything else in `pg::run`, its `Describe`
    and parameter types from it too; in a transaction `statement::lookup` (phase 0, every door); a one-key UPDATE or DELETE of a
    keyed table, or one of a few keys, is `txn::point_change`, in a transaction or not, for a writer who may read the whole table; a
-   `FOR UPDATE` of one key's row is `txn::locked_key`. One reader names the key for all of them, `serve::asked_of`, with what else the
+   `FOR UPDATE` of one key's row is `txn::locked_key`. One reader names the key for all of them, `serve::point_asked`, with what else the
    WHERE asks of its row (`deleted_at IS NULL`, `version = 3`, `stock >= 1`: each is held against the row found), so a spelling it takes (`"t"."id" = 5`, `id IN (5)`, `$1::INTEGER`, `1=1`) is taken by a
    read and a write alike: a statement a Python, Ruby, Java or TypeScript library sends must stay among them
    (`one_keys_row_is_found_unplanned_however_its_table_is_named`). A read of several keys (`id IN (1, 2)`, `id = ANY($1)`) is one
@@ -368,13 +368,22 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `WHERE customer = 77`, with an ORDER BY of stored columns and a page, or its `count(*)`, is looked up in the held columns
    with no plan. A row counts only when no newer part of the table (a newer file, the log, a later row of the log) holds its
    key, whether that newer row meets the condition or not: a row moved to another customer, deleted or written again is gone from
-   the old one's. What isn't sure is a plan's: files that took rows, or let them go, after the commit it reads as of, a column not held, a row filter, a cap on rows, a transaction that wrote the table
-   or reads a snapshot of its own, a session that sorts NULLs its way. A remembered answer comes first, so the same statement again costs
-   what it did. Its columns are headed as a plan's are, `COUNT(*)` and `1` by their own text (`an_answer_with_no_plan_is_headed_as_it_was_written`).
+   the old one's. A transaction that wrote the table reads its own rows with them (585). What isn't sure is a plan's: files that took
+   rows, or let them go, after the commit it reads as of, a column not held, a row filter, a cap on rows, a transaction that altered the
+   table or reads a snapshot of its own, a session that sorts NULLs its way. A remembered answer comes first, so the same statement again
+   costs what it did. Its columns are headed as a plan's are, `COUNT(*)` and `1` by their own text (`an_answer_with_no_plan_is_headed_as_it_was_written`).
    `a_point_by_another_column_answers_what_the_plan_answers`, `tests/forms/by_column.slt`.
 584. **A join by key answers as of one commit** (`serve::joined`, ADR-122): a row found by its key, a list of keys or a parent, with
-   the row each JOIN or LEFT JOIN finds by the joined table's whole key, is looked up a table at a time with no plan, each table as
-   it is by then. So the catalog's version is read before the plan is taken, and the answer counts only where none of its tables
+   the row each JOIN, LEFT JOIN or table after a comma finds by its whole key, is looked up a table at a time with no plan, each
+   table as it is by then. So the catalog's version is read before the plan is taken, and the answer counts only where none of its tables
    changed since (`Catalog::seen`, `Catalog::still`); else it is looked up once more, then planned. It counts on 575: a commit's
    rows are readable before the version says it is there.
-   `a_join_by_key_reads_its_tables_as_of_one_commit`, `a_join_by_key_answers_what_the_plan_answers`, `tests/forms/join_by_key.slt`.
+   `a_join_by_key_reads_its_tables_as_of_one_commit`, `a_join_by_key_answers_what_the_plan_answers`, `tests/forms/join_by_key.slt`,
+   `tests/forms/comma_joins.slt`.
+585. **A change by another column changes the rows the planned one would, each to the same** (`txn::keys_met`, ADR-124): the rows an
+   UPDATE or a DELETE names by another column than the key, or by a part of it, are looked for as 567's are, as of the read point, and with
+   them the transaction's own that meet the WHERE; then each key's row is read as it is by then and held against the WHERE again, as a
+   change by key's is (187). Rows a later commit put straight into files, or took out of them, are the plan's to tell apart. A read
+   by another column in a transaction that wrote the table is the lake's rows less every key the transaction changed, and its own that meet
+   the WHERE (`txn::met_here`). `a_change_by_another_column_changes_what_the_planned_one_does`,
+   `a_point_by_another_column_is_the_plans_for_a_capped_filtered_or_changing_reader`, `tests/forms/change_by_column.slt`.

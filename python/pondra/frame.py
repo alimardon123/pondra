@@ -1036,10 +1036,12 @@ class Frame:
         return self._con.table(name)
 
     def write_table(self, name, mode="create"):
-        """Its rows into a table: `create` (CREATE TABLE … AS), `append` (INSERT), `overwrite` (a new table in its place, in
-        one commit: CREATE OR REPLACE TABLE … AS, so a query that fails leaves the old table as it was)."""
+        """Its rows into a table: `create` (CREATE TABLE … AS), `append` (INSERT: each column into the table's of its
+        name, whatever order the frame has them in, a column left out taking its default), `overwrite` (a new table in
+        its place, in one commit: CREATE OR REPLACE TABLE … AS, so a query that fails leaves the old table as it was)."""
         t = _table_name(name)
-        body = {"create": f"CREATE TABLE {t} AS {self.sql}", "append": f"INSERT INTO {t} {self.sql}",
+        into = f"{t} ({', '.join(map(_quote, self.columns))})" if mode == "append" else t
+        body = {"create": f"CREATE TABLE {t} AS {self.sql}", "append": f"INSERT INTO {into} {self.sql}",
                 "overwrite": f"CREATE OR REPLACE TABLE {t} AS {self.sql}"}[mode]
         return self._con._run(body, self._params, self._sent)
 

@@ -717,7 +717,7 @@ mod passes {
                 (Phase::Text, "friendly.text"),
                 (Phase::Wants, "collations.named"), // (a tree pass's look: COLLATE, taken, noticed or refused by its name)
                 (Phase::Wants, "headings.made"), // (a tree pass's look: the columns of a table made of a query, named as they were written)
-                (Phase::Wants, "folded.capitals"), // (a tree pass's look: capitals in a name the planner reads as written)
+                (Phase::Wants, "folded.capitals"), // (a look of the front's own: capitals in a name the planner reads as written)
                 (Phase::Wants, "sparksql.calls"), // (a tree pass's look since step 8: `spark_sql('…')` inlined on the tree)
                 (Phase::Wants, "sparksql.schemas"), // (a tree pass's look: Spark's `schema_of_xml` of a literal, folded to its own)
                 (Phase::Wants, "sparksql.rules"), // (Spark's functions that are Pondra's SQL, `spark_count_if(…)` written out)

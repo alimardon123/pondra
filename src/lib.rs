@@ -144,8 +144,9 @@ mod matcher;
 mod pattern;
 mod lateral;
 mod unnest_deep;
-mod folded; // (the names the planner reads as written, in lower case where they have no quotes)
+mod folded; // (a name written without quotes read in lower case, before a pass compares it)
 mod using; // (the one column a join by names makes, `USING (k)`: the front's pass)
+mod scopes; // (the walk of a statement's scopes, a query at a time: `Scopes`, which `using` implements)
 mod untyped; // (texts of no type yet, where Postgres gives them one: a FROM's function's arguments, VALUES, CASE, UNION)
 mod quoted_numbers; // (a quoted number where a number belongs: a LIMIT's or a window's offset by a rule, a call's once refused)
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's rewrites, as friendly.rs calls them: a node's statements)
@@ -384,7 +385,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod objects;
 #[cfg(feature = "lake")] use pondra_catalog::kinds; // (the catalog's kinds table: what each kind of object is, as the registry lists it)
 #[cfg(feature = "lake")] mod oom;
-#[cfg(all(feature = "doors", target_os = "linux", target_env = "gnu"))] use pondra_platform::jemalloc;
+#[cfg(all(feature = "doors", target_os = "linux", target_env = "gnu"))] pub use pondra_platform::jemalloc; // (its `Cleared` is `capi/`'s allocator too)
 #[cfg(feature = "lake")] mod once;
 #[cfg(feature = "lake")] mod matches;
 #[cfg(feature = "doors")] mod origins;
