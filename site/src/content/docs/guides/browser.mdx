@@ -5,6 +5,9 @@ description: Run SQL inside a web page with no server, on files people drop, tab
 
 import { Aside } from '@astrojs/starlight/components';
 
+You write the same SQL as everywhere else, and send it from JavaScript, the language of web pages. The
+`pondra` command line stays on your machine: it can't reach into a browser tab.
+
 A page is Pondra's engine built for WebAssembly. It runs in a browser tab, or in Node, on one thread, with no
 server. It takes the requests a node takes and gives the answers a node gives: `POST /sql`, files under
 `/files/`, and `GET /objects`. SQL means the same on a page as on a node. What a page can't do, it refuses by name
@@ -24,14 +27,18 @@ Serve both files from your site, side by side. To build them from the source ins
 `bash tools/web_build.sh`, which writes them to `web/pkg/`. It needs Rust's `wasm32-unknown-unknown` target and
 `wasm-bindgen`'s command line.
 
-## A page
+## Send it SQL
+
+The small `sql` function here is the only JavaScript a page needs. It hands the engine a request, as a client would
+hand one to a server:
 
 ```js norun
 import init, { Page } from './pondra_web.js';
 
-await init(); // (loads pondra_web_bg.wasm from beside the module)
-const page = new Page();
+await init(); // loads the engine, pondra_web_bg.wasm, from beside the module
+const page = new Page(); // an empty lake in this tab
 
+// Sends SQL to the engine and gives its answer back: all you need from here on.
 async function sql(text, format = 'csv') {
   const answer = await page.request('POST', `/sql?format=${format}`, {}, text);
   const body = new TextDecoder().decode(answer.body);
