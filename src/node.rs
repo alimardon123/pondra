@@ -6760,6 +6760,49 @@ mod tests {
 
     /// A view over a table with a renamed column is read through `query::named`'s view, not its scan: its window and its
     /// ORDER BY … LIMIT still look across the table's rows, so each write works them out whole, and a DELETE is allowed.
+    /// A run of a view that keeps first rows reads its table exactly as of its commit (invariant 616): rows that came since and lie in
+    /// files already are the next run's, which adds them to those kept, and one read by both was there twice.
+    #[tokio::test]
+    async fn a_first_rows_view_never_holds_a_row_twice() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE bids (id BIGINT, item INT, price INT)").await;
+            run("INSERT INTO bids SELECT i, i % 3, i FROM generate_series(1, 60) g(i)").await;
+            let views = [
+                ("best", "SELECT id, item, price FROM (SELECT *, row_number() OVER (PARTITION BY item ORDER BY price DESC) AS n FROM bids) WHERE n <= 3"),
+                ("top", "SELECT id, item, price FROM bids ORDER BY price DESC LIMIT 5"),
+            ];
+            for (name, sql) in views {
+                run(&format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await;
+                app.run_tasks().await.unwrap();
+                let v: crate::views::View = app.lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                let now = app.lake.visible();
+                run("INSERT INTO bids SELECT i, i % 3, i FROM (SELECT max(id) + 1 AS i FROM bids)").await;
+                let newest = run("SELECT max(id) FROM bids").await;
+                for how in ["in a file of its own", "in the round's"] {
+                    if how == "in the round's" {
+                        app.tier_all(0).await.unwrap();
+                    }
+                    let (rows, _) = crate::rerun::worked_out_at(&app.lake, &v, now, None).await.unwrap();
+                    let shown = datafusion::arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string();
+                    assert!(!shown.contains(&format!(" {} ", newest.trim())), "{name}, a row of a later commit {how}:\n{shown}");
+                    if name == "best" {
+                        // (and by the keys a change touched, two of the three)
+                        let keys = datafusion::arrow::record_batch::RecordBatch::try_from_iter([("__k0", std::sync::Arc::new(datafusion::arrow::array::Int32Array::from(vec![0, 1])) as datafusion::arrow::array::ArrayRef)]).unwrap();
+                        let (cut, _) = crate::rerun::worked_out_at(&app.lake, &v, now, Some(&crate::rerun::scan(vec![keys]).unwrap())).await.unwrap();
+                        let lines = |bs: &[_]| datafusion::arrow::util::pretty::pretty_format_batches(bs).unwrap().to_string().lines().filter(|l| l.contains(" | 0 ") || l.contains(" | 1 ")).map(str::to_string).collect::<std::collections::BTreeSet<_>>();
+                        assert_eq!((lines(&cut).len(), lines(&cut)), (6, lines(&rows)), "{how}");
+                    }
+                }
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// A change's rows, in SQL's columns, take that view's place (`rerun::cut_read`): the first rows kept from an insert
     /// and the keys a window partitioned by the renamed column works out come out of the column's values, not NULLs (a
     /// GROUP BY on it, kept from each change, too). After every write each equals its query, and the refresh each takes
