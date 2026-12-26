@@ -1452,21 +1452,24 @@ fn union_widest(u: datafusion::logical_expr::Union, one: Unites) -> Result<Trans
     if wanted.iter().all(Option::is_none) {
         return Ok(Transformed::no(LogicalPlan::Union(u)));
     }
+    let other = |i: usize, f: &Field| wanted[i].as_ref().is_some_and(|w| w != f.data_type());
+    Ok(Transformed::yes(branches_mapped(u, &other, &mut |i, c, schema| c.cast_to(wanted[i].as_ref().expect("a type it isn't of"), schema))?))
+}
+
+/// `u` with the columns of its branches that `picks`, by their places and as each branch has them, written as `f` gives them (the
+/// place, the column, the branch's schema), each under its name still.
+pub(crate) fn branches_mapped(u: datafusion::logical_expr::Union, picks: &dyn Fn(usize, &Field) -> bool, f: &mut dyn FnMut(usize, Expr, &DFSchema) -> Result<Expr>) -> Result<LogicalPlan> {
     let inputs = u.inputs.into_iter().map(|p| {
-        let to = |i: usize, t: &DataType| wanted[i].as_ref().filter(|w| *w != t);
-        if !p.schema().fields().iter().enumerate().any(|(i, f)| to(i, f.data_type()).is_some()) {
+        if !p.schema().fields().iter().enumerate().any(|(i, f)| picks(i, f)) {
             return Ok(p);
         }
-        let columns = p.schema().iter().enumerate().map(|(i, (q, f))| {
-            let c = Expr::Column(Column::new(q.cloned(), f.name()));
-            match to(i, f.data_type()) {
-                Some(t) => Ok(c.cast_to(t, p.schema())?.alias_qualified(q.cloned(), f.name())),
-                None => Ok(c),
-            }
+        let columns = p.schema().iter().enumerate().map(|(i, (q, field))| {
+            let c = Expr::Column(Column::new(q.cloned(), field.name()));
+            Ok(if picks(i, field) { f(i, c, p.schema())?.alias_qualified(q.cloned(), field.name()) } else { c })
         }).collect::<Result<Vec<_>>>()?;
         Ok(Arc::new(LogicalPlan::Projection(Projection::try_new(columns, p)?)))
     }).collect::<Result<Vec<_>>>()?;
-    Ok(Transformed::yes(LogicalPlan::Union(datafusion::logical_expr::Union::try_new_with_loose_types(inputs)?)))
+    Ok(LogicalPlan::Union(datafusion::logical_expr::Union::try_new_with_loose_types(inputs)?))
 }
 
 /// `to_timestamp(…)` and its `_seconds`, `_millis`, `_micros` and `_nanos` answer a `TIMESTAMP`
