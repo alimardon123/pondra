@@ -507,11 +507,11 @@ mod tests {
         }
     }
 
-    /// A column that forty steps each read twice is followed once a step, not 2^40 times.
+    /// A column that twenty steps each read four times is followed once a step, not 2^40 times.
     #[tokio::test]
     async fn a_column_read_in_many_places_is_followed_once() {
-        let steps = (1..=40).fold("SELECT make_array(doc) AS a, make_array(doc) AS b FROM d WHERE id = 2".to_string(), |from, _| {
-            format!("SELECT coalesce(a, b) AS a, coalesce(b, a) AS b FROM ({from})")
+        let steps = (1..=20).fold("SELECT make_array(doc) AS a, make_array(doc) AS b FROM d WHERE id = 2".to_string(), |from, _| {
+            format!("SELECT coalesce(a, b, a, b) AS a, coalesce(b, a, b, a) AS b FROM ({from})")
         });
         assert_eq!(answer(&format!("SELECT to_json(a) FROM ({steps})")).await, "[[2]]");
     }
