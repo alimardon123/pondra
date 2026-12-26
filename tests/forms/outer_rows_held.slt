@@ -235,14 +235,20 @@ SELECT q.id, q.m FROM (SELECT o.id, (SELECT (SELECT g.v AS m FROM oh_b g WHERE g
 4 NULL
 5 NULL
 
-statement error 42702
-SELECT q.id FROM (SELECT o.id, (SELECT c.up AS id FROM oh_b c WHERE c.id = o.b) FROM oh_o o) q
+query IT
+SELECT o.id, (SELECT c.up AS id FROM oh_b c WHERE c.id = o.b)::text FROM oh_o o ORDER BY 1
+----
+1 2
+2 NULL
+3 1
+4 NULL
+5 NULL
 
 statement error 42702
-SELECT o.id, (SELECT c.up AS id FROM oh_b c WHERE c.id = o.b) FROM oh_o o ORDER BY id
+SELECT q.id FROM (SELECT o.id, (SELECT (SELECT g.id FROM oh_b g WHERE g.id = c.up) FROM oh_b c WHERE c.id = o.b) FROM oh_o o) q
 
-statement error 42701
-CREATE TABLE oh_t AS SELECT o.id, (SELECT c.up AS id FROM oh_b c WHERE c.id = o.b) FROM oh_o o
+statement error 42702
+SELECT o.id, (SELECT (SELECT g.id FROM oh_b g WHERE g.id = c.up) FROM oh_b c WHERE c.id = o.b) FROM oh_o o ORDER BY id
 
 statement ok
 DROP TABLE oh_w
