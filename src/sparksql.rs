@@ -12,7 +12,8 @@
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, SelectItem, SetExpr, TableFactor, UnaryOperator, VisitorMut};
 use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect, SparkSqlDialect};
-use datafusion::sql::sqlparser::parser::Parser;
+use datafusion::sql::sqlparser::parser::{Parser, ParserError};
+use datafusion::sql::sqlparser::tokenizer::Tokenizer;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 
@@ -161,7 +162,9 @@ pub fn statements_set(text: &str, settings: &[Option<&str>]) -> Result<Vec<ast::
 }
 
 fn turned(text: &str, zone: Option<&str>, last_win: bool) -> Result<Vec<ast::Statement>> {
-    let mut stmts = crate::parsed::settled(Parser::parse_sql(&Spark, &raw_strings(text)).context("Spark SQL")?)?;
+    let tokens = Tokenizer::new(&Spark, &raw_strings(text)).tokenize_with_location().map_err(ParserError::from).context("Spark SQL")?;
+    let read = Parser::new(&Spark).with_tokens_with_locations(crate::whole_table::told(tokens)).parse_statements();
+    let mut stmts = crate::parsed::settled(read.context("Spark SQL")?)?;
     crate::grouping::spark(&mut stmts);
     if let Some(ast::Statement::Delete(d)) = stmts.iter().find(|s| matches!(s, ast::Statement::Delete(d) if !d.tables.is_empty())) {
         // (Spark's DELETE takes one table; `DELETE t FROM t JOIN …` is MySQL's, which Pondra's SQL refuses too: `dialect_stmts`)
@@ -2076,6 +2079,7 @@ mod tests {
         assert_eq!(q("UPDATE t SET ts = DEFAULT WHERE id = 1"), "UPDATE t SET ts = DEFAULT WHERE id = 1", "(the column's own default)");
         assert_eq!(q("MERGE INTO t AS x USING s ON x.id = s.id WHEN MATCHED THEN UPDATE SET ts = s.v WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (s.id, s.v)"),
             format!("MERGE INTO t AS x USING s ON x.id = s.id WHEN MATCHED THEN UPDATE SET ts = spark_compared(s.v, x.ts, {z}) WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (spark_stored(s.id, {z}), spark_stored(s.v, {z}))"));
+        assert_eq!(q("SELECT 'a\\'b' AS a UNION ALL TABLE c LIMIT 2"), "SELECT 'a''b' AS a UNION ALL SELECT * FROM c LIMIT 2", "(sqlparser takes the LIMIT after TABLE c away)");
         assert_eq!(q("CREATE TABLE c AS SELECT d FROM s"), "CREATE TABLE c AS SELECT d FROM s", "(a new table's columns take the query's types: nothing to read)");
         // (no zone: UTC's, 12-09 audit H2. A literal Pondra's write reads as Spark does stays as it is, so a bulk INSERT's values
         // are plain; text that names an offset, or Spark's other forms, and a column's value are marked, as in any zone)
