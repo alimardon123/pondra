@@ -738,7 +738,7 @@ class Frame:
     def _statement(self):
         """Is this a statement rather than a query (`EXPLAIN …`, `SHOW …`)? It runs as it is:
         nothing can be built on it."""
-        return re.match(r"(?is)\s*(?:(?:--[^\n]*\n|/\*.*?\*/)\s*)*(EXPLAIN|SHOW|DESCRIBE)\b", self._query) is not None and not self._ctes
+        return re.match(r"(?is)\s*(?:(?:--[^\n]*\n|/\*.*?\*/)\s*)*(EXPLAIN|SHOW|DESCRIBE|SUMMARIZE)\b", self._query) is not None and not self._ctes
 
     def _first(self, n):
         return self if self._statement() else self.limit(n)
@@ -841,6 +841,13 @@ class Frame:
 
     head = limit
 
+    def tail(self, n=5):
+        """The last rows of a sorted frame, in its order."""
+        if not self._order:
+            raise ValueError("tail: a frame has no last row until it is sorted (sort it first)")
+        last = self._step(lambda r: f"SELECT * FROM {r}", _reversed(self._order), f" LIMIT {int(n)}")
+        return last._step(lambda r: f"SELECT * FROM {r}", self._order)
+
     def unique(self, subset=None, keep="any", maintain_order=False):
         """The distinct rows, or, with `subset`, one row per distinct value of those columns. `keep`:
         "any" (the engine's pick), "first" or "last" (the row of each value first or last in the sort),
@@ -901,6 +908,46 @@ class Frame:
         if maintain_order:  # (a GROUP BY promises no order: refused by name, not ignored)
             raise ValueError("group_by(maintain_order=True): groups come in no particular order here; sort the result by its keys (.sort(...))")
         return GroupBy(self, _exprs(_flat(keys)))
+
+    def rollup(self, *keys):
+        """Groups by the keys and by each shorter list of them, down to one row for everything (`GROUP BY ROLLUP`):
+        `rollup("country", "city").agg(…)` has a row a city, a row a country (its city null) and the total."""
+        return GroupBy(self, _exprs(_flat(keys)), "ROLLUP")
+
+    def cube(self, *keys):
+        """Groups by every choice of the keys (`GROUP BY CUBE`)."""
+        return GroupBy(self, _exprs(_flat(keys)), "CUBE")
+
+    def pivot(self, on, index=None, values=None, aggregate_function=None, on_columns=None):
+        """A column for each value of `on`, a row for each of `index`, and in the cells `aggregate_function` of `values`
+        ("sum", "mean", "min", "max", "median" or "count"): `pivot("item", index="city", values="qty",
+        aggregate_function="sum")`. `index` is every other column unless given. The columns are `on`'s values now, which
+        this asks for, or the ones you name in `on_columns`. A cell with no rows is null, a sum too. (Polars' `pivot`.)"""
+        if aggregate_function not in _PIVOTS:
+            raise ValueError(f"pivot(aggregate_function={aggregate_function!r}): one of {', '.join(_PIVOTS)}, for the rows that share a cell")
+        given = _flat([values]) if values is not None else None
+        keys = _flat([index]) if index is not None else [c for c in self.columns if c != on and c not in (given or [])]
+        cells = given if given is not None else [c for c in self.columns if c != on and c not in keys]
+        if on_columns is None:
+            on_columns = [next(iter(r.values())) for r in self.select(col(on)).drop_nulls().unique().sort(on).rows()]
+        picked = [f"{_PIVOTS[aggregate_function]}({_quote(v)}) FILTER (WHERE {_quote(on)} = {_literal(x)}) AS {_quote(_shown_as(x) if builtins.len(cells) == 1 else f'{v}_{_shown_as(x)}')}"
+                  for v in cells for x in on_columns]
+        group = f" GROUP BY {', '.join(map(_quote, keys))}" if keys else ""
+        return self._step(lambda r: f"SELECT {', '.join([*map(_quote, keys), *picked])} FROM {r}{group}")
+
+    def unpivot(self, on=None, index=None, variable_name="variable", value_name="value"):
+        """The columns `on` as rows, one a column: its name in `variable_name` and its value in `value_name`, beside the
+        `index` columns. `on` is every column that isn't in `index` unless given. (Polars' `unpivot`.)"""
+        keys = _flat([index]) if index is not None else []
+        cols = _flat([on]) if on is not None else [c for c in self.columns if c not in keys]
+        row = lambda c, r: f"SELECT {', '.join([*map(_quote, keys), f'{_literal(c)} AS {_quote(variable_name)}', f'{_quote(c)} AS {_quote(value_name)}'])} FROM {r}"
+        return self._step(lambda r: " UNION ALL ".join(row(c, r) for c in cols))
+
+    def explode(self, *columns):
+        """A row for each item of a list column (SQL's `unnest`), several of them side by side. A row whose list is null
+        stays, with a null; one whose list is empty goes. (Polars' `explode`.)"""
+        items = [f"unnest(CASE WHEN {c} IS NULL THEN [NULL] ELSE {c} END) AS {c}" for c in map(_quote, _flat(columns))]
+        return self._step(lambda r: f"SELECT * REPLACE ({', '.join(items)}) FROM {r}")
 
     def join(self, other, on=None, how="inner", left_on=None, right_on=None, suffix="_right"):
         """Polars' join: the key once (inner, left, right), both kept (full), the right side's other
@@ -1006,6 +1053,10 @@ class Frame:
         """Pondra's plan for it, and whether it would spread over the nodes."""
         plan = self if self._statement() else Frame(self._con, "EXPLAIN " + self.sql, params=self._params, sent=self._sent)
         return "\n".join(str(r["plan"]) for r in plan.rows())
+
+    def summarize(self):
+        """What each column holds, a row a column: its type, least and greatest value, nulls and more (SQL's `SUMMARIZE`)."""
+        return Frame(self._con, "SUMMARIZE " + self.sql, params=self._params, sent=self._sent)
 
     def watch(self):
         """A table's (or materialized view's) new rows as they commit."""
@@ -1159,14 +1210,23 @@ def _flat(xs):
     return out
 
 
+def _shown_as(v):
+    """A value as the name of its pivoted column (Polars' `true`, where Python says `True`)."""
+    return str(v).lower() if isinstance(v, bool) else str(v)
+
+
+_PIVOTS = {"sum": "sum", "mean": "avg", "min": "min", "max": "max", "median": "median", "count": "count"}
+
+
 class GroupBy:
-    def __init__(self, frame, keys):
-        self.frame, self.keys = frame, keys
+    def __init__(self, frame, keys, sets=""):
+        self.frame, self.keys, self.sets = frame, keys, sets  # (sets: ROLLUP or CUBE of the keys)
 
     def agg(self, *aggs, **named):
         es = [expr(a, sql=True) for a in _flat(aggs)] + [expr(v, sql=True).alias(k) for k, v in named.items()]
         cols = [_named(k) for k in self.keys] + [_named(e) for e in es]
         group = ", ".join(str(i + 1) for i in range(builtins.len(self.keys)))
+        group = f"{self.sets} ({group})" if self.sets and group else group
         return self.frame._step(lambda r: f"SELECT {', '.join(cols)} FROM {r}" + (f" GROUP BY {group}" if group else ""))
 
     def len(self, name="len"):

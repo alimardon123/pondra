@@ -397,7 +397,7 @@ print(spark.createDataFrame([(None, "b")], ["a", "b"]).select(F.coalesce("a", "b
 | `rollup(*cols)`, `cube(*cols)` | the groups for each prefix of the columns (`rollup`) or each combination of them (`cube`), for `agg` and `count()`. The columns not in a group are null |
 | `groupingSets(sets, *cols)` | the groups for each listed set of columns, such as `[("city", "item"), ("city",), ()]`. `()` is the grand total |
 | `GroupedData.sum(col)`, `avg(col)`, `mean(col)`, `min(col)`, `max(col)` | the aggregate of a column, named `sum(qty)` and so on |
-| `GroupedData.pivot(col)` | raises `NotImplementedError`: write a `CASE WHEN` |
+| `GroupedData.pivot(col, values)` | a column for each value of `col`, or for each of the `values` given, for `agg`, `sum`, `count` and the rest |
 | `F.sum`, `F.avg`, `F.mean`, `F.min`, `F.max` | the aggregate of a column |
 | `F.count(col)`, `F.countDistinct(col)`, `F.count_distinct(col)` | the rows, or the distinct values; with several columns, the distinct combinations of the rows where none of them is NULL |
 | `F.approx_count_distinct(col)` | the distinct values, estimated by the node. An `rsd` raises `NotImplementedError`: the node's estimate takes no error to aim at |
@@ -428,10 +428,7 @@ print(o.agg(F.round(F.stddev("qty"), 3).alias("sd"), F.round(F.variance("qty"), 
       F.round(F.mean("price"), 3).alias("mean_price")).collect())
 print(o.orderBy("id").agg(F.first("item").alias("first_item"), F.last("item").alias("last_item"),
       F.collect_list("user").alias("users")).collect())
-try:
-    o.groupBy("user").pivot("item").sum("qty")
-except NotImplementedError as e:
-    print(e)
+print(o.groupBy("user").pivot("item").sum("qty").orderBy("user").collect())
 ```
 
 ```text
@@ -444,7 +441,7 @@ except NotImplementedError as e:
 [Row(n=4, items=3, users=3, least=1, most=3)]
 [Row(sd=0.957, var=0.917, mean_price=3.625)]
 [Row(first_item='tea', last_item='coffee', users=['ann', 'bob', 'ann', 'cy'])]
-pivot: write it in SQL with CASE WHEN (spark.sql)
+[Row(user='ann', cake=None, coffee=None, tea=3), Row(user='bob', cake=1, coffee=None, tea=None), Row(user='cy', cake=None, coffee=3, tea=None)]
 ```
 
 ## Math and text functions

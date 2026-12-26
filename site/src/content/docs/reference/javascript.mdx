@@ -302,7 +302,7 @@ Python and in JavaScript sends the same SQL text.
 | `await db.writeTable(name, data, { mode = "create" })` | rows into a table: a frame, a query's SQL text, or an array of row objects. `mode`: `"create"` (an error if the table is there), `"append"` (each column goes into the table's of its name, in any order), `"overwrite"` or `"upsert"` (into a keyed table: a row whose key is there changes it, in the columns the data has). An array's values make the new table's columns, and its rows are appended exactly once |
 
 A frame's steps (`filter`, `select`, `withColumns`, `groupBy(…).agg(…)`, `join`, `sort`, `limit`,
-`unique`, …) and its sinks (`writeTable`, `writeParquet`, `toView`, `show`, `item`, `toArrow`) are
+`unique`, `pivot`, `unpivot`, `explode`, `rollup`, …) and its sinks (`writeTable`, `writeParquet`, `toView`, `show`, `item`, `toArrow`) are
 those of the [Python frames](/pondra/reference/frames/), named as nodejs-polars names them. `col`,
 `lit`, `when`, `sum`, `count` and the other expressions are imported from `pondra`.
 

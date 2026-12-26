@@ -2613,8 +2613,35 @@ class GroupedData:
     sum, avg, min, max = _each("sum"), _each("avg"), _each("min"), _each("max")
     mean = avg
 
-    def pivot(self, *_):
-        raise NotImplementedError("pivot: write it in SQL with CASE WHEN (spark.sql)")
+    def pivot(self, pivot_col, values=None):
+        """A column for each value of `pivot_col` (those it has now, or the `values` given): `groupBy(…).pivot("c").sum("n")`."""
+        if self.by:
+            raise NotImplementedError("pivot after rollup, cube or grouping sets: PySpark has it after a groupBy only")
+        name = _match(pivot_col, self.df._names()) or pivot_col if isinstance(pivot_col, str) else pivot_col._name
+        if values is None:
+            values = sorted((r[0] for r in self.df.select(pivot_col).distinct().collect()), key=lambda v: (v is not None, v))
+        return _Pivoted(self.df, self.keys, name, pivot_col, list(values))
+
+
+class _Pivoted(GroupedData):
+    """A `groupBy(…).pivot(…)`: the aggregates for each group and value first, then each value's row moved to columns."""
+
+    def __init__(self, df, keys, name, on, values):
+        super().__init__(df, keys)
+        self.name, self.on, self.values = name, on, values
+
+    def agg(self, *exprs):
+        rows = GroupedData(self.df, [*self.keys, *self.df._bound(_cols([self.on]))]).agg(*exprs)
+        names = rows.columns
+        keys, cells = names[:len(self.keys)], names[len(self.keys) + 1:]
+        on = _quote(names[len(self.keys)])
+
+        def shown(v):
+            return "null" if v is None else str(v).lower() if isinstance(v, bool) else str(v)
+        picked = [f"any_value({_quote(c)}) FILTER (WHERE {on} IS NOT DISTINCT FROM {_literal(v)}) AS {_quote(shown(v) if len(cells) == 1 else f'{shown(v)}_{c}')}"
+                  for v in self.values for c in cells]
+        group = f" GROUP BY {', '.join(map(_quote, keys))}" if keys else ""
+        return rows._new(rows._f._step(lambda r: f"SELECT {', '.join([*map(_quote, keys), *picked])} FROM {r}{group}"))
 
 
 class _Writer:
@@ -2832,5 +2859,5 @@ def _when(c):
 
 
 # Every method of these raises a node's errors as pondra.spark.errors names them (AnalysisException, …).
-for _cls in (SparkSession, DataFrame, GroupedData, _Writer, _Reader, _Catalog, _Na, DeltaTable, _MergeBuilder, UserDefinedFunction):
+for _cls in (SparkSession, DataFrame, GroupedData, _Pivoted, _Writer, _Reader, _Catalog, _Na, DeltaTable, _MergeBuilder, UserDefinedFunction):
     errors.surfacing_class(_cls)

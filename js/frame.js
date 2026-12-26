@@ -19,7 +19,7 @@ const handled = (p) => { p.catch(() => {}); return p; }; // (a promise nobody wa
 const then = (p, fn) => handled(p.then(fn));
 const WORD = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const WITH_START = /^\s*(?:(?:--[^\n]*\n|\/\*[\s\S]*?\*\/)\s*)*WITH\s+(RECURSIVE\s+)?/i;
-const STATEMENT = /^\s*(?:(?:--[^\n]*\n|\/\*[\s\S]*?\*\/)\s*)*(EXPLAIN|SHOW|DESCRIBE)\b/i;
+const STATEMENT = /^\s*(?:(?:--[^\n]*\n|\/\*[\s\S]*?\*\/)\s*)*(EXPLAIN|SHOW|DESCRIBE|SUMMARIZE)\b/i;
 
 let ids = 0; // (frame.py's `_ids`: the names of the steps, _1, _2…, and of the joins' sides)
 const nextId = () => ++ids;
@@ -732,6 +732,56 @@ export class Frame {
 
   head(n = 5) { return this.limit(n); }
 
+  /** The last rows of a sorted frame, in its order. */
+  tail(n = 5) {
+    const order = later([this._order], ([o]) => {
+      if (!o) throw new Error("tail: a frame has no last row until it is sorted (sort it first)");
+      return o;
+    });
+    const last = this._step((r) => `SELECT * FROM ${r}`, later([order], ([o]) => reversedOrder(o)), ` LIMIT ${Math.trunc(n)}`);
+    return last._step((r) => `SELECT * FROM ${r}`, order);
+  }
+
+  /** Groups by the keys and by each shorter list of them, down to one row for everything (`GROUP BY ROLLUP`). */
+  rollup(...keys) { return new GroupBy(this, exprs(flat(keys)), "ROLLUP"); }
+
+  /** Groups by every choice of the keys (`GROUP BY CUBE`). */
+  cube(...keys) { return new GroupBy(this, exprs(flat(keys)), "CUBE"); }
+
+  /** A column for each value of `on`, a row for each of `index`, and in the cells `aggregateFunction` of `values` ("sum",
+   * "mean", "min", "max", "median" or "count"): `pivot("item", { index: "city", values: "qty", aggregateFunction: "sum" })`.
+   * `index` is every other column unless given. The columns are `on`'s values now, which this asks for, or the ones you
+   * name in `onColumns`. A cell with no rows is null, a sum too. */
+  pivot(on, { index = null, values = null, aggregateFunction = null, onColumns = null } = {}) {
+    const fn = PIVOTS[aggregateFunction];
+    if (!fn) throw new Error(`pivot({ aggregateFunction: ${JSON.stringify(aggregateFunction)} }): one of ${Object.keys(PIVOTS).join(", ")}, for the rows that share a cell`);
+    const given = values === null ? null : flat([values]);
+    const names = index !== null && given ? [] : this._names();
+    const keys = later([names], ([ns]) => (index !== null ? flat([index]) : ns.filter((c) => c !== on && !given?.includes(c))));
+    const cells = later([names, keys], ([ns, ks]) => given ?? ns.filter((c) => c !== on && !ks.includes(c)));
+    const across = onColumns ?? handled(this.select(col(on)).dropNulls().unique().sort(on).rows().then((rows) => rows.map((r) => Object.values(r)[0])));
+    return this._step((r) => later([keys, cells, across], ([ks, cs, xs]) => {
+      const picked = cs.flatMap((v) => xs.map((x) => `${fn}(${quote(v)}) FILTER (WHERE ${quote(on)} = ${literal(x)}) AS ${quote(cs.length === 1 ? String(x) : `${v}_${x}`)}`));
+      return `SELECT ${[...ks.map(quote), ...picked].join(", ")} FROM ${r}${ks.length ? ` GROUP BY ${ks.map(quote).join(", ")}` : ""}`;
+    }));
+  }
+
+  /** The columns `on` as rows, one a column: its name in `variableName` and its value in `valueName`, beside the `index`
+   * columns. `on` is every column that isn't in `index` unless given. */
+  unpivot(on = null, { index = null, variableName = "variable", valueName = "value" } = {}) {
+    const keys = index === null ? [] : flat([index]);
+    const cols = on === null ? then(this._names(), (names) => names.filter((c) => !keys.includes(c))) : flat([on]);
+    const row = (c, r) => `SELECT ${[...keys.map(quote), `${literal(c)} AS ${quote(variableName)}`, `${quote(c)} AS ${quote(valueName)}`].join(", ")} FROM ${r}`;
+    return this._step((r) => later([cols], ([cs]) => cs.map((c) => row(c, r)).join(" UNION ALL ")));
+  }
+
+  /** A row for each item of a list column (SQL's `unnest`), several of them side by side. A row whose list is null
+   * stays, with a null; one whose list is empty goes. */
+  explode(...columns) {
+    const items = flat(columns).map(quote).map((c) => `unnest(CASE WHEN ${c} IS NULL THEN [NULL] ELSE ${c} END) AS ${c}`);
+    return this._step((r) => `SELECT * REPLACE (${items.join(", ")}) FROM ${r}`);
+  }
+
   /** The distinct rows, or, with `subset`, one row per distinct value of those columns. `keep`: "any" (the
    * engine's pick), "first" or "last" (the row of each value first or last in the sort), or "none" (only the
    * values that occur once). `first`, `last` and `maintainOrder` need a sorted frame: a frame has no first or
@@ -911,6 +961,9 @@ export class Frame {
     return (await plan.rows()).map((r) => r.plan).join("\n");
   }
 
+  /** What each column holds, a row a column: its type, least and greatest value, nulls and more (SQL's `SUMMARIZE`). */
+  async summarize() { return new Frame(this._con, `SUMMARIZE ${await this.sql()}`, { params: this._params }).rows(); }
+
   /** A table's new rows as they commit (`db.watch`). */
   watch() {
     if (!this._table) throw new Error("watch() follows a table or a materialized view: db.table(name).watch()");
@@ -1035,17 +1088,21 @@ function reversedOrder(order) {
 }
 
 /** `groupBy(...)`: its `agg(...)` steps, and `len()`. */
+const PIVOTS = { sum: "sum", mean: "avg", min: "min", max: "max", median: "median", count: "count" };
+
 class GroupBy {
-  constructor(frame, keys) {
+  constructor(frame, keys, sets = "") {
     this.frame = frame;
     this.keys = keys;
+    this.sets = sets; // (ROLLUP or CUBE of the keys)
   }
 
   agg(...args) {
     const [items, aliases] = takeNamed(args);
     const es = [...flat(items).map((a) => expr(a, true)), ...aliases.map(([k, v]) => expr(v, true).alias(k))];
     const cols = [...this.keys.map(named), ...es.map(named)];
-    const group = this.keys.map((_, i) => i + 1).join(", ");
+    const places = this.keys.map((_, i) => i + 1).join(", ");
+    const group = this.sets && places ? `${this.sets} (${places})` : places;
     return this.frame._step((r) => `SELECT ${cols.join(", ")} FROM ${r}${group ? ` GROUP BY ${group}` : ""}`);
   }
 

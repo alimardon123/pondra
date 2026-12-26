@@ -91,6 +91,17 @@ def pipelines():
         lambda o, u, q: o.sort("price", "id", descending=[True, False]).limit(15), True)
     add("sort nulls_last, then filter and select (the sort kept)", lambda c, o, u, q: o.sort("qty", "id", nulls_last=True).filter(col("price") > 20).select("id", "qty").head(20),
         lambda o, u, q: o.sort("qty", "id", nulls_last=True).filter(pl.col("price") > 20).select("id", "qty").head(20), True)
+    add("sort + tail", lambda c, o, u, q: o.sort("price", "id").select("id", "price").tail(7), lambda o, u, q: o.sort("price", "id").select("id", "price").tail(7), True)
+    add("pivot, one value and two", lambda c, o, u, q: o.pivot("item", index="user", values=["qty", "price"], aggregate_function="max"),
+        lambda o, u, q: o.collect().pivot("item", index="user", values=["qty", "price"], aggregate_function="max", sort_columns=True).lazy())
+    add("pivot: the index is every other column", lambda c, o, u, q: o.select("user", "item", "price").pivot("item", values="price", aggregate_function="mean", on_columns=["tea", "cake"]),
+        lambda o, u, q: o.select("user", "item", "price").collect().pivot("item", on_columns=["tea", "cake"], values="price", aggregate_function="mean").lazy())
+    add("unpivot", lambda c, o, u, q: o.select("id", "qty", "price").with_columns(col("qty").cast(float).alias("qty")).unpivot(index="id", variable_name="what"),
+        lambda o, u, q: o.select("id", "qty", "price").with_columns(pl.col("qty").cast(pl.Float64)).unpivot(index="id", variable_name="what"))
+    add("explode: a null list kept, an empty one gone", lambda c, o, u, q: c.sql("SELECT * FROM (VALUES (1, [1, 2]), (2, []), (3, NULL), (4, [3])) AS v(id, l)").explode("l"),
+        lambda o, u, q: pl.LazyFrame({"id": [1, 2, 3, 4], "l": [[1, 2], [], None, [3]]}).explode("l"))
+    add("rollup", lambda c, o, u, q: o.rollup("user").agg(pondra.len()),
+        lambda o, u, q: pl.concat([o.group_by("user").agg(pl.len()), o.select(pl.lit(None, pl.String).alias("user"), pl.len())]))
     add("join inner", lambda c, o, u, q: o.join(u, on="user"), lambda o, u, q: o.join(u, on="user"))
     add("join left", lambda c, o, u, q: o.join(u, on="user", how="left"), lambda o, u, q: o.join(u, on="user", how="left"))
     add("join full", lambda c, o, u, q: u.join(o.select("user", "id"), on="user", how="full"), lambda o, u, q: u.join(o.select("user", "id"), on="user", how="full"))

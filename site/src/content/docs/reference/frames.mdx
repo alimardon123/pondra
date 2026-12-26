@@ -111,6 +111,7 @@ True
 | `cast(dtypes)` | change types: `{"qty": "BIGINT"}`. A type is SQL's name, a Python type (`int`, `float`, `str`) or a Polars-style name (`int64`, `float64`, `utf8`) |
 | `sort(by, *more, descending=False, nulls_last=False)` | order the rows; `descending` and `nulls_last` take a list for one flag per key |
 | `limit(n=5)` | the first `n` rows. Also `head` |
+| `tail(n=5)` | the last `n` rows of a sorted frame, in its order |
 | `unique(subset=None)` | distinct rows, or one row per value of the `subset` columns. Which row of each value is kept is not set |
 | `sample(n=None, fraction=None, seed=None)` | `n` random rows, or about `fraction` of them. With a `seed` you get the same rows every time (they are picked by a hash of the seed and each row's values, so rows with identical values are picked together) |
 | `fill_null(value)` | replace nulls in every column of the value's kind: numbers, text, booleans, dates |
@@ -147,6 +148,32 @@ print(people.drop_nulls().rows(), people.drop_nulls(subset=["name"]).rows())
 [] [{'id': 1, 'name': 'ann', 'score': None}]
 ```
 
+## Reshaping
+
+| Method | SQL | Meaning |
+|---|---|---|
+| `pivot(on, index=None, values=None, aggregate_function=None, on_columns=None)` | `PIVOT` | a column for each value of `on`, a row for each of `index`. The cells hold `aggregate_function` of `values`: `"sum"`, `"mean"`, `"min"`, `"max"`, `"median"` or `"count"`. `index` is every other column unless given. Without `on_columns` the frame asks for the values `on` has now. A cell with no rows is null |
+| `unpivot(on=None, index=None, variable_name="variable", value_name="value")` | `UNPIVOT` | the columns `on` as rows: each one's name and value, beside the `index` columns. Nulls are kept |
+| `explode(*columns)` | `unnest` | a row for each item of a list column. A null list keeps its row with a null, and an empty one drops it |
+| `summarize()` | `SUMMARIZE` | a row for each column: its type, least and greatest value, nulls and more |
+
+```python
+units = orders.pivot("item", index="user_id", values="qty", aggregate_function="sum")
+print(units.sort("user_id").rows())
+
+long = units.unpivot(index="user_id", variable_name="item", value_name="units")
+print(long.drop_nulls().sort("user_id", "item").limit(2).rows())
+
+lists = db.sql("SELECT 1 AS id, ['new', 'gift'] AS tags")
+print(lists.explode("tags").sort("tags").rows())
+```
+
+```text
+[{'user_id': 1, 'cake': 1, 'coffee': None, 'tea': 2}, {'user_id': 2, 'cake': 2, 'coffee': None, 'tea': 1}, {'user_id': 3, 'cake': None, 'coffee': 3, 'tea': None}]
+[{'user_id': 1, 'item': 'cake', 'units': 1}, {'user_id': 1, 'item': 'tea', 'units': 2}]
+[{'id': 1, 'tags': 'gift'}, {'id': 1, 'tags': 'new'}]
+```
+
 ## Aggregation
 
 `group_by(*keys)` gives a `GroupBy`. Its groups come in no set order, so `sort` the result to order them.
@@ -155,6 +182,7 @@ print(people.drop_nulls().rows(), people.drop_nulls(subset=["name"]).rows())
 |---|---|
 | `group_by(...).agg(*aggs, **named)` | one row per key, with the aggregates. A string is SQL: `agg("sum(amount) AS s")` |
 | `group_by(...).len(name="len")` | the number of rows in each group |
+| `rollup(*keys)`, `cube(*keys)` | the groups of each shorter list of the keys down to the total (`rollup`), or of every choice of them (`cube`), for `agg` and `len`. A key not in a group is null |
 | `pondra.len()` | `count(*)`, for `agg` or `select` |
 | `pondra.measure(name)` | a view's measure, worked out at each group's own grain: `agg(pondra.measure("revenue"))` is `MEASURE(revenue)` |
 
