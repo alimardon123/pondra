@@ -131,6 +131,7 @@ pub fn register(ctx: &SessionContext) {
     if let Ok(inner) = ctx.udf("date_trunc") {
         ctx.register_udf(pondra_base::date_trunc::over(inner));
     }
+    pondra_base::date_diff::functions().into_iter().for_each(|f| ctx.register_udf(f));
     // (DataFusion's `to_char` is `date_format` too, and stays so under that name alone: a session built again from this
     // one registers each function under all its names, so left as it was it took `to_char` back in some sessions)
     if let Ok(date_format) = ctx.udf("date_format") {
