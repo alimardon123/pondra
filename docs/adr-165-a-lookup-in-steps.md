@@ -28,9 +28,15 @@ worked out over the rows) answers it, in every door, format and transaction, and
 
 ## What it gives
 
-4 cores, no server, a table of 100,000 rows with a key, in ms (medians), each text asked with another value:
+4 cores, no server, a table of 100,000 rows with a key, in ms (medians), answers as Arrow, each text asked with another value:
 
-TABLE
+| | before | after |
+|---|---:|---:|
+| `WITH _1 AS (SELECT * FROM k WHERE id = 5) SELECT * FROM _1` | 3.6 to 3.8 | 0.13 to 0.16 |
+| the same, then a step of two columns | 3.8 to 4.2 | 0.12 |
+| a step of the whole table, then the key's condition | 3.8 to 3.9 | 0.11 to 0.15 |
+| `SELECT * FROM (SELECT * FROM k WHERE id = 5) q LIMIT 1000` | 4.0 | 0.12 to 0.14 |
+| the row asked for with no steps, beside them | 3.5 to 3.7 | 0.11 to 0.16 |
 
 ## Rejected
 

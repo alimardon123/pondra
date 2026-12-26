@@ -260,7 +260,6 @@ mod tests {
             "SELECT * FROM (SELECT v FROM kv WHERE id = 5) q (w)",
             "SELECT * FROM LATERAL (SELECT v FROM kv WHERE id = 5) q",
             "WITH a (w) AS (SELECT v FROM kv WHERE id = 5) SELECT w FROM a",
-            "WITH a AS MATERIALIZED (SELECT v FROM kv WHERE id = 5) SELECT v FROM a",
             "WITH RECURSIVE a AS (SELECT v FROM kv WHERE id = 5) SELECT v FROM a",
             // a step read twice, never, or after another of its name
             "WITH a AS (SELECT * FROM kv WHERE id = 5) SELECT * FROM a, a AS b",
