@@ -355,6 +355,9 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
 
 /// Another database's word, function or type, a dbt view in parentheses, or a call Pondra refuses by name.
 fn wants_forms(sql: &str) -> bool {
+    if crate::meant::on_a_place(sql) {
+        return true; // (the place may stand behind a star, which is then written out)
+    }
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
@@ -1988,7 +1991,7 @@ impl VisitorMut for Friendly {
         if self.asks.collecting() {
             return ControlFlow::Continue(());
         }
-        or_break(top(q).and_then(|_| fetch(q)).and_then(|_| order_by_all(q, n)).and_then(|_| order_positions(q)).and_then(|_| limit_percent_of(q)))
+        or_break(top(q).and_then(|_| fetch(q)).and_then(|_| order_by_all(q, n)).and_then(|_| order_positions(q)).and_then(|_| distinct_order(q)).and_then(|_| limit_percent_of(q)))
     }
 
     fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<anyhow::Error> {
@@ -2016,7 +2019,7 @@ impl VisitorMut for Friendly {
             SelectItem::UnnamedExpr(e) => Some(e.to_string()),
             _ => None,
         }).collect());
-        let needed = renames(s) || has_columns(s) || !aliases(s).is_empty() || later_aliases(s) || !struct_stars(s).is_empty() || value_stars(s).next().is_some() || positional(s);
+        let needed = renames(s) || has_columns(s) || !aliases(s).is_empty() || later_aliases(s) || !struct_stars(s).is_empty() || value_stars(s).next().is_some() || positional(s) || crate::meant::behind_a_star(s);
         let wanted = needed || replaces(s) || s.projection.iter().any(|i| unnested(i).is_some());
         let from = s.from.iter().map(crate::text::print).collect::<Vec<_>>().join(", ");
         // (each table or subquery of the FROM, a join's too, and whether it is LATERAL: what a select inside one can read, `scope_items`)
@@ -5114,6 +5117,16 @@ fn order_positions(q: &mut Query) -> Result<()> {
     Ok(())
 }
 
+/// The ORDER BY of a DISTINCT ON whose list had a star written out, as `meant` writes it where there is none.
+fn distinct_order(q: &mut Query) -> Result<()> {
+    if let (SetExpr::Select(s), Some(OrderBy { kind: OrderByKind::Expressions(keys), .. })) = (&*q.body, &mut q.order_by) {
+        if matches!(s.distinct, Some(Distinct::On(_))) {
+            crate::meant::ordered_as_written(&s.projection, keys);
+        }
+    }
+    Ok(())
+}
+
 /// Every `COLUMNS(…)` in `e` replaced by `col`.
 fn substituted(e: &Expr, col: &str) -> Result<Expr> {
     let mut e = e.clone();
@@ -5245,11 +5258,12 @@ fn reached<'c>(of: Option<&'c str>, cols: &'c [Column], apart: &'c [Column]) -> 
 }
 
 /// The FROM of `s` with each join by names (USING, NATURAL) as one that keeps both sides' columns, where a `t.*` of `s` says
-/// more than itself: `*` shows a shared column once, as the left side's, so `r.* RENAME (v AS w)` over `l JOIN r USING (k)`
+/// more than itself, or is written out (`rename`): `*` shows a shared column once, as the left side's, so `r.* RENAME (v AS w)` over `l JOIN r USING (k)`
 /// left `r.k` out, and `r.* RENAME (k AS id)` was refused. None where its `*` shows every column.
 fn apart(s: &Select) -> Option<String> {
     let more = |o: &WildcardAdditionalOptions| written_out(o) || o.opt_exclude.is_some() || o.opt_except.is_some() || o.opt_replace.is_some();
-    if !s.projection.iter().any(|i| matches!(i, SelectItem::QualifiedWildcard(_, o) if more(o))) || !s.from.iter().any(crate::using::shares) {
+    let all = crate::meant::behind_a_star(s);
+    if !s.projection.iter().any(|i| matches!(i, SelectItem::QualifiedWildcard(_, o) if all || more(o))) || !s.from.iter().any(crate::using::shares) {
         return None;
     }
     let mut from = s.from.clone();
@@ -5258,17 +5272,19 @@ fn apart(s: &Select) -> Option<String> {
 }
 
 /// `* RENAME (a AS b)`, `t.* ILIKE 'a%'`: the columns the star gives, in their order, the renamed ones under their new
-/// names (and EXCLUDE, EXCEPT, REPLACE with it, as they are).
+/// names (and EXCLUDE, EXCEPT, REPLACE with it, as they are). And every star of a list whose DISTINCT ON has a key by a place
+/// behind one, which is then its item (`meant::distinct_by_places`).
 fn rename(s: &mut Select, cols: &[Column], apart: &[Column]) -> Result<()> {
     unknown_options(s, cols, apart)?;
-    if !renames(s) {
+    let all = crate::meant::behind_a_star(s);
+    if !all && !renames(s) {
         return Ok(());
     }
     let mut out = Vec::new();
     for item in std::mem::take(&mut s.projection) {
         let (o, of) = match &item {
-            SelectItem::Wildcard(o) if written_out(o) => (o, None),
-            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) if written_out(o) => (o, n.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone())),
+            SelectItem::Wildcard(o) if all || written_out(o) => (o, None),
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) if all || written_out(o) => (o, n.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone())),
             _ => {
                 out.push(item);
                 continue;
@@ -5285,6 +5301,9 @@ fn rename(s: &mut Select, cols: &[Column], apart: &[Column]) -> Result<()> {
         out.extend(star(o, given)?);
     }
     s.projection = out;
+    if all {
+        crate::meant::distinct_by_places(s)?;
+    }
     Ok(())
 }
 
