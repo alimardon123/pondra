@@ -1206,6 +1206,13 @@ fn build_timestamp_array_impl<T: ArrowTimestampType, Tz: TimeZone>(
                     }),
                 })
                 .map_err(|e| {
+                    // (Changed for Pondra: the refusal names the value also where only its zone was read, `10:00 PM`)
+                    let e = match e {
+                        ArrowError::ParseError(why) if !why.contains(s) => {
+                            ArrowError::ParseError(format!("Error parsing timestamp from '{s}': {why}"))
+                        }
+                        e => e,
+                    };
                     ArrowError::ParseError(format!(
                         "Error parsing column {col_idx} at line {}: {}",
                         line_number + row_index,
@@ -2276,6 +2283,23 @@ mod tests {
             &[10_800_000, 0, -7_200_000],
         );
         test_parse_timestamp_impl::<TimestampSecondType>(Some("-03".into()), &[10_800, 0, -7_200]);
+    }
+
+    /// (Pondra's) A time that isn't one is refused by its text, whichever part of it can't be read.
+    #[test]
+    fn a_refused_timestamp_is_named() {
+        for text in ["soon", "2024-13-01 00:00:00", "2024-03-01 10:00:00 PM", "2024-03-01 25:00:00"] {
+            for zone in [None, Some("+00:00".into())] {
+                let t = DataType::Timestamp(TimeUnit::Nanosecond, zone);
+                let schema = Arc::new(Schema::new(vec![Field::new("field", t, true)]));
+                let mut decoder = ReaderBuilder::new(schema).build_decoder();
+                decoder.decode(text.as_bytes()).unwrap();
+                decoder.decode(&[]).unwrap();
+                let said = decoder.flush().unwrap_err().to_string();
+                let named = format!("Error parsing timestamp from '{text}': ");
+                assert_eq!(said.matches(&named).count(), 1, "{said}");
+            }
+        }
     }
 
     #[test]
