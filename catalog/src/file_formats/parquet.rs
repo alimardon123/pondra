@@ -272,19 +272,18 @@ async fn pages_of(scan: &DataSourceExec, ctx: &Arc<TaskContext>, file: &Partitio
     Some(Pages { rows: meta.file_metadata().num_rows().max(0) as usize, blocks: groups.len(), pages })
 }
 
-/// `Parquet::words`: `column`'s word lists in `file`'s footer (`word_lists`), where the column is text in the file and in the table. A file
-/// read by part of its bytes, or by the places of its rows, has none: it is read as it is.
+/// `Parquet::words`: `column`'s word lists in `file`'s footer (`word_lists`), where the column is text in the file and in the table. (Of
+/// the whole file, whatever part of it is read here.)
 async fn words_in_file(scan: &DataSourceExec, ctx: &Arc<TaskContext>, file: &PartitionedFile, column: &str) -> Option<Listed> {
-    if file.range.is_some() || file.extensions.contains::<ParquetAccessPlan>() {
-        return None;
+    if file.extensions.contains::<ParquetAccessPlan>() {
+        return None; // (`only` can't narrow it)
     }
     let (files, parquet) = scan.downcast_to_file_source::<ParquetSource>()?;
     let meta = paged(ctx, files, file).await.ok()?;
     let file_schema = parquet_to_arrow_schema(meta.file_metadata().schema_descr(), meta.file_metadata().key_value_metadata()).ok()?;
     let table = parquet.table_schema().table_schema();
     let name = file_column(files, table, &file_schema, column)?;
-    let text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
-    if !text(file_schema.field_with_name(&name).ok()?.data_type()) || !text(table.field_with_name(column).ok()?.data_type()) {
+    if !same_type(file_schema.field_with_name(&name).ok()?.data_type(), table.field_with_name(column).ok()?.data_type()) {
         return None;
     }
     let segments = word_lists(&meta, &name, file.object_meta.size)?;

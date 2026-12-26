@@ -8,8 +8,7 @@
 //!
 //! The scan runs as `Asked`: one `DataSourceExec` over the same files, whose source wraps the scan's (`Asking`). Each file's planner
 //! (`Morsels`) asks the file's lists and plans the file as the format narrowed to the rows kept (`TableFileFormat::only`), or whole,
-//! or not at all. A file under 1 MB, or with no lists in its `RangesOfRows`, is planned as it was, and so is a file read in part
-//! (it has no lists here). A file whose lists are damaged, or whose segments' rows don't add up to its rows, is read as it was.
+//! or not at all. A file under 1 MB, or with no lists in its `RangesOfRows`, is planned as it was. A file whose lists are damaged, or whose segments' rows don't add up to its rows, is read as it was.
 //! After four files asked, if more than 3/4 of their rows stayed, no more are asked.
 //!
 //! What isn't asked: a dynamic filter (a join's), a NOT, a LIKE with NOT. A file read through a `ListingTable` (from before an
@@ -21,8 +20,6 @@ use crate::optimize::{any_exec, PhysicalLooks};
 use crate::scan::RangesOfRows;
 use crate::shown::{Runs, ShownExec};
 use datafusion::common::tree_node::{Transformed, TransformedResult};
-use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
-use datafusion::physical_plan::filter::FilterExec;
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::pruning::PrunableStatistics;
@@ -43,6 +40,7 @@ use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricB
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use datafusion_datasource::morsel::{MorselPlan, MorselPlanner, Morselizer};
 use futures::FutureExt;
+use datafusion::functions::string::ends_with::EndsWithFunc;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::ops::Range;
@@ -54,91 +52,100 @@ const LEAST: u64 = if cfg!(test) { 0 } else { 1 << 20 };
 /// Files asked before the rest are read as they are, once more than 3/4 of their rows stayed.
 const FEW: usize = 4;
 
-/// What a filter asks of the word lists of a table's text columns (`ask`).
-#[derive(Debug)]
-pub enum Ask {
-    /// The rows whose stretch may hold what `needle` asks of `column`.
-    Word { column: String, needle: Arc<Needle> },
-    /// Each of these asks, both: the rows all of them keep.
-    All(Vec<Ask>),
-    /// One of these asks: the rows any of them keeps.
-    Any(Vec<Ask>),
+/// What a filter asks of word lists (`ask`): its words, each of a column of the table, and how AND and OR put their answers together.
+#[derive(Debug, Default)]
+struct Ask {
+    words: Vec<Word>,
+    how: How,
 }
 
-impl Ask {
-    /// The distinct columns this asks of.
-    fn columns(&self) -> Vec<String> {
-        fn push(a: &Ask, out: &mut Vec<String>) {
-            match a {
-                Ask::Word { column, .. } => {
-                    if !out.contains(column) {
-                        out.push(column.clone());
-                    }
-                }
-                Ask::All(list) | Ask::Any(list) => list.iter().for_each(|a| push(a, out)),
-            }
+/// What `needle` asks of `column`.
+#[derive(Debug)]
+struct Word {
+    column: String,
+    needle: Needle,
+}
+
+/// How the answers of an `Ask`'s words, by their places in it, make the whole one.
+#[derive(Debug)]
+enum How {
+    Word(usize),
+    All(Vec<How>),
+    Any(Vec<How>),
+}
+
+impl Default for How {
+    fn default() -> Self { How::All(vec![]) }
+}
+
+impl How {
+    /// The rows of a file of `rows` that may match, where `of` says each word's.
+    fn rows(&self, rows: usize, of: &dyn Fn(usize) -> Vec<Range<usize>>) -> Vec<Range<usize>> {
+        match self {
+            How::Word(i) => of(*i),
+            How::All(list) => list.iter().fold(vec![0..rows], |kept, h| both(&kept, &h.rows(rows, of))),
+            How::Any(list) => list.iter().fold(vec![], |kept, h| either(&kept, &h.rows(rows, of))),
         }
-        let mut out = vec![];
-        push(self, &mut out);
-        out
     }
 }
 
-/// What `e`, a filter over a scan whose table has `schema`, asks of word lists. None: it asks nothing the lists can answer, and
-/// a side of an AND that can't be asked is left out (one side is enough); an OR needs both.
-pub fn ask(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Option<Ask> {
+/// What `filter`, a scan's own over its table's columns (`schema`), asks of word lists. None: nothing they can answer.
+fn ask(filter: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Option<Ask> {
+    let mut words = vec![];
+    let how = asks(filter, schema, &mut words)?;
+    Some(Ask { words, how })
+}
+
+/// How `e` asks, its words put in `words`. A side of an AND that asks nothing is left out (one is enough); an OR needs both.
+fn asks(e: &Arc<dyn PhysicalExpr>, schema: &Schema, words: &mut Vec<Word>) -> Option<How> {
+    let mut word = |column, pattern, needle: &dyn Fn(&str) -> Option<Needle>| {
+        words.push(word(column, pattern, schema, needle)?);
+        Some(How::Word(words.len() - 1))
+    };
     if let Some(b) = e.downcast_ref::<BinaryExpr>() {
         return match b.op() {
             Operator::And => {
-                let mut asks: Vec<Ask> = [b.left(), b.right()].into_iter().filter_map(|s| ask(s, schema)).collect();
-                match asks.len() {
-                    0 => None,
-                    1 => asks.pop(),
-                    _ => Some(Ask::All(asks)),
-                }
+                let sides: Vec<How> = [b.left(), b.right()].into_iter().filter_map(|s| asks(s, schema, words)).collect();
+                (!sides.is_empty()).then_some(How::All(sides))
             }
-            Operator::Or => Some(Ask::Any(vec![ask(b.left(), schema)?, ask(b.right(), schema)?])),
-            Operator::RegexMatch => regex_word(b.left(), b.right(), false, schema),
-            Operator::RegexIMatch => regex_word(b.left(), b.right(), true, schema),
+            Operator::Or => {
+                let had = words.len();
+                let sides = asks(b.left(), schema, words).and_then(|l| Some(How::Any(vec![l, asks(b.right(), schema, words)?])));
+                if sides.is_none() {
+                    words.truncate(had); // (the side that did ask is read for nothing)
+                }
+                sides
+            }
+            Operator::RegexMatch => word(b.left(), b.right(), &|p| plain(p, false)),
+            Operator::RegexIMatch => word(b.left(), b.right(), &|p| plain(p, true)),
             _ => None,
         };
     }
     if let Some(like) = e.downcast_ref::<LikeExpr>() {
-        if like.negated() {
-            return None;
-        }
-        return word(like.expr(), like.pattern(), schema, |p| Needle::like(p, like.case_insensitive()));
+        return if like.negated() { None } else { word(like.expr(), like.pattern(), &|p| Needle::like(p, like.case_insensitive())) };
     }
     let f = e.downcast_ref::<ScalarFunctionExpr>()?;
-    let args = f.args();
-    if crate::duck_lists::is_contains(f.fun()) && args.len() == 2 {
-        return word(&args[0], &args[1], schema, |p| Needle::text(p, false));
-    }
-    if ScalarFunctionExpr::try_downcast_func::<datafusion::functions::string::ends_with::EndsWithFunc>(e.as_ref()).is_some() && args.len() == 2 {
-        // (a text that ends with `p` holds `p`: the rows that hold it are a superset of the answer)
-        return word(&args[0], &args[1], schema, |p| Needle::text(p, false));
-    }
-    if base_regexp_like(f) && (args.len() == 2 || args.len() == 3) {
-        let flags = match args.get(2) {
-            None => false,
-            Some(flag) => match literal_text(flag)? {
-                "" => false,
-                "i" => true,
+    match f.args() {
+        // (a text that ends with one holds it)
+        [column, text] if crate::duck_lists::is_contains(f.fun()) || ScalarFunctionExpr::try_downcast_func::<EndsWithFunc>(f).is_some() => word(column, text, &|p| Needle::text(p, false)),
+        [column, pattern, flags @ ..] if pondra_base::pg_matches::is_regexp_like(f.fun()) => {
+            let fold = match flags {
+                [] => false,
+                [flags] => match literal_text(flags)? {
+                    "" => false,
+                    "i" => true,
+                    _ => return None,
+                },
                 _ => return None,
-            },
-        };
-        return word(&args[0], &args[1], schema, |p| Needle::text(p, flags));
+            };
+            word(column, pattern, &|p| plain(p, fold))
+        }
+        _ => None,
     }
-    None
 }
 
-/// Whether `f` is Postgres's `regexp_like` (`pg_matches`).
-fn base_regexp_like(f: &ScalarFunctionExpr) -> bool { pondra_base::pg_matches::is_regexp_like(f.fun()) }
-
-/// `column ~ pattern` (or `~*`), over a pattern with no regular expression in it: its text, as a plain word.
-fn regex_word(column: &Arc<dyn PhysicalExpr>, pattern: &Arc<dyn PhysicalExpr>, fold: bool, schema: &Schema) -> Option<Ask> {
-    word(column, pattern, schema, |p| if p.chars().any(|c| "\\.^$|?*+()[]{}".contains(c)) { None } else { Needle::text(p, fold) })
-}
+/// What a regular expression that is plain text asks. None: it is more than that.
+fn plain(pattern: &str, fold: bool) -> Option<Needle> { if pattern.contains(|c| "\\.^$|?*+()[]{}".contains(c)) { None } else { Needle::text(pattern, fold) } }
 
 /// The text of a literal, if `e` is one.
 fn literal_text(e: &Arc<dyn PhysicalExpr>) -> Option<&str> {
@@ -150,7 +157,7 @@ fn literal_text(e: &Arc<dyn PhysicalExpr>) -> Option<&str> {
 
 /// `column` (a text column of the table, a cast between the text types allowed) against a literal `pattern` (not NULL), as `needle`
 /// says. A JSON column is text in a file: its lists are not asked.
-fn word(column: &Arc<dyn PhysicalExpr>, pattern: &Arc<dyn PhysicalExpr>, schema: &Schema, needle: impl FnOnce(&str) -> Option<Needle>) -> Option<Ask> {
+fn word(column: &Arc<dyn PhysicalExpr>, pattern: &Arc<dyn PhysicalExpr>, schema: &Schema, needle: &dyn Fn(&str) -> Option<Needle>) -> Option<Word> {
     let text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
     let inner = match column.downcast_ref::<CastExpr>() {
         Some(c) if text(c.cast_type()) => c.expr(),
@@ -163,10 +170,10 @@ fn word(column: &Arc<dyn PhysicalExpr>, pattern: &Arc<dyn PhysicalExpr>, schema:
         return None;
     }
     let p = literal_text(pattern)?;
-    Some(Ask::Word { column: col.name().to_string(), needle: Arc::new(needle(p)?) })
+    Some(Word { column: col.name().to_string(), needle: needle(p)? })
 }
 
-/// The rows of a sorted list of ranges that both `a` and `b` have.
+/// The rows that both `a` and `b`, sorted lists of ranges, have.
 fn both(a: &[Range<usize>], b: &[Range<usize>]) -> Vec<Range<usize>> {
     let (mut out, mut i, mut j) = (vec![], 0, 0);
     while i < a.len() && j < b.len() {
@@ -197,54 +204,22 @@ fn either(a: &[Range<usize>], b: &[Range<usize>]) -> Vec<Range<usize>> {
     out
 }
 
-/// `ranges`, moved on by `by` rows.
-fn moved(ranges: Vec<Range<usize>>, by: usize) -> Vec<Range<usize>> { ranges.into_iter().map(|r| r.start + by..r.end + by).collect() }
 
 /// The rows covered by `ranges`.
 fn covered(ranges: &[Range<usize>]) -> usize { ranges.iter().map(|r| r.len()).sum() }
 
-/// One text column's lists in a file: its segments' places in the file's bytes, and those decoded so far, from the first.
-#[derive(Default)]
-struct Col {
-    ranges: Vec<Range<u64>>,
-    segs: Vec<Segment>,
+/// A word's rows in one file, as its column's segments are read.
+#[derive(Clone)]
+enum Found {
+    /// Those of the segments read so far.
+    Rows(Vec<Range<usize>>),
+    /// Every row: the file lists none of the column's words, or a word in most rows of the first segment (the rest aren't read for it).
+    Every,
 }
 
-impl Col {
-    fn rows(&self) -> usize { self.segs.iter().map(Segment::rows).sum() }
-    fn complete(&self) -> bool { self.segs.len() == self.ranges.len() }
-}
-
-/// The rows of a file `ask` may keep, from the lists loaded: a column not listed keeps all, and one whose first segment keeps more
-/// than 3/4 of its rows is read as a whole too. A column whose lists are not all loaded is noted in `need` (its rows then keep all).
-fn keep(ask: &Ask, cols: &HashMap<String, Col>, rows: usize, need: &mut Vec<String>) -> Vec<Range<usize>> {
-    match ask {
-        Ask::Word { column, needle } => match cols.get(column) {
-            None => vec![0..rows],
-            Some(col) => {
-                let Some(first) = col.segs.first() else {
-                    need.push(column.clone());
-                    return vec![0..rows];
-                };
-                if 4 * covered(&first.may(needle)) > 3 * first.rows() {
-                    return vec![0..rows];
-                }
-                if !col.complete() {
-                    need.push(column.clone());
-                    return vec![0..rows];
-                }
-                let (mut out, mut at) = (vec![], 0);
-                for s in &col.segs {
-                    out = either(&out, &moved(s.may(needle), at));
-                    at += s.rows();
-                }
-                out
-            }
-        },
-        Ask::All(list) => list.iter().fold(vec![0..rows], |acc, a| both(&acc, &keep(a, cols, rows, need))),
-        Ask::Any(list) => list.iter().fold(vec![], |acc, a| either(&acc, &keep(a, cols, rows, need))),
-    }
-}
+/// Do so many of `rows` rows stay that finding them isn't worth it? (A read of rows here and there costs more a row than one of
+/// them all, and leaves DataFusion no row group to rule out as a bound comes.)
+fn most(kept: usize, rows: usize) -> bool { 4 * kept > 3 * rows }
 
 /// A file's answer: its rows, and the ranges of them the filter may keep (sorted, disjoint), read by `format`.
 #[derive(Clone)]
@@ -272,79 +247,86 @@ impl Shared {
     /// Whether the files asked so far keep so much that no more are asked.
     fn stopped(&self) -> bool {
         let (rows, kept) = (self.rows.load(Ordering::Relaxed), self.kept.load(Ordering::Relaxed));
-        self.asked.load(Ordering::Relaxed) >= FEW && 4 * kept > 3 * rows
+        self.asked.load(Ordering::Relaxed) >= FEW && most(kept, rows)
     }
 }
 
 /// The scan's files' config, if it is a scan of files.
 fn config(scan: &Arc<dyn ExecutionPlan>) -> Option<&FileScanConfig> { scan.downcast_ref::<DataSourceExec>()?.data_source().downcast_ref() }
 
-/// The rows of `file` the ask may keep, from its lists, read by the formats that have them (`TableFileFormat::words`). None: the file
-/// is read as it is.
-async fn lists(ask: &Ask, scan: &Arc<dyn ExecutionPlan>, ctx: &Arc<TaskContext>, file: &PartitionedFile) -> Option<Kept> {
+/// The rows of `file` that `ask` leaves, as its lists say, and the format that reads them (`TableFileFormat::words`). None: the file is
+/// read as it is.
+async fn lists(ask: &Arc<Ask>, scan: &Arc<dyn ExecutionPlan>, ctx: &Arc<TaskContext>, file: &PartitionedFile) -> Option<Kept> {
     let exec = scan.downcast_ref::<DataSourceExec>()?;
     let store = ctx.runtime_env().object_store(&config(scan)?.object_store_url).ok()?;
-    let mut format = None;
-    let mut found: Vec<(String, Listed)> = vec![];
-    for column in ask.columns() {
-        for f in crate::file_formats::all() {
-            if let Some(listed) = f.words(exec, ctx, file, &column).await {
-                format.get_or_insert(f);
-                found.push((column.clone(), listed));
+    let mut listed: Vec<(&str, &'static dyn TableFileFormat, Listed)> = vec![];
+    for w in &ask.words {
+        if listed.iter().any(|(c, ..)| *c == w.column) {
+            continue;
+        }
+        for format in crate::file_formats::all() {
+            if let Some(l) = format.words(exec, ctx, file, &w.column).await {
+                listed.push((&w.column, format, l));
                 break;
             }
         }
     }
-    let format = format?;
-    let rows = found.first()?.1.rows;
-    if found.iter().any(|(_, l)| l.rows != rows) {
+    let (format, rows) = listed.first().map(|(_, format, l)| (*format, l.rows))?;
+    let found = ask.words.iter().map(|w| if listed.iter().any(|(c, ..)| *c == w.column) { Found::Rows(vec![]) } else { Found::Every });
+    let (mut found, mut read): (Vec<Found>, _) = (found.collect(), vec![0; listed.len()]);
+    // (each column's first segment, then the others where it leaves enough out: a word in most rows costs one segment a file)
+    for first in [true, false] {
+        for ((column, _, l), read) in listed.iter().zip(&mut read) {
+            let of = |i: &usize| ask.words[*i].column == *column && matches!(found[*i], Found::Rows(_));
+            let words: Vec<usize> = (0..ask.words.len()).filter(of).collect();
+            let segments = if first { l.segments.get(..1)? } else { &l.segments[1..] };
+            if words.is_empty() || segments.is_empty() {
+                continue;
+            }
+            let bytes = store.get_ranges(&file.object_meta.location, segments).await.ok()?;
+            let (of, from) = (ask.clone(), *read);
+            let mut some: Vec<(usize, Vec<Range<usize>>)> = words.iter().map(|i| (*i, vec![])).collect();
+            // (a segment at a time: one of a big file's holds tens of MB decoded)
+            let (some, to) = tokio::task::spawn_blocking(move || {
+                let mut at = from;
+                for b in bytes {
+                    let segment = Segment::of(&b)?;
+                    for (i, rows) in &mut some {
+                        rows.extend(segment.may(&of.words[*i].needle).into_iter().map(|r| r.start + at..r.end + at));
+                    }
+                    at += segment.rows();
+                }
+                anyhow::Ok((some, at))
+            })
+            .await
+            .ok()?
+            .ok()?;
+            for (i, rows) in some {
+                match &mut found[i] {
+                    f if first && most(covered(&rows), to) => *f = Found::Every,
+                    Found::Rows(all) => all.extend(rows),
+                    Found::Every => {}
+                }
+            }
+            *read = to;
+        }
+        // (as far as is known: where the words that are in most rows leave most rows already, the others needn't be asked)
+        let every = |i: usize| if matches!(found[i], Found::Every) { vec![0..rows] } else { vec![] };
+        if first && most(covered(&ask.how.rows(rows, &every)), rows) {
+            return Some(Kept { format, rows, ranges: vec![0..rows] });
+        }
+    }
+    // (a list that doesn't say of every row says nothing)
+    let whole = |(i, w): (usize, &Word)| matches!(found[i], Found::Every) || listed.iter().zip(&read).any(|((c, ..), n)| *c == w.column && *n == rows);
+    if !ask.words.iter().enumerate().all(whole) {
         return None;
     }
-    let mut cols: HashMap<String, Col> = found.into_iter().map(|(name, l)| (name, Col { ranges: l.segments, segs: vec![] })).collect();
-    load(&store, file, rows, &mut cols, false).await?;
-    let mut need = vec![];
-    let first = keep(ask, &cols, rows, &mut need);
-    let ranges = if need.is_empty() {
-        first
-    } else {
-        load(&store, file, rows, &mut cols, true).await?;
-        for col in cols.values() {
-            if col.complete() && col.rows() != rows {
-                return None; // (the segments' rows don't add up to the file's)
-            }
-        }
-        need.clear();
-        keep(ask, &cols, rows, &mut need)
-    };
-    let ranges: Vec<Range<usize>> = ranges.into_iter().filter(|r| !r.is_empty() && r.end <= rows).collect();
-    Some(Kept { format, rows, ranges: either(&[], &ranges) })
-}
-
-/// Loads the lists of `cols` that aren't loaded yet: each column's first segment, or all of them (`all`), read together and decoded
-/// off the async threads. None when a read or a decode fails, or a column's segments hold more rows than the file's `rows`.
-async fn load(store: &Arc<dyn ObjectStore>, file: &PartitionedFile, rows: usize, cols: &mut HashMap<String, Col>, all: bool) -> Option<()> {
-    let mut asks: Vec<(String, Range<u64>)> = vec![];
-    for (name, col) in cols.iter() {
-        let upto = if all { col.ranges.len() } else { col.ranges.len().min(1) };
-        for r in col.ranges.get(col.segs.len()..upto).unwrap_or(&[]) {
-            asks.push((name.clone(), r.clone()));
-        }
-    }
-    if asks.is_empty() {
-        return Some(());
-    }
-    let places: Vec<Range<u64>> = asks.iter().map(|(_, r)| r.clone()).collect();
-    let bytes = store.get_ranges(&file.object_meta.location, &places).await.ok()?;
-    let decoded = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<(String, Segment)>> {
-        asks.into_iter().zip(bytes).map(|((name, _), b)| Ok((name, Segment::of(&b)?))).collect()
-    })
-    .await
-    .ok()?
-    .ok()?;
-    for (name, seg) in decoded {
-        cols.get_mut(&name)?.segs.push(seg);
-    }
-    cols.values().all(|c| c.rows() <= rows).then_some(())
+    let ranges = ask.how.rows(rows, &|i| match &found[i] {
+        Found::Rows(r) => either(r, &[]),
+        Found::Every => vec![0..rows],
+    });
+    let ranges = if most(covered(&ranges), rows) { vec![0..rows] } else { ranges };
+    Some(Kept { format, rows, ranges })
 }
 
 /// Whether the filter `predicate` rules `file` out on its statistics (as DataFusion's own file pruning does).
@@ -407,7 +389,7 @@ impl Debug for Morsels {
 
 impl Morselizer for Morsels {
     fn plan_file(&self, file: PartitionedFile) -> Result<Box<dyn MorselPlanner>> {
-        let listed = file.range.is_none() && file.object_meta.size >= LEAST && file.extension::<RangesOfRows>().is_some_and(|r| !r.words.is_empty());
+        let listed = file.object_meta.size >= LEAST && file.extension::<RangesOfRows>().is_some_and(|r| !r.words.is_empty());
         if !listed {
             return self.0.inner.plan_file(file);
         }
@@ -509,22 +491,16 @@ pub struct Asked {
 }
 
 impl Asked {
-    /// `scan` run asked, if it is a scan of files whose filter asks what the lists of one of its files carry: `above`, the predicate
-    /// of the filter over it (`FilterExec`: it stays there), else the scan's own filter.
-    fn of(scan: &Arc<dyn ExecutionPlan>, above: Option<&Arc<dyn PhysicalExpr>>) -> Option<Asked> {
-        let files = config(scan)?;
-        if files.limit.is_some() {
+    /// `scan` run asked, if it is a scan of files, some with word lists, whose own filter (the plan's, which stays above it) asks something of them.
+    /// (Which column a file lists is asked as it is read: a renamed one has its old name there.)
+    fn of(scan: &Arc<dyn ExecutionPlan>) -> Option<Asked> {
+        let files = config(scan).filter(|c| c.limit.is_none())?;
+        if !files.file_groups.iter().flat_map(|g| g.iter()).any(|f| f.extension::<RangesOfRows>().is_some_and(|r| !r.words.is_empty())) {
             return None;
         }
         let source = files.file_source();
-        let filter = match above {
-            Some(predicate) => predicate.clone(),
-            None => source.filter()?,
-        };
-        let ask = Arc::new(ask(&filter, source.table_schema().table_schema())?);
-        let columns = ask.columns();
-        let listed = files.file_groups.iter().flat_map(|g| g.iter()).any(|f| f.extension::<RangesOfRows>().is_some_and(|r| r.words.iter().any(|w| columns.contains(w))));
-        listed.then(|| Asked { scan: scan.clone(), ask, shared: Arc::default(), once: OnceLock::new() })
+        let ask = Arc::new(ask(&source.filter()?, source.table_schema().table_schema())?);
+        Some(Asked { scan: scan.clone(), ask, shared: Arc::default(), once: OnceLock::new() })
     }
 
     /// The scan over the same files, whose source asks.
@@ -536,7 +512,7 @@ impl Asked {
 }
 
 impl Runs for Asked {
-    fn again(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> { Ok(Asked::of(plan, None).map(|a| Arc::new(a) as Arc<dyn Runs>)) }
+    fn again(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> { Ok(Asked::of(plan).map(|a| Arc::new(a) as Arc<dyn Runs>)) }
 
     /// A fresh run asks again: the answers of the last run are its own.
     fn reset(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> { self.again(plan) }
@@ -558,7 +534,7 @@ impl Runs for Asked {
 
 /// `scan`, as it runs when its files' lists may be asked: shown as itself, asked where its filter and files allow (`Asked`).
 pub fn over(scan: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-    match Asked::of(scan, None) {
+    match Asked::of(scan) {
         Some(asked) => ShownExec::over(scan.clone(), Some(Arc::new(asked))),
         None => scan.clone(),
     }
@@ -577,7 +553,7 @@ impl WordLists {
 }
 
 impl PhysicalLooks for WordLists {
-    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool { any_exec(plan, &mut |p| p.is::<DataSourceExec>()) }
+    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool { any_exec(plan, &mut |p| ShownExec::as_is(p) && Asked::of(p).is_some()) }
 }
 
 impl PhysicalOptimizerRule for WordLists {
@@ -586,17 +562,7 @@ impl PhysicalOptimizerRule for WordLists {
             return Ok(plan);
         }
         crate::optimize::execs_down(plan, &mut |p| {
-            // (a filter over a scan: its predicate is what the scan asks, and the filter stays where it is)
-            if let Some(filter) = p.downcast_ref::<FilterExec>() {
-                let child = p.children()[0].clone();
-                if child.is::<DataSourceExec>() && ShownExec::as_is(&child) {
-                    if let Some(asked) = Asked::of(&child, Some(filter.predicate())) {
-                        let child = ShownExec::over(child, Some(Arc::new(asked)));
-                        return Ok(Transformed::yes(replace_children_if_necessary(p.clone(), vec![child])?));
-                    }
-                }
-            }
-            let asked = if p.is::<DataSourceExec>() && ShownExec::as_is(&p) { Asked::of(&p, None) } else { None };
+            let asked = if ShownExec::as_is(&p) { Asked::of(&p) } else { None };
             Ok(match asked {
                 Some(asked) => Transformed::yes(ShownExec::over(p, Some(Arc::new(asked)))),
                 None => Transformed::no(p),
