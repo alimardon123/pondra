@@ -76,7 +76,7 @@ use datafusion_physical_expr_common::physical_expr::fmt_sql;
 use futures::stream::{Stream, StreamExt};
 use log::trace;
 
-const FILTER_EXEC_DEFAULT_SELECTIVITY: u8 = 20;
+const FILTER_EXEC_DEFAULT_SELECTIVITY: f64 = 20.0;
 const FILTER_EXEC_DEFAULT_BATCH_SIZE: usize = 8192;
 
 /// FilterExec evaluates a boolean predicate against all input batches to determine which rows to
@@ -89,8 +89,9 @@ pub struct FilterExec {
     input: Arc<dyn ExecutionPlan>,
     /// Execution metrics
     metrics: ExecutionPlanMetricsSet,
-    /// Selectivity for statistics. 0 = no rows, 100 = all rows
-    default_selectivity: u8,
+    /// Selectivity for statistics, a percentage: 0 = no rows, 100 = all rows.
+    /// It may be a part of one: a key equal to a value keeps far less than 1%.
+    default_selectivity: f64,
     /// Properties equivalence properties, partitioning, etc.
     cache: Arc<PlanProperties>,
     /// The projection indices of the columns in the output schema of join
@@ -106,7 +107,7 @@ pub struct FilterExecBuilder {
     predicate: Arc<dyn PhysicalExpr>,
     input: Arc<dyn ExecutionPlan>,
     projection: Option<ProjectionRef>,
-    default_selectivity: u8,
+    default_selectivity: f64,
     batch_size: usize,
     fetch: Option<usize>,
 }
@@ -162,8 +163,11 @@ impl FilterExecBuilder {
     }
 
     /// Set the default selectivity
-    pub fn with_default_selectivity(mut self, default_selectivity: u8) -> Self {
-        self.default_selectivity = default_selectivity;
+    pub fn with_default_selectivity(
+        mut self,
+        default_selectivity: impl Into<f64>,
+    ) -> Self {
+        self.default_selectivity = default_selectivity.into();
         self
     }
 
@@ -192,7 +196,7 @@ impl FilterExecBuilder {
         }
 
         // Validate selectivity
-        if self.default_selectivity > 100 {
+        if !(0.0..=100.0).contains(&self.default_selectivity) {
             return plan_err!(
                 "Default filter selectivity value needs to be less than or equal to 100"
             );
@@ -256,9 +260,10 @@ impl FilterExec {
     /// Set the default selectivity
     pub fn with_default_selectivity(
         mut self,
-        default_selectivity: u8,
+        default_selectivity: impl Into<f64>,
     ) -> Result<Self, DataFusionError> {
-        if default_selectivity > 100 {
+        let default_selectivity = default_selectivity.into();
+        if !(0.0..=100.0).contains(&default_selectivity) {
             return plan_err!(
                 "Default filter selectivity value needs to be less than or equal to 100"
             );
@@ -305,7 +310,7 @@ impl FilterExec {
     }
 
     /// The default selectivity
-    pub fn default_selectivity(&self) -> u8 {
+    pub fn default_selectivity(&self) -> f64 {
         self.default_selectivity
     }
 
@@ -336,7 +341,7 @@ impl FilterExec {
         schema: &SchemaRef,
         input_stats: Statistics,
         predicate: &Arc<dyn PhysicalExpr>,
-        default_selectivity: u8,
+        default_selectivity: f64,
     ) -> Result<Statistics> {
         let (eq_columns, is_infeasible) = collect_equality_columns(predicate);
 
@@ -381,7 +386,7 @@ impl FilterExec {
                 // Without interval boundaries, use the default selectivity and
                 // apply the row-count constraints that still follow from the
                 // filter predicate.
-                let selectivity = default_selectivity as f64 / 100.0;
+                let selectivity = default_selectivity / 100.0;
                 let filtered_num_rows =
                     input_num_rows.with_estimated_selectivity(selectivity);
                 let mut cs = input_stats.to_inexact().column_statistics;
@@ -420,7 +425,7 @@ impl FilterExec {
     fn compute_properties(
         input: &Arc<dyn ExecutionPlan>,
         predicate: &Arc<dyn PhysicalExpr>,
-        default_selectivity: u8,
+        default_selectivity: f64,
         projection: Option<&[usize]>,
     ) -> Result<PlanProperties> {
         // Combine the equal predicates with the input equivalence properties
@@ -868,7 +873,8 @@ impl ExecutionPlan for FilterExec {
                     protobuf::FilterExecNode {
                         input: Some(Box::new(input)),
                         expr: Some(expr),
-                        default_filter_selectivity: self.default_selectivity() as u32,
+                        default_filter_selectivity: self.default_selectivity().round()
+                            as u32,
                         projection,
                         batch_size: self.batch_size() as u32,
                         fetch: self.fetch().map(|f| f as u32),
@@ -906,7 +912,8 @@ impl FilterExec {
             "FilterExec",
             "expr",
         )?;
-        let filter_selectivity = filter.default_filter_selectivity.try_into();
+        let filter_selectivity: Result<u8, _> =
+            filter.default_filter_selectivity.try_into();
 
         // `None` is encoded as the full identity projection. Reconstruct it only
         // when all input columns are present in order, leaving an empty list as
@@ -2170,6 +2177,11 @@ mod tests {
             StatisticsContext::new().compute(&filter, &StatisticsArgs::new())?;
         assert_eq!(statistics.num_rows, Precision::Inexact(400));
         assert_eq!(statistics.total_byte_size, Precision::Inexact(1600));
+        // A part of one percent
+        let filter = filter.with_default_selectivity(0.5)?;
+        let statistics =
+            StatisticsContext::new().compute(&filter, &StatisticsArgs::new())?;
+        assert_eq!(statistics.num_rows, Precision::Inexact(5));
         Ok(())
     }
 
