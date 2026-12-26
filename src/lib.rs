@@ -210,6 +210,7 @@ mod whole_table; // (`TABLE t`, a query of all a table's rows: `SELECT * FROM t`
 mod unnest_rows; // (a volatile item beside an unnest drawn for each row it makes, as Postgres draws it: `optimize::analyzer_rules_with`)
 #[cfg(feature = "lake")] mod numbers_in_turn;
 #[cfg(feature = "lake")] mod numbers_in_order;
+#[cfg(feature = "lake")] mod slices;
 mod set_all;
 mod checked;
 mod decimal_sums;
