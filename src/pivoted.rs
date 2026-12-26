@@ -16,13 +16,14 @@
 use crate::few_groups::{near, MANY};
 use crate::fvar::is_whole;
 use crate::optimize::weighed;
+use crate::undecided::safe;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{Column, DFSchema, ExprSchema, Result, ScalarValue};
 use datafusion::functions::core::expr_fn::coalesce;
 use datafusion::functions_aggregate::expr_fn::{count, sum};
 use datafusion::logical_expr::expr::{AggregateFunction, Case};
-use datafusion::logical_expr::{cast, lit, Aggregate, AggregateUDF, Expr, ExprSchemable, LogicalPlan, Operator, Projection};
+use datafusion::logical_expr::{cast, lit, Aggregate, AggregateUDF, Expr, ExprSchemable, LogicalPlan, Projection};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use std::sync::Arc;
 
@@ -109,43 +110,6 @@ fn exact(e: &Expr, schema: &DFSchema) -> bool {
         (_, Ok(DataType::Decimal128(p, _))) => p <= 28,
         (_, Ok(t)) => is_whole(&t),
         (_, Err(_)) => false,
-    }
-}
-
-/// Whether `e` gives a value for every row, whatever is in it: a column, a literal, sums and products of DECIMALs whose type has
-/// room for every value, a comparison, and a CASE, an AND or an OR of such.
-pub(crate) fn safe(e: &Expr, schema: &DFSchema) -> bool {
-    use Operator::{And, Eq, Gt, GtEq, IsDistinctFrom, IsNotDistinctFrom, Lt, LtEq, NotEq, Or};
-    let decimal = |e: &Expr| matches!(e.get_type(schema), Ok(DataType::Decimal128(p, _)) if p < 38);
-    match e {
-        Expr::Column(_) | Expr::Literal(..) => true,
-        Expr::Alias(a) => safe(&a.expr, schema),
-        Expr::Not(e) | Expr::IsNull(e) | Expr::IsNotNull(e) => safe(e, schema),
-        Expr::BinaryExpr(b) if matches!(b.op, And | Or | Eq | NotEq | Lt | LtEq | Gt | GtEq | IsDistinctFrom | IsNotDistinctFrom) => safe(&b.left, schema) && safe(&b.right, schema),
-        Expr::Case(c) => {
-            let parts = c.expr.iter().chain(c.when_then_expr.iter().flat_map(|(when, then)| [when, then])).chain(&c.else_expr);
-            parts.into_iter().all(|e| safe(e, schema))
-        }
-        Expr::BinaryExpr(b) => matches!(b.op, Operator::Plus | Operator::Minus | Operator::Multiply) && decimal(e) && decimal(&b.left) && decimal(&b.right) && safe(&b.left, schema) && safe(&b.right, schema),
-        Expr::Cast(c) => {
-            let (Ok(from), to) = (c.expr.get_type(schema), c.field.data_type()) else { return false };
-            let digits = |t: &DataType| match t {
-                DataType::Int8 | DataType::UInt8 => Some((3, 0)),
-                DataType::Int16 | DataType::UInt16 => Some((5, 0)),
-                DataType::Int32 | DataType::UInt32 => Some((10, 0)),
-                DataType::Int64 => Some((19, 0)),
-                DataType::Decimal128(p, s) => Some((i32::from(*p) - i32::from(*s), i32::from(*s))),
-                _ => None,
-            };
-            let room = |t: &DataType| match t {
-                DataType::Int64 => Some((18, 0)), // (not every number of 19 digits)
-                DataType::Decimal128(..) => digits(t),
-                _ => None,
-            };
-            let fits = |to: &DataType| matches!((digits(&from), room(to)), (Some((w, s)), Some((tw, ts))) if tw >= w && ts >= s);
-            (from == *to || fits(to)) && safe(&c.expr, schema)
-        }
-        _ => false,
     }
 }
 

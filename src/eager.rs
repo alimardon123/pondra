@@ -177,7 +177,7 @@ fn first(a: &Aggregate, near: Option<bool>) -> Result<Option<LogicalPlan>> {
         return Ok(None);
     }
     // (a row a dimension's join drops has its arguments worked out now: `10 / qty` may fail on one)
-    if !parts.iter().all(|p| crate::pivoted::safe(p.arg(), schema)) {
+    if !parts.iter().all(|p| crate::undecided::safe(p.arg(), schema)) {
         return Ok(None);
     }
     let dim = |e: &Expr| -> Option<bool> {
@@ -405,7 +405,7 @@ mod tests {
             assert_eq!(got, answer(&without, &sql).await?.0, "{sql}");
         }
         // (what can fail isn't asked of the rows a filtered dimension drops)
-        for (arg, first) in [("CASE WHEN qty > 3 THEN price ELSE 0 END", true), ("10 / (qty - 5)", false)] {
+        for (arg, first) in [("CASE WHEN qty > 3 THEN price ELSE 0 END", true), ("((price - 0.5) * 2 + price) / 2", true), ("10 / (qty - 5)", false)] {
             let sql = format!("SELECT year, sum({arg}) AS s FROM sales, (SELECT * FROM day WHERE year = 2001) d WHERE sales.day = d.id AND qty <> 5 GROUP BY year");
             let (got, plan) = answer(&with, &sql).await?;
             assert_eq!(plan.contains("__eager_0"), first, "{sql}: {plan}");
