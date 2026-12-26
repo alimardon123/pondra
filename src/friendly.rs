@@ -3714,7 +3714,7 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
 }
 
 /// The items of a list written out in a statement, as an IN's: `ARRAY['a', 'b']`, `[1, 2]`, and what drivers send for an array,
-/// `'{1,2}'::int4[]`. None for one with a NULL in it, with nothing or with very many, and one of a type that reads its items by
+/// `'{1,2}'::int4[]`, or the `CAST(make_array('1', '2') AS INT4[])` it is by then (`pg_text::array_literals`). None for one with a NULL in it, with nothing or with very many, and one of a type that reads its items by
 /// more than what they say (`'{…}'::uuid[]`).
 fn written_out(list: &Expr) -> Option<Vec<Expr>> {
     let whole = |e: &Expr| {
@@ -3729,7 +3729,7 @@ fn written_out(list: &Expr) -> Option<Vec<Expr>> {
         Expr::Array(a) if a.elem.iter().all(whole) || a.elem.iter().all(text) => a.elem.clone(),
         Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => said(s)?.into_iter().map(quoted).collect(),
         Expr::Cast { expr, data_type: DataType::Array(ArrayElemTypeDef::SquareBracket(of, None)), format: None, .. } => {
-            let Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) = &**expr else { return None };
+            let texts = literal_texts(expr).or_else(|| said(string_of(expr)?))?;
             let most = match **of {
                 DataType::Int2(None) | DataType::SmallInt(None) => i16::MAX as i64,
                 DataType::Int4(None) | DataType::Int(None) | DataType::Integer(None) => i32::MAX as i64,
@@ -3745,7 +3745,7 @@ fn written_out(list: &Expr) -> Option<Vec<Expr>> {
                 }),
                 _ => None,
             };
-            said(s)?.into_iter().map(item).collect::<Option<_>>()?
+            texts.into_iter().map(item).collect::<Option<_>>()?
         }
         _ => return None,
     };
@@ -6127,10 +6127,12 @@ mod tests {
             ("NOT a = SOME (([1, 2])) IS NULL", "NOT a IN (1, 2) IS NULL"),
             ("a = ANY('{1,\"b, c\"}')", "a IN ('1', 'b, c')"),
             ("a = ANY('{1,b}'::text[])", "a IN ('1'::TEXT, 'b'::TEXT)"),
+            ("a = ANY(CAST(make_array('1', '-2') AS INT4[]))", "a IN (1, -2)"),
+            ("a = ANY(ARRAY['1', 'b']::varchar[])", "a IN ('1'::TEXT, 'b'::TEXT)"),
         ] {
             assert_eq!(read(sql), is, "{sql}");
         }
-        for sql in ["a = ANY('{}'::int[])", "a = ANY('{1,NULL}'::int[])", "a = ANY('{70000}'::int2[])", "a = ANY('{x}'::uuid[])", "a = ANY(ARRAY[1, 1.5])", "a = ANY(ARRAY[[1, 2]])", "a = ANY(b)", "a = ANY(ARRAY[1] || b)", "a > ANY('{1}')", "a <> ANY('{1}')", "a = ALL('{1}')"] {
+        for sql in ["a = ANY('{}'::int[])", "a = ANY('{1,NULL}'::int[])", "a = ANY(CAST(make_array('1', NULL) AS INT[]))", "a = ANY('{70000}'::int2[])", "a = ANY('{x}'::uuid[])", "a = ANY(ARRAY[1, 1.5])", "a = ANY(ARRAY[[1, 2]])", "a = ANY(b)", "a = ANY(ARRAY[1] || b)", "a > ANY('{1}')", "a <> ANY('{1}')", "a = ALL('{1}')"] {
             assert!(read(sql).starts_with(if sql.contains("ALL") { "pondra_all(" } else { "pondra_any(" }), "{sql}: {}", read(sql));
         }
         assert!(read(&format!("a = ANY('{{{}}}')", vec!["1"; 201].join(","))).starts_with("pondra_any("));
