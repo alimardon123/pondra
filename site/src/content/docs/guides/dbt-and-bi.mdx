@@ -169,8 +169,9 @@ restart.
 - **Power BI Desktop itself** runs only on Windows, so it isn't run here. Its PostgreSQL connector
   talks through Npgsql 4.0, and its ODBC connector through psqlODBC: both are tested.
 - **Indexes:** a keyed table's primary key shows as an index. `CREATE INDEX` is accepted and kept as
-  an object (it shows in `pg_indexes`), but nothing is built for it: the files' column ranges do the
-  finding. See [Indexes](/pondra/sql/statements/#indexes).
+  an object (it shows in `pg_indexes`). Each file written while it exists carries a Bloom filter for a
+  plain text or whole-number column it names, so `c = …` skips row groups; the files' column ranges do the
+  rest. See [Indexes](/pondra/sql/statements/#indexes).
 - **Transactions:** the statements between `BEGIN` and `COMMIT` are one commit, `READ COMMITTED`
   with row locks by default, as in Postgres (`REPEATABLE READ` refuses a conflicting `COMMIT` with
   `40001`). A failed statement fails the whole transaction: `COMMIT` then rolls it back. See

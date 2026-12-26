@@ -258,6 +258,9 @@ const KINDS: &[(&str, Parse)] = &[
     ("wait", pipeline_word),
 ];
 
+/// Whether `word` opens a script's block (`KINDS`): a clause may not claim it (`clauses::reserved`).
+pub(crate) fn opens_a_block(word: &str) -> bool { KINDS.iter().any(|(w, _)| w.eq_ignore_ascii_case(word)) }
+
 struct Reader<'a> {
     text: &'a str,
     t: Vec<Tok>,
@@ -394,7 +397,7 @@ fn parse(text: &str) -> Result<Steps> {
 
 static OPENER: LazyLock<regex::Regex> = LazyLock::new(|| {
     let words = KINDS.iter().map(|(w, _)| *w).collect::<Vec<_>>().join("|");
-    regex::Regex::new(&format!(r"(?is)^(?:[a-z_]\w*\s*:\s*)?(?:{words}|\$\w+\s*=\s*async)\b")).expect("a regex")
+    regex::Regex::new(&format!(r"(?is)^(?:[^\W\d]\w*\s*:\s*)?(?:{words}|\$\w+\s*=\s*async)\b")).expect("a regex")
 });
 
 /// Is `sql` a statement only a script has (a block, a branch, a loop, `PRINT`, `RAISE`, …), or one
@@ -756,8 +759,14 @@ impl<'a> Runner<'a> {
             let quoted = name.split('.').map(|p| format!("\"{}\"", p.replace('"', "\"\""))).collect::<Vec<_>>().join(".");
             s.replace_range(m.start()..close + 1, &quoted);
         }
-        Ok(s)
+        // (last: a statement's clauses of the installed extensions read into Pondra's SQL, so every statement of a script, a block,
+        // a body or a loop's query meets them at its turn, after an INSTALL before it: `clauses::read`)
+        Ok(self.clauses(&s).await?.unwrap_or(s))
     }
+
+    /// The installed extensions' clauses read into Pondra's SQL in one statement of the script (`clauses::read`): None when no
+    /// clause changed it.
+    async fn clauses(&self, s: &str) -> Result<Option<String>> { crate::statement::read_text(self.app, &self.who, s).await }
 
     /// `$r.col` → `$r__col`, for the loops' rows in force.
     fn dotted(&self, s: &str) -> String {
@@ -815,12 +824,14 @@ impl<'a> Runner<'a> {
     /// before its macros are read in (`prepare`): a view made keeps its comments (`authored.rs`).
     /// `at`: where it starts in the script's text.
     async fn plain(&mut self, s: &str, at: usize, path: &str) -> Result<()> {
-        let sent = s.to_string();
-        crate::authored::sent(&sent, self.plain_as_sent(s, at, path)).await
+        // (the clauses are read first, so what a view or a procedure keeps as its text is the text its clauses made: `authored`)
+        let read = self.clauses(s).await?.unwrap_or_else(|| s.to_string());
+        crate::authored::sent(&read, self.plain_as_sent(s, &read, at, path)).await
     }
 
-    async fn plain_as_sent(&mut self, written: &str, at: usize, path: &str) -> Result<()> {
-        let s = self.ready(written).await?;
+    /// `read`: the statement `written` with its clauses read, which runs.
+    async fn plain_as_sent(&mut self, written: &str, read: &str, at: usize, path: &str) -> Result<()> {
+        let s = self.ready(read).await?;
         let job = self.job.as_ref().map(|j| if path.is_empty() { j.clone() } else { format!("{j}:{path}") });
         let ready = crate::codes::Places::of(&s, written);
         let (s, sent) = match crate::vars::change(&s) {

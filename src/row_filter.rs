@@ -147,7 +147,7 @@ fn why_not(x: &Expr, table: &str, schema: &Schema, state: &datafusion::execution
         Expr::Value(ValueWithSpan { value: Value::Placeholder(p), .. }) => Some(coded("0A000", format!("a filter on rows takes no parameter ({p})"))),
         _ if names_reader(x) || names_roles(x) => None,
         Expr::Identifier(i) => {
-            let name = if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() };
+            let name = crate::text::ident(i);
             schema.field_with_name(&name).is_err().then(|| coded("42703", format!("{table} has no column {name}")))
         }
         Expr::CompoundIdentifier(_) => Some(coded("42601", format!("a filter on rows names {table}'s columns by themselves: {x}"))),
