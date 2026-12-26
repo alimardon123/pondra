@@ -1,4 +1,4 @@
-# ADR-130: one profile for every platform's release, and fat LTO where it still pays
+# ADR-132: one profile for every platform's release, and fat LTO where it still pays
 
 **Date:** 2026-12-26 · **Status:** accepted, built · **Replaces:** ADR-110's "Other platforms"
 
