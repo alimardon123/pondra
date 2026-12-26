@@ -389,11 +389,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    the WHERE (`txn::met_here`). `a_change_by_another_column_changes_what_the_planned_one_does`,
    `a_point_by_another_column_is_the_plans_for_a_capped_filtered_or_changing_reader`, `tests/forms/change_by_column.slt`.
 586. **What is worked out over the rows found is what a plan of the whole statement answers** (`serve::worked`, ADR-125): the rows are
-   567's, every one that meets the WHERE, and the rest of the statement runs over them in the types a scan gives them. Its plan is kept by its
+   567's, or 584's joined to them, every one that meets what of the WHERE a look can ask, and the rest of the statement, with what is left of the WHERE, runs over them in the types a scan gives them.
+   What is left of an outer join's ON has no place there, so it is planned. Its plan is kept by its
    text, so it takes nothing that a session, a user or a moment changes: the functions of `KNOWN` alone, no parameter outside the
    WHERE, and only a session in the lake's own settings and UTC. Each run starts every step anew (`fresh::renew`: the first rows of a sort
    keep a bound, which would drop another parent's rows). What goes wrong in it is planned whole.
-   `a_point_by_another_column_answers_what_the_plan_answers`, `tests/forms/worked_out.slt`.
+   `a_point_by_another_column_answers_what_the_plan_answers`, `a_join_by_key_answers_what_the_plan_answers`,
+   `tests/forms/worked_out.slt`, `tests/forms/worked_joins.slt`.
 590. **A scan that finds a join's rows by their keys first leaves out only what the join would** (`keys_first`, ADR-126): it goes by the join's own
    filter as it lies in the scan, never by one made beside it, and not where the filter or a condition beside it may fail on a row
    (`undecided::may_fail`), as a condition below the join may be what keeps that row out. Its two ways are of one scan, and all its partitions take the same.
