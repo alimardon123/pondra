@@ -1,0 +1,206 @@
+//! A name written without quotes is in lower case, whatever letters it is written in, as Postgres's lexer reads it. The planner
+//! reads most names so, but takes a table function's (`FROM GENERATE_SERIES(1, 3)`) and those a star leaves out, replaces or
+//! renames (`* REPLACE (C + 1 AS C)`) as they are written: these are put in lower case here, in the caller's statement and in a
+//! view's or a macro's body the expander put in it.
+use datafusion::sql::sqlparser::ast::{ExcludeSelectItem, Ident, ObjectName, ObjectNamePart, RenameSelectItem, Select, SelectItem, Statement, TableFactor, VisitorMut, WildcardAdditionalOptions};
+use datafusion::sql::sqlparser::keywords::Keyword;
+use datafusion::sql::sqlparser::tokenizer::Token;
+use std::ops::ControlFlow;
+use std::sync::LazyLock;
+
+/// The front's look (`passes.rs`): capitals in such a name.
+pub(crate) fn pass() -> crate::passes::Pass {
+    crate::passes::Pass { name: "folded.capitals", order: 4, words: vec!["from", "using", "exclude", "except", "replace", "rename"], marks: vec![], literals: false, run: crate::passes::Run::Wants(wanted) }
+}
+
+/// After the expander, whose views and macros have such names too.
+pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "folded.names", order: 32, looks: &["folded.capitals"], run: tree } }
+
+fn tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], _: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, anyhow::Result<bool>> {
+    Box::pin(std::future::ready(Ok(fold(stmts))))
+}
+
+/// `stmts`, such names in lower case. Whether any was written otherwise.
+fn fold(stmts: &mut [Statement]) -> bool {
+    let mut names = Names(false);
+    for s in stmts.iter_mut() {
+        let _ = crate::walk::visit_mut(s, &mut names);
+    }
+    names.0
+}
+
+fn wanted(sql: &str) -> bool {
+    static CALLED: LazyLock<regex::Regex> = LazyLock::new(|| crate::text::look(r"(?s)\b(?i:from|using)\b.*[A-Z]\w*\s*\("));
+    static STARRED: LazyLock<regex::Regex> = LazyLock::new(|| crate::text::look(r"\*\s*(?i:exclude|except|replace|rename)\b"));
+    STARRED.is_match(sql) && sql.bytes().any(|b| b.is_ascii_uppercase()) || CALLED.is_match(sql) && called(sql)
+}
+
+/// Whether a function with capitals in its name is called where a FROM or a USING names a table. (`COUNT(…)` in a list isn't
+/// one, so a statement written in capitals is not read as a tree for that.)
+fn called(sql: &str) -> bool {
+    let Some(tokens) = crate::text::tokens(sql) else { return false };
+    let tokens = tokens.solid_refs();
+    let word = |i: usize, among: &[&str]| matches!(tokens.get(i), Some(Token::Word(w)) if w.quote_style.is_none() && among.iter().any(|x| w.value.eq_ignore_ascii_case(x)));
+    // (for each bracket still open, whether its commas part tables)
+    let mut tables = vec![false];
+    for (i, token) in tokens.iter().enumerate() {
+        let parts = tables.last().copied().unwrap_or(false);
+        let next = match token {
+            Token::RParen => {
+                tables.pop();
+                continue;
+            }
+            Token::LParen => {
+                // (a FROM's own brackets: `FROM (Range(3) CROSS JOIN t)`)
+                let own = i > 0 && (starts(&word, i - 1) || parts && matches!(tokens[i - 1], Token::Comma | Token::LParen));
+                tables.push(own);
+                own
+            }
+            Token::Comma => parts,
+            _ => {
+                if let Some(t) = tables.last_mut() {
+                    *t = word(i, &["from", "using"]) || parts && !word(i, &["select", "where", "group", "having", "order", "limit"]);
+                }
+                starts(&word, i)
+            }
+        };
+        if next && capitals_called(&tokens[i + 1..]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a table's name may stand after the word at `i`.
+fn starts(word: &impl Fn(usize, &[&str]) -> bool, i: usize) -> bool { word(i, &["from", "using", "join", "lateral", "apply"]) }
+
+/// Whether `tokens` begin with a call whose name has capitals out of quotes: `Range(`, `s.Range(`, not `VALUES (`.
+fn capitals_called(tokens: &[&Token]) -> bool {
+    let mut any = false;
+    if matches!(tokens.first(), Some(Token::Word(w)) if matches!(w.keyword, Keyword::VALUES | Keyword::SELECT | Keyword::LATERAL | Keyword::TABLE | Keyword::ONLY)) {
+        return false;
+    }
+    for (i, token) in tokens.iter().enumerate() {
+        match token {
+            Token::Word(w) if i % 2 == 0 => any |= w.quote_style.is_none() && w.value.bytes().any(|b| b.is_ascii_uppercase()),
+            Token::Period if i % 2 == 1 => {}
+            Token::LParen if i % 2 == 1 => return any,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Puts such names in lower case.
+struct Names(bool);
+
+impl Names {
+    fn ident(&mut self, i: &mut Ident) {
+        let read = crate::text::ident(i);
+        if read != i.value {
+            i.value = read;
+            self.0 = true;
+        }
+    }
+
+    fn name(&mut self, n: &mut ObjectName) {
+        for part in &mut n.0 {
+            if let ObjectNamePart::Identifier(i) = part {
+                self.ident(i);
+            }
+        }
+    }
+
+    /// The names a star's options give.
+    fn star(&mut self, item: &mut SelectItem) {
+        let (SelectItem::Wildcard(o) | SelectItem::QualifiedWildcard(_, o)) = item else { return };
+        let WildcardAdditionalOptions { opt_exclude, opt_except, opt_replace, opt_rename, .. } = o;
+        match opt_exclude {
+            Some(ExcludeSelectItem::Single(n)) => self.name(n),
+            Some(ExcludeSelectItem::Multiple(ns)) => ns.iter_mut().for_each(|n| self.name(n)),
+            None => {}
+        }
+        if let Some(e) = opt_except {
+            std::iter::once(&mut e.first_element).chain(&mut e.additional_elements).for_each(|i| self.ident(i));
+        }
+        opt_replace.iter_mut().flat_map(|r| &mut r.items).for_each(|r| self.ident(&mut r.column_name));
+        let renamed = match opt_rename {
+            Some(RenameSelectItem::Single(p)) => std::slice::from_mut(p),
+            Some(RenameSelectItem::Multiple(ps)) => &mut ps[..],
+            None => &mut [],
+        };
+        for r in renamed {
+            self.ident(&mut r.ident);
+            self.ident(&mut r.alias);
+        }
+    }
+}
+
+impl VisitorMut for Names {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, f: &mut TableFactor) -> ControlFlow<()> {
+        if let TableFactor::Table { name, args: Some(_), .. } | TableFactor::Function { name, .. } = f {
+            self.name(name);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<()> {
+        s.projection.iter_mut().for_each(|i| self.star(i));
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_statement(&mut self, s: &mut Statement) -> ControlFlow<()> {
+        let returning = match s {
+            Statement::Insert(i) => &mut i.returning,
+            Statement::Update(u) => &mut u.returning,
+            Statement::Delete(d) => &mut d.returning,
+            _ => return ControlFlow::Continue(()),
+        };
+        returning.iter_mut().flatten().for_each(|i| self.star(i));
+        ControlFlow::Continue(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn folded(sql: &str) -> (bool, String) {
+        let mut stmts = crate::parsed::pondra(sql).unwrap();
+        let changed = super::fold(&mut stmts);
+        (changed, stmts.iter().map(crate::text::print).collect::<Vec<_>>().join("; "))
+    }
+
+    /// What the look finds is what is folded, and nothing else in the statement moves.
+    #[test]
+    fn a_name_the_planner_reads_as_written_is_put_in_lower_case() {
+        for (sql, want) in [
+            ("SELECT X FROM GENERATE_SERIES(1, 3)", "SELECT X FROM generate_series(1, 3)"),
+            ("SELECT * FROM T JOIN Range(3) ON true", "SELECT * FROM T JOIN range(3) ON true"),
+            ("SELECT * FROM t, u AS U(A, B), S.Range(3)", "SELECT * FROM t, u AS U (A, B), s.range(3)"),
+            ("SELECT * FROM (Range(3) CROSS JOIN t)", "SELECT * FROM (range(3) CROSS JOIN t)"),
+            ("SELECT (SELECT max(V) FROM t, /* a */ Range(3)) FROM t", "SELECT (SELECT max(V) FROM t, range(3)) FROM t"),
+            ("MERGE INTO t USING Range(3) AS r ON t.a = r.value WHEN MATCHED THEN DELETE", "MERGE INTO t USING range(3) AS r ON t.a = r.value WHEN MATCHED THEN DELETE"),
+            ("SELECT * EXCLUDE (Id) FROM T", "SELECT * EXCLUDE (id) FROM T"),
+            ("SELECT t.* replace (X + 1 AS X) FROM t", "SELECT t.* REPLACE (X + 1 AS x) FROM t"),
+            ("SELECT * RENAME (A AS \"B\") FROM t", "SELECT * RENAME (a AS \"B\") FROM t"),
+            ("DELETE FROM t RETURNING * EXCLUDE (Id)", "DELETE FROM t RETURNING * EXCLUDE (id)"),
+        ] {
+            assert!(super::wanted(sql), "{sql}");
+            assert_eq!(folded(sql), (true, want.to_string()));
+        }
+        for sql in [
+            "SELECT Y, SUM(X) FROM T WHERE X > ABS(Y) GROUP BY Y",
+            "SELECT * FROM (SELECT A, COUNT(*) FROM T WHERE A IN (1, ABS(B)) GROUP BY A, LOWER(B)) AS X (A, B), U ORDER BY A, ABS(B)",
+            "SELECT * FROM T JOIN U USING (A, B), V WHERE COALESCE(A, B) = 1",
+            "SELECT * FROM (VALUES (1), (2)) AS V (A) JOIN LATERAL (SELECT (A + 1) AS B) AS L ON true",
+            "SELECT * FROM (SELECT (A) FROM VALUES (1) AS V (A))",
+            "SELECT * FROM \"Range\"(3)",
+            "SELECT * EXCLUDE (\"Id\") FROM t",
+            "SELECT * FROM range(3)",
+        ] {
+            assert!(!super::called(sql), "{sql}");
+            assert!(!folded(sql).0, "{sql}");
+        }
+    }
+}
