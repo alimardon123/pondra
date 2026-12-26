@@ -978,7 +978,7 @@ pub(crate) async fn may_lock(app: &crate::app::App, ddls: &[crate::ddl::Ddl], by
 /// DROP ROLE does, and what UNINSTALL does to an extension's job role (`ext_jobs`), in the same commit as its other records.
 pub(crate) async fn leaving(lake: &Lake, names: &[String]) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
     let mut puts = vec![];
-    for (who, mut u) in USERS.all(&lake.cat).await? {
+    for (who, mut u) in USERS.all(&lake.cat).await?.into_iter().filter(|(who, _)| !names.contains(who)) { // (one that goes itself is only removed)
         let before = u.roles.len();
         u.roles.retain(|r| !names.contains(r));
         if u.roles.len() != before {
