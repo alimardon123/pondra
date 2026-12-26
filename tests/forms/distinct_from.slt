@@ -71,3 +71,27 @@ SELECT id, 'x' = doc ->> 'a' IS NOT NULL FROM docs ORDER BY id
 1 true
 2 true
 3 false
+
+# A grouping joined so to a filtered table keeps its group of the NULL key: only the filter's keys are grouped, and a NULL is one.
+statement ok
+CREATE TABLE paid (who INT, amount INT)
+
+statement ok
+INSERT INTO paid VALUES (1, 10), (1, 20), (2, 5), (NULL, 7), (NULL, 8)
+
+statement ok
+CREATE TABLE asked (who INT, open BOOLEAN)
+
+statement ok
+INSERT INTO asked VALUES (1, true), (NULL, true), (2, false)
+
+query II
+SELECT g.who, g.total FROM (SELECT who, sum(amount) AS total FROM paid GROUP BY who) g JOIN asked ON g.who IS NOT DISTINCT FROM asked.who WHERE asked.open ORDER BY g.total
+----
+NULL 15
+1 30
+
+query II
+SELECT g.who, g.total FROM (SELECT who, sum(amount) AS total FROM paid GROUP BY who) g JOIN asked ON g.who = asked.who WHERE asked.open ORDER BY g.total
+----
+1 30
