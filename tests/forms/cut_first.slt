@@ -200,3 +200,140 @@ SELECT a FROM (SELECT a FROM (SELECT unnest(ARRAY[id, 100]) AS id2, x::int, name
 
 statement ok
 DROP TABLE cut_l
+
+statement ok
+CREATE TABLE cut_s (id INT PRIMARY KEY, name TEXT, points INT, k INT)
+
+statement ok
+INSERT INTO cut_s SELECT i, 'n' || i, (i * 37) % 41, i % 3 FROM generate_series(1, 40) AS s(i)
+
+# (what is worked out over a sorted subquery comes in its order: batches of two rows, so that there are some to deal out)
+statement ok
+SET datafusion.execution.batch_size = 2
+
+query T
+SELECT upper(name) AS n FROM (SELECT * FROM cut_s ORDER BY points DESC) q
+----
+N31
+N21
+N11
+N1
+N32
+N22
+N12
+N2
+N33
+N23
+N13
+N3
+N34
+N24
+N14
+N4
+N35
+N25
+N15
+N5
+N36
+N26
+N16
+N6
+N37
+N27
+N17
+N7
+N38
+N28
+N18
+N8
+N39
+N29
+N19
+N9
+N40
+N30
+N20
+N10
+
+query II
+SELECT k, points * 2 AS p FROM (SELECT * FROM cut_s ORDER BY k, points) q OFFSET 30
+----
+2 24
+2 28
+2 38
+2 42
+2 48
+2 52
+2 62
+2 66
+2 72
+2 76
+
+query T
+SELECT upper(name) || k AS n FROM (SELECT name, k FROM (SELECT * FROM cut_s ORDER BY id) p WHERE k = 1) q
+----
+N11
+N41
+N71
+N101
+N131
+N161
+N191
+N221
+N251
+N281
+N311
+N341
+N371
+N401
+
+query T
+SELECT upper(name) AS n FROM (SELECT * FROM cut_s ORDER BY points DESC LIMIT 12) q
+----
+N31
+N21
+N11
+N1
+N32
+N22
+N12
+N2
+N33
+N23
+N13
+N3
+
+query IT
+SELECT k, upper(name) AS n FROM (SELECT k, name FROM cut_s ORDER BY k, points DESC) q LIMIT 20 OFFSET 5
+----
+0 N15
+0 N36
+0 N6
+0 N27
+0 N18
+0 N39
+0 N9
+0 N30
+1 N31
+1 N1
+1 N22
+1 N13
+1 N34
+1 N4
+1 N25
+1 N16
+1 N37
+1 N7
+1 N28
+1 N19
+
+query ITT
+SELECT sum(length(n)), min(n), max(n) FROM (SELECT k, upper(name) AS n FROM (SELECT k, name FROM cut_s ORDER BY k, points DESC) q OFFSET 35) z
+----
+14 N17 N8
+
+statement ok
+RESET datafusion.execution.batch_size
+
+statement ok
+DROP TABLE cut_s
