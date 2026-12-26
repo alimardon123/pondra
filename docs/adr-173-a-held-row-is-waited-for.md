@@ -60,7 +60,16 @@ What still takes no lock: the loading doors (Kafka, Flight, `COPY`, a bulk `INSE
 
 ## Measured
 
-@@TIMES
+One row of 20,000 updated a time, updates a second, before and after (two runs each, in both orders, on 4 cores):
+
+| | 1 client | 8 clients |
+|---|---|---|
+| a table with a key and a `UNIQUE` | 97 to 98 | 102 to 108 |
+| the same, in a transaction | 96 to 97 | 108 to 105 |
+| a table without a key | 148 to 156 | 155 to 157 |
+| a table with a key alone (its path is as it was) | 652 to 623 | 2,661 to 2,701 |
+
+The runs of one program differ by up to a fifth, so none of these is a change.
 
 ## Checked
 
