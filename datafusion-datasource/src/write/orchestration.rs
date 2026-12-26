@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-170.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-171.
 //! Module containing helper methods/traits related to
 //! orchestrating file serialization, streaming to object store,
 //! parallelization, and abort handling
