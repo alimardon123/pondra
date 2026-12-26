@@ -238,8 +238,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    the joins drop, and the second is refused past its range as the query's own (`checked::in_two`): DataFusion's wraps
    round, and answered -9223372036854750810 (12-26). A grouping with no aggregate (a DISTINCT, which would be grouped again and again), DISTINCT, FILTER or ORDER BY
    inside an aggregate, any other aggregate, a filtered dimension, and one text column alone (TPC-DS q05 was 8% slower)
-   leave the plan as it was. It looks through a projection of columns as they are (the join order puts one over the
-   joins it reorders) and runs just after the join order. At SF10 in process against main: TPC-DS q22 3.46 -> 0.42 s,
+   leave the plan as it was. Where the rest's groups are found by their keys' places (`few_groups::near`: whole numbers,
+   8,192 groups or fewer, 16 rows each) it is grouped first by any number of keys, whatever the dimensions give the
+   grouping, and they may be filtered, as long as the joins keep half of its rows and half a
+   million rows' joins are saved (q77's 300,000 were 7% slower): TPC-DS q99 at SF5 57 -> 41 ms, q70 93 -> 49. It looks through a projection of columns as they are (the join order puts one over the joins it reorders)
+   and runs just after the join order. At SF10 in process against main: TPC-DS q22 3.46 -> 0.42 s,
    q86 0.079 -> 0.070, q23 1.89 -> 1.80; every other TPC-H and TPC-DS plan as it was; the same answers.
    `cargo test --lib eager::`
 480. **A filter works its conditions out in turn** (`in_turn.rs`): each on the rows the ones before it kept, and on only
@@ -259,14 +262,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 481. **A partial aggregate finds few groups with a table of its own** (`few_groups.rs`). DataFusion finds the group of
    a row of two or more keys a column at a time (a hash of each, a probe, each column compared in its own pass), and
    of one string key by its bytes: TPC-H q1's `GROUP BY l_returnflag, l_linestatus` took 14.6 ns a row at SF10, a
-   third of the query. `few_groups::Few` reads each key as one 128-bit word (a fixed-width value's bits, a string of 12
-   bytes or fewer its view, which holds all of it; NULL a word no value has) and finds the group with one hash and one
+   third of the query. `few_groups::Few` reads each key as one 128-bit word (a fixed-width value's bits, a text's
+   word, 645; NULL a word no value has) and finds the group with one hash and one
    probe of a table that stays in cache; the accumulators are DataFusion's own, made as it makes them, taking the same
    rows, arguments and filters. Past `MOST` (8,192) groups, once more than half of 4,096 or more rows began a group of
-   their own (a sign of many: TPC-DS q01's customers by store go on after one batch), at a batch with a key string
-   longer than 12 bytes, or where the memory pool refuses the table's growth, the groups so far go up as they are and
-   the rest of the input, that batch first, goes to DataFusion's partial aggregate, whose numbers EXPLAIN ANALYZE adds
-   to its own: a partial aggregate may send a group up twice, and the final one merges them. `FewGroups`, last of the
+   their own (a sign of many: TPC-DS q01's customers by store go on after one batch), at a batch with a longer
+   text where the tables' counts don't say that there are 16 rows for each group (or its texts are too much to keep), or
+   where the memory pool refuses the table's growth, the groups so far go up as they are and the rest of the input, that
+   batch first, goes to DataFusion's partial aggregate, whose numbers EXPLAIN ANALYZE adds to its own: a partial aggregate may send a group up twice, and the final one merges them. `FewGroups`, last of the
    physical rules, does so for a partial aggregate of one grouping set over input in no order, with no limit, no dynamic
    filter and no DISTINCT or ordered aggregate, whose keys are fixed-width, boolean or view columns, two or more of
    them or one string (one fixed-width key DataFusion finds about as fast); it stays that aggregate to everything that
@@ -438,12 +441,19 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    can't pass their own (`exact`): a division, or a BIGINT's sum, would fail for a row its condition leaves out.
    `cargo test --lib pivoted::`, `tests/forms/pivots.slt`
 636. **A place is no more than a remembered answer of the table's** (`places.rs`). Where every key of a grouping is a whole number, a
-   boolean or a text of 12 bytes or fewer (by its number among the column's texts) and the values lie close together, a row's group
+   boolean or a text (by its word's number among the column's) and the values lie close together, a row's group
    is read at its keys' places in their columns' ranges, put together, NULL the first of each. A place met for the first time is
    asked of `few_groups`' table, which alone holds the keys and numbers the groups; a value outside a range moves the ranges, and
    every place is empty again. So the groups, their order and what goes up are the table's, and where the values lie too far apart
    (past 262,144 places, four for each group the rows are worth, or 32 a row) the table goes on as if there had been none.
    `cargo test --lib places::`, `few_groups::`
+645. **Two texts have one word only where their bytes are the same** (`texts.rs`). A grouping's text is a word of 128 bits: of 12 bytes
+   or fewer, its view, which holds all of it; a longer one's, the view of the copy kept when it was first met, found by its bytes.
+   A row's address stands for its text only while the buffers it points into are held, and is forgotten once a batch comes in others:
+   memory given back and taken again holds other texts at the same address. Texts of more than 16 MB in all, or of which most rows have
+   one of their own, are not kept: the rest of the input goes to DataFusion's partial aggregate, as all of it does whose groups aren't
+   known to be few (481: TPC-DS q57 found 8,192 of its 76,000 first and was 4% slower).
+   `cargo test --lib texts::`, `few_groups::`
 594. **A set that hands each key on once is only ever a saving** (`keys_once.rs`, ADR-130). The side of a semi, anti or mark join that
    only says which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the
    first row of a key always goes on, a set is let go of (its keys too many, no memory, too few repeats, more keys than the plan
