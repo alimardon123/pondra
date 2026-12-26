@@ -111,6 +111,18 @@ pub struct Shape {
     pub columns: Vec<(String, String)>, // (stored, SQL's)
 }
 
+/// The stage's apply that let an apply through a release path (ADR-136): the stage before, and the record there that passed.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Passed {
+    pub env: String,
+    pub id: u64,
+}
+
+impl Passed {
+    /// The words of it, as `pondra.applies` and `pondra approve` show it: `test 12`.
+    pub(crate) fn words(&self) -> String { format!("{} {}", self.env, self.id) }
+}
+
 /// An apply as it is kept (`dp/<n>`): who, which commit, the plan, each step, the tests.
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Record {
@@ -166,6 +178,18 @@ pub struct Record {
     /// Who approved the plan and when: set by the approval step, None until then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<Value>,
+    /// The files it applied, as one hash (`apply::files_hash`): what a release path compares (ADR-136). Empty for older records.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub files: String,
+    /// Its tests ran and passed here (a project with none: true, when they were asked): what the next stage takes (ADR-136).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tested: bool,
+    /// The stage's apply it was let through by, when its project has a release path (`released`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed: Option<Passed>,
+    /// The release path the project's file named when this apply ran (`[project] release`); None: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<Vec<String>>,
 }
 
 /// A plan that waits for an approval, as the leader keeps it (`pa/<id>`): what the apply asked, whole. `steps` are the plan's
@@ -204,6 +228,13 @@ pub struct Kept {
     pub at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<Approval>,
+    /// The files' hash, the stage's pass and the release path, as the plan had them (`Record`'s; ADR-136): the claim copies them.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub files: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed: Option<Passed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<Vec<String>>,
 }
 
 /// Who approved a kept plan, when, and with what note (`approve`).
@@ -382,6 +413,9 @@ async fn claim_approval(lake: &Lake, r: &mut Record, after: u64, all: &[Record])
     r.run = kept.run;
     r.change = kept.change;
     r.reason = kept.reason;
+    r.files = kept.files;
+    r.passed = kept.passed;
+    r.release = kept.release;
     r.approval = Some(serde_json::to_value(approval)?);
     Ok(())
 }
@@ -462,6 +496,8 @@ pub async fn table(lake: &Lake) -> Result<datafusion::arrow::array::RecordBatch>
         ("change", s(&|r| r.change.clone())),
         ("reason", s(&|r| r.reason.clone())),
         ("approved_by", s(&|r| r.approval.as_ref().and_then(|a| a["by"].as_str().map(String::from)))),
+        ("passed", s(&|r| r.passed.as_ref().map(Passed::words))),
+        ("files", s(&|r| (!r.files.is_empty()).then(|| r.files.chars().take(12).collect()))),
     ])?)
 }
 
@@ -495,6 +531,7 @@ pub async fn plans(lake: &Lake, scope: &crate::rights::Scope) -> Result<datafusi
         ("approved_by", s(&|k| k.approval.as_ref().map(|a| a.by.clone()))),
         ("approved_at", at(&|k| k.approval.as_ref().map(|a| a.at_ms))),
         ("note", s(&|k| k.approval.as_ref().and_then(|a| a.note.clone()))),
+        ("passed", s(&|k| k.passed.as_ref().map(|p| format!("passed {} (apply {})", p.env, p.id)))),
     ])?)
 }
 
