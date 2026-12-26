@@ -225,7 +225,7 @@ descriptor is a path:
 
 The table must exist (`no table x` if not), and the `write` role is needed. Columns are matched by
 name and cast to the table's types. A column a batch leaves out takes its `DEFAULT`, or is null if it
-has none, and a column the table does not have is dropped. A column that is `NOT NULL` and gets no
+has none. A column the table does not have refuses the batch (`42703`): select the columns to send. A column that is `NOT NULL` and gets no
 value refuses the batch.
 
 A value that cannot be cast to its column's type (the text `'abc'` for a `BIGINT`) refuses the batch,

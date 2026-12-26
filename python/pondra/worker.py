@@ -330,7 +330,7 @@ def to_table(v, schema):
     if not isinstance(v, pa.Table):
         rows = list(v)
         if rows and isinstance(rows[0], dict):
-            v = pa.Table.from_pylist(rows)
+            v = pa.Table.from_pylist([{**dict.fromkeys(k for r in rows for k in r), **rows[0]}, *rows[1:]])  # (every row's names, not the first's alone)
         else:
             rows = [r if isinstance(r, (tuple, list)) else (r,) for r in rows]
             cols = [list(c) for c in zip(*rows)] if rows else [[] for _ in schema]

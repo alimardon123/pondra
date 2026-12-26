@@ -7479,7 +7479,7 @@ mod tests {
             assert_eq!(run("SELECT id FROM shop.t WHERE v = 21").await.unwrap(), "512");
             // (a row door's rows, COPY's among them: `Writer::shape`)
             let door = crate::writer::Writer::open_load(&here, theirs.clone(), "shop.t").await.map_err(anyhow::Error::from).unwrap();
-            let (batch, left_out) = door.read_sent(crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"v": 22}"#))).unwrap();
+            let (batch, left_out) = door.read_sent(&mut crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"v": 22}"#)), false).unwrap();
             let shaped = door.shape(crate::rules::Rows::Named(batch, left_out)).await.map_err(anyhow::Error::from).unwrap();
             assert_eq!(shaped.rows().column_by_name("id").unwrap().as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(0), 513, "a door's row");
             // (a table that no grant of theirs names is, to them, not there: `rights::Refusal::unseen`)
@@ -20293,10 +20293,10 @@ mod tests {
             }
             // (a door's marker into the parent: refused by name; a door's row into the child: 23503)
             let p_door = crate::writer::Writer::open_load(&app, node.clone(), "p").await.map_err(anyhow::Error::from).unwrap();
-            let (marker, _) = p_door.read_sent(crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"id": 1, "u": 1, "_deleted": true}"#))).unwrap();
+            let (marker, _) = p_door.read_sent(&mut crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"id": 1, "u": 1, "_deleted": true}"#)), false).unwrap();
             refused(p_door.shape(crate::rules::Rows::Named(marker.clone(), crate::rules::LeftOut::None)).await.map(|_| ()).map_err(anyhow::Error::from), "0A000");
             let c_door = crate::writer::Writer::open_load(&app, node.clone(), "c").await.map_err(anyhow::Error::from).unwrap();
-            let (row, _) = c_door.read_sent(crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"id": 7, "pid": 9, "pu": 9}"#))).unwrap();
+            let (row, _) = c_door.read_sent(&mut crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"id": 7, "pid": 9, "pu": 9}"#)), false).unwrap();
             let sent = match c_door.put(crate::rules::Rows::Named(row, crate::rules::LeftOut::None), door_src("door-c")).await {
                 Ok(q) => q.ack.await.map(|_| ()),
                 Err(e) => Err(anyhow::Error::from(e)),
@@ -20470,7 +20470,7 @@ mod tests {
             node_write(&app, &node, "DROP TABLE b2", None).await.unwrap();
             assert_eq!(kept_for(&app, "p2").await, None, "the last key gone: the parent goes");
             let w = crate::writer::Writer::open_load(&app, node.clone(), "p2").await.map_err(anyhow::Error::from).unwrap();
-            let (b, _) = w.read_sent(crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"id": 5, "_deleted": true}"#))).unwrap();
+            let (b, _) = w.read_sent(&mut crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"id": 5, "_deleted": true}"#)), false).unwrap();
             let q = w.put(crate::rules::Rows::Named(b, crate::rules::LeftOut::None), door_src("marker-p2")).await.map_err(anyhow::Error::from).unwrap();
             q.ack.await.unwrap();
             // (3: DROP COLUMN, then the same in a transaction)
@@ -20508,7 +20508,7 @@ mod tests {
             node_write(&app, &node, "CREATE TABLE c7 (id BIGINT PRIMARY KEY, pid BIGINT)", None).await.unwrap();
             let first = kept_for(&app, "p7").await;
             let door = crate::writer::Writer::open_load(&app, node.clone(), "p7").await.map_err(anyhow::Error::from).unwrap();
-            let (b, _) = door.read_sent(crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"id": 7}"#))).unwrap();
+            let (b, _) = door.read_sent(&mut crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"id": 7}"#)), false).unwrap();
             let shaped = door.shape(crate::rules::Rows::Named(b, crate::rules::LeftOut::None)).await.map_err(anyhow::Error::from).unwrap();
             node_write(&app, &node, "ALTER TABLE c7 ADD FOREIGN KEY (pid) REFERENCES p7", None).await.unwrap();
             let second = kept_for(&app, "p7").await;
@@ -21419,9 +21419,9 @@ mod tests {
             let node = crate::auth::Principal::node();
             node_write(&app, &node, "CREATE TABLE t (id BIGINT PRIMARY KEY, code BIGINT UNIQUE, up BIGINT REFERENCES t (code))", None).await.unwrap();
             let w = crate::writer::Writer::open_load(&app, node.clone(), "t").await.map_err(anyhow::Error::from).unwrap();
-            let (batch, left_out) = w.read_sent(crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"id": 1, "code": 10}
+            let (batch, left_out) = w.read_sent(&mut crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"id": 1, "code": 10}
 {"id": 2, "code": 20, "up": 10}
-{"id": 1, "code": 11}"#))).unwrap();
+{"id": 1, "code": 11}"#)), false).unwrap();
             let sent = match w.put(crate::rules::Rows::Named(batch, left_out), door_at("door-t", 1, None)).await {
                 Ok(q) => q.ack.await.map(|_| ()),
                 Err(e) => Err(anyhow::Error::from(e)),

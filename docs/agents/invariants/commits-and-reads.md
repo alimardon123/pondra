@@ -357,7 +357,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    snapshot whose store is done (`Kv::snapshot_apart`), as a reader finds that snapshot or the one before it with a longer log.
    A term taken back, a term followed, and a new or unproven lake open whole, as before.
    A node's own view skips the log, and a leader on the log has commits there that neither the store nor its stream has: the nodes' key, and all from before its start. `Kv::ahead` moves the view to the
-   snapshot and the log, for a key not found (`Catalog::from_view`) and for a leader's commit that doesn't come (`cluster::catch_up`); it never goes back. A leader that changes the nodes' key asks for the
+   snapshot and the log, for a key not found (`Catalog::from_view`) and for a leader's commit that doesn't come (`cluster::catch_up`), however long the log is (`log_reader::one_view`: nodes killed over and over leave more files of it than `LOG_FILES`, and no snapshot); it never goes back. A leader that changes the nodes' key asks for the
    store as a follower would (`users::seal_keys`). Without these, whatever started beside a lake's first node waited 10 s for a key, then up to 3 s for the store.
    A leader's own block of row ids makes no commit (`Sequencer::block`, `Flush::own`): the counter goes in with the catalog's next write, whoever's (`Catalog::along`), so
    with or before every row that has one of its ids. A block for another node (`To::block`) is committed before it is answered: that node's files may be recorded by a later leader.

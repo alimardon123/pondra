@@ -4,6 +4,7 @@ use anyhow::{bail, Result};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, PrimitiveArray, StringViewArray};
 use datafusion::arrow::compute::kernels::cast_utils::parse_decimal;
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Decimal128Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type, Schema, SchemaRef, UInt16Type, UInt32Type, UInt64Type, UInt8Type};
+use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::record_batch::RecordBatch;
 use std::sync::Arc;
 
@@ -12,8 +13,23 @@ use std::sync::Arc;
 /// value a double can't give exactly is read again with that column as text, and the column stays text from then on:
 /// `text_column` works its numbers out, rounded as SQL rounds them (invariant 293). A number or a boolean in a text
 /// column is its text, as SQL's `INSERT … VALUES (5)` makes it. Nested types (lists, structs) stay as they are.
+/// A key `schema` has no column for (or no field, inside a STRUCT) is left out.
 pub fn from_json(body: &[u8], schema: &SchemaRef) -> Result<RecordBatch> {
-    Ok(json_rows(body, schema, JSON_ROWS)?.0)
+    Ok(json_rows(body, schema, JSON_ROWS, false)?.0)
+}
+
+/// `from_json`, but a key `schema` has no column or field for is an error, whose name `unknown_key` reads.
+pub fn from_json_known(body: &[u8], schema: &SchemaRef) -> Result<RecordBatch> {
+    Ok(json_rows(body, schema, JSON_ROWS, true)?.0)
+}
+
+/// The key a `from_json_known` met no column or field for, when that is what `e` says (arrow's strict reader's words).
+pub fn unknown_key(e: &anyhow::Error) -> Option<&str> {
+    match e.downcast_ref::<ArrowError>()? {
+        // (a STRUCT's key after where it is: "whilst decoding field 's': column 'b' missing from schema")
+        ArrowError::JsonError(said) => Some(said.strip_suffix("' missing from schema")?.rsplit_once("column '")?.1),
+        _ => None,
+    }
 }
 
 /// arrow's default number of rows in a batch.
@@ -21,10 +37,10 @@ const JSON_ROWS: usize = 1024;
 
 /// `from_json` with `rows` rows to a batch, and the integer columns that ended up read as text (`true`). A batch that
 /// doesn't decode with its integer columns as doubles is read again with all of them as text: the text read says what
-/// each value is, or refuses it by its own words.
-fn json_rows(body: &[u8], schema: &SchemaRef, rows: usize) -> Result<(RecordBatch, Vec<bool>)> {
+/// each value is, or refuses it by its own words. `strict`: a key with no column or field is an error.
+fn json_rows(body: &[u8], schema: &SchemaRef, rows: usize, strict: bool) -> Result<(RecordBatch, Vec<bool>)> {
     let mut text = vec![false; schema.fields().len()];
-    let mut decoder = json_decoder(schema, &text, rows)?;
+    let mut decoder = json_decoder(schema, &text, rows, strict)?;
     let mut batches = Vec::new();
     let mut at = 0;
     while at < body.len() {
@@ -36,7 +52,7 @@ fn json_rows(body: &[u8], schema: &SchemaRef, rows: usize) -> Result<(RecordBatc
                 for (t, f) in text.iter_mut().zip(schema.fields()) {
                     *t |= f.data_type().is_integer();
                 }
-                decoder = json_decoder(schema, &text, rows)?;
+                decoder = json_decoder(schema, &text, rows, strict)?;
                 continue;
             }
             Err(e) => return Err(e.into()),
@@ -51,7 +67,7 @@ fn json_rows(body: &[u8], schema: &SchemaRef, rows: usize) -> Result<(RecordBatc
                 at += used;
             }
             // (a column that a double can't hold is text now: the same rows are read again)
-            None => decoder = json_decoder(schema, &text, rows)?,
+            None => decoder = json_decoder(schema, &text, rows, strict)?,
         }
     }
     Ok((datafusion::arrow::compute::concat_batches(schema, &batches)?, text))
@@ -59,7 +75,7 @@ fn json_rows(body: &[u8], schema: &SchemaRef, rows: usize) -> Result<(RecordBatc
 
 /// A decoder for `schema`'s rows, `rows` to a batch, with each integer column read as text where `text` says so and as
 /// a double elsewhere.
-fn json_decoder(schema: &SchemaRef, text: &[bool], rows: usize) -> Result<datafusion::arrow::json::reader::Decoder> {
+fn json_decoder(schema: &SchemaRef, text: &[bool], rows: usize, strict: bool) -> Result<datafusion::arrow::json::reader::Decoder> {
     let fields = schema.fields().iter().zip(text).map(|(f, &t)| match (f.data_type().is_integer(), t) {
         (true, true) => Arc::new(f.as_ref().clone().with_data_type(DataType::Utf8View)),
         (true, false) => Arc::new(f.as_ref().clone().with_data_type(DataType::Float64)),
@@ -67,7 +83,7 @@ fn json_decoder(schema: &SchemaRef, text: &[bool], rows: usize) -> Result<datafu
         (false, _) => given_as(f.data_type()).map_or_else(|| f.clone(), |t| Arc::new(f.as_ref().clone().with_data_type(t))),
     });
     let read = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
-    Ok(datafusion::arrow::json::ReaderBuilder::new(read).with_coerce_primitive(true).with_batch_size(rows).build_decoder()?)
+    Ok(datafusion::arrow::json::ReaderBuilder::new(read).with_coerce_primitive(true).with_strict_mode(strict).with_batch_size(rows).build_decoder()?)
 }
 
 /// A batch of rows, read as `json_decoder` reads them, as `schema`'s columns with each integer column whole: the doubles'
@@ -321,6 +337,21 @@ mod tests {
     }
 
     #[test]
+    fn a_key_with_no_column_is_named_or_left_out() {
+        let inner = DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into());
+        let s = table_of(&[("i", DataType::Int32), ("s", inner)]);
+        // (the integer column is first read as doubles, then as text: the key is named by either read)
+        for (row, key) in [(r#"{"i": 1, "typo": 5}"#, "typo"), (r#"{"i": 9007199254740993, "it's": null}"#, "it's"), (r#"{"s": {"a": 1, "b": 2}}"#, "b")] {
+            let body = lines(&[r#"{"i": 1}"#, row]);
+            let e = from_json_known(&body, &s).unwrap_err();
+            assert_eq!(unknown_key(&e), Some(key), "{row}: {e}");
+            assert_eq!(from_json(&body, &s).unwrap().num_rows(), 2, "{row}");
+        }
+        let e = from_json_known(&lines(&[r#"{"i": "column 'x' missing from schema"}"#]), &s).unwrap_err();
+        assert_eq!(unknown_key(&e), None, "a value's own text: {e}");
+    }
+
+    #[test]
     fn json_ties_and_near_ties_round_as_the_text_says() {
         // 2.5 is a tie, which rounds away from zero. 2.4999999999999999999 is the double 2.5 too, but its text rounds down.
         let s = table_of(&[("i", DataType::Int32)]);
@@ -347,7 +378,7 @@ mod tests {
         let s = table_of(&[("b", DataType::Int64), ("i", DataType::Int32)]);
         let body = lines(&[r#"{"b": 1, "i": 1}"#, r#"{"b": 2, "i": 2}"#, r#"{"b": 9007199254740993, "i": 3}"#,
                            r#"{"b": 4, "i": 2.5}"#, r#"{"b": 5, "i": 6}"#]);
-        let (b, flags) = json_rows(&body, &s, 2).unwrap();
+        let (b, flags) = json_rows(&body, &s, 2, false).unwrap();
         assert_eq!(b.column(0).as_primitive::<Int64Type>().iter().collect::<Vec<_>>(), [Some(1), Some(2), Some(9007199254740993), Some(4), Some(5)]);
         assert_eq!(b.column(1).as_primitive::<Int32Type>().iter().collect::<Vec<_>>(), [Some(1), Some(2), Some(3), Some(3), Some(6)]);
         assert_eq!(flags, [true, true]);
@@ -488,7 +519,7 @@ mod tests {
                 datafusion::arrow::compute::concat_batches(&schema, &batches).unwrap()
             };
             let new = || from_json(body, &schema).unwrap();
-            let (_, text) = json_rows(body, &schema, JSON_ROWS).unwrap();
+            let (_, text) = json_rows(body, &schema, JSON_ROWS, false).unwrap();
             let decoded = || decode_all(body, &schema, &text);
             let batches = decoded();
             assert_eq!(old(), new(), "from_json and ReaderBuilder must give the same batch for {name}");
@@ -528,7 +559,7 @@ mod tests {
 
     /// The batches of `body` as `text` says its integer columns are read, with no conversion: the decoding alone.
     fn decode_all(body: &[u8], schema: &SchemaRef, text: &[bool]) -> Vec<RecordBatch> {
-        let mut decoder = json_decoder(schema, text, JSON_ROWS).unwrap();
+        let mut decoder = json_decoder(schema, text, JSON_ROWS, false).unwrap();
         let (mut at, mut batches) = (0, Vec::new());
         while at < body.len() {
             let used = decoder.decode(&body[at..]).unwrap();

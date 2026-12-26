@@ -83,8 +83,9 @@ counted twice. Give it a list of rows.
 Python's `append` also takes a pandas, Polars or Arrow table. Arrow tables go over HTTP as an Arrow
 stream (`application/vnd.apache.arrow.stream`), and JSON rows as one JSON object per line.
 
-Write each name as the table has it. A name the table has no column for is left out of the row with no error, and a
-column that isn't given takes its `DEFAULT`, or null.
+A column that isn't given takes its `DEFAULT`, or null. A name the table has no column for is refused, and nothing is
+written, so a misspelt name never loses its values. To send rows that have more in them than the table keeps, say so with
+`ignore_unknown=True` in Python, `{ ignoreUnknown: true }` in JavaScript, or `ignore_unknown=true` over HTTP.
 
 ### Why an append is exactly-once
 

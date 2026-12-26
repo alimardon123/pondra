@@ -709,7 +709,7 @@ impl Page {
         };
         let q = query_map(query);
         let p = match (q.get("producer").cloned().unwrap_or_default(), number::<u64>(&q, "seq"), number::<u64>(&q, "prev")) {
-            (producer, Ok(seq), Ok(prev)) => crate::writer::AppendParams { producer, seq: seq.unwrap_or(0), prev },
+            (producer, Ok(seq), Ok(prev)) => crate::writer::AppendParams { producer, seq: seq.unwrap_or(0), prev, ignore_unknown: q.get("ignore_unknown").is_some_and(|v| v == "true") },
             (_, Err(e), _) | (_, _, Err(e)) => return refused(400, e),
         };
         let arrow = request_header(headers, "content-type").is_some_and(|kind| kind.starts_with("application/vnd.apache.arrow"));

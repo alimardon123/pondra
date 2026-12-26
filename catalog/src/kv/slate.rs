@@ -566,7 +566,13 @@ impl Kv for Reader {
         if !self.streamed {
             return Ok(());
         }
-        let Ok(Some(all)) = super::snapshot::opened(&self.wal.store, false, None).await else { return Ok(()) };
+        let all = match super::snapshot::opened(&self.wal.store, false, None).await {
+            // (more log than one statement's reader takes, as its leaders were killed before they wrote a snapshot of it: read however
+            // long it is. Left, a follower started again beside its leader refused its statements 10 s, until the leader's next flush)
+            Ok(None) => log_reader::one_view(self.wal.store.clone()).await,
+            opened => opened,
+        };
+        let Ok(Some(all)) = all else { return Ok(()) };
         let c = commit_of(all.get("c", false).await?)?;
         let mut ahead = self.ahead.lock().unwrap();
         if ahead.as_ref().is_none_or(|(held, _)| *held < c) {

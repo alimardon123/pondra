@@ -110,7 +110,7 @@ class Result:
     def to_arrow(self):
         pa = _installed("pyarrow", "to_arrow()")
         if self._rows is not None:
-            return pa.Table.from_pylist(self._rows)
+            return _of_rows(self._rows)
         return pa.ipc.open_stream(self.ipc).read_all() if self.ipc else pa.table({})
 
     collect = to_arrow
@@ -881,10 +881,11 @@ class Pondra(Statements):
 
     # ------------------------------------------------------------ rows in, rows out
 
-    def append(self, table, data):
+    def append(self, table, data, ignore_unknown=False):
         """Append rows — a list of dicts, or a pandas / Polars / Arrow table — exactly once: sent
         again after a lost answer, on any node, it is recognised and not applied twice (for up to
-        the connection's `retry_secs`)."""
+        the connection's `retry_secs`). A name the table has no column for is refused, so a misspelt one
+        never loses its values; `ignore_unknown=True` leaves it out, for data with more in it than the table keeps."""
         body, ctype = _encode(data)
         _, name, made, free = self._mine()
         # (a producer's batch numbered below its last one is taken for one sent again, so appends at once (from several
@@ -897,7 +898,7 @@ class Pondra(Statements):
         own[1] += 1
         self.seq = own[1]
         try:
-            return json.loads(self._call("POST", f"/append/{table}?producer={own[0]}&seq={own[1]}", body, {"content-type": ctype}, again=True))
+            return json.loads(self._call("POST", f"/append/{table}?producer={own[0]}&seq={own[1]}{'&ignore_unknown=true' if ignore_unknown else ''}", body, {"content-type": ctype}, again=True))
         finally:
             free.append(own)
 
@@ -1503,10 +1504,17 @@ def _data(v):
     return kind in ("pandas", "polars", "pyarrow") and hasattr(v, "__len__") or type(v).__name__ == "LazyFrame"
 
 
+def _of_rows(rows):
+    """Dicts as an Arrow table of every key any of them has (pyarrow reads the names off the first alone, and drops the rest)."""
+    import pyarrow as pa
+    names = dict.fromkeys(k for r in rows for k in r)
+    return pa.Table.from_pylist([{**names, **rows[0]}, *rows[1:]] if rows else [])
+
+
 def _arrow(data):
     import pyarrow as pa
     if isinstance(data, (list, tuple)):
-        return pa.Table.from_pylist(list(data))
+        return _of_rows(list(data))
     if type(data).__name__ == "LazyFrame":
         data = data.collect()
     if hasattr(data, "to_arrow"):  # Polars
