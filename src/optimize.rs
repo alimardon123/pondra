@@ -120,6 +120,9 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     for r in rules.iter_mut().filter(|r| matches!(r.name(), "single_distinct_aggregation_to_group_by" | "decorrelate_lateral_join")) {
         *r = Arc::new(KeepTypes(r.clone()));
     }
+    for r in rules.iter_mut().filter(|r| r.name() == "propagate_empty_relation") {
+        *r = Arc::new(crate::apart::Sides(r.clone())); // (a union's one side left, by its columns' places)
+    }
     // (the rules that answer a part with no scan: never one that reads a table its reader reads in part, `KeepGuarded`)
     for r in rules.iter_mut().filter(|r| matches!(r.name(), "eliminate_filter" | "eliminate_limit" | "propagate_empty_relation" | "eliminate_join")) {
         *r = Arc::new(crate::query::KeepGuarded(r.clone()));
@@ -127,7 +130,7 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     // (the rules that mix up steps they shouldn't: joins whose NULLs match with others, a union's sides, `apart`)
     for r in rules.iter_mut() {
         match r.name() {
-            "push_down_filter" => *r = Arc::new(crate::named_once::Filters(r.clone())), // (not into a `Once`: `named_once`)
+            "push_down_filter" => *r = Arc::new(crate::named_once::Filters(Arc::new(crate::stays::Stays(r.clone())))), // (not into a `Once`: `named_once`; nor those that stay: `stays`)
             "optimize_projections" => *r = Arc::new(crate::named_once::Columns(r.clone())), // (a `Once` cut for all its uses together)
             "eliminate_cross_join" => *r = Arc::new(crate::apart::CrossJoins(r.clone())),
             "extract_equijoin_predicate" => *r = Arc::new(crate::apart::Equals(r.clone())),
@@ -173,6 +176,7 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     rules.push(Arc::new(MapKeys)); // (after the simplifier, which makes one read of two)
     rules.push(Arc::new(crate::zeros_in::ZerosIn)); // (after the simplifier, which makes ORed `=`s of a column one IN list)
     rules.push(Arc::new(crate::multiply::Products)); // (a DECIMAL product in native integers when its values are small)
+    rules.push(Arc::new(crate::page_first::PageFirst)); // (after the filters are down, and an outer join that a WHERE makes inner is one)
     rules.push(Arc::new(CheapFirst));
     rules.push(Arc::new(crate::one_set::OneSet)); // (after the GROUP BY of a COUNT(DISTINCT) is made: counts under FILTERs share a set)
     rules.push(Arc::new(AsyncBelow)); // (last: after COUNT(DISTINCT) became a GROUP BY)
@@ -1211,8 +1215,8 @@ fn at_scale(e: &Expr, schema: &DFSchema) -> Option<Expr> {
 /// `MAP {…}`'s values) and `list_concat`'s lists. (An INSERT's VALUES take their columns' types:
 /// `write::rows`.)
 ///
-/// So does a TIMESTAMP that meets a DATE, in all of these: both are TIMESTAMPs of its own unit (`united::moment`), where
-/// DataFusion made both nanoseconds and refused `valid_to > day` where one is '9999-12-31'.
+/// So does a TIMESTAMP that meets a DATE or a text, in all of these: both are TIMESTAMPs of its own unit (`united::moment`), where
+/// DataFusion made both nanoseconds and refused `valid_to > day` and `valid_to = '9999-12-31'`, an open version's end.
 #[derive(Debug)]
 struct WiderWins;
 
@@ -2317,6 +2321,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.push(looked(Arc::new(crate::kept_keys::KeysInScan::default()))); // (last: nothing after it moves a join or a scan)
     rules.push(looked(Arc::new(crate::keys_first::KeysFirst::default()))); // (as it, and for scans of files: the filters are in them)
     rules.push(looked(Arc::new(crate::best_pages::BestPages))); // (after it: a scan it reads another way is left as it is)
+    rules.push(looked(Arc::new(crate::from_last::FromLast))); // (after it, whose top-N looks for its scan through the steps between them: this one stands there, under the others)
     rules.push(looked(Arc::new(crate::reuse::Onces))); // (last of all: a WITH query held for its uses is no other rule's to change)
     rules
 }
@@ -2719,7 +2724,8 @@ fn bounds_whole(a: &AggregateExec) -> bool {
 ///   build has a sixteenth of its other side's rows or more: the grouping then needs no shuffle of its
 ///   own, and each thread groups its own keys (TPC-H q13 counts 150,000 customers' orders). With fewer
 ///   keys, grouping first leaves little to move;
-/// - a semi or anti join that only looks its keys up in a big table, many times over (`probed`).
+/// - a semi or anti join that only looks its keys up in a big table, many times over (`probed`), where the scan of its other
+///   side can't look them up itself (`kept_keys`): that drops the rows before any is hashed, and needs one table's keys.
 ///
 /// An inner join that would be hashed for its side to build, where its other side is small enough to share, is turned
 /// instead: it builds one table of the other side (`turns`). DataFusion builds on the side of fewer bytes, so a narrow
@@ -2785,7 +2791,7 @@ impl PhysicalOptimizerRule for SharedBuilds {
             match build.filter(|&n| Self::splits(n, probe, most)) {
                 Some(n) if Self::turns(j, n, probe, bytes(j.right()), config) => Ok(Transformed::yes(j.swap_inputs(datafusion::physical_plan::joins::PartitionMode::CollectLeft)?)),
                 Some(_) => Ok(Transformed::yes(partitioned(j)?)),
-                None if probed(j) => Ok(Transformed::yes(partitioned(j)?)),
+                None if probed(j) && !crate::kept_keys::pays(&p, config)? => Ok(Transformed::yes(partitioned(j)?)),
                 None => Ok(Transformed::no(p)),
             }
         })
@@ -3966,6 +3972,11 @@ fn learned_share(table: &datafusion::common::TableReference, predicate: &Expr) -
 #[cfg(not(feature = "lake"))]
 fn learned_share(_: &datafusion::common::TableReference, _: &Expr) -> Option<f64> {
     None
+}
+
+/// Whether `plan` may give many more than `n` rows: as far as its shape and `size` say.
+pub(crate) fn longer(plan: &LogicalPlan, n: usize) -> bool {
+    plan.max_rows().is_none_or(|most| most > n) && size(plan).is_none_or(|s| s.rows / 4 > n as u64)
 }
 
 /// How big a join input is, as well as anything here can say: a table's own count from the
