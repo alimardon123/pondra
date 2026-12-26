@@ -420,3 +420,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    keys are all the join reads of that side, its filter's columns too. A join is left alone whose filter draws anew for each pair
    (`random()`), or tells two values apart that the set takes for one (a float's zeros, which a join's own keys take for one too).
    `cargo test --lib keys_once::`
+631. **A key's least and greatest value answer whether it has another one** (`another_value.rs`). A semi or an anti join on `y.k = x.k`
+   whose filter is `y.v <> x.v` alone meets `y` grouped by its keys to `min(v)` and `max(v)`, and asks whether either isn't `x.v`.
+   The rows are the same: a NULL on either side is neither, as in the pairs. Not for a float (its NaN and its zeros of two signs),
+   a value that draws anew, a filter that says more, or a NOT IN that counts NULLs. And only where the counts say `y` has four rows
+   a key or more and `x`, a join's rows weighed as `JoinOrder` weighs them, no fewer rows than `y` has keys: fewer are looked up in
+   `y` as they are.
+   `cargo test --lib another_value::`, `a_few_keys_cut_a_big_table_before_its_join`

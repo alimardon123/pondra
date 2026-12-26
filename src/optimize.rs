@@ -159,6 +159,7 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     rules.insert(at, Arc::new(NullsDropped)); // (first: the joins it makes inner are the order's too)
     let grouped = rules.iter().position(|r| r.name() == "group_only_joined").map_or(rules.len(), |i| i + 1);
     rules.insert(grouped, Arc::new(crate::eager::Eager)); // (after the join order: it groups the big table first)
+    rules.insert(grouped, Arc::new(crate::another_value::AnotherValue::default())); // (after it too: by how big each side is)
     let marked = rules.iter().position(|r| r.name() == "decorrelate_predicate_subquery").unwrap_or(0);
     rules.insert(marked, Arc::new(SubqueriesMarked)); // (before DataFusion's own marks for a WHERE, and before its scalar subqueries become joins: it makes one)
     rules.insert(0, Arc::new(InListOfRows)); // (before DataFusion's simplifier meets two lists of one column)
@@ -3484,8 +3485,8 @@ impl Equal {
 /// How big a join input is: its rows, and what the catalog knows of each column, by name (a name is unique within one
 /// table; one that two joined tables share keeps only what is true of both: `joined`).
 #[derive(Clone, Default)]
-struct Size {
-    rows: u64,
+pub(crate) struct Size {
+    pub(crate) rows: u64,
     learned: bool, // (its rows are a share of its table a run measured: learned.rs)
     columns: Columns,
 }
@@ -3501,7 +3502,33 @@ struct Known {
     bound: Option<(f64, f64)>, // (its table's least and greatest value, kept through joins: `key_values`)
 }
 
+impl Known {
+    /// What is known of a column of this name once its table is joined to one with `other` of that name, of which `going` rows
+    /// each go on.
+    fn beside(&self, other: &Known, going: (u64, u64)) -> Known {
+        // (a name both have: the smaller, so the join looks no cheaper than it is)
+        let distinct = self.distinct.map(|n| n.min(going.0)).into_iter().chain(other.distinct.map(|n| n.min(going.1))).min();
+        // (a key's values are still among its table's, and a column's within its table's bounds)
+        Known { distinct, span: None, key: of_both(self.key, other.key), bound: of_both(self.bound, other.bound) }
+    }
+}
+
 impl Size {
+    /// What this input and `other` leave, joined on `on`: as `JoinOrder` weighs a join, with what is known of every column.
+    fn joined(self, other: Size, on: &[(Expr, Expr)]) -> Size {
+        let places = Places::of(on);
+        let (a, b, on) = (places.weighed(&self), places.weighed(&other), on.iter().map(|k| places.key(k)).collect::<Vec<_>>());
+        let rows = join_rows(&a, &b, &on);
+        let going = going_on(&a, &b, &on, rows);
+        let (mut columns, none) = (other.columns, Known::default());
+        columns.values_mut().for_each(|k| *k = none.beside(k, going));
+        for (name, k) in self.columns {
+            let theirs = columns.get(&name).copied().unwrap_or_default();
+            columns.insert(name, k.beside(&theirs, going));
+        }
+        Size { rows, learned: false, columns }
+    }
+
     /// The same input cut to `rows` (a filter, or a join that kept some of them).
     fn cut(&self, rows: u64) -> Size {
         let mut cut = Size { rows, learned: false, columns: self.columns.clone() };
@@ -3528,6 +3555,16 @@ impl Size {
 
     /// What is known of the column of this name.
     fn known(&self, name: &str) -> Known { self.columns.get(name).copied().unwrap_or_default() }
+
+    /// How many values `e` may hold.
+    pub(crate) fn of(&self, e: &Expr) -> Option<u64> {
+        match e {
+            Expr::Column(c) => self.known(&c.name).distinct,
+            Expr::Alias(a) => self.of(&a.expr),
+            Expr::Cast(c) => self.of(&c.expr),
+            _ => None,
+        }
+    }
 }
 
 /// A join's input as the orders are weighed (`JoinOrder`): its rows, and what is known of each column the keys read, by its
@@ -3589,20 +3626,20 @@ fn of_both<V: PartialEq>(a: Option<V>, b: Option<V>) -> Option<V> {
 /// `date_dim` by its 261 dates keeps 261 of the dates' weeks, not all 10,436, and a later join on
 /// the week counted as if 2% of inventory met each day of a year (TPC-DS q72).
 fn joined(mut a: Weighed, b: &Weighed, on: &[Key], rows: u64) -> Weighed {
+    let going = going_on(&a, b, on, rows);
+    a.columns.iter_mut().zip(&b.columns).for_each(|(k, other)| *k = k.beside(other, going));
+    Weighed { rows, ..a }
+}
+
+/// The rows of each side that go on where the two joined on `on` leave `rows`.
+fn going_on(a: &Weighed, b: &Weighed, on: &[Key], rows: u64) -> (u64, u64) {
     let (mut met_a, mut met_b) = (1f64, 1f64); // (the share of each side's rows that meets the other)
     for &key in on {
-        let (da, db) = key_values(&a, b, key);
+        let (da, db) = key_values(a, b, key);
         (met_a, met_b) = (met_a.min(db / da), met_b.min(da / db));
     }
     let left = |s: &Weighed, met: f64| rows.min((s.rows as f64 * met).ceil() as u64);
-    let (left_a, left_b) = (left(&a, met_a), left(b, met_b));
-    for (k, other) in a.columns.iter_mut().zip(&b.columns) {
-        // (a name both have: the smaller, so the join looks no cheaper than it is)
-        let distinct = k.distinct.map(|n| n.min(left_a)).into_iter().chain(other.distinct.map(|n| n.min(left_b))).min();
-        // (a key's values are still among its table's, and a column's within its table's bounds)
-        *k = Known { distinct, span: None, key: of_both(k.key, other.key), bound: of_both(k.bound, other.bound) };
-    }
-    Weighed { rows, ..a }
+    (left(a, met_a), left(b, met_b))
 }
 
 /// The distinct values each side of a join key counts. Where one side's column is its table's key (a value of its own
@@ -3899,6 +3936,18 @@ fn learned_share(_: &datafusion::common::TableReference, _: &Expr) -> Option<f64
 /// catalog, scaled by the filters above it (`kept`), and the column bounds that came with it.
 /// `None` where nothing knows — then the joins are left in the order the query wrote them.
 fn size(plan: &LogicalPlan) -> Option<Size> {
+    sized(plan, false)
+}
+
+/// `size`, with an inner join's rows weighed as the orders are (`join_rows`) and what is known of its columns, for a rule that
+/// weighs one plan against another by them. (`size` takes a join for its bigger side: the orders of joins picked by it are the
+/// quicker ones as often as not, and TPC-H q21 by these took 1.14 times as long, TPC-DS q54 1.13.)
+pub(crate) fn weighed(plan: &LogicalPlan) -> Option<Size> {
+    sized(plan, true)
+}
+
+fn sized(plan: &LogicalPlan, weighed: bool) -> Option<Size> {
+    let size = |plan: &LogicalPlan| sized(plan, weighed);
     let groups = |s: &Size| s.cut((s.rows as f64).sqrt().ceil() as u64); // (a grouping's rows: unknowable, but far fewer)
     let rows = |n: u64| Size { rows: n, ..Default::default() };
     Some(match plan {
@@ -3958,6 +4007,7 @@ fn size(plan: &LogicalPlan) -> Option<Size> {
         }
         LogicalPlan::Join(j) if j.join_type == JoinType::LeftAnti => size(&j.left)?,
         LogicalPlan::Join(j) if j.join_type == JoinType::RightAnti => size(&j.right)?,
+        LogicalPlan::Join(j) if weighed && j.join_type == JoinType::Inner => size(&j.left)?.joined(size(&j.right)?, &equalities(j).0),
         LogicalPlan::Join(j) => rows(size(&j.left)?.rows.max(size(&j.right)?.rows)),
         LogicalPlan::Values(v) => rows(v.values.len() as u64),
         LogicalPlan::EmptyRelation(_) => rows(1),
@@ -4114,12 +4164,8 @@ mod tests {
 
     /// The two sides of a join on `on` as they are weighed, what they leave joined, and where each of `names` is.
     fn met<const N: usize>(a: &Size, b: &Size, on: &[(Expr, Expr)], names: [&str; N]) -> (u64, [Known; N]) {
-        let all: Vec<(Expr, Expr)> = on.iter().cloned().chain(names.iter().map(|n| (col(*n), col(*n)))).collect();
-        let places = Places::of(&all);
-        let (a, b, on) = (places.weighed(a), places.weighed(b), on.iter().map(|k| places.key(k)).collect::<Vec<_>>());
-        let rows = join_rows(&a, &b, &on);
-        let both = joined(a, &b, &on, rows);
-        (rows, names.map(|n| both.columns[places.at(&col(n)).unwrap()]))
+        let both = a.clone().joined(b.clone(), on);
+        (both.rows, names.map(|n| both.known(n)))
     }
 
     /// A month of 200 years of dates is a month of them (both ends of the range together), a year
@@ -4888,6 +4934,19 @@ mod tests {
         // (a LIMIT's rows are counted as what it says, over a sort that took it in too)
         for sql in ["SELECT i_item FROM items LIMIT 7", "SELECT i_item FROM items ORDER BY i_price LIMIT 7"] {
             assert_eq!(size(&ctx.sql(sql).await?.into_optimized_plan()?).map(|s| s.rows), Some(7), "{sql}");
+        }
+        // (`another_value`: an order's nine sales are grouped to two values, where every order is asked for; a year's orders are looked
+        // up, in a table or joined to their few cheap items, and so are the returns, one a key)
+        for (asked, keyed, is) in [
+            ("sales a", "a.s_order", true),
+            ("(SELECT * FROM orders WHERE o_year = 3) a", "a.o_order", false),
+            ("(SELECT sales.* FROM sales, items WHERE s_item = i_item AND i_price = 3) a", "a.s_order", false),
+        ] {
+            let plan = |of: &str| format!("SELECT count(*) FROM {asked} WHERE EXISTS (SELECT 1 FROM {of} AND {keyed} <> 0)");
+            for (sql, is) in [(plan(&format!("sales b WHERE b.s_order = {keyed} AND b.s_item <> {keyed} + 1")), is), (plan(&format!("returns WHERE r_order = {keyed} AND r_item <> {keyed} + 1")), false)] {
+                let text = ctx.sql(&sql).await?.into_optimized_plan()?.display_indent().to_string();
+                assert_eq!(text.contains("__least_value"), is, "{sql}: {text}");
+            }
         }
         Ok(())
     }
