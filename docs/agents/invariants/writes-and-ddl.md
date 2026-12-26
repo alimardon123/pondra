@@ -165,7 +165,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    INDEX` on columns is a UNIQUE constraint (invariant 236), on anything else refused.
    `harness.py registry`: an index through a column's rename, a table's rename and drops; refusals.
 236. **A UNIQUE holds because only the leader's check writes its table** (`constraints.rs`, ADR-057):
-   every SQL write to a table with an enforced UNIQUE goes to the change path (`write::changes`),
+   every SQL write that may give an enforced UNIQUE a value goes to the change path (`write::changes`; 653 for the others),
    whose `constraints::check` runs under the lake's lock against the table at `visible()`, and the
    sequencer takes that table's rows only from a flush the change path made (`Flush::checked`,
    never sent between nodes; the sequencer's check, `log::commit`). The other doors refuse the table by name. A

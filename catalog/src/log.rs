@@ -156,7 +156,9 @@ pub struct By {
 /// The keys a keyed write looked up, as of commit `at` (`txn::insert_as`, `txn::appended`). A write whose rows came after that
 /// is looked up again before it lands (`Ack::met`). `unlocked`: no key lock held them, as over `LOCK_MAX` rows, so any
 /// rows of the table after `at` count against them. `alone`: the write was met before, so its leader looks the keys up and
-/// lands it itself (`constraints::landed_alone`), without the lake's lock and without a second run of its query.
+/// lands it itself (`constraints::landed_alone`), without the lake's lock and without a second run of its query. `uniques`: the
+/// UNIQUEs its table had as it was worked out (`TableMeta::uniques`), where it gives none of them, nor the key, a value: a change
+/// of rows under their locks that leaves nothing to look for (invariant 653). 0: not said.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct Looked {
     pub at: u64,
@@ -164,6 +166,8 @@ pub struct Looked {
     pub unlocked: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub alone: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub uniques: u64,
 }
 
 /// Who sent a batch: its producer and sequence number (and, optionally, the seq it expects to
@@ -206,6 +210,9 @@ pub enum Stands {
 impl Src {
     /// Does the table with the name now (`meta`) take these rows: the one they were made for (`for_table`), or whichever it is?
     pub fn takes(&self, meta: &TableMeta) -> bool { self.for_table.is_none() || self.for_table == meta.whose() }
+
+    /// Do its rows give the UNIQUEs that the table (`meta`) has now no value (`Looked::uniques`)?
+    fn keeps_uniques(&self, meta: &TableMeta) -> bool { self.keys.is_some_and(|k| k.uniques != 0 && k.uniques == meta.uniques()) }
 
     /// How this batch stands to its producer's mark, `last`.
     ///
@@ -488,6 +495,9 @@ impl Outcome {
 /// one rule: this lake's queue (`Log::queued`) and a row door's batch into another database's table (`write::flush_there`)
 /// both ask it, and the sequencer refuses as stale what a node that didn't route it sent (`commit`, step 2).
 pub fn routed(meta: &TableMeta) -> bool { meta.enforced() || meta.looked_up || meta.taken_back }
+
+/// Do `src`'s rows go that way: a `routed` table's, but for a change that gives its UNIQUEs no value (`Src::keeps_uniques`).
+fn checked_there(meta: &TableMeta, src: &Src) -> bool { routed(meta) && (meta.looked_up || meta.taken_back || !src.keeps_uniques(meta)) }
 
 /// Rows `shape` made for a table's rules (the engine's `rules::Shaped`), with the rules they were shaped for: the log takes them
 /// without checking them again while the table's rules are the same (R9), and commits the rows their checks derived with them.
@@ -805,7 +815,7 @@ impl Log {
                 };
                 let against = Against { parents, ..m.against() };
                 // (a keyed write met before goes to its leader too: it lands there, looked up again, `constraints::landed_alone`)
-                if routed(&m) || src.keys.is_some_and(|k| k.alone) {
+                if checked_there(&m, &src) || src.keys.is_some_and(|k| k.alone) {
                     let by = WorkedBy { rules: Some(against.ids), placed: placed_for(&table), parents: against.parents };
                     // (an enforced UNIQUE: checked on the leader, `constraints.rs`; a table GROUP BY views join: their groups
                     // worked out again there, under the lake's lock, as an INSERT's are: M18b2; a keyed table views kept from each
@@ -2057,7 +2067,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
                     acks[i].refused = true;
                     acks[i].kept = true;
                 }
-                Some(m) if !f.checked && m.enforced() => acks[i].refused = true,
+                Some(m) if !f.checked && m.enforced() && !p.src.as_ref().is_some_and(|s| s.keeps_uniques(&m)) => acks[i].refused = true,
                 Some(m) if !f.checked && (m.looked_up || m.taken_back) => acks[i].stale = true,
                 Some(m) if !f.checked && p.outdated(&m) => acks[i].stale = true,
                 Some(m) if p.placed.is_some_and(|placed| !m.places(placed)) => acks[i].moved = true,
@@ -2955,7 +2965,7 @@ mod tests {
     fn keys_looked_up_before_a_new_leader_are_looked_up_again() {
         let of = |n: u64| HashMap::from([("t".to_string(), n)]);
         let none = HashSet::new();
-        let at = |at, unlocked, w: &Written| met(&Looked { at, unlocked, alone: false }, "t", w, &none, &none, &HashSet::new(), &HashSet::new());
+        let at = |at, unlocked, w: &Written| met(&Looked { at, unlocked, alone: false, uniques: 0 }, "t", w, &none, &none, &HashSet::new(), &HashSet::new());
         let new = Written { since: 8, ..Default::default() };
         assert_eq!([at(6, false, &new), at(6, true, &new), at(7, false, &new), at(7, true, &new)], [true, true, false, false]);
         let rows = Written { since: 8, tables: of(9), ..Default::default() };

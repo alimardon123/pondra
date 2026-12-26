@@ -1714,6 +1714,16 @@ impl TableMeta {
         }
     }
 
+    /// The UNIQUEs its leader checks (`enforced`), as one number: which a write says it gives no value of (`Looked::uniques`,
+    /// ADR-177). 0 with none.
+    pub fn uniques(&self) -> u64 {
+        let mut said = self.constraints.iter().filter(|c| c.is_checked_unique()).flat_map(|c| c.columns.iter().flat_map(|n| n.bytes().chain([0])).chain([1])).peekable();
+        match said.peek() {
+            None => 0,
+            Some(_) => crate::text::fnv_of(said),
+        }
+    }
+
     /// The rules a write's rows were checked against, when this entry is the one they were shaped for.
     pub fn against(&self) -> crate::log::Against { crate::log::Against { ids: self.rule_ids().map(str::to_string).collect(), held: self.held_to(), parents: Default::default() } }
 

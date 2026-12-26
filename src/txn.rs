@@ -5357,8 +5357,8 @@ impl Job<'_> {
 /// through the log. Its locks are held while the append is in flight, and go with its answer (`Hold`), or with their lease when no
 /// answer came; the table is registered as appending meanwhile, so a writer closing it (`locks::close`) waits for the append. It
 /// takes no lake lock and no session state. The producer is the job's (`sql:{job}`), so a retried one is a duplicate. MERGE and
-/// a MERGE comes here only as a one-row upsert of one key (`change::Merge::point_upsert`), and tables with an enforced UNIQUE
-/// don't (`write::changes`, `write::run_listed`). An UPDATE or DELETE of more rows than locks are taken for writes nothing here
+/// a MERGE comes here only as a one-row upsert of one key (`change::Merge::point_upsert`), and what may give an enforced UNIQUE a
+/// value doesn't (`gives_unique`, `write::changes`, `write::run_listed`). An UPDATE or DELETE of more rows than locks are taken for writes nothing here
 /// (`locks::Wide`): its caller sends it to its leader.
 ///
 /// Its rows are made for the table it read: into another that took the name since (a SWAP, a RENAME, a DROP and CREATE) the log
@@ -5387,6 +5387,8 @@ pub async fn autocommit(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, by: &c
                 met += 1;
                 continue;
             }
+            // (a UNIQUE that came since, or a leader from before that takes no such rows: it carries the change out)
+            Tried::Refused(_, was) if was.enforced() => return Err(crate::locks::Wide.into()),
             Tried::Refused(why, was) => (why, was),
         };
         crate::landing::goes_on().await; // (nothing was written: a stop that waited for it stops it here)
@@ -5442,11 +5444,12 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: 
     }
     let name = stmt.table();
     let stored = stored_table(lake, &name).await?;
-    // (a key came to name the table since this was routed: its leader's, which looks for the rows that name it)
-    if crate::links::takes(&stored, stmt) {
+    let (meta, uniques) = (stored.logical_ref(), stored.uniques());
+    // (a key came to name the table since this was routed: its leader's, which looks for the rows that name it. So is one that may
+    // give a UNIQUE a value, and one that met rows no lock held)
+    if crate::links::takes(&stored, stmt) || uniques != 0 && (alone || gives_unique(&meta, stmt)) {
         return Err(crate::locks::Wide.into());
     }
-    let meta = stored.logical_ref();
     // (a one-row upsert of one key is checked as `change::run` checks a MERGE: its view refused by that name, and what follows
     // the table asked once its rows are known, `change::run`'s order)
     let upsert = matches!(stmt, Stmt::Merge(_));
@@ -5493,7 +5496,8 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: 
     };
     // (a keyed table's key change or one-row upsert: its keys were looked up as of the commit its rows were worked out from, under
     // its locks, which hold the keys it writes; rows of the table after that meet it)
-    let keys = (stored.key_checked() && (upsert || sets_key(&meta, stmt))).then_some(crate::log::Looked { at, unlocked: false, alone });
+    // (and one of a table with a UNIQUE says that it gives none a value, so nothing is looked for: ADR-177)
+    let keys = (uniques != 0 || stored.key_checked() && (upsert || sets_key(&meta, stmt))).then_some(crate::log::Looked { at, unlocked: false, alone, uniques });
     append_once(&writer, &stored, rows, job, hold, out, keys).await
 }
 
@@ -5520,7 +5524,7 @@ async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: &str
     let (rows, _, locked) = insert_rows(&l, &writer, sql, lake.visible(), files).await?;
     // (the keys are looked up as of this commit, which is read before `key_check` reads the table: a commit after it that wrote
     // one of the keys is found by the leader, `Ack::met`. Over `LOCK_MAX` keys nothing is locked: `unlocked`)
-    let mut looked = crate::log::Looked { at: lake.visible(), unlocked: locked.is_none(), alone };
+    let mut looked = crate::log::Looked { at: lake.visible(), unlocked: locked.is_none(), alone, uniques: 0 };
     // (the lock's grant brought this node up to its leader's commit, so a retry whose append landed while it waited is seen
     // here: the check before the locks can't see it, and the key check would meet the job's own rows)
     if job.sent(lake).await? {
@@ -7724,6 +7728,10 @@ fn lock_keys(meta: &TableMeta, old: &[RecordBatch], new: &[RecordBatch]) -> Resu
     }
     write_keys(meta, old, new)
 }
+
+/// May `stmt` give the key of a table (`meta`, by SQL's names) or a UNIQUE of its a value? If not, its rows' locks are all that
+/// orders it, and it goes the way of a table with a key alone (ADR-177).
+pub(crate) fn gives_unique(meta: &TableMeta, stmt: &Stmt) -> bool { meta.enforced() && (gives(meta, stmt, &meta.key) || given(meta, stmt).next().is_some()) }
 
 /// The UNIQUEs of a table that `stmt` may give a value to: their columns.
 fn given<'a>(meta: &'a TableMeta, stmt: &'a Stmt) -> impl Iterator<Item = &'a Vec<String>> {

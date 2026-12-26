@@ -22912,6 +22912,54 @@ mod tests {
         .await
     }
 
+    /// A change that gives none of its table's UNIQUEs a value, nor its key, goes by its rows' locks as that of a table with a key
+    /// alone does (ADR-177): its leader carries out the others. What takes a value away without a row's lock, a loading door's rows,
+    /// waits for such a change that is on its way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_that_gives_no_unique_a_value_goes_by_its_rows_locks() {
+        async {
+            let (app, marks) = lake_app_from(1_000_000).await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            run("CREATE TABLE t (id BIGINT PRIMARY KEY, u TEXT UNIQUE, a BIGINT, b BIGINT, v BIGINT, UNIQUE (a, b))").await;
+            run("INSERT INTO t VALUES (1, 'a', 1, 1, 0), (2, 'b', 1, 2, 0), (3, 'c', NULL, NULL, 0)").await;
+            for (sql, led) in [
+                ("UPDATE t SET v = v + 1 WHERE id = 1", false),
+                ("UPDATE t SET v = 1 WHERE u = 'b'", false),
+                ("DELETE FROM t WHERE id = 9", false),
+                ("UPDATE t SET u = 'x' WHERE id = 1", true),
+                ("UPDATE t SET v = 2, b = 7 WHERE id = 1", true),
+                ("UPDATE t SET id = 9 WHERE id = 1", true),
+                ("INSERT INTO t (id) VALUES (8)", true),
+                ("INSERT INTO t (id, v) VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET v = 5", true),
+            ] {
+                let stmt = crate::write::parse(sql).unwrap();
+                assert_eq!(crate::write::changes(&app.lake, &stmt, &node.scope).await.unwrap().is_some(), led, "{sql}");
+                run(sql).await;
+            }
+            assert_eq!(run("SELECT * FROM t ORDER BY id").await, "2 b 1 2 1\n3 c   0\n8    \n9 x 1 7 2", "each took its rows");
+
+            // (a change on its way, its row read already: a door's rows, which lock none, land after it, so what they take away stays away)
+            crate::locks::take(&app.lake.node, &app.lake, "auto-one", &[], None, Some("t")).await.unwrap();
+            let door = crate::writer::Writer::open_load(&app, node.clone(), "t").await.map_err(anyhow::Error::from).unwrap();
+            let (row, _) = door.read_sent(crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"id": 9, "u": "y", "a": 1, "b": 7, "v": 6}"#))).unwrap();
+            let shaped = door.shape(crate::rules::Rows::Named(row, crate::rules::LeftOut::None)).await.map_err(anyhow::Error::from).unwrap();
+            let lands = async { queue(&door, shaped, door_at("door-one", 1, None)).await.unwrap().ack.await.unwrap() };
+            let ends = async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                assert_eq!(run("SELECT u FROM t WHERE id = 9").await, "x", "the door's row waits");
+                crate::locks::release(&app.lake, "auto-one");
+            };
+            tokio::join!(lands, ends);
+            assert_eq!(run("SELECT u FROM t WHERE id = 9").await, "y");
+            marks.abort();
+        }
+        .await
+    }
+
     /// Two writers that give one new value to a UNIQUE wait for each other, as Postgres's do: the second is refused at its statement once
     /// the first commits, and goes on where that rolls back. A value a committed row has is refused at once, even one that another
     /// transaction asked for before and was refused (ADR-174, invariant 651).
@@ -23626,7 +23674,7 @@ mod tests {
             let tiering = app.lock.lock().await; // (the lake's lock is held: the writes below do not need it)
             let rows = |ids: &[i64]| RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef), ("v", Arc::new(Int64Array::from(vec![1; ids.len()])) as ArrayRef)]).unwrap();
             let send = |producer: &str, at: u64, ids: &[i64], by: crate::log::WorkedBy| {
-                let src = crate::log::Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: Some(crate::log::Looked { at, unlocked: true, alone: true }) };
+                let src = crate::log::Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: Some(crate::log::Looked { at, unlocked: true, alone: true, uniques: 0 }) };
                 crate::constraints::leader(lake.clone(), seq.clone(), "a".into(), src, rows(ids), vec![], by)
             };
             async fn rows_of_a(app: &crate::app::App, node: &crate::auth::Principal) -> u64 {
