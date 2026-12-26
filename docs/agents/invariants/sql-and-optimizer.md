@@ -447,7 +447,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    every place is empty again. So the groups, their order and what goes up are the table's, and where the values lie too far apart
    (past 262,144 places, four for each group the rows are worth, or 32 a row) the table goes on as if there had been none.
    `cargo test --lib places::`, `few_groups::`
-<<<<<<< HEAD
 645. **Two texts have one word only where their bytes are the same** (`texts.rs`). A grouping's text is a word of 128 bits: of 12 bytes
    or fewer, its view, which holds all of it; a longer one's, the view of the copy kept when it was first met, found by its bytes.
    A row's address stands for its text only while the buffers it points into are held, and is forgotten once a batch comes in others:
@@ -455,7 +454,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    one of their own, are not kept: the rest of the input goes to DataFusion's partial aggregate, as all of it does whose groups aren't
    known to be few (481: TPC-DS q57 found 8,192 of its 76,000 first and was 4% slower).
    `cargo test --lib texts::`, `few_groups::`
-=======
 594. **A set that hands each key on once is only ever a saving** (`keys_once.rs`, ADR-130). The side of a semi, anti or mark join that
    only says which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the
    first row of a key always goes on, a set is let go of (its keys too many, no memory, too few repeats, more keys than the plan
@@ -466,4 +464,3 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    A join is left alone whose filter draws anew for each pair (`random()`), or tells two values apart that the set takes for one
    (a float's zeros, which a join's own keys take for one too).
    `cargo test --lib keys_once::`
->>>>>>> claude/l7-pivots
