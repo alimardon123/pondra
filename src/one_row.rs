@@ -1,17 +1,13 @@
 //! A scalar subquery that reads the outer row and isn't aggregated: `(SELECT c.price FROM changes c WHERE c.id = p.id)`,
 //! in a SELECT, a WHERE or an UPDATE's SET. Postgres and DuckDB take it, and raise 21000 only when a row's subquery gives
 //! more than one row. DataFusion turns a scalar subquery that reads the outer row into a join on the columns it reads, which
-//! takes one row for each of their values, so it refuses one it can't prove gives at most one ("must be aggregated"), and
-//! can't run one with a LIMIT 1 ("not implemented").
+//! takes one row for each of their values, so it refuses one it can't prove gives at most one ("must be aggregated").
 //!
 //! `OneRow` (an analyzer rule) makes each into one DataFusion runs:
-//! - Not aggregated: the subquery gives, for each value it is joined on, its rows' count and the first one's value, as a
+//! - One that may give more than one row (`many`): the subquery gives, for each value it is joined on, its rows' count and the first one's value, as a
 //!   struct, and `pondra_one_row` outside takes the value, or raises 21000 for a row whose value gave more than one. The
 //!   check is outside, in the row that asks, because the join works out every value's count, and a value no outer row
 //!   asks for (one the WHERE outside leaves out) must raise nothing.
-//! - With `LIMIT 1` (and an ORDER BY or not): its first row in that order, `first_value(… ORDER BY …)`, which needs no
-//!   check.
-//!
 //! - With no FROM (`(SELECT z.n + 1)`, `(SELECT [z.n])`, `(SELECT z.n WHERE z.n > 1)`): its one expression, written in
 //!   the outer row's columns, under `CASE WHEN p THEN … END` for a WHERE p. DataFusion's decorrelation reads an outer
 //!   row only in a filter it can make a join's keys, so one in the select list stayed a subquery no physical plan runs.
@@ -27,24 +23,24 @@
 //! A subquery that reads no outer row, or is aggregated to one group, or gives at most one row by its shape (`single`), is
 //! left as it is. (Not one whose WHERE takes the first of a `row_number()`: DataFusion takes a number for a key of the
 //! table's, and joins the subquery to the outer rows by it, once every row of the table is numbered.) What
-//! DataFusion still can't join (`c.day <= p.day`, an OFFSET) is `correlated`'s, the rule after this one.
+//! DataFusion still can't join (one row by a table's key, a LIMIT, `c.day <= p.day`) is `correlated`'s, the rule after this
+//! one.
 use datafusion::arrow::array::{Array, AsArray};
 use datafusion::arrow::compute::{is_null, nullif};
-use datafusion::arrow::datatypes::{DataType, FieldRef, Int64Type};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
-use datafusion::common::{exec_err, plan_err, Column, JoinType, Result};
+use datafusion::common::{exec_err, plan_err, Column, Dependency, JoinType, Result};
 use datafusion::functions_aggregate::expr_fn::{first_value, sum};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::logical_plan::{Aggregate, FetchType, SkipType};
 use datafusion::common::DFSchemaRef;
 use datafusion::logical_expr::utils::split_conjunction;
-use datafusion::logical_expr::{lit, when, BinaryExpr, ColumnarValue, Expr, LogicalPlan, LogicalPlanBuilder, Operator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Volatility};
+use datafusion::logical_expr::{lit, when, BinaryExpr, ColumnarValue, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use crate::optimize::{wants, Looks};
 use pondra_base::columnar;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// What a row whose subquery gave more than one row says (21000 by these words, `codes::by_words`): Postgres's words, and
@@ -57,7 +53,7 @@ pub struct OneRow;
 
 /// Whether an expression is a subquery `OneRow` rewrites (its look, and the rule's skip).
 fn finds(e: &Expr) -> bool {
-    matches!(e, Expr::ScalarSubquery(s) if shape(s).is_some() || unsaid(s)) || outer_fromless(e).is_some()
+    matches!(e, Expr::ScalarSubquery(s) if many(s) || unsaid(s)) || outer_fromless(e).is_some()
 }
 
 /// The subquery of a scalar subquery or an EXISTS.
@@ -100,12 +96,8 @@ impl AnalyzerRule for OneRow {
                 let e = inlined(e, &scope, NESTED)?;
                 let e = e.transform_data(|e| {
                     crate::optimize::expr_up(e, &mut |e| match e {
-                        Expr::ScalarSubquery(s) => match shape(&s) {
-                            Some(Shape::Many) => Ok(Transformed::yes(counted(s)?)),
-                            Some(Shape::First) => Ok(Transformed::yes(first(s)?)),
-                            None if unsaid(&s) => Ok(Transformed::yes(Expr::ScalarFunction(ScalarFunction::new_udf(or_null(), vec![Expr::ScalarSubquery(s)])))),
-                            None => Ok(Transformed::no(Expr::ScalarSubquery(s))),
-                        },
+                        Expr::ScalarSubquery(s) if many(&s) => Ok(Transformed::yes(counted(s)?)),
+                        Expr::ScalarSubquery(s) if unsaid(&s) => Ok(Transformed::yes(Expr::ScalarFunction(ScalarFunction::new_udf(or_null(), vec![Expr::ScalarSubquery(s)])))),
                         e => Ok(Transformed::no(e)),
                     })
                 })?;
@@ -116,29 +108,10 @@ impl AnalyzerRule for OneRow {
     }
 }
 
-/// What `OneRow` does with a scalar subquery.
-enum Shape {
-    /// It may give more than one row: counted, and checked outside.
-    Many,
-    /// It ends in `LIMIT 1` (under its projections): its first row, in its ORDER BY.
-    First,
-}
-
-/// What `OneRow` does with `s`: None for one that reads no outer row, gives more than one column (DataFusion's error
-/// says so), or gives at most one row (`single`).
-fn shape(s: &Subquery) -> Option<Shape> {
-    if s.subquery.schema().fields().len() != 1 || single(&s.subquery) || crate::pushed::open(&s.subquery).map_or(true, |o| o.is_empty()) {
-        return None;
-    }
-    let mut p = s.subquery.as_ref();
-    loop {
-        p = match p {
-            LogicalPlan::Projection(x) => x.input.as_ref(),
-            LogicalPlan::SubqueryAlias(x) => x.input.as_ref(),
-            LogicalPlan::Limit(l) if first_only(l) => return Some(Shape::First),
-            _ => return Some(Shape::Many),
-        };
-    }
+/// Whether `s` may give an outer row more than one row: not where it reads none, gives more than one column (DataFusion's
+/// error says so), or gives at most one row (`single`).
+fn many(s: &Subquery) -> bool {
+    s.subquery.schema().fields().len() == 1 && !single(&s.subquery) && crate::pushed::open(&s.subquery).is_ok_and(|o| !o.is_empty())
 }
 
 /// Whether `s` may give no row, which is NULL, though its one column says it never is.
@@ -205,14 +178,121 @@ pub(crate) fn single(plan: &LogicalPlan) -> bool {
         LogicalPlan::Limit(l) => matches!(l.get_fetch_type(), Ok(FetchType::Literal(Some(0 | 1)))) || single(&l.input),
         LogicalPlan::EmptyRelation(_) => true,
         LogicalPlan::Values(v) => v.values.len() <= 1,
-        // (a table's row by its key)
-        LogicalPlan::Filter(f) => single(&f.input) || plan.max_rows().is_some_and(|n| n <= 1) && !crate::optimize::any_step(plan, &mut |p| matches!(p, LogicalPlan::Window(_))),
         LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::Sort(_) | LogicalPlan::Window(_) | LogicalPlan::Distinct(_) => plan.inputs().into_iter().all(single),
-        LogicalPlan::Join(j) if crate::pushed::lateral(&j.right).is_none() => match j.join_type {
-            JoinType::Inner | JoinType::Left => single(&j.left) && single(&j.right),
-            JoinType::LeftSemi | JoinType::LeftAnti => single(&j.left),
-            _ => false,
-        },
+        LogicalPlan::Filter(_) | LogicalPlan::Join(_) => found(plan),
+        _ => false,
+    }
+}
+
+/// A column, and what a row's `=` says it is.
+type Asked<'a> = (Column, &'a Expr);
+
+/// The columns that the `=`s among the terms of `by` say a value of.
+fn equals(by: &Expr) -> impl Iterator<Item = Asked<'_>> {
+    split_conjunction(by).into_iter().flat_map(|t| match t {
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) => equal(left, right).collect(),
+        _ => vec![],
+    })
+}
+
+/// What `l = r` says of each side that is a column.
+fn equal<'a>(l: &'a Expr, r: &'a Expr) -> impl Iterator<Item = Asked<'a>> { [(l, r), (r, l)].into_iter().filter_map(|(c, v)| Some((c.try_as_col()?.clone(), v))) }
+
+/// A relation that WHEREs and joins read, and the `=`s that choose its rows.
+struct Read<'a> {
+    relation: &'a LogicalPlan,
+    asked: Vec<Asked<'a>>,
+    /// Those (by their places) of the side that each outer join it is on the other side of keeps.
+    after: Vec<std::ops::Range<usize>>,
+}
+
+/// Whether WHEREs and joins give at most one row: each relation under them gives one, or is asked for one by its key, with
+/// what is no column's (a constant, the outer row's) or a column's of a relation found so already: `FROM orders o JOIN
+/// customers c ON c.id = o.customer WHERE o.id = 7`. One that an outer join fills with NULLs is found only once all it keeps
+/// is: whether its row is there goes by the row beside it, so a value of it isn't one before that (`FROM l LEFT JOIN r ON r.id = 5
+/// AND l.flag WHERE l.id = coalesce(r.x, 7)`).
+fn found(plan: &LogicalPlan) -> bool {
+    let mut all = vec![];
+    if !relations(plan, vec![], &mut all) {
+        return false;
+    }
+    let mut is = vec![false; all.len()];
+    let mut told: Vec<&DFSchemaRef> = vec![];
+    while is.contains(&false) {
+        let next = all.iter().enumerate().position(|(i, Read { relation, asked, after })| {
+            !is[i] && after.iter().cloned().flatten().all(|k| is[k]) && (by_key(relation, asked.clone(), &told) || !matches!(relation, LogicalPlan::Join(_)) && single(relation))
+        });
+        let Some(i) = next else { return false };
+        is[i] = true;
+        told.push(all[i].relation.schema());
+    }
+    true
+}
+
+/// Puts in `out` each relation that `plan`, WHEREs and joins of them, reads, with the `=`s that choose its rows: those of
+/// `asked`, which are `plan`'s own, and of what is over it there. False where a join may give a relation's row more than once
+/// whatever the `=`s.
+fn relations<'a>(plan: &'a LogicalPlan, mut asked: Vec<Asked<'a>>, out: &mut Vec<Read<'a>>) -> bool {
+    match plan {
+        LogicalPlan::Filter(f) => {
+            asked.extend(equals(&f.predicate));
+            relations(&f.input, asked, out)
+        }
+        LogicalPlan::Join(j) if crate::pushed::lateral(&j.right).is_none() => {
+            let on = || j.on.iter().flat_map(|(l, r)| equal(l, r)).chain(j.filter.iter().flat_map(equals)).chain(asked.iter().cloned()).collect::<Vec<_>>();
+            let (kept, filled) = match j.join_type {
+                JoinType::Inner => return relations(&j.left, on(), out) && relations(&j.right, on(), out),
+                JoinType::LeftSemi | JoinType::LeftAnti => return relations(&j.left, asked, out),
+                JoinType::Left => (&j.left, &j.right),
+                JoinType::Right => (&j.right, &j.left),
+                _ => return false,
+            };
+            // (its ON chooses the filled side's rows alone)
+            let (on, from) = (on(), out.len());
+            if !relations(kept, asked, out) {
+                return false;
+            }
+            let to = out.len();
+            let both = relations(filled, on, out);
+            out[to..].iter_mut().for_each(|r| r.after.push(from..to));
+            both
+        }
+        relation => {
+            out.push(Read { relation, asked, after: vec![] });
+            true
+        }
+    }
+}
+
+/// Whether `asked` asks `relation` for one row by a key it, or the table it reads under other names, tells (`true_keys::Relations`):
+/// each column of the key equal to one value, that one key alone can equal: not `id = 9007199254740993.0`, which more than one
+/// is as a DOUBLE, nor `id::text = …`, whose column isn't the key. (Not by a `row_number()`, the module's doc.)
+fn by_key(relation: &LogicalPlan, asked: Vec<Asked>, told: &[&DFSchemaRef]) -> bool {
+    let schema = relation.schema();
+    let one = |v: &Expr, own: &Field| {
+        let from = match v.column_refs() {
+            read if read.is_empty() => schema,
+            read => match told.iter().find(|t| read.iter().all(|c| t.has_column(c))) {
+                Some(t) => t,
+                None => return false,
+            },
+        };
+        let steady = !v.is_volatile() && !crate::optimize::any_in(v, &mut |e| crate::pushed::subquery(e).is_some());
+        steady && !crate::outer_rows::loose(own) && v.get_type(from.as_ref()).is_ok_and(|t| crate::pushed::holds(&t, own.data_type()).is_some())
+    };
+    let is = |i: &usize| {
+        let (own, column) = (schema.field(*i), Column::from(schema.qualified_field(*i)));
+        asked.iter().any(|(c, v)| *c == column && one(v, own))
+    };
+    if schema.functional_dependencies().iter().any(|d| d.mode == Dependency::Single && !d.nullable && !d.source_indices.is_empty() && d.source_indices.iter().all(is)) {
+        return !crate::optimize::any_step(relation, &mut |p| matches!(p, LogicalPlan::Window(_)));
+    }
+    // (a projection tells a key of its columns by one name of each alone, and none where a step over it takes another)
+    let below = |of: &dyn Fn(usize) -> Option<Column>| asked.iter().filter_map(|(c, v)| Some((of(schema.maybe_index_of_column(c)?)?, *v))).collect();
+    match relation {
+        LogicalPlan::Projection(p) => by_key(&p.input, below(&|i| p.expr[i].clone().unalias().try_as_col().cloned()), told),
+        LogicalPlan::SubqueryAlias(a) => by_key(&a.input, below(&|i| Some(Column::from(a.input.schema().qualified_field(i)))), told),
+        LogicalPlan::Filter(f) => by_key(&f.input, asked, told),
         _ => false,
     }
 }
@@ -231,11 +311,6 @@ pub(crate) fn one_group(a: &Aggregate, outer: bool) -> bool {
         p = &f.input;
     }
     a.group_expr.iter().all(|g| told.contains(&g))
-}
-
-/// Is `l` a `LIMIT 1` with no OFFSET.
-fn first_only(l: &datafusion::logical_expr::Limit) -> bool {
-    matches!(l.get_fetch_type(), Ok(FetchType::Literal(Some(1)))) && matches!(l.get_skip_type(), Ok(SkipType::Literal(0)))
 }
 
 /// How many FROM-less subqueries, one inside another's expression, `inlined` takes at once.
@@ -330,58 +405,10 @@ fn counted(s: Subquery) -> Result<Expr> {
     let value = Expr::Column(Column::from((qualifier, field)));
     let plan = LogicalPlanBuilder::from(inner)
         .aggregate(Vec::<Expr>::new(), vec![sum(lit(1i64)).alias(COUNT), first_value(value, vec![]).alias(VALUE)])?
-        .project(vec![datafusion::functions::core::expr_fn::named_struct(vec![lit("n"), Expr::Column(Column::from_name(COUNT)), lit("v"), Expr::Column(Column::from_name(VALUE))]).alias(ONE)])? // (a name of its own, as `first`'s)
+        .project(vec![datafusion::functions::core::expr_fn::named_struct(vec![lit("n"), Expr::Column(Column::from_name(COUNT)), lit("v"), Expr::Column(Column::from_name(VALUE))]).alias(ONE)])? // (a name of its own: the join DataFusion makes groups it by the columns it reads from the outer row, and one of the same name beside them would be one twice)
         .build()?;
     let counted = Expr::ScalarSubquery(Subquery { subquery: Arc::new(plan), outer_ref_columns: s.outer_ref_columns, spans: s.spans });
     Ok(Expr::ScalarFunction(ScalarFunction::new_udf(udf(), vec![counted])))
-}
-
-/// `s`, a subquery whose projections stand over a `LIMIT 1`, as one row: `first_value(e ORDER BY …)` over what the
-/// limit's ORDER BY sorts (or over what the limit takes, in no order, when there is none), where `e` is the subquery's
-/// column written in that input's columns, through every projection and alias between. DataFusion plans `ORDER BY t
-/// LIMIT 1` with the columns the order needs projected under the sort and the select list's over it. The one row's
-/// column has a name of its own: the join DataFusion makes groups it by the columns it reads from the outer row, and a
-/// column of the same name beside them would be one twice.
-fn first(s: Subquery) -> Result<Expr> {
-    let (qualifier, field) = s.subquery.schema().qualified_field(0);
-    let mut e = Expr::Column(Column::from((qualifier, field)));
-    let (mut p, mut limited) = (s.subquery.as_ref().clone(), false);
-    let (below, order) = loop {
-        p = match p {
-            LogicalPlan::Projection(x) => {
-                let by: HashMap<Column, Expr> = x.schema.columns().into_iter().zip(x.expr.iter().map(|e| e.clone().unalias())).collect();
-                e = written_in(e, &by)?;
-                Arc::unwrap_or_clone(x.input)
-            }
-            LogicalPlan::SubqueryAlias(x) => {
-                let by: HashMap<Column, Expr> = x.schema.columns().into_iter().zip(x.input.schema().columns().into_iter().map(Expr::Column)).collect();
-                e = written_in(e, &by)?;
-                Arc::unwrap_or_clone(x.input)
-            }
-            LogicalPlan::Limit(l) if !limited && first_only(&l) => {
-                limited = true;
-                Arc::unwrap_or_clone(l.input)
-            }
-            LogicalPlan::Sort(sort) if limited && sort.fetch.is_none_or(|n| n >= 1) => break (Arc::unwrap_or_clone(sort.input), sort.expr),
-            p if limited => break (p, vec![]),
-            _ => return Ok(Expr::ScalarSubquery(s)), // (no LIMIT 1 under its projections: as `shape` found none, never)
-        };
-    };
-    let one = LogicalPlanBuilder::from(below).aggregate(Vec::<Expr>::new(), vec![first_value(e, order).alias(FIRST)])?.build()?;
-    Ok(Expr::ScalarSubquery(Subquery { subquery: Arc::new(one), outer_ref_columns: s.outer_ref_columns, spans: s.spans }))
-}
-
-/// What the one row of a `LIMIT 1` calls its column.
-const FIRST: &str = "__pondra_one_row_first";
-
-/// `e` with each column `by` names written as what `by` gives for it: an expression over a projection's (or an alias's)
-/// output, written over its input. Bottom up, so what replaces a column is not read again.
-fn written_in(e: Expr, by: &HashMap<Column, Expr>) -> Result<Expr> {
-    crate::optimize::expr_up(e, &mut |e| match &e {
-        Expr::Column(c) => Ok(by.get(c).map_or(Transformed::no(e.clone()), |w| Transformed::yes(w.clone()))),
-        _ => Ok(Transformed::no(e)),
-    })
-    .data()
 }
 
 /// `pondra_one_row`, built for each plan that needs it. Not registered in any session, as `pondra_divide` isn't: no SQL

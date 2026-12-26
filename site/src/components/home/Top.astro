@@ -1,0 +1,20 @@
+---
+import Tabs from '../Tabs.astro';
+// The top of the start page: what Pondra is, how to install it, and an example of each of its jobs (the slot).
+const { title, text } = Astro.props as { title: string; text: string };
+---
+
+<section class="top">
+  <div class="art" aria-hidden="true"></div>
+  <div class="md:sl-hidden sections"><Tabs /></div>
+  <div class="say">
+    <h1 id="_top" set:html={title.replace(' in ', '<br/>in ')} />
+    <p>{text}</p>
+    <slot name="install" />
+    <div class="go">
+      <a class="press" href="/pondra/start/tour/">Take the tour</a>
+      <a class="press quiet" href="/pondra/start/features/">See every feature</a>
+    </div>
+  </div>
+  <slot />
+</section>

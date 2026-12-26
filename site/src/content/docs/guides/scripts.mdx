@@ -15,11 +15,23 @@ belongs to a session, as settings do: a Postgres connection, a client's connecti
 script's statements sent together. A procedure and a file run have their own.
 
 ```sql
+-- Two days of amounts
 CREATE TABLE daily (day DATE, amount DOUBLE);
-INSERT INTO daily VALUES (DATE '2026-09-29', 10), (DATE '2026-09-30', 20);
+
+INSERT INTO daily VALUES
+  (DATE '2026-09-29', 10),
+  (DATE '2026-09-30', 20);
+
+-- A variable holds the day
 DECLARE $day DATE = DATE '2026-09-30';
+
+-- One day earlier from now on
 $day = $day - 1;
-SELECT $day, sum(amount) AS total FROM daily WHERE day = $day;
+
+-- The total for that day
+SELECT $day, sum(amount) AS total
+FROM daily
+WHERE day = $day;
 ```
 
 ```text
@@ -53,22 +65,38 @@ own: a query still spreads over the nodes, and a write still goes to the leader.
 A first script, with a branch, a loop, a handler and a `SELECT` at the end:
 
 ```sql
+-- A table with one missing amount
 CREATE TABLE staged (id BIGINT, amount DOUBLE);
+
 INSERT INTO staged VALUES (1, 10), (2, 20), (3, NULL);
-DECLARE $missing = (SELECT count(*) FROM staged WHERE amount IS NULL);
+
+-- Fill the missing amounts with zero, if there are any
+DECLARE $missing = (
+  SELECT count(*)
+  FROM staged
+  WHERE amount IS NULL
+);
+
 IF $missing > 0 THEN
   PRINT 'filling ' || $missing || ' missing amounts';
+
   UPDATE staged SET amount = 0 WHERE amount IS NULL;
 END IF;
+
+-- Add up the amounts, one row at a time
 DECLARE $total = 0;
 FOR r IN (SELECT id, amount FROM staged ORDER BY id) DO
   $total = $total + $r.amount;
 END FOR;
+
+-- Check the total, and print when it is too small
 BEGIN
   ASSERT $total > 100, 'only ' || $total;
 EXCEPTION WHEN assert_failure THEN
   PRINT 'checked: ' || $error;
 END;
+
+-- The total
 SELECT $total AS total;
 ```
 
@@ -114,11 +142,20 @@ statement whose text doesn't change, run many times, `PREPARE` names it once and
 with its values ([Settings and prepared statements](/pondra/sql/statements/#settings-and-prepared-statements)).
 
 ```sql
+-- A table of amounts
 CREATE TABLE amounts (id BIGINT, amount DOUBLE);
+
 INSERT INTO amounts VALUES (1, 10), (2, 20), (3, 30);
+
+-- The table's name is a variable, and so is the count
 DECLARE $table = 'amounts';
 DECLARE $big BIGINT;
-EXECUTE IMMEDIATE 'SELECT count(*) FROM ' || $table || ' WHERE amount > $1' INTO $big USING 15;
+
+-- Count the amounts above 15, from text made at run time
+EXECUTE IMMEDIATE 'SELECT count(*) FROM ' || $table
+  || ' WHERE amount > $1' INTO $big USING 15;
+
+-- Both counts, the second on the table named in the variable
 SELECT $big AS big, (SELECT count(*) FROM IDENTIFIER($table)) AS all_rows;
 ```
 
@@ -130,10 +167,15 @@ big | all_rows
 A procedure's answer goes into variables the same way, its first row's values:
 
 ```sql
+-- A procedure that returns the biggest amount
 CREATE PROCEDURE biggest() AS BEGIN
   SELECT max(amount) AS top FROM amounts;
 END;
+
+-- Its first row goes into $top
 CALL biggest() INTO $top;
+
+-- Show it
 SELECT $top AS top;
 ```
 
@@ -147,14 +189,25 @@ top
 A backfill a few passes at a time, and two statements beside each other:
 
 ```sql
+-- A table of loaded parts
 CREATE TABLE loads (part BIGINT, rows BIGINT);
+
+-- Six passes, three at a time, each counting the staged rows
 FOR p IN (SELECT value AS n FROM generate_series(1, 6)) PARALLEL 3 DO
   INSERT INTO loads VALUES ($p.n, (SELECT count(*) FROM staged));
 END FOR;
+
+-- A load that runs at once
 ASYNC INSERT INTO loads VALUES (7, 0);
+
+-- A load whose handle is kept in $last
 $last = ASYNC INSERT INTO loads VALUES (8, 0);
+
+-- Wait for the handle, then for everything else
 AWAIT $last;
 AWAIT ALL;
+
+-- How many parts, and how many rows
 SELECT count(*) AS parts, sum(rows) AS rows FROM loads;
 ```
 

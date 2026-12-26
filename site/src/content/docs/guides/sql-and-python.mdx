@@ -12,15 +12,27 @@ for its rows. This page shows the ways the two meet. Each one's rules are on the
 Some data for the examples:
 
 ```sql
-CREATE TABLE orders (id BIGINT, user VARCHAR, item VARCHAR, qty INT, price DOUBLE);
+-- Orders: who bought what, and at which price
+CREATE TABLE orders (
+  id    BIGINT,
+  user  VARCHAR,
+  item  VARCHAR,
+  qty   INT,
+  price DOUBLE
+);
+
 INSERT INTO orders VALUES
-  (1, 'ann', 'tea', 2, 3.5), (2, 'bob', 'cake', 1, 4.5), (3, 'ann', 'tea', 1, 3.5), (4, 'cy', 'coffee', 3, 3.0);
+  (1, 'ann', 'tea', 2, 3.5),
+  (2, 'bob', 'cake', 1, 4.5),
+  (3, 'ann', 'tea', 1, 3.5),
+  (4, 'cy', 'coffee', 3, 3.0);
 ```
 
 ```python
 import pondra
 import pandas as pd
 
+# Connect to the node on this machine
 db = pondra.connect("http://localhost:8080")
 ```
 
@@ -31,7 +43,10 @@ when you ask for its rows. Anything that isn't a query, such as an `INSERT`, a `
 runs at once.
 
 ```python
+# A query, kept as a frame
 spent = db.sql("SELECT user, sum(qty * price) AS spent FROM orders GROUP BY user")
+
+# Sorted by spending, the biggest first
 spent.sort("spent", descending=True).rows()
 ```
 
@@ -47,8 +62,16 @@ A name in your SQL that isn't a table is looked up among your Python variables. 
 of the same statement, so it still runs on the node's data.
 
 ```python
+# A frame of the bigger orders
 recent = db.sql("SELECT * FROM orders WHERE qty > 1")
-db.sql("SELECT r.user, sum(r.qty * r.price) AS spent FROM recent r GROUP BY r.user ORDER BY r.user").rows()
+
+# Name the frame in SQL, as if it were a table
+db.sql("""
+SELECT r.user, sum(r.qty * r.price) AS spent
+FROM recent r
+GROUP BY r.user
+ORDER BY r.user
+""").rows()
 ```
 
 ```text
@@ -59,7 +82,18 @@ To name things yourself, pass a frame by keyword and write `{name}` in the SQL. 
 `$name` parameters, which the node binds and never pastes into the text:
 
 ```python
-db.sql("SELECT id, user, qty FROM {r} WHERE qty > $min ORDER BY id", r=recent, min=2).rows()
+# {r} takes the frame, and $min is bound by the node
+
+db.sql(
+    """
+    SELECT id, user, qty
+    FROM {r}
+    WHERE qty > $min
+    ORDER BY id
+    """,
+    r=recent,
+    min=2,
+).rows()
 ```
 
 ```text
@@ -74,10 +108,17 @@ A pandas, Polars or Arrow table is sent along with the query that reads it, for 
 lake keeps nothing. Here a table of targets lives in Python and joins the orders:
 
 ```python
+# A table of targets, made in Python
 targets = pd.DataFrame({"user": ["ann", "bob", "cy"], "target": [10, 5, 20]})
-db.sql("""SELECT o.user, sum(o.qty * o.price) AS spent, t.target
-          FROM orders o JOIN targets t USING (user)
-          GROUP BY o.user, t.target ORDER BY o.user""").to_pandas()
+
+# Join it to the orders, and send it with the query
+db.sql("""
+SELECT o.user, sum(o.qty * o.price) AS spent, t.target
+FROM orders o
+JOIN targets t USING (user)
+GROUP BY o.user, t.target
+ORDER BY o.user
+""").to_pandas()
 ```
 
 ```text
@@ -95,7 +136,10 @@ To keep the data, write it to a table. [Loading data](/pondra/guides/load-data/)
 the other modes are in [DataFrames](/pondra/guides/dataframes/#save-a-frame).
 
 ```python
+# Save the frame as a table
 spent.write_table("spend_by_user")
+
+# Read the table back, sorted by user
 db.table("spend_by_user").sort("user").rows()
 ```
 
@@ -109,10 +153,16 @@ db.table("spend_by_user").sort("user").rows()
 connection, so the block can read and write like any client. Its last line is its answer.
 
 ```sql
+-- Run Python once, from SQL
 DO LANGUAGE python $$
+# Total each user's spending
 totals = db.sql("SELECT user, sum(qty * price) AS spent FROM orders GROUP BY user")
+
+# Save it as a table, and say how many users
 totals.write_table("spend_by_user", mode="overwrite")
 print("saved", len(totals.rows()), "users")
+
+# Read the table back, sorted by user
 db.table("spend_by_user").sort("user").rows()
 $$;
 ```
@@ -141,7 +191,10 @@ In a notebook, `%load_ext pondra` adds `%%sql`. The cell runs as SQL on your new
 
 ```python norun
 %%sql
-SELECT user, sum(qty * price) AS spent FROM orders GROUP BY user ORDER BY spent DESC
+SELECT user, sum(qty * price) AS spent
+FROM orders
+GROUP BY user
+ORDER BY spent DESC
 ```
 
 ```text
@@ -156,10 +209,14 @@ that later cells can use, in SQL or in Python. A one-line query is `%sql`:
 
 ```python norun
 %%sql top <<
-SELECT user, sum(qty * price) AS spent FROM orders GROUP BY user ORDER BY spent DESC
+SELECT user, sum(qty * price) AS spent
+FROM orders
+GROUP BY user
+ORDER BY spent DESC
 ```
 
 ```python norun
+# The users who spent more than 5
 top.filter("spent > 5").to_pandas()
 ```
 

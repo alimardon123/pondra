@@ -1,8 +1,28 @@
 ---
-// Starlight's sidebar, with the site's tabs above it in the menu of a narrow screen.
-import Default from '@astrojs/starlight/components/Sidebar.astro';
+// The menu of the section you are in: its groups, each with its icon (icons.json: Phosphor's, MIT), and
+// their pages as Starlight draws them. On a narrow screen the four sections stand above it.
+import MobileMenuFooter from 'virtual:starlight/components/MobileMenuFooter';
+import SidebarPersister from '@astrojs/starlight/components/SidebarPersister.astro';
+import SidebarRestorePoint from '@astrojs/starlight/components/SidebarRestorePoint.astro';
+import SidebarSublist from '@astrojs/starlight/components/SidebarSublist.astro';
 import Tabs from './Tabs.astro';
+import icons from '../icons.json';
+const groups = Astro.locals.starlightRoute.sidebar.filter((e) => e.type === 'group');
+const holds = (g: (typeof groups)[number]) => g.entries.some((e) => e.type === 'link' && e.isCurrent);
 ---
 
 <div class="md:sl-hidden sidebar-tabs"><Tabs /></div>
-<Default><slot /></Default>
+<SidebarPersister>
+  {groups.map((g, i) => (
+    <details open={holds(g) || (i === 0 && !groups.some(holds))}>
+      <summary>
+        <svg class="group-icon" viewBox="0 0 256 256" fill="currentColor" aria-hidden="true" set:html={icons[g.label as keyof typeof icons]} />
+        <span>{g.label}</span>
+        <svg class="caret" viewBox="0 0 256 256" fill="currentColor" aria-hidden="true"><path d="M181.66,133.66l-80,80a8,8,0,0,1-11.32-11.32L164.69,128,90.34,53.66a8,8,0,0,1,11.32-11.32l80,80A8,8,0,0,1,181.66,133.66Z" /></svg>
+      </summary>
+      <SidebarRestorePoint />
+      <SidebarSublist sublist={g.entries} nested />
+    </details>
+  ))}
+</SidebarPersister>
+<div class="md:sl-hidden"><MobileMenuFooter /></div>

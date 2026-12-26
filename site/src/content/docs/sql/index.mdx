@@ -11,8 +11,12 @@ which reads much like Postgres's, with Postgres's own forms for what changes dat
 `%%sql` cell, Python's and JavaScript's `db.sql`, psql, HTTP and MCP.
 
 ```sql
+-- Three languages and the year each came out
 CREATE TABLE langs (name VARCHAR, year INT);
+
 INSERT INTO langs VALUES ('SQL', 1974), ('Python', 1991), ('Rust', 2010);
+
+-- The ones after 1980, oldest first
 FROM langs WHERE year > 1980 ORDER BY year;
 ```
 
@@ -34,6 +38,10 @@ WebAssembly files an admin installs with `INSTALL name FROM 'path or URL'` and l
 |---|---|
 | [Statements](/pondra/sql/statements/) | Every statement Pondra takes, with its syntax and an example, and what is refused by name |
 | [Functions](/pondra/sql/functions/) | The functions Pondra adds to DataFusion's: JSON, vectors, files, AI, `pondra.*` |
+| [SELECT](/pondra/sql/select/), [JOIN](/pondra/sql/join/), [WITH](/pondra/sql/with/) | Read rows: every clause, with its answer, in every API |
+| [INSERT](/pondra/sql/insert/), [UPDATE](/pondra/sql/update/), [DELETE](/pondra/sql/delete/), [MERGE](/pondra/sql/merge/) | Change rows: every option, with what it leaves, in every API |
+| [CREATE TABLE](/pondra/sql/create-table/), [ALTER TABLE](/pondra/sql/alter-table/) | Make a table and change it: columns, rules, keys, layout, options |
+| [CREATE VIEW](/pondra/sql/create-view/), [CREATE MATERIALIZED VIEW](/pondra/sql/create-materialized-view/) | Name a query, or keep its rows up to date |
 | [Row patterns](/pondra/sql/row-patterns/) | `MATCH_RECOGNIZE`: runs of ordered rows that follow a pattern |
 | [Table options](/pondra/sql/table-options/) | Every `WITH (…)` option of tables, materialized views and functions |
 | [System tables](/pondra/sql/system-tables/) | System columns (`_row_id`, `_version`, …) and the `pondra.*` tables: runs, history, objects |

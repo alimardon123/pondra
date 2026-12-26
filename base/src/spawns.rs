@@ -223,6 +223,29 @@ pub fn untracked<T: Send + 'static>(f: impl Future<Output = T> + Send + 'static)
     tokio::spawn(f.boxed()) // (boxed: `leaving` says why)
 }
 
+/// Threads that a load's step may start beside its own: `count` of them, at most the `most` asked for, given back when this is dropped.
+pub struct Helpers {
+    pub count: usize,
+    _held: Option<tokio::sync::SemaphorePermit<'static>>,
+}
+
+/// The threads a process may start beside its loads' own: one fewer than its cores, for all its loads together.
+static HELPERS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+
+/// Threads that a load's step may start beside its own, at most `most`: a process has one fewer than its cores for all its loads together, given to whoever asks first and never
+/// waited for (0: the step runs on its own thread, as it did). Given back when this is dropped. None on a page (one loop, where a thread can't start).
+pub fn helpers(most: usize) -> Helpers {
+    if crate::machine::process().one_loop() {
+        return Helpers { count: 0, _held: None };
+    }
+    let pool = HELPERS.get_or_init(|| tokio::sync::Semaphore::new(crate::env::cores().saturating_sub(1)));
+    let count = pool.available_permits().min(most);
+    match pool.try_acquire_many(count as u32) {
+        Ok(held) if count > 0 => Helpers { count, _held: Some(held) },
+        _ => Helpers { count: 0, _held: None }, // (a race lost to another load: none)
+    }
+}
+
 /// The loops that serve a state with no node in hand (a node's sessions' reaper, a lake's Python's), kept by that state
 /// and ended as it goes (`Drop`), as a node's tasks end with its stop: the lake goes with its node, and its states with
 /// it. A loop holds its state weakly (a strong hold would keep it, and the loop, for ever). Each runs as nobody (no

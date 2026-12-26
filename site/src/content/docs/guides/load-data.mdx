@@ -16,14 +16,25 @@ visible to every query as soon as it is acknowledged.
 files directly, and the node that receives the statement does the work.
 
 ```sql
-CREATE TABLE orders (id BIGINT, item VARCHAR, qty INT, amount DOUBLE);
+-- Orders, one row each
+CREATE TABLE orders (
+  id     BIGINT,
+  item   VARCHAR,
+  qty    INT,
+  amount DOUBLE
+);
 ```
 
 <Ways sql={`INSERT INTO orders VALUES (1, 'tea', 2, 7.0), (2, 'cake', 1, 4.5);`} />
 
 ```sql
+-- A row with no quantity or amount
 INSERT INTO orders (id, item) VALUES (3, 'pie');
-INSERT INTO orders SELECT 10000 + value, 'bulk', 1, 1.5 FROM generate_series(1, 1000);
+
+-- A thousand bulk rows, from a generated series
+INSERT INTO orders
+SELECT 10000 + value, 'bulk', 1, 1.5
+FROM generate_series(1, 1000);
 ```
 
 - A column list fills only those columns; the rest take their `DEFAULT`, or `NULL` if they have none. A
@@ -80,9 +91,14 @@ Each producer has a name and numbers its batches with an increasing `seq`. A nod
 committed a batch answers a repeat of it with `"duplicate": true` and writes nothing:
 
 ```bash
+# The row to send
 row='{"id": 8, "item": "pie", "qty": 1, "amount": 4.0}'
+
+# Send it twice, as a retry would
 for attempt in 1 2; do
-  curl -s -w '\n' -X POST "http://localhost:8080/append/orders?producer=shop-2&seq=1" -H 'content-type: application/x-ndjson' -d "$row"
+  curl -s -w '\n' -X POST "http://localhost:8080/append/orders?producer=shop-2&seq=1" \
+    -H 'content-type: application/x-ndjson' \
+    -d "$row"
 done
 ```
 
@@ -111,9 +127,16 @@ Give a write a **job id** and a retry of it changes nothing. This is how you mak
 run twice:
 
 ```python
-load = "INSERT INTO orders SELECT 20000 + value, 'nightly', 1, 2.0 FROM generate_series(1, 50)"
+# The same load, as a job named for its night
+load = """
+INSERT INTO orders
+SELECT 20000 + value, 'nightly', 1, 2.0
+FROM generate_series(1, 50)
+"""
 print(db.sql(load, job="load-2026-09-27"))
-print(db.sql(load, job="load-2026-09-27"))    # a retry: nothing is written
+
+# A retry of the same job: nothing is written
+print(db.sql(load, job="load-2026-09-27"))
 ```
 
 ```text
@@ -130,20 +153,36 @@ Name a file wherever SQL takes a table. Parquet, CSV and JSON lines are read by 
 `read_parquet`, `read_csv` and `read_json`, which take options such as `header => true`.
 
 ```python
-import pyarrow as pa, pyarrow.parquet as pq
+import pyarrow as pa
+import pyarrow.parquet as pq
 
-pq.write_table(pa.table({"id": [201, 202], "item": ["tea", "cake"], "qty": [2, 1], "amount": [7.0, 4.5]}), "more.parquet")
+# Two rows, written to a Parquet file
+table = pa.table({
+    "id": [201, 202],
+    "item": ["tea", "cake"],
+    "qty": [2, 1],
+    "amount": [7.0, 4.5],
+})
+pq.write_table(table, "more.parquet")
 ```
 
 ```bash
+# A CSV and a JSON file, with one row each
 printf 'id,item,qty,amount\n203,pie,1,4.0\n204,juice,2,5.0\n' > more.csv
 printf '{"id":205,"item":"coffee","qty":1,"amount":3.0}\n' > more.json
+
+# Load the Parquet, CSV and JSON files into orders
 pondra lake <<'SQL'
 INSERT INTO orders SELECT * FROM 'more.parquet';
+
 INSERT INTO orders SELECT * FROM read_csv('more.csv', header => true);
+
 INSERT INTO orders SELECT * FROM read_json('more.json')
 SQL
-pondra sql --dir lake "SELECT count(*) AS loaded FROM orders WHERE id BETWEEN 201 AND 205"
+
+# How many rows the three files added
+pondra sql --dir lake \
+  "SELECT count(*) AS loaded FROM orders WHERE id BETWEEN 201 AND 205"
 ```
 
 ```text
@@ -173,7 +212,11 @@ server's own disk".
 `CREATE TABLE … AS`, as the shell does:
 
 ```bash
-pondra sql --dir lake "CREATE TABLE orders_csv AS SELECT * FROM read_csv('more.csv', header => true)"
+# A new table from the CSV file
+pondra sql --dir lake \
+  "CREATE TABLE orders_csv AS SELECT * FROM read_csv('more.csv', header => true)"
+
+# How many rows it has
 pondra sql --dir lake "SELECT count(*) AS n FROM orders_csv"
 ```
 
@@ -196,14 +239,21 @@ name loads again, `FORCE true` loads every file again, and `pondra.loads` lists 
 taken.
 
 ```bash
+# Two daily files in a folder
 mkdir -p drop
 printf 'id,item,qty,amount\n401,tea,2,7.0\n402,cake,1,4.5\n' > drop/day1.csv
 printf 'id,item,qty,amount\n403,pie,1,4.0\n' > drop/day2.csv
+
+# A table for sales, then the folder loaded twice
 pondra lake <<'SQL'
 CREATE TABLE sales (id BIGINT, item VARCHAR, qty INT, amount DOUBLE);
+
 COPY INTO sales FROM 'drop/' (FORMAT csv, HEADER true);
+
 COPY INTO sales FROM 'drop/' (FORMAT csv, HEADER true);
 SQL
+
+# The rows loaded
 pondra sql --dir lake "SELECT count(*) AS loaded FROM sales"
 ```
 
@@ -282,9 +332,14 @@ the table from the data), `append`, or `overwrite` (a new table in its place).
 ```python
 import pandas as pd
 
+# A frame of trips, and a table made from it
 trips = pd.DataFrame({"city": ["Tashkent", "Paris"], "km": [12.5, 7.0]})
 db.write_table("trips", trips)
+
+# Append one more trip to the same table
 db.write_table("trips", pd.DataFrame({"city": ["Rome"], "km": [3.2]}), mode="append")
+
+# Read the trips back
 print(db.sql("SELECT city, km FROM trips ORDER BY city").rows())
 ```
 
@@ -302,7 +357,9 @@ With the Postgres port on (`pondra serve --pg 0.0.0.0:5432`), `COPY … FROM STD
 loads rows from psql, psycopg, and anything else that speaks the protocol:
 
 ```bash
-printf '300,tea,2,7.0\n301,cake,1,4.5\n' | psql -h localhost -p 5432 -c "COPY orders FROM STDIN (FORMAT csv)"
+# Two rows, sent through psql's COPY
+printf '300,tea,2,7.0\n301,cake,1,4.5\n' \
+  | psql -h localhost -p 5432 -c "COPY orders FROM STDIN (FORMAT csv)"
 ```
 
 ```text
@@ -315,6 +372,7 @@ sends it the same way. In Python with psycopg 3:
 ```python
 import psycopg
 
+# Two rows, sent with COPY
 with psycopg.connect("host=localhost port=5432 dbname=lake", autocommit=True) as conn:
     with conn.cursor() as cur, cur.copy("COPY orders FROM STDIN") as copy:
         copy.write_row((302, "pie", 1, 4.0))

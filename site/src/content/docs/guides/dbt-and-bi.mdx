@@ -58,8 +58,13 @@ shop:
 Then run dbt as usual:
 
 ```bash norun
+# Install dbt's Postgres adapter
 pip install dbt-postgres
+
+# Load the seeds, build the models, snapshot and test them
 dbt seed && dbt run && dbt snapshot && dbt test
+
+# Build the docs site
 dbt docs generate
 ```
 
@@ -127,9 +132,16 @@ node over HTTP or its Postgres port:
 import pandas as pd
 import sqlalchemy as sa
 
+# Connect through the pondra dialect
 engine = sa.create_engine("pondra:///shop")
-pd.DataFrame({"item": ["tea", "cake"], "amount": [7.5, 4.5]}).to_sql("sales", engine, index=False)
-print(pd.read_sql("SELECT item, amount FROM sales ORDER BY amount", engine).to_dict("list"))
+
+# Write two sales rows
+sales = pd.DataFrame({"item": ["tea", "cake"], "amount": [7.5, 4.5]})
+sales.to_sql("sales", engine, index=False)
+
+# Read them back, cheapest first
+rows = pd.read_sql("SELECT item, amount FROM sales ORDER BY amount", engine)
+print(rows.to_dict("list"))
 ```
 
 ```text

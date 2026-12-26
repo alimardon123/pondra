@@ -19,8 +19,16 @@ Every table is in the catalog. A table that publishes Iceberg keeps its Iceberg 
 engine can also read them by path, and append to it):
 
 ```sql
-CREATE TABLE events (id BIGINT, kind VARCHAR, amount DOUBLE) WITH (publish = 'iceberg');
+-- Events, published to Iceberg
+CREATE TABLE events (
+  id     BIGINT,
+  kind   VARCHAR,
+  amount DOUBLE
+) WITH (publish = 'iceberg');
+
 INSERT INTO events VALUES (1, 'view', 0.0), (2, 'buy', 9.5);
+
+-- A schema, and a table in it, both published
 CREATE SCHEMA sales;
 CREATE TABLE sales.orders (id BIGINT, item VARCHAR) WITH (publish = 'iceberg');
 ```
@@ -100,15 +108,24 @@ one is `401`, and a token with too few rights for the route is `403`. A client t
 `/v1/config` knows which of these the catalog serves, and does not send the others.
 
 ```bash
-# write the new rows to files now, so other engines see them
+# Write the new rows to files now, so other engines see them
 curl -s -X POST localhost:8080/tier > /dev/null
+
+# The namespaces, and the tables in each one
 curl -s localhost:8080/v1/namespaces
 echo
 curl -s localhost:8080/v1/namespaces/default/tables
 echo
 curl -s localhost:8080/v1/namespaces/sales/tables
 echo
-curl -s localhost:8080/v1/namespaces/default/tables/events | python3 -c "import json, sys; d = json.load(sys.stdin); print(sorted(d), d['metadata']['format-version'])"
+
+# The events table's metadata: its keys and format version
+curl -s localhost:8080/v1/namespaces/default/tables/events \
+  | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+print(sorted(d), d['metadata']['format-version'])
+"
 ```
 
 ```text
@@ -123,9 +140,14 @@ curl -s localhost:8080/v1/namespaces/default/tables/events | python3 -c "import 
 ```python
 from pyiceberg.catalog import load_catalog
 
+# Connect to the REST catalog of the node
 catalog = load_catalog("pondra", uri="http://localhost:8080", type="rest")
+
+# The namespaces, and the tables in one of them
 print(catalog.list_namespaces())
 print(catalog.list_tables("default"))
+
+# Read the events table, sorted by id
 table = catalog.load_table("default.events")
 print(table.scan().to_arrow().sort_by("id").to_pydict())
 ```
@@ -171,7 +193,15 @@ To plan on the client, as before, set the client's own `scan-planning-mode` to `
 same rows:
 
 ```python
-own = load_catalog("own", uri="http://localhost:8080", type="rest", **{"scan-planning-mode": "client"})
+# A second catalog that plans scans on the client
+own = load_catalog(
+    "own",
+    uri="http://localhost:8080",
+    type="rest",
+    **{"scan-planning-mode": "client"},
+)
+
+# Whether each catalog plans scans on the server
 print(catalog.supports_server_side_planning(), own.supports_server_side_planning())
 print(own.load_table("default.events").scan().to_arrow().sort_by("id").to_pydict())
 ```
@@ -215,7 +245,10 @@ files, not the rows.
 ```python
 import pyarrow as pa
 
-table.append(pa.table({"id": pa.array([3], pa.int64()), "kind": ["buy"], "amount": [4.5]}))
+# One row appended to the table
+table.append(
+    pa.table({"id": pa.array([3], pa.int64()), "kind": ["buy"], "amount": [4.5]})
+)
 ```
 
 ```sql
@@ -299,10 +332,27 @@ DuckDB's `iceberg` extension attaches the node as a catalog.
 ```python
 import duckdb
 
+# Attach the node's catalog to DuckDB
 con = duckdb.connect()
 con.sql("INSTALL iceberg; LOAD iceberg;")
-con.sql("ATTACH '' AS pondra (TYPE iceberg, ENDPOINT 'http://localhost:8080', AUTHORIZATION_TYPE 'none')")
-print(con.sql("SELECT kind, sum(amount) AS total FROM pondra.default.events GROUP BY kind ORDER BY kind").fetchall())
+con.sql(
+    """
+    ATTACH '' AS pondra (
+      TYPE iceberg,
+      ENDPOINT 'http://localhost:8080',
+      AUTHORIZATION_TYPE 'none'
+    )
+    """
+)
+
+# Sum the amounts per kind, through DuckDB
+query = """
+SELECT kind, sum(amount) AS total
+FROM pondra.default.events
+GROUP BY kind
+ORDER BY kind
+"""
+print(con.sql(query).fetchall())
 ```
 
 ```text
@@ -315,9 +365,13 @@ Spark 4 with Iceberg 1.10 reads and appends the same way. Trino and Snowflake sp
 they are not tested here.
 
 ```bash norun
+# The Iceberg extensions, for Spark's session
+EXTENSIONS=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
+
+# Insert a row through Spark SQL, with the node as catalog pondra
 spark-sql \
   --packages org.apache.iceberg:iceberg-spark-runtime-4.0_2.13:1.10.0 \
-  --conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions \
+  --conf spark.sql.extensions=$EXTENSIONS \
   --conf spark.sql.catalog.pondra=org.apache.iceberg.spark.SparkCatalog \
   --conf spark.sql.catalog.pondra.type=rest \
   --conf spark.sql.catalog.pondra.uri=http://node.example.com:8080 \
@@ -371,5 +425,11 @@ A write token that makes, renames or drops a table gets a `403` in the REST shap
 import os
 from pyiceberg.catalog import load_catalog
 
-catalog = load_catalog("pondra", uri="https://node.example.com", type="rest", token=os.environ["PONDRA_WRITE_TOKEN"])
+# The write token comes from the environment
+catalog = load_catalog(
+    "pondra",
+    uri="https://node.example.com",
+    type="rest",
+    token=os.environ["PONDRA_WRITE_TOKEN"],
+)
 ```

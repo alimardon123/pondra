@@ -39,13 +39,23 @@ node of a cluster needs the same three. This page's node listens on 8086, with P
 Kafka on 9486 and Flight on 8816.
 
 ```bash
+# Make the tokens and the key, in a file
 cat > tokens.env <<EOF
-export PONDRA_READ_TOKEN=$(python3 -c "import secrets; print(secrets.token_urlsafe(16))")
-export PONDRA_WRITE_TOKEN=$(python3 -c "import secrets; print(secrets.token_urlsafe(16))")
-export PONDRA_ADMIN_TOKEN=$(python3 -c "import secrets; print(secrets.token_urlsafe(16))")
-export PONDRA_SECRET_KEY=$(python3 -c "import secrets; print(secrets.token_hex(32))")
+export PONDRA_READ_TOKEN=$(
+  python3 -c "import secrets; print(secrets.token_urlsafe(16))"
+)
+export PONDRA_WRITE_TOKEN=$(
+  python3 -c "import secrets; print(secrets.token_urlsafe(16))"
+)
+export PONDRA_ADMIN_TOKEN=$(
+  python3 -c "import secrets; print(secrets.token_urlsafe(16))"
+)
+export PONDRA_SECRET_KEY=$(
+  python3 -c "import secrets; print(secrets.token_hex(32))"
+)
 EOF
 
+# Start a node that reads the tokens, and wait until it answers
 . ./tokens.env
 nohup pondra serve secure-lake --addr 127.0.0.1:8086 --pg 127.0.0.1:5486 \
   --kafka 127.0.0.1:9486 --flight 127.0.0.1:8816 --python auto > secure.log 2>&1 &
@@ -60,14 +70,21 @@ keep secrets.
 import re
 import pondra
 
-tokens = {role.lower(): token for role, token in
-          re.findall(r"export PONDRA_(READ|WRITE|ADMIN)_TOKEN=(\S+)", open("tokens.env").read())}
+# The tokens by role, from the file
+tokens = {
+    role.lower(): token
+    for role, token in re.findall(
+        r"export PONDRA_(READ|WRITE|ADMIN)_TOKEN=(\S+)", open("tokens.env").read()
+    )
+}
 
+# A connection for a role, or for a user by name
 def connect(role=None, user=None, password=None):
     if user:  # a user signs in with its name and password
         return pondra.connect("http://localhost:8086", user=user, password=password)
     return pondra.connect("http://localhost:8086", token=tokens[role])
 
+# The admin makes a table, the writer adds a row, the reader reads it
 connect("admin").sql("CREATE TABLE notes (id BIGINT, body VARCHAR)")
 connect("write").sql("INSERT INTO notes VALUES (1, 'first')")
 connect("read").sql("SELECT * FROM notes").rows()
@@ -84,7 +101,11 @@ Each client sends the token its own way, and it means the same thing everywhere.
 <Tabs syncKey="lang">
   <TabItem label="Python">
     ```python
-    pondra.connect("http://localhost:8086", token=tokens["read"]).sql("SELECT count(*) AS n FROM notes").rows()
+    (
+        pondra.connect("http://localhost:8086", token=tokens["read"])
+        .sql("SELECT count(*) AS n FROM notes")
+        .rows()
+    )
     ```
   </TabItem>
   <TabItem label="JavaScript">
@@ -92,8 +113,14 @@ Each client sends the token its own way, and it means the same thing everywhere.
     import { readFileSync } from "node:fs";
     import { connect } from "pondra";
 
-    const token = readFileSync("tokens.env", "utf8").match(/PONDRA_READ_TOKEN=(\S+)/)[1];
+    // The read token, from the file
+    const token = readFileSync("tokens.env", "utf8")
+      .match(/PONDRA_READ_TOKEN=(\S+)/)[1];
+
+    // A connection with that token
     const db = connect("http://localhost:8086", { token });
+
+    // Count the rows
     console.log(await db.sql("SELECT count(*) AS n FROM notes"));
     ```
   </TabItem>
@@ -101,8 +128,10 @@ Each client sends the token its own way, and it means the same thing everywhere.
     Over Postgres the **user name** picks the role (`reader`, `writer` or `admin`) and the password is
     that role's token.
     ```bash
+    # Count the rows through the Postgres door, with the read token
     . ./tokens.env
-    PGPASSWORD=$PONDRA_READ_TOKEN psql -h localhost -p 5486 -U reader -c "SELECT count(*) AS n FROM notes"
+    PGPASSWORD=$PONDRA_READ_TOKEN psql -h localhost -p 5486 -U reader \
+      -c "SELECT count(*) AS n FROM notes"
     ```
   </TabItem>
 </Tabs>
@@ -118,9 +147,14 @@ Each client sends the token its own way, and it means the same thing everywhere.
 import json
 import pyarrow.flight as flight
 
+# Connect to the Flight door, and sign in with the read token
 client = flight.FlightClient("grpc://localhost:8816")
 header = client.authenticate_basic_token("reader", tokens["read"])
+
+# Ask for the count as a ticket
 ticket = flight.Ticket(json.dumps({"sql": "SELECT count(*) AS n FROM notes"}).encode())
+
+# Read the answer
 client.do_get(ticket, flight.FlightCallOptions(headers=[header])).read_all().to_pylist()
 ```
 
@@ -137,13 +171,24 @@ from confluent_kafka import Producer
 
 def produce(user, token):
     outcome = []
-    producer = Producer({"bootstrap.servers": "localhost:9486", "security.protocol": "SASL_PLAINTEXT",
-                         "sasl.mechanisms": "PLAIN", "sasl.username": user, "sasl.password": token})
-    producer.produce("notes", value=json.dumps({"id": 2, "body": "via kafka"}),
-                     on_delivery=lambda error, message: outcome.append(error))
+
+    # A producer that signs in as the user
+    producer = Producer({
+        "bootstrap.servers": "localhost:9486",
+        "security.protocol": "SASL_PLAINTEXT",
+        "sasl.mechanisms": "PLAIN",
+        "sasl.username": user,
+        "sasl.password": token,
+    })
+    producer.produce(
+        "notes",
+        value=json.dumps({"id": 2, "body": "via kafka"}),
+        on_delivery=lambda error, message: outcome.append(error),
+    )
     producer.flush(10)
     return outcome[0]
 
+# The writer's message goes through, the reader's is refused
 produce("writer", tokens["write"]), produce("reader", tokens["read"])
 ```
 
@@ -171,6 +216,7 @@ def attempt(role, statement):
     except RuntimeError as error:
         return str(error).split(": ", 1)[1]
 
+# Each role tries a statement
 for role, statement in [
     ("read", "SELECT count(*) AS n FROM notes"),
     ("read", "INSERT INTO notes VALUES (3, 'from a reader')"),
@@ -180,8 +226,15 @@ for role, statement in [
 ]:
     print(f"{role:5} {statement:45} {attempt(role, statement)}")
 
-for label, headers in [("no token", {}), ("wrong token", {"Authorization": "Bearer not-a-token"})]:
-    print(f"{label:11} {requests.post('http://localhost:8086/sql', data='SELECT 1', headers=headers).status_code}")
+# A request with no token, and one with a wrong token
+for label, headers in [
+    ("no token", {}),
+    ("wrong token", {"Authorization": "Bearer not-a-token"}),
+]:
+    status = requests.post(
+        "http://localhost:8086/sql", data="SELECT 1", headers=headers
+    ).status_code
+    print(f"{label:11} {status}")
 ```
 
 ```text
@@ -202,11 +255,13 @@ procedure then runs with the rights of whoever calls it, not of whoever wrote it
 procedure that writes, and the write is refused.
 
 ```python
+# Make the procedure, as the admin
 connect("admin").sql("""CREATE PROCEDURE add_note(text VARCHAR) LANGUAGE python AS $$
     pondra.sql("INSERT INTO notes VALUES (100, $text)", text=text)
     return "added"
 $$""")
 
+# Who may make a procedure, and who may call one
 print(attempt("write", "CREATE PROCEDURE sneaky() LANGUAGE python AS $$ return 1 $$"))
 print(attempt("read", "CALL add_note('by a reader')"))
 print(attempt("write", "CALL add_note('by a writer')"))
@@ -241,14 +296,19 @@ do what they are granted, down to a table's columns. A superuser makes them in S
 one:
 
 ```python
+# A table of salaries, with two rows
 admin = connect("admin")
 admin.sql("CREATE TABLE salaries (id BIGINT, name VARCHAR, pay DOUBLE)")
 admin.sql("INSERT INTO salaries VALUES (1, 'ann', 100.0), (2, 'bob', 120.0)")
+
+# A user with a password, and a role that reads some columns
 admin.sql("CREATE USER ann PASSWORD 'correct-horse-battery'")
 admin.sql("CREATE ROLE staff")
 admin.sql("GRANT SELECT (id, name) ON salaries TO staff")
 admin.sql("GRANT SELECT ON notes TO staff")
 admin.sql("GRANT staff TO ann")
+
+# Ann signs in, and reads the columns her role may see
 ann = connect(user="ann", password="correct-horse-battery")
 ann.sql("SELECT id, name FROM salaries ORDER BY id").rows()
 ```
@@ -264,11 +324,14 @@ one that isn't there does. A filter on a column she may not read is refused too,
 ```python
 def attempt_as(db, sql):
     try:
-        getattr(db.sql(sql), "rows", list)()  # (a query runs when its rows are asked for)
+        # A query runs when its rows are asked for
+        getattr(db.sql(sql), "rows", list)()
         return "ran"
     except Exception as e:
-        return str(e).split(" (GRANT")[0].split(": ", 1)[1]  # (after the HTTP status)
+        # The message, without the HTTP status
+        return str(e).split(" (GRANT")[0].split(": ", 1)[1]
 
+# Ann's reads and writes, each checked
 print(attempt_as(ann, "SELECT * FROM salaries"))
 print(attempt_as(ann, "SELECT name FROM salaries WHERE pay > 110"))
 print(attempt_as(ann, "INSERT INTO notes VALUES (2, 'second')"))
@@ -319,8 +382,15 @@ statement's commit, and its session or token running out ends it then. A Kafka c
 connection are asked again at their next fetch or statement, which is refused.
 
 ```python
+# A token for ann that expires in 30 days
 token = admin.sql("CREATE TOKEN nightly FOR USER ann EXPIRES IN '30 days'")["token"]
-pondra.connect("http://localhost:8086", token=token).sql("SELECT name FROM salaries ORDER BY id").rows()
+
+# Read with the token
+(
+    pondra.connect("http://localhost:8086", token=token)
+    .sql("SELECT name FROM salaries ORDER BY id")
+    .rows()
+)
 ```
 
 ```text
@@ -345,10 +415,15 @@ A grant may hold some of a table's rows only: those where its condition holds. P
 as a policy on the table; here it is the grant's, so one statement says who reads what:
 
 ```python
+# A regional table, and two grants that filter its rows
 admin.sql("CREATE TABLE regional (id BIGINT, region VARCHAR, owner VARCHAR)")
-admin.sql("INSERT INTO regional VALUES (1, 'eu', 'bob'), (2, 'us', 'ann'), (3, 'us', 'bob')")
+admin.sql(
+    "INSERT INTO regional VALUES (1, 'eu', 'bob'), (2, 'us', 'ann'), (3, 'us', 'bob')"
+)
 admin.sql("GRANT SELECT ON regional TO staff WHERE region = 'eu'")
 admin.sql("GRANT SELECT ON regional TO staff WHERE owner = current_user")
+
+# Ann's rows, before and after a revoke
 print(ann.sql("SELECT id FROM regional ORDER BY id").rows())
 admin.sql("REVOKE SELECT ON regional FROM staff WHERE region = 'eu'")
 print(ann.sql("SELECT id FROM regional ORDER BY id").rows())
@@ -411,7 +486,11 @@ A password or key for something else, such as a bucket, a Kafka cluster or an SM
 its own, which the lake's master key wraps; SQL can list its name, type and scope, never its values:
 
 ```python
-connect("admin").sql("CREATE SECRET mail (TYPE generic, HOST 'smtp.example.com', PASSWORD 'not-a-real-password')")
+# The admin makes a secret, and the read role lists it without its password
+connect("admin").sql(
+    "CREATE SECRET mail (TYPE generic, HOST 'smtp.example.com', "
+    "PASSWORD 'not-a-real-password')"
+)
 connect("read").sql("SELECT * FROM secrets()").rows()
 ```
 
@@ -476,9 +555,19 @@ before it is stopped. `PONDRA_USER_QUERIES` and `PONDRA_USER_STATEMENT_TIMEOUT` 
 user without its own; `0` lifts one. Tokens and superusers have none.
 
 ```python
+# Ann may run two queries, and each may take one second at most
 admin.sql("ALTER USER ann MAX_QUERIES 2 STATEMENT_TIMEOUT '1 second'")
-print(attempt_as(ann, "SELECT sum(v) AS s FROM generate_series(1, 4000000000) AS g(v)"))
-print(admin.sql("SELECT name, max_queries, statement_timeout FROM pondra.users WHERE name = 'ann'").rows())
+
+# A query that runs too long is stopped
+print(attempt_as(
+    ann, "SELECT sum(v) AS s FROM generate_series(1, 4000000000) AS g(v)"
+))
+
+# The settings, as the admin reads them
+print(admin.sql(
+    "SELECT name, max_queries, statement_timeout "
+    "FROM pondra.users WHERE name = 'ann'"
+).rows())
 ```
 
 ```text
@@ -497,11 +586,16 @@ lake, whatever it is granted, at every door: CLONE makes it no branch, and it dr
 work, and a `CALL` runs, each of its statements checked as the caller's. `READ WRITE` takes it back.
 
 ```python
+# A read-only role with four queries, granted to ann
 admin.sql("CREATE ROLE agent READ ONLY MAX_QUERIES 4")
 admin.sql("GRANT INSERT ON notes TO ann")
 admin.sql("GRANT agent TO ann")
+
+# While the role is held, writes are refused and reads are not
 print(attempt_as(ann, "INSERT INTO notes VALUES (3, 'third')"))
 print(attempt_as(ann, "SELECT count(*) AS n FROM notes"))
+
+# Without the role, the write goes through
 admin.sql("REVOKE agent FROM ann")
 print(attempt_as(ann, "INSERT INTO notes VALUES (3, 'third')"))
 ```
@@ -526,10 +620,16 @@ a Kafka fetch, a Flight follow and the Iceberg catalog's files. It queries the t
 `LIMIT`. A key's one row (`/lookup`) is never cut, so it is served.
 
 ```python
+# A read-write role that returns three rows at most
 admin.sql("ALTER ROLE agent READ WRITE MAX_ROWS 3")
 admin.sql("GRANT agent TO ann")
-answer = requests.post("http://localhost:8086/sql", data="SELECT v FROM generate_series(1, 10) AS g(v)",
-                       auth=("ann", "correct-horse-battery"))
+
+# Ten rows are asked for, and three come back, cut
+answer = requests.post(
+    "http://localhost:8086/sql",
+    data="SELECT v FROM generate_series(1, 10) AS g(v)",
+    auth=("ann", "correct-horse-battery"),
+)
 print(len(answer.json()), answer.headers["x-pondra-cut"])
 admin.sql("REVOKE agent FROM ann")
 ```
@@ -544,9 +644,18 @@ sort, a join or an aggregation that can spill to disk spills and answers; anythi
 (SQLSTATE 53200) naming the option, while the other users' queries run on.
 
 ```python
+# The role gets 64 KB of memory
 admin.sql("ALTER ROLE agent MAX_ROWS 0 MAX_MEMORY '64 KB'")
 admin.sql("GRANT agent TO ann")
-sort = "SELECT max(r) AS r FROM (SELECT row_number() OVER (ORDER BY md5(v::text)) AS r FROM generate_series(1, 100000) AS g(v))"
+
+# A sort that needs more memory than that
+sort = (
+    "SELECT max(r) AS r "
+    "FROM (SELECT row_number() OVER (ORDER BY md5(v::text)) AS r "
+    "FROM generate_series(1, 100000) AS g(v))"
+)
+
+# Ann's sort is refused, the admin's runs
 print(attempt_as(ann, sort).split("memory pool: ")[-1].split(" (")[0])
 print(attempt_as(admin, sort))
 admin.sql("REVOKE agent FROM ann")
@@ -579,11 +688,21 @@ superuser takes no role options. No one else may make, attach or restore a datab
 name (SQLSTATE 42710).
 
 ```python
+# The role's writes go to a branch
 admin.sql("ALTER ROLE agent MAX_MEMORY '0' WRITES TO BRANCH")
 admin.sql("GRANT agent TO ann")
+
+# Ann's insert runs on the branch
 print(attempt_as(ann, "INSERT INTO notes VALUES (4, 'fourth')"))
-print(admin.sql("SELECT count(*) AS n FROM notes WHERE id = 4").rows(), admin.sql("SELECT count(*) AS n FROM ann_agent.public.notes WHERE id = 4").rows())
+
+# The lake has no row 4, and the branch has one
+print(
+    admin.sql("SELECT count(*) AS n FROM notes WHERE id = 4").rows(),
+    admin.sql("SELECT count(*) AS n FROM ann_agent.public.notes WHERE id = 4").rows(),
+)
 admin.sql("REVOKE agent FROM ann")
+
+# Remove the branch
 admin.sql("DROP DATABASE ann_agent PURGE")
 ```
 
@@ -615,8 +734,13 @@ written), `read` (queries), `misc` (`SET`, `BEGIN`), `all` or `off`. A protected
 values as `'***'`:
 
 ```python
-for row in admin.sql("""SELECT "user", door, class, statement, outcome FROM pondra.audit
-                        WHERE "user" = 'ann' OR statement LIKE '%USER ann%' ORDER BY at""").rows():
+# Ann's changes, and the statements about her, from the audit
+for row in admin.sql("""
+    SELECT "user", door, class, statement, outcome
+    FROM pondra.audit
+    WHERE "user" = 'ann' OR statement LIKE '%USER ann%'
+    ORDER BY at
+""").rows():
     print(row)
 ```
 
@@ -644,12 +768,22 @@ then taken only from the node's own machine (`PONDRA_TLS=optional` takes it from
 password or a token never crosses a network in the clear. A certificate for one node:
 
 ```bash
-openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout node.key -out node.pem -subj "/CN=pondra" \
-  -addext "subjectAltName=IP:127.0.0.1,DNS:localhost" -addext "basicConstraints=critical,CA:FALSE" 2> /dev/null
-nohup pondra serve tls-lake --addr 127.0.0.1:8096 --tls-cert node.pem --tls-key node.key > tls.log 2>&1 &
+# A self-signed certificate for this machine
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+  -keyout node.key -out node.pem -subj "/CN=pondra" \
+  -addext "subjectAltName=IP:127.0.0.1,DNS:localhost" \
+  -addext "basicConstraints=critical,CA:FALSE" 2> /dev/null
+
+# Serve the lake over TLS, and wait until it answers
+nohup pondra serve tls-lake --addr 127.0.0.1:8096 \
+  --tls-cert node.pem --tls-key node.key > tls.log 2>&1 &
 echo $! > tls.pid
-until curl -sf --cacert node.pem https://127.0.0.1:8096/stats > /dev/null; do sleep 0.3; done
-curl -s --cacert node.pem https://127.0.0.1:8096/sql -d "SELECT 'over TLS' AS hello"
+until curl -sf --cacert node.pem https://127.0.0.1:8096/stats \
+  > /dev/null; do sleep 0.3; done
+
+# A query over HTTPS
+curl -s --cacert node.pem https://127.0.0.1:8096/sql \
+  -d "SELECT 'over TLS' AS hello"
 ```
 
 ```text
@@ -661,7 +795,11 @@ Clients trust it as they trust any server's: the system's authorities, or the fi
 JavaScript, `tls_root_certs` for pyarrow's Flight).
 
 ```python
-print(pondra.connect("https://127.0.0.1:8096", ca="node.pem").sql("SELECT 'from Python' AS hello").rows())
+print(
+    pondra.connect("https://127.0.0.1:8096", ca="node.pem")
+    .sql("SELECT 'from Python' AS hello")
+    .rows()
+)
 ```
 
 ```text

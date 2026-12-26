@@ -19,7 +19,8 @@ no database, no Java.
 ## Linux and macOS
 
 ```bash norun
-curl -fsSL https://github.com/alimardon123/pondra/releases/latest/download/install.sh | sh
+curl -fsSL \
+  https://github.com/alimardon123/pondra/releases/latest/download/install.sh | sh
 ```
 
 The script downloads the binary for your machine into `~/.local/bin` and puts that folder on your
@@ -37,7 +38,8 @@ URL of a `SHA256SUMS` list, matched by the archive's file name). On a network wi
 release's archive and its `SHA256SUMS` in together:
 
 ```bash norun
-PONDRA_ARCHIVE=/mnt/mirror/pondra-linux-x64.tar.gz PONDRA_SUMS=/mnt/mirror/SHA256SUMS sh install.sh
+PONDRA_ARCHIVE=/mnt/mirror/pondra-linux-x64.tar.gz \
+  PONDRA_SUMS=/mnt/mirror/SHA256SUMS sh install.sh
 ```
 
 ## Windows
@@ -103,9 +105,14 @@ Without pyarrow the client still runs SQL and returns rows as Python dicts:
 ## Node
 
 ```bash norun
-npm install -g pondra        # the pondra command
-npm install pondra           # or the JavaScript client, in a project
-npx pondra                   # or run it once, with no install
+# The pondra command, installed globally
+npm install -g pondra
+
+# The JavaScript client, in a project
+npm install pondra
+
+# Or run the command once, with no install
+npx pondra
 ```
 
 The package holds the JavaScript client (Node 18 or newer, no dependencies). The program itself

@@ -1,0 +1,46 @@
+---
+// A row of tabs over the `<Pane>`s inside it, in their order. `items` is `[label, note?]` for each. Unlike
+// Starlight's Tabs, a choice here is this box's own, and a tab may carry a line under its name.
+const { items, label, open = 0, class: name } = Astro.props as { items: string[][]; label: string; open?: number; class?: string };
+---
+
+<home-switch class={name} data-open={open}>
+  <div class="tabs" role="tablist" aria-label={label}>
+    {items.map(([title, note], i) => (
+      <button type="button" role="tab" aria-selected={i === open ? 'true' : 'false'} tabindex={i === open ? 0 : -1}>
+        <b>{title}</b>{note && <span>{note}</span>}
+      </button>
+    ))}
+  </div>
+  <div class="panes"><slot /></div>
+</home-switch>
+
+<script>
+  let count = 0;
+  class HomeSwitch extends HTMLElement {
+    connectedCallback() {
+      const tabs = [...this.querySelectorAll<HTMLButtonElement>('[role=tab]')];
+      const panes = [...this.querySelectorAll<HTMLElement>('.pane')];
+      const show = (n: number, focus = false) => tabs.forEach((tab, i) => {
+        tab.setAttribute('aria-selected', String(i === n));
+        tab.tabIndex = i === n ? 0 : -1;
+        panes[i].hidden = i !== n;
+        if (i === n && focus) tab.focus();
+      });
+      const steps: Record<string, number> = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };
+      tabs.forEach((tab, i) => {
+        panes[i].id ||= `home-pane-${count++}`;
+        tab.setAttribute('aria-controls', panes[i].id);
+        tab.addEventListener('click', () => show(i));
+        tab.addEventListener('keydown', (e) => {
+          if (!(e.key in steps)) return;
+          e.preventDefault();
+          show((i + steps[e.key] + tabs.length) % tabs.length, true);
+        });
+      });
+      show(Number(this.dataset.open));
+      this.dataset.ready = '';
+    }
+  }
+  customElements.define('home-switch', HomeSwitch);
+</script>

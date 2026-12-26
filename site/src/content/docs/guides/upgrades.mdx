@@ -217,12 +217,15 @@ also lists the release of every live node (`releases`), which is how you follow 
 Start two nodes on one lake to try it (any free ports will do):
 
 ```bash
+# Make the folder, and start two nodes on one lake
 mkdir -p upgrade
 for i in 1 2; do
   nohup pondra serve upgrade/lake --addr 127.0.0.1:809$i > upgrade/node$i.log 2>&1 &
   echo $! > upgrade/node$i.pid
   sleep 1
 done
+
+# Wait until the second node is ready
 until curl -sf localhost:8092/ready > /dev/null; do sleep 0.2; done
 ```
 
@@ -232,7 +235,11 @@ import requests
 def stats(port):
     return requests.get(f"http://localhost:{port}/stats", timeout=5).json()
 
-[(stats(port)["role"], stats(port)["version"], stats(port)["format"]) for port in (8091, 8092)]
+# The role, version and format of each node
+[
+    (stats(port)["role"], stats(port)["version"], stats(port)["format"])
+    for port in (8091, 8092)
+]
 ```
 
 ```text
@@ -276,8 +283,10 @@ their clients reconnect to another node as they do when a broker goes.
 Stop the leader of the two nodes above and the other leads straight away:
 
 ```bash
+# Stop the first node, and wait until the second is the leader
 kill -TERM $(cat upgrade/node1.pid)
-until curl -sf localhost:8092/stats | grep -q '"role":"leader"'; do sleep 0.1; done
+until curl -sf localhost:8092/stats \
+  | grep -q '"role":"leader"'; do sleep 0.1; done
 ```
 
 ```python
@@ -301,6 +310,7 @@ kills the node (systemd waits 90 s by default, Kubernetes 30 s: set
 `terminationGracePeriodSeconds` above the drain).
 
 ```bash
+# Is it alive, and is it ready
 curl -s localhost:8092/healthz; echo
 curl -s localhost:8092/ready; echo
 ```
@@ -338,8 +348,13 @@ away with the second one's rows in it.
 On machines of their own that looks like this, however you run the binary:
 
 ```bash norun
-sudo systemctl stop pondra          # drains, then stops
-sudo install pondra-new /usr/local/bin/pondra   # the new release's binary
+# Stop the service: it drains first, then stops
+sudo systemctl stop pondra
+
+# Install the new release's binary
+sudo install pondra-new /usr/local/bin/pondra
+
+# Start the service again, and wait until it is ready
 sudo systemctl start pondra
 until curl -sf localhost:8080/ready; do sleep 1; done
 ```
@@ -347,6 +362,7 @@ until curl -sf localhost:8080/ready; do sleep 1; done
 On one machine, start the stopped node again (the new binary would go here) and wait for it:
 
 ```bash
+# Start the first node again, and wait until it is ready
 nohup pondra serve upgrade/lake --addr 127.0.0.1:8091 > upgrade/node1.log 2>&1 &
 echo $! > upgrade/node1.pid
 until curl -sf localhost:8091/ready > /dev/null; do sleep 0.2; done
@@ -355,8 +371,11 @@ until curl -sf localhost:8091/ready > /dev/null; do sleep 0.2; done
 ```python
 import time
 
-while len(stats(8092)["releases"]) < 2:  # (a node is listed from its first heartbeat)
+# Wait until both nodes are listed; a node is listed from its first heartbeat
+while len(stats(8092)["releases"]) < 2:
     time.sleep(0.2)
+
+# The first node's role, and the releases the second node sees
 stats(8091)["role"], sorted(stats(8092)["releases"])
 ```
 

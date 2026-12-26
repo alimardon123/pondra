@@ -1,0 +1,29 @@
+---
+// One of the ways to run Pondra, drawn with the same three parts: your program, the engine (the logo's layers) and the lake.
+const { of, title, href, code } = Astro.props as { of: keyof typeof shapes; title: string; href: string; code: string };
+const engine = (x: number, y: number, s = 1) =>
+  `<g transform="translate(${x} ${y}) scale(${s})" class="engine">${[9, 1, -7].map((cy) => `<ellipse cy="${cy}" rx="23" ry="9"/>`).join('')}</g>`;
+const box = (x: number, y: number, w: number, h: number, r = 12) => `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="${r}" class="box"/>`;
+const text = (x: number, y: number, t: string, c = '') => `<text x="${x}" y="${y}" text-anchor="middle" class="${c}">${t}</text>`;
+const line = (x: number, y: number, x2: number, y2: number) => `<path class="line" d="M${x} ${y}L${x2} ${y2}"/>`;
+const lake = (x: number, y: number, w: number, t: string) => `<rect x="${x - w / 2}" y="${y}" width="${w}" height="30" rx="12" class="lake"/>${text(x, y + 20, t, 'named')}`;
+const program = box(38, 10, 164, 102) + text(120, 33, 'your program') + engine(120, 74);
+const shapes = {
+  program: program + line(120, 112, 120, 138) + lake(120, 138, 104, 'a folder'),
+  memory: program + text(120, 158, 'no lake folder', 'quiet'),
+  page: box(30, 10, 180, 130) + line(30, 38, 210, 38) + [46, 58, 70].map((x) => `<circle cx="${x}" cy="24" r="3.5" class="dot"/>`).join('')
+    + text(132, 29, 'a web page') + engine(120, 88, 1.15) + text(120, 164, 'no server', 'quiet'),
+  server: ([['SQL', 18], ['BI', 92], ['app', 166]] as const).map(([t, x]) => box(x, 8, 56, 28, 9) + text(x + 28, 26, t) + line(x + 28, 36, 120 + (x - 92) * 0.35, 62)).join('')
+    + box(80, 62, 80, 58) + engine(120, 92, 0.95) + line(120, 120, 120, 140) + lake(120, 140, 104, 'a folder'),
+  cluster: [12, 88, 164].map((x) => box(x, 20, 64, 62) + engine(x + 32, 52, 0.95) + line(x + 32, 82, 120 + (x - 88) * 0.7, 128)).join('') + lake(120, 128, 176, 'one bucket'),
+};
+---
+
+<li>
+  <a href={href}>
+    <svg viewBox="0 0 240 178" aria-hidden="true" set:html={shapes[of]} />
+    <h3>{title}</h3>
+    <slot />
+    <code>{code}</code>
+  </a>
+</li>

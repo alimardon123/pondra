@@ -14,7 +14,14 @@ kept in the lake, so every node and every client has them. Postgres's words are 
 Have a table to work with:
 
 ```sql
-CREATE TABLE sales (id BIGINT, item VARCHAR, price DOUBLE, ts TIMESTAMP);
+-- Sales, one row per sale
+CREATE TABLE sales (
+  id    BIGINT,
+  item  VARCHAR,
+  price DOUBLE,
+  ts    TIMESTAMP
+);
+
 INSERT INTO sales VALUES
   (1, 'tea',  3.5, '2026-09-28 09:00:00'),
   (2, 'cake', 4.5, '2026-09-29 10:00:00'),
@@ -27,15 +34,26 @@ A SQL function is an expression, or a query that returns a table. Its body repla
 wherever SQL comes in, so a query that uses it plans and spreads over the nodes like any other.
 
 ```sql
+-- Takes off a rate, with 0.2 as the default
 CREATE FUNCTION net(x DOUBLE, rate DOUBLE = 0.2) RETURNS DOUBLE RETURN x * (1 - rate);
+
+-- Twice a value, with no types written
 CREATE FUNCTION twice(x) AS x * 2;
 
+-- A table function: the sales of one day
 CREATE FUNCTION on_day($d DATE) RETURNS TABLE (id BIGINT, item VARCHAR)
   AS $$ SELECT id, item FROM sales WHERE ts::DATE = $d $$;
+
+-- The sales of one day, from the table function
 SELECT * FROM on_day(DATE '2026-09-29');
 ```
 
-<Ways sql={`SELECT item, net(price) AS net, net(price, rate => 0.5) AS half, twice(price) AS two FROM sales ORDER BY id`} />
+<Ways sql={`SELECT item,
+  net(price) AS net,
+  net(price, rate => 0.5) AS half,
+  twice(price) AS two
+FROM sales
+ORDER BY id`} />
 
 - **Parameters.** Write a parameter `x` or `$x`, with its type or without one, and its default
   after `=` (or `DEFAULT`). In the body, `x` and `$x` both mean it. A parameter with no type takes
@@ -65,7 +83,10 @@ and it ends with the session, as a [temporary table](/pondra/sql/statements/#vie
 `DROP FUNCTION` drops it.
 
 ```sql
+-- A temporary function: each price in cents
 CREATE TEMP FUNCTION cents(x DOUBLE) RETURNS BIGINT RETURN round(x * 100)::BIGINT;
+
+-- Each price in cents
 SELECT item, cents(price) AS cents FROM sales ORDER BY id;
 ```
 
@@ -82,6 +103,7 @@ lake's: `TEMP … LANGUAGE python` is refused.
 <Tabs syncKey="lang">
   <TabItem label="SQL">
     ```sql
+    -- A Python function that makes a URL slug
     CREATE OR REPLACE FUNCTION slug(title VARCHAR) RETURNS VARCHAR LANGUAGE python AS $$
         import re
         return re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
@@ -91,11 +113,20 @@ lake's: `TEMP … LANGUAGE python` is refused.
   <TabItem label="Python">
     ```python
     import pondra
+
+    # Connect to the node on this machine
     db = pondra.connect("http://localhost:8080")
-    db.create_function("slug", """
+
+    # The same function, made from Python
+    db.create_function(
+        "slug",
+        """
     import re
     return re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
-    """, params={"title": "VARCHAR"}, returns="VARCHAR")
+    """,
+        params={"title": "VARCHAR"},
+        returns="VARCHAR",
+    )
     ```
   </TabItem>
 </Tabs>
@@ -105,17 +136,23 @@ Then use it anywhere a function goes:
 <Tabs syncKey="lang">
   <TabItem label="SQL">
     ```sql
-    SELECT slug('Hello, World!') AS s, slug(item || ' ' || id) AS tag FROM sales ORDER BY id;
+    -- The slug of each sale, in SQL
+    SELECT slug('Hello, World!') AS s, slug(item || ' ' || id) AS tag
+    FROM sales
+    ORDER BY id;
     ```
   </TabItem>
   <TabItem label="Python">
     ```python
+    # The function on a constant
     db.sql("SELECT slug('Hello, World!') AS s").rows()
     ```
   </TabItem>
   <TabItem label="Frames">
     ```python
     from pondra import col
+
+    # The same function, as a column, on two rows
     db.table("sales").select(tag=pondra.fn.slug(col("item"))).limit(2).rows()
     ```
   </TabItem>
@@ -127,16 +164,24 @@ arrays in and out: the fast shape for maths. A table function returns a list of 
 DataFrame or an Arrow table.
 
 ```sql
-CREATE FUNCTION gross(price DOUBLE) RETURNS DOUBLE LANGUAGE python WITH (vectorized = true) AS $$
+-- A Python function, vectorized, that adds 20 percent
+CREATE FUNCTION gross(price DOUBLE) RETURNS DOUBLE
+  LANGUAGE python WITH (vectorized = true)
+  AS $$
     import pyarrow.compute as pc
     return pc.multiply(price, 1.2)
 $$;
 
-CREATE FUNCTION countdown(n BIGINT) RETURNS TABLE (i BIGINT, label VARCHAR) LANGUAGE python AS $$
+-- A Python table function: a countdown
+CREATE FUNCTION countdown(n BIGINT) RETURNS TABLE (i BIGINT, label VARCHAR)
+  LANGUAGE python AS $$
     return [(k, f"step {k}") for k in range(n, 0, -1)]
 $$;
 
+-- Each sale with its gross price
 SELECT id, gross(price) AS gross FROM sales ORDER BY id;
+
+-- The countdown from three
 SELECT * FROM countdown(3);
 ```
 
@@ -153,12 +198,18 @@ Options go in `WITH (…)`:
 gets each distinct argument once a batch.
 
 ```sql
-CREATE FUNCTION slow_double(x BIGINT) RETURNS BIGINT LANGUAGE python WITH (cache = '10 minutes') AS $$
+-- A cached function, so a repeat call skips the sleep
+CREATE FUNCTION slow_double(x BIGINT) RETURNS BIGINT LANGUAGE python
+  WITH (cache = '10 minutes') AS $$
     import time
     time.sleep(0.5)
     return x * 2
 $$;
+
+-- The first call takes half a second
 SELECT slow_double(5) AS a;
+
+-- The second call is served from the cache
 SELECT slow_double(5) AS a;
 ```
 
@@ -184,23 +235,33 @@ it uses from where it's defined goes with it: imports, helper functions, and sim
 still runs here. It needs the function's source, so write it in a notebook or a `.py` file:
 
 ```bash
+# A Python file, with one function that works in SQL and in Python
 cat > fns.py <<'EOF'
 import re
 import pondra
 
+# Connect to the node on this machine
 db = pondra.connect("http://localhost:8080")
 STOP = {"the", "a"}
+
 
 def words(t):
     return [w for w in re.findall(r"[a-z]+", t.lower()) if w not in STOP]
 
-@db.function                         # SELECT tagline(title) FROM posts, on every node
+
+# SELECT tagline(title) FROM posts, on every node
+@db.function
 def tagline(title: str) -> str:
     return "-".join(words(title))
 
+
+# The function, called from SQL
 print(db.sql("SELECT tagline('The Big Tea Party') AS t").rows())
-print(tagline("The Big Tea Party"))  # and here: the same code
+
+# And here, the same code in Python
+print(tagline("The Big Tea Party"))
 EOF
+
 python3 fns.py
 ```
 
@@ -234,10 +295,15 @@ It runs with **its caller's rights**, so a reader's `CALL` of a procedure that w
 the write.
 
 ```sql
+-- Rebuild one day's counts from the sales
 CREATE PROCEDURE load_day($day DATE, $min_price DOUBLE = 0) AS BEGIN
     DELETE FROM daily WHERE d = $day;
+
     INSERT INTO daily
-      SELECT ts::DATE, item, count(*) FROM sales WHERE ts::DATE = $day AND price >= $min_price GROUP BY 1, 2;
+      SELECT ts::DATE, item, count(*)
+      FROM sales
+      WHERE ts::DATE = $day AND price >= $min_price
+      GROUP BY 1, 2;
 END;
 ```
 
@@ -247,35 +313,50 @@ Its parameters are written as a file's are (`$day DATE = …`), and the body use
 Make the table it fills, then call it:
 
 ```sql
+-- The daily counts the procedure fills
 CREATE TABLE daily (d DATE, item VARCHAR, n BIGINT);
 ```
 
 <Tabs syncKey="lang">
   <TabItem label="SQL">
     ```sql
+    -- Load the day, at every price
     CALL load_day(DATE '2026-09-29');
+
+    -- Load the day again, only prices of 4 or more
     CALL load_day(DATE '2026-09-29', min_price => 4);
+
+    -- The daily counts
     SELECT * FROM daily;
     ```
   </TabItem>
   <TabItem label="Python">
     ```python
     from datetime import date
+
+    # Load the day, then again with a price floor
     db.call("load_day", date(2026, 9, 29))
     db.call("load_day", date(2026, 9, 29), min_price=4)
+
+    # The daily counts
     db.sql("SELECT * FROM daily").rows()
     ```
   </TabItem>
   <TabItem label="JavaScript">
     ```js
     import { connect } from "pondra";
+
+    // Connect to the node on this machine
     const db = connect("http://localhost:8080");
+
+    // Load the day, then read the daily counts
     await db.call("load_day", "2026-09-29");
     console.log(await db.sql("SELECT * FROM daily"));
     ```
   </TabItem>
   <TabItem label="psql">
     ```bash norun
+    # Call it from psql
     psql -h localhost -p 5432 -c "CALL load_day(DATE '2026-09-29')"
     ```
   </TabItem>
@@ -295,15 +376,28 @@ the caller as **notices**: the shell prints them, psql shows `NOTICE`, HTTP send
 `pondra.secret("name")` reads a secret (below).
 
 ```sql
+-- A procedure in Python: the best-selling items
 CREATE PROCEDURE top_items(k BIGINT DEFAULT 2) LANGUAGE python AS $$
-    rows = pondra.sql("SELECT item, count(*) AS n FROM sales GROUP BY item ORDER BY n DESC LIMIT $k", k=k).rows()
+    rows = pondra.sql(
+        """
+        SELECT item, count(*) AS n
+        FROM sales
+        GROUP BY item
+        ORDER BY n DESC
+        LIMIT $k
+        """,
+        k=k,
+    ).rows()
     print(f"{len(rows)} items, best: {rows[0]['item']}")
     return rows
 $$;
+
+-- Call it for the best item
 CALL top_items(1);
 ```
 
 ```python
+# The best item, and the notices it printed
 db.call("top_items", 1).rows(), db.notices
 ```
 
@@ -318,10 +412,19 @@ a procedure, and a node runs Python only when started with `--python`. A node wi
 This procedure reads the `smtp` secret that [Secrets](#secrets) makes below:
 
 ```sql norun
+-- Mail a day's revenue, with the login from a secret
 CREATE PROCEDURE send_report(day DATE, to_addr VARCHAR) LANGUAGE python AS $$
     import smtplib
     from email.message import EmailMessage
-    top = pondra.sql("SELECT item, sum(price) AS revenue FROM sales WHERE ts::DATE = $day GROUP BY item", day=day).to_pandas()
+    top = pondra.sql(
+        """
+        SELECT item, sum(price) AS revenue
+        FROM sales
+        WHERE ts::DATE = $day
+        GROUP BY item
+        """,
+        day=day,
+    ).to_pandas()
     s = pondra.secret("smtp")
     msg = EmailMessage()
     msg["Subject"], msg["From"], msg["To"] = f"Revenue {day}", s["user"], to_addr
@@ -340,11 +443,21 @@ type but never read its values back. A procedure reads them, and every value of 
 more is replaced by `***` in its notices, its errors and the run log:
 
 ```sql
-CREATE SECRET smtp (TYPE generic, HOST 'smtp.example.com', USER 'reports@example.com', PASSWORD 'not-a-real-password');
+-- A secret with the mail server's host and login
+CREATE SECRET smtp (
+  TYPE generic,
+  HOST 'smtp.example.com',
+  USER 'reports@example.com',
+  PASSWORD 'not-a-real-password'
+);
+
+-- A procedure that prints the secret's host and user
 CREATE PROCEDURE who() LANGUAGE python AS $$
     s = pondra.secret("smtp")
     print("host", s["host"], "user", s["user"])
 $$;
+
+-- Call it
 CALL who();
 ```
 
@@ -360,23 +473,43 @@ As with functions, write it in a notebook or a file. The first parameter needs n
 `pondra.sql` is the caller's.
 
 ```bash
+# A Python file, with a procedure that SQL and clients call
 cat > jobs.py <<'EOF'
 from datetime import date
 import pondra
 
+# Connect to the node on this machine
 db = pondra.connect("http://localhost:8080")
 
-@db.procedure                          # CALL weekly(DATE '2026-09-29'), as its caller
+
+# CALL weekly(DATE '2026-09-29'), as its caller
+@db.procedure
 def weekly(day: date, top: int = 2):
-    rows = pondra.sql("SELECT item, count(*) AS n FROM sales GROUP BY item ORDER BY n DESC LIMIT $k", k=top).rows()
-    print(f"week of {day}: {len(rows)} items")     # a notice to whoever called it
+    rows = pondra.sql(
+        """
+        SELECT item, count(*) AS n
+        FROM sales
+        GROUP BY item
+        ORDER BY n DESC
+        LIMIT $k
+        """,
+        k=top,
+    ).rows()
+
+    # A notice to whoever called it
+    print(f"week of {day}: {len(rows)} items")
     return rows
 
-db.call("weekly", date(2026, 9, 29))                # on the node
+
+# Call it, on the node
+db.call("weekly", date(2026, 9, 29))
 print(db.notices)
-run = db.call("weekly", date(2026, 9, 29), wait=False)   # started, not waited for
+
+# Start it, and do not wait for it
+run = db.call("weekly", date(2026, 9, 29), wait=False)
 print(run.wait()["status"])
 EOF
+
 python3 jobs.py
 ```
 
@@ -396,9 +529,21 @@ anonymous code block, and it is what the [console](/pondra/start/console/)'s Pyt
 language, then the code between `$$`:
 
 ```sql
+-- Count the items in Python, inside a DO block
 DO LANGUAGE python $$
-rows = db.sql("SELECT item, count(*) AS n FROM sales GROUP BY item ORDER BY item").rows()
+rows = db.sql(
+    """
+    SELECT item, count(*) AS n
+    FROM sales
+    GROUP BY item
+    ORDER BY item
+    """
+).rows()
+
+# How many items there are
 print(len(rows), "items")
+
+# The rows are the answer
 rows
 $$;
 ```
@@ -407,10 +552,17 @@ The block prints `2 items` as a notice, and its last line, `rows`, comes back as
 block runs its statements in order and answers with the last one:
 
 ```sql
+-- A DO block in SQL: a table of counts, then its rows
 DO LANGUAGE sql $$
   CREATE TABLE best (item VARCHAR, n BIGINT);
-  INSERT INTO best SELECT item, count(*) FROM sales GROUP BY item;
-  SELECT * FROM best ORDER BY item
+
+  INSERT INTO best
+  SELECT item, count(*)
+  FROM sales
+  GROUP BY item;
+
+  SELECT * FROM best
+  ORDER BY item
 $$;
 ```
 
@@ -427,6 +579,7 @@ $$;
 - **Errors** name the line in the block.
 
 ```python
+# A block that divides by zero raises an error
 try:
     db.sql("DO LANGUAGE python $$\nx = 1\n1 / 0\n$$")
 except RuntimeError as e:
@@ -447,7 +600,12 @@ connection, or an HTTP client that sends the `x-pondra-session: <id>` header. Th
 JavaScript clients send one, so their `DO` blocks share variables:
 
 ```python
-db.sql("DO LANGUAGE python $$\ntotal = db.sql('SELECT sum(price) FROM sales').item()\n$$")
+# A block that keeps a total in a variable
+db.sql("""DO LANGUAGE python $$
+total = db.sql('SELECT sum(price) FROM sales').item()
+$$""")
+
+# Read the variable in the next block
 print(db.sql("DO LANGUAGE python $$\nround(total * 2, 1)\n$$").rows())
 ```
 
@@ -476,7 +634,18 @@ as it is with `CALL run('etl/orders.sql', day => …)`: see [Run files as jobs](
 `db.call(…, wait=False)` gives a `Run` whose `wait()` returns its row of `pondra.runs`, or raises
 its error; JavaScript's `db.start(name, …args)` gives the id.
 
-<Ways sql={`SELECT pondra.start('top_items', 1) AS run`} />
+<Ways
+  sql={`-- Start it, and get the id of its run
+    SELECT pondra.start('top_items', 1) AS run;`}
+  python={`# Start it, and wait for its end later
+    run = db.call("top_items", 1, wait=False)
+    print(run.wait()["status"])`}
+  pyspark={`# Start it, and wait for its end later
+    run = spark.con.call("top_items", 1, wait=False)
+    print(run.wait()["status"])`}
+  javascript={`// Start it, and get the id of its run
+    console.log(await db.start("top_items", 1));`}
+/>
 
 ## Tasks
 
@@ -490,7 +659,10 @@ arguments as JSON), `started` and `ended` times, `status` (`running`, `ok`, `fai
 its node stopped while it ran), `notices` and `error`. [System tables](/pondra/sql/system-tables/#the-run-log)
 lists the columns. A file's run is named `files/<path>@<version>`. Rows go after 30 days (`PONDRA_RUNS_DAYS`).
 
-<Ways sql={`SELECT routine, caller, status, notices FROM pondra.runs ORDER BY started DESC LIMIT 3`} />
+<Ways sql={`SELECT routine, caller, status, notices
+FROM pondra.runs
+ORDER BY started DESC
+LIMIT 3`} />
 
 `SHOW USER FUNCTIONS`, `SHOW PROCEDURES` and the table `pondra.routines` list the lake's own routines.
 The `body` column of `pondra.routines` is their code, which a user sees only as a superuser.

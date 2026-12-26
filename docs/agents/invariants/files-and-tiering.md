@@ -212,6 +212,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    statistics, so the page index finds the same rows. The chunk's entry in the footer names the encodings its pages have, and gives
    up the source's count of its pages by encoding. A page stays plain where a written file's would (`packs_page`) or where packing
    doesn't make it smaller. `cargo test --lib another_writers_plain_numbers_are_packed`
+622. **A stream's file is the same however many threads encode it** (`tier::write_until`, `parquet::File`, ADR-152). Each column of a
+   row group is encoded alone, and `File` cuts row groups by the rows `ArrowWriter` cuts them by. A step takes helpers only when the
+   write has fewer streams than cores and 1 MB of rows in hand, takes only free ones (`spawns::helpers`, never a wait), and its
+   threads end within it (`std::thread::scope`), so an error or a stop leaves no thread and no file. What a file notes (its ranges, its
+   sketches, its rows kept in memory) is noted by one thread, in the rows' order. `_version` is written `DELTA_BINARY_PACKED` where
+   its number has one byte that isn't zero (`parquet::versions`): ZSTD's fastest level takes five times as long over those.
+   `cargo test --lib a_stream_written_apart`, `cargo test -p pondra-catalog --lib parquet::`
 527. **The orphan sweep leaves what someone may still read, though no table lists it** (`tier::collect_orphans`). A pin keeps
    what was let go from its moment to an hour past when its holder last listed the files (`branch::Pin::newest`): a branch
    that only renews its pin still reads the files it listed then, while its base merges them. A share's links keep what they

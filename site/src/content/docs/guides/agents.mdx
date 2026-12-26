@@ -18,11 +18,12 @@ another machine, use `https://` when the node has a certificate; a plain request
 refused.
 
 ```bash norun
-# Claude Code
+# Connect Claude Code to a node on this machine
 claude mcp add --transport http pondra http://127.0.0.1:8080/mcp
 
-# with tokens on
-claude mcp add --transport http pondra https://node.example.com/mcp --header "Authorization: Bearer $PONDRA_READ_TOKEN"
+# With tokens on, send the read token with each call
+claude mcp add --transport http pondra https://node.example.com/mcp \
+  --header "Authorization: Bearer $PONDRA_READ_TOKEN"
 ```
 
 Clients that read a settings file take the same two things, a URL and a header. For Cursor, in `mcp.json`:
@@ -46,7 +47,12 @@ as `mcp-remote`:
   "mcpServers": {
     "pondra": {
       "command": "npx",
-      "args": ["mcp-remote", "https://node.example.com/mcp", "--header", "Authorization: Bearer <read token>"]
+      "args": [
+        "mcp-remote",
+        "https://node.example.com/mcp",
+        "--header",
+        "Authorization: Bearer <read token>"
+      ]
     }
   }
 }
@@ -102,7 +108,9 @@ words mean, which views hold the business rules. An agent gets it first: MCP's `
 words with it.
 
 ```sql
-COMMENT ON DATABASE lake IS 'A shop: customers, orders and their lines. Revenue is paid orders only (the revenue view).';
+-- What the whole database is about
+COMMENT ON DATABASE lake IS
+  'A shop: customers, orders and their lines. Revenue is paid orders only (the revenue view).';
 ```
 
 ## Prepare the lake for agents
@@ -122,16 +130,40 @@ words and sums what it should count. Five steps take most of the guessing away. 
    join. A `certified` tag marks what to use and a `deprecated` one what to leave alone.
 
 ```sql
+-- Customers, one row each
 CREATE TABLE customers (id BIGINT PRIMARY KEY, name VARCHAR, segment VARCHAR);
-CREATE TABLE orders (id BIGINT PRIMARY KEY, customer BIGINT REFERENCES customers (id) NOT ENFORCED,
-  amount DOUBLE, status VARCHAR);
-COMMENT ON COLUMN orders.status IS 'paid, refunded or open; only paid orders count as revenue';
-COMMENT ON COLUMN customers.segment IS 'smb: under 50 seats; ent: 50 seats or more';
-ALTER TABLE orders ALTER COLUMN amount SET (label = 'Order value', synonyms = ['sales', 'order total']);
+
+-- Each order points at its customer
+CREATE TABLE orders (
+  id       BIGINT PRIMARY KEY,
+  customer BIGINT REFERENCES customers (id) NOT ENFORCED,
+  amount   DOUBLE,
+  status   VARCHAR
+);
+
+-- What the status values mean
+COMMENT ON COLUMN orders.status
+  IS 'paid, refunded or open; only paid orders count as revenue';
+
+-- What the segment values mean
+COMMENT ON COLUMN customers.segment
+  IS 'smb: under 50 seats; ent: 50 seats or more';
+
+-- The label and synonyms agents search for
+ALTER TABLE orders
+  ALTER COLUMN amount
+  SET (label = 'Order value', synonyms = ['sales', 'order total']);
+
+-- Revenue is paid orders, by customer segment
 CREATE VIEW paid_sales AS
-  SELECT c.segment, sum(o.amount) AS MEASURE revenue, count(DISTINCT o.customer) AS MEASURE buyers
-  FROM orders o JOIN customers c ON o.customer = c.id
-  WHERE o.status = 'paid';
+SELECT c.segment,
+  sum(o.amount) AS MEASURE revenue,
+  count(DISTINCT o.customer) AS MEASURE buyers
+FROM orders o
+JOIN customers c ON o.customer = c.id
+WHERE o.status = 'paid';
+
+-- Mark the view as one to use
 ALTER VIEW paid_sales SET TAG certified;
 ```
 
@@ -158,10 +190,16 @@ and its `COMMENT ON PROCEDURE` (or, for a token, its first comment line) is the 
 with its arguments instead of composing SQL:
 
 ```sql
+-- Tickets, one row each
 CREATE TABLE tickets (id BIGINT PRIMARY KEY, status VARCHAR, note VARCHAR);
+
 INSERT INTO tickets VALUES (1, 'open', '');
 
-CREATE PROCEDURE close_ticket(id BIGINT, note VARCHAR DEFAULT 'closed by an agent') LANGUAGE sql AS $$
+-- The job as a procedure: its body starts with the tool's description
+CREATE PROCEDURE close_ticket(
+  id BIGINT,
+  note VARCHAR DEFAULT 'closed by an agent'
+) LANGUAGE sql AS $$
 -- Close a support ticket
 UPDATE tickets SET status = 'closed', note = $note WHERE id = $id;
 $$;
@@ -211,19 +249,40 @@ import json
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
+
 async def main():
+    # Connect to the node's MCP endpoint
     async with streamablehttp_client("http://localhost:8080/mcp") as (read, write, _):
         async with ClientSession(read, write) as session:
             await session.initialize()
+
+            # List the tools the node offers
             tools = await session.list_tools()
             print([tool.name for tool in tools.tools])
+
+            # Close ticket 1 with the procedure
             closed = await session.call_tool("close_ticket", {"id": 1})
             print(json.loads(closed.content[0].text))
-            ticket = await session.call_tool("query", {"sql": "SELECT id, status, note FROM tickets"})
+
+            # Read the ticket back
+            ticket = await session.call_tool(
+                "query", {"sql": "SELECT id, status, note FROM tickets"}
+            )
             print(json.loads(ticket.content[0].text)["rows"])
-            feed = json.loads((await session.call_tool("changes", {"table": "tickets", "after": 0})).content[0].text)
-            at = {column["name"]: i for i, column in enumerate(feed["columns"])}  # (each row is an array, in the columns' order)
-            print([(row[at["status"]], row[at["_change_type"]]) for row in feed["rows"]])
+
+            # Read the table's change feed
+            changes = await session.call_tool(
+                "changes", {"table": "tickets", "after": 0}
+            )
+            feed = json.loads(changes.content[0].text)
+
+            # Each row is an array, in the columns' order
+            at = {column["name"]: i for i, column in enumerate(feed["columns"])}
+            kinds = [
+                (row[at["status"]], row[at["_change_type"]]) for row in feed["rows"]
+            ]
+            print(kinds)
+
 
 asyncio.run(main())
 ```

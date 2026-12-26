@@ -910,7 +910,7 @@ pub(crate) fn keep_digits(v: &mut Value, sent: &str) {
 fn quote(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
 
 /// The one refusal of a parameter that can't be bound, at every door and either way it is bound (into the text: `bind_as`;
-/// typed, in the plan: `engine::bound`): `names` given no value (42P02, with the DECLARE that would give the first one, or
+/// typed, in the plan: `bound`): `names` given no value (42P02, with the DECLARE that would give the first one, or
 /// the SET that made a setting of it), or the first one's value, which `why` says can't be read as one (22P02).
 pub fn unbound(names: &[String], why: Option<String>) -> anyhow::Error {
     let first = names.first().map(String::as_str).unwrap_or_default();

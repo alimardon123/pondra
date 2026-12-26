@@ -1,0 +1,1054 @@
+---
+title: MERGE
+description: Compare a table with a source, then update, delete or insert each row, in one commit.
+setup: |
+  CREATE OR REPLACE TABLE stock (item VARCHAR, qty INT DEFAULT 0, note VARCHAR DEFAULT 'new');
+  INSERT INTO stock VALUES ('cake', 5, 'ok'), ('jam', 8, 'ok'), ('pie', 2, 'ok'), ('tea', 10, 'ok');
+  CREATE OR REPLACE TABLE deliveries (item VARCHAR, qty INT);
+  INSERT INTO deliveries VALUES ('cake', -5), ('milk', 12), ('pie', 20), ('tea', 5);
+  CREATE OR REPLACE TABLE changes (op VARCHAR, item VARCHAR, qty INT);
+  INSERT INTO changes VALUES ('D', 'jam', NULL), ('U', 'tea', 7), ('I', 'milk', 12)
+after: SELECT item, qty, note FROM stock ORDER BY item
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+`MERGE` lines a source up against a table and decides for each row: change it, delete it, or add it. All of
+it is one commit, so a reader sees the table before or after, never between.
+
+Add each delivery to the stock, and start the items that are new:
+
+<Ways
+  sql={`-- Add what came in, and start the new items
+    MERGE INTO stock AS t
+    USING deliveries AS s ON t.item = s.item
+    WHEN MATCHED THEN
+      UPDATE SET qty = t.qty + s.qty
+    WHEN NOT MATCHED THEN
+      INSERT (item, qty)
+      VALUES (s.item, s.qty);`}
+  python={`# Add what came in, and start the new items
+    (
+        db.table("stock")
+        .merge(db.table("deliveries"), on="item")
+        .when_matched_update({"qty": "t.qty + s.qty"})
+        .when_not_matched_insert({"item": "s.item", "qty": "s.qty"})
+        .run()
+    )`}
+  pyspark={`# Add what came in, and start the new items
+    (
+        DeltaTable.forName(spark, "stock")
+        .alias("t")
+        .merge(spark.table("deliveries").alias("s"), "t.item = s.item")
+        .whenMatchedUpdate(set={"qty": "t.qty + s.qty"})
+        .whenNotMatchedInsert(values={"item": "s.item", "qty": "s.qty"})
+        .execute()
+    )`}
+  javascript={`// Add what came in, and start the new items
+    await db.table("stock")
+      .merge(db.table("deliveries"), "item")
+      .whenMatchedUpdate({ qty: "t.qty + s.qty" })
+      .whenNotMatchedInsert({ item: "s.item", qty: "s.qty" })
+      .run();`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 0   | ok   |
+| jam  | 8   | ok   |
+| milk | 12  | new  |
+| pie  | 22  | ok   |
+| tea  | 15  | ok   |
++------+-----+------+
+```
+
+In the examples, `stock` holds what is on the shelf and `deliveries` what came in. Each one starts from the same
+rows, and shows `stock` after it ran:
+
+```sql
+-- What is on the shelf
+SELECT * FROM stock ORDER BY item;
+
+-- What came in
+SELECT * FROM deliveries ORDER BY item;
+```
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| jam  | 8   | ok   |
+| pie  | 2   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
++------+-----+
+| item | qty |
++------+-----+
+| cake | -5  |
+| milk | 12  |
+| pie  | 20  |
+| tea  | 5   |
++------+-----+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+MERGE INTO table [AS t]
+USING source [AS s] ON condition
+[WHEN MATCHED [AND condition] THEN
+  UPDATE SET column = value [, …] | DELETE | DO NOTHING]
+[WHEN NOT MATCHED [AND condition] THEN
+  INSERT [(column, …)] VALUES (value, …) | DO NOTHING]
+[WHEN NOT MATCHED BY SOURCE [AND condition] THEN
+  UPDATE SET column = value [, …] | DELETE | DO NOTHING];
+```
+
+A clause may come more than once, in any order, and at least one is needed.
+
+| Option | What it does |
+|---|---|
+| [A query](#a-query) | Any query in brackets, with a name after it. |
+| [Rows you write out](#rows-you-write-out) | A list of rows, or a DataFrame from your program. |
+| [A file](#a-file) | A CSV, JSON or Parquet file by its path, or many with a pattern. |
+| [Any condition](#any-condition) | Which source row belongs to which table row. It can compare several columns. |
+| [Update columns](#update-columns) | Sets the columns you name. A value can use both rows. |
+| [Update several columns at once](#update-several-columns-at-once) | One pair for each column, or both lists in brackets. |
+| [Update every column](#update-every-column) | The clients list the columns for you. In SQL, name each one. |
+| [Put a default back](#put-a-default-back) | Puts back the value the column starts with. |
+| [Update only some rows](#update-only-some-rows) | The clause takes only the rows the condition holds for. |
+| [Delete the row](#delete-the-row) | Removes the table row. |
+| [Leave the row alone](#leave-the-row-alone) | Leaves the row as it is, and no later clause takes it. |
+| [Insert the columns you name](#insert-the-columns-you-name) | Adds the source row. A column you leave out takes its default. |
+| [Insert every column](#insert-every-column) | In SQL, leave the column list out and give every value in the table's order. The clients match the columns by name. |
+| [Insert only some rows](#insert-only-some-rows) | Adds only the rows the condition holds for. |
+| [Update what the source lacks](#update-what-the-source-lacks) | Changes table rows the source has no row for. |
+| [Delete what the source lacks](#delete-what-the-source-lacks) | Removes table rows the source has no row for. |
+
+## USING
+
+The source is a table, a view, a query, a list of rows or a file.
+
+### A query
+
+Any query in brackets, with a name after it.
+
+**When to use it:** the source repeats an item. Add its rows up first, because a table row can change only once.
+
+<Ways
+  sql={`-- One row for each item, however many deliveries it had
+    MERGE INTO stock AS t
+    USING (SELECT item, sum(qty) AS qty
+           FROM deliveries GROUP BY item) AS s
+      ON t.item = s.item
+    WHEN MATCHED THEN
+      UPDATE SET qty = t.qty + s.qty;`}
+  python={`# One row for each item, however many deliveries it had
+    one = db.sql("SELECT item, sum(qty) AS qty FROM deliveries GROUP BY item")
+    (
+        db.table("stock")
+        .merge(one, on="item")
+        .when_matched_update({"qty": "t.qty + s.qty"})
+        .run()
+    )`}
+  pyspark={`# One row for each item, however many deliveries it had
+    one = spark.table("deliveries").groupBy("item").agg(F.sum("qty").alias("qty"))
+    (
+        DeltaTable.forName(spark, "stock")
+        .alias("t")
+        .merge(one.alias("s"), "t.item = s.item")
+        .whenMatchedUpdate(set={"qty": "t.qty + s.qty"})
+        .execute()
+    )`}
+  javascript={`// One row for each item, however many deliveries it had
+    const one = db.sql("SELECT item, sum(qty) AS qty FROM deliveries GROUP BY item");
+    await db.table("stock")
+      .merge(one, "item")
+      .whenMatchedUpdate({ qty: "t.qty + s.qty" })
+      .run();`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 0   | ok   |
+| jam  | 8   | ok   |
+| pie  | 22  | ok   |
+| tea  | 15  | ok   |
++------+-----+------+
+```
+
+### Rows you write out
+
+A list of rows, or a DataFrame from your program.
+
+**When to use it:** a few changes that are not in a table, such as a form someone filled in.
+
+<Ways
+  sql={`-- Two changes, written out
+    MERGE INTO stock AS t
+    USING (VALUES ('tea', 1), ('fig', 4)) AS s(item, qty)
+      ON t.item = s.item
+    WHEN MATCHED THEN
+      UPDATE SET qty = t.qty + s.qty
+    WHEN NOT MATCHED THEN
+      INSERT (item, qty)
+      VALUES (s.item, s.qty);`}
+  python={`# Two changes, written out
+    import pandas
+
+    rows = pandas.DataFrame({"item": ["tea", "fig"], "qty": [1, 4]})
+    (
+        db.table("stock")
+        .merge(rows, on="item")
+        .when_matched_update({"qty": "t.qty + s.qty"})
+        .when_not_matched_insert({"item": "s.item", "qty": "s.qty"})
+        .run()
+    )`}
+  pyspark={`# Two changes, written out
+    rows = spark.createDataFrame([("tea", 1), ("fig", 4)], ["item", "qty"])
+    (
+        DeltaTable.forName(spark, "stock")
+        .alias("t")
+        .merge(rows.alias("s"), "t.item = s.item")
+        .whenMatchedUpdate(set={"qty": "t.qty + s.qty"})
+        .whenNotMatchedInsert(values={"item": "s.item", "qty": "s.qty"})
+        .execute()
+    )`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| fig  | 4   | new  |
+| jam  | 8   | ok   |
+| pie  | 2   | ok   |
+| tea  | 11  | ok   |
++------+-----+------+
+```
+
+### A file
+
+A CSV, JSON or Parquet file by its path, or many with a pattern.
+
+**When to use it:** someone sends you a file of changes.
+
+```bash
+# A file of changes
+printf 'item,qty\ntea,1\nplum,3\n' > changes.csv
+
+# Put it where a server finds it
+curl -T changes.csv localhost:8080/files/changes.csv
+```
+
+<Ways
+  sql={`-- The changes come from a file
+    MERGE INTO stock AS t
+    USING 'changes.csv' AS s ON t.item = s.item
+    WHEN MATCHED THEN
+      UPDATE SET qty = t.qty + s.qty
+    WHEN NOT MATCHED THEN
+      INSERT (item, qty)
+      VALUES (s.item, s.qty);`}
+  python={`# The changes come from a file
+    (
+        db.table("stock")
+        .merge(db.read_csv("changes.csv"), on="item")
+        .when_matched_update({"qty": "t.qty + s.qty"})
+        .when_not_matched_insert({"item": "s.item", "qty": "s.qty"})
+        .run()
+    )`}
+  pyspark={`# The changes come from a file
+    changes = spark.read.csv("changes.csv", header=True, inferSchema=True)
+    (
+        DeltaTable.forName(spark, "stock")
+        .alias("t")
+        .merge(changes.alias("s"), "t.item = s.item")
+        .whenMatchedUpdate(set={"qty": "t.qty + s.qty"})
+        .whenNotMatchedInsert(values={"item": "s.item", "qty": "s.qty"})
+        .execute()
+    )`}
+  javascript={`// The changes come from a file
+    await db.table("stock")
+      .merge(db.readCsv("changes.csv"), "item")
+      .whenMatchedUpdate({ qty: "t.qty + s.qty" })
+      .whenNotMatchedInsert({ item: "s.item", qty: "s.qty" })
+      .run();`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| jam  | 8   | ok   |
+| pie  | 2   | ok   |
+| plum | 3   | new  |
+| tea  | 11  | ok   |
++------+-----+------+
+```
+
+## ON
+
+A condition over both rows. A table row that meets no source row is not matched, and so is a source row that meets no table row.
+
+### Any condition
+
+Which source row belongs to which table row. It can compare several columns.
+
+**When to use it:** the key is more than one column, or only some rows should take part.
+
+<Ways
+  sql={`-- Only the deliveries that add something
+    MERGE INTO stock AS t
+    USING deliveries AS s
+      ON t.item = s.item AND s.qty > 0
+    WHEN MATCHED THEN
+      UPDATE SET qty = t.qty + s.qty;`}
+  python={`# Only the deliveries that add something
+    (
+        db.table("stock")
+        .merge(db.table("deliveries"), on="t.item = s.item AND s.qty > 0")
+        .when_matched_update({"qty": "t.qty + s.qty"})
+        .run()
+    )`}
+  pyspark={`# Only the deliveries that add something
+    (
+        DeltaTable.forName(spark, "stock")
+        .alias("t")
+        .merge(
+            spark.table("deliveries").alias("s"), "t.item = s.item AND s.qty > 0"
+        )
+        .whenMatchedUpdate(set={"qty": "t.qty + s.qty"})
+        .execute()
+    )`}
+  javascript={`// Only the deliveries that add something
+    await db.table("stock")
+      .merge(db.table("deliveries"), "t.item = s.item AND s.qty > 0")
+      .whenMatchedUpdate({ qty: "t.qty + s.qty" })
+      .run();`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| jam  | 8   | ok   |
+| pie  | 22  | ok   |
+| tea  | 15  | ok   |
++------+-----+------+
+```
+
+## WHEN MATCHED
+
+A row that is on both sides.
+
+### Update columns
+
+Sets the columns you name. A value can use both rows.
+
+**When to use it:** correct or add to rows that are already there.
+
+<Ways
+  sql={`-- Add each delivery to its item
+    MERGE INTO stock AS t
+    USING deliveries AS s ON t.item = s.item
+    WHEN MATCHED THEN
+      UPDATE SET qty = t.qty + s.qty;`}
+  python={`# Add each delivery to its item
+    (
+        db.table("stock")
+        .merge(db.table("deliveries"), on="item")
+        .when_matched_update({"qty": "t.qty + s.qty"})
+        .run()
+    )`}
+  pyspark={`# Add each delivery to its item
+    (
+        DeltaTable.forName(spark, "stock")
+        .alias("t")
+        .merge(spark.table("deliveries").alias("s"), "t.item = s.item")
+        .whenMatchedUpdate(set={"qty": "t.qty + s.qty"})
+        .execute()
+    )`}
+  javascript={`// Add each delivery to its item
+    await db.table("stock")
+      .merge(db.table("deliveries"), "item")
+      .whenMatchedUpdate({ qty: "t.qty + s.qty" })
+      .run();`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 0   | ok   |
+| jam  | 8   | ok   |
+| pie  | 22  | ok   |
+| tea  | 15  | ok   |
++------+-----+------+
+```
+
+### Update several columns at once
+
+One pair for each column, or both lists in brackets.
+
+**When to use it:** a row changes in more than one place.
+
+<Ways
+  sql={`-- The delivery's count replaces ours
+    MERGE INTO stock AS t
+    USING deliveries AS s ON t.item = s.item
+    WHEN MATCHED THEN
+      UPDATE SET (qty, note) = (s.qty, 'counted');`}
+  python={`# The delivery's count replaces ours
+    (
+        db.table("stock")
+        .merge(db.table("deliveries"), on="item")
+        .when_matched_update({"qty": "s.qty", "note": "'counted'"})
+        .run()
+    )`}
+  pyspark={`# The delivery's count replaces ours
+    (
+        DeltaTable.forName(spark, "stock")
+        .alias("t")
+        .merge(spark.table("deliveries").alias("s"), "t.item = s.item")
+        .whenMatchedUpdate(set={"qty": "s.qty", "note": "'counted'"})
+        .execute()
+    )`}
+  javascript={`// The delivery's count replaces ours
+    await db.table("stock")
+      .merge(db.table("deliveries"), "item")
+      .whenMatchedUpdate({ qty: "s.qty",
+                           note: "'counted'" })
+      .run();`}
+/>
+
+```text
++------+-----+---------+
+| item | qty | note    |
++------+-----+---------+
+| cake | -5  | counted |
+| jam  | 8   | ok      |
+| pie  | 20  | counted |
+| tea  | 5   | counted |
++------+-----+---------+
+```
+
+### Update every column
+
+The clients list the columns for you. In SQL, name each one.
+
+**When to use it:** the source is a newer copy of the same rows.
+
+<Ways
+  sql={`-- The source's columns replace the table's
+    MERGE INTO stock AS t
+    USING deliveries AS s ON t.item = s.item
+    WHEN MATCHED THEN
+      UPDATE SET item = s.item, qty = s.qty;`}
+  python={`# The source's columns replace the table's
+    (
+        db.table("stock")
+        .merge(db.table("deliveries"), on="item")
+        .when_matched_update_all()
+        .run()
+    )`}
+  pyspark={`# The source's columns replace the table's
+    (
+        DeltaTable.forName(spark, "stock")
+        .alias("t")
+        .merge(spark.table("deliveries").alias("s"), "t.item = s.item")
+        .whenMatchedUpdateAll()
+        .execute()
+    )`}
+  javascript={`// The source's columns replace the table's
+    await db.table("stock")
+      .merge(db.table("deliveries"), "item")
+      .whenMatchedUpdateAll()
+      .run();`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | -5  | ok   |
+| jam  | 8   | ok   |
+| pie  | 20  | ok   |
+| tea  | 5   | ok   |
++------+-----+------+
+```
+
+### Put a default back
+
+Puts back the value the column starts with.
+
+**When to use it:** reset a column without repeating its value.
+
+<Ways
+  sql={`-- A counted item starts its note again
+    MERGE INTO stock AS t
+    USING deliveries AS s ON t.item = s.item
+    WHEN MATCHED THEN
+      UPDATE SET qty = s.qty, note = DEFAULT;`}
+  pyspark={`# A counted item starts its note again
+    (
+        DeltaTable.forName(spark, "stock")
+        .alias("t")
+        .merge(spark.table("deliveries").alias("s"), "t.item = s.item")
+        .whenMatchedUpdate(set={"qty": "s.qty", "note": "DEFAULT"})
+        .execute()
+    )`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | -5  | new  |
+| jam  | 8   | ok   |
+| pie  | 20  | new  |
+| tea  | 5   | new  |
++------+-----+------+
+```
+
+### Update only some rows
+
+The clause takes only the rows the condition holds for.
+
+**When to use it:** skip the rows that need no change.
+
+<Ways
+  sql={`-- Add only what came in, not what was sent back
+    MERGE INTO stock AS t
+    USING deliveries AS s ON t.item = s.item
+    WHEN MATCHED AND s.qty > 0 THEN
+      UPDATE SET qty = t.qty + s.qty;`}
+  python={`# Add only what came in, not what was sent back
+    (
+        db.table("stock")
+        .merge(db.table("deliveries"), on="item")
+        .when_matched_update({"qty": "t.qty + s.qty"}, predicate="s.qty > 0")
+        .run()
+    )`}
+  pyspark={`# Add only what came in, not what was sent back
+    (
+        DeltaTable.forName(spark, "stock")
+        .alias("t")
+        .merge(spark.table("deliveries").alias("s"), "t.item = s.item")
+        .whenMatchedUpdate("s.qty > 0", {"qty": "t.qty + s.qty"})
+        .execute()
+    )`}
+  javascript={`// Add only what came in, not what was sent back
+    await db.table("stock")
+      .merge(db.table("deliveries"), "item")
+      .whenMatchedUpdate({ qty: "t.qty + s.qty" },
+                         { predicate: "s.qty > 0" })
+      .run();`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| jam  | 8   | ok   |
+| pie  | 22  | ok   |
+| tea  | 15  | ok   |
++------+-----+------+
+```
+
+### Delete the row
+
+Removes the table row.
+
+**When to use it:** a row is used up, or the source says it is gone.
+
+<Ways
+  sql={`-- An item that runs out goes
+    MERGE INTO stock AS t
+    USING deliveries AS s ON t.item = s.item
+    WHEN MATCHED AND t.qty + s.qty <= 0 THEN
+      DELETE;`}
+  python={`# An item that runs out goes
+    (
+        db.table("stock")
+        .merge(db.table("deliveries"), on="item")
+        .when_matched_delete("t.qty + s.qty <= 0")
+        .run()
+    )`}
+  pyspark={`# An item that runs out goes
+    (
+        DeltaTable.forName(spark, "stock")
+        .alias("t")
+        .merge(spark.table("deliveries").alias("s"), "t.item = s.item")
+        .whenMatchedDelete("t.qty + s.qty <= 0")
+        .execute()
+    )`}
+  javascript={`// An item that runs out goes
+    await db.table("stock")
+      .merge(db.table("deliveries"), "item")
+      .whenMatchedDelete({ predicate: "t.qty + s.qty <= 0" })
+      .run();`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| jam  | 8   | ok   |
+| pie  | 2   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
+```
+
+### Leave the row alone
+
+Leaves the row as it is, and no later clause takes it.
+
+**When to use it:** name the exceptions first, then the rule for the rest.
+
+<Ways
+  sql={`-- Leave what was sent back, add the rest
+    MERGE INTO stock AS t
+    USING deliveries AS s ON t.item = s.item
+    WHEN MATCHED AND s.qty < 0 THEN
+      DO NOTHING
+    WHEN MATCHED THEN
+      UPDATE SET qty = t.qty + s.qty;`}
+  pyspark={`# Leave what was sent back, add the rest
+    (
+        DeltaTable.forName(spark, "stock")
+        .alias("t")
+        .merge(spark.table("deliveries").alias("s"), "t.item = s.item")
+        .whenMatchedUpdate("s.qty >= 0", {"qty": "t.qty + s.qty"})
+        .execute()
+    )`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| jam  | 8   | ok   |
+| pie  | 22  | ok   |
+| tea  | 15  | ok   |
++------+-----+------+
+```
+
+## WHEN NOT MATCHED
+
+A row that only the source has.
+
+### Insert the columns you name
+
+Adds the source row. A column you leave out takes its default.
+
+**When to use it:** add what is new, and leave what is there alone.
+
+<Ways
+  sql={`-- Start the items that are new
+    MERGE INTO stock AS t
+    USING deliveries AS s ON t.item = s.item
+    WHEN NOT MATCHED THEN
+      INSERT (item, qty)
+      VALUES (s.item, s.qty);`}
+  python={`# Start the items that are new
+    (
+        db.table("stock")
+        .merge(db.table("deliveries"), on="item")
+        .when_not_matched_insert({"item": "s.item", "qty": "s.qty"})
+        .run()
+    )`}
+  pyspark={`# Start the items that are new
+    (
+        DeltaTable.forName(spark, "stock")
+        .alias("t")
+        .merge(spark.table("deliveries").alias("s"), "t.item = s.item")
+        .whenNotMatchedInsert(values={"item": "s.item", "qty": "s.qty"})
+        .execute()
+    )`}
+  javascript={`// Start the items that are new
+    await db.table("stock")
+      .merge(db.table("deliveries"), "item")
+      .whenNotMatchedInsert({ item: "s.item", qty: "s.qty" })
+      .run();`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| jam  | 8   | ok   |
+| milk | 12  | new  |
+| pie  | 2   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
+```
+
+### Insert every column
+
+In SQL, leave the column list out and give every value in the table's order. The clients match the columns by name.
+
+**When to use it:** the source has the table's own columns.
+
+<Ways
+  sql={`-- The source has every column
+    MERGE INTO stock AS t
+    USING deliveries AS s ON t.item = s.item
+    WHEN NOT MATCHED THEN
+      INSERT VALUES (s.item, s.qty, 'new');`}
+  python={`# The source has every column
+    (
+        db.table("stock")
+        .merge(db.table("deliveries"), on="item")
+        .when_not_matched_insert_all()
+        .run()
+    )`}
+  pyspark={`# The source has every column
+    (
+        DeltaTable.forName(spark, "stock")
+        .alias("t")
+        .merge(spark.table("deliveries").alias("s"), "t.item = s.item")
+        .whenNotMatchedInsertAll()
+        .execute()
+    )`}
+  javascript={`// The source has every column
+    await db.table("stock")
+      .merge(db.table("deliveries"), "item")
+      .whenNotMatchedInsertAll()
+      .run();`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| jam  | 8   | ok   |
+| milk | 12  | new  |
+| pie  | 2   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
+```
+
+### Insert only some rows
+
+Adds only the rows the condition holds for.
+
+**When to use it:** keep bad or empty rows out.
+
+<Ways
+  sql={`-- Start an item only if some came in
+    MERGE INTO stock AS t
+    USING deliveries AS s ON t.item = s.item
+    WHEN NOT MATCHED AND s.qty >= 10 THEN
+      INSERT (item, qty)
+      VALUES (s.item, s.qty);`}
+  python={`# Start an item only if some came in
+    (
+        db.table("stock")
+        .merge(db.table("deliveries"), on="item")
+        .when_not_matched_insert_all("s.qty >= 10")
+        .run()
+    )`}
+  pyspark={`# Start an item only if some came in
+    (
+        DeltaTable.forName(spark, "stock")
+        .alias("t")
+        .merge(spark.table("deliveries").alias("s"), "t.item = s.item")
+        .whenNotMatchedInsertAll("s.qty >= 10")
+        .execute()
+    )`}
+  javascript={`// Start an item only if some came in
+    await db.table("stock")
+      .merge(db.table("deliveries"), "item")
+      .whenNotMatchedInsertAll({ predicate: "s.qty >= 10" })
+      .run();`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| jam  | 8   | ok   |
+| milk | 12  | new  |
+| pie  | 2   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
+```
+
+## WHEN NOT MATCHED BY SOURCE
+
+A row that only the table has.
+
+### Update what the source lacks
+
+Changes table rows the source has no row for.
+
+**When to use it:** mark what is missing instead of deleting it.
+
+<Ways
+  sql={`-- Mark the items no delivery named
+    MERGE INTO stock AS t
+    USING deliveries AS s ON t.item = s.item
+    WHEN NOT MATCHED BY SOURCE THEN
+      UPDATE SET note = 'no delivery';`}
+/>
+
+```text
++------+-----+-------------+
+| item | qty | note        |
++------+-----+-------------+
+| cake | 5   | ok          |
+| jam  | 8   | no delivery |
+| pie  | 2   | ok          |
+| tea  | 10  | ok          |
++------+-----+-------------+
+```
+
+### Delete what the source lacks
+
+Removes table rows the source has no row for.
+
+**When to use it:** the source is the whole truth, and the table should equal it.
+
+<Ways
+  sql={`-- An item no delivery named goes
+    MERGE INTO stock AS t
+    USING deliveries AS s ON t.item = s.item
+    WHEN NOT MATCHED BY SOURCE THEN
+      DELETE;`}
+  python={`# An item no delivery named goes
+    (
+        db.table("stock")
+        .merge(db.table("deliveries"), on="item")
+        .when_not_matched_by_source_delete()
+        .run()
+    )`}
+  pyspark={`# An item no delivery named goes
+    (
+        DeltaTable.forName(spark, "stock")
+        .alias("t")
+        .merge(spark.table("deliveries").alias("s"), "t.item = s.item")
+        .whenNotMatchedBySourceDelete()
+        .execute()
+    )`}
+  javascript={`// An item no delivery named goes
+    await db.table("stock")
+      .merge(db.table("deliveries"), "item")
+      .whenNotMatchedBySourceDelete()
+      .run();`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| pie  | 2   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
+```
+
+## Whole jobs
+
+Several clauses together. A row takes the first clause of its kind whose condition holds.
+
+### Make a table equal to its source
+
+A nightly copy from another system: change, add and remove in one commit.
+
+<Ways
+  sql={`-- The table becomes the source
+    MERGE INTO stock AS t
+    USING deliveries AS s ON t.item = s.item
+    WHEN MATCHED THEN
+      UPDATE SET qty = s.qty
+    WHEN NOT MATCHED THEN
+      INSERT (item, qty)
+      VALUES (s.item, s.qty)
+    WHEN NOT MATCHED BY SOURCE THEN
+      DELETE;`}
+  python={`# The table becomes the source
+    (
+        db.table("stock")
+        .merge(db.table("deliveries"), on="item")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .when_not_matched_by_source_delete()
+        .run()
+    )`}
+  pyspark={`# The table becomes the source
+    (
+        DeltaTable.forName(spark, "stock")
+        .alias("t")
+        .merge(spark.table("deliveries").alias("s"), "t.item = s.item")
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .whenNotMatchedBySourceDelete()
+        .execute()
+    )`}
+  javascript={`// The table becomes the source
+    await db.table("stock")
+      .merge(db.table("deliveries"), "item")
+      .whenMatchedUpdateAll()
+      .whenNotMatchedInsertAll()
+      .whenNotMatchedBySourceDelete()
+      .run();`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | -5  | ok   |
+| milk | 12  | new  |
+| pie  | 20  | ok   |
+| tea  | 5   | ok   |
++------+-----+------+
+```
+
+### Apply a list of changes
+
+Each source row says what happened: `I` for a new row, `U` for a changed one, `D` for a deleted one.
+
+<Ways
+  sql={`-- Each change says what it is: D, U or I
+    MERGE INTO stock AS t
+    USING changes AS s ON t.item = s.item
+    WHEN MATCHED AND s.op = 'D' THEN
+      DELETE
+    WHEN MATCHED THEN
+      UPDATE SET qty = s.qty
+    WHEN NOT MATCHED AND s.op <> 'D' THEN
+      INSERT (item, qty)
+      VALUES (s.item, s.qty);`}
+  python={`# Each change says what it is: D, U or I
+    (
+        db.table("stock")
+        .merge(db.table("changes"), on="item")
+        .when_matched_delete("s.op = 'D'")
+        .when_matched_update_all()
+        .when_not_matched_insert_all("s.op <> 'D'")
+        .run()
+    )`}
+  pyspark={`# Each change says what it is: D, U or I
+    (
+        DeltaTable.forName(spark, "stock")
+        .alias("t")
+        .merge(spark.table("changes").alias("s"), "t.item = s.item")
+        .whenMatchedDelete("s.op = 'D'")
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll("s.op <> 'D'")
+        .execute()
+    )`}
+  javascript={`// Each change says what it is: D, U or I
+    await db.table("stock")
+      .merge(db.table("changes"), "item")
+      .whenMatchedDelete({ predicate: "s.op = 'D'" })
+      .whenMatchedUpdateAll()
+      .whenNotMatchedInsertAll({ predicate: "s.op <> 'D'" })
+      .run();`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| milk | 12  | new  |
+| pie  | 2   | ok   |
+| tea  | 7   | ok   |
++------+-----+------+
+```
+
+### Keep a running count
+
+Add what came in, drop what ran out, and start what is new.
+
+<Ways
+  sql={`-- Drop what runs out, add what came in, start what is new
+    MERGE INTO stock AS t
+    USING deliveries AS s ON t.item = s.item
+    WHEN MATCHED AND t.qty + s.qty <= 0 THEN
+      DELETE
+    WHEN MATCHED THEN
+      UPDATE SET qty = t.qty + s.qty
+    WHEN NOT MATCHED THEN
+      INSERT (item, qty)
+      VALUES (s.item, s.qty);`}
+  python={`# Drop what runs out, add what came in, start what is new
+    (
+        db.table("stock")
+        .merge(db.table("deliveries"), on="item")
+        .when_matched_delete("t.qty + s.qty <= 0")
+        .when_matched_update({"qty": "t.qty + s.qty"})
+        .when_not_matched_insert({"item": "s.item", "qty": "s.qty"})
+        .run()
+    )`}
+  pyspark={`# Drop what runs out, add what came in, start what is new
+    (
+        DeltaTable.forName(spark, "stock")
+        .alias("t")
+        .merge(spark.table("deliveries").alias("s"), "t.item = s.item")
+        .whenMatchedDelete("t.qty + s.qty <= 0")
+        .whenMatchedUpdate(set={"qty": "t.qty + s.qty"})
+        .whenNotMatchedInsert(values={"item": "s.item", "qty": "s.qty"})
+        .execute()
+    )`}
+  javascript={`// Drop what runs out, add what came in, start what is new
+    await db.table("stock")
+      .merge(db.table("deliveries"), "item")
+      .whenMatchedDelete({ predicate: "t.qty + s.qty <= 0" })
+      .whenMatchedUpdate({ qty: "t.qty + s.qty" })
+      .whenNotMatchedInsert({ item: "s.item", qty: "s.qty" })
+      .run();`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| jam  | 8   | ok   |
+| milk | 12  | new  |
+| pie  | 22  | ok   |
+| tea  | 15  | ok   |
++------+-----+------+
+```
+
+## What it answers
+
+The number of rows changed in all, and how many of them were updated, deleted and inserted:
+
+```text
+{"rows":4,"updated":3,"deleted":0,"inserted":1}
+```
+
+## Good to know
+
+- A table row that two source rows match is refused with `21000`, because it can change only once. Add the source's rows
+  up first, as in [A query](#a-query).
+- It works on every table, with a key or without one, and in a [transaction](/pondra/guides/change-rows/).
+- It needs the right to `SELECT` from the source, and to do to the table what its clauses do.
+- `MERGE` has no `RETURNING`, and it can't stand in a `WITH`.
+- In Python and JavaScript, `DO NOTHING`, `DEFAULT` and an update of rows the source lacks have no method of their own, so
+  the examples send the SQL. The others are methods of `merge()`.
+
+## Related
+
+- [INSERT … ON CONFLICT](/pondra/guides/change-rows/): shorter, when the table has a key and nothing is deleted.
+- [Change data capture](/pondra/guides/change-data-capture/): keep a table equal to another database's.

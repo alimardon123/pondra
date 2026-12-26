@@ -83,7 +83,7 @@ fn whole(p: &Arc<dyn ExecutionPlan>) -> bool {
     if p.is::<UnionExec>() {
         return p.children().into_iter().all(whole);
     }
-    let wraps = p.is::<ProjectionExec>() || p.is::<RepartitionExec>() || p.is::<CoalescePartitionsExec>() || p.is::<BufferExec>();
+    let wraps = p.is::<ProjectionExec>() || p.is::<RepartitionExec>() || p.is::<CoalescePartitionsExec>() || p.is::<BufferExec>() || p.is::<crate::held::LeanExec>();
     wraps && p.children().into_iter().all(whole)
 }
 

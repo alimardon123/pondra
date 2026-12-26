@@ -28,13 +28,27 @@ An append table takes rows from SQL, or from a client's `append`, which is exact
 after a lost answer is recognised and not applied twice.
 
 ```sql
+-- A table of orders, with three rows
 CREATE TABLE orders (id BIGINT, item VARCHAR, qty INT, amount DOUBLE);
-INSERT INTO orders VALUES (1, 'tea', 2, 7.0), (2, 'cake', 1, 4.5), (3, 'tea', 1, 3.5);
+
+INSERT INTO orders VALUES
+  (1, 'tea', 2, 7.0),
+  (2, 'cake', 1, 4.5),
+  (3, 'tea', 1, 3.5);
 ```
 
 ```python
+# Append one more order
 db.append("orders", [{"id": 4, "item": "coffee", "qty": 1, "amount": 3.0}])
-print(db.sql("SELECT item, sum(qty) AS items FROM orders GROUP BY item ORDER BY item").rows())
+
+# Items sold, per item
+query = """
+SELECT item, sum(qty) AS items
+FROM orders
+GROUP BY item
+ORDER BY item
+"""
+print(db.sql(query).rows())
 ```
 
 ```text
@@ -50,13 +64,22 @@ Give a table a `PRIMARY KEY` and it keeps one current row per key: a plain `INSE
 refused, as in Postgres, and `INSERT OR REPLACE` replaces the row.
 
 ```sql
+-- A table with one row per customer id
 CREATE TABLE customers (id BIGINT PRIMARY KEY, name VARCHAR, city VARCHAR);
-INSERT INTO customers VALUES (1, 'ann', 'Tashkent'), (2, 'bob', 'Paris');
+
+INSERT INTO customers VALUES
+  (1, 'ann', 'Tashkent'),
+  (2, 'bob', 'Paris');
+
+-- Bob moves to Rome: his row is replaced
 INSERT OR REPLACE INTO customers VALUES (2, 'bob', 'Rome');
 ```
 
 ```python
-print(db.lookup("customers", 2))                                   # one key, without SQL planning
+# One key, without SQL planning
+print(db.lookup("customers", 2))
+
+# Every customer, in order
 print(db.sql("SELECT * FROM customers ORDER BY id").rows())
 ```
 
@@ -72,11 +95,16 @@ in `orders`, and each new batch of rows updates it in the same commit.
 
 ```sql
 CREATE MATERIALIZED VIEW sales_by_item AS
-  SELECT item, sum(qty) AS items, sum(amount) AS total FROM orders GROUP BY item;
+SELECT item, sum(qty) AS items, sum(amount) AS total
+FROM orders
+GROUP BY item;
 ```
 
 ```python
+# A tea order: the view counts it at once
 db.append("orders", [{"id": 5, "item": "tea", "qty": 10, "amount": 35.0}])
+
+# The view's rows, by item
 print(db.sql("SELECT * FROM sales_by_item ORDER BY item").rows())
 ```
 
@@ -95,12 +123,17 @@ then it runs as one SQL statement.
 ```python
 from pondra import col
 
-top = (db.table("orders")
-         .group_by("item")
-         .agg(col("amount").sum().alias("total"))
-         .sort("total", descending=True))
+# Sales per item, biggest first, as a frame
+top = (
+    db.table("orders")
+    .group_by("item")
+    .agg(col("amount").sum().alias("total"))
+    .sort("total", descending=True)
+)
 print(top.rows())
-print(db.sql("SELECT item FROM top WHERE total > $min", min=5).rows())   # SQL reads Python by name
+
+# SQL reads the frame by its name
+print(db.sql("SELECT item FROM top WHERE total > $min", min=5).rows())
 ```
 
 ```text
@@ -117,11 +150,17 @@ variable names.
 A function written in Python is kept in the lake, and any query can call it, on every node.
 
 ```sql
+-- A Python function: a URL-style slug of a text
 CREATE FUNCTION slug(t VARCHAR) RETURNS VARCHAR LANGUAGE python AS $$
 import re
 return re.sub(r'[^a-z0-9]+', '-', t.lower()).strip('-')
 $$;
-SELECT item, slug(item || ' special!') AS tag FROM orders GROUP BY item ORDER BY item;
+
+-- Each item's slug, with a suffix
+SELECT item, slug(item || ' special!') AS tag
+FROM orders
+GROUP BY item
+ORDER BY item;
 ```
 
 ```text
@@ -146,10 +185,15 @@ once you stop listening.
     ```python
     import threading
 
-    # an order comes in half a second from now
-    threading.Timer(0.5, lambda: db.sql("INSERT INTO orders VALUES (6, 'coffee', 2, 6.0)")).start()
+    # An order comes in half a second from now
+    threading.Timer(
+        0.5,
+        lambda: db.sql("INSERT INTO orders VALUES (6, 'coffee', 2, 6.0)"),
+    ).start()
 
-    for i, rows in enumerate(db.live("SELECT item, sum(qty) AS items FROM orders GROUP BY item ORDER BY item")):
+    # Print the first two answers, then stop
+    query = "SELECT item, sum(qty) AS items FROM orders GROUP BY item ORDER BY item"
+    for i, rows in enumerate(db.live(query)):
         print(i, rows)
         if i == 1:
             break
@@ -160,11 +204,13 @@ once you stop listening.
     import { connect } from "pondra";
     const db = connect("http://localhost:8080");
 
-    // an order comes in half a second from now
+    // An order comes in half a second from now
     setTimeout(() => db.sql("INSERT INTO orders VALUES (7, 'juice', 1, 2.5)"), 500);
 
+    // Print each new answer, and stop after the second
+    const query = "SELECT item, sum(qty) AS items FROM orders GROUP BY item ORDER BY item";
     let i = 0;
-    for await (const rows of db.live("SELECT item, sum(qty) AS items FROM orders GROUP BY item ORDER BY item")) {
+    for await (const rows of db.live(query)) {
       console.log(i++, rows);
       if (i === 2) break;
     }
@@ -186,12 +232,21 @@ has open.
 ```python
 import pyarrow as pa, pyarrow.parquet as pq
 
-pq.write_table(pa.table({"city": ["Tashkent", "Paris", "Rome"], "visitors": [120, 340, 95]}), "visitors.parquet")
+# Three cities, with their visitors, as a Parquet file
+pq.write_table(
+    pa.table({"city": ["Tashkent", "Paris", "Rome"], "visitors": [120, 340, 95]}),
+    "visitors.parquet",
+)
 ```
 
 ```bash
-pondra sql --dir lake "SELECT city, visitors FROM 'visitors.parquet' ORDER BY visitors DESC"
-pondra sql --dir lake "CREATE TABLE visitors AS SELECT * FROM 'visitors.parquet'"
+# Query the file as it is
+pondra sql --dir lake \
+  "SELECT city, visitors FROM 'visitors.parquet' ORDER BY visitors DESC"
+
+# Copy its rows into a table
+pondra sql --dir lake \
+  "CREATE TABLE visitors AS SELECT * FROM 'visitors.parquet'"
 ```
 
 ```text
@@ -213,7 +268,14 @@ other client can query `visitors`.
 `COPY … TO` writes a query's rows to a file. Read it back, or hand it to any other tool.
 
 ```bash
-pondra sql --dir lake "COPY (SELECT c.city, v.visitors FROM customers c JOIN visitors v USING (city)) TO 'busy.parquet' (FORMAT parquet)"
+# Write the join of the two tables to a Parquet file
+pondra sql --dir lake "COPY (
+  SELECT c.city, v.visitors
+  FROM customers c
+  JOIN visitors v USING (city)
+) TO 'busy.parquet' (FORMAT parquet)"
+
+# Read it back
 pondra sql --dir lake "SELECT * FROM 'busy.parquet' ORDER BY city"
 ```
 

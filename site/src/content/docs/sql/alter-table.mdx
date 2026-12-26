@@ -1,0 +1,898 @@
+---
+title: ALTER TABLE
+description: Change a table that has rows, its columns, rules, layout, options and name.
+setup: |
+  DROP TABLE IF EXISTS members PURGE;
+  DROP TABLE IF EXISTS people, staff, crew, crew_list, ages, plans, teams,
+    scores, scores_next, shifts, visits_log PURGE;
+  CREATE TABLE teams (id BIGINT PRIMARY KEY, name VARCHAR);
+  INSERT INTO teams VALUES (1, 'red'), (2, 'blue');
+  CREATE TABLE members (
+    id      BIGINT PRIMARY KEY,
+    name    VARCHAR NOT NULL,
+    plan    VARCHAR DEFAULT 'free',
+    age     INT,
+    city    VARCHAR,
+    team_id BIGINT
+  );
+  INSERT INTO members (id, name, age, city, team_id) VALUES
+    (1, 'ann', 31, 'Oslo', 1),
+    (2, 'bo', 45, 'Lima', 2),
+    (3, 'cy', 28, 'Oslo', 1),
+    (4, 'di', 52, 'Rome', NULL);
+  CREATE TABLE scores (id BIGINT, points INT);
+  INSERT INTO scores VALUES (1, 10), (2, 25), (3, 7);
+  CREATE TABLE scores_next (id BIGINT, points INT);
+  INSERT INTO scores_next VALUES (1, 12), (2, 30), (4, 9);
+  CREATE TABLE shifts (
+    id    BIGINT PRIMARY KEY,
+    hours INT CONSTRAINT shifts_hours_check CHECK (hours <= 24)
+  );
+  INSERT INTO shifts VALUES (1, 8), (2, 12);
+  CREATE TABLE visits_log (
+    user_id BIGINT PRIMARY KEY,
+    seen    TIMESTAMP,
+    page    VARCHAR
+  );
+  INSERT INTO visits_log VALUES
+    (1, TIMESTAMP '2026-03-01 10:00:00', '/home'),
+    (2, TIMESTAMP '2026-03-02 09:30:00', '/about')
+after: SELECT * FROM members ORDER BY id
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+`ALTER TABLE` changes a table that already has rows and keeps taking new ones: its columns, its rules, its layout, its
+options and its name. Most changes write no row at all. The few that do say so, and run as one commit.
+
+Add a column to the members, and old rows read it as `NULL`:
+
+<Ways
+  sql={`-- An email for each member, empty for the rows there
+    ALTER TABLE members ADD COLUMN email VARCHAR;`}
+/>
+
+```text
++----+------+------+-----+------+---------+-------+
+| id | name | plan | age | city | team_id | email |
++----+------+------+-----+------+---------+-------+
+| 1  | ann  | free | 31  | Oslo | 1       |       |
+| 2  | bo   | free | 45  | Lima | 2       |       |
+| 3  | cy   | free | 28  | Oslo | 1       |       |
+| 4  | di   | free | 52  | Rome |         |       |
++----+------+------+-----+------+---------+-------+
+```
+
+The examples on this page start from the `members` table, and two more tables, `teams` and `scores`. Each example
+runs from these rows again, so a change in one does not reach the next:
+
+```sql
+-- Members, one row each
+SELECT * FROM members ORDER BY id;
+
+-- Points scored, by id
+SELECT * FROM scores ORDER BY id;
+```
+
+```text
++----+--------+
+| id | points |
++----+--------+
+| 1  | 10     |
+| 2  | 25     |
+| 3  | 7      |
++----+--------+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+-- Add a column, last or where you name it
+ALTER TABLE table ADD COLUMN [IF NOT EXISTS] column type
+  [NOT NULL] [DEFAULT expression] [FIRST | AFTER column];
+
+-- Drop, rename or move a column, or change its type
+ALTER TABLE table DROP COLUMN [IF EXISTS] column;
+ALTER TABLE table RENAME COLUMN column TO new_name;
+ALTER TABLE table ALTER [COLUMN] column FIRST | AFTER column;
+ALTER TABLE table ALTER COLUMN column TYPE type [USING expression];
+
+-- A default, and whether a value is required
+ALTER TABLE table ALTER COLUMN column SET DEFAULT expression;
+ALTER TABLE table ALTER COLUMN column DROP DEFAULT;
+ALTER TABLE table ALTER COLUMN column SET NOT NULL;
+ALTER TABLE table ALTER COLUMN column DROP NOT NULL;
+
+-- A UNIQUE or a CHECK rule on the rows
+ALTER TABLE table ADD [CONSTRAINT name] UNIQUE (column, …);
+
+-- A CHECK, which refuses a row that makes the condition false
+ALTER TABLE table ADD [CONSTRAINT name] CHECK (condition) [NOT VALID];
+
+-- A foreign key, which refuses a row whose value another table lacks
+ALTER TABLE table ADD [CONSTRAINT name] FOREIGN KEY (column, …)
+  REFERENCES other (column, …) [ON DELETE CASCADE] [NOT VALID];
+
+-- A key, and the proof and the names of the rules
+ALTER TABLE table ADD [CONSTRAINT name] PRIMARY KEY (column, …);
+ALTER TABLE table VALIDATE CONSTRAINT name;
+ALTER TABLE table RENAME CONSTRAINT name TO new_name;
+ALTER TABLE table DROP CONSTRAINT [IF EXISTS] name;
+
+-- Layout and options
+ALTER TABLE table CLUSTER BY (column, …);
+ALTER TABLE table TTL column + INTERVAL '…';
+ALTER TABLE table SEQUENCE BY column;
+ALTER TABLE table SET (option = value, …);
+ALTER TABLE table RESET (option, …);
+ALTER TABLE table SET USING iceberg;
+
+-- Names and owners
+ALTER TABLE table RENAME TO new_name [WITH (binding = 'object' | 'name')];
+ALTER TABLE table SWAP WITH other;
+ALTER TABLE table OWNER TO role;
+```
+
+Several of these can go in one statement, as in [Several actions](#several-actions-in-one-statement).
+
+| Option | What it does |
+|---|---|
+| [Add a column](#add-a-column) | Adds a column last, or `FIRST` or `AFTER` one you name. |
+| [Drop a column](#drop-a-column) | Removes a column and its values. |
+| [Rename a column](#rename-a-column) | Gives a column a new name. |
+| [Move a column](#move-a-column) | Changes the order the columns are listed in. |
+| [Change a type](#change-a-type) | Gives a column another type, and writes the rows again if it must. |
+| [Set or drop a default](#set-or-drop-a-default) | Sets the value new rows get when they leave the column out. |
+| [Set or drop NOT NULL](#set-or-drop-not-null) | Sets or drops the rule that a column must have a value. |
+| [Add a UNIQUE rule](#add-a-unique-rule) | Refuses a repeated value in a column or columns. |
+| [Add a CHECK](#add-a-check) | Refuses a row that makes a condition false. |
+| [Add a foreign key](#add-a-foreign-key) | Refuses a row whose value another table lacks. |
+| [Add a key](#add-a-key) | Makes the table keyed, with `PRIMARY KEY`. |
+| [Rename a constraint](#rename-a-constraint) | Gives a rule a new name. |
+| [Drop a constraint](#drop-a-constraint) | Removes a rule. |
+| [Change the clustering](#change-the-clustering) | Changes how new files are sorted. |
+| [Change the time to live](#change-the-time-to-live) | Changes how old a row may be before it goes. |
+| [Change options](#change-options) | Sets or resets options such as publishing and retention. |
+| [Hand a table to Iceberg](#hand-a-table-to-iceberg) | Keeps the table's versions in Iceberg's form from now on. |
+| [Rename a table](#rename-a-table) | Gives the table a new name, and its views follow. |
+| [Swap two tables](#swap-two-tables) | Exchanges the names of two tables with the same columns. |
+| [Give an owner](#give-an-owner) | Accepted for dumps. Pondra keeps no owners, so it changes nothing. |
+
+## Columns
+
+### Add a column
+
+`ADD COLUMN` adds a column last, or `FIRST`, or `AFTER` a column you name. Old rows read it as `NULL`, unless it has a
+`DEFAULT`, which gives each of them its value. `IF NOT EXISTS` does nothing when a column of that name is there.
+
+**When to use it:** a new field for the rows that already exist, such as a score.
+
+<Ways
+  ours
+  sql={`-- A score for each member, placed after the name
+    ALTER TABLE members ADD COLUMN score INT NOT NULL DEFAULT 0 AFTER name;`}
+/>
+
+```text
++----+------+-------+------+-----+------+---------+
+| id | name | score | plan | age | city | team_id |
++----+------+-------+------+-----+------+---------+
+| 1  | ann  | 0     | free | 31  | Oslo | 1       |
+| 2  | bo   | 0     | free | 45  | Lima | 2       |
+| 3  | cy   | 0     | free | 28  | Oslo | 1       |
+| 4  | di   | 0     | free | 52  | Rome |         |
++----+------+-------+------+-----+------+---------+
+```
+
+`IF NOT EXISTS` skips a column that is there, and adds one that isn't:
+
+```sql
+-- Start over, so the example runs again
+DROP TABLE IF EXISTS crew PURGE;
+
+-- A crew table, with one row
+CREATE TABLE crew (id BIGINT, name VARCHAR);
+
+INSERT INTO crew VALUES (1, 'ann');
+
+-- The name column is there, so this does nothing
+ALTER TABLE crew ADD COLUMN IF NOT EXISTS name VARCHAR;
+
+-- There is no role column yet, so this adds one
+ALTER TABLE crew ADD COLUMN IF NOT EXISTS role VARCHAR;
+
+-- The row, with the new column empty
+SELECT * FROM crew ORDER BY id;
+```
+
+```text
++----+------+------+
+| id | name | role |
++----+------+------+
+| 1  | ann  |      |
++----+------+------+
+```
+
+### Drop a column
+
+`DROP COLUMN` removes a column and the values in it. `IF EXISTS` does nothing when the column isn't there.
+
+**When to use it:** a field that nothing reads any more.
+
+<Ways
+  sql={`-- Plans are no longer kept for members
+    ALTER TABLE members DROP COLUMN plan;`}
+/>
+
+```text
++----+------+-----+------+---------+
+| id | name | age | city | team_id |
++----+------+-----+------+---------+
+| 1  | ann  | 31  | Oslo | 1       |
+| 2  | bo   | 45  | Lima | 2       |
+| 3  | cy   | 28  | Oslo | 1       |
+| 4  | di   | 52  | Rome |         |
++----+------+-----+------+---------+
+```
+
+### Rename a column
+
+`RENAME COLUMN` gives a column a new name. Its key, its rules and its grants follow it, and a plain view that names it is
+rewritten to read the new name.
+
+**When to use it:** a name that no longer says what the column holds.
+
+<Ways
+  sql={`-- The city is the town each member lives in
+    ALTER TABLE members RENAME COLUMN city TO town;`}
+/>
+
+```text
++----+------+------+-----+------+---------+
+| id | name | plan | age | town | team_id |
++----+------+------+-----+------+---------+
+| 1  | ann  | free | 31  | Oslo | 1       |
+| 2  | bo   | free | 45  | Lima | 2       |
+| 3  | cy   | free | 28  | Oslo | 1       |
+| 4  | di   | free | 52  | Rome |         |
++----+------+------+-----+------+---------+
+```
+
+### Move a column
+
+`ALTER COLUMN … FIRST` lists a column first, and `AFTER` lists it right after another. Only the order the columns are
+listed in changes. No row is rewritten, and `SELECT *`, `DESCRIBE`, an `INSERT` with no column list and the readers
+of Delta and Iceberg all follow the new order.
+
+**When to use it:** a column that belongs next to another, for people who read the table.
+
+<Ways
+  sql={`-- The city comes first, next to the id
+    ALTER TABLE members ALTER COLUMN city FIRST;`}
+/>
+
+```text
++------+----+------+------+-----+---------+
+| city | id | name | plan | age | team_id |
++------+----+------+------+-----+---------+
+| Oslo | 1  | ann  | free | 31  | 1       |
+| Lima | 2  | bo   | free | 45  | 2       |
+| Oslo | 3  | cy   | free | 28  | 1       |
+| Rome | 4  | di   | free | 52  |         |
++------+----+------+------+-----+---------+
+```
+
+### Change a type
+
+`ALTER COLUMN … TYPE` gives a column another type. A change that widens it, such as `INT` to `BIGINT`, writes no row.
+Any other change writes each value again, cast to the new type. `USING` says how to work a value out instead.
+
+**When to use it:** a number that has grown past its type, or a value that should be text.
+
+<Ways
+  sql={`-- Ages can now go past the INT range
+    ALTER TABLE members ALTER COLUMN age TYPE BIGINT;`}
+  after={`SELECT column_name, data_type
+    FROM information_schema.columns
+    WHERE table_name = 'members' AND column_name = 'age'`}
+/>
+
+```text
++-------------+-----------+
+| column_name | data_type |
++-------------+-----------+
+| age         | bigint    |
++-------------+-----------+
+```
+
+A change that is not a widening writes each row again. `USING` gives the value a new form on the way:
+
+```sql
+-- Start over, so the example runs again
+DROP TABLE IF EXISTS ages PURGE;
+
+-- Ages as numbers
+CREATE TABLE ages (id BIGINT, age INT);
+
+INSERT INTO ages VALUES (1, 31), (2, 45);
+
+-- Each age becomes text with its unit after it
+ALTER TABLE ages ALTER COLUMN age TYPE VARCHAR USING age || ' years';
+
+-- The ages, as text now
+SELECT id, age FROM ages ORDER BY id;
+```
+
+```text
++----+----------+
+| id | age      |
++----+----------+
+| 1  | 31 years |
+| 2  | 45 years |
++----+----------+
+```
+
+## Defaults and NOT NULL
+
+### Set or drop a default
+
+`SET DEFAULT` gives the value a new row gets when it leaves the column out. `DROP DEFAULT` takes the default away, so
+a row that leaves the column out gets `NULL`. Neither changes the rows already there.
+
+**When to use it:** the usual value of a column has changed, and the rows from now on should take the new one.
+
+<Ways
+  sql={`-- New members start on the pro plan
+    ALTER TABLE members ALTER COLUMN plan SET DEFAULT 'pro';`}
+  after={`SELECT column_name, column_default
+    FROM information_schema.columns
+    WHERE table_name = 'members' AND column_name = 'plan'`}
+/>
+
+```text
++-------------+----------------+
+| column_name | column_default |
++-------------+----------------+
+| plan        | 'pro'::text    |
++-------------+----------------+
+```
+
+The default applies only to rows written after the change:
+
+```sql
+-- Start over, so the example runs again
+DROP TABLE IF EXISTS plans PURGE;
+
+-- A plan that starts as free
+CREATE TABLE plans (id BIGINT, plan VARCHAR DEFAULT 'free');
+
+INSERT INTO plans (id) VALUES (1);
+
+-- From now on, new rows start on pro
+ALTER TABLE plans ALTER COLUMN plan SET DEFAULT 'pro';
+
+INSERT INTO plans (id) VALUES (2);
+
+-- The first row keeps free, the second has pro
+SELECT id, plan FROM plans ORDER BY id;
+```
+
+```text
++----+------+
+| id | plan |
++----+------+
+| 1  | free |
+| 2  | pro  |
++----+------+
+```
+
+### Set or drop NOT NULL
+
+`SET NOT NULL` refuses a row that leaves the column empty from now on. It is refused while a row already has `NULL`
+there (`23502`). `DROP NOT NULL` lifts the rule. To make a column an identity, which numbers each new row, see
+[identity columns](/pondra/sql/create-table/#identity-columns).
+
+**When to use it:** a column every row now fills in, once the old rows have a value.
+
+<Ways
+  sql={`-- Every member has a city, so the column can require one
+    ALTER TABLE members ALTER COLUMN city SET NOT NULL;`}
+  after={`SELECT column_name, is_nullable
+    FROM information_schema.columns
+    WHERE table_name = 'members' AND column_name = 'city'`}
+/>
+
+```text
++-------------+-------------+
+| column_name | is_nullable |
++-------------+-------------+
+| city        | NO          |
++-------------+-------------+
+```
+
+## Constraints
+
+### Add a UNIQUE rule
+
+`ADD CONSTRAINT … UNIQUE` refuses a row that repeats a value in the column, or in the columns, named. It checks the rows
+already there first, and nothing is added if two share a value (`23505`).
+
+**When to use it:** a value that must be unique, added to a table that already has rows.
+
+<Ways
+  sql={`-- No two members share a name
+    ALTER TABLE members ADD CONSTRAINT members_name_key UNIQUE (name);`}
+  after={`SELECT constraint_name, constraint_type
+    FROM information_schema.table_constraints
+    WHERE table_name = 'members'
+    ORDER BY constraint_name`}
+/>
+
+```text
++------------------+-----------------+
+| constraint_name  | constraint_type |
++------------------+-----------------+
+| members_name_key | UNIQUE          |
+| members_pkey     | PRIMARY KEY     |
++------------------+-----------------+
+```
+
+### Add a CHECK
+
+`ADD CONSTRAINT … CHECK` refuses a row that makes the condition false (`23514`). The rows already there are checked too,
+and the statement is refused (`23514`) if one of them breaks it.
+
+**When to use it:** a rule about the values, such as an age that is never negative.
+
+<Ways
+  sql={`-- An age is never negative
+    ALTER TABLE members ADD CONSTRAINT members_age_check CHECK (age >= 0);`}
+  after={`SELECT constraint_name, constraint_type
+    FROM information_schema.table_constraints
+    WHERE table_name = 'members'
+    ORDER BY constraint_name`}
+/>
+
+```text
++-------------------+-----------------+
+| constraint_name   | constraint_type |
++-------------------+-----------------+
+| members_age_check | CHECK           |
+| members_pkey      | PRIMARY KEY     |
++-------------------+-----------------+
+```
+
+### Add a foreign key
+
+`ADD CONSTRAINT … FOREIGN KEY … REFERENCES` says a column's value must be in another table. A row that breaks it is
+refused (`23503`), and so is a change to the other table that would leave such a row. `NOT VALID` skips the rows
+already there; `ALTER TABLE t VALIDATE CONSTRAINT k` checks them later. `ON DELETE CASCADE` and the other actions say
+what happens to the rows that name a deleted row. `ALTER CONSTRAINT k [NOT] DEFERRABLE` or `[NOT] ENFORCED` changes
+an existing key later. [Statements](/pondra/sql/statements/#tables) has every clause.
+
+**When to use it:** a row points at another row, such as a member at a team.
+
+<Ways
+  sql={`-- A member's team must be a team that exists
+    ALTER TABLE members
+      ADD CONSTRAINT members_team_fk
+      FOREIGN KEY (team_id) REFERENCES teams (id);`}
+  after={`SELECT constraint_name, constraint_type
+    FROM information_schema.table_constraints
+    WHERE table_name = 'members'
+    ORDER BY constraint_name`}
+/>
+
+```text
++-----------------+-----------------+
+| constraint_name | constraint_type |
++-----------------+-----------------+
+| members_pkey    | PRIMARY KEY     |
+| members_team_fk | FOREIGN KEY     |
++-----------------+-----------------+
+```
+
+### Add a key
+
+`ADD PRIMARY KEY` makes the table keyed. Its rows are written again under the key, in one commit. A key column with a
+`NULL` is refused (`23502`), and so is a key that two rows give (`23505`). Nothing changes then.
+
+**When to use it:** a table that was loaded without a key, and now needs one for upserts.
+
+<Ways
+  sql={`-- Each id is a single row
+    ALTER TABLE scores ADD PRIMARY KEY (id);`}
+  after={`SELECT constraint_name, constraint_type
+    FROM information_schema.table_constraints
+    WHERE table_name = 'scores'
+    ORDER BY constraint_name`}
+/>
+
+```text
++-----------------+-----------------+
+| constraint_name | constraint_type |
++-----------------+-----------------+
+| scores_pkey     | PRIMARY KEY     |
++-----------------+-----------------+
+```
+
+### Rename a constraint
+
+`RENAME CONSTRAINT` gives a rule a new name. A key can be renamed this way too.
+
+**When to use it:** a rule's name that the team has agreed to change.
+
+<Ways
+  ours
+  sql={`-- The key is named after the id
+    ALTER TABLE members RENAME CONSTRAINT members_pkey TO members_id_key;`}
+  after={`SELECT constraint_name, constraint_type
+    FROM information_schema.table_constraints
+    WHERE table_name = 'members'
+    ORDER BY constraint_name`}
+/>
+
+```text
++-----------------+-----------------+
+| constraint_name | constraint_type |
++-----------------+-----------------+
+| members_id_key  | PRIMARY KEY     |
++-----------------+-----------------+
+```
+
+### Drop a constraint
+
+`DROP CONSTRAINT` removes a rule, and `IF EXISTS` does nothing when it isn't there. A key is not dropped this way
+(`0A000`): `CREATE TABLE u AS SELECT * FROM t` makes a table without one.
+
+**When to use it:** a rule that no longer applies to the data.
+
+<Ways
+  sql={`-- Shifts may be longer than a day now
+    ALTER TABLE shifts DROP CONSTRAINT shifts_hours_check;`}
+  after={`SELECT constraint_name, constraint_type
+    FROM information_schema.table_constraints
+    WHERE table_name = 'shifts'
+    ORDER BY constraint_name`}
+/>
+
+```text
++-----------------+-----------------+
+| constraint_name | constraint_type |
++-----------------+-----------------+
+| shifts_pkey     | PRIMARY KEY     |
++-----------------+-----------------+
+```
+
+## Layout and options
+
+### Change the clustering
+
+`CLUSTER BY` changes how new files are sorted. The files already written keep their order until they are merged.
+
+**When to use it:** the table is filtered by different columns now than when it was made.
+
+<Ways
+  sql={`-- New files are sorted by city, then by team
+    ALTER TABLE members CLUSTER BY (city, team_id);`}
+  after={`SHOW CREATE TABLE members`}
+/>
+
+```text
++-----------------------------+
+| definition                  |
++-----------------------------+
+| CREATE TABLE members (      |
+|   id bigint,                |
+|   name text NOT NULL,       |
+|   plan text DEFAULT 'free', |
+|   age integer,              |
+|   city text,                |
+|   team_id bigint,           |
+|   PRIMARY KEY (id)          |
+| )                           |
+| CLUSTER BY (city, team_id); |
++-----------------------------+
+```
+
+### Change the time to live
+
+`TTL` sets how old a row's time column may get before the row goes. It works on a keyed table only, and the column must
+be a time or a date. The old setting is replaced, and `RESET (ttl)` takes the setting away.
+
+**When to use it:** a table of visits where only the last few hours matter.
+
+<Ways
+  ours
+  sql={`-- Visits are kept for two hours after they were seen
+    ALTER TABLE visits_log TTL seen + INTERVAL '2 hours';`}
+  after={`SHOW CREATE TABLE visits_log`}
+/>
+
+```text
++-------------------------------------+
+| definition                          |
++-------------------------------------+
+| CREATE TABLE visits_log (           |
+|   user_id bigint,                   |
+|   seen timestamp without time zone, |
+|   page text,                        |
+|   PRIMARY KEY (user_id)             |
+| )                                   |
+| TTL seen + INTERVAL '2 hours';      |
++-------------------------------------+
+```
+
+`SEQUENCE BY` says which row of a key is newest, and it changes the same way, but only while the table has no rows.
+
+### Change options
+
+`SET (option = value, …)` sets a table's options, such as `publish` and `retention`. A file written from then on follows
+them. `RESET (option, …)` takes an option away, and the table has its default again.
+
+**When to use it:** a table that now needs to reach other tools, or to keep its past for longer.
+
+<Ways
+  sql={`-- Members are published to Delta, with a month of past kept
+    ALTER TABLE members SET (publish = delta, retention = '30 days');`}
+  after={`SHOW CREATE TABLE members`}
+/>
+
+```text
++--------------------------------------------------+
+| definition                                       |
++--------------------------------------------------+
+| CREATE TABLE members (                           |
+|   id bigint,                                     |
+|   name text NOT NULL,                            |
+|   plan text DEFAULT 'free',                      |
+|   age integer,                                   |
+|   city text,                                     |
+|   team_id bigint,                                |
+|   PRIMARY KEY (id)                               |
+| )                                                |
+| WITH (publish = (delta), retention = '30 days'); |
++--------------------------------------------------+
+```
+
+### Hand a table to Iceberg
+
+`SET USING iceberg` keeps the table's versions in Iceberg's form, from then on, as a table made with `USING iceberg`
+does. A table with a `PRIMARY KEY` or a `CHECK` is refused (`0A000`), and the change doesn't turn back yet.
+
+**When to use it:** a table that other engines read through Iceberg, and that has no key or rule to keep.
+
+<Ways
+  ours
+  sql={`-- Scores are kept in Iceberg's form from now on
+    ALTER TABLE scores SET USING iceberg;`}
+  after={`SHOW CREATE TABLE scores`}
+/>
+
+```text
++-----------------------+
+| definition            |
++-----------------------+
+| CREATE TABLE scores ( |
+|   id bigint,          |
+|   points integer      |
+| )                     |
+| USING iceberg;        |
++-----------------------+
+```
+
+## Names and owners
+
+### Rename a table
+
+`RENAME TO` changes the table's name in place. No file is rewritten, and the rows stay the table's. A view that reads
+the table follows it to the new name, and so do its grants. `WITH (binding = 'name')` keeps a view on the old name, and
+`WITH (binding = 'object')` moves it.
+
+**When to use it:** the table's name no longer says what it holds.
+
+<Ways
+  sql={`-- The members are the people of the club
+    ALTER TABLE members RENAME TO people;`}
+  after={`SELECT *
+    FROM people
+    ORDER BY id`}
+/>
+
+```text
++----+------+------+-----+------+---------+
+| id | name | plan | age | city | team_id |
++----+------+------+-----+------+---------+
+| 1  | ann  | free | 31  | Oslo | 1       |
+| 2  | bo   | free | 45  | Lima | 2       |
+| 3  | cy   | free | 28  | Oslo | 1       |
+| 4  | di   | free | 52  | Rome |         |
++----+------+------+-----+------+---------+
+```
+
+### Swap two tables
+
+`SWAP WITH` exchanges the names of two tables in one commit. The two must have the same columns and rules, and differ
+only in their rows. Their files, row ids and past go with the names. Their comments, indexes, grants and views stay
+with the names.
+
+**When to use it:** a new version of a table has been built next to the live one, and is ready to go live.
+
+<Ways
+  sql={`-- The next scores become the live ones
+    ALTER TABLE scores SWAP WITH scores_next;`}
+  after={`SELECT *
+    FROM scores
+    ORDER BY id`}
+/>
+
+```text
++----+--------+
+| id | points |
++----+--------+
+| 1  | 12     |
+| 2  | 30     |
+| 4  | 9      |
++----+--------+
+```
+
+### Give an owner
+
+`OWNER TO` is accepted, because a dump from another database writes it. Pondra keeps no owners, so the statement
+changes nothing, and a notice says so. What a role may do is what `GRANT` gave it.
+
+**When to use it:** running a dump or a migration that already has `OWNER TO` lines in it.
+
+<Ways
+  sql={`-- A dump's owner line: a notice, and no change
+    ALTER TABLE members OWNER TO analyst;`}
+/>
+
+```text
++----+------+------+-----+------+---------+
+| id | name | plan | age | city | team_id |
++----+------+------+-----+------+---------+
+| 1  | ann  | free | 31  | Oslo | 1       |
+| 2  | bo   | free | 45  | Lima | 2       |
+| 3  | cy   | free | 28  | Oslo | 1       |
+| 4  | di   | free | 52  | Rome |         |
++----+------+------+-----+------+---------+
+```
+
+## Several changes
+
+### Several actions in one statement
+
+A statement can hold several actions. Column actions are all done, or none is, in one commit. A statement with a
+constraint or `SET NOT NULL` runs its actions one after another, and those before a refused one stay.
+
+**When to use it:** a change that only makes sense as a whole, such as a new column that replaces an old one.
+
+<Ways
+  sql={`-- Email replaces the plan, in one commit
+    ALTER TABLE members
+      ADD COLUMN email VARCHAR,
+      DROP COLUMN plan;`}
+/>
+
+```text
++----+------+-----+------+---------+-------+
+| id | name | age | city | team_id | email |
++----+------+-----+------+---------+-------+
+| 1  | ann  | 31  | Oslo | 1       |       |
+| 2  | bo   | 45  | Lima | 2       |       |
+| 3  | cy   | 28  | Oslo | 1       |       |
+| 4  | di   | 52  | Rome |         |       |
++----+------+-----+------+---------+-------+
+```
+
+## Whole jobs
+
+Two real tasks that need several actions together.
+
+### Add a column that every row fills
+
+A column that new rows fill in one way and old rows another. The old rows get the default when the column is added,
+and the new ones get the new default:
+
+```sql
+-- Start over, so the example runs again
+DROP TABLE IF EXISTS staff PURGE;
+
+-- Two people, with a name each
+CREATE TABLE staff (id BIGINT PRIMARY KEY, name VARCHAR NOT NULL);
+
+INSERT INTO staff VALUES (1, 'ann'), (2, 'bo');
+
+-- Every row gets a junior grade, so the column can require one
+ALTER TABLE staff ADD COLUMN grade VARCHAR NOT NULL DEFAULT 'junior';
+
+-- Rows from now on start as middle
+ALTER TABLE staff ALTER COLUMN grade SET DEFAULT 'middle';
+
+INSERT INTO staff (id, name) VALUES (3, 'cy');
+
+-- The grades
+SELECT id, name, grade FROM staff ORDER BY id;
+```
+
+```text
++----+------+--------+
+| id | name | grade  |
++----+------+--------+
+| 1  | ann  | junior |
+| 2  | bo   | junior |
+| 3  | cy   | middle |
++----+------+--------+
+```
+
+### Rename a table and its column
+
+A table whose name and column name both changed, in one transaction, so no reader sees one without the other:
+
+```sql
+-- Start over, so the example runs again
+DROP TABLE IF EXISTS crew PURGE;
+
+-- And the table under its new name, if an earlier run left it
+DROP TABLE IF EXISTS crew_list PURGE;
+
+-- A crew table, with a name column
+CREATE TABLE crew (id BIGINT, name VARCHAR);
+
+INSERT INTO crew VALUES (1, 'ann'), (2, 'bo');
+
+-- The column and the table get clearer names together
+BEGIN;
+
+-- The column first
+ALTER TABLE crew RENAME COLUMN name TO full_name;
+
+-- Then the table
+ALTER TABLE crew RENAME TO crew_list;
+
+-- Both changes land together, or neither does
+COMMIT;
+
+-- The renamed table
+SELECT id, full_name FROM crew_list ORDER BY id;
+```
+
+```text
+ALTER TABLE ran at once: DDL isn't part of a transaction here, and ROLLBACK won't undo it. So did the ALTER TABLE of crew before it in this transaction
++----+-----------+
+| id | full_name |
++----+-----------+
+| 1  | ann       |
+| 2  | bo        |
++----+-----------+
+```
+
+## What it answers
+
+Over HTTP, an `ALTER TABLE` answers with the table's name and the formats it publishes to:
+
+```text
+{"table":"members","publish":[]}
+```
+
+## Good to know
+
+- A change that writes every row again is one commit. `ADD COLUMN` with a `DEFAULT`, a type change that doesn't widen,
+  and `ADD PRIMARY KEY` do it. A write to the table meanwhile refuses the `ALTER` (`40001`): run it again.
+- `ADD COLUMN … NOT NULL` with no `DEFAULT` is refused (`23502`) while the table has rows, and so is `SET NOT NULL` while
+  a row has `NULL`.
+- A column that a view names can't be dropped (`2BP01`), and its type can't change (`0A000`), until the view is dropped
+  or changed. A view that doesn't name the column doesn't stop it.
+- A keyed table's `PARTITION BY` can't change at all, and its `SEQUENCE BY` changes only while the table has no rows.
+- A key can't be dropped in place (`0A000`). [CREATE TABLE](/pondra/sql/create-table/#from-another-table-or-query) makes a table without one.
+
+## Related
+
+- [CREATE TABLE](/pondra/sql/create-table/): the columns, rules and options a table starts with.
+- [Table options](/pondra/sql/table-options/): every option and clause, with its values and its default.
+- [Tables guide](/pondra/guides/tables/#change-a-tables-columns): changing columns while rows keep arriving, with examples.
+- [SQL statements](/pondra/sql/statements/#tables): every `ALTER TABLE` form, with its refusals.

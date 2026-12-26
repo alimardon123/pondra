@@ -39,9 +39,14 @@ max_wal_senders = 4
 ```
 
 ```sql norun
+-- A role that may replicate
 CREATE ROLE dbz LOGIN REPLICATION PASSWORD '…';
+
+-- Let it read the schema's tables
 GRANT USAGE ON SCHEMA shop TO dbz;
 GRANT SELECT ON ALL TABLES IN SCHEMA shop TO dbz;
+
+-- Publish the two tables for Debezium
 CREATE PUBLICATION pondra_pub FOR TABLE shop.orders, shop.items;
 ```
 
@@ -53,9 +58,29 @@ Make each table with the source's columns and **its primary key**: a change even
 delete can't be applied to a table without one. The same `CREATE TABLE` text works on both sides.
 
 ```sql
+-- A schema for the two tables
 CREATE SCHEMA shop;
-CREATE TABLE shop.orders (id bigint PRIMARY KEY, customer text, amount numeric(12,2), paid boolean, placed timestamptz, note jsonb, ref uuid);
-CREATE TABLE shop.items (order_id bigint, line int, sku text, qty int, unit_price numeric(12,2), PRIMARY KEY (order_id, line));
+
+-- Orders, with the source's columns and key
+CREATE TABLE shop.orders (
+  id       bigint PRIMARY KEY,
+  customer text,
+  amount   numeric(12,2),
+  paid     boolean,
+  placed   timestamptz,
+  note     jsonb,
+  ref      uuid
+);
+
+-- Order lines, keyed by order and line number
+CREATE TABLE shop.items (
+  order_id   bigint,
+  line       int,
+  sku        text,
+  qty        int,
+  unit_price numeric(12,2),
+  PRIMARY KEY (order_id, line)
+);
 ```
 
 ## Debezium Server
@@ -138,7 +163,10 @@ SELECT count(*) FROM shop.orders;
 `tools/cdc_check.py` runs the whole path on one machine, with Postgres 16 and Debezium Server it is given:
 
 ```bash norun
-python3 tools/cdc_check.py --debezium ./debezium-server --pg-bin /usr/lib/postgresql/16/bin --bin pondra
+python3 tools/cdc_check.py \
+  --debezium ./debezium-server \
+  --pg-bin /usr/lib/postgresql/16/bin \
+  --bin pondra
 ```
 
 It prints `ok <phase>` for each phase (snapshot, stream, kill-debezium, kill-pondra, clean-restart, truncate, after-truncate), with

@@ -12,7 +12,7 @@
 //!
 //! Which of two rows that tie by `o` is a group's first is not settled in SQL: the one met first stays, as in a sort of one run.
 
-use crate::optimize::{any_exec, execs_up, PhysicalLooks};
+use crate::optimize::{any_exec, execs_up, values, PhysicalLooks};
 use crate::ordered_aggs::sorts_as_groups;
 use datafusion::arrow::array::{ArrayRef, BooleanArray, RecordBatch, UInt32Array};
 use datafusion::arrow::compute::{filter_record_batch, interleave_record_batch, take_record_batch};
@@ -108,10 +108,7 @@ impl First {
     }
 
     /// How many groups `rows` are in, by their columns' distinct values; None where one's aren't known.
-    fn groups(&self, rows: &Statistics) -> Option<usize> {
-        let of = |e: &Arc<dyn PhysicalExpr>| rows.column_statistics.get(e.downcast_ref::<Column>()?.index())?.distinct_count.get_value().copied();
-        self.by.iter().try_fold(1usize, |n, e| Some(n.saturating_mul(of(e)?.max(1))))
-    }
+    fn groups(&self, rows: &Statistics) -> Option<usize> { values(&self.by, rows) }
 
     /// The sort that puts each group's rows together, its first row first.
     fn sort(&self) -> Option<LexOrdering> { LexOrdering::new(self.by.iter().cloned().map(PhysicalSortExpr::new_default).chain(self.order.iter().cloned())) }

@@ -15,7 +15,16 @@ and is remembered exactly as its SQL would be. These are Python's frames; JavaSc
 Start with a table:
 
 ```sql
-CREATE TABLE orders (id BIGINT, user VARCHAR, item VARCHAR, qty INT, price DOUBLE, ts TIMESTAMP);
+-- Five orders, with the price and the time of each
+CREATE TABLE orders (
+  id    BIGINT,
+  user  VARCHAR,
+  item  VARCHAR,
+  qty   INT,
+  price DOUBLE,
+  ts    TIMESTAMP
+);
+
 INSERT INTO orders VALUES
   (1, 'ann', 'tea',    2, 3.5, '2026-09-01 09:00:00'),
   (2, 'bob', 'cake',   1, 4.5, '2026-09-01 10:30:00'),
@@ -30,8 +39,12 @@ new one:
 <Tabs syncKey="lang">
   <TabItem label="SQL">
     ```sql
+    -- Spend per user, on orders with more than one
     SELECT user, sum(qty * price) AS spent, count(*) AS n
-    FROM orders WHERE qty > 1 GROUP BY user ORDER BY spent DESC;
+    FROM orders
+    WHERE qty > 1
+    GROUP BY user
+    ORDER BY spent DESC;
     ```
   </TabItem>
   <TabItem label="Frames">
@@ -39,13 +52,20 @@ new one:
     import pondra
     from pondra import col
 
+    # Connect to the node on this machine
     db = pondra.connect("http://localhost:8080")
-    top = (db.table("orders")
-           .filter(col("qty") > 1)
-           .with_columns((col("qty") * col("price")).alias("total"))
-           .group_by("user")
-           .agg(col("total").sum().alias("spent"), pondra.len().alias("n"))
-           .sort("spent", descending=True))
+
+    # The biggest spenders, on orders with a quantity above 1
+    top = (
+        db.table("orders")
+        .filter(col("qty") > 1)
+        .with_columns((col("qty") * col("price")).alias("total"))
+        .group_by("user")
+        .agg(col("total").sum().alias("spent"), pondra.len().alias("n"))
+        .sort("spent", descending=True)
+    )
+
+    # Show the result as a pandas frame
     top.to_pandas()
     ```
   </TabItem>
@@ -53,11 +73,21 @@ new one:
     ```python
     from pondra.spark import SparkSession, functions as F
 
+    # Connect Spark to the node on this machine
     spark = SparkSession.builder.remote("pondra://localhost:8080").getOrCreate()
-    (spark.table("orders").where(F.col("qty") > 1)
-          .groupBy("user")
-          .agg(F.sum(F.col("qty") * F.col("price")).alias("spent"), F.count("*").alias("n"))
-          .orderBy(F.desc("spent")).show())
+
+    # The same totals, in Spark's words
+    (
+        spark.table("orders")
+        .where(F.col("qty") > 1)
+        .groupBy("user")
+        .agg(
+            F.sum(F.col("qty") * F.col("price")).alias("spent"),
+            F.count("*").alias("n"),
+        )
+        .orderBy(F.desc("spent"))
+        .show()
+    )
     ```
   </TabItem>
 </Tabs>
@@ -108,12 +138,16 @@ and `when` work as in Polars:
 ```python
 from pondra import lit, when
 
-db.table("orders").with_columns(
+# Labels, names in capitals, and a running total per user
+labels = db.table("orders").with_columns(
     size=when(col("qty") > 2).then(lit("big")).otherwise(lit("small")),
     name=col("user").str.to_uppercase(),
     day=col("ts").dt.date(),
     spent_so_far=(col("qty") * col("price")).cum_sum().over("user", order_by="ts"),
-).select("id", "name", "size", "day", "spent_so_far").sort("id").rows()
+)
+
+# Keep a few columns, in id order
+labels.select("id", "name", "size", "day", "spent_so_far").sort("id").rows()
 ```
 
 ```text
@@ -130,15 +164,22 @@ Joins take `on=` (or `left_on` and `right_on`) and `how` (`inner`, `left`, `righ
 `unique`, `limit`, `drop_nulls`, `fill_null`, `rename`, `cast` and `drop` are there too.
 
 ```sql
+-- Each user's city
 CREATE TABLE people (user VARCHAR, city VARCHAR);
+
 INSERT INTO people VALUES ('ann', 'Oslo'), ('bob', 'Lima');
 ```
 
 ```python
-by_city = (db.table("orders")
-           .join(db.table("people"), on="user", how="left")
-           .group_by("city").agg(col("qty").sum().alias("items"))
-           .sort("items", descending=True))
+# Each order joined to its user's city
+joined = db.table("orders").join(db.table("people"), on="user", how="left")
+
+# Items per city, biggest first
+by_city = (
+    joined.group_by("city")
+    .agg(col("qty").sum().alias("items"))
+    .sort("items", descending=True)
+)
 by_city.rows()
 ```
 
@@ -152,11 +193,18 @@ Any method takes SQL text in place of an expression, so a `CASE` or a date funct
 rewritten as calls:
 
 ```python
-(db.table("orders")
-   .filter("qty > 1 AND item LIKE 't%'")
-   .with_columns("qty * price AS total", size="CASE WHEN qty > 2 THEN 'big' ELSE 'small' END")
-   .group_by("item").agg("sum(total) AS revenue", "count(*) AS n")
-   .rows())
+# Filter, then add columns
+shaped = (
+    db.table("orders")
+    .filter("qty > 1 AND item LIKE 't%'")
+    .with_columns(
+        "qty * price AS total",
+        size="CASE WHEN qty > 2 THEN 'big' ELSE 'small' END",
+    )
+)
+
+# Group and aggregate
+shaped.group_by("item").agg("sum(total) AS revenue", "count(*) AS n").rows()
 ```
 
 `pondra.sql_expr("…")` makes an expression from a snippet to use in the calls above.
@@ -171,16 +219,28 @@ Python names. The rules and examples are on [SQL and Python together](/pondra/gu
 <Tabs syncKey="lang">
   <TabItem label="Frames">
     ```python
+    # A view, then a table from the same query, then rows appended to it
     recent = db.table("orders").filter(col("qty") > 1)
-    recent.to_view("recent_orders")                                   # CREATE OR REPLACE VIEW
-    recent.write_table("big_orders")                                  # CREATE TABLE … AS SELECT
+    recent.to_view("recent_orders")  # CREATE OR REPLACE VIEW
+    recent.write_table("big_orders")  # CREATE TABLE … AS SELECT
     db.table("orders").filter(col("qty") == 1).write_table("big_orders", mode="append")
-    db.sql("SELECT (SELECT count(*) FROM recent_orders) AS in_view, (SELECT count(*) FROM big_orders) AS in_table").rows()
+
+    # Count the rows in each
+    db.sql(
+        """
+        SELECT
+          (SELECT count(*) FROM recent_orders) AS in_view,
+          (SELECT count(*) FROM big_orders) AS in_table
+        """
+    ).rows()
     ```
   </TabItem>
   <TabItem label="SQL">
     ```sql
-    CREATE OR REPLACE VIEW recent_orders AS SELECT * FROM orders WHERE qty > 1;
+    CREATE OR REPLACE VIEW recent_orders AS
+SELECT *
+FROM orders
+WHERE qty > 1;
     ```
   </TabItem>
 </Tabs>
@@ -202,12 +262,18 @@ Values in `update` are expressions, so wrap a string in `lit`:
 
 ```python
 people = db.table("people")
+
+# Change one city, then merge the new cities in
 people.update({"city": lit("Bergen")}, where=col("user") == "ann")
 new = db.from_arrow([{"user": "cy", "city": "Rome"}, {"user": "bob", "city": "Lima"}])
-(people.merge(new, on="user")
-       .when_matched_update({"city": col("s.city")})
-       .when_not_matched_insert()
-       .run())
+(
+    people.merge(new, on="user")
+    .when_matched_update({"city": col("s.city")})
+    .when_not_matched_insert()
+    .run()
+)
+
+# Delete bob, then read the rest
 people.delete(where=col("user") == "bob")
 people.sort("user").rows()
 ```

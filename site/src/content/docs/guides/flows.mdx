@@ -15,7 +15,15 @@ silver and gold already have its rows, and a query never sees one stage ahead of
 ## Bronze, silver, gold
 
 ```sql
-CREATE TABLE orders (id BIGINT, region VARCHAR, buyer VARCHAR, amount BIGINT, status VARCHAR);
+-- Orders from two regions, with some bad rows
+CREATE TABLE orders (
+  id     BIGINT,
+  region VARCHAR,
+  buyer  VARCHAR,
+  amount BIGINT,
+  status VARCHAR
+);
+
 INSERT INTO orders VALUES
   (1, 'eu', 'ann', 30, 'paid'),
   (2, 'eu', 'bob', -5, 'paid'),
@@ -27,19 +35,30 @@ Silver keeps the real, paid orders, with two **checks**: one must hold and drops
 the other should hold and keeps the row and counts it.
 
 ```sql
+-- Orders that aren't tests, with two rules on each row
 CREATE MATERIALIZED VIEW silver (
   CONSTRAINT positive CHECK (amount > 0) ON VIOLATION DROP ROW,
   CONSTRAINT has_buyer EXPECT (buyer IS NOT NULL)
-) AS SELECT id, region, buyer, amount FROM orders WHERE status <> 'test';
+) AS
+  SELECT id, region, buyer, amount
+  FROM orders
+  WHERE status <> 'test';
 ```
 
 Gold adds silver up, and a third view rolls gold up by region:
 
 ```sql
+-- Totals per region and buyer
 CREATE MATERIALIZED VIEW gold AS
-  SELECT region, buyer, count(*) AS orders, sum(amount) AS total FROM silver GROUP BY region, buyer;
+  SELECT region, buyer, count(*) AS orders, sum(amount) AS total
+  FROM silver
+  GROUP BY region, buyer;
+
+-- Totals per region, built on gold
 CREATE MATERIALIZED VIEW by_region AS
-  SELECT region, sum(orders) AS orders, sum(total) AS total FROM gold GROUP BY region;
+  SELECT region, sum(orders) AS orders, sum(total) AS total
+  FROM gold
+  GROUP BY region;
 ```
 
 Each view was filled from the rows already there. Now a new order moves through all three in
@@ -80,7 +99,9 @@ A refused write is only the writer's: many clients' rows are committed together,
 `INSERT` that brought the bad row fails. `pondra.checks` shows each check and how many rows broke
 it, counted in the same commits as the rows, so the numbers are exact:
 
-<Ways sql={`SELECT object, rule, on_violation, failed_rows FROM pondra.checks ORDER BY rule`} />
+<Ways sql={`SELECT object, rule, on_violation, failed_rows
+FROM pondra.checks
+ORDER BY rule`} />
 
 ```text
 object  rule         on_violation  failed_rows
@@ -92,7 +113,10 @@ The rows a `DROP ROW` check left out are kept in `pondra.rejects`, each with the
 the row as JSON, the write that brought it and when, for the view's retention: a dropped row can
 be looked at, fixed and written again.
 
-<Ways sql={`SELECT rule, row, run FROM pondra.rejects WHERE object = 'silver' ORDER BY time`} />
+<Ways sql={`SELECT rule, row, run
+FROM pondra.rejects
+WHERE object = 'silver'
+ORDER BY time`} />
 
 ```text
 rule      row                                               run
@@ -100,12 +124,16 @@ positive  {"id":2,"region":"eu","buyer":"bob","amount":-5}  fill:8947137c-9a85-4
 ```
 
 ```sql
-CREATE MATERIALIZED VIEW strict (CONSTRAINT small CHECK (amount < 1000)) AS SELECT id, amount FROM orders;
+-- A check that refuses amounts of 1000 or more
+CREATE MATERIALIZED VIEW strict (CONSTRAINT small CHECK (amount < 1000)) AS
+  SELECT id, amount
+  FROM orders;
 ```
 
 ```sql norun
 INSERT INTO orders VALUES (6, 'eu', 'ann', 5000, 'paid');
--- ERROR 23514: new row for relation "strict" violates check constraint "small": CHECK (amount < 1000)
+-- ERROR 23514: new row for relation "strict" violates check constraint "small":
+--   CHECK (amount < 1000)
 ```
 
 Checks go on row-by-row views, not on a view with `GROUP BY`: a grouped view's table keeps
@@ -152,8 +180,16 @@ as they are read, so `UPDATE` and `DELETE` on it are refused (`0A000`). A view t
 left half counted.
 
 ```sql
-CREATE MATERIALIZED VIEW eu_orders AS SELECT id, buyer, amount FROM orders WHERE region = 'eu';
+-- A view of the eu orders
+CREATE MATERIALIZED VIEW eu_orders AS
+  SELECT id, buyer, amount
+  FROM orders
+  WHERE region = 'eu';
+
+-- Detach it: it stops following orders
 ALTER MATERIALIZED VIEW eu_orders DETACH;
+
+-- A new eu order, after the detach
 INSERT INTO orders VALUES (7, 'eu', 'dee', 40, 'paid');
 ```
 
@@ -176,12 +212,21 @@ row before it comes back if there is one. `delete_when` names a column (or a con
 key when its newest row holds it, as a change log's delete does; that column isn't kept.
 
 ```sql
+-- Clicks, each with a time
 CREATE TABLE clicks (u VARCHAR, page VARCHAR, ts BIGINT);
+
+-- The latest click per user, by ts
 CREATE MATERIALIZED VIEW last_click (PRIMARY KEY (u)) WITH (sequence_by = ts) AS
-  SELECT u, page, ts FROM clicks;
+  SELECT u, page, ts
+  FROM clicks;
+
 INSERT INTO clicks VALUES ('ann', 'home', 10), ('ann', 'cart', 20), ('bo', 'home', 5);
-INSERT INTO clicks VALUES ('ann', 'late', 15);      -- older than 'cart': ann stays at 'cart'
-SELECT * FROM last_click ORDER BY u;                -- ann cart 20, bo home 5
+
+-- An older click than 'cart': ann stays at 'cart'
+INSERT INTO clicks VALUES ('ann', 'late', 15);
+
+-- Ann at cart, 20; bo at home, 5
+SELECT * FROM last_click ORDER BY u;
 ```
 
 Any query works, joins included. Over one table, rows only added keep the newest rows from the
@@ -198,14 +243,37 @@ still lands in its place, and a version `delete_when` holds for ends its key's h
 being shown.
 
 ```sql
-CREATE TABLE customer_changes (id BIGINT, name VARCHAR, city VARCHAR, op VARCHAR, at BIGINT);
-INSERT INTO customer_changes VALUES (1, 'ann', 'paris', 'U', 1), (1, 'ann', 'rome', 'U', 3), (2, 'bob', 'nyc', 'U', 1);
-CREATE MATERIALIZED VIEW customers (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''')
-  AS SELECT id, name, city, op, at FROM customer_changes;
-INSERT INTO customer_changes VALUES (1, 'ann', 'oslo', 'U', 2), (2, 'bob', NULL, 'D', 5);
+-- Changes to customers, with the time of each
+CREATE TABLE customer_changes (
+  id   BIGINT,
+  name VARCHAR,
+  city VARCHAR,
+  op   VARCHAR,
+  at   BIGINT
+);
+
+INSERT INTO customer_changes VALUES
+  (1, 'ann', 'paris', 'U', 1),
+  (1, 'ann', 'rome', 'U', 3),
+  (2, 'bob', 'nyc', 'U', 1);
+
+-- Each customer's versions, with their time spans
+CREATE MATERIALIZED VIEW customers (PRIMARY KEY (id)) WITH (
+  scd = 2,
+  sequence_by = at,
+  delete_when = 'op = ''D'''
+) AS
+  SELECT id, name, city, op, at
+  FROM customer_changes;
+
+INSERT INTO customer_changes VALUES
+  (1, 'ann', 'oslo', 'U', 2),
+  (2, 'bob', NULL, 'D', 5);
 ```
 
-<Ways sql={`SELECT id, city, __start_at, __end_at FROM customers ORDER BY id, __start_at`} />
+<Ways sql={`SELECT id, city, __start_at, __end_at
+FROM customers
+ORDER BY id, __start_at`} />
 
 ```text
 id  city   __start_at  __end_at
@@ -229,14 +297,32 @@ to another column updates the current version in place. Its versions are stored,
 view can follow it. `scd = 0` keeps each key's first row instead, until the key leaves.
 
 ```sql
+-- Members, with two rows
 CREATE TABLE members (id BIGINT, name VARCHAR, city VARCHAR);
-INSERT INTO members VALUES (1, 'ann', 'paris'), (2, 'bob', 'nyc');
-CREATE MATERIALIZED VIEW member_moves (PRIMARY KEY (id)) WITH (scd = 2, track = (city))
-  AS SELECT id, name, city FROM members;
-UPDATE members SET city = 'oslo' WHERE id = 1;      -- ann's paris ends, oslo begins
-UPDATE members SET name = 'bobby' WHERE id = 2;     -- not tracked: bob's version changes in place
-DELETE FROM members WHERE id = 1;                   -- ann's oslo ends
-SELECT id, name, city, __end_at IS NULL AS current FROM member_moves ORDER BY id, __start_at;
+
+INSERT INTO members VALUES
+  (1, 'ann', 'paris'),
+  (2, 'bob', 'nyc');
+
+-- Track city changes: a new row for each move
+CREATE MATERIALIZED VIEW member_moves (PRIMARY KEY (id))
+WITH (scd = 2, track = (city)) AS
+  SELECT id, name, city
+  FROM members;
+
+-- ann's paris version ends, oslo begins
+UPDATE members SET city = 'oslo' WHERE id = 1;
+
+-- Not tracked: bob's version changes in place
+UPDATE members SET name = 'bobby' WHERE id = 2;
+
+-- ann's oslo version ends
+DELETE FROM members WHERE id = 1;
+
+-- Each version, and whether it is the current one
+SELECT id, name, city, __end_at IS NULL AS current
+FROM member_moves
+ORDER BY id, __start_at;
 -- 1 ann paris false, 1 ann oslo false, 2 bobby nyc true
 ```
 
@@ -249,16 +335,38 @@ left for you to build. A history view builds it in one statement. Leave out the 
 order the versions by the log's own sequence, and end a key at its delete:
 
 ```sql
-CREATE TABLE lb_accounts_history (id BIGINT, plan VARCHAR, _pg_change_type VARCHAR, _sort_by BIGINT);
-INSERT INTO lb_accounts_history VALUES (1, 'basic', 'insert', 1), (2, 'basic', 'insert', 1),
-  (1, 'basic', 'update_preimage', 2), (1, 'pro', 'update_postimage', 2), (2, 'basic', 'delete', 3);
-CREATE MATERIALIZED VIEW accounts (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = _sort_by, delete_when = '_pg_change_type = ''delete''')
-  AS SELECT id, plan, _pg_change_type, _sort_by FROM lb_accounts_history WHERE _pg_change_type <> 'update_preimage';
+-- A history of account changes, with the change type of each row
+CREATE TABLE lb_accounts_history (
+  id              BIGINT,
+  plan            VARCHAR,
+  _pg_change_type VARCHAR,
+  _sort_by        BIGINT
+);
+
+INSERT INTO lb_accounts_history VALUES
+  (1, 'basic', 'insert', 1),
+  (2, 'basic', 'insert', 1),
+  (1, 'basic', 'update_preimage', 2),
+  (1, 'pro', 'update_postimage', 2),
+  (2, 'basic', 'delete', 3);
+
+-- Accounts as versions: an update's pre-image is left out
+CREATE MATERIALIZED VIEW accounts (PRIMARY KEY (id))
+WITH (
+  scd = 2,
+  sequence_by = _sort_by,
+  delete_when = '_pg_change_type = ''delete'''
+) AS
+  SELECT id, plan, _pg_change_type, _sort_by
+  FROM lb_accounts_history
+  WHERE _pg_change_type <> 'update_preimage';
 ```
 
 The log holds five rows, and one account is there now:
 
-<Ways sql={`SELECT id, plan FROM accounts WHERE __end_at IS NULL`} />
+<Ways sql={`SELECT id, plan
+FROM accounts
+WHERE __end_at IS NULL`} />
 
 ```text
 id  plan
@@ -276,18 +384,59 @@ loyalty tier from a third system. You want one history of the customer: a new ve
 source changes a value. A history view reads one source, so make one for each:
 
 ```sql
-CREATE TABLE crm (customer_id BIGINT, name VARCHAR, updated_at BIGINT);
-CREATE TABLE address_loads (customer_id BIGINT, city VARCHAR, loaded_at BIGINT);
-CREATE TABLE loyalty (customer_id BIGINT, tier VARCHAR, joined_at BIGINT);
-INSERT INTO crm VALUES (1, 'ann', 1), (2, 'bob', 1), (1, 'ann lee', 4);
-INSERT INTO address_loads VALUES (1, 'paris', 1), (2, 'nyc', 1), (1, 'paris', 2), (2, 'nyc', 2), (1, 'rome', 3), (2, 'nyc', 3);
+-- A CRM table, with the time of each update
+CREATE TABLE crm (
+  customer_id BIGINT,
+  name        VARCHAR,
+  updated_at  BIGINT
+);
+
+INSERT INTO crm VALUES
+  (1, 'ann', 1),
+  (2, 'bob', 1),
+  (1, 'ann lee', 4);
+
+-- Address loads, with the time of each load
+CREATE TABLE address_loads (
+  customer_id BIGINT,
+  city        VARCHAR,
+  loaded_at   BIGINT
+);
+
+INSERT INTO address_loads VALUES
+  (1, 'paris', 1),
+  (2, 'nyc', 1),
+  (1, 'paris', 2),
+  (2, 'nyc', 2),
+  (1, 'rome', 3),
+  (2, 'nyc', 3);
+
+-- Loyalty tiers, with the time they were joined
+CREATE TABLE loyalty (
+  customer_id BIGINT,
+  tier        VARCHAR,
+  joined_at   BIGINT
+);
+
 INSERT INTO loyalty VALUES (2, 'gold', 2);
-CREATE MATERIALIZED VIEW crm_history (PRIMARY KEY (customer_id)) WITH (scd = 2, sequence_by = updated_at)
-  AS SELECT customer_id, name, updated_at FROM crm;
-CREATE MATERIALIZED VIEW address_history (PRIMARY KEY (customer_id)) WITH (scd = 2, sequence_by = loaded_at)
-  AS SELECT customer_id, city, loaded_at FROM address_loads;
-CREATE MATERIALIZED VIEW loyalty_history (PRIMARY KEY (customer_id)) WITH (scd = 2, sequence_by = joined_at)
-  AS SELECT customer_id, tier, joined_at FROM loyalty;
+
+-- A history of the CRM rows, keyed by customer
+CREATE MATERIALIZED VIEW crm_history (PRIMARY KEY (customer_id))
+WITH (scd = 2, sequence_by = updated_at) AS
+  SELECT customer_id, name, updated_at
+  FROM crm;
+
+-- A history of the address loads
+CREATE MATERIALIZED VIEW address_history (PRIMARY KEY (customer_id))
+WITH (scd = 2, sequence_by = loaded_at) AS
+  SELECT customer_id, city, loaded_at
+  FROM address_loads;
+
+-- A history of the loyalty tiers
+CREATE MATERIALIZED VIEW loyalty_history (PRIMARY KEY (customer_id))
+WITH (scd = 2, sequence_by = joined_at) AS
+  SELECT customer_id, tier, joined_at
+  FROM loyalty;
 ```
 
 Then one view puts their versions together:
@@ -300,26 +449,37 @@ Then one view puts their versions together:
 4. End each version where the next one starts.
 
 ```sql
+-- Every change to a customer, with the time span it held
 CREATE VIEW customer_history AS
 WITH versions AS (
-  SELECT customer_id, __start_at, name, NULL AS city, NULL AS tier FROM crm_history
+  SELECT customer_id, __start_at, name, NULL AS city, NULL AS tier
+  FROM crm_history
   UNION ALL SELECT customer_id, __start_at, NULL, city, NULL FROM address_history
-  UNION ALL SELECT customer_id, __start_at, NULL, NULL, tier FROM loyalty_history),
+  UNION ALL SELECT customer_id, __start_at, NULL, NULL, tier FROM loyalty_history
+),
 carried AS (
   SELECT DISTINCT customer_id, __start_at,
     last_value(name) IGNORE NULLS OVER w AS name,
     last_value(city) IGNORE NULLS OVER w AS city,
     last_value(tier) IGNORE NULLS OVER w AS tier
-  FROM versions WINDOW w AS (PARTITION BY customer_id ORDER BY __start_at)),
+  FROM versions
+  WINDOW w AS (PARTITION BY customer_id ORDER BY __start_at)
+),
 marked AS (
-  SELECT *, (name, city, tier) IS DISTINCT FROM lag((name, city, tier)) OVER w AS changed
-  FROM carried WINDOW w AS (PARTITION BY customer_id ORDER BY __start_at))
+  SELECT *,
+    (name, city, tier) IS DISTINCT FROM lag((name, city, tier)) OVER w AS changed
+  FROM carried
+  WINDOW w AS (PARTITION BY customer_id ORDER BY __start_at)
+)
 SELECT customer_id, __start_at, lead(__start_at) OVER w AS __end_at, name, city, tier
-FROM marked WHERE changed
+FROM marked
+WHERE changed
 WINDOW w AS (PARTITION BY customer_id ORDER BY __start_at);
 ```
 
-<Ways sql={`SELECT * FROM customer_history ORDER BY customer_id, __start_at`} />
+<Ways sql={`SELECT *
+FROM customer_history
+ORDER BY customer_id, __start_at`} />
 
 ```text
 customer_id  __start_at  __end_at  name     city   tier
@@ -333,7 +493,10 @@ customer_id  __start_at  __end_at  name     city   tier
 Ten source rows give five versions. The customer as they were on a given day is the version that
 was open then:
 
-<Ways sql={`SELECT customer_id, name, city, tier FROM customer_history WHERE 2 >= __start_at AND (2 < __end_at OR __end_at IS NULL) ORDER BY customer_id`} />
+<Ways sql={`SELECT customer_id, name, city, tier
+FROM customer_history
+WHERE 2 >= __start_at AND (2 < __end_at OR __end_at IS NULL)
+ORDER BY customer_id`} />
 
 ```text
 customer_id  name  city   tier
@@ -347,7 +510,9 @@ customer_id  name  city   tier
 and its checks. The console's details panel draws each table's and view's flow, from
 its tables to what follows it.
 
-<Ways sql={`SELECT name, follows, kind, checks FROM pondra.flows ORDER BY name`} />
+<Ways sql={`SELECT name, follows, kind, checks
+FROM pondra.flows
+ORDER BY name`} />
 
 ```text
 name             follows              kind       checks
@@ -367,7 +532,9 @@ strict           orders               rows       1
 Its `how` says each step of a view's query, top down, with how it takes a change and what each changed
 row costs it. Gold adds each change up:
 
-<Ways sql={`SELECT unnest(how) AS step FROM pondra.flows WHERE name = 'gold'`} />
+<Ways sql={`SELECT unnest(how) AS step
+FROM pondra.flows
+WHERE name = 'gold'`} />
 
 ```text
 step
