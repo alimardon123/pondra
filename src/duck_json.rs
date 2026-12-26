@@ -42,8 +42,7 @@ pub fn register(ctx: &SessionContext) {
         make("json_object", any(), "json", object_of),
         make("jsonb_object", Signature::one_of(vec![TypeSignature::Any(1), TypeSignature::Any(2)], Volatility::Immutable), "jsonb", jsonb_object_of),
         make("json_array", any(), "json", array_of),
-        make("json_quote", one(), "json", quote_of),
-        make("array_to_json", one(), "json", quote_of),
+        quote(),
         marked("json_merge_patch", any(), utf8, Some("json"), |a, _| fold(a, patch)),
         marked("json_deep_merge", any(), utf8, Some("json"), |a, _| fold(a, deep)),
         marked("json_normalize", one(), utf8, Some("json"), |a, _| each_doc(a, |s| Ok(text(&sorted(read(s)?))))),
@@ -131,7 +130,8 @@ fn each(a: &ArrayRef, f: impl Fn(usize) -> Result<Value>) -> Result<Vec<Value>> 
 
 /// A list column's rows as arrays of their values.
 fn lists<O: OffsetSizeTrait>(l: &GenericListArray<O>) -> Result<Vec<Value>> {
-    let items = column(l.values(), false)?;
+    let json = matches!(l.data_type(), DataType::List(f) | DataType::LargeList(f) if is_json_field(f));
+    let items = column(l.values(), json)?;
     let at = l.value_offsets();
     Ok((0..l.len()).map(|i| if l.is_null(i) { Value::Null } else { Value::Array(items[at[i].as_usize()..at[i + 1].as_usize()].to_vec()) }).collect())
 }
@@ -359,7 +359,9 @@ fn array_of(a: &[Arg], n: usize) -> Result<ArrayRef> {
     Ok(texts_out((0..n).map(|i| Some(text(&Value::Array(cols.iter().map(|c| c[i].clone()).collect())))).collect::<Vec<_>>()))
 }
 
-/// `json_quote(x)` and `array_to_json(l)`: the value as JSON text, NULL for a NULL.
+/// `json_quote(x)`: the value as JSON text, NULL for a NULL.
+pub(crate) fn quote() -> ScalarUDF { make("json_quote", Signature::any(1, Volatility::Immutable), "json", quote_of) }
+
 fn quote_of(a: &[Arg], _: usize) -> Result<ArrayRef> {
     let values = column(&a[0].values, a[0].json)?;
     Ok(texts_out(values.iter().map(|v| (!v.is_null()).then(|| text(v)))))
@@ -737,6 +739,9 @@ struct Group {
     object: bool,
     signature: Signature,
 }
+
+/// Whether `f` is `json_group_array` or `json_group_object`.
+pub(crate) fn groups(f: &AggregateUDF) -> bool { f.inner().is::<Group>() }
 
 impl AggregateUDFImpl for Group {
     fn name(&self) -> &str { if self.object { "json_group_object" } else { "json_group_array" } }

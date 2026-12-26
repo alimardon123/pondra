@@ -375,6 +375,7 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
         Arc::new(crate::ordered_aggs::OverLists), // (a DISTINCT list that says no order, from its least to its greatest; an item of a list)
         Arc::new(crate::distinct::Distincts), // (an aggregate that doesn't heed DISTINCT gets each row once, in order)
         Arc::new(crate::divide::Quotients), // (just before: what reads a quotient is typed from its type)
+        Arc::new(crate::pg_json_make::AsText), // (after the rules that read a cast's target, and before the rules that add one, whose own casts keep a JSON value's mark: Mixed, and type coercion)
         Arc::new(crate::mixed::Mixed), // (after Quotients, whose types a CASE's or a UNION's values may have, and before what goes by an outer row's types)
         Arc::new(crate::correlated::Correlated), // (after OneRow, and after the rules that read a step's marks: a subquery that reads the outer row, one DataFusion makes no join of)
         Arc::new(SetMembers), // (last: type coercion then finds a grouping set's members typed)

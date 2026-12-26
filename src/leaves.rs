@@ -232,6 +232,9 @@ pub(crate) fn spelled(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     }))
 }
 
+/// The function that a cast to a list, a struct or a map reads its value through.
+pub(crate) const NAME: &str = "pondra_leaves";
+
 /// `pondra_leaves(x, NULL::t)`, and `pondra_try_leaves(x, NULL::t)` under a TRY_CAST: `parts` of x on its way to t, or the
 /// list that a text is (`read` puts it under the cast to t); then each of `SPELLINGS`' two, as `pondra_interval_text(x)`:
 /// x's texts as Arrow's cast is to read them, a date's as days (`spelled` puts it under the cast).
@@ -247,7 +250,7 @@ static LEAVES: LazyLock<Vec<[Arc<ScalarUDF>; 2]>> = LazyLock::new(|| {
         let gives: fn(&[DataType]) -> DataType = if s.days.is_some() { |_| DataType::Date32 } else { |t| t[0].clone() };
         [false, true].map(|lenient| Arc::new(function(s.names[usize::from(lenient)], Signature::any(1, Volatility::Immutable), gives, move |a: &[ArrayRef], _| s.texts(&a[0], lenient))))
     };
-    std::iter::once([made("pondra_leaves", false), made("pondra_try_leaves", true)]).chain(SPELLINGS.iter().map(texts)).collect()
+    std::iter::once([made(NAME, false), made("pondra_try_leaves", true)]).chain(SPELLINGS.iter().map(texts)).collect()
 });
 
 pub fn register(ctx: &SessionContext) {

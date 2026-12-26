@@ -1,0 +1,193 @@
+statement ok
+CREATE TABLE ji_docs (id INT, g INT, doc JSONB, j JSON, t TEXT)
+
+statement ok
+INSERT INTO ji_docs VALUES (1, 1, '{"a": 1.50}', '{"z":  1}', 'x'), (2, 1, '{"a": 2}', '[]', 'y'), (3, 2, '[1, 2]', 'null', 'z')
+
+query T
+SELECT array_to_json(array_agg(row_to_json(q)))::text AS v FROM (SELECT id, t FROM ji_docs ORDER BY id) q
+----
+[{"id":1,"t":"x"},{"id":2,"t":"y"},{"id":3,"t":"z"}]
+
+query T
+SELECT to_json(array_agg(doc ORDER BY id))::text AS v FROM ji_docs
+----
+[{"a": 1.50},{"a": 2},[1, 2]]
+
+query T
+SELECT to_jsonb(array_agg(j ORDER BY id))::text AS v FROM ji_docs
+----
+[{"z": 1}, [], null]
+
+query T
+SELECT to_json(array_agg(doc::text ORDER BY id))::text AS v FROM ji_docs
+----
+["{\"a\": 1.50}","{\"a\": 2}","[1, 2]"]
+
+query T
+SELECT to_json(array_agg(t ORDER BY id))::text AS v FROM ji_docs
+----
+["x","y","z"]
+
+query T
+SELECT json_build_object('items', array_agg(json_build_object('id', id, 'doc', doc) ORDER BY id))::text AS v FROM ji_docs
+----
+{"items" : [{"id" : 1, "doc" : {"a": 1.50}},{"id" : 2, "doc" : {"a": 2}},{"id" : 3, "doc" : [1, 2]}]}
+
+query T
+SELECT row_to_json(q)::text AS v FROM (SELECT g, array_agg(doc ORDER BY id) AS items FROM ji_docs GROUP BY g ORDER BY g) q
+----
+{"g":1,"items":[{"a": 1.50},{"a": 2}]}
+{"g":2,"items":[[1, 2]]}
+
+query T
+SELECT to_json(ARRAY(SELECT doc FROM ji_docs ORDER BY id))::text AS v
+----
+[{"a": 1.50},{"a": 2},[1, 2]]
+
+query T
+SELECT array_to_json(ARRAY(SELECT row_to_json(q) FROM (SELECT id, doc FROM ji_docs ORDER BY id) q))::text AS v
+----
+[{"id":1,"doc":{"a": 1.50}},{"id":2,"doc":{"a": 2}},{"id":3,"doc":[1, 2]}]
+
+query T
+SELECT to_json(ARRAY[to_json(id), doc::json])::text AS v FROM ji_docs ORDER BY id
+----
+[1,{"a": 1.50}]
+[2,{"a": 2}]
+[3,[1, 2]]
+
+query T
+SELECT jsonb_build_array(ARRAY[doc], t)::text AS v FROM ji_docs ORDER BY id
+----
+[[{"a": 1.50}], "x"]
+[[{"a": 2}], "y"]
+[[[1, 2]], "z"]
+
+query T
+SELECT to_json(x)::text AS v FROM (SELECT unnest(array_agg(doc ORDER BY id)) AS x FROM ji_docs) s
+----
+{"a": 1.50}
+{"a": 2}
+[1, 2]
+
+query T
+SELECT to_json((array_agg(doc ORDER BY id))[1])::text AS v FROM ji_docs
+----
+{"a": 1.50}
+
+query T
+SELECT to_json((array_agg(doc ORDER BY id))[2:3])::text AS v FROM ji_docs
+----
+[{"a": 2},[1, 2]]
+
+query T
+SELECT to_json(array_agg(doc ORDER BY id) || array_agg(doc ORDER BY id DESC))::text AS v FROM ji_docs WHERE id < 3
+----
+[{"a": 1.50},{"a": 2},{"a": 2},{"a": 1.50}]
+
+query T
+SELECT to_json(array_append(array_agg(doc ORDER BY id), '{"b": 1}'::jsonb))::text AS v FROM ji_docs
+----
+[{"a": 1.50},{"a": 2},[1, 2],{"b": 1}]
+
+query T
+SELECT to_json(ARRAY[doc, NULL, '{"k": "v"}'])::text AS v FROM ji_docs WHERE id = 1
+----
+[{"a": 1.50},null,{"k": "v"}]
+
+query T
+SELECT to_json(CASE WHEN id = 1 THEN ARRAY[doc] ELSE ARRAY[doc, doc] END)::text AS v FROM ji_docs ORDER BY id
+----
+[{"a": 1.50}]
+[{"a": 2},{"a": 2}]
+[[1, 2],[1, 2]]
+
+query T
+SELECT to_json(coalesce(NULLIF(ARRAY[doc], ARRAY['[1, 2]'::jsonb]), ARRAY['0'::jsonb]))::text AS v FROM ji_docs ORDER BY id
+----
+[{"a": 1.50}]
+[{"a": 2}]
+[0]
+
+query T
+WITH a AS (SELECT g, array_agg(doc ORDER BY id) AS items FROM ji_docs GROUP BY g), b AS (SELECT * FROM a WHERE g > 0) SELECT to_json(b.items)::text AS v FROM b JOIN (SELECT DISTINCT g FROM ji_docs) o ON o.g = b.g ORDER BY b.g LIMIT 5
+----
+[{"a": 1.50},{"a": 2}]
+[[1, 2]]
+
+query T
+SELECT to_json(items)::text AS v FROM (SELECT ARRAY[doc] AS items, id FROM ji_docs WHERE id = 1 UNION ALL SELECT ARRAY[doc, doc], id FROM ji_docs WHERE id = 2) u ORDER BY id
+----
+[{"a": 1.50}]
+[{"a": 2},{"a": 2}]
+
+query T
+SELECT to_json(items)::text AS v FROM (SELECT ARRAY[doc::text] AS items, id FROM ji_docs WHERE id = 1 UNION ALL SELECT ARRAY[t], id FROM ji_docs WHERE id = 2) u ORDER BY id
+----
+["{\"a\": 1.50}"]
+["y"]
+
+query T
+SELECT to_json(array_agg(doc) OVER (ORDER BY id))::text AS v FROM ji_docs ORDER BY id
+----
+[{"a": 1.50}]
+[{"a": 1.50},{"a": 2}]
+[{"a": 1.50},{"a": 2},[1, 2]]
+
+query T
+SELECT json_object_agg(id, ARRAY[doc] ORDER BY id)::text AS v FROM ji_docs
+----
+{ "1" : [{"a": 1.50}], "2" : [{"a": 2}], "3" : [[1, 2]] }
+
+query T
+SELECT replace(json_agg(ARRAY[id::text, t] ORDER BY id)::text, chr(10), '') AS v FROM ji_docs
+----
+[["1","x"],  ["2","y"],  ["3","z"]]
+
+query T
+SELECT to_json(ARRAY[ARRAY[doc], ARRAY[doc]])::text AS v FROM ji_docs ORDER BY id
+----
+[[{"a": 1.50}],[{"a": 1.50}]]
+[[{"a": 2}],[{"a": 2}]]
+[[[1, 2]],[[1, 2]]]
+
+statement ok
+CREATE VIEW ji_view AS SELECT g, array_agg(doc ORDER BY id) AS items FROM ji_docs GROUP BY g
+
+query T
+SELECT row_to_json(v)::text AS v FROM ji_view v ORDER BY g
+----
+{"g":1,"items":[{"a": 1.50},{"a": 2}]}
+{"g":2,"items":[[1, 2]]}
+
+# Two kinds of text beside each other in a CASE, a UNION or a COALESCE are JSON still, and an empty list or a NULL beside is no text.
+query T
+SELECT to_json(CASE WHEN id = 1 THEN ARRAY[doc] ELSE ARRAY[to_jsonb(id)] END)::text AS v FROM ji_docs ORDER BY id
+----
+[{"a": 1.50}]
+[2]
+[3]
+
+query T rowsort
+SELECT to_json(l)::text AS v FROM (SELECT ARRAY[doc] AS l FROM ji_docs WHERE id = 1 UNION ALL SELECT ARRAY[to_jsonb(id)] FROM ji_docs WHERE id = 2 UNION ALL SELECT NULL) s
+----
+NULL
+[2]
+[{"a": 1.50}]
+
+query TT
+SELECT to_json(coalesce(array_agg(doc ORDER BY id), '{}'))::text AS v, to_json(coalesce(array_agg(row_to_json(d) ORDER BY id) FILTER (WHERE id > 9), '{}'))::text AS none FROM ji_docs d
+----
+[{"a": 1.50},{"a": 2},[1, 2]] []
+
+query T
+SELECT to_json(coalesce(array_agg(t ORDER BY id), '{}'))::text AS v FROM ji_docs
+----
+["x","y","z"]
+
+statement ok
+DROP VIEW ji_view
+
+statement ok
+DROP TABLE ji_docs

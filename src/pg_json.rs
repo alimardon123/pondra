@@ -26,13 +26,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 /// The engine's session (`engine::session`) with Postgres's JSON in every session: its operators (`#>`, `#>>`,
-/// `@>`, `?|`, …) planned ahead of the engine's planners, functions-json's among them; a text cast's JSON mark taken off
-/// after type coercion (`pg_json_make::AsText`); and the functions they call.
+/// `@>`, `?|`, …) planned ahead of the engine's planners, functions-json's among them; the marks of the JSON inside a value
+/// found last of the analyzer's rules (`json_inside`); and the functions they call.
 pub fn planned(ctx: SessionContext) -> SessionContext {
     let mut state = SessionStateBuilder::new_from_existing(ctx.state());
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, planner());
     let ctx = SessionContext::new_with_state(state.build());
-    ctx.add_analyzer_rule(Arc::new(crate::pg_json_make::AsText));
+    ctx.add_analyzer_rule(Arc::new(crate::json_inside::Inside));
     register(&ctx);
     ctx
 }

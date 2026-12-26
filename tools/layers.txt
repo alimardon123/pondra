@@ -411,6 +411,7 @@ pg_functions engine
 pg_json engine
 pg_json_edit engine
 pg_json_make engine
+json_inside engine
 pg_json_sets engine
 headings engine
 beside_rows engine

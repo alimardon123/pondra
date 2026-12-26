@@ -42,6 +42,7 @@ pub fn register(ctx: &SessionContext) {
     let functions = vec![
         make("to_json", one(), "json", |a, n| per_row(n, |i, out| json_of_row(&a[0], i, out))),
         make("row_to_json", one(), "json", |a, n| per_row(n, |i, out| json_of_row(&a[0], i, out))),
+        make("array_to_json", one(), "json", |a, n| per_row(n, |i, out| json_of_row(&a[0], i, out))),
         make("to_jsonb", one(), "jsonb", |a, n| as_jsonb(per_row(n, |i, out| json_of_row(&a[0], i, out))?)),
         make("json_build_object", any(), "json", |a, n| pairs(a, n, " : ", ", ")),
         make("jsonb_build_object", any(), "jsonb", |a, n| as_jsonb(pairs(a, n, " : ", ", ")?)),
@@ -69,32 +70,44 @@ pub(crate) struct Arg {
 
 type Body = dyn Fn(&[Arg], usize) -> Result<ArrayRef> + Send + Sync;
 
-/// A function of this file's: any arguments, text out, its field marked `mark` ("json" or "jsonb"). `json` says which of
-/// a planned call's arguments are JSON (`told`).
+/// A function of this file's: any arguments, text out, its field marked `mark` ("json" or "jsonb"). `fields` are a planned
+/// call's arguments', which say what of them is JSON (`told`, `with_fields`): none before.
 struct Make {
     name: &'static str,
     signature: Signature,
     mark: &'static str,
     body: Arc<Body>,
-    json: Vec<bool>,
+    fields: Vec<FieldRef>,
 }
 
 pub(crate) fn make(name: &'static str, signature: Signature, mark: &'static str, body: impl Fn(&[Arg], usize) -> Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
-    ScalarUDF::new_from_impl(Make { name, signature, mark, body: Arc::new(body), json: Vec::new() })
+    ScalarUDF::new_from_impl(Make { name, signature, mark, body: Arc::new(body), fields: Vec::new() })
 }
 
 /// `call`, one of a function of this file's, that knows by itself which of its arguments are JSON. Their fields say it
 /// too, but a file's column that holds one value in every row is read as that value, a bare text with no field of its
 /// own: `to_json(doc)` quoted it as a string. So `Checked` asks this of every call, before a rule moves one into a scan.
 pub(crate) fn told(call: &ScalarFunctionExpr, schema: &Schema) -> Result<Option<Arc<dyn PhysicalExpr>>> {
-    let Some(make) = call.fun().inner().downcast_ref::<Make>().filter(|m| m.json.is_empty()) else { return Ok(None) };
-    let json = call.args().iter().map(|a| Ok(is_json_field(&*a.return_field(schema)?))).collect::<Result<Vec<_>>>()?;
-    if !json.contains(&true) {
+    if !makes(call.fun()) {
         return Ok(None);
     }
-    let fun = ScalarUDF::new_from_impl(Make { name: make.name, signature: make.signature.clone(), mark: make.mark, body: make.body.clone(), json });
+    let fields = call.args().iter().map(|a| a.return_field(schema)).collect::<Result<Vec<_>>>()?;
+    let Some(fun) = fields.iter().any(|f| is_json_field(f)).then(|| with_fields(call.fun(), fields)).flatten() else { return Ok(None) };
     let field = call.return_field(schema)?;
     Ok(Some(Arc::new(ScalarFunctionExpr::new(call.name(), Arc::new(fun), call.args().to_vec(), field, Default::default()))))
+}
+
+/// Whether `f` is a function of this file's that hasn't been told its arguments' fields.
+pub(crate) fn makes(f: &ScalarUDF) -> bool { f.inner().downcast_ref::<Make>().is_some_and(|m| m.fields.is_empty()) }
+
+/// `f`, a function of this file's, for a call whose arguments are as `fields` say: JSON where one is marked, and where one of
+/// its parts is (`json_inside`). None for any other function.
+pub(crate) fn with_fields(f: &ScalarUDF, fields: Vec<FieldRef>) -> Option<ScalarUDF> {
+    let make = f.inner().downcast_ref::<Make>()?;
+    // (their types and marks alone: two calls over one value are one call, whatever the value is named)
+    let marked = |f: FieldRef| Arc::new(Field::new("", f.data_type().clone(), true).with_metadata(f.metadata().iter().filter(|(k, _)| *k == MARK).map(|(k, v)| (k.clone(), v.clone())).collect()));
+    let fields = fields.into_iter().map(marked).collect();
+    Some(ScalarUDF::new_from_impl(Make { name: make.name, signature: make.signature.clone(), mark: make.mark, body: make.body.clone(), fields }))
 }
 
 impl std::fmt::Debug for Make {
@@ -103,7 +116,7 @@ impl std::fmt::Debug for Make {
 
 // (one of each name: its name says which, as `pg_catalog`'s functions do)
 impl PartialEq for Make {
-    fn eq(&self, o: &Self) -> bool { self.name == o.name && self.json == o.json }
+    fn eq(&self, o: &Self) -> bool { self.name == o.name && self.fields == o.fields }
 }
 
 impl Eq for Make {}
@@ -124,7 +137,12 @@ impl ScalarUDFImpl for Make {
             .iter()
             .zip(&args.arg_fields)
             .enumerate()
-            .map(|(i, (v, f))| -> Result<Arg> { Ok(Arg { values: v.to_array(n)?, json: is_json_field(f) || self.json.get(i) == Some(&true) }) })
+            .map(|(i, (v, f))| -> Result<Arg> {
+                let (values, f) = (v.to_array(n)?, self.fields.get(i).unwrap_or(f));
+                // (a list's, a struct's or a map's parts carry their marks in its type, where the writers read them)
+                let values = if is_composite(f.data_type()) && f.data_type() != values.data_type() { cast(&values, f.data_type())? } else { values };
+                Ok(Arg { values, json: is_json_field(f) })
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok(ColumnarValue::Array((self.body)(&items, n)?))
     }
@@ -166,14 +184,20 @@ impl ScalarUDFImpl for AsJson {
     }
 }
 
-/// Takes the JSON mark off a cast to text, as an analyzer rule after type coercion (`optimize.rs`). `(doc -> 'a')::text`
+/// Takes the JSON mark off a cast to text, as an analyzer rule before the rules that add casts (`optimize.rs`). `(doc -> 'a')::text`
 /// is text, as Postgres says, so the port sends it as text and a function quotes it. DataFusion gives a cast its
 /// source's metadata unless the cast's target field has a name or metadata of its own, so a text cast of a JSON value
-/// gets a named target with none. The values are the same; only the mark goes. Any other cast is left as it is: a
-/// named one is never simplified away, and a plain `CAST(region AS Utf8View)` kept in a scan's projection made the
-/// nodes of a spread query plan apart (`harness.py outside`).
+/// gets a named target with none, and so does a cast of a list of another kind of text to TEXT[] (`json_inside` follows the
+/// casts with no name). The values are the same; only the mark goes. A cast that coercion adds comes after, and keeps its
+/// value's mark: `ARRAY[doc, to_jsonb(1)]` is of two kinds of text and is JSON. Any other cast is left as it is: a named one
+/// is never simplified away, and a plain `CAST(region AS Utf8View)` kept in a scan's projection made the nodes of a spread
+/// query plan apart (`harness.py outside`).
 #[derive(Debug)]
 pub struct AsText;
+
+impl crate::optimize::Looks for AsText {
+    fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool { text_cast(e) }
+}
 
 impl AnalyzerRule for AsText {
     fn name(&self) -> &str {
@@ -181,10 +205,6 @@ impl AnalyzerRule for AsText {
     }
 
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
-        // (most plans cast nothing to text: they are handed back as they came, never rebuilt)
-        if !crate::optimize::any_step(&plan, &mut |p| crate::optimize::any_expr(p, &mut text_cast)) {
-            return Ok(plan);
-        }
         crate::optimize::plans_told(plan, &mut |plan| {
             // (most plans cast nothing to text, and are left as they are)
             if !crate::optimize::any_expr(&plan, &mut text_cast) {
@@ -197,17 +217,18 @@ impl AnalyzerRule for AsText {
     }
 }
 
-/// Whether `e` casts to text (a CAST or a TRY_CAST).
+/// Whether `e` casts to text, or to a list (a CAST or a TRY_CAST).
 fn text_cast(e: &Expr) -> bool {
+    let text = |t: &DataType| is_text(t) || matches!(t, DataType::List(_));
     match e {
-        Expr::Cast(c) => is_text(c.field.data_type()),
-        Expr::TryCast(c) => is_text(c.field.data_type()),
+        Expr::Cast(c) => text(c.field.data_type()),
+        Expr::TryCast(c) => text(c.field.data_type()),
         _ => false,
     }
 }
 
 /// The schema a plan node's expressions are worked out over: its inputs' (a join's both sides), or its own.
-fn input_schema(plan: &LogicalPlan) -> DFSchemaRef {
+pub(crate) fn input_schema(plan: &LogicalPlan) -> DFSchemaRef {
     match plan.inputs().as_slice() {
         [] => plan.schema().clone(),
         [one] => one.schema().clone(),
@@ -228,20 +249,28 @@ fn json_source(e: &Expr, schema: &DFSchema) -> bool {
 
 /// `e`, with a JSON value's text cast's target named (so it takes no metadata from its source).
 fn unmarked(e: Expr, schema: &DFSchema) -> Transformed<Expr> {
+    let named = |from: &Expr, to: &DataType| {
+        let marked = match to {
+            // (its mark is inside it, and its type doesn't say: any other type's list is as good as a marked one)
+            DataType::List(_) => from.get_type(schema).is_ok_and(|from| matches!(from, DataType::List(_)) && &from != to),
+            to => is_text(to) && json_source(from, schema),
+        };
+        marked.then(|| Arc::new(Field::new("text", to.clone(), true)))
+    };
     match e {
-        Expr::Cast(c) if is_text(c.field.data_type()) && json_source(&c.expr, schema) => {
-            let field = Arc::new(Field::new("text", c.field.data_type().clone(), true));
-            Transformed::yes(Expr::Cast(Cast::new_from_field(c.expr, field)))
-        }
-        Expr::TryCast(c) if is_text(c.field.data_type()) && json_source(&c.expr, schema) => {
-            let field = Arc::new(Field::new("text", c.field.data_type().clone(), true));
-            Transformed::yes(Expr::TryCast(TryCast::new_from_field(c.expr, field)))
-        }
+        Expr::Cast(c) => match named(&c.expr, c.field.data_type()) {
+            Some(field) => Transformed::yes(Expr::Cast(Cast::new_from_field(c.expr, field))),
+            None => Transformed::no(Expr::Cast(c)),
+        },
+        Expr::TryCast(c) => match named(&c.expr, c.field.data_type()) {
+            Some(field) => Transformed::yes(Expr::TryCast(TryCast::new_from_field(c.expr, field))),
+            None => Transformed::no(Expr::TryCast(c)),
+        },
         e => Transformed::no(e),
     }
 }
 
-fn field_marked(name: &str, t: DataType, mark: &str) -> Field {
+pub(crate) fn field_marked(name: &str, t: DataType, mark: &str) -> Field {
     let field = Field::new(name, t, true);
     match crate::column_types::named(mark) {
         Some(ty) => crate::column_types::mark(field, ty), // (the section's one writer of the mark)
@@ -1278,6 +1307,8 @@ mod tests {
     #[test]
     fn a_planned_call_knows_its_json_when_a_value_takes_the_columns_place() -> Result<()> {
         use datafusion::arrow::{datatypes::Schema, record_batch::RecordBatch};
+        use datafusion::common::ScalarValue;
+        use datafusion::execution::FunctionRegistry;
         let ctx = SessionContext::new();
         register(&ctx);
         let schema = Schema::new(vec![Field::new("t", DataType::Utf8, true), field_marked("doc", DataType::Utf8, "jsonb")]);
@@ -1286,7 +1317,7 @@ mod tests {
             let args = if name == "to_json" { vec![args[1].clone()] } else { args.to_vec() };
             crate::checked::physical(&*ctx.state_ref().read(), ctx.udf(name)?.call(args), &DFSchema::try_from(schema.clone())?)
         };
-        let values = [("t", "{}".into()), ("doc", r#"{"a": 1}"#.into())].into();
+        let values = std::collections::HashMap::from([("t", ScalarValue::from("{}")), ("doc", ScalarValue::from(r#"{"a": 1}"#))]);
         let row = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)))?;
         for (name, answer) in [("to_json", r#"{"a": 1}"#), ("json_build_array", r#"["{}", {"a": 1}]"#), ("jsonb_build_object", r#"{"{}": {"a": 1}}"#)] {
             let e = datafusion::physical_expr_adapter::replace_columns_with_literals(call(name)?, &values)?;

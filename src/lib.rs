@@ -187,6 +187,7 @@ mod pg_column_types;
 mod pg_json;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))]
 mod pg_json_make;
+mod json_inside;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))]
 mod pg_json_edit;
 mod pg_json_sets;
