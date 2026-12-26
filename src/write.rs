@@ -3799,6 +3799,7 @@ pub(crate) async fn names_there(app: &crate::app::App, sql: &str, by: &crate::au
     let Some(meta) = meta else { return Ok(()) };
     let columns = |names: &[String]| crate::rules::rows::row_columns(meta.logical_columns().into_iter().map(|(c, _)| c), names);
     match &stmt {
+        Stmt::InsertInto(_, names, _) if crate::by_name::unlisted(names) => Ok(()), // (`INSERT … BY NAME`: its query's columns, once it is planned)
         Stmt::InsertInto(_, names, _) => crate::rules::rows::named(&table, &columns(names), names, &by.scope),
         Stmt::Update(_, set, _) => crate::change::set_there(&table, &columns(&[]), set, &by.scope),
         _ => Ok(()),

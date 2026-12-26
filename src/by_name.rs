@@ -241,6 +241,9 @@ fn exact(name: &str) -> Ident { Ident::with_quote('"', name) }
 
 fn of(side: &Ident, column: Ident) -> Expr { Expr::CompoundIdentifier(vec![side.clone(), column]) }
 
+/// Is `names`, an INSERT's list read before its columns are known, a mark's?
+pub(crate) fn unlisted(names: &[String]) -> bool { matches!(names, [n] if MARKS.iter().any(|(m, _)| m == n)) }
+
 /// The mark a column list is.
 fn only(columns: &[ObjectName]) -> Option<By> {
     match columns {
