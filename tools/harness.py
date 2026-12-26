@@ -38809,11 +38809,11 @@ def friendly():
     files.shutdown()
     files.server_close()
     shutil.rmtree(pq_dir, ignore_errors=True)
-    # the docs name the built-in names extension.rs has, each one (sql/index.mdx)
+    # the docs name the built-in names extension.rs has, each one (sql/install.mdx)
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
     built = re.findall(r'\("([a-z_]+)", "', open(os.path.join(root, "src", "extension.rs")).read().split("const BUILT_IN")[1].split("];")[0])
-    docs = open(os.path.join(root, "site", "src", "content", "docs", "sql", "index.mdx")).read().split("DuckDB scripts that begin with")[1].split("## The reference")[0]
-    checks["sql/index.mdx names every built-in extension in extension.rs"] = len(built) > 0 and all(f"`{n}`" in docs for n in built)
+    docs = open(os.path.join(root, "site", "src", "content", "docs", "sql", "install.mdx")).read().split("\n### DuckDB's names\n")[1].split("\n### ")[0]
+    checks["sql/install.mdx names every built-in extension in extension.rs"] = len(built) > 0 and all(f"`{n}`" in docs for n in built)
     for n in nodes:
         n.kill()
     ok = all(checks.values())
