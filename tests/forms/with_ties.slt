@@ -1,0 +1,242 @@
+# FETCH FIRST n [PERCENT] ROWS ONLY | WITH TIES, SQL Server's TOP, and the GROUP BY of no columns: Postgres 16's answers, and below
+# them those of forms it hasn't.
+statement ok
+CREATE TABLE wt (id INT, g TEXT, v INT)
+
+statement ok
+INSERT INTO wt VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 20), (4, 'b', 30), (5, 'c', 30), (6, 'c', 30), (7, 'd', NULL)
+
+query II rowsort
+SELECT id, v FROM wt ORDER BY v FETCH FIRST 2 ROWS WITH TIES
+----
+1 10
+2 20
+3 20
+
+query I rowsort
+SELECT id FROM wt ORDER BY v DESC NULLS LAST FETCH FIRST 1 ROW WITH TIES
+----
+4
+5
+6
+
+query I
+SELECT id FROM wt ORDER BY v DESC FETCH FIRST ROW WITH TIES
+----
+7
+
+query I
+SELECT id FROM wt ORDER BY v, id FETCH FIRST 3 ROWS WITH TIES
+----
+1
+2
+3
+
+query II rowsort
+SELECT id, v FROM wt ORDER BY v OFFSET 1 ROW FETCH NEXT 1 ROW WITH TIES
+----
+2 20
+3 20
+
+query II
+SELECT id, v FROM wt ORDER BY v OFFSET 2 ROWS FETCH NEXT 1 ROW WITH TIES
+----
+3 20
+
+query II
+SELECT id, v FROM wt ORDER BY v OFFSET 2 ROWS FETCH NEXT 0 ROWS WITH TIES
+----
+
+query II
+SELECT id, v FROM wt ORDER BY v FETCH FIRST 0 ROWS WITH TIES
+----
+
+query II rowsort
+SELECT id, v FROM wt ORDER BY v FETCH FIRST 100 ROWS WITH TIES
+----
+1 10
+2 20
+3 20
+4 30
+5 30
+6 30
+7 NULL
+
+query II rowsort
+SELECT v, count(*) FROM wt GROUP BY v ORDER BY count(*) DESC FETCH FIRST 2 ROWS WITH TIES
+----
+20 2
+30 3
+
+query TI rowsort
+SELECT g, count(*) FROM wt GROUP BY g ORDER BY 2 DESC FETCH FIRST 1 ROW WITH TIES
+----
+a 2
+b 2
+c 2
+
+query I rowsort
+SELECT DISTINCT v FROM wt ORDER BY v FETCH FIRST 2 ROWS WITH TIES
+----
+10
+20
+
+query T rowsort
+SELECT g FROM wt UNION ALL SELECT 'a' ORDER BY g FETCH FIRST 1 ROW WITH TIES
+----
+a
+a
+a
+
+query II rowsort
+SELECT * FROM (SELECT id, v FROM wt ORDER BY v DESC NULLS LAST FETCH FIRST 1 ROW WITH TIES) q WHERE id > 4
+----
+5 30
+6 30
+
+query TI rowsort
+SELECT g, x.id FROM (VALUES ('b'), ('c')) k(g), LATERAL (SELECT id FROM wt WHERE wt.g = k.g ORDER BY v DESC FETCH FIRST 1 ROW WITH TIES) x
+----
+b 4
+c 5
+c 6
+
+query II
+WITH top AS (SELECT id, v FROM wt ORDER BY v DESC NULLS LAST FETCH FIRST 1 ROW WITH TIES) SELECT count(*), min(id) FROM top
+----
+3 4
+
+statement error 42601
+SELECT id FROM wt FETCH FIRST 2 ROWS WITH TIES
+
+statement error 2201W
+SELECT id FROM wt ORDER BY id FETCH FIRST -1 ROWS WITH TIES
+
+query II rowsort
+SELECT id + 1, -v FROM wt ORDER BY 2 DESC FETCH FIRST 2 ROWS WITH TIES
+----
+2 -10
+8 NULL
+
+query TI rowsort
+SELECT g, count(*) FROM wt GROUP BY g, ()
+----
+a 2
+b 2
+c 2
+d 1
+
+query I
+SELECT count(*) FROM wt GROUP BY ()
+----
+7
+
+query I
+SELECT count(*) FROM wt WHERE false GROUP BY ()
+----
+0
+
+query II
+SELECT count(*), sum(v) FROM wt GROUP BY (), ()
+----
+7 140
+
+query I
+SELECT 1 FROM wt GROUP BY ()
+----
+1
+
+query TII rowsort
+SELECT g, v, count(*) FROM wt WHERE id < 4 GROUP BY GROUPING SETS (g, ROLLUP (v))
+----
+NULL 10 1
+NULL 20 2
+NULL NULL 3
+a NULL 2
+b NULL 1
+
+query TII rowsort
+SELECT g, v, count(*) FROM wt WHERE id < 4 GROUP BY GROUPING SETS ((g, v), CUBE (1, v))
+----
+NULL 10 1
+NULL 20 2
+NULL NULL 3
+a 10 1
+a 10 1
+a 20 1
+a 20 1
+a NULL 2
+b 20 1
+b 20 1
+b NULL 1
+
+query TII rowsort
+SELECT g, v, count(*) FROM wt WHERE id < 4 GROUP BY (g, v), ()
+----
+a 10 1
+a 20 1
+b 20 1
+
+# SQL Server's TOP: the share of a hundred goes up to a whole row, DuckDB's LIMIT n% down to one
+query I rowsort
+SELECT TOP 1 WITH TIES id FROM wt ORDER BY v DESC NULLS LAST
+----
+4
+5
+6
+
+query I
+SELECT TOP 20 PERCENT id FROM wt ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM wt ORDER BY id LIMIT 20%
+----
+1
+
+query I
+SELECT id FROM wt ORDER BY id DESC FETCH FIRST 20 PERCENT ROWS ONLY
+----
+7
+6
+
+query I rowsort
+SELECT TOP (20) PERCENT WITH TIES id FROM wt ORDER BY v
+----
+1
+2
+3
+
+query I
+SELECT id FROM wt ORDER BY id OFFSET 2 ROWS FETCH NEXT 20 PERCENT ROWS ONLY
+----
+3
+4
+
+# (a TOP is the query's own where its ORDER BY reads a column the list gives another value: it kept the first rows met)
+query II
+SELECT TOP 2 -v AS v, id FROM wt WHERE v IS NOT NULL ORDER BY v + 1 DESC, id
+----
+-30 4
+-30 5
+
+query I
+SELECT TOP 0 PERCENT id FROM wt ORDER BY id
+----
+
+statement error 22003
+SELECT TOP 101 PERCENT id FROM wt ORDER BY id
+
+statement error 42601
+SELECT TOP 2 WITH TIES id FROM wt
+
+statement error 42601
+SELECT TOP 2 WITH TIES id FROM wt ORDER BY id LIMIT 3
+
+statement error 2201W
+SELECT id FROM wt ORDER BY id FETCH FIRST NULL ROWS WITH TIES
+
+statement ok
+DROP TABLE wt
