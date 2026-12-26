@@ -1860,14 +1860,12 @@ pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { n
 fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], facts: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
     // (two columns named alike with no AS, `SELECT 1 a, 2 a`, are no look's: the planner refuses them, and `named_apart` names them)
     let alike = facts.expands() || wants_aliases(crate::text::shape(facts.sql).as_str());
-    Box::pin(rewrite_with(front, stmts, Friendly { left_alike: !alike, ..Friendly::default() }))
+    Box::pin(rewrite(front, stmts, Friendly { left_alike: !alike, ..Friendly::default() }))
 }
 
 /// `stmts` with every friendly form in them rewritten, asking the host what they need to know;
 /// whether any was.
-pub async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Statement]) -> Result<bool> { rewrite_with(host, stmts, Friendly::default()).await }
-
-async fn rewrite_with<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Statement], mut with: Friendly) -> Result<bool> {
+async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Statement], mut with: Friendly) -> Result<bool> {
     let before = stmts.to_vec();
     for s in stmts.iter_mut() {
         default_values(host, s).await?;
