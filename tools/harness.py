@@ -175,9 +175,10 @@ def where_it_waits(pid, e):
     for n in NODES:
         if n.p.poll() is None:
             # (a query, and a change that needs the lake's lock at its leader: which of the two still go through)
+            owner = {"x-pondra-owner": n.env["PONDRA_OWNER_KEY"]} if n.env.get("PONDRA_OWNER_KEY") else None  # (a node that answers its program only)
             for ask in ("SELECT pid, state, query FROM pg_stat_activity", "CREATE OR REPLACE VIEW where_it_waits AS SELECT 1 AS one"):
                 try:
-                    answer = call(n.port, "POST", "/sql", ask.encode(), timeout=5)
+                    answer = call(n.port, "POST", "/sql", ask.encode(), timeout=5, headers=owner)
                 except Exception as why:
                     answer = f"no answer: {why}"
                 out.append(f"node :{n.port}, asked {ask}: {str(answer)[:1000]}")

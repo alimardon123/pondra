@@ -241,16 +241,16 @@ unsafe-libyaml = { opt-level = "s" }
 
 # Crates taken with small changes of our own, so that the program holds their code once, not once for each crate that uses it
 # (ADR-099), a parsed statement's text reads back as the same statement (ADR-102), a join's table is half as large (ADR-150),
-# and a row's keys in a GROUP BY are one number (ADR-167). docs/agents/raise-datafusion.md says how to raise one. The commit is whole, and on a branch of its own: what Cargo fetches for it is these crates alone.
+# a plan takes fewer rounds (ADR-157), and a row's keys in a GROUP BY are one number (ADR-167). docs/agents/raise-datafusion.md says how to raise one. The commit is whole, and on a branch of its own: what Cargo fetches for it is these crates alone.
 [patch.crates-io]
-arrow-array = { git = "https://github.com/alimardon123/pondra", rev = "7c8230c10888d8c8c361d53e18f7497191f8eff3" }
-arrow-schema = { git = "https://github.com/alimardon123/pondra", rev = "7c8230c10888d8c8c361d53e18f7497191f8eff3" }
-crc-fast = { git = "https://github.com/alimardon123/pondra", rev = "7c8230c10888d8c8c361d53e18f7497191f8eff3" }
-datafusion-common = { git = "https://github.com/alimardon123/pondra", rev = "7c8230c10888d8c8c361d53e18f7497191f8eff3" }
-datafusion-expr = { git = "https://github.com/alimardon123/pondra", rev = "7c8230c10888d8c8c361d53e18f7497191f8eff3" }
-datafusion-functions-aggregate-common = { git = "https://github.com/alimardon123/pondra", rev = "7c8230c10888d8c8c361d53e18f7497191f8eff3" }
-datafusion-optimizer = { git = "https://github.com/alimardon123/pondra", rev = "7c8230c10888d8c8c361d53e18f7497191f8eff3" }
-datafusion-physical-expr = { git = "https://github.com/alimardon123/pondra", rev = "7c8230c10888d8c8c361d53e18f7497191f8eff3" }
-datafusion-physical-plan = { git = "https://github.com/alimardon123/pondra", rev = "7c8230c10888d8c8c361d53e18f7497191f8eff3" }
-datafusion-sql = { git = "https://github.com/alimardon123/pondra", rev = "7c8230c10888d8c8c361d53e18f7497191f8eff3" }
-sqlparser = { git = "https://github.com/alimardon123/pondra", rev = "7c8230c10888d8c8c361d53e18f7497191f8eff3" }
+arrow-array = { git = "https://github.com/alimardon123/pondra", rev = "2810dc2cb5ac55b1a435c31af980193337cf5212" }
+arrow-schema = { git = "https://github.com/alimardon123/pondra", rev = "2810dc2cb5ac55b1a435c31af980193337cf5212" }
+crc-fast = { git = "https://github.com/alimardon123/pondra", rev = "2810dc2cb5ac55b1a435c31af980193337cf5212" }
+datafusion-common = { git = "https://github.com/alimardon123/pondra", rev = "2810dc2cb5ac55b1a435c31af980193337cf5212" }
+datafusion-expr = { git = "https://github.com/alimardon123/pondra", rev = "2810dc2cb5ac55b1a435c31af980193337cf5212" }
+datafusion-functions-aggregate-common = { git = "https://github.com/alimardon123/pondra", rev = "2810dc2cb5ac55b1a435c31af980193337cf5212" }
+datafusion-optimizer = { git = "https://github.com/alimardon123/pondra", rev = "2810dc2cb5ac55b1a435c31af980193337cf5212" }
+datafusion-physical-expr = { git = "https://github.com/alimardon123/pondra", rev = "2810dc2cb5ac55b1a435c31af980193337cf5212" }
+datafusion-physical-plan = { git = "https://github.com/alimardon123/pondra", rev = "2810dc2cb5ac55b1a435c31af980193337cf5212" }
+datafusion-sql = { git = "https://github.com/alimardon123/pondra", rev = "2810dc2cb5ac55b1a435c31af980193337cf5212" }
+sqlparser = { git = "https://github.com/alimardon123/pondra", rev = "2810dc2cb5ac55b1a435c31af980193337cf5212" }
