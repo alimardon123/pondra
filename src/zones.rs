@@ -1453,8 +1453,8 @@ mod tests {
         let moments: Vec<i64> = far.chain(near).map(|s| s * MICROS_PER_SEC + s.rem_euclid(1_000_003)).collect();
         let zoned: ArrayRef = Arc::new(TimestampMicrosecondArray::from(moments.clone()).with_timezone("+00:00"));
         let plain: ArrayRef = Arc::new(TimestampMicrosecondArray::from(moments.clone()));
-        for name in ["America/New_York", "Australia/Lord_Howe", "America/St_Johns", "Pacific/Apia", "Africa/Casablanca", "+05:30"] {
-            let here = zone(name);
+        let named = ["America/New_York", "Australia/Lord_Howe", "America/St_Johns", "Pacific/Apia", "Africa/Casablanca"].map(|name| (name, zone(name)));
+        for (name, here) in named.into_iter().chain([("+05:30", Zone::Fixed(19_800 * MICROS_PER_SEC))]) {
             for (x, read) in [(&zoned, Read::Zoned), (&plain, Read::Plain), (&plain, Read::Date)] {
                 let each = convert(x, read, |_| Ok(Some(here)), zone("Asia/Karachi"), "+00:00").unwrap();
                 assert_eq!(&converted(x, read, Some(here), zone("Asia/Karachi"), "+00:00").unwrap(), &each, "{name}");
@@ -1510,7 +1510,7 @@ mod tests {
                 }
                 let plan = ctx.sql(&format!("SELECT 1 FROM t WHERE {x}::DATE = DATE '2018-10-20'")).await.unwrap().into_optimized_plan().unwrap().display_indent().to_string();
                 assert!(!plan.contains("CAST") && !plan.contains("pondra_"), "{zone}: {plan}");
-                let turned = text(format!("SELECT {x}::DATE AS day, date_trunc('day', {x})::DATE AS other, count(*) FROM t GROUP BY ALL HAVING {x}::DATE <> date_trunc('day', {x})::DATE")).await;
+                let turned = text(format!("SELECT day, other, n FROM (SELECT {x}::DATE AS day, date_trunc('day', {x})::DATE AS other, count(*) AS n FROM t GROUP BY 1, 2) WHERE day <> other")).await;
                 assert!(!turned.contains("2018"), "{zone}: {turned}");
             }
             for part in ["hour", "dow", "day", "week", "isodow", "minute", "second", "year", "quarter", "millisecond", "doy"] {
