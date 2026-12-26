@@ -426,3 +426,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    keys are all the join reads of that side, its filter's columns too. A join is left alone whose filter draws anew for each pair
    (`random()`), or tells two values apart that the set takes for one (a float's zeros, which a join's own keys take for one too).
    `cargo test --lib keys_once::`
+637. **A filter leaves out only what every row is known to meet** (`proven.rs`). The rule takes a condition out where the statistics
+   of the filter's input say so exactly: no NULL in its column, and the least and greatest value on the right side of the
+   condition's. Never for a float (its NaN is in no file's greatest) nor by an estimate (`Precision::Inexact`). It is worked out
+   as the physical plan is made, from the files that plan reads, so what is kept of a statement for later runs (`reuse`, a plan
+   kept by its form) may hold the filter, never its absence.
+   `cargo test --lib proven::`, tests/forms/proven_filters.slt

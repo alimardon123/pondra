@@ -127,7 +127,7 @@ fn one_range(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Option<Arc<dyn Physi
 }
 
 /// `term` as a column compared with a value, the column on the left: `1 <= q` is `q >= 1`.
-fn compare(term: &Arc<dyn PhysicalExpr>) -> Option<(Column, Operator, ScalarValue)> {
+pub(crate) fn compare(term: &Arc<dyn PhysicalExpr>) -> Option<(Column, Operator, ScalarValue)> {
     let b = term.downcast_ref::<BinaryExpr>()?;
     if let (Some(c), Some(v)) = (b.left().downcast_ref::<Column>(), b.right().downcast_ref::<Literal>()) {
         return Some((c.clone(), *b.op(), v.value().clone()));
@@ -137,7 +137,7 @@ fn compare(term: &Arc<dyn PhysicalExpr>) -> Option<(Column, Operator, ScalarValu
 }
 
 /// Whether a column's values order as the comparison kernels order them.
-fn ordered(t: &DataType) -> bool {
+pub(crate) fn ordered(t: &DataType) -> bool {
     use DataType::*;
     matches!(
         t,
