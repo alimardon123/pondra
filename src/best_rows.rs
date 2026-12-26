@@ -115,6 +115,9 @@ fn numbers(e: &Arc<dyn PhysicalExpr>) -> Option<(usize, usize)> {
 /// The share of the rows that may be left for the step to be worth its work: sorting a row costs about twice what passing it over does.
 const FEW: f64 = 0.1;
 
+/// The share of the rows that may be held as they come, where the step is worth its work.
+const HELD: f64 = 0.25;
+
 /// The groups met, and the best rows of each so far: up to twice as many, of which the best are then kept, so a row costs the
 /// same whatever the number.
 pub(crate) struct Best {
@@ -143,6 +146,11 @@ pub(crate) struct Best {
     /// Whether a batch's last row is looked at first: where they come from the worst to the best (each group's newest, of a log),
     /// the rows before it are then passed over.
     back: bool,
+    /// How many rows it has worked at, and since the last look at them (`look`): how many, and those held of them.
+    worked: usize,
+    since: (usize, usize),
+    /// How many looks in a row found the rows' order against it.
+    against: usize,
     // (kept for their room)
     ids: Vec<usize>,
     taken: Vec<u32>,
@@ -169,6 +177,7 @@ impl Best {
         let order = order.into_iter().map(|o| o.expr).collect();
         Ok(Best {
             by: of.by.clone(), groups, order, places, most: of.most, expected, waiting: Some(vec![]), of: vec![], at: vec![], held, batches: vec![], live: 0, bytes: 0, listed: 0, rows, back: false,
+            worked: 0, since: (0, 0), against: 0,
             ids: vec![], taken: vec![], let_go: vec![],
         })
     }
@@ -191,8 +200,32 @@ impl Best {
         Ok(groups * self.most.n as f64 <= FEW * self.expected.max(seen) as f64)
     }
 
-    /// Takes the rows that wait.
-    fn start(&mut self) -> Result<()> { self.waiting.take().into_iter().flatten().try_for_each(|batch| self.hold_best(&batch)) }
+    /// Takes the rows that wait: all of them, or as many as it goes on for (`goes_on`).
+    fn start(&mut self, all: bool) -> Result<()> {
+        for batch in self.waiting.take().into_iter().flatten() {
+            match all || self.goes_on() {
+                true => self.hold_best(&batch)?,
+                false => self.hold(batch),
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the rows' order isn't against it: where they come from the worst to the best, or tie, each batch is held and passed over
+    /// by the next, which costs more than a sort of them. In no order, few of a batch are held once many have come.
+    fn goes_on(&self) -> bool { self.against < 2 }
+
+    /// Looks at each batch's worth of rows, `held` of the `rows` that came: a share past `HELD`, and past three times what would be
+    /// were they in no order, is against it.
+    fn look(&mut self, rows: usize, held: usize) {
+        self.worked += rows;
+        self.since = (self.since.0 + rows, self.since.1 + held);
+        if self.since.0 >= self.rows {
+            let (rows, held) = std::mem::take(&mut self.since);
+            let (share, lot) = (held as f64 / rows as f64, self.most.n as f64 * self.of.len() as f64 / self.worked as f64);
+            self.against = if share > HELD && share > 3.0 * lot { self.against + 1 } else { 0 };
+        }
+    }
 
     /// Holds those of a batch's rows that its groups' rows so far leave among their best.
     fn hold_best(&mut self, batch: &RecordBatch) -> Result<()> {
@@ -250,6 +283,7 @@ impl Best {
         }
         self.taken.truncate(kept);
         self.let_go.clear();
+        self.look(rows, kept);
         if back {
             self.taken.reverse();
         }
@@ -379,15 +413,15 @@ fn to_front(rows: &mut [u32], is: impl Fn(&u32) -> bool) -> usize {
 }
 
 impl Holds for Best {
-    fn take(&mut self, batch: &RecordBatch) -> Result<()> {
+    fn take(&mut self, batch: &RecordBatch) -> Result<bool> {
         match &mut self.waiting {
             Some(waiting) => {
                 self.bytes += crate::answer::size(batch);
                 waiting.push(batch.clone());
-                Ok(())
             }
-            None => self.hold_best(batch),
+            None => self.hold_best(batch)?,
         }
+        Ok(self.goes_on())
     }
 
     fn pays(&mut self, seen: usize, _: f64) -> Result<bool> {
@@ -396,7 +430,10 @@ impl Holds for Best {
                 return Ok(false);
             }
             self.bytes = 0;
-            self.start()?;
+            self.start(false)?;
+            if !self.goes_on() {
+                return Ok(false);
+            }
         }
         self.cut_all();
         Ok(self.live as f64 <= FEW * self.expected.max(seen) as f64)
@@ -409,7 +446,7 @@ impl Holds for Best {
     fn held(self: Box<Self>) -> Vec<RecordBatch> { self.waiting.unwrap_or(self.batches) }
 
     fn kept(mut self: Box<Self>) -> Result<(Vec<RecordBatch>, Vec<(usize, usize)>)> {
-        self.start()?;
+        self.start(true)?;
         self.cut_all();
         let at = self.in_turn();
         Ok((self.batches, at))
@@ -434,6 +471,21 @@ mod tests {
             assert!((told / met(all) - 1.0).abs() < 0.01, "{groups}: {told}, not {}", met(all));
         }
         assert_eq!(super::in_all(1_000.0, 1_000.0, 5e6), 5e6);
+    }
+
+    /// Rows that come from the worst to the best, or tie, are handed on as they come once that shows; in no order, or from the best
+    /// on, the best alone are.
+    #[tokio::test]
+    async fn an_order_against_it_is_given_up() {
+        let ctx = session(400_000, 50, 1 << 30).await;
+        ctx.sql("SET datafusion.execution.skip_partial_aggregation_probe_rows_threshold = 40000").await.unwrap();
+        for (ranking, order, given_up) in [("row_number", "v DESC", true), ("rank", "v % 2", true), ("row_number", "v", false), ("row_number", "o", false), ("rank", "o", false)] {
+            let sql = format!("EXPLAIN ANALYZE SELECT count(*) FROM (SELECT v, {ranking}() OVER (PARTITION BY g ORDER BY {order}) AS r FROM t) WHERE r <= 100");
+            let told = datafusion::arrow::util::pretty::pretty_format_batches(&asked(&ctx, &sql).await.1).unwrap().to_string();
+            let step = told.lines().find(|l| l.contains("FirstRowsExec: some ")).unwrap_or_else(|| panic!("{told}"));
+            let handed = step.split("handed_on=").nth(1).and_then(|n| n.split(|c: char| !c.is_ascii_digit()).next()?.parse::<usize>().ok()).unwrap_or_default();
+            assert_eq!(handed > 0, given_up, "{ranking} by {order}: {step}");
+        }
     }
 
     /// Few groups, many, one of each row, none and more than the memory holds: the rows a ranking numbers 1 to n are the ones

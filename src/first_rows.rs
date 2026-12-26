@@ -298,9 +298,9 @@ impl ExecutionPlan for FirstRowsExec {
             while let Some(batch) = input.next().await {
                 let batch = batch?;
                 let _timer = elapsed.timer();
-                held.take(&batch)?;
+                rest = !held.take(&batch)? && !whole;
                 seen += batch.num_rows();
-                if !whole && seen >= asked {
+                if !whole && !rest && seen >= asked {
                     asked = seen * 2;
                     rest = !held.pays(seen, many)?;
                 }
@@ -365,8 +365,8 @@ pub(crate) fn given(batches: &[RecordBatch], at: &[(usize, usize)], from: usize,
 
 /// The rows held of the groups met.
 pub(crate) trait Holds: Send {
-    /// Takes a batch's rows: those that a group's rows so far leave among its first are held.
-    fn take(&mut self, batch: &RecordBatch) -> Result<()>;
+    /// Takes a batch's rows: those that a group's rows so far leave among its first are held. Whether it is worth going on.
+    fn take(&mut self, batch: &RecordBatch) -> Result<bool>;
     /// Whether so few rows of the `seen` are held as to be worth it: `many` of them at most, where nothing else tells.
     fn pays(&mut self, seen: usize, many: f64) -> Result<bool>;
     fn size(&self) -> usize;
@@ -437,9 +437,9 @@ impl Held {
 }
 
 impl Holds for Held {
-    fn take(&mut self, batch: &RecordBatch) -> Result<()> {
+    fn take(&mut self, batch: &RecordBatch) -> Result<bool> {
         if batch.num_rows() == 0 {
-            return Ok(());
+            return Ok(true);
         }
         self.groups.intern(&worked(&self.by, batch)?, &mut self.ids)?;
         let order = match &self.order {
@@ -471,7 +471,7 @@ impl Holds for Held {
             self.places.set(g, place);
         }
         if self.won.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         let kept = match self.won.len() == batch.num_rows() {
             true => batch.clone(), // (each row is its group's first)
@@ -490,7 +490,7 @@ impl Holds for Held {
         if self.total > 2 * self.at.len() + self.rows || self.batches.len() > 2 * (self.at.len() / self.rows) + 256 {
             self.pack()?;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn pays(&mut self, seen: usize, many: f64) -> Result<bool> { Ok(self.at.len() as f64 <= many * seen as f64) }
