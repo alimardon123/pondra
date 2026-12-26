@@ -227,6 +227,8 @@ impl<'a> Told<'a> {
                 // (a STRUCT's `unnest` is a column for each of its fields)
                 SelectItem::ExprWithAlias { expr: Expr::Function(f), .. } if f.name.to_string().eq_ignore_ascii_case("unnest") => return None,
                 SelectItem::ExprWithAlias { alias, .. } => self.said.push(ident(alias)),
+                // (`#2` is the FROM's second column, by its name)
+                SelectItem::UnnamedExpr(e) if crate::friendly::position(e).is_some() => return None,
                 SelectItem::UnnamedExpr(Expr::Identifier(i)) => self.said.push(ident(i)),
                 SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => self.said.push(ident(parts.last()?)),
                 SelectItem::Wildcard(o) if whole(o) => self.from(&s.from, &own)?,
@@ -395,7 +397,7 @@ mod tests {
         for sql in [
             "SELECT 1 FROM (SELECT x + 1 FROM t) q", "SELECT 1 FROM (SELECT * EXCLUDE (x) FROM t) q", "SELECT 1 FROM (SELECT COLUMNS('x') AS y FROM t) q",
             "SELECT 1 FROM (SELECT unnest(s) AS y FROM t) q", "SELECT 1 FROM t LEFT SEMI JOIN u ON t.a = u.a", "SELECT 1 FROM f(1)", "SELECT 1 FROM t AS q(a)",
-            "SELECT 1 FROM (SELECT 1 AS a UNION BY NAME SELECT 2 AS b) q", "SELECT 1 FROM (SELECT * FROM t) AS q(a)", "WITH RECURSIVE a AS (SELECT 1 AS n) SELECT 1 FROM b",
+            "SELECT 1 FROM (SELECT 1 AS a UNION BY NAME SELECT 2 AS b) q", "SELECT 1 FROM (SELECT * FROM t) AS q(a)", "SELECT 1 FROM (SELECT #1 FROM t) AS q", "WITH RECURSIVE a AS (SELECT 1 AS n) SELECT 1 FROM b",
         ] {
             assert_eq!(names(sql), None, "{sql}");
         }
