@@ -77,6 +77,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           headings.rs (an answer's columns with no name, and those of a table made of a query, are headed as they were written);
           folded.rs (a name written without quotes is read in lower case, before a pass compares it: `text::folded`);
           star_names.rs (an item named as a column a `*` beside it gives: named apart once the planner refuses it);
+          twins.rs (`orders` and `staging.orders` in one statement with no alias: each is given its own before a column's table is looked for);
           beside_rows.rs (an item beside an `unnest` that is named as a column: the query is said in two);
           windows_by_batch.rs (row_number, ranks, lag, lead, first_value and aggregates over frames of sorted rows, answered a batch at a time: invariant 574);
           windows_whole.rs (window functions that read whole groups, MATCH_RECOGNIZE's and ntile, answered many groups at a time);
