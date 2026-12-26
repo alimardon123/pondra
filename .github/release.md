@@ -1,6 +1,6 @@
-## What's new in 0.90.3 (since 0.33.0)
+## What's new in 0.90.4 (since 0.33.0)
 
-0.34.0, 0.80.0 and 0.90.0 to 0.90.2 were never published (PyPI and npm are at 0.33.0), so what they changed comes with 0.90.3.
+0.34.0, 0.80.0 and 0.90.0 to 0.90.2 were never published (PyPI and npm are at 0.33.0), so what they changed comes with 0.90.4. 0.90.4 is 0.90.3 with one mend: a JSON column that holds the same value in every row of a file (a `DEFAULT '{}'`, a table of one row) was written as a string, `"meta":"{}"`, by `row_to_json`, `to_json`, `json_build_object` and the like.
 
 - **Answers that keep themselves current.** A materialized view over joins, `LEFT JOIN`s too, now works out only what a write to any of its tables touches, where 0.33.0 ran it whole, and approximate percentiles, approximate distinct counts and `SELECT DISTINCT` are kept from each write. (A view over a `RIGHT` or `FULL` join, and one that joins tables with a primary key, still runs whole.) `CREATE MATERIALIZED VIEW` says how the view will be kept, `EXPLAIN CREATE MATERIALIZED VIEW` says it before you make it, and `pondra.flows` and `pondra.runs` say why each run went its way. `SCHEDULE` and `AFTER` say when a view moves, `REFRESH MATERIALIZED VIEW` runs it now and waits, `ALTER MATERIALIZED VIEW … SUSPEND` and `RESUME` pause it, and `CREATE OR REPLACE` swaps the new one in with one commit. `WITH (scd = 2, sequence_by = at)` keeps a history of changes by key. A view that ends `EMIT FINAL` can group by `HOP(ts, slide, size)`, a sliding window. TPC-H's Q5 over 60 million line items follows a change of 75,000 rows in 0.17 s with 0.37 s of CPU, on four cores.
 - **Views beside loads, measured against Feldera.** TPC-H's Q5, a join of six tables, kept as a view while 100 GB load in ten batches on one 8-core machine: 58 s, 194 CPU-seconds and 5.9 GB of memory at most for each batch of 77 million rows, the answer current at its end, where Feldera 0.392 takes 379 s, 824 and 8.3 GB. The same rows with no view load in 54 s with 0.9 GB held (Feldera 361 s, 1.1 GB). A change of 77,000 rows right after a load takes 0.28 s (median of ten, 2.7 GB held; Feldera 0.44 s, 6.7 GB), and a small write after a load no longer waits for the load's files. Nexmark's 20 streaming queries, kept at once over 100 million events, finish 485 s after the first event with 8.1 GB held at most on 4 cores; Feldera, fed by its own generator, took 2,270 s and 9.7 GB on 8 cores. Every answer of ours was checked against DuckDB's.
@@ -44,7 +44,7 @@ The full guide, with each step: [Upgrading to 0.90](https://alimardon123.github.
 
 **Sign-in**
 
-- **A lake in a folder could be read by every user of its machine**, the catalog and the lake's keys too. 0.90.3 makes a new lake's folder its user's alone and leaves those there are as they are: `chmod 700` each that others shouldn't read.
+- **A lake in a folder could be read by every user of its machine**, the catalog and the lake's keys too. 0.90.4 makes a new lake's folder its user's alone and leaves those there are as they are: `chmod 700` each that others shouldn't read.
 - **A node on the network with no token now asks everyone to sign in.** Its leader makes the lake's first user, `pondra`, before it serves, and prints its token once on its standard error; `pondra token --dir LAKE` makes another, with the node up or down. Before you upgrade such a cluster, give every node `--admin-token` (the same one), or read the token from the new leader's log.
 - **With an admin token and no `PONDRA_SECRET_KEY`, the admin token is the master key:** it seals the lake's own keys and its secrets, so every node needs the same one. To change it, start the leader with the new one and the old one in `PONDRA_ADMIN_TOKEN_PREVIOUS`.
 - **`pondra sql --dir` beside a server with an admin token asks for it, for a read too** (`PONDRA_ADMIN_TOKEN`). 0.33.0 read without it, so set it in the jobs that do.
@@ -109,11 +109,11 @@ The full guide, with each step: [Upgrading to 0.90](https://alimardon123.github.
 
 - **A new table's Parquet files are ZSTD**, about a quarter smaller than LZ4's and readable by every engine we tried, Trino and Athena among them. A query with nothing held in memory takes about a fifth longer over them from a local disk, and less from a bucket. `PONDRA_CODEC=lz4` keeps LZ4.
 - **A file's whole numbers are packed as distances** (`DELTA_BINARY_PACKED`) where that is smaller. Iceberg's Spark runtimes before 1.10 refuse such a file and name the setting that reads it.
-- **A materialized view whose query has a subquery, made before 0.90.3**, follows the tables in it only once you make it again with `CREATE OR REPLACE`.
+- **A materialized view whose query has a subquery, made before 0.90.4**, follows the tables in it only once you make it again with `CREATE OR REPLACE`.
 - **Materialized view options `window`, `size_secs`, `session`, `gap_secs`, `lateness_secs`, `lag` and `expect` are refused by name**: a window is the query's `GROUP BY`, `SCHEDULE` says when, and `EXPECT` is a clause. `pondra.expectations` is `pondra.checks`.
 - **A table keeps its past for 7 days**, where it was a day (`retention`).
 - **Some settings have new names** (`PONDRA_CACHE_MB` is `PONDRA_MEMORY_CACHE_MB`); an old name is refused and names the new one.
-- **A lake moves to format 38** by itself once every node runs 0.90.3. 0.33.0 refuses it from then on, so keep a copy of the lake if you may need to go back.
+- **A lake moves to format 38** by itself once every node runs 0.90.4. 0.33.0 refuses it from then on, so keep a copy of the lake if you may need to go back.
 
 **Memory, disks and metrics**
 

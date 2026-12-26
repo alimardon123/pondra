@@ -1,5 +1,5 @@
 config-version: 2
 name: dbt_pondra
-version: 0.90.3
+version: 0.90.4
 
 macro-paths: ["macros"]
