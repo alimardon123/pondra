@@ -211,6 +211,7 @@ measure_views engine
 finish engine
 few_groups engine
 places engine
+texts engine
 sets_once engine
 nans engine
 few engine
