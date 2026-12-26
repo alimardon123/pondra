@@ -47,7 +47,14 @@ pub(crate) fn pass() -> crate::passes::Pass {
     crate::passes::Pass { name: "by_name.wanted", order: 9, words: vec!["using", "pondra_by_name", "pondra_by_all", "pondra_by_position"], marks: vec![&["by", "name"], &["by", "position"], &["set", "*"], &["insert", "*"]], literals: false, run: crate::passes::Run::Wants(wanted) }
 }
 
-fn wanted(sql: &str) -> bool { crate::text::has_word_ci(sql, &["insert", "merge"]) }
+/// Whether an INSERT or a MERGE says one of the words `pass` is triggered by.
+fn wanted(sql: &str) -> bool {
+    static WORDS: crate::text::Look = crate::text::Look::new(&["using", "pondra_by_name", "pondra_by_all", "pondra_by_position", "by", "*"], || {
+        const GAP: &str = r"(?:\s|--[^\n]*\n|/\*(?s:.*?)\*/)"; // (what may stand between two words)
+        regex::Regex::new(&format!(r"(?i)\busing\b|\bpondra_by_(?:name|all|position)\b|\bby{GAP}+(?:name|position)\b|\b(?:set|insert){GAP}*\*")).expect("a regex")
+    });
+    crate::text::has_word_ci(sql, &["insert", "merge"]) && WORDS.is_match(sql)
+}
 
 /// The front's tree pass (`front::Trees`): before any that reads an INSERT's columns.
 pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "by_name.listed", order: 7, looks: &["by_name.wanted"], run: tree } }
