@@ -40,7 +40,7 @@ pub type Encode = fn(&SchemaRef, &[RecordBatch], &Status, Keep<'_>) -> Result<Ve
 /// The formats, JSON first: an answer is JSON when no format is named, or one this build doesn't have.
 const FORMATS: &[Format] = &[
     Format { name: "json", content_type: "application/json", shape: Some(Shape::Json), whole: |_, b, _, _| json(b) },
-    Format { name: "table", content_type: "text/plain", shape: None, whole: |_, b, _, _| Ok(pretty_format_batches(&b.iter().map(|b| as_text(b, false).map(|t| t.into_owned())).collect::<Result<Vec<_>>>()?)?.to_string().into_bytes()) },
+    Format { name: "table", content_type: "text/plain", shape: None, whole: |_, b, _, _| Ok(pretty_format_batches(&b.iter().map(|b| as_text(b, Written::Text).map(|t| t.into_owned())).collect::<Result<Vec<_>>>()?)?.to_string().into_bytes()) },
     Format { name: "typed", content_type: "application/json", shape: None, whole: |_, b, _, keep| typed(b, SHOWN, keep) },
     Format { name: "arrow", content_type: "application/vnd.apache.arrow.stream", shape: Some(Shape::Arrow), whole: |_, b, _, _| arrow_stream(b) },
     Format { name: "csv", content_type: "text/csv; charset=utf-8", shape: Some(Shape::Csv(b',')), whole: |_, b, _, _| csv(b, b',') },
@@ -727,28 +727,46 @@ pub fn json<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>) -> Result<Ve
 pub struct Shown {
     show_of: Option<ShowOf>,
     marked: Option<fn(&Field) -> Option<Field>>,
+    text: Option<TextOf>,
 }
 
 type ShowOf = fn(&Field) -> Option<fn(&ArrayRef) -> anyhow::Result<ArrayRef>>;
+/// A column's values as SQL's cast to text writes them (`casts::texts`).
+type TextOf = fn(&ArrayRef) -> datafusion::common::Result<ArrayRef>;
 
 impl crate::registry::Section for Shown {
     const NAME: &'static str = "text answers";
 }
 
 impl Shown {
-    pub fn set(&mut self, show_of: ShowOf, marked: fn(&Field) -> Option<Field>) { *self = Shown { show_of: Some(show_of), marked: Some(marked) } }
+    pub fn set(&mut self, show_of: ShowOf, marked: fn(&Field) -> Option<Field>, text: TextOf) { *self = Shown { show_of: Some(show_of), marked: Some(marked), text: Some(text) } }
+}
+
+/// What an answer's values are written as (`as_text`): JSON; text, which has no lists and structs (a CSV, a text table, a
+/// spreadsheet); a CSV that formats its days and times itself (`DATE_FORMAT`); or Parquet, which keeps its columns' types.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Written {
+    Json,
+    Text,
+    Formatted,
+    Parquet,
 }
 
 /// `b` as a text answer writes it (`Shown`): each column of a type whose storage isn't text as its text, but for one a JSON
-/// answer (`json`) writes as JSON itself, a struct marked as one (FILE's object); and each address and interval inside a list,
-/// a struct or a map as its text (`interval_math::spans_as_text`). A batch with none, nearly every one, is as it was.
-pub fn as_text(b: &RecordBatch, json: bool) -> Result<std::borrow::Cow<'_, RecordBatch>> {
+/// answer writes as JSON itself, a struct marked as one (FILE's object); each address and interval inside a list,
+/// a struct or a map as its text (`interval_math::spans_as_text`); a list, a struct or a map where the answer has no such value,
+/// as a cast to text writes it; and so a day or a time outside the years 1 to 9999 (`far`), in a column whose others are as Arrow writes them.
+/// A batch with none, nearly every one, is as it was.
+pub fn as_text(b: &RecordBatch, to: Written) -> Result<std::borrow::Cow<'_, RecordBatch>> {
     use crate::interval_math::{holds_spans, spans_as_text};
     use std::borrow::Cow;
-    let registered = crate::registry::get().find::<Shown>().and_then(|s| s.show_of);
+    let (registered, text) = crate::registry::get().find::<Shown>().map_or((None, None), |s| (s.show_of, s.text));
+    let flat = matches!(to, Written::Text | Written::Formatted);
     let object = |f: &Field| f.data_type().is_nested() && f.metadata().contains_key(crate::type_names::MARK);
-    let show_of = |f: &Field| registered.and_then(|of| of(f)).filter(|_| !(json && object(f)));
-    if !b.schema_ref().fields().iter().any(|f| holds_spans(f.data_type()) || show_of(f).is_some()) {
+    let show_of = |f: &Field| registered.and_then(|of| of(f)).filter(|_| flat || !object(f));
+    let far = |c: &ArrayRef| matches!(to, Written::Json | Written::Text) && far(c);
+    let own = |f: &Field, c: &ArrayRef| holds_spans(f.data_type()) || show_of(f).is_some() || text.is_some() && (flat && f.data_type().is_nested() || far(c));
+    if !b.schema_ref().fields().iter().zip(b.columns()).any(|(f, c)| own(f, c)) {
         return Ok(Cow::Borrowed(b));
     }
     let (mut fields, mut columns) = (vec![], vec![]);
@@ -757,12 +775,69 @@ pub fn as_text(b: &RecordBatch, json: bool) -> Result<std::borrow::Cow<'_, Recor
             Some(show) => (Field::new(f.name(), DataType::Utf8, f.is_nullable()), show(c)?),
             None => (f.as_ref().clone(), c.clone()),
         };
-        let c = spans_as_text(&c)?;
+        let c = match (spans_as_text(&c)?, text) {
+            (c, Some(text)) if flat && c.data_type().is_nested() => text(&c)?,
+            (c, Some(text)) if far(&c) => far_as_text(&c, text)?,
+            (c, _) => c,
+        };
         fields.push(field.with_data_type(c.data_type().clone()));
         columns.push(c);
     }
     let schema = Arc::new(Schema::new_with_metadata(fields, b.schema_ref().metadata().clone()));
     Ok(Cow::Owned(RecordBatch::try_new_with_options(schema, columns, &datafusion::arrow::array::RecordBatchOptions::new().with_row_count(Some(b.num_rows())))?))
+}
+
+/// The first and the last day or time of the years 1 to 9999, as a type counts them. Outside them Arrow's formatter writes a day
+/// as no reader here or elsewhere does (`+12000-02-03`), and past the year 262142 it fails: a CSV stopped at such a day, and a
+/// JSON answer held the failure's words in its place. (A count of nanoseconds never leaves them.)
+fn near(t: &DataType) -> Option<(i64, i64)> {
+    let of = |a_second: i64| Some((-62_135_596_800 * a_second, 253_402_300_800 * a_second - 1));
+    match t {
+        DataType::Date32 => Some((-719_162, 2_932_896)),
+        DataType::Timestamp(TimeUnit::Second, _) => of(1),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => of(1_000),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => of(1_000_000),
+        _ => None,
+    }
+}
+
+/// Whether a column holds, at any depth, a day or a time outside those years (`near`).
+fn far(c: &ArrayRef) -> bool {
+    use datafusion::arrow::array::{Array, ArrayData};
+    fn outside<T: Copy + Into<i64> + Ord>(v: &[T], (first, last): (i64, i64)) -> bool {
+        v.iter().min().is_some_and(|&v| v.into() < first) || v.iter().max().is_some_and(|&v| v.into() > last)
+    }
+    fn held(d: &ArrayData) -> bool {
+        match near(d.data_type()) {
+            Some(years) if d.data_type() == &DataType::Date32 => outside(&d.buffer::<i32>(0)[..d.len()], years),
+            Some(years) => outside(&d.buffer::<i64>(0)[..d.len()], years),
+            None => d.child_data().iter().any(held),
+        }
+    }
+    crate::nested::holds(c.data_type(), &|t| near(t).is_some()) && held(&c.to_data())
+}
+
+/// `c` with its days and times, at any depth, as texts: one outside `near`'s years as `text` writes it (a time's with the `T`
+/// that Arrow's have), any other as Arrow writes it.
+fn far_as_text(c: &ArrayRef, text: TextOf) -> datafusion::common::Result<ArrayRef> {
+    use datafusion::arrow::array::{Array, AsArray, BooleanArray, StringArray};
+    use datafusion::arrow::compute::{cast, kernels::zip::zip, not, nullif};
+    use datafusion::arrow::datatypes::Int64Type;
+    let Some((first, last)) = near(c.data_type()) else {
+        let to = crate::nested::retyped(c.data_type(), &|t| near(t).map(|_| DataType::Utf8));
+        return crate::nested::rebuilt(c, &to, &|c, _| far_as_text(c, text));
+    };
+    let counts = match c.data_type() {
+        DataType::Date32 => cast(&cast(c, &DataType::Int32)?, &DataType::Int64)?,
+        _ => cast(c, &DataType::Int64)?,
+    };
+    let far: BooleanArray = counts.as_primitive::<Int64Type>().iter().map(|v| Some(v.is_some_and(|v| v < first || v > last))).collect();
+    let texts = cast(&text(&nullif(c, &not(&far)?)?)?, &DataType::Utf8)?;
+    let texts: StringArray = match c.data_type() {
+        DataType::Date32 => texts.as_string::<i32>().clone(),
+        _ => texts.as_string::<i32>().iter().map(|v| v.map(|v| v.replacen(' ', "T", 1))).collect(),
+    };
+    Ok(zip(&far, &texts, &cast(&nullif(c, &far)?, &DataType::Utf8)?)?)
 }
 
 /// arrow-json's writer as every answer's JSON is written: a NULL as `null` (`nulls`) or left out, and a map's every entry
@@ -877,7 +952,7 @@ impl arrow_json::writer::Encoder for Entries<'_> {
 fn json_array<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>, nulls: bool) -> Result<Vec<u8>> {
     let mut w = json_writer(nulls, false).build::<_, arrow_json::writer::JsonArray>(Vec::new());
     for b in batches {
-        w.write(as_text(b, true)?.as_ref())?;
+        w.write(as_text(b, Written::Json)?.as_ref())?;
     }
     w.finish()?;
     Ok(w.into_inner())
@@ -892,7 +967,7 @@ pub fn json_file(b: &RecordBatch) -> Result<Vec<u8>> { lines_of([b], true) }
 fn lines_of<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>, file: bool) -> Result<Vec<u8>> {
     let mut w = json_writer(false, file).build::<_, arrow_json::writer::LineDelimited>(Vec::new());
     for b in batches {
-        w.write(as_text(b, true)?.as_ref())?;
+        w.write(as_text(b, Written::Json)?.as_ref())?;
     }
     w.finish()?;
     Ok(w.into_inner())
@@ -962,11 +1037,12 @@ enum Cells<'a> {
 }
 
 /// `b`'s rows as CSV lines, added to `out`, its names' line first where `header`: as arrow-csv writes them, but for an empty string,
-/// which is `""` as Postgres writes it (a NULL is nothing, so the two were one), and bytes (`csv_columns`).
+/// which is `""` as Postgres writes it (a NULL is nothing, so the two were one), bytes, and lists, structs and maps, which it
+/// refuses (`csv_columns`).
 pub fn csv_rows(b: &RecordBatch, delimiter: u8, header: bool, out: &mut Vec<u8>) -> Result<()> {
     use datafusion::arrow::array::{Array, AsArray};
     use datafusion::arrow::error::ArrowError;
-    let b = csv_columns(b)?;
+    let b = csv_columns(b, Written::Text)?;
     if let Some(c) = b.columns().iter().find(|c| c.data_type().is_nested()) {
         return Err(ArrowError::CsvError(format!("Nested type {} is not supported in CSV", c.data_type())).into()); // (arrow-csv's words, and so its SQLSTATE)
     }
@@ -1052,9 +1128,9 @@ fn csv_end(start: usize, out: &mut Vec<u8>) {
 
 /// `b` as a CSV writes it: a type's whose storage isn't its text as its text (`as_text`), and bytes as Postgres writes them, `\x00ff`
 /// (bare hex, Arrow's, was read back as the bytes of its letters).
-pub fn csv_columns(b: &RecordBatch) -> Result<std::borrow::Cow<'_, RecordBatch>> {
+pub fn csv_columns(b: &RecordBatch, to: Written) -> Result<std::borrow::Cow<'_, RecordBatch>> {
     use std::borrow::Cow;
-    let b = as_text(b, false)?;
+    let b = as_text(b, to)?;
     if !b.schema_ref().fields().iter().any(|f| is_bytes(f.data_type())) {
         return Ok(b);
     }
@@ -1093,7 +1169,7 @@ fn hex(c: &ArrayRef) -> Result<ArrayRef> {
 
 /// A Parquet file of the rows (intervals as text: `storable`).
 fn parquet(batches: &[RecordBatch]) -> Result<Vec<u8>> {
-    let batches = batches.iter().map(|b| storable(as_text(b, true)?.as_ref())).collect::<Result<Vec<_>>>()?; // (an INET's text; a FILE stays a struct)
+    let batches = batches.iter().map(|b| storable(as_text(b, Written::Parquet)?.as_ref())).collect::<Result<Vec<_>>>()?; // (an INET's text; a FILE stays a struct)
     let schema = batches.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(Schema::empty()));
     let mut w = datafusion::parquet::arrow::ArrowWriter::try_new(Vec::new(), schema, None)?;
     for b in &batches {
