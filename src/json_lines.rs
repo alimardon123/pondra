@@ -40,10 +40,12 @@ pub struct Rows {
     in_string: bool,
     /// The byte before was a backslash in a string, so this one is part of an escape.
     escaped: bool,
+    /// Where the object being read starts in what is written.
+    began: usize,
 }
 
 impl Rows {
-    pub fn new() -> Rows { Rows { mode: Mode::Start { bom: 0 }, depth: 0, in_string: false, escaped: false } }
+    pub fn new() -> Rows { Rows { mode: Mode::Start { bom: 0 }, depth: 0, in_string: false, escaped: false, began: 0 } }
 
     /// The next piece of the text. Each object it ends is written to `out` on a line of its own. A line's end outside a string
     /// is a space, so `{"a": 1⏎2}` is `{"a": 1 2}` and the reader refuses it, where `12` would be read. Refused text is named.
@@ -76,34 +78,61 @@ impl Rows {
         let mut run = at; // (the first byte not yet written)
         let mut i = at;
         while i < bytes.len() {
-            let b = bytes[i];
-            i += 1;
-            if self.in_string {
-                self.string_byte(b);
-                continue;
-            }
-            match b {
-                b'"' => self.in_string = true,
-                b'{' | b'[' => self.depth += 1,
-                b'}' | b']' => {
-                    self.depth -= 1;
-                    if self.depth == 0 {
-                        out.extend_from_slice(&bytes[run..i]);
-                        out.push(b'\n');
-                        self.close_object();
+            // (a block's marks at once; one with a backslash, or behind one, a byte at a time, as is what is less than a block)
+            let block = bytes[i..].first_chunk::<BLOCK>().filter(|_| !self.escaped).map(marks).filter(|m| !m.escapes);
+            let Some(m) = block else {
+                for &b in &bytes[i..(i + BLOCK).min(bytes.len())] {
+                    i += 1;
+                    if self.in_string {
+                        self.string_byte(b);
+                    } else if b == b'"' {
+                        self.in_string = true;
+                    } else if self.bracket(b, bytes, &mut run, i, out) {
                         return i;
                     }
                 }
-                b'\n' | b'\r' => {
-                    out.extend_from_slice(&bytes[run..i - 1]);
-                    out.push(b' ');
-                    run = i;
+                continue;
+            };
+            let strings = m.strings(self.in_string);
+            let mut left = m.others & !strings;
+            while left != 0 {
+                let at = i + left.trailing_zeros() as usize;
+                left &= left - 1;
+                if self.bracket(bytes[at], bytes, &mut run, at + 1, out) {
+                    self.in_string = false;
+                    return at + 1;
                 }
-                _ => {}
             }
+            self.in_string = strings >> (BLOCK - 1) == 1;
+            i += BLOCK;
         }
-        out.extend_from_slice(&bytes[run..i]);
+        out.extend_from_slice(&bytes[run..]);
         i
+    }
+
+    /// `b`, the byte before `end` and outside any string: a bracket, a line's end, or nothing of note. True where it closes the object,
+    /// whose bytes from `run` on are written then.
+    #[inline(always)]
+    fn bracket(&mut self, b: u8, bytes: &[u8], run: &mut usize, end: usize, out: &mut Vec<u8>) -> bool {
+        match b {
+            b'{' | b'[' => self.depth += 1,
+            b'}' | b']' => {
+                self.depth -= 1;
+                if self.depth == 0 {
+                    out.extend_from_slice(&bytes[*run..end]);
+                    out.push(b'\n');
+                    self.close_object();
+                    return true;
+                }
+            }
+            b'\n' | b'\r' => {
+                out.extend_from_slice(&bytes[*run..end - 1]);
+                out.push(b' ');
+                *run = end;
+            }
+            _ => {}
+        }
+        false
     }
 
     /// A byte in a string. A quote ends the string, unless a backslash before it escapes it.
@@ -127,8 +156,12 @@ impl Rows {
     /// An object starts: its `{` is written, and the bytes after it are the object's.
     fn open(&mut self, out: &mut Vec<u8>) {
         self.depth = 1;
+        self.began = out.len();
         out.push(b'{');
     }
+
+    /// How much of the `written` bytes are whole objects. The caller takes those away, and leaves the one being read.
+    fn ended(&mut self, written: usize) -> usize { if self.depth == 0 { written } else { std::mem::replace(&mut self.began, 0) } }
 
     /// A byte outside any object: white space, the start of an object, or what the list or the text around it allows. Refused
     /// as its words say.
@@ -188,6 +221,40 @@ impl Rows {
     }
 }
 
+/// The bytes looked at together.
+const BLOCK: usize = 64;
+
+/// Which bytes of a block say how its objects lie, the first in the lowest bit.
+#[derive(Debug, PartialEq)]
+struct Marks {
+    quotes: u64,
+    /// Brackets that open or close, and line ends.
+    others: u64,
+    /// It has a backslash.
+    escapes: bool,
+}
+
+impl Marks {
+    /// The bytes from each quote that opens a string to the one before its close, of a block that starts inside one or not.
+    fn strings(&self, inside: bool) -> u64 {
+        let strings = [1, 2, 4, 8, 16, 32].iter().fold(self.quotes, |m, by| m ^ m << by);
+        if inside { !strings } else { strings }
+    }
+}
+
+/// A block's marks. (Loops with nothing between their steps: the compiler makes them compare sixteen bytes at once.)
+#[inline(always)]
+fn marks(block: &[u8; BLOCK]) -> Marks {
+    // (each byte 0 or 1, eight of them side by side by one multiplication)
+    let bits = |is: [u8; BLOCK]| (0..8).fold(0, |m, i| m | (u64::from_le_bytes(is.as_chunks().0[i]).wrapping_mul(0x0102_0408_1020_4080) >> 56) << (8 * i));
+    let is = |b: u8, mark: u8| u8::from(b == mark);
+    Marks {
+        quotes: bits(block.map(|b| is(b, b'"'))),
+        others: bits(block.map(|b| is(b | 0x20, b'{') | is(b | 0x20, b'}') | is(b, b'\n') | is(b, b'\r'))), // (`[` is `{` but for 0x20, and `]` is `}`)
+        escapes: block.iter().fold(0, |m, b| m | is(*b, b'\\')) != 0,
+    }
+}
+
 fn is_space(b: u8) -> bool { matches!(b, b' ' | b'\t' | b'\n' | b'\r') }
 
 /// A byte as a message shows it.
@@ -227,42 +294,64 @@ fn skip_start(head: &[u8]) -> &[u8] {
 }
 
 /// A file's pieces through `Rows`: the same bytes, each object a line of its own, or the refusal at the first text it can't take.
-pub fn lines(bytes: BoxStream<'static, datafusion::error::Result<Bytes>>) -> BoxStream<'static, datafusion::error::Result<Bytes>> {
-    let state = Lines { input: bytes, rows: Rows::new(), done: false };
+pub fn lines(bytes: Pieces) -> Pieces { whole_rows(bytes, Some(Rows::new()), 0) }
+
+/// The pieces of a file.
+pub type Pieces = BoxStream<'static, datafusion::error::Result<Bytes>>;
+
+/// A file's pieces joined and cut again, `least` bytes each or more, so that each ends where an object does. `rows`: the file's
+/// objects lie anyhow, and go through it (`lines`). None: they are one a line, so a line's end ends one.
+pub fn whole_rows(bytes: Pieces, rows: Option<Rows>, least: usize) -> Pieces {
+    let state = Whole { input: bytes, rows, out: vec![], least, done: false };
     futures::stream::unfold(state, |mut s| async move {
-        loop {
-            if s.done {
-                return None;
-            }
-            match s.input.next().await {
+        while !s.done {
+            let chunk = s.input.next().await;
+            s.done = !matches!(chunk, Some(Ok(_)));
+            let whole = match chunk {
+                Some(Err(e)) => return Some((Err(e), s)),
                 Some(Ok(chunk)) => {
-                    let mut out = vec![];
-                    if let Err(words) = s.rows.push(&chunk, &mut out) {
+                    let pushed = match &mut s.rows {
+                        Some(rows) => rows.push(&chunk, &mut s.out),
+                        None => Ok(s.out.extend_from_slice(&chunk)),
+                    };
+                    if let Err(words) = pushed {
                         s.done = true;
                         return Some((Err(refused(words)), s));
                     }
-                    if !out.is_empty() {
-                        return Some((Ok(Bytes::from(out)), s));
+                    if s.out.len() < s.least {
+                        continue;
+                    }
+                    match &mut s.rows {
+                        Some(rows) => rows.ended(s.out.len()),
+                        None => s.out.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1),
                     }
                 }
-                Some(Err(e)) => {
-                    s.done = true;
-                    return Some((Err(e), s));
-                }
                 None => {
-                    s.done = true;
-                    return s.rows.finish().err().map(|words| (Err(refused(words)), s));
+                    if let Some(Err(words)) = s.rows.as_ref().map(Rows::finish) {
+                        return Some((Err(refused(words)), s));
+                    }
+                    s.out.len()
                 }
+            };
+            if whole > 0 {
+                let mut rest = Vec::with_capacity(s.least + s.least / 8);
+                rest.extend_from_slice(&s.out[whole..]);
+                s.out.truncate(whole);
+                return Some((Ok(Bytes::from(std::mem::replace(&mut s.out, rest))), s));
             }
         }
+        None
     })
     .boxed()
 }
 
-/// The state `lines` carries from one piece to the next.
-struct Lines {
-    input: BoxStream<'static, datafusion::error::Result<Bytes>>,
-    rows: Rows,
+/// The state `whole_rows` carries from one piece to the next.
+struct Whole {
+    input: Pieces,
+    rows: Option<Rows>,
+    /// What isn't given yet.
+    out: Vec<u8>,
+    least: usize,
     done: bool,
 }
 
@@ -414,6 +503,60 @@ mod tests {
         let got: Vec<Bytes> = lines(input).try_collect().await.unwrap();
         let text: Vec<u8> = got.iter().flat_map(|b| b.iter().copied()).collect();
         assert_eq!(text, b"{\"a\": 1}\n{\"a\": 2}\n");
+    }
+
+    /// Pieces of so many bytes at least, each of them whole objects, however the file is cut and however its objects lie.
+    #[tokio::test]
+    async fn pieces_end_where_an_object_does() {
+        let objects: Vec<String> = (0..200).map(|i| format!("{{\"a\": {i}, \"s\": \"{}\"}}", "}\\\"{".repeat(i % 7))).collect();
+        let (list, a_line) = (format!("[{}]", objects.join(",\n")), objects.iter().map(|o| format!("{o}\n")).collect::<String>());
+        for (text, rows) in [(&list, true), (&a_line, true), (&a_line, false)] {
+            for (cut, least) in [(1, 0), (7, 100), (64, 100), (1000, 300), (100_000, 300), (64, 100_000)] {
+                let input: Vec<_> = text.as_bytes().chunks(cut).map(|p| Ok(Bytes::copy_from_slice(p))).collect();
+                let pieces: Vec<Bytes> = whole_rows(futures::stream::iter(input).boxed(), rows.then(Rows::new), least).try_collect().await.unwrap();
+                assert!(pieces.iter().all(|p| p.starts_with(b"{\"a\"") && p.ends_with(b"}\n")), "cut at {cut}, {least} or more");
+                assert!(pieces[..pieces.len() - 1].iter().all(|p| p.len() + cut + 60 >= least), "cut at {cut}, {least} or more");
+                assert_eq!(pieces.concat(), a_line.as_bytes(), "cut at {cut}, {least} or more");
+            }
+        }
+    }
+
+    /// Objects looked at 64 bytes at a time and a byte at a time are the same objects.
+    #[test]
+    fn blocks_are_read_as_bytes_are() {
+        let mut seed = 5u64;
+        let mut below = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let (mut read, mut refused) = (0, 0);
+        for _ in 0..3000 {
+            let mut text = String::from(["", "["][below(2)]);
+            for _ in 0..below(4) {
+                let mut open = vec!["}"];
+                text.push('{');
+                for _ in 0..below(50) {
+                    match below(9) {
+                        0 => (text.push('{'), open.push("}")).0,
+                        1 => (text.push('['), open.push("]")).0,
+                        2 if open.len() > 1 => text.push_str(open.pop().unwrap()),
+                        3 | 4 => {
+                            let inside: String = (0..below(40)).map(|_| ["a", "{", "}", "]", ",", "\\\"", "\\\\", "\n", "é"][below(9)]).collect();
+                            text += &format!("\"{inside}\"");
+                        }
+                        _ => text.push_str(["\n", "\r\n ", "1", ", ", ": ", "null"][below(6)]),
+                    }
+                }
+                text.extend(open.into_iter().rev());
+                text.push_str([",", ",\n", "\n"][below(3)]);
+            }
+            text.push_str(["", "{}]", "]"][below(3)]);
+            let (whole, bytes) = (rows_of(text.as_bytes(), 0), rows_of(text.as_bytes(), 1));
+            assert_eq!(whole, bytes, "{text}");
+            assert_eq!(rows_of(text.as_bytes(), 100), bytes, "{text}");
+            *(if whole.is_ok() { &mut read } else { &mut refused }) += 1;
+        }
+        assert!(read > 500 && refused > 500, "{read} read, {refused} refused");
     }
 
     /// A stream that is refused ends with the refusal, its code 22P02, and nothing after it.

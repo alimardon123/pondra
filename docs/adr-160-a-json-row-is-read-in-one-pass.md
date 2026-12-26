@@ -19,6 +19,10 @@ took for 216 MB, 636 were left when no column at all was read. Everything that t
    inside each other. They word every refusal, as before.
 5. **The same answers, by test.** The crate reads 3,000 made-up files (keys in and out of order, missing, twice, escaped, longer than sixteen bytes; bytes
    broken at random) in one pass and a byte at a time, which only the states can read, and compares.
+6. **A text that can only be gone through from its start is decoded beside whoever goes through it** (`file_numbers::decoded_beside`): a file that is
+   one list, one whose objects lie over several lines, a compressed one. It can't be cut into pieces for every core before it is read. So one task
+   cuts it into megabytes that end where an object does (`json_lines::whole_rows`), and each is decoded on a core of its own, the rows in the file's order.
+   The cut looks at 64 bytes at a time: which of them lie in strings, and which of the rest are brackets or line ends.
 
 ## What it gives
 
@@ -40,4 +44,5 @@ TABLE
 
 ## Not covered
 
-A number is still read twice, once for its end and once for its value. A file that is one long list is cut into rows before (`json_lines`).
+A number is still read twice, once for its end and once for its value. A compressed CSV is read on one core: where one of its records ends is known only
+from its start, quotes and all.

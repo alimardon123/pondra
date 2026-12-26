@@ -7,9 +7,11 @@
 use datafusion::arrow::array::{Array, ArrayRef, ArrowNativeTypeOp, AsArray, PrimitiveBuilder, StringArray};
 use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, Schema, SchemaRef};
 use datafusion::arrow::error::ArrowError;
-use datafusion::arrow::json::reader::infer_json_schema;
+use datafusion::arrow::json::reader::{infer_json_schema, Decoder};
 use datafusion::arrow::json::ReaderBuilder;
+use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::Session;
+use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::Statistics;
 use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
@@ -34,8 +36,9 @@ use datafusion_datasource::boundary_stream::AlignedBoundaryStream;
 use datafusion_datasource::decoder::{deserialize_stream, DecoderDeserializer};
 use crate::codes::Coded;
 use crate::file_shape::{syntax_of, Cut, Syntax};
-use crate::json_lines::lines;
 use crate::file_refusals::{Files, Said, Unread, LINES_IN_VALUES};
+use crate::json_lines::{lines, whole_rows, Pieces, Rows};
+use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
 use std::ops::Range;
@@ -252,7 +255,7 @@ impl FileOpener for Opener {
             return Err(DataFusionError::Internal("a JSON file read whole is never read by a range of its bytes".to_string()));
         }
         let (store, files, compression, whole) = (self.store.clone(), self.files.clone(), self.compression, self.whole);
-        let reader = ReaderBuilder::new(files.columns.clone()).with_coerce_primitive(true).with_strict_mode(self.strict).with_batch_size(self.rows);
+        let (strict, rows) = (self.strict, self.rows);
         Ok(Box::pin(async move {
             let (at, size, name) = (file.object_meta.location.clone(), file.object_meta.size, name_of(&file));
             let bytes = match file.range {
@@ -260,11 +263,42 @@ impl FileOpener for Opener {
                 None => crate::buckets::streamed(store.get(&at).await?),
             };
             let bytes = compression.convert_stream(bytes.map_err(DataFusionError::from).boxed())?;
-            let bytes = (if whole { lines(bytes) } else { bytes }).fuse();
-            let rows = deserialize_stream(bytes, DecoderDeserializer::new(JsonDecoder::new(reader.build_decoder()?)));
+            let columns = files.columns.clone();
+            let decoder = move || ReaderBuilder::new(columns.clone()).with_coerce_primitive(true).with_strict_mode(strict).with_batch_size(rows).build_decoder();
+            let rows = match whole || compression != FileCompressionType::UNCOMPRESSED {
+                true => decoded_beside(whole_rows(bytes, whole.then(Rows::new), PIECE), decoder),
+                false => deserialize_stream(bytes.fuse(), DecoderDeserializer::new(JsonDecoder::new(decoder()?))),
+            };
             Ok(rows.map_err(move |e| files.refused(e.into(), &name, false)).boxed())
         }))
     }
+}
+
+/// The bytes of a file decoded together, where its text can only be gone through from its start: a list, or a compressed file.
+const PIECE: usize = 1 << 20;
+
+/// The rows of `pieces`, each some whole rows of a file, in their order. Whoever goes through the file's text is one core, so the pieces
+/// are decoded on the others, one a core at most.
+fn decoded_beside(pieces: Pieces, decoder: impl Fn() -> std::result::Result<Decoder, ArrowError> + Clone + Send + 'static) -> BoxStream<'static, std::result::Result<RecordBatch, ArrowError>> {
+    let decoded = pieces.map(move |piece| {
+        let decoder = decoder.clone();
+        let rows = move |mut piece: Bytes| -> std::result::Result<Vec<RecordBatch>, ArrowError> {
+            let (mut decoder, mut rows) = (decoder()?, vec![]);
+            loop {
+                let used = decoder.decode(&piece)?;
+                bytes::Buf::advance(&mut piece, used);
+                match decoder.flush()? {
+                    Some(batch) => rows.push(batch),
+                    None => return Ok(rows),
+                }
+            }
+        };
+        async move {
+            let piece = piece.map_err(ArrowError::from)?;
+            SpawnedTask::spawn(async move { rows(piece) }).join_unwind().await.map_err(|e| ArrowError::from_external_error(Box::new(e)))?
+        }
+    });
+    decoded.buffered(crate::env::cores()).map_ok(|rows| futures::stream::iter(rows.into_iter().map(Ok))).try_flatten().boxed()
 }
 
 /// DataFusion's CSV format, its files read by `CsvText`: the same reads, with each range of a file read through `Checked`.
