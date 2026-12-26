@@ -1008,10 +1008,19 @@ impl AggregateExec {
             .filter(|idx| group_by.groups.iter().all(|group| !group[*idx]))
             .collect();
 
-        let input_order_mode = if indices.len() == groupby_exprs.len()
-            && !indices.is_empty()
-            && group_by.groups.len() == 1
-        {
+        // One value in every row orders nothing: no group ends where it changes, and
+        // the groups of ordered input are found a row at a time
+        let sorted = indices.len() == groupby_exprs.len() && group_by.groups.len() == 1;
+        let indices: Vec<usize> = indices
+            .into_iter()
+            .filter(|idx| {
+                input_eq_properties
+                    .is_expr_constant(&groupby_exprs[*idx])
+                    .is_none()
+            })
+            .collect();
+
+        let input_order_mode = if sorted && !indices.is_empty() {
             InputOrderMode::Sorted
         } else if !indices.is_empty() {
             InputOrderMode::PartiallySorted(indices)
@@ -4357,6 +4366,46 @@ mod tests {
         Ok(())
     }
 
+    /// A group key with one value in every row (`WHERE a = 1 GROUP BY a, b`) is in
+    /// order, but takes no part in what the aggregate goes by.
+    #[test]
+    fn a_constant_orders_no_groups() -> Result<()> {
+        use crate::expressions::{binary, lit};
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]));
+        let mode_of = |sorted_by: Option<&str>, constant: &str, keys: &[&str]| {
+            let mut input =
+                TestMemoryExec::try_new(&[vec![]], Arc::clone(&schema), None)?;
+            if let Some(c) = sorted_by {
+                let by = PhysicalSortExpr::new_default(col(c, &schema)?);
+                input = input.try_with_sort_information(vec![[by].into()])?;
+            }
+            let is = datafusion_expr::Operator::Eq;
+            let one = binary(col(constant, &schema)?, is, lit(1), &schema)?;
+            let input = Arc::new(TestMemoryExec::update_cache(&Arc::new(input)));
+            let input = Arc::new(FilterExecBuilder::new(one, input).build()?);
+            let keys = keys.iter().map(|k| Ok((col(k, &schema)?, k.to_string())));
+            let group_by = PhysicalGroupBy::new_single(keys.collect::<Result<_>>()?);
+            let (partial, schema) = (AggregateMode::Partial, Arc::clone(&schema));
+            let agg =
+                AggregateExec::try_new(partial, group_by, vec![], vec![], input, schema)?;
+            Ok::<_, DataFusionError>(agg.input_order_mode().clone())
+        };
+        assert_eq!(mode_of(None, "a", &["a", "b"])?, InputOrderMode::Linear);
+        assert_eq!(mode_of(None, "a", &["a"])?, InputOrderMode::Linear);
+        assert_eq!(
+            mode_of(Some("a"), "b", &["a", "b"])?,
+            InputOrderMode::Sorted
+        );
+        assert_eq!(
+            mode_of(Some("a"), "a", &["b", "a"])?,
+            InputOrderMode::Linear
+        );
+        Ok(())
+    }
+
     /// Ensures for ordered input, `OrderedPartialAggregateStream` is used.
     #[tokio::test]
     async fn ordered_partial_aggregate_planning() -> Result<()> {
@@ -5993,7 +6042,10 @@ mod tests {
             ");
                 }
             }
-            Err(e) => assert!(matches!(e, DataFusionError::ResourcesExhausted(_))),
+            Err(e) => assert!(matches!(
+                e.find_root(),
+                DataFusionError::ResourcesExhausted(_)
+            )),
         }
 
         Ok(())

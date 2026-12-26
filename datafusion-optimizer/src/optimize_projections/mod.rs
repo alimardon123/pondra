@@ -497,7 +497,8 @@ fn optimize_projections(
 }
 
 /// Whether each column of `after`, what is left of `before` without the columns nobody
-/// asks for, is the one it was there (in the order they had).
+/// asks for, is the one it was there (in the order they had). What the input's columns
+/// say of each other isn't asked: an aggregate's schema has its own output's, true still.
 fn gives_as_before(after: &DFSchema, before: &DFSchema) -> bool {
     let mut had = before.iter();
     after.metadata() == before.metadata()
