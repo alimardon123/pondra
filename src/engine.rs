@@ -857,9 +857,20 @@ pub async fn view_plan(state: &datafusion::execution::SessionState, sql: &str) -
     })
 }
 
+/// The plan of `sql`, which asks a FROM item's columns for `whole_rows`: a name in it is no row (`whole_rows` asks once more, when
+/// it has written it).
+pub(crate) fn probed<'a>(state: &'a datafusion::execution::SessionState, sql: &'a str) -> futures::future::BoxFuture<'a, anyhow::Result<LogicalPlan>> {
+    Box::pin(planned_as(state, sql, None, true, false))
+}
+
 /// `planned_with`'s plan, in `state`. `again`: a VALUES refused for the two types of a column is read once more, its bare
 /// texts of the type its other rows have (`untyped::values`).
 async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree: Option<&crate::context::Parsed>, again: bool) -> anyhow::Result<LogicalPlan> {
+    planned_as(state, sql, tree, again, true).await
+}
+
+/// `planned_in`, where a name may be a FROM item's row (`rows`), or is none.
+async fn planned_as(state: &datafusion::execution::SessionState, sql: &str, tree: Option<&crate::context::Parsed>, again: bool, rows: bool) -> anyhow::Result<LogicalPlan> {
     // (a MATCH_RECOGNIZE's measure named like an input's column: DataFusion's duplicate field, said as the refusal: `Rewords`)
     // (and a query the front's looks parsed, planned from that parse, when the session parses as they did: `parsed_query`)
     let as_looks = parses_as_looks(state);
@@ -913,7 +924,7 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
             Err(_) => Err(refused), // (it parsed before)
         },
         // (a name the planner reads as a column, which a FROM item of that name is as a row: Postgres's, `whole_rows`)
-        Err(refused) if crate::whole_rows::refused(&refused.to_string()) => {
+        Err(refused) if rows && crate::whole_rows::refused(&refused.to_string()) => {
             let mut stmt = whole(read().0)??;
             match crate::whole_rows::written(state, &mut stmt, &refused.to_string()).await {
                 true => match state.statement_to_plan(stmt).await {
