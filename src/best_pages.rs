@@ -50,7 +50,7 @@ use futures::{FutureExt, StreamExt, TryStreamExt};
 use std::cmp::Ordering;
 use std::sync::{Arc, OnceLock};
 
-/// The least bytes of a scan worth two runs. (A test's are all small.)
+/// The least bytes of a scan worth two runs, unless it has eight times the rows of the first. (A test's are all small.)
 const LEAST: u64 = if cfg!(test) { 0 } else { 4 << 20 };
 
 /// The rows of the first run, and the most of a top N that has one; and the bytes of them in the file, where its rows are wide.
@@ -104,7 +104,8 @@ fn way<T>(plan: &Arc<dyn ExecutionPlan>, asked: &dyn Fn(&Arc<dyn ExecutionPlan>)
         None if plan.is::<FilterExec>() || plan.is::<ProjectionExec>() || plan.is::<UnionExec>() || plan.is::<RepartitionExec>() || plan.is::<CoalescePartitionsExec>() || plan.is::<BufferExec>() => 0,
         _ => return None,
     };
-    if plan.fetch().is_some() || !ShownExec::as_is(plan) {
+    // (a filter says of each row by itself whether it stays, whichever way it runs)
+    if plan.fetch().is_some() || !(ShownExec::as_is(plan) || plan.is::<FilterExec>()) {
         return None;
     }
     plan.children().into_iter().enumerate().skip(from).find_map(|(i, input)| {
@@ -151,7 +152,8 @@ impl Best {
             let key = bound.children().first()?.downcast_ref::<Column>()?.name().to_string();
             let floating = files.file_source().table_schema().file_schema().field_with_name(&key).ok()?.data_type().is_floating();
             let bytes: u64 = files.file_groups.iter().flat_map(|g| g.iter()).map(|f| f.effective_size()).sum();
-            (!floating && bytes >= LEAST).then(|| (scan.clone(), key))
+            let big = bytes >= LEAST || crate::optimize::rows(scan).is_some_and(|n| n >= 8 * ROWS);
+            (!floating && big).then(|| (scan.clone(), key))
         })?;
         Some(Best { scan, way, key, order: sort.expr().first().options, keeps: sort.fetch()?, left: OnceLock::new() })
     }
@@ -159,8 +161,9 @@ impl Best {
     /// The first run: `sort` over the best pages of the best file alone, its rows and its bound in `sort`'s own. None: there are no
     /// such pages, or too many may be needed.
     async fn first(&self, sort: &SortExec, ctx: &Arc<TaskContext>) -> Result<Vec<RecordBatch>> {
-        let Some((format, file, pages, left)) = self.pages(ctx).await else { return Ok(vec![]) };
-        let Some((files, best)) = config(&self.scan).zip(only(format, &file, &pages.pages, pages.rows)) else { return Ok(vec![]) };
+        let Some(Found { format, rows: of, blocks, pieces, best, left }) = self.found(ctx).await else { return Ok(vec![]) };
+        let whole = pieces.first().map(|p| PartitionedFile { range: None, ..p.clone() });
+        let Some((files, best)) = config(&self.scan).zip(whole.and_then(|f| only(format, &f, best.iter(), of))) else { return Ok(vec![]) };
         let mut groups = vec![FileGroup::new(vec![]); files.file_groups.len()];
         groups[0] = FileGroup::new(vec![best]);
         let input = swapped(sort.input(), &self.way, &read(files, groups), true)?;
@@ -172,53 +175,82 @@ impl Best {
             if let (Some(to), Some(found)) = (bound(sort), found) {
                 to.downcast_ref::<DynamicFilterPhysicalExpr>().zip(found.downcast_ref::<DynamicFilterPhysicalExpr>()).map(|(to, found)| to.update(found.current()?)).transpose()?;
             }
-        } else if pages.blocks > 1 {
+        } else if blocks > 1 {
             return Ok(vec![]); // (no bound yet: a file read whole leaves out row groups as the bound comes, one read by its pages doesn't)
         }
-        // (its other pages go on in its place, those the bound now rules out left out)
-        let left = match self.may(left) {
-            left if left.is_empty() => None,
-            left => Some(only(format, &file, &left, pages.rows).ok_or_else(|| internal_datafusion_err!("{} was read by its pages once, and can't be again", file.object_meta.location))?),
+        // (the file's other pages go on in the piece they are in, those the bound now rules out left out)
+        let left = self.may(left);
+        let mut pieces = pieces.into_iter().enumerate().map(|(i, piece)| {
+            let mut left = left.iter().filter(|(of, _)| *of == i).map(|(_, p)| p).peekable();
+            let rest = match left.peek() {
+                Some(_) => Some(only(format, &piece, left, of).ok_or_else(|| internal_datafusion_err!("{} was read by its pages once, and can't be again", piece.object_meta.location))?),
+                None => None,
+            };
+            Ok((piece, rest))
+        }).collect::<Result<Vec<_>>>()?;
+        // (each piece once: a file listed twice is read twice)
+        let mut rest = |f: &PartitionedFile| match pieces.iter().position(|(p, _)| p.object_meta.location == f.object_meta.location && p.range == f.range) {
+            Some(i) => pieces.swap_remove(i).1,
+            None => Some(f.clone()),
         };
-        let mut place = Some(left); // (its first: a file listed twice is read twice)
-        let same = |f: &PartitionedFile| f.object_meta.location == file.object_meta.location && f.range == file.range;
-        let mut rest = |f: &PartitionedFile| if same(f) { place.take().unwrap_or_else(|| Some(f.clone())) } else { Some(f.clone()) };
         let groups = files.file_groups.iter().map(|g| FileGroup::new(g.iter().filter_map(&mut rest).collect())).collect();
         self.left.set(read(files, groups)).ok();
         Ok(rows)
     }
 
-    /// The best file with enough rows, its best pages, and its others.
-    async fn pages(&self, ctx: &Arc<TaskContext>) -> Option<(&'static dyn TableFileFormat, PartitionedFile, Pages, Vec<Page>)> {
+    /// The best pages of the best file with enough rows.
+    async fn found(&self, ctx: &Arc<TaskContext>) -> Option<Found> {
         let (scan, files) = (self.scan.downcast_ref::<DataSourceExec>()?, config(&self.scan)?);
         let few = |f: &PartitionedFile| f.statistics.as_ref().and_then(|s| s.num_rows.get_value().copied()).is_some_and(|n| n < self.keeps);
         let file = files.file_source().reorder_files(files.file_groups.iter().flat_map(|g| g.iter().cloned()).collect()).into_iter().find(|f| !few(f))?;
+        // (a big file is read in pieces, each a range of its bytes; of a file listed twice, one copy's)
+        let mut pieces: Vec<PartitionedFile> = vec![];
+        let apart = |a: &PartitionedFile, b: &PartitionedFile| a.range.as_ref().zip(b.range.as_ref()).is_some_and(|(a, b)| a.end <= b.start || b.end <= a.start);
+        for f in files.file_groups.iter().flat_map(|g| g.iter()).filter(|f| f.object_meta.location == file.object_meta.location) {
+            if pieces.iter().all(|p| apart(p, f)) {
+                pieces.push(f.clone());
+            }
+        }
+        let (format, rows, blocks, pages) = self.pages(scan, ctx, &pieces).await?;
+        let a_row = pieces.iter().map(|p| p.effective_size()).sum::<u64>() / pages.iter().map(|(_, p)| p.rows.len() as u64).sum::<u64>().max(1);
+        let enough = self.keeps.max(ROWS.min((BYTES / a_row.max(1)) as usize));
+        let mut best = self.may(pages);
+        best.sort_by(|(_, a), (_, b)| order(&ends(a, self.order).0, &ends(b, self.order).0, self.order));
+        let mut n = 0; // (of rows the sort takes before its NULLs)
+        let last = best.iter().position(|(_, p)| {
+            n += p.rows.len() - if self.order.nulls_first { 0 } else { p.nulls };
+            n >= enough
+        });
+        let left = last.map_or(vec![], |last| best.split_off(last + 1));
+        // (the bound is no worse than the worst value of the first run: a page that begins past it goes unread)
+        let worst = best.iter().map(|(_, p)| ends(p, self.order).1).max_by(|a, b| order(a, b, self.order))?;
+        let may: usize = left.iter().filter(|(_, p)| order(&ends(p, self.order).0, &worst, self.order).is_lt()).map(|(_, p)| p.rows.len()).sum();
+        let all: usize = best.iter().chain(&left).map(|(_, p)| p.rows.len()).sum();
+        (n >= self.keeps && 2 * may <= all).then(|| Found { format, rows, blocks, pieces, best: best.into_iter().map(|(_, p)| p).collect(), left })
+    }
+
+    /// The pages of a file's `pieces`, each with its piece's place among them; and the file's format, its rows in all and the blocks
+    /// they read of it.
+    async fn pages(&self, scan: &DataSourceExec, ctx: &Arc<TaskContext>, pieces: &[PartitionedFile]) -> Option<(&'static dyn TableFileFormat, usize, usize, Vec<(usize, Page)>)> {
         for format in crate::file_formats::all() {
-            let Some(Pages { rows, blocks, pages }) = format.pages(scan, ctx, &file, &self.key).await else { continue };
-            let a_row = file.effective_size() / pages.iter().map(|p| p.rows.len() as u64).sum::<u64>().max(1);
-            let enough = self.keeps.max(ROWS.min((BYTES / a_row.max(1)) as usize));
-            let mut pages = self.may(pages);
-            pages.sort_by(|a, b| order(&ends(a, self.order).0, &ends(b, self.order).0, self.order));
-            let mut n = 0; // (of rows the sort takes before its NULLs)
-            let best = pages.iter().position(|p| {
-                n += p.rows.len() - if self.order.nulls_first { 0 } else { p.nulls };
-                n >= enough
-            });
-            let left = best.map_or(vec![], |best| pages.split_off(best + 1));
-            // (the bound is no worse than the worst value of the first run: a page that begins past it goes unread)
-            let worst = pages.iter().map(|p| ends(p, self.order).1).max_by(|a, b| order(a, b, self.order))?;
-            let may: usize = left.iter().filter(|p| order(&ends(p, self.order).0, &worst, self.order).is_lt()).map(|p| p.rows.len()).sum();
-            let all: usize = pages.iter().chain(&left).map(|p| p.rows.len()).sum();
-            return (n >= self.keeps && 2 * may <= all).then_some((format, file, Pages { rows, blocks, pages }, left));
+            let (mut of, mut in_all, mut all) = (0, 0, vec![]);
+            for (i, piece) in pieces.iter().enumerate() {
+                let Some(Pages { rows, blocks, pages }) = format.pages(scan, ctx, piece, &self.key).await else { break };
+                (of, in_all) = (rows, in_all + blocks);
+                all.push(pages.into_iter().map(move |p| (i, p)));
+            }
+            if all.len() == pieces.len() {
+                return Some((format, of, in_all, all.into_iter().flatten().collect()));
+            }
         }
         None
     }
 
     /// Those of `pages` that may hold a row the scan's filter, with its bound as it is now, lets by.
-    fn may(&self, mut pages: Vec<Page>) -> Vec<Page> {
+    fn may(&self, mut pages: Vec<(usize, Page)>) -> Vec<(usize, Page)> {
         let Some(source) = config(&self.scan).map(|c| c.file_source().clone()) else { return pages };
         let schema = source.table_schema().table_schema();
-        let known = |p: &Page| {
+        let known = |(_, p): &(usize, Page)| {
             let mut stats = Statistics::new_unknown(schema);
             stats.num_rows = Precision::Exact(p.rows.len());
             if let Ok(key) = schema.index_of(&self.key) {
@@ -236,6 +268,18 @@ impl Best {
     }
 }
 
+/// What the first run reads, and what it leaves.
+struct Found {
+    format: &'static dyn TableFileFormat,
+    rows: usize, // (the file's)
+    blocks: usize, // (that are read of it)
+    /// The best file, in the pieces the scan reads it in.
+    pieces: Vec<PartitionedFile>,
+    best: Vec<Page>,
+    /// Its other pages, each with its piece's place.
+    left: Vec<(usize, Page)>,
+}
+
 /// The bound a top N puts in its scans.
 fn bound(sort: &SortExec) -> Option<Arc<dyn PhysicalExpr>> { sort.dynamic_expressions_produced().into_iter().next() }
 
@@ -248,8 +292,8 @@ fn read(files: &FileScanConfig, groups: Vec<FileGroup>) -> Arc<dyn ExecutionPlan
 fn config(scan: &Arc<dyn ExecutionPlan>) -> Option<&FileScanConfig> { scan.downcast_ref::<DataSourceExec>()?.data_source().downcast_ref() }
 
 /// `file` read for `pages` of it alone; it has `rows` rows.
-fn only(format: &dyn TableFileFormat, file: &PartitionedFile, pages: &[Page], rows: usize) -> Option<PartitionedFile> {
-    let mut ranges: Vec<_> = pages.iter().map(|p| p.rows.clone()).collect();
+fn only<'a>(format: &dyn TableFileFormat, file: &PartitionedFile, pages: impl Iterator<Item = &'a Page>, rows: usize) -> Option<PartitionedFile> {
+    let mut ranges: Vec<_> = pages.map(|p| p.rows.clone()).collect();
     ranges.sort_by_key(|r| r.start);
     format.only(file.clone(), &ranges, rows)
 }
