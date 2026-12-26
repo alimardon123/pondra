@@ -211,6 +211,7 @@ mod decimal_sums;
 mod undecided; // (an AND's and an OR's parts, each worked out on the rows the others leave)
 mod optimize;
 mod or_ranges;
+mod by_days; // (a filter on a moment's date asked of the moment: a range of a column)
 mod shown;
 mod in_turn;
 mod unread;

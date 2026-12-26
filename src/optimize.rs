@@ -169,6 +169,7 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let pushed = rules.iter().position(|r| r.name() == "push_down_filter").unwrap_or(0);
     rules.insert(pushed, Arc::new(ValuesRight)); // (just before: the filter pushdown merges one column's comparisons)
     let simplified = rules.iter().position(|r| r.name() == "simplify_expressions").unwrap_or(0);
+    rules.insert(simplified + 1, Arc::new(crate::by_days::ByDays)); // (just after, once it has folded the days: the pushdown sees a range of a column)
     rules.insert(simplified, Arc::new(DecimalIdentities)); // (just before: the simplifier's `x * 0` and `x % 1` of a DECIMAL)
     rules.insert(simplified, Arc::new(crate::checked::Constants)); // (before the simplifier folds a constant's overflow wrapped)
     let shared = rules.iter().position(|r| r.name() == "common_sub_expression_eliminate").unwrap_or(0);
