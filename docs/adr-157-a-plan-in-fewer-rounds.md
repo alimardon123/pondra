@@ -26,19 +26,22 @@ some hundred rules, no one of them over a tenth. Three things in it were work do
 3. **A step's statistics are kept while one rule runs** (`statistics::kept`), each with its step, so that a new step is never taken
    for one that is gone. `optimize::KeptCounts` runs the three rules that ask most in it. After the rule nothing is kept.
 4. **A projection of plain columns that equal nothing and are in no order** asks nothing of them.
-5. **What a step gives is not worked out again where nothing changed.** Eight places did so, two of them once for every pair of
+5. **What a step gives is not worked out again where nothing changed.** Seven places did so, two of them once for every pair of
    expressions in a SELECT, so that a wide one took the most:
    - each expression of a SELECT was looked up among those the step below works out, in a map made anew for each: it is made once;
    - a SELECT without `unnest()` was searched for one by writing every expression's name and comparing it with those before it: whether
      there is one is asked first;
    - an aggregate's schema, for which every aggregate's name is written and its types are matched with all its signatures, was made again
-     by the rules that take out unused columns, a group written twice and a cross join: over inputs that give what they gave, it stays;
+     by the rules that take out unused columns and a group written twice: over inputs that give what they gave, it stays (a debug build
+     checks that it is the one made again. Not so after a cross join is taken out: some rules leave a step's schema behind its
+     input's, and that is where it is made right: a history's `__delete` stayed NOT NULL with NULLs in it);
    - type coercion and simplification made a schema for each scan, which has no expressions before filters come down to it, and the pass
      that rewrites functions walked every plan with no rewrite to make;
    - a schema merged into an empty one hashed each of its fields: it is copied; and names are checked for doubles by hash, not by sorting.
 
-The first rests on each rule saying rightly whether it changed the plan. Four of DataFusion's didn't: two filters or two limits made
-one, a limit written anew, `NOT IN` of a few values spelled out, and an equality's sides swapped. They do now, and a debug build stops
+The first rests on each rule saying rightly whether it changed the plan. Five of DataFusion's didn't: two filters or two limits made
+one, a limit written anew, `NOT IN` of a few values spelled out, an equality's sides swapped, and a filter that stays where it is with
+its cheap conditions moved first. They do now, and a debug build stops
 at a rule that doesn't, so every unit test that plans a query checks all of them, ours too (invariant 628).
 
 ## What it gives

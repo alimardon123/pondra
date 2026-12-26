@@ -434,6 +434,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `cargo test -p datafusion-physical-plan --lib groups_are_numbered_in_the_order_they_are_met`
 628. **An optimizer rule that changes the plan says so** (`Transformed::yes`), a rule of ours or of DataFusion's (ADR-157). The
    optimizer passes over a rule that said it changed nothing until another one changes the plan, so a rule that did and didn't say
-   it leaves the others looking at a plan they never saw. A debug build stops at such a rule: every unit test that plans a query
-   checks all of them. `cargo test -p datafusion-optimizer --lib a_rule_is_asked_again_only_of_a_plan_it_has_not_seen`, in the
+   it leaves the others looking at a plan they never saw. A schema worked out again over the same steps is no change (`true_keys`
+   puts the keys right that way). A debug build stops at such a rule: every unit test that plans a query checks all of them.
+   `cargo test -p datafusion-optimizer --lib a_rule_is_asked_again_only_of_a_plan_it_has_not_seen`, in the
    copy's own workspace (`docs/agents/raise-datafusion.md`, step 4)
