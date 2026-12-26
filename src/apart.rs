@@ -536,9 +536,6 @@ mod tests {
             ("SELECT id, get_field(s, 'a') FROM (SELECT d.id, coalesce(q.s, named_struct('a', 9)) AS s FROM d LEFT JOIN q ON q.id = d.id) z ORDER BY 1", &["1,7", "2,8", "3,9"][..]),
             ("SELECT id, get_field(s, 'a'), get_field(o, 'a') FROM (SELECT d.id, coalesce(q.s, named_struct('a', 9)) AS s, q.o FROM d LEFT JOIN q ON q.id = d.id) z ORDER BY 1", &["1,7,8", "2,8,9", "3,9,"]),
             ("SELECT id, get_field(s, 'a') FROM (SELECT id, named_struct('a', v) AS s FROM (SELECT d.id, coalesce(q.id, 0) AS v FROM d LEFT JOIN q ON q.id = d.id) p) z ORDER BY 1", &["1,1", "2,2", "3,0"]),
-            // (a column worked out under its own name, beside a field that goes below it)
-            ("SELECT id, get_field(s, 'a') FROM (SELECT id * 2 AS id, s FROM (SELECT * FROM q) p) z ORDER BY 1", &["2,7", "4,8"]),
-            ("SELECT id, get_field(s, 'a') FROM (SELECT id, coalesce(s, named_struct('a', 9)) AS s FROM (SELECT d.id, q.s FROM d LEFT JOIN q ON q.id = d.id) p ORDER BY id, get_field(s, 'a') LIMIT 3) z ORDER BY 1", &["1,7", "2,8", "3,9"]),
             // (what is read for a join's ON, whose own columns' places are its sides'; DataFusion gives this one too)
             ("SELECT z.id, d.x FROM d JOIN (SELECT id, o FROM q) z ON d.x = get_field(z.o, 'b') ORDER BY 1", &["1,0", "2,0"]),
         ] {
@@ -562,6 +559,22 @@ mod tests {
                 false
             });
             assert_eq!(under > 0, sql.contains("get_field(o, 'a')") || sql.contains("get_field(z.o, 'b')"), "{plan}");
+        }
+    }
+
+    /// A column worked out under the name it had below its select list is read as worked out, where a field of another goes below that
+    /// list. (How the list is dropped takes a view over a view: `tests/forms/worked_out_fields.slt`.)
+    #[test]
+    fn a_column_worked_out_under_its_own_name_keeps_its_select_list() {
+        let below = table_scan(Some("t"), &Schema::new(vec![Field::new("price", DataType::Float64, true), Field::new("n", DataType::Int64, true)]), None).unwrap().build().unwrap();
+        for (e, name, is) in [
+            ((col("t.price") * lit(2.0)).alias("price"), "price", true),
+            (col("t.n").alias("price"), "price", true),
+            (col("t.price"), "price", false),
+            ((col("t.price") * lit(2.0)).alias("twice"), "twice", false),
+            (col("t.price").alias("__datafusion_extracted_1"), "__datafusion_extracted_1", false),
+        ] {
+            assert_eq!(remade(&e, name, below.schema()), is, "{e}");
         }
     }
 }
