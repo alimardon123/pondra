@@ -31,10 +31,18 @@ pub(crate) fn placed(rule: &dyn PhysicalOptimizerRule, plan: Arc<dyn ExecutionPl
     }
     let apart = held(rule, plan, config, false)?;
     let placed = rule.optimize(apart.data, config)?;
-    if !apart.transformed {
-        return Ok(placed);
+    match apart.transformed {
+        true => opened(placed),
+        false => Ok(placed),
     }
-    crate::optimize::execs_up(placed, &mut |p| {
+}
+
+/// `plan` as one step with nothing below it, to a rule that isn't to look into it.
+pub(crate) fn one_step(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> { Arc::new(CutExec(plan)) }
+
+/// `plan` with each such step what it was.
+pub(crate) fn opened(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    crate::optimize::execs_up(plan, &mut |p| {
         let cut = p.downcast_ref::<CutExec>().map(|c| c.0.clone());
         Ok(cut.map_or_else(|| Transformed::no(p), Transformed::yes))
     })
@@ -46,11 +54,11 @@ pub(crate) fn placed(rule: &dyn PhysicalOptimizerRule, plan: Arc<dyn ExecutionPl
 fn held(rule: &dyn PhysicalOptimizerRule, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions, asked: bool) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
     if plan.is::<GlobalLimitExec>() {
         if asked {
-            return Ok(Transformed::yes(Arc::new(CutExec(placed(rule, plan, config)?))));
+            return Ok(Transformed::yes(one_step(placed(rule, plan, config)?)));
         }
         let rows = plan.children()[0].clone();
         if !sort(&rows) && through(&rows, sort) {
-            let rows = Arc::new(CutExec(over(rule, rows, sort, config)?));
+            let rows = one_step(over(rule, rows, sort, config)?);
             return replace_children_if_necessary(plan, vec![rows]).map(Transformed::yes);
         }
     }
@@ -91,7 +99,7 @@ fn over(rule: &dyn PhysicalOptimizerRule, plan: Arc<dyn ExecutionPlan>, ends: fn
     replace_children_if_necessary(plan, vec![below])
 }
 
-/// A plan whose sorts are placed, with nothing below it to whoever asks.
+/// A plan with nothing below it to whoever asks (`one_step`).
 #[derive(Debug)]
 struct CutExec(Arc<dyn ExecutionPlan>);
 
@@ -142,11 +150,12 @@ mod tests {
         }
     }
 
-    /// Each order over a cut one, on one core and on four; DataFusion's own session gives other rows for each: the day it gives
-    /// these, the module can go.
+    /// Each order over a cut one, on one core and on four; DataFusion's own session gives other rows for
+    /// each but the one with a LIMIT: the day it gives these, the module can go.
     #[tokio::test]
     async fn rows_are_cut_by_their_own_order_and_then_sorted() {
         const N: &str = "SELECT i AS a, 10 - i AS b, i % 2 AS c FROM generate_series(1, 9) AS s(i)";
+        let mut right = vec![];
         for cores in [1, 4] {
             let config = SessionConfig::new().with_target_partitions(cores);
             let (ours, theirs) = (crate::engine::session(config.clone(), Arc::new(RuntimeEnv::default())), SessionContext::new_with_config(config));
@@ -162,8 +171,11 @@ mod tests {
                 (format!("SELECT sum(x) FROM (SELECT unnest([a, a]) AS x FROM (SELECT a, max(b) AS b FROM ({N}) n GROUP BY a) g ORDER BY b OFFSET 13) q"), &["9"]),
             ] {
                 assert_eq!(rows(&ours, &sql).await, want, "{cores}: {sql}");
-                assert_ne!(rows(&theirs, &sql).await, want, "DataFusion answers this right now: {cores}: {sql}");
+                if rows(&theirs, &sql).await == want {
+                    right.push(sql);
+                }
             }
         }
+        assert!(right.iter().all(|sql| sql.contains("LIMIT 3 OFFSET 6")), "DataFusion answers these right now: {right:#?}");
     }
 }
