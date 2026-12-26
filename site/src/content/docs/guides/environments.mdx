@@ -181,6 +181,11 @@ made.
 - **Secrets stay with the base.** The one exception is the read-only key that a branch on another server
   keeps to read its base ([below](#production-on-a-server-of-its-own)). A view fed by a Kafka topic
   arrives as a plain table: nothing in a branch reaches outside on its own. Made again there, its feed starts as a new one does, from its topic's `start`, never at the base's offsets.
+- **Connections, attached lakes and functions wait.** A branch copies its base's connections, attached lakes, databases
+  attached from other engines and function addresses, and none of them reaches outside until the branch binds it here:
+  `CREATE OR REPLACE CONNECTION crm …`, `ATTACH … AS crm`, `ALTER CONNECTION`, or `[branch] attach.crm` in `pondra.toml`
+  with an apply. Until then a query that uses one fails with a message that says how to bind it.
+  `pondra.databases` says `waiting` for each one. A branch made for an agent doesn't wait.
 - **A branch is in its base's bucket, or on another server.** In the same bucket it reads the base's
   files and copies none of them. On another server it reads them with that read-only key.
 
