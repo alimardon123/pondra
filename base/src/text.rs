@@ -348,7 +348,14 @@ pub fn join(schema: &str, table: &str) -> String {
 /// might be read: one too many costs nothing).
 pub fn mentions(sql: &str, t: &str) -> bool {
     let last = split(t).1.to_lowercase();
-    sql.to_lowercase().split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')).any(|w| w == last)
+    each_word(&sql.to_lowercase()).any(|w| w == last)
+}
+
+/// Each word of `sql` a name may be, and, where one has a `-` in it, each side of it too: `"my-view"` is one name, and `10-f(x)` calls
+/// `f` (it was no function's name, in every release up to 0.90.2).
+fn each_word(sql: &str) -> impl Iterator<Item = &str> {
+    let whole = sql.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'));
+    whole.flat_map(|w| std::iter::once(w).chain(w.split('-').filter(move |side| side.len() < w.len()))).filter(|w| !w.is_empty())
 }
 
 /// Might `sql` read the table or view `t`: is it named where a name can be read, not as an alias after AS (`(SELECT …) AS t`)
@@ -367,7 +374,7 @@ pub fn reads(sql: &str, t: &str) -> bool {
 
 /// The words of `sql`, lower-cased, as `mentions` reads them: for asking of many names at once.
 pub fn words_of(sql: &str) -> std::collections::HashSet<String> {
-    sql.to_lowercase().split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')).filter(|w| !w.is_empty()).map(str::to_string).collect()
+    each_word(&sql.to_lowercase()).map(str::to_string).collect()
 }
 
 /// The statement's first word, lowercased (`create` for `CREATE TABLE …`, past comments): what a
@@ -1523,6 +1530,16 @@ mod tests {
     use super::*;
 
     /// A view's name where a query may read it, and where it names something else: an alias, a column's table.
+    /// A name after a minus is a name, and one with a `-` in it is one name.
+    #[test]
+    fn a_name_is_found_beside_a_minus() {
+        for sql in ["SELECT 10-f(2)", "SELECT a-F(b)", "SELECT \"f\"-1", "SELECT f (1)-g(2)-h(3)", "SELECT 1 --f"] {
+            assert!(mentions(sql, "f") && mentions(sql, "s.f") && words_of(sql).contains("f"), "{sql}");
+        }
+        assert!(mentions("SELECT * FROM \"my-view\"", "my-view") && words_of("SELECT * FROM s.\"my-view\"").contains("my-view"));
+        assert!(!mentions("SELECT off-of(1)", "f") && !mentions("SELECT my_view", "my-view"));
+    }
+
     #[test]
     fn a_name_without_quotes_is_put_in_lower_case() {
         for (sql, want) in [
