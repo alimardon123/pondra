@@ -629,6 +629,10 @@ const done = await db.apply("sales", { env: "dev", test: true });
 console.log(done.ok, done.tests);
 ```
 
+On a database that [waits for an approval](/pondra/guides/projects/#approval-before-an-apply), `apply` gives
+`{ waiting: id, ok: false, steps }` and changes nothing. `await db.approve(id, { note })` accepts that plan, for
+someone who holds APPROVE, and `await db.apply(null, { plan: id })` then runs it as it was made.
+
 ## Close
 
 `await db.close()` takes no argument. It ends the connection's session, so its temporary tables
