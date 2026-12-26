@@ -427,3 +427,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    keys are all the join reads of that side, its filter's columns too. A join is left alone whose filter draws anew for each pair
    (`random()`), or tells two values apart that the set takes for one (a float's zeros, which a join's own keys take for one too).
    `cargo test --lib keys_once::`
+636. **A place is no more than a remembered answer of the table's** (`places.rs`). Where every key of a grouping is a whole number and
+   the values lie close together, a row's group is read at its keys' places in their columns' ranges, put together, NULL the first of
+   each. A place met for the first time is asked of `few_groups`' table, which alone holds the keys and numbers the groups; a value
+   outside a range moves the ranges, and every place is empty again. So the groups, their order and what goes up are the table's, and
+   where the values lie too far apart (past 65,536 places, or eight a row) the table goes on as if there had been none.
+   `cargo test --lib places::`, `few_groups::`

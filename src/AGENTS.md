@@ -68,6 +68,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           eager.rs (a grouping by a dimension's text columns groups the big table by its keys first: invariant 478);
           undrop.rs (a dropped definition kept, and UNDROP for each kind: invariant 479);
           few_groups.rs (a partial aggregate's few groups found with a table of its own: invariant 481);
+          places.rs (before that table, a row's group by where its keys, whole numbers near each other, lie: invariant 636);
           first_rows.rs (each group's first row held before the sort that a `row_number() … = 1` reads, and best_rows.rs its best
           few, that a `… <= 3` or a `rank()`'s does: invariant 571);
           first_values.rs (`first_value` and `last_value` of each group by keys packed into one number, which `arg_max` is: invariant 581);

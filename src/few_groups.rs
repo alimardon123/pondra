@@ -38,6 +38,7 @@ use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, InputOrderMode, PhysicalExpr, PlanProperties, ReplaceChildrenOptions,
     SendableRecordBatchStream,
 };
+use crate::places::Places;
 use crate::shown::{Runs, ShownExec};
 use futures::{Stream, StreamExt, TryStreamExt};
 use std::sync::{Arc, Mutex};
@@ -80,6 +81,18 @@ impl Kind {
             Kind::Fixed(_) => 1 << 64,
             Kind::Bool => 2,
             Kind::View => u32::MAX as u128,
+        }
+    }
+
+    /// The word of one row of a column of whole numbers.
+    fn word(self, column: &ArrayData, row: usize) -> u128 {
+        let (buffer, at) = (&column.buffers()[0], column.offset() + row);
+        match self {
+            _ if column.is_null(row) => self.null(),
+            Kind::Fixed(1) => buffer.as_slice()[at] as u128,
+            Kind::Fixed(2) => buffer.typed_data::<u16>()[at] as u128,
+            Kind::Fixed(4) => buffer.typed_data::<u32>()[at] as u128,
+            _ => buffer.typed_data::<u64>()[at] as u128,
         }
     }
 }
@@ -245,6 +258,7 @@ struct Run {
     shown: Arc<dyn ExecutionPlan>,
     kinds: Vec<Kind>,
     table: Table,
+    places: Option<Places>, // (before the table, while every key is a whole number near the others)
     accs: Vec<Acc>,
     /// Each key column's words where they are worked out (`Src::Words`).
     worked: Vec<Vec<u128>>,
@@ -255,7 +269,7 @@ struct Run {
 
 impl Run {
     fn size(&self) -> usize {
-        self.table.size() + self.accs.iter().map(|a| a.groups.size()).sum::<usize>()
+        self.table.size() + self.places.as_ref().map_or(0, Places::size) + self.accs.iter().map(|a| a.groups.size()).sum::<usize>()
     }
 
     /// One batch's rows into their groups and the accumulators; false, with nothing taken, where a key has a string
@@ -264,11 +278,39 @@ impl Run {
         let rows = batch.num_rows();
         let Some(agg) = self.shown.downcast_ref::<AggregateExec>() else { return internal_err!("few groups of no aggregate") };
         let Some(keys) = evaluate_group_by(agg.group_expr(), batch)?.into_iter().next() else { return internal_err!("a partial aggregate with no grouping set") };
+        if !self.placed(&keys) && !self.assigned(&keys, rows) {
+            return Ok(false);
+        }
+        let total = self.table.len();
+        for acc in &mut self.accs {
+            let args = acc.args.iter().map(|e| e.evaluate(batch).and_then(|v| v.into_array(rows))).collect::<Result<Vec<_>>>()?;
+            let filter = acc.filter.as_ref().map(|e| e.evaluate(batch).and_then(|v| v.into_array(rows))).transpose()?;
+            acc.groups.update_batch(&args, &self.groups, filter.as_ref().map(|f| f.as_boolean()), total)?;
+        }
+        Ok(true)
+    }
+
+    /// The rows' groups by their keys' places; false where the keys aren't whole numbers that lie close together (`Places`).
+    fn placed(&mut self, keys: &[ArrayRef]) -> bool {
+        let Some(places) = &mut self.places else { return false };
+        let data: Vec<ArrayData> = keys.iter().map(|c| c.to_data()).collect();
+        let (table, kinds) = (&mut self.table, &self.kinds);
+        let found = |row: usize| table.find(&data.iter().zip(kinds).map(|(d, kind)| kind.word(d, row)).collect::<Vec<_>>());
+        let placed = places.groups(keys, found, &mut self.groups);
+        if !placed {
+            self.places = None;
+        }
+        placed
+    }
+
+    /// The rows' groups by the table, each row's key hashed; false, with nothing taken, where a key has a string longer than 12
+    /// bytes.
+    fn assigned(&mut self, keys: &[ArrayRef], rows: usize) -> bool {
         let mut plain = Vec::with_capacity(keys.len());
         for (j, c) in keys.iter().enumerate() {
             match self.work(j, c) {
                 Some(p) => plain.push(p),
-                None => return Ok(false),
+                None => return false,
             }
         }
         let data: Vec<ArrayData> = keys.iter().map(|c| c.to_data()).collect();
@@ -288,13 +330,7 @@ impl Run {
             })
             .collect();
         self.table.assign(&srcs, rows, &mut self.groups);
-        let total = self.table.len();
-        for acc in &mut self.accs {
-            let args = acc.args.iter().map(|e| e.evaluate(batch).and_then(|v| v.into_array(rows))).collect::<Result<Vec<_>>>()?;
-            let filter = acc.filter.as_ref().map(|e| e.evaluate(batch).and_then(|v| v.into_array(rows))).transpose()?;
-            acc.groups.update_batch(&args, &self.groups, filter.as_ref().map(|f| f.as_boolean()), total)?;
-        }
-        Ok(true)
+        true
     }
 
     /// Whether key column `j`'s values are its words as they stand (it has no NULLs); otherwise its words worked out
@@ -489,6 +525,7 @@ impl Few {
             shown: shown.clone(),
             kinds: self.kinds.clone(),
             table: Table::new(),
+            places: self.kinds.iter().all(|k| matches!(k, Kind::Fixed(1..=8))).then(|| Places::new(self.kinds.len())),
             accs,
             worked: self.kinds.iter().map(|_| vec![]).collect(),
             groups: vec![],

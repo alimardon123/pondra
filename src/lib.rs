@@ -216,6 +216,7 @@ mod shown;
 mod in_turn;
 mod unread;
 mod few_groups;
+mod places; // (a row's group by where its keys' values lie)
 mod sets_once; // (a ROLLUP's few groups found once, by all its keys)
 mod range_join; // (a join by a comparison: the rows a row meets are looked up, not compared one by one)
 mod packed_sort; // (a sort whose keys are packed into one number a row)
