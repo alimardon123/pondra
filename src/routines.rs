@@ -517,7 +517,7 @@ pub(crate) async fn prepare_sent(lake: &Lake, input: &str, params: &HashMap<Stri
     let (sql, door) = crate::path::door_placed(lake, &sql, &views.keys().cloned().collect(), scope).await?; // (the session's search path: `path.rs`; a client's frames are views, not tables)
     let front = crate::front::expand_front(&crate::host::Asking::of(lake, scope), &sql, views).await?;
     // (a macro's body brings its `current_*` in as its caller's session has them: `door` kept them in its body)
-    let text = crate::path::currents(lake, &front.text, scope);
+    let text = crate::pg_catalog::written(lake, crate::path::currents(lake, &front.text, scope), scope);
     let sent = bound.and(door).and(front.sent).and(Places::of(&text, &front.text));
     Ok((text, sent))
 }
@@ -1083,7 +1083,7 @@ pub(crate) fn expand_front<'a>(lake: &'a Lake, input: &'a str, scope: &'a Scope)
 async fn expand_front_body(lake: &Lake, input: &str, scope: &Scope) -> Result<crate::front::Expanded> {
     let (sql, door) = crate::path::door_placed(lake, input, &std::collections::HashSet::new(), scope).await?;
     let front = crate::front::expand_front(&crate::host::Asking::of(lake, scope), &sql, &HashMap::new()).await?;
-    let text = crate::path::currents(lake, &front.text, scope); // (a macro's `current_*`: its caller's, as `prepare`)
+    let text = crate::pg_catalog::written(lake, crate::path::currents(lake, &front.text, scope), scope); // (a macro's `current_*`: its caller's, as `prepare`)
     let tree = front.tree.filter(|_| text == front.text);
     let sent = door.and(front.sent).and(Places::of(&text, &front.text)); // (the path's places, then the front's, and no `current_*` written in)
     Ok(crate::front::Expanded { text, tree, sent, headings: front.headings })

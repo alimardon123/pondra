@@ -138,32 +138,65 @@ pub async fn over_http(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
 /// statement's record names the version it reads (`pondra.history`, and `pondra.lineage` beside the tables it read).
 pub(crate) async fn session_for_write(lake: &Lake, sql: &str, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<SessionContext> {
     crate::history::read_at(upto.unwrap_or_else(|| lake.visible()));
-    session_with(lake, sql, upto, scope, of_write(sql)).await
+    session_with(lake, sql, upto, scope).await
 }
 
 /// `session_for_write`'s, for what the front asks of a query before it is planned (`host::ask_of`: its FROM's columns, where a
-/// WHERE names one of its list's aliases). A query over the catalog asks it as it is described too, where no door's word says
-/// that it speaks Postgres: its tables' names do (`names_catalog`). It was told that `pg_depend` isn't there.
-pub(crate) async fn session_for_ask(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<SessionContext> {
-    session_with(lake, sql, None, scope, of_write(sql) || names_catalog(sql)).await
+/// WHERE names one of its list's aliases).
+pub(crate) async fn session_for_ask(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<SessionContext> { session_with(lake, sql, None, scope).await }
+
+/// A query that names Postgres's catalog and no port has said (`Spoken::rewritten`), said as the port says it (`rewrite`): a write's
+/// own (`written`), a COPY's, one the front asks the columns of. Its session then holds what it names (`of_write`). Any other
+/// text as it is.
+pub(crate) fn said(lake: &Lake, sql: String, scope: &crate::rights::Scope) -> String {
+    match names_catalog(&sql) && within(&sql) && !POSTGRES.try_with(|s| s.rewritten).unwrap_or(false) {
+        true => rewrite(&sql, &speaker(scope), &schema_of(crate::path::current(lake, scope).as_ref())),
+        false => sql,
+    }
 }
 
-/// `query::session_for`'s session for `sql`, with Postgres's catalog if `catalog`.
-async fn session_with(lake: &Lake, sql: &str, upto: Option<u64>, scope: &crate::rights::Scope, catalog: bool) -> Result<SessionContext> {
+/// `said`, of a statement that writes the rows of a query: an INSERT, UPDATE, DELETE, MERGE or CREATE TABLE … AS. Through a door that
+/// doesn't speak Postgres, `CREATE TABLE t AS SELECT conname FROM pg_constraint` found no such table, and one over
+/// `information_schema.columns` took DataFusion's, which knows no lengths. (A query is said where it is answered, `over_http`; a
+/// view, a function, a task keeps its text as it is written.)
+pub(crate) fn written(lake: &Lake, sql: String, scope: &crate::rights::Scope) -> String {
+    match names_catalog(&sql) && writes_rows(&sql) {
+        true => said(lake, sql, scope),
+        false => sql,
+    }
+}
+
+/// Is `sql` one statement that writes the rows of a query (`written`)?
+fn writes_rows(sql: &str) -> bool {
+    let Ok(stmts) = crate::parsed::read(sql) else { return false };
+    matches!(stmts.as_slice(), [s] if match s {
+        ast::Statement::Insert(_) | ast::Statement::Update(_) | ast::Statement::Delete(_) | ast::Statement::Merge(_) => true,
+        ast::Statement::CreateTable(c) => c.query.is_some(),
+        ast::Statement::Query(q) => matches!(*q.body, ast::SetExpr::Insert(_) | ast::SetExpr::Update(_) | ast::SetExpr::Delete(_) | ast::SetExpr::Merge(_)), // (`WITH … INSERT INTO …`)
+        _ => false,
+    })
+}
+
+/// `query::session_for`'s session for `sql`, with Postgres's catalog if it reads it (`of_write`).
+async fn session_with(lake: &Lake, sql: &str, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<SessionContext> {
     let ctx = crate::query::session_for(lake, sql, "", upto, scope).await?;
-    if catalog {
+    if of_write(sql) {
         let user = POSTGRES.try_with(|s| s.user.clone()).ok().flatten().map_or_else(|| scope.user(), |u| u.to_string());
         register(&ctx, lake, &user, sql).await?;
     }
     Ok(ctx)
 }
 
-/// Does a query a write runs itself read Postgres's catalog: the request speaks Postgres and its text does (`wanted`), or
-/// the text holds a call only `rewrite` writes (`REGS`), as a change a leader works out for another node's door does? Such
+/// Does a query a write runs itself read Postgres's catalog: the request speaks Postgres and its text does (`wanted`), or the
+/// text names the catalog itself (`names_catalog`; `information_schema` as `rewrite` leaves it), or it holds a call only
+/// `rewrite` writes (`REGS`), as a change a leader works out for another node's door does? Such
 /// a query runs where it is, never spread (`write::everywhere`): another node's part has no catalog. So a word that only
 /// holds one of the catalog's (a column `jpg_url`), or a string that does, is none of it: a load of such a table stays
 /// spread, and lists no catalog.
-pub(crate) fn of_write(sql: &str) -> bool { (speaks() && within(sql)) || ["pondra_reg", "pondra_oid("].iter().any(|w| crate::text::contains_ci(sql, w)) }
+pub(crate) fn of_write(sql: &str) -> bool {
+    let holds = |words: &[&str]| words.iter().any(|w| crate::text::contains_ci(sql, w));
+    (wanted(sql) && (speaks() || names_catalog(sql) || holds(&["pg_information_schema"])) && within(sql)) || holds(&["pondra_reg", "pondra_oid("])
+}
 
 /// Does `sql` hold a word of the catalog's (`wanted`) that is one, in its code: no string, nor a part of another name (`jpg_url`),
 /// nor `pg_typeof`, which every session has?
@@ -3324,6 +3357,9 @@ fn parsed(sql: &str) -> Option<Vec<ast::Statement>> {
 /// `current_user` as the user, but in what the statement stores for others to read (`path::keeps`). Unchanged if it doesn't
 /// parse (`parsed`).
 pub fn rewrite(sql: &str, user: &str, schema: &str) -> String {
+    if let Some(query) = crate::friendly::summarized(sql) {
+        return format!("SUMMARIZE {}", rewrite(query, user, schema)); // (DuckDB's: no statement of the parser's)
+    }
     let Some(mut stmts) = parsed(&plain_any(sql)) else { return sql.to_string() };
     let mut r = Rewriter { user: if user.is_empty() { "pondra" } else { user }, schema, aliases: Aliases::default(), tableoids: crate::text::contains_ci(sql, "tableoid"), keeps: Default::default() };
     for s in stmts.iter_mut().filter(|s| !stored_as_written(s)) {
@@ -4401,7 +4437,23 @@ mod tests {
             }
         })
         .await;
-        assert!(!of_write("SELECT oid FROM pg_class") && of_write("SELECT pondra_regclass('t')"), "a request that doesn't speak Postgres");
+        for (sql, reads) in [("SELECT oid FROM pg_class", true), ("SELECT table_name FROM information_schema.tables", true), ("SELECT pondra_regclass('t')", true), ("SELECT current_setting('timezone')", false),
+            ("SELECT 'pg_class'", false)] {
+            assert_eq!(of_write(sql), reads, "a request that doesn't speak Postgres: {sql}");
+        }
+        assert!(of_write(&rewrite("SELECT table_name FROM information_schema.tables", "ann", "public")), "as `written` leaves it");
+    }
+
+    /// What `written` says over again: one statement that writes a query's rows, and no query or definition.
+    #[test]
+    fn a_statement_that_writes_a_querys_rows_is_said_as_the_port_says_it() {
+        for sql in ["INSERT INTO t SELECT conname FROM pg_constraint", "CREATE TABLE t AS SELECT 1", "CREATE TEMP TABLE t AS SELECT 1", "UPDATE t SET a = 1", "DELETE FROM t", "MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN DELETE",
+            "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x"] {
+            assert!(writes_rows(sql), "{sql}");
+        }
+        for sql in ["SELECT 1", "WITH x AS (SELECT 1) SELECT * FROM x", "CREATE TABLE t (a INT)", "CREATE VIEW v AS SELECT 1", "CREATE MACRO f() AS 1", "DROP TABLE t"] {
+            assert!(!writes_rows(sql), "{sql}");
+        }
     }
 
     /// The words a catalog query's tables are found by are its code's: not a string's or a comment's, and a quoted name's too.

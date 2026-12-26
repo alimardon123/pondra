@@ -5938,7 +5938,7 @@ fn with_keys(q: &Query, cols: &[String]) -> Query {
 /// empty answer keeps them: `split_keys`).
 async fn run_at(lake: &Lake, text: &str, at: u64, scope: &crate::rights::Scope) -> Result<(Schema, Vec<RecordBatch>)> {
     let ctx = crate::query::session_for(lake, text, "", Some(at), scope).await?;
-    let df = crate::engine::sql(&ctx, &crate::asof::as_of(text)?).await?;
+    let df = crate::engine::sql(&ctx, text).await?;
     let rows = crate::engine::collect(df).await?; // (never empty: an answer with no rows keeps its columns as they run)
     Ok((rows[0].schema().as_ref().clone(), rows))
 }

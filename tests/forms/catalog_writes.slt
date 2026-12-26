@@ -1,0 +1,99 @@
+# A write whose query reads information_schema or pg_catalog takes what a SELECT of it answers, through every door: Postgres 16's answers
+statement ok
+CREATE SCHEMA cw
+
+statement ok
+CREATE TABLE cw.orders (id INT PRIMARY KEY, item VARCHAR(20), price DECIMAL(10,2))
+
+statement ok
+CREATE TABLE cw.widths AS SELECT column_name, data_type, character_maximum_length AS width FROM information_schema.columns WHERE table_schema = 'cw' AND table_name = 'orders'
+
+query TTI
+SELECT * FROM cw.widths ORDER BY 1
+----
+id integer NULL
+item character varying 20
+price numeric NULL
+
+statement ok
+CREATE TABLE cw.keys AS SELECT conname, contype FROM pg_constraint WHERE conrelid = 'cw.orders'::regclass AND contype = 'p'
+
+query TT
+SELECT * FROM cw.keys
+----
+orders_pkey p
+
+statement ok
+INSERT INTO cw.widths SELECT c.relname, 'a table', 0 FROM pg_catalog.pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'cw' AND c.relkind = 'r'
+
+query TTI
+SELECT * FROM cw.widths ORDER BY 1
+----
+id integer NULL
+item character varying 20
+keys a table 0
+orders a table 0
+price numeric NULL
+widths a table 0
+
+statement ok
+WITH k AS (SELECT conname FROM pg_constraint WHERE conname LIKE 'orders%') INSERT INTO cw.widths (column_name) SELECT conname FROM k
+
+statement ok
+UPDATE cw.widths SET width = (SELECT count(*) FROM information_schema.tables WHERE table_schema = 'cw') WHERE column_name = 'id'
+
+statement ok
+UPDATE cw.widths w SET data_type = 'key' FROM pg_constraint k WHERE k.conname = w.column_name
+
+statement ok
+DELETE FROM cw.widths WHERE column_name IN (SELECT relname FROM pg_class WHERE relname = 'widths')
+
+query TTI
+SELECT * FROM cw.widths ORDER BY 1
+----
+id integer 3
+item character varying 20
+keys a table 0
+orders a table 0
+orders_pkey key NULL
+price numeric NULL
+
+statement ok
+MERGE INTO cw.keys k USING (SELECT conname FROM pg_constraint WHERE conname = 'orders_pkey') s ON k.conname = s.conname WHEN MATCHED THEN UPDATE SET contype = 'x'
+
+query TT
+SELECT * FROM cw.keys
+----
+orders_pkey x
+
+statement ok
+CREATE TEMP TABLE cw_names AS SELECT column_name, character_maximum_length FROM information_schema.columns WHERE table_schema = 'cw' AND table_name = 'orders'
+
+query TI
+SELECT * FROM cw_names ORDER BY 1
+----
+id NULL
+item 20
+price NULL
+
+statement ok
+INSERT INTO cw_names SELECT table_name, 1 FROM information_schema.tables WHERE table_schema = 'cw'
+
+query TI
+SELECT * FROM cw_names ORDER BY 1
+----
+id NULL
+item 20
+keys 1
+orders 1
+price NULL
+widths 1
+
+statement error 22012
+CREATE TEMP TABLE cw_none AS SELECT 1 / 0 AS x
+
+statement error 42P01
+SELECT * FROM cw_none
+
+statement ok
+DROP TABLE cw_names

@@ -5498,13 +5498,17 @@ pub async fn by_name<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Res
 
 // ---------------------------------------------------------------- SUMMARIZE
 
+/// What a SUMMARIZE is of: a table's name or a query.
+pub(crate) fn summarized(sql: &str) -> Option<&str> {
+    static SUMMARIZE: crate::text::Look = crate::text::Look::new(&["summarize"], || Regex::new(r"(?is)^\s*summarize\s+(.+?)\s*;?\s*$").expect("a regex"));
+    SUMMARIZE.captures(sql).map(|m| m.get(1).expect("its group").as_str().trim())
+}
+
 /// DuckDB's `SUMMARIZE t` (or `SUMMARIZE SELECT …`): a row per column (its type, least and
 /// greatest value, distinct values about, mean, standard deviation, quartiles, count and share
 /// of NULLs), from one pass over the rows.
 pub async fn summarize<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Result<Option<String>> {
-    static SUMMARIZE: crate::text::Look = crate::text::Look::new(&["summarize"], || Regex::new(r"(?is)^\s*summarize\s+(.+?)\s*;?\s*$").expect("a regex"));
-    let Some(m) = SUMMARIZE.captures(sql) else { return Ok(None) };
-    let what = m[1].trim();
+    let Some(what) = summarized(sql) else { return Ok(None) };
     let from = match Regex::new(r"(?i)^(select|from|with|values)\b").expect("a regex").is_match(what) {
         true => format!("({}) AS __summarized", crate::headings::spelled(what)),
         false => what.to_string(),

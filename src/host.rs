@@ -319,7 +319,7 @@ pub(crate) fn rows_of(m: &TableMeta) -> u64 { m.files.iter().map(|f| f.rows).sum
 /// What the front's passes ask, planned as the node plans a query: expanded, ASOF JOIN's marker, for the statement's asker.
 async fn ask_of(lake: &Lake, sql: &str, scope: &Scope) -> Result<datafusion::prelude::DataFrame> {
     let sql = crate::routines::expand(lake, sql, scope).await?;
-    let sql = crate::sys::planned(&sql)?.into_owned();
+    let sql = crate::pg_catalog::said(lake, crate::sys::planned(&sql)?.into_owned(), scope);
     let ctx = crate::pg_catalog::session_for_ask(lake, &sql, scope).await?;
     crate::engine::sql(&ctx, &sql).await
 }

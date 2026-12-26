@@ -59,7 +59,7 @@ pub fn as_of(sql: &str) -> anyhow::Result<Cow<'_, str>> {
 pub(crate) fn asked(sql: &str) -> bool { sql.to_ascii_lowercase().contains("asof") }
 
 /// `as_of` over a parse (phase 6, step 8: the front's tree, never printed and parsed again): whether it changed it.
-pub(crate) fn as_of_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statement>) -> anyhow::Result<bool> {
+pub(crate) fn as_of_tree(stmts: &mut [datafusion::sql::sqlparser::ast::Statement]) -> anyhow::Result<bool> {
     use datafusion::sql::sqlparser::{ast::*, dialect::GenericDialect, parser::Parser};
     use std::ops::ControlFlow;
     fn name(t: &TableFactor) -> Option<String> {
@@ -273,7 +273,7 @@ pub(crate) fn as_of_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statem
         }
     }
     let mut v = Joins(false, Vec::new());
-    if let ControlFlow::Break(e) = crate::walk::visit_mut(stmts, &mut v) {
+    if let ControlFlow::Break(e) = stmts.iter_mut().try_for_each(|s| crate::walk::visit_mut(s, &mut v)) {
         return Err(e);
     }
     Ok(v.0)

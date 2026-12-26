@@ -1151,7 +1151,7 @@ impl std::error::Error for Full {}
 /// bytes they may take in memory (`named_rows`: a cascade's rows wait in its transaction, so a cascade stops at the room it has).
 #[allow(clippy::too_many_arguments)]
 async fn read_rows(ctx: &datafusion::prelude::SessionContext, sql: &str, meta: &TableMeta, (set, insert): (bool, bool), most: Option<usize>, room: Option<usize>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
-    let planned = crate::engine::sql(ctx, &crate::asof::as_of(sql)?).await?;
+    let planned = crate::engine::sql(ctx, sql).await?;
     draws_apart(planned.logical_plan())?;
     let (mut found, mut batches, mut rows, mut held) = (planned.execute_stream().await?, vec![], 0, 0usize);
     while let Some(b) = found.next().await {
@@ -1321,7 +1321,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
         } else if m.clauses.len() > 1 && !upsert && !once {
             // (an upsert's source is its proposed rows, worked out once: `proposed_rows`)
             let sql = format!("SELECT * FROM {s}");
-            if drawn(crate::engine::sql(&session(lake, &sql, upto, scope).await?, &crate::asof::as_of(&sql)?).await?.logical_plan()) {
+            if drawn(crate::engine::sql(&session(lake, &sql, upto, scope).await?, &sql).await?.logical_plan()) {
                 return Err(drawn_here());
             }
         }
@@ -1586,9 +1586,9 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
         }
         let values: Vec<String> = values.iter().enumerate().map(|(k, v)| format!("({v}) AS __v{k}")).collect();
         let alone = format!("SELECT {} FROM {s} WHERE coalesce(({}), false)", values.join(", "), c.when.as_deref().unwrap_or("true"));
-        marks[i] = Some(crate::engine::planned(&ctx, &crate::asof::as_of(&alone)?).await?.schema().fields().iter().map(|f| f.metadata().clone()).collect());
+        marks[i] = Some(crate::engine::planned(&ctx, &alone).await?.schema().fields().iter().map(|f| f.metadata().clone()).collect());
     }
-    let planned = crate::engine::sql_from(&ctx, &crate::asof::as_of(&sql)?, None, &[]).await?; // (its source query: its columns noted)
+    let planned = crate::engine::sql_from(&ctx, &sql, None, &[]).await?; // (its source query: its columns noted)
     // (a volatile WHEN `steady` didn't know by its name: refused as it is there, never drawn again for each column's CASE)
     let drawn_again = match planned.logical_plan() {
         datafusion::logical_expr::LogicalPlan::Projection(p) => p.expr.iter().any(|e| e.is_volatile() && !matches!(e, datafusion::logical_expr::Expr::Alias(a) if a.name.starts_with("__n"))),

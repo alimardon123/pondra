@@ -90,9 +90,9 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
             register(lake, to, scope).await?;
         }
     }
-    let query = crate::routines::expand(lake, query, scope).await?; // (the files, macros and FROM-first queries it reads)
+    let query = crate::pg_catalog::said(lake, crate::routines::expand(lake, query, scope).await?, scope); // (the files, macros and FROM-first queries it reads)
     if let Some(copy_to) = crate::ext::sink(to) {
-        let df = crate::engine::sql(&crate::query::session_for(lake, &query, "", None, scope).await?, &query).await?;
+        let df = crate::engine::sql(&crate::pg_catalog::session_for_write(lake, &query, None, scope).await?, &query).await?;
         return copy_to(lake, df, to, options, scope).await; // (rows as records: a topic's; not retried, as records sent are sent)
     }
     ensure!(!options.contains_key("key"), crate::codes::coded("22023", "KEY is a Kafka topic's (COPY … TO 'kafka://brokers/topic')"));
@@ -103,7 +103,7 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
     if crate::table_formats::is(&format) {
         crate::table_formats::may(to.trim_end_matches('/'), &format, crate::table_formats::Ability::CopyTo)?; // (11-14 audit L8)
         ensure!(!options.contains_key("partition_by"), crate::codes::coded("0A000", format!("COPY … TO as {format}: PARTITION_BY (a partitioned {format} table): not yet")));
-        let ctx = crate::query::session_for(lake, &query, "", None, scope).await?;
+        let ctx = crate::pg_catalog::session_for_write(lake, &query, None, scope).await?;
         let (append, overwrite) = (on("append"), on("overwrite"));
         // (one job for both tries: a first try the memory watch stopped while its commit was in flight may have committed, and
         // its retry then finds that commit by the job and answers it a duplicate, rather than appending the rows again)
@@ -176,7 +176,7 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
             }
         }
     }
-    let ctx = crate::query::session_for(lake, &query, "", None, scope).await?; // (made once: a try that runs out of memory retries on a copy of it)
+    let ctx = crate::pg_catalog::session_for_write(lake, &query, None, scope).await?; // (made once: a try that runs out of memory retries on a copy of it)
     crate::ext_names::formats_into(lake, &ctx, &target.format).await?; // (an extension's format: its part, for `write`)
     let tries = std::sync::Mutex::new(stopped); // (each try's tag as it starts: the last one's files stay)
     let rows = crate::query::frugally(&lake.node, &ctx, |ctx| {

@@ -767,9 +767,16 @@ async fn create(app: &App, s: &str, c: &ast::CreateTable, files: bool, scope: &c
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, not_null, defaults, ..Default::default() }); entry.key = key; entry.key_name = spec["key_name"].as_str().unwrap_or_default().to_string(); entry.checks = checks; entry.ids = true; entry };
     let rules = Arc::new(meta.to_rules()?);
     let on_commit = c.on_commit.filter(|o| *o != ast::OnCommit::PreserveRows); // (PRESERVE ROWS is what a table without one does)
-    with(s, true, |x| Ok(x.tables.insert(name.clone(), Table { meta, rules, rows: vec![], on_commit, next: 1, version: 0 })))?;
+    let was = with(s, true, |x| Ok(x.tables.insert(name.clone(), Table { meta, rules, rows: vec![], on_commit, next: 1, version: 0 })))?;
     let rows = match &c.query {
-        Some(q) => insert(app, s, &name, None, &crate::text::print(&**q), files, scope).await?["rows"].clone(),
+        Some(q) => match insert(app, s, &name, None, &crate::text::print(&**q), files, scope).await {
+            Ok(done) => done["rows"].clone(),
+            Err(e) => {
+                // (its query failed: no table is made of it, and the one a CREATE OR REPLACE would replace stays)
+                with(s, true, |x| Ok(match was { Some(t) => x.tables.insert(name.clone(), t), None => x.tables.remove(&name) }))?;
+                return Err(e);
+            }
+        },
         None => j!(0),
     };
     if on_commit.is_some() {
@@ -800,7 +807,7 @@ async fn insert(app: &App, s: &str, name: &str, names: Option<&[String]>, query:
         }
         None => query.to_string(),
     };
-    let ctx = crate::query::session_for(&app.lake, &query, "", None, scope).await?;
+    let ctx = crate::pg_catalog::session_for_write(&app.lake, &query, None, scope).await?;
     let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
     let rows = crate::write::rows(&app.lake, &ctx, &rules, name, &query, crate::rules::How::Load, scope).await?; // (Load: its key is checked over all its rows, `check_key`: R6)
     let n = rows.rows().num_rows();

@@ -869,6 +869,9 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
     // (the parse in hand, or DataFusion's; a window over all its rows as its aggregate says it)
     let whole = |stmt: Option<datafusion::sql::parser::Statement>| -> anyhow::Result<Result<datafusion::sql::parser::Statement>> {
         let mut stmt = stmt.map_or_else(|| statement_of(state, sql), Ok);
+        if let (true, Ok(Some(stmt))) = (crate::asof::asked(sql), stmt.as_mut().map(crate::untyped::tree)) {
+            crate::asof::as_of_tree(std::slice::from_mut(stmt))?; // (whatever holds the query: a CREATE TABLE … AS, a COPY)
+        }
         if let (Ok(stmt), true) = (&mut stmt, crate::whole_windows::wanted(sql)) {
             crate::whole_windows::made(stmt)?;
         }
