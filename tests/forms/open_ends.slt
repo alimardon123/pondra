@@ -1,0 +1,282 @@
+# A TIMESTAMP or a TIMESTAMPTZ beside a text or a DATE of any year it holds: an open version's end is '9999-12-31', a first one's
+# start '0001-01-01'. Both are read at the moment's own microseconds (`united::moment`), where nanoseconds end at 1677 and 2262.
+# Each answer is Postgres 16's.
+statement ok
+CREATE TABLE oe_v (id INT PRIMARY KEY, k INT, valid_from TIMESTAMP, valid_to TIMESTAMP)
+
+statement ok
+CREATE TABLE oe_z (id INT, at TIMESTAMPTZ, d DATE)
+
+statement ok
+INSERT INTO oe_v VALUES (1, 1, '0001-01-01', '2026-01-05 10:00'), (2, 1, '2026-01-05 10:00', '9999-12-31'), (3, 2, '2026-02-01', '9999-12-31'), (4, 3, '2026-03-01', NULL)
+
+statement ok
+INSERT INTO oe_z VALUES (1, '9999-12-31 00:00:00+00', '9999-12-31'), (2, '2026-01-05 12:00:00+02', '2026-01-05'), (3, NULL, NULL)
+
+# Each comparison, a list, a range
+query I
+SELECT id FROM oe_v WHERE valid_to = '9999-12-31' ORDER BY 1
+----
+2
+3
+
+query I
+SELECT id FROM oe_v WHERE valid_to <> '9999-12-31' ORDER BY 1
+----
+1
+
+query I
+SELECT id FROM oe_v WHERE '9999-12-31' > valid_to ORDER BY 1
+----
+1
+
+query I
+SELECT id FROM oe_v WHERE valid_to >= '9999-12-31 00:00:00.000001' ORDER BY 1
+----
+
+query I
+SELECT id FROM oe_v WHERE valid_from = '0001-01-01' ORDER BY 1
+----
+1
+
+query I
+SELECT id FROM oe_v WHERE valid_to IS DISTINCT FROM '9999-12-31' ORDER BY 1
+----
+1
+4
+
+query I
+SELECT id FROM oe_v WHERE valid_to IN ('9999-12-31', '2026-01-05 10:00') ORDER BY 1
+----
+1
+2
+3
+
+query I
+SELECT id FROM oe_v WHERE valid_to NOT IN ('9999-12-31') ORDER BY 1
+----
+1
+
+query I
+SELECT id FROM oe_v WHERE '2026-01-07' BETWEEN valid_from AND valid_to ORDER BY 1
+----
+2
+
+query I
+SELECT id FROM oe_v WHERE valid_to BETWEEN '2026-01-01' AND '9999-12-31' ORDER BY 1
+----
+1
+2
+3
+
+query I
+SELECT id FROM oe_v WHERE valid_from <= '2026-02-01' AND '2026-02-01' < valid_to ORDER BY 1
+----
+2
+3
+
+query I
+SELECT id FROM oe_v WHERE coalesce(valid_to, '9999-12-31') = '9999-12-31' ORDER BY 1
+----
+2
+3
+4
+
+query I
+SELECT id FROM oe_v WHERE valid_to = ANY (ARRAY['9999-12-31']::timestamp[]) ORDER BY 1
+----
+2
+3
+
+query I
+SELECT id FROM oe_z WHERE at = '9999-12-31' ORDER BY 1
+----
+1
+
+query I
+SELECT id FROM oe_z WHERE at < '9999-12-31 02:00+02' ORDER BY 1
+----
+2
+
+query I
+SELECT id FROM oe_z WHERE at >= '9999-12-31 01:00+01' ORDER BY 1
+----
+1
+
+query I
+SELECT id FROM oe_z WHERE coalesce(at, '9999-12-31') > '2300-01-01' ORDER BY 1
+----
+1
+3
+
+query I
+SELECT id FROM oe_z WHERE d = '9999-12-31' ORDER BY 1
+----
+1
+
+query I
+SELECT id FROM oe_z WHERE at = d ORDER BY 1
+----
+1
+
+query I
+SELECT id FROM oe_z WHERE at IN ('9999-12-31Z', '2026-01-05 10:00Z') ORDER BY 1
+----
+1
+2
+
+# Values that become one column
+query IT
+SELECT id, coalesce(valid_to, '9999-12-31')::text FROM oe_v ORDER BY 1
+----
+1 2026-01-05 10:00:00
+2 9999-12-31 00:00:00
+3 9999-12-31 00:00:00
+4 9999-12-31 00:00:00
+
+query IT
+SELECT id, (CASE WHEN id = 1 THEN valid_to ELSE '9999-12-31' END)::text FROM oe_v ORDER BY 1
+----
+1 2026-01-05 10:00:00
+2 9999-12-31 00:00:00
+3 9999-12-31 00:00:00
+4 9999-12-31 00:00:00
+
+query IB
+SELECT id, nullif(valid_to, '9999-12-31') IS NULL FROM oe_v ORDER BY 1
+----
+1 false
+2 true
+3 true
+4 true
+
+query ITT
+SELECT id, greatest(valid_from, '2300-01-01')::text, least(valid_to, '9999-12-30')::text FROM oe_v ORDER BY 1
+----
+1 2300-01-01 00:00:00 2026-01-05 10:00:00
+2 2300-01-01 00:00:00 9999-12-30 00:00:00
+3 2300-01-01 00:00:00 9999-12-30 00:00:00
+4 2300-01-01 00:00:00 9999-12-30 00:00:00
+
+query IT
+SELECT id, lead(valid_from, 1, '9999-12-31') OVER (PARTITION BY k ORDER BY valid_from)::text FROM oe_v ORDER BY 1
+----
+1 2026-01-05 10:00:00
+2 9999-12-31 00:00:00
+3 9999-12-31 00:00:00
+4 9999-12-31 00:00:00
+
+query TT
+SELECT valid_to::text, id::text FROM oe_v WHERE id = 1 UNION ALL SELECT '0001-01-01', 'x' ORDER BY 2
+----
+2026-01-05 10:00:00 1
+0001-01-01 x
+
+query T
+SELECT unnest('{9999-12-31,2026-01-05 10:00}'::timestamp[])::text ORDER BY 1
+----
+2026-01-05 10:00:00
+9999-12-31 00:00:00
+
+query T
+SELECT x::text FROM (SELECT valid_to AS x FROM oe_v WHERE id < 3 UNION ALL SELECT '9999-12-30') q ORDER BY x
+----
+2026-01-05 10:00:00
+9999-12-30 00:00:00
+9999-12-31 00:00:00
+
+query IT
+SELECT k, max(coalesce(valid_to, '9999-12-31'))::text FROM oe_v GROUP BY k HAVING max(coalesce(valid_to, '9999-12-31')) >= '9999-12-31' ORDER BY 1
+----
+1 9999-12-31 00:00:00
+2 9999-12-31 00:00:00
+3 9999-12-31 00:00:00
+
+# A join, a subquery, a write
+query II
+SELECT a.id, b.id FROM oe_v a JOIN oe_z b ON b.at < a.valid_to::timestamptz AND a.valid_to = '9999-12-31' ORDER BY 1, 2
+----
+2 2
+3 2
+
+query II
+SELECT a.id, b.id FROM oe_v a LEFT JOIN oe_v b ON b.k = a.k AND b.valid_to = '9999-12-31' ORDER BY 1, 2
+----
+1 2
+2 2
+3 3
+4 NULL
+
+query I
+SELECT id FROM oe_v a WHERE EXISTS (SELECT 1 FROM oe_z z WHERE z.d = a.valid_to AND z.at >= '9999-12-31') ORDER BY 1
+----
+2
+3
+
+statement ok
+CREATE TABLE oe_n AS SELECT id, valid_to FROM oe_v
+
+statement ok
+UPDATE oe_n SET valid_to = '2026-06-01' WHERE valid_to = '9999-12-31' AND id = 2
+
+statement ok
+UPDATE oe_n SET valid_to = CASE WHEN valid_to IS NULL THEN '9999-12-31' ELSE valid_to END
+
+statement ok
+DELETE FROM oe_n WHERE valid_to < '2026-01-06'
+
+query IT
+SELECT id, valid_to::text FROM oe_n ORDER BY 1
+----
+2 2026-06-01 00:00:00
+3 9999-12-31 00:00:00
+4 9999-12-31 00:00:00
+
+# Pondra's own answers: a text's digits past the microsecond are cut, as its cast cuts them, and kept beside a TIMESTAMP(9)'s; a column of
+# texts is read as the moments they say, which Postgres refuses
+statement ok
+CREATE TABLE oe_s (id INT, at TIMESTAMP, says TEXT)
+
+statement ok
+INSERT INTO oe_s VALUES (1, '2026-01-05 10:00:00.123456', '9999-12-31'), (2, '9999-12-31', '2026-01-05 10:00:00.123456')
+
+query BB
+SELECT '2026-01-05 10:00:00.1234567'::timestamp = at, at = '2026-01-05 10:00:00.1234567' FROM oe_s WHERE id = 1
+----
+true true
+
+query BB
+SELECT '2026-01-05 10:00:00.1234567' < '2026-01-05 10:00:00.123456789'::timestamp(9), '2026-01-05 10:00:00.123456789' = '2026-01-05 10:00:00.123456789'::timestamp(9)
+----
+true true
+
+query I
+SELECT a.id FROM oe_s a JOIN oe_s b ON a.at = b.says ORDER BY 1
+----
+1
+2
+
+query I
+SELECT id FROM oe_s WHERE coalesce(at, says) <> says ORDER BY 1
+----
+1
+2
+
+statement ok
+DROP TABLE oe_s
+
+# What is no moment is refused
+statement error 22007
+SELECT id FROM oe_v WHERE valid_to = 'open'
+
+statement error 22008
+SELECT id FROM oe_v WHERE valid_to = '9999-13-31'
+
+statement ok
+DROP TABLE oe_n
+
+statement ok
+DROP TABLE oe_z
+
+statement ok
+DROP TABLE oe_v

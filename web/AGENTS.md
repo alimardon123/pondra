@@ -1,7 +1,8 @@
 # web/: Pondra in a page
 
 The core's lake in a browser or in Node, through wasm-bindgen (`web/src/`: the page's store, network, spill and
-heap; `web/tokio/` the stand-in every crate reaches as `tokio` on a page). `web/demo/` is the demo page, `web/lake/`
+heap; `web/tokio/` the stand-in every crate reaches as `tokio` on a page; `web/order/` the build's last step, which puts the
+module's functions in an order that compresses better). `web/demo/` is the demo page, `web/lake/`
 the lake it opens.
 
 ## Rules here

@@ -74,7 +74,9 @@ for (const name of Object.keys(mod)) {
   names.add(name);
   const value = mod[name];
   if (typeof value === 'function' && value.prototype) {
-    for (const m of Object.getOwnPropertyNames(value.prototype)) if (m !== 'constructor') names.add(`${name}.${m}`);
+    for (let of = value.prototype; of !== Object.prototype && of; of = Object.getPrototypeOf(of)) { // (inherited ones too: `Statements`')
+      for (const m of Object.getOwnPropertyNames(of)) if (m !== 'constructor') names.add(`${name}.${m}`);
+    }
   }
 }
 console.log(JSON.stringify([...names].sort()));
@@ -411,9 +413,9 @@ def collect_extension_describe():
     if start < 0:
         fail("src/wasm.rs has no `fn described(`, where describe()'s fields are read")
     body = text[start:text.index("\n}\n", start)]
-    # (the top, a function, a table function's column, an aggregate, a kind, a statement, a file format, a setting)
-    place = {"v": "", "f": "functions[].", "c": "functions[].columns[].", "a": "aggregates[].", "k": "kinds[].", "s": "statements[].", "d": "file_formats[].", "e": "settings[]."}
-    read = re.findall(r'\b([vfcaksde])\["(\w+)"\]', body) + re.findall(r'text\(&?([vfcaksde]), "(\w+)"\)', body)
+    # (the top, a function, a table function's column, an aggregate, a kind, a statement, a file format, a setting, a requirement, a job)
+    place = {"v": "", "f": "functions[].", "c": "functions[].columns[].", "a": "aggregates[].", "k": "kinds[].", "s": "statements[].", "d": "file_formats[].", "e": "settings[].", "l": "clauses[].", "r": "requires[].", "j": "jobs[]."}
+    read = re.findall(r'\b([vfcaksderj])\["(\w+)"\]', body) + re.findall(r'text\(&?([vfcaksderj]), "(\w+)"\)', body)
     return [f"describe: {place[at]}{key}" for at, key in read]
 
 

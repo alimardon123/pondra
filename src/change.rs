@@ -203,7 +203,7 @@ pub fn merge_of(m: &ast::Merge) -> Option<Merge> {
     let ast::TableFactor::Table { name, alias, .. } = &m.table else { return None };
     let target = crate::text::object(name);
     let alias = alias.as_ref().map(|a| crate::text::ident(&a.name)).unwrap_or_else(|| target.rsplit('.').next().unwrap_or(&target).to_string()); // (unquoted: lower case, as SQL reads it)
-    let column = |o: &ast::ObjectName| o.0.last().and_then(|p| p.as_ident()).map(|i| if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() });
+    let column = |o: &ast::ObjectName| o.0.last().and_then(|p| p.as_ident()).map(crate::text::ident);
     // (the name a NOT MATCHED clause's bare names are qualified with, `sourced`: the source's alias, or its table's name)
     let source = match &m.source {
         ast::TableFactor::Table { name, alias, .. } => alias.as_ref().map(|a| a.name.clone()).or_else(|| name.0.last().and_then(|p| p.as_ident()).cloned()),
@@ -302,10 +302,7 @@ fn sourced(e: &mut ast::Expr, source: Option<&ast::Ident>, named: &[ast::Ident])
 }
 
 /// Are two names one, as SQL reads them? An unquoted name is read in lower case: `DB.Src` is `db.src`, and `"src"` too.
-fn same_name(a: &ast::Ident, b: &ast::Ident) -> bool {
-    let read = |i: &ast::Ident| if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() };
-    read(a) == read(b)
-}
+fn same_name(a: &ast::Ident, b: &ast::Ident) -> bool { crate::text::ident(a) == crate::text::ident(b) }
 
 /// `UPDATE t [AS a] SET … FROM s WHERE …` and `DELETE FROM t [AS a] USING s WHERE …` as the MERGE
 /// they are (`semi`: a DELETE's, which a row matching two source rows doesn't refuse); `sql`: the
@@ -819,7 +816,7 @@ fn run_locked<'a>(lake: &'a Lake, seq: &'a Sequencer, sql: &'a str, parsed: Opti
 
 /// `run_locked`'s body, as its box polls it: the change, worked out once more where a door's rows came into its table meanwhile.
 async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate::write::Stmt>, job: &str, scope: &crate::rights::Scope, by: Option<&crate::log::By>) -> Result<Value> {
-    let tables = match run_once(lake, seq, sql, parsed, job, scope, by).await {
+    let tables = match run_once(lake, seq, sql, parsed, job, scope, by, false).await {
         Err(e) => [e.downcast::<Overtaken>()?.0],
         done => return done,
     };
@@ -828,7 +825,7 @@ async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option
     // appends to it as this waits for them would wait for this)
     let _gate = crate::locks::close(lake, &tables).await?;
     let _paused = seq.pause(&tables).await?;
-    run_once(lake, seq, sql, None, job, scope, by).await.map_err(|e| match e.downcast::<Overtaken>() {
+    run_once(lake, seq, sql, None, job, scope, by, true).await.map_err(|e| match e.downcast::<Overtaken>() {
         Ok(again) => crate::codes::coded("40001", again.to_string()),
         Err(e) => e,
     })
@@ -845,8 +842,10 @@ impl std::fmt::Display for Overtaken {
 
 impl std::error::Error for Overtaken {}
 
-/// `run_locked`'s change, worked out and written once. `Overtaken`: neither.
-async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate::write::Stmt>, job: &str, scope: &crate::rights::Scope, by: Option<&crate::log::By>) -> Result<Value> {
+/// `run_locked`'s change, worked out and written once. `Overtaken`: neither. `closed`: whoever calls it holds its table's gate, which
+/// isn't closed again (a second closer waits for the appenders that came before it, and they for the first).
+#[allow(clippy::too_many_arguments)]
+async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate::write::Stmt>, job: &str, scope: &crate::rights::Scope, by: Option<&crate::log::By>, closed: bool) -> Result<Value> {
     // (`write::parse` reads the text alone, no lake: a parse made before the lock is the one made under it)
     let stmt = match parsed {
         Some(stmt) => stmt,
@@ -882,7 +881,10 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
     let append = meta.key.is_empty();
     ensure!(meta.ids || !append, crate::codes::coded("0A000", format!("{table} was made before Pondra 0.19, and its rows have no row ids, which UPDATE, DELETE and MERGE need: copy it once (CREATE TABLE t2 AS SELECT * FROM {table}) and change the copy")));
     // (ADR-067 §7: autocommitted appends to this table land before this change reads it, or after it: never between)
-    let _gate = crate::locks::close(lake, std::slice::from_ref(&table)).await?;
+    let _gate = match closed {
+        true => None,
+        false => Some(crate::locks::close(lake, std::slice::from_ref(&table)).await?),
+    };
     let upto = lake.visible(); // (one snapshot for every query below: the lock keeps its files)
     // (one key's row, or a few keys': no planning, ADR-036 §6)
     let point = match crate::txn::point_change(lake, &table, &stored, &stmt, scope) {
@@ -2250,7 +2252,7 @@ pub async fn for_leader(query: &Lake, target: &Lake, written: &str, local: &str,
     impl Visitor for Seen {
         type Break = ();
         fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
-            self.ctes.extend(q.with.iter().flat_map(|w| &w.cte_tables).map(|c| c.alias.name.value.to_lowercase()));
+            self.ctes.extend(q.with.iter().flat_map(|w| &w.cte_tables).map(|c| crate::text::ident(&c.alias.name)));
             ControlFlow::Continue(())
         }
         fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<()> {
