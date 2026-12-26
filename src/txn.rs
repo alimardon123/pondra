@@ -5918,7 +5918,7 @@ pub(crate) fn locking_one(q: &Query) -> Option<String> {
 pub(crate) async fn locked_key(lake: &Lake, read: Option<&str>, name: &str, scope: &crate::rights::Scope) -> Result<Option<(Arc<crate::serve::Point>, Vec<String>, Vec<crate::serve::Check>)>> {
     let Some(read) = read else { return Ok(None) };
     // (of one key: several rows are locked in the order SQL reads them)
-    Ok(lookup_key(lake, read, scope).await?.and_then(|(p, mut keys, checks)| (p.table == name && keys.len() == 1).then(|| (p, keys.remove(0), checks))))
+    Ok(lookup_key(lake, read, &HashMap::new(), scope).await?.and_then(|(p, mut keys, checks)| (p.table == name && keys.len() == 1).then(|| (p, keys.remove(0), checks))))
 }
 
 /// `q` with its table's key columns (or `_row_id`s) appended to its projection, aliased apart: its own columns, and what
@@ -7820,9 +7820,9 @@ fn joined(alias: &str, row: &RecordBatch, proposed: &RecordBatch) -> Result<(Rec
 
 /// A key lookup in this session's transaction (phase 0, `statement::lookup`, which trims `sql` and leaves temporary tables
 /// to SQL; and a locking read's row, `locked_key`): its point, its keys as text (`key_text`), and what else their rows are to meet. None: SQL reads it: no transaction (no snapshot), a locking read
-/// (`LOCKING`), a table the transaction made, dropped or altered (`own_in`), a parameter in the key, or a key the text
+/// (`LOCKING`), a table the transaction made, dropped or altered (`own_in`), a parameter in the key that `params` lacks, or a key the text
 /// can't say.
-pub(crate) async fn lookup_key(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Option<(Arc<crate::serve::Point>, Vec<Vec<String>>, Vec<crate::serve::Check>)>> {
+pub(crate) async fn lookup_key(lake: &Lake, sql: &str, params: &HashMap<String, Value>, scope: &crate::rights::Scope) -> Result<Option<(Arc<crate::serve::Point>, Vec<Vec<String>>, Vec<crate::serve::Check>)>> {
     if snapshot().is_none() {
         return Ok(None);
     }
@@ -7834,7 +7834,7 @@ pub(crate) async fn lookup_key(lake: &Lake, sql: &str, scope: &crate::rights::Sc
     if own_in(lake, &p.table).is_some() {
         return Ok(None); // (a table it made, dropped or altered: SQL reads it as the transaction has it, not the lake's row)
     }
-    let Some(crate::serve::Sought { keys, checks }) = p.sought(&HashMap::new()) else { return Ok(None) };
+    let Some(crate::serve::Sought { keys, checks }) = p.sought(params) else { return Ok(None) };
     if keys.len() > 1 && p.sorts() {
         return Ok(None); // (`lookup_rows` reads them one by one, in the keys' order: SQL sorts them)
     }

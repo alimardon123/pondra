@@ -522,6 +522,7 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
         // facts; each is charged to the lake's line as it is made, `Lake::state`)
         lake.state::<crate::serve::PointPlans>()?;
         lake.state::<crate::serve::PointForms>()?;
+        lake.state::<crate::serve::worked::Rests>()?;
         lake.state::<crate::forms::Forms>()?;
         lake.state::<crate::serve::TailKeys>()?;
         lake.state::<crate::pages::Pages>()?;
@@ -3080,6 +3081,22 @@ mod tests {
                     (format!("SELECT id FROM {t} WHERE customer = 77 AND name <> 'a' ORDER BY id"), true),
                     (format!("SELECT id FROM {t} WHERE customer = 77 AND flag <> true ORDER BY id"), true),
                     (format!("SELECT id FROM {t} WHERE customer = 77 AND amount > -5 AND amount < 1000000000000 ORDER BY id"), true),
+                    // (worked out over the rows found, `serve::worked`)
+                    (format!("SELECT sum(amount) FROM {t} WHERE customer = 77"), true),
+                    (format!("SELECT sum(amount), count(*), count(amount), avg(amount), min(amount), max(amount) FROM {t} WHERE customer = 77"), true),
+                    (format!("SELECT sum(amount), count(*), max(at), min(name) FROM {t} WHERE customer = 999"), true),
+                    (format!("SELECT coalesce(sum(amount), 0) AS total FROM {t} WHERE customer = 77 AND amount > 10"), true),
+                    (format!("SELECT flag, count(*) AS n FROM {t} WHERE customer = 77 GROUP BY flag ORDER BY flag NULLS FIRST"), true),
+                    (format!("SELECT customer, name, sum(amount) FROM {t} WHERE customer IN (5, 77) GROUP BY customer, name HAVING count(*) > 0 ORDER BY 1, 2 NULLS LAST"), true),
+                    (format!("SELECT DISTINCT name FROM {t} WHERE customer = 77 ORDER BY name"), true),
+                    (format!("SELECT count(DISTINCT name), count(*) * 2 FROM {t} WHERE customer = 77"), true),
+                    (format!("SELECT id, amount * 2 AS twice, upper(name), at FROM {t} WHERE customer = 77 ORDER BY twice DESC, id LIMIT 3"), true),
+                    (format!("SELECT CASE WHEN amount > 20 THEN 'big' ELSE name END AS size, max(at) FROM {t} WHERE customer = 77 GROUP BY 1 ORDER BY 1 LIMIT 2"), true),
+                    (format!("SELECT sum(amount) FILTER (WHERE flag) FROM {t} WHERE customer = 77"), true),
+                    (format!("SELECT max(at), min(at), bool_or(flag), max(name) FROM {t} WHERE customer = 77"), true),
+                    (format!("SELECT round(avg(amount), 2), amount::text FROM {t} WHERE customer = 77 GROUP BY amount ORDER BY amount"), true),
+                    (format!("SELECT customer FROM {t} WHERE customer = 77 AND id > 2 GROUP BY customer"), true),
+                    (format!("SELECT sum(o2.amount) FROM {t} o2 WHERE o2.customer = 77"), true),
                 ]
             };
             let tables = ["o", "oc"];
@@ -3446,6 +3463,30 @@ mod tests {
             assert!(answered >= 100, "answered {answered} times while 300 commits landed");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// The plan kept for what a statement makes of the rows found starts anew at each run (`serve::worked`, `fresh::renew`): a sort's first
+    /// rows keep a bound, and one left from the last parent's small amounts would drop every row of a parent whose amounts are all larger.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_plan_kept_for_the_rows_found_starts_anew_at_each_run() {
+        use datafusion::scalar::ScalarValue;
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE lines (id BIGINT PRIMARY KEY, bill BIGINT, amount BIGINT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO lines SELECT i, i / 100, i FROM generate_series(100, 399) g(i)").await.unwrap();
+            for (order, first) in [("ASC", 0), ("DESC", 99)] {
+                let sql = format!("SELECT amount * 2 AS twice FROM lines WHERE bill = $1 ORDER BY twice {order} LIMIT 3");
+                for bill in [2, 3, 1, 3, 2, 1_i64] {
+                    let sent = [("1".to_string(), ScalarValue::Int64(Some(bill)))];
+                    let got = crate::statement::unplanned(&app.lake, &sql, &sent, &node.scope).await.unwrap().unwrap_or_else(|| panic!("{sql}: worked out"));
+                    let twice = got.column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().unwrap();
+                    let step = if first == 0 { 1 } else { -1 };
+                    assert_eq!(twice.values().to_vec(), [0, 1, 2].map(|i| (bill * 100 + first + i * step) * 2), "{order}: bill {bill}");
+                }
+            }
         }
         .await
     }
@@ -15097,6 +15138,51 @@ mod tests {
                     (got, want) => panic!("{params}: {got:?}, where SQL answers {want:?}"),
                 }
             }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// In a transaction a key lookup sent with its key as a parameter is read by its text as it was sent, not by one text a value: its
+    /// answer is the transaction's own version of the row, else its snapshot's, also where the row changed since (planned, the value
+    /// written in). A statement that lacks a value fails the transaction, as any does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transactions_key_lookup_takes_its_key_as_a_parameter() {
+        use futures::TryStreamExt;
+        use serde_json::json as j;
+        async {
+            let (app, marks) = lake_app().await;
+            for sql in ["CREATE TABLE kv (k VARCHAR PRIMARY KEY, v BIGINT)", "INSERT INTO kv VALUES ('a', 1), ('b', 2), ('c', 3), ('it''s', 4)"] {
+                in_session(&app, "other", sql).await.unwrap();
+            }
+            const SQL: &str = "SELECT v FROM kv WHERE k = $1";
+            let asked = |params: serde_json::Value| {
+                let app = &app;
+                async move {
+                    let who = crate::routines::Who::signed(crate::auth::Principal::node(), crate::auth::Role::Admin, false);
+                    let req = crate::routines::Request { sql: SQL.into(), params: params.as_object().cloned().unwrap().into_iter().collect(), ..Default::default() };
+                    let ran = crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("json"), rows: None });
+                    let parts: Vec<bytes::Bytes> = in_named(app, "s", ran).await?.expect("an answer").encoded().try_collect().await?;
+                    anyhow::Ok(serde_json::from_slice::<serde_json::Value>(&parts.concat())?)
+                }
+            };
+            in_session(&app, "s", "BEGIN ISOLATION LEVEL REPEATABLE READ").await.unwrap();
+            assert_eq!(asked(j!({"1": "a"})).await.unwrap(), j!([{"v": 1}]));
+            assert_eq!(asked(j!({"1": "it's"})).await.unwrap(), j!([{"v": 4}]));
+            assert_eq!(asked(j!({"1": "z"})).await.unwrap(), j!([]), "no such key");
+            for sql in ["UPDATE kv SET v = 10 WHERE k = 'a'", "DELETE FROM kv WHERE k = 'c'"] {
+                in_session(&app, "s", sql).await.unwrap();
+            }
+            in_session(&app, "other", "UPDATE kv SET v = 20 WHERE k = 'b'").await.unwrap();
+            assert_eq!(asked(j!({"1": "a"})).await.unwrap(), j!([{"v": 10}]), "its own version");
+            assert_eq!(asked(j!({"1": "c"})).await.unwrap(), j!([]), "gone here");
+            let plans = app.lake.state::<crate::serve::PointPlans>().unwrap();
+            assert!(plans.holds(SQL) && !plans.holds("SELECT v FROM kv WHERE k = 'a'"), "its text as it was sent is read, and none made for a value");
+            assert_eq!(asked(j!({"1": "b"})).await.unwrap(), j!([{"v": 2}]), "its snapshot's, not the version since");
+            asked(j!({"2": "a"})).await.expect_err("no value for $1");
+            assert_eq!(crate::codes::of(&asked(j!({"1": "a"})).await.unwrap_err()), "25P02", "it failed the transaction");
+            in_session(&app, "s", "ROLLBACK").await.unwrap();
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         }
