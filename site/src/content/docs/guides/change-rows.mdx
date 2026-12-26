@@ -11,15 +11,31 @@ changes: the new version is written like any new row, and the old one is hidden 
 Materialized views, live queries and the change feed follow along.
 
 ```sql
-CREATE TABLE orders (id BIGINT, item VARCHAR, qty INT, status VARCHAR);
-INSERT INTO orders VALUES (1, 'tea', 2, 'new'), (2, 'cake', 1, 'new'), (3, 'tea', 1, 'new'), (4, 'pie', 3, 'new');
+-- Four orders, all new
+CREATE TABLE orders (
+  id     BIGINT,
+  item   VARCHAR,
+  qty    INT,
+  status VARCHAR
+);
+
+INSERT INTO orders VALUES
+  (1, 'tea', 2, 'new'),
+  (2, 'cake', 1, 'new'),
+  (3, 'tea', 1, 'new'),
+  (4, 'pie', 3, 'new');
 ```
 
 ## Update and delete rows
 
 ```sql
+-- Tea orders ship, and each gets one more
 UPDATE orders SET status = 'shipped', qty = qty + 1 WHERE item = 'tea';
+
+-- Order 4 is cancelled
 DELETE FROM orders WHERE id = 4;
+
+-- The orders left
 SELECT * FROM orders ORDER BY id;
 ```
 
@@ -37,7 +53,11 @@ SELECT * FROM orders ORDER BY id;
 
 ```python
 import pondra
+
+# Connect to the node on this machine
 db = pondra.connect("http://localhost:8080")
+
+# Mark order 2 as packed
 print(db.sql("UPDATE orders SET status = 'packed' WHERE id = 2"))
 ```
 
@@ -54,13 +74,35 @@ to any node.
 `UPDATE … FROM` and `DELETE … USING` join the table to another one, as in Postgres:
 
 ```sql
+-- Parcels start out sent
 CREATE TABLE parcels (id BIGINT, status VARCHAR);
-INSERT INTO parcels VALUES (1, 'sent'), (2, 'sent'), (3, 'sent');
-CREATE TABLE scans (id BIGINT, event VARCHAR);
-INSERT INTO scans VALUES (1, 'delivered'), (3, 'lost'), (3, 'lost');
 
-UPDATE parcels SET status = s.event FROM scans s WHERE parcels.id = s.id AND s.event = 'delivered';
-DELETE FROM parcels USING scans s WHERE parcels.id = s.id AND s.event = 'lost';
+INSERT INTO parcels VALUES
+  (1, 'sent'),
+  (2, 'sent'),
+  (3, 'sent');
+
+-- The scans that say what happened
+CREATE TABLE scans (id BIGINT, event VARCHAR);
+
+INSERT INTO scans VALUES
+  (1, 'delivered'),
+  (3, 'lost'),
+  (3, 'lost');
+
+-- A delivered scan sets the status
+UPDATE parcels
+SET status = s.event
+FROM scans s
+WHERE parcels.id = s.id
+  AND s.event = 'delivered';
+
+-- A lost scan deletes the parcel
+DELETE FROM parcels USING scans s
+WHERE parcels.id = s.id
+  AND s.event = 'lost';
+
+-- The parcels left
 SELECT * FROM parcels ORDER BY id;
 ```
 
@@ -82,10 +124,24 @@ On a keyed table, `INSERT … ON CONFLICT (key)` decides what a row does when it
 the row that is there and `excluded` is the row you sent.
 
 ```sql
+-- One row per page, keyed by page
 CREATE TABLE visits (page VARCHAR PRIMARY KEY, n BIGINT);
-INSERT INTO visits VALUES ('home', 1), ('docs', 1);
-INSERT INTO visits VALUES ('home', 1), ('blog', 1) ON CONFLICT (page) DO UPDATE SET n = visits.n + excluded.n;
-INSERT INTO visits VALUES ('docs', 99) ON CONFLICT (page) DO NOTHING;
+
+INSERT INTO visits VALUES
+  ('home', 1),
+  ('docs', 1);
+
+-- Add to each count, and insert the new blog page
+INSERT INTO visits VALUES
+  ('home', 1),
+  ('blog', 1)
+ON CONFLICT (page) DO UPDATE SET n = visits.n + excluded.n;
+
+-- A page that is there is kept as it is
+INSERT INTO visits VALUES ('docs', 99)
+ON CONFLICT (page) DO NOTHING;
+
+-- Each page with its count
 SELECT * FROM visits ORDER BY page;
 ```
 
@@ -115,8 +171,12 @@ are numbered from the start at once, and everyone's once it commits; a `ROLLBACK
 before then keeps an id that comes again later, so run it while nothing else writes to the table.
 
 ```sql
+-- A table with two rows to empty
 CREATE TABLE scratch (a BIGINT);
-INSERT INTO scratch VALUES (1), (2);
+
+INSERT INTO scratch VALUES
+  (1),
+  (2);
 ```
 
 <Ways sql={`TRUNCATE scratch;`} />
@@ -136,13 +196,26 @@ SELECT count(*) AS n FROM scratch;
 ## Merge rows from another table
 
 `MERGE` lines a source up against a table and decides for each row: change it, delete it, or add it.
+Every option, in every API, is on [its own page](/pondra/sql/merge/).
 
 ```sql
+-- The stock on hand
 CREATE TABLE stock (sku VARCHAR, qty INT, note VARCHAR);
-INSERT INTO stock VALUES ('tea', 10, ''), ('cake', 5, ''), ('pie', 2, ''), ('jam', 8, '');
-CREATE TABLE deliveries (sku VARCHAR, qty INT);
-INSERT INTO deliveries VALUES ('tea', 5), ('cake', -5), ('pie', 20), ('milk', 12);
 
+INSERT INTO stock VALUES
+  ('tea', 10, ''),
+  ('cake', 5, ''),
+  ('pie', 2, ''),
+  ('jam', 8, '');
+
+-- The deliveries that arrive
+CREATE TABLE deliveries (sku VARCHAR, qty INT);
+
+INSERT INTO deliveries VALUES
+  ('tea', 5),
+  ('cake', -5),
+  ('pie', 20),
+  ('milk', 12);
 ```
 
 <Ways sql={`MERGE INTO stock t USING deliveries s ON t.sku = s.sku
@@ -189,7 +262,9 @@ holds. `INSERT` without a column list takes the table's columns in order.
 The source can be a table, a view, a subquery or a `VALUES` list:
 
 ```sql
-MERGE INTO stock t USING (VALUES ('tea', 1), ('fig', 4)) AS s(sku, qty) ON t.sku = s.sku
+-- Change or add rows from a list of values
+MERGE INTO stock t
+  USING (VALUES ('tea', 1), ('fig', 4)) AS s(sku, qty) ON t.sku = s.sku
   WHEN MATCHED THEN UPDATE SET qty = t.qty + s.qty
   WHEN NOT MATCHED THEN INSERT VALUES (s.sku, s.qty, 'from a list');
 ```
@@ -198,7 +273,10 @@ In the [shell](/pondra/start/shell/) it can be a file on your machine, which is 
 changes:
 
 ```bash
+# Write the changes to a CSV file
 printf 'sku,qty\ntea,1\nplum,3\n' > changes.csv
+
+# Apply them to the stock table
 pondra lake <<'SQL'
 MERGE INTO stock t USING 'changes.csv' s ON t.sku = s.sku
   WHEN MATCHED THEN UPDATE SET qty = t.qty + s.qty
@@ -213,9 +291,18 @@ SQL
 A target row that matches two source rows is an error, not a guess:
 
 ```python
+# Two source rows match tea, so the statement is refused
+
 try:
-    db.sql("""MERGE INTO stock t USING (SELECT 'tea' AS sku, 1 AS qty UNION ALL SELECT 'tea', 2) s ON t.sku = s.sku
-              WHEN MATCHED THEN UPDATE SET qty = s.qty""")
+    db.sql("""
+        MERGE INTO stock t
+        USING (
+            SELECT 'tea' AS sku, 1 AS qty
+            UNION ALL
+            SELECT 'tea', 2
+        ) s ON t.sku = s.sku
+        WHEN MATCHED THEN UPDATE SET qty = s.qty
+    """)
 except Exception as e:
     print(e)
 ```
@@ -236,10 +323,25 @@ Every row carries four columns of its own. `SELECT *` leaves them out, and namin
 | `_updated_at` | When this version was committed. |
 
 ```python
+# The milk row's ids and versions before the change
 before = db.sql("SELECT _row_id, _version FROM stock WHERE sku = 'milk'").rows()[0]
+
+# Raise the milk quantity
 db.sql("UPDATE stock SET qty = qty + 1 WHERE sku = 'milk'")
-after = db.sql("SELECT _row_id, _version, _created_at, _updated_at FROM stock WHERE sku = 'milk'").rows()[0]
-print(after["_row_id"] == before["_row_id"], after["_version"] > before["_version"], after["_updated_at"] > after["_created_at"])
+
+# The same row after the change
+after = db.sql("""
+    SELECT _row_id, _version, _created_at, _updated_at
+    FROM stock
+    WHERE sku = 'milk'
+""").rows()[0]
+
+# The id stays, the version moves on, and the update is later
+print(
+    after["_row_id"] == before["_row_id"],
+    after["_version"] > before["_version"],
+    after["_updated_at"] > after["_created_at"],
+)
 ```
 
 ```text
@@ -258,8 +360,14 @@ does nothing:
   <TabItem label="Python">
     ```python
     bump = "UPDATE stock SET qty = qty + 100 WHERE sku = 'pie'"
+
+    # The first run changes the row
     print(db.sql(bump, job="restock-2026-09-28"))
-    print(db.sql(bump, job="restock-2026-09-28"))    # a retry: nothing changes
+
+    # A retry with the same job id changes nothing
+    print(db.sql(bump, job="restock-2026-09-28"))
+
+    # The quantity went up once
     print(db.sql("SELECT qty FROM stock WHERE sku = 'pie'").rows())
     ```
 
@@ -271,9 +379,14 @@ does nothing:
   </TabItem>
   <TabItem label="CLI">
     ```bash
+    # The statement, kept in a variable
     bump="UPDATE stock SET qty = qty + 100 WHERE sku = 'jam'"
+
+    # Send it twice with one job id
     for attempt in 1 2; do
-      curl -s -w '\n' -X POST "http://localhost:8080/sql?job=restock-jam-2026-09-28" -d "$bump"
+      curl -s -w '\n' -X POST \
+        "http://localhost:8080/sql?job=restock-jam-2026-09-28" \
+        -d "$bump"
     done
     ```
 
@@ -306,11 +419,15 @@ the node still holds first:
     ```python
     import itertools
 
+    # A notes table with two rows
     db.sql("CREATE TABLE notes (id BIGINT, qty INT)")
     db.sql("INSERT INTO notes VALUES (1, 1), (2, 2)")
+
+    # Raise row 2, then delete row 1
     db.sql("UPDATE notes SET qty = 20 WHERE id = 2")
     db.sql("DELETE FROM notes WHERE id = 1")
 
+    # Print the first five changes, from the start of the log
     for row in itertools.islice(db.watch("notes", after=0, changes=True), 5):
         print(row["_change_type"], row["id"], row["qty"])
     ```
@@ -318,13 +435,19 @@ the node still holds first:
   <TabItem label="JavaScript">
     ```js
     import { connect } from "pondra";
+
+    // Connect to the node on this machine
     const db = connect("http://localhost:8080");
 
+    // A notes table with two rows
     await db.sql("CREATE TABLE notes_js (id BIGINT, qty INT)");
     await db.sql("INSERT INTO notes_js VALUES (1, 1), (2, 2)");
+
+    // Raise row 2, then delete row 1
     await db.sql("UPDATE notes_js SET qty = 20 WHERE id = 2");
     await db.sql("DELETE FROM notes_js WHERE id = 1");
 
+    // Print the first five changes, from the start of the log
     let n = 0;
     for await (const row of db.watch("notes_js", { after: 0, changes: true })) {
       console.log(row._change_type, row.id, row.qty);
@@ -351,11 +474,23 @@ seconds as a replayable feed. Without it, the log is kept for `--retain-secs` (6
 `changes(t)` reads the same changes in a `FROM`, so a query can filter, join and count them:
 
 ```sql
+-- A shelf with two items
 CREATE TABLE shelf (sku VARCHAR, qty INT);
-INSERT INTO shelf VALUES ('tea', 1), ('jam', 2);
+
+INSERT INTO shelf VALUES
+  ('tea', 1),
+  ('jam', 2);
+
+-- Jam goes up to 20
 UPDATE shelf SET qty = 20 WHERE sku = 'jam';
+
+-- Tea leaves the shelf
 DELETE FROM shelf WHERE sku = 'tea';
-SELECT _change_type, sku, qty FROM changes(shelf) ORDER BY _version, _change_type DESC, sku;
+
+-- Every change, in commit order
+SELECT _change_type, sku, qty
+FROM changes(shelf)
+ORDER BY _version, _change_type DESC, sku;
 ```
 
 ```text
@@ -379,9 +514,19 @@ that changes is changed in the view, a row that no longer matches leaves it, and
 change. Give it a `count(*)`, so it knows when a group has no rows left and drops it.
 
 ```sql
-CREATE MATERIALIZED VIEW qty_by_item AS SELECT item, sum(qty) AS n, count(*) AS orders FROM orders GROUP BY item;
+-- Quantities per item, kept current
+CREATE MATERIALIZED VIEW qty_by_item AS
+SELECT item, sum(qty) AS n, count(*) AS orders
+FROM orders
+GROUP BY item;
+
+-- Order 1 is set to 5 units
 UPDATE orders SET qty = 5 WHERE id = 1;
+
+-- Cake's only order is deleted
 DELETE FROM orders WHERE item = 'cake';
+
+-- The totals per item
 SELECT * FROM qty_by_item ORDER BY item;
 ```
 
@@ -396,7 +541,11 @@ SELECT * FROM qty_by_item ORDER BY item;
 `cake` has no orders left, so its group is gone. A view of a filter follows in the same way:
 
 ```sql
-CREATE MATERIALIZED VIEW tea_orders AS SELECT id, qty FROM orders WHERE item = 'tea';
+-- A view of the tea orders
+CREATE MATERIALIZED VIEW tea_orders AS
+SELECT id, qty FROM orders WHERE item = 'tea';
+
+-- Order 1 is set to 9 units
 UPDATE orders SET qty = 9 WHERE id = 1;
 ```
 
@@ -406,8 +555,14 @@ A view that keeps a `min` or `max` (or adds up without a `count(*)`) can't take 
 change works the groups it touches out again from the table, in the change's own commit:
 
 ```sql
-CREATE MATERIALIZED VIEW biggest AS SELECT item, max(qty) AS most FROM orders GROUP BY item;
+-- The biggest order per item
+CREATE MATERIALIZED VIEW biggest AS
+SELECT item, max(qty) AS most FROM orders GROUP BY item;
+
+-- Order 1 drops to one unit
 UPDATE orders SET qty = 1 WHERE id = 1;
+
+-- Each item's biggest order now
 SELECT * FROM biggest ORDER BY item;
 ```
 
@@ -439,9 +594,21 @@ write the change as rows that add up to it (an `INSERT`).
 connection.
 
 ```python
+# A temporary copy of the stock lines with more than ten
 db.sql("CREATE TEMP TABLE picks AS SELECT sku, qty FROM stock WHERE qty > 10")
+
+# Set tea's pick to zero, in the copy only
 db.sql("UPDATE picks SET qty = 0 WHERE sku = 'tea'")
-print(db.sql("SELECT s.sku, s.qty AS in_stock, p.qty AS picked FROM stock s JOIN picks p USING (sku) ORDER BY s.sku").rows())
+
+# Each pick beside its stock
+print(db.sql("""
+    SELECT s.sku, s.qty AS in_stock, p.qty AS picked
+    FROM stock s
+    JOIN picks p USING (sku)
+    ORDER BY s.sku
+""").rows())
+
+# Closing the connection drops the temp table
 db.close()
 ```
 
@@ -459,14 +626,26 @@ follow the tables moving with it. Nobody else sees the transaction's writes unti
 
 ```python
 import pondra
+
+# Connect to the node on this machine
 db = pondra.connect("http://localhost:8080")
+
+# Balances that can't go below zero
 db.sql("CREATE TABLE accounts (id BIGINT, balance BIGINT CHECK (balance >= 0))")
 db.sql("INSERT INTO accounts VALUES (1, 100), (2, 50)")
+
+# Move 30 from account 1 to account 2, in one commit
 with db.transaction():
     db.sql("UPDATE accounts SET balance = balance - 30 WHERE id = 1")
     db.sql("UPDATE accounts SET balance = balance + 30 WHERE id = 2")
     print(db.sql("SELECT id, balance FROM accounts ORDER BY id").rows())
-print(db.sql("SELECT count(DISTINCT _version) AS commits FROM accounts WHERE id IN (1, 2)").rows())
+
+# Both rows came from one commit
+print(db.sql("""
+    SELECT count(DISTINCT _version) AS commits
+    FROM accounts
+    WHERE id IN (1, 2)
+""").rows())
 ```
 
 ```text
@@ -479,12 +658,15 @@ A statement that fails fails its transaction: until it ends, every statement is 
 block raises:
 
 ```python
+# Account 1 can't go below zero, so the whole block rolls back
 try:
     with db.transaction():
         db.sql("UPDATE accounts SET balance = balance + 500 WHERE id = 2")
         db.sql("UPDATE accounts SET balance = balance - 500 WHERE id = 1")
 except pondra.PondraError as e:
     print(e.sqlstate)
+
+# The balances are as they were before the block
 print(db.sql("SELECT id, balance FROM accounts ORDER BY id").rows())
 ```
 
@@ -500,9 +682,16 @@ its transaction back. Over the Postgres port the connection is the session, so d
 work as they do with Postgres (psycopg's `with conn.transaction()`, JDBC's `setAutoCommit(false)`):
 
 ```sql norun
+-- Both writes land in one commit, or neither
 BEGIN;
+
+-- Take 10 from account 1
 UPDATE accounts SET balance = balance - 10 WHERE id = 1;
+
+-- Record the move
 INSERT INTO history VALUES (1, -10);
+
+-- Commit both writes together
 COMMIT;
 ```
 
@@ -543,22 +732,27 @@ example uses two connections, so two sessions, each with its own transaction:
 import threading
 import time
 
+# Two connections, so two sessions with their own transactions
 first = pondra.connect("http://localhost:8080")
 second = pondra.connect("http://localhost:8080")
 
+# The first session locks the row of account 2
 first.sql("BEGIN")
-first.sql("UPDATE accounts SET balance = balance + 1 WHERE id = 2")  # first holds account 2's row
+first.sql("UPDATE accounts SET balance = balance + 1 WHERE id = 2")
 
 def change_later():
+    # The second session's change waits for the first
     second.sql("BEGIN")
     started = time.time()
-    second.sql("UPDATE accounts SET balance = balance + 10 WHERE id = 2")  # waits here for first
+    second.sql("UPDATE accounts SET balance = balance + 10 WHERE id = 2")
     print("second waited:", time.time() - started >= 1)
     second.sql("COMMIT")
 
 thread = threading.Thread(target=change_later)
 thread.start()
-time.sleep(1)  # (second's change is waiting now)
+
+# Give the second session time to start waiting
+time.sleep(1)
 first.sql("COMMIT")
 thread.join()
 print(db.sql("SELECT id, balance FROM accounts ORDER BY id").rows())
@@ -595,10 +789,15 @@ writes. A `ROLLBACK TO` clears a failed transaction, so the statements after it 
 
 ```python
 with db.transaction():
+    # Account 3 is opened, and a savepoint is set
     db.sql("INSERT INTO accounts VALUES (3, 100)")
     db.sql("SAVEPOINT before_fee")
+
+    # The fee is taken, then undone
     db.sql("UPDATE accounts SET balance = balance - 30 WHERE id = 3")
     db.sql("ROLLBACK TO SAVEPOINT before_fee")
+
+# Account 3 keeps its balance of 100
 print(db.sql("SELECT id, balance FROM accounts WHERE id = 3").rows())
 ```
 
@@ -620,9 +819,12 @@ what dbt's seeds, pandas' `to_sql` and other tools that wrap a `CREATE TABLE` an
 transaction expect:
 
 ```python
+# The table and its row are made in one transaction
 with db.transaction():
     db.sql("CREATE TABLE fees (id BIGINT, amount BIGINT)")
     db.sql("INSERT INTO fees VALUES (1, 5)")
+
+# The table is there, with its row
 print(db.sql("SELECT count(*) AS n FROM fees").rows())
 ```
 
@@ -656,12 +858,25 @@ it, leaves none. A `CREATE TABLE … AS` takes no `FOREIGN KEY` to a table its t
 (`0A000`): add it with the next statement. A key between tables that were there is kept until `COMMIT` too, which proves it over both tables' rows: a migration that fails leaves none. Said `DEFERRABLE INITIALLY DEFERRED`, as Django writes each one, a key is looked at only by `COMMIT`, so rows may come in any order:
 
 ```sql
+-- Two tables that reference each other, in one transaction
 BEGIN;
+
+-- Authors, and books that name one
 CREATE TABLE authors (id BIGINT PRIMARY KEY);
+
+-- Books name their author by id
 CREATE TABLE books (id BIGINT PRIMARY KEY, author BIGINT);
-ALTER TABLE books ADD CONSTRAINT books_author_fkey FOREIGN KEY (author) REFERENCES authors (id) DEFERRABLE INITIALLY DEFERRED;
+
+-- The key is checked at COMMIT, not row by row
+ALTER TABLE books ADD CONSTRAINT books_author_fkey
+  FOREIGN KEY (author) REFERENCES authors (id)
+  DEFERRABLE INITIALLY DEFERRED;
+
+-- A book first, then its author
 INSERT INTO books VALUES (10, 1);
 INSERT INTO authors VALUES (1);
+
+-- Both tables and their rows land together
 COMMIT;
 ```
 
@@ -671,10 +886,18 @@ rest of the transaction. `ROLLBACK` keeps the table. So a migration that replace
 Postgres, and other sessions see the old table or the new one, never neither:
 
 ```sql
+-- Replace the prices table in one commit
 BEGIN;
+
+-- Drop the old table
 DROP TABLE IF EXISTS prices;
+
+-- Make the new one
 CREATE TABLE prices (sku VARCHAR, price BIGINT);
+
 INSERT INTO prices VALUES ('tea', 3);
+
+-- Other sessions see the old table or the new one
 COMMIT;
 ```
 
@@ -694,9 +917,16 @@ was until `COMMIT`, which writes the change with the transaction's rows. So a mi
 it writes land together, or not at all:
 
 ```sql
+-- The column and its values land together
 BEGIN;
+
+-- The new column
 ALTER TABLE parcels ADD COLUMN signed BOOLEAN;
+
+-- Delivered parcels are signed
 UPDATE parcels SET signed = true WHERE status = 'delivered';
+
+-- The column and the values are committed together
 COMMIT;
 ```
 
@@ -711,11 +941,23 @@ old name until `COMMIT`, which renames it. So dbt's table model, which makes `x_
 then and the new one after, never no table, and a run that fails leaves `x` as it was:
 
 ```sql
+-- The table as it is now
 CREATE TABLE totals (day DATE, total BIGINT);
+
+-- The swap runs in one commit
 BEGIN;
-CREATE TABLE totals__dbt_tmp AS SELECT DATE '2026-12-01' AS day, 42::BIGINT AS total;
+
+-- Build the new table beside the old one
+CREATE TABLE totals__dbt_tmp AS
+SELECT DATE '2026-12-01' AS day, 42::BIGINT AS total;
+
+-- Move the old table aside
 ALTER TABLE totals RENAME TO totals__dbt_backup;
+
+-- The new table takes the name
 ALTER TABLE totals__dbt_tmp RENAME TO totals;
+
+-- Readers see the new table from here on
 COMMIT;
 ```
 

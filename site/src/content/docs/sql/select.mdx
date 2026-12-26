@@ -1,0 +1,1019 @@
+---
+title: SELECT
+description: Pick the columns and rows of a query, group and sort them, and keep the first few.
+setup: |
+  CREATE OR REPLACE TABLE orders (id BIGINT, user_id BIGINT, item VARCHAR, qty INT, amount DOUBLE);
+  INSERT INTO orders VALUES (1, 1, 'tea', 2, 7.0), (2, 1, 'cake', 1, 4.5), (3, 2, 'tea', 1, 3.5), (4, 3, 'coffee', 3, 9.0), (5, 2, 'cake', 2, NULL)
+after:
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+`SELECT` reads a table or a view and answers with the columns and rows you ask for, in the order you ask
+for them. Most reads are a `SELECT`, and the clauses below are its options.
+
+Revenue per item, biggest first:
+
+<Ways
+  sql={`-- Revenue per item, biggest first
+    SELECT item, sum(amount) AS total
+    FROM orders
+    GROUP BY item
+    ORDER BY total DESC;`}
+  python={`# Revenue per item, biggest first
+    (
+        db.table("orders")
+        .group_by("item")
+        .agg(col("amount").sum().alias("total"))
+        .sort("total", descending=True)
+        .show()
+    )`}
+  pyspark={`# Revenue per item, biggest first
+    (
+        spark.table("orders")
+        .groupBy("item")
+        .agg(F.sum("amount").alias("total"))
+        .orderBy(F.col("total").desc())
+        .show()
+    )`}
+  javascript={`// Revenue per item, biggest first
+    console.log(
+      await db
+        .table("orders")
+        .groupBy("item")
+        .agg(col("amount").sum().alias("total"))
+        .sort("total", { descending: true })
+        .rows(),
+    );`}
+/>
+
+```text
++--------+-------+
+| item   | total |
++--------+-------+
+| tea    | 10.5  |
+| coffee | 9.0   |
+| cake   | 4.5   |
++--------+-------+
+```
+
+The examples on this page start from `orders`, one row for each item bought. Each one starts from the same
+rows, and a `SELECT` of the table shows them:
+
+```sql
+-- The orders, in id order
+SELECT * FROM orders ORDER BY id;
+```
+
+```text
++----+---------+--------+-----+--------+
+| id | user_id | item   | qty | amount |
++----+---------+--------+-----+--------+
+| 1  | 1       | tea    | 2   | 7.0    |
+| 2  | 1       | cake   | 1   | 4.5    |
+| 3  | 2       | tea    | 1   | 3.5    |
+| 4  | 3       | coffee | 3   | 9.0    |
+| 5  | 2       | cake   | 2   |        |
++----+---------+--------+-----+--------+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+-- The clauses of a query, in the order you write them
+SELECT columns
+FROM table
+[WHERE condition]
+[GROUP BY { expressions | ALL | ROLLUP (…) | CUBE (…) | GROUPING SETS (…) }]
+[HAVING condition]
+[QUALIFY condition]
+[ORDER BY { expression [ASC | DESC] [NULLS FIRST | NULLS LAST], … | ALL [DESC] }]
+[LIMIT n [OFFSET m]];
+
+-- Or with FROM first, then any of the clauses above
+FROM table
+[SELECT columns]
+[WHERE condition]
+[ORDER BY …]
+[LIMIT n];
+```
+
+Only the list of columns is needed. The clauses in brackets are optional, and go in this order.
+
+| Option | What it does |
+|---|---|
+| [Pick the columns](#pick-the-columns) | Names the columns to return, in the order you name them. |
+| [Leave columns out with EXCLUDE](#leave-columns-out-with-exclude) | Drops the named columns from `*`, and keeps the rest. |
+| [Replace a value with REPLACE](#replace-a-value-with-replace) | Keeps every column of `*`, and swaps the named ones for a value you compute. |
+| [Rename with RENAME](#rename-with-rename) | Gives columns new names, and keeps the rest of `*`. |
+| [Pick columns by pattern with COLUMNS](#pick-columns-by-pattern-with-columns) | Picks every column whose name matches a regular expression. |
+| [Start with FROM](#start-with-from) | Names the table first, then the clauses, as DuckDB does. |
+| [WHERE](#where) | Keeps the rows where the condition holds, before any grouping. |
+| [DISTINCT](#distinct) | Keeps one copy of each row. |
+| [DISTINCT ON](#distinct-on) | Keeps one row for each value, the first one in the order. |
+| [GROUP BY](#group-by) | Puts rows with the same values in one group, and aggregates each group. |
+| [GROUP BY ALL](#group-by-all) | Groups by every column of the list that is not inside an aggregate. |
+| [ROLLUP](#rollup) | Groups by each prefix of the columns, down to a grand total. |
+| [CUBE](#cube) | Groups by every combination of the columns. |
+| [GROUPING SETS](#grouping-sets) | Groups by each set of columns you list. |
+| [HAVING](#having) | Keeps the groups whose aggregate meets the condition. |
+| [QUALIFY](#qualify) | Keeps the rows whose window function meets the condition. |
+| [ORDER BY](#order-by) | Sorts the rows by one or more expressions, each `ASC` or `DESC`. |
+| [ORDER BY ALL](#order-by-all) | Sorts by every column of the result, from left to right. |
+| [NULLS FIRST and NULLS LAST](#nulls-first-and-nulls-last) | Says where the empty values go in the order. |
+| [LIMIT](#limit) | Returns the first `n` rows of the order, and no more. |
+| [OFFSET](#offset) | Skips the first `m` rows of the order. |
+| [USING SAMPLE](#using-sample) | Takes random rows of a table. |
+
+## Choose columns
+
+### Pick the columns
+
+Names the columns to return, in the order you name them.
+
+**When to use it:** a wide table has many columns, and the report needs only a few.
+
+<Ways
+  sql={`-- Each order's item and quantity, in id order
+    SELECT id, item, qty
+    FROM orders
+    ORDER BY id;`}
+  python={`# Each order's item and quantity, in id order
+    db.table("orders").select("id", "item", "qty").sort("id").show()`}
+  pyspark={`# Each order's item and quantity, in id order
+    spark.table("orders").select("id", "item", "qty").orderBy("id").show()`}
+  javascript={`// Each order's item and quantity, in id order
+    console.log(
+      await db
+        .table("orders")
+        .select("id", "item", "qty")
+        .sort("id")
+        .rows(),
+    );`}
+/>
+
+```text
++----+--------+-----+
+| id | item   | qty |
++----+--------+-----+
+| 1  | tea    | 2   |
+| 2  | cake   | 1   |
+| 3  | tea    | 1   |
+| 4  | coffee | 3   |
+| 5  | cake   | 2   |
++----+--------+-----+
+```
+
+### Leave columns out with EXCLUDE
+
+Drops the named columns from `*`, and keeps the rest.
+
+**When to use it:** one column is large or private, and the rest of the table is what you want.
+
+<Ways
+  sql={`-- Every order, without its amount
+    SELECT * EXCLUDE (amount)
+    FROM orders
+    ORDER BY id;`}
+  python={`# Every order, without its amount
+    db.table("orders").drop("amount").sort("id").show()`}
+  pyspark={`# Every order, without its amount
+    spark.table("orders").drop("amount").orderBy("id").show()`}
+  javascript={`// Every order, without its amount
+    console.log(
+      await db
+        .table("orders")
+        .drop("amount")
+        .sort("id")
+        .rows(),
+    );`}
+/>
+
+```text
++----+---------+--------+-----+
+| id | user_id | item   | qty |
++----+---------+--------+-----+
+| 1  | 1       | tea    | 2   |
+| 2  | 1       | cake   | 1   |
+| 3  | 2       | tea    | 1   |
+| 4  | 3       | coffee | 3   |
+| 5  | 2       | cake   | 2   |
++----+---------+--------+-----+
+```
+
+### Replace a value with REPLACE
+
+Keeps every column of `*`, and swaps the named ones for a value you compute.
+
+**When to use it:** one column needs a fix or a new form, and the others should stay as they are.
+
+<Ways
+  sql={`-- Items in capitals, the other columns as they are
+    SELECT * REPLACE (upper(item) AS item)
+    FROM orders
+    ORDER BY id;`}
+  python={`# Items in capitals, the other columns as they are
+    (
+        db.table("orders")
+        .with_columns(col("item").str.to_uppercase())
+        .sort("id")
+        .show()
+    )`}
+  pyspark={`# Items in capitals, the other columns as they are
+    (
+        spark.table("orders")
+        .withColumn("item", F.upper("item"))
+        .orderBy("id")
+        .show()
+    )`}
+  javascript={`// Items in capitals, the other columns as they are
+    console.log(
+      await db
+        .table("orders")
+        .withColumns(col("item").str.toUppercase())
+        .sort("id")
+        .rows(),
+    );`}
+/>
+
+```text
++----+---------+--------+-----+--------+
+| id | user_id | item   | qty | amount |
++----+---------+--------+-----+--------+
+| 1  | 1       | TEA    | 2   | 7.0    |
+| 2  | 1       | CAKE   | 1   | 4.5    |
+| 3  | 2       | TEA    | 1   | 3.5    |
+| 4  | 3       | COFFEE | 3   | 9.0    |
+| 5  | 2       | CAKE   | 2   |        |
++----+---------+--------+-----+--------+
+```
+
+### Rename with RENAME
+
+Gives columns new names, and keeps the rest of `*`.
+
+**When to use it:** the name in the table is not the one a report or a user needs.
+
+<Ways
+  sql={`-- The qty column, called quantity
+    SELECT * RENAME (qty AS quantity)
+    FROM orders
+    ORDER BY id;`}
+  python={`# The qty column, called quantity
+    db.table("orders").rename({"qty": "quantity"}).sort("id").show()`}
+  pyspark={`# The qty column, called quantity
+    (
+        spark.table("orders")
+        .withColumnRenamed("qty", "quantity")
+        .orderBy("id")
+        .show()
+    )`}
+  javascript={`// The qty column, called quantity
+    console.log(
+      await db
+        .table("orders")
+        .rename({ qty: "quantity" })
+        .sort("id")
+        .rows(),
+    );`}
+/>
+
+```text
++----+---------+--------+----------+--------+
+| id | user_id | item   | quantity | amount |
++----+---------+--------+----------+--------+
+| 1  | 1       | tea    | 2        | 7.0    |
+| 2  | 1       | cake   | 1        | 4.5    |
+| 3  | 2       | tea    | 1        | 3.5    |
+| 4  | 3       | coffee | 3        | 9.0    |
+| 5  | 2       | cake   | 2        |        |
++----+---------+--------+----------+--------+
+```
+
+### Pick columns by pattern with COLUMNS
+
+`COLUMNS('regex')` picks each column whose name matches the regular expression, and keeps its name.
+
+**When to use it:** many columns share a pattern in their names, such as one column a month.
+
+<Ways
+  sql={`-- The id, and every column with qty or amount in its name
+    SELECT id, COLUMNS('qty|amount')
+    FROM orders
+    ORDER BY id;`}
+  pyspark={`# The id, and every column with qty or amount in its name
+    (
+        spark.table("orders")
+        .select("id", *spark.table("orders").colRegex("qty|amount"))
+        .orderBy("id")
+        .show()
+    )`}
+/>
+
+```text
++----+-----+--------+
+| id | qty | amount |
++----+-----+--------+
+| 1  | 2   | 7.0    |
+| 2  | 1   | 4.5    |
+| 3  | 1   | 3.5    |
+| 4  | 3   | 9.0    |
+| 5  | 2   |        |
++----+-----+--------+
+```
+
+`* LIKE`, `* ILIKE`, `* NOT LIKE` and `* SIMILAR TO` pick the columns of `*` whose names match, and
+`COLUMNS(c -> c LIKE 'i%')` does the same with a lambda. More on them is in [the functions page](/pondra/sql/functions/).
+
+### Start with FROM
+
+Names the table first, then the clauses in any order, as DuckDB does. A bare `FROM orders` is every column.
+
+**When to use it:** you think of the table first, and write its columns after.
+
+<Ways
+  ours
+  sql={`-- Items of the orders with more than one unit, in id order
+    FROM orders
+    SELECT id, item
+    WHERE qty > 1
+    ORDER BY id;`}
+/>
+
+```text
++----+--------+
+| id | item   |
++----+--------+
+| 1  | tea    |
+| 4  | coffee |
+| 5  | cake   |
++----+--------+
+```
+
+## Choose rows
+
+### WHERE
+
+Keeps the rows where the condition holds, before any grouping.
+
+**When to use it:** you want some of the rows, such as the orders of one item or above a size.
+
+<Ways
+  sql={`-- Orders of two or more units, in id order
+    SELECT *
+    FROM orders
+    WHERE qty >= 2
+    ORDER BY id;`}
+  python={`# Orders of two or more units, in id order
+    db.table("orders").filter(col("qty") >= 2).sort("id").show()`}
+  pyspark={`# Orders of two or more units, in id order
+    spark.table("orders").filter("qty >= 2").orderBy("id").show()`}
+  javascript={`// Orders of two or more units, in id order
+    console.log(
+      await db
+        .table("orders")
+        .filter(col("qty").gtEq(2))
+        .sort("id")
+        .rows(),
+    );`}
+/>
+
+```text
++----+---------+--------+-----+--------+
+| id | user_id | item   | qty | amount |
++----+---------+--------+-----+--------+
+| 1  | 1       | tea    | 2   | 7.0    |
+| 4  | 3       | coffee | 3   | 9.0    |
+| 5  | 2       | cake   | 2   |        |
++----+---------+--------+-----+--------+
+```
+
+### DISTINCT
+
+Keeps one copy of each row.
+
+**When to use it:** you want the list of values that occur, such as the items sold.
+
+<Ways
+  sql={`-- The items sold, each once
+    SELECT DISTINCT item
+    FROM orders
+    ORDER BY item;`}
+  python={`# The items sold, each once
+    db.table("orders").select("item").unique().sort("item").show()`}
+  pyspark={`# The items sold, each once
+    spark.table("orders").select("item").distinct().orderBy("item").show()`}
+  javascript={`// The items sold, each once
+    console.log(
+      await db
+        .table("orders")
+        .select("item")
+        .unique()
+        .sort("item")
+        .rows(),
+    );`}
+/>
+
+```text
++--------+
+| item   |
++--------+
+| cake   |
+| coffee |
+| tea    |
++--------+
+```
+
+### DISTINCT ON
+
+Keeps one row for each value of the listed expressions: the first row of each, in the `ORDER BY`.
+
+**When to use it:** you want the newest row of each key, such as the latest order of each item.
+
+<Ways
+  ours
+  sql={`-- The newest order of each item
+    SELECT DISTINCT ON (item) item, id, qty
+    FROM orders
+    ORDER BY item, id DESC;`}
+  python={`# The newest order of each item
+    (
+        db.table("orders")
+        .sort("id", descending=True)
+        .unique(["item"], keep="first")
+        .select("item", "id", "qty")
+        .sort("item")
+        .show()
+    )`}
+  javascript={`// The newest order of each item
+    console.log(
+      await db
+        .table("orders")
+        .sort("id", { descending: true })
+        .unique(["item"], { keep: "first" })
+        .select("item", "id", "qty")
+        .sort("item")
+        .rows(),
+    );`}
+/>
+
+```text
++--------+----+-----+
+| item   | id | qty |
++--------+----+-----+
+| cake   | 5  | 2   |
+| coffee | 4  | 3   |
+| tea    | 3  | 1   |
++--------+----+-----+
+```
+
+## Group rows
+
+### GROUP BY
+
+Puts the rows with the same values in one group, and each aggregate works on one group at a time.
+
+**When to use it:** you want totals per user, per item or per day.
+
+<Ways
+  sql={`-- Money spent and orders placed, per user
+    SELECT user_id, sum(amount) AS spent, count(*) AS orders
+    FROM orders
+    GROUP BY user_id
+    ORDER BY user_id;`}
+  python={`# Money spent and orders placed, per user
+    (
+        db.table("orders")
+        .group_by("user_id")
+        .agg(
+            col("amount").sum().alias("spent"),
+            col("id").count().alias("orders"),
+        )
+        .sort("user_id")
+        .show()
+    )`}
+  pyspark={`# Money spent and orders placed, per user
+    (
+        spark.table("orders")
+        .groupBy("user_id")
+        .agg(
+            F.sum("amount").alias("spent"),
+            F.count("id").alias("orders"),
+        )
+        .orderBy("user_id")
+        .show()
+    )`}
+  javascript={`// Money spent and orders placed, per user
+    console.log(
+      await db
+        .table("orders")
+        .groupBy("user_id")
+        .agg(
+          col("amount").sum().alias("spent"),
+          col("id").count().alias("orders"),
+        )
+        .sort("user_id")
+        .rows(),
+    );`}
+/>
+
+```text
++---------+-------+--------+
+| user_id | spent | orders |
++---------+-------+--------+
+| 1       | 11.5  | 2      |
+| 2       | 3.5   | 2      |
+| 3       | 9.0   | 1      |
++---------+-------+--------+
+```
+
+### GROUP BY ALL
+
+Groups by every column of the list that is not inside an aggregate.
+
+**When to use it:** the list has many columns, and writing each one twice would be long.
+
+<Ways
+  sql={`-- The biggest quantity and the spend of each item
+    SELECT item, max(qty) AS most, sum(amount) AS spent
+    FROM orders
+    GROUP BY ALL
+    ORDER BY item;`}
+/>
+
+```text
++--------+------+-------+
+| item   | most | spent |
++--------+------+-------+
+| cake   | 2    | 4.5   |
+| coffee | 3    | 9.0   |
+| tea    | 2    | 10.5  |
++--------+------+-------+
+```
+
+### ROLLUP
+
+Groups by each prefix of the listed columns, from the most detailed down to a grand total. A column that a
+level does not group by is NULL in its rows.
+
+**When to use it:** a report needs a subtotal for each user and a grand total at the bottom.
+
+<Ways
+  sql={`-- Units per user and item, a subtotal per user, and a grand total
+    SELECT user_id, item, sum(qty) AS units
+    FROM orders
+    GROUP BY ROLLUP (user_id, item)
+    ORDER BY user_id NULLS LAST, item NULLS LAST;`}
+  pyspark={`# Units per user and item, a subtotal per user, and a grand total
+    (
+        spark.table("orders")
+        .rollup("user_id", "item")
+        .agg(F.sum("qty").alias("units"))
+        .orderBy(
+            F.col("user_id").asc_nulls_last(),
+            F.col("item").asc_nulls_last(),
+        )
+        .show()
+    )`}
+/>
+
+```text
++---------+--------+-------+
+| user_id | item   | units |
++---------+--------+-------+
+| 1       | cake   | 1     |
+| 1       | tea    | 2     |
+| 1       |        | 3     |
+| 2       | cake   | 2     |
+| 2       | tea    | 1     |
+| 2       |        | 3     |
+| 3       | coffee | 3     |
+| 3       |        | 3     |
+|         |        | 9     |
++---------+--------+-------+
+```
+
+A blank cell is a NULL: the level did not group by that column.
+
+### CUBE
+
+Groups by every combination of the listed columns, so each column also gets subtotals of its own.
+
+**When to use it:** you want totals by one column, by the other, and by both, in one result.
+
+<Ways
+  sql={`-- Units by user, by item, by both, and the grand total
+    SELECT user_id, item, sum(qty) AS units
+    FROM orders
+    GROUP BY CUBE (user_id, item)
+    ORDER BY user_id NULLS LAST, item NULLS LAST;`}
+  pyspark={`# Units by user, by item, by both, and the grand total
+    (
+        spark.table("orders")
+        .cube("user_id", "item")
+        .agg(F.sum("qty").alias("units"))
+        .orderBy(
+            F.col("user_id").asc_nulls_last(),
+            F.col("item").asc_nulls_last(),
+        )
+        .show()
+    )`}
+/>
+
+```text
++---------+--------+-------+
+| user_id | item   | units |
++---------+--------+-------+
+| 1       | cake   | 1     |
+| 1       | tea    | 2     |
+| 1       |        | 3     |
+| 2       | cake   | 2     |
+| 2       | tea    | 1     |
+| 2       |        | 3     |
+| 3       | coffee | 3     |
+| 3       |        | 3     |
+|         | cake   | 3     |
+|         | coffee | 3     |
+|         | tea    | 3     |
+|         |        | 9     |
++---------+--------+-------+
+```
+
+### GROUPING SETS
+
+Groups by each set of columns you list. An empty `()` is the grand total.
+
+**When to use it:** you want two summaries in one query, and not the others that CUBE would add.
+
+<Ways
+  sql={`-- Units per user, units per item, and the grand total
+    SELECT user_id, item, sum(qty) AS units
+    FROM orders
+    GROUP BY GROUPING SETS ((user_id), (item), ())
+    ORDER BY user_id NULLS LAST, item NULLS LAST;`}
+  pyspark={`# Units per user, units per item, and the grand total
+    (
+        spark.table("orders")
+        .groupingSets([("user_id",), ("item",), ()], "user_id", "item")
+        .agg(F.sum("qty").alias("units"))
+        .orderBy(
+            F.col("user_id").asc_nulls_last(),
+            F.col("item").asc_nulls_last(),
+        )
+        .show()
+    )`}
+/>
+
+```text
++---------+--------+-------+
+| user_id | item   | units |
++---------+--------+-------+
+| 1       |        | 3     |
+| 2       |        | 3     |
+| 3       |        | 3     |
+|         | cake   | 3     |
+|         | coffee | 3     |
+|         | tea    | 3     |
+|         |        | 9     |
++---------+--------+-------+
+```
+
+### HAVING
+
+Keeps the groups whose aggregate meets the condition. `WHERE` filters rows before the groups are made, and
+`HAVING` filters the groups after.
+
+**When to use it:** you want only the groups that are big enough, such as items ordered more than once.
+
+<Ways
+  sql={`-- Items ordered more than once
+    SELECT item, count(*) AS orders
+    FROM orders
+    GROUP BY item
+    HAVING count(*) > 1
+    ORDER BY item;`}
+/>
+
+```text
++------+--------+
+| item | orders |
++------+--------+
+| cake | 2      |
+| tea  | 2      |
++------+--------+
+```
+
+### QUALIFY
+
+Keeps the rows whose window function meets the condition. A window function is worked out before
+`QUALIFY`, so this is the filter that `WHERE` can't be.
+
+**When to use it:** you want the top row of each group, such as each user's biggest order.
+
+<Ways
+  ours
+  sql={`-- Each user's biggest order, in id order
+    SELECT id, user_id, amount
+    FROM orders
+    QUALIFY row_number() OVER (
+      PARTITION BY user_id
+      ORDER BY amount DESC NULLS LAST, id
+    ) = 1
+    ORDER BY id;`}
+/>
+
+```text
++----+---------+--------+
+| id | user_id | amount |
++----+---------+--------+
+| 1  | 1       | 7.0    |
+| 3  | 2       | 3.5    |
+| 4  | 3       | 9.0    |
++----+---------+--------+
+```
+
+## Order and count rows
+
+### ORDER BY
+
+Sorts the rows by one or more expressions, each `ASC` (the default) or `DESC`.
+
+**When to use it:** a list needs an order, such as the biggest orders first, then by id.
+
+<Ways
+  sql={`-- Biggest orders first, then by id
+    SELECT id, item, qty
+    FROM orders
+    ORDER BY qty DESC, id;`}
+  python={`# Biggest orders first, then by id
+    (
+        db.table("orders")
+        .select("id", "item", "qty")
+        .sort("qty", "id", descending=[True, False])
+        .show()
+    )`}
+  pyspark={`# Biggest orders first, then by id
+    (
+        spark.table("orders")
+        .select("id", "item", "qty")
+        .orderBy(F.col("qty").desc(), "id")
+        .show()
+    )`}
+  javascript={`// Biggest orders first, then by id
+    console.log(
+      await db
+        .table("orders")
+        .select("id", "item", "qty")
+        .sort(["qty", "id"], { descending: [true, false] })
+        .rows(),
+    );`}
+/>
+
+```text
++----+--------+-----+
+| id | item   | qty |
++----+--------+-----+
+| 4  | coffee | 3   |
+| 1  | tea    | 2   |
+| 5  | cake   | 2   |
+| 2  | cake   | 1   |
+| 3  | tea    | 1   |
++----+--------+-----+
+```
+
+### ORDER BY ALL
+
+Sorts by every column of the result, from left to right. `ORDER BY ALL DESC` reverses every key.
+
+**When to use it:** you want a full, fixed order of a small result without naming each column.
+
+<Ways
+  sql={`-- Every column of the result, left to right
+    SELECT item, qty
+    FROM orders
+    ORDER BY ALL;`}
+/>
+
+```text
++--------+-----+
+| item   | qty |
++--------+-----+
+| cake   | 1   |
+| cake   | 2   |
+| coffee | 3   |
+| tea    | 1   |
+| tea    | 2   |
++--------+-----+
+```
+
+### NULLS FIRST and NULLS LAST
+
+Says where the empty values (NULL) go in an order, whichever way the key is sorted.
+
+**When to use it:** a column is often empty, such as an amount not set yet, and those rows should go last.
+
+<Ways
+  sql={`-- Biggest amounts first, the orders with no amount last
+    SELECT id, amount
+    FROM orders
+    ORDER BY amount DESC NULLS LAST, id;`}
+  python={`# Biggest amounts first, the orders with no amount last
+    (
+        db.table("orders")
+        .select("id", "amount")
+        .sort(
+            "amount",
+            "id",
+            descending=[True, False],
+            nulls_last=[True, False],
+        )
+        .show()
+    )`}
+  pyspark={`# Biggest amounts first, the orders with no amount last
+    (
+        spark.table("orders")
+        .select("id", "amount")
+        .orderBy(F.col("amount").desc_nulls_last(), "id")
+        .show()
+    )`}
+  javascript={`// Biggest amounts first, the orders with no amount last
+    console.log(
+      await db
+        .table("orders")
+        .select("id", "amount")
+        .sort(["amount", "id"], {
+          descending: [true, false],
+          nullsLast: [true, false],
+        })
+        .rows(),
+    );`}
+/>
+
+```text
++----+--------+
+| id | amount |
++----+--------+
+| 4  | 9.0    |
+| 1  | 7.0    |
+| 2  | 4.5    |
+| 3  | 3.5    |
+| 5  |        |
++----+--------+
+```
+
+### LIMIT
+
+Returns the first `n` rows of the order, and no more.
+
+**When to use it:** a preview of a table, or the top few rows of a sorted list.
+
+<Ways
+  sql={`-- The three biggest amounts
+    SELECT id, amount
+    FROM orders
+    ORDER BY amount DESC NULLS LAST
+    LIMIT 3;`}
+  python={`# The three biggest amounts
+    (
+        db.table("orders")
+        .select("id", "amount")
+        .sort("amount", descending=True, nulls_last=True)
+        .limit(3)
+        .show()
+    )`}
+  pyspark={`# The three biggest amounts
+    (
+        spark.table("orders")
+        .select("id", "amount")
+        .orderBy(F.col("amount").desc_nulls_last())
+        .limit(3)
+        .show()
+    )`}
+  javascript={`// The three biggest amounts
+    console.log(
+      await db
+        .table("orders")
+        .select("id", "amount")
+        .sort("amount", { descending: true, nullsLast: true })
+        .limit(3)
+        .rows(),
+    );`}
+/>
+
+```text
++----+--------+
+| id | amount |
++----+--------+
+| 4  | 9.0    |
+| 1  | 7.0    |
+| 2  | 4.5    |
++----+--------+
+```
+
+### OFFSET
+
+Skips the first `m` rows of the order, and returns the rest. With `LIMIT`, it gives the next page of a sorted list.
+
+**When to use it:** the list is shown a page at a time.
+
+<Ways
+  sql={`-- The orders after the first three, in id order
+    SELECT id, item
+    FROM orders
+    ORDER BY id
+    OFFSET 3;`}
+  pyspark={`# The orders after the first three, in id order
+    spark.table("orders").select("id", "item").orderBy("id").offset(3).show()`}
+/>
+
+```text
++----+--------+
+| id | item   |
++----+--------+
+| 4  | coffee |
+| 5  | cake   |
++----+--------+
+```
+
+### USING SAMPLE
+
+`FROM orders USING SAMPLE 10%` keeps each row with a 10 in 100 chance, and `FROM orders USING SAMPLE 2 ROWS`
+keeps two rows picked at random. `TABLESAMPLE` is the same clause under another name.
+
+**When to use it:** you want a rough picture of a large table, and the exact rows do not matter.
+
+The rows change from one run to the next, so this page shows none for it. Python's `sample(n=2, seed=7)` and
+PySpark's `sample(fraction, seed)` pick the same rows for the same seed, so use those when a test must repeat.
+
+## Whole jobs
+
+Several clauses together. Each job below is one statement, with its rows under it.
+
+### A page of the biggest orders
+
+Sorts by amount, skips the first two and returns the next two. The unpriced order goes last.
+
+```sql
+-- Page 2 of the orders, two a page, biggest amounts first
+SELECT id, amount
+FROM orders
+ORDER BY amount DESC NULLS LAST, id
+LIMIT 2 OFFSET 2;
+```
+
+```text
++----+--------+
+| id | amount |
++----+--------+
+| 2  | 4.5    |
+| 3  | 3.5    |
++----+--------+
+```
+
+### Units and spend per item, with a total row
+
+Groups by item, adds a grand total with `ROLLUP`, and puts the total at the bottom.
+
+```sql
+-- Units and spend per item, and the total in the last row
+SELECT item, sum(qty) AS units, sum(amount) AS spent
+FROM orders
+GROUP BY ROLLUP (item)
+ORDER BY item NULLS LAST;
+```
+
+```text
++--------+-------+-------+
+| item   | units | spent |
++--------+-------+-------+
+| cake   | 3     | 4.5   |
+| coffee | 3     | 9.0   |
+| tea    | 3     | 10.5  |
+|        | 9     | 24.0  |
++--------+-------+-------+
+```
+
+## Good to know
+
+- Without an `ORDER BY`, the rows come in no set order, and `LIMIT` takes whichever rows come first. Sort any
+  query whose rows you show.
+- An empty value (NULL) sorts above every value, so `DESC` puts NULLs first, as Postgres does. Add
+  `NULLS LAST` to put them at the end.
+- `WHERE` can read a name from the list, such as `WHERE tens > 15` when `tens` is an alias. A column of that
+  name wins.
+- A column that is neither grouped nor summed is refused, and so is a misspelled column. The error names the
+  column it may have meant.
+- `FETCH FIRST n ROWS ONLY` is `LIMIT n`. `LIMIT 25%` gives a quarter of the rows, rounded down, and a share
+  over 100% is refused (`22003`).
+- `* LIKE 'i%'`, `* ILIKE`, `* NOT LIKE`, `* SIMILAR TO` and DuckDB's `#1` for the first column are also
+  accepted.
+
+## Related
+
+- [JOIN](/pondra/sql/join/): put the rows of two tables into one `SELECT`.
+- [WITH](/pondra/sql/with/): give a query a name, and select from it.
+- [Functions](/pondra/sql/functions/): the expressions that go in the list and the conditions.
+- [Query guide](/pondra/guides/query/): run a `SELECT` from SQL, Python, JavaScript or psql.
