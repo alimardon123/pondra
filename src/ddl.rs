@@ -1782,7 +1782,8 @@ async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, extern
 async fn view_planned(lake: &Lake, sql: &str, doing: &'static str, scope: &crate::rights::Scope) -> Result<datafusion::prelude::DataFrame> {
     let expanded = crate::routines::expand(lake, sql, scope).await?;
     let planned = crate::sys::planned(&expanded)?;
-    Ok(crate::engine::sql(&crate::query::session_for(lake, &planned, "", None, scope).await?, &planned).await.context(doing)?)
+    let (ctx, planned) = crate::pg_catalog::session_for_view(lake, &planned, scope).await?;
+    Ok(crate::engine::sql(&ctx, &planned).await.context(doing)?)
 }
 
 /// `DROP TABLE`: the table leaves the catalog at once. Refused while a view or task reads it or it
@@ -4999,7 +5000,8 @@ async fn outputs_over_body(lake: &Lake, sql: &str, over: &[(String, Vec<(String,
         ctx.register_table(table, Arc::new(datafusion::datasource::MemTable::try_new(crate::answer::schema(columns)?, vec![vec![]])?))?;
     }
     // (a plain view was planned with the session, over the tables as they were: planned again, over these)
-    let views = crate::query::stored_views(lake, &planned, false, node).await?.into_iter().filter(|(v, _)| !over.iter().any(|(t, _)| t == v)).collect();
+    let mut views: Vec<_> = crate::query::stored_views(lake, &planned, false, node).await?.into_iter().filter(|(v, _)| !over.iter().any(|(t, _)| t == v)).collect();
+    crate::pg_catalog::for_views(&ctx, lake, &mut views, node).await?;
     crate::query::register_views(&ctx, views, &[], vec![], false, false).await?;
     let df = crate::engine::sql(&ctx, &planned).await?;
     Ok(df.schema().fields().iter().map(|f| f.name().clone()).collect())

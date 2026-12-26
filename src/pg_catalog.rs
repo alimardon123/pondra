@@ -163,9 +163,51 @@ async fn session_with(lake: &Lake, sql: &str, upto: Option<u64>, scope: &crate::
 /// a query runs where it is, never spread (`write::everywhere`): another node's part has no catalog. So a word that only
 /// holds one of the catalog's (a column `jpg_url`), or a string that does, is none of it: a load of such a table stays
 /// spread, and lists no catalog.
-pub(crate) fn of_write(sql: &str) -> bool {
-    static WITHIN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"[a-z0-9_]*[a-z0-9]pg_").expect("a regex"));
-    (POSTGRES.try_with(|_| ()).is_ok() && wanted(sql) && wanted(&WITHIN.replace_all(&code(sql), "_"))) || ["pondra_reg", "pondra_oid("].iter().any(|w| crate::text::contains_ci(sql, w))
+pub(crate) fn of_write(sql: &str) -> bool { (speaks() && within(sql)) || ["pondra_reg", "pondra_oid("].iter().any(|w| crate::text::contains_ci(sql, w)) }
+
+/// Does `sql` hold a word of the catalog's (`wanted`) that is one, in its code: no string, nor a part of another name (`jpg_url`),
+/// nor `pg_typeof`, which every session has?
+fn within(sql: &str) -> bool {
+    static PART: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"[a-z0-9_]*[a-z0-9]pg_|\bpg_typeof\b").expect("a regex"));
+    wanted(sql) && wanted(&PART.replace_all(&code(sql), "_"))
+}
+
+/// Does a stored text read Postgres's catalog? What it answers is then its reader's: the tables they may see (`path::reads_current`).
+pub(crate) fn in_view(sql: &str) -> bool { within(sql) }
+
+/// Postgres's catalog for those of `views` (each with its query) that read it, a stored one or a session's own, through every door:
+/// their queries said as a statement over it is (`rewrite`), and the tables and functions they name put in `ctx`, where the views
+/// are planned next. (A statement's own come after, `register`: the views hold theirs by then.)
+pub(crate) async fn for_views(ctx: &SessionContext, lake: &Lake, views: &mut [(String, String)], scope: &crate::rights::Scope) -> Result<()> {
+    let mut read = String::new();
+    for (_, sql) in views.iter_mut().filter(|(_, sql)| within(sql)) {
+        *sql = rewrite(sql, &speaker(scope), &schema_of(crate::path::current(lake, scope).as_ref()));
+        read.push(' ');
+        read.push_str(sql);
+    }
+    if read.is_empty() {
+        return Ok(());
+    }
+    registered(ctx, lake, &speaker(scope), &read, None).await
+}
+
+/// The session the query of a view being made is planned in, `query::session_for`'s, and the query as it is planned there: with
+/// Postgres's catalog where it reads it (`for_views`).
+pub(crate) async fn session_for_view<'a>(lake: &Lake, sql: &'a str, scope: &crate::rights::Scope) -> Result<(SessionContext, std::borrow::Cow<'a, str>)> {
+    if !within(sql) {
+        return Ok((crate::query::session_for(lake, sql, "", None, scope).await?, sql.into()));
+    }
+    let mut view = [(String::new(), sql.to_string())];
+    let ctx = crate::query::session_for(lake, sql, "", None, scope).await?;
+    for_views(&ctx, lake, &mut view, scope).await?;
+    let [(_, said)] = view;
+    Ok((ctx, said.into()))
+}
+
+tokio::task_local! {
+    /// A listing of the lake's views' columns is planning them: one over the catalog is planned over a catalog that lists no
+    /// view's columns, which this one is making (`registered`).
+    static LISTING: ();
 }
 
 /// The session's current schema as Postgres's catalog says it, by its search path (`path::current`): `public` with none.
@@ -838,10 +880,12 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
     let every = match columns && !views.is_empty() {
         true => {
             let named: Vec<String> = views.iter().map(|(k, _)| { let (schema, view) = crate::text::split(k); format!("{}.{}", crate::text::quoted(schema), crate::text::quoted(view)) }).collect();
-            let ctx = match crate::query::session_for(lake, &format!("SELECT * FROM {}", named.join(", ")), "", None, scope).await {
-                Ok(ctx) => ctx,
-                Err(_) => crate::query::session_for(lake, "information_schema", "", None, scope).await?,
-            };
+            let ctx = LISTING.scope((), async {
+                match crate::query::session_for(lake, &format!("SELECT * FROM {}", named.join(", ")), "", None, scope).await {
+                    Ok(ctx) => Ok(ctx),
+                    Err(_) => crate::query::session_for(lake, "information_schema", "", None, scope).await,
+                }
+            }).await?;
             Some(ctx.state())
         }
         false => None,
@@ -2957,34 +3001,41 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
     }));
 }
 
-/// Postgres's catalog, its functions and its `information_schema` in `ctx`, for a client logged in as `user`.
+/// Postgres's catalog, its functions and its `information_schema` in `ctx`, for a client logged in as `user`: what `sql` names of
+/// them, of the database the session is in.
 pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) -> Result<()> {
+    let path = crate::path::current(lake, &crate::rights::Scope::of_session(ctx.state_ref().read().config()));
+    registered(ctx, lake, user, sql, path.filter(|p| p.database() != p.here).map(|p| p.database().to_string())).await
+}
+
+/// `register`, of the database attached here as `other`, else of `lake` itself (which a view of `lake` lists wherever the session is).
+async fn registered(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str, other: Option<String>) -> Result<()> {
     let code = code(sql);
     let words: std::collections::HashSet<&str> = code.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
     let scope = crate::rights::Scope::of_session(ctx.state_ref().read().config()); // (whose the session is: what its catalog shows)
     // (a view's columns: its `attnum`s and a key's `conkey`, which name them, need them too)
     // (information_schema's tables, schemata and views lists don't: a view is planned only for what lists its columns)
-    let columns = ["pg_attribute", "pg_constraint", "pg_description", "columns", "column_privileges"].iter().any(|w| words.contains(w));
+    let listing = LISTING.try_with(|_| ()).is_ok();
+    let columns = !listing && ["pg_attribute", "pg_constraint", "pg_description", "columns", "column_privileges"].iter().any(|w| words.contains(w));
     // (and the log's rows only for SQL that sizes tables: they cost a read of the log tail's entries)
     let counts = ["n_live_tup", "reltuples", "pg_stat"].iter().any(|w| code.contains(w));
     // (and stored texts said as the session's path reads them only for SQL that shows one: where that hides public's names, each is parsed)
     let texts = TEXTS.iter().any(|w| words.contains(w));
     // (under `USE` of an attached lake, its catalog is shown, as Postgres shows the connection's database's: its tables,
     // and its name as `table_catalog` and `current_database`'s row; the list of databases stays this node's)
-    let (mut l, other) = match crate::path::current(lake, &scope) {
-        Some(p) if p.database() != p.here => {
-            let db = p.database();
+    let (mut l, other) = match other.as_deref() {
+        Some(db) => {
             let shown = crate::ddl::database(lake, db).await?.ok_or_else(|| anyhow::anyhow!("no database {db}"))?;
             let mut l = lakes(&shown, user, columns, counts, texts, &scope, Some(db)).await?;
             l.database = db.to_string(); // (the name it is attached by here, not its own lake's folder's)
             l.databases = std::iter::once(crate::ddl::lake_name(lake)).chain(lake.attached.read().unwrap().iter().map(|(n, _)| n.clone())).collect();
             (l, Some(shown))
         }
-        _ => (lakes(lake, user, columns, counts, texts, &scope, None).await?, None),
+        None => (lakes(lake, user, columns, counts, texts, &scope, None).await?, None),
     };
     crate::query::mark("catalog's relations listed");
-    let every = POSTGRES.try_with(|_| ()).is_err() || words.contains(EVERY_DATABASE);
-    if every && words.contains(PG_INFO) && OTHERS_LISTED.iter().any(|t| words.contains(t)) {
+    let every = !speaks() || words.contains(EVERY_DATABASE);
+    if every && !listing && words.contains(PG_INFO) && OTHERS_LISTED.iter().any(|t| words.contains(t)) {
         l.others = others(lake, &l.database, user, columns, texts, &scope).await?; // (the other databases a session reads by name: `Other`)
     }
     if ["pg_proc", "pondra_regproc", "pondra_regprocedure", "to_regproc", "to_regprocedure"].iter().any(|w| words.contains(w)) || (words.contains(PG_INFO) && ["routines", "parameters"].iter().any(|t| words.contains(t))) {
@@ -3275,7 +3326,7 @@ fn parsed(sql: &str) -> Option<Vec<ast::Statement>> {
 pub fn rewrite(sql: &str, user: &str, schema: &str) -> String {
     let Some(mut stmts) = parsed(&plain_any(sql)) else { return sql.to_string() };
     let mut r = Rewriter { user: if user.is_empty() { "pondra" } else { user }, schema, aliases: Aliases::default(), tableoids: crate::text::contains_ci(sql, "tableoid"), keeps: Default::default() };
-    for s in stmts.iter_mut() {
+    for s in stmts.iter_mut().filter(|s| !stored_as_written(s)) {
         let _ = crate::walk::visit(&*s, &mut r.aliases);
         // (a table a statement makes or writes keeps its name: Postgres makes `CREATE TABLE
         // pg_stat_user_tables (…)` in the current schema; only reads look in pg_catalog first)
@@ -3290,6 +3341,18 @@ pub fn rewrite(sql: &str, user: &str, schema: &str) -> String {
     }
     crate::grouping::printable(&mut stmts); // (read in Postgres's dialect, and the print is read in Pondra's own)
     stmts.iter().map(crate::text::sql).collect::<Vec<_>>().join("; ")
+}
+
+/// Is `s` a CREATE VIEW whose query reads the catalog and is kept as it was written, as a view made at another door is, for
+/// whoever reads it (`for_views`)? One that says what only Postgres's own parse reads (`OPERATOR(pg_catalog.~)`), or a bare `user`,
+/// is kept as it is rewritten here.
+fn stored_as_written(s: &ast::Statement) -> bool {
+    let ast::Statement::CreateView(v) = s else { return false };
+    let user = |e: &ast::Expr| match e {
+        ast::Expr::Function(f) if matches!(f.args, ast::FunctionArguments::None) && f.name.to_string().eq_ignore_ascii_case("user") => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    };
+    !v.materialized && !v.temporary && within(&v.query.to_string()) && crate::walk::visit_expressions(&*v.query, user).is_continue() && crate::parsed::read(&crate::text::sql(s)).is_ok()
 }
 
 /// The table a statement makes, alters or inserts into.

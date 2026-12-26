@@ -523,7 +523,9 @@ async fn said(lake: &Lake) -> Result<Arc<Stored>> {
         let any = |words: &[&str]| {
             views.values().any(|raw| std::str::from_utf8(raw).map_or(true, |t| crate::text::contains_any_ci(t, words))) || routines.values().any(|r| !r.python() && crate::text::contains_any_ci(&r.body, words))
         };
-        Ok(Arc::new(Stored { place: any(&CURRENT[..3]), who: any(WHO), ..Default::default() }))
+        // (one that reads Postgres's catalog, `pg_catalog::in_view`, answers what its reader may see)
+        let catalog = views.values().any(|raw| std::str::from_utf8(raw).map_or(true, crate::pg_catalog::wanted)) || routines.values().any(|r| !r.python() && crate::pg_catalog::wanted(&r.body));
+        Ok(Arc::new(Stored { place: any(&CURRENT[..3]), who: catalog || any(WHO), ..Default::default() }))
     };
     lake.state::<Said>()?.0.get(lake.cat.version(), read).await
 }
@@ -566,7 +568,7 @@ async fn stored_current(lake: &Lake, sql: &str, scope: &Scope) -> Result<bool> {
                 }
                 for text in texts {
                     let text = text.sql()?;
-                    if crate::text::contains_any_ci(&text, words) {
+                    if crate::text::contains_any_ci(&text, words) || crate::pg_catalog::in_view(&text) {
                         return Ok(true);
                     }
                     more.push(crate::text::words_of(&text));

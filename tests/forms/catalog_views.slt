@@ -1,0 +1,105 @@
+# A view over information_schema or pg_catalog answers as the same query does: Postgres 16's answers
+statement ok
+CREATE SCHEMA cv
+
+statement ok
+CREATE TABLE cv.orders (id INT NOT NULL, item TEXT, price DECIMAL(10,2))
+
+statement ok
+CREATE VIEW cv.cheap AS SELECT id, item FROM cv.orders WHERE price < 5
+
+statement ok
+CREATE VIEW cv.tables AS SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'cv'
+
+query TT
+SELECT table_name, table_type FROM cv.tables ORDER BY 1
+----
+cheap VIEW
+orders BASE TABLE
+tables VIEW
+
+statement ok
+CREATE VIEW cv.dictionary AS SELECT c.table_name, c.ordinal_position AS at, c.column_name, c.is_nullable FROM information_schema.columns c WHERE c.table_schema = 'cv'
+
+query TTT
+SELECT table_name, column_name, is_nullable FROM cv.dictionary WHERE table_name IN ('orders', 'cheap') ORDER BY table_name, at
+----
+cheap id YES
+cheap item YES
+orders id NO
+orders item YES
+orders price YES
+
+query TI
+SELECT table_name, count(*) FROM cv.dictionary GROUP BY table_name ORDER BY 1
+----
+cheap 2
+dictionary 4
+orders 3
+tables 2
+
+statement ok
+CREATE VIEW cv.sizes AS SELECT c.relname, c.relkind, n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'cv'
+
+query TT
+SELECT relname, relkind FROM cv.sizes ORDER BY relname
+----
+cheap v
+dictionary v
+orders r
+sizes v
+tables v
+
+statement ok
+CREATE VIEW cv.one AS SELECT relname FROM pg_catalog.pg_class WHERE oid = 'cv.orders'::regclass
+
+query T
+SELECT * FROM cv.one
+----
+orders
+
+statement ok
+CREATE VIEW cv.both AS SELECT t.table_name, d.column_name FROM cv.tables t JOIN cv.dictionary d ON d.table_name = t.table_name WHERE t.table_type = 'BASE TABLE'
+
+query TT
+SELECT * FROM cv.both ORDER BY 2
+----
+orders id
+orders item
+orders price
+
+statement ok
+CREATE TABLE cv.later (z INT)
+
+query T
+SELECT table_name FROM cv.tables WHERE table_type = 'BASE TABLE' ORDER BY 1
+----
+later
+orders
+
+query I
+SELECT count(*) FROM cv.tables t JOIN information_schema.tables i ON i.table_name = t.table_name AND i.table_schema = 'cv'
+----
+8
+
+query T
+SELECT table_name FROM cv.tables EXCEPT SELECT relname FROM cv.sizes
+----
+
+statement ok
+CREATE VIEW cv.typed AS SELECT format_type(23, NULL) AS f, pg_typeof(1::int)::text AS t
+
+query TT
+SELECT * FROM cv.typed
+----
+integer integer
+
+# (rows kept follow tables: a catalog has none to follow)
+statement error 0A000
+CREATE MATERIALIZED VIEW cv.kept AS SELECT table_name FROM information_schema.tables
+
+statement error 0A000
+CREATE MATERIALIZED VIEW cv.kept AS SELECT table_name FROM cv.tables
+
+statement ok
+DROP SCHEMA cv CASCADE

@@ -976,10 +976,11 @@ pub(crate) fn followable(sql: &str) -> Result<()> {
     Ok(())
 }
 
-/// No call to nextval or setval in a materialized view's query, nor in a plain view it reads (`create`, once those are written in):
+/// No read of Postgres's catalog, and no call to nextval or setval, in a materialized view's query, nor in a plain view it reads (`create`, once those are written in):
 /// the node works its rows out as itself, so it would move a sequence its maker may not.
 fn numbers_nothing(sql: &str) -> Result<()> {
     ensure!(!crate::seq::calls(sql), coded("0A000", "a materialized view can't call nextval or setval: its rows are worked out again as its tables change, and would be numbered again (number the rows where they are written: an identity column, or DEFAULT nextval('s'))"));
+    ensure!(!crate::pg_catalog::in_view(sql), coded("0A000", "a materialized view can't read information_schema or pg_catalog: it follows the rows of tables, and a catalog has none to follow. Use CREATE VIEW, which reads it as it is"));
     Ok(())
 }
 

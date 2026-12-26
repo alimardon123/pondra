@@ -1472,6 +1472,65 @@ mod tests {
         .await
     }
 
+    /// A view over `information_schema` or `pg_catalog`, made at either door, lists what its reader may see through each: a
+    /// statement's own words. Only itself was in the HTTP door's, and the port took none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_view_over_the_catalog_lists_what_its_reader_may_see() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            for sql in ["CREATE TABLE seen (id BIGINT, n TEXT)", "CREATE TABLE hidden (id BIGINT)", "CREATE USER ann PASSWORD 'long enough' SUPERUSER", "CREATE USER bob PASSWORD 'long enough'", "GRANT SELECT ON seen TO bob"] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let ask = |user: &'static str, door: &'static str, sql: String| async move {
+                let by = crate::users::principal(&app.lake, user).await.unwrap().at(door, None);
+                match door {
+                    "postgres" => crate::pg_catalog::speaking_as(user, true, run_as(app, by, &crate::pg_catalog::rewrite(&sql, user, "public"))).await,
+                    _ => run_as(app, by, &sql).await,
+                }
+            };
+            let views = [
+                ("tables", "SELECT table_name, table_type FROM information_schema.tables WHERE table_name IN ('seen', 'hidden')"),
+                ("class", "SELECT relname, relkind FROM pg_class c WHERE relname IN ('seen', 'hidden')"),
+                ("oid", "SELECT count(*) AS n, current_user AS me FROM pg_catalog.pg_class WHERE oid = 'seen'::regclass"),
+                ("columns", "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'v_tables_N'"),
+                ("over", "SELECT count(*) AS n FROM v_tables_N JOIN v_class_N ON table_name = relname"),
+            ];
+            for (door, n) in [("postgres", "p"), ("http", "h")] {
+                for (view, sql) in views {
+                    let sql = format!("CREATE VIEW v_{view}_N AS {sql}").replace("_N", &format!("_{n}"));
+                    ask("ann", door, sql.clone()).await.unwrap_or_else(|e| panic!("{door}: {sql}: {e:#}"));
+                    ask("ann", door, format!("GRANT SELECT ON v_{view}_{n} TO bob")).await.unwrap();
+                }
+                for sql in ["CREATE MATERIALIZED VIEW kept AS SELECT table_name FROM information_schema.tables", "CREATE MATERIALIZED VIEW kept AS SELECT relname FROM pg_class", "CREATE MATERIALIZED VIEW kept AS SELECT table_name FROM v_tables_h"] {
+                    if door == "http" {
+                        let e = ask("ann", door, sql.to_string()).await.expect_err(sql);
+                        assert!(crate::codes::of(&e) == "0A000" && format!("{e:#}").contains("Use CREATE VIEW"), "{door}: {sql}: {e:#}");
+                    }
+                }
+            }
+            let written = texts(&ask("ann", "postgres", "SELECT pg_get_viewdef('v_tables_p'::regclass)".into()).await.unwrap(), &[]).concat();
+            assert!(written.contains("information_schema.tables") && !written.contains("pg_information_schema"), "{written}");
+            for _ in 0..2 { // (asked again: a kept answer is the same user's)
+                for (user, all) in [("ann", true), ("bob", false)] {
+                    for (door, n) in [("postgres", "p"), ("postgres", "h"), ("http", "p"), ("http", "h")] {
+                        for (sql, answer) in [
+                            ("SELECT * FROM v_tables_N ORDER BY 1", if all { "hidden|BASE TABLE\nseen|BASE TABLE" } else { "seen|BASE TABLE" }.to_string()),
+                            ("SELECT * FROM v_class_N ORDER BY 1", if all { "hidden|r\nseen|r" } else { "seen|r" }.to_string()),
+                            ("SELECT * FROM v_oid_N", format!("1|{user}")),
+                            ("SELECT * FROM v_columns_N ORDER BY 1", "table_name|text\ntable_type|text".to_string()),
+                            ("SELECT * FROM v_over_N", if all { "2" } else { "1" }.to_string()),
+                            ("SELECT count(*) FROM v_tables_N v JOIN information_schema.tables t ON t.table_name = v.table_name", if all { "2" } else { "1" }.to_string()),
+                        ] {
+                            let sql = sql.replace("_N", &format!("_{n}"));
+                            assert_eq!(texts(&ask(user, door, sql.clone()).await.unwrap_or_else(|e| panic!("{user} by {door}: {sql}: {e:#}")), &[]).join("\n"), answer, "{user} by {door}: {sql}");
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+    }
+
     /// `current_user` in what a view, a macro or a function stores is whoever reads or calls it, whichever door made it and
     /// whichever reads it: the port wrote its maker's name in, so a view of each user's own rows showed the maker's to every
     /// user, and what HTTP made couldn't be read at the port. No reader is given another's kept answer. A materialized view

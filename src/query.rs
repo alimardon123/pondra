@@ -3415,6 +3415,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     // (a listing shows what it can; and so does a session without `except`, whose caller registers that table after, as a
     // view's new rows: a view over it, only named in the query (a subquery's alias, `views::written_in`), can't be planned
     // yet, and the query fails by itself if it reads one)
+    crate::pg_catalog::for_views(&ctx, lake, &mut views, scope).await?; // (one over Postgres's catalog lists what its reader may see)
     register_views(&ctx, views, &own, unlisted, !listing && except.is_empty(), listing).await?;
     if listing {
         let direct = crate::ext_names::names(sql);
@@ -3723,6 +3724,10 @@ async fn their_views(other: &Lake, ns: &str, named: &(dyn Fn(&str) -> bool + Syn
         let v: crate::ddl::StoredView = serde_json::from_slice(&raw)?;
         if let Some(told) = told.as_mut().filter(|_| scope.sees_named(&format!("{ns}.{name}"))) {
             told.extend(crate::about::deprecated(name, &v.own)); // (one the statement names, tagged deprecated: `session_reading`)
+        }
+        if crate::pg_catalog::in_view(&v.sql) {
+            anyhow::ensure!(listing, crate::codes::coded("0A000", format!("{ns}.{name} reads Postgres's catalog, which lists the database it is in: use it from a session of {ns}, connected to it")));
+            continue;
         }
         let sql = crate::about::without_hidden(&v.about, crate::routines::expand_stored(other, &v.sql, scope).await?); // (its private measures left out: `about::hidden`)
         out.push((name.to_string(), crate::redirect::redirect(&host, sql, ns.to_string(), 0).await?));
