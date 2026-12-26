@@ -25,7 +25,9 @@ use arrow::{
     buffer::NullBuffer,
     compute::{CastOptions, can_cast_types, cast_with_options},
     datatypes::{
-        DataType, DataType::Struct, Field, FieldRef, SchemaRef, UnionFields, UnionMode,
+        ArrowPrimitiveType, DataType, DataType::Struct, Date32Type, Field, FieldRef,
+        SchemaRef, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
+        TimestampNanosecondType, TimestampSecondType, UnionFields, UnionMode,
     },
 };
 use std::{collections::HashSet, sync::Arc};
@@ -286,7 +288,39 @@ pub fn cast_column(
             target_mode,
             cast_options,
         ),
+        (DataType::Timestamp(unit, zone), DataType::Date32)
+            if zone
+                .as_deref()
+                .is_none_or(|zone| matches!(zone, "UTC" | "+00:00" | "Z")) =>
+        {
+            match dates_of(source_col, unit) {
+                Some(dates) => Ok(dates),
+                None => Ok(cast_with_options(source_col, target_type, cast_options)?),
+            }
+        }
         _ => Ok(cast_with_options(source_col, target_type, cast_options)?),
+    }
+}
+
+/// The dates of `times`, which are of no zone or of UTC: each one's whole days, where arrow's
+/// cast makes a chrono date of each. None where one lies past the dates chrono has, or near
+/// their ends: arrow's cast says what becomes of it. (So does a NULL's slot, which holds anything.)
+fn dates_of(times: &ArrayRef, unit: &TimeUnit) -> Option<ArrayRef> {
+    fn of<T: ArrowPrimitiveType<Native = i64>, const DAY: i64>(
+        times: &ArrayRef,
+    ) -> Option<ArrayRef> {
+        let times = times.as_primitive::<T>();
+        let most = DAY.saturating_mul(95_000_000);
+        let has = |all, time: &i64| all & (-most..most).contains(time);
+        (times.values().iter().fold(true, has))
+            .then(|| times.unary::<_, Date32Type>(|time| time.div_euclid(DAY) as i32))
+            .map(|dates| Arc::new(dates) as ArrayRef)
+    }
+    match unit {
+        TimeUnit::Second => of::<TimestampSecondType, 86_400>(times),
+        TimeUnit::Millisecond => of::<TimestampMillisecondType, 86_400_000>(times),
+        TimeUnit::Microsecond => of::<TimestampMicrosecondType, 86_400_000_000>(times),
+        TimeUnit::Nanosecond => of::<TimestampNanosecondType, 86_400_000_000_000>(times),
     }
 }
 
@@ -737,6 +771,61 @@ mod tests {
                 .downcast_ref::<$array_type>()
                 .unwrap()
         };
+    }
+
+    /// A time's date is what arrow's own cast makes it, in every unit: before 1970, at a day's
+    /// ends, at the ends of the dates there are and past them, a NULL among them; in a zone too.
+    #[test]
+    fn a_times_date_is_arrows() {
+        for (unit, day) in [
+            (TimeUnit::Second, 86_400i64),
+            (TimeUnit::Millisecond, 86_400_000),
+            (TimeUnit::Microsecond, 86_400_000_000),
+            (TimeUnit::Nanosecond, 86_400_000_000_000),
+        ] {
+            let days = |n: i64| day.saturating_mul(n);
+            let near = [0, 1, -1, 59, day - 1, day, -day, -day - 1, days(20_449) + 7];
+            let far = [
+                days(94_999_999),
+                days(-95_000_000),
+                days(95_000_000),
+                days(95_026_237),
+            ];
+            let past = [days(-96_465_293), days(200_000_000), i64::MAX, i64::MIN];
+            for times in [
+                near.to_vec(),
+                [&near[..], &far].concat(),
+                [&near[..], &past].concat(),
+            ] {
+                for zone in [None, Some("UTC"), Some("+00:00"), Some("+05:30")] {
+                    let of = DataType::Timestamp(unit, zone.map(Into::into));
+                    let mut held = times.iter().map(|t| Some(*t)).collect::<Vec<_>>();
+                    held.push(None);
+                    let held = cast_with_options(
+                        &Int64Array::from(held),
+                        &of,
+                        &DEFAULT_CAST_OPTIONS,
+                    )
+                    .unwrap();
+                    let ours =
+                        cast_column(&held, &DataType::Date32, &DEFAULT_CAST_OPTIONS);
+                    let arrows = cast_with_options(
+                        &held,
+                        &DataType::Date32,
+                        &DEFAULT_CAST_OPTIONS,
+                    );
+                    match (ours, arrows) {
+                        (Ok(ours), Ok(arrows)) => assert_eq!(&ours, &arrows, "{of}"),
+                        (ours, arrows) => {
+                            assert!(
+                                ours.is_err() && arrows.is_err(),
+                                "{of}: {ours:?} {arrows:?}"
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn field(name: &str, data_type: DataType) -> Field {
