@@ -235,13 +235,13 @@ pub(super) fn all(asks: &[Expr]) -> Option<Expr> {
 /// What `asks` ask of a joined table's rows by values: of its key's columns too, compared as any other's are (`compared`). None: something
 /// a point can't ask (`conditions`).
 fn told(read: &Read, asks: &[Expr]) -> Option<Asked> {
-    let Some(asks) = all(asks) else { return Some(Asked { key: vec![], rest: vec![], made: false }) };
+    let Some(asks) = all(asks) else { return Some(Asked { key: vec![], rest: vec![], made: false, steps: false }) };
     let (key, mut rest, made) = conditions(&read.meta, &read.from, &asks)?;
     if !key.keys().all(|c| compared(&read.meta, c)) {
         return None;
     }
     rest.extend(key.into_iter().map(|(c, values)| (c, Asks::Any(values))));
-    Some(Asked { key: vec![], rest, made })
+    Some(Asked { key: vec![], rest, made, steps: false })
 }
 
 /// The one table of `reads` whose columns alone `e` names.
@@ -438,7 +438,7 @@ impl Joined {
 
     /// Whether `scope` may read every table of it: its key and the columns it is read by (`Plan::readable`).
     pub fn readable(&self, scope: &crate::rights::Scope) -> bool {
-        self.first.readable(scope) && self.steps.iter().all(|s| scope.reads(&s.table, self.uses.iter().filter(|(t, _)| *t == s.table).map(|(_, c)| c.as_str())))
+        self.first.readable(scope) && self.steps.iter().all(|s| if self.first.asked.steps { scope.reads_all(&s.table) } else { scope.reads(&s.table, self.uses.iter().filter(|(t, _)| *t == s.table).map(|(_, c)| c.as_str())) })
     }
 
     /// What its columns are to the Postgres door, as `scope` reads its tables: their places only where it reads all of each.
