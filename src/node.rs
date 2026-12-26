@@ -23617,6 +23617,28 @@ mod tests {
         .await
     }
 
+    /// A row that lands after an ALTER began, before its rule is on the table's entry, was checked by nobody: the look at the rows there
+    /// counts it (invariant 553). The look read them as of the moment the ALTER began, so a CHECK, a NOT NULL and a UNIQUE were answered as
+    /// holding with a row that breaks them, once in some thousands beside a load.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_row_that_lands_before_a_rule_is_kept_is_looked_at() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (a BIGINT)").await.unwrap();
+            let before = (*app.lake.cat.meta(&crate::store::table_key("t")).await.unwrap().unwrap()).clone();
+            let mut after = before.clone();
+            after.checks.push(("pos".into(), "a > 0".into()));
+            let _alter = app.lock.lock().await; // (as the leader runs one)
+            let mut looks = std::pin::pin!(crate::constraints::held_from_now(&app.lake, "t", (&before, &after), |m| m.checks.clear(), "SELECT count(*) AS n FROM t WHERE NOT (a > 0)"));
+            assert!(futures::poll!(looks.as_mut()).is_pending(), "it plans the condition first");
+            run_sql(&app, &node, "INSERT INTO t VALUES (-1)").await.unwrap();
+            assert_eq!(looks.await.unwrap(), 1, "rows that break it");
+            marks.abort();
+        }
+        .await
+    }
+
     /// A text column taken to a shorter VARCHAR(n), or to a first length, looks at its rows first (`ddl::rows_fit`, invariant 298):
     /// fitting rows let it go and a longer value after is refused 22001; a row too long refuses it with the count, the column keeps
     /// its length and a value that fits still goes in; TEXT and VARCHAR(n) go both ways; inside BEGIN … COMMIT it looks at its rows too.
