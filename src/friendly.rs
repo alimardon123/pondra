@@ -488,12 +488,12 @@ fn alias_twice(sql: &str) -> bool {
 /// list, or in that select's WHERE (`later_aliases`, `aliases`). One walk over the text's words, which knows the parentheses it is
 /// in: a subquery's FROM doesn't end the list it is an item of. A name after a dot is a column of what stands before it.
 fn alias_read_again(sql: &str) -> bool {
-    static AS: crate::text::Look = crate::text::Look::new(&["select"], || Regex::new(r#"(?i)\bas\s+["a-z_]"#).expect("a regex"));
+    static AS: crate::text::Look = crate::text::Look::new(&["as"], || Regex::new(r#"(?i)\bas\s+["a-z_]"#).expect("a regex"));
     // (strings and comments are read whole, so that no word or parenthesis in them counts)
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?s)[Ee]'(?:[^'\\]|\\.)*'|'[^']*'|--[^\n]*|/\*.*?\*/|"(?:[^"]|"")*"|[A-Za-z_][A-Za-z0-9_]*|[()]"#).expect("a regex")
     });
-    if !AS.is_match(sql) {
+    if !crate::text::contains_any_ci(sql, &["select"]) || !AS.is_match(sql) {
         return false;
     }
     // (of the text and of each parenthesis open: the names its select's list has given, and whether they are read where the walk is)
@@ -6509,10 +6509,10 @@ mod tests {
             SetExpr::Select(s) => *s,
             _ => unreachable!(),
         };
-        let mut s = select("SELECT id + 1 AS a, a * 10 AS b, b - a AS c, (SELECT a FROM w) AS d, \"a\" AS e FROM u");
+        let mut s = select("SELECT id + 1 AS a, a * 10 AS b, b - a AS c, (SELECT a FROM w) AS d, \"a\" AS e, \"A\" AS f FROM u");
         assert!(later_aliases(&s));
         lateral(&mut s, &[col("id"), col("y")]);
-        assert_eq!(s.to_string(), "SELECT id + 1 AS a, (id + 1) * 10 AS b, ((id + 1) * 10) - (id + 1) AS c, (SELECT a FROM w) AS d, \"a\" AS e FROM u");
+        assert_eq!(s.to_string(), "SELECT id + 1 AS a, (id + 1) * 10 AS b, ((id + 1) * 10) - (id + 1) AS c, (SELECT a FROM w) AS d, (id + 1) AS e, \"A\" AS f FROM u");
         let mut s = select("SELECT id + 1 AS y, y * 2 AS z FROM u");
         lateral(&mut s, &[col("id"), col("y")]);
         assert_eq!(s.to_string(), "SELECT id + 1 AS y, y * 2 AS z FROM u"); // (u's y wins, as in DuckDB)
