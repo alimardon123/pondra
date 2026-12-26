@@ -9952,6 +9952,17 @@ mod tests {
             assert_eq!(plans.taken() - before, 3, "kept at its second run");
             assert_eq!(ask(one.into(), vec![Int32(None), text("x")]).await.lines().count(), 4, "a NULL meets no row");
             assert_eq!(plans.taken() - before, 3, "a NULL is planned");
+            // (a view that says current_user has each reader's own rows, though they ask it in one form)
+            run("CREATE VIEW mine AS SELECT id, name FROM c WHERE name = current_user").await;
+            for id in 0..5 {
+                for who in ["n8", "n9"] {
+                    let scope = crate::auth::Principal::node().for_user(who.into()).scope;
+                    let front = crate::routines::expand_front(&app.lake, "SELECT name FROM mine WHERE id > $1", &scope).await.unwrap();
+                    let rows = app.query_front(&front, &vec![("1".to_string(), int(id))], Some("0"), &scope).await.unwrap();
+                    let rows = datafusion::arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string();
+                    assert!(rows.lines().count() == 5 && rows.contains(who), "{who}: {rows}");
+                }
+            }
             // (a table changed, and another one of its name)
             let all = "SELECT * FROM plain WHERE id = $1";
             for i in 1..6 {
