@@ -25,8 +25,9 @@ position with a LIMIT, so their first rows are one bag whatever the ties. One qu
 (UNION, INTERSECT or EXCEPT, ALL or not), drawn apart from the rest so a seed's other queries stay as they were, and
 it has no ORDER BY. Now and then a boolean or a date is one a bare text gives (`untyped`). One in ten reads a table of its
 own (`Nested`: lists, structs, doubles with both zeros) by a join on those, a `min` beside a `max`, or a struct's field over a
-UNION ALL; one in twelve of the rest joins tables of its own by their columns' names (`Named`: USING, NATURAL); one in twenty of those left reads a child and its parent held by a FOREIGN KEY (`Linked`), and one in twelve of what is then left has a clause of an installed extension's (`Claused`). One in four, none of
+UNION ALL; one in twelve of the rest joins tables of its own by their columns' names (`Named`: USING, NATURAL); one in twenty of those left reads a child and its parent held by a FOREIGN KEY (`Linked`). One in four, none of
 `Nested`'s, is written to Pondra in random letters (`lettered`). A disagreement is kept with its query and both answers.
+One in twelve of what the generators above leave has a clause of an installed extension's (`Claused`).
 """
 import argparse, datetime, decimal, io, json, os, random, re, subprocess, sys, time
 
@@ -354,6 +355,24 @@ class Linked(Gen):
             f"SELECT lp.v, count(lc.id) AS n, sum(lc.v) AS s FROM lp LEFT JOIN lc ON lc.p = lp.id GROUP BY lp.v HAVING count(lc.id) > {r.randint(0, 2)}"])
 
 
+def value(v):
+    if isinstance(v, (decimal.Decimal, float, int)) and not isinstance(v, bool):
+        return round(float(v), 6)
+    if isinstance(v, (datetime.date, datetime.datetime)):
+        return v.isoformat()
+    return v
+
+
+def bag(rows):
+    return sorted((tuple(value(v) for v in r) for r in rows), key=lambda r: [(v is None, str(type(v)), v if v is not None else 0) for v in r])
+
+
+def pondra(port, sql, spread=False):
+    import pyarrow as pa
+    data = harness.call(port, "POST", "/sql?format=arrow" + ("&spread=1" if spread else ""), render(sql, "pondra").encode(), timeout=120)
+    return [tuple(r.values()) for r in pa.ipc.open_stream(io.BytesIO(data)).read_all().to_pylist()]
+
+
 class Claused(Gen):
     """One query in twelve reads a table with a clause of an installed extension's own (`clauses.rs`: tests/extensions/sessions, `FROM ev
     SESSIONIZE BY u GAP '20 minutes'`), against the SQL the clause means: in a CTE, a subquery, a join and a UNION, twice in one
@@ -385,31 +404,14 @@ class Claused(Gen):
             f"SELECT e.u, e.v FROM ev e WHERE EXISTS (SELECT 1 FROM {a} WHERE ev.u = e.u AND ev.session_id > {n})"])
 
 
-def value(v):
-    if isinstance(v, (decimal.Decimal, float, int)) and not isinstance(v, bool):
-        return round(float(v), 6)
-    if isinstance(v, (datetime.date, datetime.datetime)):
-        return v.isoformat()
-    return v
-
-
-def bag(rows):
-    return sorted((tuple(value(v) for v in r) for r in rows), key=lambda r: [(v is None, str(type(v)), v if v is not None else 0) for v in r])
-
-
-def pondra(port, sql, spread=False):
-    import pyarrow as pa
-    data = harness.call(port, "POST", "/sql?format=arrow" + ("&spread=1" if spread else ""), render(sql, "pondra").encode(), timeout=120)
-    return [tuple(r.values()) for r in pa.ipc.open_stream(io.BytesIO(data)).read_all().to_pylist()]
-
-
 def main():
     rnd = random.Random(A.seed)
     g = Gen(rnd, random.Random(f"extra {A.seed}"), random.Random(f"wide {A.seed}"))
-    apart = {"nested": Nested(random.Random(f"nested {A.seed}"), None), "named": Named(random.Random(f"named {A.seed}"), None), "linked": Linked(random.Random(f"linked {A.seed}"), None), "claused": Claused(random.Random(f"claused {A.seed}"), None)}  # (each its own draws, as `Sets`' below)
+    apart = {"nested": Nested(random.Random(f"nested {A.seed}"), None), "named": Named(random.Random(f"named {A.seed}"), None), "linked": Linked(random.Random(f"linked {A.seed}"), None)}  # (each its own draws, as `Sets`' below)
     def own():
         """A query of a generator that has tables of its own, and that generator's name; or none, when it's another's turn."""
         return next(((sql, kind) for kind, gen in apart.items() if (sql := gen.one()) is not None), (None, None))
+    apart["claused"] = Claused(random.Random(f"claused {A.seed}"), None)
     if A.texts:  # (the queries' texts alone, a JSON string a line: `parsed::tests::random_queries_print_as_they_mean`)
         made = 0
         while made < A.texts:
@@ -425,7 +427,7 @@ def main():
     harness.A = argparse.Namespace(s3=False, keep=False, port=A.port)
     sets = Sets(random.Random(f"sets {A.seed}"), random.Random(f"extra sets {A.seed}"))  # (its own draws: each seed's other queries are as they were)
     letters = random.Random(f"letters {A.seed}")
-    stats = {"queries": 0, "sets": 0, "nested": 0, "named": 0, "linked": 0, "claused": 0, "lettered": 0, "agree": 0, "both_refused": 0, "pondra_refused": 0, "duckdb_refused": 0, "partitions_checked": 0, "spread_checked": 0}
+    stats = {"queries": 0, "sets": 0, "nested": 0, "named": 0, "linked": 0, "lettered": 0, "agree": 0, "both_refused": 0, "pondra_refused": 0, "duckdb_refused": 0, "partitions_checked": 0, "spread_checked": 0}
     for k in KNOWN:  # (each entry whole: an id, a matcher that compiles, its evidence, a real date)
         assert {"id", "match", "evidence", "expires"} <= k.keys() and k["evidence"], k
         re.compile(k["match"]), datetime.date.fromisoformat(k["expires"])
@@ -465,7 +467,7 @@ def main():
                 apart_sql, kind = own()
                 if kind:
                     sql = apart_sql
-                    stats[kind] += 1
+                    stats[kind] = stats.get(kind, 0) + 1
                 stats["queries"] += 1
                 try:
                     theirs = duck.execute(render(sql, "duckdb")).fetchall()
