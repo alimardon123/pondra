@@ -203,11 +203,6 @@ pub fn first_seq(producer: &str, first: u64) -> Result<()> {
     }
 }
 
-/// The words a producer's batch sent as seq 0 is refused with (`log::SEQ_FROM_1`), for a door that says them in its own
-/// way: HTTP's `/append` says them uncoded (XX000, 500), as it always has; `first_seq` codes them 22023 (Flight's DoPut).
-#[cfg(feature = "doors")]
-pub use crate::log::SEQ_FROM_1;
-
 /// A door's rows taken for `who` (`work`: `/append`'s, `/insert`'s), as the audit log keeps them: one line when it ends, the
 /// INSERT it stands for (`audit::rows`, S23), through `door` into `table` as it was sent, with the words its caller was told
 /// of its error (`told`), and whether it was told that a table it holds no privilege on isn't there (`rights::noting`).
