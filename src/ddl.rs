@@ -454,12 +454,18 @@ pub fn local(lake: &Lake, name: &str) -> Option<String> { local_in(&lake_name(la
 /// A name for something new in this lake: its schema exists and its parts are fine. `public.t`
 /// is `t`.
 pub async fn new_name(lake: &Lake, name: &str) -> Result<String> {
+    let (s, t) = fine(name)?;
+    ensure!(has_schema(lake, s).await?, "{}", no_schema(s));
+    Ok(join(s, t))
+}
+
+/// The schema and the name in it that `name` says, each one a name may be.
+pub(crate) fn fine(name: &str) -> Result<(&str, &str)> {
     let (s, t) = split(name);
     check(s)?;
     check(t)?;
     ensure!(!t.contains('.'), crate::codes::coded("42602", format!("{name}: a name is table, schema.table or lake.schema.table")));
-    ensure!(has_schema(lake, s).await?, "{}", no_schema(s));
-    Ok(join(s, t))
+    Ok((s, t))
 }
 
 /// What a `DROP … IF EXISTS` says of each of `names` that isn't there, in the words of Postgres's notice.

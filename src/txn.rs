@@ -7336,6 +7336,9 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         if !lake.cat.get::<TableMeta>(&table_key(&r.from)).await?.is_some_and(|m| r.read.is(&r.from, &m)) {
             return Err(moved_away(r));
         }
+        if r.made {
+            crate::ddl::new_name(lake, &r.to).await?; // (its schema, which another session may have dropped while it was no one's: 3F000)
+        }
         if !freed(&r.to) && crate::ddl::taken(lake, &r.to).await? {
             // (a staged CREATE TABLE's name another session made meanwhile: 42P07, as Postgres answers the second CREATE once the
             // first commits)

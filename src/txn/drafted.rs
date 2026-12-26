@@ -239,7 +239,7 @@ impl Carried {
 /// Carries out `asked`, in order, in `draft`: each as the leader does what another node asks of it (`write::handle`).
 async fn carry_out(lake: &Lake, asked: &[Asked], draft: &Arc<Draft>) -> Result<()> {
     for a in asked {
-        let by = crate::auth::Principal::node().for_user(a.by.clone());
+        let by = crate::write::asker(Some(a.by.clone()));
         draft.writing(crate::ddl::apply(lake, a.ddl.clone(), &by)).await?;
     }
     Ok(())
