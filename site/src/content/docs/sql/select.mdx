@@ -330,7 +330,8 @@ Gives columns new names, and keeps the rest of `*`.
 
 ### Start with FROM
 
-Names the table first, then the clauses in any order, as DuckDB does. A bare `FROM orders` is every column.
+Names the table first, then the clauses in any order, as DuckDB does. A bare `FROM orders` is every column,
+and so is `TABLE orders`, as in Postgres.
 
 **When to use it:** you think of the table first, and write its columns after.
 
