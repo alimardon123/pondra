@@ -43,7 +43,7 @@ Columns take these types. A list is written `type[]`, such as `REAL[]` for an em
 | `INTERVAL` | | a span of time, compared by its length: `24 hours` is `1 day` |
 | `type[]` | | a list of one type |
 | `MAP(K, V)` | | a map from keys of type `K` (never NULL) to values of type `V`, as `MAP {'a': 1}` and `map(keys, values)` make one: `m['a']` is its value for `'a'`, NULL where it has none |
-| `STRUCT(name type, …)` | | named fields, read as `(s).name` |
+| `STRUCT(name type, …)` | | named fields, read as `(s).name`: the field so named as written, else in any letters' case. A key of JSON is found as written, `(j).Name` |
 | `VECTOR(n)` | | exactly `n` numbers, for an embedding; another count is refused (`22000`) |
 | `FILE` | | a file a row points at: its path, version and content type, the bytes staying where they are |
 | an enum type, or `ENUM('a', 'b')` | | text, one of its labels ([enum types](#enum-types)) |
@@ -1489,7 +1489,7 @@ DROP MATERIALIZED VIEW spend_by_item;
 | Python function | `CREATE FUNCTION f(x type) RETURNS type LANGUAGE python [WITH (…)] AS $$ … $$` |
 | Procedure | `CREATE [OR REPLACE] PROCEDURE [IF NOT EXISTS] p($x type [= v], …) AS BEGIN … END` (or any one statement after `AS`) |
 | Python procedure | `CREATE PROCEDURE p($x type, …) LANGUAGE python AS $$ … $$` |
-| Call | `CALL p(args)` or `CALL p(name => value)` |
+| Call | `CALL p(args)` or `CALL p(name => value)`, a function's arguments too: `f(name => value)` or `f(name := value)`. `f(x = 1)` compares, as in Postgres |
 | Run a file | `CALL run('etl/orders.sql', day => DATE '2026-09-29')`: a `.sql`, `.py` or notebook file of the lake's, its parameters by name ([Run files as jobs](/pondra/guides/workspace/)) |
 | Project status | `CALL status('shop', env => 'prod')`: what differs between a project kept in the workspace and that database, as rows (`state`, `mark`, `kind`, `name`, `what`, `who`, `at`). `CALL capture` is refused, since it writes the project's files: `pondra capture` does that ([Changes made in the database](/pondra/guides/projects/#changes-made-in-the-database)) |
 | Git folder | `CALL git_checkout('sales', repository => 'https://github.com/acme/sales', branch => 'main')`, `CALL git_commit('sales', 'message' [, paths => ['a.sql', …]])`, `CALL git_pull('sales')`, `CALL git_pull_request('sales', title => '…' [, base => 'main', body => '…'])`; `pondra.git_status('sales')` (or `CALL git_status`) lists what changed as rows (`path`, `change`, `branch`, `commit`). Each takes `secret => 'name'` ([Git folders](/pondra/guides/git/)) |
