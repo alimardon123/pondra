@@ -620,6 +620,12 @@ impl Node {
             // (a guest that leads its lake runs no leader's loop to raise it, `format::raise`: it moves on as it opens)
             crate::format::alone(&lake).await.unwrap_or_else(|e| eprintln!("the lake's format: {e:#}"));
         }
+        // A follower's reads wait until it holds what its leader had, and it says so before its first door opens: a connection that
+        // waited at the door while the node before this one retired is answered the moment it does. Said after the doors, one read
+        // in a failover was answered from this node's own view, older than what the node before it had shown (CI, 12-26).
+        if !leader && streamed && lives {
+            cluster::catch_up(lake.clone(), store.clone(), cluster.leader().clone(), lives); // (a view that replays the WAL has it)
+        }
         // Each door serves a clone of its socket: its host's, bound once for every start (`Ports::bind`), else bound here,
         // a taken one stopping the start (`Ports::doors`). Its accept loop ends as the node's door closes.
         let ports = match ports {
@@ -656,11 +662,9 @@ impl Node {
             here.tasks.spawn_node(crate::spawns::Vital::Stop, late::lead(late_start));
         }
         if !leader {
-            if streamed {
-                if !lives {
-                    crate::users::node_key_in_hand(&lake).await; // (a guest's calls to its leader are signed with the nodes' key, which it waits for, 10 s at most)
-                }
-                cluster::catch_up(lake.clone(), store.clone(), cluster.leader().clone(), lives); // (answers wait until this node holds what the leader had; a view that replays the WAL has it)
+            if streamed && !lives {
+                crate::users::node_key_in_hand(&lake).await; // (a guest's calls to its leader are signed with the nodes' key, which it waits for, 10 s at most)
+                cluster::catch_up(lake.clone(), store.clone(), cluster.leader().clone(), lives); // (it has no door: its own statement waits)
             }
             let down = Arc::new(std::sync::atomic::AtomicBool::new(false)); // (is the leader's commit stream down: the mirror says, a reader's watch reads)
             if lives {

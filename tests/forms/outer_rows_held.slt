@@ -1,0 +1,334 @@
+# Rows a subquery reads the values of a second time, which may be others then: a LIMIT's, where nothing says which of its tied
+# rows it keeps, a window function's, a `random()`'s. They are held for both readings (`named_once::held`). And an unnamed
+# subquery's column under the name of another of its list. Each answer is Postgres 16's.
+statement ok
+CREATE TABLE oh_o (id INT PRIMARY KEY, i INT, b BIGINT, t TEXT)
+
+statement ok
+CREATE TABLE oh_k (x INT, y TEXT, v INT, name TEXT, PRIMARY KEY (x, y))
+
+statement ok
+CREATE TABLE oh_b (id BIGINT PRIMARY KEY, v INT, name TEXT, up BIGINT)
+
+statement ok
+INSERT INTO oh_o VALUES (1, 1, 1, 'a'), (2, 2, 3, 'b'), (3, NULL, 2, NULL), (4, 6, 9, 'b'), (5, 1, NULL, 'c')
+
+statement ok
+INSERT INTO oh_k VALUES (1, 'a', 5, 'n1'), (1, 'b', 4, 'n2'), (2, 'a', 1, 'n3'), (2, 'b', 1, NULL), (7, 'z', NULL, 'n5')
+
+statement ok
+INSERT INTO oh_b VALUES (1, 2, 'k1', 2), (2, 3, 'k2', 1), (3, 1, 'k3', NULL)
+
+# An EXISTS asks whether there is a row, whichever a LIMIT keeps (Django writes each so)
+query II
+SELECT o.id, (SELECT c.v FROM oh_k c WHERE c.x = o.i % 5 + 1 ORDER BY c.v LIMIT 1) FROM oh_o o WHERE NOT EXISTS (SELECT 1 AS a FROM oh_b c WHERE c.id = o.b LIMIT 1) ORDER BY 1
+----
+4 1
+5 1
+
+query II
+SELECT o.id, (SELECT max(c.v) FROM oh_k c WHERE c.x > o.i) FROM oh_o o WHERE EXISTS (SELECT 1 AS a FROM oh_b c WHERE c.id = o.b LIMIT 1) AND NOT EXISTS (SELECT 1 AS a FROM oh_k c WHERE c.x = o.b AND c.v > 4 LIMIT 1) ORDER BY 1
+----
+2 NULL
+3 NULL
+
+# Rows of a LIMIT
+query II
+SELECT o.id, (SELECT max(c.v) FROM oh_k c WHERE c.x > o.i) FROM (SELECT * FROM oh_o ORDER BY t NULLS FIRST LIMIT 2) o ORDER BY 1
+----
+1 1
+3 NULL
+
+query II
+SELECT o.id, (SELECT max(c.v) FROM oh_k c WHERE c.x > o.i) FROM (SELECT * FROM oh_o LIMIT 9) o ORDER BY 1
+----
+1 1
+2 NULL
+3 NULL
+4 NULL
+5 1
+
+query II
+SELECT o.id, (SELECT max(c.v) FROM oh_k c WHERE c.x > o.i) FROM (SELECT * FROM oh_o WHERE id = 1 LIMIT 3) o
+----
+1 1
+
+query II
+SELECT o.id, (SELECT count(*) FROM oh_b c WHERE c.id <> o.b) FROM (SELECT * FROM oh_o ORDER BY t DESC NULLS LAST LIMIT 3) o ORDER BY 1
+----
+2 2
+4 3
+5 0
+
+query II
+SELECT o.id, q.v FROM (SELECT * FROM oh_o LIMIT 9) o LEFT JOIN LATERAL (SELECT c.v FROM oh_k c WHERE c.x > o.i ORDER BY c.v NULLS LAST LIMIT 1) q ON true ORDER BY 1
+----
+1 1
+2 NULL
+3 NULL
+4 NULL
+5 1
+
+query I
+SELECT o.id FROM (SELECT * FROM oh_o LIMIT 9) o WHERE o.b > ANY (SELECT c.v FROM oh_k c WHERE c.x < o.i) ORDER BY 1
+----
+4
+
+query IIT
+SELECT o.id, p.id, p.t FROM (SELECT * FROM oh_o LIMIT 9) o LEFT JOIN (SELECT * FROM oh_o LIMIT 9) p ON o.id = p.b AND (SELECT count(*) FROM oh_k c WHERE c.x < p.i) > 1 ORDER BY 1, 2
+----
+1 NULL NULL
+2 NULL NULL
+3 2 b
+4 NULL NULL
+5 NULL NULL
+
+# Rows of the first of another subquery's, a window's, a volatile function's
+query II
+SELECT o.id, (SELECT c.v FROM oh_k c WHERE c.x = o.i % 5 + 1 ORDER BY c.v LIMIT 1) FROM oh_o o WHERE (SELECT c.name FROM oh_k c WHERE c.x = o.i ORDER BY c.v LIMIT 1) <> 'n1' ORDER BY 1
+----
+1 1
+2 NULL
+5 1
+
+query II
+SELECT o.id, (SELECT max(c.v) FROM oh_k c WHERE c.x > o.i) FROM (SELECT *, row_number() OVER (ORDER BY t) AS n FROM oh_o) o WHERE o.n < 9 ORDER BY 1
+----
+1 1
+2 NULL
+3 NULL
+4 NULL
+5 1
+
+query II
+SELECT o.n, (SELECT count(*) FROM oh_k c WHERE c.x < o.n) FROM (SELECT row_number() OVER (ORDER BY t) AS n FROM oh_o) o ORDER BY 1
+----
+1 0
+2 2
+3 4
+4 4
+5 4
+
+query BI
+SELECT bool_and(o.v = o.w), count(*) FROM (SELECT floor(r.x * 1000)::int AS v, (SELECT max(n) FROM generate_series(0, 1000) g(n) WHERE n <= r.x * 1000) AS w FROM (SELECT random() AS x FROM oh_o) r) o
+----
+true 5
+
+query BI
+SELECT bool_and(o.w = 1), count(*) FROM (SELECT (SELECT count(*) FROM generate_series(1, 5) g(n) WHERE n = r.n AND r.x >= 0) AS w FROM (SELECT random() AS x, row_number() OVER (ORDER BY t) AS n FROM oh_o) r) o
+----
+true 5
+
+# A CASE's arm, for the rows that come to it
+query II
+SELECT o.id, CASE WHEN o.b > 1 THEN (SELECT max(c.v / o.b) FROM oh_k c WHERE c.x <= o.i) ELSE -1 END FROM (SELECT * FROM oh_o LIMIT 9) o ORDER BY 1
+----
+1 -1
+2 1
+3 NULL
+4 0
+5 -1
+
+query II
+SELECT o.id, CASE WHEN o.t = 'b' THEN (SELECT max(c.v / o.b) FROM oh_k c WHERE c.x <= o.i) ELSE -1 END FROM (SELECT id, i, b, t FROM oh_o ORDER BY b, i, id LIMIT 4) o ORDER BY 1
+----
+1 -1
+2 1
+3 -1
+4 0
+
+query II
+SELECT o.id, CASE WHEN (SELECT c.name FROM oh_k c WHERE c.x = o.i ORDER BY c.v LIMIT 1) = 'n2' THEN (SELECT max(c.v / o.b) FROM oh_k c WHERE c.x <= o.i) END FROM oh_o o ORDER BY 1
+----
+1 5
+2 NULL
+3 NULL
+4 NULL
+5 NULL
+
+# One of two queries, named or not, and in a write
+query II
+WITH o AS (SELECT * FROM oh_o LIMIT 9) SELECT o.id, (SELECT max(c.v) FROM oh_k c WHERE c.x > o.i) FROM o JOIN o p ON p.id = o.id ORDER BY 1
+----
+1 1
+2 NULL
+3 NULL
+4 NULL
+5 1
+
+query II
+SELECT x.id, (SELECT count(*) FROM oh_b c WHERE c.v < x.m) FROM (SELECT o.id, (SELECT max(c.v) FROM oh_k c WHERE c.x > o.i) AS m FROM (SELECT * FROM oh_o LIMIT 9) o LIMIT 9) x ORDER BY 1
+----
+1 0
+2 0
+3 0
+4 0
+5 0
+
+statement ok
+CREATE TABLE oh_w AS SELECT o.id, (SELECT max(c.v) FROM oh_k c WHERE c.x > o.i) AS m FROM (SELECT * FROM oh_o LIMIT 9) o
+
+query II
+SELECT * FROM oh_w ORDER BY 1
+----
+1 1
+2 NULL
+3 NULL
+4 NULL
+5 1
+
+statement ok
+UPDATE oh_w SET m = (SELECT count(*) FROM oh_b c WHERE c.id < oh_w.id AND NOT EXISTS (SELECT 1 FROM oh_k d WHERE d.x = oh_w.id LIMIT 1))
+
+query II
+SELECT * FROM oh_w ORDER BY 1
+----
+1 0
+2 0
+3 2
+4 3
+5 3
+
+# A subquery's column under the name of another item of the list
+query II
+SELECT o.id, (SELECT (SELECT g.id FROM oh_b g WHERE g.id = c.up) FROM oh_b c WHERE c.id = o.b) FROM oh_o o ORDER BY 1
+----
+1 2
+2 NULL
+3 1
+4 NULL
+5 NULL
+
+query II
+SELECT o.id, (SELECT c.up AS id FROM oh_b c WHERE c.id = o.b) FROM oh_o o ORDER BY 1
+----
+1 2
+2 NULL
+3 1
+4 NULL
+5 NULL
+
+query II
+SELECT (SELECT 7 AS id UNION SELECT 7), o.id FROM oh_o o ORDER BY 2
+----
+7 1
+7 2
+7 3
+7 4
+7 5
+
+query III
+SELECT (SELECT max(id) AS n FROM oh_b), (SELECT min(id) AS n FROM oh_b), id FROM oh_o ORDER BY 3
+----
+3 1 1
+3 1 2
+3 1 3
+3 1 4
+3 1 5
+
+query II
+SELECT q.id, q.m FROM (SELECT o.id, (SELECT (SELECT g.v AS m FROM oh_b g WHERE g.id = c.up) FROM oh_b c WHERE c.id = o.b), lower(o.t) FROM oh_o o) q ORDER BY 1
+----
+1 3
+2 NULL
+3 2
+4 NULL
+5 NULL
+
+query IT
+SELECT o.id, (SELECT c.up AS id FROM oh_b c WHERE c.id = o.b)::text FROM oh_o o ORDER BY 1
+----
+1 2
+2 NULL
+3 1
+4 NULL
+5 NULL
+
+query II
+SELECT o.id, (SELECT (SELECT g.id FROM oh_b g WHERE g.id = c.up) FROM oh_b c WHERE c.id = o.b ORDER BY c.id DESC LIMIT 1) FROM oh_o o ORDER BY 1
+----
+1 2
+2 NULL
+3 1
+4 NULL
+5 NULL
+
+query II
+SELECT o.id, (SELECT * FROM (SELECT c.up FROM oh_b c WHERE c.id = o.b) AS q(id)) FROM oh_o o ORDER BY 1
+----
+1 2
+2 NULL
+3 1
+4 NULL
+5 NULL
+
+statement error 42702
+SELECT q.id FROM (SELECT o.id, (SELECT (SELECT g.id FROM oh_b g WHERE g.id = c.up) FROM oh_b c WHERE c.id = o.b) FROM oh_o o) q
+
+statement error 42702
+SELECT o.id, (SELECT (SELECT g.id FROM oh_b g WHERE g.id = c.up) FROM oh_b c WHERE c.id = o.b) FROM oh_o o ORDER BY id
+
+# An ORDER BY by a subquery, beside one of the list
+query II
+SELECT o.id, (SELECT count(*) FROM oh_b c WHERE c.id = o.b) FROM oh_o o ORDER BY (SELECT count(*) FROM oh_b c WHERE c.id = o.b) DESC, o.id
+----
+1 1
+2 1
+3 1
+4 0
+5 0
+
+query II
+SELECT o.id, (SELECT count(*) FROM oh_b c WHERE c.id = o.b) FROM oh_o o ORDER BY (SELECT count(*) FROM oh_k c WHERE c.x = o.i) DESC, o.id
+----
+1 1
+2 1
+5 0
+3 1
+4 0
+
+query II
+SELECT o.id, (SELECT count(*) FROM oh_b c WHERE c.id = o.b) AS n FROM oh_o o ORDER BY (SELECT count(*) FROM oh_k c WHERE c.x = o.i) + 1, o.id DESC
+----
+4 0
+3 1
+5 0
+2 1
+1 1
+
+query II
+SELECT o.b, count(*) FROM oh_o o GROUP BY o.b ORDER BY (SELECT count(*) FROM oh_b c WHERE c.id = o.b), o.b NULLS FIRST
+----
+NULL 1
+9 1
+1 1
+2 1
+3 1
+
+query I
+SELECT o.id FROM oh_o o ORDER BY (SELECT c.v FROM oh_b c WHERE c.up = (SELECT g.id FROM oh_b g WHERE g.id = o.b)) NULLS FIRST, o.id
+----
+2
+4
+5
+3
+1
+
+query II
+SELECT o.id, (SELECT c.v FROM oh_b c WHERE c.id = o.b) FROM oh_o o ORDER BY (SELECT c.up FROM oh_b c WHERE c.up = (SELECT g.id FROM oh_b g WHERE g.id = o.b))::text NULLS LAST, o.id DESC LIMIT 3
+----
+1 2
+3 3
+5 NULL
+
+statement ok
+DROP TABLE oh_w
+
+statement ok
+DROP TABLE oh_o
+
+statement ok
+DROP TABLE oh_k
+
+statement ok
+DROP TABLE oh_b

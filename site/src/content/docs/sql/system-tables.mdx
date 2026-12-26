@@ -34,16 +34,27 @@ An `UPDATE` writes a new version of the row: it keeps `_row_id` and `_created_at
 until a later rewrite drops it, and reads leave it out.
 
 ```sql
+-- Two tickets, and a copy of their system columns
 CREATE TABLE tickets (id BIGINT, status VARCHAR);
+
 INSERT INTO tickets VALUES (1, 'open'), (2, 'open');
+
+-- Keep each ticket's row id, version and creation time
 CREATE TABLE tickets_before AS
-  SELECT id, _row_id AS row_id, _version AS version, _created_at AS created FROM tickets;
+SELECT id, _row_id AS row_id, _version AS version, _created_at AS created
+FROM tickets;
+
+-- Ticket 1 is closed
 UPDATE tickets SET status = 'closed' WHERE id = 1;
+
+-- Compare each ticket with its copy
 SELECT t.id, t.status,
-       t._row_id = b.row_id AS same_row,
-       t._version > b.version AS newer,
-       t._created_at = b.created AS same_created
-FROM tickets t JOIN tickets_before b ON t.id = b.id
+  t._row_id = b.row_id AS same_row,
+  t._version > b.version AS newer,
+  t._created_at = b.created AS same_created
+FROM tickets t
+JOIN tickets_before b
+ON t.id = b.id
 ORDER BY t.id;
 ```
 
@@ -69,8 +80,12 @@ a [Flight log stream](/pondra/reference/flight/#the-log-as-a-stream), and in the
 [Kafka](/pondra/reference/kafka-protocol/#consume) consumers get as tombstones.
 
 ```sql
+-- Two accounts, then one is deleted
 CREATE TABLE accounts (id BIGINT PRIMARY KEY, name VARCHAR);
+
 INSERT INTO accounts VALUES (1, 'ann'), (2, 'bo');
+
+-- Delete bo
 DELETE FROM accounts WHERE id = 2;
 ```
 
@@ -79,12 +94,18 @@ until the delete marker arrives, and fails after 30 seconds if the marker never 
 
 ```python
 import json, urllib.request
+
+# The URL to read from, with the rows after 0
+url = "http://localhost:8080/watch/accounts?after=0"
+
+# Read the rows, until a deleted one comes
 rows = []
-with urllib.request.urlopen("http://localhost:8080/watch/accounts?after=0", timeout=30) as stream:
+with urllib.request.urlopen(url, timeout=30) as stream:
     for line in stream:
         rows.append(json.loads(line))
         if rows[-1].get("_deleted"):
             break
+
 print(rows)
 ```
 
@@ -111,12 +132,16 @@ with its system columns and a `_change_type`:
 ```python
 import pondra
 
+# Connect to the node on this machine
 db = pondra.connect("http://localhost:8080")
+
+# Watch the tickets, with the change type of each row
 seen = []
 for row in db.watch("tickets", after=0, changes=True):
     seen.append((row["id"], row["status"], row["_change_type"]))
     if len(seen) == 4:
         break
+
 print(seen)
 ```
 
@@ -163,10 +188,14 @@ and a task's tick's rows are everyone's.
 | `peak_memory` | `BIGINT` | a job's run (`view.rerun`, `view.join`, `view.emit`, `stream_task`): the most memory its queries held at once, in bytes; a minute's row, the most of its runs'. Null for the rest |
 
 ```sql
+-- A procedure that counts the tickets for a day
 CREATE PROCEDURE report(day VARCHAR) LANGUAGE sql AS $$
 -- Count the tickets
-SELECT count(*) AS n, $day AS day FROM tickets;
+SELECT count(*) AS n, $day AS day
+FROM tickets;
 $$;
+
+-- Run the report for one day
 CALL report('2026-09-27');
 ```
 
@@ -176,11 +205,19 @@ This waits until the call's row has ended, for up to 30 seconds, and fails if it
 import time
 import pondra
 
+# Connect to the node on this machine
 db = pondra.connect("http://localhost:8080")
+
+# Wait until the run of the report has ended
 rows, deadline = [], time.time() + 30
 while not rows and time.time() < deadline:
-    rows = db.sql("SELECT routine, caller, status, args FROM pondra.runs WHERE routine = 'report' AND caller = 'admin' AND status <> 'running'").rows()
+    rows = db.sql("""
+        SELECT routine, caller, status, args
+        FROM pondra.runs
+        WHERE routine = 'report' AND caller = 'admin' AND status <> 'running'
+    """).rows()
     time.sleep(0.2)
+
 assert rows, "the run did not end within 30 seconds"
 print(rows)
 ```
@@ -223,7 +260,10 @@ print(rows)
 | `next_tick` | when it runs next; null for a suspended task, or one that follows others |
 
 ```sql
+-- A task that runs the report every night
 CREATE TASK nightly SCHEDULE 'cron 0 2 * * * UTC' AS CALL report('2026-09-27');
+
+-- The tasks there are, and what each runs
 SELECT name, schedule, statement FROM pondra.tasks;
 ```
 
@@ -232,7 +272,10 @@ SELECT name, schedule, statement FROM pondra.tasks;
 ```
 
 ```sql
-SELECT name, kind, language, arguments FROM pondra.routines WHERE name = 'report';
+-- The report routine, and its arguments
+SELECT name, kind, language, arguments
+FROM pondra.routines
+WHERE name = 'report';
 ```
 
 ```text
@@ -259,10 +302,26 @@ and the console's Data tree shows the same kinds.
 | `definition` | a view's query, or a materialized view's; null for a table |
 
 ```sql
+-- A table, and views that read it
 CREATE TABLE sold (item VARCHAR, qty BIGINT);
-CREATE MATERIALIZED VIEW sold_by_item AS SELECT item, sum(qty) AS qty FROM sold GROUP BY item;
-CREATE VIEW big_sales AS SELECT * FROM sold WHERE qty > 10;
-SELECT name, kind, key FROM pondra.tables WHERE name IN ('sold', 'sold_by_item', 'big_sales') ORDER BY name;
+
+-- Total quantity per item, kept up to date
+CREATE MATERIALIZED VIEW sold_by_item AS
+SELECT item, sum(qty) AS qty
+FROM sold
+GROUP BY item;
+
+-- Sales over 10 units
+CREATE VIEW big_sales AS
+SELECT *
+FROM sold
+WHERE qty > 10;
+
+-- The objects, with their kinds and keys
+SELECT name, kind, key
+FROM pondra.tables
+WHERE name IN ('sold', 'sold_by_item', 'big_sales')
+ORDER BY name;
 ```
 
 ```text
@@ -305,10 +364,21 @@ sits. The [glossary](/pondra/sql/glossary/) has the same rows as text, with each
 and `also`.
 
 ```sql
+-- A shelf table, with a comment on it
 CREATE TABLE shelf (sku VARCHAR, qty BIGINT);
+
+-- What the shelf table holds
 COMMENT ON TABLE shelf IS 'one row a shelf';
-SELECT kind, name, comment, definition FROM pondra.objects WHERE name = 'shelf';
-SELECT kind, statements FROM pondra.kinds WHERE kind IN ('table', 'task');
+
+-- The shelf table, as the objects list it
+SELECT kind, name, comment, definition
+FROM pondra.objects
+WHERE name = 'shelf';
+
+-- The table and task kinds, and their statements
+SELECT kind, statements
+FROM pondra.kinds
+WHERE kind IN ('table', 'task');
 ```
 
 ## What reads what
@@ -366,12 +436,18 @@ before and after the rename on one row.
 Where a number in a dashboard comes from, back to the tables:
 
 ```sql
+-- Everything that daily_revenue is built from
 WITH RECURSIVE up(name) AS (
   SELECT 'daily_revenue'
   UNION
-  SELECT l.source FROM pondra.lineage l JOIN up ON l.target = up.name WHERE l.how <> 'measure'
+  SELECT l.source
+  FROM pondra.lineage l
+  JOIN up
+  ON l.target = up.name
+  WHERE l.how <> 'measure'
 )
-SELECT name FROM up;
+SELECT name
+FROM up;
 ```
 
 ## How much each object is used
@@ -393,7 +469,11 @@ else, over the history kept (`PONDRA_HISTORY_DAYS`, 7). A statement that failed 
 "not since `since`", never "never": a table read once a month can show 0.
 
 ```sql
-SELECT name, kind, since FROM pondra.usage WHERE reads = 0 AND writes = 0 ORDER BY name;  -- what nobody used since then
+-- What nobody has used since then
+SELECT name, kind, since
+FROM pondra.usage
+WHERE reads = 0 AND writes = 0
+ORDER BY name;
 ```
 
 ## How each table changed
@@ -420,8 +500,11 @@ file. You see the tables you may read, and the columns you may read of each; a t
 of shows none.
 
 ```sql
-SELECT version, at, change, rows FROM pondra.table_metrics
-WHERE table_name = 'events' AND column_name IS NULL ORDER BY version;  -- how the table grew
+-- How events grew, version by version
+SELECT version, at, change, rows
+FROM pondra.table_metrics
+WHERE table_name = 'events' AND column_name IS NULL
+ORDER BY version;
 ```
 
 ## What looks unusual
@@ -452,7 +535,10 @@ Nothing is sent: an alert on `pondra.anomalies` sends what you want sent. You se
 `pondra.table_metrics` shows you.
 
 ```sql
-SELECT table_name, kind, what FROM pondra.anomalies ORDER BY at DESC;  -- what looks unusual now
+-- What looks unusual now
+SELECT table_name, kind, what
+FROM pondra.anomalies
+ORDER BY at DESC;
 ```
 
 ## How each table is now
@@ -480,9 +566,19 @@ see the facts they show you.
 MCP's `health` tool gives one table's rows, its own first, then what is wrong, then what holds.
 
 ```sql
-CREATE TABLE refund_log (id BIGINT, amount BIGINT, CONSTRAINT positive EXPECT (amount > 0));
+-- A table with a check that amounts are positive
+CREATE TABLE refund_log (
+  id     BIGINT,
+  amount BIGINT,
+  CONSTRAINT positive EXPECT (amount > 0)
+);
+
 INSERT INTO refund_log VALUES (1, 50), (2, -5);
-SELECT fact, name, rows, ok, next_action FROM pondra.health WHERE table_name = 'refund_log' AND fact = 'check';
+
+-- The checks on refund_log, and whether they hold
+SELECT fact, name, rows, ok, next_action
+FROM pondra.health
+WHERE table_name = 'refund_log' AND fact = 'check';
 ```
 
 ```text
@@ -530,7 +626,11 @@ it is now. A table's follow every write that filled it from another, kept in its
 them.
 
 ```sql
-SELECT kind, object, column_name, value, inherited, source FROM pondra.tags WHERE tag = 'pii' ORDER BY object, column_name;
+-- What is tagged pii, and where
+SELECT kind, object, column_name, value, inherited, source
+FROM pondra.tags
+WHERE tag = 'pii'
+ORDER BY object, column_name;
 ```
 
 `pondra.find('words')` searches objects, parts and Pondra's own concepts at once. A row matches when
@@ -550,9 +650,17 @@ concepts.
 | `matched` | the field that held the words: `name`, `label`, `synonyms`, `comment`, `definition`, `also` or `about` |
 
 ```sql
+-- A sales table, with a comment on one column
 CREATE TABLE sales (id BIGINT, net DOUBLE, region VARCHAR);
+
+-- What net means
 COMMENT ON COLUMN sales.net IS 'revenue after refunds';
-SELECT kind, object, name, type, comment FROM pondra.parts WHERE object = 'sales' ORDER BY name;
+
+-- The parts of sales, with their comments
+SELECT kind, object, name, type, comment
+FROM pondra.parts
+WHERE object = 'sales'
+ORDER BY name;
 ```
 
 ```text
@@ -568,7 +676,9 @@ SELECT kind, object, name, type, comment FROM pondra.parts WHERE object = 'sales
 The word is in the column's comment, not its name:
 
 ```sql
-SELECT rank, is, kind, object, name, matched FROM pondra.find('revenue');
+-- Find everything that matches revenue
+SELECT rank, is, kind, object, name, matched
+FROM pondra.find('revenue');
 ```
 
 ```text
@@ -582,8 +692,13 @@ SELECT rank, is, kind, object, name, matched FROM pondra.find('revenue');
 A column's own words for itself find it too:
 
 ```sql
-ALTER TABLE sales ALTER COLUMN net SET (label = 'Net revenue', synonyms = ['turnover', 'takings']);
-SELECT kind, object, name, matched FROM pondra.find('turnover');
+-- Give net a label and two synonyms
+ALTER TABLE sales ALTER COLUMN net
+SET (label = 'Net revenue', synonyms = ['turnover', 'takings']);
+
+-- Find net by one of its synonyms
+SELECT kind, object, name, matched
+FROM pondra.find('turnover');
 ```
 
 ```text
@@ -597,7 +712,9 @@ SELECT kind, object, name, matched FROM pondra.find('turnover');
 Other products' words find Pondra's concepts:
 
 ```sql
-SELECT is, kind, name, matched FROM pondra.find('foreign key');
+-- Find what matches a phrase
+SELECT is, kind, name, matched
+FROM pondra.find('foreign key');
 ```
 
 ```text
@@ -655,7 +772,9 @@ gets no estimates for it. A name nothing matches is an error: `nothing named …
 The find examples above set `label` on `sales.net`. Its describe rows give the part and then its table:
 
 ```sql
-SELECT is, kind, name, label FROM pondra.describe('sales.net');
+-- Describe the net column
+SELECT is, kind, name, label
+FROM pondra.describe('sales.net');
 ```
 
 ```text
@@ -670,8 +789,14 @@ SELECT is, kind, name, label FROM pondra.describe('sales.net');
 A measure in a view lists the measure, the view, and the tables the view reads:
 
 ```sql
-CREATE VIEW sales_v AS SELECT region, sum(net) AS MEASURE revenue FROM sales;
-SELECT is, kind, name FROM pondra.describe('sales_v.revenue');
+-- A view with a measure, and what it reads
+CREATE VIEW sales_v AS
+SELECT region, sum(net) AS MEASURE revenue
+FROM sales;
+
+-- Describe the measure
+SELECT is, kind, name
+FROM pondra.describe('sales_v.revenue');
 ```
 
 ```text
@@ -705,9 +830,18 @@ definition for 7 days; a deleted file for `PONDRA_FILE_VERSIONS_DAYS`, as its ve
 | `undrop` | the statement that brings it back: `UNDROP TABLE sales.orders`, `UNDROP FILE 'notes/a.txt'` |
 
 ```sql
+-- A table kept for two hours after a drop
 CREATE TABLE scratch (a BIGINT) WITH (retention = '2 hours');
+
+-- Drop it, and keep it for two hours
 DROP TABLE scratch;
-SELECT name, kept_until - dropped_at AS kept, undrop FROM pondra.dropped WHERE kind = 'table' AND name = 'scratch';
+
+-- What the drop kept, and until when
+SELECT name, kept_until - dropped_at AS kept, undrop
+FROM pondra.dropped
+WHERE kind = 'table' AND name = 'scratch';
+
+-- Drop it again, if it is still there
 DROP TABLE IF EXISTS scratch;
 ```
 
@@ -754,11 +888,25 @@ not by the word: `pondra.checks` counts every rule's rows, a `CHECK`'s and an `E
 keeps the rows that left. An `EXPECT`'s rows stay in the table, so none of them is here.
 
 ```sql
-CREATE TABLE orders (id BIGINT, amount BIGINT, customer VARCHAR,
+-- Orders, with two checks on them
+CREATE TABLE orders (
+  id       BIGINT,
+  amount   BIGINT,
+  customer VARCHAR,
   CONSTRAINT has_customer CHECK (customer IS NOT NULL) ON VIOLATION DROP ROW,
-  CONSTRAINT big EXPECT (amount < 10000));
-INSERT INTO orders VALUES (1, 50, 'a'), (2, 20000, 'b'), (3, 70, NULL);
-SELECT rule, on_violation, failed_rows FROM pondra.checks WHERE object = 'orders' ORDER BY rule;
+  CONSTRAINT big EXPECT (amount < 10000)
+);
+
+INSERT INTO orders VALUES
+  (1, 50, 'a'),
+  (2, 20000, 'b'),
+  (3, 70, NULL);
+
+-- The checks on orders, and how many rows fail each
+SELECT rule, on_violation, failed_rows
+FROM pondra.checks
+WHERE object = 'orders'
+ORDER BY rule;
 ```
 
 ```text
@@ -766,7 +914,10 @@ SELECT rule, on_violation, failed_rows FROM pondra.checks WHERE object = 'orders
 ```
 
 ```sql
-SELECT rule, row FROM pondra.rejects WHERE object = 'orders';
+-- The rows a check dropped
+SELECT rule, row
+FROM pondra.rejects
+WHERE object = 'orders';
 ```
 
 ```text
@@ -793,7 +944,10 @@ views it may read in whole, so a grant of all of a view shows the rows it left o
 of each.
 
 ```sql
-SELECT name, follows, kind FROM pondra.flows WHERE name = 'sold_by_item';
+-- Where sold_by_item comes from
+SELECT name, follows, kind
+FROM pondra.flows
+WHERE name = 'sold_by_item';
 ```
 
 ```text
@@ -815,8 +969,16 @@ rest), and its `kind` null: other databases' (`PARSE_JSON`, `MONTHS_BETWEEN`) an
 for 1.1 (`ai_agent`).
 
 ```sql
-SELECT name, kind FROM pondra.functions WHERE source = 'postgres' ORDER BY name;
-SELECT name, refused FROM pondra.functions WHERE refused IS NOT NULL;
+-- Postgres functions, by name
+SELECT name, kind
+FROM pondra.functions
+WHERE source = 'postgres'
+ORDER BY name;
+
+-- Functions that are refused, and why
+SELECT name, refused
+FROM pondra.functions
+WHERE refused IS NOT NULL;
 ```
 
 ## File formats
@@ -836,7 +998,10 @@ SELECT name, refused FROM pondra.functions WHERE refused IS NOT NULL;
 | `split_files` | one big file is shared out among a cluster's members by ranges of its bytes; false: each file is read whole by one member |
 
 ```sql
-SELECT name, about FROM pondra.file_formats WHERE NOT key_lookups;
+-- File formats without key lookups
+SELECT name, about
+FROM pondra.file_formats
+WHERE NOT key_lookups;
 ```
 
 ## Statements
@@ -858,7 +1023,11 @@ that aren't entries yet (`SELECT`, `INSERT`, `CREATE TABLE`) aren't listed.
 | `code` | a refused one's SQLSTATE (`0A000`) |
 
 ```sql
-SELECT statement, refused FROM pondra.statements WHERE refused IS NOT NULL ORDER BY statement;
+-- Refused statements, by name
+SELECT statement, refused
+FROM pondra.statements
+WHERE refused IS NOT NULL
+ORDER BY statement;
 ```
 
 ## Settings
@@ -883,7 +1052,10 @@ says what each node setting does, and [settings](/pondra/sql/statements/#setting
 | `about`, `topic`, `shown_default` | what it does, the group the environment variables page lists it in, and its default in words |
 
 ```sql
-SELECT variable, type, default_value FROM pondra.settings WHERE name LIKE 'memory%';
+-- Memory settings, with their types and defaults
+SELECT variable, type, default_value
+FROM pondra.settings
+WHERE name LIKE 'memory%';
 ```
 
 ## Metrics
@@ -915,7 +1087,11 @@ members it names. A member that doesn't answer within two seconds gives no rows,
 | `help` | what it counts |
 
 ```sql
-SELECT node, labels, value FROM pondra.metrics WHERE name = 'object_requests_total' ORDER BY node, labels;
+-- Object requests, per node
+SELECT node, labels, value
+FROM pondra.metrics
+WHERE name = 'object_requests_total'
+ORDER BY node, labels;
 ```
 
 <Aside type="caution">

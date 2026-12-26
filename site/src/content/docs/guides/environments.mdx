@@ -15,15 +15,25 @@ each database should hold, as files, is in [Projects](/pondra/guides/projects/).
 Say production is this node's lake. A lake is named after its folder; here it is called `lake`:
 
 ```sql
+-- Orders: three rows, to start with
 CREATE TABLE orders (id BIGINT, amount DOUBLE);
+
 INSERT INTO orders VALUES (1, 10.0), (2, 20.0), (3, 30.0);
-CREATE MATERIALIZED VIEW big AS SELECT id, amount FROM orders WHERE amount >= 20;
+
+-- A view of the orders of 20 or more
+CREATE MATERIALIZED VIEW big AS
+SELECT id, amount
+FROM orders
+WHERE amount >= 20;
 ```
 
 `CREATE DATABASE … CLONE` makes `dev` from it:
 
 ```sql
+-- A branch of the lake, called dev
 CREATE DATABASE dev CLONE lake;
+
+-- Read the branch's orders
 SELECT * FROM dev.orders ORDER BY id;
 ```
 
@@ -42,7 +52,9 @@ own lake or any database attached to it.
 
 `pondra.databases` shows which database is a branch of which:
 
-<Ways sql={`SELECT name, base, branches FROM pondra.databases ORDER BY name;`} />
+<Ways sql={`SELECT name, base, branches
+FROM pondra.databases
+ORDER BY name;`} />
 
 ```text
 name | base | branches
@@ -54,7 +66,10 @@ lake |      |        1
 To take only some schemas, or only the definitions with no rows (for tests that load their own):
 
 ```sql
+-- A branch with the definitions and no rows
 CREATE DATABASE fixtures CLONE lake WITH NO DATA;
+
+-- Count its orders
 SELECT count(*) AS n FROM fixtures.orders;
 ```
 
@@ -71,11 +86,15 @@ n
 Writes to a branch stay in the branch. Its materialized views follow its own rows:
 
 ```sql
+-- A new order in dev
 INSERT INTO dev.orders VALUES (4, 40.0);
+
+-- Change one order's amount in dev
 UPDATE dev.orders SET amount = 25.0 WHERE id = 2;
 ```
 
-<Ways sql={`SELECT (SELECT count(*) FROM dev.big) AS in_dev, (SELECT count(*) FROM big) AS here;`} />
+<Ways sql={`SELECT (SELECT count(*) FROM dev.big) AS in_dev,
+  (SELECT count(*) FROM big) AS here;`} />
 
 ```text
 in_dev | here
@@ -91,7 +110,9 @@ keeps them for as long as `dev` exists.
 `pondra.diff('a', 'b')` gives the rows of table `b` that differ from table `a`, in the
 [change feed](/pondra/guides/change-rows/)'s words:
 
-<Ways sql={`SELECT _change_type, id, amount FROM pondra.diff('orders', 'dev.orders') ORDER BY id, _change_type;`} />
+<Ways sql={`SELECT _change_type, id, amount
+FROM pondra.diff('orders', 'dev.orders')
+ORDER BY id, _change_type;`} />
 
 ```text
 _change_type     | id | amount
@@ -111,7 +132,10 @@ A branch stays as its base was when it was made. `ALTER DATABASE … REFRESH` br
 base's present, with the materialized views that follow them:
 
 ```sql
+-- A new order in production
 INSERT INTO orders VALUES (5, 50.0);
+
+-- Bring dev's orders up to production's present
 ALTER DATABASE dev REFRESH orders;
 ```
 
@@ -140,6 +164,7 @@ stream join): drop it, refresh, then make it again.
 ## Drop a branch
 
 ```sql
+-- Remove both branches
 DROP DATABASE fixtures;
 DROP DATABASE dev;
 ```
@@ -165,10 +190,17 @@ On a team, a branch is a Git branch and a database of the same name. The checked
 the database, and these commands start, switch to and remove them:
 
 ```bash norun
-pondra branch orders-by-channel          # the Git branch, and its database: prod as it is now
-pondra switch fix-vat                    # another branch: git switch, and its database made if it's missing
-pondra branch                            # the branches, who made each and when
-pondra branch -d orders-by-channel       # its database, and its Git branch once merged
+# The Git branch, and its database: prod as it is now
+pondra branch orders-by-channel
+
+# Another branch: git switch, and its database made if it's missing
+pondra switch fix-vat
+
+# The branches, who made each and when
+pondra branch
+
+# Its database, and its Git branch once merged
+pondra branch -d orders-by-channel
 ```
 
 - **The database's name** is the branch's name as SQL takes it: lower case, with every character that
@@ -212,8 +244,9 @@ protected = true
 server = "https://test.acme.com"
 clone = "prod"
 
+# Every branch's database is made here, with prod attached as prod
 [env.dev]
-server = "https://dev.acme.com"      # every branch's database is made here, of prod attached as `prod`
+server = "https://dev.acme.com"
 ```
 
 Dev's nodes never hold a key that writes production's bucket, yet a branch of production on dev still
@@ -222,18 +255,34 @@ leader to pin the tables it branches, with a token that may do nothing else. [`p
 makes that token's user on production and prints what to run on each other server, which by hand is:
 
 ```sql norun
--- on production
+-- On production: a user that may only clone
 CREATE USER ci_link;
-GRANT CLONE ON DATABASE prod TO ci_link;     -- or ON SCHEMA sales: just those
-CREATE TOKEN clone FOR USER ci_link;         -- answers the token, once
+
+-- Let the user clone the production database
+GRANT CLONE ON DATABASE prod TO ci_link;  -- or ON SCHEMA sales: just those
+
+-- A token that answers the clone, shown once
+CREATE TOKEN clone FOR USER ci_link;
 ```
 
 ```sql norun
--- on dev (and test)
-CREATE SECRET prod_ro (TYPE s3, KEY_ID '…', SECRET '…', REGION 'eu-west-1', SCOPE 's3://acme-prod/prod');
+-- On dev (and test): a key that only reads production's files
+CREATE SECRET prod_ro (
+  TYPE s3,
+  KEY_ID '…',
+  SECRET '…',
+  REGION 'eu-west-1',
+  SCOPE 's3://acme-prod/prod'
+);
+
+-- A token that only pins tables on production
 CREATE SECRET prod_clone (TYPE pondra, TOKEN '…', SCOPE 'https://prod.acme.com');
+
+-- Production, attached read-only
 ATTACH 's3://acme-prod/prod' AS prod (READ_ONLY, ENDPOINT 'https://prod.acme.com');
-CREATE DATABASE ali CLONE prod;              -- in dev's bucket, no file copied
+
+-- A branch of production: no file copied
+CREATE DATABASE ali CLONE prod;
 ```
 
 Nothing on dev writes or deletes under production's prefix, whatever dev's own key allows: a write to

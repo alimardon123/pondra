@@ -18,33 +18,48 @@ appear on the command line or in SQL.
 <Tabs syncKey="cloud">
   <TabItem label="AWS S3">
     ```bash norun
+    # Keys for S3
     export AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… AWS_REGION=us-east-1
+
+    # Serve the bucket on the private address
     pondra serve s3://my-bucket/lake --addr 10.0.0.1:8080
     ```
   </TabItem>
   <TabItem label="Cloudflare R2">
     ```bash norun
+    # Keys and the R2 endpoint
     export AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… AWS_REGION=auto
     export AWS_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com
+
+    # Serve the bucket on the private address
     pondra serve s3://my-bucket/lake --addr 10.0.0.1:8080
     ```
   </TabItem>
   <TabItem label="MinIO">
     ```bash norun
+    # Keys and the MinIO endpoint
     export AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… AWS_REGION=us-east-1
     export AWS_ENDPOINT=http://minio.internal:9000
+
+    # Serve the bucket on the private address
     pondra serve s3://my-bucket/lake --addr 10.0.0.1:8080
     ```
   </TabItem>
   <TabItem label="Google Cloud">
     ```bash norun
+    # The service account's key file
     export GOOGLE_SERVICE_ACCOUNT=/path/to/service-account.json
+
+    # Serve the bucket on the private address
     pondra serve gs://my-bucket/lake --addr 10.0.0.1:8080
     ```
   </TabItem>
   <TabItem label="Azure">
     ```bash norun
+    # The account's name and key
     export AZURE_STORAGE_ACCOUNT_NAME=… AZURE_STORAGE_ACCOUNT_KEY=…
+
+    # Serve the container on the private address
     pondra serve az://my-container/lake --addr 10.0.0.1:8080
     ```
   </TabItem>
@@ -84,22 +99,27 @@ Start the fake bucket, make a bucket in it, and keep the settings in a file so e
 same ones:
 
 ```bash
+# Start a fake S3 on port 9450, with a bucket
 nohup moto_server -p 9450 > s3.log 2>&1 &
 echo $! > s3.pid
 until curl -s localhost:9450/ > /dev/null; do sleep 0.3; done
 curl -s -X PUT localhost:9450/my-bucket
 
-cat > s3.env <<'EOF'
+# Keep its settings in a file
+cat > s3.env <<'SPEC_END'
 export AWS_ACCESS_KEY_ID=demo AWS_SECRET_ACCESS_KEY=demo AWS_REGION=us-east-1
 export AWS_ENDPOINT=http://127.0.0.1:9450
-EOF
+SPEC_END
 ```
 
 Now a node on `s3://my-bucket/lake`, with its SSD cache in a folder here:
 
 ```bash
 . ./s3.env
-nohup pondra serve s3://my-bucket/lake --addr 127.0.0.1:8085 --cache-dir cache --tier-secs 1 > node.log 2>&1 &
+
+# Start a node on the bucket, and wait until it answers
+nohup pondra serve s3://my-bucket/lake \
+  --addr 127.0.0.1:8085 --cache-dir cache --tier-secs 1 > node.log 2>&1 &
 echo $! > node.pid
 until curl -sf localhost:8085/stats > /dev/null; do sleep 0.3; done
 ```
@@ -109,9 +129,18 @@ It is a node like any other: write and read through the clients.
 ```python
 import pondra
 
+# Connect to the node on port 8085
 db = pondra.connect("http://localhost:8085")
+
+# Create the table, and fill it with 10,000 rows
 db.sql("CREATE TABLE events (id BIGINT, user VARCHAR, amount DOUBLE)")
-db.sql("INSERT INTO events SELECT i, 'u' || (i % 3), i * 1.5 FROM generate_series(1, 10000) t(i)")
+db.sql("""
+    INSERT INTO events
+    SELECT i, 'u' || (i % 3), i * 1.5
+    FROM generate_series(1, 10000) t(i)
+""")
+
+# Count the events of each user
 db.sql("SELECT user, count(*) AS n FROM events GROUP BY user ORDER BY user").rows()
 ```
 
@@ -126,11 +155,28 @@ The rows are objects in the bucket. Tiering has turned them into a Parquet file 
 import time
 import boto3
 
-time.sleep(2)                                   # a tiering round, on this node's --tier-secs 1
-s3 = boto3.client("s3", endpoint_url="http://localhost:9450", region_name="us-east-1",
-                  aws_access_key_id="demo", aws_secret_access_key="demo")
-keys = [o["Key"] for o in s3.list_objects_v2(Bucket="my-bucket", Prefix="lake/")["Contents"]]
-sorted({key.split("/")[1] for key in keys}), [key for key in keys if key.endswith(".parquet")] != []
+# Wait for a tiering round on the node
+time.sleep(2)
+
+# A client for the fake S3
+s3 = boto3.client(
+    "s3",
+    endpoint_url="http://localhost:9450",
+    region_name="us-east-1",
+    aws_access_key_id="demo",
+    aws_secret_access_key="demo",
+)
+
+# The object keys in the bucket
+keys = [
+    o["Key"]
+    for o in s3.list_objects_v2(Bucket="my-bucket", Prefix="lake/")["Contents"]
+]
+
+# The top folders, and whether a Parquet file is among the keys
+sorted({key.split("/")[1] for key in keys}), [
+    key for key in keys if key.endswith(".parquet")
+] != []
 ```
 
 ```text
@@ -142,7 +188,11 @@ directly, and its writes do their own work while the leader records them:
 
 ```bash
 . ./s3.env
+
+# Count the events in the bucket's lake
 pondra sql --dir s3://my-bucket/lake "SELECT count(*) AS n FROM events"
+
+# Add one row from the command line
 pondra sql --dir s3://my-bucket/lake "INSERT INTO events VALUES (10001, 'u1', 1.5)"
 ```
 
@@ -172,7 +222,11 @@ a quarter of the free disk, 20 GB at most; 0 turns it off).
 ```python
 from pathlib import Path
 
-sorted(str(p.relative_to("cache")).rsplit("/", 1)[0] for p in Path("cache").rglob("*.parquet"))
+# The Parquet folders the node wrote to its cache
+sorted(
+    str(p.relative_to("cache")).rsplit("/", 1)[0]
+    for p in Path("cache").rglob("*.parquet")
+)
 ```
 
 ```text
@@ -203,12 +257,21 @@ A bucket bills writes and lists most, reads less and deletes not at all, and a n
 import re
 import requests
 
+# Count the object requests the node has made so far
 def object_requests():
     text = requests.get("http://localhost:8085/metrics").text
-    return {op: int(n) for op, n in re.findall(r'pondra_object_requests_total\{op="(\w+)"\} (\d+)', text)}
+    return {
+        op: int(n)
+        for op, n in re.findall(
+            r'pondra_object_requests_total\{op="(\w+)"\} (\d+)', text
+        )
+    }
 
+# Requests before one insert
 before = object_requests()
 db.sql("INSERT INTO events VALUES (10002, 'u2', 3.0)")
+
+# Requests made by the insert, per kind
 after = object_requests()
 {op: after[op] - before[op] for op in after}
 ```
@@ -245,7 +308,12 @@ failing but not the leader and every holder failing in the same moment.
 Stop the node and the fake bucket when you're done:
 
 ```bash
+# Stop the node
 kill $(cat node.pid)
+
+# Wait a second
 sleep 1
+
+# Stop the fake S3
 kill $(cat s3.pid)
 ```
