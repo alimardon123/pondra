@@ -7,11 +7,11 @@
 //! two rows that were looked up, never more than `MOST` in a table, and none for what takes less than a look-up does (`+`, `abs`),
 //! which the first batches' clock tells. A value that no row has may be refused (`10 / (k - 5)` at 5): then each row's is worked out, as before.
 use crate::checked::{Fast, Negated};
+use crate::clock::Instant;
 use datafusion::arrow::array::{Array, ArrayRef, ArrowPrimitiveType, AsArray, PrimitiveArray, UInt32Array};
 use datafusion::arrow::compute::{max, min, take};
 use datafusion::arrow::datatypes::{DataType, Date32Type, Field, FieldRef, Int16Type, Int32Type, Int64Type, Int8Type, Schema, UInt16Type, UInt32Type, UInt8Type};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::instant::Instant;
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::Result;
 use datafusion::logical_expr::interval_arithmetic::Interval;
