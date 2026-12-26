@@ -1904,7 +1904,7 @@ mod tests {
         assert_eq!((buffers(&lean), &lean), (2, &shared));
         let short = batch((0..400).map(|i| Some(format!("{i}"))).chain([Some("one long text among the short ones".into())]).collect()).slice(0, 400);
         assert_eq!(buffers(&short), 1);
-        assert_eq!((buffers(&compact(short.clone())), compact(short.clone())), (0, short));
+        assert_eq!((buffers(&compact(short.clone())), compact(short.clone())), (0, short.clone()));
         // What a join hands to another: few names are left as they are, a shared buffer is named once, short strings in many
         // buffers are copied into one, and long ones stay where they are.
         let named = |b: &RecordBatch| { let few = few_names(b.clone()); assert_eq!(&few, b); buffers(&few) };
