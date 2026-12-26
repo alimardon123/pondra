@@ -610,9 +610,8 @@ async fn shadow_body(lake: &Lake, table: &str, meta: &mut TableMeta, new: &[Stri
     }
     for f in meta.files.iter().filter(|_| older) {
         let Some(newer) = fresh.iter().filter(|(ord, _)| *ord > f.ord).map(|(_, k)| k.clone()).reduce(|a, b| a.union(b).expect("the same columns")) else { continue };
-        let (left, right): (Vec<String>, Vec<String>) = meta.key.iter().map(|k| (k.clone(), format!("__k_{k}"))).unzip();
-        let (left, right) = (left.iter().map(String::as_str).collect::<Vec<_>>(), right.iter().map(String::as_str).collect::<Vec<_>>());
-        let df = crate::lake_scan::placed(lake, &ctx, f, &schema).await?.join(newer, datafusion::common::JoinType::LeftSemi, &left, &right, None)?;
+        let on = crate::engine::alike(meta.key.iter().map(|k| (k.clone(), format!("__k_{k}"))));
+        let df = crate::lake_scan::placed(lake, &ctx, f, &schema).await?.join_on(newer, datafusion::common::JoinType::LeftSemi, on)?;
         hit.push((f.path.clone(), places(df.select_columns(&["__row"])?.collect().await?)));
     }
     let folder = meta.folder(table).to_string();

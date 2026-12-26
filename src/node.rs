@@ -15187,6 +15187,23 @@ mod tests {
         .await
     }
 
+    /// Where a published upsert table's newer file shadows its older one's rows (`tier::shadow`), its key is found by its name as
+    /// it is stored: with a key named `Id` in quotes, no second fold went in.
+    #[tokio::test]
+    async fn a_published_tables_key_is_found_as_it_is_stored() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in [r#"CREATE TABLE k ("Id" BIGINT PRIMARY KEY, v BIGINT) WITH (publish = 'delta')"#, "INSERT INTO k VALUES (1, 1), (2, 2)", r#"UPDATE k SET v = 10 WHERE "Id" = 1"#] {
+                node_write(&app, &node, sql, None).await.unwrap();
+                app.tier_all(0).await.unwrap();
+            }
+            let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("k")).await.unwrap().unwrap();
+            assert!(meta.files.iter().any(|f| !f.deletes.is_empty()), "the older file's row 1 is marked");
+        }
+        .await
+    }
+
     /// J3b: a tier step leaves a table being merged outside the lake's lock (`tier::BeingMerged`) to its next run where its
     /// fold would let the merge go: a published upsert table's folds put positions in its older files (`Brief::shadows`,
     /// `tier::Swap::fits`), and a purge changes a table's files. Another table's fold leaves a merge be: it is tiered as ever.
