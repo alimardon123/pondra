@@ -12,7 +12,7 @@ packed them and compressed them: 80% of the statement's work.
 
 1. **A row group's columns are encoded side by side.** A Parquet file is its columns one after another, each encoded with nothing of the others', so
    threads can take a column each and the file is the same, byte for byte. `File` (`file_formats/parquet.rs`) holds what `ArrowWriter` holds, in the parts
-   Arrow's own crate offers for this, and cuts the row groups where `ArrowWriter` cuts them.
+   Arrow's own crate offers for this, and cuts the row groups where `ArrowWriter` cuts them. The last row group is ended the same way.
 2. **Only where cores would stand idle:** a write of fewer streams than cores, and at least 1 MB of rows in hand. A stream's first batch is encoded on its own
    thread, so a small INSERT, a flush and a small MERGE do what they did. After it the rows come in handfuls of 4 MB, so a thread has more to do than its start costs.
 3. **A process has one thread fewer than its cores for this, for all its loads together** (`spawns::helpers`). A load takes the ones that are free and never
@@ -32,6 +32,22 @@ runs badly. `DELTA_BINARY_PACKED`, which Parquet has for runs, takes 9 ms and 4 
 - **A task a column on the runtime, behind a semaphore.** Its columns have to be taken out of the file and put back, each task needs the file's rows shared with it, and one that waits for
   its turn can stall a load that holds another's.
 - **The query's rows dealt over several files.** It would lose the frame's order, and leave small files.
+
+- **Fewer helpers, for the sake of small reads beside a load.** A frame's load that uses every core does to them what the load of a stored table, an ORDER BY or a
+  GROUP BY does already. Rows read by key over four connections while a `CREATE TABLE … AS` repeats, on four cores (alone their p99 is 0.5 ms):
+
+  | the load | p99 of the reads, ms | the load, ms |
+  |---|---|---|
+  | one stream of 1.4 million rows, no helper | 1.6 | 197 |
+  | one helper | 1.6 | 179 |
+  | two | 3.2 | 141 |
+  | three (cores less one) | 3.3 | 125 |
+  | three, at nice 10 | 2.9 | 135 |
+  | three, run only when a core is idle | 2.4 | 171 |
+  | a stored table's 1.5 million rows, four streams, as before | 3.2 | 134 |
+
+  Two helpers give up a third of the gain and leave the reads where three do. A helper ranked lower with the system may get no time on a busy machine, and the load
+  waits for it. The queries' own threads, ranked lower, are what helps the reads (3.9 to 2.0 ms beside a GROUP BY at nice 10): a piece of its own.
 
 ## Measured
 
