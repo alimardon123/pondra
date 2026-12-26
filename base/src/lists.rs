@@ -5,7 +5,9 @@
 use crate::registry::{Registry, Section};
 use datafusion::arrow::array::{ArrayRef, BooleanArray, Float64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::sql::sqlparser::tokenizer::Token;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// What a column holds.
@@ -88,6 +90,34 @@ impl Lists {
 /// Every list of this build.
 pub fn all() -> &'static [List] {
     crate::registry::get().section::<Lists>().all()
+}
+
+/// `sql` with each name of the `pondra` schema written plain where it is quoted or spaced (`"pondra"."tables"`, as BI tools and
+/// ORMs write every name), so that whoever looks for one by its words finds it: these lists, the system tables a query's session
+/// is given, the answers that change without a commit (`App::remembers`). Every door's text comes through here (`path::door_placed`).
+pub fn plainly(sql: &str) -> Cow<'_, str> {
+    static SAID: crate::text::Look = crate::text::Look::new(&["pondra"], || regex::Regex::new(r#"(?i)["`]pondra["`]|\bpondra(?:\s*/|\s*--|\s+\.|\.[^a-z_])"#).expect("a regex"));
+    if !SAID.is_match(sql) {
+        return Cow::Borrowed(sql);
+    }
+    let Some(tokens) = crate::text::tokens(sql) else { return Cow::Borrowed(sql) }; // (the parse reports it)
+    // (a word as the planner reads it: in lower case where it isn't quoted)
+    let word = |t: &Token| match t {
+        Token::Word(w) if w.quote_style.is_some() => Some(w.value.clone()),
+        Token::Word(w) => Some(w.value.to_lowercase()),
+        _ => None,
+    };
+    let solid = tokens.solid();
+    let edits = solid.windows(3).filter_map(|w| {
+        let name = word(w[2].token).filter(|n| crate::text::plain(n) && *w[1].token == Token::Period && word(w[0].token).as_deref() == Some("pondra"))?;
+        let (from, to) = (w[0].start, w[2].end);
+        let plain = format!("pondra.{name}");
+        (!sql[from..to].eq_ignore_ascii_case(&plain)).then_some((from, to, plain))
+    });
+    match edits.collect::<Vec<_>>() {
+        edits if edits.is_empty() => Cow::Borrowed(sql),
+        edits => crate::text::spliced(sql, edits).map_or(Cow::Borrowed(sql), Cow::Owned),
+    }
 }
 
 /// The lists `sql` names (`pondra.settings`, …), which are all a query reads of them.
@@ -181,6 +211,26 @@ mod tests {
 
     fn words(_: &Registry) -> Vec<Value> {
         vec![json!({"name": "one", "also": ["a", "b"], "on": true}), json!({"name": "two", "also": [], "on": null}), json!({"name": "three", "also": null, "on": false})]
+    }
+
+    /// A name of the `pondra` schema is found however it is written; a string, a comment and another's name stay.
+    #[test]
+    fn a_quoted_name_of_the_schema_is_written_plain() {
+        for (sql, is) in [
+            (r#"SELECT "t"."name" FROM "pondra"."tables" AS "t""#, r#"SELECT "t"."name" FROM pondra.tables AS "t""#),
+            (r#"SELECT * FROM pondra."tables""#, "SELECT * FROM pondra.tables"),
+            (r#"SELECT * FROM "pondra".Tables"#, "SELECT * FROM pondra.tables"),
+            (r#"SELECT * FROM "crm"."pondra"."runs""#, r#"SELECT * FROM "crm".pondra.runs"#),
+            ("SELECT * FROM Pondra /* its */ . runs", "SELECT * FROM pondra.runs"),
+            ("SELECT * FROM pondra. runs", "SELECT * FROM pondra.runs"),
+            (r#"SELECT * FROM "pondra"."find"('x')"#, "SELECT * FROM pondra.find('x')"),
+        ] {
+            assert_eq!(plainly(sql), is, "{sql}");
+            assert!(matches!(plainly(is), Cow::Borrowed(_)), "{is}");
+        }
+        for sql in [r#"SELECT '"pondra"."tables"'"#, r#"SELECT 1 -- "pondra"."tables""#, r#"SELECT * FROM "Pondra"."tables""#, r#"SELECT * FROM "pondra"."Tables""#, "SELECT * FROM PONDRA.Tables", r#"SELECT "pondra" FROM t"#] {
+            assert_eq!(plainly(sql), sql);
+        }
     }
 
     /// A list's rows become its columns, typed: lists joined, null as NULL.

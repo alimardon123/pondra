@@ -103,3 +103,69 @@ CREATE MATERIALIZED VIEW cv.kept AS SELECT table_name FROM cv.tables
 
 statement ok
 DROP SCHEMA cv CASCADE
+
+# Pondra's own schema, its names quoted as BI tools and ORMs write every name: the same tables, read as they are now
+statement ok
+CREATE SCHEMA qp
+
+statement ok
+CREATE TABLE qp.one (id INT)
+
+query TT
+SELECT "t"."name", "t"."kind" FROM "pondra"."tables" AS "t" WHERE "t"."schema" = 'qp' ORDER BY 1
+----
+one table
+
+statement ok
+CREATE TABLE qp.two (id INT)
+
+query T
+SELECT "t"."name" FROM "pondra"."tables" AS "t" WHERE "t"."schema" = 'qp' ORDER BY 1
+----
+one
+two
+
+query T
+SELECT name FROM pondra."tables" WHERE schema = 'qp' ORDER BY 1 DESC
+----
+two
+one
+
+query I
+SELECT count(*) FROM pondra . tables WHERE "schema" = 'qp'
+----
+2
+
+statement ok
+ALTER TABLE qp.two ALTER COLUMN id SET TAG counted
+
+query T
+SELECT "tag" FROM "pondra"."tags" WHERE "schema" = 'qp' AND "object" = 'two'
+----
+counted
+
+statement ok
+CREATE VIEW qp.tagged AS SELECT "object" FROM "pondra"."tags" WHERE "tag" = 'counted'
+
+query T
+SELECT * FROM qp.tagged
+----
+two
+
+query T
+SELECT '"pondra"."tables"'
+----
+"pondra"."tables"
+
+# (a table that isn't there says so, whatever words its name has)
+statement error 42P01
+SELECT * FROM "pondra"."Tables"
+
+statement error 42P01
+SELECT * FROM column_stats
+
+statement error 42P01
+SELECT * FROM "duplicate key"
+
+statement ok
+DROP SCHEMA qp CASCADE

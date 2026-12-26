@@ -628,7 +628,9 @@ fn by_words(text: &str) -> &'static str {
     let t = text.to_lowercase();
     let has = |w: &str| t.contains(w);
     let first_said = |w: &str| t.split_once(' ').is_some_and(|(_, rest)| rest.starts_with(w)); // (`v is a view…`: what a name is, said first)
+    let no_table = t.split_once("table '").and_then(|(_, rest)| rest.split_once("' not found")).is_some_and(|(name, _)| !name.contains('\''));
     match () {
+        _ if no_table => "42P01", // undefined_table (first: its name may hold any of the words below, as `column_stats` does)
         _ if has("could not serialize") => "40001",                                             // serialization_failure
         _ if has("dimensions, not ") && has("expected ") => "22000",                            // data_exception (pgvector's: a vector of the wrong length, `dimensions`)
         _ if has("cannot insert a non-default value") || has("can only be updated to default") => "428C9", // generated_always
@@ -1072,6 +1074,8 @@ mod tests {
         assert_eq!(of("Source table contains 2 columns but only 3 names given as column alias"), "42P10");
         assert_eq!(of("Source table contains 2 columns but only 1 names given as column alias"), "42P10");
         assert_eq!(of("table 'names given' not found"), "42P01"); // (a name of the user's own is no word for a code)
+        assert_eq!(of("the view's query: table 'lake.public.column_stats' not found"), "42P01");
+        assert_eq!(of("table 'lake.public.duplicate key' not found"), "42P01");
         assert_eq!(of("Invalid regex: unclosed group"), "2201B");
         assert_eq!(of("invalid regular expression: unclosed character class"), "2201B");
         assert_eq!(of("Unsupported date_trunc granularity: 'foo'. Supported values are: microsecond, millisecond, second, minute, hour, day, week, month, quarter, year"), "22023");

@@ -216,6 +216,7 @@ pub async fn table(lake: &Lake, name: &str, scope: &Scope) -> Result<String> {
 pub async fn door_placed(lake: &Lake, input: &str, skip: &HashSet<String>, scope: &Scope) -> Result<(String, Places)> {
     crate::dialect_stmts::hint_refused(input)?; // (MySQL's `/*! … */`: the path prints the text back without it, 11-07 audit M2)
     let sql = &crate::grouping::text(input); // (`doc ->> 'a' = 'x'`, `doc ? 'a'`, `a IS DISTINCT FROM b OR c`: grouped and read as Postgres does)
+    let sql = &crate::lists::plainly(sql); // (`"pondra"."tables"`: `pondra.tables`, as each look for one reads it)
     let places = printed(sql, input, Places::Sent);
     if crate::temp::current().is_none() && (is_use(sql) || set_schema(sql).is_some()) {
         return Err(coded("0A000", crate::set::NO_SESSION)); // (Flight SQL and MCP hold no session: refused by name, at once)
