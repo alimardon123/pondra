@@ -23182,6 +23182,34 @@ def waits():
     checks["a row held FOR UPDATE is waited for whatever its table is (a UNIQUE, no key), by an UPDATE in a transaction and outside one, on the leader and a follower: no update is lost, another row's goes in at once, and lock_timeout is 55P03"] = \
         len(held_rows) == 12 and all(v == ("55P03", "ok", True, "ok", {"ok"}, [40, 101]) for v in held_rows.values())
 
+    # Two that give a UNIQUE one new value: the second waits at its INSERT, is refused there (23505, which a savepoint takes back:
+    # Django's get_or_create in one transaction) once the first commits, and goes in where that rolls back (ADR-174).
+    given = {}
+    def gives(made, door, port, inside, end):
+        t, a, b = f"given_{len(made)}_{door}_{int(inside)}_{end}".lower(), pg(), pg(port)
+        a.execute(f"CREATE TABLE {t} ({made})"); a.execute(f"INSERT INTO {t} (id, u) VALUES (1, 'there')")
+        a.execute("BEGIN"); a.execute(f"INSERT INTO {t} (id, u) VALUES (2, 'new')")
+        if inside:
+            b.execute("BEGIN"); b.execute("SAVEPOINT s")
+        there = code(b, f"INSERT INTO {t} (id, u) VALUES (3, 'there')")
+        if inside:
+            b.execute("ROLLBACK TO s")
+        th, w = in_thread(b, f"INSERT INTO {t} (id, u) VALUES (4, 'new')")
+        time.sleep(0.5)
+        waiting = th.is_alive()
+        a.execute(end)
+        th.join(30)
+        if inside and w.get("code") != "ok":
+            b.execute("ROLLBACK TO s")
+        found = [r[0] for r in b.execute(f"SELECT id FROM {t} WHERE u = 'new'").fetchall()]
+        given[(made, door, inside, end)] = (there, waiting, w.get("code"), found, code(b, "COMMIT") if inside else "ok")
+    ths = [threading.Thread(target=gives, args=(made, door, port, inside, end)) for made in ("id BIGINT PRIMARY KEY, u TEXT UNIQUE", "id BIGINT, u TEXT UNIQUE") for door, port in (("leader", pga), ("follower", pgb))
+           for inside in (False, True) for end in ("COMMIT", "ROLLBACK")]
+    [t.start() for t in ths]; [t.join(60) for t in ths]
+    info["given"] = {" / ".join(map(str, k)): str(v) for k, v in given.items()}
+    checks["a new value of a UNIQUE is waited for, on the leader and a follower, in a transaction and outside one: refused at its statement once the other commits (a savepoint takes it back and reads the row), in where that rolls back; a value that is there is refused at once"] = \
+        len(given) == 16 and all(v == ("23505", True, *(("23505", [2]) if k[3] == "COMMIT" else ("ok", [4])), "ok") for k, v in given.items())
+
     # What a statement reads: READ COMMITTED reads what committed after BEGIN; REPEATABLE READ doesn't.
     c1.execute("BEGIN")
     rc_before = c1.execute("SELECT balance FROM accounts WHERE id = 7").fetchone()[0]

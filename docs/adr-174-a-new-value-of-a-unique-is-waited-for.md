@@ -30,6 +30,9 @@ them, and an `UPDATE` or `MERGE` those it sets. A value a row had already takes 
 
 - A value that a transaction frees (a `DELETE`, or an `UPDATE` that sets another) and hasn't committed is refused to others at once,
   where Postgres waits to see whether it is freed.
+- What a FOREIGN KEY's action writes, and a `COPY` in a transaction, lock no value: `COMMIT` checks them.
+- An `INSERT` locks its rows' keys and then their values, an `INSERT … ON CONFLICT` both at once. Two that give one new key and one new
+  value, one in each form, may each hold what the other waits for: 40P01, and the transaction runs again.
 - `ROLLBACK TO` a savepoint keeps the locks taken since (ADR-067 §3): a value given and taken back is waited for until the transaction ends.
 
 ## Measured
