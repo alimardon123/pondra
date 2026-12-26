@@ -125,7 +125,7 @@ pub const SENT: &str = "#sent";
 /// The current session's temporary tables (name, definition) and views (name, SQL), as Postgres's
 /// catalog lists them (`pg_catalog.rs`).
 pub fn listed() -> (Vec<(String, TableMeta)>, Vec<(String, String)>) {
-    let Some(n) = here() else { return Default::default() };
+    let Some(n) = here().filter(|_| !put_aside()) else { return Default::default() };
     let all = n.at.all.lock().unwrap();
     let Some(x) = all.get(&n.name) else { return Default::default() };
     (x.tables.iter().map(|(n, t)| (n.clone(), t.meta.clone())).collect(), x.views.iter().map(|(n, v)| (n.clone(), v.clone())).collect())
@@ -515,7 +515,7 @@ fn calls(text: &str, f: &str) -> bool {
 }
 
 /// Does `sql` read one of this session's temporary tables or views?
-pub fn mentioned(sql: &str) -> bool { mine(|x| Some(x.tables.keys().chain(x.views.keys()).any(|t| mentions(sql, t)))).unwrap_or(false) }
+pub fn mentioned(sql: &str) -> bool { !put_aside() && mine(|x| Some(x.tables.keys().chain(x.views.keys()).any(|t| mentions(sql, t)))).unwrap_or(false) }
 
 /// Does the query `sql` read one of them (`meant`)? `public.t`, and a column of its name, are none. (A match's tables are in its
 /// text's spec, which the parse doesn't say: there any word is one.)
@@ -558,6 +558,14 @@ pub fn own(stmt: &Stmt) -> bool {
 /// Is `name` one of the current session's own: a temporary table or view, or a table that its request sent?
 pub fn holds(name: &str) -> bool {
     !put_aside() && (mine(|x| Some(x.tables.contains_key(name) || x.views.contains_key(name))).unwrap_or(false) || crate::query::SENT.try_with(|t| t.iter().any(|(n, _)| n == name)).unwrap_or(false))
+}
+
+/// The lake's table or view `name` as a statement of the session's says it: `public.t` where the session has a `t` of its own.
+pub fn beside(name: &str) -> String {
+    match !name.contains('.') && holds(name) {
+        true => format!("{}.{name}", crate::text::PUBLIC),
+        false => name.to_string(),
+    }
 }
 
 /// The one of the session's own that a statement of its reads by the name `r`, if there is one: `t`, for which Postgres looks in

@@ -16,6 +16,7 @@
 //! (`source`), worked out over the whole lake, so what a user sees doesn't depend on what else it may read.
 use crate::store::{table_key, Lake, TableMeta};
 use anyhow::Result;
+use datafusion::catalog::TableProvider;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DFSchema, TableReference};
 use datafusion::config::CatalogOptions;
@@ -40,36 +41,67 @@ const COUNTS: [&str; 3] = ["count", "approx_distinct", "grouping"];
 /// Each output column of `plan`, as SQL made it (before the optimizer: a view read is still its name, one step), with
 /// the columns its values come from. An operator it doesn't know gives each of its columns every input column's.
 pub(crate) async fn origins(ctx: &SessionContext, plan: &LogicalPlan) -> Vec<Sources> {
-    let worked_out = worked_out(ctx, plan).await;
+    let named = Named::of(ctx, plan).await;
     let state = ctx.state();
-    Around { catalog: &state.config().options().catalog, worked_out: &worked_out, outer: None, itself: None }.origins(plan)
+    Around { catalog: &state.config().options().catalog, named: &named, outer: None, itself: None }.origins(plan)
 }
 
-/// The tables `plan` reads that answer a plan of their own, by name: a table with a key, whose rows are worked out from its
-/// files and its tail. DataFusion writes that plan in the query's under the table's name, as it writes a subquery's.
-async fn worked_out(ctx: &SessionContext, plan: &LogicalPlan) -> HashMap<TableReference, LogicalPlan> {
-    let mut named = HashSet::new();
-    let _ = crate::optimize::steps_seen(plan, &mut |p| {
-        if let LogicalPlan::SubqueryAlias(a) = p {
-            named.insert(a.alias.clone());
-        }
-        Ok(TreeNodeRecursion::Continue)
-    });
-    let mut out = HashMap::new();
-    for name in named {
-        if let Some(plan) = ctx.table_provider(name.clone()).await.ok().and_then(|t| Some(t.get_logical_plan()?.into_owned())) {
-            out.insert(name, plan);
-        }
-    }
-    out
+/// What a plan's names are in the session it was planned in.
+#[derive(Default)]
+struct Named {
+    /// The tables it reads that answer a plan of their own, by name: a table with a key, whose rows are worked out from its files
+    /// and its tail. DataFusion writes that plan in the query's under the table's name, as it writes a subquery's.
+    worked_out: HashMap<TableReference, LogicalPlan>,
+    /// The session's own tables and views of a name it reads, which that name alone says first (`temp::meant`). In a view of the
+    /// lake's it says the lake's, so what is read tells which it is.
+    own: HashMap<String, Arc<dyn TableProvider>>,
 }
+
+impl Named {
+    async fn of(ctx: &SessionContext, plan: &LogicalPlan) -> Named {
+        let mut names = HashSet::new();
+        let _ = crate::optimize::steps_seen(plan, &mut |p| {
+            match p {
+                LogicalPlan::SubqueryAlias(a) => names.insert(a.alias.clone()),
+                LogicalPlan::TableScan(s) => names.insert(s.table_name.clone()),
+                _ => false,
+            };
+            Ok(TreeNodeRecursion::Continue)
+        });
+        let mut out = Named::default();
+        for name in names {
+            if let Some(n) = crate::temp::meant(&name) {
+                if let Ok(t) = ctx.table_provider(TableReference::partial(crate::text::TEMP, n)).await {
+                    out.own.insert(n.to_string(), t);
+                }
+            }
+            for name in [Some(name.clone()), theirs(&name)].into_iter().flatten() {
+                if let Some(plan) = ctx.table_provider(name.clone()).await.ok().and_then(|t| Some(t.get_logical_plan()?.into_owned())) {
+                    out.worked_out.insert(name, plan);
+                }
+            }
+        }
+        out
+    }
+
+    /// The session's own that `r` says, if what is read there `is` it.
+    fn own(&self, r: &TableReference, is: impl FnOnce(&Arc<dyn TableProvider>) -> bool) -> bool { crate::temp::meant(r).and_then(|n| self.own.get(n)).is_some_and(is) }
+
+    /// Is `plan` how the table `r`, or the lake's of the name, works its rows out?
+    fn works_out(&self, r: &TableReference, plan: &LogicalPlan) -> bool {
+        [Some(r.clone()), theirs(r)].into_iter().flatten().any(|r| self.worked_out.get(&r).is_some_and(|p| p == plan))
+    }
+}
+
+/// The lake's table or view of a name that is the session's own first.
+fn theirs(r: &TableReference) -> Option<TableReference> { crate::temp::meant(r).map(|n| TableReference::partial(crate::text::PUBLIC, n)) }
 
 /// Where a plan is read: the session's names, the columns of the query around it (a subquery's, or those a LATERAL side
 /// takes from its left), and the recursive query it is a step of.
 #[derive(Clone, Copy)]
 struct Around<'a> {
     catalog: &'a CatalogOptions,
-    worked_out: &'a HashMap<TableReference, LogicalPlan>,
+    named: &'a Named,
     outer: Option<&'a Outer<'a>>,
     itself: Option<&'a Itself<'a>>,
 }
@@ -100,8 +132,13 @@ impl<'a> Around<'a> {
         let mut out = match plan {
             // (a table read as the plan that works its rows out: its own columns, not those of the files under it; a query read
             // as it was, `(SELECT …) AT (…)`, is that query's. A past read's name is one no query writes, and one inside such a
-            // query is in its session alone, not in `worked_out`)
-            LogicalPlan::SubqueryAlias(a) if past(&a.alias).map_or_else(|| self.worked_out.get(&a.alias).is_some_and(|p| *p == *a.input), |p| p.query.is_none()) => local(&a.alias, self.catalog).map_or_else(Vec::new, |name| table(&name, &a.schema)),
+            // query is in its session alone, not in `named`)
+            LogicalPlan::SubqueryAlias(a) if self.named.own(&a.alias, |t| t.get_logical_plan().is_some_and(|p| *p == *a.input)) => match crate::temp::tabled(a.alias.table()) {
+                true => vec![], // (a temporary table is none of the lake's)
+                false => self.origins(&a.input),
+            },
+            LogicalPlan::SubqueryAlias(a) if past(&a.alias).map_or_else(|| self.named.works_out(&a.alias, &a.input), |p| p.query.is_none()) => local(&a.alias, self.catalog).map_or_else(Vec::new, |name| table(&name, &a.schema)),
+            LogicalPlan::TableScan(s) if self.named.own(&s.table_name, |t| datafusion::datasource::source_as_provider(&s.source).is_ok_and(|p| Arc::ptr_eq(&p, t))) => vec![],
             LogicalPlan::TableScan(s) => match (self.step(&s.table_name), local(&s.table_name, self.catalog)) {
                 (Some(rows), _) => (0..width).filter_map(|i| rows.get(s.projection.as_ref().map_or(i, |p| p[i])).cloned()).collect(),
                 (None, Some(name)) => table(&name, &s.projected_schema),
@@ -234,7 +271,7 @@ fn local(r: &TableReference, catalog: &CatalogOptions) -> Option<String> {
         return if then.query.is_some() { None } else { local(&TableReference::from(then.table.as_str()), catalog) };
     }
     let r = r.clone().resolve(&catalog.default_catalog, &catalog.default_schema);
-    let schema = if *r.schema == *crate::text::TEMP_FIRST { crate::text::PUBLIC } else { &r.schema }; // (beside one of the session's own: `temp::first`)
+    let schema = if *r.schema == *crate::text::TEMP_FIRST { crate::text::PUBLIC } else { &r.schema }; // (where the session's own come first: `temp::first`)
     (r.catalog.as_ref() == catalog.default_catalog.as_str() && !crate::ext_names::is(&r.table)).then(|| crate::text::join(schema, &r.table))
 }
 
@@ -249,13 +286,8 @@ fn past(r: &TableReference) -> Option<crate::past_names::Spec> {
 /// lake's (`inherited`).
 pub(crate) async fn of_query(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Vec<(String, Sources)>> {
     let (ctx, df) = crate::ddl::plan_of(lake, sql, scope).await?;
-    let catalog = ctx.state().config().options().catalog.clone();
     let names = df.schema().fields().iter().map(|f| f.name().clone());
-    // (the session's temporary tables are planned over the lake's of their names (`temp::register`), so a column read from
-    // one names a lake table it never read: left out, as a temporary table is none of the lake's. 12-11 audit L8)
-    let temps: Vec<String> = crate::temp::listed().0.into_iter().filter_map(|(n, _)| local(&TableReference::bare(n), &catalog)).collect();
-    let lakes = |s: Sources| s.into_iter().filter(|(o, _)| !temps.contains(o)).collect::<Sources>();
-    Ok(names.zip(origins(&ctx, df.logical_plan()).await.into_iter().map(lakes)).collect())
+    Ok(names.zip(origins(&ctx, df.logical_plan()).await).collect())
 }
 
 /// What a write fills its target's columns from: a query, and the target's columns its own go to, by place (none: the
