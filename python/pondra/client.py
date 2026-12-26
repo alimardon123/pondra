@@ -129,6 +129,9 @@ class Result:
 
     collect = to_arrow
 
+    def __arrow_c_stream__(self, requested_schema=None):
+        return self.to_arrow().__arrow_c_stream__(requested_schema)
+
     def to_pandas(self):
         _installed("pandas", "to_pandas()")
         return _shown(self.to_arrow()).to_pandas()
@@ -590,8 +593,9 @@ class Pondra(Statements):
         return At(self, version=version, timestamp=timestamp, offset=offset)
 
     def from_arrow(self, data, name=None):
-        """Rows of this machine as a frame: a pyarrow, pandas or Polars table (or a list of dicts),
-        sent with each query that reads it (and only there: it runs on the node it reached)."""
+        """Rows of this machine as a frame: a pyarrow, pandas or Polars table, a list of dicts, or what gives an
+        Arrow stream (a DuckDB relation, a reader of batches), sent with each query that reads it (and only
+        there: it runs on the node it reached)."""
         name = name or f"_t{next(_names)}"
         return Frame(self, f"SELECT * FROM {name}", rel=name, sent={name: _arrow(data)})
 
@@ -1516,9 +1520,12 @@ def _attach(name, value, views, sent, params):
 
 
 def _data(v):
-    """pandas, Polars or Arrow data (what SQL may name by its Python name)."""
+    """pandas, Polars or Arrow data, or another library's that gives an Arrow stream (what SQL may name by its Python name; not
+    pyarrow's reader of batches, which is read only once)."""
     kind = type(v).__module__.split(".")[0]
-    return kind in ("pandas", "polars", "pyarrow") and hasattr(v, "__len__") or type(v).__name__ == "LazyFrame"
+    if kind in ("pandas", "polars", "pyarrow"):
+        return hasattr(v, "__len__") or type(v).__name__ == "LazyFrame"
+    return hasattr(type(v), "__arrow_c_stream__")
 
 
 def _arrow(data):
@@ -1531,6 +1538,8 @@ def _arrow(data):
         return data.to_arrow()
     if isinstance(data, (pa.Table, pa.RecordBatch)):
         return data
+    if hasattr(data, "__arrow_c_stream__") and type(data).__module__.split(".")[0] != "pandas":  # (pandas' own stream has its index too)
+        return pa.RecordBatchReader.from_stream(data).read_all()
     return pa.Table.from_pandas(data, preserve_index=False)
 
 

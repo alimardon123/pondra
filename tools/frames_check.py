@@ -764,6 +764,28 @@ def addresses(con):
     return checks
 
 
+def streams(con):
+    """Arrow's PyCapsule interface, both ways: another library takes a frame (or a script's last answer) as Arrow data, and rows come
+    from whatever gives such a stream."""
+    class Theirs:  # (another library's relation)
+        def __arrow_c_stream__(self, requested_schema=None):
+            return pa.table({"id": [4, 5]}).__arrow_c_stream__(requested_schema)
+    con.sql("CREATE TABLE streamed (id BIGINT)")
+    mine, theirs, taken = con.table("streamed").sort("id"), Theirs(), lambda: [r["id"] for r in con.table("streamed").sort("id").rows()]
+    con.append("streamed", pa.RecordBatchReader.from_batches(pa.schema([("id", pa.int64())]), [pa.record_batch({"id": [i]}) for i in (1, 2, 3)]))
+    checks = {
+        "append takes a reader of batches": taken() == [1, 2, 3],
+        "pyarrow and Polars take a frame": pa.table(mine).equals(mine.to_arrow()) and pl.DataFrame(mine)["id"].to_list() == [1, 2, 3],
+        "a script's last answer too": pa.table(con.sql("SELECT 1 AS a; SELECT 2 AS b")).to_pylist() == [{"b": 2}],
+        "from_arrow takes another library's stream": con.from_arrow(theirs).sort("id").rows() == [{"id": 4}, {"id": 5}],
+        "SQL names it, each time it runs": [con.sql("SELECT sum(id) AS n FROM theirs").item() for _ in range(2)] == [9, 9],
+    }
+    con.append("streamed", theirs)
+    checks["append takes it"] = taken() == [1, 2, 3, 4, 5]
+    con.sql("DROP TABLE streamed")
+    return checks
+
+
 def main():
     import frame_verbs  # (tools/frame_verbs.py: both frame files' generated verbs match the spec, or this stops here)
     frame_verbs.check_or_exit()
@@ -817,6 +839,9 @@ def main():
         shown = addresses(con)
         print(json.dumps({"addresses": shown}), flush=True)
         kept.update(shown)
+        given = streams(con)
+        print(json.dumps({"streams": given}), flush=True)
+        kept.update(given)
         if not only:  # (PySpark's own examples, on a node of their own; its ratchet is in spark_golden/baseline.json)
             golden = subprocess.run([sys.executable, os.path.join(HERE, "spark_golden", "check.py"), "--port", str(A.port + 10)])
             kept["pyspark's docstring examples (spark_golden/check.py)"] = golden.returncode == 0

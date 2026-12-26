@@ -1025,6 +1025,11 @@ class Frame:
 
     to_arrow = collect
 
+    def __arrow_c_stream__(self, requested_schema=None):
+        """Arrow's own way to hand rows from one library to another (its PyCapsule interface), so that whatever takes Arrow data takes a
+        frame: `pyarrow.table(frame)`, `polars.DataFrame(frame)`, `duckdb.sql("FROM frame")`, `pandas.DataFrame.from_arrow(frame)`."""
+        return self.collect().__arrow_c_stream__(requested_schema)
+
     def to_pandas(self):
         _installed("pandas", "to_pandas()")
         return _shown(self.collect()).to_pandas()

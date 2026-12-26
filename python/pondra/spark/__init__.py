@@ -742,7 +742,7 @@ class SparkSession:
         """From pandas, Polars or Arrow data, or rows (tuples, dicts, `Row`s) with a schema: column
         names, `"a int, b string"`, or a `StructType`."""
         names, types = _schema(schema)
-        if isinstance(data, collections.abc.Iterator):  # (zip(…), a generator: its rows, as PySpark reads them)
+        if isinstance(data, collections.abc.Iterator) and not hasattr(data, "__arrow_c_stream__"):  # (zip(…), a generator: its rows, as PySpark reads them)
             data = list(data)
         if types and any(_nests(t) for t in types) and isinstance(data, (list, tuple)):  # (structs, maps, lists of them: typed in Arrow)
             return DataFrame(self, _nested_frame(self.con, data, names, types))
@@ -2290,6 +2290,9 @@ class DataFrame:
     def toArrow(self):
         self._gather()
         return _client._shown(self._shown().collect())  # (Spark has no type for an address: its text)
+
+    def __arrow_c_stream__(self, requested_schema=None):  # (another library takes it as Arrow data: `polars.DataFrame(df)`)
+        return self.toArrow().__arrow_c_stream__(requested_schema)
 
     def _shown(self):
         """The frame as its rows leave it: in a session zone that isn't UTC, each TIMESTAMP column as its wall-clock time
