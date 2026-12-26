@@ -61,7 +61,7 @@ const as = {
   adds: given((v) => Object.entries(v).map(([n, t]) => `${quote(n)} ${t}`)),
   columns: given((v) => as.adds(v).join(", ")),
   types: given((v) => Object.entries(v).map(([n, t]) => `${quote(n)} TYPE ${t}`)),
-  defaults: given((v) => Object.entries(v).map(([n, d]) => `${quote(n)} SET DEFAULT ${valued(d)}`)),
+  defaults: given((v) => Object.entries(v).map(([n, d]) => `${quote(n)} SET DEFAULT ${typeof d === "string" ? d : valued(d)}`)),
   /** Where a column goes: `{ city: "first" }`, `{ city: "after id" }`. A statement moves one. */
   moves: given((v) => {
     if (Object.keys(v).length !== 1) throw new TypeError("move_column: one column a call");

@@ -651,7 +651,7 @@ export class Pondra extends Statements {
    * a materialized one with `{ replace: true }`; `{ if_not_exists: true }`: one that is there stays as it is.
    * Resolves to the node's answer for the CREATE (`{ view: name }`), and a refusal rejects here, naming what
    * the node refused (a table the query names that isn't there, say). Read the view with `db.table(name)`. */
-  async view(name, query, { materialized, temporary = false, replace, if_not_exists, ...options } = {}) {
+  async view(name, query, { materialized, temporary = false, replace, ifNotExists, if_not_exists = ifNotExists, ...options } = {}) {
     const opts = Object.entries(options);
     if (materialized === undefined && opts.length) { // (up to 0.22, view() made every view a materialized one)
       console.warn("view(…) with a materialized view's options: pass { materialized: true } (a view is a stored query unless asked)");

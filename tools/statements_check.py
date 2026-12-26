@@ -40,7 +40,7 @@ CASES = [
          sql="""ALTER TABLE "order" ADD COLUMN "c" INT, ADD COLUMN "d" TEXT, DROP COLUMN "b", RENAME COLUMN "a" TO "id", SET (retention = '3 days')"""),
     call("alter_table", "order", alter_type={"c": "BIGINT"}, sql='ALTER TABLE "order" ALTER COLUMN "c" TYPE BIGINT'),
     call("alter_table", "order", set_default={"d": "'it''s'", "c": "1 + 2"}, set_not_null="id", add_constraint={"c_up": "CHECK (c >= 0)"},
-         sql="""ALTER TABLE "order" ALTER COLUMN "d" SET DEFAULT ('it''s'), ALTER COLUMN "c" SET DEFAULT (1 + 2), ALTER COLUMN "id" SET NOT NULL, ADD CONSTRAINT "c_up" CHECK (c >= 0)"""),
+         sql="""ALTER TABLE "order" ALTER COLUMN "d" SET DEFAULT 'it''s', ALTER COLUMN "c" SET DEFAULT 1 + 2, ALTER COLUMN "id" SET NOT NULL, ADD CONSTRAINT "c_up" CHECK (c >= 0)"""),
     call("alter_table", "order", rename_constraint={"c_up": "c_ok"}, sql='ALTER TABLE "order" RENAME CONSTRAINT "c_up" TO "c_ok"'),
     call("alter_table", "order", validate_constraint="c_ok", sql='ALTER TABLE "order" VALIDATE CONSTRAINT "c_ok"'),
     call("alter_table", "order", drop_default=["c", "d"], drop_not_null="id", drop_constraint="c_ok",
@@ -177,6 +177,10 @@ for (const [name, args] of JSON.parse(readFileSync(0, "utf8"))) {
   try { await db[name](...args); out.push([said, null]); } catch (e) { out.push([null, e.message]); }
 }
 const { col, lit } = await import(new URL("./frame.js", process.argv[1]));
+for (const given of [{ ifNotExists: true }, { if_not_exists: true }]) {
+  await db.view("v", db.table("w"), given);
+  if (!said.startsWith("CREATE VIEW IF NOT EXISTS v AS ")) throw new Error(`view(${JSON.stringify(given)}): ${said}`);
+}
 const w = db.table("w"), news = db.table("news");
 for (const write of JSON.parse(process.argv[2])) {
   try { await new Function("w", "news", "col", "lit", `return ${write}`)(w, news, col, lit); out.push([said, null]); } catch (e) { out.push([null, e.message]); }

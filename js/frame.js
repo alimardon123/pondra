@@ -990,7 +990,7 @@ export class Frame {
    * a materialized one is replaced with `replace: true` only. `if_not_exists: true`: one that is there stays as it is.
    * Resolves to the node's answer for the CREATE; a refusal rejects here, naming what the node refused.
    * Read the view with `db.table(name)`: a frame is a query, and awaiting one reads its rows. */
-  async toView(name, { temporary = false, materialized = false, replace = null, if_not_exists = false, ...options } = {}) {
+  async toView(name, { temporary = false, materialized = false, replace = null, ifNotExists = false, if_not_exists = ifNotExists, ...options } = {}) {
     if (if_not_exists && replace) throw new Error("if_not_exists and replace: one or the other");
     if (temporary && materialized) throw new Error("temporary and materialized: a temporary view is this connection's alone, and the lake keeps a materialized one");
     const opts = Object.entries(options);
