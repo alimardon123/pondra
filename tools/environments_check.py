@@ -33,14 +33,27 @@ sys.path.insert(0, HERE)
 from upgrade_check import Node, Failed, NODES, OWNER, TOKEN, stop_all, gone  # (a node started and stopped as a scheduler would)
 
 
+def bucket_of(lake):
+    """The S3 client of the environment's endpoint, with a lake's bucket and its prefix there."""
+    import boto3
+    return boto3.client("s3", endpoint_url=os.environ.get("AWS_ENDPOINT_URL") or os.environ.get("AWS_ENDPOINT")), *lake[len("s3://"):].split("/", 1)
+
+
 def keys(lake):
     """Every object of a lake: a folder's files, or a bucket's keys under its prefix."""
     if not lake.startswith("s3://"):
         return sorted(glob.glob(os.path.join(lake, "**", "*"), recursive=True))
-    import boto3
-    bucket, prefix = lake[len("s3://"):].split("/", 1)
-    s3 = boto3.client("s3", endpoint_url=os.environ.get("AWS_ENDPOINT_URL") or os.environ.get("AWS_ENDPOINT"))
+    s3, bucket, prefix = bucket_of(lake)
     return sorted(o["Key"] for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix + "/") for o in page.get("Contents", []))
+
+
+def bodies(lake):
+    """Every object of a lake with its bytes, as they are stored."""
+    if not lake.startswith("s3://"):
+        yield from ((k, open(k, "rb").read()) for k in keys(lake) if os.path.isfile(k))
+        return
+    s3, bucket, _ = bucket_of(lake)
+    yield from ((k, s3.get_object(Bucket=bucket, Key=k)["Body"].read()) for k in keys(lake))
 
 
 def parquet(lake):
@@ -52,10 +65,7 @@ def marked(folder, mark):
     parquet files are zstd-compressed, so a plain search finds none of them)."""
     import zstandard
     magic, found = b"\x28\xb5\x2f\xfd", []
-    for k in keys(folder):
-        if not os.path.isfile(k):
-            continue
-        data = open(k, "rb").read()
+    for k, data in bodies(folder):
         texts, i = [data], data.find(magic)
         while i >= 0:
             try:
@@ -661,9 +671,12 @@ def across_check(bin, work, port):
             made_dana == 200 and owner_dana == [("dana",)] and dropped_dana == 200
         dev.q("CREATE DATABASE ali CLONE prod")
         cloned_at = time.time()
+        # (dev_server may clone one schema, so ali takes no log of prod's, which has every schema's rows: the rows not yet in files, if prod's
+        # node hasn't folded them by now, come as one file of ali's own for each table)
+        of_prod, own = ({k.split("/data/")[1] for k in parquet(l)} for l in (prod_lake, ali_lake))
         checks["CREATE DATABASE ali CLONE prod on dev keeps its folder in acme-dev and copies no file of prod's"] = \
-            len(keys(ali_lake)) > 0 and not keys("s3://acme-prod/ali") and not {os.path.basename(f) for f in parquet(ali_lake)} & {os.path.basename(f) for f in files_before} \
-            and len(parquet(ali_lake)) <= 3 or parquet(ali_lake)  # (dev_server may not read hr: the rows not yet in files are folded into ali's own, the log never copied)
+            len(keys(ali_lake)) > 0 and not keys("s3://acme-prod/ali") and not own & of_prod \
+            and sorted(k.split("/")[0] for k in own) in ([], ["sales.k"], ["sales.orders"], ["sales.k", "sales.orders"])
         ali_bases = bases(ali_lake)
         checks["ali's key to its pin in prod is kept sealed by dev's master key: no pb_ in its objects, and its catalog shows it sealed"] = \
             not any(re.search(rb"pb_[\w-]{43}", o) for o in objects(ali_lake)) and '"sealed"' in ali_bases and "pb_" not in ali_bases  # (a key, not three bytes a packed object has by chance)
