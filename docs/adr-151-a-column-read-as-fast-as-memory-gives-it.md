@@ -37,7 +37,12 @@ Four cores, each loop alone over a column of 24 million rows a core, nanoseconds
 
 | | before | with it |
 |---|---:|---:|
-| a range over two bytes a value | BEFORE | AFTER |
+| a range, over one byte a value | 0.23 | 0.05 |
+| over two | 0.32 | 0.15 |
+| over four | 0.65 | 0.31 |
+| a join's keys, over one byte a value | 0.83 | 0.28 |
+| over two | 0.86 | 0.28 |
+| over four | 1.12 | 0.34 |
 
 TPC-H at SF1 held in memory, each program in turns with the one before it, 31 rounds, the same answers: the geometric mean of the
 22 ratios is 0.962 (q17 0.86, q19 0.91, q7 0.92, q3 and q8 0.93; the slowest q1 and q22, 1.02, which look no keys up: noise).
