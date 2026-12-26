@@ -29,6 +29,27 @@ is on its way.
 The rows of the first run don't go through the second's sort: it lets go of a row that ties with its bound, as one of those it has met holds that place, and the first run's last row is
 that tie. So a sort of its own takes both.
 
+## What it gives
+
+A million rows of eight columns in one file, nearly in the order of `ts`, read from files on 4 cores (`l1-wip/scripts/top/bp.py`), ms and CPU-ms:
+
+| | before | now |
+|---|---:|---:|
+| `ORDER BY ts DESC LIMIT 10` | 167, 170 | 14, 10 |
+| the oldest ten | 32, 30 | 8, 0 |
+| `LIMIT 1000` | 234, 240 | 17, 20 |
+| `WHERE level = 'error'` (1 row of 50) | 38, 40 | 9, 10 |
+| `WHERE v < 1000` (1 row of 1,000) | 34, 30 | 8, 10 |
+| three of the columns | 92, 90 | 7, 10 |
+| `ORDER BY ts DESC, id` | 169, 170 | 15, 10 |
+| by a column in no order (read as before) | 34, 40 | 34, 40 |
+| `LIMIT 100000` (read as before) | 287, 290 | 290, 290 |
+
+The same in eight files of 125,000 rows. A table of 2 million rows with a primary key and changes in its log: 9 to 13 ms, with a WHERE too, 42,000 to 49,000 rows read.
+
+TPC-H at scale 1: 1.009 of the time before from files, 0.981 in memory; its query 19, which has no top N, read 1.075 in nine rounds and 0.992 in sixty of its own. TPC-DS's 99 queries from
+files: 0.989, the CPU 0.983. The same answers.
+
 ## Rejected
 
 - **Files cut into row groups of 100,000 rows.** Every scan would pay for it: more, smaller dictionaries and more requests. The pages were there.
