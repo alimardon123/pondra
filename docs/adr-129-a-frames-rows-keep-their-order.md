@@ -14,10 +14,11 @@ table has none worth keeping. A table sent with its statement has one: its calle
 1. **A query that only filters and computes over one table sent with it gives its rows in the table's order.** Projections, filters, LIMIT and OFFSET, `unnest`,
    and derived tables and views of those. `LIMIT 5` gives the first five.
 2. **It is planned with one partition.** The engine then adds no exchange, so the order, the LIMIT and the OFFSET are right by themselves, rather than each
-   shuffle being found and undone (`slices::keep_order`). It is asked of the optimized plan and only where the request carries tables: no other query pays for it.
+   shuffle being found and undone (`slices::keep_order`). It is asked of the optimized plan, and only where the request carries tables: no other query
+   pays for it.
 3. **Its steps run over slices of the table, about 16 a core, whose rows are handed on in their order** (`SlicesExec`). The next free core takes the next
-   slice, so no core waits where the work lies in one part of the table; two slices a core run ahead, their rows counted as the query's
-   memory. A small table is one slice, and stays in one partition.
+   slice, so none waits where the work lies in one part of the table. As many run at once as the query has cores; the rows of up to four slices a core
+   may wait behind one that takes longer, counted as the query's memory. A small table is one slice, and stays in one partition.
 
 ## Rejected
 
@@ -27,7 +28,19 @@ table has none worth keeping. A table sent with its statement has one: its calle
 
 ## Measured
 
-MEASURED
+A table of 1.5 million rows (a number, a double, a text) asked in Python in process, on four cores, medians of 16, milliseconds:
+
+| | dealt out, in any order | in order |
+|---|---|---|
+| `SELECT x, y * 2`, one batch | 14.2 | 13.0 |
+| `SELECT x, y WHERE y > 0.5`, one batch | 11.8 | 10.8 |
+| a regular expression, one batch | 140 to 161 | 120 |
+| the same, 20 batches | 120 to 131 | 119 to 126 |
+| the same over the last tenth of the rows, 20 batches | 44 | 21 |
+| the same in every fifth slice, one batch | 51 | 44 |
+
+With eight slices running at once on the four cores the regular expression took 134 to 140 ms, and where every fifth slice had the work 65 ms, as finished
+slices held the places of those not begun: hence the two bounds, on what runs and on what waits.
 
 ## Not covered
 

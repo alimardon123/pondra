@@ -31,6 +31,7 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Exe
 use futures::{StreamExt, TryStreamExt};
 use std::fmt;
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 
 extensions_options! {
     /// How many cores a sent table's query runs its slices on (`keep_order` sets it, `BySlices` reads it).
@@ -204,8 +205,9 @@ fn slices_of(batches: &[RecordBatch], rows: usize, len: usize) -> Vec<Vec<Record
     slices
 }
 
-/// The slices of a sent table's steps, one partition a slice: each runs in a task of its own, and their rows are handed on in
-/// order, cut by `cut`. Two slices a core run ahead of the one being handed on, so a slow slice doesn't stop the rest.
+/// The slices of a sent table's steps, one partition a slice: each runs in a task of its own, `at_once` of them at a time, and
+/// their rows are handed on in order, cut by `cut`. Those of four slices a core may be done and wait while one before them runs
+/// on, so a slow slice leaves no core idle.
 #[derive(Debug)]
 pub struct SlicesExec {
     input: Arc<dyn ExecutionPlan>,
@@ -257,12 +259,13 @@ impl ExecutionPlan for SlicesExec {
             return internal_err!("SlicesExec has one partition, not {partition}");
         }
         let (input, slices) = (self.input.clone(), self.input.output_partitioning().partition_count());
-        // (each slice is spawned as the window pulls it, so `buffered` starts no slice beyond its two per core)
+        let cores = Arc::new(Semaphore::new(self.at_once));
+        // (each slice is spawned as `buffered` pulls it: a LIMIT that is met starts no more)
         let kept = futures::stream::iter(0..slices).map(move |i| {
-            let slice = SpawnedTask::spawn(keep(input.clone(), i, task.clone()));
+            let slice = SpawnedTask::spawn(keep(input.clone(), i, task.clone(), cores.clone()));
             async move { slice.join_unwind().await.map_err(|e| DataFusionError::ExecutionJoin(Box::new(e))).and_then(|kept| kept) }
         });
-        let rows = kept.buffered(2 * self.at_once).map_ok(|(batches, reserved)| {
+        let rows = kept.buffered(4 * self.at_once).map_ok(|(batches, reserved)| {
             futures::stream::iter(batches.into_iter().map(move |b| {
                 reserved.shrink(crate::answer::size(&b)); // (a batch handed on is no longer kept)
                 Ok(b)
@@ -273,9 +276,10 @@ impl ExecutionPlan for SlicesExec {
     }
 }
 
-/// Slice `i` of `input`, run in this task. Its batches are counted against the pool as they come, and the count goes on with
-/// them, so the rows kept in order are the pool's until they are handed on.
-async fn keep(input: Arc<dyn ExecutionPlan>, i: usize, task: Arc<TaskContext>) -> Result<(Vec<RecordBatch>, MemoryReservation)> {
+/// Slice `i` of `input`, run in this task once one of the query's `cores` is free. Its batches are counted against the pool as they
+/// come, and the count goes on with them, so the rows kept in order are the pool's until they are handed on.
+async fn keep(input: Arc<dyn ExecutionPlan>, i: usize, task: Arc<TaskContext>, cores: Arc<Semaphore>) -> Result<(Vec<RecordBatch>, MemoryReservation)> {
+    let _core = cores.acquire().await;
     let reserved = MemoryConsumer::new("rows kept in order").register(task.memory_pool());
     let mut stream = input.execute(i, task)?;
     let mut batches = vec![];
