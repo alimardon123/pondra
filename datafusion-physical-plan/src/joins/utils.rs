@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! Join related functionality used both on logical and physical plans
 
@@ -2144,18 +2145,22 @@ pub fn update_hash(
     // Unmatchable NULL-key rows are filtered out below.
     let valid_keys = matchable_join_keys(&keys_values, null_equality);
 
-    // Updating JoinHashMap from hash values iterator
+    // Updating JoinHashMap from hash values
+    if fifo_hashmap {
+        assert_eq!(
+            deleted_offset, 0,
+            "nothing leaves a map filled from the last row"
+        );
+        hash_map.update_from_last(hash_values, valid_keys.as_ref(), offset);
+        return Ok(());
+    }
     let hash_values_iter = hash_values
         .iter()
         .enumerate()
         .filter(|(i, _)| valid_keys.as_ref().is_none_or(|nulls| nulls.is_valid(*i)))
         .map(|(i, val)| (i + offset, val));
 
-    if fifo_hashmap {
-        hash_map.update_from_iter(Box::new(hash_values_iter.rev()), deleted_offset);
-    } else {
-        hash_map.update_from_iter(Box::new(hash_values_iter), deleted_offset);
-    }
+    hash_map.update_from_iter(Box::new(hash_values_iter), deleted_offset);
 
     Ok(())
 }
