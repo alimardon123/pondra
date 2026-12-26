@@ -1779,7 +1779,7 @@ mod tests {
     }
 
     /// A statement of several DDLs, sent again with its job, is done once, whether what it dropped is still gone or was made
-    /// again. `DROP TABLE a, b` is one commit (`txn::kept_whole`), under the job's one mark. `DROP VIEW v, w` can't be kept until a
+    /// again. `DROP TABLE a, b` is one commit (`txn::kept_whole`), under the job's one mark. `DROP MATERIALIZED VIEW v, w` can't be kept until a
     /// commit, so each of its DDLs leaves its own mark, and neither answers the other; so do an ALTER's actions where one of them
     /// can't. A statement whose client named no job leaves none.
     #[tokio::test]
@@ -1787,11 +1787,11 @@ mod tests {
         async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
-            let made = ["CREATE TABLE a (id BIGINT)", "CREATE TABLE b (id BIGINT)", "CREATE VIEW v AS SELECT 1 AS id", "CREATE VIEW w AS SELECT 2 AS id"];
-            for sql in made {
+            let made = ["CREATE TABLE a (id BIGINT)", "CREATE TABLE b (id BIGINT)", "CREATE MATERIALIZED VIEW v AS SELECT id FROM src", "CREATE MATERIALIZED VIEW w AS SELECT id FROM src"];
+            for sql in ["CREATE TABLE src (id BIGINT)"].iter().chain(&made) {
                 run_sql(&app, &node, sql).await.unwrap();
             }
-            for (sql, job) in [("DROP TABLE a, b", "j-drop"), ("DROP VIEW v, w", "j-views")] {
+            for (sql, job) in [("DROP TABLE a, b", "j-drop"), ("DROP MATERIALIZED VIEW v, w", "j-views")] {
                 crate::write::on_node(&app, crate::write::parse(sql).unwrap(), Some(job.into()), &node).await.unwrap();
             }
             for gone in ["a", "b", "v", "w"] {
@@ -1799,7 +1799,7 @@ mod tests {
             }
             // (sent again at once, and late: made again by another client meanwhile, they are left there)
             let again = async || {
-                for (sql, job) in [("DROP TABLE a, b", "j-drop"), ("DROP VIEW v, w", "j-views")] {
+                for (sql, job) in [("DROP TABLE a, b", "j-drop"), ("DROP MATERIALIZED VIEW v, w", "j-views")] {
                     let out = crate::write::on_node(&app, crate::write::parse(sql).unwrap(), Some(job.into()), &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
                     assert_eq!(out["duplicate"], true, "{sql}: {out}");
                 }
@@ -21131,7 +21131,7 @@ mod tests {
             run("INSERT INTO par VALUES (1, 7)").await.unwrap();
             run("INSERT INTO kid VALUES (1, NULL)").await.unwrap();
             let s = "ao-1";
-            for sql in ["BEGIN", "ALTER TABLE kid ADD COLUMN x BIGINT", "ALTER TABLE par ADD UNIQUE (code)", "ALTER TABLE kid ADD FOREIGN KEY (x) REFERENCES par (code)", "CREATE VIEW v AS SELECT code FROM par", "COMMIT"] {
+            for sql in ["BEGIN", "ALTER TABLE kid ADD COLUMN x BIGINT", "ALTER TABLE par ADD UNIQUE (code)", "ALTER TABLE kid ADD FOREIGN KEY (x) REFERENCES par (code)", "CREATE SEQUENCE v", "COMMIT"] {
                 in_session(&app, s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
             refused(run("INSERT INTO kid VALUES (2, 1, 8)").await, "23503");
@@ -21139,7 +21139,7 @@ mod tests {
             for sql in ["BEGIN", "ALTER TABLE par ADD COLUMN note TEXT", "UPDATE kid SET c = 0 WHERE c IS NULL", "ALTER TABLE kid ALTER COLUMN c SET NOT NULL"] {
                 in_session(&app, s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
-            refused(in_session(&app, s, "CREATE VIEW w AS SELECT c FROM kid").await, "0A000");
+            refused(in_session(&app, s, "CREATE SEQUENCE w").await, "0A000");
             in_session(&app, s, "ROLLBACK").await.unwrap();
             let m: crate::store::TableMeta = app.lake.cat.get(&crate::store::table_key("par")).await.unwrap().unwrap();
             assert!(m.stored("note").is_none(), "nothing of the transaction ran");
@@ -21216,12 +21216,12 @@ mod tests {
             for sql in ["BEGIN", "CREATE TABLE a (x BIGINT)", "SAVEPOINT s", "ALTER TABLE a RENAME TO b"] {
                 in_session(&app, s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
-            refused(in_session(&app, s, "CREATE VIEW v AS SELECT 1 AS x").await, "0A000");
+            refused(in_session(&app, s, "CREATE SEQUENCE v").await, "0A000");
             in_session(&app, s, "ROLLBACK TO s").await.unwrap();
-            in_session(&app, s, "CREATE VIEW v AS SELECT 1 AS x").await.unwrap(); // (the table is what the savepoint has it as)
+            in_session(&app, s, "CREATE SEQUENCE v").await.unwrap(); // (the table is what the savepoint has it as)
             in_session(&app, s, "COMMIT").await.unwrap();
-            let tables = "SELECT string_agg(table_name, ' ' ORDER BY table_name) FROM information_schema.tables WHERE table_name IN ('a', 'b', 'v')";
-            assert_eq!(run_sql(&app, &node, tables).await.unwrap(), "a v");
+            let tables = "SELECT string_agg(table_name, ' ' ORDER BY table_name) FROM information_schema.tables WHERE table_name IN ('a', 'b')";
+            assert_eq!(run_sql(&app, &node, tables).await.unwrap(), "a");
             marks.abort();
         }
         .await
