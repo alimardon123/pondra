@@ -5095,6 +5095,8 @@ mod tests {
         let known = DataFile { split_offsets: vec![4, 34 * mb, 68 * mb, 102 * mb], ..lineitem(0) };
         let ranges: Vec<(u64, u64)> = cut(known, 3, 10 * mb, true).iter().map(|s| s.range.expect("a range")).collect();
         assert_eq!(ranges, [(0, 34 * mb), (34 * mb, 68 * mb), (68 * mb, 102 * mb), (102 * mb, 123 * mb)], "at the starts it lists");
+        let small = DataFile { bytes: 700 << 10, rows: 1_900_000, split_offsets: (0..16).map(|g| 4 + g * (40 << 10)).collect(), ..Default::default() };
+        assert!(cut(small, 3, mb, true).iter().all(|s| s.range.is_none()), "a small file whole, though it lists them: its member's cores share it (`morsels`)");
     }
 
     #[test]
