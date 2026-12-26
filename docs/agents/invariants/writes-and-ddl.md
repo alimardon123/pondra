@@ -233,7 +233,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    caller's session, so its rows are worked out where they are answered and land in one commit. Its
    job names that commit (`Commit.job`), never the transaction's id, which owns its locks. Everything
    that refuses is checked before the write: the table, the items (42703), and SELECT on the table
-   (42501). A job sent again is refused 55000, never answered with no rows. `harness.py returning`:
+   (42501). The columns of a table beside (an UPDATE's FROM, a DELETE's and a MERGE's USING) are read by the change's own join
+   (`returning::beside`) and given to its rows by their `_row_id`, a MERGE's new rows' by their order: a check that left one out
+   refuses them (0A000) rather than give a row another's. A job sent again is refused 55000, never answered with no rows.
+   `tests/forms/merge_returning.slt`, `harness.py returning`:
    "a job's INSERT … RETURNING into a UNIQUE table and a keyed one, sent again: refused 55000, not
    23505" (55P03 with the job as the transaction's id), "a user granted INSERT but not SELECT…".
 420. **A `CREATE TABLE … AS SELECT` that fails leaves no table** (`write::run_listed`, `Undo`; `create_as`, which `pondra sql` takes through the inbox too). Its table

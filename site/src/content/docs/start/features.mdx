@@ -821,7 +821,7 @@ SELECT * FROM accounts ORDER BY id;
 
 ### Rows a write gives back
 
-`INSERT`, `UPDATE` and `DELETE` take `RETURNING`, which answers with the rows they wrote or took out, at every door. [SQL statements](/pondra/sql/statements/#returning)
+`INSERT`, `UPDATE`, `DELETE` and `MERGE` take `RETURNING`, which answers with the rows they wrote or took out, at every door. [SQL statements](/pondra/sql/statements/#returning)
 
 ```sql
 UPDATE accounts SET balance = balance + 1 WHERE id = 3 RETURNING id, balance;
