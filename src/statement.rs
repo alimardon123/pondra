@@ -924,7 +924,7 @@ async fn read_point(lake: &crate::store::Lake, table: &str) -> Result<Option<u64
 
 /// A key lookup sent as SQL (`serve::Point`), answered ahead of the front, a plan and a script: its parameters bound from
 /// the request (a prepared point plan, worked out once for its text whatever values it is sent with), audited as sent.
-/// Only where nothing the front writes in could change what it reads, and its door takes JSON or the Postgres door's rows (`takes_point`): no search path of the
+/// Only where nothing the front writes in could change what it reads, for a door's answer (`takes_point`): no search path of the
 /// session's (`path.rs`) unless its door placed the text's names by it, or found none, already (`How::placed`: the Postgres door's, Q4), no temporary table, no client's tables or frames, no transaction (in one: `point_in_txn`, inside the transaction's guard). A text the front makes a lookup still is one, after it (`query`). L2's numbers, 12-02: a lookup sent with
 /// its key as a parameter took the script's path (2.9 ms to 5.6 at p50, 16 while writes landed), one sent as a literal
 /// the front's (3.4 ms where `/lookup` took 2.9).
@@ -936,24 +936,21 @@ async fn point_first(app: &App, req: &Request, who: &Who, takes: Takes<'_>, plac
     let Some(l) = lookup(&app.lake, sent, &req.params, &who.scope).await? else { return Ok(None) };
     crate::query::mark("a key lookup");
     let Some(row) = audit::statement(app, who.by.as_ref(), sent, l.rows(&app.lake)).await? else { return Ok(None) };
-    Ok(Some(pointed(app, takes, row, "a key lookup")?))
-}
-
-/// A key lookup's row as `takes` takes an answer (phase 0): written as JSON, or for the Postgres door (`KeptRows`) the
-/// row, which the door types as it types any query's (`pg_types::typed`, by the statement's columns).
-fn point_answer(takes: Takes<'_>, row: RecordBatch) -> Result<crate::answer::Answer> {
-    Ok(match takes {
-        Takes::KeptRows => crate::answer::Answer::rows(vec![row]),
-        _ => crate::answer::Answer::written(Some("json"), empty(), crate::answer::json([&row])?.into()),
-    })
+    Ok(Some(pointed(app, &crate::front::Expanded::of_text(sent.to_string()), &who.scope, takes, row, "a key lookup").await?))
 }
 
 /// A key lookup's row, answered (phase 0): noted as the plan chosen (`why`), counted as the foreground the pacer watches
-/// (`pace::slice`), as `takes` takes it (`point_answer`). `point_first`, `point_in_txn` and `query` answer one so.
-fn pointed(app: &App, takes: Takes<'_>, row: RecordBatch, why: &'static str) -> Result<crate::answer::Answer> {
+/// (`pace::slice`), as `takes` takes a query's answer (`written`; the Postgres door's, `KeptRows`, as rows, which it types itself),
+/// its columns' types marked where the header names them. `front`: its statement. `point_first`, `point_in_txn` and `query` answer
+/// one so.
+async fn pointed(app: &App, front: &crate::front::Expanded, scope: &crate::rights::Scope, takes: Takes<'_>, row: RecordBatch, why: &'static str) -> Result<crate::answer::Answer> {
     crate::chosen::note(|| why.into());
     crate::metrics::add(&app.lake.node.metrics.begun, 1);
-    point_answer(takes, row)
+    let rows = match takes.names_types() {
+        true => Box::pin(stamp(app, front, scope, vec![row])).await, // (boxed, so a lookup's future stays small)
+        false => vec![row],
+    };
+    Ok(written(rows, takes, &app.lake, scope)?.1)
 }
 
 /// Might `sent` be a key lookup in a transaction (`point_in_txn`)? Its words only, before any future is made: a SELECT
@@ -975,7 +972,7 @@ async fn point_in_txn(app: &App, sent: &str, params: &HashMap<String, serde_json
     // each of the guard's layers holds the future it takes: inline, it made `one_statement`'s future 14 KB, not 7)
     let read = routines::guarded(app, who.by.as_ref(), who.scope.shows_code(), sent, Box::pin(async {
         match l.rows(&app.lake).await? {
-            Some(row) => Ok(Some(pointed(app, takes, row, "a key lookup")?)),
+            Some(row) => Ok(Some(pointed(app, &crate::front::Expanded::of_text(sent.to_string()), &who.scope, takes, row, "a key lookup").await?)),
             // (its row changed since the snapshot: planned as the plain path plans it; boxed, as rare and large)
             None => Box::pin(async {
                 let sent = &routines::bind_given(sent, params)?;
@@ -1306,7 +1303,7 @@ async fn query_bound(app: &App, front: &crate::front::Expanded, params: &crate::
     if takes.takes_point() && !crate::temp::mentioned(one) {
         if let Some(l) = lookup(&app.lake, one, &HashMap::new(), scope).await? {
             if let Some(row) = l.rows(&app.lake).await? {
-                return Ok(Some(pointed(app, takes, row, "a key lookup, as the front wrote it")?)); // a key lookup: no planning (phase 0)
+                return Ok(Some(pointed(app, front, scope, takes, row, "a key lookup, as the front wrote it").await?)); // a key lookup: no planning (phase 0)
             }
         }
     }
@@ -2098,7 +2095,9 @@ pub(crate) async fn shared_json(app: &App, sql: &str, scope: &crate::rights::Sco
 /// is set lower, so it goes in pieces? (Written whole it would only wait for its last byte before its first: a 6 MB answer
 /// over Flight took 17% longer.)
 pub(crate) fn big(batches: &[RecordBatch]) -> bool {
-    crate::query::answer_bytes(batches) > crate::app::Results::BIGGEST.min(crate::query::stream_bytes())
+    let most = crate::app::Results::BIGGEST.min(crate::query::stream_bytes());
+    // (a few rows cut from a large block hold on to all of it, and are few still: a key lookup's one row)
+    crate::query::answer_bytes(batches) > most && batches.iter().map(crate::answer::size).sum::<usize>() > most
 }
 
 #[cfg(test)]
