@@ -1,0 +1,266 @@
+# Conditions that a table's files prove for every row of theirs, and counts, mins and maxes that they tell, which aren't read
+# (src/proven.rs): each answer is Postgres 16's, as rows come and go, beside rows no file holds yet, after an UPDATE and a DELETE,
+# and with columns added since. A NULL, a NaN and a file with deleted rows prove nothing.
+
+statement ok
+CREATE TABLE ev (id INT, day DATE, at TIMESTAMP, kind TEXT, v DOUBLE PRECISION, gaps INT, price DECIMAL(10,2), ok BOOLEAN)
+
+statement ok
+INSERT INTO ev SELECT i, DATE '2024-01-01' + (i / 100)::int, TIMESTAMP '2024-01-01' + INTERVAL '1 hour' * i, 'k' || (i / 250), CASE WHEN i = 7 THEN 'NaN'::float8 ELSE i / 10.0 END, CASE WHEN i % 50 = 0 THEN NULL ELSE i END, i / 4.0, true FROM generate_series(1, 1000) g(i)
+
+statement ok
+CHECKPOINT
+
+query IIIT
+SELECT count(*), min(id), max(id), max(at) FROM ev WHERE id > 0
+----
+1000 1 1000 2024-02-11T16:00:00
+
+query II
+SELECT count(*), sum(id) FROM ev WHERE id >= 1 AND id <= 1000 AND day >= DATE '2024-01-01'
+----
+1000 500500
+
+query II
+SELECT count(*), sum(id) FROM ev WHERE id > 1
+----
+999 500499
+
+query II
+SELECT count(*), sum(id) FROM ev WHERE id < 1000
+----
+999 499500
+
+query I
+SELECT count(*) FROM ev WHERE id <> 0 AND id <> 1001
+----
+1000
+
+query I
+SELECT count(*) FROM ev WHERE id <> 1
+----
+999
+
+query II
+SELECT count(*), count(gaps) FROM ev WHERE gaps > 0
+----
+980 980
+
+query I
+SELECT count(*) FROM ev WHERE gaps IS NOT NULL
+----
+980
+
+query I
+SELECT count(*) FROM ev WHERE day IS NOT NULL
+----
+1000
+
+query I
+SELECT count(*) FROM ev WHERE v < 1000
+----
+999
+
+query I
+SELECT count(*) FROM ev WHERE v > -1
+----
+1000
+
+query IR
+SELECT count(*), max(price) FROM ev WHERE price > 0 AND price <= 250
+----
+1000 250
+
+query I
+SELECT count(*) FROM ev WHERE price < 250
+----
+999
+
+query I
+SELECT count(*) FROM ev WHERE ok AND ok = true
+----
+1000
+
+query IT
+SELECT count(*), min(kind) FROM ev WHERE kind >= 'k0' AND kind < 'k9'
+----
+1000 k0
+
+query I
+SELECT count(*) FROM ev WHERE kind > 'k0'
+----
+751
+
+query I
+SELECT count(*) FROM ev WHERE id IN (0, 2000) OR id > 0
+----
+1000
+
+query I
+SELECT count(*) FROM ev WHERE at >= '2024-01-01' AND at < '2030-01-01'
+----
+1000
+
+query TI
+SELECT day, count(*) FROM ev WHERE id > 0 AND day < '2024-01-03' GROUP BY day ORDER BY day
+----
+2024-01-01 99
+2024-01-02 100
+
+statement ok
+INSERT INTO ev VALUES (0, '2023-12-31', '2023-12-31 23:00', NULL, 0, NULL, NULL, false)
+
+query III
+SELECT count(*), min(id), max(id) FROM ev WHERE id > 0
+----
+1000 1 1000
+
+query II
+SELECT count(*), min(id) FROM ev WHERE id >= 0
+----
+1001 0
+
+query I
+SELECT count(*) FROM ev WHERE ok
+----
+1000
+
+query I
+SELECT count(*) FROM ev WHERE kind IS NOT NULL
+----
+1000
+
+statement ok
+DELETE FROM ev WHERE id > 900
+
+query II
+SELECT count(*), max(id) FROM ev WHERE id < 1001
+----
+901 900
+
+query II
+SELECT count(*), max(id) FROM ev WHERE id < 900
+----
+900 899
+
+statement ok
+UPDATE ev SET id = id + 5000 WHERE id = 3
+
+query II
+SELECT count(*), max(id) FROM ev WHERE id < 1001
+----
+900 900
+
+query II
+SELECT count(*), max(id) FROM ev WHERE id < 10000
+----
+901 5003
+
+statement ok
+CHECKPOINT
+
+query III
+SELECT count(*), min(id), max(id) FROM ev WHERE id > 0
+----
+900 1 5003
+
+query II
+SELECT count(*), max(id) FROM ev WHERE id < 1001
+----
+900 900
+
+statement ok
+ALTER TABLE ev ADD COLUMN late INT
+
+query I
+SELECT count(*) FROM ev WHERE late IS NOT NULL
+----
+0
+
+statement ok
+INSERT INTO ev (id, late) VALUES (6000, 1)
+
+statement ok
+CHECKPOINT
+
+query I
+SELECT count(*) FROM ev WHERE late IS NOT NULL
+----
+1
+
+query I
+SELECT count(*) FROM ev WHERE late > 0
+----
+1
+
+statement ok
+ALTER TABLE ev ADD COLUMN filled INT DEFAULT 5
+
+query II
+SELECT count(*), sum(filled) FROM ev WHERE filled = 5
+----
+902 4510
+
+query I
+SELECT count(*) FROM ev WHERE filled IS NOT NULL AND filled > 4
+----
+902
+
+statement ok
+CREATE TABLE kv (k INT PRIMARY KEY, n INT)
+
+statement ok
+INSERT INTO kv SELECT i, i * 10 FROM generate_series(1, 100) g(i)
+
+statement ok
+CHECKPOINT
+
+query II
+SELECT count(*), sum(n) FROM kv WHERE n >= 10 AND n <= 1000
+----
+100 50500
+
+statement ok
+UPDATE kv SET n = 5000 WHERE k = 1
+
+query II
+SELECT count(*), sum(n) FROM kv WHERE n >= 10 AND n <= 1000
+----
+99 50490
+
+statement ok
+DELETE FROM kv WHERE k = 100
+
+query II
+SELECT count(*), max(k) FROM kv WHERE k > 0
+----
+99 99
+
+statement ok
+CHECKPOINT
+
+query II
+SELECT count(*), max(n) FROM kv WHERE n >= 10
+----
+99 5000
+
+query II
+SELECT count(*), max(k) FROM kv WHERE k <= 100
+----
+99 99
+
+query II
+SELECT a.id, b.n FROM ev a JOIN kv b ON a.id = b.k WHERE a.id > 0 AND b.k > 0 AND b.k < 4 ORDER BY 1
+----
+1 5000
+2 20
+
+query I
+SELECT count(*) FROM ev a LEFT JOIN kv b ON a.id = b.k AND b.k > 0 WHERE a.id IS NOT NULL
+----
+902
+
+query I
+SELECT count(*) FROM (SELECT id FROM ev UNION ALL SELECT k FROM kv) u WHERE id > 0
+----
+1000
