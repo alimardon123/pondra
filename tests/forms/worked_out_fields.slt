@@ -196,3 +196,112 @@ DROP TABLE wo_s
 
 statement ok
 DROP TABLE wo_d
+
+statement ok
+CREATE TABLE jp_ev (id INT, w INT, j JSONB)
+
+statement ok
+INSERT INTO jp_ev VALUES (1, 10, '{"k": 7}'), (2, 20, '{"k": 8}'), (3, 30, '{"k": 7}')
+
+statement ok
+CREATE TABLE jp_us (k TEXT, n INT)
+
+statement ok
+INSERT INTO jp_us VALUES ('7', 70), ('8', 80)
+
+statement ok
+CREATE VIEW jp_v AS SELECT id, w, j FROM jp_ev
+
+# A view, a subquery or a WITH query joined by a path of its document, its other columns beside it
+query IITI
+SELECT v.id, v.w, v.j ->> 'k' AS k, u.n FROM jp_v v JOIN jp_us u ON u.k = v.j ->> 'k' ORDER BY 1
+----
+1 10 7 70
+2 20 8 80
+3 30 7 70
+
+query II
+SELECT v.w, u.n FROM jp_v v JOIN jp_us u ON u.k = v.j ->> 'k' ORDER BY 1
+----
+10 70
+20 80
+30 70
+
+query I
+SELECT v.w FROM jp_v v JOIN jp_us u ON u.k = v.j ->> 'k' ORDER BY 1
+----
+10
+20
+30
+
+query II
+SELECT sum(v.w) AS s, u.n FROM jp_v v JOIN jp_us u ON u.k = v.j ->> 'k' GROUP BY u.n ORDER BY 2
+----
+40 70
+20 80
+
+query III
+SELECT v.id, v.w, u.n FROM jp_v v LEFT JOIN jp_us u ON u.k = v.j ->> 'k' AND u.n < 75 ORDER BY 1
+----
+1 10 70
+2 20 NULL
+3 30 70
+
+query II
+SELECT u.n, v.w FROM jp_us u LEFT JOIN jp_v v ON u.k = v.j ->> 'k' AND v.w > 10 ORDER BY 1, 2
+----
+70 30
+80 20
+
+query II
+SELECT v.id, v.w FROM jp_v v WHERE EXISTS (SELECT 1 FROM jp_us u WHERE u.k = v.j ->> 'k' AND u.n = 70) ORDER BY 1
+----
+1 10
+3 30
+
+query I
+SELECT v.id FROM jp_v v WHERE v.j ->> 'k' IN (SELECT k FROM jp_us WHERE n = 70) ORDER BY 1
+----
+1
+3
+
+query I
+SELECT v.w FROM jp_v v WHERE v.j ->> 'k' NOT IN (SELECT k FROM jp_us WHERE n = 70) ORDER BY 1
+----
+20
+
+query IIII
+SELECT a.id, b.id AS id2, a.w, b.w AS w2 FROM jp_v a JOIN jp_v b ON a.j ->> 'k' = b.j ->> 'k' ORDER BY 1, 2
+----
+1 1 10 10
+1 3 10 30
+2 2 20 20
+3 1 30 10
+3 3 30 30
+
+query III
+SELECT z.id, u.n, u2.n AS n2 FROM (SELECT id, w, j FROM jp_ev) z JOIN jp_us u ON u.k = z.j ->> 'k' JOIN jp_us u2 ON u2.n = z.w + 60 ORDER BY 1
+----
+1 70 70
+2 80 80
+
+query II
+WITH z AS (SELECT id, j FROM jp_ev WHERE id < 3) SELECT z.id, u.n FROM z JOIN jp_us u ON u.k = z.j ->> 'k' ORDER BY 1
+----
+1 70
+2 80
+
+query TII
+SELECT u.k, z.id, z.w FROM jp_us u JOIN LATERAL (SELECT v.id, v.w FROM jp_v v WHERE v.j ->> 'k' = u.k ORDER BY v.id DESC LIMIT 1) z ON true ORDER BY 1
+----
+7 3 30
+8 2 20
+
+statement ok
+DROP VIEW jp_v
+
+statement ok
+DROP TABLE jp_us
+
+statement ok
+DROP TABLE jp_ev

@@ -107,3 +107,72 @@ SELECT max(b) FROM (SELECT * FROM cut_n ORDER BY a OFFSET 3) q
 
 statement ok
 DROP TABLE cut_n
+
+statement ok
+CREATE TABLE cut_h AS SELECT i AS a, 10 - i AS b, i % 2 AS c FROM generate_series(1, 9) s(i)
+
+# The rows left out go by an order that the select list doesn't show
+query I
+SELECT sum(a) AS s FROM (SELECT a FROM cut_h ORDER BY b OFFSET 6) q
+----
+6
+
+query I
+SELECT a FROM (SELECT a FROM cut_h ORDER BY b OFFSET 6) q ORDER BY a
+----
+1
+2
+3
+
+query II
+SELECT c, count(*) AS n FROM (SELECT a, c FROM cut_h ORDER BY b OFFSET 6) q GROUP BY c ORDER BY c
+----
+0 1
+1 2
+
+query I
+SELECT q.a FROM (SELECT a FROM cut_h ORDER BY b OFFSET 6) q JOIN cut_h h ON h.a = q.a ORDER BY 1
+----
+1
+2
+3
+
+query II
+SELECT a, row_number() OVER (ORDER BY a DESC) AS r FROM (SELECT a FROM cut_h ORDER BY b OFFSET 6) q ORDER BY a
+----
+1 3
+2 2
+3 1
+
+query I
+SELECT a FROM (SELECT a FROM cut_h ORDER BY b OFFSET 7) q UNION ALL SELECT 100 ORDER BY 1
+----
+1
+2
+100
+
+query I
+SELECT a FROM (SELECT a FROM (SELECT a, c FROM cut_h ORDER BY b OFFSET 2) p ORDER BY c, a OFFSET 5) q ORDER BY a
+----
+5
+7
+
+query I
+SELECT a FROM (SELECT a FROM cut_h ORDER BY b LIMIT 2 OFFSET 1) q ORDER BY a
+----
+7
+8
+
+query I
+SELECT a + 1 AS n FROM (SELECT a FROM cut_h WHERE c = 1 ORDER BY b DESC OFFSET 3) q ORDER BY 1
+----
+8
+10
+
+query I
+SELECT DISTINCT c FROM (SELECT c FROM cut_h ORDER BY a OFFSET 8) q
+----
+1
+
+statement ok
+DROP TABLE cut_h

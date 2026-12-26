@@ -26,7 +26,9 @@
 //! `coalesce(q.doc, '{"k": "none"}')`. That one it took on below what the subquery reads too: under a LEFT JOIN, whose row
 //! without a match then gave NULL for `none`; under a filter, `10 / x` for the rows it leaves out (12-26). Such a value stays
 //! at that select list (`stays`, `short`), and only a field, key or path of a column goes further. Nor does one go into a
-//! WITH query named twice, whose rows both read: each found the other's columns there.
+//! WITH query named twice, whose rows both read: each found the other's columns there. And what the rule makes of a select
+//! list may give its columns in another order, where a join over it reads them by place: a view joined by a path of its
+//! document lost the column beside it (`No field named v.id`). They are given in the order they had.
 //!
 //! `Sides`: `propagate_empty_relation` takes a union with one side that has rows for that side, under the union's own names. It
 //! read the side's columns by those bare names, where a side that is a join has several of one: a filter over
@@ -56,32 +58,36 @@ fn around(plan: LogicalPlan, picks: Picks, run: Run<'_>) -> Result<Transformed<L
 /// `run` over `plan` without the topmost steps `picks` names, each left an empty step of its own schema in its place, by
 /// which it is found again (a schema made for it alone), and `then` over each of them.
 fn without(plan: LogicalPlan, picks: Picks, run: Run<'_>, then: Run<'_>) -> Result<Transformed<LogicalPlan>> {
-    let mut held: Vec<(DFSchemaRef, LogicalPlan)> = vec![];
+    let mut held: Vec<(DFSchemaRef, LogicalPlan, bool)> = vec![]; // (whether it is back in its place)
     let rest = plans_down(plan, &mut |p| {
         if !picks(&p) {
             return Ok(Transformed::no(p));
         }
         let schema: DFSchemaRef = Arc::new(p.schema().as_ref().clone());
-        held.push((schema.clone(), p));
+        held.push((schema.clone(), p, false));
         Ok(Transformed::new(LogicalPlan::EmptyRelation(EmptyRelation { produce_one_row: false, schema }), true, TreeNodeRecursion::Jump))
     })?;
     let mut out = run(rest.data)?;
-    for (_, step) in &mut held {
+    for (_, step, _) in &mut held {
         let done = then(std::mem::take(step))?;
         out.transformed |= done.transformed;
         *step = done.data;
     }
     let back = plans_down(out.data, &mut |p| {
         let at = match &p {
-            LogicalPlan::EmptyRelation(e) => held.iter().position(|(s, _)| Arc::ptr_eq(s, &e.schema)),
+            LogicalPlan::EmptyRelation(e) => held.iter_mut().find(|(s, ..)| Arc::ptr_eq(s, &e.schema)),
             _ => None,
         };
         Ok(match at {
-            Some(i) => Transformed::new(held.swap_remove(i).1, true, TreeNodeRecursion::Jump),
+            // (more than once where the rule wrote an expression with a subquery in two places)
+            Some((_, step, back)) => {
+                *back = true;
+                Transformed::new(step.clone(), true, TreeNodeRecursion::Jump)
+            }
             None => Transformed::no(p),
         })
     })?;
-    match held.is_empty() {
+    match held.iter().all(|(.., back)| *back) {
         true => Ok(Transformed::new_transformed(back.data, out.transformed)),
         false => datafusion::common::internal_err!("a step set aside has no place in the plan any more"),
     }
@@ -220,8 +226,18 @@ impl OptimizerRule for Leaves {
 }
 
 impl Leaves {
-    /// A select list with what the rule takes out of it moved down.
+    /// A select list with what the rule takes out of it moved down, its columns in the order they had.
     fn moved(&self, p: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+        let was = p.schema().clone();
+        let out = self.further(p, config)?;
+        if !out.transformed || names(out.data.schema()).eq(names(&was)) {
+            return Ok(out);
+        }
+        Ok(Transformed::yes(in_order(out.data, &was)?))
+    }
+
+    /// `moved`, its columns as the rule leaves them.
+    fn further(&self, p: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
         let run = |p| self.0.rewrite(p, config);
         let LogicalPlan::Projection(list) = &p else { return run(p) };
         if list.expr.iter().any(stays) {
@@ -230,7 +246,7 @@ impl Leaves {
                 Expr::Alias(a) if stays(e) => a.expr.as_ref().clone().alias(format!("__pondra{}", a.name)),
                 e => e.clone(),
             }).collect();
-            let out = self.moved(LogicalPlan::Projection(Projection::try_new(hidden, list.input.clone())?), config)?;
+            let out = self.further(LogicalPlan::Projection(Projection::try_new(hidden, list.input.clone())?), config)?;
             return Ok(match out.data {
                 LogicalPlan::Projection(rest) if out.transformed && rest.expr.len() == list.expr.len() => {
                     let named = rest.expr.into_iter().zip(&list.expr).map(|(e, was)| match was {
@@ -311,15 +327,25 @@ fn in_one_order(p: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         if names(side).eq(names(first)) {
             continue;
         }
-        let column = |n: &str| match side.index_of_column_by_name(None, n) {
-            Some(at) => Ok(Expr::Column(Column::from(side.qualified_field(at)))),
-            None => datafusion::common::internal_err!("a side of a union has no column {n} beside {}", names(side).collect::<Vec<_>>().join(", ")),
-        };
-        let ordered = names(first).map(column).collect::<Result<Vec<_>>>()?;
-        u.inputs[i] = Arc::new(LogicalPlan::Projection(Projection::try_new(ordered, u.inputs[i].clone())?));
+        let ordered = in_order(u.inputs[i].as_ref().clone(), first)?;
+        u.inputs[i] = Arc::new(ordered);
         moved = true;
     }
     Ok(Transformed::new_transformed(LogicalPlan::Union(u), moved))
+}
+
+/// `p` giving the columns of `wanted`, in that order: each by its table and name where `p` has it so, else by its name alone.
+fn in_order(p: LogicalPlan, wanted: &DFSchema) -> Result<LogicalPlan> {
+    let has = p.schema();
+    let column = |(of, f): (Option<&datafusion::common::TableReference>, &Arc<datafusion::arrow::datatypes::Field>)| {
+        let at = of.and_then(|of| has.index_of_column_by_name(Some(of), f.name())).or_else(|| has.index_of_column_by_name(None, f.name()));
+        match at {
+            Some(at) => Ok(Expr::Column(Column::from(has.qualified_field(at)))),
+            None => datafusion::common::internal_err!("no column {} among {}", f.name(), names(has).collect::<Vec<_>>().join(", ")),
+        }
+    };
+    let ordered = wanted.iter().map(column).collect::<Result<Vec<_>>>()?;
+    Ok(LogicalPlan::Projection(Projection::try_new(ordered, Arc::new(p))?))
 }
 
 /// `propagate_empty_relation`, a union's one side with rows read by its columns' places (the module's doc).
@@ -499,11 +525,14 @@ mod tests {
             ("SELECT id, get_field(s, 'a') FROM (SELECT d.id, coalesce(q.s, named_struct('a', 9)) AS s FROM d LEFT JOIN q ON q.id = d.id) z ORDER BY 1", &["1,7", "2,8", "3,9"][..]),
             ("SELECT id, get_field(s, 'a'), get_field(o, 'a') FROM (SELECT d.id, coalesce(q.s, named_struct('a', 9)) AS s, q.o FROM d LEFT JOIN q ON q.id = d.id) z ORDER BY 1", &["1,7,8", "2,8,9", "3,9,"]),
             ("SELECT id, get_field(s, 'a') FROM (SELECT id, named_struct('a', v) AS s FROM (SELECT d.id, coalesce(q.id, 0) AS v FROM d LEFT JOIN q ON q.id = d.id) p) z ORDER BY 1", &["1,1", "2,2", "3,0"]),
+            // (what is read for a join's ON, whose own columns' places are its sides')
+            ("SELECT z.id, d.x FROM d JOIN (SELECT id, o FROM q) z ON d.x = get_field(z.o, 'b') ORDER BY 1", &["1,0", "2,0"]),
         ] {
             let frame = ours.sql(sql).await.unwrap();
             let plan = frame.clone().into_optimized_plan().unwrap();
             assert_eq!(of(frame.collect().await.unwrap()), want, "{sql}: {plan}");
-            assert_ne!(of(theirs.sql(sql).await.unwrap().collect().await.unwrap()), want, "DataFusion answers this right now: {sql}");
+            let theirs = async { theirs.sql(sql).await?.collect().await }.await.map(of).unwrap_or_default();
+            assert_ne!(theirs, want, "DataFusion answers this right now: {sql}");
             // (under the join only what is of a column was taken out, and that where one is asked for)
             let mut under = 0;
             any_step(&plan, &mut |p| {
@@ -518,7 +547,7 @@ mod tests {
                 }
                 false
             });
-            assert_eq!(under > 0, sql.contains("(o, 'a')"), "{plan}");
+            assert_eq!(under > 0, sql.contains("get_field(o, 'a')") || sql.contains("get_field(z.o, 'b')"), "{plan}");
         }
     }
 }
