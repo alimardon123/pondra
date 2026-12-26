@@ -145,7 +145,8 @@ clause, an example and its answer.
 | `(expr).field` | a field of a struct: `({'a': 1}).a` |
 | `x::text` of a list, a struct or a map | its text as DuckDB writes it: `[1, NULL]`, `{'a': 1, 'b': x}`, `{k=1}`. A value inside that has a comma, a quote, a bracket, `:` or `=`, is empty or reads NULL is quoted: `['a,b', '']` |
 | `FROM t MATCH_RECOGNIZE (PARTITION BY k ORDER BY ts MEASURES … PATTERN (…) DEFINE …)` | runs of ordered rows that follow a pattern ([row patterns](/pondra/sql/row-patterns/)) |
-| `SELECT … FOR UPDATE` | one table's rows, locked until the transaction ends. Outside a transaction it waits for whoever holds them, then answers ([row locks](/pondra/guides/change-rows/#waiting-for-a-row)) |
+| `SELECT … FOR UPDATE` | its rows, locked until the transaction ends. Over a join, those of each table, or of the ones that `OF` names (`FOR UPDATE OF a, b`). Outside a transaction it waits for whoever holds them, then answers ([row locks](/pondra/guides/change-rows/#waiting-for-a-row)). `NOWAIT` refuses a locked row (`55P03`), and `SKIP LOCKED` passes over it ([the next jobs of a queue](/pondra/guides/change-rows/#take-the-next-jobs-of-a-queue)) |
+| `UPDATE … WHERE id IN (SELECT … FOR UPDATE)`, `WITH next AS (SELECT … FOR UPDATE) UPDATE …` | the same in a part of a statement: its rows are locked first, and the rest reads them as they are then |
 | `FROM t AT (VERSION => n)`, `AT (TIMESTAMP => '…')`, `AT (OFFSET => -3600)` | the table as it was after commit `n`, at that time, or that many seconds ago ([below](#a-tables-past)) |
 | `FROM t VERSION AS OF n`, `FROM t TIMESTAMP AS OF '…'`, `FROM t FOR SYSTEM_TIME AS OF '…'` | the same, in Delta's, Spark's and SQL:2011's words: what follows is a number, a string, `TIMESTAMP '…'`, a variable, `(an expression)` or a call (`now()`) |
 | `FROM a ASOF JOIN b MATCH_CONDITION (a.ts >= b.ts) ON a.k = b.k` | each row gets the other table's row as it was at that moment (`>=`, `>`, `<=`, `<`) |
@@ -2138,7 +2139,7 @@ follow this table, as the node lists them.
 | `UPDATE t SET u.c = …`, or a struct's field, `SET s.a = …` | refused (`0A000`): only `t`'s own columns are set, each whole |
 | `INSERT … PARTITION (day = …)`, `TRUNCATE … PARTITION`, `INSERT ALL`, `UPDATE OR IGNORE` | Hive's, Snowflake's and SQLite's, refused (`0A000`), each naming what to write instead |
 | `INSERT OVERWRITE` | refused: `write BEGIN; DELETE FROM t; INSERT INTO t …; COMMIT (one commit), or CREATE OR REPLACE TABLE t AS …` |
-| a table that a write in a `WITH` changes, named by another part of that statement (another CTE, or the main statement, its target included), directly or through a view | refused (`0A000`) before anything runs: each part sees the data as it was before the statement. Change or read the table in a statement after this one |
+| a table that a write in a `WITH` changes, named by a part after that write (another CTE, or the main statement, its target included), directly or through a view | refused (`0A000`) before anything runs: each part sees the data as it was before the statement. Change or read the table in a statement after this one, or read it in a CTE before the write |
 | two write CTEs in one `WITH` that change the same table | refused (`0A000`), before anything runs |
 | `MERGE` as a CTE, as in `WITH m AS (MERGE …)` | refused (`0A000`), saying so |
 | a write CTE in `WITH RECURSIVE`, or one in a subquery or in a CTE's own `WITH` | refused (`0A000`): a write goes in the top `WITH` |
@@ -2146,7 +2147,9 @@ follow this table, as the node lists them.
 | a write into a temporary table, in a `WITH` that writes | refused (`0A000`): it would land at once, outside the transaction |
 | a CTE named as a temporary table or a view, stored or temporary, in a `WITH` that writes | refused (`0A000`): the name would be read instead of the CTE |
 | a CTE with a quoted name that has a capital letter, in a `WITH` that writes | refused (`0A000`): the session keeps names in lowercase, so the name would not match |
-| `FOR UPDATE` or `FOR SHARE` in a `WITH` that writes | refused (`0A000`) |
+| `FOR UPDATE` or `FOR SHARE` in a `WITH RECURSIVE`, a view, a cursor or a `COPY` | refused (`0A000`) |
+| in a transaction, `FOR UPDATE` over a view or a subquery in `FROM` | refused (`0A000`): lock the view's table, or name the tables beside the subquery with `FOR UPDATE OF` |
+| `FOR UPDATE SKIP LOCKED` over a join, without the one table whose rows to lock | refused (`0A000`): name it with `OF` |
 | `CREATE TABLE … ENGINE = …`, `… TBLPROPERTIES (…)` | refused: `a table's options go in WITH (name = value, …)` |
 | `CREATE TABLE … WITH (…)` with an option name Pondra doesn't know | refused, with the name; see [table options](/pondra/sql/table-options/) |
 | `CREATE TEMPORARY EXTERNAL TABLE` | refused; use `CREATE TEMP VIEW v AS SELECT * FROM read_parquet('…')` |
@@ -2178,7 +2181,7 @@ follow this table, as the node lists them.
 | `SAVEPOINT` or `RELEASE` outside a transaction | refused (`25P01`): `SAVEPOINT can only be used in transaction blocks` |
 | `ROLLBACK TO` an unknown savepoint | refused (`3B001`) and the transaction fails until its `ROLLBACK` |
 | `SERIALIZABLE`, in `BEGIN`, `SET TRANSACTION` or a session's default | refused (`0A000`): REPEATABLE READ is snapshot isolation, which allows write skew |
-| `SKIP LOCKED` | refused (`0A000`): a locked row is waited for, or write `NOWAIT`, which refuses it at once (`55P03`) |
+| `SKIP LOCKED` over a join, a `GROUP BY` or a `DISTINCT`, or beside a `LIMIT` that isn't a number | refused (`0A000`): take the rows of one table, in a query or a `WITH` of its own |
 | Inside `BEGIN` … `COMMIT`: `ADD COLUMN` with a `DEFAULT` (of a table of more than a million rows), `ADD PRIMARY KEY` and `RENAME TO` on a table that was there and the transaction has written, and any DDL under `REPEATABLE READ` | refused (`0A000`): `COMMIT` first, or run it before `BEGIN`. A migration's other statements are the transaction's until `COMMIT`, as in Postgres: `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, a column added, renamed, dropped or given a wider type, `SET NOT NULL`, and a `CHECK`, `UNIQUE` or `FOREIGN KEY` added or dropped. The rest (views, grants, sequences) runs at once, as its own commit, with a notice, and `ROLLBACK` doesn't undo it. When it names a table the transaction made, that table's `CREATE TABLE` runs at once too, and the table stays, empty, after a `ROLLBACK` |
 | `INSERT OR ABORT` | refused: `Pondra takes INSERT OR IGNORE and INSERT OR REPLACE, or ON CONFLICT (…) DO …` |
 | `CREATE TEMPORARY SEQUENCE` | refused: `isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` |

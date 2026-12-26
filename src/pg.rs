@@ -3446,7 +3446,7 @@ impl Backend {
             PortalExecutionState::Suspended(rows) => {
                 // (a write that no transaction holds, the client's or its pipeline's, is in: a cancel request is too late for it)
                 let sql = &portal.statement.statement.sql;
-                let writes = || crate::statement::writes_rows(sql) || is_with(sql) && crate::with_writes::of(sql).is_some();
+                let writes = || crate::statement::writes_rows(sql) || is_with(sql) && crate::with_writes::writes(sql);
                 if self.failing().is_none() && !self.block.as_ref().is_some_and(|b| b.open()) && writes() {
                     crate::landing::reads_on();
                 }
