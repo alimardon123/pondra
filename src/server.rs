@@ -599,7 +599,7 @@ async fn lookup(State(app): State<App>, who: Option<axum::Extension<crate::auth:
 /// `POST /sql`: statements (SQL, or JSON with `$name` parameters, or that and tables of the
 /// caller's own: `routines::Request`), run in order; the last one's answer. A single query as it
 /// was sent may be answered from `Results`.
-async fn sql(State(app): State<App>, Query(p): Query<crate::statement::SqlParams>, role: axum::Extension<crate::auth::Role>, who: axum::Extension<crate::auth::Principal>, headers: axum::http::HeaderMap, body: Bytes) -> Response {
+async fn sql(State(app): State<App>, Query(p): Query<crate::statement::SqlParams>, role: axum::Extension<crate::auth::Role>, who: axum::Extension<crate::auth::Principal>, headers: axum::http::HeaderMap, handed: Option<axum::Extension<Arc<crate::answer::Handed>>>, body: Bytes) -> Response {
     let format = p.format.clone(); // (an answer handed to the door in pieces is sent in this format)
     let trailers = takes_trailers(&headers); // (and ends with trailers that say how it ended, when the client takes them)
     let node = app.lake.node.clone(); // (an answer in pieces is in flight until its last piece is read: `pieces`)
@@ -607,11 +607,19 @@ async fn sql(State(app): State<App>, Query(p): Query<crate::statement::SqlParams
     // (the session answers its client until its reply's last byte is written, an answer in pieces read slowly included: its
     // transaction isn't idle meanwhile, `txn::Talking`)
     let talking = crate::statement::talking(&lake, &headers, &who.0.name);
-    let said = crate::statement::sql(app, p, role.0, who.0, headers, body).await;
+    let said = crate::statement::sql(app, p, role.0, who.0, headers, body, handed.as_ref().map(|h| h.0.clone())).await;
     let held = said.held(&lake); // (asked before its reply is taken apart below)
     let mut r = match said.reply {
         Ok(crate::answer::Settled::Said(v)) => Json(v).into_response(),
-        Ok(r) => respond(r, format.as_deref(), &node, trailers),
+        Ok(r) => {
+            // (its pieces are batches for the program this node is in, `query::HANDED_AS`)
+            let batches = matches!(r, crate::answer::Settled::Pieces(_)) && format.as_deref() == Some("arrow") && handed.is_some_and(|h| h.pieces.is_some());
+            let mut r = respond(r, format.as_deref(), &node, trailers);
+            if batches {
+                r.headers_mut().insert("content-type", axum::http::HeaderValue::from_static(crate::answer::HANDED));
+            }
+            r
+        }
         Err(e) => E::from(e).into_response(),
     };
     r = held_session(r, held);

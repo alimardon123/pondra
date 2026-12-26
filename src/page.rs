@@ -633,7 +633,7 @@ impl Page {
         let format = p.format.clone();
         let asked = map.clone(); // (a stop fails the session the statement ran in: the headers name it, `failed_for_memory`)
         let by = lake_principal();
-        let said = match crate::panics::work(&paged.app.lake.node, true, Box::pin(crate::statement::sql(paged.app.clone(), p, crate::auth::Role::Admin, by, map, body))).await {
+        let said = match crate::panics::work(&paged.app.lake.node, true, Box::pin(crate::statement::sql(paged.app.clone(), p, crate::auth::Role::Admin, by, map, body, None))).await {
             Ok(said) => said,
             Err(words) => {
                 if words == crate::oom::OOM || words == crate::oom::PAGE_OOM {

@@ -371,6 +371,7 @@ def names(con):
         warnings.simplefilter("always")
         con.view("n_old", per_user, schedule="1 hour")
     checks["0.22's db.view(…, options): still materialized, with a warning"] = kind("n_old") == "materialized" and any(issubclass(w.category, DeprecationWarning) for w in said)
+    checks["a frame of a statement (SHOW, DESC) says its columns"] = (con.sql("SHOW TABLES").columns, con.sql("DESC orders").columns[:2]) == (["name"], ["column_name", "column_type"])
     con.write_table("w_rows", pd.DataFrame({"id": [1, 2, 3]}))
     con.write_table("w_rows", con.table("w_rows").filter(col("id") > 2), mode="append")
     checks["db.write_table: pandas data, then a frame, as a frame's write_table"] = con.table("w_rows").sort("id").rows() == [{"id": 1}, {"id": 2}, {"id": 3}, {"id": 3}]

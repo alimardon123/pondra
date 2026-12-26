@@ -2397,7 +2397,8 @@ async fn send_rest(out: Vec<RecordBatch>, mut stream: datafusion::physical_plan:
 pub fn hand_out(batches: Vec<RecordBatch>, format: Option<&str>, held: Option<MemoryReservation>, node: &crate::node_state::NodeState) -> Result<crate::answer::Answer> {
     let mut maker = Maker::encoded(format);
     let schema = batches.first().map_or_else(|| Arc::new(datafusion::arrow::datatypes::Schema::empty()), |b| b.schema());
-    let mut parts: std::collections::VecDeque<RecordBatch> = crate::answer::pieces(batches.into_iter().map(|b| maker.lean(b))).into();
+    let lean = batches.into_iter().map(|b| maker.lean(b)).collect();
+    let mut parts: std::collections::VecDeque<RecordBatch> = maker.pieces(lean).into();
     let (tx, rx) = tokio::sync::mpsc::channel(2);
     let why = Why::default();
     let piece = parts.pop_front();
@@ -2446,12 +2447,12 @@ async fn pour(maker: &mut Maker, tx: &Feed, prefix: std::collections::VecDeque<R
         let Some(batch) = next else { break };
         // (with the batches the plan already has ready, up to a piece: a message for each of them would be one per 8,192 rows)
         let (mut ready, mut ended) = (vec![maker.lean(batch)], false);
-        let mut size = ready[0].get_array_memory_size();
+        let mut size = crate::answer::size(&ready[0]);
         while size < crate::answer::PIECE {
             match futures::FutureExt::now_or_never(stream.try_next()) {
                 Some(Ok(Some(more))) => {
                     let more = maker.lean(more);
-                    size += more.get_array_memory_size();
+                    size += crate::answer::size(&more);
                     ready.push(more);
                 }
                 Some(Ok(None)) => {
@@ -2484,10 +2485,18 @@ async fn step_to(maker: &mut Maker, tx: &Feed, piece: Option<&RecordBatch>) -> R
     }
 }
 
-/// How a handed answer's parts are made from its pieces: written in a format (`Part::Encoded`), or the rows as they are
-/// (`Part::Rows`, Postgres's), and how long each waits for its door to take it (`give`).
+tokio::task_local! {
+    /// How each batch of an Arrow answer that goes in pieces is handed to the program this node is in (`handed::piece`), for a
+    /// request that asks for them so (`answer::Handed::pieces`).
+    pub static HANDED_AS: fn(RecordBatch) -> Result<bytes::Bytes>;
+}
+
+/// How a handed answer's parts are made from its pieces: written in a format (`Part::Encoded`), its batches as they are for
+/// the program this node is in (`HANDED_AS`, each as Arrow's stream would carry it, `answer::arrow_schema` of the first), or the
+/// rows as they are (`Part::Rows`, Postgres's), and how long each waits for its door to take it (`give`).
 enum Maker {
     Encoded(crate::answer::Encoding, crate::answer::FormatId),
+    Handed(fn(RecordBatch) -> Result<bytes::Bytes>, crate::answer::FormatId, Option<SchemaRef>),
     Rows(std::time::Duration),
 }
 
@@ -2499,12 +2508,19 @@ impl Maker {
         }
     }
 
-    fn encoded(format: Option<&str>) -> Maker { Maker::Encoded(crate::answer::Encoding::new(format), crate::answer::format_id(format)) }
+    fn encoded(format: Option<&str>) -> Maker {
+        let id = crate::answer::format_id(format);
+        match HANDED_AS.try_with(|p| *p) {
+            Ok(piece) if format == Some("arrow") => Maker::Handed(piece, id, None),
+            _ => Maker::Encoded(crate::answer::Encoding::new(format), id),
+        }
+    }
 
     /// A batch as its parts carry it (`Encoding::lean`, for a format).
     fn lean(&mut self, b: RecordBatch) -> RecordBatch {
         match self {
             Maker::Encoded(enc, _) => enc.lean(b),
+            Maker::Handed(..) => crate::answer::as_sent(b, Some("arrow")),
             Maker::Rows(_) => b,
         }
     }
@@ -2515,6 +2531,7 @@ impl Maker {
     fn pieces(&self, batches: Vec<RecordBatch>) -> Vec<RecordBatch> {
         match self {
             Maker::Encoded(..) => crate::answer::pieces(batches),
+            Maker::Handed(..) => crate::answer::pieces_to(crate::answer::PIECE / 8, batches),
             Maker::Rows(_) => batches,
         }
     }
@@ -2523,13 +2540,21 @@ impl Maker {
     fn part(&mut self, piece: Option<&RecordBatch>) -> Result<Option<crate::answer::Part>> {
         Ok(match self {
             Maker::Encoded(enc, id) => Some(crate::answer::Part::Encoded(*id, bytes::Bytes::from(enc.step(piece)?))),
+            Maker::Handed(write, id, schema) => {
+                // (its end is an empty piece: an answer of one batch still goes in pieces, `Answer::settled`)
+                let written = piece.map(|b| {
+                    let schema = schema.get_or_insert_with(|| Arc::new(crate::answer::arrow_schema(b.schema_ref())));
+                    write(crate::answer::arrow_batch(schema, b.clone())?)
+                });
+                Some(crate::answer::Part::Encoded(*id, written.transpose()?.unwrap_or_default()))
+            }
             Maker::Rows(_) => piece.map(|b| crate::answer::Part::Rows(b.clone())),
         })
     }
 
     fn patience(&self) -> std::time::Duration {
         match self {
-            Maker::Encoded(..) => FORMAT_PATIENCE,
+            Maker::Encoded(..) | Maker::Handed(..) => FORMAT_PATIENCE,
             Maker::Rows(patience) => *patience,
         }
     }

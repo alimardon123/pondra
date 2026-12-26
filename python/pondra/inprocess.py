@@ -43,6 +43,15 @@ class Answer(ctypes.Structure):
     _fields_ = [("status", ctypes.c_uint16), ("headers_json", ctypes.c_void_p)]
 
 
+class Stream(ctypes.Structure):
+    """An `ArrowArrayStream` (Arrow's C stream interface): a table's batches, given to the library, which takes it."""
+
+    _fields_ = [(name, ctypes.c_void_p) for name in ("get_schema", "get_next", "get_last_error", "release", "private_data")]
+
+
+_BATCHES = "application/vnd.pondra.arrow-c"  # an answer whose pieces are batches, each two addresses (`_batch`)
+
+
 def _library():
     """The library, loaded once. CDLL (not PyDLL) lets the GIL go for each call, so the node's threads
     run while Python waits for an answer."""
@@ -59,6 +68,8 @@ def _library():
             "pondra_open": ([ctypes.c_char_p], ctypes.c_uint64),
             "pondra_request": ([ctypes.c_uint64, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t],
                                ctypes.POINTER(Answer)),
+            "pondra_request_rows": ([ctypes.c_uint64, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t,
+                                     ctypes.c_void_p, ctypes.c_size_t], ctypes.POINTER(Answer)),
             "pondra_wait": ([ctypes.POINTER(Answer), ctypes.c_int64], ctypes.c_int32),
             "pondra_read": ([ctypes.POINTER(Answer), ctypes.POINTER(Piece), ctypes.c_int64], ctypes.c_int32),
             "pondra_free": ([ctypes.POINTER(Answer)], None),
@@ -142,18 +153,29 @@ class _Body(io.RawIOBase):
             if got < 0:
                 raise RuntimeError(_last_error())
 
-    def _next(self):
-        """The body's next piece (a copy), or None at its end. A body whose work failed before its end is an
-        error, never a shorter body."""
+    def _next(self, take=ctypes.string_at):
+        """The body's next piece, as `take` takes it from its address and length while the library holds it (a copy of its
+        bytes), or None at its end. A body whose work failed before its end is an error, never a shorter body."""
         piece = Piece()
+
+        def read(answer):
+            got = self._lib.pondra_read(answer, ctypes.byref(piece), _SLICE_MS)
+            return got, take(piece.data, piece.len) if got == 1 else None
+
         while True:
-            got = self._slice(lambda a: self._lib.pondra_read(a, ctypes.byref(piece), _SLICE_MS))
-            if got is None or got == 0:
+            got, taken = self._slice(read) or (0, None)
+            if got == 0:
                 return None
             if got == 1:
-                return ctypes.string_at(piece.data, piece.len)
+                return taken
             if got < 0:
                 raise RuntimeError(_last_error())
+
+    def table(self):
+        """The body of an answer in batches (`_BATCHES`), as a table over the memory they came in."""
+        import pyarrow as pa
+        batches = list(iter(lambda: self._next(_batch), None))
+        return pa.Table.from_batches(batches) if batches else pa.table({})
 
     def readable(self):
         return True
@@ -184,6 +206,34 @@ class _Body(io.RawIOBase):
         super().close()
 
 
+def _batch(at, _length):
+    """The batch of a piece at the address `at`: its `ArrowArray`'s and `ArrowSchema`'s addresses, moved from here."""
+    import pyarrow as pa
+    return pa.RecordBatch._import_from_c(*(ctypes.c_size_t * 2).from_address(at))
+
+
+def _streams(tables):
+    """Arrow tables as the library takes them: a stream of each one's batches, which lie where they are."""
+    import pyarrow as pa
+    streams = (Stream * len(tables))()
+    for s, t in zip(streams, tables):
+        (t if isinstance(t, pa.Table) else pa.Table.from_batches([t])).to_reader()._export_to_c(ctypes.addressof(s))
+    return streams
+
+
+class _Given:
+    """A body that is a table already (`_Body.table`): `read()` gives it."""
+
+    def __init__(self, table):
+        self._table = table
+
+    def read(self, size=-1):
+        return self._table
+
+    def close(self):
+        self._table = None
+
+
 def opener(db):
     """What `Pondra._call` sends a request through: `send(req)` answers it from the node in this
     process, as urllib's `opener.open(req)` would (a refusal, 400 or more, is a `client._Refused`); with
@@ -197,9 +247,14 @@ def opener(db):
         url = urllib.parse.urlsplit(req.full_url)
         path = url.path + (f"?{url.query}" if url.query else "")
         headers = json.dumps(dict(req.header_items())).encode()
-        data = req.data or b""
+        data, tables = (req.data.head, req.data.tables) if isinstance(req.data, client._Rows) else (req.data or b"", ())
         lib = _library()
-        answer = lib.pondra_request(db._handle, req.get_method().encode(), path.encode(), headers, data, len(data))
+        asked = db._handle, req.get_method().encode(), path.encode(), headers, data, len(data)
+        if tables or "format=arrow" in url.query and not stream:  # (rows that cross as they lie in memory, not written as bytes and read back)
+            streams = _streams(tables)
+            answer = lib.pondra_request_rows(*asked, (ctypes.c_void_p * len(tables))(*map(ctypes.addressof, streams)), len(tables))
+        else:
+            answer = lib.pondra_request(*asked)
         if not answer:  # (the handle is closed or wrong: no retry makes sense)
             raise RuntimeError(_last_error())
         body = _Body(lib, answer)  # (from here, closing it frees the answer: Ctrl-C included)
@@ -210,7 +265,7 @@ def opener(db):
             if stream:
                 answered, body = Response(status, head, io.BufferedReader(body)), None
                 return answered
-            return Response(status, head, io.BytesIO(body.readall()))
+            return Response(status, head, _Given(body.table()) if head.get("content-type") == _BATCHES else io.BytesIO(body.readall()))
         finally:
             if body is not None:
                 body.close()

@@ -19,7 +19,7 @@ const handled = (p) => { p.catch(() => {}); return p; }; // (a promise nobody wa
 const then = (p, fn) => handled(p.then(fn));
 const WORD = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const WITH_START = /^\s*(?:(?:--[^\n]*\n|\/\*[\s\S]*?\*\/)\s*)*WITH\s+(RECURSIVE\s+)?/i;
-const STATEMENT = /^\s*(?:(?:--[^\n]*\n|\/\*[\s\S]*?\*\/)\s*)*(EXPLAIN|SHOW|DESCRIBE)\b/i;
+const STATEMENT = /^\s*(?:(?:--[^\n]*\n|\/\*[\s\S]*?\*\/)\s*)*(EXPLAIN|SHOW|DESCRIBE|DESC)\b/i;
 
 let ids = 0; // (frame.py's `_ids`: the names of the steps, _1, _2…, and of the joins' sides)
 const nextId = () => ++ids;
@@ -602,7 +602,7 @@ export class Frame {
   }
 
   _probe() {
-    if (!this._types) this._types = handled(this._step((r) => `SELECT * FROM ${r} LIMIT 0`)._typed());
+    if (!this._types) this._types = handled((this._statement() ? this : this._step((r) => `SELECT * FROM ${r} LIMIT 0`))._typed());
     return this._types;
   }
 
