@@ -9805,6 +9805,50 @@ mod tests {
         Ok(texts(crate::statement::whole(ran).await?.rows).join("\n"))
     }
 
+    /// An UPDATE or a DELETE sent again with other values finds its rows by the plan kept for its form, the values its SET gives
+    /// apart (`change::read_rows`), and writes what one planned for its own values does: a table of the same columns has its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_change_sent_again_takes_the_plan_kept_for_its_form() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move { run_sql(&app, &node, &sql).await }
+            };
+            for t in ["a", "b"] {
+                run(format!("CREATE TABLE {t} (id INT PRIMARY KEY, v INT DEFAULT 9, w TEXT, d VARCHAR(3))")).await.unwrap();
+                run(format!("INSERT INTO {t} SELECT i, i, '{t}' || i % 4, 'x' FROM generate_series(1, 8) g(i)")).await.unwrap();
+            }
+            run("CREATE TABLE s (id INT, w TEXT)".into()).await.unwrap();
+            run("INSERT INTO s SELECT i, 's' || i FROM generate_series(1, 8) g(i)".into()).await.unwrap();
+            let plans = app.lake.state::<crate::kept_plans::KeptPlans>().unwrap();
+            let told = |sql: &str, values: &[&str]| values.iter().enumerate().fold(sql.to_string(), |s, (i, v)| s.replace(&format!("${}", i + 1), v));
+            // (each statement with its runs' values, how many of them took a plan, and the rows its table has then)
+            for (sql, runs, taken, table, left) in [
+                ("UPDATE a SET v = $1, d = $2 WHERE w = $3", vec![["11", "'p'", "'a1'"], ["12", "'q'", "'a2'"], ["13", "'r'", "'a3'"], ["14", "'it'''", "'a0'"]], 2, "a", "1|11|a1|p, 2|12|a2|q, 3|13|a3|r, 4|14|a0|it', 5|11|a1|p, 6|12|a2|q, 7|13|a3|r, 8|14|a0|it'"),
+                // (no number it has a plan for, and words: planned as they are)
+                ("UPDATE a SET v = $1, d = $2 WHERE w = $3", vec![["-1", "'p'", "'a1'"], ["NULL", "'q'", "'a2'"], ["DEFAULT", "'r'", "'a3'"]], 0, "a", "1|-1|a1|p, 2||a2|q, 3|9|a3|r, 4|14|a0|it', 5|-1|a1|p, 6||a2|q, 7|9|a3|r, 8|14|a0|it'"),
+                // (each table's own rows, though both are read by one name)
+                ("UPDATE a SET w = s.w, v = $1 FROM s WHERE s.id = a.id AND s.id > $2 AND a.d <> $3", vec![["1", "7", "'z'"], ["2", "6", "'z'"], ["3", "5", "'y'"]], 1, "a", "1|-1|a1|p, 2||a2|q, 3|9|a3|r, 4|14|a0|it', 5|-1|a1|p, 6|3|s6|q, 7|3|s7|r, 8|3|s8|it'"),
+                ("UPDATE b SET w = s.w, v = $1 FROM s WHERE s.id = b.id AND s.id > $2 AND b.d <> $3", vec![["1", "7", "'z'"], ["2", "6", "'z'"], ["3", "5", "'y'"]], 1, "b", "1|1|b1|x, 2|2|b2|x, 3|3|b3|x, 4|4|b0|x, 5|5|b1|x, 6|3|s6|x, 7|3|s7|x, 8|3|s8|x"),
+                ("DELETE FROM b WHERE w = $1 AND v < $2 AND d = $3", vec![["'b1'", "3", "'x'"], ["'b2'", "3", "'x'"], ["'b3'", "1", "'x'"], ["'b0'", "9", "'x'"]], 2, "b", "3|3|b3|x, 5|5|b1|x, 6|3|s6|x, 7|3|s7|x, 8|3|s8|x"),
+            ] {
+                let before = plans.taken();
+                for values in &runs {
+                    run(told(sql, values)).await.unwrap_or_else(|e| panic!("{sql} {values:?}: {e:#}"));
+                }
+                assert_eq!(plans.taken() - before, taken, "{sql}");
+                let rows = run(format!("SELECT string_agg(id || '|' || coalesce(v::text, '') || '|' || w || '|' || d, ', ' ORDER BY id) FROM {table}")).await.unwrap();
+                assert_eq!(rows, left, "{sql}");
+            }
+            // (a value its column doesn't take is refused where a kept plan gave its rows too)
+            let long = run("UPDATE a SET v = 5, d = 'long' WHERE w = 's7'".into()).await.unwrap_err();
+            assert!(format!("{long:#}").contains("too long for type character varying(3)"), "{long:#}");
+        }
+        .await
+    }
+
     /// A statement sent again with other values takes the plan kept for its form (`kept_plans`) and answers as one planned for its
     /// own values does: over rows in the log, in files and in both, with a LIMIT of its own, a value its column's type can't
     /// hold, and once its table is another one of the name. One where a value says more than what is compared is planned each time.
