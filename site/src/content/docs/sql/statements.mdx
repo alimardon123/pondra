@@ -1232,7 +1232,9 @@ one script's (statements sent together over HTTP).
   `session_user`, `current_role`) is who is asking, at every door the same way: the Postgres port's
   user, a request's user or token, so a view `WHERE owner = current_user` answers each reader their
   own rows. A bare `user` stays a column's name, as in DuckDB. Each, written as a column on its own,
-  is named as Postgres names it (`SELECT current_user` is a column `current_user`).
+  is named as Postgres names it (`SELECT current_user` is a column `current_user`). At the Postgres
+  port a bare `user` in a view, a macro or a function is stored as `current_user`. A table's `DEFAULT`
+  and `CHECK` can't say who is asking yet (`0A000`): give the column its value in each `INSERT`.
 - A session lasts as long as its connection: a Postgres connection, an HTTP `x-pondra-session`, a
   console tab, the Python or JavaScript client's connection, or one script's statements.
 
