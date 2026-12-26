@@ -128,6 +128,39 @@ SELECT id FROM qd WHERE k = ANY('{1.005, 2.5}') OR '1.005' = ANY(ARRAY[k]) OR k 
 3
 4
 
+# And one past the digits it has before it: every value of a NUMERIC(8, 2) is under 12345678.9 (the comparison was refused as
+# an overflow).
+query IBBBBBB
+SELECT id, x < '12345678.9', x = '1000000', '-1000000.00' < x, x IS DISTINCT FROM '12345678901', x > '-000000001.00', x <> '0012345678.90' FROM qd ORDER BY id
+----
+1 true false true true true true
+2 true false true true true true
+3 true false true true true true
+4 NULL NULL NULL true NULL NULL
+
+query I
+SELECT id FROM qd WHERE k < '1000000' AND k NOT BETWEEN '1.01' AND '12345678.9'
+----
+1
+
+query I
+SELECT id FROM qd WHERE k IN ('12345678.9', '2.5') OR k = ANY('{98765432.1, 9}') ORDER BY id
+----
+3
+4
+
+query I
+SELECT id FROM qd WHERE k = '12345678.9'
+----
+
+query IBBB
+SELECT id, coalesce(x, '12345678.9') > 1000000, greatest(x, '12345678.9') = 12345678.9, nullif(x, '12345678.9') = x FROM qd ORDER BY id
+----
+1 false true true
+2 false true true
+3 false true true
+4 true true NULL
+
 statement ok
 UPDATE qd SET id = 0 WHERE x = '1.005'
 
