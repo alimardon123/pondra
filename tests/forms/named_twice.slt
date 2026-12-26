@@ -116,3 +116,15 @@ SELECT a, b FROM nt_r WHERE a > 5 ORDER BY 1
 ----
 10 20
 30 3
+
+# An alias that the WHERE of an ARRAY's query reads, or a key of it that is more than the alias (DuckDB's; Postgres refuses both).
+query T
+SELECT ARRAY(SELECT b * 10 AS big FROM nt_r WHERE big > 10 ORDER BY big DESC)::text
+----
+[200, 30, 30, 20]
+
+query IT
+SELECT a, ARRAY(SELECT b * 10 AS big FROM nt_r i WHERE i.a = o.a ORDER BY 0 - big)::text FROM nt_r o WHERE a < 3 GROUP BY a ORDER BY a
+----
+1 [20, 10]
+2 [10]
