@@ -193,7 +193,7 @@ fn pivoted(a: &Aggregate, always: bool) -> Result<Option<LogicalPlan>> {
 /// otherwise a hash and a probe of several keys take about what five CASEs do, and more as the groups outgrow the cache:
 /// 2.9 million of TPC-DS's sales by item and store, 216,000 groups, took 81 ms for the 45 of three CASEs by item.
 fn pays(a: &Aggregate, keys: &[Expr], saved: u64) -> bool {
-    if near(&a.input, keys).is_some() {
+    if near(&a.input, keys, 1).is_some() {
         return saved >= 2;
     }
     let Some(input) = weighed(&a.input) else { return false };

@@ -655,11 +655,11 @@ mod tests {
             (format!("SELECT name, s FROM ({late}) AS q UNION ALL SELECT name, id FROM places"), false),
         ] {
             let plan = crate::frugal::trying(true, async {
-                let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+                let plan = ctx.sql(&sql).await.unwrap().create_physical_plan().await.unwrap();
                 assert!(crate::frugal::rests(), "{sql}");
-                datafusion::common::Result::Ok(plan)
+                plan
             });
-            let plan = plan.await?;
+            let plan = plan.await;
             assert_eq!(settled(&plan), waits, "{}", datafusion::physical_plan::displayable(plan.as_ref()).indent(false));
         }
         let (refused, tries) = asked("(9223372036854775807, -5, 3)").await;
