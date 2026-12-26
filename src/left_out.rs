@@ -83,7 +83,7 @@ impl Look {
     const APART: usize = 16;
 
     fn of(keys: &[i64]) -> Look {
-        let mut set = |bits: &mut Vec<u64>, at: usize| bits[at / 64] |= 1 << (at % 64);
+        let set = |bits: &mut Vec<u64>, at: usize| bits[at / 64] |= 1 << (at % 64);
         let span = keys.first().zip(keys.last()).map_or(0, |(least, most)| most.abs_diff(*least));
         if span < keys.len() as u64 * Look::CLOSE {
             let mut bits = vec![0; span as usize / 64 + 1];
@@ -178,8 +178,11 @@ fn before<T: Copy>(all: &[T], so: impl Fn(T) -> bool) -> usize {
 }
 
 impl LeftOut {
-    /// The rows of a batch that stay, for a scan: all of them once it leaves nothing out any more (`rest`).
-    pub(crate) fn scanned(&self, key: &Cell, ends: Option<(i64, i64)>) -> Result<Kept> { if self.off() { Ok(Kept::All) } else { self.rest(key, ends) } }
+    /// The rows of a batch that stay, for a scan: all of them where the join above leaves them out, which told no keys or whose scan
+    /// this is no more (`rest`).
+    pub(crate) fn scanned(&self, key: &Cell, ends: Option<(i64, i64)>) -> Result<Kept> {
+        if self.off() || self.keys.get().is_none() { Ok(Kept::All) } else { self.rest(key, ends) }
+    }
 
     /// The rows of a batch that stay, by `key`, its key's column as it is held; `ends`: its least and greatest key, where known.
     fn rest(&self, key: &Cell, ends: Option<(i64, i64)>) -> Result<Kept> {
