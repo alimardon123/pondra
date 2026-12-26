@@ -13,7 +13,7 @@
 //!
 //! It pays where one sum stands for three CASEs or more, and the CASEs a row is no longer asked are more work than finding its
 //! group by the conditions' columns too (`pays`).
-use crate::few_groups::{by_place, MOST};
+use crate::few_groups::{near, MANY};
 use crate::fvar::is_whole;
 use crate::optimize::weighed;
 use datafusion::arrow::datatypes::DataType;
@@ -31,7 +31,6 @@ const FIRST: &str = "__pivot_";
 const SECOND: &str = "__pivot_by_";
 /// The rows there are for each group of the first grouping, at the least, and in all.
 const ROWS_A_GROUP: u64 = 16;
-const ROWS: u64 = 100_000;
 
 #[derive(Debug, Default)]
 pub(crate) struct Pivoted {
@@ -224,11 +223,12 @@ fn pivoted(a: &Aggregate, always: bool) -> Result<Option<LogicalPlan>> {
 /// otherwise a hash and a probe of several keys take about what five CASEs do, and more as the groups outgrow the cache:
 /// 2.9 million of TPC-DS's sales by item and store, 216,000 groups, took 81 ms for the 45 of three CASEs by item.
 fn pays(a: &Aggregate, keys: &[Expr], saved: u64) -> bool {
+    if near(&a.input, keys).is_some() {
+        return saved >= 2;
+    }
     let Some(input) = weighed(&a.input) else { return false };
-    let Some(groups) = keys.iter().try_fold(1u64, |all, k| Some(all.saturating_mul(input.of(k)?.max(1)))) else { return false };
-    let near = groups <= MOST as u64 && keys.iter().all(|k| k.get_type(a.input.schema()).is_ok_and(|t| by_place(&t)));
-    let worth = if near { 2 } else { 5 + groups / 60_000 };
-    input.rows >= ROWS.max(groups.saturating_mul(ROWS_A_GROUP)) && saved >= worth
+    let Some(groups) = input.groups(keys) else { return false };
+    input.rows >= MANY.max(groups.saturating_mul(ROWS_A_GROUP)) && saved >= 5 + groups / 60_000
 }
 
 #[cfg(test)]

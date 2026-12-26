@@ -233,11 +233,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    that give no aggregate an argument and join by equalities (the dimensions), is planned as a grouping of the rest by
    the columns the dimensions join on and its own grouped columns (all of fixed width), the dimensions joined to those
    groups, and the grouping done again: a sum of sums (never a float's: its one sum is rounded once, `fsum.rs`), a sum
-   of counts (0 for none), a least of least values, a greatest of greatest, an integer's average as its sum over its
-   count. A grouping with no aggregate (a DISTINCT, which would be grouped again and again), DISTINCT, FILTER or ORDER BY
+   of counts (0 for none), a least of least values and a greatest of greatest by the query's own functions (DataFusion's
+   lose a NaN), an integer's average as its sum over its count. A grouping with no aggregate (a DISTINCT, which would be grouped again and again), DISTINCT, FILTER or ORDER BY
    inside an aggregate, any other aggregate, a filtered dimension, and one text column alone (TPC-DS q05 was 8% slower)
-   leave the plan as it was. It looks through a projection of columns as they are (the join order puts one over the
-   joins it reorders) and runs just after the join order. At SF10 in process against main: TPC-DS q22 3.46 -> 0.42 s,
+   leave the plan as it was. Where the rest's groups are found by their keys' places (`few_groups::near`: whole numbers,
+   8,192 groups or fewer, 16 rows each) it is grouped first by any number of keys, whatever the dimensions give the
+   grouping, and they may be filtered, as long as the joins keep half of its rows: TPC-DS q99 at SF5 57 -> 41 ms, q70
+   93 -> 49. It looks through a projection of columns as they are (the join order puts one over the joins it reorders)
+   and runs just after the join order. At SF10 in process against main: TPC-DS q22 3.46 -> 0.42 s,
    q86 0.079 -> 0.070, q23 1.89 -> 1.80; every other TPC-H and TPC-DS plan as it was; the same answers.
    `cargo test --lib eager::`
 480. **A filter works its conditions out in turn** (`in_turn.rs`): each on the rows the ones before it kept, and on only

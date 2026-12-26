@@ -27,7 +27,7 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{internal_err, Result};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::TaskContext;
-use datafusion::logical_expr::{EmitTo, GroupsAccumulator};
+use datafusion::logical_expr::{EmitTo, Expr, ExprSchemable, GroupsAccumulator, LogicalPlan};
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::GroupsAccumulatorAdapter;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
@@ -107,8 +107,23 @@ impl Kind {
     }
 }
 
-/// Whether a key of this type is a whole number, by whose place its rows' group may be found (`Places`).
-pub(crate) fn by_place(key: &DataType) -> bool { matches!(Kind::of(key), Some(Kind::Fixed(1..=8))) }
+/// Whether `keys` are whole numbers all, by whose places the groups of `plan`'s rows may be found (`Places`).
+pub(crate) fn by_places(plan: &LogicalPlan, keys: &[Expr]) -> bool {
+    keys.iter().all(|k| k.get_type(plan.schema()).is_ok_and(|t| matches!(Kind::of(&t), Some(Kind::Fixed(1..=8)))))
+}
+
+/// How many rows `plan` gives, by the tables' counts, where they are many and their few groups by `keys` are found by their places.
+pub(crate) fn near(plan: &LogicalPlan, keys: &[Expr]) -> Option<u64> {
+    if !by_places(plan, keys) {
+        return None;
+    }
+    let all = crate::optimize::weighed(plan)?;
+    let groups = all.groups(keys)?;
+    (groups <= MOST as u64 && all.rows >= MANY.max(groups * ROWS_A_GROUP as u64)).then_some(all.rows)
+}
+
+/// The rows that are worth a plan of their own, at least.
+pub(crate) const MANY: u64 = 100_000;
 
 /// The groups' keys, a word a key column each, and an open-addressed table of their numbers.
 struct Table {
