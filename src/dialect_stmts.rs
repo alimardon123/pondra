@@ -96,6 +96,12 @@ pub static DIALECT_STMTS: BuiltIn = BuiltIn {
     },
 };
 
+/// Whether `word` is one of the words `REFUSED`'s entries name (not `*`), in any case: a clause word of another database's
+/// statement is no installed extension's clause (`clauses::reserved`).
+pub(crate) fn names(word: &str) -> bool {
+    REFUSED.iter().any(|e| e.words.iter().any(|w| *w != "*" && w.eq_ignore_ascii_case(word)))
+}
+
 /// What an entry of `REFUSED` says of `sql`, one statement: `headed`'s words.
 fn read(sql: &str) -> Option<String> {
     let tokens = crate::text::tokens(sql)?.solid_tokens();

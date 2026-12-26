@@ -1,0 +1,442 @@
+# The first rows of a LEFT JOIN by its kept side's columns: taken there, then joined. Each answer is Postgres 16's, with the rows in the
+# log, in files, and in both.
+statement ok
+CREATE TABLE pg_o (id INT PRIMARY KEY, c INT, day DATE, total NUMERIC(8,2), note TEXT)
+
+statement ok
+CREATE TABLE pg_c (id INT PRIMARY KEY, name TEXT, town INT)
+
+statement ok
+CREATE TABLE pg_t (id INT PRIMARY KEY, town TEXT)
+
+statement ok
+CREATE TABLE pg_g (c INT, tag TEXT)
+
+# 1. In the log
+statement ok
+INSERT INTO pg_o SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE i % 40 END, DATE '2025-01-01' + i % 30, i % 90 + 0.25, CASE WHEN i % 5 = 0 THEN NULL ELSE 'n' || i % 11 END FROM generate_series(1, 400) g(i)
+
+statement ok
+INSERT INTO pg_c SELECT i, 'c' || i, i % 6 FROM generate_series(1, 33) g(i)
+
+statement ok
+INSERT INTO pg_t SELECT i, 't' || i FROM generate_series(1, 4) g(i)
+
+statement ok
+INSERT INTO pg_g SELECT i % 20, 'g' || i FROM generate_series(1, 50) g(i)
+
+query IT
+SELECT o.id, c.name FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c ORDER BY o.id DESC LIMIT 5
+----
+400 NULL
+399 NULL
+398 NULL
+397 NULL
+396 NULL
+
+query IT
+SELECT o.id, c.name FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c WHERE o.id < 200 AND o.note = 'n3' ORDER BY o.id DESC LIMIT 5 OFFSET 3
+----
+146 c26
+124 c4
+113 c33
+102 c22
+91 NULL
+
+query ITT
+SELECT o.id, c.name, t.town FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c LEFT JOIN pg_t t ON t.id = c.town ORDER BY o.day DESC NULLS LAST, o.id LIMIT 6
+----
+29 c29 NULL
+59 c19 t1
+89 c9 t3
+119 NULL NULL
+149 c29 NULL
+179 c19 t1
+
+query ITT
+SELECT o.id, c.name, t.town FROM pg_o o LEFT JOIN (pg_c c JOIN pg_t t ON t.id = c.town) ON c.id = o.c ORDER BY o.day DESC NULLS FIRST, o.id LIMIT 6
+----
+29 NULL NULL
+59 c19 t1
+89 c9 t3
+119 NULL NULL
+149 NULL NULL
+179 c19 t1
+
+query IT
+SELECT o.id, g.tag FROM pg_o o LEFT JOIN pg_g g ON g.c = o.c ORDER BY o.id DESC, g.tag LIMIT 7
+----
+400 g20
+400 g40
+399 NULL
+398 NULL
+397 NULL
+396 NULL
+395 NULL
+
+query I
+SELECT o.id FROM pg_o o LEFT JOIN pg_g g ON g.c = o.c ORDER BY o.id DESC LIMIT 9
+----
+400
+400
+399
+398
+397
+396
+395
+394
+393
+
+query IT
+SELECT o.id, c.name FROM pg_c c RIGHT JOIN pg_o o ON c.id = o.c ORDER BY o.note NULLS FIRST, o.id LIMIT 5
+----
+5 c5
+10 c10
+15 c15
+20 c20
+25 c25
+
+query IRT
+SELECT o.id, o.total * 2 AS twice, c.name FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c ORDER BY twice DESC, o.id LIMIT 4
+----
+89 178.5 c9
+179 178.5 c19
+269 178.5 c29
+359 178.5 NULL
+
+query IT
+SELECT o.id, c.name FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c WHERE c.id IS NULL ORDER BY o.id DESC LIMIT 5
+----
+400 NULL
+399 NULL
+398 NULL
+397 NULL
+396 NULL
+
+query IT
+SELECT o.id, c.name FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c WHERE c.town = 2 ORDER BY o.id DESC LIMIT 5
+----
+386 c26
+380 c20
+374 c14
+368 c8
+362 c2
+
+query II
+SELECT o.id, (SELECT count(*) FROM pg_g g WHERE g.c = o.c) AS tags FROM pg_o o ORDER BY o.id DESC LIMIT 5
+----
+400 2
+399 0
+398 0
+397 0
+396 0
+
+query II
+SELECT count(*), sum(x.id) FROM (SELECT o.id FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c ORDER BY o.total, o.id LIMIT 10) x
+----
+10 1807
+
+query IT
+SELECT x.id, t.town FROM (SELECT o.id, c.town FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c ORDER BY o.id LIMIT 8) x LEFT JOIN pg_t t ON t.id = x.town ORDER BY x.id DESC LIMIT 3
+----
+8 t2
+7 NULL
+6 NULL
+
+query II
+SELECT o.id, p.id FROM pg_o o LEFT JOIN pg_o p ON p.id = o.id - 1 ORDER BY o.id LIMIT 3
+----
+1 NULL
+2 1
+3 2
+
+query IT
+SELECT o.id, c.name FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c ORDER BY o.id LIMIT 0
+----
+
+# 2. In files
+statement ok
+CHECKPOINT
+
+query IT
+SELECT o.id, c.name FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c ORDER BY o.id DESC LIMIT 5
+----
+400 NULL
+399 NULL
+398 NULL
+397 NULL
+396 NULL
+
+query IT
+SELECT o.id, c.name FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c WHERE o.id < 200 AND o.note = 'n3' ORDER BY o.id DESC LIMIT 5 OFFSET 3
+----
+146 c26
+124 c4
+113 c33
+102 c22
+91 NULL
+
+query ITT
+SELECT o.id, c.name, t.town FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c LEFT JOIN pg_t t ON t.id = c.town ORDER BY o.day DESC NULLS LAST, o.id LIMIT 6
+----
+29 c29 NULL
+59 c19 t1
+89 c9 t3
+119 NULL NULL
+149 c29 NULL
+179 c19 t1
+
+query ITT
+SELECT o.id, c.name, t.town FROM pg_o o LEFT JOIN (pg_c c JOIN pg_t t ON t.id = c.town) ON c.id = o.c ORDER BY o.day DESC NULLS FIRST, o.id LIMIT 6
+----
+29 NULL NULL
+59 c19 t1
+89 c9 t3
+119 NULL NULL
+149 NULL NULL
+179 c19 t1
+
+query IT
+SELECT o.id, g.tag FROM pg_o o LEFT JOIN pg_g g ON g.c = o.c ORDER BY o.id DESC, g.tag LIMIT 7
+----
+400 g20
+400 g40
+399 NULL
+398 NULL
+397 NULL
+396 NULL
+395 NULL
+
+query I
+SELECT o.id FROM pg_o o LEFT JOIN pg_g g ON g.c = o.c ORDER BY o.id DESC LIMIT 9
+----
+400
+400
+399
+398
+397
+396
+395
+394
+393
+
+query IT
+SELECT o.id, c.name FROM pg_c c RIGHT JOIN pg_o o ON c.id = o.c ORDER BY o.note NULLS FIRST, o.id LIMIT 5
+----
+5 c5
+10 c10
+15 c15
+20 c20
+25 c25
+
+query IRT
+SELECT o.id, o.total * 2 AS twice, c.name FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c ORDER BY twice DESC, o.id LIMIT 4
+----
+89 178.5 c9
+179 178.5 c19
+269 178.5 c29
+359 178.5 NULL
+
+query IT
+SELECT o.id, c.name FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c WHERE c.id IS NULL ORDER BY o.id DESC LIMIT 5
+----
+400 NULL
+399 NULL
+398 NULL
+397 NULL
+396 NULL
+
+query IT
+SELECT o.id, c.name FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c WHERE c.town = 2 ORDER BY o.id DESC LIMIT 5
+----
+386 c26
+380 c20
+374 c14
+368 c8
+362 c2
+
+query II
+SELECT o.id, (SELECT count(*) FROM pg_g g WHERE g.c = o.c) AS tags FROM pg_o o ORDER BY o.id DESC LIMIT 5
+----
+400 2
+399 0
+398 0
+397 0
+396 0
+
+query II
+SELECT count(*), sum(x.id) FROM (SELECT o.id FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c ORDER BY o.total, o.id LIMIT 10) x
+----
+10 1807
+
+query IT
+SELECT x.id, t.town FROM (SELECT o.id, c.town FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c ORDER BY o.id LIMIT 8) x LEFT JOIN pg_t t ON t.id = x.town ORDER BY x.id DESC LIMIT 3
+----
+8 t2
+7 NULL
+6 NULL
+
+query II
+SELECT o.id, p.id FROM pg_o o LEFT JOIN pg_o p ON p.id = o.id - 1 ORDER BY o.id LIMIT 3
+----
+1 NULL
+2 1
+3 2
+
+query IT
+SELECT o.id, c.name FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c ORDER BY o.id LIMIT 0
+----
+
+# 3. In both
+statement ok
+DELETE FROM pg_o WHERE id > 395
+
+statement ok
+INSERT INTO pg_o VALUES (900, 1, DATE '2026-01-01', 1, NULL), (901, 99, NULL, 2, 'last')
+
+statement ok
+UPDATE pg_c SET name = 'changed' WHERE id IN (1, 35, 11)
+
+statement ok
+INSERT INTO pg_g VALUES (1, 'new'), (1, 'newer')
+
+query IT
+SELECT o.id, c.name FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c ORDER BY o.id DESC LIMIT 5
+----
+901 NULL
+900 changed
+395 NULL
+394 NULL
+393 c33
+
+query IT
+SELECT o.id, c.name FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c WHERE o.id < 200 AND o.note = 'n3' ORDER BY o.id DESC LIMIT 5 OFFSET 3
+----
+146 c26
+124 c4
+113 c33
+102 c22
+91 NULL
+
+query ITT
+SELECT o.id, c.name, t.town FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c LEFT JOIN pg_t t ON t.id = c.town ORDER BY o.day DESC NULLS LAST, o.id LIMIT 6
+----
+900 changed t1
+29 c29 NULL
+59 c19 t1
+89 c9 t3
+119 NULL NULL
+149 c29 NULL
+
+query ITT
+SELECT o.id, c.name, t.town FROM pg_o o LEFT JOIN (pg_c c JOIN pg_t t ON t.id = c.town) ON c.id = o.c ORDER BY o.day DESC NULLS FIRST, o.id LIMIT 6
+----
+901 NULL NULL
+900 changed t1
+29 NULL NULL
+59 c19 t1
+89 c9 t3
+119 NULL NULL
+
+query IT
+SELECT o.id, g.tag FROM pg_o o LEFT JOIN pg_g g ON g.c = o.c ORDER BY o.id DESC, g.tag LIMIT 7
+----
+901 NULL
+900 g1
+900 g21
+900 g41
+900 new
+900 newer
+395 NULL
+
+query I
+SELECT o.id FROM pg_o o LEFT JOIN pg_g g ON g.c = o.c ORDER BY o.id DESC LIMIT 9
+----
+901
+900
+900
+900
+900
+900
+395
+394
+393
+
+query IT
+SELECT o.id, c.name FROM pg_c c RIGHT JOIN pg_o o ON c.id = o.c ORDER BY o.note NULLS FIRST, o.id LIMIT 5
+----
+5 c5
+10 c10
+15 c15
+20 c20
+25 c25
+
+query IRT
+SELECT o.id, o.total * 2 AS twice, c.name FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c ORDER BY twice DESC, o.id LIMIT 4
+----
+89 178.5 c9
+179 178.5 c19
+269 178.5 c29
+359 178.5 NULL
+
+query IT
+SELECT o.id, c.name FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c WHERE c.id IS NULL ORDER BY o.id DESC LIMIT 5
+----
+901 NULL
+395 NULL
+394 NULL
+392 NULL
+385 NULL
+
+query IT
+SELECT o.id, c.name FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c WHERE c.town = 2 ORDER BY o.id DESC LIMIT 5
+----
+386 c26
+380 c20
+374 c14
+368 c8
+362 c2
+
+query II
+SELECT o.id, (SELECT count(*) FROM pg_g g WHERE g.c = o.c) AS tags FROM pg_o o ORDER BY o.id DESC LIMIT 5
+----
+901 0
+900 5
+395 0
+394 0
+393 0
+
+query II
+SELECT count(*), sum(x.id) FROM (SELECT o.id FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c ORDER BY o.total, o.id LIMIT 10) x
+----
+10 2705
+
+query IT
+SELECT x.id, t.town FROM (SELECT o.id, c.town FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c ORDER BY o.id LIMIT 8) x LEFT JOIN pg_t t ON t.id = x.town ORDER BY x.id DESC LIMIT 3
+----
+8 t2
+7 NULL
+6 NULL
+
+query II
+SELECT o.id, p.id FROM pg_o o LEFT JOIN pg_o p ON p.id = o.id - 1 ORDER BY o.id LIMIT 3
+----
+1 NULL
+2 1
+3 2
+
+query IT
+SELECT o.id, c.name FROM pg_o o LEFT JOIN pg_c c ON c.id = o.c ORDER BY o.id LIMIT 0
+----
+
+statement ok
+DROP TABLE pg_o
+
+statement ok
+DROP TABLE pg_c
+
+statement ok
+DROP TABLE pg_t
+
+statement ok
+DROP TABLE pg_g
