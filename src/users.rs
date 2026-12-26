@@ -955,6 +955,28 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
     Ok(out)
 }
 
+/// Refuses the first user who signs in at an open node, where they are no superuser: from then on the node answers nobody else (`any`), and
+/// this one could grant nothing, not even to themself. The node's own work, and the command line on its machine (`pondra token`), may.
+pub(crate) async fn may_lock(app: &crate::app::App, ddls: &[crate::ddl::Ddl], by: &crate::auth::Principal) -> Result<()> {
+    for d in ddls {
+        let (name, superuser) = match d {
+            crate::ddl::Ddl::Users(Change::Create { name, login: true, verifier: Some(_), superuser, .. }) => (name, Some(*superuser)),
+            crate::ddl::Ddl::Users(Change::Alter { name, verifier: Some(_), superuser, .. }) => (name, *superuser),
+            crate::ddl::Ddl::Users(Change::CreateToken { user, .. }) => (user, None),
+            _ => continue,
+        };
+        if by.door == "node" || !app.open().await {
+            return Ok(());
+        }
+        let superuser = match superuser {
+            Some(is) => is,
+            None => app.lake.cat.get::<User>(&user_key(name)).await?.is_none_or(|u| u.superuser), // (none there: its own refusal says so)
+        };
+        ensure!(superuser, crate::codes::coded("55000", format!("{name} would be the first user to sign in here, and from then on every connection must, with no superuser among them to grant anything: run CREATE USER root PASSWORD '…' SUPERUSER first, then this one as root")));
+    }
+    Ok(())
+}
+
 /// The lake's first user, when it has no user or role at all: `pondra`, a superuser, and a token for
 /// it (`first`), returned to be shown once. A node on the network with no token makes it before it
 /// serves anyone (`cli.rs`), since otherwise whoever asks is an admin. None: the lake had users.

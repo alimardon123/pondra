@@ -393,14 +393,26 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    DISTINCT and ordered aggregates, those that go by their rows' order (`kept_order::exec_in_turn`), and those whose state is a
    list, stay with DataFusion's.
    `cargo test --lib sets_once::`, `tests/forms/grouping_sets.slt`
+582. **Several distinct counts of one column answer as each would alone** (`one_set.rs`, ADR-121). Four or more `count(DISTINCT x)`
+   of one GROUP BY, each under a FILTER or none, are `count_distinct_by(x, filters…)`: one set of (group, value) with a bit a filter. Only a plain column's
+   values, and only filters that can't fail, since both are worked out for every row there. Its text tells every cast's type and bracket
+   (`human_display`): `reuse.rs` runs two subplans of one text once. All sets hash alike, a group only moving its values on, so a merge fills one front to
+   back, and makes room for what is new of a run first, or the merge is quadratic. `cargo test --lib one_set::`
 588. **A nested loop join reads the side it holds once** (`nested_rows.rs`). Into memory, or to disk from the batch on whose memory
    is refused; the join is given rows it may read again. From disk, a join that hands up held rows by whether they were met (LEFT,
    FULL, EXISTS, NOT EXISTS, a mark) reads its other side as one partition: DataFusion's own way there hands each such row up
    once for each partition of it.
    `cargo test --lib nested_rows::`
-594. **A set that hands each key on once is only ever a saving** (`keys_once.rs`, ADR-130). The side of a semi, anti or mark join that only says
-   which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the first row of a key always goes on, a set is let
-   go of (its keys too many, no memory, too few repeats) only once its batch is handed on, and no set outlives a run or is shared by partitions, for a plan may run again. Its
-   keys are all the join reads of that side, its filter's columns too; a join whose filter draws anew for each pair (`random()`), or by a key the set takes for one and the join for two (a
-   float's zeros), is left alone.
+589. **A join by a range gives the nested loop's rows** (`range_join.rs`). Where a nested loop's condition holds a comparison between
+   the sides over numbers, moments or booleans, the held side is sorted by it and each row of the other side looks its rows up;
+   what else the condition says is asked of the pairs left. The values are compared as `packed_sort::places` tells them (-0.0 is
+   0.0), a NULL meets nothing. A condition that may fail on a row the others settle isn't looked up by (`undecided`). Under 24
+   held rows, or refused memory, it is the nested loop. A spread query's steps know it as that (`spmd`: its line says `join_type=`).
+   `cargo test --lib range_join::`, tests/forms/range_joins.slt
+594. **A set that hands each key on once is only ever a saving** (`keys_once.rs`, ADR-130). The side of a semi, anti or mark join that
+   only says which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the
+   first row of a key always goes on, a set is let go of (its keys too many, no memory, too few repeats, more keys than the plan
+   was told) only once its batch is handed on, and no set outlives a run or is shared by partitions, for a plan may run again. Its
+   keys are all the join reads of that side, its filter's columns too. A join is left alone whose filter draws anew for each pair
+   (`random()`), or tells two values apart that the set takes for one (a float's zeros, which a join's own keys take for one too).
    `cargo test --lib keys_once::`

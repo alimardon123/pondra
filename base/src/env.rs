@@ -32,18 +32,8 @@ pub fn who(name: &str) -> Option<Who> {
 pub fn give<K: AsRef<str>, V: Into<String>>(options: impl IntoIterator<Item = (K, V)>) -> anyhow::Result<()> {
     let mut named: BTreeMap<String, (String, String)> = BTreeMap::new();
     for (key, value) in options {
-        let (key, name) = (key.as_ref().to_string(), full(key.as_ref()));
-        if let Some(why) = crate::settings::renamed(&key) {
-            anyhow::bail!(why);
-        }
-        match who(&name) {
-            Some(Node) => {}
-            Some(Command) => anyhow::bail!("{key} is the command line's, not a node's setting"),
-            Some(Starter) => anyhow::bail!("{key} is set by the program that starts a node, not given"),
-            Some(Standard) => anyhow::bail!("{key} is another standard's variable, read from the environment, not given"),
-            Some(Test | Session) | None => anyhow::bail!("{key} isn't a setting{}", nearest(&key).map(|n| format!(" (did you mean {n}?)")).unwrap_or_default()),
-        }
-        named.insert(name, (key, value.into()));
+        let key = key.as_ref();
+        named.insert(a_nodes(key)?, (key.to_string(), value.into()));
     }
     let values = named.iter().map(|(name, (_, value))| (name.clone(), value.clone())).collect();
     if GIVEN.set(values).is_ok() {
@@ -53,6 +43,27 @@ pub fn give<K: AsRef<str>, V: Into<String>>(options: impl IntoIterator<Item = (K
         .map(|(name, (key, _))| format!("{key} ({})", get(name).map_or("not set".into(), |v| format!("{v} now")))).collect();
     anyhow::ensure!(changed.is_empty(), "a process's settings are fixed by its first open, so {} can't change: open in a new process for others", changed.join(", "));
     Ok(())
+}
+
+/// The full name of the node's setting that `key` names, refused where it is none.
+fn a_nodes(key: &str) -> anyhow::Result<String> {
+    if let Some(why) = crate::settings::renamed(key) {
+        anyhow::bail!(why);
+    }
+    let name = full(key);
+    match who(&name) {
+        Some(Node) => Ok(name),
+        Some(Command) => anyhow::bail!("{key} is the command line's, not a node's setting"),
+        Some(Starter) => anyhow::bail!("{key} is set by the program that starts a node, not given"),
+        Some(Standard) => anyhow::bail!("{key} is another standard's variable, read from the environment, not given"),
+        Some(Test | Session) | None => anyhow::bail!("{key} isn't a setting{}", nearest(key).map(|n| format!(" (did you mean {n}?)")).unwrap_or_default()),
+    }
+}
+
+/// Refuses to go on where a program that starts this node beside it (`connect()`'s second lake) gave a name that is no node's
+/// setting, as `give` refuses it for a node inside the program: in the environment nothing reads an unknown name.
+pub fn refuse_unknown() -> anyhow::Result<()> {
+    get("PONDRA_GIVEN").unwrap_or_default().split(',').filter(|k| !k.is_empty()).try_for_each(|k| a_nodes(k).map(drop))
 }
 
 /// Refuses to go on while the process's environment holds a name a setting had (`settings::renamed`), as `give` refuses
@@ -315,6 +326,13 @@ mod tests {
         assert_eq!(held(&["PONDRA_SPILL_MB", "PONDRA_CACHE_MB"]).unwrap_err().to_string(),
             "PONDRA_SPILL_MB is now PONDRA_SHUFFLE_MEMORY_MB: a setting's old name is refused, not read; PONDRA_CACHE_MB is now PONDRA_MEMORY_CACHE_MB: a setting's old name is refused, not read");
         assert!(GIVEN.get().is_none(), "a refused give fixes nothing");
+        // (a node beside the program is told the names it was given, and refuses one as `give` does)
+        std::env::set_var("PONDRA_GIVEN", "memory_gb,memry_gb");
+        assert_eq!(refuse_unknown().unwrap_err().to_string(), "memry_gb isn't a setting (did you mean memory_gb?)");
+        std::env::set_var("PONDRA_GIVEN", "memory_gb,cache_gb");
+        assert!(refuse_unknown().is_ok());
+        std::env::remove_var("PONDRA_GIVEN");
+        assert!(refuse_unknown().is_ok(), "started by hand: nothing was given");
 
         // Given wins over the environment, and given empty is unset (the environment unread).
         std::env::set_var("PONDRA_SKEW_MB", "9");
