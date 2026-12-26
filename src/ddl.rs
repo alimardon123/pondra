@@ -2485,6 +2485,7 @@ async fn clone(lake: &Lake, name: &str, from: &str) -> Result<Value> {
             // (its checks are its own: counted under ids of their own, its whole-table rules' totals from the rows it starts with,
             // which are t's now, none coming)
             m.expect.iter_mut().for_each(|e| e.id = uuid::Uuid::new_v4().to_string());
+            m.unproven.iter_mut().for_each(|(_, id)| *id = uuid::Uuid::new_v4().to_string()); // (a VALIDATE under way on the source never takes the clone's marks for its own)
             let rows = m.to_rules()?.schema;
             for e in &m.expect {
                 puts.extend(crate::views::rule_table(lake, e, &rows, Some(&from)).await?);
@@ -3986,7 +3987,8 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
             m.cluster.retain(|c| *c != stored);
             m.merge.remove(&stored);
             crate::constraints::without_column(m, &stored); // (its UNIQUE and the facts naming it go with it, as in Postgres)
-            m.checks.retain(|(_, condition)| !crate::rules::alter::check_reads(condition, column)); // (and its checks)
+            m.checks.retain(|(_, condition)| !crate::rules::alter::check_reads(condition, column)); // (and its checks, with the marks of those said NOT VALID)
+            m.unproven.retain(|(check, _)| m.checks.iter().any(|(name, _)| name == check));
             m.expect.retain(|e| !crate::rules::alter::check_reads(&e.check, column));
             m.drop_column(&stored);
             j!({"dropped": column})
