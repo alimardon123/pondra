@@ -210,7 +210,7 @@ pub(super) async fn keep(app: &crate::app::App, stmt: &Stmt, by: &crate::auth::P
     if follows(lake, &tables).await? {
         return Ok(None);
     }
-    let had = with_own(|t| t.kept.drafted.clone())?;
+    let had = with_own(|t| t.kept.drafted.clone())?.context(NO_SESSION)?;
     let mut under = tables;
     under.extend(had.iter().flat_map(|h| h.after.1.clone()));
     // (begun on what must be there before it, if it reads it: the tables' DDL, and what is carried out after that)
