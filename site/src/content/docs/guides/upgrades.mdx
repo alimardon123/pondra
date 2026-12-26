@@ -114,10 +114,11 @@ time while it takes writes. What follows is what you may have to change.
 - **`IS DISTINCT FROM` ends before `AND` and `OR`**: `hidden IS DISTINCT FROM true OR owner = current_user` is two
   conditions, where 0.33 compared `hidden` with all of `true OR owner = …`. In a grant's `WHERE`, that can show a reader
   rows it did not see before, or hide some: read each such filter in `pondra.grants` before you upgrade.
-- **`current_user` in a view, a macro or a function is whoever reads or calls it**, also in one made through the
+- **`current_user` in a view, a macro, a function or a procedure is whoever reads or calls it**, also in one made through the
   Postgres port, where 0.33 wrote its maker's name in: `WHERE owner = current_user` showed every user the maker's rows.
-  One made there before keeps that name until you make it again with `CREATE OR REPLACE`. A table's `DEFAULT` or `CHECK`
-  that says `current_user` is refused now (`0A000`), and one made before holds its maker's name:
+  One made there before, and a procedure made at any door, keeps that name until you make it again with `CREATE OR
+  REPLACE`. A table's `DEFAULT` or `CHECK` that says `current_user` is refused now (`0A000`), and one made before holds its
+  maker's name:
   `ALTER TABLE t ALTER COLUMN created_by DROP DEFAULT`, and give the column its value in each `INSERT`.
 - **A materialized view that joins `changes(t)`, or a table at a moment that moves (`AT (OFFSET => …)`), runs again as those
   change.** One made before keeps the rows it had until you make it again with `CREATE OR REPLACE`, and so does one whose
