@@ -143,7 +143,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    those of the parts it undoes, whose writes are gone. One taken before the savepoint stays, asked for again since or not. A `DO
    NOTHING` waits for who holds the row it finds and keeps no lock on it (`txn::looked_past`). A request to let go of a part is one an
    older leader reads as asking for nothing, never as a release of all. `cargo test --lib a_transaction_keeps_no_lock_it_has_no_use_for`.
-661. **What a transaction drafted is read by its own statements alone, and `COMMIT` has the leader carry the statements out again**
+662. **What a transaction drafted is read by its own statements alone, and `COMMIT` has the leader carry the statements out again**
    (`txn/drafted.rs`, `store::Draft`, ADR-185), never the records they wrote here: what others did meanwhile is met by the same checks.
    Only a statement that changes the catalog alone is drafted (`drafts`, `WRITES`), for a draft holds no rows, files or appends. While a
    draft is read or written, `Catalog::version` and `seen` are None, so nothing kept by a version answers from it or is made of it, and a
