@@ -88,7 +88,7 @@ fn keyed(p: &Arc<dyn ExecutionPlan>) -> bool {
         "HashJoinExec" | "AsOfJoinExec" => line.contains("mode=Partitioned,"),
         "SortMergeJoinExec" | "SortMergeJoin" | "SymmetricHashJoinExec" | "InterleaveExec" | "BoundedWindowAggExec" | "WindowAggExec" => true,
         "FirstRowsExec" => line.contains(": each "),
-        "CountsExec" | "PartitionedTopKExec" => true, // (EXCEPT ALL and INTERSECT ALL count a row's copies on both sides: `set_all`)
+        "CountsExec" => true, // (EXCEPT ALL and INTERSECT ALL count a row's copies on both sides: `set_all`)
         _ => false,
     }
 }
