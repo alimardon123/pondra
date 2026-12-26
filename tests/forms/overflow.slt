@@ -202,4 +202,4 @@ INSERT INTO of38_names VALUES (1, 'z', 'q'), (2, 'z', 'q')
 query TTR
 SELECT n, m, sum(v) FROM of38 JOIN of38_names ON of38.k = of38_names.k GROUP BY n, m
 ----
-z q 10000000000000000000.000000000000000000
+z q 10000000000000000000
