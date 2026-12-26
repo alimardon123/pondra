@@ -144,7 +144,7 @@ mod matcher;
 mod pattern;
 mod lateral;
 mod unnest_deep;
-mod folded; // (the names the planner reads as written, in lower case where they have no quotes)
+mod folded; // (a name written without quotes read in lower case, before a pass compares it)
 mod using; // (the one column a join by names makes, `USING (k)`: the front's pass)
 mod scopes; // (the walk of a statement's scopes, a query at a time: `Scopes`, which `using` implements)
 mod untyped; // (texts of no type yet, where Postgres gives them one: a FROM's function's arguments, VALUES, CASE, UNION)
