@@ -560,6 +560,43 @@ pub(crate) fn path_of(word: &str, name: &str) -> String {
     }
 }
 
+/// The pondra.toml `pondra export` writes for a lake named `name`, with its attachments (name, url as TOML takes it). The
+/// lake is its environment, `[env.NAME]`; a lake named `branch` is prod's database, `[env.prod]` with `database = "branch"`,
+/// since `[env.branch]` is refused (`[branch]` is every branch's section). An empty `[branch]` closes the file, so that
+/// attachments stay under the environment that holds them.
+pub(crate) fn export_toml(name: &str, attached: &[(String, String)]) -> String {
+    let (env, database) = match name {
+        BRANCH => ("prod".to_string(), format!("database = \"{name}\"\n")),
+        _ => (name.to_string(), String::new()),
+    };
+    let mut toml = format!("[project]\nname = \"{name}\"\n# server = \"https://pondra.example.com\"   # where the databases are (pondra serve --lakes)\n\n[env.{env}]\n{database}# values = {{ min_order = 10 }}             # $name values its statements are given\n");
+    for (alias, url) in attached {
+        toml.push_str(&format!("attach.{alias} = {{ url = {url} }}\n"));
+    }
+    toml.push_str("\n[branch]                             # what every branch takes: none of its own here\n");
+    toml
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn an_export_names_its_environment_and_closes_with_branch() {
+        let t = export_toml("sales", &[("erp".into(), "\"s3://b/erp\"".into())]);
+        let read = crate::envs::read(&t).unwrap_or_else(|e| panic!("{e:#}\n{t}"));
+        assert!(read.env.contains_key("sales") && read.branch.is_some());
+        assert_eq!(read.env["sales"].attach["erp"].url, "s3://b/erp", "the attachment stays under its environment");
+        // a lake named dev is a stage of its own, which the file reads with its [branch] beside it
+        let dev = crate::envs::read(&export_toml("dev", &[])).unwrap_or_else(|e| panic!("{e:#}"));
+        assert!(dev.env.contains_key("dev") && dev.branch.is_some());
+        // a lake named branch is prod's database, under its own name
+        let named = crate::envs::read(&export_toml(BRANCH, &[])).unwrap_or_else(|e| panic!("{e:#}"));
+        assert!(named.env.contains_key("prod") && !named.env.contains_key(BRANCH));
+        assert_eq!(named.env["prod"].database.as_deref(), Some("branch"));
+    }
+}
+
 /// The lake's objects as a project's files (`pondra export`): `pondra.toml`, a file per schema's
 /// object under `objects/`, roles and their grants in `objects/access.sql`. Secrets stay out (their
 /// values are the environment's), and so do users.
@@ -582,11 +619,12 @@ pub async fn export(lake: &Lake) -> Result<BTreeMap<String, String>> {
         add("objects/access.sql".into(), &g);
     }
     let name = crate::ddl::lake_name(lake);
-    let mut toml = format!("[project]\nname = \"{name}\"\n# server = \"https://pondra.example.com\"   # where the databases are (pondra serve --lakes)\n\n[env.{name}]\n# values = {{ min_order = 10 }}             # $name values its statements are given\n");
+    let mut attached = vec![];
     for (n, a) in lake.cat.scan::<crate::ddl::Attachment>("a/", "a0").await?.into_iter().filter(|(_, a)| a.at.is_none()) {
         // (a database at a moment, `attach_at.rs`, is a database of this one's as it was: not an environment's)
-        toml.push_str(&format!("attach.{} = {{ url = {} }}\n", &n[2..], serde_json::to_string(&a.dir)?));
+        attached.push((n[2..].to_string(), serde_json::to_string(&a.dir)?));
     }
+    let toml = export_toml(&name, &attached);
     files.insert("pondra.toml".into(), toml);
     Ok(files)
 }
