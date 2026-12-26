@@ -67,14 +67,7 @@ impl<T> Default for ByVersion<T> {
 impl<T: Clone> ByVersion<T> {
     /// The value kept at `version`, else `read`'s, kept at `version` unless a newer one is kept already.
     pub async fn get<F: std::future::Future<Output = anyhow::Result<T>>>(&self, version: Option<u64>, read: impl FnOnce() -> F) -> anyhow::Result<T> {
-        let kept = {
-            let g = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            match (version, g.as_ref()) {
-                (Some(v), Some((at, all))) if *at == v => Some(all.clone()),
-                _ => None,
-            }
-        };
-        if let Some(all) = kept {
+        if let Some(all) = version.and_then(|v| self.at(v)) {
             return Ok(all);
         }
         // (the version is read before `read` runs: a commit between the two leaves this one kept under the older version, and the next ask reads again)
@@ -86,6 +79,12 @@ impl<T: Clone> ByVersion<T> {
             }
         }
         Ok(all)
+    }
+
+    /// The value kept at `version`, if it is: for a look that may not wait.
+    pub fn at(&self, version: u64) -> Option<T> {
+        let g = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        g.as_ref().filter(|(at, _)| *at == version).map(|(_, all)| all.clone())
     }
 
     /// The value last kept, at whatever version (a clone taken under the lock).

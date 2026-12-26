@@ -38,6 +38,12 @@ const PIPELINES = [
   ["group_by two keys, std and var", (o) => o.groupBy("user", "item").agg(col("price").std().alias("sd"), col("price").var().alias("v"))],
   ["sort desc (nulls first) + limit", (o) => o.sort("price", "id", { descending: [true, false] }).limit(15), true],
   ["sort nulls_last, then filter and select (the sort kept)", (o) => o.sort("qty", "id", { nullsLast: true }).filter(col("price").gt(20)).select("id", "qty").head(20), true],
+  ["sort + tail", (o) => o.sort("price", "id").select("id", "price").tail(7), true],
+  ["pivot, one value and two", (o) => o.pivot("item", { index: "user", values: ["qty", "price"], aggregateFunction: "max" })],
+  ["pivot: the index is every other column", (o) => o.select("user", "item", "price").pivot("item", { values: "price", aggregateFunction: "mean", onColumns: ["tea", "cake"] })],
+  ["unpivot", (o) => o.select("id", "qty", "price").withColumns(col("qty").cast("Float64").alias("qty")).unpivot(null, { index: "id", variableName: "what" })],
+  ["explode: a null list kept, an empty one gone", (o) => o._con.sql("SELECT * FROM (VALUES (1, [1, 2]), (2, []), (3, NULL), (4, [3])) AS v(id, l)").explode("l")],
+  ["rollup", (o) => o.rollup("user").agg(len())],
   ["join inner", (o, u) => o.join(u, { on: "user" })],
   ["join left", (o, u) => o.join(u, { on: "user", how: "left" })],
   ["join full", (o, u) => u.join(o.select("user", "id"), { on: "user", how: "full" })],
@@ -208,7 +214,7 @@ async function client(url, tlsUrl, dir) {
   await check("lookup", () => db.lookup("kt", key));
 
   await check("querySorts", async () => { // (as frames_check.py's query_sorts: what isn't right, by its query)
-    const { table, forms } = JSON.parse(readFileSync(new URL("order_forms.json", import.meta.url), "utf8"));
+    const { table, forms, measures } = JSON.parse(readFileSync(new URL("order_forms.json", import.meta.url), "utf8"));
     await db.sql(table);
     const steps = { limit: (f) => f.limit(3), "limit, filter": (f) => f.limit(3).filter("1 = 1"), "filter, limit": (f) => f.filter("1 = 1").limit(3), "limit, limit": (f) => f.limit(3).limit(2) };
     const shown = (rows) => JSON.stringify([...rows], (_, v) => (typeof v === "bigint" ? String(v) : v));
@@ -222,6 +228,12 @@ async function client(url, tlsUrl, dir) {
           const got = shown(await step(db.sql(query)));
           if (got !== shown(full.slice(0, name === "limit, limit" ? 2 : 3))) wrong.push(`${name}: ${query}: ${got}`);
         }
+      } catch (e) { wrong.push(`${query}: ${e.message.slice(0, 200)}`); }
+    }
+    for (const [query, n] of measures) {
+      try {
+        const got = shown(await db.sql(query)._first(3));
+        if (got !== shown([...await db.sql(query)].slice(0, n))) wrong.push(`${query}: ${got}`);
       } catch (e) { wrong.push(`${query}: ${e.message.slice(0, 200)}`); }
     }
     return wrong;
@@ -259,7 +271,8 @@ async function client(url, tlsUrl, dir) {
     await db.sql("CREATE TABLE js_procs (a INT)");
     await db.createProcedure("add_row", { params: { n: "INT" }, language: "sql", body: "INSERT INTO js_procs VALUES ($n)" });
     await db.call("add_row", 5);
-    return (await db.sql("SELECT a FROM js_procs")).map((r) => Number(r.a));
+    await db.call("add_row", { n: 6 }); // (by name, as Python's call(n=6))
+    return (await db.sql("SELECT a FROM js_procs ORDER BY a")).map((r) => Number(r.a));
   });
 
   await check("bigIntegers", async () => {
@@ -384,7 +397,7 @@ async function starting(dir) {
 // db.start(name, n): a procedure started without waiting; its run's id comes back.
 async function start(url, name, n) {
   const db = link(url);
-  const id = await db.start(name, Number(n));
+  const id = await db.start(name, { n: Number(n) });
   console.log(JSON.stringify({ id: id ?? null }));
   await db.close();
 }

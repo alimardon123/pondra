@@ -396,6 +396,15 @@ fn look_up<'a, H: Host + ?Sized>(host: &'a H, stmt: &'a Statement, known: &'a mu
     })
 }
 
+/// The types of the columns of `into` that a row's values go to: those `columns` names, else all.
+fn kept_as(into: &Rel, columns: &[ObjectName]) -> Vec<Option<Ty>> {
+    match (&into.cols, columns.is_empty()) {
+        (None, _) => vec![],
+        (Some(cols), true) => cols.iter().map(|(_, t, _)| t.clone()).collect(),
+        (Some(cols), false) => columns.iter().map(|c| cols.iter().find(|(n, ..)| *n == last(c)).and_then(|(_, t, _)| t.clone())).collect(),
+    }
+}
+
 /// One name `look_up` meets, as its columns: a relation's as `host` answers them, a stored view's as its query traces
 /// (`Trace::statement`). Another lake's view names its own lake's tables, so it is traced over those alone.
 async fn traced<H: Host + ?Sized>(host: &H, name: &str, known: &mut Known, depth: usize) -> Option<Cols> {
@@ -616,7 +625,8 @@ impl<'a> Trace<'a> {
             match &c.action {
                 ast::MergeAction::Insert(i) => {
                     if let ast::MergeInsertKind::Values(v) = &i.kind {
-                        v.rows.iter().for_each(|row| self.given(&mut row.iter(), &i.columns, &rels[0]));
+                        let types = kept_as(&rels[0], &i.columns);
+                        v.rows.iter().for_each(|row| self.written(&mut row.iter(), &types));
                         v.rows.iter().flat_map(|row| row.iter()).for_each(|e| self.walk(e, &rels[1..]));
                     }
                 }
@@ -962,17 +972,18 @@ impl<'a> Trace<'a> {
     /// An INSERT's values for uuid columns, by place: `VALUES ($1, '…')`, or a `SELECT $1, '…'`'s items
     /// (and its query's own); and its parameters for json and jsonb ones.
     fn inserted(&self, source: &Query, columns: &[ObjectName], into: &Rel) {
-        let into_typed = |row: &mut dyn Iterator<Item = &Expr>| self.given(row, columns, into);
+        let types = kept_as(into, columns);
         match source.body.as_ref() {
             SetExpr::Values(v) => {
-                v.rows.iter().for_each(|row| into_typed(&mut row.iter()));
+                v.rows.iter().for_each(|row| self.written(&mut row.iter(), &types));
                 self.values(v);
             }
             SetExpr::Select(s) => {
-                into_typed(&mut s.projection.iter().map_while(|i| match i {
+                let mut row = s.projection.iter().map_while(|i| match i {
                     SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
                     _ => None, // (a `*`: the places after it aren't known)
-                }));
+                });
+                self.written(&mut row, &types);
                 self.query(source);
             }
             _ => {
@@ -981,18 +992,13 @@ impl<'a> Trace<'a> {
         }
     }
 
-    /// `row`'s values, given to `columns` of `into` (all of them where none is named).
-    fn given(&self, row: &mut dyn Iterator<Item = &Expr>, columns: &[ObjectName], into: &Rel) {
-        let types: Vec<&Option<Ty>> = match (&into.cols, columns.is_empty()) {
-            (None, _) => vec![],
-            (Some(cols), true) => cols.iter().map(|(_, t, _)| t).collect(),
-            (Some(cols), false) => columns.iter().map(|c| cols.iter().find(|(n, ..)| *n == last(c)).map_or(&None, |(_, t, _)| t)).collect(),
-        };
+    /// The values of a row that is written, over the types of the columns they go to.
+    fn written<'e>(&self, row: &mut dyn Iterator<Item = &'e Expr>, types: &[Option<Ty>]) {
         row.zip(types).for_each(|(e, t)| match t {
             Some(Ty::Uuid) => self.uuid(e),
             Some(ty @ (Ty::Json | Ty::Jsonb)) => self.json_params.borrow_mut().extend(param(e).map(|i| (i, ty.clone()))),
             _ => {}
-        });
+        })
     }
 
     /// `e` is read as a uuid (compared with one, or written into a uuid column): a parameter is declared
@@ -1745,6 +1751,27 @@ mod tests {
     #[test]
     fn a_derived_table_names_its_columns() {
         assert!(names_its_columns(&one("SELECT 1 FROM (SELECT e FROM jsonb_array_elements('[1]') e) s").unwrap()));
+    }
+
+    /// A statement that holds another, and a MERGE: its source, its condition and what it writes.
+    #[test]
+    fn a_statement_in_another_and_a_merge_are_traced() {
+        let made = r#"SELECT pondra_json_agg(array_agg(name), 'value') AS "json_agg(name)" FROM t"#;
+        for of in ["EXPLAIN ", "EXPLAIN ANALYZE ", "PREPARE p AS ", "DECLARE c CURSOR WITH HOLD FOR "] {
+            assert_eq!(rewrite_text(&format!("{of}SELECT json_agg(name) FROM t")), format!("{of}{made}"));
+        }
+        let id = "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11";
+        assert_eq!(
+            rewrite_text(&format!(
+                "MERGE INTO t USING (SELECT ref, to_json(b) AS j FROM s.o) AS q ON t.id = q.ref AND t.parent = '{id}' WHEN MATCHED AND t.id <> '{id}' THEN UPDATE SET parent = '{id}', name = to_json(t.doc) \
+                 WHEN NOT MATCHED THEN INSERT (name, id) VALUES (to_json(q.j), '{id}')"
+            )),
+            format!(
+                "MERGE INTO t USING (SELECT ref, to_json(pondra_as_jsonb(b)) AS j FROM s.o) AS q ON t.id = q.ref AND t.parent = '{id}' WHEN MATCHED AND t.id <> '{id}' THEN UPDATE SET parent = '{id}', name = to_json(pondra_as_json(t.doc)) \
+                 WHEN NOT MATCHED THEN INSERT (name, id) VALUES (to_json(pondra_as_json(q.j)), '{id}')",
+                id = id.to_lowercase()
+            )
+        );
     }
 
     #[test]

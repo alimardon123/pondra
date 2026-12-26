@@ -13,6 +13,7 @@
 //! `origin` remote elsewhere) gets no GitHub file and host-neutral words (T10). Grants and links follow each stage's
 //! `clone` (T9), and a protected stage CI applies gets APPLY there (E6).
 
+use crate::envs::{database_of, BRANCH};
 use crate::project::{maker, node, read_toml, say, server_of, Node, Toml, Where};
 use anyhow::{ensure, Context, Result};
 use serde_json::json;
@@ -286,7 +287,7 @@ struct Tokens {
 }
 
 /// Steps 3 and 4: the users CI signs in as, each with a fresh token. ci_prod applies to prod; ci may clone the database
-/// branches start from (`[env.dev] clone`, prod unless it says) on the server branches are made on; ci_test may clone
+/// branches start from (`[branch]`'s clone, prod unless it says) on the server branches are made on; ci_test may clone
 /// test's base (`[env.test] clone`) on test's server, makes test, and applies to it when it is protected (E6). Test's
 /// user is never ci, even on the branches' server: ci's token is in every pull request's job, and the user that makes a
 /// database owns it. A server that doesn't attach the base yet, or attaches it from where it no longer is (a failover
@@ -294,16 +295,16 @@ struct Tokens {
 async fn ci_users(at: &Where, toml: &Toml) -> Result<Tokens> {
     let prod = node(at, toml, "prod").await?;
     let prod_token = ci_user(&prod, "ci_prod").await?;
-    prod.sql("GRANT APPLY ON DATABASE prod TO ci_prod").await?;
+    prod.sql(&format!("GRANT APPLY ON DATABASE {} TO ci_prod", database_of(toml, "prod"))).await?;
     let mut waiting = vec![]; // (the servers that don't attach their base as it is yet)
-    let dev = ci_on(at, toml, "dev", "ci", &mut waiting).await?;
+    let dev = ci_on(at, toml, BRANCH, "ci", &mut waiting).await?;
     let test = match toml.env.contains_key("test") {
         true => ci_on(at, toml, "test", "ci_test", &mut waiting).await?,
         false => None,
     };
     let mut said = vec![format!("ci_prod on {}", server_name(toml, "prod", &prod.base))];
     if dev.is_some() {
-        said.push(format!("ci on {}", server_name(toml, "dev", &prod.base)));
+        said.push(format!("ci on {}", server_name(toml, BRANCH, &prod.base)));
     }
     if test.is_some() {
         said.push(format!("ci_test on {}", server_name(toml, "test", &prod.base)));
@@ -327,7 +328,7 @@ struct Waiting {
 /// a stage made empty, which clones nothing.
 fn base_of(toml: &Toml, env: &str) -> Option<String> {
     match env {
-        "dev" => Some(crate::project::clone_of(toml, "dev").unwrap_or_else(|| "prod".into())),
+        BRANCH => Some(crate::project::clone_of(toml, BRANCH).unwrap_or_else(|| "prod".into())),
         _ => crate::project::clone_of(toml, env),
     }
 }
@@ -344,7 +345,8 @@ async fn ci_on(at: &Where, toml: &Toml, env: &str, user: &str, waiting: &mut Vec
     // (on another server than its base's: that server reads the base where it is, as `maker` goes)
     if let Some(b) = base.as_ref().filter(|b| server_of(toml, env).is_some_and(|s| server_of(toml, b).as_deref() != Some(s.as_str()))) {
         let home = node(at, toml, b).await?;
-        let (here, there) = (location(&n, b).await?, location(&home, b).await?);
+        let db = database_of(toml, b);
+        let (here, there) = (location(&n, &db).await?, location(&home, &db).await?);
         if here.is_none() || here != there {
             let server = server_name(toml, env, &home.base);
             if !waiting.iter().any(|w| w.server == server && w.base == *b) {
@@ -355,12 +357,12 @@ async fn ci_on(at: &Where, toml: &Toml, env: &str, user: &str, waiting: &mut Vec
     }
     let token = ci_user(&n, user).await?;
     if let Some(b) = &base {
-        n.sql(&format!("GRANT CLONE ON DATABASE {} TO {user}", crate::project::database(b))).await?;
+        n.sql(&format!("GRANT CLONE ON DATABASE {} TO {user}", database_of(toml, b))).await?;
     }
     // (a protected stage CI applies: APPLY there, as ci_prod's on prod, run on the stage's own database. Not there yet:
     // CI's first apply makes it, and its maker owns it)
-    if env != "dev" && toml.env.get(env).is_some_and(|e| e.protected) && location(&n, env).await?.is_some() {
-        node(at, toml, env).await?.sql(&format!("GRANT APPLY ON DATABASE {} TO {user}", crate::project::database(env))).await?;
+    if toml.env.get(env).is_some_and(|e| e.protected) && location(&n, &database_of(toml, env)).await?.is_some() {
+        node(at, toml, env).await?.sql(&format!("GRANT APPLY ON DATABASE {} TO {user}", database_of(toml, env))).await?;
     }
     Ok(Some(token))
 }
@@ -404,11 +406,11 @@ fn link_user(server: &str) -> String {
 /// here. prod_read carries an S3-compatible store's ENDPOINT and URL_STYLE (MinIO, Ceph), to fill in or leave out (T10).
 async fn link(at: &Where, toml: &Toml, w: &Waiting) -> Result<()> {
     let home = node(at, toml, &w.base).await?;
-    let db = crate::project::database(&w.base);
+    let db = database_of(toml, &w.base);
     let user = link_user(&w.server);
     let token = ci_user(&home, &user).await?;
     home.sql(&format!("GRANT CLONE ON DATABASE {db} TO {user}")).await?;
-    let location = location(&home, &w.base).await?.with_context(|| format!("{db}'s location on {}", home.base))?;
+    let location = location(&home, &db).await?.with_context(|| format!("{db}'s location on {}", home.base))?;
     let base = &home.base; // (the base's own address: its database's URL on its server)
     let (read, linked) = (format!("{db}_read"), format!("{db}_link"));
     let first = match &w.stale {

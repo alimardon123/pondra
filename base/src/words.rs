@@ -43,7 +43,7 @@ impl Words {
         for crate::text::Solid { token: t, start, end } in tokens.solid() {
             out.push(match t {
                 Token::Word(w) if w.quote_style.is_some() => W::Word(w.value.clone(), true),
-                Token::Word(w) => W::Word(w.value.to_lowercase(), false),
+                Token::Word(w) => W::Word(w.value.to_ascii_lowercase(), false),
                 Token::SingleQuotedString(s) => W::Str(s.clone()),
                 Token::Number(n, _) => W::Num(n.clone()),
                 Token::Comma => W::Sym(','),
