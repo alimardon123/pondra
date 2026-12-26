@@ -235,7 +235,7 @@ pub async fn audited<T, E>(app: &App, who: &Principal, door: &str, table: &str, 
 pub async fn define_table(app: &App, name: &str, body: &str, cluster: bool) -> Result<serde_json::Value> {
     let staged = crate::sys::staged_for(name).is_some_and(|t| serde_json::from_str::<serde_json::Value>(body).ok().and_then(|s| s["made_by"].as_str().map(|job| crate::sys::staged(t, job) == name)).unwrap_or(false));
     if crate::sys::hidden(name) && !staged {
-        anyhow::bail!("{name} is written by Pondra alone");
+        return Err(crate::codes::coded("42809", format!("{name} is written by Pondra alone")));
     }
     if !cluster {
         crate::protect::check_table(&app.lake, name).await?; // (it may add columns to a project's table)
@@ -263,7 +263,7 @@ pub async fn define_table(app: &App, name: &str, body: &str, cluster: bool) -> R
 /// it (its macros, its files: `routines::expand`): HTTP's `POST /tasks/{name}`, on the leader.
 #[cfg(feature = "doors")]
 pub async fn define_task(app: &App, name: &str, body: &str, scope: &crate::rights::Scope) -> Result<()> {
-    let mut task: crate::tasks::Task = serde_json::from_str(body)?;
+    let mut task: crate::tasks::Task = crate::codes::body(body.as_bytes(), r#"{"source": "events", "target": "totals", "sql": "SELECT …"}"#)?;
     task.sql = crate::routines::expand(&app.lake, &task.sql, scope).await?;
     crate::tasks::create(&app.lake, name, &task, scope).await
 }

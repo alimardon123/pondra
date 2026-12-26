@@ -65,7 +65,7 @@ struct Times {
 fn key(family: &str, name: &str, at_ms: u64) -> String { format!("{PREFIX}{family}/{name}/{at_ms:020}") }
 
 fn family(kind: &str) -> Result<&'static str> {
-    crate::objects::kind(kind).map(|k| k.family).ok_or_else(|| anyhow::anyhow!("no kind {kind}"))
+    crate::objects::kind(kind).map(|k| k.family).ok_or_else(|| crate::codes::coded("42601", format!("no kind {kind}")))
 }
 
 /// The puts that keep `name`, of `kind`, as `keys` hold it now, with the comments on it, dropped by `by`: they go in the

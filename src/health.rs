@@ -305,7 +305,7 @@ fn asks<'a>(_: &'a crate::statement::App, _: &'a crate::rights::Scope, _: &'a st
 
 /// The health tool's query: the table's rows of `pondra.health`, its own first, then its problems, then what holds.
 fn call(args: &Value) -> Result<String> {
-    let table = args["table"].as_str().context("health takes table: the table or view, as SQL names it (orders, crm.orders)")?;
+    let table = args["table"].as_str().ok_or_else(|| crate::codes::coded("22023", "health takes table: the table or view, as SQL names it (orders, crm.orders)"))?;
     let (schema, name) = crate::text::split(table.trim());
     Ok(format!(
         "SELECT fact, column_name, name, detail, rows, at, ok, next_action FROM pondra.health WHERE table_name = {} \

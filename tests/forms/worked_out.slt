@@ -1,0 +1,688 @@
+# What a statement makes of a parent's few rows: a bill's total, its lines by kind, its dearest two. The same texts asked of one
+# parent after another, of one with no rows, and in a transaction that changed them. Each answer is Postgres 16's.
+
+# 1. The table
+statement ok
+CREATE TABLE wo_line (id INT PRIMARY KEY, bill INT, kind TEXT, price NUMERIC(10,2), qty INT, paid BOOLEAN, weight DOUBLE PRECISION)
+
+statement ok
+INSERT INTO wo_line VALUES (1, 1, 'tea', 1.50, 2, true, 0.5), (2, 1, 'tea', 2.50, 1, false, 1.5), (3, 1, 'cup', 9.00, 4, NULL, NULL), (4, 1, NULL, NULL, 3, true, 2), (5, 2, 'cup', 20.00, 1, true, 4), (6, 2, 'cup', 30.00, 2, true, 8), (7, 3, 'pot', 0.10, 100, false, 0.25), (8, 3, 'tea', 0.20, 200, NULL, 0.25), (9, NULL, 'tea', 7.00, 7, true, 7)
+
+# 2. One parent after another
+query RI
+SELECT sum(price), count(*) FROM wo_line WHERE bill = 1
+----
+13 4
+
+query R
+SELECT coalesce(sum(price * qty), 0) AS total FROM wo_line WHERE bill = 1
+----
+41.5
+
+query TIR
+SELECT kind, count(*), max(price) FROM wo_line WHERE bill = 1 GROUP BY kind ORDER BY kind NULLS LAST
+----
+cup 1 9
+tea 2 2.5
+NULL 1 NULL
+
+query IR
+SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 1 ORDER BY twice DESC NULLS LAST LIMIT 2
+----
+3 18
+2 5
+
+query TI
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 1 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
+----
+CUP 4
+TEA 3
+NULL 3
+
+query T
+SELECT DISTINCT kind FROM wo_line WHERE bill = 1 ORDER BY kind
+----
+cup
+tea
+NULL
+
+query RI
+SELECT sum(price), count(*) FROM wo_line WHERE bill = 2
+----
+50 2
+
+query R
+SELECT coalesce(sum(price * qty), 0) AS total FROM wo_line WHERE bill = 2
+----
+80
+
+query TIR
+SELECT kind, count(*), max(price) FROM wo_line WHERE bill = 2 GROUP BY kind ORDER BY kind NULLS LAST
+----
+cup 2 30
+
+query IR
+SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 2 ORDER BY twice DESC NULLS LAST LIMIT 2
+----
+6 60
+5 40
+
+query TI
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 2 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
+----
+CUP 3
+
+query T
+SELECT DISTINCT kind FROM wo_line WHERE bill = 2 ORDER BY kind
+----
+cup
+
+query RI
+SELECT sum(price), count(*) FROM wo_line WHERE bill = 3
+----
+0.3 2
+
+query R
+SELECT coalesce(sum(price * qty), 0) AS total FROM wo_line WHERE bill = 3
+----
+50
+
+query TIR
+SELECT kind, count(*), max(price) FROM wo_line WHERE bill = 3 GROUP BY kind ORDER BY kind NULLS LAST
+----
+pot 1 0.1
+tea 1 0.2
+
+query IR
+SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 3 ORDER BY twice DESC NULLS LAST LIMIT 2
+----
+8 0.4
+7 0.2
+
+query TI
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 3 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
+----
+TEA 200
+POT 100
+
+query T
+SELECT DISTINCT kind FROM wo_line WHERE bill = 3 ORDER BY kind
+----
+pot
+tea
+
+query RI
+SELECT sum(price), count(*) FROM wo_line WHERE bill = 99
+----
+NULL 0
+
+query R
+SELECT coalesce(sum(price * qty), 0) AS total FROM wo_line WHERE bill = 99
+----
+0
+
+query TIR
+SELECT kind, count(*), max(price) FROM wo_line WHERE bill = 99 GROUP BY kind ORDER BY kind NULLS LAST
+----
+
+query IR
+SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 99 ORDER BY twice DESC NULLS LAST LIMIT 2
+----
+
+query TI
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 99 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
+----
+
+query T
+SELECT DISTINCT kind FROM wo_line WHERE bill = 99 ORDER BY kind
+----
+
+query RI
+SELECT sum(price), count(*) FROM wo_line WHERE bill = 1
+----
+13 4
+
+query R
+SELECT coalesce(sum(price * qty), 0) AS total FROM wo_line WHERE bill = 1
+----
+41.5
+
+query TIR
+SELECT kind, count(*), max(price) FROM wo_line WHERE bill = 1 GROUP BY kind ORDER BY kind NULLS LAST
+----
+cup 1 9
+tea 2 2.5
+NULL 1 NULL
+
+query IR
+SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 1 ORDER BY twice DESC NULLS LAST LIMIT 2
+----
+3 18
+2 5
+
+query TI
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 1 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
+----
+CUP 4
+TEA 3
+NULL 3
+
+query T
+SELECT DISTINCT kind FROM wo_line WHERE bill = 1 ORDER BY kind
+----
+cup
+tea
+NULL
+
+# 3. Each kind of value
+query IRRTBB
+SELECT min(id), max(weight), avg(qty), min(kind), bool_and(paid), bool_or(paid) FROM wo_line WHERE bill = 1
+----
+1 2 2.5 cup false true
+
+query IRRTBB
+SELECT min(id), max(weight), avg(qty), min(kind), bool_and(paid), bool_or(paid) FROM wo_line WHERE bill = 99
+----
+NULL NULL NULL NULL NULL NULL
+
+query II
+SELECT count(DISTINCT kind), count(kind) FILTER (WHERE paid) FROM wo_line WHERE bill = 1
+----
+2 1
+
+query TT
+SELECT CASE WHEN price > 5 THEN 'dear' ELSE 'cheap' END AS how, sum(qty)::text FROM wo_line WHERE bill IN (1, 2) GROUP BY how ORDER BY how
+----
+cheap 6
+dear 7
+
+query IR
+SELECT l.bill, round(avg(l.price), 3) FROM wo_line l WHERE l.bill IN (1, 2, 3) AND l.qty < 100 GROUP BY l.bill ORDER BY l.bill DESC
+----
+2 25
+1 4.333
+
+query I
+SELECT qty % 2 AS odd FROM wo_line WHERE bill = 1 AND kind = 'tea' ORDER BY id
+----
+0
+1
+
+query I
+SELECT count(*) * 2 FROM wo_line WHERE bill = 1
+----
+8
+
+query R
+SELECT sum(weight) FROM wo_line WHERE kind = 'tea'
+----
+9.25
+
+query I
+SELECT sum(qty) FROM wo_line WHERE bill IS NULL
+----
+7
+
+# 4. What can't be worked out
+statement error 22012
+SELECT sum(qty) / 0 FROM wo_line WHERE bill = 1
+
+statement error 42803
+SELECT kind, sum(qty) FROM wo_line WHERE bill = 1
+
+statement error 42703
+SELECT sum(nothing) FROM wo_line WHERE bill = 1
+
+statement error 22P02
+SELECT kind::int FROM wo_line WHERE bill = 1 AND id < 3 ORDER BY 1
+
+statement error 42883
+SELECT sum(kind) FROM wo_line WHERE bill = 1
+
+# 5. In a transaction, over rows it added, moved and deleted
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO wo_line VALUES (10, 1, 'jug', 100.00, 1, true, 3)
+
+statement ok
+UPDATE wo_line SET bill = 3 WHERE id = 3
+
+statement ok
+DELETE FROM wo_line WHERE id = 5
+
+query RI
+SELECT sum(price), count(*) FROM wo_line WHERE bill = 1
+----
+104 4
+
+query R
+SELECT coalesce(sum(price * qty), 0) AS total FROM wo_line WHERE bill = 1
+----
+105.5
+
+query TIR
+SELECT kind, count(*), max(price) FROM wo_line WHERE bill = 1 GROUP BY kind ORDER BY kind NULLS LAST
+----
+jug 1 100
+tea 2 2.5
+NULL 1 NULL
+
+query IR
+SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 1 ORDER BY twice DESC NULLS LAST LIMIT 2
+----
+10 200
+2 5
+
+query TI
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 1 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
+----
+TEA 3
+NULL 3
+
+query T
+SELECT DISTINCT kind FROM wo_line WHERE bill = 1 ORDER BY kind
+----
+jug
+tea
+NULL
+
+query RI
+SELECT sum(price), count(*) FROM wo_line WHERE bill = 2
+----
+30 1
+
+query R
+SELECT coalesce(sum(price * qty), 0) AS total FROM wo_line WHERE bill = 2
+----
+60
+
+query TIR
+SELECT kind, count(*), max(price) FROM wo_line WHERE bill = 2 GROUP BY kind ORDER BY kind NULLS LAST
+----
+cup 1 30
+
+query IR
+SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 2 ORDER BY twice DESC NULLS LAST LIMIT 2
+----
+6 60
+
+query TI
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 2 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
+----
+
+query T
+SELECT DISTINCT kind FROM wo_line WHERE bill = 2 ORDER BY kind
+----
+cup
+
+query RI
+SELECT sum(price), count(*) FROM wo_line WHERE bill = 3
+----
+9.3 3
+
+query R
+SELECT coalesce(sum(price * qty), 0) AS total FROM wo_line WHERE bill = 3
+----
+86
+
+query TIR
+SELECT kind, count(*), max(price) FROM wo_line WHERE bill = 3 GROUP BY kind ORDER BY kind NULLS LAST
+----
+cup 1 9
+pot 1 0.1
+tea 1 0.2
+
+query IR
+SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 3 ORDER BY twice DESC NULLS LAST LIMIT 2
+----
+3 18
+8 0.4
+
+query TI
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 3 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
+----
+TEA 200
+POT 100
+CUP 4
+
+query T
+SELECT DISTINCT kind FROM wo_line WHERE bill = 3 ORDER BY kind
+----
+cup
+pot
+tea
+
+statement ok
+ROLLBACK
+
+query RI
+SELECT sum(price), count(*) FROM wo_line WHERE bill = 1
+----
+13 4
+
+query R
+SELECT coalesce(sum(price * qty), 0) AS total FROM wo_line WHERE bill = 1
+----
+41.5
+
+query TIR
+SELECT kind, count(*), max(price) FROM wo_line WHERE bill = 1 GROUP BY kind ORDER BY kind NULLS LAST
+----
+cup 1 9
+tea 2 2.5
+NULL 1 NULL
+
+query IR
+SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 1 ORDER BY twice DESC NULLS LAST LIMIT 2
+----
+3 18
+2 5
+
+query TI
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 1 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
+----
+CUP 4
+TEA 3
+NULL 3
+
+query T
+SELECT DISTINCT kind FROM wo_line WHERE bill = 1 ORDER BY kind
+----
+cup
+tea
+NULL
+
+query RI
+SELECT sum(price), count(*) FROM wo_line WHERE bill = 3
+----
+0.3 2
+
+query R
+SELECT coalesce(sum(price * qty), 0) AS total FROM wo_line WHERE bill = 3
+----
+50
+
+query TIR
+SELECT kind, count(*), max(price) FROM wo_line WHERE bill = 3 GROUP BY kind ORDER BY kind NULLS LAST
+----
+pot 1 0.1
+tea 1 0.2
+
+query IR
+SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 3 ORDER BY twice DESC NULLS LAST LIMIT 2
+----
+8 0.4
+7 0.2
+
+query TI
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 3 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
+----
+TEA 200
+POT 100
+
+query T
+SELECT DISTINCT kind FROM wo_line WHERE bill = 3 ORDER BY kind
+----
+pot
+tea
+
+# 6. After writes, and a column of another type
+statement ok
+UPDATE wo_line SET price = price + 1 WHERE bill = 1
+
+statement ok
+DELETE FROM wo_line WHERE id = 7
+
+query RI
+SELECT sum(price), count(*) FROM wo_line WHERE bill = 1
+----
+16 4
+
+query R
+SELECT coalesce(sum(price * qty), 0) AS total FROM wo_line WHERE bill = 1
+----
+48.5
+
+query TIR
+SELECT kind, count(*), max(price) FROM wo_line WHERE bill = 1 GROUP BY kind ORDER BY kind NULLS LAST
+----
+cup 1 10
+tea 2 3.5
+NULL 1 NULL
+
+query IR
+SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 1 ORDER BY twice DESC NULLS LAST LIMIT 2
+----
+3 20
+2 7
+
+query TI
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 1 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
+----
+CUP 4
+TEA 3
+NULL 3
+
+query T
+SELECT DISTINCT kind FROM wo_line WHERE bill = 1 ORDER BY kind
+----
+cup
+tea
+NULL
+
+query RI
+SELECT sum(price), count(*) FROM wo_line WHERE bill = 3
+----
+0.2 1
+
+query R
+SELECT coalesce(sum(price * qty), 0) AS total FROM wo_line WHERE bill = 3
+----
+40
+
+query TIR
+SELECT kind, count(*), max(price) FROM wo_line WHERE bill = 3 GROUP BY kind ORDER BY kind NULLS LAST
+----
+tea 1 0.2
+
+query IR
+SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 3 ORDER BY twice DESC NULLS LAST LIMIT 2
+----
+8 0.4
+
+query TI
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 3 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
+----
+TEA 200
+
+query T
+SELECT DISTINCT kind FROM wo_line WHERE bill = 3 ORDER BY kind
+----
+tea
+
+statement ok
+ALTER TABLE wo_line ALTER COLUMN qty TYPE BIGINT
+
+statement ok
+INSERT INTO wo_line VALUES (11, 1, 'big', 1.00, 5000000000, true, 3)
+
+query RI
+SELECT sum(price), count(*) FROM wo_line WHERE bill = 1
+----
+17 5
+
+query R
+SELECT coalesce(sum(price * qty), 0) AS total FROM wo_line WHERE bill = 1
+----
+5000000048.5
+
+query TIR
+SELECT kind, count(*), max(price) FROM wo_line WHERE bill = 1 GROUP BY kind ORDER BY kind NULLS LAST
+----
+big 1 1
+cup 1 10
+tea 2 3.5
+NULL 1 NULL
+
+query IR
+SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 1 ORDER BY twice DESC NULLS LAST LIMIT 2
+----
+3 20
+2 7
+
+query TI
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 1 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
+----
+BIG 5000000000
+CUP 4
+TEA 3
+NULL 3
+
+query T
+SELECT DISTINCT kind FROM wo_line WHERE bill = 1 ORDER BY kind
+----
+big
+cup
+tea
+NULL
+
+statement ok
+ALTER TABLE wo_line RENAME COLUMN price TO cost
+
+statement error 42703
+SELECT sum(price), count(*) FROM wo_line WHERE bill = 1
+
+query RI
+SELECT sum(cost), count(*) FROM wo_line WHERE bill = 1
+----
+17 5
+
+statement ok
+DROP TABLE wo_line
+
+# 7. Types of the lake's own: an enum in its order, a uuid, a jsonb by its value, a day
+statement ok
+CREATE TYPE wo_state AS ENUM ('new', 'paid', 'done', 'away')
+
+statement ok
+CREATE TABLE wo_order (id INT PRIMARY KEY, who INT, state wo_state, code UUID, more JSONB, on_day DATE, at TIMESTAMPTZ, tag VARCHAR(5))
+
+statement ok
+INSERT INTO wo_order VALUES (1, 1, 'paid', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '{"a": 1, "b": 2}', '2026-01-31', '2026-01-31 10:00+00', 'x'), (2, 1, 'away', NULL, '{"b": 2, "a": 1.0}', '2026-02-28', '2026-01-31 12:00+02', 'y'), (3, 1, 'new', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12', NULL, NULL, NULL, NULL), (4, 1, 'paid', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '[1]', '2026-01-31', '2025-01-31 10:00+00', 'x'), (5, 2, 'done', NULL, '{}', '2026-01-01', NULL, 'z')
+
+query TI
+SELECT state, count(*) FROM wo_order WHERE who = 1 GROUP BY state ORDER BY state::text
+----
+away 1
+new 1
+paid 2
+
+query II
+SELECT count(DISTINCT code), count(DISTINCT more) FROM wo_order WHERE who = 1
+----
+2 2
+
+query TT
+SELECT min(on_day)::text, max(on_day)::text FROM wo_order WHERE who = 1
+----
+2026-01-31 2026-02-28
+
+query TI
+SELECT on_day::text, count(*) FROM wo_order WHERE who = 1 GROUP BY on_day ORDER BY on_day DESC NULLS LAST
+----
+2026-02-28 1
+2026-01-31 2
+NULL 1
+
+query TI
+SELECT tag, count(DISTINCT at) FROM wo_order WHERE who = 1 GROUP BY tag ORDER BY tag
+----
+x 2
+y 1
+NULL 0
+
+query I
+SELECT count(*) FILTER (WHERE state = 'paid') FROM wo_order WHERE who = 1
+----
+2
+
+query T
+SELECT code::text FROM wo_order WHERE who = 1 GROUP BY code ORDER BY code
+----
+a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12
+NULL
+
+query TI
+SELECT state, count(*) FROM wo_order WHERE who = 2 GROUP BY state ORDER BY state::text
+----
+done 1
+
+query II
+SELECT count(DISTINCT code), count(DISTINCT more) FROM wo_order WHERE who = 2
+----
+0 1
+
+query TT
+SELECT min(on_day)::text, max(on_day)::text FROM wo_order WHERE who = 2
+----
+2026-01-01 2026-01-01
+
+query TI
+SELECT on_day::text, count(*) FROM wo_order WHERE who = 2 GROUP BY on_day ORDER BY on_day DESC NULLS LAST
+----
+2026-01-01 1
+
+query TI
+SELECT tag, count(DISTINCT at) FROM wo_order WHERE who = 2 GROUP BY tag ORDER BY tag
+----
+z 0
+
+query I
+SELECT count(*) FILTER (WHERE state = 'paid') FROM wo_order WHERE who = 2
+----
+0
+
+query T
+SELECT code::text FROM wo_order WHERE who = 2 GROUP BY code ORDER BY code
+----
+NULL
+
+query TI
+SELECT state, count(*) FROM wo_order WHERE who = 9 GROUP BY state ORDER BY state::text
+----
+
+query II
+SELECT count(DISTINCT code), count(DISTINCT more) FROM wo_order WHERE who = 9
+----
+0 0
+
+query TT
+SELECT min(on_day)::text, max(on_day)::text FROM wo_order WHERE who = 9
+----
+NULL NULL
+
+query TI
+SELECT on_day::text, count(*) FROM wo_order WHERE who = 9 GROUP BY on_day ORDER BY on_day DESC NULLS LAST
+----
+
+query TI
+SELECT tag, count(DISTINCT at) FROM wo_order WHERE who = 9 GROUP BY tag ORDER BY tag
+----
+
+query I
+SELECT count(*) FILTER (WHERE state = 'paid') FROM wo_order WHERE who = 9
+----
+0
+
+query T
+SELECT code::text FROM wo_order WHERE who = 9 GROUP BY code ORDER BY code
+----
+
+statement ok
+DROP TABLE wo_order
+
+statement ok
+DROP TYPE wo_state

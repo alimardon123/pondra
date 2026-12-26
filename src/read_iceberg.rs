@@ -760,8 +760,8 @@ pub async fn metadata(lake: &Lake, url: &str, version: Option<&str>, scope: &cra
         None => None,
     };
     let chosen = match wanted {
-        Some(v) => files.iter().find(|n| number(n) == Some(v)).with_context(|| format!("{url}: no metadata version {v}"))?,
-        None => files.iter().max_by_key(|n| number(n).unwrap_or(-1)).with_context(|| format!("{url}: no Iceberg table there (no metadata/*.metadata.json)"))?,
+        Some(v) => files.iter().find(|n| number(n) == Some(v)).ok_or_else(|| crate::codes::coded("22023", format!("{url}: no metadata version {v}")))?,
+        None => files.iter().max_by_key(|n| number(n).unwrap_or(-1)).ok_or_else(|| crate::codes::coded("42P01", format!("{url}: no Iceberg table there (no metadata/*.metadata.json)")))?,
     };
     read(format!("{url}/metadata/{chosen}")).await
 }

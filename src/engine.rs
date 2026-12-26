@@ -370,6 +370,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::locks::Tables>();
             states.add::<crate::serve::PointPlans>();
             states.add::<crate::serve::PointForms>();
+            states.add::<crate::serve::worked::Rests>();
             states.add::<crate::forms::Forms>();
             states.add::<crate::pg_types::Shapes>();
             states.add::<crate::serve::TailKeys>();

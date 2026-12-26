@@ -82,7 +82,7 @@ recovery after a crash.
     console.log(await sales.sql("SELECT sum(amount) AS total FROM orders"));
     ```
   </TabItem>
-  <TabItem label="Shell">
+  <TabItem label="CLI">
     ```bash norun
     curl -H "Authorization: Bearer $TOKEN" host:8080/db/sales/sql -d 'SELECT sum(amount) FROM orders'
     ```

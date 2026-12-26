@@ -385,7 +385,7 @@ pub(crate) fn base(d: &Definition, used_dims: &HashSet<String>, used: &[String],
     let inlined: HashMap<String, Expr> = inline(d)?.into_iter().collect();
     let mut refs: Vec<Expr> = Vec::new();
     for m in used {
-        let body = inlined.get(m).ok_or_else(|| anyhow!("no measure {m}"))?;
+        let body = inlined.get(m).ok_or_else(|| crate::codes::coded("42704", format!("no measure {m}")))?;
         let _ = crate::walk::visit_expressions(body, |x| {
             if matches!(x, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) && !refs.iter().any(|r| r.to_string() == x.to_string()) {
                 refs.push(x.clone());
@@ -676,7 +676,7 @@ impl<'a> Uses<'a> {
         if let Some(m) = self.use_of(e)? {
             if let Some(over) = self.over {
                 // In brackets, so the replacement stays one value.
-                *e = over.get(&m).map(|o| Expr::Nested(Box::new(o.clone()))).ok_or_else(|| anyhow!("no measure {m} to replace"))?;
+                *e = over.get(&m).map(|o| Expr::Nested(Box::new(o.clone()))).ok_or_else(|| crate::codes::coded("42704", format!("no measure {m} to replace")))?;
             }
             self.found.push(m);
             return Ok(());

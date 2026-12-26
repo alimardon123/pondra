@@ -79,7 +79,7 @@ same id is a new write.
     {'duplicate': True}
     ```
   </TabItem>
-  <TabItem label="Shell">
+  <TabItem label="CLI">
     ```bash
     for attempt in 1 2; do
       curl -s -X POST "localhost:8080/sql?job=load-b" --data-binary "INSERT INTO events VALUES ('dee', 1)"; echo

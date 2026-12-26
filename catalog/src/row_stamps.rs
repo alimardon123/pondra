@@ -132,19 +132,25 @@ pub fn expand(b: RecordBatch, skip: i64) -> Result<RecordBatch> {
     set(&b, ROW_ID, Arc::new(Int64Array::from_iter_values(first..first + b.num_rows() as i64)))
 }
 
-/// A log segment's rows with their system columns: `_row_id` as stamped (rows logged before
-/// round 19: from their place in the log, `(segment << 32) + position`), `_version` the segment,
+/// A log segment's rows with a `_row_id` each: as stamped, else from their place in the log, `(segment << 32) + position` (rows
+/// that another database's INSERT sent, and those logged before round 19). `pos`: the segment's rows before these.
+pub fn identified(b: &RecordBatch, seg: u64, pos: u64) -> Result<RecordBatch> {
+    let place = |i: usize| ((seg << 32) + pos + i as u64) as i64;
+    // (a column the rows carry whole is kept as it is: no pass over it)
+    let ids: ArrayRef = match b.column_by_name(ROW_ID).map(|c| datafusion::arrow::compute::cast(c, &DataType::Int64)).transpose()? {
+        Some(c) if c.null_count() == 0 => c,
+        Some(c) => Arc::new(c.as_primitive::<Int64Type>().iter().enumerate().map(|(i, v)| v.or(Some(place(i)))).collect::<Int64Array>()),
+        None => Arc::new(Int64Array::from_iter_values((0..b.num_rows()).map(place))),
+    };
+    set(b, ROW_ID, ids)
+}
+
+/// A log segment's rows with their system columns: `_row_id` (`identified`), `_version` the segment,
 /// the times its commit's (`_created_at` kept where the row carries it: an UPDATE's).
 pub fn derive(b: &RecordBatch, seg: u64, pos: u64, ms: u64) -> Result<RecordBatch> {
     let n = b.num_rows();
     let us = (ms * 1000) as i64;
     let keep = |name: &str, dt: &DataType| b.column_by_name(name).map(|c| datafusion::arrow::compute::cast(c, dt)).transpose();
-    // (a column the rows carry whole is kept as it is: no pass over it)
-    let ids: ArrayRef = match keep(ROW_ID, &DataType::Int64)? {
-        Some(c) if c.null_count() == 0 => c,
-        Some(c) => Arc::new(c.as_primitive::<Int64Type>().iter().enumerate().map(|(i, v)| v.or(Some(((seg << 32) + pos + i as u64) as i64))).collect::<Int64Array>()),
-        None => Arc::new(Int64Array::from_iter_values((0..n as i64).map(|i| ((seg << 32) + pos) as i64 + i))),
-    };
     let now: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![us; n]).with_timezone("UTC")); // (created and updated alike: one array)
     let created: ArrayRef = match keep(CREATED, &time())? {
         Some(c) if c.null_count() == 0 => c,
@@ -157,8 +163,7 @@ pub fn derive(b: &RecordBatch, seg: u64, pos: u64, ms: u64) -> Result<RecordBatc
         Some(c) if c.null_count() == 0 => c,
         _ => Arc::new(Int64Array::from(vec![seg as i64; n])),
     };
-    let b = set(b, ROW_ID, ids)?;
-    let b = set(&b, VERSION, version)?;
+    let b = set(&identified(b, seg, pos)?, VERSION, version)?;
     let b = set(&b, CREATED, created)?;
     set(&b, UPDATED, now)
 }

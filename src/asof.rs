@@ -104,22 +104,22 @@ pub(crate) fn as_of_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statem
             JoinConstraint::On(on) => on,
             JoinConstraint::Using(names) => {
                 let (Some(l), Some(r)) = (left_item.and_then(ident), ident(&j.relation)) else {
-                    anyhow::bail!("ASOF JOIN … USING: its two sides are the first FROM item and the table or aliased subquery it joins (or write ON a.k = b.k AND a.t >= b.t)")
+                    anyhow::bail!(crate::codes::coded("42601", "ASOF JOIN … USING: its two sides are the first FROM item and the table or aliased subquery it joins (or write ON a.k = b.k AND a.t >= b.t)"))
                 };
-                let cols = names.iter().map(|n| match n.0.as_slice() { [p] => p.as_ident().cloned(), _ => None }).collect::<Option<Vec<Ident>>>().ok_or_else(|| anyhow::anyhow!("ASOF JOIN … USING names columns, one part each"))?;
-                let (t, keys) = cols.split_last().ok_or_else(|| anyhow::anyhow!("ASOF JOIN … USING names one column at least"))?;
+                let cols = names.iter().map(|n| match n.0.as_slice() { [p] => p.as_ident().cloned(), _ => None }).collect::<Option<Vec<Ident>>>().ok_or_else(|| crate::codes::coded("42601", "ASOF JOIN … USING names columns, one part each"))?;
+                let (t, keys) = cols.split_last().ok_or_else(|| crate::codes::coded("42601", "ASOF JOIN … USING names one column at least"))?;
                 let side = |s: &Ident, c: &Ident| Box::new(Expr::CompoundIdentifier(vec![s.clone(), c.clone()]));
                 let terms = keys.iter().map(|k| Expr::BinaryOp { left: side(&l, k), op: BinaryOperator::Eq, right: side(&r, k) });
                 let on = terms.chain([Expr::BinaryOp { left: side(&l, t), op: BinaryOperator::GtEq, right: side(&r, t) }]).reduce(|a, b| Expr::BinaryOp { left: Box::new(a), op: BinaryOperator::And, right: Box::new(b) });
                 using.push(Using { left: l, right: r, cols });
                 on.expect("one term at least")
             }
-            _ => anyhow::bail!("ASOF JOIN: its condition goes in ON a.k = b.k AND a.t >= b.t"),
+            _ => anyhow::bail!(crate::codes::coded("42601", "ASOF JOIN: its condition goes in ON a.k = b.k AND a.t >= b.t")),
         };
         let mut all = Vec::new();
         terms(on, &mut all);
         let (ineq, keys): (Vec<Expr>, Vec<Expr>) = all.into_iter().partition(inequality);
-        let [cond] = ineq.as_slice() else { anyhow::bail!("ASOF JOIN: ON holds one inequality (a.t >= b.t), besides its keys' equalities") };
+        let [cond] = ineq.as_slice() else { anyhow::bail!(crate::codes::coded("42601", "ASOF JOIN: ON holds one inequality (a.t >= b.t), besides its keys' equalities")) };
         *match_condition = cond.clone();
         if let Some(on) = keys.into_iter().reduce(|a, b| Expr::BinaryOp { left: Box::new(a), op: BinaryOperator::And, right: Box::new(b) }) {
             *constraint = JoinConstraint::On(on);
@@ -140,13 +140,13 @@ pub(crate) fn as_of_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statem
             while let Expr::Nested(e) = cond {
                 cond = e;
             }
-            let Expr::BinaryOp { left, op, right } = cond else { anyhow::bail!("ASOF JOIN: MATCH_CONDITION compares a column of each table with >=, >, <= or <") };
+            let Expr::BinaryOp { left, op, right } = cond else { anyhow::bail!(crate::codes::coded("42601", "ASOF JOIN: MATCH_CONDITION compares a column of each table with >=, >, <= or <")) };
             let flipped = match op {
                 BinaryOperator::GtEq => BinaryOperator::LtEq,
                 BinaryOperator::Gt => BinaryOperator::Lt,
                 BinaryOperator::LtEq => BinaryOperator::GtEq,
                 BinaryOperator::Lt => BinaryOperator::Gt,
-                _ => anyhow::bail!("ASOF JOIN: MATCH_CONDITION compares with >=, >, <= or <, not {op}"),
+                _ => anyhow::bail!(crate::codes::coded("42601", format!("ASOF JOIN: MATCH_CONDITION compares with >=, >, <= or <, not {op}"))),
             };
             // (its left operand is the left table's: written the other way round, it is turned)
             let theirs = |e: &Expr| matches!(e, Expr::CompoundIdentifier(p) if p.len() > 1 && Some(p[0].value.to_lowercase()) == name(&j.relation));
@@ -157,7 +157,7 @@ pub(crate) fn as_of_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statem
             let on = match constraint {
                 JoinConstraint::On(e) => format!("({}) AND {marker}", crate::text::print(e)),
                 JoinConstraint::None => marker,
-                _ => anyhow::bail!("ASOF JOIN: its keys go in ON a.k = b.k (not USING or NATURAL)"),
+                _ => anyhow::bail!(crate::codes::coded("42601", "ASOF JOIN: its keys go in ON a.k = b.k (not USING or NATURAL)")),
             };
             j.join_operator = JoinOperator::Left(JoinConstraint::On(crate::parsed::expression(&on)?));
             *found = true;
@@ -200,7 +200,7 @@ pub(crate) fn as_of_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statem
                 [t] => std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)).map(ident).collect::<Option<Vec<Ident>>>(),
                 _ => None,
             };
-            let items = items.ok_or_else(|| anyhow::anyhow!("ASOF JOIN … USING with SELECT *: give each FROM item a name (a subquery an alias), or name the columns"))?;
+            let items = items.ok_or_else(|| crate::codes::coded("42601", "ASOF JOIN … USING with SELECT *: give each FROM item a name (a subquery an alias), or name the columns"))?;
             let cols = u.cols.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", ");
             let stars = items.iter().map(|i| if *i == u.right { format!("{i}.* EXCLUDE ({cols})") } else { format!("{i}.*") }).collect::<Vec<_>>().join(", ");
             let Statement::Query(q) = Parser::new(&GenericDialect {}).try_with_sql(&format!("SELECT {stars}"))?.parse_statement()? else { unreachable!() };
@@ -263,9 +263,9 @@ pub(crate) fn as_of_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statem
             let (mut kept, mut using) = (Vec::new(), Vec::new());
             match t {
                 TableFactor::NestedJoin { table_with_joins, .. } => match joins(table_with_joins, &mut self.0, &mut kept, &mut using) {
-                    Ok(()) if !using.is_empty() => ControlFlow::Break(anyhow::anyhow!("ASOF JOIN … USING in parentheses: write ON a.k = b.k AND a.t >= b.t, or the join outside them")),
+                    Ok(()) if !using.is_empty() => ControlFlow::Break(crate::codes::coded("0A000", "ASOF JOIN … USING in parentheses: write ON a.k = b.k AND a.t >= b.t, or the join outside them")),
                     Ok(()) if kept.is_empty() => ControlFlow::Continue(()),
-                    Ok(()) => ControlFlow::Break(anyhow::anyhow!("ASOF JOIN in parentheses: write it as ASOF LEFT JOIN, or outside them")),
+                    Ok(()) => ControlFlow::Break(crate::codes::coded("0A000", "ASOF JOIN in parentheses: write it as ASOF LEFT JOIN, or outside them")),
                     Err(e) => ControlFlow::Break(e),
                 },
                 _ => ControlFlow::Continue(()),

@@ -116,7 +116,7 @@ pub async fn open(lake: &Lake, url: &str, options: &BTreeMap<String, String>, sc
 /// The attachment a spec names: an Iceberg catalog's, and the endpoint it was attached with
 /// (a name written by hand can't send its signed requests anywhere else).
 async fn attachment(lake: &Lake, name: &str, url: &str) -> Result<Attached> {
-    let a = crate::ext::attached(lake).await?.into_iter().find(|(n, _)| n == name).map(|(_, a)| a).with_context(|| format!("no catalog {name} is attached"))?;
+    let a = crate::ext::attached(lake).await?.into_iter().find(|(n, _)| n == name).map(|(_, a)| a).ok_or_else(|| crate::codes::coded("42704", format!("no catalog {name} is attached")))?;
     ensure!(a.kind == "iceberg" && endpoint(&a).as_deref() == Some(url), "{url} isn't the endpoint {name} is attached with");
     Ok(a)
 }
@@ -190,7 +190,7 @@ impl Rest {
             (None, None) => return Ok(None), // (its files need a secret covering them, as a folder's do)
         };
         let u = url::Url::parse(&location).with_context(|| format!("{url}: its location {location}"))?;
-        ensure!(matches!(u.scheme(), "s3" | "s3a"), "{url}: {} vends credentials for {location}, which Pondra takes only for s3:// yet: CREATE SECRET … with SCOPE '{location}'", options["table"]);
+        ensure!(matches!(u.scheme(), "s3" | "s3a"), crate::codes::coded("0A000", format!("{url}: {} vends credentials for {location}, which Pondra takes only for s3:// yet: CREATE SECRET … with SCOPE '{location}'", options["table"])));
         let bucket = format!("s3://{}", u.host_str().context("no bucket in the table's location")?);
         let id = crate::text::hex(&crate::crypto::sha256(format!("{url}\n{}\n{}\n{location}", options["namespace"], options["table"]).as_bytes())[..12]);
         let made = crate::text::hex(&crate::crypto::sha256(serde_json::to_vec(&params)?.as_slice()));
@@ -310,7 +310,7 @@ fn service(endpoint_type: &str) -> Result<&'static str> {
     Ok(match endpoint_type {
         "glue" => "glue",
         "s3_tables" => "s3tables",
-        t => bail!("ENDPOINT_TYPE {t}: glue or s3_tables"),
+        t => bail!(crate::codes::coded("22023", format!("ENDPOINT_TYPE {t}: glue or s3_tables"))),
     })
 }
 
@@ -326,14 +326,14 @@ fn region(warehouse: &str, keys: &BTreeMap<String, String>) -> Result<String> {
         return Ok(r.to_string());
     }
     keys.get("region").cloned().or_else(|| std::env::var("AWS_REGION").ok()).or_else(|| std::env::var("AWS_DEFAULT_REGION").ok())
-        .context("which AWS region? give the secret one (CREATE SECRET … (TYPE s3, …, REGION 'us-east-1'))")
+        .ok_or_else(|| crate::codes::coded("22023", "which AWS region? give the secret one (CREATE SECRET … (TYPE s3, …, REGION 'us-east-1'))"))
 }
 
 /// The settings of the TYPE s3 secret an AWS catalog was attached with, if this caller may use it.
 async fn aws_keys(lake: &Lake, name: &str, scope: &crate::rights::Scope) -> Result<BTreeMap<String, String>> {
-    let (n, s) = crate::ext::list(lake).await?.into_iter().find(|(n, _)| n == name).with_context(|| format!("no secret {name}"))?;
-    ensure!(crate::ext::usable(&n, &s, scope), "secret {name} isn't yours to use (an admin grants it: GRANT USAGE ON SECRET {name} TO …)");
-    ensure!(matches!(s.kind.as_str(), "s3" | "r2"), "secret {name} is TYPE {}: an AWS catalog is reached with a TYPE s3 secret", s.kind);
+    let (n, s) = crate::ext::list(lake).await?.into_iter().find(|(n, _)| n == name).ok_or_else(|| crate::codes::coded("42704", format!("no secret {name}")))?;
+    ensure!(crate::ext::usable(&n, &s, scope), crate::codes::coded("42501", format!("secret {name} isn't yours to use (an admin grants it: GRANT USAGE ON SECRET {name} TO …)")));
+    ensure!(matches!(s.kind.as_str(), "s3" | "r2"), crate::codes::coded("22023", format!("secret {name} is TYPE {}: an AWS catalog is reached with a TYPE s3 secret", s.kind)));
     crate::ext::reveal_secret(&n, &s)
 }
 
@@ -342,7 +342,7 @@ async fn aws_keys(lake: &Lake, name: &str, scope: &crate::rights::Scope) -> Resu
 async fn aws_attach(lake: &Lake, options: &mut BTreeMap<String, String>, warehouse: &str, scope: &crate::rights::Scope) -> Result<()> {
     let Some(t) = options.get("endpoint_type").cloned() else { return Ok(()) };
     service(&t)?; // (one it doesn't know: refused by name, before its secret is asked for)
-    let secret = options.get("secret").cloned().with_context(|| format!("ATTACH … (TYPE iceberg, ENDPOINT_TYPE {t}) needs SECRET name: a TYPE s3 secret with the AWS keys"))?;
+    let secret = options.get("secret").cloned().ok_or_else(|| crate::codes::coded("22023", format!("ATTACH … (TYPE iceberg, ENDPOINT_TYPE {t}) needs SECRET name: a TYPE s3 secret with the AWS keys")))?;
     let keys = aws_keys(lake, &secret, scope).await?;
     let at = aws_endpoint(&t, &region(warehouse, &keys)?)?;
     options.entry("endpoint".to_string()).or_insert(at);
@@ -362,7 +362,7 @@ async fn credential(keys: &BTreeMap<String, String>) -> Result<AwsCredential> {
     if let (Some(k), Some(s)) = (keys.get("key_id"), keys.get("secret")) {
         return Ok(AwsCredential { key_id: k.clone(), secret_key: s.clone(), token: keys.get("session_token").cloned() });
     }
-    ensure!(crate::ext::lends_node(keys), "the AWS catalog's secret has no KEY_ID and SECRET (or PROVIDER credential_chain)");
+    ensure!(crate::ext::lends_node(keys), crate::codes::coded("22023", "the AWS catalog's secret has no KEY_ID and SECRET (or PROVIDER credential_chain)"));
     crate::ext::has_keys("PROVIDER credential_chain")?;
     let s3 = object_store::aws::AmazonS3Builder::from_env().with_bucket_name("pondra").with_region(keys.get("region").cloned().unwrap_or_else(|| "us-east-1".into())).build()?;
     let c = s3.credentials().get_credential().await?; // (AwsCredential isn't Clone: its three fields are copied)
