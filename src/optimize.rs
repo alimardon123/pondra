@@ -1219,8 +1219,8 @@ fn at_scale(e: &Expr, schema: &DFSchema) -> Option<Expr> {
 /// `MAP {…}`'s values) and `list_concat`'s lists. (An INSERT's VALUES take their columns' types:
 /// `write::rows`.)
 ///
-/// So does a TIMESTAMP that meets a DATE, in all of these: both are TIMESTAMPs of its own unit (`united::moment`), where
-/// DataFusion made both nanoseconds and refused `valid_to > day` where one is '9999-12-31'.
+/// So does a TIMESTAMP that meets a DATE or a text, in all of these: both are TIMESTAMPs of its own unit (`united::moment`), where
+/// DataFusion made both nanoseconds and refused `valid_to > day` and `valid_to = '9999-12-31'`, an open version's end.
 #[derive(Debug)]
 struct WiderWins;
 
@@ -2237,6 +2237,12 @@ impl PhysicalOptimizerRule for EarlyProbes {
     fn schema_check(&self) -> bool {
         true
     }
+}
+
+/// How many rows the planner expects of `p`, where it can tell.
+pub(crate) fn expected(p: &dyn ExecutionPlan) -> Option<usize> {
+    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+    StatisticsContext::new().compute(p, &StatisticsArgs::new()).ok()?.num_rows.get_value().copied()
 }
 
 /// Whether a plan gives its first row only once it has read all its input: it groups, sorts or

@@ -36,7 +36,7 @@ pub fn mixed(types: &[DataType]) -> Option<DataType> {
 }
 
 /// What a value of each type is cast to where it is compared with values of the others among `types`, or added to one: a
-/// DECIMAL beside a float to a DOUBLE, a DATE beside a TIMESTAMP to that (`moment`), and a list, a struct or a map to the
+/// DECIMAL beside a float to a DOUBLE, a DATE or a text beside a TIMESTAMP to that (`moment`), and a list, a struct or a map to the
 /// type they are one in (`won`). None: as it is.
 pub fn beside(types: &[DataType]) -> impl Fn(&DataType) -> Option<DataType> {
     let one = if types.iter().any(DataType::is_nested) { won(types) } else { None };
@@ -45,7 +45,7 @@ pub fn beside(types: &[DataType]) -> impl Fn(&DataType) -> Option<DataType> {
     move |t| match t {
         t if one.is_some() => one.clone().filter(|one| one != t && !t.is_null()),
         t if t.is_decimal() && float => Some(DataType::Float64),
-        DataType::Date32 | DataType::Date64 => moment.clone(),
+        t if said(t) => moment.clone(),
         _ => None,
     }
 }
@@ -92,14 +92,17 @@ pub fn widest(united: &DataType, types: &[&DataType]) -> DataType {
     }
 }
 
-/// The type a DATE is read as beside the TIMESTAMPs of `types`: of the finest unit among them, in the zone of the one that has
-/// one. DataFusion took nanoseconds, which end at 1677 and 2262, so `valid_to > day` was refused where one is '9999-12-31',
-/// an open version's end. None where there is no DATE among them, or no TIMESTAMP.
+/// The type a DATE or a text is read as beside the TIMESTAMPs of `types`: of the finest unit among them, in the zone of the one
+/// that has one. DataFusion took nanoseconds, which end at 1677 and 2262, so `valid_to > day` and `valid_to = '9999-12-31'`, an
+/// open version's end, were refused. None where there is neither among them, or no TIMESTAMP.
 fn moment<'a>(types: impl Iterator<Item = &'a DataType> + Clone) -> Option<DataType> {
-    types.clone().find(|t| matches!(t, DataType::Date32 | DataType::Date64))?;
+    types.clone().find(|t| said(t))?;
     let stamps = types.filter_map(|t| match t { DataType::Timestamp(u, z) => Some((*u, z)), _ => None });
     Some(DataType::Timestamp(stamps.clone().map(|(u, _)| u).max()?, stamps.into_iter().find_map(|(_, z)| z.clone())))
 }
+
+/// Is `t` a type whose values are read as a moment beside one: a DATE, or a text that says it?
+fn said(t: &DataType) -> bool { matches!(t, DataType::Date32 | DataType::Date64) || t.is_string() }
 
 /// The type of the field of `fields` that goes with `f`, the one at `i`: the one of its name, or at its place.
 fn placed<'a>(fields: &'a Fields, f: &Field, i: usize) -> Option<&'a DataType> {
@@ -112,7 +115,7 @@ mod tests {
     use datafusion::arrow::datatypes::TimeUnit;
 
     #[test]
-    fn a_date_beside_a_timestamp_takes_its_unit_and_its_zone() {
+    fn a_date_or_a_text_beside_a_timestamp_takes_its_unit_and_its_zone() {
         use DataType::Date32;
         let at = |u, zone: Option<&str>| DataType::Timestamp(u, zone.map(Into::into));
         let micros = at(TimeUnit::Microsecond, None);
@@ -127,6 +130,10 @@ mod tests {
         let cast = beside(&[Date32, micros.clone(), DataType::Int64]);
         assert_eq!([cast(&Date32), cast(&micros), cast(&DataType::Int64)], [Some(micros.clone()), None, None]);
         assert_eq!(beside(&[Date32, DataType::Int64])(&Date32), None);
+        for text in [DataType::Utf8, DataType::Utf8View] {
+            assert_eq!([one(&[micros.clone(), text.clone()]), beside(&[micros.clone(), text.clone()])(&text).unwrap()], [micros.clone(), micros.clone()]);
+            assert_eq!([beside(&[Date32, text.clone()])(&text), beside(&[text.clone(), DataType::Int64])(&text)], [None, None]);
+        }
         assert_eq!(beside(&[DataType::Float32, DataType::Decimal128(5, 2)])(&DataType::Decimal128(5, 2)), Some(DataType::Float64));
         assert_eq!(beside(&[list(&Date32), list(&micros), DataType::Null])(&list(&Date32)), Some(list(&micros)));
     }
