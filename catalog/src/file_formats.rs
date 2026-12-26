@@ -178,11 +178,12 @@ pub trait Take: Sync + std::fmt::Debug {
 }
 
 /// One text column's word lists in a file (`TableFileFormat::words`): the file's rows in all, and the byte ranges of its segments,
-/// in order (each one's rows follow the one before it's).
+/// in order (each one's rows follow the one before it's), and of each one's common words alone (`words::Encoded`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Listed {
     pub rows: usize,
     pub segments: Vec<Range<u64>>,
+    pub common: Vec<Range<u64>>,
 }
 
 /// Every file format this build has.
@@ -240,6 +241,10 @@ pub fn listing(format: &dyn TableFileFormat, state: &dyn Session) -> datafusion:
 /// One file being written.
 pub trait TableWriter: Send {
     fn write(&mut self, b: &RecordBatch) -> Result<()>;
+    /// `write` of each of `rows` in turn, the file's columns shared out over so many threads: the same file.
+    fn write_apart(&mut self, rows: &[RecordBatch], _threads: usize) -> Result<()> { rows.iter().try_for_each(|b| self.write(b)) }
+    /// What its columns have under way ended, shared out over so many threads: `finish` then has the footer left. The same file.
+    fn end_apart(&mut self, _threads: usize) -> Result<()> { Ok(()) }
     /// Its size so far, encoded (a file is cut by it).
     fn bytes(&self) -> usize;
     /// The file's bytes so far that nothing written later changes, taken out of it once it holds `at_least` of them

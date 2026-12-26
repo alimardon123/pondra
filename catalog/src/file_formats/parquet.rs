@@ -24,20 +24,23 @@ use datafusion::functions::core::getfield::GetFieldFunc;
 use datafusion::physical_expr::expressions::{CastExpr, Column, IsNotNullExpr, IsNullExpr};
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{split_conjunction, PhysicalExpr, ScalarFunctionExpr};
-use std::sync::Arc;
-use anyhow::Result;
-use datafusion::arrow::array::Array;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use anyhow::{anyhow, Result};
+use datafusion::arrow::array::{Array, Int64Array};
 use datafusion::arrow::datatypes::{ArrowNativeType, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
+use datafusion::parquet::arrow::arrow_writer::{compute_leaves, ArrowColumnChunk, ArrowColumnWriter, ArrowRowGroupWriterFactory};
 use datafusion::parquet::arrow::ArrowWriter;
+use datafusion::parquet::file::writer::SerializedFileWriter;
 use datafusion::parquet::basic::{Compression, Encoding, Type as Physical, ZstdLevel};
 use datafusion::parquet::file::metadata::ParquetMetaData;
 use datafusion::parquet::file::page_index::column_index::{ColumnIndex, ColumnIndexMetaData};
 use datafusion::parquet::file::page_index::offset_index::PageLocation;
 use datafusion::parquet::file::properties::WriterProperties;
 use datafusion::parquet::schema::types::ColumnPath;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use {super::words, datafusion::parquet::file::metadata::KeyValue, serde::{Deserialize, Serialize}};
 use std::ops::Range;
 use datafusion::arrow::datatypes::DataType;
@@ -286,8 +289,7 @@ async fn words_in_file(scan: &DataSourceExec, ctx: &Arc<TaskContext>, file: &Par
     if !same_type(file_schema.field_with_name(&name).ok()?.data_type(), table.field_with_name(column).ok()?.data_type()) {
         return None;
     }
-    let segments = word_lists(&meta, &name, file.object_meta.size)?;
-    Some(Listed { rows: meta.file_metadata().num_rows().max(0) as usize, segments })
+    word_lists(&meta, &name, file.object_meta.size)
 }
 
 /// The name of the file's column that the table's column `column` is, as the scan's adapter reads it (a lake's files name a renamed
@@ -602,13 +604,26 @@ struct WordsOf {
     name: String,
     lists: words::Lists,
     at: Vec<(u64, u64)>,
+    common: Vec<Vec<u8>>, // (each segment's common words, written together at the file's end)
 }
 
-/// The footer's key for the word lists (`WORDS`): each column's segments' offsets and lengths. One struct for writing and reading.
+impl WordsOf {
+    /// Adds the column of `rows` to its lists.
+    fn add(&mut self, rows: &[RecordBatch]) -> Result<()> { rows.iter().try_for_each(|b| self.lists.add(b.column(self.column))) }
+}
+
+/// Where a column's lists are in the file: its segments', and their common words' (`words::Encoded`).
+#[derive(Serialize, Deserialize)]
+struct Placed {
+    segments: Vec<(u64, u64)>,
+    common: Vec<(u64, u64)>,
+}
+
+/// The footer's key for the word lists (`WORDS`): each column's lists' offsets and lengths. One struct for writing and reading.
 #[derive(Serialize, Deserialize)]
 struct WordsKey {
     v: u64,
-    columns: BTreeMap<String, Vec<(u64, u64)>>,
+    columns: BTreeMap<String, Placed>,
 }
 
 /// The footer's key that says where a file's word lists are.
@@ -622,7 +637,7 @@ fn words_of(schema: &Schema, names: &[String]) -> Vec<WordsOf> {
         .filter_map(|name| {
             let column = schema.index_of(name).ok()?;
             let text = matches!(schema.field(column).data_type(), datafusion::arrow::datatypes::DataType::Utf8 | datafusion::arrow::datatypes::DataType::LargeUtf8 | datafusion::arrow::datatypes::DataType::Utf8View);
-            text.then(|| WordsOf { column, name: name.clone(), lists: words::Lists::new(), at: vec![] })
+            text.then(|| WordsOf { column, name: name.clone(), lists: words::Lists::new(), at: vec![], common: vec![] })
         })
         .collect()
 }
@@ -635,56 +650,202 @@ struct Writer {
     words: Vec<WordsOf>, // (the index's text columns: their word lists, `put_lists`)
     first: Vec<RecordBatch>,
     waits: (usize, usize), // their rows and bytes
-    w: Option<ArrowWriter<Vec<u8>>>,
+    w: Option<File>,
+}
+
+/// A file being written: `ArrowWriter`'s own steps, with the columns of the row group under way in hand, so that several threads can encode them.
+struct File {
+    w: SerializedFileWriter<Vec<u8>>,
+    factory: ArrowRowGroupWriterFactory,
+    schema: SchemaRef,
+    parts: Vec<usize>,     // how many of the file's columns each of the schema's is (a struct's are several)
+    group: Vec<Vec<ArrowColumnWriter>>, // the row group under way, the parts of each column (empty: none is under way)
+    rows: usize,           // the rows in it
+}
+
+impl File {
+    /// Each column's bytes encoded so far, in the row group under way (not `memory_size`: a file is cut by these, as `ArrowWriter` cuts it).
+    fn estimate(&self) -> usize { self.group.iter().flatten().map(|c| c.get_estimated_total_bytes()).sum() }
+    fn bytes(&self) -> usize { self.w.bytes_written() + self.estimate() }
+    /// How many more rows the row group under way takes: `ArrowWriter::write`'s cut (parquet 59.3.0, `arrow_writer/mod.rs`).
+    fn room(&self) -> usize {
+        let props = self.w.properties();
+        let rows = props.max_row_group_row_count().unwrap_or(usize::MAX).saturating_sub(self.rows);
+        match props.max_row_group_bytes() {
+            Some(max) if self.rows > 0 => {
+                let estimate = self.estimate();
+                let bytes = if estimate >= max { 0 } else { (max - estimate).checked_div(estimate / self.rows).unwrap_or(usize::MAX) };
+                rows.min(bytes)
+            }
+            _ => rows,
+        }
+    }
+    /// Starts the row group under way: its column writers, as `ArrowWriter` makes them, split into each column's parts.
+    fn begin_group(&mut self) -> Result<()> {
+        let mut columns = self.factory.create_column_writers(self.w.flushed_row_groups().len())?.into_iter();
+        self.group = self.parts.iter().map(|&n| columns.by_ref().take(n).collect()).collect();
+        Ok(())
+    }
+    /// Writes `rows` in order, cutting them into row groups as `ArrowWriter` does. With more than one thread a cut is
+    /// several batches, so that each column of it is encoded on a thread of its own (the same bytes: a column is one thread's).
+    fn write(&mut self, rows: &[RecordBatch], threads: usize) -> Result<()> {
+        let mut todo: VecDeque<RecordBatch> = rows.iter().filter(|b| b.num_rows() > 0).cloned().collect();
+        while !todo.is_empty() {
+            if self.group.is_empty() {
+                self.begin_group()?;
+            }
+            let room = self.room();
+            if room == 0 {
+                self.end_group(threads)?;
+                continue;
+            }
+            // (the first cut of a group takes one batch: there is no mean yet to cut the next by, and a batch may be all of it)
+            let empty = self.rows == 0;
+            let (mut cut, mut taken, mut cut_bytes) = (vec![], 0, 0);
+            while taken < room {
+                let Some(b) = todo.pop_front() else { break };
+                let want = room - taken;
+                let head = if b.num_rows() > want {
+                    todo.push_front(b.slice(want, b.num_rows() - want));
+                    b.slice(0, want)
+                } else {
+                    b
+                };
+                taken += head.num_rows();
+                cut_bytes += crate::answer::size(&head);
+                cut.push(head);
+                // (it ends after the batch that passes a row group's bytes, so a group passes them by one cut at most)
+                if threads <= 1 || empty || cut_bytes >= ROW_GROUP_BYTES {
+                    break;
+                }
+            }
+            let fields = self.schema.fields().clone();
+            let cut = &cut;
+            let bytes = self.bytes();
+            share(threads, self.group.iter_mut().zip(fields.iter().enumerate()), bytes, |(parts, (i, field))| {
+                for b in cut {
+                    let leaves = compute_leaves(field.as_ref(), b.column(i))?;
+                    for (w, leaf) in parts.iter_mut().zip(&leaves) {
+                        w.write(leaf)?;
+                    }
+                }
+                Ok(())
+            })?;
+            self.rows += taken;
+            if self.room() == 0 {
+                self.end_group(threads)?;
+            }
+        }
+        Ok(())
+    }
+    /// Closes the row group under way: each column's chunks (on `threads` threads), appended in order as one row group.
+    fn end_group(&mut self, threads: usize) -> Result<()> {
+        if self.group.is_empty() {
+            return Ok(());
+        }
+        let group = std::mem::take(&mut self.group);
+        let bytes = self.bytes();
+        let closed: Vec<Mutex<Vec<ArrowColumnChunk>>> = group.iter().map(|_| Mutex::new(vec![])).collect();
+        share(threads, group.into_iter().enumerate(), bytes, |(i, parts)| {
+            let chunks = parts.into_iter().map(|c| Ok(c.close()?)).collect::<Result<Vec<_>>>()?;
+            *closed[i].lock().map_err(|_| anyhow!("a column's chunks were lost"))? = chunks; // (each slot is set once, by its own column)
+            Ok(())
+        })?;
+        let mut row_group = self.w.next_row_group()?;
+        for chunk in closed.into_iter().flat_map(|c| c.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner())) {
+            chunk.append_to_row_group(&mut row_group)?;
+        }
+        row_group.close()?;
+        self.rows = 0;
+        Ok(())
+    }
+}
+
+/// `work` on each of `items`, on this thread and on `threads - 1` others, each taking the next when it is done with one. All of them are over when it returns: the first error.
+fn share<T: Send>(threads: usize, items: impl Iterator<Item = T> + Send, bytes: usize, work: impl Fn(T) -> Result<()> + Sync) -> Result<()> {
+    if threads <= 1 {
+        return items.into_iter().try_for_each(work);
+    }
+    let items = Mutex::new(items);
+    let failed = AtomicBool::new(false);
+    let first: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let run = || {
+        while !failed.load(Ordering::Relaxed) {
+            let Some(item) = items.lock().ok().and_then(|mut items| items.next()) else { break };
+            if let Err(e) = work(item) {
+                failed.store(true, Ordering::Relaxed);
+                if let Ok(mut first) = first.lock() {
+                    first.get_or_insert(e);
+                }
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        let helpers: Vec<_> = (1..threads).map(|_| s.spawn(|| crate::machine::own_work(bytes, run))).collect();
+        run();
+        for helper in helpers {
+            if helper.join().is_err() {
+                failed.store(true, Ordering::Relaxed);
+                if let Ok(mut first) = first.lock() {
+                    first.get_or_insert(anyhow!("a thread writing a file's columns panicked"));
+                }
+            }
+        }
+    });
+    match first.into_inner().ok().flatten() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 impl Writer {
     /// Begins the file with the rows that waited.
     fn begin(&mut self) -> Result<()> {
         let first = std::mem::take(&mut self.first);
-        let mut w = indexed_writer(self.schema.clone(), &self.keys, &first, &self.blooms)?;
+        let (w, factory) = indexed_writer(self.schema.clone(), &self.keys, &first, &self.blooms)?.into_serialized_writer()?;
+        let mut parts = vec![0; self.schema.fields().len()];
+        for leaf in 0..w.schema_descr().num_columns() {
+            parts[w.schema_descr().get_column_root_idx(leaf)] += 1;
+        }
+        let mut f = File { w, factory, schema: self.schema.clone(), parts, group: vec![], rows: 0 };
         for b in &first {
-            w.write(b)?;
+            f.write(std::slice::from_ref(b), 1)?;
         }
-        self.w = Some(w);
-        Ok(())
-    }
-
-    /// Adds `b`'s rows to each word list, also while the first rows wait (their lists are the file's too).
-    fn add_lists(&mut self, b: &RecordBatch) -> Result<()> {
-        for x in &mut self.words {
-            x.lists.add(b.column(x.column))?;
-        }
+        self.w = Some(f);
         Ok(())
     }
 
     /// Writes the segments the lists have finished into the file, where it is now: between two row groups, since a row group is
-    /// written whole when it is flushed. `write_all` counts the bytes, so the footer's offsets hold. `rest`: the lists' last
-    /// segments too. Nothing until the file has begun.
-    fn put_lists(&mut self, rest: bool) -> Result<()> {
-        let Some(w) = self.w.as_mut() else { return Ok(()) };
+    /// written whole when it is closed. `write_all` counts the bytes, so the footer's offsets hold. Nothing until the file has begun.
+    fn put_lists(&mut self) -> Result<()> {
+        let Some(f) = self.w.as_mut() else { return Ok(()) };
         for x in &mut self.words {
-            let segments = if rest { std::mem::take(&mut x.lists).finish() } else { x.lists.done() };
-            for s in segments {
-                x.at.push((w.bytes_written() as u64, s.len() as u64));
-                w.write_all(&s)?;
+            for s in x.lists.done() {
+                x.at.push(put(&mut f.w, &s.whole)?);
+                x.common.push(s.common);
             }
         }
         Ok(())
     }
 
-    /// At the file's end: its last row group flushed, the lists' rest written beside the footer, and the key that says where they
-    /// are. A file with no word lists is not touched.
+    /// At the file's end: its last row group closed, the lists' rest written beside the footer, then every segment's common words
+    /// (one short read), and the key that says where they are.
     fn end_lists(&mut self) -> Result<()> {
-        if self.words.is_empty() {
-            return Ok(());
+        let f = self.w.as_mut().expect("begun");
+        f.end_group(1)?; // (the group under way first: `SerializedFileWriter::finish` doesn't)
+        let mut columns = BTreeMap::new();
+        for x in &mut self.words {
+            for s in std::mem::take(&mut x.lists).finish() {
+                x.at.push(put(&mut f.w, &s.whole)?);
+                x.common.push(s.common);
+            }
+            let common = std::mem::take(&mut x.common).iter().map(|c| put(&mut f.w, c)).collect::<Result<_>>()?;
+            if !x.at.is_empty() {
+                columns.insert(x.name.clone(), Placed { segments: x.at.clone(), common });
+            }
         }
-        self.w.as_mut().expect("begun").flush()?;
-        self.put_lists(true)?;
-        let columns: BTreeMap<String, Vec<(u64, u64)>> = self.words.iter().filter(|x| !x.at.is_empty()).map(|x| (x.name.clone(), x.at.clone())).collect();
         if !columns.is_empty() {
-            let key = serde_json::to_string(&WordsKey { v: 1, columns })?;
-            self.w.as_mut().expect("begun").append_key_value_metadata(KeyValue::new(WORDS.into(), key));
+            f.w.append_key_value_metadata(KeyValue::new(WORDS.into(), serde_json::to_string(&WordsKey { v: 1, columns })?));
         }
         Ok(())
     }
@@ -693,26 +854,65 @@ impl Writer {
     fn words_kept(&self) -> Vec<String> { self.words.iter().filter(|x| !x.at.is_empty()).map(|x| x.name.clone()).collect() }
 }
 
+/// `bytes` written where the file is now: their place in it.
+fn put(w: &mut SerializedFileWriter<Vec<u8>>, bytes: &[u8]) -> Result<(u64, u64)> {
+    let at = w.bytes_written() as u64;
+    w.write_all(bytes)?;
+    Ok((at, bytes.len() as u64))
+}
+
 impl TableWriter for Writer {
     fn write(&mut self, b: &RecordBatch) -> Result<()> {
-        self.add_lists(b)?;
-        if let Some(w) = &mut self.w {
-            w.write(b)?;
-        } else {
-            self.first.push(b.clone());
-            self.waits = (self.waits.0 + b.num_rows(), self.waits.1 + crate::answer::size(b));
-            if self.waits.0 >= LOOKED {
-                self.begin()?;
+        if let Some(f) = &mut self.w {
+            for x in &mut self.words {
+                x.add(std::slice::from_ref(b))?;
             }
+            f.write(std::slice::from_ref(b), 1)?;
+            return self.put_lists();
         }
-        self.put_lists(false)
+        // (the lists of the rows that wait are the file's too)
+        for x in &mut self.words {
+            x.add(std::slice::from_ref(b))?;
+        }
+        self.first.push(b.clone());
+        self.waits = (self.waits.0 + b.num_rows(), self.waits.1 + crate::answer::size(b));
+        if self.waits.0 >= LOOKED {
+            self.begin()?;
+        }
+        Ok(())
     }
-    fn bytes(&self) -> usize { self.w.as_ref().map_or(self.waits.1, |w| w.bytes_written() + w.in_progress_size()) }
+    fn write_apart(&mut self, rows: &[RecordBatch], threads: usize) -> Result<()> {
+        let mut at = 0;
+        while at < rows.len() && self.w.is_none() {
+            self.write(&rows[at])?;
+            at += 1;
+        }
+        let (Some(f), rows) = (&mut self.w, &rows[at..]) else { return Ok(()) };
+        if rows.is_empty() {
+            return Ok(());
+        }
+        if self.words.is_empty() || threads <= 1 {
+            self.words.iter_mut().try_for_each(|x| x.add(rows))?;
+            f.write(rows, threads)?;
+            return self.put_lists();
+        }
+        // (one of the threads lists the words, the others encode: both are over before an error is returned)
+        let (words, bytes) = (&mut self.words, f.bytes());
+        let (listed, written) = std::thread::scope(|s| {
+            let listing = s.spawn(|| crate::machine::own_work(bytes, || words.iter_mut().try_for_each(|x| x.add(rows))));
+            let written = f.write(rows, threads - 1);
+            (listing.join().unwrap_or_else(|_| Err(anyhow!("the thread that listed a file's words panicked"))), written)
+        });
+        listed.and(written)?;
+        self.put_lists()
+    }
+    fn end_apart(&mut self, threads: usize) -> Result<()> { self.w.as_mut().map_or(Ok(()), |f| f.end_group(threads)) }
+    fn bytes(&self) -> usize { self.w.as_ref().map_or(self.waits.1, |f| f.bytes()) }
     // (the writer only appends, and counts what it wrote itself: what reached its sink is final; what its own buffer
     // still holds reaches the emptied sink after it)
     fn written(&mut self, at_least: usize) -> Vec<u8> {
         match &mut self.w {
-            Some(w) if w.inner().len() >= at_least.max(1) => std::mem::take(w.inner_mut()),
+            Some(f) if f.w.inner().len() >= at_least.max(1) => std::mem::take(f.w.inner_mut()),
             _ => vec![],
         }
     }
@@ -722,29 +922,32 @@ impl TableWriter for Writer {
         }
         self.end_lists()?;
         let words = self.words_kept();
-        let mut w = self.w.take().expect("begun");
-        let footer = w.finish()?; // (its statistics: the file's min and max, without a second pass)
-        Ok(Finished { bytes: std::mem::take(w.inner_mut()), stats: Box::new(footer), words })
+        let mut f = self.w.take().expect("begun");
+        let footer = f.w.finish()?; // (its statistics: the file's min and max, without a second pass)
+        Ok(Finished { bytes: std::mem::take(f.w.inner_mut()), stats: Box::new(footer), words })
     }
 }
 
-/// The byte ranges of column `column`'s word lists in a file of `bytes` bytes, whose footer is `md`: each segment's place, as
-/// `put_lists` wrote it (`words::Segment::of` reads one). None when the file has no lists for it, or its key can't be understood
-/// (not JSON, another version, a range empty, past the file, overflowing, or overlapping or before the one before it): such a
-/// file is read whole, never an error.
-pub fn word_lists(md: &ParquetMetaData, column: &str, bytes: u64) -> Option<Vec<std::ops::Range<u64>>> {
+/// Where column `column`'s word lists are in a file of `bytes` bytes, whose footer is `md`, as `end_lists` wrote it
+/// (`words::Segment::of` reads one). None when the file has no lists for it, or its key can't be understood (not JSON, another
+/// version, a range empty, past the file, overflowing, or overlapping or before the one before it): such a file is read whole,
+/// never an error.
+pub fn word_lists(md: &ParquetMetaData, column: &str, bytes: u64) -> Option<Listed> {
     let kv = md.file_metadata().key_value_metadata()?.iter().find(|kv| kv.key == WORDS)?;
     let key: WordsKey = serde_json::from_str(kv.value.as_deref()?).ok()?;
-    let spans = key.columns.get(column).filter(|s| key.v == 1 && !s.is_empty())?;
-    let mut out: Vec<std::ops::Range<u64>> = Vec::with_capacity(spans.len());
-    for &(at, len) in spans {
-        let end = at.checked_add(len)?;
-        if len == 0 || end > bytes || out.last().is_some_and(|p| at < p.end) {
-            return None;
+    let placed = key.columns.get(column).filter(|p| key.v == 1 && !p.segments.is_empty() && p.segments.len() == p.common.len())?;
+    let ranges = |spans: &[(u64, u64)]| {
+        let mut out: Vec<Range<u64>> = Vec::with_capacity(spans.len());
+        for &(at, len) in spans {
+            let end = at.checked_add(len)?;
+            if len == 0 || end > bytes || out.last().is_some_and(|p| at < p.end) {
+                return None;
+            }
+            out.push(at..end);
         }
-        out.push(at..end);
-    }
-    Some(out)
+        Some(out)
+    };
+    Some(Listed { rows: md.file_metadata().num_rows().max(0) as usize, segments: ranges(&placed.segments)?, common: ranges(&placed.common)? })
 }
 
 /// A footer's statistics (`manifest::from_footer`, `manifest::sizes`, `manifest::split_offsets`).
@@ -807,10 +1010,15 @@ pub fn indexed_writer(schema: SchemaRef, keys: &[String], first: &[RecordBatch],
     }
     // System columns: row ids count up, deltas of a few bits each; versions and times repeat per
     // commit, and plain values the codec squeezes are what costs least to write (the files come
-    // out the size they were without them).
+    // out the size they were without them). A version is packed when the file's first one is (`versions`).
+    let version = first.iter().find_map(|b| b.column_by_name(crate::text::VERSION)?.as_any().downcast_ref::<Int64Array>()?.iter().flatten().next());
     for c in crate::text::NAMES.iter().filter(|c| schema.index_of(c).is_ok()) {
         let path: ColumnPath = (*c).into();
-        let encoding = if *c == crate::text::ROW_ID { Encoding::DELTA_BINARY_PACKED } else { Encoding::PLAIN };
+        let encoding = match *c {
+            crate::text::ROW_ID => Encoding::DELTA_BINARY_PACKED,
+            crate::text::VERSION => versions(version),
+            _ => Encoding::PLAIN,
+        };
         props = props.set_column_dictionary_enabled(path.clone(), false).set_column_encoding(path, encoding);
     }
     Ok(ArrowWriter::try_new_with_options(vec![], schema, plain(props.build()))?)
@@ -826,6 +1034,17 @@ pub const BLOOM_FPP: f64 = 0.01;
 pub fn blooms_for(t: &datafusion::arrow::datatypes::DataType) -> bool {
     use datafusion::arrow::datatypes::DataType::*;
     matches!(t, Utf8 | LargeUtf8 | Utf8View | Binary | LargeBinary | BinaryView | FixedSizeBinary(_) | Decimal128(..) | Int32 | Int64 | UInt32 | UInt64)
+}
+
+/// The encoding of a file's `_version` column, by the first version it holds (`first`, none: PLAIN). Commits are a few
+/// bytes of a number, and one byte that isn't zero is what ZSTD's fastest level packs worst: a million rows of commit 5
+/// (`05 00 00 00 00 00 00 00`) take 340 KB and 27 ms written, of commit 1,234 4 KB and 5 ms. DELTA_BINARY_PACKED takes 4 KB
+/// and 9 ms whatever the number, so it is used for one byte that isn't zero; a number of two or more is PLAIN, as it was.
+pub fn versions(first: Option<i64>) -> Encoding {
+    match first {
+        Some(v) if (v as u64).to_le_bytes().iter().filter(|b| **b != 0).count() == 1 => Encoding::DELTA_BINARY_PACKED,
+        _ => Encoding::PLAIN,
+    }
 }
 
 /// How many of a file's first rows its columns of numbers are judged by (`packs`).
@@ -1232,6 +1451,229 @@ mod tests {
         Ok(())
     }
 
+    /// A `_version` of commit 5 or of commit 1,234, 100,000 rows of it: its chunk is under 4 KB (`versions`), and it reads back.
+    #[test]
+    fn a_version_of_one_byte_is_packed_into_a_few() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field};
+        use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+        for version in [5i64, 1_234] {
+            let schema = Arc::new(Schema::new(vec![Field::new(crate::text::VERSION, DataType::Int64, false)]));
+            let of = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_value(version, 100_000)) as ArrayRef])?;
+            let mut w = writer(schema.clone(), &[], std::slice::from_ref(&of))?;
+            w.write(&of)?;
+            w.finish()?;
+            let bytes = bytes::Bytes::from(std::mem::take(w.inner_mut()));
+            let chunk = SerializedFileReader::new(bytes.clone())?.metadata().row_group(0).column(0).compressed_size();
+            assert!(chunk < 4 << 10, "version {version}: its chunk is {chunk} bytes");
+            let back = ParquetRecordBatchReaderBuilder::try_new(bytes)?.build()?.collect::<std::result::Result<Vec<_>, _>>()?;
+            assert_eq!(datafusion::arrow::compute::concat_batches(&schema, &back)?, of, "version {version}");
+        }
+        Ok(())
+    }
+
+    /// The table `write_apart`'s tests write: each kind of column a file holds, and the system columns.
+    fn mixed_schema() -> SchemaRef {
+        use datafusion::arrow::datatypes::{DataType, Field};
+        let text = |name: &str| Field::new(name, DataType::Utf8, true);
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("float", DataType::Float64, true),
+            text("few"),
+            text("many"),
+            Field::new("part", DataType::Struct(part_fields()), true),
+            Field::new("list", DataType::List(Arc::new(Field::new("item", DataType::Int64, true))), true),
+            Field::new("gap", DataType::Int32, true),
+            Field::new("price", DataType::Decimal128(15, 2), true),
+            Field::new("day", DataType::Date32, true),
+            Field::new(crate::text::ROW_ID, DataType::Int64, true),
+            Field::new(crate::text::VERSION, DataType::Int64, true),
+            Field::new(crate::text::CREATED, DataType::Int64, true),
+            Field::new(crate::text::UPDATED, DataType::Int64, true),
+        ]))
+    }
+
+    fn part_fields() -> datafusion::arrow::datatypes::Fields {
+        use datafusion::arrow::datatypes::{DataType, Field, Fields};
+        Fields::from(vec![Field::new("a", DataType::Int32, true), Field::new("b", DataType::Utf8, true)])
+    }
+
+    /// `n` rows of `mixed_schema`, from row `from` on.
+    fn mixed(schema: &SchemaRef, from: i64, n: usize) -> Result<RecordBatch> {
+        use datafusion::arrow::array::{ArrayRef, Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array, ListArray, StringArray, StructArray};
+        use datafusion::arrow::datatypes::Int64Type;
+        let at = |i: usize| from + i as i64;
+        let hash = |x: i64| (x + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64).rotate_left(31);
+        let part = StructArray::try_new(
+            part_fields(),
+            vec![
+                Arc::new(Int32Array::from_iter((0..n).map(|i| (i % 4 != 0).then_some(i as i32)))) as ArrayRef,
+                Arc::new(StringArray::from_iter((0..n).map(|i| Some(format!("b{}", i % 13))))),
+            ],
+            None,
+        )?;
+        let list = ListArray::from_iter_primitive::<Int64Type, _, _>((0..n).map(|i| (i % 9 != 0).then(|| vec![Some(at(i)), None])));
+        let price = Decimal128Array::from_iter((0..n).map(|i| (i % 5 != 0).then(|| hash(at(i)).rem_euclid(10_000_000) as i128))).with_precision_and_scale(15, 2)?;
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from_iter_values((0..n).map(at))),
+            Arc::new(Float64Array::from_iter((0..n).map(|i| Some(if i % 7 == 0 { f64::NAN } else { hash(at(i)) as f64 / 1e9 })))),
+            Arc::new(StringArray::from_iter((0..n).map(|i| (i % 11 != 0).then(|| format!("f{}", i % 5))))),
+            Arc::new(StringArray::from_iter_values((0..n).map(|i| format!("many-{}-{}", at(i), hash(at(i)) & 0xffff_ffff)))),
+            Arc::new(part),
+            Arc::new(list),
+            Arc::new(Int32Array::from_iter((0..n).map(|i| (i % 3 != 0).then_some(i as i32)))),
+            Arc::new(price),
+            Arc::new(Date32Array::from_iter_values((0..n).map(|i| 9_000 + (at(i) % 2_500) as i32))),
+            Arc::new(Int64Array::from_iter_values((0..n).map(|i| at(i) + 1))),
+            Arc::new(Int64Array::from_value(7, n)),
+            Arc::new(Int64Array::from_iter_values((0..n).map(|i| 1_700_000_000_000_000 + at(i)))),
+            Arc::new(Int64Array::from_value(1_700_000_000_000_000, n)),
+        ];
+        Ok(RecordBatch::try_new(schema.clone(), columns)?)
+    }
+
+    /// Batches of `sizes` rows each, one after another, of `mixed_schema`.
+    fn batches_of(schema: &SchemaRef, sizes: &[usize]) -> Result<Vec<RecordBatch>> {
+        let mut from = 0;
+        sizes
+            .iter()
+            .map(|&n| {
+                let b = mixed(schema, from, n)?;
+                from += n as i64;
+                Ok(b)
+            })
+            .collect()
+    }
+
+    /// The file `ArrowWriter` makes of `batches`, begun with the batches its columns are judged by (`Writer` begins alike).
+    fn arrow_writers_file(batches: &[RecordBatch], keys: &[String]) -> Result<Vec<u8>> {
+        let mut seen = 0;
+        let judged = batches.iter().position(|b| {
+            seen += b.num_rows();
+            seen >= LOOKED
+        });
+        let mut w = writer(batches[0].schema(), keys, &batches[..judged.map_or(batches.len(), |i| i + 1)])?;
+        for b in batches {
+            w.write(b)?;
+        }
+        w.finish()?;
+        Ok(std::mem::take(w.inner_mut()))
+    }
+
+    /// The file `write_apart` makes of `batches` on `threads` threads, with some of its bytes taken out by `written` first.
+    fn apart_file(batches: &[RecordBatch], keys: &[String], threads: usize) -> Result<Vec<u8>> {
+        let mut w = PARQUET.writer(batches[0].schema(), keys, &Indexed::default())?;
+        w.write_apart(batches, threads)?;
+        w.end_apart(threads)?;
+        let mut out = w.written(1);
+        out.extend(w.finish()?.bytes);
+        Ok(out)
+    }
+
+    /// `write_apart` at 1, 2, 3 and 8 threads makes `ArrowWriter`'s file of the same batches, byte for byte.
+    fn assert_the_same_file(batches: &[RecordBatch], keys: &[String]) -> Result<()> {
+        let want = arrow_writers_file(batches, keys)?;
+        for threads in [1, 2, 3, 8] {
+            let got = apart_file(batches, keys, threads)?;
+            assert!(got == want, "{threads} threads: {} bytes, ArrowWriter's {}", got.len(), want.len());
+        }
+        Ok(())
+    }
+
+    /// Small batches of every column type, uneven ones, and a keyed table: each file is `ArrowWriter`'s, byte for byte.
+    #[test]
+    fn write_apart_writes_arrow_writers_bytes_in_small_uneven_batches() -> Result<()> {
+        let schema = mixed_schema();
+        let uneven = [1, 5_000, 3, 20_000, 9_000, 1, 8_192, 70, 4_095, 4_097, 12_000];
+        assert_the_same_file(&batches_of(&schema, &[8_192; 40])?, &[])?;
+        assert_the_same_file(&batches_of(&schema, &uneven)?, &[])?;
+        assert_the_same_file(&batches_of(&schema, &uneven)?, &["id".to_string()])
+    }
+
+    /// A keyed file past a row group of 256k rows: its groups are cut as `ArrowWriter` cuts them.
+    #[test]
+    fn write_apart_cuts_a_keyed_file_into_row_groups_as_arrow_writer_does() -> Result<()> {
+        let schema = mixed_schema();
+        assert_the_same_file(&batches_of(&schema, &[8_192; 73])?, &["id".to_string()])
+    }
+
+    /// A file of exactly one row group's rows (1,048,576: no empty group after it), and one with a row more.
+    #[test]
+    fn write_apart_writes_no_empty_row_group_at_a_row_groups_end() -> Result<()> {
+        let schema = mixed_schema();
+        assert_the_same_file(&batches_of(&schema, &[8_192; 128])?, &[])?;
+        let mut more = vec![8_192; 128];
+        more.push(1);
+        assert_the_same_file(&batches_of(&schema, &more)?, &[])
+    }
+
+    /// Wide text, past `ROW_GROUP_BYTES` a row group: one thread writes `ArrowWriter`'s bytes, four read back the same rows in
+    /// order, and each row group is within a thousand rows of the reference's.
+    #[test]
+    fn a_wide_table_past_a_row_group_is_split_within_a_thousand_rows_of_arrow_writers() -> Result<()> {
+        use datafusion::arrow::array::{ArrayRef, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field};
+        use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+        let schema = Arc::new(Schema::new((0..4).map(|c| Field::new(format!("t{c}"), DataType::Utf8, false)).collect::<Vec<_>>()));
+        let wide = |row: usize, col: usize| -> String {
+            let mut x = (row * 4 + col) as u64 + 1;
+            (0..250)
+                .map(|_| {
+                    x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    char::from(b'a' + ((x >> 33) % 16) as u8)
+                })
+                .collect()
+        };
+        let batches = (0..200)
+            .map(|k| {
+                let columns = (0..4).map(|c| Arc::new(StringArray::from_iter_values((k * 1_000..(k + 1) * 1_000).map(|r| wide(r, c)))) as ArrayRef).collect();
+                Ok(RecordBatch::try_new(schema.clone(), columns)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let want = arrow_writers_file(&batches, &[])?;
+        assert_eq!(apart_file(&batches, &[], 1)?, want, "one thread: ArrowWriter's bytes");
+        let groups = |bytes: &[u8]| -> Result<Vec<i64>> {
+            let file = SerializedFileReader::new(bytes::Bytes::copy_from_slice(bytes))?;
+            Ok(file.metadata().row_groups().iter().map(|g| g.num_rows()).collect())
+        };
+        let (reference, got) = (groups(&want)?, apart_file(&batches, &[], 4)?);
+        assert!(reference.len() >= 2, "past a row group: {reference:?}");
+        let split = groups(&got)?;
+        assert_eq!(split.len(), reference.len(), "{split:?} against {reference:?}");
+        for (s, r) in split.iter().zip(&reference) {
+            assert!((s - r).abs() <= 1_000, "a row group of {s} rows against {r}");
+        }
+        let back = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(got))?.build()?.collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!(datafusion::arrow::compute::concat_batches(&schema, &back)?, datafusion::arrow::compute::concat_batches(&schema, &batches)?);
+        Ok(())
+    }
+
+    /// A column all NULL (of no bytes a row) doesn't divide by zero; and rows of 100 KB at a file's start, written apart on four
+    /// threads, stay in row groups under two `ROW_GROUP_BYTES`.
+    #[test]
+    fn a_null_column_does_not_divide_by_zero_and_rows_of_100_kb_stay_small_groups() -> Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field};
+        use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+        let nulls = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, true)]));
+        let batches = (0..131).map(|_| Ok(RecordBatch::try_new(nulls.clone(), vec![Arc::new(Int64Array::new_null(8_192)) as ArrayRef])?)).collect::<Result<Vec<_>>>()?;
+        assert_the_same_file(&batches, &[])?;
+        let big = Arc::new(Schema::new(vec![Field::new("t", DataType::Utf8, false)]));
+        let batches = (0..100)
+            .map(|k| {
+                let text = (0..10).map(|r| format!("{}-{}", k * 10 + r, "a".repeat(100_000)));
+                Ok(RecordBatch::try_new(big.clone(), vec![Arc::new(StringArray::from_iter_values(text)) as ArrayRef])?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let file = SerializedFileReader::new(bytes::Bytes::from(apart_file(&batches, &[], 4)?))?;
+        for g in file.metadata().row_groups() {
+            assert!(g.total_byte_size() < 2 * ROW_GROUP_BYTES as i64, "a row group of {} bytes", g.total_byte_size());
+        }
+        Ok(())
+    }
+
     /// `rows` rows of text: a few random words from a small set, NULL in one row of seven, and from row 20,000 on, `zebra` too
     /// (no row before it has that word).
     fn words_rows(rows: usize) -> Vec<Option<String>> {
@@ -1258,7 +1700,7 @@ mod tests {
     }
 
     /// `text` as a batch per size in `sizes` in turn (uneven): an `i` of the row numbers beside the text `s`.
-    fn batches_of(schema: &SchemaRef, text: &[Option<String>], sizes: &[usize]) -> Result<Vec<RecordBatch>> {
+    fn text_batches(schema: &SchemaRef, text: &[Option<String>], sizes: &[usize]) -> Result<Vec<RecordBatch>> {
         use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
         let (mut out, mut at) = (vec![], 0);
         for k in 0.. {
@@ -1285,7 +1727,7 @@ mod tests {
         use super::words::{Needle, Segment};
         let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, false), Field::new("s", DataType::Utf8, true)]));
         let text = words_rows(30_000);
-        let batches = batches_of(&schema, &text, &[1, 4999, 37, 8192, 2000])?;
+        let batches = text_batches(&schema, &text, &[1, 4999, 37, 8192, 2000])?;
         let write = |names: &[&str]| -> Result<Finished> {
             let indexed = Indexed { blooms: vec![], words: names.iter().map(|n| n.to_string()).collect() };
             let mut w = PARQUET.writer(schema.clone(), &[], &indexed)?;
@@ -1299,7 +1741,13 @@ mod tests {
         assert_eq!(write(&["gone", "i"])?.bytes, write(&[])?.bytes, "names the file doesn't hold as text change nothing");
         let bytes = done.bytes;
         let md = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes.clone()))?.metadata().clone();
-        let ranges = word_lists(&md, "s", bytes.len() as u64).context("s's lists")?;
+        let Listed { segments: ranges, common, .. } = word_lists(&md, "s", bytes.len() as u64).context("s's lists")?;
+        assert_eq!(common.len(), ranges.len(), "each segment's common words");
+        assert!(common[0].start >= ranges.last().context("a segment")?.end, "together, after the lists");
+        for (c, r) in common.iter().zip(&ranges) {
+            let of = |r: &Range<u64>| super::words::Segment::of(&bytes[r.start as usize..r.end as usize]);
+            assert_eq!(of(c)?.rows(), of(r)?.rows());
+        }
         assert!(word_lists(&md, "i", bytes.len() as u64).is_none(), "i has none");
         let mut segs = vec![];
         for r in &ranges {
@@ -1372,7 +1820,13 @@ mod tests {
         assert_eq!(out, whole.bytes, "taken as it went, the same file");
         let bytes = whole.bytes;
         let md = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes.clone()))?.metadata().clone();
-        let ranges = word_lists(&md, "s", bytes.len() as u64).context("s's lists")?;
+        let Listed { segments: ranges, common, .. } = word_lists(&md, "s", bytes.len() as u64).context("s's lists")?;
+        assert_eq!(common.len(), ranges.len(), "each segment's common words");
+        assert!(common[0].start >= ranges.last().context("a segment")?.end, "together, after the lists");
+        for (c, r) in common.iter().zip(&ranges) {
+            let of = |r: &Range<u64>| super::words::Segment::of(&bytes[r.start as usize..r.end as usize]);
+            assert_eq!(of(c)?.rows(), of(r)?.rows());
+        }
         assert_eq!(ranges.len(), 2, "one segment at row 524,288, one at the end: {ranges:?}");
         let last_group = md.row_groups().last().context("a row group")?.column(0).byte_range().0;
         assert!(ranges[0].start < last_group, "the first went in before the last row group: {ranges:?} vs {last_group}");
@@ -1401,23 +1855,27 @@ mod tests {
             w.finish()?;
             Ok(w.inner().clone())
         };
-        let check = |key: Option<&str>| -> Result<Option<Vec<std::ops::Range<u64>>>> {
+        let check = |key: Option<&str>| -> Result<Option<Listed>> {
             let bytes = file(key)?;
             let md = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes.clone()))?.metadata().clone();
             Ok(word_lists(&md, "s", bytes.len() as u64))
         };
-        assert_eq!(check(Some(r#"{"v":1,"columns":{"s":[[4,10]]}}"#))?, Some(vec![4..14]), "a good key reads");
+        let good = r#"{"v":1,"columns":{"s":{"segments":[[4,10]],"common":[[14,3]]}}}"#;
+        assert_eq!(check(Some(good))?, Some(Listed { rows: 100, segments: vec![4..14], common: vec![14..17] }), "a good key reads");
         assert_eq!(check(None)?, None, "no key");
         for key in [
             "not json",
-            r#"{"columns":{"s":[[4,10]]}}"#,
-            r#"{"v":2,"columns":{"s":[[4,10]]}}"#,
-            r#"{"v":1,"columns":{"s":[[4,10],[8,10]]}}"#,
-            r#"{"v":1,"columns":{"s":[[10,10],[4,3]]}}"#,
-            r#"{"v":1,"columns":{"s":[[4,0]]}}"#,
-            r#"{"v":1,"columns":{"s":[[18446744073709551615,10]]}}"#,
-            r#"{"v":1,"columns":{"s":[[4,1000000]]}}"#,
-            r#"{"v":1,"columns":{"s":[]}}"#,
+            r#"{"columns":{"s":{"segments":[[4,10]],"common":[[20,3]]}}}"#,
+            r#"{"v":2,"columns":{"s":{"segments":[[4,10]],"common":[[20,3]]}}}"#,
+            r#"{"v":1,"columns":{"s":{"segments":[[4,10],[8,10]],"common":[[20,3],[23,3]]}}}"#,
+            r#"{"v":1,"columns":{"s":{"segments":[[10,10],[4,3]],"common":[[20,3],[23,3]]}}}"#,
+            r#"{"v":1,"columns":{"s":{"segments":[[4,0]],"common":[[20,3]]}}}"#,
+            r#"{"v":1,"columns":{"s":{"segments":[[18446744073709551615,10]],"common":[[20,3]]}}}"#,
+            r#"{"v":1,"columns":{"s":{"segments":[[4,1000000]],"common":[[20,3]]}}}"#,
+            r#"{"v":1,"columns":{"s":{"segments":[],"common":[[20,3]]}}}"#,
+            r#"{"v":1,"columns":{"s":{"segments":[[4,10]],"common":[]}}}"#,
+            r#"{"v":1,"columns":{"s":{"segments":[[4,10]],"common":[[4,1000000]]}}}"#,
+            r#"{"v":1,"columns":{"s":[[4,10]]}}"#,
         ] {
             assert_eq!(check(Some(key))?, None, "{key}");
         }

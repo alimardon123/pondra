@@ -49,7 +49,12 @@ Answers print as a table. On a terminal the shell also shows how long each state
 shell reads standard input, so it takes a script too:
 
 ```bash
-printf 'CREATE TABLE orders (id BIGINT, amount DOUBLE);\nINSERT INTO orders VALUES (1, 7.5), (2, 4.5);\nSELECT sum(amount) AS total FROM orders;\n' | pondra shell-lake
+# Run a few statements in the shell, and read the total
+pondra shell-lake <<'EOF'
+CREATE TABLE orders (id BIGINT, amount DOUBLE);
+INSERT INTO orders VALUES (1, 7.5), (2, 4.5);
+SELECT sum(amount) AS total FROM orders;
+EOF
 ```
 
 ```text
@@ -209,9 +214,12 @@ each database's node, on this machine only, doesn't.
 | `--attach-found FOLDER` | for as long as the node runs, attach the lakes in this folder (its subfolders that hold one) under their folder names. Nothing is saved in the catalog. The shell passes its own folder |
 
 ```bash norun
-pondra serve s3://my-bucket/lake --addr 10.0.0.5:8080 \
-  --pg 0.0.0.0:5432 --kafka 0.0.0.0:9092 --kafka-advertise 10.0.0.5:9092 --flight 0.0.0.0:8815 \
-  --ack replicated --attach sales=s3://my-bucket/sales
+pondra serve s3://my-bucket/lake \
+  --addr 10.0.0.5:8080 \
+  --pg 0.0.0.0:5432 --kafka 0.0.0.0:9092 \
+  --kafka-advertise 10.0.0.5:9092 \
+  --flight 0.0.0.0:8815 --ack replicated \
+  --attach sales=s3://my-bucket/sales
 ```
 
 ### A folder of lakes
@@ -263,7 +271,9 @@ leads. A write prints its outcome as JSON.
 | `--at MOMENT` | none | read the query as of a moment: a version (`5`), a time (`'2026-12-01 10:00:00'`) or seconds back (`-30`). Every table it reads is read at that commit ([Read the past](/pondra/guides/past/)); a statement that isn't a query is refused |
 
 ```bash
-pondra sql --lake shell-lake "SELECT id, amount * 2 AS double_amount FROM orders ORDER BY id"
+# Read the orders with their doubled amounts, then add one
+pondra sql --lake shell-lake \
+  "SELECT id, amount * 2 AS double_amount FROM orders ORDER BY id"
 pondra sql --lake shell-lake "INSERT INTO orders VALUES (3, 1.0)"
 ```
 
@@ -326,8 +336,20 @@ writes to stderr, then the answer, as `pondra sql` does. The view is named as SQ
 | `--format FORMAT` | `table` | how the answer is printed, as [`pondra sql`](#pondra-sql) prints it |
 
 ```bash
-pondra sql --dir shell-lake "CREATE VIEW order_sizes AS SELECT CASE WHEN amount > 5 THEN 'large' ELSE 'small' END AS size, sum(amount) AS MEASURE revenue, count(*) AS MEASURE orders_n FROM orders"
-pondra measures --dir shell-lake order_sizes revenue orders_n --by size --where "size = 'small'" --order "revenue DESC" --limit 2
+# A view with a revenue measure and an orders measure
+pondra sql --dir shell-lake "
+CREATE VIEW order_sizes AS
+SELECT CASE WHEN amount > 5 THEN 'large' ELSE 'small' END AS size,
+       sum(amount) AS MEASURE revenue,
+       count(*) AS MEASURE orders_n
+FROM orders"
+
+# The measures for the small orders, by size
+pondra measures --dir shell-lake order_sizes revenue orders_n \
+  --by size \
+  --where "size = 'small'" \
+  --order "revenue DESC" \
+  --limit 2
 ```
 
 ## pondra backup and pondra restore
@@ -344,6 +366,7 @@ Both print their answer as JSON.
 | `--at TIME` (restore) | the newest run | restore the newest run at or before `TIME`: `'2026-10-12 03:00:00'` (UTC), RFC 3339, or milliseconds |
 
 ```bash
+# A lake with a table, backed up and restored under a new name
 pondra sql --dir notes "CREATE TABLE t (a INT)"
 pondra backup notes backups/notes
 pondra restore backups/notes notes-again > /dev/null
@@ -377,6 +400,7 @@ rows print as a table.
 | `-h`, `--help` | | `pondra run -h` lists these options. `pondra run FILE --help` also lists the file's parameters: each `DECLARE PARAMETER`'s type, default and comment |
 
 ```bash
+# A query file that takes a day, then a run with that day
 printf 'SELECT count(*) AS orders, $day AS day FROM orders;\n' > report.sql
 pondra run report.sql shell-lake --day 2026-09-27
 ```
@@ -394,7 +418,14 @@ means in the comment above it: see [Variables](/pondra/sql/statements/#variables
 `--help`, and a value given replaces the default, cast to its type:
 
 ```bash
-printf -- '-- The day to count\nDECLARE PARAMETER $day DATE = current_date - 1;\nSELECT count(*) AS orders, $day AS day FROM orders;\n' > daily.sql
+# A query file with a parameter that has a default
+cat > daily.sql <<'EOF'
+-- The day to count
+DECLARE PARAMETER $day DATE = current_date - 1;
+SELECT count(*) AS orders, $day AS day FROM orders;
+EOF
+
+# Its help, then a run with the day set
 pondra run daily.sql --help
 pondra run daily.sql shell-lake --day 2026-09-27
 ```
@@ -435,6 +466,7 @@ is, and the command exits 1. See [In git](/pondra/guides/workspace/#in-git).
 | `--token TOKEN` | `PONDRA_TOKEN` | a token for that node: a writer's for a push |
 
 ```bash
+# A folder with one query, pushed to the lake and pulled back
 mkdir -p ws/etl && printf 'SELECT count(*) AS orders FROM orders;\n' > ws/etl/count.sql
 pondra workspace push ws shell-lake
 pondra workspace pull ws shell-lake
@@ -509,6 +541,7 @@ otherwise, and `%ProgramData%\pondra\services\NAME.json` on Windows. On Linux an
 service's user can read it. So set tokens and keys in your terminal before `install`.
 
 ```bash norun
+# Install the server, check it, then uninstall it
 sudo pondra server install --lake /srv/lake --addr 0.0.0.0:8080 --pg 0.0.0.0:5432
 pondra server status
 sudo pondra server uninstall
@@ -528,6 +561,7 @@ in the registry on Windows, and in your shell's startup file elsewhere. The
 [Python reference](/pondra/reference/python/#the-pondra-command) has the details.
 
 ```bash norun
+# The version, then the command put on the path
 python3 -m pondra --version
 python3 -m pondra --add-to-path
 ```

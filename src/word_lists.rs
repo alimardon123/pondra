@@ -1,7 +1,7 @@
 //! A scan of files reads only the rows whose word lists may hold what the scan's filter asks of them.
 //!
 //! `WHERE c LIKE '%rare%'` over a table whose text column `c` has word lists (`CREATE INDEX … USING gin (c gin_trgm_ops)`) reads
-//! each file's lists: for each stretch of its rows, the words the stretch holds (`file_formats::words`). A file's answer is the rows
+//! each file's lists: for each stretch of its rows, the words the stretch holds (`file_formats::words`), the common words' first (`lists`). A file's answer is the rows
 //! whose stretch may hold each word the filter asks: `LIKE`, `ILIKE`, `contains`, `starts_with`, `ends_with`, `regexp_like` and `~`
 //! over a plain pattern, with AND, and OR where both sides ask (`ask`). The filter stays above the scan, so this may only leave out
 //! rows that can't match.
@@ -39,7 +39,7 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use datafusion_datasource::morsel::{MorselPlan, MorselPlanner, Morselizer};
-use futures::FutureExt;
+use futures::{FutureExt, StreamExt};
 use datafusion::functions::string::ends_with::EndsWithFunc;
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -128,7 +128,7 @@ fn asks(e: &Arc<dyn PhysicalExpr>, schema: &Schema, words: &mut Vec<Word>) -> Op
     match f.args() {
         // (a text that ends with one holds it)
         [column, text] if crate::duck_lists::is_contains(f.fun()) || ScalarFunctionExpr::try_downcast_func::<EndsWithFunc>(f).is_some() => word(column, text, &|p| Needle::text(p, false)),
-        [column, pattern, flags @ ..] if pondra_base::pg_matches::is_regexp_like(f.fun()) => {
+        [column, pattern, flags @ ..] if pondra_base::pg_matches::is_regexp_like(crate::duck_lists::plain(f.fun())) => {
             let fold = match flags {
                 [] => false,
                 [flags] => match literal_text(flags)? {
@@ -208,15 +208,6 @@ fn either(a: &[Range<usize>], b: &[Range<usize>]) -> Vec<Range<usize>> {
 /// The rows covered by `ranges`.
 fn covered(ranges: &[Range<usize>]) -> usize { ranges.iter().map(|r| r.len()).sum() }
 
-/// A word's rows in one file, as its column's segments are read.
-#[derive(Clone)]
-enum Found {
-    /// Those of the segments read so far.
-    Rows(Vec<Range<usize>>),
-    /// Every row: the file lists none of the column's words, or a word in most rows of the first segment (the rest aren't read for it).
-    Every,
-}
-
 /// Do so many of `rows` rows stay that finding them isn't worth it? (A read of rows here and there costs more a row than one of
 /// them all, and leaves DataFusion no row group to rule out as a bound comes.)
 fn most(kept: usize, rows: usize) -> bool { 4 * kept > 3 * rows }
@@ -255,7 +246,7 @@ impl Shared {
 fn config(scan: &Arc<dyn ExecutionPlan>) -> Option<&FileScanConfig> { scan.downcast_ref::<DataSourceExec>()?.data_source().downcast_ref() }
 
 /// The rows of `file` that `ask` leaves, as its lists say, and the format that reads them (`TableFileFormat::words`). None: the file is
-/// read as it is.
+/// read as it is. The common words are asked first, one short read: where they alone leave most rows, the lists aren't read.
 async fn lists(ask: &Arc<Ask>, scan: &Arc<dyn ExecutionPlan>, ctx: &Arc<TaskContext>, file: &PartitionedFile) -> Option<Kept> {
     let exec = scan.downcast_ref::<DataSourceExec>()?;
     let store = ctx.runtime_env().object_store(&config(scan)?.object_store_url).ok()?;
@@ -272,61 +263,52 @@ async fn lists(ask: &Arc<Ask>, scan: &Arc<dyn ExecutionPlan>, ctx: &Arc<TaskCont
         }
     }
     let (format, rows) = listed.first().map(|(_, format, l)| (*format, l.rows))?;
-    let found = ask.words.iter().map(|w| if listed.iter().any(|(c, ..)| *c == w.column) { Found::Rows(vec![]) } else { Found::Every });
-    let (mut found, mut read): (Vec<Found>, _) = (found.collect(), vec![0; listed.len()]);
-    // (each column's first segment, then the others where it leaves enough out: a word in most rows costs one segment a file)
-    for first in [true, false] {
-        for ((column, _, l), read) in listed.iter().zip(&mut read) {
-            let of = |i: &usize| ask.words[*i].column == *column && matches!(found[*i], Found::Rows(_));
-            let words: Vec<usize> = (0..ask.words.len()).filter(of).collect();
-            let segments = if first { l.segments.get(..1)? } else { &l.segments[1..] };
-            if words.is_empty() || segments.is_empty() {
-                continue;
+    let every = || Some(Kept { format, rows, ranges: vec![0..rows] });
+    for common in [true, false] {
+        // (every row, for a word of a column the file has no lists of)
+        let mut found: Vec<Vec<Range<usize>>> = ask.words.iter().map(|_| vec![0..rows]).collect();
+        for (column, _, l) in &listed {
+            let places = if common { &l.common } else { &l.segments };
+            let bytes = store.get_ranges(&file.object_meta.location, places).await.ok()?;
+            for (i, ranges) in held(ask, column, bytes, rows).await? {
+                found[i] = ranges;
             }
-            let bytes = store.get_ranges(&file.object_meta.location, segments).await.ok()?;
-            let (of, from) = (ask.clone(), *read);
-            let mut some: Vec<(usize, Vec<Range<usize>>)> = words.iter().map(|i| (*i, vec![])).collect();
-            // (a segment at a time: one of a big file's holds tens of MB decoded)
-            let (some, to) = tokio::task::spawn_blocking(move || {
-                let mut at = from;
-                for b in bytes {
-                    let segment = Segment::of(&b)?;
-                    for (i, rows) in &mut some {
-                        rows.extend(segment.may(&of.words[*i].needle).into_iter().map(|r| r.start + at..r.end + at));
-                    }
-                    at += segment.rows();
-                }
-                anyhow::Ok((some, at))
-            })
-            .await
-            .ok()?
-            .ok()?;
-            for (i, rows) in some {
-                match &mut found[i] {
-                    f if first && most(covered(&rows), to) => *f = Found::Every,
-                    Found::Rows(all) => all.extend(rows),
-                    Found::Every => {}
-                }
-            }
-            *read = to;
         }
-        // (as far as is known: where the words that are in most rows leave most rows already, the others needn't be asked)
-        let every = |i: usize| if matches!(found[i], Found::Every) { vec![0..rows] } else { vec![] };
-        if first && most(covered(&ask.how.rows(rows, &every)), rows) {
-            return Some(Kept { format, rows, ranges: vec![0..rows] });
+        let ranges = ask.how.rows(rows, &|i| found[i].clone());
+        if most(covered(&ranges), rows) {
+            return every();
+        }
+        if !common {
+            return Some(Kept { format, rows, ranges });
         }
     }
-    // (a list that doesn't say of every row says nothing)
-    let whole = |(i, w): (usize, &Word)| matches!(found[i], Found::Every) || listed.iter().zip(&read).any(|((c, ..), n)| *c == w.column && *n == rows);
-    if !ask.words.iter().enumerate().all(whole) {
-        return None;
-    }
-    let ranges = ask.how.rows(rows, &|i| match &found[i] {
-        Found::Rows(r) => either(r, &[]),
-        Found::Every => vec![0..rows],
+    None
+}
+
+/// Segments of a file decoded at once: one of a big file's holds tens of MB.
+const DECODED: usize = 4;
+
+/// The rows that each of `ask`'s words of `column` (by its place) may be in, as `segments` say, of a file of `rows` rows. None: one is
+/// damaged, or they don't say of every row, so they say nothing.
+async fn held(ask: &Arc<Ask>, column: &str, segments: Vec<bytes::Bytes>, rows: usize) -> Option<Vec<(usize, Vec<Range<usize>>)>> {
+    let words: Vec<usize> = (0..ask.words.len()).filter(|i| ask.words[*i].column == column).collect();
+    let read = segments.into_iter().map(|b| {
+        let (ask, words) = (ask.clone(), words.clone());
+        tokio::task::spawn_blocking(move || {
+            let segment = Segment::of(&b)?;
+            anyhow::Ok((segment.rows(), words.iter().map(|i| segment.may(&ask.words[*i].needle)).collect::<Vec<_>>()))
+        })
     });
-    let ranges = if most(covered(&ranges), rows) { vec![0..rows] } else { ranges };
-    Some(Kept { format, rows, ranges })
+    let mut read = futures::stream::iter(read).buffered(DECODED);
+    let (mut out, mut at): (Vec<_>, _) = (words.iter().map(|i| (*i, vec![])).collect(), 0);
+    while let Some(segment) = read.next().await {
+        let (n, found) = segment.ok()?.ok()?;
+        for ((_, all), ranges) in out.iter_mut().zip(found) {
+            all.extend(ranges.into_iter().map(|r| r.start + at..r.end + at));
+        }
+        at += n;
+    }
+    (at == rows).then(|| out.into_iter().map(|(i, ranges)| (i, either(&ranges, &[]))).collect())
 }
 
 /// Whether the filter `predicate` rules `file` out on its statistics (as DataFusion's own file pruning does).

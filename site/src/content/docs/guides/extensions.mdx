@@ -12,8 +12,13 @@ From 1.0, every later 1.x loads the same file, with no rebuild of Pondra or of t
 ([What stays stable](/pondra/reference/stability/)).
 
 ```sql norun
+-- Install the extension from the bucket
 INSTALL hello FROM 's3://my-bucket/hello-0.1.wasm';
+
+-- Its functions, in a query
 SELECT greet(name), add(2, 3) FROM people;
+
+-- Its table function
 SELECT * FROM count_to(3);
 ```
 
@@ -90,10 +95,16 @@ Build for `wasm32-unknown-unknown`, then make the module a component with
 [`wasm-tools`](https://github.com/bytecodealliance/wasm-tools):
 
 ```bash norun
+# The wasm target, and the tool that makes a component
 rustup target add wasm32-unknown-unknown
 cargo install wasm-tools
+
+# Build the extension for that target
 cargo build --release --target wasm32-unknown-unknown
-wasm-tools component new target/wasm32-unknown-unknown/release/hello.wasm -o hello-0.1.wasm
+
+# Wrap the module as a component
+wasm-tools component new target/wasm32-unknown-unknown/release/hello.wasm \
+  -o hello-0.1.wasm
 ```
 
 One file runs everywhere Pondra does: Linux, macOS and Windows, on x86 and ARM. Each node compiles
@@ -102,9 +113,16 @@ it once per Pondra release and keeps the compiled code in its cache folder (`PON
 ## Install it
 
 ```sql norun
-INSTALL hello FROM '/path/on/the/node/hello-0.1.wasm';  -- in `pondra sql` or the shell on that machine
+-- A file on the node's machine, run in pondra sql
+INSTALL hello FROM '/path/on/the/node/hello-0.1.wasm';
+
+-- Install from a web address, at a version
 INSTALL hello FROM 'https://example.com/hello-0.1.wasm' VERSION '0.1';
+
+-- What is installed
 SHOW EXTENSIONS;
+
+-- Remove it
 UNINSTALL hello;
 ```
 
@@ -154,8 +172,11 @@ The admin grants those hosts as they install it, and an extension that names a h
 doesn't grant is refused, saying the `WITH` to write:
 
 ```sql norun
+-- Install with the network it may call
 INSTALL maps FROM '/path/maps-0.1.wasm' WITH (network = 'api.maps.example');
-SHOW EXTENSIONS;   -- its network column says api.maps.example
+
+-- Its network column says which host it may call
+SHOW EXTENSIONS;
 ```
 
 A request reaches only a host its grant names (with the port, unless it is 443), only at an address
@@ -181,10 +202,17 @@ Extension::new("h3", "0.1")
 ```
 
 ```sql norun
-SET h3.resolution = 9;        -- a value not of its type is refused, as is a name h3 doesn't declare
-SELECT cell(52.5, 13.4);      -- its calls read 9 in this session, 7 in the others
-SHOW h3.resolution;           -- 9; SHOW ALL lists it with the others
-RESET h3.resolution;          -- its default again (or SET h3.resolution = DEFAULT)
+-- Wrong types and undeclared names are refused
+SET h3.resolution = 9;
+
+-- Its calls read 9 in this session, 7 in the others
+SELECT cell(52.5, 13.4);
+
+-- 9 here; SHOW ALL lists it with the others
+SHOW h3.resolution;
+
+-- Its default again, or SET h3.resolution = DEFAULT
+RESET h3.resolution;
 ```
 
 Every call of one query reads the values its session had as the query was planned, and a query of a
@@ -212,9 +240,17 @@ Extension::new("maps", "0.1")
 ```
 
 ```sql norun
+-- A secret for the maps token
 CREATE SECRET maps_key (TYPE generic, TOKEN '…');
-INSTALL maps FROM '/path/maps-0.1.wasm' WITH (network = 'api.maps.example', secrets = 'maps_key');
-SHOW EXTENSIONS;   -- its secrets column says maps_key
+
+-- Install with the network and the secret it may use
+INSTALL maps FROM '/path/maps-0.1.wasm' WITH (
+  network = 'api.maps.example',
+  secrets = 'maps_key'
+);
+
+-- Its secrets column says maps_key
+SHOW EXTENSIONS;
 ```
 
 An extension that names a secret its `INSTALL` doesn't lend is refused, and the refusal names every
@@ -239,8 +275,11 @@ Extension::new("tiles", "0.1")
 ```
 
 ```sql norun
+-- Install with the files it may read
 INSTALL tiles FROM '/path/tiles-0.1.wasm' WITH (files = 's3://maps/');
-SHOW EXTENSIONS;   -- its files column says s3://maps/
+
+-- Its files column says s3://maps/
+SHOW EXTENSIONS;
 ```
 
 A place is a URL prefix (`s3://`, `gs://`, `az://`, `https://`, …) or a connection's (`@tiles/…`),
@@ -305,9 +344,16 @@ and it exports `infer`, `read-open`, `read-chunk`, `read-close`, `write-open`, `
 CSV's are, at every door:
 
 ```sql norun
+-- Read one CSVW file, by its suffix
 SELECT * FROM 'sales.csvw';
+
+-- Read a folder of them, with the delimiter
 SELECT * FROM read_csvw('exports/', delim => ';');
+
+-- A table over the folder
 CREATE EXTERNAL TABLE sales STORED AS csvw LOCATION 'exports/';
+
+-- Write a query's rows out, partitioned by region
 COPY (SELECT * FROM orders) TO 's3://bucket/out/' (FORMAT csvw, PARTITION_BY region);
 ```
 

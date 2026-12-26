@@ -74,12 +74,37 @@ Before you write a query, look at what is there, and read what the owners wrote 
   writing the rule again yourself.
 
 ```sql
-CREATE TABLE orders (id BIGINT PRIMARY KEY, customer VARCHAR, amount DOUBLE, status VARCHAR);
-COMMENT ON COLUMN orders.status IS 'paid, refunded or open; only paid orders count as revenue';
-CREATE VIEW revenue AS SELECT customer, sum(amount) AS total FROM orders WHERE status = 'paid' GROUP BY customer;
-INSERT INTO orders VALUES (1, 'ana', 30.0, 'paid'), (2, 'ben', 12.5, 'open'), (3, 'ana', 8.0, 'paid');
+-- Orders, and the revenue of the paid ones
+CREATE TABLE orders (
+  id       BIGINT PRIMARY KEY,
+  customer VARCHAR,
+  amount   DOUBLE,
+  status   VARCHAR
+);
+
+-- What the status means
+COMMENT ON COLUMN orders.status IS
+  'paid, refunded or open; only paid orders count as revenue';
+
+-- Revenue per customer
+CREATE VIEW revenue AS
+SELECT customer, sum(amount) AS total
+FROM orders
+WHERE status = 'paid'
+GROUP BY customer;
+
+INSERT INTO orders VALUES
+  (1, 'ana', 30.0, 'paid'),
+  (2, 'ben', 12.5, 'open'),
+  (3, 'ana', 8.0, 'paid');
+
+-- The tables
 SHOW TABLES;
+
+-- The columns of orders
 DESCRIBE orders;
+
+-- Revenue by customer, biggest first
 SELECT * FROM revenue ORDER BY total DESC;
 ```
 
@@ -93,8 +118,17 @@ SELECT * FROM revenue ORDER BY total DESC;
   first.
 
 ```sql
-SELECT customer, count(*) AS orders, sum(amount) AS amount FROM orders GROUP BY ALL ORDER BY customer;
-FROM orders SELECT id, amount WHERE status = 'paid' ORDER BY id;
+-- Orders and amount per customer
+SELECT customer, count(*) AS orders, sum(amount) AS amount
+FROM orders
+GROUP BY ALL
+ORDER BY customer;
+
+-- Paid orders, with FROM first
+FROM orders
+SELECT id, amount
+WHERE status = 'paid'
+ORDER BY id;
 ```
 
 ## Write
@@ -111,10 +145,19 @@ FROM orders SELECT id, amount WHERE status = 'paid' ORDER BY id;
 - Give a write a `job` id (the MCP `write` tool takes one): retried with the same id, it is applied once.
 
 ```sql
+-- Order 2 is replaced
 INSERT OR REPLACE INTO orders VALUES (2, 'ben', 12.5, 'paid');
+
+-- Each order with its version
 SELECT id, status, _version FROM orders ORDER BY id;
+
+-- A copy of the table, to try changes on
 CREATE TABLE orders_try CLONE orders;
+
+-- Delete the open orders in the copy
 DELETE FROM orders_try WHERE status = 'open';
+
+-- The rows left in the copy
 SELECT count(*) AS n FROM orders_try;
 ```
 

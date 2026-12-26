@@ -145,12 +145,20 @@ impl Build {
         }
     }
 
-    /// The segment as bytes: a zstd frame of the stretches, the masks laid out as byte planes (zstd packs each plane
-    /// well alone), then the words in sorted order, each one set between `\n`s.
-    fn encode(&self) -> Vec<u8> {
-        let n = self.masks.len();
-        let mut order: Vec<usize> = (0..n).collect();
+    /// The segment and its common words.
+    fn encode(&self) -> Encoded {
+        let mut order: Vec<usize> = (0..self.masks.len()).collect();
         order.sort_unstable_by(|&a, &b| self.get(a).cmp(self.get(b)));
+        let whole = self.frame(&order);
+        let n = self.rows.len();
+        order.retain(|&i| n >= COMMON_FROM && self.masks[i].count_ones() as usize * 2 >= n);
+        Encoded { whole, common: self.frame(&order) }
+    }
+
+    /// The words of `order` (sorted) as bytes: a zstd frame of the stretches, the masks laid out as byte planes (zstd packs
+    /// each plane well alone), then the words, each one set between `\n`s.
+    fn frame(&self, order: &[usize]) -> Vec<u8> {
+        let n = order.len();
         let mut p = Vec::new();
         p.extend((self.rows.len() as u32).to_le_bytes());
         for r in &self.rows {
@@ -162,7 +170,7 @@ impl Build {
             p.extend(order.iter().map(|&i| (self.masks[i] >> (8 * plane)) as u8));
         }
         p.push(b'\n');
-        for &i in &order {
+        for &i in order {
             p.extend_from_slice(self.get(i));
             p.push(b'\n');
         }
@@ -191,11 +199,22 @@ fn unframe(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// A segment as a file holds it, twice (each reads back as a `Segment`): whole, and with only the words in half of its
+/// stretches or more. The rows the second may leave are among those the first does, and it is a few KB: read before, it
+/// tells of a word most rows have that the lists aren't worth reading.
+pub struct Encoded {
+    pub whole: Vec<u8>,
+    pub common: Vec<u8>,
+}
+
+/// The least stretches of a segment whose common words are listed apart: of a few, every word is common, and the segment is small.
+const COMMON_FROM: usize = 8;
+
 /// The words of a text column's rows, built as the column is written. A file's column may be added in several
 /// batches: stretches and segments run on across them.
 pub struct Lists {
     limits: Limits,
-    finished: Vec<Vec<u8>>,
+    finished: Vec<Encoded>,
     build: Build,
 }
 
@@ -263,12 +282,12 @@ impl Lists {
     }
 
     /// The segments finished so far, encoded, taken out of the list: a writer stores them as it goes.
-    pub fn done(&mut self) -> Vec<Vec<u8>> {
+    pub fn done(&mut self) -> Vec<Encoded> {
         std::mem::take(&mut self.finished)
     }
 
     /// The rest: the segment in progress, and the ones before it that `done` has not taken.
-    pub fn finish(mut self) -> Vec<Vec<u8>> {
+    pub fn finish(mut self) -> Vec<Encoded> {
         if self.build.cur_rows > 0 {
             self.end_stretch();
         }
@@ -282,7 +301,7 @@ impl Lists {
     /// What the list holds in memory now: the segment in progress and the encoded ones not yet taken.
     pub fn bytes(&self) -> usize {
         let b = &self.build;
-        let done: usize = self.finished.iter().map(Vec::len).sum();
+        let done: usize = self.finished.iter().map(|e| e.whole.len() + e.common.len()).sum();
         done + b.arena.len() + b.at.len() * 8 + b.masks.len() * 8 + b.slots.len() * 4 + b.rows.len() * 4
     }
 }
@@ -632,7 +651,7 @@ mod tests {
         let col = StringArray::from(vec![Some("abcd"), Some("ABC"), Some("abc"), Some("x-abc-y"), Some("abc abc")]);
         let mut lists = Lists::with(Limits { rows: 1, ..REAL });
         lists.add(&col).unwrap();
-        let seg = Segment::of(&lists.finish()[0]).unwrap();
+        let seg = Segment::of(&lists.finish()[0].whole).unwrap();
         let exact = Needle::text("abc", false).unwrap();
         assert_eq!(seg.may(&exact), vec![0..1, 2..5]);
         let folded = Needle::text("abc", true).unwrap();
@@ -698,7 +717,7 @@ mod tests {
         out
     }
 
-    fn lists_of(col: &dyn Array, limits: Limits, rng: &mut Rng) -> Vec<Vec<u8>> {
+    fn lists_of(col: &dyn Array, limits: Limits, rng: &mut Rng) -> Vec<Encoded> {
         let mut lists = Lists::with(limits);
         let mut at = 0;
         while at < col.len() {
@@ -716,6 +735,7 @@ mod tests {
     fn a_list_never_leaves_out_a_row_that_matches() {
         let pieces = pieces();
         let mut rng = Rng(0x5eed_1234_abcd_0001);
+        let mut said = 0;
         for trial in 0..150 {
             let n = 1 + rng.below(300);
             let texts: Vec<Option<String>> = (0..n).map(|_| random_text(&mut rng, &pieces)).collect();
@@ -723,12 +743,13 @@ mod tests {
             let limits = Limits {
                 rows: 1 + rng.below(20),
                 text: 1 + rng.below(200),
-                stretches: 1 + rng.below(8),
+                stretches: 1 + rng.below(12),
                 arena: 1 + rng.below(2000),
                 words: 1 + rng.below(40),
             };
-            let segments: Vec<Segment> =
-                lists_of(&col, limits, &mut rng).iter().map(|b| Segment::of(b).unwrap()).collect();
+            let encoded = lists_of(&col, limits, &mut rng);
+            let segments: Vec<Segment> = encoded.iter().map(|e| Segment::of(&e.whole).unwrap()).collect();
+            let common: Vec<Segment> = encoded.iter().map(|e| Segment::of(&e.common).unwrap()).collect();
             assert_eq!(segments.iter().map(Segment::rows).sum::<usize>(), n);
             for _ in 0..25 {
                 let pattern = random_pattern(&mut rng, &pieces, &texts);
@@ -737,8 +758,12 @@ mod tests {
                     let truth = if fold { ilike(&col, &scalar) } else { like(&col, &scalar) }.unwrap();
                     let Some(needle) = Needle::like(&pattern, fold) else { continue };
                     let mut base = 0;
-                    for seg in &segments {
+                    for (seg, common) in segments.iter().zip(&common) {
                         let ranges = seg.may(&needle);
+                        let fewer = common.may(&needle);
+                        assert_eq!(common.rows(), seg.rows());
+                        assert!(fewer.iter().all(|f| ranges.iter().any(|g| g.start <= f.start && f.end <= g.end)), "{fewer:?} of the common words, {ranges:?} of all");
+                        said += fewer.len();
                         for r in 0..seg.rows() {
                             let row = base + r;
                             if truth.is_valid(row) && truth.value(row) {
@@ -754,6 +779,7 @@ mod tests {
                 }
             }
         }
+        assert!(said > 0, "common words are listed apart");
     }
 
     /// Utf8, LargeUtf8 and Utf8View make the same list.
@@ -764,11 +790,12 @@ mod tests {
         let texts: Vec<Option<String>> = (0..400).map(|_| random_text(&mut rng, &pieces)).collect();
         let col = StringArray::from(texts);
         let limits = Limits { rows: 9, text: 90, stretches: 5, arena: 500, words: 30 };
-        let utf8 = lists_of(&col, limits, &mut Rng(9));
+        let all = |lists: Vec<Encoded>| lists.into_iter().map(|e| (e.whole, e.common)).collect::<Vec<_>>();
+        let utf8 = all(lists_of(&col, limits, &mut Rng(9)));
         let large = cast(&col, &DataType::LargeUtf8).unwrap();
         let view = cast(&col, &DataType::Utf8View).unwrap();
-        assert_eq!(utf8, lists_of(large.as_any().downcast_ref::<LargeStringArray>().unwrap(), limits, &mut Rng(9)));
-        assert_eq!(utf8, lists_of(view.as_any().downcast_ref::<StringViewArray>().unwrap(), limits, &mut Rng(9)));
+        assert_eq!(utf8, all(lists_of(large.as_any().downcast_ref::<LargeStringArray>().unwrap(), limits, &mut Rng(9))));
+        assert_eq!(utf8, all(lists_of(view.as_any().downcast_ref::<StringViewArray>().unwrap(), limits, &mut Rng(9))));
     }
 
     #[test]
@@ -776,7 +803,7 @@ mod tests {
         let col = StringArray::from(vec![Some("alpha one"), Some("one two"), Some("beta"), None, Some("gamma")]);
         let mut lists = Lists::with(Limits { rows: 2, ..REAL });
         lists.add(&col).unwrap();
-        let seg = Segment::of(&lists.finish()[0]).unwrap();
+        let seg = Segment::of(&lists.finish()[0].whole).unwrap();
         assert_eq!(seg.rows(), 5);
         let ask = |t: &str| seg.may(&Needle::text(t, false).unwrap());
         assert_eq!(ask("alpha"), vec![0..2]);
@@ -791,7 +818,7 @@ mod tests {
         let col = StringArray::from(vec![Some("alpha one"), Some("one two"), Some("beta"), None, Some("gamma")]);
         let mut lists = Lists::with(Limits { rows: 2, ..REAL });
         lists.add(&col).unwrap();
-        let good = lists.finish().remove(0);
+        let good = lists.finish().remove(0).whole;
         let want = Segment::of(&good).unwrap();
         let probes = ["alpha", "one", "beta", "gamma", "zeta"].map(|t| Needle::text(t, false).unwrap());
         let answers = |seg: &Segment| probes.iter().map(|p| seg.may(p)).collect::<Vec<_>>();
@@ -825,7 +852,7 @@ mod tests {
         let mut segments = lists.done();
         segments.extend(lists.finish());
         let secs = t.elapsed().as_secs_f64();
-        let list_bytes: usize = segments.iter().map(Vec::len).sum();
+        let list_bytes: usize = segments.iter().map(|e| e.whole.len() + e.common.len()).sum();
         println!(
             "build: {:.1} MB/s over {} rows, {} segments, list {} bytes ({:.2}% of text)",
             text.len() as f64 / 1e6 / secs,
@@ -834,7 +861,7 @@ mod tests {
             list_bytes,
             100.0 * list_bytes as f64 / text.len() as f64
         );
-        let decoded: Vec<Segment> = segments.iter().map(|b| Segment::of(b).unwrap()).collect();
+        let decoded: Vec<Segment> = segments.iter().map(|e| Segment::of(&e.whole).unwrap()).collect();
         for pattern in ["%blk_%", "%ERROR%", "%Exception%", "%dfs.DataNode%", "%src: /10.250.%"] {
             let needle = Needle::like(pattern, false).unwrap();
             let t = Instant::now();
