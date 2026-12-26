@@ -870,6 +870,9 @@ def values():
     union = pa.UnionArray.from_dense(pa.array([0, 1], pa.int8()), pa.array([0, 0], pa.int32()), [pa.array([1]), pa.array(["x"])])
     checks["a type the client doesn't know is pyarrow's to read"] = Answer(stream(pa.table({"u": union, "n": [1, 2]}))).dicts() == [{"u": 1, "n": 1}, {"u": "x", "n": 2}]
     checks["and so is a compressed stream"] = Answer(stream(pa.table({"n": [1, 2]}), compression="zstd")).dicts() == [{"n": 1}, {"n": 2}]
+    from pondra.client import _param
+    months = [Span(14, 3, 5_500), pa.scalar((14, 3, 5_500), pa.month_day_nano_interval()).as_py()]
+    checks["an interval with months that an answer gave is a value to send, pyarrow's too"] = _param(months) == [{"sql": "INTERVAL '14 months 3 days 5.5 microseconds'"}] * 2
     both = Answer(batches=exported(pa.table({"n": [1, 2]})))
     checks["an answer read as rows, then as a table, then as rows again"] = [both.dicts(), both.table().to_pylist(), both.dicts()] == [[{"n": 1}, {"n": 2}]] * 3
     two = Answer(table=pa.Table.from_arrays([pa.array([1]), pa.array([2])], ["x", "x"]))

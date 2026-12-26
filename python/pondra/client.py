@@ -18,7 +18,7 @@ import uuid
 import warnings
 
 from .columns import Answer
-from .frame import _AS_IS, Frame, _installed, _literal, _plain, _quote, _shown, inner, sql_type, trailing_order
+from .frame import _AS_IS, Frame, _installed, _is_span, _literal, _plain, _quote, _shown, inner, sql_type, trailing_order
 from .statements import Statements
 
 _names = itertools.count(1)
@@ -1550,7 +1550,7 @@ def _param(v):
     writes (a float that isn't finite too: JSON has no NaN)."""
     t = type(v)
     if t in _AS_IS or t is float and math.isfinite(v): return v
-    if isinstance(v, (list, tuple)): return [_param(x) for x in v]
+    if isinstance(v, (list, tuple)) and not _is_span(v): return [_param(x) for x in v]
     plain = _plain(v)
     return {"sql": _literal(v)} if type(plain) is t else _param(plain)  # (the type, not `is`: a longdouble's item() is a new longdouble)
 

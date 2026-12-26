@@ -86,6 +86,11 @@ def _plain(v):
     return _plain(v.value) if isinstance(v, enum.Enum) else v
 
 
+def _is_span(v):
+    """Whether `v` is an interval with months as an answer's rows give it: a tuple, ours (`columns.Span`) or pyarrow's `MonthDayNano`."""
+    return isinstance(v, tuple) and hasattr(v, "months") and hasattr(v, "nanoseconds")
+
+
 def _literal(v):
     """A Python value as a SQL literal."""
     v = _plain(v)
@@ -107,6 +112,8 @@ def _literal(v):
         return f"TIME '{v.isoformat()}'"
     if isinstance(v, _dt.timedelta):
         return f"INTERVAL '{int(v / _dt.timedelta(microseconds=1))} microseconds'"
+    if _is_span(v):
+        return f"INTERVAL '{v.months} months {v.days} days {decimal.Decimal(v.nanoseconds) / 1000:f} microseconds'"
     if isinstance(v, (list, tuple)):
         return "[" + ", ".join(_literal(x) for x in v) + "]"
     if isinstance(v, (bytes, bytearray, memoryview)):
