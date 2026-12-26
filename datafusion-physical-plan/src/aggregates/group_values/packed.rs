@@ -203,12 +203,13 @@ impl GroupValuesPacked {
         fits
     }
 
-    /// Whether a column has too many texts.
+    /// Whether a column has too many texts: more than 2^16, or twice as many beside another
+    /// column of texts, since the columns' own table compares each of them.
     fn many(&self) -> bool {
-        self.words
-            .iter()
-            .flatten()
-            .any(|words| words.many(self.seen))
+        let texts = self.words.iter().flatten().count();
+        let most = 16 + u32::from(texts > 1);
+        let mut words = self.words.iter().flatten();
+        words.any(|words| words.many(self.seen, most))
     }
 
     /// Whether a column has too many texts by the first of the first batch's rows.
@@ -483,17 +484,17 @@ impl Words {
     /// How many views `near` holds, by the bits of their places
     const NEAR: u32 = 10;
 
-    /// Whether the texts are too many to be numbered: more than stay in a core's own
-    /// cache, or most of them the text of one of the `seen` rows (customers' names, pages'
-    /// addresses). By the first rows: a text is met again, among n rows with T texts to
-    /// choose from, some n²/2T times.
-    fn many(&self, seen: usize) -> bool {
+    /// Whether the texts are too many to be numbered: more than 2^`most`, which is what
+    /// stays in a core's own cache, or most of them the text of one of the `seen` rows
+    /// (customers' names, pages' addresses). By the first rows: a text is met again, among
+    /// n rows with T texts to choose from, some n²/2T times.
+    fn many(&self, seen: usize, most: u32) -> bool {
         let met = self.views.len();
-        met > 1 << 16
+        met > 1 << most
             || self.open.len() + self.kept.iter().map(Buffer::len).sum::<usize>()
-                > 1 << 24
+                > 1 << (most + 8)
             || (LOOK..1 << 15).contains(&seen)
-                && seen * seen > (seen - met.min(seen)) << 16
+                && seen * seen > (seen - met.min(seen)) << most
             || seen >= 1 << 16 && met * 2 > seen
     }
 
@@ -827,8 +828,6 @@ mod tests {
         Ok(())
     }
 
-    /// Texts that each row has its own of, and more than a column's words may be, short and
-    /// long, are grouped apart, and those before them keep their groups.
     /// Rows whose hashes are the same, for what is NULL in them leaves the hash as it was:
     /// each keeps its group in the table of several columns.
     #[test]
@@ -930,6 +929,8 @@ mod tests {
         Ok(())
     }
 
+    /// Texts that each row has its own of, and more than a column's words may be, short and
+    /// long, are grouped apart, and those before them keep their groups.
     #[test]
     fn many_texts_are_grouped_apart() -> Result<()> {
         let fields = ["a", "b"].map(|name| Field::new(name, DataType::Utf8View, true));
@@ -954,6 +955,38 @@ mod tests {
             }
             assert!(packed.apart.is_some());
             assert_eq!(packed.widened > 1, rows > 1 << 13);
+            assert_eq!(packed.emit(EmitTo::All)?, plain.emit(EmitTo::All)?);
+        }
+        Ok(())
+    }
+
+    /// 70,000 texts are numbered where another column of texts is beside them, which the
+    /// columns' own table would compare too, and not beside a number.
+    #[test]
+    fn texts_beside_texts_may_be_twice_as_many() -> Result<()> {
+        let of = |r: i64| if r < 140_000 { r % 500 } else { r % 70_000 };
+        for texts in [true, false] {
+            let beside = [DataType::Int64, DataType::Utf8View][texts as usize].clone();
+            let fields = [("a", DataType::Utf8View), ("b", beside)];
+            let field = |(name, t)| Field::new(name, t, true);
+            let schema = Arc::new(Schema::new(fields.map(field).to_vec()));
+            let mut packed = GroupValuesPacked::new(schema.clone());
+            let mut plain = GroupValuesColumn::<false>::try_new(schema)?;
+            let (mut got, mut want) = (vec![], vec![]);
+            for at in (0..220_000).step_by(8_192) {
+                let rows = at..at + 8_192;
+                let few = rows.clone().map(|r| r % 3);
+                let few: ArrayRef = match texts {
+                    true => Arc::new(StringViewArray::from_iter_values(few.map(name))),
+                    false => Arc::new(Int64Array::from_iter_values(few)),
+                };
+                let names = StringViewArray::from_iter_values(rows.map(|r| name(of(r))));
+                let columns: [ArrayRef; 2] = [Arc::new(names), few];
+                packed.intern(&columns, &mut got)?;
+                plain.intern(&columns, &mut want)?;
+                assert_eq!(got, want, "row {at}");
+            }
+            assert_eq!(packed.apart.is_none(), texts);
             assert_eq!(packed.emit(EmitTo::All)?, plain.emit(EmitTo::All)?);
         }
         Ok(())
