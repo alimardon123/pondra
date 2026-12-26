@@ -21,6 +21,7 @@ import uuid
 import warnings
 
 from .frame import _AS_IS, Frame, _installed, _literal, _plain, _quote, _shown, inner, sql_type, trailing_order
+from .statements import Statements
 
 _names = itertools.count(1)
 _last = None  # the newest connection (what `%%sql` cells and `pondra.sql` use)
@@ -122,6 +123,16 @@ class Result:
 
     def rows(self):
         return self._rows if self._rows is not None else _shown(self.to_arrow()).to_pylist()
+
+    def show(self, n=20):
+        """Its first `n` rows, as a text table (as a frame's `show`)."""
+        rows = self.rows()
+        names = list(rows[0]) if rows else self.to_arrow().column_names if self._rows is None else []
+        lines = [names] + [["" if r[c] is None else str(r[c]) for c in names] for r in rows[:n]]
+        widths = [max(len(line[i]) for line in lines) for i in range(len(names))]
+        rule = "+" + "".join("-" * (w + 2) + "+" for w in widths)
+        drawn = ["|" + "".join(f" {v.ljust(w)} |" for v, w in zip(line, widths)) for line in lines]
+        print("\n".join([rule, drawn[0], rule, *drawn[1:], *([rule] if rows else [])]) if names else "(no rows)")
 
     def __repr__(self):
         return repr(self._rows) if self._rows is not None else repr(self.to_arrow())
@@ -312,7 +323,7 @@ def _commit(folder):
     return head and (f"{head}-dirty" if git("status", "--porcelain") else head)
 
 
-class Pondra:
+class Pondra(Statements):
     def __init__(self, url="http://127.0.0.1:8080", token=None, producer=None, timeout=300, headers=None, job=None, echo=True, user=None, password=None, ca=None, retry_secs=60):
         """`url`: a node, or several (a list, or separated by commas): any of a cluster's nodes
         answers, and a node that goes away or turns work away (stopping, or a leader cut off from
@@ -895,7 +906,7 @@ class Pondra:
 
     def write_table(self, name, data, mode="create"):
         """Rows into a table, as a frame's `write_table`: `data` is a frame, SQL, or pandas / Polars
-        / Arrow data (a list of dicts too); `mode` create, append or overwrite."""
+        / Arrow data (a list of dicts too); `mode` create, append, overwrite or upsert."""
         frame = data if isinstance(data, Frame) else Frame(self, data) if isinstance(data, str) else self.from_arrow(data)
         return frame.write_table(name, mode)
 
@@ -1384,9 +1395,10 @@ def _code(sql):
 
 
 def _is_query(sql):
-    """One statement that returns rows (so it can wait): SELECT, WITH, VALUES, SHOW, DESCRIBE…"""
+    """One statement that returns rows (so it can wait): SELECT, WITH, VALUES, SHOW, DESCRIBE… A `pondra.start('p')` runs
+    now: it starts something, once, and the node reads it only as a statement of its own."""
     text = _code(sql)
-    return ";" not in text and re.match(r"(?i)\(*\s*(select|with|values|from|table|show|describe|desc|explain)\b", text) is not None
+    return ";" not in text and not re.search(r"(?i)\bpondra\s*\.\s*start\s*\(", text) and re.match(r"(?i)\(*\s*(select|with|values|from|table|show|describe|desc|explain)\b", text) is not None
 
 
 class At:

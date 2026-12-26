@@ -622,22 +622,6 @@ impl Found {
     pub fn part(&self) -> String { part_of(&folders(&self.url, &self.object)) }
 }
 
-/// A listed file's URL (`Found::full`, a `DataFile`'s path) as text that parses back to the same file: in its path, what a URL
-/// decodes (`%`), ends at (`?`, `#`), turns into `/` (`\`) or a reader takes for a glob (`*`, `[`) is escaped. A path with no
-/// scheme is a filesystem path, which `ListingTableUrl::parse` reads as it is, so it is returned as it is.
-pub(crate) fn as_url(full: &str) -> String {
-    let Some(i) = full.find("://") else { return full.to_string() };
-    let at = full[i + 3..].find('/').map_or(full.len(), |j| i + 3 + j); // (the address before it stays: `[::1]`)
-    let mut out = full[..at].to_string();
-    for c in full[at..].chars() {
-        match c {
-            '%' | '?' | '#' | '\\' | '*' | '[' => out.push_str(&format!("%{:02X}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// Folders as text, `k=v/…`, as `DataFile::part` holds them and `read_files` reads them.
 pub fn part_of(folders: &[(String, String)]) -> String { folders.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("/") }
 
@@ -705,7 +689,7 @@ fn kept_at(url: &ListingTableUrl, places: &(dyn Fn(&str) -> Vec<Path> + Sync)) -
     let end = if own.is_collection() { "/" } else { "" };
     let mut out = vec![];
     for at in places(own.prefix().as_ref()).iter().filter(|at| *at != own.prefix()) {
-        out.push(ListingTableUrl::parse(as_url(&format!("{}{at}{end}", url.object_store().as_str())))?);
+        out.push(crate::scan::listed(&format!("{}{at}{end}", url.object_store().as_str()))?);
     }
     out.insert(0, own);
     Ok(out)
@@ -1138,7 +1122,7 @@ pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str, &[String])],
     let format = file_format(spec, &state)?;
     let mut reads: Vec<(&str, SchemaRef, Vec<ListingTableUrl>)> = vec![]; // (files read together: their folder, their columns as they hold them, in their order)
     for ((part, own, _), paths) in by_folder {
-        let urls = paths.iter().map(|p| ListingTableUrl::parse(as_url(p))).collect::<datafusion::error::Result<Vec<_>>>()?;
+        let urls = paths.iter().map(|p| crate::scan::listed(p)).collect::<datafusion::error::Result<Vec<_>>>()?;
         if spec.format != "arrow" {
             let field = |c: &String| in_files.field_with_name(c).cloned().unwrap_or_else(|_| Field::new(c, DataType::Utf8, true));
             let held = if own.is_empty() { in_files.clone() } else { Arc::new(Schema::new(own.iter().map(field).collect::<Vec<_>>())) };

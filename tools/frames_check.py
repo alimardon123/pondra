@@ -19,11 +19,12 @@
    it isn't; `group_by(maintain_order=True)` refused by name.
 9. A cast of a fraction to an integer is cut toward zero, as Polars casts it (SQL's CAST rounds it: invariant 293).
 10. A full run ends with PySpark's own docstring examples against pondra.spark, no JVM (spark_golden/check.py),
-    and Spark SQL's own function examples through spark.sql (spark_golden/check_sql.py).
+    and Spark SQL's own function examples through spark.sql (spark_golden/check_sql.py), then the methods for SQL's
+    statements, Python's and JavaScript's (statements_check.py).
 
   frames_check.py [--only name,…] [--port 8830]      (pondra.spark vs PySpark: spark_check.py)
 """
-import argparse, datetime as dt, io, json, math, os, random, shutil, subprocess, sys, tempfile, time
+import argparse, contextlib, datetime as dt, io, json, math, os, random, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "python"))
@@ -90,6 +91,17 @@ def pipelines():
         lambda o, u, q: o.sort("price", "id", descending=[True, False]).limit(15), True)
     add("sort nulls_last, then filter and select (the sort kept)", lambda c, o, u, q: o.sort("qty", "id", nulls_last=True).filter(col("price") > 20).select("id", "qty").head(20),
         lambda o, u, q: o.sort("qty", "id", nulls_last=True).filter(pl.col("price") > 20).select("id", "qty").head(20), True)
+    add("sort + tail", lambda c, o, u, q: o.sort("price", "id").select("id", "price").tail(7), lambda o, u, q: o.sort("price", "id").select("id", "price").tail(7), True)
+    add("pivot, one value and two", lambda c, o, u, q: o.pivot("item", index="user", values=["qty", "price"], aggregate_function="max"),
+        lambda o, u, q: o.collect().pivot("item", index="user", values=["qty", "price"], aggregate_function="max", sort_columns=True).lazy())
+    add("pivot: the index is every other column", lambda c, o, u, q: o.select("user", "item", "price").pivot("item", values="price", aggregate_function="mean", on_columns=["tea", "cake"]),
+        lambda o, u, q: o.select("user", "item", "price").collect().pivot("item", on_columns=["tea", "cake"], values="price", aggregate_function="mean").lazy())
+    add("unpivot", lambda c, o, u, q: o.select("id", "qty", "price").with_columns(col("qty").cast(float).alias("qty")).unpivot(index="id", variable_name="what"),
+        lambda o, u, q: o.select("id", "qty", "price").with_columns(pl.col("qty").cast(pl.Float64)).unpivot(index="id", variable_name="what"))
+    add("explode: a null list kept, an empty one gone", lambda c, o, u, q: c.sql("SELECT * FROM (VALUES (1, [1, 2]), (2, []), (3, NULL), (4, [3])) AS v(id, l)").explode("l"),
+        lambda o, u, q: pl.LazyFrame({"id": [1, 2, 3, 4], "l": [[1, 2], [], None, [3]]}).explode("l"))
+    add("rollup", lambda c, o, u, q: o.rollup("user").agg(pondra.len()),
+        lambda o, u, q: pl.concat([o.group_by("user").agg(pl.len()), o.select(pl.lit(None, pl.String).alias("user"), pl.len())]))
     add("join inner", lambda c, o, u, q: o.join(u, on="user"), lambda o, u, q: o.join(u, on="user"))
     add("join left", lambda c, o, u, q: o.join(u, on="user", how="left"), lambda o, u, q: o.join(u, on="user", how="left"))
     add("join full", lambda c, o, u, q: u.join(o.select("user", "id"), on="user", how="full"), lambda o, u, q: u.join(o.select("user", "id"), on="user", how="full"))
@@ -285,12 +297,103 @@ def query_sorts(con):
                           if (got := rows(step(ask(query)))) != full[:2 if name == "limit, limit" else 3]]
             except Exception as e:  # noqa: BLE001 (reported, not fatal)
                 wrong.append(f"{door}: {query}: {str(e)[:200]}")
+    for query, n in cases["measures"]:
+        try:
+            if (got := con.sql(query)._first(3).rows()) != con.sql(query).rows()[:n]:
+                wrong.append(f"{query}: {got}")
+        except Exception as e:  # noqa: BLE001 (reported, not fatal)
+            wrong.append(f"{query}: {str(e)[:200]}")
     for w in wrong:
         print(json.dumps({"query_sorts": w}), flush=True)
     return {"a query's own ORDER BY is kept by the steps after it": not wrong}
 
 
 # ---------------------------------------------------------------- 4. writes from frames
+
+def spark_tables(spark):
+    """PySpark's ways to make and list tables: writeTo, saveAsTable in any letter case, spark.catalog and Delta's builder."""
+    from pondra.spark import DeltaTable, SparkSession, functions as F
+    cat, rows = spark.catalog, lambda t: [tuple(r) for r in spark.table(t).orderBy("id").collect()]
+    two = spark.createDataFrame([(1, "a"), (2, "b")], "id bigint, s string")
+    turned = spark.createDataFrame([("c", 3)], "S string, ID bigint")  # (its columns in another order and case)
+
+    def refused(f):
+        try:
+            f()
+        except (RuntimeError, ValueError, NotImplementedError) as e:
+            return type(e).__name__
+    checks = {}
+    two.writeTo("sp_a").partitionedBy("s").tableProperty("retention", "7 days").create()
+    made = cat.getCreateTableString("sp_a")
+    checks["writeTo(…).create() with its partition and property"] = "PARTITION BY s" in made and "retention = '7 days'" in made
+    turned.write.mode("append").saveAsTable("sp_a")
+    turned.writeTo("sp_a").append()
+    checks["an append finds the table's columns whatever their case"] = rows("sp_a") == [(1, "a"), (2, "b"), (3, "c"), (3, "c")]
+    turned.writeTo("sp_a").overwrite(F.col("id") >= 2)
+    checks["writeTo(…).overwrite(condition) replaces the rows it holds for"] = rows("sp_a") == [(1, "a"), (3, "c")]
+    checks["writeTo's create of a table that is there, append and replace of one that isn't, are refused"] = \
+        [refused(two.writeTo("sp_a").create), refused(two.writeTo("sp_no").append), refused(two.writeTo("sp_no").replace)] == ["AnalysisException"] * 3
+    two.write.partitionBy("s").mode("overwrite").saveAsTable("sp_a")
+    checks["saveAsTable with partitionBy"] = "PARTITION BY s" in cat.getCreateTableString("sp_a") and rows("sp_a") == [(1, "a"), (2, "b")]
+    made = DeltaTable.create(spark).tableName("sp_b").addColumn("id", "BIGINT", nullable=False).addColumns("d date, x int").clusterBy("id").comment("made here").execute()
+    checks["DeltaTable.create(…)"] = made.toDF().dtypes == [("id", "bigint"), ("d", "date"), ("x", "int")] and "CLUSTER BY (id)" in cat.getCreateTableString("sp_b") \
+        and refused(DeltaTable.create(spark).tableName("sp_b").addColumn("id", "BIGINT").execute) == "AnalysisException"
+    checks["DeltaTable.clone"] = DeltaTable.forName(spark, "sp_a").clone("sp_c").toDF().count() == 2
+    # what is refused, where it was dropped or did something else (the review of 12-26)
+    two.createOrReplaceTempView("sp_hidden")
+    two.write.mode("ignore").saveAsTable("sp_hidden")
+    checks["saveAsTable's ignore isn't stopped by a temporary view of the name"] = cat._found("sp_hidden") is not None
+    cat.dropTempView("sp_hidden")
+    cat.dropTable("sp_hidden")
+    checks["a row outside overwrite's condition, a second pivot, and partitionBy that isn't the table's are refused"] = \
+        [refused(lambda: two.writeTo("sp_a").overwrite("id = 1")), refused(lambda: two.groupBy("id").pivot("s").pivot("id")),
+         refused(lambda: two.write.partitionBy("id").mode("append").saveAsTable("sp_a"))] == ["AnalysisException"] * 3 and rows("sp_a") == [(1, "a"), (2, "b")]
+    for said in ("first", "second"):
+        DeltaTable.createIfNotExists(spark).tableName("sp_said").addColumn("id", "INT").comment(said).execute()
+    checks["createIfNotExists leaves the comment of the table that is there"] = "'first'" in cat.getCreateTableString("sp_said")
+    cat.dropTable("sp_said")
+    with spark.con.transaction():
+        turned.write.mode("append").saveAsTable("sp_a")
+    checks["an append in another letter case, in a transaction"] = rows("sp_a") == [(1, "a"), (2, "b"), (3, "c")]
+    dated = spark.createDataFrame([(1, dt.date(2026, 1, 1))], "id int, d date").writeTo("sp_d").partitionedBy(F.years("d"), F.bucket(4, "id"))
+    dated.create()
+    checks["writeTo partitioned by years and bucket"] = "PARTITION BY (year(d), bucket(4, id))" in cat.getCreateTableString("sp_d")
+    cat.dropTable("sp_d")
+    # a time with no offset is the session's zone's
+    spark.sql("CREATE TABLE sp_t (id INT)")
+    spark.sql("INSERT INTO sp_t VALUES (1)")
+    time.sleep(0.05)
+    then = dt.datetime.now(dt.timezone.utc)
+    time.sleep(0.05)
+    spark.sql("INSERT INTO sp_t VALUES (2)")
+    active, SparkSession._active = SparkSession._active, spark
+    spark.conf.set("spark.sql.session.timeZone", "Asia/Tokyo")
+    try:
+        tokyo = str((then + dt.timedelta(hours=9)).replace(tzinfo=None))
+        past = spark.read.option("timestampAsOf", tokyo).table("sp_t").count()
+        DeltaTable.forName(spark, "sp_t").restoreToTimestamp(tokyo)
+        checks["timestampAsOf and restoreToTimestamp read a time in the session's zone"] = [past, spark.table("sp_t").count()] == [1, 1]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", "UTC")
+        SparkSession._active = active
+    cat.dropTable("sp_t")
+    here = cat.currentDatabase()
+    cat.createDatabase("sp_db")
+    two.writeTo("sp_db.only_there").create()
+    checks["a table is found in its own schema only"] = [cat.tableExists("only_there"), cat.tableExists("sp_db.only_there"), cat.tableExists("only_there", "sp_db")] == [False, True, True]
+    cat.setCurrentDatabase("sp_db")
+    there = (cat.currentDatabase(), [t.name for t in cat.listTables() if not t.isTemporary])
+    cat.setCurrentDatabase(here)
+    checks["setCurrentDatabase and listTables"] = there == ("sp_db", ["only_there"])
+    cat.dropDatabase("sp_db", cascade=True)
+    checks["dropDatabase and databaseExists"] = [cat.databaseExists("sp_db"), cat.databaseExists(here)] == [False, True]
+    checks["listColumns, listTables by a pattern"] = [(c.name, c.dataType) for c in cat.listColumns("sp_a")] == [("id", "bigint"), ("s", "string")] \
+        and [c.isPartition for c in cat.listColumns("sp_a")] == [False, True] and refused(lambda: cat.listTables("sp_none")) == "AnalysisException" \
+        and sorted(t.name for t in cat.listTables(pattern="SP_*|zz")) == ["sp_a", "sp_b", "sp_c"]
+    cat.dropTable("sp_b")
+    checks["dropTable, getTable of none"] = not cat.tableExists("sp_b") and refused(lambda: cat.getTable("sp_b")) == "AnalysisException"
+    return checks
+
 
 def writes(con):
     """Frames and PySpark's names write as SQL does: CREATE TABLE … AS, INSERT, UPDATE, DELETE, and
@@ -310,6 +413,7 @@ def writes(con):
     SparkSession(con).sql("SELECT 4 AS qty, 400 AS id, 'p' AS x").write.insertInto("w_named")  # (PySpark's insertInto: by place)
     checks["an append puts each column in the table's of its name"] = [tuple(r.values()) for r in con.table("w_named").sort("id").rows()] == \
         [(1, 100, None), (2, 9, "n"), (3, 300, None), (4, 400, "p")]
+    checks.update(spark_tables(SparkSession(con)))
     # spark.read's options for a table: the moment it is read at (they were dropped with no word), any other refused by name
     then = str(con.sql("SELECT now() AS t").item())
     time.sleep(0.05)
@@ -339,6 +443,17 @@ def writes(con):
     spark.table("w").where(F.col("id") > 5000).write.mode("append").saveAsTable("w")
     checks["saveAsTable append"] = w.filter(col("id") > 5000).select(pondra.len()).item() == 2
     shown, none = spark.sql("SHOW TABLES"), spark.sql("SHOW TABLES").where("name = 'no such'")
+    con.sql("CREATE PROCEDURE keep_id(n INT) LANGUAGE sql AS $$ INSERT INTO w_kept VALUES ($n) $$")
+    con.sql("CREATE TABLE w_kept (n INT)")
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said):
+        con.sql("PIVOT (SELECT 'a' AS k, 1 AS y, 2 AS v) ON y USING sum(v) GROUP BY k").show()
+        con.sql("SELECT pondra.start('keep_id', 7)").show()
+    until = time.time() + 20
+    while not (kept := con.table("w_kept").rows()) and time.time() < until:
+        time.sleep(0.1)
+    checks["show() of an answer that isn't a frame's: a PIVOT, and a pondra.start, which starts its run once"] = \
+        said.getvalue().startswith("+---+---+\n| k | 1 |\n+---+---+\n| a | 2 |\n+---+---+\n") and kept == [{"n": 7}]
     checks["spark.sql of a SHOW and a DESCRIBE: its rows, and further steps on them"] = \
         shown.where("name = 'w'").count() == 1 and shown.columns == none.columns == ["name"] and none.collect() == [] \
         and [r["column_name"] for r in spark.sql("DESCRIBE w").select("column_name").collect()] == ["id", "user", "qty"]
@@ -687,6 +802,8 @@ def main():
             kept["pyspark's docstring examples (spark_golden/check.py)"] = golden.returncode == 0
             golden = subprocess.run([sys.executable, os.path.join(HERE, "spark_golden", "check_sql.py"), "--port", str(A.port + 20)])
             kept["Spark SQL's function examples through spark.sql (spark_golden/check_sql.py)"] = golden.returncode == 0
+            stated = subprocess.run([sys.executable, os.path.join(HERE, "statements_check.py"), "--bin", os.environ["PONDRA_BIN"], "--port", str(A.port + 30)])
+            kept["a method for each statement (statements_check.py)"] = stated.returncode == 0
         ok = all(results.values()) and all(v is True for v in ways.values()) and all(kept.values())
         print(json.dumps({"pipelines_equal": sum(results.values()), "pipelines": len(results), "ways_equal": sum(v is True for v in ways.values()), "ways": len(ways), "ok": ok}))
         sys.exit(0 if ok else 1)

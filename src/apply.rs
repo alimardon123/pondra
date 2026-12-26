@@ -368,7 +368,7 @@ fn dotted(solid: &[&Token], at: usize) -> Result<(Vec<String>, usize)> {
     let (mut parts, mut i) = (vec![], at);
     loop {
         match solid.get(i) {
-            Some(Token::Word(w)) => parts.push(if w.quote_style.is_some() { w.value.clone() } else { w.value.to_lowercase() }),
+            Some(Token::Word(w)) => parts.push(if w.quote_style.is_some() { w.value.clone() } else { w.value.to_ascii_lowercase() }),
             _ => bail!(crate::codes::coded("42602", "its name is missing")),
         }
         match solid.get(i + 1) {
@@ -578,11 +578,12 @@ pub(crate) async fn current(lake: &Lake) -> Result<BTreeMap<String, Current>> {
 
 /// The grants each role has, as statements (never compared: a grant is the project's once a
 /// apply made it, and making it again changes nothing).
-async fn grants(lake: &Lake) -> Result<Vec<String>> {
+pub(crate) async fn grants(lake: &Lake) -> Result<Vec<String>> {
     use crate::users::On;
     let mut out = vec![];
     for (k, u) in lake.cat.scan::<crate::users::User>("u/", "u0").await? {
-        if u.login {
+        // (an installed extension's job role is INSTALL's: its grants are not a project's file either)
+        if u.login || crate::users::of_extension(lake, &k[2..]).await? {
             continue;
         }
         for g in &u.grants {
@@ -862,7 +863,7 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
                     false => refused.push(format!("sequence {}: an apply changes a sequence's options or adds some, keeping its next value, but can't take one away: keep it, or make the sequence again in a migration", d.name)),
                 }
             }
-            "index" => steps.push(step("~", &action("made again (nothing is built for an index)"), vec![d.kind.drop(&d.name), d.sql.clone()])),
+            "index" => steps.push(step("~", &action("made again (each file written from then on carries what it builds)"), vec![d.kind.drop(&d.name), d.sql.clone()])),
             "type" => {
                 // A label can only be added at the end: a file keeps the labels it was written with.
                 let (had, want) = (labels(&cur.sql), labels(&d.sql));

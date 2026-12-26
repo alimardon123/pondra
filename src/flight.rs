@@ -357,7 +357,7 @@ fn first_announced(batches: &[RecordBatch]) -> Schema { crate::answer::arrow_sch
 /// them), which carry their own schema and are sent as their messages are, never decoded; or, past `stream_bytes`
 /// collected (an EXPLAIN's, a script's), in pieces (`query::hand_out`). A statement that isn't a query answers one row
 /// of `rows` 0, as a CALL's answer is.
-async fn query(app: &App, sql: &str, params: Given, who: crate::statement::Who, trace: Option<String>) -> anyhow::Result<crate::answer::Answer> {
+pub(crate) async fn query(app: &App, sql: &str, params: Given, who: crate::statement::Who, trace: Option<String>) -> anyhow::Result<crate::answer::Answer> {
     reads_only(sql)?;
     let req = crate::statement::Request { sql: sql.to_string(), params, ..Default::default() };
     let how = How { job: None, spread: None, after: None, stale: None, read: None, placed: false, types: false, trace: trace.as_deref() };
@@ -578,14 +578,20 @@ fn unlike(piece: &RecordBatch, schema: &Schema) -> Option<String> {
 /// door runs a statement (`statement::run`): its `$name`s bound from `params` (a prepared statement's values) and the
 /// session (a Flight transaction's `DECLARE $x` is one: audit 10-31 L9), its macros expanded, audited, checked against
 /// the caller's role.
-async fn write(app: &App, who: crate::statement::Who, sql: &str, params: Given, trace: Option<String>) -> Result<i64, Status> {
+pub(crate) async fn write(app: &App, who: crate::statement::Who, sql: &str, params: Given, trace: Option<String>) -> Result<i64, Status> {
     no_sql_transaction(sql)?;
-    if !statement::writes(sql) {
+    let w = Worded::of(&who.scope);
+    // (asked of what an installed extension's clause makes of it in Pondra's SQL: `WITH … INSERT … SESSIONIZE …` is a write once
+    // read. A text that can't be read goes on to its run, which refuses it as any statement is refused)
+    let read = match statement::as_pondra(sql, &who.scope) {
+        Ok(pondra) => statement::clauses_read(app, &pondra, who.by.as_ref()).await,
+        Err(e) => Err(e),
+    };
+    if !read.map_or(true, |read| statement::writes(read.as_deref().unwrap_or(sql))) {
         return Err(refused("22023", "not a write statement"));
     }
     let req = crate::statement::Request { sql: sql.to_string(), params, ..Default::default() };
     let how = How { job: None, spread: None, after: None, stale: None, read: None, placed: false, types: false, trace: trace.as_deref() };
-    let w = Worded::of(&who.scope);
     // (sent as an update, a write with RETURNING answers how many rows it wrote; a CALL's rows are its own: `run_count`)
     statement::run_count(app, req, how, who).await.map_err(w.err())
 }
@@ -638,12 +644,12 @@ type Given = std::collections::HashMap<String, serde_json::Value>;
 /// caller's: `in_txn`). `rows`: the values of each row when a DoPut bound more than one (arrow-rs's client binds an
 /// update's rows as its query's, then sends the update alone), which an update runs once each and a query refuses.
 #[derive(Serialize, Deserialize)]
-struct Prepared {
-    sql: String,
-    txn: Option<String>,
-    params: Given,
+pub(crate) struct Prepared {
+    pub(crate) sql: String,
+    pub(crate) txn: Option<String>,
+    pub(crate) params: Given,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    rows: Vec<Given>,
+    pub(crate) rows: Vec<Given>,
 }
 
 /// The largest handle Pondra gives (`Prepared::handle`): a FlightInfo carries it twice (its descriptor's and its
@@ -658,13 +664,13 @@ const VALUES_MAX: usize = 16 << 20;
 
 impl Prepared {
     /// A handle read back. One Pondra didn't give is refused by name (26000), as an EXECUTE of no such statement is.
-    fn of(handle: &[u8]) -> Result<Prepared, Status> {
+    pub(crate) fn of(handle: &[u8]) -> Result<Prepared, Status> {
         serde_json::from_slice(handle).map_err(|_| refused("26000", "no such prepared statement: its handle is the one CreatePreparedStatement gave, or the one its DoPut gave back"))
     }
 
     /// A handle read back for a query, which runs once: one with several rows of values bound is refused (an update runs
     /// once for each).
-    fn query(handle: &[u8]) -> Result<Prepared, Status> {
+    pub(crate) fn query(handle: &[u8]) -> Result<Prepared, Status> {
         match Prepared::of(handle)? {
             p if p.rows.is_empty() => Ok(p),
             _ => Err(refused("0A000", "a prepared query takes one row of values: execute it once for each row")),
@@ -672,7 +678,7 @@ impl Prepared {
     }
 
     /// Its handle: JSON, which `of` reads back. Past `HANDLE_MAX` it is refused (54000), never sent for a client to fail on.
-    fn handle(&self) -> Result<Bytes, Status> {
+    pub(crate) fn handle(&self) -> Result<Bytes, Status> {
         match serde_json::to_vec(self).unwrap_or_default() {
             handle if handle.len() > HANDLE_MAX => Err(refused("54000", "a prepared statement's values travel in its handle, and these make it over 1 MB, twice in its FlightInfo (a client reads 4 MB in one message unless adbc.flight.sql.client_option.with_max_msg_size says more): bind fewer or smaller values, or load them as a table (ingest)")),
             handle => Ok(handle.into()),
