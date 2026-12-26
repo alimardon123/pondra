@@ -1,0 +1,513 @@
+# `= ANY (…)` and `<> ALL (…)` over a list written out in the statement, as drivers send an array: `'{1,2}'::int[]`, `ARRAY['a', 'b']`.
+# They are the IN and the NOT IN of its items (`friendly::over_a_list`); an empty list, a NULL in one, another operator and another
+# type's items are asked of the list itself. Each answer is Postgres 16's.
+statement ok
+CREATE TABLE lw (id INT PRIMARY KEY, big BIGINT, small SMALLINT, n NUMERIC(10,2), f DOUBLE PRECISION, t TEXT, v VARCHAR(20), u UUID, d DATE, ts TIMESTAMP, b BOOLEAN)
+
+statement ok
+INSERT INTO lw VALUES (1, 5000000000, 1, 1.00, 0.5, 'a', 'it''s', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '2026-01-05', '2026-01-05 10:00', true),
+(2, 2, 2, 2.50, 2, 'b, c', 'B', 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '2026-01-06', '2026-01-06 10:00', false),
+(3, -3, -3, -3, -0.0, '', '1', NULL, NULL, NULL, NULL), (4, NULL, NULL, NULL, NULL, NULL, NULL, 'c0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '9999-12-31', '9999-12-31', true),
+(5, 5, 5, 5, 5, 'NULL', 'null', NULL, '2026-01-05', '2026-01-05 10:00:00.5', false)
+
+# Whole numbers: each type's, negatives, the same one twice, one no row has
+query I
+SELECT id FROM lw WHERE id = ANY ('{1,3}'::int[]) ORDER BY 1
+----
+1
+3
+
+query I
+SELECT id FROM lw WHERE id = ANY('{1,3,3,99}'::int4[]) ORDER BY 1
+----
+1
+3
+
+query I
+SELECT id FROM lw WHERE id = ANY (ARRAY[2, 5]) ORDER BY 1
+----
+2
+5
+
+query I
+SELECT id FROM lw WHERE id = SOME (ARRAY[2]) ORDER BY 1
+----
+2
+
+query I
+SELECT id FROM lw WHERE id <> ALL ('{1,3}'::int[]) ORDER BY 1
+----
+2
+4
+5
+
+query I
+SELECT id FROM lw WHERE id <> ALL (ARRAY[1, 2, 3]) ORDER BY 1
+----
+4
+5
+
+query I
+SELECT id FROM lw WHERE NOT id = ANY ('{1,3}'::int[]) ORDER BY 1
+----
+2
+4
+5
+
+query I
+SELECT id FROM lw WHERE big = ANY ('{5000000000,-3}'::int8[]) ORDER BY 1
+----
+1
+3
+
+query I
+SELECT id FROM lw WHERE big = ANY ('{2, 5 }'::bigint[]) ORDER BY 1
+----
+2
+5
+
+query I
+SELECT id FROM lw WHERE big <> ALL ('{2,5}'::int8[]) ORDER BY 1
+----
+1
+3
+
+query I
+SELECT id FROM lw WHERE small = ANY ('{-3,2}'::int2[]) ORDER BY 1
+----
+2
+3
+
+query I
+SELECT id FROM lw WHERE small = ANY ('{2,70000}'::int4[]) ORDER BY 1
+----
+2
+
+query I
+SELECT id FROM lw WHERE n = ANY ('{1,-3,5}'::int[]) ORDER BY 1
+----
+1
+3
+5
+
+query I
+SELECT id FROM lw WHERE n = ANY ('{2.5,5.00}'::numeric[]) ORDER BY 1
+----
+2
+5
+
+query I
+SELECT id FROM lw WHERE n = ANY (ARRAY[2.5, 5]) ORDER BY 1
+----
+2
+5
+
+query I
+SELECT id FROM lw WHERE f = ANY ('{0,2}'::int[]) ORDER BY 1
+----
+2
+3
+
+query I
+SELECT id FROM lw WHERE f = ANY ('{0.5,5}'::float8[]) ORDER BY 1
+----
+1
+5
+
+query I
+SELECT id FROM lw WHERE f <> ALL (ARRAY[2, 5]) ORDER BY 1
+----
+1
+3
+
+query I
+SELECT id FROM lw WHERE id + 1 = ANY ('{2,4}'::int[]) ORDER BY 1
+----
+1
+3
+
+query I
+SELECT id FROM lw WHERE abs(small) = ANY ('{3,5}'::int[]) ORDER BY 1
+----
+3
+5
+
+query I
+SELECT id FROM lw WHERE id = ANY ('{5000000000,2}'::int8[]) ORDER BY 1
+----
+2
+
+# Texts: quotes, commas, an empty one, the word NULL
+query I
+SELECT id FROM lw WHERE t = ANY ('{a,"b, c"}'::text[]) ORDER BY 1
+----
+1
+2
+
+query I
+SELECT id FROM lw WHERE t = ANY ('{"",a}') ORDER BY 1
+----
+1
+3
+
+query I
+SELECT id FROM lw WHERE t = ANY ('{"NULL"}'::text[]) ORDER BY 1
+----
+5
+
+query I
+SELECT id FROM lw WHERE t = ANY (ARRAY['a', 'b, c']) ORDER BY 1
+----
+1
+2
+
+query I
+SELECT id FROM lw WHERE t = ANY (ARRAY['a', '']::text[]) ORDER BY 1
+----
+1
+3
+
+query I
+SELECT id FROM lw WHERE t <> ALL ('{a}'::text[]) ORDER BY 1
+----
+2
+3
+5
+
+query I
+SELECT id FROM lw WHERE t <> ALL (ARRAY['a', 'b, c', '', 'NULL']) ORDER BY 1
+----
+
+query I
+SELECT id FROM lw WHERE v = ANY ('{it''s,B}'::varchar[]) ORDER BY 1
+----
+1
+2
+
+query I
+SELECT id FROM lw WHERE v = ANY ('{1}'::text[]) ORDER BY 1
+----
+3
+
+query I
+SELECT id FROM lw WHERE lower(v) = ANY (ARRAY['b', 'null']) ORDER BY 1
+----
+2
+5
+
+query I
+SELECT id FROM lw WHERE t = ANY ('{A}') ORDER BY 1
+----
+
+query I
+SELECT id FROM lw WHERE v = ANY ('{ B , 1 }'::text[]) ORDER BY 1
+----
+2
+3
+
+# Other types' items, each read as the type reads it
+query I
+SELECT id FROM lw WHERE u = ANY ('{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11}') ORDER BY 1
+----
+1
+
+query I
+SELECT id FROM lw WHERE u = ANY (ARRAY['B0EEBC999C0B4EF8BB6D6BB9BD380A11', '{c0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}']::uuid[]) ORDER BY 1
+----
+2
+4
+
+query I
+SELECT id FROM lw WHERE u <> ALL ('{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11}') ORDER BY 1
+----
+2
+4
+
+query I
+SELECT id FROM lw WHERE d = ANY ('{2026-01-05,9999-12-31}'::date[]) ORDER BY 1
+----
+1
+4
+5
+
+query I
+SELECT id FROM lw WHERE d = ANY ('{2026-1-5}') ORDER BY 1
+----
+1
+5
+
+query I
+SELECT id FROM lw WHERE d <> ALL ('{2026-01-05}'::date[]) ORDER BY 1
+----
+2
+4
+
+query I
+SELECT id FROM lw WHERE ts = ANY ('{"2026-01-05 10:00",2026-01-06T10:00}'::timestamp[]) ORDER BY 1
+----
+1
+2
+
+query I
+SELECT id FROM lw WHERE ts = ANY ('{2026-01-05T10:00:00.5}') ORDER BY 1
+----
+5
+
+query I
+SELECT id FROM lw WHERE b = ANY ('{t}'::bool[]) ORDER BY 1
+----
+1
+4
+
+query I
+SELECT id FROM lw WHERE b = ANY ('{false}') ORDER BY 1
+----
+2
+5
+
+# A uuid's text written another way, beside a uuid: between two, and one of the values a COALESCE, a NULLIF or a CASE gives
+query I
+SELECT id FROM lw WHERE u BETWEEN 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' AND 'B0EEBC999C0B4EF8BB6D6BB9BD380A11' ORDER BY 1
+----
+1
+2
+
+query I
+SELECT id FROM lw WHERE u NOT BETWEEN 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' AND '{B0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11}' ORDER BY 1
+----
+4
+
+query I
+SELECT id FROM lw WHERE u IN ('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', 'C0EEBC999C0B4EF8BB6D6BB9BD380A11') ORDER BY 1
+----
+1
+4
+
+query I
+SELECT id FROM lw WHERE u NOT IN ('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11') ORDER BY 1
+----
+2
+4
+
+query I
+SELECT id FROM lw WHERE u = ANY ('{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11,C0EEBC999C0B4EF8BB6D6BB9BD380A11}') ORDER BY 1
+----
+1
+4
+
+query I
+SELECT id FROM lw WHERE coalesce(u, 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11') = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' ORDER BY 1
+----
+1
+3
+5
+
+query I
+SELECT id FROM lw WHERE nullif(u, 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11') IS NULL ORDER BY 1
+----
+1
+3
+5
+
+query I
+SELECT id FROM lw WHERE (CASE WHEN id < 3 THEN 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' ELSE u END) = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' ORDER BY 1
+----
+1
+2
+
+query I
+SELECT id FROM lw WHERE greatest(u, 'B0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11') = 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' ORDER BY 1
+----
+1
+2
+3
+5
+
+# A NULL in the list, an empty list, no list
+query I
+SELECT id FROM lw WHERE id = ANY ('{1,NULL}'::int[]) ORDER BY 1
+----
+1
+
+query I
+SELECT id FROM lw WHERE id <> ALL ('{1,NULL}'::int[]) ORDER BY 1
+----
+
+query I
+SELECT id FROM lw WHERE id = ANY (ARRAY[1, NULL]) ORDER BY 1
+----
+1
+
+query I
+SELECT id FROM lw WHERE id = ANY ('{}'::int[]) ORDER BY 1
+----
+
+query I
+SELECT id FROM lw WHERE id <> ALL ('{}'::int[]) ORDER BY 1
+----
+1
+2
+3
+4
+5
+
+query I
+SELECT id FROM lw WHERE big <> ALL ('{}'::int[]) ORDER BY 1
+----
+1
+2
+3
+4
+5
+
+query I
+SELECT id FROM lw WHERE id = ANY (NULL::int[]) ORDER BY 1
+----
+
+query I
+SELECT id FROM lw WHERE (id = ANY ('{1,NULL}'::int[])) IS NULL ORDER BY 1
+----
+2
+3
+4
+5
+
+query I
+SELECT id FROM lw WHERE (big = ANY ('{2,5}'::int8[])) IS NULL ORDER BY 1
+----
+4
+
+# Other operators ask the list, as before
+query I
+SELECT id FROM lw WHERE id > ANY ('{3,4}'::int[]) ORDER BY 1
+----
+4
+5
+
+query I
+SELECT id FROM lw WHERE id >= ALL ('{3,4}'::int[]) ORDER BY 1
+----
+4
+5
+
+query I
+SELECT id FROM lw WHERE id <> ANY ('{3}'::int[]) ORDER BY 1
+----
+1
+2
+4
+5
+
+query I
+SELECT id FROM lw WHERE id <> ANY ('{3,4}'::int[]) ORDER BY 1
+----
+1
+2
+3
+4
+5
+
+query I
+SELECT id FROM lw WHERE id = ALL ('{3}'::int[]) ORDER BY 1
+----
+3
+
+query I
+SELECT id FROM lw WHERE id = ALL ('{3,3}'::int[]) ORDER BY 1
+----
+3
+
+query I
+SELECT id FROM lw WHERE t LIKE ANY ('{a%,%c}') ORDER BY 1
+----
+1
+2
+
+# As a value, in a CASE, a FILTER, a join's ON, a HAVING, a subquery, a write
+query IBB
+SELECT id, big = ANY ('{2,5}'::int8[]), t <> ALL ('{a}'::text[]) FROM lw ORDER BY 1
+----
+1 false false
+2 true true
+3 false true
+4 NULL NULL
+5 true true
+
+query IT
+SELECT id, CASE WHEN id = ANY ('{1,2}'::int[]) THEN 'low' ELSE 'high' END FROM lw ORDER BY 1
+----
+1 low
+2 low
+3 high
+4 high
+5 high
+
+query II
+SELECT count(*) FILTER (WHERE t = ANY ('{a,""}'::text[])), count(*) FILTER (WHERE id <> ALL ('{1,2}'::int[])) FROM lw
+----
+2 3
+
+query II
+SELECT a.id, b.id FROM lw a LEFT JOIN lw b ON b.big = a.small AND b.id = ANY ('{2,5}'::int[]) ORDER BY 1, 2
+----
+1 NULL
+2 2
+3 NULL
+4 NULL
+5 5
+
+query TI
+SELECT b::text, count(*) FROM lw GROUP BY b HAVING count(*) = ANY ('{2}'::int8[]) ORDER BY 1
+----
+false 2
+true 2
+
+query I
+SELECT id FROM lw o WHERE EXISTS (SELECT 1 FROM lw i WHERE i.id = o.small AND i.id = ANY ('{1,5}'::int[])) ORDER BY 1
+----
+1
+5
+
+query I
+SELECT id FROM lw WHERE id = ANY ('{1,2,3}'::int[]) AND id <> ALL (ARRAY[2]) AND t = ANY ('{a,""}') ORDER BY 1
+----
+1
+3
+
+statement ok
+CREATE TABLE lw_o AS SELECT id, t FROM lw
+
+statement ok
+UPDATE lw_o SET t = 'x' WHERE id = ANY ('{1,4}'::int[])
+
+statement ok
+DELETE FROM lw_o WHERE id <> ALL ('{1,2,4}'::int[])
+
+query IT
+SELECT id, replace(t, ' ', '') FROM lw_o ORDER BY 1
+----
+1 x
+2 b,c
+4 x
+
+# What no list says
+statement error 22P02
+SELECT id FROM lw WHERE id = ANY ('{1,x}'::int[])
+
+statement error 22P02
+SELECT id FROM lw WHERE id = ANY ('{1'::int[])
+
+statement error 22003
+SELECT id FROM lw WHERE small = ANY ('{70000}'::int2[])
+
+statement error 22P02
+SELECT id FROM lw WHERE u = ANY ('{nope}'::uuid[])
+
+statement error 22007
+SELECT id FROM lw WHERE d = ANY ('{nope}'::date[])
+
+statement ok
+DROP TABLE lw_o
+
+statement ok
+DROP TABLE lw
