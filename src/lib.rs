@@ -332,6 +332,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod facts;
 #[cfg(feature = "lake")] mod feeds;
 #[cfg(feature = "lake")] mod few;
+#[cfg(feature = "lake")] mod file_parts;
 #[cfg(feature = "lake")] mod files;
 #[cfg(feature = "lake")] use pondra_catalog::format;
 #[cfg(feature = "doors")] mod flight;

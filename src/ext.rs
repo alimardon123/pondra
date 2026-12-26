@@ -334,7 +334,8 @@ pub async fn meta(lake: &Lake, table: &str, scope: &crate::rights::Scope) -> Res
     Ok(Some(m))
 }
 
-fn keep(table: &str, m: &TableMeta) { _ = LISTED.try_with(|l| l.borrow_mut().tables.insert(table.to_string(), m.clone())); }
+/// `table`'s listing, for the rest of the statement.
+pub(crate) fn keep(table: &str, m: &TableMeta) { _ = LISTED.try_with(|l| l.borrow_mut().tables.insert(table.to_string(), m.clone())); }
 
 /// The coordinator's list of the tables of files among `tables`, for its slices.
 pub async fn of(lake: &Lake, tables: &[String], scope: &crate::rights::Scope) -> Result<Vec<(String, TableMeta)>> {

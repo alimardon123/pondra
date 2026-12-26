@@ -230,7 +230,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    retry, a second statement and a failover to one load; the record `ld/{folder}/{sha256(file)}` is
    written in the commit that records the file's rows, and the old version's job mark deleted there.
    Records follow the table's folder through renames, drops and clones, and go 64 days after their load
-   (`PONDRA_LOAD_RETENTION_SECS`). `harness.py loads`.
+   (`PONDRA_LOAD_RETENTION_SECS`). Small files that read alike land in one commit,
+   each with its own mark and record, all or none (invariant 630). `harness.py loads`.
 395. **RETURNING answers the rows the write worked out, never rows read back** (`returning.rs`: `wrote`
    from `write::run_listed`, `txn::autocommit_as`, `insert_as` and `txn::statement`). A change the
    leader would work out (`write::changes`) runs as a transaction of its own (`txn::alone`) in the
