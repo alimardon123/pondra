@@ -23571,11 +23571,10 @@ mod tests {
         use tower::ServiceExt;
         async {
             let (app, marks) = lake_app().await;
-            run_sql(&app, &crate::auth::Principal::node(), "CREATE TABLE t AS SELECT i FROM generate_series(1, 300000) g(i)").await.unwrap();
             for format in ["json", "csv", "arrow"] {
                 for (header, asks) in [("x-pondra-late-error", "in-body"), ("te", "trailers"), ("accept", "*/*")] {
                     let ask = |sql: &str| super::run::request("POST", &format!("/sql?format={format}"), &[(header.into(), asks.into())], sql.into(), None).unwrap();
-                    let answer = crate::server::router(app.clone()).oneshot(ask("SELECT 10 / (290000 - i) AS q FROM t")).await.unwrap();
+                    let answer = crate::server::router(app.clone()).oneshot(ask("SELECT 10 / (990000 - i) AS q FROM generate_series(1, 1000000) g(i)")).await.unwrap();
                     assert_eq!(answer.status(), 200, "its first rows came");
                     assert_eq!(answer.headers().contains_key("x-pondra-late-error"), asks == "in-body", "a client is told to look only where it asked");
                     let (mut body, mut bytes, mut trailers, mut cut) = (answer.into_body(), vec![], None, false);
@@ -23593,7 +23592,7 @@ mod tests {
                         "trailers" => assert_eq!((trailers.unwrap()["x-pondra-sqlstate"].to_str().unwrap(), said, cut), ("22012", None, false), "{format}"),
                         _ => assert_eq!((said, cut), (Some(want), asks == "*/*"), "{format} {header}"),
                     }
-                    let whole = crate::server::router(app.clone()).oneshot(ask("SELECT i FROM t")).await.unwrap().into_body().collect().await.unwrap().to_bytes();
+                    let whole = crate::server::router(app.clone()).oneshot(ask("SELECT i FROM generate_series(1, 300000) g(i)")).await.unwrap().into_body().collect().await.unwrap().to_bytes();
                     assert!(!whole.ends_with(b"}\n"), "{format}: a whole answer");
                 }
             }

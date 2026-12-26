@@ -787,7 +787,7 @@ def streams(con):
     with many.to_arrow_reader() as batches:
         first = next(batches)
         checks["a frame is read a batch at a time"] = 0 < first.num_rows < 300_000 and first.num_rows + sum(b.num_rows for b in batches) == 300_000
-    late = con.sql("SELECT 10 / (290000 - i) AS q FROM generate_series(1, 300000) g(i)")  # (its first rows are sent before the row that can't be)
+    late = con.sql("SELECT 10 / (990000 - i) AS q FROM generate_series(1, 1000000) g(i)")  # (its first rows are sent before the row that can't be)
 
     def why(read):
         try:
@@ -797,7 +797,7 @@ def streams(con):
     for name, read in {"rows": late.rows, "a table": late.to_arrow, "batches": lambda: late.to_arrow_reader().read_all()}.items():
         checks[f"a query that fails after its first rows says why: {name}"] = why(read) == ("22012", True)
     here = pondra.connect(":memory:")
-    fails = "SELECT 10 / (290000 - i) AS q FROM generate_series(1, 300000) g(i)"
+    fails = "SELECT 10 / (990000 - i) AS q FROM generate_series(1, 1000000) g(i)"
     for form in ("json", "csv", "arrow"):
         checks[f"in this process too: {form}"] = why(lambda: here._post(fails, format=form)) == ("22012", True)
     left = here.sql("SELECT i FROM generate_series(1, 10000000) g(i)").to_arrow_reader()

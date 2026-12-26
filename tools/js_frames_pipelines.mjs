@@ -215,7 +215,7 @@ async function client(url, tlsUrl, dir) {
 
   await check("lookup", () => db.lookup("kt", key));
 
-  await check("late", () => db.sql("SELECT 10 / (290000 - i) AS q FROM generate_series(1, 300000) g(i)")); // (it fails after its first rows were sent)
+  await check("late", () => db.sql("SELECT 10 / (990000 - i) AS q FROM generate_series(1, 1000000) g(i)")); // (it fails after its first rows were sent)
 
   await check("querySorts", async () => { // (as frames_check.py's query_sorts: what isn't right, by its query)
     const { table, forms, measures } = JSON.parse(readFileSync(new URL("order_forms.json", import.meta.url), "utf8"));
