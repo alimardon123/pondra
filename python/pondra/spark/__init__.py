@@ -22,12 +22,11 @@ import sys
 import weakref
 
 from .. import client as _client
-from ..frame import Frame, _literal, _quote, _cast_sql, _table_name, sql_expr, trailing_order
+from ..frame import Frame, _MARK, _ids, _literal, _quote, _cast_sql, _table_name, sql_expr, trailing_order
 from ..values import pylist
 from . import errors, types
 from .udtf import AnalyzeArgument
 
-_ids = itertools.count(1)
 _SIMPLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
 _NOVALUE = object()  # (na.replace's value, when it isn't given: None is a value)
 TYPES = {"int": "INT", "integer": "INT", "bigint": "BIGINT", "long": "BIGINT", "short": "SMALLINT", "smallint": "SMALLINT", "byte": "TINYINT",
@@ -1513,7 +1512,7 @@ class DataFrame:
     """A PySpark DataFrame: a `pondra.Frame` underneath (`df._f`), run when asked."""
 
     def __init__(self, spark, frame, alias=None, join=None, lineage=()):
-        self.spark, self._f, self._alias = spark, frame, alias or f"_d{next(_ids)}"
+        self.spark, self._f, self._alias = spark, frame, alias or f"_d{_MARK}{next(_ids)}"
         self._named = alias is not None  # (a name `alias()` gave: the steps after it keep the name)
         self._join = join  # (just joined: FROM clause, WHERE, SELECT — the aliases still in scope)
         self._lineage = {self._alias, *lineage}  # (the DataFrames joined into this one: `orders.o_orderkey` still means its column)
@@ -1847,7 +1846,7 @@ class DataFrame:
         DataFrame's alias stays for the query around this one."""
         if not any(_BIND.search(t) for t in texts):
             return None, texts
-        rel, names, mine = f"_o{next(_ids)}", None, {a.lower() for a in self._lineage}
+        rel, names, mine = f"_o{_MARK}{next(_ids)}", None, {a.lower() for a in self._lineage}
 
         def bind(m):
             nonlocal names
@@ -2468,7 +2467,7 @@ def _strip(sql, alias=None):
     """A column made from `df["x"]`, or from `F.col("o.x")` on `df.alias("o")`, names its DataFrame's
     alias. Outside a join a step's columns are the frame's own, so the alias goes. Only outside
     quotes: text in quotes is data, so 'o.k' and "a.b" keep their dots."""
-    names = "|".join([r"_d\d+", *([re.escape(alias)] if alias else [])])
+    names = "|".join([rf"_d{_MARK}\d+", *([re.escape(alias)] if alias else [])])
 
     def cut(m):
         if m.group(1) is not None:  # a string literal

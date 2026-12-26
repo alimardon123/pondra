@@ -167,6 +167,8 @@ def pipelines_check(port, report, tmp):
             try:
                 frame = build(con, o, u, q)
                 row["sql"] = frame.sql
+                if build(con, o, u, q).sql != frame.sql:  # (the same frame made again is the same statement: `frame._numbered`)
+                    raise AssertionError("made again, its SQL is another text")
                 row["rows"] = frame.rows()
                 row["columns"] = frame.columns
             except Exception as e:  # noqa: BLE001 (reported as a failed check)

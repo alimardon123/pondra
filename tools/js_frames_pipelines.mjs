@@ -109,6 +109,7 @@ async function pipelines(url) {
     try {
       const frame = build(o, u, q, t);
       row.sql = await frame.sql();
+      if ((await build(o, u, q, t).sql()) !== row.sql) throw new Error("made again, its SQL is another text");
       row.rows = await frame.rows();
       row.columns = await frame.columns();
     } catch (e) {

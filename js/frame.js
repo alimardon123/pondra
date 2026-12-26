@@ -22,7 +22,26 @@ const WITH_START = /^\s*(?:(?:--[^\n]*\n|\/\*[\s\S]*?\*\/)\s*)*WITH\s+(RECURSIVE
 const STATEMENT = /^\s*(?:(?:--[^\n]*\n|\/\*[\s\S]*?\*\/)\s*)*(EXPLAIN|SHOW|DESCRIBE|DESC|SUMMARIZE)\b/i;
 
 let ids = 0; // (frame.py's `_ids`: the names of the steps, _1, _2…, and of the joins' sides)
-const nextId = () => ++ids;
+const MARK = "\ua78f"; // (a letter no name has: it marks the numbers `nextId` gave, `_ꞏ17`, for `numbered`)
+const nextId = () => `${MARK}${++ids}`;
+
+/** `sql` with the names the frames' steps were given (`_ꞏ17`, and a join's sides, `_lꞏ18`) as `_1`, `_l2`, … in the order they stand: a
+ * frame made again is the same statement again, so the node finds the plan or the answer it kept for it (frame.py's `_numbered`). A number
+ * that a name in the text has already (another frame's `sql()`, written into this one's) is passed over. */
+function numbered(sql) {
+  if (!sql.includes(MARK)) return sql;
+  const taken = new Set([...sql.matchAll(/(?<![\p{L}\p{N}_])_[a-z]?(\d+)(?![\p{L}\p{N}_])/gu)].map((m) => m[1]));
+  const given = new Map();
+  let last = 0;
+  return sql.replace(NUMBERED, (_, side, n) => {
+    if (!given.has(n)) {
+      do last++; while (taken.has(String(last)));
+      given.set(n, last);
+    }
+    return `_${side}${given.get(n)}`;
+  });
+}
+const NUMBERED = new RegExp(`(?<![\\p{L}\\p{N}_])_([a-z]?)${MARK}(\\d+)`, "gu");
 
 /** `fn` of `values` at once, or, when one is a promise, once they all are. */
 function later(values, fn) {
@@ -522,11 +541,11 @@ function fillKind(v) {
 
 /** `query` with `steps` (`name AS (…)`) as its CTEs: first in its own WITH where it has one. */
 function stepped(query, steps) {
-  if (!steps.length) return query;
+  if (!steps.length) return numbered(query);
   const ours = steps.join(",\n     ");
   const m = WITH_START.exec(query);
-  if (m) return `WITH ${m[1] || ""}${ours},\n     ${query.slice(m[0].length)}`; // (SQL with a WITH of its own: ours go first in it)
-  return `WITH ${ours}\n${query}`;
+  if (m) return numbered(`WITH ${m[1] || ""}${ours},\n     ${query.slice(m[0].length)}`); // (SQL with a WITH of its own: ours go first in it)
+  return numbered(`WITH ${ours}\n${query}`);
 }
 
 /** A query that hasn't run yet, over a lake. `await frame.sql()` is its statement. */

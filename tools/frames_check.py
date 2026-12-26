@@ -519,6 +519,18 @@ def names(con):
         con.view("n_old", per_user, schedule="1 hour")
     checks["0.22's db.view(…, options): still materialized, with a warning"] = kind("n_old") == "materialized" and any(issubclass(w.category, DeprecationWarning) for w in said)
     checks["a frame of a statement (SHOW, DESC) says its columns"] = (con.sql("SHOW TABLES").columns, con.sql("DESC orders").columns[:2]) == (["name"], ["column_name", "column_type"])
+    # A frame's steps are named in the order they stand, so it is one text each time it is made (`frame._numbered`), and another frame's
+    # SQL written into it keeps its own names. A name of the lake's that looks like a step's (`_1`) is passed over.
+    con.sql("CREATE TABLE _1 (id INT, user VARCHAR)")
+    con.sql("INSERT INTO _1 VALUES (1, 'u1')")
+    made = lambda: con.table("orders").filter(col("price") > 3).select("user", "price")
+    inner = made()
+    joined = lambda: made().join(con.table("_1").filter("id = 1"), on="user").filter(col("user").is_in(con.sql(f"SELECT user FROM ({inner.sql}) q").select("user"))).sort("price")
+    checks["the same frame made again is the same statement"] = made().sql == made().sql == inner.sql and joined().sql == joined().sql
+    checks["its steps are counted from 1, but for the numbers its text has"] = made().sql.startswith("WITH _1 AS (SELECT * FROM orders") and joined().sql.startswith("WITH _3 AS (SELECT * FROM orders")
+    prices = lambda f: sorted(r["price"] for r in f.rows())
+    checks["frames in frames, and a table named as a step"] = prices(joined()) == prices(made().filter("user = 'u1'")) != []
+    checks["a frame's SQL as a statement, and steps on it"] = con.sql(inner.sql).filter("price > 5").sort("price").rows() == made().filter("price > 5").sort("price").rows()
     con.write_table("w_rows", pd.DataFrame({"id": [1, 2, 3]}))
     con.write_table("w_rows", con.table("w_rows").filter(col("id") > 2), mode="append")
     checks["db.write_table: pandas data, then a frame, as a frame's write_table"] = con.table("w_rows").sort("id").rows() == [{"id": 1}, {"id": 2}, {"id": 3}, {"id": 3}]

@@ -63,10 +63,10 @@ top.show()
 ```
 
 ```text
-WITH _2 AS (SELECT * FROM orders WHERE ("amount" > 3)),
-     _3 AS (SELECT *, ("amount" * CAST('0.9' AS DOUBLE)) AS "net" FROM _2),
-     _4 AS (SELECT "item", sum("net") AS "total", count(*) AS "n" FROM _3 GROUP BY 1)
-SELECT * FROM _4 ORDER BY "total" DESC NULLS FIRST LIMIT 2
+WITH _1 AS (SELECT * FROM orders WHERE ("amount" > 3)),
+     _2 AS (SELECT *, ("amount" * CAST('0.9' AS DOUBLE)) AS "net" FROM _1),
+     _3 AS (SELECT "item", sum("net") AS "total", count(*) AS "n" FROM _2 GROUP BY 1)
+SELECT * FROM _3 ORDER BY "total" DESC NULLS FIRST LIMIT 2
 +------+--------------------+---+
 | item | total              | n |
 +------+--------------------+---+

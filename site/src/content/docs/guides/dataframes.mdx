@@ -121,10 +121,10 @@ print(top.sql)
 ```
 
 ```text
-WITH _2 AS (SELECT * FROM orders WHERE ("qty" > 1)),
-     _3 AS (SELECT *, ("qty" * "price") AS "total" FROM _2),
-     _4 AS (SELECT "user", sum("total") AS "spent", count(*) AS "n" FROM _3 GROUP BY 1)
-SELECT * FROM _4 ORDER BY "spent" DESC NULLS FIRST
+WITH _1 AS (SELECT * FROM orders WHERE ("qty" > 1)),
+     _2 AS (SELECT *, ("qty" * "price") AS "total" FROM _1),
+     _3 AS (SELECT "user", sum("total") AS "spent", count(*) AS "n" FROM _2 GROUP BY 1)
+SELECT * FROM _3 ORDER BY "spent" DESC NULLS FIRST
 ```
 
 To see the plan, call `top.explain()`. It works on a frame of any number of steps, and says whether the

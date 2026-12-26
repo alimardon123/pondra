@@ -27,6 +27,25 @@ import uuid
 from .values import dicts
 
 _ids = itertools.count(1)
+_MARK = "\ua78f"  # (a letter no name has: it marks the numbers `_ids` gave, `_ꞏ17`, for `_numbered`)
+
+
+def _numbered(sql):
+    """`sql` with the names the frames' steps were given (`_ꞏ17`, and a join's sides, `_lꞏ18`) as `_1`, `_l2`, … in the order they stand: a
+    frame made again is the same statement again, so the node finds the plan or the answer it kept for it. A number that a name in the
+    text has already (another frame's `sql`, written into this one's) is passed over."""
+    if _MARK not in sql:
+        return sql
+    taken = set(re.findall(r"\b_[a-z]?(\d+)\b", sql))
+    free = (n for n in map(str, itertools.count(1)) if n not in taken)
+    given = {}
+
+    def number(m):
+        if m[2] not in given:
+            given[m[2]] = next(free)
+        return f"_{m[1]}{given[m[2]]}"
+
+    return re.sub(rf"\b_([a-z]?){_MARK}(\d+)\b", number, sql)
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -720,12 +739,12 @@ class Frame:
     def sql(self):
         """The one SQL statement this frame is: each step a CTE."""
         if not self._ctes:
-            return self._query
+            return _numbered(self._query)
         ours = ",\n     ".join(f"{n} AS ({q})" for n, q in self._ctes.items())
         m = re.match(r"(?is)\s*(?:(?:--[^\n]*\n|/\*.*?\*/)\s*)*WITH\s+(RECURSIVE\s+)?", self._query)
         if m:  # (SQL with a WITH of its own: ours go first in it)
-            return f"WITH {m.group(1) or ''}{ours},\n     {self._query[m.end():]}"
-        return f"WITH {ours}\n{self._query}"
+            return _numbered(f"WITH {m.group(1) or ''}{ours},\n     {self._query[m.end():]}")
+        return _numbered(f"WITH {ours}\n{self._query}")
 
     def __repr__(self):
         return f"<pondra Frame\n{self.sql}\n>"
@@ -775,7 +794,7 @@ class Frame:
         """A name that stands for this frame in the next step (a new CTE unless it is one already)."""
         if self._rel:
             return self._rel
-        name = f"_{next(_ids)}"
+        name = f"_{_MARK}{next(_ids)}"
         ctes[name] = self._query
         return name
 
@@ -970,7 +989,7 @@ class Frame:
         lr, rr = self._as_rel(ctes), other._as_rel(ctes)
         lk, rk = _flat([left_on or on or []]), _flat([right_on or on or []])
         n = next(_ids)
-        l, r = f"_l{n}", f"_r{n}"
+        l, r = f"_l{_MARK}{n}", f"_r{_MARK}{n}"
         cond = " AND ".join(f"{l}.{_quote(a)} = {r}.{_quote(b)}" for a, b in zip(lk, rk)) or "TRUE"
         if how in ("semi", "anti"):
             return self._with(f"SELECT {l}.* FROM {lr} AS {l} LEFT {how.upper()} JOIN {rr} AS {r} ON {cond}", ctes, **kw)
@@ -1012,7 +1031,7 @@ class Frame:
         lo, ro = left_on or on, right_on or on
         bl, br = _flat([by_left or by or []]), _flat([by_right or by or []])
         n = next(_ids)
-        l, r = f"_l{n}", f"_r{n}"
+        l, r = f"_l{_MARK}{n}", f"_r{_MARK}{n}"
         op = {"backward": ">=", "forward": "<="}[strategy]
         lcols = self.columns
         right = [f"{r}.{_quote(c)} AS {_quote(c + suffix if c in lcols else c)}" for c in other.columns if c not in br and c != ro]
