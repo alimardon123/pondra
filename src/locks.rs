@@ -1382,12 +1382,13 @@ mod tests {
         assert!(granted(t.ask("c", &keys[2], now)), "let go, the next in line has it");
         assert!(!t.ended.contains_key("w") && !t.leases.contains_key("w") && !t.held.contains_key("w"), "and nothing of it is kept");
         // (who waits for the table to open has read nothing yet: its row is no one else's to wait for)
-        t.close("t");
+        let n = t.close(&["t".to_string()]);
         assert!(!t.enter("c", "t", now));
+        let _place = t.wait_at_gate("c", "t");
         assert!(t.all_free("w", &keys, now).is_none() && t.holds(&keys[2], "c") && t.held["w"].len() == 2);
         t.let_go("w", now);
-        t.open("t");
-        assert!(t.enter("c", "t", now) && t.all_free("w", &keys, now).is_some(), "it appends now");
+        t.open("t", n, now);
+        assert!(t.appending("t", now) && t.all_free("w", &keys, now).is_some(), "it appends now");
     }
 
     /// The leader's answers, over the wire: one from before 0.91 is the commit alone, and so is one to it.
