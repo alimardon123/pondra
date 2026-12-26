@@ -5951,6 +5951,14 @@ fn sources(q: &Query) -> Result<Vec<Source>> {
     Ok(found)
 }
 
+/// What `FOR UPDATE OF` calls each item of `q`'s FROM, in its order.
+pub(crate) fn lock_names(q: &Query) -> Vec<Ident> {
+    let SetExpr::Select(s) = &*q.body else { return vec![] };
+    let mut found = vec![];
+    s.from.iter().for_each(|t| joined_sources(t, &mut found));
+    found.into_iter().filter_map(|s| s.known).collect()
+}
+
 fn joined_sources(t: &ast::TableWithJoins, found: &mut Vec<Source>) {
     let joins = t.joins.iter().map(|j| (&j.relation, crate::pg_trace::constraint(&j.join_operator).cloned()));
     for (relation, joined) in std::iter::once((&t.relation, None)).chain(joins) {

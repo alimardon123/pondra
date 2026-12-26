@@ -164,22 +164,31 @@ struct Hoist {
     steps: Vec<(String, Query)>,
     /// How many were taken before, from the statement's other parts.
     before: usize,
-    /// The names that the WITHs of the queries around give, outermost first.
-    around: Vec<Vec<String>>,
+    /// The WITH of each query around, outermost first, taken off while the walk is in it, and the names it gives there.
+    around: Vec<(Option<With>, Vec<String>)>,
 }
 
 impl VisitorMut for Hoist {
     type Break = ();
 
+    /// (its WITH's queries first, each of which knows those before it, or beside RECURSIVE every one)
     fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
-        self.around.push(q.with.iter().flat_map(|w| &w.cte_tables).map(|c| ident(&c.alias.name)).collect());
+        let mut with = q.with.take();
+        let ctes = with.as_mut().map(|w| (w.recursive, &mut w.cte_tables));
+        let known = ctes.iter().filter(|(recursive, _)| *recursive).flat_map(|(_, ctes)| ctes.iter()).map(|c| ident(&c.alias.name)).collect();
+        self.around.push((None, known));
+        for c in ctes.into_iter().flat_map(|(_, ctes)| ctes) {
+            crate::walk::visit_mut(&mut *c.query, self)?;
+            self.around.last_mut().expect("its own").1.push(ident(&c.alias.name));
+        }
+        self.around.last_mut().expect("its own").0 = with;
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
-        self.around.pop();
+        q.with = self.around.pop().and_then(|(with, _)| with);
         if !q.locks.is_empty() {
-            if self.around.iter().any(|w| !w.is_empty()) && relations(q).iter().any(|r| self.around.iter().any(|w| w.contains(r))) {
+            if self.around.iter().any(|(_, known)| !known.is_empty()) && relations(q).iter().any(|r| self.around.iter().any(|(_, known)| known.contains(r))) {
                 return ControlFlow::Break(());
             }
             let name = format!("{LOCKED}{}", self.before + self.steps.len() + 1);
@@ -815,7 +824,7 @@ mod tests {
         assert!(of("SELECT * FROM (WITH c AS (SELECT 1 AS id) SELECT * FROM c FOR UPDATE) AS x").is_none());
         let (steps, rest, _) = step("SELECT * FROM (WITH t AS (SELECT id FROM t FOR UPDATE) SELECT * FROM t FOR UPDATE) AS x");
         assert_eq!((steps, rest.as_str()), (one("pondra_locked_1() locks SELECT id FROM t FOR UPDATE"), "SELECT * FROM (WITH t AS (SELECT * FROM pondra_locked_1) SELECT * FROM t) AS x"));
-        assert_eq!(step("WITH n AS (WITH c AS (SELECT 1 AS id) SELECT t.id FROM t JOIN c USING (id) FOR UPDATE OF t) SELECT * FROM n").0, one("n() locks WITH c AS (SELECT 1 AS id) SELECT t.id FROM t JOIN c USING (id) FOR UPDATE OF t"));
+        assert_eq!(step("WITH n AS (WITH c AS (SELECT 1 AS id) SELECT t.id FROM t JOIN c USING (id) FOR UPDATE OF t) SELECT * FROM n").0, one("n() locks WITH c AS (SELECT 1 AS id) SELECT t.id FROM t JOIN c USING(id) FOR UPDATE OF t"));
         assert_eq!(refused("SELECT * FROM (WITH c AS (SELECT 1 AS id) SELECT * FROM (SELECT t.id FROM t JOIN c USING (id) FOR UPDATE OF t) AS y) AS x"), Some("0A000"));
         assert_eq!(step("WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d FOR UPDATE"), (one("d writes DELETE FROM orders RETURNING *"), "SELECT * FROM d".into(), false));
         assert!(writes(next) && writes(inside) && !writes("WITH l AS (SELECT * FROM t FOR UPDATE) SELECT * FROM l"));
