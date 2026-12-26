@@ -1299,10 +1299,11 @@ impl LogicalPlanBuilder {
         aggr_expr: impl IntoIterator<Item = impl Into<Expr>>,
     ) -> Result<Self> {
         // (a key given twice, `GROUP BY k, k` or `k, t.k`, is one key: the schema has it once, and what counted the
-        // keys by the list named columns that aren't there)
+        // keys by the list named columns that aren't there. Grouping sets given twice stay: they multiply)
         let mut group_expr = normalize_cols(group_expr, &self.plan)?;
         let mut seen = std::collections::HashSet::new();
-        group_expr.retain(|e| seen.insert(e.clone()));
+        group_expr
+            .retain(|e| matches!(e, Expr::GroupingSet(_)) || seen.insert(e.clone()));
         let aggr_expr = normalize_cols(aggr_expr, &self.plan)?;
 
         let group_expr = if self.options.add_implicit_group_by_exprs {
@@ -2312,7 +2313,10 @@ mod tests {
     use super::*;
     use crate::lit_with_metadata;
     use crate::logical_plan::StringifiedPlan;
-    use crate::{col, expr, expr_fn::exists, in_subquery, scalar_subquery};
+    use crate::expr::GroupingSet;
+    use crate::{
+        col, expr, expr_fn, expr_fn::exists, in_subquery, scalar_subquery,
+    };
 
     use crate::test::function_stub::sum;
     use datafusion_common::{
@@ -2902,6 +2906,32 @@ mod tests {
           TableScan: employee_csv projection=[id, state, salary]
         ");
 
+        Ok(())
+    }
+
+    #[test]
+    fn a_key_given_twice_is_one_and_sets_given_twice_multiply() -> Result<()> {
+        let grouped = |keys: Vec<Expr>| -> Result<Vec<Expr>> {
+            let schema = employee_schema();
+            let plan = table_scan(Some("employee_csv"), &schema, Some(vec![0, 3, 4]))?
+                .aggregate(keys, vec![sum(col("salary"))])?
+                .build()?;
+            match plan {
+                LogicalPlan::Aggregate(a) => Ok(a.group_expr),
+                other => plan_err!("no aggregate: {other}"),
+            }
+        };
+        let id = || col("id");
+        assert_eq!(grouped(vec![id(), col("state"), id()])?.len(), 2);
+        assert_eq!(grouped(vec![id(), col("employee_csv.id")])?.len(), 1);
+        // (each set of the first list with each of the second)
+        let twice = || expr_fn::rollup(vec![id()]);
+        match &grouped(vec![twice(), twice()])?[..] {
+            [Expr::GroupingSet(GroupingSet::GroupingSets(sets))] => {
+                assert_eq!(sets.len(), 4)
+            }
+            other => return plan_err!("not one list of sets: {other:?}"),
+        }
         Ok(())
     }
 
