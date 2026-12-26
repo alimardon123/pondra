@@ -151,7 +151,8 @@ mod tests {
     }
 
     /// Each order over a cut one, on one core and on four; DataFusion's own session gives other rows for
-    /// each but the one with a LIMIT: the day it gives these, the module can go.
+    /// each but the one with a LIMIT: the day it gives these, the module can go. (It is asked on one core alone: on four, which
+    /// rows it cuts depends on which core comes first, so now and then it cuts the right ones.)
     #[tokio::test]
     async fn rows_are_cut_by_their_own_order_and_then_sorted() {
         const N: &str = "SELECT i AS a, 10 - i AS b, i % 2 AS c FROM generate_series(1, 9) AS s(i)";
@@ -170,7 +171,7 @@ mod tests {
                 (format!("SELECT sum(a) FROM (SELECT a FROM (SELECT a, max(b) AS b FROM ({N}) n GROUP BY a) g ORDER BY b OFFSET 6) q"), &["6"]),
             ] {
                 assert_eq!(rows(&ours, &sql).await, want, "{cores}: {sql}");
-                if rows(&theirs, &sql).await == want {
+                if cores == 1 && rows(&theirs, &sql).await == want {
                     right.push(sql);
                 }
             }
