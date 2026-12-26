@@ -221,6 +221,7 @@ mod shown;
 mod in_turn;
 mod unread;
 mod few_groups;
+mod places; // (a row's group by where its keys' values lie)
 mod sets_once; // (a ROLLUP's few groups found once, by all its keys)
 mod range_join; // (a join by a comparison: the rows a row meets are looked up, not compared one by one)
 mod packed_sort; // (a sort whose keys are packed into one number a row)
@@ -248,9 +249,11 @@ mod kept_keys;
 mod keys_first;
 mod best_pages;
 mod same_names;
+mod another_value;
 mod apart;
 mod late_rows;
 mod eager;
+mod pivoted; // (a pivot of CASEs summed once by what its conditions read, then turned)
 mod from_last; // (a top-N's first batch from its last row, where the newest came last)
 mod page_first; // (a page of a LEFT JOIN's rows, taken before the join)
 mod morsels;
@@ -329,6 +332,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] use pondra_base::fetch;
 #[cfg(feature = "lake")] mod facts;
 #[cfg(feature = "lake")] mod feeds;
+#[cfg(feature = "lake")] mod few;
 #[cfg(feature = "lake")] mod files;
 #[cfg(feature = "lake")] use pondra_catalog::format;
 #[cfg(feature = "doors")] mod flight;
