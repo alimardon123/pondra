@@ -1,11 +1,14 @@
 //! pondra_lib: a Pondra node in any language's process (ADR-061 §6, `designs/l2-step4-open.md`).
-//! Eight functions over `pondra::library::Opened`; Python binds them with ctypes, and the packages'
+//! Nine functions over `pondra::library::Opened`; Python binds them with ctypes, and the packages'
 //! small `pondra` launcher calls `pondra_main`. Every entry catches a panic (unwinding across
 //! `extern "C"` is undefined) and says what failed through `pondra_last_error`. The library is never
 //! unloaded, and a handle is a number, never a pointer: a closed or unknown one is refused by name.
 //! Node, Bun and Deno load the same library as a Node-API module (`napi.rs`).
+mod handed;
 mod napi;
 
+use pondra::answer::Handed;
+use pondra::library::arrow::ffi_stream::FFI_ArrowArrayStream;
 use pondra::library::Opened;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -132,15 +135,34 @@ struct Held {
 /// NULL.
 #[no_mangle]
 pub unsafe extern "C" fn pondra_request(handle: u64, method: *const c_char, path: *const c_char, headers_json: *const c_char, body: *const u8, len: usize) -> *mut PondraAnswer {
+    caught(std::ptr::null_mut(), || request(handle, method, path, headers_json, body, len, None))
+}
+
+/// `pondra_request`, with rows that cross as they lie in memory (Arrow's C data interface), for a host with an Arrow of its
+/// own. `tables` points at `n` addresses of `ArrowArrayStream`s, one for each name in the JSON body's `"tables"`: each is taken
+/// (its `release` is null after), whatever this returns, and what it holds is let go of once the statement and its answer are.
+/// An Arrow answer (`?format=arrow`) that goes in pieces then has the content type `application/vnd.pondra.arrow-c`, and each piece
+/// `pondra_read` gives is two addresses, an `ArrowArray`'s and its `ArrowSchema`'s (a batch): the host moves from them before its next
+/// call on the answer. Any other answer is bytes, as `pondra_request`'s.
+#[no_mangle]
+pub unsafe extern "C" fn pondra_request_rows(handle: u64, method: *const c_char, path: *const c_char, headers_json: *const c_char, body: *const u8, len: usize, tables: *const *mut FFI_ArrowArrayStream, n: usize) -> *mut PondraAnswer {
     caught(std::ptr::null_mut(), || {
-        let method = text(method)?.unwrap_or("GET");
-        let path = text(path)?.ok_or_else(|| anyhow::anyhow!("pondra_request needs a path"))?;
-        let headers = headers_from(text(headers_json)?)?;
-        let body = if body.is_null() || len == 0 { vec![] } else { std::slice::from_raw_parts(body, len).to_vec() };
-        let asked = node(handle)?.ask(method, path, &headers, body)?;
-        let answer = PondraAnswer { status: 0, headers_json: std::ptr::null_mut() };
-        Ok(Box::into_raw(Box::new(Held { answer, asked: Some(asked), body: None, piece: bytes::Bytes::new() })) as *mut PondraAnswer)
+        let given = if tables.is_null() || n == 0 { &[] } else { std::slice::from_raw_parts(tables, n) };
+        let tables = handed::tables(given)?; // (first: whatever fails after it, none is left untaken)
+        // (an answer to a request with rows of its own may hold some of them: the host gets copies, not its own memory back)
+        let pieces = if tables.is_empty() { handed::piece } else { handed::copied };
+        request(handle, method, path, headers_json, body, len, Some(Handed { tables, pieces: Some(pieces) }))
     })
+}
+
+unsafe fn request(handle: u64, method: *const c_char, path: *const c_char, headers_json: *const c_char, body: *const u8, len: usize, handed: Option<Handed>) -> anyhow::Result<*mut PondraAnswer> {
+    let method = text(method)?.unwrap_or("GET");
+    let path = text(path)?.ok_or_else(|| anyhow::anyhow!("a request needs a path"))?;
+    let headers = headers_from(text(headers_json)?)?;
+    let body = if body.is_null() || len == 0 { vec![] } else { std::slice::from_raw_parts(body, len).to_vec() };
+    let asked = node(handle)?.ask(method, path, &headers, body, handed)?;
+    let answer = PondraAnswer { status: 0, headers_json: std::ptr::null_mut() };
+    Ok(Box::into_raw(Box::new(Held { answer, asked: Some(asked), body: None, piece: bytes::Bytes::new() })) as *mut PondraAnswer)
 }
 
 /// Waits for an answer's head, `wait_ms` at most (negative: as long as it takes): 1 once its `status` and
