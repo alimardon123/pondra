@@ -1,0 +1,206 @@
+# (s).*, a field with its name in quotes, and what a STRUCT's star leaves out
+statement ok
+CREATE TABLE past (a INT, s STRUCT(x INT, "Y" INT), l STRUCT(q INT, r TEXT)[], j JSONB)
+
+statement ok
+INSERT INTO past VALUES (1, {x: 5, "Y": 6}, [{q: 8, r: 'eight'}, {q: 9, r: 'nine'}], '{"k": 1, "m": 2}'), (2, {x: 7, "Y": 8}, [{q: 10, r: 'ten'}], '{"n": 3}')
+
+query III
+SELECT a, (s)."Y", (s).x FROM past ORDER BY a
+----
+1 6 5
+2 8 7
+
+query I
+SELECT ("past"."s")."Y" AS y FROM past ORDER BY (s)."x" DESC
+----
+8
+6
+
+query I
+SELECT a FROM past WHERE ("s")."Y" = 8
+----
+2
+
+query II
+SELECT (s).* FROM past ORDER BY a
+----
+5 6
+7 8
+
+query IIII
+SELECT a, (s).*, a + 1 AS b FROM past ORDER BY a
+----
+1 5 6 2
+2 7 8 3
+
+query II
+SELECT (past.s).* FROM past ORDER BY a
+----
+5 6
+7 8
+
+query II
+SELECT ("past"."s").* FROM past WHERE (s).x = 5
+----
+5 6
+
+query ITTT
+SELECT a, s::text, l::text, j::text FROM (SELECT (p).* FROM past p WHERE a = 2) q
+----
+2 {'x': 7, 'Y': 8} [{'q': 10, 'r': ten}] {"n": 3}
+
+query IT
+SELECT (l[1]).* FROM past ORDER BY a
+----
+8 eight
+10 ten
+
+query IT
+SELECT (unnest(l)).* FROM past WHERE a = 1
+----
+8 eight
+9 nine
+
+query ITT
+SELECT a, (jsonb_each(j)).* FROM past WHERE a = 2
+----
+2 n 3
+
+query IT
+SELECT ({a: 1, b: 'two'}).*
+----
+1 two
+
+query II
+SELECT (max(s)).* FROM past
+----
+7 8
+
+query III
+SELECT count(*), (s).* FROM past GROUP BY s ORDER BY 2
+----
+1 5 6
+1 7 8
+
+query I
+SELECT s.* EXCLUDE (x) FROM past ORDER BY a
+----
+6
+8
+
+query II
+SELECT s.* REPLACE (a AS x) FROM past ORDER BY a
+----
+1 6
+2 8
+
+query II
+SELECT s.* RENAME (x AS z) FROM past ORDER BY a
+----
+5 6
+7 8
+
+query I
+SELECT (s).* EXCLUDE ("Y") FROM past ORDER BY a
+----
+5
+7
+
+query I
+SELECT x + "Y" AS total FROM (SELECT (s).* FROM past) q ORDER BY 1
+----
+11
+15
+
+query I
+SELECT (SELECT (p.s).x) FROM past p ORDER BY a
+----
+5
+7
+
+query II
+SELECT unnest(past.s) FROM past ORDER BY a
+----
+5 6
+7 8
+
+statement ok
+CREATE TABLE fields AS SELECT a, (s).* FROM past
+
+query III
+SELECT * FROM fields ORDER BY a
+----
+1 5 6
+2 7 8
+
+statement ok
+CREATE VIEW fields_seen AS SELECT a, (s).* FROM past
+
+query III
+SELECT * FROM fields_seen ORDER BY a
+----
+1 5 6
+2 7 8
+
+# what isn't there
+statement error 42703
+SELECT s.* EXCLUDE (nope) FROM past
+
+statement error 42809
+SELECT (a).* FROM past
+
+statement error 42703
+SELECT (nope).* FROM past
+
+# (a field is found by its exact name, else in any letters)
+query I
+SELECT (s)."y" FROM past ORDER BY a
+----
+6
+8
+
+# a star's pattern, of a table and of a STRUCT
+statement ok
+CREATE TABLE wide (a INT, ab INT, c TEXT, s STRUCT(x INT, xy INT))
+
+statement ok
+INSERT INTO wide VALUES (1, 2, 'x', {x: 5, xy: 6})
+
+query II
+SELECT wide.* ILIKE 'A%' FROM wide
+----
+1 2
+
+query II
+SELECT wide.* LIKE 'a%' FROM wide
+----
+1 2
+
+query TTI
+SELECT c, s::text, n FROM (SELECT w.* NOT LIKE 'a%', w.a + 1 AS n FROM wide w) q
+----
+x {'x': 5, 'xy': 6} 2
+
+query I
+SELECT w.* SIMILAR TO 'b' FROM wide w
+----
+2
+
+query I
+SELECT s.* LIKE '%y' FROM wide
+----
+6
+
+query I
+SELECT (s).* NOT ILIKE '%Y' FROM wide
+----
+5
+
+query IIT
+SELECT w.* LIKE 'a%', v.c FROM wide w JOIN wide v ON w.a = v.a
+----
+1 2 x
+
+statement error 42703
+SELECT wide.* LIKE 'z%' FROM wide

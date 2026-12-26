@@ -227,7 +227,7 @@ pub async fn footers(lake: &Lake, table: &str, meta: &TableMeta, files: &mut [Da
 
 async fn footer(lake: &Lake, ctx: &datafusion::prelude::SessionContext, table: &str, meta: &TableMeta, mut f: DataFile) -> Result<DataFile> {
     use datafusion::parquet::arrow::arrow_reader::statistics::StatisticsConverter;
-    let url = datafusion::datasource::listing::ListingTableUrl::parse(lake.full(&f.path))?;
+    let url = crate::scan::listed(&lake.full(&f.path))?;
     let store = ctx.runtime_env().object_store(&url)?;
     let object = object_store_df::ObjectMeta { location: url.prefix().clone(), last_modified: Default::default(), size: f.bytes, e_tag: None, version: None };
     let md = datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata::new(store.as_ref(), &object).fetch_metadata().await.with_context(|| format!("{}: its Parquet footer", f.path))?;
@@ -720,7 +720,7 @@ pub async fn named(lake: &Lake, path: &str) -> Result<Vec<(String, u64)>> {
     use datafusion::arrow::array::AsArray;
     let ctx = lake.session();
     let sql = "SELECT file_path AS f, count(DISTINCT pos) AS n FROM d GROUP BY 1";
-    ctx.register_parquet("d", lake.full(path), Default::default()).await?;
+    ctx.register_parquet("d", crate::scan::as_url(&lake.full(path)), Default::default()).await?;
     let mut out = vec![];
     for b in ctx.sql(sql).await?.collect().await? {
         let f = datafusion::arrow::compute::cast(b.column(0), &DataType::Utf8)?;

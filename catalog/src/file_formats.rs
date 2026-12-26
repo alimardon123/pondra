@@ -24,6 +24,11 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 pub mod parquet;
+
+/// What a table's indexes ask of its files (`index::built`), by stored column names: `blooms` are the columns a
+/// file carries a Bloom filter for, `words` the columns it lists the words of (a later piece writes those).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Indexed { pub blooms: Vec<String>, pub words: Vec<String> }
 #[cfg(feature = "vortex")]
 pub mod vortex; // (built with the `vortex` feature only)
 
@@ -37,7 +42,7 @@ pub trait TableFileFormat: Sync + std::fmt::Debug {
     fn about(&self) -> &'static str;
     /// A file of rows of `schema`, written as they come. `keys`: the columns a row is looked up by (a format that can
     /// make a lookup cheap, such as Parquet's bloom filters and small row groups, does so for them).
-    fn writer(&self, schema: SchemaRef, keys: &[String]) -> Result<Box<dyn TableWriter>>;
+    fn writer(&self, schema: SchemaRef, keys: &[String], indexed: &Indexed) -> Result<Box<dyn TableWriter>>;
     /// What a scan reads files of this format with: DataFusion's format, with the session's options.
     fn reader(&self, state: &dyn Session) -> Arc<dyn FileFormat>;
     /// `file`, to be read for only these of its rows. None: the format can't read rows by their places (a table whose
@@ -200,10 +205,10 @@ pub struct Rows<'a> {
 /// Files of `format` at `paths` (full URLs), as one read, as DataFusion's own `read_parquet` reads Parquet ones: `schema`
 /// theirs, or none to take it from the first.
 pub async fn read(ctx: &datafusion::prelude::SessionContext, format: &dyn TableFileFormat, paths: Vec<String>, schema: Option<SchemaRef>) -> Result<datafusion::prelude::DataFrame> {
-    use datafusion::datasource::listing::{ListingTable, ListingTableConfig, ListingTableUrl};
+    use datafusion::datasource::listing::{ListingTable, ListingTableConfig};
     anyhow::ensure!(!paths.is_empty(), "no files to read");
     let state = ctx.state();
-    let urls = paths.iter().map(ListingTableUrl::parse).collect::<datafusion::error::Result<Vec<_>>>()?;
+    let urls = paths.iter().map(|p| crate::scan::listed(p)).collect::<datafusion::error::Result<Vec<_>>>()?;
     let config = ListingTableConfig::new_with_multi_paths(urls).with_listing_options(listing(format, &state));
     let config = match schema {
         Some(s) => config.with_schema(s),
@@ -408,7 +413,7 @@ mod tests {
         fn name(&self) -> &'static str { "renamed" }
         fn ending(&self) -> &'static str { "renamed" }
         fn about(&self) -> &'static str { "renamed" }
-        fn writer(&self, schema: SchemaRef, keys: &[String]) -> Result<Box<dyn TableWriter>> { parquet::PARQUET.writer(schema, keys) }
+        fn writer(&self, schema: SchemaRef, keys: &[String], indexed: &Indexed) -> Result<Box<dyn TableWriter>> { parquet::PARQUET.writer(schema, keys, indexed) }
         fn reader(&self, state: &dyn Session) -> Arc<dyn FileFormat> { parquet::PARQUET.reader(state) }
         fn select(&self, _: PartitionedFile, _: &Rows) -> Option<PartitionedFile> { None }
     }
@@ -421,7 +426,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true)]));
         let file = |from: i64, format: &'static dyn TableFileFormat, deleted: Option<Vec<u64>>| {
-            let mut w = format.writer(schema.clone(), &[]).unwrap();
+            let mut w = format.writer(schema.clone(), &[], &Indexed::default()).unwrap();
             w.write(&RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(from..from + 10))]).unwrap()).unwrap();
             let path = dir.join(format!("{from}.{}", format.ending()));
             std::fs::write(&path, w.finish().unwrap().bytes).unwrap();
@@ -458,7 +463,7 @@ mod tests {
         let (f, schema) = (default(), Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true)])));
         let mut paths = vec![];
         for from in [0i64, 10] {
-            let mut w = f.writer(schema.clone(), &[]).unwrap();
+            let mut w = f.writer(schema.clone(), &[], &Indexed::default()).unwrap();
             w.write(&RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(from..from + 10))]).unwrap()).unwrap();
             let path = dir.join(format!("{from}.{}", f.ending()));
             std::fs::write(&path, w.finish().unwrap().bytes).unwrap();

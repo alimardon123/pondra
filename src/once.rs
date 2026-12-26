@@ -224,7 +224,7 @@ fn named(e: &ast::Expr) -> Vec<String> {
 }
 
 /// An unquoted name as SQL means it (lower case); a quoted one as written.
-fn name(i: &ast::Ident) -> String { if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() } }
+fn name(i: &ast::Ident) -> String { crate::text::ident(i) }
 
 /// `INTERVAL '30 minutes'`, in seconds.
 fn interval(e: &ast::Expr) -> Result<u64> {
