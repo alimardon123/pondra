@@ -2116,23 +2116,18 @@ impl VisitorMut for Friendly {
 
 fn or_break(r: Result<()>) -> ControlFlow<anyhow::Error> { r.map_or_else(ControlFlow::Break, ControlFlow::Continue) }
 
-/// Two items of a SELECT list named alike where one of them is named with AS (`SELECT 1 AS a, 2 AS a`, `SELECT x, 1 AS x`):
+/// Two items of a SELECT list named alike where one of them is no bare column (`SELECT 1 AS a, 2 AS a`, `SELECT x, 1 AS x`):
 /// Postgres and Spark answer both columns, where DataFusion refuses the list. The later one gets a name of its own, the
 /// next free `a_1`, `a_2`…, as DataFusion names a second bare `x` itself. The Postgres port still sends Postgres's names,
 /// read from the statement as written (`pg_names`); a reference to the name is refused (`names_twice`), as Postgres's is.
-pub(crate) fn distinct_aliases(s: &mut Select) {
-    let names: Vec<Option<(String, bool)>> = s
-        .projection
-        .iter()
-        .map(|i| match i {
-            SelectItem::ExprWithAlias { alias, .. } => Some((ident(alias), true)),
-            SelectItem::UnnamedExpr(Expr::Identifier(id)) => Some((ident(id), false)),
-            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(ids)) => ids.last().map(|id| (ident(id), false)),
-            _ => None,
-        })
-        .collect();
+pub(crate) fn distinct_aliases(s: &mut Select) { apart(s, given_name) }
+
+/// `distinct_aliases`, of the names `name` reads off the items.
+fn apart(s: &mut Select, name: fn(&SelectItem) -> Option<(String, &Expr)>) {
+    let bare = |i: &SelectItem| matches!(i, SelectItem::UnnamedExpr(Expr::Identifier(_) | Expr::CompoundIdentifier(_)));
+    let names: Vec<Option<(String, bool)>> = s.projection.iter().map(|i| name(i).map(|(name, _)| (name, !bare(i)))).collect();
     let mut taken: HashSet<String> = names.iter().flatten().map(|(n, _)| n.clone()).collect();
-    let mut seen: HashMap<String, bool> = HashMap::new(); // (each name so far: whether one of its items has an AS)
+    let mut seen: HashMap<String, bool> = HashMap::new(); // (each name so far: whether one of its items is no bare column)
     for (item, name) in s.projection.iter_mut().zip(names) {
         let Some((name, aliased)) = name else { continue };
         let Some(before) = seen.get_mut(&name) else {
@@ -2176,14 +2171,14 @@ fn texts_apart(s: &mut Select) {
 /// name given with no AS among them (`SELECT 1 a, 2 a`), which `alias_twice` doesn't look for? Every statement would pay for it.
 pub(crate) fn alike(said: &str) -> bool { said.contains("require unique expression names") || said.contains("which would be ambiguous") }
 
-/// Each list of `stmt`, which the planner refused (`alike`), with its names apart (`distinct_aliases`, `texts_apart`), a name read
+/// Each list of `stmt`, which the planner refused (`alike`), with its names apart (`item_name`'s, then `texts_apart`), a name read
 /// that two items have refused first, as `rewrite` does it for those given with AS. Whether any was named again.
 pub(crate) fn named_apart(stmt: &mut Statement) -> Result<bool> {
     struct Apart;
     impl VisitorMut for Apart {
         type Break = ();
         fn post_visit_select(&mut self, s: &mut Select) -> ControlFlow<()> {
-            distinct_aliases(s);
+            apart(s, item_name);
             texts_apart(s);
             ControlFlow::Continue(())
         }
@@ -2222,9 +2217,9 @@ pub(crate) fn made_twice(q: &Query) -> Result<()> { twice_seen(q, &[]).first().m
 
 fn given_twice(name: &str) -> anyhow::Error { crate::codes::coded("42701", format!("column \"{name}\" specified more than once")).into() }
 
-/// A SELECT item's output name, as `distinct_aliases` reads it: its AS, or a bare column's name (the last part); a quoted
-/// name as written, any other in lower case. None for any other item (`*`, an expression, which the planner names).
-fn item_name(i: &SelectItem) -> Option<(String, &Expr)> {
+/// The name a SELECT's item is written with: its AS, or a bare column's name (the last part); a quoted name as written, any
+/// other in lower case.
+fn given_name(i: &SelectItem) -> Option<(String, &Expr)> {
     match i {
         SelectItem::ExprWithAlias { alias, expr } => Some((ident(alias), expr)),
         SelectItem::UnnamedExpr(e @ Expr::Identifier(id)) => Some((ident(id), e)),
@@ -2233,8 +2228,17 @@ fn item_name(i: &SelectItem) -> Option<(String, &Expr)> {
     }
 }
 
+/// A SELECT item's output name: the one it is written with (`given_name`), or a subquery's column's
+/// (`sort_names::named_within`). None for any other item (`*`, an expression, which the planner names).
+pub(crate) fn item_name(i: &SelectItem) -> Option<(String, &Expr)> {
+    given_name(i).or_else(|| match i {
+        SelectItem::UnnamedExpr(e) => crate::sort_names::named_within(e).map(|name| (name, e)),
+        _ => None,
+    })
+}
+
 /// The SELECT a query's columns are named by: its own, or a set operation's leftmost.
-fn naming_select(q: &Query) -> Option<&Select> {
+pub(crate) fn naming_select(q: &Query) -> Option<&Select> {
     let mut body = q.body.as_ref();
     loop {
         match body {
@@ -3518,9 +3522,9 @@ fn literal_texts(e: &Expr) -> Option<Vec<String>> {
 pub(crate) fn string_of(e: &Expr) -> Option<&str> { crate::untyped::quoted(e) }
 
 /// A date part as DuckDB, Snowflake and SQL Server spell it (`'day'`, `dd`, `HOURS`): its name in `date_trunc`, or
-/// None for any other expression (a column holding the part is DuckDB's, not taken). A string that isn't a part is
-/// refused by name, and so are the letters the databases read apart: `m` (DuckDB's minute, SQL Server's month), `y`
-/// (DuckDB's year, SQL Server's day of the year) and `w` (DuckDB's week, SQL Server's weekday).
+/// None for any other expression. A string that isn't a part is refused by name, and so are the letters the databases
+/// read apart: `m` (DuckDB's minute, SQL Server's month), `y` (DuckDB's year, SQL Server's day of the year) and `w`
+/// (DuckDB's week, SQL Server's weekday).
 pub(crate) fn part_word(e: &Expr, call: &str) -> Result<Option<&'static str>> {
     let (w, word) = match e {
         Expr::Identifier(i) if i.quote_style.is_none() => (i.value.to_lowercase(), true),
@@ -3529,24 +3533,10 @@ pub(crate) fn part_word(e: &Expr, call: &str) -> Result<Option<&'static str>> {
             None => return Ok(None),
         },
     };
-    let apart = |means: &str| crate::codes::coded("22023", format!("{call}: '{w}' is {means} in other databases: write the part's name (year, month, week, day, minute, …)"));
-    Ok(Some(match w.as_str() {
-        "m" => return Err(apart("DuckDB's minute and SQL Server's month")),
-        "y" => return Err(apart("DuckDB's year and SQL Server's day of the year")),
-        "w" => return Err(apart("DuckDB's week and SQL Server's weekday")),
-        "year" | "years" | "yr" | "yrs" | "yy" | "yyyy" => "year",
-        "quarter" | "quarters" | "q" | "qq" | "qtr" => "quarter",
-        "month" | "months" | "mon" | "mons" | "mm" => "month",
-        "week" | "weeks" | "wk" | "wks" | "ww" => "week",
-        "day" | "days" | "d" | "dd" | "dayofmonth" => "day",
-        "hour" | "hours" | "h" | "hh" | "hr" | "hrs" => "hour",
-        "minute" | "minutes" | "mi" | "min" | "mins" | "n" => "minute",
-        "second" | "seconds" | "s" | "ss" | "sec" | "secs" => "second",
-        "millisecond" | "milliseconds" | "ms" | "msec" | "msecs" => "millisecond",
-        "microsecond" | "microseconds" | "us" | "usec" | "usecs" | "mcs" => "microsecond",
-        _ if word => return Ok(None),
-        _ => return Err(crate::codes::coded("22023", format!("{call}: '{w}' isn't a date part here: year, quarter, month, week, day, hour, minute, second, millisecond or microsecond"))),
-    }))
+    match pondra_base::date_diff::part_named(&w, call)? {
+        None if !word => Err(pondra_base::date_diff::no_part(&w, call).into()),
+        part => Ok(part),
+    }
 }
 
 /// Whose format codes a `strftime` or `strptime` takes.
@@ -3674,36 +3664,13 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             format!("CASE WHEN {given} THEN named_struct({}) END", fields.join(", "))
         }
         ("date_diff" | "datediff", 3) => {
-            let Some(part) = part_word(a[0], name)? else { return Ok(None) };
+            let part = part_word(a[0], name)?; // (None: a column of parts)
             // (the part a bare word: Snowflake's and SQL Server's DATEDIFF, which count week boundaries, from Monday in
             // Snowflake and from Sunday in SQL Server; DuckDB's `date_diff('week', …)` counts whole weeks)
-            if part == "week" && matches!(a[0], Expr::Identifier(i) if i.quote_style.is_none()) {
+            if part == Some("week") && matches!(a[0], Expr::Identifier(i) if i.quote_style.is_none()) {
                 return Err(crate::codes::coded("22023", format!("{name}(week, a, b) counts Sundays crossed in SQL Server and Mondays in Snowflake, so it isn't guessed: date_diff('week', a, b) counts whole weeks, as DuckDB does, and date_diff('day', date_trunc('week', a), date_trunc('week', b)) / 7 the Mondays crossed")));
             }
-            let (from, to) = (&t[1], &t[2]);
-            let at = |p: &str, x: &Printed| format!("date_part('{p}', {x})");
-            let n = match part {
-                "year" => format!("{} - {}", at("year", to), at("year", from)),
-                "quarter" => format!("({} * 4 + {}) - ({} * 4 + {})", at("year", to), at("quarter", to), at("year", from), at("quarter", from)),
-                "month" => format!("({} * 12 + {}) - ({} * 12 + {})", at("year", to), at("month", to), at("year", from), at("month", from)),
-                _ => {
-                    let scale = match part {
-                        "day" | "week" => " / 86400",
-                        "hour" => " / 3600",
-                        "minute" => " / 60",
-                        "millisecond" => " * 1000",
-                        "microsecond" => " * 1000000",
-                        _ => "",
-                    };
-                    let unit = if part == "week" { "day" } else { part };
-                    let n = format!("round((date_part('epoch', date_trunc('{unit}', {to})) - date_part('epoch', date_trunc('{unit}', {from}))){scale})");
-                    match part {
-                        "week" => format!("trunc({n} / 7)"), // (whole weeks of the days between, as DuckDB counts them)
-                        _ => n,
-                    }
-                }
-            };
-            format!("CAST({n} AS BIGINT)")
+            format!("pondra_date_diff({}, {}, {})", part.map_or_else(|| t[0].to_string(), quote), t[1], t[2])
         }
         ("dateadd" | "date_add" | "timestampadd" | "timeadd", 3) => {
             let Some(part) = part_word(a[0], name)? else { return Ok(None) };
@@ -6254,19 +6221,19 @@ mod tests {
         assert_eq!(named, "CASE WHEN (s) IS NOT NULL THEN named_struct('y', coalesce(regexp_match(s, '((\\d+)-(\\d+))', 'i')[2], CASE WHEN (s) IS NOT NULL THEN '' END), 'm', coalesce(regexp_match(s, '((\\d+)-(\\d+))', 'i')[3], CASE WHEN (s) IS NOT NULL THEN '' END)) END");
         let short = call("regexp_extract(s, '(a)', ['x', 'y'])").unwrap_err().to_string();
         assert!(short.contains("the pattern has 1 groups for 2 names"), "{short}");
-        assert!(call("date_diff('week', a, b)").unwrap().starts_with("CAST(trunc(round((date_part('epoch', date_trunc('day', b))"));
-        assert_eq!(call("date_diff('day', a, b)").unwrap(), "CAST(round((date_part('epoch', date_trunc('day', b)) - date_part('epoch', date_trunc('day', a))) / 86400) AS BIGINT)");
-        assert_eq!(call("DATEDIFF(month, a, b)").unwrap(), "CAST((date_part('year', b) * 12 + date_part('month', b)) - (date_part('year', a) * 12 + date_part('month', a)) AS BIGINT)");
+        assert_eq!(call("date_diff('week', a, b)").unwrap(), "pondra_date_diff('week', a, b)");
+        assert_eq!(call("DATEDIFF(mm, a, b)").unwrap(), "pondra_date_diff('month', a, b)");
+        assert_eq!(call("date_diff('Decades', a, b)").unwrap(), "pondra_date_diff('decade', a, b)");
         assert_eq!(call("DATEADD(week, 2, ts)").unwrap(), "((ts) + CAST(2 AS BIGINT) * 7 * INTERVAL '1 day')");
         assert_eq!(call("date_add(d, INTERVAL 7 DAY)").unwrap(), "((d) + INTERVAL 7 DAY)");
         assert_eq!(call("date_sub(d, INTERVAL '1 month')").unwrap(), "((d) - INTERVAL '1 month')");
         assert_eq!(call("date_add(d, '1 day'::interval)").unwrap(), "((d) + '1 day'::INTERVAL)");
         assert_eq!(call("date_subtract(d, i)").unwrap(), "((d) - (i))");
-        // (Spark's own: its days as an INT, once; a column holding the part is left as written)
+        // (Spark's own: its days as an INT, once; the part may be a column)
         assert_eq!(call("date_add(d, 7)").unwrap(), "date_add(d, CAST(7 AS INT))");
         assert_eq!(call("date_add(d, CAST(7 AS INT))").unwrap(), "date_add(d, CAST(7 AS INT))");
         assert_eq!(call("datediff(b, a)").unwrap(), "datediff(b, a)");
-        assert_eq!(call("date_diff(unit, a, b)").unwrap(), "date_diff(unit, a, b)");
+        assert_eq!(call("date_diff(unit, a, b)").unwrap(), "pondra_date_diff(unit, a, b)");
         let m = call("date_diff('m', a, b)").unwrap_err();
         assert!(crate::codes::of(&m) == "22023" && m.to_string().contains("'m' is DuckDB's minute and SQL Server's month"), "{m:#}");
         assert!(call("DATEDIFF(y, a, b)").unwrap_err().to_string().contains("'y' is DuckDB's year and SQL Server's day of the year"));

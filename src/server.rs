@@ -1,7 +1,8 @@
 //! HTTP API. Every node ingests (`/append`), answers SQL and streams changes (`/watch`); metadata
 //! writes (tables, views, tasks, bulk inserts, tiering) go to the leader (followers forward them).
 use crate::statement::App;
-use crate::writer::{Ack, Sent};
+use crate::follow::WatchParams;
+use crate::writer::{Ack, AppendParams, Sent};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -9,12 +10,10 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use datafusion::arrow::record_batch::RecordBatch;
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json as j, Value};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 pub fn router(app: App) -> Router {
     let leader_only = Router::new()
@@ -501,35 +500,13 @@ async fn create_table(State(app): State<App>, Path(name): Path<String>, headers:
     Ok(Json(crate::writer::define_table(&app, &name, &body, cluster_call(&app, &headers)).await?))
 }
 
-#[derive(Deserialize)]
-struct AppendParams {
-    #[serde(default)]
-    producer: String, // (none: at least once, as a Kafka producer that isn't idempotent)
-    #[serde(default)]
-    seq: u64,
-    prev: Option<u64>, // compare-and-swap on the producer's last seq
-}
-
 /// Body: NDJSON rows, or an Arrow IPC stream (content-type application/vnd.apache.arrow.stream).
 async fn append(State(app): State<App>, Path(name): Path<String>, Query(p): Query<AppendParams>, who: Option<axum::Extension<crate::auth::Principal>>, headers: HeaderMap, body: Body) -> Result<Json<Ack>, E> {
     let arrow = headers.get("content-type").is_some_and(|v| v.as_bytes().starts_with(b"application/vnd.apache.arrow"));
     let size = http_body::Body::size_hint(&body).lower();
     let sent = Sent::read(body.into_data_stream(), size, arrow).await?;
     let who = who.map_or_else(|| crate::auth::Principal::of(crate::auth::Role::None), |w| w.0);
-    // (the audit log's line for the rows, with the words its caller was told: S23)
-    let rows = async { append_rows(&app, &name, p, sent, &who).await.map_err(|E(e)| E(who.scope.told(e))) };
-    crate::writer::audited(&app, &who, "/append", &name, |e: &E| e.told(&who.scope), rows).await
-}
-
-async fn append_rows(app: &App, name: &str, p: AppendParams, sent: Sent, who: &crate::auth::Principal) -> Result<Json<Ack>, E> {
-    app.log()?; // (a read-only node refuses before anything is read)
-    crate::writer::first_seq(&p.producer, p.seq).map_err(E)?;
-    let name = &crate::writer::place(&app.lake, name, &who.scope).await?; // (an agent's `t` is its branch's: step 6 piece 6d-2)
-    let writer = crate::writer::Writer::open_load(app, who.clone(), name).await?; // (the caller's rights first: `writer::may`)
-    let (batch, left_out) = writer.read_sent(sent)?; // (as the table's rows, or the sender's 22P02: `Writer::read_sent`)
-    // (shaped, then the rights its rows ask: a keyed table's replace their keys', UPDATE too; marked _deleted, DELETE: S11)
-    let queued = writer.put_sent(batch, left_out, p.producer, p.seq, p.prev).await?;
-    Ok(Json(queued.ack.await?))
+    Ok(Json(crate::writer::append(&app, &name, p, sent, &who).await.map_err(E)?)) // (the audit log's line and its words: `writer::append`)
 }
 
 #[derive(Deserialize)]
@@ -599,7 +576,7 @@ async fn lookup(State(app): State<App>, who: Option<axum::Extension<crate::auth:
 /// `POST /sql`: statements (SQL, or JSON with `$name` parameters, or that and tables of the
 /// caller's own: `routines::Request`), run in order; the last one's answer. A single query as it
 /// was sent may be answered from `Results`.
-async fn sql(State(app): State<App>, Query(p): Query<crate::statement::SqlParams>, role: axum::Extension<crate::auth::Role>, who: axum::Extension<crate::auth::Principal>, headers: axum::http::HeaderMap, handed: Option<axum::Extension<Arc<crate::answer::Handed>>>, body: Bytes) -> Response {
+async fn sql(State(app): State<App>, Query(p): Query<crate::statement::SqlParams>, role: axum::Extension<crate::auth::Role>, who: axum::Extension<crate::auth::Principal>, headers: axum::http::HeaderMap, handed: Option<axum::Extension<std::sync::Arc<crate::answer::Handed>>>, body: Bytes) -> Response {
     let format = p.format.clone(); // (an answer handed to the door in pieces is sent in this format)
     let trailers = takes_trailers(&headers); // (and ends with trailers that say how it ended, when the client takes them)
     let node = app.lake.node.clone(); // (an answer in pieces is in flight until its last piece is read: `pieces`)
@@ -790,65 +767,16 @@ async fn page(State(app): State<App>, Path(id): Path<String>, Query(q): Query<Ha
     }
 }
 
-#[derive(Deserialize)]
-struct WatchParams {
-    after: Option<u64>, // default: from now on (earlier: a replay, as far back as the log is kept)
-    #[serde(default)]
-    marks: bool, // after each batch of rows, a `{"_after": N}` line: resume with `?after=N`
-    #[serde(default)]
-    changes: bool, // the change feed (`change::feed`): old versions too, and what each row is
-}
-
 /// New rows of a table as NDJSON, pushed the moment they commit (a view's rows included); with
 /// `?changes=true`, its changes: UPDATE's and DELETE's too, with the rows' system columns.
 async fn watch(State(app): State<App>, Path(name): Path<String>, Query(p): Query<WatchParams>, who: Option<axum::Extension<crate::auth::Principal>>, headers: HeaderMap) -> Response {
     let who = who.map(|w| w.0); // (the sign-in's, which every route behind it has: none, nobody asks, and nothing is followed)
-    let may = who.as_ref().map_or_else(|| Err(crate::codes::coded("42501", format!("permission denied: no one signed in to follow {name}"))), |w| crate::follow::may(w, &name));
-    if let Err(e) = may {
-        return (StatusCode::FORBIDDEN, crate::codes::said(&e)).into_response(); // (a user's: the whole rows)
+    let header = headers.get("authorization").and_then(|v| v.to_str().ok()).map(String::from);
+    match crate::follow::watch(&app, &name, p, who, header).await {
+        Ok(lines) => Body::from_stream(lines).into_response(), // (never ends by itself: `Drain::endless`)
+        Err(e) => E(e).into_response(),
     }
-    // (before the stream starts, so a name that isn't there, a view, or a GROUP BY view's partial rows answers its code, not 200)
-    if let Err(e) = crate::follow::watchable(&app.lake, &name).await {
-        return E(e).into_response();
-    }
-    // (as `rights::follow_until` checks the caller again: one of the nodes' own, and its `Authorization`)
-    let (operator, header) = (who.as_ref().is_some_and(|w| w.operator), headers.get("authorization").and_then(|v| v.to_str().ok()).map(String::from));
-    let revoked = crate::follow::until(app.clone(), who, operator, header, &name);
-    let after = p.after.unwrap_or_else(|| app.lake.visible());
-    let kind = if p.changes { crate::follow::Kind::Changes } else { crate::follow::Kind::Rows };
-    let marks = p.marks;
-    let node = app.lake.node.clone(); // (its door closing ends the watch: `Drain::endless`)
-    let lake = app.lake.clone();
-    let took = Arc::new(std::sync::Mutex::new(crate::follow::Held::default())); // (the last step's lines, held for the watches still to take them)
-    let rows = crate::follow::steps(app.lake.clone(), name.clone(), after, kind).then(move |step| {
-        let (lake, name, took) = (lake.clone(), name.clone(), took.clone());
-        async move {
-            let crate::follow::Step { rows, from, to } = step?;
-            // (written once for every watch at this step: `follow::Shared`; a table that moved a column in SQL's order)
-            let write = {
-                let (lake, name) = (lake.clone(), name.clone());
-                move || async move { Ok::<_, anyhow::Error>(bytes::Bytes::from(ndjson(&sql_ordered(&lake, &name, rows).await?)?)) }
-            };
-            let (lines, held) = lake.state::<crate::follow::Watched>()?.0.once(&lake, &name, (from, to, kind), bytes::Bytes::len, write).await?;
-            *took.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = held;
-            Ok::<_, anyhow::Error>(match marks && !lines.is_empty() {
-                true => bytes::Bytes::from([lines.as_ref(), format!("{{\"_after\":{to}}}\n").as_bytes()].concat()),
-                false => lines,
-            })
-        }
-    });
-    let rows = futures::TryStreamExt::map_err(rows, |e| std::io::Error::other(e.to_string())).filter(|c| std::future::ready(!matches!(c, Ok(b) if b.is_empty())));
-    Body::from_stream(node.drain.endless(rows.take_until(revoked))).into_response() // (never ends by itself: `Drain::endless`)
 }
-
-/// A table's rows (`tail`'s, the change feed's) with its columns in SQL's order (`TableMeta::sql_order`), the system
-/// columns where they are; as they are for a table that never moved a column.
-async fn sql_ordered(lake: &crate::statement::Lake, table: &str, batches: Vec<RecordBatch>) -> anyhow::Result<Vec<RecordBatch>> {
-    let Some(meta) = lake.table_meta_if(table).await?.filter(|m| m.moved()) else { return Ok(batches) };
-    batches.iter().map(|b| meta.in_sql_order(b)).collect()
-}
-
-fn ndjson(batches: &[RecordBatch]) -> anyhow::Result<Vec<u8>> { crate::answer::json_lines(batches) }
 
 async fn tier_now(State(app): State<App>) -> Result<Json<Value>, E> {
     Ok(Json(j!({"rows_tiered": app.tier_all(0).await?})))

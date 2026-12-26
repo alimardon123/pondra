@@ -15,14 +15,26 @@ functions with those names are `pondra.sum`, `pondra.len` and the rest, so call 
 The examples on this page use two tables:
 
 ```sql
-CREATE TABLE orders (id BIGINT, user_id BIGINT, item VARCHAR, qty INT, amount DOUBLE, ts TIMESTAMP);
+-- Orders, with the time each was placed
+CREATE TABLE orders (
+  id      BIGINT,
+  user_id BIGINT,
+  item    VARCHAR,
+  qty     INT,
+  amount  DOUBLE,
+  ts      TIMESTAMP
+);
+
 INSERT INTO orders VALUES
   (1, 1, 'tea', 2, 7.0, TIMESTAMP '2026-09-01 10:00:00'),
   (2, 1, 'cake', 1, 4.5, TIMESTAMP '2026-09-01 11:30:00'),
   (3, 2, 'tea', 1, 3.5, TIMESTAMP '2026-09-02 09:15:00'),
   (4, 3, 'coffee', 3, 9.0, TIMESTAMP '2026-09-02 14:45:00'),
   (5, 2, 'cake', 2, 9.0, TIMESTAMP '2026-09-03 08:00:00');
+
+-- The names of the users who order
 CREATE TABLE users (id BIGINT, name VARCHAR);
+
 INSERT INTO users VALUES (1, 'ann'), (2, 'bo'), (4, 'cy');
 ```
 
@@ -30,17 +42,22 @@ INSERT INTO users VALUES (1, 'ann'), (2, 'bo'), (4, 'cy');
 import pondra
 from pondra import col, lit, when
 
+# Connect to the node on this machine
 db = pondra.connect("http://localhost:8080")
 orders = db.table("orders")
 users = db.table("users")
 
-top = (orders
-       .filter(col("amount") > 3)
-       .with_columns((col("amount") * 0.9).alias("net"))
-       .group_by("item")
-       .agg(col("net").sum().alias("total"), pondra.len().alias("n"))
-       .sort("total", descending=True)
-       .limit(2))
+# Top items by net amount, from orders over 3
+top = (
+    orders.filter(col("amount") > 3)
+    .with_columns((col("amount") * 0.9).alias("net"))
+    .group_by("item")
+    .agg(col("net").sum().alias("total"), pondra.len().alias("n"))
+    .sort("total", descending=True)
+    .limit(2)
+)
+
+# The SQL behind it, and the rows
 print(top.sql)
 top.show()
 ```
@@ -90,7 +107,15 @@ item LIKE 't%'")`, `with_columns("qty * amount AS total")`, `agg("sum(amount) AS
 
 ```python
 from pondra.frame import Merge
-print(isinstance(orders, pondra.Frame), isinstance(col("amount"), pondra.Expr), isinstance(orders.group_by("item"), pondra.GroupBy))
+
+# Each kind of object has its own class
+print(
+    isinstance(orders, pondra.Frame),
+    isinstance(col("amount"), pondra.Expr),
+    isinstance(orders.group_by("item"), pondra.GroupBy),
+)
+
+# A merge is a class of its own too
 print(isinstance(db.table("orders").merge(orders, on="id"), Merge))
 ```
 
@@ -111,14 +136,27 @@ True
 | `cast(dtypes)` | change types: `{"qty": "BIGINT"}`. A type is SQL's name, a Python type (`int`, `float`, `str`) or a Polars-style name (`int64`, `float64`, `utf8`) |
 | `sort(by, *more, descending=False, nulls_last=False)` | order the rows; `descending` and `nulls_last` take a list for one flag per key |
 | `limit(n=5)` | the first `n` rows. Also `head` |
+| `tail(n=5)` | the last `n` rows of a sorted frame, in its order |
 | `unique(subset=None)` | distinct rows, or one row per value of the `subset` columns. Which row of each value is kept is not set |
 | `sample(n=None, fraction=None, seed=None)` | `n` random rows, or about `fraction` of them. With a `seed` you get the same rows every time (they are picked by a hash of the seed and each row's values, so rows with identical values are picked together) |
 | `fill_null(value)` | replace nulls in every column of the value's kind: numbers, text, booleans, dates |
 | `drop_nulls(subset=None)` | drop rows with a null in the `subset` columns, or in any column |
 
 ```python
+# Pick and add columns, sorted by id
 print(orders.select("id", "item", double=col("qty") * 2).sort("id").limit(2).rows())
-print(orders.drop("ts", "user_id").rename({"qty": "quantity"}).cast({"quantity": "BIGINT"}).sort("id").head(2).rows())
+
+# Drop and rename columns, and cast one of them
+print(
+    orders.drop("ts", "user_id")
+    .rename({"qty": "quantity"})
+    .cast({"quantity": "BIGINT"})
+    .sort("id")
+    .head(2)
+    .rows()
+)
+
+# Each item once
 print(orders.unique(["item"]).sort("item").select("item").rows())
 ```
 
@@ -134,10 +172,21 @@ sorted.
 Nulls: `fill_null` replaces them, and `drop_nulls` removes the rows that have one.
 
 ```python
-people = db.sql("""SELECT * FROM (VALUES (1, 'ann', CAST(NULL AS DOUBLE)),
-                                  (2, NULL, CAST(3.5 AS DOUBLE))) AS t(id, name, score)""")
+# A small table with nulls, from a SQL VALUES list
+people = db.sql(
+    """
+    SELECT * FROM (VALUES
+      (1, 'ann', CAST(NULL AS DOUBLE)),
+      (2, NULL,  CAST(3.5 AS DOUBLE))
+    ) AS t(id, name, score)
+    """
+)
+
+# Fill the nulls with a value
 print(people.fill_null("?").rows())
 print(people.fill_null(0).rows())
+
+# Drop the rows with nulls, in any column or in one
 print(people.drop_nulls().rows(), people.drop_nulls(subset=["name"]).rows())
 ```
 
@@ -145,6 +194,32 @@ print(people.drop_nulls().rows(), people.drop_nulls(subset=["name"]).rows())
 [{'id': 1, 'name': 'ann', 'score': None}, {'id': 2, 'name': '?', 'score': 3.5}]
 [{'id': 1, 'name': 'ann', 'score': 0.0}, {'id': 2, 'name': None, 'score': 3.5}]
 [] [{'id': 1, 'name': 'ann', 'score': None}]
+```
+
+## Reshaping
+
+| Method | SQL | Meaning |
+|---|---|---|
+| `pivot(on, index=None, values=None, aggregate_function=None, on_columns=None)` | `PIVOT` | a column for each value of `on`, a row for each of `index`. The cells hold `aggregate_function` of `values`: `"sum"`, `"mean"`, `"min"`, `"max"`, `"median"` or `"count"`. `index` is every other column unless given. Without `on_columns` the frame asks for the values `on` has now. A cell with no rows is null, or 0 for a count |
+| `unpivot(on=None, index=None, variable_name="variable", value_name="value")` | `UNPIVOT` | the columns `on` as rows: each one's name and value, beside the `index` columns. Nulls are kept |
+| `explode(*columns)` | `unnest` | a row for each item of a list column. A null list keeps its row with a null, and an empty one drops it |
+| `summarize()` | `SUMMARIZE` | a row for each column: its type, least and greatest value, nulls and more |
+
+```python
+units = orders.pivot("item", index="user_id", values="qty", aggregate_function="sum")
+print(units.sort("user_id").rows())
+
+long = units.unpivot(index="user_id", variable_name="item", value_name="units")
+print(long.drop_nulls().sort("user_id", "item").limit(2).rows())
+
+lists = db.sql("SELECT 1 AS id, ['new', 'gift'] AS tags")
+print(lists.explode("tags").sort("tags").rows())
+```
+
+```text
+[{'user_id': 1, 'cake': 1, 'coffee': None, 'tea': 2}, {'user_id': 2, 'cake': 2, 'coffee': None, 'tea': 1}, {'user_id': 3, 'cake': None, 'coffee': 3, 'tea': None}]
+[{'user_id': 1, 'item': 'cake', 'units': 1}, {'user_id': 1, 'item': 'tea', 'units': 2}]
+[{'id': 1, 'tags': 'gift'}, {'id': 1, 'tags': 'new'}]
 ```
 
 ## Aggregation
@@ -155,13 +230,18 @@ print(people.drop_nulls().rows(), people.drop_nulls(subset=["name"]).rows())
 |---|---|
 | `group_by(...).agg(*aggs, **named)` | one row per key, with the aggregates. A string is SQL: `agg("sum(amount) AS s")` |
 | `group_by(...).len(name="len")` | the number of rows in each group |
+| `rollup(*keys)`, `cube(*keys)` | the groups of each shorter list of the keys down to the total (`rollup`), or of every choice of them (`cube`), for `agg` and `len`. A key not in a group is null |
 | `pondra.len()` | `count(*)`, for `agg` or `select` |
 | `pondra.measure(name)` | a view's measure, worked out at each group's own grain: `agg(pondra.measure("revenue"))` is `MEASURE(revenue)` |
 
 ```python
+# Rows per item
 print(orders.group_by("item").len().sort("item").rows())
+
+# Totals per day, from the timestamps
 per_day = orders.group_by(col("ts").dt.truncate("1d").alias("day")).agg(
-    pondra.sum("amount").alias("total"), "count(*) AS n")
+    pondra.sum("amount").alias("total"), "count(*) AS n"
+)
 per_day.sort("day").show()
 ```
 
@@ -186,9 +266,16 @@ per_day.sort("day").show()
 | `join_asof(other, on=None, left_on=None, right_on=None, by=None, by_left=None, by_right=None, strategy="backward", suffix="_right")` | each row with the right side's nearest earlier (`"backward"`) or later (`"forward"`) row by `on`, within `by`. This is SQL's `ASOF JOIN` |
 
 ```python
+# Join each order to its user's name
 joined = orders.join(users, left_on="user_id", right_on="id", how="left")
 print(joined.sort("id").select("id", "name").rows())
-print(orders.join(users, left_on="user_id", right_on="id", how="anti").select("id").rows())
+
+# Orders with no user in the users table
+print(
+    orders.join(users, left_on="user_id", right_on="id", how="anti")
+    .select("id")
+    .rows()
+)
 ```
 
 ```text
@@ -199,8 +286,11 @@ print(orders.join(users, left_on="user_id", right_on="id", how="anti").select("i
 `join_asof` joins each row to the latest row of the other frame at or before its `on` value:
 
 ```python
+# Two small tables, of quotes and trades
 quotes = db.sql("SELECT * FROM (VALUES (1, 10.0), (5, 11.0)) AS t(ts, bid)")
 trades = db.sql("SELECT * FROM (VALUES (2, 'buy'), (6, 'sell')) AS t(ts, side)")
+
+# Each trade with the quote as of its time
 print(trades.join_asof(quotes, on="ts").rows())
 ```
 
@@ -221,10 +311,17 @@ Two frames with the same columns combine as SQL's set operations do.
 ```python
 tea = orders.filter(col("item") == "tea").select("id")
 many = orders.filter(col("qty") > 1).select("id")
+
+# Union, intersection and difference of two sets
 print(tea.union(many).sort("id").rows())
 print(tea.intersect(many).rows())
 print(tea.except_(many).rows())
-print(orders.sample(n=2, seed=7).sort("id").rows() == orders.sample(n=2, seed=7).sort("id").rows())
+
+# The same seed gives the same sample
+print(
+    orders.sample(n=2, seed=7).sort("id").rows()
+    == orders.sample(n=2, seed=7).sort("id").rows()
+)
 ```
 
 ```text
@@ -254,6 +351,7 @@ Nothing runs until you ask for rows.
 need `pip install pyarrow`.
 
 ```python
+# The row count as one value, and the plan's first line
 print(orders.select(pondra.len().alias("n")).item())
 print(orders.explain().splitlines()[0])
 ```
@@ -267,6 +365,8 @@ TableScan: orders projection=[id, user_id, item, qty, amount, ts]
 
 ```python
 top_rows = orders.sort("id").limit(2)
+
+# Counts, columns and shapes in each library
 print(top_rows.collect().num_rows, top_rows.to_arrow().column_names)
 print(top_rows.to_pandas().shape, top_rows.to_polars().height)
 ```
@@ -281,14 +381,14 @@ print(top_rows.to_pandas().shape, top_rows.to_polars().height)
 | Method | Meaning |
 |---|---|
 | `to_view(name, temporary=False, materialized=False, replace=None, **options)` | save the frame as a view others read by name. `materialized=True` keeps it up to date, and `options` are a materialized view's: `lateness`, `scd` and the rest of [table options](/pondra/sql/table-options/#materialized-views). `temporary=True` keeps it to this connection |
-| `write_table(name, mode="create")` | rows into a table: `create` (`CREATE TABLE … AS`), `append` (`INSERT … SELECT`, a plain insert: into a keyed table a key it holds is refused, `23505`; `db.append` or `MERGE` replaces), `overwrite` (a new table in its place, in one commit: `CREATE OR REPLACE TABLE … AS`, so one that fails leaves the old table) |
+| `write_table(name, mode="create")` | rows into a table: `create` (`CREATE TABLE … AS`), `append` (`INSERT … SELECT`, a plain insert: into a keyed table a key it holds is refused, `23505`; `db.append` or `MERGE` replaces), `overwrite` (a new table in its place, in one commit: `CREATE OR REPLACE TABLE … AS`, so one that fails leaves the old table), `upsert` (`INSERT OR REPLACE`, into a keyed table: a row whose key is there changes it, in the columns the frame has; any other is a new row) |
 | `write_parquet(path, partition_by=None, mode=None)` | Parquet files: a file, or a folder if `path` ends in `/` or `partition_by` names columns |
 | `write_csv(path, separator=None, include_header=True, partition_by=None, mode=None)` | CSV files |
 | `write_json(path, partition_by=None, mode=None)` | JSON lines |
 | `write_delta(target, mode="error")` | a Delta table in a folder |
 | `write_iceberg(target, mode="error")` | an Iceberg table in a folder |
-| `update(set, where=None)` | `UPDATE` the table this frame is (`db.table(name)`) |
-| `delete(where=None)` | `DELETE` from it |
+| `update(set, where=None, returning=None)` | `UPDATE` the table this frame is (`db.table(name)`). A value is SQL text, an expression or a Python value, and `"DEFAULT"` is the column's own. `returning`: the changed rows' columns to answer with (`"*"`, a name or an expression, or a list) |
+| `delete(where=None, returning=None)` | `DELETE` from it; `returning` answers with the rows that went |
 | `merge(source, on, source_alias="s", target_alias="t")` | `MERGE`, built as Delta Lake's builder is |
 
 `sink_parquet`, `sink_csv`, `sink_ndjson` and `write_ndjson` are Polars' names for the file
@@ -302,26 +402,34 @@ builder has these steps, then `run()`:
 
 | Step | Meaning |
 |---|---|
-| `when_matched_update(set=None, predicate=None)` | update matched rows: `{"amount": col("s.amount")}` (`s` is the source, `t` the target) |
+| `when_matched_update(set, predicate=None)` | update matched rows: `{"amount": col("s.amount")}` (`s` is the source, `t` the target). `"DEFAULT"` is the column's own value |
 | `when_matched_update_all(predicate=None)` | update every column the source shares |
 | `when_matched_delete(predicate=None)` | delete matched rows |
 | `when_not_matched_insert(values=None, predicate=None)` | insert unmatched source rows; without `values`, every column the two share. Also `when_not_matched_insert_all` |
+| `when_not_matched_by_source_update(set, predicate=None)` | update target rows the source doesn't have |
 | `when_not_matched_by_source_delete(predicate=None)` | delete target rows the source doesn't have |
+| `when_matched_do_nothing(predicate=None)`, `when_not_matched_do_nothing`, `when_not_matched_by_source_do_nothing` | leave these rows alone. A row takes the first step that fits it, so this goes before the step it makes an exception to |
 | `run()` | run it. Also `execute()` |
 
 ```python
+# A view of the big orders
 big = orders.filter(col("amount") > 5).to_view("big_orders")
 print(big.sort("id").select("id").rows())
 
+# Copy the table, then update and delete in the copy
 print(orders.write_table("orders_copy"))
 copy = db.table("orders_copy")
 print(copy.update({"qty": col("qty") + 1}, where=col("id") == 1))
 print(copy.delete(where=col("id") == 5))
+
+# Merge the changes: update matches, insert new ids
 changes = db.from_arrow([{"id": 1, "amount": 100.0}, {"id": 9, "amount": 1.0}])
-print(copy.merge(changes, on="id")
-          .when_matched_update({"amount": col("s.amount")})
-          .when_not_matched_insert({"id": col("s.id"), "amount": col("s.amount")})
-          .run())
+print(
+    copy.merge(changes, on="id")
+    .when_matched_update({"amount": col("s.amount")})
+    .when_not_matched_insert({"id": col("s.id"), "amount": col("s.amount")})
+    .run()
+)
 print(copy.sort("id").select("id", "qty", "amount").rows())
 ```
 
@@ -338,15 +446,24 @@ A write takes a path, a folder or a name. Files are written on this machine, so 
 connection that `pondra.connect` opened here, which the node's own program owns:
 
 ```python
+# Connect to the folder the files are in
 here = pondra.connect("frame-files")
 menu = here.sql("SELECT * FROM (VALUES (1, 'tea'), (2, 'cake')) AS t(id, item)")
+
+# Write the menu in each format
 menu.write_parquet("menu.parquet")
 menu.write_csv("menu.csv")
 menu.write_json("menu.json")
 menu.write_delta("menu_delta")
 menu.write_iceberg("menu_iceberg")
+
+# Read each format back
 print(here.read_parquet("menu.parquet").rows(), here.read_csv("menu.csv").rows())
-print(here.read_json("menu.json").rows(), len(here.read_delta("menu_delta").rows()), len(here.read_iceberg("menu_iceberg").rows()))
+print(
+    here.read_json("menu.json").rows(),
+    len(here.read_delta("menu_delta").rows()),
+    len(here.read_iceberg("menu_iceberg").rows()),
+)
 here.close()
 ```
 
@@ -359,14 +476,21 @@ The merge's rules each take an optional `predicate`. `when_matched_update_all` u
 and `when_not_matched_by_source_delete` removes target rows the source doesn't have:
 
 ```python
+# A mirror of the orders table
 orders.write_table("mirror_orders")
 mirror = db.table("mirror_orders")
-news = db.from_arrow([{"id": 1, "amount": 50.0}, {"id": 2, "amount": 0.0}, {"id": 7, "amount": 3.0}])
-print(mirror.merge(news, on="id")
-          .when_matched_update_all(predicate=col("s.amount") > 0)
-          .when_matched_delete(predicate=col("s.amount") == 0)
-          .when_not_matched_by_source_delete(predicate=col("t.id") > 4)
-          .run())
+news = db.from_arrow(
+    [{"id": 1, "amount": 50.0}, {"id": 2, "amount": 0.0}, {"id": 7, "amount": 3.0}]
+)
+
+# One merge with three kinds of change
+print(
+    mirror.merge(news, on="id")
+    .when_matched_update_all(predicate=col("s.amount") > 0)
+    .when_matched_delete(predicate=col("s.amount") == 0)
+    .when_not_matched_by_source_delete(predicate=col("t.id") > 4)
+    .run()
+)
 print(mirror.sort("id").select("id", "amount").rows())
 ```
 
@@ -424,9 +548,31 @@ print(orders.select("id", half=col("qty") // 2).sort("id").limit(3).rows())
 | `any()`, `all()` | boolean aggregates |
 
 ```python
-print(orders.filter(col("item").is_in(["tea", "cake"]), col("amount").is_between(4, 8)).select("id").sort("id").rows())
-print(orders.with_columns(size=when(col("qty") > 1).then("big").otherwise("small")).sort("id").select("id", "size").limit(2).rows())
-print(orders.select(pondra.sum("amount").alias("total"), pondra.mean("amount").alias("mean"), pondra.n_unique("item").alias("items")).rows())
+# Rows in a list and a range, by id
+print(
+    orders.filter(col("item").is_in(["tea", "cake"]), col("amount").is_between(4, 8))
+    .select("id")
+    .sort("id")
+    .rows()
+)
+
+# A label per row, from a condition
+print(
+    orders.with_columns(size=when(col("qty") > 1).then("big").otherwise("small"))
+    .sort("id")
+    .select("id", "size")
+    .limit(2)
+    .rows()
+)
+
+# Totals over the whole table
+print(
+    orders.select(
+        pondra.sum("amount").alias("total"),
+        pondra.mean("amount").alias("mean"),
+        pondra.n_unique("item").alias("items"),
+    ).rows()
+)
 ```
 
 ```text
@@ -439,17 +585,33 @@ Math and null tests are methods of an expression. Aggregates such as `median`, `
 for `agg` and `group_by`:
 
 ```python
-nums = db.sql("""SELECT * FROM (VALUES (1, CAST(-2.5 AS DOUBLE), CAST(NULL AS DOUBLE)),
-                  (2, CAST(4.0 AS DOUBLE), CAST(3.0 AS DOUBLE)),
-                  (3, CAST(0.0 AS DOUBLE), CAST(9.0 AS DOUBLE))) AS t(id, x, y)""")
+# A small table of numbers, with one null
+values = """
+SELECT * FROM (VALUES
+  (1, CAST(-2.5 AS DOUBLE), CAST(NULL AS DOUBLE)),
+  (2, CAST(4.0 AS DOUBLE),  CAST(3.0 AS DOUBLE)),
+  (3, CAST(0.0 AS DOUBLE),  CAST(9.0 AS DOUBLE))
+) AS t(id, x, y)
+"""
+
+nums = db.sql(values)
 ```
 
 First, `abs`, `sqrt`, `floor` and `ceil`:
 
 ```python
-nums.select("id", "x", "y",
-            col("x").abs().alias("abs_x"), col("y").sqrt().alias("sqrt_y"),
-            col("x").floor().alias("floor_x"), col("x").ceil().alias("ceil_x")).sort("id").show()
+# Absolute value, square root, floor and ceiling
+roots = nums.select(
+    "id",
+    "x",
+    "y",
+    col("x").abs().alias("abs_x"),
+    col("y").sqrt().alias("sqrt_y"),
+    col("x").floor().alias("floor_x"),
+    col("x").ceil().alias("ceil_x"),
+)
+
+roots.sort("id").show()
 ```
 
 ```text
@@ -465,10 +627,18 @@ nums.select("id", "x", "y",
 Then `round`, `clip` and the null tests:
 
 ```python
-nums.select("id", "x", "y",
-            col("x").round(0).alias("round_x"), col("x").clip(-1.0, 3.0).alias("clip_x"),
-            col("y").is_null().alias("y_null"),
-            col("y").is_not_null().alias("y_set")).sort("id").show()
+# Rounding, clipping and null checks
+rounded = nums.select(
+    "id",
+    "x",
+    "y",
+    col("x").round(0).alias("round_x"),
+    col("x").clip(-1.0, 3.0).alias("clip_x"),
+    col("y").is_null().alias("y_null"),
+    col("y").is_not_null().alias("y_set"),
+)
+
+rounded.sort("id").show()
 ```
 
 ```text
@@ -484,10 +654,18 @@ nums.select("id", "x", "y",
 Then `log`, `fill_nan`, `is_nan` and `coalesce`:
 
 ```python
-nums.select("id", "x", "y",
-            col("y").log().alias("ln_y"), col("y").fill_nan(0.0).alias("y_filled"),
-            col("x").is_nan().alias("x_nan"),
-            pondra.coalesce(col("y"), lit(0.0)).alias("y_or_0")).sort("id").show()
+# Logarithm, NaN handling and a fallback value
+logs = nums.select(
+    "id",
+    "x",
+    "y",
+    col("y").log().alias("ln_y"),
+    col("y").fill_nan(0.0).alias("y_filled"),
+    col("x").is_nan().alias("x_nan"),
+    pondra.coalesce(col("y"), lit(0.0)).alias("y_or_0"),
+)
+
+logs.sort("id").show()
 ```
 
 ```text
@@ -503,8 +681,13 @@ nums.select("id", "x", "y",
 The aggregates `min`, `max`, `median` and `std` take the whole column:
 
 ```python
-nums.select(col("x").min().alias("lo"), col("x").max().alias("hi"),
-            col("x").median().alias("mid"), col("x").std().alias("sd")).show()
+# Smallest, largest, median and spread of x
+nums.select(
+    col("x").min().alias("lo"),
+    col("x").max().alias("hi"),
+    col("x").median().alias("mid"),
+    col("x").std().alias("sd"),
+).show()
 ```
 
 ```text
@@ -518,8 +701,12 @@ nums.select(col("x").min().alias("lo"), col("x").max().alias("hi"),
 Last, `quantile`, `first` and `last`:
 
 ```python
-nums.select(col("x").quantile(0.5).alias("q50"), col("y").first().alias("first_y"),
-            col("y").last().alias("last_y")).show()
+# The middle value, and the first and last of y
+nums.select(
+    col("x").quantile(0.5).alias("q50"),
+    col("y").first().alias("first_y"),
+    col("y").last().alias("last_y"),
+).show()
 ```
 
 ```text
@@ -542,6 +729,7 @@ rows, as SQL's `OVER (PARTITION BY … ORDER BY …)`. These methods are for it:
 | `rank(method="average", descending=False)` | rank by the column's values. `method` is `average`, `min`, `max`, `dense` or `ordinal` |
 
 ```python
+# Previous amount, running total and rank within each item
 window = orders.with_columns(
     prev=col("amount").shift(1).over(order_by="id"),
     running=col("amount").cum_sum().over(order_by="id"),
@@ -579,16 +767,36 @@ window.sort("id").select("id", "prev", "running", "rank").show()
 Text has its own methods under `.str`:
 
 ```python
-words = db.sql("SELECT * FROM (VALUES (1, '  Tea Time  '), (2, 'cake-x')) AS t(id, w)")
-words.select("id",
+# Two texts, one with spaces around it
+words = db.sql(
+    """
+    SELECT * FROM (VALUES
+      (1, '  Tea Time  '),
+      (2, 'cake-x')
+    ) AS t(id, w)
+    """
+)
+
+# Clean, measure and test the text
+cleaned = words.select(
+    "id",
     col("w").str.strip_chars().str.to_lowercase().alias("clean"),
-    col("w").str.len_chars().alias("n_chars"), col("w").str.len_bytes().alias("n_bytes"),
+    col("w").str.len_chars().alias("n_chars"),
+    col("w").str.len_bytes().alias("n_bytes"),
     col("w").str.contains("Tea").alias("has_tea"),
-    col("w").str.starts_with("  T").alias("starts")).show()
-words.select("id",
-    col("w").str.ends_with("x").alias("ends_x"), col("w").str.replace("-", "_").alias("one_dash"),
+    col("w").str.starts_with("  T").alias("starts"),
+)
+
+cleaned.show()
+
+# Test the end, replace and cut the text
+words.select(
+    "id",
+    col("w").str.ends_with("x").alias("ends_x"),
+    col("w").str.replace("-", "_").alias("one_dash"),
     col("w").str.replace_all("e", "E").alias("all_e"),
-    col("w").str.slice(2, 3).alias("part")).show()
+    col("w").str.slice(2, 3).alias("part"),
+).show()
 ```
 
 ```text
@@ -619,6 +827,7 @@ words.select("id",
 
 Dates and times have theirs under `.dt`:
 ```python
+# Upper case item, and the day and hour of each order
 parts = orders.select(
     col("item").str.to_uppercase().alias("upper"),
     col("ts").dt.strftime("%Y-%m-%d").alias("day"),
@@ -638,12 +847,23 @@ parts.limit(3).show()
 ```
 
 ```python
-events = db.sql("SELECT * FROM (VALUES (1, '2026-09-27 10:20:30')) AS t(id, ts_text)").with_columns(
-    col("ts_text").str.to_datetime().alias("ts"), col("ts_text").str.to_date().alias("day"))
+# One event, with its text read as a timestamp and as a date
+events = db.sql(
+    "SELECT * FROM (VALUES (1, '2026-09-27 10:20:30')) AS t(id, ts_text)"
+).with_columns(
+    col("ts_text").str.to_datetime().alias("ts"),
+    col("ts_text").str.to_date().alias("day"),
+)
+
+# Parts of the time
 events.select(
-    col("ts").dt.quarter().alias("q"), col("ts").dt.ordinal_day().alias("doy"),
-    col("ts").dt.weekday().alias("wd"), col("ts").dt.minute().alias("mi"),
-    col("ts").dt.second().alias("s"), col("ts").dt.epoch("s").alias("secs")).show()
+    col("ts").dt.quarter().alias("q"),
+    col("ts").dt.ordinal_day().alias("doy"),
+    col("ts").dt.weekday().alias("wd"),
+    col("ts").dt.minute().alias("mi"),
+    col("ts").dt.second().alias("s"),
+    col("ts").dt.epoch("s").alias("secs"),
+).show()
 ```
 
 ```text
@@ -658,12 +878,31 @@ Dates have `year()` and `month()`, a frame has its `schema` (planned, not run), 
 column. `concat` stacks frames, and `sql_expr` and `concat_str` take SQL text and join text:
 
 ```python
-print(orders.select(col("ts").dt.year().alias("y"), col("ts").dt.month().alias("m")).limit(1).rows())
+# The year and month of the first row
+print(
+    orders.select(
+        col("ts").dt.year().alias("y"),
+        col("ts").dt.month().alias("m"),
+    )
+    .limit(1)
+    .rows()
+)
+
+# A variance, and the column names
 print(orders.select(col("amount").var().alias("v")).rows())
 print(orders.schema.names)
+
+# Stack two row sets, and use SQL expressions
 print(len(pondra.concat([orders.limit(1), orders.limit(2)]).rows()))
-print(orders.select(pondra.sql_expr("qty * 2").alias("twice"), pondra.concat_str([col("item"), lit("!")]).alias("loud"))
-      .sort("twice").limit(1).rows())
+print(
+    orders.select(
+        pondra.sql_expr("qty * 2").alias("twice"),
+        pondra.concat_str([col("item"), lit("!")]).alias("loud"),
+    )
+    .sort("twice")
+    .limit(1)
+    .rows()
+)
 ```
 
 ```text

@@ -23,27 +23,43 @@ CREATE TABLE taps (user VARCHAR, ts TIMESTAMP);
 <Tabs syncKey="lang">
   <TabItem label="SQL">
     ```sql
+    -- Taps per user and minute, with ten seconds for late rows
     CREATE MATERIALIZED VIEW per_minute WITH (lateness = '10 seconds') AS
-      SELECT date_bin(INTERVAL '1 minute', ts) AS minute, user, count(*) AS n
-      FROM taps GROUP BY 1, 2
-      EMIT FINAL;
+    SELECT date_bin(INTERVAL '1 minute', ts) AS minute, user, count(*) AS n
+    FROM taps
+    GROUP BY 1, 2
+    EMIT FINAL;
     ```
   </TabItem>
   <TabItem label="Python">
     ```python
     import pondra
+
+    # Connect to the node on this machine
     db = pondra.connect("http://localhost:8080")
-    db.view("per_minute",
-            "SELECT date_bin(INTERVAL '1 minute', ts) AS minute, user, count(*) AS n FROM taps GROUP BY 1, 2",
-            materialized=True, lateness="10 seconds", emit="final")
+
+    # The same view, by the client's own call
+    db.view(
+        "per_minute",
+        "SELECT date_bin(INTERVAL '1 minute', ts) AS minute, user, count(*) AS n "
+        "FROM taps GROUP BY 1, 2",
+        materialized=True,
+        lateness="10 seconds",
+        emit="final",
+    )
     ```
   </TabItem>
   <TabItem label="JavaScript">
     ```js
     import { connect } from "pondra";
+
+    // Connect to the node on this machine
     const db = connect("http://localhost:8080");
+
+    // The same view, by the client's own call
     await db.view("per_minute",
-      "SELECT date_bin(INTERVAL '1 minute', ts) AS minute, user, count(*) AS n FROM taps GROUP BY 1, 2",
+      "SELECT date_bin(INTERVAL '1 minute', ts) AS minute, user, count(*) AS n " +
+        "FROM taps GROUP BY 1, 2",
       { materialized: true, lateness: "10 seconds", emit: "final" });
     ```
   </TabItem>
@@ -54,9 +70,13 @@ the stream less that lateness, and a minute is over when the watermark passes it
 is out of order by less than `lateness` always counts.
 
 ```sql
+-- Taps over three minutes
 INSERT INTO taps VALUES
-  ('ann', '2026-09-29 10:00:05'), ('ann', '2026-09-29 10:00:35'), ('bob', '2026-09-29 10:00:50'),
-  ('ann', '2026-09-29 10:01:20'), ('bob', '2026-09-29 10:01:40'),
+  ('ann', '2026-09-29 10:00:05'),
+  ('ann', '2026-09-29 10:00:35'),
+  ('bob', '2026-09-29 10:00:50'),
+  ('ann', '2026-09-29 10:01:20'),
+  ('bob', '2026-09-29 10:01:40'),
   ('bob', '2026-09-29 10:02:30');
 ```
 
@@ -82,8 +102,11 @@ The 10:02 minute isn't there yet. The newest row is 10:02:30, so the watermark i
 the minute's end. The view's query run on its own answers it as it is now, open minute and all:
 
 ```sql
+-- The same counts, as a query over the table
 SELECT date_bin(INTERVAL '1 minute', ts) AS minute, user, count(*) AS n
-FROM taps GROUP BY 1, 2 ORDER BY 1, 2;
+FROM taps
+GROUP BY 1, 2
+ORDER BY 1, 2;
 ```
 
 ```text
@@ -112,7 +135,9 @@ sleep 1
 ```
 
 ```sql
-SELECT name, late_rows FROM pondra.flows WHERE name = 'per_minute';
+SELECT name, late_rows
+FROM pondra.flows
+WHERE name = 'per_minute';
 ```
 
 ```text
@@ -135,9 +160,12 @@ The watermark moves with the rows, so the last group of a stream that stops wait
 row. `idle` moves it on with the clock once no newer row has come for that long:
 
 ```sql
+-- Taps per minute, with an idle time of 30 seconds
 CREATE MATERIALIZED VIEW per_minute_now WITH (idle = '30 seconds') AS
-  SELECT date_trunc('minute', ts) AS minute, count(*) AS n FROM taps GROUP BY 1
-  EMIT FINAL;
+SELECT date_trunc('minute', ts) AS minute, count(*) AS n
+FROM taps
+GROUP BY 1
+EMIT FINAL;
 ```
 
 A row that comes for a group kept that way is late.
@@ -151,10 +179,12 @@ minute, and each window adds up the minutes it covers, so the view counts, sums,
 a max (an average is its sum over its count, divided as you read it):
 
 ```sql
+-- Taps per user, in two-minute windows that start every minute
 CREATE MATERIALIZED VIEW two_minutes AS
-  SELECT user, count(*) AS n FROM taps
-  GROUP BY user, HOP(ts, INTERVAL '1 minute', INTERVAL '2 minutes')
-  EMIT FINAL;
+SELECT user, count(*) AS n
+FROM taps
+GROUP BY user, HOP(ts, INTERVAL '1 minute', INTERVAL '2 minutes')
+EMIT FINAL;
 ```
 
 ```bash
@@ -162,7 +192,9 @@ sleep 2
 ```
 
 ```sql
-SELECT window_start, window_end, user, n FROM two_minutes ORDER BY 1, 3;
+SELECT window_start, window_end, user, n
+FROM two_minutes
+ORDER BY 1, 3;
 ```
 
 ```text
@@ -180,10 +212,15 @@ A total over the last five minutes, at any time you read it, is a window frame o
 Each row is counted once, in its minute, and the frame adds five of them up when it is read:
 
 ```sql
+-- Each minute, with the last five minutes of the same user
 SELECT minute, user,
-  sum(n) OVER (PARTITION BY user ORDER BY minute
-               RANGE BETWEEN INTERVAL '4 minutes' PRECEDING AND CURRENT ROW) AS last_five
-FROM per_minute ORDER BY minute, user;
+  sum(n) OVER (
+    PARTITION BY user
+    ORDER BY minute
+    RANGE BETWEEN INTERVAL '4 minutes' PRECEDING AND CURRENT ROW
+  ) AS last_five
+FROM per_minute
+ORDER BY minute, user;
 ```
 
 ```text
@@ -201,14 +238,22 @@ A session is one key's rows with no gap longer than an interval between them. Gr
 last row plus the gap) and keeps each session once, whole, when the watermark passes its end.
 
 ```sql
+-- A table of visits, with the amount of each
 CREATE TABLE visits (user VARCHAR, ts TIMESTAMP, amount BIGINT);
+
+-- Sessions per user, split by 30 seconds with no visit
 CREATE MATERIALIZED VIEW sessions WITH (lateness = '5 seconds') AS
-  SELECT user, count(*) AS n, sum(amount) AS spent FROM visits
-  GROUP BY user, SESSION(ts, INTERVAL '30 seconds')
-  EMIT FINAL;
+SELECT user, count(*) AS n, sum(amount) AS spent
+FROM visits
+GROUP BY user, SESSION(ts, INTERVAL '30 seconds')
+EMIT FINAL;
+
 INSERT INTO visits VALUES
-  ('ann', '2026-09-29 10:00:00', 2), ('ann', '2026-09-29 10:00:10', 2), ('ann', '2026-09-29 10:00:20', 2),
-  ('bob', '2026-09-29 10:00:00', 2), ('bob', '2026-09-29 10:00:25', 2),
+  ('ann', '2026-09-29 10:00:00', 2),
+  ('ann', '2026-09-29 10:00:10', 2),
+  ('ann', '2026-09-29 10:00:20', 2),
+  ('bob', '2026-09-29 10:00:00', 2),
+  ('bob', '2026-09-29 10:00:25', 2),
   ('bob', '2026-09-29 10:02:00', 2),
   ('cy',  '2026-09-29 10:05:00', 2);
 ```
@@ -218,7 +263,9 @@ sleep 2
 ```
 
 ```sql
-SELECT user, n, spent, session_start, session_end FROM sessions ORDER BY user, session_start;
+SELECT user, n, spent, session_start, session_end
+FROM sessions
+ORDER BY user, session_start;
 ```
 
 ```text

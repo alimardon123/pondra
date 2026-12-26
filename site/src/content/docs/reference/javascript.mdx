@@ -16,6 +16,7 @@ See [names](/pondra/reference/names/).
 ```js
 import { connect } from "pondra";
 
+// Connect to the node on this machine
 const db = connect("http://localhost:8080");
 console.log(await db.sql("SELECT 1 AS one"));
 ```
@@ -77,7 +78,11 @@ tables, settings, variables), calls go to it alone; if it goes, the next call fa
 `08006`.
 
 ```js norun
-const db = connect(["http://10.0.0.1:8080", "http://10.0.0.2:8080", "http://10.0.0.3:8080"]);
+const db = connect([
+  "http://10.0.0.1:8080",
+  "http://10.0.0.2:8080",
+  "http://10.0.0.3:8080",
+]);
 ```
 
 Because this program started the node, its SQL may read and write files on this machine
@@ -87,6 +92,7 @@ in the temp folder: one that doesn't start throws `the node didn't start; its lo
 ```js
 import { connect } from "pondra";
 
+// A scratch lake, with a memory limit
 const db = connect("scratch", { memory_gb: 2 });
 console.log(await db.sql("SELECT 1 AS one"));
 await db.close();
@@ -117,9 +123,13 @@ A parameter is a number, a `BigInt`, a string, a boolean, `null`, a `Date`, byte
 import { connect } from "pondra";
 
 const db = connect("http://localhost:8080");
+
+// A date variable, and a top value
 await db.sql("DECLARE $since DATE = DATE '2026-09-01'");
 await db.setVariable("top", 2);
 console.log(await db.vars());
+
+// Both variables in one query
 console.log(await db.sql("SELECT $since + 1 AS next, $top * 10 AS t"));
 ```
 
@@ -132,9 +142,27 @@ console.log(await db.sql("SELECT $since + 1 AS next, $top * 10 AS t"));
 import { connect } from "pondra";
 
 const db = connect("http://localhost:8080");
+
+// A table, with two rows added to it
 await db.sql("CREATE TABLE orders (id BIGINT, item VARCHAR, amount DOUBLE)");
-console.log(await db.append("orders", [{ id: 1, item: "tea", amount: 7.0 }, { id: 2, item: "cake", amount: 4.5 }]));
-console.log(await db.sql("SELECT item, sum(amount) AS total FROM orders WHERE amount > $min GROUP BY item ORDER BY item", { min: 1 }));
+console.log(
+  await db.append("orders", [
+    { id: 1, item: "tea", amount: 7.0 },
+    { id: 2, item: "cake", amount: 4.5 },
+  ]),
+);
+
+// Totals over an amount, with $min set
+console.log(
+  await db.sql(
+    `SELECT item, sum(amount) AS total
+     FROM orders
+     WHERE amount > $min
+     GROUP BY item
+     ORDER BY item`,
+    { min: 1 },
+  ),
+);
 console.log(await db.run("SELECT $x + 1 AS y", { x: 41 }));
 ```
 
@@ -169,12 +197,14 @@ Read a missing key as `null`: `row.x ?? null`. This client doesn't put the nulls
 | `await db.append(table, rows)` | appends an array of objects exactly once: a retry after a lost answer is recognised and not applied twice. A `BigInt` is sent in full; NaN and the infinities are refused. Answers with `{ seg, duplicate, conflict, row, ms, block }`, as the [Python client](/pondra/reference/python/#writing-rows) explains them. A node that is down, or turns the request away before running it, hands the append to the next node, for up to `retrySecs`. Any other refusal, such as `23514` for a CHECK, is thrown at once. Appends started together (`Promise.all`) each have a name of their own while under way (`db.producer`, then `~2`, `~3`…) |
 | `await db.lookup(table, key)` | the current row of one key of a keyed table, or `null` |
 
-Other writes are SQL: `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY`.
+The other writes of rows are SQL: `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY`.
 
 ```js
 import { connect } from "pondra";
 
 const db = connect("http://localhost:8080");
+
+// A table with a key, and rows looked up by it
 await db.sql("CREATE TABLE users (id BIGINT PRIMARY KEY, name VARCHAR)");
 await db.append("users", [{ id: 7, name: "ann" }]);
 console.log(await db.lookup("users", 7), await db.lookup("users", 8));
@@ -183,6 +213,122 @@ console.log(await db.lookup("users", 7), await db.lookup("users", 8));
 ```text
 { id: 7, name: 'ann' } null
 ```
+
+## Statements that manage a lake
+
+Each statement that makes, changes or lists something has a method of its own name, whose options are the statement's own
+words (`if_not_exists`; `ifNotExists` is read too). It writes the SQL and runs it, so the rules, the rights and the errors
+are the same as in [SQL](/pondra/sql/statements/). `await` gives the statement's answer; the `show` methods and
+`describeTable` give frames.
+
+```js
+import { connect } from "pondra";
+
+const db = connect("http://localhost:8080");
+// A schema and a table in it, then one more column
+await db.createSchema("shop", { if_not_exists: true });
+await db.createTable(
+  "shop.visits",
+  { id: "BIGINT", page: "TEXT NOT NULL", secs: "INT" },
+  { primary_key: "id" },
+);
+await db.alterTable("shop.visits", {
+  add_column: { country: "TEXT" },
+  set: { label: "Visits" },
+});
+await db.commentOn("table", "shop.visits", "One row a page seen");
+
+// A role that reads only some of its rows
+await db.createRole("partners", { if_not_exists: true });
+await db.grant("select", {
+  on: "shop.visits",
+  to: "partners",
+  where: "country = 'PT'",
+});
+
+console.log((await db.describeTable("shop.visits")).map((c) => c.column_name));
+```
+
+```text
+[ 'id', 'page', 'secs', 'country' ]
+```
+
+A name is a table's or a schema's as SQL reads one that isn't quoted: a plain word is in lower case. The names of columns,
+users and roles are taken as they are. `where`, and a column's type, are SQL. A value (a password, a key, a comment) is
+quoted for you.
+
+{/* statements:methods */}
+
+| Method | What it does |
+|---|---|
+| `db.createTable(name, columns, { primary_key, if_not_exists, replace, ...options })` | A new, empty table: `columns` maps each name to its SQL type and what follows it. Every other option is one of `WITH`'s: partition_by, order_by, retention, ttl, file_format … `db.createTable("orders", { id: "BIGINT", amount: "DECIMAL(10, 2) NOT NULL" }, { primary_key: "id" })` |
+| `db.cloneTable(name, source, { shallow, if_not_exists })` | A new table `name` that starts as a copy of `source`, with none of its files copied until one of them changes. |
+| `db.alterTable(name, { if_exists, add_column, drop_column, rename_column, alter_type, rename_to, set, reset, set_tags, unset_tag })` | Changes a table. In one call, any of `add_column`, `drop_column`, `rename_column`, `alter_type`, `set` and `reset`; or one of `rename_to`, `set_tags` and `unset_tag`. A tag with no value is null. `db.alterTable("orders", { add_column: { note: "TEXT" }, rename_column: { qty: "quantity" }, set: { retention: "7 days" } })` |
+| `db.dropTable(name, { if_exists, cascade })` | Drops a table; `undropTable` brings it back. `cascade`: the views that read it too. |
+| `db.undropTable(name)` | Brings a dropped table back, with its rows. |
+| `db.truncateTable(name)` | Empties a table. |
+| `db.restoreTable(name, { version, timestamp })` | Puts a table's rows back as they were at a `version` or at a `timestamp`, in one change that can itself be undone. `db.restoreTable("orders", { version: 12 })` |
+| `db.copyInto(table, source, { ...options })` | Loads files into a table, each file once however often it is called: a path, a folder or a pattern, in a bucket too. The options are the reader's (`format`, `header` …); `force` loads files again. `db.copyInto("orders", "s3://shop/in/*.csv", { format: "csv", header: true })` |
+| `db.commentOn(kind, name, comment)` | Says in words what something is; with no comment, takes the words away. `db.commentOn("column", "orders.amount", "In euros, with tax")` |
+| `db.dropView(name, { if_exists, cascade })` | Drops a view (`dropMaterializedView` a materialized one). |
+| `db.alterView(name, { if_exists, rename_to, set, reset, set_tags, unset_tag })` | Changes a view: one of `rename_to`, `set`, `reset`, `set_tags` and `unset_tag`. `db.alterView("sales", { set: { label: "Sales by day" } })` |
+| `db.dropMaterializedView(name, { if_exists, cascade })` | Drops a materialized view and the rows it keeps. |
+| `db.alterMaterializedView(name, { if_exists, suspend, resume, detach, rename_to, set, reset, set_tags, unset_tag })` | Changes a materialized view: one of `suspend`, `resume`, `detach` (a table of its own from now on), `rename_to`, `set`, `reset`, `set_tags` and `unset_tag`. `db.alterMaterializedView("by_day", { set: { lateness: "1 minute" } })` |
+| `db.refreshMaterializedView(name)` | Works a materialized view out now, one with a schedule too. |
+| `db.createSchema(name, { if_not_exists })` | A new schema. |
+| `db.dropSchema(name, { if_exists, cascade })` | Drops a schema; `cascade`: everything in it too. |
+| `db.alterSchema(name, { set, reset, set_tags, unset_tag })` | Changes what is said of a schema: one of `set`, `reset`, `set_tags` and `unset_tag`. `db.alterSchema("sales", { set: { instructions: "Amounts are in euros" } })` |
+| `db.createDatabase(name, { clone, location, if_not_exists })` | A new database; with `clone` it starts as a copy of another (a branch), and no file is copied. `db.createDatabase("dev", { clone: "prod" })` |
+| `db.dropDatabase(name, { if_exists, purge })` | Drops a database. `purge`: its files now too, so nothing brings it back. |
+| `db.attach(source, name, { ...options })` | Another lake, or a Delta, Iceberg or Kafka source, read here as the database `name`. |
+| `db.detach(name, { if_exists })` | Lets go of an attached database; its data stays where it is. |
+| `db.backupDatabase(place, { name, ...options })` | A backup of this database (or of `name`) at a folder or a bucket's address; the next one there copies only what is new. |
+| `db.createUser(name, { password, superuser, if_not_exists })` | A user who signs in with a name and a password. |
+| `db.alterUser(name, { password, superuser })` | A new password for a user, or whether they are a superuser. |
+| `db.dropUser(name, { if_exists })` | Drops a user, with their tokens and grants. |
+| `db.createRole(name, { if_not_exists })` | A role: its members have what it is granted (`grantRole`). |
+| `db.dropRole(name, { if_exists })` | Drops a role and what was granted to it. |
+| `db.grant(privileges, { on, to, columns, where })` | Lets a user or a role do something, on some `columns` only or on the rows where `where` holds. `on` is a table, or says its kind: `schema sales`, `all tables in schema sales`, `share acme`. `to` is a name or a list of them, `public`, or for a share `recipient acme`. `db.grant("select", { on: "orders", to: "ana", where: "region = 'EU'" })` |
+| `db.revoke(privileges, { on, from, columns })` | Takes a grant back. `db.revoke("select", { on: "orders", from: "ana" })` |
+| `db.grantRole(role, { to })` | Makes a user (or a role) a member of a role. `db.grantRole("analyst", { to: "ana" })` |
+| `db.revokeRole(role, { from })` | Takes a user (or a role) out of a role. `db.revokeRole("analyst", { from: "ana" })` |
+| `db.createToken(name, user, { expires_in })` | A token a program signs in with as `user`; the answer's `token` is shown this once. |
+| `db.dropToken(name, user)` | Ends a user's token. |
+| `db.createSecret(name, type, { replace, persistent, if_not_exists, ...options })` | The keys to a bucket or a service, kept sealed. `db.createSecret("shop", "s3", { key_id: "…", secret: "…", region: "eu-west-1", scope: "s3://shop" })` |
+| `db.dropSecret(name, { if_exists })` | Drops a secret. |
+| `db.createConnection(name, type, { replace, ...options })` | A place outside the lake, by a name. `db.createConnection("incoming", "s3", { url: "s3://shop/in" })` |
+| `db.dropConnection(name, { if_exists })` | Drops a connection. |
+| `db.createShare(name, { comment })` | A share: tables that people outside the lake may read, over Delta Sharing. |
+| `db.alterShare(name, { add_table, remove_table })` | Puts a table in a share, or takes one out. |
+| `db.dropShare(name, { if_exists })` | Drops a share; its tables stay. |
+| `db.createRecipient(name, { comment, expires_in, if_not_exists })` | Someone outside who may read shares; the answer's `profile` is what they connect with, shown this once. `grant` gives them a share. |
+| `db.dropRecipient(name, { if_exists })` | Drops a recipient, whose token ends. |
+| `db.dropFunction(name, { if_exists, cascade })` | Drops a function. |
+| `db.dropProcedure(name, { if_exists })` | Drops a procedure. |
+| `db.alterTask(name, { suspend, resume, set })` | Changes a task: one of `suspend`, `resume` and `set`. `db.alterTask("nightly", { suspend: true })` |
+| `db.dropTask(name, { if_exists })` | Drops a task. |
+| `db.checkpoint()` | Writes every table's newest rows into Parquet now, as the lake does by itself in time. |
+| `db.analyze(name)` | Counts what a table (or every table) holds, for the planner. |
+| `db.showTables()` | A frame of the current schema's tables. |
+| `db.showViews()` | A frame of the views. |
+| `db.showMaterializedViews()` | A frame of the materialized views. |
+| `db.showSchemas()` | A frame of the schemas. |
+| `db.showDatabases()` | A frame of the databases: this one and those attached. |
+| `db.showFunctions()` | A frame of the functions, the built-in ones too. |
+| `db.showProcedures()` | A frame of the procedures. |
+| `db.showTasks()` | A frame of the tasks. |
+| `db.showUsers()` | A frame of the users. |
+| `db.showRoles()` | A frame of the roles. |
+| `db.showGrants()` | A frame of the grants. |
+| `db.showSecrets()` | A frame of the secrets, never their keys. |
+| `db.showConnections()` | A frame of the connections. |
+| `db.showShares()` | A frame of the shares. |
+| `db.describeTable(name)` | A frame of a table's columns: their names, types, keys and defaults. |
+| `db.showCreateTable(name)` | A frame of the SQL that makes a table again, with its comments and options. |
+
+{/* /statements:methods */}
+
+Statements that aren't here are SQL: `await db.sql("…")` runs any of them.
 
 ## Frames
 
@@ -196,10 +342,10 @@ Python and in JavaScript sends the same SQL text.
 |---|---|
 | `db.table(name)`, `db.sql(query)` | a table or a view, or a query, as a frame |
 | `db.readParquet(source, options)`, `db.readCsv`, `db.readJson`, `db.readNdjson`, `db.readDelta`, `db.readIceberg` | files as a frame, read where the node runs each time the frame runs: a path, a URL (`s3://`, `gs://`, `az://`, `https://`), a folder, a glob or a list of them. Options take Polars' names (`hasHeader`, `separator`, `hivePartitioning`, `snapshotId`) or SQL's `read_*` ones (`header`, `delim`) |
-| `await db.writeTable(name, data, { mode = "create" })` | rows into a table: a frame, a query's SQL text, or an array of row objects. `mode`: `"create"` (an error if the table is there), `"append"` (each column goes into the table's of its name, in any order) or `"overwrite"`. An array's values make the new table's columns, and its rows are appended exactly once |
+| `await db.writeTable(name, data, { mode = "create" })` | rows into a table: a frame, a query's SQL text, or an array of row objects. `mode`: `"create"` (an error if the table is there), `"append"` (each column goes into the table's of its name, in any order), `"overwrite"` or `"upsert"` (into a keyed table: a row whose key is there changes it, in the columns the data has). An array's values make the new table's columns, and its rows are appended exactly once |
 
 A frame's steps (`filter`, `select`, `withColumns`, `groupBy(…).agg(…)`, `join`, `sort`, `limit`,
-`unique`, …) and its sinks (`writeTable`, `writeParquet`, `toView`, `show`, `item`, `toArrow`) are
+`unique`, `pivot`, `unpivot`, `explode`, `rollup`, …) and its sinks (`writeTable`, `writeParquet`, `toView`, `show`, `item`, `toArrow`) are
 those of the [Python frames](/pondra/reference/frames/), named as nodejs-polars names them. `col`,
 `lit`, `when`, `sum`, `count` and the other expressions are imported from `pondra`.
 
@@ -207,12 +353,22 @@ those of the [Python frames](/pondra/reference/frames/), named as nodejs-polars 
 import { connect, col } from "pondra";
 
 const db = connect("http://localhost:8080");
-const totals = db.table("orders").groupBy("item").agg(col("amount").sum().alias("total")).sort("item");
+
+// Totals per item, sorted by item
+const totals = db
+  .table("orders")
+  .groupBy("item")
+  .agg(col("amount").sum().alias("total"))
+  .sort("item");
 console.log(await totals);
 console.log(await db.table("orders").filter(col("amount").gt(5)).select("item"));
+
+// Save two tables, then join them
 await db.writeTable("totals", totals);
 await db.writeTable("notes", [{ id: 1, text: "first" }]);
-console.log(await db.sql("SELECT count(*) AS n FROM totals JOIN notes ON true").item());
+console.log(
+  await db.sql("SELECT count(*) AS n FROM totals JOIN notes ON true").item(),
+);
 ```
 
 ```text
@@ -234,11 +390,16 @@ import { connect } from "pondra";
 
 const db = connect("http://localhost:8080");
 await db.sql("CREATE TABLE ledger (id BIGINT, amount DOUBLE)");
+
+// A transaction sees its own writes
 const total = await db.transaction(async (tx) => {
   await tx.sql("INSERT INTO ledger VALUES (1, 5.0), (2, 2.5)");
-  return (await tx.sql("SELECT sum(amount) AS total FROM ledger"))[0].total; // its own writes
+  // Its own writes are seen inside it
+  return (await tx.sql("SELECT sum(amount) AS total FROM ledger"))[0].total;
 });
 console.log(total);
+
+// A transaction that throws is rolled back
 try {
   await db.transaction(async (tx) => {
     await tx.sql("INSERT INTO ledger VALUES (3, 9.0)");
@@ -260,8 +421,8 @@ the check failed
 
 | Method | Returns |
 |---|---|
-| `await db.call(name, ...args)` | `CALL name(…)`: its rows or outcome. What the procedure printed is in `db.notices`, and goes to `onNotice` |
-| `await db.start(name, ...args)` | starts the procedure on the node without waiting, and answers the run's id. Its row in `pondra.runs` says how it went |
+| `await db.call(name, ...args)` | `CALL name(…)`: its rows or outcome. A last plain object is arguments by name: `await db.call("report", { day: "2026-09-27" })`. What the procedure printed is in `db.notices`, and goes to `onNotice` |
+| `await db.start(name, ...args)` | starts the procedure on the node without waiting (its arguments as `call` takes them), and answers the run's id. Its row in `pondra.runs` says how it went |
 | `await db.callProcedure(name, ...args)` | the name `call` had up to 0.22: the same method |
 | `await db.task(name, sql, { schedule, after, when, retries, retryDelay, timeout, onFailure })` | [`CREATE TASK`](/pondra/sql/statements/#functions-procedures-and-tasks): `sql` run on a `schedule`, or `after` other tasks |
 | `await db.executeTask(name, values)` | `EXECUTE TASK`: its graph runs now, with these values for its tasks' `$name`s; answers with the run's id |
@@ -270,17 +431,30 @@ the check failed
 | `await db.createProcedure(name, { params, language, body, file, entry, packages, timeout, replace })` | `CREATE PROCEDURE`, with the options of `createFunction`. A SQL body names its parameters with `$` (`$n`), as a `CALL` binds them |
 | `await db.routines()` | this lake's functions and procedures, as an object keyed by name: each one's kind, parameters, language and body |
 
-The arguments are passed by position. A function is called from SQL.
+The arguments go by position, or by name in a last plain object. A struct goes by its parameter's name, inside that object.
+A function is called from SQL.
 
 ```js
 import { connect } from "pondra";
 
 const db = connect("http://localhost:8080");
-await db.sql("CREATE PROCEDURE report(day VARCHAR) LANGUAGE sql AS $$ SELECT count(*) AS n, $day AS day FROM orders; $$");
+
+// A SQL procedure that counts the orders for a day
+await db.sql(`
+  CREATE PROCEDURE report(day VARCHAR) LANGUAGE sql AS $$
+    SELECT count(*) AS n, $day AS day FROM orders;
+  $$
+`);
+
+// Call it now, then start it and wait for it
 console.log(await db.call("report", "2026-09-27"));
 const run = await db.start("report", "2026-09-28");
 await db.wait(run);
-console.log(await db.sql(`SELECT routine, status FROM pondra.runs WHERE id = '${run}'`));
+
+// Its status, from the runs table
+console.log(
+  await db.sql(`SELECT routine, status FROM pondra.runs WHERE id = '${run}'`),
+);
 ```
 
 ```text
@@ -295,9 +469,22 @@ JavaScript sends its code as text or as a file, through `createFunction` and `cr
 import { connect } from "pondra";
 
 const db = connect("http://localhost:8080");
-await db.createFunction("twice", { params: { x: "INT" }, returns: "INT", language: "sql", body: "SELECT x * 2" });
+
+// A SQL function that doubles, and a procedure that adds a row
+await db.createFunction("twice", {
+  params: { x: "INT" },
+  returns: "INT",
+  language: "sql",
+  body: "SELECT x * 2",
+});
 await db.sql("CREATE TABLE doubled (a INT)");
-await db.createProcedure("add_row", { params: { n: "INT" }, language: "sql", body: "INSERT INTO doubled VALUES ($n)" });
+await db.createProcedure("add_row", {
+  params: { n: "INT" },
+  language: "sql",
+  body: "INSERT INTO doubled VALUES ($n)",
+});
+
+// Call the procedure, then use the function
 await db.call("add_row", 21);
 console.log(await db.sql("SELECT twice(a) AS v FROM doubled"));
 console.log(Object.keys(await db.routines()).includes("twice"));
@@ -326,8 +513,11 @@ reads it as a frame.
 import { connect } from "pondra";
 
 const db = connect("http://localhost:8080");
+
+// A view, and a materialized view of totals
 console.log(await db.view("big_orders", "SELECT * FROM orders WHERE amount > 5"));
-console.log(await db.view("spend", "SELECT item, sum(amount) AS total FROM orders GROUP BY item", { materialized: true }));
+const spend = "SELECT item, sum(amount) AS total FROM orders GROUP BY item";
+console.log(await db.view("spend", spend, { materialized: true }));
 ```
 
 ```text
@@ -357,10 +547,14 @@ Both run until you leave the loop: a `break` ends the stream on the node.
 import { connect } from "pondra";
 
 const db = connect("http://localhost:8080");
+
+// Stop after the first change, to show it
 for await (const row of db.watch("orders", { after: 0 })) {
   console.log(row);
   break;
 }
+
+// Stop after the first live result
 for await (const rows of db.live("SELECT count(*) AS n FROM orders")) {
   console.log(rows);
   break;
@@ -393,12 +587,18 @@ The members are read from the connection. `request` is for a path the methods do
 import { connect } from "pondra";
 
 const db = connect("http://localhost:8080");
+
+// The node's URLs, producer and session
 console.log(db.urls.length, db.producer.startsWith("js-"));
 console.log(db.session !== "", db.notices, db.seq, db.held);
+
+// Set a variable, read it, and reset it
 await db.setVariable("top", 2);
 console.log(await db.getVariable("top"), await db.getVariable("nope"));
 await db.resetVariable("top");
 console.log(await db.getVariable("top"));
+
+// A raw request to the HTTP API
 const stats = await db.request("GET", "/stats");
 console.log(stats.status);
 await db.close();
@@ -422,7 +622,9 @@ when the plan refuses something. `test: true` runs `tests/` after.
 
 ```js norun
 const plan = await db.plan("sales", { env: "dev" });
-console.log(plan.plan.steps);                   // what an apply would do
+console.log(plan.plan.steps); // what an apply would do
+
+// Apply them as a test run
 const done = await db.apply("sales", { env: "dev", test: true });
 console.log(done.ok, done.tests);
 ```
@@ -437,6 +639,8 @@ node once no other connection to it is open; a node beside this process gets 15 
 import { connect } from "pondra";
 
 const db = connect("http://localhost:8080");
+
+// A temporary table of the big orders
 await db.sql("CREATE TEMP TABLE picked AS SELECT * FROM orders WHERE amount > 5");
 console.log(await db.sql("SELECT count(*) AS n FROM picked"));
 await db.close();

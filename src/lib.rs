@@ -209,6 +209,7 @@ mod unnest_rows; // (a volatile item beside an unnest drawn for each row it make
 mod set_all;
 mod checked;
 mod decimal_sums;
+mod bound; // (a statement's parameters put into its plan)
 mod undecided; // (an AND's and an OR's parts, each worked out on the rows the others leave)
 mod optimize;
 mod or_ranges;
@@ -235,6 +236,7 @@ mod zones;
 mod similar_to;
 mod pg_regex; // (Postgres's regex escapes the regex crate refuses, as its patterns and SIMILAR TO's)
 mod held;
+mod keys_once; // (the side of a semi join hands each key on about once)
 mod keys_below;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (as `narrow`: the scan it asks is the lake's)
 mod kept_keys;
@@ -356,7 +358,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod json_rows;
 #[cfg(feature = "lake")] mod keep_parquet;
 #[cfg(feature = "lake")] use pondra_catalog::lake_scan;
-#[cfg(feature = "doors")] mod live;
+#[cfg(feature = "lake")] mod live;
 #[cfg(feature = "lake")] use pondra_catalog::lake_lock;
 #[cfg(feature = "lake")] mod locks;
 #[cfg(feature = "lake")] mod advisory;
@@ -456,7 +458,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] use pondra_catalog::naming; // (what a lake and its objects may be called)
 #[cfg(feature = "lake")] use pondra_catalog::pins;
 #[cfg(feature = "doors")] use pondra_base::store_wire; // (served.rs's wire names: the store moved to catalog, which takes it itself)
-#[cfg(feature = "doors")] use pondra_catalog::sent;
+#[cfg(feature = "lake")] use pondra_catalog::sent;
 #[cfg(feature = "doors")] mod sync;
 #[cfg(feature = "lake")] use pondra_catalog::row_stamps;
 #[cfg(feature = "lake")] mod sys;

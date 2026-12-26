@@ -5,21 +5,48 @@ description: Run SQL inside a web page with no server, on files people drop, tab
 
 import { Aside } from '@astrojs/starlight/components';
 
-You write the same SQL as everywhere else, and send it from JavaScript, the language of web pages. The
-`pondra` command line stays on your machine: it can't reach into a browser tab.
+Pondra's engine also runs inside a web page, compiled to WebAssembly, with no server. You use it from JavaScript, with
+the same code as in Node. The `pondra` command line stays on your machine: it can't reach into a browser tab.
 
-A page is Pondra's engine built for WebAssembly. It runs in a browser tab, or in Node, on one thread, with no
-server. It takes the requests a node takes and gives the answers a node gives: `POST /sql`, files under
-`/files/`, and `GET /objects`. SQL means the same on a page as on a node. What a page can't do, it refuses by name
-with the node's SQLSTATE.
+```bash norun
+npm install pondra
+```
 
-## Get the module
+```js norun
+import { connect, col } from "pondra";
 
-The module is two files, `pondra_web.js` and `pondra_web_bg.wasm`. Each release carries them in
+const db = connect(); // a lake in this page's memory
+await db.sql("CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(10))");
+await db.sql("INSERT INTO t VALUES (1, 'tea'), (2, 'cake')");
+console.log(await db.sql("SELECT * FROM t ORDER BY id").rows());
+console.log(await db.table("t").filter(col("id").gt(1)).rows());
+```
+
+`connect("shop")` keeps the lake in this browser under that name, so a reload finds it again. SQL means the same as on a
+node, and so do [JavaScript's methods](/pondra/reference/javascript/). Not in a page yet: `append`, `lookup`, `watch`,
+`live` and `writeTable` of an array of rows. Use `INSERT` there.
+
+- **The engine downloads once**, about 19 MB, on the first `connect()`.
+- **With Vite or webpack** there is nothing to set up. With esbuild, copy `node_modules/pondra/pondra_web_bg.wasm.gz`
+  beside the bundle.
+- **With no build step**, import it from npm's public mirror:
+  `import { connect } from "https://cdn.jsdelivr.net/npm/pondra/index.js"`.
+- **A page holds one lake at a time.** Close it with `await db.close()` before you open another.
+- **For a lake in a bucket**, connect to its node: `connect("https://pondra.example.com")`.
+
+The rest of this page is about `Page`, the engine's own interface that `connect()` uses. You need it to join a node's
+lake, to give the engine files, or to run it without the JavaScript client. A page takes the requests a node takes and
+gives the answers a node gives: `POST /sql`, files under `/files/`, and `GET /objects`. What it can't do, it refuses by
+name with the node's SQLSTATE.
+
+## The engine alone
+
+The engine is two files, `pondra_web.js` and `pondra_web_bg.wasm`. Each release carries them in
 `pondra-web.tar.gz`:
 
 ```bash norun
-curl -LO https://github.com/alimardon123/pondra/releases/latest/download/pondra-web.tar.gz
+curl -LO \
+  https://github.com/alimardon123/pondra/releases/latest/download/pondra-web.tar.gz
 tar xzf pondra-web.tar.gz
 ```
 
@@ -36,16 +63,21 @@ hand one to a server:
 import init, { Page } from './pondra_web.js';
 
 await init(); // loads the engine, pondra_web_bg.wasm, from beside the module
-const page = new Page(); // an empty lake in this tab
+
+// An empty lake in this tab
+const page = new Page();
 
 // Sends SQL to the engine and gives its answer back: all you need from here on.
 async function sql(text, format = 'csv') {
   const answer = await page.request('POST', `/sql?format=${format}`, {}, text);
   const body = new TextDecoder().decode(answer.body);
-  if (answer.status !== 200) throw new Error(`${answer.headers['x-pondra-sqlstate']}: ${body}`);
+  if (answer.status !== 200) {
+    throw new Error(`${answer.headers['x-pondra-sqlstate']}: ${body}`);
+  }
   return body;
 }
 
+// A table, two rows added, and the rows read back
 await sql('CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(10))');
 await sql("INSERT INTO t VALUES (1, 'tea'), (2, 'cake')");
 console.log(await sql('SELECT * FROM t ORDER BY id'));
@@ -56,6 +88,18 @@ is text, bytes (a `Uint8Array` or an `ArrayBuffer`) or nothing. The answer is `{
 `body` as a `Uint8Array`. `format=` is a node's: `json` (the default), `csv`, `ndjson` or `arrow`, among others
 ([HTTP API](/pondra/reference/http/)). An error answer carries its SQLSTATE in `x-pondra-sqlstate` and its words
 in the body.
+
+A page also takes rows without SQL (`POST /append/{table}`), gives one row by its key (`GET /lookup/{table}/{key}`),
+and tells what changes: a table's new rows as they are committed (`GET /watch/{table}`), and a query's answer each
+time it changes (`/live`). The last two go on until you cancel them or close the page, so their `body` is a
+`ReadableStream` of JSON lines. These four read and write the page's own tables, never those of its node.
+
+```js norun
+const live = await page.request('GET', `/live?sql=${encodeURIComponent('SELECT count(*) AS n FROM t')}`);
+for await (const text of live.body.pipeThrough(new TextDecoderStream())) {
+  console.log(text); // {"at":3,"rows":[{"n":2}]}, and another line after each change
+}
+```
 
 Tables are made, written and dropped as on a node. `PRIMARY KEY`, `UNIQUE`, `CHECK` and `VARCHAR(n)` refuse
 the rows a node refuses, with the same codes (`23505`, `23514`, `22001`). A row narrower than its table, and a
@@ -76,11 +120,16 @@ is kept. A view that runs whole (a median, a top N) catches up a moment after th
 kept page keeps its materialized views, and keeps them from the change after a reload.
 
 ```js norun
+// A table, and a materialized view of its totals per region
 await sql('CREATE TABLE sales (region VARCHAR, amount BIGINT)');
 await sql(`CREATE MATERIALIZED VIEW by_region AS
   SELECT region, count(*) AS n, sum(amount) AS total FROM sales GROUP BY region`);
+
+// Three sales in, then the view read
 await sql("INSERT INTO sales VALUES ('eu', 10), ('us', 5), ('eu', 7)");
-console.log(await sql('SELECT * FROM by_region ORDER BY region')); // eu: 2 orders, 17; us: 1, 5
+
+// Rows per region: eu has 2 orders, 17; us has 1, 5
+console.log(await sql('SELECT * FROM by_region ORDER BY region'));
 ```
 
 Enum types are made as on a node, `CREATE TYPE mood AS ENUM ('sad', 'ok')`, and so is a column's own
@@ -107,6 +156,7 @@ letters, digits, `-` or `_`.
 A file put under `/files/` is read by its name, as on a node. It can be CSV, Parquet, JSON or Arrow:
 
 ```js norun
+// Upload the chosen file, then count its rows
 const input = document.querySelector('input[type=file]');
 input.onchange = async () => {
   const file = input.files[0];
@@ -127,6 +177,7 @@ bytes, and its views.
 site's private file system in the browser (OPFS), so a reload finds them again:
 
 ```js norun
+// Open the kept folder, and warn about the files left out
 const page = await Page.kept('pondra'); // (the folder: 'pondra' when none is given)
 for (const { file, why } of page.unread()) console.warn(`left out ${file}: ${why}`);
 ```
@@ -146,8 +197,14 @@ page reads them with `read_delta`, at their latest version or at any earlier one
 filter's ranges need:
 
 ```sql norun
-SELECT * FROM read_delta('https://data.example.com/lake/orders') WHERE id = 7;
-SELECT count(*) FROM read_delta('https://data.example.com/lake/orders', version => 3);
+-- A row of a Delta table, read over HTTPS
+SELECT *
+FROM read_delta('https://data.example.com/lake/orders')
+WHERE id = 7;
+
+-- Its count at version 3
+SELECT count(*)
+FROM read_delta('https://data.example.com/lake/orders', version => 3);
 ```
 
 A single file reads by its URL, as in `FROM 'https://data.example.com/orders.parquet'`. The web server must allow
@@ -159,9 +216,16 @@ the page's origin (CORS). A read from the end of a file also needs it to expose 
 Given a node, a page answers the tables it has and asks the node for the rest:
 
 ```js norun
+// Open a page that reaches a node, with its token
 const page = new Page({ node: 'https://pondra.example.com', token });
-await sql(`SELECT o.id, sum(s.amount) AS total
-           FROM orders o JOIN sales s ON s.id = o.id GROUP BY o.id`);
+
+// Join the page's table with the node's table
+await sql(`
+  SELECT o.id, sum(s.amount) AS total
+  FROM orders o
+  JOIN sales s ON s.id = o.id
+  GROUP BY o.id
+`);
 ```
 
 Here `orders` is the page's own table and `sales` is the node's. The page sends the rows of its tables with the
@@ -179,12 +243,16 @@ before sending anything. `CREATE TABLE copy AS SELECT * FROM sales` makes a page
 write to the node:
 
 ```js norun
+// Log in for a session token, and open the page with it
 const login = await fetch('https://pondra.example.com/login', {
   method: 'POST',
   body: JSON.stringify({ user: 'ana', password }),
 });
 const { token: session } = await login.json(); // (a ps_ session)
+
 const page = await Page.join('https://pondra.example.com', session);
+
+// Count the orders per region
 console.log(await sql('SELECT region, count(*) FROM orders GROUP BY region'));
 ```
 
