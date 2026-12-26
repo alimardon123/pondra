@@ -33,6 +33,8 @@ pub(crate) struct Section {
     pub(crate) pondra: Option<String>, // the Pondra versions the project needs: `>=0.95, <1.0` (`in_range`)
     #[serde(default)]
     pub(crate) release: Option<Vec<String>>, // the stages in order: each takes only what the stage before it passed (`released`, ADR-136)
+    #[serde(default)]
+    pub(crate) schemas: Option<Vec<String>>, // the only schemas its applies and tasks may change (`protect::Fence`, ADR-163)
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -98,6 +100,14 @@ pub(crate) fn read(text: &str) -> Result<Toml> {
     }
     if let Some(path) = &toml.project.release {
         release_path(&toml, path)?;
+    }
+    if let Some(schemas) = &toml.project.schemas {
+        if schemas.is_empty() {
+            return refuse("[project] schemas is empty: name the schemas this project may change, or leave the key out".into());
+        }
+        if let Some(s) = schemas.iter().find(|s| !crate::text::plain(s)) {
+            return refuse(format!("[project] schemas: {s:?} is no plain schema name (small letters, digits and _)"));
+        }
     }
     if let Some(range) = &toml.project.pondra {
         let version = env!("CARGO_PKG_VERSION");
