@@ -211,6 +211,7 @@ measure_views engine
 finish engine
 few_groups engine
 places engine
+texts engine
 sets_once engine
 nans engine
 few engine
@@ -303,6 +304,7 @@ true_orders engine
 whole_groups engine
 whole_windows engine
 whole_rows engine
+whole_table engine
 numbers_in_turn engine
 numbers_in_order engine
 slices engine

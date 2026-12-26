@@ -207,6 +207,7 @@ mod true_keys;
 mod whole_groups; // (a GROUP BY's plain keys beside ROLLUP and its like, a set of their own before DataFusion plans it)
 mod whole_windows; // (each window call's whole window, written out before DataFusion plans it)
 mod whole_rows; // (a FROM item's name as its row, where the planner refuses it: Postgres's; `planned_in`)
+mod whole_table; // (`TABLE t`, a query of all a table's rows: `SELECT * FROM t` before a parse)
 mod unnest_rows; // (a volatile item beside an unnest drawn for each row it makes, as Postgres draws it: `optimize::analyzer_rules_with`)
 #[cfg(feature = "lake")] mod numbers_in_turn;
 #[cfg(feature = "lake")] mod numbers_in_order;
@@ -223,6 +224,7 @@ mod in_turn;
 mod unread;
 mod few_groups;
 mod places; // (a row's group by where its keys' values lie)
+mod texts; // (a key column's texts as words of 128 bits)
 mod sets_once; // (a ROLLUP's few groups found once, by all its keys)
 mod range_join; // (a join by a comparison: the rows a row meets are looked up, not compared one by one)
 mod packed_sort; // (a sort whose keys are packed into one number a row)
