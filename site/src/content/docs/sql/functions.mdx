@@ -427,12 +427,14 @@ id  user_json         amount_json  name_json
 ### Making JSON
 
 These make JSON from values, and answer what Postgres answers. A document in a column (`JSON` or
-`JSONB`) goes into the result as the document, not as a string.
+`JSONB`) goes into the result as the document, not as a string, and so does one inside a list, a
+struct or a map: `to_json(array_agg(doc))`.
 
 | Function | Answers |
 |---|---|
 | `to_json(x)`, `to_jsonb(x)` | the value as JSON: a number, a string, a date, a list, or a document |
 | `row_to_json(t)` | a row as an object, one key per column |
+| `array_to_json(l)` | a list as an array |
 | `json_build_object('k', v, …)`, `jsonb_build_object(…)` | an object from key and value pairs |
 | `json_build_array(v, …)`, `jsonb_build_array(…)` | an array of the values |
 | `json_agg(x)`, `jsonb_agg(x)` | an array of the rows. Takes `ORDER BY`, `FILTER`, `DISTINCT`, `GROUP BY` and `OVER` |
