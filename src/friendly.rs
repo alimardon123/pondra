@@ -2021,15 +2021,22 @@ impl VisitorMut for Friendly {
             SelectItem::UnnamedExpr(e) => Some(e.to_string()),
             _ => None,
         }).collect());
-        let needed = renames(s) || has_columns(s) || !aliases(s).is_empty() || later_aliases(s) || !struct_stars(s).is_empty() || value_stars(s).next().is_some() || positional(s) || crate::meant::behind_a_star(s);
-        let wanted = needed || replaces(s) || s.projection.iter().any(|i| unnested(i).is_some());
+        let typed = renames(s) || has_columns(s) || !struct_stars(s).is_empty() || value_stars(s).next().is_some() || positional(s) || crate::meant::behind_a_star(s);
+        let helped = replaces(s) || s.projection.iter().any(|i| unnested(i).is_some());
+        let needed = typed || !aliases(s).is_empty() || later_aliases(s);
+        let wanted = needed || helped;
         let from = s.from.iter().map(crate::text::print).collect::<Vec<_>>().join(", ");
         // (each table or subquery of the FROM, a join's too, and whether it is LATERAL: what a select inside one can read, `scope_items`)
         let items: Vec<(String, bool)> = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).map(|r| (crate::text::print(r), matches!(r, TableFactor::Derived { lateral: true, .. }))).collect();
         let cols = match wanted && !from.is_empty() {
             true => {
-                let probe = self.asks.over(format!("SELECT * FROM {from} LIMIT 0"));
-                self.asks.ask(|| if needed { Ask::Columns(probe) } else { Ask::Maybe(probe) }).or_else(|| (!self.asks.collecting()).then(Vec::new))
+                // (an alias's reader asks no more than whether a column has its name)
+                let names = (!typed && !helped).then(|| self.asks.names(&s.from, false)).flatten();
+                let ask = names.unwrap_or_else(|| {
+                    let probe = self.asks.over(format!("SELECT * FROM {from} LIMIT 0"));
+                    if needed { Ask::Columns(probe) } else { Ask::Maybe(probe) }
+                });
+                self.asks.ask(|| ask).or_else(|| (!self.asks.collecting()).then(Vec::new))
             }
             false => wanted.then(Vec::new),
         };

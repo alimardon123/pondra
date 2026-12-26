@@ -47,4 +47,4 @@ ranges serve. A table with no index writes the same bytes as before.
 ## Not done
 
 - **Files written before the index.** A statement that writes them again is a proposal of its own.
-- **A list of a column's words**, for `LIKE '%…%'`: `USING gin (c gin_trgm_ops)`, the next ADR. Until then its notice says nothing is built.
+- **A list of a column's words**, for `LIKE '%…%'`: `USING gin (c gin_trgm_ops)`, ADR-138.

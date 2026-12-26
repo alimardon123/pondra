@@ -137,7 +137,7 @@ impl TableWriter for Writer {
             Some(Ok(r)) => r?,
             _ => return Err(anyhow!("vortex: the file's writer panicked")),
         };
-        Ok(Finished { bytes, stats: Box::new(std::mem::take(&mut self.ranges).done()) })
+        Ok(Finished { bytes, stats: Box::new(std::mem::take(&mut self.ranges).done()), words: vec![] })
     }
 }
 
