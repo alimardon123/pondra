@@ -25,7 +25,7 @@ use datafusion::physical_expr::expressions::{Column, IsNotNullExpr, IsNullExpr};
 use datafusion::physical_expr::{split_conjunction, PhysicalExpr, ScalarFunctionExpr};
 use std::sync::Arc;
 use anyhow::Result;
-use datafusion::arrow::array::Array;
+use datafusion::arrow::array::{Array, Int64Array};
 use datafusion::arrow::datatypes::{ArrowNativeType, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
@@ -520,13 +520,29 @@ pub fn writer(schema: SchemaRef, keys: &[String], first: &[RecordBatch]) -> Resu
     }
     // System columns: row ids count up, deltas of a few bits each; versions and times repeat per
     // commit, and plain values the codec squeezes are what costs least to write (the files come
-    // out the size they were without them).
+    // out the size they were without them). A version is packed when the file's first one is (`versions`).
+    let version = first.iter().find_map(|b| b.column_by_name(crate::text::VERSION)?.as_any().downcast_ref::<Int64Array>()?.iter().flatten().next());
     for c in crate::text::NAMES.iter().filter(|c| schema.index_of(c).is_ok()) {
         let path: ColumnPath = (*c).into();
-        let encoding = if *c == crate::text::ROW_ID { Encoding::DELTA_BINARY_PACKED } else { Encoding::PLAIN };
+        let encoding = match *c {
+            crate::text::ROW_ID => Encoding::DELTA_BINARY_PACKED,
+            crate::text::VERSION => versions(version),
+            _ => Encoding::PLAIN,
+        };
         props = props.set_column_dictionary_enabled(path.clone(), false).set_column_encoding(path, encoding);
     }
     Ok(ArrowWriter::try_new_with_options(vec![], schema, plain(props.build()))?)
+}
+
+/// The encoding of a file's `_version` column, by the first version it holds (`first`, none: PLAIN). Commits are a few
+/// bytes of a number, and one byte that isn't zero is what ZSTD's fastest level packs worst: a million rows of commit 5
+/// (`05 00 00 00 00 00 00 00`) take 340 KB and 27 ms written, of commit 1,234 4 KB and 5 ms. DELTA_BINARY_PACKED takes 4 KB
+/// and 9 ms whatever the number, so it is used for one byte that isn't zero; a number of two or more is PLAIN, as it was.
+pub fn versions(first: Option<i64>) -> Encoding {
+    match first {
+        Some(v) if (v as u64).to_le_bytes().iter().filter(|b| **b != 0).count() == 1 => Encoding::DELTA_BINARY_PACKED,
+        _ => Encoding::PLAIN,
+    }
 }
 
 /// How many of a file's first rows its columns of numbers are judged by (`packs`).
@@ -856,6 +872,28 @@ mod tests {
         assert_eq!((row.num_rows(), row.column(0).as_primitive::<Int64Type>().value(0)), (1, 637));
         assert_eq!(row.column(4).as_string::<i32>().value(0), "3-37"); // (`c3`: after `id`, `c0`..`c2`)
         assert!(asked_now <= 3, "a row's pages in {asked_now} requests (one per page was 26 or more)");
+        Ok(())
+    }
+
+    /// A `_version` of commit 5 or of commit 1,234, 100,000 rows of it: its chunk is under 4 KB (`versions`), and it reads back.
+    #[test]
+    fn a_version_of_one_byte_is_packed_into_a_few() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field};
+        use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+        for version in [5i64, 1_234] {
+            let schema = Arc::new(Schema::new(vec![Field::new(crate::text::VERSION, DataType::Int64, false)]));
+            let of = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_value(version, 100_000)) as ArrayRef])?;
+            let mut w = writer(schema.clone(), &[], std::slice::from_ref(&of))?;
+            w.write(&of)?;
+            w.finish()?;
+            let bytes = bytes::Bytes::from(std::mem::take(w.inner_mut()));
+            let chunk = SerializedFileReader::new(bytes.clone())?.metadata().row_group(0).column(0).compressed_size();
+            assert!(chunk < 4 << 10, "version {version}: its chunk is {chunk} bytes");
+            let back = ParquetRecordBatchReaderBuilder::try_new(bytes)?.build()?.collect::<std::result::Result<Vec<_>, _>>()?;
+            assert_eq!(datafusion::arrow::compute::concat_batches(&schema, &back)?, of, "version {version}");
+        }
         Ok(())
     }
 }

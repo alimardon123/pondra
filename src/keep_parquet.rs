@@ -271,7 +271,11 @@ pub(crate) fn copy(md: &ParquetMetaData, table: &Schema, cut: &Cut, piece: Bytes
             }
             ours.push(Arc::new(b.build()?));
             let path: ColumnPath = (*name).into();
-            let encoding = if *name == ROW_ID { Encoding::DELTA_BINARY_PACKED } else { Encoding::PLAIN };
+            let encoding = match *name {
+                ROW_ID => Encoding::DELTA_BINARY_PACKED,
+                crate::text::VERSION => crate::file_formats::parquet::versions(sys.as_ref().map(|s| s.version)),
+                _ => Encoding::PLAIN,
+            };
             props = props.set_column_dictionary_enabled(path.clone(), false).set_column_encoding(path, encoding);
         }
     }
