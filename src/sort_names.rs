@@ -92,8 +92,8 @@ impl VisitorMut for Keys {
             Twice::No => false,
             Twice::Yes => true,
             Twice::If(names, from) => {
-                let probe = self.asks.over(format!("SELECT * FROM {from} LIMIT 0"));
-                self.asks.ask(|| Ask::Maybe(probe)).is_some_and(|cols| cols.iter().any(|c| names.contains(&c.name)))
+                let ask = self.asks.names(from, true).unwrap_or_else(|| Ask::Maybe(self.asks.over(format!("SELECT * FROM {} LIMIT 0", from.iter().map(crate::text::print).collect::<Vec<_>>().join(", ")))));
+                self.asks.ask(|| ask).is_some_and(|cols| cols.iter().any(|c| names.contains(&c.name)))
             }
         };
         self.queries.push(over);
@@ -110,14 +110,14 @@ impl VisitorMut for Keys {
 }
 
 /// Does an ORDER BY read a column of the FROM by a name the select list gives another value?
-enum Twice {
+enum Twice<'a> {
     No,
     Yes,
-    /// If the FROM (this text) has a column of one of these names.
-    If(Vec<String>, String),
+    /// If the FROM has a column of one of these names.
+    If(Vec<String>, &'a [TableWithJoins]),
 }
 
-fn read_twice(q: &Query) -> Twice {
+fn read_twice(q: &Query) -> Twice<'_> {
     let (SetExpr::Select(s), Some(OrderBy { kind: OrderByKind::Expressions(keys), .. })) = (&*q.body, &q.order_by) else { return Twice::No };
     // (`t.v AS v` is the column itself)
     let is_column = |e: &Expr, name: &str| match e {
@@ -158,7 +158,7 @@ fn read_twice(q: &Query) -> Twice {
     }
     match alone.is_empty() || s.from.is_empty() {
         true => Twice::No,
-        false => Twice::If(alone, s.from.iter().map(crate::text::print).collect::<Vec<_>>().join(", ")),
+        false => Twice::If(alone, &s.from),
     }
 }
 
