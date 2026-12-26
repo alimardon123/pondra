@@ -25407,8 +25407,8 @@ mod tests {
             let e = run("CREATE TABLE c (a BIGINT, p BIGINT REFERENCES p2 NOT ENFORCED)").await.unwrap_err();
             assert_eq!(crate::codes::of(&e), "42P01", "{e:#}");
             run("ROLLBACK").await.unwrap();
-            // (DDL that runs at once, a view's, makes the tables first, with the key; ROLLBACK leaves them, as its notice says)
-            for sql in ["BEGIN", P, C, "CREATE VIEW v AS SELECT 1 AS a", "ROLLBACK"] {
+            // (DDL that runs at once, a sequence's, makes the tables first, with the key; ROLLBACK leaves them, as its notice says)
+            for sql in ["BEGIN", P, C, "CREATE SEQUENCE numbers", "ROLLBACK"] {
                 run(sql).await.unwrap_or_else(|e| panic!("{e:#}"));
             }
             assert_eq!(kept_constraints(&app, "c").await, Some(j!([link("c_p_fkey", "p")])), "made at once with its key");
