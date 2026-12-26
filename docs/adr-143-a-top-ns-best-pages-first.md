@@ -20,9 +20,11 @@ is on its way.
    the rows may come in two parts. `WHERE level = 'error' ORDER BY ts DESC LIMIT 10` is as quick as the query without it, as long as 10 of the 32,768 rows pass; where fewer do, the second run
    has no bound and reads the rest, or, where the file has several row groups, all of it: a file read by its pages can't leave out a row group once a bound comes.
 3. **The file says its pages** (`TableFileFormat::pages`: rows, least, greatest, NULLs), and is read for some of its rows (`TableFileFormat::only`). A format that says none is read as it was.
+   A big file that several cores read in pieces is one file here: the first run takes the best pages of all its pieces, and each piece goes on with its own others.
 4. **A file whose pages overlap is read as it was**, in one run: where more than half its rows lie in pages that may hold a row better than the worst of the first run. The page index is read
    for nothing then, which a scan reads as it opens a file anyway.
-5. **Not** for a REAL or DOUBLE key (a page's greatest value says nothing of a NaN), a key a file holds as another type, a LIMIT over 32,768 rows, or files of less than 4 MB together.
+5. **Not** for a REAL or DOUBLE key (a page's greatest value says nothing of a NaN), a key a file holds as another type, a LIMIT over 32,768 rows, or files that are small: less than
+   4 MB together and fewer than 262,144 rows.
 
 The rows of the first run don't go through the second's sort: it lets go of a row that ties with its bound, as one of those it has met holds that place, and the first run's last row is
 that tie. So a sort of its own takes both.
