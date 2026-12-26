@@ -1734,16 +1734,23 @@ async fn an_insert_by_position_right_after_a_column_move_keeps_the_new_order() {
     }
 }
 
-/// Rows sent to a follower for a table its leader made a moment ago: the follower, whose stream brings the table half a second
-/// late, waits for what its leader has before it says there is none (42P01). A name no node has is still refused.
+/// Rows sent to a follower for a table its leader made a moment ago, which nothing has told the follower of yet (what is sent to
+/// it stands still until 100 ms after the rows are): it waits for what its leader has before it says there is no such table
+/// (42P01). A name no node has is still refused.
 #[tokio::test(start_paused = true)]
 async fn rows_sent_to_a_follower_right_after_its_leader_made_the_table_go_in() {
     for seed in seeds() {
         let c = three(seed).await;
-        c.faults(2).everywhere(Odds { fail: 0.0, lost: 0.0, slow: Duration::from_millis(500) });
-        for k in 0..20 {
+        for k in 0..5 {
+            c.faults(2).hold(true);
             c.sql(0, &format!("CREATE TABLE t{k} (id BIGINT)")).await.unwrap();
-            let (status, said) = c.ask(2, "POST", &format!("/append/t{k}"), b"{\"id\": 1}".to_vec()).await.unwrap();
+            let told = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                c.faults(2).hold(false);
+            };
+            let path = format!("/append/t{k}");
+            let (sent, ()) = tokio::join!(c.ask(2, "POST", &path, b"{\"id\": 1}".to_vec()), told);
+            let (status, said) = sent.unwrap();
             assert_eq!(status, 200, "seed {seed}: t{k}: {}\n{}", String::from_utf8_lossy(&said), c.met());
         }
         let (status, said) = c.ask(2, "POST", "/append/none", b"{\"id\": 1}".to_vec()).await.unwrap();

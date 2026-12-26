@@ -293,7 +293,8 @@ pub async fn define_view(app: &App, name: String, mut options: std::collections:
 }
 
 /// Table `name`'s entry, for rows a door sends. One made through another node a moment ago may not be in this node's catalog
-/// yet: it is looked for again once this node holds what its leader has, as a statement's is (`write::seen_here`).
+/// yet: it is looked for again once this node holds what its leader has, as a statement's is (`write::seen_here`). This lake's
+/// tables only: another database's are read from its own catalog, a look (250 ms) late at most.
 async fn entry(app: &App, name: &str) -> Result<Option<Arc<TableMeta>>> {
     if let Some(meta) = app.lake.table_meta_if(name).await? {
         return Ok(Some(meta));
