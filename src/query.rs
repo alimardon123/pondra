@@ -854,7 +854,12 @@ async fn read_files(lake: &Lake, ctx: &SessionContext, files: Vec<&DataFile>, me
     if !crate::hot::of(lake).on() {
         return files_once(lake, ctx, &files, meta, schema).await;
     }
-    Ok(ctx.read_table(Arc::new(hot_files(lake, files.into_iter().cloned().collect(), meta, schema, known_in(ctx), None, vec![])))?)
+    // (the files of one round of a keyed table hold a key once)
+    let known = match &meta.key[..] {
+        [key] if files.iter().all(|f| f.ord == files[0].ord) => crate::hot::each_once(known_in(ctx), key),
+        _ => known_in(ctx),
+    };
+    Ok(ctx.read_table(Arc::new(hot_files(lake, files.into_iter().cloned().collect(), meta, schema, known, None, vec![])))?)
 }
 
 /// What the catalog knows of the columns of the table whose read `ctx` plans (`Pruned::planned`), by name.
@@ -3578,7 +3583,7 @@ pub fn retrying(ctx: &SessionContext) -> bool {
 /// and not the shares of a spread query or COPY: when one fails, the coordinator runs it again from its own node.
 pub async fn frugally<T, F: std::future::Future<Output = Result<T>>>(node: &crate::node_state::NodeState, ctx: &SessionContext, work: impl Fn(SessionContext) -> F) -> Result<T> {
     let (mut one_part, mut stopped) = (false, false);
-    match crate::panics::first_try(work(ctx.clone()), |r| matches!(r, Err(e) if exhausted(e) && handed().is_none())).await {
+    match crate::panics::first_try(crate::frugal::trying(true, work(ctx.clone())), |r| matches!(r, Err(e) if exhausted(e) && handed().is_none())).await {
         Ok(Err(e)) if exhausted(&e) && handed().is_none() => one_part = merging_a_sort(&e),
         Ok(r) => return r,
         Err(crate::panics::Stopped::Again) if handed().is_none() => stopped = true, // (the watch stopped the first try, and its memory has gone)
@@ -3600,7 +3605,7 @@ pub async fn frugally<T, F: std::future::Future<Output = Result<T>>>(node: &crat
     if one_part {
         copy.state_ref().write().config_mut().options_mut().execution.target_partitions = 1;
     }
-    retried(node, stopped, work(copy).await)
+    retried(node, stopped, crate::frugal::trying(false, work(copy)).await)
 }
 
 /// A frugal retry's answer (`frugally`). When the watch stopped the first try (`stopped`) and the retry, holding half the

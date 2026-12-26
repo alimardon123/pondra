@@ -243,6 +243,8 @@ mod keys_once; // (the side of a semi join hands each key on about once)
 mod keys_below;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (as `narrow`: the scan it asks is the lake's)
 mod kept_keys;
+mod keys_first;
+mod best_pages;
 mod same_names;
 mod another_value;
 mod apart;
