@@ -286,6 +286,7 @@ one_row engine
 short_lists engine
 true_keys engine
 true_orders engine
+cut_first engine
 whole_groups engine
 whole_windows engine
 whole_rows engine
@@ -331,6 +332,7 @@ returning engine
 nested_rows engine
 reuse engine
 named_once engine
+stays engine
 routines engine
 rules engine
 rules_of_change engine

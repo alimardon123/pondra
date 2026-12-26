@@ -231,6 +231,7 @@ mod first_rows; // (each group's first row held before the sort of a `row_number
 mod nans;
 mod one_report;
 mod true_orders;
+mod cut_first; // (a LIMIT's and an OFFSET's rows are cut before another order sorts them: where `true_orders` has the sorts placed)
 mod struct_nulls;
 mod zeros_in;
 mod sql_order;
@@ -254,6 +255,7 @@ mod median;
 mod nested_rows; // (the side a nested loop join holds is read once, in memory or on disk)
 mod reuse;
 mod named_once;
+mod stays; // (the conditions that don't go below a step)
 use pondra_catalog::bounds;
 use pondra_catalog::data_file;
 use pondra_catalog::scan;
