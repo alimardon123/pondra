@@ -2634,7 +2634,7 @@ async fn follows_body(lake: &Lake, table: &str, append: bool, old: bool, read: &
                 let (n, r) = follows(lake, name, followed, followed, read).await?;
                 not.extend(n);
                 reworked.extend(r);
-                // (it takes rows back, but for one that made a sum of its a NaN or an infinity: `endless`)
+                // (it takes rows back, but for those whose parts are `too_large`)
                 if old && !followed && floats(&meta) {
                     reworked.push(name.to_string());
                     reworked.extend(follows(lake, name, true, true, read).await?.1);
@@ -2679,36 +2679,46 @@ pub(crate) fn by_source(v: &View, meta: &TableMeta) -> bool { !v.looks_up.is_emp
 
 /// Can a GROUP BY view's table take its source's old rows back from them alone: their sums and counts subtracted, its
 /// count(*) dropping the groups they empty? Else a change works the groups it touches out again (`rework`): a min or a
-/// max, no count(*), an unsigned sum (which can't go below what it holds), or a sum of what may be NULL (`null_sums`).
+/// max, no count(*), an unsigned sum (which can't go below what it holds), a sum of what may be NULL (`null_sums`), or a
+/// plain sum of DOUBLEs or REALs, whose rounding would stay behind (`rounds`).
 pub(crate) fn subtracts(meta: &TableMeta) -> bool {
-    !meta.null_sums && meta.merge.values().all(|f| ["sum", "count"].contains(&f.as_str()) || crate::finish::parts(f))
+    !meta.null_sums && !rounds(meta) && meta.merge.values().all(|f| ["sum", "count"].contains(&f.as_str()) || crate::finish::parts(f))
         && meta.merge.values().any(|f| f == "count")
         && !meta.columns().any(|(c, t)| meta.merge.contains_key(c) && t.starts_with("UInt"))
 }
 
-/// Does `meta`, a GROUP BY view's table, keep sums of DOUBLEs or REALs, on their own or in the parts of an average or a variance? One that met a
-/// NaN or an infinity stays one whatever is taken back (`endless`), so such a view may work groups out again too.
+/// Does `meta`, a GROUP BY view's table, keep a sum of DOUBLEs or REALs as one number (or a variance's `finish::MOMENTS`)?
+/// 1e16 + 0.75 is 1e16: with the 1e16 taken back the sum was 0.
+fn rounds(meta: &TableMeta) -> bool {
+    meta.columns().any(|(c, t)| meta.merge.get(c).is_some_and(|m| m == crate::finish::MOMENTS || (m == "sum" && t.starts_with("Float"))))
+}
+
+/// Does it keep an average's or a variance's parts over DOUBLEs? They hold twice a DOUBLE's digits, so what they take back
+/// is taken whole, unless it is `too_large`: so such a view may work groups out again too.
 fn floats(meta: &TableMeta) -> bool {
-    let float = |f: &datafusion::arrow::datatypes::Field| f.data_type().is_floating();
-    meta.schema().is_ok_and(|s| s.fields().iter().any(|f| meta.merge.get(f.name()).is_some_and(|m| m == "sum" || crate::finish::parts(m)) && match f.data_type() {
-        datafusion::arrow::datatypes::DataType::Struct(parts) => parts.iter().any(|f| float(f)),
-        _ => float(f),
+    use datafusion::arrow::datatypes::DataType;
+    meta.schema().is_ok_and(|s| s.fields().iter().any(|f| match f.data_type() {
+        DataType::Struct(parts) => meta.merge.get(f.name()).is_some_and(|m| crate::finish::parts(m)) && parts.iter().any(|f| f.data_type().is_floating()),
+        _ => false,
     }))
 }
 
-/// Has one of `rows`, a view's partial rows of a change's old rows, a sum that is a NaN or an infinity?
-fn endless(rows: &[RecordBatch], meta: &TableMeta) -> bool {
-    fn within(c: &datafusion::arrow::array::ArrayRef) -> bool {
-        use datafusion::arrow::array::{Array, AsArray};
-        use datafusion::arrow::datatypes::{DataType, Float32Type, Float64Type};
-        match c.data_type() {
-            DataType::Float64 => c.as_primitive::<Float64Type>().iter().flatten().any(|x| !x.is_finite()),
-            DataType::Float32 => c.as_primitive::<Float32Type>().iter().flatten().any(|x| !x.is_finite()),
-            DataType::Struct(_) => c.as_struct().columns().iter().any(within),
-            _ => false,
-        }
-    }
-    rows.iter().any(|b| b.schema().fields().iter().zip(b.columns()).any(|(f, c)| meta.merge.contains_key(f.name()) && within(c)))
+/// The largest sum (of squares, for a variance) that parts take back: what is left keeps what is above 2^50 * 2^-105, 3e-17.
+const TAKEN_BACK: f64 = (1u64 << 50) as f64;
+
+/// Has one of `rows`, a view's partial rows of a change's old rows, parts too large to take back: past `TAKEN_BACK`, scaled
+/// as the sums of 1e150 are, or a NaN or an infinity, which stays one whatever is taken from it?
+fn too_large(rows: &[RecordBatch], meta: &TableMeta) -> bool {
+    use datafusion::arrow::array::{Array, AsArray};
+    use datafusion::arrow::datatypes::{DataType, Float64Type};
+    let part = |c: &datafusion::arrow::array::ArrayRef| match c.data_type() {
+        DataType::Float64 => c.as_primitive::<Float64Type>().iter().flatten().any(|x| x.is_nan() || x.abs() > TAKEN_BACK),
+        DataType::Boolean => c.as_boolean().true_count() > 0,
+        _ => false,
+    };
+    rows.iter().any(|b| b.schema().fields().iter().zip(b.columns()).any(|(f, c)| {
+        meta.merge.contains_key(f.name()) && c.as_struct_opt().is_some_and(|s| s.columns().iter().any(part))
+    }))
 }
 
 /// Why view `v` (its table `meta`) can't take a change of the rows of the table it follows, which keeps partial rows unless
@@ -2877,7 +2887,7 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
                 taken.push(view_rows(lake, &v, &meta, gone, false).await?);
             }
         }
-        let again = !old.is_empty() && (!subtracts(&meta) || (meta.resets && floats(&meta) && endless(&taken, &meta)));
+        let again = !old.is_empty() && (!subtracts(&meta) || (meta.resets && floats(&meta) && too_large(&taken, &meta)));
         if alone.is_none() && !meta.merge.is_empty() && (!joined.is_empty() || again) {
             // A change it can't take from its rows, or a write to a table it joins: the groups it touches worked out again
             // (M18a, M18b). The views that follow it take those groups' rows as they were and as they are now: a change of its rows.
