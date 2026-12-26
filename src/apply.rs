@@ -1314,7 +1314,8 @@ async fn gate(app: &App, p: &Project, plan: &Plan, ask: &Ask, who: &Who, applier
 }
 
 /// A plan that waits is kept: its files first, as one object (`plan_file`), then the leader keeps `pa/<id>` with what was asked.
-/// A keep that fails takes its files back, best effort. A plan already kept (a retried ask) keeps as it is.
+/// A plan already kept (a retried ask) keeps as it is. A keep that fails leaves its files: the leader may have kept the plan and
+/// only its answer been lost, or another ask of the same plan may have kept it, and then they are that plan's.
 async fn keep_plan(app: &App, p: &Project, plan: &Plan, ask: &Ask, who: &Who, applier: bool) -> Result<()> {
     let file = plan_file(&plan.id);
     match app.lake.put(&file, serde_json::to_vec(&ask.files)?).await {
@@ -1343,11 +1344,7 @@ async fn keep_plan(app: &App, p: &Project, plan: &Plan, ask: &Ask, who: &Who, ap
     };
     let by = raised(who.clone(), applier).asker();
     let body = crate::ddl::Ddl::Apply { claim: false, after: 0, record: json(&j!({"kept": kept})) };
-    if let Err(e) = crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![body]), None, false, &by).await {
-        app.lake.delete(&file).await;
-        return Err(e);
-    }
-    Ok(())
+    crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![body]), None, false, &by).await.map(|_| ())
 }
 
 /// Whether the caller holds APPLY on this database (a user granted it: `rights::Scope::applies`).
