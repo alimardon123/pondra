@@ -26,6 +26,16 @@ some hundred rules, no one of them over a tenth. Three things in it were work do
 3. **A step's statistics are kept while one rule runs** (`statistics::kept`), each with its step, so that a new step is never taken
    for one that is gone. `optimize::KeptCounts` runs the three rules that ask most in it. After the rule nothing is kept.
 4. **A projection of plain columns that equal nothing and are in no order** asks nothing of them.
+5. **What a step gives is not worked out again where nothing changed.** Eight places did so, two of them once for every pair of
+   expressions in a SELECT, so that a wide one took the most:
+   - each expression of a SELECT was looked up among those the step below works out, in a map made anew for each: it is made once;
+   - a SELECT without `unnest()` was searched for one by writing every expression's name and comparing it with those before it: whether
+     there is one is asked first;
+   - an aggregate's schema, for which every aggregate's name is written and its types are matched with all its signatures, was made again
+     by the rules that take out unused columns, a group written twice and a cross join: over inputs that give what they gave, it stays;
+   - type coercion and simplification made a schema for each scan, which has no expressions before filters come down to it, and the pass
+     that rewrites functions walked every plan with no rewrite to make;
+   - a schema merged into an empty one hashed each of its fields: it is copied; and names are checked for doubles by hash, not by sorting.
 
 The first rests on each rule saying rightly whether it changed the plan. Four of DataFusion's didn't: two filters or two limits made
 one, a limit written anew, `NOT IN` of a few values spelled out, and an equality's sides swapped. They do now, and a debug build stops
@@ -37,11 +47,11 @@ Four cores, SF1 held in memory, each program in turns with the one before it:
 
 | | ratio |
 |---|---:|
-| Planning and starting TPC-DS's 99 queries, over tables of one row, 9 rounds | 0.92 (q64 117 to 93 ms) |
-| TPC-DS, 9 rounds | 0.962 (q61 0.86, q88 and q25 0.88) |
-| TPC-H, 21 rounds | 0.984 |
+| Planning and starting TPC-DS's 99 queries, over tables of one row, 7 rounds | 0.87 (q64 110 to 82 ms, q66 73 to 52) |
+| TPC-DS, 9 rounds | 0.923 (q66 0.75, q79 0.79, q80 0.80, q77 0.82) |
+| TPC-H, 21 and 15 rounds, points 1 to 4 and then 5 | 0.984 and 0.996 |
 
 45 of the 99 queries take three rounds, not 87. The plans of all 120 queries are the same, letter for letter.
 
-What is left is spread thin: over the 99 queries the whole of the logical rules take 24% of the time, the physical ones about 20%, the
-SQL's text to a plan 13%, and no one rule over 5%.
+What is left is spread thin: before point 5 the whole of the logical rules took 24% of the time over the 99 queries, the physical ones
+about 20%, the SQL's text to a plan 13%, and no one rule over 5%.
