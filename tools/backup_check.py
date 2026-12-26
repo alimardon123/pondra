@@ -344,7 +344,7 @@ def cli_only(bin, work):
     back, yesterday = os.path.join(work, "plain-restored"), os.path.join(work, "plain-yesterday")
     cli(bin, lake, "CREATE TABLE c (a BIGINT, b VARCHAR)")
     cli(bin, lake, "INSERT INTO c VALUES (1, 'one'), (2, 'two')")
-    cli(bin, lake, "INSERT INTO c SELECT x, 'many' FROM generate_series(3, 2000) AS s(x)")
+    cli(bin, lake, "INSERT INTO c SELECT x, 'many' FROM generate_series(3, 10000) AS s(x)")  # (more rows than go through the log: a file)
     rc1, out1, err1 = pondra(bin, "backup", lake, bkc)
     rc2, out2, err2 = pondra(bin, "restore", bkc, back)
     rc3, out3, err3 = pondra(bin, "restore", bkc, yesterday, "--at", "yesterday")
@@ -352,7 +352,7 @@ def cli_only(bin, work):
     same = rc2 == 0 and rows == cli_rows(bin, lake, "SELECT a, b FROM c ORDER BY a")
     b = printed(out1) if rc1 == 0 else {}
     message = err3 + out3
-    return {"ok": rc1 == 0 and b.get("runs") == 1 and b.get("copied", 0) > 0 and rc2 == 0 and same and len(rows) == 2000
+    return {"ok": rc1 == 0 and b.get("runs") == 1 and b.get("copied", 0) > 0 and rc2 == 0 and same and len(rows) == 10_000
             and rc3 != 0 and "RFC 3339" in message and "milliseconds" in message and not os.path.exists(yesterday),
             "backup": b, "backup_said": (err1 or "")[-300:], "restore_exit": rc2, "rows_restored": len(rows), "same_as_source": same,
             "--at yesterday": message[-300:]}

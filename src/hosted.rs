@@ -28,6 +28,7 @@ pub static HOSTED: crate::registry::BuiltIn = crate::registry::BuiltIn {
             b.folder = Some(crate::folders::folder);
             b.spill = Some(crate::folders::spill);
             b.file_url = Some(crate::folders::file_url);
+            b.streamed = Some(streamed);
         }
         b.share = Some(crate::budget::share);
         b.answered = Some(crate::budget::answered);
@@ -48,6 +49,18 @@ pub static HOSTED: crate::registry::BuiltIn = crate::registry::BuiltIn {
         metrics.add(&TURNS_MOST);
     },
 };
+
+/// `buckets::streamed` on a machine: a file a megabyte a call.
+#[cfg(feature = "doors")]
+fn streamed(got: object_store_df::GetResult) -> crate::buckets::Pieces {
+    use futures::{StreamExt, TryStreamExt};
+    match got.payload {
+        object_store_df::GetResultPayload::File(file, _) => crate::folders::pieces(file, got.range, crate::folders::STEP)
+            .map_err(|e| object_store_df::Error::Generic { store: "file", source: Box::new(e) })
+            .boxed(),
+        _ => got.into_stream(),
+    }
+}
 
 /// Each bucket's and branch base's turns (`budget::turns`): the process's, as the budget is.
 fn turns(most: bool) -> Vec<crate::node_metrics::Sample> {

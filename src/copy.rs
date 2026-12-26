@@ -912,7 +912,7 @@ async fn line_of(lake: &Lake, file: &str, dialect: Dialect, columns: Vec<usize>,
         return None; // (an empty value is read as null, never refused)
     }
     let (store, path) = crate::ext::store(lake, &crate::scan::as_url(file), scope).await.ok()?;
-    let mut chunks = object_store_df::ObjectStoreExt::get(&store, &path).await.ok()?.into_stream();
+    let mut chunks = crate::buckets::streamed(object_store_df::ObjectStoreExt::get(&store, &path).await.ok()?);
     let mut cells = Cells::new(dialect, columns, value);
     let (mut head, mut checked) = (Vec::new(), false);
     while let Some(chunk) = chunks.next().await {
