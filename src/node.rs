@@ -891,6 +891,7 @@ pub async fn open_joined(node: &str, auth: &str, store: crate::store::Store, lif
                         Ok(r) if matches!(r.status, 401 | 403) => {
                             eprintln!("this page's sign-in at its node ended ({}): it no longer follows the lake", r.status);
                             said.store(true, SeqCst);
+                            crate::drain::shut_door(&from); // (its lines end with the sign-in: `page::Lines`)
                             Err(crate::members::Open::Stop)
                         }
                         _ => Err(crate::members::Open::Retry),
@@ -899,6 +900,7 @@ pub async fn open_joined(node: &str, auth: &str, store: crate::store::Store, lif
             };
             let follow = app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, crate::members::follow(following, open, |_, _| Ok(()), || {}, false)); // (a page relays nothing: its node's feed is its stream)
             app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, crate::page_records::run(&app)); // (the page's own statements go to this node each second: `abort_all` ends it)
+            let stopping = app.lake.node.clone(); // (the refresh loop's: its sign-in's end shuts the node's door, `page::Lines`)
             app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -907,6 +909,7 @@ pub async fn open_joined(node: &str, auth: &str, store: crate::store::Store, lif
                         // (the Remote's closed error: the node refused the sign-in, so the catalog is no longer followed)
                         if e.downcast_ref::<crate::kv::Error>().is_some_and(|k| k.closed()) {
                             refreshed.store(true, SeqCst);
+                            crate::drain::shut_door(&stopping);
                         }
                         eprintln!("refreshing the joined lake's catalog: {e:#}");
                     }
@@ -963,7 +966,8 @@ impl Paged {
 
     /// Says the sign-in has ended, as a node refusing it does (`page::Page::ask`): the page answers 28000 from then on.
     pub fn set_ended(&self) {
-        self.ended.store(true, SeqCst)
+        self.ended.store(true, SeqCst);
+        crate::drain::shut_door(&self.app.lake.node); // (its lines end: a joined page's lake no longer moves, `page::Lines`)
     }
 
     /// Ends the page's member (`end_page`), so another `open_page` starts afresh.

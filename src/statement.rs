@@ -950,7 +950,6 @@ impl Lookup {
 /// other; one its type can't read is refused, 22P02). `who` needs SELECT on the whole row. An upsert table's row is read with no SQL (`serve::lookup`); any other
 /// table's rows of the key (a filter of typed values, never text) are combined as every read combines them, on one thread.
 /// Its columns as `SELECT *` shows them. No rows: no such key.
-#[cfg(feature = "doors")]
 pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, who: &crate::auth::Principal) -> Result<Vec<RecordBatch>> {
     use datafusion::prelude::{lit, Expr};
     let scope = &who.scope;
