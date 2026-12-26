@@ -2685,7 +2685,8 @@ fn bounds_whole(a: &AggregateExec) -> bool {
 ///   build has a sixteenth of its other side's rows or more: the grouping then needs no shuffle of its
 ///   own, and each thread groups its own keys (TPC-H q13 counts 150,000 customers' orders). With fewer
 ///   keys, grouping first leaves little to move;
-/// - a semi or anti join that only looks its keys up in a big table, many times over (`probed`).
+/// - a semi or anti join that only looks its keys up in a big table, many times over (`probed`), where the scan of its other
+///   side can't look them up itself (`kept_keys`): that drops the rows before any is hashed, and needs one table's keys.
 ///
 /// An inner join that would be hashed for its side to build, where its other side is small enough to share, is turned
 /// instead: it builds one table of the other side (`turns`). DataFusion builds on the side of fewer bytes, so a narrow
@@ -2751,7 +2752,7 @@ impl PhysicalOptimizerRule for SharedBuilds {
             match build.filter(|&n| Self::splits(n, probe, most)) {
                 Some(n) if Self::turns(j, n, probe, bytes(j.right()), config) => Ok(Transformed::yes(j.swap_inputs(datafusion::physical_plan::joins::PartitionMode::CollectLeft)?)),
                 Some(_) => Ok(Transformed::yes(partitioned(j)?)),
-                None if probed(j) => Ok(Transformed::yes(partitioned(j)?)),
+                None if probed(j) && !crate::kept_keys::pays(&p, config)? => Ok(Transformed::yes(partitioned(j)?)),
                 None => Ok(Transformed::no(p)),
             }
         })
