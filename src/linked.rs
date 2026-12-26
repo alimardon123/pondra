@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 /// A FOREIGN KEY of a lake's table as its reads have it (`query::links_of`): the places of its columns, its parent, and the
 /// parent's columns, as SQL names them.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Link {
     pub columns: Vec<usize>,
     pub parent: String,

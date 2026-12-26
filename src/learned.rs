@@ -270,7 +270,7 @@ impl Kept {
 
 /// Whether the planner uses this node's facts (`PONDRA_LEARN=on`; by default they are learned and
 /// kept, not used).
-fn on() -> bool {
+pub(crate) fn on() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| crate::env::flag("PONDRA_LEARN"));
     *ON
 }

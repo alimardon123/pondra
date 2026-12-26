@@ -370,6 +370,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::locks::Tables>();
             states.add::<crate::serve::PointPlans>();
             states.add::<crate::serve::PointForms>();
+            states.add::<crate::kept_plans::KeptPlans>();
             states.add::<crate::serve::worked::Rests>();
             states.add::<crate::forms::Forms>();
             states.add::<crate::pg_types::Shapes>();
@@ -826,14 +827,29 @@ pub(crate) fn state_of(ctx: &SessionContext) -> datafusion::execution::SessionSt
     state
 }
 
+/// The state a statement of `ctx`'s is planned and run in: the copy of its session's that `state_of` takes.
+pub(crate) fn statement_state(ctx: &SessionContext) -> datafusion::execution::SessionState {
+    #[allow(unused_mut)] // (a page carries no span)
+    let mut state = state_of(ctx);
+    #[cfg(feature = "lake")]
+    crate::telemetry::carry(&mut state); // (the statement's open span, if it has one, for the plan's tasks: a model call's child span)
+    state
+}
+
+/// A query's plan as SQL gives it, its parameters not in it yet, with the state it was planned in (`kept_plans`).
+#[cfg(feature = "lake")]
+pub(crate) async fn unbound(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>) -> anyhow::Result<(LogicalPlan, datafusion::execution::SessionState)> {
+    let (plan, state) = planned_with(ctx, sql, tree, true).await?;
+    read_only().verify_plan(&plan)?;
+    Ok((plan, state))
+}
+
 /// `planned_from`'s plan with the state it was planned with: the one copy of the session's state this statement takes
 /// (a clone of all of it, about 0.3M instructions with its drop), so `run_planned` runs a query on it rather than copy
 /// it again. The copy is taken here, so a query's `now()` is the statement's start.
 async fn planned_with(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>, again: bool) -> anyhow::Result<(LogicalPlan, datafusion::execution::SessionState)> {
-    let mut state = state_of(ctx);
+    let mut state = statement_state(ctx);
     crate::untyped::listen(&mut state, [sql])?; // (a FROM's function's arguments, read as a statement's own expressions are)
-    #[cfg(feature = "lake")]
-    crate::telemetry::carry(&mut state); // (the statement's open span, if it has one, for the plan's tasks: a model call's child span)
     Ok((planned_in(&state, sql, tree, again).await?, state))
 }
 

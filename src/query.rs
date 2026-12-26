@@ -1187,6 +1187,18 @@ struct Guarded {
     rows: Option<crate::row_scan::Rows>, // (its grant's filter on its rows: step 6 piece 5b, `row_scan`)
 }
 
+/// What the source of a scan's rows is to the statement's planning (`kept_plans`): its kind, and whether a grant filters its
+/// rows, which decides the filters it takes (`Guarded`). None for one whose asker may not read each of its columns, or which is
+/// neither a lake's table nor what one is read by.
+pub(crate) fn planned_as(p: &dyn TableProvider) -> Option<(std::any::TypeId, bool)> {
+    let of = |p: &dyn TableProvider| (p as &dyn std::any::Any).type_id();
+    match p.downcast_ref::<Guarded>() {
+        Some(g) if g.why.is_none() && !g.shown && g.columns == Some(None) => Some((of(g.inner.as_ref()), g.rows.is_some())),
+        Some(_) => None,
+        None => Some((of(p), false)),
+    }
+}
+
 /// The table `scan` reads, where its asker may read only some of its columns, or none: what `told_of` asks. None: every column.
 pub fn in_part(scan: &datafusion::logical_expr::TableScan) -> Option<Arc<dyn TableProvider>> {
     let p = datafusion::datasource::source_as_provider(&scan.source).ok()?;

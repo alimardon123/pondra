@@ -206,6 +206,7 @@ few_groups engine
 sets_once engine
 nans engine
 fresh engine
+kept_plans engine
 friendly engine
 front engine
 frugal engine

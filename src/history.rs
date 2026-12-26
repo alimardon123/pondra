@@ -231,6 +231,14 @@ pub fn named_columns(logical: &datafusion::logical_expr::LogicalPlan) {
     with(|_, note| Arc::make_mut(note.columns.get_or_insert_with(Default::default)).extend(named));
 }
 
+/// The same for a read whose plan was kept (`kept_plans`), with the columns it names.
+pub(crate) fn named(columns: &Columns) {
+    with(|_, note| match &mut note.columns {
+        Some(before) => Arc::make_mut(before).extend(columns.iter().cloned()),
+        None => note.columns = Some(columns.clone()),
+    });
+}
+
 /// The same for a read with no plan (`serve::Point`): the columns it names, and the commit it read at.
 pub(crate) fn looked_up(named: &Columns, at: u64) {
     with(|_, note| {
@@ -242,7 +250,7 @@ pub(crate) fn looked_up(named: &Columns, at: u64) {
     });
 }
 
-fn columns_of(logical: &datafusion::logical_expr::LogicalPlan) -> std::collections::BTreeSet<(String, String)> {
+pub(crate) fn columns_of(logical: &datafusion::logical_expr::LogicalPlan) -> std::collections::BTreeSet<(String, String)> {
     use datafusion::logical_expr::{Expr, LogicalPlan};
     use std::collections::HashMap;
     /// A table or view, its columns, and itself where its asker reads it in part (`query::in_part`).

@@ -10,7 +10,7 @@ use crate::engine::Params;
 use crate::optimize::{any_expr, expr_up, inputs_mapped, named_exprs, subqueries_mapped};
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::Result;
-use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder};
+use datafusion::logical_expr::{expr::Placeholder, Expr, LogicalPlan, LogicalPlanBuilder};
 use datafusion::scalar::ScalarValue;
 use std::collections::{BTreeSet, HashMap};
 
@@ -20,46 +20,43 @@ pub(crate) fn bound(plan: LogicalPlan, params: &Params) -> anyhow::Result<Logica
     if params.is_empty() {
         return Ok(plan);
     }
-    let mut values = Values { given: params.iter().map(|(name, v)| (name.as_str(), v)).collect(), missing: BTreeSet::new() }; // (an `IN` of 30,000 names each)
-    let plan = values.put(plan)?.data;
+    let given: HashMap<&str, &ScalarValue> = params.iter().map(|(name, v)| (name.as_str(), v)).collect(); // (an `IN` of 30,000 names each)
+    let mut missing = BTreeSet::new(); // (the placeholders given none, said in one order)
+    let plan = replaced(plan, &mut |_, p| {
+        let value = p.id.strip_prefix('$').and_then(|name| given.get(name));
+        if value.is_none() {
+            missing.insert(p.id.clone());
+        }
+        value.map(|v| Expr::Literal(ScalarValue::clone(v), None))
+    })?;
     #[cfg(feature = "lake")] // (a page's doors send none)
-    if !values.missing.is_empty() {
-        return Err(crate::routines::unbound(&values.missing.into_iter().collect::<Vec<_>>(), None));
+    if !missing.is_empty() {
+        return Err(crate::routines::unbound(&missing.into_iter().collect::<Vec<_>>(), None));
     }
-    Ok(plan)
+    Ok(plan.data)
 }
 
-struct Values<'a> {
-    given: HashMap<&'a str, &'a ScalarValue>,
-    /// The placeholders given none, said in one order.
-    missing: BTreeSet<String>,
-}
-
-impl Values<'_> {
-    /// `plan` with its values, from the lowest step up, its subqueries' steps too.
-    fn put(&mut self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-        let below = inputs_mapped(plan, &mut |p| self.put(p))?.transform_data(|p| subqueries_mapped(p, &mut |p| self.put(p)))?;
-        let reads = any_expr(&below.data, &mut |e| matches!(e, Expr::Placeholder(_)));
-        let own = below.transform_data(|p| if reads { named_exprs(p, &mut |e| expr_up(e, &mut |e| Ok(self.value(e)))) } else { Ok(Transformed::no(p)) })?;
-        if !own.transformed {
-            return Ok(own);
-        }
-        own.map_data(|p| match p {
-            LogicalPlan::Values(v) => LogicalPlanBuilder::values(v.values)?.build(), // (its columns' types are its values')
-            p => p.recompute_schema(),
-        })
+/// `plan` with what `f` gives in each placeholder's place (told whether a LIMIT or an OFFSET reads it), from the lowest step up, its subqueries' steps
+/// too.
+pub(crate) fn replaced(plan: LogicalPlan, f: &mut dyn FnMut(bool, &Placeholder) -> Option<Expr>) -> Result<Transformed<LogicalPlan>> {
+    let below = inputs_mapped(plan, &mut |p| replaced(p, f))?.transform_data(|p| subqueries_mapped(p, &mut |p| replaced(p, f)))?;
+    let reads = any_expr(&below.data, &mut |e| matches!(e, Expr::Placeholder(_)));
+    let limit = matches!(below.data, LogicalPlan::Limit(_));
+    let mut value = |e: Expr| {
+        let new = match &e {
+            Expr::Placeholder(p) => f(limit, p),
+            _ => None,
+        };
+        Ok(new.map_or_else(|| Transformed::no(e), Transformed::yes))
+    };
+    let own = below.transform_data(|p| if reads { named_exprs(p, &mut |e| expr_up(e, &mut value)) } else { Ok(Transformed::no(p)) })?;
+    if !own.transformed {
+        return Ok(own);
     }
-
-    fn value(&mut self, e: Expr) -> Transformed<Expr> {
-        let Expr::Placeholder(p) = &e else { return Transformed::no(e) };
-        match p.id.strip_prefix('$').and_then(|name| self.given.get(name)) {
-            Some(v) => Transformed::yes(Expr::Literal(ScalarValue::clone(v), None)),
-            None => {
-                self.missing.insert(p.id.clone());
-                Transformed::no(e)
-            }
-        }
-    }
+    own.map_data(|p| match p {
+        LogicalPlan::Values(v) => LogicalPlanBuilder::values(v.values)?.build(), // (its columns' types are its values')
+        p => p.recompute_schema(),
+    })
 }
 
 #[cfg(test)]

@@ -567,11 +567,26 @@ impl App {
             let peak = &crate::query::peak_pool(&ctx); // (this statement's own memory pool: the peak its cost reports; the closure below runs again on a retry)
             let parse = &parse;
             let out = crate::query::frugally(&self.lake.node, &ctx, |ctx| async move {
-                let df = crate::engine::sql_from(&ctx, query, parse.get(), params).await?; // (from its parse, handed down or made for what it names)
-                crate::query::mark("parsed to logical plan");
-                let (state, logical) = df.into_parts(); // (its columns noted as it was planned: `engine::sql_from`)
-                let logical = crate::query::capped(logical, cap)?; // (one row more than it may have: it was cut, `answer::cut`)
-                let logical = state.optimize(&logical).map_err(|e| crate::query::said(&state, e))?; // (as `create_physical_plan`, the plan it optimized kept: what its filters were about, `learned.rs`)
+                // (the plan of a statement like it, with its values and its tables as they are now: `kept_plans`)
+                let form = cap.is_none().then(|| crate::kept_plans::asked(&self.lake, &ctx, query, params)).flatten();
+                let kept = match &form {
+                    Some(f) => Box::pin(f.plan(&ctx)).await,
+                    None => None,
+                };
+                let (state, logical) = match kept {
+                    Some(kept) => kept,
+                    None => {
+                        let df = crate::engine::sql_from(&ctx, query, parse.get(), params).await?; // (from its parse, handed down or made for what it names)
+                        crate::query::mark("parsed to logical plan");
+                        let (state, logical) = df.into_parts(); // (its columns noted as it was planned: `engine::sql_from`)
+                        let logical = crate::query::capped(logical, cap)?; // (one row more than it may have: it was cut, `answer::cut`)
+                        let logical = state.optimize(&logical).map_err(|e| crate::query::said(&state, e))?; // (as `create_physical_plan`, the plan it optimized kept: what its filters were about, `learned.rs`)
+                        if let Some(f) = &form {
+                            Box::pin(f.keep(&ctx, parse.get(), &logical)).await;
+                        }
+                        (state, logical)
+                    }
+                };
                 crate::query::mark("optimized plan");
                 let plan = state.query_planner().create_physical_plan(&logical, &state).await?;
                 crate::query::mark("physical plan");

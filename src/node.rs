@@ -9783,6 +9783,119 @@ mod tests {
         Ok(texts(crate::statement::whole(ran).await?.rows).join("\n"))
     }
 
+    /// A statement sent again with other values takes the plan kept for its form (`kept_plans`) and answers as one planned for its
+    /// own values does: over rows in the log, in files and in both, with a LIMIT of its own, a value its column's type can't
+    /// hold, and once its table is another one of the name. One where a value says more than what is compared is planned each time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_statement_sent_again_takes_the_plan_kept_for_its_form() {
+        async {
+            use datafusion::scalar::ScalarValue::{Int32, Int64, Utf8};
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| {
+                let (app, node, sql) = (app.clone(), node.clone(), sql.to_string());
+                async move { run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let ask = |sql: String, values: Vec<datafusion::scalar::ScalarValue>| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let params: Vec<_> = values.into_iter().enumerate().map(|(i, v)| ((i + 1).to_string(), v)).collect();
+                    let front = crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap();
+                    let rows = app.query_front(&front, &params, Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string()
+                }
+            };
+            run("CREATE TABLE c (id INT PRIMARY KEY, name TEXT NOT NULL, city TEXT)").await;
+            run("CREATE TABLE o (id BIGINT PRIMARY KEY, customer INT, total NUMERIC(10, 2))").await;
+            run("CREATE TABLE plain (id BIGINT, v TEXT)").await;
+            run("INSERT INTO c SELECT i, 'n' || i, 'c' || i % 5 FROM generate_series(1, 50) g(i)").await;
+            run("INSERT INTO o SELECT i, i % 50 + 1, i FROM generate_series(1, 200) g(i)").await;
+            run("INSERT INTO plain SELECT i, 'v' || i FROM generate_series(1, 50) g(i)").await;
+            let (int, big, text) = (|v| Int32(Some(v)), |v| Int64(Some(v)), |v: &str| Utf8(Some(v.into())));
+            // (each statement, its runs' values, and whether a plan is kept for it)
+            let asked = |kept: bool| match kept {
+                true => vec![
+                    ("SELECT name FROM c WHERE city = $1 AND id > $2 ORDER BY id", vec![vec![text("c1"), int(3)], vec![text("c2"), int(9)], vec![text("c3"), int(0)], vec![text("none"), int(0)]]),
+                    ("SELECT upper(name) AS n FROM c WHERE id + 0 = $1", vec![vec![big(3)], vec![big(4)], vec![big(5_000_000_000)], vec![big(6)]]),
+                    ("SELECT o.id, c.name FROM o JOIN c ON c.id = o.customer WHERE o.total < $1 ORDER BY o.id DESC LIMIT 3", vec![vec![int(20)], vec![int(120)], vec![int(77)], vec![int(1)]]),
+                    ("SELECT v FROM plain WHERE id BETWEEN $1 AND $2 ORDER BY id", vec![vec![big(1), big(3)], vec![big(4), big(4)], vec![big(9), big(7)], vec![big(48), big(90)]]),
+                    ("SELECT name FROM c WHERE EXISTS (SELECT 1 FROM o WHERE o.customer = c.id AND o.id > $1) ORDER BY id", vec![vec![big(190)], vec![big(198)], vec![big(0)], vec![big(500)]]),
+                    ("SELECT id FROM o WHERE customer IN ($1, $1 + 1, $1 * 2) AND total > $2 % 7 ORDER BY id", vec![vec![int(3), big(9)], vec![int(20), big(6)], vec![int(1), big(0)], vec![int(49), big(13)]]),
+                    ("SELECT name FROM c WHERE name LIKE '%' || $1 || '%' AND id BETWEEN $2 AND $2 + 20 ORDER BY id", vec![vec![text("1"), int(3)], vec![text("n2"), int(9)], vec![text("%"), int(40)], vec![text("_4"), int(20)]]),
+                    ("SELECT count(*) AS n FROM o", vec![vec![], vec![], vec![]]),
+                ],
+                false => vec![
+                    ("SELECT name FROM c WHERE $1 = 'all' OR city = $1 ORDER BY id", vec![vec![text("all")], vec![text("c1")], vec![text("all")], vec![text("c2")]]),
+                    ("SELECT id FROM plain WHERE id > $1 AND now() IS NOT NULL ORDER BY id", vec![vec![big(47)], vec![big(48)], vec![big(49)]]),
+                ],
+            };
+            let plans = app.lake.state::<crate::kept_plans::KeptPlans>().unwrap();
+            let as_text = |sql: &str, values: &[datafusion::scalar::ScalarValue]| {
+                values.iter().enumerate().rev().fold(sql.to_string(), |s, (i, v)| s.replace(&format!("${}", i + 1), &match v {
+                    Utf8(Some(t)) => format!("'{t}'"),
+                    v => v.to_string(),
+                }))
+            };
+            for state in ["in the log", "in files", "in both", "in files and the log, rows changed"] {
+                match state {
+                    "in files" => _ = app.tier_all(0).await.unwrap(),
+                    "in both" => _ = (run("INSERT INTO c VALUES (51, 'n51', 'c1')").await, run("INSERT INTO plain VALUES (51, 'v51')").await),
+                    "in files and the log, rows changed" => _ = (run("UPDATE c SET city = 'c2' WHERE id = 11").await, run("DELETE FROM o WHERE id = 200").await),
+                    _ => (),
+                }
+                for kept in [true, false] {
+                    for (sql, runs) in asked(kept) {
+                        for _ in 0..4 {
+                            for values in &runs {
+                                assert_eq!(ask(sql.into(), values.clone()).await, ask(format!("{} -- {}", as_text(sql, values), uuid::Uuid::new_v4()), vec![]).await, "{state}: {sql} {values:?}");
+                            }
+                        }
+                        let before = plans.taken();
+                        ask(sql.into(), runs[1].clone()).await;
+                        assert_eq!(plans.taken() - before, kept as u64, "{state}: {sql}");
+                    }
+                }
+            }
+            // (a value that is worked out and doesn't fit is refused by a kept plan too)
+            let front = crate::routines::expand_front(&app.lake, asked(true)[5].0, &node.scope).await.unwrap();
+            let refused = app.query_front(&front, &[("1".into(), int(i32::MAX)), ("2".into(), Int64(Some(i64::MAX)))], Some("0"), &node.scope).await;
+            assert!(refused.is_ok(), "{refused:?}");
+            let most = "SELECT v FROM plain WHERE id = $1 * 2";
+            for i in 0..9 {
+                ask(most.into(), vec![big(i)]).await;
+            }
+            let front = crate::routines::expand_front(&app.lake, most, &node.scope).await.unwrap();
+            let refused = app.query_front(&front, &[("1".into(), big(i64::MAX))], Some("0"), &node.scope).await.unwrap_err();
+            assert!(format!("{refused:#}").contains("out of range"), "{refused:#}");
+            // (a LIMIT's value has a plan of its own, and NULL none)
+            let page = "SELECT name FROM c WHERE id > $1 ORDER BY id LIMIT $2";
+            for _ in 0..4 {
+                for (from, most) in [(3, 2), (4, 5), (9, 2), (1, 5)] {
+                    let rows = ask(page.into(), vec![int(from), big(most)]).await;
+                    assert_eq!(rows, ask(format!("SELECT name FROM c WHERE id > {from} ORDER BY id LIMIT {most} -- {}", uuid::Uuid::new_v4()), vec![]).await, "{from} {most}");
+                }
+            }
+            let before = plans.taken();
+            ask(page.into(), vec![int(7), big(5)]).await;
+            assert_eq!(plans.taken() - before, 1, "a LIMIT it had before");
+            assert_eq!(ask(page.into(), vec![Int32(None), big(5)]).await.lines().count(), 4, "a NULL meets no row");
+            assert_eq!(plans.taken() - before, 1, "a NULL is planned");
+            // (a table changed, and another one of its name)
+            let all = "SELECT * FROM plain WHERE id = $1";
+            for i in 1..6 {
+                ask(all.into(), vec![big(i)]).await;
+            }
+            run("ALTER TABLE plain ADD COLUMN w INT DEFAULT 7").await;
+            assert!(ask(all.into(), vec![big(3)]).await.contains("| 3  | v3 | 7 |"), "its new column");
+            run("DROP TABLE plain").await;
+            run("CREATE TABLE plain (id TEXT, v INT)").await;
+            run("INSERT INTO plain VALUES ('3', 9)").await;
+            assert!(ask(all.into(), vec![text("3")]).await.contains("| 3  | 9 |"), "another table");
+            marks.abort();
+        }
+        .await
+    }
+
     /// `/lookup`'s key (`statement::key_row`) is read as its columns' types, never written into SQL text: a merge table's date
     /// key finds its row (it was read as `d = 2026-12-19`, a sum, and found none), a text key with a quote is a value like any
     /// other (it was refused), an ordered table's two-part key, a column's name with a quote, gives the key's row, a key of the
