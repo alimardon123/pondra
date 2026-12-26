@@ -144,7 +144,8 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             order: 7,
             words: vec!["percent", "tablesample", "struct", "materialized", "filter", "tblproperties", "top", "like", "ilike", "similar", "value", "using", "nothing"],
             // (an INSERT with an alias, not each INSERT: a hook's trigger has its text parsed once more, a bulk INSERT's too)
-            marks: vec![&["%"], &["insert", "into", crate::passes::NAME, "as"], &["insert", "into", "table", crate::passes::NAME, "as"]],
+            marks: vec![&["%"], &["insert", "into", crate::passes::NAME, "as"], &["insert", "into", "table", crate::passes::NAME, "as"],
+                &["into", crate::passes::NAME, "by"], &["into", "table", crate::passes::NAME, "by"]],
             literals: true,
             run: Run::Parse(Parse {
                 claims: "spelled",
@@ -159,6 +160,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                     "SELECT x, * NOT ILIKE 'a%' FROM t",
                     "SELECT sum(CASE value WHEN 3 THEN 1 ELSE 0 END) AS n FROM range(0, 5)",
                     "INSERT INTO t AS x (id, n) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = x.n + excluded.n",
+                    "INSERT INTO t BY NAME SELECT 1 AS id",
                     "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND s.v IS NULL THEN DO NOTHING WHEN MATCHED THEN DELETE",
                 ],
                 hook: Hook::Statement(respelled),
@@ -1405,6 +1407,7 @@ fn using_sample(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Par
 ///   `CASE VALUE …` there as a named argument, JSON's `key VALUE value`, and fails at what follows. Quoted, as the name
 ///   it is.
 /// - Postgres's `INSERT INTO t AS x …` (`insert_alias`).
+/// - DuckDB's and Spark's `INSERT INTO t BY NAME query` (`by_name::marked`).
 /// - A `MERGE`'s `WHEN … THEN DO NOTHING`, Postgres's and DuckDB's: `nothing_done`.
 ///
 /// The statement's own tokens are kept wherever the spelling keeps them, so an error points into the text. A statement
@@ -1512,6 +1515,9 @@ fn respelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Parser
         }
         if r.is(i, K::INSERT) && r.is(i + 1, K::INTO) {
             edits.extend(insert_alias(&r, i + 2));
+        }
+        if r.is(i, K::INTO) {
+            edits.extend(crate::by_name::marked(&r, i + 1));
         }
         // (`CASE value` and `NOT value`: the column, not a named argument's VALUE)
         if (r.is(i, K::CASE) || r.is(i, K::NOT)) && r.is(i + 1, K::VALUE) {
@@ -5474,19 +5480,6 @@ fn described(sql: &str) -> Option<String> {
         (false, false) if FILE.is_match(what) => Some(what.to_string()),
         _ => None,
     }
-}
-
-/// DuckDB's `INSERT INTO t BY NAME SELECT …` (or `FROM …`): each of the query's columns into the table's column of its
-/// name, as `INSERT INTO t (y, id) SELECT …` names them. None for any other text.
-pub async fn by_name<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Result<Option<String>> {
-    static BY_NAME: crate::text::Look = crate::text::Look::new(&["insert"], || {
-        Regex::new(r#"(?is)^(\s*insert\s+(?:or\s+\w+\s+)?into\s+(?:"(?:[^"]|"")+"|[\w$-]+)(?:\s*\.\s*(?:"(?:[^"]|"")+"|[\w$-]+))*)\s+by\s+name\s+(.+?)\s*;?\s*$"#).expect("a regex")
-    });
-    let Some(m) = BY_NAME.captures(sql) else { return Ok(None) };
-    let (into, rows) = (&m[1], &m[2]);
-    let cols = Box::pin(crate::asks::answer(host, Ask::Columns(format!("SELECT * FROM ({rows}) AS __by_name LIMIT 0")))).await?;
-    ensure!(!cols.is_empty(), "INSERT … BY NAME: the query has no columns to match by name");
-    Ok(Some(format!("{into} ({}) {rows}", cols.iter().map(|c| name(&c.name)).collect::<Vec<_>>().join(", "))))
 }
 
 // ---------------------------------------------------------------- SUMMARIZE

@@ -393,8 +393,6 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
     if let Some(q) = crate::friendly::show_columns(host, sql).await? {
         return Ok(Expanded::of_text(q)); // (SHOW COLUMNS as DESCRIBE names the types)
     }
-    let by_name = crate::friendly::by_name(host, sql).await?; // (DuckDB's INSERT … BY NAME, the query's columns named)
-    let sql: &str = by_name.as_deref().unwrap_or(sql);
     // (then the text's passes, in order: `t AT (VERSION => n)`, ADR-043; `PIVOT t ON g`, `[x FOR x IN l]`, DuckDB's ASOF … ON; FINAL and RUNNING before a
     // measure, a subquery before MATCH_RECOGNIZE: each as SQL that parses)
     let (text, fired) = passes.text_from(sql, (sql == input).then_some(fired))?; // (the text scanned once for its passes' triggers, unless one rewrote it)
@@ -565,7 +563,7 @@ mod tests {
     #[test]
     fn the_builds_tree_passes_in_order() {
         let names: Vec<&str> = trees().all().iter().map(|p| p.name).collect();
-        assert_eq!(names, ["collations.read", "headings.made", "sparksql.inline", "sparksql.schemas", "diff.calls", "about.placed", "agent_checks.check", "measures.calls", "measures.rewrite", "expander.expand", "sparksql.rules", "sparksql.generators", "pattern.rewrite", "pg_casts.rewrite", "meant.rewrite", "sort_names.rewrite", "friendly.rewrite", "using.rewrite", "rollups.read", "beside_rows.split", "past_names.queries"]);
+        assert_eq!(names, ["collations.read", "headings.made", "sparksql.inline", "sparksql.schemas", "by_name.listed", "diff.calls", "about.placed", "agent_checks.check", "measures.calls", "measures.rewrite", "expander.expand", "sparksql.rules", "sparksql.generators", "pattern.rewrite", "pg_casts.rewrite", "meant.rewrite", "sort_names.rewrite", "friendly.rewrite", "using.rewrite", "rollups.read", "beside_rows.split", "past_names.queries"]);
         let mut t = Trees::default();
         t.add(TreePass { name: "b", order: 2, looks: &[], run: none });
         t.add(TreePass { name: "a", order: 1, looks: &[], run: none });

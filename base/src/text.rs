@@ -141,14 +141,16 @@ pub fn first_word(sql: &str) -> &str {
     }
 }
 
-/// `sql` with nothing around its statement: spaces where the comments before its first word stood, so each place in it is the
-/// one it was, and nothing where those after its last did. What reads a statement by its text reads this (the front, `write::parse`,
-/// `statement::plain_statement`, `routines::one`), so a comment beside it, as dbt and other tools put there, changes no answer; the history and an object's
-/// kept text have it as it was sent. (Only a text that ends as a comment may is walked to find where its code ends.)
+/// `sql` with nothing around its statement: spaces where the comments before its first word stood, and those between its first
+/// words (`CREATE /* x */ TABLE t (…) TTL …`), so each place in it is the one it was, and nothing where those after its last did.
+/// What reads a statement by its text reads this (the front, `write::parse`, `statement::plain_statement`, `routines::one`), so a
+/// comment there, as dbt and other tools put it, changes no answer; the history and an object's kept text have it as it was sent.
+/// (Only a text that ends as a comment may is walked to find where its code ends.)
 pub fn uncommented(sql: &str) -> std::borrow::Cow<'_, str> {
     let (lead, mut s) = (sql.len() - first_word(sql).len(), sql.trim_end());
     let (leads, trails) = (!sql[..lead].trim_start().is_empty(), s.ends_with("*/") || s.rsplit('\n').next().is_some_and(|line| line.contains("--")));
-    if lead == sql.len() || (leads || trails) && sql.contains("/*!") {
+    let among = among_first_words(sql, lead);
+    if lead == sql.len() || (leads || trails || !among.is_empty()) && sql.contains("/*!") {
         return sql.into(); // (no statement in it, or MySQL's `/*! … */`, whose words are code: refused by name, `hint`)
     }
     if trails {
@@ -160,10 +162,47 @@ pub fn uncommented(sql: &str) -> std::borrow::Cow<'_, str> {
         });
         s = &s[..end];
     }
-    match leads {
-        false => s.into(),
-        true => sql[..lead].chars().map(|c| if c == '\n' { c } else { ' ' }).chain(s[lead..].chars()).collect::<String>().into(),
+    if !leads && among.is_empty() {
+        return s.into();
     }
+    let mut out = String::with_capacity(s.len());
+    let mut at = 0;
+    for blank in std::iter::once(0..lead).chain(among).filter(|b| b.end <= s.len()) {
+        out.push_str(&s[at..blank.start]);
+        out.extend(s[blank.clone()].chars().map(|c| if c == '\n' { c } else { ' ' }));
+        at = blank.end;
+    }
+    out.push_str(&s[at..]);
+    out.into()
+}
+
+/// Where the comments between a statement's first words stand, from `at` to the first thing in it that isn't a word or a quoted
+/// name (a bracket, a string, an operator). Not a hint, `/*+ … */`, which says something.
+fn among_first_words(sql: &str, mut at: usize) -> Vec<std::ops::Range<usize>> {
+    let (b, mut found) = (sql.as_bytes(), vec![]);
+    while let Some(&c) = b.get(at) {
+        let rest = &b[at..];
+        at = match c {
+            _ if rest.starts_with(b"--") => {
+                let end = rest.iter().position(|&c| c == b'\n').map_or(sql.len(), |n| at + n);
+                found.push(at..end);
+                end
+            }
+            _ if rest.starts_with(b"/*") && !rest.starts_with(b"/*+") => {
+                let end = at + comment_end(&sql[at..]);
+                found.push(at..end);
+                end
+            }
+            // (one with a backslash may be another language's string, whose end isn't told here)
+            b'"' | b'`' => match rest[1..].iter().position(|&x| x == c || x == b'\\') {
+                Some(n) if rest[1 + n] == c => at + n + 2,
+                _ => break,
+            },
+            _ if c.is_ascii_alphanumeric() || c.is_ascii_whitespace() || matches!(c, b'_' | b'.') || !c.is_ascii() => at + 1,
+            _ => break,
+        };
+    }
+    found
 }
 
 /// Where the comment `s` starts with ends: past the `*/` that closes its first `/*`, those between nesting (the text's
@@ -1735,14 +1774,20 @@ mod tests {
         assert_eq!(first_word("/**/SELECT 1"), "SELECT 1");
         assert_eq!(first_word("/* never closed SELECT 1"), "");
         assert_eq!(first_word("SELECT 1 /* a */"), "SELECT 1 /* a */");
-        // (`uncommented`: both ends, each place where it was, the comments inside kept)
+        // (`uncommented`: both ends and between the first words, each place where it was; the comments further in kept)
         for (sent, read) in [
             ("SHOW TABLES", "SHOW TABLES"),
             (" SHOW TABLES ;\n", " SHOW TABLES ;"),
             ("-- \u{e9}\n/* b */ SHOW TABLES -- c", "    \n        SHOW TABLES"),
             ("SELECT '-- x' /* a */ -- b\n/* c */", "SELECT '-- x'"),
-            ("SELECT 1 -- a\n+ 1", "SELECT 1 -- a\n+ 1"),
-            ("SELECT 1 -- a\n+ 1 -- b", "SELECT 1 -- a\n+ 1"),
+            ("SELECT 1 + 1 -- a\n+ 1", "SELECT 1 + 1 -- a\n+ 1"),
+            ("SELECT 1 + 1 -- a\n+ 1 -- b", "SELECT 1 + 1 -- a\n+ 1"),
+            ("CREATE /* a */ TABLE -- b\n\"T\"/* c */ (id INT) /* d */ TTL t", "CREATE         TABLE     \n\"T\"        (id INT) /* d */ TTL t"),
+            ("-- a\nINSERT INTO /* b */ t /* c */ BY NAME SELECT 'x /* d */' /* e */", "    \nINSERT INTO         t         BY NAME SELECT 'x /* d */'"),
+            (r#"SELECT "a\" /* b */ c" FROM t"#, r#"SELECT "a\" /* b */ c" FROM t"#),
+            ("SELECT /*+ BROADCAST(t) */ x /* a */ FROM t", "SELECT /*+ BROADCAST(t) */ x /* a */ FROM t"),
+            ("SHOW /*! x */ TABLES", "SHOW /*! x */ TABLES"),
+            ("SHOW TABLES /* never closed", "SHOW TABLES"),
             ("SELECT '--'", "SELECT '--'"),
             ("DO $$ -- in\n$$ /* out */", "DO $$ -- in\n$$"),
             ("-- only this", "-- only this"),

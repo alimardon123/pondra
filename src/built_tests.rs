@@ -722,6 +722,7 @@ mod passes {
                 (Phase::Wants, "sparksql.schemas"), // (a tree pass's look: Spark's `schema_of_xml` of a literal, folded to its own)
                 (Phase::Wants, "sparksql.rules"), // (Spark's functions that are Pondra's SQL, `spark_count_if(…)` written out)
                 (Phase::Wants, "sparksql.generators"), // (a tree pass's look: a select's generator, its columns by its source's type)
+                (Phase::Wants, "by_name.wanted"), // (a tree pass's look: an INSERT … BY NAME, its query's columns listed)
                 (Phase::Wants, "friendly.forms"),
                 (Phase::Wants, "friendly.marked"),
                 (Phase::Wants, "friendly.aliases"),
