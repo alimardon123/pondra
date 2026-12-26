@@ -2,14 +2,13 @@
 //! the group of a row of two or more keys column by column (a hash of each, a probe, then each column compared in a
 //! pass of its own), and of one string key by its bytes: TPC-H q1's `GROUP BY l_returnflag, l_linestatus` took
 //! 14.6 ns a row at SF10, a third of the query. Here a row's key is one 128-bit word a column, read once: a
-//! fixed-width value's bits, a string of 12 bytes or fewer its view (which holds all of it), a longer one its view in
-//! bytes of ours that hold each such string once (`Longs`), NULL a word no value has; and its group is found with one
-//! hash and one probe of a table that stays in cache.
+//! fixed-width value's bits, a string of 12 bytes or fewer its view (which holds all of it), NULL a word no value
+//! has; and its group is found with one hash and one probe of a table that stays in cache.
 //!
 //! The answer is the same: the same accumulators, made as DataFusion makes them, take the same rows, arguments and
 //! filters, and the output is the partial aggregate's (its group columns, then each accumulator's state). Past `most`
 //! groups, once more than half of `most / 2` or more rows began a group of their own (a sign of many), at a batch with a
-//! string longer than `LONG` bytes in a key, or where the memory pool refuses the table's growth,
+//! string longer than 12 bytes in a key, or where the memory pool refuses the table's growth,
 //! the groups so far go up as they are and the rest of the input, that batch first, goes to DataFusion's own partial
 //! aggregate: a partial aggregate may send a group up more than once (DataFusion's does when memory runs short), and
 //! the final one merges them.
@@ -18,6 +17,10 @@
 //! filter and no DISTINCT or ordered aggregate, whose keys are of the types `Kind` takes and are two or more columns or a
 //! string one (one fixed-width key DataFusion finds about as fast); last of the physical rules. To everything that looks
 //! at a plan it stays the partial aggregate it was (`shown`).
+//!
+//! Longer strings are taken for grouping sets (`sets_once`), which look a row up once here and once a set otherwise: a longer
+//! string's word is its view in bytes of ours that hold each such string once (`Longs`). For one set DataFusion's finds such
+//! rows' groups as fast (TPC-DS q43, q62 and q99, by a store's, a warehouse's and a shipping's names: 1.04 to 1.08 with it).
 
 use datafusion::arrow::array::{Array, ArrayData, ArrayRef, AsArray, BinaryViewArray, BooleanArray, RecordBatch};
 use datafusion::arrow::buffer::{BooleanBuffer, Buffer, MutableBuffer, NullBuffer};
@@ -49,7 +52,7 @@ use std::sync::{Arc, Mutex};
 /// no longer stays in cache, and DataFusion's finds a group as fast.
 pub const MOST: usize = 1 << 13;
 
-/// The longest string a key's word stands for: with `MOST` groups each column's are 2 MB at most, and a longer one costs
+/// The longest string a key's word stands for where it is a longer one's too: with `MOST` groups each column's are 2 MB at most, and a longer one costs
 /// more to read than to find.
 const LONG: u32 = 256;
 
@@ -349,6 +352,7 @@ struct Run {
     /// Each key column's words where they are worked out (`Src::Words`), and its longer strings.
     worked: Vec<Vec<u128>>,
     longs: Vec<Longs>,
+    longest: u32,
     groups: Vec<usize>,
     memory: MemoryReservation,
     baseline: BaselineMetrics,
@@ -408,7 +412,7 @@ impl Run {
             Kind::View => views(column).iter().enumerate().filter(|(r, v)| **v as u32 > SHORT && is(*r)).map(|(_, v)| *v as u32).max().unwrap_or(0),
             _ => 0,
         };
-        if longest > LONG {
+        if longest > self.longest {
             return None;
         }
         if nulls.is_none() && longest <= SHORT {
@@ -553,6 +557,8 @@ impl ExecutionPlan for Rest {
 pub(crate) struct Few {
     kinds: Vec<Kind>,
     most: usize,
+    /// The longest string of a key it takes: `SHORT`, or `LONG` for grouping sets.
+    longest: u32,
     metrics: ExecutionPlanMetricsSet,
     /// The aggregates each partition handed its rows on to, so what they did shows with what this did.
     handed: Arc<Mutex<Vec<Arc<dyn ExecutionPlan>>>>,
@@ -561,7 +567,7 @@ pub(crate) struct Few {
 impl Few {
     /// `plan` (a partial `AggregateExec` the module's doc names) with groups found here while there are `most` or
     /// fewer; None for any other plan, or one by a number alone, whose groups DataFusion's finds as fast.
-    fn of(plan: &Arc<dyn ExecutionPlan>, most: usize) -> Result<Option<Few>> { Ok(Few::over(plan, most)?.filter(|f| f.kinds.len() > 1 || f.kinds == [Kind::View])) }
+    fn of(plan: &Arc<dyn ExecutionPlan>, most: usize) -> Result<Option<Few>> { Ok(Few::over(plan, most)?.filter(|f| f.kinds.len() > 1 || f.kinds == [Kind::View]).map(|f| Few { longest: SHORT, ..f })) }
 
     /// The same, by a number alone too (`sets_once`).
     pub(crate) fn over(plan: &Arc<dyn ExecutionPlan>, most: usize) -> Result<Option<Few>> {
@@ -579,7 +585,7 @@ impl Few {
         }
         let schema = g.group_schema(&a.input_schema())?;
         let Some(kinds) = schema.fields().iter().map(|f| Kind::of(f.data_type())).collect::<Option<Vec<_>>>() else { return Ok(None) };
-        Ok(Some(Few { kinds, most, metrics: ExecutionPlanMetricsSet::new(), handed: Default::default() }))
+        Ok(Some(Few { kinds, most, longest: LONG, metrics: ExecutionPlanMetricsSet::new(), handed: Default::default() }))
     }
 
     fn run(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, ctx: &Arc<TaskContext>) -> Result<Run> {
@@ -599,6 +605,7 @@ impl Few {
             accs,
             worked: self.kinds.iter().map(|_| vec![]).collect(),
             longs: self.kinds.iter().map(|_| Longs::default()).collect(),
+            longest: self.longest,
             groups: vec![],
             memory: MemoryConsumer::new(format!("FewGroups[{partition}]")).register(ctx.memory_pool()),
             baseline: BaselineMetrics::new(&self.metrics, partition),

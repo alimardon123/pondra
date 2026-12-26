@@ -1,7 +1,7 @@
 //! A ROLLUP's, a CUBE's and GROUPING SETS' partial aggregate that looks each row up once while the groups are few: by all the keys, in
 //! `few_groups`' table. Those groups then go up once for each set, as DataFusion's puts each row in once for each: with the set's
 //! keys, NULLs in the others' places, and the same states. DataFusion's looks each row up by every set, so a CUBE of three keys does
-//! eight times. Once there are too many groups, the rows left go to DataFusion's.
+//! eight times. Once there are too many groups, the rows left go to DataFusion's; longer strings in a key do not (`few_groups::Longs`).
 //!
 //! The answer is the same: what goes up are a partial aggregate's rows (its keys, the set, the states), and the final aggregate
 //! merges them as it merges those of the partitions. One of the sets must be of all the keys, so that its groups are no more than
@@ -88,13 +88,13 @@ mod tests {
     use datafusion::prelude::SessionConfig;
     use std::sync::Arc;
 
-    /// ROLLUP, CUBE and GROUPING SETS answer as a GROUP BY of each set does, over few groups and many, NULL keys, filters that leave
-    /// few rows and none, and aggregates of one state and of several; and the few are found once, the many handed on.
+    /// ROLLUP, CUBE and GROUPING SETS answer as a GROUP BY of each set does, over few groups and many, NULL keys, strings longer than
+    /// a view holds and than `few_groups::LONG` (which go to DataFusion's), filters that leave few rows and none, and aggregates of one state and of several; and the few are found once, the many handed on.
     #[tokio::test]
     async fn sets_answer_as_a_group_by_of_each() {
         let ctx = crate::engine::session(SessionConfig::new().with_target_partitions(3).with_batch_size(512), Arc::new(RuntimeEnv::default()));
         let made = "CREATE TABLE t AS SELECT CASE WHEN v % 7 = 0 THEN NULL ELSE v % 5 END AS a, arrow_cast('a key of some length ' || (v % 11), 'Utf8View') AS b, v * 7919 % 30011 AS c, DATE '2024-01-01' + CAST(v % 9 AS INT) AS d,
-            CASE WHEN v % 13 = 0 THEN NULL ELSE v * 31 % 1000 END AS x, CAST(v * 37 % 1001 AS DECIMAL(12, 2)) / 4 AS m, CAST(v % 64 AS DOUBLE) / 8 AS f FROM generate_series(1, 40000) s(v)";
+            CASE WHEN v % 13 = 0 THEN NULL ELSE v * 31 % 1000 END AS x, CAST(v * 37 % 1001 AS DECIMAL(12, 2)) / 4 AS m, CAST(v % 64 AS DOUBLE) / 8 AS f, arrow_cast(repeat('word ', CAST(v % 3 AS INT) * 30 + 3), 'Utf8View') AS e FROM generate_series(1, 40000) s(v)";
         ctx.sql(made).await.unwrap().collect().await.unwrap();
         let rows = |sql: String| {
             let ctx = ctx.clone();
@@ -108,7 +108,7 @@ mod tests {
             }
         };
         let aggs = "count(*), count(x), sum(x), min(b), max(d), avg(m), sum(m), avg(f), stddev(x), sum(x) FILTER (WHERE c % 2 = 0), bool_or(x > 990), min(x) FILTER (WHERE x > 995)";
-        for (by, handed) in [("ROLLUP (a, b)", "handed_on=0"), ("ROLLUP (a)", "handed_on=0"), ("CUBE (c, b)", "handed_on=3")] {
+        for (by, handed) in [("ROLLUP (a, b)", "handed_on=0"), ("ROLLUP (a)", "handed_on=0"), ("CUBE (c, b)", "handed_on=3"), ("ROLLUP (e)", "handed_on=3")] {
             let ran = rows(format!("EXPLAIN ANALYZE SELECT count(*), sum(x) FROM t GROUP BY {by}")).await.join("\n");
             assert!(ran.contains(handed), "{by}: {ran}");
         }
@@ -116,6 +116,7 @@ mod tests {
             ("ROLLUP (a, b)", vec!["a, b", "a, NULL", "NULL, NULL"]),
             ("CUBE (d, a)", vec!["d, a", "d, NULL", "NULL, a", "NULL, NULL"]),
             ("ROLLUP (a)", vec!["a", "NULL"]),
+            ("ROLLUP (e, a)", vec!["e, a", "e, NULL", "NULL, NULL"]),
             ("ROLLUP (c, b)", vec!["c, b", "c, NULL", "NULL, NULL"]),
             ("GROUPING SETS ((a, d), (d), (d))", vec!["a, d", "NULL, d", "NULL, d"]),
         ] {
