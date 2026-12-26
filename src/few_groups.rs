@@ -8,9 +8,10 @@
 //! The answer is the same: the same accumulators, made as DataFusion makes them, take the same rows, arguments and
 //! filters, and the output is the partial aggregate's (its group columns, then each accumulator's state). Past `most`
 //! groups, once more than half of `most / 2` or more rows began a group of their own (a sign of many), at a batch whose
-//! longer texts are too much to keep or whose groups aren't known to be few, or where the memory pool refuses the table's growth, the groups so far go up as they are and the rest of the input, that batch first, goes to DataFusion's own partial
-//! aggregate: a partial aggregate may send a group up more than once (DataFusion's does when memory runs short), and
-//! the final one merges them.
+//! longer texts are too much to keep or whose groups aren't known to be few for the rows, or where the memory pool
+//! refuses the table's growth, the groups so far go up as they are and the rest of the input, that batch first, goes to
+//! DataFusion's own partial aggregate: a partial aggregate may send a group up more than once (DataFusion's does when
+//! memory runs short), and the final one merges them.
 //!
 //! `FewGroups` has each partial aggregate of one grouping set run so, of input in no order, with no limit, no dynamic
 //! filter and no DISTINCT or ordered aggregate, whose keys are of the types `Kind` takes and are two or more columns or a
@@ -43,8 +44,7 @@ use crate::places::Places;
 use crate::shown::{Runs, ShownExec};
 use crate::texts::{self, views, Texts};
 use futures::{Stream, StreamExt, TryStreamExt};
-use std::cell::LazyCell;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Groups a partial aggregate keeps in its own table before it hands the rest of its input on: past them the table
 /// no longer stays in cache, and DataFusion's finds a group as fast.
@@ -273,6 +273,16 @@ pub(crate) fn accumulator(a: &Arc<AggregateFunctionExpr>) -> Result<Box<dyn Grou
     Ok(Box::new(GroupsAccumulatorAdapter::new(move || a.create_accumulator())))
 }
 
+/// How many rows the tables' counts expect `plan` to give, in one partition or all.
+fn counted(counts: &StatisticsContext, plan: &Arc<dyn ExecutionPlan>, partition: Option<usize>) -> Option<usize> { counts.compute(plan.as_ref(), &StatisticsArgs::new().with_partition(partition)).ok()?.num_rows.get_value().copied() }
+
+/// Whether the tables' counts say that the groups of `grouped` are few for the rows that each partition gets.
+fn known_few(grouped: &Arc<dyn ExecutionPlan>) -> bool {
+    let (counts, input) = (StatisticsContext::new(), grouped.children()[0]);
+    let parts = input.properties().partitioning.partition_count().max(1);
+    counted(&counts, grouped, None).zip(counted(&counts, input, None)).is_some_and(|(groups, rows)| groups <= rows / parts / ROWS_A_GROUP)
+}
+
 /// One partition's run: its groups' keys and the accumulators.
 struct Run {
     shown: Arc<dyn ExecutionPlan>,
@@ -284,7 +294,7 @@ struct Run {
     texts: Vec<Texts>,
     /// Whether longer texts are kept: where the tables' counts say that their groups are few for the rows that come. Where they are
     /// many, or unknown, finding a few thousand of them first is work twice (TPC-DS q57 was 4% slower).
-    named: LazyCell<bool, Box<dyn FnOnce() -> bool + Send>>,
+    named: Arc<OnceLock<bool>>,
     worked: Vec<Vec<u128>>,
     groups: Vec<usize>,
     memory: MemoryReservation,
@@ -301,7 +311,7 @@ impl Run {
         let rows = batch.num_rows();
         let Some(agg) = self.shown.downcast_ref::<AggregateExec>() else { return internal_err!("few groups of no aggregate") };
         let Some(keys) = evaluate_group_by(agg.group_expr(), batch)?.into_iter().next() else { return internal_err!("a partial aggregate with no grouping set") };
-        let named = || *self.named;
+        let named = || *self.named.get_or_init(|| known_few(&self.shown));
         let words = |(((key, kind), texts), worked): (((&ArrayRef, &Kind), &mut Texts), &mut Vec<u128>)| if *kind == Kind::View { texts.words(key, worked, named) } else { Some(true) };
         let plain: Option<Vec<bool>> = keys.iter().zip(&self.kinds).zip(&mut self.texts).zip(&mut self.worked).map(words).collect();
         let Some(plain) = plain else { return Ok(false) };
@@ -498,6 +508,7 @@ impl ExecutionPlan for Rest {
 pub(crate) struct Few {
     kinds: Vec<Kind>,
     most: usize,
+    named: Arc<OnceLock<bool>>, // (`Run::named`, asked once for all partitions)
     metrics: ExecutionPlanMetricsSet,
     /// The aggregates each partition handed its rows on to, so what they did shows with what this did.
     handed: Arc<Mutex<Vec<Arc<dyn ExecutionPlan>>>>,
@@ -522,7 +533,7 @@ impl Few {
         let schema = g.group_schema(&a.input_schema())?;
         let Some(kinds) = schema.fields().iter().map(|f| Kind::of(f.data_type())).collect::<Option<Vec<_>>>() else { return Ok(None) };
         let few = kinds.len() > 1 || kinds == [Kind::View];
-        Ok(few.then(|| Few { kinds, most, metrics: ExecutionPlanMetricsSet::new(), handed: Default::default() }))
+        Ok(few.then(|| Few { kinds, most, named: Default::default(), metrics: ExecutionPlanMetricsSet::new(), handed: Default::default() }))
     }
 
     fn run(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, ctx: &Arc<TaskContext>) -> Result<Run> {
@@ -536,11 +547,9 @@ impl Few {
             .map(|((e, args), filter)| Ok(Acc { args, filter: filter.clone(), groups: accumulator(e)? }))
             .collect::<Result<Vec<_>>>()?;
         let most = self.most;
-        let rows = move |plan: &Arc<dyn ExecutionPlan>| StatisticsContext::new().compute(plan.as_ref(), &StatisticsArgs::new().with_partition(Some(partition))).ok()?.num_rows.get_value().copied();
-        let worth = move |input: &Arc<dyn ExecutionPlan>| (rows(input).unwrap_or(0) / ROWS_A_GROUP).max(most);
-        let (grouped, input) = (shown.clone(), a.input().clone());
-        let near = self.kinds.iter().all(Kind::near).then(|| Places::new(self.kinds.len(), move || worth(&input)));
-        let named = LazyCell::new(Box::new(move || rows(&grouped).is_some_and(|groups| groups <= worth(grouped.children()[0]))) as Box<dyn FnOnce() -> bool + Send>);
+        let input = a.input().clone();
+        let worth = move || (counted(&StatisticsContext::new(), &input, Some(partition)).unwrap_or(0) / ROWS_A_GROUP).max(most);
+        let near = self.kinds.iter().all(Kind::near).then(|| Places::new(self.kinds.len(), worth));
         Ok(Run {
             shown: shown.clone(),
             kinds: self.kinds.clone(),
@@ -548,7 +557,7 @@ impl Few {
             places: near,
             accs,
             texts: self.kinds.iter().map(|_| Texts::default()).collect(),
-            named,
+            named: self.named.clone(),
             worked: self.kinds.iter().map(|_| vec![]).collect(),
             groups: vec![],
             memory: MemoryConsumer::new(format!("FewGroups[{partition}]")).register(ctx.memory_pool()),

@@ -265,9 +265,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    probe of a table that stays in cache; the accumulators are DataFusion's own, made as it makes them, taking the same
    rows, arguments and filters. Past `MOST` (8,192) groups, once more than half of 4,096 or more rows began a group of
    their own (a sign of many: TPC-DS q01's customers by store go on after one batch), at a batch with a longer
-   text where the tables' counts don't say that the groups are few (or its texts are too much to keep), or where the memory pool refuses the table's growth, the groups so far go up as they are and
-   the rest of the input, that batch first, goes to DataFusion's partial aggregate, whose numbers EXPLAIN ANALYZE adds
-   to its own: a partial aggregate may send a group up twice, and the final one merges them. `FewGroups`, last of the
+   text where the tables' counts don't say that there are 16 rows for each group (or its texts are too much to keep), or
+   where the memory pool refuses the table's growth, the groups so far go up as they are and the rest of the input, that
+   batch first, goes to DataFusion's partial aggregate, whose numbers EXPLAIN ANALYZE adds to its own: a partial aggregate may send a group up twice, and the final one merges them. `FewGroups`, last of the
    physical rules, does so for a partial aggregate of one grouping set over input in no order, with no limit, no dynamic
    filter and no DISTINCT or ordered aggregate, whose keys are fixed-width, boolean or view columns, two or more of
    them or one string (one fixed-width key DataFusion finds about as fast); it stays that aggregate to everything that
