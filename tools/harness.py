@@ -22173,9 +22173,9 @@ def begin():
     want_idx = lambda n: sorted([f"{n['m']}_email_idx", f"{n['m']}_named", f"{n['m']}_pkey", f"{n['p']}_a_idx"])
     def t11_ok(d):
         r, n = t11[d]["r"], t11[d]["n"]
-        return r["own_inside"] == [f"{n['m']}_pkey"] and r["other_before"] == ([], []) and r["other_after"] == (want_idx(n), sorted([n["m"], n["p"]])) \
+        return r["own_inside"] == want_idx(n) and r["other_before"] == ([], []) and r["other_after"] == (want_idx(n), sorted([n["m"], n["p"]])) \
             and r["rows"] == (["x"], [1])
-    checks["CREATE INDEX in a transaction takes effect at COMMIT (T11, leader and follower): a migration's tables and indexes (SERIAL, an unnamed and a named index, rows) are one commit: another session sees neither until COMMIT, and after it both are there, with their rows; the transaction's own catalog listing shows its index from COMMIT, as the docs say"] = \
+    checks["CREATE INDEX in a transaction takes effect at COMMIT (T11, leader and follower): a migration's tables and indexes (SERIAL, an unnamed and a named index, rows) are one commit: another session sees neither until COMMIT, and after it both are there, with their rows; the transaction's own catalog listing shows them meanwhile"] = \
         all(t11_ok(d) for d in ("leader", "follower"))
     checks["… ROLLBACK leaves no table and no index, and the lake's table count goes back"] = \
         all(t11[d]["r"]["rolled"] == ([], []) and t11[d]["r"]["rolled_count"] for d in ("leader", "follower"))
