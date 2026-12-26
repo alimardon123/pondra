@@ -145,6 +145,9 @@ gives dev objects that change as dev's own, and prod keeps its protection.
 Production's job waits for an approval: yours, or a team's, with `pondra ci init --approvers org/team`. Once more
 than one person can push, whoever started a job can't approve it.
 
+To make every apply wait for an approval inside Pondra as well, wherever it comes from, see
+[Approve changes to production](/pondra/guides/approvals/).
+
 ### Protect the lake
 
 Here the lake is protected, and then the protection is lifted, as an admin does it. Lifting is written to
@@ -231,6 +234,7 @@ type change they would notice.
 - [Keep a project in files](/pondra/guides/projects/): the files that CI applies, and the plan it shows.
 - [Try changes on a branch](/pondra/guides/environments/): the database a pull request starts as, and how a
   branch on another server reads production.
+- [Approve changes to production](/pondra/guides/approvals/): an apply that waits for someone's yes.
 - [Command line](/pondra/reference/cli/#pondra-plan-apply-and-the-projects-commands): every option of
   `pondra ci init`, `apply` and `diff`.
 - [Environment](/pondra/reference/environment/#projects-and-logins): the three GitHub secrets that `ci init` stores.

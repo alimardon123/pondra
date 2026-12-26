@@ -421,13 +421,14 @@ The command line sends a project's files to these. [Projects](/pondra/guides/pro
 | Method and path | Role | What it does |
 |---|---|---|
 | `POST /plan` | read | what an apply would change, and what it refuses |
-| `POST /apply` | admin, or `APPLY` on the database | makes the changes, then runs the tests |
+| `POST /apply` | admin, or `APPLY` on the database | makes the changes, then runs the tests. On a database that waits for approvals it answers `{"waiting": id, "ok": false, "steps"}`; `{"plan": id}` alone runs an approved plan |
+| `POST /approve` | `APPROVE` on the database, or whoever runs the nodes | approves a plan that waits: `{"plan": id, "note"}` |
 | `POST /test` | read | runs the project's tests |
 | `POST /status` | read | how the database differs from the files |
 | `POST /capture` | admin, or `APPLY` on the database | writes changes made by hand back as files |
 | `GET /export` | read | the whole database as project files, or an attached one with `?database=` |
 
-Each `POST` takes the same JSON body:
+[Approve changes to production](/pondra/guides/approvals/) shows the approval. The other `POST`s take the same JSON body:
 
 | Field | What it is |
 |---|---|
@@ -450,12 +451,12 @@ curl -s localhost:8080/plan -H 'content-type: application/json' -d '{
 ```
 
 ```text
-{"plan":{"id":"1c502497feded069","after":0,"steps":[{"mark":"+","change":"create","kind":"table","name":"fruit","what":"made","sql":["CREATE TABLE fruit (name VARCHAR)"]}],"refused":[],"tests":0},"project":"shop","ok":true}
+{"plan":{"id":"92f165db6e3f6526","asked":"599b3c9a242532a515283571dd82c197a964c7a478c5deabdaa2d1621a791651","after":0,"steps":[{"mark":"+","change":"create","kind":"table","name":"fruit","what":"made","sql":["CREATE TABLE fruit (name VARCHAR)"]}],"refused":[],"tests":0},"project":"shop","ok":true}
 ```
 
 | Answer of | Fields |
 |---|---|
-| `/plan` | `plan` with its `id`, `after`, `steps`, `refused` and `tests`, then `project` and `ok` |
+| `/plan` | `plan` with its `id`, `asked` (the hash of everything it was made from), `after`, `steps`, `refused` and `tests`, then `project` and `ok` |
 | `/apply` | `apply`, `status`, `steps`, `tests` and `ok` |
 | `/test` | `tests` and `ok` |
 | `/status` | `status` with `after`, `lines` and `refused`, then `project` and `ok` |
