@@ -223,9 +223,9 @@ statement ok
 INSERT INTO fo_t VALUES (1, '{"Name": "Ann", "name": "bob"}', {city: 'Paris', Zip: 75})
 
 query TTTTTIII
-SELECT (doc).Name, (doc).name, (doc)."Name", (addr).City, (addr).city, (addr).Zip, (addr)."Zip", addr['zip'] FROM fo_t
+SELECT (doc).Name::text, (doc).name::text, (doc)."Name"::text, (addr).City, (addr).city, (addr).Zip, (addr)."Zip", addr['zip'] FROM fo_t
 ----
-Ann bob Ann Paris Paris 75 75 75
+"Ann" "bob" "Ann" Paris Paris 75 75 75
 
 query II
 SELECT (S).Key, (Q.S).Key FROM (SELECT {Key: 1} AS s) Q
