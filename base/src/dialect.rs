@@ -6,7 +6,8 @@
 //!
 //! Every other method is GenericDialect's (`generic!`), and so is its `TypeId`, which sqlparser's `dialect_of!` asks.
 //! The corpus test holds the two to one reading of every text generic reads. Both read a column named `index` or `key`
-//! as a column, where generic reads MySQL's index, and `RENAME CONSTRAINT`, which it refuses (`columns_named`).
+//! as a column, where generic reads MySQL's index, and `RENAME CONSTRAINT` and `CREATE TABLE t (a, b) AS`, which it refuses
+//! (`columns_named`).
 //! Both read the clause behind a select list with no FROM (`is_select_item_alias`), Postgres's `x ISNULL` and `x NOTNULL`
 //! (`null_test`), and DuckDB's `s.trim()` (`dot_call`).
 use crate::sorts::Sorts;
@@ -319,10 +320,10 @@ macro_rules! generic_methods {
             is_delimited_identifier_start, is_identifier_start, is_identifier_part
         );
 
-        // (ON, FOR and WINDOW with another word behind them begin the clause after a select list, and name no item without AS,
-        // as in Postgres: generic reads `INSERT INTO t SELECT 1, 'x' ON CONFLICT …` as an item named `on`)
+        // (ON and FOR with another word behind them begin the clause after a select list, and name no item without AS, as in
+        // Postgres: generic reads `INSERT INTO t SELECT 1, 'x' ON CONFLICT …` as an item named `on`)
         fn is_select_item_alias(&self, explicit: bool, kw: &Keyword, parser: &mut Parser) -> bool {
-            let clause = matches!(kw, Keyword::ON | Keyword::FOR | Keyword::WINDOW)
+            let clause = matches!(kw, Keyword::ON | Keyword::FOR)
                 && matches!(&parser.peek_token_ref().token, Token::Word(w) if w.keyword != Keyword::FROM);
             explicit || (!clause && self.is_column_alias(kw, parser))
         }
@@ -483,6 +484,11 @@ fn columns_named(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Pa
         if *r.token(at) != Token::LParen {
             return None;
         }
+        match names_alone(&r, at) {
+            Ok(named) if named.is_empty() => {}
+            Ok(named) => return spliced(d, p, named),
+            Err(e) => return Some(Err(e)),
+        }
         at += 1;
     }
     let mut edits = Vec::new();
@@ -507,6 +513,28 @@ fn columns_named(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Pa
         }
     }
     spliced(d, p, edits)
+}
+
+/// The list at `open` of a `CREATE TABLE t (a, b) AS query`, where it is of names alone: they are those of the query's columns, as
+/// a WITH's list says them, `CREATE TABLE t AS WITH __named (a, b) AS (query) SELECT * FROM __named`. (One that ends before the
+/// query's does leaves the others their names.)
+fn names_alone(r: &Rest, open: usize) -> Result<Vec<Splice>, ParserError> {
+    let Some(close) = r.close_of(open) else { return Ok(vec![]) };
+    let Some(query) = r.level(close + 1).find(|&i| r.is(i, Keyword::AS)) else { return Ok(vec![]) };
+    let mut names = Vec::new();
+    for i in open + 1..close {
+        match r.token(i) {
+            Token::Word(w) if (i - open) % 2 == 1 => names.push(if w.quote_style.is_some() { w.value.clone() } else { w.value.to_ascii_lowercase() }),
+            Token::Comma if (i - open) % 2 == 0 => {}
+            _ => return Ok(vec![]),
+        }
+    }
+    if let Some(twice) = names.iter().enumerate().find_map(|(i, n)| names[..i].contains(n).then_some(n)) {
+        return Err(ParserError::ParserError(format!("column \"{twice}\" specified more than once")));
+    }
+    let list = vec![Piece::Text("WITH __named".into()), Piece::Same(open, close + 1), Piece::Text("AS (".into())];
+    let end = vec![Piece::Text(") SELECT * FROM __named".into())];
+    Ok(vec![r.splice(open, close + 1, vec![]), r.splice(query + 1, query + 1, list), r.splice(r.len(), r.len(), end)])
 }
 
 /// Postgres's `LIKE t [INCLUDING … | EXCLUDING …]` at `i` of a CREATE TABLE's list, as a column that GenericDialect reads: one
@@ -792,7 +820,8 @@ mod tests {
         let read = |sql: &str| Parser::parse_sql(&Generic, sql).map(|all| all[0].to_string()).map_err(|e| e.to_string());
         for (sql, want) in [
             ("CREATE TABLE a AS SELECT x FROM t ORDER BY x LIMIT 5 WITH NO DATA", "CREATE TABLE a AS (SELECT x FROM t ORDER BY x LIMIT 5) LIMIT 0"),
-            ("CREATE TEMP TABLE a (y) AS WITH q AS (SELECT 1) SELECT * FROM q UNION SELECT 2 WITH NO DATA", "CREATE TEMPORARY TABLE a (y) AS (WITH q AS (SELECT 1) SELECT * FROM q UNION SELECT 2) LIMIT 0"),
+            ("CREATE TEMP TABLE a (y) AS WITH q AS (SELECT 1) SELECT * FROM q UNION SELECT 2 WITH NO DATA", "CREATE TEMPORARY TABLE a AS WITH __named (y) AS ((WITH q AS (SELECT 1) SELECT * FROM q UNION SELECT 2) LIMIT 0) SELECT * FROM __named"),
+            ("CREATE TABLE IF NOT EXISTS s.a (y, \"Z\") AS FROM t SELECT x, z", "CREATE TABLE IF NOT EXISTS s.a AS WITH __named (y, \"Z\") AS (FROM t SELECT x, z) SELECT * FROM __named"),
             ("CREATE TABLE a AS SELECT g, count(*) FROM t GROUP BY g WITH DATA;", "CREATE TABLE a AS SELECT g, count(*) FROM t GROUP BY g"),
             ("CREATE MATERIALIZED VIEW a AS SELECT g FROM t GROUP BY g WITH NO DATA", "CREATE MATERIALIZED VIEW a AS SELECT g FROM t GROUP BY g"),
         ] {
@@ -833,7 +862,6 @@ mod tests {
         for (sql, reads) in [
             ("INSERT INTO k SELECT 1, 'x' ON CONFLICT (id) DO NOTHING", "INSERT INTO k SELECT 1, 'x' ON CONFLICT(id) DO NOTHING"),
             ("INSERT INTO k SELECT 1 UNION ALL SELECT 2 ON CONFLICT DO NOTHING", "INSERT INTO k SELECT 1 UNION ALL SELECT 2 ON CONFLICT DO NOTHING"),
-            ("SELECT sum(1) OVER w WINDOW w AS (ORDER BY 1)", "SELECT sum(1) OVER w WINDOW w AS (ORDER BY 1)"),
             ("SELECT f(1) FOR UPDATE", "SELECT f(1) FOR UPDATE"),
             ("SELECT 1 window, 2 AS on, 3 for FROM t", "SELECT 1 AS window, 2 AS on, 3 AS for FROM t"),
         ] {
