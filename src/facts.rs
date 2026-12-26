@@ -117,10 +117,10 @@ pub fn fit(view: &str, facts: Vec<Constraint>, columns: &[String]) -> Result<Vec
             ensure!(columns.contains(n), "column \"{n}\" of relation \"{view}\" does not exist");
         }
     }
-    ensure!(facts.iter().filter(|c| c.kind == Kind::PrimaryKey).count() <= 1, "multiple primary keys for view \"{view}\" are not allowed");
+    ensure!(facts.iter().filter(|c| c.kind == Kind::PrimaryKey).count() <= 1, coded("42P16", format!("multiple primary keys for view \"{view}\" are not allowed")));
     let mut names = HashSet::new();
     for c in &facts {
-        ensure!(names.insert(c.name.as_str()), "constraint \"{}\" for relation \"{view}\" already exists", c.name);
+        ensure!(names.insert(c.name.as_str()), coded("42710", format!("constraint \"{}\" for relation \"{view}\" already exists", c.name)));
     }
     Ok(facts)
 }
@@ -145,7 +145,7 @@ pub async fn settled(lake: &Lake, name: &str, sql: &str, schema: &DFSchema, give
     };
     for c in &old {
         if let Some(gone) = c.columns.iter().find(|n| !columns.contains(n)) {
-            bail!("constraint \"{}\" of view \"{name}\" names column \"{gone}\", which the new query doesn't have: ALTER VIEW {name} DROP CONSTRAINT {} first", c.name, c.name);
+            bail!(coded("2BP01", format!("constraint \"{}\" of view \"{name}\" names column \"{gone}\", which the new query doesn't have: ALTER VIEW {name} DROP CONSTRAINT {} first", c.name, c.name)));
         }
     }
     Ok(old)
@@ -159,14 +159,14 @@ fn made(view: &str, facts: &[Constraint], change: &Change, columns: &[String], k
     match change {
         Change::Add(c, if_not_exists) => {
             if expect.contains(&c.name) {
-                bail!("constraint \"{}\" for relation \"{view}\" already exists (a check of its own)", c.name);
+                bail!(coded("42710", format!("constraint \"{}\" for relation \"{view}\" already exists (a check of its own)", c.name)));
             }
             if facts.iter().any(|f| f.name == c.name) {
-                ensure!(*if_not_exists, "constraint \"{}\" for relation \"{view}\" already exists", c.name);
+                ensure!(*if_not_exists, coded("42710", format!("constraint \"{}\" for relation \"{view}\" already exists", c.name)));
                 return Ok(None);
             }
             if c.kind == Kind::PrimaryKey && !key.is_empty() {
-                ensure!(c.columns == key, "{view} is keyed by its GROUP BY ({}): its PRIMARY KEY is that key, not another", key.join(", "));
+                ensure!(c.columns == key, coded("42P16", format!("{view} is keyed by its GROUP BY ({}): its PRIMARY KEY is that key, not another", key.join(", "))));
                 return Ok(None);
             }
             let mut all = facts.to_vec();
@@ -180,9 +180,9 @@ fn made(view: &str, facts: &[Constraint], change: &Change, columns: &[String], k
             }
             Ok(Some(facts.iter().filter(|f| f.name != *name).cloned().collect()))
         }
-        Change::Rename { name, .. } => bail!("constraint \"{name}\" of relation \"{view}\": a view's fact is renamed by dropping it and adding it again"), // (not parsed: `parse` takes ADD and DROP)
-        Change::Validate { name, .. } | Change::Alter { name, .. } => bail!("constraint \"{name}\" of relation \"{view}\": a view's fact is never checked: ADD and DROP change it"), // (as RENAME, not parsed)
-        Change::AddCheck(name, _) | Change::AddRule(crate::rules::Expect { name, .. }) => bail!("constraint \"{name}\" of relation \"{view}\": a materialized view's CHECK is written in its list (CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…)) AS …)"),
+        Change::Rename { name, .. } => bail!(coded("0A000", format!("constraint \"{name}\" of relation \"{view}\": a view's fact is renamed by dropping it and adding it again"))), // (not parsed: `parse` takes ADD and DROP)
+        Change::Validate { name, .. } | Change::Alter { name, .. } => bail!(coded("0A000", format!("constraint \"{name}\" of relation \"{view}\": a view's fact is never checked: ADD and DROP change it"))), // (as RENAME, not parsed)
+        Change::AddCheck(name, _) | Change::AddRule(crate::rules::Expect { name, .. }) => bail!(coded("0A000", format!("constraint \"{name}\" of relation \"{view}\": a materialized view's CHECK is written in its list (CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…)) AS …)"))),
     }
 }
 
@@ -240,7 +240,7 @@ pub async fn apply(lake: &Lake, view: &str, if_exists: bool, change: Change, sco
             None => false,
         }
     } else if lake.cat.get::<TableMeta>(&table_key(view)).await?.is_some() {
-        bail!("{view} is a table: ALTER TABLE {view} ADD CONSTRAINT … NOT ENFORCED");
+        bail!(coded("42809", format!("{view} is a table: ALTER TABLE {view} ADD CONSTRAINT … NOT ENFORCED")));
     } else {
         bail!("relation \"{view}\" does not exist");
     };
@@ -351,7 +351,7 @@ pub async fn measures_checked(lake: &Lake, sql: &str) -> Result<()> {
     // silent by design, E0-12)
     let Some(s) = Semantics::get().filter(|_| sql.contains(MARK)) else { return Ok(()) };
     let stmts = crate::parsed::once(sql)?;
-    let [Statement::Query(query)] = stmts.as_slice() else { bail!("a view with measures is one SELECT") };
+    let [Statement::Query(query)] = stmts.as_slice() else { bail!(coded("0A000", "a view with measures is one SELECT")) };
     let Some(d) = Definition::of(query)? else { return Ok(()) };
     (s.shape)(&d, query)?;
     let keys = join_keys(lake, query).await?;

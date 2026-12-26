@@ -24300,7 +24300,7 @@ def objects():
     info.update({"macros": macros, "secrets": secrets, "externals": externals, "temps": temps, "kept": [str(k[2])[:160] for k in kept]})
     checks["macros, secrets, external tables, a session's temporary tables, views and secrets: IF NOT EXISTS, OR REPLACE, both refused"] = \
         macros == [[{"x": 2}], [{"x": 4}], 400] and secrets == [True, 409, [{"scope": "http://127.0.0.1:9/c/"}], 400] \
-        and externals == [True, 409, [{"a": 1}], [{"a": "1"}], 400] and temps == [200, 200, {"secret": "ts", "temporary": True, "exists": True}, [{"a": 1}], [{"a": 3}], 500, 400, 400, 500]
+        and externals == [True, 409, [{"a": 1}], [{"a": "1"}], 400] and temps == [200, 200, {"secret": "ts", "temporary": True, "exists": True}, [{"a": 1}], [{"a": 3}], 400, 400, 400, 409]
     checks["OR REPLACE of a schema, a database, a user or a role: refused by its words (501, 0A000), saying what it would drop"] = all(k[0] == 501 for k in kept) \
         and all("everything in it" in str(k[2]) for k in kept[:2]) and all("rights given to it" in str(k[2]) for k in kept[2:])
     # DETACH: rows stay, the flow stops, what follows keeps following the table
@@ -24315,7 +24315,7 @@ def objects():
     checks["DETACH: its rows stay a table, the flow stops, it takes INSERTs, what follows it keeps following"] = \
         sorted(r["id"] for r in q("SELECT id FROM eu")) == [1, 3, 9] and sorted(r["id"] for r in q("SELECT id FROM eu_big")) == [3, 9] \
         and q("SELECT s FROM sums WHERE region = 'us'") == [{"s": 20}] and q("SELECT n FROM w WHERE region = 'us'") == [{"n": 2}] \
-        and http("ALTER MATERIALIZED VIEW t DETACH")[0] == 500
+        and http("ALTER MATERIALIZED VIEW t DETACH")[0] == 400
     # A view fed by a topic (a Pondra node's Kafka port): made again by OR REPLACE it fills again
     # (its old offsets forgotten); DETACH stops its reading and keeps its rows as a table
     other, pk = new_lake(), A.port + 70
@@ -25414,8 +25414,8 @@ def enums():
     q("CREATE TABLE people (id INT, name TEXT, feeling mood)")
     q("CREATE TABLE t2 (id INT, size ENUM('s', 'm', 'l'))")
     info["types"] = [same, again, bad_types, temp_enum]
-    checks["CREATE TYPE … AS ENUM makes a type; IF NOT EXISTS again is fine; a repeat, an empty or duplicate label list, OR REPLACE and a temporary table's enum column are refused (a repeat 409, OR REPLACE by its words 501, the rest 500)"] = \
-        same[0] == 200 and again[0] == 409 and all(r[0] == 500 for r in bad_types[:2]) and bad_types[2][0] == 501 and temp_enum[0] == 500
+    checks["CREATE TYPE … AS ENUM makes a type; IF NOT EXISTS again is fine; a repeat, an empty or duplicate label list, OR REPLACE and a temporary table's enum column are refused (a repeat, of the type or a label, 409; no labels 400; what is not taken 501)"] = \
+        same[0] == 200 and again[0] == 409 and [r[0] for r in bad_types] == [400, 409, 501] and temp_enum[0] == 501
     # Labels and NULL go in from every door; SELECT reads them back as text
     q("INSERT INTO people VALUES (1, 'Ann', 'happy'), (2, 'Bo', 'sad'), (3, 'Cy', NULL)")
     q("INSERT INTO people SELECT id + 10, name, feeling FROM people WHERE id = 2")
@@ -30226,7 +30226,7 @@ def registry():
     checks["CREATE OR ALTER TABLE: made, then nothing to do, a column added, options taken away, a type widened; what would lose rows refused"] = \
         first.get("created") is True and same.get("unchanged") is True and "+ note" in grown.get("altered", []) \
         and any(a.startswith("CLUSTER BY") for a in grown.get("altered", [])) and any(a.startswith("retention") for a in grown.get("altered", [])) \
-        and "n bigint" in widened2.get("altered", []) and [r[0] for r in refused] == [500, 500, 500, 400, 400] and "can only widen" in refused[3][1] \
+        and "n bigint" in widened2.get("altered", []) and [r[0] for r in refused] == [400, 400, 501, 400, 400] and "can only widen" in refused[3][1] \
         and q("SELECT id, kind, note, n FROM events") == [{"id": 1, "kind": "a"}] \
         and q("SELECT * FROM recent") == [{"id": 1, "kind": "a"}] and "CLUSTER BY" not in show("table", "events")
     q("CREATE TABLE kv (k BIGINT PRIMARY KEY, v VARCHAR)")
@@ -30521,7 +30521,7 @@ def find():
     refused = [http(s) for s in ("SELECT * FROM pondra.find('')", "SELECT * FROM pondra.find('x', kind => 'nothing')", "SELECT * FROM pondra.find(42)")]
     info["refused"] = refused
     checks["refused by name: no words, a kind there isn't, a call that isn't pondra.find('words')"] = \
-        [r[0] for r in refused] == [500, 500, 500] and "give the words" in refused[0][1] and "no kind nothing" in refused[1][1] and "pondra.find('words'" in refused[2][1]
+        [r[0] for r in refused] == [400, 400, 400] and "give the words" in refused[0][1] and "no kind nothing" in refused[1][1] and "pondra.find('words'" in refused[2][1]
 
     # never a remembered answer: a table made and a comment set are found at once
     before = [r for r in q("SELECT * FROM pondra.find('newthing')") if r["is"] == "object" and r["name"] == "newthing"]
