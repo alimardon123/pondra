@@ -58,7 +58,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    range 22003 `value "…" is out of range for type integer`, a number out of range 22003 `integer out of range`
    (`smallint`, `bigint`; `numeric field overflow` for a decimal); never a quiet NULL, never Arrow's words. INSERT, a
    bulk INSERT, COPY INTO, the Postgres port's COPY, setval and a DEFAULT's check all cast through `casts::into`, and
-   a new write path does too. `cargo test --lib casts:: codes::`, harness `loads`, `found`.
+   a new write path does too. A value of a CSV or JSON file that its column doesn't take is refused where the file is read
+   (`file_refusals`), so a query of the file says the same words, with the file, the column and, where the column's type is
+   the guess of the first rows, the option that names another. `cargo test --lib casts:: codes:: file_refusals::`, harness
+   `loads`, `found`.
 654. **A row door refuses a name the table lacks, and never drops a value without a word** (`Writer::left_out`, `Writer::read_sent`,
    ADR-177): `/append` (a node's, a page's) and DoPut answer 42703 in INSERT's words (`rules::rows::no_column`) for a column, or a
    STRUCT's field however deep, that the table hasn't, and write nothing of the batch. They look at the table as it is now first

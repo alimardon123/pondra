@@ -2685,6 +2685,37 @@ mod tests {
         .await;
     }
 
+    /// COPY INTO reads a time, a boolean or a number past the rows a CSV's types are guessed from as it reads one among them: a zone is dropped where
+    /// the column has none, and a way only INSERT's cast reads is read by it. One that no cast reads is refused at its own line.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_value_late_in_a_file_is_loaded_as_an_early_one() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let outside = std::env::temp_dir().join(format!("pondra-late-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&outside).unwrap();
+            let as_guessed = "2024-03-01 10:00:00,2024-03-01T10:00:00Z,true,7,1.25\n".repeat(1_200);
+            let odd = ["2024-03-01 10:00:00+02,2024-03-01 10:00:00+02,t,0x1F,1_000.5\n", "2024-03-01 10:00:00 PM,2024-03-01 10:00,no,1_000,1.256\n"];
+            let mut kept = vec![];
+            for (name, rows) in [("early", odd.concat() + &as_guessed), ("late", as_guessed.clone() + &odd.concat())] {
+                let at = outside.join(format!("{name}.csv")).display().to_string();
+                std::fs::write(&at, format!("ts,tz,b,n,d\n{rows}")).unwrap();
+                run_sql(&app, &node, &format!("CREATE TABLE {name} (ts TIMESTAMP, tz TIMESTAMPTZ, b BOOLEAN, n INT, d DECIMAL(9,2))")).await.unwrap();
+                crate::ext::scope(true, run_sql(&app, &node, &format!("COPY INTO {name} FROM '{at}'"))).await.unwrap_or_else(|e| panic!("{name}: {e:#}"));
+                kept.push(run_sql(&app, &node, &format!("SELECT ts::VARCHAR AS ts, tz::VARCHAR AS tz, b, n, d, count(*) AS rows FROM {name} GROUP BY ALL ORDER BY ALL")).await.unwrap());
+            }
+            assert_eq!(kept[0], kept[1]);
+            assert_eq!(kept[1], "2024-03-01 10:00:00 2024-03-01 08:00:00+00 true 31 1000.50 1\n2024-03-01 10:00:00 2024-03-01 10:00:00+00 true 7 1.25 1200\n2024-03-01 22:00:00 2024-03-01 10:00:00+00 false 1000 1.26 1");
+            let at = outside.join("wrong.csv").display().to_string();
+            std::fs::write(&at, format!("ts,tz,b,n,d\n{as_guessed}2024-03-01 10:00:00,2024-03-01T10:00:00Z,maybe,7,1\n")).unwrap();
+            let refused = crate::ext::scope(true, run_sql(&app, &node, &format!("COPY INTO late FROM '{at}'"))).await.expect_err("no boolean");
+            assert!(format!("{refused:#}").contains("\"maybe\"") && format!("{refused:#}").contains("line 1202"), "{refused:#}");
+            std::fs::remove_dir_all(&outside).ok();
+            marks.abort();
+        }
+        .await;
+    }
+
     /// An answer whose plan calls a function that moves (`engine::moves`) is never remembered, however its text spells it:
     /// `statement_timestamp()` and `transaction_timestamp()` (planned as `now()`), `pg_sleep` (it waits each time), `random()`;
     /// one whose plan calls only immutable functions is (12-20 audit M2).
@@ -3046,6 +3077,57 @@ mod tests {
                 let Ok(crate::statement::Described::Rows(columns)) = crate::statement::describe(&app, sql, None, &node.scope).await else { panic!("{sql}: a query's columns") };
                 assert!(said.starts_with(&format!("[{{{:?}:", columns.field(0).name())), "{sql}: announced as {columns:?}");
             }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// A lookup written in steps (`serve::steps`: a frame's WITH, a tool's query in a query) is found as the one SELECT it is, and answers what
+    /// its plan does, columns, their names and types and all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lookup_in_steps_answers_as_its_plan_does() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in [r#"CREATE TABLE kv (id BIGINT PRIMARY KEY, v VARCHAR, "V" DECIMAL(9, 2), day DATE, g INT)"#, "INSERT INTO kv VALUES (1, 'one', 1.50, '2024-02-29', 7), (2, 'two', NULL, NULL, 7), (5, 'five', 5, '2025-01-01', 8)"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            for sql in [
+                r#"WITH _1 AS (SELECT * FROM kv WHERE (id = 1)) SELECT "v", "V", day FROM _1"#,
+                r#"WITH _1 AS (SELECT * FROM kv WHERE ("id" = 1)), _2 AS (SELECT "V", "id" FROM _1) SELECT * FROM _2 LIMIT 1"#,
+                "WITH _1 AS (SELECT * FROM kv) SELECT * FROM _1 WHERE id = 2",
+                "WITH _1 AS (SELECT * FROM kv WHERE id = 9) SELECT v FROM _1",
+                "SELECT * FROM (SELECT id, v AS name, day FROM kv WHERE id IN (5, 1)) q ORDER BY id LIMIT 1000",
+                r#"SELECT "q"."V" AS "x", q.v FROM (SELECT * FROM kv WHERE id = 5) AS q"#,
+                "WITH a AS (SELECT g AS v, v AS id, id AS g FROM kv WHERE id = 1) SELECT V, a.id FROM a",
+                "SELECT v FROM (SELECT * FROM kv WHERE g = 7) q ORDER BY v",
+                "SELECT count(*) AS n, max(q.v) AS m, q.g FROM (SELECT * FROM kv WHERE g = 7) q GROUP BY q.g",
+            ] {
+                assert!(crate::serve::found(&app.lake, sql, &node.scope).await.unwrap().is_some(), "{sql}: with no plan");
+                let planned = ["id = ", "id\" = ", "g = ", "id IN "].iter().fold(sql.to_string(), |s, by| s.replace(&format!("WHERE {by}"), &format!("WHERE 0 + {by}")).replace(&format!("WHERE ({by}"), &format!("WHERE (0 + {by}")).replace(&format!("WHERE (\"{by}"), &format!("WHERE (0 + \"{by}")));
+                assert!(planned != sql && crate::serve::found(&app.lake, &planned, &node.scope).await.unwrap().is_none(), "{planned}: planned");
+                for format in ["json", "typed", "csv"] {
+                    assert_eq!(said_as(format, &app, "steps", sql).await.0, said_as(format, &app, "steps", &planned).await.0, "{sql}");
+                }
+            }
+            // (one who may read some columns: which of a step's columns are asked rights for is the plan's to say, so a plan it is)
+            for sql in ["CREATE USER bob PASSWORD 'bob-password-1'", "GRANT SELECT (id, v) ON kv TO bob"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let bob = crate::users::principal(&app.lake, "bob").await.unwrap();
+            for (sql, with_no_plan) in [
+                ("SELECT v FROM kv WHERE id = 1", true),
+                ("SELECT v FROM (SELECT * FROM kv WHERE id = 1) q", false),
+                ("SELECT v FROM (SELECT v, g FROM kv WHERE id = 1) q", false),
+                ("SELECT count(*) AS n FROM kv WHERE v = 'one'", true),
+                ("SELECT count(*) AS n FROM (SELECT v, g FROM kv WHERE v = 'one') q", false),
+            ] {
+                assert_eq!(crate::serve::found(&app.lake, sql, &bob.scope).await.unwrap().is_some(), with_no_plan, "{sql}");
+                assert!(crate::serve::found(&app.lake, sql, &node.scope).await.unwrap().is_some(), "{sql}");
+            }
+            let refused = run_sql(&app, &bob, "SELECT g FROM (SELECT v, g FROM kv WHERE id = 1) q").await.unwrap_err();
+            assert_eq!(crate::codes::of(&refused), "42501", "{refused:#}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         }
@@ -17116,15 +17198,17 @@ mod tests {
             // they are let go of, so the next reads the table's files from the store, the path this is about)
             let cold = || cold(&app);
             let read = regex::Regex::new(r"files_ranges_pruned_statistics=(\d+) total → (\d+) matched").unwrap();
-            for (order, top) in [("DESC", [59999, 59998, 59997]), ("ASC", [0, 1, 2])] {
-                let sql = format!("SELECT at FROM t WHERE v >= 0 ORDER BY at {order} LIMIT 3");
+            // (few rows, a thousand, and more than the best are picked out of after each batch: the bound is told as soon as there are so many)
+            for (order, rows) in [("DESC", 3), ("ASC", 3), ("DESC", 1000), ("ASC", 1000), ("DESC", 5000), ("ASC", 5000)] {
+                let top: Vec<i64> = if order == "ASC" { (0..rows).collect() } else { (60000 - rows..60000).rev().collect() };
+                let sql = format!("SELECT at FROM t WHERE v >= 0 ORDER BY at {order} LIMIT {rows}");
                 cold().await;
                 let b = run(sql.clone()).await;
-                assert_eq!(b.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect::<Vec<_>>(), top, "{order}");
+                assert_eq!(b.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect::<Vec<_>>(), top, "{order} LIMIT {rows}");
                 cold().await;
                 let told = datafusion::arrow::util::pretty::pretty_format_batches(&run(format!("EXPLAIN ANALYZE {sql}")).await).unwrap().to_string();
                 let opened = read.captures(&told).map(|c| (c[1].parse::<usize>().unwrap(), c[2].parse::<usize>().unwrap()));
-                assert!(opened.is_some_and(|(all, read)| all == 6 && read <= 2), "{order}: the first file sets the bound, the others are pruned as they open: {told}");
+                assert!(opened.is_some_and(|(all, read)| all == 6 && read <= 2), "{order} LIMIT {rows}: the first file sets the bound, the others are pruned as they open: {told}");
             }
             // The top-N takes a few rows of its newest batch, handed up from its last (`from_last`), from files or from memory: not
             // each of 8,192 in the last one's place.
@@ -18943,14 +19027,17 @@ mod tests {
     }
 
     /// `in_session`'s statement, answered in JSON as the HTTP door asks it, and whether its answer was a remembered one (`chosen`'s note).
-    async fn by_json(app: &crate::app::App, session: &str, sql: &str) -> (String, bool) {
+    async fn by_json(app: &crate::app::App, session: &str, sql: &str) -> (String, bool) { said_as("json", app, session, sql).await }
+
+    /// The same, in `format`.
+    async fn said_as(format: &str, app: &crate::app::App, session: &str, sql: &str) -> (String, bool) {
         use futures::TryStreamExt;
         if let Some(at) = crate::temp::sessions(&app.lake) {
             at.with(session, false, |_| Ok(())).unwrap();
         }
         let who = crate::routines::Who::signed(crate::auth::Principal::node(), crate::auth::Role::Admin, false);
         let req = crate::routines::Request { sql: sql.into(), ..Default::default() };
-        let ran = crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("json"), rows: None });
+        let ran = crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some(format), rows: None });
         let (answer, chosen) = in_named(app, session, crate::chosen::recorded(ran)).await;
         let body: Vec<bytes::Bytes> = match answer.unwrap_or_else(|e| panic!("{sql}: {e:#}")) {
             Some(a) => a.encoded().try_collect().await.unwrap(),

@@ -193,6 +193,7 @@ own_keys engine
 ext_names engine
 file_shape engine
 file_numbers engine
+file_refusals engine
 json_lines engine
 extension engine
 ext_requires engine

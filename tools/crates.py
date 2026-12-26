@@ -96,11 +96,11 @@ def patched():
 
 
 def published():
-    """What differs between the patches' first commit and the crates as crates.io has them, or None."""
+    """What differs between the commit each patched crate came with and the crate as crates.io has it, or None."""
     git = lambda *a: subprocess.run(["git", "-C", ROOT, *a], check=True, capture_output=True).stdout
     for crate, at in patches().items():
         git("fetch", "-q", at["git"], at["rev"])
-        first = git("rev-list", "--max-parents=0", at["rev"]).decode().strip()
+        first = git("rev-list", "--reverse", at["rev"], "--", crate).decode().split()[0]
         version = tomllib.loads(git("show", f"{first}:{crate}/Cargo.toml").decode())["package"]["version"]
         with urllib.request.urlopen(f"https://static.crates.io/crates/{crate}/{crate}-{version}.crate") as r:
             archive = tarfile.open(fileobj=io.BytesIO(r.read()))
