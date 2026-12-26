@@ -159,7 +159,7 @@ reads the clock in that zone.
 | Type | Also written | Holds |
 |---|---|---|
 | `type[]` | | a list of one type, such as `REAL[]` for an embedding |
-| `STRUCT(name type, …)` | | named fields, read as `(s).name` |
+| `STRUCT(name type, …)` | | named fields, read as `(s).name`, in any letters' case. A key of JSON is found as written, `(j).Name` |
 | `MAP(K, V)` | | values of type `V` under keys of type `K`, never NULL |
 
 A key a map does not have reads as NULL. `map(keys, values)` makes a map from two lists. A cast to a list, a struct

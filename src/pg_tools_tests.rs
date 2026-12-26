@@ -1376,7 +1376,11 @@ mod tests {
         over_the_lake(|app| async move {
             let anyone = |sql: &'static str| run_as(&app, crate::auth::Principal::of(crate::auth::Role::Admin).at("http", None), sql);
             anyone("CREATE USER idle").await.unwrap(); // (no password: it signs in nowhere yet, so the node stays open)
-            for sql in ["CREATE USER bot PASSWORD 'long enough'", "ALTER USER idle PASSWORD 'long enough'", "CREATE TOKEN laptop FOR idle", "ALTER USER idle PASSWORD 'long enough' NOSUPERUSER"] {
+            for sql in ["CREATE ROLE svc PASSWORD 'long enough'", "ALTER ROLE svc PASSWORD 'long enough, again'", "CREATE ROLE root2 PASSWORD 'long enough' SUPERUSER"] {
+                anyone(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")); // (a role signs in nowhere until it is told LOGIN)
+                assert!(app.open().await, "{sql}");
+            }
+            for sql in ["ALTER ROLE svc LOGIN", "CREATE USER bot PASSWORD 'long enough'", "ALTER USER idle PASSWORD 'long enough'", "CREATE TOKEN laptop FOR idle", "ALTER USER idle PASSWORD 'long enough' NOSUPERUSER"] {
                 let e = anyone(sql).await.expect_err(sql);
                 assert_eq!(crate::codes::of(&e), "55000", "{sql}: {e:#}");
                 assert!(e.to_string().contains("CREATE USER root PASSWORD '…' SUPERUSER first"), "{sql}: {e:#}");
