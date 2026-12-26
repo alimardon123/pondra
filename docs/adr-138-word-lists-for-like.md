@@ -25,7 +25,7 @@ and addresses, whose trigrams every page holds. What tells pages apart is whole 
    four files that kept so many, no more are asked. Nor is a file under 4 MB, a column held in memory, or a file of which the scan reads fewer
    than 65,536 rows, as another condition's page bounds or a cluster's share of it leave; of a file read in part, only the lists of the parts
    read. A run decodes four lists at once.
-6. **A column of ids or hashes gets no lists.** Where they hold more than an eighth of the bytes of the text, judged from its first 8 MB on, the file
+6. **A column of ids or hashes gets no lists.** Where they hold more than an eighth of the bytes of the text, judged once there is 1 MB of it, the file
    carries none: asking them takes longer than reading the text (five million MD5 hashes: 325 ms, not 150). `=` on such a column has ADR-137's filter.
 7. **Under a row filter too** (`row_scan.rs`): the reader's `LIKE` goes to the files as their other conditions do, and what the lists left out is not told.
 

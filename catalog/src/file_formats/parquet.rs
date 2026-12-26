@@ -662,7 +662,7 @@ struct WordsOf {
 /// A column whose lists hold more than a `DENSE`th of its text's bytes, once there are `JUDGED` of it, gets none: it is of ids or hashes, each row's
 /// its own, and asking such lists takes longer than reading the text (five million hashes: 325 ms, not 150).
 const DENSE: usize = 8;
-const JUDGED: usize = 8 << 20;
+const JUDGED: usize = 1 << 20;
 
 impl WordsOf {
     /// Adds the column of `rows` to its lists.
