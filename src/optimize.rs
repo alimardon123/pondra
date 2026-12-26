@@ -177,6 +177,7 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     rules.push(Arc::new(MapKeys)); // (after the simplifier, which makes one read of two)
     rules.push(Arc::new(crate::zeros_in::ZerosIn)); // (after the simplifier, which makes ORed `=`s of a column one IN list)
     rules.push(Arc::new(crate::multiply::Products)); // (a DECIMAL product in native integers when its values are small)
+    rules.push(Arc::new(crate::page_first::PageFirst)); // (after the filters are down, and an outer join that a WHERE makes inner is one)
     rules.push(Arc::new(CheapFirst));
     rules.push(Arc::new(crate::one_set::OneSet)); // (after the GROUP BY of a COUNT(DISTINCT) is made: counts under FILTERs share a set)
     rules.push(Arc::new(AsyncBelow)); // (last: after COUNT(DISTINCT) became a GROUP BY)
@@ -2321,6 +2322,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.push(looked(Arc::new(crate::kept_keys::KeysInScan::default()))); // (last: nothing after it moves a join or a scan)
     rules.push(looked(Arc::new(crate::keys_first::KeysFirst::default()))); // (as it, and for scans of files: the filters are in them)
     rules.push(looked(Arc::new(crate::best_pages::BestPages))); // (after it: a scan it reads another way is left as it is)
+    rules.push(looked(Arc::new(crate::from_last::FromLast))); // (after it, whose top-N looks for its scan through the steps between them: this one stands there, under the others)
     rules.push(looked(Arc::new(crate::reuse::Onces))); // (last of all: a WITH query held for its uses is no other rule's to change)
     rules
 }
@@ -3904,6 +3906,11 @@ fn learned_share(table: &datafusion::common::TableReference, predicate: &Expr) -
 #[cfg(not(feature = "lake"))]
 fn learned_share(_: &datafusion::common::TableReference, _: &Expr) -> Option<f64> {
     None
+}
+
+/// Whether `plan` may give many more than `n` rows: as far as its shape and `size` say.
+pub(crate) fn longer(plan: &LogicalPlan, n: usize) -> bool {
+    plan.max_rows().is_none_or(|most| most > n) && size(plan).is_none_or(|s| s.rows / 4 > n as u64)
 }
 
 /// How big a join input is, as well as anything here can say: a table's own count from the

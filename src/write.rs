@@ -3062,7 +3062,7 @@ async fn write_rows_as_body(lake: &Lake, ctx: &SessionContext, table: &str, meta
     use datafusion::arrow::datatypes::DataType;
     use datafusion::prelude::{cast as cast_to, Expr};
     let given = df.schema().columns(); // (the table's first columns, by position: the others are left out)
-    let scope = crate::rights::Scope::of_session(ctx.state().config()); // (whom the DEFAULTs' `nextval`s move for: the session's, `session_for`)
+    let scope = crate::rights::Scope::of_session(ctx.state_ref().read().config()); // (whom the DEFAULTs' `nextval`s move for: the session's, `session_for`)
     // (the query's start: a left-out column's `DEFAULT now()` is the `now()` its SELECT gives)
     let at = df.clone().into_parts().0.execution_props().query_execution_start_time;
     let (columns, df, rules) = match &meta {
