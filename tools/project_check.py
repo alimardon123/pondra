@@ -6,7 +6,7 @@
 - a column added and a view changed are ALTER TABLE and a replacement; drift is put back;
 - a renamed column is refused with the migration to write, and passes with it; a new database made after it
   records the migration instead of running it, and loads the seed;
-- a materialized view changed is made again with what follows it;
+- a materialized view changed is made again with what follows it, swapped in together beside a reader that misses none;
 - a failed test fails the apply, and `pondra init`'s fails on a view that runs its whole query again (not on a
   scheduled one); a plan shown before someone else applied is refused;
 - another project can't change this one's objects; a second project's first apply loads its seeds, and its view over a
@@ -35,7 +35,7 @@
 
 Prints the checks as JSON and exits 1 if one fails (the lakes and the project are then kept in --work).
 """
-import argparse, glob, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, tomllib, urllib.request, urllib.error
+import argparse, glob, json, os, pathlib, re, shutil, subprocess, sys, tempfile, threading, time, tomllib, urllib.request, urllib.error
 import yaml
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -336,7 +336,30 @@ def project_check(bin, work, port, checks):
         checks["(rebuilt)"] = [rebuilt.returncode, rebuilt.stdout[-800:], rebuilt.stderr[-800:], summed.stdout[-300:]]
     write("objects/sales/views.sql", open(os.path.join(proj, "objects/sales/views.sql")).read().replace("sum(total) AS s", "sum(total) AS s, sum(total * 2) AS twice"))
     plan = pondra("plan", "prod")
-    pondra("apply", "prod")
+    missed, reads, over = [], [0], threading.Event()
+
+    def reading():
+        while not over.is_set():
+            for sql, whole in [("SELECT sum(s) FROM sales.totals", (2100.0,)), ("SELECT sum(n) FROM sales.rollup", (20,))]:
+                try:
+                    got = rows("prod", sql)
+                except RuntimeError as e:
+                    got = str(e)
+                if got != [whole]:
+                    missed.append([sql, got])
+            reads[0] += 1
+
+    reader = threading.Thread(target=reading)
+    reader.start()
+    try:
+        pondra("apply", "prod")
+    finally:
+        over.set()
+        reader.join()
+    name = "a view changed with one that follows it: the plan says their rows are kept twice until the swap, and a reader never misses one"
+    checks[name] = "made beside the old ones, then swapped in together: their rows are kept twice until then (" in plan and reads[0] > 0 and not missed
+    if not checks[name]:
+        checks["(swapped)"] = [plan[-800:], reads, missed[:3]]
     checks["a materialized view changed: made again from the rows already there, with what follows it (↻)"] = "↻ materialized view sales.totals" in plan.replace("  ", " ") \
         and "sales.rollup" in plan and rows("prod", "SELECT twice FROM sales.totals ORDER BY odd") == [(2200.0,), (2000.0,)] and rows("prod", "SELECT sum(n) FROM sales.rollup") == [(20,)]
 
@@ -384,6 +407,21 @@ def project_check(bin, work, port, checks):
     last = q("prod", "SELECT status, tests FROM pondra.applies ORDER BY id DESC LIMIT 1")[0]
     checks["a failed test: the apply exits 1, its row says tests failed, and which"] = "1 of 3 failed" in failed and "at_most_ten.sql" in failed and last["status"] == "tests_failed"
     os.remove(os.path.join(proj, "tests/at_most_ten.sql"))
+    # A test that writes, first or after a query, or by an EXECUTE, is refused before its first statement runs; one that reads by several passes.
+    before = rows("prod", "SELECT count(*), sum(total) FROM sales.orders")
+    write("tests/writes.sql", "INSERT INTO sales.orders (id, total) VALUES (900, 5.0); SELECT 1 WHERE false;\n")
+    write("tests/writes_after.sql", "SELECT 1 WHERE false; DELETE FROM sales.orders;\n")
+    write("tests/writes_prepared.sql", "PREPARE gone AS DELETE FROM sales.orders; EXECUTE gone;\n")
+    write("tests/reads_twice.sql", "SET extra_float_digits = 1; SELECT * FROM sales.orders WHERE total < 0;\n")
+    wrote = {how: pondra(how, "prod", ok=False) for how in ("test", "apply")}
+    refused = {how: [l for l in out.splitlines() if "a test only reads" in l or "prepared statement that changes" in l] for how, out in wrote.items()}
+    for f in ("writes", "writes_after", "writes_prepared", "reads_twice"):
+        os.remove(os.path.join(proj, "tests", f + ".sql"))
+    checks["a test that writes is refused before it runs, in pondra test and in an apply, and no row changes; one that reads passes"] = \
+        all(len(l) == 3 and all(any(f + ".sql" in x for x in l) for f in ("writes", "writes_after", "writes_prepared")) for l in refused.values()) \
+        and all("reads_twice.sql:" not in out for out in wrote.values()) and rows("prod", "SELECT count(*), sum(total) FROM sales.orders") == before
+    if not checks["a test that writes is refused before it runs, in pondra test and in an apply, and no row changes; one that reads passes"]:
+        checks["(wrote)"] = [refused, {how: out[-900:] for how, out in wrote.items()}, before]
     # pondra init's test: a view that runs its whole query again as its table changes (ORDER BY … LIMIT) fails it, naming
     # the view and why; a scheduled one that runs whole at each tick is left out; pruned, the tests pass again.
     write("objects/sales/top.sql", "CREATE MATERIALIZED VIEW sales.top3 AS SELECT id, total FROM sales.orders ORDER BY total DESC LIMIT 3;\n"

@@ -759,7 +759,7 @@ class SparkSession:
             rows = _as_text(rows)
             empty = not rows
             import pyarrow as pa
-            data = pa.Table.from_pylist(rows) if rows else pa.table({n: [] for n in names})
+            data = _client._of_rows(rows) if rows else pa.table({n: [] for n in names})
             if maps:  # (a dict is Spark's map, where Arrow would make a struct of it)
                 data = pa.table({n: _map_array(maps[n], [r.get(n) for r in rows]) if n in maps else data.column(n) for n in data.column_names})
         if empty and names:  # (a zero-row Arrow table loses its columns on the node: the named columns are made in SQL)
