@@ -4,12 +4,15 @@
 //! `Generic S3 error: Error performing list request: Error performing GET https://b.s3.amazonaws.com/?list-type=2&prefix=d%2F in 1.4ms -
 //! Server returned non-2xx status code: 403 Forbidden: <?xml version="1.0"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>`
 //!
-//! is `https://b.s3.amazonaws.com/ answered 403 Forbidden (AccessDenied): Access Denied`. Its error's type is its own, so its text is
+//! is `https://b.s3.amazonaws.com/ answered 403 Forbidden (AccessDenied): Access Denied`, and where the keys come from. Its error's type is its own, so its text is
 //! read; one of another shape stays as it is.
 
 /// Between a request and what came of it, in object_store's text.
 const PERFORMING: &str = "Error performing ";
 const ANSWERED: &str = "Server returned non-2xx status code: ";
+
+/// Beside a refusal: where the keys it was asked with come from.
+const KEYS: &str = " (its keys come from CREATE SECRET, or from the environment Pondra runs in)";
 
 /// `text` with each request that failed in it told so.
 pub fn told(text: &str) -> std::borrow::Cow<'_, str> {
@@ -37,7 +40,8 @@ fn asked(request: &str) -> Option<String> {
             (None, b) if b.is_empty() || b.starts_with('<') => String::new(), // (a page's HTML says nothing here)
             (None, b) => format!(": {b}"),
         };
-        return Some(format!("{url} answered {status}{code}{message}"));
+        let keys = if status.starts_with("401") || status.starts_with("403") { KEYS } else { "" };
+        return Some(format!("{url} answered {status}{code}{message}{keys}"));
     }
     if came.starts_with("Received redirect without LOCATION") {
         return Some(format!("{url} answered that it is kept in another region: say which (REGION in CREATE SECRET, or AWS_REGION where Pondra runs)"));
@@ -91,9 +95,9 @@ mod tests {
     fn a_failed_request_is_told_with_its_address_and_its_answer() {
         for (text, said, code) in [
             (r#"s3://nob/lake: Generic S3 error: Error performing list request: Error performing GET https://nob.s3.amazonaws.com/?list-type=2&prefix=lake%2F in 1.605371ms - Server returned non-2xx status code: 403 Forbidden: <?xml version="1.0"?><Error><Code>InvalidAccessKeyId</Code><Message>The AWS Access Key Id you provided does not exist in our records.</Message></Error>"#,
-             "s3://nob/lake: https://nob.s3.amazonaws.com/ answered 403 Forbidden (InvalidAccessKeyId): The AWS Access Key Id you provided does not exist in our records.", Some(403)),
+             "s3://nob/lake: https://nob.s3.amazonaws.com/ answered 403 Forbidden (InvalidAccessKeyId): The AWS Access Key Id you provided does not exist in our records. (its keys come from CREATE SECRET, or from the environment Pondra runs in)", Some(403)),
             ("Object Store error: Generic outside the lake error: The operation lacked the necessary privileges to complete for path f.parquet: Error performing HEAD http://127.0.0.1:18411/nob/f.parquet in 3.300968ms - Server returned non-2xx status code: 403 Forbidden: ",
-             "http://127.0.0.1:18411/nob/f.parquet answered 403 Forbidden", Some(403)),
+             "http://127.0.0.1:18411/nob/f.parquet answered 403 Forbidden (its keys come from CREATE SECRET, or from the environment Pondra runs in)", Some(403)),
             ("Generic S3 error: Error performing GET http://h/b/x in 1ms - Server returned non-2xx status code: 503 Service Unavailable: <Error><Code>SlowDown</Code></Error>",
              "http://h/b/x answered 503 Service Unavailable (SlowDown)", Some(503)),
             ("Generic GCS error: Error performing GET http://h/b/x in 1ms - Server returned non-2xx status code: 400 Bad Request: no such thing", "http://h/b/x answered 400 Bad Request: no such thing", Some(400)),

@@ -1058,8 +1058,8 @@ mod tests {
         let outside = |e: object_store::Error| anyhow::Error::from(datafusion::error::DataFusionError::ObjectStore(Box::new(object_store_df::Error::Generic { store: super::OUTSIDE, source: Box::new(e) })));
         let listing = |answer: &str| object_store::Error::Generic { store: "S3", source: format!("Error performing list request: Error performing GET http://h/b?list-type=2 in 1ms - {answer}").into() };
         for (e, code, said) in [
-            (object_store::Error::PermissionDenied { path: "x".into(), source: "Error performing HEAD http://h/b/x in 1ms - Server returned non-2xx status code: 403 Forbidden: ".into() }, "42501", "http://h/b/x answered 403 Forbidden"),
-            (listing("Server returned non-2xx status code: 403 Forbidden: <Error><Code>AccessDenied</Code></Error>"), "42501", "http://h/b answered 403 Forbidden (AccessDenied)"),
+            (object_store::Error::PermissionDenied { path: "x".into(), source: "Error performing HEAD http://h/b/x in 1ms - Server returned non-2xx status code: 403 Forbidden: ".into() }, "42501", "http://h/b/x answered 403 Forbidden (its keys come from CREATE SECRET, or from the environment Pondra runs in)"),
+            (listing("Server returned non-2xx status code: 403 Forbidden: <Error><Code>AccessDenied</Code></Error>"), "42501", "http://h/b answered 403 Forbidden (AccessDenied) (its keys come from CREATE SECRET, or from the environment Pondra runs in)"),
             (listing("Server returned non-2xx status code: 404 Not Found: <Error><Code>NoSuchBucket</Code></Error>"), "58P01", "http://h/b answered 404 Not Found (NoSuchBucket)"),
             (listing("Server returned non-2xx status code: 503 Service Unavailable: "), "HV00N", "http://h/b answered 503 Service Unavailable"),
             (listing("HTTP error: error sending request: client error (Connect): dns error: no such host"), "HV00N", "http://h/b wasn't reached: dns error: no such host"),
@@ -1073,7 +1073,7 @@ mod tests {
         for (of, code) in [(super::OUTSIDE, "42501"), ("bucket", "58030")] {
             let e = std::io::Error::from(object_store_df::Error::Generic { store: of, source: Box::new(refused()) });
             let e = anyhow::Error::from(datafusion::error::DataFusionError::IoError(e));
-            assert_eq!((super::of(&e), super::words(&e).as_str()), (code, "http://h/b/x answered 403 Forbidden"), "{of}");
+            assert_eq!((super::of(&e), super::words(&e).starts_with("http://h/b/x answered 403 Forbidden (its keys")), (code, true), "{of}: {}", super::words(&e));
         }
     }
 
