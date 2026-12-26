@@ -401,14 +401,15 @@ mod tests {
     fn the_word_default_is_the_column_default() {
         // (one test of the word: a SET, a VALUES item, an upsert and a MERGE all take it from `value`)
         let meta = TableMeta::made(crate::store::Made { columns: vec![("n".into(), "Int32".into()), ("t".into(), "Utf8".into())], defaults: [("n".to_string(), "3".to_string())].into(), ..Default::default() });
+        let writer = crate::rights::Scope::everything();
         for w in ["DEFAULT", "default", " DEFAULT "] {
             assert!(is_word(w), "{w}");
-            assert_eq!(value(&meta, "n", w), "(3)", "{w}");
-            assert_eq!(value(&meta, "t", w), "NULL", "{w}");
+            assert_eq!(value(&meta, "n", w, &writer), "(3)", "{w}");
+            assert_eq!(value(&meta, "t", w, &writer), "NULL", "{w}");
         }
         assert!(!is_word("\"default\""));
-        assert_eq!(value(&meta, "n", "\"default\""), "\"default\"");
-        assert_eq!(value(&meta, "n", "n + 1"), "n + 1");
+        assert_eq!(value(&meta, "n", "\"default\"", &writer), "\"default\"");
+        assert_eq!(value(&meta, "n", "n + 1", &writer), "n + 1");
     }
 
     /// A column the table hasn't, or one named twice, is refused as Postgres refuses it (42703, 42701), on every form.
