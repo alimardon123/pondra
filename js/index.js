@@ -136,7 +136,7 @@ function secretsOf(toml, env) {
   return out;
 }
 
-/** The commit an apply is of, as `pondra apply` says it: git's short id, `-dirty` when files changed since. null where
+/** The commit an apply is of, as git's full id (the record keeps it whole): `-dirty` when files changed since. null where
  * the folder isn't in git (or git isn't installed). */
 async function commitOf(folder) {
   const { execFileSync } = await import("node:child_process");
@@ -147,7 +147,7 @@ async function commitOf(folder) {
       return null;
     }
   };
-  const head = git("rev-parse", "--short", "HEAD");
+  const head = git("rev-parse", "HEAD");
   return head && (git("status", "--porcelain") ? `${head}-dirty` : head);
 }
 

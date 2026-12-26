@@ -297,7 +297,7 @@ def _secrets(toml, env):
 
 
 def _commit(folder):
-    """The commit an apply is of, as `pondra apply` says it: git's short id, `-dirty` when files changed since. None
+    """The commit an apply is of, as git's full id (the record keeps it whole): `-dirty` when files changed since. None
     where the folder isn't in git (or git isn't installed)."""
     import subprocess
 
@@ -308,7 +308,7 @@ def _commit(folder):
             return None
         return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
 
-    head = git("rev-parse", "--short", "HEAD")
+    head = git("rev-parse", "HEAD")
     return head and (f"{head}-dirty" if git("status", "--porcelain") else head)
 
 

@@ -250,10 +250,20 @@ fn git_has_branch(dir: &Path, name: &str) -> bool {
     git(dir, &["rev-parse", "--verify", "--quiet", reference.as_str()]).is_some()
 }
 
-/// The commit an apply is of: git's short id, `-dirty` when files changed since.
+/// The commit an apply is of, as git's full id (the record keeps it whole): `-dirty` when files changed since.
 fn commit(dir: &Path) -> Option<String> {
-    let id = git(dir, &["rev-parse", "--short", "HEAD"])?;
+    let id = git(dir, &["rev-parse", "HEAD"])?;
     Some(if git(dir, &["status", "--porcelain"]).is_some() { format!("{id}-dirty") } else { id })
+}
+
+/// A commit as people read it: git's short id (as `git log --oneline` shows it), `-dirty` kept. The one place that shortens one.
+fn shown(dir: &Path, commit: &str) -> String {
+    let (id, dirty) = match commit.strip_suffix("-dirty") {
+        Some(id) => (id, "-dirty"),
+        None => (commit, ""),
+    };
+    let short = git(dir, &["rev-parse", "--short", id]).unwrap_or_else(|| id.chars().take(7).collect());
+    format!("{short}{dirty}")
 }
 
 /// The first line of an error, as the user reads it.
@@ -1082,7 +1092,7 @@ async fn apply_env(at: &Where, run: Run) -> Result<(String, bool)> {
     let steps = plan["plan"]["steps"].as_array().cloned().unwrap_or_default();
     let refused: Vec<String> = serde_json::from_value(plan["plan"]["refused"].clone()).unwrap_or_default();
     let after = plan["plan"]["after"].as_u64().unwrap_or(0);
-    let git = commit.map(|c| format!(" · git {c}")).unwrap_or_default();
+    let git = commit.as_deref().map(|c| format!(" · git {}", shown(dir, c))).unwrap_or_default();
     let mut out = format!("{head}{line}{env}: {}{git}\n", if after == 0 { "first apply".to_string() } else { format!("after apply {after}") });
     out.push_str(&if steps.is_empty() { "  nothing to change\n".to_string() } else { steps_text(&steps) });
     for r in &refused {
@@ -1168,7 +1178,8 @@ async fn status_env(at: &Where) -> Result<(String, bool)> {
     let lines: Vec<Value> = st["lines"].as_array().cloned().unwrap_or_default();
     let refused: Vec<String> = serde_json::from_value(st["refused"].clone()).unwrap_or_default();
     let after = st["after"].as_u64().unwrap_or(0);
-    let git = commit(Path::new(&at.project)).map(|c| format!(" · git {c}")).unwrap_or_default();
+    let dir = Path::new(&at.project);
+    let git = commit(dir).map(|c| format!(" · git {}", shown(dir, &c))).unwrap_or_default();
     let mut out = format!("{head}{env}: {}{git}\n", if after == 0 { "first apply".to_string() } else { format!("after apply {after}") });
     out.push_str(&if lines.is_empty() { "  nothing differs: the database is the files\n".to_string() } else { status_text(&lines) });
     for r in &refused {

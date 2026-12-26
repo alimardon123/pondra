@@ -231,7 +231,7 @@ def project_check(bin, work, port, checks):
         and rows("prod", "SELECT sum(n) FROM sales.rollup") == [(20,)] and rows("prod", "SELECT sales.double(21) AS d") == [(42,)] \
         and "✓ tests      2 passed" in out and "apply 1" in out
     d = q("prod", "SELECT id, project, env, commit, status FROM pondra.applies ORDER BY id")
-    head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=proj, env=env, capture_output=True, text=True).stdout.strip()
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=proj, env=env, capture_output=True, text=True).stdout.strip()  # (the full id, as the record keeps it)
     checks["pondra.applies: the apply, its project, environment, commit and status"] = [tuple(r.values()) for r in d] == [(1, "sales", "prod", head, "ok")]
     again = pondra("apply", "prod")
     checks["applied again: nothing to change, the seed not loaded again"] = "nothing to change" in again and rows("prod", "SELECT count(*) FROM sales.orders") == [(20,)]
