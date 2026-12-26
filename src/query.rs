@@ -2747,7 +2747,11 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], pa
                 if own && m.every {
                     return Ok(Some(Named { mentioned: m, ..Named::default() })); // (a listing: every table is read, `session_reading`)
                 }
-                names.extend(local(&catalog, &m.tables).filter(|n| asked.insert(n.clone())));
+                let mine = first.is_none(); // (the statement's texts, and not its views')
+                if mine {
+                    named.own.extend(m.tables.iter().filter_map(crate::temp::meant).map(str::to_string)); // (the session's: the lake isn't asked)
+                }
+                names.extend(local(&catalog, m.tables.iter().filter(|r| !mine || crate::temp::meant(r).is_none())).filter(|n| asked.insert(n.clone())));
                 match std::mem::take(&mut own) { // (the statement's own, then each text it reads)
                     true => named.mentioned = m,
                     false => named.mentioned.union(m),
@@ -2808,7 +2812,9 @@ pub struct Named {
     pub tables: std::collections::BTreeMap<String, bytes::Bytes>,
     pub views: Vec<(String, String)>,
     pub(crate) mentioned: crate::mentioned::Mentioned,
-    /// The tables and views the statement's own texts name (not the ones only its views read): what it is told of when
+    /// The session's own tables and views that the statement's texts name (`temp::meant`), over the lake's of the name.
+    pub(crate) own: std::collections::BTreeSet<String>,
+    /// The tables and views of the lake that the statement's own texts name (not the ones only its views read): what it is told of when
     /// tagged deprecated (`about::deprecated`, semantic S3-7).
     pub(crate) direct: std::collections::BTreeSet<String>,
     /// What it is told of the views it names: each one tagged deprecated.
@@ -2829,8 +2835,8 @@ fn names_in(ns: &str, tables: &std::collections::BTreeSet<datafusion::common::Ta
 }
 
 /// The names of `tables` in the session's default catalog, as the lake keys them (`schema.table`, or `table` in public).
-fn local<'a>(catalog: &'a datafusion::config::CatalogOptions, tables: &'a std::collections::BTreeSet<datafusion::common::TableReference>) -> impl Iterator<Item = String> + 'a {
-    tables.iter().filter_map(|r| {
+fn local<'a>(catalog: &'a datafusion::config::CatalogOptions, tables: impl IntoIterator<Item = &'a datafusion::common::TableReference> + 'a) -> impl Iterator<Item = String> + 'a {
+    tables.into_iter().filter_map(|r| {
         let r = r.clone().resolve(&catalog.default_catalog, &catalog.default_schema);
         (r.catalog.as_ref() == catalog.default_catalog.as_str()).then(|| match r.schema.as_ref() {
             crate::text::PUBLIC => r.table.to_string(),
@@ -2955,7 +2961,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     crate::hot::Seen::onto(&ctx, !scope.nodes_own()); // (its scans of a file read it alike, from memory or not)
     scope.onto(&ctx); // (whose it is, for everything planned in it: `Scope::of_session`)
     let asked = if scope.whole() { Arc::from("") } else { crate::script::asked() }; // (what a refusal of a column may name: `Guarded`)
-    let mut temps = crate::temp::views(sql); // (the session's own: over the lake's of the same name)
+    let mut temps = crate::temp::views(sql); // (the session's own, before the lake's of the same name)
     for (_, v) in temps.iter_mut() {
         let expanded = crate::routines::expand_temp_view(lake, v, scope).await?; // (read as a stored view is: the door's rewrites, with the tables' types now; the text was kept as written)
         *v = expanded;
@@ -2973,29 +2979,27 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
         Some(n) => n.mentioned.every,
         None => ["information_schema", "show tables", "show columns"].iter().any(|w| sql.to_lowercase().contains(w)),
     };
-    let (found, mentioned, (own_names, mut told)) = match records {
-        Some(n) if !listing => (Some((n.tables, n.views)), Some(n.mentioned), (n.direct, n.told)),
+    let (found, mentioned, (own_names, mut told, own)) = match records {
+        Some(n) if !listing => (Some((n.tables, n.views)), Some(n.mentioned), (n.direct, n.told, n.own)),
         _ => (None, None, Default::default()),
     };
     let checks = crate::set::measure_checks(scope.limits().as_ref()); // (how it is told of an object tagged deprecated: semantic S3-7)
     // (one of the session's own that only a word of the text is, `SELECT 'v'`, a catalog's listing `WHERE relname = 'v'`: none is
     // read, so none is planned. The tables beneath it may be gone, and the statement would be refused for it)
-    temps.retain(|(n, _)| found.is_none() || own_names.contains(n));
+    temps.retain(|(n, _)| found.is_none() || own.contains(n));
     let mut views = match &found {
         Some((_, views)) => views.clone(),
         None => stored_views(lake, &seen, listing, scope).await?, // (their tables are wanted too)
     };
-    // (the session's own of a name stand over the lake's where the statement, or a view of its own, names it. A table or a view
-    // that only the lake's views read is the lake's)
-    let theirs: Vec<String> = match &found {
-        Some((tables, views)) => tables.keys().filter_map(|k| k.strip_prefix("t/")).chain(views.iter().map(|(n, _)| n.as_str())).filter(|n| !own_names.contains(*n)).map(str::to_string).collect(),
-        None => vec![],
-    };
-    views.retain(|(n, _)| !temps.iter().any(|(m, _)| m == n) && (theirs.contains(n) || !crate::temp::tabled(n)));
-    let own: Vec<String> = temps.iter().map(|(n, _)| n.clone()).collect(); // (by these names, no lake's view is among `views` now)
+    // (the session's own come before the lake's for the names its statement says with no schema, and the lake's are read by
+    // `public.t` and by the lake's views: `temp::first`, below. A listing shows one of a name, and an unparsed text reads one)
+    let apart = found.is_some() && (crate::temp::mentioned(&seen) || sent());
+    if found.is_none() {
+        views.retain(|(n, _)| !temps.iter().any(|(m, _)| m == n) && !crate::temp::tabled(n));
+    }
+    let own: Vec<String> = temps.iter().map(|(n, _)| n.clone()).collect();
     let temp_views = !own.is_empty();
-    views.extend(temps);
-    let text = views.iter().fold(sql.to_string(), |t, (_, s)| format!("{t} {s}"));
+    let text = views.iter().chain(&temps).fold(sql.to_string(), |t, (_, s)| format!("{t} {s}"));
     // (each function it calls, `mentioned.rs`; an unparsed text's words)
     let calls = |f: &str| match &mentioned {
         Some(m) => m.functions.contains(&f.to_lowercase()),
@@ -3396,6 +3400,22 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
             system.register_table("health".into(), Box::pin(crate::health::table(lake, &ctx, monitored, scope)).await?)?;
         }
     }
+    // (a sequence read as Postgres's is, where nothing else has the name: a session's own table or view comes first, so its rights
+    // to a sequence behind one aren't asked. A statement of tables and views looks for none)
+    for name in unread.iter().flatten() {
+        let at = table_ref(name);
+        if crate::temp::meant(&at).is_some() || views.iter().any(|(v, _)| v == name) || ctx.table_exist(at.clone()).unwrap_or(false) {
+            continue; // (an error: no such schema, which its planning says)
+        }
+        if let Some(row) = crate::seq::row(lake, name, scope).await? {
+            ctx.register_table(at, row)?;
+        }
+    }
+    let strict = !listing && except.is_empty();
+    if apart {
+        register_views(&ctx, std::mem::take(&mut views), &[], std::mem::take(&mut unlisted), strict, listing).await?; // (over the lake's tables, whatever the session has)
+        crate::temp::first(&ctx, &default)?;
+    }
     if let Ok(sent) = SENT.try_with(|t| t.clone()) {
         for (name, batches) in sent.iter() {
             let schema = batches.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(Schema::empty()));
@@ -3403,25 +3423,15 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
             ctx.register_table(name.as_str(), Arc::new(MemTable::try_new(schema, vec![batches.clone()])?))?;
         }
     }
-    crate::temp::register(&ctx, |n| !theirs.iter().any(|t| t == n) && mentions(&text, n), named_sys, deleted)?; // (the session's temporary tables, over the lake's, read as its tables are)
+    crate::temp::register(&ctx, |n| mentions(&seen, n), named_sys, deleted)?; // (the session's temporary tables, read as the lake's are)
     if let Some((t, ..)) = &target {
-        crate::temp::register_as(&ctx, t, TARGET_NAME)?; // (a MERGE into one: its target, over a lake table of its name)
-    }
-    // (a sequence read as Postgres's is, where nothing else has the name: a session's own table or view comes first, so its rights
-    // to a sequence behind one aren't asked. A statement of tables and views looks for none)
-    for name in unread.iter().flatten() {
-        let at = table_ref(name);
-        if views.iter().any(|(v, _)| v == name) || ctx.table_exist(at.clone()).unwrap_or(false) {
-            continue; // (an error: no such schema, which its planning says)
-        }
-        if let Some(row) = crate::seq::row(lake, name, scope).await? {
-            ctx.register_table(at, row)?;
-        }
+        crate::temp::register_as(&ctx, t, TARGET_NAME)?; // (a MERGE into one: its target)
     }
     // (a listing shows what it can; and so does a session without `except`, whose caller registers that table after, as a
     // view's new rows: a view over it, only named in the query (a subquery's alias, `views::written_in`), can't be planned
     // yet, and the query fails by itself if it reads one)
-    register_views(&ctx, views, &own, unlisted, !listing && except.is_empty(), listing).await?;
+    views.extend(temps);
+    register_views(&ctx, views, &own, unlisted, strict, listing).await?;
     if listing {
         let direct = crate::ext_names::names(sql);
         for n in crate::ext_names::names(&text).into_iter().filter(|n| !direct.contains(n)) {
