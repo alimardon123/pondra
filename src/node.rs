@@ -16067,6 +16067,77 @@ mod tests {
         .await
     }
 
+    /// A keyed table whose newer rows are in the log or in a later file leaves the rows they replace out by their keys
+    /// (`left_out`): after each round of upserts, updates and deletes it answers what a table with no key does that had the same
+    /// done to it by hand, whatever its key's type and its files' order, from its files and from memory.
+    #[tokio::test]
+    async fn a_keyed_table_leaves_out_the_rows_replaced_since() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: String| run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            let row = |key: &str, x: &str| format!("SELECT {key} AS id, value % 50 AS g, {x} AS x, 'text ' || value AS s");
+            // (a key in order; one of 32 bits in files kept in another column's order; days; and one of two columns, joined as before)
+            let tables = [
+                ("wide", "id BIGINT PRIMARY KEY, g BIGINT, x BIGINT, s VARCHAR", "", "value * 3 - 5000"),
+                ("narrow", "id INT PRIMARY KEY, g BIGINT, x BIGINT, s VARCHAR", " WITH (cluster_by = 'x')", "(value * 7919 % 30011)::INT"),
+                ("days", "id DATE PRIMARY KEY, g BIGINT, x BIGINT, s VARCHAR", "", "DATE '1800-01-01' + value::INT"),
+                ("pair", "id BIGINT, g BIGINT, x BIGINT, s VARCHAR, PRIMARY KEY (id, g)", "", "value"),
+            ];
+            for (t, columns, with, key) in tables {
+                run(format!("CREATE TABLE {t} ({columns}){with}")).await;
+                run(format!("INSERT INTO {t} {} FROM range(20000)", row(key, "value * 31 % 1009"))).await;
+                run(format!("CREATE TABLE {t}_plain AS {} FROM range(20000)", row(key, "value * 31 % 1009"))).await;
+            }
+            run("CHECKPOINT".into()).await;
+            for round in 0..3 {
+                for (t, _, _, key) in tables {
+                    // (rows replaced, some twice, and new ones; rows moved to another value; rows gone, some of which come back)
+                    let news = |of: &str| format!("{} FROM {of}", row(key, &format!("-value - {round}")));
+                    for of in [format!("range({}, 21000, 41)", round * 11), format!("range({}, 1000, 5)", round)] {
+                        run(format!("DELETE FROM {t}_plain WHERE id IN (SELECT id FROM ({}))", news(&of))).await;
+                        run(format!("INSERT INTO {t}_plain {}", news(&of))).await;
+                        run(format!("INSERT OR REPLACE INTO {t} {}", news(&of))).await;
+                    }
+                    for t in [t.to_string(), format!("{t}_plain")] {
+                        run(format!("DELETE FROM {t} WHERE x BETWEEN {} AND {}", round * 100 + 500, round * 100 + 510)).await;
+                        run(format!("UPDATE {t} SET s = 'moved' WHERE x = {}", round + 7)).await;
+                    }
+                }
+                for files in [false, true] {
+                    if files && round < 2 {
+                        run("CHECKPOINT".into()).await; // (another file of newer rows, beside the ones before it)
+                    }
+                    for (t, ..) in tables {
+                        for held in [false, true] {
+                            for sql in [
+                                "SELECT count(*), sum(x), min(id), max(id), count(DISTINCT s), min(s), max(s) FROM {t}",
+                                "SELECT g, count(*), sum(x) FROM {t} WHERE x > 100 GROUP BY g ORDER BY g",
+                                "SELECT * FROM {t} WHERE s LIKE '%77' ORDER BY x, id, g LIMIT 20",
+                                "SELECT * FROM {t} ORDER BY id DESC, g LIMIT 20",
+                                "SELECT count(*), sum(a.x + b.x) FROM {t} a JOIN {t} b ON a.id = b.id AND a.g = b.g WHERE b.x < 300",
+                            ] {
+                                if !held {
+                                    cold(&app).await;
+                                }
+                                let got = run(sql.replace("{t}", t)).await;
+                                assert_eq!(got, run(sql.replace("{t}", &format!("{t}_plain"))).await, "round {round}, {t}, held {held}: {sql}");
+                            }
+                        }
+                    }
+                }
+            }
+            // (the scan itself leaves them out: it gives fewer rows than the table's files hold)
+            run("CHECKPOINT".into()).await;
+            run("INSERT OR REPLACE INTO wide SELECT id, g, 0, 'new' FROM wide_plain WHERE id % 2 = 0".into()).await;
+            let told = run("EXPLAIN ANALYZE SELECT sum(x), max(s) FROM wide".into()).await;
+            let scan = regex::Regex::new(r"DataSourceExec:.*expected_rows=20000, metrics=\[output_rows=([0-9.]+) K").unwrap();
+            let read = scan.captures(&told).map(|c| c[1].parse::<f64>().unwrap());
+            assert!(read.is_some_and(|k| (5.0..12.0).contains(&k)), "about half of the first file's 20,000 rows were replaced: {told}");
+        }
+        .await
+    }
+
     /// A top N reads the best pages of its first file before the rest (`best_pages`), and answers what it did: each query beside the
     /// same by `x + 0`, which no page says the best of. Over a table whose key rises with its rows, one sorted by its primary key and
     /// one of many columns, which are read late (`late_rows`); with rows deleted from the file and newer ones in the log.

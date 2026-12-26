@@ -2470,7 +2470,7 @@ fn input_share(input: &Arc<dyn ExecutionPlan>, conds: &[Cond<usize>]) -> Result<
         let stats = StatisticsContext::new().compute(part.as_ref(), &StatisticsArgs::new())?;
         counted.push((stats.num_rows.get_value().map_or(0.0, |&n| n as f64), share(stats.as_ref(), conds)));
     }
-    if counted.iter().all(|&(_, share)| share == blind) {
+    if blind < 1.0 && counted.iter().all(|&(_, share)| share == blind) {
         return Ok(None);
     }
     let rows: f64 = counted.iter().map(|&(n, _)| n).sum();
@@ -2515,6 +2515,7 @@ fn physical_cond(e: &Arc<dyn PhysicalExpr>) -> Cond<usize> {
     fn value(e: &Arc<dyn PhysicalExpr>) -> Option<&datafusion::common::ScalarValue> {
         e.downcast_ref::<Literal>().map(|l| l.value())
     }
+    let is_mark = |e: &Arc<dyn PhysicalExpr>| e.downcast_ref::<PhysicalColumn>().is_some_and(|c| c.name() == DELETED);
     if let Some(b) = e.downcast_ref::<BinaryExpr>() {
         if *b.op() == Operator::Or {
             return Cond::Any(datafusion::physical_expr::utils::split_disjunction(e).into_iter().map(conds).collect());
@@ -2530,6 +2531,7 @@ fn physical_cond(e: &Arc<dyn PhysicalExpr>) -> Cond<usize> {
         return match op {
             Operator::Eq => Cond::Equal(c),
             Operator::NotEq => Cond::Not(vec![Cond::Equal(c)]),
+            Operator::IsDistinctFrom if is_mark(b.left()) => Cond::kept(),
             op => number(v).and_then(|v| bounds(op, v)).map_or(Cond::Other, |(lo, hi)| Cond::Bound(c, lo, hi)),
         };
     }
@@ -3735,6 +3737,16 @@ enum Cond<K> {
     Other,
 }
 
+/// The mark of a keyed table's deleted row, which each read of the table leaves out (`_deleted IS NOT TRUE`).
+const DELETED: &str = "_deleted";
+
+impl<K> Cond<K> {
+    /// A condition nearly every row meets, as a keyed table's rows aren't deleted ones (`DELETED`): a merge takes those out for
+    /// good. Counted as a condition nothing is known of, it made a table of 4 M rows one of 800,000, beside which another was the
+    /// side to build a join's hash table on.
+    fn kept() -> Cond<K> { Cond::Any(vec![vec![]]) }
+}
+
 /// What an estimate knows of a filter's input: its rows, and each column's distinct values and
 /// least and greatest value (as numbers: `number`).
 trait Facts<K> {
@@ -3822,6 +3834,7 @@ fn cond(e: &Expr) -> Cond<String> {
             (Some(c), Some(lo), Some(hi)) => Cond::Not(vec![Cond::Bound(c, lo, hi)]),
             _ => Cond::Other,
         },
+        Expr::IsNotTrue(e) if column(e).is_some_and(|c| c == DELETED) => Cond::kept(),
         Expr::BinaryExpr(b) if b.op == Operator::Or => Cond::Any(split_binary(e, Operator::Or).into_iter().map(all).collect()),
         Expr::BinaryExpr(b) => {
             let is_value = |e: &Expr| matches!(e, Expr::Literal(..));
@@ -4105,6 +4118,7 @@ mod tests {
         assert!((month * 73_049.0 - 30.0).abs() < 1.0, "{month}");
         assert!((kept(&dates, &[&col("d_year").eq(lit(1999))]) - 1.0 / 201.0).abs() < 1e-12);
         assert_eq!(kept(&dates, &[&col("d_year").is_not_null()]), 0.3);
+        assert_eq!(kept(&dates, &[&col(DELETED).is_not_true()]), 1.0); // (a keyed table's rows aren't deleted ones)
     }
 
     /// An OR keeps what either side keeps, a NOT what its side leaves, and a name is a value too.
