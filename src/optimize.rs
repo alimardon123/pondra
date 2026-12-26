@@ -385,6 +385,7 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
         Arc::new(crate::zones::InZone), // (after type coercion, and before what folds its casts: they read in the session's zone; nothing in UTC)
         Arc::new(crate::casts::Rounds), // (after type coercion: the casts it adds round too)
         Arc::new(crate::sql_order::SqlOrder), // (after type coercion: what is compared is of one type, and is compared, sorted and grouped as SQL does)
+        Arc::new(crate::days::Apart), // (after type coercion, whose dates a text beside one is by then)
         Arc::new(Runnable), // (after type coercion: a function's simplifier reads its arguments' types)
         Arc::new(FoldedCasts), // (after type coercion, whose casts it folds)
         Arc::new(crate::struct_nulls::StructNulls), // (after type coercion and the casts it folds: a struct's NULLs pushed into its fields before one is read)
@@ -2181,7 +2182,7 @@ fn cost(e: &Expr, schema: &DFSchema) -> usize {
             Expr::Literal(..) | Expr::Alias(_) => 0,
             Expr::InList(l) => l.list.len(),
             Expr::ScalarFunction(f) if f.func.name() == crate::multiply::NAME => 1, // (a product, as the `*` it replaces)
-            Expr::ScalarFunction(f) if f.func.name() == crate::divide::NAME => 1, // (a quotient, as the `/` it replaces)
+            Expr::ScalarFunction(f) if matches!(f.func.name(), crate::divide::NAME | crate::days::NAME) => 1, // (a quotient, as the `/` it replaces; days, as the `-`)
             Expr::Like(_) | Expr::SimilarTo(_) | Expr::ScalarFunction(_) => 20,
             Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) => 1000,
             _ => 1,

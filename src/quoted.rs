@@ -4,8 +4,8 @@
 //! but in COALESCE and its kind, whose types alone are seen (`register`).
 //!
 //! A comparison with a number, a date or a time is DataFusion's own, but with a DECIMAL where the text writes more digits after
-//! the point than it has (`finer`); with an INET's it is `column_sql::Compared`'s, and with a bytea's `pg_bytea::beside`'s.
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
+//! the point than it has (`finer`), and with a TIMESTAMP, whose texts are read in microseconds as its own are; with an INET's it is `column_sql::Compared`'s, and with a bytea's `pg_bytea::beside`'s.
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::expr::ScalarFunction;
@@ -55,6 +55,8 @@ fn meant(op: &BinaryOperator, text: &str, t: &DataType, text_first: bool) -> Opt
         B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq => match t {
             DataType::Boolean | DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) => as_type(t),
             DataType::Interval(_) | DataType::Duration(_) => span(),
+            // (DataFusion reads it in nanoseconds, which end in 2262: `valid_to = '9999-12-31'`)
+            DataType::Timestamp(unit, zone) if *unit != TimeUnit::Nanosecond => as_type(&DataType::Timestamp(TimeUnit::Microsecond, zone.clone())),
             t => finer(text, t),
         },
         // (`tags @> '{a,b}'`, `ids || '{3,4}'`, `tags || '{c}'`; beside a list of texts `||` adds any other text itself, which
@@ -261,7 +263,6 @@ impl ScalarUDFImpl for Beside {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::datatypes::TimeUnit;
 
     #[test]
     fn the_other_side_says_what_a_quoted_text_is() {
@@ -278,6 +279,9 @@ mod tests {
         assert_eq!(type_of(B::Multiply, &DataType::Int64, false), Some(DataType::Int64));
         assert_eq!(type_of(B::Multiply, &DataType::Decimal128(9, 1), false), Some(DataType::Decimal128(3, 2)), "its own digits");
         assert_eq!(type_of(B::Eq, &DataType::Int64, false), None, "DataFusion's");
+        assert_eq!(type_of(B::Eq, &ts, false), Some(ts), "in microseconds: nanoseconds end in 2262");
+        assert_eq!(type_of(B::Lt, &DataType::Timestamp(TimeUnit::Second, None), false), Some(DataType::Timestamp(TimeUnit::Microsecond, None)), "no digit of the text's is lost");
+        assert_eq!(type_of(B::Eq, &DataType::Timestamp(TimeUnit::Nanosecond, None), false), None);
         assert_eq!(type_of(B::Eq, &DataType::Decimal128(9, 1), false), None, "1.5 is one of them");
         assert_eq!(type_of(B::Eq, &DataType::Decimal128(9, 0), false), Some(DataType::Decimal128(3, 2)), "no scale rounds it");
         assert_eq!(type_of(B::Divide, &span.clone().unwrap(), true), None);

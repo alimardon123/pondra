@@ -30,8 +30,8 @@ fn typed() -> impl Iterator<Item = &'static ColumnType> {
     crate::column_types::all().filter(|t| t.parse.is_some())
 }
 
-/// The type a field is marked with, if its storage isn't text.
-fn typed_field(f: &Field) -> Option<&'static ColumnType> { of(f).filter(|t| t.parse.is_some()) }
+/// The type a field is marked with, if its storage isn't text. (`ip::text` keeps the mark and is a text: `ip::text = '10.0.0.1'`.)
+fn typed_field(f: &Field) -> Option<&'static ColumnType> { of(f).filter(|t| t.parse.is_some() && !is_text(f.data_type())) }
 
 /// The type `e`'s values are over `schema`, if its storage isn't text.
 fn typed_expr(e: &Expr, schema: &DFSchema) -> Option<&'static ColumnType> { e.to_field(schema).ok().and_then(|(_, f)| typed_field(&f)) }

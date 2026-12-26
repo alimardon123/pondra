@@ -122,6 +122,7 @@ mod duck_dates;
 mod duck_structs;
 mod duck_math;
 mod date_bins;
+mod days;
 mod quantiles;
 mod modes; // (mode(x): each value counted once for its group, in one table of all the groups')
 mod duck_aggs;

@@ -1,0 +1,219 @@
+# A filter over days between two dates, a moment far from now, an address as text, or a number to its tens. Each stopped its
+# query with an error of the planner's or of a cast's, where the same words in a SELECT list answered.
+statement ok
+CREATE TABLE fd_orders (id INT, ordered DATE, shipped DATE, valid_to TIMESTAMP, seen TIMESTAMPTZ, ip INET, n NUMERIC(10, 2))
+
+statement ok
+INSERT INTO fd_orders VALUES (1, '2024-01-01', '2024-01-10', '9999-12-31', '9999-12-31 00:00:00+00', '10.0.0.1', 12.50), (2, '2024-01-01', '2024-01-03', '2024-02-01', '2024-02-01 00:00:00+00', '10.0.0.8', 17.25), (3, '2024-03-01', NULL, NULL, NULL, NULL, NULL), (4, '0001-01-01', '9999-12-31', '0001-01-01', '0001-01-01 00:00:00+00', '10.0.0.2', -15)
+
+query I
+SELECT id FROM fd_orders WHERE shipped - ordered > 5 ORDER BY id
+----
+1
+4
+
+query I
+SELECT id FROM fd_orders WHERE shipped - ordered = 2
+----
+2
+
+query I
+SELECT id FROM fd_orders WHERE shipped - ordered <> 2 ORDER BY id
+----
+1
+4
+
+query I
+SELECT id FROM fd_orders WHERE shipped - ordered BETWEEN 2 AND 9 ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM fd_orders WHERE shipped - ordered IN (2, 9, 3652058) ORDER BY id
+----
+1
+2
+4
+
+query I
+SELECT id FROM fd_orders WHERE (shipped - ordered) * 2 > 5 AND id < 4
+----
+1
+
+query I
+SELECT id FROM fd_orders WHERE shipped - DATE '2024-01-01' <= 2
+----
+2
+
+query I
+SELECT id FROM fd_orders WHERE shipped - DATE '2024-01-01' >= 9 ORDER BY id
+----
+1
+4
+
+query I
+SELECT id FROM fd_orders WHERE DATE '2024-01-10' - shipped < 7 ORDER BY id
+----
+1
+4
+
+query I
+SELECT id FROM fd_orders WHERE DATE '2024-01-10' - shipped = 7
+----
+2
+
+query I
+SELECT id FROM fd_orders WHERE NOT (shipped - ordered > 5)
+----
+2
+
+query I
+SELECT id FROM fd_orders WHERE shipped - ordered IS NULL
+----
+3
+
+query I
+SELECT x.id FROM fd_orders x JOIN fd_orders y ON x.id = y.id AND y.shipped - x.ordered > 5 ORDER BY x.id
+----
+1
+4
+
+query I
+SELECT id FROM (SELECT id, shipped - ordered AS days FROM fd_orders) q WHERE days >= 5 ORDER BY id
+----
+1
+4
+
+query T
+SELECT ordered FROM fd_orders GROUP BY ordered HAVING max(shipped) - min(ordered) > 5 ORDER BY ordered
+----
+0001-01-01
+2024-01-01
+
+query I
+SELECT count(*) FROM fd_orders WHERE CURRENT_DATE - ordered > 5
+----
+4
+
+query I
+SELECT id FROM fd_orders WHERE valid_to = '9999-12-31'
+----
+1
+
+query I
+SELECT id FROM fd_orders WHERE valid_to < '9999-12-31' ORDER BY id
+----
+2
+4
+
+query I
+SELECT id FROM fd_orders WHERE valid_to IN ('9999-12-31', '2024-02-01') ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM fd_orders WHERE valid_to BETWEEN '2024-01-01' AND '9999-12-31' ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM fd_orders WHERE valid_to = '0001-01-01 00:00:00'
+----
+4
+
+query I
+SELECT id FROM fd_orders WHERE seen = '9999-12-31 00:00:00+00'
+----
+1
+
+query I
+SELECT id FROM fd_orders WHERE seen < '9999-12-31' ORDER BY id
+----
+2
+4
+
+query I
+SELECT id FROM fd_orders WHERE coalesce(valid_to, '9999-12-31') = '9999-12-31' ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM fd_orders WHERE date_trunc('day', valid_to) = '9999-12-31'
+----
+1
+
+query I
+SELECT id FROM fd_orders WHERE CASE WHEN id = 1 THEN valid_to END = '9999-12-31'
+----
+1
+
+query I
+SELECT id FROM (SELECT id, valid_to AS v FROM fd_orders) q WHERE v = '9999-12-31'
+----
+1
+
+query I
+SELECT id FROM fd_orders WHERE ip = '10.0.0.1'
+----
+1
+
+# (an address of one machine is written with no /32 here, as DuckDB's is)
+query I
+SELECT id FROM fd_orders WHERE ip::text = '10.0.0.1'
+----
+1
+
+query I
+SELECT id FROM fd_orders WHERE ip::text LIKE '10.0.0.%' ORDER BY id
+----
+1
+2
+4
+
+statement ok
+CHECKPOINT
+
+query I
+SELECT id FROM fd_orders WHERE shipped - ordered > 5 AND valid_to >= '9999-12-31'
+----
+1
+
+query I
+SELECT id FROM fd_orders WHERE ordered - shipped > -3
+----
+2
+
+query I
+SELECT id FROM fd_orders WHERE n::numeric(3, -1) = 20
+----
+2
+
+query I
+SELECT id FROM fd_orders WHERE n::numeric(3, -1) > -20 ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM fd_orders WHERE n::numeric(5, 1) = 17.3
+----
+2
+
+statement ok
+UPDATE fd_orders SET id = 7 WHERE shipped - ordered = 2
+
+statement ok
+DELETE FROM fd_orders WHERE shipped - ordered > 5000 OR valid_to = '9999-12-31'
+
+query I
+SELECT id FROM fd_orders ORDER BY id
+----
+3
+7
+
+statement ok
+DROP TABLE fd_orders
