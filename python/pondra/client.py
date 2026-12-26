@@ -895,7 +895,7 @@ class Pondra(Statements):
             self.producer = name
         return mine
 
-    def view(self, name, query, materialized=None, temporary=False, replace=None, **options):
+    def view(self, name, query, materialized=None, temporary=False, replace=None, if_not_exists=False, **options):
         """A view others read by name, as SQL's `CREATE VIEW` and a frame's `to_view` make one:
         `query` (SQL or a frame) runs over the tables as they are when the view is read.
         `materialized=True`: kept up to date instead (`CREATE MATERIALIZED VIEW`), filled from the
@@ -904,12 +904,12 @@ class Pondra(Statements):
         `options` as `CREATE MATERIALIZED VIEW … WITH (…)` takes them: `lateness="10 seconds"`,
         `idle="1 minute"`, `primary_key="id", scd=2, sequence_by="at"`,
         or `join="streams", time="ts", within_secs=600`. `temporary`: this connection's only.
-        The view, as a frame."""
+        `replace` and `if_not_exists` as `to_view` takes them. The view, as a frame."""
         if materialized is None and options:  # (up to 0.22, db.view made every view a materialized one)
             warnings.warn("db.view(…) with a materialized view's options: pass materialized=True (a view is a stored query unless asked)", DeprecationWarning, stacklevel=2)
             materialized = True
         frame = query if isinstance(query, Frame) else Frame(self, query)
-        return frame.to_view(name, temporary=temporary, materialized=bool(materialized), replace=replace, **options)
+        return frame.to_view(name, temporary=temporary, materialized=bool(materialized), replace=replace, if_not_exists=if_not_exists, **options)
 
     def write_table(self, name, data, mode="create"):
         """Rows into a table, as a frame's `write_table`: `data` is a frame, SQL, or pandas / Polars

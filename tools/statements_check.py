@@ -39,6 +39,16 @@ CASES = [
     call("alter_table", "order", add_column={"c": "INT", "d": "TEXT"}, drop_column="b", rename_column={"a": "id"}, set={"retention": "3 days"},
          sql="""ALTER TABLE "order" ADD COLUMN "c" INT, ADD COLUMN "d" TEXT, DROP COLUMN "b", RENAME COLUMN "a" TO "id", SET (retention = '3 days')"""),
     call("alter_table", "order", alter_type={"c": "BIGINT"}, sql='ALTER TABLE "order" ALTER COLUMN "c" TYPE BIGINT'),
+    call("alter_table", "order", set_default={"d": "'it''s'", "c": "1 + 2"}, set_not_null="id", add_constraint={"c_up": "CHECK (c >= 0)"},
+         sql="""ALTER TABLE "order" ALTER COLUMN "d" SET DEFAULT ('it''s'), ALTER COLUMN "c" SET DEFAULT (1 + 2), ALTER COLUMN "id" SET NOT NULL, ADD CONSTRAINT "c_up" CHECK (c >= 0)"""),
+    call("alter_table", "order", rename_constraint={"c_up": "c_ok"}, sql='ALTER TABLE "order" RENAME CONSTRAINT "c_up" TO "c_ok"'),
+    call("alter_table", "order", validate_constraint="c_ok", sql='ALTER TABLE "order" VALIDATE CONSTRAINT "c_ok"'),
+    call("alter_table", "order", drop_default=["c", "d"], drop_not_null="id", drop_constraint="c_ok",
+         sql='ALTER TABLE "order" ALTER COLUMN "c" DROP DEFAULT, ALTER COLUMN "d" DROP DEFAULT, ALTER COLUMN "id" DROP NOT NULL, DROP CONSTRAINT "c_ok"'),
+    call("alter_table", "order", move_column={"d": "first"}, sql='ALTER TABLE "order" ALTER COLUMN "d" FIRST'),
+    call("alter_table", "order", move_column={"d": "after c"}, sql='ALTER TABLE "order" ALTER COLUMN "d" AFTER "c"'),
+    call("alter_table", "order", move_column={"d": "last"}, sql=Refused("`first`")),
+    call("alter_table", "order", move_column={"d": "first", "c": "first"}, sql=Refused("one column a call")),
     call("alter_table", "order", set_tags={"pii": None, "team": "x"}, sql="""ALTER TABLE "order" SET TAGS ('pii', 'team' = 'x')"""),
     call("alter_table", "order", unset_tag=["pii", "team"], sql='ALTER TABLE "order" UNSET TAG "pii", "team"'),
     call("alter_table", "order", reset="retention", sql='ALTER TABLE "order" RESET (retention)'),
@@ -60,6 +70,12 @@ CASES = [
     call("drop_table", "copy", if_exists=True, cascade=True, sql='DROP TABLE IF EXISTS "copy" CASCADE'),
     call("undrop_table", "copy", sql='UNDROP TABLE "copy"'),
     call("copy_into", "copy", "FOLDER/in.csv", format="csv", header=True, sql="""COPY INTO "copy" FROM 'FOLDER/in.csv' (format 'csv', header TRUE)"""),
+    call("create_table", "bare", {"id": "BIGINT", "c": "INT", "d": "TEXT"}, publish=["delta", "iceberg"],
+         sql="""CREATE TABLE "bare" ("id" BIGINT, "c" INT, "d" TEXT) WITH (publish = 'delta, iceberg')"""),
+    call("copy_into", "bare", "FOLDER/bare.csv", header=False, sql="""COPY INTO "bare" FROM 'FOLDER/bare.csv' (header FALSE)"""),
+    call("create_table", "gone", {"id": "BIGINT"}, sql='CREATE TABLE "gone" ("id" BIGINT)'),
+    call("create_table", "gone2", {"id": "BIGINT"}, sql='CREATE TABLE "gone2" ("id" BIGINT)'),
+    call("drop_table", ["gone", "gone2"], purge=True, sql='DROP TABLE "gone", "gone2" PURGE'),
     call("analyze", "copy", sql='ANALYZE "copy"'),
     call("analyze", sql="ANALYZE"),
     call("checkpoint", sql="CHECKPOINT"),
@@ -81,6 +97,11 @@ CASES = [
     call("alter_user", "ana@acme.com", superuser=True, sql='ALTER USER "ana@acme.com" SUPERUSER'),
     call("alter_user", "ana@acme.com", superuser=False, password="another one", sql="""ALTER USER "ana@acme.com" PASSWORD 'another one' NOSUPERUSER"""),
     call("create_role", "analyst", if_not_exists=True, sql='CREATE ROLE IF NOT EXISTS "analyst"'),
+    call("alter_role", "analyst", max_queries=3, statement_timeout="5 minutes", max_rows=10, max_memory="2 GB", measure_checks="notice", read_only=True, writes_to_branch="1 day",
+         sql="""ALTER ROLE "analyst" MAX_QUERIES 3 STATEMENT_TIMEOUT '5 minutes' MAX_ROWS 10 MAX_MEMORY '2 GB' MEASURE_CHECKS notice READ ONLY WRITES TO BRANCH EXPIRING '1 day'"""),
+    call("alter_role", "analyst", max_rows=0, read_only=False, writes_to_branch=False, sql='ALTER ROLE "analyst" MAX_ROWS 0 READ WRITE NO WRITES TO BRANCH'),
+    call("create_role", "guest", max_rows=100, sql='CREATE ROLE "guest" MAX_ROWS 100'),
+    call("alter_user", "ana@acme.com", max_rows=1000, sql='ALTER USER "ana@acme.com" MAX_ROWS 1000'),
     call("grant_role", "analyst", to="ana@acme.com", sql='GRANT "analyst" TO "ana@acme.com"'),
     call("grant", "select", on="orders", to=["analyst", "public"], sql='GRANT select ON "orders" TO "analyst", PUBLIC'),
     call("grant", ["select", "insert"], on="schema sales", to="analyst", sql='GRANT select, insert ON SCHEMA "sales" TO "analyst"'),
@@ -95,11 +116,19 @@ CASES = [
          sql="""CREATE SECRET "shop" (TYPE s3, key_id 'k', secret 'it''s', region 'eu-west-1', scope 's3://shop')"""),
     call("create_secret", "shop", "s3", replace=True, key_id="k", secret="s", sql="""CREATE OR REPLACE SECRET "shop" (TYPE s3, key_id 'k', secret 's')"""),
     call("drop_secret", "shop", sql='DROP SECRET "shop"'),
+    call("undrop_secret", "shop", sql='UNDROP SECRET "shop"'),
+    call("grant", "usage", on="secret shop", to="analyst", sql='GRANT usage ON SECRET "shop" TO "analyst"'),
     call("create_connection", "incoming", "s3", url="s3://shop/in", sql="""CREATE CONNECTION "incoming" TYPE s3 WITH (url = 's3://shop/in')"""),
+    call("create_connection", "incoming", "s3", if_not_exists=True, url="s3://shop/in", sql="""CREATE CONNECTION IF NOT EXISTS "incoming" TYPE s3 WITH (url = 's3://shop/in')"""),
+    call("alter_connection", "incoming", set={"url": "s3://shop/2"}, sql="""ALTER CONNECTION "incoming" SET (url = 's3://shop/2')"""),
+    call("grant", "read", on="connection incoming", to="analyst", sql='GRANT read ON CONNECTION "incoming" TO "analyst"'),
     call("drop_connection", "incoming", sql='DROP CONNECTION "incoming"'),
     call("create_share", "acme", comment="for Acme", sql="""CREATE SHARE "acme" COMMENT 'for Acme'"""),
     call("alter_share", "acme", add_table="orders", sql='ALTER SHARE "acme" ADD TABLE "orders"'),
+    call("alter_share", "acme", add_table="orders", partition={"region": "EU"}, shared_as="sales.eu", with_history=True, live=False,  # (a table with partition_by)
+         sql="""ALTER SHARE "acme" ADD TABLE "orders" PARTITION ("region" = 'EU') AS "sales"."eu" WITH HISTORY"""),
     call("create_recipient", "them", expires_in="90 days", sql="""CREATE RECIPIENT "them" EXPIRES IN '90 days'"""),
+    call("alter_recipient", "them", rotate_token=True, expires_in="3 days", sql="""ALTER RECIPIENT "them" ROTATE TOKEN EXPIRES IN '3 days'"""),
     call("grant", "select", on="share acme", to="recipient them", sql='GRANT select ON SHARE "acme" TO RECIPIENT "them"'),
     call("alter_share", "acme", remove_table="orders", sql='ALTER SHARE "acme" REMOVE TABLE "orders"'),
     call("drop_recipient", "them", sql='DROP RECIPIENT "them"'),
@@ -110,7 +139,9 @@ CASES = [
     call("backup_database", "FOLDER/backup", retention_days=7, sql="BACKUP DATABASE TO 'FOLDER/backup' WITH (retention_days = 7)"),
     call("create_database", "dev", clone="lake", sql='CREATE DATABASE "dev" CLONE "lake"'),
     call("drop_database", "dev", purge=True, sql='DROP DATABASE "dev" PURGE'),
+    call("undrop_database", "dev", live=False, sql='UNDROP DATABASE "dev"'),  # (it was purged)
     call("drop_schema", "sales", cascade=True, sql='DROP SCHEMA "sales" CASCADE'),
+    call("undrop_schema", "sales", sql='UNDROP SCHEMA "sales"'),
     *[call(f"show_{what}", sql=f"SHOW {what.upper().replace('_', ' ')}")
       for what in ("tables", "views", "materialized_views", "schemas", "databases", "functions", "procedures", "tasks", "users", "roles", "grants", "secrets", "connections", "shares")],
 ]
@@ -208,6 +239,8 @@ def on_a_node(program, port, report):
     tmp = tempfile.mkdtemp(prefix="pondra-statements-")
     with open(os.path.join(tmp, "in.csv"), "w", encoding="utf-8") as f:
         f.write("id,c,d\n7,8,x\n")
+    with open(os.path.join(tmp, "bare.csv"), "w", encoding="utf-8") as f:
+        f.write("7,8,x\n9,10,y\n")
     db = pondra.local(os.path.join(tmp, "lake"), port=port)
     try:
         meant = lambda v: v.replace("FOLDER", tmp) if isinstance(v, str) else v
@@ -224,6 +257,13 @@ def on_a_node(program, port, report):
             except Exception as e:  # noqa: BLE001 (said, and the story goes on)
                 report(f"a node takes {sql}", f"{type(e).__name__}: {str(e)[:300]}")
         report("the file's row is loaded, by copy_into", None if db.sql("SELECT id, c, d FROM copy").rows() == [{"id": 7, "c": 8, "d": "x"}] else "it isn't")
+        report("both rows of a file with no header, by copy_into(header=False)", None if len(db.sql("SELECT * FROM bare").rows()) == 2 else "they aren't")
+        for _ in range(2):
+            db.view("once", "SELECT 1 AS a", if_not_exists=True)
+        db.view("sums", "SELECT id, sum(c) AS n FROM bare GROUP BY id", materialized=True)
+        db.view("sums", "SELECT id, sum(c) + 1 AS n FROM bare GROUP BY id", materialized=True, replace=True)
+        db.view("sums", "SELECT 1 AS id", materialized=True, if_not_exists=True)
+        report("view(replace=) and view(if_not_exists=)", None if len(db.sql("SELECT id FROM sums").rows()) == 2 else "they aren't as asked")
         writes_on_a_node(db, report)
         found = statement_verbs.check([r["statement"] for r in db.sql("SELECT statement FROM pondra.statements").rows()])
         report("every statement has a method, or a reason", "\n     ".join(found) or None)

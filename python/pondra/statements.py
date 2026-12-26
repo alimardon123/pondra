@@ -4,7 +4,7 @@ runs it, so everything the node checks or refuses is the same by both ways. The 
 tools/statement_verbs.json, JavaScript's (js/statements.js) from the same lines; above them is what they are made of."""
 import re
 
-from .frame import _WORD, _literal, _quote, _table_name, sql_type
+from .frame import _WORD, _literal, _quote, _table_name, _value, sql_type
 
 
 def _statement(template, **values):
@@ -48,17 +48,22 @@ def _type(t):
 # (None when it isn't given)
 
 _table = _given(_table_name)  # (`orders`, `sales.orders`)
+_tables = _given(lambda v: ", ".join(map(_table_name, _several(v))))
 _name = _given(_quote)  # (one name, as it is: a user, a role, a tag)
 _names = _given(lambda v: ", ".join(_quote(n) for n in _several(v)))
 _drops = _given(lambda v: [_quote(n) for n in _several(v)])
 _adds = _given(lambda v: [f"{_quote(n)} {_type(t)}" for n, t in v.items()])
 _columns = _given(lambda v: ", ".join(_adds(v)))
 _types = _given(lambda v: [f"{_quote(n)} TYPE {_type(t)}" for n, t in v.items()])
+_defaults = _given(lambda v: [f"{_quote(n)} SET DEFAULT {_value(d)}" for n, d in v.items()])
 _renames = _given(lambda v: [f"{_quote(old)} TO {_quote(new)}" for old, new in v.items()])
 _text = _given(lambda v: _literal(str(v)))
 _nullable = _literal
 _sql = _given(str)
 _superuser = _given(lambda v: "SUPERUSER" if v else "NOSUPERUSER")
+_access = _given(lambda v: "READ ONLY" if v else "READ WRITE")
+_branch = _given(lambda v: f"WRITES TO BRANCH EXPIRING {_literal(v)}" if isinstance(v, str) else "WRITES TO BRANCH" if v else "NO WRITES TO BRANCH")
+_equals = _given(lambda v: ", ".join(f"{_quote(c)} = {_literal(x)}" for c, x in v.items()))
 _tags = _given(lambda v: ", ".join(_literal(k) if t is None else f"{_literal(k)} = {_literal(t)}" for k, t in v.items()))
 
 
@@ -67,6 +72,18 @@ def _number(v):
     if not re.fullmatch(r"\d+", str(v)):
         raise ValueError(f"{v}: a whole number is meant here")
     return str(v)
+
+
+@_given
+def _moves(v):
+    """Where a column goes: `{"city": "first"}`, `{"city": "after id"}`. A statement moves one."""
+    if len(v) != 1:
+        raise ValueError("move_column: one column a call")
+    (name, place), = v.items()
+    after = re.match(r"(?i)after\s+(\S.*)$", place)
+    if not after and place.strip().lower() != "first":
+        raise ValueError(f"{place!r}: `first`, or `after` and a column's name")
+    return f"{_quote(name)} AFTER {_quote(after.group(1))}" if after else f"{_quote(name)} FIRST"
 
 
 def _about(v, kind):
@@ -91,7 +108,7 @@ def _words(v):
 @_given
 def _object(v):
     """What a grant is on: a table, or `schema sales`, `all tables in schema sales`, `share acme`."""
-    kind = re.match(r"(?i)(all \w+ in schema|table|schema|database|share)\s+(?=\S)", v)
+    kind = re.match(r"(?i)(all \w+ in schema|table|schema|database|share|secret|connection)\s+(?=\S)", v)
     return f"{kind.group(1).upper()} {_table_name(v[kind.end():])}" if kind else _table_name(v)
 
 
@@ -112,8 +129,8 @@ def _pairs(options, between):
             raise ValueError(f"{k!r}: not the name of an option")
         if v is None:
             continue
-        # (these are lists of columns or expressions, which SQL reads from one text)
-        v = ", ".join(v) if k in ("partition_by", "cluster_by", "order_by") and not isinstance(v, str) else v
+        # (these are lists of columns, expressions or formats, which SQL reads from one text)
+        v = ", ".join(v) if k in ("partition_by", "cluster_by", "order_by", "publish") and not isinstance(v, str) else v
         out.append(f"{k}{between}{_literal(v)}")
     return ", ".join(out) or None
 
@@ -145,16 +162,19 @@ class Statements:
         """A new table `name` that starts as a copy of `source`, with none of its files copied until one of them changes."""
         return self._run(_statement("CREATE TABLE[ IF NOT EXISTS{if_not_exists}] {name}[ SHALLOW{shallow}] CLONE {source}", name=_table(name), source=_table(source), shallow=_flag(shallow), if_not_exists=_flag(if_not_exists)))
 
-    def alter_table(self, name, *, if_exists=False, add_column=None, drop_column=None, rename_column=None, alter_type=None, rename_to=None, set=None, reset=None, set_tags=None, unset_tag=None):
-        """Changes a table. In one call, any of `add_column`, `drop_column`, `rename_column`, `alter_type`, `set` and `reset`; or one of
-        `rename_to`, `set_tags` and `unset_tag`. A tag with no value is null.
+    def alter_table(self, name, *, if_exists=False, add_column=None, drop_column=None, rename_column=None, alter_type=None, set_default=None, drop_default=None, set_not_null=None, drop_not_null=None, add_constraint=None, drop_constraint=None, move_column=None, rename_constraint=None, validate_constraint=None, rename_to=None, set=None, reset=None, set_tags=None, unset_tag=None):
+        """Changes a table. In one call, any of `add_column`, `drop_column`, `rename_column`, `alter_type`, `set_default` (a value is SQL,
+        or `lit(…)`), `drop_default`, `set_not_null`, `drop_not_null`, `add_constraint` (each name with its SQL), `drop_constraint`, `set`
+        and `reset`; or one of `move_column` (`first`, or `after id`), `rename_constraint`, `validate_constraint`, `rename_to`, `set_tags`
+        and `unset_tag`. A tag with no value is null.
         `db.alter_table("orders", add_column={"note": "TEXT"}, rename_column={"qty": "quantity"}, set={"retention": "7 days"})`"""
-        _one(dict(add_column=add_column, drop_column=drop_column, rename_column=rename_column, alter_type=alter_type, set=set, reset=reset), dict(rename_to=rename_to), dict(set_tags=set_tags), dict(unset_tag=unset_tag))
-        return self._run(_statement("ALTER TABLE[ IF EXISTS{if_exists}] {name} {actions}", name=_table(name), if_exists=_flag(if_exists), actions=_actions(("ADD COLUMN {}", _adds(add_column)), ("DROP COLUMN {}", _drops(drop_column)), ("RENAME COLUMN {}", _renames(rename_column)), ("ALTER COLUMN {}", _types(alter_type)), ("RENAME TO {}", _table(rename_to)), ("SET ({})", _settings(set)), ("RESET ({})", _words(reset)), ("SET TAGS ({})", _tags(set_tags)), ("UNSET TAG {}", _names(unset_tag)))))
+        _one(dict(add_column=add_column, drop_column=drop_column, rename_column=rename_column, alter_type=alter_type, set_default=set_default, drop_default=drop_default, set_not_null=set_not_null, drop_not_null=drop_not_null, add_constraint=add_constraint, drop_constraint=drop_constraint, set=set, reset=reset), dict(move_column=move_column), dict(rename_constraint=rename_constraint), dict(validate_constraint=validate_constraint), dict(rename_to=rename_to), dict(set_tags=set_tags), dict(unset_tag=unset_tag))
+        return self._run(_statement("ALTER TABLE[ IF EXISTS{if_exists}] {name} {actions}", name=_table(name), if_exists=_flag(if_exists), actions=_actions(("ADD COLUMN {}", _adds(add_column)), ("DROP COLUMN {}", _drops(drop_column)), ("RENAME COLUMN {}", _renames(rename_column)), ("ALTER COLUMN {}", _types(alter_type)), ("ALTER COLUMN {}", _defaults(set_default)), ("ALTER COLUMN {} DROP DEFAULT", _drops(drop_default)), ("ALTER COLUMN {} SET NOT NULL", _drops(set_not_null)), ("ALTER COLUMN {} DROP NOT NULL", _drops(drop_not_null)), ("ADD CONSTRAINT {}", _adds(add_constraint)), ("DROP CONSTRAINT {}", _drops(drop_constraint)), ("ALTER COLUMN {}", _moves(move_column)), ("RENAME CONSTRAINT {}", _renames(rename_constraint)), ("VALIDATE CONSTRAINT {}", _name(validate_constraint)), ("RENAME TO {}", _table(rename_to)), ("SET ({})", _settings(set)), ("RESET ({})", _words(reset)), ("SET TAGS ({})", _tags(set_tags)), ("UNSET TAG {}", _names(unset_tag)))))
 
-    def drop_table(self, name, *, if_exists=False, cascade=False):
-        """Drops a table; `undrop_table` brings it back. `cascade`: the views that read it too."""
-        return self._run(_statement("DROP TABLE[ IF EXISTS{if_exists}] {name}[ CASCADE{cascade}]", name=_table(name), if_exists=_flag(if_exists), cascade=_flag(cascade)))
+    def drop_table(self, name, *, if_exists=False, cascade=False, purge=False):
+        """Drops a table, or a list of them in one commit; `undrop_table` brings it back. `cascade`: the views that read it too. `purge`:
+        its files now, so nothing brings it back."""
+        return self._run(_statement("DROP TABLE[ IF EXISTS{if_exists}] {name}[ CASCADE{cascade}][ PURGE{purge}]", name=_tables(name), if_exists=_flag(if_exists), cascade=_flag(cascade), purge=_flag(purge)))
 
     def undrop_table(self, name):
         """Brings a dropped table back, with its rows."""
@@ -214,6 +234,10 @@ class Statements:
         """Drops a schema; `cascade`: everything in it too."""
         return self._run(_statement("DROP SCHEMA[ IF EXISTS{if_exists}] {name}[ CASCADE{cascade}]", name=_table(name), if_exists=_flag(if_exists), cascade=_flag(cascade)))
 
+    def undrop_schema(self, name):
+        """Brings a dropped schema back, with what was in it."""
+        return self._run(_statement("UNDROP SCHEMA {name}", name=_table(name)))
+
     def alter_schema(self, name, *, set=None, reset=None, set_tags=None, unset_tag=None):
         """Changes what is said of a schema: one of `set`, `reset`, `set_tags` and `unset_tag`.
         `db.alter_schema("sales", set={"instructions": "Amounts are in euros"})`"""
@@ -229,6 +253,10 @@ class Statements:
         """Drops a database. `purge`: its files now too, so nothing brings it back."""
         return self._run(_statement("DROP DATABASE[ IF EXISTS{if_exists}] {name}[ PURGE{purge}]", name=_table(name), if_exists=_flag(if_exists), purge=_flag(purge)))
 
+    def undrop_database(self, name):
+        """Brings a dropped database back."""
+        return self._run(_statement("UNDROP DATABASE {name}", name=_table(name)))
+
     def attach(self, source, name, **options):
         """Another lake, or a Delta, Iceberg or Kafka source, read here as the database `name`."""
         return self._run(_statement("ATTACH {source} AS {name}[ ({options})]", source=_text(source), name=_table(name), options=_options(options)))
@@ -241,21 +269,28 @@ class Statements:
         """A backup of this database (or of `name`) at a folder or a bucket's address; the next one there copies only what is new."""
         return self._run(_statement("BACKUP DATABASE[ {name}] TO {place}[ WITH ({options})]", place=_text(place), name=_table(name), options=_settings(options)))
 
-    def create_user(self, name, *, password=None, superuser=False, if_not_exists=False):
-        """A user who signs in with a name and a password."""
-        return self._run(_statement("CREATE USER[ IF NOT EXISTS{if_not_exists}] {name}[ PASSWORD {password}][ SUPERUSER{superuser}]", name=_name(name), password=_text(password), superuser=_flag(superuser), if_not_exists=_flag(if_not_exists)))
+    def create_user(self, name, *, password=None, superuser=False, if_not_exists=False, max_queries=None, statement_timeout=None, max_rows=None, max_memory=None, measure_checks=None, read_only=None, writes_to_branch=None):
+        """A user who signs in with a name and a password. Its limits: `max_queries`, `statement_timeout` (`5 minutes`), `max_rows` and
+        `max_memory` (`2 GB`), 0 for none; `measure_checks` is `error`, `notice` or `off`; `read_only`; `writes_to_branch`, true or how
+        long a branch is kept (`1 day`)."""
+        return self._run(_statement("CREATE USER[ IF NOT EXISTS{if_not_exists}] {name}[ PASSWORD {password}][ SUPERUSER{superuser}][ MAX_QUERIES {max_queries}][ STATEMENT_TIMEOUT {statement_timeout}][ MAX_ROWS {max_rows}][ MAX_MEMORY {max_memory}][ MEASURE_CHECKS {measure_checks}][ {read_only}][ {writes_to_branch}]", name=_name(name), password=_text(password), superuser=_flag(superuser), if_not_exists=_flag(if_not_exists), max_queries=_number(max_queries), statement_timeout=_text(statement_timeout), max_rows=_number(max_rows), max_memory=_text(max_memory), measure_checks=_words(measure_checks), read_only=_access(read_only), writes_to_branch=_branch(writes_to_branch)))
 
-    def alter_user(self, name, *, password=None, superuser=None):
-        """A new password for a user, or whether they are a superuser."""
-        return self._run(_statement("ALTER USER {name}[ PASSWORD {password}][ {superuser}]", name=_name(name), password=_text(password), superuser=_superuser(superuser)))
+    def alter_user(self, name, *, password=None, superuser=None, max_queries=None, statement_timeout=None, max_rows=None, max_memory=None, measure_checks=None, read_only=None, writes_to_branch=None):
+        """A new password for a user, whether they are a superuser, or the limits `create_user` takes."""
+        return self._run(_statement("ALTER USER {name}[ PASSWORD {password}][ {superuser}][ MAX_QUERIES {max_queries}][ STATEMENT_TIMEOUT {statement_timeout}][ MAX_ROWS {max_rows}][ MAX_MEMORY {max_memory}][ MEASURE_CHECKS {measure_checks}][ {read_only}][ {writes_to_branch}]", name=_name(name), password=_text(password), superuser=_superuser(superuser), max_queries=_number(max_queries), statement_timeout=_text(statement_timeout), max_rows=_number(max_rows), max_memory=_text(max_memory), measure_checks=_words(measure_checks), read_only=_access(read_only), writes_to_branch=_branch(writes_to_branch)))
 
     def drop_user(self, name, *, if_exists=False):
         """Drops a user, with their tokens and grants."""
         return self._run(_statement("DROP USER[ IF EXISTS{if_exists}] {name}", name=_name(name), if_exists=_flag(if_exists)))
 
-    def create_role(self, name, *, if_not_exists=False):
-        """A role: its members have what it is granted (`grant_role`)."""
-        return self._run(_statement("CREATE ROLE[ IF NOT EXISTS{if_not_exists}] {name}", name=_name(name), if_not_exists=_flag(if_not_exists)))
+    def create_role(self, name, *, if_not_exists=False, max_queries=None, statement_timeout=None, max_rows=None, max_memory=None, measure_checks=None, read_only=None, writes_to_branch=None):
+        """A role: its members have what it is granted (`grant_role`), and its limits, which are those `create_user` takes.
+        `db.create_role("analyst", max_rows=100000, statement_timeout="5 minutes")`"""
+        return self._run(_statement("CREATE ROLE[ IF NOT EXISTS{if_not_exists}] {name}[ MAX_QUERIES {max_queries}][ STATEMENT_TIMEOUT {statement_timeout}][ MAX_ROWS {max_rows}][ MAX_MEMORY {max_memory}][ MEASURE_CHECKS {measure_checks}][ {read_only}][ {writes_to_branch}]", name=_name(name), if_not_exists=_flag(if_not_exists), max_queries=_number(max_queries), statement_timeout=_text(statement_timeout), max_rows=_number(max_rows), max_memory=_text(max_memory), measure_checks=_words(measure_checks), read_only=_access(read_only), writes_to_branch=_branch(writes_to_branch)))
+
+    def alter_role(self, name, *, superuser=None, max_queries=None, statement_timeout=None, max_rows=None, max_memory=None, measure_checks=None, read_only=None, writes_to_branch=None):
+        """Whether a role's members are superusers, or the limits `create_user` takes."""
+        return self._run(_statement("ALTER ROLE {name}[ {superuser}][ MAX_QUERIES {max_queries}][ STATEMENT_TIMEOUT {statement_timeout}][ MAX_ROWS {max_rows}][ MAX_MEMORY {max_memory}][ MEASURE_CHECKS {measure_checks}][ {read_only}][ {writes_to_branch}]", name=_name(name), superuser=_superuser(superuser), max_queries=_number(max_queries), statement_timeout=_text(statement_timeout), max_rows=_number(max_rows), max_memory=_text(max_memory), measure_checks=_words(measure_checks), read_only=_access(read_only), writes_to_branch=_branch(writes_to_branch)))
 
     def drop_role(self, name, *, if_exists=False):
         """Drops a role and what was granted to it."""
@@ -263,8 +298,8 @@ class Statements:
 
     def grant(self, privileges, *, on, to, columns=None, where=None):
         """Lets a user or a role do something, on some `columns` only or on the rows where `where` holds. `on` is a table, or says its
-        kind: `schema sales`, `all tables in schema sales`, `share acme`. `to` is a name or a list of them, `public`, or for a share
-        `recipient acme`.
+        kind: `schema sales`, `all tables in schema sales`, `share acme`, `secret shop`, `connection incoming`. `to` is a name or a list
+        of them, `public`, or for a share `recipient acme`.
         `db.grant("select", on="orders", to="ana", where="region = 'EU'")`"""
         return self._run(_statement("GRANT {privileges}[ ({columns})] ON {on} TO {to}[ WHERE {where}]", privileges=_words(privileges), on=_object(on), to=_grantee(to), columns=_names(columns), where=_sql(where)))
 
@@ -300,23 +335,35 @@ class Statements:
         """Drops a secret."""
         return self._run(_statement("DROP SECRET[ IF EXISTS{if_exists}] {name}", name=_table(name), if_exists=_flag(if_exists)))
 
-    def create_connection(self, name, type, *, replace=False, **options):
+    def undrop_secret(self, name):
+        """Brings a dropped secret back, for 7 days after it went."""
+        return self._run(_statement("UNDROP SECRET {name}", name=_table(name)))
+
+    def create_connection(self, name, type, *, replace=False, if_not_exists=False, **options):
         """A place outside the lake, by a name.
         `db.create_connection("incoming", "s3", url="s3://shop/in")`"""
-        return self._run(_statement("CREATE[ OR REPLACE{replace}] CONNECTION {name} TYPE {type}[ WITH ({options})]", name=_table(name), type=_words(type), replace=_flag(replace), options=_settings(options)))
+        return self._run(_statement("CREATE[ OR REPLACE{replace}] CONNECTION[ IF NOT EXISTS{if_not_exists}] {name} TYPE {type}[ WITH ({options})]", name=_table(name), type=_words(type), replace=_flag(replace), if_not_exists=_flag(if_not_exists), options=_settings(options)))
+
+    def alter_connection(self, name, *, if_exists=False, set=None, reset=None, rename_to=None):
+        """Changes a connection: one of `set`, `reset` and `rename_to`.
+        `db.alter_connection("incoming", set={"url": "s3://shop/in2"})`"""
+        _one(dict(set=set), dict(reset=reset), dict(rename_to=rename_to))
+        return self._run(_statement("ALTER CONNECTION[ IF EXISTS{if_exists}] {name} {actions}", name=_table(name), if_exists=_flag(if_exists), actions=_actions(("SET ({})", _settings(set)), ("RESET ({})", _words(reset)), ("RENAME TO {}", _table(rename_to)))))
 
     def drop_connection(self, name, *, if_exists=False):
         """Drops a connection."""
         return self._run(_statement("DROP CONNECTION[ IF EXISTS{if_exists}] {name}", name=_table(name), if_exists=_flag(if_exists)))
 
-    def create_share(self, name, *, comment=None):
+    def create_share(self, name, *, comment=None, if_not_exists=False):
         """A share: tables that people outside the lake may read, over Delta Sharing."""
-        return self._run(_statement("CREATE SHARE {name}[ COMMENT {comment}]", name=_table(name), comment=_text(comment)))
+        return self._run(_statement("CREATE SHARE[ IF NOT EXISTS{if_not_exists}] {name}[ COMMENT {comment}]", name=_table(name), comment=_text(comment), if_not_exists=_flag(if_not_exists)))
 
-    def alter_share(self, name, *, add_table=None, remove_table=None):
-        """Puts a table in a share, or takes one out."""
+    def alter_share(self, name, *, add_table=None, remove_table=None, partition=None, shared_as=None, with_history=False):
+        """Puts a table in a share, or takes one out. Of the table added: only its rows of one `partition`, under another name
+        (`shared_as`), and with its history.
+        `db.alter_share("acme", add_table="orders", partition={"region": "EU"}, shared_as="sales.orders_eu")`"""
         _one(dict(add_table=add_table), dict(remove_table=remove_table))
-        return self._run(_statement("ALTER SHARE {name}[ ADD TABLE {add_table}][ REMOVE TABLE {remove_table}]", name=_table(name), add_table=_table(add_table), remove_table=_table(remove_table)))
+        return self._run(_statement("ALTER SHARE {name}[ ADD TABLE {add_table}][ PARTITION ({partition})][ AS {shared_as}][ WITH HISTORY{with_history}][ REMOVE TABLE {remove_table}]", name=_table(name), add_table=_table(add_table), remove_table=_table(remove_table), partition=_equals(partition), shared_as=_table(shared_as), with_history=_flag(with_history)))
 
     def drop_share(self, name, *, if_exists=False):
         """Drops a share; its tables stay."""
@@ -326,6 +373,12 @@ class Statements:
         """Someone outside who may read shares; the answer's `profile` is what they connect with, shown this once. `grant` gives them a
         share."""
         return self._run(_statement("CREATE RECIPIENT[ IF NOT EXISTS{if_not_exists}] {name}[ COMMENT {comment}][ EXPIRES IN {expires_in}]", name=_table(name), comment=_text(comment), expires_in=_text(expires_in), if_not_exists=_flag(if_not_exists)))
+
+    def alter_recipient(self, name, *, expires_in=None, rotate_token=False):
+        """A new token for a recipient (`rotate_token`): the answer's `profile` is shown this once, and the old token ends.
+        `db.alter_recipient("them", rotate_token=True, expires_in="90 days")`"""
+        _one(dict(rotate_token=rotate_token))
+        return self._run(_statement("ALTER RECIPIENT {name} {actions}[ EXPIRES IN {expires_in}]", name=_table(name), expires_in=_text(expires_in), actions=_actions(("ROTATE TOKEN", _flag(rotate_token)))))
 
     def drop_recipient(self, name, *, if_exists=False):
         """Drops a recipient, whose token ends."""

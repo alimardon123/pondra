@@ -1077,11 +1077,15 @@ class Frame:
         return self._con.watch(self._table)
 
     # back to SQL, and writes
-    def to_view(self, name, temporary=False, materialized=False, replace=None, **options):
+    def to_view(self, name, temporary=False, materialized=False, replace=None, if_not_exists=False, **options):
         """A view of this frame others read by name: `.sql` files, SQL clients, BI (`db.view(name,
         frame)` is the same). `temporary`: this connection's only; `materialized`: kept up to date
         as rows arrive (`options` as `CREATE MATERIALIZED VIEW … WITH (…)` takes them: lateness,
-        idle, …; `primary_key="id"` or a list, its key: `(PRIMARY KEY (id))`)."""
+        idle, …; `primary_key="id"` or a list, its key: `(PRIMARY KEY (id))`). A view that isn't materialized takes the
+        place of one of its name unless `replace=False`, a materialized one with `replace=True`; `if_not_exists`: one
+        that is there stays as it is."""
+        if if_not_exists and (replace or temporary):
+            raise ValueError(f"if_not_exists and {'replace' if replace else 'temporary'}: one or the other")
         if options and not materialized:
             raise ValueError(f"{', '.join(options)}: options of a materialized view (materialized=True)")
         if temporary:
@@ -1090,13 +1094,14 @@ class Frame:
         f = self._con._settled(self)
         if f._sent:
             raise ValueError("a view can't keep data sent from Python: write_table it first")
+        unless = "IF NOT EXISTS " if if_not_exists else ""
         if materialized:
             key = options.pop("primary_key", None)
             key = f" (PRIMARY KEY ({key if isinstance(key, str) else ', '.join(key)}))" if key else ""
             opts = " WITH (" + ", ".join(f"{k} = {_literal(v)}" for k, v in options.items()) + ")" if options else ""
-            self._con._run(f"CREATE MATERIALIZED VIEW {name}{key}{opts} AS {f.sql}", f._params)
+            self._con._run(f"CREATE {'OR REPLACE ' if replace else ''}MATERIALIZED VIEW {unless}{name}{key}{opts} AS {f.sql}", f._params)
         else:
-            self._con._run(f"CREATE {'OR REPLACE ' if replace is not False else ''}VIEW {name} AS {f.sql}", f._params)
+            self._con._run(f"CREATE {'OR REPLACE ' if replace is not False and not if_not_exists else ''}VIEW {unless}{name} AS {f.sql}", f._params)
         return self._con.table(name)
 
     def write_table(self, name, mode="create"):

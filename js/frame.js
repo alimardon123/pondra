@@ -986,16 +986,19 @@ export class Frame {
   // back to SQL, and writes
 
   /** A view others read by name, made now (`CREATE VIEW`; `materialized`: kept up to date; `temporary`:
-   * this connection's only, and never materialized). `replace: false` refuses to replace one that exists.
+   * this connection's only, and never materialized). `replace: false` refuses to replace one that exists;
+   * a materialized one is replaced with `replace: true` only. `if_not_exists: true`: one that is there stays as it is.
    * Resolves to the node's answer for the CREATE; a refusal rejects here, naming what the node refused.
    * Read the view with `db.table(name)`: a frame is a query, and awaiting one reads its rows. */
-  async toView(name, { temporary = false, materialized = false, replace = null, ...options } = {}) {
+  async toView(name, { temporary = false, materialized = false, replace = null, if_not_exists = false, ...options } = {}) {
+    if (if_not_exists && replace) throw new Error("if_not_exists and replace: one or the other");
     if (temporary && materialized) throw new Error("temporary and materialized: a temporary view is this connection's alone, and the lake keeps a materialized one");
     const opts = Object.entries(options);
     if (opts.length && !materialized) throw new Error(`${opts.map(([k]) => k).join(", ")}: options of a materialized view ({ materialized: true })`);
     const withs = opts.length ? ` WITH (${opts.map(([k, v]) => `${k} = ${literal(v)}`).join(", ")})` : "";
-    const head = materialized ? `CREATE MATERIALIZED VIEW ${name}${withs} AS`
-      : `CREATE ${replace === false ? "" : "OR REPLACE "}${temporary ? "TEMP " : ""}VIEW ${name} AS`;
+    const unless = if_not_exists ? "IF NOT EXISTS " : "";
+    const head = materialized ? `CREATE ${replace ? "OR REPLACE " : ""}MATERIALIZED VIEW ${unless}${name}${withs} AS`
+      : `CREATE ${replace === false || if_not_exists ? "" : "OR REPLACE "}${temporary ? "TEMP " : ""}VIEW ${unless}${name} AS`;
     const text = await this.sql();
     return this._con.sql(`${head} ${text}`, this._params);
   }
@@ -1282,7 +1285,7 @@ export class Merge {
 }
 
 /** A value a write gives a column: an expression, or `DEFAULT`, which is a word of SQL's and no expression. */
-const valued = (v) => (typeof v === "string" && /^\s*default\s*$/i.test(v) ? "DEFAULT" : expr(v, true).sql);
+export const valued = (v) => (typeof v === "string" && /^\s*default\s*$/i.test(v) ? "DEFAULT" : expr(v, true).sql);
 const assigned = (values) => Object.entries(values).map(([c, v]) => `${quote(c)} = ${valued(v)}`).join(", ");
 const filtered = (where) => (where === null || where === undefined ? "" : ` WHERE ${expr(where, true).sql}`);
 const returned = (columns) => (columns === null || columns === undefined ? "" : ` RETURNING ${exprs(columns).map(named).join(", ")}`);
