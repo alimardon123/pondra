@@ -39,7 +39,7 @@ pub fn relative(root: &str, name: &str) -> Option<anyhow::Result<String>> {
 }
 
 /// A path that starts at a disk's root: `/x`, `\x`, or a drive's `C:\x` or `C:/x`.
-fn is_absolute(name: &str) -> bool {
+pub fn is_absolute(name: &str) -> bool {
     let b = name.as_bytes();
     name.starts_with(['/', '\\']) || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\'))
 }

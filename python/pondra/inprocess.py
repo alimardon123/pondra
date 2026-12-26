@@ -283,21 +283,24 @@ def connect(target=None, token=None, python=True, port=None, **settings):
     if "://" not in lake and lake != ":memory:":
         lake = os.path.abspath(lake)  # (its node makes the folder, its user's alone)
     here = _LIB is None or _LIB_PID == os.getpid()  # (a fork's child can't use the library its parent loaded: its nodes go beside it)
+    settings = {name: _text(value) for name, value in settings.items() if value is not None}
     if here and _HELD and lake != ":memory:" and _HELD["lake"] == lake:  # (the same lake again: another connection, as DuckDB gives)
+        others = [name for name, value in {**settings, **({"port": port} if port else {})}.items() if _HELD["settings"].get(name) != value]
+        if others:
+            raise RuntimeError(f"{lake} is open in this process, with the settings of its first connect(): leave out {', '.join(others)}, or close its connections first")
         return _connection(token)
     if not here or _HELD or not (_LIB or os.path.isfile(_path())):
-        env = {f"PONDRA_{name.upper()}": _text(value) for name, value in settings.items() if value is not None}
+        env = {**{f"PONDRA_{name.upper()}": value for name, value in settings.items()}, "PONDRA_GIVEN": ",".join(settings)}
         return client._child(lake, port, token, python=python, env=env)
     return _open(lake, token, python, port, settings)
 
 
 def _open(lake, token, python, port, settings):
-    """Open a node on `lake` in this process (the first `connect()` of one), and connect to it. `settings`
+    """Open a node on `lake` in this process (the first `connect()` of one), and connect to it. `settings`, as text,
     are fixed by the first node a process opens: a later one may repeat them, never change one."""
     lib = _library()
     port, owner = port or client._free_port(), uuid.uuid4().hex
-    options = {name: _text(value) for name, value in settings.items() if value is not None}
-    options.update(lake=lake, addr=f"127.0.0.1:{port}", owner=owner)  # (these win over a setting of the same name)
+    options = {**settings, "lake": lake, "addr": f"127.0.0.1:{port}", "owner": owner}  # (these win over a setting of the same name)
     if python:
         options["python"] = sys.executable
     try:
@@ -307,7 +310,7 @@ def _open(lake, token, python, port, settings):
     handle = lib.pondra_open(json.dumps(options).encode())
     if not handle:
         raise RuntimeError(_last_error())
-    _HELD.update(lake=lake, handle=handle, url=f"http://127.0.0.1:{port}", owner=owner, connections=0)
+    _HELD.update(lake=lake, handle=handle, url=f"http://127.0.0.1:{port}", owner=owner, settings={**settings, "port": port}, connections=0)
     return _connection(token)
 
 

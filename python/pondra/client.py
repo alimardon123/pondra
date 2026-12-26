@@ -20,7 +20,7 @@ import urllib.parse
 import uuid
 import warnings
 
-from .frame import _AS_IS, Frame, _literal, _plain, _quote, _shown, sql_type, trailing_order
+from .frame import _AS_IS, Frame, _installed, _literal, _plain, _quote, _shown, sql_type, trailing_order
 
 _names = itertools.count(1)
 _last = None  # the newest connection (what `%%sql` cells and `pondra.sql` use)
@@ -43,14 +43,6 @@ def _has_arrow():
     """Whether pyarrow is here. Without it, rows come as the node's JSON (dates and times as text)
     and `rows()`, `item()`, `show()` still work; tables (`collect()`, `to_pandas()`…) need it."""
     return importlib.util.find_spec("pyarrow") is not None
-
-
-def _pyarrow(what):
-    try:
-        import pyarrow
-        return pyarrow
-    except ImportError:
-        raise ImportError(f"{what} needs pyarrow: pip install pyarrow (rows() works without it)") from None
 
 
 def _saved_login(url):
@@ -130,17 +122,17 @@ class Result:
         self._arrow, self._rows = arrow, rows
 
     def to_arrow(self):
-        pa = _pyarrow("to_arrow()")
+        pa = _installed("pyarrow", "to_arrow()")
         return pa.Table.from_pylist(self._rows) if self._rows is not None else _table(self._arrow)
 
     collect = to_arrow
 
     def to_pandas(self):
+        _installed("pandas", "to_pandas()")
         return _shown(self.to_arrow()).to_pandas()
 
     def to_polars(self):
-        import polars as pl
-        return pl.from_arrow(_shown(self.to_arrow()))
+        return _installed("polars", "to_polars()").from_arrow(_shown(self.to_arrow()))
 
     def rows(self):
         return self._rows if self._rows is not None else _shown(self.to_arrow()).to_pylist()
@@ -422,7 +414,10 @@ class Pondra:
                     raise error from None
                 cut = False  # (it answered, so it isn't cut off)
             except OSError as e:  # (a URLError is one: a connection that failed, or a read that did)
-                unrun = isinstance(getattr(e, "reason", e), ConnectionRefusedError)  # (nobody there: it ran nothing)
+                why = getattr(e, "reason", e)
+                unrun = isinstance(why, ConnectionRefusedError)  # (nobody there: it ran nothing)
+                if isinstance(why, OSError) and why.errno and why.filename is None:
+                    why.filename = url  # (so it names the address: "[Errno 111] Connection refused: 'http://…'")
                 if not (unrun or again) or not self._reached and len(self.urls) == 1:
                     raise  # (a node never reached is a wrong address or one not started: said at once)
                 error, cut = e, not unrun
@@ -1328,7 +1323,7 @@ def _child(dir="lake", port=None, token=None, flags=(), timeout=120, python=True
         except (OSError, RuntimeError):
             if proc.poll() is not None or time.time() > deadline:
                 db.close()
-                raise RuntimeError(f"the node didn't start; its log: {log}") from None
+                raise RuntimeError(f"the node didn't start{_last_said(log)}; its log: {log}") from None
             time.sleep(0.05)
     try:
         ours = json.loads(stats).get("owner")  # (asked with our key; a node from before this check doesn't say: accepted)
@@ -1347,6 +1342,16 @@ def _child(dir="lake", port=None, token=None, flags=(), timeout=120, python=True
         raise RuntimeError(f"127.0.0.1:{port} is another node's, not the one this started (it failed to listen there); its log: {log}")
     atexit.register(db.close)
     return db
+
+
+def _last_said(log):
+    """": " and the last line of a node's log that says something, or nothing."""
+    try:
+        with open(log, encoding="utf-8", errors="replace") as f:
+            said = [line.strip() for line in f if line.strip()]
+    except OSError:
+        said = []
+    return f": {said[-1].removeprefix('Error: ')}" if said else ""
 
 
 def binary():

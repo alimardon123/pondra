@@ -2902,6 +2902,9 @@ const BUCKETS: [&str; 5] = ["s3", "gs", "az", "abfs", "abfss"];
 #[cfg(all(feature = "doors", any(test, feature = "testing", feature = "sim")))]
 const BUCKETS: [&str; 6] = ["s3", "gs", "az", "abfs", "abfss", "sim"];
 
+/// What a reader of a place with no lake says.
+pub fn no_lake(url: &str) -> anyhow::Error { anyhow::anyhow!("{url} {}: start one there (`pondra {url}`, or `pondra serve --dir {url}`), or make a table in it", Lake::NO_LAKE) }
+
 /// The kinds of place a lake can be (`place`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place { Memory, Served, Bucket, Folder }
@@ -3211,7 +3214,7 @@ impl Lake {
                         Ok(cat) => cat,
                         // (no catalog at all: say so, rather than the database's own words for it)
                         Err(e) => match futures::StreamExt::next(&mut store.list(Some(&object_store::path::Path::from("catalog/manifest")))).await {
-                            None => anyhow::bail!("{url} {}: start one there (`pondra {url}`, or `pondra serve --dir {url}`), or make a table in it", Lake::NO_LAKE),
+                            None => return Err(no_lake(&url)),
                             Some(_) => return Err(e),
                         },
                     },
@@ -3407,12 +3410,12 @@ impl Lake {
 
     /// Its leader refused its call while it catches up (`cluster::catch_up`), saying `why`: kept since its first refusal in
     /// a row, which ends a statement's wait once it has stood that long (`caught_up`), and said on this node's stderr then,
-    /// once. Not at once: a follower that just started is refused a moment, until it reads the nodes' key.
-    pub fn refused_by_leader(&self, why: String) {
+    /// once, by a node that `lives`. Not at once: a follower that just started is refused a moment, until it reads the nodes' key.
+    pub fn refused_by_leader(&self, why: String, lives: bool) {
         let mut held = self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let r = held.get_or_insert_with(|| Refused { since: crate::clock::now(), why: String::new(), said: false });
         r.why = why;
-        if !r.said && r.since.elapsed() >= CAUGHT_UP_WAIT {
+        if lives && !r.said && r.since.elapsed() >= CAUGHT_UP_WAIT {
             r.said = true;
             eprintln!("{}", r.why);
         }

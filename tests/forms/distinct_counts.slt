@@ -1,0 +1,63 @@
+# Distinct counts of one column under several FILTERs, which share one set of values from four counts on (one_set.rs): what
+# DuckDB 2.0 answers
+statement ok
+CREATE TABLE visits (id INT PRIMARY KEY, day DATE, shop INT, visitor BIGINT, seen TIMESTAMP, spent INT, member BOOLEAN)
+
+statement ok
+INSERT INTO visits SELECT i, DATE '2024-01-01' + (i % 5)::INT, (i * 7919) % 211, CASE WHEN i % 17 = 0 THEN NULL WHEN i % 1000 = 1 THEN 9223372036854775807 WHEN i % 1000 = 2 THEN -9223372036854775807 ELSE (i * 104729) % 3001 - 1500 END, TIMESTAMP '2024-01-01 00:00:00' + ((i * 31) % 977) * INTERVAL '1 minute', (i * 15485863) % 1000, CASE i % 3 WHEN 0 THEN NULL WHEN 1 THEN true ELSE false END FROM generate_series(1, 20000) AS s(i)
+
+# one column's distinct values under several conditions, few groups and many
+query IIIIII
+SELECT EXTRACT(day FROM day) AS d, count(*), count(DISTINCT visitor), count(DISTINCT visitor) FILTER (WHERE spent < 100), count(DISTINCT visitor) FILTER (WHERE spent >= 100 AND spent < 900), count(DISTINCT visitor) FILTER (WHERE member) FROM visits GROUP BY 1 ORDER BY 1
+----
+1 4000 2883 376 2481 1254
+2 4000 2874 375 2476 1251
+3 4000 2874 375 2468 1250
+4 4000 2883 376 2483 1255
+5 4000 2883 376 2483 1255
+
+query IIIIIIII
+SELECT count(*), sum(shop), sum(a), sum(b), sum(c), sum(d), min(c), max(a) FROM (SELECT shop, day, count(DISTINCT visitor) AS a, count(DISTINCT visitor) FILTER (WHERE spent < 100) AS b, count(DISTINCT visitor) FILTER (WHERE NOT member) AS c, count(DISTINCT visitor) FILTER (WHERE spent >= 100 AND member) AS d FROM visits GROUP BY shop, day) q
+----
+1055 110775 18824 1878 6275 5648 5 18
+
+query IIIIIIIII
+SELECT count(*), sum(a), sum(b), sum(c), sum(d), sum(e), sum(f), sum(g), sum(h) FROM (SELECT id % 9000 AS k, count(DISTINCT visitor) AS a, count(DISTINCT visitor) FILTER (WHERE member) AS b, count(DISTINCT seen) AS c, count(DISTINCT seen) FILTER (WHERE spent > 500) AS d, count(DISTINCT visitor) FILTER (WHERE spent < 500) AS e, count(DISTINCT visitor) FILTER (WHERE spent = 7) AS f, count(DISTINCT seen) FILTER (WHERE member) AS g, count(DISTINCT seen) FILTER (WHERE spent = 7) AS h FROM visits GROUP BY 1) q
+----
+9000 18804 6269 20000 9980 9408 19 6667 20
+
+# beside other aggregates, under HAVING and an order of its own
+query IIIII
+SELECT shop, count(DISTINCT visitor) FILTER (WHERE member) AS members, max(spent), count(DISTINCT visitor), count(DISTINCT member) FROM visits GROUP BY shop HAVING count(DISTINCT visitor) FILTER (WHERE member) < count(DISTINCT visitor) - 60 AND count(DISTINCT visitor) FILTER (WHERE spent < 100) + count(DISTINCT visitor) FILTER (WHERE spent > 900) > 10 ORDER BY members DESC, shop LIMIT 4
+----
+36 29 980 90 2
+51 29 993 90 2
+52 29 997 90 2
+66 29 982 90 2
+
+# a group no condition keeps, and a key with no rows at all
+query II
+SELECT k, (SELECT count(DISTINCT visitor) FILTER (WHERE spent < 0) + count(DISTINCT visitor) FILTER (WHERE member) + 100 * count(DISTINCT visitor) + 10000 * count(DISTINCT visitor) FILTER (WHERE spent < 100) FROM visits WHERE shop = k) FROM (VALUES (1), (210), (500)) AS w(k) ORDER BY k
+----
+1 109030
+210 88930
+500 0
+
+# two branches alike but for the brackets of a condition
+query IIIII
+SELECT count(*), sum(b), max(b), sum(c), sum(d) FROM (SELECT shop, count(DISTINCT visitor) AS a, count(DISTINCT visitor) FILTER (WHERE (spent < 100 OR spent > 800) AND member) AS b, count(DISTINCT visitor) FILTER (WHERE member) AS c, count(DISTINCT visitor) FILTER (WHERE spent < 100) AS d FROM visits GROUP BY shop UNION ALL SELECT shop, count(DISTINCT visitor), count(DISTINCT visitor) FILTER (WHERE spent < 100 OR (spent > 800 AND member)), count(DISTINCT visitor) FILTER (WHERE member), count(DISTINCT visitor) FILTER (WHERE spent < 100) FROM visits GROUP BY shop) q
+----
+422 5007 18 12550 3756
+
+# a condition that would fail on a row its first half drops
+query IIIIII
+SELECT day - DATE '2024-01-01' AS d, count(DISTINCT visitor), count(DISTINCT visitor) FILTER (WHERE spent > 0 AND 1000 / spent > 5), count(DISTINCT visitor) FILTER (WHERE member), count(DISTINCT visitor) FILTER (WHERE spent = 0), count(DISTINCT visitor) FILTER (WHERE spent > 0) FROM visits GROUP BY 1 ORDER BY 1
+----
+0 2883 620 1254 19 2871
+1 2874 620 1251 0 2874
+2 2874 639 1250 0 2874
+3 2883 621 1255 0 2883
+4 2883 621 1255 0 2883
+
+statement ok
+DROP TABLE visits
