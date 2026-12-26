@@ -8,7 +8,7 @@
 //! - BY NAME: each of the query's columns into the table's of its name; the table's others are left as they are, or get their DEFAULT.
 //! - `*`: every column of the table from the source's of its name. A source that lacks one is refused, as Delta refuses it, and one it
 //!   has beside them (a change's `op`) is left out. (DuckDB's `*` goes by position, which would put a value in another column.)
-//! - BY POSITION: the first into the first.
+//! - BY POSITION: the first into the first; so too a MERGE's `UPDATE` and `INSERT` with nothing after them, as DuckDB reads them.
 use anyhow::{ensure, Result};
 use datafusion::sql::sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, Insert, Merge, MergeAction, MergeInsertKind,
@@ -94,6 +94,8 @@ pub(crate) fn merged(r: &Rest) -> Vec<Splice> {
         _ if r.is(i, K::BY) && r.named(i + 1, "position") => Some((i + 2, By::Position)),
         _ => None,
     };
+    // (`THEN UPDATE` and `THEN INSERT` with nothing after them, DuckDB's shortest: by position)
+    let alone = |i: usize| (i == r.len() || r.is(i, K::WHEN) || r.is(i, K::RETURNING) || matches!(r.token(i), Token::SemiColon | Token::RParen | Token::EOF)).then_some((i, By::Position));
     let mut usings = 0;
     for i in r.level(merge) {
         // (the first USING names the source; one after it, in the ON's place, the columns both sides share)
@@ -108,12 +110,12 @@ pub(crate) fn merged(r: &Rest) -> Vec<Splice> {
         }
         if r.is(i + 1, K::UPDATE) {
             let from = i + 2 + r.is(i + 2, K::SET) as usize;
-            if let Some((to, by)) = at(from) {
-                edits.push(r.splice(i + 2, to, vec![Piece::Text(format!("SET {} = 0", mark(by)))]));
+            if let Some((to, by)) = at(from).or_else(|| alone(i + 2)) {
+                edits.push(r.splice(i + 1, to, vec![Piece::Text(format!("UPDATE SET {} = 0", mark(by)))]));
             }
         } else if r.is(i + 1, K::INSERT) {
-            if let Some((to, by)) = at(i + 2) {
-                edits.push(r.splice(i + 2, to, vec![Piece::Text(format!("({}) VALUES (0)", mark(by)))]));
+            if let Some((to, by)) = at(i + 2).or_else(|| alone(i + 2)) {
+                edits.push(r.splice(i + 1, to, vec![Piece::Text(format!("INSERT ({}) VALUES (0)", mark(by)))]));
             }
         }
     }
@@ -295,6 +297,10 @@ mod tests {
             (
                 "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE BY NAME WHEN NOT MATCHED THEN INSERT BY POSITION",
                 "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET pondra_by_name = 0 WHEN NOT MATCHED THEN INSERT (pondra_by_position) VALUES (0)",
+            ),
+            (
+                "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE WHEN NOT MATCHED THEN INSERT",
+                "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET pondra_by_position = 0 WHEN NOT MATCHED THEN INSERT (pondra_by_position) VALUES (0)",
             ),
         ] {
             let stmts = crate::parsed::pondra(sql).expect(sql);
