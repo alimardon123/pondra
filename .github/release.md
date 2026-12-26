@@ -58,6 +58,7 @@ The full guide, with each step: [Upgrading to 0.90](https://alimardon123.github.
 - An `INSERT … ON CONFLICT DO UPDATE` that gives one key twice (21000). `DO NOTHING` keeps the first.
 - A text longer than its `VARCHAR(n)` or `CHAR(n)` (22001), in a column made from now on. One that 0.33.0 made keeps taking them, until `ALTER TABLE t ALTER COLUMN v TYPE VARCHAR(3)` sets its limit.
 - A row with more values than the table has columns (42601). A keyed table's delete marker, `_deleted`, is given only by name.
+- An `UPDATE` that moves a row to another key of a table with `SEQUENCE BY`, where that key's last row has a greater value in that column (0A000): the moved row was shown nowhere. Set that column in the same `UPDATE`.
 - An `INSERT INTO` a name no table has (42P01; `CREATE TABLE … AS SELECT` makes one), rows for a table dropped or renamed away (42P01), and a table with two primary keys (42P16).
 - A database, an attached lake or a catalog named `pondra` (42939).
 - `--pg`, `--kafka` or `--flight` on a port another program holds: the node doesn't start, where 0.33.0 started without that door.
@@ -98,6 +99,7 @@ The full guide, with each step: [Upgrading to 0.90](https://alimardon123.github.
 **Commands and clients**
 
 - `deploy` is `apply`: `pondra apply`, `GRANT APPLY` and `pondra.applies`. `pondra dev`, `pondra branch --hook` and `--if-missing` are gone.
+- A project's file in `tests/` that writes, or calls a procedure, is refused before it runs: tests run on the live database.
 - `connect()` replaces Python's `pondra.local()` and `pondra.open()` and JavaScript's `local()`, which still work, with a warning, until 1.0.
 - A frame appended to a table goes by its columns' names: `write_table(name, mode="append")` in Python, `writeTable` in JavaScript and PySpark's `saveAsTable`. 0.33.0 went by place, so a frame with its columns in another order wrote them into the wrong ones with no error. A name the table doesn't have is refused. PySpark's `insertInto` still goes by place, as in PySpark.
 - PySpark's `spark.read.option("versionAsOf", n).table(t)` reads that version (`timestampAsOf` that moment), where the option was dropped and today's rows were read.
