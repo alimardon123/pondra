@@ -602,6 +602,29 @@ pub fn codec() -> Compression {
 mod tests {
     use super::*;
 
+    /// A small file's entry lists where its row groups start (`manifest::split_offsets`), and stays short: some of very many, 32 at the
+    /// most, the first among them. A file of one has nothing to list.
+    #[test]
+    fn a_small_files_entry_lists_its_row_groups_and_stays_short() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        let batch = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from_iter_values(0..10)) as ArrayRef)]).unwrap();
+        let of = |groups: usize| {
+            let mut w = writer(batch.schema(), &[], &[]).unwrap();
+            for _ in 0..groups {
+                w.write(&batch).unwrap();
+                w.flush().unwrap();
+            }
+            let md = w.finish().unwrap();
+            (crate::manifest::split_offsets(&md), md.row_groups().iter().map(|g| g.column(0).byte_range().0).collect::<Vec<_>>())
+        };
+        assert_eq!(of(1).0, Vec::<u64>::new());
+        let (listed, all) = of(5);
+        assert_eq!(listed, all);
+        let (listed, all) = of(1000);
+        assert_eq!(listed, all.iter().step_by(32).copied().collect::<Vec<_>>());
+        assert_eq!(listed.len(), 32);
+    }
+
     /// A file whose bytes are taken out as it is written (`written`, a streamed put) is the same file, byte for byte, as one
     /// put whole: the bytes taken, then `finish`'s. Nothing comes out until a row group is written (keyed: 256k rows).
     #[test]
