@@ -1396,7 +1396,63 @@ pub fn spliced(sql: &str, mut edits: Vec<(usize, usize, String)>) -> Option<Stri
 /// 1 MB with an emoji in it took 1.5 s, two thirds of it in four such looks. A look may then say yes where the word goes on
 /// in such a letter (`éfrom`), and what it stands before reads the text itself: no pattern whose match is the answer
 /// belongs here.
-pub fn look(pattern: &str) -> regex::Regex { regex::Regex::new(&pattern.replace(r"\b", r"(?-u:\b)")).expect("a regex") }
+///
+/// A `\w` is any character past ASCII but whitespace, about as Postgres reads a name, and is asked for no other case: Unicode's own list of letters,
+/// folded, is most of what a regex with one or two of them costs to make (1.5 ms, 0.4 so).
+pub fn look(pattern: &str) -> regex::Regex { regex::Regex::new(&letters(&pattern.replace(r"\b", r"(?-u:\b)"))).expect("a regex") }
+
+/// `pattern` with each class that holds a `\w`, and that of a name's first letter, `[^\W\d]`, as `look` reads it. (One that says
+/// what a character is not, `[^\w]`, takes every one past ASCII: a look errs to yes.)
+fn letters(pattern: &str) -> String {
+    // (past ASCII, all but whitespace)
+    const LETTER: &str = r"A-Za-z_\x{80}-\x{84}\x{86}-\x{9F}\x{A1}-\x{167F}\x{1681}-\x{1FFF}\x{200B}-\x{2027}\x{202A}-\x{202E}\x{2030}-\x{205E}\x{2060}-\x{2FFF}\x{3001}-\x{10FFFF}";
+    let b = pattern.as_bytes();
+    let (mut out, mut from, mut i) = (String::with_capacity(pattern.len() * 2), 0, 0);
+    while i < b.len() {
+        let start = i;
+        let class = match b[i] {
+            b'\\' => {
+                i += 2;
+                (b[start + 1] == b'w').then(|| format!("(?-i:[0-9{LETTER}])"))
+            }
+            b'[' => {
+                let not = b[i + 1] == b'^';
+                i += if not { 2 } else { 1 };
+                i += usize::from(b[i] == b']'); // (a `]` first in a class is itself)
+                while b[i] != b']' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+                let class = &pattern[start..i];
+                match (class.contains(r"\w"), not) {
+                    (true, true) => Some(class.replace(r"\w", "0-9A-Za-z_")),
+                    (true, false) => Some(format!("(?-i:{})", class.replace(r"\w", &format!("0-9{LETTER}")))),
+                    _ => (class == r"[^\W\d]").then(|| format!("(?-i:[{LETTER}])")),
+                }
+            }
+            _ => {
+                i += 1;
+                None
+            }
+        };
+        if let Some(class) = class {
+            out += &pattern[from..start];
+            out += &class;
+            from = i;
+        }
+    }
+    out + &pattern[from..]
+}
+
+/// Whether `sql` calls a function that is `named` (asked in lower case): the word before a `(`, with whitespace between or none. A
+/// look for one of many names, which a regex takes milliseconds to be made of.
+pub fn calls_any(sql: &str, named: impl Fn(&str) -> bool) -> bool {
+    sql.match_indices('(').any(|(at, _)| {
+        let before = sql[..at].trim_end();
+        let word = before.bytes().rev().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+        word > 0 && named(&before[before.len() - word..].to_ascii_lowercase())
+    })
+}
 
 /// A regex a statement's text is asked by, compiled only once a text may match it: one that holds none of `needs` (case
 /// aside) can't. A process of a few short statements (`pondra sql`) compiles the few its statements need, 0.3 ms each; one
@@ -1522,6 +1578,30 @@ pub fn close_of(sql: &str, code: &[bool], open: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `look` says yes wherever its pattern as written does, and in a text all ASCII only there; `calls_any` finds the calls that a regex
+    /// of their names does.
+    #[test]
+    fn a_look_misses_nothing_its_pattern_finds() {
+        let patterns = [r"(?i)\bfrom\s+[\w$]+\s*\.\s*\w+", r#"(?i)(?:^|[^\w)\]"])\["#, r#"(?:([^\W\d]\w*)|[\w"')\]])\s*\.\s*[^\W\d]\w*\s*\("#, r"(?s)\b(?i:from|using)\b.*[A-Z]\w*\s*\(", r"@@\w"];
+        let pairs = patterns.map(|p| (regex::Regex::new(p).expect("a regex"), look(p)));
+        let named = regex::Regex::new(r"(?i)\b(?:len|list_sum)\s*\(").expect("a regex");
+        let pieces = ["from", "FROM ", " ", "\u{A0}", "\u{2003}", "é", "Ж", "名", "a", "B1", "_x", "$", ".", "(", ")", "[", "]", "'", "\"", "@@", "len", "LIST_sum", "using", "\n", ","];
+        let mut seed = 7u64;
+        for _ in 0..20_000 {
+            let text: String = (0..6).map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                pieces[(seed >> 33) as usize % pieces.len()]
+            }).collect();
+            for (plain, look) in &pairs {
+                let (plain, look) = (plain.is_match(&text), look.is_match(&text));
+                assert!(look || !plain, "missed: {text:?}");
+                assert!(look == plain || !text.is_ascii(), "too much: {text:?}");
+            }
+            let calls = calls_any(&text, |name| ["len", "list_sum"].contains(&name));
+            assert!(calls == named.is_match(&text) || !text.is_ascii(), "a call: {text:?}");
+        }
+    }
 
     /// A view's name where a query may read it, and where it names something else: an alias, a column's table.
     #[test]
