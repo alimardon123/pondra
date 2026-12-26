@@ -1,0 +1,109 @@
+# The rows of a LIMIT and an OFFSET are cut by their own order before another order sorts them
+statement ok
+CREATE TABLE cut_n AS SELECT i AS a, 10 - i AS b, i % 2 AS c FROM generate_series(1, 9) s(i)
+
+query I
+SELECT a FROM (SELECT * FROM cut_n ORDER BY a OFFSET 6) q ORDER BY b
+----
+9
+8
+7
+
+query I
+SELECT b FROM (SELECT b FROM cut_n ORDER BY a OFFSET 6) q ORDER BY b
+----
+1
+2
+3
+
+query I
+SELECT a FROM (SELECT * FROM cut_n ORDER BY a LIMIT 2 OFFSET 6) q ORDER BY b
+----
+8
+7
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT * FROM cut_n LIMIT 3 OFFSET 6) q ORDER BY b) z
+----
+3
+
+query I
+SELECT count(*) FROM (SELECT a, row_number() OVER (ORDER BY b) AS r FROM (SELECT * FROM cut_n LIMIT 3 OFFSET 6) q) z WHERE r <= 3
+----
+3
+
+query II
+SELECT a, row_number() OVER (ORDER BY b) AS r FROM (SELECT * FROM cut_n ORDER BY a OFFSET 6) q ORDER BY a
+----
+7 3
+8 2
+9 1
+
+query II
+SELECT a, sum(a) OVER (PARTITION BY c ORDER BY b) AS s FROM (SELECT * FROM cut_n ORDER BY a OFFSET 6) q ORDER BY a
+----
+7 16
+8 8
+9 9
+
+query I
+SELECT a FROM (SELECT * FROM (SELECT * FROM cut_n ORDER BY a OFFSET 2) p ORDER BY b OFFSET 3) q ORDER BY a
+----
+3
+4
+5
+6
+
+query II
+SELECT DISTINCT ON (c) c, a FROM (SELECT * FROM cut_n ORDER BY a OFFSET 5) q ORDER BY c, b DESC
+----
+0 6
+1 7
+
+query IT
+SELECT c, array_agg(a ORDER BY b) AS l FROM (SELECT * FROM cut_n ORDER BY a OFFSET 5) q GROUP BY c ORDER BY c
+----
+0 [8, 6]
+1 [9, 7]
+
+query II
+WITH q AS (SELECT * FROM cut_n ORDER BY a OFFSET 6) SELECT q.a, r.a FROM q JOIN q r ON q.b = r.b ORDER BY q.b
+----
+9 9
+8 8
+7 7
+
+query II
+SELECT q.a, n.b FROM (SELECT * FROM cut_n ORDER BY a OFFSET 7) q JOIN cut_n n ON n.a = q.b ORDER BY q.b
+----
+9 9
+8 8
+
+query I
+SELECT a FROM (SELECT * FROM cut_n ORDER BY a OFFSET 6) q UNION ALL SELECT a FROM (SELECT * FROM cut_n ORDER BY b OFFSET 7) r ORDER BY a DESC
+----
+9
+8
+7
+2
+1
+
+query II
+SELECT a, b FROM (SELECT * FROM cut_n ORDER BY a OFFSET 3) q ORDER BY b OFFSET 4
+----
+5 5
+4 6
+
+query II
+SELECT a, b FROM (SELECT * FROM cut_n ORDER BY a OFFSET 3) q ORDER BY b LIMIT 2
+----
+9 1
+8 2
+
+query I
+SELECT max(b) FROM (SELECT * FROM cut_n ORDER BY a OFFSET 3) q
+----
+6
+
+statement ok
+DROP TABLE cut_n

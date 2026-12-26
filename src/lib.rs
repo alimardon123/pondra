@@ -230,6 +230,7 @@ mod first_rows; // (each group's first row held before the sort of a `row_number
 mod nans;
 mod one_report;
 mod true_orders;
+mod cut_first; // (a LIMIT's and an OFFSET's rows are cut before another order sorts them: where `true_orders` has the sorts placed)
 mod struct_nulls;
 mod zeros_in;
 mod sql_order;
