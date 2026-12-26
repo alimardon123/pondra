@@ -37227,6 +37227,28 @@ def prepared():
         else:
             info["pgbench"] = "not installed: not run"
 
+        # An EXECUTE is described as the statement it runs, whichever its name stands for now, and SHOW PROCEDURES by its list's
+        # columns, though a setting has the name (12-26: no rows, and rows of another width than described).
+        with psycopg.connect(url, autocommit=True) as c:
+            def asked(q, **how):
+                try:
+                    cur = c.execute(q, **how)
+                    return [d.name for d in cur.description or []], cur.fetchall() if cur.description else None, cur.statusmessage
+                except psycopg.Error as e:
+                    return f"{e.sqlstate} {e}"
+            c.execute("PREPARE by_id (int) AS SELECT id, v FROM t WHERE id = $1")
+            ways = {q: [asked(q), asked(q, prepare=True), asked(q, binary=True)] for q in ("EXECUTE by_id(2)", "SHOW PROCEDURES")}
+            c.execute("DEALLOCATE by_id")
+            c.execute("PREPARE by_id (int) AS SELECT count(*) AS n FROM t WHERE id = $1")
+            ways["EXECUTE by_id(2), prepared again"] = [asked("EXECUTE by_id(2)", prepare=p) for p in (False, True)]
+            c.execute("PREPARE writes (int) AS INSERT INTO kv (id, n) VALUES ($1, 0)")
+            ways["EXECUTE of a write"] = [asked(f"EXECUTE writes({900001 + p})", prepare=p) for p in (False, True)]
+            info["EXECUTE and SHOW PROCEDURES, whole, prepared and binary"] = ways
+            checks["an EXECUTE answers its statement's rows however it is sent, and SHOW PROCEDURES its list"] = (
+                all(w[0] == other for w in ways.values() for other in w[1:])
+                and ways["EXECUTE by_id(2)"][0] == (["id", "v"], [(2, "c")], "SELECT 1") and ways["SHOW PROCEDURES"][0][0] == ["name", "language", "arguments"]
+                and ways["EXECUTE by_id(2), prepared again"][0][:2] == (["n"], [(1,)]) and ways["EXECUTE of a write"][0] == ([], None, "INSERT 0 1"))
+
         # A CALL or a script answers its body's last rows, which only its run knows: prepared, its Describe says it answers
         # none, and its Execute keeps to that (a DataRow after NoData is refused by libpq: "server sent data without prior
         # row description"), its tag CALL as Postgres 16's, a warning naming what it held back; sent whole, it answers
