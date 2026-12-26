@@ -66,12 +66,15 @@ impl Texts {
     pub(crate) fn size(&self) -> usize { self.bytes.capacity() + self.met.allocation_size() + self.near.capacity() * size_of::<Near>() }
 
     /// Whether `column`'s views are its words as they stand (no NULLs and no longer texts); else its words are worked out into
-    /// `words`. None where its texts are too much to keep.
-    pub(crate) fn words(&mut self, column: &ArrayRef, words: &mut Vec<u128>) -> Option<bool> {
+    /// `words`. None where its longer texts are too much to keep, or aren't to be (`longer` says no).
+    pub(crate) fn words(&mut self, column: &ArrayRef, words: &mut Vec<u128>, longer: impl FnOnce() -> bool) -> Option<bool> {
         let (views, nulls) = (views(column), column.logical_nulls().filter(|n| n.null_count() > 0));
         let longest = views.iter().fold(0, |longest, v| longest.max(*v as u32)); // (or what lies under a NULL)
         if nulls.is_none() && longest <= SHORT {
             return Some(true);
+        }
+        if longest > SHORT && !longer() {
+            return None;
         }
         words.clear();
         words.extend_from_slice(views);
@@ -172,7 +175,7 @@ mod tests {
                 _ => Arc::new(BinaryViewArray::from_iter(rows.iter().map(|r| r.map(|r| name(r).into_bytes())))),
             };
             let column = column.slice(batch, 3_000 - 2 * batch);
-            assert_eq!(texts.words(&column, &mut words), Some(false));
+            assert_eq!(texts.words(&column, &mut words, || true), Some(false));
             for (row, word) in rows[batch..3_000 - batch].iter().zip(&words) {
                 assert_eq!(*all.entry(row.map(name)).or_insert(*word), *word, "{row:?}");
             }
@@ -181,7 +184,8 @@ mod tests {
         assert_eq!(all.values().collect::<std::collections::HashSet<_>>().len(), all.len());
         assert_eq!(all[&None], NULL);
         let short: ArrayRef = Arc::new(StringViewArray::from(vec!["a", "twelve bytes"]));
-        assert_eq!(texts.words(&short, &mut words), Some(true));
+        assert_eq!(texts.words(&short, &mut words, || false), Some(true));
+        assert_eq!(texts.words(&(Arc::new(dictionary) as ArrayRef), &mut words, || false), None);
         assert_eq!(views(&short), [all[&Some(name(1))], all[&Some(name(2))]]);
     }
 
@@ -193,13 +197,13 @@ mod tests {
             let mut column = StringViewBuilder::new().with_fixed_block_size(1 << 12);
             let names: Vec<String> = (0..40).map(|n| format!("name {:>20}", n * 31 + batch % 7)).collect();
             names.iter().for_each(|n| column.append_value(n));
-            assert_eq!(texts.words(&(Arc::new(column.finish()) as ArrayRef), &mut words), Some(false));
+            assert_eq!(texts.words(&(Arc::new(column.finish()) as ArrayRef), &mut words, || true), Some(false));
             for (n, w) in names.into_iter().zip(&words) {
                 assert_eq!(*all.entry(n.clone()).or_insert(*w), *w, "{n}");
             }
         }
         let big = |n: usize| Arc::new(StringViewArray::from_iter_values([format!("{n}").repeat(MOST / 2)])) as ArrayRef;
-        assert_eq!((1..=2).map(|n| texts.words(&big(n), &mut words)).collect::<Vec<_>>(), [Some(false), None]);
+        assert_eq!((1..=2).map(|n| texts.words(&big(n), &mut words, || true)).collect::<Vec<_>>(), [Some(false), None]);
         assert!(texts.size() > MOST);
     }
 }

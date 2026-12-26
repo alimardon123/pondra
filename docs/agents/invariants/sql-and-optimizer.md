@@ -264,8 +264,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    word, 645; NULL a word no value has) and finds the group with one hash and one
    probe of a table that stays in cache; the accumulators are DataFusion's own, made as it makes them, taking the same
    rows, arguments and filters. Past `MOST` (8,192) groups, once more than half of 4,096 or more rows began a group of
-   their own (a sign of many: TPC-DS q01's customers by store go on after one batch), at a batch whose
-   texts are too much to keep, or where the memory pool refuses the table's growth, the groups so far go up as they are and
+   their own (a sign of many: TPC-DS q01's customers by store go on after one batch), at a batch with a longer
+   text where the tables' counts don't say that the groups are few (or its texts are too much to keep), or where the memory pool refuses the table's growth, the groups so far go up as they are and
    the rest of the input, that batch first, goes to DataFusion's partial aggregate, whose numbers EXPLAIN ANALYZE adds
    to its own: a partial aggregate may send a group up twice, and the final one merges them. `FewGroups`, last of the
    physical rules, does so for a partial aggregate of one grouping set over input in no order, with no limit, no dynamic
@@ -448,13 +448,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    boolean or a text (by its word's number among the column's) and the values lie close together, a row's group
    is read at its keys' places in their columns' ranges, put together, NULL the first of each. A place met for the first time is
    asked of `few_groups`' table, which alone holds the keys and numbers the groups; a value outside a range moves the ranges, and
-   every place is empty again. So the groups, their order and what goes up are the table's. Past 262,144 places, four for each group
-   the rows are worth, or 32 a row, the places met are kept in a table by their number (`Met`); past 64 bits (two halves, a column's
-   steps all in one) the groups' own table goes on as if there had been no places.
+   every place is empty again. So the groups, their order and what goes up are the table's, and where the values lie too far apart
+   (past 262,144 places, four for each group the rows are worth, or 32 a row) the table goes on as if there had been none.
    `cargo test --lib places::`, `few_groups::`
 645. **Two texts have one word only where their bytes are the same** (`texts.rs`). A grouping's text is a word of 128 bits: of 12 bytes
    or fewer, its view, which holds all of it; a longer one's, the view of the copy kept when it was first met, found by its bytes.
    A row's address stands for its text only while the buffers it points into are held, and is forgotten once a batch comes in others:
    memory given back and taken again holds other texts at the same address. Texts of more than 16 MB in all, or of which most rows have
-   one of their own, are not kept: the rest of the input goes to DataFusion's partial aggregate (481).
+   one of their own, are not kept: the rest of the input goes to DataFusion's partial aggregate, as all of it does whose groups aren't
+   known to be few (481: TPC-DS q57 found 8,192 of its 76,000 first and was 4% slower).
    `cargo test --lib texts::`, `few_groups::`

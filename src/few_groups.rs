@@ -8,7 +8,7 @@
 //! The answer is the same: the same accumulators, made as DataFusion makes them, take the same rows, arguments and
 //! filters, and the output is the partial aggregate's (its group columns, then each accumulator's state). Past `most`
 //! groups, once more than half of `most / 2` or more rows began a group of their own (a sign of many), at a batch whose
-//! texts are too much to keep, or where the memory pool refuses the table's growth, the groups so far go up as they are and the rest of the input, that batch first, goes to DataFusion's own partial
+//! longer texts are too much to keep or whose groups aren't known to be few, or where the memory pool refuses the table's growth, the groups so far go up as they are and the rest of the input, that batch first, goes to DataFusion's own partial
 //! aggregate: a partial aggregate may send a group up more than once (DataFusion's does when memory runs short), and
 //! the final one merges them.
 //!
@@ -43,12 +43,13 @@ use crate::places::Places;
 use crate::shown::{Runs, ShownExec};
 use crate::texts::{self, views, Texts};
 use futures::{Stream, StreamExt, TryStreamExt};
+use std::cell::LazyCell;
 use std::sync::{Arc, Mutex};
 
 /// Groups a partial aggregate keeps in its own table before it hands the rest of its input on: past them the table
 /// no longer stays in cache, and DataFusion's finds a group as fast.
 pub const MOST: usize = 1 << 13;
-/// Where the rows' groups are found by their keys' places (`Places`), not by the keys, as many more are kept as there are times
+/// Where the rows' groups are found by their keys' places (`Places`), without the table, as many more are kept as there are times
 /// this many rows for.
 const ROWS_A_GROUP: usize = 16;
 
@@ -281,6 +282,9 @@ struct Run {
     accs: Vec<Acc>,
     /// Each key column's texts, and its words where they are worked out (`Src::Words`).
     texts: Vec<Texts>,
+    /// Whether longer texts are kept: where the tables' counts say that their groups are few for the rows that come. Where they are
+    /// many, or unknown, finding a few thousand of them first is work twice (TPC-DS q57 was 4% slower).
+    named: LazyCell<bool, Box<dyn FnOnce() -> bool + Send>>,
     worked: Vec<Vec<u128>>,
     groups: Vec<usize>,
     memory: MemoryReservation,
@@ -297,7 +301,8 @@ impl Run {
         let rows = batch.num_rows();
         let Some(agg) = self.shown.downcast_ref::<AggregateExec>() else { return internal_err!("few groups of no aggregate") };
         let Some(keys) = evaluate_group_by(agg.group_expr(), batch)?.into_iter().next() else { return internal_err!("a partial aggregate with no grouping set") };
-        let words = |(((key, kind), texts), worked): (((&ArrayRef, &Kind), &mut Texts), &mut Vec<u128>)| if *kind == Kind::View { texts.words(key, worked) } else { Some(true) };
+        let named = || *self.named;
+        let words = |(((key, kind), texts), worked): (((&ArrayRef, &Kind), &mut Texts), &mut Vec<u128>)| if *kind == Kind::View { texts.words(key, worked, named) } else { Some(true) };
         let plain: Option<Vec<bool>> = keys.iter().zip(&self.kinds).zip(&mut self.texts).zip(&mut self.worked).map(words).collect();
         let Some(plain) = plain else { return Ok(false) };
         if !self.placed(&keys, &plain) {
@@ -530,9 +535,12 @@ impl Few {
             .zip(a.filter_expr())
             .map(|((e, args), filter)| Ok(Acc { args, filter: filter.clone(), groups: accumulator(e)? }))
             .collect::<Result<Vec<_>>>()?;
-        let (input, most) = (a.input().clone(), self.most);
-        let rows = move || StatisticsContext::new().compute(input.as_ref(), &StatisticsArgs::new().with_partition(Some(partition))).ok()?.num_rows.get_value().copied();
-        let near = self.kinds.iter().all(Kind::near).then(|| Places::new(self.kinds.len(), move || (rows().unwrap_or(0) / ROWS_A_GROUP).max(most)));
+        let most = self.most;
+        let rows = move |plan: &Arc<dyn ExecutionPlan>| StatisticsContext::new().compute(plan.as_ref(), &StatisticsArgs::new().with_partition(Some(partition))).ok()?.num_rows.get_value().copied();
+        let worth = move |input: &Arc<dyn ExecutionPlan>| (rows(input).unwrap_or(0) / ROWS_A_GROUP).max(most);
+        let (grouped, input) = (shown.clone(), a.input().clone());
+        let near = self.kinds.iter().all(Kind::near).then(|| Places::new(self.kinds.len(), move || worth(&input)));
+        let named = LazyCell::new(Box::new(move || rows(&grouped).is_some_and(|groups| groups <= worth(grouped.children()[0]))) as Box<dyn FnOnce() -> bool + Send>);
         Ok(Run {
             shown: shown.clone(),
             kinds: self.kinds.clone(),
@@ -540,6 +548,7 @@ impl Few {
             places: near,
             accs,
             texts: self.kinds.iter().map(|_| Texts::default()).collect(),
+            named,
             worked: self.kinds.iter().map(|_| vec![]).collect(),
             groups: vec![],
             memory: MemoryConsumer::new(format!("FewGroups[{partition}]")).register(ctx.memory_pool()),
@@ -565,10 +574,10 @@ impl Runs for Few {
                 let timer = elapsed.timer();
                 let took = run.take(&batch)?;
                 seen += batch.num_rows();
-                // (past the most groups, or a sign there will be: once half as many rows have come, more than half of them
+                // (past `most` groups, or a sign there will be: once half as many rows have come, more than half of them
                 // began a group of their own, so TPC-DS q01's customers by store go on after a batch, not after two)
-                let (kept, own) = (run.table.len(), seen >= most / 2 && run.table.len() * 2 > seen);
-                let many = run.places.as_ref().map_or(own || kept > most, |p| p.len() > p.most() && (own || kept > p.most()));
+                let past = |most: usize| run.table.len() > most || seen >= most / 2 && run.table.len() * 2 > seen;
+                let many = past(most) && run.places.as_ref().is_none_or(|p| p.len() > p.most() && past(p.most()));
                 let over = !took || many || run.memory.try_resize(run.size()).is_err();
                 timer.done();
                 if over {
