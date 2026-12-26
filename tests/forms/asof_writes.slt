@@ -1,0 +1,62 @@
+# An ASOF JOIN wherever a statement plans a query: in a CREATE TABLE … AS, an INSERT, a temporary table and an UPDATE's FROM, as in a SELECT
+statement ok
+CREATE TABLE aw_t (s TEXT, at INT)
+
+statement ok
+CREATE TABLE aw_q (s TEXT, at INT, p INT)
+
+statement ok
+INSERT INTO aw_t VALUES ('a', 5), ('b', 7)
+
+statement ok
+INSERT INTO aw_q VALUES ('a', 3, 10), ('a', 4, 11), ('b', 9, 12)
+
+statement ok
+CREATE TABLE aw_1 AS SELECT t.s, t.at, q.p FROM aw_t t ASOF JOIN aw_q q MATCH_CONDITION (t.at >= q.at) ON t.s = q.s
+
+query TII
+SELECT * FROM aw_1 ORDER BY s
+----
+a 5 11
+b 7 NULL
+
+statement ok
+CREATE TABLE aw_2 AS SELECT t.s, t.at, q.p FROM aw_t t ASOF JOIN aw_q q ON t.s = q.s AND t.at >= q.at
+
+query TII
+SELECT * FROM aw_2
+----
+a 5 11
+
+statement ok
+INSERT INTO aw_2 SELECT s, at, p FROM aw_t ASOF LEFT JOIN aw_q USING (s, at)
+
+query TII
+SELECT * FROM aw_2 ORDER BY s, p
+----
+a 5 11
+a 5 11
+b 7 NULL
+
+statement ok
+CREATE TEMP TABLE aw_3 AS SELECT t.s, q.p FROM aw_t t ASOF JOIN aw_q q MATCH_CONDITION (t.at < q.at) ON t.s = q.s
+
+query TI
+SELECT * FROM aw_3 ORDER BY s
+----
+a NULL
+b 12
+
+statement ok
+UPDATE aw_1 SET p = z.p FROM (SELECT t.s, q.p FROM aw_t t ASOF JOIN aw_q q MATCH_CONDITION (t.at <= q.at) ON t.s = q.s) z WHERE z.s = aw_1.s
+
+query TII
+SELECT * FROM aw_1 ORDER BY s
+----
+a 5 NULL
+b 7 12
+
+query I
+SELECT count(*) FROM (SELECT t.s FROM aw_t t ASOF JOIN aw_q q USING (s, at)) x
+----
+1
