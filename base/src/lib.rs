@@ -77,6 +77,8 @@ pub mod pg_matches;
 pub mod pg_patterns;
 // `date_trunc` over every moment and interval Postgres has, decades to millennia too.
 pub mod date_trunc;
+// `date_diff` and `date_sub` in whole microseconds: a part's boundaries between two moments, and its whole ones.
+pub mod date_diff;
 // `ARRAY(SELECT …)` as a list of its query's values in its order, `{}` when it has none (DataFusion answers `[]`): `array_query::rewrite`.
 pub mod array_query;
 // Postgres's array functions that answered wrongly or were missing: remove, replace, append, prepend, length, dims, fill.

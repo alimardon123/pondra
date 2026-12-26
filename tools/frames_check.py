@@ -256,7 +256,38 @@ def sorts(con):
     top = o.sort("v", descending=True).limit(5).rows()
     after = o.sort("v", descending=True).filter(col("v") % 2 == 0).select("v").limit(3).rows()
     return {"sort, then limit: the top rows": [r["v"] for r in top] == [99999, 99998, 99997, 99996, 99995],
-            "sort, filter, select, limit": [r["v"] for r in after] == [99998, 99996, 99994]}
+            "sort, filter, select, limit": [r["v"] for r in after] == [99998, 99996, 99994], **query_sorts(con)}
+
+
+def query_sorts(con):
+    """A query's own ORDER BY, by whatever it sorts (tools/order_forms.json): the steps after it, `show`'s limit too, take its
+    first rows. A sort said again by a column the query doesn't give failed, and by another column of its name gave wrong rows."""
+    from pondra.frame import trailing_order
+    from pondra.spark import SparkSession
+    with open(os.path.join(HERE, "order_forms.json"), encoding="utf-8") as f:
+        cases = json.load(f)
+    con.sql(cases["table"])
+    steps = {"limit": lambda f: f.limit(3), "limit, filter": lambda f: f.limit(3).filter("1 = 1"),
+             "filter, limit": lambda f: f.filter("1 = 1").limit(3), "limit, limit": lambda f: f.limit(3).limit(2)}
+    doors = {"Python": lambda q: con.sql(q), "PySpark": lambda q: SparkSession(con).sql(q)}
+    wrong = []
+    for query, carried in cases["forms"]:
+        order = trailing_order(query)
+        if (order and [name for _, name in order]) != carried:
+            wrong.append(f"{query}: carries {order}")
+        for door, ask in doors.items():
+            if door == "PySpark" and query.startswith("FROM"):
+                continue  # (Pondra's own spelling: Spark SQL has no query without a SELECT)
+            rows = lambda f: [tuple(r.values() if isinstance(r, dict) else r) for r in (f.rows() if door == "Python" else f.collect())]
+            try:
+                full = rows(ask(query))
+                wrong += [f"{door}, {name}: {query}: {got}" for name, step in steps.items()
+                          if (got := rows(step(ask(query)))) != full[:2 if name == "limit, limit" else 3]]
+            except Exception as e:  # noqa: BLE001 (reported, not fatal)
+                wrong.append(f"{door}: {query}: {str(e)[:200]}")
+    for w in wrong:
+        print(json.dumps({"query_sorts": w}), flush=True)
+    return {"a query's own ORDER BY is kept by the steps after it": not wrong}
 
 
 # ---------------------------------------------------------------- 4. writes from frames

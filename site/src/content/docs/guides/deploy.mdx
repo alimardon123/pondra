@@ -20,7 +20,7 @@ where you run it:
 <Aside type="caution">
 A release publishes the image and the chart to GitHub's registry only once the project turns that on.
 The first release that does will say so. Until then, build the image from a checkout of the
-repository and a release's Linux binary: `python3 tools/image.py --release 0.90.0 --out ctx` (or
+repository and a release's Linux binary: `python3 tools/image.py --release 0.90.1 --out ctx` (or
 `--bin target/release/pondra` for one you built), then `docker build -f deploy/docker/Dockerfile -t
 pondra ctx`. Install the chart from its folder,
 `deploy/helm/pondra`, with `--set image.repository=pondra` and your own registry.
