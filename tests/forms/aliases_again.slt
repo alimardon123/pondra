@@ -1,5 +1,5 @@
 # A select's alias read by a later item of its list and by its WHERE (DuckDB's; Postgres has neither), whatever stands
-# between them, and in quotes as in none: a quoted name is that spelling, one without quotes is in lower case.
+# between them, and in quotes as in none.
 
 statement ok
 CREATE TABLE aa (k INT, v INT)
@@ -72,9 +72,19 @@ SELECT k AS "K" FROM aa WHERE "K" > 1
 2
 3
 
-# another spelling is another name, and a column's own name wins
-statement error 42703
+# one without quotes finds the only alias of its letters, in any case; one in quotes that spelling alone; and a column's own
+# name wins
+query I rowsort
 SELECT v * 2 AS "Total" FROM aa WHERE total > 30
+----
+40
+60
+
+statement error 42703
+SELECT v * 2 AS "Total" FROM aa WHERE "TOTAL" > 30
+
+statement error 42703
+SELECT v * 2 AS "Total", v AS "TOTAL" FROM aa WHERE total > 30
 
 query I rowsort
 SELECT v * 2 AS k FROM aa WHERE k > 2

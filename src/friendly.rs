@@ -5205,7 +5205,7 @@ fn star(o: &WildcardAdditionalOptions, cols: impl IntoIterator<Item = (String, E
 }
 
 /// The select's aliases its WHERE names (DuckDB lets a WHERE use them): alias → expression, leaving out an alias that is the
-/// column of its name. A name in quotes is that spelling, one without is in lower case (`text::ident`), here as everywhere.
+/// column of its name.
 fn aliases(s: &Select) -> HashMap<String, Expr> {
     let Some(w) = &s.selection else { return HashMap::new() };
     let named: HashMap<String, &Expr> = s.projection.iter().filter_map(|i| match i {
@@ -5218,7 +5218,7 @@ fn aliases(s: &Select) -> HashMap<String, Expr> {
     let mut used = HashMap::new();
     let _ = crate::walk::visit_expressions(w, |e| {
         if let Expr::Identifier(i) = e {
-            if let Some((name, x)) = named.get_key_value(&ident(i)) {
+            if let Some((name, x)) = meant(&named, i) {
                 used.insert(name.clone(), (*x).clone());
             }
         }
@@ -5239,13 +5239,13 @@ fn later_aliases(s: &Select) -> bool {
             return true;
         }
         if let SelectItem::ExprWithAlias { alias, .. } = item {
-            named.push(ident(alias));
+            named.push(alias.value.to_lowercase());
         }
     }
     false
 }
 
-/// The plain names an expression reads outside its subqueries.
+/// The plain names an expression reads outside its subqueries, in lower case.
 fn shallow_names(e: &Expr) -> Vec<String> {
     struct Names(Vec<String>, usize);
     impl Visitor for Names {
@@ -5260,7 +5260,7 @@ fn shallow_names(e: &Expr) -> Vec<String> {
         }
         fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
             if let (0, Expr::Identifier(i)) = (self.1, e) {
-                self.0.push(ident(i));
+                self.0.push(i.value.to_lowercase());
             }
             ControlFlow::Continue(())
         }
@@ -5304,6 +5304,15 @@ fn lateral(s: &mut Select, cols: &[Column]) {
     }
 }
 
+/// Which alias of `named` the name `i` is: the one of its spelling (`text::ident`: as written in quotes, else in lower case), or,
+/// for one without quotes, the only one that differs in its letters' case alone, as DuckDB's names do.
+fn meant<'a, T>(named: &'a HashMap<String, T>, i: &Ident) -> Option<(&'a String, &'a T)> {
+    named.get_key_value(&ident(i)).or_else(|| {
+        let mut alike = named.iter().filter(|(n, _)| i.quote_style.is_none() && n.eq_ignore_ascii_case(&i.value));
+        alike.next().filter(|_| alike.next().is_none())
+    })
+}
+
 /// Whether the name `alias`, given to `e`, reads a column of `cols` and not `e`: one of that name in any letters wins, as in
 /// DuckDB, but where `e` is that very column under a name of other letters (`SELECT id AS "ID" … WHERE "ID" = 1`).
 fn hidden(alias: &str, e: &Expr, cols: &[Column]) -> bool {
@@ -5328,7 +5337,7 @@ fn with_aliases(s: &mut Select, cols: &[Column]) -> Result<()> {
 /// Each name of an alias in `named` read in an expression of the select's own (`lateral`, `with_aliases`) as the
 /// alias's expression.
 fn put(named: &HashMap<String, Expr>, e: &mut Expr) {
-    read_as(e, &|i| named.get(&ident(i)).map(|x| Expr::Nested(Box::new(x.clone()))));
+    read_as(e, &|i| meant(named, i).map(|(_, x)| Expr::Nested(Box::new(x.clone()))));
 }
 
 /// Each name read alone in `node` that `is` knows, as what it is: not in a subquery, nor where a higher-order function's
