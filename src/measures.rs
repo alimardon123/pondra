@@ -1892,7 +1892,7 @@ mod tests {
         // (the table a kept view keeps, its finish as `finish::split` makes it over the kept query)
         let names: Vec<String> = ["day", "region", "revenue", "orders", "avg_order", "per_order"].map(String::from).into();
         let aggregates: HashSet<String> = ["count", "sum", "min", "max", "avg"].map(String::from).into();
-        let split = crate::finish::split(&kept(&stored(sql)).expect("kept").expect("a view with measures"), &names, &aggregates, true).expect("splits").expect("needs a finish");
+        let split = crate::finish::split(&kept(&stored(sql)).expect("kept").expect("a view with measures"), &names, &aggregates, true, &|_| None).expect("splits").expect("needs a finish");
         let finish = split.finish(&datafusion::arrow::datatypes::Schema::empty(), &[]);
         let stored_with = |finish: &str, d: &Definition| -> Arc<Definition> {
             let mut meta = crate::store::TableMeta::with_columns(vec![("day".into(), "Date32".into()), ("region".into(), "Utf8".into()), ("__sum_1".into(), "Float64".into()), ("__count".into(), "Int64".into()), ("__mean_parts_3".into(), "Utf8".into())]);
