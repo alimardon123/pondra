@@ -132,6 +132,19 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
     if !needed {
         return Ok(None);
     }
+    // (a subquery among its answers, HAVING or ORDER BY reads tables of its own: the view's reads finish its rows from its own table alone, so
+    // it is kept as a query that can't be split is)
+    let asks = |e: &ast::Expr| crate::walk::visit_expressions(e, |x| match x {
+        ast::Expr::Subquery(_) | ast::Expr::Exists { .. } | ast::Expr::InSubquery { .. } => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    }).is_break();
+    let sorts = q.order_by.iter().flat_map(|o| match &o.kind {
+        ast::OrderByKind::Expressions(es) => es.iter().map(|o| &o.expr).collect::<Vec<_>>(),
+        _ => vec![],
+    });
+    if items.iter().zip(&key).filter(|(_, k)| !**k).map(|(e, _)| e).chain(&s.having).chain(&s.qualify).chain(sorts).any(asks) {
+        return Ok(None);
+    }
     if s.distinct.is_some() && !all_keys {
         bail!("SELECT DISTINCT … GROUP BY: the GROUP BY gives each group once already");
     }
