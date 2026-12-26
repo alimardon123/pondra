@@ -869,6 +869,19 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
     planned_as(state, sql, tree, again, true).await
 }
 
+/// The plan of `stmt`, `refused` for a name that no column has, with the FROM items of such a name written as their rows
+/// (`whole_rows`). What is written may be refused for what a query's other readings mend (a VALUES of two types, two columns of one
+/// name); the first refusal is the one given.
+async fn as_rows(state: &datafusion::execution::SessionState, mut stmt: datafusion::sql::parser::Statement, refused: datafusion::error::DataFusionError) -> datafusion::error::Result<LogicalPlan> {
+    if !crate::whole_rows::written(state, &mut stmt, &refused.to_string()).await {
+        return Err(refused);
+    }
+    match state.statement_to_plan(stmt.clone()).await {
+        Ok(plan) => Ok(plan),
+        Err(_) => probed(state, &stmt.to_string()).await.map_err(|_| refused),
+    }
+}
+
 /// `planned_in`, where a name may be a FROM item's row (`rows`), or is none.
 async fn planned_as(state: &datafusion::execution::SessionState, sql: &str, tree: Option<&crate::context::Parsed>, again: bool, rows: bool) -> anyhow::Result<LogicalPlan> {
     // (a MATCH_RECOGNIZE's measure named like an input's column: DataFusion's duplicate field, said as the refusal: `Rewords`)
@@ -920,22 +933,14 @@ async fn planned_as(state: &datafusion::execution::SessionState, sql: &str, tree
     let planned = match planned {
         // (only once it is refused, so a VALUES whose rows agree costs nothing for it)
         Err(refused) if again && crate::untyped::mixed(&refused.to_string()) => match whole(read().0)? {
-            Ok(stmt) => Box::pin(crate::untyped::values(state, stmt, refused)).await,
+            Ok(stmt) => match Box::pin(crate::untyped::values(state, stmt, refused)).await {
+                Err(refused) if rows && crate::whole_rows::refused(&refused.to_string()) => Box::pin(as_rows(state, whole(read().0)??, refused)).await,
+                planned => planned,
+            },
             Err(_) => Err(refused), // (it parsed before)
         },
         // (a name the planner reads as a column, which a FROM item of that name is as a row: Postgres's, `whole_rows`)
-        Err(refused) if rows && crate::whole_rows::refused(&refused.to_string()) => {
-            let mut stmt = whole(read().0)??;
-            match crate::whole_rows::written(state, &mut stmt, &refused.to_string()).await {
-                // (what is written may be refused for what a query's other readings mend: a VALUES of two types, two columns of
-                // one name; and the first refusal is the one given)
-                true => match state.statement_to_plan(stmt.clone()).await {
-                    Ok(plan) => Ok(plan),
-                    Err(_) => probed(state, &stmt.to_string()).await.map_err(|_| refused),
-                },
-                false => Err(refused),
-            }
-        }
+        Err(refused) if rows && crate::whole_rows::refused(&refused.to_string()) => Box::pin(as_rows(state, whole(read().0)??, refused)).await,
         // (two columns of one name, one given with no AS: both answered, as Postgres does, their names apart in the plan)
         Err(refused) if crate::friendly::alike(&refused.to_string()) => {
             let mut stmt = whole(read().0)??;
