@@ -219,6 +219,7 @@ mod window_frames; // (an aggregate over a frame of the rows around each, for `w
 mod windows_whole; // (a window whose functions read whole groups, answered many groups at a time)
 mod first_values; // (`first_value` and `last_value` of each group by packed keys: `arg_max`)
 mod windows_by_batch; // (a window over rows sorted by group, answered a batch at a time: DataFusion's stays for the rest)
+mod best_rows; // (each group's best few rows held before the sort of a `row_number() … <= 3`: beside `first_rows`)
 mod first_rows; // (each group's first row held before the sort of a `row_number() … = 1`)
 mod nans;
 mod one_report;

@@ -1,0 +1,405 @@
+//! Each group's best few rows, where they are all a query reads: `row_number() OVER (PARTITION BY k ORDER BY o) <= 3`, and `rank()`
+//! and `dense_rank()`, which take in the rows that tie with the last. With no PARTITION BY too, where all the rows are one group
+//! (`BETWEEN 11 AND 20`: a page of an answer). DataFusion sorts every row by `k, o` and drops all but those few.
+//!
+//! The first of `FirstRowsExec`'s two steps goes under the window here, over each partition as it comes: it lets go of the rows
+//! that others of their group in the partition already put past the number asked for. The window, its sort and its exchange are as they were, over
+//! the rows left. So nothing hangs on this step having all the rows of a group, or all of its memory: where most rows are
+//! left, or no memory is, it hands on what it holds and then its input as it comes (the module `first_rows`).
+
+use crate::first_rows::{worked, First, Holds};
+use datafusion::arrow::array::{RecordBatch, UInt32Array};
+use datafusion::arrow::compute::take_record_batch;
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
+use datafusion::arrow::row::{RowConverter, Rows, SortField};
+use datafusion::common::{Result, ScalarValue};
+use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::expressions::{lit, BinaryExpr, Column, Literal};
+use datafusion::physical_expr::utils::split_conjunction;
+use datafusion::physical_expr::window::{StandardWindowExpr, WindowExpr};
+use datafusion::physical_expr::PhysicalSortExpr;
+use datafusion::physical_plan::aggregates::group_values::{new_group_values, GroupValues};
+use datafusion::physical_plan::aggregates::order::GroupOrdering;
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowUDFExpr};
+use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
+use std::sync::Arc;
+
+/// Which rows of a group a query reads: those that `by` numbers 1 to `n`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Most {
+    pub(crate) n: usize,
+    pub(crate) by: Ranking,
+}
+
+/// How a window numbers a group's rows in their order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ranking {
+    /// Each by the rows before it: of those that tie, any.
+    RowNumber,
+    /// Those that tie alike: one more than the rows before them.
+    Rank,
+    /// Those that tie alike: one more than the places before them.
+    DenseRank,
+}
+
+impl Ranking {
+    const ALL: [Ranking; 3] = [Ranking::RowNumber, Ranking::Rank, Ranking::DenseRank];
+
+    /// The function's name.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Ranking::RowNumber => "row_number",
+            Ranking::Rank => "rank",
+            Ranking::DenseRank => "dense_rank",
+        }
+    }
+}
+
+/// Where `plan` is a filter that keeps the rows a ranking numbers 1 to n, right above the ranking's window (projections between):
+/// that window, and what says a group's rows and their order. The window computes nothing but rankings, which read no row
+/// after the one they number.
+pub(crate) fn ranked(plan: &Arc<dyn ExecutionPlan>) -> Option<(&BoundedWindowAggExec, First)> {
+    let filter = plan.downcast_ref::<FilterExec>()?;
+    let mut kept = split_conjunction(filter.predicate()).into_iter().filter_map(numbers).collect::<Vec<_>>();
+    let mut below = filter.input();
+    while let Some(p) = below.downcast_ref::<ProjectionExec>() {
+        kept = kept.into_iter().filter_map(|(c, n)| Some((p.expr().get(c)?.expr.downcast_ref::<Column>()?.index(), n))).collect();
+        below = p.input();
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    let window = below.downcast_ref::<BoundedWindowAggExec>()?;
+    let rankings = window.window_expr().iter().map(ranking).collect::<Option<Vec<_>>>()?;
+    let before = window.input().schema().fields().len();
+    let (n, by) = kept.into_iter().filter_map(|(c, n)| Some((n, *rankings.get(c.checked_sub(before)?)?))).min_by_key(|(n, _)| *n)?;
+    let of = window.window_expr().first()?;
+    (n > 0).then(|| (window, First { by: of.partition_by().to_vec(), order: of.order_by().to_vec(), most: Most { n, by } }))
+}
+
+/// The ranking `e` is.
+fn ranking(e: &Arc<dyn WindowExpr>) -> Option<Ranking> {
+    let f = e.as_any().downcast_ref::<StandardWindowExpr>()?.get_standard_func_expr().as_any().downcast_ref::<WindowUDFExpr>()?;
+    Ranking::ALL.into_iter().find(|r| r.name() == f.fun().name())
+}
+
+/// The column whose values `e` keeps none of past a number, and that number: `c <= 3`, `c < 4`, `c = 3`, either way round, and
+/// one of several (`c = 1 OR c = 3`).
+fn numbers(e: &Arc<dyn PhysicalExpr>) -> Option<(usize, usize)> {
+    let b = e.downcast_ref::<BinaryExpr>()?;
+    if *b.op() == Operator::Or {
+        let ((c, n), (d, m)) = (numbers(b.left())?, numbers(b.right())?);
+        return (c == d).then_some((c, n.max(m)));
+    }
+    let (column, op, number) = match (b.left().downcast_ref::<Column>(), b.right().downcast_ref::<Column>()) {
+        (Some(c), None) => (c, *b.op(), b.right()),
+        (None, Some(c)) => (c, b.op().swap()?, b.left()),
+        _ => return None,
+    };
+    let n = match number.downcast_ref::<Literal>()?.value() {
+        ScalarValue::Int64(Some(n)) => usize::try_from(*n).ok()?,
+        ScalarValue::UInt64(Some(n)) => usize::try_from(*n).ok()?,
+        _ => return None,
+    };
+    match op {
+        Operator::Eq | Operator::LtEq => Some((column.index(), n)),
+        Operator::Lt => Some((column.index(), n.saturating_sub(1))),
+        _ => None,
+    }
+}
+
+/// The groups met, and the best rows of each so far: up to twice as many, of which the best are then kept, so a row costs the
+/// same whatever the number.
+pub(crate) struct Best {
+    by: Vec<Arc<dyn PhysicalExpr>>,
+    groups: Option<Box<dyn GroupValues>>,
+    order: Vec<Arc<dyn PhysicalExpr>>,
+    places: RowConverter,
+    most: Most,
+    /// Each group's rows, by their numbers in `at` and `held`.
+    of: Vec<Group>,
+    /// Where each row met and not passed over is: which of `batches`, and where in it.
+    at: Vec<(usize, usize)>,
+    /// And its place in the order, as bytes that compare as the rows do.
+    held: Rows,
+    batches: Vec<RecordBatch>,
+    /// How many rows the groups have, and the bytes of the batches and of the groups' lists.
+    live: usize,
+    bytes: usize,
+    listed: usize,
+    /// The rows of a batch given out.
+    rows: usize,
+    // (kept for their room)
+    ids: Vec<usize>,
+    taken: Vec<u32>,
+    let_go: Vec<bool>,
+}
+
+#[derive(Default)]
+struct Group {
+    rows: Vec<u32>,
+    /// The last of the best, once there are as many: a row past it isn't one.
+    last: Option<u32>,
+    /// How many rows it may have before they are cut to the best again.
+    room: usize,
+}
+
+impl Best {
+    pub(crate) fn new(of: &First, schema: &SchemaRef, rows: usize) -> Result<Self> {
+        let keys = of.by.iter().map(|e| e.return_field(schema)).collect::<Result<Vec<_>>>()?;
+        let groups = if keys.is_empty() { None } else { Some(new_group_values(Arc::new(Schema::new(keys)), &GroupOrdering::None)?) };
+        // (no ORDER BY: every row ties)
+        let order = if of.order.is_empty() { vec![PhysicalSortExpr::new_default(lit(true))] } else { of.order.clone() };
+        let places = RowConverter::new(order.iter().map(|o| Ok(SortField::new_with_options(o.expr.data_type(schema)?, o.options))).collect::<Result<_>>()?)?;
+        let held = places.empty_rows(0, 0);
+        let order = order.into_iter().map(|o| o.expr).collect();
+        Ok(Best { by: of.by.clone(), groups, order, places, most: of.most, of: vec![], at: vec![], held, batches: vec![], live: 0, bytes: 0, listed: 0, rows, ids: vec![], taken: vec![], let_go: vec![] })
+    }
+
+    /// Group `g`'s best rows alone, and which of them is the last.
+    fn cut(&mut self, g: usize) {
+        let (group, held, Most { n, by }) = (&mut self.of[g], &self.held, self.most);
+        let had = group.rows.len();
+        if had > n {
+            let place = |i: &u32| held.row(*i as usize);
+            let kept = match by {
+                // (of those that tie, the ones met first)
+                Ranking::RowNumber => {
+                    group.rows.select_nth_unstable_by(n - 1, |a, b| place(a).cmp(&place(b)).then(a.cmp(b)));
+                    n
+                }
+                Ranking::Rank => {
+                    let (_, last, rest) = group.rows.select_nth_unstable_by(n - 1, |a, b| place(a).cmp(&place(b)));
+                    n + to_front(rest, |i| place(i) == place(last))
+                }
+                Ranking::DenseRank => {
+                    group.rows.sort_unstable_by(|a, b| place(a).cmp(&place(b)));
+                    let mut places = 1;
+                    (1..had).find(|&i| {
+                        places += usize::from(place(&group.rows[i]) != place(&group.rows[i - 1]));
+                        places > n
+                    }).unwrap_or(had)
+                }
+            };
+            // (a dense rank's places may be fewer than asked for, however many the rows)
+            if by != Ranking::DenseRank || kept < had {
+                group.last = Some(group.rows[if by == Ranking::Rank { n - 1 } else { kept - 1 }]);
+            }
+            let first = self.at.len() - self.let_go.len(); // (the first row of the batch being taken)
+            for i in group.rows.drain(kept..) {
+                if let Some(let_go) = (i as usize).checked_sub(first).and_then(|i| self.let_go.get_mut(i)) {
+                    *let_go = true;
+                }
+            }
+        }
+        self.live -= had - group.rows.len();
+        let room = 2 * group.rows.len().max(n);
+        self.listed += (room.saturating_sub(group.room)) * size_of::<u32>();
+        group.room = room;
+    }
+
+    fn hold(&mut self, batch: RecordBatch) {
+        let batch = crate::answer::compact(batch); // (only its own rows' strings, not the page's they came in)
+        self.bytes += crate::answer::size(&batch);
+        self.batches.push(batch);
+    }
+
+    /// The groups' rows alone, in new batches: the others held go.
+    fn pack(&mut self) -> Result<()> {
+        let at = self.of.iter().flat_map(|g| g.rows.iter().map(|&i| self.at[i as usize])).collect::<Vec<_>>();
+        let packed = (0..at.len()).step_by(self.rows).map(|from| crate::first_rows::given(&self.batches, &at, from, self.rows)).collect::<Result<Vec<_>>>()?;
+        let mut held = self.places.empty_rows(at.len(), 0);
+        let mut next = 0;
+        for group in &mut self.of {
+            // (the last is one of the group's rows)
+            let mut last = None;
+            for i in &mut group.rows {
+                held.push(self.held.row(*i as usize));
+                if group.last == Some(*i) {
+                    last = Some(next);
+                }
+                *i = next;
+                next += 1;
+            }
+            group.last = last;
+        }
+        (self.held, self.bytes) = (held, 0);
+        self.batches.clear();
+        for batch in packed {
+            self.hold(batch);
+        }
+        self.at.clear();
+        self.at.extend((0..next as usize).map(|i| (i / self.rows, i % self.rows)));
+        Ok(())
+    }
+}
+
+/// Puts the rows of `rows` that `is` holds for first; how many there are.
+fn to_front(rows: &mut [u32], is: impl Fn(&u32) -> bool) -> usize {
+    let mut n = 0;
+    for i in 0..rows.len() {
+        if is(&rows[i]) {
+            rows.swap(n, i);
+            n += 1;
+        }
+    }
+    n
+}
+
+impl Holds for Best {
+    fn take(&mut self, batch: &RecordBatch) -> Result<()> {
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        match &mut self.groups {
+            Some(groups) => groups.intern(&worked(&self.by, batch)?, &mut self.ids)?,
+            None => {
+                self.ids.clear();
+                self.ids.resize(batch.num_rows(), 0);
+            }
+        }
+        let groups = self.groups.as_ref().map_or(1, |g| g.len());
+        if groups > self.of.len() {
+            self.of.resize_with(groups, || Group { rows: vec![], last: None, room: 2 * self.most.n });
+        }
+        let places = self.places.convert_columns(&worked(&self.order, batch)?)?;
+        let ties = self.most.by != Ranking::RowNumber;
+        self.taken.clear();
+        self.let_go.clear();
+        for row in 0..batch.num_rows() {
+            let (g, place) = (self.ids[row], places.row(row));
+            if let Some(last) = self.of[g].last {
+                let last = self.held.row(last as usize);
+                if place > last || !ties && place == last {
+                    continue;
+                }
+            }
+            let i = self.at.len();
+            self.at.push((self.batches.len(), 0));
+            self.held.push(place);
+            self.taken.push(row as u32);
+            self.let_go.push(false);
+            self.live += 1;
+            self.of[g].rows.push(i as u32);
+            if self.of[g].rows.len() >= self.of[g].room {
+                self.cut(g);
+            }
+        }
+        // (a row that others of its batch put past the best is not held)
+        let first = self.at.len() - self.taken.len();
+        let mut kept = 0;
+        for i in 0..self.taken.len() {
+            if !self.let_go[i] {
+                self.taken[kept] = self.taken[i];
+                self.at[first + i].1 = kept;
+                kept += 1;
+            }
+        }
+        self.taken.truncate(kept);
+        self.let_go.clear();
+        if kept > 0 {
+            let kept = if kept == batch.num_rows() { batch.clone() } else { take_record_batch(batch, &UInt32Array::from_iter_values(self.taken.iter().copied()))? };
+            self.hold(kept);
+        }
+        // (as many rows let go as are held, or as many batches as would hold them many times over)
+        if self.at.len() > 2 * self.live + self.rows || self.batches.len() > 2 * (self.live / self.rows) + 256 {
+            self.pack()?;
+        }
+        Ok(())
+    }
+
+    fn rows(&mut self) -> usize {
+        for g in 0..self.of.len() {
+            self.cut(g);
+        }
+        self.live
+    }
+
+    fn size(&self) -> usize {
+        self.bytes + self.listed + self.held.size() + self.groups.as_ref().map_or(0, |g| g.size()) + self.of.capacity() * size_of::<Group>() + self.at.capacity() * size_of::<(usize, usize)>()
+    }
+
+    fn held(self: Box<Self>) -> Vec<RecordBatch> { self.batches }
+
+    fn kept(mut self: Box<Self>) -> (Vec<RecordBatch>, Vec<(usize, usize)>) {
+        self.rows();
+        let at = self.of.iter().flat_map(|g| g.rows.iter().map(|&i| self.at[i as usize])).collect();
+        (self.batches, at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::first_rows::tests::{asked, session};
+    use datafusion::arrow::array::{Array, AsArray};
+    use datafusion::arrow::compute::cast;
+    use datafusion::arrow::datatypes::{DataType, Int64Type};
+    use std::collections::BTreeMap;
+
+    /// Few groups, many, one of each row, none and more than the memory holds: the rows a ranking numbers 1 to n are the ones
+    /// their places say, each with its number and its text, whichever way the rows come.
+    #[tokio::test]
+    async fn a_groups_best_rows_are_the_ones_its_ranking_numbers_to_n() {
+        for (rows, groups, memory) in [(3_000, 7, 1 << 30), (60_000, 3_000, 1 << 30), (250_000, 1 << 40, 1 << 30), (200_000, 60_000, 24 << 20)] {
+            let ctx = session(rows, groups, memory).await;
+            for (order, place) in [
+                ("o DESC NULLS LAST", (|_, o| o.map_or(1_000, |o: i64| 999 - o)) as fn(i64, Option<i64>) -> i64),
+                ("v", |v, _| v),
+                ("v DESC", |v, _| -v),
+                ("o / 100, v % 2", |v, o| o.map_or(100, |o| o / 100) * 2 + v % 2),
+            ] {
+                for by in ["PARTITION BY g ", ""] {
+                    let mut all: BTreeMap<Option<i64>, Vec<(i64, i64)>> = BTreeMap::new();
+                    for v in 0..rows {
+                        let (g, o) = (Some(v * 7919 % groups).filter(|g| *g != 3), Some(v * 104_729 % 997).filter(|o| *o != 5));
+                        all.entry(g.filter(|_| !by.is_empty())).or_default().push((place(v, o), v));
+                    }
+                    all.values_mut().for_each(|r| r.sort_unstable());
+                    for (ranking, n) in [("row_number", 1), ("row_number", 3), ("row_number", 40), ("rank", 1), ("rank", 5), ("dense_rank", 1), ("dense_rank", 3)] {
+                        if by.is_empty() && ranking != "row_number" && rows > 60_000 {
+                            continue; // (ties by the thousand)
+                        }
+                        // Each group's (number, place)s, and its rows where no two tie past the last.
+                        let mut wanted = vec![];
+                        for rows in all.values() {
+                            let (mut rank, mut dense) = (0, 0);
+                            for (i, (place, _)) in rows.iter().enumerate() {
+                                if i == 0 || rows[i - 1].0 != *place {
+                                    (rank, dense) = (i as i64 + 1, dense + 1);
+                                }
+                                let number = match ranking {
+                                    "row_number" => i as i64 + 1,
+                                    "rank" => rank,
+                                    _ => dense,
+                                };
+                                if number > n {
+                                    break;
+                                }
+                                wanted.push((number, *place));
+                            }
+                        }
+                        let sql = format!("SELECT v, o, s, r FROM (SELECT *, {ranking}() OVER ({by}ORDER BY {order}) AS r FROM t) WHERE r <= {n}");
+                        let (plan, batches) = asked(&ctx, &sql).await;
+                        assert!(plan.contains("FirstRowsExec: some "), "{sql}\n{plan}");
+                        let (mut got, mut seen) = (vec![], std::collections::HashSet::new());
+                        for b in &batches {
+                            let (v, o, r) = (b.column(0).as_primitive::<Int64Type>(), b.column(1).as_primitive::<Int64Type>(), cast(b.column(3), &DataType::Int64).unwrap());
+                            let s = cast(b.column(2), &DataType::Utf8).unwrap();
+                            for i in 0..b.num_rows() {
+                                let v = v.value(i);
+                                assert_eq!(s.as_string::<i32>().value(i), format!("the text of row {v}"));
+                                assert!(seen.insert(v), "a row twice: {sql}");
+                                got.push((r.as_primitive::<Int64Type>().value(i), place(v, o.is_valid(i).then(|| o.value(i)))));
+                            }
+                        }
+                        got.sort_unstable();
+                        wanted.sort_unstable();
+                        assert!(got == wanted, "{rows} rows, {groups} groups, {sql}: {} rows, not {}", got.len(), wanted.len());
+                    }
+                }
+            }
+        }
+    }
+}

@@ -376,8 +376,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    group whatever happens: out of memory, it sorts what it holds with the rest of its input, which spills, and takes each
    group's first. Its groups are a GROUP BY's and its order the row format's, which sorts merge by; a key that says something else
    each time it is asked (`random()`) has no first row and is left alone. The rule runs before the one that places sorts and
-   exchanges, which puts a sort over the step where an order is asked for. `cargo test --lib first_rows::`,
-   tests/forms/first_rows.slt
+   exchanges, which puts a sort over the step where an order is asked for. A filter that keeps a group's best few (`<= 3`, a
+   `rank()`'s or `dense_rank()`'s, a page's with no PARTITION BY) gets the first step alone, under the window (`best_rows.rs`):
+   it only lets go of rows that others of its partition already put past the last number asked for, those that tie with the
+   last kept for the two ranks, so the window's answer hangs on nothing it does. A window that also computes a function that
+   reads other rows (`lead`, `count`) is left alone. `cargo test --lib first_rows:: best_rows::`, tests/forms/first_rows.slt,
+   best_rows.slt
 572. **Lists in an order come from rows sorted once** (`ordered_aggs::ListsInOrder`). An aggregation whose `array_agg`s and
    `string_agg`s say an order is one step: under a GROUP BY over its groups' rows sorted by group and then by the first list's
    order, with none over the partitions' sorted rows merged. A list that says another order holds its rows and sorts them when
