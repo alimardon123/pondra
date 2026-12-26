@@ -28931,7 +28931,11 @@ def jsons():
         ported = [pg_same(f"{name}, the port", port_cells(as_text(sql)), name) for name, sql in queries]
         ported.append(pg_same("to_json and row_to_json per row, the port", port_cells(
             "SELECT id, (to_json(t))::text, (row_to_json(t))::text FROM (SELECT id, name, doc FROM d_json) t ORDER BY id"), "ROWS"))
-        return all(http) and all(ported)
+        # (an item with no name of its own is keyed as the door heads its column: at the port as Postgres does)
+        unnamed = "SELECT json_agg(t) AS v FROM (SELECT upper(name), id + 1 FROM d_json WHERE id = 1) t"
+        keyed = [json.loads(q(unnamed)[0]["v"]), json.loads(port_cells(as_text(unnamed))[0][0])]  # (HTTP heads it with its text)
+        info["json_agg of a subquery whose items have no names, over HTTP and the port"] = keyed
+        return all(http) and all(ported) and keyed == [[{"upper(name)": "ANN", "id + 1": 2}], [{"upper": "ANN", "?column?": 2}]]
 
     def wholes_typed():
         """psycopg hands json_agg's answer over as a list typed json (114); the port names the columns as Postgres does."""
@@ -29065,14 +29069,13 @@ def jsons():
         return all(http) and all(ported)
 
     def wholes_refusals():
-        """A whole row Pondra can't make is refused by name with its SQLSTATE, over HTTP and the port: a subquery's item with no name
-        (Postgres answers it, keyed 'upper'), a file's columns, DISTINCT over json (42883) and a json key (22023)."""
+        """A whole row Pondra can't make is refused by name with its SQLSTATE, over HTTP and the port: a file's columns, DISTINCT over
+        json (42883) and a json key (22023)."""
         import tempfile
         csv_path = os.path.join(tempfile.mkdtemp(prefix="pondra-csv-"), "wholes.csv")
         with open(csv_path, "w") as f:
             f.write("id,name\n1,ann\n")
-        cases = [("SELECT json_agg(t) FROM (SELECT upper(name) FROM d_json) t", "0A000", "needs a name for each of t's columns: give upper(name) an alias"),
-                 (f"SELECT json_agg(f) FROM read_csv('{csv_path}') f", "0A000", "needs f's columns: name them"),
+        cases = [(f"SELECT json_agg(f) FROM read_csv('{csv_path}') f", "0A000", "needs f's columns: name them"),
                  ("SELECT json_agg(DISTINCT doc) FROM d_json", "42883", None),
                  ("SELECT json_object_agg(doc, name) FROM d_json", "22023", None)]
         http, port = [], []
@@ -29080,7 +29083,7 @@ def jsons():
             status, got, body = err(sql)
             http.append(got == code and (words is None or words in body))
             port.append(port_error(sql) == code)
-        info["refusals: HTTP's SQLSTATE and the port's, per case (0A000 file, unnamed item; 42883; 22023)"] = [http, port]
+        info["refusals: HTTP's SQLSTATE and the port's, per case (0A000 file; 42883; 22023)"] = [http, port]
         return all(http) and all(port)
 
     def wholes_spread():
@@ -29586,7 +29589,7 @@ def jsons():
         check("a jsonb column with keys out of order and a duplicate key, nested by json_build_object, json_agg and jsonb_build_object, prints as jsonb does", wholes_jsonb)
         check("a jsonb column holds jsonb's text from every door (VALUES, SELECT, an append, COPY, UPDATE, a transaction): DISTINCT and GROUP BY count as Postgres 16 does", jdoor_doors)
         check("a maker in a WHERE clause and in a scalar subquery answers Postgres 16's rows, over HTTP and the port", wholes_nested)
-        check("a whole row Pondra can't make is refused by name: 0A000 for an unnamed item and a file's columns, 42883 for DISTINCT over json, 22023 for a json key", wholes_refusals)
+        check("a whole row Pondra can't make is refused by name: 0A000 for a file's columns, 42883 for DISTINCT over json, 22023 for a json key", wholes_refusals)
         check("json_agg over 3,000 rows in seven groups, on three nodes (spread=1) and one (spread=0): equal to each other and to Postgres 16's text", wholes_spread)
         check("a materialized view of json_agg(v ORDER BY v) GROUP BY k is filled, then answers what the query answers after an INSERT and after an UPDATE", wholes_materialized)
         check("setup: p (three parents) and c (four children, an orphan, a NULL document)", padding_setup)
