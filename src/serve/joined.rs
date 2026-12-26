@@ -1,14 +1,15 @@
 //! A row with its parents' columns, answered with no plan: `SELECT … FROM a [alias] (JOIN | INNER JOIN | LEFT [OUTER] JOIN) b [alias]
 //! ON <b's key = columns of a> WHERE <a's condition>`, or `FROM a, b WHERE <both>`, as an application's library sends for a row and
-//! its parent. A plan takes
-//! 4.5 ms to answer it, nearly all of it planning, where a lookup by key takes 0.1 ms: so `a`'s rows are found as a point's are (by
-//! key, or by another column: `by_column`), and each other table's row by key, one batched lookup a table (`found_many`).
+//! its parent. A plan takes 4.5 ms to answer it, nearly all of it planning, where a lookup by key takes 0.1 ms: so `a`'s rows are
+//! found as a point's are (by key, or by another column: `by_column`), and each other table's row by key, one batched lookup a
+//! table (`found_many`).
 //!
-//! It takes only what it can answer exactly as the plan would: an `ON` that is each key column of the table it joins, equal to a
-//! column of a table before it (a WHERE says it of tables named by commas, which are read in the order their keys can be: `reading_order`);
-//! a condition on `a` alone, or on a key column of another that is equal to one of `a`'s (`of_first`); items and sorts of the
-//! columns of the tables named. Anything else is a plan's (None). Its lookups follow one another, each of its table as it is by then: the caller keeps the answer only where none
-//! of the tables changed meanwhile (`statement::unplanned`, invariant 584).
+//! It takes only what it can answer exactly as the plan would: a table joined by its key, each column of it equal to a column of a
+//! table before it or to a value; of the tables' other columns what a point asks of its rows (`Asked`); items and sorts of the columns
+//! of the tables named. An inner join's `ON` says what a `WHERE` would, so tables are read in the order their keys can be, those of a
+//! LEFT JOIN as they are written (`Named::way`). Anything else is a plan's, or worked out over the rows joined (`worked`). Its lookups
+//! follow one another, each of its table as it is by then: the caller keeps the answer only where none of the tables changed meanwhile
+//! (`statement::unplanned`, invariant 584).
 use super::*;
 use crate::history::Columns;
 use crate::pg_types::{Places, Shape, Ty};
@@ -34,16 +35,21 @@ pub struct Joined {
     rest: Arc<by_column::Rest>, // (a join that gave up rests, as a point's look does)
 }
 
-/// A joined table read by key: its key's columns are `on` (the column of a table before it that each of `meta.key` is equal to,
-/// in the key's order), its rows must match (INNER) or may not (LEFT), and `read` are the columns of it the answer takes.
+/// A joined table read by key: its key's columns are `on`, its rows are to meet `asked`, must be there (INNER) or may not (LEFT), and
+/// `read` are the columns of it that are read.
 #[derive(Clone)]
 struct Step {
     table: String,
     meta: Arc<TableMeta>,
-    on: Vec<(usize, String)>,
+    on: On,
+    asked: Asked,
     must: bool,
     read: SchemaRef,
 }
+
+/// What each column of a joined table's key is equal to, in the key's order: a column of a table before it, or a value (None: `Step::asked`
+/// has it).
+type On = Vec<Option<(usize, String)>>;
 
 /// The ON of an inner or a left join, and whether a row must match (INNER). None: any other join.
 pub(super) fn taken(j: &Join) -> Option<(&Expr, bool)> {
@@ -57,117 +63,201 @@ pub(super) fn taken(j: &Join) -> Option<(&Expr, bool)> {
     }
 }
 
-/// `Joined` for the statement `q` (`s`, its `WHERE` `filter`) reading `first`, then `joins`, then `more` after commas, or None where
-/// a plan answers it.
-pub(super) async fn of(lake: &Lake, first: Read, joins: &[Join], more: &[TableWithJoins], q: &Query, s: &Select, filter: &Expr) -> Result<Option<Joined>> {
-    let mut reads = vec![first];
-    let (mut inner, mut ons) = (vec![], vec![]);
-    for j in joins {
-        let Some((on, must)) = taken(j) else { return Ok(None) };
-        let Some(r) = read_of(lake, &j.relation).await? else { return Ok(None) };
-        reads.push(r);
-        inner.push(must);
-        ons.push(on);
-    }
-    for t in more {
-        let Some(r) = read_of(lake, &t.relation).await? else { return Ok(None) };
-        reads.push(r);
-        inner.push(true);
-    }
-    if reads.iter().any(|r| !batched(&r.meta, 1)) {
-        return Ok(None);
-    }
-    // (each table is named by its own last name: two of one name are SQL's to tell apart)
-    let last: Vec<&str> = reads.iter().filter_map(|r| r.from.last().map(String::as_str)).collect();
-    if (1..last.len()).any(|i| last[..i].contains(&last[i])) {
-        return Ok(None);
-    }
-    // (tables that are all named by commas stand in no order: the first is the first whose condition names it, by key or not)
-    for first in 0..if joins.is_empty() { reads.len() } else { 1 } {
-        if let Some(joined) = read_from(&reads, first, &ons, &inner, q, s, filter)? {
-            return Ok(Some(joined));
-        }
-    }
-    Ok(None)
+/// The tables a statement names, as it writes them, and how: those named by JOIN with its `ON` and whether a row must match (`taken`),
+/// then those after commas, whose rows must.
+pub(super) struct Named<'a> {
+    reads: Vec<Read>,
+    joins: Vec<(Option<&'a Expr>, bool)>, // (of each table after the first)
 }
 
-/// `of`, read from the table `first` on: `reads` as they are written, those joined by the `ons` (`inner`: a row must match) and those
-/// after commas.
-fn read_from(reads: &[Read], first: usize, ons: &[&Expr], inner: &[bool], q: &Query, s: &Select, filter: &Expr) -> Result<Option<Joined>> {
-    let conditions = all_of(filter);
-    let start = if ons.is_empty() { vec![first] } else { (0..=ons.len()).collect() };
-    let Some(order) = reading_order(reads, start, &conditions) else { return Ok(None) };
-    let reads: Vec<Read> = order.iter().map(|t| reads[*t].clone()).collect();
-    // (what the WHERE says of two tables' columns is how a table after a comma is joined, and every bit of it is asked there)
-    let (ties, rest): (Vec<&Expr>, Vec<&Expr>) = conditions.into_iter().partition(|e| pair(&reads, e).is_some());
-    let mut steps_on = vec![];
-    for k in 1..reads.len() {
-        let on = match ons.get(k - 1) {
-            Some(on) => all_of(on),
-            None => ties.iter().copied().filter(|e| pair(&reads, e).is_some_and(|(a, b)| a.0.max(b.0) == k)).collect(),
-        };
-        let Some(on) = keys_on(&reads, k, &on) else { return Ok(None) };
-        steps_on.push(on);
-    }
-    if ties.iter().any(|e| pair(&reads, e).is_some_and(|(a, b)| a.0.max(b.0) <= ons.len())) {
-        return Ok(None);
-    }
-    let mut told = vec![];
-    for e in rest {
-        let Some(e) = of_first(&reads, &steps_on, inner, e) else { return Ok(None) };
-        told.push(e);
-    }
-    let Some(filter) = told.into_iter().reduce(|a, b| Expr::BinaryOp { left: Box::new(a), op: BinaryOperator::And, right: Box::new(b) }) else { return Ok(None) };
-    let filter = &filter;
-    let written: Vec<usize> = (0..reads.len()).filter_map(|t| order.iter().position(|o| *o == t)).collect();
-    let Some((gives, shown)) = answers(&reads, &written, &s.projection) else { return Ok(None) };
-    let Some(order) = order_of(&reads[0].meta, q.order_by.as_ref(), |e| sort_of(&reads, &gives, &shown, e).filter(|(t, _)| *t == 0).map(|(_, c)| c)) else {
-        return Ok(None);
-    };
-    let Some((asked, limit, offset)) = asks(&reads[0].meta, &reads[0].from, filter, q.limit_clause.as_ref()) else { return Ok(None) };
-    // (the first table's columns the answer and the joins take)
-    let mut names: Vec<String> = vec![];
-    for (t, c) in gives.iter().chain(steps_on.iter().flatten()) {
-        if *t == 0 && !names.contains(c) {
-            names.push(c.clone());
+impl<'a> Named<'a> {
+    /// `first`, then `joins`, then `more` after commas. None where one of them is read by no key, or two have one name.
+    pub(super) async fn of(lake: &Lake, first: Read, joins: &'a [Join], more: &[TableWithJoins]) -> Result<Option<Named<'a>>> {
+        let mut named = Named { reads: vec![first], joins: vec![] };
+        for (table, how) in joins.iter().map(|j| (&j.relation, taken(j).map(|(on, must)| (Some(on), must)))).chain(more.iter().map(|t| (&t.relation, Some((None, true))))) {
+            let (Some(how), Some(read)) = (how, read_of(lake, table).await?) else { return Ok(None) };
+            named.reads.push(read);
+            named.joins.push(how);
         }
+        // (each table is named by its own last name: two of one name are SQL's to tell apart)
+        let last: Vec<&str> = named.reads.iter().filter_map(|r| r.from.last().map(String::as_str)).collect();
+        let twice = (1..last.len()).any(|i| last[..i].contains(&last[i]));
+        let keyed = named.joins.is_empty() || named.reads.iter().all(|r| batched(&r.meta, 1));
+        Ok((keyed && !twice).then_some(named))
     }
-    let Ok(first) = Point::new(reads[0].table.clone(), reads[0].meta.clone(), names.clone(), names, asked, order) else { return Ok(None) };
-    let first = Point { limit, offset, ..first };
-    if !first.by_column() && first.order.iter().any(|o| !reads[0].meta.key.contains(&o.col)) {
-        return Ok(None);
+
+    /// The ways its rows can be read that meet `filter`, those that start with a key's rows before the others.
+    pub(super) fn ways(&self, filter: &'a Expr) -> Vec<Way> {
+        // (a LEFT JOIN's tables, and those before it, stand in the order they are written)
+        let fixed = self.joins.iter().rposition(|(_, must)| !must).map_or(0, |j| j + 2);
+        let firsts = if fixed > 0 { 0..1 } else { 0..self.reads.len() };
+        let mut ways: Vec<Way> = firsts.filter_map(|first| self.way(if fixed > 0 { (0..fixed).collect() } else { vec![first] }, filter)).collect();
+        ways.sort_by_key(|w| w.asked[0].key.is_empty());
+        ways
     }
-    let wholes: Vec<SchemaRef> = reads.iter().map(|r| r.meta.reading().read_schema()).collect::<Result<_>>()?;
-    let mut steps = vec![];
-    for k in 1..reads.len() {
-        // (the columns of table k the answer takes, and the later joins' keys: at least its key's)
-        let mut cols: Vec<String> = gives.iter().filter(|(t, _)| *t == k).map(|(_, c)| c.clone()).collect();
-        for (t, c) in steps_on[k..].iter().flatten() {
-            if *t == k && !cols.contains(c) {
-                cols.push(c.clone());
+
+    /// Its tables read in the order `start` begins, each after the first by its key. None: one of them can't be, or nothing says which
+    /// rows of the first table are asked for.
+    fn way(&self, start: Vec<usize>, filter: &'a Expr) -> Option<Way> {
+        // (what an INNER JOIN's ON says, a WHERE could)
+        let musts = self.joins.iter().filter(|(_, must)| *must).filter_map(|(on, _)| *on);
+        let asks: Vec<&Expr> = musts.chain([filter]).flat_map(all_of).collect();
+        let lefts: Vec<(usize, Vec<&Expr>)> = self.joins.iter().enumerate().filter(|(_, (_, must))| !must).map(|(j, (on, _))| (j + 1, on.map(all_of).unwrap_or_default())).collect();
+        let order = reading_order(&self.reads, start, &asks)?;
+        let reads: Vec<Read> = order.iter().map(|t| self.reads[*t].clone()).collect();
+        let must: Vec<bool> = order.iter().map(|t| *t == 0 || self.joins[*t - 1].1).collect();
+        let mut on: Vec<On> = reads.iter().map(|r| vec![None; r.meta.key.len()]).collect();
+        let mut asked: Vec<Vec<Expr>> = vec![vec![]; reads.len()];
+        let mut left = vec![];
+        for (k, says) in lefts {
+            for e in says {
+                match pair(&reads, e) {
+                    Some((a, b)) if a.0.max(b.0) == k && tie(&reads, &mut on, &a, &b) => {}
+                    None if table_of(&reads, e) == Some(k) && told(&reads[k], std::slice::from_ref(e)).is_some() => asked[k].push(e.clone()),
+                    _ => return None,
+                }
             }
         }
-        if cols.is_empty() {
-            cols.push(reads[k].meta.key[0].clone());
+        let (pairs, rest): (Vec<&Expr>, Vec<&Expr>) = asks.into_iter().partition(|e| pair(&reads, e).is_some());
+        for e in pairs {
+            let (a, b) = pair(&reads, e)?;
+            if !must[a.0.max(b.0)] || !tie(&reads, &mut on, &a, &b) {
+                left.push(e.clone());
+            }
         }
-        let Some(read) = by_column::columns(&wholes[k], cols.iter().map(String::as_str)) else { return Ok(None) };
-        steps.push(Step { table: reads[k].table.clone(), meta: reads[k].meta.clone(), on: steps_on[k - 1].clone(), must: inner[k - 1], read });
+        for e in rest {
+            let of_first = of_first(&reads, &on, &must, e).filter(|e| conditions(&reads[0].meta, &reads[0].from, e).is_some());
+            match (of_first, table_of(&reads, e)) {
+                (Some(e), _) => asked[0].push(e),
+                (None, Some(k)) if k > 0 && must[k] && told(&reads[k], std::slice::from_ref(e)).is_some() => asked[k].push(e.clone()),
+                _ => left.push(e.clone()),
+            }
+        }
+        let first = point_asked(&reads[0].meta, &reads[0].from, &all(&asked[0])?)?;
+        let mut asks = vec![first];
+        for k in 1..reads.len() {
+            let told = told(&reads[k], &asked[k])?;
+            let by_value = |c: &String| told.rest.iter().any(|(n, a)| n == c && matches!(a, Asks::Any(v) if matches!(v.as_slice(), [Said::Is(_) | Said::Sent { each: false, .. }])));
+            if !reads[k].meta.key.iter().zip(&on[k]).all(|(c, on)| on.is_some() || by_value(c)) {
+                return None;
+            }
+            asks.push(told);
+        }
+        let written = (0..reads.len()).filter_map(|t| order.iter().position(|o| *o == t)).collect();
+        Some(Way { reads, written, must, on, asked: asks, left })
     }
-    let field = |((t, c), n): (&(usize, String), &String)| Ok(wholes[*t].field_with_name(c)?.clone().with_name(n).with_nullable(true));
-    let schema = Arc::new(Schema::new(gives.iter().zip(&shown).map(field).collect::<Result<Vec<Field>>>()?));
-    let placers: Vec<_> = reads.iter().map(|r| place_in(&r.table, &r.meta)).collect();
-    let places: Places = gives.iter().map(|(t, c)| placers[*t](c)).collect();
-    let types = gives.iter().map(|(t, c)| reads[*t].meta.col(c).and_then(crate::host::held)).collect();
-    let of = |t: usize, c: &String| (reads[t].table.clone(), c.clone());
-    let keys = reads.iter().enumerate().skip(1).flat_map(|(t, r)| r.meta.key.iter().map(move |c| (t, c)));
-    let named = gives.iter().chain(steps_on.iter().flatten()).map(|(t, c)| of(*t, c));
-    let uses = keys.map(|(t, c)| of(t, c)).chain(named).chain(first.uses.iter().cloned()).collect();
-    let joined = Joined { first, steps, gives, shown, types, schema, places, uses: Arc::new(uses), rest: Default::default() };
-    Ok(Some(joined))
+}
+
+/// A way a statement's tables can be read: in this order, the first's rows as `asked[0]` says, and of each after it the row that its key,
+/// `on`, names.
+pub(super) struct Way {
+    pub reads: Vec<Read>,
+    written: Vec<usize>, // (where each table that the statement names is among them)
+    must: Vec<bool>,
+    on: Vec<On>,
+    pub asked: Vec<Asked>,
+    pub left: Vec<Expr>, // (what else the WHERE asks, of the rows joined)
+}
+
+impl Way {
+    /// The join that the statement `q` (`s`) is, if nothing is left to ask of its rows and it answers with columns of them.
+    pub(super) fn joined(&self, q: &Query, s: &Select) -> Result<Option<Joined>> {
+        let Some((gives, shown)) = answers(&self.reads, &self.written, &s.projection).filter(|_| self.left.is_empty()) else { return Ok(None) };
+        let first = &self.reads[0].meta;
+        let Some(order) = order_of(first, q.order_by.as_ref(), |e| sort_of(&self.reads, &gives, &shown, e).filter(|(t, _)| *t == 0).map(|(_, c)| c)) else { return Ok(None) };
+        let Some(page) = page(q.limit_clause.as_ref(), self.asked[0].key.is_empty()) else { return Ok(None) };
+        if !self.asked[0].key.is_empty() && order.iter().any(|o| !first.key.contains(&o.col)) {
+            return Ok(None);
+        }
+        self.giving(gives, shown, order, page)
+    }
+
+    /// Its rows, as the columns `gives` of its tables, each called as `shown` says. None: a parameter is compared with two types, and SQL
+    /// says which it has.
+    pub(super) fn giving(&self, gives: Vec<(usize, String)>, shown: Vec<String>, order: Vec<Order>, (limit, offset): (Option<Said>, Option<Said>)) -> Result<Option<Joined>> {
+        let Way { reads, must, on, asked, .. } = self;
+        let mut sent: HashMap<&str, Option<(&str, bool)>> = [&limit, &offset].into_iter().flatten().filter_map(|v| match v { Said::Sent { name, .. } => Some((name.as_str(), None)), _ => None }).collect();
+        for (r, a) in reads.iter().zip(asked) {
+            for (c, v) in a.said(&r.meta) {
+                let Said::Sent { name, each, .. } = v else { continue };
+                let like = r.meta.columns().find(|(n, _)| *n == c).map(|(_, t)| (t, *each));
+                if sent.insert(name, like).is_some_and(|was| was != like) {
+                    return Ok(None);
+                }
+            }
+        }
+        // (the columns of table `t` that the answer takes, and the later joins' keys)
+        let named = |t: usize| {
+            let mut cols: Vec<String> = vec![];
+            for (_, c) in gives.iter().chain(on.iter().flatten().flatten()).filter(|(of, _)| *of == t) {
+                if !cols.contains(c) {
+                    cols.push(c.clone());
+                }
+            }
+            cols
+        };
+        let Ok(first) = Point::new(reads[0].table.clone(), reads[0].meta.clone(), named(0), named(0), asked[0].clone(), order) else { return Ok(None) };
+        let first = Point { limit, offset, ..first };
+        let wholes: Vec<SchemaRef> = reads.iter().map(|r| r.meta.reading().read_schema()).collect::<Result<_>>()?;
+        let mut steps = vec![];
+        for k in 1..reads.len() {
+            let mut cols = named(k);
+            for (c, _) in &asked[k].rest {
+                if !cols.contains(c) {
+                    cols.push(c.clone());
+                }
+            }
+            if cols.is_empty() {
+                cols.push(reads[k].meta.key[0].clone());
+            }
+            let Some(read) = by_column::columns(&wholes[k], cols.iter().map(String::as_str)) else { return Ok(None) };
+            steps.push(Step { table: reads[k].table.clone(), meta: reads[k].meta.clone(), on: on[k].clone(), asked: asked[k].clone(), must: must[k], read });
+        }
+        let field = |((t, c), n): (&(usize, String), &String)| Ok(wholes[*t].field_with_name(c)?.clone().with_name(n).with_nullable(true));
+        let schema = Arc::new(Schema::new(gives.iter().zip(&shown).map(field).collect::<Result<Vec<Field>>>()?));
+        let placers: Vec<_> = reads.iter().map(|r| place_in(&r.table, &r.meta)).collect();
+        let places: Places = gives.iter().map(|(t, c)| placers[*t](c)).collect();
+        let types = gives.iter().map(|(t, c)| reads[*t].meta.col(c).and_then(crate::host::held)).collect();
+        // (each table's key, and every column that the statement names of it, whoever asks must be let read: `readable`)
+        let steps_of = steps.iter().flat_map(|s| s.meta.key.iter().chain(s.asked.rest.iter().map(|(c, _)| c)).map(|c| (s.table.clone(), c.clone())));
+        let named = gives.iter().chain(on.iter().flatten().flatten()).map(|(t, c)| (reads[*t].table.clone(), c.clone()));
+        let uses = steps_of.chain(named).chain(first.uses.iter().cloned()).collect();
+        Ok(Some(Joined { first, steps, gives, shown, types, schema, places, uses: Arc::new(uses), rest: Default::default() }))
+    }
+}
+
+/// All of `asks` as one condition. None: there is none.
+pub(super) fn all(asks: &[Expr]) -> Option<Expr> {
+    asks.iter().cloned().reduce(|a, b| Expr::BinaryOp { left: Box::new(a), op: BinaryOperator::And, right: Box::new(b) })
+}
+
+/// What `asks` ask of a joined table's rows by values: of its key's columns too, compared as any other's are (`compared`). None: something
+/// a point can't ask (`conditions`).
+fn told(read: &Read, asks: &[Expr]) -> Option<Asked> {
+    let Some(asks) = all(asks) else { return Some(Asked { key: vec![], rest: vec![], made: false }) };
+    let (key, mut rest, made) = conditions(&read.meta, &read.from, &asks)?;
+    if !key.keys().all(|c| compared(&read.meta, c)) {
+        return None;
+    }
+    rest.extend(key.into_iter().map(|(c, values)| (c, Asks::Any(values))));
+    Some(Asked { key: vec![], rest, made })
+}
+
+/// The one table of `reads` whose columns alone `e` names.
+fn table_of(reads: &[Read], e: &Expr) -> Option<usize> {
+    let mut of = None;
+    let walked = crate::walk::visit_expressions(e, |e| match e {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => match place(reads, e) {
+            Some((t, _)) if *of.get_or_insert(t) == t => ControlFlow::Continue(()),
+            _ => ControlFlow::Break(()),
+        },
+        _ => ControlFlow::Continue(()),
+    });
+    of.filter(|_| walked.is_continue())
 }
 
 /// The one table of `reads` whose stored column `e` names, bare or after the table's name. None for none, or for more than one.
-fn place(reads: &[Read], e: &Expr) -> Option<(usize, String)> {
+pub(super) fn place(reads: &[Read], e: &Expr) -> Option<(usize, String)> {
     let mut of = reads.iter().enumerate().filter_map(|(t, r)| {
         let c = column(&r.from, e)?;
         stored(&r.meta, &c).then_some((t, c))
@@ -206,47 +296,42 @@ fn pair(reads: &[Read], e: &Expr) -> Option<((usize, String), (usize, String))> 
     (a.0 != b.0).then_some((a, b))
 }
 
-/// The conditions `on` that join table `k` (`reads[k]`): each of its key's columns once, equal to a column of a table before it, in any
-/// order, each side either way round. For each of `meta.key`, the other side's column. None for anything else.
-fn keys_on(reads: &[Read], k: usize, on: &[&Expr]) -> Option<Vec<(usize, String)>> {
-    let mut found: Vec<Option<(usize, String)>> = vec![None; reads[k].meta.key.len()];
-    for e in on {
-        let (a, b) = pair(reads, e)?;
-        let (mine, other) = if a.0 == k { (a, b) } else { (b, a) };
-        if mine.0 != k || other.0 >= k || !alike(&reads[k].meta, &mine.1, &reads[other.0].meta, &other.1) {
-            return None;
-        }
-        let i = reads[k].meta.key.iter().position(|c| *c == mine.1)?;
-        if found[i].replace(other).is_some() {
-            return None; // (a key column named twice)
-        }
+/// The columns `a` and `b` of two tables, equal, as what names a column of the key of the one read later (`on`). False: it isn't one, its
+/// values are compared some other way (`alike`), or another column names it already.
+fn tie(reads: &[Read], on: &mut [On], a: &(usize, String), b: &(usize, String)) -> bool {
+    let (mine, other) = if a.0 > b.0 { (a, b) } else { (b, a) };
+    let Some(i) = reads[mine.0].meta.key.iter().position(|c| *c == mine.1) else { return false };
+    let free = on[mine.0][i].is_none() && alike(&reads[mine.0].meta, &mine.1, &reads[other.0].meta, &other.1);
+    if free {
+        on[mine.0][i] = Some(other.clone());
     }
-    found.into_iter().collect()
+    free
 }
 
 /// The order `reads` are read in: those of `start`, then each other one once every column of its key is equal to a column of one before
-/// it, as `conditions` say. None: one never is.
+/// it, or to a value, as `conditions` say. None: one never is.
 fn reading_order(reads: &[Read], start: Vec<usize>, conditions: &[&Expr]) -> Option<Vec<usize>> {
     let ties: Vec<_> = conditions.iter().filter_map(|e| pair(reads, e)).flat_map(|(a, b)| [(a.clone(), b.clone()), (b, a)]).collect();
+    let valued: Vec<(usize, String)> = conditions.iter().filter_map(|e| match e { Expr::BinaryOp { left, op: BinaryOperator::Eq, .. } => place(reads, left).filter(|_| pair(reads, e).is_none()), _ => None }).collect();
     let mut order = start;
     while order.len() < reads.len() {
-        let known = |t: usize, c: &String| ties.iter().any(|(mine, other)| *mine == (t, c.clone()) && order.contains(&other.0));
+        let known = |t: usize, c: &String| ties.iter().any(|(mine, other)| *mine == (t, c.clone()) && order.contains(&other.0)) || valued.contains(&(t, c.clone()));
         let next = (0..reads.len()).find(|t| !order.contains(t) && reads[*t].meta.key.iter().all(|c| known(*t, c)))?;
         order.push(next);
     }
     Some(order)
 }
 
-/// The condition `e` told of the first table's columns: one of a key column of a table that must match (`inner`) is one of the column
-/// it is equal to (`steps_on`), where the two are of one type, so a value is read the same. None: it names any other column, or a bare
+/// The condition `e` told of the first table's columns: one of a key column of a table that must match (`must`) is one of the column
+/// it is equal to (`on`), where the two are of one type, so a value is read the same. None: it names any other column, or a bare
 /// name two tables have, which is SQL's to refuse.
-fn of_first(reads: &[Read], steps_on: &[Vec<(usize, String)>], inner: &[bool], e: &Expr) -> Option<Expr> {
+fn of_first(reads: &[Read], on: &[On], must: &[bool], e: &Expr) -> Option<Expr> {
     let type_of = |(t, c): &(usize, String)| reads[*t].meta.columns().find(|(n, _)| n == c).map(|(_, t)| t.to_string());
     let first = |e: &Expr| {
         let mut at = place(reads, e)?;
         while at.0 > 0 {
-            let up = &steps_on[at.0 - 1][reads[at.0].meta.key.iter().position(|c| *c == at.1)?];
-            if !inner[at.0 - 1] || type_of(&at) != type_of(up) {
+            let up = on[at.0][reads[at.0].meta.key.iter().position(|c| *c == at.1)?].as_ref()?;
+            if !must[at.0] || type_of(&at) != type_of(up) {
                 return None;
             }
             at = up.clone();
@@ -321,9 +406,28 @@ fn sort_of(reads: &[Read], gives: &[(usize, String)], shown: &[String], e: &Expr
     }
 }
 
+impl Step {
+    /// The value that `checks` say its key's column `k` has, for each of `n` rows.
+    fn told(&self, k: &str, checks: &[Check], n: usize) -> Result<ArrayRef> {
+        let is = |c: &Check| match c { Check::Any(c, v) if c == k => Some(v.clone()), _ => None };
+        let value = checks.iter().find_map(is).with_context(|| format!("nothing names {}'s {k}", self.table))?;
+        Ok(ScalarValue::try_from_array(&value, 0)?.to_array_of_size(n)?)
+    }
+}
+
 impl Joined {
+    /// What each of its tables is asked for by values, the first's first.
+    pub(super) fn asked(&self) -> impl Iterator<Item = (&TableMeta, &Asked)> {
+        std::iter::once((self.first.meta.as_ref(), &self.first.asked)).chain(self.steps.iter().map(|s| (s.meta.as_ref(), &s.asked)))
+    }
+
     /// The tables it reads, one it joins to itself twice.
     pub fn tables(&self) -> impl Iterator<Item = &String> { std::iter::once(&self.first.table).chain(self.steps.iter().map(|s| &s.table)) }
+
+    /// Does it pay to look for its first table's rows before a plan reads them (`by_column::pays`)? By their whole key, it does.
+    pub(crate) fn pays(&self, values: &HashMap<String, serde_json::Value>) -> bool {
+        !self.first.by_column() || self.first.checks(values).is_some_and(|checks| by_column::pays(&self.rest, &self.first.meta, &checks))
+    }
 
     /// It, with its first table's condition `asked` in place of its own (`Plan::with`).
     pub fn with_asked(&self, asked: Asked) -> Joined { Joined { first: Point { asked, ..self.first.clone() }, ..self.clone() } }
@@ -346,7 +450,7 @@ impl Joined {
     pub fn bytes(&self) -> usize {
         let text = |s: &String| 24 + s.len();
         std::mem::size_of::<Joined>() + self.first.bytes() + self.shown.iter().map(text).sum::<usize>() + schema_bytes(&self.schema)
-            + self.steps.iter().map(|s| 64 + s.table.len() + schema_bytes(&s.read) + s.on.iter().map(|(_, c)| 24 + c.len()).sum::<usize>()).sum::<usize>()
+            + self.steps.iter().map(|s| 64 + s.table.len() + schema_bytes(&s.read) + s.asked.bytes(&s.meta) + s.on.iter().flatten().map(|(_, c)| 24 + c.len()).sum::<usize>()).sum::<usize>()
             + self.uses.iter().map(|(t, c)| 48 + t.len() + c.len()).sum::<usize>()
             + std::mem::size_of_val(&*self.places)
     }
@@ -370,8 +474,16 @@ impl Joined {
                 self.rest.sleep();
                 return Ok(None);
             }
-            let keys = s.on.iter().map(|(t, c)| parts[*t].column_by_name(c).cloned().with_context(|| format!("no column {c}"))).collect::<Result<Vec<_>>>()?;
+            let Some(checks) = s.asked.checks(&s.meta, values) else { return Ok(None) };
+            let keys = s.meta.key.iter().zip(&s.on).map(|(k, on)| match on {
+                Some((t, c)) => parts[*t].column_by_name(c).cloned().with_context(|| format!("no column {c}")),
+                None => s.told(k, &checks, n),
+            }).collect::<Result<Vec<_>>>()?;
             let (found, mut place) = found_many(lake, &s.table, &s.meta, &keys, &s.read).await?;
+            if !checks.is_empty() {
+                let met = met(&mut found.clone().into(), found.schema_ref(), &checks)?;
+                place.iter_mut().for_each(|at| *at = at.filter(|at| met.value(*at)));
+            }
             if s.must && place.iter().any(Option::is_none) {
                 let kept: UInt32Array = (0..n as u32).filter(|&r| place[r as usize].is_some()).collect::<Vec<_>>().into();
                 parts = parts.iter().map(|p| take_record_batch(p, &kept)).collect::<std::result::Result<_, _>>()?;
