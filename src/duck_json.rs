@@ -389,7 +389,7 @@ enum Step<'a> {
 
 /// A path as the steps it names: `$.a."b c"[0][#]`. A path without `$` is one key, as DuckDB reads it.
 fn path_of(path: &str) -> Result<Vec<Step<'_>>> {
-    static PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:\.([A-Za-z_][A-Za-z0-9_]*)|\."([^"]*)"|\[(-?\d+)\]|\[(#)\])"#).expect("a regex"));
+    static PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:\.([^\W\d]\w*)|\."([^"]*)"|\[(-?\d+)\]|\[(#)\])"#).expect("a regex"));
     let Some(mut rest) = path.strip_prefix('$') else { return Ok(vec![Step::Key(path)]) };
     let mut steps = Vec::new();
     while !rest.is_empty() {

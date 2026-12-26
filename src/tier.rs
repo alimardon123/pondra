@@ -565,7 +565,7 @@ async fn struct_ids(lake: &Lake, ctx: &datafusion::prelude::SessionContext, f: D
     if f.bytes == 0 || !f.format.is_empty() {
         return Ok(false);
     }
-    let url = datafusion::datasource::listing::ListingTableUrl::parse(lake.full(&f.path))?;
+    let url = crate::scan::listed(&lake.full(&f.path))?;
     let store = ctx.runtime_env().object_store(&url)?;
     let object = object_store_df::ObjectMeta { location: url.prefix().clone(), last_modified: Default::default(), size: f.bytes, e_tag: None, version: None };
     let md = datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata::new(store.as_ref(), &object).fetch_metadata().await.with_context(|| format!("{}: its Parquet footer", f.path))?;

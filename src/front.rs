@@ -429,7 +429,9 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
         Err(_) => return if expands || from_first { Ok(Expanded::of_text(sql.to_string())) } else { as_written() },
     };
     let headings = crate::headings::Headings::of(&stmts); // (before a pass writes an item otherwise)
-    let folded = crate::folded::read(sql, &mut stmts); // (a name without quotes in lower case, before a pass compares it)
+    let keyed = crate::dotted_keys::wanted(sql) && crate::dotted_keys::read(&mut stmts); // (a key read by a dot as it is written)
+    let text = keyed.then(|| crate::text::text(&stmts));
+    let folded = crate::folded::read(text.as_deref().unwrap_or(sql), &mut stmts) || keyed; // (a name without quotes in lower case, before a pass compares it)
     // (a tree only the fallback dialect read, or the FROM-first reading: printed, as nothing after the front reads the text)
     let read_apart = crate::parsed::refuses(sql);
     // (a table read at a moment that only the fallback's hook `at` read, `t AT /*…*/ (VERSION => 3)`: expanded, as written)
