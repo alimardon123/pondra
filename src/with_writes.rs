@@ -23,7 +23,6 @@ use std::sync::{Arc, LazyLock};
 static WRITE_WORD: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b(insert|update|delete|merge)\b").expect("a regex"));
 
 const NESTED: &str = "a write CTE inside a subquery or a CTE's own WITH isn't taken here: write it in the top WITH";
-const MERGE_CTE: &str = "MERGE as a CTE isn't taken here: write the MERGE as the statement itself";
 const RECURSIVE: &str = "a write CTE in WITH RECURSIVE isn't taken here: write it in a WITH that isn't RECURSIVE";
 const LOCKS: &str = "FOR UPDATE or FOR SHARE in a WITH with a write isn't taken here: lock the rows in a SELECT of their own";
 const NO_TABLE: &str = "a write in a WITH that writes something other than a table isn't taken here";
@@ -119,9 +118,6 @@ fn build(sql: &str) -> Result<Option<WithWrites>> {
     }
     if top == 0 {
         return Ok(None);
-    }
-    if with.cte_tables.iter().any(|c| write_of(&c.query) == Some("MERGE")) {
-        return Err(crate::codes::coded("0A000", MERGE_CTE));
     }
     if with.recursive && cte_writes > 0 {
         return Err(crate::codes::coded("0A000", RECURSIVE));
@@ -489,6 +485,7 @@ fn returns(s: &Statement) -> bool {
         Statement::Insert(i) => i.returning.is_some(),
         Statement::Update(u) => u.returning.is_some(),
         Statement::Delete(d) => d.returning.is_some(),
+        Statement::Merge(m) => matches!(m.output, Some(ast::OutputClause::Returning { .. })),
         _ => false,
     }
 }
@@ -582,7 +579,7 @@ mod tests {
     #[test]
     fn syntactic_refusals_are_0a000() {
         let cases = [
-            ("WITH m AS (MERGE INTO orders USING src ON orders.id = src.id WHEN MATCHED THEN UPDATE SET status = src.status) SELECT * FROM m", "MERGE as a CTE"),
+            ("WITH m AS (MERGE INTO orders USING src ON orders.id = src.id WHEN MATCHED THEN UPDATE SET status = src.status) SELECT * FROM m", "does not have a RETURNING clause"),
             ("WITH RECURSIVE d AS (DELETE FROM orders RETURNING *) SELECT * FROM d", "WITH RECURSIVE"),
             ("WITH c AS (SELECT * FROM (WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d) AS x) SELECT * FROM c", "top WITH"),
             ("WITH d AS (WITH e AS (DELETE FROM archive RETURNING *) DELETE FROM orders RETURNING *) SELECT * FROM d", "top WITH"),

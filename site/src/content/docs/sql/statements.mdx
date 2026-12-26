@@ -772,16 +772,25 @@ SELECT * FROM visits ORDER BY id;
 
 ### RETURNING
 
-`INSERT`, `UPDATE` and `DELETE` take `RETURNING`, which answers with the rows the statement wrote: an
+`INSERT`, `UPDATE`, `DELETE` and `MERGE` take `RETURNING`, which answers with the rows the statement wrote: an
 `INSERT`'s and an `UPDATE`'s new rows, a `DELETE`'s old ones. The items are columns, expressions or `*`, as in a
 `SELECT`. An item that fails for a row, such as `CAST(name AS INT)`, refuses the write: nothing is changed. It needs `SELECT` on the table, as Postgres asks (`42501` without it). An `ON CONFLICT … DO NOTHING`
-answers no row for a row it skips. With a `FROM` or a `USING`, the items are the changed table's columns:
-name them, or write `users.*`. A bare `*`, which is both tables' columns in Postgres, is refused (`0A000`).
+answers no row for a row it skips.
+
+With a `FROM` or a `USING`, the items may name the other tables' columns too, as they were read beside the row. A name that
+two of the tables have needs its table (`42702` without it), and `users.*` is one table's. A bare `*` is every table's columns, as in
+Postgres: an `UPDATE`'s and a `DELETE`'s own first, a `MERGE`'s source first. (DuckDB's `MERGE … RETURNING *` is the target's
+columns alone.) In a `MERGE`, `merge_action()` says what was done with the row: `INSERT`, `UPDATE` or `DELETE`. It is
+written `merge_action` too, as in DuckDB.
 
 ```sql
 INSERT INTO users VALUES (5, 'ed', 'free') RETURNING id, name;
 UPDATE users SET plan = 'pro' WHERE name = 'ed' RETURNING *;
 DELETE FROM users WHERE name = 'ed' RETURNING id, plan;
+MERGE INTO users AS t USING (VALUES (1, 'gold'), (7, 'free')) AS s(id, plan) ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET plan = s.plan
+WHEN NOT MATCHED THEN INSERT (id, plan) VALUES (s.id, s.plan)
+RETURNING merge_action(), t.id, t.name, s.plan;
 ```
 
 ### Writes in a WITH
@@ -1655,7 +1664,6 @@ follow this table, as the node lists them.
 | `INSERT OVERWRITE` | refused: `write BEGIN; DELETE FROM t; INSERT INTO t …; COMMIT (one commit), or CREATE OR REPLACE TABLE t AS …` |
 | a table that a write in a `WITH` changes, named by another part of that statement (another CTE, or the main statement, its target included), directly or through a view | refused (`0A000`) before anything runs: each part sees the data as it was before the statement. Change or read the table in a statement after this one |
 | two write CTEs in one `WITH` that change the same table | refused (`0A000`), before anything runs |
-| `MERGE` as a CTE, as in `WITH m AS (MERGE …)` | refused (`0A000`), saying so |
 | a write CTE in `WITH RECURSIVE`, or one in a subquery or in a CTE's own `WITH` | refused (`0A000`): a write goes in the top `WITH` |
 | a write CTE with no `RETURNING` that a part names | refused (`0A000`), in Postgres's words: `WITH query "m" does not have a RETURNING clause`. A write that nothing names runs |
 | a write into a temporary table, in a `WITH` that writes | refused (`0A000`): it would land at once, outside the transaction |

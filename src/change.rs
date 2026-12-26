@@ -1102,14 +1102,15 @@ async fn update(lake: &Lake, table: &str, meta: &TableMeta, set: &[(String, Stri
 /// The old versions of the rows `rest` (FROM … WHERE …) selects, and, with `set`, their new ones.
 #[allow(clippy::too_many_arguments)]
 async fn select(lake: &Lake, table: &str, meta: &TableMeta, set: &[(String, String)], rest: &str, upto: u64, scope: &crate::rights::Scope, most: Option<usize>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
-    select_as(lake, meta, Some(set).filter(|s| !s.is_empty()), None, rest, upto, &q(table.rsplit('.').next().unwrap_or(table)), scope, most).await
+    let (old, new, _) = select_as(lake, meta, Some(set).filter(|s| !s.is_empty()), None, rest, upto, &q(table.rsplit('.').next().unwrap_or(table)), scope, most, &[]).await?;
+    Ok((old, new))
 }
 
 /// The text of one query of a change: target rows (old versions: `a`'s columns), and their new versions (`set`) or new rows
-/// (`insert`: values for the table's columns), from `rest`.
-fn chosen(meta: &TableMeta, set: Option<&[(String, String)]>, insert: Option<&[String]>, rest: &str, a: &str) -> String {
+/// (`insert`: values for the table's columns), from `rest`; and the columns a RETURNING names of the tables beside (`returning::beside`).
+fn chosen(meta: &TableMeta, set: Option<&[(String, String)]>, insert: Option<&[String]>, rest: &str, a: &str, beside: &[(String, String)]) -> String {
     let cols: Vec<&str> = meta.columns().map(|(c, _)| c).collect();
-    let mut items = vec![];
+    let mut items = named_beside(beside);
     if insert.is_none() {
         items.extend(cols.iter().map(|c| format!("{a}.{} AS {}", q(c), q(&format!("__o_{c}")))));
         items.extend([ROW_ID, crate::text::CREATED, crate::text::VERSION].iter().map(|c| format!("{a}.{} AS {}", q(c), q(&format!("__s{c}"))))); // (`__s`: a column of the table named `created_at` is `__o_created_at`)
@@ -1128,13 +1129,36 @@ fn chosen(meta: &TableMeta, set: Option<&[(String, String)]>, insert: Option<&[S
     format!("SELECT {} {rest}", items.join(", "))
 }
 
+/// The columns a RETURNING names of the tables beside a change's own, as items of the change's query.
+fn named_beside(beside: &[(String, String)]) -> Vec<String> { beside.iter().map(|(from, name)| format!("{from} AS {}", q(name))).collect() }
+
 /// One query of a change: target rows (old versions: `a`'s columns), and their new versions
 /// (`set`) or new rows (`insert`: values for the table's columns). `most`: as `rows_of` says.
 #[allow(clippy::too_many_arguments)]
-async fn select_as(lake: &Lake, meta: &TableMeta, set: Option<&[(String, String)]>, insert: Option<&[String]>, rest: &str, upto: u64, a: &str, scope: &crate::rights::Scope, most: Option<usize>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
-    let sql = chosen(meta, set, insert, rest, a);
+async fn select_as(lake: &Lake, meta: &TableMeta, set: Option<&[(String, String)]>, insert: Option<&[String]>, rest: &str, upto: u64, a: &str, scope: &crate::rights::Scope, most: Option<usize>, beside: &[(String, String)]) -> Result<Rows> {
+    let sql = chosen(meta, set, insert, rest, a, beside);
     let ctx = session(lake, &sql, upto, scope).await?;
-    read_rows(&ctx, &sql, meta, (set.is_some(), insert.is_some()), most, None).await
+    read_rows(&ctx, &sql, meta, (set.is_some(), insert.is_some()), most, None, beside).await
+}
+
+/// A change's rows: their old versions, their new ones, and what a RETURNING reads beside them (`beside_of`).
+type Rows = (Vec<RecordBatch>, Vec<RecordBatch>, Option<RecordBatch>);
+
+/// The columns `beside` names of a change's rows, after each row's `_row_id` (NULL for a row it inserts), as `returning::read_beside`
+/// takes them. None: none is asked.
+fn beside_of(rows: &RecordBatch, beside: &[(String, String)]) -> Result<Option<RecordBatch>> {
+    if beside.is_empty() {
+        return Ok(None);
+    }
+    let id = rows.column_by_name(&format!("__s{ROW_ID}")).cloned().unwrap_or_else(|| datafusion::arrow::array::new_null_array(&DataType::Int64, rows.num_rows()));
+    let schema = rows.schema();
+    let (mut fields, mut columns) = (vec![Arc::new(Field::new(ROW_ID, id.data_type().clone(), true))], vec![id]);
+    for (_, name) in beside {
+        let i = schema.index_of(name)?;
+        fields.push(schema.fields()[i].clone());
+        columns.push(rows.column(i).clone());
+    }
+    Ok(Some(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?))
 }
 
 /// A change read more than the room it was given (`named_rows`); its caller says it in its own words.
@@ -1150,7 +1174,7 @@ impl std::error::Error for Full {}
 /// The rows of a query `sql` (as `chosen` wrote it) in `ctx`, as old and new versions. `most`: as `rows_of` says; `room`: the most
 /// bytes they may take in memory (`named_rows`: a cascade's rows wait in its transaction, so a cascade stops at the room it has).
 #[allow(clippy::too_many_arguments)]
-async fn read_rows(ctx: &datafusion::prelude::SessionContext, sql: &str, meta: &TableMeta, (set, insert): (bool, bool), most: Option<usize>, room: Option<usize>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+async fn read_rows(ctx: &datafusion::prelude::SessionContext, sql: &str, meta: &TableMeta, (set, insert): (bool, bool), most: Option<usize>, room: Option<usize>, beside: &[(String, String)]) -> Result<Rows> {
     let planned = crate::engine::sql(ctx, &crate::asof::as_of(sql)?).await?;
     draws_apart(planned.logical_plan())?;
     let (mut found, mut batches, mut rows, mut held) = (planned.execute_stream().await?, vec![], 0, 0usize);
@@ -1165,22 +1189,23 @@ async fn read_rows(ctx: &datafusion::prelude::SessionContext, sql: &str, meta: &
             return Err(Full.into());
         }
     }
-    let Some(first) = batches.first() else { return Ok((vec![], vec![])) };
+    let Some(first) = batches.first() else { return Ok((vec![], vec![], None)) };
     let all = concat_batches(&first.schema(), &batches)?;
+    let beside = beside_of(&all, beside)?;
     let all = crate::zones::given(all, crate::write::zone_of(ctx).as_deref())?; // (a SET's text for a TIMESTAMPTZ, in the session's zone)
     let old = if !insert { vec![part(&all, meta, "__o_", true)?] } else { vec![] };
     let new = if set || insert { vec![part(&all, meta, "__n_", !insert)?] } else { vec![] };
-    Ok((old, new))
+    Ok((old, new, beside))
 }
 
 /// The rows of `table` that name one of `keys` (`on`: the join of its rows `t` to them, `n`), and with `set` their new versions, as of
 /// `upto`: what an action of a FOREIGN KEY changes (`links::follow`). Every row, granted or not: the table's owner said the action.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn named_rows(lake: &Lake, table: &str, meta: &TableMeta, set: Option<&[(String, String)]>, on: &str, keys: &RecordBatch, upto: u64, room: usize) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
-    let sql = chosen(meta, set, None, &format!("FROM {} AS t JOIN __pondra_keys AS n ON {on}", crate::text::sql_name(table)), "t");
+    let sql = chosen(meta, set, None, &format!("FROM {} AS t JOIN __pondra_keys AS n ON {on}", crate::text::sql_name(table)), "t", &[]);
     let ctx = crate::constraints::every_row(lake, &sql, upto).await?;
     ctx.register_batch("__pondra_keys", keys.clone())?;
-    let (old, new) = read_rows(&ctx, &sql, meta, (set.is_some(), false), None, Some(room)).await?;
+    let (old, new, _) = read_rows(&ctx, &sql, meta, (set.is_some(), false), None, Some(room), &[]).await?;
     if !meta.list().columns.iter().any(|c| c.held.as_deref().is_some_and(|h| crate::type_names::rounded_to(h).is_some())) {
         return Ok((old, new)); // (nothing to round, and no rules to make)
     }
@@ -1289,10 +1314,11 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
     // refused 42501, as Postgres refuses a conflict's row its policy hides. (Postgres first tries the DO UPDATE's WHERE on that
     // row, and skips it if the WHERE doesn't hold; Pondra never runs a writer's expression on a row the writer can't read, so it
     // refuses whatever the WHERE.)
+    let beside = crate::returning::beside(); // (of an UPDATE … FROM, a DELETE … USING and a MERGE)
     let unseen = conflict.filter(|_| scope.rows(&Privilege::Select, table).is_some());
     let updates = m.clauses.iter().any(|c| matches!(c.action, Action::Update(_)));
     let clauses = async {
-        if let Some(done) = one_pass(lake, table, meta, m, what, twice, upto, scope).await? {
+        if let Some(done) = one_pass(lake, table, meta, m, what, twice, upto, scope, &beside).await? {
             return done.ok_or_else(&matched_twice);
         }
         // (a target row a WHEN MATCHED takes for two source rows: one no clause takes changes nothing, as in `one_pass`. The CASE
@@ -1324,7 +1350,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
                 return Err(drawn_here());
             }
         }
-        let (mut old, mut new) = (vec![], vec![]);
+        let (mut old, mut new, mut others) = (vec![], vec![], vec![]);
         for (i, c) in m.clauses.iter().enumerate() {
             // A row takes the first clause of its kind whose condition holds, and a clause's condition is worked out only on
             // the rows no earlier one took: a CASE, whose WHENs are tried in turn. (Of whole numbers, compared with `>`:
@@ -1348,26 +1374,33 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
             // (joins, never a subquery's WHERE: there `s.id` would be a field of a column `s` of the target, which Postgres
             // reads as the source's column; in a join both are in scope, and the alias wins)
             let rest = match (c.kind, plain, read_as(s).filter(|_| c.kind == Kind::NotMatched)) {
-                (Kind::Matched, _, _) if m.semi => format!("FROM {t} LEFT SEMI JOIN {s} ON {on} WHERE {when}"),
+                (Kind::Matched, _, _) if m.semi && beside.is_empty() => format!("FROM {t} LEFT SEMI JOIN {s} ON {on} WHERE {when}"),
                 (Kind::Matched, _, _) => format!("FROM {t} JOIN {s} ON {on} WHERE {when}"),
                 (Kind::NotMatched, false, Some(n)) => format!("FROM (SELECT * FROM {s} LEFT ANTI JOIN {t} ON {on} {AFTER}) AS {n} WHERE {when}"),
                 (Kind::NotMatched, _, _) => format!("FROM {s} LEFT ANTI JOIN {t} ON {on} WHERE {when}"),
                 (Kind::NotMatchedBySource, false, _) => format!("FROM (SELECT {} FROM {t} LEFT ANTI JOIN {s} ON {on} {AFTER}) AS {a} WHERE {when}", target_columns()),
                 (Kind::NotMatchedBySource, true, _) => format!("FROM {t} LEFT ANTI JOIN {s} ON {on} WHERE {when}"),
             };
-            let (o, n) = match writes(meta, what, c)? {
-                Writes::Set(set) => select_as(lake, meta, Some(set), None, &rest, upto, &a, &scope.writing(&Privilege::Update, table), None).await?,
-                Writes::Delete => select_as(lake, meta, None, None, &rest, upto, &a, &scope.writing(&Privilege::Delete, table), None).await?,
+            // (a row of the target that no source row matches has none beside it)
+            let read: &[(String, String)] = if c.kind == Kind::NotMatchedBySource { &[] } else { &beside };
+            let (o, n, b) = match writes(meta, what, c)? {
+                Writes::Set(set) => select_as(lake, meta, Some(set), None, &rest, upto, &a, &scope.writing(&Privilege::Update, table), None, read).await?,
+                Writes::Delete => select_as(lake, meta, None, None, &rest, upto, &a, &scope.writing(&Privilege::Delete, table), None, read).await?,
                 Writes::Row(values) => {
-                    let (o, n) = select_as(lake, meta, None, Some(&values), &rest, upto, &a, scope, None).await?;
+                    let (o, n, b) = select_as(lake, meta, None, Some(&values), &rest, upto, &a, scope, None, read).await?;
                     match &unseen {
-                        Some(on) => (o, not_unseen(lake, table, n, on, updates, upto).await?),
-                        None => (o, n),
+                        Some(on) => (o, not_unseen(lake, table, n, on, updates, upto).await?, b),
+                        None => (o, n, b),
                     }
                 }
             };
-            old.extend(o);
+            // (a DELETE … USING joined for its RETURNING: a row deleted once, however many rows match it)
+            old.extend(if m.semi && !beside.is_empty() { once(o)? } else { o });
             new.extend(n);
+            others.extend(b);
+        }
+        if !beside.is_empty() {
+            crate::returning::read_beside(others);
         }
         Ok::<_, anyhow::Error>((old, new))
     };
@@ -1375,6 +1408,17 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
         Some(rows) => PROPOSED.scope(Arc::new(meta.typed_rows(rows)?), clauses).await,
         None => clauses.await,
     }
+}
+
+/// Old versions of rows, each row once (by its `_row_id`).
+fn once(rows: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
+    use datafusion::arrow::array::AsArray;
+    let mut seen = std::collections::HashSet::new();
+    rows.iter().map(|b| {
+        let ids = b.column_by_name(ROW_ID).and_then(|c| c.as_primitive_opt::<datafusion::arrow::datatypes::Int64Type>()).context("_row_id?")?;
+        let first: BooleanArray = ids.iter().map(|id| Some(seen.insert(id))).collect();
+        Ok(datafusion::arrow::compute::filter_record_batch(b, &first)?)
+    }).collect()
 }
 
 /// The name a MERGE's source is read by in a NOT MATCHED clause's own query, its anti join wrapped (`merge`): its alias
@@ -1490,7 +1534,7 @@ fn writes<'c>(meta: &TableMeta, what: &str, c: &'c Clause) -> Result<Writes<'c>>
 /// filter on the table's rows in a grant: UPDATE's, DELETE's and INSERT's differ), or for WHEN NOT MATCHED BY SOURCE and
 /// DELETE … USING: `merge` runs a join for each clause there.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &str, twice: bool, upto: u64, scope: &crate::rights::Scope) -> Result<Option<Option<(Vec<RecordBatch>, Vec<RecordBatch>)>>> {
+async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &str, twice: bool, upto: u64, scope: &crate::rights::Scope, beside: &[(String, String)]) -> Result<Option<Option<(Vec<RecordBatch>, Vec<RecordBatch>)>>> {
     use datafusion::arrow::array::AsArray;
     use datafusion::arrow::datatypes::Int64Type;
     // (a NOT MATCHED clause's bare name is the source's, read as such only where it sees the source alone: `sourced` left one)
@@ -1532,7 +1576,7 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
         }
     };
     let new = |i: usize, c: &str| q(&format!("__n{i:03}_{c}")); // (fixed width: clause 1's `1_x` is never clause 11's `_x`)
-    let mut items = vec![];
+    let mut items = named_beside(beside);
     if olds {
         items.extend(cols.iter().map(|c| format!("{a}.{} AS {}", q(c), q(&format!("__o_{c}")))));
         items.extend([ROW_ID, crate::text::CREATED, crate::text::VERSION].iter().map(|c| format!("{a}.{} AS {}", q(c), q(&format!("__s{c}")))));
@@ -1599,7 +1643,7 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
     draws_apart(planned.logical_plan())?;
     let mut answer = planned.execute_stream().await?;
     let zone = crate::write::zone_of(&ctx);
-    let (mut old, mut new_rows) = (vec![vec![]; writes.len()], vec![vec![]; writes.len()]);
+    let (mut old, mut new_rows, mut others) = (vec![vec![]; writes.len()], vec![vec![]; writes.len()], vec![vec![]; writes.len()]);
     let mut seen = std::collections::HashSet::new();
     while let Some(b) = answer.next().await {
         let b = b?;
@@ -1618,6 +1662,7 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
                     return Ok(Some(None));
                 }
             }
+            others[i].extend(beside_of(&rows, beside)?);
             if !matches!(w, Writes::Row(_)) {
                 old[i].push(part(&rows, meta, "__o_", true)?);
             }
@@ -1626,6 +1671,9 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
                 new_rows[i].push(part(&crate::zones::given(news, zone.as_deref())?, meta, "__n_", matches!(w, Writes::Set(_)))?);
             }
         }
+    }
+    if !beside.is_empty() {
+        crate::returning::read_beside(others.concat());
     }
     Ok(Some(Some((old.concat(), new_rows.concat()))))
 }

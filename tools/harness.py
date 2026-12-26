@@ -37788,7 +37788,7 @@ def withwrites():
             "the table it writes, read through a view": "WITH d AS (DELETE FROM orders WHERE id = 3 RETURNING *) SELECT * FROM ov",
             "two writes of one table": "WITH d AS (DELETE FROM orders WHERE id = 3 RETURNING *), e AS (DELETE FROM orders WHERE id = 1 RETURNING *) SELECT 1 AS one",
             "a named write with no RETURNING": "WITH d AS (DELETE FROM orders WHERE id = 3) SELECT * FROM d",
-            "MERGE as a CTE": "WITH m AS (MERGE INTO orders USING (SELECT 3 AS id) s ON orders.id = s.id WHEN MATCHED THEN DELETE) SELECT 1 AS one",
+            "a named MERGE with no RETURNING": "WITH m AS (MERGE INTO orders USING (SELECT 3 AS id) s ON orders.id = s.id WHEN MATCHED THEN DELETE) SELECT * FROM m",
             "a write under a subquery": "WITH x AS (SELECT 1 AS one) SELECT * FROM (WITH d AS (DELETE FROM orders WHERE id = 3 RETURNING *) SELECT * FROM d) AS s",
             "a write in a CTE's own WITH": "WITH x AS (WITH d AS (DELETE FROM orders WHERE id = 3 RETURNING *) SELECT * FROM d) SELECT * FROM x",
             "a CTE named like a view": "WITH ov AS (DELETE FROM archive WHERE id = 1 RETURNING *) INSERT INTO orders SELECT id + 100, status, amount FROM ov",
@@ -37799,7 +37799,7 @@ def withwrites():
             got["a write into a temporary table"] = sqlstate_of(lambda: c.execute("WITH d AS (INSERT INTO tt VALUES (1) RETURNING id) SELECT * FROM d"))
             info["refused: SQLSTATE by case"] = got
             return all(v == "0A000" for v in got.values())
-        check("refused 0A000, before anything runs: a table read by another part, through a view, two writes of one table, a named write with no RETURNING, MERGE as a CTE, a write under a subquery or in a CTE's own WITH, a CTE named like a view, a write into a temporary table", refused)
+        check("refused 0A000, before anything runs: a table read by another part, through a view, two writes of one table, a named write and a named MERGE with no RETURNING, a write under a subquery or in a CTE's own WITH, a CTE named like a view, a write into a temporary table", refused)
         check("...and orders and archive are as they were before those statements", lambda: state() == before)
 
         # A job sent again is refused 55000 before anything runs: order 3 moved once, and archive holds one row of it.
