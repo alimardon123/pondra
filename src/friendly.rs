@@ -3714,8 +3714,8 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
 }
 
 /// The items of a list written out in a statement, as an IN's: `ARRAY['a', 'b']`, `[1, 2]`, and what drivers send for an array,
-/// `'{1,2}'::int4[]`, or the `CAST(make_array('1', '2') AS INT4[])` it is by then (`pg_text::array_literals`). None for one with a NULL in it, with nothing or with very many, and one of a type that reads its items by
-/// more than what they say (`'{…}'::uuid[]`).
+/// `'{1,2}'::int4[]`, or the `CAST(make_array('1', '2') AS INT4[])` it is by then (`pg_text::array_literals`). None for one with a
+/// NULL in it, with nothing or with very many, and one of a type that reads its items by more than what they say (`'{…}'::uuid[]`).
 fn written_out(list: &Expr) -> Option<Vec<Expr>> {
     let whole = |e: &Expr| {
         let e = match e { Expr::UnaryOp { op: UnaryOperator::Minus, expr } => expr, e => e };

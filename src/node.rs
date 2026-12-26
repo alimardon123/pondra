@@ -9928,7 +9928,9 @@ mod tests {
             let any = |v: [i64; 4]| format!("SELECT id FROM o WHERE customer = ANY('{{{}}}'::int4[]) AND id <> ALL(ARRAY[{}]) ORDER BY id", v[..3].iter().map(i64::to_string).collect::<Vec<_>>().join(","), v[3]);
             let before = plans.taken();
             for v in [[1, 2, 3, 2], [4, 5, 6, 7], [7, 8, 90, 8], [9, 9, 9, 9]] {
-                assert_eq!(ask(any(v), vec![]).await, ask(format!("{} -- {}", any(v), uuid::Uuid::new_v4()), vec![]).await, "{v:?}");
+                let [a, b, c, d] = v;
+                let fresh = format!("SELECT id FROM o WHERE customer IN ({a}, {b}, {c}) AND id <> {d} ORDER BY id -- {}", uuid::Uuid::new_v4());
+                assert_eq!(ask(any(v), vec![]).await, ask(fresh, vec![]).await, "{v:?}");
             }
             assert_eq!(plans.taken() - before, 2, "kept at its second run");
             // (a value its column's type can't say is no kept plan's: 5,000,000,000 beside an INT, 2.5)
