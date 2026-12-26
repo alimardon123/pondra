@@ -165,7 +165,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    reading the commit stream catches up (a view that replays the WAL has it all). It asks its leader
    for 30 s (a new one answers once it has recovered, up to 20 s), a request waits 10 s, and then it
    is refused with 57P03 (`store::CATCHING_UP`: the clients ask again, or another node), never
-   answered from the older catalog. Nor may the two wait on each other: a new leader asks its
+   answered from the older catalog. It says so before its first door opens: a client waits at the door
+   while the node before it retires, and one was answered from the older catalog the moment after
+   (`resilience_check.py flight`, CI, 12-26). Nor may the two wait on each other: a new leader asks its
    members with the nodes' key (`users::node_key_made`, before `replica::recover`), and a lake's keys
    reach every node's view as soon as they are made (a checkpoint), or a follower restarted soon
    after the lake was made held the new leader's call 10 s, gave up catching up, and answered from

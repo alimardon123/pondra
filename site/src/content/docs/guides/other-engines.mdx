@@ -18,7 +18,14 @@ Publishing is per table, in `CREATE TABLE`. Pondra keeps the Delta log and the I
 current as the table changes.
 
 ```sql
-CREATE TABLE events (user VARCHAR, amount BIGINT, ts TIMESTAMP) WITH (publish = 'delta,iceberg');
+-- A table that publishes Delta and Iceberg
+CREATE TABLE events (
+  user   VARCHAR,
+  amount BIGINT,
+  ts     TIMESTAMP
+)
+WITH (publish = 'delta,iceberg');
+
 INSERT INTO events VALUES
   ('ann', 5, '2026-09-29 10:00:00'),
   ('bob', 7, '2026-09-29 10:01:00'),
@@ -58,24 +65,47 @@ These read `lake/data/events` directly:
   <TabItem label="DuckDB">
     ```python
     import duckdb
-    duckdb.sql("SELECT user, sum(amount) AS total FROM delta_scan('lake/data/events') GROUP BY user ORDER BY user").fetchall()
+
+    # Totals per user, read from the Delta files
+    duckdb.sql("""
+        SELECT user, sum(amount) AS total
+        FROM delta_scan('lake/data/events')
+        GROUP BY user
+        ORDER BY user
+    """).fetchall()
     ```
   </TabItem>
   <TabItem label="Polars">
     ```python
     import polars as pl
-    pl.scan_delta("lake/data/events").group_by("user").agg(pl.col("amount").sum()).sort("user").collect()
+
+    # Totals per user, from the Delta table
+    (
+        pl.scan_delta("lake/data/events")
+        .group_by("user")
+        .agg(pl.col("amount").sum())
+        .sort("user")
+        .collect()
+    )
     ```
   </TabItem>
   <TabItem label="delta-rs">
     ```python
     from deltalake import DeltaTable
+
+    # The same table as a pandas frame
     DeltaTable("lake/data/events").to_pandas()
     ```
   </TabItem>
   <TabItem label="Spark">
     ```python norun
-    spark.read.format("delta").load("s3://my-bucket/lake/data/events").groupBy("user").sum("amount").show()
+    # Totals per user, read from the bucket
+    (
+        spark.read.format("delta").load("s3://my-bucket/lake/data/events")
+        .groupBy("user")
+        .sum("amount")
+        .show()
+    )
     ```
   </TabItem>
 </Tabs>
@@ -93,23 +123,47 @@ of its own.
   <TabItem label="DuckDB">
     ```python
     import duckdb
+
+    # Connect DuckDB to the node as an Iceberg catalog
     con = duckdb.connect()
-    con.execute("ATTACH 'pondra' AS lake (TYPE iceberg, ENDPOINT 'http://localhost:8080', AUTHORIZATION_TYPE 'none')")
-    con.execute("SELECT user, sum(amount) AS total FROM lake.default.events GROUP BY user ORDER BY user").fetchall()
+    con.execute(
+        "ATTACH 'pondra' AS lake "
+        "(TYPE iceberg, ENDPOINT 'http://localhost:8080', AUTHORIZATION_TYPE 'none')"
+    )
+
+    # Totals per user
+    con.execute(
+        "SELECT user, sum(amount) AS total FROM lake.default.events "
+        "GROUP BY user ORDER BY user"
+    ).fetchall()
     ```
   </TabItem>
   <TabItem label="PyIceberg">
     ```python
     from pyiceberg.catalog import load_catalog
+
+    # The node's Iceberg REST catalog
     catalog = load_catalog("pondra", type="rest", uri="http://localhost:8080")
+
+    # The tables in the default schema
     print(catalog.list_tables("default"))
+
+    # Read the events table as a pandas frame
     catalog.load_table("default.events").scan().to_pandas()
     ```
   </TabItem>
   <TabItem label="Polars">
     ```python
     import polars as pl
-    pl.scan_iceberg("lake/data/events").group_by("user").agg(pl.col("amount").sum()).sort("user").collect()
+
+    # Totals per user, from the Iceberg table
+    (
+        pl.scan_iceberg("lake/data/events")
+        .group_by("user")
+        .agg(pl.col("amount").sum())
+        .sort("user")
+        .collect()
+    )
     ```
   </TabItem>
   <TabItem label="Spark">
@@ -128,8 +182,15 @@ You can also point a reader at the table's metadata file. Its number is in
 
 ```python
 import duckdb
+
+# The current metadata file, from the version hint
 version = open("lake/data/events/metadata/version-hint.text").read().strip()
-duckdb.sql(f"SELECT count(*) FROM iceberg_scan('lake/data/events/metadata/v{version}.metadata.json')").fetchall()
+
+# Rows in the current version of the table
+duckdb.sql(
+    f"SELECT count(*) "
+    f"FROM iceberg_scan('lake/data/events/metadata/v{version}.metadata.json')"
+).fetchall()
 ```
 
 With tokens on, give the catalog the read token: `load_catalog(…, token="…")` in PyIceberg, and
@@ -152,12 +213,17 @@ import datetime as dt
 import pyarrow as pa
 from pyiceberg.catalog import load_catalog
 
+# The node's Iceberg REST catalog
 catalog = load_catalog("pondra", type="rest", uri="http://localhost:8080")
+
+# One new row, with its time
 rows = pa.table({
     "user": ["cy"],
     "amount": pa.array([9], pa.int64()),
     "ts": pa.array([dt.datetime(2026, 9, 29, 11, 0)], pa.timestamp("us")),
 })
+
+# Append it to the table
 catalog.load_table("default.events").append(rows)
 ```
 
@@ -286,13 +352,30 @@ from pyiceberg.types import NestedField, LongType, StringType, TimestampType
 from pyiceberg.partitioning import PartitionSpec, PartitionField
 from pyiceberg.transforms import DayTransform
 
+# A table of clicks, partitioned by day
 clicks = catalog.create_table(
     "default.clicks",
-    schema=Schema(NestedField(1, "ts", TimestampType()), NestedField(2, "page", StringType()), NestedField(3, "ms", LongType())),
-    partition_spec=PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=DayTransform(), name="ts_day")),
+    schema=Schema(
+        NestedField(1, "ts", TimestampType()),
+        NestedField(2, "page", StringType()),
+        NestedField(3, "ms", LongType()),
+    ),
+    partition_spec=PartitionSpec(
+        PartitionField(
+            source_id=1,
+            field_id=1000,
+            transform=DayTransform(),
+            name="ts_day",
+        )
+    ),
 )
+
+# Two clicks, one per day
 clicks.append(pa.table({
-    "ts": pa.array([dt.datetime(2026, 9, 28, 9), dt.datetime(2026, 9, 29, 9)], pa.timestamp("us")),
+    "ts": pa.array(
+        [dt.datetime(2026, 9, 28, 9), dt.datetime(2026, 9, 29, 9)],
+        pa.timestamp("us"),
+    ),
     "page": ["/", "/docs"],
     "ms": pa.array([120, 80], pa.int64()),
 }))

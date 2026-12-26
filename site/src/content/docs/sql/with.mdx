@@ -1,0 +1,379 @@
+---
+title: WITH
+description: Give a query a name, read it like a table in the statement after it, and repeat or write inside it.
+setup: |
+  CREATE OR REPLACE TABLE orders (id BIGINT, user_id BIGINT, item VARCHAR, qty INT, amount DOUBLE);
+  INSERT INTO orders VALUES (1, 1, 'tea', 2, 7.0), (2, 1, 'cake', 1, 4.5), (3, 2, 'tea', 1, 3.5), (4, 3, 'coffee', 3, 9.0), (5, 2, 'cake', 2, NULL);
+  CREATE OR REPLACE TABLE archive (id BIGINT, user_id BIGINT, item VARCHAR, qty INT, amount DOUBLE);
+  CREATE OR REPLACE TABLE staff (id BIGINT, name VARCHAR, boss_id BIGINT);
+  INSERT INTO staff VALUES (1, 'ann', NULL), (2, 'bob', 1), (3, 'cy', 1), (4, 'dee', 2), (5, 'eli', 4)
+after:
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+`WITH` gives a query a name. The statement after it reads that name as if it were a table, so a long query
+can be split into named steps that each read on their own. Use it when a query needs an intermediate result.
+
+Spend per user, biggest first, from a named query:
+
+<Ways
+  sql={`-- Spend per user, biggest first
+    WITH spend AS (
+      SELECT user_id, sum(amount) AS total
+      FROM orders
+      GROUP BY user_id
+    )
+    SELECT user_id, total
+    FROM spend
+    ORDER BY total DESC;`}
+/>
+
+```text
++---------+-------+
+| user_id | total |
++---------+-------+
+| 1       | 11.5  |
+| 3       | 9.0   |
+| 2       | 3.5   |
++---------+-------+
+```
+
+The examples start from two tables. `orders` holds one row for each item bought, and `staff` holds who reports
+to whom, with `boss_id` empty for the top of the chart. The examples that write also use an empty `archive`
+table, which has the same columns as `orders`:
+
+```sql
+-- The orders, in id order
+SELECT * FROM orders ORDER BY id;
+
+-- The staff, in id order
+SELECT * FROM staff ORDER BY id;
+```
+
+```text
++----+---------+--------+-----+--------+
+| id | user_id | item   | qty | amount |
++----+---------+--------+-----+--------+
+| 1  | 1       | tea    | 2   | 7.0    |
+| 2  | 1       | cake   | 1   | 4.5    |
+| 3  | 2       | tea    | 1   | 3.5    |
+| 4  | 3       | coffee | 3   | 9.0    |
+| 5  | 2       | cake   | 2   |        |
++----+---------+--------+-----+--------+
++----+------+---------+
+| id | name | boss_id |
++----+------+---------+
+| 1  | ann  |         |
+| 2  | bob  | 1       |
+| 3  | cy   | 1       |
+| 4  | dee  | 2       |
+| 5  | eli  | 4       |
++----+------+---------+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+-- Each name, with the query it stands for
+WITH name [(column, …)] AS (query)
+  [, name [(column, …)] AS (query) …]
+SELECT columns
+FROM name;
+
+-- A query that repeats: the first part starts it, the second reads the last pass
+WITH RECURSIVE name AS (
+  start_query
+  UNION [ALL]
+  step_query_that_reads_name
+)
+SELECT columns
+FROM name;
+```
+
+The statement after the `WITH` can be a `SELECT`, `INSERT`, `UPDATE`, `DELETE` or `MERGE`.
+
+| Option | What it does |
+|---|---|
+| [One name](#one-name) | Gives one query a name, and reads it like a table. |
+| [Several names](#several-names) | Gives more names, separated by commas, and each can read the ones before it. |
+| [Name the columns](#name-the-columns) | Gives the columns of a name new names, in order. |
+| [WITH RECURSIVE](#with-recursive) | Repeats a query, each pass reading the rows of the last, and stops when a pass adds nothing. |
+| [A write in WITH](#a-write-in-with) | Runs an `INSERT`, `UPDATE` or `DELETE` inside the statement, and reads its `RETURNING` rows by name. |
+
+## Name queries
+
+### One name
+
+Gives one query a name, and the statement reads that name like a table.
+
+**When to use it:** a query is long, or is read more than once, and its name says what it is.
+
+<Ways
+  sql={`-- Spend per user, biggest first
+    WITH spend AS (
+      SELECT user_id, sum(amount) AS total
+      FROM orders
+      GROUP BY user_id
+    )
+    SELECT user_id, total
+    FROM spend
+    ORDER BY total DESC;`}
+/>
+
+```text
++---------+-------+
+| user_id | total |
++---------+-------+
+| 1       | 11.5  |
+| 3       | 9.0   |
+| 2       | 3.5   |
++---------+-------+
+```
+
+### Several names
+
+Lists more names, separated by commas. Each query can read the names defined before it, so each step builds on
+the one above.
+
+**When to use it:** a result needs two or three steps, and each step has a name you can read.
+
+<Ways
+  sql={`-- Items that earned more than 5, from two named steps
+    WITH per_item AS (
+      SELECT item, sum(amount) AS total
+      FROM orders
+      GROUP BY item
+    ),
+    big AS (
+      SELECT item, total
+      FROM per_item
+      WHERE total > 5
+    )
+    SELECT item, total
+    FROM big
+    ORDER BY total DESC;`}
+/>
+
+```text
++--------+-------+
+| item   | total |
++--------+-------+
+| tea    | 10.5  |
+| coffee | 9.0   |
++--------+-------+
+```
+
+### Name the columns
+
+Gives the columns of a name new names, in the order they come. Without a list, the query's own names are used.
+
+**When to use it:** the query's column names are not the ones the rest of the statement needs.
+
+<Ways
+  sql={`-- Spend per customer, with the columns named here
+    WITH spend(customer, total) AS (
+      SELECT user_id, sum(amount)
+      FROM orders
+      GROUP BY user_id
+    )
+    SELECT customer, total
+    FROM spend
+    ORDER BY customer;`}
+/>
+
+```text
++----------+-------+
+| customer | total |
++----------+-------+
+| 1        | 11.5  |
+| 2        | 3.5   |
+| 3        | 9.0   |
++----------+-------+
+```
+
+## Repeat a query
+
+### WITH RECURSIVE
+
+Repeats a query. The first part gives the first rows, and each pass after it reads the rows the pass before
+added. It stops when a pass adds nothing.
+
+**When to use it:** the rows form a chain or a tree, such as who reports to whom, and you want each one's level.
+
+<Ways
+  sql={`-- Each person with their level under the top of the chart
+    WITH RECURSIVE levels AS (
+      SELECT id, name, 0 AS depth
+      FROM staff
+      WHERE boss_id IS NULL
+      UNION ALL
+      SELECT s.id, s.name, l.depth + 1
+      FROM staff s
+      JOIN levels l ON s.boss_id = l.id
+    )
+    SELECT name, depth
+    FROM levels
+    ORDER BY depth, name;`}
+/>
+
+```text
++------+-------+
+| name | depth |
++------+-------+
+| ann  | 0     |
+| bob  | 1     |
+| cy   | 1     |
+| dee  | 2     |
+| eli  | 3     |
++------+-------+
+```
+
+## Write inside a query
+
+### A write in WITH
+
+A `WITH` can hold an `INSERT`, an `UPDATE` or a `DELETE`. Each write runs once, in the order the `WITH` lists
+them, and a later part reads the rows the write returns with `RETURNING` by its name. The statement is one
+commit, and every part sees the data as it was before the statement. The full rules are in
+[Writes in a WITH](/pondra/sql/statements/#writes-in-a-with).
+
+**When to use it:** move rows from one table to another in one step, so a row is never in both or neither.
+
+The rows below are what `archive` holds after the statement, as `SELECT id, item FROM archive ORDER BY id`
+reads them:
+
+<Ways
+  sql={`-- Move the orders of one unit to the archive
+    WITH moved AS (
+      DELETE FROM orders
+      WHERE qty = 1
+      RETURNING *
+    )
+    INSERT INTO archive
+    SELECT * FROM moved;`}
+  after={`SELECT id, item FROM archive ORDER BY id`}
+  python={`# Move the orders of one unit to the archive
+    db.run("""
+      WITH moved AS (
+        DELETE FROM orders
+        WHERE qty = 1
+        RETURNING *
+      )
+      INSERT INTO archive
+      SELECT * FROM moved
+    """)`}
+  pyspark={`# Move the orders of one unit to the archive
+    spark.con.run("""
+      WITH moved AS (
+        DELETE FROM orders
+        WHERE qty = 1
+        RETURNING *
+      )
+      INSERT INTO archive
+      SELECT * FROM moved
+    """)`}
+  javascript={`// Move the orders of one unit to the archive
+    await db.sql(
+      "WITH moved AS (DELETE FROM orders WHERE qty = 1 RETURNING *) " +
+        "INSERT INTO archive SELECT * FROM moved;",
+    );`}
+/>
+
+```text
++----+------+
+| id | item |
++----+------+
+| 2  | cake |
+| 3  | tea  |
++----+------+
+```
+
+## Whole jobs
+
+Several clauses together. Each job is one statement, with its rows under it.
+
+### Customers who spend more than the average
+
+Two named steps: the spend per customer, and its average. The last step keeps the customers above it.
+
+```sql
+-- Customers who spend more than the average customer
+WITH spend AS (
+  SELECT user_id, sum(amount) AS total
+  FROM orders
+  GROUP BY user_id
+),
+average AS (
+  SELECT avg(total) AS mean
+  FROM spend
+)
+SELECT s.user_id, s.total
+FROM spend s
+CROSS JOIN average a
+WHERE s.total > a.mean
+ORDER BY s.user_id;
+```
+
+```text
++---------+-------+
+| user_id | total |
++---------+-------+
+| 1       | 11.5  |
+| 3       | 9.0   |
++---------+-------+
+```
+
+### Everyone under one manager, at any depth
+
+A recursive query that starts at one person and follows the chart down.
+
+```sql
+-- Everyone who reports to bob, directly or not
+WITH RECURSIVE team AS (
+  SELECT id, name
+  FROM staff
+  WHERE name = 'bob'
+  UNION ALL
+  SELECT s.id, s.name
+  FROM staff s
+  JOIN team t ON s.boss_id = t.id
+)
+SELECT name
+FROM team
+ORDER BY name;
+```
+
+```text
++------+
+| name |
++------+
+| bob  |
+| dee  |
+| eli  |
++------+
+```
+
+## Good to know
+
+- A name lasts for one statement. For a query that other statements read, make a [view](/pondra/sql/statements/#views).
+- A query can read only the names defined before it. In `WITH a AS (SELECT * FROM b), b AS (…)`, the `b` is not
+  found, because `b` comes after `a`.
+- A name takes the place of a table or view with the same name, inside its own statement. `WITH staff AS (…)`
+  reads the query, not the table.
+- A recursive step that always adds rows never stops. Give it a condition, such as `WHERE n < 5`, so a pass
+  eventually adds none.
+- `UNION` in a recursive query stops a pass that adds no new row, so a cycle of rows ends. `UNION ALL` stops
+  only when a pass adds no row at all.
+- A write in a `WITH` can't be read by another part of the same statement, and `MERGE` can't be a name. Write
+  the `MERGE` as the statement itself, and read the table in a statement after the write.
+
+## Related
+
+- [SELECT](/pondra/sql/select/): the statement a `WITH` names its queries in, and the clauses it takes.
+- [JOIN](/pondra/sql/join/): read a named query in a join, as a table.
+- [Views](/pondra/sql/statements/#views): a name that stays after its statement is done.
+- [Frames](/pondra/reference/frames/): a Python frame is a `WITH` too, one name for each step, and `frame.sql` shows it.

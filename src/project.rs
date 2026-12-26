@@ -49,7 +49,7 @@ pub enum Command {
     Branch {
         /// Its name: a Git branch and a database of the same name.
         name: Option<String>,
-        /// The database it starts as (default: [env.dev]'s clone, else prod).
+        /// The database it starts as (default: [branch]'s clone, else prod).
         #[arg(long)]
         from: Option<String>,
         /// Drop its database, and its Git branch when git lets it go.
