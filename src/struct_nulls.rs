@@ -110,7 +110,8 @@ fn opened(t: &DataType) -> DataType {
 }
 
 /// `e` with the call over the value its arm reads, where its struct hides one (bottom-up, so a get_field's base is done).
-fn fix(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+/// `done`: the values an earlier run put under a call.
+fn fix(e: Expr, schema: &DFSchema, done: &[Expr]) -> Result<Transformed<Expr>> {
     Ok(match e {
         Expr::ScalarFunction(mut f) if f.func.name() == "get_field" => {
             let hidden = f.args.split_first().is_some_and(|(base, path)| {
@@ -130,9 +131,7 @@ fn fix(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         Expr::TryCast(c) if struct_type(c.field.data_type()) && wanted(&c.expr, schema) => {
             Transformed::yes(Expr::TryCast(TryCast::new_from_field(Box::new(call(*c.expr)), c.field)))
         }
-        // (a second run finds the call it made: one is enough)
-        Expr::ScalarFunction(mut f) if f.func.name() == "pondra_nulls_pushed" && f.args.first().is_some_and(|a| matches!(a, Expr::ScalarFunction(g) if g.func.name() == "pondra_nulls_pushed")) => Transformed::yes(f.args.remove(0)),
-        e if made(&e).is_some_and(|v| typed(v, schema).is_some_and(|(t, _)| struct_type(&t))) => Transformed::yes(call(e)),
+        e if !done.contains(&e) && made(&e).is_some_and(|v| typed(v, schema).is_some_and(|(t, _)| struct_type(&t))) => Transformed::yes(call(e)),
         e => Transformed::no(e),
     })
 }
@@ -163,7 +162,14 @@ fn nothing(e: &Expr) -> bool {
 /// `e`'s own expressions, each fixed (`fix`), its names kept.
 fn exprs_fixed(p: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     let schema = datafusion::logical_expr::utils::merge_schema(&p.inputs()); // (each column's type, from the inputs)
-    crate::optimize::named_exprs(p, &mut |e| crate::optimize::expr_up(e, &mut |e| fix(e, &schema)))
+    let mut done = vec![];
+    crate::optimize::any_expr(&p, &mut |e| {
+        if let Expr::ScalarFunction(f) = e {
+            done.extend(f.args.iter().filter(|a| f.func.name() == "pondra_nulls_pushed" && made(a).is_some()).cloned());
+        }
+        false
+    });
+    crate::optimize::named_exprs(p, &mut |e| crate::optimize::expr_up(e, &mut |e| fix(e, &schema, &done)))
 }
 
 /// An Unnest whose input has a NULL-able struct column it reads, with a field that can't be NULL, over a Projection that
@@ -420,7 +426,7 @@ mod tests {
     #[tokio::test]
     async fn a_second_run_changes_nothing() {
         let ctx = ctx(false);
-        for sql in ["SELECT s['lat'] FROM t", "SELECT unnest(s) FROM t", "SELECT max(x) FROM (SELECT unnest(CASE WHEN id > 0 THEN s END) FROM t) AS u(x, y)"] {
+        for sql in ["SELECT s['lat'] FROM t", "SELECT unnest(s) FROM t", "SELECT max(x) FROM (SELECT unnest(CASE WHEN id > 0 THEN s END) FROM t) AS u(x, y)", "SELECT (CASE WHEN id > 0 THEN CASE id WHEN 2 THEN c END END)['a'] FROM t2"] {
             let plan = analyzed(&ctx, sql).await;
             let state = ctx.state();
             assert!(!StructNulls.analyze_told(plan, state.config_options()).unwrap().transformed, "{sql}");
