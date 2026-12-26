@@ -10214,7 +10214,7 @@ mod tests {
             let old_job = crate::views::job_id("v", &old).to_string();
             let staged = app.lake.cat.get::<crate::views::View>(&crate::views::view_key("v_next")).await.unwrap().unwrap();
             let staged_job = crate::views::job_id("v_next", &staged).to_string();
-            let answer = crate::ddl::swap_in(&app.lake, "v", "v_next").await.unwrap();
+            let answer = crate::ddl::swap_in(&app.lake, &[("v", "v_next")]).await.unwrap();
             assert_eq!(answer["view"], "v");
             assert!(answer.get("renamed").is_none(), "{answer}");
             assert_eq!(run_sql(&app, &node, "SELECT g, top FROM v ORDER BY g").await.unwrap(), "a 20\nb 5", "v answers the staged query");
