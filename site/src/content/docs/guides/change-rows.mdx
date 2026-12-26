@@ -805,11 +805,12 @@ taken = second.sql("""
         SELECT id FROM jobs WHERE state = 'new'
         ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED
     )
-    UPDATE jobs SET state = 'running' FROM next WHERE jobs.id = next.id RETURNING jobs.id
+    UPDATE jobs SET state = 'running' FROM next
+    WHERE jobs.id = next.id RETURNING jobs.id
 """)
 print("second:", sorted(row["id"] for row in taken.rows()))
 
-# The first is done with its jobs. Had it failed, its ROLLBACK would have given them back
+# The first is done with its jobs. Had it failed, its ROLLBACK would give them back
 first.sql("DELETE FROM jobs WHERE id IN (1, 2)")
 first.sql("COMMIT")
 print(db.sql("SELECT id, state FROM jobs ORDER BY id").rows())
