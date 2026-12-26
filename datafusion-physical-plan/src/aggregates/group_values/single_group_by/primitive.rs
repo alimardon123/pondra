@@ -16,7 +16,7 @@
 // under the License.
 // Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
-use crate::aggregates::group_values::GroupValues;
+use crate::aggregates::group_values::{GroupValues, hash_half, spread};
 use arrow::array::types::{IntervalDayTime, IntervalMonthDayNano};
 use arrow::array::{
     ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, NullBufferBuilder, PrimitiveArray,
@@ -98,7 +98,7 @@ macro_rules! hash_float {
 hash_float!(f16, f32, f64);
 
 /// A value in two parts, so that a table can keep a small one, and leave the other out while it is the same for every value.
-trait Halves: Copy {
+pub trait Halves: Copy {
     /// Four of the value's bytes, those that differ the most between the values of a column.
     fn half(self) -> u32;
 
@@ -148,12 +148,12 @@ halves!(f64: |v| (v.to_bits() >> 32) as u32, |v, half| {
 pub struct GroupValuesPrimitive<T: ArrowPrimitiveType> {
     /// The data type of the output array
     data_type: DataType,
-    /// Each value's group, by the hash of the value: the value's [`Halves::half`], then the group's index.
-    ///
-    /// An entry is 8 bytes, and holds no hash: a table that grows makes each again from the value.
+    /// Each value's group, by its hash's half: an entry is half of the value while `rest` tells the other, else the half of
+    /// its hash, then the group's index.
     map: HashTable<(u32, u32)>,
-    /// A value whose rest is that of every value in `map`, while they all have the same. An equal half is then an equal
-    /// value, and `values`, which a look reads at a place far from its last one's, stays unread.
+    /// A value whose other bytes than its [`Halves::half`] are those of every value in `map`, while they are all the same.
+    /// An equal half is then an equal value, and `values`, which a look reads at a place far from its last one's, stays
+    /// unread.
     rest: Option<T::Native>,
     /// The group index of the null value if any
     null_group: Option<usize>,
@@ -188,23 +188,32 @@ where
         // so the bit-equal `is_eq` matches and the stored value is
         // the canonical representative.
         let key = key.canonicalize();
-        let (half, values, state) = (key.half(), &self.values, &self.random_state);
-        let (rest, first) = (self.rest, self.map.is_empty());
-        let same_rest = rest.is_some_and(|rest| rest.with_half(half).is_eq(key));
-        let entry = self.map.entry(
-            key.hash(state),
-            |&(other, group)| {
-                // SAFETY: a group in the map has its value in `values`
-                half == other
-                    && (same_rest
-                        || unsafe { values.get_unchecked(group as usize) }.is_eq(key))
-            },
-            // (from the entry alone where that is all there is to the value: the map grows from one end to the other)
-            |&(other, group)| {
-                rest.map_or_else(|| values[group as usize], |rest| rest.with_half(other))
-                    .hash(state)
-            },
-        );
+        let hash = hash_half(key.hash(&self.random_state));
+        if self.map.is_empty() {
+            self.rest = Some(key);
+        } else if self
+            .rest
+            .is_some_and(|rest| !rest.with_half(key.half()).is_eq(key))
+        {
+            self.hold_hashes();
+        }
+        let (rest, values, state) = (self.rest, &self.values, &self.random_state);
+        let told = if rest.is_some() { key.half() } else { hash };
+        let entry =
+            self.map.entry(
+                spread(hash),
+                |&(other, group)| {
+                    // SAFETY: a group in the map has its value in `values`
+                    told == other
+                        && (rest.is_some()
+                            || unsafe { values.get_unchecked(group as usize) }.is_eq(key))
+                },
+                |&(other, _)| {
+                    spread(rest.map_or(other, |rest| {
+                        hash_half(rest.with_half(other).hash(state))
+                    }))
+                },
+            );
         match entry {
             hashbrown::hash_table::Entry::Occupied(entry) => Ok(entry.get().1 as usize),
             hashbrown::hash_table::Entry::Vacant(entry) => {
@@ -215,14 +224,19 @@ where
                         u32::MAX
                     )
                 })?;
-                entry.insert((half, index));
-                if first {
-                    self.rest = Some(key);
-                } else if !same_rest {
-                    self.rest = None;
-                }
+                entry.insert((told, index));
                 self.values.push(key);
                 Ok(group)
+            }
+        }
+    }
+
+    /// The first value whose other bytes differ: the entries hold the halves of their hashes from here on.
+    #[cold]
+    fn hold_hashes(&mut self) {
+        if let Some(rest) = self.rest.take() {
+            for (told, _) in self.map.iter_mut() {
+                *told = hash_half(rest.with_half(*told).hash(&self.random_state));
             }
         }
     }
@@ -415,5 +429,35 @@ mod tests {
             check::<Int32Type>(&(0..5000).map(of).collect::<Vec<_>>())?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_value_is_its_half_and_the_other_bytes() {
+        fn check<T: Halves + ArrowNativeTypeOp>(value: T, other: T) {
+            assert!(!value.is_eq(other), "{value:?}");
+            assert!(value.with_half(value.half()).is_eq(value), "{value:?}");
+            // Its half in a value that differs there alone makes it again
+            let same_rest = value.with_half(other.half());
+            assert!(same_rest.with_half(value.half()).is_eq(value), "{value:?}");
+            assert_eq!(same_rest.half(), other.half(), "{value:?}");
+        }
+        check(-3i8, 5);
+        check(-300i16, 5);
+        check(-70_000i32, 5);
+        check(200u8, 5);
+        check(60_000u16, 5);
+        check(u32::MAX, 5);
+        check(i64::MIN + 77, -1);
+        check(u64::MAX - 77, 1 << 40);
+        check(-(1i128 << 90) - 77, 5);
+        check(i256::from_parts(u128::MAX - 77, -9), i256::from_i128(5));
+        check(IntervalDayTime::new(-4, -77), IntervalDayTime::new(9, 5));
+        check(
+            IntervalMonthDayNano::new(-4, 8, i64::MIN + 77),
+            IntervalMonthDayNano::new(1, 2, 5),
+        );
+        check(f16::from_f32(-1.5), f16::from_f32(3.25));
+        check(-1.7f32, 3.25);
+        check(-1.7f64, 1e300);
     }
 }
