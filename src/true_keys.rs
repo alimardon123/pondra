@@ -187,7 +187,7 @@ impl Keyed {
         // (`SELECT *`, `t.*`, `a, *`: not a product, nor `count(*)`)
         let all = |w: &[&Token]| matches!(w, [Token::Period | Token::Comma, Token::Mul]) || matches!(w, [Token::Word(k), Token::Mul] if k.keyword == Keyword::SELECT);
         let words = tokens.iter().filter_map(|t| match t {
-            Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_lowercase()),
+            Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_ascii_lowercase()),
             Token::Word(w) => Some(w.value.clone()),
             _ => None,
         });

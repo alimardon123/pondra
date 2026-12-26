@@ -16,8 +16,8 @@
     catalog prefix of its own, `schema.name`; (3) the same verbs, `SHOW CREATE` running again after
     a drop, any other verb refused by name with Postgres's code; (4) its privileges asked by the one
     check, its secret parts never shown; (5) its life cycle declared in its entry (rename, drop,
-    `UNDROP`, clone and `REFRESH`, deploy); (6) SQL at every door, a client verb only where SQL
-    can't, `register.objectKind`, a row in the doors matrix; (7) written by the leader, free when
+    `UNDROP`, clone and `REFRESH`, deploy); (6) SQL at every door, and a method in Python and
+    JavaScript or a written reason for none (ADR-154), `register.objectKind`, a row in the doors matrix; (7) written by the leader, free when
     unused, no service, within the bucket's limits; (8) a catalog shape older releases would misread
     waits for the format; (9) `harness.py registry` walks it; (10) a reference page.
   - Other products' words go only in `also`; Pondra's own table functions are `pondra.*`, scalar

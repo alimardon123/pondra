@@ -1144,7 +1144,7 @@ def project_check(bin, work, port, checks):
     state("approval on")
     run_rel("apply", "test")
     on = run_rel("apply", "prod")
-    state("wants approval")
+    state("wants approval", ("objects/r/v.sql", "CREATE VIEW r.v AS SELECT a FROM r.t;\n"))  # (a plan with nothing to change needs no approval)
     untested = run_rel("apply", "prod")
     none_kept = rows("rel_prod", "SELECT count(*) FROM pondra.plans WHERE approved_by IS NULL")
     run_rel("apply", "test")

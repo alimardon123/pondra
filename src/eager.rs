@@ -37,10 +37,10 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{Column, DFSchema, ExprSchema, NullEquality, Result, ScalarValue};
 use datafusion::functions::core::expr_fn::coalesce;
-use datafusion::functions_aggregate::expr_fn::{count, max, min, sum};
+use datafusion::functions_aggregate::expr_fn::{count, sum};
 use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::utils::conjunction;
-use datafusion::logical_expr::{cast, lit, Aggregate, Expr, ExprSchemable, Filter, Join, JoinConstraint, JoinType, LogicalPlan, Projection};
+use datafusion::logical_expr::{cast, lit, Aggregate, AggregateUDF, Expr, ExprSchemable, Filter, Join, JoinConstraint, JoinType, LogicalPlan, Projection};
 use datafusion::optimizer::{optimizer::ApplyOrder, OptimizerConfig, OptimizerRule};
 use std::sync::Arc;
 
@@ -74,15 +74,14 @@ impl OptimizerRule for Eager {
 enum Part {
     Sum(Expr),
     Count(Expr),
-    Min(Expr),
-    Max(Expr),
+    Best(Arc<AggregateUDF>, Expr), // (min or max: the query's own, both times. DataFusion's says anything of a float's NaN)
     Avg(Expr), // (of an integer of 32 bits or fewer)
 }
 
 impl Part {
     fn arg(&self) -> &Expr {
         match self {
-            Part::Sum(e) | Part::Count(e) | Part::Min(e) | Part::Max(e) | Part::Avg(e) => e,
+            Part::Sum(e) | Part::Count(e) | Part::Best(_, e) | Part::Avg(e) => e,
         }
     }
 }
@@ -106,8 +105,7 @@ fn part(e: &Expr, schema: &DFSchema) -> Result<Option<Part>> {
     Ok(match func.name() {
         "sum" if exact => Some(Part::Sum(arg)),
         "count" => Some(Part::Count(arg)),
-        "min" => Some(Part::Min(arg)),
-        "max" => Some(Part::Max(arg)),
+        "min" | "max" => Some(Part::Best(func.clone(), arg)),
         "avg" if whole => Some(Part::Avg(arg)),
         _ => None,
     })
@@ -204,20 +202,22 @@ fn eager(a: &Aggregate) -> Result<Option<LogicalPlan>> {
     let total = a.schema.fields().len();
     for (i, p) in parts.iter().enumerate() {
         let want = a.schema.field(total - parts.len() + i).data_type().clone();
-        let mut take = |first: Expr, second: fn(Expr) -> Expr| {
+        let mut take = |first: Expr, second: &dyn Fn(Expr) -> Expr| {
             let n = firsts.len();
             firsts.push(first.alias(format!("{FIRST}{n}")));
             seconds.push(second(Expr::Column(Column::from_name(format!("{FIRST}{n}")))).alias(format!("{SECOND}{n}")));
             Expr::Column(Column::from_name(format!("{SECOND}{n}")))
         };
         answers.push(match p {
-            Part::Sum(x) => cast(take(sum(x.clone()), sum), want),
-            Part::Count(x) => cast(coalesce(vec![take(count(x.clone()), sum), lit(ScalarValue::Int64(Some(0)))]), want),
-            Part::Min(x) => cast(take(min(x.clone()), min), want),
-            Part::Max(x) => cast(take(max(x.clone()), max), want),
+            Part::Sum(x) => cast(take(sum(x.clone()), &sum), want),
+            Part::Count(x) => cast(coalesce(vec![take(count(x.clone()), &sum), lit(ScalarValue::Int64(Some(0)))]), want),
+            Part::Best(best, x) => {
+                let best = |x: Expr| best.call(vec![x]);
+                cast(take(best(x.clone()), &best), want)
+            }
             Part::Avg(x) => {
                 let whole = cast(x.clone(), DataType::Int64); // (as the query's sum of it is typed: whole sums, exact in any order)
-                let (total, n) = (take(sum(whole), sum), take(count(x.clone()), sum));
+                let (total, n) = (take(sum(whole), &sum), take(count(x.clone()), &sum));
                 cast(crate::avg::avg_of(total, n), want)
             }
         });
@@ -305,7 +305,8 @@ mod tests {
         let ctx = SessionContext::new_with_state(SessionStateBuilder::new_from_existing(ctx.state()).with_optimizer_rules(rules).build());
         for sql in [
             "CREATE TABLE sales AS SELECT v % 1000 AS item, v % 7 AS day, CAST(v % 13 AS INT) AS qty, CAST(v AS DECIMAL(12, 2)) / 100 AS price, \
-             CASE WHEN v % 11 = 0 THEN NULL ELSE v % 5 END AS maybe FROM generate_series(1, 50000) AS t(v)",
+             CASE WHEN v % 11 = 0 THEN NULL ELSE v % 5 END AS maybe, CASE WHEN v % 37 = 0 THEN CAST('NaN' AS REAL) ELSE CAST(v % 19 AS REAL) END AS real \
+             FROM generate_series(1, 50000) AS t(v)",
             "CREATE TABLE item AS SELECT v AS id, 'brand ' || (v % 17) AS brand, 'class ' || (v % 5) AS class FROM generate_series(0, 999) AS t(v)",
             "CREATE TABLE day AS SELECT v AS id, 2000 + v % 3 AS year FROM generate_series(0, 6) AS t(v)",
         ] {
@@ -323,14 +324,14 @@ mod tests {
 
     /// Grouped by a dimension's text columns, the sales are grouped by their item and year first, and every aggregate
     /// answers as it did: sums of decimals and integers, counts of rows and of values, least, greatest and averages,
-    /// under a ROLLUP as under a plain GROUP BY.
+    /// under a ROLLUP as under a plain GROUP BY. A NaN is a float's greatest value and never its least, as Postgres has it.
     #[tokio::test]
     async fn sales_are_grouped_by_their_keys_first() -> Result<()> {
         let (with, without) = (session(true).await?, session(false).await?);
         for grouping in ["brand, class, year", "ROLLUP (brand, class, year)"] {
             let sql = format!(
                 "SELECT brand, class, year, sum(price) AS p, sum(qty) AS q, count(*) AS n, count(maybe) AS m, min(price) AS lo, \
-                 max(qty) AS hi, avg(qty) AS a FROM sales, item, day WHERE sales.item = item.id AND sales.day = day.id \
+                 max(qty) AS hi, avg(qty) AS a, min(real) AS least, max(real) AS most FROM sales, item, day WHERE sales.item = item.id AND sales.day = day.id \
                  GROUP BY {grouping} ORDER BY brand, class, year"
             );
             let (got, plan) = answer(&with, &sql).await?;
@@ -338,6 +339,7 @@ mod tests {
             let (want, plan) = answer(&without, &sql).await?;
             assert!(!plan.contains("__eager"), "{plan}");
             assert_eq!(got, want, "{grouping}");
+            assert_eq!((got.matches(" 0.0 ").count(), got.matches(" NaN ").count()), (got.lines().count() - 4, got.lines().count() - 4), "{got}");
         }
         Ok(())
     }

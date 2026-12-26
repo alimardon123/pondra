@@ -881,7 +881,15 @@ pub enum Alter {
     /// again where a row came since (`rules_proved`). `at` is serialized with a default, as an older leader never reads it.
     NotNull { column: String, #[serde(default)] at: u64 },
     /// `ADD CHECK name (condition)`, kept as `NotNull`
-    Check { name: String, condition: String, #[serde(default)] at: u64 },
+    Check {
+        name: String,
+        condition: String,
+        #[serde(default)]
+        at: u64,
+        /// `ADD CHECK … NOT VALID` (`constraints::unproven_added`): the id its mark is put with, and its rows are not looked at (`rule`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unproven: Option<String>,
+    },
     /// `ADD UNIQUE` enforced, its columns by SQL's names, kept as `NotNull`
     Unique { rule: Constraint, #[serde(default)] at: u64 },
     /// `DROP CONSTRAINT` of a CHECK or an enforced UNIQUE, by its name (`constraints::unruled`)
@@ -923,8 +931,11 @@ impl Alter {
                 crate::constraints::ruled(name, m, &crate::constraints::Rule::NotNull(column.clone()))?;
                 return Ok(Some(Default::default()));
             }
-            Alter::Check { name: check, condition, .. } => {
-                crate::constraints::ruled(name, m, &crate::constraints::Rule::Check(check.clone(), condition.clone()))?;
+            Alter::Check { name: check, condition, unproven, .. } => {
+                match unproven {
+                    Some(id) => crate::constraints::unproven_added(name, m, check, condition, id.clone())?,
+                    None => crate::constraints::ruled(name, m, &crate::constraints::Rule::Check(check.clone(), condition.clone()))?,
+                }
                 return Ok(Some(Default::default()));
             }
             Alter::Unique { rule, .. } => {
@@ -1001,7 +1012,8 @@ impl Alter {
         use crate::constraints::Rule;
         match self {
             Alter::NotNull { column, at } => Some((Rule::NotNull(column.clone()), *at)),
-            Alter::Check { name, condition, at } => Some((Rule::Check(name.clone(), condition.clone()), *at)),
+            // (a NOT VALID CHECK's rows are looked at by VALIDATE alone, so COMMIT doesn't look at them: no rule here)
+            Alter::Check { name, condition, at, unproven: None, .. } => Some((Rule::Check(name.clone(), condition.clone()), *at)),
             Alter::Unique { rule, at } => Some((Rule::Key(rule.clone()), *at)),
             _ => None,
         }
@@ -1033,7 +1045,13 @@ impl Alter {
             // (one whose rows are the transaction's own: the table it made has none in the lake)
             Alter::Fill(f) => crate::write::ddl_now(app, column(&f.column, Change::Fill(Box::new(crate::ddl::Filled { read: None, ..f.clone() })))).await,
             Alter::NotNull { column: c, .. } => crate::write::ddl_now(app, column(c, Change::NotNull(true))).await,
-            Alter::Check { name: n, condition, .. } => crate::write::ddl_now(app, Ddl::Constraint { table: name.to_string(), change: crate::constraints::Change::AddCheck(n.clone(), condition.clone()) }).await,
+            Alter::Check { name: n, condition, unproven, .. } => {
+                let change = match unproven {
+                    Some(_) => crate::constraints::Change::AddUnproven(n.clone(), condition.clone()),
+                    None => crate::constraints::Change::AddCheck(n.clone(), condition.clone()),
+                };
+                crate::write::ddl_now(app, Ddl::Constraint { table: name.to_string(), change }).await
+            }
             Alter::Unique { rule, .. } => crate::write::ddl_now(app, Ddl::Constraint { table: name.to_string(), change: crate::constraints::Change::Add(rule.clone(), false) }).await,
             Alter::Unrule { name: key } => crate::write::ddl_now(app, Ddl::Constraint { table: name.to_string(), change: crate::constraints::Change::Drop { name: key.clone(), if_exists: true } }).await,
         }
@@ -2256,9 +2274,9 @@ async fn filled_kept(app: &crate::app::App, table: &str, f: crate::ddl::Filled, 
 /// (`key_added`): the rows the transaction's statements read must hold it now, and COMMIT looks again where a row came since
 /// (`rules_proved`). None: at once, as before (another kind of constraint, a view's table, one a RENAME that runs at once renamed).
 async fn rule_added(app: &crate::app::App, table: &str, change: &crate::constraints::Change) -> Result<Option<Value>> {
-    use crate::constraints::{ruled, taken, Change};
+    use crate::constraints::{ruled, taken, Change, Rule};
     let lake = &app.lake;
-    if !matches!(change, Change::AddCheck(..)) && !matches!(change, Change::Add(c, _) if c.is_checked_unique()) && !matches!(change, Change::AddRule(e) if e.on == crate::rules::OnViolation::Fail) {
+    if !matches!(change, Change::AddCheck(..) | Change::AddUnproven(..)) && !matches!(change, Change::Add(c, _) if c.is_checked_unique()) && !matches!(change, Change::AddRule(e) if e.on == crate::rules::OnViolation::Fail) {
         return Ok(None);
     }
     let (other, name) = crate::ddl::resolve(lake, table).await?;
@@ -2271,17 +2289,31 @@ async fn rule_added(app: &crate::app::App, table: &str, change: &crate::constrai
         return Ok(None); // (one another format keeps runs at once, and is refused there)
     }
     let at = snapshot().context(NO_SESSION)?;
-    let alter = match change {
+    // (a nameless CHECK, a NOT VALID one too, is named as the leader names it: `constraints::named_check`)
+    let change = crate::constraints::named_check(&name, &base, change.clone());
+    let alter = match &change {
         Change::Add(c, true) if taken(&name, &base, &c.name) => return Ok(Some(crate::constraints::there_already(&name, &c.name))),
         Change::Add(c, _) => Alter::Unique { rule: c.clone(), at },
-        Change::AddCheck(n, cond) => Alter::Check { name: n.clone(), condition: cond.clone(), at },
-        Change::AddRule(e) => Alter::Check { name: crate::constraints::rule_name(&name, &base, e), condition: e.check.clone(), at },
+        Change::AddCheck(n, cond) => Alter::Check { name: n.clone(), condition: cond.clone(), at, unproven: None },
+        Change::AddRule(e) => Alter::Check { name: crate::constraints::rule_name(&name, &base, e), condition: e.check.clone(), at, unproven: None },
+        // (its id is the mark the leader gives it too: `unproven_added`, made here as the transaction's entry carries it)
+        Change::AddUnproven(n, cond) => Alter::Check { name: n.clone(), condition: cond.clone(), at, unproven: Some(uuid::Uuid::new_v4().to_string()) },
         _ => return Ok(None),
     };
-    let (rule, _) = alter.rule().context("a CHECK or a UNIQUE")?;
+    let rule = match &alter {
+        Alter::Unique { rule, .. } => Rule::Key(rule.clone()),
+        Alter::Check { name: n, condition, .. } => Rule::Check(n.clone(), condition.clone()),
+        _ => return Ok(None),
+    };
     ruled(&name, &mut (*base).clone(), &rule)?; // (a name taken, or no such column: said before the rows are looked at)
-    if let Some(refused) = crate::constraints::broken(lake, &name, &crate::write::sql_name(&name), &rule, at, &[]).await? {
-        return Err(refused);
+    match &alter {
+        // (a NOT VALID CHECK is planned, its rows not looked at: VALIDATE CONSTRAINT looks, as for a FOREIGN KEY said NOT VALID)
+        Alter::Check { unproven: Some(_), .. } => crate::constraints::planned_check(lake, &name, &rule).await?,
+        _ => {
+            if let Some(refused) = crate::constraints::broken(lake, &name, &crate::write::sql_name(&name), &rule, at, &[]).await? {
+                return Err(refused);
+            }
+        }
     }
     let named = alter.column().to_string();
     Ok(key_kept(lake, &name, alter).await?.map(|()| j!({"table": name, "constraint": named})))
@@ -2478,7 +2510,7 @@ async fn index_kept(lake: &Lake, c: crate::index::Change) -> Result<Option<Value
     match crate::index::made(lake, &meta, c, &held, &freed).await? {
         Ok((name, mut index)) => {
             index.made_by = Some(made_by(&id)); // (its transaction's mark: a COMMIT sent again finds its own, `write_changes_in`)
-            let out = crate::index::answer_made(&name, &index.table);
+            let out = crate::index::answer_made(&name, &index, &meta);
             with_own(|t| t.kept.indexes.push(KeptIndex { name, index }))?.context(NO_SESSION)?;
             Ok(Some(out))
         }

@@ -331,13 +331,10 @@ impl PhysicalOptimizerRule for KeysInScan {
             return Ok(plan);
         }
         crate::optimize::execs_up(plan, &mut |p| {
-            let Some(j) = p.downcast_ref::<HashJoinExec>().filter(|j| asks(j)) else { return Ok(Transformed::no(p)) };
-            let [(key, probed)] = j.on() else { return Ok(Transformed::no(p)) };
-            let Some(column) = column(probed) else { return Ok(Transformed::no(p)) };
             let join = Asks::of(&p);
-            let Some(probe) = asked(j.right(), column, &join)? else { return Ok(Transformed::no(p)) };
+            let (Some(probe), Some(j)) = (looked_up(&join)?, p.downcast_ref::<HashJoinExec>()) else { return Ok(Transformed::no(p)) };
             let build = j.left().clone();
-            let tells = Tells { build: build.clone(), key: key.clone(), to: join.to.take() };
+            let tells = Tells { build: build.clone(), key: j.on()[0].0.clone(), to: join.to.take() };
             Ok(Transformed::yes(replace_children_if_necessary(p.clone(), vec![ShownExec::over(build, Some(Arc::new(tells))), probe])?))
         })
         .data()
@@ -346,6 +343,19 @@ impl PhysicalOptimizerRule for KeysInScan {
     fn name(&self) -> &str { "keys_in_scan" }
 
     fn schema_check(&self) -> bool { true }
+}
+
+/// The probe side of a hash join, its scans looking up the join's keys; None where they don't, or where it doesn't pay.
+fn looked_up(join: &Asks) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let Some(j) = join.join.downcast_ref::<HashJoinExec>().filter(|j| asks(j)) else { return Ok(None) };
+    let [(_, probed)] = j.on() else { return Ok(None) };
+    column(probed).map_or(Ok(None), |column| asked(j.right(), column, join))
+}
+
+/// Whether the scans of `join`'s probe side look its keys up (`KeysInScan`) as it is now, one table built: for a rule before that
+/// one which would build a table a thread (`optimize::SharedBuilds`).
+pub(crate) fn pays(join: &Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<bool> {
+    Ok(config.optimizer.enable_join_dynamic_filter_pushdown && looked_up(&Asks::of(join))?.is_some())
 }
 
 /// The column whose numbers are what `e` is, made longer at most.
@@ -628,6 +638,26 @@ mod tests {
         ] {
             let (plan, _) = ran(&ctx, sql).await;
             assert_eq!(format!("{plan:?}").contains("Tells {"), asks, "{sql}\n{}", displayable(plan.as_ref()).indent(true));
+        }
+    }
+
+    /// A semi join of a big table that a table a thread would build (`optimize::SharedBuilds`: 50,000 rows looked up a million times)
+    /// builds one, whose keys the scan of its other side then looks up: TPC-H q4. Not where the scan can't, or its keys leave most rows.
+    #[tokio::test]
+    async fn a_semi_join_whose_keys_the_scan_looks_up_builds_one_table() {
+        let rows = |of: std::ops::Range<i64>, every: i64| RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from_iter_values(of.map(|n| n * every))) as ArrayRef)]).unwrap();
+        let batches: Vec<RecordBatch> = (0..125).map(|b| rows(b * 8000..(b + 1) * 8000, 1)).collect();
+        for (every, pushed, mode, read) in [(20, true, "CollectLeft", 50_000), (20, false, "Partitioned", 1_000_000), (4, true, "Partitioned", 1_000_000)] {
+            let ctx = session_of(&batches, "");
+            ctx.register_batch("orders", rows(0..1_000_000 / every, every)).unwrap();
+            ctx.sql(&format!("SET datafusion.optimizer.enable_join_dynamic_filter_pushdown = {pushed}")).await.unwrap();
+            let (plan, counted) = ran(&ctx, "SELECT count(*) FROM orders WHERE EXISTS (SELECT 1 FROM t WHERE t.k = orders.k)").await;
+            assert!(counted.contains(&(1_000_000 / every).to_string()), "{counted}");
+            fn scans(p: &Arc<dyn ExecutionPlan>) -> usize {
+                if p.name() == "DataSourceExec" { p.metrics().and_then(|m| m.output_rows()).unwrap_or(0) } else { p.children().into_iter().map(scans).max().unwrap_or(0) }
+            }
+            let text = displayable(plan.as_ref()).indent(true).to_string();
+            assert!(text.contains(&format!("mode={mode}, join_type=LeftSemi")) && scans(&plan) == read, "{}\n{text}", scans(&plan));
         }
     }
 

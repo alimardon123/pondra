@@ -55,3 +55,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    menu on an object runs or opens the statement it stands for, one that can't be undone asked
    first; a kind of object is `register.objectKind`, an action `register.objectAction`, so new
    objects (users, grants, flows, an extension's) add a kind, not a tree. `console_check.py` (`work`).
+623. **A page's lines are made only while they are read, and end with the page** (`page::Lines`, ADR-153). `/watch` and `/live` in a page
+   are the node's own functions (`follow::watch`, `live::open`); each piece is pulled under `panics::work`, as a request runs, so a panic
+   ends the lines with an error and a page's memory watch sees it. A page keeps its open lines weakly; `close` and `ending` shut the
+   member's door for them (`drain::shut_door`) and drop what they hold: any other owner of the member would keep its lake open.
+   A route the page shares takes no axum type. tests/page_lake.rs, `tools/web_check.mjs` (`linesCheck`)
