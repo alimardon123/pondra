@@ -58,9 +58,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    40001; no writer marked appending takes the lake's lock or waits for it (it waits for its row
    locks before it is marked, and backpressure never pauses commits while a closer holds the lock).
    `harness.py round7` (`PONDRA_TEST_NO_GATE=1` shows the lost update), `autocommit`.
-325. **DDL in a transaction runs at once and says so, and an idle transaction ends, never
-   autocommitted** (`txn.rs`, ADR-067 §8–10): a DDL statement commits on its own with a notice that
-   ROLLBACK won't undo it (refused on a table the transaction wrote, and under REPEATABLE READ); a
+325. **DDL a transaction can't keep runs at once and says so, and an idle transaction ends, never
+   autocommitted** (`txn.rs`, ADR-067 §8–10): such a statement commits on its own with a notice that
+   ROLLBACK won't undo it (refused on a table the transaction wrote, and all DDL under REPEATABLE READ); a
    savepoint keeps the transaction's kept writes and reads (`Mark`), and the row locks taken after
    it go back with them (660); after `PONDRA_TXN_IDLE_SECS` (600) without a statement (or the session's shorter
    `idle_in_transaction_session_timeout`, by SET or startup option) the kept writes and the locks go, and every statement but BEGIN, COMMIT and ROLLBACK is refused 25P03 (a COMMIT too,
@@ -143,3 +143,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    those of the parts it undoes, whose writes are gone. One taken before the savepoint stays, asked for again since or not. A `DO
    NOTHING` waits for who holds the row it finds and keeps no lock on it (`txn::looked_past`). A request to let go of a part is one an
    older leader reads as asking for nothing, never as a release of all. `cargo test --lib a_transaction_keeps_no_lock_it_has_no_use_for`.
+661. **What a transaction drafted is read by its own statements alone, and `COMMIT` has the leader carry the statements out again**
+   (`txn/drafted.rs`, `store::Draft`, ADR-185), never the records they wrote here: what others did meanwhile is met by the same checks.
+   Only a statement that changes the catalog alone is drafted (`drafts`, `WRITES`), for a draft holds no rows, files or appends. While a
+   draft is read or written, `Catalog::version` and `seen` are None, so nothing kept by a version answers from it or is made of it, and a
+   prefix that says who may do what (`records::Rights`) is never drafted, as `rights_version` doesn't move with it. A statement whose reads
+   leaned on the transaction's tables goes after their DDL, and one of those that would take its table away runs at once
+   (`in_the_way`). `cargo test --lib a_transactions_other_ddl_is_its_own_until_commit`.

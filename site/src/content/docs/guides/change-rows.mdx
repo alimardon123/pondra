@@ -1021,18 +1021,45 @@ then `1`, `2`… if none is written and one is taken), and `COMMIT` is refused w
 meanwhile. Other sessions see it from `COMMIT`, and so do the transaction's own catalog listings (`pg_indexes`,
 `SHOW CREATE INDEX`), which Postgres shows inside the transaction.
 A constraint added or dropped (`CHECK`, `UNIQUE`, `FOREIGN KEY`) and a `CREATE UNIQUE INDEX` are the transaction's until `COMMIT` too.
+So are views, enum types, functions, macros and procedures made, replaced, renamed or dropped, comments, schemas, and indexes
+renamed or dropped. A migration that fails halfway leaves nothing behind, and you can run it again:
+
+```sql
+BEGIN;
+CREATE TYPE state AS ENUM ('new', 'done');
+CREATE TABLE jobs (id BIGINT PRIMARY KEY, state state NOT NULL);
+CREATE VIEW open_jobs AS SELECT id FROM jobs WHERE state = 'new';
+COMMENT ON TABLE jobs IS 'what is left to do';
+ROLLBACK;
+
+-- None of it is there
+SELECT count(*) AS n FROM information_schema.tables WHERE table_name IN ('jobs', 'open_jobs');
+```
+
+```text
++---+
+| n |
++---+
+| 0 |
++---+
+```
+
+`COMMIT` carries them out again beside what other sessions committed meanwhile. If one can't go any more (another session made a view
+of that name, or dropped the table it reads), `COMMIT` is refused as the statement would be, and nothing is written.
+
 The rest of DDL isn't part of a transaction yet: `CREATE OR REPLACE TABLE`, `CREATE TABLE … LIKE` or
 `CLONE`, a column's type that doesn't widen, the `ALTER`s of the table itself
-(`ADD PRIMARY KEY` and options), a view's rename, `ALTER INDEX` and `DROP INDEX`, views and the rest each
-run at once as a commit of their own, and `ROLLBACK` doesn't undo them.
+(`ADD PRIMARY KEY` and options), materialized views, sequences, tasks, grants, `DROP SCHEMA … CASCADE` and a value added to a type
+that a table uses each run at once as a commit of their own, and `ROLLBACK` doesn't undo them.
+So does a table's rename, or a column dropped, after the transaction made a view on it.
 The client gets a notice that says so:
 
 ```text
 CREATE TABLE ran at once: DDL isn't part of a transaction here, and ROLLBACK won't undo it
 ```
 
-DDL that runs at once first runs the transaction's drops, renames, tables and `ALTER`s at once too, as before: the
-notice names them, and `ROLLBACK` won't undo them. The rows the transaction wrote to them stay its own until `COMMIT`.
+DDL that runs at once first runs what the transaction kept of its DDL at once too: the
+notice names it, and `ROLLBACK` won't undo it. The rows the transaction wrote stay its own until `COMMIT`.
 
 A `COPY … FROM STDIN` in a transaction keeps its rows until `COMMIT`, as an `INSERT` does. So pgbench's load
 (`pgbench -i -I dtgp`) and a client's `BEGIN; TRUNCATE …; COPY …; COMMIT` work as on Postgres: other sessions

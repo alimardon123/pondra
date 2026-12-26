@@ -146,7 +146,7 @@ committed first. An error that follows says in its `DETAIL` what stays written. 
 - `UPDATE`, `DELETE` and `MERGE` of a table without a `PRIMARY KEY` or with a `UNIQUE`, or of more than 10,000 rows
 - `INSERT … SELECT` into a table without a key
 - `COPY … FROM STDIN`, `CALL` and `DO`
-- `CREATE TABLE … AS` after another write, and views and other DDL that a transaction runs at once
+- `CREATE TABLE … AS` after another write, and DDL that a transaction runs at once
 
 Over HTTP, MCP and Flight SQL each statement of a script is its own commit. Send `BEGIN; …; COMMIT` there.
 
