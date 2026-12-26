@@ -337,7 +337,7 @@ row of its own.
 | `follow` | `true` | keep the stream open and send every new commit as it lands. `false` sends what is there and ends |
 
 After the rows of a commit comes a message with no data and only `app_metadata`: `{"after": N}`.
-It is where to resume: pass it as `after` in a later ticket to get what came after. A position
+It is where to resume, a number that grows with the lake's commits: pass it as `after` in a later ticket to get what came after. A position
 from an ack's `seg` works too. A keyed table's stream has one more column, `_deleted`: `true` for a
 delete, `false` for an update, and null for a row that was only appended.
 
@@ -361,7 +361,7 @@ for chunk in stream:
 {'user_id': [3, 4], 'amount': [4.0, 0.0]}
 {'user_id': [3, 4], 'amount': [4.0, 0.0]}
 {'user_id': [3, 4], 'amount': [4.0, 0.0]}
-{'after': 7}
+{'after': …}
 ```
 
 With `follow` on, the stream stays open, so read it in a loop and stop when you have enough.
@@ -388,7 +388,7 @@ stream.cancel()
 
 ```text
 {'user_id': [9], 'amount': [1.0]}
-{'after': 8}
+{'after': …}
 ```
 
 ## Describe and list
