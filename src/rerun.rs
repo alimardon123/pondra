@@ -1233,7 +1233,8 @@ pub(crate) async fn ages_out(lake: &Lake, v: &View, upto: u64, ran_ms: u64, now_
     if now_ms <= ran_ms || !alone || !plain {
         return Ok(true); // (a clock that stepped back; another table, a file, a stored view; rows worked out as it is read)
     }
-    let (ctx, plan) = work_plan(lake, v, upto, None).await?; // (the plan its whole run runs)
+    let ctx = run_session(lake, v, upto).await?;
+    let plan = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?.into_unoptimized_plan(); // (the plan its whole run runs)
     let options = Arc::new(datafusion::config::ConfigOptions::clone(ctx.state_ref().read().config_options()));
     if !crate::zones::is_utc(options.execution.time_zone.as_deref()) {
         return Ok(true); // (a zone's wall clock reads a plain TIMESTAMP otherwise than its files' bounds hold it)
@@ -4141,7 +4142,7 @@ pub(crate) async fn worked_out_at(lake: &Lake, v: &View, now: u64, touched: Opti
 /// `worked_out`'s plan in its session, before it runs (a test reads the window's rows from its metrics, G1e). A GROUP BY
 /// over joins cut to its touched keys (J8 piece 2) is read exactly as of `now` (`query::session_as_of`, as its steps
 /// read it: no group of a state that never was, Q7) and cut where its shape's `cuts` say, its shape planned from the
-/// same text.
+/// same text; a view whose next run adds to its rows is too (`adds_on`), whole or cut.
 pub(crate) async fn work_plan(lake: &Lake, v: &View, now: u64, touched: Option<&Touched>) -> Result<(SessionContext, LogicalPlan)> {
     let sql = crate::sys::planned(&v.sql)?;
     // (rows that the next run adds to are its table's as of `now`, and of no later commit)

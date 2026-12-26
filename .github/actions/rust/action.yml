@@ -1,0 +1,28 @@
+name: rust
+description: >-
+  The Rust that built what tools/startup.txt was traced from ("Built by rustc …"): the list of functions a start runs and the
+  compiler that gives them their names move together, by startup.yml, whose nightly run builds with the newest Rust and
+  whose pull request brings a new list. With `stable` a new Rust came at any hour, and main was red until the list followed.
+inputs:
+  targets:
+    description: As rust-toolchain's
+    default: ""
+  components:
+    description: As rust-toolchain's
+    default: ""
+runs:
+  using: composite
+  steps:
+    - id: rust
+      shell: bash
+      run: |
+        of=$(sed -n 's/^# Built by rustc \([0-9.]*\) .*/\1/p' tools/startup.txt)
+        [ -n "$of" ] || { echo "::error::tools/startup.txt doesn't say which rustc built what it was traced from"; exit 1; }
+        # (the machine's own, where it is that one: nothing to fetch)
+        [ "$(rustc +stable --version 2>/dev/null | cut -d' ' -f2)" != "$of" ] || of=stable
+        echo "toolchain=$of" >> "$GITHUB_OUTPUT"
+    - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      with:
+        toolchain: ${{ steps.rust.outputs.toolchain }}
+        targets: ${{ inputs.targets }}
+        components: ${{ inputs.components }}

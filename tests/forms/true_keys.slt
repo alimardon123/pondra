@@ -454,8 +454,15 @@ CHECKPOINT
 statement error 0A000 name every column of the SELECT in the GROUP BY
 SELECT id, n, c, count(*) FROM wg_t GROUP BY id, ROLLUP (c)
 
-statement error 42803 must appear in the GROUP BY clause
+statement error 0A000 name every column of the SELECT in the GROUP BY
 SELECT id, n, c, round(count(*), '0') FROM wg_t GROUP BY id, ROLLUP (c)
+
+query ITI
+SELECT id, n, round(count(*), '0') AS k FROM wg_t GROUP BY id ORDER BY id
+----
+1 10 1
+2 20 1
+3 30 1
 
 query ITITI
 SELECT t.id, t.c, t.n, o.status, sum(o.amount) AS s FROM wg_t t JOIN wg_o o ON o.cid = t.id GROUP BY t.id, t.n, ROLLUP (t.c, o.status) ORDER BY t.id, t.c NULLS LAST, o.status NULLS LAST

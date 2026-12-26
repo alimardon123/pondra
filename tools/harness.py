@@ -40253,7 +40253,9 @@ def matches():
                 rows.append((f"s{s:04d}", day, price[s]))
         _mx_put(q, "ticks", rows)
         settled = _mx_settled(lake, "dips", _mx_us(f"2026-10-01 00:{2 * c + 2:02d}:00"))
-        want, got = _mx_decided(q, "ticks", MX_TICKER), q("SELECT * FROM dips ORDER BY symbol, start_day")
+        # (`_mx_settled` reads the mark in storage, which a busy node shows its readers a moment later)
+        want = _mx_decided(q, "ticks", MX_TICKER)
+        got = until(lambda: q("SELECT * FROM dips ORDER BY symbol, start_day"), want, 10)
         stream.append({"settled": settled, "same": got == want, "once": len(got) == len({(r["symbol"], r["start_day"]) for r in got}),
                        "decided": len(want), "written": len(got)})
     time.sleep(3)  # idle (2 s): the watermark moves with the clock, and no run commits anything

@@ -225,3 +225,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    are read a commit at a time where any row went, so one that came and went between two runs is in both. One row's coming must change
    nothing of another's: no window, GROUP BY or LIMIT under the view's own, no `_version`. A branch's REFRESH takes the mark with the rows.
    `counts_of_distinct_values_are_kept_from_what_came`, `a_refreshed_branchs_distinct_counts_are_worked_out`.
+616. **First rows are worked out exactly as of their run's commit** (`rerun::work_plan`): the next run adds to them the rows of the
+   commits since (`rerun::added`), so a row of a later commit read already, from a file a load or a tier round put there between the
+   run's number and its read, stood there twice (12-26: 21 looks of 251 beside loads and updates).
+   `cargo test --lib a_first_rows_view_never_holds_a_row_twice`
