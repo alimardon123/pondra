@@ -1391,49 +1391,49 @@ pub fn ipc(batches: &[RecordBatch]) -> Result<Vec<u8>> {
 }
 
 /// `b` in memory of its own, none of it shared with the arrays it came from.
-pub fn owned(b: &RecordBatch) -> Result<RecordBatch> {
-    let columns = b.columns().iter().map(|c| {
-        // (a dictionary's values and a view's strings are shared by the copy below: these go through Arrow's own stream)
-        if sent_type(c.data_type()) != *c.data_type() {
-            let alone = RecordBatch::try_from_iter([("c", c.clone())])?;
-            let back = read_ipc(&ipc(&[alone])?)?;
-            return Ok(back.first().expect("the batch written").column(0).clone());
-        }
-        let data = c.to_data();
-        let mut copy = datafusion::arrow::array::MutableArrayData::new(vec![&data], false, data.len());
-        copy.try_extend(0, 0, data.len())?;
-        Ok(datafusion::arrow::array::make_array(copy.freeze()))
-    });
-    let options = datafusion::arrow::array::RecordBatchOptions::new().with_row_count(Some(b.num_rows()));
-    Ok(RecordBatch::try_new_with_options(b.schema(), columns.collect::<Result<Vec<_>>>()?, &options)?)
-}
+pub fn owned(b: &RecordBatch) -> Result<RecordBatch> { with_columns(b, b.columns().iter().map(own_column).collect::<Result<_>>()?) }
 
-/// The rows of a table that comes with a write, in memory of their own (`owned`), in their order: copied in pieces of about 4 MB, side by side
-/// where the process has cores free (`spawns::helpers`). A piece is whole steps of 8,192 rows, what a query takes at once. A batch with
-/// a column of a dictionary is one piece: each piece would copy the whole dictionary.
+/// `owned` of each of a table's batches, the columns copied side by side where the process has cores free (`spawns::helpers`). As many batches
+/// as came: rows that come in one are read, and written, in their order (ADR-132).
 pub fn all_owned(rows: &[RecordBatch]) -> Result<Vec<RecordBatch>> {
-    const PIECE: usize = 4 << 20;
-    const STEP: usize = 8192;
-    let cuts = |t: &DataType| *t == sent_type(t) || matches!(t, DataType::Utf8View | DataType::BinaryView);
-    let (mut pieces, mut bytes) = (vec![], 0);
-    for b in rows {
-        let (n, size) = (b.num_rows(), size(b));
-        let most = match b.columns().iter().all(|c| cuts(c.data_type())) {
-            true => (PIECE / (size / n.max(1)).max(1) / STEP).max(1) * STEP,
-            false => n.max(1),
-        };
-        pieces.extend((0..n.max(1)).step_by(most).map(|from| b.slice(from, most.min(n - from)))); // (no rows: one piece, which has the columns)
-        bytes += size;
+    let bytes: usize = rows.iter().map(size).sum();
+    if bytes < OWNED_APART {
+        return rows.iter().map(owned).collect();
     }
-    let mut copies: Vec<Option<RecordBatch>> = vec![None; pieces.len()];
+    let columns: Vec<&ArrayRef> = rows.iter().flat_map(|b| b.columns()).collect();
+    let mut copies: Vec<Option<ArrayRef>> = vec![None; columns.len()];
     crate::machine::own_work(bytes, || {
-        let helpers = crate::spawns::helpers(pieces.len().saturating_sub(1));
-        crate::spawns::share(1 + helpers.count, pieces.iter().zip(&mut copies), bytes, |(piece, copy)| {
-            *copy = Some(owned(piece)?);
+        let helpers = crate::spawns::helpers(columns.len().saturating_sub(1));
+        crate::spawns::share(1 + helpers.count, columns.iter().zip(&mut copies), bytes, |(column, copy)| {
+            *copy = Some(own_column(column)?);
             Ok(())
         })
     })?;
-    Ok(copies.into_iter().flatten().collect())
+    let mut copies = copies.into_iter().flatten();
+    rows.iter().map(|b| with_columns(b, copies.by_ref().take(b.num_columns()).collect())).collect()
+}
+
+/// The least bytes of a table whose copy is shared out over threads (`all_owned`): a thread's start costs what copying some 300 KB does.
+const OWNED_APART: usize = 4 << 20;
+
+/// `b` with these columns, as many rows (also with no column).
+fn with_columns(b: &RecordBatch, columns: Vec<ArrayRef>) -> Result<RecordBatch> {
+    let options = datafusion::arrow::array::RecordBatchOptions::new().with_row_count(Some(b.num_rows()));
+    Ok(RecordBatch::try_new_with_options(b.schema(), columns, &options)?)
+}
+
+/// A column in memory of its own (`owned`).
+fn own_column(c: &ArrayRef) -> Result<ArrayRef> {
+    // (a dictionary's values and a view's strings are shared by the copy below: these go through Arrow's own stream)
+    if sent_type(c.data_type()) != *c.data_type() {
+        let alone = RecordBatch::try_from_iter([("c", c.clone())])?;
+        let back = read_ipc(&ipc(&[alone])?)?;
+        return Ok(back.first().expect("the batch written").column(0).clone());
+    }
+    let data = c.to_data();
+    let mut copy = datafusion::arrow::array::MutableArrayData::new(vec![&data], false, data.len());
+    copy.try_extend(0, 0, data.len())?;
+    Ok(datafusion::arrow::array::make_array(copy.freeze()))
 }
 
 /// What a request from the program a node is in brings beside its bytes (`library::Opened::ask`, `capi/src/handed.rs`, ADR-128).
@@ -2576,25 +2576,22 @@ mod tests {
         }
     }
 
-    /// A table's rows copied in pieces are its rows, in their order: big batches cut at whole steps, one of no rows kept for its columns,
-    /// one with a dictionary not cut.
+    /// A table copied on several threads is the table: as many batches, each with its rows, its columns in their places, one with no rows
+    /// and one with no columns too.
     #[test]
-    fn a_table_copied_in_pieces_is_the_same_table() {
-        use datafusion::arrow::array::DictionaryArray;
-        use datafusion::arrow::datatypes::Int32Type;
-        let n = 1_000_000;
+    fn a_table_copied_on_several_threads_is_the_same_table() {
+        let n = 400_000;
         let b = RecordBatch::try_from_iter([
             ("n", Arc::new(Int64Array::from_iter((0..n).map(|i| (i % 7 != 0).then_some(i)))) as ArrayRef),
             ("text", Arc::new(StringViewArray::from_iter((0..n).map(|i| (i % 5 != 0).then(|| format!("a text of row {i}")))))),
+            ("m", Arc::new(Int64Array::from_iter_values(0..n))),
         ])
         .unwrap();
-        let copy = all_owned(&[b.slice(3, 0), b.slice(1, 900_000), b.slice(900_001, 10)]).unwrap();
-        assert!(copy.len() > 5 && copy[0].num_rows() == 0 && copy[1..copy.len() - 2].iter().all(|c| c.num_rows() % 8192 == 0), "{} pieces", copy.len());
-        assert_eq!(datafusion::arrow::compute::concat_batches(&b.schema(), &copy).unwrap(), b.slice(1, 900_010));
-        let words: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::from_iter((0..n).map(|i| Some(if i % 2 == 0 { "p" } else { "q" }))));
-        let b = RecordBatch::try_from_iter([("word", words)]).unwrap();
-        assert_eq!(all_owned(&[b.clone()]).unwrap(), [b]);
-        assert!(all_owned(&[]).unwrap().is_empty());
+        assert!(size(&b) > OWNED_APART);
+        let none = b.project(&[]).unwrap();
+        for rows in [vec![b.clone()], vec![b.slice(3, 0), b.slice(1, 300_000), b.slice(300_001, 10)], vec![none.clone(), none], vec![]] {
+            assert_eq!(all_owned(&rows).unwrap(), rows);
+        }
     }
 
     /// A table sent with no rows is one of its columns, not of none.
