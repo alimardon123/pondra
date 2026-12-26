@@ -799,7 +799,7 @@ class Frame:
     def select(self, *exprs, **named):
         es = _exprs(_flat(exprs)) + [expr(v, sql=True).alias(k) for k, v in named.items()]
         keep = self._kept(None if any(e.sql == "*" for e in es) else {e.name for e in es})
-        return self._step(lambda r: f"SELECT {', '.join(map(_named, es))} FROM {r}", keep)
+        return self._step(lambda r: _firsts(f"SELECT {', '.join(map(_named, es))} FROM {r}", self._order), keep)
 
     def with_columns(self, *exprs, **named):
         """New columns, or new values of old ones where they are (Polars': SQL snippets need `AS name`)."""
@@ -1044,12 +1044,13 @@ class Frame:
         conditions = [_cell_condition(k, v) for k, v in cell.items()]
         if where is not None:
             conditions.append(f"({where})")
-        sql = f"WITH q AS ({self.sql})\nSELECT * FROM pondra.rows_behind(q.*)"
+        f = self._con._settled(self)
+        sql = f"WITH q AS ({f.sql})\nSELECT * FROM pondra.rows_behind(q.*)"
         if conditions:
             sql += " WHERE " + " AND ".join(conditions)
         if limit is not None:
             sql += f" LIMIT {int(limit)}"
-        return self._con._run(sql, self._params, self._sent).rows()
+        return self._con._run(sql, f._params, f._sent).rows()
 
     def item(self):
         """The one value of a one-row, one-column answer."""
@@ -1076,25 +1077,31 @@ class Frame:
         return self._con.watch(self._table)
 
     # back to SQL, and writes
-    def to_view(self, name, temporary=False, materialized=False, replace=None, **options):
+    def to_view(self, name, temporary=False, materialized=False, replace=None, if_not_exists=False, **options):
         """A view of this frame others read by name: `.sql` files, SQL clients, BI (`db.view(name,
         frame)` is the same). `temporary`: this connection's only; `materialized`: kept up to date
         as rows arrive (`options` as `CREATE MATERIALIZED VIEW … WITH (…)` takes them: lateness,
-        idle, …; `primary_key="id"` or a list, its key: `(PRIMARY KEY (id))`)."""
+        idle, …; `primary_key="id"` or a list, its key: `(PRIMARY KEY (id))`). A view that isn't materialized takes the
+        place of one of its name unless `replace=False`, a materialized one with `replace=True`; `if_not_exists`: one
+        that is there stays as it is."""
+        if if_not_exists and (replace or temporary):
+            raise ValueError(f"if_not_exists and {'replace' if replace else 'temporary'}: one or the other")
         if options and not materialized:
             raise ValueError(f"{', '.join(options)}: options of a materialized view (materialized=True)")
         if temporary:
             self._con._temp[name.lower()] = self
             return self._con.table(name)
-        if self._sent:
+        f = self._con._settled(self)
+        if f._sent:
             raise ValueError("a view can't keep data sent from Python: write_table it first")
+        unless = "IF NOT EXISTS " if if_not_exists else ""
         if materialized:
             key = options.pop("primary_key", None)
             key = f" (PRIMARY KEY ({key if isinstance(key, str) else ', '.join(key)}))" if key else ""
             opts = " WITH (" + ", ".join(f"{k} = {_literal(v)}" for k, v in options.items()) + ")" if options else ""
-            self._con._run(f"CREATE MATERIALIZED VIEW {name}{key}{opts} AS {self.sql}", self._params)
+            self._con._run(f"CREATE {'OR REPLACE ' if replace else ''}MATERIALIZED VIEW {unless}{name}{key}{opts} AS {f.sql}", f._params)
         else:
-            self._con._run(f"CREATE {'OR REPLACE ' if replace is not False else ''}VIEW {name} AS {self.sql}", self._params)
+            self._con._run(f"CREATE {'OR REPLACE ' if replace is not False and not if_not_exists else ''}VIEW {unless}{name} AS {f.sql}", f._params)
         return self._con.table(name)
 
     def write_table(self, name, mode="create"):
@@ -1105,11 +1112,11 @@ class Frame:
         any other is a new row)."""
         if mode not in ("create", "append", "overwrite", "upsert"):
             raise ValueError(f"mode {mode!r}: create, append, overwrite or upsert")
-        t = _table_name(name)
-        into = f"{t} ({', '.join(map(_quote, self.columns))})" if mode in ("append", "upsert") else t
-        body = {"create": f"CREATE TABLE {t} AS {self.sql}", "append": f"INSERT INTO {into} {self.sql}", "upsert": f"INSERT OR REPLACE INTO {into} {self.sql}",
-                "overwrite": f"CREATE OR REPLACE TABLE {t} AS {self.sql}"}[mode]
-        return self._con._run(body, self._params, self._sent)
+        t, f = _table_name(name), self._con._settled(self)
+        into = f"{t} ({', '.join(map(_quote, f.columns))})" if mode in ("append", "upsert") else t
+        body = {"create": f"CREATE TABLE {t} AS {f.sql}", "append": f"INSERT INTO {into} {f.sql}", "upsert": f"INSERT OR REPLACE INTO {into} {f.sql}",
+                "overwrite": f"CREATE OR REPLACE TABLE {t} AS {f.sql}"}[mode]
+        return self._con._run(body, f._params, f._sent)
 
     def write_parquet(self, path, partition_by=None, mode=None):
         """Its rows into Parquet outside the lake (SQL's `COPY … TO`): a file, or a folder of files
@@ -1156,7 +1163,8 @@ class Frame:
         cols = [partition_by] if isinstance(partition_by, str) else list(partition_by or [])
         given = [f"FORMAT {format}"] + [f"PARTITION_BY ({', '.join(_quote(c) for c in cols)})"] * builtins.bool(cols) + ([mode.upper()] if mode else [])
         given += [f"{k.upper()} {_literal(v)}" for k, v in options.items() if v is not None]
-        return self._con._run(f"COPY ({self.sql}) TO {_literal(str(path))} ({', '.join(given)})", self._params, self._sent)
+        f = self._con._settled(self)
+        return self._con._run(f"COPY ({f.sql}) TO {_literal(str(path))} ({', '.join(given)})", f._params, f._sent)
 
     def _target(self, what):
         if not self._table:
@@ -1249,6 +1257,22 @@ def _items(listed):
     return re.findall(rf"(?:{_QUOTED}|[^,])+", listed)
 
 
+def _firsts(sql, order):
+    """A step over a sorted frame, with each first_value and last_value of a group taken in that sort (Polars' first and last):
+    SQL's aggregate reads its rows in no order unless it is told one. One with an ORDER BY or a window of its own keeps it."""
+    masked, out, at = re.sub(_QUOTED, lambda m: '"' * builtins.len(m.group(0)), _masked(sql)), [], 0  # (a bracket in a name closes nothing)
+    for m in re.finditer(r"(?i)\b(?:first|last)_value\(", masked) if order else ():
+        depth, end = 1, m.end()
+        while depth and end < builtins.len(masked):
+            depth += {"(": 1, ")": -1}.get(masked[end], 0)
+            end += 1
+        if re.search(r"(?i)\bORDER\s+BY\b", masked[m.end():end]) or re.match(r"(?i)\s*(?:(?:IGNORE|RESPECT)\s+NULLS\s+)?OVER\b", masked[end:]):
+            continue
+        out.append(f"{sql[at:end - 1]} ORDER BY {', '.join(o for o, _ in order)}")
+        at = end - 1
+    return "".join(out) + sql[at:]
+
+
 def _outermost(masked):
     """`_masked`'s text with what stands inside brackets blank too: its outermost level."""
     depth, out = 0, []
@@ -1313,7 +1337,7 @@ class GroupBy:
         cols = [_named(k) for k in self.keys] + [_named(e) for e in es]
         group = ", ".join(str(i + 1) for i in range(builtins.len(self.keys)))
         group = f"{self.sets} ({group})" if self.sets and group else group
-        return self.frame._step(lambda r: f"SELECT {', '.join(cols)} FROM {r}" + (f" GROUP BY {group}" if group else ""))
+        return self.frame._step(lambda r: _firsts(f"SELECT {', '.join(cols)} FROM {r}" + (f" GROUP BY {group}" if group else ""), self.frame._order))
 
     def len(self, name="len"):
         return self.agg(len().alias(name))
@@ -1369,7 +1393,7 @@ class Merge:
         return self.source if isinstance(self.source, Frame) else self.target._con.from_arrow(self.source)
 
     def run(self):
-        src = self._source()
+        src = self.target._con._settled(self._source())
         sql = f"MERGE INTO {self.target._table} AS {self.t} USING ({src.sql}) AS {self.s} ON {self.on} " + " ".join(self.whens)
         return self.target._con._run(sql, src._params, src._sent)
 
