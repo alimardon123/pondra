@@ -9,7 +9,7 @@
 //! - `*`: every column of the table from the source's of its name. A source that lacks one is refused, as Delta refuses it, and one it
 //!   has beside them (a change's `op`) is left out. (DuckDB's `*` goes by position, which would put a value in another column.)
 //! - BY POSITION: the first into the first.
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{ensure, Result};
 use datafusion::sql::sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, Insert, Merge, MergeAction, MergeInsertKind,
     ObjectName, Query, Statement, TableFactor, VisitorMut,
@@ -160,6 +160,7 @@ impl VisitorMut for Listed {
 impl Listed {
     fn insert(&mut self, i: &mut Insert) -> Result<()> {
         let (Some(rows), Some(By::Name)) = (&i.source, only(&i.columns)) else { return Ok(()) };
+        crate::friendly::made_twice(rows)?; // (a name given twice goes to no one column)
         let probe = self.asks.over(format!("SELECT * FROM ({}) AS __by_name LIMIT 0", crate::text::print(&**rows)));
         if let Some(cols) = self.asks.ask(|| Ask::Columns(probe)) {
             ensure!(!cols.is_empty(), "INSERT … BY NAME: the query has no columns to match by name");
@@ -171,7 +172,7 @@ impl Listed {
 
     fn merge(&mut self, m: &mut Merge) -> Result<()> {
         let (table, source) = (called(&m.table), called(&m.source));
-        let named = |side: &Option<Ident>| side.clone().ok_or_else(|| anyhow!("MERGE: the source has no name to read its columns by: USING (…) AS s"));
+        let named = |side: &Option<Ident>| side.clone().ok_or_else(|| crate::codes::coded("42601", "MERGE: the source has no name to read its columns by: USING (…) AS s"));
         if let Some(keys) = shared(&m.on) {
             let (t, s) = (named(&table)?, named(&source)?);
             let on = |k: Ident| Expr::BinaryOp { left: Box::new(of(&t, k.clone())), op: BinaryOperator::Eq, right: Box::new(of(&s, k)) };

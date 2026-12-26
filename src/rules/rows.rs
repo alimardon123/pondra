@@ -92,6 +92,7 @@ fn body_width(body: &ast::SetExpr) -> Option<usize> {
             let first = v.rows.first()?.len();
             v.rows.iter().all(|r| r.len() == first).then_some(first)
         }
+        ast::SetExpr::Select(s) if s.flavor == ast::SelectFlavor::FromFirstNoSelect => None, // (DuckDB's `FROM t`, which is its `*`)
         ast::SetExpr::Select(s) => (!s.projection.iter().any(is_wildcard)).then_some(s.projection.len()),
         ast::SetExpr::Query(q) => body_width(&q.body),
         ast::SetExpr::SetOperation { left, .. } => body_width(left),
