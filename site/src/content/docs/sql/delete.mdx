@@ -1,0 +1,429 @@
+---
+title: DELETE
+description: Remove the rows a condition picks, or the rows another table names, and empty a table with TRUNCATE.
+setup: |
+  DROP TABLE IF EXISTS members;
+  DROP TABLE IF EXISTS teams;
+  DROP TABLE IF EXISTS stock;
+  DROP TABLE IF EXISTS recalled;
+  DROP TABLE IF EXISTS scratch;
+  DROP TABLE IF EXISTS tickets;
+  CREATE OR REPLACE TABLE stock (item VARCHAR PRIMARY KEY, qty INT DEFAULT 0, note VARCHAR DEFAULT 'new');
+  INSERT INTO stock VALUES ('cake', 5, 'ok'), ('jam', 8, 'ok'), ('pie', 0, 'ok'), ('tea', 10, 'ok');
+  CREATE OR REPLACE TABLE recalled (item VARCHAR);
+  INSERT INTO recalled VALUES ('jam'), ('tea'), ('tea');
+  CREATE OR REPLACE TABLE teams (id BIGINT PRIMARY KEY, name VARCHAR);
+  INSERT INTO teams VALUES (1, 'bakers'), (2, 'pickers');
+  CREATE OR REPLACE TABLE members (team BIGINT, name VARCHAR);
+  INSERT INTO members VALUES (1, 'ann'), (1, 'bo'), (2, 'cy');
+  ALTER TABLE members ADD FOREIGN KEY (team) REFERENCES teams (id);
+  CREATE OR REPLACE TABLE scratch (a BIGINT);
+  INSERT INTO scratch VALUES (1), (2), (3);
+  CREATE OR REPLACE TABLE tickets (id BIGINT GENERATED ALWAYS AS IDENTITY, title VARCHAR);
+  INSERT INTO tickets (title) VALUES ('a'), ('b'), ('c')
+after: SELECT item, qty, note FROM stock ORDER BY item
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+`DELETE` removes rows. It removes the rows a condition picks, or the rows that another table names. `TRUNCATE`
+empties a whole table at once and keeps the table. A change is one commit: all of it lands, or none.
+
+A sold-out item leaves the shelf:
+
+<Ways
+  sql={`-- A sold-out item leaves the shelf
+    DELETE FROM stock WHERE qty = 0;`}
+  python={`# A sold-out item leaves the shelf
+    db.table("stock").delete(where=col("qty") == 0)`}
+  pyspark={`# A sold-out item leaves the shelf
+    DeltaTable.forName(spark, "stock").delete("qty = 0")`}
+  javascript={`// A sold-out item leaves the shelf
+    await db.table("stock").delete(col("qty").eq(0));`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| jam  | 8   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
+```
+
+In the examples, `stock` holds what is on the shelf, and `recalled` the items a recall named. The other tables are
+used by the `TRUNCATE` examples. Every example starts from these tables, and each one shows `stock` after it ran:
+
+```sql
+-- What is on the shelf
+SELECT * FROM stock ORDER BY item;
+
+-- What a recall named
+SELECT * FROM recalled ORDER BY item;
+
+-- Teams, and their members
+SELECT * FROM teams ORDER BY id;
+SELECT * FROM members ORDER BY team, name;
+
+-- A scratch table, and the tickets
+SELECT * FROM scratch ORDER BY a;
+SELECT * FROM tickets ORDER BY id;
+```
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| jam  | 8   | ok   |
+| pie  | 0   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
++------+
+| item |
++------+
+| jam  |
+| tea  |
+| tea  |
++------+
++----+---------+
+| id | name    |
++----+---------+
+| 1  | bakers  |
+| 2  | pickers |
++----+---------+
++------+------+
+| team | name |
++------+------+
+| 1    | ann  |
+| 1    | bo   |
+| 2    | cy   |
++------+------+
++---+
+| a |
++---+
+| 1 |
+| 2 |
+| 3 |
++---+
++----+-------+
+| id | title |
++----+-------+
+| 1  | a     |
+| 2  | b     |
+| 3  | c     |
++----+-------+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+-- Remove the rows a condition picks, or the rows another table names
+DELETE FROM table [AS x]
+  [USING other o [JOIN … | , …]]
+  [WHERE condition]
+  [RETURNING item, …];
+
+-- Empty each table, and keep it
+TRUNCATE [TABLE [IF EXISTS]] table [, table2 …] [RESTART IDENTITY] [CASCADE];
+```
+
+Without a `WHERE`, `DELETE` removes every row, and the table stays.
+
+| Option | What it does |
+|---|---|
+| [Choose the rows](#choose-the-rows) | `WHERE` a condition on the row. Without it, every row goes. |
+| [Choose rows with a subquery](#choose-rows-with-a-subquery) | `WHERE` a column `IN (SELECT …)`. |
+| [Delete the rows another table names](#delete-the-rows-another-table-names) | `USING` another table, and remove the rows that match it. |
+| [RETURNING](#returning) | Answers with the rows that were removed. |
+| [TRUNCATE](#truncate) | Empties a table, and keeps it. It has its own options. |
+
+## Which rows go
+
+### Choose the rows
+
+A `WHERE` removes the rows where the condition holds. The other rows stay.
+
+**When to use it:** an item that is used up, or a row that is past its date.
+
+<Ways
+  sql={`-- Items with no count left go
+    DELETE FROM stock WHERE qty <= 0;`}
+  python={`# Items with no count left go
+    db.table("stock").delete(where=col("qty") <= 0)`}
+  pyspark={`# Items with no count left go
+    DeltaTable.forName(spark, "stock").delete("qty <= 0")`}
+  javascript={`// Items with no count left go
+    await db.table("stock").delete(col("qty").ltEq(0));`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| jam  | 8   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
+```
+
+### Choose rows with a subquery
+
+A `WHERE` can hold a query. `IN (SELECT …)` removes the rows whose value is in the query's rows.
+
+**When to use it:** the rows to go are the ones another table names.
+
+<Ways
+  sql={`-- Items the recall named go
+    DELETE FROM stock
+    WHERE item IN (SELECT item FROM recalled);`}
+  ours
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| pie  | 0   | ok   |
++------+-----+------+
+```
+
+### Delete the rows another table names
+
+`USING` names another table. A row of the table is removed when it matches a row of that table in the `WHERE`. A row
+is removed once, even when it matches more than one row of the other table.
+
+**When to use it:** a list of items to remove is already in a table, such as the recall.
+
+<Ways
+  sql={`-- Remove every item the recall named
+    DELETE FROM stock
+    USING recalled r
+    WHERE stock.item = r.item;`}
+  ours
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| pie  | 0   | ok   |
++------+-----+------+
+```
+
+## Read what went
+
+### RETURNING
+
+`RETURNING` answers with the rows that were removed, as they were before the delete. Its items are columns,
+expressions or `*`, as in a `SELECT`.
+
+**When to use it:** you need to show or log what was removed, without a second query.
+
+<Ways
+  sql={`-- Remove the item that is down to nothing, and return it
+    DELETE FROM stock WHERE item = 'pie' RETURNING item, qty;`}
+  ours
+/>
+
+```text
++------+-----+
+| item | qty |
++------+-----+
+| pie  | 0   |
++------+-----+
+```
+
+## TRUNCATE
+
+`TRUNCATE` removes every row of a table and keeps the table, its columns and its options. It can empty several
+tables in one commit. `DROP TABLE` removes the table too.
+
+### Empty a table
+
+`TRUNCATE` takes the table's name, and every row goes.
+
+**When to use it:** a scratch table is cleared before its next load.
+
+<Ways
+  sql={`-- The scratch table is emptied
+    TRUNCATE scratch;`}
+  after={`SELECT count(*) AS n FROM scratch`}
+/>
+
+```text
++---+
+| n |
++---+
+| 0 |
++---+
+```
+
+### Empty several tables
+
+Name the tables, separated by commas. They all empty, or none does.
+
+**When to use it:** two tables that go together are cleared at the same time.
+
+<Ways
+  sql={`-- The scratch table and the tickets are emptied together
+    TRUNCATE scratch, tickets;`}
+  after={`SELECT (SELECT count(*) FROM scratch) AS scratch, (SELECT count(*) FROM tickets) AS tickets`}
+/>
+
+```text
++---------+---------+
+| scratch | tickets |
++---------+---------+
+| 0       | 0       |
++---------+---------+
+```
+
+### Empty a table another table names
+
+A table that a foreign key names can't be emptied alone. `CASCADE` empties the tables that name it too.
+
+**When to use it:** a parent table is cleared with the rows that depend on it.
+
+<Ways
+  sql={`-- The teams go, and the members of each team with them
+    TRUNCATE teams CASCADE;`}
+  after={`SELECT (SELECT count(*) FROM teams) AS teams, (SELECT count(*) FROM members) AS members`}  ours
+/>
+
+```text
++-------+---------+
+| teams | members |
++-------+---------+
+| 0     | 0       |
++-------+---------+
+```
+
+### Empty a table if it is there
+
+`TABLE` is optional. `IF EXISTS` skips a name that is not a table, and says so in a notice instead of failing.
+
+**When to use it:** a script runs on many lakes, and not every one has the table.
+
+<Ways
+  sql={`-- A table that may not exist is emptied if it does
+    TRUNCATE TABLE IF EXISTS scratch;`}
+  after={`SELECT count(*) AS n FROM scratch`}
+/>
+
+```text
++---+
+| n |
++---+
+| 0 |
++---+
+```
+
+### Start the ids again
+
+`RESTART IDENTITY` starts a column's ids from the start again, for the rows written after the table is emptied. It
+needs a column that gives ids, such as `GENERATED ALWAYS AS IDENTITY`.
+
+**When to use it:** the next tickets should number from 1 again.
+
+```sql
+-- Empty the tickets and start their ids again
+TRUNCATE tickets RESTART IDENTITY;
+
+-- The first ticket of the new batch
+INSERT INTO tickets (title) VALUES ('d');
+
+-- The tickets after the reset
+SELECT * FROM tickets ORDER BY id;
+```
+
+```text
++----+-------+
+| id | title |
++----+-------+
+| 1  | d     |
++----+-------+
+```
+
+## Whole jobs
+
+Several options together, each job with the rows it leaves.
+
+### Clear the shelf
+
+Items with no count left go, and so do the items a recall named. What is left is the shelf.
+
+```sql
+-- Items with no count left go
+DELETE FROM stock WHERE qty <= 0;
+
+-- Items the recall named go too
+DELETE FROM stock USING recalled r WHERE stock.item = r.item;
+
+-- The shelf after the clean-up
+SELECT * FROM stock ORDER BY item;
+```
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
++------+-----+------+
+```
+
+### Empty a scratch table for the next load
+
+The scratch table is emptied, and the next load writes its rows into it.
+
+```sql
+-- The scratch table is emptied for the next load
+TRUNCATE scratch;
+
+-- The next load writes its rows
+INSERT INTO scratch VALUES (7), (8);
+
+-- The rows of the load
+SELECT * FROM scratch ORDER BY a;
+```
+
+```text
++---+
+| a |
++---+
+| 7 |
+| 8 |
++---+
+```
+
+## What it answers
+
+Over HTTP, a `DELETE` answers how many rows it removed, and a `TRUNCATE` answers the rows it removed the same way.
+
+```text
+{"rows":2,"updated":0,"deleted":2,"inserted":0}
+{"rows":9,"updated":0,"deleted":9,"inserted":0}
+```
+
+## Good to know
+
+- A row removed by `DELETE` stays in its file, hidden from every read, until a purge rewrites the file. Queries
+  never see it.
+- A row of the table that matches several rows of `USING` is removed once.
+- `TRUNCATE` of a table that a foreign key names is refused (`0A000`), unless you add `CASCADE` or truncate the
+  table that names it in the same statement.
+- Python and PySpark have a method for `DELETE ... WHERE`, and JavaScript has one too. `USING`, a subquery, `RETURNING`
+  and `TRUNCATE` have no method of their own, so their examples send the SQL.
+- A retry can't remove a row twice if you give the statement a job id. See [A job id](/pondra/sql/insert/#a-job-id).
+
+## Related
+
+- [INSERT](/pondra/sql/insert/): adds rows, and skips or changes the row that is there.
+- [UPDATE](/pondra/sql/update/): changes the rows a condition picks, from values or another table.
+- [MERGE](/pondra/sql/merge/): changes, deletes and inserts in one statement, from a source.

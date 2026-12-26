@@ -12,7 +12,13 @@ other by key, or rows that add up per key.
 
 ## Create a table
 
-<Ways sql={`CREATE TABLE orders (id BIGINT, item VARCHAR, qty INT, amount DOUBLE, ts TIMESTAMP);`} />
+<Ways sql={`CREATE TABLE orders (
+  id     BIGINT,
+  item   VARCHAR,
+  qty    INT,
+  amount DOUBLE,
+  ts     TIMESTAMP
+);`} />
 
 Every statement on this page runs the same way from SQL, Python (`db.sql(...)`), JavaScript
 (`await db.sql(...)`), the [shell](/pondra/start/shell/) and Postgres clients.
@@ -36,8 +42,13 @@ The column types are:
 make a table from a query, use `CREATE TABLE … AS SELECT`; the columns are the query's:
 
 ```sql
-INSERT INTO orders VALUES (1, 'tea', 2, 7.0, TIMESTAMP '2026-09-27 10:00:00'), (2, 'cake', 1, 4.5, TIMESTAMP '2026-09-27 11:00:00');
-CREATE TABLE tea_orders AS SELECT * FROM orders WHERE item = 'tea';
+INSERT INTO orders VALUES
+  (1, 'tea', 2, 7.0, TIMESTAMP '2026-09-27 10:00:00'),
+  (2, 'cake', 1, 4.5, TIMESTAMP '2026-09-27 11:00:00');
+
+-- Copy the tea orders into a table of their own
+CREATE TABLE tea_orders AS
+SELECT * FROM orders WHERE item = 'tea';
 ```
 
 A value that doesn't fit its column is refused, and the error names the value: `'abc'` into a
@@ -49,13 +60,19 @@ A value that doesn't fit its column is refused, and the error names the value: `
 Both hold on every door: `INSERT`, `POST /append`, `COPY`, Arrow Flight, Kafka, and `INSERT … SELECT`.
 
 ```sql
+-- An email is required, and a plan defaults to free
 CREATE TABLE accounts (
-  id BIGINT PRIMARY KEY,
+  id    BIGINT PRIMARY KEY,
   email VARCHAR NOT NULL,
-  plan VARCHAR DEFAULT 'free',
-  made TIMESTAMP DEFAULT now()
+  plan  VARCHAR DEFAULT 'free',
+  made  TIMESTAMP DEFAULT now()
 );
-INSERT INTO accounts (id, email) VALUES (1, 'ann@example.com'), (2, 'bo@example.com');
+
+INSERT INTO accounts (id, email) VALUES
+  (1, 'ann@example.com'),
+  (2, 'bo@example.com');
+
+-- Who has which plan
 SELECT id, email, plan FROM accounts ORDER BY id;
 ```
 
@@ -72,7 +89,11 @@ A row that breaks a rule is refused, and the error names the column:
 
 ```python
 import pondra
+
+# Connect to the node on this machine
 db = pondra.connect("http://localhost:8080")
+
+# A row with no email is refused
 try:
     db.sql("INSERT INTO accounts (id) VALUES (3)")
 except RuntimeError as e:
@@ -105,10 +126,24 @@ the row, use `INSERT OR REPLACE` or `INSERT … ON CONFLICT`; a load (`append`, 
 too. `UPDATE` and `DELETE` find rows by key.
 
 ```sql
-CREATE TABLE users (id BIGINT PRIMARY KEY, name VARCHAR, plan VARCHAR);
-INSERT INTO users VALUES (1, 'ann', 'free'), (2, 'bob', 'free');
+-- Each user has one row, keyed by id
+CREATE TABLE users (
+  id    BIGINT PRIMARY KEY,
+  name  VARCHAR,
+  plan  VARCHAR
+);
+
+INSERT INTO users VALUES
+  (1, 'ann', 'free'),
+  (2, 'bob', 'free');
+
+-- Bob upgrades: his row is replaced
 INSERT OR REPLACE INTO users VALUES (2, 'bob', 'pro');
+
+-- Ann leaves the table
 DELETE FROM users WHERE id = 1;
+
+-- Who is left
 SELECT * FROM users;
 ```
 
@@ -131,9 +166,21 @@ You only `INSERT` into it: `UPDATE` and `DELETE` are refused with SQLSTATE `0A00
 combine as they are read.
 
 ```sql
-CREATE TABLE totals (user VARCHAR PRIMARY KEY, n BIGINT MERGE sum, total DOUBLE MERGE sum);
-INSERT INTO totals VALUES ('ann', 1, 5.0), ('bob', 1, 2.0);
+-- Each user's count and total add up
+CREATE TABLE totals (
+  user  VARCHAR PRIMARY KEY,
+  n     BIGINT MERGE sum,
+  total DOUBLE MERGE sum
+);
+
+INSERT INTO totals VALUES
+  ('ann', 1, 5.0),
+  ('bob', 1, 2.0);
+
+-- A second order from ann adds to her total
 INSERT INTO totals VALUES ('ann', 1, 7.0);
+
+-- Each user's sums
 SELECT * FROM totals ORDER BY user;
 ```
 
@@ -152,9 +199,21 @@ On a keyed table, `SEQUENCE BY` makes the row with the latest event time current
 arrive. A late row doesn't replace a newer one.
 
 ```sql
-CREATE TABLE positions (vehicle VARCHAR PRIMARY KEY, ts TIMESTAMP, lat DOUBLE, lon DOUBLE) SEQUENCE BY ts;
+-- Each vehicle has one current position
+CREATE TABLE positions (
+  vehicle VARCHAR PRIMARY KEY,
+  ts      TIMESTAMP,
+  lat     DOUBLE,
+  lon     DOUBLE
+) SEQUENCE BY ts;
+
 INSERT INTO positions VALUES ('v1', TIMESTAMP '2026-09-27 10:05:00', 41.30, 69.28);
-INSERT OR REPLACE INTO positions VALUES ('v1', TIMESTAMP '2026-09-27 10:01:00', 41.20, 69.20);
+
+-- A late row does not replace the newer one
+INSERT OR REPLACE INTO positions VALUES
+  ('v1', TIMESTAMP '2026-09-27 10:01:00', 41.20, 69.20);
+
+-- The position with the latest event time
 SELECT * FROM positions;
 ```
 
@@ -172,7 +231,13 @@ On a keyed table, `TTL column + INTERVAL '…'` hides the rows whose timestamp c
 that, and a full compaction of the table deletes them.
 
 ```sql
-CREATE TABLE sessions (sid VARCHAR PRIMARY KEY, last_seen TIMESTAMP, page VARCHAR) TTL last_seen + INTERVAL '1 day';
+CREATE TABLE sessions (
+  sid       VARCHAR PRIMARY KEY,
+  last_seen TIMESTAMP,
+  page      VARCHAR
+)
+-- Sessions older than a day are hidden
+TTL last_seen + INTERVAL '1 day';
 ```
 
 ## Lay out the files
@@ -187,8 +252,14 @@ Two clauses decide how a table's files are written, and they combine with a key.
   With two or more columns the rows follow a Hilbert curve, so a filter on any one of them still skips
   most of a file.
 
-<Ways sql={`CREATE TABLE events (id BIGINT, user VARCHAR, amount DOUBLE, ts TIMESTAMP)
-  PARTITION BY day(ts) CLUSTER BY (user);`} />
+<Ways ours sql={`CREATE TABLE events (
+  id     BIGINT,
+  user   VARCHAR,
+  amount DOUBLE,
+  ts     TIMESTAMP
+)
+PARTITION BY day(ts)
+CLUSTER BY (user);`} />
 
 A filter on a time cut to its day or month skips files as a range of the time does:
 `date_trunc('month', ts) = '2026-04-01'`, `CAST(ts AS DATE) = '2026-04-09'`, `year(ts) = 2026`.
@@ -202,8 +273,15 @@ Both can change later, for the files written from then on (see `ALTER TABLE` bel
 others read it without going through Pondra:
 
 ```sql
-CREATE TABLE shipments (id BIGINT, city VARCHAR) WITH (publish = 'delta,iceberg');
+-- Keep it as Parquet, and as Delta and Iceberg too
+CREATE TABLE shipments (
+  id   BIGINT,
+  city VARCHAR
+) WITH (publish = 'delta,iceberg');
+
 INSERT INTO shipments VALUES (1, 'Tashkent');
+
+-- Write the newest rows to Parquet now
 CHECKPOINT;
 ```
 
@@ -226,9 +304,17 @@ A table belongs to a schema, `public` unless you name one. Its full name is `lak
 where the lake's name is its folder's (`./lake` is `lake`).
 
 ```sql
+-- A schema groups tables under one name
 CREATE SCHEMA sales;
+
+-- The orders, in the sales schema
 CREATE TABLE sales.orders (id BIGINT, region VARCHAR, amount DOUBLE);
-INSERT INTO sales.orders VALUES (1, 'eu', 5.0), (2, 'us', 7.5);
+
+INSERT INTO sales.orders VALUES
+  (1, 'eu', 5.0),
+  (2, 'us', 7.5);
+
+-- The orders from the eu region
 SELECT * FROM lake.sales.orders WHERE region = 'eu';
 ```
 
@@ -241,21 +327,38 @@ A lake is a database, and other lakes can be databases next to it. On a plain no
 makes a new lake in a folder beside this one and attaches it:
 
 ```sql
+-- A new lake next to this one, attached as archive
 CREATE DATABASE archive;
+
+-- Copy the sales orders into it
 CREATE TABLE archive.public.old_orders AS SELECT * FROM sales.orders;
-SELECT o.id, o.amount FROM archive.old_orders o JOIN sales.orders s USING (id) ORDER BY o.id;
+
+-- Join the two lakes on id
+SELECT o.id, o.amount
+FROM archive.old_orders o
+JOIN sales.orders s USING (id)
+ORDER BY o.id;
 ```
 
 To attach a lake that already exists, give its folder or bucket URL. `DETACH` lets go of it again:
 
 ```bash
-echo "CREATE TABLE customers (id BIGINT, name VARCHAR); INSERT INTO customers VALUES (1, 'ann')" | pondra crm
+echo "CREATE TABLE customers (id BIGINT, name VARCHAR);
+INSERT INTO customers VALUES (1, 'ann')" \
+  | pondra crm
 ```
 
 ```sql
+-- Attach the crm lake under its name
 ATTACH 'crm' AS crm;
+
+-- Add a customer
 INSERT INTO crm.customers VALUES (2, 'bob');
+
+-- The customers, by id
 SELECT * FROM crm.customers ORDER BY id;
+
+-- Let go of the lake again
 DETACH crm;
 ```
 
@@ -274,13 +377,29 @@ column's stored name, old rows read a new column as `NULL`, and Delta and Iceber
 column with a `DEFAULT` and a type that doesn't widen write the rows again, as said below.)
 
 ```sql
+-- Each reading has a sensor, a value and a note
 CREATE TABLE readings (sensor VARCHAR, value INT, note VARCHAR);
-INSERT INTO readings VALUES ('s1', 20, 'first'), ('s2', 21, 'second');
+
+INSERT INTO readings VALUES
+  ('s1', 20, 'first'),
+  ('s2', 21, 'second');
+
+-- Add a unit column
 ALTER TABLE readings ADD COLUMN unit VARCHAR;
+
+-- Rename value to celsius
 ALTER TABLE readings RENAME COLUMN value TO celsius;
+
+-- Widen celsius to BIGINT
 ALTER TABLE readings ALTER COLUMN celsius TYPE BIGINT;
+
+-- Drop the note column
 ALTER TABLE readings DROP COLUMN note;
+
+-- A value past the INT range fits now
 INSERT INTO readings VALUES ('s3', 5000000000, 'C');
+
+-- Every reading, by sensor
 SELECT * FROM readings ORDER BY sensor;
 ```
 
@@ -300,9 +419,16 @@ stay as they are, and `SELECT *`, `SHOW CREATE`, an `INSERT` without a column li
 Iceberg readers all list the new order.
 
 ```sql
+-- Move unit to sit after sensor
 ALTER TABLE readings ALTER COLUMN unit AFTER sensor;
+
+-- Add a site column at the front
 ALTER TABLE readings ADD COLUMN site VARCHAR FIRST;
+
+-- Values in the new column order
 INSERT INTO readings VALUES ('north', 's4', 'C', 22);
+
+-- The new reading
 SELECT * FROM readings WHERE sensor = 's4';
 ```
 
@@ -324,6 +450,7 @@ in the new order, and `ALTER MATERIALIZED VIEW` does the same and keeps the view
 takes its comments along, and `SHOW CREATE` gives the query as it now reads:
 
 ```sql
+-- The mean and the count per site
 CREATE MATERIALIZED VIEW per_site AS
 -- each site's readings
 SELECT site,
@@ -331,7 +458,11 @@ SELECT site,
        count(*) AS n
 FROM readings
 GROUP BY site;
+
+-- Put the count right after site
 ALTER MATERIALIZED VIEW per_site ALTER COLUMN n AFTER site;
+
+-- The view as it reads now
 SHOW CREATE MATERIALIZED VIEW per_site;
 ```
 
@@ -349,7 +480,10 @@ GROUP BY site;
 and on keyed tables `TTL` and `SEQUENCE BY` change too. Files written from then on follow them.
 
 ```sql
+-- Sort new files by user and amount
 ALTER TABLE events CLUSTER BY (user, amount);
+
+-- Publish new files as Delta
 ALTER TABLE events SET (publish = delta);
 ```
 
@@ -370,9 +504,17 @@ Some changes aren't possible, and the error says what to do instead:
 log stay the table's.
 
 ```sql
+-- A trips table with two rows
 CREATE TABLE trips (id BIGINT, city VARCHAR);
-INSERT INTO trips VALUES (1, 'Tashkent'), (2, 'Samarkand');
+
+INSERT INTO trips VALUES
+  (1, 'Tashkent'),
+  (2, 'Samarkand');
+
+-- Rename it to journeys
 ALTER TABLE trips RENAME TO journeys;
+
+-- Count the rows under the new name
 SELECT count(*) AS n FROM journeys;
 ```
 
@@ -419,7 +561,10 @@ SELECT count(*) AS n FROM journeys;
 spreads over a cluster like any query. A view can read other views.
 
 ```sql
+-- A view over the bigger orders
 CREATE VIEW big_orders AS SELECT * FROM orders WHERE amount > 5;
+
+-- Read the view
 SELECT * FROM big_orders;
 ```
 
@@ -433,10 +578,19 @@ which is kept up to date as rows arrive, is in [Views kept current](/pondra/guid
 ## Drop things
 
 ```sql
+-- Empty the journeys table, keeping it
 TRUNCATE journeys;
+
+-- Remove the view
 DROP VIEW big_orders;
+
+-- Remove the tea table
 DROP TABLE tea_orders;
+
+-- Remove the sessions table if it is there
 DROP TABLE IF EXISTS sessions;
+
+-- Remove the sales schema with its tables and views
 DROP SCHEMA sales CASCADE;
 ```
 
@@ -454,8 +608,18 @@ List what you have with the shell's `.tables`, or with SQL: `pondra.tables` give
 for the tools that read it (to it, a materialized view is a `BASE TABLE`).
 
 ```sql
-SELECT schema, name, kind FROM pondra.tables WHERE lake = 'lake' ORDER BY 1, 2;
-SELECT table_name FROM information_schema.tables WHERE table_catalog = 'lake' AND table_schema = 'public' ORDER BY 1;
+-- Each table, view and materialized view
+SELECT schema, name, kind
+FROM pondra.tables
+WHERE lake = 'lake'
+ORDER BY 1, 2;
+
+-- The same, for the tools that read information_schema
+SELECT table_name
+FROM information_schema.tables
+WHERE table_catalog = 'lake'
+  AND table_schema = 'public'
+ORDER BY 1;
 ```
 
 ## Write, audit, publish
@@ -472,11 +636,22 @@ rows, which a clone always does. A swap is refused for a published or shared tab
 materialized view or a task follows, and for tables that differ in more than their rows.
 
 ```sql
+-- Clone the table, which copies no file
 CREATE TABLE orders_wap CLONE orders;
+
+-- Add the new rows to the clone
 INSERT INTO orders_wap VALUES (3, 'tea', 1, 3.5, TIMESTAMP '2026-09-27 12:00:00');
+
+-- Swap the two tables in one commit
 ALTER TABLE orders SWAP WITH orders_wap;
+
+-- Orders has the new rows
 SELECT count(*) FROM orders;
+
+-- Swap back: the old rows return
 ALTER TABLE orders SWAP WITH orders_wap;
+
+-- Orders has the old rows again
 SELECT count(*) FROM orders;
 ```
 
