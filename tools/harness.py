@@ -28931,7 +28931,11 @@ def jsons():
         ported = [pg_same(f"{name}, the port", port_cells(as_text(sql)), name) for name, sql in queries]
         ported.append(pg_same("to_json and row_to_json per row, the port", port_cells(
             "SELECT id, (to_json(t))::text, (row_to_json(t))::text FROM (SELECT id, name, doc FROM d_json) t ORDER BY id"), "ROWS"))
-        return all(http) and all(ported)
+        # (an item with no name of its own is keyed as the door heads its column: at the port as Postgres does)
+        unnamed = "SELECT json_agg(t) AS v FROM (SELECT upper(name), id + 1 FROM d_json WHERE id = 1) t"
+        keyed = [json.loads(q(unnamed)[0]["v"]), json.loads(port_cells(as_text(unnamed))[0][0])]  # (HTTP heads it with its text)
+        info["json_agg of a subquery whose items have no names, over HTTP and the port"] = keyed
+        return all(http) and all(ported) and keyed == [[{"upper(name)": "ANN", "id + 1": 2}], [{"upper": "ANN", "?column?": 2}]]
 
     def wholes_typed():
         """psycopg hands json_agg's answer over as a list typed json (114); the port names the columns as Postgres does."""
@@ -29065,14 +29069,13 @@ def jsons():
         return all(http) and all(ported)
 
     def wholes_refusals():
-        """A whole row Pondra can't make is refused by name with its SQLSTATE, over HTTP and the port: a subquery's item with no name
-        (Postgres answers it, keyed 'upper'), a file's columns, DISTINCT over json (42883) and a json key (22023)."""
+        """A whole row Pondra can't make is refused by name with its SQLSTATE, over HTTP and the port: a file's columns, DISTINCT over
+        json (42883) and a json key (22023)."""
         import tempfile
         csv_path = os.path.join(tempfile.mkdtemp(prefix="pondra-csv-"), "wholes.csv")
         with open(csv_path, "w") as f:
             f.write("id,name\n1,ann\n")
-        cases = [("SELECT json_agg(t) FROM (SELECT upper(name) FROM d_json) t", "0A000", "needs a name for each of t's columns: give upper(name) an alias"),
-                 (f"SELECT json_agg(f) FROM read_csv('{csv_path}') f", "0A000", "needs f's columns: name them"),
+        cases = [(f"SELECT json_agg(f) FROM read_csv('{csv_path}') f", "0A000", "needs f's columns: name them"),
                  ("SELECT json_agg(DISTINCT doc) FROM d_json", "42883", None),
                  ("SELECT json_object_agg(doc, name) FROM d_json", "22023", None)]
         http, port = [], []
@@ -29080,7 +29083,7 @@ def jsons():
             status, got, body = err(sql)
             http.append(got == code and (words is None or words in body))
             port.append(port_error(sql) == code)
-        info["refusals: HTTP's SQLSTATE and the port's, per case (0A000 file, unnamed item; 42883; 22023)"] = [http, port]
+        info["refusals: HTTP's SQLSTATE and the port's, per case (0A000 file; 42883; 22023)"] = [http, port]
         return all(http) and all(port)
 
     def wholes_spread():
@@ -29586,7 +29589,7 @@ def jsons():
         check("a jsonb column with keys out of order and a duplicate key, nested by json_build_object, json_agg and jsonb_build_object, prints as jsonb does", wholes_jsonb)
         check("a jsonb column holds jsonb's text from every door (VALUES, SELECT, an append, COPY, UPDATE, a transaction): DISTINCT and GROUP BY count as Postgres 16 does", jdoor_doors)
         check("a maker in a WHERE clause and in a scalar subquery answers Postgres 16's rows, over HTTP and the port", wholes_nested)
-        check("a whole row Pondra can't make is refused by name: 0A000 for an unnamed item and a file's columns, 42883 for DISTINCT over json, 22023 for a json key", wholes_refusals)
+        check("a whole row Pondra can't make is refused by name: 0A000 for a file's columns, 42883 for DISTINCT over json, 22023 for a json key", wholes_refusals)
         check("json_agg over 3,000 rows in seven groups, on three nodes (spread=1) and one (spread=0): equal to each other and to Postgres 16's text", wholes_spread)
         check("a materialized view of json_agg(v ORDER BY v) GROUP BY k is filled, then answers what the query answers after an INSERT and after an UPDATE", wholes_materialized)
         check("setup: p (three parents) and c (four children, an orphan, a NULL document)", padding_setup)
@@ -38674,7 +38677,7 @@ def friendly():
     checks["TRY_CONVERT(INT, a column): refused by name, TRY_CAST named (SQL Server and MySQL put CONVERT's type on either side), 0A000"] = hd2 == "0A000" and "TRY_CAST(x AS type)" in body2
     checks["MySQL's TIMESTAMPDIFF: refused by name (whole units in MySQL, boundaries in Snowflake), date_diff named, 42883"] = st == 404 and hd == "42883" and "date_diff('hour', ts, ts)" in body
     # (11-01 audit L1, M6, M7: each refusal with its SQLSTATE, never XX000)
-    coded = {"SELECT TOP 10 PERCENT id FROM t": "0A000", "SELECT id FROM t FETCH FIRST 10 PERCENT ROWS ONLY": "0A000", "SELECT TOP 2 id FROM t LIMIT 3": "42601",
+    coded = {"SELECT TOP 101 PERCENT id FROM t": "22003", "SELECT id FROM t FETCH FIRST 2 ROWS WITH TIES": "42601", "SELECT TOP 2 id FROM t LIMIT 3": "42601",
              "SELECT string_agg(g, ',' ORDER BY id) WITHIN GROUP (ORDER BY id) AS s FROM t": "42601", "SELECT DATEDIFF(week, ts, ts) AS w FROM t": "22023",
              "SELECT strftime(ts, '%F') AS f FROM t": "22023", "UPSERT INTO t VALUES (1)": "0A000", "SELECT DATE_FORMAT(ts, '%Y %u') AS f FROM t": "22023",
              # (other databases' statements for what Pondra writes otherwise: `dialect_stmts.rs`)
@@ -38688,7 +38691,7 @@ def friendly():
         r = c.getresponse()
         r.read()
         got_codes[q_] = (r.status, r.getheader("x-pondra-sqlstate"))
-    checks["refused with their codes: TOP … PERCENT and FETCH … PERCENT 0A000, TOP with LIMIT and two ORDER BYs of WITHIN GROUP 42601, DATEDIFF(week, …) and a code DuckDB hasn't (%F) 22023"] = \
+    checks["refused with their codes: a share past 100% 22003, WITH TIES without ORDER BY, TOP with LIMIT and two ORDER BYs of WITHIN GROUP 42601, DATEDIFF(week, …) and a code DuckDB hasn't (%F) 22023"] = \
         all(st_ != 200 and hd_ == coded[q_] for q_, (st_, hd_) in got_codes.items())
     if not checks[list(checks)[-1]]:
         failed["coded refusals"] = got_codes
@@ -38788,8 +38791,7 @@ def friendly():
     share = [count("SELECT count(*) AS n FROM t USING SAMPLE 10%"), count("SELECT count(*) AS n FROM (SELECT * FROM t TABLESAMPLE SYSTEM (10)) s"),
              count("SELECT count(*) AS n FROM (SELECT * FROM t TABLESAMPLE (5 ROWS)) s")]
     checks["USING SAMPLE n ROWS / n%, TABLESAMPLE (n) / (n ROWS): samples of those sizes (TABLESAMPLE was ignored)"] = len(ids) == 7 and ids <= set(range(2000)) and 100 < share[0] < 320 and 100 < share[1] < 320 and share[2] == 5
-    refused = [_raises_text(lambda q=q: sql(A.port, q)) for q in ("SELECT id FROM t FETCH FIRST 10 PERCENT ROWS ONLY", "SELECT max_by(id, x) OVER (ORDER BY id) FROM t")]
-    checks["refused by name: FETCH … PERCENT, max_by(…) OVER (ORDER BY …)"] = "PERCENT" in refused[0] and "first_value" in refused[1]
+    checks["refused by name: max_by(…) OVER (ORDER BY …)"] = "first_value" in _raises_text(lambda: sql(A.port, "SELECT max_by(id, x) OVER (ORDER BY id) FROM t"))
     # json_extract with a column as its path: g names the key ('a' reads an object, 'b' and 'c' find none), JSON compared as parsed
     jp = "SELECT id, json_extract(j, g) AS v FROM t ORDER BY id LIMIT 20"
     (jcn, jgot), (jdn, jwant) = ours(jp), theirs(jp)

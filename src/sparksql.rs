@@ -12,7 +12,8 @@
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, SelectItem, SetExpr, TableFactor, UnaryOperator, VisitorMut};
 use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect, SparkSqlDialect};
-use datafusion::sql::sqlparser::parser::Parser;
+use datafusion::sql::sqlparser::parser::{Parser, ParserError};
+use datafusion::sql::sqlparser::tokenizer::Tokenizer;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 
@@ -161,7 +162,7 @@ pub fn statements_set(text: &str, settings: &[Option<&str>]) -> Result<Vec<ast::
 }
 
 fn turned(text: &str, zone: Option<&str>, last_win: bool) -> Result<Vec<ast::Statement>> {
-    let mut stmts = crate::parsed::settled(Parser::parse_sql(&Spark, &raw_strings(text)).context("Spark SQL")?)?;
+    let mut stmts = crate::parsed::settled(parsed(&raw_strings(text)).context("Spark SQL")?)?;
     crate::grouping::spark(&mut stmts);
     if let Some(ast::Statement::Delete(d)) = stmts.iter().find(|s| matches!(s, ast::Statement::Delete(d) if !d.tables.is_empty())) {
         // (Spark's DELETE takes one table; `DELETE t FROM t JOIN …` is MySQL's, which Pondra's SQL refuses too: `dialect_stmts`)
@@ -177,6 +178,15 @@ fn turned(text: &str, zone: Option<&str>, last_win: bool) -> Result<Vec<ast::Sta
     }
     crate::grouping::spelled(&mut stmts);
     Ok(stmts)
+}
+
+/// `text` read by Spark's grammar. (Its `TABLE t` is a query as Pondra's is, `whole_table`: the parser takes the two words after
+/// the name away, `TABLE t LIMIT 5`'s too.)
+fn parsed(text: &str) -> std::result::Result<Vec<ast::Statement>, ParserError> {
+    match crate::text::contains_ci(text, "table") {
+        true => Parser::new(&Spark).with_tokens_with_locations(crate::whole_table::written(Tokenizer::new(&Spark, text).tokenize_with_location()?)).parse_statements(),
+        false => Parser::parse_sql(&Spark, text),
+    }
 }
 
 /// Spark's raw strings, `r'…'` and `r"…"` (no escapes: `r'\d'` is `\d`), written as ordinary strings that read back the same
@@ -2053,6 +2063,19 @@ mod tests {
                      AND n IN (SELECT * FROM u) AND 5 < (SELECT 4 AS \"4\")"));
         assert!(super::statements_set("SELECT 1", &[Some("Mars/Olympus")]).unwrap_err().to_string().contains("'Mars/Olympus' isn't a time zone"));
         assert_eq!(super::statements("SELECT year(ts) AS y FROM t").unwrap()[0].to_string(), "SELECT spark_year(ts) AS y FROM t"); // (no zone: as it was)
+    }
+
+    /// `TABLE t` is a query wherever one may stand, with all that is written after it: a LIMIT after it was left out.
+    #[test]
+    fn a_table_named_where_a_query_stands_is_all_of_it() {
+        for (sql, want) in [
+            ("TABLE t LIMIT 5", "SELECT * FROM t LIMIT 5"),
+            ("SELECT a FROM t UNION ALL TABLE s.u ORDER BY 1", "SELECT a FROM t UNION ALL SELECT * FROM s.u ORDER BY 1"),
+            ("SELECT * FROM (TABLE t) AS x WHERE a = 'it\\'s TABLE u'", "SELECT * FROM (SELECT * FROM t) AS x WHERE a = 'it''s TABLE u'"),
+            ("INSERT INTO a TABLE b", "INSERT INTO a SELECT spark_stored(COLUMNS(*), 'UTC') FROM (SELECT * FROM b) AS __spark_written"),
+        ] {
+            assert_eq!(super::statements(sql).unwrap()[0].to_string(), want, "{sql}");
+        }
     }
 
     /// In a session's zone, what a write gives a TIMESTAMP column is read there too (12-05 audit H3, `zones::written`): an

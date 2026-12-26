@@ -28,6 +28,10 @@ SETUP = [
 FORMS = {
     "FROM-first, no SELECT": "FROM u",
     "FROM-first with SELECT after": "FROM u SELECT id * 2 AS d",
+    "FROM-first after a WITH": "WITH a AS (SELECT id + 1 AS n FROM u) FROM a WHERE n > 2",
+    "TABLE as a query": "WITH a AS (TABLE u) TABLE a ORDER BY id LIMIT 2",
+    "FROM a DESCRIBE": "SELECT column_name FROM (DESCRIBE u) ORDER BY 1",
+    "FROM a SUMMARIZE": "SELECT column_name, count FROM (SUMMARIZE u) ORDER BY 1",
     "GROUP BY ALL": "SELECT k, g, sum(x) AS s FROM t GROUP BY ALL",
     "ORDER BY ALL": "SELECT k, id FROM t ORDER BY ALL",
     "#n in GROUP BY and ORDER BY": "SELECT #2 AS y, count(*) AS n FROM u GROUP BY #2 ORDER BY #2 DESC, #1",

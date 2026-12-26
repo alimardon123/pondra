@@ -32,7 +32,7 @@ pub(crate) fn read(sql: &str, stmts: &mut [Statement]) -> bool {
         match stmt {
             Statement::CreateView(v) if !v.materialized => continue,
             Statement::CreateTable(_) | Statement::CreateView(_) => {
-                changed |= crate::headings::made(std::slice::from_mut(stmt)); // (its columns are headed as they were written)
+                changed |= crate::headings::within(stmt) | crate::headings::made(std::slice::from_mut(stmt)); // (its columns are headed as they were written)
                 crate::headings::kept(stmt, &mut read);
                 if let (Statement::CreateView(v), Statement::CreateView(read)) = (&mut *stmt, &mut read) {
                     called_as(&mut v.query, &mut read.query);
@@ -40,7 +40,10 @@ pub(crate) fn read(sql: &str, stmts: &mut [Statement]) -> bool {
                     continue;
                 }
             }
-            Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) | Statement::Explain { .. } | Statement::Prepare { .. } | Statement::Declare { .. } => {}
+            Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) | Statement::Explain { .. } | Statement::Prepare { .. } | Statement::Declare { .. } => {
+                changed |= crate::headings::within(stmt);
+                crate::headings::kept(stmt, &mut read);
+            }
             _ => continue,
         }
         *stmt = read;

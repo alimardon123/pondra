@@ -103,6 +103,9 @@ impl VisitorMut for Keys {
     fn post_visit_query(&mut self, q: &mut Query) -> ControlFlow<anyhow::Error> {
         self.asks.leave();
         if self.queries.pop() == Some(true) && !self.asks.collecting() {
+            if let Err(e) = crate::friendly::top(q) {
+                return ControlFlow::Break(e); // (a `TOP n` is the query's, not its list's)
+            }
             self.changed |= over_the_list(q);
         }
         ControlFlow::Continue(())
@@ -269,7 +272,7 @@ pub(crate) fn keys(q: &Query, alias: Option<&Ident>, list_reads_aliases: bool) -
     let can_hide = select.is_some_and(|s| s.distinct.is_none() && !matches!(s.group_by, GroupByExpr::All(_)));
     // (a `*` may give a column the name of an item beside it, which outside is then neither: the key is hidden, not named)
     let starred = select.is_some_and(|s| s.projection.iter().any(|p| matches!(p, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))));
-    let by_name = crate::friendly::limits_percent(q); // (`LIMIT 25%` reads its keys as the answer's columns, each by a name)
+    let by_name = crate::friendly::share_of(q).is_some(); // (`LIMIT 25%` and WITH TIES read their keys as the answer's columns, each by a name)
     let same = |a: &Ident, b: &Ident| ident(a) == ident(b);
     let column = |name: &Ident| match alias {
         Some(alias) => Expr::CompoundIdentifier(vec![alias.clone(), name.clone()]),
@@ -278,10 +281,16 @@ pub(crate) fn keys(q: &Query, alias: Option<&Ident>, list_reads_aliases: bool) -
     let (mut said, mut hidden) = (vec![], vec![]);
     for item in items {
         let expr = match bare_key(&item.expr) {
-            // (a position: the same column outside, since the hidden keys come after q's own)
-            e @ Expr::Value(v) if matches!(v.value, Value::Number(..)) => e.clone(),
-            // (DuckDB's `#2`, which `friendly.rewrite` makes one)
-            e if crate::friendly::position(e).is_some() => crate::friendly::number(crate::friendly::position(e)?),
+            // (a position, or DuckDB's `#2`, which `friendly.rewrite` makes one: the same column outside, since the hidden keys come
+            // after q's own; where a name is asked for and the item has none, a copy of it)
+            e if at_place(e).is_some() => match at_place(e).filter(|_| by_name && can_hide && !starred).and_then(|at| unnamed(select?, at)) {
+                Some(item) => {
+                    let name = format!("{HIDDEN}_{}", hidden.len());
+                    hidden.push((name.clone(), item.clone()));
+                    column(&Ident::new(name))
+                }
+                None => crate::friendly::number(at_place(e)?),
+            },
             Expr::Identifier(i) if named.iter().any(|(n, _)| same(n, i)) => column(i),
             // (DuckDB's `ORDER BY ALL`, as GenericDialect reads it: a word, which a pass of its own may take; left as it is)
             Expr::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("all") => return None,
@@ -311,6 +320,25 @@ pub(crate) fn keys(q: &Query, alias: Option<&Ident>, list_reads_aliases: bool) -
         said.push(OrderByExpr { expr, options: item.options.clone(), with_fill: None });
     }
     Some((OrderByKind::Expressions(said), hidden))
+}
+
+/// The place in the select list a key names: `2`, or DuckDB's `#2`.
+fn at_place(key: &Expr) -> Option<usize> {
+    match key {
+        Expr::Value(v) => match &v.value {
+            Value::Number(n, _) => n.parse().ok(),
+            _ => None,
+        },
+        e => crate::friendly::position(e),
+    }
+}
+
+/// `s`'s item at `place` (from 1), where it has no name of its own: `count(*)`.
+fn unnamed(s: &Select, place: usize) -> Option<&Expr> {
+    match s.projection.get(place.checked_sub(1)?)? {
+        SelectItem::UnnamedExpr(e) if !matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) => Some(e),
+        _ => None,
+    }
 }
 
 /// `q`'s ORDER BY said over its select list, as the module says; whether it could be.

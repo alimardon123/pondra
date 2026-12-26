@@ -77,7 +77,7 @@ pub struct Pass {
     pub name: &'static str,
     pub order: u16,
     /// Lower-case words, each a trigger where it stands whole: no ASCII letter, digit or `_` just before or after it. One
-    /// written `^from` triggers only where a query may begin: first in the text or after `;`, `(` or the word AS, with
+    /// written `^from` triggers only where a query may begin: first in the text or after `;`, `(`, AS or FOR, with
     /// whitespace between (and anywhere in a text with a comment, which may stand between).
     pub words: Vec<&'static str>,
     /// Marks, each a trigger anywhere (case aside): pieces in a row, with any whitespace (or none) between two pieces,
@@ -488,14 +488,17 @@ impl Automaton {
     }
 }
 
-/// Whether a query may begin at `at` in `sql` (a `^word`'s trigger): first in the text, or after `;`, `(` or the word AS,
-/// with whitespace between; anywhere in a text with a comment (`--`, `/*`: `commented`, asked once a text), which may stand
+/// Whether a query may begin at `at` in `sql` (a `^word`'s trigger): first in the text, or after `;`, `(` or the word AS or
+/// FOR (a cursor's query), with whitespace between; anywhere in a text with a comment (`--`, `/*`: `commented`, asked once a text), which may stand
 /// between, so a trigger stays a superset of where its hook reads.
 fn begins(sql: &str, at: usize, commented: impl Fn() -> bool) -> bool {
     let before = sql.get(..at).unwrap_or("").trim_end();
     let b = before.as_bytes();
-    let as_word = b.len() >= 2 && b[b.len() - 2..].eq_ignore_ascii_case(b"as") && !(b.len() > 2 && (b[b.len() - 3].is_ascii_alphanumeric() || b[b.len() - 3] == b'_'));
-    before.is_empty() || before.ends_with([';', '(']) || as_word || commented()
+    let after = |word: &[u8]| {
+        let at = b.len().checked_sub(word.len());
+        at.is_some_and(|at| b[at..].eq_ignore_ascii_case(word) && !(at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_')))
+    };
+    before.is_empty() || before.ends_with([';', '(']) || after(b"as") || after(b"for") || commented()
 }
 
 /// Whether `rest`'s pieces follow `at` in `sql`, in a row, with any whitespace or comment before each (case aside):
@@ -630,17 +633,17 @@ pub mod tests {
         assert_eq!(fired(), short);
     }
 
-    /// A word written `^from` triggers only where a query may begin: first, or after `;`, `(` or AS; anywhere once the
+    /// A word written `^from` triggers only where a query may begin: first, or after `;`, `(`, AS or FOR; anywhere once the
     /// text has a comment, which may stand between.
     #[test]
     fn a_start_word_triggers_where_a_query_begins() {
         let mut s = Passes::default();
         s.add(pass("a.first", Phase::Wants, 1, &["^from"], &[]));
         let fired = |sql: &str| s.fired(sql).has(0);
-        for sql in ["FROM t WHERE x > 1", "  from t", "SELECT 1; FROM t", "SELECT * FROM (FROM t GROUP BY g) s", "CREATE VIEW v AS\n FROM t", "WITH c AS (FROM t) FROM c", "SELECT 1 -- x\nFROM t"] {
+        for sql in ["FROM t WHERE x > 1", "  from t", "SELECT 1; FROM t", "SELECT * FROM (FROM t GROUP BY g) s", "CREATE VIEW v AS\n FROM t", "WITH c AS (FROM t) FROM c", "DECLARE c CURSOR FOR FROM t", "SELECT 1 -- x\nFROM t"] {
             assert!(fired(sql), "{sql}");
         }
-        for sql in ["SELECT * FROM t", "SELECT trim(both FROM x)", "SELECT x alias FROM t", "SELECT 1 AS has_from FROM t", "SELECT a fromage"] {
+        for sql in ["SELECT * FROM t", "SELECT trim(both FROM x)", "SELECT x alias FROM t", "SELECT 1 AS has_from FROM t", "SELECT a fromage", "SELECT x AS a_for FROM t"] {
             assert!(!fired(sql), "{sql}");
         }
     }

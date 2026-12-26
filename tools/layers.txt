@@ -302,6 +302,7 @@ true_orders engine
 whole_groups engine
 whole_windows engine
 whole_rows engine
+whole_table engine
 numbers_in_turn engine
 numbers_in_order engine
 oom engine

@@ -330,7 +330,8 @@ Gives columns new names, and keeps the rest of `*`.
 
 ### Start with FROM
 
-Names the table first, then the clauses in any order, as DuckDB does. A bare `FROM orders` is every column.
+Names the table first, then the clauses in any order, as DuckDB does. A bare `FROM orders` is every column,
+and so is `TABLE orders`, as in Postgres.
 
 **When to use it:** you think of the table first, and write its columns after.
 
@@ -1006,8 +1007,9 @@ ORDER BY item NULLS LAST;
   name wins.
 - A column that is neither grouped nor summed is refused, and so is a misspelled column. The error names the
   column it may have meant.
-- `FETCH FIRST n ROWS ONLY` is `LIMIT n`. `LIMIT 25%` gives a quarter of the rows, rounded down, and a share
-  over 100% is refused (`22003`).
+- `FETCH FIRST n ROWS ONLY` is `LIMIT n`. With `WITH TIES` in place of `ONLY` it also gives every row that ties
+  with the last one by the `ORDER BY`.
+- `LIMIT 25%` gives a quarter of the rows, rounded down, and a share over 100% is refused (`22003`).
 - `* LIKE 'i%'`, `* ILIKE`, `* NOT LIKE`, `* SIMILAR TO` and DuckDB's `#1` for the first column are also
   accepted.
 
