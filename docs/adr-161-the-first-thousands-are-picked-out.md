@@ -14,13 +14,12 @@ held on to had doubled. So the first 100,000 of a million rows took 195 ms where
 `TopK` (`datafusion-physical-plan`, `topk/kept.rs`) lets the rows that may be among the best gather, and now and then picks the best `k` of them out.
 
 1. **A pick is one pass** (`select_nth_unstable`), not a sort. It also tells the worst of the best `k`, which is what a later row has to beat and what the
-   scan below skips files, row groups and rows by. Up to 4,096 rows there is a pick after each batch that brought one, so the worst is known as exactly as
-   before; past that, once a quarter more than `k` have gathered. A sort whose rows come in the order of its first keys picks after each batch whatever `k`
-   is: it may stop there.
+   scan below skips files, row groups and rows by. Up to 4,096 rows there is a pick after each batch that brought one, and within a batch once twice
+   `k` have gathered, so the worst is known as exactly as before; past that, once a quarter more than `k` have gathered.
 2. **A row is 32 bytes**: the first 16 of its key as one number, and where it lies. The rest of a longer key (a text, two numbers) is looked at only where
    those are the same.
-3. **Rows are copied out of their batches as they come**, where they are fewer than half of one, so a batch isn't held for the few rows of it. The kept rows
-   are copied together once twice as many are held.
+3. **Rows are copied out of their batches as they come**, where they are fewer than half of one, and their texts with them, so a batch isn't held for
+   the few rows of it. The kept rows are copied together once twice as many are held, or once 8 MB, and half of all, is of rows that went.
 4. **Rows that tie by every key stay in the order they came.** They came in any order before.
 5. **The answer is copied out a batch at a time**, as it is read, and its memory is counted until its end.
 

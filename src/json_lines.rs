@@ -318,11 +318,6 @@ pub enum Ends {
     At(Box<dyn FnMut(&[u8]) -> Option<usize> + Send>),
 }
 
-impl Ends {
-    /// Each row is a line.
-    pub fn line() -> Ends { Ends::At(Box::new(|bytes| bytes.iter().rposition(|b| *b == b'\n').map(|at| at + 1))) }
-}
-
 /// A file's pieces joined and cut again, `least` bytes each or more, so that each ends where a row does.
 pub fn whole_rows(bytes: Pieces, ends: Ends, least: usize) -> Pieces {
     let state = Whole { input: bytes, ends, out: vec![], ended: 0, least, done: false };
@@ -543,7 +538,7 @@ mod tests {
         for (text, rows) in [(&list, true), (&a_line, true), (&a_line, false)] {
             for (cut, least) in [(1, 0), (7, 100), (64, 100), (1000, 300), (100_000, 300), (64, 100_000)] {
                 let input: Vec<_> = text.as_bytes().chunks(cut).map(|p| Ok(Bytes::copy_from_slice(p))).collect();
-                let pieces: Vec<Bytes> = whole_rows(futures::stream::iter(input).boxed(), if rows { Ends::Object(Rows::new()) } else { Ends::line() }, least).try_collect().await.unwrap();
+                let pieces: Vec<Bytes> = whole_rows(futures::stream::iter(input).boxed(), if rows { Ends::Object(Rows::new()) } else { Ends::At(Box::new(|bytes| bytes.iter().rposition(|b| *b == b'\n').map(|at| at + 1))) }, least).try_collect().await.unwrap();
                 assert!(pieces.iter().all(|p| p.starts_with(b"{\"a\"") && p.ends_with(b"}\n")), "cut at {cut}, {least} or more");
                 assert!(pieces[..pieces.len() - 1].iter().all(|p| p.len() + cut + 60 >= least), "cut at {cut}, {least} or more");
                 assert_eq!(pieces.concat(), a_line.as_bytes(), "cut at {cut}, {least} or more");

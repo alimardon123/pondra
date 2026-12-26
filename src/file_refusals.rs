@@ -116,12 +116,14 @@ impl Files {
             return Some(late_key(&path, key));
         }
         let list = rest.starts_with("expected [ ");
-        let value = match rest.strip_prefix("failed to parse ") {
-            Some(of) => match of.strip_prefix('"') {
+        let decimal = || rest.strip_prefix("can't parse the string value ").and_then(|r| r.strip_suffix(" to decimal")).or_else(|| rest.strip_prefix("parse decimal overflow (")?.strip_suffix(')'));
+        let value = match (rest.strip_prefix("failed to parse "), decimal()) {
+            (Some(of), _) => match of.strip_prefix('"') {
                 Some(text) => text.split_once("\" as ")?.0,
                 None => of.split_once(" as ")?.0,
             },
-            None => {
+            (None, Some(text)) => text,
+            (None, None) => {
                 let value = rest.strip_prefix("expected ")?.split_once(" got ")?.1;
                 value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value)
             }
@@ -282,6 +284,12 @@ mod tests {
         assert_eq!(refused(r#"{"v": 99999999999999999999}"#).1, "22003");
         let said = scan("read_json", &columns, r#""v" BIGINT"#);
         assert_eq!(told(&said, decode(columns.clone(), true, r#"{"v": "x"}"#).unwrap_err()).0, r#"invalid input syntax for type bigint: "x" (a.x, column v)"#, "a type the statement names is no guess");
+        // (a decimal in an object, whose text the parser refuses)
+        let columns: SchemaRef = Arc::new(Schema::new(vec![Field::new_struct("o", vec![Field::new("d", DataType::Decimal128(9, 2), true)], true)]));
+        let said = scan("read_json", &columns, r#""o" STRUCT(d DECIMAL(9,2))"#);
+        let refused = |row: &str| told(&said, decode(columns.clone(), true, row).expect_err(row));
+        assert_eq!(refused(r#"{"o": {"d": "abc"}}"#), (r#"invalid input syntax for type numeric: "abc" (a.x, column o.d)"#.to_string(), "22P02"));
+        assert_eq!(refused(r#"{"o": {"d": 12345678901}}"#), ("numeric field overflow (a.x, column o.d)".to_string(), "22003"));
         // (any other error is the reader's)
         assert!(!matches!(f.refused(ArrowError::JsonError("no value".to_string()).into(), "a.x", false), DataFusionError::External(_)));
         assert!(!matches!(f.refused(ArrowError::ParseError("x".to_string()).into(), "a.x", false), DataFusionError::External(_)));

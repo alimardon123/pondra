@@ -809,6 +809,33 @@ mod tests {
         }
     }
 
+    /// A compressed JSON file of 4 MB that starts with one object a line is read right where a later object runs over lines, wherever a
+    /// piece ends. A row with a key no column has refuses the read, but not a query that has enough rows before it.
+    #[tokio::test]
+    async fn a_compressed_json_files_objects_may_lie_anyhow_past_its_first() {
+        let text_of = |bad: Option<usize>| -> String {
+            let row = |i: usize| match i {
+                _ if Some(i) == bad => format!("{{\"id\": {i}, \"other\": 1}}\n"),
+                _ if i > 5_000 && i % 3 == 0 => format!("{{\n  \"id\": {i},\n  \"text\": \"{{\\\"{i}\"\n}}\n"),
+                _ => format!("{{\"id\": {i}, \"text\": \"{}\"}}\n", "p".repeat(60 + i % 50)),
+            };
+            (0..45_000).map(row).collect()
+        };
+        let read = async |text: String| {
+            assert!(text.len() > 3 * MB);
+            let mut gz = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+            std::io::Write::write_all(&mut gz, text.as_bytes()).unwrap();
+            frame_in(&SessionContext::new(), "json", &[("x.json.gz", gz.finish().unwrap())], &[("compression", "gzip")]).await.unwrap()
+        };
+        let (names, types, good) = read(text_of(None)).await;
+        assert_eq!((names.as_str(), types.as_str()), ("id text", "Int64 Utf8"));
+        let want: Vec<String> = (0..45_000).map(|i| if i > 5_000 && i % 3 == 0 { format!("{i},{{\"{i}") } else { format!("{i},{}", "p".repeat(60 + i % 50)) }).collect();
+        assert!(rows(good).await.unwrap() == want.join(" "));
+        let refused = read(text_of(Some(9_000))).await.2;
+        assert_eq!(rows(refused.clone().limit(0, Some(2)).unwrap()).await.unwrap(), want[..2].join(" "));
+        assert!(rows(refused).await.unwrap_err().to_string().contains("other"));
+    }
+
     /// A file of 12 MB whose values hold line ends only past its first 5 MB is read in ranges, one of which would cut such a value: it is
     /// refused, unless the statement says `newlines_in_values`, and then it is read right. (The range that ends inside a value and the
     /// one that begins there are read at once: either may refuse, and both name the option.)

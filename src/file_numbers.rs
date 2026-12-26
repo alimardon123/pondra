@@ -215,7 +215,7 @@ impl FileSource for JsonText {
         let strict = self.guessed && !file.fields().is_empty() && self.projection.file_indices.len() == file.fields().len();
         let columns = Arc::new(file.project(&self.projection.file_indices)?);
         let files = Files { function: "read_json", columns, said: self.said.clone() };
-        let opener = Arc::new(Opener { store, files, rows: self.rows, compression: conf.file_compression_type, strict, whole: self.whole });
+        let opener = Arc::new(Opener { store, files, rows: self.rows, compression: conf.file_compression_type, strict, whole: self.whole, reads: Beside::of(conf) });
         ProjectionOpener::try_new(self.projection.clone(), opener, file)
     }
 
@@ -249,6 +249,7 @@ struct Opener {
     compression: FileCompressionType,
     strict: bool,
     whole: bool,
+    reads: Beside,
 }
 
 impl FileOpener for Opener {
@@ -258,7 +259,7 @@ impl FileOpener for Opener {
             return Err(DataFusionError::Internal("a JSON file read whole is never read by a range of its bytes".to_string()));
         }
         let (store, files, compression, whole) = (self.store.clone(), self.files.clone(), self.compression, self.whole);
-        let (strict, rows) = (self.strict, self.rows);
+        let (strict, rows, reads) = (self.strict, self.rows, self.reads);
         Ok(Box::pin(async move {
             let (at, size, name) = (file.object_meta.location.clone(), file.object_meta.size, name_of(&file));
             let bytes = match file.range {
@@ -269,13 +270,11 @@ impl FileOpener for Opener {
             let columns = files.columns.clone();
             let decoder = move || ReaderBuilder::new(columns.clone()).with_coerce_primitive(true).with_strict_mode(strict).with_batch_size(rows).build_decoder();
             let rows = match whole || compression != FileCompressionType::UNCOMPRESSED {
-                true => {
-                    let ends = if whole { Ends::Object(Rows::new()) } else { Ends::line() };
-                    read_beside(whole_rows(bytes, ends, PIECE), move |_, piece| {
-                        let decoder = decoder.clone();
-                        async move { decoded(piece, decoder()?) }
-                    })
-                }
+                // (one object a line is what the file's first ones show: a later one may lie anyhow)
+                true => read_beside(whole_rows(bytes, Ends::Object(Rows::new()), reads.piece), reads.at_once, move |_, piece| {
+                    let decoder = decoder.clone();
+                    async move { decoder().map_or_else(|e| vec![Err(e.into())], |decoder| decoded(piece, decoder)) }
+                }),
                 false => deserialize_stream(bytes.fuse(), DecoderDeserializer::new(JsonDecoder::new(decoder()?))).map_err(DataFusionError::from).boxed(),
             };
             Ok(rows.map_err(move |e| files.refused(e, &name, false)).boxed())
@@ -283,32 +282,62 @@ impl FileOpener for Opener {
     }
 }
 
-/// The bytes of a file read together, where its text can only be gone through from its start: a list, a compressed file, or a CSV file
-/// whose values hold line ends.
-const PIECE: usize = 1 << 20;
+/// How a file is read whose text can only be gone through from its start: a list, a compressed file, or a CSV file whose values hold
+/// line ends.
+#[derive(Clone, Copy)]
+struct Beside {
+    /// The bytes read together, at least.
+    piece: usize,
+    /// How many pieces are read at once.
+    at_once: usize,
+}
+
+impl Beside {
+    /// The files a scan has open at the same time share the cores: a piece's rows are held until those before it are taken. A query of
+    /// so many rows and no more is better off with the first ones alone.
+    fn of(scan: &FileScanConfig) -> Beside {
+        let cores = crate::env::cores();
+        match scan.limit {
+            Some(_) => Beside { piece: 1 << 16, at_once: 1 },
+            None => Beside { piece: 1 << 20, at_once: (2 * cores / scan.file_groups.len().max(1)).clamp(cores.min(2), cores) },
+        }
+    }
+}
 
 /// The rows `read` finds in `pieces`, each some whole rows of a file, in their order. Whoever goes through the file's text is one core,
-/// so the pieces are read on the others, one a core at most.
-fn read_beside<F>(pieces: Pieces, read: impl Fn(usize, Bytes) -> F + Send + 'static) -> BoxStream<'static, Result<RecordBatch>>
+/// so the pieces are read on the others. The rows before a refused one are given, then the refusal.
+fn read_beside<F>(pieces: Pieces, at_once: usize, read: impl Fn(usize, Bytes) -> F + Send + 'static) -> BoxStream<'static, Result<RecordBatch>>
 where
-    F: Future<Output = Result<Vec<RecordBatch>>> + Send + 'static,
+    F: Future<Output = Vec<Result<RecordBatch>>> + Send + 'static,
 {
     let read = pieces.enumerate().map(move |(at, piece)| {
         let rows = piece.map(|piece| SpawnedTask::spawn(read(at, piece)));
-        async move { rows?.join_unwind().await.map_err(|e| DataFusionError::External(Box::new(e)))? }
+        async move {
+            let rows = match rows {
+                Ok(rows) => rows.join_unwind().await.unwrap_or_else(|e| vec![Err(DataFusionError::External(Box::new(e)))]),
+                Err(e) => vec![Err(e)],
+            };
+            futures::stream::iter(rows)
+        }
     });
-    read.buffered(crate::env::cores()).map_ok(|rows| futures::stream::iter(rows.into_iter().map(Ok))).try_flatten().boxed()
+    read.buffered(at_once).flatten().boxed()
 }
 
-/// The rows of `piece`, some whole objects.
-fn decoded(mut piece: Bytes, mut decoder: Decoder) -> Result<Vec<RecordBatch>> {
+/// The rows of `piece`, some whole objects, up to one that is refused.
+fn decoded(mut piece: Bytes, mut decoder: Decoder) -> Vec<Result<RecordBatch>> {
     let mut rows = vec![];
     loop {
-        let used = decoder.decode(&piece)?;
-        bytes::Buf::advance(&mut piece, used);
-        match decoder.flush()? {
-            Some(batch) => rows.push(batch),
-            None => return Ok(rows),
+        let next = decoder.decode(&piece).and_then(|used| {
+            bytes::Buf::advance(&mut piece, used);
+            decoder.flush()
+        });
+        match next {
+            Ok(Some(batch)) => rows.push(Ok(batch)),
+            Ok(None) => return rows,
+            Err(e) => {
+                rows.push(Err(e.into()));
+                return rows;
+            }
         }
     }
 }
@@ -379,11 +408,12 @@ impl FileSource for CsvText {
         let compression = conf.file_compression_type;
         // (a query of so many rows and no more is better off with the first ones alone)
         let pieces = conf.limit.is_none() && (compression.is_compressed() || !self.inner.supports_repartitioning());
+        let reads = Beside::of(conf);
         // (of the settings the opener reads the compression alone, and neither a range nor a piece has one: the scan's list of files isn't
         // copied for it)
         let conf = FileScanConfigBuilder::new(conf.object_store_url.clone(), conf.file_source.clone()).build();
         let files = Files { function: "read_csv", columns: self.inner.table_schema().file_schema().clone(), said: self.said.clone() };
-        Ok(Arc::new(CsvRanges { source: self.clone(), store, conf: Arc::new(conf), partition, whole, pieces: pieces.then_some(compression), files }))
+        Ok(Arc::new(CsvRanges { source: self.clone(), store, conf: Arc::new(conf), partition, whole, pieces: pieces.then_some(compression), reads, files }))
     }
 
     fn table_schema(&self) -> &TableSchema { self.inner.table_schema() }
@@ -420,6 +450,7 @@ struct CsvRanges {
     partition: usize,
     whole: Arc<dyn FileOpener>,
     pieces: Option<FileCompressionType>,
+    reads: Beside,
     files: Files,
 }
 
@@ -434,17 +465,19 @@ impl CsvRanges {
         let later = first.clone().with_csv_options(CsvOptions { has_header: Some(false), ..self.source.options.clone() });
         let sources: [Arc<dyn FileSource>; 2] = [self.source.inner.clone(), Arc::new(later)];
         let ends = Records::new(&syntax_of(&self.source.options), true).cuts();
-        let (store, conf, partition, files, name) = (self.store.clone(), self.conf.clone(), self.partition, self.files.clone(), name_of(&file));
+        let (store, conf, partition, reads, files, name) = (self.store.clone(), self.conf.clone(), self.partition, self.reads, self.files.clone(), name_of(&file));
         Ok(Box::pin(async move {
             let bytes = crate::buckets::streamed(store.get(&file.object_meta.location).await?);
             let bytes = compression.convert_stream(bytes.map_err(DataFusionError::from).boxed())?;
-            let rows = read_beside(whole_rows(bytes, ends, PIECE), move |at, piece| {
+            let rows = read_beside(whole_rows(bytes, ends, reads.piece), reads.at_once, move |at, piece| {
                 let (source, conf, mut file, store) = (sources[at.min(1)].clone(), conf.clone(), file.clone(), InMemory::new());
                 (file.object_meta.size, file.range) = (piece.len() as u64, None);
-                async move {
+                let read = async move {
                     store.put(&file.object_meta.location, piece.into()).await?;
-                    source.create_file_opener(Arc::new(store), &conf, partition)?.open(file)?.await?.try_collect().await
-                }
+                    source.create_file_opener(Arc::new(store), &conf, partition)?.open(file)?.await?.try_collect::<Vec<_>>().await
+                };
+                // (all of a piece's rows or its refusal: that counts its lines from the piece's start)
+                read.map(|rows| rows.map_or_else(|e: DataFusionError| vec![Err(e)], |rows| rows.into_iter().map(Ok).collect()))
             });
             // (Arrow counts the lines of a piece from its start: those before it are added)
             let mut lines = 0;
