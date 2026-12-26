@@ -47,8 +47,9 @@ use std::sync::Arc;
 const REPEATS: usize = 8;
 /// The rows that show whether a side's keys repeat, where nothing is known of them.
 const LOOK: usize = 32 << 10;
-/// The keys a partition's set holds at most.
+/// The keys a partition's set holds at most, and their bytes.
 const MOST: usize = 1 << 20;
+const ROOM: usize = 256 << 20;
 
 /// A row of each key of a step's input, about (`LeanExec`).
 #[derive(Debug, Clone)]
@@ -90,7 +91,9 @@ impl EachKey {
     fn new_rows(&self, met: &mut Option<Met>, batch: RecordBatch) -> Result<Option<RecordBatch>> {
         let Some(set) = met else { return Ok(Some(batch)) };
         let new = set.new_rows(&self.keys, &batch)?;
-        if !set.fits() || (self.known.is_none() && set.rows >= LOOK && !self.pays(set.rows, set.keys.len())) {
+        // (what the tables told may rest on a guess of what a filter keeps: far past it, the rows show)
+        let shown = set.rows >= LOOK && self.known.is_none_or(|told| set.keys.len() > 2 * told);
+        if !set.fits() || (shown && !self.pays(set.rows, set.keys.len())) {
             *met = None;
         }
         Ok(new)
@@ -129,7 +132,7 @@ impl Met {
     }
 
     /// Whether the set is small enough to keep, and the query's memory has the room.
-    fn fits(&mut self) -> bool { self.keys.len() <= MOST && self.room.try_resize(self.keys.size()).is_ok() }
+    fn fits(&mut self) -> bool { self.keys.len() <= MOST && self.keys.size() <= ROOM && self.room.try_resize(self.keys.size()).is_ok() }
 }
 
 /// The rule: the side of each semi, anti or mark join that only says which keys are there hands each on about once. It runs
@@ -150,20 +153,34 @@ fn asked_of(join: &HashJoinExec) -> Option<(usize, Vec<Arc<dyn PhysicalExpr>>)> 
     };
     let schema = join.children()[input].schema();
     let mut keys: Vec<_> = join.on().iter().map(|(l, r)| Arc::clone(if input == 0 { l } else { r })).collect();
+    // (a float's two zeros are one key to the set and to the join's own keys; inside a struct or a list the join may tell them
+    // apart, and its filter may anywhere)
+    let float = |k: &Arc<dyn PhysicalExpr>| k.data_type(&schema).is_ok_and(|t| t.is_floating()) && !is_volatile(k);
+    if !keys.iter().all(|k| float(k) || sorts_as_groups(k, &schema)) {
+        return None;
+    }
     if let Some(filter) = join.filter() {
         if is_volatile(filter.expression()) {
             return None; // (it draws anew for each pair of rows)
         }
-        let read = filter.column_indices().iter().filter(|c| c.side == side);
-        keys.extend(read.map(|c| Arc::new(Column::new(schema.field(c.index).name(), c.index)) as Arc<dyn PhysicalExpr>));
+        let read = filter.column_indices().iter().filter(|c| c.side == side).map(|c| Arc::new(Column::new(schema.field(c.index).name(), c.index)) as Arc<dyn PhysicalExpr>);
+        let read: Vec<_> = read.collect();
+        if !read.iter().all(|c| sorts_as_groups(c, &schema)) {
+            return None;
+        }
+        keys.extend(read);
     }
-    // (two values the set takes for one and the join doesn't, as a float's two zeros, are two keys)
-    keys.iter().all(|k| sorts_as_groups(k, &schema)).then_some((input, keys))
+    Some((input, keys))
 }
 
 /// `side`, whose rows only say which `keys` are there to `asked` rows, with each key about once; None where that doesn't pay,
-/// as far as the tables tell, or `side` is a GROUP BY's groups (TPC-H q20's sums of a part and a supplier, asked for by both).
+/// as far as the tables tell, where `side` is a GROUP BY's groups (TPC-H q20's sums of a part and a supplier, asked for by both),
+/// or hands each on once already: a scan planned as a query of its own (a keyed table's) comes by a second time.
 fn once(side: &Arc<dyn ExecutionPlan>, keys: Vec<Arc<dyn PhysicalExpr>>, asked: Option<usize>) -> Option<LeanExec> {
+    let below = if exchange(side) { side.children()[0] } else { side };
+    if below.downcast_ref::<LeanExec>().is_some_and(|l| l.each().is_some()) {
+        return None;
+    }
     let told = statistics(side)?;
     let columns = keys.iter().map(|k| Some(k.downcast_ref::<Column>()?.index())).collect::<Option<Vec<_>>>();
     let most = columns.and_then(|c| crate::spmd::values(side, &c));
@@ -176,12 +193,13 @@ fn once(side: &Arc<dyn ExecutionPlan>, keys: Vec<Arc<dyn PhysicalExpr>>, asked: 
 }
 
 /// Whether `p`'s rows are a GROUP BY's groups, or some of them.
-fn groups(p: &Arc<dyn ExecutionPlan>) -> bool { p.is::<AggregateExec>() || (p.is::<ProjectionExec>() || p.is::<FilterExec>()) && p.children().into_iter().all(groups) }
+fn groups(p: &Arc<dyn ExecutionPlan>) -> bool { p.is::<AggregateExec>() || (p.is::<ProjectionExec>() || p.is::<FilterExec>() || exchange(p)) && p.children().into_iter().all(groups) }
+
+fn exchange(p: &Arc<dyn ExecutionPlan>) -> bool { p.is::<RepartitionExec>() || p.is::<CoalescePartitionsExec>() }
 
 /// The set again above the exchange that `side` is, over the rows of a key from each partition.
 fn once_sent(side: &Arc<dyn ExecutionPlan>) -> Option<LeanExec> {
-    let exchange = side.is::<RepartitionExec>() || side.is::<CoalescePartitionsExec>();
-    let each = side.children().first().filter(|_| exchange)?.downcast_ref::<LeanExec>()?.each()?;
+    let each = side.children().first().filter(|_| exchange(side))?.downcast_ref::<LeanExec>()?.each()?;
     Some(LeanExec::each_key(Arc::clone(side), each.clone()))
 }
 
@@ -253,16 +271,29 @@ mod tests {
             "SELECT count(*) FROM a WHERE EXISTS (SELECT 1 FROM a b WHERE b.g = a.g AND b.id % 9 = 1)".into(),
             "SELECT count(*) FROM a WHERE NOT EXISTS (SELECT 1 FROM a b WHERE b.g = a.g AND b.id % 200 < 90)".into(),
             "SELECT count(*) FROM a WHERE EXISTS (SELECT 1 FROM a b WHERE b.g = a.g AND b.d <> a.d AND b.id < 90)".into(),
+            "SELECT count(*) FROM a WHERE v IN (SELECT v FROM a WHERE id % 4 = 1)".into(),
+            "SELECT count(*) FROM a WHERE v NOT IN (SELECT v FROM a WHERE id % 4 = 0)".into(),
             "SELECT count(*) FROM a WHERE v > (SELECT avg(b.v) FROM a b WHERE b.g = a.g AND b.id % 4 = 3) AND id > 3".into(),
         ] {
             let ((plan, got), (_, want)) = (plan_and_rows(&each, &sql).await, plan_and_rows(&every, &sql).await);
             assert!(plan.contains("LeanExec: each ["), "{sql}: {plan}");
             assert_eq!(got, want, "{sql}");
         }
+        let marked = "SELECT sum(CASE WHEN g IN (SELECT g FROM a WHERE id % 3 = 0 AND g < 50) OR id = 7 THEN 1 ELSE 0 END) FROM a";
+        let ((plan, got), (_, want)) = (plan_and_rows(&each, marked).await, plan_and_rows(&every, marked).await);
+        assert!(plan.contains("Mark, ") && plan.contains("LeanExec: each ["), "a mark join: {plan}");
+        assert_eq!(got, want, "{marked}");
         let (plan, _) = plan_and_rows(&each, "SELECT count(*) FROM a WHERE EXISTS (SELECT 1 FROM a b WHERE b.g = a.g AND b.c = a.c AND b.id % 5 = 0)").await;
         assert_eq!(plan.matches("LeanExec: each [").count(), 2, "before the exchange and after it: {plan}");
-        // (a float's two zeros are one key to the set, and the join or its filter may tell them apart; a GROUP BY's groups are each key once as they come)
-        for sql in ["SELECT count(*) FROM a WHERE v IN (SELECT v FROM a WHERE id % 4 = 1)", "SELECT count(*) FROM a WHERE g IN (SELECT g FROM a GROUP BY g HAVING count(*) > 7)", "SELECT count(*) FROM a WHERE EXISTS (SELECT 1 FROM a b WHERE b.g = a.g AND b.v <> a.v AND b.id < 90)"] {
+        let twice = each.sql("SELECT count(*) FROM a WHERE c IN (SELECT c FROM a WHERE g = 3)").await.unwrap().create_physical_plan().await.unwrap();
+        let mut again = Arc::clone(&twice);
+        for sent in [false, true] {
+            again = KeysOnce { sent }.optimize(again, &ConfigOptions::default()).unwrap();
+        }
+        let text = |p: &Arc<dyn ExecutionPlan>| displayable(p.as_ref()).indent(true).to_string();
+        assert_eq!(text(&again), text(&twice), "a plan that comes by a second time stays");
+        // (a filter may tell a float's two zeros apart, which are one key to the set; a GROUP BY's groups are each key once as they come)
+        for sql in ["SELECT count(*) FROM a WHERE g IN (SELECT g FROM a GROUP BY g HAVING count(*) > 7)", "SELECT count(*) FROM a WHERE EXISTS (SELECT 1 FROM a b WHERE b.g = a.g AND b.v <> a.v AND b.id < 90)"] {
             let (plan, _) = plan_and_rows(&each, sql).await;
             assert!(!plan.contains("LeanExec: each ["), "{sql}: {plan}");
         }
@@ -285,7 +316,7 @@ mod tests {
     #[tokio::test]
     async fn a_set_that_doesnt_pay_is_let_go_of() {
         let keys: Vec<Arc<dyn PhysicalExpr>> = vec![Arc::new(Column::new("k", 0))];
-        let each = |known: bool, asked| EachKey { keys: keys.clone(), known: known.then_some(1), asked };
+        let each = |known: bool, asked| EachKey { keys: keys.clone(), known: known.then_some(20_011), asked };
         let rows = |values: i64| (0..100i64).map(|b| (0..1000).map(|i| (b * 1000 + i) * 7919 % values).collect()).collect::<Vec<Vec<i64>>>();
         let ctx = TaskContext::default();
         assert_eq!(handed(each(false, None), rows(100), &ctx).await, 100, "a hundred keys, each once");
@@ -294,6 +325,7 @@ mod tests {
         assert_eq!(handed(each(false, Some(10)), rows(100), &ctx).await, 100 + 100_000 - 33_000, "ten rows ask: every row past the look");
         assert!(handed(each(false, None), rows(20_011), &ctx).await > 60_000, "twice a key by the look: let go of");
         assert_eq!(handed(each(true, None), rows(20_011), &ctx).await, 20_011, "known to repeat: kept past the look");
+        assert_eq!(handed(each(true, None), rows(100_003), &ctx).await, 100_000, "told wrong: let go of");
         let small = TaskContext::default().with_runtime(Arc::new(RuntimeEnvBuilder::new().with_memory_limit(100_000, 1.0).build().unwrap()));
         assert!(handed(each(true, None), rows(20_011), &small).await > 60_000, "no memory for the set");
     }

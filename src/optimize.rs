@@ -2950,7 +2950,7 @@ fn few(p: &Arc<dyn ExecutionPlan>) -> bool {
             _ => false,
         };
     }
-    let passes = p.downcast_ref::<FilterExec>().is_some() || p.downcast_ref::<ProjectionExec>().is_some() || p.downcast_ref::<CoalescePartitionsExec>().is_some() || p.downcast_ref::<RepartitionExec>().is_some();
+    let passes = p.downcast_ref::<FilterExec>().is_some() || p.downcast_ref::<ProjectionExec>().is_some() || p.downcast_ref::<CoalescePartitionsExec>().is_some() || p.downcast_ref::<RepartitionExec>().is_some() || p.is::<crate::held::LeanExec>();
     match p.children()[..] {
         [c] if passes => few(c),
         _ => false,

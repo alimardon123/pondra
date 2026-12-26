@@ -3560,7 +3560,7 @@ async fn whole_keys_offered(ctx: &SessionContext, j: &datafusion::physical_plan:
     use datafusion::physical_expr::expressions::{lit, Column, DynamicFilterPhysicalExpr};
     const MOST: usize = 1_000_000;
     fn whole(p: &Arc<dyn ExecutionPlan>) -> bool {
-        let read = |n: &Arc<dyn ExecutionPlan>| matches!(n.name(), "CoalescePartitionsExec" | "CoalesceBatchesExec" | "ProjectionExec" | "FilterExec" | "WholeExec" | "DataSourceExec" | "CooperativeExec" | "EmptyExec" | "UnionExec")
+        let read = |n: &Arc<dyn ExecutionPlan>| matches!(n.name(), "CoalescePartitionsExec" | "CoalesceBatchesExec" | "ProjectionExec" | "FilterExec" | "LeanExec" | "WholeExec" | "DataSourceExec" | "CooperativeExec" | "EmptyExec" | "UnionExec")
             || n.name() == "RepartitionExec" && !hashed(n);
         let subquery = |n: &Arc<dyn ExecutionPlan>| displayable(n.as_ref()).one_line().to_string().contains("scalar_subquery(");
         !crate::optimize::any_exec(p, &mut |n| !read(n) || subquery(n)) && crate::optimize::any_exec(p, &mut |n| n.name() == "WholeExec") && !crate::reuse::answers_otherwise(p).unwrap_or(true)

@@ -2551,7 +2551,7 @@ pub(crate) mod tests {
     fn a_top_n_reads_floats_and_text_best_first() {
         use datafusion::arrow::array::{BooleanArray, Float64Array, StringViewArray};
         use datafusion::arrow::compute::SortOptions;
-        use datafusion::physical_expr::{expressions::col, PhysicalSortExpr};
+        use datafusion::physical_expr::{expressions::col, PhysicalSortExpr, ScalarFunctionExpr};
         // Three batches of three rows, the least first, and one of NULLs between them.
         let float = |v: [Option<f64>; 3]| Arc::new(Float64Array::from(v.to_vec())) as ArrayRef;
         let floats = vec![float([Some(1.0), None, Some(1.5)]), float([None; 3]), float([Some(2.0), Some(9.0), None]), float([Some(3.0), Some(3.5), Some(f64::NAN)])];
@@ -2575,6 +2575,17 @@ pub(crate) mod tests {
             assert_eq!(read("v", false), Some(up.to_vec()), "{name}, the least first");
             assert_eq!(read("v", true), Some(down.to_vec()), "{name}, the greatest first");
             assert_eq!(read("f", true), None, "a type no batches are put in order by stays as it is");
+        }
+        // SQL orders a float by its key: the column under it says what is read first. Text and a key of anything else stay as asked.
+        let schema = Schema::new(vec![Field::new("v", DataType::Float64, true), Field::new("t", DataType::Utf8View, true)]);
+        let key = Arc::new(crate::order_keys::function());
+        let keyed = |name: &str| PhysicalSortExpr {
+            expr: Arc::new(ScalarFunctionExpr::try_new(key.clone(), vec![col(name, &schema).unwrap()], &schema, Default::default()).unwrap()),
+            options: SortOptions { descending: true, nulls_first: true },
+        };
+        assert_eq!(by_column(&keyed("v"), &schema).to_string(), "v@0 DESC");
+        for other in [keyed("t"), PhysicalSortExpr { expr: col("t", &schema).unwrap(), options: SortOptions::default() }] {
+            assert_eq!(by_column(&other, &schema), other);
         }
     }
 

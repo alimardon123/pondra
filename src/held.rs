@@ -478,7 +478,7 @@ impl ExecutionPlan for LeanExec {
         vec![ChildStats::At(partition)]
     }
 
-    // (the rows are the input's, so its statistics are too: `guard` and the history read them above a sort)
+    // (the rows are the input's, so its statistics are too, but for those of each key once: `guard` and the history read them above a sort)
     fn statistics_from_inputs(&self, input_stats: &[Arc<Statistics>], args: &StatisticsArgs) -> Result<Arc<Statistics>> {
         Ok(match &self.how {
             Lean::EachKey(each) => Arc::new(each.expected(&input_stats[0], args.partition().map_or(self.input.properties().output_partitioning().partition_count(), |_| 1))),
