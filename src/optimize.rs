@@ -2435,6 +2435,8 @@ impl PhysicalOptimizerRule for GuardedPushdown {
 /// the cut rows: the K-th row's `lead` came out NULL (L1's review of #1648). A plan with such a step is left as it was.
 /// So is one the rule would give a top 0 (`rn < 1`: K = 0, which its heaps refuse with an internal error), since the plan
 /// as it was answers no rows (the 12-13 audit's M5).
+/// And one that numbers a partition's rows in no order (`row_number() OVER (PARTITION BY k)`, as a subquery's LIMIT asks): the
+/// heaps, which keep the least of an order, panic there.
 #[derive(Debug)]
 struct LoneRanking(Arc<dyn PhysicalOptimizerRule + Send + Sync>);
 
@@ -2442,7 +2444,7 @@ impl PhysicalOptimizerRule for LoneRanking {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         use datafusion::physical_plan::sorts::partitioned_topk::PartitionedTopKExec;
         use datafusion::physical_plan::windows::BoundedWindowAggExec;
-        if any_exec(&plan, &mut |p| p.downcast_ref::<BoundedWindowAggExec>().is_some_and(|w| w.window_expr().len() > 1)) {
+        if any_exec(&plan, &mut |p| p.downcast_ref::<BoundedWindowAggExec>().is_some_and(|w| w.window_expr().len() > 1 || w.window_expr().iter().any(|f| f.order_by().is_empty()))) {
             return Ok(plan);
         }
         let cut = self.0.optimize(plan.clone(), config)?;
@@ -4739,6 +4741,11 @@ mod tests {
             assert!(!plan_text(&ctx, none).await.contains("PartitionedTopKExec"), "{none}");
             assert_eq!(ctx.sql(none).await.unwrap().collect().await.unwrap().iter().map(|b| b.num_rows()).sum::<usize>(), 0, "{none}");
         }
+        // (and so does a numbering in no order, which heaps have nothing to keep the least of)
+        let any = "SELECT c, count(*) AS n FROM (SELECT c, v, row_number() OVER (PARTITION BY c) AS rn FROM s) WHERE rn <= 2 GROUP BY c ORDER BY c";
+        assert!(!plan_text(&ctx, any).await.contains("PartitionedTopKExec"));
+        let rows = |ctx: &datafusion::prelude::SessionContext| { let ctx = ctx.clone(); async move { datafusion::arrow::util::pretty::pretty_format_batches(&ctx.sql(any).await.unwrap().collect().await.unwrap()).unwrap().to_string() } };
+        assert_eq!(rows(&ctx).await, rows(&sorting).await);
     }
 
     /// A ranking's filter over many partitions answers under a small pool by default: its top K by a sort, which spills.
