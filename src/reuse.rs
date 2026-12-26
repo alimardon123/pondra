@@ -511,7 +511,7 @@ fn grouped(p: &Arc<dyn ExecutionPlan>) -> bool {
 
 /// Does `p` pass its input's rows as they are, for a join's filter to come down through it (`keys_below`)?
 fn passes(p: &Arc<dyn ExecutionPlan>) -> bool {
-    p.is::<ProjectionExec>() || p.is::<BufferExec>() || p.is::<CoalescePartitionsExec>() || p.is::<RepartitionExec>() || p.is::<FilterExec>()
+    p.is::<ProjectionExec>() || p.is::<BufferExec>() || p.is::<CoalescePartitionsExec>() || p.is::<RepartitionExec>() || p.is::<FilterExec>() || p.is::<crate::held::LeanExec>()
 }
 
 /// Is `p` a whole table: a scan with no filter, through what passes rows as they are? Spread, every node reads such a

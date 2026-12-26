@@ -442,7 +442,7 @@ impl PhysicalOptimizerRule for KeysBelow {
 /// table too (`spmd::ShareExec`), which a spread step's scans sit under (`KeysBelow::in_step`).
 fn passes(plan: &Arc<dyn ExecutionPlan>) -> bool {
     plan.is::<ProjectionExec>() || plan.is::<BufferExec>() || plan.is::<CoalescePartitionsExec>() || plan.is::<RepartitionExec>() || plan.is::<FilterExec>()
-        || plan.is::<crate::spmd::ShareExec>()
+        || plan.is::<crate::spmd::ShareExec>() || plan.is::<crate::held::LeanExec>()
 }
 
 /// `plan` with a `KeysExec` under the first grouping aggregate reached through operators that pass rows as they
@@ -617,7 +617,7 @@ impl PhysicalOptimizerRule for TypedNulls {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use datafusion::common::tree_node::TreeNode;
     use datafusion::arrow::array::{ArrayRef, Int64Array};
@@ -627,7 +627,7 @@ mod tests {
     use datafusion::prelude::{SessionConfig, SessionContext};
 
     /// A session with Pondra's rules, as the engine has them, without the physical ones named.
-    fn session(without: &[&str]) -> SessionContext {
+    pub(crate) fn session(without: &[&str]) -> SessionContext {
         with_config(crate::optimize::config(SessionConfig::new().with_target_partitions(4)), without)
     }
 
