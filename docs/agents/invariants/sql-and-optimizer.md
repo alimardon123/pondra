@@ -478,3 +478,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    A join is left alone whose filter draws anew for each pair (`random()`), or tells two values apart that the set takes for one
    (a float's zeros, which a join's own keys take for one too).
    `cargo test --lib keys_once::`
+620. **A join's table keeps every bit of a hash that says where to look for it** (`PackedRows` in our copy of
+   `datafusion-physical-plan`, ADR-150). An entry of 8 bytes has the row in its low bits and the hash's lowest bits above it. Two
+   keys that look the same there are one key to the table, always: with a bit that names the place left out, which of two entries
+   is met first depends on what else is in the table, and a row put in one chain is looked for in another. Whoever reads a match
+   compares the keys. `cargo test -p datafusion-physical-plan --lib every_row_is_found_by_its_hash`, in the copy's own workspace
+   (`docs/agents/raise-datafusion.md`, step 4)
+621. **`GroupValues::intern` numbers groups in the order their first rows come** (`group_values/` in the same copy, ADR-150). A
+   `WITH RECURSIVE … UNION` keeps the rows whose numbers go up: with entries of half a hash, a row that shared one was numbered
+   after its batch, and the rows between were lost. An entry holds the whole hash, or what its equality is decided by.
+   `cargo test -p datafusion-physical-plan --lib groups_are_numbered_in_the_order_they_are_met`
