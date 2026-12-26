@@ -9921,7 +9921,7 @@ mod tests {
                 }
             }
             // (a list of values as drivers send it, an array: as its IN, with the plan of as many)
-            let any = |v: [i64; 4]| format!("SELECT id FROM o WHERE customer = ANY('{{{}}}'::int4[]) AND customer <> ALL(ARRAY[{}]) ORDER BY id", v[..3].iter().map(i64::to_string).collect::<Vec<_>>().join(","), v[3]);
+            let any = |v: [i64; 4]| format!("SELECT id FROM o WHERE customer = ANY('{{{}}}'::int4[]) AND id <> ALL(ARRAY[{}]) ORDER BY id", v[..3].iter().map(i64::to_string).collect::<Vec<_>>().join(","), v[3]);
             let before = plans.taken();
             for v in [[1, 2, 3, 2], [4, 5, 6, 7], [7, 8, 90, 8], [9, 9, 9, 9]] {
                 assert_eq!(ask(any(v), vec![]).await, ask(format!("{} -- {}", any(v), uuid::Uuid::new_v4()), vec![]).await, "{v:?}");

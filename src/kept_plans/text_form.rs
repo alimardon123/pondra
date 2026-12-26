@@ -29,6 +29,7 @@ pub(super) fn apart(sql: &str) -> Option<(String, Vec<(String, ScalarValue)>)> {
         }
         if let Some((says, items, end)) = any_of(&solid[i..]) {
             text.push_str(&sql[done..t.start]);
+            text.push_str(if text.ends_with(char::is_whitespace) { "" } else { " " }); // (`a=ANY(…)`)
             text.push_str(says);
             for (n, v) in items.into_iter().enumerate() {
                 values.push(((values.len() + 1).to_string(), v));
