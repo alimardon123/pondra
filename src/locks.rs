@@ -82,7 +82,7 @@ pub struct Table {
     flying: HashMap<String, HashSet<String>>, // table → the owners appending to it, past their row locks (`enter`)
     closed: HashMap<String, BTreeSet<u64>>, // table → the writers closing it (`close`), numbered as they came: no new appender enters
     at_gate: HashMap<String, Vec<AtGate>>,  // table → who waits to append to it while it is closed
-    left: Arc<Notify>, // (told as an appender leaves: a closer looks again)
+    left: Arc<Notify>, // (told as an appender leaves, or a closer opens: who waits to close looks again)
     tokens: u64,
     swept: Instant,
 }
@@ -253,7 +253,11 @@ impl Table {
                 self.flying.entry(table.to_string()).or_default().insert(w.owner);
             }
         }
+        self.left.notify_waiters();
     }
+
+    /// Does closer `n` come after another that has `table` closed still? Its appenders wait for that one, and so does it.
+    fn after(&self, table: &str, n: u64) -> bool { self.closed.get(table).and_then(|closers| closers.first()).is_some_and(|first| *first < n) }
 
     fn is_ended(&self, owner: &str, now: Instant) -> bool {
         self.ended.get(owner).is_some_and(|until| *until > now)
@@ -1055,7 +1059,8 @@ static NO_GATE: LazyLock<bool> = LazyLock::new(|| crate::env::is_set("PONDRA_TES
 /// the gate until the commit is made: dropping it opens the tables again, first to the appenders that came before the next closer, which
 /// waits for them in its turn, so neither COMMITs nor autocommitted writes keep the others out. An appender whose lease lapses (60 s) no longer
 /// holds the gate. The wait is `GATE_WAIT` at most: the closer holds the lake's lock meanwhile, and an append whose answer
-/// was lost keeps its table busy to its lease, so past that the writer is refused (40001) and the lake goes on.
+/// was lost keeps its table busy to its lease, so past that the writer is refused (40001) and the lake goes on. It counts once no
+/// writer that closed them before is left, whose flush may take as long as the store does.
 pub async fn close(lake: &Lake, tables: &[String]) -> Result<Gate> {
     let t = table(lake)?;
     if *NO_GATE {
@@ -1063,7 +1068,7 @@ pub async fn close(lake: &Lake, tables: &[String]) -> Result<Gate> {
     }
     let n = t.lock().unwrap().close(tables);
     let gate = Gate { t: t.clone(), tables: tables.to_vec(), n }; // (opened when dropped, however the wait below ends)
-    let until = Instant::now() + GATE_WAIT;
+    let mut until = Instant::now() + GATE_WAIT;
     let leaves = t.lock().unwrap().left.clone();
     loop {
         let mut left = std::pin::pin!(leaves.notified());
@@ -1071,6 +1076,9 @@ pub async fn close(lake: &Lake, tables: &[String]) -> Result<Gate> {
         let busy = {
             let table = t.lock().unwrap();
             let now = Instant::now();
+            if tables.iter().any(|name| table.after(name, n)) {
+                until = now + GATE_WAIT;
+            }
             tables.iter().find(|name| table.busy(name, n, now)).cloned()
         };
         let Some(busy) = busy else { return Ok(gate) };
@@ -1084,6 +1092,27 @@ pub async fn close(lake: &Lake, tables: &[String]) -> Result<Gate> {
 /// How long a writer under the lake's lock waits for the autocommitted appends in flight to its tables (`close`). They take
 /// milliseconds; only an append whose answer was lost keeps a table busy longer, to its lease.
 const GATE_WAIT: Duration = Duration::from_secs(5);
+
+/// Waits until no appender waits for `tables` to open, before a COMMIT takes its turn of the lake's lock to close them: in its turn it
+/// would wait for them with every other table's COMMITs behind it, for as long as the flush they wait for takes. No longer than
+/// `GATE_WAIT`: `close` waits for who is left.
+pub async fn let_by(lake: &Lake, tables: &[String]) -> Result<()> {
+    let t = table(lake)?;
+    let leaves = t.lock().unwrap().left.clone();
+    let until = Instant::now() + GATE_WAIT;
+    loop {
+        let mut left = std::pin::pin!(leaves.notified());
+        left.as_mut().enable(); // (as in `close`)
+        let waits = {
+            let table = t.lock().unwrap();
+            tables.iter().any(|name| table.at_gate.get(name).is_some_and(|w| w.iter().any(|w| !w.let_in.is_closed())))
+        };
+        if !waits || Instant::now() >= until {
+            return Ok(());
+        }
+        let _ = tokio::time::timeout(TICK, left).await; // (one that gives up tells no one)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1476,6 +1505,48 @@ mod tests {
             closer.await.expect("the task").expect("the gate");
         }
         assert!(start.elapsed() < TICK * 4, "20 rounds of four waits: {:?}", start.elapsed());
+    }
+
+    /// A COMMIT whose flush takes long keeps its gate as long. The next one isn't refused for it, nor an appender between the two;
+    /// and the next one waits before it takes its turn of the lake's lock, as another table's COMMITs would wait behind it.
+    #[tokio::test]
+    async fn a_closer_behind_a_long_flush_is_not_refused() {
+        let lake = Lake::open(&format!("memory://test-locks-{}", uuid::Uuid::new_v4()), true, false, NodeState::unhosted()).await.expect("a lake");
+        let x = ["x".to_string()];
+        tokio::time::pause();
+        let ends = |f: std::pin::Pin<Box<dyn Future<Output = Result<()>>>>| tokio::time::timeout(Duration::from_millis(1), f);
+        assert!(ends(Box::pin(let_by(&lake, &x))).await.is_ok(), "nobody waits");
+        let first = close(&lake, &x).await.expect("the gate");
+        assert!(ends(Box::pin(let_by(&lake, &x))).await.is_ok(), "nor behind a closer alone: their flushes are shared");
+        let waiting = tokio::spawn({
+            let lake = lake.clone();
+            async move { take(&crate::node_state::NodeState::unhosted(), &lake, "A", &[], None, Some("x")).await }
+        });
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let second = tokio::spawn({
+            let lake = lake.clone();
+            async move {
+                let_by(&lake, &["x".to_string()]).await?;
+                close(&lake, &["x".to_string()]).await
+            }
+        });
+        let third = tokio::spawn({
+            let lake = lake.clone();
+            async move { close(&lake, &["x".to_string()]).await }
+        });
+        tokio::time::sleep(GATE_WAIT * 3).await;
+        assert!(!waiting.is_finished() && !second.is_finished() && !third.is_finished());
+        drop(first);
+        waiting.await.expect("the task").expect("it is let in");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        release(&lake, "A");
+        assert!(third.await.expect("the task").is_ok(), "it waited for the first's flush, then for A, and not for long");
+        assert!(second.await.expect("the task").is_ok());
+        // (an append that never ends is waited for as long as before)
+        take(&NodeState::unhosted(), &lake, "B", &[], None, Some("x")).await.expect("B appends");
+        let from = Instant::now();
+        let refused = close(&lake, &x).await.err().expect("B is in flight");
+        assert!(crate::codes::of(&refused) == "40001" && from.elapsed() >= GATE_WAIT && from.elapsed() < GATE_WAIT * 2);
     }
 
     #[tokio::test]
