@@ -30,7 +30,7 @@ use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, NegativeExpr};
 use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_expr::window::{PlainAggregateWindowExpr, StandardWindowExpr};
-use datafusion::physical_expr::{create_physical_expr, LexOrdering, PhysicalSortExpr};
+use datafusion::physical_expr::{create_physical_expr, LexOrdering, PhysicalSortExpr, ScalarFunctionExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::{AggregateExec, PhysicalGroupBy};
 use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
@@ -81,17 +81,21 @@ pub(crate) fn physical(session: &dyn datafusion::catalog::Session, e: Expr, sche
 /// DataFusion's negation wraps round to itself), over `schema`'s rows. Where DataFusion proved `e` never NULL and can't
 /// prove the checked one (a CASE's proof sees through a `NegativeExpr` only: `CASE WHEN x IS NOT NULL THEN -x ELSE 0
 /// END`), the checked one is `Proven`. And each AND's and OR's parts are worked out on the rows the others leave, where one may
-/// fail (`undecided::in_turn`; `keeps`: only the rows `e` is true on count).
+/// fail (`undecided::in_turn`; `keeps`: only the rows `e` is true on count). A function that makes JSON is told here which of
+/// its arguments are JSON (`pg_json_make::told`), before a file's reader can put a constant in a column's place.
 fn checked(e: &Arc<dyn PhysicalExpr>, schema: &Schema, keeps: bool) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
-    let t = arithmetic_checked(e)?.transform_data(|e| crate::undecided::in_turn(e, schema, keeps))?;
+    let t = arithmetic_checked(e, schema)?.transform_data(|e| crate::undecided::in_turn(e, schema, keeps))?;
     if t.transformed && !e.nullable(schema)? && t.data.nullable(schema)? {
         return Ok(Transformed::yes(Arc::new(Proven(t.data))));
     }
     Ok(t)
 }
 
-fn arithmetic_checked(e: &Arc<dyn PhysicalExpr>) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
+fn arithmetic_checked(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
     crate::optimize::values_up(Arc::clone(e), &mut |x| {
+        if let Some(f) = x.downcast_ref::<ScalarFunctionExpr>() {
+            return Ok(crate::pg_json_make::told(f, schema)?.map_or_else(|| Transformed::no(Arc::clone(&x)), Transformed::yes));
+        }
         if let Some(b) = x.downcast_ref::<BinaryExpr>().filter(|b| matches!(b.op(), Operator::Plus | Operator::Minus | Operator::Multiply)) {
             let b = BinaryExpr::new(Arc::clone(b.left()), *b.op(), Arc::clone(b.right())).with_fail_on_overflow(true);
             return Ok(Transformed::yes(Arc::new(Fast(b)) as Arc<dyn PhysicalExpr>));
