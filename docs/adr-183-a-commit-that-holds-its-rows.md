@@ -31,7 +31,14 @@ transaction holds its own from the statement that wrote them until its `COMMIT` 
 
 ## Measured
 
-@@TIMES
+One table of 20,000 rows with a key, updates of one row a second, on 4 cores; the mean of four runs or more, the order turned:
+
+| clients outside a transaction + in one | before: outside, in | after: outside, in |
+|---|---|---|
+| 4 + 4 | 735, 364 | 1,131, 1,019 |
+| 1 + 1 | 447, 445 | 536, 429 |
+| 8 + 0 | 3,011 | 2,794 (one program's runs go from 2,300 to 3,300) |
+| 0 + 8 | 2,056 | 2,123 |
 
 ## Checked
 
