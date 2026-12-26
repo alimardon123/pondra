@@ -2284,7 +2284,7 @@ pub(crate) mod tests {
             let mine: Vec<(u64, u64)> = ranges.iter().copied().skip(m).step_by(members).collect();
             let (_, out) = read_columns(&crate::file_formats::parquet::PARQUET, body.clone(), &[], &fields, None, |_| true, Some(&mine))?.map_err(|e| anyhow::anyhow!("doesn't fit: {e}"))?;
             let held: Vec<i64> = read(&out[0]).iter().flat_map(|a| a.as_primitive::<Int64Type>().values().to_vec()).collect();
-            let file = |bytes| crate::scan::File { key: key.clone(), size, rows: n as u64, partition: vec![], deleted: None, range: None, only: None, bytes: Some(bytes), stats: Arc::new(datafusion::common::Statistics::new_unknown(&schema)), modified: None, format: &crate::file_formats::parquet::PARQUET, groups: 0 };
+            let file = |bytes| crate::scan::File { key: key.clone(), size, rows: n as u64, partition: vec![], deleted: None, range: None, only: None, bytes: Some(bytes), stats: Arc::new(datafusion::common::Statistics::new_unknown(&schema)), modified: None, format: &crate::file_formats::parquet::PARQUET, groups: vec![] };
             let files = crate::scan::Files { store: datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(), file_schema: schema.clone(), partition: vec![], files: mine.iter().map(|&r| file(r)).collect(), adapter: None, row: None };
             let ctx = datafusion::prelude::SessionContext::new();
             let mut read: Vec<i64> = ctx.read_table(Arc::new(files))?.collect().await?.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect();

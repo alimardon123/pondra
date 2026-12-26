@@ -389,7 +389,7 @@ mod tests {
             std::fs::write(&path, w.finish().unwrap().bytes).unwrap();
             let key = path.to_str().unwrap().trim_start_matches('/').to_string();
             let stats = Arc::new(datafusion::common::Statistics::new_unknown(&schema));
-            crate::scan::File { key, size: std::fs::metadata(&path).unwrap().len(), rows: 10, partition: vec![], deleted: deleted.map(Arc::new), range: None, only: None, bytes: None, stats, modified: None, format, groups: 0 }
+            crate::scan::File { key, size: std::fs::metadata(&path).unwrap().len(), rows: 10, partition: vec![], deleted: deleted.map(Arc::new), range: None, only: None, bytes: None, stats, modified: None, format, groups: vec![] }
         };
         let files_of = |files| crate::scan::Files { store: datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(), file_schema: schema.clone(), partition: vec![], files, adapter: None, row: None };
         let ctx = datafusion::prelude::SessionContext::new();

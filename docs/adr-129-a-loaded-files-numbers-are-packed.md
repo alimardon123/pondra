@@ -21,9 +21,10 @@ A quarter of all the CPU of TPC-H read from the files of such tables was ZSTD un
    a lake in memory and on a page (ADR-127, ADR-081).
 4. **A small file of many rows is read by every core** (`morsels::SmallFiles`). DataFusion cuts a scan among the cores from 1 MB of
    files up, and one core reads less. TPC-DS's `customer_demographics`, 1.9 million rows, went from 2.7 MB to 0.7 with its keys packed,
-   and the queries over it took up to 1.4 times as long. So a scan of 131,072 rows or more is cut whatever its bytes, for as many
-   cores as its files have row groups. How many that is, the entry of a file under 1 MB says (`DataFile::split_offsets`, where each
-   starts), a written file's too: a file of one row group cut in four would have three cores wait for the fourth.
+   and the queries over it took up to 1.4 times as long. So a scan of 131,072 rows or more is cut whatever its bytes, right before the
+   exchanges are placed, as a bigger one is. Its files' row groups are dealt to the cores by their rows. The entry of a file of under
+   1 MB says where each starts (`DataFile::split_offsets`), a written file's too. Cut evenly by bytes, as a bigger file is, the last
+   core would get little but the footer; and a file of one row group cut in four would have three cores wait for the fourth.
 
 ## What it gives
 
