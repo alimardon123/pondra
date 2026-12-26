@@ -176,3 +176,26 @@ SELECT DISTINCT c FROM (SELECT c FROM cut_h ORDER BY a OFFSET 8) q
 
 statement ok
 DROP TABLE cut_h
+# (two select lists over the sort, neither of which shows what it sorts by)
+statement ok
+CREATE TABLE cut_l (id INT PRIMARY KEY, x NUMERIC(6, 2), name TEXT)
+
+statement ok
+INSERT INTO cut_l SELECT i, i + 0.5, 'n' || i FROM generate_series(1, 40) AS s(i)
+
+query I
+SELECT sum(a) FROM (SELECT a FROM (SELECT unnest(ARRAY[id, id]) AS id2, x::int, name FROM cut_l ORDER BY id) AS q(a, b, c) OFFSET 70) z
+----
+380
+
+query I
+SELECT a FROM (SELECT a FROM (SELECT unnest(ARRAY[id, 100]) AS id2, x::int, name FROM cut_l ORDER BY id, 1) AS q(a, b, c) OFFSET 75) z ORDER BY a
+----
+39
+40
+100
+100
+100
+
+statement ok
+DROP TABLE cut_l
