@@ -701,6 +701,7 @@ mod tests {
         let admin = crate::auth::Principal::of(crate::auth::Role::Admin);
         let fence = Fence { project: "sales".into(), schemas: vec!["sales".into()], own: BTreeSet::from(["role r".to_string()]) };
         let fenced = crate::auth::Principal { scope: admin.scope.clone().fenced(fence.clone()), ..admin.clone() };
+        set(&lake, &ddl::lake_name(&lake), true, "ann").await.unwrap();
         for sql in ["ALTER TABLE finance.t SWAP WITH finance.u", "COMMENT ON TABLE finance.t IS 'x'", "UPDATE finance.t SET a = 1"] {
             assert!(door(&lake, stmt(sql), &admin).await.is_ok(), "{sql}");
             assert!(door(&lake, stmt(sql), &fenced).await.is_err(), "{sql}");

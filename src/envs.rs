@@ -309,6 +309,18 @@ mod tests {
         }
     }
 
+    /// `[project] schemas`: plain names, one at least (`public` as any other); left out, nothing is said.
+    #[test]
+    fn a_projects_schemas_are_plain_names() {
+        assert_eq!(toml("[project]\nname = \"s\"\nschemas = [\"sales\", \"public\"]\n").project.schemas, Some(vec!["sales".to_string(), "public".to_string()]));
+        assert_eq!(toml("[project]\nname = \"s\"\n").project.schemas, None);
+        for (list, why) in [("[]", "schemas is empty"), ("[\"Sales\"]", "no plain schema name"), ("[\"b.sales\"]", "no plain schema name"), ("[\"\"]", "no plain schema name")] {
+            let text = format!("[project]\nname = \"s\"\nschemas = {list}\n");
+            assert!(refused(&text).contains(why), "{list}");
+            assert_eq!(crate::codes::of(&read(&text).err().unwrap()), "22023");
+        }
+    }
+
     #[test]
     fn a_branchs_database_is_its_name_made_from_branchs_clone_else_prod() {
         let bare = toml("[project]\nname = \"s\"\n");
