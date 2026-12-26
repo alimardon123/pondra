@@ -217,7 +217,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         // (Postgres's `trim(LEADING FROM x)` and `trim(FROM x, 'ab')`: sqlparser wants the characters before the FROM)
         Pass {
             name: "friendly.trim_from",
-            order: 20,
+            order: 21,
             words: vec!["trim"],
             marks: vec![],
             literals: true,

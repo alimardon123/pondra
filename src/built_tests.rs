@@ -112,10 +112,12 @@ mod dialect {
         let dot = |sql: &str| [".trim", ".substr", ".ceil", ".floor", ".overlay"].iter().any(|f| crate::text::contains_ci(sql, f));
         // (a clause behind a select list with no FROM: `is_select_item_alias`)
         let clause = |want: &Result<Vec<Statement>, ParserError>| matches!(want, Err(ParserError::ParserError(e)) if ["CONFLICT", "UPDATE", "w "].iter().any(|w| e.contains(&format!("found: {w}"))));
+        // (a query's `WITH [NO] DATA`: `with_data`)
+        let data = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("found: NO ") || e.contains("found: DATA ")) && crate::text::contains_ci(sql, "DATA");
         for sql in corpus.iter().filter(|sql| !names_a_column(sql)) {
             let want = generic(sql);
             // (`x ISNULL`, which GenericDialect reads as x's name: `null_test`)
-            if !using(&want, sql) && !star(&want, sql) && !dot(sql) && !clause(&want) && !crate::dialect::tests_null(crate::text::shape(sql).as_str()) {
+            if !using(&want, sql) && !star(&want, sql) && !dot(sql) && !clause(&want) && !data(&want, sql) && !crate::dialect::tests_null(crate::text::shape(sql).as_str()) {
                 assert_eq!(Parser::parse_sql(&Generic, sql), want, "Generic reads otherwise: {sql}");
             }
         }

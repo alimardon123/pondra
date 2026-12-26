@@ -785,6 +785,22 @@ mod tests {
         }
     }
 
+    /// `WITH [NO] DATA` behind a query that makes a table is taken off, and gives it no row; another statement's stays.
+    #[test]
+    fn a_table_made_with_no_data_is_made_of_no_rows() {
+        use super::*;
+        let read = |sql: &str| Parser::parse_sql(&Generic, sql).map(|all| all[0].to_string()).map_err(|e| e.to_string());
+        for (sql, want) in [
+            ("CREATE TABLE a AS SELECT x FROM t ORDER BY x LIMIT 5 WITH NO DATA", "CREATE TABLE a AS (SELECT x FROM t ORDER BY x LIMIT 5) LIMIT 0"),
+            ("CREATE TEMP TABLE a (y) AS WITH q AS (SELECT 1) SELECT * FROM q UNION SELECT 2 WITH NO DATA", "CREATE TEMPORARY TABLE a (y) AS (WITH q AS (SELECT 1) SELECT * FROM q UNION SELECT 2) LIMIT 0"),
+            ("CREATE TABLE a AS SELECT g, count(*) FROM t GROUP BY g WITH DATA;", "CREATE TABLE a AS SELECT g, count(*) FROM t GROUP BY g"),
+            ("CREATE MATERIALIZED VIEW a AS SELECT g FROM t GROUP BY g WITH NO DATA", "CREATE MATERIALIZED VIEW a AS SELECT g FROM t GROUP BY g"),
+        ] {
+            assert_eq!(read(sql).as_deref(), Ok(want), "{sql}");
+        }
+        assert!(read("CREATE VIEW a AS SELECT g FROM t GROUP BY g WITH NO DATA").is_err());
+    }
+
     /// A call behind a dot of a function sqlparser reads in a grammar of its own is a call, as any other name's is
     /// (`s.upper()`), and what follows it is read on.
     #[test]
