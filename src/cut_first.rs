@@ -3,7 +3,11 @@
 //! 6) q ORDER BY b` went below the OFFSET, which then left out the first six by `b`; and `LIMIT 3 OFFSET 6` lost rows, as the
 //! sort was given the three for a count of its own (55.1, 12-26). A window's or a merge's order went down the same way.
 //!
-//! So a limit below a step that asks for an order is planned by itself, and that rule sees it as one step with nothing below.
+//! The rule also takes a sort away whose order doesn't show over it, `SELECT a FROM t ORDER BY b OFFSET 6`: any six rows were
+//! left out then.
+//!
+//! So what a limit cuts by an order that doesn't show is planned by itself, and so is a limit below a step that asks for an
+//! order: the rule sees each as one step with nothing below.
 
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
@@ -15,7 +19,7 @@ use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
 use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::statistics::StatisticsContext;
-use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties, Statistics, StatisticsArgs};
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PhysicalExpr, PlanProperties, Statistics, StatisticsArgs};
 use std::sync::Arc;
 
 /// `plan` as `rule`, which places the sorts, makes it: each limit below an order asked for by itself, and then what is over it.
@@ -32,10 +36,18 @@ pub(crate) fn placed(rule: &dyn PhysicalOptimizerRule, plan: Arc<dyn ExecutionPl
     .data()
 }
 
-/// `plan` with each limit below a step that asks for an order (`asked`: one over `plan` does) placed and held as one step.
+/// `plan` with each limit below a step that asks for an order (`asked`: one over `plan` does), and the rows of one that are sorted
+/// by a column they don't show, placed and held as one step.
 fn held(rule: &dyn PhysicalOptimizerRule, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions, asked: bool) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
-    if asked && plan.is::<GlobalLimitExec>() {
-        return Ok(Transformed::yes(Arc::new(CutExec(placed(rule, plan, config)?))));
+    if plan.is::<GlobalLimitExec>() {
+        let by_itself = |p| -> Result<Arc<dyn ExecutionPlan>> { Ok(Arc::new(CutExec(placed(rule, p, config)?))) };
+        if asked {
+            return Ok(Transformed::yes(by_itself(plan)?));
+        }
+        let rows = plan.children()[0].clone();
+        if rows.output_ordering().is_none() && sorted(&rows) {
+            return replace_children_if_necessary(plan, vec![by_itself(rows)?]).map(Transformed::yes);
+        }
     }
     // (the statement's own order is asked for by a step of its own, over a sort where it needs one)
     let asked = asked || plan.is::<SortExec>() || !plan.is::<OutputRequirementExec>() && plan.required_input_ordering().iter().any(Option::is_some);
@@ -52,7 +64,12 @@ fn held(rule: &dyn PhysicalOptimizerRule, plan: Arc<dyn ExecutionPlan>, config: 
     }
 }
 
-/// A limit whose sorts are placed, with nothing below it to whoever asks.
+/// Whether a sort's rows come through to `plan` in its order.
+fn sorted(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    plan.is::<SortExec>() || plan.maintains_input_order().into_iter().zip(plan.children()).any(|(kept, c)| kept && sorted(c))
+}
+
+/// A plan whose sorts are placed, with nothing below it to whoever asks.
 #[derive(Debug)]
 struct CutExec(Arc<dyn ExecutionPlan>);
 
@@ -97,6 +114,8 @@ mod tests {
                 (format!("SELECT count(*) FROM (SELECT a, row_number() OVER (ORDER BY b) AS r FROM (SELECT * FROM ({N}) n LIMIT 3 OFFSET 6) q) z"), &["3"]),
                 (format!("SELECT a, sum(a) OVER (PARTITION BY c ORDER BY b) AS s FROM (SELECT * FROM ({N}) n ORDER BY a OFFSET 6) q ORDER BY a"), &["7,16", "8,8", "9,9"]),
                 (format!("SELECT a FROM (SELECT * FROM (SELECT * FROM ({N}) n ORDER BY a OFFSET 2) p ORDER BY b OFFSET 3) q ORDER BY a"), &["3", "4", "5", "6"]),
+                (format!("SELECT sum(a) FROM (SELECT a FROM ({N}) n ORDER BY b OFFSET 6) q"), &["6"]),
+                (format!("SELECT a FROM (SELECT a FROM ({N}) n ORDER BY b OFFSET 6) q ORDER BY a"), &["1", "2", "3"]),
             ] {
                 assert_eq!(rows(&ours, &sql).await, want, "{cores}: {sql}");
                 assert_ne!(rows(&theirs, &sql).await, want, "DataFusion answers this right now: {cores}: {sql}");
