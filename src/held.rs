@@ -436,7 +436,16 @@ impl DisplayAs for LeanExec {
             Lean::Own => Ok(()),
             Lean::Named => write!(f, ": few string buffers"),
             Lean::Valued(c) => write!(f, ": batches with a value of {}", self.input.schema().field(*c).name()),
-            Lean::EachKey(each) => write!(f, ": each [{}] about once", each.keys.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(", ")),
+            Lean::EachKey(each) => {
+                write!(f, ": each [{}] about once", each.keys.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(", "))?;
+                let Some(apart) = &each.apart else { return Ok(()) };
+                let what = match apart.enough {
+                    crate::keys_once::Enough::Two => "two values of",
+                    crate::keys_once::Enough::Least => "its least",
+                    crate::keys_once::Enough::Greatest => "its greatest",
+                };
+                write!(f, ", {what} {}", apart.of)
+            }
         }
     }
 }
@@ -457,7 +466,10 @@ impl ExecutionPlan for LeanExec {
 
     fn apply_expressions(&self, f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>) -> Result<TreeNodeRecursion> {
         match &self.how {
-            Lean::EachKey(each) => datafusion::physical_plan::apply_expression_roots(&each.keys, f),
+            Lean::EachKey(each) => {
+                let roots: Vec<Arc<dyn PhysicalExpr>> = each.keys.iter().chain(each.apart.as_ref().map(|a| &a.of)).cloned().collect();
+                datafusion::physical_plan::apply_expression_roots(&roots, f)
+            }
             _ => Ok(TreeNodeRecursion::Continue),
         }
     }
