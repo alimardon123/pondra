@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-158.
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -40,13 +41,39 @@ trait ParseJsonNumber: Sized {
     fn parse(s: &[u8]) -> Option<Self>;
 }
 
+/// The whole number a JSON number is, also one written as `7.0` or `2e3`. None where it isn't one. (Pondra: such a number was read as
+/// a float and cut, so `7.5` was 7, and `9007199254740993.0` the number before it.)
+fn whole(s: &[u8]) -> Option<i128> {
+    let s = std::str::from_utf8(s).ok()?;
+    let (number, exponent) = match s.find(['e', 'E']) {
+        Some(at) => (&s[..at], s[at + 1..].parse::<i32>().ok()?),
+        None => (s, 0),
+    };
+    let (units, part) = number.split_once('.').unwrap_or((number, ""));
+    let part = part.trim_end_matches('0');
+    let mut v: i128 = format!("{units}{part}").parse().ok()?;
+    let mut tens = <i64 as From<i32>>::from(exponent) - part.len() as i64;
+    while v != 0 && tens > 0 {
+        v = v.checked_mul(10)?;
+        tens -= 1;
+    }
+    while v != 0 && tens < 0 {
+        if v % 10 != 0 {
+            return None;
+        }
+        v /= 10;
+        tens += 1;
+    }
+    Some(v)
+}
+
 macro_rules! primitive_parse {
     ($($t:ty),+) => {
         $(impl ParseJsonNumber for $t {
             fn parse(s: &[u8]) -> Option<Self> {
                 match lexical_core::parse::<Self>(s) {
                     Ok(f) => Some(f),
-                    Err(_) => lexical_core::parse::<f64>(s).ok().and_then(NumCast::from),
+                    Err(_) => whole(s).and_then(NumCast::from),
                 }
             }
         })+
@@ -155,5 +182,35 @@ where
         }
 
         Ok(Arc::new(builder.finish()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_number_that_is_not_whole_is_no_integer() {
+        let read = |s: &str| <i64 as ParseJsonNumber>::parse(s.as_bytes());
+        for (s, v) in [
+            ("7", 7),
+            ("7.0", 7),
+            ("-7.00", -7),
+            ("2e3", 2000),
+            ("1.25E+2", 125),
+            ("7500e-2", 75),
+            ("0e-999999999", 0),
+            ("-0.0", 0),
+            ("1e18", 1_000_000_000_000_000_000),
+            ("9007199254740993.0", 9_007_199_254_740_993),
+            ("-9223372036854775808.0", i64::MIN),
+        ] {
+            assert_eq!(read(s), Some(v), "{s}");
+        }
+        for s in ["7.5", "-0.5", "1.255e2", "75e-1", "1e19", "9223372036854775808.0", "1e999999999", "1e99999999999"] {
+            assert_eq!(read(s), None, "{s}");
+        }
+        assert_eq!(<u8 as ParseJsonNumber>::parse(b"-1.0"), None);
+        assert_eq!(<u8 as ParseJsonNumber>::parse(b"2.55e2"), Some(255));
     }
 }

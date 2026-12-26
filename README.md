@@ -1,7 +1,7 @@
-# Twelve crates, with Pondra's changes
+# Thirteen crates, with Pondra's changes
 
 What [Pondra](https://github.com/alimardon123/pondra) builds with in place of the crates.io packages of the same names and versions:
-`arrow-array`, `arrow-csv` and `arrow-schema` 59.3.0, `crc-fast` 1.10.0, `datafusion-common`, `datafusion-expr`, `datafusion-functions-aggregate-common`,
+`arrow-array`, `arrow-csv`, `arrow-json` and `arrow-schema` 59.3.0, `crc-fast` 1.10.0, `datafusion-common`, `datafusion-expr`, `datafusion-functions-aggregate-common`,
 `datafusion-optimizer`, `datafusion-physical-expr`, `datafusion-physical-plan` and `datafusion-sql` 55.1.0, `sqlparser` 0.62.0;
 and `built-once`, a small macro of ours that four of them use. This branch shares no history with `main`, whose `Cargo.toml` names
 its last commit under `[patch.crates-io]`.
@@ -9,7 +9,8 @@ its last commit under `[patch.crates-io]`.
 - The first commit holds the crates as published on crates.io, each under its own licence (its `LICENSE` and `NOTICE` files).
 - The commits after it hold our changes: the same code once in a program, not once for each crate that uses it, a parsed
   statement whose text reads back as the same statement, two loops that take less time, hash tables of half the size, a planner that does not work out again what it
-  has, and a CSV reader that splits records many bytes at a time. No query's answer changes. Each file changed says so in its header.
+  has, and a CSV reader that splits records many bytes at a time. No query's answer changes, but for a JSON number that is not
+  whole where whole numbers are read: refused, and not cut. Each file changed says so in its header.
 
 Why, and how a new version is made: `docs/adr-099-datafusion-with-our-changes.md`, `docs/adr-102-the-parser-with-our-changes.md` and
 `docs/agents/raise-datafusion.md` on `main`.
