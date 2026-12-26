@@ -233,3 +233,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    rows of a table with cluster columns go into its files in sorted runs, nulls last, a partitioned table's part by part. A run ends
    where memory does, and is never refused for want of it. `a_bulk_writes_files_are_in_the_clusters_order`,
    `a_run_ends_where_memory_does`.
+600. **What an index builds never leaves out a row that matches, and a table with none writes the bytes it did** (`index::built`,
+   `parquet::indexed_writer`, ADR-137). A file's Bloom filter covers every value of its column in its row group, or the column has none
+   there; a file written before the index has none and is read as before. Which columns have one is read from the index objects as a
+   file begins, so a missing record means no filter, never a wrong answer. `cargo test --lib an_indexed_columns_files_have_a_filter`,
+   `cargo test -p pondra-catalog an_index_adds_a_bloom_filter_and_nothing_else`

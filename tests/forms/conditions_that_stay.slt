@@ -1,0 +1,154 @@
+# A condition that names no column, or draws a value for each row, stays over the step it stands over (`stays.rs`). One that is
+# never true went below a count and left it nothing to count, which is a row of 0; `random()` was drawn for one side of a join.
+# Each answer is Postgres 16's.
+statement ok
+CREATE TABLE st_t (id INT PRIMARY KEY, g INT, n INT)
+
+statement ok
+CREATE TABLE st_o (id INT, t INT)
+
+statement ok
+INSERT INTO st_t SELECT i, i % 4, i FROM generate_series(1, 4000) s(i)
+
+statement ok
+INSERT INTO st_o SELECT i, i % 4 + 1 FROM generate_series(1, 4000) s(i)
+
+# Never true, over an aggregate that gives a row where it reads none
+query I
+SELECT count(*) FROM st_t HAVING count(*) = 1 AND count(*) = 2
+----
+
+query I
+SELECT n FROM (SELECT count(*) AS n FROM st_t) q WHERE n = 7 AND n = 8
+----
+
+query I
+SELECT max(n) FROM st_t HAVING max(n) > 5 AND max(n) < 2
+----
+
+query I
+SELECT count(*) FROM st_t HAVING (SELECT count(*) FROM st_o) = 0
+----
+
+query I
+SELECT count(*) FROM st_t HAVING NOT EXISTS (SELECT 1 FROM st_o WHERE id = 1)
+----
+
+query I
+SELECT count(*) FROM st_t HAVING random() < 0
+----
+
+query II
+SELECT g, count(*) FROM st_t GROUP BY ROLLUP (g) HAVING g = 1 AND g = 2
+----
+
+query II
+SELECT g, count(*) FROM st_t GROUP BY GROUPING SETS ((g), ()) HAVING count(*) = 1 AND count(*) = 3
+----
+
+query II
+SELECT g, count(*) FROM st_t GROUP BY CUBE (g) HAVING (SELECT count(*) FROM st_o) = 0
+----
+
+query II
+SELECT a.n, b.id FROM (SELECT count(*) AS n FROM st_t) a JOIN st_o b ON a.n = 4 AND a.n = 5
+----
+
+query II
+SELECT b.id, a.n FROM st_o b LEFT JOIN (SELECT count(*) AS n FROM st_t) a ON a.n = 4 AND a.n = 5 WHERE b.id = 1
+----
+1 NULL
+
+# And true: the row stays
+query I
+SELECT count(*) FROM st_t HAVING (SELECT count(*) FROM st_o) > 0
+----
+4000
+
+query II
+SELECT g, count(*) FROM st_t GROUP BY ROLLUP (g) HAVING (SELECT count(*) FROM st_o) > 0 AND count(*) > 1000 ORDER BY 1
+----
+NULL 4000
+
+query II
+SELECT g, count(*) FROM st_t GROUP BY g HAVING (SELECT count(*) FROM st_o) > 0 AND g < 2 ORDER BY 1
+----
+0 1000
+1 1000
+
+# Drawn for each row of a join, not for each of one side: of the 1,000 pairs of each row some 500
+query IB
+SELECT x, count(*) BETWEEN 300 AND 700 FROM (SELECT t.id AS x FROM st_t t JOIN st_o o ON o.t = t.id) q WHERE random() < 0.5 GROUP BY x ORDER BY x
+----
+1 true
+2 true
+3 true
+4 true
+
+query IB
+SELECT t.id, count(*) BETWEEN 300 AND 700 FROM st_t t, st_o o WHERE o.t = t.id AND random() < 0.5 GROUP BY t.id ORDER BY 1
+----
+1 true
+2 true
+3 true
+4 true
+
+query IB
+SELECT t.id, count(*) BETWEEN 300 AND 700 FROM st_t t JOIN st_o o ON o.t = t.id AND random() < 0.5 GROUP BY t.id ORDER BY 1
+----
+1 true
+2 true
+3 true
+4 true
+
+query IB
+SELECT t.id, count(o.id) BETWEEN 300 AND 700 FROM st_t t LEFT JOIN st_o o ON o.t = t.id AND random() < 0.5 WHERE t.id < 6 GROUP BY t.id ORDER BY 1
+----
+1 true
+2 true
+3 true
+4 true
+5 false
+
+# For each group, whole: none of its rows left out of what it counts
+query B
+SELECT count(*) FILTER (WHERE n <> 4) = 0 FROM (SELECT id % 1000 AS k, count(*) AS n FROM st_t GROUP BY id % 1000 HAVING random() < 0.5) q
+----
+true
+
+query B
+SELECT count(*) BETWEEN 300 AND 700 AND min(n) = 4 FROM (SELECT id % 1000 AS k, count(*) AS n FROM st_t GROUP BY id % 1000) q WHERE random() < 0.5
+----
+true
+
+query B
+SELECT count(*) BETWEEN 300 AND 700 FROM (SELECT DISTINCT id % 1000 AS k FROM st_t) q WHERE random() < 0.5
+----
+true
+
+query B
+SELECT count(*) BETWEEN 1600 AND 2400 AND min(n) = 4 AND max(n) = 4 FROM (SELECT id, count(*) OVER (PARTITION BY id % 1000) AS n FROM st_t) q WHERE random() < 0.5
+----
+true
+
+query B
+SELECT count(DISTINCT id) > 35 FROM (SELECT id, unnest(ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]) AS u FROM st_t WHERE id <= 40) q WHERE random() < 0.5
+----
+true
+
+# A step that hands on its rows one for one is drawn below, with the same rows
+query B
+SELECT count(*) BETWEEN 1600 AND 2400 FROM (SELECT id + 1 AS k FROM st_t ORDER BY id) q WHERE random() < 0.5
+----
+true
+
+query B
+SELECT count(*) BETWEEN 3500 AND 4500 FROM (SELECT id FROM st_t UNION ALL SELECT id FROM st_o) q WHERE random() < 0.5
+----
+true
+
+statement ok
+DROP TABLE st_o
+
+statement ok
+DROP TABLE st_t
