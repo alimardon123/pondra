@@ -207,3 +207,15 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `store::missing`): a folder of databases that can't be listed is an error at the start, and later the last list that was read, so
    no lake is made at its root or as its default. `file_read` is NULL for a file that isn't there, and an error for one its store
    can't read. `cargo test --lib a_folder_that_cannot_be_listed`, `a_file_its_store_cannot_read`.
+595. **A migration runs once, judged by its print: an edited one is refused by name, a renamed one is recorded under its new name and
+   never run, and a pending one that sorts before one already run is refused** (`apply::migrations_due`, `applies::migration`,
+   `applies::ran`, ADR-047 §4): a migration's time (`dm/project/file`) and its print (`df/…`: its fingerprint as written, comments,
+   spacing and case aside, no values or secrets) are written by the one commit that records it. A file whose print differs from the
+   one it ran with is refused; a file whose print is that of a run under a name no longer among the files is that one, renamed, with
+   its old time, and the old keys go in the same commit. A file sorts by its leading number, then its name (`order_key`), and one
+   that sorts before a run is refused unless the run is `captured` (`capture` numbers its file after the others), or, on a clone, the
+   base never ran it (only a run at or before the base's `at_ms` counts). A new database records them all, as before. Known limit: a
+   migration that ran before this release kept no print, so it is never found edited or renamed. `cargo test --lib
+   an_edited_migration_is_refused_by_name`, `a_renamed_migration_is_recorded_under_its_new_name_and_not_run`,
+   `two_alike_files_take_one_old_name_each_and_a_copy_beside_the_old_one_runs`, `a_migration_sorting_before_one_that_ran_is_refused_unless_a_clone_never_ran_it`,
+   `two_pending_migrations_apply_in_one_go`, `a_rename_moves_its_run_and_keeps_its_time`; `tools/project_check.py`.

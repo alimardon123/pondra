@@ -92,8 +92,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    reads crm whoever reads it, one made in public reads public under `USE crm`. CTEs (past their own
    query, which reads the table of the name, as in Postgres; a recursive one throughout), temporary
    tables, tables sent along, files (`'x.csv'`), Postgres's catalog, and routines and types nothing
-   on the path has stay as written; with no path the text is untouched. `harness.py use`: "the
-   result cache isn't fooled…", "a view keeps its names…".
+   on the path has stay as written; with no path the text is untouched. It is so whatever words a
+   statement is in: one sqlparser reads, by its tree, a function's own text and a name in a string
+   (`nextval('s')`, `changes('t')`, `pondra.diff('a', 'b')`) with it; one it doesn't read, by its head
+   (`path::HEADS`, `path::LATE`): **a statement added to `core_statements.rs` that names an object
+   needs its head there**, or it makes it in `public` (tests/forms/search_path.slt). `harness.py use`:
+   "the result cache isn't fooled…", "a view keeps its names…".
 286. **A view's `current_schema()` is its reader's** (`path.rs`): `door` leaves `current_schema()`,
    `current_database()` and `current_catalog()` in a `CREATE VIEW`'s or `ALTER VIEW … AS`'s query (not a
    materialized or temporary view's: `Walk.view`), and `routines::expand_stored` puts in the reader's
