@@ -29,7 +29,7 @@ between two such writers is a row's, and the row's lock orders it. What may give
 
 **A row that is written whole brings its old value back.** An `UPDATE` in flight has read its row, `email` and all. If the leader takes
 that value from the row meanwhile and gives it to another, the append brings it back and two rows have it. So every writer under the
-lake's lock closes the table's gate first and waits for the appends in flight (ADR-067 §7, ADR-176). A loading door's rows, which replace
+lake's lock closes the table's gate first and waits for the appends in flight (ADR-067 §7, ADR-178). A loading door's rows, which replace
 a keyed table's by their key, did not, and now do for a table with a `UNIQUE`.
 
 ## Measured

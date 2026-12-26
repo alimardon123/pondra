@@ -158,7 +158,7 @@ pub struct By {
 /// rows of the table after `at` count against them. `alone`: the write was met before, so its leader looks the keys up and
 /// lands it itself (`constraints::landed_alone`), without the lake's lock and without a second run of its query. `uniques`: the
 /// UNIQUEs its table had as it was worked out (`TableMeta::uniques`), where it gives none of them, nor the key, a value: a change
-/// of rows under their locks that leaves nothing to look for (invariant 653). 0: not said.
+/// of rows under their locks that leaves nothing to look for (invariant 654). 0: not said.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct Looked {
     pub at: u64,
