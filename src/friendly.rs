@@ -6548,7 +6548,7 @@ mod tests {
             ("SELECT v AS \"b c\" FROM h WHERE \"b c\" > 1", true),
             ("SELECT v AS \"Q\", \"Q\" + 1 FROM h", true),
             ("SELECT \"h\".\"v\" AS \"v\", \"h\".\"k\" AS \"k\" FROM \"h\" WHERE \"h\".\"v\" > 1", false),
-            ("SELECT h.v AS v FROM h WHERE h.v > 1 -- v", false),
+            ("SELECT h.v AS w FROM h WHERE h.w > 1 -- w", false),
         ] {
             assert_eq!(regex_aliases(sql), said, "{sql}");
             assert_eq!(wants_aliases(sql), said, "{sql}");
