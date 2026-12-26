@@ -738,10 +738,15 @@ class Frame:
     def _statement(self):
         """Is this a statement rather than a query (`EXPLAIN …`, `SHOW …`)? It runs as it is:
         nothing can be built on it."""
-        return re.match(r"(?is)\s*(?:(?:--[^\n]*\n|/\*.*?\*/)\s*)*(EXPLAIN|SHOW|DESCRIBE)\b", self._query) is not None and not self._ctes
+        return re.match(r"(?is)\s*(?:(?:--[^\n]*\n|/\*.*?\*/)\s*)*(EXPLAIN|SHOW|DESCRIBE|SUMMARIZE)\b", self._query) is not None and not self._ctes
 
     def _first(self, n):
-        return self if self._statement() else self.limit(n)
+        return self if self._statement() or self._measures() == "cut" else self.limit(n)
+
+    def _measures(self):
+        """Is this one SELECT with measures and an ORDER BY of its own (`… AS MEASURE m … ORDER BY m`)? The node takes its LIMIT
+        in it alone, not around it (a view with measures has neither). "sorted", or "cut" where it has a LIMIT already."""
+        return None if self._ctes else _sorted_measures(self._query)
 
     @property
     def schema(self):
@@ -794,7 +799,7 @@ class Frame:
     def select(self, *exprs, **named):
         es = _exprs(_flat(exprs)) + [expr(v, sql=True).alias(k) for k, v in named.items()]
         keep = self._kept(None if any(e.sql == "*" for e in es) else {e.name for e in es})
-        return self._step(lambda r: f"SELECT {', '.join(map(_named, es))} FROM {r}", keep)
+        return self._step(lambda r: _firsts(f"SELECT {', '.join(map(_named, es))} FROM {r}", self._order), keep)
 
     def with_columns(self, *exprs, **named):
         """New columns, or new values of old ones where they are (Polars': SQL snippets need `AS name`)."""
@@ -837,9 +842,18 @@ class Frame:
         return self._step(lambda r: f"SELECT * FROM {r}", order)
 
     def limit(self, n=5):
+        if self._measures() == "sorted":
+            return self._with(f"{self._query.rstrip()}\nLIMIT {int(n)}", {}, order=self._order)
         return self._step(lambda r: f"SELECT * FROM {r}", self._kept(), f" LIMIT {int(n)}")
 
     head = limit
+
+    def tail(self, n=5):
+        """The last rows of a sorted frame, in its order."""
+        if not self._order:
+            raise ValueError("tail: a frame has no last row until it is sorted (sort it first)")
+        last = self._step(lambda r: f"SELECT * FROM {r}", _reversed(self._order), f" LIMIT {int(n)}")
+        return last._step(lambda r: f"SELECT * FROM {r}", self._order)
 
     def unique(self, subset=None, keep="any", maintain_order=False):
         """The distinct rows, or, with `subset`, one row per distinct value of those columns. `keep`:
@@ -901,6 +915,50 @@ class Frame:
         if maintain_order:  # (a GROUP BY promises no order: refused by name, not ignored)
             raise ValueError("group_by(maintain_order=True): groups come in no particular order here; sort the result by its keys (.sort(...))")
         return GroupBy(self, _exprs(_flat(keys)))
+
+    def rollup(self, *keys):
+        """Groups by the keys and by each shorter list of them, down to one row for everything (`GROUP BY ROLLUP`):
+        `rollup("country", "city").agg(…)` has a row a city, a row a country (its city null) and the total."""
+        return GroupBy(self, _exprs(_flat(keys)), "ROLLUP")
+
+    def cube(self, *keys):
+        """Groups by every choice of the keys (`GROUP BY CUBE`)."""
+        return GroupBy(self, _exprs(_flat(keys)), "CUBE")
+
+    def pivot(self, on, index=None, values=None, aggregate_function=None, on_columns=None):
+        """A column for each value of `on`, a row for each of `index`, and in the cells `aggregate_function` of `values`
+        ("sum", "mean", "min", "max", "median" or "count"): `pivot("item", index="city", values="qty",
+        aggregate_function="sum")`. `index` is every other column unless given. The columns are `on`'s values now, which
+        this asks for, or the ones you name in `on_columns`. A cell with no rows is null, a sum too, and 0 for a count. (Polars' `pivot`.)"""
+        if aggregate_function not in _PIVOTS:
+            raise ValueError(f"pivot(aggregate_function={aggregate_function!r}): one of {', '.join(_PIVOTS)}, for the rows that share a cell")
+        given = _flat([values]) if values is not None else None
+        keys = _flat([index]) if index is not None else [c for c in self.columns if c != on and c not in (given or [])]
+        cells = given if given is not None else [c for c in self.columns if c != on and c not in keys]
+        if on_columns is None:
+            # (each value and the name of its column: the text SQL makes of it, so JavaScript's columns have the same names)
+            asked = self.select(f"{_quote(on)} AS v", f"CAST({_quote(on)} AS VARCHAR) AS n").filter("v IS NOT NULL").unique().sort("v")
+            across = [(r["v"], r["n"]) for r in asked.rows()]
+        else:
+            across = [(x, str(x).lower() if isinstance(x, bool) else str(x)) for x in on_columns]
+        picked = [f"{_PIVOTS[aggregate_function]}({_quote(v)}) FILTER (WHERE {_quote(on)} = {_literal(x)}) AS {_quote(n if builtins.len(cells) == 1 else f'{v}_{n}')}"
+                  for v in cells for x, n in across]
+        group = f" GROUP BY {', '.join(map(_quote, keys))}" if keys else ""
+        return self._step(lambda r: f"SELECT {', '.join([*map(_quote, keys), *picked])} FROM {r}{group}")
+
+    def unpivot(self, on=None, index=None, variable_name="variable", value_name="value"):
+        """The columns `on` as rows, one a column: its name in `variable_name` and its value in `value_name`, beside the
+        `index` columns. `on` is every column that isn't in `index` unless given. (Polars' `unpivot`.)"""
+        keys = _flat([index]) if index is not None else []
+        cols = _flat([on]) if on is not None else [c for c in self.columns if c not in keys]
+        row = lambda c, r: f"SELECT {', '.join([*map(_quote, keys), f'{_literal(c)} AS {_quote(variable_name)}', f'{_quote(c)} AS {_quote(value_name)}'])} FROM {r}"
+        return self._step(lambda r: " UNION ALL ".join(row(c, r) for c in cols))
+
+    def explode(self, *columns):
+        """A row for each item of a list column (SQL's `unnest`), several of them side by side. A row whose list is null
+        stays, with a null; one whose list is empty goes. (Polars' `explode`.)"""
+        items = [f"unnest(CASE WHEN {c} IS NULL THEN [NULL] ELSE {c} END) AS {c}" for c in map(_quote, _flat(columns))]
+        return self._step(lambda r: f"SELECT * REPLACE ({', '.join(items)}) FROM {r}")
 
     def join(self, other, on=None, how="inner", left_on=None, right_on=None, suffix="_right"):
         """Polars' join: the key once (inner, left, right), both kept (full), the right side's other
@@ -986,12 +1044,13 @@ class Frame:
         conditions = [_cell_condition(k, v) for k, v in cell.items()]
         if where is not None:
             conditions.append(f"({where})")
-        sql = f"WITH q AS ({self.sql})\nSELECT * FROM pondra.rows_behind(q.*)"
+        f = self._con._settled(self)
+        sql = f"WITH q AS ({f.sql})\nSELECT * FROM pondra.rows_behind(q.*)"
         if conditions:
             sql += " WHERE " + " AND ".join(conditions)
         if limit is not None:
             sql += f" LIMIT {int(limit)}"
-        return self._con._run(sql, self._params, self._sent).rows()
+        return self._con._run(sql, f._params, f._sent).rows()
 
     def item(self):
         """The one value of a one-row, one-column answer."""
@@ -1007,6 +1066,10 @@ class Frame:
         plan = self if self._statement() else Frame(self._con, "EXPLAIN " + self.sql, params=self._params, sent=self._sent)
         return "\n".join(str(r["plan"]) for r in plan.rows())
 
+    def summarize(self):
+        """What each column holds, a row a column: its type, least and greatest value, nulls and more (SQL's `SUMMARIZE`)."""
+        return Frame(self._con, "SUMMARIZE " + self.sql, params=self._params, sent=self._sent)
+
     def watch(self):
         """A table's (or materialized view's) new rows as they commit."""
         if not self._table:
@@ -1014,36 +1077,46 @@ class Frame:
         return self._con.watch(self._table)
 
     # back to SQL, and writes
-    def to_view(self, name, temporary=False, materialized=False, replace=None, **options):
+    def to_view(self, name, temporary=False, materialized=False, replace=None, if_not_exists=False, **options):
         """A view of this frame others read by name: `.sql` files, SQL clients, BI (`db.view(name,
         frame)` is the same). `temporary`: this connection's only; `materialized`: kept up to date
         as rows arrive (`options` as `CREATE MATERIALIZED VIEW … WITH (…)` takes them: lateness,
-        idle, …; `primary_key="id"` or a list, its key: `(PRIMARY KEY (id))`)."""
+        idle, …; `primary_key="id"` or a list, its key: `(PRIMARY KEY (id))`). A view that isn't materialized takes the
+        place of one of its name unless `replace=False`, a materialized one with `replace=True`; `if_not_exists`: one
+        that is there stays as it is."""
+        if if_not_exists and (replace or temporary):
+            raise ValueError(f"if_not_exists and {'replace' if replace else 'temporary'}: one or the other")
         if options and not materialized:
             raise ValueError(f"{', '.join(options)}: options of a materialized view (materialized=True)")
         if temporary:
             self._con._temp[name.lower()] = self
             return self._con.table(name)
-        if self._sent:
+        f = self._con._settled(self)
+        if f._sent:
             raise ValueError("a view can't keep data sent from Python: write_table it first")
+        unless = "IF NOT EXISTS " if if_not_exists else ""
         if materialized:
             key = options.pop("primary_key", None)
             key = f" (PRIMARY KEY ({key if isinstance(key, str) else ', '.join(key)}))" if key else ""
             opts = " WITH (" + ", ".join(f"{k} = {_literal(v)}" for k, v in options.items()) + ")" if options else ""
-            self._con._run(f"CREATE MATERIALIZED VIEW {name}{key}{opts} AS {self.sql}", self._params)
+            self._con._run(f"CREATE {'OR REPLACE ' if replace else ''}MATERIALIZED VIEW {unless}{name}{key}{opts} AS {f.sql}", f._params)
         else:
-            self._con._run(f"CREATE {'OR REPLACE ' if replace is not False else ''}VIEW {name} AS {self.sql}", self._params)
+            self._con._run(f"CREATE {'OR REPLACE ' if replace is not False and not if_not_exists else ''}VIEW {unless}{name} AS {f.sql}", f._params)
         return self._con.table(name)
 
     def write_table(self, name, mode="create"):
         """Its rows into a table: `create` (CREATE TABLE … AS), `append` (INSERT: each column into the table's of its
         name, whatever order the frame has them in, a column left out taking its default), `overwrite` (a new table in
-        its place, in one commit: CREATE OR REPLACE TABLE … AS, so a query that fails leaves the old table as it was)."""
-        t = _table_name(name)
-        into = f"{t} ({', '.join(map(_quote, self.columns))})" if mode == "append" else t
-        body = {"create": f"CREATE TABLE {t} AS {self.sql}", "append": f"INSERT INTO {into} {self.sql}",
-                "overwrite": f"CREATE OR REPLACE TABLE {t} AS {self.sql}"}[mode]
-        return self._con._run(body, self._params, self._sent)
+        its place, in one commit: CREATE OR REPLACE TABLE … AS, so a query that fails leaves the old table as it was),
+        `upsert` (INSERT OR REPLACE, into a keyed table: a row whose key is there changes it, in the columns the frame has;
+        any other is a new row)."""
+        if mode not in ("create", "append", "overwrite", "upsert"):
+            raise ValueError(f"mode {mode!r}: create, append, overwrite or upsert")
+        t, f = _table_name(name), self._con._settled(self)
+        into = f"{t} ({', '.join(map(_quote, f.columns))})" if mode in ("append", "upsert") else t
+        body = {"create": f"CREATE TABLE {t} AS {f.sql}", "append": f"INSERT INTO {into} {f.sql}", "upsert": f"INSERT OR REPLACE INTO {into} {f.sql}",
+                "overwrite": f"CREATE OR REPLACE TABLE {t} AS {f.sql}"}[mode]
+        return self._con._run(body, f._params, f._sent)
 
     def write_parquet(self, path, partition_by=None, mode=None):
         """Its rows into Parquet outside the lake (SQL's `COPY … TO`): a file, or a folder of files
@@ -1090,25 +1163,28 @@ class Frame:
         cols = [partition_by] if isinstance(partition_by, str) else list(partition_by or [])
         given = [f"FORMAT {format}"] + [f"PARTITION_BY ({', '.join(_quote(c) for c in cols)})"] * builtins.bool(cols) + ([mode.upper()] if mode else [])
         given += [f"{k.upper()} {_literal(v)}" for k, v in options.items() if v is not None]
-        return self._con._run(f"COPY ({self.sql}) TO {_literal(str(path))} ({', '.join(given)})", self._params, self._sent)
+        f = self._con._settled(self)
+        return self._con._run(f"COPY ({f.sql}) TO {_literal(str(path))} ({', '.join(given)})", f._params, f._sent)
 
     def _target(self, what):
         if not self._table:
             raise ValueError(f"{what} changes a table: con.table(name).{what}(…)")
         return self._table
 
-    def update(self, set, where=None):
-        t = self._target("update")
-        assign = ", ".join(f"{_quote(c)} = {expr(v, sql=True).sql}" for c, v in set.items())
-        return self._con._run(f"UPDATE {t} SET {assign}" + (f" WHERE {expr(where, sql=True).sql}" if where is not None else ""))
+    def update(self, set, where=None, returning=None):
+        """`UPDATE` the table: `update({"qty": 0, "note": "DEFAULT"}, "qty IS NULL")`. A value is SQL, an expression or a
+        Python value; "DEFAULT" is the column's own. `returning`: the changed rows' columns to answer with ("*", a name or
+        an expression, or a list)."""
+        return self._con._run(f"UPDATE {self._target('update')} SET {_assigned(set)}{_where(where)}{_returning(returning)}")
 
-    def delete(self, where=None):
-        t = self._target("delete")
-        return self._con._run(f"DELETE FROM {t}" + (f" WHERE {expr(where, sql=True).sql}" if where is not None else ""))
+    def delete(self, where=None, returning=None):
+        """`DELETE` the table's rows where `where` holds; `returning` as `update`'s: the rows that went."""
+        return self._con._run(f"DELETE FROM {self._target('delete')}{_where(where)}{_returning(returning)}")
 
     def merge(self, source, on, source_alias="s", target_alias="t"):
         """MERGE, with Delta Lake's builder names: `.when_matched_update({…})`,
-        `.when_not_matched_insert()`, `.when_not_matched_by_source_delete()`, then `.run()`."""
+        `.when_not_matched_insert()`, `.when_not_matched_by_source_delete()`, then `.run()`. The first clause that fits a
+        row is the one it takes, so a `…_do_nothing(predicate)` leaves some rows alone."""
         return Merge(self, source, on, source_alias, target_alias)
 
 
@@ -1166,9 +1242,35 @@ def trailing_order(sql):
     return out
 
 
+def _sorted_measures(sql):
+    """"cut" for a SELECT with measures and a LIMIT, OFFSET or FETCH, "sorted" for one with an ORDER BY alone, else None."""
+    if "measure" not in sql.lower():
+        return None
+    code = _outermost(_masked(sql))
+    if not re.search(r"(?i)\bAS\s+MEASURE\s+[\w\"]", code):
+        return None
+    return "cut" if re.search(r"(?i)\b(?:LIMIT|OFFSET|FETCH)\b", code) else "sorted" if re.search(r"(?i)\bORDER\s+BY\b", code) else None
+
+
 def _items(listed):
     """A list's items, as they are written."""
     return re.findall(rf"(?:{_QUOTED}|[^,])+", listed)
+
+
+def _firsts(sql, order):
+    """A step over a sorted frame, with each first_value and last_value of a group taken in that sort (Polars' first and last):
+    SQL's aggregate reads its rows in no order unless it is told one. One with an ORDER BY or a window of its own keeps it."""
+    masked, out, at = re.sub(_QUOTED, lambda m: '"' * builtins.len(m.group(0)), _masked(sql)), [], 0  # (a bracket in a name closes nothing)
+    for m in re.finditer(r"(?i)\b(?:first|last)_value\(", masked) if order else ():
+        depth, end = 1, m.end()
+        while depth and end < builtins.len(masked):
+            depth += {"(": 1, ")": -1}.get(masked[end], 0)
+            end += 1
+        if re.search(r"(?i)\bORDER\s+BY\b", masked[m.end():end]) or re.match(r"(?i)\s*(?:(?:IGNORE|RESPECT)\s+NULLS\s+)?OVER\b", masked[end:]):
+            continue
+        out.append(f"{sql[at:end - 1]} ORDER BY {', '.join(o for o, _ in order)}")
+        at = end - 1
+    return "".join(out) + sql[at:]
 
 
 def _outermost(masked):
@@ -1223,15 +1325,19 @@ def _flat(xs):
     return out
 
 
+_PIVOTS = {"sum": "sum", "mean": "avg", "min": "min", "max": "max", "median": "median", "count": "count"}
+
+
 class GroupBy:
-    def __init__(self, frame, keys):
-        self.frame, self.keys = frame, keys
+    def __init__(self, frame, keys, sets=""):
+        self.frame, self.keys, self.sets = frame, keys, sets  # (sets: ROLLUP or CUBE of the keys)
 
     def agg(self, *aggs, **named):
         es = [expr(a, sql=True) for a in _flat(aggs)] + [expr(v, sql=True).alias(k) for k, v in named.items()]
         cols = [_named(k) for k in self.keys] + [_named(e) for e in es]
         group = ", ".join(str(i + 1) for i in range(builtins.len(self.keys)))
-        return self.frame._step(lambda r: f"SELECT {', '.join(cols)} FROM {r}" + (f" GROUP BY {group}" if group else ""))
+        group = f"{self.sets} ({group})" if self.sets and group else group
+        return self.frame._step(lambda r: _firsts(f"SELECT {', '.join(cols)} FROM {r}" + (f" GROUP BY {group}" if group else ""), self.frame._order))
 
     def len(self, name="len"):
         return self.agg(len().alias(name))
@@ -1251,11 +1357,8 @@ class Merge:
         self.whens.append(clause)
         return self
 
-    def _set(self, values):
-        return ", ".join(f"{_quote(c)} = {expr(v, sql=True).sql}" for c, v in values.items())
-
-    def when_matched_update(self, set=None, predicate=None):
-        return self._add(f"WHEN MATCHED{_and(predicate)} THEN UPDATE SET {self._set(set)}")
+    def when_matched_update(self, set, predicate=None):
+        return self._add(f"WHEN MATCHED{_and(predicate)} THEN UPDATE SET {_assigned(set)}")
 
     def when_matched_update_all(self, predicate=None):
         cols = [c for c in self.target.columns if c in self._source().columns]
@@ -1264,25 +1367,54 @@ class Merge:
     def when_matched_delete(self, predicate=None):
         return self._add(f"WHEN MATCHED{_and(predicate)} THEN DELETE")
 
+    def when_matched_do_nothing(self, predicate=None):
+        return self._add(f"WHEN MATCHED{_and(predicate)} THEN DO NOTHING")
+
     def when_not_matched_insert(self, values=None, predicate=None):
         if values is None:  # (every column the source has)
             values = {c: col(f"{self.s}.{c}") for c in self.target.columns if c in self._source().columns}
-        return self._add(f"WHEN NOT MATCHED{_and(predicate)} THEN INSERT ({', '.join(map(_quote, values))}) VALUES ({', '.join(expr(v, sql=True).sql for v in values.values())})")
+        return self._add(f"WHEN NOT MATCHED{_and(predicate)} THEN INSERT ({', '.join(map(_quote, values))}) VALUES ({', '.join(map(_value, values.values()))})")
 
     when_not_matched_insert_all = lambda self, predicate=None: self.when_not_matched_insert(None, predicate)
 
+    def when_not_matched_do_nothing(self, predicate=None):
+        return self._add(f"WHEN NOT MATCHED{_and(predicate)} THEN DO NOTHING")
+
+    def when_not_matched_by_source_update(self, set, predicate=None):
+        return self._add(f"WHEN NOT MATCHED BY SOURCE{_and(predicate)} THEN UPDATE SET {_assigned(set)}")
+
     def when_not_matched_by_source_delete(self, predicate=None):
         return self._add(f"WHEN NOT MATCHED BY SOURCE{_and(predicate)} THEN DELETE")
+
+    def when_not_matched_by_source_do_nothing(self, predicate=None):
+        return self._add(f"WHEN NOT MATCHED BY SOURCE{_and(predicate)} THEN DO NOTHING")
 
     def _source(self):
         return self.source if isinstance(self.source, Frame) else self.target._con.from_arrow(self.source)
 
     def run(self):
-        src = self._source()
+        src = self.target._con._settled(self._source())
         sql = f"MERGE INTO {self.target._table} AS {self.t} USING ({src.sql}) AS {self.s} ON {self.on} " + " ".join(self.whens)
         return self.target._con._run(sql, src._params, src._sent)
 
     execute = run
+
+
+def _value(v):
+    """A value a write gives a column: an expression, or `DEFAULT`, which is a word of SQL's and no expression."""
+    return "DEFAULT" if isinstance(v, str) and v.strip().upper() == "DEFAULT" else expr(v, sql=True).sql
+
+
+def _assigned(values):
+    return ", ".join(f"{_quote(c)} = {_value(v)}" for c, v in values.items())
+
+
+def _where(predicate):
+    return f" WHERE {expr(predicate, sql=True).sql}" if predicate is not None else ""
+
+
+def _returning(columns):
+    return f" RETURNING {', '.join(_named(_column(c)) for c in _flat([columns]))}" if columns is not None else ""
 
 
 def _and(predicate):

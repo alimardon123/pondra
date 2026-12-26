@@ -1,4 +1,4 @@
-//! Four of DataFusion's logical rules mix up what they shouldn't, and answered wrongly without a sign. Each is wrapped
+//! Five of DataFusion's logical rules mix up what they shouldn't, and answered wrongly without a sign. Each is wrapped
 //! here (`optimize::rules`), so that it meets the plan without what it mixes up, and every other plan as it was.
 //!
 //! `CrossJoins`: `eliminate_cross_join` gathers the inner joins under a filter, their keys and the filter's own `=`s into
@@ -22,6 +22,10 @@
 //! wrote. After the rule, each side gives its columns in the first one's order again. A union whose sides name their
 //! columns otherwise, where a name can't say which column is which, is set aside. And where the step below gives two
 //! columns of one name, the rule fails; it only saves work, so the plan goes on without it there.
+//!
+//! `Sides`: `propagate_empty_relation` takes a union with one side that has rows for that side, under the union's own names. It
+//! read the side's columns by those bare names, where a side that is a join has several of one: a filter over
+//! `SELECT x.a, y.b FROM s x JOIN r y …` that named `b` then went down to `x.b` (12-26). Each is read by its place, as a union's are.
 //!
 //! `Compared`: `rewrite_set_comparison` makes `EXISTS` of `pay >= ALL (SELECT pay FROM p)`, the outer row's column beside the
 //! subquery's in one filter. In a query of `p` itself the two have one name, so the join made of the EXISTS read both
@@ -242,6 +246,29 @@ fn in_one_order(p: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     Ok(Transformed::new_transformed(LogicalPlan::Union(u), moved))
 }
 
+/// `propagate_empty_relation`, a union's one side with rows read by its columns' places (the module's doc).
+#[derive(Debug)]
+pub(crate) struct Sides(pub(crate) Arc<dyn OptimizerRule + Send + Sync>);
+
+impl OptimizerRule for Sides {
+    fn name(&self) -> &str { self.0.name() }
+    fn supports_rewrite(&self) -> bool { true }
+    fn apply_order(&self) -> Option<ApplyOrder> { self.0.apply_order() }
+    fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+        if let LogicalPlan::Union(u) = &plan {
+            let mut left = u.inputs.iter().filter(|i| !matches!(i.as_ref(), LogicalPlan::EmptyRelation(e) if !e.produce_one_row));
+            if let (Some(side), None) = (left.next(), left.next()) {
+                if side.schema() == &u.schema {
+                    return Ok(Transformed::yes(side.as_ref().clone()));
+                }
+                let columns = side.schema().iter().zip(u.schema.iter()).map(|(own, (of, f))| Expr::Column(Column::from(own)).alias_qualified(of.cloned(), f.name()));
+                return Ok(Transformed::yes(LogicalPlan::Projection(Projection::try_new_with_schema(columns.collect(), side.clone(), u.schema.clone())?)));
+            }
+        }
+        self.0.rewrite(plan, config)
+    }
+}
+
 /// `rewrite_set_comparison`, the subquery's column under a name of its own and each expression's name kept (the module's doc).
 #[derive(Debug)]
 pub(crate) struct Compared(pub(crate) Arc<dyn OptimizerRule + Send + Sync>);
@@ -334,6 +361,19 @@ mod tests {
         let plan = join(join(scan("r", &["k"]), scan("c", &["k", "m"]), vec![(col("r.k"), col("c.k"))]), scan("d", &["m", "k"]), vec![(of_both, col("d.k"))]);
         let out = rule.rewrite(plan.as_ref().clone(), &OptimizerContext::new()).unwrap().data;
         assert_eq!(keys_of_two(&out).len(), 1, "{out}");
+    }
+
+    /// A union's one side with rows is read by its columns' places: `b`, which both of its tables have, is the second one's.
+    #[test]
+    fn a_unions_one_side_is_read_by_its_columns_places() {
+        let side = LogicalPlanBuilder::from(scan("x", &["a", "b"]).as_ref().clone()).cross_join(scan("y", &["a", "b"]).as_ref().clone()).unwrap().project([col("x.a"), col("y.b")]).unwrap().build().unwrap();
+        let none = LogicalPlanBuilder::from(scan("t", &["a", "b"]).as_ref().clone()).filter(lit(false)).unwrap().build().unwrap();
+        let none = LogicalPlan::EmptyRelation(EmptyRelation { produce_one_row: false, schema: none.schema().clone() });
+        let plan = LogicalPlanBuilder::from(none).union(side).unwrap().build().unwrap();
+        let rule = Sides(Arc::new(datafusion::optimizer::propagate_empty_relation::PropagateEmptyRelation::new()));
+        let out = rule.rewrite(plan.clone(), &OptimizerContext::new()).unwrap().data;
+        let LogicalPlan::Projection(p) = &out else { panic!("{out}") };
+        assert_eq!((p.expr.iter().map(|e| e.clone().unalias()).collect::<Vec<_>>(), &p.schema), (vec![col("x.a"), col("y.b")], plan.schema()));
     }
 
     /// A union's side left without a column the first one has: the plan goes on as it was, and answers.

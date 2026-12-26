@@ -75,10 +75,10 @@ impl Change {
 /// DuckDB's `SET VARIABLE name = value` and `RESET [VARIABLE] $name`: what `sql` does to a variable, if it
 /// is one of them. `SET name` without the `$` is a session setting.
 pub fn change(sql: &str) -> Option<Change> {
-    static DECLARE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)^declare\s+(parameter\s+)?\$([a-z_]\w*)\b\s*(.*?)\s*;?\s*$").expect("a regex"));
+    static DECLARE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)^declare\s+(parameter\s+)?\$([^\W\d]\w*)\b\s*(.*?)\s*;?\s*$").expect("a regex"));
     static TYPED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)^(.*?)\s*(?::=|=|\bdefault\b)\s*(.*)$").expect("a regex"));
-    static SET: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)^(?:\$|set\s+\$|set\s+variable\s+\$?)([a-z_]\w*)\s*(?::=|=|\bto\b)\s*(.*?)\s*;?\s*$").expect("a regex"));
-    static RESET: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)^reset\s+(?:\$|variable\s+\$?)([a-z_]\w*)\s*;?\s*$").expect("a regex"));
+    static SET: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)^(?:\$|set\s+\$|set\s+variable\s+\$?)([^\W\d]\w*)\s*(?::=|=|\bto\b)\s*(.*?)\s*;?\s*$").expect("a regex"));
+    static RESET: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)^reset\s+(?:\$|variable\s+\$?)([^\W\d]\w*)\s*;?\s*$").expect("a regex"));
     let s = crate::text::first_word(sql);
     if !(s.starts_with('$') || matches!(crate::text::head(sql).as_str(), "declare" | "set" | "reset")) {
         return None; // (the three regexes are for a statement that begins so: a query compiles none of them)
@@ -428,7 +428,7 @@ pub fn parameters(text: &str) -> Vec<Param> {
 }
 
 fn params_of(text: &str) -> Vec<Param> {
-    static NAMED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?m)^\s*--\s*\$([A-Za-z_]\w*)\s*[:—–-]\s*(.+?)\s*$").expect("a regex"));
+    static NAMED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?m)^\s*--\s*\$([^\W\d]\w*)\s*[:—–-]\s*(.+?)\s*$").expect("a regex"));
     let (mut out, mut set): (Vec<Param>, Vec<String>) = (vec![], vec![]);
     let all = crate::routines::split(text);
     for (i, s) in all.iter().enumerate() {
