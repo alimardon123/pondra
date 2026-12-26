@@ -17005,7 +17005,7 @@ mod tests {
                 ("", "some DESC NULLS FIRST", false),
                 ("WHERE mixed % 2 = 0", "at DESC", true),
                 ("WHERE at < 30000 AND mixed > 5", "at DESC", true),
-                ("WHERE mixed < 40", "at DESC", false), // (the best pages have fewer such rows than are kept)
+                ("WHERE mixed < 40", "at DESC", false), // (the best pages have fewer such rows than are kept; `wide` gives those of all pages, asked first)
             ] {
                 for table in ["logs", "wide", "keyed"] {
                     for page in ["LIMIT 10", "LIMIT 7 OFFSET 1000"] {
@@ -17016,6 +17016,7 @@ mod tests {
                         cold(&app).await;
                         let told = run_sql(&app, &node, &format!("EXPLAIN ANALYZE {sql}")).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
                         let most = read.captures_iter(&told).map(|c| c[1].parse::<f64>().unwrap() * if c.get(2).is_some() { 1e3 } else { 1.0 }).fold(0.0, f64::max);
+                        let few = few || (table == "wide" && at.ends_with("< 40"));
                         assert_eq!(most < 60_000.0, few, "{sql}: {most} rows read: {told}");
                         cold(&app).await;
                         let answer = run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
