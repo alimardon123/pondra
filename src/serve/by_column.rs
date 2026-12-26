@@ -23,6 +23,7 @@ use datafusion::arrow::compute::kernels::cmp::{gt_eq, lt_eq};
 use datafusion::arrow::compute::{concat_batches, filter_record_batch};
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
+use datafusion::logical_expr::Operator;
 use pondra_catalog::bounds::Ranged;
 use std::cmp::{Ordering, Reverse};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -74,15 +75,16 @@ fn few(meta: &TableMeta, checks: &[Check]) -> bool {
     let (mut through, mut found) = (0, 0.0);
     for f in meta.files.iter().filter(|f| may_hold(f, checks)) {
         // (the share of its rows that hold a value asked for: all of them where nothing tells)
-        let share = |(c, sketched): (&Check, &Option<u64>)| match c {
+        let share = |(i, (c, sketched)): (usize, (&Check, &Option<u64>))| match c {
             Check::Any(c, values) => {
                 let range = f.range(c, values.data_type());
                 distinct(*sketched, range.as_ref().map(|(least, most)| (least, most)), f.rows).map_or(1.0, |n| (values.len() as f64 / n as f64).min(1.0))
             }
+            Check::Than(c, _, value) if !checks[..i].iter().any(|b| matches!(b, Check::Than(b, ..) if b == c)) => between(f, c, value.data_type(), checks), // (a column's ends together)
             _ => 1.0,
         };
         through += f.rows;
-        found += f.rows as f64 * checks.iter().zip(&sketched).map(share).product::<f64>();
+        found += f.rows as f64 * checks.iter().zip(&sketched).enumerate().map(share).product::<f64>();
     }
     through <= THROUGH && found <= MOST as f64 / 2.0
 }
@@ -93,6 +95,23 @@ pub(super) fn pays(rest: &Rest, meta: &TableMeta, checks: &[Check]) -> bool {
         rest.sleep();
         false
     })
+}
+
+/// The share of file `f`'s rows whose column `c`, of type `t`, is between the values that `checks` compare it with, were its values spread
+/// evenly between its least and its greatest. All of them where its values aren't counted (`distinct`).
+fn between(f: &DataFile, c: &str, t: &DataType, checks: &[Check]) -> f64 {
+    let Some((least, most)) = f.range(c, t) else { return 1.0 };
+    let (mut lo, mut hi) = (least.clone(), most.clone());
+    for (op, value) in checks.iter().filter_map(|check| match check { Check::Than(of, op, value) if of == c => Some((op, value)), _ => None }) {
+        let Ok(value) = ScalarValue::try_from_array(value, 0) else { return 1.0 };
+        match op {
+            Operator::Gt | Operator::GtEq if value > lo => lo = value,
+            Operator::Lt | Operator::LtEq if value < hi => hi = value,
+            _ => {}
+        }
+    }
+    let values = |lo: &ScalarValue, hi: &ScalarValue| pondra_catalog::sketch::distinct(None, Some((lo, hi)), u64::MAX);
+    if lo > hi { 0.0 } else { values(&lo, &hi).zip(values(&least, &most)).map_or(1.0, |(n, of)| n as f64 / of as f64) }
 }
 
 /// What makes of a table's rows found those that a transaction reads (`rows`).
@@ -459,6 +478,12 @@ mod tests {
         assert!(few(&one, &[is("day", 3), customer(77)]));
         assert!(!few(&one, &[is("name", 3)]), "nothing tells how many rows a name has");
         assert!(few(&meta(vec![file(500, 1)]), &[is("name", 3)]), "a table of few rows gives few");
+        let than = |c: &str, op, v: i64| Check::Than(c.into(), op, Arc::new(Int64Array::from(vec![v])));
+        assert!(few(&one, &[than("customer", Operator::GtEq, 5_000), than("customer", Operator::Lt, 5_020)]), "20 customers of 30 rows");
+        assert!(!few(&one, &[than("customer", Operator::GtEq, 5_000)]), "half of them");
+        assert!(few(&one, &[than("customer", Operator::Gt, 10_000), is("name", 3)]), "above all but one it holds");
+        assert!(few(&one, &[than("customer", Operator::Lt, 1)]), "below all it holds");
+        assert!(!few(&one, &[than("name", Operator::Lt, 1)]), "nothing tells how far names go");
         assert!(!few(&meta(vec![file(2 << 20, 1)]), &[customer(77)]), "too many rows to look through one after another");
         assert!(few(&meta(vec![file(1 << 20, 1), file(1 << 20, 10_001)]), &[customer(77)]), "a file that holds no such customer isn't looked through");
         assert!(!few(&meta(vec![file(1, 1); FILES + 1]), &[customer(77)]), "more files than a look takes");

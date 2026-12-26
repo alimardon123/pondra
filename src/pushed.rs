@@ -33,13 +33,22 @@ use datafusion::logical_expr::{lit, when, BinaryExpr, Expr, ExprFunctionExt, Exp
 use crate::optimize::{expr_seen, expr_up, exprs_seen};
 use crate::outer_rows::{loose, used, volatile, Outer};
 
-/// What each hidden column of a statement's plan is numbered by.
-pub(crate) type Names = Cell<usize>;
+/// What a statement's plan is written with.
+pub(crate) struct Names {
+    /// What each hidden column is numbered by.
+    given: Cell<usize>,
+    /// Whether it has a recursive query, each of whose rounds reads its rows again: none are held there (`named_once::held`).
+    pub rounds: bool,
+}
+
+impl Names {
+    pub fn of(plan: &LogicalPlan) -> Names { Names { given: Cell::new(0), rounds: crate::optimize::any_step(plan, &mut |p| matches!(p, LogicalPlan::RecursiveQuery(_))) } }
+}
 
 /// A name no other column of the statement has.
 pub(crate) fn name(names: &Names, of: &str) -> String {
-    names.set(names.get() + 1);
-    format!("__{of}_{}", names.get())
+    names.given.set(names.given.get() + 1);
+    format!("__{of}_{}", names.given.get())
 }
 
 /// The outer rows a subquery runs for.
@@ -219,7 +228,7 @@ pub(crate) fn matched(l: Expr, r: Expr, strict: bool) -> Expr {
 fn one_row(plan: &LogicalPlan) -> bool { matches!(plan, LogicalPlan::EmptyRelation(e) if e.produce_one_row && e.schema.fields().is_empty()) }
 
 /// Whether two types hold one value alike, so a value of one is the other's key: `Some(whether every value of `from` fits)`.
-fn holds(from: &DataType, to: &DataType) -> Option<bool> {
+pub(crate) fn holds(from: &DataType, to: &DataType) -> Option<bool> {
     use DataType::*;
     let width = |t: &DataType| match t {
         Int8 => Some(1),
@@ -714,8 +723,8 @@ impl<'a> Rows<'a> {
         };
         let (skip, fetch) = (l.get_skip_type()?, l.get_fetch_type()?);
         let one = matches!(skip, SkipType::Literal(0)) && matches!(fetch, FetchType::Literal(n) if n.is_none_or(|n| n > 0));
-        if p.empty.is_some() && one {
-            return Ok(Some(p));
+        if one && (p.empty.is_some() || crate::one_row::single(&l.input)) {
+            return Ok(Some(p)); // (one row, or none)
         }
         let p = self.with(self.whole(p)?, &need)?;
         let skip = match (&l.skip, skip) {

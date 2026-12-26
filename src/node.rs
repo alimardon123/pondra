@@ -2421,11 +2421,11 @@ mod tests {
             }
             let list = "SELECT v FROM r WHERE a = $1 AND b = ANY($2) AND v = $3";
             let p = crate::serve::point(&app.lake, list, &scope).await.unwrap().expect("a point query");
-            assert_eq!(p.parameters(list), vec![datafusion::arrow::datatypes::DataType::Int64, datafusion::arrow::datatypes::DataType::new_list(datafusion::arrow::datatypes::DataType::Int64, true), datafusion::arrow::datatypes::DataType::Int64]);
+            assert_eq!(crate::serve::Plan::Point(p.clone()).parameters(list), vec![datafusion::arrow::datatypes::DataType::Int64, datafusion::arrow::datatypes::DataType::new_list(datafusion::arrow::datatypes::DataType::Int64, true), datafusion::arrow::datatypes::DataType::Int64]);
             // A prepared one's values are looked at each time it is sent: a page that leaves the row out, a value its cast changes.
             let prepared = "SELECT q.v FROM q WHERE q.id = $1::INTEGER LIMIT $2 OFFSET $3";
             let p = crate::serve::point(&app.lake, prepared, &scope).await.unwrap().expect("a point query");
-            assert_eq!(p.parameters(prepared), vec![datafusion::arrow::datatypes::DataType::Int64; 3]);
+            assert_eq!(crate::serve::Plan::Point(p.clone()).parameters(prepared), vec![datafusion::arrow::datatypes::DataType::Int64; 3]);
             let key = |id: serde_json::Value, limit: serde_json::Value, offset: serde_json::Value| p.sought(&[("1".to_string(), id), ("2".to_string(), limit), ("3".to_string(), offset)].into()).is_some();
             assert!(key(5.into(), 1.into(), 0.into()) && key("5".into(), "21".into(), "0".into()));
             for (id, limit, offset) in [(5.into(), 0.into(), 0.into()), (5.into(), 1.into(), 1.into()), (5.into(), serde_json::Value::Null, 0.into()), (5.into(), (-1).into(), 0.into()), (3_000_000_000i64.into(), 1.into(), 0.into()), (serde_json::Value::Null, 1.into(), 0.into())] {
@@ -3237,6 +3237,32 @@ mod tests {
                 "SELECT o.id, c.name AS cname, p.price FROM orders o LEFT JOIN customers c ON c.id = o.customer, prices p WHERE p.item = o.item AND p.day = o.day AND o.id = 3",
                 "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE c.id = o.customer AND c.id = 99",
                 "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1 AND c.id = 1",
+                // (a joined table asked for by a value, in its ON or the WHERE; and what else is asked, or made, of the rows joined)
+                "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer AND c.name = 'ann' WHERE o.id = 1",
+                "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1 AND c.name = 'ann'",
+                "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer WHERE o.customer = 1 ORDER BY c.name, o.id",
+                "SELECT count(*) FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
+                "SELECT c.name AS cname, count(*) AS n FROM orders o JOIN customers c ON c.id = o.customer WHERE o.customer = 1 GROUP BY c.name",
+                "SELECT o.id AS name, c.name FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
+                "SELECT o.id, c.name AS cname FROM orders o LEFT JOIN customers c ON c.id = o.customer WHERE o.id = 1 AND c.id = 1",
+                "SELECT c.id, r.name AS rname FROM customers c, regions r WHERE r.id = c.region AND c.id = 1 AND r.id = 1",
+                "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE c.id = o.customer AND c.name = 'ann' AND o.id = 1",
+                "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE c.id = o.customer AND c.id = o.item AND o.id = 1",
+                "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE c.id = o.customer AND c.name = o.name AND o.id = 1",
+                "SELECT o.id, r.name AS rname FROM orders o JOIN customers c ON c.id = o.customer, regions r WHERE r.id = c.region AND c.id = o.item AND o.id = 1",
+                "SELECT o.id, p.price FROM orders o JOIN prices p ON p.item = o.item AND p.day = 1 WHERE o.id IN (1, 2, 5)",
+                "SELECT o.id, p.price FROM orders o LEFT JOIN prices p ON p.item = o.item AND p.day = 1 AND p.item <> 1 WHERE o.id IN (1, 2, 5) ORDER BY o.id",
+                "SELECT o.id, c.name AS cname FROM orders o LEFT JOIN customers c ON c.id = o.customer AND c.name = 'ann' WHERE o.item = 1 ORDER BY o.id",
+                "SELECT c.name, o.id FROM customers c JOIN orders o ON o.customer = c.id WHERE o.id = 5",
+                "SELECT sum(o.total * p.price) AS worth, count(*) AS n FROM orders o JOIN prices p ON p.item = o.item AND p.day = o.day WHERE o.item = 1",
+                "SELECT count(DISTINCT p.item) FROM orders o, prices p WHERE o.item = 1 AND p.day = 2 AND p.item = o.item AND p.price < 3",
+                "SELECT c.name, sum(o.total), max(o.id) FROM orders o LEFT JOIN customers c ON c.id = o.customer WHERE o.item = 1 GROUP BY c.name HAVING count(*) > 0 ORDER BY c.name NULLS FIRST",
+                "SELECT upper(c.name) AS called, o.name AS was FROM orders o JOIN customers c ON c.id = o.customer WHERE o.item = 1 ORDER BY c.name DESC, o.name",
+                "SELECT o.id FROM orders o JOIN prices p ON p.item = o.item AND p.day = o.day WHERE o.item IN (1, 2) AND (o.total < 5 OR o.total IS NULL) AND (p.price < 3 OR p.price IS NULL) ORDER BY o.id",
+                "SELECT sum(o.total) AS name, c.name FROM orders o JOIN customers c ON c.id = o.customer WHERE o.item = 1 GROUP BY c.name",
+                "SELECT c.name, sum(o.total) AS total FROM orders o JOIN customers c ON c.id = o.customer WHERE o.item = 1 GROUP BY c.name ORDER BY total DESC",
+                "SELECT c.id AS cid, o.id, c.id + o.id FROM orders o JOIN customers c ON c.id = o.customer WHERE o.item = 1 ORDER BY 2",
+                "SELECT DISTINCT r.name FROM orders o JOIN customers c ON c.id = o.customer LEFT JOIN regions r ON r.id = c.region WHERE o.item = 1 ORDER BY r.name",
             ];
             let check = |stage: &'static str| {
                 let (app, scope) = (app.clone(), scope.clone());
@@ -3262,6 +3288,14 @@ mod tests {
                     let by = vec![("1".to_string(), ScalarValue::Int64(Some(5)))];
                     let got = crate::statement::unplanned(&app.lake, sent, &by, &scope).await.unwrap().unwrap_or_else(|| panic!("{stage}: {sent}: a parameter's answer by the join"));
                     let planned = app.query("SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 5", Some("0"), &scope).await.unwrap();
+                    assert_same(stage, sent, &got, &planned);
+                    let sent = "SELECT o.id, p.price FROM orders o JOIN prices p ON p.item = o.item AND p.day = $2 WHERE o.id = $1 AND p.price < $3";
+                    let by3 = [5, 1, 100].iter().enumerate().map(|(i, v)| ((i + 1).to_string(), ScalarValue::Int64(Some(*v)))).collect::<Vec<_>>();
+                    let got = crate::statement::unplanned(&app.lake, sent, &by3, &scope).await.unwrap();
+                    assert!(got.is_none(), "{stage}: {sent}: a decimal's order is SQL's to tell");
+                    let sent = "SELECT o.id, p.price FROM orders o JOIN prices p ON p.item = o.item AND p.day = $2 WHERE o.id = $1 AND p.item < $3";
+                    let got = crate::statement::unplanned(&app.lake, sent, &by3, &scope).await.unwrap().unwrap_or_else(|| panic!("{stage}: {sent}: values of two tables"));
+                    let planned = app.query("SELECT o.id, p.price FROM orders o JOIN prices p ON p.item = o.item AND p.day = 1 WHERE o.id = 5 AND p.item < 100", Some("0"), &scope).await.unwrap();
                     assert_same(stage, sent, &got, &planned);
                     // (a list sent as one parameter is SQL's)
                     let list = "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = ANY($1)";
@@ -3293,10 +3327,9 @@ mod tests {
         .await
     }
 
-    /// What a join by key takes is what is listed here, and what it leaves to a plan is every other join: USING, NATURAL, RIGHT,
-    /// FULL, CROSS, an extra condition, `<`, a part of a key, a column that isn't a key, a condition or a sort on the joined table
-    /// (but on its key, equal to a column of the same type, where a row must match), a bare name two tables have, a count, a grouping,
-    /// a table joined twice unaliased, and columns with one name; and tables named by commas that no key joins.
+    /// What a join by key leaves to a plan: USING, NATURAL, RIGHT, FULL, CROSS, `<`, a part of a key, a column that isn't a key, a bare
+    /// name two tables have, a table joined twice unaliased, a table's every column beside others; and tables named by commas that no key
+    /// joins.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_join_by_key_takes_what_it_can_answer() {
         async {
@@ -3311,29 +3344,18 @@ mod tests {
                 "SELECT o.id, c.name AS cname FROM orders o RIGHT JOIN customers c ON c.id = o.customer WHERE o.id = 1",
                 "SELECT o.id, c.name AS cname FROM orders o FULL JOIN customers c ON c.id = o.customer WHERE o.id = 1",
                 "SELECT o.id FROM orders o CROSS JOIN customers c WHERE o.id = 1",
-                "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer AND c.name = 'ann' WHERE o.id = 1",
+                "SELECT upper(c.name) AS name, o.id FROM orders o JOIN customers c ON c.id = o.customer WHERE o.item = 1 ORDER BY c.name DESC",
                 "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id < o.customer WHERE o.id = 1",
                 "SELECT o.id, p.price FROM orders o JOIN prices p ON p.item = o.item WHERE o.id = 5",
                 "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.name = o.name WHERE o.id = 1",
-                "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1 AND c.name = 'ann'",
-                "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer WHERE o.customer = 1 ORDER BY c.name",
                 "SELECT o.id FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1 AND name = 'o1'",
-                "SELECT count(*) FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
-                "SELECT c.name AS cname, count(*) AS n FROM orders o JOIN customers c ON c.id = o.customer WHERE o.customer = 1 GROUP BY c.name",
                 "SELECT orders.id FROM orders JOIN customers ON customers.id = orders.customer JOIN customers ON customers.id = orders.item WHERE orders.id = 1",
                 "SELECT o.total, o.* FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
                 "SELECT *, o.* FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
-                "SELECT o.id AS name, c.name FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
-                "SELECT o.id, c.name AS cname FROM orders o LEFT JOIN customers c ON c.id = o.customer WHERE o.id = 1 AND c.id = 1",
-                "SELECT c.id, r.name AS rname FROM customers c, regions r WHERE r.id = c.region AND c.id = 1 AND r.id = 1",
                 "SELECT o.id FROM orders o, customers c WHERE o.id = 1",
                 "SELECT o.id, p.price FROM orders o, prices p WHERE p.item = o.item AND o.id = 5",
-                "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE c.id = o.customer AND c.name = 'ann' AND o.id = 1",
-                "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE c.id = o.customer AND c.id = o.item AND o.id = 1",
-                "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE c.id = o.customer AND c.name = o.name AND o.id = 1",
                 "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE c.id = o.customer AND (o.id = 1 OR c.id = 2)",
                 "SELECT o.id, c.name AS cname FROM orders o, customers c JOIN regions r ON r.id = c.region WHERE c.id = o.customer AND o.id = 1",
-                "SELECT o.id, r.name AS rname FROM orders o JOIN customers c ON c.id = o.customer, regions r WHERE r.id = c.region AND c.id = o.item AND o.id = 1",
             ];
             for sql in left {
                 assert!(crate::serve::plan_of(&app.lake, sql).await.unwrap().is_none(), "{sql}: SQL's to answer");
@@ -11722,6 +11744,54 @@ mod tests {
                 let e = run_sql(&app, &bob, "SELECT secret, count(*) FROM k GROUP BY id").await.unwrap_err();
                 assert_eq!(crate::codes::of(&e), "42501", "{step}: {e:#}");
                 run("CHECKPOINT").await.unwrap();
+            }
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A subquery that asks a table by its whole key is a plain join to it, wherever the table's rows lie: nothing is counted,
+    /// grouped or numbered, with a LIMIT 1 or not. By less than the key, or by what the key's column is turned into, it is counted.
+    #[tokio::test]
+    async fn a_subquery_by_a_key_is_a_plain_join() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let (app, node) = (&app, &node);
+            let run = |sql: String| async move { run_sql(app, node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) };
+            for sql in ["CREATE TABLE k (a INT, b TEXT, v INT, PRIMARY KEY (a, b))", "CREATE TABLE o (id INT, a BIGINT, b TEXT)", "INSERT INTO k VALUES (1, 'x', 5), (2, 'y', 6)", "INSERT INTO o VALUES (1, 1, 'x'), (2, 1, 'y')", "UPDATE k SET v = 7 WHERE a = 1"] {
+                run(sql.into()).await;
+            }
+            let by = [
+                ("k.a = o.a AND k.b = o.b", true),
+                ("o.b = k.b AND k.v > 1 AND 2 = k.a", true),
+                ("k.b = o.b AND k.a = o.a ORDER BY k.v LIMIT 1", true),
+                ("k.a = o.a", false),
+                ("k.a::text = '1' AND k.b = o.b", false),
+                ("k.a = 1.0::float8 AND k.b = o.b", false),
+            ];
+            let through = [
+                ("(SELECT (SELECT k.v FROM k WHERE k.a = n.v AND k.b = n.b) AS v FROM k n WHERE n.a = o.a AND n.b = o.b) k", true),
+                ("k n JOIN k ON k.a = n.v AND k.b = n.b WHERE n.a = o.a AND n.b = o.b", true),
+                ("k LEFT JOIN k n ON n.a = k.v AND n.b = k.b WHERE k.a = o.a AND k.b = 'x'", true),
+                ("k LEFT JOIN k n ON k.a = o.a AND k.b = 'x'", false),
+                ("k n JOIN k ON k.a = n.v WHERE n.a = o.a AND n.b = o.b", false),
+                // (which row `n` is, or none, goes by the row of `k` beside it)
+                ("k LEFT JOIN k n ON n.a = o.a AND n.b = 'x' AND k.v > 1 WHERE k.a = coalesce(n.v, 7::int) AND k.b = 'x'", false),
+                ("k n RIGHT JOIN k ON n.a = o.a AND n.b = 'x' AND k.v > 1 WHERE k.a = coalesce(n.v, 7::int) AND k.b = 'x'", false),
+                ("k m LEFT JOIN k n ON n.a = m.v AND n.b = 'x' JOIN k ON k.a = coalesce(n.v, 7::int) AND k.b = 'x' WHERE m.a = o.a AND m.b = 'y'", true),
+            ];
+            let all: Vec<(String, bool)> = by.map(|(by, joined)| (format!("k WHERE {by}"), joined)).into_iter().chain(through.map(|(from, joined)| (from.to_string(), joined))).collect();
+            for in_files in [false, true] {
+                if in_files {
+                    run("CHECKPOINT".into()).await;
+                }
+                // (a read of the log groups by the key itself: the newest version of each row)
+                let steps = &["pondra_one_row", "WindowAgg", "AggregateExec"][..if in_files { 3 } else { 2 }];
+                for (from, joined) in &all {
+                    let plan = run(format!("EXPLAIN SELECT o.id, (SELECT k.v FROM {from}) AS v FROM o")).await;
+                    assert_eq!(!steps.iter().any(|step| plan.contains(step)), *joined, "{from}, in files: {in_files}\n{plan}");
+                }
             }
             marks.abort();
         }

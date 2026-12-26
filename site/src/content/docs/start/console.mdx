@@ -387,14 +387,18 @@ A SQL cell and a Python cell see each other's work, in both directions:
 
 ```python cell
 import pandas as pd
+
+# Targets per item, as a frame the SQL cell can name
 targets = pd.DataFrame({"item": ["tea", "cake"], "target": [3, 1]})
 ```
 
 ```sql norun
--- a SQL cell on the same page: `targets` is the Python cell's
+-- A SQL cell on the same page: `targets` is the Python cell's
 SELECT s.item, count(*) AS sold, t.target
-FROM sales s JOIN targets t USING (item)
-GROUP BY s.item, t.target ORDER BY s.item;
+FROM sales s
+JOIN targets t USING (item)
+GROUP BY s.item, t.target
+ORDER BY s.item;
 ```
 
 ```text
@@ -488,14 +492,24 @@ under the cell, and its last line, if it is an expression, comes back as rows: a
 or one value.
 
 ```python cell
-by_region = db.table("sales").group_by("region").agg(pondra.col("amount").sum().alias("total"))
+# Total sales per region
+by_region = (
+    db.table("sales")
+    .group_by("region")
+    .agg(pondra.col("amount").sum().alias("total"))
+)
+
+# How many regions there are
 print("regions:", len(by_region.rows()))
+
+# The regions, biggest total first
 by_region.sort("total", descending=True)
 ```
 
 Cells share variables, as in a notebook: the next cell sees what this one made.
 
 ```python cell
+# The region with the biggest total
 best = by_region.sort("total", descending=True).rows()[0]
 print("best region:", best["region"], best["total"])
 ```
@@ -551,7 +565,16 @@ with, or draws with `pyplot`, and a Pillow image.
 
 ```python cell norun
 import matplotlib.pyplot as plt
-by_day = db.sql("SELECT day, sum(amount) AS total FROM sales GROUP BY day ORDER BY day").to_pandas()
+
+# Total sales per day
+by_day = db.sql("""
+SELECT day, sum(amount) AS total
+FROM sales
+GROUP BY day
+ORDER BY day
+""").to_pandas()
+
+# A small line chart
 fig, ax = plt.subplots(figsize=(7, 2.5))
 ax.plot(by_day["day"], by_day["total"])
 fig
@@ -613,7 +636,10 @@ Turn the switch off and the query stops. **Watch it live** in a table's menu (th
 SQL tab of its own with its first rows, Live on.
 
 ```sql
-SELECT region, sum(amount) AS total FROM sales GROUP BY region ORDER BY region;
+SELECT region, sum(amount) AS total
+FROM sales
+GROUP BY region
+ORDER BY region;
 ```
 
 With **Live** on, an `INSERT` into `sales` from anywhere (another cell, psql, a Kafka producer, a
@@ -640,7 +666,9 @@ a query) never wait for them.
   in SQL:
 
 ```sql
-SELECT path, size, written FROM files('notebooks/') ORDER BY written DESC;
+SELECT path, size, written
+FROM files('notebooks/')
+ORDER BY written DESC;
 ```
 
 A notebook is a Jupyter notebook (`.ipynb`, format 4.5). SQL cells are saved as `%%sql` cells,
@@ -719,18 +747,49 @@ PONDRA_CONSOLE_EXTENSIONS=./history.js pondra serve lake
 ```js norun
 const { register, on, ui, api } = window.pondra;
 
-// A section on the left (a view: its ⋯ moves it to the right, as the console's own).
-register.section({ id: 'history', title: 'History', render: box => box.append(ui.h('div', {}, '…')) });
-// A kind of file: what opens in a tab for these paths.
-register.doc({ id: 'dash', match: path => path.endsWith('.dash'), open: async path => myDashboard(path) });
-// A tab of the panel on the right: what was picked on the left.
-register.panel({ id: 'sample', title: 'Sample', render: async (box, picked) =>
-  picked?.type === 'object' ? (await api.rows(`SELECT * FROM ${picked.t.q} LIMIT 5`)).map(r => ui.h('pre', {}, JSON.stringify(r))) : [] });
-// A view of an answer: the first one that matches draws it.
-register.renderer({ id: 'figure', order: 15, match: r => r.kind === 'rows' && r.rows.length === 1, render: r => ui.h('b', {}, String(r.rows[0][0])) });
-// An action: a button at the top, or an item of a ⋯ menu there (it shows once one is added).
-register.action({ id: 'share', menu: true, icon: 'copy', title: 'Share', run: () => ui.toast('Shared') });
-// Events: 'start', 'run', 'ran', 'pick', 'refresh', 'changed'.
+// A section on the left: its ⋯ moves it to the right, as the console's own
+register.section({
+  id: 'history',
+  title: 'History',
+  render: box => box.append(ui.h('div', {}, '…')),
+});
+
+// A kind of file: what opens in a tab for these paths
+register.doc({
+  id: 'dash',
+  match: path => path.endsWith('.dash'),
+  open: async path => myDashboard(path),
+});
+
+// A tab of the panel on the right: what was picked on the left
+register.panel({
+  id: 'sample',
+  title: 'Sample',
+  render: async (box, picked) => {
+    if (picked?.type !== 'object') return [];
+    const rows = await api.rows(`SELECT * FROM ${picked.t.q} LIMIT 5`);
+    return rows.map(r => ui.h('pre', {}, JSON.stringify(r)));
+  },
+});
+
+// A view of an answer: the first one that matches draws it
+register.renderer({
+  id: 'figure',
+  order: 15,
+  match: r => r.kind === 'rows' && r.rows.length === 1,
+  render: r => ui.h('b', {}, String(r.rows[0][0])),
+});
+
+// An action: a button at the top, or an item of a ⋯ menu there
+register.action({
+  id: 'share',
+  menu: true,
+  icon: 'copy',
+  title: 'Share',
+  run: () => ui.toast('Shared'),
+});
+
+// Events: 'start', 'run', 'ran', 'pick', 'refresh', 'changed'
 on('ran', (cell, answer) => console.log(cell.src, answer.kind));
 ```
 
