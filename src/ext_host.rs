@@ -1177,7 +1177,7 @@ mod tests {
         install(&lake, "leans", Installed { requires: vec![Requires { name: "widgets".into(), version: String::new() }], ..leans }).await?;
         let before = lake.cat.version();
         assert_eq!(uninstall(&lake, "widgets", false, true).await?["notice"], "UNINSTALL widgets took the extension leans and 2 objects (big widget w2, widget w1)");
-        assert_eq!(lake.cat.version(), before + 1, "in one commit");
+        assert_eq!(lake.cat.version(), before.map(|v| v + 1), "in one commit");
         assert!(listed(&lake).await?.is_empty());
         assert!(lake.cat.scan::<serde_json::Value>("xo/", "xo0").await?.is_empty(), "the objects are gone with the extension");
         lake.cat.close().await?;
