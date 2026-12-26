@@ -233,8 +233,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    that give no aggregate an argument and join by equalities (the dimensions), is planned as a grouping of the rest by
    the columns the dimensions join on and its own grouped columns (all of fixed width), the dimensions joined to those
    groups, and the grouping done again: a sum of sums (never a float's: its one sum is rounded once, `fsum.rs`), a sum
-   of counts (0 for none), a least of least values, a greatest of greatest, an integer's average as its sum over its
-   count. A grouping with no aggregate (a DISTINCT, which would be grouped again and again), DISTINCT, FILTER or ORDER BY
+   of counts (0 for none), a least of least values and a greatest of greatest by the query's own functions (DataFusion's
+   lose a NaN), an integer's average as its sum over its count. A BIGINT's first sums are kept in 128 bits, whatever rows
+   the joins drop, and the second is refused past its range as the query's own (`checked::in_two`): DataFusion's wraps
+   round, and answered -9223372036854750810 (12-26). A grouping with no aggregate (a DISTINCT, which would be grouped again and again), DISTINCT, FILTER or ORDER BY
    inside an aggregate, any other aggregate, a filtered dimension, and one text column alone (TPC-DS q05 was 8% slower)
    leave the plan as it was. It looks through a projection of columns as they are (the join order puts one over the
    joins it reorders) and runs just after the join order. At SF10 in process against main: TPC-DS q22 3.46 -> 0.42 s,
@@ -366,7 +368,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (a NULL on its other side empties it) and one that keeps rows without a match on the scan's side are never asked for, nor is a key
    that is worked out from the column. A key outside the values the column is known to hold goes up. A step that counts its rows (a
    LIMIT's) between the two stops the asking. A plan started again (a recursive query's next round) has other keys: its reset lets the
-   bits go.
+   bits go. Eight keys looked up at once (`Eights`, AVX2) have the bits each has alone, and none is read past the bits
+   (`eight_keys_at_once_have_the_bits_they_have_alone`).
    `cargo test --lib kept_keys::`
 
 544. **A lookup of a join's keys never hides what a filter fails on, and a held number compares as its wide one does** (`unread.rs`,
@@ -420,6 +423,27 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    0.0), a NULL meets nothing. A condition that may fail on a row the others settle isn't looked up by (`undecided`). Under 24
    held rows, or refused memory, it is the nested loop. A spread query's steps know it as that (`spmd`: its line says `join_type=`).
    `cargo test --lib range_join::`, tests/forms/range_joins.slt
+631. **A key's least and greatest value answer whether it has another one** (`another_value.rs`). A semi or an anti join on `y.k = x.k`
+   whose filter is `y.v <> x.v` alone meets `y` grouped by its keys to `min(v)` and `max(v)`, and asks whether either isn't `x.v`.
+   The rows are the same: a NULL on either side is neither, as in the pairs. Not for a float (its NaN and its zeros of two signs),
+   a value that draws anew, a filter that says more, or a NOT IN that counts NULLs. And only where the counts say `y` has four rows
+   a key or more and `x`, a join's rows weighed as `JoinOrder` weighs them, no fewer rows than `y` has keys: fewer are looked up in
+   `y` as they are.
+   `cargo test --lib another_value::`, `a_few_keys_cut_a_big_table_before_its_join`
+632. **A pivot's branches are worked out for every row, so each is one that can't fail** (`pivoted.rs`). Aggregates of CASEs (or with
+   FILTERs) whose conditions read a few columns are made of a grouping by the keys and those columns first, then of the CASEs over
+   its groups. In one such group every row takes the same branch, so the answers are the same, NULLs too: the conditions read
+   nothing but what it is grouped by, no float (two zeros are one group) and nothing that draws anew. A branch is a column, a
+   literal, a widening cast, a sum or product of DECIMALs with room for every value (`safe`), and a sum's type is one whose sums
+   can't pass their own (`exact`): a division, or a BIGINT's sum, would fail for a row its condition leaves out.
+   `cargo test --lib pivoted::`, `tests/forms/pivots.slt`
+636. **A place is no more than a remembered answer of the table's** (`places.rs`). Where every key of a grouping is a whole number, a
+   boolean or a text of 12 bytes or fewer (by its number among the column's texts) and the values lie close together, a row's group
+   is read at its keys' places in their columns' ranges, put together, NULL the first of each. A place met for the first time is
+   asked of `few_groups`' table, which alone holds the keys and numbers the groups; a value outside a range moves the ranges, and
+   every place is empty again. So the groups, their order and what goes up are the table's, and where the values lie too far apart
+   (past 262,144 places, four for each group the rows are worth, or 32 a row) the table goes on as if there had been none.
+   `cargo test --lib places::`, `few_groups::`
 594. **A set that hands each key on once is only ever a saving** (`keys_once.rs`, ADR-130). The side of a semi, anti or mark join that
    only says which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the
    first row of a key always goes on, a set is let go of (its keys too many, no memory, too few repeats, more keys than the plan
@@ -430,3 +454,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    A join is left alone whose filter draws anew for each pair (`random()`), or tells two values apart that the set takes for one
    (a float's zeros, which a join's own keys take for one too).
    `cargo test --lib keys_once::`
+620. **A join's table keeps every bit of a hash that says where to look for it** (`PackedRows` in our copy of
+   `datafusion-physical-plan`, ADR-150). An entry of 8 bytes has the row in its low bits and the hash's lowest bits above it. Two
+   keys that look the same there are one key to the table, always: with a bit that names the place left out, which of two entries
+   is met first depends on what else is in the table, and a row put in one chain is looked for in another. Whoever reads a match
+   compares the keys. `cargo test -p datafusion-physical-plan --lib every_row_is_found_by_its_hash`, in the copy's own workspace
+   (`docs/agents/raise-datafusion.md`, step 4)
+621. **`GroupValues::intern` numbers groups in the order their first rows come** (`group_values/` in the same copy, ADR-150). A
+   `WITH RECURSIVE … UNION` keeps the rows whose numbers go up: with entries of half a hash, a row that shared one was numbered
+   after its batch, and the rows between were lost. An entry holds the whole hash, or what its equality is decided by.
+   `cargo test -p datafusion-physical-plan --lib groups_are_numbered_in_the_order_they_are_met`

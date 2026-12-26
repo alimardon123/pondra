@@ -26,10 +26,7 @@ pub(crate) const JSON_MAKERS: &[&str] = &["to_json", "to_jsonb", "row_to_json", 
     "jsonb_build_array", "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg"];
 
 /// Whether `sql` calls a JSON maker (`JSON_MAKERS`), as a name followed by `(`. Only a statement with one has its arguments traced.
-pub(crate) fn makes_json(sql: &str) -> bool {
-    static CALL: crate::text::Look = crate::text::Look::new(JSON_MAKERS, || regex::Regex::new(&format!(r"(?i)\b(?:{})\s*\(", JSON_MAKERS.join("|"))).expect("a regex"));
-    CALL.is_match(sql)
-}
+pub(crate) fn makes_json(sql: &str) -> bool { crate::text::calls_any(sql, |name| JSON_MAKERS.contains(&name)) }
 
 /// What a maker's argument is, for the JSON it writes. A whole row is `Row`, a JSON value `Json` (wrapped as its type prints
 /// it), anything else `Value`. An aggregate's elements are written by it: `json` and `row` elements are JSON text already.
@@ -876,8 +873,8 @@ impl<'a> Trace<'a> {
 
     /// The comparison `e` is, if it is one, read as Postgres reads it: a uuid or a jsonb compared with a parameter or a string
     /// (`c = $1`, `'…' <> c`, `c IN ($1, '…')`, `c IS DISTINCT FROM '…'`), and a simple CASE's WHEN values as `c = '…'` would
-    /// be (`CASE c WHEN '…'`). The strings a jsonb is compared with by equality are noted too (`jsonb_string`). One expression
-    /// only: `walk` visits the rest.
+    /// be (`CASE c WHEN '…'`); a uuid between two strings, or beside one among a COALESCE's or a CASE's values (`one_of`). The
+    /// strings a jsonb is compared with by equality are noted too (`jsonb_string`). One expression only: `walk` visits the rest.
     fn comparison(&self, e: &Expr, rels: &[Rel]) {
         use ast::BinaryOperator as Op;
         match e {
@@ -892,7 +889,14 @@ impl<'a> Trace<'a> {
                     list.iter().for_each(|e| self.compared(e, ty.clone()));
                 }
             }
-            Expr::Case { operand: Some(operand), conditions, .. } => conditions.iter().for_each(|w| self.compared_with(operand, &w.condition, rels, true)),
+            Expr::Between { expr, low, high, .. } => [low, high].into_iter().for_each(|b| self.compared_with(expr, b, rels, false)),
+            Expr::Case { operand, conditions, else_result, .. } => {
+                if let Some(operand) = operand {
+                    conditions.iter().for_each(|w| self.compared_with(operand, &w.condition, rels, true));
+                }
+                self.one_of(conditions.iter().map(|w| &w.result).chain(else_result.as_deref()), rels);
+            }
+            Expr::Function(f) if ["coalesce", "nullif", "ifnull", "greatest", "least"].contains(&object(&f.name).as_str()) => self.one_of(args(f).into_iter().flatten(), rels),
             // (`id = ANY($1)`: a list of uuids, `pg::param_types`)
             Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
                 if let Some(i) = param(right).filter(|_| self.expr(left, rels) == Some(Ty::Uuid)) {
@@ -907,6 +911,15 @@ impl<'a> Trace<'a> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// `values`, of which one is the expression's own (a COALESCE's, a CASE's): where one is a uuid, each string and parameter of
+    /// them is read as one.
+    fn one_of<'e>(&self, values: impl Iterator<Item = &'e Expr>, rels: &[Rel]) {
+        let values: Vec<&Expr> = values.collect();
+        if values.iter().any(|e| self.expr(e, rels) == Some(Ty::Uuid)) {
+            values.iter().filter(|e| placeholder(e) || string(e).is_some()).for_each(|e| self.compared(e, Ty::Uuid));
         }
     }
 
@@ -2006,5 +2019,16 @@ mod tests {
         assert!(rewrite_text(&format!("SELECT CASE WHEN id = '{u}' THEN 1 END FROM t")).contains(&format!("WHEN id = '{spelled}'")));
         assert!(rewrite_text(&format!("SELECT id = '{u}' FROM t")).contains(&format!("SELECT id = '{spelled}' AS")));
         assert_eq!(rewrite_text("SELECT CASE name WHEN 'x' THEN 1 END FROM t"), "SELECT CASE name WHEN 'x' THEN 1 END FROM t");
+        // (between two; and beside a uuid among the values a call or a CASE gives one of)
+        for (sql, is) in [
+            ("SELECT 1 FROM t WHERE id BETWEEN '{u}' AND '{u}'", "SELECT 1 FROM t WHERE id BETWEEN '{s}' AND '{s}'"),
+            ("SELECT 1 FROM t WHERE coalesce(id, '{u}') = '{u}'", "SELECT 1 FROM t WHERE coalesce(id, '{s}') = '{s}'"),
+            ("SELECT 1 FROM t WHERE coalesce(name, '{u}') = '{u}'", "SELECT 1 FROM t WHERE coalesce(name, '{u}') = '{u}'"),
+            ("SELECT 1 FROM t WHERE nullif(id, '{u}') IS NULL", "SELECT 1 FROM t WHERE nullif(id, '{s}') IS NULL"),
+            ("SELECT 1 FROM t WHERE CASE WHEN name = '{u}' THEN '{u}' ELSE id END = '{u}'", "SELECT 1 FROM t WHERE CASE WHEN name = '{u}' THEN '{s}' ELSE id END = '{s}'"),
+        ] {
+            let filled = |text: &str| text.replace("{u}", u).replace("{s}", spelled);
+            assert_eq!(rewrite_text(&filled(sql)), filled(is));
+        }
     }
 }

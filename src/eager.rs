@@ -24,7 +24,8 @@
 //! grouping is done again over them, combining what the first one computed: a sum of sums, a sum of counts (0 when
 //! there are none, as a count is), a least of least values, a greatest of greatest, and an average as its sum over its
 //! count, divided once as `avg` divides (`avg::avg_of`), of an integer of 32 bits or fewer only: its sums are whole
-//! numbers, exact in 64 bits, as the query's `avg` keeps them (`fvar::is_whole`). A BIGINT's sums could pass 64 bits, and
+//! numbers, exact in 64 bits, as the query's `avg` keeps them (`fvar::is_whole`). A BIGINT's sums can pass 64 bits, by rows the joins
+//! drop too: the first are kept in 128, and the second is refused as the query's own (`checked::in_two`). Its average isn't taken, and
 //! a DECIMAL's average rounds as `avg.rs` does. A float is neither summed nor averaged in two steps: its one sum is
 //! rounded once (`fsum.rs`), a sum of sums twice.
 //! This holds whatever the join keys are: a dimension's row that meets a group meets each of its rows, so each sum is
@@ -72,16 +73,15 @@ impl OptimizerRule for Eager {
 
 /// An aggregate the second grouping can make of the first's: its argument.
 enum Part {
-    Sum(Expr),
+    Twice([Arc<AggregateUDF>; 2], Expr), // (a min or a max, the query's own both times: DataFusion's says anything of a float's NaN; a sum's two, `checked::in_two`)
     Count(Expr),
-    Best(Arc<AggregateUDF>, Expr), // (min or max: the query's own, both times. DataFusion's says anything of a float's NaN)
     Avg(Expr), // (of an integer of 32 bits or fewer)
 }
 
 impl Part {
     fn arg(&self) -> &Expr {
         match self {
-            Part::Sum(e) | Part::Count(e) | Part::Best(_, e) | Part::Avg(e) => e,
+            Part::Twice(_, e) | Part::Count(e) | Part::Avg(e) => e,
         }
     }
 }
@@ -100,12 +100,12 @@ fn part(e: &Expr, schema: &DFSchema) -> Result<Option<Part>> {
     let arg = arg.clone();
     // (a float's sum is rounded once, exactly (`fsum.rs`): a sum of each group's rounded sums can end a bit away from it,
     // so a float is summed, and an average taken, only as the query wrote it; an integer's sums are exact either way)
-    let exact = arg.get_type(schema).is_ok_and(|t| !t.is_floating());
-    let whole = arg.get_type(schema).is_ok_and(|t| t.is_integer() && crate::fvar::is_whole(&t));
+    let of = arg.get_type(schema)?;
+    let whole = of.is_integer() && crate::fvar::is_whole(&of);
     Ok(match func.name() {
-        "sum" if exact => Some(Part::Sum(arg)),
+        "sum" if !of.is_floating() => crate::checked::in_two(func, &of).map(|sums| Part::Twice(sums, arg)),
+        "min" | "max" => Some(Part::Twice([func.clone(), func.clone()], arg)),
         "count" => Some(Part::Count(arg)),
-        "min" | "max" => Some(Part::Best(func.clone(), arg)),
         "avg" if whole => Some(Part::Avg(arg)),
         _ => None,
     })
@@ -209,12 +209,8 @@ fn eager(a: &Aggregate) -> Result<Option<LogicalPlan>> {
             Expr::Column(Column::from_name(format!("{SECOND}{n}")))
         };
         answers.push(match p {
-            Part::Sum(x) => cast(take(sum(x.clone()), &sum), want),
+            Part::Twice([first, second], x) => cast(take(first.call(vec![x.clone()]), &|x| second.call(vec![x])), want),
             Part::Count(x) => cast(coalesce(vec![take(count(x.clone()), &sum), lit(ScalarValue::Int64(Some(0)))]), want),
-            Part::Best(best, x) => {
-                let best = |x: Expr| best.call(vec![x]);
-                cast(take(best(x.clone()), &best), want)
-            }
             Part::Avg(x) => {
                 let whole = cast(x.clone(), DataType::Int64); // (as the query's sum of it is typed: whole sums, exact in any order)
                 let (total, n) = (take(sum(whole), &sum), take(count(x.clone()), &sum));
@@ -446,6 +442,45 @@ mod tests {
         let (got, plan) = answer(&with, sql).await?;
         assert!(plan.contains("__eager_0"), "{plan}");
         assert_eq!(got, answer(&without, sql).await?.0);
+        Ok(())
+    }
+
+    /// A BIGINT's and a UBIGINT's sums refuse as the query's own do, by its groups and not by the first grouping's: one of those may
+    /// pass 64 bits and come back within them, or belong to rows that a join drops. A least and a greatest see a NaN as they do.
+    #[tokio::test]
+    async fn sums_past_64_bits_are_refused_as_they_were() -> Result<()> {
+        let (with, without) = (session(true).await?, session(false).await?);
+        let big = 1i64 << 62;
+        for ctx in [&with, &without] {
+            for sql in [
+                // (items 1 and 18 are of one brand, item 2 of another, and there is no item 5000)
+                format!(
+                    "CREATE TABLE sums AS SELECT CASE WHEN v <= 3 THEN 1 WHEN v <= 6 THEN 18 WHEN v <= 9 THEN 5000 ELSE 2 END AS item, v AS row, \
+                     CASE WHEN v <= 3 THEN {big} WHEN v <= 6 THEN -{big} WHEN v <= 12 THEN {big} ELSE v END AS big, \
+                     CASE WHEN v <= 3 OR v BETWEEN 7 AND 12 THEN CAST(9223372036854775808 AS BIGINT UNSIGNED) ELSE CAST(1 AS BIGINT UNSIGNED) END AS whole, \
+                     CASE WHEN v % 5 = 0 THEN CAST('NaN' AS DOUBLE) ELSE CAST(v AS DOUBLE) END AS real FROM generate_series(1, 1000) AS t(v)"
+                ),
+                "CREATE TABLE named AS SELECT v AS id, 'brand ' || (v % 17) AS brand, 'class ' || (v % 17) AS class FROM generate_series(0, 999) AS t(v)".to_string(),
+            ] {
+                ctx.sql(&sql).await?.collect().await?;
+            }
+        }
+        for (what, rows, refused) in [
+            ("sum(big)", "row > 0", true),
+            ("sum(big)", "(row <= 9 OR row > 12)", false),
+            ("sum(big)", "row BETWEEN 7 AND 9", false),
+            ("sum(whole)", "row > 0", true),
+            ("sum(whole)", "row BETWEEN 4 AND 9", false),
+            ("min(real), max(real), min(big), max(whole)", "row > 0", false),
+        ] {
+            let sql = format!("SELECT brand, class, {what} FROM sums, named WHERE item = id AND {rows} GROUP BY brand, class ORDER BY brand");
+            let plan = with.sql(&sql).await?.into_optimized_plan()?.display_indent().to_string();
+            assert!(plan.contains("__eager_0"), "{plan}");
+            let said = async |ctx| answer(ctx, &sql).await.map(|(rows, _)| rows).map_err(|e| (crate::codes::of(&anyhow::anyhow!("{e:#}")).to_string(), e.strip_backtrace()));
+            let (got, want) = (said(&with).await, said(&without).await);
+            assert_eq!(got, want, "{sql}");
+            assert_eq!(got.err().map(|(code, _)| code), refused.then(|| "22003".to_string()), "{sql}");
+        }
         Ok(())
     }
 }

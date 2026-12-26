@@ -287,6 +287,7 @@ pondra sql --dir jobs-lake "SELECT count(*) AS n FROM loads"
 A lake on object storage reads its credentials and endpoint from the environment, as each cloud's
 own tools do: `AWS_*` for `s3://` (`AWS_ENDPOINT` for R2 and MinIO), `GOOGLE_*` for `gs://`, and
 `AZURE_*` for `az://`, `abfs://` and `abfss://`. Pondra does not read them any other way.
+Without `AWS_REGION`, an S3 bucket is asked which region it is in.
 
 A lake's store can also be one node's, served to the others: `pondra serve --serve-store` sets
 `PONDRA_SERVE_STORE` for its node, and the other nodes open the lake as `pondra://host:port`. Every node
