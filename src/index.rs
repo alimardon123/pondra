@@ -368,14 +368,13 @@ pub(crate) async fn built(lake: &Lake, table: &str) -> Result<Indexed> {
     if crate::sys::hidden(table) {
         return Ok(out);
     }
-    let keys = crate::ddl::indexes_on(lake, table).await?;
-    if keys.is_empty() {
+    let indexes = on(lake, table).await?;
+    if indexes.is_empty() {
         return Ok(out);
     }
     let Some(meta) = lake.cat.get::<TableMeta>(&table_key(table)).await? else { return Ok(out) };
     let schema = meta.typed_schema()?;
-    for k in keys {
-        let Some(i) = lake.cat.get::<Index>(&k).await? else { continue };
+    for i in indexes {
         for key in &i.keys {
             let Some(column) = plain(&key.expr) else { continue };
             match i.builds(key, schema.field_with_name(&column).ok()) {
@@ -388,6 +387,19 @@ pub(crate) async fn built(lake: &Lake, table: &str) -> Result<Indexed> {
     for v in [&mut out.blooms, &mut out.words] {
         v.sort();
         v.dedup();
+    }
+    Ok(out)
+}
+
+/// The indexes on table `table`: by the records that name them (`ddl::indexes_on`), or, in a lake a guest leads (`pondra
+/// sql`), which keeps no records, from every index.
+async fn on(lake: &Lake, table: &str) -> Result<Vec<Index>> {
+    if lake.node.life.one_off() && !lake.cat.records_kept() {
+        return Ok(lake.cat.scan::<Index>("ix/", "ix0").await?.into_iter().map(|(_, i)| i).filter(|i| i.table == table).collect());
+    }
+    let mut out = vec![];
+    for k in crate::ddl::indexes_on(lake, table).await? {
+        out.extend(lake.cat.get::<Index>(&k).await?);
     }
     Ok(out)
 }

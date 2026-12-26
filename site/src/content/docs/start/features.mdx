@@ -299,7 +299,7 @@ INSERT INTO crm.readings VALUES ('ann', 'happy'), ('bo', 'sad');
 ```
 
 ### Indexes
-`CREATE INDEX` keeps an index as an object you can list and describe. Nothing is built for it: the files already keep each column's range, and `CLUSTER BY` keeps those ranges narrow. [SQL statements](/pondra/sql/statements/#indexes)
+`CREATE INDEX` keeps an index as an object you can list and describe. Each file written from then on carries a Bloom filter for its columns, so `name = 'x'` skips the parts of a file that can't hold it. Files keep every column's range too, and `CLUSTER BY` keeps those ranges narrow. [SQL statements](/pondra/sql/statements/#indexes)
 
 ```sql
 CREATE INDEX ON customers (name);
