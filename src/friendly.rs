@@ -1686,7 +1686,9 @@ fn lock_words(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Parse
         }
         if !locks.is_empty() {
             let page = [Keyword::LIMIT, Keyword::OFFSET, Keyword::FETCH].iter().any(|&k| r.is(at, k));
-            let end = if page { r.level_end(at) } else { at };
+            // (up to the INSERT's own clauses, where the query is one's)
+            let after = |k: usize| r.is(k, Keyword::RETURNING) || r.is(k, Keyword::ON) && r.is(k + 1, Keyword::CONFLICT);
+            let end = if page { r.level(at).find(|&k| after(k)).unwrap_or_else(|| r.level_end(at)) } else { at };
             if page {
                 locks.insert(0, Piece::Same(at, end));
             }
