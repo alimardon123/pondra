@@ -1419,7 +1419,7 @@ mod tests {
     async fn what_is_stored_says_who_reads_it() {
         over_the_lake(|app| async move {
             let app = &app;
-            for sql in ["CREATE USER ann PASSWORD 'long enough' SUPERUSER", "CREATE USER bob PASSWORD 'long enough' SUPERUSER", "CREATE TABLE mine (id BIGINT, owner TEXT)", "INSERT INTO mine VALUES (1, 'ann'), (2, 'bob'), (3, 'pondra')"] {
+            for sql in ["CREATE USER ann PASSWORD 'long enough' SUPERUSER", "CREATE USER bob PASSWORD 'long enough' SUPERUSER", "CREATE TABLE mine (id BIGINT, owner TEXT)", "CREATE TABLE noted (at TEXT, who TEXT)", "INSERT INTO mine VALUES (1, 'ann'), (2, 'bob'), (3, 'pondra')"] {
                 run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
             let ask = |user: &'static str, door: &'static str, sql: String| async move {
@@ -1441,6 +1441,8 @@ mod tests {
                     "CREATE OR REPLACE VIEW va_N AS SELECT current_user AS me",
                     "CREATE TABLE made_N AS SELECT current_user AS me",
                     "CREATE MATERIALIZED VIEW kept_N AS SELECT id FROM mine WHERE owner = current_user",
+                    "CREATE PROCEDURE note_N AS BEGIN INSERT INTO noted VALUES ('_N', current_user); INSERT INTO noted SELECT '_N', session_user; END",
+                    "CREATE PROCEDURE say_N() LANGUAGE sql AS $$ INSERT INTO noted VALUES ('_N', current_user) $$",
                 ] {
                     let sql = sql.replace("_N", &format!("_{n}"));
                     ask("ann", door, sql.clone()).await.unwrap_or_else(|e| panic!("{door}: {sql}: {e:#}"));
@@ -1477,6 +1479,15 @@ mod tests {
                             }
                         }
                     }
+                }
+            }
+            // (a procedure's statements are its caller's)
+            for (user, door) in [("ann", "postgres"), ("bob", "postgres"), ("ann", "http"), ("bob", "http")] {
+                for call in ["CALL note_p()", "CALL note_h()", "CALL say_p()", "CALL say_h()"] {
+                    ask(user, door, call.into()).await.unwrap_or_else(|e| panic!("{user} at {door}: {call}: {e:#}"));
+                    let noted = texts(&ask("ann", "http", "SELECT DISTINCT who FROM noted".into()).await.unwrap(), &[]);
+                    assert_eq!(noted, [user], "{user} at {door}: {call}");
+                    ask("ann", "http", "DELETE FROM noted".into()).await.unwrap();
                 }
             }
             let ann = crate::users::principal(&app.lake, "ann").await.unwrap().at("http", None);
