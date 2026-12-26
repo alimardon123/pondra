@@ -58,6 +58,30 @@ pub mod bindings {
     });
 }
 
+/// The world of a part with jobs and clauses (P3, P1): the same imports as `bindings`, mapped to them (so `Request` and `HttpError`
+/// are one type in both), and the exports `job` and `clause`. Only `export_all!` uses it.
+#[doc(hidden)]
+pub mod all_bindings {
+    wit_bindgen::generate!({
+        path: "../../wit",
+        world: "extension-with-all",
+        generate_all,
+        pub_export_macro: true,
+        export_macro_name: "__export_world_with_all",
+        default_bindings_module: "pondra_extension::all_bindings",
+        runtime_path: "pondra_extension::__wit_bindgen::rt",
+        with: {
+            "pondra:log/log@1.0.0": crate::bindings::pondra::log::log,
+            "pondra:clock/clock@1.0.0": crate::bindings::pondra::clock::clock,
+            "pondra:http/http@1.0.0": crate::bindings::pondra::http::http,
+            "pondra:settings/settings@1.0.0": crate::bindings::pondra::settings::settings,
+            "pondra:secret/secret@1.0.0": crate::bindings::pondra::secret::secret,
+            "pondra:files/files@1.0.0": crate::bindings::pondra::files::files,
+            "pondra:request/request@1.0.0": crate::bindings::pondra::request::request,
+        },
+    });
+}
+
 /// Writes a line to the node's log, with your extension's name (at most 100 a call).
 pub fn log(message: &str) { bindings::pondra::log::log::write(bindings::pondra::log::log::Level::Info, message) }
 
@@ -322,8 +346,25 @@ struct Function {
     open: Option<Open>,
 }
 
+/// One clause of an extension (P1): its word, one line on it, and what it rewrites a statement's text into, given the word's
+/// places in it.
+struct Clause {
+    word: String,
+    about: String,
+    run: Box<dyn Fn(&str, &[usize]) -> Result<String, String>>,
+}
+
+/// One job of an extension (P3): its name, how often it runs (`every`, read as a task's SCHEDULE is), one line on it, and
+/// what it does, the SQL to run in order.
+struct Job {
+    name: String,
+    every: String,
+    about: String,
+    run: Box<dyn Fn() -> Result<Vec<String>, String>>,
+}
+
 /// What an extension has: its name, its version, its functions, the hosts its requests reach, the secrets and the places of
-/// files it reads, and its settings.
+/// files it reads, its settings, and its jobs.
 pub struct Extension {
     name: String,
     version: String,
@@ -332,11 +373,41 @@ pub struct Extension {
     secrets: Vec<String>,
     files: Vec<String>,
     settings: Vec<(String, &'static str, Option<String>, String)>,
+    requires: Vec<(String, String)>,
+    jobs: Vec<Job>,
+    clauses: Vec<Clause>,
 }
 
 impl Extension {
     /// An extension of this name and version, with no functions yet.
-    pub fn new(name: &str, version: &str) -> Self { Extension { name: name.into(), version: version.into(), functions: vec![], network: vec![], secrets: vec![], files: vec![], settings: vec![] } }
+    pub fn new(name: &str, version: &str) -> Self { Extension { name: name.into(), version: version.into(), functions: vec![], network: vec![], secrets: vec![], files: vec![], settings: vec![], requires: vec![], jobs: vec![], clauses: vec![] } }
+
+    /// A job: a task of the extension's own, run as its role every `every` (a SCHEDULE: `'1 hour'`, `'cron 0 2 * * *'`). `run`
+    /// answers the SQL to run, in order; an empty list is nothing to do. INSTALL makes it a task named `<extension>_<name>`.
+    /// A tick that failed halfway is tried again, and a statement that landed is known by its text and passed over: so answer
+    /// the same text for the same work. A time worked out here differs at each try and lands twice; write `now()` in the SQL.
+    /// Needs `export_all!`.
+    pub fn job(mut self, name: &str, every: &str, about: &str, run: impl Fn() -> Result<Vec<String>, String> + 'static) -> Self {
+        self.jobs.push(Job { name: name.into(), every: every.into(), about: about.into(), run: Box::new(run) });
+        self
+    }
+
+    /// A clause (P1): a word a statement may carry, anywhere Pondra's SQL is read (`FROM t SESSIONIZE BY user`). `run` is given the
+    /// whole statement's text and the byte offsets of the word in it (outside strings, comments and quoted names), and answers the
+    /// whole statement in Pondra's SQL, or the text it was given when the word is no clause here (a column named so). Its answer
+    /// is the same for the same text, in every session and at every door: so `run` reads nothing but its arguments. Needs `export_all!`.
+    pub fn clause(mut self, word: &str, about: &str, run: impl Fn(&str, &[usize]) -> Result<String, String> + 'static) -> Self {
+        self.clauses.push(Clause { word: word.into(), about: about.into(), run: Box::new(run) });
+        self
+    }
+
+    /// An installed extension this one needs, at a version in `version`'s range (`>=1.2, <2`; a bare `1.2` is `>=1.2, <2`;
+    /// empty: any). It is installed only once that one is, at a fitting version, and no INSTALL or UNINSTALL leaves it
+    /// without it (`UNINSTALL … CASCADE` takes it too).
+    pub fn requires(mut self, name: &str, version: &str) -> Self {
+        self.requires.push((name.into(), version.into()));
+        self
+    }
 
     /// The hosts its requests reach (`api.example.com`, with `:port` when it isn't 443): it is installed only when its
     /// INSTALL grants each, `WITH (network = 'api.example.com')`.
@@ -394,7 +465,7 @@ impl Extension {
     }
 
     fn describe(&self) -> String {
-        let text = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+        let text = quoted;
         let functions: Vec<String> = self.functions.iter().map(|f| {
             let arguments = f.arguments.iter().map(|a| text(a)).collect::<Vec<_>>().join(", ");
             let shape = match f.returns {
@@ -410,9 +481,15 @@ impl Extension {
         }).collect();
         let secrets = self.secrets.iter().map(|n| text(n)).collect::<Vec<_>>().join(", ");
         let files = self.files.iter().map(|p| text(p)).collect::<Vec<_>>().join(", ");
-        format!("{{\"name\": {}, \"version\": {}, \"network\": [{network}], \"secrets\": [{secrets}], \"files\": [{files}], \"settings\": [{}], \"functions\": [{}]}}", text(&self.name), text(&self.version), settings.join(", "), functions.join(", "))
+        let requires: Vec<String> = self.requires.iter().map(|(n, v)| format!("{{\"name\": {}, \"version\": {}}}", text(n), text(v))).collect();
+        let jobs: Vec<String> = self.jobs.iter().map(|j| format!("{{\"name\": {}, \"every\": {}, \"about\": {}}}", text(&j.name), text(&j.every), text(&j.about))).collect();
+        let clauses: Vec<String> = self.clauses.iter().map(|c| format!("{{\"word\": {}, \"about\": {}}}", text(&c.word), text(&c.about))).collect();
+        format!("{{\"name\": {}, \"version\": {}, \"network\": [{network}], \"secrets\": [{secrets}], \"files\": [{files}], \"settings\": [{}], \"requires\": [{}], \"jobs\": [{}], \"clauses\": [{}], \"functions\": [{}]}}", text(&self.name), text(&self.version), settings.join(", "), requires.join(", "), jobs.join(", "), clauses.join(", "), functions.join(", "))
     }
 }
+
+/// A string as JSON writes it: quoted, with its quotes, backslashes and line breaks escaped.
+fn quoted(s: &str) -> String { format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r")) }
 
 thread_local! {
     static CALLS: RefCell<(u32, HashMap<u32, Box<dyn Iterator<Item = Result<RecordBatch, String>>>>)> = RefCell::new((0, HashMap::new()));
@@ -468,6 +545,20 @@ pub mod run {
     }
 
     pub fn close(handle: u32) { CALLS.with(|c| c.borrow_mut().1.remove(&handle)); }
+
+    /// The clause `word` of the statement `text`, rewritten at the places `at` (byte offsets), by the clause's `run`.
+    pub fn clause(e: &Extension, word: &str, text: &str, at: &[u32]) -> Result<String, String> {
+        let c = e.clauses.iter().find(|c| c.word == word).ok_or_else(|| format!("{} has no clause {word}", e.name))?;
+        let at: Vec<usize> = at.iter().map(|&p| p as usize).collect();
+        (c.run)(text, &at)
+    }
+
+    /// The job `name`'s answer: `{"sql": [...]}`, the statements its `run` gave.
+    pub fn job(e: &Extension, name: &str) -> Result<String, String> {
+        let j = e.jobs.iter().find(|j| j.name == name).ok_or_else(|| format!("{} has no job {name}", e.name))?;
+        let sql: Vec<String> = (j.run)()?.iter().map(|s| quoted(s)).collect();
+        Ok(format!("{{\"sql\": [{}]}}", sql.join(", ")))
+    }
 }
 
 /// Makes the function `$make` (`fn() -> Extension`) your extension: the component's exports, answered from it.
@@ -493,5 +584,35 @@ macro_rules! export {
         }
 
         $crate::bindings::__export_world!(__PondraExtension);
+    };
+}
+
+/// Makes the function `$make` (`fn() -> Extension`) your extension, which runs jobs and carries clauses too (`Extension::job`,
+/// `Extension::clause`): `export!`, and the component also exports `job` and `clause`. A part with neither is better with `export!`:
+/// it exports no `job` nor `clause`, and a Pondra needn't ask. A job or clause a part doesn't have is answered "has no …".
+#[macro_export]
+macro_rules! export_all {
+    ($make:path) => {
+        #[doc(hidden)]
+        struct __PondraExtension;
+
+        impl __PondraExtension {
+            fn with<T>(f: impl FnOnce(&$crate::Extension) -> T) -> T {
+                thread_local! { static MADE: $crate::Extension = $make(); }
+                MADE.with(f)
+            }
+        }
+
+        impl $crate::all_bindings::Guest for __PondraExtension {
+            fn describe() -> String { Self::with($crate::run::describe) }
+            fn call(name: String, batch: Vec<u8>) -> Result<Vec<u8>, String> { Self::with(|e| $crate::run::call(e, &name, &batch)) }
+            fn open(name: String, arguments: Vec<u8>) -> Result<u32, String> { Self::with(|e| $crate::run::open(e, &name, &arguments)) }
+            fn next(handle: u32) -> Result<Option<Vec<u8>>, String> { $crate::run::next(handle) }
+            fn close(handle: u32) { $crate::run::close(handle) }
+            fn job(name: String) -> Result<String, String> { Self::with(|e| $crate::run::job(e, &name)) }
+            fn clause(word: String, text: String, at: Vec<u32>) -> Result<String, String> { Self::with(|e| $crate::run::clause(e, &word, &text, &at)) }
+        }
+
+        $crate::all_bindings::__export_world_with_all!(__PondraExtension);
     };
 }

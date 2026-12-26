@@ -176,6 +176,7 @@ pub(crate) async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mu
             false => None,
         };
         read |= crate::pg_json_sets::sets(s, columns.as_ref())?; // (set-returning functions: a document's rows, or a text's parts, before the casts they may read)
+        read |= crate::friendly::lists_as_ins(s); // (`id = ANY('{…}')` over a list written out, whose strings are read as an IN's are)
         read |= crate::pg_trace::rewrite(host, s).await?; // (strings read as uuids, pg_typeof, JSON makers' arguments)
     }
     for s in stmts.iter_mut() {
@@ -529,10 +530,10 @@ fn set_names() -> Vec<&'static str> {
 }
 
 /// The front's pass for `names_a_type` (`passes.rs`): triggered by an array type's `[]`, a set function (`set_names`), a
-/// JSON maker, `||`, a string, `::`, a cast, and the enum functions.
+/// JSON maker, `||`, a string, `::`, a cast, the enum functions, and a list's ANY, SOME or ALL.
 pub(crate) fn types_pass() -> crate::passes::Pass {
     let mut words = set_names();
-    words.extend(["enum_range", "enum_first", "enum_last", "pg_typeof", "cast", "try_cast", "safe_cast"]);
+    words.extend(["enum_range", "enum_first", "enum_last", "pg_typeof", "cast", "try_cast", "safe_cast", "any", "some", "all"]);
     words.extend(JSON_MAKERS.iter().copied());
     crate::passes::Pass { name: "pg_casts.names_a_type", order: 80, words, marks: vec![&["[]"], &["||"], &["'"], &["::"]], literals: true, run: crate::passes::Run::Wants(names_a_type) }
 }
@@ -568,7 +569,7 @@ pub fn placed(sql: &str) -> bool {
 /// an array type, a set function (which may read a column: `lateral::functions`; Postgres's `pg_options_to_table` and
 /// `pg_partition_tree` are among them, as `from_calls` writes them), a JSON maker's call, a `||` that may meet a jsonb
 /// document, a string compared with a column that reads it as jsonb (a document, or JSON written otherwise than jsonb
-/// writes it) are parsed too (a compared placeholder: `placed`).
+/// writes it), a list written out (`= ANY ('{…}')`) are parsed too (a compared placeholder: `placed`).
 pub fn names_a_type(sql: &str) -> bool { names_a_type_with(sql, true) }
 
 /// `names_a_type`'s body, with its two first looks where `first_looks` (`no_string_reads_as_jsonb`, `may_name_a_type`): the
@@ -585,11 +586,17 @@ fn names_a_type_with(sql: &str, first_looks: bool) -> bool {
     if code.contains("[]") || (code.contains('\'') && SIZED.is_match(code)) {
         return true;
     }
+    // (a list written out, `id = ANY ('{…}')`, `id <> ALL (ARRAY[…])`: the IN it is, whose strings are read as the column they are
+    // compared with reads them, `friendly::lists_as_ins`)
+    static LISTED: crate::text::Look = crate::text::Look::new(&["any", "some", "all"], || regex::Regex::new(r"(?i)\b(?:any|some|all)\s*\([(\s]*(?:'|\[|array\b)").expect("a regex"));
+    if LISTED.is_match(code) {
+        return true;
+    }
     // (a set function, `set_names`: one in a FROM that reads a column is LATERAL's, `lateral::functions`; JSON's give a
     // document's rows and a text's its parts, `pg_json_sets::sets`; Postgres's `pg_options_to_table` and `pg_partition_tree` are the FROM calls
     // `from_calls` writes)
-    static SET_FUNCTION: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(&format!(r"(?i)\b(?:{})\s*\(", set_names().join("|"))).expect("a regex"));
-    if SET_FUNCTION.is_match(code) || makes_json(code) {
+    static SET_FUNCTIONS: LazyLock<std::collections::HashSet<&str>> = LazyLock::new(|| set_names().into_iter().collect());
+    if crate::text::calls_any(code, |name| SET_FUNCTIONS.contains(name)) || makes_json(code) {
         return true;
     }
     // (`||` merges two jsonb documents: a statement with one is read when it may name a table or JSON, since a
@@ -640,7 +647,7 @@ fn names_a_type_with(sql: &str, first_looks: bool) -> bool {
     if CONSTANT.is_match(code) {
         return true;
     }
-    static NAMED: LazyLock<regex::Regex> = LazyLock::new(|| crate::text::look(r#"(?i)(?:::|\bas)\s*"?([a-z_][a-z0-9_]*)"?\s*(?:[.]\s*"?([a-z_][a-z0-9_]*))?|\b(?:enum_(?:range|first|last)|pg_typeof)\s*\("#));
+    static NAMED: LazyLock<regex::Regex> = LazyLock::new(|| crate::text::look(r#"(?i)(?:::|\bas)\s*"?([^\W\d]\w*)"?\s*(?:[.]\s*"?([^\W\d]\w*))?|\b(?:enum_(?:range|first|last)|pg_typeof)\s*\("#));
     const BUILT_IN: &[&str] = &["int", "integer", "bigint", "smallint", "tinyint", "int2", "int4", "int8", "hugeint", "ubigint", "uinteger", "usmallint", "utinyint", "float", "float4",
         "float8", "real", "double", "decimal", "numeric", "dec", "text", "varchar", "char", "character", "string", "bpchar", "bool", "boolean", "date", "time", "timestamp", "timestamptz",
         "datetime", "interval", "json", "jsonb", "uuid", "bytea", "blob", "binary", "varbinary", "bytes", "regclass", "regtype", "regproc", "regnamespace", "oid", "name", "variant", "bit"];
@@ -957,7 +964,8 @@ mod tests {
             assert!(names_a_type(sql), "{sql}");
         }
         // (a canonical scalar compares as written, and a string that isn't JSON is not read)
-        for sql in ["SELECT 1 FROM t WHERE doc = 'x'", "SELECT 1 FROM t WHERE doc = '100'", r#"SELECT 1 FROM t WHERE doc = '"x"'"#,
+        assert!(names_a_type("SELECT 1 FROM t WHERE id = any ( '{a,b}')") && names_a_type("SELECT 1 FROM t WHERE id <> ALL(( [1, 2]))") && names_a_type("SELECT 1 FROM t WHERE id = ANY (ARRAY[1])"), "a list written out");
+        for sql in ["SELECT 1 FROM t WHERE id = ANY(tags)", "SELECT 1 FROM t WHERE doc = 'x'", "SELECT 1 FROM t WHERE doc = '100'", r#"SELECT 1 FROM t WHERE doc = '"x"'"#,
             "SELECT 1 FROM t WHERE name = 'it''s'", "INSERT INTO t VALUES (1, '1e2')"] {
             assert!(!names_a_type(sql), "{sql}");
         }

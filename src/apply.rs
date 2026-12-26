@@ -3,7 +3,7 @@
 //!
 //! - **A project** is files: `pondra.toml` (its name, and each environment's values and attached
 //!   catalogs), `objects/**/*.sql` (definitions in any layout, several to a file), `migrations/*.sql`
-//!   (one-off steps, each run once in each database, in name order, after what is added and before
+//!   (one-off steps, each run once in each database, in name order (`order_key`: by number, then name), after what is added and before
 //!   what is replaced: a backfill finds its new column, a rename makes a table match again) and
 //!   `tests/*.sql` (queries: any row back is a failure). The command line sends the folder;
 //!   `CALL plan('files/sales')` reads one kept in the workspace.
@@ -18,7 +18,7 @@
 //! - **An apply** carries out the plan it was shown (refused if the database changed since), one at a
 //!   time per database (`dl`, kept fresh while it runs), each statement as the caller under its own
 //!   part of the apply's job, then the tests. Each is an entry `dp/<n>` (`pondra.applies`), each
-//!   migration once `dm/<project>/<file>`, and its files are kept under `files/.deploys/<n>/`. Run
+//!   migration once `dm/<project>/<file>` (its print `df/…` beside it: `migrations_due` says which are due), and its files are kept under `files/.deploys/<n>/`. Run
 //!   again, an apply finds nothing to do: that is also how one that stopped half way is finished.
 //!   The stored keys and folder keep the old word, deploy (`dl`, `dp/`, `dm/`, `files/.deploys/`, the
 //!   job ids): they are the lake's format, so a rename must not move them.
@@ -31,16 +31,14 @@ use crate::answer::Answer;
 use crate::routines::Who;
 use crate::app::App;
 use crate::branch::{Identity, IDENTITY}; // (what a database is: `branch` keeps it, as a clone makes it)
-use crate::applies::{bind, last_finished, records, split_key, Record, Shape, LOCK}; // (an apply's record, as the lake keeps it)
+use crate::envs::{Toml, BRANCH};
+use crate::applies::{bind, last_finished, migration_key, ran, records, split_key, Ran, Record, Shape, LOCK}; // (an apply's record, as the lake keeps it)
 use crate::store::{json, Lake, TableMeta};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::tokenizer::Token;
 use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
 use std::collections::{BTreeMap, HashMap};
-
-// (stored keys keep the old word, deploy: "dp" and "dm" are the lake's format, and a rename must not move them)
-pub(crate) fn migration_key(project: &str, file: &str) -> String { format!("dm/{project}/{file}") }
 
 /// The `project` extension (a project's plans, applies and migrations; the workspace's files run; its Git folders), as
 /// the registry knows it: its catalog records, its own procedures and its table calls.
@@ -62,7 +60,8 @@ pub static PROJECT: crate::registry::BuiltIn = crate::registry::BuiltIn {
 /// A project's records in the catalog (`records`).
 pub const PREFIXES: &[crate::records::Prefix] = &[
     crate::records::Prefix { prefix: "dp/", owner: "apply", holds: "each apply of a project, by number (record_key)" },
-    crate::records::Prefix { prefix: "dm/", owner: "apply", holds: "the migrations a project has run (migration_key)" },
+    crate::records::Prefix { prefix: "dm/", owner: "apply", holds: "the migrations a project has run, when (migration_key)" },
+    crate::records::Prefix { prefix: "df/", owner: "apply", holds: "each migration's print as it ran, and whether capture recorded it (migration_print_key)" },
     crate::records::Prefix { prefix: LOCK, owner: "apply", holds: "the apply under way, and when it last said it was alive" },
     crate::records::Prefix { prefix: IDENTITY, owner: "apply", holds: "which environment the database is, and the ones it may never be" },
 ];
@@ -108,43 +107,8 @@ pub struct Ask {
     pub reason: Option<String>, // why, in the caller's words: an emergency's (E10)
 }
 
-#[derive(Deserialize, Default)]
-struct Toml {
-    #[serde(default)]
-    project: Section,
-    #[serde(default)]
-    env: BTreeMap<String, Env>,
-}
-
-#[derive(Deserialize, Default)]
-struct Section {
-    #[serde(default)]
-    name: String,
-}
-
-#[derive(Deserialize, Default)]
-struct Env {
-    #[serde(default)]
-    values: BTreeMap<String, toml::Value>,
-    #[serde(default)]
-    attach: BTreeMap<String, Attach>,
-    #[serde(default)]
-    protected: bool, // (its database is protected once an apply has made it true: `protect.rs`)
-}
-
-#[derive(Deserialize, Clone)]
-struct Attach {
-    url: String,
-    #[serde(default, rename = "type")]
-    kind: Option<String>,
-    #[serde(default)]
-    read_only: bool, // ATTACH's READ_ONLY
-    #[serde(default)]
-    endpoint: Option<String>, // ATTACH's ENDPOINT (TYPE iceberg's)
-}
-
 /// The ATTACH that makes an environment's attachment: its url, then the options it sets (as ATTACH takes them).
-fn attach_sql(name: &str, a: &Attach) -> String {
+fn attach_sql(name: &str, a: &crate::envs::Attach) -> String {
     let mut opts: Vec<String> = vec![];
     if let Some(t) = &a.kind {
         opts.push(format!("TYPE {t}"));
@@ -276,18 +240,23 @@ pub(crate) fn project(ask: &Ask) -> Result<Project> {
     if let Some((path, what)) = ask.files.keys().find_map(|p| Some((p, later_object(p)?))) {
         return Err(crate::codes::coded("0A000", format!("{path}: {what}; until then a project's objects are .sql files")));
     }
-    let toml: Toml = match ask.files.get("pondra.toml") {
-        Some(t) => toml::from_str(t).context("pondra.toml")?,
+    let toml = match ask.files.get("pondra.toml") {
+        Some(t) => crate::envs::read(t)?,
         None => Toml::default(),
     };
     ensure!(!toml.project.name.is_empty(), crate::codes::coded("22023", "pondra.toml says the project's name: [project] name = \"sales\" (pondra init writes one)"));
     ensure!(toml.project.name.chars().all(|c| c.is_alphanumeric() || "_-".contains(c)), crate::codes::coded("22023", "a project's name is letters, digits, _ and -"));
-    if let Some(e) = ask.env.as_ref().filter(|e| !toml.env.contains_key(*e)) {
+    // (a branch's values are `[branch]`'s: the CLI sends the name `branch` for every branch, and only where [branch] is)
+    let declared = |e: &str| toml.env.contains_key(e) || (e == BRANCH && toml.branch.is_some());
+    if let Some(e) = ask.env.as_ref().filter(|e| !declared(e)) {
         // (the CLI sends only a declared name: `project::section`)
-        let list = if toml.env.is_empty() { "none".to_string() } else { toml.env.keys().cloned().collect::<Vec<_>>().join(", ") };
+        let mut names: Vec<String> = toml.env.keys().cloned().collect();
+        names.extend(toml.branch.as_ref().map(|_| BRANCH.to_string()));
+        let list = if names.is_empty() { "none".to_string() } else { names.join(", ") };
         return Err(crate::codes::coded("22023", format!("env '{e}' isn't in pondra.toml, which declares {list}: name one of them, or add [env.{e}]")));
     }
-    let env = match &ask.env {
+    let env = match ask.env.as_deref() {
+        Some(BRANCH) => toml.branch.as_ref(),
         Some(e) => toml.env.get(e),
         None => None,
     };
@@ -316,7 +285,9 @@ pub(crate) fn project(ask: &Ask) -> Result<Project> {
     }
     let of = |dir: &str| ask.files.iter().filter(|(p, _)| p.starts_with(dir) && p.ends_with(".sql") && !p[dir.len()..].contains('/')).map(|(p, t)| (p[dir.len()..].to_string(), t.clone())).collect::<Vec<_>>();
     let protect = env.is_some_and(|e| e.protected);
-    Ok(Project { name: toml.project.name, objects: ordered(objects), migrations: of("migrations/"), seeds: of("seeds/"), tests: of("tests/"), values, protect })
+    let mut migrations = of("migrations/");
+    migrations.sort_by_cached_key(|(f, _)| order_key(f)); // (the order they run in, and "sorts before" is judged by: `order_key`)
+    Ok(Project { name: toml.project.name, objects: ordered(objects), migrations, seeds: of("seeds/"), tests: of("tests/"), values, protect })
 }
 
 fn first_line(sql: &str) -> String { sql.trim().lines().next().unwrap_or_default().chars().take(80).collect() }
@@ -397,7 +368,7 @@ fn dotted(solid: &[&Token], at: usize) -> Result<(Vec<String>, usize)> {
     let (mut parts, mut i) = (vec![], at);
     loop {
         match solid.get(i) {
-            Some(Token::Word(w)) => parts.push(if w.quote_style.is_some() { w.value.clone() } else { w.value.to_lowercase() }),
+            Some(Token::Word(w)) => parts.push(if w.quote_style.is_some() { w.value.clone() } else { w.value.to_ascii_lowercase() }),
             _ => bail!(crate::codes::coded("42602", "its name is missing")),
         }
         match solid.get(i + 1) {
@@ -437,6 +408,64 @@ pub(crate) fn fingerprint(sql: &str, values: &HashMap<String, Value>, secrets: &
         text = text.replacen(from, to, 1);
     }
     crate::users::sha256(&text)
+}
+
+/// The order migrations run in, and what "sorts before" means. A leading number compares as a number, then the name, so `9-x`
+/// runs before `10-x`; a name without one compares as text, and sits before the numbered names when it starts before a digit
+/// and after them when it starts after one (so the order is one order: no two names sort both ways).
+pub(crate) fn order_key(name: &str) -> (u8, u64, String) {
+    let digits: String = name.chars().take_while(|c| c.is_ascii_digit()).collect();
+    match digits.parse::<u64>() {
+        Ok(n) => (1, n, name.to_string()),
+        Err(_) => (if name.chars().next().is_some_and(|c| c < '0') { 0 } else { 2 }, 0, name.to_string()),
+    }
+}
+
+/// A migration a plan runs: its file, its text, and `was`, the name it ran under when the file is a rename of it (recorded, never run).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Due {
+    pub(crate) file: String,
+    pub(crate) text: String,
+    pub(crate) was: Option<String>,
+}
+
+/// What a project's migrations make due, and what refuses them: `plan`'s rules as one pure function, so its tests need no lake.
+/// - A file that ran with a known print, whose text prints differently now, is refused: a migration runs once, so its text goes
+///   back and the change is a new migration. On a clone, one that ran in the branch after its base was made is told to be made
+///   again (`--fresh`) instead, since that is what makes the branch run it as it is now.
+/// - A file that hasn't run, whose print is that of one that ran under a name no longer among the files, is that one, renamed:
+///   due with `was`, recorded and never run. Each old name goes to the first file that has its print, so two alike take one.
+/// - Any other pending file that sorts before one that ran here is refused: it would run late. On a clone only a file that ran
+///   at or before the base was made counts (the base ran it: a branch may take a colleague's earlier migration after its own
+///   ran); a file `capture` recorded doesn't count, it is numbered after the others and recorded at once.
+pub(crate) fn migrations_due(files: &[(String, String)], ran: &BTreeMap<String, Ran>, base_until: Option<u64>) -> (Vec<Due>, Vec<String>) {
+    let print = |text: &str| fingerprint(text, &HashMap::new(), &BTreeMap::new());
+    let named = |f: &str| files.iter().any(|(g, _)| g == f);
+    let mut renamable: BTreeMap<String, String> = ran.iter().filter(|(f, _)| !named(f)).filter_map(|(f, r)| Some((f.clone(), r.print.clone()?))).collect();
+    let (mut due, mut refused) = (vec![], vec![]);
+    for (file, text) in files {
+        if let Some(r) = ran.get(file) {
+            if r.print.as_deref().is_some_and(|was| was != print(text)) {
+                refused.push(match base_until.is_some_and(|b| r.at_ms > b) {
+                    true => format!("migrations/{file} changed after it ran in this branch: pondra apply --fresh makes the branch again and runs it as it is now"),
+                    false => format!("migrations/{file} was changed after it ran here: a migration runs once, so put its text back and write the change as a new migration"),
+                });
+            }
+            continue;
+        }
+        let here = print(text);
+        if let Some(old) = renamable.iter().find(|(_, was)| **was == here).map(|(old, _)| old.clone()) {
+            renamable.remove(&old);
+            due.push(Due { file: file.clone(), text: text.clone(), was: Some(old) });
+            continue;
+        }
+        let late = ran.iter().find(|(g, r)| named(g) && !r.captured && base_until.map_or(true, |b| r.at_ms <= b) && order_key(file) < order_key(g));
+        if let Some((g, _)) = late {
+            refused.push(format!("migrations/{file} sorts before migrations/{g}, which ran here already: give it a later name"));
+        }
+        due.push(Due { file: file.clone(), text: text.clone(), was: None });
+    }
+    (due, refused)
 }
 
 /// Each kind in its turn; tables after the tables they reference, and views and materialized views after those they read
@@ -549,11 +578,12 @@ pub(crate) async fn current(lake: &Lake) -> Result<BTreeMap<String, Current>> {
 
 /// The grants each role has, as statements (never compared: a grant is the project's once a
 /// apply made it, and making it again changes nothing).
-async fn grants(lake: &Lake) -> Result<Vec<String>> {
+pub(crate) async fn grants(lake: &Lake) -> Result<Vec<String>> {
     use crate::users::On;
     let mut out = vec![];
     for (k, u) in lake.cat.scan::<crate::users::User>("u/", "u0").await? {
-        if u.login {
+        // (an installed extension's job role is INSTALL's: its grants are not a project's file either)
+        if u.login || crate::users::of_extension(lake, &k[2..]).await? {
             continue;
         }
         for g in &u.grants {
@@ -589,6 +619,43 @@ pub(crate) fn path_of(word: &str, name: &str) -> String {
     }
 }
 
+/// The pondra.toml `pondra export` writes for a lake named `name`, with its attachments (name, url as TOML takes it). The
+/// lake is its environment, `[env.NAME]`; a lake named `branch` is prod's database, `[env.prod]` with `database = "branch"`,
+/// since `[env.branch]` is refused (`[branch]` is every branch's section). An empty `[branch]` closes the file, so that
+/// attachments stay under the environment that holds them.
+pub(crate) fn export_toml(name: &str, attached: &[(String, String)]) -> String {
+    let (env, database) = match name {
+        BRANCH => ("prod".to_string(), format!("database = \"{name}\"\n")),
+        _ => (name.to_string(), String::new()),
+    };
+    let mut toml = format!("[project]\nname = \"{name}\"\n# server = \"https://pondra.example.com\"   # where the databases are (pondra serve --lakes)\n\n[env.{env}]\n{database}# values = {{ min_order = 10 }}             # $name values its statements are given\n");
+    for (alias, url) in attached {
+        toml.push_str(&format!("attach.{alias} = {{ url = {url} }}\n"));
+    }
+    toml.push_str("\n[branch]                             # what every branch takes: none of its own here\n");
+    toml
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn an_export_names_its_environment_and_closes_with_branch() {
+        let t = export_toml("sales", &[("erp".into(), "\"s3://b/erp\"".into())]);
+        let read = crate::envs::read(&t).unwrap_or_else(|e| panic!("{e:#}\n{t}"));
+        assert!(read.env.contains_key("sales") && read.branch.is_some());
+        assert_eq!(read.env["sales"].attach["erp"].url, "s3://b/erp", "the attachment stays under its environment");
+        // a lake named dev is a stage of its own, which the file reads with its [branch] beside it
+        let dev = crate::envs::read(&export_toml("dev", &[])).unwrap_or_else(|e| panic!("{e:#}"));
+        assert!(dev.env.contains_key("dev") && dev.branch.is_some());
+        // a lake named branch is prod's database, under its own name
+        let named = crate::envs::read(&export_toml(BRANCH, &[])).unwrap_or_else(|e| panic!("{e:#}"));
+        assert!(named.env.contains_key("prod") && !named.env.contains_key(BRANCH));
+        assert_eq!(named.env["prod"].database.as_deref(), Some("branch"));
+    }
+}
+
 /// The lake's objects as a project's files (`pondra export`): `pondra.toml`, a file per schema's
 /// object under `objects/`, roles and their grants in `objects/access.sql`. Secrets stay out (their
 /// values are the environment's), and so do users.
@@ -611,11 +678,12 @@ pub async fn export(lake: &Lake) -> Result<BTreeMap<String, String>> {
         add("objects/access.sql".into(), &g);
     }
     let name = crate::ddl::lake_name(lake);
-    let mut toml = format!("[project]\nname = \"{name}\"\n# server = \"https://pondra.example.com\"   # where the databases are (pondra serve --lakes)\n\n[env.{name}]\n# values = {{ min_order = 10 }}             # $name values its statements are given\n");
+    let mut attached = vec![];
     for (n, a) in lake.cat.scan::<crate::ddl::Attachment>("a/", "a0").await?.into_iter().filter(|(_, a)| a.at.is_none()) {
         // (a database at a moment, `attach_at.rs`, is a database of this one's as it was: not an environment's)
-        toml.push_str(&format!("attach.{} = {{ url = {} }}\n", &n[2..], serde_json::to_string(&a.dir)?));
+        attached.push((n[2..].to_string(), serde_json::to_string(&a.dir)?));
     }
+    let toml = export_toml(&name, &attached);
     files.insert("pondra.toml".into(), toml);
     Ok(files)
 }
@@ -654,6 +722,8 @@ pub struct Step {
     pub sql: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced: Option<String>, // the statement the database had for an object changed outside an apply, which this step replaces (E15: the hand version is kept in the apply's record)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<String>, // a migration recorded under a new name: the name it ran under (a rename, `migrations_due`)
 }
 
 /// A step's mark as a word (`!` here: refused until the migrations have run).
@@ -693,10 +763,18 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
     let mine: BTreeMap<String, (String, String)> = last.get(&p.name).map(|r| r.objects.clone()).unwrap_or_default();
     let owner: HashMap<&String, &String> = last.iter().filter(|(n, _)| **n != p.name).flat_map(|(n, r)| r.objects.keys().map(move |k| (k, n))).collect();
     let now = current(lake).await?;
-    let done: Vec<String> = lake.cat.scan::<u64>(&format!("dm/{}/", p.name), &format!("dm/{}0", p.name)).await?.into_iter().map(|(k, _)| k[4 + p.name.len()..].to_string()).collect();
     let (mut steps, mut refused) = (vec![], vec![]);
-    let pending: Vec<&(String, String)> = p.migrations.iter().filter(|(f, _)| !done.contains(f)).collect();
     let new = new_database(&all, &p.name, !now.keys().any(|k| p.holds(k)));
+    // What is due: the migrations that haven't run, and what refuses them (`migrations_due`). A new database records each one it
+    // hasn't, as it always has: no refusal, no rename.
+    let ran_before = ran(lake, &p.name).await?;
+    let base_until = lake.cat.get::<crate::branch::Bases>(crate::branch::BASES).await?.map(|b| b.at_ms); // (a clone's base was made then)
+    let (due, unrun) = match new {
+        true => (p.migrations.iter().filter(|(f, _)| !ran_before.contains_key(f)).map(|(f, t)| Due { file: f.clone(), text: t.clone(), was: None }).collect(), vec![]),
+        false => migrations_due(&p.migrations, &ran_before, base_until),
+    };
+    refused.extend(unrun);
+    let pending: Vec<&Due> = due.iter().filter(|d| d.was.is_none()).collect(); // (a rename is recorded, not run: not pending)
     let print = |sql: &str| fingerprint(sql, &HashMap::new(), &BTreeMap::new());
     let mut together: Vec<&Declared> = vec![]; // (views that change while others keep rows made from them, and all that follow them)
     for d in &p.objects {
@@ -705,7 +783,7 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
             refused.push(format!("{k} is project {o}'s: an apply changes only its own project's objects"));
             continue;
         }
-        let step = |mark, what: &str, sql: Vec<String>| Step { mark, change: change_of(mark, d.kind), kind: d.kind.word().into(), name: d.name.clone(), what: what.into(), drift: false, replaced: None, sql };
+        let step = |mark, what: &str, sql: Vec<String>| Step { mark, change: change_of(mark, d.kind), kind: d.kind.word().into(), name: d.name.clone(), what: what.into(), drift: false, replaced: None, was: None, sql };
         // (a view that was the other kind is there, and is replaced)
         let Some(cur) = now.get(&k).or_else(|| now.get(&other_view(&k)?)) else {
             // (grants, secrets and attachments aren't read back: compared with what the last apply made)
@@ -764,11 +842,11 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
                     steps.push(step(mark, &what, vec![or_replace(&d.sql)])); // (it stands until the new one is filled: `replace::view_staged`)
                 } else {
                     together.push(d);
-                    steps.push(step(mark, &what, vec![]));
+                    steps.push(step(mark, &format!("{what}: the views that follow it are missing while they are made again"), vec![]));
                     for f in follow {
                         if !together.iter().any(|t| t.key() == f.key()) {
                             together.push(f);
-                            steps.push(Step { mark: "↻", change: "rebuild", kind: f.kind.word().into(), name: f.name.clone(), what: format!("made again with {}", d.name), drift: false, replaced: None, sql: vec![] });
+                            steps.push(Step { mark: "↻", change: "rebuild", kind: f.kind.word().into(), name: f.name.clone(), what: format!("made again with {}", d.name), drift: false, replaced: None, was: None, sql: vec![] });
                         }
                     }
                 }
@@ -785,7 +863,7 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
                     false => refused.push(format!("sequence {}: an apply changes a sequence's options or adds some, keeping its next value, but can't take one away: keep it, or make the sequence again in a migration", d.name)),
                 }
             }
-            "index" => steps.push(step("~", &action("made again (nothing is built for an index)"), vec![d.kind.drop(&d.name), d.sql.clone()])),
+            "index" => steps.push(step("~", &action("made again (each file written from then on carries what it builds)"), vec![d.kind.drop(&d.name), d.sql.clone()])),
             "type" => {
                 // A label can only be added at the end: a file keeps the labels it was written with.
                 let (had, want) = (labels(&cur.sql), labels(&d.sql));
@@ -846,8 +924,8 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
             continue; // (not in the database's secrets: a DROP SECRET of it would fail)
         }
         gone.push(match prune {
-            true => Step { mark: "-", change: "drop", kind: word.into(), name: name.into(), what: "dropped: no longer in the project".into(), drift: false, replaced: None, sql: vec![kind.drop(name)] },
-            false => Step { mark: "!", change: "keep", kind: word.into(), name: name.into(), what: "no longer in the project: kept (prune drops it)".into(), drift: false, replaced: None, sql: vec![] },
+            true => Step { mark: "-", change: "drop", kind: word.into(), name: name.into(), what: "dropped: no longer in the project".into(), drift: false, replaced: None, was: None, sql: vec![kind.drop(name)] },
+            false => Step { mark: "!", change: "keep", kind: word.into(), name: name.into(), what: "no longer in the project: kept (prune drops it)".into(), drift: false, replaced: None, was: None, sql: vec![] },
         });
     }
     gone.reverse(); // (what was made last goes first)
@@ -862,7 +940,7 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
     // (and what reads one that waits waits too, as what reads a view or a function this plan replaces does: made first, it would
     // name a table the rename has yet to make, or a column the new view has and the old one hasn't)
     let shaped = |s: &Step| s.mark == "~" && (s.kind == "table" || s.kind == "type");
-    let renamed: Vec<String> = pending.iter().flat_map(|(_, text)| renames(text)).map(|(_, to)| to).collect();
+    let renamed: Vec<String> = pending.iter().flat_map(|d| renames(&d.text)).map(|(_, to)| to).collect();
     let mut late = renamed.clone();
     late.extend(steps.iter().filter(|s| matches!(s.mark, "~" | "↻") && matches!(s.kind.as_str(), "view" | "materialized view" | "function")).map(|s| s.name.clone()));
     for s in steps.iter().filter(|s| s.mark == "+") {
@@ -872,12 +950,13 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
         }
     }
     let (mut first, rest): (Vec<Step>, Vec<Step>) = steps.into_iter().partition(|s| s.mark == "+" && !late.contains(&s.name) || shaped(s));
-    first.extend(pending.iter().map(|(f, text)| match new {
-        true => Step { mark: "▶", change: "record", kind: "migration".into(), name: f.clone(), what: "recorded, not run: a new database is made as the files are now".into(), drift: false, replaced: None, sql: vec![] },
-        false => Step { mark: "▶", change: "migrate", kind: "migration".into(), name: f.clone(), what: "runs once".into(), drift: false, replaced: None, sql: vec![text.clone()] },
+    first.extend(due.iter().map(|d| match (&d.was, new) {
+        (Some(was), _) => Step { mark: "▶", change: "record", kind: "migration".into(), name: d.file.clone(), what: format!("ran already as {was}: recorded under its new name"), drift: false, replaced: None, was: Some(was.clone()), sql: vec![] },
+        (None, true) => Step { mark: "▶", change: "record", kind: "migration".into(), name: d.file.clone(), what: "recorded, not run: a new database is made as the files are now".into(), drift: false, replaced: None, was: None, sql: vec![] },
+        (None, false) => Step { mark: "▶", change: "migrate", kind: "migration".into(), name: d.file.clone(), what: "runs once".into(), drift: false, replaced: None, was: None, sql: vec![d.text.clone()] },
     }));
     if new {
-        first.extend(p.seeds.iter().map(|(f, text)| Step { mark: "▶", change: "seed", kind: "seed".into(), name: f.clone(), what: "loads once: a new database".into(), drift: false, replaced: None, sql: vec![text.clone()] }));
+        first.extend(p.seeds.iter().map(|(f, text)| Step { mark: "▶", change: "seed", kind: "seed".into(), name: f.clone(), what: "loads once: a new database".into(), drift: false, replaced: None, was: None, sql: vec![text.clone()] }));
     }
     first.extend(rest);
     let steps = first;
@@ -1125,7 +1204,7 @@ pub async fn ask(app: &App, verb: Verb, ask: Ask, who: Who) -> Result<Value> {
         authorize(app, who.clone(), applier).await?;
     }
     // (checked, not bound: the apply that binds it is `keep`'s, under the lock)
-    bind(&crate::ddl::lake_name(&app.lake), app.lake.cat.get::<Identity>(IDENTITY).await?.as_ref(), ask.env.as_deref(), "", 0)?;
+    bind(&crate::ddl::lake_name(&app.lake), app.lake.cat.get::<Identity>(IDENTITY).await?.as_ref(), ask.env.as_deref(), None, "", 0)?; // (the project is recorded by `keep`, not checked here)
     if verb == Verb::Status {
         return crate::status::status(app, &ask, who).await;
     }
@@ -1272,7 +1351,10 @@ async fn statements(app: &App, p: &Project, plan: &Plan, record: &mut Record, wh
             _ => "ran",
         };
         if m.kind == "migration" {
-            crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Apply { claim: false, after: record.n, record: json(&j!({"migration": migration_key(&p.name, &m.name)})) }]), None, false, &who.asker()).await?;
+            // (its print is the file's text as the project has it: a rename's file is the new name's, and its old name goes with it)
+            let print = p.migrations.iter().find(|(f, _)| *f == m.name).map(|(_, t)| fingerprint(t, &HashMap::new(), &BTreeMap::new()));
+            let entry = j!({"migration": migration_key(&p.name, &m.name), "print": print, "was": m.was});
+            crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Apply { claim: false, after: record.n, record: json(&entry) }]), None, false, &who.asker()).await?;
         }
         record.steps.push(j!({"mark": m.mark, "kind": m.kind, "name": m.name, "what": what}));
     }
@@ -1405,7 +1487,7 @@ pub async fn call(app: &App, name: &str, args: &[datafusion::sql::sqlparser::ast
         _ => Verb::Plan,
     };
     let applying = verb == Verb::Apply;
-    let a = crate::text::args(name, args)?;
+    let a = crate::text::own_args(name, args)?;
     ensure!(!a.given.is_empty(), crate::codes::coded("22023", format!("{name}: the project's folder in the workspace ('files/sales')")));
     if a.given.len() > 1 || a.named.iter().any(|(n, _)| !["env", "test", "prune", "commit"].contains(&n.as_str())) {
         bail!(crate::codes::coded("22023", format!("{name}('files/sales', env => 'prod'{}): the project's folder in the workspace, then env (and test, prune) by name", if applying { ", test => true" } else { "" })));
@@ -1457,7 +1539,8 @@ pub async fn call(app: &App, name: &str, args: &[datafusion::sql::sqlparser::ast
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::applies::{keep, record_key};
+    use crate::envs::Attach;
+    use crate::applies::{keep, migration_key, migration_print_key, record_key};
 
     /// The token lent to a Python procedure that a migration calls signs in whoever applies (`Who::lend`), here a user
     /// with APPLY who may only read: under its own name, with the apply's admin's rights (`raised`), its requests the
@@ -1650,7 +1733,7 @@ mod tests {
                 crate::ddl::apply(&lake, d, &node).await.unwrap();
             }
             assert_eq!(names(followers(&lake, &objects, "mv").await.unwrap().0), ["pv", "w", "mw"], "a view over it, the view over that, and what is made from it");
-            let step = |word: &str, name: &str| Step { mark: "-", change: "drop", kind: word.into(), name: name.into(), what: String::new(), drift: false, replaced: None, sql: vec![] };
+            let step = |word: &str, name: &str| Step { mark: "-", change: "drop", kind: word.into(), name: name.into(), what: String::new(), drift: false, replaced: None, was: None, sql: vec![] };
             let gone = vec![step("table", "t"), step("view", "pv"), step("materialized view", "mv"), step("view", "w"), step("materialized view", "mw")];
             let order: Vec<String> = readers_first(&lake, gone).await.unwrap().into_iter().map(|s| s.name).collect();
             assert_eq!(order.iter().map(|n| n.as_str()).filter(|n| *n != "mw").collect::<Vec<_>>(), ["w", "pv", "mv", "t"], "each after what reads it");
@@ -1790,6 +1873,144 @@ mod tests {
             assert!(dropped(&plan(&lake, &empty, true, false, &scope).await.unwrap()));
         }
         .await
+    }
+
+    /// The migrations' rules, as `migrations_due` says them: a file is (name, text), a run is (name, text, when, captured).
+    fn files(list: &[(&str, &str)]) -> Vec<(String, String)> { list.iter().map(|(f, t)| (f.to_string(), t.to_string())).collect() }
+
+    fn ran_as(list: &[(&str, &str, u64)]) -> BTreeMap<String, Ran> {
+        list.iter().map(|(f, t, at)| (f.to_string(), Ran { at_ms: *at, print: Some(fingerprint(t, &HashMap::new(), &BTreeMap::new())), captured: false })).collect()
+    }
+
+    fn due_names(due: &[Due]) -> Vec<(String, Option<String>)> { due.iter().map(|d| (d.file.clone(), d.was.clone())).collect() }
+
+    #[test]
+    fn an_edited_migration_is_refused_by_name() {
+        let ran = ran_as(&[("1-a.sql", "CREATE TABLE a (x INT)", 5)]);
+        let (due, refused) = migrations_due(&files(&[("1-a.sql", "CREATE TABLE a (x BIGINT)")]), &ran, None);
+        assert!(due.is_empty());
+        assert_eq!(refused, ["migrations/1-a.sql was changed after it ran here: a migration runs once, so put its text back and write the change as a new migration"]);
+        // (a comment, spacing and case aside, is no change: it is accepted, and nothing is due)
+        let (due, refused) = migrations_due(&files(&[("1-a.sql", "-- why\ncreate   TABLE a (x INT);")]), &ran, None);
+        assert!(due.is_empty() && refused.is_empty(), "{refused:?}");
+        // (one that ran with no print known, before prints were kept: never found edited)
+        let old = BTreeMap::from([("1-a.sql".to_string(), Ran { at_ms: 5, print: None, captured: false })]);
+        assert!(migrations_due(&files(&[("1-a.sql", "CREATE TABLE a (x BIGINT)")]), &old, None).1.is_empty());
+        let (due, _) = migrations_due(&files(&[("2-b.sql", "CREATE TABLE a (x INT)")]), &old, None);
+        assert_eq!(due_names(&due), [("2-b.sql".to_string(), None)], "nor renamed: which it was isn't known");
+    }
+
+    #[test]
+    fn a_renamed_migration_is_recorded_under_its_new_name_and_not_run() {
+        let ran = ran_as(&[("1-a.sql", "CREATE TABLE a (x INT)", 5)]);
+        let (due, refused) = migrations_due(&files(&[("2-b.sql", "CREATE TABLE a (x INT)")]), &ran, None);
+        assert_eq!(due_names(&due), [("2-b.sql".to_string(), Some("1-a.sql".to_string()))]);
+        assert!(refused.is_empty());
+        // renamed AND edited: it is a new migration, and runs (the old name is no longer there to be the same one)
+        let (due, refused) = migrations_due(&files(&[("2-b.sql", "CREATE TABLE a (x BIGINT)")]), &ran, None);
+        assert_eq!(due_names(&due), [("2-b.sql".to_string(), None)]);
+        assert!(refused.is_empty(), "{refused:?}");
+    }
+
+    #[test]
+    fn two_alike_files_take_one_old_name_each_and_a_copy_beside_the_old_one_runs() {
+        let t = "CREATE TABLE a (x INT)";
+        // the old one is still there: its copy is a new migration, and runs
+        let ran = ran_as(&[("1-a.sql", t, 5)]);
+        let (due, refused) = migrations_due(&files(&[("1-a.sql", t), ("2-b.sql", t)]), &ran, None);
+        assert_eq!(due_names(&due), [("2-b.sql".to_string(), None)]);
+        assert!(refused.is_empty());
+        // the old one is gone: the first of the two (in order) is it, and the other runs
+        let (due, _) = migrations_due(&files(&[("2-b.sql", t), ("3-c.sql", t)]), &ran, None);
+        assert_eq!(due_names(&due), [("2-b.sql".to_string(), Some("1-a.sql".to_string())), ("3-c.sql".to_string(), None)]);
+    }
+
+    #[test]
+    fn a_rename_from_a_higher_name_is_exempt_and_a_new_file_between_runs() {
+        let ran = ran_as(&[("1-a.sql", "CREATE TABLE a (x INT)", 1), ("9-x.sql", "CREATE TABLE x (y INT)", 2)]);
+        let (due, refused) = migrations_due(&files(&[("1-a.sql", "CREATE TABLE a (x INT)"), ("4-x.sql", "CREATE TABLE x (y INT)"), ("6-y.sql", "CREATE TABLE z (y INT)")]), &ran, None);
+        assert_eq!(due_names(&due), [("4-x.sql".to_string(), Some("9-x.sql".to_string())), ("6-y.sql".to_string(), None)]);
+        assert!(refused.is_empty(), "{refused:?}");
+    }
+
+    #[test]
+    fn a_migration_sorting_before_one_that_ran_is_refused_unless_a_clone_never_ran_it() {
+        let ran = ran_as(&[("3-c.sql", "CREATE TABLE c (x INT)", 9)]);
+        let two = files(&[("2-b.sql", "CREATE TABLE b (x INT)"), ("3-c.sql", "CREATE TABLE c (x INT)")]);
+        let (_, refused) = migrations_due(&two, &ran, None);
+        assert_eq!(refused, ["migrations/2-b.sql sorts before migrations/3-c.sql, which ran here already: give it a later name"]);
+        // on a clone made at 20: 3-c ran at 9, so the base ran it too: refused
+        assert_eq!(migrations_due(&two, &ran, Some(20)).1.len(), 1);
+        // a clone made at 5: 3-c ran in the branch after its base was made, so the base never ran it: allowed
+        assert!(migrations_due(&two, &ran, Some(5)).1.is_empty());
+        // a file `capture` recorded is numbered after the others and doesn't count
+        let captured = BTreeMap::from([("3-c.sql".to_string(), Ran { captured: true, ..ran["3-c.sql"].clone() })]);
+        assert!(migrations_due(&two, &captured, None).1.is_empty());
+    }
+
+    #[test]
+    fn the_order_is_by_number_then_name_and_names_without_one_are_text() {
+        let mut names = vec!["10-b", "9-a", "a", "_z", "-q", "9-a.sql"];
+        names.sort_by_key(|n| order_key(n));
+        assert_eq!(names, ["-q", "9-a", "9-a.sql", "10-b", "_z", "a"]);
+        assert!(order_key("9-x") < order_key("10-x") && order_key("009-x") < order_key("010-x"));
+    }
+
+    /// Two pending migrations of a project that has been applied before: both are due, each runs and is recorded as it does
+    /// (`keep`), and the plan after them has nothing due and refuses nothing (`plan_again` plans with them recorded).
+    #[tokio::test]
+    async fn two_pending_migrations_apply_in_one_go() {
+        let lake = Lake::open(&format!("memory://apply-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        let scope = crate::rights::Scope::everything();
+        let record = Record { n: 1, project: "sales".into(), status: "ok".into(), ..Default::default() };
+        lake.cat.commit(vec![(record_key(1), json(&record))], &[]).await.unwrap();
+        let mut f = BTreeMap::new();
+        f.insert("pondra.toml".to_string(), "[project]\nname = \"sales\"\n".to_string());
+        f.insert("migrations/1-first.sql".to_string(), "CREATE TABLE a (x INT)".to_string());
+        f.insert("migrations/2-second.sql".to_string(), "CREATE TABLE b (x INT)".to_string());
+        let p = project(&Ask { files: f, ..Default::default() }).unwrap();
+        let first = plan(&lake, &p, false, false, &scope).await.unwrap();
+        assert!(first.refused.is_empty());
+        assert_eq!(first.steps.iter().filter(|s| s.mark == "▶" && s.change == "migrate").count(), 2);
+        for (file, text) in &p.migrations {
+            let entry = j!({"migration": migration_key("sales", file), "print": fingerprint(text, &HashMap::new(), &BTreeMap::new())});
+            keep(&lake, false, 0, &serde_json::to_vec(&entry).unwrap()).await.unwrap();
+        }
+        let again = plan(&lake, &p, false, false, &scope).await.unwrap();
+        assert!(again.refused.is_empty(), "{:?}", again.refused);
+        assert!(!again.steps.iter().any(|s| s.mark == "▶"), "{:?}", again.steps);
+    }
+
+    /// A rename is kept as a run under its new name: the old name's time moves with it, the old keys go in the same commit, and
+    /// `ran` reads the file with its print and whether `capture` recorded it.
+    #[tokio::test]
+    async fn a_rename_moves_its_run_and_keeps_its_time() {
+        let lake = Lake::open(&format!("memory://apply-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        lake.cat.commit(vec![(migration_key("sales", "1-first.sql"), json(&42u64)), (migration_print_key("sales", "1-first.sql"), json(&j!({"print": "P"})))], &[]).await.unwrap();
+        let entry = j!({"migration": migration_key("sales", "2-renamed.sql"), "print": "P", "was": "1-first.sql"});
+        keep(&lake, false, 0, &serde_json::to_vec(&entry).unwrap()).await.unwrap();
+        assert!(lake.cat.get_raw(&migration_key("sales", "1-first.sql")).await.unwrap().is_none());
+        assert!(lake.cat.get_raw(&migration_print_key("sales", "1-first.sql")).await.unwrap().is_none());
+        let ran = crate::applies::ran(&lake, "sales").await.unwrap();
+        assert_eq!(ran.get("2-renamed.sql"), Some(&Ran { at_ms: 42, print: Some("P".into()), captured: false }));
+        assert_eq!(ran.len(), 1);
+        let captured = j!({"migration": migration_key("sales", "3-cap.sql"), "print": "Q", "captured": true});
+        keep(&lake, false, 0, &serde_json::to_vec(&captured).unwrap()).await.unwrap();
+        assert!(crate::applies::ran(&lake, "sales").await.unwrap()["3-cap.sql"].captured);
+        // (renamed, a captured one stays captured)
+        let moved = j!({"migration": migration_key("sales", "4-cap.sql"), "print": "Q", "was": "3-cap.sql"});
+        keep(&lake, false, 0, &serde_json::to_vec(&moved).unwrap()).await.unwrap();
+        assert!(crate::applies::ran(&lake, "sales").await.unwrap()["4-cap.sql"].captured);
+        // An older leader writes the time alone: read as a run whose print isn't known, so neither edited nor renamed; a
+        // rename of it that a caller names still moves its time, and there is no print to delete.
+        lake.cat.commit(vec![(migration_key("sales", "5-old.sql"), json(&7u64))], &[]).await.unwrap();
+        assert_eq!(crate::applies::ran(&lake, "sales").await.unwrap()["5-old.sql"], Ran { at_ms: 7, print: None, captured: false });
+        let moved = j!({"migration": migration_key("sales", "6-old.sql"), "print": "R", "was": "5-old.sql"});
+        keep(&lake, false, 0, &serde_json::to_vec(&moved).unwrap()).await.unwrap();
+        let ran = crate::applies::ran(&lake, "sales").await.unwrap();
+        assert!(!ran.contains_key("5-old.sql") && ran["6-old.sql"].at_ms == 7);
+        // (a key outside the project's migrations is refused)
+        assert!(keep(&lake, false, 0, &serde_json::to_vec(&j!({"migration": "dp/1"})).unwrap()).await.is_err());
     }
 
     async fn topic_fed() {

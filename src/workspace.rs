@@ -25,7 +25,7 @@ const USAGE: &str = "run('etl/orders.sql', day => DATE '2026-09-29'): the file, 
 
 /// The file's path and its parameters' values (one row), worked out once, as the caller.
 pub async fn arguments(app: &App, args: &[FunctionArg], scope: &crate::rights::Scope) -> Result<(String, RecordBatch)> {
-    let a = crate::text::args("run", args)?;
+    let a = crate::text::own_args("run", args)?;
     let [file] = &a.given[..] else { bail!(crate::codes::coded("42883", USAGE)) };
     let mut select = vec![format!("CAST(({}) AS VARCHAR) AS \"file to run\"", crate::text::print(*file))];
     select.extend(a.named.iter().map(|(n, e)| format!("({}) AS \"{}\"", crate::text::print(*e), n.replace('"', "\"\""))));
@@ -272,7 +272,7 @@ fn cells_py(text: &str) -> Vec<(bool, String)> {
 /// (`name: type` alone is required), its type as SQL's (`date` DATE, `int` BIGINT, …, else what
 /// its default is), what the comment after it or the lines just above it say.
 fn python_parameters(cell: &str) -> Vec<crate::vars::Param> {
-    static ONE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^([A-Za-z_]\w*)\s*(?::\s*([^=]+?)\s*)?(?:=([^=].*?|))?\s*$").expect("a regex"));
+    static ONE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^([^\W\d]\w*)\s*(?::\s*([^=]+?)\s*)?(?:=([^=].*?|))?\s*$").expect("a regex"));
     let (mut out, mut said): (Vec<crate::vars::Param>, Vec<String>) = (vec![], vec![]);
     for line in cell.lines() {
         let (code, comment) = split_comment(line);

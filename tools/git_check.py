@@ -232,7 +232,7 @@ def git_check(bin, work, port):
         c["from a tag back to its branch: the branch's newest files"] = record["branch"] == "main" and "tag" not in record and text(n, "sales/objects/sales/after.sql").startswith("SELECT 2")
 
         # A branch whose database can't be made (W24): refused before anything moves, naming the statement
-        put(n, "sales/pondra.toml", PONDRA_TOML + '[env.dev]\nclone = "nowhere"\n', version(n, "sales/pondra.toml"))
+        put(n, "sales/pondra.toml", PONDRA_TOML + '[branch]\nclone = "nowhere"\n', version(n, "sales/pondra.toml"))
         before, refs = text(n, "sales/.pondra-git.json"), fake_state(fp)["refs"]
         msg = refusal(lambda: q("CALL git_checkout('sales', branch => 'try-it')"))
         c["W24: a branch whose database can't be made is refused, naming its statement, and nothing changed"] = (

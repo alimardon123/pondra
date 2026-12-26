@@ -57,12 +57,12 @@ pub fn parts(name: &str) -> Vec<String> {
     static PART: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#""(?:[^"]|"")*"|[^."\s]+"#).expect("a regex"));
     PART.find_iter(name).map(|m| match m.as_str().strip_prefix('"').and_then(|p| p.strip_suffix('"')) {
         Some(quoted) => quoted.replace("\"\"", "\""),
-        None => m.as_str().to_lowercase(),
+        None => m.as_str().to_ascii_lowercase(),
     }).collect()
 }
 
-/// A database's name as written (`"Dev"`, `dev`): a database is named in lower case, quoted or not.
-pub fn database(name: &str) -> String { name.trim_matches('"').to_lowercase() }
+/// A database's name as written (`"Dev"`, `dev`): a database is named in lower case, quoted or not (its ASCII letters, as `ident`'s).
+pub fn database(name: &str) -> String { name.trim_matches('"').to_ascii_lowercase() }
 
 /// A list's items as written, `text` cut at its commas: not at one in a quoted name (`"Reg,ion"`) or in parentheses
 /// (`bucket(16, id)`). Trimmed, the empty ones left out. A quote inside a name (`5" pipe`) opens none, nor does one that
@@ -111,8 +111,9 @@ pub fn listed(name: &str) -> String {
 /// `names` as a list's text, which `names` reads back.
 pub fn list_of(names: &[String]) -> String { names.iter().map(|n| listed(n)).collect::<Vec<_>>().join(", ") }
 
-/// One part of a name: as written if quoted, else in lower case.
-pub fn ident(i: &ast::Ident) -> String { if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() } }
+/// One part of a name: as written if quoted, else in lower case: its ASCII letters, as DataFusion and Postgres (a UTF-8 database)
+/// have it, so `Ödeme` is `Ödeme`.
+pub fn ident(i: &ast::Ident) -> String { if i.quote_style.is_some() { i.value.clone() } else { i.value.to_ascii_lowercase() } }
 
 /// The column that `e` is, by its last name: `region`, `c.region`, and `e.user`, which the parser reads as a call of `user` (a
 /// function of no arguments) and SQL plans as the column.
@@ -579,22 +580,27 @@ pub fn local_in(lake: &str, name: &str) -> Option<String> {
     }
 }
 
-/// A call's arguments as written: those by position, then those by name (`day => …`, `day := …`, or DuckDB's `day = …`: no
-/// such call takes a comparison), each name once. Every procedure and table function of Pondra's own reads its arguments
-/// through this, so `=>` means one thing everywhere.
+/// A call's arguments as written: those by position, then those by name (`day => …`, `day := …`), each name once.
 pub struct Args<'a> {
     pub given: Vec<&'a Expr>,
     pub named: Vec<(String, &'a Expr)>,
 }
 
-/// `what` names the call in errors (`run`, `read_csv`, …).
-pub fn args<'a>(what: &str, args: &'a [FunctionArg]) -> Result<Args<'a>> {
+/// The arguments of a call of a user's function, macro or procedure, whose `f(a = 1)` compares, as in Postgres and DuckDB.
+/// `what` names the call in errors.
+pub fn args<'a>(what: &str, args: &'a [FunctionArg]) -> Result<Args<'a>> { args_by(what, args, false) }
+
+/// Those of a procedure or a table function of Pondra's own (`run`, `read_csv`, …), which take DuckDB's `header = true` as a
+/// name too: none of them takes a comparison.
+pub fn own_args<'a>(what: &str, args: &'a [FunctionArg]) -> Result<Args<'a>> { args_by(what, args, true) }
+
+fn args_by<'a>(what: &str, args: &'a [FunctionArg], equals: bool) -> Result<Args<'a>> {
     let mut out = Args { given: vec![], named: vec![] };
     for a in args {
         let (name, e) = match a {
             FunctionArg::Named { name, arg: FunctionArgExpr::Expr(e), .. } | FunctionArg::ExprNamed { name: Expr::Identifier(name), arg: FunctionArgExpr::Expr(e), .. } => (Some(name), e),
             FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => match e {
-                Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } => match &**left {
+                Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } if equals => match &**left {
                     Expr::Identifier(name) => (Some(name), &**right),
                     _ => (None, e),
                 },
@@ -1308,12 +1314,13 @@ pub fn folded(sql: &str) -> Option<String> {
             Token::LParen | Token::LBrace | Token::LBracket => open.push((i, std::mem::take(&mut path))),
             Token::RParen | Token::RBrace | Token::RBracket => path = open.pop().is_some_and(|(from, path)| path && at(from) == Some(&Token::LBracket)),
             Token::Colon => path = !key && !slice(&solid, &open),
-            Token::Period => {}
+            // (a part of what a bracket closes, `(p::json).Customer`, `({Key: 1}).Key`: a struct's own keys and JSON's are as written)
+            Token::Period => path |= matches!(i.checked_sub(1).and_then(at), Some(Token::RParen | Token::RBracket | Token::RBrace)),
             Token::Word(w) => {
                 let first = |(from, _): &(usize, bool)| at(*from) == Some(&Token::LBrace) && (i == from + 1 || at(i - 1) == Some(&Token::Comma));
                 key = at(i + 1) == Some(&Token::Colon) && open.last().is_some_and(first);
-                let lower = w.value.to_lowercase();
-                if w.quote_style.is_none() && lower != w.value && lower.len() == t.end - t.start && !(path || key || at(i + 1) == Some(&Token::Assignment)) {
+                let lower = w.value.to_ascii_lowercase();
+                if w.quote_style.is_none() && lower != w.value && !(path || key || at(i + 1) == Some(&Token::Assignment)) {
                     edits.push((t.start, t.end, lower));
                     let is = |words: &[&str]| words.contains(&w.value.as_str());
                     // (the type a cast is to: `CAST(x AS DATE)`)
@@ -1363,7 +1370,7 @@ fn has_capitals(code: &str, typed: bool) -> bool {
     let code = code.trim_end();
     let last = code.rsplit(apart).next().unwrap_or_default();
     let code = if typed && TYPES.contains(&last) { &code[..code.len() - last.len()] } else { code };
-    code.split(apart).any(|w| w.starts_with(|c: char| !c.is_ascii_digit()) && w.chars().any(char::is_uppercase) && !SYNTAX.contains(&w))
+    code.split(apart).any(|w| w.starts_with(|c: char| !c.is_ascii_digit()) && w.contains(|c: char| c.is_ascii_uppercase()) && !SYNTAX.contains(&w))
 }
 
 /// `sql` with each edit `(start, end, with)` (byte ranges) made, two at one place in the order given; None when two overlap.
@@ -1389,7 +1396,63 @@ pub fn spliced(sql: &str, mut edits: Vec<(usize, usize, String)>) -> Option<Stri
 /// 1 MB with an emoji in it took 1.5 s, two thirds of it in four such looks. A look may then say yes where the word goes on
 /// in such a letter (`éfrom`), and what it stands before reads the text itself: no pattern whose match is the answer
 /// belongs here.
-pub fn look(pattern: &str) -> regex::Regex { regex::Regex::new(&pattern.replace(r"\b", r"(?-u:\b)")).expect("a regex") }
+///
+/// A `\w` is any character past ASCII but whitespace, about as Postgres reads a name, and is asked for no other case: Unicode's own list of letters,
+/// folded, is most of what a regex with one or two of them costs to make (1.5 ms, 0.4 so).
+pub fn look(pattern: &str) -> regex::Regex { regex::Regex::new(&letters(&pattern.replace(r"\b", r"(?-u:\b)"))).expect("a regex") }
+
+/// `pattern` with each class that holds a `\w`, and that of a name's first letter, `[^\W\d]`, as `look` reads it. (One that says
+/// what a character is not, `[^\w]`, takes every one past ASCII: a look errs to yes.)
+fn letters(pattern: &str) -> String {
+    // (past ASCII, all but whitespace)
+    const LETTER: &str = r"A-Za-z_\x{80}-\x{84}\x{86}-\x{9F}\x{A1}-\x{167F}\x{1681}-\x{1FFF}\x{200B}-\x{2027}\x{202A}-\x{202E}\x{2030}-\x{205E}\x{2060}-\x{2FFF}\x{3001}-\x{10FFFF}";
+    let b = pattern.as_bytes();
+    let (mut out, mut from, mut i) = (String::with_capacity(pattern.len() * 2), 0, 0);
+    while i < b.len() {
+        let start = i;
+        let class = match b[i] {
+            b'\\' => {
+                i += 2;
+                (b[start + 1] == b'w').then(|| format!("(?-i:[0-9{LETTER}])"))
+            }
+            b'[' => {
+                let not = b[i + 1] == b'^';
+                i += if not { 2 } else { 1 };
+                i += usize::from(b[i] == b']'); // (a `]` first in a class is itself)
+                while b[i] != b']' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+                let class = &pattern[start..i];
+                match (class.contains(r"\w"), not) {
+                    (true, true) => Some(class.replace(r"\w", "0-9A-Za-z_")),
+                    (true, false) => Some(format!("(?-i:{})", class.replace(r"\w", &format!("0-9{LETTER}")))),
+                    _ => (class == r"[^\W\d]").then(|| format!("(?-i:[{LETTER}])")),
+                }
+            }
+            _ => {
+                i += 1;
+                None
+            }
+        };
+        if let Some(class) = class {
+            out += &pattern[from..start];
+            out += &class;
+            from = i;
+        }
+    }
+    out + &pattern[from..]
+}
+
+/// Whether `sql` calls a function that is `named` (asked in lower case): the word before a `(`, with whitespace between or none. A
+/// look for one of many names, which a regex takes milliseconds to be made of.
+pub fn calls_any(sql: &str, named: impl Fn(&str) -> bool) -> bool {
+    sql.match_indices('(').any(|(at, _)| {
+        let before = sql[..at].trim_end();
+        let word = before.bytes().rev().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+        word > 0 && named(&before[before.len() - word..].to_ascii_lowercase())
+    })
+}
 
 /// A regex a statement's text is asked by, compiled only once a text may match it: one that holds none of `needs` (case
 /// aside) can't. A process of a few short statements (`pondra sql`) compiles the few its statements need, 0.3 ms each; one
@@ -1516,6 +1579,30 @@ pub fn close_of(sql: &str, code: &[bool], open: usize) -> Option<usize> {
 mod tests {
     use super::*;
 
+    /// A `look` says yes wherever its pattern as written does, and in a text all ASCII only there; `calls_any` finds the calls that a regex
+    /// of their names does.
+    #[test]
+    fn a_look_misses_nothing_its_pattern_finds() {
+        let patterns = [r"(?i)\bfrom\s+[\w$]+\s*\.\s*\w+", r#"(?i)(?:^|[^\w)\]"])\["#, r#"(?:([^\W\d]\w*)|[\w"')\]])\s*\.\s*[^\W\d]\w*\s*\("#, r"(?s)\b(?i:from|using)\b.*[A-Z]\w*\s*\(", r"@@\w"];
+        let pairs = patterns.map(|p| (regex::Regex::new(p).expect("a regex"), look(p)));
+        let named = regex::Regex::new(r"(?i)\b(?:len|list_sum)\s*\(").expect("a regex");
+        let pieces = ["from", "FROM ", " ", "\u{A0}", "\u{2003}", "é", "Ж", "名", "a", "B1", "_x", "$", ".", "(", ")", "[", "]", "'", "\"", "@@", "len", "LIST_sum", "using", "\n", ","];
+        let mut seed = 7u64;
+        for _ in 0..20_000 {
+            let text: String = (0..6).map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                pieces[(seed >> 33) as usize % pieces.len()]
+            }).collect();
+            for (plain, look) in &pairs {
+                let (plain, look) = (plain.is_match(&text), look.is_match(&text));
+                assert!(look || !plain, "missed: {text:?}");
+                assert!(look == plain || !text.is_ascii(), "too much: {text:?}");
+            }
+            let calls = calls_any(&text, |name| ["len", "list_sum"].contains(&name));
+            assert!(calls == named.is_match(&text) || !text.is_ascii(), "a call: {text:?}");
+        }
+    }
+
     /// A view's name where a query may read it, and where it names something else: an alias, a column's table.
     #[test]
     fn a_name_without_quotes_is_put_in_lower_case() {
@@ -1523,7 +1610,9 @@ mod tests {
             ("SELECT Id, \"Id\", 'Id' /* Id */ FROM T AS Año", "select id, \"Id\", 'Id' /* Id */ from t as año"),
             ("SELECT {Key: Val, 'K': Val}, struct_pack(Key := Val), Doc:Customer.Name[Id], Val::INT, $Day", "select {Key: val, 'K': val}, struct_pack(Key := val), doc:Customer.Name[id], val::int, $Day"),
             ("SELECT {A: Doc:X, B: Y}, Doc:Items[N].Name AS N, L[1:N], L[A:B], [Doc:X]", "select {A: doc:X, B: y}, doc:Items[n].Name as n, l[1:n], l[a:b], [doc:X]"),
+            ("SELECT (P::JSON).Customer.Id[N], ({Key: X}).Key, {Key: X}.Key, L[I].Name, (T).Id, F(X).Y AS Z", "select (p::json).Customer.Id[n], ({Key: x}).Key, {Key: x}.Key, l[i].Name, (t).Id, f(x).Y as z"),
             ("SELECT DATE, CAST(Date AS DATE), TIME '1:00' FROM (SELECT A AS DATE) T", "select date, cast(date as date), time '1:00' from (select a as date) t"),
+            ("SELECT ÖDEME, Ödeme FROM İşler T", "select Ödeme, Ödeme from İşler t"),
             ("SELECT E'A\\n', X'FF', 0xFF, 1E5, Id", "select E'A\\n', X'FF', 0xFF, 1E5, id"),
         ] {
             assert_eq!(super::folded(sql).as_deref(), Some(want));

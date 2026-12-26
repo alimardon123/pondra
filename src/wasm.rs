@@ -65,6 +65,30 @@ mod with_aggregates {
     } });
 }
 
+/// The world of an extension with jobs too (`job`): asked for only when `describe()` names one (P3).
+mod with_jobs {
+    wasmtime::component::bindgen!({ path: "wit", world: "extension-with-jobs", with: {
+        "pondra:log/log": super::pondra::log::log,
+        "pondra:clock/clock": super::pondra::clock::clock,
+        "pondra:http/http": super::pondra::http::http,
+        "pondra:settings/settings": super::pondra::settings::settings,
+        "pondra:secret/secret": super::pondra::secret::secret,
+        "pondra:files/files": super::pondra::files::files,
+    } });
+}
+
+/// The world of an extension with clauses too (`clause`): asked for only when `describe()` names one (P1).
+mod with_clauses {
+    wasmtime::component::bindgen!({ path: "wit", world: "extension-with-clauses", with: {
+        "pondra:log/log": super::pondra::log::log,
+        "pondra:clock/clock": super::pondra::clock::clock,
+        "pondra:http/http": super::pondra::http::http,
+        "pondra:settings/settings": super::pondra::settings::settings,
+        "pondra:secret/secret": super::pondra::secret::secret,
+        "pondra:files/files": super::pondra::files::files,
+    } });
+}
+
 /// The world of an extension with file formats too (`infer`, `read-*`, `write-*`): asked for only when `describe()` names
 /// one (step 15-6).
 mod with_formats {
@@ -157,12 +181,20 @@ pub struct Loaded {
     pub secrets: Vec<String>,
     pub files: Vec<String>,
     pub settings: Vec<crate::extension::SettingAdded>,
+    /// What it requires of the other installed extensions (P2, `describe()`'s `requires`): INSTALL checks it (`extension`).
+    pub requires: Vec<crate::ext_requires::Requires>,
+    /// The jobs it runs (P3, `describe()`'s `jobs`): each a task of its extension's, run as its role (`ext_jobs`).
+    pub jobs: Vec<crate::extension::JobAdded>,
+    /// The clauses it adds (P1, `describe()`'s `clauses`): each word a statement may carry, which `clause` rewrites.
+    pub clauses: Vec<crate::extension::ClauseAdded>,
     given: Given,
     pre: ExtensionPre<Held>,
     tables: Option<tables::ExtensionWithTablesPre<Held>>,
     said: Option<with_statements::ExtensionWithStatementsPre<Held>>,
     folds: Option<with_aggregates::ExtensionWithAggregatesPre<Held>>,
     formatted: Option<with_formats::ExtensionWithFileFormatsPre<Held>>,
+    jobbed: Option<with_jobs::ExtensionWithJobsPre<Held>>,
+    clausal: Option<with_clauses::ExtensionWithClausesPre<Held>>,
 }
 
 impl std::fmt::Debug for Loaded {
@@ -458,7 +490,7 @@ pub fn load(bytes: &[u8], sha256: &str) -> Result<Loaded> {
         Ok(said) => said,
         Err(e) => return Err(stopped(&store, limits, "the extension", "describe()", e)),
     };
-    let Said { name, version, mut functions, kinds, statements, formats, asks, secrets, files, settings } = described(&said)?;
+    let Said { name, version, mut functions, kinds, statements, formats, asks, secrets, files, settings, requires, jobs, clauses } = described(&said)?;
     if imports.iter().any(|i| VOLATILE.contains(&i.as_str())) {
         functions.iter_mut().for_each(|f| f.volatile = true);
     }
@@ -471,8 +503,8 @@ pub fn load(bytes: &[u8], sha256: &str) -> Result<Loaded> {
     if !secrets.is_empty() && !imports.iter().any(|i| i == SECRET) {
         return Err(coded("22023", format!("{name}'s describe() names secrets it reads (\"secrets\": {}), but it doesn't import {SECRET}", secrets.join(", "))));
     }
-    if statements.is_empty() && imports.iter().any(|i| i == REQUEST) {
-        return Err(coded("22023", format!("{name} imports {REQUEST}, which a statement asks queries by, but its describe() names no statements: a function takes the rows it needs as its arguments")));
+    if statements.is_empty() && jobs.is_empty() && imports.iter().any(|i| i == REQUEST) {
+        return Err(coded("22023", format!("{name} imports {REQUEST}, which a statement or a job asks queries by, but its describe() names no statements or jobs: a function takes the rows it needs as its arguments")));
     }
     if !files.is_empty() && !imports.iter().any(|i| i == FILES) {
         return Err(coded("22023", format!("{name}'s describe() names places it reads files from (\"files\": {}), but it doesn't import {FILES}", files.join(", "))));
@@ -498,11 +530,23 @@ pub fn load(bytes: &[u8], sha256: &str) -> Result<Loaded> {
     };
     let formatted = match formats.iter().map(|f| f.name.as_str()).collect::<Vec<_>>() {
         none if none.is_empty() => None,
-        named => Some(with_formats::ExtensionWithFileFormatsPre::new(instance_pre).map_err(|e| {
+        named => Some(with_formats::ExtensionWithFileFormatsPre::new(instance_pre.clone()).map_err(|e| {
             coded("22023", format!("{name}'s describe() names file formats ({}), but it doesn't export infer, read-open, read-chunk, read-close, write-open, write-batch and write-finish: {e:#}", named.join(", ")))
         })?),
     };
-    Ok(Loaded { name, version, functions, kinds, statements, formats, asks, secrets, files, settings, given, pre, tables, said, folds, formatted })
+    let jobbed = match jobs.first() {
+        None => None,
+        Some(j) => Some(with_jobs::ExtensionWithJobsPre::new(instance_pre.clone()).map_err(|e| {
+            coded("22023", format!("{name}'s describe() names jobs ({} …), but it doesn't export job: {e:#}", j.name))
+        })?),
+    };
+    let clausal = match clauses.first() {
+        None => None,
+        Some(c) => Some(with_clauses::ExtensionWithClausesPre::new(instance_pre.clone()).map_err(|e| {
+            coded("22023", format!("{name}'s describe() names clauses ({} …), but it doesn't export clause: {e:#}", c.word))
+        })?),
+    };
+    Ok(Loaded { name, version, functions, kinds, statements, formats, asks, secrets, files, settings, requires, jobs, clauses, given, pre, tables, said, folds, formatted, jobbed, clausal })
 }
 
 /// What `describe()` says.
@@ -517,12 +561,15 @@ struct Said {
     secrets: Vec<String>,
     files: Vec<String>,
     settings: Vec<crate::extension::SettingAdded>,
+    requires: Vec<crate::ext_requires::Requires>,
+    jobs: Vec<crate::extension::JobAdded>,
+    clauses: Vec<crate::extension::ClauseAdded>,
 }
 
 /// `describe()`'s JSON: the name, version and functions, each type Arrow's as written (`Int64`, `Utf8`), and the kinds of
 /// object, statements (none before 15-5) and file formats (none before 15-6) it adds. Fields a host doesn't know are passed
 /// over, as the world says. tools/surface.py reads the fields from this function's `v[…]`, `f[…]`, `c[…]`, `a[…]`, `k[…]`,
-/// `s[…]`, `d[…]` and `e[…]`: keep those names.
+/// `s[…]`, `d[…]`, `e[…]` and `l[…]`: keep those names.
 fn described(json: &str) -> Result<Said> {
     let v: serde_json::Value = serde_json::from_str(json).context("describe() isn't JSON")?;
     let text = |v: &serde_json::Value, k: &str| v[k].as_str().map(str::to_string).with_context(|| format!("describe() has no \"{k}\""));
@@ -607,6 +654,33 @@ fn described(json: &str) -> Result<Said> {
         }
         files.push(place);
     }
+    // (what it requires of the other installed extensions: each a name, and a range of its versions, which INSTALL checks
+    // is installed at a fitting version: P2. A range is empty for any version, and a name is its own word, named once)
+    if !v["requires"].is_null() && !v["requires"].is_array() {
+        return Err(coded("22023", "describe()'s \"requires\" isn't a list: [{\"name\": …, \"version\": …}]".to_string()));
+    }
+    let own = text(&v, "name")?;
+    let mut requires: Vec<crate::ext_requires::Requires> = vec![];
+    for r in v["requires"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        let Some(name) = r["name"].as_str() else { return Err(coded("22023", format!("describe()'s \"requires\" has an entry with no name: {r}"))) };
+        let version = match &r["version"] {
+            serde_json::Value::Null => String::new(),
+            other => other.as_str().map(str::to_string).ok_or_else(|| coded("22023", format!("describe()'s \"requires\" gives {name} a version that isn't text: {other}")))?,
+        };
+        if !crate::extension::valid(name) {
+            return Err(coded("22023", format!("describe()'s \"requires\" names {name:?}: an extension's name is letters, digits, _ and -")));
+        }
+        if name == own {
+            return Err(coded("22023", format!("describe() requires its own name ({name}): an extension needs the others")));
+        }
+        if !crate::ext_requires::range_ok(&version) {
+            return Err(coded("22023", format!("describe()'s \"requires\" gives {name} the version {version:?}: a range is comparators such as >=1.2, <2, or a bare version (1.2 is >=1.2, <2)")));
+        }
+        if requires.iter().any(|q| q.name == name) {
+            return Err(coded("22023", format!("describe()'s \"requires\" names {name} twice: name it once, with its range")));
+        }
+        requires.push(crate::ext_requires::Requires { name: name.to_string(), version });
+    }
     // (its own settings, each a lower-case word of one of the types a setting takes, its default of that type: step 15-4)
     let mut settings: Vec<crate::extension::SettingAdded> = vec![];
     for e in v["settings"].as_array().map(Vec::as_slice).unwrap_or_default() {
@@ -628,7 +702,30 @@ fn described(json: &str) -> Result<Said> {
         setting.default = default.transpose()?;
         settings.push(setting);
     }
-    Ok(Said { name: text(&v, "name")?, version: text(&v, "version")?, functions, kinds, statements, formats, asks, secrets, files, settings })
+    // (its jobs, each a lower-case word its task is named by (`<extension>_<job>`), and how often it runs, read as a task's
+    // SCHEDULE is: P3. Each name once)
+    let mut jobs: Vec<crate::extension::JobAdded> = vec![];
+    for j in v["jobs"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        let name = text(j, "name")?;
+        let every = text(j, "every")?;
+        if !crate::ext_names::word_ok(&name) || jobs.iter().any(|x| x.name == name) {
+            return Err(coded("22023", format!("describe() declares a job {name:?}: a job's name is a lower-case word of letters, digits and _, each once")));
+        }
+        crate::runs::schedule_ok(&every).map_err(|e| coded("22023", format!("describe()'s job {name} has the every {every:?}: {}", crate::codes::words(&e))))?;
+        jobs.push(crate::extension::JobAdded { name, every, about: j["about"].as_str().unwrap_or_default().to_string() });
+    }
+    // (its clauses, each a word of one upper-case word of letters, digits and _, 2 to 64 long, named once: P1. A `l` is a clause
+    // in surface.py's places)
+    let mut clauses: Vec<crate::extension::ClauseAdded> = vec![];
+    for l in v["clauses"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        let word = text(l, "word")?;
+        let ok = (2..=64).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+        if !ok || clauses.iter().any(|c| c.word == word) {
+            return Err(coded("22023", format!("describe() declares a clause {word:?}: a clause's word is one upper-case word of letters, digits and _, 2 to 64 long, each once")));
+        }
+        clauses.push(crate::extension::ClauseAdded { word, about: l["about"].as_str().unwrap_or_default().to_string() });
+    }
+    Ok(Said { name: text(&v, "name")?, version: text(&v, "version")?, functions, kinds, statements, formats, asks, secrets, files, settings, requires, jobs, clauses })
 }
 
 impl Loaded {
@@ -777,13 +874,38 @@ impl Loaded {
     /// error is the statement's refusal in its words (38000); a trap or a runaway fails as a function's call does.
     pub fn statement(&self, words: &str, text: &str, limits: Limits) -> Result<serde_json::Value> {
         let pre = self.said.as_ref().filter(|_| self.statements.iter().any(|s| s.words.join(" ") == words)).with_context(|| format!("{} has no statement {words}", self.name))?;
+        self.answered(words, limits, |store| pre.instantiate(&mut *store)?.call_statement(store, words, text))
+    }
+
+    /// Runs the job `name` once (P3): what the extension answers, as JSON (`ext_host::answered` carries it out as the job's
+    /// role), within `limits`. Its own error is the job's failure in its words (38000); a trap or a runaway fails as a call does.
+    pub fn job(&self, name: &str, limits: Limits) -> Result<serde_json::Value> {
+        let pre = self.jobbed.as_ref().filter(|_| self.jobs.iter().any(|j| j.name == name)).with_context(|| format!("{} has no job {name}", self.name))?;
+        self.answered(&format!("job {name}"), limits, |store| pre.instantiate(&mut *store)?.call_job(store, name))
+    }
+
+    /// The one way a part's answer is asked for and read (`statement`, `job`): `call` makes the call in a store of its own;
+    /// `what` names the call in a refusal (its statement's words, or `job {name}`). The answer must be JSON.
+    fn answered(&self, what: &str, limits: Limits, call: impl FnOnce(&mut Store<Held>) -> wasmtime::Result<std::result::Result<String, String>>) -> Result<serde_json::Value> {
+        let out = self.asked(what, limits, call)?;
+        serde_json::from_str(&out).with_context(|| format!("{}'s {what} answered what isn't JSON", self.name))
+    }
+
+    /// The answer of a call as the part gave it, text (`answered` reads it as JSON; `clause` takes it as the statement's text).
+    fn asked(&self, what: &str, limits: Limits, call: impl FnOnce(&mut Store<Held>) -> wasmtime::Result<std::result::Result<String, String>>) -> Result<String> {
         let mut store = store(limits, &self.name, &self.given);
-        let out = match pre.instantiate(&mut store).and_then(|i| i.call_statement(&mut store, words, text)) {
+        let out = match call(&mut store) {
             Ok(out) => out,
-            Err(e) => return Err(stopped(&store, limits, &self.name, words, e)),
+            Err(e) => return Err(stopped(&store, limits, &self.name, what, e)),
         };
-        let out = out.map_err(|said| coded("38000", format!("{}'s {words}: {said}", self.name)))?;
-        serde_json::from_str(&out).with_context(|| format!("{}'s {words} answered what isn't JSON", self.name))
+        out.map_err(|said| coded("38000", format!("{}'s {what}: {said}", self.name)))
+    }
+
+    /// Rewrites `text`'s clause `word` (P1): the whole statement in Pondra's SQL as the part answers, within `limits`. `at` is
+    /// the byte offsets of the word in `text`. Its own error is the statement's refusal in its words (38000).
+    pub fn clause(&self, word: &str, text: &str, at: &[u32], limits: Limits) -> Result<String> {
+        let pre = self.clausal.as_ref().filter(|_| self.clauses.iter().any(|c| c.word == word)).with_context(|| format!("{} has no clause {word}", self.name))?;
+        self.asked(&format!("clause {word}"), limits, |store| pre.instantiate(&mut *store)?.call_clause(store, word, text, at))
     }
 
     /// Starts a call of the table function `function` with its arguments, one value each, cast to the types `describe()`
@@ -1473,6 +1595,75 @@ mod tests {
         assert!(e.to_string().contains("a query is asked only while the extension carries out a statement"), "{e}");
     }
 
+    /// `tests/extensions/sessions`, built by tools/extension_fixture.sh: one clause, SESSIONIZE (P1).
+    const SESSIONS: &[u8] = include_bytes!("../tests/fixtures/extensions/sessions-0.1.wasm");
+
+    /// A part's `describe()` may add clauses, and its `clause` rewrites each place of its word: the whole statement in Pondra's SQL.
+    /// A word that isn't followed by BY is a column named so, left as it is; a malformed one is refused in its words (38000).
+    #[test]
+    fn a_part_with_clauses_says_them_and_rewrites_them() {
+        let s = load(SESSIONS, "sessions-test").unwrap();
+        assert_eq!(s.clauses.iter().map(|c| c.word.as_str()).collect::<Vec<_>>(), ["SESSIONIZE", "BABBLE"]);
+        let text = "SELECT user, count(*) FROM clicks SESSIONIZE BY user GAP '30 minutes'";
+        let out = s.clause("SESSIONIZE", text, &[text.find("SESSIONIZE").unwrap() as u32], Limits::now()).unwrap();
+        assert!(out.starts_with("SELECT user, count(*) FROM (SELECT *, sum(new_session) OVER"), "{out}");
+        assert!(out.ends_with(") AS clicks"), "{out}");
+        assert!(out.contains("INTERVAL '30 minutes'"), "{out}");
+        let two = "SELECT 1 FROM a SESSIONIZE BY u GAP '1 minutes' JOIN b SESSIONIZE BY u GAP '2 minutes'";
+        let at: Vec<u32> = two.match_indices("SESSIONIZE").map(|(i, _)| i as u32).collect();
+        let out = s.clause("SESSIONIZE", two, &at, Limits::now()).unwrap();
+        assert!(!out.contains("SESSIONIZE") && out.contains("INTERVAL '1 minutes'") && out.contains("INTERVAL '2 minutes'"), "both places rewritten: {out}");
+        let kept = "SELECT sessionize FROM t";
+        assert_eq!(s.clause("SESSIONIZE", kept, &[7], Limits::now()).unwrap(), kept, "a column named so is left as it is");
+        let bad = "SELECT 1 FROM t SESSIONIZE BY user GAP 'soon'";
+        let e = s.clause("SESSIONIZE", bad, &[bad.find("SESSIONIZE").unwrap() as u32], Limits::now()).unwrap_err();
+        assert_eq!(crate::codes::of(&e), "38000");
+        assert!(format!("{e:#}").contains("GAP wants 'n minutes'"), "{e:#}");
+        assert!(format!("{:#}", s.clause("NOPE", text, &[0], Limits::now()).unwrap_err()).contains("has no clause NOPE"));
+        assert!(words().clauses.is_empty(), "a part from before adds none");
+    }
+
+    /// A `describe()` whose clauses aren't well formed is refused, saying which: a word is one upper-case word of letters, digits and
+    /// _, 2 to 64 long, named once.
+    #[test]
+    fn a_clause_not_well_formed_is_refused() {
+        let said = |extra: &str| described(&format!(r#"{{"name": "x", "version": "1", "functions": [], {extra}}}"#)).map(|s| s.clauses).map_err(|e| format!("{e:#}"));
+        assert_eq!(said(r#""clauses": [{"word": "SESSIONIZE", "about": "x"}]"#).unwrap()[0].word, "SESSIONIZE");
+        assert!(said(r#""clauses": [{"word": "sessionize"}]"#).unwrap_err().contains("upper-case word"));
+        assert!(said(r#""clauses": [{"word": "X"}]"#).unwrap_err().contains("upper-case word"), "one letter is too short");
+        assert!(said(r#""clauses": [{"word": "AB"}, {"word": "AB"}]"#).unwrap_err().contains("each once"));
+    }
+
+    /// `tests/extensions/chores`, built by tools/extension_fixture.sh: two jobs, `sweep` and `idle` (P3).
+    const CHORES: &[u8] = include_bytes!("../tests/fixtures/extensions/chores-0.1.wasm");
+
+    /// A part's `describe()` may add jobs: the host reads each's name and `every`, and asks the part for a job's SQL, its answer
+    /// JSON. A part from before adds none, and asks for none of `job`.
+    #[test]
+    fn a_part_with_jobs_says_them_and_answers_them() {
+        let c = load(CHORES, "chores-test").unwrap();
+        assert_eq!(c.jobs.iter().map(|j| (j.name.as_str(), j.every.as_str())).collect::<Vec<_>>(), [("sweep", "1 hour"), ("idle", "1 day")]);
+        assert_eq!(c.job("sweep", Limits::now()).unwrap(), serde_json::json!({"sql": ["INSERT INTO swept SELECT count(*) AS n, current_user AS who FROM notes"]}));
+        assert_eq!(c.job("idle", Limits::now()).unwrap(), serde_json::json!({"sql": []}), "nothing to do is an empty list");
+        let e = c.job("nope", Limits::now()).unwrap_err();
+        assert!(format!("{e:#}").contains("has no job nope"), "{e:#}");
+        assert!(words().jobs.is_empty(), "a part from before adds none");
+    }
+
+    /// A `describe()` whose jobs aren't well formed is refused, saying which: a job's name is a lower-case word, named once, and its
+    /// `every` is a schedule a task may have.
+    #[test]
+    fn a_job_not_well_formed_is_refused() {
+        let said = |extra: &str| described(&format!(r#"{{"name": "chores", "version": "1", "functions": [], {extra}}}"#)).map(|s| s.jobs).map_err(|e| format!("{e:#}"));
+        let ok = said(r#""jobs": [{"name": "sweep", "every": "1 hour", "about": "count"}, {"name": "idle", "every": "cron 0 2 * * * UTC"}]"#).unwrap();
+        assert_eq!(ok.iter().map(|j| j.name.as_str()).collect::<Vec<_>>(), ["sweep", "idle"]);
+        assert!(said(r#""note": "none""#).unwrap().is_empty());
+        assert!(said(r#""jobs": [{"name": "Sweep", "every": "1 hour"}]"#).unwrap_err().contains("lower-case word"));
+        assert!(said(r#""jobs": [{"name": "sweep", "every": "1 hour"}, {"name": "sweep", "every": "1 day"}]"#).unwrap_err().contains("each once"));
+        assert!(said(r#""jobs": [{"name": "sweep", "every": "soon"}]"#).unwrap_err().contains("job sweep has the every"));
+        assert!(said(r#""jobs": [{"name": "sweep"}]"#).unwrap_err().contains("no \"every\""));
+    }
+
     /// A `describe()` whose kinds or statements aren't well formed is refused, saying which.
     #[test]
     fn a_kind_or_a_statement_not_well_formed_is_refused() {
@@ -1485,6 +1676,23 @@ mod tests {
         assert!(said(r#""file_formats": [{"name": "csvw", "suffixes": [".csvw"]}]"#).unwrap().contains("lower-case words"), "an ending, without its dot");
         assert!(said(r#""file_formats": [{"name": "csvw"}]"#).is_none(), "neither suffixes nor options: a format read by read_csvw alone");
         assert_eq!(said(r#""kinds": [{"name": "big widget", "schema": {"type": "object"}}], "statements": [{"words": ["MAKE", "BIG", "WIDGET"]}]"#), None);
+    }
+
+    /// What a part requires (P2, `describe()`'s `requires`) is read as a list of names, each once, with a range that reads (or
+    /// none, for any version); a name that isn't an extension's, its own name, or a range that doesn't read is refused.
+    #[test]
+    fn a_requires_not_well_formed_is_refused() {
+        let said = |extra: &str| described(&format!(r#"{{"name": "tiles", "version": "1", "functions": [], {extra}}}"#)).map(|s| s.requires).map_err(|e| format!("{e:#}"));
+        let ok = said(r#""requires": [{"name": "geo", "version": ">=1.2, <2"}, {"name": "h3"}]"#).unwrap();
+        assert_eq!(ok, [crate::ext_requires::Requires { name: "geo".into(), version: ">=1.2, <2".into() }, crate::ext_requires::Requires { name: "h3".into(), version: String::new() }]);
+        assert!(said(r#""note": "none""#).unwrap().is_empty() && said(r#""requires": []"#).unwrap().is_empty() && said(r#""requires": null"#).unwrap().is_empty());
+        assert!(said(r#""requires": {"name": "geo"}"#).unwrap_err().contains("isn't a list"));
+        assert!(said(r#""requires": [{"version": "1"}]"#).unwrap_err().contains("no name"));
+        assert!(said(r#""requires": [{"name": "geo", "version": 2}]"#).unwrap_err().contains("isn't text"));
+        assert!(said(r#""requires": [{"name": "Geo"}]"#).unwrap_err().contains("letters, digits, _ and -"));
+        assert!(said(r#""requires": [{"name": "tiles"}]"#).unwrap_err().contains("its own name"));
+        assert!(said(r#""requires": [{"name": "geo", "version": ">=1,"}]"#).unwrap_err().contains("a range is comparators"));
+        assert!(said(r#""requires": [{"name": "geo"}, {"name": "geo", "version": "1"}]"#).unwrap_err().contains("names geo twice"));
     }
 
     /// Each part in tests/fixtures/extensions/released/ was built for an earlier Pondra and stays as it was

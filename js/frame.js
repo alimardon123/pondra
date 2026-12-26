@@ -14,12 +14,12 @@
 // when each step is built, in frame.py's order, so the SQL text is the one frame.py writes.
 
 const isPromise = (x) => x instanceof Promise;
-const isPlain = (x) => x !== null && typeof x === "object" && Object.getPrototypeOf(x) === Object.prototype;
+export const isPlain = (x) => x !== null && typeof x === "object" && Object.getPrototypeOf(x) === Object.prototype;
 const handled = (p) => { p.catch(() => {}); return p; }; // (a promise nobody waits for is no unhandled error)
 const then = (p, fn) => handled(p.then(fn));
 const WORD = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const WITH_START = /^\s*(?:(?:--[^\n]*\n|\/\*[\s\S]*?\*\/)\s*)*WITH\s+(RECURSIVE\s+)?/i;
-const STATEMENT = /^\s*(?:(?:--[^\n]*\n|\/\*[\s\S]*?\*\/)\s*)*(EXPLAIN|SHOW|DESCRIBE)\b/i;
+const STATEMENT = /^\s*(?:(?:--[^\n]*\n|\/\*[\s\S]*?\*\/)\s*)*(EXPLAIN|SHOW|DESCRIBE|SUMMARIZE)\b/i;
 
 let ids = 0; // (frame.py's `_ids`: the names of the steps, _1, _2…, and of the joins' sides)
 const nextId = () => ++ids;
@@ -32,6 +32,9 @@ function later(values, fn) {
 // ---------------------------------------------------------------- SQL text of values
 
 export const quote = (name) => `"${String(name).replaceAll('"', '""')}"`;
+/** A table's name as SQL, each dotted part quoted: a plain word in lower case, as the node reads one unquoted; a part
+ * already quoted as written; any other part as it is (frame.py's `_table_name`). */
+export const tableName = (name) => (String(name).match(/"(?:[^"]|"")*"|[^.]+/g) ?? []).map((p) => (p.startsWith('"') ? p : quote(/^[A-Za-z_]\w*$/.test(p) ? p.toLowerCase() : p))).join(".");
 const ident = (name) => (name === "*" ? "*" : String(name).split(".").map(quote).join("."));
 
 /** A float as Python writes it (frame.py's `repr`): the shortest digits, an exponent past 1e16 or below 1e-4. */
@@ -298,8 +301,8 @@ class StrNs {
   toDatetime(format = null) { return format == null ? this._f("to_timestamp") : this._f("to_timestamp", format); }
 
   // --- verbs from tools/frame_verbs.json (tools/frame_verbs.py --write): don't edit by hand ---
-  toLowercase() { return new Expr(`lower(${this.e.sql})`, this.e.name); }
-  toUppercase() { return new Expr(`upper(${this.e.sql})`, this.e.name); }
+  toLowerCase() { return new Expr(`lower(${this.e.sql})`, this.e.name); }
+  toUpperCase() { return new Expr(`upper(${this.e.sql})`, this.e.name); }
   lenChars() { return new Expr(`character_length(${this.e.sql})`, this.e.name); }
   lenBytes() { return new Expr(`octet_length(${this.e.sql})`, this.e.name); }
   startsWith(prefix) { return new Expr(`starts_with(${this.e.sql}, ${expr(prefix).sql})`, this.e.name); }
@@ -581,7 +584,11 @@ export class Frame {
     return !this._ctes.size && typeof this._query === "string" && STATEMENT.test(this._query);
   }
 
-  _first(n) { return this._statement() ? this : this.limit(n); }
+  _first(n) { return this._statement() || this._measures() === "cut" ? this : this.limit(n); }
+
+  /** Is this one SELECT with measures and an ORDER BY of its own (`… AS MEASURE m … ORDER BY m`)? The node takes its LIMIT in
+   * it alone, not around it (a view with measures has neither). "sorted", or "cut" where it has a LIMIT already. */
+  _measures() { return this._ctes.size || typeof this._query !== "string" ? null : sortedMeasures(this._query); }
 
   /** Its columns and their types: `[{ name, type }]`, the types as Arrow names them (`Int64`, `Utf8`). */
   schema() { return this._probe(); }
@@ -662,7 +669,7 @@ export class Frame {
     const [items, aliases] = takeNamed(args);
     const es = [...exprs(flat(items)), ...aliases.map(([k, v]) => expr(v, true).alias(k))];
     const keep = this._kept(es.some((e) => e.sql === "*") ? undefined : new Set(es.map((e) => e.name)));
-    return this._step((r) => `SELECT ${es.map(named).join(", ")} FROM ${r}`, keep);
+    return this._step((r) => later([this._order], ([o]) => firsts(`SELECT ${es.map(named).join(", ")} FROM ${r}`, o)), keep);
   }
 
   /** New columns, or new values of old ones where they are. SQL snippets need `AS name`, or a name
@@ -725,9 +732,68 @@ export class Frame {
     return this._step((r) => `SELECT * FROM ${r}`, order);
   }
 
-  limit(n = 5) { return this._step((r) => `SELECT * FROM ${r}`, this._kept(), ` LIMIT ${Math.trunc(n)}`); }
+  limit(n = 5) {
+    if (this._measures() === "sorted") {
+      return new Frame(this._con, `${this._query.trimEnd()}\nLIMIT ${Math.trunc(n)}`, { params: this._params, order: this._order });
+    }
+    return this._step((r) => `SELECT * FROM ${r}`, this._kept(), ` LIMIT ${Math.trunc(n)}`);
+  }
 
   head(n = 5) { return this.limit(n); }
+
+  /** The last rows of a sorted frame, in its order. */
+  tail(n = 5) {
+    const order = later([this._order], ([o]) => {
+      if (!o) throw new Error("tail: a frame has no last row until it is sorted (sort it first)");
+      return o;
+    });
+    const last = this._step((r) => `SELECT * FROM ${r}`, later([order], ([o]) => reversedOrder(o)), ` LIMIT ${Math.trunc(n)}`);
+    return last._step((r) => `SELECT * FROM ${r}`, order);
+  }
+
+  /** Groups by the keys and by each shorter list of them, down to one row for everything (`GROUP BY ROLLUP`). */
+  rollup(...keys) { return new GroupBy(this, exprs(flat(keys)), "ROLLUP"); }
+
+  /** Groups by every choice of the keys (`GROUP BY CUBE`). */
+  cube(...keys) { return new GroupBy(this, exprs(flat(keys)), "CUBE"); }
+
+  /** A column for each value of `on`, a row for each of `index`, and in the cells `aggregateFunction` of `values` ("sum",
+   * "mean", "min", "max", "median" or "count"): `pivot("item", { index: "city", values: "qty", aggregateFunction: "sum" })`.
+   * `index` is every other column unless given. The columns are `on`'s values now, which this asks for, or the ones you
+   * name in `onColumns`. A cell with no rows is null, a sum too, and 0 for a count. */
+  pivot(on, { index = null, values = null, aggregateFunction = null, onColumns = null, ...other } = {}) {
+    known("pivot", other);
+    const fn = PIVOTS[aggregateFunction];
+    if (!fn) throw new Error(`pivot({ aggregateFunction: ${JSON.stringify(aggregateFunction)} }): one of ${Object.keys(PIVOTS).join(", ")}, for the rows that share a cell`);
+    const given = values === null ? null : flat([values]);
+    const names = index !== null && given ? [] : this._names();
+    const keys = later([names], ([ns]) => (index !== null ? flat([index]) : ns.filter((c) => c !== on && !given?.includes(c))));
+    const cells = later([names, keys], ([ns, ks]) => given ?? ns.filter((c) => c !== on && !ks.includes(c)));
+    // (each value and the name of its column: the text SQL makes of it, so Python's columns have the same names)
+    const across = onColumns?.map((x) => [x, String(x)]) ?? handled(this.select(`${quote(on)} AS v`, `CAST(${quote(on)} AS VARCHAR) AS n`)
+      .filter("v IS NOT NULL").unique().sort("v").rows().then((rows) => rows.map((r) => [r.v, r.n])));
+    return this._step((r) => later([keys, cells, across], ([ks, cs, xs]) => {
+      const picked = cs.flatMap((v) => xs.map(([x, n]) => `${fn}(${quote(v)}) FILTER (WHERE ${quote(on)} = ${literal(x)}) AS ${quote(cs.length === 1 ? n : `${v}_${n}`)}`));
+      return `SELECT ${[...ks.map(quote), ...picked].join(", ")} FROM ${r}${ks.length ? ` GROUP BY ${ks.map(quote).join(", ")}` : ""}`;
+    }));
+  }
+
+  /** The columns `on` as rows, one a column: its name in `variableName` and its value in `valueName`, beside the `index`
+   * columns. `on` is every column that isn't in `index` unless given. */
+  unpivot(on = null, { index = null, variableName = "variable", valueName = "value", ...other } = {}) {
+    known("unpivot", other);
+    const keys = index === null ? [] : flat([index]);
+    const cols = on === null ? then(this._names(), (names) => names.filter((c) => !keys.includes(c))) : flat([on]);
+    const row = (c, r) => `SELECT ${[...keys.map(quote), `${literal(c)} AS ${quote(variableName)}`, `${quote(c)} AS ${quote(valueName)}`].join(", ")} FROM ${r}`;
+    return this._step((r) => later([cols], ([cs]) => cs.map((c) => row(c, r)).join(" UNION ALL ")));
+  }
+
+  /** A row for each item of a list column (SQL's `unnest`), several of them side by side. A row whose list is null
+   * stays, with a null; one whose list is empty goes. */
+  explode(...columns) {
+    const items = flat(columns).map(quote).map((c) => `unnest(CASE WHEN ${c} IS NULL THEN [NULL] ELSE ${c} END) AS ${c}`);
+    return this._step((r) => `SELECT * REPLACE (${items.join(", ")}) FROM ${r}`);
+  }
 
   /** The distinct rows, or, with `subset`, one row per distinct value of those columns. `keep`: "any" (the
    * engine's pick), "first" or "last" (the row of each value first or last in the sort), or "none" (only the
@@ -908,6 +974,9 @@ export class Frame {
     return (await plan.rows()).map((r) => r.plan).join("\n");
   }
 
+  /** What each column holds, a row a column: its type, least and greatest value, nulls and more (SQL's `SUMMARIZE`). */
+  async summarize() { return new Frame(this._con, `SUMMARIZE ${await this.sql()}`, { params: this._params }).rows(); }
+
   /** A table's new rows as they commit (`db.watch`). */
   watch() {
     if (!this._table) throw new Error("watch() follows a table or a materialized view: db.table(name).watch()");
@@ -917,16 +986,19 @@ export class Frame {
   // back to SQL, and writes
 
   /** A view others read by name, made now (`CREATE VIEW`; `materialized`: kept up to date; `temporary`:
-   * this connection's only, and never materialized). `replace: false` refuses to replace one that exists.
+   * this connection's only, and never materialized). `replace: false` refuses to replace one that exists;
+   * a materialized one is replaced with `replace: true` only. `if_not_exists: true`: one that is there stays as it is.
    * Resolves to the node's answer for the CREATE; a refusal rejects here, naming what the node refused.
    * Read the view with `db.table(name)`: a frame is a query, and awaiting one reads its rows. */
-  async toView(name, { temporary = false, materialized = false, replace = null, ...options } = {}) {
+  async toView(name, { temporary = false, materialized = false, replace = null, ifNotExists = false, if_not_exists = ifNotExists, ...options } = {}) {
+    if (if_not_exists && replace) throw new Error("if_not_exists and replace: one or the other");
     if (temporary && materialized) throw new Error("temporary and materialized: a temporary view is this connection's alone, and the lake keeps a materialized one");
     const opts = Object.entries(options);
     if (opts.length && !materialized) throw new Error(`${opts.map(([k]) => k).join(", ")}: options of a materialized view ({ materialized: true })`);
     const withs = opts.length ? ` WITH (${opts.map(([k, v]) => `${k} = ${literal(v)}`).join(", ")})` : "";
-    const head = materialized ? `CREATE MATERIALIZED VIEW ${name}${withs} AS`
-      : `CREATE ${replace === false ? "" : "OR REPLACE "}${temporary ? "TEMP " : ""}VIEW ${name} AS`;
+    const unless = if_not_exists ? "IF NOT EXISTS " : "";
+    const head = materialized ? `CREATE ${replace ? "OR REPLACE " : ""}MATERIALIZED VIEW ${unless}${name}${withs} AS`
+      : `CREATE ${replace === false || if_not_exists ? "" : "OR REPLACE "}${temporary ? "TEMP " : ""}VIEW ${unless}${name} AS`;
     const text = await this.sql();
     return this._con.sql(`${head} ${text}`, this._params);
   }
@@ -937,13 +1009,15 @@ export class Frame {
    * `write_table`. */
   async writeTable(name, { mode = "create" } = {}) {
     const text = await this.sql();
-    const into = mode === "append" ? `${name} (${(await this.columns()).map(quote).join(", ")})` : name;
+    const table = tableName(name);
+    const into = mode === "append" || mode === "upsert" ? `${table} (${(await this.columns()).map(quote).join(", ")})` : table;
     const bodies = new Map([
-      ["create", `CREATE TABLE ${name} AS ${text}`],
+      ["create", `CREATE TABLE ${table} AS ${text}`],
       ["append", `INSERT INTO ${into} ${text}`],
-      ["overwrite", `CREATE OR REPLACE TABLE ${name} AS ${text}`],
+      ["upsert", `INSERT OR REPLACE INTO ${into} ${text}`], // (into a keyed table: a row whose key is there changes it)
+      ["overwrite", `CREATE OR REPLACE TABLE ${table} AS ${text}`],
     ]);
-    if (!bodies.has(mode)) throw new Error(`mode ${mode}: create, append or overwrite`);
+    if (!bodies.has(mode)) throw new Error(`mode ${mode}: create, append, overwrite or upsert`);
     return this._con.sql(bodies.get(mode), this._params);
   }
 
@@ -982,16 +1056,15 @@ export class Frame {
     return this._table;
   }
 
-  /** `UPDATE` the table: `update({ qty: 0 }, col("qty").isNull())`. */
-  update(set, where = null) {
-    const t = this._target("update");
-    const assign = Object.entries(set).map(([c, v]) => `${quote(c)} = ${expr(v, true).sql}`).join(", ");
-    return this._con.sql(`UPDATE ${t} SET ${assign}${where == null ? "" : ` WHERE ${expr(where, true).sql}`}`);
+  /** `UPDATE` the table: `update({ qty: 0, note: "DEFAULT" }, col("qty").isNull())`; "DEFAULT" is the column's own value.
+   * `returning`: the changed rows' columns to answer with ("*", a name or an expression, or an array). */
+  update(set, where = null, { returning = null } = {}) {
+    return this._con.sql(`UPDATE ${this._target("update")} SET ${assigned(set)}${filtered(where)}${returned(returning)}`);
   }
 
-  delete(where = null) {
-    const t = this._target("delete");
-    return this._con.sql(`DELETE FROM ${t}${where == null ? "" : ` WHERE ${expr(where, true).sql}`}`);
+  /** `DELETE` the table's rows where `where` holds; `returning` as `update`'s: the rows that went. */
+  delete(where = null, { returning = null } = {}) {
+    return this._con.sql(`DELETE FROM ${this._target("delete")}${filtered(where)}${returned(returning)}`);
   }
 
   /** `MERGE`, with Delta Lake's builder names: `whenMatchedUpdate({…})`, `whenNotMatchedInsert()`,
@@ -1002,7 +1075,7 @@ export class Frame {
 }
 
 /** A statement with each of its strings and comments blank, every other character where it was. */
-const masked = (sql, text = " ") => sql.replace(/'(?:[^']|'')*'|--[^\n]*|\/\*[\s\S]*?\*\/|\$(\w*)\$[\s\S]*?\$\1\$/g, (m) => (/^['$]/.test(m) ? text : " ").repeat(m.length));
+const masked = (sql, text = " ") => sql.replace(/"(?:[^"]|"")*"|'(?:[^']|'')*'|--[^\n]*|\/\*[\s\S]*?\*\/|\$(\w*)\$[\s\S]*?\$\1\$/g, (m) => (m[0] === '"' ? m : (/^['$]/.test(m) ? text : " ").repeat(m.length)));
 
 /** A query as it goes inside another: no `;` at its end, and a comment there closed by a line's end. */
 export function inner(sql) {
@@ -1024,15 +1097,15 @@ export function trailingOrder(sql) {
   const code = outermost(masked(sql));
   const top = []; // (the words of its outermost level, each with its place)
   let depth = 0;
-  for (const m of code.matchAll(/[()]|\b(?:SELECT|FROM|JOIN|UNION|INTERSECT|EXCEPT|ORDER\s+BY)\b/gi)) {
+  for (const m of code.matchAll(/"(?:[^"]|"")*"|[()]|\b(?:SELECT|FROM|JOIN|UNION|INTERSECT|EXCEPT|ORDER\s+BY)\b/gi)) {
     depth += m[0] === "(" ? 1 : m[0] === ")" ? -1 : 0;
-    if (depth === 0 && !"()".includes(m[0])) top.push({ word: m[0].toUpperCase().split(/\s/)[0], start: m.index, to: m.index + m[0].length });
+    if (depth === 0 && !'()"'.includes(m[0][0])) top.push({ word: m[0].toUpperCase().split(/\s/)[0], start: m.index, to: m.index + m[0].length });
   }
   const last = top.map((t) => t.word).lastIndexOf("ORDER");
   if (last < 0) return null;
   const known = output(code, top.slice(0, last), top[last].start);
   const out = [];
-  for (const item of code.slice(top[last].to).split(/\b(?:LIMIT|OFFSET)\b|;/i)[0].split(",")) {
+  for (const item of itemsOf(code.slice(top[last].to).split(/\b(?:LIMIT|OFFSET)\b|;/i)[0])) {
     const m = new RegExp(`^\\s*((?:\\w+\\.)?(${NAME}))\\s*(ASC|DESC)?\\s*(NULLS\\s+(?:FIRST|LAST))?\\s*$`, "is").exec(item);
     // (a position, an expression, or a column the query doesn't give)
     if (!m || /^\d+$/.test(m[2]) || m[1].toUpperCase() === "ALL" || !known(m[1], nameOf(m[2]))) return null;
@@ -1043,10 +1116,37 @@ export function trailingOrder(sql) {
   return out;
 }
 
+/** "cut" for a SELECT with measures and a LIMIT, OFFSET or FETCH, "sorted" for one with an ORDER BY alone, else null. */
+function sortedMeasures(sql) {
+  if (!/measure/i.test(sql)) return null;
+  const code = outermost(masked(sql));
+  if (!/\bAS\s+MEASURE\s+[\w"]/i.test(code)) return null;
+  return /\b(?:LIMIT|OFFSET|FETCH)\b/i.test(code) ? "cut" : /\bORDER\s+BY\b/i.test(code) ? "sorted" : null;
+}
+
+/** A list's items, as they are written (a name in quotes whole, whatever stands in it). */
+const itemsOf = (listed) => listed.match(/(?:"(?:[^"]|"")*"|[^,])+/g) ?? [];
+
+/** A step over a sorted frame, with each first_value and last_value of a group taken in that sort: as Python's `_firsts`. */
+const firsts = (sql, order) => {
+  if (!order) return sql;
+  const code = masked(sql).replace(/"(?:[^"]|"")*"/g, (name) => '"'.repeat(name.length)); // (a bracket in a name closes nothing)
+  let out = "", at = 0;
+  for (const m of code.matchAll(/\b(?:first|last)_value\(/gi)) {
+    const from = m.index + m[0].length;
+    let end = from;
+    for (let depth = 1; depth && end < code.length; end++) depth += code[end] === "(" ? 1 : code[end] === ")" ? -1 : 0;
+    if (/\bORDER\s+BY\b/i.test(code.slice(from, end)) || /^\s*(?:(?:IGNORE|RESPECT)\s+NULLS\s+)?OVER\b/i.test(code.slice(end))) continue;
+    out += `${sql.slice(at, end - 1)} ORDER BY ${order.map(([o]) => o).join(", ")}`;
+    at = end - 1;
+  }
+  return out + sql.slice(at);
+};
+
 /** `masked`'s text with what stands inside brackets blank too: its outermost level. */
 function outermost(code) {
   let depth = 0;
-  return code.split(/([()[\]{}])/).map((part) => {
+  return code.split(/("(?:[^"]|"")*"|[()[\]{}])/).map((part) => {
     if (/^[)\]}]$/.test(part)) depth--;
     const shown = depth && !/^[()[\]{}]$/.test(part) ? " ".repeat(part.length) : part;
     if (/^[([{]$/.test(part)) depth++;
@@ -1064,10 +1164,10 @@ function output(code, top, end) {
   const at = words.lastIndexOf("SELECT");
   if (at < 0 && words[0] !== "FROM") return () => false;
   const listed = at < 0 ? "*" : code.slice(top[at].to, top.slice(at).find((t) => t.word === "FROM")?.start ?? end).replace(/^\s*DISTINCT\b(?!\s+ON\b)/i, "");
-  const items = listed.split(",").map((i) => i.trim());
+  const items = itemsOf(listed).map((i) => i.trim());
   const tables = code.slice(top.find((t) => t.word === "FROM")?.to ?? end, end).split(/\b(?:WHERE|GROUP)\b/i)[0];
   const whole = items.some((i) => /^(?:\w+\.)?\*$/.test(i)) && !words.includes("JOIN") && !tables.includes(",");
-  const plain = new Set(items.filter((i) => new RegExp(`^(?:\\w+\\.)*(?:${NAME})$`).test(i)).map((i) => i.replace(/\s/g, "")));
+  const plain = new Set(items.filter((i) => new RegExp(`^(?:\\w+\\.)*(?:${NAME})$`).test(i)).map((i) => i.replace(/("(?:[^"]|"")*")|\s/g, "$1")));
   const alias = new Set(items.map((i) => NAMED.exec(i)).filter(Boolean).map((m) => nameOf(m[1])));
   const names = new Set([...plain].map((p) => nameOf(new RegExp(`(?:${NAME})$`).exec(p)[0])));
   return (written, name) => (written.includes(".") // (the table's column, which an alias of its name hides in the output)
@@ -1081,18 +1181,28 @@ function reversedOrder(order) {
 }
 
 /** `groupBy(...)`: its `agg(...)` steps, and `len()`. */
+/** An option a method doesn't have is refused by name, never dropped. */
+function known(method, other) {
+  const [name] = Object.keys(other);
+  if (name) throw new TypeError(`${method}({ ${name} }): not an option here`);
+}
+
+const PIVOTS = { sum: "sum", mean: "avg", min: "min", max: "max", median: "median", count: "count" };
+
 class GroupBy {
-  constructor(frame, keys) {
+  constructor(frame, keys, sets = "") {
     this.frame = frame;
     this.keys = keys;
+    this.sets = sets; // (ROLLUP or CUBE of the keys)
   }
 
   agg(...args) {
     const [items, aliases] = takeNamed(args);
     const es = [...flat(items).map((a) => expr(a, true)), ...aliases.map(([k, v]) => expr(v, true).alias(k))];
     const cols = [...this.keys.map(named), ...es.map(named)];
-    const group = this.keys.map((_, i) => i + 1).join(", ");
-    return this.frame._step((r) => `SELECT ${cols.join(", ")} FROM ${r}${group ? ` GROUP BY ${group}` : ""}`);
+    const places = this.keys.map((_, i) => i + 1).join(", ");
+    const group = this.sets && places ? `${this.sets} (${places})` : places;
+    return this.frame._step((r) => later([this.frame._order], ([o]) => firsts(`SELECT ${cols.join(", ")} FROM ${r}${group ? ` GROUP BY ${group}` : ""}`, o)));
   }
 
   len(name = "len") { return this.agg(len().alias(name)); }
@@ -1115,10 +1225,8 @@ export class Merge {
     return this;
   }
 
-  _set(values) { return Object.entries(values).map(([c, v]) => `${quote(c)} = ${expr(v, true).sql}`).join(", "); }
-
   whenMatchedUpdate(set, { predicate = null } = {}) {
-    return this._add(`WHEN MATCHED${and(predicate)} THEN UPDATE SET ${this._set(set)}`);
+    return this._add(`WHEN MATCHED${and(predicate)} THEN UPDATE SET ${assigned(set)}`);
   }
 
   /** The target's columns the source has, in the target's order (a promise). */
@@ -1127,21 +1235,33 @@ export class Merge {
   }
 
   whenMatchedUpdateAll({ predicate = null } = {}) {
-    return this._add(later([this._common()], ([cs]) => `WHEN MATCHED${and(predicate)} THEN UPDATE SET ${this._set(Object.fromEntries(cs.map((c) => [c, col(`${this.s}.${c}`)])))}`));
+    return this._add(later([this._common()], ([cs]) => `WHEN MATCHED${and(predicate)} THEN UPDATE SET ${assigned(Object.fromEntries(cs.map((c) => [c, col(`${this.s}.${c}`)])))}`));
   }
 
   whenMatchedDelete({ predicate = null } = {}) {
     return this._add(`WHEN MATCHED${and(predicate)} THEN DELETE`);
   }
 
+  whenMatchedDoNothing({ predicate = null } = {}) { return this._add(`WHEN MATCHED${and(predicate)} THEN DO NOTHING`); }
+
   /** Insert these values (`{ col: expr }`), or, without them, every column the source has. */
   whenNotMatchedInsert(values = null, { predicate = null } = {}) {
-    const insert = (vs) => `WHEN NOT MATCHED${and(predicate)} THEN INSERT (${vs.map(([c]) => quote(c)).join(", ")}) VALUES (${vs.map(([, v]) => expr(v, true).sql).join(", ")})`;
+    const insert = (vs) => `WHEN NOT MATCHED${and(predicate)} THEN INSERT (${vs.map(([c]) => quote(c)).join(", ")}) VALUES (${vs.map(([, v]) => valued(v)).join(", ")})`;
     if (values !== null) return this._add(insert(Object.entries(values)));
     return this._add(later([this._common()], ([cs]) => insert(cs.map((c) => [c, col(`${this.s}.${c}`)]))));
   }
 
   whenNotMatchedInsertAll({ predicate = null } = {}) { return this.whenNotMatchedInsert(null, { predicate }); }
+
+  whenNotMatchedDoNothing({ predicate = null } = {}) { return this._add(`WHEN NOT MATCHED${and(predicate)} THEN DO NOTHING`); }
+
+  whenNotMatchedBySourceUpdate(set, { predicate = null } = {}) {
+    return this._add(`WHEN NOT MATCHED BY SOURCE${and(predicate)} THEN UPDATE SET ${assigned(set)}`);
+  }
+
+  whenNotMatchedBySourceDoNothing({ predicate = null } = {}) {
+    return this._add(`WHEN NOT MATCHED BY SOURCE${and(predicate)} THEN DO NOTHING`);
+  }
 
   whenNotMatchedBySourceDelete({ predicate = null } = {}) {
     return this._add(`WHEN NOT MATCHED BY SOURCE${and(predicate)} THEN DELETE`);
@@ -1163,6 +1283,12 @@ export class Merge {
 
   execute() { return this.run(); }
 }
+
+/** A value a write gives a column: an expression, or `DEFAULT`, which is a word of SQL's and no expression. */
+export const valued = (v) => (typeof v === "string" && /^\s*default\s*$/i.test(v) ? "DEFAULT" : expr(v, true).sql);
+const assigned = (values) => Object.entries(values).map(([c, v]) => `${quote(c)} = ${valued(v)}`).join(", ");
+const filtered = (where) => (where === null || where === undefined ? "" : ` WHERE ${expr(where, true).sql}`);
+const returned = (columns) => (columns === null || columns === undefined ? "" : ` RETURNING ${exprs(columns).map(named).join(", ")}`);
 
 const and = (predicate) => (predicate === null || predicate === undefined ? "" : ` AND ${expr(predicate, true).sql}`);
 

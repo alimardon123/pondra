@@ -21,6 +21,7 @@ import uuid
 import warnings
 
 from .frame import _AS_IS, Frame, _installed, _literal, _plain, _quote, _shown, inner, sql_type, trailing_order
+from .statements import Statements
 
 _names = itertools.count(1)
 _last = None  # the newest connection (what `%%sql` cells and `pondra.sql` use)
@@ -90,7 +91,8 @@ class PondraError(RuntimeError):
 # A node's SQLSTATE class names the kind of error a client raises: dbapi.py's PEP 249 classes and
 # pondra.spark's exceptions (spark/errors.py) both read this one map. A class not in it stays a PondraError.
 _ERROR_KINDS = {"23": "IntegrityError", "22": "DataError", "42": "ProgrammingError", "3F": "ProgrammingError", "0A": "NotSupportedError",
-               "40": "OperationalError", "53": "OperationalError", "55": "OperationalError", "57": "OperationalError", "08": "OperationalError"}
+               "40": "OperationalError", "53": "OperationalError", "55": "OperationalError", "57": "OperationalError", "08": "OperationalError",
+               "HV": "OperationalError"}
 
 
 def _error_kind(sqlstate):
@@ -122,6 +124,16 @@ class Result:
 
     def rows(self):
         return self._rows if self._rows is not None else _shown(self.to_arrow()).to_pylist()
+
+    def show(self, n=20):
+        """Its first `n` rows, as a text table (as a frame's `show`)."""
+        rows = self.rows()
+        names = list(rows[0]) if rows else self.to_arrow().column_names if self._rows is None else []
+        lines = [names] + [["" if r[c] is None else str(r[c]) for c in names] for r in rows[:n]]
+        widths = [max(len(line[i]) for line in lines) for i in range(len(names))]
+        rule = "+" + "".join("-" * (w + 2) + "+" for w in widths)
+        drawn = ["|" + "".join(f" {v.ljust(w)} |" for v, w in zip(line, widths)) for line in lines]
+        print("\n".join([rule, drawn[0], rule, *drawn[1:], *([rule] if rows else [])]) if names else "(no rows)")
 
     def __repr__(self):
         return repr(self._rows) if self._rows is not None else repr(self.to_arrow())
@@ -253,26 +265,42 @@ def _project_files(folder):
     return out
 
 
-def _secrets(toml):
-    """pondra.toml's `[secrets]`: each name's value, from the environment variable its `"env:VARIABLE"` names. Read
-    here and sent with the files, never kept. A value that isn't `env:…`, or a variable that isn't set, is an error."""
+def _secrets_read(toml, env):
+    """`_secrets`'s table where Python has no tomllib (before 3.11): under its own header, or in its section as
+    `secrets = { a = "…" }` or `secrets.a = "…"`, as TOML writes one."""
+    lines = [line.split("#", 1)[0].strip() for line in toml.splitlines()]
+    header = lambda line: re.sub(r"""[\s"'\[\]]""", "", line)
+    declared = {header(line).split(".")[1] for line in lines if line.startswith("[") and header(line).startswith("env.")}
+    own = f"env.{env}" if env in declared else ("branch" if env != "prod" else None)
+    table, section = {}, ""
+    for line in lines:
+        if line.startswith("["):
+            section = header(line)
+        inline = re.fullmatch(r"secrets\s*(?:=\s*\{(.*)\}|\.\s*(.*))", line) if section == own else None
+        pairs = line if section == f"{own}.secrets" else (inline and (inline.group(1) or inline.group(2))) or ""
+        table.update(re.findall(r'([\w-]+)"?\s*=\s*"([^"]*)"', pairs))
+    return table
+
+
+def _secrets(toml, env):
+    """The `secrets` of the environment `env` is sent as: its own `[env.NAME.secrets]`, or `[branch.secrets]` for a branch
+    (a name pondra.toml declares no environment for; prod is never one). Each name's value is read from the environment
+    variable its `"env:VARIABLE"` names; sent with the files, never kept. A value that isn't `env:…`, or a variable that
+    isn't set, is an error. No environment, no secrets."""
+    if not env:
+        return {}
     if sys.version_info >= (3, 11):
         import tomllib
-        table = tomllib.loads(toml).get("secrets", {})
-    else:  # (no tomllib before 3.11: `[secrets]` is only `name = "value"` lines, read here)
-        table, inside = {}, False
-        for line in toml.splitlines():
-            line = line.split("#", 1)[0].strip()
-            if line.startswith("["):
-                inside = line.strip("[] ") == "secrets"
-            elif inside:
-                pair = re.fullmatch(r'([\w-]+)\s*=\s*"([^"]*)"', line)
-                if pair:
-                    table[pair.group(1)] = pair.group(2)
+        doc = tomllib.loads(toml)
+        envs = doc.get("env", {})
+        section = envs[env] if env in envs else (doc.get("branch", {}) if env != "prod" else {})
+        table = section.get("secrets", {})
+    else:
+        table = _secrets_read(toml, env)
     out = {}
     for name, source in table.items():
         if not str(source).startswith("env:"):
-            raise ValueError(f'[secrets] {name} = "env:VARIABLE": its value comes from this machine\'s environment')
+            raise ValueError(f'secrets: {name} = "env:VARIABLE": its value comes from this machine\'s environment')
         var = str(source)[len("env:"):]
         if var not in os.environ:
             raise ValueError(f"secret {name}: set {var}")
@@ -296,7 +324,10 @@ def _commit(folder):
     return head and (f"{head}-dirty" if git("status", "--porcelain") else head)
 
 
-class Pondra:
+class Pondra(Statements):
+    _in_transaction = False  # (inside `with con.transaction():`)
+    position = None  # where a subscription resumes (None: no mark yet)
+
     def __init__(self, url="http://127.0.0.1:8080", token=None, producer=None, timeout=300, headers=None, job=None, echo=True, user=None, password=None, ca=None, retry_secs=60):
         """`url`: a node, or several (a list, or separated by commas): any of a cluster's nodes
         answers, and a node that goes away or turns work away (stopping, or a leader cut off from
@@ -622,7 +653,7 @@ class Pondra:
     def _ask(self, folder, env, prune):
         """The body a plan or an apply takes (`apply::Ask`): the folder's files, its environment, git's commit and secrets."""
         files = _project_files(folder)
-        return {"files": files, "env": env, "commit": _commit(folder), "secrets": _secrets(files["pondra.toml"]), "prune": prune, "test": False, "plan": None}
+        return {"files": files, "env": env, "commit": _commit(folder), "secrets": _secrets(files["pondra.toml"], env), "prune": prune, "test": False, "plan": None}
 
     def _json_post(self, path, body, again=False):
         """A JSON body posted to the node, its answer as a dict."""
@@ -688,20 +719,40 @@ class Pondra:
         `format="table"` asks for. A name the lake doesn't have is looked for among this
         connection's temporary views and the Python names where the frame's SQL was written
         (DuckDB's rule)."""
+        out, _ = self._finding(frame, lambda f: self._post(f.sql, f._params, f._sent, format=format))
+        if format == "table":
+            return out.decode()
+        if out[:1] == b"[" or not _has_arrow():
+            return _json_rows(out)
+        import pyarrow as pa
+        return pa.ipc.open_stream(out).read_all() if out[:1] != b"{" else pa.table({})
+
+    def _settled(self, frame):
+        """`frame` for a statement that writes its rows, each Python name its SQL reads bound to what it is. Planned first
+        only where it may read one: a write tried and refused would end the caller's transaction."""
+        if not _names_python(frame, self._temp):
+            return frame
+        return self._finding(frame, lambda f: self._post(f._step(lambda r: f"SELECT * FROM {r} LIMIT 0").sql, f._params, f._sent))[1]
+
+    def _finding(self, frame, run):
+        """`run(frame)`, and the frame it ran as: each name the lake doesn't have bound to the Python one, then run again.
+        In a `transaction()` a savepoint takes the failed try back, which would end the transaction."""
+        kept = self._in_transaction and _names_python(frame, self._temp)
         for _ in range(32):
+            if kept:
+                self._run("SAVEPOINT pondra_names")
             try:
-                out = self._post(frame.sql, frame._params, frame._sent, format=format)
-                if format == "table":
-                    return out.decode()
-                if out[:1] == b"[" or not _has_arrow():
-                    return _json_rows(out)
-                import pyarrow as pa
-                return pa.ipc.open_stream(out).read_all() if out[:1] != b"{" else pa.table({})
+                out = run(frame), frame
+                if kept:
+                    self._run("RELEASE SAVEPOINT pondra_names")
+                return out
             except RuntimeError as e:
                 name = _missing(e)
                 value = name and self._lookup(name, frame._scopes)
                 if value is None:
                     raise
+                if kept:
+                    self._run("ROLLBACK TO SAVEPOINT pondra_names")
                 frame = _bound(frame, name, value)
         raise RuntimeError("too many names to look up")
 
@@ -861,7 +912,7 @@ class Pondra:
             self.producer = name
         return mine
 
-    def view(self, name, query, materialized=None, temporary=False, replace=None, **options):
+    def view(self, name, query, materialized=None, temporary=False, replace=None, if_not_exists=False, **options):
         """A view others read by name, as SQL's `CREATE VIEW` and a frame's `to_view` make one:
         `query` (SQL or a frame) runs over the tables as they are when the view is read.
         `materialized=True`: kept up to date instead (`CREATE MATERIALIZED VIEW`), filled from the
@@ -870,16 +921,16 @@ class Pondra:
         `options` as `CREATE MATERIALIZED VIEW … WITH (…)` takes them: `lateness="10 seconds"`,
         `idle="1 minute"`, `primary_key="id", scd=2, sequence_by="at"`,
         or `join="streams", time="ts", within_secs=600`. `temporary`: this connection's only.
-        The view, as a frame."""
+        `replace` and `if_not_exists` as `to_view` takes them. The view, as a frame."""
         if materialized is None and options:  # (up to 0.22, db.view made every view a materialized one)
             warnings.warn("db.view(…) with a materialized view's options: pass materialized=True (a view is a stored query unless asked)", DeprecationWarning, stacklevel=2)
             materialized = True
         frame = query if isinstance(query, Frame) else Frame(self, query)
-        return frame.to_view(name, temporary=temporary, materialized=bool(materialized), replace=replace, **options)
+        return frame.to_view(name, temporary=temporary, materialized=bool(materialized), replace=replace, if_not_exists=if_not_exists, **options)
 
     def write_table(self, name, data, mode="create"):
         """Rows into a table, as a frame's `write_table`: `data` is a frame, SQL, or pandas / Polars
-        / Arrow data (a list of dicts too); `mode` create, append or overwrite."""
+        / Arrow data (a list of dicts too); `mode` create, append, overwrite or upsert."""
         frame = data if isinstance(data, Frame) else Frame(self, data) if isinstance(data, str) else self.from_arrow(data)
         return frame.write_table(name, mode)
 
@@ -940,6 +991,7 @@ class Pondra:
         reading its own writes, rolled back if the block raises. Another commit that changed one of
         its rows first refuses it: `PondraError` with `sqlstate == "40001"`; run the block again."""
         self._run("BEGIN")
+        self._in_transaction = True
         try:
             yield self
         except BaseException as e:
@@ -949,6 +1001,8 @@ class Pondra:
                 except Exception:
                     pass  # (a ROLLBACK that fails doesn't hide the block's error)
             raise
+        finally:
+            self._in_transaction = False
         self._run("COMMIT")
 
     def save(self, target):
@@ -1242,7 +1296,8 @@ def connect(target=None, token=None, *, settings=None, **options):
     A lake's node runs in this process (`inprocess.py`): no server, no second process. Its SQL may read
     files on this machine, its Python procedures run with this Python (`python=False`: none), it
     listens on 127.0.0.1 at `port=` (any free one if none: the console's, and other programs'), and
-    `options` are its settings by name (`memory_gb=2` is PONDRA_MEMORY_GB). A process holds one such
+    `options` are its settings by name (`memory_gb=2` is PONDRA_MEMORY_GB), and `attach=` other lakes to
+    read as `sales.orders` (`"sales=/data/sales"`, or a list of them). A process holds one such
     node, and the same lake connected again is another connection to it. Another lake connected while
     it is open gets a node of its own beside this process, which stops with it; so does every lake
     where this install has no library. The node closes with `close()`, or when Python exits.
@@ -1367,9 +1422,10 @@ def _code(sql):
 
 
 def _is_query(sql):
-    """One statement that returns rows (so it can wait): SELECT, WITH, VALUES, SHOW, DESCRIBE…"""
+    """One statement that returns rows (so it can wait): SELECT, WITH, VALUES, SHOW, DESCRIBE… A `pondra.start('p')` runs
+    now: it starts something, once, and the node reads it only as a statement of its own."""
     text = _code(sql)
-    return ";" not in text and re.match(r"(?i)\(*\s*(select|with|values|from|table|show|describe|desc|explain)\b", text) is not None
+    return ";" not in text and not re.search(r"(?i)\bpondra\s*\.\s*start\s*\(", text) and re.match(r"(?i)\(*\s*(select|with|values|from|table|show|describe|desc|explain)\b", text) is not None
 
 
 class At:
@@ -1427,7 +1483,7 @@ def _changes(sql):
 def _missing(error):
     """The table a planning error says isn't there (its last part), if that's what it says."""
     m = re.search(r"table '([^']+)' not found", str(error))
-    return m and m.group(1).split(".")[-1]
+    return m and "transaction is aborted" not in str(error) and m.group(1).split(".")[-1]
 
 
 def _attach(name, value, views, sent, params):
@@ -1458,6 +1514,14 @@ def _arrow(data):
     if isinstance(data, (pa.Table, pa.RecordBatch)):
         return data
     return pa.Table.from_pandas(data, preserve_index=False)
+
+
+def _names_python(frame, temporary=()):
+    """Whether a frame's SQL may name data or a frame of the Python it was written in, or one of the connection's
+    `temporary` views: found only when it runs (`_finding`)."""
+    text = frame.sql if "spark_sql(" in frame.sql else _code(frame.sql)  # (PySpark's own SQL is a string in ours)
+    words = set(re.findall(r"\w+", text.lower()))
+    return not words.isdisjoint(temporary) or any(k.lower() in words and (isinstance(v, Frame) or _data(v)) for where in frame._scopes for d in where for k, v in list(d.items()))
 
 
 def _bound(frame, name, value):

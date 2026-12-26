@@ -204,3 +204,157 @@ SELECT * FROM fk ORDER BY "Id"
 1 1 a
 2 2 z
 3 1 c
+
+# Letters outside ASCII are as written in a name without quotes, as in Postgres (12-26: an INSERT naming such a column was refused).
+statement ok
+CREATE TABLE fo_tr (Ödeme INT, İsim TEXT, "Şehir" TEXT)
+
+query T
+SELECT column_name FROM information_schema.columns WHERE table_name = 'fo_tr' ORDER BY ordinal_position
+----
+Ödeme
+İsim
+Şehir
+
+statement ok
+INSERT INTO fo_tr (Ödeme, İsim, "Şehir") VALUES (5, 'a', 'b')
+
+query I
+SELECT Ödeme FROM fo_tr
+----
+5
+
+statement error 42703
+SELECT ödeme FROM fo_tr
+
+query I
+SELECT "Ödeme" FROM fo_tr
+----
+5
+
+statement error 42703
+SELECT "ödeme" FROM fo_tr
+
+query T
+SELECT İsim FROM fo_tr
+----
+a
+
+query T
+SELECT Şehir FROM fo_tr
+----
+b
+
+query T
+SELECT "Şehir" FROM fo_tr
+----
+b
+
+query I
+SELECT Q.Ödeme FROM (SELECT Ödeme FROM fo_tr) Q
+----
+5
+
+statement ok
+UPDATE fo_tr SET Ödeme = Ödeme + 1
+
+statement ok
+DELETE FROM fo_tr WHERE Ödeme = 6
+
+statement ok
+CREATE VIEW Görünüm AS SELECT Ödeme FROM fo_tr
+
+query T
+SELECT * FROM Görünüm
+----
+
+query T
+SELECT * FROM görünüm
+----
+
+statement ok
+CREATE TABLE ÜRÜN (a INT)
+
+query T
+SELECT * FROM ÜRÜN
+----
+
+# (a table of such a name with its rows in a file: its folder's letters are escaped in the store, and it was looked for with the letters)
+statement ok
+CREATE TABLE Çocuk (id INT PRIMARY KEY, yaş INT)
+
+statement ok
+INSERT INTO Çocuk SELECT g, g % 3 FROM range(3000) t(g)
+
+query II
+SELECT yaş, count(*) FROM Çocuk GROUP BY yaş ORDER BY yaş
+----
+0 1000
+1 1000
+2 1000
+
+statement ok
+DELETE FROM Çocuk WHERE id = 5
+
+statement ok
+UPDATE Çocuk SET yaş = 9 WHERE id = 6
+
+query III
+SELECT count(*), sum(id), max(yaş) FROM Çocuk WHERE yaş >= 0
+----
+2999 4498495 9
+
+statement ok
+CREATE MATERIALIZED VIEW Yaşlar AS SELECT yaş, count(*) AS n FROM Çocuk GROUP BY yaş
+
+query II
+SELECT * FROM Yaşlar ORDER BY yaş
+----
+0 999
+1 1000
+2 999
+9 1
+
+statement ok
+CREATE TABLE "日本" AS SELECT * FROM Çocuk
+
+query I
+SELECT sum(id) FROM "日本" WHERE yaş < 9
+----
+4498489
+
+# (a statement read by its words, and a sequence's name in a text)
+statement ok
+CREATE SEQUENCE Öd
+
+query I
+SELECT nextval('Öd')
+----
+1
+
+# A field after a bracket is read as it is written, as a path after a colon is: a struct's own keys and JSON's keep their capitals (DuckDB's answers). A STRUCT whose field differs in its letters' case alone has it too, as Postgres's `(addr).City`.
+query II
+SELECT ('{"Customer": {"Id": 5}, "customer": 6}'::json).Customer.Id, ('{"Customer": 5, "customer": 6}'::json).customer
+----
+5 6
+
+query IIII
+SELECT ({Key: 1}).Key, ({Key: 1}).key, ({Key: {Sub: 2}}).Key.Sub, ([{Key: 3}])[1].Key
+----
+1 1 2 3
+
+statement ok
+CREATE TABLE fo_t (id INT, doc JSON, addr STRUCT(City TEXT, "Zip" INT))
+
+statement ok
+INSERT INTO fo_t VALUES (1, '{"Name": "Ann", "name": "bob"}', {city: 'Paris', Zip: 75})
+
+query TTTTTIII
+SELECT (doc).Name::text, (doc).name::text, (doc)."Name"::text, (addr).City, (addr).city, (addr).Zip, (addr)."Zip", addr['zip'] FROM fo_t
+----
+"Ann" "bob" "Ann" Paris Paris 75 75 75
+
+query II
+SELECT (S).Key, (Q.S).Key FROM (SELECT {Key: 1} AS s) Q
+----
+1 1

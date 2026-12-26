@@ -43,7 +43,7 @@ pub(crate) async fn streams(df: DataFrame, files: impl ExactSizeIterator<Item = 
     let mut parts: HashMap<String, usize> = read.into_iter().enumerate().map(|(part, file)| (file, part)).collect();
     let mut order = Vec::with_capacity(files.len());
     for f in files {
-        let at = datafusion::datasource::listing::ListingTableUrl::parse(crate::ext_names::as_url(f))?;
+        let at = datafusion::datasource::listing::ListingTableUrl::parse(crate::scan::as_url(f))?;
         let Some(part) = parts.remove(at.prefix().as_ref()) else { return Ok(None) };
         order.push(part);
     }

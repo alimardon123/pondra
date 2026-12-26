@@ -92,8 +92,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    reads crm whoever reads it, one made in public reads public under `USE crm`. CTEs (past their own
    query, which reads the table of the name, as in Postgres; a recursive one throughout), temporary
    tables, tables sent along, files (`'x.csv'`), Postgres's catalog, and routines and types nothing
-   on the path has stay as written; with no path the text is untouched. `harness.py use`: "the
-   result cache isn't fooled…", "a view keeps its names…".
+   on the path has stay as written; with no path the text is untouched. It is so whatever words a
+   statement is in: one sqlparser reads, by its tree, a function's own text and a name in a string
+   (`nextval('s')`, `changes('t')`, `pondra.diff('a', 'b')`) with it; one it doesn't read, by its head
+   (`path::HEADS`, `path::LATE`): **a statement added to `core_statements.rs` that names an object
+   needs its head there**, or it makes it in `public` (tests/forms/search_path.slt). `harness.py use`:
+   "the result cache isn't fooled…", "a view keeps its names…".
 286. **A view's `current_schema()` is its reader's** (`path.rs`): `door` leaves `current_schema()`,
    `current_database()` and `current_catalog()` in a `CREATE VIEW`'s or `ALTER VIEW … AS`'s query (not a
    materialized or temporary view's: `Walk.view`), and `routines::expand_stored` puts in the reader's
@@ -125,7 +129,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    chain of ORs or UNIONs is held as a balanced tree, and a tree too deep to walk is refused (54001), since a walk of
    it overflows the stack and ends the process. So a text goes to a parser through `parsed.rs`, or `engine::statement_of`
    where DataFusion's own statement is wanted, never `sql_to_statement` or a `Parser` alone. `cargo test --lib parsed::`,
-   `cargo test -p pondra-base balanced::`, tests/forms/long_statements.slt
+   `cargo test -p pondra-base balanced::`, tests/forms/long_statements.slt. A look at the text before it is parsed is a
+   pattern made by `text::look`, never `Regex::new`: a process makes some forty as it answers its first statements, and
+   one of Unicode's word characters takes 0.3 ms to make, where `look`'s takes 0.03 and finds the same but for a name
+   that begins or ends in a letter past ASCII. Many calls' names are one list asked of the word before each `(`
+   (`text::calls_any`), not one pattern of them all
 470. **Another database's call written as Pondra's keeps its place inside an operator** (`friendly::expression`,
    `expander::grouped`). A call written as an expression (DATEADD as `(d) + n * INTERVAL '1 day'`,
    TIMESTAMP_TRUNC(ts, WEEK)) is put in parentheses where it isn't one term: sqlparser
