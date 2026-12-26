@@ -171,7 +171,8 @@ mod tests {
                 (format!("SELECT sum(x) FROM (SELECT unnest([a, a]) AS x FROM (SELECT a, max(b) AS b FROM ({N}) n GROUP BY a) g ORDER BY b OFFSET 13) q"), &["9"]),
             ] {
                 assert_eq!(rows(&ours, &sql).await, want, "{cores}: {sql}");
-                if rows(&theirs, &sql).await == want {
+                // (its own planner refuses the ORDER BY beside an unnest)
+                if theirs.sql(&sql).await.is_ok() && rows(&theirs, &sql).await == want {
                     right.push(sql);
                 }
             }
