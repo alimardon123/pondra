@@ -30,7 +30,7 @@ unsummed() { case "${PONDRA_VERSION:-}" in 0.[0-9].* | 0.[12][0-9].* | 0.3[0-3].
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 # The release's .tar.xz is a third smaller to download than its .tar.gz: taken where tar can unpack one (macOS's can, GNU's
-# with `xz` beside it) and the release has one (0.91.0 on), unless what to install or its hash was given
+# with `xz` beside it) and the release has one (0.90.0 on), unless what to install or its hash was given
 archive=${PONDRA_ARCHIVE:-$releases/$at/pondra-$p.tar.gz}
 if [ -z "${PONDRA_ARCHIVE:-}${PONDRA_SHA256:-}${PONDRA_SUMS:-}" ] && { [ "$(uname -s)" = Darwin ] || command -v xz > /dev/null; } && fetch "${archive%.gz}.xz" "$tmp/p.tar" 2> /dev/null; then
   archive=${archive%.gz}.xz
