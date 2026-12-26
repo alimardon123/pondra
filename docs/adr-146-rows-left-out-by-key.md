@@ -29,6 +29,4 @@ small one. A scan that is told the replaced rows as it is planned would need nei
 
 ## What it gives
 
-Four cores, 4 million rows held in memory (before; now):
-
-TABLE
+It was measured as part of the scan it became (ADR-147): with 1,000 of the rows replaced since, a sum over them takes 5.8 ms where the join took 19.3 (CPU 14 and 53).

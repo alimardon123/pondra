@@ -30,4 +30,13 @@ The keys of a newer generation are read from its files for each statement. For a
 
 ## What it gives
 
-TABLE
+Four cores, a table of 4 million rows with a whole number as its key, held in memory, ms (CPU ms), the median of 40:
+
+| | nothing replaced: before | now | 1,000 rows replaced since: before | now |
+|---|---|---|---|---|
+| `sum(x)` | 6.7 (16) | 3.2 (6) | 19.3 (53) | 5.8 (14) |
+| `sum(x) … GROUP BY g` (50 groups) | 14.0 (37) | 7.1 (21) | 25.8 (77) | 9.4 (27) |
+| `sum(x) WHERE x < 5000` | 5.6 (13) | 3.5 (6) | 8.4 (17) | 4.3 (9) |
+| one row by its key | 0.56 | 0.53 | 0.55 | 0.31 |
+
+TPC-H and TPC-DS at scale 1, whose tables have no key, are as they were: 0.99 of the time before.
