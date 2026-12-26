@@ -51,7 +51,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    lake's lock** (`txn::autocommit`, `locks::take`, `locks::close`, ADR-067 §7): it registers as
    appending to its table in the request that grants its locks, and every writer that changes rows
    under the lake's lock (`txn::commit_here`, `change::run`, `iceberg::record`, `branch::refresh`)
-   closes the table's gate first, waiting for the appends in flight. Its locks go once its append is
+   closes the table's gate first, waiting for the appends in flight (but for a COMMIT that holds each of its rows' locks: 657). Its locks go once its append is
    answered; an answer lost in transit, or a server error from the leader (`log::Refusal::lost`:
    only a 4xx is the leader's own refusal), keeps them to the lease, since the append may still
    land. A closer waits at most 5 s (`GATE_WAIT`) for the appends in flight, then refuses with

@@ -374,7 +374,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 561. **A keyed write's keys are looked up again when rows came in after they were** (`log::Looked`, `Src::keys`, `Ack::met`,
    `log::met`, `txn::insert_as`, `txn::Tried::Met`): an autocommitted INSERT, UPDATE or MERGE says the commit its keys were looked
    up as of; the leader refuses its rows, unwritten, when a row of the table came after that commit (one under a key lock meets only
-   the rows of an INSERT over `LOCK_MAX`, which takes none: a COMMIT and a change the leader carries out wait for it at the gate). So two writes of one new key are refused (23505) whichever comes first, and
+   the rows of an INSERT over `LOCK_MAX`, which takes none: a change the leader carries out waits for it at the gate, and a COMMIT too or is sent back for it, 657). So two writes of one new key are refused (23505) whichever comes first, and
    a big INSERT over `LOCK_MAX` that meets one is sent again, `alone` (`Looked::alone`):
    its leader looks the keys up again and lands the rows itself (`constraints::landed_alone`), under `Sequencer::alone`'s hold, which
    ordinary appends of the table wait for and a DDL's hold or a pause sends back. That takes no lake lock, which a tiering pass

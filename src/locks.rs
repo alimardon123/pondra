@@ -4,6 +4,7 @@
 //! An autocommitted write registers as appending to its table once its locks are its own (`take`'s
 //! `flight`), and a writer that changes rows under the lake's lock closes the table first (`close`,
 //! the gate): the appends in flight land before it reads the rows, and no new one enters until it commits.
+//! A COMMIT that holds the lock of each row it writes closes none (`holds`, ADR-179).
 //!
 //! The leader keeps them in memory, one table per lake, and nothing about them is written down: a
 //! leader that takes over starts with none. A commit still checks what it changed (`txn::commit_here`),

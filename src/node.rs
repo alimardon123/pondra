@@ -23509,6 +23509,39 @@ mod tests {
         .await
     }
 
+    /// An INSERT of more rows than locks are taken for, beside a COMMIT that closes no table (ADR-179) and inserts one of its keys: one
+    /// of the two is refused, whichever comes second, and the other's row stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commit_and_an_insert_past_the_locks_never_both_take_a_key() {
+        async {
+            let (app, marks) = lake_app().await;
+            let (app, node) = (&app, crate::auth::Principal::node());
+            run_sql(app, &node, "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)").await.unwrap();
+            for n in 0..8 {
+                let from = n * 20_000;
+                let wide = async { run_sql(app, &node, &format!("INSERT INTO t SELECT i, 0 FROM generate_series({from}, {}) g(i)", from + 10_000)).await.map(drop) };
+                let commit = async {
+                    tokio::time::sleep(std::time::Duration::from_millis(15 * n as u64)).await;
+                    for sql in ["BEGIN".to_string(), format!("INSERT INTO t VALUES ({}, 1)", from + 5), "COMMIT".to_string()] {
+                        if let Err(e) = in_session(app, "one", &sql).await {
+                            let _ = in_session(app, "one", "ROLLBACK").await;
+                            return Err(e);
+                        }
+                    }
+                    Ok(())
+                };
+                let (wide, commit) = tokio::join!(wide, commit);
+                assert!(wide.is_ok() != commit.is_ok(), "{n}: {wide:?}, {commit:?}");
+                let e = wide.as_ref().err().or(commit.as_ref().err()).map(crate::codes::of);
+                assert!(matches!(e, Some("23505" | "40001")), "{n}: {wide:?}, {commit:?}");
+                let has = run_sql(app, &node, &format!("SELECT count(*), max(v) FROM t WHERE id BETWEEN {from} AND {}", from + 10_000)).await.unwrap();
+                assert_eq!(has, if wide.is_ok() { "10001 0" } else { "1 1" }, "{n}");
+            }
+            marks.abort();
+        }
+        .await
+    }
+
     /// A point write and a wide change of a keyed table a view follows (`TableMeta::taken_back`), both waiting for the lake's lock,
     /// answer once they have it: the point write was one the wide change waited for (`locks::close`) while it held the lock the
     /// point write waited for, 5 s, and then a 40001.
