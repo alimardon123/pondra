@@ -62,7 +62,18 @@ A lock clause may stand before the LIMIT (`FOR UPDATE SKIP LOCKED LIMIT 1`), as 
 
 ## What it costs
 
-GIVES
+Jobs taken a second, each once, from a table of 50,000 waiting ones (4 cores, `pgbench -M extended`, five seconds each):
+
+| | 1 worker | 8 workers |
+|---|---|---|
+| Pondra, `WITH next AS (… LIMIT 1 FOR UPDATE SKIP LOCKED) UPDATE …` | 75 | 149 |
+| Pondra, that SELECT and an UPDATE by the key, in a transaction | 72 | 158 |
+| Postgres 16 with an index on the queue, the WITH | 4,035 | 19,198 |
+| Postgres 16 with an index on the queue, the transaction | 3,143 | 9,858 |
+
+Before the keys were written into the UPDATE, the WITH took 48 and 109. Most of what is left, 8 of a job's 11 ms, is finding the next row: a
+plan made each time, over a table with no index and 50,000 rows to sort. That is enough for a queue of background jobs, and not for one of
+thousands a second.
 
 Nothing for a statement that locks nothing. A statement that says `FOR UPDATE` or `FOR SHARE` in a part of it is parsed once more.
 
