@@ -196,3 +196,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    key's number on the tape stands for one text in a batch, so whoever remembers a key by it (`struct_array.rs`, `met`) forgets
    it with the tape. Values are left out only where a key without a column is (`with_keys`: not strict, objects only), and a text
    left out is still refused when it is no UTF-8. The crate's `rows_are_read_as_the_states_read_them` and those beside it.
+630. **Files loaded together are loaded as each would be alone** (ADR-159, `copy::Loading::together`, `write::load_together`, `file_parts.rs`): a COPY INTO's next small
+   files go in one INSERT only where they fill the same columns read as the same types, by each one's own sample, into a table a bulk INSERT writes files for and
+   does no more (`Loading::plain`). The plan must have one whole file to a part, with only columns worked out over it (`file_of_each`): a file's rows are its part's,
+   counted there. Its commit holds each file's job mark and record, or nothing. Any refusal sends them the one way there was, a file at a time, which says
+   which file, line and value it was, so a new refusal needs no words here; an answer lost is the statement's error. What a load does beside its rows, says by
+   its job, or asks of the rows of one load, belongs in `plain`'s list. A leader
+   from before never gets one (`/cluster/files/together`): it would keep the rows and lose the marks. `small_files_are_loaded_in_one_commit_as_one_by_one`.
