@@ -5,7 +5,7 @@
 use crate::buckets::{Store, PIECE};
 use anyhow::Context;
 use futures::stream::BoxStream;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
 use object_store::{GetResultPayload, ObjectStore, ObjectStoreExt, PutMode, PutOptions};
@@ -151,7 +151,7 @@ impl ObjectStore for Pieces {
     async fn get_opts(&self, at: &Path, opts: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
         let mut found = self.0.get_opts(at, opts).await?;
         if let GetResultPayload::File(file, _) = found.payload {
-            found.payload = GetResultPayload::Stream(pieces(file, found.range.clone()));
+            found.payload = GetResultPayload::Stream(pieces(file, found.range.clone(), PIECE).map_err(read_failed).boxed());
         }
         Ok(found)
     }
@@ -164,25 +164,30 @@ impl ObjectStore for Pieces {
     async fn rename_opts(&self, from: &Path, to: &Path, opts: object_store::RenameOptions) -> object_store::Result<()> { self.0.rename_opts(from, to, opts).await }
 }
 
-/// `range` of a spilled file, as a stream of pieces of at most `PIECE`, each read in one blocking call.
-/// The file stays open while it is read, as a file's own stream keeps it: deleted meanwhile, it still reads.
-fn pieces(file: std::fs::File, range: Range<u64>) -> BoxStream<'static, object_store::Result<bytes::Bytes>> {
+/// What one blocking call reads of a file on this machine that a query names (`buckets::streamed`).
+pub const STEP: u64 = 1 << 20;
+
+/// `range` of a file as a stream of pieces of at most `piece` bytes, each read in one blocking call: a file's own stream, as its
+/// store gives it, reads 8 KB a call, each handed to another thread, which took longer than what most readers do with the bytes.
+/// The file stays open while it is read: deleted or replaced meanwhile, it still reads as it was.
+pub fn pieces(file: std::fs::File, range: Range<u64>, piece: u64) -> impl futures::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static {
     futures::stream::try_unfold((file, range.start), move |(mut file, at)| async move {
         if at >= range.end {
             return Ok(None);
         }
-        let len = (range.end - at).min(PIECE) as usize;
+        let len = (range.end - at).min(piece);
         let read = tokio::task::spawn_blocking(move || {
             use std::io::{Read, Seek, SeekFrom};
-            let mut buf = vec![0; len];
+            let mut bytes = Vec::with_capacity(len as usize);
             file.seek(SeekFrom::Start(at))?;
-            file.read_exact(&mut buf)?;
-            Ok::<_, std::io::Error>((file, buf))
+            if (&mut file).take(len).read_to_end(&mut bytes)? as u64 != len {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the file became shorter while it was read"));
+            }
+            Ok((file, bytes))
         });
-        let (file, buf) = read.await.map_err(|e| read_failed(std::io::Error::other(e)))?.map_err(read_failed)?;
-        Ok(Some((bytes::Bytes::from(buf), (file, at + len as u64))))
+        let (file, bytes) = read.await.map_err(std::io::Error::other)??;
+        Ok(Some((bytes::Bytes::from(bytes), (file, at + len))))
     })
-    .boxed()
 }
 
 /// A spilled file's read that failed.
@@ -220,5 +225,28 @@ mod tests {
         for name in ["lake", "12:30", "backup-2026-12-24T12:30", "run:1", "a b.c:80", "localhost:", "localhost:99999", ":8080"] {
             assert!(!address(name), "{name}");
         }
+    }
+
+    /// Any range of a file, in pieces of the size asked, whole after the file is deleted; one that became shorter is an error, never fewer bytes.
+    #[tokio::test]
+    async fn a_file_is_streamed_in_pieces() {
+        let at = std::env::temp_dir().join(format!("pondra-pieces-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&at, &bytes).unwrap();
+        let open = || std::fs::File::open(&at).unwrap();
+        for (range, piece, sizes) in [(0..1000, 400, vec![400, 400, 200]), (100..900, 400, vec![400, 400]), (7..8, 400, vec![1]), (5..5, 400, vec![]), (0..1000, 1000, vec![1000])] {
+            let got: Vec<bytes::Bytes> = pieces(open(), range.clone(), piece).try_collect().await.unwrap();
+            assert_eq!(got.iter().map(|b| b.len()).collect::<Vec<_>>(), sizes, "{range:?}");
+            assert_eq!(got.concat(), bytes[range.start as usize..range.end as usize], "{range:?}");
+        }
+        let whole = pieces(open(), 0..1000, 400);
+        std::fs::remove_file(&at).unwrap(); // (still open: it reads as it was)
+        assert_eq!(whole.try_collect::<Vec<_>>().await.unwrap().concat(), bytes);
+        std::fs::write(&at, &bytes).unwrap();
+        let mut short = Box::pin(pieces(open(), 0..1000, 400));
+        assert_eq!(short.next().await.unwrap().unwrap().len(), 400);
+        std::fs::OpenOptions::new().write(true).open(&at).unwrap().set_len(600).unwrap();
+        assert_eq!(short.next().await.unwrap().unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        std::fs::remove_file(&at).unwrap();
     }
 }

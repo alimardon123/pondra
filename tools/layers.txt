@@ -54,6 +54,7 @@ fetch base
 words base
 walk base
 spawns base
+store_says base
 store_wire base
 
 # platform
@@ -92,6 +93,7 @@ records catalog
 replica catalog
 scan catalog
 narrow catalog
+lanes catalog
 packed_rows catalog
 sketch catalog
 store catalog
@@ -178,6 +180,8 @@ radix engine
 duck_scalars engine
 duck_text engine
 eager engine
+another_value engine
+pivoted engine
 page_first engine
 from_last engine
 engine engine
@@ -185,6 +189,7 @@ expander engine
 explain engine
 explain_view engine
 ext engine
+own_keys engine
 ext_names engine
 file_shape engine
 file_numbers engine
@@ -205,8 +210,10 @@ measure_query engine
 measure_views engine
 finish engine
 few_groups engine
+places engine
 sets_once engine
 nans engine
+few engine
 fresh engine
 friendly engine
 front engine
@@ -247,6 +254,7 @@ keys_below engine
 kept_keys engine
 keys_first engine
 best_pages engine
+word_lists engine
 same_names engine
 kept engine
 kept_order engine
