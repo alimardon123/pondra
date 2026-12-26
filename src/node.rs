@@ -11534,6 +11534,20 @@ mod tests {
                 let read = crate::query::table_view(&app.lake, &ctx, "k", &found, false, None, &node.scope).await;
                 assert_eq!(read.err().map(|e| crate::codes::of(&e)), Some("40001"), "{create}, in files {filed}: refused");
                 assert_eq!(run_sql(&app, &node, "SELECT sum(v) AS v FROM k").await.unwrap(), "500", "the new one's rows");
+                // (a door's read of it finds it again, three times at most: `query::again`, which `statement::key_row` goes through too)
+                let goes = std::cell::Cell::new(0);
+                let nth = |n: usize| {
+                    goes.set(goes.get() + 1);
+                    let (now, found) = (goes.get() >= n, &found);
+                    let (app, ctx, node) = (&app, &ctx, &node);
+                    async move {
+                        let meta = if now { app.lake.cat.meta(&crate::store::table_key("k")).await?.expect("its entry") } else { found.clone() };
+                        crate::query::table_view(&app.lake, ctx, "k", &meta, false, None, &node.scope).await.map(|_| ())
+                    }
+                };
+                crate::query::again(|| nth(3)).await.expect("the third go finds the new one");
+                goes.set(0);
+                assert_eq!(crate::query::again(|| nth(4)).await.err().map(|e| crate::codes::of(&e)), Some("40001"), "no fourth go");
                 run_sql(&app, &node, "DROP TABLE k").await.unwrap();
             }
             marks.abort();

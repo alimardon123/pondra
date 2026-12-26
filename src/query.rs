@@ -2984,15 +2984,20 @@ pub(crate) fn with_reads<T>(reads: Option<Arc<std::sync::Mutex<Reads>>>, work: i
 /// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
 #[allow(clippy::too_many_arguments)]
 fn session_reading<'a>(lake: &'a Lake, sql: &'a str, parse: Option<&'a std::sync::OnceLock<crate::context::Parsed>>, except: &'a str, upto: Option<u64>, held: Option<u64>, scan: bool, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<SessionContext>> {
-    Box::pin(async move {
-        for _ in 0..2 {
-            match session_reading_body(lake, sql, parse, except, upto, held, scan, scope).await {
-                Err(e) if held.is_none() && crate::codes::of(&e) == "40001" => {}
-                planned => return planned,
-            }
+    let read = move || session_reading_body(lake, sql, parse, except, upto, held, scan, scope);
+    Box::pin(async move { if held.is_some() { read().await } else { again(read).await } })
+}
+
+/// `read`, planned anew, thrice at most in all, where a table of it was replaced, dropped or renamed as it was planned (40001, `stands`):
+/// nothing was read of it yet.
+pub(crate) async fn again<T, F: std::future::Future<Output = Result<T>>>(read: impl Fn() -> F) -> Result<T> {
+    for _ in 0..2 {
+        match read().await {
+            Err(e) if crate::codes::of(&e) == "40001" => {}
+            done => return done,
         }
-        session_reading_body(lake, sql, parse, except, upto, held, scan, scope).await
-    })
+    }
+    read().await
 }
 
 /// `session_reading`'s body, as its box polls it.
