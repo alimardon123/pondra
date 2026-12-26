@@ -3,7 +3,9 @@
 //! child is clean: its NULLs come from the definition levels). DataFusion's `get_field` and its struct `unnest` read
 //! the child as it is, so `s['lat']` and `s.lat` gave 51.5074 or 0.0 where `s` was NULL, and an Unnest's batch failed
 //! on a NULL in a required field. Foreign Parquet and Iceberg files have such structs; Pondra's own tables make every
-//! field NULL-able, and so do the structs Pondra builds (CASE, LEFT JOIN, named_struct), which carry NULL children.
+//! field NULL-able, and so do the structs Pondra builds (LEFT JOIN, named_struct), which carry NULL children. A CASE and a
+//! NULLIF make a struct NULL and leave its fields as they were: `(CASE WHEN id > 2 THEN s END).a` gave the `a` of the
+//! rows it leaves out (12-26). Their struct's NULLs are pushed where they are made (`made`), whoever reads it.
 //!
 //! `pondra_base::nested::nulls_pushed` pushes each struct's NULLs into its fields, at every depth, and keeps the type as it was. The
 //! analyzer rule `StructNulls` calls it where a value can hide there: under a `get_field` that reads a field of a
@@ -128,8 +130,34 @@ fn fix(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         Expr::TryCast(c) if struct_type(c.field.data_type()) && wanted(&c.expr, schema) => {
             Transformed::yes(Expr::TryCast(TryCast::new_from_field(Box::new(call(*c.expr)), c.field)))
         }
+        // (a second run finds the call it made: one is enough)
+        Expr::ScalarFunction(mut f) if f.func.name() == "pondra_nulls_pushed" && f.args.first().is_some_and(|a| matches!(a, Expr::ScalarFunction(g) if g.func.name() == "pondra_nulls_pushed")) => Transformed::yes(f.args.remove(0)),
+        e if made(&e).is_some_and(|v| typed(v, schema).is_some_and(|(t, _)| struct_type(&t))) => Transformed::yes(call(e)),
         e => Transformed::no(e),
     })
+}
+
+/// A value of `e`'s type, where `e` may make it NULL and leave what it held: a CASE one of whose answers is a NULL, said or left
+/// out (its answers have one type by now), and NULLIF.
+fn made(e: &Expr) -> Option<&Expr> {
+    match e {
+        Expr::Case(c) => {
+            let mut answers = c.when_then_expr.iter().map(|(_, then)| then.as_ref()).chain(c.else_expr.as_deref());
+            let none = c.else_expr.is_none() || answers.clone().any(nothing);
+            none.then(|| answers.find(|a| !nothing(a))).flatten()
+        }
+        Expr::ScalarFunction(f) if f.func.name() == "nullif" => f.args.first(),
+        _ => None,
+    }
+}
+
+/// A NULL, of a type or of none.
+fn nothing(e: &Expr) -> bool {
+    match e {
+        Expr::Literal(v, _) => v.is_null(),
+        Expr::Cast(c) => nothing(&c.expr),
+        _ => false,
+    }
 }
 
 /// `e`'s own expressions, each fixed (`fix`), its names kept.
@@ -210,7 +238,7 @@ impl Looks for StructNulls {
             Expr::ScalarFunction(f) => f.func.name() == "get_field",
             Expr::Cast(c) => struct_type(c.field.data_type()),
             Expr::TryCast(c) => struct_type(c.field.data_type()),
-            _ => false,
+            e => made(e).is_some(),
         }
     }
 
