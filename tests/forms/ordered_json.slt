@@ -1,0 +1,137 @@
+# The rows an aggregate is written from, in the order it says or its subquery does (12-26: the values of the order's column were
+# written, in no order; collect_list failed)
+statement ok
+CREATE TABLE scores (name TEXT, points INT, team TEXT, doc JSONB)
+
+statement ok
+INSERT INTO scores VALUES ('ann', 30, 'x', '{"a": 1}'), ('bob', 50, 'y', NULL), ('cy', 40, 'x', '[2]'), ('di', NULL, 'y', '"s"')
+
+query T
+SELECT json_group_array(name ORDER BY points DESC NULLS LAST) FROM scores
+----
+["bob","cy","ann","di"]
+
+query T
+SELECT json_group_array(name) FROM (SELECT name FROM scores ORDER BY points DESC NULLS LAST) s
+----
+["bob","cy","ann","di"]
+
+query T
+SELECT json_group_object(name, points ORDER BY points NULLS FIRST) FROM scores
+----
+{"di":null,"ann":30,"cy":40,"bob":50}
+
+query T
+SELECT json_group_object(name, doc) FROM (SELECT * FROM scores ORDER BY points NULLS FIRST) s
+----
+{"di":"s","ann":{"a":1},"cy":[2],"bob":null}
+
+query TTTI
+SELECT team, json_group_array(name ORDER BY points NULLS LAST), json_group_array(doc ORDER BY points DESC NULLS LAST), count(*) FROM scores GROUP BY team ORDER BY team
+----
+x ["ann","cy"] [[2],{"a":1}] 2
+y ["bob","di"] [null,"s"] 2
+
+query TTI
+SELECT team, json_group_array(name) FILTER (WHERE points > 30), max(points) FROM (SELECT * FROM scores ORDER BY points DESC) s GROUP BY team ORDER BY team
+----
+x ["cy"] 40
+y ["bob"] 50
+
+query TTT
+SELECT json_group_array(name ORDER BY points, name) AS up, json_group_array(name ORDER BY points DESC, name) AS down, string_agg(name, ',' ORDER BY name DESC) AS names FROM scores WHERE points > 0
+----
+["ann","cy","bob"] ["bob","cy","ann"] cy,bob,ann
+
+query T
+SELECT json_group_array(points ORDER BY name) FROM scores WHERE points > 90
+----
+NULL
+
+query T
+SELECT collect_list(name)::text FROM (SELECT name FROM scores ORDER BY points DESC NULLS LAST) s
+----
+[bob, cy, ann, di]
+
+query TT
+SELECT team, collect_list(points)::text FROM (SELECT * FROM scores ORDER BY points DESC) s GROUP BY team ORDER BY team
+----
+x [40, 30]
+y [50]
+
+statement ok
+CREATE VIEW ranked AS SELECT team, json_group_array(name ORDER BY points NULLS FIRST) AS names FROM scores GROUP BY team
+
+query TT
+SELECT * FROM ranked ORDER BY team
+----
+x ["ann","cy"]
+y ["di","bob"]
+
+# a quantile is of its first argument's values (DuckDB): of an ORDER BY only the direction counts
+statement ok
+CREATE TABLE q AS SELECT * FROM (VALUES (1, 30, 'a'), (2, 20, 'b'), (9, 10, 'c')) v(d, z, s)
+
+query III
+SELECT quantile_disc(d, 0.1 ORDER BY z), quantile_disc(d, 0.1 ORDER BY z DESC), quantile_disc(d, 0.1 ORDER BY z DESC, s) FROM q
+----
+1 9 1
+
+query IIT
+SELECT quantile_cont(d, 0.5 ORDER BY z)::int, quantile(d, 0.9 ORDER BY s DESC), quantile_disc(d, [0.1, 0.9] ORDER BY s DESC)::text FROM q
+----
+2 1 [9, 1]
+
+query I
+SELECT percentile_disc(0.1) WITHIN GROUP (ORDER BY z DESC) FROM q
+----
+30
+
+# JSON makers and a JSONB or a UUID beside a text, in a statement that holds another, and in a MERGE
+statement ok
+PREPARE names AS SELECT json_agg(name ORDER BY name)::text FROM scores WHERE points > $1
+
+query T
+EXECUTE names(35)
+----
+["bob", "cy"]
+
+statement ok
+CREATE TABLE people (id UUID PRIMARY KEY, name TEXT, doc JSONB)
+
+statement ok
+INSERT INTO people VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'ann', '{"k": 1, "l": 2}')
+
+statement ok
+MERGE INTO people USING (SELECT 1 AS one) o ON people.id = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' WHEN MATCHED THEN UPDATE SET name = 'met' WHEN NOT MATCHED THEN INSERT (id, name) VALUES ('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', 'new')
+
+query TT
+SELECT id, name FROM people ORDER BY name
+----
+a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 met
+
+statement ok
+MERGE INTO people USING (SELECT 1 AS one) o ON true WHEN MATCHED AND people.doc = '{"l":2, "k":1}' THEN UPDATE SET name = 'x'
+
+query T
+SELECT name FROM people
+----
+x
+
+statement ok
+MERGE INTO people USING (SELECT team, json_agg(name ORDER BY name) AS names FROM scores GROUP BY team) t ON people.name = t.team WHEN NOT MATCHED THEN INSERT (id, name, doc) VALUES ('B0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A12', t.team, t.names)
+
+query TTT
+SELECT id, name, doc::text FROM people ORDER BY name
+----
+a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 x {"k": 1, "l": 2}
+b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12 y ["bob", "di"]
+
+statement ok
+MERGE INTO people USING scores s ON people.name = s.team AND s.name IN ('ann', 'bob') WHEN MATCHED THEN UPDATE SET doc = json_build_object('row', s.doc, 'was', people.doc)
+
+query TT
+SELECT name, doc::text FROM people ORDER BY name
+----
+x {"row": {"a": 1}, "was": {"k": 1, "l": 2}}
+y {"row": null, "was": ["bob", "di"]}

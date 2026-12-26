@@ -299,7 +299,8 @@ jobs:
           if has "^((base|platform|catalog)/)?Cargo\.toml$|^(src|base/src|platform/src|catalog/src)/lib\.rs$|^tools/smoke\.py$|$self"; then lean=true; fi
           if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$FULL" != true ] && [ "$GITHUB_BASE_REF" = main ] && ! has '^\.github/workflows/' && [ "$(version "$since")" = "$(version HEAD)" ]; then
             if ! has "^tools/smoke\.py$|$self"; then lean=false; fi
-            if ! has "^tests/(node_|common/)|$self"; then host=false; fi
+            # (what those tests are written against too: #2143 changed src/library.rs's `ask`, passed its own run, and stopped a train)
+            if ! has "^tests/(node_|common/)|^src/(library|answer)\.rs$|$self"; then host=false; fi
           fi
           upgrade=false; resilience=false; sharing=false; sso=false
           # (and the upgrade checks on a release's run too: two pull requests that passed apart are checked together
@@ -440,9 +441,8 @@ jobs:
       actions: read # (main's module as CI last measured it: tools/web_wasm_line.py reads the runs' wasm-bytes)
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: ./.github/actions/rust
         with:
-          toolchain: stable
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
@@ -513,9 +513,8 @@ jobs:
     continue-on-error: ${{ needs.plan.outputs.event != 'pull_request' }}
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: ./.github/actions/rust
         with:
-          toolchain: stable
           targets: x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, x86_64-apple-darwin, aarch64-apple-darwin
           components: llvm-tools # (llvm-profdata, which merges the counts)
       - uses: actions/setup-python@v6
@@ -553,9 +552,8 @@ jobs:
       BIN: ${{ needs.plan.outputs.profile == 'release' && 'target/release/pondra' || format('target/{0}/dist/pondra{1}', matrix.target, matrix.exe) }}
     steps: &build # (every platform's, `build` below too)
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: ./.github/actions/rust
         with:
-          toolchain: stable
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
@@ -764,7 +762,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.others) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 180
+    timeout-minutes: 180 # (a Mac's job takes about 1 h 45, and Windows' fat link alone some 100 min)
     defaults:
       run:
         shell: bash # (Git Bash on Windows)
@@ -791,9 +789,7 @@ jobs:
       actions: read # (tools/size_line.py reads the cars' size-linux-x64-release)
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/rust
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: unit # (the release profile's dependencies, which a pull request's linux-x64 reads too)
@@ -845,9 +841,7 @@ jobs:
       PONDRA_RUSTC_FLAGS: -Zthreads=4 -Ccodegen-units=256 -Clto=off # (built to be run here, not to be measured or shipped: tools/rustc_cache.sh)
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/rust
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: unit
@@ -879,9 +873,7 @@ jobs:
       PONDRA_RUSTC_FLAGS: -Zthreads=4 -Ccodegen-units=256 -Clto=off # (built to be run here, not to be measured or shipped: tools/rustc_cache.sh)
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/rust
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: unit
@@ -928,9 +920,7 @@ jobs:
       PONDRA_RUSTC_FLAGS: -Zthreads=4${{ needs.plan.outputs.event != 'push' && ' -Ccodegen-units=256 -Clto=off' || '' }}
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/rust
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: unit # (the release profile's dependencies, main's: the host's job saves them)

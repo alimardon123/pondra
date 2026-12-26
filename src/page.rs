@@ -8,7 +8,7 @@
 pub use crate::ext::blob_with; // (a page gives its store of its blob URLs: its own files; of a web origin, its `Net`'s: `net::Net::web`)
 use crate::request_body;
 use anyhow::Context;
-use futures::TryStreamExt;
+use futures::{Stream, StreamExt, TryStreamExt};
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::arrow::ipc::{reader::FileReader, writer::StreamWriter};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -19,7 +19,7 @@ use datafusion::sql::sqlparser::ast::{ColumnOption, CreateTable, Ident, Insert, 
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 mod counters; // (a kept table's identity counter, as its note has it: `Counter`, which an import restarts a sequence at)
 
@@ -196,6 +196,7 @@ pub struct Page {
     unread: Vec<(String, String)>, // (the kept files `import_kept` couldn't read, each as its path and the words of why)
     joined: Option<Join>, // (the node this page follows, as `Options::joined` gave it: its member is a follower, and its writes go there)
     say: Option<fn(&str)>, // (where its member says its lines, as `Options::say` gave it)
+    lines: Mutex<Vec<std::sync::Weak<Mutex<Option<Pieces>>>>>, // (the lines it gave, held by who reads them: `close` and `ending` end the ones still open)
 }
 
 /// What a request answers, as ADR-061's contract says: a status, its headers (the node's names, in lower case) and its
@@ -222,6 +223,46 @@ impl Answer {
     fn with(mut self, name: &'static str, value: String) -> Answer {
         self.headers.push((name, value));
         self
+    }
+}
+
+/// What a page answers a request with: an answer that is there whole, or lines that go on as the lake changes (`/watch`, `/live`)
+/// until the caller drops them or the page closes.
+pub enum Opened {
+    Whole(Answer),
+    Lines(Lines),
+}
+
+/// The bytes of lines that go on, in pieces (a piece may end inside a line).
+type Pieces = futures::stream::BoxStream<'static, std::io::Result<bytes::Bytes>>;
+
+/// Lines that go on, as a stream of their bytes. Its page can end it too, whether or not anyone reads it (`Page::close`): the lake it
+/// holds goes with it. A read after its end gets the end, no error.
+#[derive(Clone)]
+pub struct Lines(Arc<Mutex<Option<Pieces>>>);
+
+/// What `Lines` are, and their status is 200: the content type a caller of `open` answers them with.
+pub const LINES: &str = "application/x-ndjson";
+
+impl Lines {
+    /// Ends the lines: what is inside is dropped, and a read after it gets the end. A read that waits is woken first by its node's
+    /// door closing (`Page::close`, `drain::shut_door`), or by the reader's own abort.
+    pub fn end(&self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+    }
+}
+
+impl Stream for Lines {
+    type Item = std::io::Result<bytes::Bytes>;
+
+    fn poll_next(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll::Ready;
+        let mut open = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let polled = open.as_mut().map_or(Ready(None), |pieces| pieces.as_mut().poll_next(cx));
+        if matches!(polled, Ready(None | Some(Err(_)))) {
+            *open = None; // (its first error is its last item)
+        }
+        polled
     }
 }
 
@@ -357,19 +398,88 @@ fn param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-/// The routes a claimed page answers in its member (`request`): `/sql`, `/objects`, and `/files/…` by the four methods.
-fn lake_route(method: &str, route: &str) -> bool {
-    match (method, route) {
-        ("POST", "/sql") | ("GET", "/objects") => true,
-        ("PUT" | "GET" | "DELETE" | "POST", _) => route.starts_with(FILES),
-        _ => false,
+/// The routes a page answers (`Page::open`): the lake's (`/sql`, `/objects`, `/files/…`), `/append/{t}` and `/lookup/{t}/{key}`, and the two
+/// that answer lines, `/watch/{t}` and `/live`. A path's parts are as written, percent-encoded (`decoded`).
+enum Route<'a> {
+    Sql,
+    Objects,
+    Files(&'a str),
+    Append(&'a str),
+    Lookup(&'a str, &'a str),
+    Watch(&'a str),
+    Live,
+}
+
+/// The route a request is for, by its method and its path without its query, or None for a route a page doesn't have. A part is one
+/// segment of the path: a key holds a `/` only as `%2F` (as axum's route takes it), and an empty or an extra part is no route.
+fn route_of<'a>(method: &str, route: &'a str) -> Option<Route<'a>> {
+    let parts: Vec<&str> = route.split('/').collect(); // (a route starts with `/`, so its first part is empty)
+    match (method, parts.as_slice()) {
+        ("POST", ["", "sql"]) => Some(Route::Sql),
+        ("GET", ["", "objects"]) => Some(Route::Objects),
+        ("POST", ["", "append", t]) if !t.is_empty() => Some(Route::Append(*t)),
+        ("GET", ["", "lookup", t, key]) if !t.is_empty() && !key.is_empty() => Some(Route::Lookup(*t, *key)),
+        ("GET", ["", "watch", t]) if !t.is_empty() => Some(Route::Watch(*t)),
+        ("GET" | "POST", ["", "live"]) => Some(Route::Live),
+        ("PUT" | "GET" | "DELETE" | "POST", _) if route.starts_with(FILES) => Some(Route::Files(&route[FILES.len()..])),
+        _ => None,
     }
+}
+
+/// A path's part as axum's `Path` decodes it: percent-decoded as UTF-8 (`a%20b` is `a b`). A part that isn't UTF-8 is Err, with the words
+/// the door answers it with, which name the route's parameter `param`.
+fn decoded(written: &str, param: &str) -> Result<String, String> {
+    percent_encoding::percent_decode_str(written).decode_utf8().map(|part| part.into_owned()).map_err(|_| format!("Invalid UTF-8 in `{param}`"))
 }
 
 /// A `/files/…` route's name as written, percent-decoded as UTF-8, as the HTTP door's `Path` decodes it: `a%20b.csv` is `a b.csv`.
 /// A name that doesn't decode to UTF-8 is Err, with the words the door answers it with.
 fn file_name(written: &str) -> Result<String, String> {
-    percent_encoding::percent_decode_str(written).decode_utf8().map(|name| name.into_owned()).map_err(|_| "Invalid UTF-8 in `path`".to_string())
+    decoded(written, "path")
+}
+
+/// A query string as a map of its names and values (decoded), as the HTTP door's `Query` reads it.
+fn query_map(query: &str) -> std::collections::HashMap<String, String> {
+    url::form_urlencoded::parse(query.as_bytes()).into_owned().collect()
+}
+
+/// The number a query names, parsed as `T`: None when it isn't there, or the words of the 400 a number that doesn't parse is answered with.
+fn number<T: std::str::FromStr>(q: &HashMap<String, String>, name: &str) -> Result<Option<T>, String>
+where T::Err: std::fmt::Display {
+    q.get(name).map(|v| v.parse::<T>().map_err(|e| format!("Failed to deserialize query string: {e}"))).transpose()
+}
+
+/// A flag a query names (`?marks=true`): `true` or `false`, and false when it isn't there. Any other value is the 400 serde gives it.
+fn flag(q: &HashMap<String, String>, name: &str) -> Result<bool, String> {
+    match q.get(name).map(String::as_str) {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(_) => Err("Failed to deserialize query string: provided string was not `true` or `false`".to_string()),
+    }
+}
+
+/// `value` as JSON, the answer of a route that answers with a value (`/append`, `/objects`, a `/sql` value).
+fn json_answer(value: &impl serde::Serialize) -> Answer {
+    match serde_json::to_vec(value) {
+        Ok(b) => Answer::ok(JSON, b),
+        Err(e) => failed(e.into()),
+    }
+}
+
+/// `f` run as a request's work under the page's node (`panics::work`): what it answered, or the words of its panic or its stop. Every
+/// route's work goes through here boxed, its answer handed over beside it, so the page's module holds the code around a request once.
+async fn worked<T: Send + 'static>(node: &crate::node_state::NodeState, f: impl Future<Output = T> + Send + 'static) -> Result<T, String> {
+    let (said, mut heard) = tokio::sync::oneshot::channel();
+    let f = async move {
+        let _ = said.send(f.await); // (heard below, or its request was dropped)
+    };
+    crate::panics::work(node, true, Box::pin(f) as futures::future::BoxFuture<'static, ()>).await?;
+    heard.try_recv().map_err(|_| "the request's work ended with no answer".to_string())
+}
+
+/// What a request's work answered (`worked`), its panic or its stop as an error too.
+fn answered<T>(run: Result<anyhow::Result<T>, String>) -> anyhow::Result<T> {
+    run.unwrap_or_else(|words| Err(anyhow::anyhow!(words)))
 }
 
 impl Page {
@@ -389,7 +499,7 @@ impl Page {
         }
         crate::node::claim_page()?;
         let watch = Watch::of(crate::machine::process());
-        Ok(Page { holds_claim: true, member: Default::default(), store: options.store.clone(), node: options.node.clone(), watch, unread: vec![], joined: options.joined.clone(), say: options.say })
+        Ok(Page { holds_claim: true, member: Default::default(), store: options.store.clone(), node: options.node.clone(), watch, unread: vec![], joined: options.joined.clone(), say: options.say, lines: Default::default() })
     }
 
     /// `claim`, with the member opened now (`open_now`), so an open's error is this call's. A folder kept by 0.35/0.36 in
@@ -438,6 +548,7 @@ impl Page {
     /// (`node::Paged::close`), and then gives the module's page back. A page closed twice, or opened another way, does nothing
     /// the second time.
     pub async fn close(&mut self) {
+        self.end_lines();
         if let Some(paged) = self.member.take() {
             paged.close().await;
         }
@@ -450,6 +561,7 @@ impl Page {
     /// caller to run (None when no member opened). The next claim can be made while that close runs, and the next member's open
     /// waits for it (`node::open_page`).
     pub fn ending(&mut self) -> Option<impl Future<Output = ()> + 'static> {
+        self.end_lines();
         if std::mem::take(&mut self.holds_claim) {
             crate::node::unclaim_page();
         }
@@ -464,38 +576,172 @@ impl Page {
     }
 
     /// `close`, for a build with no core's lake: nothing was opened, so nothing ends.
-    /// One request, as a node answers it (ADR-061): `method` and `path` (its query for `format=`, and nothing else
-    /// here), the request's `headers` (any case of name) and `body`. Every failure is an answer too, with its SQLSTATE. The
-    /// routes are the lake's, on the page's member (which opens at this request, and whose error is the answer): `/sql`,
-    /// `/objects` and `/files/…`. Any other route is 404, as the node's router answers it.
+    /// One request, as a node answers it (ADR-061), with a whole answer: `open`, for the routes that answer whole. A route that answers
+    /// lines (`/watch`, `/live`) is 0A000 here: read those with `open`.
     pub async fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: bytes::Bytes) -> Answer {
+        match self.open(method, path, headers, body).await {
+            Opened::Whole(answer) => answer,
+            Opened::Lines(_) => failed(crate::codes::coded("0A000", format!("{method} {} answers with lines that never end: read them with `open`", path.split('?').next().unwrap_or(path)))),
+        }
+    }
+
+    /// One request, as a node answers it (ADR-061): `method` and `path` (its query for `format=`, and the rest of the route's
+    /// parts), the request's `headers` (any case of name) and `body`. Every failure is an answer too, with its SQLSTATE. The
+    /// routes are the lake's, on the page's member (which opens at this request, and whose error is the answer): `/sql`, `/objects`,
+    /// `/files/…`, `/append/{t}`, `/lookup/{t}/{key}`, and the two that answer lines, `/watch/{t}` and `/live`. Any other route is
+    /// 404, as the node's router answers it. Of these only `/sql` asks the page's node (`Options::node`).
+    pub async fn open(&self, method: &str, path: &str, headers: &[(String, String)], body: bytes::Bytes) -> Opened {
         let (route, query) = path.split_once('?').unwrap_or((path, ""));
         if (method, route) == ("GET", "/ready") {
-            return Answer::ok(TEXT, "ready");
+            return Opened::Whole(Answer::ok(TEXT, "ready"));
         }
-        if !lake_route(method, route) {
-            let mut answer = failed(crate::codes::coded("0A000", format!("a page has no route {method} {route}: call GET /ready, /objects or /files/…, the routes a page has")));
+        let Some(found) = route_of(method, route) else {
+            let mut answer = failed(crate::codes::coded("0A000", format!("a page has no route {method} {route}: call GET /ready, GET /objects, POST /sql, PUT, GET, DELETE or POST /files/…, POST /append/{{t}}, GET /lookup/{{t}}/{{key}}, GET /watch/{{t}} or GET and POST /live, the routes a page has")));
             answer.status = 404;
-            return answer;
-        }
+            return Opened::Whole(answer);
+        };
         // (a joined page whose sign-in ended no longer follows its node's lake: its answers would be the lake's, and stale)
         if self.joined.is_some() && self.member.get().is_some_and(crate::node::Paged::ended) {
-            return failed(crate::codes::coded("28000", "this page's sign-in at its node ended: join again"));
+            return Opened::Whole(failed(crate::codes::coded("28000", "this page's sign-in at its node ended: join again")));
+        }
+        // (a joined page's lake is its node's: a write goes through the node, so it is refused before the member opens)
+        if let (Route::Append(_), Some(_)) = (&found, &self.joined) {
+            return Opened::Whole(failed(crate::codes::coded("0A000", "a page that joined a node writes through it: send INSERT INTO t …, or append at the node")));
         }
         if let Err(e) = self.member().await {
-            return failed(e);
+            return Opened::Whole(failed(e));
         }
         // (a member whose lake stopped answers how, by its SQLSTATE: 57P03 a restart, which a new page gets past, 57P01 a stop)
         if let Some((code, words)) = self.member.get().and_then(crate::node::Paged::stopped) {
-            return failed(crate::codes::coded(code, words));
+            return Opened::Whole(failed(crate::codes::coded(code, words)));
         }
-        match (method, route) {
-            ("POST", "/sql") => self.lake_sql(query, headers, body).await,
-            ("GET", "/objects") => self.lake_objects().await,
-            _ => match file_name(&route[FILES.len()..]) {
+        match found {
+            Route::Sql => Opened::Whole(self.lake_sql(query, headers, body).await),
+            Route::Objects => Opened::Whole(self.lake_objects().await),
+            Route::Files(written) => Opened::Whole(match file_name(written) {
                 Ok(name) => self.lake_files(method, &name, query, headers, body).await,
                 Err(words) => refused(400, words), // (the door's own 400, before any file is touched)
+            }),
+            Route::Append(written) => Opened::Whole(self.lake_append(written, query, headers, body).await),
+            Route::Lookup(written, key) => Opened::Whole(self.lake_lookup(written, key).await),
+            Route::Watch(written) => self.lake_watch(written, query).await,
+            Route::Live => self.lake_live(query, headers, body).await,
+        }
+    }
+
+    /// `pieces` as the page's lines, which `close` and `ending` end. Each piece is made as a request's work is (`worked`): `/live`
+    /// runs its query as its lines are asked for, so one that grows the page past its memory is stopped here, and a stop or a panic is
+    /// that piece's error, and the end.
+    fn lines(&self, node: &Arc<crate::node_state::NodeState>, pieces: Pieces) -> Opened {
+        let node = node.clone();
+        let made = futures::stream::unfold(Some(pieces), move |pieces| {
+            let node = node.clone();
+            async move {
+                let mut pieces = pieces?;
+                match worked(&node, async move { (pieces.next().await, pieces) }).await {
+                    Ok((piece, pieces)) => Some((piece?, Some(pieces))),
+                    Err(words) => Some((Err(std::io::Error::other(words)), None)),
+                }
+            }
+        });
+        let open = Arc::new(Mutex::new(Some(made.boxed())));
+        let mut kept = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.retain(|lines| lines.strong_count() > 0);
+        kept.push(Arc::downgrade(&open));
+        Opened::Lines(Lines(open))
+    }
+
+    /// Ends the page's lines (`lines`): its node's door is shut first, which wakes a read that waits (`drain::shut_door`, which neither
+    /// waits nor refuses a request), then each line still open is emptied, so a read after it gets the end.
+    fn end_lines(&mut self) {
+        if let Some(paged) = self.member.get() {
+            crate::drain::shut_door(&paged.app.lake.node);
+        }
+        let kept = std::mem::take(self.lines.get_mut().unwrap_or_else(PoisonError::into_inner));
+        kept.iter().filter_map(std::sync::Weak::upgrade).for_each(|open| Lines(open).end());
+    }
+
+    /// `GET /watch/{name}` on the page's member: the table's new rows as lines, read as the page's operator (`follow::watch`, with
+    /// no sign-in of its own). A refusal is the caller's answer, with its SQLSTATE (`failed`), as the node's `/watch` gives it.
+    async fn lake_watch(&self, written: &str, query: &str) -> Opened {
+        let Some(paged) = self.member.get() else { return Opened::Whole(failed(anyhow::anyhow!("the page's member on the core's lake is not open"))) };
+        let name = match decoded(written, "name") {
+            Ok(name) => name,
+            Err(words) => return Opened::Whole(refused(400, words)),
+        };
+        let q = query_map(query);
+        let p = match (number::<u64>(&q, "after"), flag(&q, "marks"), flag(&q, "changes")) {
+            (Ok(after), Ok(marks), Ok(changes)) => crate::follow::WatchParams { after, marks, changes },
+            (Err(e), ..) | (_, Err(e), _) | (.., Err(e)) => return Opened::Whole(refused(400, e)),
+        };
+        let app = paged.app.clone();
+        let who = lake_principal();
+        match answered(worked(&paged.app.lake.node, async move { crate::follow::watch(&app, &name, p, Some(who), None).await }).await) {
+            Ok(lines) => self.lines(&paged.app.lake.node, lines.boxed()),
+            Err(e) => Opened::Whole(failed(e)),
+        }
+    }
+
+    /// `GET` or `POST /live` on the page's member: the query's answers as lines (`live::open`), as the node's `/live` gives them, read as
+    /// the page's operator. A query that doesn't open is 400 with its words, as the node answers it.
+    async fn lake_live(&self, query: &str, headers: &[(String, String)], body: bytes::Bytes) -> Opened {
+        let Some(paged) = self.member.get() else { return Opened::Whole(failed(anyhow::anyhow!("the page's member on the core's lake is not open"))) };
+        let q = query_map(query);
+        let p = match number(&q, "every_ms") {
+            Ok(every_ms) => crate::live::Params { sql: q.get("sql").cloned(), every_ms },
+            Err(e) => return Opened::Whole(refused(400, e)),
+        };
+        let (app, who, map) = (paged.app.clone(), lake_principal(), header_map(headers));
+        match worked(&paged.app.lake.node, async move { crate::live::open(&app, &who, &map, p, &body).await }).await {
+            Ok(Ok(lines)) => self.lines(&paged.app.lake.node, lines),
+            Ok(Err(e)) => Opened::Whole(refused(400, crate::codes::told(&e, true))),
+            Err(words) => Opened::Whole(failed(anyhow::anyhow!(words))),
+        }
+    }
+
+    /// `POST /append/{name}` on the page's member: the body's rows (NDJSON, or an Arrow IPC stream) appended as the owner, with the
+    /// audit line the node's `/append` writes (`writer::append`). The answer is the acknowledgement as JSON.
+    async fn lake_append(&self, written: &str, query: &str, headers: &[(String, String)], body: bytes::Bytes) -> Answer {
+        let Some(paged) = self.member.get() else { return failed(anyhow::anyhow!("the page's member on the core's lake is not open")) };
+        let name = match decoded(written, "name") {
+            Ok(name) => name,
+            Err(words) => return refused(400, words),
+        };
+        let q = query_map(query);
+        let p = match (q.get("producer").cloned().unwrap_or_default(), number::<u64>(&q, "seq"), number::<u64>(&q, "prev")) {
+            (producer, Ok(seq), Ok(prev)) => crate::writer::AppendParams { producer, seq: seq.unwrap_or(0), prev },
+            (_, Err(e), _) | (_, _, Err(e)) => return refused(400, e),
+        };
+        let arrow = request_header(headers, "content-type").is_some_and(|kind| kind.starts_with("application/vnd.apache.arrow"));
+        let size = body.len() as u64;
+        let sent = match crate::writer::Sent::read(futures::stream::once(std::future::ready(Ok::<_, std::io::Error>(body))), size, arrow).await {
+            Ok(sent) => sent,
+            Err(e) => return failed(e),
+        };
+        let app = paged.app.clone();
+        let who = lake_principal();
+        match answered(worked(&paged.app.lake.node, async move { crate::writer::append(&app, &name, p, sent, &who).await }).await) {
+            Ok(ack) => json_answer(&ack),
+            Err(e) => failed(e),
+        }
+    }
+
+    /// `GET /lookup/{name}/{key}` on the page's member: the row of the key, as `key_row` reads it for the owner, as JSON (the node's
+    /// `/lookup` answers with the same rows). No row is `[]`.
+    async fn lake_lookup(&self, written: &str, key: &str) -> Answer {
+        let Some(paged) = self.member.get() else { return failed(anyhow::anyhow!("the page's member on the core's lake is not open")) };
+        let (name, key) = match (decoded(written, "name"), decoded(key, "key")) {
+            (Ok(name), Ok(key)) => (name, key),
+            (Err(words), _) | (_, Err(words)) => return refused(400, words),
+        };
+        let lake = paged.app.lake.clone();
+        let who = lake_principal();
+        match answered(worked(&paged.app.lake.node, async move { crate::statement::key_row(&lake, &name, &key, &who).await }).await) {
+            Ok(rows) => match crate::answer::json(&rows) {
+                Ok(b) => Answer::ok(JSON, b),
+                Err(e) => failed(e),
             },
+            Err(e) => failed(e),
         }
     }
 
@@ -618,12 +864,8 @@ impl Page {
     async fn lake_said(&self, query: &str, headers: &[(String, String)], body: bytes::Bytes) -> Answer {
         let Some(paged) = self.member.get() else { return failed(anyhow::anyhow!("the page's member on the core's lake is not open")) };
         // (the query read as the HTTP door's `Query` reads it: decoded, and a number that doesn't parse refused 400)
-        let q: std::collections::HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes()).into_owned().collect();
+        let q = query_map(query);
         let text = |name: &str| q.get(name).cloned();
-        fn number<T: std::str::FromStr>(q: &std::collections::HashMap<String, String>, name: &str) -> Result<Option<T>, String>
-        where T::Err: std::fmt::Display {
-            q.get(name).map(|v| v.parse::<T>().map_err(|e| format!("Failed to deserialize query string: {e}"))).transpose()
-        }
         let (after, stale_ms, rows) = match (number(&q, "after"), number(&q, "stale_ms"), number(&q, "rows")) {
             (Ok(a), Ok(s), Ok(r)) => (a, s, r),
             (Err(e), ..) | (_, Err(e), _) | (.., Err(e)) => return refused(400, e),
@@ -633,7 +875,7 @@ impl Page {
         let format = p.format.clone();
         let asked = map.clone(); // (a stop fails the session the statement ran in: the headers name it, `failed_for_memory`)
         let by = lake_principal();
-        let said = match crate::panics::work(&paged.app.lake.node, true, Box::pin(crate::statement::sql(paged.app.clone(), p, crate::auth::Role::Admin, by, map, body))).await {
+        let said = match worked(&paged.app.lake.node, Box::pin(crate::statement::sql(paged.app.clone(), p, crate::auth::Role::Admin, by, map, body))).await {
             Ok(said) => said,
             Err(words) => {
                 if words == crate::oom::OOM || words == crate::oom::PAGE_OOM {
@@ -648,10 +890,7 @@ impl Page {
             Ok(crate::answer::Settled::Whole(b)) => Answer::ok(content, b),
             Ok(crate::answer::Settled::Pieces(h)) => collected(h, content).await,
             Ok(crate::answer::Settled::Sent) => Answer { status: 204, headers: vec![], body: bytes::Bytes::new() },
-            Ok(crate::answer::Settled::Said(v)) => match serde_json::to_vec(&v) {
-                Ok(b) => Answer::ok(JSON, b),
-                Err(e) => failed(e.into()),
-            },
+            Ok(crate::answer::Settled::Said(v)) => json_answer(&v),
             Err(e) => failed(e),
         };
         if held {
@@ -672,7 +911,7 @@ impl Page {
     /// the lake reads a file the page was given. Its answer has the node's status and headers (`filed_answer`).
     async fn lake_files(&self, method: &str, name: &str, query: &str, headers: &[(String, String)], body: bytes::Bytes) -> Answer {
         let Some(paged) = self.member.get() else { return failed(anyhow::anyhow!("the page's member on the core's lake is not open")) };
-        let q: std::collections::HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes()).into_owned().collect();
+        let q = query_map(query);
         let if_match = request_header(headers, "if-match");
         let lake = &paged.app.lake;
         let done = Box::pin(async move {
@@ -696,10 +935,7 @@ impl Page {
         let who = lake_principal();
         let listed = Box::pin(crate::objects::listed(&paged.app.lake, &who.scope)).await;
         match listed {
-            Ok(v) => match serde_json::to_vec(&v) {
-                Ok(b) => Answer::ok(JSON, b),
-                Err(e) => failed(e.into()),
-            },
+            Ok(v) => json_answer(&v),
             Err(e) => failed(e),
         }
     }

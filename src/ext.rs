@@ -301,6 +301,9 @@ fn located(l: &str) -> Result<String> {
 
 pub use crate::codes::said;
 
+/// Run `f`, a statement of a script, with a listing of its own: a file the one before it wrote is there.
+pub fn anew<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> { LISTED.scope(Default::default(), f) }
+
 /// Does this table read files only the node's machine has: a path its owner gave, or a share's links (as its node got
 /// them)? Such a query stays on it. The lake's own files, which a reader's relative name reads (`for_caller`), every node
 /// reads, so a query of them spreads as one of its tables does.

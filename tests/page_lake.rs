@@ -5,7 +5,7 @@
 //! `cargo test --test page_lake`.
 #![cfg(feature = "server")]
 #![recursion_limit = "256"] // (as the program's: a node's futures are deep)
-use pondra::page::{Options, Page};
+use pondra::page::{Lines, Opened, Options, Page};
 use std::sync::Arc;
 
 /// `text` as SQL on `page` (`POST /sql?format=csv`): the status, the `x-pondra-sqlstate` header (`failed` puts the SQLSTATE
@@ -259,6 +259,131 @@ async fn steps() {
     assert_eq!((status, sqlstate.as_deref()), (503, Some("57P03")), "step 11: a restart: {body}");
     assert!(body.contains("a test's restart"), "step 11: {body}");
     page.close().await;
+
+    // 12. The routes that write and read a page's own lake as a node answers them: `/append/{t}` appends rows as the owner (a retried
+    // batch is applied once, a key a row doesn't name is left out, a text in an INT column is 22P02), `/lookup/{t}/{key}` reads a row
+    // by its key, and `/watch/{t}` and `/live` answer lines that go on until the page closes. `request` answers lines with 0A000.
+    let mut page = Page::open_lake(&Options::default()).await.expect("step 12: a page opens in memory");
+    for text in ["CREATE TABLE k (id INT PRIMARY KEY, name TEXT)", "CREATE TABLE log (id INT, name TEXT)", "CREATE TABLE names (name TEXT PRIMARY KEY, v INT)"] {
+        let (status, _, body) = sql(&page, text).await;
+        assert_eq!(status, 200, "step 12: {text}: {body}");
+    }
+    let (status, _, body) = append(&page, "/append/k?producer=p&seq=1", "{\"id\":1,\"name\":\"a\"}\n{\"id\":2,\"name\":\"b\"}\n").await;
+    assert_eq!(status, 200, "step 12: /append of two NDJSON rows: {body}");
+    assert!(serde_json::from_str::<serde_json::Value>(&body).is_ok(), "step 12: the ack is JSON: {body}");
+    let (_, _, body) = sql(&page, "SELECT count(*) FROM k").await;
+    assert_eq!(body.lines().nth(1), Some("2"), "step 12: the two rows are in the table: {body}");
+
+    let (status, _, body) = append(&page, "/append/log?producer=p&seq=1", "{\"id\":1,\"name\":\"a\"}\n").await;
+    assert_eq!(status, 200, "step 12: a batch: {body}");
+    let (status, _, body) = append(&page, "/append/log?producer=p&seq=1", "{\"id\":1,\"name\":\"a\"}\n").await;
+    assert_eq!(status, 200, "step 12: the same batch again is answered: {body}");
+    let (_, _, body) = sql(&page, "SELECT count(*) FROM log").await;
+    assert_eq!(body.lines().nth(1), Some("1"), "step 12: the retried batch is applied once: {body}");
+    let (status, sqlstate, body) = append(&page, "/append/log?producer=p&seq=0", "{\"id\":3,\"name\":\"c\"}\n").await;
+    assert_eq!((status, sqlstate.as_deref()), (400, Some("22023")), "step 12: seq 0 of a producer is refused as the node refuses it: {body}");
+
+    let arrow = {
+        use datafusion::arrow::array::{Int32Array, RecordBatch, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::ipc::writer::StreamWriter;
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false), Field::new("name", DataType::Utf8, true)]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![5])), Arc::new(StringArray::from(vec!["e"]))]).expect("step 12: the batch fits its schema");
+        let mut bytes = vec![];
+        let mut writer = StreamWriter::try_new(&mut bytes, &schema).expect("step 12: an Arrow stream writer");
+        writer.write(&batch).expect("step 12: the batch is written");
+        writer.finish().expect("step 12: the stream is finished");
+        drop(writer);
+        bytes
+    };
+    let headers = [("content-type".to_string(), "application/vnd.apache.arrow.stream".to_string())];
+    let answer = page.request("POST", "/append/k", &headers, bytes::Bytes::from(arrow)).await;
+    assert_eq!(answer.status, 200, "step 12: an Arrow stream: {}", String::from_utf8_lossy(&answer.body));
+    let (status, _, body) = append(&page, "/append/k", "{\"id\":6,\"name\":\"f\",\"nope\":1}\n").await;
+    assert_eq!(status, 200, "step 12: a key that isn't a column is left out, not refused: {body}");
+    let (status, sqlstate, body) = append(&page, "/append/k", "{\"id\":\"x\",\"name\":\"g\"}\n").await;
+    assert_eq!((status, sqlstate.as_deref()), (400, Some("22P02")), "step 12: text for an INT column: {body}");
+    let (_, _, body) = sql(&page, "SELECT count(*) FROM k").await;
+    assert_eq!(body.lines().nth(1), Some("4"), "step 12: the rows that came in, the Arrow one and the one with a key left out: {body}");
+
+    let answer = page.request("GET", "/lookup/k/1", &[], bytes::Bytes::new()).await;
+    let rows: serde_json::Value = serde_json::from_slice(&answer.body).expect("step 12: a row answers JSON");
+    assert_eq!((answer.status, rows[0]["name"].as_str()), (200, Some("a")), "step 12: the row of key 1: {rows}");
+    let answer = page.request("GET", "/lookup/k/99", &[], bytes::Bytes::new()).await;
+    assert_eq!((answer.status, answer.body.as_ref()), (200, b"[]".as_slice()), "step 12: no row is []");
+    let (status, _, body) = append(&page, "/append/names", "{\"name\":\"a/b\",\"v\":1}\n").await;
+    assert_eq!(status, 200, "step 12: a key with a slash: {body}");
+    let answer = page.request("GET", "/lookup/names/a%2Fb", &[], bytes::Bytes::new()).await;
+    let rows: serde_json::Value = serde_json::from_slice(&answer.body).expect("step 12: a row answers JSON");
+    assert_eq!((answer.status, rows[0]["v"].as_i64()), (200, Some(1)), "step 12: a key holding a slash, written %2F: {rows}");
+    let answer = page.request("GET", "/lookup/names/a/b", &[], bytes::Bytes::new()).await;
+    assert_eq!(answer.status, 404, "step 12: a key with an unencoded slash is an extra part: no route");
+
+    // /watch: the rows before, from `after=0`, then the batch with a mark after it; read on, a read waiting when the page closes.
+    let mut lines = watch(&page, "/watch/k?after=0&marks=true").await;
+    let before = until(&mut lines, "\"_after\"").await;
+    assert!(before.contains("\"name\":\"a\"") && before.contains("\"name\":\"e\""), "step 12: /watch gives the rows appended before: {before}");
+    let (status, _, body) = append(&page, "/append/k", "{\"id\":7,\"name\":\"i\"}\n").await;
+    assert_eq!(status, 200, "step 12: a row for /watch: {body}");
+    let after = until(&mut lines, "\"_after\"").await;
+    assert!(after.contains("\"name\":\"i\""), "step 12: /watch gives the row appended after: {after}");
+    let waiting = tokio::spawn(async move { futures::StreamExt::next(&mut lines).await });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    page.close().await;
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(10), waiting).await.expect("step 12: a read that waits ends when the page closes").expect("step 12: the read task ends");
+    assert!(ended.is_none(), "step 12: the lines end with no error when the page closes: {ended:?}");
+
+    // /watch again, with nobody reading when the page closes: the lines end, and a page opened after that answers.
+    let mut page = Page::open_lake(&Options::default()).await.expect("step 12: a new page opens after a close");
+    let (status, _, body) = sql(&page, "CREATE TABLE k (id INT PRIMARY KEY, name TEXT)").await;
+    assert_eq!(status, 200, "step 12: the table again: {body}");
+    let (status, _, body) = append(&page, "/append/k", "{\"id\":1,\"name\":\"a\"}\n").await;
+    assert_eq!(status, 200, "step 12: a row: {body}");
+    let mut idle = watch(&page, "/watch/k?after=0").await;
+    page.close().await;
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(10), futures::StreamExt::next(&mut idle)).await.expect("step 12: lines nobody read end when the page closes");
+    assert!(ended.is_none(), "step 12: and they end with no error: {ended:?}");
+
+    // /live: its first answer at once, and another when an INSERT changes the table it reads.
+    let mut page = Page::open_lake(&Options::default()).await.expect("step 12: a page opens for /live");
+    let (status, _, body) = sql(&page, "CREATE TABLE k (id INT PRIMARY KEY, name TEXT)").await;
+    assert_eq!(status, 200, "step 12: the table for /live: {body}");
+    let (status, _, body) = sql(&page, "INSERT INTO k VALUES (1, 'a'), (2, 'b')").await;
+    assert_eq!(status, 200, "step 12: two rows for /live: {body}");
+    let mut live = watch(&page, "/live?sql=SELECT%20count(*)%20AS%20n%20FROM%20k").await;
+    let first = until(&mut live, "\"n\":2").await;
+    assert_eq!(first.lines().count(), 1, "step 12: the first answer, at once: {first}");
+    let (status, _, body) = sql(&page, "INSERT INTO k VALUES (3, 'c')").await;
+    assert_eq!(status, 200, "step 12: an INSERT for /live: {body}");
+    until(&mut live, "\"n\":3").await; // (another answer after it)
+    let answer = page.request("GET", "/watch/k?after=0", &[], bytes::Bytes::new()).await;
+    assert_eq!(answer.header("x-pondra-sqlstate"), Some("0A000"), "step 12: request answers lines with 0A000: {}", String::from_utf8_lossy(&answer.body));
+    page.close().await;
+}
+
+/// `text` appended to `path` on `page` as NDJSON (`POST /append/{t}`): the status, the SQLSTATE and the body as text.
+async fn append(page: &Page, path: &str, text: &'static str) -> (u16, Option<String>, String) {
+    let headers = [("content-type".to_string(), "application/x-ndjson".to_string())];
+    let answer = page.request("POST", path, &headers, bytes::Bytes::from_static(text.as_bytes())).await;
+    (answer.status, answer.header("x-pondra-sqlstate").map(str::to_string), String::from_utf8_lossy(&answer.body).into_owned())
+}
+
+/// The lines a GET on `path` answers on `page`, which must answer lines (`open`).
+async fn watch(page: &Page, path: &str) -> Lines {
+    match page.open("GET", path, &[], bytes::Bytes::new()).await {
+        Opened::Lines(lines) => lines,
+        Opened::Whole(answer) => panic!("step 12: {path} answers lines: {} {}", answer.status, String::from_utf8_lossy(&answer.body)),
+    }
+}
+
+/// `lines` read to the next that holds `mark`, whole, within 10 s: the text read (a piece may end inside a line).
+async fn until(lines: &mut Lines, mark: &str) -> String {
+    let mut text = String::new();
+    while !(text.contains(mark) && text.ends_with('\n')) {
+        let piece = tokio::time::timeout(std::time::Duration::from_secs(10), futures::StreamExt::next(lines)).await.expect("step 12: a piece comes within 10 s");
+        text.push_str(&String::from_utf8_lossy(&piece.expect("step 12: the lines have not ended").expect("step 12: a piece, not an error")));
+    }
+    text
 }
 
 /// The 0.36 fixture (`tests/fixtures/page-0.36`: the `types/`, `tables/` and `views/` files the old engine wrote), put into `to`,

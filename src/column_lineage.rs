@@ -288,7 +288,7 @@ impl Write {
                     [.., Token::Word(of), Token::Period] => mine.iter().any(|m| m.eq_ignore_ascii_case(&of.value)),
                     _ => !mine.is_empty(),
                 };
-                let own = of_mine && into.get(i).is_some_and(|c| if bare { *c == w.value.to_lowercase() } else { *c == w.value });
+                let own = of_mine && into.get(i).is_some_and(|c| if bare { *c == w.value.to_ascii_lowercase() } else { *c == w.value });
                 !named && !value && !own
             })
         };
