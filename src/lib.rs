@@ -22,7 +22,7 @@ pub use pondra_base::clock;
 pub use pondra_base::node_state;
 pub use pondra_base::registry;
 pub use pondra_base::settings;
-#[cfg(feature = "lake")] use pondra_base::store_says;
+use pondra_base::store_says;
 pub use pondra_base::lists;
 pub mod fsum;
 pub mod fvar;
