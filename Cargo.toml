@@ -243,18 +243,21 @@ unsafe-libyaml = { opt-level = "s" }
 # (ADR-099), a parsed statement's text reads back as the same statement (ADR-102), a join's table is half as large (ADR-150),
 # a plan takes fewer rounds (ADR-157), and a CSV's records are split many bytes at a time (ADR-158). docs/agents/raise-datafusion.md says how to raise one. The commit is whole, and on a branch of its own: what Cargo fetches for it is these crates alone.
 [patch.crates-io]
-arrow-array = { git = "https://github.com/alimardon123/pondra", rev = "e2bd9c4f91d1274a483f487fba4db02d4bb5203f" }
-arrow-csv = { git = "https://github.com/alimardon123/pondra", rev = "e2bd9c4f91d1274a483f487fba4db02d4bb5203f" }
-arrow-json = { git = "https://github.com/alimardon123/pondra", rev = "e2bd9c4f91d1274a483f487fba4db02d4bb5203f" }
-arrow-schema = { git = "https://github.com/alimardon123/pondra", rev = "e2bd9c4f91d1274a483f487fba4db02d4bb5203f" }
-crc-fast = { git = "https://github.com/alimardon123/pondra", rev = "e2bd9c4f91d1274a483f487fba4db02d4bb5203f" }
-datafusion-common = { git = "https://github.com/alimardon123/pondra", rev = "e2bd9c4f91d1274a483f487fba4db02d4bb5203f" }
-datafusion-datasource = { git = "https://github.com/alimardon123/pondra", rev = "e2bd9c4f91d1274a483f487fba4db02d4bb5203f" }
-datafusion-expr = { git = "https://github.com/alimardon123/pondra", rev = "e2bd9c4f91d1274a483f487fba4db02d4bb5203f" }
-datafusion-functions-aggregate-common = { git = "https://github.com/alimardon123/pondra", rev = "e2bd9c4f91d1274a483f487fba4db02d4bb5203f" }
-datafusion-optimizer = { git = "https://github.com/alimardon123/pondra", rev = "e2bd9c4f91d1274a483f487fba4db02d4bb5203f" }
-datafusion-physical-expr = { git = "https://github.com/alimardon123/pondra", rev = "e2bd9c4f91d1274a483f487fba4db02d4bb5203f" }
-datafusion-physical-plan = { git = "https://github.com/alimardon123/pondra", rev = "e2bd9c4f91d1274a483f487fba4db02d4bb5203f" }
-datafusion-sql = { git = "https://github.com/alimardon123/pondra", rev = "e2bd9c4f91d1274a483f487fba4db02d4bb5203f" }
-parquet = { git = "https://github.com/alimardon123/pondra", rev = "e2bd9c4f91d1274a483f487fba4db02d4bb5203f" }
-sqlparser = { git = "https://github.com/alimardon123/pondra", rev = "e2bd9c4f91d1274a483f487fba4db02d4bb5203f" }
+arrow-arith = { git = "https://github.com/alimardon123/pondra", rev = "fb704afd5a619bd56532ff7107fe40f4ca53248b" }
+arrow-array = { git = "https://github.com/alimardon123/pondra", rev = "fb704afd5a619bd56532ff7107fe40f4ca53248b" }
+arrow-cast = { git = "https://github.com/alimardon123/pondra", rev = "fb704afd5a619bd56532ff7107fe40f4ca53248b" }
+arrow-csv = { git = "https://github.com/alimardon123/pondra", rev = "fb704afd5a619bd56532ff7107fe40f4ca53248b" }
+arrow-json = { git = "https://github.com/alimardon123/pondra", rev = "fb704afd5a619bd56532ff7107fe40f4ca53248b" }
+arrow-schema = { git = "https://github.com/alimardon123/pondra", rev = "fb704afd5a619bd56532ff7107fe40f4ca53248b" }
+arrow-string = { git = "https://github.com/alimardon123/pondra", rev = "fb704afd5a619bd56532ff7107fe40f4ca53248b" }
+crc-fast = { git = "https://github.com/alimardon123/pondra", rev = "fb704afd5a619bd56532ff7107fe40f4ca53248b" }
+datafusion-common = { git = "https://github.com/alimardon123/pondra", rev = "fb704afd5a619bd56532ff7107fe40f4ca53248b" }
+datafusion-datasource = { git = "https://github.com/alimardon123/pondra", rev = "fb704afd5a619bd56532ff7107fe40f4ca53248b" }
+datafusion-expr = { git = "https://github.com/alimardon123/pondra", rev = "fb704afd5a619bd56532ff7107fe40f4ca53248b" }
+datafusion-functions-aggregate-common = { git = "https://github.com/alimardon123/pondra", rev = "fb704afd5a619bd56532ff7107fe40f4ca53248b" }
+datafusion-optimizer = { git = "https://github.com/alimardon123/pondra", rev = "fb704afd5a619bd56532ff7107fe40f4ca53248b" }
+datafusion-physical-expr = { git = "https://github.com/alimardon123/pondra", rev = "fb704afd5a619bd56532ff7107fe40f4ca53248b" }
+datafusion-physical-plan = { git = "https://github.com/alimardon123/pondra", rev = "fb704afd5a619bd56532ff7107fe40f4ca53248b" }
+datafusion-sql = { git = "https://github.com/alimardon123/pondra", rev = "fb704afd5a619bd56532ff7107fe40f4ca53248b" }
+parquet = { git = "https://github.com/alimardon123/pondra", rev = "fb704afd5a619bd56532ff7107fe40f4ca53248b" }
+sqlparser = { git = "https://github.com/alimardon123/pondra", rev = "fb704afd5a619bd56532ff7107fe40f4ca53248b" }
