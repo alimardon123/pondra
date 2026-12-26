@@ -251,6 +251,12 @@ pub async fn door_placed(lake: &Lake, input: &str, skip: &HashSet<String>, scope
         return Ok((placed.replacen("CREATE", "CREATE OR ALTER", 1), Places::Lost));
     }
     let Some((mut stmts, read)) = parse_text(sql) else {
+        // (DuckDB's `CREATE FUNCTION f(x) AS x + 1`, a macro's other name, with no type for the parse: placed as the macro)
+        static FUNCTION: crate::text::Look = crate::text::Look::new(&["create", "function"], || Regex::new(r"(?is)^\s*(create\s+(?:or\s+replace\s+)?)function\b(.*)").expect("a regex"));
+        if let Some(c) = FUNCTION.captures(&crate::text::uncommented(sql)) {
+            let placed = Box::pin(door(lake, &format!("{}MACRO{}", &c[1], &c[2]), skip, scope)).await?;
+            return Ok((placed.replacen("MACRO", "FUNCTION", 1), Places::Lost));
+        }
         // (text sqlparser can't read)
         return Ok(match head(lake, &path, sql, &LATE, scope).await? {
             Some(out) => (out, Places::Lost),
@@ -671,6 +677,7 @@ static HEADS: LazyLock<Vec<Head>> = LazyLock::new(|| heads(&[
 static LATE: LazyLock<Vec<Head>> = LazyLock::new(|| heads(&[
     (r"alter view @", Fam::Relation, false),
     (r"insert into @", Fam::Relation, false),
+    (r"create(?: or replace)? macro @", Fam::Routine, true),
     (r"comment on task @", Fam::Task, false),
     (r"create(?: or replace)?(?: (?:global|local))?(?: (?:unlogged|transient))? table @(?: shallow clone @)?", Fam::Relation, true),
     (r"create(?: or replace)?(?: unbounded)? external table @", Fam::Relation, true),

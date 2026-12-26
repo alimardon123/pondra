@@ -152,6 +152,19 @@ CREATE FUNCTION f3() RETURNS BIGINT RETURN (SELECT count(*) FROM t)
 statement ok
 CREATE FUNCTION f4() RETURNS BIGINT LANGUAGE sql AS 'SELECT f1() + 1'
 
+# DuckDB's, with no types: a macro's other name
+statement ok
+CREATE FUNCTION f5(n) AS (SELECT count(*) FROM t) + n
+
+statement ok
+CREATE OR REPLACE FUNCTION f5(n) AS (SELECT count(*) FROM t) * 10 + n
+
+query TT
+SELECT schema, name FROM pondra.objects WHERE name IN ('f1', 'f5') ORDER BY 2
+----
+sp f1
+sp f5
+
 query III
 SELECT f1(), f3(), f4()
 ----
@@ -235,3 +248,8 @@ query IT
 SELECT * FROM sp.f2(1)
 ----
 1 a
+
+query I
+SELECT sp.f5(1)
+----
+41
