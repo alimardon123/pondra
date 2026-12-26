@@ -1,0 +1,77 @@
+# What a view, a macro or a function stores says current_user of whoever reads it (here one asker, `pondra`: the node's own), and a
+# table's DEFAULT and CHECK, worked out where many users' rows are written, can't say it yet. (Two users, at both doors:
+# `pg_tools_tests::what_is_stored_says_who_reads_it`.)
+
+statement ok
+CREATE TABLE mine (id INT, owner TEXT)
+
+statement ok
+INSERT INTO mine VALUES (1, 'ann'), (2, current_user)
+
+statement ok
+CREATE VIEW owned AS SELECT id, session_user AS me FROM mine WHERE owner = current_user
+
+query I
+SELECT id FROM owned
+----
+2
+
+query B
+SELECT count(*) = 1 AND bool_and(me = current_user) FROM owned
+----
+true
+
+statement ok
+CREATE MACRO me() AS current_user
+
+query B
+SELECT me() = current_role
+----
+true
+
+statement error 0A000
+CREATE TABLE stamped (id INT, who TEXT DEFAULT current_user)
+
+statement error write it in each INSERT
+CREATE TABLE stamped (id INT, who TEXT DEFAULT upper(session_user))
+
+statement error a CHECK can't say current_role yet
+CREATE TABLE stamped (id INT, who TEXT, CHECK (who = current_role))
+
+statement error 0A000
+ALTER TABLE mine ADD COLUMN who TEXT DEFAULT current_user
+
+statement error 0A000
+ALTER TABLE mine ALTER COLUMN owner SET DEFAULT current_user
+
+statement error 0A000
+ALTER TABLE mine ADD CONSTRAINT own CHECK (owner <> current_user)
+
+# What is worked out now is its writer's.
+statement ok
+CREATE TABLE made AS SELECT current_user AS who
+
+query B
+SELECT who = current_user FROM made
+----
+true
+
+statement ok
+ALTER TABLE made ALTER COLUMN who TYPE TEXT USING concat('by ', current_user)
+
+query B
+SELECT who = concat('by ', current_user) FROM made
+----
+true
+
+statement ok
+DROP VIEW owned
+
+statement ok
+DROP MACRO me
+
+statement ok
+DROP TABLE made
+
+statement ok
+DROP TABLE mine
