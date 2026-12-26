@@ -57,6 +57,18 @@ is text, bytes (a `Uint8Array` or an `ArrayBuffer`) or nothing. The answer is `{
 ([HTTP API](/pondra/reference/http/)). An error answer carries its SQLSTATE in `x-pondra-sqlstate` and its words
 in the body.
 
+A page also takes rows without SQL (`POST /append/{table}`), gives one row by its key (`GET /lookup/{table}/{key}`),
+and tells what changes: a table's new rows as they are committed (`GET /watch/{table}`), and a query's answer each
+time it changes (`/live`). The last two go on until you cancel them or close the page, so their `body` is a
+`ReadableStream` of JSON lines. These four read and write the page's own tables, never those of its node.
+
+```js norun
+const live = await page.request('GET', `/live?sql=${encodeURIComponent('SELECT count(*) AS n FROM t')}`);
+for await (const text of live.body.pipeThrough(new TextDecoderStream())) {
+  console.log(text); // {"at":3,"rows":[{"n":2}]}, and another line after each change
+}
+```
+
 Tables are made, written and dropped as on a node. `PRIMARY KEY`, `UNIQUE`, `CHECK` and `VARCHAR(n)` refuse
 the rows a node refuses, with the same codes (`23505`, `23514`, `22001`). A row narrower than its table, and a
 `DEFAULT` in `VALUES`, take the column's default; a row wider than its columns is refused (`42601`).
