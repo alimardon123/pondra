@@ -10,7 +10,8 @@
 //!
 //! It is for a join that drops most rows of a long scan, and nothing is to get slower by it. So `KeysInScan`, planning,
 //! asks it of a scan of `LONG` rows or more, where a value for every quarter of a row is all the key may hold (`WIDE`: half
-//! a byte a row), and where the join is expected to keep one row in `FEW` or its build side to have one value in `RARE`.
+//! a byte a row), and where the join is expected to keep one row in `FEW` or its build side to have one value in `RARE`, or
+//! a semi join is part of that side, of whose rows nothing is known before.
 //! Setting a bit takes a tenth of what the join takes to put the row into its table. A lookup that keeps more than `KEPT`
 //! of the rows is let go after `TRIAL` of them, and one whose bits the query's memory has no room for isn't begun. A filter
 //! right above a narrow scan and the lookup take turns, whichever is less work first (`unread::First`).
@@ -304,7 +305,9 @@ impl<'a> Asks<'a> {
         // (another join puts out its build side's rows, and no fewer of them where every row of the other has its key there)
         let kept = || self.join.downcast_ref::<HashJoinExec>().filter(|j| matches!(j.join_type(), JoinType::Inner | JoinType::RightSemi)).and_then(|_| rows(self.join));
         let few = || *self.few.get_or_init(|| kept().zip(rows(probe)).is_some_and(|(kept, of)| kept.saturating_mul(FEW) <= of));
-        (rare() || few()).then(|| {
+        // (a semi join below is expected to keep all it reads: how few of the keys it left is known as it runs)
+        let cut = || crate::optimize::any_exec(build, &mut |p| p.downcast_ref::<HashJoinExec>().is_some_and(|j| matches!(j.join_type(), JoinType::LeftSemi | JoinType::RightSemi)));
+        (rare() || few() || cut()).then(|| {
             let keys = Arc::new(KeptKeys::new(column, least, span));
             self.to.borrow_mut().push(keys.clone());
             keys
@@ -616,6 +619,8 @@ mod tests {
             ("SELECT t.i, t.p, t.s FROM t JOIN dim ON t.s = dim.name AND t.k = dim.k", true),
             ("SELECT t.i, t.p, t.s FROM t JOIN (SELECT * FROM dim WHERE name < 20) d ON (t.k IS NOT DISTINCT FROM d.k) AND (t.s IS NOT DISTINCT FROM d.name)", true), // (by `name`)
             ("SELECT count(*), sum(p) FROM t JOIN all_k USING (k)", false), // (every key)
+            ("SELECT d.k, t.i, t.p FROM (SELECT k FROM all_k WHERE k IN (SELECT k FROM dim)) d LEFT JOIN t USING (k)", true), // (few, once a semi join ran)
+            ("SELECT d.k, t.i, t.p FROM (SELECT k FROM all_k WHERE k IN (SELECT k FROM all_k)) d LEFT JOIN t USING (k)", false),
             ("WITH RECURSIVE r(id) AS (SELECT CAST(13 AS BIGINT) UNION ALL SELECT t.i + 13 FROM r JOIN t ON t.k = r.id WHERE t.p < 3 AND r.id < 2000) SELECT * FROM r", false),
         ] {
             let ((plan, rows), (was, expected)) = (ran(&with, sql).await, ran(&without, sql).await);

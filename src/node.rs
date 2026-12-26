@@ -16608,6 +16608,70 @@ mod tests {
         .await
     }
 
+    /// A write to a table a GROUP BY view joins works the groups it touches out from the tables' rows of those groups, where the view's keys
+    /// say which they are, whatever joins them: an inner or outer join, three tables, a key of either side or worked out, two keys written
+    /// in another order than they are shown, a key that may be NULL. Each is its query after every write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_reads_a_joined_views_tables_at_its_groups() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE o (id BIGINT, cust BIGINT, item INT, price INT)").await;
+            run("CREATE TABLE c (cust BIGINT, region VARCHAR)").await;
+            run("CREATE TABLE p (item INT PRIMARY KEY, cat VARCHAR)").await;
+            run("INSERT INTO c SELECT n, CASE WHEN n % 9 <> 0 THEN 'r' || n % 40 END FROM generate_series(0, 199) g(n)").await;
+            run("INSERT INTO p SELECT n, 'c' || n % 30 FROM generate_series(0, 59) g(n)").await;
+            run("INSERT INTO o SELECT n, CASE WHEN n % 50 <> 0 THEN n * 7 % 230 END, n * 11 % 66, n % 100 FROM generate_series(1, 2000) g(n)").await;
+            let views = [
+                ("placed", "SELECT c.cust, count(o.id) AS n, sum(o.price) AS s FROM c LEFT JOIN o ON o.cust = c.cust GROUP BY c.cust", true),
+                ("inner_o", "SELECT o.cust, max(o.price) AS m, max(c.region) AS r, count(*) AS n FROM o JOIN c ON o.cust = c.cust GROUP BY o.cust", true),
+                ("three", "SELECT p.cat, c.region, sum(o.price) AS s, count(*) AS n FROM o JOIN c ON o.cust = c.cust JOIN p ON p.item = o.item GROUP BY c.region, p.cat", true),
+                ("after_all", "SELECT c.region, count(o.id) AS n, count(p.item) AS items FROM c LEFT JOIN o ON o.cust = c.cust LEFT JOIN p ON p.item = o.item GROUP BY c.region", true),
+                ("worked", "SELECT o.cust % 60 AS k, count(*) AS n, min(c.region) AS r FROM o JOIN c ON o.cust = c.cust GROUP BY o.cust % 60", true),
+                ("far_side", "SELECT o.cust, count(*) AS n FROM c LEFT JOIN o ON o.cust = c.cust GROUP BY o.cust", false), // (a key the join pads with NULLs)
+            ];
+            for (name, query, _) in views {
+                run(&format!("CREATE MATERIALIZED VIEW {name} AS {query}")).await;
+                filled(&app, name).await;
+            }
+            for write in [
+                "INSERT INTO o VALUES (3001, 5, 3, 40), (3002, 199, 65, 7), (3003, NULL, 4, 1)",
+                "INSERT INTO c VALUES (200, 'r3'), (201, NULL), (5, 'r7')",
+                "UPDATE c SET region = 'r1' WHERE cust = 12",
+                "DELETE FROM c WHERE cust = 5",
+                "UPDATE p SET cat = 'c2' WHERE item = 7",
+                "DELETE FROM p WHERE item = 8",
+                "DELETE FROM o WHERE cust = 14",
+                "UPDATE o SET cust = 15 WHERE id = 3001",
+                "CHECKPOINT",
+                "INSERT OR REPLACE INTO p VALUES (9, 'c5'), (65, 'c6')",
+                "UPDATE c SET region = NULL WHERE cust BETWEEN 20 AND 22",
+                "UPDATE o SET price = price + 1", // (every group)
+            ] {
+                run(write).await;
+                for (name, query, _) in views {
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    let want = run(&format!("SELECT * FROM ({query}) ORDER BY ALL")).await;
+                    loop {
+                        app.run_tasks().await.unwrap();
+                        let got = run(&format!("SELECT * FROM {name} ORDER BY ALL")).await;
+                        if got == want {
+                            break;
+                        }
+                        assert!(std::time::Instant::now() < until, "{name} after {write}: {got:?}, not {want:?}");
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                }
+            }
+            let cut = crate::rerun::AT_GROUPS.lock().unwrap().clone();
+            for (name, _, at_groups) in views {
+                assert_eq!(cut.contains(&format!("{}/{name}", app.lake.url)), at_groups, "{name}");
+            }
+        }
+        .await
+    }
+
     /// Found by making every query of the forms' records a view (12-26): one whose HAVING, answers or ORDER BY ask a subquery was kept from
     /// each change, and no read could finish it; and a sum, an average or a variance that met a NaN or an infinity stayed one when that row was
     /// changed or deleted, in the view and in one that follows it.
@@ -16652,7 +16716,7 @@ mod tests {
                     let want = run(&format!("SELECT * FROM ({}) ORDER BY ALL", queries(name, query))).await;
                     let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
                     loop {
-                        app.run_tasks().await;
+                        app.run_tasks().await.unwrap();
                         let got = run(&format!("SELECT * FROM {name} ORDER BY ALL")).await;
                         if got == want {
                             break;
