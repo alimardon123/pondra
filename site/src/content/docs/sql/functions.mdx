@@ -451,6 +451,9 @@ A row an equi-join matched on one of its columns has that column non-null, so on
 every column is NULL (`ON true`, or a condition on none of its columns) reads NULL where Postgres writes
 an object of NULLs.
 
+`t.*` is the same row wherever a value stands: `row_to_json(t.*)`, `WHERE a.* IS DISTINCT FROM b.*`,
+`md5(t.*::text)`. It means the row even where the table has a column called `t`.
+
 ```sql
 -- People, one of them with no document
 CREATE TABLE people (id BIGINT, name VARCHAR, doc JSON);
@@ -490,10 +493,10 @@ FROM (SELECT id, name FROM people WHERE id > 10) t;
 ```
 
 <Aside type="caution">
-A whole row needs a name for each of its columns: `json_agg(t)` over `(SELECT upper(name) FROM people) t`
-is refused (`0A000`), where Postgres answers it under the key `upper`. Give the item an alias. Over a
-file (`read_csv(…) f`), name the columns in `json_build_object` instead. `DISTINCT` over a `JSON`
-value is refused, as Postgres refuses it (`42883`); a `JSONB` value is fine.
+A column without a name goes in under its heading: `json_agg(t)` over `(SELECT upper(name) FROM people) t`
+has the key `upper` at the Postgres port and `upper(name)` elsewhere. Give the item an alias to have one
+name everywhere. `DISTINCT` over a `JSON` value is refused, as Postgres refuses it (`42883`); a `JSONB`
+value is fine.
 </Aside>
 
 ### Changing a document
