@@ -416,3 +416,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    run on rows a LIMIT or an OFFSET leaves out. A table sent with a statement is registered as one partition, and must stay so: writes,
    windows and `array_agg` over it go by that order.
    `cargo test --lib slices::`, `inprocess_check.py` rows
+594. **A set that hands each key on once is only ever a saving** (`keys_once.rs`, ADR-130). The side of a semi, anti or mark join that
+   only says which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the
+   first row of a key always goes on, a set is let go of (its keys too many, no memory, too few repeats, more keys than the plan
+   was told) only once its batch is handed on, and no set outlives a run or is shared by partitions, for a plan may run again. Its
+   keys are all the join reads of that side, its filter's columns too. A join is left alone whose filter draws anew for each pair
+   (`random()`), or tells two values apart that the set takes for one (a float's zeros, which a join's own keys take for one too).
+   `cargo test --lib keys_once::`

@@ -38,7 +38,7 @@ Name a file, a folder, a glob or a list where SQL takes a table. Reading is `rea
 `read_json` and `read_arrow` (Arrow's IPC files, `.arrow`, `.feather`), in SQL and in every client.
 
 <Tabs syncKey="lang">
-  <TabItem label="Shell">
+  <TabItem label="CLI">
     ```bash
     pondra files <<'SQL'
     SELECT region, count(*) AS orders, sum(amount) AS total

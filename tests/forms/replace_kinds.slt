@@ -89,3 +89,46 @@ DROP MATERIALIZED VIEW rk_m
 
 statement ok
 DROP TABLE rk_t
+
+# CREATE OR REPLACE TABLE … CLONE is refused: it was read as a CREATE TABLE with no column, and x lost its rows.
+statement ok
+CREATE TABLE rk_from AS SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS t(id, s)
+
+statement ok
+CREATE TABLE rk_kept AS SELECT * FROM (VALUES (7, 'k')) AS t(id, s)
+
+statement error 0A000 write CREATE OR REPLACE TABLE rk_kept AS SELECT * FROM rk_from
+CREATE OR REPLACE TABLE rk_kept CLONE rk_from
+
+statement error 0A000 write CREATE TEMP TABLE rk_temp AS SELECT * FROM rk_from
+CREATE TEMP TABLE rk_temp CLONE rk_from
+
+# (TRANSIENT, Snowflake's, changes nothing: it made a table with no column and no row)
+statement ok
+CREATE TRANSIENT TABLE rk_transient CLONE rk_from
+
+statement ok
+CREATE TRANSIENT TABLE IF NOT EXISTS rk_transient CLONE rk_kept
+
+query IT
+SELECT id, s FROM rk_transient ORDER BY id
+----
+1 a
+2 b
+
+statement error 0A000 a schema isn't cloned by itself
+CREATE SCHEMA rk_schema CLONE public
+
+query IT
+SELECT id, s FROM rk_kept
+----
+7 k
+
+statement ok
+CREATE OR REPLACE TABLE rk_kept AS SELECT * FROM rk_from
+
+query IT
+SELECT id, s FROM rk_kept ORDER BY id
+----
+1 a
+2 b

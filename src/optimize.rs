@@ -2264,7 +2264,8 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(sides + 1, looked(Arc::new(crate::keys_below::TypedNulls))); // (after: a counted set's keys are its columns)
     let sides = sides + 2;
     rules.insert(sides, Arc::new(FilterShares { apart: true })); // (the joins' sides are picked by their inputs' sizes)
-    let at = sides + 2;
+    rules.insert(sides + 1, looked(Arc::new(crate::keys_once::KeysOnce { sent: false }))); // (after: it says what a side asked for its keys alone comes to)
+    let at = sides + 3;
     rules.insert(at, Arc::new(crate::frugal::SpillingJoins)); // (a frugal retry's joins of one partition: right after JoinSelection, before the rules that read its hash joins)
     let at = at + 1;
     rules.insert(at, Arc::new(HavingBuilds));
@@ -2303,6 +2304,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.push(Arc::new(crate::range_join::Rule)); // (and those it leaves a nested loop:)
     rules.push(Arc::new(crate::nested_rows::Rule)); // (the joins are where they will run)
     rules.push(Arc::new(crate::packed_sort::PackedSorts)); // (last of those that know a sort by its type)
+    rules.push(looked(Arc::new(crate::keys_once::KeysOnce { sent: true }))); // (again, above the exchanges, which are where they will run)
     rules.push(looked(Arc::new(crate::one_report::OneReport))); // (last: the joins have their filters and are where they will run)
     let post = rules.iter().position(|r| r.name() == "FilterPushdown(Post)").unwrap_or(rules.len());
     rules.insert(post + 1, looked(Arc::new(crate::keys_below::KeysUnused))); // (a `KeysExec` no filter came down to goes again)
@@ -2310,7 +2312,6 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     #[cfg(feature = "lake")]
     rules.insert(rules.iter().position(|r| r.name() == "FilterPushdown(Post)").unwrap_or(rules.len()), looked(Arc::new(crate::idle_keys::IdleKeys))); // (after `KeysBelow`, before the filters come down: a join whose build keys filter nothing gets a filter that holds nothing)
     rules.insert(post, looked(Arc::new(crate::reuse::Reuse))); // (before the joins' dynamic filters come down, which a held copy takes none of: `reuse::keyed`)
-    rules.insert(post, Arc::new(SetsGrouped)); // (before `Reuse`: it compares the uses with their sets grouped)
     rules.push(looked(Arc::new(crate::kept_keys::KeysInScan::default()))); // (last: nothing after it moves a join or a scan)
     rules.push(looked(Arc::new(crate::reuse::Onces))); // (last of all: a WITH query held for its uses is no other rule's to change)
     #[cfg(feature = "lake")]
@@ -2835,16 +2836,22 @@ fn partitioned(j: &HashJoinExec) -> Result<Arc<dyn ExecutionPlan>> {
     j.builder().with_partition_mode(datafusion::physical_plan::joins::PartitionMode::Partitioned).build_exec()
 }
 
-/// The rows DataFusion expects of `p`.
-pub(crate) fn rows(p: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+/// What DataFusion expects of `p`.
+pub(crate) fn statistics(p: &Arc<dyn ExecutionPlan>) -> Option<Arc<datafusion::common::Statistics>> {
     use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
-    StatisticsContext::new().compute(p.as_ref(), &StatisticsArgs::new()).ok().and_then(|s| s.num_rows.get_value().copied())
+    StatisticsContext::new().compute(p.as_ref(), &StatisticsArgs::new()).ok()
 }
 
+/// The rows DataFusion expects of `p`.
+pub(crate) fn rows(p: &Arc<dyn ExecutionPlan>) -> Option<usize> { statistics(p)?.num_rows.get_value().copied() }
+
 /// The bytes DataFusion expects of `p`.
-fn bytes(p: &Arc<dyn ExecutionPlan>) -> Option<usize> {
-    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
-    StatisticsContext::new().compute(p.as_ref(), &StatisticsArgs::new()).ok().and_then(|s| s.total_byte_size.get_value().copied())
+fn bytes(p: &Arc<dyn ExecutionPlan>) -> Option<usize> { statistics(p)?.total_byte_size.get_value().copied() }
+
+/// How many values the columns `keys` have together in rows of `of`, at most; None where one's aren't known.
+pub(crate) fn values(keys: &[Arc<dyn PhysicalExpr>], of: &datafusion::common::Statistics) -> Option<usize> {
+    let of = |k: &Arc<dyn PhysicalExpr>| of.column_statistics.get(k.downcast_ref::<PhysicalColumn>()?.index())?.distinct_count.get_value().copied();
+    keys.iter().try_fold(1usize, |n, k| Some(n.saturating_mul(of(k)?.max(1))))
 }
 
 /// A recursive query runs its recursive term again on every iteration, and a hash join in that term
@@ -2953,7 +2960,7 @@ fn few(p: &Arc<dyn ExecutionPlan>) -> bool {
             _ => false,
         };
     }
-    let passes = p.downcast_ref::<FilterExec>().is_some() || p.downcast_ref::<ProjectionExec>().is_some() || p.downcast_ref::<CoalescePartitionsExec>().is_some() || p.downcast_ref::<RepartitionExec>().is_some();
+    let passes = p.downcast_ref::<FilterExec>().is_some() || p.downcast_ref::<ProjectionExec>().is_some() || p.downcast_ref::<CoalescePartitionsExec>().is_some() || p.downcast_ref::<RepartitionExec>().is_some() || p.is::<crate::held::LeanExec>();
     match p.children()[..] {
         [c] if passes => few(c),
         _ => false,
@@ -2986,108 +2993,6 @@ fn having(p: &Arc<dyn ExecutionPlan>) -> bool {
         [c] if p.downcast_ref::<AggregateExec>().is_none() => having(c),
         _ => false,
     }
-}
-
-/// A semi or anti join's side it only looks keys up in (a LEFT SEMI or ANTI join's right, a RIGHT one's left), spread
-/// over the nodes and sent to meet the other side, is grouped by its keys on each node before it is sent, where it
-/// carries 8 rows or more a key (`spmd::values`: keys take no more values than the rows of the table they come from;
-/// q14's brand, class and category, no more than there are items): the join asks only whether a key is there, and a
-/// node's one row of each key answers that as all of its rows do. TPC-DS q14's `cross_items` intersects the brands,
-/// classes and categories of three years of store, catalog and web sales, about 12 thousand of them: spread over 3
-/// nodes, the 8.6 million catalog and 4.3 million web sales rows were sent by key, once for each of the CTE's three
-/// uses (12-06, SF10). Grouped, they are a few thousand rows a node. A query on one node sends nothing, and its join
-/// probes the rows as cheaply as it would group them: it stays as it was.
-#[derive(Debug)]
-struct SetsGrouped;
-
-impl PhysicalOptimizerRule for SetsGrouped {
-    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        if !spread(&plan) {
-            return Ok(plan);
-        }
-        execs_up(plan, &mut |p| Ok(match set_grouped(&p)? {
-            Some(grouped) => Transformed::yes(grouped),
-            None => Transformed::no(p),
-        }))
-        .data()
-    }
-
-    fn name(&self) -> &str {
-        "sets_grouped"
-    }
-
-    fn schema_check(&self) -> bool {
-        true
-    }
-}
-
-/// Join `p` with the side it only looks keys up in grouped by its keys before it is sent (`SetsGrouped`): a semi or anti
-/// join with both sides shuffled by key, or a RIGHT one whose looked-up side is gathered whole on every node. A spread
-/// query's join planned to collect its kept side, shuffled by key after all (`spmd::by_key`, as INTERSECT's in TPC-DS
-/// q14), comes here too. None: not such a join, its side carries under 8 rows a key, or the other side's keys filter it
-/// before it is sent.
-pub(crate) fn set_grouped(p: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    use datafusion::physical_plan::joins::PartitionMode;
-    let Some(j) = p.downcast_ref::<HashJoinExec>().filter(|j| j.filter().is_none()) else { return Ok(None) };
-    let set_left = match (j.join_type(), j.partition_mode()) {
-        (JoinType::LeftSemi | JoinType::LeftAnti, PartitionMode::Partitioned) => false,
-        (JoinType::RightSemi | JoinType::RightAnti, PartitionMode::Partitioned | PartitionMode::CollectLeft) => true, // (collected: gathered whole on every node)
-        _ => return Ok(None),
-    };
-    // (a LEFT join's looked-up side is its probe side: where the kept side's keys may filter it and cut it, it waits for
-    // them and is filtered before it is sent, `join_filters::allowed`, `spmd::worth_waiting`, which a grouped side is
-    // not. TPC-DS q37 and q82, items of a few prices looked up in a month of sales: 0.1 and 0.6 MB sent filtered, 1.2 and
-    // 2.3 MB grouped: 12-06, SF10, 3 nodes. INTERSECT's keys match NULLs, which no filter does: q14's are grouped)
-    if !set_left && crate::join_filters::allowed(j) && crate::spmd::worth_waiting(j.left(), j.right()) {
-        return Ok(None);
-    }
-    let keys: Vec<_> = j.on().iter().map(|(l, r)| if set_left { l.clone() } else { r.clone() }).collect();
-    let Some(grouped) = grouped_set(if set_left { j.left() } else { j.right() }, &keys)? else { return Ok(None) };
-    let schema = grouped.schema();
-    let on = j.on().iter().zip(schema.fields().iter().enumerate()).map(|((l, r), (i, f))| {
-        let key = Arc::new(PhysicalColumn::new(f.name(), i)) as Arc<dyn PhysicalExpr>;
-        if set_left { (key, r.clone()) } else { (l.clone(), key) }
-    });
-    let children = if set_left { vec![grouped, j.right().clone()] } else { vec![j.left().clone(), grouped] };
-    Ok(Some(j.builder().with_new_children(children)?.with_on(on.collect()).recompute_properties().build_exec()?))
-}
-
-/// A join's set side (`SetsGrouped`) grouped by its `keys` below what sends it (a shuffle by those keys, or the gather of
-/// a collected side), its columns those keys in their order; None where it reads no share of a table, is grouped
-/// already, its keys aren't distinct columns, or its rows aren't 8 or more a key as its plan tells.
-fn grouped_set(set: &Arc<dyn ExecutionPlan>, keys: &[Arc<dyn PhysicalExpr>]) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    use datafusion::physical_plan::aggregates::{AggregateMode, PhysicalGroupBy};
-    use datafusion::physical_plan::Partitioning;
-    let (input, by) = if let Some(r) = set.downcast_ref::<RepartitionExec>() {
-        let Partitioning::Hash(by, n) = r.partitioning() else { return Ok(None) };
-        let at: Option<Vec<usize>> = by.iter().map(|b| keys.iter().position(|k| k.as_ref() == b.as_ref())).collect();
-        match at.filter(|at| !r.preserve_order() && at.len() == keys.len()) {
-            Some(at) => (r.input(), Some((at, *n))),
-            None => return Ok(None),
-        }
-    } else if let Some(c) = set.downcast_ref::<CoalescePartitionsExec>().filter(|c| c.fetch().is_none()) {
-        (c.input(), None)
-    } else {
-        return Ok(None);
-    };
-    let columns: Option<Vec<usize>> = keys.iter().map(|k| k.downcast_ref::<PhysicalColumn>().map(PhysicalColumn::index)).collect();
-    let Some(columns) = columns.filter(|c| c.iter().collect::<HashSet<_>>().len() == c.len()) else { return Ok(None) };
-    let schema = input.schema();
-    let names: HashSet<&String> = columns.iter().map(|&i| schema.field(i).name()).collect();
-    if names.len() < columns.len() || input.is::<AggregateExec>() || !any_exec(input, &mut |n| n.name() == "ShareExec") {
-        return Ok(None);
-    }
-    let values = crate::spmd::values(input, &columns);
-    if !matches!((rows(input), values), (Some(rows), Some(values)) if values.saturating_mul(8) <= rows) {
-        return Ok(None);
-    }
-    let group = PhysicalGroupBy::new_single(columns.iter().map(|&i| (Arc::new(PhysicalColumn::new(schema.field(i).name(), i)) as Arc<dyn PhysicalExpr>, schema.field(i).name().clone())).collect());
-    let grouped: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(AggregateMode::Partial, group, vec![], vec![], input.clone(), schema.clone())?);
-    let key = |i: usize| Arc::new(PhysicalColumn::new(schema.field(columns[i]).name(), i)) as Arc<dyn PhysicalExpr>;
-    Ok(Some(match by {
-        Some((at, n)) => Arc::new(RepartitionExec::try_new(grouped, Partitioning::Hash(at.into_iter().map(key).collect(), n))?),
-        None => Arc::new(CoalescePartitionsExec::new(grouped)),
-    }))
 }
 
 /// `x IN (SELECT k … GROUP BY k HAVING …)` filters the one table `x` comes from, so it runs on
@@ -3393,8 +3298,10 @@ impl OptimizerRule for JoinOrder {
             return Ok(Transformed::no(plan)); // (two inputs: the build side is chosen by size when it runs)
         }
         let Some(mut sizes) = leaves.iter().map(size).collect::<Option<Vec<Size>>>() else { return Ok(Transformed::no(plan)) };
+        // (only what is known of the keys' columns is ever asked for, and every join weighed copies it: with every column's,
+        // that was a tenth of the planning of TPC-DS and half of q64's)
         let named: std::collections::HashSet<&str> = keys.iter().flat_map(|(l, r)| [l, r]).flat_map(|e| e.column_refs()).map(|c| c.name.as_str()).collect();
-        sizes.iter_mut().for_each(|s| s.distinct.retain(|c, _| named.contains(c.as_str()))); // (only keys' bounds are ever asked for)
+        sizes.iter_mut().for_each(|s| s.only(&named));
         let asked: Vec<usize> = (0..leaves.len()).collect();
         // The greedy order from every input in turn, the cheapest taken: starting from the smallest
         // alone began TPC-DS q72 at its 5 warehouses, then all of the inventory (81 s; DuckDB's
@@ -3416,7 +3323,7 @@ impl OptimizerRule for JoinOrder {
             }
         }
         // Both costed the same way.
-        let (Some((_, was)), Some((now, order))) = (as_written(&plan, equality)?, best) else { return Ok(Transformed::no(plan)) };
+        let (Some((_, was)), Some((now, order))) = (as_written(&plan, equality, &mut sizes.iter()), best) else { return Ok(Transformed::no(plan)) };
         if crate::env::is_set("PONDRA_DEBUG_JOIN_ORDER") {
             let named: Vec<String> = leaves.iter().zip(&sizes).map(|(l, s)| format!("{} ({} rows{})", l.display(), s.rows, if s.learned { ", learned" } else { "" })).collect();
             eprintln!("join order: as written {was} rows moved, {now} in the order {order:?} of {named:?}");
@@ -3597,6 +3504,14 @@ impl Size {
         Size { rows, distinct, bounds: spans.clone(), spans, learned: false, keys }
     }
 
+    /// Leaves what is known of these columns alone.
+    fn only(&mut self, columns: &std::collections::HashSet<&str>) {
+        self.distinct.retain(|c, _| columns.contains(c.as_str()));
+        self.spans.retain(|c, _| columns.contains(c.as_str()));
+        self.keys.retain(|c, _| columns.contains(c.as_str()));
+        self.bounds.retain(|c, _| columns.contains(c.as_str()));
+    }
+
     /// The values `e` may hold when it is a key of its table (`keys`).
     fn key(&self, e: &Expr) -> Option<u64> {
         match e {
@@ -3656,10 +3571,11 @@ fn joined(a: &Size, b: &Size, on: &[(&Expr, &Expr)], rows: u64) -> Size {
         (met_a, met_b) = (met_a.min(db / da), met_b.min(da / db));
     }
     let left = |s: &Size, met: f64| rows.min((s.rows as f64 * met).ceil() as u64);
-    let mut distinct = a.cut(left(a, met_a)).distinct;
-    for (c, n) in b.cut(left(b, met_b)).distinct {
-        let n = distinct.get(&c).map_or(n, |had| n.min(*had)); // (the same name twice: take the smaller — the join looks no cheaper than it is)
-        distinct.insert(c, n);
+    let (left_a, left_b) = (left(a, met_a), left(b, met_b));
+    let mut distinct: std::collections::HashMap<String, u64> = a.distinct.iter().map(|(c, &n)| (c.clone(), n.min(left_a))).collect();
+    for (c, &n) in &b.distinct {
+        let n = n.min(left_b);
+        distinct.entry(c.clone()).and_modify(|had| *had = n.min(*had)).or_insert(n); // (the same name twice: take the smaller — the join looks no cheaper than it is)
     }
     // (a key's values are still among its table's, and a column's within its table's bounds)
     Size { rows, distinct, spans: Default::default(), learned: false, keys: merged(&a.keys, &b.keys), bounds: merged(&a.bounds, &b.bounds) }
@@ -3771,20 +3687,21 @@ fn cheapest(sizes: &[Size], keys: &[(Expr, Expr)], sides: &[Option<(u64, u64)>],
 }
 
 /// What the tree as the query wrote it costs, and how big its result is — the shape it has, which
-/// may be deeper than left-deep. The order this rule picks has to beat this to be worth it.
-fn as_written(plan: &LogicalPlan, equality: NullEquality) -> Result<Option<(Size, u64)>> {
-    let LogicalPlan::Join(j) = plan else { return Ok(size(plan).map(|s| (s, 0))) };
-    if !flat(j, equality) {
-        return Ok(size(plan).map(|s| (s, 0)));
-    }
-    let (Some((l, cl)), Some((r, cr))) = (as_written(&j.left, equality)?, as_written(&j.right, equality)?) else { return Ok(None) };
+/// may be deeper than left-deep. The order this rule picks has to beat this to be worth it. (`sizes`:
+/// its inputs', in the order `flatten` finds them.)
+fn as_written(plan: &LogicalPlan, equality: NullEquality, sizes: &mut std::slice::Iter<Size>) -> Option<(Size, u64)> {
+    let j = match plan {
+        LogicalPlan::Join(j) if flat(j, equality) => j,
+        _ => return sizes.next().map(|s| (s.clone(), 0)),
+    };
+    let ((l, cl), (r, cr)) = (as_written(&j.left, equality, sizes)?, as_written(&j.right, equality, sizes)?);
     let (on, _) = equalities(j);
     if on.is_empty() {
-        return Ok(None);
+        return None;
     }
     let on: Vec<(&Expr, &Expr)> = on.iter().map(|(a, b)| (a, b)).collect();
     let rows = join_rows(&l, &r, &on);
-    Ok(Some((joined(&l, &r, &on, rows), cl.saturating_add(cr).saturating_add(rows))))
+    Some((joined(&l, &r, &on, rows), cl.saturating_add(cr).saturating_add(rows)))
 }
 
 /// What joining them left-deep in this order costs: the rows every step leaves, added up.
@@ -4871,118 +4788,6 @@ mod tests {
                 (Err(e), Ok(b)) => panic!("{t}: the plain sum failed ({e}) where the one beside a DISTINCT count gave {:?}", sum(&b, 1)),
             }
         }
-        Ok(())
-    }
-
-    /// A spread semi or anti join's looked-up side, sent by its keys or gathered whole, is grouped by its keys on each
-    /// node first when its plan tells of 8 rows or more a key, and the join answers as before; with fewer, or on one
-    /// node, it goes as it is.
-    #[tokio::test]
-    async fn a_spread_semi_joins_looked_up_side_is_grouped_by_its_keys_before_it_is_sent() -> Result<()> {
-        use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array, RecordBatch};
-        use datafusion::arrow::datatypes::{DataType, Int64Type, Schema};
-        use datafusion::common::{stats::Precision, ColumnStatistics};
-        use datafusion::physical_plan::{displayable, joins::PartitionMode, Partitioning};
-        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
-        let scan = |keys: Vec<i64>| -> Arc<dyn ExecutionPlan> {
-            let batch = |keys: &[i64]| RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(keys.to_vec())) as ArrayRef]).unwrap();
-            let (one, two) = keys.split_at(keys.len() / 2); // (two partitions, each half of the rows)
-            datafusion::datasource::memory::MemorySourceConfig::try_new_exec(&[vec![batch(one)], vec![batch(two)]], schema.clone(), None).unwrap()
-        };
-        // (a node's share of a table of 8 million rows, as the catalog tells, its key of `distinct` values)
-        let share = |table: &str, keys: Vec<i64>, distinct: usize| -> Arc<dyn ExecutionPlan> {
-            let k = ColumnStatistics { distinct_count: Precision::Inexact(distinct), ..Default::default() };
-            Arc::new(crate::spmd::ShareExec::new(scan(keys), table, 8_000_000, None, Some(vec![k])).unwrap())
-        };
-        let k = |p: &Arc<dyn ExecutionPlan>| Arc::new(PhysicalColumn::new_with_schema("k", &p.schema()).unwrap()) as Arc<dyn PhysicalExpr>;
-        let hashed = |p: Arc<dyn ExecutionPlan>| Arc::new(RepartitionExec::try_new(p.clone(), Partitioning::Hash(vec![k(&p)], 4)).unwrap()) as Arc<dyn ExecutionPlan>;
-        let join = |l: Arc<dyn ExecutionPlan>, r: Arc<dyn ExecutionPlan>, how: JoinType, mode: PartitionMode| {
-            let on = vec![(k(&l), k(&r))];
-            Arc::new(HashJoinExec::try_new(l, r, on, None, &how, None, mode, NullEquality::NullEqualsNothing, false).unwrap()) as Arc<dyn ExecutionPlan>
-        };
-        let sales: Vec<i64> = (0..1000).map(|i| i % 10).collect(); // (10 keys, 100 rows each)
-        let ctx = Arc::new(datafusion::execution::TaskContext::default());
-        for (distinct, spread, grouped) in [(100, true, true), (2_000_000, true, false), (100, false, false)] {
-            let kept = || if spread { share("store", (0..20).collect(), 20) } else { scan((0..20).collect()) };
-            let set = || if spread { share("catalog", sales.clone(), distinct) } else { scan(sales.clone()) };
-            let joins = [
-                (join(hashed(kept()), hashed(set()), JoinType::LeftSemi, PartitionMode::Partitioned), 0..10),
-                (join(hashed(kept()), hashed(set()), JoinType::LeftAnti, PartitionMode::Partitioned), 10..20),
-                (join(Arc::new(CoalescePartitionsExec::new(set())), kept(), JoinType::RightSemi, PartitionMode::CollectLeft), 0..10),
-                (join(hashed(set()), hashed(kept()), JoinType::RightAnti, PartitionMode::Partitioned), 10..20),
-            ];
-            for (plan, want) in joins {
-                let how = format!("{distinct} values, spread {spread}, {}", displayable(plan.as_ref()).one_line());
-                let after = SetsGrouped.optimize(plan, &ConfigOptions::default())?;
-                let text = displayable(after.as_ref()).indent(true).to_string();
-                assert_eq!(text.contains("AggregateExec: mode=Partial, gby=[k@0 as k]"), grouped, "{how}:\n{text}");
-                let batches = datafusion::physical_plan::collect(after, ctx.clone()).await?;
-                let mut got: Vec<i64> = batches.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().iter().flatten().collect::<Vec<_>>()).collect();
-                got.sort();
-                assert_eq!(got, want.collect::<Vec<i64>>(), "{how}: the same rows");
-            }
-        }
-        // (a few kept keys, 10% of a million rows of 20 keys: the set waits for them and is filtered before it is sent, as
-        // it was; grouped, it would not be)
-        let few = {
-            let stats = ColumnStatistics { distinct_count: Precision::Inexact(20), min_value: Precision::Exact(0i64.into()), max_value: Precision::Exact(19i64.into()), ..Default::default() };
-            let store = Arc::new(crate::spmd::ShareExec::new(scan((0..20).collect()), "store", 1_000_000, None, Some(vec![stats])).unwrap()) as Arc<dyn ExecutionPlan>;
-            let lt2 = Arc::new(datafusion::physical_expr::expressions::BinaryExpr::new(k(&store), datafusion::logical_expr::Operator::Lt, datafusion::physical_expr::expressions::lit(2i64)));
-            Arc::new(FilterExec::try_new(lt2, store)?) as Arc<dyn ExecutionPlan>
-        };
-        // (INTERSECT's join matches NULL keys, which no filter of its keys does: grouped)
-        let on = |l: &Arc<dyn ExecutionPlan>, r: &Arc<dyn ExecutionPlan>| vec![(k(l), k(r))];
-        let (kept, set) = (hashed(few.clone()), hashed(share("catalog", sales.clone(), 100)));
-        let intersect = Arc::new(HashJoinExec::try_new(kept.clone(), set.clone(), on(&kept, &set), None, &JoinType::LeftSemi, None, PartitionMode::Partitioned, NullEquality::NullEqualsNull, false)?) as Arc<dyn ExecutionPlan>;
-        let text = displayable(SetsGrouped.optimize(intersect, &ConfigOptions::default())?.as_ref()).indent(true).to_string();
-        assert!(text.contains("AggregateExec: mode=Partial, gby=[k@0 as k]"), "INTERSECT's set grouped:\n{text}");
-        let plan = join(hashed(few), hashed(share("catalog", sales.clone(), 100)), JoinType::LeftSemi, PartitionMode::Partitioned);
-        assert!(crate::spmd::worth_waiting(plan.children()[0], plan.children()[1]), "the set waits for the kept keys");
-        let after = SetsGrouped.optimize(plan, &ConfigOptions::default())?;
-        let text = displayable(after.as_ref()).indent(true).to_string();
-        assert!(!text.contains("AggregateExec"), "filtered by the kept keys, not grouped:\n{text}");
-        let batches = datafusion::physical_plan::collect(after, ctx.clone()).await?;
-        let mut got: Vec<i64> = batches.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().iter().flatten().collect::<Vec<_>>()).collect();
-        got.sort();
-        assert_eq!(got, vec![0, 1], "the same rows");
-        // Two keys from one table, an item's brand and class (q14's brand, class and category), its 1,000 items joined to
-        // 4 million sales: each may take 1,000 values, but together no more than there are items, 4,000 sales rows a key.
-        let distinct = |n| ColumnStatistics { distinct_count: Precision::Inexact(n), ..Default::default() };
-        let of = |names: &[&str], columns: Vec<Vec<i64>>, table: &str, rows, stats| -> Arc<dyn ExecutionPlan> {
-            let schema = Arc::new(Schema::new(names.iter().map(|n| Field::new(*n, DataType::Int64, true)).collect::<Vec<_>>()));
-            let batch = RecordBatch::try_new(schema.clone(), columns.into_iter().map(|c| Arc::new(Int64Array::from(c)) as ArrayRef).collect()).unwrap();
-            let scan = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None).unwrap();
-            Arc::new(crate::spmd::ShareExec::new(scan, table, rows, None, Some(stats)).unwrap())
-        };
-        let items = of(&["i", "b", "c"], vec![(0..1000).collect(), (0..1000).map(|i| i % 10).collect(), (0..1000).map(|i| i % 7).collect()], "item", 1000, vec![distinct(1000), ColumnStatistics::new_unknown(), ColumnStatistics::new_unknown()]);
-        let sales = of(&["s"], vec![(0..50).collect()], "sales", 4_000_000, vec![distinct(1000)]);
-        let col = |p: &Arc<dyn ExecutionPlan>, n: &str| Arc::new(PhysicalColumn::new_with_schema(n, &p.schema()).unwrap()) as Arc<dyn PhysicalExpr>;
-        let kept = of(&["b", "c"], vec![(0..70).map(|i| i % 10).collect(), (0..70).map(|i| i % 7).collect()], "store", 8_000_000, vec![ColumnStatistics::new_unknown(), ColumnStatistics::new_unknown()]);
-        let by_bc = |p: Arc<dyn ExecutionPlan>| Arc::new(RepartitionExec::try_new(p.clone(), Partitioning::Hash(vec![col(&p, "b"), col(&p, "c")], 4)).unwrap()) as Arc<dyn ExecutionPlan>;
-        // (made anew for each run: an exchange runs once)
-        let semi = || -> Result<Arc<dyn ExecutionPlan>> {
-            let on = vec![(col(&items, "i"), col(&sales, "s"))];
-            let sold: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(Arc::new(CoalescePartitionsExec::new(items.clone())), sales.clone(), on, None, &JoinType::Inner, Some(vec![1, 2]), PartitionMode::CollectLeft, NullEquality::NullEqualsNothing, false)?);
-            assert_eq!(crate::spmd::values(&sold, &[0, 1]), Some(1000), "brand and class together: no more than the items");
-            let (kept, sold) = (by_bc(kept.clone()), by_bc(sold));
-            let on = vec![(col(&kept, "b"), col(&sold, "b")), (col(&kept, "c"), col(&sold, "c"))];
-            Ok(Arc::new(HashJoinExec::try_new(kept, sold, on, None, &JoinType::LeftSemi, None, PartitionMode::Partitioned, NullEquality::NullEqualsNothing, false)?))
-        };
-        let (plan, after) = (semi()?, SetsGrouped.optimize(semi()?, &ConfigOptions::default())?);
-        let text = displayable(after.as_ref()).indent(true).to_string();
-        assert!(text.contains("AggregateExec: mode=Partial, gby=[b@0 as b, c@1 as c]"), "grouped by brand and class:\n{text}");
-        let answer = |p: Arc<dyn ExecutionPlan>| {
-            let ctx = ctx.clone();
-            async move {
-                let batches = datafusion::physical_plan::collect(p, ctx).await?;
-                let mut got: Vec<(i64, i64)> = batches.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().iter().copied().zip(b.column(1).as_primitive::<Int64Type>().values().iter().copied()).collect::<Vec<_>>()).collect();
-                got.sort();
-                Ok::<_, datafusion::error::DataFusionError>(got)
-            }
-        };
-        let (before, grouped) = (answer(plan).await?, answer(after).await?);
-        assert_eq!(before.len(), 50, "the pairs of the 50 items sold");
-        assert_eq!(grouped, before, "the same rows");
         Ok(())
     }
 
