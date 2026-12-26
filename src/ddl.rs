@@ -5189,7 +5189,7 @@ pub(crate) async fn remake(lake: &Lake, lock: &crate::lake_lock::LakeLock, views
         };
         let _ = tokio::time::timeout(std::time::Duration::from_secs(60), back).await;
     }
-    done.map(|()| j!({"views": names}))
+    done.map(|()| j!({"views": names, "dropped_first": true})) // (what a plan can't always tell: `apply::together`)
 }
 
 /// `remake`'s work for a set that is dropped first.
@@ -5278,14 +5278,18 @@ fn over_staged(lake: &Lake, sql: &str, names: &[String], job: &str) -> Option<St
 
 /// Whether views `names`, made again as `views` say, are made beside the ones there and swapped in (`swapped_together`), as far as it
 /// can be told before any is made. All of them or none: one that a staged make doesn't fit (`staged_fits`), one that takes each row
-/// once in runs that append (how far it has read is no commit), one of the other kind now, a view with measures, or one whose query
+/// once in runs that append, as it is or as it will be (how far it has read is no commit), one of the other kind now, a view with measures, or one whose query
 /// can't be said over the staged ones, and the set is dropped first, as `remade` does. So does a caller whom grants narrow, where one
 /// reads another: no grant names a staged view.
 pub(crate) async fn fits_beside(lake: &Lake, views: &[Ddl], names: &[String], scope: &crate::rights::Scope) -> Result<bool> {
     for (d, name) in views.iter().zip(names) {
         let Some(sql) = view_query(d) else { return Ok(false) };
         let fits = match d {
-            Ddl::Replacing { .. } => staged_fits(lake, name, d, true).await? && !materialized_entry(lake, name).await?.is_some_and(|(_, v)| appends(&v)),
+            Ddl::Replacing { then, .. } => {
+                staged_fits(lake, name, d, true).await?
+                    && !matches!(&**then, Ddl::CreateMaterialized { options, .. } if crate::views::appending(options))
+                    && !materialized_entry(lake, name).await?.is_some_and(|(_, v)| appends(&v))
+            }
             _ => lake.cat.get::<TableMeta>(&table_key(name)).await?.is_none() && !is_materialized(lake, name).await?,
         };
         let over = over_staged(lake, sql, names, "");
@@ -5380,6 +5384,7 @@ async fn made_beside(lake: &Lake, views: &[Ddl], names: &[String], job: &str, by
         let said = said_inline(&mut then)?;
         let Ddl::CreateMaterialized { options, text, .. } = *then else { return Ok(None) };
         ensure!(!reads(lake, &b.sql, name), self_read(name));
+        unclaimed(lake, name).await?; // (the swap asks again, `renaming`: told now, before anything is filled)
         if let Some(text) = text {
             b.authored = crate::authored::proved(lake, &text, &b.sql, true, &by.scope).await.then_some(text);
         }
@@ -5405,6 +5410,7 @@ async fn made_beside(lake: &Lake, views: &[Ddl], names: &[String], job: &str, by
 /// A set's plain view worked out over the staged ones (`viewed`): what the swap's commit writes of it.
 async fn plain_beside(lake: &Lake, b: &Beside, by: &crate::auth::Principal) -> Result<Viewed> {
     let Ddl::CreateView { sql, facts, text, about, .. } = &b.d else { bail!("{} is a plain view", b.name) };
+    unclaimed(lake, &b.name).await?;
     let before = lake.cat.get::<StoredView>(&query_key(&b.name)).await?;
     viewed(lake, &b.name, sql.clone(), &b.over, (true, false, false), before, facts.clone(), text.clone(), about.clone(), &by.scope).await
 }
@@ -5470,9 +5476,11 @@ async fn swapped_together(lake: &Lake, lock: &crate::lake_lock::LakeLock, views:
                 puts.push((query_key(&b.name), json(&v.entry)));
             }
             swap_all(lake, &pairs, |i, v| unstaged(mats[i].0, names, &job, v), (puts, gone)).await?;
-            let nothing = Value::Null;
-            crate::objects::follow(lake, &nothing).await?; // (what is said of a column that went, as after any DDL: `apply`)
-            crate::index::follow(lake, &nothing).await?;
+            // (what is said of a column that went, as after any DDL: `apply`. The set is swapped in by now, so an error here isn't its
+            // apply's: the next DDL lets go of what is left)
+            for (what, went) in [("comments", crate::objects::follow(lake, &Value::Null).await), ("indexes", crate::index::follow(lake, &Value::Null).await)] {
+                went.map_err(|e| eprintln!("letting go of the {what} of columns that went with {}: {e:#}", names.join(", "))).ok();
+            }
             return Ok(true);
         }
         Err(crate::codes::coded("55006", format!("the views {} are as they were: the new ones have yet to read all that those have, as rows come faster than they are worked out: run it again when fewer come", names.join(", "))))
@@ -5482,14 +5490,15 @@ async fn swapped_together(lake: &Lake, lock: &crate::lake_lock::LakeLock, views:
     if !matches!(made, Ok(true)) {
         let _guard = lock.lock().await;
         for s in &staged {
-            if materialized_entry(lake, s).await?.is_some() {
-                let gone = drop_view(lake, s, true, Removal::Together).await; // (never kept for UNDROP; the sweep lets go of one left)
-                gone.map_err(|e| eprintln!("letting go of {s}: {e:#}")).ok();
-            }
+            // (never kept for UNDROP; the sweep lets go of one left, and the error answered is the one that brought us here)
+            drop_view(lake, s, true, Removal::Together).await.map_err(|e| eprintln!("letting go of {s}: {e:#}")).ok();
         }
     }
     made.map_err(|e| names.iter().zip(&staged).fold(e, |e, (here, s)| crate::replace::named(e, s, here)))
 }
+
+/// The longest that writes wait for a set's new views to catch up (`swapped_together`).
+const HELD_MOST: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Which of `names` are there, and as what: each one's lasting id.
 async fn there(lake: &Lake, names: &[String]) -> Result<Vec<Option<String>>> {
@@ -5497,9 +5506,6 @@ async fn there(lake: &Lake, names: &[String]) -> Result<Vec<Option<String>>> {
     for name in names {
         ids.push(match materialized_entry(lake, name).await? {
             Some((_, v)) => Some(crate::views::identity(&v).to_string()),
-/// The longest that writes wait for a set's new views to catch up (`swapped_together`).
-const HELD_MOST: std::time::Duration = std::time::Duration::from_secs(5);
-
             None => lake.cat.get::<StoredView>(&query_key(name)).await?.map(|v| v.sql),
         });
     }
@@ -5521,12 +5527,6 @@ pub(crate) async fn read_as_far(lake: &Lake, pairs: &[(&str, &str)], since: u64)
     Ok(Some(held))
 }
 
-/// How far view `name` has read the tables outside its set `among`, as a commit, at commit `now`. A view kept in each write's commit
-/// has read as far as what it reads; one that runs again, up to its last run's mark (`rerun::producer`), and of a view of the set as
-/// far as that had read by then, which nothing keeps. So: for the staged ones (`since`: each has run since that commit, after those it
-/// reads) the least it has surely read; for the old ones (None) the most it can have.
-fn read_to<'a>(lake: &'a Lake, name: &'a str, among: &'a [&'a str], since: Option<u64>, now: u64) -> futures::future::BoxFuture<'a, Result<u64>> {
-    Box::pin(async move {
 /// The writes held (`Sequencer::hold`) of the tables that the old views of `pairs` (`here`, `staged`) kept in each write's commit read,
 /// if a new one runs after it: a write now would show in the old one alone. None: nothing to hold.
 async fn sources_held(lake: &Lake, pairs: &[(&str, &str)]) -> Result<Option<crate::log::Hold>> {
@@ -5563,6 +5563,12 @@ async fn read_outside(lake: &Lake, name: &str, among: &[&str]) -> Result<Vec<Str
     Ok(outside)
 }
 
+/// How far view `name` has read the tables outside its set `among`, as a commit, at commit `now`. A view kept in each write's commit
+/// has read as far as what it reads; one that runs again, up to its last run's mark (`rerun::producer`), and of a view of the set as
+/// far as that had read by then, which nothing keeps. So: for the staged ones (`since`: each has run since that commit, after those it
+/// reads) the least it has surely read; for the old ones (None) the most it can have.
+fn read_to<'a>(lake: &'a Lake, name: &'a str, among: &'a [&'a str], since: Option<u64>, now: u64) -> futures::future::BoxFuture<'a, Result<u64>> {
+    Box::pin(async move {
         let Some((entry, v)) = materialized_entry(lake, name).await? else { return Ok(now) };
         let tables = tables_read(&v);
         let mut reach = vec![];
@@ -6171,7 +6177,7 @@ async fn staged_made(lake: &Lake, staged: &str, (sql, options, text): (String, s
 /// Whether a staged replace fits (`make_staged`, and `beside`, whose set may make a view that isn't there yet: `new`): `here` is a materialized view with an entry, not a topic's (`feed_of`), and the new
 /// query isn't a topic's; no table of `here` publishes copies, and the new view wouldn't (`store::default_publish`: a staged table would
 /// publish under its `$next-` name and keep publishing from that folder after the swap); and the lake's format has reached `JOB_IDS`
-/// and `NAMED`, which `renaming` requires. Otherwise the replace stays on today's path (drop, then make): a plain view made materialized
+/// and `NAMED`, which `renaming` requires (with them `RENAMED`, an earlier one). Otherwise the replace stays on today's path (drop, then make): a plain view made materialized
 /// (`view_to_materialized`, which handles its questions, hidden columns and `made_from`), a topic's view, a view that publishes.
 async fn staged_fits(lake: &Lake, here: &str, d: &Ddl, new: bool) -> Result<bool> {
     let Ddl::Replacing { then, .. } = d else { return Ok(false) };

@@ -223,11 +223,15 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    materialized view of the set is made under a staged name (`sys::next`, one job's for all), over the staged ones it reads, plain
    views of the set written into it, and filled while the old ones answer. Then the old ones' runs are held still, the new ones
    brought up to date in order, and under the lake's lock `read_as_far` compares: each new one has surely read every row of the
-   tables outside the set that the old one can have shown, however many views are between, so no answer goes back. One behind: let
-   go, wait, again, and after five tries refused (55006) with the old ones as they were. The commit (`swap_all`) writes every
-   entry with the names and the query its statement gave (`unstaged`), never a staged one. A set with one view that can't be made
-   beside (`fits_beside`: fed by a topic, published, EMIT, turned plain or materialized, …) is dropped first and made again whole
-   (`remade`), as the plan says. What a stopped leader left goes together (`replace::drop_stale_staged`). `cargo test --lib a_view_set_`
+   tables outside the set that the old one can have shown, however many views are between, so no answer goes back; from that look to the
+   commit the writes wait of every such table that an old view kept in each write's commit reads, itself or through others of the
+   set, or looks up (`sources_held`). One behind: let go, wait, again; at the fifth try those writes wait from before the new ones'
+   runs, 5 s at most (`HELD_MOST`), and one still behind is refused (55006) with the old ones as they were. The commit (`swap_all`)
+   writes every entry with the names and the query its statement gave (`unstaged`), never a staged one, and leaves the views in the
+   shares that hand them out: no commit after it is part of the swap, so an error past it is logged, not the apply's. A set with one
+   view that can't be made beside (`fits_beside`: fed by a topic, published, EMIT FINAL or a stream join as it is or will be, turned
+   plain or materialized, …) is dropped first and made again whole (`remade`), as the plan says, or the apply's answer where only
+   making it tells (`dropped_first`). What a stopped leader left goes together (`replace::drop_stale_staged`). `cargo test --lib a_view_set_`
    Not held yet, by a view replaced alone either: a query planned before a swap and scanned after it reads the old view by the new
    one's `$deleted` (`query::dead`) and log start (`query::listed`), so old versions count too, or rows are missed; the ignored test
    `a_view_replaced_between_a_querys_plan_and_its_scan_is_read_whole` shows it.

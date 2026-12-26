@@ -982,6 +982,9 @@ async fn followers<'a>(lake: &Lake, objects: &'a [Declared], name: &str) -> Resu
     Ok((out, other))
 }
 
+/// What a plan, or the apply where the plan couldn't tell, says of views that aren't swapped in together.
+const DROPPED_FIRST: &str = "are dropped first";
+
 /// How the views of `set`, made again together by `sqls`, take the old ones' place (`ddl::remake`), as the plan says it: made beside
 /// them, whose rows are kept twice until then, or dropped first. None for one view, or where a statement can't be told yet.
 async fn how_together(lake: &Lake, set: &[&Declared], sqls: &[String], scope: &crate::rights::Scope) -> Result<Option<String>> {
@@ -993,13 +996,15 @@ async fn how_together(lake: &Lake, set: &[&Declared], sqls: &[String], scope: &c
     let names: Vec<String> = set.iter().map(|d| d.name.clone()).collect();
     let all = names.join(", ");
     if !crate::ddl::fits_beside(lake, &views, &names, scope).await? {
-        return Ok(Some(format!("{all} are dropped first, and missing while they are made again")));
+        return Ok(Some(format!("{all} {DROPPED_FIRST}, and missing while they are made again")));
     }
-    let mut kept = vec![];
+    let mut rows = 0;
     for name in &names {
-        kept.extend(lake.cat.get::<TableMeta>(&crate::store::table_key(name)).await?.map(|_| name.as_str()));
+        if lake.cat.meta(&crate::store::table_key(name)).await?.is_some() {
+            // (counted as a query does: the records count what a run replaced too, which the new view starts without)
+            rows += crate::constraints::counted(lake, &format!("SELECT count(*) FROM {}", crate::objects::name_sql(name)), lake.visible()).await?;
+        }
     }
-    let rows: u64 = crate::rerun::held(lake, &kept, lake.visible()).await?.iter().map(|h| h.filed + h.rest).sum();
     Ok(Some(format!("{all} are made beside the old ones, then swapped in together: their rows are kept twice until then ({rows} {})", if rows == 1 { "row" } else { "rows" })))
 }
 
@@ -1311,7 +1316,11 @@ async fn statements(app: &App, p: &Project, plan: &Plan, record: &mut Record, wh
     for (i, s) in steps.iter().filter(|s| s.mark != "▶" && s.mark != "!").enumerate() {
         let mut what = None;
         if s.sql.len() > 1 && matches!(s.kind.as_str(), "view" | "materialized view") {
-            together(app, &s.sql, &values, &who, format!("{job}:b{i}")).await.with_context(|| format!("{} {}", s.kind, s.name))?;
+            let made = together(app, &s.sql, &values, &who, format!("{job}:b{i}")).await.with_context(|| format!("{} {}", s.kind, s.name))?;
+            // (told only once the first of them was made, where the plan couldn't)
+            if made["dropped_first"] == true && !s.what.contains(DROPPED_FIRST) {
+                what = Some(format!("{}; one can't be made beside the old one after all: they {DROPPED_FIRST}, and missing while they are made again", s.what));
+            }
         } else {
             for (j, sql) in s.sql.iter().enumerate() {
                 match script(app, sql, &values, who.clone(), Some(format!("{job}:b{i}.{j}"))).await {

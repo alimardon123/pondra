@@ -213,8 +213,9 @@ A database keeps the environment its first apply names (`env`, or `dev` for a br
   them, all of them or none: each new one is filled beside the old one, and one commit swaps them all, so
   nobody finds one missing, or a new one over an old one. Their rows are kept twice until then, and the plan
   says how many. Where one of them can't be made beside the old one (it is fed by a topic, published for other
-  engines, or keeps its rows by `EMIT`), the plan says that they are dropped first: if the server stops in the
-  middle of that, apply again.
+  engines, or keeps its rows by `EMIT`), the plan says that they are dropped first, or the apply does where the
+  plan couldn't tell: if the server stops in the middle of that, apply again. Where rows never stop coming to a
+  table they read, writes to it may wait for up to five seconds before the swap.
 - **Drift shows.** An object an apply made and someone changed by hand is listed, and the apply puts it
   back.
 - **One apply at a time**, from the plan it showed. Each statement runs under its own part of the

@@ -27441,10 +27441,10 @@ mod tests {
         }).collect()
     }
 
-    /// `t` and a set over it, each row with its definition's number (`i`): `a`; `b` over `a`; `c`, a plain view over `b`; `d` over `c`.
+    /// `t` and a set over it, each row with its definition's number (`i`): `a`, with a finish (avg, HAVING); `b` over `a`; `c`, a plain view over `b`; `d` over `c`.
     fn numbered_set(i: u32) -> [String; 4] {
         [
-            format!("CREATE OR REPLACE MATERIALIZED VIEW a AS SELECT g, count(*) AS n, max({i}) AS da FROM t GROUP BY g"),
+            format!("CREATE OR REPLACE MATERIALIZED VIEW a AS SELECT g, count(*) AS n, avg(g) AS mean, max({i}) AS da FROM t GROUP BY g HAVING count(*) > 0"),
             format!("CREATE OR REPLACE MATERIALIZED VIEW b AS SELECT a.n % 2 AS odd, sum(a.n) AS n, min(da) AS da, max({i}) AS db FROM a GROUP BY a.n % 2"),
             format!("CREATE OR REPLACE VIEW c AS SELECT odd, b.n, da, db, {i} AS dc FROM b"),
             format!("CREATE OR REPLACE MATERIALIZED VIEW d AS SELECT c.dc, sum(c.n) AS n, min(da) AS da, min(db) AS db, max({i}) AS dd FROM c GROUP BY c.dc"),
@@ -27541,6 +27541,7 @@ mod tests {
                 (table.folder, table.files, table.finish) = (None, vec![], table.finish);
                 assert!(!table.live().any(|(_, c, _)| c.contains("$next-")), "{v}'s columns");
                 assert!(!serde_json::to_string(&table.finish).unwrap().contains("$next-"), "{v}'s finishing query");
+                assert_eq!(table.finish.is_some(), *v == "a", "{v}'s finishing query");
             }
             let d: crate::views::View = app.lake.cat.get(&crate::views::view_key("d")).await.unwrap().unwrap();
             assert_eq!(d.from, ["c"], "d was made from the plain view c");
@@ -27685,7 +27686,6 @@ mod tests {
         .await
     }
 
-    /// One view that doesn't fit a staged make, and the whole set is dropped first, as before: here one whose table publishes, one with
     /// A write that comes between the look that the new views have read as far as the old ones (`ddl::read_as_far`) and the swap waits,
     /// where the old view kept in each write's commit would show it and the new one, run after it, not: a table read through another view
     /// of the set, and one the old view looks up (whose writes wait for the lake's lock too).
@@ -27781,6 +27781,7 @@ mod tests {
         .await
     }
 
+    /// One view that doesn't fit a staged make, and the whole set is dropped first, as before: here one whose table publishes, one with
     /// EMIT FINAL, one made plain, a query whose alias is a view's name, and a plain view outside the set between two of it. Its
     /// answers are the new ones all the same.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -27801,9 +27802,10 @@ mod tests {
             };
             assert!(fits(a, b).await);
             assert!(!fits(a, "CREATE OR REPLACE VIEW b AS SELECT n FROM a").await, "one made plain");
+            assert!(!fits(a, "CREATE OR REPLACE MATERIALIZED VIEW b AS SELECT date_bin(INTERVAL '1 minute', ts) AS w, count(*) AS n FROM a GROUP BY 1 EMIT FINAL").await, "one that will append");
             let aliased = "CREATE OR REPLACE MATERIALIZED VIEW b AS SELECT a.n, count(*) AS m, max(5) AS five FROM a AS a GROUP BY a.n";
             assert!(!fits(a, aliased).await, "an alias that is a view's name");
-            remade(&app, &[a, aliased]).await.unwrap();
+            assert_eq!(remade(&app, &[a, aliased]).await.unwrap()["dropped_first"], true, "and its answer says so");
             assert_eq!(run_sql(&app, &node, "SELECT n, m, five FROM b ORDER BY n").await.unwrap(), "1 1 5\n2 1 5");
             let mut table = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("a")).await.unwrap().unwrap();
             table.publish = vec!["delta".into()];
@@ -27812,10 +27814,15 @@ mod tests {
             remade(&app, &[a, b]).await.unwrap();
             assert_eq!(run_sql(&app, &node, "SELECT n, m FROM b ORDER BY n").await.unwrap(), "1 1\n2 1");
             assert!(fits(a, b).await, "made again, it publishes nothing");
+            // (a new plain view may not take an index's name, as `create_view` has it: refused, and nothing is left)
+            run_sql(&app, &node, "CREATE INDEX taken ON t (g)").await.unwrap();
+            let e = remade(&app, &[a, b, "CREATE OR REPLACE VIEW taken AS SELECT n FROM b"]).await.expect_err("an index has the name");
+            assert!(format!("{e:#}").contains("an index has the name"), "{e:#}");
+            assert!(staged_keys(&app).await.is_empty(), "no $next- key is left");
             // (told only once it is made: it would read the old `a` through `seen`)
             run_sql(&app, &node, "CREATE VIEW seen AS SELECT g, n FROM a").await.unwrap();
             let (more, through) = (a.replace("count(*)", "count(*) + 10"), "CREATE OR REPLACE MATERIALIZED VIEW b AS SELECT n, count(*) AS m FROM seen GROUP BY n");
-            remade(&app, &[&more, through]).await.unwrap();
+            assert_eq!(remade(&app, &[&more, through]).await.unwrap()["dropped_first"], true);
             assert_eq!(run_sql(&app, &node, "SELECT n, m FROM b ORDER BY n").await.unwrap(), "11 1\n12 1", "b reads the new a");
             assert!(staged_keys(&app).await.is_empty(), "no $next- key is left");
             per1_made(&app, &node).await;
@@ -27850,6 +27857,33 @@ mod tests {
             let rows = planned.collect().await.unwrap();
             let got = datafusion::arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string();
             assert!(got.contains("| 4 "), "RACE: every state of b sums to 4, and the query said\n{got}");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// An apply whose plan said that views are swapped in together, and that finds as it makes them that they can't be (one reads another
+    /// through a view made by hand), says that they were dropped first; one whose new query says it is told by the plan.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_apply_says_when_a_view_set_is_dropped_first() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let ask = |verb: crate::apply::Verb, views: &str| {
+                let files = [("pondra.toml", "[project]\nname = \"sales\"\n".to_string()), ("objects/a.sql", format!("CREATE TABLE t (id INT, at TIMESTAMP);\n{views}"))];
+                let ask = crate::apply::Ask { files: files.into_iter().map(|(p, t)| (p.to_string(), t)).collect(), ..Default::default() };
+                crate::apply::ask(&app, verb, ask, crate::routines::Who::signed(node.clone(), node.role, false))
+            };
+            let first = "CREATE MATERIALIZED VIEW a AS SELECT id, at FROM t;\nCREATE MATERIALIZED VIEW b AS SELECT id, count(*) AS n FROM a GROUP BY id;\n";
+            ask(crate::apply::Verb::Apply, first).await.unwrap();
+            run_sql(&app, &node, "INSERT INTO t VALUES (1, '2026-01-01 00:00:00'), (1, '2026-01-01 00:00:01')").await.unwrap();
+            run_sql(&app, &node, "CREATE VIEW byhand AS SELECT id FROM a").await.unwrap();
+            let changed = first.replace("SELECT id, at", "SELECT id, 1 AS one, at");
+            let done = ask(crate::apply::Verb::Apply, &changed.replace("FROM a GROUP BY", "FROM a JOIN byhand USING (id) GROUP BY")).await.unwrap().to_string();
+            assert!(done.contains("are made beside the old ones") && done.contains("they are dropped first"), "{done}");
+            let once = first.replace("SELECT id, at", "SELECT id, 2 AS two, at").replace("SELECT id, count(*) AS n FROM a GROUP BY id", "SELECT date_bin(INTERVAL '1 minute', at) AS w, count(*) AS n FROM a GROUP BY 1 EMIT FINAL");
+            let plan = ask(crate::apply::Verb::Plan, &once).await.unwrap().to_string();
+            assert!(plan.contains("a, b are dropped first") && !plan.contains("beside the old"), "{plan}");
             marks.abort();
         }
         .await
@@ -27949,7 +27983,11 @@ mod tests {
 
             // Two views with one follower, and the plain view one of them was made from.
             let two = first.replace("count(*) AS n FROM pv", "count(*) AS n1 FROM pv").replace("SELECT v, count(*) AS n FROM t", "SELECT v, count(*) AS n2 FROM t").replace("mv.n, mw.n AS w", "mv.n1 AS n, mw.n2");
-            apply(&two.replace("v > 0", "v > 2")).await.unwrap();
+            for sql in ["INSERT INTO t VALUES (3, 2)", "REFRESH MATERIALIZED VIEW top", "DELETE FROM t WHERE id = 3 AND v = 2", "REFRESH MATERIALIZED VIEW top"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let done = apply(&two.replace("v > 0", "v > 2")).await.unwrap().to_string();
+            assert!(done.contains("their rows are kept twice until then (11 rows)"), "each's 3, mv's 2, mw's 4 and top's 2, none that a run or a change took out: {done}");
             assert_eq!(run_sql(&app, &node, "SELECT id, n, n2 FROM top ORDER BY id").await.unwrap(), "1 1 1");
             let shared = "SELECT share, \"table\" FROM pondra.shares ORDER BY 2";
             assert_eq!(run_sql(&app, &node, shared).await.unwrap(), "out alone\nout each", "made again, and shared as it was");
