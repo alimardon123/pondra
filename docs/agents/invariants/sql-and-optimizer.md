@@ -271,7 +271,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    where the memory pool refuses the table's growth, the groups so far go up as they are and the rest of the input, that
    batch first, goes to DataFusion's partial aggregate, whose numbers EXPLAIN ANALYZE adds to its own: a partial aggregate may send a group up twice, and the final one merges them. `FewGroups`, last of the
    physical rules, does so for a partial aggregate of one grouping set over input in no order, with no limit, no dynamic
-   filter and no DISTINCT or ordered aggregate, whose keys are fixed-width, boolean or view columns, two or more of
+   filter and no DISTINCT or ordered aggregate (a key that a filter gives one value in every row is no order: our DataFusion's
+   `AggregateExec` leaves it out, where the published one finds such input's groups a row at a time: TPC-DS q78 0.70 of the time, q39
+   0.76), whose keys are fixed-width, boolean or view columns, two or more of
    them or one string (one fixed-width key DataFusion finds about as fast); it stays that aggregate to everything that
    looks at a plan (`shown`, 480). TPC-H SF10 hot, both nodes up and
    interleaved in both orders: q1 0.89-0.92x with the rule on against off in one program (0.93x against main); q4, q5
@@ -488,3 +490,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `WITH RECURSIVE … UNION` keeps the rows whose numbers go up: with entries of half a hash, a row that shared one was numbered
    after its batch, and the rows between were lost. An entry holds the whole hash, or what its equality is decided by.
    `cargo test -p datafusion-physical-plan --lib groups_are_numbered_in_the_order_they_are_met`
+628. **An optimizer rule that changes the plan says so** (`Transformed::yes`), a rule of ours or of DataFusion's (ADR-157). The
+   optimizer passes over a rule that said it changed nothing until another one changes the plan, so a rule that did and didn't say
+   it leaves the others looking at a plan they never saw. A schema worked out again over the same steps is no change (`true_keys`
+   puts the keys right that way). A debug build stops at such a rule: every unit test that plans a query checks all of them.
+   `cargo test -p datafusion-optimizer --lib a_rule_is_asked_again_only_of_a_plan_it_has_not_seen`, in the
+   copy's own workspace (`docs/agents/raise-datafusion.md`, step 4)
