@@ -619,7 +619,7 @@ mod tests {
             ctx.sql(&sql).await?.collect().await?;
         }
         let (s, places) = (ctx.table_provider("s").await?, ctx.table_provider("p").await?);
-        ctx.register_table("sent", Arc::new(Told(s, 200_000, vec![(5000, 5089), (5000, 5006), (0, 4)])))?;
+        ctx.register_table("sent", Arc::new(Told(s, 600_000, vec![(5000, 5089), (5000, 5006), (0, 4)])))?;
         ctx.register_table("places", Arc::new(Told(places, 4, vec![(0, 3), (0, 2)])))?;
         Ok(ctx)
     }
