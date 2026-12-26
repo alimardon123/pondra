@@ -57,6 +57,25 @@ const isChange = (sql) => { const c = code(sql); return !c.includes(";") && /^\s
 
 const varName = (n) => { if (!/^[A-Za-z_]\w*$/.test(n)) throw new Error(`${n}: not a variable's name (letters, digits and _, not first a digit)`); return n; };
 
+/** An open answer's lines as they come, the node's empty keep-alives left out; leaving the loop ends the answer. (Read by a
+ * reader: Safari's streams can't be looped over.) */
+async function* linesOf(body) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let rest = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      const lines = (rest + decoder.decode(value, { stream: true })).split("\n");
+      rest = lines.pop();
+      yield* lines.filter((line) => line.trim());
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
 /** A call's arguments, `[how it is named, value]` each, and as the parameters `$p0`, `$p1`…: a last plain object is
  * arguments by name (a struct is given by its parameter's name). */
 function given(args) {
@@ -643,10 +662,11 @@ export class Pondra extends Statements {
    * new rows (with GROUP BY, kept per key; a query ending EMIT FINAL keeps each window or session once, when
    * it's over); its other options as `CREATE MATERIALIZED VIEW … WITH (…)` takes them: `{ lateness: "10 seconds" }`
    * or `{ join: "streams", time: "ts", within_secs: 600 }`.
-   * `{ temporary: true }`: this connection's only.
+   * `{ temporary: true }`: this connection's only. A view takes the place of one of its name unless `{ replace: false }`,
+   * a materialized one with `{ replace: true }`; `{ if_not_exists: true }`: one that is there stays as it is.
    * Resolves to the node's answer for the CREATE (`{ view: name }`), and a refusal rejects here, naming what
    * the node refused (a table the query names that isn't there, say). Read the view with `db.table(name)`. */
-  async view(name, query, { materialized, temporary = false, replace, ...options } = {}) {
+  async view(name, query, { materialized, temporary = false, replace, ifNotExists, if_not_exists = ifNotExists, ...options } = {}) {
     const opts = Object.entries(options);
     if (materialized === undefined && opts.length) { // (up to 0.22, view() made every view a materialized one)
       console.warn("view(…) with a materialized view's options: pass { materialized: true } (a view is a stored query unless asked)");
@@ -655,7 +675,7 @@ export class Pondra extends Statements {
     if (!materialized && opts.length) throw new Error(`${opts.map(([k]) => k).join(", ")}: options of a materialized view ({ materialized: true })`);
     if (typeof query === "string" && !isQuery(query)) throw new Error("view(name, query): the query is a SELECT (or WITH, VALUES…), not a statement");
     const frame = typeof query === "string" ? this.sql(query) : query;
-    return frame.toView(name, { temporary, materialized, replace, ...options });
+    return frame.toView(name, { temporary, materialized, replace, if_not_exists, ...options });
   }
 
   /** The current row of one key of a keyed table, or null. */
@@ -692,17 +712,10 @@ export class Pondra extends Statements {
   async *watch(table, { after, changes } = {}) {
     const q = ["marks=true", after == null ? "" : `after=${after}`, changes ? "changes=true" : ""].filter(Boolean).join("&");
     const r = await this.request("GET", `/watch/${table}?${q}`);
-    const decoder = new TextDecoder();
-    let rest = "";
-    for await (const chunk of r.body) {
-      const lines = (rest + decoder.decode(chunk, { stream: true })).split("\n");
-      rest = lines.pop();
-      for (const line of lines) {
-        if (!line) continue;
-        const row = fromJson(line);
-        if ("_after" in row && Object.keys(row).length === 1) this.position = row._after; // (a mark: where to resume)
-        else yield row;
-      }
+    for await (const line of linesOf(r.body)) {
+      const row = fromJson(line);
+      if ("_after" in row && Object.keys(row).length === 1) this.position = row._after; // (a mark: where to resume)
+      else yield row;
     }
   }
 
@@ -712,22 +725,11 @@ export class Pondra extends Statements {
    *   for await (const rows of db.live("SELECT region, sum(amount) AS total FROM orders GROUP BY region")) redraw(rows); */
   async *live(sql, { params = {}, everyMs } = {}) {
     const r = await this.request("POST", "/live" + (everyMs ? `?every_ms=${everyMs}` : ""), requestJson(sql, params), "application/json", true);
-    const decoder = new TextDecoder();
-    let rest = "";
-    try {
-      for await (const chunk of r.body) {
-        const lines = (rest + decoder.decode(chunk, { stream: true })).split("\n");
-        rest = lines.pop();
-        for (const line of lines) {
-          if (!line.trim()) continue; // (the node's keep-alive)
-          const answer = fromJson(line);
-          if (answer.error) throw new Error(answer.error);
-          this.position = answer.at;
-          yield answer.rows;
-        }
-      }
-    } finally {
-      await r.body.cancel().catch(() => {});
+    for await (const line of linesOf(r.body)) {
+      const answer = fromJson(line);
+      if (answer.error) throw new Error(answer.error);
+      this.position = answer.at;
+      yield answer.rows;
     }
   }
 

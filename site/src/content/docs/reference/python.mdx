@@ -389,8 +389,8 @@ quoted for you.
 |---|---|
 | `db.create_table(name, columns, primary_key=, if_not_exists=, replace=, **options)` | A new, empty table: `columns` maps each name to its SQL type and what follows it. Every other option is one of `WITH`'s: partition_by, order_by, retention, ttl, file_format … `db.create_table("orders", {"id": "BIGINT", "amount": "DECIMAL(10, 2) NOT NULL"}, primary_key="id")` |
 | `db.clone_table(name, source, shallow=, if_not_exists=)` | A new table `name` that starts as a copy of `source`, with none of its files copied until one of them changes. |
-| `db.alter_table(name, if_exists=, add_column=, drop_column=, rename_column=, alter_type=, rename_to=, set=, reset=, set_tags=, unset_tag=)` | Changes a table. In one call, any of `add_column`, `drop_column`, `rename_column`, `alter_type`, `set` and `reset`; or one of `rename_to`, `set_tags` and `unset_tag`. A tag with no value is null. `db.alter_table("orders", add_column={"note": "TEXT"}, rename_column={"qty": "quantity"}, set={"retention": "7 days"})` |
-| `db.drop_table(name, if_exists=, cascade=)` | Drops a table; `undrop_table` brings it back. `cascade`: the views that read it too. |
+| `db.alter_table(name, if_exists=, add_column=, drop_column=, rename_column=, alter_type=, set_default=, drop_default=, set_not_null=, drop_not_null=, add_constraint=, drop_constraint=, move_column=, rename_constraint=, validate_constraint=, rename_to=, set=, reset=, set_tags=, unset_tag=)` | Changes a table. In one call, any of `add_column`, `drop_column`, `rename_column`, `alter_type`, `set_default` (a value is SQL, or `lit(…)`), `drop_default`, `set_not_null`, `drop_not_null`, `add_constraint` (each name with its SQL), `drop_constraint`, `set` and `reset`; or one of `move_column` (`first`, or `after id`), `rename_constraint`, `validate_constraint`, `rename_to`, `set_tags` and `unset_tag`. A tag with no value is null. `db.alter_table("orders", add_column={"note": "TEXT"}, rename_column={"qty": "quantity"}, set={"retention": "7 days"})` |
+| `db.drop_table(name, if_exists=, cascade=, purge=)` | Drops a table, or a list of them in one commit; `undrop_table` brings it back. `cascade`: the views that read it too. `purge`: its files now, so nothing brings it back. |
 | `db.undrop_table(name)` | Brings a dropped table back, with its rows. |
 | `db.truncate_table(name)` | Empties a table. |
 | `db.restore_table(name, version=, timestamp=)` | Puts a table's rows back as they were at a `version` or at a `timestamp`, in one change that can itself be undone. `db.restore_table("orders", version=12)` |
@@ -403,18 +403,21 @@ quoted for you.
 | `db.refresh_materialized_view(name)` | Works a materialized view out now, one with a schedule too. |
 | `db.create_schema(name, if_not_exists=)` | A new schema. |
 | `db.drop_schema(name, if_exists=, cascade=)` | Drops a schema; `cascade`: everything in it too. |
+| `db.undrop_schema(name)` | Brings a dropped schema back, with what was in it. |
 | `db.alter_schema(name, set=, reset=, set_tags=, unset_tag=)` | Changes what is said of a schema: one of `set`, `reset`, `set_tags` and `unset_tag`. `db.alter_schema("sales", set={"instructions": "Amounts are in euros"})` |
 | `db.create_database(name, clone=, location=, if_not_exists=)` | A new database; with `clone` it starts as a copy of another (a branch), and no file is copied. `db.create_database("dev", clone="prod")` |
 | `db.drop_database(name, if_exists=, purge=)` | Drops a database. `purge`: its files now too, so nothing brings it back. |
+| `db.undrop_database(name)` | Brings a dropped database back. |
 | `db.attach(source, name, **options)` | Another lake, or a Delta, Iceberg or Kafka source, read here as the database `name`. |
 | `db.detach(name, if_exists=)` | Lets go of an attached database; its data stays where it is. |
 | `db.backup_database(place, name=, **options)` | A backup of this database (or of `name`) at a folder or a bucket's address; the next one there copies only what is new. |
-| `db.create_user(name, password=, superuser=, if_not_exists=)` | A user who signs in with a name and a password. |
-| `db.alter_user(name, password=, superuser=)` | A new password for a user, or whether they are a superuser. |
+| `db.create_user(name, password=, superuser=, if_not_exists=, max_queries=, statement_timeout=, max_rows=, max_memory=, measure_checks=, read_only=, writes_to_branch=)` | A user who signs in with a name and a password. Its limits: `max_queries`, `statement_timeout` (`5 minutes`), `max_rows` and `max_memory` (`2 GB`), 0 for none; `measure_checks` is `error`, `notice` or `off`; `read_only`; `writes_to_branch`, true or how long a branch is kept (`1 day`). |
+| `db.alter_user(name, password=, superuser=, max_queries=, statement_timeout=, max_rows=, max_memory=, measure_checks=, read_only=, writes_to_branch=)` | A new password for a user, whether they are a superuser, or the limits `create_user` takes. |
 | `db.drop_user(name, if_exists=)` | Drops a user, with their tokens and grants. |
-| `db.create_role(name, if_not_exists=)` | A role: its members have what it is granted (`grant_role`). |
+| `db.create_role(name, if_not_exists=, max_queries=, statement_timeout=, max_rows=, max_memory=, measure_checks=, read_only=, writes_to_branch=)` | A role: its members have what it is granted (`grant_role`), and its limits, which are those `create_user` takes. `db.create_role("analyst", max_rows=100000, statement_timeout="5 minutes")` |
+| `db.alter_role(name, superuser=, max_queries=, statement_timeout=, max_rows=, max_memory=, measure_checks=, read_only=, writes_to_branch=)` | Whether a role's members are superusers, or the limits `create_user` takes. |
 | `db.drop_role(name, if_exists=)` | Drops a role and what was granted to it. |
-| `db.grant(privileges, on=, to=, columns=, where=)` | Lets a user or a role do something, on some `columns` only or on the rows where `where` holds. `on` is a table, or says its kind: `schema sales`, `all tables in schema sales`, `share acme`. `to` is a name or a list of them, `public`, or for a share `recipient acme`. `db.grant("select", on="orders", to="ana", where="region = 'EU'")` |
+| `db.grant(privileges, on=, to=, columns=, where=)` | Lets a user or a role do something, on some `columns` only or on the rows where `where` holds. `on` is a table, or says its kind: `schema sales`, `all tables in schema sales`, `share acme`, `secret shop`, `connection incoming`. `to` is a name or a list of them, `public`, or for a share `recipient acme`. `db.grant("select", on="orders", to="ana", where="region = 'EU'")` |
 | `db.revoke(privileges, on=, from_=, columns=)` | Takes a grant back. `db.revoke("select", on="orders", from_="ana")` |
 | `db.grant_role(role, to=)` | Makes a user (or a role) a member of a role. `db.grant_role("analyst", to="ana")` |
 | `db.revoke_role(role, from_=)` | Takes a user (or a role) out of a role. `db.revoke_role("analyst", from_="ana")` |
@@ -422,12 +425,15 @@ quoted for you.
 | `db.drop_token(name, user)` | Ends a user's token. |
 | `db.create_secret(name, type, replace=, persistent=, if_not_exists=, **options)` | The keys to a bucket or a service, kept sealed. `db.create_secret("shop", "s3", key_id="…", secret="…", region="eu-west-1", scope="s3://shop")` |
 | `db.drop_secret(name, if_exists=)` | Drops a secret. |
-| `db.create_connection(name, type, replace=, **options)` | A place outside the lake, by a name. `db.create_connection("incoming", "s3", url="s3://shop/in")` |
+| `db.undrop_secret(name)` | Brings a dropped secret back, for 7 days after it went. |
+| `db.create_connection(name, type, replace=, if_not_exists=, **options)` | A place outside the lake, by a name. `db.create_connection("incoming", "s3", url="s3://shop/in")` |
+| `db.alter_connection(name, if_exists=, set=, reset=, rename_to=)` | Changes a connection: one of `set`, `reset` and `rename_to`. `db.alter_connection("incoming", set={"url": "s3://shop/in2"})` |
 | `db.drop_connection(name, if_exists=)` | Drops a connection. |
-| `db.create_share(name, comment=)` | A share: tables that people outside the lake may read, over Delta Sharing. |
-| `db.alter_share(name, add_table=, remove_table=)` | Puts a table in a share, or takes one out. |
+| `db.create_share(name, comment=, if_not_exists=)` | A share: tables that people outside the lake may read, over Delta Sharing. |
+| `db.alter_share(name, add_table=, remove_table=, partition=, shared_as=, with_history=)` | Puts a table in a share, or takes one out. Of the table added: only its rows of one `partition`, under another name (`shared_as`), and with its history. `db.alter_share("acme", add_table="orders", partition={"region": "EU"}, shared_as="sales.orders_eu")` |
 | `db.drop_share(name, if_exists=)` | Drops a share; its tables stay. |
 | `db.create_recipient(name, comment=, expires_in=, if_not_exists=)` | Someone outside who may read shares; the answer's `profile` is what they connect with, shown this once. `grant` gives them a share. |
+| `db.alter_recipient(name, expires_in=, rotate_token=)` | A new token for a recipient (`rotate_token`): the answer's `profile` is shown this once, and the old token ends. `db.alter_recipient("them", rotate_token=True, expires_in="90 days")` |
 | `db.drop_recipient(name, if_exists=)` | Drops a recipient, whose token ends. |
 | `db.drop_function(name, if_exists=, cascade=)` | Drops a function. |
 | `db.drop_procedure(name, if_exists=)` | Drops a procedure. |
@@ -458,14 +464,15 @@ Statements that aren't here are SQL: `db.sql("…")` runs any of them.
 
 ## Views
 
-`db.view(name, query, materialized=None, temporary=False, replace=None, **options)` makes a view
+`db.view(name, query, materialized=None, temporary=False, replace=None, if_not_exists=False, **options)` makes a view
 others read by name, and returns it as a frame. `query` is SQL or a frame.
 
 | Argument | Meaning |
 |---|---|
 | `materialized=True` | keep it up to date with each new row (`CREATE MATERIALIZED VIEW`) instead of running the query when it is read |
 | `temporary=True` | the view is this connection's only, until `close()` |
-| `replace` | for a stored view, `False` refuses to replace one that exists |
+| `replace` | for a stored view, `False` refuses to replace one that exists; a materialized view is replaced with `replace=True` only |
+| `if_not_exists=True` | a view of that name that exists stays as it is |
 | `**options` | the options of a materialized view: `primary_key`, `scd`, `sequence_by`, `delete_when`, `track`, `lateness`, `idle`, `join`, `time`, `within_secs`. See [table options](/pondra/sql/table-options/#materialized-views) |
 
 ```python
