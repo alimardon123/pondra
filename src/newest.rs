@@ -369,7 +369,7 @@ fn first_columns(scan: Arc<dyn ExecutionPlan>, keep: usize) -> Ran<Arc<dyn Execu
 /// The rows of a scan of files that no newer row of the table replaces, their first columns (`keep`): what a scan of columns held in
 /// memory does itself (`hot::leaving`).
 #[derive(Debug)]
-struct NewestExec {
+pub(crate) struct NewestExec {
     input: Arc<dyn ExecutionPlan>,
     key: usize,
     out: Arc<LeftOut>,
