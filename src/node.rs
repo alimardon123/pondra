@@ -27469,9 +27469,10 @@ mod tests {
             let node = crate::auth::Principal::node();
             numbered(&app, &node).await;
             for sql in ["COMMENT ON MATERIALIZED VIEW b IS 'kept'", "COMMENT ON VIEW c IS 'plain'", "CREATE USER ann PASSWORD 'ann-password-1'", "GRANT SELECT ON b TO ann",
-                "CREATE SHARE out", "ALTER SHARE out ADD TABLE b", "ALTER SHARE out ADD TABLE d"] {
+                "CREATE SHARE out", "ALTER SHARE out ADD TABLE b", "ALTER SHARE out ADD TABLE d", "ALTER SHARE out ADD TABLE t"] {
                 run_sql(&app, &node, sql).await.unwrap();
             }
+            let shared = app.lake.cat.get_raw(&crate::shares::share_key("out")).await.unwrap();
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let going = |stop: &std::sync::Arc<std::sync::atomic::AtomicBool>| !stop.load(std::sync::atomic::Ordering::Relaxed);
             let writer = tokio::spawn({
@@ -27495,6 +27496,7 @@ mod tests {
                         assert!(!defs.is_empty() && defs.iter().all(|d| *d == defs[0]) && defs[0] >= newest, "definitions mixed, or an old one after a new: {said:?} after {newest}");
                         newest = defs[0];
                         run_sql(&app, &node, "SELECT * FROM b").await.unwrap_or_else(|e| panic!("b is missing: {e:#}"));
+                        assert_eq!(run_sql(&app, &node, "SELECT \"table\" FROM pondra.shares ORDER BY 1").await.unwrap(), "b\nd\nt", "a share never misses one");
                         for (of, most) in ["a", "d"].iter().zip(&mut most) {
                             let said = run_sql(&app, &node, &format!("SELECT sum(n), count(*) FROM {of}")).await.unwrap_or_else(|e| panic!("{of} is missing: {e:#}"));
                             let (n, rows) = said.split_once(' ').map(|(n, rows)| (n.parse::<i64>().unwrap(), rows.parse::<i64>().unwrap())).unwrap();
@@ -27547,7 +27549,7 @@ mod tests {
             let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
             assert_eq!(run_sql(&app, &ann, "SELECT sum(n) FROM b").await.unwrap(), all, "ann's grant on b stays");
             assert_eq!(run_sql(&app, &node, "SELECT name, comment FROM pondra.objects WHERE comment IS NOT NULL ORDER BY name").await.unwrap(), "b kept\nc plain");
-            assert_eq!(run_sql(&app, &node, "SELECT \"table\" FROM pondra.shares ORDER BY 1").await.unwrap(), "b\nd");
+            assert_eq!(app.lake.cat.get_raw(&crate::shares::share_key("out")).await.unwrap(), shared, "the share was not written: no commit had a view out of it");
             marks.abort();
         }
         .await

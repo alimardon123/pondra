@@ -5908,7 +5908,10 @@ async fn view_dropping_body(lake: &Lake, name: &str, removal: Removal<'_>) -> Re
     }
     gone.extend(crate::rules::whole::tables_of(&view.expect)); // (its whole-table rules' totals: made again, it works them out again)
     let leaving: Vec<(&str, Option<&str>)> = std::iter::once(name).chain(kept.as_deref()).map(|t| (t, None)).collect(); // (its table and its kept one)
-    let (mut unshared, from) = crate::shares::tables_moved(lake, &leaving).await?;
+    let (mut unshared, from) = match removal {
+        Removal::Together => (vec![], vec![]), // (its swap says which leave their shares, `swap_all`; a staged one is in none)
+        _ => crate::shares::tables_moved(lake, &leaving).await?,
+    };
     unshared.extend(crate::views::unlooked(lake, name, &view).await?); // (the tables it joins: plain appends again, unless another joins them)
     // (kept as the statement that makes it again: its rows are worked out from its sources, as they are when it comes back)
     if let Some(by) = by {
@@ -6179,7 +6182,7 @@ pub(crate) async fn readers_through(lake: &Lake, name: &str, follow: &[&str]) ->
 /// leaves `here` as it was. `here` may be a materialized view or a plain view, whose query the commit deletes.
 /// Grants, comments and indexes on `here` are untouched: `view_dropping` takes no `cm/`, `ab/`, `ix/` or `u/` key, and `followers`,
 /// `users::tables_renamed` and `moved` match only `staged`, which has none. A share that hands out `here` hands out the
-/// new one (`shares::given_back`), as the replace's drop takes it out of them. `staged`'s id moves with it (J5a: its marks stay under it), and the marks of `here`'s old view
+/// new one, if it can (`shares::carries`). `staged`'s id moves with it (J5a: its marks stay under it), and the marks of `here`'s old view
 /// go with `view_dropping`'s `gone`. The new view publishes from `staged`'s folder, not `here`'s, so a view that publishes stays on
 /// today's replace path (M1b).
 ///
@@ -6210,14 +6213,21 @@ async fn swap_all(lake: &Lake, pairs: &[(&str, &str)], says: impl Fn(usize, &cra
         staged_runs.push(runs_held(lake, staged, &entry, &view, "replace").await?);
         moves.push(Moving { name: staged.to_string(), to: here.to_string(), entry, says: says(i, &view)?, view });
     }
-    let shared = crate::shares::handing_out(lake, &freed).await?;
     // (the staged ones' move comes before the drops' read, so the drops read the catalog under the hold `renaming` takes)
     let Renaming { mut puts, mut gone, kept, renames, producers, held, readers } = renaming(lake, &moves, &[], &[], &freed).await?;
     puts.extend(beside.0);
     gone.extend(beside.1);
-    // (each share once, for all of them; and a table two of them joined, or one a view of the set that goes joined, once: what either
-    // drop says of it only spares its writes work)
-    let leaving: Vec<(&str, Option<&str>)> = freed.iter().map(|t| (t.as_str(), None)).collect();
+    // (a table that comes back under its name stays in the shares that hand it out, if they can as it now is: this commit is all there is
+    // of the swap, so its recipients never miss it. Each share once, for all of them; and a table two of them joined, or one a view of the
+    // set that goes joined, once: what either drop says of it only spares its writes work)
+    let mut leaving: Vec<(&str, Option<&str>)> = vec![];
+    for t in &freed {
+        let back = match renames.iter().find(|(_, to)| to == t) {
+            Some((from, _)) => lake.cat.meta(&table_key(from)).await?.is_some_and(|m| crate::shares::carries(t, &m).is_ok()),
+            None => false,
+        };
+        leaving.extend((!back).then_some((t.as_str(), None)));
+    }
     puts.extend(crate::shares::tables_moved(lake, &leaving).await?.0);
     let mut put: std::collections::BTreeSet<String> = puts.iter().map(|(k, _)| k.clone()).chain(freed.iter().map(|t| table_key(t))).collect();
     let mut dropping = vec![];
@@ -6237,7 +6247,6 @@ async fn swap_all(lake: &Lake, pairs: &[(&str, &str)], says: impl Fn(usize, &cra
     for d in dropping {
         d.dropped(lake).await;
     }
-    crate::shares::given_back(lake, &shared).await?;
     let renames: Vec<(&str, &str)> = renames.iter().map(|(f, t)| (f.as_str(), t.as_str())).collect();
     after_moved(lake, &renames, &producers);
     drop((held, here_runs, staged_runs));
