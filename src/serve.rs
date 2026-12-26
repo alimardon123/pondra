@@ -625,23 +625,6 @@ impl Point {
     /// The values of its key and of what its rows are to meet, as `checks` (`Asked::checks`), its parameters from `params`.
     pub fn checks(&self, params: &HashMap<String, serde_json::Value>) -> Option<Vec<Check>> { self.asked.checks(&self.meta, params) }
 
-    /// Its parameters' types (`$1`…, in order), as the columns they stand for (or a list of them), a LIMIT's and an OFFSET's as a whole number's.
-    pub fn parameters(&self, sql: &str) -> Vec<DataType> {
-        let n = (1..).take_while(|i| sql.contains(&format!("${i}"))).count();
-        let types: HashMap<&str, &str> = self.meta.columns().collect();
-        let mut out = vec![DataType::Utf8; n];
-        let asked = self.asked.said(&self.meta).map(|(c, v)| (v, types.get(c).and_then(|t| crate::answer::dtype(t).ok()).unwrap_or(DataType::Utf8)));
-        let pages = [&self.limit, &self.offset].into_iter().flatten().map(|v| (v, DataType::Int64));
-        for (v, t) in pages.chain(asked) {
-            let Said::Sent { name: p, each, .. } = v else { continue };
-            let t = if *each { DataType::new_list(t, true) } else { t };
-            if let Some(slot) = p.parse::<usize>().ok().and_then(|i| out.get_mut(i.checked_sub(1)?)) {
-                *slot = t;
-            }
-        }
-        out
-    }
-
     /// What it asks for (`Asked::sought`), its parameters' values taken from `params`. None when SQL answers it: that, or a LIMIT or an
     /// OFFSET that may leave a row out.
     pub fn sought(&self, params: &HashMap<String, serde_json::Value>) -> Option<Sought> {
@@ -699,7 +682,7 @@ impl Point {
 }
 
 /// What `worked_out` keeps of a statement answered without a plan of its own: a point's, a join by key's (`joined`), or one worked out
-/// over a point's rows (`worked`), whose columns are known as it runs (`plan` gives none).
+/// over the rows of either (`worked`), whose columns are known as it runs (`plan` gives none).
 #[derive(Clone)]
 pub enum Plan {
     Point(Arc<Point>),
@@ -713,7 +696,7 @@ impl Plan {
         match self {
             Plan::Point(p) => p,
             Plan::Joined(j) => &j.first,
-            Plan::Worked(w) => &w.rows,
+            Plan::Worked(w) => w.rows.first(),
         }
     }
 
@@ -721,7 +704,8 @@ impl Plan {
     pub fn tables(&self) -> Vec<String> {
         match self {
             Plan::Joined(j) => j.tables().cloned().collect(),
-            _ => vec![self.first().table.clone()],
+            Plan::Point(p) => vec![p.table.clone()],
+            Plan::Worked(w) => w.rows.tables(),
         }
     }
 
@@ -759,14 +743,35 @@ impl Plan {
         }
     }
 
-    /// Its parameters' types: the first table's, as `Point::parameters` has them (a join's other tables take no value).
-    pub fn parameters(&self, sql: &str) -> Vec<DataType> { self.first().parameters(sql) }
+    /// Its parameters' types (`$1`…, in order), as the columns they stand for (or a list of them), a LIMIT's and an OFFSET's as a whole number's.
+    pub fn parameters(&self, sql: &str) -> Vec<DataType> {
+        let first = self.first();
+        let asked: Vec<(&TableMeta, &Asked)> = match self {
+            Plan::Joined(j) => j.asked().collect(),
+            _ => vec![(&first.meta, &first.asked)],
+        };
+        let n = (1..).take_while(|i| sql.contains(&format!("${i}"))).count();
+        let mut out = vec![DataType::Utf8; n];
+        let mut sent = |v: &Said, t: DataType| {
+            let Said::Sent { name: p, each, .. } = v else { return };
+            if let Some(slot) = p.parse::<usize>().ok().and_then(|i| out.get_mut(i.checked_sub(1)?)) {
+                *slot = if *each { DataType::new_list(t, true) } else { t };
+            }
+        };
+        [&first.limit, &first.offset].into_iter().flatten().for_each(|v| sent(v, DataType::Int64));
+        for (meta, asked) in asked {
+            let types: HashMap<&str, &str> = meta.columns().collect();
+            asked.said(meta).for_each(|(c, v)| sent(v, types.get(c).and_then(|t| crate::answer::dtype(t).ok()).unwrap_or(DataType::Utf8)));
+        }
+        out
+    }
 
     /// Whether `scope` may read all of it: each table's key and the columns it names (`point`).
     pub fn readable(&self, scope: &crate::rights::Scope) -> bool {
         match self {
             Plan::Joined(j) => j.readable(scope),
-            _ => self.first().readable(scope),
+            Plan::Point(p) => p.readable(scope),
+            Plan::Worked(w) => w.rows.readable(scope),
         }
     }
 }
@@ -790,7 +795,7 @@ pub async fn plan(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Resul
     Ok(found(lake, sql, scope).await?.filter(|p| !matches!(p, Plan::Worked(_))))
 }
 
-/// `plan`, or a statement worked out over a point's rows (`worked`).
+/// `plan`, or a statement worked out over the rows found (`worked`).
 pub(crate) async fn found(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Option<Plan>> {
     Ok(worked_out(lake, sql).await?.filter(|p| p.readable(scope)))
 }
@@ -893,8 +898,8 @@ impl crate::lake_state::LakeState for TailKeys {
     fn cache(self: Arc<Self>) -> Option<Arc<dyn Charged>> { Some(self.0.clone()) }
 }
 
-/// `sql` as a statement answered without a plan, if it is one: a point (`point_read`), a join by key (`joined::of`), or one worked out over
-/// a point's rows (`worked`). Nothing but these parts: the statement must print back as exactly them.
+/// `sql` as a statement answered without a plan, if it is one: a point (`point_read`), a join by key (`joined`), or one worked out over the
+/// rows of either (`worked`). Nothing but these parts: the statement must print back as exactly them.
 pub(crate) async fn plan_of(lake: &Lake, sql: &str) -> Result<Option<Plan>> {
     use datafusion::sql::sqlparser::ast::*;
     let head = sql.trim_start();
@@ -919,19 +924,34 @@ pub(crate) async fn plan_of(lake: &Lake, sql: &str) -> Result<Option<Plan>> {
     let distinct = s.distinct.as_ref().map(|d| format!("{d} ")).unwrap_or_default();
     let grouped = match &s.group_by { GroupByExpr::Expressions(by, _) if by.is_empty() => String::new(), by => format!(" {by}") };
     let having = s.having.as_ref().map(|h| format!(" HAVING {h}")).unwrap_or_default();
-    if !bare && !(alone && printed == format!("SELECT {distinct}{items} FROM {tables} WHERE {filter}{grouped}{having}{sorted}{paged}")) {
+    if !bare && printed != format!("SELECT {distinct}{items} FROM {tables} WHERE {filter}{grouped}{having}{sorted}{paged}") {
         return Ok(None);
     }
     let Some(read) = read_of(lake, &from.relation).await? else { return Ok(None) };
-    if alone {
-        let point = if bare { point_read(read.clone(), q, s, filter).map(|p| Plan::Point(Arc::new(p))) } else { None };
-        return Ok(point.or_else(|| worked::Worked::of(read, &stmt, filter).map(|w| Plan::Worked(Arc::new(w)))));
+    if alone && bare {
+        if let Some(p) = point_read(read.clone(), q, s, filter) {
+            return Ok(Some(Plan::Point(Arc::new(p))));
+        }
     }
     // (a join reads its tables one after another: the catalog's version tells whether any changed meanwhile, `unplanned`)
-    if lake.cat.version().is_none() {
+    if !alone && lake.cat.version().is_none() {
         return Ok(None);
     }
-    Ok(joined::of(lake, read, &from.joins, more, q, s, filter).await?.map(|j| Plan::Joined(Arc::new(j))))
+    let Some(named) = joined::Named::of(lake, read, &from.joins, more).await? else { return Ok(None) };
+    let ways = named.ways(filter);
+    if !alone && bare {
+        for way in &ways {
+            if let Some(j) = way.joined(q, s)? {
+                return Ok(Some(Plan::Joined(Arc::new(j))));
+            }
+        }
+    }
+    for way in &ways {
+        if let Some(w) = worked::Worked::of(way, &stmt)? {
+            return Ok(Some(Plan::Worked(Arc::new(w))));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
