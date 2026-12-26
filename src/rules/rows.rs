@@ -298,17 +298,29 @@ fn whole_unchecked<'q>(table: &str, columns: &[String], names: &[String], query:
     }
     let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
     let list = columns.iter().map(|c| match at(c) {
-        Some(i) => format!("__pondra_q.c{i} AS {}", q(c)),
+        Some(i) => format!("{GIVEN}.c{i} AS {}", q(c)),
         None => format!("{} AS {}", default(c).unwrap_or_else(|| "NULL".into()), q(c)),
     });
     let aliases = (0..names.len()).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
-    Ok(Whole::Sql(format!("SELECT {} FROM ({query}) AS __pondra_q({aliases})", list.collect::<Vec<_>>().join(", "))))
+    Ok(Whole::Sql(format!("SELECT {} FROM ({query}) AS {GIVEN}({aliases})", list.collect::<Vec<_>>().join(", "))))
 }
+
+/// What an INSERT's query is called where its rows are named for the columns they go to (`whole_unchecked`). Any other list of
+/// names may be shorter than what it names; this one is as long (`short_lists::named`), or a value would be left out unsaid.
+pub(crate) const GIVEN: &str = "__pondra_q";
 
 /// The 42601 for rows `given` wide written into `names` columns, in Postgres's words.
 pub(crate) fn width_refused(table: &str, names: usize, given: usize) -> anyhow::Error {
-    let what = if given > names { "INSERT has more expressions than target columns" } else { "INSERT has more target columns than expressions" };
-    crate::codes::coded("42601", format!("{what} (INSERT INTO {table} names {names} columns, and the query gives {given})"))
+    crate::codes::coded("42601", format!("{} (INSERT INTO {table} names {names} columns, and the query gives {given})", width_words(names, given)))
+}
+
+/// The same where the query is planned, which says how wide a `*` is but not the table's name.
+pub(crate) fn planned_width_refused(names: usize, given: usize) -> datafusion::error::DataFusionError {
+    crate::codes::refused("42601", format!("{} (the INSERT names {names} columns, and its query gives {given})", width_words(names, given)))
+}
+
+fn width_words(names: usize, given: usize) -> &'static str {
+    if given > names { "INSERT has more expressions than target columns" } else { "INSERT has more target columns than expressions" }
 }
 
 #[cfg(test)]

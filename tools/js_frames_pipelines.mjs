@@ -153,6 +153,15 @@ async function misc(dir) {
     await db.readParquet(`${dir}/readable.parquet`).filter(col("v").gt(2)).writeTable("wframe");
     return db.table("wframe").rows();
   });
+  await check("write_by_name", async () => { // (each column into the table's of its name, though the frame has them the other way round)
+    await db.sql("CREATE TABLE wnamed (id INT, qty INT, note VARCHAR DEFAULT 'none')");
+    await db.sql("SELECT $q AS qty, 1 AS id", { q: 100 }).writeTable("wnamed", { mode: "append" });
+    return db.table("wnamed").rows();
+  });
+  await check("write_overwrite_fails", async () => { // (one commit: the old table is there as it was)
+    const why = await db.sql("SELECT CAST(name AS INT) AS n FROM wrows").writeTable("wframe", { mode: "overwrite" }).then(() => "written", () => "refused");
+    return [{ why, kept: (await db.table("wframe").rows()).length }];
+  });
   // Polars' keep and maintain_order, and groupBy's maintainOrder: refused by name where a frame has no
   // row order, before anything runs (each refusal's message, or null if it was taken)
   const refusal = (fn) => {

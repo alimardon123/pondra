@@ -23,7 +23,7 @@
 
   frames_check.py [--only name,…] [--port 8830]      (pondra.spark vs PySpark: spark_check.py)
 """
-import argparse, datetime as dt, io, json, math, os, random, shutil, subprocess, sys, tempfile
+import argparse, datetime as dt, io, json, math, os, random, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "python"))
@@ -271,6 +271,25 @@ def writes(con):
     o.filter(col("id") < 10).write_table("w", mode="append")  # (ids 0-9 twice now)
     w = con.table("w")
     checks = {"write_table: create, then append": w.select(pondra.len()).item() == 110}
+    # An append goes by name, as db.append does: by place, a frame with its columns in another order swapped their values
+    con.sql("CREATE TABLE w_named (id INT, qty INT DEFAULT 9, note VARCHAR)")
+    con.sql("SELECT $q AS qty, 1 AS id", q=100).write_table("w_named", mode="append")
+    con.write_table("w_named", [{"note": "n", "id": 2}], mode="append")
+    SparkSession(con).sql("SELECT 300 AS qty, 3 AS id").write.mode("append").saveAsTable("w_named")
+    SparkSession(con).sql("SELECT 4 AS qty, 400 AS id, 'p' AS x").write.insertInto("w_named")  # (PySpark's insertInto: by place)
+    checks["an append puts each column in the table's of its name"] = [tuple(r.values()) for r in con.table("w_named").sort("id").rows()] == \
+        [(1, 100, None), (2, 9, "n"), (3, 300, None), (4, 400, "p")]
+    # spark.read's options for a table: the moment it is read at (they were dropped with no word), any other refused by name
+    then = str(con.sql("SELECT now() AS t").item())
+    time.sleep(0.05)
+    con.sql("INSERT INTO w_named VALUES (5, 5, 'late')")
+    past = SparkSession(con).read.option("timestampAsOf", then).table("w_named")
+    try:
+        refused = SparkSession(con).read.option("header", True).table("w_named") is None
+    except ValueError as e:
+        refused = "'header'" in str(e)
+    checks["spark.read.option('timestampAsOf').table reads the past, and an option a table doesn't take is refused"] = \
+        past.count() == 4 and SparkSession(con).read.table("w_named").count() == 5 and refused
     w.delete(where=col("id") >= 90)
     w.update({"qty": coalesce_(col("qty"), 0) + 100}, where="id < 5")
     got = {r["id"]: r for r in w.filter(col("id") < 5).rows()}
