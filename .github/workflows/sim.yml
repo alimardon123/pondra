@@ -41,9 +41,7 @@ jobs:
       from: ${{ steps.built.outputs.from }}
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/rust
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: unit # (main's, as the unit tests build them)
@@ -100,9 +98,7 @@ jobs:
       RUST_MIN_STACK: 268435456 # (as its tests need, in release too)
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/rust
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: vortex # (its own: the feature builds other crates)
