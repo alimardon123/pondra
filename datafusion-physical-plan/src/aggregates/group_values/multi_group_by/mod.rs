@@ -26,13 +26,13 @@ pub mod row_backed;
 
 use std::mem;
 
+use crate::aggregates::group_values::GroupValues;
 use crate::aggregates::group_values::multi_group_by::{
     boolean::BooleanGroupValueBuilder, bytes::ByteGroupValueBuilder,
     bytes_view::ByteViewGroupValueBuilder,
     fixed_size_binary::FixedSizeBinaryGroupValueBuilder,
     primitive::PrimitiveGroupValueBuilder, row_backed::RowsGroupColumn,
 };
-use crate::aggregates::group_values::{GroupValues, hash_half, spread};
 use arrow::array::{Array, ArrayRef, BooleanBufferBuilder};
 use arrow::compute::cast;
 use arrow::datatypes::{
@@ -170,6 +170,19 @@ impl GroupIndexView {
     }
 }
 
+/// A hash as two numbers of 4 bytes: an entry of it and a [`GroupIndexView`] is 12 bytes, and would be 16 with a `u64`.
+type HashHalves = [u32; 2];
+
+#[inline]
+fn halves(hash: u64) -> HashHalves {
+    [hash as u32, (hash >> 32) as u32]
+}
+
+#[inline]
+fn whole([low, high]: HashHalves) -> u64 {
+    (high as u64) << 32 | low as u64
+}
+
 /// A [`GroupValues`] that stores multiple columns of group values,
 /// and supports vectorized operators for them
 pub struct GroupValuesColumn<const STREAMING: bool> {
@@ -182,14 +195,14 @@ pub struct GroupValuesColumn<const STREAMING: bool> {
     /// It is a `hashtable` based on `hashbrown`.
     ///
     /// Key and value in the `hashtable`:
-    ///   - The `key` is the [`hash_half`] of the `hash value(u64)` of the `group value`
+    ///   - The `key` is `hash value(u64)` of the `group value`, as [`HashHalves`]
     ///   - The `value` is the `group values` with the same `hash value`
     ///
     /// We don't really store the actual `group values` in `hashtable`,
     /// instead we store the `group indices` pointing to values in `GroupValues`.
     /// And we use [`GroupIndexView`] to represent such `group indices` in table.
     ///
-    map: HashTable<(u32, GroupIndexView)>,
+    map: HashTable<(HashHalves, GroupIndexView)>,
 
     /// The lists for group indices with the same hash value
     ///
@@ -364,43 +377,43 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
         batch_hashes.resize(n_rows, 0);
         create_hashes(cols, &self.random_state, batch_hashes)?;
 
-        for (row, &hash) in batch_hashes.iter().enumerate() {
-            let target_hash = hash_half(hash);
-            let hash = spread(target_hash);
-            let entry = self.map.find_mut(hash, |(exist_hash, group_idx_view)| {
-                // It is ensured to be inlined in `scalarized_intern`
-                debug_assert!(!group_idx_view.is_non_inlined());
+        for (row, &target_hash) in batch_hashes.iter().enumerate() {
+            let entry = self
+                .map
+                .find_mut(target_hash, |(exist_hash, group_idx_view)| {
+                    // It is ensured to be inlined in `scalarized_intern`
+                    debug_assert!(!group_idx_view.is_non_inlined());
 
-                // Somewhat surprisingly, this closure can be called even if the
-                // hash doesn't match, so check the hash first with an integer
-                // comparison first avoid the more expensive comparison with
-                // group value. https://github.com/apache/datafusion/pull/11718
-                if target_hash != *exist_hash {
-                    return false;
-                }
-
-                fn check_row_equal(
-                    array_row: &dyn GroupColumn,
-                    lhs_row: usize,
-                    array: &ArrayRef,
-                    rhs_row: usize,
-                ) -> bool {
-                    array_row.equal_to(lhs_row, array, rhs_row)
-                }
-
-                for (i, group_val) in self.group_values.iter().enumerate() {
-                    if !check_row_equal(
-                        group_val.as_ref(),
-                        group_idx_view.value(),
-                        &cols[i],
-                        row,
-                    ) {
+                    // Somewhat surprisingly, this closure can be called even if the
+                    // hash doesn't match, so check the hash first with an integer
+                    // comparison first avoid the more expensive comparison with
+                    // group value. https://github.com/apache/datafusion/pull/11718
+                    if target_hash != whole(*exist_hash) {
                         return false;
                     }
-                }
 
-                true
-            });
+                    fn check_row_equal(
+                        array_row: &dyn GroupColumn,
+                        lhs_row: usize,
+                        array: &ArrayRef,
+                        rhs_row: usize,
+                    ) -> bool {
+                        array_row.equal_to(lhs_row, array, rhs_row)
+                    }
+
+                    for (i, group_val) in self.group_values.iter().enumerate() {
+                        if !check_row_equal(
+                            group_val.as_ref(),
+                            group_idx_view.value(),
+                            &cols[i],
+                            row,
+                        ) {
+                            return false;
+                        }
+                    }
+
+                    true
+                });
 
             let group_idx = match entry {
                 // Existing group_index for this group value
@@ -425,9 +438,9 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
 
                     // for hasher function, use precomputed hash value
                     self.map.insert_unique(
-                        hash,
-                        (target_hash, GroupIndexView::new_inlined(group_idx)),
-                        |(half, _group_index)| spread(*half),
+                        target_hash,
+                        (halves(target_hash), GroupIndexView::new_inlined(group_idx)),
+                        |(hash, _group_index)| whole(*hash),
                     );
                     group_idx
                 }
@@ -529,12 +542,11 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
             .equal_to_group_indices
             .clear();
 
-        for (row, &hash) in batch_hashes.iter().enumerate() {
-            let target_hash = hash_half(hash);
+        for (row, &target_hash) in batch_hashes.iter().enumerate() {
             let entry = self.map.entry(
-                spread(target_hash),
-                |(exist_hash, _)| target_hash == *exist_hash,
-                |(half, _)| spread(*half),
+                target_hash,
+                |(exist_hash, _)| target_hash == whole(*exist_hash),
+                |(hash, _)| whole(*hash),
             );
 
             let group_index_view = match entry {
@@ -547,7 +559,7 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
                     let group_index_view = GroupIndexView::new_inlined(current_group_idx);
 
                     // Insert the `group index view` and its hash into `map`
-                    entry.insert((target_hash, group_index_view));
+                    entry.insert((halves(target_hash), group_index_view));
 
                     // Add row index to `vectorized_append_row_indices`
                     self.vectorized_operation_buffers
@@ -759,13 +771,13 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
         let mut map = mem::take(&mut self.map);
 
         for &row in &self.vectorized_operation_buffers.remaining_row_indices {
-            let target_hash = hash_half(batch_hashes[row]);
-            let entry = map.find_mut(spread(target_hash), |(exist_hash, _)| {
+            let target_hash = batch_hashes[row];
+            let entry = map.find_mut(target_hash, |(exist_hash, _)| {
                 // Somewhat surprisingly, this closure can be called even if the
                 // hash doesn't match, so check the hash first with an integer
                 // comparison first avoid the more expensive comparison with
                 // group value. https://github.com/apache/datafusion/pull/11718
-                target_hash == *exist_hash
+                target_hash == whole(*exist_hash)
             });
 
             // Only `rows` having the same hash value with `exist rows` but different value
@@ -879,8 +891,7 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
     /// Return group indices of the hash, also if its `group_index_view` is non-inlined
     #[cfg(test)]
     fn get_indices_by_hash(&self, hash: u64) -> Option<(Vec<usize>, GroupIndexView)> {
-        let hash = hash_half(hash);
-        let entry = (self.map).find(spread(hash), |(exist_hash, _)| hash == *exist_hash);
+        let entry = (self.map).find(hash, |(exist_hash, _)| hash == whole(*exist_hash));
 
         match entry {
             Some((_, group_index_view)) => {
@@ -1339,11 +1350,12 @@ mod tests {
     use datafusion_expr::EmitTo;
 
     use crate::aggregates::group_values::{
-        GroupValues, hash_half, multi_group_by::GroupValuesColumn, spread,
+        GroupValues, multi_group_by::GroupValuesColumn,
     };
 
     use super::{
-        GroupIndexView, group_column_supported_type, make_group_column, supported_schema,
+        GroupIndexView, group_column_supported_type, halves, make_group_column,
+        supported_schema, whole,
     };
 
     /// A mixed group-by key of several native columns plus one nested column
@@ -2504,6 +2516,36 @@ mod tests {
         }
     }
 
+    /// What a `WITH RECURSIVE … UNION` keeps its new rows by: with entries of half a hash, two of these many rows were
+    /// taken for the same at first, and the later one was numbered after its batch.
+    #[test]
+    fn groups_are_numbered_in_the_order_they_are_met() -> datafusion_common::Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let mut group_values = GroupValuesColumn::<false>::try_new(schema)?;
+        let mut groups = vec![];
+        for _ in 0..2 {
+            for first in (0..400_000i64).step_by(8_000) {
+                let rows = first..first + 8_000;
+                let a: ArrayRef = Arc::new(Int64Array::from_iter_values(
+                    rows.clone().map(|i| i / 1_000),
+                ));
+                let b: ArrayRef = Arc::new(Int64Array::from_iter_values(
+                    rows.clone().map(|i| i % 1_000),
+                ));
+                group_values.intern(&[a, b], &mut groups)?;
+                assert!(
+                    rows.map(|i| i as usize).eq(groups.iter().copied()),
+                    "{first}"
+                );
+            }
+        }
+        assert_eq!(group_values.len(), 400_000);
+        Ok(())
+    }
+
     fn insert_inline_group_index_view(
         group_values: &mut GroupValuesColumn<false>,
         hash_key: u64,
@@ -2511,9 +2553,9 @@ mod tests {
     ) {
         let group_index_view = GroupIndexView::new_inlined(group_index);
         group_values.map.insert_unique(
-            spread(hash_half(hash_key)),
-            (hash_half(hash_key), group_index_view),
-            |(half, _)| spread(*half),
+            hash_key,
+            (halves(hash_key), group_index_view),
+            |(hash, _)| whole(*hash),
         );
     }
 
@@ -2526,9 +2568,9 @@ mod tests {
         let group_index_view = GroupIndexView::new_non_inlined(list_offset);
         group_values.group_index_lists.push(group_indices);
         group_values.map.insert_unique(
-            spread(hash_half(hash_key)),
-            (hash_half(hash_key), group_index_view),
-            |(half, _)| spread(*half),
+            hash_key,
+            (halves(hash_key), group_index_view),
+            |(hash, _)| whole(*hash),
         );
     }
 }
