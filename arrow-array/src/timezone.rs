@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-176.
 
 //! Timezone for timestamp arrays
 
@@ -78,6 +79,17 @@ mod private {
     /// An Arrow [`TimeZone`]
     #[derive(Debug, Copy, Clone)]
     pub struct Tz(TzInner);
+
+    impl Tz {
+        /// The seconds this zone is east of UTC, where they are the same at any time.
+        #[inline]
+        pub(crate) fn always(&self) -> Option<i32> {
+            match self.0 {
+                TzInner::Offset(east) => Some(east.local_minus_utc()),
+                TzInner::Timezone(_) => None,
+            }
+        }
+    }
 
     #[derive(Debug, Copy, Clone)]
     enum TzInner {
@@ -276,6 +288,14 @@ mod private {
     /// An Arrow [`TimeZone`]
     #[derive(Debug, Copy, Clone)]
     pub struct Tz(FixedOffset);
+
+    impl Tz {
+        /// The seconds this zone is east of UTC, the same at any time.
+        #[inline]
+        pub(crate) fn always(&self) -> Option<i32> {
+            Some(self.0.local_minus_utc())
+        }
+    }
 
     impl FromStr for Tz {
         type Err = ArrowError;
