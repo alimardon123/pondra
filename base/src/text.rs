@@ -1439,7 +1439,7 @@ impl Look {
     pub fn is_match(&self, sql: &str) -> bool { self.of(sql).is_some_and(|r| r.is_match(sql)) }
     pub fn find<'t>(&self, sql: &'t str) -> Option<regex::Match<'t>> { self.of(sql)?.find(sql) }
     /// Where each of its matches starts.
-    pub fn places(&self, sql: &str) -> impl Iterator<Item = usize> { self.of(sql).into_iter().flat_map(move |r| r.find_iter(sql)).map(|m| m.start()) }
+    pub fn places<'t>(&self, sql: &'t str) -> impl Iterator<Item = usize> + use<'_, 't> { self.of(sql).into_iter().flat_map(move |r| r.find_iter(sql)).map(|m| m.start()) }
     pub fn captures<'t>(&self, sql: &'t str) -> Option<regex::Captures<'t>> { self.of(sql)?.captures(sql) }
     pub fn captures_iter<'t>(&self, sql: &'t str) -> impl Iterator<Item = regex::Captures<'t>> + use<'_, 't> { self.of(sql).into_iter().flat_map(move |r| r.captures_iter(sql)) }
     pub fn replace<'t>(&self, sql: &'t str, with: &str) -> std::borrow::Cow<'t, str> { self.of(sql).map_or(std::borrow::Cow::Borrowed(sql), |r| r.replace(sql, with)) }
