@@ -1161,10 +1161,6 @@ impl TableMeta {
     /// The id of CHECK `name` while its rows are not yet looked at (`unproven`): None for a proved one, or one that was never NOT
     /// VALID. Everything that asks whether a CHECK is unproven asks this, so the marks are read one way.
     pub fn check_unproven(&self, name: &str) -> Option<&str> {
-        // (a mark whose CHECK is gone, a DROP COLUMN's, answers none: the check it marked is not there to be unproven)
-        if !self.checks.iter().any(|(n, _)| n == name) {
-            return None;
-        }
         self.unproven.iter().find(|(n, _)| n == name).map(|(_, id)| id.as_str())
     }
 

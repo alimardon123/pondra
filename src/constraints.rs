@@ -985,7 +985,6 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             if is_key(table, &m, &name) {
                 m.key_name = to.clone();
             } else {
-                m.unproven.retain(|(n, _)| *n != to); // (a stale mark under the new name goes first)
                 m.unproven.iter_mut().filter(|(n, _)| *n == name).for_each(|(n, _)| *n = to.clone()); // (an unproven CHECK keeps its id)
                 if let Some(n) = m.constraints.iter_mut().map(|c| &mut c.name).chain(m.checks.iter_mut().map(|(n, _)| n)).chain(m.expect.iter_mut().map(|e| &mut e.name)).find(|n| **n == name) {
                     *n = to.clone();
@@ -1102,8 +1101,8 @@ async fn added_check(lake: &Lake, table: &str, mut m: TableMeta, name: String, c
 /// no row is looked at now (a row that breaks it doesn't refuse it: VALIDATE CONSTRAINT looks, `checks_hold`). Its condition is planned
 /// first, so one that doesn't plan is refused with nothing kept. Not `kept_while`: no look is made that a write could beat.
 async fn added_unproven(lake: &Lake, table: &str, mut m: TableMeta, name: String, cond: String) -> Result<serde_json::Value> {
-    planned_check(lake, table, &Rule::Check(name.clone(), cond.clone())).await?;
     unproven_added(table, &mut m, &name, &cond, uuid::Uuid::new_v4().to_string())?;
+    planned_check(lake, table, &Rule::Check(name.clone(), cond)).await?;
     lake.cat.commit(vec![(crate::store::table_key(table), crate::store::json(&m))], &[]).await?;
     Ok(serde_json::json!({"table": table, "constraint": name}))
 }
@@ -1158,9 +1157,10 @@ async fn planned_kept<T>(lake: &Lake, table: &str, entries: (&TableMeta, &TableM
     kept_while(lake, table, entries, off, vec![], look, holds).await
 }
 
-/// `sql` planned against the lake's every row: a condition that doesn't plan is refused, and nothing is kept.
+/// `sql` planned against the lake's every row, down to the plan that would run (which reads a text beside a number, `a > 'x'`): a
+/// condition that doesn't plan is refused, and nothing is kept.
 async fn planned(lake: &Lake, sql: &str) -> Result<()> {
-    crate::engine::sql(&every_row(lake, sql, lake.visible()).await?, sql).await?;
+    crate::engine::sql(&every_row(lake, sql, lake.visible()).await?, sql).await?.create_physical_plan().await?;
     Ok(())
 }
 
@@ -1171,8 +1171,8 @@ pub(crate) async fn planned_check(lake: &Lake, table: &str, rule: &Rule) -> Resu
 }
 
 /// `change`, a CHECK an ALTER gave no name (an `AddRule` that fails a write, or a NOT VALID `AddUnproven`), with the name `rule_name` gives
-/// it on `table`'s entry `m`; any other change as it is. The one place a nameless CHECK is named: `named_here` (on the node that runs the
-/// ALTER), `apply` (the leader) and a transaction's ALTER (`txn::rule_added`) all call it.
+/// it on `table`'s entry `m`; any other change as it is. `named_here` (on the node that runs the ALTER), `apply` (the leader) and a
+/// transaction's ALTER (`txn::rule_added`) all call it.
 pub(crate) fn named_check(table: &str, m: &TableMeta, change: Change) -> Change {
     match change {
         Change::AddRule(e) if e.on == crate::rules::OnViolation::Fail && e.name.is_empty() => Change::AddCheck(rule_name(table, m, &e), e.check),
@@ -1240,7 +1240,6 @@ pub(crate) fn ruled(table: &str, m: &mut TableMeta, rule: &Rule) -> Result<()> {
             m.set_not_null(&stored, true);
         }
         Rule::Check(name, cond) => {
-            m.unproven.retain(|(n, _)| n != name); // (a mark of this name goes first: the CHECK made here is proved, its rows looked at)
             if let Some(e) = crate::rules::not_a_row_rule(cond, "check constraint") {
                 return Err(e.context(format!("CONSTRAINT {name}")));
             }
