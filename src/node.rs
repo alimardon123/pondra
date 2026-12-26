@@ -9876,7 +9876,8 @@ mod tests {
             }
             const NESTED: &str = "SELECT [1, NULL, 3] AS l, ['a', 'b, c', ''] AS t, {'x': 1, 'y': 'z'} AS s, MAP {'a': 1} AS m, [b] AS b, [iv] AS i, [ip] AS ip, NULL::INT[] AS n FROM c WHERE k = 1";
             const NESTED_CSV: &str = "l,t,s,m,b,i,ip,n\n\"[1, NULL, 3]\",\"[a, 'b, c', '']\",\"{'x': 1, 'y': z}\",{a=1},['\\\\x00ff'],['1 mon 2 days 00:00:03'],[10.0.0.1],\n";
-            const FAR: &str = "SELECT '294276-12-31'::DATE AS d, ['294276-12-31'::DATE, '2024-01-02'::DATE] AS l";
+            const FAR: &str = "SELECT '294276-12-31'::DATE AS d, ['294276-12-31'::DATE, '2024-01-02'::DATE] AS l, '12000-02-03'::DATE AS y, '0044-03-15 BC'::DATE AS b, '294000-01-01'::DATE::TIMESTAMP AS t \
+                               UNION ALL SELECT '2024-01-02', NULL, NULL, NULL, '2024-01-02 03:04:05.6' ORDER BY d DESC";
             // (the file's query, its name and its options, and the file's bytes)
             let copies: [(&str, &str, &str, &str); 11] = [
                 ("SELECT k, s, b, ip FROM c ORDER BY k", "a.csv", "", "k,s,b,ip\n1,\"a,b\",\\x00ff,10.0.0.1\n2,\"\",\\x,::3\n3,,,\n"),
@@ -9889,9 +9890,9 @@ mod tests {
                 // (a list, a struct and a map in a CSV are the text a cast makes of them)
                 (NESTED, "l.csv", "", NESTED_CSV),
                 (NESTED, "l2.csv", "(QUOTE_STYLE 'Necessary')", NESTED_CSV),
-                // (a day past the calendar Arrow's writers know is SQL's text of it, in a list too, never their error's words)
-                (FAR, "f.csv", "", "d,l\n294276-12-31,\"[294276-12-31, 2024-01-02]\"\n"),
-                (FAR, "f.json", "", "{\"d\":\"294276-12-31\",\"l\":[\"294276-12-31\",\"2024-01-02\"]}\n"),
+                // (a day or a time outside the years 1 to 9999 is SQL's text of it, in a list too, never Arrow's error's words; one beside it is as ever)
+                (FAR, "f.csv", "", "d,l,y,b,t\n294276-12-31,\"[294276-12-31, 2024-01-02]\",12000-02-03,0044-03-15 BC,294000-01-01T00:00:00\n2024-01-02,,,,2024-01-02T03:04:05.600\n"),
+                (FAR, "f.json", "", "{\"d\":\"294276-12-31\",\"l\":[\"294276-12-31\",\"2024-01-02\"],\"y\":\"12000-02-03\",\"b\":\"0044-03-15 BC\",\"t\":\"294000-01-01T00:00:00\"}\n{\"d\":\"2024-01-02\",\"t\":\"2024-01-02T03:04:05.600\"}\n"),
             ];
             for (query, file, options, bytes) in copies {
                 let sql = format!("COPY ({query}) TO '{at}/{file}' {options}");
@@ -9916,12 +9917,12 @@ mod tests {
             // (an INTERVAL and an INET are Parquet's text, and read back as their types; the parquet answer's bytes read back too)
             crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, ip, iv FROM c ORDER BY k) TO '{at}/a.parquet'"))).await.unwrap();
             assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT k, ip, iv FROM read_parquet('{at}/a.parquet') WHERE k = 1"))).await.unwrap(), "1 10.0.0.1 1 mon 2 days 00:00:03");
-            let req = crate::routines::Request { sql: "SELECT ip FROM c WHERE k = 1".into(), ..Default::default() };
+            let req = crate::routines::Request { sql: "SELECT ip, '294276-12-31'::DATE AS d FROM c WHERE k = 1".into(), ..Default::default() };
             let who = crate::routines::Who::signed(node.clone(), node.role, false);
             let takes = crate::answer::Takes::Format { format: Some("parquet"), rows: None };
             let answer = crate::statement::run(&app, req, crate::statement::How::NONE, who, takes).await.unwrap().expect("an answer");
             std::fs::write(format!("{at}/b.parquet"), answer.encoded().try_collect::<Vec<bytes::Bytes>>().await.unwrap().concat()).unwrap();
-            assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT ip FROM read_parquet('{at}/b.parquet')"))).await.unwrap(), "10.0.0.1");
+            assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT ip, d = '294276-12-31'::DATE, arrow_typeof(d) FROM read_parquet('{at}/b.parquet')"))).await.unwrap(), "10.0.0.1 true Date32");
             // (a name ending .tsv is written with tabs, unless the statement names another delimiter or a format; the bare name reads tabs)
             crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, s FROM c WHERE k = 1) TO '{at}/t.tsv'"))).await.unwrap();
             crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, s FROM c WHERE k = 1) TO '{at}/u.csv' (DELIMITER E'\\t')"))).await.unwrap();
