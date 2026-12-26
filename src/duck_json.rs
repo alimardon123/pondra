@@ -1167,14 +1167,14 @@ mod tests {
         assert_eq!(row("SELECT json_group_array(x) FROM (SELECT 1 AS x WHERE false)").await.unwrap(), ok(&["NULL"]));
         assert!(row("SELECT json_group_object(k, v) FROM (VALUES (NULL, 1)) t(k, v)").await.unwrap_err().contains("cannot be NULL"));
         // (in the order it says, or its subquery does, over the values it names: 12-26 they were the order's, in none)
-        let t = "(VALUES ('ann', 30, '{\"a\": 1}'::json), ('bob', 50, NULL), ('cy', 40, '[2]'::json)) t(k, v, j)";
+        let t = "(VALUES ('ann', 30, '{\"a\": 1}'), ('bob', 50, NULL), ('cy', 40, '[2]')) t(k, v, j)";
         let ordered = [
             ("json_group_array(k ORDER BY v DESC)", "[\"bob\",\"cy\",\"ann\"]"),
-            ("json_group_array(j ORDER BY v)", "[{\"a\":1},[2],null]"),
+            ("json_group_array(json(j) ORDER BY v)", "[{\"a\":1},[2],null]"),
             ("json_group_array(v ORDER BY k DESC) FILTER (WHERE v > 30)", "[40,50]"),
             ("json_group_array(k ORDER BY v) FILTER (WHERE v > 90)", "NULL"),
             ("json_group_object(k, v ORDER BY v)", "{\"ann\":30,\"cy\":40,\"bob\":50}"),
-            ("json_group_object(k, j ORDER BY v DESC, k)", "{\"bob\":null,\"cy\":[2],\"ann\":{\"a\":1}}"),
+            ("json_group_object(k, json(j) ORDER BY v DESC, k)", "{\"bob\":null,\"cy\":[2],\"ann\":{\"a\":1}}"),
         ];
         for (call, want) in ordered {
             assert_eq!(row(&format!("SELECT {call} FROM {t}")).await.unwrap(), ok(&[want]), "{call}");
