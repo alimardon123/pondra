@@ -233,3 +233,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `an_emergency_and_nothing_to_change_pass_without_an_approval`, `a_protected_right_is_held_or_run_by_the_nodes_or_open`,
    `a_kept_plans_files_are_shown_to_who_may_see_code_only`, `approve_is_a_database_right_that_reads_no_rows`; `tools/project_check.py`
    (section "approval").
+597. **A stage of a release path takes only what the stage before passed: these files, with their tests, as the newest finished record
+   of them there says (`apply::released`, `apply::files_hash`, `applies::Record`, ADR-136).** An apply of a stage that is on
+   `[project] release` (and not an emergency) is refused unless the stage before has, on this server, an `ok` record of the same
+   files (their hash), with `tested` set, bound to that stage. The check runs on `plan` and `apply` before `guard` and `gate`, so a
+   plan of a change that hasn't passed is never kept. A plan's id does not cover the path; the record keeps the files, `tested`,
+   `passed` and the path it ran with. Judged by the unit tests of `apply::files_hash` and `envs::release_path`, and by
+   `tools/project_check.py`'s release-path checks, which fail without the check.

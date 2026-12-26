@@ -298,6 +298,11 @@ hour with its own key, which dev keeps sealed by its master key. Production lets
 for 14 days (`PONDRA_PIN_LEASE_SECS`), so a branch whose server is gone stops holding production's files.
 Such a branch can then no longer read what production has deleted since: drop it and clone again.
 
+## Release path
+
+`[project] release = ["test", "prod"]` makes test a stage prod takes its files from: see
+[Release path](/guides/projects/#release-path). Every stage is on one server.
+
 ## Projects and Git
 
 A project's files say what each database holds, and `pondra apply` makes them true there: see
