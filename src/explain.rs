@@ -127,15 +127,22 @@ pub fn postgres_columns(json: bool) -> SchemaRef {
     Arc::new(Schema::new(vec![Field::new("QUERY PLAN", DataType::Utf8, false).with_metadata(marks.into_iter().collect())]))
 }
 
+/// What an EXPLAIN in Postgres's shape is of: a query, of these columns, or a write, by its line (`explain_writes::said`).
+#[cfg_attr(not(feature = "doors"), allow(dead_code))]
+pub enum Over<'a> {
+    Query(&'a Schema),
+    Write(&'a str),
+}
+
 /// A plain EXPLAIN's answer (DataFusion's two text columns, made readable: `answered`) as Postgres's text EXPLAIN is, the
 /// Postgres door's format entry: one `QUERY PLAN` column, a row a line, the physical plan first, its top operator's line
 /// ending in `(cost=0.00..R rows=R width=W)`, the shape tools read (postgres_fdw's remote estimates read that line). R is
 /// the rows that operator expects (`expected`), 1000 where nothing is known (Postgres's guess for a function's rows), and
 /// the cost is R too: we have no costs. W is the bytes of a row of `columns`, the query's (`width`). Every other row
 /// follows, its first line said as `kind: text` (the logical plan; where a cluster would run it, `with_rows`), as Postgres
-/// says its own lines after its plan. HTTP, Flight and MCP keep DataFusion's shape. Any other shape is returned as it was.
+/// says its own lines after its plan. A write's plan stands under a line of its own that says what it writes (`Over::Write`). HTTP, Flight and MCP keep DataFusion's shape. Any other shape is returned as it was.
 #[cfg_attr(not(feature = "doors"), allow(dead_code))] // (the Postgres door's: a page has none)
-pub fn in_postgres_shape(batches: Vec<RecordBatch>, columns: &Schema) -> anyhow::Result<Vec<RecordBatch>> {
+pub fn in_postgres_shape(batches: Vec<RecordBatch>, over: Over) -> anyhow::Result<Vec<RecordBatch>> {
     let Some(schema) = batches.first().map(|b| b.schema()) else { return Ok(batches) };
     let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
     if names != ["plan_type", "plan"] || !schema.fields().iter().all(|f| f.data_type() == &DataType::Utf8) {
@@ -154,14 +161,21 @@ pub fn in_postgres_shape(batches: Vec<RecordBatch>, columns: &Schema) -> anyhow:
     for (i, (kind, text)) in rows.into_iter().enumerate() {
         let mut each = text.lines().filter(|l| !l.trim().is_empty());
         let first = each.next().unwrap_or_default();
-        lines.push(match i {
+        let line = match i {
             0 => {
-                let (op, rows) = rows_apart(first);
-                let rows = rows.unwrap_or(1000);
-                format!("{op}  (cost=0.00..{rows}.00 rows={rows} width={})", width(columns))
+                let (op, expects) = rows_apart(first);
+                let cost = |of: &str, rows: u64, width: usize| format!("{of}  (cost=0.00..{0}.00 rows={rows} width={width})", expects.unwrap_or(1000));
+                match over {
+                    Over::Query(columns) => cost(&op, expects.unwrap_or(1000), width(columns)),
+                    Over::Write(what) => {
+                        lines.push(cost(what, 0, 0)); // (Postgres's numbers for a write that returns nothing)
+                        first.to_string()
+                    }
+                }
             }
             _ => format!("{kind}: {first}"),
-        });
+        };
+        lines.push(line);
         lines.extend(each.map(str::to_string));
     }
     let column = Arc::new(StringArray::from(lines)) as ArrayRef;
@@ -186,6 +200,8 @@ pub struct Asked {
     pub text: String,
     /// The query it explains, where its answer has Postgres's shape (`plain`).
     pub query: Option<String>,
+    /// The line of the write it explains, `Update on t` (`explain_writes::said`), whose answer has that shape too.
+    pub write: Option<String>,
     /// Is that shape FORMAT JSON's?
     pub json: bool,
     /// May its `$1`, `$2`… have no value: GENERIC_PLAN's, an EXECUTE's NULLs (`set::explains`)?
@@ -237,11 +253,15 @@ pub fn of_postgres(sql: &str, executes: impl FnOnce(&str) -> anyhow::Result<Stri
         }
         false => format!("{head}{rest}"),
     };
-    let query = plain(&text, None);
-    if json && query.is_none() && operation(&text).is_none() {
+    let (query, write) = match crate::explain_writes::said(&text) {
+        Some(crate::explain_writes::Said::Query(made)) => (Some(made), None),
+        Some(crate::explain_writes::Said::Write(line)) => (None, Some(line)),
+        None => (plain(&text, None), None),
+    };
+    if json && query.is_none() && write.is_none() {
         return Err(coded("0A000", "EXPLAIN (FORMAT JSON) takes a query, or an INSERT, an UPDATE, a DELETE or a MERGE: give it one of them"));
     }
-    Ok(Asked { text, query, json, open })
+    Ok(Asked { text, query, write, json, open })
 }
 
 /// The options of an EXPLAIN's `(…)`, `past` its first word, each with its value in lower case (`on` where it has none), and
@@ -259,25 +279,18 @@ fn options(past: &str) -> Option<(Vec<(String, String)>, &str)> {
     Some((options, &past[crate::runs::offset(past, p.peek_token_ref().span.start)..]))
 }
 
-/// What the write that `text`, an `EXPLAIN …` with no options, explains does, as Postgres's ModifyTable says it.
-#[cfg(feature = "doors")]
-fn operation(text: &str) -> Option<&'static str> {
-    match crate::text::first_words(&crate::text::first_word(text)[7..], 1).first()?.as_str() {
-        "INSERT" => Some("Insert"),
-        "UPDATE" => Some("Update"),
-        "DELETE" => Some("Delete"),
-        "MERGE" => Some("Merge"),
-        _ => None,
-    }
-}
-
 /// Postgres's `EXPLAIN (FORMAT JSON)`: one row, a list of one object whose `Plan` is the plan's top step (`step`). `plan` is
-/// the query's, planned in `state`; none, and `text` is a write's EXPLAIN, whose step says what it does and no columns.
+/// the query's, planned in `state`; under a `write` (`Update on t`) it is the plan of the rows that takes, whose own step says what
+/// it does and no columns.
 #[cfg(feature = "doors")]
-pub async fn in_postgres_json(state: &datafusion::execution::SessionState, plan: Option<&datafusion::logical_expr::LogicalPlan>, text: &str) -> anyhow::Result<Vec<RecordBatch>> {
-    let top = match plan {
-        Some(plan) => step(state, &state.optimize(plan)?, None).await,
-        None => serde_json::json!({ "Node Type": "ModifyTable", "Operation": operation(text), "Startup Cost": 0.0, "Total Cost": 0.0, "Plan Rows": 0, "Plan Width": 0 }),
+pub async fn in_postgres_json(state: &datafusion::execution::SessionState, plan: &datafusion::logical_expr::LogicalPlan, write: Option<&str>) -> anyhow::Result<Vec<RecordBatch>> {
+    let under = step(state, &state.optimize(plan)?, write.map(|_| "Outer")).await;
+    let top = match write.and_then(|w| w.split_once(" on ")) {
+        Some((does, table)) => serde_json::json!({
+            "Node Type": "ModifyTable", "Operation": does, "Relation Name": table, "Startup Cost": 0.0, "Total Cost": under["Total Cost"], "Plan Rows": 0, "Plan Width": 0,
+            "Plans": [under],
+        }),
+        None => under,
     };
     let said = serde_json::to_string_pretty(&serde_json::json!([{ "Plan": top }]))?;
     Ok(vec![RecordBatch::try_new(postgres_columns(true), vec![Arc::new(StringArray::from(vec![said])) as ArrayRef])?])
@@ -638,7 +651,7 @@ mod tests {
         let columns = Schema::new(vec![Field::new("region", DataType::Utf8, true), Field::new("n", DataType::Int64, false), Field::new("ok", DataType::Boolean, true)]);
         let lines = |out: &[RecordBatch]| -> Vec<String> { out.iter().flat_map(|b| b.column(0).as_string::<i32>().iter().map(|l| l.unwrap().to_string()).collect::<Vec<_>>()).collect() };
         let physical = "ProjectionExec: expr=[region@0 as region], expected_rows=200\n  DataSourceExec: partitions=1, expected_rows=1000\n";
-        let out = in_postgres_shape(answer(physical)?, &columns)?;
+        let out = in_postgres_shape(answer(physical)?, Over::Query(&columns))?;
         assert_eq!(out[0].schema().fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(), ["QUERY PLAN"]);
         assert_eq!(out[0].schema(), postgres_columns(false), "the columns Describe says");
         assert_eq!(lines(&out), [
@@ -652,11 +665,16 @@ mod tests {
         let first = &lines(&out)[0];
         assert_eq!(&first[first.rfind('(').unwrap()..], "(cost=0.00..200.00 rows=200 width=41)");
         // (an operator that says nothing else, and one nothing is known about: Postgres's guess)
-        assert_eq!(lines(&in_postgres_shape(answer("CoalescePartitionsExec: expected_rows=3\n")?, &columns)?)[0], "CoalescePartitionsExec  (cost=0.00..3.00 rows=3 width=41)");
-        assert_eq!(lines(&in_postgres_shape(answer("CoalescePartitionsExec\n")?, &columns)?)[0], "CoalescePartitionsExec  (cost=0.00..1000.00 rows=1000 width=41)");
+        assert_eq!(lines(&in_postgres_shape(answer("CoalescePartitionsExec: expected_rows=3\n")?, Over::Query(&columns))?)[0], "CoalescePartitionsExec  (cost=0.00..3.00 rows=3 width=41)");
+        assert_eq!(lines(&in_postgres_shape(answer("CoalescePartitionsExec\n")?, Over::Query(&columns))?)[0], "CoalescePartitionsExec  (cost=0.00..1000.00 rows=1000 width=41)");
+        // (a write's line over its plan, whose lines are as they were)
+        assert_eq!(lines(&in_postgres_shape(answer("DataSourceExec: partitions=1, expected_rows=7\n")?, Over::Write("Update on t"))?)[..2], [
+            "Update on t  (cost=0.00..7.00 rows=0 width=0)",
+            "DataSourceExec: partitions=1, expected_rows=7",
+        ]);
         let json = RecordBatch::try_new(postgres_columns(false), vec![text(vec!["[]"])])?;
-        assert_eq!(lines(&in_postgres_shape(vec![json], &columns)?), ["[]"], "another shape: as it was");
-        assert!(in_postgres_shape(vec![], &columns)?.is_empty());
+        assert_eq!(lines(&in_postgres_shape(vec![json], Over::Query(&columns))?), ["[]"], "another shape: as it was");
+        assert!(in_postgres_shape(vec![], Over::Query(&columns))?.is_empty());
         Ok(())
     }
 
@@ -701,7 +719,7 @@ mod tests {
             "SELECT q.k, q.x FROM (SELECT a.k, b.n AS x FROM a LEFT JOIN b ON a.k = b.k) AS q",
         ] {
             let plan = ctx.state().create_logical_plan(sql).await?;
-            let out = in_postgres_json(&ctx.state(), Some(&plan), "").await?;
+            let out = in_postgres_json(&ctx.state(), &plan, None).await?;
             assert_eq!(out[0].schema(), postgres_columns(true), "the column Describe says");
             let said: serde_json::Value = serde_json::from_str(out[0].column(0).as_string::<i32>().value(0))?;
             let (top, under) = (&said[0]["Plan"], &said[0]["Plan"]["Plans"]);
@@ -712,9 +730,12 @@ mod tests {
             assert!(under[1]["Output"].as_array().unwrap().contains(&"b.n".into()), "{sql}: {said}");
             assert_eq!(said.to_string().contains("$1"), sql.contains("$1"), "{said}");
         }
-        let write = in_postgres_json(&ctx.state(), None, "EXPLAIN DELETE FROM a").await?;
+        // (a write's step over the plan of its rows)
+        let write = in_postgres_json(&ctx.state(), &ctx.state().create_logical_plan("SELECT a.* FROM a").await?, Some("Delete on a")).await?;
         let said: serde_json::Value = serde_json::from_str(write[0].column(0).as_string::<i32>().value(0))?;
-        assert_eq!((&said[0]["Plan"]["Node Type"], &said[0]["Plan"]["Operation"]), (&"ModifyTable".into(), &"Delete".into()));
+        let (top, under) = (&said[0]["Plan"], &said[0]["Plan"]["Plans"][0]);
+        assert_eq!((&top["Node Type"], &top["Operation"], &top["Relation Name"]), (&"ModifyTable".into(), &"Delete".into(), &"a".into()));
+        assert_eq!((&under["Node Type"], &under["Relation Name"], &under["Parent Relationship"]), (&"Seq Scan".into(), &"a".into(), &"Outer".into()));
         Ok(())
     }
 

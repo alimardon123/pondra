@@ -256,8 +256,8 @@ fn by_of(a: &MergeAction) -> Option<By> {
     }
 }
 
-/// What a side of a MERGE is called in it.
-fn called(side: &TableFactor) -> Option<Ident> {
+/// What a side of a MERGE, or the table any write names, is called in it.
+pub(crate) fn called(side: &TableFactor) -> Option<Ident> {
     match side {
         TableFactor::Table { alias: Some(a), .. } | TableFactor::Derived { alias: Some(a), .. } => Some(a.name.clone()),
         TableFactor::Table { name, .. } => name.0.last()?.as_ident().cloned(),

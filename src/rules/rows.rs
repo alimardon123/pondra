@@ -131,7 +131,7 @@ fn is_default(e: &ast::Expr) -> bool { matches!(e, ast::Expr::Identifier(i) if i
 pub(crate) fn holds_default(e: &ast::Expr) -> bool { crate::walk::visit_expressions(e, |x| if is_default(x) { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }).is_break() }
 
 /// `item` with each DEFAULT within it the column's default, `default` (its SQL), as a tree.
-fn with_default_tree(item: &ast::Expr, default: &str) -> Result<ast::Expr> {
+pub(crate) fn with_default_tree(item: &ast::Expr, default: &str) -> Result<ast::Expr> {
     let default = crate::parsed::expression(default)?;
     let mut item = item.clone();
     let _ = crate::walk::visit_expressions_mut(&mut item, |x| {

@@ -724,6 +724,7 @@ mod passes {
                 (Phase::Wants, "sparksql.generators"), // (a tree pass's look: a select's generator, its columns by its source's type)
                 (Phase::Wants, "by_name.wanted"), // (a tree pass's look: an INSERT … BY NAME, its query's columns listed)
                 (Phase::Wants, "friendly.forms"),
+                (Phase::Wants, "explain_writes.asked"), // (a tree pass's look: an EXPLAIN of a write, the query whose rows it takes in its place)
                 (Phase::Wants, "friendly.marked"),
                 (Phase::Wants, "friendly.aliases"),
                 (Phase::Wants, "meant.forms"),

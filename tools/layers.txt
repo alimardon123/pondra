@@ -182,6 +182,7 @@ engine engine
 expander engine
 explain engine
 explain_view engine
+explain_writes engine
 ext engine
 ext_names engine
 file_shape engine

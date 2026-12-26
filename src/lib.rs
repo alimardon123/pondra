@@ -84,6 +84,7 @@ mod sifted;
 mod star_names; // (an item named as a column a `*` beside it gives)
 mod steady;
 mod explain;
+mod explain_writes; // (EXPLAIN of a write: the query whose rows it takes, the front's pass)
 #[cfg(feature = "lake")] mod explain_view;
 mod multiply;
 mod one_set; // (counts of one column under several FILTERs share one set: `count_distinct_by`)

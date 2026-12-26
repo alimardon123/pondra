@@ -1017,11 +1017,12 @@ impl Backend {
         // (a plain EXPLAIN in Postgres's text shape, this door's format entry, its width from its query's columns:
         // `explain::in_postgres_shape`; or in its JSON's, from its query's plan: `explain::in_postgres_json`)
         let batches = match self.explained(sql, values)? {
-            Some(crate::explain::Asked { json: true, query, text, .. }) => Box::pin(self.plan_as_json(query.as_deref(), &text, values, user)).await?,
+            Some(crate::explain::Asked { json: true, query, text, write, .. }) => Box::pin(self.plan_as_json(query.as_deref().unwrap_or(&text), write.as_deref(), values, user)).await?,
             Some(crate::explain::Asked { query: Some(query), .. }) => {
                 let columns = Box::pin(self.planned_columns(&query, values, user)).await?;
-                crate::explain::in_postgres_shape(batches, &columns).map_err(self.err())?
+                crate::explain::in_postgres_shape(batches, crate::explain::Over::Query(&columns)).map_err(self.err())?
             }
+            Some(crate::explain::Asked { write: Some(write), .. }) => crate::explain::in_postgres_shape(batches, crate::explain::Over::Write(&write)).map_err(self.err())?,
             _ => batches,
         };
         let schema = match batches.first() {
@@ -1089,16 +1090,17 @@ impl Backend {
         self.schema(&self.to_plan(sql, values, user).await?, user).await
     }
 
-    /// The JSON plan of `query` (`explain::in_postgres_json`), planned as `planned_columns` plans one, or, with none, of the
-    /// write that `text`, its EXPLAIN, explains.
-    async fn plan_as_json(&self, query: Option<&str>, text: &str, values: &Values, user: &str) -> PgWireResult<Vec<RecordBatch>> {
-        let sql = match query {
-            Some(query) => crate::sys::planned(&self.to_plan(query, values, user).await?).map_err(self.err())?.to_string(),
-            None => "SELECT 1".into(), // (a write's says no step below it)
-        };
+    /// The JSON plan of `sql` (`explain::in_postgres_json`), planned as `planned_columns` plans one: a query, or the EXPLAIN of a
+    /// `write`, which the front makes the EXPLAIN of the query whose rows it takes (`explain_writes`).
+    async fn plan_as_json(&self, sql: &str, write: Option<&str>, values: &Values, user: &str) -> PgWireResult<Vec<RecordBatch>> {
+        let sql = crate::sys::planned(&self.to_plan(sql, values, user).await?).map_err(self.err())?.to_string();
         let ctx = self.session(&sql, user).await?;
         let plan = crate::engine::planned(&ctx, &sql).await.map_err(self.err())?; // (told already that it may be: `text` ran first, `query::may_be_told`)
-        crate::explain::in_postgres_json(&ctx.state(), query.map(|_| &plan), text).await.map_err(self.err())
+        let plan = match &plan {
+            datafusion::logical_expr::LogicalPlan::Explain(e) => e.plan.as_ref(),
+            plan => plan,
+        };
+        crate::explain::in_postgres_json(&ctx.state(), plan, write).await.map_err(self.err())
     }
 
     /// `sql`, a query, as its run reads it, to be planned and not run (`planned_columns`).
@@ -3812,7 +3814,7 @@ impl Backend {
         };
         // (a plain EXPLAIN answers Postgres's one column here (`response`): planned above, so a wrong one is refused)
         let schema = match explained {
-            Some(e) if e.json || e.query.is_some() => crate::explain::postgres_columns(e.json),
+            Some(e) if e.json || e.query.is_some() || e.write.is_some() => crate::explain::postgres_columns(e.json),
             _ => schema,
         };
         let shape = crate::pg_types::columns_kept(&self.app.lake, &written, &self.scope()).await; // (its uuids, from the statement as written, as `run` has them)
