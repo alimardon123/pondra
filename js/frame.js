@@ -550,6 +550,12 @@ export class Frame {
 
   // what it is
 
+  /** What `console.log` shows of it in Node and Bun: its statement, as Python's repr. */
+  [Symbol.for("nodejs.util.inspect.custom")]() {
+    const known = ![this._query, ...this._ctes.values()].some(isPromise);
+    return `<pondra Frame\n${known ? this._known() : "(a step of it waits on the node for its columns: await frame.sql() gives its SQL)"}\n>`;
+  }
+
   /** The one SQL statement this frame is: each step a CTE. */
   async sql() {
     const query = await this._query;
@@ -564,8 +570,11 @@ export class Frame {
     if ([this._query, ...this._ctes.values()].some(isPromise)) {
       throw new Error(`${what} takes a frame whose SQL is known now, and this one's waits on the node (a step that reads its columns): await frame.sql() first and write the IN with sqlExpr`);
     }
-    return stepped(this._query, [...this._ctes].map(([name, q]) => `${name} AS (${q})`));
+    return this._known();
   }
+
+  /** The statement, where every part of it is text already. */
+  _known() { return stepped(this._query, [...this._ctes].map(([name, q]) => `${name} AS (${q})`)); }
 
   /** Is this a statement rather than a query (`EXPLAIN …`, `SHOW …`)? It runs as it is. */
   _statement() {

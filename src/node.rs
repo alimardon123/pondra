@@ -329,7 +329,7 @@ impl crate::lifecycle::Lifecycle for PageLife {
     fn owns_process(&self) -> bool { true } // (the page's worker is its own: no host shares it)
     fn program(&self) -> anyhow::Result<PathBuf> { anyhow::bail!("a page has no pondra program to start") }
     fn lead_elsewhere<'a>(&'a self, dir: &'a str, _: &'a crate::reaches::Reaches) -> futures::future::BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(async move { anyhow::bail!("a page leads its own lake only, not {dir}") })
+        Box::pin(async move { Err(crate::codes::coded("0A000", format!("a page leads its own lake only, not {dir}: ask a node for it, or give it a page of its own"))) })
     }
 }
 
@@ -4461,6 +4461,47 @@ mod tests {
                 run(format!("DROP MATERIALIZED VIEW {name}")).await;
             }
             assert!(!looked_up("m").await);
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        }
+        .await
+    }
+
+    /// Groups worked out again after a change of a few rows (`rerun::after_change`, `after_writes`) come from their rows as they
+    /// stream through the view's query: neither the groups' rows nor the changed table's are held, which may be most of a big
+    /// table (one changed row of 6 million took 0.8 s and held a seventh of them, every column).
+    #[tokio::test]
+    async fn a_changed_rows_groups_are_worked_out_from_a_stream_of_their_rows() {
+        async {
+            let (app, marks) = lake_app().await;
+            let (lake, node) = (app.lake.clone(), crate::auth::Principal::node());
+            for sql in [
+                "CREATE TABLE t (g BIGINT, v BIGINT, w VARCHAR)",
+                "INSERT INTO t SELECT n % 2, n, repeat(md5(n::VARCHAR), 4) FROM generate_series(1, 100000) s(n)",
+                "CREATE TABLE names (g BIGINT, who VARCHAR)",
+                "INSERT INTO names VALUES (0, 'even'), (1, 'odd')",
+                "CREATE MATERIALIZED VIEW sums AS SELECT g, sum(v) AS s, max(w) AS w, count(*) AS n FROM t GROUP BY g",
+                "CREATE MATERIALIZED VIEW joined AS SELECT who, sum(v) AS s, max(w) AS w, count(*) AS n FROM t JOIN names ON t.g = names.g GROUP BY who",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let rows = async |sql: &str| {
+                let b = app.query(sql, Some("0"), &node.scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+            };
+            for sql in ["DELETE FROM t WHERE v = 77", "UPDATE t SET v = 5000000 WHERE v = 78", "UPDATE names SET who = 'uneven' WHERE g = 1"] {
+                let (done, held) = crate::query::peaked(&lake.rt.memory_pool, run_sql(&app, &node, sql)).await;
+                done.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                assert!(held < 4 << 20, "{sql}: {held} bytes held of a table of 14 MB");
+                assert_eq!(rows("SELECT g, s, w, n FROM sums ORDER BY g").await, rows("SELECT g, sum(v) AS s, max(w) AS w, count(*) AS n FROM t GROUP BY g ORDER BY g").await, "after {sql}");
+                let query = "SELECT who, sum(v) AS s, max(w) AS w, count(*) AS n FROM t JOIN names ON t.g = names.g GROUP BY who ORDER BY who";
+                assert_eq!(rows("SELECT who, s, w, n FROM joined ORDER BY who").await, rows(query).await, "after {sql}");
+            }
+            let view = lake.cat.get::<crate::views::View>(&crate::views::view_key("sums")).await.unwrap().unwrap();
+            let src = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap();
+            let old = app.query(&format!("SELECT *, {} FROM t WHERE v = 99", crate::text::ROW_ID), Some("0"), &node.scope).await.unwrap();
+            let now = crate::rerun::after_change(&lake, &view, &src, &old, &[], lake.visible(), &node.scope).await.unwrap();
+            assert_eq!(now.iter().map(|b| b.num_rows()).sum::<usize>(), 1, "the group's row, not its 50,000 rows");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         }
@@ -15633,6 +15674,53 @@ mod tests {
         }).collect();
         let gone: Vec<&String> = was.iter().filter(|w| !now.iter().any(|b| b.lines().next() == w.lines().next())).collect();
         assert!(flipped.is_empty() && gone.is_empty(), "paths changed (PONDRA_BLESS=1 writes them, once reviewed):\n\n{}\n{}", flipped.join("\n\n"), gone.iter().map(|g| format!("no longer pinned: {}", g.lines().next().unwrap_or_default())).collect::<Vec<_>>().join("\n"));
+    }
+
+    /// A view's rows of a few touched keys are found by their keys first (`rerun::Touched::first_by_key`), and are those a read of
+    /// the whole table finds: in two files, in the log, a deleted one, a NULL key, a key no row has. Not where the keys are in most
+    /// of its pages, nor where the key is most of its rows.
+    #[tokio::test]
+    async fn a_views_few_touched_rows_are_those_of_a_whole_read() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in [
+                "CREATE TABLE wide (k BIGINT, v VARCHAR, w VARCHAR)",
+                "CREATE TABLE narrow (k BIGINT, n BIGINT)",
+                "INSERT INTO wide SELECT CASE WHEN value <> 77 THEN value * 7919 % 100003 END, 'v' || value, md5(value::VARCHAR) || md5((value + 1)::VARCHAR) FROM range(60000)",
+                "INSERT INTO narrow SELECT value * 7919 % 100003, value FROM range(100003)",
+                "CHECKPOINT",
+                "INSERT INTO wide SELECT value * 7919 % 100003, 'v' || value, md5(value::VARCHAR) || md5((value + 1)::VARCHAR) FROM range(60000, 100003)",
+                "DELETE FROM wide WHERE v = 'v5'",
+                "CHECKPOINT",
+                "INSERT INTO wide VALUES (7919, 'again', 'in the log'), (200000, 'new', 'in the log')",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let entry = |t: &'static str| { let lake = app.lake.clone(); async move { lake.cat.meta(&crate::store::table_key(t)).await.unwrap().unwrap() } };
+            let touched = |keys: Vec<Option<i64>>| crate::rerun::scan(vec![RecordBatch::try_from_iter([("__k0", std::sync::Arc::new(Int64Array::from(keys)) as ArrayRef)]).unwrap()]).unwrap();
+            let shown = |b: Vec<RecordBatch>| {
+                let mut lines: Vec<String> = datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string().lines().filter(|l| !l.starts_with('+') && !l.contains("_row_id")).map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+                lines.sort();
+                lines
+            };
+            let few = |k: Option<i64>| touched(vec![k]);
+            let (wide, narrow, by) = (entry("wide").await, entry("narrow").await, ["k".to_string()]);
+            for (keys, table, is) in [(1, &wide, true), (3, &wide, true), (60, &wide, false), (1, &narrow, false)] {
+                assert_eq!(touched(vec![Some(1); keys]).first_by_key(&app.lake, table, &by).await.unwrap(), is, "{keys} keys of {} columns", table.columns().count());
+            }
+            let every = crate::rerun::old_rows(&app.lake, "wide", &by, None, app.lake.visible()).await.unwrap();
+            let every = shown(every);
+            // (v1's key is in the log too; v70000's in the second file; v5 is deleted; v77's key is NULL)
+            for (k, n) in [(Some(7919), 2), (Some(70000 * 7919 % 100003), 1), (Some(5 * 7919), 0), (None, 1), (Some(200000), 1), (Some(-3), 0)] {
+                let found = shown(crate::rerun::old_rows(&app.lake, "wide", &by, Some(&few(k)), app.lake.visible()).await.unwrap());
+                let is = format!("| {} ", k.map(|k| format!("{k} |")).unwrap_or("|".into()));
+                assert_eq!(found, every.iter().filter(|l| l.starts_with(is.trim_end())).cloned().collect::<Vec<_>>(), "{k:?}");
+                assert_eq!(found.len(), n, "{k:?}: {found:?}");
+            }
+        }
+        .await
     }
 
     /// SmithDB review K1: a top-N of a table's newest rows reads its files newest first through the filter and projection

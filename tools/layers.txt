@@ -275,6 +275,7 @@ advisory engine
 median engine
 morsels engine
 multiply engine
+one_set engine
 once engine
 one_row engine
 short_lists engine
@@ -289,6 +290,7 @@ oom engine
 checked engine
 first_rows engine
 packed_sort engine
+range_join engine
 window_frames engine
 first_values engine
 windows_by_batch engine

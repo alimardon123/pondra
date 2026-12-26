@@ -164,7 +164,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    and reach the view there. An append to one plain table it joins, alone of its tables in the flush, adds its rows'
    partial rows, as an append to its source does, where the table's rows reach the query only through inner joins or an
    outer join's kept side (`rules_of_change::appends_alone`); any other write works the groups it touches out again (M18b).
-   `cargo test --lib a_write_packed_before`, `cargo test --lib an_append_to_a_joined_table`
+   Groups worked out again for a change come from their rows as they stream through the view's query (`rerun::after_change`,
+   `after_writes`), past the few rows gone (`without`): neither they nor the table are held, which one changed row of a big group would ask for.
+   `cargo test --lib a_write_packed_before an_append_to_a_joined_table a_changed_rows_groups_are`
 491. **A row view of the tables it joins keeps each row's source row id** (`views::by_source`, M18c). A view without GROUP BY
    over inner joins of this lake's plain tables gets `View::looks_up`, as a GROUP BY one does (M18b), and its `$deleted`
    when made: its rows carry their source row's `_row_id` and `_created_at`, one source row's as many as it matched. A

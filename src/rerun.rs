@@ -3824,6 +3824,8 @@ async fn frame_rows(node: &crate::node_state::NodeState, df: DataFrame) -> Resul
 /// greatest value, when it holds no NULL and is of a type files keep ranges of (not a float).
 pub(crate) struct Touched {
     plan: LogicalPlan,
+    /// How many there are.
+    keys: usize,
     ranges: Vec<Option<(ScalarValue, ScalarValue)>>,
     /// With its windows' frames, the span of its keys' rows a run reads and works out (`Span`, G1e).
     span: Option<Span>,
@@ -3831,13 +3833,29 @@ pub(crate) struct Touched {
     rows: Option<Vec<u64>>,
 }
 
+impl Touched {
+    /// Is a read of `table`'s rows of these keys quicker where it finds them by their keys first, and unpacks their other columns
+    /// then? It is where that leaves most of the file packed, as its largest file's pages tell: at up to `LEFT` of the work it took
+    /// 0.12 to 0.8 of the time, from a half on up to 1.26 (5 M rows, one number to a long text beside the key, 1 to 250 keys).
+    /// Each key is taken to have one row, and more than one in a thousand rows are in every page: nothing is asked.
+    pub(crate) async fn first_by_key(&self, lake: &Lake, table: &TableMeta, keys: &[String]) -> Result<bool> {
+        const LEFT: f64 = 0.45;
+        let rows: u64 = table.files.iter().map(|f| f.rows).sum();
+        let Some(largest) = table.files.iter().max_by_key(|f| f.rows).filter(|_| self.keys as u64 * 1_000 <= rows) else { return Ok(false) };
+        let here = (self.keys as u64 * largest.rows).div_ceil(rows.max(1)) as usize;
+        let by: Vec<&str> = keys.iter().map(String::as_str).collect();
+        Ok(crate::serve::share_of(lake, largest, &by, here).await?.is_some_and(|s| s <= LEFT))
+    }
+}
+
 /// The touched keys as a table to join with: one batch of their own (a `DISTINCT`'s batches are
 /// slices that each count the whole of what it held).
 pub(crate) fn scan(rows: Vec<RecordBatch>) -> Result<Touched> {
     let rows = datafusion::arrow::compute::concat_batches(&rows[0].schema(), &rows)?;
     let ranges = rows.columns().iter().map(|c| prunes(c).then(|| crate::sketch::min_max(std::slice::from_ref(c))).flatten()).collect();
+    let keys = rows.num_rows();
     let t = datafusion::datasource::MemTable::try_new(rows.schema(), vec![vec![rows]])?;
-    Ok(Touched { plan: LogicalPlanBuilder::scan(TOUCHED, datafusion::datasource::provider_as_source(Arc::new(t)), None)?.build()?, ranges, span: None, rows: None })
+    Ok(Touched { plan: LogicalPlanBuilder::scan(TOUCHED, datafusion::datasource::provider_as_source(Arc::new(t)), None)?.build()?, keys, ranges, span: None, rows: None })
 }
 
 /// Do a column's values make a range a scan prunes files by (`Touched::ranges`, `spanned`): no NULL, and an order a file's
@@ -4100,6 +4118,10 @@ pub(crate) async fn old_rows(lake: &Lake, view: &str, keys: &[String], touched: 
             plan = cut_to(&plan, &ident(&s.name), &s.out)?; // (G1e: the rows a run of the span works out; the rest stay)
         }
         plan = semi(&plan, &keys.iter().map(|k| ident(k)).collect::<Vec<_>>(), t)?;
+        let first = match lake.cat.meta(&table_key(view)).await? { Some(m) => t.first_by_key(lake, &m, keys).await?, None => false };
+        if first {
+            ctx.state_ref().write().config_mut().options_mut().execution.parquet.pushdown_filters = true; // (their keys first)
+        }
     }
     collected(&lake.node, &ctx, plan).await
 }
@@ -4188,11 +4210,11 @@ fn diff(meta: &TableMeta, keys: &[String], old: &[RecordBatch], new: &[RecordBat
     Ok((old, new))
 }
 
-/// The rows of `v`'s source after a change the view can't take from its rows alone (`views::rework`, M18a), as of commit
-/// `at`, of the groups the change's old and new rows touch: the source then without `old` (by `_row_id`; by key when the
+/// The rows of view `v` after a change it can't take from its rows alone (`views::rework`, M18a), as of commit `at`, of the
+/// groups the change's old and new rows touch: its query over its source then without `old` (by `_row_id`; by key when the
 /// source is a GROUP BY view's table, whose old rows are its groups as they were) and with `new`, cut to those groups as
-/// a run by key cuts them (`semi`), in the table's columns as the view's query reads it. A key that doesn't trace to the
-/// table cuts nothing, so the view's rows of these may hold more groups: the caller keeps the touched ones.
+/// a run by key cuts them (`semi`). The source's rows stream through it: a group may hold most of the table. A key that
+/// doesn't trace to the table cuts nothing, so these may hold more groups: the caller keeps the touched ones.
 pub(crate) async fn after_change(lake: &Lake, v: &View, src: &TableMeta, old: &[RecordBatch], new: &[RecordBatch], at: u64, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
     // (the view over its source as a plain table: how the source keeps its rows, a GROUP BY view's combining read with
     // its markers, is the source's own, read below as of `at`)
@@ -4242,8 +4264,7 @@ pub(crate) async fn after_change(lake: &Lake, v: &View, src: &TableMeta, old: &[
         true => then,
         false => {
             let ids = sys.read_batches(gone)?.select(by.iter().map(|c| ident(c)).collect::<Vec<_>>())?.alias("__old")?;
-            let on: Vec<Expr> = by.iter().map(|c| same(Expr::Column(Column::new(Some("__then"), c)), Expr::Column(Column::new(Some("__old"), c)))).collect();
-            then.join_on(ids, JoinType::LeftAnti, on)?
+            without(then, ids, &by)?
         }
     };
     let after = shaped(kept.into_unoptimized_plan())?;
@@ -4251,7 +4272,15 @@ pub(crate) async fn after_change(lake: &Lake, v: &View, src: &TableMeta, old: &[
         Some(n) => union(after, n)?,
         None => after,
     };
-    collected(&lake.node, &ctx, semi(&after, &k.by, &touched)?).await
+    let after = semi(&after, &k.by, &touched)?;
+    collected(&lake.node, &ctx, cut_scan(&plan, &|_: &LogicalPlan| Ok(after.clone()))?).await
+}
+
+/// `then`'s rows (`__then`) but those `gone` (`__old`) names by `by`. The rows gone are the side the join holds, as `semi`'s
+/// touched keys are: the table's stream past them.
+fn without(then: DataFrame, gone: DataFrame, by: &[String]) -> Result<DataFrame> {
+    let on: Vec<Expr> = by.iter().map(|c| same(Expr::Column(Column::new(Some("__old"), c)), Expr::Column(Column::new(Some("__then"), c)))).collect();
+    Ok(gone.join_on(then, JoinType::RightAnti, on)?)
 }
 
 /// A table a write changed, as a GROUP BY view that reads it works its groups out again (M18b, `views::rework`): its
@@ -4403,7 +4432,7 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
             true => then.clone(),
             false => {
                 let ids = sys.read_batches(cols(&gone, &by)?)?.alias("__old")?;
-                then.clone().join_on(ids, JoinType::LeftAnti, on(&by, "__old"))?
+                without(then.clone(), ids, &by)?
             }
         };
         let was = shaped(then.into_unoptimized_plan(), &schema)?;

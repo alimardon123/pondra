@@ -86,6 +86,7 @@ mod steady;
 mod explain;
 #[cfg(feature = "lake")] mod explain_view;
 mod multiply;
+mod one_set; // (counts of one column under several FILTERs share one set: `count_distinct_by`)
 mod divide;
 mod shifts; // (what stands in for a row lead and lag don't find, and a constant default's type)
 mod div;
@@ -214,6 +215,7 @@ mod in_turn;
 mod unread;
 mod few_groups;
 mod sets_once; // (a ROLLUP's few groups found once, by all its keys)
+mod range_join; // (a join by a comparison: the rows a row meets are looked up, not compared one by one)
 mod packed_sort; // (a sort whose keys are packed into one number a row)
 mod window_frames; // (an aggregate over a frame of the rows around each, for `windows_by_batch`)
 mod windows_whole; // (a window whose functions read whole groups, answered many groups at a time)

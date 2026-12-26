@@ -104,6 +104,10 @@ pub trait BlockIndex: Send + Sync {
     fn load_pages<'a>(&'a self, _file: &'a Stored) -> BoxFuture<'a, Result<()>> { Box::pin(async { Ok(()) }) }
     /// Whether `load_pages` has nothing left to load (a lookup then needs no place to read from).
     fn pages_loaded(&self) -> bool { true }
+    /// The work of a read of `rows` rows lying anywhere that finds them by its columns `by` first, as a share of the work of
+    /// unpacking the file whole: those columns, and of the others the pages such rows are in. None: its index doesn't say.
+    /// Needs the index `load_pages` loaded.
+    fn share_of(&self, _by: &[&str], _rows: usize) -> Option<f64> { None }
     /// The bytes its index holds in memory (`serve::Groups` charges them).
     fn bytes(&self) -> usize { 0 }
     /// Block `b`'s rows at `places` (`(from, rows)`, in order, none overlapping; fewer past its end), every column, in one batch: where
