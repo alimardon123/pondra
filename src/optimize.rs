@@ -166,6 +166,8 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     rules.insert(0, Arc::new(crate::frugal::WholePartition));
     #[cfg(feature = "lake")] // (a node's only, as WholePartition is)
     rules.insert(0, Arc::new(crate::frugal::MiddleRows));
+    #[cfg(feature = "lake")] // (before both, which look at what is read; a node's only)
+    rules.insert(0, Arc::new(crate::frugal::KeyedByJoin));
     let pushed = rules.iter().position(|r| r.name() == "push_down_filter").unwrap_or(0);
     rules.insert(pushed, Arc::new(ValuesRight)); // (just before: the filter pushdown merges one column's comparisons)
     let simplified = rules.iter().position(|r| r.name() == "simplify_expressions").unwrap_or(0);

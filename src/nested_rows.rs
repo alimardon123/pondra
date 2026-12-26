@@ -78,6 +78,9 @@ impl<T: Clone + Send + Sync + 'static> ForAll<T> {
     }
 
     pub(crate) fn known(&self) -> Option<&T> { self.0.get()?.peek()?.as_ref().ok() }
+
+    /// Did it fail? (Then so does all that waits for it.)
+    pub(crate) fn failed(&self) -> bool { self.0.get().and_then(|r| r.peek()).is_some_and(|r| r.is_err()) }
 }
 
 /// The join over the rows read.

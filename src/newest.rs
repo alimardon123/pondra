@@ -15,7 +15,8 @@
 //! one of its key. It grows with the log, so a query pays for the rows that came since the last one; and it answers for the log as
 //! of any commit, since a row is the newest there when the next of its key came later.
 //!
-//! For a table whose key is one whole number or date. Another's is read by the query it was (`query::newest_frame`).
+//! For a table whose key is one whole number or date. Another's is read by the query it was (`query::newest_frame`), and so is this
+//! one where a run was out of memory and is tried again (`frugal::KeyedByJoin`): a join goes to disk, the keys held here don't.
 use crate::hot::{HotFiles, Known};
 use crate::kept_keys::told;
 use crate::left_out::{whole, Keys, KeysOf, KeysRead, LeftOut};
@@ -33,10 +34,10 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{ScalarValue, Statistics};
-use datafusion::datasource::TableType;
+use datafusion::datasource::{MemTable, TableType};
 use datafusion::error::{DataFusionError, Result as Ran};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
+use datafusion::logical_expr::{Expr, LogicalPlan, TableProviderFilterPushDown};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_plan::empty::EmptyExec;
@@ -49,7 +50,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties};
 use futures::{StreamExt, TryFutureExt, TryStreamExt};
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Which rows of a table's log a later row of their key replaced: kept with the log's rows (`query::Tail`), one for all its copies.
@@ -142,6 +143,9 @@ pub(crate) struct Newest {
     /// What each generation's scans leave out, by the filters on the key they were asked with: every scan of a statement that asks
     /// the same shares it.
     out: Mutex<HashMap<String, Vec<Option<Arc<LeftOut>>>>>,
+    /// The log's rows as its scans gave them, by the columns and batches they read: two alike give the same arrays, and are run
+    /// once (`reuse`).
+    logged: Mutex<HashMap<(Vec<usize>, Option<Vec<bool>>), Vec<RecordBatch>>>,
 }
 
 impl std::fmt::Debug for Newest {
@@ -173,7 +177,7 @@ impl Newest {
             by_ord.entry(f.ord).or_default().push(f.clone());
         }
         let known = crate::hot::each_once(facts.known.clone(), &meta.key[0]);
-        Ok(Newest { lake: lake.arc(), name: name.into(), meta: meta.clone(), schema, key, facts, known, log, generations: by_ord.into_values().rev().collect(), out: Default::default() })
+        Ok(Newest { lake: lake.arc(), name: name.into(), meta: meta.clone(), schema, key, facts, known, log, generations: by_ord.into_values().rev().collect(), out: Default::default(), logged: Default::default() })
     }
 
     /// One generation's files as a table.
@@ -205,8 +209,14 @@ impl Newest {
         };
         let filters: Vec<Expr> = filters.iter().filter(on_key).cloned().collect();
         let said = format!("{filters:?}");
-        if let Some(known) = self.out.lock().unwrap_or_else(PoisonError::into_inner).get(&said) {
-            return Ok(known.clone());
+        // (keys that weren't read, for want of memory or a request that failed, are read again)
+        let known = |said: &str| {
+            let mut known = self.out.lock().unwrap_or_else(PoisonError::into_inner);
+            known.retain(|_, out| !out.iter().flatten().any(|out| out.failed()));
+            known.get(said).cloned()
+        };
+        if let Some(known) = known(&said) {
+            return Ok(known);
         }
         let ends: Vec<_> = self.generations.iter().map(|g| self.ends(g)).collect();
         let meet = |a: Option<(i64, i64)>, b: Option<(i64, i64)>| a.zip(b).is_none_or(|(a, b)| a.0 <= b.1 && b.0 <= a.1);
@@ -229,29 +239,71 @@ impl Newest {
         Ok(self.out.lock().unwrap_or_else(PoisonError::into_inner).entry(said).or_insert(out).clone())
     }
 
+    /// The same rows as a query, whose join goes to disk where memory is short: the keys of newer files are held here (`frugal`).
+    /// None where there are none.
+    pub(crate) fn by_join(&self) -> Result<Option<LogicalPlan>> {
+        if self.generations.len() < 2 {
+            return Ok(None);
+        }
+        let (ctx, mut parts) = (self.lake.session(), vec![]);
+        if let Some(log) = &self.log {
+            let mut at = 0;
+            let newest = log.rows.iter().map(|b| {
+                at += b.num_rows();
+                filter_record_batch(b, &BooleanArray::new(log.newest.slice(at - b.num_rows(), b.num_rows()), None))
+            });
+            parts.push(ctx.read_table(Arc::new(MemTable::try_new(log.rows[0].schema(), vec![newest.collect::<Result<_, _>>()?])?))?);
+        }
+        for generation in &self.generations {
+            parts.push(ctx.read_table(Arc::new(self.files(generation)))?);
+        }
+        Ok(Some(crate::query::newest_of(&self.meta, parts)?.into_unoptimized_plan()))
+    }
+
     /// The log's newest rows that are not deleted, of the columns `asked`: those of its batches `filters` don't rule out.
     fn logged(&self, asked: &[usize], filters: &[Expr]) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         let Some(log) = &self.log else { return Ok(None) };
         let held = log.rows[0].schema();
-        let deleted = held.index_of("_deleted").ok();
-        let (mut at, mut rows) = (0, vec![]);
-        for b in &log.rows {
-            let mut stay = log.newest.slice(at, b.num_rows());
-            at += b.num_rows();
-            if let Some(gone) = deleted.map(|d| b.column(d).as_boolean()).filter(|d| d.true_count() > 0) {
-                let gone = gone.nulls().map_or_else(|| gone.values().clone(), |valid| gone.values() & valid.inner());
-                stay = &stay & &!&gone;
+        let may = crate::query::held_by_bounds(&log.rows, &log.bounds, filters, &held);
+        let mut known = self.logged.lock().unwrap_or_else(PoisonError::into_inner);
+        let rows = match known.entry((asked.to_vec(), may)) {
+            Entry::Occupied(rows) => rows.get().clone(),
+            Entry::Vacant(to) => {
+                let rows = log.newest_live(asked, to.key().1.as_deref())?;
+                to.insert(rows).clone()
             }
-            let b = b.project(asked)?;
-            rows.push(if stay.count_set_bits() == b.num_rows() { b } else { filter_record_batch(&b, &BooleanArray::new(stay, None))? });
-        }
-        let mut rows = crate::query::kept_by_bounds(rows, &log.bounds, filters, &held);
-        rows.retain(|b| b.num_rows() > 0);
+        };
         if rows.is_empty() {
             return Ok(None);
         }
         let projected = Arc::new(held.project(asked)?);
         Ok(Some(LogRows { schema: held, batches: rows, tail: log.tail.clone(), known: self.known.clone() }.read_projected(projected)?))
+    }
+}
+
+impl Log {
+    /// Its newest rows that are not deleted, of the columns `asked` and the batches `may` names (None: all).
+    fn newest_live(&self, asked: &[usize], may: Option<&[bool]>) -> Result<Vec<RecordBatch>> {
+        let deleted = self.rows[0].schema().index_of("_deleted").ok();
+        let (mut at, mut rows) = (0, vec![]);
+        for (i, b) in self.rows.iter().enumerate() {
+            let mut stay = self.newest.slice(at, b.num_rows());
+            at += b.num_rows();
+            if may.is_some_and(|may| !may[i]) {
+                continue;
+            }
+            if let Some(gone) = deleted.map(|d| b.column(d).as_boolean()).filter(|d| d.true_count() > 0) {
+                let gone = gone.nulls().map_or_else(|| gone.values().clone(), |valid| gone.values() & valid.inner());
+                stay = &stay & &!&gone;
+            }
+            let b = b.project(asked)?;
+            match stay.count_set_bits() {
+                0 => continue,
+                n if n == b.num_rows() => rows.push(b),
+                _ => rows.push(filter_record_batch(&b, &BooleanArray::new(stay, None))?),
+            }
+        }
+        Ok(rows)
     }
 }
 
@@ -336,8 +388,10 @@ impl NewestExec {
 }
 
 impl DisplayAs for NewestExec {
-    fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "NewestExec: key={}, newer={}", self.input.schema().field(self.key).name(), self.out.sets())
+    fn fmt_as(&self, how: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "NewestExec: key={}, newer={}", self.input.schema().field(self.key).name(), self.out.sets())?;
+        // (whose keys: two tables may share a file, and `reuse` tells two scans apart by this line)
+        if matches!(how, DisplayFormatType::Verbose) { write!(f, ", of={:p}", Arc::as_ptr(&self.out)) } else { Ok(()) }
     }
 }
 

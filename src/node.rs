@@ -16224,6 +16224,66 @@ mod tests {
         .await
     }
 
+    /// A keyed table's one scan (`newest`), where its rows are read otherwise than whole: a filter on one column and another selected,
+    /// the first read after a write; as of a commit whose rows were replaced since; two clones of one file in one query, each with
+    /// rows deleted since; and by a run that was out of memory and is tried again (`query::frugally`), which reads by a join.
+    #[tokio::test]
+    async fn a_keyed_tables_scan_reads_no_other_columns_or_tables_rows() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE few (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT)").await;
+            run("INSERT INTO few VALUES (1, 500, 1), (2, 3, 2)").await;
+            let then = app.lake.visible();
+            assert_eq!(run("SELECT b FROM few WHERE a > 100").await, run("SELECT 1 AS b").await);
+            run("INSERT OR REPLACE INTO few VALUES (1, 5, 3)").await;
+            assert_eq!(run("SELECT count(*) AS n FROM (SELECT * FROM few WHERE a > 100)").await, run("SELECT 0 AS n").await);
+            assert_eq!(run(&format!("SELECT b FROM few AT (VERSION => {then}) WHERE a > 100")).await, run("SELECT 1 AS b").await);
+
+            run("CREATE TABLE t (id BIGINT PRIMARY KEY, g BIGINT, x BIGINT)").await;
+            run("INSERT INTO t SELECT value, value % 3, value FROM range(9000)").await;
+            run("CHECKPOINT").await;
+            run("CREATE TABLE c CLONE t").await;
+            run("DELETE FROM t WHERE id < 100").await;
+            run("DELETE FROM c WHERE id >= 100").await;
+            cold(&app).await;
+            let both = "SELECT count(*) AS n, sum(x) AS x FROM (SELECT g, sum(x) AS x, count(*) AS n FROM t GROUP BY g UNION ALL SELECT g, sum(x), count(*) FROM c GROUP BY g) s";
+            assert_eq!(run(both).await, run("SELECT 6 AS n, sum(value)::BIGINT AS x FROM range(9000)").await);
+
+            // (newer files whose keys lie among an older one's, and rows in the log)
+            for (from, to) in [(200, 4000), (300, 3000)] {
+                run(&format!("INSERT OR REPLACE INTO t SELECT value * 2, 7, -value FROM range({from}, {to})")).await;
+                run("DELETE FROM t WHERE id % 1000 = 6").await;
+                run("CHECKPOINT").await;
+            }
+            run("INSERT OR REPLACE INTO t SELECT value * 3, 8, 1 FROM range(500)").await;
+            run("DELETE FROM t WHERE id % 1000 = 9").await;
+            for sql in [
+                "SELECT g, count(*), sum(x) FROM t GROUP BY g ORDER BY g",
+                "SELECT u.x, u.id FROM t AS u WHERE u.id BETWEEN 590 AND 620 ORDER BY 2",
+                "SELECT count(*) FROM t",
+                "SELECT g FROM t WHERE x = (SELECT max(x) FROM t WHERE g = 7) OR id IN (SELECT x FROM t WHERE x < 5) ORDER BY id",
+                "SELECT count(*), sum(a.x) FROM t a JOIN t b ON a.id = b.id + 1 WHERE b.g = 7",
+            ] {
+                let mut answers = vec![];
+                for frugal in [false, true] {
+                    let ctx = crate::query::session_for(&app.lake, sql, "", None, &node.scope).await.unwrap();
+                    if frugal {
+                        crate::query::frugal(&ctx);
+                    }
+                    let plan = crate::engine::sql(&ctx, sql).await.unwrap().create_physical_plan().await.unwrap();
+                    let shown = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
+                    assert_eq!(shown.contains("LeftAnti") || shown.contains("RightAnti"), frugal, "{sql}\n{shown}");
+                    let rows = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await.unwrap();
+                    answers.push(datafusion::arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string());
+                }
+                assert_eq!(answers[0], answers[1], "{sql}");
+            }
+        }
+        .await
+    }
+
     /// A top N reads the best pages of its first file before the rest (`best_pages`), and answers what it did: each query beside the
     /// same by `x + 0`, which no page says the best of. Over a table whose key rises with its rows, one sorted by its primary key and
     /// one of many columns, which are read late (`late_rows`); with rows deleted from the file and newer ones in the log.

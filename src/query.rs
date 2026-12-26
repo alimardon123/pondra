@@ -919,12 +919,15 @@ async fn plain_scan(lake: &Lake, state: &dyn datafusion::catalog::Session, name:
 /// has filed them first (J8 P8, keys at SF1: a by-key run's key-range read took 1,951,296 rows of the tail where the same
 /// read of files took 1,353,280). A column's bounds are worked out on the first scan that asks for them, and kept.
 pub(crate) fn kept_by_bounds(tail: Vec<RecordBatch>, bounds: &[Option<Lazy>], filters: &[Expr], schema: &SchemaRef) -> Vec<RecordBatch> {
-    let asks = filters.iter().any(|f| f.column_refs().iter().any(|c| schema.field_with_name(&c.name).is_ok_and(|field| crate::scan::has_bounds(field.data_type()))));
-    if tail.is_empty() || !asks {
-        return tail;
-    }
-    let keep = crate::scan::may_match(&TailBounds { batches: &tail, bounds, schema }, filters, schema);
+    let Some(keep) = held_by_bounds(&tail, bounds, filters, schema) else { return tail };
     tail.into_iter().zip(keep).filter(|(_, k)| *k).map(|(b, _)| b).collect()
+}
+
+/// Which of them those are; None: all, by filters that ask for no column with bounds. (`tail` as the log has it, every column and
+/// row of a batch, as its bounds are kept for all who read the log.)
+pub(crate) fn held_by_bounds(tail: &[RecordBatch], bounds: &[Option<Lazy>], filters: &[Expr], schema: &SchemaRef) -> Option<Vec<bool>> {
+    let asks = filters.iter().any(|f| f.column_refs().iter().any(|c| schema.field_with_name(&c.name).is_ok_and(|field| crate::scan::has_bounds(field.data_type()))));
+    (asks && !tail.is_empty()).then(|| crate::scan::may_match(&TailBounds { batches: tail, bounds, schema }, filters, schema))
 }
 
 /// A log tail's batches as the containers `scan::may_match` decides over: each column's least or greatest value in each
@@ -1058,14 +1061,16 @@ pub(crate) async fn newest_rows(lake: &Lake, meta: &TableMeta, tail: Option<Data
 /// the merge for a fifth of their CPU: l1-wip/upsert-cost-1130.md). A filter on the key reaches every scan, through the
 /// join and the grouping. Built with DataFusion's frames, so a read plans no SQL text (12-14 upsert profile: planning it
 /// was 7% of a keyed upsert).
-fn newest_frame(meta: &TableMeta, parts: Vec<DataFrame>) -> Result<DataFrame> {
+fn newest_frame(meta: &TableMeta, parts: Vec<DataFrame>) -> Result<DataFrame> { live_frame(meta, newest_of(meta, parts)?) }
+
+/// The same, deleted rows too.
+pub(crate) fn newest_of(meta: &TableMeta, parts: Vec<DataFrame>) -> Result<DataFrame> {
     use datafusion::common::{Column, JoinType, TableReference};
     use datafusion::functions_aggregate::expr_fn::min;
     let cols = || meta.columns().map(|(c, _)| ident(c)).collect::<Vec<Expr>>();
     let n = parts.len();
     if n == 1 {
-        let only = parts.into_iter().next().expect("one part").select(cols())?;
-        return live_frame(meta, only);
+        return Ok(parts.into_iter().next().expect("one part").select(cols())?);
     }
     const PLACE: &str = "__part";
     let tagged = |what: &dyn Fn() -> Vec<Expr>, parts: &[DataFrame]| -> Result<DataFrame> {
@@ -1080,8 +1085,7 @@ fn newest_frame(meta: &TableMeta, parts: Vec<DataFrame>) -> Result<DataFrame> {
     let named = Expr::Column(Column::from_name(least.schema_name().to_string())).alias(PLACE);
     let newest = tagged(&keys, &parts[..n - 1])?.aggregate(keys(), vec![least])?.select(keys().into_iter().chain([named]).collect::<Vec<_>>())?.alias("n")?;
     let on: Vec<Expr> = meta.key.iter().map(|k| of("s", k).eq(of("n", k))).chain([of("n", PLACE).lt(of("s", PLACE))]).collect();
-    let kept = rows.join_on(newest, JoinType::LeftAnti, on)?.select(meta.columns().map(|(c, _)| of("s", c)).collect::<Vec<_>>())?;
-    live_frame(meta, kept)
+    Ok(rows.join_on(newest, JoinType::LeftAnti, on)?.select(meta.columns().map(|(c, _)| of("s", c)).collect::<Vec<_>>())?)
 }
 
 /// `live`'s filter on a frame (its condition parsed as SQL, so "live" keeps one definition).

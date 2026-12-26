@@ -252,6 +252,9 @@ impl LeftOut {
     /// How many reads the keys it finds out itself are of.
     pub(crate) fn sets(&self) -> usize { self.of.len() }
 
+    /// Has a read of the keys failed?
+    pub(crate) fn failed(&self) -> bool { self.of.iter().any(|k| matches!(k, KeysOf::Read(read) if read.keys.failed())) }
+
     /// Reads the keys; None where they are known, or are for a join to tell.
     pub(crate) fn ready(self: &Arc<Self>, ctx: &Arc<TaskContext>) -> Option<impl Future<Output = Result<()>> + Send + 'static> {
         if self.of.is_empty() || self.keys.get().is_some() {
