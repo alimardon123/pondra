@@ -141,6 +141,31 @@ pub fn first_word(sql: &str) -> &str {
     }
 }
 
+/// `sql` with nothing around its statement: spaces where the comments before its first word stood, so each place in it is the
+/// one it was, and nothing where those after its last did. What reads a statement by its text reads this (the front, `write::parse`,
+/// `statement::plain_statement`, `routines::one`), so a comment beside it, as dbt and other tools put there, changes no answer; the history and an object's
+/// kept text have it as it was sent. (Only a text that ends as a comment may is walked to find where its code ends.)
+pub fn uncommented(sql: &str) -> std::borrow::Cow<'_, str> {
+    let (lead, mut s) = (sql.len() - first_word(sql).len(), sql.trim_end());
+    let (leads, trails) = (!sql[..lead].trim_start().is_empty(), s.ends_with("*/") || s.rsplit('\n').next().is_some_and(|line| line.contains("--")));
+    if lead == sql.len() || (leads || trails) && sql.contains("/*!") {
+        return sql.into(); // (no statement in it, or MySQL's `/*! … */`, whose words are code: refused by name, `hint`)
+    }
+    if trails {
+        let mut end = lead;
+        stretches(s, |stretch, r| match stretch {
+            Stretch::Quoted => end = r.end,
+            Stretch::Code if !s[r.clone()].trim().is_empty() => end = r.start + s[r].trim_end().len(),
+            Stretch::Code | Stretch::Comment => {}
+        });
+        s = &s[..end];
+    }
+    match leads {
+        false => s.into(),
+        true => sql[..lead].chars().map(|c| if c == '\n' { c } else { ' ' }).chain(s[lead..].chars()).collect::<String>().into(),
+    }
+}
+
 /// Where the comment `s` starts with ends: past the `*/` that closes its first `/*`, those between nesting (the text's
 /// end, when none does).
 fn comment_end(s: &str) -> usize {
@@ -554,9 +579,9 @@ pub fn local_in(lake: &str, name: &str) -> Option<String> {
     }
 }
 
-/// A call's arguments as written: those by position, then those by name (`day => …`, or `day := …`),
-/// each name once. Every procedure and table function of Pondra's own reads its arguments through
-/// this, so `=>` means one thing everywhere.
+/// A call's arguments as written: those by position, then those by name (`day => …`, `day := …`, or DuckDB's `day = …`: no
+/// such call takes a comparison), each name once. Every procedure and table function of Pondra's own reads its arguments
+/// through this, so `=>` means one thing everywhere.
 pub struct Args<'a> {
     pub given: Vec<&'a Expr>,
     pub named: Vec<(String, &'a Expr)>,
@@ -566,18 +591,25 @@ pub struct Args<'a> {
 pub fn args<'a>(what: &str, args: &'a [FunctionArg]) -> Result<Args<'a>> {
     let mut out = Args { given: vec![], named: vec![] };
     for a in args {
-        match a {
-            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => {
-                ensure!(out.named.is_empty(), "{what}: arguments by position come before those by name");
-                out.given.push(e);
-            }
-            FunctionArg::Named { name, arg: FunctionArgExpr::Expr(e), .. } | FunctionArg::ExprNamed { name: Expr::Identifier(name), arg: FunctionArgExpr::Expr(e), .. } => {
-                let n = ident(name);
-                ensure!(!out.named.iter().any(|(m, _)| *m == n), "{what}: {n} given twice");
-                out.named.push((n, e));
-            }
+        let (name, e) = match a {
+            FunctionArg::Named { name, arg: FunctionArgExpr::Expr(e), .. } | FunctionArg::ExprNamed { name: Expr::Identifier(name), arg: FunctionArgExpr::Expr(e), .. } => (Some(name), e),
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => match e {
+                Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } => match &**left {
+                    Expr::Identifier(name) => (Some(name), &**right),
+                    _ => (None, e),
+                },
+                _ => (None, e),
+            },
             _ => bail!("{what}: an argument is an expression, or name => expression"),
-        }
+        };
+        let Some(name) = name else {
+            ensure!(out.named.is_empty(), "{what}: arguments by position come before those by name");
+            out.given.push(e);
+            continue;
+        };
+        let n = ident(name);
+        ensure!(!out.named.iter().any(|(m, _)| *m == n), "{what}: {n} given twice");
+        out.named.push((n, e));
     }
     Ok(out)
 }
@@ -1734,6 +1766,23 @@ mod tests {
         assert_eq!(first_word("/**/SELECT 1"), "SELECT 1");
         assert_eq!(first_word("/* never closed SELECT 1"), "");
         assert_eq!(first_word("SELECT 1 /* a */"), "SELECT 1 /* a */");
+        // (`uncommented`: both ends, each place where it was, the comments inside kept)
+        for (sent, read) in [
+            ("SHOW TABLES", "SHOW TABLES"),
+            (" SHOW TABLES ;\n", " SHOW TABLES ;"),
+            ("-- \u{e9}\n/* b */ SHOW TABLES -- c", "    \n        SHOW TABLES"),
+            ("SELECT '-- x' /* a */ -- b\n/* c */", "SELECT '-- x'"),
+            ("SELECT 1 -- a\n+ 1", "SELECT 1 -- a\n+ 1"),
+            ("SELECT 1 -- a\n+ 1 -- b", "SELECT 1 -- a\n+ 1"),
+            ("SELECT '--'", "SELECT '--'"),
+            ("DO $$ -- in\n$$ /* out */", "DO $$ -- in\n$$"),
+            ("-- only this", "-- only this"),
+            ("SELECT 1 /*! ; DROP TABLE t */", "SELECT 1 /*! ; DROP TABLE t */"),
+            ("/*!40101 SET NAMES utf8 */;", "/*!40101 SET NAMES utf8 */;"),
+            ("", ""),
+        ] {
+            assert_eq!(uncommented(sent), read, "{sent}");
+        }
     }
 
     #[test]

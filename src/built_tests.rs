@@ -558,6 +558,7 @@ mod languages {
         ] {
             assert!(inline(sql).is_err_and(|e| e.to_string().contains(said)), "{sql}");
         }
+        assert_eq!(crate::codes::of(&inline("SELECT * FROM spark_sql('SHOW TABLES')").unwrap_err()), "42601", "the statement's mistake, no fault of the node's");
     }
 }
 

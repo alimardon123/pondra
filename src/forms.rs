@@ -4,7 +4,7 @@
 //! next one), the key its WHERE names (`asks`), and the sum its SET makes of a row (`sum`).
 
 use crate::rules::fit;
-use crate::serve::{schema_bytes, Asked};
+use crate::serve::{schema_bytes, Asked, Rest};
 use crate::store::{Lake, TableMeta};
 use crate::write::Stmt;
 use anyhow::Result;
@@ -103,8 +103,9 @@ pub(crate) struct Forms(Arc<Mutex<ByteLru<String, Kept>>>);
 enum Kept {
     /// A write, each literal of its parts' texts taken out. None: a statement of this form is read each time.
     Write(Option<Arc<Stmt>>),
-    /// What a WHERE asks of a table, as the table's entry was, and which literal each of its values is (`asks`).
-    Asks(Weak<TableMeta>, Arc<(Asked, Vec<usize>)>),
+    /// What a WHERE asks of a table, as the table's entry was, which literal each of its values is (`asks`), and whether to look for the
+    /// rows of one that doesn't name a key.
+    Asks(Weak<TableMeta>, Arc<(Asked, Vec<usize>)>, Arc<Rest>),
     /// A SET's sum over rows of the first schema, planned over the second, which has a column for each literal too. None: SQL's.
     Sum(SchemaRef, Option<(SchemaRef, Arc<dyn PhysicalExpr>)>),
 }
@@ -230,21 +231,23 @@ fn parts(stmt: &Stmt, f: &mut dyn FnMut(&str) -> Option<String>) -> Option<Stmt>
 }
 
 /// What `cond` asks of `meta`'s table, `name` in the lake, as `read` reads it: read once for the condition's form while the table's entry
-/// is the same, where each value it names is one of its literals (`Asked::slots`).
-pub(crate) fn asks(lake: &Lake, meta: &Arc<TableMeta>, name: &str, cond: &str, read: impl FnOnce() -> Option<Asked>) -> Result<Option<Asked>> {
-    let Some((form, lits)) = form(cond).filter(|(_, lits)| !lits.is_empty()) else { return Ok(read()) };
+/// is the same, where each value it names is one of its literals (`Asked::slots`). With it, the form's `Rest`.
+pub(crate) fn asks(lake: &Lake, meta: &Arc<TableMeta>, name: &str, cond: &str, read: impl FnOnce() -> Option<Asked>) -> Result<Option<(Asked, Arc<Rest>)>> {
+    let Some((form, lits)) = form(cond).filter(|(_, lits)| !lits.is_empty()) else { return Ok(read().map(|asked| (asked, Default::default()))) };
     let (forms, key) = (lake.state::<Forms>()?, format!("{name}\u{2}{form}"));
-    if let Some(Kept::Asks(of, kept)) = forms.get(&key) {
+    let mut rest = Arc::new(Rest::default());
+    if let Some(Kept::Asks(of, kept, had)) = forms.get(&key) {
         if std::ptr::eq(of.as_ptr(), Arc::as_ptr(meta)) {
-            return Ok(kept.0.refilled(meta, &kept.1, &lits));
+            return Ok(kept.0.refilled(meta, &kept.1, &lits).map(|asked| (asked, had)));
         }
+        rest = had; // (each fold gives the table another entry: a look that gave up before one likely would after it)
     }
-    let asked = read();
-    if let Some((asked, slots)) = asked.as_ref().and_then(|a| Some((a, a.slots(meta, &lits)?))) {
-        let more = asked.bytes(meta) + std::mem::size_of_val(&slots[..]);
-        forms.put(key, Kept::Asks(Arc::downgrade(meta), Arc::new((asked.clone(), slots))), more);
+    let Some(asked) = read() else { return Ok(None) };
+    if let Some(slots) = asked.slots(meta, &lits) {
+        let more = asked.bytes(meta) + std::mem::size_of_val(&slots[..]) + std::mem::size_of::<Rest>();
+        forms.put(key, Kept::Asks(Arc::downgrade(meta), Arc::new((asked.clone(), slots)), rest.clone()), more);
     }
-    Ok(asked)
+    Ok(Some((asked, rest)))
 }
 
 /// The value `expr` is for each of `n` rows, when it is a literal alone, as `fit::evaluate_in` works it out: a whole number, a string, a

@@ -96,9 +96,48 @@ pub fn unread(s: &Statement) -> Result<()> {
                 _ => Ok(()),
             }
         }
+        Statement::CreateTable(c) => made(c),
         Statement::Merge(ast::Merge { merge_token: _, optimizer_hints: _, into: _, table: _, source: _, on: _, clauses: _, output: o }) => output("MERGE", o),
         _ => Ok(()),
     }
+}
+
+/// A CREATE TABLE's clauses, each read by `write::parse` and `rules::create`, taken for what a table here is anyway (STRICT, WITHOUT ROWID,
+/// TRANSIENT), or refused: `PARTITION OF t FOR VALUES …` made a table with no column, and `(a INT) PRIMARY KEY (a)` one with no key.
+fn made(c: &ast::CreateTable) -> Result<()> {
+    let ast::CreateTable {
+        // (read: the columns and their constraints, the options, the query, and those that `write::parse` refuses itself)
+        or_replace: _, temporary: _, external: _, global: _, if_not_exists: _, name, columns, constraints: _, hive_formats: _, table_options: _, file_format: _, location: _, query: _,
+        like: _, clone: _, version: _, on_commit: _, partition_by: _, cluster_by: _,
+        // (what a table here is anyway)
+        transient: _, strict: _, without_rowid: _,
+        // (read by a dialect that no door parses with)
+        dynamic: _, volatile: _, iceberg: _, snapshot: _, comment: _, copy_grants: _, enable_schema_evolution: _, change_tracking: _, data_retention_time_in_days: _,
+        max_data_extension_time_in_days: _, default_ddl_collation: _, with_aggregation_policy: _, with_row_access_policy: _, with_storage_lifecycle_policy: _, with_tags: _, external_volume: _,
+        base_location: _, catalog: _, catalog_sync: _, storage_serialization_policy: _, target_lag: _, warehouse: _, refresh_mode: _, initialize: _, require_user: _,
+        hive_distribution, on_cluster, primary_key, order_by, clustered_by, inherits, partition_of, for_values, diststyle, distkey, sortkey, backup,
+    } = c;
+    let whole = "one table holds all the rows, and PARTITION BY (column) or CLUSTER BY (column) puts those of a value together";
+    ensure!(inherits.is_none(), no(format!("CREATE TABLE {name} … INHERITS: no table inherits another's columns or rows; write the columns, or CREATE TABLE {name} (LIKE parent)")));
+    ensure!(partition_of.is_none() && for_values.is_none(), no(format!("CREATE TABLE {name} PARTITION OF …: a partition isn't a table of its own here; {whole}")));
+    ensure!(primary_key.is_none(), no(format!("CREATE TABLE {name} (…) PRIMARY KEY … is ClickHouse's: write the key among the columns, (…, PRIMARY KEY (column))")));
+    ensure!(order_by.is_none(), no(format!("CREATE TABLE {name} (…) ORDER BY … is ClickHouse's: write CLUSTER BY (column)")));
+    ensure!(on_cluster.is_none(), no(format!("CREATE TABLE {name} ON CLUSTER … is ClickHouse's: a table is every node's; leave it out")));
+    ensure!(clustered_by.is_none() && matches!(hive_distribution, ast::HiveDistributionStyle::NONE), no(format!("CREATE TABLE {name} … CLUSTERED BY … INTO n BUCKETS is Hive's: write PARTITION BY (bucket(n, column))")));
+    for (column, o) in columns.iter().flat_map(|c| c.options.iter().map(|o| (&c.name, &o.option))) {
+        use ast::ColumnOption as O;
+        let instead = match o {
+            O::Null | O::NotNull | O::Default(_) | O::PrimaryKey(_) | O::Unique(_) | O::ForeignKey(_) | O::Check(_) | O::Generated { .. } | O::Identity(_) => continue,
+            O::DialectSpecific(_) | O::CharacterSet(_) | O::Collation(_) => continue, // (AUTO_INCREMENT, and SQLite's ASC beside a key; every text is UTF-8)
+            O::Comment(_) => format!("run COMMENT ON COLUMN {name}.{column} IS '…' after it"),
+            O::Materialized(_) | O::Ephemeral(_) | O::Alias(_) => "work it out in a view, or as the rows go in".into(),
+            O::OnUpdate(_) => "set it in the UPDATE".into(),
+            O::Options(_) | O::OnConflict(_) | O::Policy(_) | O::Tags(_) | O::Srid(_) | O::Invisible => "leave it out".into(),
+        };
+        return Err(no(format!("CREATE TABLE {name} ({column} … {o}) isn't taken: {instead}")));
+    }
+    ensure!(diststyle.is_none() && distkey.is_none() && sortkey.is_none() && backup.is_none(), no(format!("CREATE TABLE {name} … DISTSTYLE, DISTKEY, SORTKEY and BACKUP are Redshift's: write CLUSTER BY (column) for a sort key, and leave the others out")));
+    Ok(())
 }
 
 /// The name of the one column that each query of a `(a, b) = (SELECT x, y …)` gives.
@@ -248,6 +287,22 @@ mod tests {
             ("INSERT INTO t PARTITION (id = 7) VALUES (9)", "INSERT … PARTITION"),
             ("INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET t.v = 1", "by its name alone"),
             ("MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE RETURNING t.id", "MERGE … RETURNING"),
+            ("CREATE TABLE t (a INT) INHERITS (p)", "CREATE TABLE t (LIKE parent)"),
+            ("CREATE TABLE t PARTITION OF p FOR VALUES FROM (1) TO (9)", "a partition isn't a table of its own here"),
+            ("CREATE TABLE t PARTITION OF p DEFAULT", "a partition isn't a table of its own here"),
+            ("CREATE TABLE t ON CLUSTER c (a INT)", "a table is every node's"),
+            ("CREATE TABLE t (a INT) PRIMARY KEY (a)", "write the key among the columns"),
+            ("CREATE TABLE t (a INT) ORDER BY (a)", "write CLUSTER BY (column)"),
+            ("CREATE TABLE t (a INT) CLUSTERED BY (a) INTO 4 BUCKETS", "PARTITION BY (bucket(n, column))"),
+            ("CREATE TABLE t (a INT) DISTSTYLE KEY DISTKEY(a) SORTKEY(a)", "are Redshift's"),
+            ("CREATE TABLE t (a INT) BACKUP NO", "are Redshift's"),
+            ("CREATE TABLE t (a INT) SORTKEY(a) AS SELECT 1 AS a", "are Redshift's"),
+            ("CREATE TABLE t (a INT, at TIMESTAMP DEFAULT now() ON UPDATE now())", "set it in the UPDATE"),
+            ("CREATE TABLE t (a INT, b TEXT COMMENT 'x')", "run COMMENT ON COLUMN t.b"),
+            ("CREATE TABLE t (a INT, b INT MATERIALIZED a + 1)", "work it out in a view"),
+            ("CREATE TABLE t (a INT, b INT ALIAS a)", "work it out in a view"),
+            ("CREATE TABLE t (a INT NOT NULL ON CONFLICT FAIL)", "leave it out"),
+            ("CREATE TABLE t (a INT INVISIBLE)", "leave it out"),
         ] {
             let e = unread(&one(sql)).expect_err(sql);
             assert!(e.to_string().contains(said), "{sql}: {e}");

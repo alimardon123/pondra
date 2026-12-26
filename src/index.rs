@@ -93,7 +93,7 @@ pub(crate) fn created(s: &ast::Statement) -> Result<Stmt> {
         },
         ast::Statement::CreateIndex(c) => match create(c.clone()) {
             Ok(c) => Stmt::Ddl(vec![crate::ddl::Ddl::Index(c)]),
-            Err(e) => Stmt::Invalid(format!("{e:#}")),
+            Err(e) => Stmt::of_error(&e, format!("{e:#}")),
         },
         _ => Stmt::Invalid("CREATE INDEX [IF NOT EXISTS] [name] ON table [USING method] (column [, …]) [WHERE condition]".into()),
     })
@@ -144,7 +144,7 @@ fn create(c: ast::CreateIndex) -> Result<Change> {
     }));
     let using = using.map(|u| u.to_string().to_lowercase());
     if let Some(u) = using.as_deref().filter(|u| matches!(*u, "hnsw" | "ivfflat" | "bm25" | "fts" | "diskann" | "vector")) {
-        bail!("USING {u}: vector and text indexes come with ADR-051's phase 2; until then a nearest-neighbour query scans exactly (ORDER BY array_cosine_distance(…) LIMIT k)");
+        return Err(crate::codes::coded("0A000", format!("USING {u}: vector and text indexes come with ADR-051's phase 2; until then a nearest-neighbour query scans exactly (ORDER BY array_cosine_distance(…) LIMIT k)")));
     }
     ensure!(!c.columns.is_empty(), "CREATE INDEX … ON table (column [, …]): the columns it is on");
     let keys = c.columns.iter().map(|k| {
@@ -201,7 +201,8 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                 // (a key's or a UNIQUE's is its constraint)
                 let ((schema, short), to) = (crate::text::split(&name), crate::text::split(&to).1);
                 if let Some(t) = crate::constraints::index_of(lake, schema, short).await? {
-                    return crate::constraints::apply(lake, &t, crate::constraints::Change::Rename { name: short.into(), to: to.into() }).await;
+                    crate::constraints::apply(lake, &t, crate::constraints::Change::Rename { name: short.into(), to: to.into() }).await?;
+                    return Ok(j!({"index": name, "renamed": crate::text::join(schema, to)})); // (the index's, not its table's: what follows a rename goes by this, `follow`)
                 }
                 // (Rails renames a table, then its `a_pkey` to `b_pkey`: a key given no name went by that one with its table)
                 if short.ends_with("_pkey") && crate::constraints::index_of(lake, schema, to).await?.is_some_and(|t| crate::table_record::pkey("", &t) == to) {
