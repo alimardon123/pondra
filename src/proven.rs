@@ -354,6 +354,9 @@ mod tests {
         Arc::new(FilterExec::try_new(e, input).unwrap())
     }
 
+    /// A text in a condition, held as the planner's folding leaves it beside a column of views.
+    fn text(s: &str) -> Expr { lit(ScalarValue::Utf8View(Some(s.into()))) }
+
     /// What is left of a filter by `e` over `scan`, as text: "" for none.
     fn left(e: Expr) -> String {
         let done = crate::optimize::PhysicalLooked(Arc::new(Proven)).optimize(filter(e, scan(5)), &ConfigOptions::new()).unwrap();
@@ -374,9 +377,9 @@ mod tests {
             a().is_not_null(),
             a().between(lit(10i64), lit(20i64)),
             a().gt(lit(15i64)).or(a().lt(lit(30i64))),
-            col("t").eq(lit("b")),
-            col("t").gt_eq(lit("a")),
-            col("t").in_list(vec![lit("a"), lit("b"), lit("c"), lit("d"), lit("e")], false),
+            col("t").eq(text("b")),
+            col("t").gt_eq(text("a")),
+            col("t").in_list(vec![text("a"), text("b"), text("c"), text("d"), text("e")], false),
         ] {
             assert_eq!(left(e.clone()), "", "{e}");
         }
@@ -396,10 +399,10 @@ mod tests {
             a().gt(lit(ScalarValue::Int64(None))),
             col("gaps").gt(lit(0i64)),
             col("gaps").is_not_null(),
-            col("t").eq(lit("a")),
-            col("t").not_eq(lit("b")),
-            col("t").in_list(vec![lit("a"), lit("c"), lit("d"), lit("e"), lit("f")], false),
-            col("t").in_list(vec![lit("a"), lit("c"), lit("d"), lit("e"), lit("f")], true), // (true of every row, and not a form that is read)
+            col("t").eq(text("a")),
+            col("t").not_eq(text("b")),
+            col("t").in_list(vec![text("a"), text("c"), text("d"), text("e"), text("f")], false),
+            col("t").in_list(vec![text("a"), text("c"), text("d"), text("e"), text("f")], true), // (true of every row, and not a form that is read)
             col("d").lt(lit(5.0)), // (a NaN is greater, and in no file's greatest)
             col("guess").gt(lit(0i64)),
             a().gt(lit(15i64)).or(a().lt(lit(20i64))),
@@ -410,7 +413,7 @@ mod tests {
 
     #[test]
     fn the_others_of_a_filter_stay() {
-        assert_eq!(left(col("a").gt(lit(9i64)).and(col("a").lt(lit(15i64))).and(col("t").eq(lit("b")))), "a@0 < 15");
+        assert_eq!(left(col("a").gt(lit(9i64)).and(col("a").lt(lit(15i64))).and(col("t").eq(text("b")))), "a@0 < 15");
         assert_eq!(left(col("d").gt(lit(1.5)).and(col("a").is_not_null())), "d@3 > 1.5");
     }
 
