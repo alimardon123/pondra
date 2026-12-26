@@ -9965,6 +9965,32 @@ mod tests {
                     assert!(rows.lines().count() == 5 && rows.contains(who), "{who}: {rows}");
                 }
             }
+            // (a macro and a function are written into the statement before its form is taken: replaced, the next has the new body)
+            for (more, made) in [
+                (0, ["CREATE MACRO times(x, y) AS x * y", "CREATE FUNCTION product(x INT, y INT) RETURNS INT RETURN x * y"]),
+                (1000, ["CREATE OR REPLACE MACRO times(x, y) AS x * y + 1000", "CREATE OR REPLACE FUNCTION product(x INT, y INT) RETURNS INT RETURN x * y + 1000"]),
+            ] {
+                for sql in made {
+                    run(sql).await;
+                }
+                for call in ["times", "product"] {
+                    for i in 1..6 {
+                        let row = ask(format!("SELECT {call}(id, 3) AS n FROM c WHERE id = $1 AND name <> 'x'"), vec![int(i)]).await;
+                        assert!(row.contains(&format!("| {} ", i * 3 + more)), "{call} {i}: {row}");
+                    }
+                }
+            }
+            // (a view that groups, kept or not, and a keyed table whose rows were replaced, in files and in the log)
+            run("CREATE MATERIALIZED VIEW by_customer AS SELECT customer, count(*) AS n, sum(total) AS sums FROM o GROUP BY customer").await;
+            for round in 0..3 {
+                run(&format!("INSERT INTO o SELECT i, i % 50 + 1, i + {round} FROM generate_series(1, 260, {}) g(i) ON CONFLICT (id) DO UPDATE SET total = excluded.total", round + 2)).await;
+                run("REFRESH MATERIALIZED VIEW by_customer").await;
+                for sql in ["SELECT n, sums FROM by_customer WHERE customer = $1", "SELECT v.customer, o.total FROM by_customer v JOIN o ON o.customer = v.customer WHERE v.customer = $1 AND o.id > $1 ORDER BY 2", "SELECT sum(total) AS s FROM o WHERE customer = $1"] {
+                    for i in 1..5 {
+                        assert_eq!(ask(sql.into(), vec![int(i)]).await, ask(format!("{} -- {}", as_text(sql, &[int(i)]), uuid::Uuid::new_v4()), vec![]).await, "{round}: {sql} {i}");
+                    }
+                }
+            }
             // (a table changed, and another one of its name)
             let all = "SELECT * FROM plain WHERE id = $1";
             for i in 1..6 {
