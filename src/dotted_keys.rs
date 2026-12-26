@@ -20,7 +20,7 @@ pub(crate) fn pass() -> crate::passes::Pass {
 }
 
 /// Whether a name of two parts or more may have a key: its first part isn't seen to be a table's name or an alias.
-fn wanted(sql: &str) -> bool {
+pub fn wanted(sql: &str) -> bool {
     static DOTTED: LazyLock<regex::Regex> = LazyLock::new(|| crate::text::look(r#"[\w"]\s*\.\s*[A-Za-z_"]"#));
     if !DOTTED.is_match(sql) || !crate::text::has_word_ci(sql, &["from", "set"]) {
         return false;
