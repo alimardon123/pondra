@@ -23029,6 +23029,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_few_new_values_of_a_unique_are_looked_for_with_no_plan() {
         use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+        use std::sync::Arc;
         async {
             let (app, marks) = lake_app_from(1_000_000).await;
             let node = crate::auth::Principal::node();
