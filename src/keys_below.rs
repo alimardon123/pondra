@@ -445,6 +445,13 @@ fn passes(plan: &Arc<dyn ExecutionPlan>) -> bool {
         || plan.is::<crate::spmd::ShareExec>() || plan.is::<crate::held::LeanExec>()
 }
 
+/// A `KeysExec` over an aggregate's rows, and one below that under the next aggregate they come from: the keys that are both's
+/// groups go down to the lowest, before any row is grouped (a pivot's two groupings, TPC-DS q59: `pivoted`), and the rest stay.
+fn keys_over(rows: &Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    let rows = under_aggregate(rows)?.unwrap_or_else(|| rows.clone());
+    Ok(Arc::new(KeysExec::new(rows, vec![])))
+}
+
 /// `plan` with a `KeysExec` under the first grouping aggregate reached through operators that pass rows as they
 /// are; None when there is none.
 fn under_aggregate(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
@@ -457,8 +464,7 @@ fn under_aggregate(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Execu
             AggregateMode::Single | AggregateMode::SinglePartitioned => {}
             _ => return Ok(None),
         }
-        let keys: Arc<dyn ExecutionPlan> = Arc::new(KeysExec::new(a.input().clone(), vec![]));
-        return Ok(Some(replace_children_if_necessary(plan.clone(), vec![keys])?));
+        return Ok(Some(replace_children_if_necessary(plan.clone(), vec![keys_over(a.input())?])?));
     }
     if let Some(first) = plan.downcast_ref::<FirstRowsExec>().filter(|f| f.whole()) {
         return under_partial(plan, first.children()[0]);
@@ -516,8 +522,7 @@ fn under_partial(plan: &Arc<dyn ExecutionPlan>, input: &Arc<dyn ExecutionPlan>) 
         if !partial || rows.is::<KeysExec>() {
             return Ok(None);
         }
-        let keys: Arc<dyn ExecutionPlan> = Arc::new(KeysExec::new(rows.clone(), vec![]));
-        replace_children_if_necessary(input.clone(), vec![keys])?
+        replace_children_if_necessary(input.clone(), vec![keys_over(rows)?])?
     } else if input.is::<RepartitionExec>() || input.is::<CoalescePartitionsExec>() {
         let [child] = input.children()[..] else { return Ok(None) };
         match under_partial(input, child)? {
@@ -688,6 +693,25 @@ pub(crate) mod tests {
         let ((text, rows), (_, plain_rows)) = (plan_and_rows(&ctx, on_value).await, plan_and_rows(&plain, on_value).await);
         assert!(!text.contains("KeysExec"), "no filter comes down through an aggregated value: {text}");
         assert_eq!(rows, plain_rows);
+    }
+
+    /// Of two groupings, one of the other's groups, the join's keys cut the rows the first one groups where they are both's
+    /// keys, and its groups where only the second groups by them.
+    #[tokio::test]
+    async fn the_keys_of_two_groupings_go_below_both() {
+        let (ctx, plain) = (session(&[]), session(&["keys_below", "keys_unused"]));
+        tables(&ctx);
+        tables(&plain);
+        let of = |text: &str, step: &str| text.lines().enumerate().filter(|(_, l)| l.trim_start().starts_with(step)).map(|(n, _)| n).collect::<Vec<_>>();
+        for (sql, below) in [
+            ("SELECT few.k, s.n, s.total FROM few JOIN (SELECT k, count(*) AS n, sum(part) AS total FROM (SELECT k, v % 10 AS t, sum(v) AS part FROM many GROUP BY k, v % 10) p GROUP BY k) s ON few.k = s.k ORDER BY few.k", true),
+            ("SELECT few.k, s.n FROM few JOIN (SELECT part, count(*) AS n FROM (SELECT k, count(*) + 100 AS part FROM many GROUP BY k) p GROUP BY part) s ON few.k = s.part ORDER BY few.k", false),
+        ] {
+            let ((text, rows), (_, plain_rows)) = (plan_and_rows(&ctx, sql).await, plan_and_rows(&plain, sql).await);
+            assert_eq!(rows, plain_rows, "{sql}");
+            let (keys, groupings) = (of(&text, "KeysExec: DynamicFilter"), of(&text, "AggregateExec"));
+            assert_eq!((keys.len(), of(&text, "KeysExec").len(), keys[0] > *groupings.last().unwrap()), (1, 1, below), "{text}");
+        }
     }
 
     /// A spread plan (here every scan a table's share, `spmd::ShareExec`) takes no `KeysExec` as it is planned, and
