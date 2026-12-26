@@ -41,7 +41,17 @@ an `INSERT`. Many values, a renamed column, a table whose rows run out, and colu
 
 ## Measured
 
-@@TIMES
+One row a time of a table of 20,000 rows with a key and a `UNIQUE`, statements a second, two runs each in both orders on 4 cores. The
+program beside has neither ADR-174 nor this; the one with it has ADR-183 too:
+
+| | 1 client | 8 clients |
+|---|---|---|
+| an `UPDATE` that leaves the `UNIQUE` alone | 114, 123 → 666, 673 | 121, 126 → 2,888, 2,982 |
+| the same, in a transaction | 113, 119 → 524, 543 | 112, 120 → 2,251, 2,303 |
+| an `INSERT` | 125, 152 → 479, 547 | 119, 131 → 502, 574 |
+| the same, in a transaction | 57, 65 → 83, 89 | 112, 128 → 257, 260 |
+| a table with a key alone (as it was) | 641, 709 → 649, 666 | 2,923, 3,183 → 3,002, 3,103 |
+| a table without a key (as it was) | 175, 193 → 181, 186 | 172, 188 → 189, 191 |
 
 ## What stays
 
