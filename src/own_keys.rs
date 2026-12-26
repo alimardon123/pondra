@@ -11,8 +11,10 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-/// How long a machine's cloud is given to answer (it does in a millisecond or two), and how old "it lends no role" gets
-/// before it is asked again, beside the reads: a machine's role may come after its programs start.
+/// How long a machine's cloud is given to be reached, each of the two times it is asked, and to answer (it does both in a
+/// millisecond or two), and how old "it lends no role" gets before it is asked again, beside the reads: a machine's role may
+/// come after its programs start.
+const REACHED: Duration = Duration::from_millis(500);
 const ANSWERS: Duration = Duration::from_secs(1);
 const AGAIN: Duration = Duration::from_secs(60);
 
@@ -115,7 +117,7 @@ fn named(cloud: Cloud) -> bool {
 /// Whether the machine's own service gives a role's keys for `cloud`, asked now. (A builder that fails counts as a yes: the
 /// store made next says why.)
 async fn learn(cloud: Cloud) -> bool {
-    let options = ClientOptions::new().with_allow_http(true).with_connect_timeout(ANSWERS).with_timeout(ANSWERS);
+    let options = ClientOptions::new().with_allow_http(true).with_connect_timeout(REACHED).with_timeout(ANSWERS);
     let retry = RetryConfig { max_retries: 1, retry_timeout: 3 * ANSWERS, ..Default::default() };
     macro_rules! gives { ($b:expr) => { match $b.with_client_options(options).with_retry(retry).build() { Ok(store) => store.credentials().get_credential().await.is_ok(), Err(_) => true } } }
     let lent = match cloud {

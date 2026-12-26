@@ -665,7 +665,13 @@ pub async fn listed(state: &SessionState, spec: &Spec, places: &(dyn Fn(&str) ->
         let named = glob.as_ref().map(|_| places(&raw_of(&url))).unwrap_or_default(); // (the file of that very name: `q[1].csv`, which its glob doesn't match)
         let mut objects: Vec<(ListingTableUrl, ObjectMeta)> = vec![];
         for at in kept_at(&url, places)? {
-            let mut there: Vec<ObjectMeta> = at.list_all_files(&state, store.as_ref(), &wanted).await?.try_collect().await?;
+            let list = async { at.list_all_files(&state, store.as_ref(), &wanted).await?.try_collect().await };
+            let mut there: Vec<ObjectMeta> = match list.await {
+                // (asked after the file itself, which isn't there)
+                Err(e) if glob.is_none() && !u.ends_with('/') && crate::store_says::lists_nothing(&e.to_string()) => vec![],
+                Err(e) if crate::store_says::lists_nothing(&e.to_string()) => return Err(crate::codes::coded("0A000", format!("{u}: this web server doesn't list its files: name each one"))),
+                there => there?,
+            };
             if let Some(g) = &glob {
                 // (a file's name below its folder, and for one a lake keeps with a mark escaped, the name it was put under)
                 let below = |name: &str, folder: &Path| g.matches_with(name.strip_prefix(folder.as_ref()).unwrap_or_default().trim_start_matches('/'), within);

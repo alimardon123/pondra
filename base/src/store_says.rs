@@ -26,6 +26,9 @@ pub fn told(text: &str) -> std::borrow::Cow<'_, str> {
 /// The status a bucket or a web server refused a request in `text` with (403), if it answered.
 pub fn status(text: &str) -> Option<u16> { text.split_once(ANSWERED)?.1.get(..3)?.parse().ok() }
 
+/// Whether `text` is a web server's that won't say which files it has: a listing is WebDAV's request, which few servers answer.
+pub fn lists_nothing(text: &str) -> bool { text.contains("Error performing PROPFIND ") && status(text).is_some() }
+
 /// `GET https://… in 1.4ms - Server returned …`, told.
 fn asked(request: &str) -> Option<String> {
     let (url, rest) = request.split_once(' ')?.1.split_once(" in ")?;
@@ -112,5 +115,7 @@ mod tests {
             assert_eq!(told(text), said);
             assert_eq!(status(text), code, "{text}");
         }
+        assert!(super::lists_nothing("Generic HTTP error: Error performing PROPFIND https://h/no.csv in 33ms - Server returned non-2xx status code: 405 Method Not Allowed: <html>"));
+        assert!(!super::lists_nothing("Generic HTTP error: Error performing PROPFIND https://h/no.csv in 33ms - HTTP error: error sending request"), "not reached");
     }
 }

@@ -93,11 +93,13 @@ impl df::ObjectStore for Bridge {
 
     fn delete_stream(&self, at: BoxStream<'static, df::Result<df::path::Path>>) -> BoxStream<'static, df::Result<df::path::Path>> {
         let paths = at.filter_map(|p| async move { p.ok().map(|p| Ok(path(&p))) }).boxed();
-        self.store.delete_stream(paths).map(|r| r.map(|p| df_path(&p)).map_err(err(self.of))).boxed()
+        let err = err(self.of);
+        self.store.delete_stream(paths).map(move |r| r.map(|p| df_path(&p)).map_err(err)).boxed()
     }
 
     fn list(&self, prefix: Option<&df::path::Path>) -> BoxStream<'static, df::Result<df::ObjectMeta>> {
-        self.store.list(prefix.map(path).as_ref()).map(|r| r.map(meta).map_err(err(self.of))).boxed()
+        let err = err(self.of);
+        self.store.list(prefix.map(path).as_ref()).map(move |r| r.map(meta).map_err(err)).boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&df::path::Path>) -> df::Result<df::ListResult> {
