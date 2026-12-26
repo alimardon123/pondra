@@ -35,7 +35,7 @@ impl AnalyzerRule for Inside {
                 return Ok(Transformed::no(plan));
             }
             let inputs: Vec<LogicalPlan> = plan.inputs().into_iter().cloned().collect();
-            let from = From { schema: input_schema(&plan), inputs: inputs.iter().collect(), known: &Known::default() };
+            let from = From { schema: input_schema(&plan), inputs: inputs.iter().collect(), known: &Known::default(), lambda: false };
             crate::optimize::named_exprs(plan, &mut |e| crate::optimize::expr_up(e, &mut |e| Ok(told(e, &from))))
         })
         .data()
@@ -60,6 +60,9 @@ struct From<'a> {
     schema: DFSchemaRef,
     inputs: Vec<&'a LogicalPlan>,
     known: &'a Known,
+    /// Whether what is read is a lambda's body whose variable has its marks only while its calls are told (`told`): what an
+    /// argument's own field says is given to the call too.
+    lambda: bool,
 }
 
 /// `e`, a call told its arguments' marks where some are inside them, or lost on their way to it.
@@ -77,7 +80,8 @@ fn told(mut e: Expr, from: &From<'_>) -> Transformed<Expr> {
                 was.set(Some(own.clone()));
                 marked(own, &item)
             });
-            let Some(Ok(body)) = body.map(|b| crate::optimize::expr_up(b, &mut |e| Ok(told(e, from)))) else { return Transformed::no(e) };
+            let within = From { schema: from.schema.clone(), inputs: from.inputs.clone(), known: from.known, lambda: true };
+            let Some(Ok(body)) = body.map(|b| crate::optimize::expr_up(b, &mut |e| Ok(told(e, &within)))) else { return Transformed::no(e) };
             if !body.transformed {
                 return Transformed::no(e);
             }
@@ -110,7 +114,7 @@ fn marks(args: &[Expr], from: &From<'_>) -> Option<(Vec<FieldRef>, bool)> {
     let fields = args.iter().map(|a| {
         let own = a.to_field(&*from.schema).ok()?.1;
         let found = of(a, from)?;
-        more |= found.data_type() != own.data_type() || is_json_field(&found) != is_json_field(&own);
+        more |= found.data_type() != own.data_type() || is_json_field(&found) != is_json_field(&own) || from.lambda && holds_json(&found);
         Some(found)
     });
     Some((fields.collect::<Option<_>>()?, more))
@@ -146,6 +150,14 @@ fn holds_text(t: &DataType) -> bool {
     match t {
         DataType::Struct(fields) => fields.iter().any(|f| holds_text(f.data_type())),
         t => is_text(t) || item(t).is_some_and(|i| holds_text(i.data_type())),
+    }
+}
+
+/// Whether `f` is JSON, or holds some in its parts.
+fn holds_json(f: &Field) -> bool {
+    match f.data_type() {
+        DataType::Struct(fields) => fields.iter().any(|f| holds_json(f)),
+        t => is_json_field(f) || item(t).is_some_and(|i| holds_json(i)),
     }
 }
 
@@ -348,7 +360,7 @@ fn mapped(f: &HigherOrderFunction, from: &From<'_>) -> Option<FieldRef> {
 fn read_by(f: &HigherOrderFunction, from: &From<'_>) -> Option<(usize, FieldRef)> {
     let list = f.args.first()?;
     let read = of(list, from)?;
-    let item = item(read.data_type()).filter(|_| list.get_type(&*from.schema).is_ok_and(|own| &own != read.data_type()))?;
+    let item = item(read.data_type()).filter(|item| from.lambda && holds_json(item) || list.get_type(&*from.schema).is_ok_and(|own| &own != read.data_type()))?;
     Some((f.args.iter().position(|a| matches!(a, Expr::Lambda(_)))?, item.clone()))
 }
 
@@ -397,7 +409,7 @@ fn output(plan: &LogicalPlan, i: usize, known: &Known) -> Option<FieldRef> {
     if let Some(found) = known.borrow().get(&place) {
         return Some(found.clone());
     }
-    let from = || From { schema: input_schema(plan), inputs: plan.inputs(), known };
+    let from = || From { schema: input_schema(plan), inputs: plan.inputs(), known, lambda: false };
     let made = |e: &Expr| of(e, &from());
     let found = match plan {
         LogicalPlan::Projection(p) => made(&p.expr[i]),
@@ -472,6 +484,8 @@ mod tests {
             ("SELECT to_json(make_array(doc, to_jsonb(id))) FROM d WHERE id = 2", "[[2],2]"),
             ("SELECT to_json(list_transform(make_array(doc), x -> x)) FROM d WHERE id = 2", "[[2]]"),
             ("SELECT to_json(list_transform(make_array(doc), x -> to_json(x))) FROM d WHERE id = 2", "[[2]]"),
+            ("SELECT to_json(list_transform(make_array(make_array(doc)), x -> list_transform(x, y -> to_json(make_array(y))))) FROM d WHERE id = 2", "[[[[2]]]]"),
+            ("SELECT to_json(list_transform(make_array(named_struct('m', doc)), x -> to_json(x))) FROM d WHERE id = 2", r#"[{"m":[2]}]"#),
             ("SELECT json_build_object('l', (SELECT array_agg(doc ORDER BY id) FROM d))", r#"{"l" : [{"a": 1.50},[2]]}"#),
         ] {
             assert_eq!(answer(sql).await, expected, "{sql}");
