@@ -1091,6 +1091,10 @@ async fn apply_env(at: &Where, run: Run) -> Result<(String, bool)> {
     let node = node(at, &toml, &env).await?;
     let commit = commit(dir);
     let mut ask = json!({"files": files(dir)?, "env": section(&toml, &env), "commit": commit, "secrets": secrets(&toml, &env)?, "prune": run.prune});
+    // (an emergency's kind and reason go with the plan too: the plan's id leaves them out, `apply::asked`, so `released` can skip the path)
+    for (k, v) in release_of(&run.release, dir).as_object().into_iter().flatten() {
+        ask[k] = v.clone();
+    }
     let (plan, line) = ask_node(at, &toml, &env, &node, "/plan", ask.clone()).await?;
     let steps = plan["plan"]["steps"].as_array().cloned().unwrap_or_default();
     let refused: Vec<String> = serde_json::from_value(plan["plan"]["refused"].clone()).unwrap_or_default();
@@ -1098,6 +1102,9 @@ async fn apply_env(at: &Where, run: Run) -> Result<(String, bool)> {
     let git = commit.as_deref().map(|c| format!(" · git {}", shown(dir, c))).unwrap_or_default();
     let mut out = format!("{head}{line}{env}: {}{git}\n", if after == 0 { "first apply".to_string() } else { format!("after apply {after}") });
     out.push_str(&if steps.is_empty() { "  nothing to change\n".to_string() } else { steps_text(&steps) });
+    for note in plan["plan"]["notes"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        out.push_str(&format!("  {note}\n"));
+    }
     for r in &refused {
         out.push_str(&format!("  ✗ refused    {r}\n"));
     }
@@ -1106,9 +1113,6 @@ async fn apply_env(at: &Where, run: Run) -> Result<(String, bool)> {
     }
     ask["test"] = json!(run.test);
     ask["plan"] = plan["plan"]["id"].clone();
-    for (k, v) in release_of(&run.release, dir).as_object().into_iter().flatten() {
-        ask[k] = v.clone();
-    }
     let done = node.post("/apply", ask).await?;
     if let Some(id) = done["waiting"].as_str() {
         let waiting = done["steps"].as_array().cloned().unwrap_or_default();
@@ -1160,12 +1164,13 @@ async fn approve_env(at: &Where, id: Option<&str>, note: Option<String>) -> Resu
     let env = env_of(at, &toml, dir)?;
     let node = node(at, &toml, &env).await?;
     let which = id.map_or("approved_by IS NULL".to_string(), |id| format!("id = '{}'", id.replace('\'', "''")));
-    let plans = node.sql(&format!("SELECT id, caller, commit, steps FROM pondra.plans WHERE {which} ORDER BY at")).await?;
+    let plans = node.sql(&format!("SELECT id, caller, commit, steps, passed FROM pondra.plans WHERE {which} ORDER BY at")).await?;
     let mut out = String::new();
     for p in plans.as_array().into_iter().flatten() {
         let git = p["commit"].as_str().map(|c| format!(" · git {}", shown(dir, c))).unwrap_or_default();
+        let passed = p["passed"].as_str().map(|w| format!(" · {w}")).unwrap_or_default(); // (what let it through a release path: ADR-136)
         let steps: Vec<Value> = serde_json::from_str(p["steps"].as_str().unwrap_or("[]"))?;
-        out.push_str(&format!("{env}: plan {}{git} · asked by {}\n{}", p["id"].as_str().unwrap_or_default(), p["caller"].as_str().unwrap_or_default(), steps_text(&steps)));
+        out.push_str(&format!("{env}: plan {}{git}{passed} · asked by {}\n{}", p["id"].as_str().unwrap_or_default(), p["caller"].as_str().unwrap_or_default(), steps_text(&steps)));
     }
     let Some(id) = id else {
         return Ok((if out.is_empty() { format!("{env}: no plan waits for an approval\n") } else { out }, true));
