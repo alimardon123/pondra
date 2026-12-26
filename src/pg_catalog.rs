@@ -4460,14 +4460,15 @@ mod tests {
         assert!(of_write(&rewrite("SELECT table_name FROM information_schema.tables", "ann", "public")), "as `written` leaves it");
     }
 
-    /// What `written` says over again: one statement that writes a query's rows, and no query or definition.
+    /// What `written` says over again: one statement that writes a query's rows, or makes a view that doesn't read the catalog, and no
+    /// query or other definition.
     #[test]
     fn a_statement_that_writes_a_querys_rows_is_said_as_the_port_says_it() {
         for sql in ["INSERT INTO t SELECT conname FROM pg_constraint", "CREATE TABLE t AS SELECT 1", "CREATE TEMP TABLE t AS SELECT 1", "UPDATE t SET a = 1", "DELETE FROM t", "MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN DELETE",
-            "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x"] {
+            "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x", "CREATE VIEW v AS SELECT pg_catalog.lower(a) FROM t"] {
             assert!(writes_rows(sql), "{sql}");
         }
-        for sql in ["SELECT 1", "WITH x AS (SELECT 1) SELECT * FROM x", "CREATE TABLE t (a INT)", "CREATE VIEW v AS SELECT 1", "CREATE MACRO f() AS 1", "DROP TABLE t"] {
+        for sql in ["SELECT 1", "WITH x AS (SELECT 1) SELECT * FROM x", "CREATE TABLE t (a INT)", "CREATE VIEW v AS SELECT conname FROM pg_constraint", "CREATE MACRO f() AS 1", "DROP TABLE t"] {
             assert!(!writes_rows(sql), "{sql}");
         }
     }
