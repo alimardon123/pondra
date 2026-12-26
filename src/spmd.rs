@@ -5685,7 +5685,8 @@ mod tests {
     /// Which steps of a lost member's part may be dealt again (`Job::shareable`, step 11a): those that read tables and no exchange,
     /// and only where no step's rows are taken in an order that matters (`by_rows`). A GROUP BY over a GROUP BY: its first step
     /// alone. With a window between them, none, as a window keeps rows by their order; but one over every row runs in the last step,
-    /// which has them all on each member, so one member's alone is taken. A step that reads a scalar subquery's
+    /// which has them all on each member, so one member's alone is taken; and none where only its first rows are asked for, as each
+    /// member keeps its own best before it (`best_rows.rs`). A step that reads a scalar subquery's
     /// answer is not dealt again, but the subquery's own step is. A top K over a GROUP BY is in the last step, so it keeps its steps.
     #[tokio::test]
     async fn which_steps_are_dealt_again() -> Result<()> {
@@ -5693,12 +5694,15 @@ mod tests {
         let (lake, dir, job) = job_over_t(groups).await?;
         assert_eq!(job.shareable(), vec![0], "groups over groups: its first step alone");
         drop((lake, job));
-        let ranked = |over: &str| format!("SELECT m, sum(c) AS s FROM (SELECT m, c, row_number() OVER ({over}ORDER BY c) AS r FROM (SELECT k % 10 AS n, v % 3 AS m, count(*) AS c FROM t GROUP BY k % 10, v % 3)) WHERE r <= 3 GROUP BY m");
-        let (lake, _, job) = job_over_t(&ranked("PARTITION BY n ")).await?;
+        let ranked = |over: &str, of: &str| format!("SELECT m, sum(c) AS s FROM (SELECT m, c, row_number() OVER ({over}ORDER BY c) AS r FROM (SELECT k % 10 AS n, v % 3 AS m, count(*) AS c FROM t GROUP BY k % 10, v % 3)) WHERE r {of} 3 GROUP BY m");
+        let (lake, _, job) = job_over_t(&ranked("PARTITION BY n ", "<=")).await?;
         assert_eq!(job.shareable(), Vec::<usize>::new(), "a window between the groups: none");
         drop((lake, job));
-        let (lake, _, job) = job_over_t(&ranked("")).await?;
+        let (lake, _, job) = job_over_t(&ranked("", ">")).await?;
         assert_eq!((job.whole, job.shareable()), (true, vec![0]), "a window over every row, in the last step");
+        drop((lake, job));
+        let (lake, _, job) = job_over_t(&ranked("", "<=")).await?;
+        assert_eq!((job.whole, job.shareable()), (true, vec![]), "the first rows of every row: each member keeps its own best, in the order they come");
         drop((lake, job));
         let subquery = "SELECT k % 10 AS n, count(*) AS c FROM t WHERE v > (SELECT avg(v) FROM t) GROUP BY k % 10";
         let (lake, _, job) = job_over_t(subquery).await?;

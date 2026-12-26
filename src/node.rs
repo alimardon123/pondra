@@ -3259,6 +3259,10 @@ mod tests {
                 "SELECT count(*) FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
                 "SELECT c.name AS cname, count(*) AS n FROM orders o JOIN customers c ON c.id = o.customer WHERE o.customer = 1 GROUP BY c.name",
                 "SELECT o.id AS name, c.name FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
+                // (a first table of which nothing is read: its rows count all the same)
+                "SELECT c.name AS cname FROM orders o, customers c WHERE o.id = 1 AND c.id = 1",
+                "SELECT c.name AS cname FROM orders o, customers c WHERE o.item = 1 AND c.id = 1",
+                "SELECT count(*) AS n FROM orders o, customers c WHERE o.item = 1 AND c.id = 1",
                 "SELECT o.id, c.name AS cname FROM orders o LEFT JOIN customers c ON c.id = o.customer WHERE o.id = 1 AND c.id = 1",
                 "SELECT c.id, r.name AS rname FROM customers c, regions r WHERE r.id = c.region AND c.id = 1 AND r.id = 1",
                 "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE c.id = o.customer AND c.name = 'ann' AND o.id = 1",
@@ -16088,6 +16092,11 @@ mod tests {
                     assert_eq!(sorted(&sql).await, sorted(&sql.replace("w.k = ", "w.k + 0 = ").replace("w.k IN", "w.k + 0 IN")).await, "{sql}");
                 }
             }
+            // (a recursive query's own rows as the few: the step that counts them is given the table they are in)
+            cold(&app).await;
+            let steps = |key: &str| format!("WITH RECURSIVE walk(n) AS (SELECT 20000::BIGINT UNION SELECT w.k + 1 + 0 * length(w.v) FROM walk JOIN wide w ON {key} = walk.n WHERE walk.n < 20020) SELECT count(*), max(n) FROM walk");
+            let walked = run_sql(&app, &node, &steps("w.k")).await.unwrap_or_else(|e| panic!("{e:#}"));
+            assert!(walked.contains("21") && walked.contains("20020") && walked == run_sql(&app, &node, &steps("w.k + 0")).await.unwrap(), "{walked}");
         }
         .await
     }

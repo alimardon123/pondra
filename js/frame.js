@@ -1002,7 +1002,7 @@ export class Frame {
 }
 
 /** A statement with each of its strings and comments blank, every other character where it was. */
-const masked = (sql, text = " ") => sql.replace(/'(?:[^']|'')*'|--[^\n]*|\/\*[\s\S]*?\*\/|\$(\w*)\$[\s\S]*?\$\1\$/g, (m) => (/^['$]/.test(m) ? text : " ").repeat(m.length));
+const masked = (sql, text = " ") => sql.replace(/"(?:[^"]|"")*"|'(?:[^']|'')*'|--[^\n]*|\/\*[\s\S]*?\*\/|\$(\w*)\$[\s\S]*?\$\1\$/g, (m) => (m[0] === '"' ? m : (/^['$]/.test(m) ? text : " ").repeat(m.length)));
 
 /** A query as it goes inside another: no `;` at its end, and a comment there closed by a line's end. */
 export function inner(sql) {
@@ -1024,15 +1024,15 @@ export function trailingOrder(sql) {
   const code = outermost(masked(sql));
   const top = []; // (the words of its outermost level, each with its place)
   let depth = 0;
-  for (const m of code.matchAll(/[()]|\b(?:SELECT|FROM|JOIN|UNION|INTERSECT|EXCEPT|ORDER\s+BY)\b/gi)) {
+  for (const m of code.matchAll(/"(?:[^"]|"")*"|[()]|\b(?:SELECT|FROM|JOIN|UNION|INTERSECT|EXCEPT|ORDER\s+BY)\b/gi)) {
     depth += m[0] === "(" ? 1 : m[0] === ")" ? -1 : 0;
-    if (depth === 0 && !"()".includes(m[0])) top.push({ word: m[0].toUpperCase().split(/\s/)[0], start: m.index, to: m.index + m[0].length });
+    if (depth === 0 && !'()"'.includes(m[0][0])) top.push({ word: m[0].toUpperCase().split(/\s/)[0], start: m.index, to: m.index + m[0].length });
   }
   const last = top.map((t) => t.word).lastIndexOf("ORDER");
   if (last < 0) return null;
   const known = output(code, top.slice(0, last), top[last].start);
   const out = [];
-  for (const item of code.slice(top[last].to).split(/\b(?:LIMIT|OFFSET)\b|;/i)[0].split(",")) {
+  for (const item of itemsOf(code.slice(top[last].to).split(/\b(?:LIMIT|OFFSET)\b|;/i)[0])) {
     const m = new RegExp(`^\\s*((?:\\w+\\.)?(${NAME}))\\s*(ASC|DESC)?\\s*(NULLS\\s+(?:FIRST|LAST))?\\s*$`, "is").exec(item);
     // (a position, an expression, or a column the query doesn't give)
     if (!m || /^\d+$/.test(m[2]) || m[1].toUpperCase() === "ALL" || !known(m[1], nameOf(m[2]))) return null;
@@ -1043,10 +1043,13 @@ export function trailingOrder(sql) {
   return out;
 }
 
+/** A list's items, as they are written (a name in quotes whole, whatever stands in it). */
+const itemsOf = (listed) => listed.match(/(?:"(?:[^"]|"")*"|[^,])+/g) ?? [];
+
 /** `masked`'s text with what stands inside brackets blank too: its outermost level. */
 function outermost(code) {
   let depth = 0;
-  return code.split(/([()[\]{}])/).map((part) => {
+  return code.split(/("(?:[^"]|"")*"|[()[\]{}])/).map((part) => {
     if (/^[)\]}]$/.test(part)) depth--;
     const shown = depth && !/^[()[\]{}]$/.test(part) ? " ".repeat(part.length) : part;
     if (/^[([{]$/.test(part)) depth++;
@@ -1064,10 +1067,10 @@ function output(code, top, end) {
   const at = words.lastIndexOf("SELECT");
   if (at < 0 && words[0] !== "FROM") return () => false;
   const listed = at < 0 ? "*" : code.slice(top[at].to, top.slice(at).find((t) => t.word === "FROM")?.start ?? end).replace(/^\s*DISTINCT\b(?!\s+ON\b)/i, "");
-  const items = listed.split(",").map((i) => i.trim());
+  const items = itemsOf(listed).map((i) => i.trim());
   const tables = code.slice(top.find((t) => t.word === "FROM")?.to ?? end, end).split(/\b(?:WHERE|GROUP)\b/i)[0];
   const whole = items.some((i) => /^(?:\w+\.)?\*$/.test(i)) && !words.includes("JOIN") && !tables.includes(",");
-  const plain = new Set(items.filter((i) => new RegExp(`^(?:\\w+\\.)*(?:${NAME})$`).test(i)).map((i) => i.replace(/\s/g, "")));
+  const plain = new Set(items.filter((i) => new RegExp(`^(?:\\w+\\.)*(?:${NAME})$`).test(i)).map((i) => i.replace(/("(?:[^"]|"")*")|\s/g, "$1")));
   const alias = new Set(items.map((i) => NAMED.exec(i)).filter(Boolean).map((m) => nameOf(m[1])));
   const names = new Set([...plain].map((p) => nameOf(new RegExp(`(?:${NAME})$`).exec(p)[0])));
   return (written, name) => (written.includes(".") // (the table's column, which an alias of its name hides in the output)

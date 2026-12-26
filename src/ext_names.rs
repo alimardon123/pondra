@@ -68,7 +68,7 @@ pub fn table(t: &TableFactor, formats: &[FormatAdded]) -> Result<Option<String>>
         (None, None) => return Ok(None),
     };
     let (mut urls, mut options) = (vec![], BTreeMap::new());
-    let a = crate::text::args(&f, &args.args)?;
+    let a = crate::text::own_args(&f, &args.args)?;
     for e in a.given {
         urls.extend(strings(e).with_context(|| format!("{f}: files are a string or a list of them"))?.iter().map(|u| through(u)));
     }
