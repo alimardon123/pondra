@@ -93,7 +93,7 @@ impl std::fmt::Display for Why {
             Why::Variables => write!(f, "it reads pondra.variables, the session's own"),
             Why::Pinned => write!(f, "it reads a Python table function, or calls an extension's function that reads files"),
             Why::Grants => write!(f, "its asker may read some tables only, checked where it is planned"),
-            Why::CurrentPath => write!(f, "a view it reads names current_*() under the session's own path"),
+            Why::CurrentPath => write!(f, "a view it reads says current_user or another current_* word, each reader's own"),
             Why::OneNode => write!(f, "one node"),
             Why::FasterHere => write!(f, "it ran both ways, and runs faster here"),
             Why::NotOneQuery => write!(f, "not a single query"),

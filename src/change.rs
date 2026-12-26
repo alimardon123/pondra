@@ -2259,7 +2259,7 @@ pub async fn for_leader(query: &Lake, target: &Lake, written: &str, local: &str,
                 continue;
             }
             false if crate::temp::mentioned(&n) => true, // (the session's own)
-            false if crate::path::session_view(query, &n, scope).await => true, // (a view whose current_schema() is this session's: its leader would read it as public's)
+            false if crate::path::session_view(query, &n, scope).await => true, // (a view whose current_user or current_schema() is this session's: its leader would read it as its own)
             false => match crate::ddl::resolve(query, &n).await {
                 // (that lake's leader reads its own; but it carries the change out as its node, which reads every table of it: one the
                 // caller may not read all of is read here, by the caller's grants, or refused by them)

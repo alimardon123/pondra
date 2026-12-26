@@ -480,6 +480,39 @@ SELECT count(*) FROM wj_line l JOIN wj_item i ON i.id = l.item AND i.shop = 1 WH
 ----
 3
 
+# A table of which nothing is read: its rows count all the same
+query I
+SELECT i.stock FROM wj_bill b, wj_item i WHERE b.id = 1 AND i.shop = 1 AND i.id = 2
+----
+3
+
+query I
+SELECT i.stock FROM wj_bill b, wj_item i WHERE b.id = 99 AND i.shop = 1 AND i.id = 2
+----
+
+query I
+SELECT i.stock FROM wj_line l, wj_item i WHERE l.bill = 1 AND i.shop = 1 AND i.id = 2
+----
+3
+3
+3
+3
+
+query I
+SELECT count(*) FROM wj_line l, wj_item i WHERE l.bill = 1 AND i.shop = 1 AND i.id = 2
+----
+4
+
+query I
+SELECT count(*) FROM wj_bill b, wj_item i WHERE b.id = 1 AND i.shop = 1 AND i.id = 7
+----
+0
+
+query I
+SELECT sum(i.stock) FROM wj_bill b LEFT JOIN wj_item i ON i.shop = 1 AND i.id = 2 WHERE b.id = 1
+----
+3
+
 # 7. After writes
 statement ok
 UPDATE wj_item SET price = price + 1 WHERE shop = 1

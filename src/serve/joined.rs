@@ -196,7 +196,10 @@ impl Way {
             }
             cols
         };
-        let Ok(first) = Point::new(reads[0].table.clone(), reads[0].meta.clone(), named(0), named(0), asked[0].clone(), order) else { return Ok(None) };
+        // (a table that gives nothing is read by its key's first column: rows of no column don't say how many they are)
+        let or_key = |cols: Vec<String>, m: &TableMeta| if cols.is_empty() { m.key.first().cloned().into_iter().collect() } else { cols };
+        let firsts = or_key(named(0), &reads[0].meta);
+        let Ok(first) = Point::new(reads[0].table.clone(), reads[0].meta.clone(), firsts.clone(), firsts, asked[0].clone(), order) else { return Ok(None) };
         let first = Point { limit, offset, ..first };
         let wholes: Vec<SchemaRef> = reads.iter().map(|r| r.meta.reading().read_schema()).collect::<Result<_>>()?;
         let mut steps = vec![];
@@ -207,9 +210,7 @@ impl Way {
                     cols.push(c.clone());
                 }
             }
-            if cols.is_empty() {
-                cols.push(reads[k].meta.key[0].clone());
-            }
+            let cols = or_key(cols, &reads[k].meta);
             let Some(read) = by_column::columns(&wholes[k], cols.iter().map(String::as_str)) else { return Ok(None) };
             steps.push(Step { table: reads[k].table.clone(), meta: reads[k].meta.clone(), on: on[k].clone(), asked: asked[k].clone(), must: must[k], read });
         }

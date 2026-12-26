@@ -348,6 +348,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::fresh::Plans>();
             states.add::<crate::once::Buckets>();
             states.add::<crate::routines::Kept>();
+            states.add::<crate::path::Said>();
             states.add::<crate::learned::Kept>();
             states.add::<crate::column_lineage::Noted>();
             states.add::<crate::users::SignIns>();
