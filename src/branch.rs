@@ -750,7 +750,7 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
     // (what a branch never takes: the kinds the registry marks `Leave` (a secret, a share and a
     // recipient, with their comments: a branch hands nothing to another company), and the catalog's
     // own keys, which no kind has)
-    let mut deny: Vec<String> = ["z/", "x/", "i/", "dt/", "dk/", "jt/", "pn/", "fd/", "s/", "d/"].iter().map(|p| p.to_string()).collect();
+    let mut deny: Vec<String> = ["z/", "x/", "i/", "dt/", "dk/", "jt/", "pn/", "pa/", "fd/", "s/", "d/"].iter().map(|p| p.to_string()).collect(); // (`pa/`: a plan waiting for an approval is the database's own)
     for k in all_kinds().filter(|k| k.on_clone == OnClone::Leave) {
         deny.push(k.prefix.to_string());
         deny.push(format!("cm/{}/", k.family));
@@ -987,7 +987,8 @@ fn listed(meta: &mut TableMeta, id: &str) {
 async fn workspace(base: &Lake) -> Result<Vec<String>> {
     use futures::TryStreamExt;
     let all: Vec<_> = base.store.list(Some(&object_store::path::Path::from("files"))).try_collect().await?;
-    Ok(all.into_iter().map(|o| o.location.to_string()).filter(|p| ![crate::files::VERSIONS, crate::files::DELETED].iter().any(|d| p.starts_with(d))).collect())
+    // (a kept plan's files are the database's: its approval waits on them, and a branch takes none of them)
+    Ok(all.into_iter().map(|o| o.location.to_string()).filter(|p| ![crate::files::VERSIONS, crate::files::DELETED, crate::applies::plan_file_prefix()].iter().any(|d| p.starts_with(d))).collect())
 }
 
 /// `from`'s object at `path`, put at the same path of `to`. False: there is none.

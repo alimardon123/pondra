@@ -979,7 +979,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
         Ddl::Binding { database, binding } => binding_default(lake, &database, binding).await,
         Ddl::SchemaDefaults { name, set, reset } => schema_defaults(lake, &name, set, reset).await,
         Ddl::DatabaseDefaults { database, set, reset } => database_defaults(lake, &database, set, reset).await,
-        Ddl::Apply { claim, after, record } => crate::applies::keep(lake, claim, after, &record).await,
+        Ddl::Apply { claim, after, record } => crate::applies::keep(lake, claim, after, &record, &crate::applies::by_name(by)).await,
         Ddl::CreateDatabase { name, if_not_exists, dir, clone: None } => {
             database_name(&name)?;
             let dir = dir.unwrap_or_else(|| beside(&lake.url, &name));

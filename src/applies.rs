@@ -16,6 +16,15 @@ const STALE_MS: u64 = 120_000;
 
 pub(crate) fn record_key(n: u64) -> String { format!("dp/{n:010}") }
 
+/// A plan that waits for an approval (E3): `pa/<id>`, a `Kept`. Its files are one object beside it (`plan_file`).
+pub(crate) fn kept_key(id: &str) -> String { format!("pa/{id}") }
+
+/// A kept plan's files: one object, the map of path to text, written before `pa/<id>` and taken back when its keep fails.
+pub(crate) fn plan_file(id: &str) -> String { format!("{}plan-{id}.json", crate::files::APPLIES) }
+
+/// The folder every kept plan's files are in (`plan_file`), as a branch's listing names it.
+pub(crate) fn plan_file_prefix() -> &'static str { "files/.deploys/plan-" }
+
 // (stored keys keep the old word, deploy: "dm" and "df" are the lake's format, and a rename must not move them)
 /// A migration a project has run: `dm/project/file`, whose value is the time it ran (a number, as before prints).
 pub(crate) fn migration_key(project: &str, file: &str) -> String { format!("dm/{project}/{file}") }
@@ -147,9 +156,67 @@ pub struct Record {
     /// Why, in the caller's words: an emergency apply's reason (`Ask.reason`, E10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The plan's full `asked` (`Kept::asked`): a claim on an approval database is the kept plan's only if it matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
+    /// Nothing to change: every step keeps what is there, so the apply doesn't wait for an approval (E3, g).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nothing: bool,
     /// Who approved the plan and when: set by the approval step, None until then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<Value>,
+}
+
+/// A plan that waits for an approval, as the leader keeps it (`pa/<id>`): what the apply asked, whole. `steps` are the plan's
+/// steps as JSON, SQL and all; `secrets` the names only (their values are never kept). `approval` is set by `approve`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Kept {
+    pub id: String,
+    pub asked: String, // (the full sha256 of what was asked: `apply::asked`)
+    pub project: String,
+    pub after: u64,
+    #[serde(default)]
+    pub env: Option<String>,
+    #[serde(default)]
+    pub commit: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub run: Option<String>,
+    #[serde(default)]
+    pub change: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub prune: bool,
+    #[serde(default)]
+    pub test: bool,
+    #[serde(default)]
+    pub steps: Vec<Value>,
+    #[serde(default)]
+    pub secrets: Vec<String>,
+    #[serde(default)]
+    pub who: String, // (who asked it: the sign-in's name, as the leader reads it)
+    #[serde(default)]
+    pub at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<Approval>,
+}
+
+/// Who approved a kept plan, when, and with what note (`approve`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Approval {
+    pub by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub at_ms: u64,
+}
+
+/// The name an approval or a kept plan is recorded under: the sign-in's, else the role's (as `apply::caller` words it).
+pub(crate) fn by_name(by: &crate::auth::Principal) -> String {
+    if by.name.is_empty() { format!("{:?}", by.role).to_lowercase() } else { by.name.clone() }
 }
 
 /// The apply entries, newest last.
@@ -229,10 +296,17 @@ async fn migration(lake: &Lake, e: Entry, now: u64) -> Result<Value> {
 /// Leader, under the lake's lock: an apply's entry. A claim (`claim`) takes the next number when
 /// the newest apply is still `after` and none is under way; else it writes the record, a
 /// migration done, or that the apply under way is alive. Its answer names the number `deploy`: nodes send
-/// it to one another, so the key keeps the old word.
-pub async fn keep(lake: &Lake, claim: bool, after: u64, record: &[u8]) -> Result<Value> {
+/// it to one another, so the key keeps the old word. `by` is the sign-in's name (`by_name`): a plan kept or approved is
+/// recorded under it, never under a name the JSON says.
+pub async fn keep(lake: &Lake, claim: bool, after: u64, record: &[u8], by: &str) -> Result<Value> {
     let now = crate::log::now_ms();
     let v: Value = serde_json::from_slice(record)?;
+    if let Some(k) = v.get("kept") {
+        return kept(lake, serde_json::from_value(k.clone())?, by, now).await;
+    }
+    if let Some(a) = v.get("approve") {
+        return approve(lake, serde_json::from_value(a.clone())?, by, now).await;
+    }
     if v.get("migration").is_some() {
         let e: Entry = serde_json::from_value(v)?;
         ensure!(e.migration.starts_with("dm/"), "not a migration's entry");
@@ -244,6 +318,8 @@ pub async fn keep(lake: &Lake, claim: bool, after: u64, record: &[u8]) -> Result
         return Ok(j!({"deploy": r.n}));
     }
     if !claim {
+        // (the approval is the leader's: what the stored record says stays, whatever the end sent: E3, d)
+        r.approval = lake.cat.get::<Record>(&record_key(r.n)).await?.and_then(|s| s.approval);
         let done = r.status != "running";
         let held: Option<Held> = lake.cat.get(LOCK).await?;
         let free: Vec<String> = if done && held.is_some_and(|h| h.n == r.n) { vec![LOCK.into()] } else { vec![] };
@@ -256,6 +332,10 @@ pub async fn keep(lake: &Lake, claim: bool, after: u64, record: &[u8]) -> Result
         ensure!(now.saturating_sub(h.alive_ms) > STALE_MS, "apply {} is under way: wait for it to end", h.n);
     }
     ensure!(newest == after, "apply {newest} ran since that plan: plan again");
+    // (a claim on an approval database runs a plan an approver accepted, and takes it: its kept plans all go with it, since
+    // each has an older `after` now)
+    let kept_plans: Vec<String> = lake.cat.scan_raw("pa/", "pa0").await?.into_keys().collect();
+    claim_approval(lake, &mut r, after, &all).await?;
     let mut puts = vec![];
     if let Some(id) = bind(&crate::ddl::lake_name(lake), lake.cat.get::<Identity>(IDENTITY).await?.as_ref(), r.env.as_deref(), Some(&r.project), &r.who, now)? {
         puts.push((IDENTITY.into(), json(&id)));
@@ -267,8 +347,92 @@ pub async fn keep(lake: &Lake, claim: bool, after: u64, record: &[u8]) -> Result
     r.n = newest + 1;
     puts.push((record_key(r.n), json(&r)));
     puts.push((LOCK.into(), json(&Held { n: r.n, alive_ms: now })));
-    lake.cat.commit(puts, &[]).await?;
+    lake.cat.commit(puts, &kept_plans).await?;
+    for key in &kept_plans {
+        lake.delete(&plan_file(&key[3..])).await; // (best effort: nothing waits on it, and the plan can't be applied again)
+    }
     Ok(j!({"deploy": r.n}))
+}
+
+/// The leader's check of an apply's claim (E3, A4, b). On an `approval` database the claim runs the kept plan `r.plan` only if
+/// an approver accepted it, it is this project's, after the newest apply, and asked the same (`asked`); the record then takes
+/// the kept plan's environment, commit, kind, tag, run, change, reason and approval, whatever the caller sent. An emergency and
+/// a claim with nothing to change pass: the node that asked decided them (its `kind`, its `nothing`).
+async fn claim_approval(lake: &Lake, r: &mut Record, after: u64, all: &[Record]) -> Result<()> {
+    if !crate::protect::approval(lake).await? || r.nothing || r.kind.as_deref() == Some("emergency") {
+        return Ok(());
+    }
+    let db = crate::ddl::lake_name(lake);
+    let Some(id) = r.plan.clone() else {
+        return Err(crate::codes::coded("42501", format!("permission denied: {db} waits for an approval: an apply runs a plan an approver accepted (CALL approve('<plan>') first)")));
+    };
+    let note = spent(all, &id);
+    let kept: Kept = lake.cat.get(&kept_key(&id)).await?.ok_or_else(|| crate::codes::coded("42501", format!("permission denied: plan {id} isn't kept here, so it isn't approved: plan again and approve it{note}")))?;
+    let Some(approval) = kept.approval.clone() else {
+        return Err(crate::codes::coded("42501", format!("permission denied: plan {id} isn't approved yet: approve it (CALL approve('{id}'))")));
+    };
+    if kept.project != r.project || kept.after != after || Some(&kept.asked) != r.asked.as_ref() {
+        return Err(crate::codes::coded("42501", format!("permission denied: plan {id} isn't this apply (another project, or what was asked differs): plan again")));
+    }
+    r.env = kept.env;
+    r.commit = kept.commit;
+    r.kind = kept.kind;
+    r.tag = kept.tag;
+    r.run = kept.run;
+    r.change = kept.change;
+    r.reason = kept.reason;
+    r.approval = Some(serde_json::to_value(approval)?);
+    Ok(())
+}
+
+/// Said after a refusal or a wait when the newest apply was an approved one that failed or stopped: its plan is spent (its
+/// approval went with its claim), and the new plan needs one of its own. Empty otherwise.
+pub(crate) fn spent(all: &[Record], id: &str) -> String {
+    match all.last() {
+        Some(r) if r.approval.is_some() && matches!(r.status.as_str(), "failed" | "stopped") => format!(": the approved plan was started and failed (apply {}): approve the new plan {id} to finish it", r.n),
+        _ => String::new(),
+    }
+}
+
+/// Leader: a plan that waits is kept (E3, A3), as the apply that asked it was: its files are already in `plan_file`. A plan of
+/// this id kept already stays as it is, its approval with it. Only while `after` is still the newest apply.
+async fn kept(lake: &Lake, mut k: Kept, by: &str, now: u64) -> Result<Value> {
+    if lake.cat.get::<Kept>(&kept_key(&k.id)).await?.is_some() {
+        return Ok(j!({"kept": k.id}));
+    }
+    let newest = records(lake).await?.last().map_or(0, |r| r.n);
+    ensure!(newest == k.after, crate::codes::coded("55000", format!("apply {newest} ran since that plan: plan again")));
+    k.who = by.into();
+    k.at_ms = now;
+    k.approval = None;
+    lake.cat.commit(vec![(kept_key(&k.id), json(&k))], &[]).await?;
+    Ok(j!({"kept": k.id}))
+}
+
+/// The body of `{"approve": {id, note}}` (the approver is the sign-in's name, `by`).
+#[derive(Deserialize)]
+struct Approve {
+    id: String,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// Leader: an approver accepts a kept plan (E3, A4, A5). Refused when no such plan is kept (42704), when an apply came after it
+/// (55000: the database changed since that plan), and when its applier may not approve it (`self_approval = false`, 42501).
+/// Approved already: unchanged, not an error.
+async fn approve(lake: &Lake, a: Approve, by: &str, now: u64) -> Result<Value> {
+    let key = kept_key(&a.id);
+    let mut k: Kept = lake.cat.get(&key).await?.ok_or_else(|| crate::codes::coded("42704", format!("no plan {} waits for an approval here: plan again", a.id)))?;
+    let newest = records(lake).await?.last().map_or(0, |r| r.n);
+    ensure!(newest == k.after, crate::codes::coded("55000", "the database changed since that plan: plan again"));
+    if k.approval.is_some() {
+        return Ok(j!({"approved": a.id, "unchanged": true}));
+    }
+    let may_self = crate::protect::of(lake).await?.is_none_or(|p| p.self_approval_allowed());
+    ensure!(may_self || k.who != by, crate::codes::coded("42501", format!("permission denied: {by} applied this plan, and {} doesn't let an applier approve its own: another approver accepts it", crate::ddl::lake_name(lake))));
+    k.approval = Some(Approval { by: by.into(), note: a.note, at_ms: now });
+    lake.cat.commit(vec![(key, json(&k))], &[]).await?;
+    Ok(j!({"approved": a.id, "by": by}))
 }
 
 /// `pondra.applies`: every apply, newest last.
@@ -326,5 +490,121 @@ mod tests {
         assert_eq!((back.plan.as_deref(), back.kind.as_deref(), back.tag.as_deref()), (Some("p1"), Some("hotfix"), Some("v1.2")));
         assert_eq!((back.run.as_deref(), back.change.as_deref()), (Some("https://ci.example/1"), Some("PR 7")));
         assert_eq!(back.reason.as_deref(), Some("prod is down"), "an emergency's reason (E10)");
+    }
+}
+
+/// The leader's side of a plan that waits (E3, A4, A5): a kept plan, an approval, and a claim that runs only what was approved.
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+
+    async fn lake() -> std::sync::Arc<Lake> {
+        Lake::open(&format!("memory://approvals-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap()
+    }
+
+    /// A kept plan, as a node sends it (`{"kept": …}`), for `project`, after the apply `after`.
+    fn kept(id: &str, project: &str, after: u64, asked: &str) -> Vec<u8> {
+        json(&j!({"kept": Kept { id: id.into(), asked: asked.into(), project: project.into(), after, env: Some("prod".into()), steps: vec![j!({"mark": "+", "change": "create"})], ..Default::default() }}))
+    }
+
+    /// A claim of `plan` by `project` on `after` (what `apply::claim_to_record` sends).
+    fn claim(project: &str, plan: &str, asked: &str) -> Record {
+        Record { project: project.into(), who: "bo".into(), started_ms: 1, status: "running".into(), plan: Some(plan.into()), asked: Some(asked.into()), ..Default::default() }
+    }
+
+    /// The apply's end, as the node that ran it sends it: its status, and nothing else the leader keeps.
+    async fn end(lake: &Lake, n: u64, status: &str) -> Result<Value> {
+        keep(lake, false, n, &json(&Record { n, project: "sales".into(), who: "bo".into(), started_ms: 1, status: status.into(), ..Default::default() }), "bo").await
+    }
+
+    /// A claim's bytes for `keep`.
+    fn bytes(r: &Record) -> Vec<u8> { json(r) }
+
+    #[tokio::test]
+    async fn an_approval_database_runs_only_the_plan_an_approver_accepted() {
+        let lake = lake().await;
+        let here = crate::ddl::lake_name(&lake);
+        crate::protect::set_approval(&lake, &here, Some(true), None, "ann").await.unwrap();
+
+        // a kept plan is kept once: a second keep of it leaves the first, approval and all
+        assert_eq!(keep(&lake, false, 0, &kept("p1", "sales", 0, "a1"), "bo").await.unwrap()["kept"], "p1");
+        assert_eq!(lake.cat.get::<Kept>(&kept_key("p1")).await.unwrap().unwrap().who, "bo", "kept as the sign-in's name");
+
+        // a claim before an approval is refused, as is one of another project or another ask
+        let refused = |e: anyhow::Error| crate::codes::of(&e);
+        assert_eq!(refused(keep(&lake, true, 0, &bytes(&claim("sales", "p1", "a1")), "bo").await.err().unwrap()), "42501", "unapproved");
+        let other = keep(&lake, true, 0, &bytes(&claim("sales", "nope", "a1")), "bo").await.err().unwrap();
+        assert_eq!(refused(other), "42501", "a plan that isn't kept");
+
+        // an approval: by the sign-in's name; approving twice is unchanged, not an error
+        assert_eq!(keep(&lake, false, 0, &json(&j!({"approve": {"id": "p1", "note": "ok"}})), "ann").await.unwrap()["approved"], "p1");
+        assert_eq!(keep(&lake, false, 0, &json(&j!({"approve": {"id": "p1"}})), "dee").await.unwrap()["unchanged"], true);
+        assert_eq!(lake.cat.get::<Kept>(&kept_key("p1")).await.unwrap().unwrap().approval.unwrap().by, "ann", "the first approver stands");
+
+        // an approved plan of another project, or of what was asked otherwise, is still refused; a forged approval is dropped
+        let mut forged = claim("other", "p1", "a1");
+        forged.approval = Some(j!({"by": "mallory"}));
+        assert_eq!(refused(keep(&lake, true, 0, &bytes(&forged), "bo").await.err().unwrap()), "42501", "another project");
+        assert_eq!(refused(keep(&lake, true, 0, &bytes(&claim("sales", "p1", "other-ask")), "bo").await.err().unwrap()), "42501", "another ask");
+
+        // the claim runs it: its record takes the approval from the kept plan, and every kept plan goes with the claim
+        keep(&lake, false, 0, &kept("p2", "sales", 0, "a2"), "bo").await.unwrap();
+        let mut run = claim("sales", "p1", "a1");
+        run.approval = Some(j!({"by": "mallory"}));
+        assert_eq!(keep(&lake, true, 0, &bytes(&run), "bo").await.unwrap()["deploy"], 1);
+        let stored = lake.cat.get::<Record>(&record_key(1)).await.unwrap().unwrap();
+        assert_eq!(stored.approval.unwrap()["by"], "ann", "the approver is the kept plan's, not the caller's");
+        assert_eq!(stored.env.as_deref(), Some("prod"), "the environment is the kept plan's");
+        assert!(lake.cat.get::<Kept>(&kept_key("p1")).await.unwrap().is_none() && lake.cat.get::<Kept>(&kept_key("p2")).await.unwrap().is_none(), "the claim deletes the kept plans");
+
+        // the end of the apply keeps the approval, whatever the end sent (d), and frees the lock for the next apply
+        assert_eq!(end(&lake, 1, "ok").await.unwrap()["deploy"], 1);
+        assert_eq!(lake.cat.get::<Record>(&record_key(1)).await.unwrap().unwrap().approval.unwrap()["by"], "ann");
+
+        // one winner: the approved plan is spent, so a second claim of it is refused
+        assert_eq!(refused(keep(&lake, true, 1, &bytes(&claim("sales", "p1", "a1")), "bo").await.err().unwrap()), "42501");
+    }
+
+    #[tokio::test]
+    async fn an_emergency_and_nothing_to_change_pass_without_an_approval() {
+        let lake = lake().await;
+        let here = crate::ddl::lake_name(&lake);
+        crate::protect::set_approval(&lake, &here, Some(true), None, "ann").await.unwrap();
+        let mut nothing = Record { nothing: true, ..claim("sales", "", "") };
+        nothing.plan = None;
+        assert_eq!(keep(&lake, true, 0, &bytes(&nothing), "bo").await.unwrap()["deploy"], 1, "nothing to change: no approval needed");
+        end(&lake, 1, "ok").await.unwrap();
+        let mut emergency = claim("sales", "", "");
+        emergency.plan = None;
+        emergency.kind = Some("emergency".into());
+        emergency.reason = Some("prod is down".into());
+        assert_eq!(keep(&lake, true, 1, &bytes(&emergency), "bo").await.unwrap()["deploy"], 2, "an emergency: the node asked decided it");
+    }
+
+    #[tokio::test]
+    async fn an_applier_approves_its_own_plan_only_when_self_approval_allows_it() {
+        let lake = lake().await;
+        let here = crate::ddl::lake_name(&lake);
+        crate::protect::set_approval(&lake, &here, Some(true), Some(false), "ann").await.unwrap();
+        keep(&lake, false, 0, &kept("p1", "sales", 0, "a1"), "bo").await.unwrap();
+        let own = keep(&lake, false, 0, &json(&j!({"approve": {"id": "p1"}})), "bo").await.err().unwrap();
+        assert_eq!(crate::codes::of(&own), "42501", "bo applied it: self-approval is off");
+        assert!(keep(&lake, false, 0, &json(&j!({"approve": {"id": "p1"}})), "cy").await.is_ok(), "another approver accepts it");
+        let missing = keep(&lake, false, 0, &json(&j!({"approve": {"id": "nope"}})), "cy").await.err().unwrap();
+        assert_eq!(crate::codes::of(&missing), "42704");
+    }
+
+    #[tokio::test]
+    async fn a_plan_is_kept_and_approved_only_while_its_apply_is_the_newest() {
+        let lake = lake().await;
+        // an apply came after the plan was made: it is not kept (55000), and a claim takes every kept plan with it (42704 after)
+        keep(&lake, true, 0, &bytes(&Record { project: "sales".into(), who: "bo".into(), started_ms: 1, status: "running".into(), ..Default::default() }), "bo").await.unwrap();
+        let stale = keep(&lake, false, 0, &kept("p1", "sales", 0, "a1"), "bo").await.err().unwrap();
+        assert_eq!(crate::codes::of(&stale), "55000", "kept only while its apply is the newest");
+        // a kept plan that is still there after a newer apply (none can be, but a leader that missed the delete): approve refuses it
+        let old = Kept { id: "p9".into(), asked: "a9".into(), project: "sales".into(), after: 0, ..Default::default() };
+        lake.cat.commit(vec![(kept_key("p9"), json(&old))], &[]).await.unwrap();
+        let late = keep(&lake, false, 0, &json(&j!({"approve": {"id": "p9"}})), "ann").await.err().unwrap();
+        assert_eq!(crate::codes::of(&late), "55000", "the database changed since that plan");
     }
 }

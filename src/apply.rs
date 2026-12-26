@@ -32,7 +32,7 @@ use crate::routines::Who;
 use crate::app::App;
 use crate::branch::{Identity, IDENTITY}; // (what a database is: `branch` keeps it, as a clone makes it)
 use crate::envs::{Toml, BRANCH};
-use crate::applies::{bind, last_finished, migration_key, ran, records, split_key, Ran, Record, Shape, LOCK}; // (an apply's record, as the lake keeps it)
+use crate::applies::{bind, kept_key, last_finished, migration_key, plan_file, ran, records, spent, split_key, Kept, Ran, Record, Shape, LOCK}; // (an apply's record, as the lake keeps it)
 use crate::store::{json, Lake, TableMeta};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::tokenizer::Token;
@@ -61,6 +61,7 @@ pub static PROJECT: crate::registry::BuiltIn = crate::registry::BuiltIn {
 pub const PREFIXES: &[crate::records::Prefix] = &[
     crate::records::Prefix { prefix: "dp/", owner: "apply", holds: "each apply of a project, by number (record_key)" },
     crate::records::Prefix { prefix: "dm/", owner: "apply", holds: "the migrations a project has run, when (migration_key)" },
+    crate::records::Prefix { prefix: "pa/", owner: "apply", holds: "a plan that waits for an approval, kept whole (applies::kept_key)" },
     crate::records::Prefix { prefix: "df/", owner: "apply", holds: "each migration's print as it ran, and whether capture recorded it (migration_print_key)" },
     crate::records::Prefix { prefix: LOCK, owner: "apply", holds: "the apply under way, and when it last said it was alive" },
     crate::records::Prefix { prefix: IDENTITY, owner: "apply", holds: "which environment the database is, and the ones it may never be" },
@@ -80,7 +81,8 @@ pub enum Verb {
 /// An apply, plan or test asked for: the project's files, as the command line sends them.
 #[derive(Deserialize, Default)]
 pub struct Ask {
-    pub files: BTreeMap<String, String>, // its path in the project → its text
+    #[serde(default)]
+    pub files: BTreeMap<String, String>, // its path in the project → its text (none: a kept plan, asked by its `plan`)
     #[serde(default)]
     pub env: Option<String>, // whose `[env.…]` values and attached catalogs
     #[serde(default)]
@@ -1230,6 +1232,15 @@ pub async fn ask(app: &App, verb: Verb, ask: Ask, who: Who) -> Result<Value> {
     if verb == Verb::Capture {
         return crate::status::capture(app, &ask, who).await; // (it asks for its own authorization, as an apply does)
     }
+    // (an apply asked by its plan's id alone applies the plan kept waiting or approved: its files, env and the rest as it kept them)
+    let kept_id = match verb {
+        Verb::Apply if ask.files.is_empty() => ask.plan.clone(),
+        _ => None,
+    };
+    let ask = match kept_id {
+        Some(id) => kept_ask(app, &id, ask).await?,
+        None => ask,
+    };
     let p = project(&ask)?;
     if verb == Verb::Test {
         let tests = tests(app, &p, who).await?;
@@ -1245,7 +1256,91 @@ pub async fn ask(app: &App, verb: Verb, ask: Ask, who: Who) -> Result<Value> {
         ensure!(*shown == plan.id, crate::codes::coded("55000", "the database changed since that plan (someone applied, or changed what the project makes): plan again"));
     }
     ensure!(plan.refused.is_empty(), crate::codes::coded("55000", format!("the plan refuses: {}", plan.refused.join("; "))));
+    if verb == Verb::Apply {
+        guard(app, &ask, &who).await?;
+        if let Some(waiting) = gate(app, &p, &plan, &ask, &who, applier).await? {
+            return Ok(waiting);
+        }
+    }
     apply(app, &p, &plan, &ask, who, applier).await
+}
+
+/// What an apply is refused before it is planned to make (A7, E10). An emergency (`kind => 'emergency'`) needs its reason, and
+/// whoever runs the nodes (or an open lake) makes it, on any database: it skips an approval, so only the operator may. On a
+/// protected database an apply needs a commit: a tree with changes that aren't in one (`-dirty`) is refused.
+async fn guard(app: &App, ask: &Ask, who: &Who) -> Result<()> {
+    if ask.kind.as_deref() == Some("emergency") {
+        ensure!(ask.reason.as_deref().is_some_and(|r| !r.trim().is_empty()), crate::codes::coded("22023", "an emergency apply says why: reason => '…'"));
+        ensure!(who.scope.operator() || app.open().await, crate::codes::coded("42501", "permission denied: an emergency apply (kind => 'emergency') is made by whoever runs the nodes: it skips the approval"));
+        return Ok(());
+    }
+    if ask.commit.as_deref().is_some_and(|c| c.ends_with("-dirty")) && crate::protect::protected(&app.lake).await? {
+        return Err(crate::codes::coded("55000", "commit first: a protected database applies a commit, not a tree with changes that aren't in one (git commit, then apply)"));
+    }
+    Ok(())
+}
+
+/// A plan kept waiting or approved, asked by its id alone (`CALL apply(plan => '…')`, `POST /apply {"plan": …}`): its files, env,
+/// prune, test, commit and what it was for, as it kept them. A plan that uses secrets is refused by name: they come from the
+/// machine that applies (`pondra apply prod` there), and this one has none to give.
+async fn kept_ask(app: &App, id: &str, ask: Ask) -> Result<Ask> {
+    let k: Kept = app.lake.cat.get(&kept_key(id)).await?.ok_or_else(|| crate::codes::coded("42704", format!("no plan {id} waits for an approval here: plan again")))?;
+    ensure!(k.secrets.is_empty(), crate::codes::coded("0A000", format!("plan {id} uses secrets: they come from the machine that applies (pondra apply {} there)", k.env.as_deref().unwrap_or("prod"))));
+    let files: BTreeMap<String, String> = serde_json::from_slice(&app.lake.object(&plan_file(id)).await?)?;
+    Ok(Ask { files, env: k.env, commit: k.commit, prune: k.prune, test: k.test, plan: ask.plan, kind: k.kind, tag: k.tag, run: k.run, change: k.change, reason: k.reason, ..Default::default() })
+}
+
+/// An apply on an `approval` database waits for an approval (E3, A3): its plan is kept, with its files, and the answer says so.
+/// An approved plan (its kept one) applies as today, and the claim checks the approval at the leader. An emergency, and an apply
+/// with nothing to change, don't wait. None: go on and apply.
+async fn gate(app: &App, p: &Project, plan: &Plan, ask: &Ask, who: &Who, applier: bool) -> Result<Option<Value>> {
+    if !crate::protect::approval(&app.lake).await? || ask.kind.as_deref() == Some("emergency") || plan.steps.iter().all(|s| s.change == "keep") {
+        return Ok(None);
+    }
+    match app.lake.cat.get::<Kept>(&kept_key(&plan.id)).await? {
+        Some(k) if k.approval.is_some() => return Ok(None),
+        Some(_) => {}
+        None => keep_plan(app, p, plan, ask, who, applier).await?,
+    }
+    let all = records(&app.lake).await?;
+    Ok(Some(j!({"waiting": plan.id, "ok": false, "steps": plan.steps, "message": format!("waiting for approval: plan {}{}", plan.id, spent(&all, &plan.id))})))
+}
+
+/// A plan that waits is kept: its files first, as one object (`plan_file`), then the leader keeps `pa/<id>` with what was asked.
+/// A keep that fails takes its files back, best effort. A plan already kept (a retried ask) keeps as it is.
+async fn keep_plan(app: &App, p: &Project, plan: &Plan, ask: &Ask, who: &Who, applier: bool) -> Result<()> {
+    let file = plan_file(&plan.id);
+    match app.lake.put(&file, serde_json::to_vec(&ask.files)?).await {
+        Err(e) if format!("{e:#}").contains("already exists") => {} // (a retried ask's: the same files, the same id)
+        done => done?,
+    }
+    let kept = Kept {
+        id: plan.id.clone(),
+        asked: plan.asked.clone(),
+        project: p.name.clone(),
+        after: plan.after,
+        env: ask.env.clone(),
+        commit: ask.commit.clone(),
+        kind: ask.kind.clone(),
+        tag: ask.tag.clone(),
+        run: ask.run.clone(),
+        change: ask.change.clone(),
+        reason: ask.reason.clone(),
+        prune: ask.prune,
+        test: ask.test,
+        steps: plan.steps.iter().map(serde_json::to_value).collect::<serde_json::Result<_>>()?,
+        secrets: ask.secrets.keys().cloned().collect(),
+        who: caller(who.clone()),
+        at_ms: crate::log::now_ms(),
+        approval: None,
+    };
+    let by = raised(who.clone(), applier).asker();
+    let body = crate::ddl::Ddl::Apply { claim: false, after: 0, record: json(&j!({"kept": kept})) };
+    if let Err(e) = crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![body]), None, false, &by).await {
+        app.lake.delete(&file).await;
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Whether the caller holds APPLY on this database (a user granted it: `rights::Scope::applies`).
@@ -1281,7 +1376,7 @@ async fn apply(app: &App, p: &Project, plan: &Plan, ask: &Ask, who: Who, applier
         let approval = crate::ddl::Ddl::Approval { database, set: Some(true), own: None, by: caller(who) };
         crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![approval]), None, false, &by).await?;
     }
-    let mut out = j!({"apply": record.n, "status": record.status, "steps": record.steps, "tests": record.tests, "ok": record.status == "ok"});
+    let mut out = j!({"apply": record.n, "plan": plan.id, "status": record.status, "steps": record.steps, "tests": record.tests, "ok": record.status == "ok"});
     if protects {
         out["protected"] = j!(true);
     }
@@ -1317,7 +1412,9 @@ pub(crate) fn admin_for(who: &Who, applier: bool) -> Option<crate::auth::Princip
 /// The claim, the apply's statements (`statements`), and its record's end (`making`'s span).
 async fn claim_to_record(app: &App, p: &Project, plan: &Plan, ask: &Ask, who: Who) -> Result<Record> {
     let by = &who.asker();
-    let mut record = Record { project: p.name.clone(), env: ask.env.clone(), commit: ask.commit.clone(), who: caller(who.clone()), started_ms: crate::log::now_ms(), status: "running".into(), new: plan.new, plan: ask.plan.clone(), kind: ask.kind.clone(), tag: ask.tag.clone(), run: ask.run.clone(), change: ask.change.clone(), reason: ask.reason.clone(), ..Default::default() };
+    // (the plan the claim runs is the one made here, never the caller's word: `asked` and `nothing` let the leader judge it, E3)
+    let nothing = plan.steps.iter().all(|s| s.change == "keep");
+    let mut record = Record { project: p.name.clone(), env: ask.env.clone(), commit: ask.commit.clone(), who: caller(who.clone()), started_ms: crate::log::now_ms(), status: "running".into(), new: plan.new, plan: Some(plan.id.clone()), asked: Some(plan.asked.clone()), nothing, kind: ask.kind.clone(), tag: ask.tag.clone(), run: ask.run.clone(), change: ask.change.clone(), reason: ask.reason.clone(), ..Default::default() };
     let claimed = crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Apply { claim: true, after: plan.after, record: json(&record) }]), None, false, by).await?;
     // (the leader's answer keeps `keep`'s old key, "deploy": see there)
     record.n = claimed["deploy"].as_u64().context("an apply number")?;
@@ -1893,7 +1990,7 @@ mod tests {
             let then = fingerprint(&now["view v"].sql, &HashMap::new(), &BTreeMap::new());
             let objects: BTreeMap<String, (String, String)> = p.objects.iter().map(|d| (d.key(), (d.print.clone(), then.clone()))).collect();
             let record = Record { n: 1, project: "sales".into(), who: "test".into(), started_ms: 0, status: "ok".into(), objects, ..Default::default() };
-            keep(&lake, false, 0, &serde_json::to_vec(&record).unwrap()).await.unwrap();
+            keep(&lake, false, 0, &serde_json::to_vec(&record).unwrap(), "").await.unwrap();
             // (changed by hand: the next plan replaces it)
             let Some(crate::write::Stmt::Ddl(ds)) = crate::write::parse("CREATE OR REPLACE VIEW v AS SELECT 2 AS x") else { panic!("the hand change") };
             for d in ds {
@@ -2034,7 +2131,7 @@ mod tests {
         assert_eq!(first.steps.iter().filter(|s| s.mark == "▶" && s.change == "migrate").count(), 2);
         for (file, text) in &p.migrations {
             let entry = j!({"migration": migration_key("sales", file), "print": fingerprint(text, &HashMap::new(), &BTreeMap::new())});
-            keep(&lake, false, 0, &serde_json::to_vec(&entry).unwrap()).await.unwrap();
+            keep(&lake, false, 0, &serde_json::to_vec(&entry).unwrap(), "").await.unwrap();
         }
         let again = plan(&lake, &p, false, false, &scope).await.unwrap();
         assert!(again.refused.is_empty(), "{:?}", again.refused);
@@ -2048,29 +2145,29 @@ mod tests {
         let lake = Lake::open(&format!("memory://apply-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
         lake.cat.commit(vec![(migration_key("sales", "1-first.sql"), json(&42u64)), (migration_print_key("sales", "1-first.sql"), json(&j!({"print": "P"})))], &[]).await.unwrap();
         let entry = j!({"migration": migration_key("sales", "2-renamed.sql"), "print": "P", "was": "1-first.sql"});
-        keep(&lake, false, 0, &serde_json::to_vec(&entry).unwrap()).await.unwrap();
+        keep(&lake, false, 0, &serde_json::to_vec(&entry).unwrap(), "").await.unwrap();
         assert!(lake.cat.get_raw(&migration_key("sales", "1-first.sql")).await.unwrap().is_none());
         assert!(lake.cat.get_raw(&migration_print_key("sales", "1-first.sql")).await.unwrap().is_none());
         let ran = crate::applies::ran(&lake, "sales").await.unwrap();
         assert_eq!(ran.get("2-renamed.sql"), Some(&Ran { at_ms: 42, print: Some("P".into()), captured: false }));
         assert_eq!(ran.len(), 1);
         let captured = j!({"migration": migration_key("sales", "3-cap.sql"), "print": "Q", "captured": true});
-        keep(&lake, false, 0, &serde_json::to_vec(&captured).unwrap()).await.unwrap();
+        keep(&lake, false, 0, &serde_json::to_vec(&captured).unwrap(), "").await.unwrap();
         assert!(crate::applies::ran(&lake, "sales").await.unwrap()["3-cap.sql"].captured);
         // (renamed, a captured one stays captured)
         let moved = j!({"migration": migration_key("sales", "4-cap.sql"), "print": "Q", "was": "3-cap.sql"});
-        keep(&lake, false, 0, &serde_json::to_vec(&moved).unwrap()).await.unwrap();
+        keep(&lake, false, 0, &serde_json::to_vec(&moved).unwrap(), "").await.unwrap();
         assert!(crate::applies::ran(&lake, "sales").await.unwrap()["4-cap.sql"].captured);
         // An older leader writes the time alone: read as a run whose print isn't known, so neither edited nor renamed; a
         // rename of it that a caller names still moves its time, and there is no print to delete.
         lake.cat.commit(vec![(migration_key("sales", "5-old.sql"), json(&7u64))], &[]).await.unwrap();
         assert_eq!(crate::applies::ran(&lake, "sales").await.unwrap()["5-old.sql"], Ran { at_ms: 7, print: None, captured: false });
         let moved = j!({"migration": migration_key("sales", "6-old.sql"), "print": "R", "was": "5-old.sql"});
-        keep(&lake, false, 0, &serde_json::to_vec(&moved).unwrap()).await.unwrap();
+        keep(&lake, false, 0, &serde_json::to_vec(&moved).unwrap(), "").await.unwrap();
         let ran = crate::applies::ran(&lake, "sales").await.unwrap();
         assert!(!ran.contains_key("5-old.sql") && ran["6-old.sql"].at_ms == 7);
         // (a key outside the project's migrations is refused)
-        assert!(keep(&lake, false, 0, &serde_json::to_vec(&j!({"migration": "dp/1"})).unwrap()).await.is_err());
+        assert!(keep(&lake, false, 0, &serde_json::to_vec(&j!({"migration": "dp/1"})).unwrap(), "").await.is_err());
     }
 
     async fn topic_fed() {
