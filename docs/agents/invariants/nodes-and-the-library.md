@@ -248,8 +248,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    temporary directory unless that is tmpfs, else the user's cache folder. An object is in one tier only:
    writing it to one takes the other's copy away. The folder goes when the lake is let go, and one whose
    lock is free is swept by the next spill. A spilled file is read in pieces of 8 MB, each one blocking
-   call (a file's own stream reads 8 KB a call: 1.4x slower). `cargo test --lib memory::`; TPC-H SF5 in a
-   2.5 GB container loads and answers (the build before was killed).
+   call, and a file on this machine that a query names in pieces of 1 MB (`buckets::streamed`,
+   `folders::pieces`). A file's own stream reads 8 KB a call, each handed to another thread:
+   queries over a spilled lake took 1.4x as long, a CSV's count 2.6x. So `into_stream` is for a look at
+   a file's first rows only. `cargo test --lib memory::`; TPC-H SF5 in a 2.5 GB container loads and
+   answers (the build before was killed).
 309. **A lake moves whole or not at all** (`memory::set_location`, `settle`, `node::Move`): `ALTER DATABASE
    … SET LOCATION` copies every object while the node serves; then its host drains and stops the node,
    copies again what changed by e-tag and takes away what went, and only then lets the lake in memory go
