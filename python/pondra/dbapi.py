@@ -1,8 +1,7 @@
 """PEP 249 (the Python Database API, version 2.0) over `pondra.connect()`: a connection is a session
 of its own on a node, and a cursor runs statements on it. SQLAlchemy (`dialect.py`) and other DB-API
-tools use this. It imports only the standard library and `pondra`; rows come from pyarrow when it is
-installed, as `Result` gets them, and as the node's typed JSON when it isn't (every column named and typed,
-an empty answer's too, and values made Python's by their types).
+tools use this. It imports only the standard library and `pondra`: an answer's columns are read as they
+come (`columns.py`), each a type of its own and an empty answer's too.
 
     from pondra import dbapi
     con = dbapi.connect("http://127.0.0.1:8080", token="…")   # or a folder, or no target: a lake in memory
@@ -14,12 +13,11 @@ an empty answer's too, and values made Python's by their types).
 """
 import datetime
 import decimal
-import json
+import itertools
 import re
 import time
 
-from .client import PondraError, _GONE, _code, _has_arrow, _shown, connect as _connect, _error_kind
-from .values import pylist
+from .client import PondraError, _GONE, _code, connect as _connect, _error_kind
 
 apilevel = "2.0"
 threadsafety = 1  # threads may share this module, not a connection
@@ -147,129 +145,18 @@ def _first_word(sql):
     return m.group(1).lower() if m else ""
 
 
-def _tidy(table):
-    """An Arrow answer as Python reads it: nanoseconds to microseconds (a datetime holds nothing finer, and
-    pyarrow would give pandas' Timestamp for them), an address as its text."""
-    import pyarrow as pa
-    table = _shown(table)
-    for i, field in enumerate(table.schema):
-        t = field.type
-        if pa.types.is_timestamp(t) and t.unit == "ns":
-            target = pa.timestamp("us", t.tz)
-        elif pa.types.is_time(t) and t.unit == "ns":
-            target = pa.time64("us")
-        else:
-            continue
-        table = table.set_column(i, field.with_type(target), table.column(i).cast(target, safe=False))
-    return table
+# PEP 249's type code of a column, by how Arrow's C interface names its type (`columns.Field`): one of the type objects.
+_CODES = ((STRING, ("u", "U", "vu", "w:17")), (BINARY, ("z", "Z", "vz", "w:")), (DATETIME, ("t",)), (NUMBER, ("b", "d:", *"cCsSiIlLefg")))
+_NESTED = {"+l": "list", "+L": "list", "+w": "list", "+s": "struct", "+m": "map"}
 
 
-def _interval(v):
-    """A month-day-nano interval as a timedelta. A month has no fixed length, so an interval with months
-    stays as pyarrow gives it (months, days, nanoseconds)."""
-    if v is None or v.months:
-        return v
-    return datetime.timedelta(days=v.days, microseconds=v.nanoseconds // 1000)
-
-
-def _python_values(column):
-    import pyarrow as pa
-    if pa.types.is_interval(column.type):
-        return [_interval(v) for v in column.to_pylist()]
-    return pylist(column)
-
-
-def _type_code(t):
-    """PEP 249's type code for an Arrow type: one of the type objects, or the Arrow type's name for a type
-    none of them covers (a list, a struct)."""
-    import pyarrow as pa
-    kinds = ((STRING, "is_string", "is_large_string", "is_string_view"), (BINARY, "is_binary", "is_large_binary", "is_binary_view"),
-             (NUMBER, "is_boolean", "is_integer", "is_floating", "is_decimal"),
-             (DATETIME, "is_date", "is_time", "is_timestamp", "is_duration", "is_interval"))
-    for code, *names in kinds:
-        if any(getattr(pa.types, n, lambda _t: False)(t) for n in names):
-            return code
-    return str(t)
-
-
-# Without pyarrow: the node's typed JSON names each column's Arrow type (`Int64`, `Decimal128(10, 2)`,
-# `Timestamp(µs, "UTC")`), and gives decimals, integers past 2^53 and an address (INET, 17 bytes in Arrow) as text.
-_KINDS = ((STRING, ("Utf8", "LargeUtf8", "FixedSizeBinary(17)")), (BINARY, ("Binary", "LargeBinary", "FixedSizeBinary")),
-          (NUMBER, ("Boolean", "Int", "UInt", "Float", "Decimal")), (DATETIME, ("Date", "Time", "Duration", "Interval")))
-_FRACTION = re.compile(r"(\.\d{6})\d+")  # (a datetime holds microseconds; Python before 3.11 reads no more digits)
-
-
-def _code_of(name):
-    return next((code for code, starts in _KINDS if name.startswith(starts)), name)
-
-
-_LIST = re.compile(r"List\((?:non-null )?(.*?)(?:, field: '[^']*')?\)")
-_NAMED = re.compile(r'("(?:[^"\\]|\\.)*")(: (?:non-null )?)?')
-
-
-def _fields(name):
-    """A struct's fields and their types, from Arrow's name of it: `Struct("a": Int64, "b": List(Utf8))`."""
-    fields, at = {}, name.index("(") + 1
-    while field := _NAMED.match(name, at):
-        at = end = field.end()
-        inside = 0
-        while inside or name[end] not in ",)":
-            inside += {"(": 1, ")": -1}.get(name[end], 0)
-            end = _NAMED.match(name, end).end() if name[end] == '"' else end + 1
-        fields[json.loads(field[1])] = name[at:end]
-        at = end + 2
-    return fields
-
-
-def _from_text(name):
-    """How a typed JSON value of an Arrow type becomes Python's, or None to keep it as it came."""
-    if name.endswith("[]") or (inner := _LIST.fullmatch(name)):  # (`Int64[]`, and inside a struct `List(Int64)`)
-        item = _from_text(name[:-2] if name.endswith("[]") else inner[1])
-        return item and (lambda v: [None if x is None else item(x) for x in v])
-    if name.startswith("Struct("):
-        of = {k: made for k, t in _fields(name).items() if (made := _from_text(t))}
-        return (lambda v: {k: of[k](x) if k in of and x is not None else x for k, x in v.items()}) if of else None
-    if name.startswith("Map("):  # (its entries: a struct of a key, which JSON has as text, and a value)
-        value = _from_text(list(_fields(_fields(name)["entries"]).values())[1])
-        return value and (lambda v: {k: None if x is None else value(x) for k, x in v.items()})
-    iso = lambda v: _FRACTION.sub(r"\1", v[:-1] + "+00:00" if v.endswith("Z") else v)
-    if name.startswith("Decimal"):
-        return decimal.Decimal
-    if name in ("Int64", "UInt64"):
-        return int  # (text past 2^53, a number otherwise)
-    if name.startswith("Date"):
-        return lambda v: datetime.date.fromisoformat(v[:10])
-    if name.startswith("Timestamp"):
-        return lambda v: datetime.datetime.fromisoformat(iso(v))
-    if name.startswith("Time"):
-        return lambda v: datetime.time.fromisoformat(iso(v))
-    return None
-
-
-def _typed(client, answer):
-    """A typed JSON answer as (description, rows): every column, in order, with its type; the rows past the
-    first page read from the answer the node keeps (`GET /sql/pages/{id}`)."""
-    rows = answer["rows"]
-    while len(rows) < answer["total"]:
-        if not answer.get("pages"):
-            raise OperationalError(f"an answer of {answer['total']} rows is too big for the node to keep in pages: install pyarrow to read it")
-        more = json.loads(client._call("GET", f"/sql/pages/{answer['pages']}?from={len(rows)}&rows=100000"))
-        if not more["rows"]:
-            break
-        rows += more["rows"]
-    names = [c["type"] for c in answer["columns"]]
-    made = [_from_text(n) for n in names]
-    rows = [tuple(v if v is None or f is None else f(v) for v, f in zip(r, made)) for r in rows]
-    description = [(c["name"], _code_of(c["type"]), None, None, None, None, True) for c in answer["columns"]]
-    return description, rows
-
-
-def _description(schema):
-    import pyarrow as pa
+def _description(answer):
+    """PEP 249's description of an answer's columns. A type none of its type objects covers is named (`list`, `struct`, `map`)."""
     out = []
-    for f in schema:
-        decimal = pa.types.is_decimal(f.type)
-        out.append((f.name, _type_code(f.type), None, None, f.type.precision if decimal else None, f.type.scale if decimal else None, f.nullable))
+    for f in answer.fields:
+        code = _NESTED.get(f.format[:2]) or next((code for code, starts in _CODES if f.format.startswith(starts)), f.format)
+        precision, scale = map(int, f.format[2:].split(",")[:2]) if f.format.startswith("d:") else (None, None)
+        out.append((f.name, code, None, None, precision, scale, f.nullable))
     return out
 
 
@@ -388,10 +275,7 @@ class Connection:
                 self._execute(_BEGIN[self.isolation_level])
             # (catalog=postgres: pg_catalog and information_schema answered as the Postgres port answers them,
             # since a DB-API caller speaks Postgres: SQLAlchemy's inspector, has_table, pandas' to_sql)
-            answer = self._client._run(sql, {str(i + 1): v for i, v in enumerate(params or ())}, catalog="postgres",
-                                       format=None if _has_arrow() else "typed")
-            if isinstance(answer, dict) and {"columns", "rows", "total"} <= answer.keys():  # (rows, not a write's outcome)
-                answer = _typed(self._client, answer)
+            answer = self._client._run(sql, {str(i + 1): v for i, v in enumerate(params or ())}, catalog="postgres")
         except (PondraError, OSError) as e:
             if self._begun and getattr(e, "sqlstate", None) == _GONE and self._client._held is None:
                 self._begun = _LOST  # (its node went, and the session with it, so the transaction too)
@@ -408,8 +292,7 @@ class Cursor:
         self.connection = con
         self.description = None
         self.rowcount = -1
-        self._answer = None  # what the last statement answered: an Arrow table, or JSON rows as a list; None: no result set
-        self._pos = 0
+        self._rows = None  # the last statement's rows, made as they are fetched; None: no result set
         self._open = True
 
     def execute(self, sql, params=None):
@@ -440,14 +323,13 @@ class Cursor:
         self.rowcount = total
 
     def fetchone(self):
-        rows = self._next(1)
-        return rows[0] if rows else None
+        return next(self._left(), None)
 
     def fetchmany(self, size=None):
-        return self._next(self.arraysize if size is None else size)
+        return list(itertools.islice(self._left(), self.arraysize if size is None else size))
 
     def fetchall(self):
-        return self._next(self._size())
+        return list(self._left())
 
     def setinputsizes(self, sizes):
         pass
@@ -457,7 +339,7 @@ class Cursor:
 
     def close(self):
         self._open = False
-        self._answer, self.description = None, None
+        self._rows, self.description = None, None
 
     def __iter__(self):
         return self
@@ -481,35 +363,18 @@ class Cursor:
 
     def _take(self, answer):
         """Keep an answer: its rows to fetch, or for an outcome (a write's, DDL's) its row count."""
-        self._pos, self._answer = 0, None
         if isinstance(answer, dict):
-            self.description, self.rowcount = None, answer.get("rows", -1)
-            return
-        if isinstance(answer, tuple):  # (no pyarrow: the typed JSON's columns and rows, as tuples)
-            self.description, self._answer = answer
-        else:  # (Arrow came back, so pyarrow is here)
-            table = _tidy(answer.to_arrow())
-            self._answer = table
-            self.description = _description(table.schema)
-        self.rowcount = len(self._answer)
-
-    def _size(self):
-        if self._answer is None:
-            raise ProgrammingError("the last statement returned no rows: there is nothing to fetch")
-        return len(self._answer)
-
-    def _next(self, n):
-        """Up to `n` more rows of the answer, as tuples, from where the last fetch stopped."""
-        self._alive()
-        size = self._size()
-        if isinstance(self._answer, list):
-            rows = self._answer[self._pos:self._pos + n]
+            self._rows, self.description, self.rowcount = None, None, answer.get("rows", -1)
         else:
-            part = self._answer.slice(self._pos, min(n, size - self._pos))
-            columns = [_python_values(c) for c in part.columns]
-            rows = list(zip(*columns)) if columns else [()] * part.num_rows
-        self._pos += len(rows)
-        return rows
+            answer = answer._answer
+            self._rows, self.description, self.rowcount = answer.tuples(), _description(answer), len(answer)
+
+    def _left(self):
+        """The answer's rows that no fetch has taken yet."""
+        self._alive()
+        if self._rows is None:
+            raise ProgrammingError("the last statement returned no rows: there is nothing to fetch")
+        return self._rows
 
 
 def _values(params):

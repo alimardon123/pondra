@@ -23,9 +23,9 @@ import urllib.parse
 import uuid
 import warnings
 
+from .columns import Answer
 from .frame import _AS_IS, Frame, _installed, _literal, _plain, _quote, _shown, inner, sql_type, trailing_order
 from .statements import Statements
-from .values import dicts
 
 _names = itertools.count(1)
 _last = None  # the newest connection (what `%%sql` cells and `pondra.sql` use)
@@ -42,12 +42,6 @@ def current():
     if (_current or _last) is None:
         raise RuntimeError("no connection yet: pondra.connect(…) first")
     return _current or _last
-
-
-def _has_arrow():
-    """Whether pyarrow is here. Without it, rows come as the node's JSON (dates and times as text)
-    and `rows()`, `item()`, `show()` still work; tables (`collect()`, `to_pandas()`…) need it."""
-    return importlib.util.find_spec("pyarrow") is not None
 
 
 def _saved_login(url):
@@ -103,12 +97,9 @@ def _error_kind(sqlstate):
     return _ERROR_KINDS.get((sqlstate or "")[:2])
 
 
-def _table(out):
-    """An answer's Arrow rows as a table: a stream's bytes, or the table the node in this process gave."""
-    import pyarrow as pa
-    if not isinstance(out, bytes):
-        return out
-    return pa.ipc.open_stream(out).read_all() if out else pa.table({})
+def _answer(out):
+    """An answer's rows (`columns.Answer`): a stream's bytes, or as the node in this process gave them."""
+    return Answer(out) if isinstance(out, bytes) else out
 
 
 class _Rows:
@@ -120,15 +111,14 @@ class _Rows:
 
 
 class Result:
-    """Rows a statement returned at once (a script's last query, a procedure's answer): Arrow (`_table`),
-    or JSON rows where pyarrow isn't installed."""
+    """Rows a statement returned at once (a script's last query, a procedure's answer)."""
 
-    def __init__(self, arrow=b"", rows=None):
-        self._arrow, self._rows = arrow, rows
+    def __init__(self, answer):
+        self._answer = answer  # (a `columns.Answer`)
 
     def to_arrow(self):
-        pa = _installed("pyarrow", "to_arrow()")
-        return pa.Table.from_pylist(self._rows) if self._rows is not None else _table(self._arrow)
+        _installed("pyarrow", "to_arrow()")
+        return self._answer.table()
 
     collect = to_arrow
 
@@ -140,20 +130,20 @@ class Result:
         return _installed("polars", "to_polars()").from_arrow(_shown(self.to_arrow()))
 
     def rows(self):
-        return self._rows if self._rows is not None else dicts(_shown(self.to_arrow()))
+        """Its rows, as dicts."""
+        return self._answer.dicts()
 
     def show(self, n=20):
         """Its first `n` rows, as a text table (as a frame's `show`)."""
-        rows = self.rows()
-        names = list(rows[0]) if rows else self.to_arrow().column_names if self._rows is None else []
-        lines = [names] + [["" if r[c] is None else str(r[c]) for c in names] for r in rows[:n]]
+        names = self._answer.names
+        lines = [names] + [["" if v is None else str(v) for v in row] for row in itertools.islice(self._answer.tuples(), n)]
         widths = [max(len(line[i]) for line in lines) for i in range(len(names))]
         rule = "+" + "".join("-" * (w + 2) + "+" for w in widths)
         drawn = ["|" + "".join(f" {v.ljust(w)} |" for v, w in zip(line, widths)) for line in lines]
-        print("\n".join([rule, drawn[0], rule, *drawn[1:], *([rule] if rows else [])]) if names else "(no rows)")
+        print("\n".join([rule, drawn[0], rule, *drawn[1:], *([rule] if drawn[1:] else [])]) if names else "(no rows)")
 
     def __repr__(self):
-        return repr(self._rows) if self._rows is not None else repr(self.to_arrow())
+        return repr(self.to_arrow() if importlib.util.find_spec("pyarrow") else self.rows())
 
 
 # A node answered that it ran nothing, or that it couldn't reach the bucket or another node: a
@@ -497,14 +487,13 @@ class Pondra(Statements):
         JSON, then each table's length and Arrow IPC). `catalog="postgres"`: pg_catalog and
         information_schema answered as the Postgres port answers them (the DB-API's, since its callers
         speak Postgres)."""
-        format = format or ("arrow" if _has_arrow() else "json")
         changes = _changes(sql)
         if changes and not job:
             # (sent again after a node went, it is applied once. `auto-until<S>-`: S is the last moment this request may be sent again, its first send
             # plus `retry_secs`, so the node keeps its mark until then, and then the retry window: store::kept_ms)
             job = f"auto-until{int(time.time() + self.retry_secs)}-{self._mine()[1]}-{next(self._auto)}"
         again = bool(changes) or _is_query(sql) and not re.search(r"(?i)\bstart\s*\(", _code(sql))  # (pondra.start runs something)
-        path = f"/sql?format={format}" + (f"&job={urllib.parse.quote(job)}" if job else "") + (f"&catalog={catalog}" if catalog else "")
+        path = f"/sql?format={format or 'arrow'}" + (f"&job={urllib.parse.quote(job)}" if job else "") + (f"&catalog={catalog}" if catalog else "")
         if not params and not sent and not views:
             return self._call("POST", path, sql.encode(), again=again)
         head = {"sql": sql, "params": {k: _param(v) for k, v in (params or {}).items()}, "views": views or {}, "tables": list(sent or {})}
@@ -519,16 +508,12 @@ class Pondra(Statements):
             body += [struct.pack("<Q", len(b)), b]
         return self._call("POST", path, b"".join(body), {"content-type": "application/vnd.pondra.request"}, again=again)
 
-    def _run(self, sql, params=None, sent=None, job=None, views=None, catalog=None, format=None):
-        """Run statements now: the last one's rows (`Result`) or outcome (a dict); with `format="typed"`,
-        the node's typed JSON as a dict (columns named and typed, then rows: the DB-API's without pyarrow)."""
+    def _run(self, sql, params=None, sent=None, job=None, views=None, catalog=None):
+        """Run statements now: the last one's rows (`Result`) or outcome (a dict)."""
         if job is None and self._job:
             job = f"{self._job}:{next(self._jobs)}"  # (a procedure's writes: its caller's job, each its own)
-        out = self._post(sql, params, sent, job, views, format=format, catalog=catalog)
-        kind = out[:1] if isinstance(out, bytes) else b""  # (a table: the node in this process gave one)
-        if kind == b"{":
-            return json.loads(out)
-        return Result(rows=_json_rows(out)) if kind == b"[" else Result(out)
+        out = self._post(sql, params, sent, job, views, catalog=catalog)
+        return json.loads(out) if isinstance(out, bytes) and out[:1] == b"{" else Result(_answer(out))
 
     # ------------------------------------------------------------ SQL and frames
 
@@ -717,8 +702,7 @@ class Pondra(Statements):
         return self._run(sql).rows()
 
     def _frame_rows(self, frame, format=None):
-        """A frame's rows: a pyarrow Table, or (no pyarrow here) a list of dicts, or the text table
-        `format="table"` asks for. A name the lake doesn't have is looked for among this
+        """A frame's rows (`columns.Answer`), or the text table `format="table"` asks for. A name the lake doesn't have is looked for among this
         connection's temporary views and the Python names where the frame's SQL was written
         (DuckDB's rule)."""
         for _ in range(32):
@@ -726,10 +710,7 @@ class Pondra(Statements):
                 out = self._post(frame.sql, frame._params, frame._sent, format=format)
                 if format == "table":
                     return out.decode()
-                kind = out[:1] if isinstance(out, bytes) else b""
-                if kind == b"[" or not _has_arrow():
-                    return _json_rows(out)
-                return _table(out if kind != b"{" else b"")
+                return _answer(b"" if isinstance(out, bytes) and out[:1] == b"{" else out)  # (an outcome has no rows)
             except RuntimeError as e:
                 name = _missing(e)
                 value = name and self._lookup(name, frame._scopes)

@@ -784,29 +784,79 @@ def appends(con):
     return checks
 
 
-def times():
-    """Dates and times as Python's (`pondra.values`, by NumPy) are pyarrow's own, whatever the zone, the fold and the year."""
-    from pondra.values import dicts, pylist
-    r, year = random.Random(3), 365 * 86400
+def values():
+    """An answer's values made by the client itself (`pondra.columns`) are pyarrow's own: tables of random types, nested ones too, with NULLs, read from a
+    stream's bytes, from memory (as the node in this process hands them) and from a pyarrow Table; what it doesn't know is read by pyarrow."""
+    from pondra.columns import Answer, Span
+    from pondra.memory import exported
+    r, epoch, day = random.Random(3), dt.datetime(1970, 1, 1), 86400
+    texts = ["", "a", "a text longer than twelve", "žluťoučký kůň", "日本語のテキスト長い長い", "🙂"]
+    whole = lambda bits, signed=True: lambda: r.randint(-2 ** (bits - 1), 2 ** (bits - 1) - 1) if signed else r.randint(0, 2 ** bits - 1)
+    some = lambda: epoch + dt.timedelta(r.randint(-700_000, 2_900_000), r.randint(0, day - 1), r.randint(0, 999_999))
+    exact = decimal.Context(prec=80)
+    zone = lambda name: (pa.timestamp("us", name), lambda: some().replace(year=r.randint(1950, 2100), day=9, tzinfo=dt.timezone.utc))
+    leaves = [(pa.int8(), whole(8)), (pa.uint16(), whole(16, False)), (pa.int32(), whole(32)), (pa.int64(), whole(64)), (pa.uint64(), whole(64, False)),
+              (pa.float32(), lambda: r.choice([0.0, 1.5, -2.25])), (pa.float64(), r.random), (pa.bool_(), lambda: r.random() < 0.5), (pa.null(), lambda: None),
+              (pa.string(), lambda: r.choice(texts)), (pa.large_string(), lambda: r.choice(texts)), (pa.string_view(), lambda: r.choice(texts)),
+              (pa.binary(), lambda: r.randbytes(r.randint(0, 20))), (pa.binary_view(), lambda: r.randbytes(r.randint(0, 20))), (pa.binary(7), lambda: r.randbytes(7)),
+              (pa.dictionary(pa.int32(), pa.string()), lambda: r.choice(texts)), (pa.date32(), lambda: some().date()), (pa.timestamp("us"), some),
+              (pa.timestamp("ms"), lambda: some().replace(microsecond=1000)), *map(zone, ("UTC", "+05:30", "America/New_York", "Australia/Lord_Howe")),
+              (pa.time64("us"), lambda: some().time()), (pa.duration("us"), lambda: some() - epoch), (pa.month_day_nano_interval(), lambda: pa.MonthDayNano([r.randint(0, 1), 3, 5000])),
+              (pa.decimal128(38, 5), lambda: decimal.Decimal(whole(100)()).scaleb(-5, exact)), (pa.decimal256(70, 9), lambda: decimal.Decimal(whole(200)()).scaleb(-9, exact))]
 
-    def column(t, low, high):
-        kind = pa.int32() if pa.types.is_date32(t) else pa.int64()
-        return pa.chunked_array([pa.array([None if r.random() < 0.1 else r.randint(low, high) for _ in range(500)], kind).cast(t) for _ in range(3)])
+    def kind(depth=0):
+        if depth == 3 or r.random() < 0.65:
+            return r.choice(leaves)
+        (t, make), (t2, make2) = kind(depth + 1), kind(depth + 1)
+        return r.choice([(pa.list_(t), lambda: [there(make) for _ in range(r.randint(0, 4))]), (pa.list_(t, 3), lambda: [there(make) for _ in range(3)]),
+                         (pa.struct([("a", t), ("b", t2)]), lambda: {"a": there(make), "b": there(make2)}),
+                         (pa.map_(pa.string(), t), lambda: {r.choice(texts): there(make) for _ in range(3)})])
 
-    def whole(vs):
-        return [(type(v), v, getattr(v, "tzinfo", None), getattr(v, "fold", None)) for v in vs]
-    zones = (None, "UTC", "+02:00", "America/New_York", "Asia/Kolkata", "Australia/Lord_Howe")
-    columns = {"date": column(pa.date32(), -700_000, 2_900_000), "none": pa.chunked_array([pa.array([None], pa.date32())]), "empty": pa.chunked_array([], pa.date32())}
-    columns.update({f"{unit} {zone}": column(pa.timestamp(unit, zone), -60 * year * k, 80 * year * k) for unit, k in (("s", 1), ("us", 10**6)) for zone in zones})
-    checks = {f"a column's values are pyarrow's: {name}": whole(pylist(c)) == whole(c.to_pylist()) for name, c in columns.items()}
-    t = pa.table({"a": range(1500), "d": columns["date"], "at": columns["us UTC"], "s": [[1]] * 1500})
-    checks["a table's rows are pyarrow's, their keys in its order"] = dicts(t) == t.to_pylist() and list(dicts(t)[0]) == t.column_names
-    two = pa.Table.from_arrays([columns["date"], columns["us None"]], ["x", "x"])
-    checks["and those of two columns of one name"] = dicts(two) == two.to_pylist()
+    def there(make):
+        return None if r.random() < 0.2 else make()
+
+    def ours(v, t):  # (pyarrow's value where the client's own is of another kind)
+        if v is None:
+            return None
+        if pa.types.is_map(t):
+            return {k: ours(x, t.item_type) for k, x in v}
+        if pa.types.is_struct(t):
+            return {f.name: ours(v[f.name], f.type) for f in t}
+        if isinstance(v, list):
+            return [ours(x, t.value_type) for x in v]
+        return (Span(*v) if v.months else dt.timedelta(v.days, 0, v.nanoseconds // 1000)) if isinstance(v, pa.MonthDayNano) else v
+
+    def said(v):  # (its type and digits too, which `==` passes over; a time's zone as its hours, whoever names it)
+        return [said(x) for x in v] if isinstance(v, list) else {k: said(x) for k, x in v.items()} if isinstance(v, dict) else str(v) if isinstance(v, dt.datetime) else repr(v)
+
+    def stream(t, **options):
+        out = pa.BufferOutputStream()
+        with pa.ipc.new_stream(out, t.schema, options=pa.ipc.IpcWriteOptions(**options)) as w:
+            w.write_table(t)
+        return out.getvalue().to_pybytes()
+    wrong, checks = [], {}
+    for i in range(120):
+        n, kinds = 1200 if i % 20 == 0 else r.choice([0, 1, 8, 9, 100]), [kind() for _ in range(r.randint(1, 4))]
+        fields = pa.schema([(f"c{k}", t) for k, (t, _) in enumerate(kinds)])
+        whole_ = pa.RecordBatch.from_arrays([pa.array([there(make) for _ in range(n)], t) for t, make in kinds], schema=fields)
+        t = pa.Table.from_batches([whole_, whole_.slice(n // 3), whole_.slice(n // 2, n // 5)])
+        want = [{f.name: ours(row[f.name], f.type) for f in fields} for row in t.to_pylist()]
+        for how, a in (("stream", Answer(stream(t))), ("memory", Answer(batches=exported(t))), ("table", Answer(table=t))):
+            got = a.dicts()
+            if got != want or len(a) != len(want) or said(got) != said(want):
+                wrong.append(f"{how}: {fields}")
+    checks["120 tables of random types are read as pyarrow reads them: a stream, memory, a table"] = wrong[:2] or True
+    union = pa.UnionArray.from_dense(pa.array([0, 1], pa.int8()), pa.array([0, 0], pa.int32()), [pa.array([1]), pa.array(["x"])])
+    checks["a type the client doesn't know is pyarrow's to read"] = Answer(stream(pa.table({"u": union, "n": [1, 2]}))).dicts() == [{"u": 1, "n": 1}, {"u": "x", "n": 2}]
+    checks["and so is a compressed stream"] = Answer(stream(pa.table({"n": [1, 2]}), compression="zstd")).dicts() == [{"n": 1}, {"n": 2}]
+    both = Answer(batches=exported(pa.table({"n": [1, 2]})))
+    checks["an answer read as rows, then as a table, then as rows again"] = [both.dicts(), both.table().to_pylist(), both.dicts()] == [[{"n": 1}, {"n": 2}]] * 3
+    two = Answer(table=pa.Table.from_arrays([pa.array([1]), pa.array([2])], ["x", "x"]))
+    checks["two columns of one name: the last in a dict, both in a tuple"] = (two.dicts(), list(two.tuples())) == ([{"x": 2}], [(1, 2)])
     try:
-        pylist(pa.chunked_array([pa.array([2**31 - 1], pa.int32()).cast(pa.date32())]))
+        Answer(table=pa.table({"d": pa.array([2**31 - 1], pa.int32()).cast(pa.date32())})).dicts()
         checks["a year Python has no date for is refused"] = False
-    except OverflowError:
+    except (OverflowError, ValueError):
         checks["a year Python has no date for is refused"] = True
     return checks
 
@@ -867,9 +917,9 @@ def main():
         added = appends(con)
         print(json.dumps({"appends": added}), flush=True)
         kept.update(added)
-        timed = times()
-        print(json.dumps({"times": timed}), flush=True)
-        kept.update(timed)
+        made = values()
+        print(json.dumps({"values": made}), flush=True)
+        kept.update(made)
         if not only:  # (PySpark's own examples, on a node of their own; its ratchet is in spark_golden/baseline.json)
             golden = subprocess.run([sys.executable, os.path.join(HERE, "spark_golden", "check.py"), "--port", str(A.port + 10)])
             kept["pyspark's docstring examples (spark_golden/check.py)"] = golden.returncode == 0

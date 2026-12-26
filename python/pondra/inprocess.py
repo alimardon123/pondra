@@ -17,7 +17,7 @@ import urllib.parse
 import uuid
 import warnings
 
-from . import client
+from . import client, columns, memory
 
 _NAME = {"darwin": "libpondra_lib.dylib", "win32": "pondra_lib.dll"}.get(sys.platform, "libpondra_lib.so")
 _LIB = None  # the library, loaded by the first open
@@ -171,11 +171,9 @@ class _Body(io.RawIOBase):
             if got < 0:
                 raise RuntimeError(_last_error())
 
-    def table(self):
-        """The body of an answer in batches (`_BATCHES`), as a table over the memory they came in."""
-        import pyarrow as pa
-        batches = list(iter(lambda: self._next(_batch), None))
-        return pa.Table.from_batches(batches) if batches else pa.table({})
+    def answer(self):
+        """The body of an answer in batches (`_BATCHES`), over the memory they came in."""
+        return columns.Answer(batches=list(iter(lambda: self._next(_batch), None)))
 
     def readable(self):
         return True
@@ -208,30 +206,30 @@ class _Body(io.RawIOBase):
 
 def _batch(at, _length):
     """The batch of a piece at the address `at`: its `ArrowArray`'s and `ArrowSchema`'s addresses, moved from here."""
-    import pyarrow as pa
-    return pa.RecordBatch._import_from_c(*(ctypes.c_size_t * 2).from_address(at))
+    return memory.Batch(*(ctypes.c_size_t * 2).from_address(at))
 
 
 def _streams(tables):
     """Arrow tables as the library takes them: a stream of each one's batches, which lie where they are."""
-    import pyarrow as pa
     streams = (Stream * len(tables))()
+    if tables:
+        import pyarrow as pa
     for s, t in zip(streams, tables):
         (t if isinstance(t, pa.Table) else pa.Table.from_batches([t])).to_reader()._export_to_c(ctypes.addressof(s))
     return streams
 
 
 class _Given:
-    """A body that is a table already (`_Body.table`): `read()` gives it."""
+    """A body that is an `Answer` already (`_Body.answer`): `read()` gives it."""
 
-    def __init__(self, table):
-        self._table = table
+    def __init__(self, answer):
+        self._answer = answer
 
     def read(self, size=-1):
-        return self._table
+        return self._answer
 
     def close(self):
-        self._table = None
+        self._answer = None
 
 
 def opener(db):
@@ -265,7 +263,7 @@ def opener(db):
             if stream:
                 answered, body = Response(status, head, io.BufferedReader(body)), None
                 return answered
-            return Response(status, head, _Given(body.table()) if head.get("content-type") == _BATCHES else io.BytesIO(body.readall()))
+            return Response(status, head, _Given(body.answer()) if head.get("content-type") == _BATCHES else io.BytesIO(body.readall()))
         finally:
             if body is not None:
                 body.close()

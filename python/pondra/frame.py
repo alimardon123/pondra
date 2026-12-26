@@ -16,15 +16,13 @@ import decimal
 import enum
 import html
 import importlib
-import ipaddress
 import itertools
 import math
 import pathlib
 import re
-import socket
 import uuid
 
-from .values import dicts
+from .columns import Answer
 
 _ids = itertools.count(1)
 _MARK = "\ua78f"  # (a letter no name has: it marks the numbers `_ids` gave, `_ꞏ17`, for `_numbered`)
@@ -641,14 +639,6 @@ def _marked(field):
     return (field.metadata or {}).get(b"ARROW:extension:name") == _INET
 
 
-def _inet_text(v):
-    """An address as its text: 17 bytes, the family (4 or 6), then 16 (an IPv4 one in the last 4)."""
-    if v[0] == 4:
-        return socket.inet_ntop(socket.AF_INET, v[13:])
-    ip = ipaddress.IPv6Address(v[1:])
-    return f"::ffff:{ip.ipv4_mapped}" if ip.ipv4_mapped else str(ip)  # (Python before 3.13 writes a mapped one in hex)
-
-
 def _shown_type(field):
     """The type `field` has once its addresses are text, at any depth (inside a list, a struct or a map too); None when
     no address is marked in it, so a table's schema alone says whether it needs any work."""
@@ -681,23 +671,6 @@ def _shown_type(field):
     return None
 
 
-def _shown_value(v, field):
-    """One value of `field` (as Python reads it) with the addresses in it as text."""
-    import pyarrow as pa
-    if v is None:
-        return None
-    if _marked(field):
-        return _inet_text(v)
-    t = field.type
-    if pa.types.is_list(t) or pa.types.is_large_list(t) or pa.types.is_fixed_size_list(t):
-        return [_shown_value(x, t.value_field) for x in v]
-    if pa.types.is_struct(t):
-        return {t.field(i).name: _shown_value(v[t.field(i).name], t.field(i)) for i in range(t.num_fields)}
-    if pa.types.is_map(t):
-        return [(_shown_value(a, t.key_field), _shown_value(b, t.item_field)) for a, b in v]
-    return v
-
-
 def _installed(package, what):
     """A package the client hands rows to and doesn't need itself, or what to install for `what`."""
     try:
@@ -721,7 +694,7 @@ def _shown(table):
             columns.append(col)
         else:
             fields.append(pa.field(f.name, t, f.nullable))
-            columns.append(pa.array([_shown_value(v, f) for v in col.to_pylist()], t))
+            columns.append(pa.array(Answer(table=pa.table([col], schema=pa.schema([f]))).columns()[0], t))
     return pa.Table.from_arrays(columns, schema=pa.schema(fields, metadata=table.schema.metadata))
 
 
@@ -1042,7 +1015,7 @@ class Frame:
     def collect(self):
         """Run it: a pyarrow Table."""
         _installed("pyarrow", "collect()")
-        return self._con._frame_rows(self)
+        return self._con._frame_rows(self).table()
 
     to_arrow = collect
 
@@ -1054,9 +1027,8 @@ class Frame:
         return _installed("polars", "to_polars()").from_arrow(_shown(self.collect()))
 
     def rows(self):
-        """Its rows, as dicts (with no pyarrow here, as the node's JSON gives them)."""
-        r = self._con._frame_rows(self)
-        return r if isinstance(r, list) else dicts(_shown(r))
+        """Its rows, as dicts of Python's values."""
+        return self._con._frame_rows(self).dicts()
 
     def rows_behind(self, where=None, limit=None, **cell):
         """The rows behind this frame's numbers: `WITH q AS (<this query>) SELECT * FROM pondra.rows_behind(q.*)`, the cell's keywords
@@ -1074,8 +1046,7 @@ class Frame:
 
     def item(self):
         """The one value of a one-row, one-column answer."""
-        r = self._con._frame_rows(self)
-        return next(iter(r[0].values())) if isinstance(r, list) else _shown(r).column(0)[0].as_py()
+        return list(itertools.islice(self._con._frame_rows(self).tuples(), 1))[0][0]
 
     def show(self, n=20):
         """Its first `n` rows, as a text table."""

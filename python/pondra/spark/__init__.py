@@ -23,7 +23,7 @@ import weakref
 
 from .. import client as _client
 from ..frame import Frame, _MARK, _ids, _literal, _quote, _cast_sql, _table_name, sql_expr, trailing_order
-from ..values import pylist
+from ..columns import Answer
 from . import errors, types
 from .udtf import AnalyzeArgument
 
@@ -1432,7 +1432,7 @@ def _py(v, t):
         row.__fields__ = [f.name for f in t]
         return row
     if pa.types.is_map(t):
-        return {_py(k, t.key_type): _py(x, t.item_type) for k, x in v}
+        return {_py(k, t.key_type): _py(x, t.item_type) for k, x in (v.items() if isinstance(v, dict) else v)}
     if pa.types.is_list(t) or pa.types.is_large_list(t):
         return [_py(x, t.value_type) for x in v]
     if pa.types.is_binary(t) or pa.types.is_large_binary(t):
@@ -2321,7 +2321,7 @@ class DataFrame:
         names = self._names_shown or t.column_names
         convert = [_converts(f.type) for f in t.schema]
         out = []
-        columns = [[_py(v, f.type) for v in pylist(c)] if converts else pylist(c) for c, f, converts in zip(t.columns, t.schema, convert)]
+        columns = [[_py(v, f.type) for v in c] if converts else c for c, f, converts in zip(Answer(table=t).columns(), t.schema, convert)]
         for vals in zip(*columns) if columns else [()] * t.num_rows:
             row = Row(*vals)
             row.__fields__ = list(names)  # (two of one name kept, as PySpark's Row keeps them)

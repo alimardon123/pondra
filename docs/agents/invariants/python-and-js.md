@@ -35,3 +35,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    a call no node ran, a query, an append, or one INSERT/UPDATE/DELETE/MERGE sent with a job. A
    session a node holds (`x-pondra-session: held`) stays there; its loss is 08006.
    `resilience_check.py` clients.
+648. **Python's values are made in one place, with no pyarrow** (`columns.py`, `memory.py`; ADR-172): `rows()`, `item()`, `show()`, a cursor's fetches,
+   pondra.spark's `collect()` and a function's arguments read an answer's Arrow where it lies, so an install with pyarrow and one without answer alike and a
+   first answer waits for no import. A type it doesn't know is pyarrow's to read, never text. `frames_check.py` `values`; `inprocess_check.py` `sql`.

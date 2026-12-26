@@ -242,7 +242,7 @@ def apply(head, parts):
     table function, once, answering rows."""
     import pyarrow as pa
     from pondra import client
-    from pondra.values import pylist
+    from pondra.columns import Answer
     args = pa.ipc.open_stream(parts[0]).read_all()
     out = pa.ipc.open_stream(parts[1]).schema
     key, (compiled, entry) = code(head)
@@ -266,7 +266,7 @@ def apply(head, parts):
                 nulls = pc.or_(*[pc.is_null(args.column(i)) for i in range(args.num_columns)]) if args.num_columns > 1 else pc.is_null(args.column(0))
                 values = pc.if_else(nulls, pa.scalar(None, ret), values)
         else:
-            cols = [[_json_in(v, i < len(wanted) and wanted[i]) for v in pylist(args.column(i))] for i in range(args.num_columns)]
+            cols = [[_json_in(v, True) for v in c] if i < len(wanted) and wanted[i] else c for i, c in enumerate(Answer(parts[0]).columns())]
             rows = zip(*cols) if cols else [()] * n
             strict = head.get("strict")
             values = to_array([None if strict and any(v is None for v in r) else f(*r) for r in rows], ret, n, head.get("json_returns"))
@@ -365,10 +365,10 @@ def _ipc(table):
 def call(head, parts):
     """A procedure, as its caller: `pondra.sql` and `con` are a connection back to the node with
     the caller's rights, lent for as long as this runs."""
-    import pyarrow as pa
     import pondra
     from pondra import client
-    rows = pa.ipc.open_stream(parts[0]).read_all().to_pylist()
+    from pondra.columns import Answer
+    rows = Answer(parts[0]).dicts()
     args = rows[0] if rows else {}
     wanted = dict(zip(head.get("params", ()), head.get("json") or ()))
     args = {k: _json_in(v, wanted.get(k)) for k, v in args.items()}
@@ -416,8 +416,8 @@ def cell(head, parts):
     for k in ("db", "con"):
         g.setdefault(k, con)
     if head.get("vars") and parts:  # (a file run's parameters, as variables: ADR-033)
-        import pyarrow as pa
-        rows = pa.ipc.open_stream(parts[0]).read_all().to_pylist()
+        from pondra.columns import Answer
+        rows = Answer(parts[0]).dicts()
         g.update(rows[0] if rows else {})
     filename = f"<{head['name']}>"
     tree = _ast.parse(_dedent(head["body"]), filename=filename)

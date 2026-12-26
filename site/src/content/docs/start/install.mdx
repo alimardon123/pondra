@@ -92,8 +92,8 @@ pip install "pondra[arrow]"      # the same as: pip install pondra pyarrow
 
 Without pyarrow the client still runs SQL and returns rows as Python dicts:
 
-- **Works:** `sql(...).rows()`, `.item()`, `.show()`, and a procedure's answer. Rows come as JSON,
-  so dates and times are text.
+- **Works:** `sql(...).rows()`, `.item()`, `.show()`, `pondra.dbapi`, and a procedure's answer, with the same
+  values as with it: a `date`, a `Decimal`, a list, a dict for a struct or a map.
 - **Needs pyarrow:** `.collect()`, `.to_arrow()`, `.to_pandas()`, `.to_polars()`. They raise an
   `ImportError` that says so.
 - **Python functions and procedures** run on pyarrow too, so a node that runs them needs it. A node

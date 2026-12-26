@@ -6,9 +6,9 @@ python/   the Python client (pure Python, HTTP + Arrow; `local()` starts a node)
           Python worker: functions' batches and procedures' calls, ADR-027), `plpy.py` (PL/Python's
           `plpy`), `magic.py` (`%%sql`), `__main__.py` (`python -m pondra`, and `--add-to-path`),
           `inprocess.py` (`pondra.open()` over the library), `dbapi.py` (PEP 249 over `connect()`),
-          `dialect.py` (SQLAlchemy's dialects and Alembic's), `dbt-pondra/` (dbt's adapter); without pyarrow, rows come as JSON (ADR-024)
+          `dialect.py` (SQLAlchemy's dialects and Alembic's), `dbt-pondra/` (dbt's adapter), `columns.py` and `memory.py` (Arrow's columns as Python's values, with no pyarrow: ADR-172)
 ```
 
 ## Invariants
 
-- `docs/agents/invariants/python-and-js.md` (7): frames, names, installs and retries in the clients (`python/pondra/`, `js/`)
+- `docs/agents/invariants/python-and-js.md` (8): frames, names, installs and retries in the clients (`python/pondra/`, `js/`)

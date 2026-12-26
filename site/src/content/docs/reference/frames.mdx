@@ -340,7 +340,7 @@ Nothing runs until you ask for rows.
 | `collect()` | a pyarrow Table. Also `to_arrow()` |
 | `to_pandas()` | a pandas DataFrame |
 | `to_polars()` | a Polars DataFrame |
-| `rows()` | a list of dicts. Works without pyarrow |
+| `rows()` | a list of dicts of Python's own values: `date`, `datetime`, `Decimal`, `timedelta`, a dict for a struct or a map. Works without pyarrow, and doesn't load it |
 | `item()` | the one value of a one-row, one-column answer |
 | `show(n=20)` | print the first `n` rows as a text table |
 | `explain()` | Pondra's plan, and whether it would spread over the nodes. It works on a frame of any number of steps |
