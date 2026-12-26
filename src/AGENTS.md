@@ -74,7 +74,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           collations.rs (COLLATE: taken where it names the order text has, else a notice or a refusal by name);
            range_join.rs (a join by a comparison, whose rows are looked up and not compared one by one);
           headings.rs (an answer's columns with no name, and those of a table made of a query, are headed as they were written);
-          folded.rs (a table function's name, and those a star leaves out, replaces or renames, in lower case where they have no quotes);
+          folded.rs (a name written without quotes is read in lower case, before a pass compares it: `text::folded`);
           star_names.rs (an item named as a column a `*` beside it gives: named apart once the planner refuses it);
           beside_rows.rs (an item beside an `unnest` that is named as a column: the query is said in two);
           windows_by_batch.rs (row_number, ranks, lag, lead, first_value and aggregates over frames of sorted rows, answered a batch at a time: invariant 574);
