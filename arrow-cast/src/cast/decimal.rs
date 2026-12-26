@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-179.
 
 use crate::cast::*;
 
@@ -529,6 +530,46 @@ where
     )?))
 }
 
+/// The value of a text of digits, with a sign and a point or without, at `scale`: rounded half away from zero, as
+/// [`parse_string_to_decimal_native`] rounds. None for any other text, and for one whose value has more than 18 digits.
+#[inline]
+fn plain_decimal(text: &[u8], scale: usize) -> Option<i64> {
+    let (negative, digits) = match text {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        _ => (false, text),
+    };
+    if digits.len() > 24 {
+        return None;
+    }
+    let mut value = 0i64;
+    let mut whole = None;
+    let mut up = false;
+    for (i, d) in digits.iter().enumerate() {
+        let digit = d.wrapping_sub(b'0');
+        if digit > 9 {
+            if *d != b'.' || whole.is_some() {
+                return None;
+            }
+            whole = Some(i);
+            continue;
+        }
+        match whole.map(|w| i - w) {
+            // (the first digit past the scale says which way the value is rounded; the rest are only read)
+            Some(place) if place > scale => up |= place == scale + 1 && digit >= 5,
+            // (a value of more digits than an i64 has is dropped below)
+            _ => value = value.wrapping_mul(10).wrapping_add(digit as i64),
+        }
+    }
+    let whole = whole.unwrap_or(digits.len());
+    let places = digits.len().saturating_sub(whole + 1);
+    if whole + places == 0 || whole + scale > 18 {
+        return None;
+    }
+    let value = value * 10i64.pow(scale.saturating_sub(places) as u32) + up as i64;
+    Some(if negative { -value } else { value })
+}
+
 /// Parses given string to specified decimal native (i128/i256) based on given
 /// scale. Returns an `Err` if it cannot parse given string.
 pub fn parse_string_to_decimal_native<T: DecimalType>(
@@ -538,6 +579,9 @@ pub fn parse_string_to_decimal_native<T: DecimalType>(
 where
     T::Native: DecimalCast + ArrowNativeTypeOp,
 {
+    if let Some(value) = plain_decimal(value_str.as_bytes(), scale).and_then(T::Native::from_decimal) {
+        return Ok(value);
+    }
     let value_str = value_str.trim();
     let parts: Vec<&str> = value_str.split('.').collect();
     if parts.len() > 2 {
@@ -941,6 +985,37 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A plain text is read in one pass as the slow way reads it, whose own texts begin with a space here.
+    #[test]
+    fn test_plain_decimal() {
+        let parts = [
+            "0", "00", "1", "4", "5", "49", "50", "99", "123456789", "999999999", ".", ".", "-", "+", " ", "e2", "é",
+        ];
+        let (mut seed, mut plain) = (7usize, 0);
+        for _ in 0..200_000 {
+            let mut next = |most: usize| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (seed >> 33) % most
+            };
+            let sign = ["", "", "-", "+"][next(4)];
+            let mut text = String::from(sign);
+            for _ in 0..next(6) {
+                text.push_str(parts[next(parts.len())]);
+            }
+            let scale = next(20);
+            let slow = parse_string_to_decimal_native::<Decimal128Type>(&format!(" {text}"), scale);
+            let quick = plain_decimal(text.as_bytes(), scale);
+            plain += quick.is_some() as usize;
+            if let Some(quick) = quick {
+                assert_eq!(quick as i128, slow.unwrap(), "{text:?} at {scale}");
+            } else if let Ok(value) = slow {
+                let odd = text.contains(' ') || text.len() + scale > 18;
+                assert!(odd, "{text:?} at {scale} is {value}");
+            }
+        }
+        assert!(plain > 40_000, "{plain} texts were plain");
+    }
 
     #[test]
     fn test_parse_string_to_decimal_native() -> Result<(), ArrowError> {
