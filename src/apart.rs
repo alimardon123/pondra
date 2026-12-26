@@ -252,7 +252,6 @@ impl Leaves {
         if !out.transformed {
             return Ok(out);
         }
-        let more = |now: HashMap<String, usize>, was: HashMap<String, usize>| now.into_iter().any(|(name, n)| n > was.get(&name).copied().unwrap_or(0));
         let (deep, dropped, tell) = (more(depths(&out.data), depths(&p)), more(told(&p), told(&out.data)), telling(list));
         if dropped && tell.contains(&true) {
             return self.hiding(list, &tell, config);
@@ -321,18 +320,28 @@ fn telling(list: &Projection) -> Vec<bool> {
 /// Whether `p` is a select list with an item that is `telling`.
 fn tells(p: &LogicalPlan) -> bool { matches!(p, LogicalPlan::Projection(list) if telling(list).contains(&true)) }
 
-/// How many select lists of `plan` tell each name (`telling`).
-fn told(plan: &LogicalPlan) -> HashMap<String, usize> {
+/// How many select lists of `plan` tell each name (`telling`), and of which column, where it is one: with `SELECT b.id FROM a JOIN b` of
+/// `(SELECT b.id …) q` dropped, `q` names its two `id`s apart by a list of its own, whose `id` is `a`'s.
+fn told(plan: &LogicalPlan) -> HashMap<(String, Option<Column>), usize> {
     let mut found = HashMap::new();
     any_step(plan, &mut |p| {
         if let LogicalPlan::Projection(list) = p {
-            for (_, f) in telling(list).into_iter().zip(list.schema.fields()).filter(|(tells, _)| *tells) {
-                *found.entry(f.name().clone()).or_default() += 1;
+            for ((e, f), _) in list.expr.iter().zip(list.schema.fields()).zip(telling(list)).filter(|(_, tells)| *tells) {
+                let of = match e.clone().unalias() {
+                    Expr::Column(c) => Some(c),
+                    _ => None,
+                };
+                *found.entry((f.name().clone(), of)).or_default() += 1;
             }
         }
         false
     });
     found
+}
+
+/// Whether `now` counts more of anything than `was` does.
+fn more<K: std::hash::Hash + Eq>(now: HashMap<K, usize>, was: HashMap<K, usize>) -> bool {
+    now.into_iter().any(|(of, n)| n > was.get(&of).copied().unwrap_or(0))
 }
 
 /// A select list or a name: the rows of what it reads, each as it came.
