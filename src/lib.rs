@@ -341,6 +341,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod log_rows;
 #[cfg(feature = "lake")] mod newest;
 #[cfg(feature = "lake")] mod combined;
+#[cfg(feature = "lake")] mod counted;
 #[cfg(feature = "lake")] mod usage; // (`pondra.usage`: each table's and view's statements from the history, step 12)
 #[cfg(feature = "lake")] mod read_by; // (who read a column lately: Q4, a protected database's DROP or RENAME COLUMN waits for them, step 12)
 #[cfg(feature = "lake")] mod table_metrics; // (`pondra.table_metrics`: each table's versions as its files tell them, step 12)

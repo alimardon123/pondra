@@ -357,7 +357,7 @@ pub fn code_for_caller<T>(scope: &crate::rights::Scope, text: impl FnOnce() -> T
 pub fn producers(job: &str) -> Vec<String> {
     let mut p: Vec<String> = ["emit", "join", "fill"].iter().map(|p| format!("{p}:{job}")).collect();
     p.extend(["expect", "rejects"].map(|kept| format!("fill:{job}:{kept}")));
-    p.extend([crate::rerun::producer(job), format!("{}:deleted", crate::rerun::producer(job)), crate::rerun::tick_mark(job)]);
+    p.extend([crate::rerun::producer(job), format!("{}:deleted", crate::rerun::producer(job)), crate::rerun::tick_mark(job), crate::rerun::exact_mark(job)]);
     p.extend(Matches::producers(job));
     p
 }
@@ -3679,7 +3679,7 @@ pub(crate) fn carry(plan: LogicalPlan, names: &[&str], source: &str) -> Result<L
 }
 
 /// Partial aggregates taken back: their sums and counts negated.
-fn negated(b: &RecordBatch, meta: &TableMeta) -> Result<RecordBatch> {
+pub(crate) fn negated(b: &RecordBatch, meta: &TableMeta) -> Result<RecordBatch> {
     let columns = b.schema().fields().iter().zip(b.columns()).map(|(f, c)| match meta.merge.get(f.name()).map(String::as_str) {
         Some("sum" | "count") => Ok(datafusion::arrow::compute::kernels::numeric::neg(c)?),
         Some(crate::finish::MOMENTS) => crate::finish::negated(c),
@@ -3783,7 +3783,7 @@ fn of_keys(e: &Expr, m: &TableMeta) -> bool {
 
 /// Does a GROUP BY view's query sum what may be NULL (`TableMeta::null_sums`)? A sum of a nullable value, or one with a
 /// FILTER, which can leave a group with rows and no value: taken back to 0, its sum would read 0 for SQL's NULL.
-fn null_sums(plan: &LogicalPlan) -> bool {
+pub(crate) fn null_sums(plan: &LogicalPlan) -> bool {
     let Some(LogicalPlan::Aggregate(agg)) = top_aggregate(plan) else { return false };
     let input = agg.input.schema();
     agg.aggr_expr.iter().any(|e| match e.clone().unalias() {
@@ -4658,7 +4658,7 @@ mod tests {
             fill: Some(Fill { id: "f1".into(), upto: None }), expect: vec![],
             once: Some(Once { into: "w".into(), column: "ts".into(), time: "ts".into(), bucket: "b".into(), lateness_secs: 0, idle_secs: None, hop: Some(Hop { slide_secs: 60, size_secs: 300, end: "e".into(), written: "SELECT k FROM src_t".into() }) }),
             written: Some(sql.into()),
-            rerun: Some(crate::rerun::Rerun { id: "r1".into(), keys: vec![], full: Some(crate::rerun::Full { reads: vec!["src_t".into()], timed: false }), reason: String::new(), asked: false, lag_secs: None, moves: Default::default(), suspended: false, joins: vec!["src_t".into()], newest: None, versions: None, top: None, renamed: None }),
+            rerun: Some(crate::rerun::Rerun { id: "r1".into(), keys: vec![], full: Some(crate::rerun::Full { reads: vec!["src_t".into()], timed: false }), reason: String::new(), asked: false, lag_secs: None, moves: Default::default(), suspended: false, joins: vec!["src_t".into()], newest: None, versions: None, top: None, counted: None, renamed: None }),
             matches: None, from: vec![], authored: None, looks_up: vec!["src_t".into()], defined: Some(sql.into()), id: None, how: vec![],
         };
         let r = v.tables_renamed(&edit, &name_of).expect("every text is moved");

@@ -6557,6 +6557,7 @@ mod tests {
                     Some((Work::Keys(..), _)) => "keys",
                     Some((Work::Every, _)) => "every",
                     Some((Work::Top(..), _)) => "top",
+                    Some((Work::Counted(..), _)) => "counted",
                 }
             }
             run("CREATE TABLE ev (id BIGINT, k VARCHAR, t BIGINT, ts TIMESTAMP, x BIGINT)".into()).await;
@@ -13796,6 +13797,7 @@ mod tests {
             Some((Work::Span(..), why)) => ("span", why),
             Some((Work::Every, why)) => ("every", why),
             Some((Work::Top(..), why)) => ("top", why),
+            Some((Work::Counted(..), why)) => ("counted", why),
         }
     }
 
@@ -16365,6 +16367,98 @@ mod tests {
                             assert_eq!(rows, want, "after {step}, {how}: {sql}\n{shown}");
                         }
                     }
+                }
+            }
+        }
+        .await
+    }
+
+    /// Counts of distinct values are kept from the rows a commit added (`counted`): each view beside its query run whole, after rows
+    /// of values the group had, new ones, both, none (NULL), a new group's and a NULL one's, in the log and in files; and worked out from the
+    /// table again after an UPDATE or a DELETE, past which they are kept from what came again.
+    #[tokio::test]
+    async fn counts_of_distinct_values_are_kept_from_what_came() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            let rows = async |sql: &str| datafusion::arrow::util::pretty::pretty_format_batches(&app.query(sql, Some("0"), &node.scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"))).unwrap().to_string();
+            run("CREATE TABLE seen (day DATE, kind VARCHAR, who BIGINT, name VARCHAR, price INT, at TIMESTAMP, part DOUBLE)").await;
+            let row = "DATE '2026-01-01' + ({n} % 4)::INT, 'kind ' || ({n} % 3), {n} * 7 % 1000, 'Name ' || ({n} % 500), {n} % 100, TIMESTAMP '2026-01-01 00:00:00' + {n} * INTERVAL '1 minute', {n} / 8.0";
+            let insert = |n: &str, from: &str| format!("INSERT INTO seen SELECT {} FROM {from}", row.replace("{n}", n));
+            run(&insert("value", "range(6000)")).await;
+            // (a view, its query, and is it kept from what came: 1, and from what went: 2)
+            let views = [
+                ("daily", "SELECT day, count(*) AS n, count(DISTINCT who) AS u, count(DISTINCT who) FILTER (WHERE price < 50) AS cheap, count(DISTINCT name) AS names, count(DISTINCT who) AS again, sum(price) AS s, min(price) AS a, max(part) AS z FROM seen GROUP BY day", 1),
+                ("kinds", "SELECT kind, at::DATE AS d, count(DISTINCT lower(name)) AS u FROM seen WHERE price <> 13 GROUP BY kind, at::DATE", 1),
+                ("some", "SELECT kind, count(DISTINCT who) FILTER (WHERE price < 10) AS few, count(DISTINCT who) FILTER (WHERE price > 90) AS dear FROM seen GROUP BY kind", 1),
+                ("tally", "SELECT kind, count(*) AS n, count(price) AS p, count(DISTINCT who) AS u, count(DISTINCT who) FILTER (WHERE price < 50) AS cheap, count(DISTINCT name) AS names FROM seen WHERE price IS DISTINCT FROM 13 GROUP BY kind", 2),
+                ("halves", "SELECT day, count(DISTINCT who) AS u, sum(part) AS s FROM seen GROUP BY day", 0),
+                ("means", "SELECT day, count(DISTINCT who) AS u, avg(price) AS s FROM seen GROUP BY day", 0),
+                ("parts", "SELECT day, count(DISTINCT part) AS u FROM seen GROUP BY day", 0),
+                ("most", "SELECT day, count(DISTINCT who) AS u FROM seen GROUP BY day HAVING count(DISTINCT who) > 10", 0),
+            ];
+            let (mut ids, mut jobs) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
+            for (name, sql, kept) in views {
+                run(&format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await;
+                let v: crate::views::View = app.lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                let r = v.rerun.clone().unwrap();
+                assert_eq!((r.counted, r.full.is_none()), (Some(kept > 0), true), "{name}: {}", r.reason);
+                jobs.insert(name, v.id.clone().unwrap_or_else(|| name.to_string()));
+                ids.insert(name, r.id);
+            }
+            let steps = [
+                ("the first runs", String::new(), 0),
+                ("values each group had", insert("(value + 12)", "range(20)"), 1),
+                ("new values, two rows of each", insert("(value % 10 + 100003)", "range(20)"), 1),
+                ("both, and a new group", format!("INSERT INTO seen VALUES (DATE '2026-02-01', 'kind 9', 1, 'Name 1', 5, TIMESTAMP '2026-02-01 00:00:00', 0.5), (DATE '2026-01-01', 'kind 0', 5000, 'NAME 1', 95, TIMESTAMP '2026-01-01 00:00:00', 0.5)"), 1),
+                ("NULLs", "INSERT INTO seen (kind, price) VALUES ('kind 0', 1), (NULL, NULL), (NULL, 2)".into(), 1),
+                ("a value of a NULL group", "INSERT INTO seen (who, name, price) VALUES (4, 'x', 1), (4, 'X', 95)".into(), 1),
+                ("the same again", "INSERT INTO seen (who, name, price) VALUES (4, 'x', 1), (4, 'X', 5)".into(), 1),
+                ("a fold of the log", "CHECKPOINT".into(), 0),
+                ("rows after it", insert("(value + 100010)", "range(30)"), 1),
+                ("a value that only another FILTER had", "INSERT INTO seen (kind, who, price) VALUES ('kind 1', 777777, 95)".into(), 1),
+                ("now this one", "INSERT INTO seen (kind, who, price) VALUES ('kind 1', 777777, 5)".into(), 1),
+                ("rows changed", "UPDATE seen SET who = 777778 WHERE who = 777777 AND price = 5".into(), 2),
+
+                ("a value that was taken away", "INSERT INTO seen (kind, who, price) VALUES ('kind 1', 777777, 5)".into(), 1),
+                ("rows deleted", "DELETE FROM seen WHERE who < 100 AND day = DATE '2026-01-02'".into(), 2),
+
+                ("they came back", insert("value", "range(1, 80, 4)"), 1),
+                ("a file of many rows", insert("(value + 200000)", "range(500)"), 1),
+                ("more than one in eight", insert("(value + 300000)", "range(3000)"), 0),
+                ("few after them", insert("(value + 302990)", "range(20)"), 1),
+                ("a row that came, changed twice and went, and one that stayed", "INSERT INTO seen (kind, who, price) VALUES ('kind 1', 888888, 5), ('kind 1', 888889, 5); UPDATE seen SET who = 888887 WHERE who = 888888; UPDATE seen SET price = 95 WHERE who = 888887; DELETE FROM seen WHERE who = 888887".into(), 2),
+
+                ("a group's last rows", "DELETE FROM seen WHERE day = DATE '2026-02-01' OR kind = 'kind 9'".into(), 2),
+
+                ("a group that came back", "INSERT INTO seen VALUES (DATE '2026-02-01', 'kind 9', 1, 'Name 1', 5, TIMESTAMP '2026-02-01 00:00:00', 0.5)".into(), 1),
+            ];
+            for (step, sql, needs) in &steps {
+                for id in ids.values() {
+                    crate::rerun::FROM_CHANGE.lock().unwrap().remove(id);
+                }
+                for one in sql.split("; ").filter(|s| !s.is_empty()) {
+                    run(one).await;
+                }
+                let at = if sql.is_empty() || sql == "CHECKPOINT" { 0 } else { app.lake.visible() };
+                for (name, sql, kept) in views {
+                    let columns = (1..=sql.split(" FROM seen").next().unwrap().matches(" AS ").count() + 1).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+                    let order = columns.split(", ").take(2).collect::<Vec<_>>().join(", ");
+                    let want = rows(&format!("SELECT * FROM ({sql}) ORDER BY {order}")).await;
+                    let mut got = String::new();
+                    for _ in 0..400 {
+                        app.run_tasks().await.unwrap();
+                        got = rows(&format!("SELECT * FROM {name} ORDER BY {order}")).await;
+                        let done = app.lake.cat.get::<u64>(&crate::store::producer_key(&crate::rerun::producer(&jobs[name]))).await.unwrap();
+                        if got == want && done.is_some_and(|d| d >= at) {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    assert_eq!(got, want, "{name} after {step}");
+                    let ran = crate::rerun::FROM_CHANGE.lock().unwrap().contains(&ids[name]);
+                    assert_eq!(ran, *needs > 0 && kept >= *needs, "{name} after {step}: kept from what moved?");
                 }
             }
         }

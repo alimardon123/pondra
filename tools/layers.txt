@@ -265,6 +265,7 @@ learned engine
 log_rows engine
 newest engine
 combined engine
+counted engine
 links engine
 lineage engine
 column_lineage engine

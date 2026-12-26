@@ -90,7 +90,7 @@ pub(crate) fn split(f: &Field) -> bool {
     jsonb_order::is(f) || order_keys::keyed(f.data_type()) && holds(f.data_type(), &parts)
 }
 
-fn field(e: &Expr, schema: &DFSchema) -> Option<FieldRef> { e.to_field(schema).ok().map(|(_, f)| f) }
+pub(crate) fn field(e: &Expr, schema: &DFSchema) -> Option<FieldRef> { e.to_field(schema).ok().map(|(_, f)| f) }
 
 /// Whether two types differ at most in the names and the nullability of their fields: their keys compare.
 fn alike(a: &DataType, b: &DataType) -> bool {
