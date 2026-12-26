@@ -6326,7 +6326,7 @@ fn with_keys(q: &Query, tables: &[Locking]) -> Query {
 /// empty answer keeps them: `without_keys`).
 async fn run_at(lake: &Lake, text: &str, at: u64, scope: &crate::rights::Scope) -> Result<(Schema, Vec<RecordBatch>)> {
     let ctx = crate::query::session_for(lake, text, "", Some(at), scope).await?;
-    let (state, logical) = crate::kept_plans::planned(lake, &ctx, &crate::asof::as_of(text)?, None, &[], None).await?;
+    let (state, logical) = crate::kept_plans::worked_by(lake, &ctx, &crate::asof::as_of(text)?).await?;
     let plan = state.query_planner().create_physical_plan(&logical, &state).await?;
     let rows = crate::query::collect(plan.clone(), state.task_ctx()).await?;
     Ok((plan.schema().as_ref().clone(), crate::engine::kept(rows, &plan)))

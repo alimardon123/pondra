@@ -81,14 +81,16 @@ impl Charged for KeptPlans {
     fn gives_back(&self) -> bool { true }
 }
 
-/// What a plan is kept by: the statement's text, its values' names and types, the time zone it is planned in, and whether its
-/// tables are read as anyone reads them (`txn::reads_as_anyone`, which a page over a foreign key asks: `linked`).
+/// What a plan is kept by: the statement's text, its values' names and types, the time zone it is planned in, whether its tables
+/// are read as anyone reads them (`txn::reads_as_anyone`, which a page over a foreign key asks: `linked`), and the table it changes.
 #[derive(PartialEq, Eq, Hash, Clone)]
 struct Form {
     text: String,
     types: Vec<(String, DataType)>,
     zone: Option<String>,
     anyone: bool,
+    /// The table a MERGE's queries read as `query::TARGET_NAME`, whichever it is.
+    target: Option<String>,
 }
 
 /// A plan kept.
@@ -195,12 +197,29 @@ struct Asked<'a> {
 /// they are now, or its own, from its parse (`tree`), which is kept then where it is due. `cap`: the rows it may have (`query::capped`).
 pub(crate) async fn planned(lake: &Lake, ctx: &SessionContext, query: &str, tree: Option<&crate::context::Parsed>, params: &Params, cap: Option<u64>) -> Result<(SessionState, LogicalPlan)> {
     let form = cap.is_none().then(|| asked(lake, ctx, query, params)).flatten();
-    if let Some(f) = &form {
-        if let Some(kept) = f.plan(ctx).await {
-            return Ok(kept);
-        }
+    if let Some((of, state, plan)) = kept_for(&form, ctx).await {
+        crate::history::named(&of.columns);
+        return Ok((state, plan));
     }
     let df = crate::engine::sql_from(ctx, query, tree, params).await?;
+    optimised(ctx, form, df, tree, cap).await
+}
+
+/// The same for a query a statement is worked out by (the rows a change writes, those a lock is taken on): not its own words, so
+/// the columns it names are none of the statement's history.
+pub(crate) async fn worked_by(lake: &Lake, ctx: &SessionContext, query: &str) -> Result<(SessionState, LogicalPlan)> {
+    let form = asked(lake, ctx, query, &[]);
+    if let Some((_, state, plan)) = kept_for(&form, ctx).await {
+        return Ok((state, plan));
+    }
+    let df = crate::engine::sql(ctx, query).await?;
+    optimised(ctx, form, df, None, None).await
+}
+
+async fn kept_for(form: &Option<Asked<'_>>, ctx: &SessionContext) -> Option<(Arc<Kept>, SessionState, LogicalPlan)> { form.as_ref()?.plan(ctx).await }
+
+/// `df` optimised as it was just planned, and kept for its form where that is due.
+async fn optimised(ctx: &SessionContext, form: Option<Asked<'_>>, df: datafusion::dataframe::DataFrame, tree: Option<&crate::context::Parsed>, cap: Option<u64>) -> Result<(SessionState, LogicalPlan)> {
     crate::query::mark("parsed to logical plan");
     let (state, logical) = df.into_parts(); // (its columns noted as it was planned: `engine::sql_from`)
     let logical = crate::query::capped(logical, cap)?; // (one row more than it may have: it was cut, `answer::cut`)
@@ -224,25 +243,25 @@ fn asked<'a>(lake: &Lake, ctx: &SessionContext, query: &str, params: &'a Params)
     };
     let mut types: Vec<_> = params.iter().map(|(name, v)| (name.clone(), v.data_type())).collect();
     types.sort_unstable_by(|a, b| a.0.cmp(&b.0)); // (a request's come in any order)
-    let form = Form { text, types, zone: crate::set::zone(), anyone: crate::txn::reads_as_anyone() };
+    let form = Form { text, types, zone: crate::set::zone(), anyone: crate::txn::reads_as_anyone(), target: crate::query::TARGET.try_with(|t| t.0.clone()).ok() };
     Some(Asked { home: lake.state::<KeptPlans>().ok()?, form, params })
 }
 
 impl Asked<'_> {
-    /// The statement's plan from the one kept for its form, with the state to run it in; None where none is, or none fits.
-    async fn plan(&self, ctx: &SessionContext) -> Option<(SessionState, LogicalPlan)> {
+    /// The statement's plan from the one kept for its form, which comes first, and the state to run it in; None where none is, or
+    /// none fits.
+    async fn plan(&self, ctx: &SessionContext) -> Option<(Arc<Kept>, SessionState, LogicalPlan)> {
         let kept = self.home.kept.lock().unwrap().get(&self.form).cloned()?;
         let state = crate::engine::statement_state(ctx);
         for k in kept.iter() {
             match k.filled(ctx, &state, &self.params).await {
                 Ok(plan) => {
-                    crate::history::named(&k.columns);
                     #[cfg(test)]
                     self.home.taken.fetch_add(1, Relaxed);
                     if k.used.fetch_add(1, Relaxed) == 0 {
                         self.home.asked.lock().unwrap().pop(&self.key()); // (its form's plans are worth making: the next is not waited for long)
                     }
-                    return Some((state, plan));
+                    return Some((k.clone(), state, plan));
                 }
                 Err(why) => traced(&self.form.text, "a kept plan isn't taken", why),
             }
@@ -380,7 +399,8 @@ fn over_groups(plan: &LogicalPlan, own: &mut BTreeSet<String>) {
 
 /// `plan` with each parameter typed: as the column it is compared with, where both are numbers (as the optimizer turns a value to a
 /// column's type, which it can't for one it doesn't know), else as its value. And the names of those that stand anywhere but beside
-/// a column in a WHERE's or a join's comparison, or where another value of its type may be taken otherwise (`taken_as`).
+/// a column in a WHERE's or a join's comparison or as a column of the answer, or where another value of its type may be taken
+/// otherwise (`taken_as`).
 fn typed(plan: LogicalPlan, params: &Params) -> Result<(LogicalPlan, BTreeSet<String>)> {
     let mut left: BTreeMap<String, usize> = BTreeMap::new(); // (how often each stands where it isn't typed)
     every_expr(&plan, &mut |e| match e {
@@ -420,7 +440,18 @@ fn typed(plan: LogicalPlan, params: &Params) -> Result<(LogicalPlan, BTreeSet<St
             })
         })
     };
-    let plan = crate::optimize::plans_down(plan, &mut down)?.data;
+    let mut plan = crate::optimize::plans_down(plan, &mut down)?.data;
+    // (a value the answer has as it is, `5 AS n`, as an UPDATE's SET gives its rows: no step reads it)
+    if let LogicalPlan::Projection(shown) = &mut plan {
+        for e in &mut shown.expr {
+            let Expr::Alias(a) = e else { continue };
+            let Expr::Placeholder(p) = &*a.expr else { continue };
+            if let Some(v) = given(p, params) {
+                left.entry(named(p)).and_modify(|n| *n -= 1);
+                *a.expr = parameter(p.id.clone(), v.data_type());
+            }
+        }
+    }
     Ok((plan, left.into_iter().filter(|(_, n)| *n > 0).map(|(name, _)| name).collect()))
 }
 

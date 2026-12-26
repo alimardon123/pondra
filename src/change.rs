@@ -1147,7 +1147,7 @@ fn chosen(meta: &TableMeta, set: Option<&[(String, String)]>, insert: Option<&[S
 async fn select_as(lake: &Lake, meta: &TableMeta, set: Option<&[(String, String)]>, insert: Option<&[String]>, rest: &str, upto: u64, a: &str, scope: &crate::rights::Scope, most: Option<usize>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
     let sql = chosen(meta, set, insert, rest, a);
     let ctx = session(lake, &sql, upto, scope).await?;
-    read_rows(&ctx, &sql, meta, (set.is_some(), insert.is_some()), most, None).await
+    read_rows(lake, &ctx, &sql, meta, (set.is_some(), insert.is_some()), most, None).await
 }
 
 /// A change read more than the room it was given (`named_rows`); its caller says it in its own words.
@@ -1163,10 +1163,18 @@ impl std::error::Error for Full {}
 /// The rows of a query `sql` (as `chosen` wrote it) in `ctx`, as old and new versions. `most`: as `rows_of` says; `room`: the most
 /// bytes they may take in memory (`named_rows`: a cascade's rows wait in its transaction, so a cascade stops at the room it has).
 #[allow(clippy::too_many_arguments)]
-async fn read_rows(ctx: &datafusion::prelude::SessionContext, sql: &str, meta: &TableMeta, (set, insert): (bool, bool), most: Option<usize>, room: Option<usize>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
-    let planned = crate::engine::sql(ctx, &crate::asof::as_of(sql)?).await?;
-    draws_apart(planned.logical_plan())?;
-    let (mut found, mut batches, mut rows, mut held) = (planned.execute_stream().await?, vec![], 0, 0usize);
+async fn read_rows(lake: &Lake, ctx: &datafusion::prelude::SessionContext, sql: &str, meta: &TableMeta, (set, insert): (bool, bool), most: Option<usize>, room: Option<usize>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+    let text = crate::asof::as_of(sql)?;
+    let mut found = if text.contains(crate::rules::said::ONE_OF) {
+        let planned = crate::engine::sql(ctx, &text).await?;
+        draws_apart(planned.logical_plan())?;
+        planned.execute_stream().await?
+    } else {
+        let (state, logical) = crate::kept_plans::worked_by(lake, ctx, &text).await?;
+        let plan = state.query_planner().create_physical_plan(&logical, &state).await?;
+        datafusion::physical_plan::execute_stream(plan, state.task_ctx())?
+    };
+    let (mut batches, mut rows, mut held) = (vec![], 0, 0usize);
     while let Some(b) = found.next().await {
         batches.push(b?);
         rows += batches.last().map_or(0, RecordBatch::num_rows);
@@ -1193,7 +1201,7 @@ pub(crate) async fn named_rows(lake: &Lake, table: &str, meta: &TableMeta, set: 
     let sql = chosen(meta, set, None, &format!("FROM {} AS t JOIN __pondra_keys AS n ON {on}", crate::text::sql_name(table)), "t");
     let ctx = crate::constraints::every_row(lake, &sql, upto).await?;
     ctx.register_batch("__pondra_keys", keys.clone())?;
-    let (old, new) = read_rows(&ctx, &sql, meta, (set.is_some(), false), None, Some(room)).await?;
+    let (old, new) = read_rows(lake, &ctx, &sql, meta, (set.is_some(), false), None, Some(room)).await?;
     if !meta.list().columns.iter().any(|c| c.held.as_deref().is_some_and(|h| crate::type_names::rounded_to(h).is_some())) {
         return Ok((old, new)); // (nothing to round, and no rules to make)
     }

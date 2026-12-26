@@ -3,7 +3,8 @@
 //! that, whatever values the next one says.
 //!
 //! Only a value a comparison is made with is taken out: after `=`, `<`, LIKE and the like, in an IN's list, a BETWEEN's two, and
-//! in a `lower(…)` or an `upper(…)` there, as an ORM compares without letter case. (A driver's `= ANY ('{1,2}'::int[])` is an IN by
+//! in a `lower(…)` or an `upper(…)` there, as an ORM compares without letter case; and one that is a column of the answer in
+//! brackets, `(5) AS n`, as an UPDATE's SET is read (`change::chosen`). (A driver's `= ANY ('{1,2}'::int[])` is an IN by
 //! then: `friendly::over_a_list`.) Everything else (a LIMIT, a place in GROUP BY, a type's length, a typed text, `DATE '…'`) stays
 //! as written, so it is part of the form. That is all a text can tell; what a value may stand for in a plan is `typed`'s to say, as for a driver's.
 use super::LONGEST;
@@ -27,6 +28,10 @@ pub(super) fn apart(sql: &str) -> Option<(String, Vec<(String, ScalarValue)>)> {
         let (listed, between) = open.last_mut()?;
         let compared = match before.map(|b| b.token) {
             Some(Token::Eq | Token::Neq | Token::Lt | Token::LtEq | Token::Gt | Token::GtEq) => true,
+            Some(Token::LParen) if !*listed => {
+                let item = i.checked_sub(2).is_none_or(|b| matches!(solid[b].token, Token::Comma) || word(solid.get(b), Keyword::SELECT));
+                item && matches!(solid.get(i + 1).map(|n| n.token), Some(Token::RParen)) && word(solid.get(i + 2), Keyword::AS)
+            }
             Some(Token::LParen | Token::Comma) => *listed,
             _ => word(before, Keyword::LIKE) || word(before, Keyword::ILIKE) || word(before, Keyword::BETWEEN) || word(before, Keyword::AND) && std::mem::take(between),
         };
@@ -85,6 +90,7 @@ mod tests {
             ("SELECT a FROM t WHERE a IN (1, 2, f(3, 4), 5) AND (b, c) IN ((1, 2))", "SELECT a FROM t WHERE a IN ($1, $2, f(3, 4), $3) AND (b, c) IN ((1, 2)) <- 1:Int64, 2:Int64, 5:Int64"),
             ("SELECT a FROM t WHERE a BETWEEN 1 AND 9 AND 3 < b AND \"in\" LIKE '%x' ESCAPE '!'", "SELECT a FROM t WHERE a BETWEEN $1 AND $2 AND 3 < b AND \"in\" LIKE $3 ESCAPE '!' <- 1:Int64, 9:Int64, %x:Utf8"),
             ("SELECT a FROM t WHERE UPPER(a) LIKE UPPER('%x') AND lower('Y') = a AND b = \"lower\"('z') AND c > abs(3)", "SELECT a FROM t WHERE UPPER(a) LIKE UPPER($1) AND lower('Y') = a AND b = \"lower\"('z') AND c > abs(3) <- %x:Utf8"),
+            ("SELECT a, (5) AS n, ('x') AS \"m\", f(6) AS o, (7), (a = (8)) AS p FROM t WHERE id = 9", "SELECT a, ($1) AS n, ($2) AS \"m\", f(6) AS o, (7), (a = (8)) AS p FROM t WHERE id = $3 <- 5:Int64, x:Utf8, 9:Int64"),
             ("SELECT a FROM t WHERE a BETWEEN (1 + 2) AND 9 AND true", "SELECT a FROM t WHERE a BETWEEN (1 + 2) AND $1 AND true <- 9:Int64"),
             ("SELECT a FROM t WHERE d >= '2026-01-02'::date /* = 5 */ AND e = 'k' -- = 6", "SELECT a FROM t WHERE d >= $1::date /* = 5 */ AND e = $2 -- = 6 <- 2026-01-02:Utf8, k:Utf8"),
         ] {
