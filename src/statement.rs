@@ -578,6 +578,9 @@ fn carried(one: &str) -> Option<Vec<Carried>> {
         let Some(close) = crate::text::closing(&s[m.end() - 1..]) else { return Some(vec![]) };
         return Some(part(after(m), lead + m.end() - 1 + close, false));
     }
+    if let Some(rows) = crate::users::rows_in(one) {
+        return Some(part(rows.start, rows.end, true));
+    }
     Some(VALUE.find(s).map_or(vec![], |m| part(after(m), end, true)))
 }
 
@@ -645,11 +648,12 @@ pub(crate) fn as_pondra<'a>(sql: &'a str, scope: &crate::rights::Scope) -> Resul
 
 /// Pondra's own statements, read as written whatever language a session's SQL is in: a session's (SET, SHOW, RESET,
 /// PREPARE, DISCARD, USE, …, a `$variable`'s), a transaction's, a cursor's (DECLARE … CURSOR, FETCH, MOVE, CLOSE),
-/// CHECKPOINT, and the statements section's (`statements::claims`: COPY, ATTACH, CREATE SEQUENCE, …). What such a statement
+/// CHECKPOINT, a GRANT or a REVOKE of some rows (`… WHERE`), and the statements section's (`statements::claims`: COPY, ATTACH, CREATE SEQUENCE, …). What such a statement
 /// carries is read in the session's language all the same (`carried`); the words stay as written.
 pub(crate) fn pondra_s_own(one: &str) -> bool {
     crate::set::is(one) || crate::text::head(one).eq_ignore_ascii_case("show") || crate::text::control(one).is_some() || crate::vars::change(one).is_some()
         || crate::rerun::refresh_of(one).is_some() || crate::cursors::of(one).is_some() || crate::write::checkpoint(one) || crate::statements::claims(one)
+        || crate::users::rows_in(one).is_some()
 }
 
 /// The text as sent, when it is one statement that is no variable's change and no script: the first half of the test

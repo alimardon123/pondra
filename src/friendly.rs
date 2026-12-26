@@ -1419,8 +1419,7 @@ fn using_sample(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Par
 fn respelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError>> {
     use Keyword as K;
     let r = Rest::of(p);
-    let mut edits = nothing_done(&r);
-    edits.extend(crate::by_name::merged(&r));
+    let mut edits = write_words(&r);
     let word = |i: usize| matches!(r.token(i), Token::Word(w) if w.quote_style.is_none());
     // (where a `%` ends a share, not a remainder: the statement's end, a bracket's, or a clause after it)
     let ends = |k: usize, clauses: &[Keyword]| matches!(r.token(k), Token::EOF | Token::SemiColon | Token::RParen) || clauses.iter().any(|&c| r.is(k, c));
@@ -1519,9 +1518,6 @@ fn respelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Parser
         if r.is(i, K::INSERT) && r.is(i + 1, K::INTO) {
             edits.extend(insert_alias(&r, i + 2));
         }
-        if r.is(i, K::INTO) {
-            edits.extend(crate::by_name::marked(&r, i + 1));
-        }
         // (`CASE value` and `NOT value`: the column, not a named argument's VALUE)
         if (r.is(i, K::CASE) || r.is(i, K::NOT)) && r.is(i + 1, K::VALUE) {
             edits.push(r.splice(i + 1, i + 2, vec![Piece::Text("\"value\"".into())]));
@@ -1578,6 +1574,25 @@ fn insert_alias(r: &Rest, from: usize) -> Vec<Splice> {
         }
     }
     edits
+}
+
+/// What a write says in a word and the parser wants written out: a MERGE's `DO NOTHING`, and its columns or an INSERT's (`by_name.rs`).
+fn write_words(r: &Rest) -> Vec<Splice> {
+    let mut edits = nothing_done(r);
+    edits.extend(crate::by_name::merged(r));
+    edits.extend((0..r.len()).filter(|&i| r.is(i, Keyword::INTO)).filter_map(|i| crate::by_name::marked(r, i + 1)));
+    edits
+}
+
+/// A write at `p`'s place read with those words, for another language's dialect, whose own parser takes none of them.
+pub(crate) fn write_read(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError>> {
+    use Keyword as K;
+    let begins = |k: K| matches!(&p.peek_token_ref().token, Token::Word(w) if w.keyword == k);
+    if ![K::INSERT, K::MERGE, K::WITH, K::EXPLAIN].into_iter().any(begins) {
+        return None;
+    }
+    let edits = write_words(&Rest::of(p));
+    spliced(d, p, edits)
 }
 
 /// A `MERGE`'s clauses that do nothing, written with the clauses that do something: the parser takes UPDATE, DELETE and INSERT

@@ -42,9 +42,9 @@ fn marks(o: &ObjectName) -> Option<By> {
     MARKS.iter().find(|(m, _)| *m == name.value).map(|(_, by)| *by)
 }
 
-/// The front's look (`passes.rs`): one of the words, in a statement that writes.
+/// The front's look (`passes.rs`): one of the words, in a statement that writes, or its mark, as Spark SQL's reader leaves it.
 pub(crate) fn pass() -> crate::passes::Pass {
-    crate::passes::Pass { name: "by_name.wanted", order: 9, words: vec![], marks: vec![&["by", "name"], &["by", "position"], &["set", "*"], &["insert", "*"], &["using"]], literals: false, run: crate::passes::Run::Wants(wanted) }
+    crate::passes::Pass { name: "by_name.wanted", order: 9, words: vec!["using", "pondra_by_name", "pondra_by_all", "pondra_by_position"], marks: vec![&["by", "name"], &["by", "position"], &["set", "*"], &["insert", "*"]], literals: false, run: crate::passes::Run::Wants(wanted) }
 }
 
 fn wanted(sql: &str) -> bool { crate::text::has_word_ci(sql, &["insert", "merge"]) }

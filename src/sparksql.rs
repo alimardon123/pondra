@@ -296,6 +296,10 @@ impl Dialect for Spark {
         use datafusion::sql::sqlparser::tokenizer::Token;
         matches!(parser.peek_token_ref().token, Token::ShiftLeft | Token::ShiftRight).then_some(Ok(SHIFT))
     }
+    /// An INSERT's `BY NAME`, a MERGE's `UPDATE SET *`, `INSERT *` and `DO NOTHING`: marked here as in Pondra's SQL, whose front writes them out.
+    fn parse_statement(&self, parser: &mut Parser) -> Option<std::result::Result<ast::Statement, datafusion::sql::sqlparser::parser::ParserError>> {
+        crate::friendly::write_read(self, parser)
+    }
     /// Spark's exists(array, x -> …), a function where SQL's `EXISTS` takes a query (`exists` is `rules::HIGHER`'s).
     fn parse_prefix(&self, parser: &mut Parser) -> Option<std::result::Result<Expr, datafusion::sql::sqlparser::parser::ParserError>> {
         use datafusion::sql::sqlparser::{keywords::Keyword, tokenizer::Token};

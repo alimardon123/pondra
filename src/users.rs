@@ -438,6 +438,17 @@ fn said(words: Words, rows: Option<&str>) -> crate::write::Stmt {
     }
 }
 
+/// Where that condition stands in the statement's text, for a session whose SQL is another language's (`statement::carried`).
+pub(crate) fn rows_in(sql: &str) -> Option<std::ops::Range<usize>> {
+    let head = crate::text::head(sql);
+    if !["grant", "revoke"].iter().any(|w| head.eq_ignore_ascii_case(w)) {
+        return None; // (told by its first word: this is asked of every statement)
+    }
+    let (_, rows) = rows_of(sql)?;
+    let from = rows.as_ptr() as usize - sql.as_ptr() as usize;
+    Some(from..from + rows.len())
+}
+
 /// A GRANT's or a REVOKE's `WHERE condition`: the text before it, and the condition (to the end, without a `;` or a
 /// comment after it). The first `WHERE` unquoted is it: the grant's own words have none. None for any other statement.
 pub(crate) fn rows_of(sql: &str) -> Option<(&str, &str)> {
