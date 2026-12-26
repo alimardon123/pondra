@@ -4330,6 +4330,7 @@ version = "0.90.2"
 dependencies = [
  "aho-corasick",
  "anyhow",
+ "arrow",
  "arrow-flight",
  "arrow-ipc",
  "async-trait",

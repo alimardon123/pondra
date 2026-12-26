@@ -467,7 +467,7 @@ unsafe extern "C" fn request(env: Env, info: Info) -> Value {
         let path = string_of(env, path).ok_or("request takes a path")?;
         let headers = crate::headers_from(string_of(env, headers).as_deref()).map_err(|e| format!("{e:#}"))?;
         let body = bytes_of(env, body)?;
-        let asked = crate::node(handle).and_then(|n| n.ask(&method, &path, &headers, body)).map_err(|e| format!("{e:#}"))?;
+        let asked = crate::node(handle).and_then(|n| n.ask(&method, &path, &headers, body, None)).map_err(|e| format!("{e:#}"))?;
         let (promise, deferred) = pending(env)?;
         let (at, deferred) = (env as usize, deferred as usize);
         pondra::library::spawn(async move {
