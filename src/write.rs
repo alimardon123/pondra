@@ -4448,7 +4448,8 @@ async fn in_schemas_there(app: &crate::app::App, mut stmt: Stmt) -> Result<Optio
     use crate::{ddl::Ddl, index::Change as Index, seq::Change as Seq, types::Change as Type};
     let Stmt::Ddl(ds) = &mut stmt else { return Ok(Some(stmt)) };
     let mut gone = std::collections::BTreeSet::new();
-    for n in ds.iter().flat_map(may_be_gone).filter(|n| n.contains('.')) {
+    // (a staged table of a schema dropped meanwhile, or that no COMMIT made, is still there, and goes: `sys::staged_for`)
+    for n in ds.iter().flat_map(may_be_gone).filter(|n| n.contains('.') && crate::sys::staged_for(n).is_none()) {
         if !schema_there(&app.lake, n).await? && {
             seen_here(app).await;
             !schema_there(&app.lake, n).await?
