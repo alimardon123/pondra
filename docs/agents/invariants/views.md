@@ -219,3 +219,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    slot (`run_step`: what comes while it waits is another step's), and ends no earlier than the
    commit that was the newest as it began: a REFRESH waits for the last step, and only that one marks a tick. A row deleted or
    replaced since, or its changes no longer whole: one go. `cargo test --lib first_rows_far_behind_are_taken_in_steps`
+599. **Views changed with the ones that follow them are swapped in in one commit** (`ddl::swapped_together`, ADR-047 §4). Each new
+   materialized view of the set is made under a staged name (`sys::next`, one job's for all), over the staged ones it reads, plain
+   views of the set written into it, and filled while the old ones answer. Then the old ones' runs are held still, the new ones
+   brought up to date in order, and under the lake's lock `read_as_far` compares: each new one has surely read every row of the
+   tables outside the set that the old one can have shown, however many views are between, so no answer goes back. One behind: let
+   go, wait, again, and after five tries refused (55006) with the old ones as they were. The commit (`swap_all`) writes every
+   entry with the names and the query its statement gave (`unstaged`), never a staged one. A set with one view that can't be made
+   beside (`fits_beside`: fed by a topic, published, EMIT, turned plain or materialized, …) is dropped first and made again whole
+   (`remade`), as the plan says. What a stopped leader left goes together (`replace::drop_stale_staged`). `cargo test --lib a_view_set_`

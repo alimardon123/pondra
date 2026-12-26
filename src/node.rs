@@ -27431,6 +27431,297 @@ mod tests {
         .await
     }
 
+    /// `sqls` (CREATE OR REPLACE, plain views too) as `pondra apply` sends a set of views that follow each other.
+    async fn remade(app: &crate::app::App, sqls: &[&str]) -> anyhow::Result<serde_json::Value> { crate::write::ddl_led(app, crate::ddl::Ddl::Remade { views: the_views(sqls) }, &crate::auth::Principal::node(), None).await }
+
+    fn the_views(sqls: &[&str]) -> Vec<crate::ddl::Ddl> {
+        sqls.iter().flat_map(|sql| match crate::write::parse(sql) {
+            Some(crate::write::Stmt::Ddl(ds)) => ds,
+            _ => panic!("{sql}"),
+        }).collect()
+    }
+
+    /// `t` and a set over it, each row with its definition's number (`i`): `a`; `b` over `a`; `c`, a plain view over `b`; `d` over `c`.
+    fn numbered_set(i: u32) -> [String; 4] {
+        [
+            format!("CREATE OR REPLACE MATERIALIZED VIEW a AS SELECT g, count(*) AS n, max({i}) AS da FROM t GROUP BY g"),
+            format!("CREATE OR REPLACE MATERIALIZED VIEW b AS SELECT a.n % 2 AS odd, sum(a.n) AS n, min(da) AS da, max({i}) AS db FROM a GROUP BY a.n % 2"),
+            format!("CREATE OR REPLACE VIEW c AS SELECT odd, b.n, da, db, {i} AS dc FROM b"),
+            format!("CREATE OR REPLACE MATERIALIZED VIEW d AS SELECT c.dc, sum(c.n) AS n, min(da) AS da, min(db) AS db, max({i}) AS dd FROM c GROUP BY c.dc"),
+        ]
+    }
+
+    async fn numbered(app: &crate::app::App, node: &crate::auth::Principal) {
+        run_sql(app, node, "CREATE TABLE t (g BIGINT)").await.unwrap();
+        run_sql(app, node, "INSERT INTO t SELECT i % 7 FROM generate_series(1, 50) AS s(i)").await.unwrap();
+        for sql in numbered_set(1) {
+            run_sql(app, node, &sql.replace("OR REPLACE ", "")).await.unwrap();
+        }
+    }
+
+    /// A set of views that follow each other is swapped in in one commit (invariant 599): beside rows that go on coming, a reader never
+    /// misses a view, never finds one's new rows over another's old ones, and never sees a count fall. What each entry says afterwards is
+    /// what its statement said, with no staged name; its comment, grant and share stay.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_view_set_is_swapped_in_together() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            numbered(&app, &node).await;
+            for sql in ["COMMENT ON MATERIALIZED VIEW b IS 'kept'", "COMMENT ON VIEW c IS 'plain'", "CREATE USER ann PASSWORD 'ann-password-1'", "GRANT SELECT ON b TO ann",
+                "CREATE SHARE out", "ALTER SHARE out ADD TABLE b", "ALTER SHARE out ADD TABLE d"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let going = |stop: &std::sync::Arc<std::sync::atomic::AtomicBool>| !stop.load(std::sync::atomic::Ordering::Relaxed);
+            let writer = tokio::spawn({
+                let (app, node, stop) = (app.clone(), node.clone(), stop.clone());
+                async move {
+                    let mut wrote = 0;
+                    while going(&stop) {
+                        run_sql(&app, &node, "INSERT INTO t VALUES (1), (2), (9)").await.unwrap();
+                        wrote += 3;
+                    }
+                    wrote
+                }
+            });
+            let reader = tokio::spawn({
+                let (app, node, stop) = (app.clone(), node.clone(), stop.clone());
+                async move {
+                    let (mut most, mut reads, mut newest) = ([0i64; 3], 0, 0i64);
+                    while going(&stop) {
+                        let said = run_sql(&app, &node, "SELECT dc, da, db, dd FROM d").await.unwrap_or_else(|e| panic!("a view is missing: {e:#}"));
+                        let defs: Vec<i64> = said.split_whitespace().map(|x| x.parse().unwrap()).collect();
+                        assert!(defs.len() == 4 && defs.iter().all(|d| *d == defs[0]) && defs[0] >= newest, "definitions mixed, or an old one after a new: {said:?} after {newest}");
+                        newest = defs[0];
+                        for (of, most) in ["a", "b", "d"].iter().zip(&mut most) {
+                            let n: i64 = run_sql(&app, &node, &format!("SELECT sum(n) FROM {of}")).await.unwrap_or_else(|e| panic!("{of} is missing: {e:#}")).parse().unwrap();
+                            assert!(n >= *most, "{of}'s count fell from {most} to {n}");
+                            *most = n;
+                        }
+                        reads += 1;
+                    }
+                    (reads, newest)
+                }
+            });
+            for i in 2..5 {
+                let set = numbered_set(i);
+                assert!(crate::ddl::fits_beside(&app.lake, &the_views(&set.each_ref().map(|s| s.as_str())), &["a", "b", "c", "d"].map(String::from), &node.scope).await.unwrap());
+                remade(&app, &set.each_ref().map(|s| s.as_str())).await.unwrap();
+                assert!(staged_keys(&app).await.is_empty(), "no $next- key is left");
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let wrote = writer.await.unwrap();
+            let (reads, newest) = reader.await.unwrap();
+            assert!(reads > 3 && wrote > 0 && newest >= 3, "{reads} reads beside {wrote} rows, the last of definition {newest}");
+            for v in ["b", "d"] {
+                run_sql(&app, &node, &format!("REFRESH MATERIALIZED VIEW {v}")).await.unwrap();
+            }
+            let all = (50 + wrote).to_string();
+            assert_eq!(run_sql(&app, &node, "SELECT sum(n) FROM b").await.unwrap(), all, "b has every row");
+            assert_eq!(run_sql(&app, &node, "SELECT n, dc, da, db, dd FROM d").await.unwrap(), format!("{all} 4 4 4 4"), "d has every row");
+            let queries = numbered_set(4).map(|s| s.split_once(" AS ").unwrap().1.to_string());
+            for (v, query) in ["a", "b", "d"].iter().zip([&queries[0], &queries[1], &queries[3]]) {
+                let raw = app.lake.cat.get_raw(&crate::views::view_key(v)).await.unwrap().unwrap();
+                let raw = String::from_utf8_lossy(&raw);
+                assert!(!raw.contains("$next-"), "{v}'s entry says a staged name: {raw}");
+                let view: crate::views::View = serde_json::from_str(&raw).unwrap();
+                assert_eq!(view.definition(), query, "{v}'s query is the one its statement gave");
+                assert_eq!(view.source, if *v == "a" { "t" } else if *v == "b" { "a" } else { "b" });
+                let mut table = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(v)).await.unwrap().unwrap();
+                (table.folder, table.files, table.finish) = (None, vec![], table.finish);
+                assert!(!table.live().any(|(_, c, _)| c.contains("$next-")), "{v}'s columns");
+                assert!(!serde_json::to_string(&table.finish).unwrap().contains("$next-"), "{v}'s finishing query");
+            }
+            let d: crate::views::View = app.lake.cat.get(&crate::views::view_key("d")).await.unwrap().unwrap();
+            assert_eq!(d.from, ["c"], "d was made from the plain view c");
+            let e = run_sql(&app, &node, "CREATE OR REPLACE VIEW c AS SELECT 1 AS dc").await.expect_err("d was made from c");
+            assert!(format!("{e:#}").contains("materialized view d"), "{e:#}");
+            let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
+            assert_eq!(run_sql(&app, &ann, "SELECT sum(n) FROM b").await.unwrap(), all, "ann's grant on b stays");
+            assert_eq!(run_sql(&app, &node, "SELECT name, comment FROM pondra.objects WHERE comment IS NOT NULL ORDER BY name").await.unwrap(), "b kept\nc plain");
+            assert_eq!(run_sql(&app, &node, "SELECT \"table\" FROM pondra.shares ORDER BY 1").await.unwrap(), "b\nd");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A set whose leader stops before the swap leaves every view as it was, and what it had made is let go by the sweep, though the
+    /// staged views follow each other; the set sent again goes through. So does one whose first run fails on a row, at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_view_set_stopped_before_its_swap_changes_nothing() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            numbered(&app, &node).await;
+            let as_is = || async {
+                let mut all = vec![];
+                for v in ["a", "b", "c", "d"] {
+                    all.push(run_sql(&app, &node, &format!("SELECT * FROM {v} ORDER BY 1")).await.unwrap());
+                }
+                all.push(format!("{:?}", app.lake.cat.get_raw(&crate::views::view_key("d")).await.unwrap()));
+                all
+            };
+            let was = as_is().await;
+            let set = numbered_set(2);
+            let set = set.each_ref().map(|s| s.as_str());
+            for filled in [false, true] {
+                // (stopped once the staged views are there: before their first runs, which no loop runs here, or once `d`'s is in)
+                let stopped = async {
+                    loop {
+                        let staged: Vec<(String, crate::views::View)> = app.lake.cat.scan("v/", "v0").await.unwrap().into_iter().filter(|(k, _): &(String, _)| k.starts_with("v/d$next-")).collect();
+                        if let Some((k, v)) = staged.first() {
+                            let mark = crate::views::first_mark(&k[2..], v).unwrap();
+                            if !filled || app.lake.cat.get::<u64>(&mark).await.unwrap().is_some() {
+                                return;
+                            }
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                };
+                let made = crate::ddl::remake(&app.lake, &app.lock, the_views(&set), &node);
+                let ran = async {
+                    match filled {
+                        true => app.keeping(made).await,
+                        false => made.await,
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    () = stopped => {}
+                    out = ran => panic!("it went through before it was stopped: {out:?}"),
+                }
+                assert_eq!(as_is().await, was, "every view as it was, though the leader stopped (filled: {filled})");
+                assert!(!staged_keys(&app).await.is_empty(), "what it made is there");
+                let mut tables = app.lake.cat.scan::<crate::store::TableMeta>("t/", "t0").await.unwrap();
+                for (_, m) in tables.iter_mut().filter(|(k, _)| crate::sys::staged_any(&k[2..])) {
+                    m.made = m.made.map(|(at, _)| (at, 0));
+                }
+                crate::replace::drop_stale_staged(&app.lake, &mut tables).await.unwrap();
+                assert!(staged_keys(&app).await.is_empty(), "the sweep let them all go");
+            }
+            let fails = set.map(|s| s.replace("max(2) AS db", "max(1 / (a.n - a.n)) AS db"));
+            let e = remade(&app, &fails.each_ref().map(|s| s.as_str())).await.expect_err("b's first run divides by zero");
+            assert!(!format!("{e:#}").contains("$next-"), "{e:#}");
+            assert_eq!(as_is().await, was, "{e:#}");
+            assert!(staged_keys(&app).await.is_empty(), "no $next- key is left");
+            remade(&app, &set).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT n, dc, da, db, dd FROM d").await.unwrap(), "50 2 2 2 2");
+            // One outside the set that follows it stops it by name, before anything is made; that one alone is a set of one.
+            run_sql(&app, &node, "CREATE MATERIALIZED VIEW outside AS SELECT dd, count(*) AS n FROM d GROUP BY dd").await.unwrap();
+            let was = as_is().await;
+            let e = crate::ddl::remake(&app.lake, &app.lock, the_views(&set), &node).await.expect_err("outside follows d"); // (no first run could end here)
+            assert!(format!("{e:#}").contains("outside"), "{e:#}");
+            assert_eq!(as_is().await, was);
+            assert!(staged_keys(&app).await.is_empty(), "nothing was made");
+            let alone = ["CREATE OR REPLACE MATERIALIZED VIEW outside AS SELECT dd, count(*) AS n, 9 AS nine FROM d GROUP BY dd"];
+            assert!(crate::ddl::fits_beside(&app.lake, &the_views(&alone), &["outside".to_string()], &node.scope).await.unwrap());
+            remade(&app, &alone).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT * FROM outside").await.unwrap(), "2 1 9");
+            assert!(staged_keys(&app).await.is_empty(), "no $next- key is left");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A new view that has read less of a table than the old one is told, though it follows another view that is current
+    /// (`ddl::read_as_far`), so a swap waits for it, and a set that stays behind is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_view_set_behind_the_old_one_is_not_swapped_in() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let refresh = |v: &'static str| run_sql(&app, &node, v);
+            run_sql(&app, &node, "CREATE TABLE t (g BIGINT, v BIGINT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO t VALUES (1, 1), (2, 5)").await.unwrap();
+            for (a, b) in [("a", "b"), ("a2", "b2")] {
+                run_sql(&app, &node, &format!("CREATE MATERIALIZED VIEW {a} AS SELECT g, median(v) AS m FROM t GROUP BY g")).await.unwrap();
+                run_sql(&app, &node, &format!("CREATE MATERIALIZED VIEW {b} AS SELECT m, median(g) AS g FROM {a} GROUP BY m")).await.unwrap();
+            }
+            let far = |since: u64| {
+                let app = app.clone();
+                async move { crate::ddl::read_as_far(&app.lake, &[("a", "a2"), ("b", "b2")], since).await.unwrap().is_some() }
+            };
+            let made = app.lake.visible();
+            assert!(far(made).await, "both have read all there is");
+            run_sql(&app, &node, "INSERT INTO t VALUES (3, 9)").await.unwrap();
+            assert!(far(made).await, "neither has read the row");
+            refresh("REFRESH MATERIALIZED VIEW a").await.unwrap();
+            // (a statement of a guest runs every view that has something to do beside its own: the new ones are held still)
+            let of = |v: &'static str| {
+                let app = app.clone();
+                async move { app.lake.cat.get::<crate::views::View>(&crate::views::view_key(v)).await.unwrap().unwrap() }
+            };
+            for v in ["a2", "b2"] {
+                refresh(if v == "a2" { "REFRESH MATERIALIZED VIEW a2" } else { "REFRESH MATERIALIZED VIEW b2" }).await.unwrap();
+            }
+            refresh("REFRESH MATERIALIZED VIEW b").await.unwrap();
+            assert!(far(made).await, "all are current");
+            let (a2, b2) = (of("a2").await, of("b2").await);
+            let held = (crate::rerun::hold_runs(&app.lake, "a2", crate::views::identity(&a2)).await.unwrap(), crate::rerun::hold_runs(&app.lake, "b2", crate::views::identity(&b2)).await.unwrap());
+            let before = app.lake.visible();
+            run_sql(&app, &node, "INSERT INTO t VALUES (4, 11)").await.unwrap();
+            refresh("REFRESH MATERIALIZED VIEW a").await.unwrap();
+            refresh("REFRESH MATERIALIZED VIEW b").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT (SELECT count(*) FROM b), (SELECT count(*) FROM b2)").await.unwrap(), "4 3");
+            assert!(!far(before).await, "a2 and b2 have read less than a and b");
+            drop(held.0);
+            refresh("REFRESH MATERIALIZED VIEW a2").await.unwrap();
+            assert!(!far(before).await, "a2 is current, and b2 has yet to read what came to it");
+            drop(held.1);
+            refresh("REFRESH MATERIALIZED VIEW b2").await.unwrap();
+            assert!(far(before).await, "b2 has read it");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// One view that doesn't fit a staged make, and the whole set is dropped first, as before: here one whose table publishes, one with
+    /// EMIT FINAL, one made plain, a query whose alias is a view's name, and a plain view outside the set between two of it. Its
+    /// answers are the new ones all the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_view_set_with_one_that_does_not_fit_goes_the_other_way_whole() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (g BIGINT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO t VALUES (1), (1), (2)").await.unwrap();
+            let (a, b) = ("CREATE OR REPLACE MATERIALIZED VIEW a AS SELECT g, count(*) AS n FROM t GROUP BY g", "CREATE OR REPLACE MATERIALIZED VIEW b AS SELECT n, count(*) AS m FROM a GROUP BY n");
+            for sql in [a, b] {
+                run_sql(&app, &node, &sql.replace("OR REPLACE ", "")).await.unwrap();
+            }
+            let names = ["a", "b"].map(String::from);
+            let fits = |a: &str, b: &str| {
+                let (app, views, names, node) = (app.clone(), the_views(&[a, b]), names.clone(), node.clone());
+                async move { crate::ddl::fits_beside(&app.lake, &views, &names, &node.scope).await.unwrap() }
+            };
+            assert!(fits(a, b).await);
+            assert!(!fits(a, "CREATE OR REPLACE VIEW b AS SELECT n FROM a").await, "one made plain");
+            let aliased = "CREATE OR REPLACE MATERIALIZED VIEW b AS SELECT a.n, count(*) AS m, max(5) AS five FROM a AS a GROUP BY a.n";
+            assert!(!fits(a, aliased).await, "an alias that is a view's name");
+            remade(&app, &[a, aliased]).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT n, m, five FROM b ORDER BY n").await.unwrap(), "1 1 5\n2 1 5");
+            let mut table = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("a")).await.unwrap().unwrap();
+            table.publish = vec!["delta".into()];
+            app.lake.cat.commit(vec![(crate::store::table_key("a"), crate::store::json(&table))], &[]).await.unwrap();
+            assert!(!fits(a, b).await, "a table that publishes");
+            remade(&app, &[a, b]).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT n, m FROM b ORDER BY n").await.unwrap(), "1 1\n2 1");
+            assert!(fits(a, b).await, "made again, it publishes nothing");
+            // (told only once it is made: it would read the old `a` through `seen`)
+            run_sql(&app, &node, "CREATE VIEW seen AS SELECT g, n FROM a").await.unwrap();
+            let (more, through) = (a.replace("count(*)", "count(*) + 10"), "CREATE OR REPLACE MATERIALIZED VIEW b AS SELECT n, count(*) AS m FROM seen GROUP BY n");
+            remade(&app, &[&more, through]).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT n, m FROM b ORDER BY n").await.unwrap(), "11 1\n12 1", "b reads the new a");
+            assert!(staged_keys(&app).await.is_empty(), "no $next- key is left");
+            per1_made(&app, &node).await;
+            let per1 = the_views(&["CREATE OR REPLACE MATERIALIZED VIEW per1 WITH (lateness = '2 seconds') AS SELECT date_bin(INTERVAL '1 minute', ts) AS w, u, count(*) AS n FROM clicks GROUP BY 1, 2 EMIT FINAL"]);
+            assert!(!crate::ddl::fits_beside(&app.lake, &per1, &["per1".to_string()], &node.scope).await.unwrap(), "EMIT FINAL");
+            marks.abort();
+        }
+        .await
+    }
+
     /// `pondra apply` changes views that others follow all together or not at all (`Ddl::Remade`): each keeps its comments, a changed
     /// view's follower may read what is new in it, and one that can't be made, or fails on the rows there, leaves every view and its
     /// rows as they were (they were dropped one by one before, and stayed gone).

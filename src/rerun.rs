@@ -1889,6 +1889,28 @@ pub(crate) fn led_anew(lake: &Lake, view: &str) {
     crate::jobs::ask(lake, LOOK);
 }
 
+/// The runs of view `view`, the one `of`, held here until this is let go (a set's old views, while the ones beside them catch up:
+/// `ddl::swapped_together`), after the one that is going, if it ends within 5 s; then the runner looks at once.
+pub(crate) struct HeldRuns<'a>(&'a Lake, Option<crate::jobs::Turn<Pace>>);
+
+pub(crate) async fn hold_runs<'a>(lake: &'a Lake, view: &str, of: &str) -> Result<HeldRuns<'a>> {
+    let kept = lake.state::<Kept>()?;
+    for _ in 0..200 {
+        if let Some(t) = kept.pace.take(view, of, |p| Pace { asked: std::mem::take(&mut p.asked), ..Default::default() }, |_| true) {
+            return Ok(HeldRuns(lake, Some(t)));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok(HeldRuns(lake, None))
+}
+
+impl Drop for HeldRuns<'_> {
+    fn drop(&mut self) {
+        self.1.take();
+        crate::jobs::ask(self.0, LOOK);
+    }
+}
+
 /// Whether a run of `view` is going here: taken by `run_all` and not yet ended (a test that counts what a later write
 /// leaves to its next run waits for it: a run works out the commits up to the one visible as it starts).
 #[cfg(test)]
