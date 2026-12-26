@@ -7,7 +7,6 @@ use crate::adopt::fits_as_written;
 use crate::answer;
 use crate::expander;
 use crate::keep_parquet::{self, Cut, Kept, Limits, Packing, Sys};
-use crate::log::Reserved;
 use crate::manifest::Seen;
 use crate::sketch::Sketches;
 use crate::store::{DataFile, Lake, TableMeta};
@@ -45,7 +44,7 @@ pub trait Source: Sync {
 /// Some when every check holds (`attempt`), else None and the INSERT is written as today. An error before the
 /// commit is None too, and says why. `stamp` is the INSERT's (`write::stamp`): the kept files carry their rows'
 /// system columns, as a written file does, so they are plain files of the table.
-pub async fn kept(source: &impl Source, target: &Lake, table: &str, sql: &str, job: &str, stored: Option<&Arc<TableMeta>>, stamp: Option<Reserved>) -> Option<Files> {
+pub async fn kept(source: &impl Source, target: &Lake, table: &str, sql: &str, job: &str, stored: Option<&Arc<TableMeta>>, stamp: &crate::write::Stamp<'_>) -> Option<Files> {
     match attempt(source, target, table, sql, job, stored, stamp).await {
         Ok(Ok(files)) => Some(files),
         Ok(Err(_reason)) => None,
@@ -58,11 +57,10 @@ pub async fn kept(source: &impl Source, target: &Lake, table: &str, sql: &str, j
 
 /// Keeps the files, or says why not (`Err`, in words). Each check comes before anything is copied, except the
 /// file's own: every file is planned from its footer first, so a reason in the last one copies nothing.
-async fn attempt(source: &impl Source, target: &Lake, table: &str, sql: &str, job: &str, stored: Option<&Arc<TableMeta>>, stamp: Option<Reserved>) -> Result<Result<Files, String>> {
+async fn attempt(source: &impl Source, target: &Lake, table: &str, sql: &str, job: &str, stored: Option<&Arc<TableMeta>>, stamp: &crate::write::Stamp<'_>) -> Result<Result<Files, String>> {
     if crate::env::get("PONDRA_KEEP_PARQUET").as_deref() == Some("0") {
         return Ok(Err("PONDRA_KEEP_PARQUET=0".into()));
     }
-    let Some(stamp) = stamp else { return Ok(Err("no commit number reserved: the rows take a lineage".into())) };
     // The table: this statement's own, with nothing in it, and nothing a file as it is can't keep.
     let Some(meta) = stored else { return Ok(Err("no table".into())) };
     let plain = meta.made_by.as_deref() == Some(job) && meta.files.is_empty() && meta.sealed.is_none() && fits_as_written(meta) && meta.partition.is_none() && meta.cluster.is_empty() && meta.constraints.is_empty() && !meta.list().columns.iter().any(|c| c.identity.is_some());
@@ -115,6 +113,7 @@ async fn attempt(source: &impl Source, target: &Lake, table: &str, sql: &str, jo
     if rows > 1 << 32 {
         return Ok(Err("more than 4,294,967,296 rows".into()));
     }
+    let Some(stamp) = stamp.taken().await? else { return Ok(Err("no commit number reserved: the rows take a lineage".into())) };
     let mut next = stamp.block << 32;
     let sys: Vec<Sys> = jobs.iter().map(|j| {
         let first = next as i64;

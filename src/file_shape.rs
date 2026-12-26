@@ -85,7 +85,7 @@ impl ObjectStore for Begun {
         let from: u64 = start.iter().map(|b| b.len() as u64).sum();
         let rest = stream::once(async move {
             Ok::<_, datafusion::object_store::Error>(match from < size {
-                true => inner.get_opts(&at, GetOptions { range: Some((from..size).into()), ..options }).await?.into_stream(),
+                true => inner.get_opts(&at, GetOptions { range: Some((from..size).into()), ..options }).await.map(crate::buckets::streamed)?,
                 false => stream::empty().boxed(),
             })
         }).try_flatten();
