@@ -22,7 +22,10 @@ use keep 8 bytes an entry, or 12.
    comparison of the keys, which every match goes through, tells them apart. This is right only while an entry keeps every bit of
    the hash that says where the table starts to look (its lowest ones). The first form kept the hash's two halves folded into one:
    three keys could then lie so that a row was put in one chain and looked for in another, and a join lost it. It was found by
-   reading, not by the crate's 1,696 tests, and has its own now.
+   reading, not by the crate's 1,696 tests, and has its own now. It is right also only while
+   nothing leaves the table and it never grows (`grown` refuses that): a key goes into the first empty place of its walk, so what a
+   look passes before it finds an entry stays as it was. In a page that matters: hashbrown compares its marks there in plain
+   integers, where a neighbour of a true match may look like one too, and the answer is the same for every look all the same.
 3. **The chain is made when a key is met a second time.** Most sides built are unique by their key, and their table then has no
    chain at all, 4 bytes a row less; the quick way to look in such a table, which DataFusion had, no longer has to count first.
 4. **The rows go in by a straight loop**, from the last to the first as before, so a key's rows come out in their order.
