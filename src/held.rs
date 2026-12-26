@@ -21,6 +21,7 @@ use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::execution_plan::{replace_children_if_necessary, CardinalityEffect};
+use datafusion::physical_plan::filter_pushdown::{FilterDescription, FilterPushdownPhase};
 use datafusion::physical_plan::joins::{CrossJoinExec, HashJoinExec, NestedLoopJoinExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::recursive_query::RecursiveQueryExec;
@@ -394,7 +395,8 @@ impl Room {
 /// it (`SortPreservingMergeExec`). Passing the batches through `compact` costs a copy only where they are wasteful.
 ///
 /// What it does to a batch is `Lean`'s: rows a join hands to one that gathers them need less (why: `LeanBuilds`), and those
-/// a MIN's bound is read from something else (why: `optimize::MinMaxBounds`).
+/// a MIN's bound is read from something else (why: `optimize::MinMaxBounds`), and those that only say which keys are there one
+/// of each key (why: `keys_once`).
 #[derive(Debug)]
 pub struct LeanExec {
     input: Arc<dyn ExecutionPlan>,
@@ -402,7 +404,7 @@ pub struct LeanExec {
 }
 
 /// What a `LeanExec` does to each batch.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone)]
 enum Lean {
     /// It holds only its own rows' strings (`answer::compact`).
     Own,
@@ -410,6 +412,8 @@ enum Lean {
     Named,
     /// It is as it was, and left out when no row has a value of this column: a look at its count of NULLs.
     Valued(usize),
+    /// Its rows but those whose key was handed up already, about (why: `keys_once`).
+    EachKey(Arc<crate::keys_once::EachKey>),
 }
 
 impl LeanExec {
@@ -417,15 +421,22 @@ impl LeanExec {
     pub(crate) fn with_values(input: Arc<dyn ExecutionPlan>, column: usize) -> LeanExec {
         LeanExec { input, how: Lean::Valued(column) }
     }
+
+    /// `input`'s rows, each key of them about once.
+    pub(crate) fn each_key(input: Arc<dyn ExecutionPlan>, keys: crate::keys_once::EachKey) -> LeanExec { LeanExec { input, how: Lean::EachKey(Arc::new(keys)) } }
+
+    /// How it hands up each key about once, if it does.
+    pub(crate) fn each(&self) -> Option<&crate::keys_once::EachKey> { if let Lean::EachKey(each) = &self.how { Some(each) } else { None } }
 }
 
 impl DisplayAs for LeanExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "LeanExec")?;
-        match self.how {
+        match &self.how {
             Lean::Own => Ok(()),
             Lean::Named => write!(f, ": few string buffers"),
-            Lean::Valued(c) => write!(f, ": batches with a value of {}", self.input.schema().field(c).name()),
+            Lean::Valued(c) => write!(f, ": batches with a value of {}", self.input.schema().field(*c).name()),
+            Lean::EachKey(each) => write!(f, ": each [{}] about once", each.keys.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(", ")),
         }
     }
 }
@@ -444,12 +455,15 @@ impl ExecutionPlan for LeanExec {
         vec![&self.input]
     }
 
-    fn apply_expressions(&self, _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>) -> Result<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
+    fn apply_expressions(&self, f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>) -> Result<TreeNodeRecursion> {
+        match &self.how {
+            Lean::EachKey(each) => datafusion::physical_plan::apply_expression_roots(&each.keys, f),
+            _ => Ok(TreeNodeRecursion::Continue),
+        }
     }
 
     fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(LeanExec { input: one_input(children)?, how: self.how }))
+        Ok(Arc::new(LeanExec { input: one_input(children)?, how: self.how.clone() }))
     }
 
     fn maintains_input_order(&self) -> Vec<bool> {
@@ -464,22 +478,34 @@ impl ExecutionPlan for LeanExec {
         vec![ChildStats::At(partition)]
     }
 
-    // (the rows are the input's, so its statistics are too: `guard` and the history read them above a sort)
-    fn statistics_from_inputs(&self, input_stats: &[Arc<Statistics>], _: &StatisticsArgs) -> Result<Arc<Statistics>> {
-        Ok(input_stats[0].clone())
+    // (the rows are the input's, so its statistics are too, but for those of each key once: `guard` and the history read them above a sort)
+    fn statistics_from_inputs(&self, input_stats: &[Arc<Statistics>], args: &StatisticsArgs) -> Result<Arc<Statistics>> {
+        Ok(match &self.how {
+            Lean::EachKey(each) => Arc::new(each.expected(&input_stats[0], args.partition().map_or(self.input.properties().output_partitioning().partition_count(), |_| 1))),
+            _ => input_stats[0].clone(),
+        })
+    }
+
+    // (a filter of the join above, on its keys, goes on down: a key is there without the rows it drops or it isn't asked for)
+    fn gather_filters_for_pushdown(&self, _: FilterPushdownPhase, filters: Vec<Arc<dyn PhysicalExpr>>, _: &ConfigOptions) -> Result<FilterDescription> {
+        match self.how {
+            Lean::EachKey(_) => FilterDescription::from_children(filters, &self.children()),
+            _ => Ok(FilterDescription::all_unsupported(&filters, &self.children())),
+        }
     }
 
     fn cardinality_effect(&self) -> CardinalityEffect {
         match self.how {
-            Lean::Valued(_) => CardinalityEffect::LowerEqual,
+            Lean::Valued(_) | Lean::EachKey(_) => CardinalityEffect::LowerEqual,
             Lean::Own | Lean::Named => CardinalityEffect::Equal,
         }
     }
 
     fn execute(&self, p: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
-        let s = self.input.execute(p, ctx)?;
+        let s = self.input.execute(p, Arc::clone(&ctx))?;
         let schema = s.schema();
         Ok(match self.how {
+            Lean::EachKey(ref each) => Arc::clone(each).of(s, p, &ctx)?,
             Lean::Own => Box::pin(RecordBatchStreamAdapter::new(schema, s.map(|item| item.map(crate::answer::compact)))),
             Lean::Named => Box::pin(RecordBatchStreamAdapter::new(schema, s.map(|item| item.map(crate::answer::few_names)))),
             Lean::Valued(c) => {
@@ -499,7 +525,7 @@ impl PhysicalOptimizerRule for LeanSorts {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         crate::optimize::execs_up(plan, &mut |node| {
             if let Some(lean) = node.downcast_ref::<LeanExec>() {
-                if lean.how == Lean::Own && lean.input.is::<LeanExec>() {
+                if matches!(lean.how, Lean::Own) && lean.input.is::<LeanExec>() {
                     return Ok(Transformed::yes(lean.input.clone()));
                 }
                 return Ok(Transformed::no(node));
@@ -541,7 +567,7 @@ impl LeanBuilds {
             _ if node.is::<crate::asof::AsOfJoinExec>() => Some(1),
             _ => None,
         };
-        let lean = node.is::<AggregateExec>() || node.downcast_ref::<LeanExec>().is_some_and(|l| !matches!(l.how, Lean::Valued(_)));
+        let lean = node.is::<AggregateExec>() || node.downcast_ref::<LeanExec>().is_some_and(|l| matches!(l.how, Lean::Own | Lean::Named));
         let above = |i: usize| match gathers {
             Some(input) => i == input,
             None => (gathered && !lean) || node.is::<RecursiveQueryExec>(),
@@ -880,7 +906,7 @@ mod tests {
     fn the_window_rule_is_the_last_physical_rule() {
         let names: Vec<String> = crate::optimize::physical_rules().iter().map(|r| r.name().to_string()).collect();
         let at = names.iter().position(|n| n == "held_windows").expect("held_windows");
-        assert_eq!(names[at + 1..], ["few_groups", "nan_bounds", "range_joins", "nested_rows", "packed_sorts", "one_report", "keys_in_scan", "keys_first", "Onces"], "{names:?}");
+        assert_eq!(names[at + 1..], ["few_groups", "nan_bounds", "range_joins", "nested_rows", "packed_sorts", "keys_once_sent", "one_report", "keys_in_scan", "keys_first", "Onces"], "{names:?}");
         assert!(["lean_sorts", "lean_builds"].iter().all(|r| names.iter().any(|n| n == r)), "{names:?}");
     }
 

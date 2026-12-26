@@ -2811,8 +2811,7 @@ fn by_key(plan: Arc<dyn ExecutionPlan>, parts: usize) -> Result<Arc<dyn Executio
         let left = if j.left().name() == "CoalescePartitionsExec" { j.left().children()[0] } else { j.left() };
         let hash = |side: &Arc<dyn ExecutionPlan>, keys| RepartitionExec::try_new(side.clone(), Partitioning::Hash(keys, parts)).map(|r| Arc::new(r) as Arc<dyn ExecutionPlan>);
         let sides = vec![hash(left, j.on().iter().map(|k| k.0.clone()).collect())?, hash(j.right(), j.on().iter().map(|k| k.1.clone()).collect())?];
-        let joined = j.builder().with_partition_mode(PartitionMode::Partitioned).with_new_children(sides)?.recompute_properties().reset_state().build_exec()?;
-        Ok(Transformed::yes(crate::optimize::set_grouped(&joined)?.unwrap_or(joined))) // (a semi join's set, sent by key: grouped first)
+        Ok(Transformed::yes(j.builder().with_partition_mode(PartitionMode::Partitioned).with_new_children(sides)?.recompute_properties().reset_state().build_exec()?))
     })?.data)
 }
 
@@ -3562,7 +3561,7 @@ async fn whole_keys_offered(ctx: &SessionContext, j: &datafusion::physical_plan:
     use datafusion::physical_expr::expressions::{lit, Column, DynamicFilterPhysicalExpr};
     const MOST: usize = 1_000_000;
     fn whole(p: &Arc<dyn ExecutionPlan>) -> bool {
-        let read = |n: &Arc<dyn ExecutionPlan>| matches!(n.name(), "CoalescePartitionsExec" | "CoalesceBatchesExec" | "ProjectionExec" | "FilterExec" | "WholeExec" | "DataSourceExec" | "CooperativeExec" | "EmptyExec" | "UnionExec")
+        let read = |n: &Arc<dyn ExecutionPlan>| matches!(n.name(), "CoalescePartitionsExec" | "CoalesceBatchesExec" | "ProjectionExec" | "FilterExec" | "LeanExec" | "WholeExec" | "DataSourceExec" | "CooperativeExec" | "EmptyExec" | "UnionExec")
             || n.name() == "RepartitionExec" && !hashed(n);
         let subquery = |n: &Arc<dyn ExecutionPlan>| displayable(n.as_ref()).one_line().to_string().contains("scalar_subquery(");
         !crate::optimize::any_exec(p, &mut |n| !read(n) || subquery(n)) && crate::optimize::any_exec(p, &mut |n| n.name() == "WholeExec") && !crate::reuse::answers_otherwise(p).unwrap_or(true)
@@ -3625,10 +3624,7 @@ pub(crate) fn worth_waiting(build: &Arc<dyn ExecutionPlan>, probe: &Arc<dyn Exec
 
 /// What `plan` is expected to put out, as DataFusion estimates it (computed down the plan: DataFusion 55's
 /// `partition_statistics` of a plan's top says nothing of its inputs).
-fn stats(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<datafusion::common::Statistics>> {
-    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
-    StatisticsContext::new().compute(plan.as_ref(), &StatisticsArgs::new()).ok()
-}
+fn stats(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<datafusion::common::Statistics>> { crate::optimize::statistics(plan) }
 
 fn rows(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> { stats(plan)?.num_rows.get_value().copied() }
 
@@ -5192,19 +5188,6 @@ mod tests {
         }
         // (an inner join collected splits as it is, and stays)
         assert!(displayable(by_key(collected(JoinType::Inner), 4).unwrap().as_ref()).indent(false).to_string().contains("mode=CollectLeft"));
-        // (a semi join's looked-up side, 8 million rows of 100 keys, shuffled by key here: grouped by its keys before it
-        // is sent, as TPC-DS q14's INTERSECT, `optimize::set_grouped`)
-        use datafusion::common::{stats::Precision, ColumnStatistics};
-        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
-        let few = ColumnStatistics { distinct_count: Precision::Inexact(100), ..Default::default() };
-        let set: Arc<dyn ExecutionPlan> = Arc::new(ShareExec::new(Arc::new(EmptyExec::new(schema.clone()).with_partitions(2)), "catalog", 8_000_000, None, Some(vec![few])).unwrap());
-        let k = |p: &Arc<dyn ExecutionPlan>| Arc::new(Column::new_with_schema("k", &p.schema()).unwrap()) as Arc<dyn datafusion::physical_plan::PhysicalExpr>;
-        let set: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(set.clone(), Partitioning::Hash(vec![k(&set)], 4)).unwrap());
-        let left = keyed("store");
-        let on = vec![(k(&left), k(&set))];
-        let semi = Arc::new(HashJoinExec::try_new(Arc::new(CoalescePartitionsExec::new(left)), set, on, None, &JoinType::LeftSemi, None, PartitionMode::CollectLeft, NullEquality::NullEqualsNothing, false).unwrap());
-        let shuffled = displayable(by_key(semi, 4).unwrap().as_ref()).indent(false).to_string();
-        assert!(shuffled.contains("mode=Partitioned") && shuffled.contains("AggregateExec: mode=Partial, gby=[k@0 as k]"), "the set grouped before it is sent:\n{shuffled}");
     }
 
     /// A table every member reads whole reports each column's distinct values and range, as one node's scan of it does.
