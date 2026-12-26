@@ -64,6 +64,10 @@ fn its(e: &anyhow::Error) -> Option<&'static str> {
     let mut bucket = None; // (a store's Generic error: the bucket's own, unless what it carries says otherwise)
     for c in links(e) {
         if let Some(io) = c.downcast_ref::<std::io::Error>() {
+            #[cfg(feature = "lake")]
+            if io.get_ref().is_some_and(|e| e.is::<object_store::Error>() || e.is::<object_store_df::Error>()) {
+                continue; // (a store's, the next link)
+            }
             return match io.kind() {
                 K::NotFound => None,
                 K::StorageFull => Some("53100"),
@@ -575,7 +579,8 @@ fn carried<'a>(c: &'a (dyn std::error::Error + 'static)) -> Option<&'a anyhow::E
     c.downcast_ref::<At>().map(|a| &a.error).or_else(|| c.downcast_ref::<Named>().map(|n| &n.error))
 }
 
-/// `e`'s chain with an `At` or a `Named` read as the error it carries, so a typed error under one is still found.
+/// `e`'s chain with an `At` or a `Named` read as the error it carries, so a typed error under one is still found, and with what an
+/// `io::Error` was made of, which its own chain leaves out (a store's error, from a writer of bytes: a COPY's).
 fn links(e: &anyhow::Error) -> Vec<&(dyn std::error::Error + 'static)> {
     let mut out = vec![];
     for c in e.chain() {
@@ -584,7 +589,10 @@ fn links(e: &anyhow::Error) -> Vec<&(dyn std::error::Error + 'static)> {
                 out.extend(links(e));
                 break;
             }
-            None => out.push(c),
+            None => {
+                out.push(c);
+                out.extend(c.downcast_ref::<std::io::Error>().and_then(std::io::Error::get_ref).map(|made_of| made_of as &(dyn std::error::Error + 'static)));
+            }
         }
     }
     out
@@ -1059,6 +1067,13 @@ mod tests {
         ] {
             let e = outside(e);
             assert_eq!((super::of(&e), super::words(&e).as_str()), (code, said));
+        }
+        // (and from a writer of bytes, whose error is the OS's with the store's inside)
+        let refused = || object_store::Error::PermissionDenied { path: "x".into(), source: "Error performing PUT http://h/b/x in 1ms - Server returned non-2xx status code: 403 Forbidden: ".into() };
+        for (of, code) in [(super::OUTSIDE, "42501"), ("bucket", "58030")] {
+            let e = std::io::Error::from(object_store_df::Error::Generic { store: of, source: Box::new(refused()) });
+            let e = anyhow::Error::from(datafusion::error::DataFusionError::IoError(e));
+            assert_eq!((super::of(&e), super::words(&e).as_str()), (code, "http://h/b/x answered 403 Forbidden"), "{of}");
         }
     }
 

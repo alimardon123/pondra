@@ -73,6 +73,7 @@ fn unlabelled(before: &str) -> &str {
         let from = up_to.rfind(": ").map_or(0, |i| i + 2);
         let label = &up_to[from..];
         let known = (label.starts_with("Generic ") || label.starts_with("Object Store")) && label.ends_with(" error")
+            || label == "IO error"
             || label.starts_with("The operation lacked "); // (the necessary privileges to complete for path …, or valid authentication credentials)
         if !known {
             break;
