@@ -3,7 +3,8 @@
 //! set: `GROUP BY id, ROLLUP (id, c)` never rolled `c` up, without a word (55.1, 12-22). Here the plain keys are written as
 //! one set of their own, `GROUPING SETS ((id)), ROLLUP (id, c)`, which means the same and has nothing added to it. And the
 //! planner reads a place, `GROUP BY 1`, only where it stands plain: inside a set each is written as the item it names; and it
-//! refuses a key of several columns, `ROLLUP ((a, b), c)`, which is written as the sets it stands for.
+//! refuses a key of several columns, `ROLLUP ((a, b), c)`, and a ROLLUP or CUBE among other sets, `GROUPING SETS (a, ROLLUP (b))`,
+//! which are written as the sets they stand for. A key in brackets is its columns, `GROUP BY (a, b)`, and `()` none, as in Postgres.
 
 use crate::text;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -11,11 +12,19 @@ use datafusion::common::{Column, Result};
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::{Aggregate, Expr as Planned, GroupingSet, LogicalPlan};
 use datafusion::sql::parser::Statement;
-use datafusion::sql::sqlparser::ast::{Expr, GroupByExpr, Select, SelectItem, Value, VisitorMut};
+use datafusion::sql::sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Select, SelectItem, Value, VisitorMut};
 use std::ops::ControlFlow;
 
 /// Whether `sql` may have such a GROUP BY.
-pub fn wanted(sql: &str) -> bool { text::has_word_ci(sql, &["rollup", "cube", "grouping"]) }
+pub fn wanted(sql: &str) -> bool { text::has_word_ci(sql, &["rollup", "cube", "grouping"]) || in_brackets(sql) }
+
+/// May `sql` have a key in brackets, `(a, b)` or `()`: those that no name stands before, but BY (`now()` is a call)?
+fn in_brackets(sql: &str) -> bool {
+    sql.match_indices('(').any(|(at, _)| {
+        let before = sql[..at].trim_end();
+        before.ends_with(',') || before.get(before.len().saturating_sub(2)..).is_some_and(|w| w.eq_ignore_ascii_case("by"))
+    }) && text::has_word_ci(sql, &["group"])
+}
 
 fn sets(e: &Expr) -> bool { matches!(e, Expr::Rollup(_) | Expr::Cube(_) | Expr::GroupingSets(_)) }
 
@@ -40,9 +49,20 @@ impl VisitorMut for Places {
 
     fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<anyhow::Error> {
         let GroupByExpr::Expressions(by, _) = &mut s.group_by else { return ControlFlow::Continue(()) };
+        let keys = by.len();
+        if by.iter().any(|e| matches!(e, Expr::Tuple(_))) {
+            *by = std::mem::take(by).into_iter().flat_map(|e| match e {
+                Expr::Tuple(of) => of,
+                e => vec![e],
+            }).collect();
+        }
+        if by.is_empty() && keys > 0 {
+            by.push(Expr::GroupingSets(vec![vec![]])); // (one group, of no rows too)
+        }
         if !by.iter().any(sets) {
             return ControlFlow::Continue(());
         }
+        by.iter_mut().for_each(flat);
         let items = &s.projection;
         let mut named: Vec<(usize, Expr)> = vec![]; // (each place read in a set, and its item)
         for e in by.iter_mut() {
@@ -82,11 +102,42 @@ fn listed(by: &mut Expr) {
     if keys.len() > 12 || keys.iter().all(|k| k.len() == 1) {
         return;
     }
+    *by = Expr::GroupingSets(stands_for(matches!(by, Expr::Cube(_)), keys));
+}
+
+/// The sets a CUBE, or else a ROLLUP, of `keys` stands for, the fullest first.
+fn stands_for(cube: bool, keys: &[Vec<Expr>]) -> Vec<Vec<Expr>> {
     let of = |keep: &dyn Fn(usize) -> bool| keys.iter().enumerate().filter(|(i, _)| keep(*i)).flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>();
-    *by = Expr::GroupingSets(match by {
-        Expr::Rollup(_) => (0..=keys.len()).rev().map(|n| of(&|i| i < n)).collect(),
-        _ => (0..1_u32 << keys.len()).rev().map(|set| of(&|i| set >> i & 1 == 1)).collect(),
-    });
+    match cube {
+        false => (0..=keys.len()).rev().map(|n| of(&|i| i < n)).collect(),
+        true => (0..1_u32 << keys.len()).rev().map(|set| of(&|i| set >> i & 1 == 1)).collect(),
+    }
+}
+
+/// GROUPING SETS with a ROLLUP or CUBE among them, which sqlparser reads as calls, with the sets it stands for in its place.
+fn flat(by: &mut Expr) {
+    let Expr::GroupingSets(all) = by else { return };
+    let keys = |set: &[Expr]| -> Option<(bool, Vec<Vec<Expr>>)> {
+        let [Expr::Function(f)] = set else { return None };
+        let cube = match f.name.to_string().to_ascii_lowercase().as_str() {
+            "cube" => true,
+            "rollup" => false,
+            _ => return None,
+        };
+        let FunctionArguments::List(l) = &f.args else { return None };
+        let keys = l.args.iter().map(|a| match a {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Tuple(key))) => Some(key.clone()),
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(key)) => Some(vec![key.clone()]),
+            _ => None,
+        }).collect::<Option<Vec<_>>>()?;
+        (keys.len() <= 12).then_some((cube, keys))
+    };
+    if all.iter().any(|set| keys(set).is_some()) {
+        *all = std::mem::take(all).into_iter().flat_map(|set| match keys(&set) {
+            Some((cube, keys)) => stands_for(cube, &keys),
+            None => vec![set],
+        }).collect();
+    }
 }
 
 /// The place a key is: `1`, `(1)`.
@@ -202,7 +253,14 @@ mod tests {
             ("SELECT a FROM t GROUP BY ROLLUP (2)", Err("GROUP BY position 2 is not in select list")),
             ("SELECT a FROM t GROUP BY 0, ROLLUP (1)", Err("GROUP BY position 0 is not in select list")),
             ("SELECT a, a AS b FROM t GROUP BY ROLLUP (1, 2)", Err("ROLLUP, CUBE or GROUPING SETS of a twice")),
+            // (a key in brackets is its columns, and may have none; sets among sets)
+            ("SELECT a, b, count(*) FROM t GROUP BY (a, b)", Ok("GROUP BY a, b")),
+            ("SELECT a, b, count(*) FROM t GROUP BY (1, b), (), ROLLUP (c)", Ok("GROUP BY a, b, ROLLUP (c)")),
+            ("SELECT a, count(*) FROM t GROUP BY a, ()", Ok("GROUP BY a")),
+            ("SELECT count(*) FROM t GROUP BY ( ), ()", Ok("GROUP BY GROUPING SETS (())")),
+            ("SELECT a, b, count(*) FROM t GROUP BY GROUPING SETS (a, ROLLUP (1, b), CUBE ((a, 2)))", Ok("GROUP BY GROUPING SETS ((a), (a, b), (a), (), (a, b), ())")),
         ] {
+            assert!(super::wanted(sql) || !sql.contains("BY ("), "{sql}");
             let mut stmt = DFParser::parse_sql(sql).unwrap().pop_front().unwrap();
             let made = super::by_items(&mut stmt).map(|()| stmt.to_string());
             match want {

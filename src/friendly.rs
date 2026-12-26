@@ -1400,7 +1400,7 @@ fn using_sample(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Par
 
 /// Forms other bases spell their own way, read as the spelling generic reads (a statement hook, `friendly.spelled`: `respelled`):
 /// - DuckDB's `LIMIT 25%` (and `LIMIT 25 PERCENT`), a share of the rows, as `LIMIT pondra_limit_percent(25)`, which
-///   `limit_percent_of` makes the query's share. A `%` with an operand after it (`LIMIT 25 % 7`, `% -3`, `% $1`) is a
+///   `kept_share` makes the query's share. A `%` with an operand after it (`LIMIT 25 % 7`, `% -3`, `% $1`) is a
 ///   remainder, which generic reads.
 /// - DuckDB's `TABLESAMPLE 10%` (a `BERNOULLI`, `SYSTEM` or `RESERVOIR` before the count, a parenthesis around it) as
 ///   `TABLESAMPLE 10 PERCENT`, which the tree takes as a sample.
@@ -1956,7 +1956,7 @@ impl VisitorMut for Friendly {
         if self.asks.collecting() {
             return ControlFlow::Continue(());
         }
-        or_break(top(q).and_then(|_| fetch(q)).and_then(|_| order_by_all(q, n)).and_then(|_| order_positions(q)).and_then(|_| limit_percent_of(q)))
+        or_break(top(q).and_then(|_| fetch(q)).and_then(|_| order_by_all(q, n)).and_then(|_| order_positions(q)).and_then(|_| kept_share(q)))
     }
 
     fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<anyhow::Error> {
@@ -3310,34 +3310,26 @@ async fn default_values<H: crate::front::Host + ?Sized>(host: &H, s: &mut Statem
     Ok(true)
 }
 
-/// SQL Server's `SELECT TOP n …` (or `TOP (n)`) as `LIMIT n`, where the query is that select. A TOP in a UNION's branch
-/// is left to DataFusion's refusal.
-fn top(q: &mut Query) -> Result<()> {
+/// SQL Server's `SELECT TOP n [PERCENT] [WITH TIES] …` (or `TOP (n)`) as the standard's `FETCH FIRST n [PERCENT] ROWS ONLY | WITH
+/// TIES`, where the query is that select: whoever wraps the select next leaves the rows to keep to the query. A TOP in a UNION's
+/// branch is left to DataFusion's refusal.
+pub(crate) fn top(q: &mut Query) -> Result<()> {
     let SetExpr::Select(s) = &mut *q.body else { return Ok(()) };
     let Some(t) = s.top.take() else { return Ok(()) };
-    if t.with_ties || t.percent {
-        return Err(crate::codes::coded("0A000", format!("SELECT TOP … {}: not taken; LIMIT n", if t.percent { "PERCENT" } else { "WITH TIES" })));
-    }
+    ensure!(q.fetch.is_none() && !matches!(&q.limit_clause, Some(LimitClause::LimitOffset { limit: Some(_), .. } | LimitClause::OffsetCommaLimit { .. })), crate::codes::coded("42601", "SELECT TOP and LIMIT together: write one of them (LIMIT n)"));
     let n = match t.quantity {
         Some(TopQuantity::Expr(e)) => e,
         Some(TopQuantity::Constant(c)) => number(c),
         None => return Err(crate::codes::coded("42601", "SELECT TOP without a number: LIMIT n")),
     };
-    match &mut q.limit_clause {
-        None => q.limit_clause = Some(LimitClause::LimitOffset { limit: Some(n), offset: None, limit_by: vec![] }),
-        Some(LimitClause::LimitOffset { limit: l @ None, .. }) => *l = Some(n),
-        _ => return Err(crate::codes::coded("42601", "SELECT TOP and LIMIT together: write one of them (LIMIT n)")),
-    }
+    q.fetch = Some(Fetch { with_ties: t.with_ties, percent: t.percent, quantity: Some(n) });
     Ok(())
 }
 
-/// `FETCH FIRST n ROWS ONLY` as `LIMIT n`.
+/// `FETCH FIRST n ROWS ONLY` as `LIMIT n`; the others are `kept_share`'s.
 fn fetch(q: &mut Query) -> Result<()> {
-    let Some(f) = q.fetch.take() else { return Ok(()) };
-    if f.with_ties || f.percent {
-        return Err(crate::codes::coded("0A000", format!("FETCH FIRST … {}: not taken; write LIMIT n", if f.percent { "PERCENT" } else { "WITH TIES" })));
-    }
-    let n = f.quantity.unwrap_or_else(|| expr("1").expect("a literal"));
+    let Some(f) = q.fetch.take_if(|f| !f.with_ties && !f.percent) else { return Ok(()) };
+    let n = f.quantity.unwrap_or_else(|| number(1));
     match &mut q.limit_clause {
         None => q.limit_clause = Some(LimitClause::LimitOffset { limit: Some(n), offset: None, limit_by: vec![] }),
         Some(LimitClause::LimitOffset { limit: l @ None, .. }) => *l = Some(n),
@@ -3382,50 +3374,92 @@ fn order_by_all(q: &mut Query, n: Option<usize>) -> Result<()> {
     Ok(())
 }
 
-/// Is a query's LIMIT a share of its rows (`limit_percent_of`)?
-pub(crate) fn limits_percent(q: &Query) -> bool {
-    matches!(&q.limit_clause, Some(LimitClause::LimitOffset { limit: Some(Expr::Function(f)), .. }) if function_name(f) == "pondra_limit_percent")
+/// How many of its rows a query keeps, past its OFFSET, where a LIMIT can't say it: a share of them, or as many and those that
+/// tie with the last.
+pub(crate) struct Share {
+    n: Expr,
+    /// Of a hundred: what makes the share a whole number.
+    percent: Option<&'static str>,
+    ties: bool,
 }
 
-/// DuckDB's `LIMIT 25%` (`LIMIT pondra_limit_percent(25)` from the hook `respelled`), a share from 0% to 100% (22003 past it,
-/// as DuckDB): of the query's n rows, in its order and
-/// past its OFFSET k, the first `floor(n * 25 / 100)`. The query is numbered by its ORDER BY's keys, read as its answer's
-/// columns (`ORDER BY 2` the second's name; one the answer doesn't have is selected beside it and left out at the end,
-/// `sort_names::keys`), and counted, beside its own rows:
+/// `q`'s, where it says one: DuckDB's `LIMIT 25%` (`LIMIT pondra_limit_percent(25)` from the hook `respelled`), whose share is cut
+/// to a whole number, or `FETCH FIRST n [PERCENT] ROWS ONLY | WITH TIES` (the standard's; SQL Server's TOP by `top`), whose share
+/// goes up to one.
+pub(crate) fn share_of(q: &Query) -> Option<Share> {
+    if let Some(LimitClause::LimitOffset { limit: Some(Expr::Function(f)), .. }) = &q.limit_clause {
+        if let ("pondra_limit_percent", [n]) = (function_name(f).as_str(), args(f).as_slice()) {
+            return Some(Share { n: (*n).clone(), percent: Some("floor"), ties: false });
+        }
+    }
+    let f = q.fetch.as_ref().filter(|f| f.with_ties || f.percent)?;
+    Some(Share { n: f.quantity.clone().unwrap_or_else(|| number(1)), percent: f.percent.then_some("ceil"), ties: f.with_ties })
+}
+
+/// A query that keeps a share of its rows, or those that tie with its last too (`share_of`). A share is from 0% to 100% (22003 past
+/// it, as DuckDB): of the query's n rows, in its order and past its OFFSET k, the first `floor(n * 25 / 100)`. The query is numbered
+/// by its ORDER BY's keys, read as its answer's columns (`ORDER BY 2` the second's name; one the answer doesn't have is selected
+/// beside it and left out at the end, `sort_names::keys`), and counted, beside its own rows:
 /// `SELECT * EXCLUDE (__pondra_n, __pondra_c) FROM (SELECT *, row_number() OVER (ORDER BY keys) AS __pondra_n, count(*)
 /// OVER () AS __pondra_c FROM (query) …) … WHERE __pondra_n > k AND __pondra_n <= k + floor(__pondra_c * 25 / 100.0)`.
-fn limit_percent_of(q: &mut Query) -> Result<()> {
-    if !limits_percent(q) {
-        return Ok(());
-    }
-    let Some(LimitClause::LimitOffset { limit: Some(Expr::Function(f)), offset, .. }) = &q.limit_clause else { return Ok(()) };
-    let given = args(f);
-    let [share] = given.as_slice() else { bail!("pondra_limit_percent takes the share") };
-    let (share, k) = (share.to_string(), offset.as_ref().map_or_else(|| "0".to_string(), |o| o.value.to_string()));
-    // (a NULL share is no rows, as the share's sum makes it)
-    ensure!(share.eq_ignore_ascii_case("null") || share.parse::<f64>().is_ok_and(|p| (0.0..=100.0).contains(&p)), crate::codes::coded("22003", format!("LIMIT {share}%: a share of the rows is from 0% to 100%")));
+/// WITH TIES the last one kept is told by `rank()` over the same keys, one number for all rows that tie.
+fn kept_share(q: &mut Query) -> Result<()> {
+    let Some(Share { n, percent, ties }) = share_of(q) else { return Ok(()) };
+    // (while the query says its share: `keys` then gives an item with no name one)
     let mut hidden = None;
     if let Some((kind, more)) = crate::sort_names::keys(q, None, false) {
         q.order_by = Some(OrderBy { kind, interpolate: None });
         hidden = if more.is_empty() { None } else { crate::sort_names::hide(q, more) };
     }
+    let limit = match q.limit_clause.take() {
+        Some(LimitClause::LimitOffset { limit, offset, .. }) => {
+            ensure!(limit.is_none() || q.fetch.is_none(), crate::codes::coded("42601", "FETCH FIRST and LIMIT together: write one of them (LIMIT n, or FETCH FIRST n ROWS ONLY)"));
+            offset.map(|o| o.value)
+        }
+        _ => None,
+    };
+    let (said, k) = (n.to_string(), limit.map(|k| if matches!(k, Expr::Value(_)) { k.to_string() } else { format!("coalesce({k}, 0)") }));
+    if percent.is_some() {
+        // (a NULL share is no rows, as the share's sum makes it)
+        ensure!(said.eq_ignore_ascii_case("null") || said.parse::<f64>().is_ok_and(|p| (0.0..=100.0).contains(&p)), crate::codes::coded("22003", format!("LIMIT {said}%: a share of the rows is from 0% to 100%")));
+    } else {
+        ensure!(!said.starts_with('-'), crate::codes::coded("2201W", "LIMIT must not be negative"));
+        ensure!(!said.eq_ignore_ascii_case("null"), crate::codes::coded("2201W", "row count cannot be null in FETCH FIRST ... WITH TIES clause"));
+    }
+    ensure!(!ties || q.order_by.is_some(), crate::codes::coded("42601", "WITH TIES cannot be specified without ORDER BY clause"));
+    let form = if percent.is_some() { "LIMIT …%" } else { "WITH TIES" };
     let keys = match q.order_by.take() {
         Some(OrderBy { kind: OrderByKind::Expressions(es), .. }) => es,
-        Some(_) => bail!(crate::codes::coded("0A000", "LIMIT …%: ORDER BY ALL over * names no column here; order by the columns' names")),
+        Some(_) => bail!(crate::codes::coded("0A000", format!("{form}: ORDER BY ALL over * names no column here; order by the columns' names"))),
         None => vec![],
     };
     let keys = keys.into_iter().map(|mut o| {
         o.expr = match o.expr {
             Expr::Value(ValueWithSpan { value: Value::Number(i, _), .. }) => match i.parse().ok().and_then(|i| output_name(&q.body, i)) {
                 Some(name) => Expr::Identifier(name),
-                None => bail!(crate::codes::coded("0A000", format!("LIMIT …% ordered by column {i}: it has no name here; order by its name, or give it one (AS …)"))),
+                None => bail!(crate::codes::coded("0A000", format!("{form} ordered by column {i}: it has no name here; order by its name, or give it one (AS …)"))),
             },
             Expr::CompoundIdentifier(mut names) => Expr::Identifier(names.pop().expect("a name")),
             e => e,
         };
         Ok(o)
     }).collect::<Result<Vec<_>>>()?;
-    let template = format!("SELECT * EXCLUDE (__pondra_n, __pondra_c) FROM (SELECT *, row_number() OVER () AS __pondra_n, count(*) OVER () AS __pondra_c FROM (SELECT 1) AS __pondra_q) AS __pondra_r WHERE __pondra_n > {k} AND __pondra_n <= {k} + floor(__pondra_c * {share} / 100.0) ORDER BY __pondra_n");
+    // (only what is asked for is worked out: `rank() <= n` alone is a first rows' step)
+    let numbers = [
+        (k.is_some() || !ties).then_some("row_number() OVER () AS __pondra_n"),
+        ties.then_some("rank() OVER () AS __pondra_t"),
+        percent.map(|_| "count(*) OVER () AS __pondra_c"),
+    ];
+    let numbers: Vec<&str> = numbers.into_iter().flatten().collect();
+    let names: Vec<&str> = numbers.iter().filter_map(|n| n.rsplit(' ').next()).collect();
+    let most = percent.map_or_else(|| said.clone(), |whole| format!("{whole}(__pondra_c * {said} / 100.0)"));
+    let (first, last) = (names[0], if ties { "__pondra_t" } else { "__pondra_n" });
+    let kept = match k {
+        None => format!("{last} <= {most}"),
+        // (none kept: nor those that tie with the last one passed over)
+        Some(k) => format!("__pondra_n > {k} AND {last} <= {k} + {most}{}", if ties { format!(" AND {most} > 0") } else { String::new() }),
+    };
+    let template = format!("SELECT * EXCLUDE ({}) FROM (SELECT *, {} FROM (SELECT 1) AS __pondra_q) AS __pondra_r WHERE {kept} ORDER BY {first}", names.join(", "), numbers.join(", "));
     let Statement::Query(mut w) = crate::parsed::once(&template)?.remove(0) else { unreachable!("a query") };
     let SetExpr::Select(outer) = &mut *w.body else { unreachable!("a select") };
     if let (SelectItem::Wildcard(WildcardAdditionalOptions { opt_exclude: Some(ExcludeSelectItem::Multiple(own)), .. }), Some(ExcludeSelectItem::Multiple(more))) = (&mut outer.projection[0], hidden) {
@@ -3433,12 +3467,17 @@ fn limit_percent_of(q: &mut Query) -> Result<()> {
     }
     let TableFactor::Derived { subquery: numbered, .. } = &mut outer.from[0].relation else { unreachable!("a derived table") };
     let SetExpr::Select(inner) = &mut *numbered.body else { unreachable!("a select") };
-    if let SelectItem::ExprWithAlias { expr: Expr::Function(Function { over: Some(WindowType::WindowSpec(spec)), .. }), .. } = &mut inner.projection[1] {
-        spec.order_by = keys;
+    for item in &mut inner.projection {
+        // (each number goes by the query's keys, but the rows' count)
+        if let SelectItem::ExprWithAlias { expr: Expr::Function(Function { over: Some(WindowType::WindowSpec(spec)), .. }), alias } = item {
+            if alias.value != "__pondra_c" {
+                spec.order_by = keys.clone();
+            }
+        }
     }
     let TableFactor::Derived { subquery: rows, .. } = &mut inner.from[0].relation else { unreachable!("a derived table") };
     std::mem::swap(&mut rows.body, &mut q.body);
-    (q.body, q.order_by, q.limit_clause) = (w.body, w.order_by, None);
+    (q.body, q.order_by, q.limit_clause, q.fetch) = (w.body, w.order_by, None, None);
     Ok(())
 }
 
@@ -5981,7 +6020,7 @@ mod tests {
         }
         let shared = |sql: &str| -> Result<String> {
             let mut q = query(sql)?;
-            limit_percent_of(&mut q)?;
+            kept_share(&mut q)?;
             Ok(q.to_string())
         };
         let s = shared("SELECT id, t.name AS n FROM t ORDER BY 2 DESC, t.id LIMIT pondra_limit_percent(25) OFFSET 2").unwrap();
@@ -5990,7 +6029,9 @@ mod tests {
         }
         let s = shared("WITH w AS (SELECT 1 AS id) SELECT id FROM w UNION ALL SELECT 2 LIMIT pondra_limit_percent(50)").unwrap();
         assert!(s.starts_with("WITH w AS (SELECT 1 AS id) SELECT * EXCLUDE") && s.contains("row_number() OVER () AS __pondra_n") && s.contains("FROM (SELECT id FROM w UNION ALL SELECT 2) AS __pondra_q"), "{s}");
-        assert_eq!(crate::codes::of(&shared("SELECT id + 1 FROM t ORDER BY 1 LIMIT pondra_limit_percent(10)").unwrap_err()), "0A000");
+        // (an item with no name is ordered by as a copy of it, but in a DISTINCT, whose rows a copy might change)
+        assert!(shared("SELECT id + 1 FROM t ORDER BY 1 LIMIT pondra_limit_percent(10)").unwrap().contains("FROM (SELECT id + 1, id + 1 AS __pondra_order_0 FROM t)"));
+        assert_eq!(crate::codes::of(&shared("SELECT DISTINCT id + 1 FROM t ORDER BY 1 LIMIT pondra_limit_percent(10)").unwrap_err()), "0A000");
         // (a share from 0% to 100%, a number: the call's share is written into the query)
         for past in ["SELECT id FROM t LIMIT pondra_limit_percent(150)", "SELECT id FROM t LIMIT pondra_limit_percent(-1)", "SELECT id FROM t LIMIT pondra_limit_percent((SELECT 1))"] {
             assert_eq!(crate::codes::of(&shared(past).unwrap_err()), "22003", "{past}");
@@ -5998,6 +6039,31 @@ mod tests {
         assert_eq!(shared("SELECT id FROM t LIMIT 3").unwrap(), "SELECT id FROM t LIMIT 3");
         // (a NULL share is no rows, as it was before the check)
         assert!(shared("SELECT id FROM t LIMIT pondra_limit_percent(NULL)").unwrap().contains("FLOOR(__pondra_c * NULL / 100.0)"));
+    }
+
+    /// Those that tie with the last row kept have its rank, so one number tells them; `TOP` is a `FETCH`.
+    #[test]
+    fn with_ties_keeps_what_ties_with_the_last() {
+        let kept = |sql: &str| -> Result<String> {
+            let mut q = query(sql)?;
+            top(&mut q).and_then(|_| fetch(&mut q)).and_then(|_| kept_share(&mut q))?;
+            Ok(q.to_string())
+        };
+        for (sql, want) in [
+            ("SELECT id FROM t ORDER BY v DESC FETCH FIRST 2 ROWS WITH TIES", "SELECT * EXCLUDE (__pondra_t, __pondra_order_0) FROM (SELECT *, rank() OVER (ORDER BY __pondra_order_0 DESC) AS __pondra_t FROM (SELECT id, v AS __pondra_order_0 FROM t) AS __pondra_q) AS __pondra_r WHERE __pondra_t <= 2 ORDER BY __pondra_t"),
+            ("SELECT TOP 2 WITH TIES id FROM t ORDER BY id", "SELECT * EXCLUDE (__pondra_t) FROM (SELECT *, rank() OVER (ORDER BY id) AS __pondra_t FROM (SELECT id FROM t) AS __pondra_q) AS __pondra_r WHERE __pondra_t <= 2 ORDER BY __pondra_t"),
+            ("SELECT id FROM t ORDER BY id OFFSET 1 ROW FETCH NEXT ROW WITH TIES", "SELECT * EXCLUDE (__pondra_n, __pondra_t) FROM (SELECT *, row_number() OVER (ORDER BY id) AS __pondra_n, rank() OVER (ORDER BY id) AS __pondra_t FROM (SELECT id FROM t) AS __pondra_q) AS __pondra_r WHERE __pondra_n > 1 AND __pondra_t <= 1 + 1 AND 1 > 0 ORDER BY __pondra_n"),
+            ("SELECT TOP 10 PERCENT id FROM t", "SELECT * EXCLUDE (__pondra_n, __pondra_c) FROM (SELECT *, row_number() OVER () AS __pondra_n, count(*) OVER () AS __pondra_c FROM (SELECT id FROM t) AS __pondra_q) AS __pondra_r WHERE __pondra_n <= CEIL(__pondra_c * 10 / 100.0) ORDER BY __pondra_n"),
+        ] {
+            assert_eq!(kept(sql).unwrap(), want, "{sql}");
+        }
+        for (sql, code) in [
+            ("SELECT id FROM t FETCH FIRST 2 ROWS WITH TIES", "42601"), ("SELECT id FROM t ORDER BY id LIMIT 3 FETCH FIRST 2 ROWS WITH TIES", "42601"),
+            ("SELECT TOP 2 WITH TIES id FROM t ORDER BY id LIMIT 3", "42601"),
+            ("SELECT id FROM t ORDER BY id FETCH FIRST NULL ROWS WITH TIES", "2201W"), ("SELECT TOP 101 PERCENT id FROM t", "22003"),
+        ] {
+            assert_eq!(crate::codes::of(&kept(sql).unwrap_err()), code, "{sql}");
+        }
     }
 
     /// What generic reads in a select with another meaning, as the rewrite's visitor takes it: DuckDB's POSITIONAL JOIN
@@ -6339,11 +6405,11 @@ mod tests {
         assert_eq!(call("CAST(x AS NUMBER)").unwrap(), "CAST(x AS DECIMAL(38,0))");
         assert_eq!(call("CAST(x AS FLOAT64)").unwrap(), "CAST(x AS DOUBLE)");
         let mut q = query("SELECT TOP 3 id FROM t ORDER BY id DESC").unwrap();
-        top(&mut q).unwrap();
+        top(&mut q).and_then(|_| fetch(&mut q)).unwrap();
         assert_eq!(q.to_string(), "SELECT id FROM t ORDER BY id DESC LIMIT 3");
         let mut q = query("SELECT TOP (2) PERCENT id FROM t").unwrap();
-        let e = top(&mut q).unwrap_err();
-        assert!(e.to_string().contains("PERCENT: not taken; LIMIT n") && crate::codes::of(&e) == "0A000", "{e:#}"); // (11-01 audit L1: coded, not XX000)
+        top(&mut q).unwrap();
+        assert_eq!(q.to_string(), "SELECT id FROM t FETCH FIRST 2 PERCENT ROWS ONLY");
         let mut q = query("SELECT TOP 2 id FROM t LIMIT 3").unwrap();
         assert_eq!(crate::codes::of(&top(&mut q).unwrap_err()), "42601");
         assert!(wanted("SELECT TOP 3 id FROM t") && wanted("SELECT CAST(x AS INT64)") && wanted("SELECT CAST(x AS FLOAT(53))") && wanted("SELECT x::float ( 53 )") && !wanted("SELECT x::float") && wanted("SELECT GROUP_CONCAT(s) FROM t") && !wanted("SELECT topping FROM t"));

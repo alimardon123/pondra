@@ -38590,7 +38590,7 @@ def friendly():
     checks["TRY_CONVERT(INT, a column): refused by name, TRY_CAST named (SQL Server and MySQL put CONVERT's type on either side), 0A000"] = hd2 == "0A000" and "TRY_CAST(x AS type)" in body2
     checks["MySQL's TIMESTAMPDIFF: refused by name (whole units in MySQL, boundaries in Snowflake), date_diff named, 42883"] = st == 404 and hd == "42883" and "date_diff('hour', ts, ts)" in body
     # (11-01 audit L1, M6, M7: each refusal with its SQLSTATE, never XX000)
-    coded = {"SELECT TOP 10 PERCENT id FROM t": "0A000", "SELECT id FROM t FETCH FIRST 10 PERCENT ROWS ONLY": "0A000", "SELECT TOP 2 id FROM t LIMIT 3": "42601",
+    coded = {"SELECT TOP 101 PERCENT id FROM t": "22003", "SELECT id FROM t FETCH FIRST 2 ROWS WITH TIES": "42601", "SELECT TOP 2 id FROM t LIMIT 3": "42601",
              "SELECT string_agg(g, ',' ORDER BY id) WITHIN GROUP (ORDER BY id) AS s FROM t": "42601", "SELECT DATEDIFF(week, ts, ts) AS w FROM t": "22023",
              "SELECT strftime(ts, '%F') AS f FROM t": "22023", "UPSERT INTO t VALUES (1)": "0A000", "SELECT DATE_FORMAT(ts, '%Y %u') AS f FROM t": "22023",
              # (other databases' statements for what Pondra writes otherwise: `dialect_stmts.rs`)
@@ -38604,7 +38604,7 @@ def friendly():
         r = c.getresponse()
         r.read()
         got_codes[q_] = (r.status, r.getheader("x-pondra-sqlstate"))
-    checks["refused with their codes: TOP … PERCENT and FETCH … PERCENT 0A000, TOP with LIMIT and two ORDER BYs of WITHIN GROUP 42601, DATEDIFF(week, …) and a code DuckDB hasn't (%F) 22023"] = \
+    checks["refused with their codes: a share past 100% 22003, WITH TIES without ORDER BY, TOP with LIMIT and two ORDER BYs of WITHIN GROUP 42601, DATEDIFF(week, …) and a code DuckDB hasn't (%F) 22023"] = \
         all(st_ != 200 and hd_ == coded[q_] for q_, (st_, hd_) in got_codes.items())
     if not checks[list(checks)[-1]]:
         failed["coded refusals"] = got_codes
@@ -38704,8 +38704,7 @@ def friendly():
     share = [count("SELECT count(*) AS n FROM t USING SAMPLE 10%"), count("SELECT count(*) AS n FROM (SELECT * FROM t TABLESAMPLE SYSTEM (10)) s"),
              count("SELECT count(*) AS n FROM (SELECT * FROM t TABLESAMPLE (5 ROWS)) s")]
     checks["USING SAMPLE n ROWS / n%, TABLESAMPLE (n) / (n ROWS): samples of those sizes (TABLESAMPLE was ignored)"] = len(ids) == 7 and ids <= set(range(2000)) and 100 < share[0] < 320 and 100 < share[1] < 320 and share[2] == 5
-    refused = [_raises_text(lambda q=q: sql(A.port, q)) for q in ("SELECT id FROM t FETCH FIRST 10 PERCENT ROWS ONLY", "SELECT max_by(id, x) OVER (ORDER BY id) FROM t")]
-    checks["refused by name: FETCH … PERCENT, max_by(…) OVER (ORDER BY …)"] = "PERCENT" in refused[0] and "first_value" in refused[1]
+    checks["refused by name: max_by(…) OVER (ORDER BY …)"] = "first_value" in _raises_text(lambda: sql(A.port, "SELECT max_by(id, x) OVER (ORDER BY id) FROM t"))
     # json_extract with a column as its path: g names the key ('a' reads an object, 'b' and 'c' find none), JSON compared as parsed
     jp = "SELECT id, json_extract(j, g) AS v FROM t ORDER BY id LIMIT 20"
     (jcn, jgot), (jdn, jwant) = ours(jp), theirs(jp)
