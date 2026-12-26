@@ -186,6 +186,7 @@ ext engine
 ext_names engine
 file_shape engine
 file_numbers engine
+file_refusals engine
 json_lines engine
 extension engine
 built_in_already engine

@@ -22,6 +22,12 @@ float each went through one that takes every form of them. Nearly every value of
 5. **It is a change to the crate**, beside our others (ADR-099): DataFusion's CSV source calls that reader, and what is around the two short ways (the texts
    that are NULL, headers, short records, each type's builder, a refusal's words) stays as published.
 
+6. **A text file on this machine is cut into pieces of 2 MB at least, not 16** (`morsels`), as many as sixteen for four cores. With the reader twice
+   as quick, a load ran its last quarter on one or two cores: 116 MB were seven pieces, and a core that ended its second had no third to take. A
+   bucket's stay 16 MB, as each is a request, and so do Parquet's.
+7. **The last streams of a write are encoded on several cores** (`tier::write_until`, `running`): once fewer of them still run than there are cores, as
+   a write of fewer streams than cores was from its start. A query whose rows all come out of two of its four parts has only those two to write.
+
 ## What it gives
 
 One program (4 cores, no server, the reader as published against this one behind a switch, both orders), best of five, in ms
@@ -37,6 +43,15 @@ One program (4 cores, no server, the reader as published against this one behind
 | Two times: the most of each column | 152 (399) | 88 (220) | 265 |
 | Two times: into a table | 216 (613) | 156 (434) | 153 |
 
+Then points 6 and 7, of the same program with and without them (another hour of the same machine):
+
+| | Without | With |
+|---|---|---|
+| The first file into a table | 336 (950) | 287 (900) |
+| An aggregate of each column | 114 (319) | 90 (313) |
+| The second file into a table | 157 (436) | 138 (434) |
+| A table AS a window over two groups of the first | 380 | 290 |
+
 The reader alone, on one core: the first file's typed records 440 → 250 ms, the second's 365 → 185, long texts 93 → 52, every
 field quoted 130 → 95, a doubled quote in each record 64 → 52.
 
@@ -48,5 +63,6 @@ field quoted 130 → 95, a doubled quote in each record 64 → 52.
 
 ## Not covered
 
-A decimal column is read from its text by `file_numbers`, exactly, and a JSON file by Arrow's JSON reader: neither has changed. A load's rows are packed as
+A decimal column is read from its text by `file_numbers`, exactly, and a JSON file by Arrow's JSON reader, which is as it was but for one mend: it cut
+a number that isn't whole where whole numbers are read (`7.5` was 7), and refuses it now. A load's rows are packed as
 Parquet, which is most of its CPU now.

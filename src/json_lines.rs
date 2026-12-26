@@ -266,7 +266,7 @@ struct Lines {
     done: bool,
 }
 
-/// A refused text, as a read refuses it: its words, with the code `file_numbers::late_key` gives its own refusals.
+/// A refused text, as a read refuses it: its words, with the code `file_refusals::late_key` gives its own.
 fn refused(words: String) -> DataFusionError { DataFusionError::External(Box::new(crate::codes::Violation(words, "22P02"))) }
 
 #[cfg(test)]

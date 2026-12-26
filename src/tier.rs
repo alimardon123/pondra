@@ -1596,7 +1596,7 @@ async fn latest_files(from: &Lake, to: &Lake, table: &str, meta: &TableMeta, upt
     if meta.cluster.is_empty() && meta.partition.is_none() {
         let now = to.cat.get::<TableMeta>(&table_key(table)).await?;
         let rows = df.execute_stream().await?.boxed();
-        let files = write_until(to, table, now.as_ref(), rows, (usize::MAX, usize::MAX), keys, &Default::default(), false).await?;
+        let files = write_until(to, table, now.as_ref(), rows, (usize::MAX, usize::MAX), keys, &Default::default(), None).await?;
         return Ok(files.into_iter().map(|f| DataFile { ord, whole, spec: meta.spec, ..f }).collect());
     }
     let rows = in_order(meta, df.collect().await?).await?;
@@ -1682,7 +1682,7 @@ fn as_they_lie(meta: &TableMeta) -> bool { meta.key.is_empty() && meta.cluster.i
 async fn logged_file(from: &Lake, to: &Lake, table: &str, meta: &TableMeta, after: u64, upto: u64) -> Result<Vec<DataFile>> {
     let rows = crate::query::tail_stream(from, table, after, upto).await?;
     let now = to.cat.get::<TableMeta>(&table_key(table)).await?;
-    let files = write_until(to, table, now.as_ref(), rows, (usize::MAX, usize::MAX), &[], &Default::default(), false).await?;
+    let files = write_until(to, table, now.as_ref(), rows, (usize::MAX, usize::MAX), &[], &Default::default(), None).await?;
     Ok(files.into_iter().map(|f| DataFile { ord: upto, spec: meta.spec, ..f }).collect())
 }
 
@@ -2517,8 +2517,8 @@ impl Encoding {
         Ok(Encoding { w: format.writer(ids.clone(), keys)?, format, ids, rows: 0, sys: schema.index_of(crate::text::ROW_ID).is_ok(), noted: Noted { seen, sketches, hot }, sending: None, apart: false })
     }
 
-    /// `rows` written in order, on the memory of the node's own work (`own_work`). With `apart` (a stream of fewer streams
-    /// than cores) and `APART` bytes or more, their columns are encoded beside helper threads, where there are any.
+    /// `rows` written in order, on the memory of the node's own work (`own_work`). With `apart` (fewer streams still run
+    /// than there are cores) and `APART` bytes or more, their columns are encoded beside helper threads, where there are any.
     fn write(&mut self, rows: &[RecordBatch], apart: bool) -> Result<()> {
         let size: usize = rows.iter().map(crate::answer::size).sum();
         let apart = wants_helpers(apart, size);
@@ -2668,27 +2668,29 @@ fn field_ids(meta: Option<&TableMeta>, schema: &datafusion::arrow::datatypes::Sc
 /// partition's (invariant 26).
 pub async fn write_stream(lake: &Lake, table: &str, stream: SendableRecordBatchStream, max_rows: usize, keys: &[String], partition: Option<&str>) -> Result<Vec<DataFile>> {
     let meta = lake.cat.get::<TableMeta>(&table_key(table)).await?;
-    write_rows(lake, table, meta.as_ref(), stream, max_rows, keys, partition, &Default::default(), false).await
+    write_rows(lake, table, meta.as_ref(), stream, max_rows, keys, partition, &Default::default(), None).await
 }
 
 /// `write_stream` of a table as `meta` has it, ended as `write_until` is.
 #[allow(clippy::too_many_arguments)]
 async fn write_rows(
     lake: &Lake, table: &str, meta: Option<&TableMeta>, rows: SendableRecordBatchStream, max_rows: usize, keys: &[String], partition: Option<&str>,
-    stop: &std::sync::atomic::AtomicBool, apart: bool,
+    stop: &std::sync::atomic::AtomicBool, running: Option<&AtomicUsize>,
 ) -> Result<Vec<DataFile>> {
     match partition {
         Some(spec) => write_parts_of(lake, table, meta, rows, max_rows.min(1_000_000), keys, spec, stop).await,
-        None => write_until(lake, table, meta, rows, (max_rows, FILE_BYTES), keys, stop, apart).await,
+        None => write_until(lake, table, meta, rows, (max_rows, FILE_BYTES), keys, stop, running).await,
     }
 }
 
 /// The rows as files, each cut at so many rows or encoded bytes (`cut`), ended (`Stopped`) at the next batch once `stop` is
 /// set: with no put under way, so every file it put is in its `Putting` and goes with it (a put dropped half way may still
-/// land: a store's blocking write runs to its end). With `apart`, a file's batches are asked for a handful at a time (`handful`).
+/// land: a store's blocking write runs to its end). `running`: the write's streams that aren't at their end yet, this one among
+/// them. While they are fewer than the cores, a file's batches are asked for a handful at a time (`handful`) and encoded apart.
+/// None: on one core, whatever else runs (a fold's or a merge's, beside the node's queries).
 async fn write_until(
     lake: &Lake, table: &str, meta: Option<&TableMeta>, stream: BoxStream<'_, datafusion::error::Result<RecordBatch>>, cut: (usize, usize), keys: &[String],
-    stop: &std::sync::atomic::AtomicBool, apart: bool,
+    stop: &std::sync::atomic::AtomicBool, running: Option<&AtomicUsize>,
 ) -> Result<Vec<DataFile>> {
     let (files, mut open) = (Putting::new(lake), None::<Encoding>);
     let mut stream = stream.fuse();
@@ -2699,6 +2701,7 @@ async fn write_until(
     // query and its encoding one after the other on one core. The same batches go to the same files, in the same order.)
     let mut writing = None;
     loop {
+        let apart = running.is_some_and(|n| n.load(Relaxed) < crate::env::cores());
         let most = if apart && asked { HANDFUL } else { 0 };
         let left = if in_file >= cut.0 { cut.0 } else { cut.0 - in_file };
         asked = true;
@@ -2786,7 +2789,7 @@ pub async fn write_streams_as(lake: &Lake, table: &str, meta: Option<&TableMeta>
     let (put, stop) = (Putting::new(lake), std::sync::atomic::AtomicBool::new(false));
     let (files, stop) = (&put, &stop);
     let mut streams: Vec<_> = streams.into_iter().collect();
-    let apart = streams.len() < crate::env::cores();
+    let running = &AtomicUsize::new(streams.len()); // (the streams not at their end yet)
     // (a partitioned table's are put in order part by part: `write_parts_of`)
     if let Some(meta) = meta.filter(|m| !m.cluster.is_empty() && partition.is_none()) {
         let (pool, writers) = (lake.session().runtime_env().memory_pool.clone(), streams.len());
@@ -2794,7 +2797,8 @@ pub async fn write_streams_as(lake: &Lake, table: &str, meta: Option<&TableMeta>
     }
     let writes = streams.into_iter().map(move |rows| {
         async move {
-            let wrote = write_rows(lake, table, meta, rows, max_rows, keys, partition, stop, apart).await;
+            let wrote = write_rows(lake, table, meta, rows, max_rows, keys, partition, stop, Some(running)).await;
+            running.fetch_sub(1, Relaxed);
             match wrote {
                 Ok(wrote) => Ok(files.add(wrote)),
                 Err(e) => {
@@ -3881,7 +3885,7 @@ mod tests {
         Ok(())
     }
 
-    /// A stream written apart (`write_until` with `apart`) gives the files it gives written a batch at a time: the same entries
+    /// A stream written apart (`write_until`, the only one `running`) gives the files it gives written a batch at a time: the same entries
     /// (rows, bytes, stats, bounds, nulls, sizes, sketch), and the same files where its cut is 100,000 rows.
     #[tokio::test]
     async fn a_stream_written_apart_gives_the_files_it_gives_in_turn() -> Result<()> {
@@ -3928,12 +3932,12 @@ mod tests {
                 })
                 .collect()
         };
-        let whole = entries(write_until(&lake, "t", None, stream(false), (usize::MAX, usize::MAX), &[], &stop, false).await?);
-        let apart = entries(write_until(&lake, "u", None, stream(false), (usize::MAX, usize::MAX), &[], &stop, true).await?);
+        let whole = entries(write_until(&lake, "t", None, stream(false), (usize::MAX, usize::MAX), &[], &stop, None).await?);
+        let apart = entries(write_until(&lake, "u", None, stream(false), (usize::MAX, usize::MAX), &[], &stop, Some(&AtomicUsize::new(1))).await?);
         assert_eq!(whole.len(), 1, "one file");
         assert_eq!(apart, whole, "one file, written apart");
-        let cut = entries(write_until(&lake, "v", None, stream(false), (100_000, usize::MAX), &[], &stop, false).await?);
-        let apart = entries(write_until(&lake, "w", None, stream(false), (100_000, usize::MAX), &[], &stop, true).await?);
+        let cut = entries(write_until(&lake, "v", None, stream(false), (100_000, usize::MAX), &[], &stop, None).await?);
+        let apart = entries(write_until(&lake, "w", None, stream(false), (100_000, usize::MAX), &[], &stop, Some(&AtomicUsize::new(1))).await?);
         assert_eq!(cut.len(), 3, "a file per 100,000 rows");
         assert_eq!(apart, cut, "the same files, cut at 100,000 rows");
         lake.cat.close().await?;
@@ -3960,7 +3964,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pondra-apart-fail-{}", uuid::Uuid::new_v4()));
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let Err(err) = write_until(&lake, "t", None, futures::stream::iter(items).boxed(), (100_000, usize::MAX), &[], &stop, true).await else { panic!("the stream's error") };
+        let Err(err) = write_until(&lake, "t", None, futures::stream::iter(items).boxed(), (100_000, usize::MAX), &[], &stop, Some(&AtomicUsize::new(1))).await else { panic!("the stream's error") };
         assert!(format!("{err:#}").contains("the query stopped"), "{err:#}");
         let mut left = usize::MAX;
         for _ in 0..200 {

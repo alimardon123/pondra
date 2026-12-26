@@ -6,12 +6,15 @@
 //! the rest are known by their words; anything else is XX000 (internal_error), as in Postgres.
 //! An error may also say where in its statement's text it stood (`At`, E1), which each door says once beside the code.
 
+/// The error of type `E` that `e` is or carries.
+pub fn find<E: std::error::Error + 'static>(e: &anyhow::Error) -> Option<&E> { links(e).into_iter().find_map(|c| c.downcast_ref()) }
+
 /// The SQLSTATE of an error.
 pub fn of(e: &anyhow::Error) -> &'static str {
-    if let Some(v) = links(e).into_iter().find_map(|c| c.downcast_ref::<Violation>()) {
+    if let Some(v) = find::<Violation>(e) {
         return v.1; // check_violation (a table's CHECK, a view's expectation), or an enum's invalid_text_representation
     }
-    if let Some(c) = links(e).into_iter().find_map(|c| c.downcast_ref::<Coded>()) {
+    if let Some(c) = find::<Coded>(e) {
         return c.0;
     }
     if let Some(code) = machine(e) {

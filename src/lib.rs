@@ -64,6 +64,7 @@ pub mod built_in_already; // (Postgres's built-in extensions and OWNER TO notice
 pub mod ext_names;
 mod file_shape;
 mod file_numbers;
+mod file_refusals;
 mod json_lines;
 use pondra_base::ext_spec;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its entries are the lake's extensions')
