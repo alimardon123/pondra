@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! Estimating the heap-allocated memory owned by a value.
 //!
@@ -239,9 +240,14 @@ impl<T: DFHeapSize> DFHeapSize for Vec<T> {
     fn heap_size(&self, ctx: &mut DFHeapSizeCtx) -> usize {
         let item_size = size_of::<T>();
         // account for the contents of the Vec
-        (self.capacity() * item_size) +
-            // add any heap allocations by contents
-            self.iter().map(|t| t.heap_size(ctx)).sum::<usize>()
+        let own = self.capacity() * item_size;
+        // A type with nothing to drop owns nothing on the heap. Its items are not asked one
+        // by one: `count(*)` asks its groups' counts for their size at every batch.
+        if !std::mem::needs_drop::<T>() {
+            return own;
+        }
+        // add any heap allocations by contents
+        own + self.iter().map(|t| t.heap_size(ctx)).sum::<usize>()
     }
 }
 
@@ -603,6 +609,20 @@ mod tests {
 
         let empty: Vec<i32> = Vec::new();
         assert_eq!(size(&empty), 0);
+    }
+
+    #[test]
+    fn test_vec_of_plain_items_is_not_walked() {
+        #[derive(Debug, Clone, Copy)]
+        struct Plain(#[allow(dead_code)] u64);
+        impl DFHeapSize for Plain {
+            fn heap_size(&self, _ctx: &mut DFHeapSizeCtx) -> usize {
+                unreachable!("an item with nothing to drop owns nothing on the heap")
+            }
+        }
+        let mut v = Vec::with_capacity(8);
+        v.extend([Plain(1), Plain(2)]);
+        assert_eq!(size(&v), 8 * size_of::<Plain>());
     }
 
     #[test]
