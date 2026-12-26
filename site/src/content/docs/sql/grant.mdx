@@ -549,7 +549,8 @@ this grant. Its values are never shown.
 
 ### Let someone branch
 
-`GRANT CLONE` lets a user make branches of a database or a schema, and it owns each one it makes. `GRANT APPLY`
+`GRANT CLONE` lets a user make branches of a database or a schema, and it owns each one it makes. A branch brings the
+rows of the tables that the user may `SELECT`, and the others [come empty](/pondra/guides/environments/#good-to-know). `GRANT APPLY`
 lets a user apply a project to a database, without being an admin. `GRANT APPROVE` lets a user
 [approve a plan](/pondra/guides/approvals/) that waits on a database, and neither apply it nor read rows.
 
