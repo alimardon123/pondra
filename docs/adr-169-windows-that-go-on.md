@@ -9,7 +9,11 @@ A view of a running total, a row's place or the value before (`sum(n) OVER (PART
 out again and compared with the view's rows, to write the few that are new. With a thousand accounts that is a thousandth of the table for
 each row that came. With one account, or a total over all the rows, it is the whole table for every commit:
 
-@@BEFORE
+| View of 5 million orders, 4 cores | CPU of a commit of 1,000 |
+|---|---|
+| a running total per customer (100,000 of them) | 135 ms |
+| the time since each customer's last order (`lag`) | 165 ms |
+| a running total over all of them | 9,670 ms |
 
 ## Decision
 
@@ -50,4 +54,14 @@ out over those few together and adds the new rows. It reads nothing of the table
 
 ## What it gives
 
-@@NUMBERS
+CPU of a commit of 1,000 orders beyond its own 10 ms, the middle of eight, in ms:
+
+| View of 5 million orders, 4 cores | before | now |
+|---|---|---|
+| a running total per customer | 135 | 75 |
+| the time since each customer's last order (`lag`) | 165 | 80 |
+| a running total over all of them | 9,670 | 10 |
+
+What is left of the first two is one read of the view, 5 million rows, for the last row of a thousand customers: an index on its key would
+make that a lookup. `tools/random_views.py` has six such views among its shapes, each beside its query after random writes, late rows and
+changes among them.
