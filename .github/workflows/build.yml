@@ -299,7 +299,8 @@ jobs:
           if has "^((base|platform|catalog)/)?Cargo\.toml$|^(src|base/src|platform/src|catalog/src)/lib\.rs$|^tools/smoke\.py$|$self"; then lean=true; fi
           if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$FULL" != true ] && [ "$GITHUB_BASE_REF" = main ] && ! has '^\.github/workflows/' && [ "$(version "$since")" = "$(version HEAD)" ]; then
             if ! has "^tools/smoke\.py$|$self"; then lean=false; fi
-            if ! has "^tests/(node_|common/)|$self"; then host=false; fi
+            # (what those tests are written against too: #2143 changed src/library.rs's `ask`, passed its own run, and stopped a train)
+            if ! has "^tests/(node_|common/)|^src/(library|answer)\.rs$|$self"; then host=false; fi
           fi
           upgrade=false; resilience=false; sharing=false; sso=false
           # (and the upgrade checks on a release's run too: two pull requests that passed apart are checked together
