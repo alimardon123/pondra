@@ -25,7 +25,7 @@ const USAGE: &str = "run('etl/orders.sql', day => DATE '2026-09-29'): the file, 
 
 /// The file's path and its parameters' values (one row), worked out once, as the caller.
 pub async fn arguments(app: &App, args: &[FunctionArg], scope: &crate::rights::Scope) -> Result<(String, RecordBatch)> {
-    let a = crate::text::args("run", args)?;
+    let a = crate::text::own_args("run", args)?;
     let [file] = &a.given[..] else { bail!(crate::codes::coded("42883", USAGE)) };
     let mut select = vec![format!("CAST(({}) AS VARCHAR) AS \"file to run\"", crate::text::print(*file))];
     select.extend(a.named.iter().map(|(n, e)| format!("({}) AS \"{}\"", crate::text::print(*e), n.replace('"', "\"\""))));
