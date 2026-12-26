@@ -3518,9 +3518,9 @@ fn literal_texts(e: &Expr) -> Option<Vec<String>> {
 pub(crate) fn string_of(e: &Expr) -> Option<&str> { crate::untyped::quoted(e) }
 
 /// A date part as DuckDB, Snowflake and SQL Server spell it (`'day'`, `dd`, `HOURS`): its name in `date_trunc`, or
-/// None for any other expression (a column holding the part is DuckDB's, not taken). A string that isn't a part is
-/// refused by name, and so are the letters the databases read apart: `m` (DuckDB's minute, SQL Server's month), `y`
-/// (DuckDB's year, SQL Server's day of the year) and `w` (DuckDB's week, SQL Server's weekday).
+/// None for any other expression. A string that isn't a part is refused by name, and so are the letters the databases
+/// read apart: `m` (DuckDB's minute, SQL Server's month), `y` (DuckDB's year, SQL Server's day of the year) and `w`
+/// (DuckDB's week, SQL Server's weekday).
 pub(crate) fn part_word(e: &Expr, call: &str) -> Result<Option<&'static str>> {
     let (w, word) = match e {
         Expr::Identifier(i) if i.quote_style.is_none() => (i.value.to_lowercase(), true),
@@ -3529,24 +3529,10 @@ pub(crate) fn part_word(e: &Expr, call: &str) -> Result<Option<&'static str>> {
             None => return Ok(None),
         },
     };
-    let apart = |means: &str| crate::codes::coded("22023", format!("{call}: '{w}' is {means} in other databases: write the part's name (year, month, week, day, minute, …)"));
-    Ok(Some(match w.as_str() {
-        "m" => return Err(apart("DuckDB's minute and SQL Server's month")),
-        "y" => return Err(apart("DuckDB's year and SQL Server's day of the year")),
-        "w" => return Err(apart("DuckDB's week and SQL Server's weekday")),
-        "year" | "years" | "yr" | "yrs" | "yy" | "yyyy" => "year",
-        "quarter" | "quarters" | "q" | "qq" | "qtr" => "quarter",
-        "month" | "months" | "mon" | "mons" | "mm" => "month",
-        "week" | "weeks" | "wk" | "wks" | "ww" => "week",
-        "day" | "days" | "d" | "dd" | "dayofmonth" => "day",
-        "hour" | "hours" | "h" | "hh" | "hr" | "hrs" => "hour",
-        "minute" | "minutes" | "mi" | "min" | "mins" | "n" => "minute",
-        "second" | "seconds" | "s" | "ss" | "sec" | "secs" => "second",
-        "millisecond" | "milliseconds" | "ms" | "msec" | "msecs" => "millisecond",
-        "microsecond" | "microseconds" | "us" | "usec" | "usecs" | "mcs" => "microsecond",
-        _ if word => return Ok(None),
-        _ => return Err(crate::codes::coded("22023", format!("{call}: '{w}' isn't a date part here: year, quarter, month, week, day, hour, minute, second, millisecond or microsecond"))),
-    }))
+    match pondra_base::date_diff::part_named(&w, call)? {
+        None if !word => Err(pondra_base::date_diff::no_part(&w, call).into()),
+        part => Ok(part),
+    }
 }
 
 /// Whose format codes a `strftime` or `strptime` takes.
@@ -3674,36 +3660,13 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             format!("CASE WHEN {given} THEN named_struct({}) END", fields.join(", "))
         }
         ("date_diff" | "datediff", 3) => {
-            let Some(part) = part_word(a[0], name)? else { return Ok(None) };
+            let part = part_word(a[0], name)?; // (None: a column of parts)
             // (the part a bare word: Snowflake's and SQL Server's DATEDIFF, which count week boundaries, from Monday in
             // Snowflake and from Sunday in SQL Server; DuckDB's `date_diff('week', …)` counts whole weeks)
-            if part == "week" && matches!(a[0], Expr::Identifier(i) if i.quote_style.is_none()) {
+            if part == Some("week") && matches!(a[0], Expr::Identifier(i) if i.quote_style.is_none()) {
                 return Err(crate::codes::coded("22023", format!("{name}(week, a, b) counts Sundays crossed in SQL Server and Mondays in Snowflake, so it isn't guessed: date_diff('week', a, b) counts whole weeks, as DuckDB does, and date_diff('day', date_trunc('week', a), date_trunc('week', b)) / 7 the Mondays crossed")));
             }
-            let (from, to) = (&t[1], &t[2]);
-            let at = |p: &str, x: &Printed| format!("date_part('{p}', {x})");
-            let n = match part {
-                "year" => format!("{} - {}", at("year", to), at("year", from)),
-                "quarter" => format!("({} * 4 + {}) - ({} * 4 + {})", at("year", to), at("quarter", to), at("year", from), at("quarter", from)),
-                "month" => format!("({} * 12 + {}) - ({} * 12 + {})", at("year", to), at("month", to), at("year", from), at("month", from)),
-                _ => {
-                    let scale = match part {
-                        "day" | "week" => " / 86400",
-                        "hour" => " / 3600",
-                        "minute" => " / 60",
-                        "millisecond" => " * 1000",
-                        "microsecond" => " * 1000000",
-                        _ => "",
-                    };
-                    let unit = if part == "week" { "day" } else { part };
-                    let n = format!("round((date_part('epoch', date_trunc('{unit}', {to})) - date_part('epoch', date_trunc('{unit}', {from}))){scale})");
-                    match part {
-                        "week" => format!("trunc({n} / 7)"), // (whole weeks of the days between, as DuckDB counts them)
-                        _ => n,
-                    }
-                }
-            };
-            format!("CAST({n} AS BIGINT)")
+            format!("pondra_date_diff({}, {}, {})", part.map_or_else(|| t[0].to_string(), quote), t[1], t[2])
         }
         ("dateadd" | "date_add" | "timestampadd" | "timeadd", 3) => {
             let Some(part) = part_word(a[0], name)? else { return Ok(None) };
@@ -3966,7 +3929,7 @@ fn expression(e: &mut Expr) -> Result<()> {
                         Some(_) => return Err(crate::codes::coded("0A000", format!("{n}(…) OVER (…): {hint}"))),
                     };
                     let once = matches!(&f.args, FunctionArguments::List(l) if l.duplicate_treatment == Some(DuplicateTreatment::Distinct));
-                    ensure!(!once || a.len() == 2, "{n}(DISTINCT …, n): take the distinct rows in a subquery");
+                    ensure!(!once || a.len() == 2, crate::codes::coded("0A000", format!("{n}(DISTINCT …, n): select the distinct rows in a subquery")));
                     let desc = n.starts_with("max") || n.starts_with("arg_max") || n == "argmax";
                     let (x, by) = (crate::text::print(a[0]), crate::text::print(if matches!(n.as_str(), "max" | "min") { a[0] } else { a[1] }));
                     let mut only: Vec<String> = f.filter.iter().map(|w| format!("({})", Printed(w))).collect();
@@ -4072,12 +4035,12 @@ fn expression(e: &mut Expr) -> Result<()> {
                 }
                 // (DuckDB's `struct_pack(a := 1, b := 'x')`, each field a named argument: named_struct('a', 1, 'b', 'x'))
                 ("struct_pack", _) => {
-                    let FunctionArguments::List(l) = &f.args else { bail!("struct_pack(name := value, …): each field is a named argument") };
+                    let FunctionArguments::List(l) = &f.args else { bail!(crate::codes::coded("42601", "struct_pack(name := value, …): each field is a named argument")) };
                     let fields = l.args.iter().map(|x| match x {
                         FunctionArg::Named { name, arg: FunctionArgExpr::Expr(v), .. } => Ok(format!("{}, {}", quote(&name.value), Printed(v))),
                         _ => Err(crate::codes::coded("42601", "struct_pack(name := value, …): each field is a named argument, as struct_pack(a := 1, b := 'x')")),
                     }).collect::<Result<Vec<_>>>()?;
-                    ensure!(!fields.is_empty(), "struct_pack(name := value, …): a struct has at least one field");
+                    ensure!(!fields.is_empty(), crate::codes::coded("42601", "struct_pack(name := value, …): a struct has at least one field"));
                     *e = grouped(expr(&format!("named_struct({})", fields.join(", ")))?);
                 }
                 // (DuckDB's `struct_insert(s, b := 2)` and `struct_update(s, b := 2)`: each name a literal, `struct_insert(s, 'b', 2)`, as the function takes it)
@@ -4220,7 +4183,7 @@ pub(crate) fn json_steps(path: &str, duck: bool) -> Result<Vec<PathStep>> {
     static PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:\.([A-Za-z_][A-Za-z0-9_]*)|\.(\d+)|\."((?:[^"\\]|\\.)*)"|\[(-?\d+)\]|\[#(-\d+)\]|\['((?:[^'\\]|\\.)*)'\]|\["((?:[^"\\]|\\.)*)"\])"#).expect("a regex"));
     let mut steps = Vec::new();
     while !p.is_empty() {
-        let m = PART.captures(p).with_context(|| format!("a JSON path the json functions take: $.a.b[0] (not {path})"))?;
+        let m = PART.captures(p).ok_or_else(|| crate::codes::coded("22023", format!("a JSON path the json functions take: $.a.b[0] (not {path})")))?;
         let group = |i: usize| m.get(i).map(|g| g.as_str());
         let key = group(1).or(group(3)).or(group(6)).or(group(7)).or(group(2).filter(|_| duck));
         let index = group(4).filter(|n| duck || !n.starts_with('-'));
@@ -4230,7 +4193,7 @@ pub(crate) fn json_steps(path: &str, duck: bool) -> Result<Vec<PathStep>> {
             (None, Some(n), _) if duck => PathStep::Index(n.parse::<i64>().with_context(|| format!("a JSON path's index is too large: {path}"))?),
             (None, Some(n), _) => PathStep::Digits(n.to_string()),
             (None, None, Some(n)) => PathStep::Index(n.parse::<i64>().with_context(|| format!("a JSON path's index is too large: {path}"))?),
-            (None, None, None) => bail!("a JSON path the json functions take: $.a.b[0] (not {path})"),
+            (None, None, None) => bail!(crate::codes::coded("22023", format!("a JSON path the json functions take: $.a.b[0] (not {path})"))),
         });
         p = &p[m.get(0).expect("a match").end()..];
     }
@@ -4275,7 +4238,7 @@ fn json_call(name: &str, doc: &Expr, path: &Expr, duck: bool) -> Result<String> 
         return Ok("CAST(NULL AS TEXT)".into()); // (a bare NULL has no type of its own, which the reads want)
     }
     let at = |p: &Expr| format!("{run}({}, {})", Printed(doc), Printed(p));
-    let refused = || anyhow!("{name}(json, path): the path is a literal, such as '$.a.b'; json_get(json, key, …) takes expressions");
+    let refused = || crate::codes::coded("22023", format!("{name}(json, path): the path is a literal, such as '$.a.b'; json_get(json, key, …) takes expressions"));
     match path {
         Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(p), .. }) => {
             let steps = json_steps(p, duck)?;
@@ -4402,7 +4365,7 @@ fn sample(s: &mut Select) -> Result<()> {
     let Some((spec, rest)) = take(w) else { return Ok(()) };
     s.selection = rest;
     static SPEC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:(?:reservoir|bernoulli|system)\s*\(\s*)?(\d+(?:\.\d+)?)\s*(%|percent|rows)?\s*\)?(?:\s*\(\s*(?:reservoir|bernoulli|system)\s*\))?$").expect("a regex"));
-    let m = SPEC.captures(spec.trim()).with_context(|| format!("USING SAMPLE {spec}: n% or n ROWS (a seed isn't taken)"))?;
+    let m = SPEC.captures(spec.trim()).ok_or_else(|| crate::codes::coded("22023", format!("USING SAMPLE {spec}: n% or n ROWS (a seed isn't taken)")))?;
     let n = m[1].to_string();
     match m.get(2).map(|u| u.as_str().to_lowercase()).as_deref() {
         Some("%" | "percent") => {
@@ -4413,7 +4376,7 @@ fn sample(s: &mut Select) -> Result<()> {
             });
         }
         _ => {
-            ensure!(s.from.len() == 1 && s.from[0].joins.is_empty(), "USING SAMPLE {n} ROWS over a join: sample a subquery of it, or a share (n%)");
+            ensure!(s.from.len() == 1 && s.from[0].joins.is_empty(), crate::codes::coded("0A000", format!("USING SAMPLE {n} ROWS over a join: sample a subquery of it, or a share (n%)")));
             let r = &mut s.from[0].relation;
             let alias = match r {
                 TableFactor::Table { alias: a, name, .. } => a.take().unwrap_or_else(|| TableAlias { explicit: true, name: name.0.last().and_then(|p| p.as_ident()).cloned().unwrap_or_else(|| Ident::new("t")), columns: vec![], at: None }),
@@ -4432,7 +4395,7 @@ fn sample(s: &mut Select) -> Result<()> {
 /// query found.
 fn pivot(t: &TableFactor, found: Option<Vec<Column>>) -> Result<TableFactor> {
     let TableFactor::Pivot { table, aggregate_functions, value_column, value_source, default_on_null, alias } = t else { unreachable!() };
-    let [col] = value_column.as_slice() else { bail!("PIVOT … FOR one column IN (…); several aren't taken yet") };
+    let [col] = value_column.as_slice() else { bail!(crate::codes::coded("0A000", "PIVOT … FOR one column IN (…); several aren't taken yet: join them into one, a || '-' || b, in a subquery")) };
     let values: Vec<(String, String)> = match (value_source, found) {
         (PivotValueSource::List(l), _) => l.iter().map(|v| {
             let label = match (&v.alias, &v.expr) {
@@ -4443,7 +4406,7 @@ fn pivot(t: &TableFactor, found: Option<Vec<Column>>) -> Result<TableFactor> {
             (crate::text::print(&v.expr), label)
         }).collect(),
         (_, Some(found)) => found.into_iter().map(|c| (quote(&c.name), c.name)).collect(),
-        (_, None) => bail!("PIVOT: no values found"),
+        (_, None) => bail!(crate::codes::coded("22023", "PIVOT: no values found")),
     };
     let mut used: Vec<String> = vec![col.to_string()];
     for a in aggregate_functions {
@@ -4460,7 +4423,7 @@ fn pivot(t: &TableFactor, found: Option<Vec<Column>>) -> Result<TableFactor> {
     let mut items = Vec::new();
     for (v, label) in &values {
         for a in aggregate_functions {
-            let Expr::Function(f) = &a.expr else { bail!("PIVOT's aggregates are calls: sum(x), count(*)") };
+            let Expr::Function(f) = &a.expr else { bail!(crate::codes::coded("42601", "PIVOT's aggregates are calls: sum(x), count(*)")) };
             let mut f = f.clone();
             let only = format!("{} = {v}", Printed(col));
             f.filter = Some(Box::new(expr(&match &f.filter {
@@ -4479,7 +4442,7 @@ fn pivot(t: &TableFactor, found: Option<Vec<Column>>) -> Result<TableFactor> {
             items.push(format!("{agg} AS {}", name(&named)));
         }
     }
-    ensure!(!items.is_empty(), "PIVOT: no values to pivot on");
+    ensure!(!items.is_empty(), crate::codes::coded("22023", "PIVOT: no values to pivot on"));
     let q = query(&format!("SELECT * EXCLUDE ({}), {} FROM {} GROUP BY ALL", used.join(", "), items.join(", "), crate::text::print(&**table)))?;
     Ok(TableFactor::Derived { lateral: false, subquery: Box::new(q), alias: alias.clone(), sample: None })
 }
@@ -4489,7 +4452,7 @@ fn pivot(t: &TableFactor, found: Option<Vec<Column>>) -> Result<TableFactor> {
 /// unless `INCLUDE NULLS`. `cols` are the table's, for `COLUMNS(…)` in its list.
 fn unpivot(t: &TableFactor, cols: Option<Vec<Column>>) -> Result<TableFactor> {
     let TableFactor::Unpivot { table, value, name: n, columns, null_inclusion, alias } = t else { unreachable!() };
-    ensure!(matches!(value, Expr::Identifier(_)), "UNPIVOT (value FOR name IN (…)): one value column");
+    ensure!(matches!(value, Expr::Identifier(_)), crate::codes::coded("0A000", "UNPIVOT (value FOR name IN (…)): one value column"));
     let mut list: Vec<(String, String)> = Vec::new();
     for c in columns {
         match (columns_call(&c.expr), &cols) {
@@ -4504,7 +4467,7 @@ fn unpivot(t: &TableFactor, cols: Option<Vec<Column>>) -> Result<TableFactor> {
             }
         }
     }
-    ensure!(!list.is_empty(), "UNPIVOT: no columns to unpivot");
+    ensure!(!list.is_empty(), crate::codes::coded("22023", "UNPIVOT: no columns to unpivot"));
     let names = list.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>().join(", ");
     let labels = list.iter().map(|(_, l)| quote(l)).collect::<Vec<_>>().join(", ");
     let inner = format!("SELECT * EXCLUDE ({names}), unnest([{labels}]) AS {n}, unnest([{names}]) AS {value} FROM {}", crate::text::print(&**table));
@@ -4653,7 +4616,7 @@ fn matching<'c>(p: &Pattern, cols: &'c [Column]) -> Result<Vec<&'c Column>> {
                 picked.push(c);
             }
         }
-        ensure!(!picked.is_empty(), "COLUMNS(…) matches no column");
+        ensure!(!picked.is_empty(), crate::codes::coded("42703", "COLUMNS(…) matches no column"));
         return Ok(picked);
     }
     let picked: Vec<&Column> = cols.iter().filter(|c| match p {
@@ -4664,7 +4627,7 @@ fn matching<'c>(p: &Pattern, cols: &'c [Column]) -> Result<Vec<&'c Column>> {
         Pattern::AllBut(n) => !n.iter().any(|n| n.eq_ignore_ascii_case(&c.name)),
         Pattern::Unlike(re) => !re.is_match(&c.name),
     }).collect();
-    ensure!(!picked.is_empty(), "COLUMNS(…) matches no column");
+    ensure!(!picked.is_empty(), crate::codes::coded("42703", "COLUMNS(…) matches no column"));
     Ok(picked)
 }
 
@@ -4716,7 +4679,7 @@ fn name_holds(body: &Expr, param: &str, name: &str) -> Result<bool> {
             Expr::Identifier(i) if i.value.eq_ignore_ascii_case(param) => Held::Text(name.to_string()),
             Expr::Value(v) => match &v.value {
                 Value::SingleQuotedString(t) | Value::DoubleQuotedString(t) => Held::Text(t.clone()),
-                Value::Number(n, _) => Held::Number(n.parse().map_err(|_| anyhow!("COLUMNS(… -> …): {n} is no number"))?),
+                Value::Number(n, _) => Held::Number(n.parse().map_err(|_| crate::codes::coded("22023", format!("COLUMNS(… -> …): {n} is no number")))?),
                 Value::Boolean(b) => Held::Bool(*b),
                 Value::Null => Held::Null,
                 _ => bail!(refused_body(e)),
@@ -5038,7 +5001,7 @@ fn expand_columns(s: &mut Select, cols: &[Column]) -> Result<()> {
             continue;
         };
         let picked = matching(&p, cols)?;
-        ensure!(alias.is_none() || picked.len() == 1, "COLUMNS(…) AS a name: it picks {} columns", picked.len());
+        ensure!(alias.is_none() || picked.len() == 1, crate::codes::coded("42601", format!("COLUMNS(…) AS a name: it picks {} columns", picked.len())));
         for c in picked {
             let replaced = substituted(e, &reference(c, cols))?;
             // (each named after its column, `min(COLUMNS(*))` too, as DuckDB names them)
@@ -5485,7 +5448,7 @@ pub async fn by_name<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Res
     let Some(m) = BY_NAME.captures(sql) else { return Ok(None) };
     let (into, rows) = (&m[1], &m[2]);
     let cols = Box::pin(crate::asks::answer(host, Ask::Columns(format!("SELECT * FROM ({rows}) AS __by_name LIMIT 0")))).await?;
-    ensure!(!cols.is_empty(), "INSERT … BY NAME: the query has no columns to match by name");
+    ensure!(!cols.is_empty(), crate::codes::coded("42703", "INSERT … BY NAME: the query has no columns to match by name"));
     Ok(Some(format!("{into} ({}) {rows}", cols.iter().map(|c| name(&c.name)).collect::<Vec<_>>().join(", "))))
 }
 
@@ -5503,7 +5466,7 @@ pub async fn summarize<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> R
         false => what.to_string(),
     };
     let cols = Box::pin(crate::asks::answer(host, Ask::Columns(format!("SELECT * FROM {from} LIMIT 0")))).await?;
-    ensure!(!cols.is_empty(), "SUMMARIZE: no columns");
+    ensure!(!cols.is_empty(), crate::codes::coded("42703", "SUMMARIZE: no columns"));
     let list = |f: &dyn Fn(&Column) -> String| format!("[{}]", cols.iter().map(f).collect::<Vec<_>>().join(", "));
     let c = |col: &Column| name(&col.name);
     let numeric = |col: &Column, e: String, or: &str| if col.numeric { e } else { or.to_string() };
@@ -6254,19 +6217,19 @@ mod tests {
         assert_eq!(named, "CASE WHEN (s) IS NOT NULL THEN named_struct('y', coalesce(regexp_match(s, '((\\d+)-(\\d+))', 'i')[2], CASE WHEN (s) IS NOT NULL THEN '' END), 'm', coalesce(regexp_match(s, '((\\d+)-(\\d+))', 'i')[3], CASE WHEN (s) IS NOT NULL THEN '' END)) END");
         let short = call("regexp_extract(s, '(a)', ['x', 'y'])").unwrap_err().to_string();
         assert!(short.contains("the pattern has 1 groups for 2 names"), "{short}");
-        assert!(call("date_diff('week', a, b)").unwrap().starts_with("CAST(trunc(round((date_part('epoch', date_trunc('day', b))"));
-        assert_eq!(call("date_diff('day', a, b)").unwrap(), "CAST(round((date_part('epoch', date_trunc('day', b)) - date_part('epoch', date_trunc('day', a))) / 86400) AS BIGINT)");
-        assert_eq!(call("DATEDIFF(month, a, b)").unwrap(), "CAST((date_part('year', b) * 12 + date_part('month', b)) - (date_part('year', a) * 12 + date_part('month', a)) AS BIGINT)");
+        assert_eq!(call("date_diff('week', a, b)").unwrap(), "pondra_date_diff('week', a, b)");
+        assert_eq!(call("DATEDIFF(mm, a, b)").unwrap(), "pondra_date_diff('month', a, b)");
+        assert_eq!(call("date_diff('Decades', a, b)").unwrap(), "pondra_date_diff('decade', a, b)");
         assert_eq!(call("DATEADD(week, 2, ts)").unwrap(), "((ts) + CAST(2 AS BIGINT) * 7 * INTERVAL '1 day')");
         assert_eq!(call("date_add(d, INTERVAL 7 DAY)").unwrap(), "((d) + INTERVAL 7 DAY)");
         assert_eq!(call("date_sub(d, INTERVAL '1 month')").unwrap(), "((d) - INTERVAL '1 month')");
         assert_eq!(call("date_add(d, '1 day'::interval)").unwrap(), "((d) + '1 day'::INTERVAL)");
         assert_eq!(call("date_subtract(d, i)").unwrap(), "((d) - (i))");
-        // (Spark's own: its days as an INT, once; a column holding the part is left as written)
+        // (Spark's own: its days as an INT, once; the part may be a column)
         assert_eq!(call("date_add(d, 7)").unwrap(), "date_add(d, CAST(7 AS INT))");
         assert_eq!(call("date_add(d, CAST(7 AS INT))").unwrap(), "date_add(d, CAST(7 AS INT))");
         assert_eq!(call("datediff(b, a)").unwrap(), "datediff(b, a)");
-        assert_eq!(call("date_diff(unit, a, b)").unwrap(), "date_diff(unit, a, b)");
+        assert_eq!(call("date_diff(unit, a, b)").unwrap(), "pondra_date_diff(unit, a, b)");
         let m = call("date_diff('m', a, b)").unwrap_err();
         assert!(crate::codes::of(&m) == "22023" && m.to_string().contains("'m' is DuckDB's minute and SQL Server's month"), "{m:#}");
         assert!(call("DATEDIFF(y, a, b)").unwrap_err().to_string().contains("'y' is DuckDB's year and SQL Server's day of the year"));
