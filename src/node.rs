@@ -23806,7 +23806,10 @@ mod tests {
             let _alter = app.lock.lock().await; // (as the leader runs one)
             let mut looks = std::pin::pin!(crate::constraints::held_from_now(&app.lake, "t", (&before, &after), |m| m.checks.clear(), "SELECT count(*) AS n FROM t WHERE NOT (a > 0)"));
             assert!(futures::poll!(looks.as_mut()).is_pending(), "it plans the condition first");
-            run_sql(&app, &node, "INSERT INTO t VALUES (-1)").await.unwrap();
+            // (a door's row, which waits for no lock and plans nothing: what the ALTER holds as it plans is no business of it)
+            let row = datafusion::arrow::array::RecordBatch::try_from_iter([("a", std::sync::Arc::new(datafusion::arrow::array::Int64Array::from(vec![-1])) as _)]).unwrap();
+            let src = crate::log::Src { producer: "loader".into(), seq: 1, prev: None, door: true, for_table: None, by: None, keys: None };
+            app.log().unwrap().append("t".into(), src, row).await.unwrap();
             assert_eq!(looks.await.unwrap(), 1, "rows that break it");
             marks.abort();
         }
