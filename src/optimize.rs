@@ -2330,6 +2330,8 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     for r in rules.iter_mut().filter(|r| matches!(r.name(), "join_selection" | "EnsureRequirements" | "shared_builds")) {
         *r = Arc::new(KeptCounts(r.clone()));
     }
+    #[cfg(feature = "lake")]
+    rules.insert(rules.iter().position(|r| r.name() == "SanityCheckPlan").unwrap_or(rules.len()), Arc::new(crate::slices::BySlices)); // (after the rest: the steps it runs over slices are the ones that run)
     rules
 }
 

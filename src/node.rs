@@ -1184,7 +1184,7 @@ mod tests {
                 if held {
                     h.insert(crate::statement::WAS_HELD, "1".parse().unwrap());
                 }
-                crate::statement::sql(app.clone(), Default::default(), crate::auth::Role::Admin, by.clone(), h, bytes::Bytes::from_static(sql.as_bytes()))
+                crate::statement::sql(app.clone(), Default::default(), crate::auth::Role::Admin, by.clone(), h, bytes::Bytes::from_static(sql.as_bytes()), None)
             };
             run("CREATE TABLE a (x BIGINT)", None, false).await.reply.map_err(|e| format!("{e:#}")).unwrap();
             let begun = run("BEGIN", Some("held-lost-1"), false).await;
@@ -11527,7 +11527,7 @@ mod tests {
             let in_session = |sql: &'static str| {
                 let mut h = http::HeaderMap::new();
                 h.insert("x-pondra-session", "clause-txn-1".parse().unwrap());
-                crate::statement::sql(app.clone(), Default::default(), crate::auth::Role::Admin, node.clone(), h, bytes::Bytes::from_static(sql.as_bytes()))
+                crate::statement::sql(app.clone(), Default::default(), crate::auth::Role::Admin, node.clone(), h, bytes::Bytes::from_static(sql.as_bytes()), None)
             };
             in_session("BEGIN").await.reply.map_err(|e| format!("{e:#}")).unwrap();
             let refused = in_session("SELECT user FROM clicks BABBLE FAIL").await.reply.err().expect("a refused clause");
@@ -11603,7 +11603,7 @@ mod tests {
             let in_session = |sql: &'static str| {
                 let mut h = http::HeaderMap::new();
                 h.insert("x-pondra-session", "clause-loop-1".parse().unwrap());
-                crate::statement::sql(app.clone(), Default::default(), crate::auth::Role::Admin, node.clone(), h, bytes::Bytes::from_static(sql.as_bytes()))
+                crate::statement::sql(app.clone(), Default::default(), crate::auth::Role::Admin, node.clone(), h, bytes::Bytes::from_static(sql.as_bytes()), None)
             };
             in_session("SET statement_timeout = '200ms'").await.reply.map_err(|e| format!("{e:#}")).unwrap();
             let started = std::time::Instant::now();
