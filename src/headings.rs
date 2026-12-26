@@ -15,7 +15,7 @@ use anyhow::Result;
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::physical_plan::{expressions::Column, projection::ProjectionExec, ExecutionPlan, PhysicalExpr};
-use datafusion::sql::sqlparser::ast::{AccessExpr, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, OrderByKind, Query, SelectItem, SetExpr, SetQuantifier, Statement, TableFactor, VisitMut, VisitorMut};
+use datafusion::sql::sqlparser::ast::{AccessExpr, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, OrderByKind, Query, SelectItem, SetExpr, SetQuantifier, Statement, TableFactor, VisitorMut};
 
 use crate::text::ident;
 
@@ -264,7 +264,7 @@ pub(crate) fn within(stmt: &mut Statement) -> bool {
 }
 
 /// Does `f` with the SELECT list of each subquery of `node` in a FROM, and of each WITH's, that has no list of names of its own.
-fn each_within<N: VisitMut>(node: &mut N, f: &mut dyn FnMut(&mut Vec<SelectItem>)) {
+fn each_within<N: datafusion::sql::sqlparser::ast::VisitMut>(node: &mut N, f: &mut dyn FnMut(&mut Vec<SelectItem>)) {
     struct Within<'f>(&'f mut dyn FnMut(&mut Vec<SelectItem>));
     impl VisitorMut for Within<'_> {
         type Break = ();
