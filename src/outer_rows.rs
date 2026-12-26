@@ -8,6 +8,8 @@
 //!   JSONB), and the subquery does more with them than compare them;
 //! - a value may be another when it is read again (`steady`): a sum of floats, the rows a LIMIT keeps of a tie.
 //!
+//! Where nothing tells those last, the rows are held, and read from there both times (`Outer::held`).
+//!
 //! What tells them: the columns no two rows share, where the plan says which (`steady::keyed`: a key, what a GROUP BY
 //! groups by); or their values' exact bytes (`exact`), with a count of the rows alike in all.
 
@@ -139,7 +141,11 @@ impl Outer {
         }
         let columns = if read.volatile { all(base.schema()) } else { read.cols.clone() };
         if !(same || read.volatile && steady(base, &columns)?) {
-            return Ok(own(None, false, true));
+            let outer = own(None, false, true);
+            return match outer.held(base, names)? {
+                Some(held) => Outer::of(&held, read, names),
+                None => Ok(outer),
+            };
         }
         let (alike, copy) = (name(names, "alike"), name(names, "copy"));
         let form = Expr::ScalarFunction(ScalarFunction::new_udf(EXACT.clone(), columns.into_iter().map(Expr::Column).collect()));
@@ -166,6 +172,16 @@ impl Outer {
         };
         let known = tells.as_ref().map(|t| steady(&plan, t)).transpose()?.unwrap_or(false);
         Ok(Outer { plan, tells: tells.filter(|_| known), each, unknown: !known })
+    }
+
+    /// `rows`, those a statement goes on with, held for both times they are read (`named_once::held`), where nothing tells these
+    /// of them. None where something does; and in a recursive query, or where they are read for each of the rows of a query
+    /// further out: there they stay untold.
+    pub fn held(&self, rows: &LogicalPlan, names: &Names) -> Result<Option<LogicalPlan>> {
+        if !self.unknown || names.rounds || !open(rows)?.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(crate::named_once::held(rows.clone())))
     }
 
     /// Refuses rows that `s`, a subquery, needs told apart, where nothing does: an answer could be another row's, or missing.
