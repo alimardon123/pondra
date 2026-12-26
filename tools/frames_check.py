@@ -783,6 +783,19 @@ def streams(con):
     con.append("streamed", theirs)
     checks["append takes it"] = taken() == [1, 2, 3, 4, 5]
     con.sql("DROP TABLE streamed")
+    many = con.sql("SELECT i FROM generate_series(1, 300000) g(i)")
+    with many.to_arrow_reader() as batches:
+        first = next(batches)
+        checks["a frame is read a batch at a time"] = 0 < first.num_rows < 300_000 and first.num_rows + sum(b.num_rows for b in batches) == 300_000
+    late = con.sql("SELECT 10 / (290000 - i) AS q FROM generate_series(1, 300000) g(i)")  # (its first rows are sent before the row that can't be)
+
+    def why(read):
+        try:
+            return read() and None
+        except pondra.PondraError as e:
+            return e.sqlstate, "Divide by zero" in str(e)
+    for name, read in {"rows": late.rows, "a table": late.to_arrow, "batches": lambda: late.to_arrow_reader().read_all()}.items():
+        checks[f"a query that fails after its first rows says why: {name}"] = why(read) == ("22012", True)
     return checks
 
 
