@@ -1181,7 +1181,7 @@ impl TableProvider for HotFiles {
         let (go, gate) = tokio::sync::oneshot::channel::<()>();
         let gate: LoadGate = futures::FutureExt::shared(gate);
         let holder = Arc::new(Gate::new(go));
-        if !planned.is_empty() {
+        for planned in crate::scan::by_store(|p| self.lake.full(p), &planned) {
             // (planned from their entries: no footer is read to plan, and the opener reads each one it decodes)
             let table = crate::scan::own(|p| self.lake.full(p), &planned, &self.schema).map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
             let table = match &cuts {
@@ -1190,7 +1190,7 @@ impl TableProvider for HotFiles {
             };
             plans.push(gated(told(table.scan(state, projection, filters, limit).await?, &self.known)?, &holder)?);
         }
-        if !footed.is_empty() {
+        for footed in crate::scan::by_store(|p| self.lake.full(p), &footed) {
             crate::metrics::add(&self.lake.node.metrics.footers_planned, footed.len() as u64);
             let by_format = crate::file_formats::by_format(footed.iter().copied()).map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
             for (format, footed) in by_format {
