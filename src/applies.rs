@@ -454,6 +454,46 @@ pub async fn table(lake: &Lake) -> Result<datafusion::arrow::array::RecordBatch>
         ("steps", s(&|r| Some(serde_json::to_string(&r.steps).unwrap_or_default()))),
         ("tests", s(&|r| Some(serde_json::to_string(&r.tests).unwrap_or_default()))),
         ("error", s(&|r| r.error.clone())),
+        ("plan", s(&|r| r.plan.clone())),
+        ("kind", s(&|r| r.kind.clone())),
+        ("tag", s(&|r| r.tag.clone())),
+        ("run", s(&|r| r.run.clone())),
+        ("change", s(&|r| r.change.clone())),
+        ("reason", s(&|r| r.reason.clone())),
+        ("approved_by", s(&|r| r.approval.as_ref().and_then(|a| a["by"].as_str().map(String::from)))),
+    ])?)
+}
+
+/// `pondra.plans`: each plan kept waiting or approved (E3): its id, project, environment, commit, who asked and when, its steps
+/// (as JSON; their SQL only to whoever is shown code), who approved it, when, and the note. Who may read `pondra.applies` may read it.
+pub async fn plans(lake: &Lake, scope: &crate::rights::Scope) -> Result<datafusion::arrow::array::RecordBatch> {
+    use datafusion::arrow::array::{ArrayRef, StringArray, TimestampMicrosecondArray};
+    use std::sync::Arc;
+    let all: Vec<Kept> = crate::records::Of::<Kept>::new("pa/").all(&lake.cat).await?.into_iter().map(|(_, k)| k).collect();
+    let steps = |k: &Kept| -> String {
+        let shown: Vec<Value> = k.steps.iter().map(|s| match scope.shows_code() {
+            true => s.clone(),
+            false => {
+                let mut s = s.clone();
+                s.as_object_mut().map(|o| o.remove("sql"));
+                s
+            }
+        }).collect();
+        serde_json::to_string(&shown).unwrap_or_default()
+    };
+    let s = |f: &dyn Fn(&Kept) -> Option<String>| Arc::new(all.iter().map(f).collect::<StringArray>()) as ArrayRef;
+    let at = |f: &dyn Fn(&Kept) -> Option<u64>| Arc::new(all.iter().map(|k| f(k).map(|ms| ms as i64 * 1000)).collect::<TimestampMicrosecondArray>().with_timezone("UTC")) as ArrayRef;
+    Ok(datafusion::arrow::array::RecordBatch::try_from_iter(vec![
+        ("id", s(&|k| Some(k.id.clone()))),
+        ("project", s(&|k| Some(k.project.clone()))),
+        ("env", s(&|k| k.env.clone())),
+        ("commit", s(&|k| k.commit.clone())),
+        ("caller", s(&|k| Some(k.who.clone()))),
+        ("at", at(&|k| Some(k.at_ms))),
+        ("steps", s(&|k| Some(steps(k)))),
+        ("approved_by", s(&|k| k.approval.as_ref().map(|a| a.by.clone()))),
+        ("approved_at", at(&|k| k.approval.as_ref().map(|a| a.at_ms))),
+        ("note", s(&|k| k.approval.as_ref().and_then(|a| a.note.clone()))),
     ])?)
 }
 

@@ -826,7 +826,7 @@ impl Scope {
     /// Is it shown routines' code, tasks' statements and views' queries (S27): a token, a superuser, an open node,
     /// and a user who could hold them anyway (APPLY deploys them, CLONE ON DATABASE copies them into a branch it
     /// owns)? A user granted some tables is shown their names and parameters only.
-    pub fn shows_code(&self) -> bool { self.access.as_ref().is_none_or(|a| a.applies() || a.clones().is_some_and(|s| s.is_empty())) }
+    pub fn shows_code(&self) -> bool { self.access.as_ref().is_none_or(|a| a.applies() || a.approves() || a.clones().is_some_and(|s| s.is_empty())) }
 
     /// The names whose grants it has: a user's own, its roles' and public's. None: whole.
     pub fn names(&self) -> Option<&std::collections::HashSet<String>> { self.access.as_ref().map(|a| &a.names) }
