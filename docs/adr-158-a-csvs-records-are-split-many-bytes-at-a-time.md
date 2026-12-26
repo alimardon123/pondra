@@ -58,7 +58,7 @@ Then points 6 and 7, of the same program with and without them (another hour of 
 | The second file into a table | 157 (436) | 138 (434) |
 | A table AS a window over two groups of the first | 380 | 290 |
 
-And point 8, the first file compressed (gzip, 37 MB; zstd) and with a line end in a value:
+And point 9, the first file compressed (gzip, 37 MB; zstd) and with a line end in a value:
 
 @@PIECES@@
 
