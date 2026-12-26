@@ -407,8 +407,6 @@ fn args(f: &ast::Function) -> Vec<ast::Expr> {
     }).collect()
 }
 
-/// An unquoted name as SQL means it (lower case); a quoted one as written.
-
 fn alias(e: ast::Expr, n: &str) -> ast::SelectItem { ast::SelectItem::ExprWithAlias { expr: e, alias: ast::Ident::with_quote('"', n) } }
 
 fn number(n: &str) -> ast::Expr { ast::Expr::value(ast::Value::Number(n.into(), false)) }
