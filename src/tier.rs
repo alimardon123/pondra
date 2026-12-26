@@ -2517,26 +2517,24 @@ impl Encoding {
     }
 
     /// `rows` written in order, on the memory of the node's own work (`own_work`). With `apart` (a stream of fewer streams
-    /// than cores) and `APART` bytes or more, their columns are encoded beside helper threads where there are any.
+    /// than cores) and `APART` bytes or more, their columns are encoded beside helper threads, where there are any.
     fn write(&mut self, rows: &[RecordBatch], apart: bool) -> Result<()> {
         let size: usize = rows.iter().map(crate::answer::size).sum();
-        crate::machine::own_work(self.bytes().max(size), || self.add(rows, apart))
+        crate::machine::own_work(self.bytes().max(size), || self.add(rows, size, wants_helpers(apart, size)))
     }
 
-    fn add(&mut self, rows: &[RecordBatch], apart: bool) -> Result<()> {
-        let size: usize = rows.iter().map(crate::answer::size).sum();
-        match wants_helpers(apart, size).then(|| crate::spawns::helpers(crate::env::cores() - 1)).filter(|h| h.count > 0) {
+    fn add(&mut self, rows: &[RecordBatch], size: usize, apart: bool) -> Result<()> {
+        match apart.then(|| crate::spawns::helpers(crate::env::cores() - 1)).filter(|h| h.count > 0) {
             Some(h) => {
                 let stored = rows.iter().map(|b| Ok(storable(b)?.with_schema(self.ids.clone())?)).collect::<Result<Vec<_>>>()?;
                 let (noted, w) = (&mut self.noted, &mut self.w);
-                // (both are over before an error is returned: the rows noted on a thread of their own, the columns written here)
+                // (one helper notes the rows, this thread and the others encode their columns: both are over before an error is returned)
                 let (noting, written) = std::thread::scope(|s| {
-                    let noting = s.spawn(move || rows.iter().try_for_each(|b| noted.add(b)));
-                    let written = w.write_apart(&stored, 1 + h.count);
-                    (noting.join().unwrap_or_else(|_| Err(anyhow::anyhow!("a file's rows noted on a thread panicked"))), written)
+                    let noting = s.spawn(move || crate::machine::own_work(size, || rows.iter().try_for_each(|b| noted.add(b))));
+                    let written = w.write_apart(&stored, h.count); // (this thread and the helpers that don't note)
+                    (noting.join().unwrap_or_else(|_| Err(anyhow::anyhow!("the thread that noted a file's rows panicked"))), written)
                 });
-                noting?;
-                written?;
+                noting.and(written)?;
             }
             None => {
                 for b in rows {

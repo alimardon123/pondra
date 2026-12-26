@@ -23,8 +23,9 @@ use datafusion::common::tree_node::TreeNode;
 use datafusion::functions::core::getfield::GetFieldFunc;
 use datafusion::physical_expr::expressions::{Column, IsNotNullExpr, IsNullExpr};
 use datafusion::physical_expr::{split_conjunction, PhysicalExpr, ScalarFunctionExpr};
-use std::sync::Arc;
-use anyhow::Result;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use anyhow::{anyhow, Result};
 use datafusion::arrow::array::{Array, Int64Array};
 use datafusion::arrow::datatypes::{ArrowNativeType, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -32,17 +33,13 @@ use datafusion::common::ScalarValue;
 use datafusion::parquet::arrow::arrow_writer::{compute_leaves, ArrowColumnChunk, ArrowColumnWriter, ArrowRowGroupWriterFactory};
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::file::writer::SerializedFileWriter;
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-use anyhow::anyhow;
 use datafusion::parquet::basic::{Compression, Encoding, Type as Physical, ZstdLevel};
 use datafusion::parquet::file::metadata::ParquetMetaData;
 use datafusion::parquet::file::page_index::column_index::{ColumnIndex, ColumnIndexMetaData};
 use datafusion::parquet::file::page_index::offset_index::PageLocation;
 use datafusion::parquet::file::properties::WriterProperties;
 use datafusion::parquet::schema::types::ColumnPath;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Debug)]
 pub struct Parquet;
@@ -494,7 +491,7 @@ impl File {
                 taken += head.num_rows();
                 cut_bytes += crate::answer::size(&head);
                 cut.push(head);
-                // (a cut ends after the batch that passes a row group's bytes: the rest of the group is the next cut's)
+                // (it ends after the batch that passes a row group's bytes, so a group passes them by one cut at most)
                 if threads <= 1 || empty || cut_bytes >= ROW_GROUP_BYTES {
                     break;
                 }
