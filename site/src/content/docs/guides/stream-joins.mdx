@@ -16,15 +16,31 @@ with those that arrive after it, each pair once, in whichever order they come. `
 bounds how far apart in time a pair may be, so only that much of the other table is read.
 
 ```sql
+-- Orders and their payments, each with its own event time
 CREATE TABLE orders (id BIGINT, amount DOUBLE, ts TIMESTAMP);
 CREATE TABLE payments (order_id BIGINT, paid DOUBLE, ts TIMESTAMP);
-CREATE MATERIALIZED VIEW paid WITH (join = 'streams', time = 'ts', within_secs = 600) AS
+
+-- Pair each payment with its order, within ten minutes
+CREATE MATERIALIZED VIEW paid
+WITH (join = 'streams', time = 'ts', within_secs = 600) AS
   SELECT o.id, o.amount, p.paid
-  FROM orders o JOIN payments p
-    ON o.id = p.order_id AND p.ts BETWEEN o.ts AND o.ts + INTERVAL '10 minutes';
+  FROM orders o
+  JOIN payments p
+    ON o.id = p.order_id
+   AND p.ts BETWEEN o.ts AND o.ts + INTERVAL '10 minutes';
+
+-- Payment 1 comes before its order
 INSERT INTO payments VALUES (1, 9.5, '2026-09-29 10:00:30');
-INSERT INTO orders VALUES (1, 9.5, '2026-09-29 10:00:00'), (2, 4.0, '2026-09-29 10:00:10');
-INSERT INTO payments VALUES (2, 4.0, '2026-09-29 10:03:00'), (3, 1.0, '2026-09-29 10:30:00');
+
+-- Orders 1 and 2 arrive
+INSERT INTO orders VALUES
+  (1, 9.5, '2026-09-29 10:00:00'),
+  (2, 4.0, '2026-09-29 10:00:10');
+
+-- Payment 2 arrives late, and payment 3 has no order
+INSERT INTO payments VALUES
+  (2, 4.0, '2026-09-29 10:03:00'),
+  (3, 1.0, '2026-09-29 10:30:00');
 ```
 
 ```bash
@@ -54,14 +70,28 @@ or before each trade. `MATCH_CONDITION` takes `>=`, `>`, `<=` or `<`; a row with
 NULLs.
 
 ```sql
+-- Quotes and trades, each with its own event time
 CREATE TABLE quotes (sym VARCHAR, ts TIMESTAMP, price DOUBLE);
 CREATE TABLE trades (id BIGINT, sym VARCHAR, ts TIMESTAMP, qty BIGINT);
+
+-- Three quotes for ABC, a minute apart
 INSERT INTO quotes VALUES
-  ('ABC', '2026-09-29 09:30:00', 10.0), ('ABC', '2026-09-29 09:31:00', 11.0), ('ABC', '2026-09-29 09:32:00', 12.0);
+  ('ABC', '2026-09-29 09:30:00', 10.0),
+  ('ABC', '2026-09-29 09:31:00', 11.0),
+  ('ABC', '2026-09-29 09:32:00', 12.0);
+
+-- Three trades, and XYZ has no quote
 INSERT INTO trades VALUES
-  (1, 'ABC', '2026-09-29 09:30:30', 5), (2, 'ABC', '2026-09-29 09:31:45', 2), (3, 'XYZ', '2026-09-29 09:31:45', 2);
+  (1, 'ABC', '2026-09-29 09:30:30', 5),
+  (2, 'ABC', '2026-09-29 09:31:45', 2),
+  (3, 'XYZ', '2026-09-29 09:31:45', 2);
+
+-- Price each trade with the latest quote before it
 SELECT t.id, t.qty, q.price, t.qty * q.price AS value
-FROM trades t ASOF JOIN quotes q MATCH_CONDITION (t.ts >= q.ts) ON t.sym = q.sym
+FROM trades t
+ASOF JOIN quotes q
+  MATCH_CONDITION (t.ts >= q.ts)
+  ON t.sym = q.sym
 ORDER BY t.id;
 ```
 
@@ -76,9 +106,13 @@ Put the same query in a materialized view and each new trade is priced as of its
 even when it arrives after a newer quote:
 
 ```sql
+-- Price each new trade as of its own time
 CREATE MATERIALIZED VIEW priced AS
   SELECT t.id, t.qty, q.price, t.qty * q.price AS value
-  FROM trades t ASOF JOIN quotes q MATCH_CONDITION (t.ts >= q.ts) ON t.sym = q.sym;
+  FROM trades t
+  ASOF JOIN quotes q
+    MATCH_CONDITION (t.ts >= q.ts)
+    ON t.sym = q.sym;
 ```
 
 <Aside type="caution">

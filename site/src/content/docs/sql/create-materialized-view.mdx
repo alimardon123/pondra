@@ -1,0 +1,971 @@
+---
+title: CREATE MATERIALIZED VIEW
+description: Keep a query's answer up to date as rows arrive, with checks, windows and schedules.
+setup: |
+  DROP MATERIALIZED VIEW IF EXISTS spend_by_item;
+  DROP MATERIALIZED VIEW IF EXISTS spend_by_schedule;
+  DROP MATERIALIZED VIEW IF EXISTS big_orders;
+  DROP MATERIALIZED VIEW IF EXISTS aisle_orders;
+  DROP MATERIALIZED VIEW IF EXISTS big_items;
+  DROP MATERIALIZED VIEW IF EXISTS small_orders;
+  DROP MATERIALIZED VIEW IF EXISTS checked_orders;
+  DROP MATERIALIZED VIEW IF EXISTS big_frozen;
+  DROP MATERIALIZED VIEW IF EXISTS per_minute;
+  DROP MATERIALIZED VIEW IF EXISTS per_minute_now;
+  DROP MATERIALIZED VIEW IF EXISTS two_minutes;
+  DROP MATERIALIZED VIEW IF EXISTS sessions_by_user;
+  DROP MATERIALIZED VIEW IF EXISTS spend_checked;
+  DROP MATERIALIZED VIEW IF EXISTS hourly_spend;
+  DROP MATERIALIZED VIEW IF EXISTS spend_gone;
+  DROP MATERIALIZED VIEW IF EXISTS valid_readings;
+  DROP TABLE IF EXISTS big_frozen;
+  DROP TABLE IF EXISTS readings;
+  DROP TABLE IF EXISTS sales;
+  CREATE OR REPLACE TABLE orders (
+    id BIGINT, item VARCHAR, qty INT, amount DECIMAL(8,2)
+  );
+  INSERT INTO orders VALUES
+    (1, 'tea', 2, 6.50), (2, 'cake', 1, 4.00),
+    (3, 'tea', 1, 3.25), (4, 'pie', 3, 9.00);
+  CREATE OR REPLACE TABLE items (item VARCHAR, aisle VARCHAR);
+  INSERT INTO items VALUES
+    ('cake', 'bakery'), ('pie', 'bakery'), ('tea', 'drinks');
+  CREATE OR REPLACE TABLE taps (user VARCHAR, ts TIMESTAMP);
+  INSERT INTO taps VALUES
+    ('ann', '2026-09-29 10:00:05'), ('ann', '2026-09-29 10:00:35'),
+    ('bob', '2026-09-29 10:00:50'), ('ann', '2026-09-29 10:01:20'),
+    ('bob', '2026-09-29 10:01:40'), ('bob', '2026-09-29 10:02:30')
+after: SELECT item, n, total FROM spend_by_item ORDER BY item
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+`CREATE MATERIALIZED VIEW` names a query and keeps its rows up to date. Most views take each new row in
+the same commit that writes it, so the next read already has it. Use one where you would run the same
+query again and again, such as a total per item.
+
+Here is the most common use, a total per item that is kept as the orders come in:
+
+<Ways
+  ours
+  sql={`-- Count and total the orders of each item, kept up to date
+    CREATE MATERIALIZED VIEW spend_by_item AS
+      SELECT item, count(*) AS n, sum(amount) AS total
+      FROM orders
+      GROUP BY item;`}
+  python={`# Count and total the orders of each item, kept up to date
+    db.view(
+        "spend_by_item",
+        """
+        SELECT item, count(*) AS n, sum(amount) AS total
+        FROM orders
+        GROUP BY item
+        """,
+        materialized=True,
+    )`}
+  javascript={`// Count and total the orders of each item, kept up to date
+    await db.view(
+      "spend_by_item",
+      "SELECT item, count(*) AS n, sum(amount) AS total "
+        + "FROM orders GROUP BY item",
+      { materialized: true }
+    );`}
+/>
+
+```text
++------+---+-------+
+| item | n | total |
++------+---+-------+
+| cake | 1 | 4.00  |
+| pie  | 1 | 9.00  |
+| tea  | 2 | 9.75  |
++------+---+-------+
+```
+
+A row added later is in the view as soon as it is written:
+
+```sql
+-- Start from no view of this name
+DROP MATERIALIZED VIEW IF EXISTS spend_by_item;
+
+-- The view, made from the orders as they are
+CREATE MATERIALIZED VIEW spend_by_item AS
+  SELECT item, count(*) AS n, sum(amount) AS total
+  FROM orders
+  GROUP BY item;
+
+-- Another cake is sold
+INSERT INTO orders VALUES (5, 'cake', 1, 4.50);
+
+-- The view has the new order already
+SELECT item, n, total FROM spend_by_item ORDER BY item;
+```
+
+```text
++------+---+-------+
+| item | n | total |
++------+---+-------+
+| cake | 2 | 8.50  |
+| pie  | 1 | 9.00  |
+| tea  | 2 | 9.75  |
++------+---+-------+
+```
+
+In the examples, `orders` is what was sold, `items` is the aisle each item is on, and `taps` is when
+each person tapped in. Each example starts from these rows:
+
+```sql
+-- What was sold
+SELECT * FROM orders ORDER BY id;
+
+-- The aisle of each item
+SELECT * FROM items ORDER BY item;
+
+-- When each person tapped in
+SELECT * FROM taps ORDER BY user, ts;
+```
+
+```text
++----+------+-----+--------+
+| id | item | qty | amount |
++----+------+-----+--------+
+| 1  | tea  | 2   | 6.50   |
+| 2  | cake | 1   | 4.00   |
+| 3  | tea  | 1   | 3.25   |
+| 4  | pie  | 3   | 9.00   |
++----+------+-----+--------+
++------+---------+
+| item | aisle   |
++------+---------+
+| cake | bakery  |
+| pie  | bakery  |
+| tea  | drinks  |
++------+---------+
++------+---------------------+
+| user | ts                  |
++------+---------------------+
+| ann  | 2026-09-29T10:00:05 |
+| ann  | 2026-09-29T10:00:35 |
+| ann  | 2026-09-29T10:01:20 |
+| bob  | 2026-09-29T10:00:50 |
+| bob  | 2026-09-29T10:01:40 |
+| bob  | 2026-09-29T10:02:30 |
++------+---------------------+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+CREATE [OR REPLACE] MATERIALIZED VIEW [IF NOT EXISTS] view
+  [(PRIMARY KEY (…)
+    | [CONSTRAINT name] CHECK (condition) [ON VIOLATION DROP ROW | FAIL]
+    | [CONSTRAINT name] EXPECT (condition)), …]
+  [WITH (option = value, …)]
+  [SCHEDULE '1 minute' | 'cron 0 2 * * * UTC' | AFTER task, …]
+  AS SELECT …
+  [EMIT FINAL];
+```
+
+Only the name and `AS SELECT` are needed. Everything else is optional.
+
+| Option | What it does |
+|---|---|
+| [A view of some rows](#a-view-of-some-rows) | A filter and a list of columns. Each new row that passes is added. |
+| [A view over a join](#a-view-over-a-join) | Two tables joined. A row of either table is kept as it arrives. |
+| [Totals per group](#totals-per-group) | `GROUP BY` keeps one row per group, with its running totals. |
+| [OR REPLACE](#replace-the-view) | Replaces the view of that name with the new query. |
+| [IF NOT EXISTS](#keep-the-view-if-it-exists) | Makes the view only when the name is free. |
+| [CHECK … ON VIOLATION DROP ROW](#drop-the-rows-that-break-a-rule) | Leaves out a row that breaks the rule, and counts it. |
+| [CHECK](#refuse-the-write-that-breaks-a-rule) | Refuses the write that brings a row that breaks the rule. The default. |
+| [EXPECT](#count-the-rows-that-break-a-rule) | Keeps a row that breaks the rule, and counts it. |
+| [PRIMARY KEY](/pondra/guides/flows/#the-newest-row-per-key-scd-type-1) | Keeps each key's newest row. |
+| [scd](/pondra/guides/flows/#history-per-key-scd-type-2) | With a key, `scd = 2` keeps every version of each key. `scd = 0` keeps its first row. |
+| [sequence_by](/pondra/guides/flows/#history-per-key-scd-type-2) | The column that says which row of a key is the newer one. |
+| [track](/pondra/sql/table-options/#materialized-views) | With `scd = 2`, the columns whose change opens a new version. |
+| [delete_when](/pondra/sql/table-options/#materialized-views) | A row that this condition holds for ends its key, and is not shown. |
+| [join, time, within_secs](/pondra/sql/table-options/#stream-joins) | Pairs the rows of two tables as they arrive, within a time of each other. |
+| [start](/pondra/sql/table-options/#materialized-views) | For a view over a Kafka topic, where to start reading. |
+| [label](/pondra/guides/measures/#say-what-it-means) | `WITH (label = '…')` after an output says what it means. |
+| [EMIT FINAL](#each-window-once-its-over) | Keeps each window or session once it is over. |
+| [lateness](#lateness) | How far out of order a row may arrive and still count. |
+| [idle](#idle-time) | Moves the watermark on when a stream goes quiet. |
+| [HOP](#sliding-windows) | Windows as long as their size, starting every slide. |
+| [SESSION](#sessions) | One key's rows, split where the gap between them is too long. |
+| [SCHEDULE '1 minute'](#every-interval) | Moves the view at most once each interval. |
+| [SCHEDULE 'cron …', AFTER task](#cron-and-tasks) | Moves the view at each cron tick, or once a task has ended well. |
+| [Measures](/pondra/guides/measures/#in-a-materialized-view) | An `AS MEASURE` column in its select, with no `GROUP BY`. |
+| [EXPLAIN](#see-how-it-would-be-kept) | Says how the view would be kept, and makes nothing. |
+| [view_check](#check-it-against-its-query) | The rows where the view and its query now differ. |
+| [REFRESH](#refresh-it-now) | Runs a view that runs its query again, now. |
+| [DETACH](#detach-keep-the-rows-as-a-table) | Its rows stop following and stay, as a table. |
+| [DROP](#drop-it) | Removes the view. |
+
+## Which rows it keeps
+
+Each option here is a kind of query. The one in the intro is a total per group.
+
+### A view of some rows
+
+A filter and a list of columns. Each new row that passes the filter is added to the view.
+
+**When to use it:** you want one part of a table, and it must stay current.
+
+<Ways
+  ours
+  sql={`-- The orders of more than one, kept as they arrive
+    CREATE MATERIALIZED VIEW big_orders AS
+      SELECT id, item, amount
+      FROM orders
+      WHERE qty > 1;`}
+  python={`# The orders of more than one, kept as they arrive
+    db.view(
+        "big_orders",
+        "SELECT id, item, amount FROM orders WHERE qty > 1",
+        materialized=True,
+    )`}
+  javascript={`// The orders of more than one, kept as they arrive
+    await db.view(
+      "big_orders",
+      "SELECT id, item, amount FROM orders WHERE qty > 1",
+      { materialized: true }
+    );`}
+  after={`SELECT id, item, amount FROM big_orders ORDER BY id`}
+/>
+
+```text
++----+------+--------+
+| id | item | amount |
++----+------+--------+
+| 1  | tea  | 6.50   |
+| 4  | pie  | 9.00   |
++----+------+--------+
+```
+
+### A view over a join
+
+Two tables joined on a column. The view holds the joined rows, and each new row of either table is joined in
+as it arrives.
+
+**When to use it:** a report needs a value from another table, every time it is read.
+
+<Ways
+  ours
+  sql={`-- Each order with the aisle its item is on
+    CREATE MATERIALIZED VIEW aisle_orders AS
+      SELECT o.id, i.aisle, o.amount
+      FROM orders o
+      JOIN items i ON o.item = i.item;`}
+  python={`# Each order with the aisle its item is on
+    (
+        db.table("orders")
+        .join(db.table("items"), on="item")
+        .select("id", "aisle", "amount")
+        .to_view("aisle_orders", materialized=True)
+    )`}
+  javascript={`// Each order with the aisle its item is on
+    await db.view(
+      "aisle_orders",
+      "SELECT o.id, i.aisle, o.amount "
+        + "FROM orders o JOIN items i ON o.item = i.item",
+      { materialized: true }
+    );`}
+  after={`SELECT id, aisle, amount FROM aisle_orders ORDER BY id`}
+/>
+
+```text
++----+--------+--------+
+| id | aisle  | amount |
++----+--------+--------+
+| 1  | drinks | 6.50   |
+| 2  | bakery | 4.00   |
+| 3  | drinks | 3.25   |
+| 4  | bakery | 9.00   |
++----+--------+--------+
+```
+
+### Totals per group
+
+`GROUP BY` keeps one row per group. Each new row is added into its group's row, so the totals are current
+as the rows arrive.
+
+**When to use it:** you read a total or a count per item, per user or per day.
+
+<Ways
+  ours
+  sql={`-- Count and total the orders of each item, kept up to date
+    CREATE MATERIALIZED VIEW spend_by_item AS
+      SELECT item, count(*) AS n, sum(amount) AS total
+      FROM orders
+      GROUP BY item;`}
+  python={`# Count and total the orders of each item, kept up to date
+    db.view(
+        "spend_by_item",
+        """
+        SELECT item, count(*) AS n, sum(amount) AS total
+        FROM orders
+        GROUP BY item
+        """,
+        materialized=True,
+    )`}
+  javascript={`// Count and total the orders of each item, kept up to date
+    await db.view(
+      "spend_by_item",
+      "SELECT item, count(*) AS n, sum(amount) AS total "
+        + "FROM orders GROUP BY item",
+      { materialized: true }
+    );`}
+/>
+
+```text
++------+---+-------+
+| item | n | total |
++------+---+-------+
+| cake | 1 | 4.00  |
+| pie  | 1 | 9.00  |
+| tea  | 2 | 9.75  |
++------+---+-------+
+```
+
+## Making it again
+
+### Replace the view
+
+`OR REPLACE` replaces the view of that name with the new query. The view keeps its name, and the rows show the
+new query's answer.
+
+**When to use it:** the question changes, and readers should keep using the same name.
+
+<Ways
+  ours
+  sql={`-- Sum the quantities instead, under the same name
+    CREATE OR REPLACE MATERIALIZED VIEW spend_by_item AS
+      SELECT item, count(*) AS n, sum(qty) AS total
+      FROM orders
+      GROUP BY item;`}
+/>
+
+```text
++------+---+-------+
+| item | n | total |
++------+---+-------+
+| cake | 1 | 1     |
+| pie  | 1 | 3     |
+| tea  | 2 | 3     |
++------+---+-------+
+```
+
+### Keep the view if it exists
+
+`IF NOT EXISTS` makes the view only when no object has its name. A script that runs again then does nothing
+to a view that is already there.
+
+**When to use it:** a setup script runs on every start, and must not fail the second time.
+
+<Ways
+  ours
+  sql={`-- Make the view, unless it is already there
+    CREATE MATERIALIZED VIEW IF NOT EXISTS spend_by_item AS
+      SELECT item, count(*) AS n, sum(amount) AS total
+      FROM orders
+      GROUP BY item;`}
+/>
+
+```text
++------+---+-------+
+| item | n | total |
++------+---+-------+
+| cake | 1 | 4.00  |
+| pie  | 1 | 9.00  |
+| tea  | 2 | 9.75  |
++------+---+-------+
+```
+
+## Checks
+
+A check is a rule that each row of the view must meet. It is tested as the rows are written. A row
+breaks the rule when the condition is false. A `NULL` passes, as it does in Postgres.
+
+### Drop the rows that break a rule
+
+`CHECK (…) ON VIOLATION DROP ROW` leaves a breaking row out of the view. The row is counted, and kept in
+`pondra.rejects`.
+
+**When to use it:** a bad row should not reach the view, but the write should still go through.
+
+<Ways
+  ours
+  sql={`-- Keep only the orders of 5 or more, and count the rest
+    CREATE MATERIALIZED VIEW big_items (
+      CONSTRAINT enough CHECK (amount >= 5) ON VIOLATION DROP ROW
+    ) AS
+      SELECT id, item, amount
+      FROM orders;`}
+  after={`SELECT id, item, amount FROM big_items ORDER BY id`}
+/>
+
+```text
++----+------+--------+
+| id | item | amount |
++----+------+--------+
+| 1  | tea  | 6.50   |
+| 4  | pie  | 9.00   |
++----+------+--------+
+```
+
+### Refuse the write that breaks a rule
+
+`CHECK (…)` with no `ON VIOLATION` refuses the write that brings a row that breaks it. It is the
+default. Nothing from that write is kept.
+
+**When to use it:** a bad row means the load itself is wrong, and should stop.
+
+<Ways
+  ours
+  sql={`-- Every order must be under 1000
+    CREATE MATERIALIZED VIEW small_orders (
+      CONSTRAINT small CHECK (amount < 1000)
+    ) AS
+      SELECT id, item, amount
+      FROM orders;`}
+  after={`SELECT id, item, amount FROM small_orders ORDER BY id`}
+/>
+
+```text
++----+------+--------+
+| id | item | amount |
++----+------+--------+
+| 1  | tea  | 6.50   |
+| 2  | cake | 4.00   |
+| 3  | tea  | 3.25   |
+| 4  | pie  | 9.00   |
++----+------+--------+
+```
+
+A later order of 5000 would be refused, and the table would keep its rows as they were:
+
+```sql norun
+-- An order of 5000 breaks the check
+INSERT INTO orders VALUES (5, 'ham', 1, 5000.00);
+-- ERROR 23514: new row for relation "small_orders" violates check constraint "small":
+--   CHECK (amount < 1000)
+```
+
+### Count the rows that break a rule
+
+`EXPECT (…)` keeps a breaking row, and counts it. It has no `ON VIOLATION`, since nothing is left out.
+
+**When to use it:** you want to know how many rows are wrong, and still see every row.
+
+<Ways
+  ours
+  sql={`-- Keep every order, and count the ones under 5
+    CREATE MATERIALIZED VIEW checked_orders (
+      CONSTRAINT enough EXPECT (amount >= 5)
+    ) AS
+      SELECT id, item, amount
+      FROM orders;`}
+  after={`SELECT id, item, amount FROM checked_orders ORDER BY id`}
+/>
+
+```text
++----+------+--------+
+| id | item | amount |
++----+------+--------+
+| 1  | tea  | 6.50   |
+| 2  | cake | 4.00   |
+| 3  | tea  | 3.25   |
+| 4  | pie  | 9.00   |
++----+------+--------+
+```
+
+`pondra.checks` counts the breaks of each check, in the same commits as the rows. The two orders under 5
+are counted for `enough`.
+
+A check goes on a view with no `GROUP BY`. A grouped view keeps partial sums, not totals, so its totals
+can't be checked there. See [Flows](/pondra/guides/flows/#checks) for the rest.
+
+## Windows and sessions
+
+A window keeps each time bucket once it is over. A session keeps one key's run of rows once the gap after
+it has passed. Both need `EMIT FINAL`.
+
+A window view fills a moment after its rows are written, and a query run at once would not see it yet. So
+each example here waits for its rows with `wait_for`:
+
+```python
+import time
+
+import pondra
+
+# Connect to the node on this machine
+db = pondra.connect("http://localhost:8080")
+
+
+# Wait until a query has n rows: a window is kept a moment after it is over
+def wait_for(sql, n):
+    for _ in range(150):
+        if len(db.sql(sql).rows()) >= n:
+            return
+        time.sleep(0.2)
+    raise TimeoutError(f"{sql}: fewer than {n} rows after 30 s")
+```
+
+### Each window once it is over
+
+`EMIT FINAL` keeps each group of a time bucket once event time has moved past its end. Group by a bucket of
+an event-time column, such as `date_bin`.
+
+**When to use it:** a count per minute is shown once, and must not change after that.
+
+```sql
+-- Start from no view of this name
+DROP MATERIALIZED VIEW IF EXISTS per_minute;
+
+-- Taps per user and minute, each kept once its minute is over
+CREATE MATERIALIZED VIEW per_minute WITH (lateness = '10 seconds') AS
+  SELECT date_bin(INTERVAL '1 minute', ts) AS minute, user, count(*) AS n
+  FROM taps
+  GROUP BY 1, 2
+  EMIT FINAL;
+```
+
+```python
+# The minutes that are over: 10:00 and 10:01
+wait_for("SELECT minute FROM per_minute", 4)
+```
+
+```sql
+SELECT minute, user, n FROM per_minute ORDER BY minute, user;
+```
+
+```text
++---------------------+------+---+
+| minute              | user | n |
++---------------------+------+---+
+| 2026-09-29T10:00:00 | ann  | 2 |
+| 2026-09-29T10:00:00 | bob  | 1 |
+| 2026-09-29T10:01:00 | ann  | 1 |
+| 2026-09-29T10:01:00 | bob  | 1 |
++---------------------+------+---+
+```
+
+The 10:02 minute is still open, so it isn't there yet. Its rows are kept once a later row moves the watermark
+past its end.
+
+### Lateness
+
+`lateness` is how far out of order a row may arrive and still count. The watermark is the newest time in the
+rows, less the lateness. In the example above it is ten seconds. A row later than that is counted in
+`late_rows` in [`pondra.flows`](/pondra/guides/windows/#late-rows), and left out.
+
+**When to use it:** your rows arrive out of order, and the count for a closed minute keeps growing.
+
+```sql
+-- Let rows arrive up to a minute late from now on
+ALTER MATERIALIZED VIEW per_minute SET (lateness = '1 minute');
+```
+
+`RESET (lateness)` takes it back to none. What the view has kept stays as it is.
+
+### Idle time
+
+`idle` moves the watermark on with the clock once no newer row has come for that long. The last window of a
+stream that stops is then kept, and not held back until the next row.
+
+**When to use it:** a stream goes quiet, and its last window must still be kept.
+
+```sql
+-- Taps per minute, with an idle time of 30 seconds
+CREATE MATERIALIZED VIEW per_minute_now WITH (idle = '30 seconds') AS
+  SELECT date_trunc('minute', ts) AS minute, count(*) AS n
+  FROM taps
+  GROUP BY 1
+  EMIT FINAL;
+```
+
+### Sliding windows
+
+`HOP(ts, INTERVAL slide, INTERVAL size)` in the `GROUP BY` keeps windows as long as their size, starting
+every slide. Here a window is two minutes long, and starts every minute.
+
+**When to use it:** you want a rolling count, such as the taps in the last two minutes.
+
+```sql
+-- Start from no view of this name
+DROP MATERIALIZED VIEW IF EXISTS two_minutes;
+
+-- Taps per user, in two-minute windows that start every minute
+CREATE MATERIALIZED VIEW two_minutes AS
+  SELECT user, count(*) AS n
+  FROM taps
+  GROUP BY user, HOP(ts, INTERVAL '1 minute', INTERVAL '2 minutes')
+  EMIT FINAL;
+```
+
+```python
+# The windows that are over: two of them, for each user
+wait_for("SELECT window_start FROM two_minutes", 4)
+```
+
+```sql
+SELECT window_start, window_end, user, n
+FROM two_minutes
+ORDER BY window_start, user;
+```
+
+```text
++---------------------+---------------------+------+---+
+| window_start        | window_end          | user | n |
++---------------------+---------------------+------+---+
+| 2026-09-29T09:59:00 | 2026-09-29T10:01:00 | ann  | 2 |
+| 2026-09-29T09:59:00 | 2026-09-29T10:01:00 | bob  | 1 |
+| 2026-09-29T10:00:00 | 2026-09-29T10:02:00 | ann  | 3 |
+| 2026-09-29T10:00:00 | 2026-09-29T10:02:00 | bob  | 2 |
++---------------------+---------------------+------+---+
+```
+
+Pondra adds `window_start` and `window_end` to the view.
+
+### Sessions
+
+`SESSION(ts, INTERVAL …)` in the `GROUP BY` makes one session of each key's rows, where no gap is longer than
+the interval. Pondra adds `session_start` and `session_end`, and keeps each session once it is over.
+
+**When to use it:** you count visits, or a run of activity, per user, with a break that ends a visit.
+
+```sql
+-- Start from no view of this name
+DROP MATERIALIZED VIEW IF EXISTS sessions_by_user;
+
+-- Visits per user, split where there is a gap of 40 seconds
+CREATE MATERIALIZED VIEW sessions_by_user WITH (lateness = '5 seconds') AS
+  SELECT user, count(*) AS n
+  FROM taps
+  GROUP BY user, SESSION(ts, INTERVAL '40 seconds')
+  EMIT FINAL;
+```
+
+```python
+# The sessions that are over
+wait_for("SELECT user FROM sessions_by_user", 4)
+```
+
+```sql
+SELECT user, n, session_start, session_end
+FROM sessions_by_user
+ORDER BY user, session_start;
+```
+
+```text
++------+---+---------------------+---------------------+
+| user | n | session_start       | session_end         |
++------+---+---------------------+---------------------+
+| ann  | 2 | 2026-09-29T10:00:05 | 2026-09-29T10:01:15 |
+| ann  | 1 | 2026-09-29T10:01:20 | 2026-09-29T10:02:00 |
+| bob  | 1 | 2026-09-29T10:00:50 | 2026-09-29T10:01:30 |
+| bob  | 1 | 2026-09-29T10:01:40 | 2026-09-29T10:02:20 |
++------+---+---------------------+---------------------+
+```
+
+A row that comes after its session was kept is left out. Give `lateness` as long as your rows may be out of
+order.
+
+## When it moves
+
+A view that runs its query again moves with its tables unless its `CREATE` says when. Views kept from each
+write's rows need no schedule.
+
+### Every interval
+
+`SCHEDULE '1 minute'` moves the view at most once a minute. `CREATE` runs the query once, so the view answers
+at once with the rows there are now. After that it moves on the schedule.
+
+**When to use it:** a total over a big table is needed, and a minute's delay is fine.
+
+<Ways
+  ours
+  sql={`-- Work the totals out at most once a minute
+    CREATE MATERIALIZED VIEW spend_by_schedule SCHEDULE '1 minute' AS
+      SELECT item, count(*) AS n, sum(amount) AS total
+      FROM orders
+      GROUP BY item;`}
+  after={`SELECT item, n, total FROM spend_by_schedule ORDER BY item`}
+/>
+
+```text
++------+---+-------+
+| item | n | total |
++------+---+-------+
+| cake | 1 | 4.00  |
+| pie  | 1 | 9.00  |
+| tea  | 2 | 9.75  |
++------+---+-------+
+```
+
+### Cron and tasks
+
+- `SCHEDULE 'cron 0 2 * * * UTC'` moves the view at each tick. A tick does nothing if no table it reads has
+  changed, unless the query calls `now()`.
+- `AFTER load_orders` moves the view once each listed task has ended well, so readers never see half a load.
+  A view that follows a task is never moved by a commit alone.
+- `ALTER MATERIALIZED VIEW v SUSPEND` holds the view still until `ALTER MATERIALIZED VIEW v RESUME`. A view
+  that moves with every commit can't be suspended.
+
+## Keeping and checking
+
+### See how it would be kept
+
+`EXPLAIN CREATE MATERIALIZED VIEW` says how the view would be kept, and why. It makes nothing. Each row is one
+step of the query. `kept` says whether the view takes each change as it is written, works out its groups
+again by key, or runs whole. A grouped view also gets a `key` row, and a `changes` row for its `UPDATE`s
+and `DELETE`s.
+
+**When to use it:** before you make a view, to see whether it will keep up with a busy table.
+
+<Ways
+  ours
+  sql={`-- How the view would be kept, before it is made
+    EXPLAIN CREATE MATERIALIZED VIEW big_plan AS
+      SELECT id, item
+      FROM orders
+      WHERE qty > 1;`}
+/>
+
+```text
++-----------+-------------------------------------------------------------------------------+
+| plan_type | plan                                                                          |
++-----------+-------------------------------------------------------------------------------+
+| kept      | from each change: a write's rows are worked into it in the write's own commit |
+| follows   | row by row: each row follows its source row's changes                         |
+| node      | projection: row by row; per changed row, that row alone                       |
+| node      | filter: row by row; per changed row, that row alone                           |
+| node      | scan of its source: row by row; per changed row, that row alone               |
++-----------+-------------------------------------------------------------------------------+
+```
+
+### Check it against its query
+
+`view_check('v')` gives the rows where the view as kept and its query run now differ. Each has a
+`_change_type`. When the view is right it gives no rows.
+
+**When to use it:** you suspect a view has drifted from its query, and want to see where.
+
+```sql
+-- A total per item, to check
+CREATE MATERIALIZED VIEW spend_checked AS
+  SELECT item, count(*) AS n, sum(amount) AS total
+  FROM orders
+  GROUP BY item;
+
+-- No rows: the view is as its query says
+SELECT * FROM view_check('spend_checked');
+```
+
+### Refresh it now
+
+`REFRESH MATERIALIZED VIEW v` runs a view that runs its query again, whatever its schedule says. The statement
+answers once the view is worked out, so a read after it sees the new rows.
+
+**When to use it:** a scheduled view must be current before a report is made.
+
+```sql
+-- Start from no view and no table of this name
+DROP MATERIALIZED VIEW IF EXISTS hourly_spend;
+DROP TABLE IF EXISTS sales;
+
+-- A table of sales
+CREATE OR REPLACE TABLE sales (item VARCHAR, amount DECIMAL(8,2));
+
+-- Two sales to start with
+INSERT INTO sales VALUES ('tea', 6.50), ('cake', 4.00);
+
+-- A view that is worked out once an hour
+CREATE MATERIALIZED VIEW hourly_spend SCHEDULE '1 hour' AS
+  SELECT item, sum(amount) AS total
+  FROM sales
+  GROUP BY item;
+
+-- A sale that the next hour would pick up
+INSERT INTO sales VALUES ('tea', 3.25);
+
+-- Work the view out now, rather than at the next hour
+REFRESH MATERIALIZED VIEW hourly_spend;
+
+-- The totals, as the view has them now
+SELECT item, total FROM hourly_spend ORDER BY item;
+```
+
+```text
++------+-------+
+| item | total |
++------+-------+
+| cake | 4.00  |
+| tea  | 9.75  |
++------+-------+
+```
+
+`REFRESH` doesn't wait for a window or a session to fill. Those are kept a moment after their rows, so use
+`wait_for` as the windows above do.
+
+### Detach: keep the rows as a table
+
+`ALTER MATERIALIZED VIEW v DETACH` stops the rows following the query. They stay, as a table of that name.
+
+**When to use it:** you want to keep a snapshot of a view, and let the source change without it.
+
+```sql
+-- Start from no view and no table of this name
+DROP MATERIALIZED VIEW IF EXISTS big_frozen;
+DROP TABLE IF EXISTS big_frozen;
+
+-- The big orders, kept as a view
+CREATE MATERIALIZED VIEW big_frozen AS
+  SELECT id, item, amount
+  FROM orders
+  WHERE amount > 5;
+
+-- Its rows stop following the query, and stay as a table
+ALTER MATERIALIZED VIEW big_frozen DETACH;
+
+-- The table, as it is now
+SELECT id, item, amount FROM big_frozen ORDER BY id;
+```
+
+```text
++----+------+--------+
+| id | item | amount |
++----+------+--------+
+| 1  | tea  | 6.50   |
+| 4  | pie  | 9.00   |
++----+------+--------+
+```
+
+A detached view is a table, so `DROP TABLE` removes it. A view that keeps time windows (`date_bin`) is refused: its open windows would be left half counted. Make a table of what it has, then drop the view.
+
+### Drop it
+
+`DROP MATERIALIZED VIEW v` removes the view and its rows. A view that another view or a task follows can't be
+dropped until those are dropped first.
+
+**When to use it:** the view is no longer read by anything.
+
+```sql
+-- A view of the orders per item
+CREATE MATERIALIZED VIEW spend_gone AS
+  SELECT item, count(*) AS n
+  FROM orders
+  GROUP BY item;
+
+-- Remove the view and its rows
+DROP MATERIALIZED VIEW spend_gone;
+```
+
+## Whole jobs
+
+Two real tasks that use several options together.
+
+### Keep the rows that pass a rule, and count the rest
+
+Readings come in from a sensor. Readings below zero are wrong, so they are left out of the view, and the
+count of them is kept in `pondra.checks`.
+
+```sql
+-- Start from no view and no table of this name
+DROP MATERIALIZED VIEW IF EXISTS valid_readings;
+DROP TABLE IF EXISTS readings;
+
+-- Readings from a sensor, one of them below zero
+CREATE TABLE readings (sensor VARCHAR, reading DOUBLE);
+
+-- The readings to load
+INSERT INTO readings VALUES ('a', 1.5), ('b', -2.0), ('a', 0.5);
+
+-- Only the readings that are not negative
+CREATE MATERIALIZED VIEW valid_readings (
+  CONSTRAINT not_negative CHECK (reading >= 0) ON VIOLATION DROP ROW
+) AS
+  SELECT sensor, reading
+  FROM readings;
+
+-- The readings kept
+SELECT sensor, reading
+FROM valid_readings
+ORDER BY sensor, reading;
+
+-- How many readings the check left out
+SELECT rule, failed_rows
+FROM pondra.checks
+WHERE object = 'valid_readings';
+```
+
+```text
++--------+---------+
+| sensor | reading |
++--------+---------+
+| a      | 0.5     |
+| a      | 1.5     |
++--------+---------+
++--------------+-------------+
+| rule         | failed_rows |
++--------------+-------------+
+| not_negative | 1           |
++--------------+-------------+
+```
+
+### Total a table on a schedule, and check the total
+
+A sales table is totalled once an hour. Before a report uses the total, it is checked against its query.
+
+```sql
+-- Start from no view and no table of this name
+DROP MATERIALIZED VIEW IF EXISTS hourly_spend;
+DROP TABLE IF EXISTS sales;
+
+-- A table of sales, with two sales in it
+CREATE OR REPLACE TABLE sales (item VARCHAR, amount DECIMAL(8,2));
+
+-- The two sales
+INSERT INTO sales VALUES ('tea', 6.50), ('cake', 4.00);
+
+-- Totalled once an hour
+CREATE MATERIALIZED VIEW hourly_spend SCHEDULE '1 hour' AS
+  SELECT item, sum(amount) AS total
+  FROM sales
+  GROUP BY item;
+
+-- Work the totals out now, rather than at the next hour
+REFRESH MATERIALIZED VIEW hourly_spend;
+
+-- No rows: the totals are as their query says, so a report can use them
+SELECT * FROM view_check('hourly_spend');
+```
+
+## What it answers
+
+The view is made, and the answer says what kept it and how to see more:
+
+```text
+{"view":"spend_by_item","materialized":true,"notice":"how spend_by_item is kept: from each change: a write's rows are worked into it in the write's own commit; EXPLAIN CREATE MATERIALIZED VIEW shows how each step is kept"}
+```
+
+## Good to know
+
+- A window or a session fills a moment after its rows are written. Wait for it, as the examples above do.
+- An `UPDATE` or `DELETE` of a window's or a session's source is refused (`2BP01`) while the view exists. Drop
+  the view first, or change a copy of the table.
+- A view that another materialized view follows can't be dropped (`2BP01`). Drop the one that follows first,
+  or use `DROP MATERIALIZED VIEW … CASCADE` to drop them together.
+- Pondra picks how each view is kept from its query. [`EXPLAIN`](#see-how-it-would-be-kept) says which before
+  the view is made, and `pondra.flows` says it afterwards.
+- The query may read a CTE (`WITH t AS (…)`), a plain view, or a measure (`AS MEASURE`, when there is no
+  `GROUP BY`). See [Measures](/pondra/guides/measures/#in-a-materialized-view).
+
+## Related
+
+- [Views kept current](/pondra/guides/views/): how each view is kept, and when it moves.
+- [Windows and sessions](/pondra/guides/windows/): lateness, idle time and the rows that arrive late.
+- [CREATE VIEW](/pondra/sql/create-view/): a view that keeps its query and no rows.
+- [Flows](/pondra/guides/flows/): the checks, the newest row per key and history per key.

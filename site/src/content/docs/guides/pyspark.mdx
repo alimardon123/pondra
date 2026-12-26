@@ -10,7 +10,8 @@ moves to Pondra by changing its imports. There is no JVM and no Spark in it: eac
 SQL statement that a Pondra node runs.
 
 ```python
-from pondra.spark import SparkSession, functions as F, Window   # was: from pyspark.sql import …
+# Was: from pyspark.sql import …
+from pondra.spark import SparkSession, functions as F, Window
 ```
 
 ## Connect
@@ -23,6 +24,7 @@ from pondra.spark import SparkSession, functions as F, Window   # was: from pysp
     ```python
     from pondra.spark import SparkSession, functions as F, Window
 
+    # Connect Spark to the node on this machine
     spark = SparkSession.builder.remote("pondra://localhost:8080").getOrCreate()
     ```
   </TabItem>
@@ -40,17 +42,27 @@ A token goes in as `.config("spark.pondra.token", "…")`.
 `createDataFrame` takes rows and column names. `write.saveAsTable` makes a lake table.
 
 ```python
+# Four orders, saved as a table
 orders = spark.createDataFrame(
-    [(1, "ann", "tea", 2, 3.5), (2, "bob", "cake", 1, 4.5), (3, "ann", "tea", 1, 3.5), (4, "cy", "coffee", 3, 3.0)],
-    ["id", "user", "item", "qty", "price"])
+    [
+        (1, "ann", "tea", 2, 3.5),
+        (2, "bob", "cake", 1, 4.5),
+        (3, "ann", "tea", 1, 3.5),
+        (4, "cy", "coffee", 3, 3.0),
+    ],
+    ["id", "user", "item", "qty", "price"],
+)
 orders.write.mode("overwrite").saveAsTable("orders")
 
-top = (spark.table("orders")
-       .where(F.col("qty") > 0)
-       .withColumn("total", F.col("qty") * F.col("price"))
-       .groupBy("user")
-       .agg(F.sum("total").alias("spent"), F.count("*").alias("n"))
-       .orderBy(F.desc("spent")))
+# Spend per user, biggest first
+top = (
+    spark.table("orders")
+    .where(F.col("qty") > 0)
+    .withColumn("total", F.col("qty") * F.col("price"))
+    .groupBy("user")
+    .agg(F.sum("total").alias("spent"), F.count("*").alias("n"))
+    .orderBy(F.desc("spent"))
+)
 top.show()
 ```
 
@@ -66,6 +78,7 @@ rows. The same job is one statement: `spark.sql("SELECT …")` runs SQL, and a D
 temporary view is a name that SQL can read:
 
 ```python
+# Query the temp view with SQL, as a pandas frame
 top.createOrReplaceTempView("top")
 spark.sql("SELECT user FROM top WHERE spent > 5 ORDER BY user").toPandas()
 ```
@@ -80,11 +93,19 @@ fractional (`7 / 2` is 3.5; two DECIMALs keep Spark's places), a cast to an inte
 a cast written as its type's name (`int(x)`, `float('NaN')`, `string(x)`).
 
 ```python
-spark.sql("""
-  SELECT `user`, floor(price) AS whole, substring(item, -2) AS tail, qty DIV 2 AS pairs
-  FROM orders
-  WHERE item RLIKE '^t|^c' AND `user` != "bob" AND !(qty <=> NULL)
-  ORDER BY id""").toPandas()
+# A query in Spark SQL, with its own quoting
+query = """
+    SELECT
+      `user`,
+      floor(price) AS whole,
+      substring(item, -2) AS tail,
+      qty DIV 2 AS pairs
+    FROM orders
+    WHERE item RLIKE '^t|^c' AND `user` != "bob" AND !(qty <=> NULL)
+    ORDER BY id
+    """
+
+spark.sql(query).toPandas()
 ```
 
 ```text
@@ -100,14 +121,45 @@ grammar ([SQL](/pondra/sql/statements/#queries)), and `SET language = 'spark'` r
 in it ([settings](/pondra/sql/statements/#settings-and-prepared-statements); an `INSERT` into an `INT` column
 rounds there: see [where it differs](/pondra/reference/pyspark/#where-it-differs-from-pyspark)).
 
+### Pondra's own SQL
+
+`spark.sql` reads Spark SQL only. For what Spark's SQL has no words for, such as a measure or `INSERT … ON CONFLICT`,
+use `spark.con`, the connection under the session. Its `sql` takes Pondra's own SQL, `createDataFrame` makes the
+answer a Spark DataFrame, and `spark.sql` reads that DataFrame by the name you give it:
+
+```python
+# A measure, in Pondra's own SQL, as a Spark DataFrame
+spend = spark.createDataFrame(
+    spark.con.sql("SELECT item, sum(qty * price) AS MEASURE spent FROM orders")
+)
+
+# Spark SQL reads it by name
+spark.sql("SELECT * FROM {spend} ORDER BY item", spend=spend).toPandas()
+```
+
+```text
+     item  spent
+0    cake    4.5
+1  coffee    9.0
+2     tea   10.5
+```
+
+### Windows
+
 Windows and column functions are PySpark's:
 
 ```python
+# A window per user, in id order
 w = Window.partitionBy("user").orderBy("id")
-(spark.table("orders")
-      .withColumn("nth", F.row_number().over(w))
-      .withColumn("prev_qty", F.lag("qty").over(w))
-      .orderBy("id").toPandas())
+
+# Each order with the one before it for its user
+(
+    spark.table("orders")
+    .withColumn("nth", F.row_number().over(w))
+    .withColumn("prev_qty", F.lag("qty").over(w))
+    .orderBy("id")
+    .toPandas()
+)
 ```
 
 ```text
@@ -125,9 +177,12 @@ with Spark's spelling. A URL needs a secret that covers it, or a node started fo
 which may also read your own paths.
 
 ```python norun
+# Read Parquet, CSV and Delta files from S3
 df = spark.read.parquet("s3://my-bucket/events/")
 df = spark.read.option("header", "true").csv("s3://my-bucket/raw/*.csv")
 sales = spark.read.format("delta").load("s3://my-bucket/warehouse/sales")
+
+# Write a partitioned Parquet export, and append to a Delta table
 top.write.mode("overwrite").partitionBy("user").parquet("s3://my-bucket/exports/top")
 top.write.mode("append").format("delta").save("s3://my-bucket/warehouse/top")
 ```
@@ -141,13 +196,25 @@ top.write.mode("append").format("delta").save("s3://my-bucket/warehouse/top")
 ```python
 from pondra.spark import DeltaTable
 
-spark.createDataFrame([("ann", "Oslo"), ("bob", "Lima")], ["user", "city"]).write.saveAsTable("people")
+# A people table from two rows
+spark.createDataFrame(
+    [("ann", "Oslo"), ("bob", "Lima")], ["user", "city"]
+).write.saveAsTable("people")
+
+# Updates: bob moves, and cy is new
 updates = spark.createDataFrame([("bob", "Rome"), ("cy", "Paris")], ["user", "city"])
-(DeltaTable.forName(spark, "people").alias("t")
+
+# Merge the updates in: change the matches, add the new users
+(
+    DeltaTable.forName(spark, "people")
+    .alias("t")
     .merge(updates.alias("s"), "t.user = s.user")
     .whenMatchedUpdate(set={"city": "s.city"})
     .whenNotMatchedInsertAll()
-    .execute())
+    .execute()
+)
+
+# Delete ann, then read the table
 DeltaTable.forName(spark, "people").delete("user = 'ann'")
 spark.table("people").orderBy("user").toPandas()
 ```
@@ -166,27 +233,41 @@ made when first used, and its imports, helper functions and constants go with it
 file or notebook, where Python can read its source:
 
 ```bash
+# Write a script with three kinds of Python function
 cat > udfs.py <<'EOF'
 import re
 from pondra.spark import SparkSession, functions as F
 
+# Connect to the node on this machine
 spark = SparkSession.builder.remote("pondra://localhost:8080").getOrCreate()
 
+
+# A row function: one value at a time
 @F.udf("string")
 def shout(s):
     return re.sub(r"[aeiou]", "*", s.upper())
 
-@F.pandas_udf("double")                   # called once a batch, with pandas Series
+
+# A batch function, called once a batch with pandas Series
+@F.pandas_udf("double")
 def with_tax(price):
     return price * 1.2
 
+
+# A lambda, registered by name for SQL
 spark.udf.register("half", lambda x: x / 2.0, "double")
 
-(spark.table("orders")
-      .select("id", shout("item").alias("loud"), with_tax("price").alias("gross"))
-      .orderBy("id").show())
+# Apply both functions, then the SQL one
+(
+    spark.table("orders")
+    .select("id", shout("item").alias("loud"), with_tax("price").alias("gross"))
+    .orderBy("id")
+    .show()
+)
 spark.sql("SELECT id, half(price) AS h FROM orders ORDER BY id").show()
 EOF
+
+# Run the script
 python3 udfs.py
 ```
 
@@ -211,7 +292,11 @@ Structured Streaming's `readStream` isn't there. A materialized view keeps a que
 rows arrive, and a DataFrame becomes one with `to_view`:
 
 ```python
-spark.table("orders").groupBy("user").agg(F.sum("qty").alias("items")).to_view("items_by_user", materialized=True)
+# Quantity per user, kept as a materialized view
+items = spark.table("orders").groupBy("user").agg(F.sum("qty").alias("items"))
+items.to_view("items_by_user", materialized=True)
+
+# Read it with SQL
 spark.sql("SELECT * FROM items_by_user ORDER BY user").toPandas()
 ```
 

@@ -44,8 +44,15 @@ CREATE TABLE orders (id BIGINT, item VARCHAR, amount DOUBLE);
 import json
 from kafka import KafkaProducer
 
+# Connect to the node's Kafka port
 producer = KafkaProducer(bootstrap_servers="localhost:9092")
-for row in ({"id": 1, "item": "tea", "amount": 7.5}, {"id": 2, "item": "cake", "amount": 4.5}):
+
+# Send two orders, as JSON
+rows = [
+    {"id": 1, "item": "tea", "amount": 7.5},
+    {"id": 2, "item": "cake", "amount": 4.5},
+]
+for row in rows:
     producer.send("orders", json.dumps(row).encode())
 producer.flush()
 ```
@@ -79,6 +86,7 @@ CREATE TABLE notes (_key VARCHAR, _timestamp TIMESTAMP, _value VARCHAR);
 ```
 
 ```python
+# A plain text value, not JSON
 producer.send("notes", key=b"n1", value=b"plain text, not json")
 producer.flush()
 ```
@@ -113,13 +121,31 @@ CREATE TABLE users (id BIGINT PRIMARY KEY, name VARCHAR, plan VARCHAR);
 ```python
 from confluent_kafka import Producer
 
+
+# One change event: its operation, and the row before and after
 def event(op, before, after):
     return json.dumps({"op": op, "before": before, "after": after}).encode()
 
+
+# Connect to the node's Kafka port
 producer = Producer({"bootstrap.servers": "localhost:9092"})
-producer.produce("users", key=b'{"id": 1}', value=event("c", None, {"id": 1, "name": "ann", "plan": "free"}))
-producer.produce("users", key=b'{"id": 2}', value=event("c", None, {"id": 2, "name": "bo", "plan": "free"}))
-producer.produce("users", key=b'{"id": 1}', value=event("u", {"id": 1}, {"id": 1, "name": "ann", "plan": "pro"}))
+
+# Two inserts, an update and a delete, keyed by id
+producer.produce(
+    "users",
+    key=b'{"id": 1}',
+    value=event("c", None, {"id": 1, "name": "ann", "plan": "free"}),
+)
+producer.produce(
+    "users",
+    key=b'{"id": 2}',
+    value=event("c", None, {"id": 2, "name": "bo", "plan": "free"}),
+)
+producer.produce(
+    "users",
+    key=b'{"id": 1}',
+    value=event("u", {"id": 1}, {"id": 1, "name": "ann", "plan": "pro"}),
+)
 producer.produce("users", key=b'{"id": 2}', value=None)
 producer.flush(10)
 ```
@@ -153,8 +179,14 @@ keeps them. A record's value is the row as JSON. A keyed table's key is its key 
 ```python
 from kafka import KafkaConsumer
 
-consumer = KafkaConsumer("users", bootstrap_servers="localhost:9092", group_id=None,
-                         auto_offset_reset="earliest", consumer_timeout_ms=3000)
+# Read the topic from the start, and stop when quiet for 3 seconds
+consumer = KafkaConsumer(
+    "users",
+    bootstrap_servers="localhost:9092",
+    group_id=None,
+    auto_offset_reset="earliest",
+    consumer_timeout_ms=3000,
+)
 for message in consumer:
     print(message.key, message.value)
 consumer.close()
@@ -186,11 +218,24 @@ not a count of records. They last: at a thousand commits a second, 17 years. The
 
 ```python
 producer = KafkaProducer(bootstrap_servers="localhost:9092")
-sent = producer.send("orders", json.dumps({"id": 3, "item": "bun", "amount": 1.5}).encode()).get(timeout=10)
-consumer = KafkaConsumer("orders", bootstrap_servers="localhost:9092", group_id=None, consumer_timeout_ms=3000,
-                         auto_offset_reset="earliest")
+
+# Send one order, and wait for its offset
+sent = producer.send(
+    "orders", json.dumps({"id": 3, "item": "bun", "amount": 1.5}).encode()
+).get(timeout=10)
+
+# Read the topic from the start, and collect the offsets
+consumer = KafkaConsumer(
+    "orders",
+    bootstrap_servers="localhost:9092",
+    group_id=None,
+    consumer_timeout_ms=3000,
+    auto_offset_reset="earliest",
+)
 offsets = [message.offset for message in consumer]
 consumer.close()
+
+# Split the offset into a segment and a row
 segment, row = divmod(sent.offset, 2**24)
 print(sent.offset in offsets, row)
 ```
@@ -219,14 +264,23 @@ CREATE TABLE ticks (n BIGINT);
 import time
 from confluent_kafka import Consumer
 
+# Five ticks, one message each
 producer = Producer({"bootstrap.servers": "localhost:9092"})
 for n in range(5):
     producer.produce("ticks", json.dumps({"n": n}).encode())
 producer.flush(10)
 
+
+# Read up to count ticks for a group, then commit
 def read(group, count):
-    consumer = Consumer({"bootstrap.servers": "localhost:9092", "group.id": group,
-                         "auto.offset.reset": "earliest", "enable.auto.commit": False})
+    consumer = Consumer(
+        {
+            "bootstrap.servers": "localhost:9092",
+            "group.id": group,
+            "auto.offset.reset": "earliest",
+            "enable.auto.commit": False,
+        }
+    )
     consumer.subscribe(["ticks"])
     seen, deadline = [], time.time() + 20
     while len(seen) < count and time.time() < deadline:
@@ -237,6 +291,8 @@ def read(group, count):
     consumer.close()
     return seen
 
+
+# Three runs: two for reports, one for audit
 print(read("reports", 3))
 print(read("reports", 2))
 print(read("audit", 5))
@@ -313,6 +369,7 @@ in to): a plain connection from another machine is closed, and plain is taken fr
 import os
 from kafka import KafkaProducer
 
+# Connect over SASL, with the token as the password
 producer = KafkaProducer(
     bootstrap_servers="kafka.example.com:9092",
     security_protocol="SASL_PLAINTEXT",

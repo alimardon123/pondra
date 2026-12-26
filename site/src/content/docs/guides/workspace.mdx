@@ -17,9 +17,16 @@ schedule, and each run is logged. That is an ETL pipeline with nothing else to i
 Save a SQL file in the lake. `$day` and `$region` are its parameters:
 
 ```bash
+# Save the load, and the day's totals by region
 curl -s -X PUT http://localhost:8080/files/etl/orders.sql --data-binary @- <<'EOF'
+-- Add the order
 INSERT INTO orders VALUES ($day, $region, $amount);
-SELECT region, count(*) AS n, sum(amount) AS total FROM orders WHERE day = $day GROUP BY region;
+
+-- The day's orders and totals, by region
+SELECT region, count(*) AS n, sum(amount) AS total
+FROM orders
+WHERE day = $day
+GROUP BY region;
 EOF
 ```
 
@@ -48,17 +55,27 @@ parameter, and a run given a value for it is refused. Tools and people read the 
 `pondra.parameters`:
 
 ```bash
+# Save the report, with its parameters
 curl -s -X PUT http://localhost:8080/files/etl/by_region.sql --data-binary @- <<'EOF'
 -- The day to load
 DECLARE PARAMETER $day DATE = current_date - 1;
+
 -- Where the orders come from
 DECLARE PARAMETER $region VARCHAR;
-DECLARE $since = $day - 7;   -- the file's own: not a parameter
-SELECT count(*) AS n FROM orders WHERE day BETWEEN $since AND $day AND region = $region;
+
+-- A variable of the file, not a parameter
+DECLARE $since = $day - 7;
+
+-- The orders of the week, in the region
+SELECT count(*) AS n
+FROM orders
+WHERE day BETWEEN $since AND $day
+  AND region = $region;
 EOF
 ```
 
-<Ways sql={`SELECT name, type, "default", required, description FROM pondra.parameters('etl/by_region.sql')`} />
+<Ways ours sql={`SELECT name, type, "default", required, description
+FROM pondra.parameters('etl/by_region.sql')`} />
 
 ```text
  name   | type    | default          | required | description
@@ -68,7 +85,10 @@ EOF
 ```
 
 ```sql
+-- The day before, in the west
 CALL run('etl/by_region.sql', region => 'west');
+
+-- The west, on a given day
 CALL run('etl/by_region.sql', region => 'west', day => '2026-09-29');
 ```
 
@@ -86,6 +106,7 @@ defaults: it runs first, the values given replace its names, then the rest runs;
 set is refused. Its annotations and comments are what `pondra.parameters` says:
 
 ```bash
+# Save the script, with its parameter
 curl -s -X PUT http://localhost:8080/files/etl/score.py --data-binary @- <<'EOF'
 # %% tags=["parameters"]
 region: str = "east"  # where the orders come from
@@ -107,8 +128,11 @@ values given replace them; its SQL cells' `DECLARE PARAMETER`s are parameters to
 the values as `$name`.
 
 ```sql norun
+-- Run a notebook, with its parameter
 CALL run('reports/weekly.ipynb', region => 'west');
-CALL run('notebooks/weekly');           -- notebooks/weekly.ipynb (or, saved before versions, its newest save)
+
+-- Or by name: notebooks/weekly.ipynb (or, saved before versions, its newest save)
+CALL run('notebooks/weekly');
 ```
 
 <Aside>
@@ -122,8 +146,13 @@ Python for them: see [Functions and procedures](/pondra/guides/functions-and-pro
 <Tabs>
 <TabItem label="Python">
 ```python
-import pondra, datetime
+import datetime
+import pondra
+
+# Connect to the node on this machine
 db = pondra.connect("http://localhost:8080")
+
+# Run the file with its three parameters
 db.run("etl/orders.sql", day=datetime.date(2026, 9, 29), region="south", amount=2.0)
 ```
 `db.run` runs a `.sql` file on your machine if there is one at that path, and otherwise the lake's
@@ -132,13 +161,22 @@ file, on the node. `wait=False` starts it there and gives back its run.
 <TabItem label="JavaScript">
 ```js
 import { connect } from "pondra";
+
+// Connect to the node on this machine
 const db = connect("http://localhost:8080");
+
+// Run the file with its three parameters
 await db.run("etl/orders.sql", { day: "2026-09-29", region: "south", amount: 2 });
 ```
 </TabItem>
 <TabItem label="Postgres">
 ```sql
-CALL run('etl/orders.sql', day => DATE '2026-09-29', region => 'south', amount => 2.0);
+CALL run(
+  'etl/orders.sql',
+  day    => DATE '2026-09-29',
+  region => 'south',
+  amount => 2.0
+);
 ```
 </TabItem>
 </Tabs>
@@ -151,7 +189,9 @@ A file may run another with the same `CALL`, and a Python file with `pondra.run`
 chain freely:
 
 ```bash
+# Save the daily batch, which runs the file twice
 curl -s -X PUT http://localhost:8080/files/etl/daily.sql --data-binary @- <<'EOF'
+-- Two regions, on the same day
 CALL run('etl/orders.sql', day => $day, region => 'east', amount => 1.0);
 CALL run('etl/orders.sql', day => $day, region => 'north', amount => 2.0);
 EOF
@@ -160,7 +200,10 @@ EOF
 <Ways sql={`CALL run('etl/daily.sql', day => DATE '2026-09-30')`} />
 
 ```python norun
-pondra.run("etl/orders.sql", day=datetime.date(2026, 9, 29), region="chain", amount=3.0)  # in a .py file
+# In a .py file
+pondra.run(
+    "etl/orders.sql", day=datetime.date(2026, 9, 29), region="chain", amount=3.0
+)
 ```
 
 Runs inside runs stop 16 deep, so a file that runs itself ends with an error, not a loop.
@@ -171,15 +214,29 @@ Runs inside runs stop 16 deep, so a file that runs itself ends with an error, no
 runs it on a schedule ([Tasks](/pondra/guides/tasks/)):
 
 ```sql
-SELECT pondra.start('run', 'etl/orders.sql', day => DATE '2026-09-28', region => 'later', amount => 8.0) AS run;
-CREATE TASK nightly SCHEDULE 'cron 0 2 * * * UTC' AS CALL run('etl/daily.sql', day => current_date - 1);
+-- Start a run of the file
+SELECT pondra.start(
+  'run',
+  'etl/orders.sql',
+  day    => DATE '2026-09-28',
+  region => 'later',
+  amount => 8.0
+) AS run;
+
+-- A task that runs the daily batch at two, every night
+CREATE TASK nightly
+SCHEDULE 'cron 0 2 * * * UTC'
+AS CALL run('etl/daily.sql', day => current_date - 1);
 ```
 
 Every run is a row of `pondra.runs`, named `files/<path>@<version>`: the file, and the version of it
 that ran. Its arguments, who ran it (a task's runs say `task:nightly`), when, and how it went are
 there too:
 
-<Ways sql={`SELECT routine, args, caller, status, error FROM pondra.runs WHERE routine LIKE 'files/%' ORDER BY started DESC LIMIT 5`} />
+<Ways sql={`SELECT routine, args, caller, status, error
+FROM pondra.runs
+WHERE routine LIKE 'files/%'
+ORDER BY started DESC LIMIT 5`} />
 
 - **Retried with a job, a run writes once.** Over HTTP, `POST /sql?job=…`; a task's tick has its
   own. Each statement of the file (and of the files it runs) gets its part of the job.
@@ -235,8 +292,13 @@ push DIR` sends back what changed there: edit them in your editor, commit them w
 in a pull request, then push them to the lake that runs them.
 
 ```bash
+# Copy the workspace to this folder
 pondra workspace pull ws --url http://localhost:8080
+
+# Add a file that counts the orders
 printf 'SELECT count(*) AS orders FROM orders;\n' > ws/etl/count.sql
+
+# Send the changes back to the lake
 pondra workspace push ws --url http://localhost:8080
 ```
 

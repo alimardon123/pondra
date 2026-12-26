@@ -24,7 +24,7 @@ pub(crate) type Columns = BTreeSet<Column>;
 /// The window functions that give tied rows one value.
 const RANKS: &[&str] = &["rank", "dense_rank", "percent_rank", "cume_dist"];
 
-/// Whether `cols`, columns of `plan`, hold the same values, row for row, each time it is read.
+/// Whether `cols`, columns of `plan`, hold the same values, row for row, each time it is read; with none, whether it has as many rows.
 pub(crate) fn steady(plan: &LogicalPlan, cols: &Columns) -> Result<bool> {
     // Whether an input's are, those of `cols` and those the expressions read; false where one of them isn't steady itself.
     macro_rules! from {
@@ -149,7 +149,8 @@ fn reads<'e>(exprs: impl IntoIterator<Item = &'e Expr>) -> Result<Option<Columns
             if let Expr::Column(c) = e {
                 out.insert(c.clone());
             } else if let Some(s) = subquery(e) {
-                same &= steady(s, &all(s.schema()))?;
+                // (an EXISTS asks whether there is a row, not which)
+                same &= steady(s, &if matches!(e, Expr::Exists(_)) { Columns::new() } else { all(s.schema()) })?;
                 out.extend(open(s)?.into_iter().map(|(c, _)| c));
             }
             Ok(TreeNodeRecursion::Continue)
@@ -179,6 +180,7 @@ pub(crate) fn keyed(plan: &LogicalPlan) -> Option<Columns> {
         LogicalPlan::Aggregate(a) => a.schema.columns().into_iter().take(a.group_expr.len()).collect(),
         LogicalPlan::Distinct(Distinct::All(input)) => keyed(input).unwrap_or_else(|| all(input.schema())),
         LogicalPlan::Filter(_) | LogicalPlan::Sort(_) | LogicalPlan::Limit(_) | LogicalPlan::Window(_) | LogicalPlan::Subquery(_) => keyed(plan.inputs().first()?)?,
+        LogicalPlan::Extension(_) if crate::named_once::is_once(plan) => keyed(plan.inputs().first()?)?,
         LogicalPlan::SubqueryAlias(a) => placed(&keyed(&a.input)?, a.input.schema(), &a.schema),
         LogicalPlan::Projection(p) => {
             let named = p.schema.columns();
@@ -223,6 +225,7 @@ fn pins(plan: &LogicalPlan, keys: &Columns, cols: &Columns) -> bool {
 /// Whether rows of `plan` that tie in the order it gives them in are alike in `cols`.
 fn settled(plan: &LogicalPlan, cols: &Columns) -> Result<bool> {
     Ok(match plan {
+        _ if cols.is_empty() => true,
         LogicalPlan::Sort(s) => pins(&s.input, &keys(&s.expr), cols),
         LogicalPlan::Projection(p) => match reads(given(cols, &p.schema, &p.expr))? {
             Some(read) => settled(&p.input, &read)?,

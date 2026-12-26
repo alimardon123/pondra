@@ -46,15 +46,26 @@ A statement's writes and queries follow the same [roles](/pondra/reference/http/
 ```python
 import adbc_driver_flightsql.dbapi as flightsql
 
+# Connect with autocommit on
 conn = flightsql.connect("grpc://localhost:8815", autocommit=True)
 
+# A table, then rows into it
 with conn.cursor() as cur:
     cur.execute("CREATE TABLE events (user_id BIGINT, action VARCHAR, amount DOUBLE)")
 with conn.cursor() as cur:
     cur.execute("INSERT INTO events VALUES (1, 'view', 0.0), (2, 'buy', 9.5)")
     print(cur.fetchall())
+
+# Totals per action
 with conn.cursor() as cur:
-    cur.execute("SELECT action, sum(amount) AS total FROM events GROUP BY action ORDER BY action")
+    cur.execute(
+        """
+        SELECT action, sum(amount) AS total
+        FROM events
+        GROUP BY action
+        ORDER BY action
+        """
+    )
     print(cur.fetch_arrow_table().to_pydict())
 ```
 
@@ -70,6 +81,7 @@ A write's answer is one row, `rows`, so `fetchall()` gives `[(2,)]`. `cur.rowcou
 Write a value as `$1`, `$2` and so on (`?` isn't taken), and pass the values beside the SQL:
 
 ```python
+# The actions and amounts of one user, with the id as $1
 with conn.cursor() as cur:
     cur.execute("SELECT action, amount FROM events WHERE user_id = $1", parameters=[2])
     print(cur.fetchall())
@@ -97,10 +109,15 @@ as the examples on this page do.
 ```python
 import adbc_driver_flightsql.dbapi as flightsql
 
+# Autocommit is off here, so the connection is a transaction
 tx = flightsql.connect("grpc://localhost:8815")  # autocommit off: a transaction
+
+# Insert a row, then undo it
 with tx.cursor() as cur:
     cur.execute("INSERT INTO events VALUES (3, 'view', 0.0)")
 tx.rollback()  # the insert is undone
+
+# The count is back to what it was
 with tx.cursor() as cur:
     cur.execute("SELECT count(*) AS n FROM events")
     print(cur.fetchall())
@@ -137,9 +154,12 @@ queries, once unpacked, is refused (`RESOURCE_EXHAUSTED`, `54000`): send smaller
 ```python
 import pyarrow as pa
 
+# A table from Arrow, written as a new table
 users = pa.table({"id": [1, 2, 3], "name": ["ann", "bo", "cy"]})
 with conn.cursor() as cur:
     print(cur.adbc_ingest("users", users, mode="create"))
+
+# Read the names back, in id order
 with conn.cursor() as cur:
     cur.execute("SELECT name FROM users ORDER BY id")
     print(cur.fetch_arrow_table().to_pydict())
@@ -153,6 +173,7 @@ with conn.cursor() as cur:
 Add more rows to it with `append`:
 
 ```python
+# One more row, appended to the table
 more = pa.table({"id": [4], "name": ["di"]})
 with conn.cursor() as cur:
     print(cur.adbc_ingest("users", more, mode="append"))
@@ -165,9 +186,19 @@ with conn.cursor() as cur:
 ### Catalog
 
 ```python
-objects = conn.adbc_get_objects(depth="tables", table_name_filter="events").read_all().to_pylist()
+# The tables named events, with their schema
+objects = (
+    conn.adbc_get_objects(depth="tables", table_name_filter="events")
+    .read_all()
+    .to_pylist()
+)
 for schema in objects[0]["catalog_db_schemas"]:
-    print(schema["db_schema_name"], [(t["table_name"], t["table_type"]) for t in schema["db_schema_tables"]])
+    print(
+        schema["db_schema_name"],
+        [(t["table_name"], t["table_type"]) for t in schema["db_schema_tables"]],
+    )
+
+# The schema, the vendor name and the table types
 print(conn.adbc_get_table_schema("events"))
 print(conn.adbc_get_info()["vendor_name"])
 print(sorted(conn.adbc_get_table_types()))
@@ -220,10 +251,15 @@ for a batch already written.
 import json
 import pyarrow.flight as flight
 
+# Connect the Flight client to the node
 client = flight.FlightClient("grpc://localhost:8815")
 
+
+# Send tables to a path, and return each acknowledgement
 def put(path, *tables):
-    writer, reader = client.do_put(flight.FlightDescriptor.for_path(*path), tables[0].schema)
+    writer, reader = client.do_put(
+        flight.FlightDescriptor.for_path(*path), tables[0].schema
+    )
     for table in tables:
         writer.write_table(table)
     writer.done_writing()
@@ -231,7 +267,11 @@ def put(path, *tables):
     writer.close()
     return [(a["rows"], a["duplicate"]) for a in acks]
 
+
+# A batch of two events
 batch = pa.table({"user_id": [3, 4], "action": ["buy", "view"], "amount": [4.0, 0.0]})
+
+# A key sent again comes back as a duplicate
 print(put(["events"], batch))
 print(put(["events", "shop-1", "1"], batch, batch))
 print(put(["events", "shop-1", "1"], batch, batch))
@@ -260,10 +300,23 @@ recognised. The fourth continues at 3.
 Flight SQL clients get the same from `CommandStatementQuery`. Both need the `read` role.
 
 ```python
+# Read a query's result through a ticket
 def get(ticket):
     return client.do_get(flight.Ticket(json.dumps(ticket)))
 
-print(get({"sql": "SELECT action, count(*) AS n FROM events GROUP BY action ORDER BY action"}).read_all().to_pydict())
+
+# Count the events per action, as a table
+result = get(
+    {
+        "sql": """
+        SELECT action, count(*) AS n
+        FROM events
+        GROUP BY action
+        ORDER BY action
+        """
+    }
+)
+print(result.read_all().to_pydict())
 ```
 
 ```text
@@ -289,7 +342,12 @@ from an ack's `seg` works too. A keyed table's stream has one more column, `_del
 delete, `false` for an update, and null for a row that was only appended.
 
 ```python
-stream = get({"table": "events", "after": 0, "columns": ["user_id", "amount"], "follow": False})
+# Read the events of a table, without following it
+stream = get(
+    {"table": "events", "after": 0, "columns": ["user_id", "amount"], "follow": False}
+)
+
+# Print each chunk: its rows, or its metadata
 for chunk in stream:
     if chunk.data is not None:
         print(chunk.data.to_pydict())
@@ -312,10 +370,15 @@ With `follow` on, the stream stays open, so read it in a loop and stop when you 
 ```python
 import threading, time
 
+# A later send, from another thread
 def later():
     time.sleep(0.5)
-    put(["events", "shop-2", "1"], pa.table({"user_id": [9], "action": ["buy"], "amount": [1.0]}))
+    put(
+        ["events", "shop-2", "1"],
+        pa.table({"user_id": [9], "action": ["buy"], "amount": [1.0]}),
+    )
 
+# Follow the table as new rows arrive
 stream = get({"table": "events", "columns": ["user_id", "amount"]})
 threading.Thread(target=later).start()
 print(stream.read_chunk().data.to_pydict())
@@ -338,9 +401,16 @@ stream.cancel()
 Both need the `read` role.
 
 ```python
+# The flights this server offers
 for info in client.list_flights():
     print(info.descriptor.path, info.schema.names)
-info = client.get_flight_info(flight.FlightDescriptor.for_command(json.dumps({"sql": "SELECT count(*) AS n FROM events"})))
+
+# The flight for a count query, and its ticket
+info = client.get_flight_info(
+    flight.FlightDescriptor.for_command(
+        json.dumps({"sql": "SELECT count(*) AS n FROM events"})
+    )
+)
 print(info.schema.names, info.endpoints[0].ticket.ticket)
 ```
 
@@ -381,20 +451,28 @@ import os
 import pyarrow.flight as flight
 import adbc_driver_flightsql.dbapi as flightsql
 
+# The token comes from the environment
 token = os.environ["PONDRA_TOKEN"]
 
 # pyarrow: the handshake, or the header itself
 client = flight.FlightClient("grpc+tls://db.example.com:8815")
-options = flight.FlightCallOptions(headers=[client.authenticate_basic_token("writer", token)])
-# options = flight.FlightCallOptions(headers=[(b"authorization", f"Bearer {token}".encode())])
-print(client.do_get(flight.Ticket(b'{"sql": "SELECT 1 AS one"}'), options=options).read_all())
+options = flight.FlightCallOptions(
+    headers=[client.authenticate_basic_token("writer", token)]
+)
+# options = flight.FlightCallOptions(
+#     headers=[(b"authorization", f"Bearer {token}".encode())]
+# )
+ticket = flight.Ticket(b'{"sql": "SELECT 1 AS one"}')
+print(client.do_get(ticket, options=options).read_all())
 
-# ADBC: the header, or the user name and password (the password is the token)
+# ADBC: the header
 conn = flightsql.connect(
     "grpc+tls://db.example.com:8815",
     db_kwargs={"adbc.flight.sql.authorization_header": f"Bearer {token}"},
     autocommit=True,
 )
+
+# ADBC: or the user name and password, the password being the token
 conn = flightsql.connect(
     "grpc+tls://db.example.com:8815",
     db_kwargs={"username": "writer", "password": token},

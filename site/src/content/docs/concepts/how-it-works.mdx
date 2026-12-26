@@ -96,9 +96,22 @@ memory, kept current by the leader's stream of commits, so a read doesn't ask th
 metadata.
 
 ```sql
-CREATE TABLE orders (id BIGINT, item VARCHAR, qty INT, amount DOUBLE);
-INSERT INTO orders VALUES (1, 'tea', 2, 7.0), (2, 'cake', 1, 4.5), (3, 'tea', 1, 3.5);
-SELECT count(*) AS orders, sum(amount) AS total FROM orders;
+-- Three orders in one table
+CREATE TABLE orders (
+  id     BIGINT,
+  item   VARCHAR,
+  qty    INT,
+  amount DOUBLE
+);
+
+INSERT INTO orders VALUES
+  (1, 'tea', 2, 7.0),
+  (2, 'cake', 1, 4.5),
+  (3, 'tea', 1, 3.5);
+
+-- Count the orders and add up their amounts
+SELECT count(*) AS orders, sum(amount) AS total
+FROM orders;
 ```
 
 ```text
@@ -113,8 +126,12 @@ SELECT count(*) AS orders, sum(amount) AS total FROM orders;
 already read those rows from the log tail:
 
 ```sql
+-- Write the waiting rows to Parquet
 CHECKPOINT;
-SELECT count(*) AS orders, sum(amount) AS total FROM orders;
+
+-- Count again: the answer is the same
+SELECT count(*) AS orders, sum(amount) AS total
+FROM orders;
 ```
 
 ```text

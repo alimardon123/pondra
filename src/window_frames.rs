@@ -5,12 +5,14 @@
 //! A count, a sum of whole numbers or DECIMALs and an average of them need no adding and taking out (`Exact`): with each row's
 //! total of all the rows before it, a frame's sum is the difference of two. The aggregate then finishes them all at once, from
 //! the partial states it would merge from another node, so a sum past a BIGINT is refused in its own words. A max or a min of
-//! numbers, dates and moments keeps the values that may yet be a frame's (`Best`). Any other aggregate is DataFusion's own accumulator, given the same rows as DataFusion's window gives it (`Fold::Each`).
+//! numbers, dates and moments keeps the values that may yet be a frame's (`Best`). A sum, an average, a variance or a correlation
+//! of DOUBLEs reads its rows itself (`slides::ByRow`). Any other aggregate is DataFusion's own accumulator, given the same rows as DataFusion's window gives it (`Fold::Each`).
 use crate::answer::values_size;
 use crate::checked::unfiltered;
 use crate::order_keys::one_nan;
 use crate::packed_sort::{placed, places, Places};
-use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray, Decimal128Array, Int64Array, RecordBatch, Scalar, UInt32Array, UInt64Array};
+use crate::slides::{self, ByRow};
+use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray, Decimal128Array, Float64Array, Int64Array, RecordBatch, Scalar, UInt32Array, UInt64Array};
 use datafusion::arrow::compute::{cast, take, SortOptions};
 use datafusion::arrow::compute::kernels::numeric::{add, sub};
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Int64Type, Schema};
@@ -199,6 +201,8 @@ pub(crate) struct Frame {
 enum Fold {
     Exact(Exact),
     Best(Best),
+    /// The frame, which has the rows from `at` on still to come, its answer now and the batch at hand's, and what no rows answer.
+    ByRow { frame: Box<dyn ByRow>, at: u64, said: Option<f64>, out: Vec<Option<f64>>, none: Option<f64> },
     /// The accumulator over the frame at hand, the arguments of the rows still to be added or taken out, what the accumulator said
     /// last, and the values for the batch at hand.
     Each { all: Option<Box<dyn Accumulator>>, rows: VecDeque<Kept>, said: ScalarValue, out: Vec<ScalarValue> },
@@ -251,7 +255,7 @@ impl Frame {
         let fold = match &plan.how {
             How::Exact => Fold::Exact(Exact { before: VecDeque::from([(0, 0)]), ..Default::default() }),
             How::Best(key, of) => Fold::Best(Best { key: key.clone(), of: of.clone(), at: 0, places: VecDeque::new(), stand: VecDeque::new(), picks: vec![] }),
-            How::Each => Fold::Each { all: None, rows: VecDeque::new(), said: ScalarValue::Null, out: vec![] },
+            How::Each => by_row(&plan).unwrap_or_else(|| Fold::Each { all: None, rows: VecDeque::new(), said: ScalarValue::Null, out: vec![] }),
         };
         Frame { plan, from: 0, to: 0, fold, keys: VecDeque::new(), keys_at: 0, edges: VecDeque::new() }
     }
@@ -263,6 +267,7 @@ impl Frame {
         match &mut self.fold {
             Fold::Each { rows, .. } => rows.push_back(Kept::new(at, args, batch)),
             Fold::Best(best) => best.places.extend(best.key.of_values(&one_nan(&args[0]))?),
+            Fold::ByRow { frame, .. } => frame.take(&args.iter().map(|x| cast(x, &DataType::Float64)).collect::<Result<Vec<_>, _>>()?)?,
             Fold::Exact(exact) => {
                 let (mut count, mut sum) = *exact.before.back().unwrap_or(&(0, 0));
                 let mut put = |v: Option<i128>| {
@@ -306,6 +311,10 @@ impl Frame {
                     best.stand.clear();
                     best.places.drain(..(group - best.at) as usize); // (rows no frame of the group before took in)
                     best.at = group;
+                }
+                Fold::ByRow { frame, at, said, none, .. } => {
+                    frame.restart((group - *at) as usize);
+                    (*at, *said) = (group, *none);
                 }
                 Fold::Each { all, .. } => *all = None,
             }
@@ -358,6 +367,13 @@ impl Frame {
                 }
                 best.picks.push(best.stand.front().map(|(_, place)| *place as u64));
             }
+            Fold::ByRow { frame, at, said, out, none } => {
+                if (from, to) != (self.from, self.to) {
+                    let answer = frame.moved((to - self.to) as usize, (from - self.from) as usize)?;
+                    (*at, *said) = (to, if from == to { *none } else { answer });
+                }
+                out.push(*said);
+            }
             Fold::Each { all, rows, said, out } => {
                 let moved = all.is_none() || (from, to) != (self.from, self.to);
                 let all = match all {
@@ -399,6 +415,7 @@ impl Frame {
                 let least = best.key.of.options.descending;
                 Ok(placed(&best.of, best.picks.drain(..).map(|p| p.map(|p| if least { !p } else { p })))?)
             }
+            Fold::ByRow { out, .. } => Ok(Arc::new(Float64Array::from(std::mem::take(out)))),
             Fold::Each { rows, out, .. } => {
                 let_go(rows, need, next)?;
                 ScalarValue::iter_to_array(std::mem::take(out))
@@ -412,9 +429,25 @@ impl Frame {
         keys * size_of::<i128>() + match &self.fold {
             Fold::Exact(exact) => exact.before.capacity() * size_of::<(i64, i128)>(),
             Fold::Best(best) => best.places.capacity() * size_of::<i128>() + best.stand.capacity() * size_of::<(u64, i128)>(),
+            Fold::ByRow { frame, .. } => frame.held(),
             Fold::Each { rows, .. } => rows.iter().map(|k| k.bytes(queued)).sum(),
         }
     }
+}
+
+/// `plan`'s aggregate over DOUBLEs, where it has a frame that reads its rows itself. (One whose first row stays only as a sum or an
+/// average: the others' own accumulators over it aren't those of a moving frame.)
+fn by_row(plan: &Framed) -> Option<Fold> {
+    let stays = matches!(plan.from, Edge::Group);
+    let none = plan.of.default_value(&DataType::Float64).ok()?;
+    let (ScalarValue::Float64(none), DataType::Float64) = (none, plan.of.field().data_type()) else { return None };
+    let all = crate::fvar::over_doubles(plan.of.create_sliding_accumulator().ok()?);
+    let frame = match slides::by_row::<crate::fsum::Exact>(all, stays) {
+        Ok(frame) => frame,
+        Err(_) if stays => return None,
+        Err(all) => slides::by_row::<crate::pairs::Pairs>(all, stays).or_else(|all| slides::by_row::<crate::fvar::Moments>(all, stays)).ok()?,
+    };
+    Some(Fold::ByRow { frame, at: 0, said: none, out: vec![], none })
 }
 
 impl Key {

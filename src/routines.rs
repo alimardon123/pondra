@@ -910,7 +910,7 @@ pub(crate) fn keep_digits(v: &mut Value, sent: &str) {
 fn quote(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
 
 /// The one refusal of a parameter that can't be bound, at every door and either way it is bound (into the text: `bind_as`;
-/// typed, in the plan: `engine::bound`): `names` given no value (42P02, with the DECLARE that would give the first one, or
+/// typed, in the plan: `bound`): `names` given no value (42P02, with the DECLARE that would give the first one, or
 /// the SET that made a setting of it), or the first one's value, which `why` says can't be read as one (22P02).
 pub fn unbound(names: &[String], why: Option<String>) -> anyhow::Error {
     let first = names.first().map(String::as_str).unwrap_or_default();
@@ -2755,6 +2755,11 @@ mod tests {
         let refused = |sql: &str| args("f", &call(sql)).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(refused("f(day => 1, 2)").contains("by position come before those by name"));
         assert!(refused("f(day => 1, DAY => 2)").contains("day given twice"));
+        // (a user's function compares; Pondra's own readers and procedures take DuckDB's `header = true`)
+        let given = call("f(1, day = 2)");
+        let (a, own) = (args("f", &given).unwrap(), crate::text::own_args("f", &given).unwrap());
+        assert_eq!(a.given.iter().map(|e| e.to_string()).collect::<Vec<_>>(), ["1", "day = 2"]);
+        assert_eq!((own.given.len(), own.named[0].0.as_str(), own.named[0].1.to_string()), (1, "day", "2".to_string()));
     }
 
     /// A literal is bound as it is, as a statement sent with its values written in has it (a key's write reads `k = '1'`,

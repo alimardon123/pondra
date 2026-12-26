@@ -24,8 +24,11 @@ of a lake, which start the node they talk to. Elsewhere it is refused with SQLST
 examples on this page run in `pondra sql`.
 
 ```sql owner
-CREATE TABLE orders (id BIGINT, item VARCHAR, qty INT);
+CREATE TABLE orders (id BIGINT, item VARCHAR, qty INT); -- something to back up
+
 INSERT INTO orders VALUES (1, 'tea', 2), (2, 'cake', 1);
+
+-- Back up the database to a folder
 BACKUP DATABASE TO 'backups/shop';
 ```
 
@@ -47,7 +50,16 @@ A place in another bucket or provider is written with the bucket secret whose `S
 can be backed up to S3; with no such secret, the node's own credentials are used.
 
 ```sql norun
-CREATE SECRET backups_s3 (TYPE s3, KEY_ID 'AKIA…', SECRET '…', REGION 'eu-west-1', SCOPE 's3://acme-backups');
+-- A secret for the bucket the backup goes to
+CREATE SECRET backups_s3 (
+  TYPE s3,
+  KEY_ID 'AKIA…',
+  SECRET '…',
+  REGION 'eu-west-1',
+  SCOPE 's3://acme-backups'
+);
+
+-- Back up to the bucket, with that secret
 BACKUP DATABASE TO 's3://acme-backups/shop';
 ```
 
@@ -58,6 +70,8 @@ under their names, so nothing already there is read again.
 
 ```sql owner
 INSERT INTO orders VALUES (3, 'scone', 4);
+
+-- Back up again: only the new files are copied
 BACKUP DATABASE TO 'backups/shop';
 ```
 
@@ -69,7 +83,9 @@ A task runs it on a schedule, like any other statement ([tasks](/pondra/guides/t
 made the task: one the owner made backs up into a folder.
 
 ```sql owner
-CREATE TASK nightly_backup SCHEDULE 'cron 0 3 * * * UTC' AS BACKUP DATABASE TO 'backups/shop';
+CREATE TASK nightly_backup
+  SCHEDULE 'cron 0 3 * * * UTC'
+  AS BACKUP DATABASE TO 'backups/shop';
 ```
 
 A backup keeps each run restorable for seven days. Say how long with `WITH (retention_days = n)`; the
@@ -120,7 +136,10 @@ orders
 ```
 
 ```sql norun
-RESTORE DATABASE shop_monday FROM 's3://other-bucket/backups/shop' AT (TIMESTAMP => '2026-10-12 03:00:00');
+-- Restore the backup as it was at a time, in UTC
+RESTORE DATABASE shop_monday
+  FROM 's3://other-bucket/backups/shop'
+  AT (TIMESTAMP => '2026-10-12 03:00:00');
 ```
 
 A restore only reads the backup, and goes into a place that holds nothing yet. If it fails, it takes
@@ -137,12 +156,19 @@ restore` reads and writes with the environment's credentials. `--at` takes a tim
 3339 time, or milliseconds.
 
 ```bash
+# A table with one row, backed up
 pondra sql --dir till "CREATE TABLE t (a INT)"
 pondra sql --dir till "INSERT INTO t VALUES (1)"
 pondra backup till backups/till > /dev/null
-sleep 1; first=$(date -u '+%Y-%m-%d %H:%M:%S'); sleep 1
+
+# Remember the time between two backups
+sleep 1
+first=$(date -u '+%Y-%m-%d %H:%M:%S')
+sleep 1
 pondra sql --dir till "INSERT INTO t VALUES (2)"
 pondra backup till backups/till > /dev/null
+
+# Restore the run as it was before the second row
 pondra restore backups/till till-as-first --at "$first" > /dev/null
 pondra sql --dir till-as-first "SELECT count(*) AS rows FROM t"
 ```

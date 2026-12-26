@@ -108,6 +108,15 @@ impl Small {
     }
 }
 
+/// How many different ones `hashes` holds, about: exact up to `SPARSE_LIMIT`.
+pub(crate) fn distinct(hashes: impl IntoIterator<Item = u64>) -> u64 {
+    let mut all = GroupHll::default();
+    for hash in hashes {
+        all.add_hash(hash);
+    }
+    all.count()
+}
+
 /// One group's sketch: the distinct hashes while there are at most `SPARSE_LIMIT` of them (a small table, always exact),
 /// else the registers.
 #[derive(Debug)]

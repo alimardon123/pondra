@@ -29,18 +29,35 @@ lists every column.
 Set up a table to query:
 
 ```sql
+-- Three orders, to see in the history
 CREATE TABLE orders (id BIGINT, item VARCHAR, amount DOUBLE);
-INSERT INTO orders VALUES (1, 'tea', 7.0), (2, 'cake', 4.5), (3, 'tea', 3.5);
+
+INSERT INTO orders VALUES
+  (1, 'tea', 7.0),
+  (2, 'cake', 4.5),
+  (3, 'tea', 3.5);
 ```
 
 Run a query, then read the history. The row shows up a second or so later, so the example waits:
 
 ```python
-import pondra, time
+import pondra
+import time
+
+# Connect to the node on this machine
 db = pondra.connect("http://localhost:8080")
-db.sql("SELECT item, sum(amount) AS total FROM orders GROUP BY item ORDER BY item").rows()
+
+# Run a query, then give the history a moment to record it
+db.sql(
+    "SELECT item, sum(amount) AS total FROM orders GROUP BY item ORDER BY item"
+).rows()
 time.sleep(2)
-for row in db.sql("SELECT door, class, outcome, statement FROM pondra.history ORDER BY at DESC LIMIT 3").rows():
+
+# The last three statements the node recorded
+for row in db.sql(
+    "SELECT door, class, outcome, statement "
+    "FROM pondra.history ORDER BY at DESC LIMIT 3"
+).rows():
     print(row)
 ```
 
@@ -56,7 +73,10 @@ else reads only their own.
 
 To count the statements of one kind:
 
-<Ways sql={`SELECT class, count(*) AS n FROM pondra.history WHERE statement LIKE 'INSERT INTO orders%' GROUP BY class;`} />
+<Ways sql={`SELECT class, count(*) AS n
+FROM pondra.history
+WHERE statement LIKE 'INSERT INTO orders%'
+GROUP BY class;`} />
 
 ```text
 +-------+---+
@@ -74,8 +94,12 @@ runs of one query, with different values, share a fingerprint. Group by it to fi
 the most time:
 
 ```sql
+-- The slowest queries, by average time
 SELECT fingerprint, count(*) AS runs, avg(ms) AS avg_ms, max(misestimate) AS worst
-FROM pondra.history WHERE outcome = 'ok' GROUP BY fingerprint ORDER BY avg_ms DESC LIMIT 5;
+FROM pondra.history
+WHERE outcome = 'ok'
+GROUP BY fingerprint
+ORDER BY avg_ms DESC LIMIT 5;
 ```
 
 ```text
@@ -101,9 +125,16 @@ already in memory are read without touching a file, so they add no `bytes_read`.
 and reads spread over several nodes leave the three NULL. The reads that cost the most CPU this week:
 
 ```sql
-SELECT fingerprint, count(*) AS runs, sum(cpu_ms) AS cpu_ms, sum(bytes_read) AS bytes, max(peak_memory) AS peak
-FROM pondra.history WHERE class = 'read' AND at > now() - INTERVAL '7 days'
-GROUP BY fingerprint ORDER BY cpu_ms DESC LIMIT 5;
+-- The queries that used the most CPU this week
+SELECT fingerprint,
+  count(*) AS runs,
+  sum(cpu_ms) AS cpu_ms,
+  sum(bytes_read) AS bytes,
+  max(peak_memory) AS peak
+FROM pondra.history
+WHERE class = 'read' AND at > now() - INTERVAL '7 days'
+GROUP BY fingerprint
+ORDER BY cpu_ms DESC LIMIT 5;
 ```
 
 Every statement also says the requests it made of the lake's bucket on its node, the ones a bucket bills and
@@ -114,9 +145,14 @@ member's are its own. `EXPLAIN ANALYZE` says a query's in a `Bucket requests` ro
 bucket most this week:
 
 ```sql
-SELECT fingerprint, count(*) AS runs, sum(object_reads + object_lists + object_writes + object_deletes) AS requests
-FROM pondra.history WHERE at > now() - INTERVAL '7 days'
-GROUP BY fingerprint ORDER BY requests DESC NULLS LAST LIMIT 5;
+-- The queries that made the most object requests this week
+SELECT fingerprint,
+  count(*) AS runs,
+  sum(object_reads + object_lists + object_writes + object_deletes) AS requests
+FROM pondra.history
+WHERE at > now() - INTERVAL '7 days'
+GROUP BY fingerprint
+ORDER BY requests DESC NULLS LAST LIMIT 5;
 ```
 
 Each statement also says where the bytes of the lake's files it read came from: `memory_bytes` (this node's
@@ -124,9 +160,15 @@ memory), `ssd_bytes` (its SSD tier) and `bucket_bytes` (the bucket). `EXPLAIN AN
 row. (All of it for a lake in a bucket: a folder's files are read as they lie, and not counted.) The reads that went to the bucket most this week:
 
 ```sql
-SELECT fingerprint, count(*) AS runs, sum(bucket_bytes) AS from_bucket, sum(ssd_bytes) AS from_ssd
-FROM pondra.history WHERE class = 'read' AND at > now() - INTERVAL '7 days'
-GROUP BY fingerprint ORDER BY from_bucket DESC NULLS LAST LIMIT 5;
+-- Bytes read from the bucket, and from the SSD cache
+SELECT fingerprint,
+  count(*) AS runs,
+  sum(bucket_bytes) AS from_bucket,
+  sum(ssd_bytes) AS from_ssd
+FROM pondra.history
+WHERE class = 'read' AND at > now() - INTERVAL '7 days'
+GROUP BY fingerprint
+ORDER BY from_bucket DESC NULLS LAST LIMIT 5;
 ```
 
 One statement fills at most a quarter of the SSD tier with files it reads for the first time; past that it reads them
@@ -143,6 +185,7 @@ writes a line to its log as well (`slow statement: …`), with the time, the use
 To see one, here is a function that takes over a second, as a slow step in a real query would:
 
 ```sql
+-- A Python function that naps for 1.2 seconds
 CREATE FUNCTION nap(x BIGINT) RETURNS BIGINT LANGUAGE python AS $$
 import time
 time.sleep(1.2)
@@ -151,9 +194,15 @@ $$;
 ```
 
 ```python
+# Run the slow function, then give the history a moment
 db.sql("SELECT nap(1) AS x").rows()
 time.sleep(2)
-print(db.sql("SELECT ms >= 1000 AS slow, plan IS NOT NULL AS has_plan FROM pondra.history WHERE statement LIKE 'SELECT%nap%'").rows())
+
+# Was it recorded as slow, and does it have a plan?
+print(db.sql(
+    "SELECT ms >= 1000 AS slow, plan IS NOT NULL AS has_plan "
+    "FROM pondra.history WHERE statement LIKE 'SELECT%nap%'"
+).rows())
 ```
 
 ```text
@@ -163,7 +212,10 @@ print(db.sql("SELECT ms >= 1000 AS slow, plan IS NOT NULL AS has_plan FROM pondr
 The plan is text, one line per step. Here is the plan of the slow statement above:
 
 ```python
-for row in db.sql("SELECT plan FROM pondra.history WHERE ms >= 1000 ORDER BY at DESC LIMIT 1").rows():
+# The plan of the latest slow query
+for row in db.sql(
+    "SELECT plan FROM pondra.history WHERE ms >= 1000 ORDER BY at DESC LIMIT 1"
+).rows():
     print(row["plan"])
 ```
 
@@ -329,9 +381,12 @@ A collector that refuses a push, or can't be reached, does not stop the node. Th
 time, up to 30 seconds, before it tries again.
 
 ```bash norun
+# Send metrics to a collector every 30 seconds
 export OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
 export OTEL_EXPORTER_OTLP_HEADERS='authorization=Bearer%20abc123'
 export OTEL_METRIC_EXPORT_INTERVAL=30000
+
+# Serve the lake with that setting
 pondra serve --dir s3://my-bucket/lake
 ```
 
@@ -405,7 +460,11 @@ with none isn't told `lake`, `leader`, `nodes` and `releases`. It answers as JSO
   `untiered_rows` how many rows wait to become Parquet.
 
 ```bash
-curl -s localhost:8080/stats | python3 -c 'import json, sys; s = json.load(sys.stdin); print(s["lake"], s["role"], len(s["nodes"]))'
+curl -s localhost:8080/stats | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+print(s["lake"], s["role"], len(s["nodes"]))
+'
 ```
 
 ```text

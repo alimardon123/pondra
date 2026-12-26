@@ -50,8 +50,10 @@ The tool runs `CALL name(k => v, …)`. Its answer is the procedure's rows, or i
 `notices`, what it printed.
 
 ```sql
+-- One row per note, keyed by its id
 CREATE TABLE notes (id BIGINT PRIMARY KEY, body VARCHAR);
 
+-- A procedure that adds a note, with a default body
 CREATE PROCEDURE add_note(id BIGINT, body VARCHAR DEFAULT 'none') LANGUAGE sql AS $$
 -- Add a note to the notes table
 INSERT INTO notes VALUES ($id, $body);
@@ -85,16 +87,43 @@ A `write` of `BEGIN`, `COMMIT` or `ROLLBACK` with no session is refused (`SQLSTA
 one. Send several statements in one `write` call with no session, `BEGIN; …; COMMIT`, and they run as one transaction.
 
 ```bash
+# A helper that posts one JSON-RPC message
 mcp() {
   curl -s -X POST localhost:8080/mcp -H 'content-type: application/json' -d "$1"
   echo
 }
-mcp '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"1"}}}' | python3 -c "import json, sys; r = json.load(sys.stdin)['result']; print(r['protocolVersion'], r['serverInfo']['name'], sorted(r))"
-mcp '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | python3 -c "import json, sys; print([t['name'] for t in json.load(sys.stdin)['result']['tools']])"
-mcp '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"write","arguments":{"sql":"INSERT INTO notes VALUES (1, '"'"'hello agent'"'"')","job":"notes-1"}}}'
-mcp '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"add_note","arguments":{"id":2}}}'
-mcp '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"query","arguments":{"sql":"SELECT * FROM notes ORDER BY id"}}}'
-mcp '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"query","arguments":{"sql":"DELETE FROM notes"}}}'
+
+# Start a session, and print the protocol version and server name
+mcp '{"jsonrpc":"2.0", "id":1, "method":"initialize",
+      "params":{"protocolVersion":"2025-06-18", "capabilities":{},
+                "clientInfo":{"name":"curl", "version":"1"}}}' \
+  | python3 -c "
+import json, sys
+r = json.load(sys.stdin)['result']
+print(r['protocolVersion'], r['serverInfo']['name'], sorted(r))
+"
+
+# The tools the server offers
+mcp '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  | python3 -c "
+import json, sys
+print([t['name'] for t in json.load(sys.stdin)['result']['tools']])
+"
+
+# A write that names its job, and a call to a procedure
+mcp '{"jsonrpc":"2.0", "id":3, "method":"tools/call",
+      "params":{"name":"write",
+                "arguments":{
+                  "sql":"INSERT INTO notes VALUES (1, '"'"'hello agent'"'"')",
+                  "job":"notes-1"}}}'
+mcp '{"jsonrpc":"2.0", "id":4, "method":"tools/call",
+      "params":{"name":"add_note", "arguments":{"id":2}}}'
+
+# Read the notes, then a delete sent through the query tool
+mcp '{"jsonrpc":"2.0", "id":5, "method":"tools/call",
+      "params":{"name":"query", "arguments":{"sql":"SELECT * FROM notes ORDER BY id"}}}'
+mcp '{"jsonrpc":"2.0", "id":6, "method":"tools/call",
+      "params":{"name":"query", "arguments":{"sql":"DELETE FROM notes"}}}'
 ```
 
 ```text
@@ -125,20 +154,48 @@ back share one session, and a transaction lasts as long as its session:
   reaches another node gets `404`.
 
 ```bash
-SID=$(curl -s -D - -o /dev/null -X POST localhost:8080/mcp -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"1"}}}' \
-  | tr -d '\r' | awk 'tolower($1) == "mcp-session-id:" {print $2}')
+# Start a session, and keep its id in SID
+SID=$(
+  curl -s -D - -o /dev/null -X POST localhost:8080/mcp \
+    -H 'content-type: application/json' \
+    -d '{"jsonrpc":"2.0", "id":1, "method":"initialize",
+         "params":{"protocolVersion":"2025-06-18", "capabilities":{},
+                   "clientInfo":{"name":"curl", "version":"1"}}}' \
+    | tr -d '\r' \
+    | awk 'tolower($1) == "mcp-session-id:" {print $2}'
+)
+
+# A call that carries the session id in its header
 call() {
-  curl -s -X POST localhost:8080/mcp -H 'content-type: application/json' -H "mcp-session-id: $SID" -d "$1"
+  curl -s -X POST localhost:8080/mcp -H 'content-type: application/json' \
+    -H "mcp-session-id: $SID" -d "$1"
   echo
 }
-call '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"write","arguments":{"sql":"BEGIN"}}}'
-call '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"write","arguments":{"sql":"INSERT INTO notes VALUES (3, '"'"'in a transaction'"'"')"}}}'
-call '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"query","arguments":{"sql":"SELECT count(*) AS n FROM notes"}}}'
-call '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"write","arguments":{"sql":"ROLLBACK"}}}'
-call '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"query","arguments":{"sql":"SELECT count(*) AS n FROM notes"}}}'
-curl -s -o /dev/null -w '%{http_code}\n' -X DELETE localhost:8080/mcp -H "mcp-session-id: $SID"
-curl -s -o /dev/null -w '%{http_code}\n' -X DELETE localhost:8080/mcp -H "mcp-session-id: $SID"
+
+# Begin, write and count inside the transaction
+call '{"jsonrpc":"2.0", "id":2, "method":"tools/call",
+       "params":{"name":"write", "arguments":{"sql":"BEGIN"}}}'
+call '{"jsonrpc":"2.0", "id":3, "method":"tools/call",
+       "params":{"name":"write",
+                 "arguments":{
+                   "sql":"INSERT INTO notes VALUES (3, '"'"'in a transaction'"'"')"
+                 }}}'
+call '{"jsonrpc":"2.0", "id":4, "method":"tools/call",
+       "params":{"name":"query",
+                 "arguments":{"sql":"SELECT count(*) AS n FROM notes"}}}'
+
+# Roll back, then count again
+call '{"jsonrpc":"2.0", "id":5, "method":"tools/call",
+       "params":{"name":"write", "arguments":{"sql":"ROLLBACK"}}}'
+call '{"jsonrpc":"2.0", "id":6, "method":"tools/call",
+       "params":{"name":"query",
+                 "arguments":{"sql":"SELECT count(*) AS n FROM notes"}}}'
+
+# Close the session, then close it again
+curl -s -o /dev/null -w '%{http_code}\n' -X DELETE localhost:8080/mcp \
+  -H "mcp-session-id: $SID"
+curl -s -o /dev/null -w '%{http_code}\n' -X DELETE localhost:8080/mcp \
+  -H "mcp-session-id: $SID"
 ```
 
 ```text

@@ -18,12 +18,28 @@ every client that reads Delta Sharing reads Pondra's shares.
 ## Share a table
 
 ```sql
-CREATE TABLE orders (id BIGINT, region VARCHAR, total DOUBLE) WITH (partition_by = 'region');
-INSERT INTO orders VALUES (1, 'EU', 10.5), (2, 'US', 20.0), (3, 'EU', 7.25), (4, 'UK', 3.0);
+-- A table of orders, partitioned by region
+CREATE TABLE orders (
+  id     BIGINT,
+  region VARCHAR,
+  total  DOUBLE
+)
+WITH (partition_by = 'region');
 
+INSERT INTO orders VALUES
+  (1, 'EU', 10.5),
+  (2, 'US', 20.0),
+  (3, 'EU', 7.25),
+  (4, 'UK', 3.0);
+
+-- A share of the orders, for Acme
 CREATE SHARE acme COMMENT 'Orders for Acme';
+
+-- Put the orders table in the share
 ALTER SHARE acme ADD TABLE orders;
-CHECKPOINT;   -- (the rows to files now, not at the next tiering round)
+
+-- Write the rows to files now, not at the next tiering round
+CHECKPOINT;
 ```
 
 A share holds tables and materialized views. The recipient reads a table as Delta, made from the
@@ -36,12 +52,23 @@ by default), or now with `CHECKPOINT`.
 ```python
 import json
 import pondra
+
+# Connect to the node on this machine
 db = pondra.connect("http://localhost:8080")
 
-profile = db.sql("CREATE RECIPIENT acme_corp COMMENT 'Acme Corp' EXPIRES IN '90 days'")["profile"]
+# A recipient, whose profile expires in 90 days
+profile = db.sql(
+    "CREATE RECIPIENT acme_corp COMMENT 'Acme Corp' EXPIRES IN '90 days'"
+)["profile"]
+
+# The recipient may read the share
 db.sql("GRANT SELECT ON SHARE acme TO RECIPIENT acme_corp")
+
+# Save the profile in a file for the recipient
 with open("acme_corp.share", "w") as f:
     json.dump(profile, f)
+
+# The profile's keys
 sorted(profile)
 ```
 
@@ -62,8 +89,10 @@ The profile's `endpoint` is the node's address. Behind a load balancer or a publ
 <Tabs syncKey="lang">
   <TabItem label="Python">
     ```python norun
-    import delta_sharing                     # pip install delta-sharing
+    # pip install delta-sharing
+    import delta_sharing
 
+    # Read the shared orders as a pandas frame
     delta_sharing.load_as_pandas("acme_corp.share#acme.public.orders")
     ```
   </TabItem>
@@ -83,8 +112,14 @@ A profile is an invite, and attaching it accepts it. The other lake reads the sh
 compute, and joins it with its own tables:
 
 ```python
+# Attach the share as a database called acme
 db.sql(f"ATTACH '{json.dumps(profile)}' AS acme (TYPE share)")
-db.sql("SELECT region, sum(total) AS total FROM acme.orders GROUP BY region ORDER BY region").rows()
+
+# Totals per region, from the shared orders
+db.sql(
+    "SELECT region, sum(total) AS total FROM acme.orders "
+    "GROUP BY region ORDER BY region"
+).rows()
 ```
 
 ```text
@@ -110,13 +145,21 @@ admin names it with a secret whose scope covers it, such as
 A share hands out whole files, so it can hold a table's partitions by its `partition_by` column, under
 a name of their own:
 
-<Ways sql={`ALTER SHARE acme ADD TABLE orders PARTITION (region = 'EU'), (region = 'UK') AS public.orders_europe;`} />
+<Ways sql={`ALTER SHARE acme ADD TABLE orders
+  PARTITION (region = 'EU'), (region = 'UK')
+  AS public.orders_europe;`} />
 
 Some columns, or rows picked any other way, are a materialized view: it is kept fresh as rows land,
 and the recipient reads its files.
 
 ```sql
-CREATE MATERIALIZED VIEW acme_totals AS SELECT id, total FROM orders WHERE total > 5;
+-- A view of the bigger orders, shared as well
+CREATE MATERIALIZED VIEW acme_totals AS
+SELECT id, total
+FROM orders
+WHERE total > 5;
+
+-- Add the view to the share
 ALTER SHARE acme ADD TABLE acme_totals;
 ```
 
@@ -140,9 +183,16 @@ name, never given deleted rows.
 ## See and take back
 
 ```sql
+-- The shares
 SHOW SHARES;
+
+-- What the acme share holds
 DESCRIBE SHARE acme;
+
+-- The recipients
 SHOW RECIPIENTS;
+
+-- The statement that makes the share
 SHOW CREATE SHARE acme;
 ```
 
@@ -159,8 +209,11 @@ refresh.
 To take access back:
 
 ```sql
-REVOKE SELECT ON SHARE acme FROM RECIPIENT acme_corp;   -- that share, at once
-ALTER SHARE acme REMOVE TABLE orders_europe;            -- that table, for everyone
+-- The recipient loses the share at once
+REVOKE SELECT ON SHARE acme FROM RECIPIENT acme_corp;
+
+-- That table leaves the share, for everyone
+ALTER SHARE acme REMOVE TABLE orders_europe;
 ```
 
 `ALTER RECIPIENT acme_corp ROTATE TOKEN` answers a new profile and ends the old token;
@@ -171,7 +224,10 @@ link to them has ended.
 Every request at the sharing door is a row of `pondra.audit`, refusals too, with the recipient, the
 table and how it ended:
 
-<Ways sql={`SELECT at, "user", statement, outcome FROM pondra.audit WHERE door = 'sharing' ORDER BY at DESC LIMIT 10;`} />
+<Ways sql={`SELECT at, "user", statement, outcome
+FROM pondra.audit
+WHERE door = 'sharing'
+ORDER BY at DESC LIMIT 10;`} />
 
 ## Where the bytes go
 

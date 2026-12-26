@@ -98,11 +98,7 @@ fn running(p: &Arc<dyn ExecutionPlan>, cut: bool, seen: &mut HashMap<String, [f6
 }
 
 /// The rows the planner expects of `p`.
-fn rows(p: &dyn ExecutionPlan) -> Option<f64> {
-    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
-    let s = StatisticsContext::new().compute(p, &StatisticsArgs::new()).ok()?;
-    s.num_rows.get_value().map(|&n| n as f64)
-}
+fn rows(p: &dyn ExecutionPlan) -> Option<f64> { crate::optimize::expected(p).map(|n| n as f64) }
 
 /// A table's name as the planner read it, its parts joined (`history` makes it the lake's own name).
 pub(crate) fn name(t: &TableReference) -> String {

@@ -1,0 +1,452 @@
+---
+title: UPDATE
+description: Change the values of the rows a condition picks, from a value, a query or another table.
+setup: |
+  CREATE OR REPLACE TABLE stock (item VARCHAR PRIMARY KEY, qty INT DEFAULT 0, note VARCHAR DEFAULT 'new');
+  INSERT INTO stock VALUES ('cake', 5, 'ok'), ('jam', 8, 'ok'), ('pie', 2, 'ok'), ('tea', 10, 'ok');
+  CREATE OR REPLACE TABLE counts (item VARCHAR, qty INT);
+  INSERT INTO counts VALUES ('cake', 7), ('pie', 0), ('tea', 12);
+  CREATE OR REPLACE TABLE prices (item VARCHAR, price DOUBLE);
+  INSERT INTO prices VALUES ('cake', 3.5), ('tea', 2.0)
+after: SELECT item, qty, note FROM stock ORDER BY item
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+`UPDATE` changes the values of rows. It sets the columns you name, for the rows a condition picks, and it can take
+the new values from a query or from another table. The whole change is one commit: all of it lands, or none.
+
+A sale takes one off the count of an item:
+
+<Ways
+  sql={`-- A sale takes one off the count
+    UPDATE stock SET qty = qty - 1 WHERE item = 'cake';`}
+  python={`# A sale takes one off the count
+    db.table("stock").update({"qty": col("qty") - 1}, where=col("item") == "cake")`}
+  pyspark={`# A sale takes one off the count
+    DeltaTable.forName(spark, "stock").update(
+        "item = 'cake'", {"qty": "qty - 1"}
+    )`}
+  javascript={`// A sale takes one off the count
+    await db.table("stock").update(
+      { qty: col("qty").sub(1) },
+      col("item").eq("cake"),
+    );`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 4   | ok   |
+| jam  | 8   | ok   |
+| pie  | 2   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
+```
+
+In the examples, `stock` holds what is on the shelf, `counts` the last stock check and `prices` the price list.
+Every example starts from these three tables, and each one shows `stock` after it ran:
+
+```sql
+-- What is on the shelf
+SELECT * FROM stock ORDER BY item;
+
+-- The last stock check
+SELECT * FROM counts ORDER BY item;
+
+-- The price list
+SELECT * FROM prices ORDER BY item;
+```
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| jam  | 8   | ok   |
+| pie  | 2   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
++------+-----+
+| item | qty |
++------+-----+
+| cake | 7   |
+| pie  | 0   |
+| tea  | 12  |
++------+-----+
++------+-------+
+| item | price |
++------+-------+
+| cake | 3.5   |
+| tea  | 2.0   |
++------+-------+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+UPDATE table [AS x]
+  SET column = expression [, …] | (column, …) = (value, …) | ROW (value, …)
+  [FROM other o [JOIN … | , …]]
+  [WHERE condition]
+  [RETURNING item, …];
+```
+
+Without a `WHERE`, every row of the table changes.
+
+| Option | What it does |
+|---|---|
+| [Set a column](#set-a-column) | `SET column = expression`. The expression can use the row's own columns. |
+| [Set several columns](#set-several-columns) | One `column = expression` for each, separated by commas. |
+| [Set several columns from one row](#set-several-columns-from-one-row) | `(a, b) = (x, y)`, `ROW (x, y)` or `(SELECT x, y …)`, with the values in brackets. |
+| [Set a column to its default](#set-a-column-to-its-default) | `SET column = DEFAULT`, the value the column starts with. |
+| [Take values from another table](#take-values-from-another-table) | `FROM` one table, or several with `JOIN` or a comma, and set columns from them. |
+| [Choose the rows](#choose-the-rows) | `WHERE` a condition on the row. Without it, every row changes. |
+| [Choose rows with a subquery](#choose-rows-with-a-subquery) | `WHERE` a column `IN (SELECT …)`, or any condition that holds a query. |
+| [RETURNING](#returning) | Answers with the rows that were changed. |
+
+## Set columns
+
+### Set a column
+
+Sets one column to a value, or to an expression of the row's own columns.
+
+**When to use it:** a count goes up or down, or a note changes.
+
+<Ways
+  sql={`-- A delivery adds four to the count of pie
+    UPDATE stock SET qty = qty + 4 WHERE item = 'pie';`}
+  python={`# A delivery adds four to the count of pie
+    db.table("stock").update({"qty": col("qty") + 4}, where=col("item") == "pie")`}
+  pyspark={`# A delivery adds four to the count of pie
+    DeltaTable.forName(spark, "stock").update(
+        "item = 'pie'", {"qty": "qty + 4"}
+    )`}
+  javascript={`// A delivery adds four to the count of pie
+    await db.table("stock").update(
+      { qty: col("qty").add(4) },
+      col("item").eq("pie"),
+    );`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| jam  | 8   | ok   |
+| pie  | 6   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
+```
+
+### Set several columns
+
+One `column = expression` for each column, separated by commas. All of them change in the same row.
+
+**When to use it:** a row changes in more than one place, such as a count and its note.
+
+<Ways
+  sql={`-- A restock raises the count of jam, and marks it
+    UPDATE stock
+    SET qty = qty + 4, note = 'restocked'
+    WHERE item = 'jam';`}
+  python={`# A restock raises the count of jam, and marks it
+    db.table("stock").update(
+        {"qty": col("qty") + 4, "note": lit("restocked")},
+        where=col("item") == "jam",
+    )`}
+  pyspark={`# A restock raises the count of jam, and marks it
+    DeltaTable.forName(spark, "stock").update(
+        "item = 'jam'", {"qty": "qty + 4", "note": "'restocked'"}
+    )`}
+  javascript={`// A restock raises the count of jam, and marks it
+    await db.table("stock").update(
+      { qty: col("qty").add(4), note: lit("restocked") },
+      col("item").eq("jam"),
+    );`}
+/>
+
+```text
++------+-----+-----------+
+| item | qty | note      |
++------+-----+-----------+
+| cake | 5   | ok        |
+| jam  | 12  | restocked |
+| pie  | 2   | ok        |
+| tea  | 10  | ok        |
++------+-----+-----------+
+```
+
+### Set several columns from one row
+
+The columns in brackets take the values in brackets, in the same order. A query in brackets can give the values too,
+and then it must give one row.
+
+**When to use it:** the new values come as a pair, such as a count and the date of the check, from one place.
+
+<Ways
+  sql={`-- The count and note of tea come from the last stock check
+    UPDATE stock
+    SET (qty, note) = (
+      SELECT qty, 'counted' FROM counts WHERE item = 'tea'
+    )
+    WHERE item = 'tea';`}
+  ours
+/>
+
+```text
++------+-----+---------+
+| item | qty | note    |
++------+-----+---------+
+| cake | 5   | ok      |
+| jam  | 8   | ok      |
+| pie  | 2   | ok      |
+| tea  | 12  | counted |
++------+-----+---------+
+```
+
+### Set a column to its default
+
+`SET column = DEFAULT` gives the column the value it starts with. A column with no default gets NULL.
+
+**When to use it:** a note goes back to how a new row starts, without writing that value out.
+
+<Ways
+  sql={`-- A counted item starts its note again
+    UPDATE stock SET note = DEFAULT WHERE item = 'cake';`}
+  ours
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | new  |
+| jam  | 8   | ok   |
+| pie  | 2   | ok   |
+| tea  | 10  | ok   |
++------+-----+------+
+```
+
+## From another table
+
+### Take values from another table
+
+`FROM` names another table, and each row of the table takes its values from the row of that table it matches in the
+`WHERE`. A row that matches no row of the other table stays as it is.
+
+**When to use it:** a stock check or a price list holds the new values.
+
+<Ways
+  sql={`-- Each item takes its count from the last stock check
+    UPDATE stock
+    SET qty = c.qty
+    FROM counts c
+    WHERE stock.item = c.item;`}
+  ours
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 7   | ok   |
+| jam  | 8   | ok   |
+| pie  | 0   | ok   |
+| tea  | 12  | ok   |
++------+-----+------+
+```
+
+### Take values from several tables
+
+`FROM` can name several tables with a comma, or a `JOIN`, and the `WHERE` joins them to the table. The table changes
+only where all of them match.
+
+**When to use it:** the new value comes from a table that is itself joined to another.
+
+<Ways
+  sql={`-- Items the check counted and the price list prices get a price note
+    UPDATE stock
+    SET note = 'priced at ' || p.price
+    FROM counts c, prices p
+    WHERE stock.item = c.item AND c.item = p.item;`}
+  ours
+/>
+
+```text
++------+-----+---------------+
+| item | qty | note          |
++------+-----+---------------+
+| cake | 5   | priced at 3.5 |
+| jam  | 8   | ok            |
+| pie  | 2   | ok            |
+| tea  | 10  | priced at 2.0 |
++------+-----+---------------+
+```
+
+## Which rows change
+
+### Choose the rows
+
+A `WHERE` takes the rows where the condition holds. The other rows are left as they are.
+
+**When to use it:** change only the items that match, such as the ones that run low.
+
+<Ways
+  sql={`-- Items with three or fewer left are marked low
+    UPDATE stock SET note = 'low' WHERE qty <= 3;`}
+  python={`# Items with three or fewer left are marked low
+    db.table("stock").update({"note": lit("low")}, where=col("qty") <= 3)`}
+/>
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 5   | ok   |
+| jam  | 8   | ok   |
+| pie  | 2   | low  |
+| tea  | 10  | ok   |
++------+-----+------+
+```
+
+### Choose rows with a subquery
+
+A `WHERE` can hold a query. `IN (SELECT …)` takes the rows whose value is in the query's rows.
+
+**When to use it:** the rows to change are the ones another table names.
+
+<Ways
+  sql={`-- Items the last check counted above six are marked counted
+    UPDATE stock
+    SET note = 'counted'
+    WHERE item IN (SELECT item FROM counts WHERE qty > 6);`}
+  ours
+/>
+
+```text
++------+-----+---------+
+| item | qty | note    |
++------+-----+---------+
+| cake | 5   | counted |
+| jam  | 8   | ok      |
+| pie  | 2   | ok      |
+| tea  | 10  | counted |
++------+-----+---------+
+```
+
+## Read what changed
+
+### RETURNING
+
+`RETURNING` answers with the rows the statement changed, with their new values. Its items are columns, expressions
+or `*`, as in a `SELECT`.
+
+**When to use it:** you need the new values straight after the change, such as a count to show a customer.
+
+<Ways
+  sql={`-- One cake is sold, and the new count comes back
+    UPDATE stock SET qty = qty - 1 WHERE item = 'cake' RETURNING item, qty;`}
+  ours
+/>
+
+```text
++------+-----+
+| item | qty |
++------+-----+
+| cake | 4   |
++------+-----+
+```
+
+## Whole jobs
+
+Several options together, each job with the rows it leaves.
+
+### Count the shelf from a stock check
+
+A stock check sets each count it found and marks the item counted. Then the items that are down to none are marked
+low.
+
+```sql
+-- The check sets each count it found, and marks the item counted
+UPDATE stock
+SET qty = c.qty, note = 'counted'
+FROM counts c
+WHERE stock.item = c.item;
+
+-- An item with three or fewer left is marked low
+UPDATE stock SET note = 'low' WHERE qty <= 3;
+
+-- The shelf after the check
+SELECT * FROM stock ORDER BY item;
+```
+
+```text
++------+-----+---------+
+| item | qty | note    |
++------+-----+---------+
+| cake | 7   | counted |
+| jam  | 8   | ok      |
+| pie  | 0   | low     |
+| tea  | 12  | counted |
++------+-----+---------+
+```
+
+### Take a sale, then flag what runs low
+
+A sale takes two of the cake, and the items at three or fewer are flagged.
+
+```sql
+-- A sale takes two cakes off the count
+UPDATE stock SET qty = qty - 2 WHERE item = 'cake';
+
+-- Items with three or fewer left are marked low
+UPDATE stock SET note = 'low' WHERE qty <= 3;
+
+-- The shelf after the sale
+SELECT * FROM stock ORDER BY item;
+```
+
+```text
++------+-----+------+
+| item | qty | note |
++------+-----+------+
+| cake | 3   | low  |
+| jam  | 8   | ok   |
+| pie  | 2   | low  |
+| tea  | 10  | ok   |
++------+-----+------+
+```
+
+## What it answers
+
+Over HTTP, an update answers how many rows it matched, and how many it changed. A change that matches no row answers
+zeros.
+
+```text
+{"rows":1,"updated":1,"deleted":0,"inserted":0}
+{"rows":0,"updated":0,"deleted":0,"inserted":0}
+```
+
+## Good to know
+
+- A row keeps its `_row_id` through a change. Its old version stays hidden from every read.
+- A change is one commit made from one snapshot. Two changes to the same rows, from different nodes at once, don't
+  lose either.
+- A row of the table that matches two rows of the `FROM` table is refused, and nothing changes. Add the rows up first
+  in a query, so that each row matches once.
+- A column the table doesn't have is refused (`42703`).
+- A retry can't change a row twice if you give the statement a job id. See [A job id](/pondra/sql/insert/#a-job-id).
+- Python, JavaScript and PySpark have a method for setting columns to values and for a `WHERE`. A `DEFAULT`, a
+  `FROM`, a subquery and `RETURNING` have no method of their own, so their examples send the SQL.
+
+## Related
+
+- [INSERT](/pondra/sql/insert/): adds rows, and changes the row that is there with `ON CONFLICT`.
+- [DELETE](/pondra/sql/delete/): removes the rows a condition picks, and empties a table.
+- [MERGE](/pondra/sql/merge/): changes, deletes and inserts in one statement, from a source.

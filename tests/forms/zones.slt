@@ -118,6 +118,15 @@ SET TIME ZONE '+05:00'
 statement error 22023
 SET TIME ZONE 'Mars/Base'
 
+# RESET TIME ZONE is RESET timezone, as Postgres reads both
+statement ok
+RESET TIME ZONE
+
+query T
+SELECT CAST(CAST(TIMESTAMPTZ '2024-03-10 12:00:00+00' AS TIMESTAMP) AS VARCHAR)
+----
+2024-03-10 12:00:00
+
 statement ok
 SET TIME ZONE 'UTC'
 

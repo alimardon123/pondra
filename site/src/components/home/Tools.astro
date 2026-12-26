@@ -1,0 +1,18 @@
+---
+// The tools that connect as they are. Their marks are Simple Icons' (CC0), in logos.json.
+import logos from './logos.json';
+const { title, href } = Astro.props as { title: string; href: string };
+const tools: [keyof typeof logos, string, string][] = [
+  ['postgresql', 'Postgres', 'psql, BI tools, SQLAlchemy'],
+  ['apachekafka', 'Kafka', 'producers and consumers'],
+  ['python', 'Python', 'pandas, Polars, Arrow'],
+  ['javascript', 'JavaScript', 'Node and the browser'],
+  ['apachespark', 'Spark', 'Delta and Iceberg tables'],
+  ['modelcontextprotocol', 'AI agents', 'MCP'],
+];
+---
+
+<a class="tile tools" href={href}>
+  <h3>{title}</h3>
+  <ul>{tools.map(([logo, name, what]) => <li><svg viewBox="0 0 24 24" aria-hidden="true" set:html={logos[logo]} /><b>{name}</b><span>{what}</span></li>)}</ul>
+</a>

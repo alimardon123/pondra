@@ -5,6 +5,8 @@ against a fresh node, so the docs can't fall behind the code.
   python3 tools/docs_check.py                      # every page under site/src/content/docs
   python3 tools/docs_check.py site/src/content/docs/guides/views.mdx
   python3 tools/docs_check.py --links              # every link between pages lands on a page and a heading
+  python3 tools/docs_check.py --layout [page…]    # how the pages' code is laid out: comments, empty lines, a clause to a line
+  python3 tools/docs_check.py --way PySpark [page…]  # the pages, each <Ways> run as that API writes it
   python3 tools/docs_check.py --agents             # the agents' files: the paths they name, their line budgets, the CLAUDE.md beside each AGENTS.md, invariant numbers once
   python3 tools/docs_check.py --write-glossary     # docs/glossary.md and the site's glossary, written from GET /kinds
   python3 tools/docs_check.py --write-tables       # the tables written from the lists: statements.mdx's refusals, observability.mdx's metrics, the agent guide's (and its llms.txt, SKILL.md)
@@ -23,8 +25,13 @@ in `pondra sql` on the page's lake, from the page's own folder, as a reader type
 A block whose info string says `norun` is shown but not run: things that can't run here (a real
 cluster, Windows, credentials, a command that serves until stopped). Other languages (text,
 json, toml, yaml, …) are never run.
-A `<Ways sql={`…`} />` component is one more `sql` block: its SQL runs as one statement. Its five
-ways (site/src/ways.json) are checked once a run, by ways_check.
+A `<Ways sql={`…`} />` component is one more `sql` block: its SQL runs as one statement. Its
+ways (site/src/ways.json) are checked once a run, by ways_check; `--way PySpark` runs every page's
+`<Ways>` that way instead of as SQL.
+A page of options says `after:` too, a query. Then each `<Ways>` is an option on its own: `setup:` runs
+before each of its ways, and after each the query (or the example's own `after={`…`}`) must give the rows
+of the `text` block under it. So every API shown gives the answer shown. An example that is a query must answer with those rows itself
+so a page of queries leaves `after:` empty.
 """
 import argparse, difflib, json, os, re, shutil, socket, subprocess, sys, tempfile, textwrap, threading, time, urllib.request
 
@@ -58,14 +65,67 @@ for line in sys.stdin:
 """
 
 
-WAYS_ELEMENT = re.compile(r"<Ways\b([^>]*?)\bsql=\{`(.*?)`\}", re.S)
+WAYS_ELEMENT = re.compile(r"<Ways\b((?:\s+\w+(?:=\{`.*?`\})?)+)\s*/>", re.S)
+WAYS_ATTRIBUTE = re.compile(r"(\w+)(?:=\{`(.*?)`\})?", re.S)
+WAYS_JSON = os.path.join(ROOT, "site", "src", "ways.json")
+def ways_first(way):
+    """What a way's code needs before it: the API's `first`, its imports and its connection. A Python page that
+    has made its own `db` or `spark` keeps it."""
+    imports, _, connect = way.get("first", "").partition("\n\n")
+    if way["lang"] == "python":
+        connect = f'if "{connect.split(" ")[0]}" not in globals():\n    {connect}'
+    return f"{imports}\n{connect}\n" if connect else ""
 
 
-def ways_sql(raw):
-    """The SQL in a `<Ways sql={`…`} />` as it reads. Text that starts on the backtick's line has no
+def ways_code(raw):
+    """The code in a `<Ways>` attribute as it reads. Text that starts on the backtick's line has no
     indentation there, so only the lines after it are dedented."""
     first, _, rest = raw.partition("\n")
     return "\n".join([first.strip(), textwrap.dedent(rest)]).strip()
+
+
+def ways(text):
+    """Each `<Ways>` of a text, by its line: its attributes, the bare ones as ""."""
+    return {text.count("\n", 0, m.start()) + 1: {k: ways_code(v) for k, v in WAYS_ATTRIBUTE.findall(m.group(1))}
+            for m in WAYS_ELEMENT.finditer(text)}
+
+
+def shown_ways(given, spec):
+    """The ways a `<Ways>` has a tab for: all but those its `without` names."""
+    return [w for w in spec["ways"] if w["label"] not in given.get("without", "").split(", ")]
+
+
+def way_code(way, given, spec):
+    """What one tab of a `<Ways>` holds (site/src/components/Ways.astro fills it the same): the code the page
+    gives for that API, or its template with the page's SQL. `ours` marks SQL that is Pondra's own, which
+    Spark SQL doesn't read: PySpark sends it past Spark's reader."""
+    own = given.get(way["label"].lower())
+    if own and way["label"] != "SQL":
+        return own
+    text = re.sub(r";\s*$", "", given["sql"].strip())
+    template = way["query" if is_query(text, spec) else "statement"]
+    if returns(text):
+        template = way.get("returning", template)
+    return (template.replace("spark.sql", "spark.con.sql") if "ours" in given else template).replace("{sql}", text)
+
+
+def said(text):
+    """The SQL without its strings and comments."""
+    return re.sub(r"'[^']*'|--[^\n]*", "", text)
+
+
+def returns(text):
+    """Whether it is a write that answers with rows."""
+    return bool(re.search(r"\bRETURNING\b", said(text)))
+
+
+def is_query(text, spec):
+    """Whether it is one statement that answers with rows, so that its ways print them."""
+    bare = said(text)
+    if returns(text):
+        return True
+    writes = re.search(r"\b(INSERT INTO|DELETE FROM|MERGE INTO|UPDATE \w+ SET)\b", bare)
+    return not writes and not re.search(r";\s*\S", bare) and bare.split()[0].lower() in spec["query_words"]
 
 
 def blocks(text):
@@ -92,9 +152,7 @@ def blocks(text):
         i = j + 1
     # The components are looked for outside the fences, with their lines kept, so a line number is the page's.
     outside = "\n".join("" if n in fenced else line for n, line in enumerate(lines))
-    for m in WAYS_ELEMENT.finditer(outside):
-        info = "norun" if re.search(r"\bnorun\b", m.group(1)) else ""
-        out.append(("sql", info, ways_sql(m.group(2)), outside.count("\n", 0, m.start()) + 1))
+    out += [("sql", "ways norun" if "norun" in given else "ways", given["sql"], line) for line, given in ways(outside).items()]
     return front, sorted(out, key=lambda b: b[3])
 
 
@@ -114,8 +172,8 @@ def wait_http(url, secs=30):
     return False
 
 
-def sql(q, timeout=120, session=None):
-    req = urllib.request.Request(f"http://127.0.0.1:{PORTS['http']}/sql", data=q.encode(), method="POST", headers={"x-pondra-session": session} if session else {})
+def sql(q, timeout=120, session=None, form="json"):
+    req = urllib.request.Request(f"http://127.0.0.1:{PORTS['http']}/sql?format={form}", data=q.encode(), method="POST", headers={"x-pondra-session": session} if session else {})
     try:
         return urllib.request.urlopen(req, timeout=timeout).read().decode()
     except urllib.error.HTTPError as e:
@@ -170,8 +228,40 @@ def stop_node(node):
         node.kill()
 
 
-def check_page(path, verbose):
-    front, found = blocks(open(path, encoding="utf-8").read())
+def cell(value):
+    """A value as the ways agree on it: a NULL is empty, 4.50 is 4.5, True is true."""
+    text = "" if value is None else str(value).strip()
+    if text in ("NULL", "None", "nan"):
+        return ""
+    if text in ("True", "False"):
+        return text.lower()
+    return str(float(text)) if re.fullmatch(r"-?\d+\.\d+", text) else text
+
+
+def table(text):
+    """The rows of a printed table, its header first."""
+    return [[cell(c) for c in line.strip()[1:-1].split("|")] for line in text.split("\n") if line.strip().startswith("|")]
+
+
+def rows_of(answer, header):
+    """The same from `POST /sql`'s JSON, which leaves a NULL out of its row."""
+    rows = json.loads(answer)
+    names = header + [n for r in rows for n in r if n not in header]
+    return [names, *([cell(r.get(n)) for n in names] for r in rows)]
+
+
+def answered(way, out, want):
+    """The rows a query's way printed, or a word on what is missing. JavaScript prints objects, PySpark and
+    the CLI tables of their own, and Python's `.rows()` dicts, so there each value is looked for."""
+    if way["label"] in ("JavaScript", "PySpark", "CLI") or out.startswith("[{'"):
+        lost = [c for row in want[1:] for c in row if c and c not in out and c.removesuffix(".0") not in out]
+        return f"no {lost} in what it printed: {out[:600]}" if lost or not out.strip() else want
+    return rows_of(out, want[0]) if out.startswith("[") else table(out) or f"no table: {out[:600]}"
+
+
+def check_page(path, verbose, way_label=None):
+    text = open(path, encoding="utf-8").read()
+    front, found = blocks(text)
     found = [(lang, info, shifted(code), line) for lang, info, code, line in found]
     runnable = [b for b in found if b[0] in RUN and "norun" not in b[1].split()]
     if not runnable and not front.get("setup"):
@@ -182,6 +272,48 @@ def check_page(path, verbose):
     work = tempfile.mkdtemp(prefix="pondra-docs-")
     node, env = start_node(work)
     py, report = None, {"page": path, "ran": 0, "ok": True}
+    spec, given = json.load(open(WAYS_JSON, encoding="utf-8")), ways(text)
+
+    def run(lang, info, code):
+        """One block's code, in its own language: what it answered."""
+        nonlocal py
+        if lang == "sql" and "owner" in info.split():
+            out = owner_sql(code, work, env)
+        elif lang == "sql":
+            out = sql(code)
+        elif lang in ("python", "py") and "cell" in info.split():
+            out = sql(f"DO LANGUAGE python $pondra$\n{code}\n$pondra$", session=f"docs-page-{os.getpid()}")  # (a console's Python cell: on the node, in the page's session, as the console runs it: a cell sees what the ones before it made)
+        elif lang in ("python", "py"):
+            if py is None:
+                py = subprocess.Popen([sys.executable, "-c", PY_RUNNER], cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            py.stdin.write(json.dumps(code) + "\n")
+            py.stdin.flush()
+            answer = None
+            stuck = threading.Timer(BLOCK_SECS, py.kill)  # (a wait that never ends fails the page, not the build)
+            stuck.start()
+            while answer is None:  # (a library writing to the real stdout, as DuckDB's progress bar does, isn't the answer)
+                said = py.stdout.readline()
+                try:
+                    got = json.loads(said or json.dumps({"ok": False, "error": f"python exited (or ran past {BLOCK_SECS} s)"}))
+                except json.JSONDecodeError:
+                    continue
+                answer = got if isinstance(got, dict) and "ok" in got else None
+            stuck.cancel()
+            if not answer["ok"]:
+                raise RuntimeError(answer.get("error", ""))
+            out = answer["out"]
+        elif lang in ("js", "javascript"):
+            r = subprocess.run(["node", "--input-type=module"], input=code, cwd=js_env(work), env=env, capture_output=True, text=True, timeout=120)
+            if r.returncode:
+                raise RuntimeError(r.stderr[-2000:])
+            out = r.stdout
+        else:
+            r = subprocess.run(["bash", "-e", "-c", code], cwd=work, env=env, capture_output=True, text=True, timeout=180)
+            if r.returncode:
+                raise RuntimeError((r.stdout + r.stderr)[-2000:])
+            out = r.stdout
+        return out
+
     try:
         if not wait_http(f"http://127.0.0.1:{PORTS['http']}/stats"):
             raise RuntimeError("the node didn't start: " + open(os.path.join(work, "node.log")).read()[-1000:])
@@ -190,41 +322,26 @@ def check_page(path, verbose):
         for lang, info, code, line in runnable:
             where = f"{os.path.relpath(path, ROOT)}:{line}"
             try:
-                if lang == "sql" and "owner" in info.split():
-                    out = owner_sql(code, work, env)
-                elif lang == "sql":
-                    out = sql(code)
-                elif lang in ("python", "py") and "cell" in info.split():
-                    out = sql(f"DO LANGUAGE python $pondra$\n{code}\n$pondra$", session=f"docs-page-{os.getpid()}")  # (a console's Python cell: on the node, in the page's session, as the console runs it: a cell sees what the ones before it made)
-                elif lang in ("python", "py"):
-                    if py is None:
-                        py = subprocess.Popen([sys.executable, "-c", PY_RUNNER], cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-                    py.stdin.write(json.dumps(code) + "\n")
-                    py.stdin.flush()
-                    answer = None
-                    stuck = threading.Timer(BLOCK_SECS, py.kill)  # (a wait that never ends fails the page, not the build)
-                    stuck.start()
-                    while answer is None:  # (a library writing to the real stdout, as DuckDB's progress bar does, isn't the answer)
-                        line = py.stdout.readline()
-                        try:
-                            got = json.loads(line or json.dumps({"ok": False, "error": f"python exited (or ran past {BLOCK_SECS} s)"}))
-                        except json.JSONDecodeError:
-                            continue
-                        answer = got if isinstance(got, dict) and "ok" in got else None
-                    stuck.cancel()
-                    if not answer["ok"]:
-                        raise RuntimeError(answer.get("error", ""))
-                    out = answer["out"]
-                elif lang in ("js", "javascript"):
-                    r = subprocess.run(["node", "--input-type=module"], input=code, cwd=js_env(work), env=env, capture_output=True, text=True, timeout=120)
-                    if r.returncode:
-                        raise RuntimeError(r.stderr[-2000:])
-                    out = r.stdout
+                if "ways" in info.split() and "after" in front:
+                    under = next(((la, c) for la, _, c, n in found if n > line and (la == "text" or n in given)), ("", ""))
+                    want = under[0] == "text" and table(under[1])
+                    if not want:
+                        raise RuntimeError("an example of a page of options has its rows in a `text` table under it")
+                    for way in shown_ways(given[line], spec):
+                        lang = f"{way['label']} way"
+                        sql(front["setup"])
+                        code = shifted(ways_first(way) + way_code(way, given[line], spec))
+                        after = given[line].get("after") or not is_query(given[line]["sql"], spec) and front["after"]
+                        out = sql(code, form="json" if after else "table") if way["lang"] == "sql" else run(way["lang"], "", code)
+                        got = table(sql(after, form="table")) if after else answered(way, out, want)
+                        if got != want:
+                            raise RuntimeError(f"it left other rows than the page shows: {got}, not {want}")
+                    out = "every way, the same rows"
+                elif "ways" in info.split() and any(w["label"] == way_label for w in shown_ways(given[line], spec)):
+                    way = next(w for w in spec["ways"] if w["label"] == way_label)
+                    out = run(way["lang"], "", shifted(ways_first(way) + way_code(way, given[line], spec)))
                 else:
-                    r = subprocess.run(["bash", "-e", "-c", code], cwd=work, env=env, capture_output=True, text=True, timeout=180)
-                    if r.returncode:
-                        raise RuntimeError((r.stdout + r.stderr)[-2000:])
-                    out = r.stdout
+                    out = run(lang, info, code)
                 report["ran"] += 1
                 if verbose:
                     print(f"  ok   {where} ({lang})", flush=True)
@@ -250,13 +367,6 @@ def logs(work):
     return "".join(f"\n--- {os.path.relpath(p, work)}:\n" + open(p, errors="replace").read()[-1200:] for p in found)[-6000:]
 
 
-WAYS_JSON = os.path.join(ROOT, "site", "src", "ways.json")
-WAYS_PREFIX = {  # (what a Python or JavaScript way needs first: its own connection)
-    "python": 'import pondra\ndb = pondra.connect("http://localhost:8080")\n',
-    "js": 'import { connect } from "pondra";\nconst db = connect("http://localhost:8080");\n',
-}
-
-
 def ways_check(verbose):
     """Every way in site/src/ways.json runs its query and its statement on a fresh node. The Ways component
     shows these templates, so a way that breaks breaks every page that shows one. The filled templates go
@@ -266,8 +376,10 @@ def ways_check(verbose):
     for way in spec["ways"]:
         samples = [("query", way["query"], "SELECT 1 AS one"),
                    ("statement", way["statement"], f"CREATE TABLE ways_check_{way['label'].lower()} (id BIGINT)")]
+        if "returning" in way:
+            samples.append(("returning", way["returning"], f"INSERT INTO ways_check_{way['label'].lower()} VALUES (1) RETURNING id"))
         for kind, template, sample in samples:
-            code = WAYS_PREFIX.get(way["lang"], "") + template.replace("{sql}", sample)  # (check_page moves the ports)
+            code = ways_first(way) + template.replace("{sql}", sample)  # (check_page moves the ports)
             spots[len(lines) + 1] = (way["label"], kind)
             lines += [f"```{way['lang']}", *code.split("\n"), "```", ""]
     folder = tempfile.mkdtemp(prefix="pondra-ways-")
@@ -744,6 +856,74 @@ def coverage():
     return [{"page": os.path.join(DOCS, p), "ran": 0, "ok": not missing, **({} if not missing else {"error": "doesn't name: " + ", ".join(missing)})} for p, missing in checks.items()]
 
 
+CODE_COLUMNS = 88  # (what a code block holds on the page before a line wraps)
+CLAUSE = re.compile(r"\b(?:FROM|WHERE|GROUP BY|HAVING|QUALIFY|WINDOW|ORDER BY|(?:LEFT |ASOF |FULL |CROSS )?JOIN)\b")
+LOWER_SQL = re.compile(r"(?<![\w.])(?:select|insert into|group by|order by|partition by|left join|inner join|create (?:table|view|function)|delete from|where)\b(?!\s*=>)")
+
+
+def bare_sql(code):
+    """The SQL with what isn't its own (strings, bodies, quoted names, comments) blanked, its lines and columns kept."""
+    blank = lambda m: re.sub(r"[^\n]", "_", m.group())
+    return re.sub(r"--[^\n]*|/\*.*?\*/|\$\$.*?\$\$|'(?:[^']|'')*'|\"[^\"]*\"", blank, code, flags=re.S)
+
+
+def untidy(lang, code):
+    """What the layout rules (site/STYLE.md, "How code is laid out") have against a block, or nothing."""
+    lines, bad = code.rstrip().split("\n"), []
+    if wide := [l for l in lines if len(l) > CODE_COLUMNS and " " in l.strip()[: CODE_COLUMNS - 1] and '{"' not in l and "://" not in l and not l.strip().startswith(("'", '"'))]:
+        bad.append(f"a line over {CODE_COLUMNS} columns: {wide[0].strip()[:60]}…")
+    note = "--" if lang == "sql" else "//" if lang.startswith("j") else "#"
+    parts = [p.strip("\n") for p in re.split(r"\n[ \t]*\n", code.strip("\n"))]
+    if lang != "sql":
+        written = [l for l in lines if l.strip() and not l.strip().startswith(note)]
+        own = re.sub(r"<<'?(\w+)'?.*?^\s*\1$", "<<", code, flags=re.S | re.M)  # (a here-document is one step)
+        steps = [l for l in own.split("\n") if l.strip() and not l.strip().startswith(note) and l[0] not in " \t)]}\"'`"]
+        if len(written) > 6 and not any(l.strip().startswith(note) for l in lines):
+            bad.append(f"{len(written)} lines with no {note} comment saying what a step does")
+        if len(written) > 6 and len(steps) > 3 and len(parts) == 1:
+            bad.append(f"{len(steps)} steps with no empty line between them")
+        return bad
+    bare = bare_sql(code)
+    if m := LOWER_SQL.search(bare):
+        bad.append(f"SQL's own words are written in capitals: {m.group()}")
+    for line in bare.split("\n"):
+        if len(line) > 64 and len(CLAUSE.findall(line)) > 1:
+            bad.append(f"a clause to a line: {line.strip()[:60]}…")
+            break
+    if len(parts := [p for p in re.split(r"\n[ \t]*\n", bare.strip("\n")) if p.strip("_ \n")]) == 1 and bare.count(";") < 2:
+        return bad
+    shown = code.strip("\n").split("\n")
+    for part in parts:
+        ends = [l for l in part.split("\n") if l.rstrip("_ ").endswith(";")]
+        body = [l for l in part.split("\n") if l.strip("_ ")]
+        same = len({l.split()[0] for l in body}) == 1 and len(body) == len(ends)
+        body_of_a_block = re.search(r"\bEND\b[^;\n]*;|^AWAIT\b", part, re.M)  # (BEGIN … END, FOR … DO, ASYNC … AWAIT: one step)
+        if len(ends) > 1 and not same and not body_of_a_block:
+            bad.append(f"an empty line between two statements: {ends[0].strip()[:60]}")
+            break
+    said = [p for p in re.split(r"\n[ \t]*\n", re.sub(r"\$\$.*?\$\$", "$$$$", "\n".join(shown), flags=re.S)) if p.strip()]
+    if not re.search(r"\bEND\b[^;\n]*;", bare) and (silent := [p for p in said if "--" not in p and not p.lstrip().startswith("INSERT INTO")]):
+        bad.append(f"a comment saying what the part does: {silent[0].strip().splitlines()[0][:60]}")
+    return bad
+
+
+def layout(paths):
+    """Each page as a report: ok when its code is laid out as site/STYLE.md says."""
+    out, langs = [], {w["label"].lower(): w["lang"] for w in json.load(open(WAYS_JSON, encoding="utf-8"))["ways"]}
+    for path in paths:
+        text = open(path, encoding="utf-8").read()
+        shown = [(lang, code, line) for lang, _, code, line in blocks(text)[1] if lang in RUN]
+        given = ways(text)
+        shown += [(langs[k], code, line) for line, each in given.items() for k, code in each.items() if k in langs and k != "sql"]
+        bad = [f"{line}: {b}" for lang, code, line in shown for b in untidy(lang, code)]
+        bad += [f"{line}: <Ways> has no {k}" for line, each in given.items() for k in each if k not in {*langs, "without", "after", "ours", "norun"}]
+        bad += [f"{line}: {k}={{`…`}} holds a backslash, a backtick or ${{" for line, each in given.items() for k, v in each.items() if re.search(r"\\|`|\$\{", v)]
+        if len(given) != len(re.findall(r"^<Ways\b", text, flags=re.M)):
+            bad.append("a <Ways> that can't be read: write its attributes as name={`…`}")
+        out.append({"page": path, "ran": 0, "ok": not bad, **({"error": "\n     ".join(bad)} if bad else {})})
+    return out
+
+
 def slug(heading):
     """A heading's anchor as Starlight makes it (github-slugger): lower case, punctuation gone, spaces as -."""
     text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", heading).strip().lower()
@@ -887,6 +1067,8 @@ def main():
     ap.add_argument("--coverage", action="store_true", help="only check that the references name everything (also run with every page)")
     ap.add_argument("--links", action="store_true", help="only check that every link between pages lands on a page and a heading (also run with every page)")
     ap.add_argument("--agents", action="store_true", help="only check the agents' files: the paths they name, their line budgets, the CLAUDE.md beside each AGENTS.md, invariant numbers once (also run with every page)")
+    ap.add_argument("--way", help="run every <Ways> as this API writes it (a label of site/src/ways.json), instead of as SQL")
+    ap.add_argument("--layout", action="store_true", help="only check how the pages' code is laid out: comments, empty lines, a clause to a line (also run with every page)")
     a = ap.parse_args()
     for name in PORTS:
         PORTS[name] = DOC_PORTS[name] + a.offset
@@ -906,8 +1088,8 @@ def main():
             if path == AGENT_PAGE:
                 write_agent_files(text)
         sys.exit(0)
-    everything = not a.paths and not a.coverage and not a.links and not a.agents
-    if everything:
+    everything = not a.paths and not a.coverage and not a.links and not a.agents and not a.layout
+    if everything or a.layout and not a.paths:
         a.paths = [os.path.join(ROOT, "site", "src", "content", "docs")]
     pages = []
     for p in a.paths:
@@ -916,8 +1098,15 @@ def main():
         else:
             pages.append(p)
     results = []
+    if everything or a.layout:
+        for r in layout(pages):
+            results.append(r)
+            if not r["ok"]:
+                print(f"FAIL {os.path.relpath(r['page'], ROOT)} (layout)\n     {r['error']}\n", flush=True)
+    if a.layout:
+        pages = a.paths = []
     for page in pages:
-        r = check_page(page, a.verbose)
+        r = check_page(page, a.verbose, a.way)
         results.append(r)
         mark = "ok  " if r["ok"] else "FAIL"
         print(f"{mark} {os.path.relpath(page, ROOT)} ({r.get('ran', 0)} examples)", flush=True)

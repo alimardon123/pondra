@@ -206,7 +206,7 @@ fn call(asked: Asked, args: &[ast::FunctionArg]) -> Result<Call> {
         Asked::Steps => "pondra.diff_steps takes two sides, each a view's name or a query, and a database to read: pondra.diff_steps('prod.sales.daily', 'dev.sales.daily' [, data => 'dev'])",
     };
     let what = asked.name();
-    let a = crate::text::args(what, args)?;
+    let a = crate::text::own_args(what, args)?;
     let (mut key, mut data) = (None, None);
     for (n, e) in &a.named {
         match (n.to_ascii_lowercase().as_str(), e) {

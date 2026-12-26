@@ -17,8 +17,8 @@ number's machine and date):
 
 - **Batch SQL:** TPC-H at scale factor 1 ran about 12 times faster than Spark 4.2 on one machine (4.5 s
   against 56.1 s for all 22 queries, the same answers).
-- **Streaming:** Nexmark's 20 queries kept at once over 10 million events finished in 80 s, against 685 s
-  for Flink 2.3 on the same machine.
+- **Streaming:** Nexmark's 20 queries kept at once over 10 million events finished in 47 s, against 590 s
+  for Flink 2.3 and 207 s for Feldera on the same 8-core machine (2026-12-19).
 - **Light:** one 135 MB program that answers its first query 0.03 s after it starts and rests at 44 MB of memory. Spark
   and Flink take 6 to 7 s and rest at more than 500 MB.
 - **Into the lake:** a row is in the Delta and Iceberg tables other engines read about a second after its
@@ -69,7 +69,7 @@ and R.
 
 - On the same machine, TPC-H at scale factor 1 took 4.5 s against Spark 4.2's 56.1 s (2026-10-01). On three machines
   each, at scale factor 10 with the tables cached, 42.6 s against Spark 4.0's 366.5 s (2026-12-01).
-- One program of 135 MB, against 464 MB of PySpark and a JVM. It answers its first query 0.03 s
+- One program of 135 MB, against 487 MB of PySpark and a JVM. It answers its first query 0.03 s
   after it starts, where Spark takes 6.8 s.
 - `pondra.spark` takes a PySpark job by changing its imports. 80 test pipelines give PySpark 4's
   own answers and column names. [PySpark](/pondra/guides/pyspark/) says what differs.
@@ -97,9 +97,9 @@ Flink is a stateful stream processor.
   filled from the rows already there. Event-time tumbling, sliding and session windows are emitted once.
   Two streams join with each pair once, `ASOF JOIN` looks a table up as it was, and `order_by`
   deduplicates by event time.
-- Nexmark's 20 queries, kept at once over 10 million events, finished in 80 s against Flink 2.3's 685 s on the
-  same 4-core machine (2026-10-11). Flink made its events in its own process, and Pondra took them over HTTP. With each query
-  alone, each engine was faster on 10 of the 20.
+- Nexmark's 20 queries, kept at once over 10 million events, finished in 47 s against Flink 2.3's 590 s on the
+  same 8-core machine (2026-12-19). Flink made its events in its own process, and Pondra took them over HTTP. With each query
+  alone, Pondra was faster on 14 and Flink on 6, the ones that keep little or no state.
 - `MATCH_RECOGNIZE` finds the same matches as Flink's CEP library in 10 million rows, in 19.8 s against 49.2 s
   ([Patterns in rows](/pondra/sql/row-patterns/)).
 - A change is visible on another node 10 to 15 ms after it is acknowledged. Flink's exactly-once results become visible at a
@@ -154,8 +154,8 @@ as a service.
 - It reads Parquet files faster: TPC-H at scale factor 1 in 1.72 s against Pondra's 2.48 s (DuckDB 2.0.1, 4 cores,
   2026-12-24), and ClickBench's 10 million rows in 9.96 s against 11.03 s (DuckDB 2.0.0, 2026-10-31). On ClickBench it is ahead from its own
   tables too, 6.50 s against 7.79 s. It loads tables faster as well.
-- It is small, about 20 MB for its command line, against 135 MB for Pondra's one program (its
-  server, every door, TLS and Python's bridge included).
+- It is smaller: its Python package is a 24.9 MB download and 70 MB on disk, against 57.5 MB and 135 MB for Pondra's one
+  program, which holds the server, every protocol and TLS too (Linux, 2026-12-26).
 
 **Where Pondra fits:**
 

@@ -1,0 +1,14 @@
+---
+// What the names in a page's `<Ways>` are: each API's imports and its connection, from site/src/ways.json,
+// which tools/docs_check.py runs before each example. Closed until asked for: most readers have a connection.
+import { Tabs, TabItem, Code } from '@astrojs/starlight/components';
+import spec from '../ways.json';
+const ways = spec.ways.filter((way) => way.first);
+---
+<details class="connect">
+  <summary>What <code>db</code> and <code>spark</code> are in these examples</summary>
+  <p>Each API imports its names and connects once. These lines come before every example on this page.</p>
+  <Tabs syncKey="lang">
+    {ways.map((way) => <TabItem label={way.label}><Code code={way.first!} lang={way.lang} /></TabItem>)}
+  </Tabs>
+</details>

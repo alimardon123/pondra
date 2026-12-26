@@ -42,7 +42,7 @@ impl Looks for Correlated {
     }
 
     fn analyze_told(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<Transformed<LogicalPlan>> {
-        let names = Names::default();
+        let names = Names::of(&plan);
         let Transformed { data: plan, transformed: sifted, .. } = crate::sifted::sifted(plan)?;
         let mut plan = plans_told(plan, &mut |p| {
             // (what a subquery reads of the outer row, told again where one inside it became a step of its own)
@@ -255,8 +255,9 @@ fn carried(asks: Asks, plan: &LogicalPlan, scope: &DFSchema) -> Result<Option<Be
     while let LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::Filter(_) = top {
         top = top.inputs()[0];
     }
-    if matches!((asks, top), (Asks::Value, LogicalPlan::Aggregate(a)) if !one_group(a, true)) {
-        return Ok(None); // (a value's GROUP BY is to be of the columns it is joined by)
+    // (a value's GROUP BY is to be of the columns it is joined by; and that a table's key gives one row, `single` knows alone)
+    if asks == Asks::Value && !matches!(top, LogicalPlan::Aggregate(a) if one_group(a, true)) {
+        return Ok(None);
     }
     fn walk(p: &LogicalPlan, asks: Asks) -> Result<Option<Below>> {
         if open(p)?.is_empty() {
@@ -540,7 +541,11 @@ impl<'a> Values<'a> {
         let come = whens().enumerate().map(|(i, when)| (Box::new(when.clone()), Box::new(lit(i == arms.len())))).collect();
         let by = Expr::Case(Case::new(of.clone(), come, Some(Box::new(lit(when.is_none())))));
         let read = Read::of([e], &self.outer.plan)?;
-        let outer = self.outer.which(by, if valued { &self.now } else { &self.outer.plan }, &read)?;
+        let mut outer = self.outer.which(by.clone(), if valued { &self.now } else { &self.outer.plan }, &read)?;
+        if let Some(now) = outer.held(&self.now, self.names)? {
+            outer = self.outer.which(by, &now, &read)?;
+            self.now = now;
+        }
         let mut own = Values { outer, now: self.now.clone(), names: self.names, done: self.done.clone(), guarded: true, decides: self.decides };
         let e = own.of(e.clone(), at)?;
         self.now = own.now;

@@ -21,13 +21,17 @@ Or let your code start one for you, in the background, and stop it when you're d
   <TabItem label="Python">
     ```python norun
     import pondra
-    db = pondra.connect("lake", port=8080)   # ./lake, its node in this process, at localhost:8080
+
+    # Open ./lake, with its node in this process, at localhost:8080
+    db = pondra.connect("lake", port=8080)
     ```
   </TabItem>
   <TabItem label="JavaScript">
     ```js norun
     import { connect } from "pondra";
-    const db = connect("lake", { port: 8080 });   // ./lake, its node in this process, at localhost:8080
+
+    // Open ./lake, with its node in this process, at localhost:8080
+    const db = connect("lake", { port: 8080 });
     ```
   </TabItem>
 </Tabs>
@@ -41,23 +45,53 @@ you get [the console](/pondra/start/console/): the lake's tables, and cells for 
 <Tabs syncKey="lang">
   <TabItem label="SQL">
     ```sql
-    CREATE TABLE orders (id BIGINT, item VARCHAR, qty INT, amount DOUBLE);
-    INSERT INTO orders VALUES (1, 'tea', 2, 7.0), (2, 'cake', 1, 4.5), (3, 'tea', 1, 3.5);
+    -- A table of orders, with three rows
+    CREATE TABLE orders (
+      id     BIGINT,
+      item   VARCHAR,
+      qty    INT,
+      amount DOUBLE
+    );
+
+    INSERT INTO orders VALUES
+      (1, 'tea', 2, 7.0),
+      (2, 'cake', 1, 4.5),
+      (3, 'tea', 1, 3.5);
     ```
   </TabItem>
   <TabItem label="Python">
     ```python
     import pondra
+
+    # Connect to the node on this machine
     db = pondra.connect("http://localhost:8080")
-    db.sql("CREATE TABLE IF NOT EXISTS orders (id BIGINT, item VARCHAR, qty INT, amount DOUBLE)")
+
+    # Make the table if it isn't there
+    db.sql("""
+    CREATE TABLE IF NOT EXISTS orders (
+      id BIGINT, item VARCHAR, qty INT, amount DOUBLE
+    )
+    """)
+
+    # Append one row
     db.append("orders", [{"id": 4, "item": "coffee", "qty": 1, "amount": 3.0}])
     ```
   </TabItem>
   <TabItem label="JavaScript">
     ```js
     import { connect } from "pondra";
+
+    // Connect to the node on this machine
     const db = connect("http://localhost:8080");
-    await db.sql("CREATE TABLE IF NOT EXISTS orders (id BIGINT, item VARCHAR, qty INT, amount DOUBLE)");
+
+    // Make the table if it isn't there
+    await db.sql(`
+    CREATE TABLE IF NOT EXISTS orders (
+      id BIGINT, item VARCHAR, qty INT, amount DOUBLE
+    )
+    `);
+
+    // Append one row
     await db.append("orders", [{ id: 5, item: "juice", qty: 2, amount: 5.0 }]);
     ```
   </TabItem>
@@ -68,18 +102,34 @@ you get [the console](/pondra/start/console/): the lake's tables, and cells for 
 <Tabs syncKey="lang">
   <TabItem label="SQL">
     ```sql
-    SELECT item, sum(qty) AS items, sum(amount) AS total FROM orders GROUP BY item ORDER BY total DESC;
+    SELECT item, sum(qty) AS items, sum(amount) AS total
+    FROM orders
+    GROUP BY item
+    ORDER BY total DESC;
     ```
   </TabItem>
   <TabItem label="Python">
     ```python
-    print(db.sql("SELECT item, sum(qty) AS items FROM orders GROUP BY item ORDER BY item").rows())
+    # Items sold, per item
+    query = """
+    SELECT item, sum(qty) AS items
+    FROM orders
+    GROUP BY item
+    ORDER BY item
+    """
+
+    # Print the rows
+    print(db.sql(query).rows())
     ```
   </TabItem>
   <TabItem label="JavaScript">
     ```js
     import { connect } from "pondra";
+
+    // Connect to the node on this machine
     const db = connect("http://localhost:8080");
+
+    // Count the rows
     console.log(await db.sql("SELECT count(*) AS n FROM orders"));
     ```
   </TabItem>

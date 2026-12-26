@@ -32,13 +32,17 @@ A folder is a lake too, so a cluster on your laptop is the same command with a p
 This starts three nodes and a reader in the background. Three nodes get replicated acks by default (see [Failover](#failover)):
 
 ```bash
+# A folder, then three nodes in the background
 mkdir -p cluster
 for i in 1 2 3; do
   nohup pondra serve cluster/lake --addr 127.0.0.1:808$i > cluster/node$i.log 2>&1 &
   echo $! > cluster/node$i.pid
   sleep 1
 done
-nohup pondra serve cluster/lake --addr 127.0.0.1:8084 --reader > cluster/reader.log 2>&1 &
+
+# A reader, and a wait until it answers
+nohup pondra serve cluster/lake --addr 127.0.0.1:8084 --reader \
+  > cluster/reader.log 2>&1 &
 echo $! > cluster/reader.pid
 until curl -sf localhost:8084/stats > /dev/null; do sleep 0.2; done
 ```
@@ -48,6 +52,8 @@ Every node's `GET /stats` says who it is and who leads:
 ```python
 import requests
 
+
+# Each node's role and term; a node that doesn't answer is down
 def roles(ports=(8081, 8082, 8083, 8084)):
     found = {}
     for port in ports:
@@ -58,6 +64,8 @@ def roles(ports=(8081, 8082, 8083, 8084)):
             found[port] = ("down", None)
     return found
 
+
+# Ask each node who it is
 roles()
 ```
 
@@ -75,9 +83,22 @@ client's writes at once: a `SELECT` after an `INSERT` on the same node sees the 
 ```python
 import pondra
 
-nodes = [pondra.connect(f"http://localhost:{port}") for port in (8081, 8082, 8083, 8084)]
+# Connect to the four nodes
+nodes = [
+    pondra.connect(f"http://localhost:{port}")
+    for port in (8081, 8082, 8083, 8084)
+]
+
+# The table, filled through the third node
 nodes[2].sql("CREATE TABLE events (id BIGINT, user VARCHAR, amount DOUBLE)")
-nodes[2].sql("INSERT INTO events SELECT i, 'u' || (i % 3), i * 1.5 FROM generate_series(1, 30000) t(i)")
+
+nodes[2].sql("""
+INSERT INTO events
+SELECT i, 'u' || (i % 3), i * 1.5
+FROM generate_series(1, 30000) t(i)
+""")
+
+# Every node counts the same rows
 [node.sql("SELECT count(*) FROM events").item() for node in nodes]
 ```
 
@@ -88,6 +109,7 @@ nodes[2].sql("INSERT INTO events SELECT i, 'u' || (i % 3), i * 1.5 FROM generate
 That wrote through the third node and read on all four. A reader says no to a write:
 
 ```python
+# A reader refuses a write
 try:
     nodes[3].sql("INSERT INTO events VALUES (0, 'x', 0.0)")
 except RuntimeError as e:
@@ -107,10 +129,25 @@ nodes would save, so a slow network never makes a query slower. `?spread=1` spre
 `?spread=0` keeps it on the node. `GET /metrics` counts them ([Observability](/pondra/guides/observability/) has every counter).
 
 ```python
-query = "SELECT user, count(*) AS n, round(sum(amount)) AS total FROM events GROUP BY user ORDER BY user"
+# Count and total each user's rows
+query = """
+SELECT user, count(*) AS n, round(sum(amount)) AS total
+FROM events
+GROUP BY user
+ORDER BY user
+"""
+
+# Ask node 3 to spread the query over the nodes
 rows = requests.post("http://localhost:8083/sql?spread=1", data=query).json()
-counts = [line for line in requests.get("http://localhost:8083/metrics").text.splitlines()
-          if line.startswith("pondra_spread_queries_total")]
+
+# The metric that counts the spread queries
+counts = [
+    line
+    for line in requests.get("http://localhost:8083/metrics").text.splitlines()
+    if line.startswith("pondra_spread_queries_total")
+]
+
+# The rows, and the count
 rows, counts
 ```
 
@@ -143,7 +180,10 @@ writes do their own work. When a cluster is running, the leader only records wha
 When nobody is running, `pondra sql` leads for the moment it takes.
 
 ```bash
+# Write one row to the lake, from this machine
 pondra sql --dir cluster/lake "INSERT INTO events VALUES (30001, 'u1', 1.5)"
+
+# Count the rows, the same way
 pondra sql --dir cluster/lake "SELECT count(*) AS n FROM events"
 ```
 
@@ -188,11 +228,17 @@ kill -9 $(cat cluster/node1.pid)
 ```python
 import time
 
-for _ in range(30):                      # wait until both know the new leader
+# Wait until the two survivors agree on a new leader
+for _ in range(30):
     time.sleep(1)
     now = roles((8082, 8083)).values()
-    if sorted(role for role, term in now) == ["follower", "leader"] and len({term for role, term in now}) == 1:
+    if (
+        sorted(role for role, term in now) == ["follower", "leader"]
+        and len({term for role, term in now}) == 1
+    ):
         break
+
+# The roles of nodes 1 to 3: node 1 is down
 sorted(roles((8081, 8082, 8083)).values(), key=str)
 ```
 
@@ -206,6 +252,7 @@ with an error, not acknowledged: send it again (with the same `producer` and `se
 is applied once). Writes go through either node:
 
 ```python
+# Write through a survivor, then count on both
 alive = nodes[1:3]
 alive[1].sql("INSERT INTO events VALUES (30002, 'u2', 3.0)")
 [node.sql("SELECT count(*) FROM events").item() for node in alive]

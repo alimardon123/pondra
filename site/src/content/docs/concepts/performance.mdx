@@ -25,11 +25,11 @@ hardware will give other times. Where another engine is ahead, the page says so.
 | | From Parquet files | From memory | Measured |
 |---|---|---|---|
 | **Pondra 0.90.0** | 2.48 | **0.75** | 12-24 |
-| DuckDB 2.0.1 | **1.72** | 0.89, its own tables | 12-24 |
-| Polars 2.0.0, streaming engine | 1.56 | | 10-31 |
+| DuckDB 2.0.1 | 1.72 | 0.89, its own tables | 12-24 |
+| Polars 2.0.0, streaming engine | **1.56** | | 10-31 |
 | Polars 2.0.0, in-memory engine | 2.06 | | 10-31 |
 
-From memory, Pondra is ahead of DuckDB. From files, DuckDB is ahead. "From memory" means that Pondra
+From memory, Pondra is ahead of DuckDB. From files, Polars and DuckDB are ahead. "From memory" means that Pondra
 had the columns decoded in memory, and that DuckDB had loaded its own tables.
 
 **Inside a Python program**, over the same data (12-24):
@@ -83,14 +83,28 @@ Over plain Parquet files, DuckDB was faster on 5 of the 22.
 queries as materialized views, all at once (`nexmark.py` says why three are left out). The events come in
 over HTTP and are committed to the lake as they come.
 
-| Events | Pondra | Another engine |
-|---|---|---|
-| 10 million | **80 s**, on 4 cores (10-11) | Flink 2.3: 685 s, on the same machine, state in RocksDB |
-| 100 million | **485 s**, 8.1 GB of memory at most, on 4 cores (12-24) | Feldera 0.392: 2,270 s and 9.7 GB, on another machine with 8 cores |
+**10 million events**, each engine in turn on one machine with 8 cores (12-19). Every engine gave the same answers:
 
-Flink and Feldera made the events in their own process, so they had no ingest to do. With its state on
-a 10 GB heap, Flink failed after 18 minutes. When each query runs alone, Flink was faster on 10 of the
-20 (10-11).
+| | Pondra | Feldera 0.392 | Flink 2.3, state in RocksDB |
+|---|---|---|---|
+| All 20 at once | **47 s** | 207 s | 590 s |
+| CPU time | **254 s** | 1,577 s | 4,535 s |
+| Memory at most | **5.3 GB** | 13.5 GB | 25.4 GB |
+| Each alone, the 20 times added up | **158 s** | 579 s | 364 s |
+
+Alone, Pondra was faster than Feldera on all 20 and faster than Flink on 14. Flink was faster on six that keep
+little or no state:
+
+| Query alone | q0 | q1 | q2 | q8 | q14 | q15 |
+|---|---|---|---|---|---|---|
+| Flink 2.3 | **5.4 s** | **4.8 s** | **2.9 s** | **4.5 s** | **3.8 s** | **7.7 s** |
+| Pondra | 7.3 s | 7.6 s | 4.7 s | 6.8 s | 5.6 s | 8.4 s |
+
+Flink made the events in its own process, so it had no ingest to do. Pondra's times count taking in all 10 million
+over HTTP and committing them.
+
+**100 million events**, all 20 at once: Pondra took **485 s** and 8.1 GB of memory at most, on 4 cores (12-24).
+Feldera took 2,270 s and 9.7 GB on another machine, with 8 cores, making the events itself (12-02).
 
 **A join of six tables, kept current** (TPC-H's Q5 as a materialized view), while 100 GB load in ten
 batches, on one machine with 8 cores:
@@ -147,7 +161,8 @@ million generated rows (`tools/bench/footprint.py`, 4 cores).
 | | Pondra (a server) | DuckDB 2.0.1 (in Python) | Polars (in Python) | Spark 4.2 | Flink 2.3 |
 |---|---|---|---|---|---|
 | Measured | 12-24 | 12-24 | 10-02 | 10-02 | 10-02 |
-| What you install | one program, 135 MB on Linux, a 57.5 MB download | 66 MB | 181 MB | 464 MB, and a JVM | 351 MB, and a JVM |
+| On disk | 135 MB, one program | **70 MB** | 190 MB | 487 MB, and a JVM | 368 MB, and a JVM |
+| To download | 57.5 MB | **24.9 MB** | | | |
 | Start to first answer | **0.03 s** (0.09 s the first time) | 0.1 s | 0.12 s | 6.8 s | 6.1 s |
 | Memory at rest | 44 MB | 62 MB, Python's included | **43 MB** | 538 MB | 585 MB |
 | After the query | **52 MB** | 64 MB | 61 MB | 567 MB | 744 MB |
@@ -220,8 +235,12 @@ These are from earlier versions, for their shape.
 Time your own data and your own hardware. Make a table with 2 million rows:
 
 ```sql
+-- Two million trips in 500 zones
 CREATE TABLE trips (id BIGINT, zone BIGINT, fare DOUBLE);
-INSERT INTO trips SELECT x AS id, x % 500 AS zone, (x % 97) * 0.5 AS fare FROM generate_series(1, 2000000) t(x);
+
+INSERT INTO trips
+SELECT x AS id, x % 500 AS zone, (x % 97) * 0.5 AS fare
+FROM generate_series(1, 2000000) t(x);
 ```
 
 Then time a query. Ask it twice: the second answer comes from the result cache, until the table
@@ -231,16 +250,29 @@ changes. For a fair time, change the query each time, as this does with `id > n`
 import time
 import pondra
 
+# Connect to the node on this machine
 db = pondra.connect("http://localhost:8080")
 
+# Time a query in milliseconds
 def milliseconds(sql):
     start = time.perf_counter()
     db.sql(sql).rows()
     return (time.perf_counter() - start) * 1000
 
-query = "SELECT zone, sum(fare) AS total FROM trips WHERE id > {n} GROUP BY zone ORDER BY total DESC LIMIT 5"
+query = """
+SELECT zone, sum(fare) AS total
+FROM trips
+WHERE id > {n}
+GROUP BY zone
+ORDER BY total DESC
+LIMIT 5
+"""
+
+# Two new queries, one after the other
 print(f"a new query:  {milliseconds(query.format(n=1)):7.1f} ms")
 print(f"a new query:  {milliseconds(query.format(n=2)):7.1f} ms")
+
+# Ask the second one again: the result cache answers
 print(f"asked again:  {milliseconds(query.format(n=2)):7.1f} ms  (result cache)")
 ```
 
@@ -249,11 +281,19 @@ Write speed is the time to an acknowledgement. Lookups need a keyed table:
 ```python
 import statistics
 
+# Tables to write to and to look up in
 db.sql("CREATE TABLE pings (n BIGINT)")
 db.sql("CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT)")
-db.sql("INSERT INTO accounts SELECT x AS id, 0 AS balance FROM generate_series(1, 100000) t(x)")
+db.sql("""
+INSERT INTO accounts
+SELECT x AS id, 0 AS balance
+FROM generate_series(1, 100000) t(x)
+""")
+
+# Write the rows to Parquet
 db.sql("CHECKPOINT")
 
+# The median of the timings, in milliseconds
 def median_ms(work, times=200):
     samples = []
     for n in range(1, times + 1):
@@ -262,8 +302,11 @@ def median_ms(work, times=200):
         samples.append((time.perf_counter() - start) * 1000)
     return statistics.median(samples)
 
+# Median time of an append and of a key lookup
 ack = median_ms(lambda n: db.append("pings", [{"n": n}]))
 lookup = median_ms(lambda n: db.lookup("accounts", n))
+
+# Print both medians
 print(f"append acknowledged: {ack:.2f} ms median")
 print(f"key lookup:          {lookup:.2f} ms median")
 ```
@@ -272,7 +315,8 @@ A node counts what it does. `pondra_object_requests_total` counts the requests i
 bucket (writes, lists, deletes and reads), in the classes a bucket bills them in:
 
 ```bash
-curl -s localhost:8080/metrics | grep -E '^pondra_(queries_total|rows_in_total|object_requests_total)'
+curl -s localhost:8080/metrics \
+  | grep -E '^pondra_(queries_total|rows_in_total|object_requests_total)'
 ```
 
 `EXPLAIN` shows a query's plan, and whether it spreads over the nodes:
@@ -284,14 +328,29 @@ EXPLAIN SELECT zone, sum(fare) FROM trips GROUP BY zone;
 The repository has the benchmarks behind this page. Each prints its own numbers:
 
 ```bash norun
-python3 tools/bench/tpch.py --data sf1        # TPC-H on Pondra, DuckDB and Spark
-python3 tools/bench/singlenode.py             # TPC-H and ClickBench against DuckDB and Polars
-ENGINES=pondra,spark,flink python3 tools/bench/run.py batch 20000000   # batch, streaming and ETL
-python3 tools/bench/nexmark.py                # Nexmark's 20 queries, Pondra and Flink
-python3 tools/serve_bench.py --keys 2000000   # point lookups and dashboards: p50, p99, QPS
-python3 tools/freshness.py                    # who sees a write when
-python3 tools/kafka_bench.py                  # Kafka ingest throughput and latency
-python3 tools/cloud/bench.py --nodes …        # a cluster on several machines
+# TPC-H on Pondra, DuckDB and Spark
+python3 tools/bench/tpch.py --data sf1
+
+# TPC-H and ClickBench against DuckDB and Polars
+python3 tools/bench/singlenode.py
+
+# Batch, streaming and ETL, Pondra, Spark and Flink
+ENGINES=pondra,spark,flink python3 tools/bench/run.py batch 20000000
+
+# Nexmark's 20 queries, Pondra and Flink
+python3 tools/bench/nexmark.py
+
+# Point lookups and dashboards: p50, p99, QPS
+python3 tools/serve_bench.py --keys 2000000
+
+# Who sees a write when
+python3 tools/freshness.py
+
+# Kafka ingest throughput and latency
+python3 tools/kafka_bench.py
+
+# A cluster on several machines
+python3 tools/cloud/bench.py --nodes …
 ```
 
 They live in [`tools/`](https://github.com/alimardon123/pondra/tree/main/tools) in the repository.

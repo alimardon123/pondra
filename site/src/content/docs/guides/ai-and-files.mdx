@@ -16,7 +16,9 @@ A vector is a `REAL[]` column. To search, sort by how close each vector is to th
 Start with a table of notes:
 
 ```sql
+-- Three notes, with no vectors yet
 CREATE TABLE notes (id BIGINT, body VARCHAR, v REAL[]);
+
 INSERT INTO notes (id, body) VALUES
   (1, 'green tea with honey'),
   (2, 'chocolate cake recipe'),
@@ -28,10 +30,13 @@ write them like any other column. This page uses a tiny stand-in that counts fou
 example runs without a model. A real `embed` has the same shape and a model in its body.
 
 ```sql
+-- A stand-in model: count four words in the text
 CREATE OR REPLACE FUNCTION embed(t VARCHAR) RETURNS REAL[] LANGUAGE python AS $$
     words = t.lower().split()
     return [float(words.count(w)) for w in ("tea", "cake", "coffee", "lemon")]
 $$;
+
+-- Fill in every note's vector
 UPDATE notes SET v = embed(body);
 ```
 
@@ -42,8 +47,11 @@ as well (`array_cosine_similarity`, `array_distance`, …).
 <Tabs syncKey="lang">
   <TabItem label="SQL">
     ```sql
+    -- The two notes most like "tea please"
     SELECT id, body, cosine_similarity(v, embed('tea please')) AS score
-    FROM notes ORDER BY score DESC LIMIT 2;
+    FROM notes
+    ORDER BY score DESC
+    LIMIT 2;
     ```
   </TabItem>
   <TabItem label="Python">
@@ -51,9 +59,19 @@ as well (`array_cosine_similarity`, `array_distance`, …).
     import pondra
     db = pondra.connect("http://localhost:8080")
 
-    query = db.sql("SELECT embed('tea please') AS q").item()      # a list of floats
-    db.sql("SELECT id, body, cosine_similarity(v, $q) AS score FROM notes ORDER BY score DESC LIMIT 2",
-           q=query).rows()
+    # The question as a vector: a list of floats
+    query = db.sql("SELECT embed('tea please') AS q").item()
+
+    # The two notes most like it
+    db.sql(
+        """
+    SELECT id, body, cosine_similarity(v, $q) AS score
+    FROM notes
+    ORDER BY score DESC
+    LIMIT 2
+    """,
+        q=query,
+    ).rows()
     ```
   </TabItem>
 </Tabs>
@@ -70,11 +88,14 @@ written as any table is:
 ```python
 import pyarrow as pa
 
+# Add one note, with its vector
 db.append("notes", pa.table({
     "id": [4],
     "body": ["iced tea"],
     "v": pa.array([[1.0, 0.0, 0.0, 0.0]], pa.list_(pa.float32())),
 }))
+
+# How many notes there are now
 db.sql("SELECT count(*) AS n FROM notes").item()
 ```
 
@@ -96,9 +117,13 @@ Put an image, a PDF, an audio clip or a model in the lake with `PUT`, and the by
 tables. A table's row keeps the path; a query reads the bytes only where it needs them.
 
 ```bash
+# Put two files in the lake: one from disk, one typed here
 printf 'hello' > hello.txt
 curl -s -X PUT localhost:8080/files/docs/hello.txt --data-binary @hello.txt
-curl -s -X PUT localhost:8080/files/docs/notes.txt --data-binary 'a second, longer file'
+curl -s -X PUT localhost:8080/files/docs/notes.txt \
+  --data-binary 'a second, longer file'
+
+# Read one back
 curl -s localhost:8080/files/docs/hello.txt
 ```
 
@@ -126,11 +151,15 @@ Keep a table of your files, and work with the bytes in SQL. `byte_length`, `subs
 `encode` and `decode` take bytes, and `decode(bytes)` reads them as text:
 
 ```sql
+-- A table of the files, with a checksum of each
 CREATE TABLE documents AS
-SELECT path, size, encode(sha256(file_read(path)), 'hex') AS sha FROM files('files/docs/');
+SELECT path, size, encode(sha256(file_read(path)), 'hex') AS sha
+FROM files('files/docs/');
 
+-- Each file's length and text
 SELECT path, byte_length(file_read(path)) AS bytes, decode(file_read(path)) AS text
-FROM documents ORDER BY path;
+FROM documents
+ORDER BY path;
 ```
 
 ```text
@@ -143,8 +172,15 @@ To keep bytes in a column of their own, declare it `BYTEA` (`BINARY`, `VARBINARY
 same) and fill it with `file_read`, `decode`, or a `bytes` value from Python:
 
 ```sql
+-- A table of raw bytes, filled from the hello file
 CREATE TABLE blobs (id BIGINT, raw BYTEA);
-INSERT INTO blobs SELECT 1, file_read(path) FROM files('files/docs/') WHERE path LIKE '%hello%';
+
+INSERT INTO blobs
+SELECT 1, file_read(path)
+FROM files('files/docs/')
+WHERE path LIKE '%hello%';
+
+-- The length of each blob, in bytes
 SELECT id, byte_length(raw) AS n FROM blobs;
 ```
 
@@ -178,12 +214,18 @@ PONDRA_AI_URL=http://localhost:11434/v1 pondra serve lake
 ```
 
 ```sql norun
-SELECT id, ai_complete('Summarize in five words: ' || body) AS summary FROM tickets;
+-- A short summary of each ticket, from the model
+SELECT id, ai_complete('Summarize in five words: ' || body) AS summary
+FROM tickets;
 
+-- Embed the tickets that have no vector yet
 UPDATE tickets SET v = ai_embed(body) WHERE v IS NULL;
 
-SELECT id, body FROM tickets
-ORDER BY cosine_distance(v, ai_embed('printer problems')) LIMIT 5;
+-- The five tickets closest to a question
+SELECT id, body
+FROM tickets
+ORDER BY cosine_distance(v, ai_embed('printer problems'))
+LIMIT 5;
 ```
 
 A second argument names the model: `ai_complete(prompt, 'llama3.2')`. Sorting by a distance,
@@ -218,20 +260,34 @@ import pyarrow as pa
 import pyarrow.flight as flight
 import requests
 
+
+# A function server: it answers each call with a caption
 class Caption(flight.FlightServerBase):
     def do_exchange(self, context, descriptor, reader, writer):
         args = reader.read_all()
-        out = pa.array([None if b is None else f"a file of {len(b)} bytes" for b in args.column("arg0").to_pylist()])
+        out = pa.array([
+            None if b is None else f"a file of {len(b)} bytes"
+            for b in args.column("arg0").to_pylist()
+        ])
         answer = pa.table({"out": out})
         writer.begin(answer.schema)
         writer.write_table(answer)
         writer.close()
 
+
+# Start the server on a free port, in a thread
 server = Caption("grpc://127.0.0.1:0")
 threading.Thread(target=server.serve, daemon=True).start()
 
-reply = requests.post("http://localhost:8080/functions/caption",
-                      json={"flight": f"http://127.0.0.1:{server.port}", "args": ["Binary"], "returns": "Utf8"})
+# Register it with the node as the function caption
+reply = requests.post(
+    "http://localhost:8080/functions/caption",
+    json={
+        "flight": f"http://127.0.0.1:{server.port}",
+        "args": ["Binary"],
+        "returns": "Utf8",
+    },
+)
 reply.json()
 ```
 
@@ -244,7 +300,10 @@ The function is in the lake's catalog, so it works on every node, in any query, 
 answer, such as `file_read`:
 
 ```sql
-SELECT path, caption(file_read(path)) AS caption FROM files('docs/') ORDER BY path;
+-- Caption each file with the function
+SELECT path, caption(file_read(path)) AS caption
+FROM files('docs/')
+ORDER BY path;
 ```
 
 ```text
@@ -264,16 +323,19 @@ read it where it lies. Each function takes the document and a path: keys for obj
 arrays.
 
 ```sql
+-- A table of JSON events
 CREATE TABLE events (id BIGINT, payload JSON);
+
 INSERT INTO events VALUES
   (1, '{"user": {"name": "ann", "tags": ["a", "b"]}, "amount": 4.5, "ok": true}'),
   (2, '{"user": {"name": "bo", "tags": []}, "amount": 2.0, "ok": false}');
 
+-- Read the fields out of each payload
 SELECT id,
-       json_get_str(payload, 'user', 'name') AS name,
-       json_get_str(payload, 'user', 'tags', 0) AS first_tag,
-       json_get_float(payload, 'amount') AS amount,
-       json_length(payload, 'user', 'tags') AS tags
+  json_get_str(payload, 'user', 'name') AS name,
+  json_get_str(payload, 'user', 'tags', 0) AS first_tag,
+  json_get_float(payload, 'amount') AS amount,
+  json_length(payload, 'user', 'tags') AS tags
 FROM events
 WHERE json_contains(payload, 'user')
 ORDER BY id;
