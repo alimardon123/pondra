@@ -303,10 +303,10 @@ fn outside_branch(name: &str, scope: &Scope, action: Action, object: Object) -> 
 
 /// A project's fence (ADR-163), at the row doors: a write to a table outside its `[project] schemas` is refused, whether or not
 /// the table is there. SQL's own (`Via::Sql`) passes: `protect::outside` has asked every name the statement changes, as its path
-/// places it.
+/// places it. FOR UPDATE's lock changes nothing.
 fn outside_fence(scope: &Scope, action: Action, object: Object, via: Via) -> Result<(), Refusal> {
     let (Some(fence), Object::Table(t)) = (scope.fence(), object) else { return Ok(()) };
-    if via == Via::Sql || matches!(action, Action::Select | Action::SelectAll) || fence.holds(&scope.own(t).unwrap_or_else(|| catalog_name(t))) {
+    if via == Via::Sql || matches!(action, Action::Select | Action::SelectAll | Action::Lock) || fence.holds(&scope.own(t).unwrap_or_else(|| catalog_name(t))) {
         return Ok(());
     }
     Err(Refusal::new(fence.words(t)))
@@ -982,6 +982,7 @@ mod tests {
             for (table, ok) in [("sales.t", true), ("finance.t", false), ("t", false), ("public.t", false), ("shop.sales.t", false)] {
                 assert_eq!(may_via(&admin, Action::Insert, Object::Table(table), via).is_ok(), ok, "{table} {via:?}");
                 assert!(may_via(&admin, Action::SelectAll, Object::Table(table), via).is_ok(), "{table} is read");
+                assert!(may_via(&admin, Action::Lock, Object::Table(table), via).is_ok(), "{table} is read FOR UPDATE");
             }
         }
         // (as SQL writes: `protect::outside` asked its names first. one of Pondra's own is refused each way, inside or not)
