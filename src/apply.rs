@@ -1626,7 +1626,7 @@ pub async fn call(app: &App, name: &str, args: &[datafusion::sql::sqlparser::ast
         _ => Verb::Plan,
     };
     let applying = verb == Verb::Apply;
-    let a = crate::text::args(name, args)?;
+    let a = crate::text::own_args(name, args)?;
     if let Some((_, plan)) = a.named.iter().find(|(n, _)| n == "plan") {
         ensure!(applying && a.given.is_empty() && a.named.len() == 1, crate::codes::coded("22023", format!("{name}(plan => 'id'): a plan kept waiting or approved, named alone (a folder's apply takes env, test, prune and commit)")));
         let id = text_of(app, plan, &who).await?;

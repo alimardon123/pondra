@@ -1115,10 +1115,13 @@ class Frame:
 all_, any_ = builtins.all, builtins.any
 
 
+_QUOTED = r'"(?:[^"]|"")*"'  # (a name in quotes, whatever stands in it)
+
+
 def _masked(sql, text=" "):
     """A statement with each of its strings and comments blank, every other character where it was."""
-    blank = lambda m: (text if m.group(0)[0] in "'$" else " ") * builtins.len(m.group(0))
-    return re.sub(r"'(?:[^']|'')*'|--[^\n]*|/\*.*?\*/|\$(\w*)\$.*?\$\1\$", blank, sql, flags=re.S)
+    blank = lambda m: m.group(0) if m.group(0)[0] == '"' else (text if m.group(0)[0] in "'$" else " ") * builtins.len(m.group(0))
+    return re.sub(_QUOTED + r"|'(?:[^']|'')*'|--[^\n]*|/\*.*?\*/|\$(\w*)\$.*?\$\1\$", blank, sql, flags=re.S)
 
 
 def inner(sql):
@@ -1144,16 +1147,16 @@ def trailing_order(sql):
     anything but its own output columns, which is all a step after it can name. (The node keeps an inner query's order as
     far as it can; said again, it is sure.)"""
     masked, depth, top = _outermost(_masked(sql)), 0, []
-    for m in re.finditer(r"[()]|\b(?:SELECT|FROM|JOIN|UNION|INTERSECT|EXCEPT|ORDER\s+BY)\b", masked, flags=re.I):
+    for m in re.finditer(_QUOTED + r"|[()]|\b(?:SELECT|FROM|JOIN|UNION|INTERSECT|EXCEPT|ORDER\s+BY)\b", masked, flags=re.I):
         depth += {"(": 1, ")": -1}.get(m.group(0), 0)
-        if depth == 0 and m.group(0) not in "()":
+        if depth == 0 and m.group(0)[0] not in '()"':
             top.append((m.group(0).upper().split()[0], m.start(), m.end()))
     if not top or "ORDER" not in (words := [w for w, _, _ in top]):
         return None
     last = builtins.len(words) - 1 - words[::-1].index("ORDER")
     known = _output(masked, top[:last], top[last][1])
     out = []
-    for item in re.split(r"(?i)\b(?:LIMIT|OFFSET)\b|;", masked[top[last][2]:])[0].split(","):
+    for item in _items(re.split(r"(?i)\b(?:LIMIT|OFFSET)\b|;", masked[top[last][2]:])[0]):
         m = re.fullmatch(rf'(?is)\s*((?:\w+\.)?({_NAME}))\s*(ASC|DESC)?\s*(NULLS\s+(?:FIRST|LAST))?\s*', item)
         if not m or m.group(2).isdigit() or m.group(1).upper() == "ALL" or not known(m.group(1), _name_of(m.group(2))):
             return None  # (a position, an expression, or a column the query doesn't give)
@@ -1163,10 +1166,15 @@ def trailing_order(sql):
     return out
 
 
+def _items(listed):
+    """A list's items, as they are written."""
+    return re.findall(rf"(?:{_QUOTED}|[^,])+", listed)
+
+
 def _outermost(masked):
     """`_masked`'s text with what stands inside brackets blank too: its outermost level."""
     depth, out = 0, []
-    for part in re.split(r"([()\[\]{}])", masked):
+    for part in re.split(rf"({_QUOTED}|[()\[\]{{}}])", masked):
         depth -= part in (")", "]", "}")
         out.append(" " * builtins.len(part) if depth and part not in "()[]{}" else part)
         depth += part in ("(", "[", "{")
@@ -1187,10 +1195,10 @@ def _output(masked, top, end):
         listed = "*"
     else:
         return lambda written, name: False
-    items = [i.strip() for i in listed.split(",")]
+    items = [i.strip() for i in _items(listed)]
     tables = masked[next((to for w, _, to in top if w == "FROM"), end):end]
     whole = any_(re.fullmatch(r"(?:\w+\.)?\*", i) for i in items) and "JOIN" not in words and "," not in re.split(r"(?i)\b(?:WHERE|GROUP)\b", tables)[0]
-    plain = {re.sub(r"\s", "", i) for i in items if re.fullmatch(rf"(?:\w+\.)*(?:{_NAME})", i)}
+    plain = {re.sub(rf"({_QUOTED})|\s", r"\1", i) for i in items if re.fullmatch(rf"(?:\w+\.)*(?:{_NAME})", i)}
     alias = {_name_of(m.group(1)) for i in items if (m := re.search(_NAMED, i))}
     names = {_name_of(re.search(rf"(?:{_NAME})$", p).group(0)) for p in plain}
 

@@ -292,6 +292,17 @@ pub async fn define_view(app: &App, name: String, mut options: std::collections:
     Ok(out)
 }
 
+/// Table `name`'s entry, for rows a door sends. One made through another node a moment ago may not be in this node's catalog
+/// yet: it is looked for again once this node holds what its leader has, as a statement's is (`write::seen_here`). This lake's
+/// tables only: another database's are read from its own catalog, a look (250 ms) late at most.
+async fn entry(app: &App, name: &str) -> Result<Option<Arc<TableMeta>>> {
+    if let Some(meta) = app.lake.table_meta_if(name).await? {
+        return Ok(Some(meta));
+    }
+    crate::write::seen_here(app).await;
+    app.lake.table_meta_if(name).await
+}
+
 /// HTTP's bulk `/insert`: `INSERT INTO name <query>`, for `who`. This node runs the query and writes the Parquet (no log);
 /// the leader records the files with `job`, so a retried job is applied once. Makes the table if it is missing.
 #[cfg(feature = "doors")]
@@ -312,7 +323,7 @@ pub async fn insert_rows(app: &App, name: &str, job: String, query: String, who:
     // A table there is: its writer, whose rights are a door's that takes rows whole (`writer::Ask::Files`: INSERT, refused
     // under a filter on the rows its caller may insert). One it makes: CREATE TABLE's and INSERT's, and no writer yet, since
     // it has no entry and so no rules.
-    let writer = match app.lake.table_meta_if(name).await? {
+    let writer = match entry(app, name).await? {
         Some(_) => Some(Writer::open_files(app, who.clone(), name).await?), // (the rights before the rules)
         None => {
             let define = crate::rights::may(who, crate::rights::Action::Define, crate::rights::Object::Table(name)); // (making a table, as CREATE TABLE does)
@@ -617,7 +628,7 @@ pub(crate) fn door_rules(table: &str, meta: &Arc<TableMeta>) -> Result<Arc<crate
 
 impl Writer {
     /// `table` for `who`, written as `how` says. The caller's rights come first, so a caller without them learns
-    /// nothing of the table, not even whether it is there. Then its entry (a follower catches up first: `table_meta`),
+    /// nothing of the table, not even whether it is there. Then its entry (a follower catches up first: `entry`),
     /// then the rights the entry asks for (UPDATE, for a keyed table).
     ///
     /// Another database's table, named in full (a door places its name by the session's path, `path::table`: an agent's
@@ -628,7 +639,8 @@ impl Writer {
         ask.asked(&who, &name, None, false).map_err(Refused::Rights)?;
         let (other, local) = crate::ddl::resolve(&app.lake, table).await.map_err(Refused::Table)?;
         let Some(other) = other else {
-            let meta = app.lake.table_meta(table).await.map_err(Refused::Table)?;
+            let there = entry(app, table).await.map_err(Refused::Table)?;
+            let meta = there.ok_or_else(|| Refused::Table(anyhow::anyhow!("no table {table}")))?;
             let rules = door_rules(table, &meta).map_err(Refused::Table)?;
             return Self::with(app, who, table, meta, rules, how, ask);
         };

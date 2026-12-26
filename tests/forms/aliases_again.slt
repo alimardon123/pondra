@@ -1,0 +1,95 @@
+# A select's alias read by a later item of its list and by its WHERE (DuckDB's; Postgres has neither), whatever stands
+# between them, and in quotes as in none.
+
+statement ok
+CREATE TABLE aa (k INT, v INT)
+
+statement ok
+INSERT INTO aa VALUES (1, 10), (2, 20), (3, 30)
+
+# a subquery's FROM doesn't end the list it is an item of
+query III rowsort
+SELECT v + 1 AS b, (SELECT max(v) FROM aa) AS m, b + m AS c FROM aa
+----
+11	30	41
+21	30	51
+31	30	61
+
+query ITI rowsort
+SELECT v + 1 AS b, v IS DISTINCT FROM 20 AS d, b + 1 AS c FROM aa
+----
+11	true	12
+21	false	22
+31	true	32
+
+query IT rowsort
+SELECT v + 1 AS b, ')' || b AS c FROM aa
+----
+11	)11
+21	)21
+31	)31
+
+# a subquery's own WHERE and list read its own aliases
+query I
+SELECT count(*) FROM aa WHERE k IN (SELECT v / 10 AS z FROM aa WHERE z > 1)
+----
+2
+
+query I rowsort
+SELECT k FROM aa WHERE k IN (SELECT v / 10 AS z FROM aa WHERE z > 1)
+----
+2
+3
+
+# quoted
+query I rowsort
+SELECT v * 2 AS "Total" FROM aa WHERE "Total" > 30
+----
+40
+60
+
+query II rowsort
+SELECT v * 2 AS "Two words", "Two words" + 1 AS n FROM aa WHERE "Two words" < 50
+----
+20	21
+40	41
+
+query I rowsort
+SELECT v * 2 AS total FROM aa WHERE "total" > 30
+----
+40
+60
+
+query I rowsort
+SELECT v * 2 AS "total" FROM aa WHERE Total > 30
+----
+40
+60
+
+query I rowsort
+SELECT k AS "K" FROM aa WHERE "K" > 1
+----
+2
+3
+
+# one without quotes finds the only alias of its letters, in any case; one in quotes that spelling alone; and a column's own
+# name wins
+query I rowsort
+SELECT v * 2 AS "Total" FROM aa WHERE total > 30
+----
+40
+60
+
+statement error 42703
+SELECT v * 2 AS "Total" FROM aa WHERE "TOTAL" > 30
+
+statement error 42703
+SELECT v * 2 AS "Total", v AS "TOTAL" FROM aa WHERE total > 30
+
+query I rowsort
+SELECT v * 2 AS k FROM aa WHERE k > 2
+----
+60
+
+statement error 42703
+SELECT v * 2 AS "K" FROM aa WHERE "K" > 2
