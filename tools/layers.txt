@@ -291,6 +291,7 @@ numbers_in_turn engine
 numbers_in_order engine
 oom engine
 checked engine
+best_rows engine
 first_rows engine
 keys_once engine
 packed_sort engine
@@ -412,6 +413,7 @@ pg_json_make engine
 pg_json_sets engine
 headings engine
 beside_rows engine
+twins engine
 pg_names engine
 pg_text engine
 pg_trace engine

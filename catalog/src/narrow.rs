@@ -209,7 +209,7 @@ pub fn compared(array: &ArrayRef, of: &DataType, from: Base, op: Operator, than:
             (far, far.saturating_add(1))
         }
         Base::Counts { least, by } => {
-            let (than, double) = (than.as_primitive_opt::<Float64Type>()?.value(0), double(least, by));
+            let (than, double) = (than.as_primitive_opt::<Float64Type>()?.value(0) + 0.0, double(least, by)); // (-0.0 is 0.0 to `=`, and no batch held so has a -0.0)
             let before = |is: &dyn Fn(Ordering) -> bool| {
                 let (mut some, mut none) = (0, all); // (a double grows with its distance)
                 while some < none {
@@ -306,7 +306,7 @@ mod tests {
     }
 
     /// A held value compares with a constant as its wide one does, by each operator: with a constant among the batch's
-    /// values, between two, at the ends of the distances and past them, and at the ends of its type.
+    /// values, between two, at the ends of the distances and past them, at the ends of its type, and -0.0 as 0.0.
     #[test]
     fn a_held_value_compares_as_its_wide_one() {
         use datafusion::arrow::compute::kernels::cmp;
@@ -330,7 +330,9 @@ mod tests {
             let (held, from) = narrow(vec![a.clone()], crate::scan::bounds(std::slice::from_ref(&a)).as_ref());
             assert_ne!(held[0].data_type(), a.data_type(), "held narrow");
             for than in (0..constants.len()).map(|i| constants.slice(i, 1)) {
-                let one = datafusion::arrow::array::Scalar::new(than.clone());
+                // (arrow's kernels compare a double's bits: `=` takes -0.0 for 0.0)
+                let as_read = than.as_primitive_opt::<Float64Type>().map_or_else(|| than.clone(), |n| Arc::new(Float64Array::from(vec![n.value(0) + 0.0])));
+                let one = datafusion::arrow::array::Scalar::new(as_read);
                 for (op, wide) in [(Operator::Lt, cmp::lt(&a, &one)), (Operator::LtEq, cmp::lt_eq(&a, &one)), (Operator::Gt, cmp::gt(&a, &one)), (Operator::GtEq, cmp::gt_eq(&a, &one)), (Operator::Eq, cmp::eq(&a, &one)), (Operator::NotEq, cmp::neq(&a, &one))] {
                     let wide = wide.unwrap().iter().map(|is| is == Some(true)).collect::<BooleanBuffer>();
                     assert_eq!(compared(&held[0], a.data_type(), from[0], op, &than).unwrap(), wide, "{a:?} {op} {than:?}");

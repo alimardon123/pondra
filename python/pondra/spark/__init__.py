@@ -702,7 +702,8 @@ class SparkSession:
         shows = re.match(r"(?i)(show|describe|desc|explain)\b", _client._code(query)) is not None
         if _client._is_query(query) and not shows:
             query = _global_temp(self.con, query, names)
-            order = trailing_order(re.sub(r"`([^`]*)`", r'"\1"', query))
+            # (Spark's names stand in backticks, and what is in double quotes is a string)
+            order = trailing_order(re.sub(r"""(?s)`([^`]*)`|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'""", lambda m: _quote(m.group(1)) if m.group(0)[0] == "`" else "''", query))
             query = f"SELECT * FROM spark_sql({F._zoned(query)})"  # (the node runs it as the query itself, its sort included; in the session's zone)
         else:
             # (a write, DDL, a SHOW or several statements: read as a Spark session reads them, in the session's zone, so an INSERT

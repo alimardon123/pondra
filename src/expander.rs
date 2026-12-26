@@ -1289,7 +1289,7 @@ impl VisitorMut for Expander<'_> {
                 let cols = columns_of(ret)?;
                 let quoted = crate::text::quoted;
                 let select = cols.iter().map(|(c, t)| Ok(format!("{} AS {}", cast(parse_expr(&quoted(c))?, t)?, quoted(c)))).collect::<Result<Vec<_>>>()?.join(", ");
-                parse_query(&format!("SELECT {select} FROM ({}) AS \"_f\"({})", crate::text::print(&q), cols.iter().map(|(c, _)| quoted(c)).collect::<Vec<_>>().join(", ")))
+                parse_query(&format!("SELECT {select} FROM ({}) AS {ROWS}({})", crate::text::print(&q), cols.iter().map(|(c, _)| quoted(c)).collect::<Vec<_>>().join(", ")))
             }
             None => Ok(q),
         });
@@ -1301,6 +1301,16 @@ impl VisitorMut for Expander<'_> {
         *t = TableFactor::Derived { lateral: false, subquery: Box::new(q), alias, sample: None };
         ControlFlow::Continue(())
     }
+}
+
+/// What a table function's query is called where its rows are named by its TABLE's columns: as many as it gives
+/// (`short_lists::named`), or one would be left out unsaid.
+pub(crate) const ROWS: &str = "_f";
+
+/// The 42P13 for a function's query that gives another number of columns than its TABLE names, in Postgres's words.
+pub(crate) fn width_refused(names: usize, given: usize) -> datafusion::common::DataFusionError {
+    let (many, name) = if given > names { ("many", "name them all in RETURNS TABLE (…)") } else { ("few", "write one for each") };
+    crate::codes::refused("42P13", format!("return type mismatch: the function's query returns too {many} columns ({given}, and its TABLE names {names}): {name}"))
 }
 
 /// Each parameter's argument: by position, then by name (`rate := 0.3`, `rate => 0.3`), then its
