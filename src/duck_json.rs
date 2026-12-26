@@ -18,9 +18,9 @@ use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float32Type, Float64Type, Int64Type, TimeUnit, UInt64Type};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::common::scalar::ScalarStructBuilder;
-use datafusion::common::{Result, ScalarValue};
+use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
-use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
+use datafusion::logical_expr::{lit, Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
 use regex::Regex;
 use serde::Serialize;
@@ -746,9 +746,8 @@ impl AggregateUDFImpl for Group {
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Utf8) }
 
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        // (the value's field says whether its text is JSON: the last argument, the value for an object)
-        let fields = args.exprs.iter().map(|e| e.return_field(args.schema)).collect::<Result<Vec<_>>>()?;
-        let json = fields.last().is_some_and(|f| is_json_field(f));
+        // (the value's field says whether its text is JSON)
+        let json = is_json_field(&*args.exprs[usize::from(self.object)].return_field(args.schema)?);
         Ok(Box::new(Gathered { object: self.object, json, seen: false, items: Vec::new() }))
     }
 
@@ -767,11 +766,11 @@ struct Gathered {
 impl Accumulator for Gathered {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let keys = if self.object { text_arg(&values[0])? } else { Vec::new() };
-        let vals = column(values.last().expect("an aggregate has a value"), self.json)?;
+        let vals = column(&values[usize::from(self.object)], self.json)?; // (what comes after are the keys of an ORDER BY)
         self.seen |= !vals.is_empty();
         for (i, v) in vals.into_iter().enumerate() {
             let key = match self.object {
-                true => keys[i].clone().ok_or_else(|| refuse("22004", "json_group_object key cannot be NULL"))?,
+                true => keys[i].clone().ok_or_else(null_key)?,
                 false => String::new(),
             };
             self.items.push((key, v));
@@ -799,21 +798,56 @@ impl Accumulator for Gathered {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        if !self.seen {
-            return Ok(ScalarValue::Utf8(None));
-        }
-        let body = match self.object {
-            true => {
-                let members: Vec<String> = self.items.iter().map(|(k, v)| format!("{}:{}", text(&Value::String(k.clone())), text(v))).collect();
-                format!("{{{}}}", members.join(","))
-            }
-            false => text(&Value::Array(self.items.iter().map(|(_, v)| v.clone()).collect())),
-        };
-        Ok(ScalarValue::Utf8(Some(body)))
+        Ok(ScalarValue::Utf8(self.seen.then(|| members(self.object, self.items.iter().map(|(k, v)| (k.as_str(), v))))))
     }
 
     fn size(&self) -> usize { size_of::<Self>() + self.items.len() * size_of::<(String, Value)>() }
 }
+
+/// The text of a `Group`: an object's members, or an array's items, whose keys aren't read.
+fn members<'a>(object: bool, items: impl Iterator<Item = (&'a str, &'a Value)>) -> String {
+    let mut out = String::from(if object { "{" } else { "[" });
+    for (i, (key, value)) in items.enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        if object {
+            out += &text(&Value::from(key));
+            out.push(':');
+        }
+        out += &text(value);
+    }
+    out.push(if object { '}' } else { ']' });
+    out
+}
+
+/// What a `Group` of a list's items gives, the list of an object's being of pairs, `k` and `v`: the call's text where it says
+/// an order, which its list is made in (`ordered_aggs::OverLists`). `json`: the values are texts of JSON.
+pub(crate) fn of_list(list: Expr, object: bool, json: bool) -> Expr {
+    let of = move |a: &[ArrayRef], _: usize| {
+        let lists = a[0].as_list::<i32>();
+        let (keys, values) = match object {
+            true => (text_arg(lists.values().as_struct().column(0))?, lists.values().as_struct().column(1)),
+            false => (vec![], lists.values()),
+        };
+        let values = column(values, a[1].as_boolean().iter().any(|json| json == Some(true)))?;
+        let texts = (0..lists.len()).map(|i| {
+            let rows = lists.value_offsets()[i] as usize..lists.value_offsets()[i + 1] as usize;
+            if lists.is_null(i) {
+                return Ok(None);
+            }
+            if keys.get(rows.clone()).is_some_and(|keys| keys.contains(&None)) {
+                return Err(null_key());
+            }
+            let key = |row: usize| keys.get(row).and_then(Option::as_deref).unwrap_or_default();
+            Ok(Some(members(object, rows.map(|row| (key(row), &values[row])))))
+        });
+        Ok(texts_out(texts.collect::<Result<Vec<_>>>()?))
+    };
+    function(if object { "pondra_json_group_object" } else { "pondra_json_group_array" }, Signature::any(2, Volatility::Immutable), utf8, of).call(vec![list, lit(json)])
+}
+
+fn null_key() -> DataFusionError { refuse("22004", "json_group_object key cannot be NULL") }
 
 /// `from_json(j, structure)` and `json_transform(j, structure)`, one impl under both names: each document read as the types
 /// its structure names, which is a text literal read at plan time. Their `_strict` forms refuse a document that lacks a
@@ -1132,6 +1166,23 @@ mod tests {
         assert_eq!(row("SELECT json_group_object(k, v) FROM (VALUES ('a', 1), ('b', 2)) t(k, v)").await.unwrap(), ok(&["{\"a\":1,\"b\":2}"]));
         assert_eq!(row("SELECT json_group_array(x) FROM (SELECT 1 AS x WHERE false)").await.unwrap(), ok(&["NULL"]));
         assert!(row("SELECT json_group_object(k, v) FROM (VALUES (NULL, 1)) t(k, v)").await.unwrap_err().contains("cannot be NULL"));
+        // (in the order it says, or its subquery does, over the values it names: 12-26 they were the order's, in none)
+        let t = "(VALUES ('ann', 30, '{\"a\": 1}'::json), ('bob', 50, NULL), ('cy', 40, '[2]'::json)) t(k, v, j)";
+        let ordered = [
+            ("json_group_array(k ORDER BY v DESC)", "[\"bob\",\"cy\",\"ann\"]"),
+            ("json_group_array(j ORDER BY v)", "[{\"a\":1},[2],null]"),
+            ("json_group_array(v ORDER BY k DESC) FILTER (WHERE v > 30)", "[40,50]"),
+            ("json_group_array(k ORDER BY v) FILTER (WHERE v > 90)", "NULL"),
+            ("json_group_object(k, v ORDER BY v)", "{\"ann\":30,\"cy\":40,\"bob\":50}"),
+            ("json_group_object(k, j ORDER BY v DESC, k)", "{\"bob\":null,\"cy\":[2],\"ann\":{\"a\":1}}"),
+        ];
+        for (call, want) in ordered {
+            assert_eq!(row(&format!("SELECT {call} FROM {t}")).await.unwrap(), ok(&[want]), "{call}");
+        }
+        assert_eq!(row(&format!("SELECT json_group_array(k), collect_list(k) FROM (SELECT k, j FROM {t} ORDER BY v) q")).await.unwrap(), ok(&["[\"ann\",\"cy\",\"bob\"]", "[ann, cy, bob]"]));
+        assert_eq!(row(&format!("SELECT count(*), collect_list(q) FROM (SELECT nullif(k, 'cy') AS q FROM {t} ORDER BY v)")).await.unwrap(), ok(&["3", "[ann, bob]"]));
+        assert_eq!(row(&format!("SELECT collect_list(k) FILTER (WHERE v > 90) FROM (SELECT * FROM {t} ORDER BY v)")).await.unwrap(), ok(&["[]"]));
+        assert!(row("SELECT json_group_object(k, v ORDER BY v) FROM (VALUES (NULL, 1)) t(k, v)").await.unwrap_err().contains("cannot be NULL"));
     }
 
     #[tokio::test]
