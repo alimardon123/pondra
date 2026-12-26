@@ -789,9 +789,21 @@ pub struct Task {
     /// one's too. None: made with no owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Made by a project with `[project] schemas`: what every run of it may change (`protect::Fence`, invariant 643), whoever
+    /// asks for one. `protect::door` sets it, never the request. None: made by hand, or by a project without the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<crate::protect::Fence>,
 }
 
 impl Task {
+    /// `scope`, held to its fence: what each statement and value of a run asks with.
+    fn held(&self, scope: &crate::rights::Scope) -> crate::rights::Scope {
+        match &self.fence {
+            Some(f) => scope.clone().fenced(f.clone()),
+            None => scope.clone(),
+        }
+    }
+
     /// What its owner signs (`signed`): all of it but its mark, `suspended`, which ALTER TASK changes and which says only
     /// whether it runs, never what it does, and its lasting id, which the catalog's write gives it after the signing.
     /// `name` is its catalog name (`task_key`'s).
@@ -1045,7 +1057,7 @@ pub fn execute_of(sql: &str) -> Option<(String, Vec<(String, String)>)> {
 /// and the rest are left out: the task's own DECLARE works them out when it runs, and its error is the
 /// run's.
 async fn values(app: &App, task: &Task, given: HashMap<String, serde_json::Value>, scope: &crate::rights::Scope) -> HashMap<String, serde_json::Value> {
-    let mut out = given.clone();
+    let (scope, mut out) = (&task.held(scope), given.clone());
     let parameters: Vec<_> = crate::vars::parameters(&task.sql).into_iter().filter(|p| p.declared).collect();
     let worked_out = crate::vars::own(given.clone(), async {
         for p in parameters {
@@ -1204,6 +1216,10 @@ pub async fn create_task(lake: &Lake, name: &str, mut task: Task, replace: bool)
     let name = crate::ddl::new_name(lake, name).await?;
     let old = lake.cat.get::<Task>(&task_key(&name)).await?;
     ensure!(replace || old.is_none(), "task {name} already exists (CREATE OR REPLACE TASK)");
+    if task.fence.is_some() {
+        let raised = crate::format::require(lake, crate::format::FENCED, "a task of a project with [project] schemas").await;
+        raised.map_err(|e| crate::codes::coded("0A000", format!("{e:#}")))?;
+    }
     // A branch's tasks wait for `ALTER TASK … RESUME`, as those it was cloned with do (`branch::make`):
     // nothing in a branch reaches the outside on its own. One replaced keeps the state it had.
     let branch = lake.cat.get::<crate::branch::Bases>(crate::branch::BASES).await?.is_some();
@@ -1331,7 +1347,8 @@ impl Drop for Ran {
 /// try within `timeout`; then its line in the run log, then the tick marked done, with how it went.
 async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick, parent: Option<String>) {
     let job = format!("task:{name}:{}", tick.at);
-    let who = Who { by: None, ..Who::signed(crate::auth::Principal::node(), Role::Admin, false) }; // (the schedule's: the node's own, signed in by no one)
+    let node = crate::auth::Principal::node();
+    let who = Who { by: None, scope: task.held(&node.scope), ..Who::signed(node, Role::Admin, false) }; // (the schedule's: the node's own, signed in by no one)
     // (what started it: the tick it followed, when its graph's ended well at this tick, else an ask, else its own tick. An
     // EXECUTE TASK on a follower is asked, and names no parent run: its graph's run never happened)
     let followed = !task.after.is_empty() && ended_well(&app.lake, &task.after).await.ok().flatten().is_some_and(|(at, _)| at == tick.at);
@@ -1999,6 +2016,19 @@ mod tests {
         // (the schedule text refuses what it doesn't know: room for event triggers, kept free)
         assert!(every("on files drop/").is_err());
         assert!(every("on change raw.orders").is_err());
+    }
+
+    /// A task without a fence is kept, and signed, as it was before there was one; its fence is part of what its owner signs.
+    #[test]
+    fn a_tasks_fence_is_kept_and_signed() {
+        let plain = Task { schedule: "1 hour".into(), sql: "SELECT 1".into(), created_ms: 100, ..Default::default() };
+        assert_eq!(plain.what("s.k"), "task\x1fs.k\x1f{\"schedule\":\"1 hour\",\"sql\":\"SELECT 1\",\"created_ms\":100}");
+        let fence = crate::protect::Fence { project: "sales".into(), schemas: vec!["sales".into()], ..Default::default() };
+        let fenced = Task { fence: Some(fence.clone()), ..plain.clone() };
+        assert_ne!(fenced.what("s.k"), plain.what("s.k"));
+        assert_eq!(serde_json::from_slice::<Task>(&json(&fenced)).unwrap(), fenced);
+        let node = crate::auth::Principal::node().scope;
+        assert_eq!((fenced.held(&node).fence(), plain.held(&node).fence()), (Some(&fence), None));
     }
 
     /// The first tick of each year 2024-2030, in three zones: a day of the clocks' change (29 March, Berlin and New York) and

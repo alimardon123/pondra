@@ -219,9 +219,19 @@ pub(crate) struct Project {
     pub(crate) files: String, // (the files' hash: `files_hash`, what a release path compares)
     pub(crate) release: Option<Vec<String>>, // (the stages `[project] release` names, in order)
     pub(crate) databases: BTreeMap<String, String>, // (each declared environment's database, by its name: `envs::database_of`)
+    pub(crate) schemas: Option<Vec<String>>, // (the only schemas it may change, `[project] schemas`; None: any)
 }
 
 impl Project {
+    /// What its apply may change, with `steps` to make (ADR-163): its schemas, and the roles, secrets and attachments it
+    /// declares or takes away. None: `[project]` names no schemas, and nothing holds it.
+    fn fence(&self, steps: &[Step]) -> Option<crate::protect::Fence> {
+        let schemas = self.schemas.clone()?;
+        let keys = self.objects.iter().map(|d| (d.kind.word(), &d.name)).chain(steps.iter().map(|s| (s.kind.as_str(), &s.name)));
+        let own = keys.filter(|(kind, _)| matches!(*kind, "role" | "secret" | "attach")).map(|(kind, name)| format!("{kind} {name}")).collect();
+        Some(crate::protect::Fence { project: self.name.clone(), schemas, own })
+    }
+
     /// Whether `k`, an object of the database, is in a schema the project's objects are in: what its
     /// migrations could have changed. Another schema's objects, an empty schema and roles aren't.
     pub(crate) fn holds(&self, k: &str) -> bool {
@@ -328,7 +338,7 @@ pub(crate) fn project(ask: &Ask) -> Result<Project> {
     let mut migrations = of("migrations/");
     migrations.sort_by_cached_key(|(f, _)| order_key(f)); // (the order they run in, and "sorts before" is judged by: `order_key`)
     let databases = toml.env.keys().map(|e| (e.clone(), crate::envs::database_of(&toml, e))).collect();
-    Ok(Project { name: toml.project.name, objects: ordered(objects), migrations, seeds: of("seeds/"), tests: of("tests/"), values, protect, approval, asked, files: files_hash(&ask.files), release: toml.project.release, databases })
+    Ok(Project { name: toml.project.name, objects: ordered(objects), migrations, seeds: of("seeds/"), tests: of("tests/"), values, protect, approval, asked, files: files_hash(&ask.files), release: toml.project.release, databases, schemas: toml.project.schemas })
 }
 
 fn first_line(sql: &str) -> String { sql.trim().lines().next().unwrap_or_default().chars().take(80).collect() }
@@ -913,6 +923,11 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
     let owner: HashMap<&String, &String> = last.iter().filter(|(n, _)| **n != p.name).flat_map(|(n, r)| r.objects.keys().map(move |k| (k, n))).collect();
     let now = current(lake).await?;
     let (mut steps, mut refused) = (vec![], vec![]);
+    for (other, r) in last.iter().filter(|(n, _)| **n != p.name) {
+        for s in p.schemas.iter().flatten().filter(|s| r.schemas.contains(s)) {
+            refused.push(format!("schema {s} is project {other}'s ([project] schemas): one schema is one project's to change"));
+        }
+    }
     let new = new_database(&all, &p.name, !now.keys().any(|k| p.holds(k)));
     // What is due: the migrations that haven't run, and what refuses them (`migrations_due`). A new database records each one it
     // hasn't, as it always has: no refusal, no rename.
@@ -988,11 +1003,17 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
         let (was, then) = mine.get(&k).cloned().unwrap_or_default();
         // (as the files say now, or as the last apply left it and the files haven't changed)
         let same = print(&cur.sql) == d.print || mine.contains_key(&k) && was == d.print && then == print(&cur.sql);
-        if same || matches!(d.kind.word(), "schema" | "role") {
+        // (a task made before `[project] schemas` said what it does now runs as it was made: it is made again)
+        let task = match d.kind.is("task") {
+            true => lake.cat.get::<crate::runs::Task>(&crate::runs::task_key(&d.name)).await?,
+            false => None,
+        };
+        let refenced = same && task.as_ref().is_some_and(|t| t.fence != p.fence(&[]).map(|f| f.for_a_task()));
+        if same && !refenced || matches!(d.kind.word(), "schema" | "role") {
             continue;
         }
-        let drift = mine.contains_key(&k) && was == d.print;
-        let what = if drift { "changed outside an apply: made as the project says" } else { "replaced" };
+        let drift = !refenced && mine.contains_key(&k) && was == d.print;
+        let what = if refenced { "made again: the schemas it may change ([project] schemas) are others now" } else if drift { "changed outside an apply: made as the project says" } else { "replaced" };
         let action = |a: &str| if drift { format!("changed outside an apply: {a}") } else { a.to_string() };
         match d.kind.word() {
             "view" | "materialized view" if together.iter().any(|t| t.key() == k) => {} // (it follows one that changes: made again with it)
@@ -1042,7 +1063,7 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
             }
             _ => {
                 let mut sql = vec![or_replace(&d.sql)];
-                if d.kind.is("task") && branch {
+                if d.kind.is("task") && (branch || refenced && task.is_some_and(|t| t.suspended)) {
                     sql.push(format!("ALTER TASK {} SUSPEND", quoted(&d.name)));
                 }
                 steps.push(step("~", what, sql));
@@ -1125,6 +1146,16 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
     }
     first.extend(rest);
     let steps = first;
+    // (what a migration or a seed changes is known as it runs: `making`'s fence)
+    if let Some(fence) = p.fence(&steps) {
+        for s in steps.iter().filter(|s| !matches!(s.kind.as_str(), "migration" | "seed")) {
+            for stmt in s.sql.iter().filter_map(|sql| crate::write::parse(sql)) {
+                if let Err(e) = crate::protect::outside(lake, &stmt, &fence).await {
+                    refused.push(format!("{} {}: {}", s.kind, s.name, crate::codes::words(&e)));
+                }
+            }
+        }
+    }
     let objects: BTreeMap<String, String> = p.objects.iter().map(|d| (d.key(), d.print.clone())).collect();
     let id = plan_id(&steps, &refused, after, &p.asked)?;
     Ok(Plan { id, asked: p.asked.clone(), after, steps, refused, tests: p.tests.len(), objects, new, passed: None, notes: vec![] })
@@ -1371,6 +1402,10 @@ async fn table_change(lake: &Lake, d: &Declared, m: &TableMeta, scope: &crate::r
 
 /// `POST /apply`: the plan, the apply, or the tests alone, of the project sent.
 pub async fn ask(app: &App, verb: Verb, ask: Ask, who: Who) -> Result<Value> {
+    // (another project's apply would have that one's fence in place of this one's)
+    if let Some(f) = who.scope.fence().filter(|_| !matches!(verb, Verb::Plan | Verb::Status)) {
+        return Err(f.refused("what another apply, approval or test does"));
+    }
     if verb == Verb::Approve {
         let id = ask.plan.clone().unwrap_or_default();
         return approve(app, &id, ask.note, who).await;
@@ -1403,7 +1438,7 @@ pub async fn ask(app: &App, verb: Verb, ask: Ask, who: Who) -> Result<Value> {
     };
     let p = project(&ask)?;
     if verb == Verb::Test {
-        let tests = tests(app, &p, who).await?;
+        let tests = tests(app, &p, fenced(who, p.fence(&[]))).await?;
         let ok = tests.iter().all(|t| t["ok"] == true);
         return Ok(j!({"tests": tests, "ok": ok}));
     }
@@ -1639,7 +1674,15 @@ async fn apply(app: &App, p: &Project, plan: &Plan, ask: &Ask, who: Who, applier
 /// its own name: making the project true takes an admin's statements, and the record keeps who asked.
 /// This span is also where that admin right ends: a procedure it starts would outlive it (`routines::start`).
 async fn making(app: &App, p: &Project, plan: &Plan, ask: &Ask, who: Who, applier: bool) -> Result<Record> {
-    crate::protect::APPLYING.scope((), claim_to_record(app, p, plan, ask, raised(who, applier))).await
+    crate::protect::APPLYING.scope((), claim_to_record(app, p, plan, ask, fenced(raised(who, applier), p.fence(&plan.steps)))).await
+}
+
+/// `who`, held to what the project may change (`Project::fence`).
+fn fenced(who: Who, fence: Option<crate::protect::Fence>) -> Who {
+    match fence {
+        Some(f) => Who { scope: who.scope.clone().fenced(f), ..who },
+        None => who,
+    }
 }
 
 /// Who an apply's statements run for: an APPLY holder below admin with an admin's role and scope (`admin_for`: they plan as
@@ -1662,7 +1705,7 @@ async fn claim_to_record(app: &App, p: &Project, plan: &Plan, ask: &Ask, who: Wh
     let by = &who.asker();
     // (the plan the claim runs is the one made here, never the caller's word: `asked` and `nothing` let the leader judge it, E3)
     let nothing = plan.steps.iter().all(|s| s.change == "keep");
-    let mut record = Record { project: p.name.clone(), env: ask.env.clone(), commit: ask.commit.clone(), who: caller(who.clone()), started_ms: crate::log::now_ms(), status: "running".into(), new: plan.new, plan: Some(plan.id.clone()), asked: Some(plan.asked.clone()), nothing, kind: ask.kind.clone(), tag: ask.tag.clone(), run: ask.run.clone(), change: ask.change.clone(), reason: ask.reason.clone(), files: p.files.clone(), release: p.release.clone(), passed: plan.passed.clone(), ..Default::default() };
+    let mut record = Record { project: p.name.clone(), env: ask.env.clone(), commit: ask.commit.clone(), who: caller(who.clone()), started_ms: crate::log::now_ms(), status: "running".into(), new: plan.new, plan: Some(plan.id.clone()), asked: Some(plan.asked.clone()), nothing, kind: ask.kind.clone(), tag: ask.tag.clone(), run: ask.run.clone(), change: ask.change.clone(), reason: ask.reason.clone(), files: p.files.clone(), release: p.release.clone(), passed: plan.passed.clone(), schemas: p.schemas.clone().unwrap_or_default(), ..Default::default() };
     let claimed = crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Apply { claim: true, after: plan.after, record: json(&record) }]), None, false, by).await?;
     // (the leader's answer keeps `keep`'s old key, "deploy": see there)
     record.n = claimed["deploy"].as_u64().context("an apply number")?;
@@ -1965,6 +2008,9 @@ async fn call_approve(app: &App, args: &[datafusion::sql::sqlparser::ast::Functi
 /// (`GRANT APPROVE ON DATABASE prod TO leads`), or runs the nodes, or the lake is open: a superuser without it is refused, as
 /// `authorize` refuses one on a protected database. The leader decides (`applies::keep`); the line it leaves is class `role`.
 pub async fn approve(app: &App, id: &str, note: Option<String>, who: Who) -> Result<Value> {
+    if let Some(f) = who.scope.fence() {
+        return Err(f.refused("a plan's approval")); // (`CALL approve` in a project's own statements)
+    }
     let db = crate::ddl::lake_name(&app.lake);
     ensure!(protected_right(who.scope.approves(), who.scope.operator(), app.open().await), crate::codes::coded("42501", format!("permission denied: approving a plan needs APPROVE (GRANT APPROVE ON DATABASE {db} TO …)")));
     let by = crate::auth::Principal { role: crate::auth::Role::Admin, scope: held(), ..who.asker() }.asking();
