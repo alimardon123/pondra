@@ -217,7 +217,7 @@ statement ok
 CREATE TABLE lj_other.lj_customer (id INT PRIMARY KEY, name TEXT)
 
 statement ok
-INSERT INTO lj_other.lj_customer VALUES (1, 'ann 2'), (4, 'dan')
+INSERT INTO lj_other.lj_customer VALUES (1, 'anna'), (4, 'dan')
 
 statement ok
 CREATE TABLE lj_other.lj_note (order_id INT, note TEXT)
@@ -231,7 +231,7 @@ BEGIN
 query TT
 SELECT lj_other.lj_customer.name, public.lj_customer.name FROM lj_other.lj_customer JOIN lj_customer ON lj_other.lj_customer.id = public.lj_customer.id FOR UPDATE
 ----
-ann_2 ann
+anna ann
 
 query TT
 SELECT lj_other.lj_customer.name, public.lj_customer.name FROM lj_other.lj_customer, public.lj_customer WHERE lj_other.lj_customer.id = 4 AND public.lj_customer.id = 2 FOR UPDATE OF lj_customer SKIP LOCKED
