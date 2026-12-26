@@ -1,6 +1,6 @@
 ---
 title: C library
-description: Run Pondra inside a program in C, or in any language that can call C, with eight functions.
+description: Run Pondra inside a program in C, or in any language that can call C, with nine functions.
 ---
 
 import { FileTree } from '@astrojs/starlight/components';
@@ -95,6 +95,9 @@ There is no header file to install. Save these declarations as `pondra.h`:
 #include <stddef.h>
 #include <stdint.h>
 
+// Arrow's own struct: include the header your Arrow library has for it
+struct ArrowArrayStream;
+
 // An answer: its HTTP status, and its headers as a JSON object
 typedef struct {
   uint16_t status;
@@ -110,6 +113,9 @@ typedef struct {
 uint64_t pondra_open(const char *options_json);
 PondraAnswer *pondra_request(uint64_t node, const char *method, const char *path,
                              const char *headers_json, const uint8_t *body, size_t len);
+PondraAnswer *pondra_request_rows(uint64_t node, const char *method, const char *path,
+                                  const char *headers_json, const uint8_t *body, size_t len,
+                                  struct ArrowArrayStream *const *tables, size_t n);
 int32_t pondra_wait(PondraAnswer *answer, int64_t wait_ms);
 int32_t pondra_read(PondraAnswer *answer, PondraPiece *piece, int64_t wait_ms);
 void pondra_free(PondraAnswer *answer);
@@ -154,6 +160,29 @@ PondraAnswer *answer = pondra_request(
     (const uint8_t *)body, strlen(body));
 ```
 
+## Send tables without a copy
+
+`pondra_request_rows` is `pondra_request` with tables of your own beside it, read where they lie in memory. Each is an
+`ArrowArrayStream` of the [Arrow C data interface](https://arrow.apache.org/docs/format/CStreamInterface.html), and the
+JSON body names them in `tables`, in the same order.
+
+**When to use it:** your program already holds rows in Arrow, and a query should read them.
+
+```c
+// The query reads the program's own table as `prices`
+const char *body = "{\"sql\": \"SELECT avg(price) FROM prices\", \"tables\": [\"prices\"]}";
+struct ArrowArrayStream *tables[] = {&prices};
+PondraAnswer *answer = pondra_request_rows(
+    node, "POST", "/sql?format=arrow",
+    "{\"content-type\": \"application/json\"}",
+    (const uint8_t *)body, strlen(body), tables, 1);
+```
+
+Pondra takes each stream, also when the call fails, and lets go of it once the statement and its answer are done.
+
+An Arrow answer may then come without a copy too. Its content type is `application/vnd.pondra.arrow-c`, and each piece is
+two addresses, of an `ArrowArray` and its `ArrowSchema`. Move both before your next call on the answer.
+
 ## Read the answer
 
 `pondra_wait` waits for the status and the headers. `pondra_read` then gives the body, a piece at a time, so a big
@@ -194,6 +223,7 @@ There are two kinds of failure, and each has its own place:
 |---|---|
 | `pondra_open(options)` | Opens a lake, and gives its number, or 0. |
 | `pondra_request(node, method, path, headers, body, len)` | Sends a request, and gives its answer, or `NULL`. |
+| `pondra_request_rows(…, tables, n)` | The same, with `n` Arrow streams the request reads as tables. |
 | `pondra_wait(answer, ms)` | Waits for the status and the headers. |
 | `pondra_read(answer, piece, ms)` | Gives the next piece of the body. |
 | `pondra_free(answer)` | Frees an answer. `NULL` is allowed. |
