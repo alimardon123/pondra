@@ -286,7 +286,7 @@ Beside PostgreSQL's statements (`SELECT`, `INSERT`, `CREATE TABLE`, `CREATE VIEW
 | `CREATE EXTERNAL TABLE` | a stored view of files (DataFusion's words) |
 | `CREATE FUNCTION` | a function: SQL, or Python (LANGUAGE python) |
 | `CREATE IDENTITY PROVIDER` | an identity provider whose tokens sign users in (ADR-062) |
-| `CREATE INDEX` | an index, kept as it is written (nothing is built for it) |
+| `CREATE INDEX` | an index, kept as it is written; each file written from then on carries what it builds (a Bloom filter for a column) |
 | `CREATE OR ALTER …` | a table made or altered to the columns given, a view made anew |
 | `CREATE OR REPLACE EXTERNAL TABLE` | a stored view of files, in place of one of its name |
 | `CREATE OR REPLACE FUNCTION` | a function, in place of one of its name |

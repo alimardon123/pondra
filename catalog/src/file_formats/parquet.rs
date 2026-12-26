@@ -1,6 +1,6 @@
 //! Parquet's entry: the format every table's files are in today, and the default.
 
-use super::{BlockIndex, Blocks, Columns, FileStats, Finished, OpenFile, Rows, Stored, TableFileFormat, TableWriter, Take};
+use super::{BlockIndex, Blocks, Columns, FileStats, Finished, Indexed, OpenFile, Rows, Stored, TableFileFormat, TableWriter, Take};
 use anyhow::Context;
 use datafusion::parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use datafusion::parquet::arrow::async_reader::{AsyncFileReader, ParquetRecordBatchStreamBuilder};
@@ -48,7 +48,7 @@ impl TableFileFormat for Parquet {
     fn name(&self) -> &'static str { "parquet" }
     fn ending(&self) -> &'static str { "parquet" }
     fn about(&self) -> &'static str { "the default: columnar files, which other engines read too, that a table's data is written in unless it names another format" }
-    fn writer(&self, schema: SchemaRef, keys: &[String]) -> Result<Box<dyn TableWriter>> { Ok(Box::new(Writer { schema, keys: keys.to_vec(), first: vec![], waits: (0, 0), w: None })) }
+    fn writer(&self, schema: SchemaRef, keys: &[String], indexed: &Indexed) -> Result<Box<dyn TableWriter>> { Ok(Box::new(Writer { schema, keys: keys.to_vec(), blooms: indexed.blooms.clone(), first: vec![], waits: (0, 0), w: None })) }
     fn reader(&self, state: &dyn Session) -> Arc<dyn FileFormat> { Arc::new(ParquetFormat::default().with_options(state.default_table_options().parquet)) }
     /// (Parquet's row selection: the pages and row groups no selected row is in are skipped unread)
     fn select(&self, file: PartitionedFile, rows: &Rows) -> Option<PartitionedFile> {
@@ -422,6 +422,7 @@ fn kept(gone: &[u64], rows: u64) -> RowSelection {
 struct Writer {
     schema: SchemaRef,
     keys: Vec<String>,
+    blooms: Vec<String>, // (the index's columns: a Bloom filter each, `indexed_writer`)
     first: Vec<RecordBatch>,
     waits: (usize, usize), // their rows and bytes
     w: Option<ArrowWriter<Vec<u8>>>,
@@ -431,7 +432,7 @@ impl Writer {
     /// Begins the file with the rows that waited.
     fn begin(&mut self) -> Result<()> {
         let first = std::mem::take(&mut self.first);
-        let mut w = writer(self.schema.clone(), &self.keys, &first)?;
+        let mut w = indexed_writer(self.schema.clone(), &self.keys, &first, &self.blooms)?;
         for b in &first {
             w.write(b)?;
         }
@@ -505,7 +506,12 @@ const PAGE: usize = 256 << 10;
 /// size, and faster). A narrower table's million rows stay one group (TPC-H's lineitem: 34 MB).
 ///
 /// `first` is what the file begins with, which its columns of numbers are encoded by (`packs`).
-pub fn writer(schema: SchemaRef, keys: &[String], first: &[RecordBatch]) -> Result<ArrowWriter<Vec<u8>>> {
+pub fn writer(schema: SchemaRef, keys: &[String], first: &[RecordBatch]) -> Result<ArrowWriter<Vec<u8>>> { indexed_writer(schema, keys, first, &[]) }
+
+/// `writer`, and a Bloom filter (at `BLOOM_FPP`) for each of `blooms` that the schema holds at its top level with a type
+/// `blooms_for` allows, and that no key has (a key's filter is above). One left out, a name not in the schema or a type it
+/// can't take, is left out without an error: the writer decides from its own schema. With none, the same bytes as `writer`.
+pub fn indexed_writer(schema: SchemaRef, keys: &[String], first: &[RecordBatch], blooms: &[String]) -> Result<ArrowWriter<Vec<u8>>> {
     let mut props = WriterProperties::builder().set_compression(codec()).set_max_row_group_bytes(Some(ROW_GROUP_BYTES)).set_data_page_size_limit(PAGE);
     if !keys.is_empty() {
         props = props.set_max_row_group_row_count(Some(256 << 10)).set_data_page_size_limit(KEYED_PAGE).set_dictionary_page_size_limit(KEYED_PAGE);
@@ -515,6 +521,11 @@ pub fn writer(schema: SchemaRef, keys: &[String], first: &[RecordBatch]) -> Resu
     }
     if let [k] = keys {
         props = props.set_column_dictionary_enabled(k.as_str().into(), false);
+    }
+    for b in blooms.iter().filter(|b| !keys.contains(*b)) {
+        if schema.field_with_name(b).is_ok_and(|f| blooms_for(f.data_type())) {
+            props = props.set_column_bloom_filter_enabled(b.as_str().into(), true).set_column_bloom_filter_fpp(b.as_str().into(), BLOOM_FPP);
+        }
     }
     for path in packed(&schema, first)? {
         props = props.set_column_dictionary_enabled(path.clone(), false).set_column_encoding(path, Encoding::DELTA_BINARY_PACKED);
@@ -528,6 +539,18 @@ pub fn writer(schema: SchemaRef, keys: &[String], first: &[RecordBatch]) -> Resu
         props = props.set_column_dictionary_enabled(path.clone(), false).set_column_encoding(path, encoding);
     }
     Ok(ArrowWriter::try_new_with_options(vec![], schema, plain(props.build()))?)
+}
+
+/// The false-positive rate of an index's Bloom filter: one lookup in a hundred of an absent value reads a row group it needn't.
+pub const BLOOM_FPP: f64 = 0.01;
+
+/// The types an index's Bloom filter is written for: text, binary, whole numbers of 32 and 64 bits and decimals. Not dates,
+/// times, floats or booleans: a range already skips a file or a row group by a date or a time, and the others hold so few
+/// values, or `=` on them is so rare, that a filter wouldn't skip more than the range does. Not 8 or 16 bits either (few
+/// values), nor nested types.
+pub fn blooms_for(t: &datafusion::arrow::datatypes::DataType) -> bool {
+    use datafusion::arrow::datatypes::DataType::*;
+    matches!(t, Utf8 | LargeUtf8 | Utf8View | Binary | LargeBinary | BinaryView | FixedSizeBinary(_) | Decimal128(..) | Int32 | Int64 | UInt32 | UInt64)
 }
 
 /// How many of a file's first rows its columns of numbers are judged by (`packs`).
@@ -658,7 +681,7 @@ mod tests {
         use datafusion::arrow::datatypes::{DataType, Field};
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let keys = ["id".to_string()];
-        let (mut whole, mut taken) = (PARQUET.writer(schema.clone(), &keys).unwrap(), PARQUET.writer(schema.clone(), &keys).unwrap());
+        let (mut whole, mut taken) = (PARQUET.writer(schema.clone(), &keys, &Indexed::default()).unwrap(), PARQUET.writer(schema.clone(), &keys, &Indexed::default()).unwrap());
         let (mut out, mut early) = (vec![], 0);
         for k in 0..60i64 {
             let b = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(k * 10_000..(k + 1) * 10_000)) as ArrayRef]).unwrap();
@@ -673,6 +696,47 @@ mod tests {
         let (whole, rest) = (whole.finish().unwrap().bytes, taken.finish().unwrap().bytes);
         out.extend(rest);
         assert_eq!(out, whole);
+    }
+
+    /// An index adds a Bloom filter to the columns it names and nothing else. A file with no index is the bytes `writer` wrote
+    /// before indexes: its length and FNV-1a pinned (1000 rows of a whole number and a text, from the writer before this
+    /// change; no index changes nothing), and with `blooms: ["s"]` only s's column chunks carry a filter, which still reads back.
+    #[test]
+    fn an_index_adds_a_bloom_filter_and_nothing_else() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field};
+        use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        const PINNED: (usize, u64) = (2827, 2791288708465987708);
+        let fnv = |b: &[u8]| b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| (h ^ u64::from(*x)).wrapping_mul(0x0100_0000_01b3));
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true), Field::new("s", DataType::Utf8, true)]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![
+            Arc::new(Int64Array::from_iter_values(0..1000)) as ArrayRef,
+            Arc::new(StringArray::from_iter_values((0..1000).map(|k| format!("s{}", k * 7)))),
+        ])?;
+        let write = |blooms: &[&str]| -> anyhow::Result<Vec<u8>> {
+            let indexed = Indexed { blooms: blooms.iter().map(|b| b.to_string()).collect(), words: vec![] };
+            let mut w = PARQUET.writer(schema.clone(), &[], &indexed)?;
+            w.write(&batch)?;
+            Ok(w.finish()?.bytes)
+        };
+        let before = {
+            let mut w = writer(schema.clone(), &[], std::slice::from_ref(&batch))?;
+            w.write(&batch)?;
+            w.finish()?;
+            w.inner().clone()
+        };
+        let plain = write(&[])?;
+        assert_eq!(plain, before, "no index: the bytes the writer wrote before indexes");
+        assert_eq!((plain.len(), fnv(&plain)), PINNED, "the pinned length and checksum, as printed");
+        let with = write(&["s", "no_such_column", "i_not_text"])?;
+        let meta = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(with.clone()))?.metadata().clone();
+        assert_eq!(meta.file_metadata().num_rows(), 1000);
+        for rg in meta.row_groups() {
+            assert!(rg.column(0).bloom_filter_offset().is_none(), "i has none: no index names it as a Bloom column");
+            assert!(rg.column(1).bloom_filter_offset().is_some(), "s has its filter");
+        }
+        assert_ne!(with, plain);
+        Ok(())
     }
 
     /// A file's rows by their places, as Parquet's row selection: those its deletes leave in its range, or those at places.
@@ -751,7 +815,7 @@ mod tests {
         let whole = RecordBatch::try_from_iter_with_nullable(columns.iter().map(|(name, _, a)| (*name, a.clone(), true)))?;
         for rows in [N as usize, 3, 0] {
             let of = whole.slice(0, rows);
-            let mut w = PARQUET.writer(of.schema(), &[])?;
+            let mut w = PARQUET.writer(of.schema(), &[], &Indexed::default())?;
             for from in (0..rows).step_by(100) {
                 w.write(&of.slice(from, 100.min(rows - from)))?;
             }

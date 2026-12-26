@@ -4832,7 +4832,7 @@ async fn stage_insert(app: &crate::app::App, table: &str, names: &[String], quer
             if next.load(std::sync::atomic::Ordering::Relaxed) == 0 {
                 // (no rows: one file of none, so the node answers it as any INSERT of none)
                 let stored = crate::answer::storable(&RecordBatch::new_empty(schema))?.schema();
-                stage_put(lake, dir, crate::file_formats::parquet::PARQUET.writer(stored, &[])?, next).await?;
+                stage_put(lake, dir, crate::file_formats::parquet::PARQUET.writer(stored, &[], &Default::default())?, next).await?;
             }
             Ok(names)
         }
@@ -4871,7 +4871,7 @@ async fn stage_stream(lake: &Lake, dir: &str, schema: SchemaRef, mut rows: dataf
         // (as Parquet holds it: an INTERVAL as its text, which the node's INSERT casts back exactly, as a tier file's is)
         let batch = crate::answer::storable(&RecordBatch::try_new(schema.clone(), batch.columns().to_vec())?)?;
         if open.is_none() {
-            open = Some(crate::file_formats::parquet::PARQUET.writer(batch.schema(), &[])?); // (the properties `write_files`' files have: no system columns, no statistics kept)
+            open = Some(crate::file_formats::parquet::PARQUET.writer(batch.schema(), &[], &Default::default())?); // (the properties `write_files`' files have: no system columns, no statistics kept)
         }
         let w = open.as_mut().expect("a file is open");
         w.write(&batch)?;

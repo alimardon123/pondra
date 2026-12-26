@@ -2,7 +2,7 @@
 //! entries. Copy this file to `catalog/src/file_formats/<name>.rs` (where those two are), add its `pub mod` line in
 //! catalog/src/file_formats.rs, and rename what it names.
 use crate::file_formats::parquet::PARQUET;
-use crate::file_formats::{Blocks, Columns, Rows, TableFileFormat, TableWriter, Take};
+use crate::file_formats::{Blocks, Columns, Indexed, Rows, TableFileFormat, TableWriter, Take};
 use anyhow::Result;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::catalog::Session;
@@ -27,7 +27,7 @@ impl TableFileFormat for TemplateFormat {
     fn name(&self) -> &'static str { "template" }
     fn ending(&self) -> &'static str { "template" }
     fn about(&self) -> &'static str { ABOUT }
-    fn writer(&self, schema: SchemaRef, keys: &[String]) -> Result<Box<dyn TableWriter>> { PARQUET.writer(schema, keys) }
+    fn writer(&self, schema: SchemaRef, keys: &[String], indexed: &Indexed) -> Result<Box<dyn TableWriter>> { PARQUET.writer(schema, keys, indexed) }
     fn reader(&self, state: &dyn Session) -> Arc<dyn FileFormat> { PARQUET.reader(state) }
     fn select(&self, file: PartitionedFile, rows: &Rows) -> Option<PartitionedFile> { PARQUET.select(file, rows) }
     fn take(&self) -> Option<&dyn Take> { PARQUET.take() }

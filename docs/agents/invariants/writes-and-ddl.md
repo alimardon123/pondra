@@ -154,8 +154,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    leader moves the counter past those rows before the commit (`seq::cleared`: a stop after it leaves a
    gap), and back to them after it, before the transaction's locks go (`txn::commit_here`).
 235. **An index is an object, never a promise of speed** (`index.rs`, `ix/{schema.name}`): `CREATE
-   INDEX` keeps its definition (keys over stored column names, so a rename is followed), says in a
-   notice that nothing is built (files' ranges and `CLUSTER BY` are what skip data), and shares the
+   INDEX` keeps its definition (keys over stored column names, so a rename is followed), and says in a
+   notice what each file written from then on carries for it: a Bloom filter for a plain text or
+   whole-number column (`index::built`, ADR-137), nothing for the columns whose ranges already serve, an
+   expression, JSON or another method, said by name; a file written before, or with no index, is the
+   same bytes as before (`index::built`, `parquet::indexed_writer`), and shares the
    relation names of tables, views and sequences (`ddl::unclaimed`, `seq::relation`). It goes with
    its table, and with a column it names (`index::follow`, after `objects::follow`). What would be
    a promise (`USING hnsw | ivfflat | bm25`) is refused by name until it is kept; `CREATE UNIQUE

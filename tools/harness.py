@@ -30185,7 +30185,7 @@ def registry():
     after_table = indexes()
     info["indexes"] = [notice, again, pg, renamed, refused_ix, after_column, after_table, show("index", "sales.orders_region_at_idx")]
     checks["CREATE INDEX: an object with a notice, in pg_indexes, renamed, refused by name where it can't be, gone with its column and its table"] = \
-        notice[0] == 200 and "nothing is built" in notice[1] and again == (200, 'relation "visits_page_idx" already exists, skipping') \
+        notice[0] == 200 and "a Bloom filter for page" in notice[1] and again == (200, 'relation "visits_page_idx" already exists, skipping') \
         and pg == [{"indexname": "visits_lower", "indexdef": "CREATE INDEX visits_lower ON public.visits USING brin (lower(path)) WHERE (path IS NOT NULL)"},
                    {"indexname": "visits_page_idx", "indexdef": "CREATE INDEX visits_page_idx ON public.visits USING btree (path)"}] \
         and renamed == ["clicks_lower_page", "orders_region_at_idx", "visits_lower", "visits_path"] and [r[0] for r in refused_ix] == [400, 404, 501, 400, 409, 409] \
