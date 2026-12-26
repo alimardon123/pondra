@@ -16461,6 +16461,11 @@ mod tests {
                 read.push(metric(&told, "word_lists_bytes="));
             }
             assert!(read[0] > 0 && read[0] < 1000 && read[1] > 100_000, "the common words' bytes, and the lists': {read:?}");
+            // (another condition that leaves few rows, by its pages' bounds: the lists of the rows it leaves out aren't read, and here none are)
+            cold(&app).await;
+            let few = "SELECT count(*) FROM cw WHERE id BETWEEN 50000 AND 50100 AND c LIKE '%8f14e45fceea167a5a36dedd4bea2543%'";
+            let told = analyzed(&app, &node, 1, few).await;
+            assert!(metric(&told, "word_lists_bytes=") < 1000, "a hundred rows of a file: {told}");
             marks.abort();
         }
         .await
@@ -16570,6 +16575,21 @@ mod tests {
             run_sql(&app, &node, "GRANT SELECT ON t TO ann WHERE k < 3").await.unwrap();
             let ann = crate::users::principal(&lake, "ann").await.unwrap();
             sweep(&app, &ann, "t", "d").await;
+            // (her scan asks the lists too, and her EXPLAIN ANALYZE says nothing of it)
+            cold(&app).await;
+            let sql = "SELECT count(*) FROM t WHERE d LIKE '%rarewordxyz%'";
+            let ctx = crate::query::session_for(&lake, sql, "", None, &ann.scope).await.unwrap();
+            let plan = crate::engine::sql(&ctx, sql).await.unwrap().create_physical_plan().await.unwrap();
+            datafusion::physical_plan::collect(plan.clone(), ctx.task_ctx()).await.unwrap();
+            let ran = crate::row_scan::ran_inside(&plan);
+            assert!(metric(&ran, "word_lists_files=") > 0, "asked under her row filter: {ran}");
+            assert!(!analyzed(&app, &ann, 1, sql).await.contains("word_lists_"), "and not told");
+            // (a filter of very many words, each nested in the next one's OR, and one of ANDs)
+            for (op, word) in [("OR", "rarewordxyz"), ("AND", "e")] {
+                let many = (0..3000).map(|i| format!("{{c}} LIKE '%{word}{}%'", if op == "OR" { i.to_string() } else { String::new() })).collect::<Vec<_>>().join(&format!(" {op} "));
+                let ask = |c: &str| format!("SELECT count(*) FROM t WHERE {}", many.replace("{c}", c));
+                assert_eq!(answer_of(&app, &node, &ask("d")).await, answer_of(&app, &node, &ask(&plain_of("d"))).await, "3000 {op}s");
+            }
             marks.abort();
         }
         .await

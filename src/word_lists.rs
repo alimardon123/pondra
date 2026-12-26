@@ -8,13 +8,13 @@
 //!
 //! The scan runs as `Asked`: one `DataSourceExec` over the same files, whose source wraps the scan's (`Asking`). Each file's planner
 //! (`Morsels`) asks the file's lists and plans the file as the format narrowed to the rows kept (`TableFileFormat::only`), or whole,
-//! or not at all. A file under 1 MB, or with no lists in its `RangesOfRows`, is planned as it was. A file whose lists are damaged, or whose segments' rows don't add up to its rows, is read as it was.
+//! or not at all. A file under 4 MB, or with no lists in its `RangesOfRows`, is planned as it was. A file whose lists are damaged, or whose segments' rows don't add up to its rows, is read as it was.
 //! After four files asked, if more than 3/4 of their rows stayed, no more are asked.
 //!
 //! What isn't asked: a dynamic filter (a join's), a NOT, a LIKE with NOT. A file read through a `ListingTable` (from before an
 //! ADD COLUMN) carries no `RangesOfRows`: it is read whole.
 use crate::file_formats::words::{Needle, Segment};
-use crate::file_formats::{Listed, TableFileFormat};
+use crate::file_formats::{both, Listed, TableFileFormat};
 use crate::nested_rows::ForAll;
 use crate::optimize::{any_exec, PhysicalLooks};
 use crate::scan::RangesOfRows;
@@ -43,11 +43,15 @@ use futures::{FutureExt, StreamExt};
 use datafusion::functions::string::ends_with::EndsWithFunc;
 use std::collections::HashMap;
 use std::fmt::Debug;
+use tokio::sync::Semaphore;
 use std::ops::Range;
 use std::sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex, OnceLock, PoisonError};
 
-/// The least bytes of a file whose lists are read (a test's are all small).
-const LEAST: u64 = if cfg!(test) { 0 } else { 1 << 20 };
+/// The least bytes of a file whose lists are read (a test's are all small): a bucket sends a smaller one about as soon as its lists.
+const LEAST: u64 = if cfg!(test) { 0 } else { 4 << 20 };
+
+/// The least rows a scan reads of a file whose lists are read: of fewer (another condition left them), the text is read sooner.
+const LITTLE: usize = if cfg!(test) { 1 } else { 64 << 10 };
 
 /// Files asked before the rest are read as they are, once more than 3/4 of their rows stayed.
 const FEW: usize = 4;
@@ -173,23 +177,6 @@ fn word(column: &Arc<dyn PhysicalExpr>, pattern: &Arc<dyn PhysicalExpr>, schema:
     Some(Word { column: col.name().to_string(), needle: needle(p)? })
 }
 
-/// The rows that both `a` and `b`, sorted lists of ranges, have.
-fn both(a: &[Range<usize>], b: &[Range<usize>]) -> Vec<Range<usize>> {
-    let (mut out, mut i, mut j) = (vec![], 0, 0);
-    while i < a.len() && j < b.len() {
-        let (lo, hi) = (a[i].start.max(b[j].start), a[i].end.min(b[j].end));
-        if lo < hi {
-            out.push(lo..hi);
-        }
-        if a[i].end < b[j].end {
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
-    out
-}
-
 /// The rows of two sorted lists of ranges, either's; touching ones joined.
 fn either(a: &[Range<usize>], b: &[Range<usize>]) -> Vec<Range<usize>> {
     let mut all: Vec<Range<usize>> = a.iter().chain(b).filter(|r| !r.is_empty()).cloned().collect();
@@ -225,13 +212,17 @@ impl Debug for Shared {
 }
 
 /// The state of one run of a scan: each file's answer once (by path), and how many files were asked, and their rows and kept rows.
-#[derive(Default)]
 struct Shared {
     ctx: Mutex<Option<Arc<TaskContext>>>,
     answers: Mutex<HashMap<String, Arc<ForAll<Option<Kept>>>>>,
     asked: AtomicUsize,
     rows: AtomicUsize,
     kept: AtomicUsize,
+    decodes: Semaphore,
+}
+
+impl Default for Shared {
+    fn default() -> Self { Shared { ctx: Default::default(), answers: Default::default(), asked: Default::default(), rows: Default::default(), kept: Default::default(), decodes: Semaphore::new(DECODED) } }
 }
 
 impl Shared {
@@ -245,102 +236,162 @@ impl Shared {
 /// The scan's files' config, if it is a scan of files.
 fn config(scan: &Arc<dyn ExecutionPlan>) -> Option<&FileScanConfig> { scan.downcast_ref::<DataSourceExec>()?.data_source().downcast_ref() }
 
-/// The rows of `file` that `ask` leaves, as its lists say, and the format that reads them (`TableFileFormat::words`). None: the file is
-/// read as it is. The common words are asked first, one short read, then two of the lists: where either leaves most rows, the others aren't read.
-async fn lists(ask: &Arc<Ask>, scan: &Arc<dyn ExecutionPlan>, ctx: &Arc<TaskContext>, file: &PartitionedFile, read: &Count) -> Option<Kept> {
+/// The rows of `file` that `ask` leaves, as its lists say, and the format that reads them (`TableFileFormat::words`): every row, where they
+/// say nothing. None: it has no lists.
+async fn lists(ask: &Arc<Ask>, scan: &Arc<dyn ExecutionPlan>, ctx: &Arc<TaskContext>, file: &PartitionedFile, read: &Count, decodes: &Semaphore) -> Option<Kept> {
     let exec = scan.downcast_ref::<DataSourceExec>()?;
     let store = ctx.runtime_env().object_store(&config(scan)?.object_store_url).ok()?;
-    let mut listed: Vec<(&str, &'static dyn TableFileFormat, Listed)> = vec![];
+    let mut columns: Vec<Lists> = vec![];
+    let mut by = None;
     for w in &ask.words {
-        if listed.iter().any(|(c, ..)| *c == w.column) {
+        if columns.iter().any(|c| c.name == w.column) {
             continue;
         }
         for format in crate::file_formats::all() {
             if let Some(l) = format.words(exec, ctx, file, &w.column).await {
-                listed.push((&w.column, format, l));
+                by.get_or_insert((format, l.rows));
+                columns.push(Lists::of(ask, &w.column, l));
                 break;
             }
         }
     }
-    let (format, rows) = listed.first().map(|(_, format, l)| (*format, l.rows))?;
-    let whole = Some(Kept { format, rows, ranges: vec![0..rows] });
-    let mut columns: Vec<Lists> = listed.iter().map(|(name, _, l)| Lists::of(ask, name, l.clone())).collect();
+    let (format, rows) = by?;
+    let from = Source { store: store.as_ref(), path: &file.object_meta.location, read, decodes };
+    let ranges = kept(ask, &mut columns, rows, &from).await.unwrap_or_else(|| vec![0..rows]);
+    Some(Kept { format, rows, ranges })
+}
+
+/// Where a file's lists are read from, the count of their bytes, and how many are decoded at once in a run (one of a big file's holds tens of MB).
+struct Source<'a> {
+    store: &'a dyn ObjectStore,
+    path: &'a Path,
+    read: &'a Count,
+    decodes: &'a Semaphore,
+}
+
+/// Lists decoded at once in a run of a scan.
+const DECODED: usize = 4;
+
+/// The rows of a file of `rows` rows that `ask` leaves. None: every one, for the lists say nothing (one is damaged, or can't be read), or leave
+/// most, or the scan reads too few rows to ask for. The common words are asked first, one short read, then two of the lists: where either
+/// leaves most of the rows the scan reads, the others aren't read.
+async fn kept(ask: &Arc<Ask>, columns: &mut [Lists], rows: usize, from: &Source<'_>) -> Option<Vec<Range<usize>>> {
+    let left = columns.first()?.listed.left.clone();
+    let of = covered(&left);
+    if of < LITTLE {
+        return None;
+    }
     // (every row, for a word of a column the file has no lists of)
     let mut found: Vec<Vec<Range<usize>>> = ask.words.iter().map(|_| vec![0..rows]).collect();
-    let left = |found: &[Vec<Range<usize>>]| ask.how.rows(rows, &|i| found[i].clone());
-    for c in &columns {
-        c.common(ask, store.as_ref(), &file.object_meta.location, read).await?.into_iter().for_each(|(i, ranges)| found[i] = ranges);
+    let worth = |found: &[Vec<Range<usize>>]| {
+        let ranges = ask.how.rows(rows, &|i| found[i].clone());
+        (!most(covered(&both(&ranges, &left)), of)).then_some(ranges)
+    };
+    for c in columns.iter_mut() {
+        c.common(ask, from).await?.into_iter().for_each(|(i, ranges)| found[i] = ranges);
     }
-    if most(covered(&left(&found)), rows) {
-        return whole;
-    }
-    // (then two of each column's lists, its first and its last: a text that most rows of both have, each in a word of its own, isn't worth the others)
-    for c in &mut columns {
-        c.ask(ask, store.as_ref(), &file.object_meta.location, &[0, c.listed.segments.len() - 1], read).await?;
+    worth(&found)?;
+    // (a text that most rows of both have, each in a word of its own, isn't worth the others)
+    for c in columns.iter_mut() {
+        let ends: Vec<usize> = c.wanted.first().into_iter().chain(c.wanted.last()).copied().collect();
+        c.ask(ask, &ends, from).await?;
         for (n, i) in c.words.iter().enumerate() {
             let (kept, of) = c.said.iter().flatten().fold((0, 0), |(kept, of), s| (kept + covered(&s.words[n]), of + s.rows));
             found[*i] = if most(kept, of) { vec![0..rows] } else { vec![] };
         }
     }
-    if most(covered(&left(&found)), rows) {
-        return whole;
+    worth(&found)?;
+    for c in columns.iter_mut() {
+        c.ask(ask, &c.wanted.clone(), from).await?;
+        // (a segment not asked keeps its rows)
+        let all = c.said.iter().zip(&c.rows).map(|(said, rows)| said.clone().unwrap_or_else(|| Said { rows: *rows, words: c.words.iter().map(|_| vec![0..*rows]).collect() }));
+        together(&c.words, all, rows)?.into_iter().for_each(|(i, ranges)| found[i] = ranges);
     }
-    for c in &mut columns {
-        c.ask(ask, store.as_ref(), &file.object_meta.location, &(0..c.listed.segments.len()).collect::<Vec<_>>(), read).await?;
-        together(&c.words, c.said.iter().flatten(), rows)?.into_iter().for_each(|(i, ranges)| found[i] = ranges);
-    }
-    let ranges = left(&found);
-    if most(covered(&ranges), rows) { whole } else { Some(Kept { format, rows, ranges }) }
+    worth(&found)
 }
 
 /// What a segment says: its rows, and those that each word asked of its column may be in.
+#[derive(Clone)]
 struct Said {
     rows: usize,
     words: Vec<Vec<Range<usize>>>,
 }
 
-/// A column's lists in a file as they are asked: which of the ask's words are its (by their places), and what each segment said, once read.
+/// A column's lists in a file as they are asked.
 struct Lists {
-    words: Vec<usize>,
+    name: String,
+    words: Vec<usize>, // which of the ask's words are its, by their places
     listed: Listed,
+    rows: Vec<usize>,   // each segment's (`common` says)
+    wanted: Vec<usize>, // the segments with rows enough that the scan reads
+    bytes: Vec<Option<bytes::Bytes>>, // the segments that came with the common words, till they are decoded
     said: Vec<Option<Said>>,
 }
 
-/// Segments of a file decoded at once: one of a big file's holds tens of MB.
-const DECODED: usize = 4;
+/// A file's lists of fewer bytes in all come with its common words, in one request: sooner than a second one, from a bucket.
+const TOGETHER: u64 = 1 << 20;
 
 impl Lists {
     fn of(ask: &Ask, name: &str, listed: Listed) -> Lists {
         let words = (0..ask.words.len()).filter(|i| ask.words[*i].column == name).collect();
-        Lists { words, said: listed.segments.iter().map(|_| None).collect(), listed }
+        let n = listed.segments.len();
+        Lists { name: name.into(), words, listed, rows: vec![], wanted: vec![], bytes: vec![None; n], said: vec![None; n] }
     }
 
     /// What the file's common words say of each word: some of the rows it is in, maybe not all. (They lie one after another: one short read.)
-    async fn common(&self, ask: &Ask, store: &dyn ObjectStore, path: &Path, read: &Count) -> Option<Vec<(usize, Vec<Range<usize>>)>> {
-        let places = &self.listed.common;
-        let from = places.first()?.start;
-        let bytes = store.get_ranges(path, &[from..places.last()?.end]).await.ok()?.pop()?;
-        read.add(bytes.len());
-        let said: Vec<Said> = places.iter().map(|p| said(ask, &self.words, &bytes[(p.start - from) as usize..(p.end - from) as usize])).collect::<Option<_>>()?;
-        together(&self.words, said.iter(), self.listed.rows)
+    async fn common(&mut self, ask: &Ask, from: &Source<'_>) -> Option<Vec<(usize, Vec<Range<usize>>)>> {
+        let (places, segments) = (&self.listed.common, &self.listed.segments);
+        let start = places.first()?.start;
+        let mut read = vec![start..places.last()?.end];
+        if segments.iter().map(|s| s.end - s.start).sum::<u64>() <= TOGETHER {
+            read.extend(segments.iter().cloned());
+        }
+        let mut came = from.get(&read).await?.into_iter();
+        let bytes = came.next()?;
+        self.bytes.iter_mut().zip(came).for_each(|(to, b)| *to = Some(b));
+        let said: Vec<Said> = places.iter().map(|p| said(ask, &self.words, &bytes[(p.start - start) as usize..(p.end - start) as usize])).collect::<Option<_>>()?;
+        self.rows = said.iter().map(|s| s.rows).collect();
+        let mut at = 0;
+        for (i, rows) in self.rows.iter().enumerate() {
+            // (reading a list costs about what a twentieth of its rows' text does)
+            let read = covered(&both(&self.listed.left, std::slice::from_ref(&(at..at + rows))));
+            if 8 * read >= *rows {
+                self.wanted.push(i);
+            }
+            at += rows;
+        }
+        together(&self.words, said, self.listed.rows)
     }
 
     /// Reads the segments `at` that aren't read yet. None: one is damaged, or can't be read.
-    async fn ask(&mut self, ask: &Arc<Ask>, store: &dyn ObjectStore, path: &Path, at: &[usize], read: &Count) -> Option<()> {
+    async fn ask(&mut self, ask: &Arc<Ask>, at: &[usize], from: &Source<'_>) -> Option<()> {
         let mut at: Vec<usize> = at.iter().copied().filter(|i| self.said[*i].is_none()).collect();
         at.dedup(); // (a file's one segment is its first and its last)
-        let places: Vec<Range<u64>> = at.iter().map(|i| self.listed.segments[*i].clone()).collect();
-        let bytes = store.get_ranges(path, &places).await.ok()?;
-        read.add(bytes.iter().map(|b| b.len()).sum());
-        let decoded = bytes.into_iter().map(|b| {
-            let (ask, words) = (ask.clone(), self.words.clone());
-            tokio::task::spawn_blocking(move || said(&ask, &words, &b))
+        let missing: Vec<usize> = at.iter().copied().filter(|i| self.bytes[*i].is_none()).collect();
+        let places: Vec<Range<u64>> = missing.iter().map(|i| self.listed.segments[*i].clone()).collect();
+        if !places.is_empty() {
+            missing.into_iter().zip(from.get(&places).await?).for_each(|(i, b)| self.bytes[i] = Some(b));
+        }
+        let decoded = at.iter().map(|i| {
+            let (bytes, ask, words) = (self.bytes[*i].take(), ask.clone(), self.words.clone());
+            async move {
+                let _one = from.decodes.acquire().await.ok()?;
+                tokio::task::spawn_blocking(move || said(&ask, &words, &bytes?)).await.ok()?
+            }
         });
-        let mut decoded = futures::stream::iter(decoded).buffered(DECODED);
-        for i in at {
-            self.said[i] = Some(decoded.next().await?.ok()??);
+        let decoded: Vec<Option<Said>> = futures::stream::iter(decoded.collect::<Vec<_>>()).buffered(DECODED).collect().await;
+        for (i, said) in at.into_iter().zip(decoded) {
+            self.said[i] = Some(said?);
         }
         Some(())
+    }
+}
+
+impl Source<'_> {
+    async fn get(&self, places: &[Range<u64>]) -> Option<Vec<bytes::Bytes>> {
+        let bytes = self.store.get_ranges(self.path, places).await.ok()?;
+        self.read.add(bytes.iter().map(|b| b.len()).sum());
+        Some(bytes)
     }
 }
 
@@ -351,7 +402,7 @@ fn said(ask: &Ask, words: &[usize], bytes: &[u8]) -> Option<Said> {
 }
 
 /// The rows of the file that each of `words` may be in, as all its segments say. None: they don't say of every row (`rows`), so they say nothing.
-fn together<'a>(words: &[usize], said: impl Iterator<Item = &'a Said>, rows: usize) -> Option<Vec<(usize, Vec<Range<usize>>)>> {
+fn together(words: &[usize], said: impl IntoIterator<Item = Said>, rows: usize) -> Option<Vec<(usize, Vec<Range<usize>>)>> {
     let (mut out, mut at): (Vec<_>, _) = (words.iter().map(|i| (*i, vec![])).collect(), 0);
     for s in said {
         for ((_, all), ranges) in out.iter_mut().zip(&s.words) {
@@ -397,7 +448,7 @@ impl Parts {
         let file = file.clone();
         let work = move || {
             async move {
-                let kept = lists(&parts.ask, &parts.scan, &ctx, &file, &parts.read).await;
+                let kept = lists(&parts.ask, &parts.scan, &ctx, &file, &parts.read, &parts.shared.decodes).await;
                 if let Some(k) = &kept {
                     let kept_rows = covered(&k.ranges);
                     parts.shared.asked.fetch_add(1, Ordering::Relaxed);
@@ -507,6 +558,7 @@ impl FileSource for Asking {
     fn table_schema(&self) -> &TableSchema { self.inner.table_schema() }
     fn with_batch_size(&self, batch_size: usize) -> Arc<dyn FileSource> { self.wrap(self.inner.with_batch_size(batch_size)) }
     fn filter(&self) -> Option<Arc<dyn PhysicalExpr>> { self.inner.filter() }
+    fn reorder_files(&self, files: Vec<PartitionedFile>) -> Vec<PartitionedFile> { self.inner.reorder_files(files) }
     fn projection(&self) -> Option<&ProjectionExprs> { self.inner.projection() }
     fn metrics(&self) -> &ExecutionPlanMetricsSet { self.inner.metrics() }
     fn file_type(&self) -> &str { self.inner.file_type() }

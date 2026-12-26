@@ -149,6 +149,12 @@ impl Build {
     fn encode(&self) -> Encoded {
         let mut order: Vec<usize> = (0..self.masks.len()).collect();
         order.sort_unstable_by(|&a, &b| self.get(a).cmp(self.get(b)));
+        // (more words than a reader takes, as one row's may be: every stretch is marked, and read)
+        let bytes: usize = order.iter().map(|&i| self.get(i).len() + 9).sum();
+        if bytes > MAX_PAYLOAD / 2 {
+            let none = Build { rows: self.rows.clone(), unlisted: mask_all(self.rows.len()), ..Build::default() }.frame(&[]);
+            return Encoded { common: none.clone(), whole: none };
+        }
         let whole = self.frame(&order);
         let n = self.rows.len();
         order.retain(|&i| n >= COMMON_FROM && self.masks[i].count_ones() as usize * 2 >= n);
@@ -296,13 +302,6 @@ impl Lists {
             self.finished.push(segment.encode());
         }
         self.finished
-    }
-
-    /// What the list holds in memory now: the segment in progress and the encoded ones not yet taken.
-    pub fn bytes(&self) -> usize {
-        let b = &self.build;
-        let done: usize = self.finished.iter().map(|e| e.whole.len() + e.common.len()).sum();
-        done + b.arena.len() + b.at.len() * 8 + b.masks.len() * 8 + b.slots.len() * 4 + b.rows.len() * 4
     }
 }
 
@@ -477,11 +476,10 @@ impl Segment {
     }
 }
 
-/// What a pattern asks of a list: its words, the most selective first. `fold`: ILIKE, case folded.
+/// What a pattern asks of a list: its words, the most selective first.
 #[derive(Debug)]
 pub struct Needle {
     words: Vec<Part>,
-    fold: bool,
 }
 
 /// One word a row must hold. `starts`/`ends`: the word's edge is a word's edge in the row (closed), not a cut in the
@@ -571,12 +569,7 @@ impl Needle {
         }
         // Closed on both sides first, then longest first: the fewest rows left by the first search.
         words.sort_by_key(|p| (!(p.starts && p.ends), std::cmp::Reverse(p.text.chars().count())));
-        Some(Needle { words, fold })
-    }
-
-    /// Whether this asks case folded.
-    pub fn folds(&self) -> bool {
-        self.fold
+        Some(Needle { words })
     }
 }
 
@@ -640,9 +633,7 @@ mod tests {
     #[test]
     fn a_folded_needle_builds_its_regexes_once() {
         let n = Needle::like("%ERR%", true).unwrap();
-        assert!(n.folds());
         assert!(matches!(n.words[0].find, Find::Fold(_)));
-        assert!(Needle::like("%ERR%", false).is_some_and(|n| !n.folds()));
     }
 
     /// Neighbours `abc`, `abcd` and `ABC`: a search for one must not take another, nor skip the word after it.

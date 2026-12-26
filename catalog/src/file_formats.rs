@@ -184,6 +184,24 @@ pub struct Listed {
     pub rows: usize,
     pub segments: Vec<Range<u64>>,
     pub common: Vec<Range<u64>>,
+    pub left: Vec<Range<usize>>, // the rows that the scan reads of it: its byte ranges', but the pages its filter's other conditions rule out
+}
+
+/// The rows that both `a` and `b`, sorted lists of ranges, have.
+pub fn both(a: &[Range<usize>], b: &[Range<usize>]) -> Vec<Range<usize>> {
+    let (mut out, mut i, mut j) = (vec![], 0, 0);
+    while i < a.len() && j < b.len() {
+        let (lo, hi) = (a[i].start.max(b[j].start), a[i].end.min(b[j].end));
+        if lo < hi {
+            out.push(lo..hi);
+        }
+        if a[i].end < b[j].end {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
 }
 
 /// Every file format this build has.

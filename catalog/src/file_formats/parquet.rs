@@ -8,7 +8,7 @@ use datafusion::parquet::arrow::ProjectionMask;
 use datafusion::parquet::file::statistics::Statistics;
 use futures::TryStreamExt;
 use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
-use datafusion::datasource::physical_plan::parquet::{ParquetAccessPlan, ParquetRowSelection};
+use datafusion::datasource::physical_plan::parquet::{PagePruningAccessPlanFilter, ParquetAccessPlan, ParquetFileMetrics, ParquetRowSelection, RowGroupAccess};
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder, FileSource, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
@@ -23,6 +23,7 @@ use datafusion::common::tree_node::TreeNode;
 use datafusion::functions::core::getfield::GetFieldFunc;
 use datafusion::physical_expr::expressions::{CastExpr, Column, IsNotNullExpr, IsNullExpr};
 use datafusion::physical_expr::utils::collect_columns;
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_expr::{split_conjunction, PhysicalExpr, ScalarFunctionExpr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -46,7 +47,7 @@ use std::ops::Range;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use datafusion::parquet::arrow::parquet_to_arrow_schema;
-use datafusion::physical_expr_adapter::{DefaultPhysicalExprAdapterFactory, PhysicalExprAdapterFactory};
+use datafusion::physical_expr_adapter::{DefaultPhysicalExprAdapterFactory, PhysicalExprAdapter, PhysicalExprAdapterFactory};
 
 #[derive(Debug)]
 pub struct Parquet;
@@ -289,7 +290,56 @@ async fn words_in_file(scan: &DataSourceExec, ctx: &Arc<TaskContext>, file: &Par
     if !same_type(file_schema.field_with_name(&name).ok()?.data_type(), table.field_with_name(column).ok()?.data_type()) {
         return None;
     }
-    word_lists(&meta, &name, file.object_meta.size)
+    let listed = word_lists(&meta, &name, file.object_meta.size)?;
+    Some(Listed { left: left(files, parquet, &meta, file_schema, file), ..listed })
+}
+
+/// The rows of `file` that `files`, a scan by `parquet`, reads: those of the byte ranges of it that it lists, in the pages that the scan's filter
+/// may keep, as their bounds say, and in the selection it has.
+fn left(files: &FileScanConfig, parquet: &ParquetSource, meta: &ParquetMetaData, schema: Schema, file: &PartitionedFile) -> Vec<Range<usize>> {
+    let (table, schema) = (parquet.table_schema().table_schema(), Arc::new(schema));
+    let same = files.file_groups.iter().flat_map(|g| g.iter()).filter(|f| f.object_meta.location == file.object_meta.location);
+    let ranges: Vec<(u64, u64)> = same.map(|f| f.range.as_ref().map_or((0, u64::MAX), |r| (r.start.max(0) as u64, r.end.max(0) as u64))).collect();
+    let mut access = ParquetAccessPlan::new_none(meta.num_row_groups());
+    groups_within(meta, &ranges).into_iter().for_each(|g| access.scan(g));
+    // (a condition alone is the one that asks for words: its pages' bounds say nothing)
+    let filter = parquet.filter().filter(|f| split_conjunction(f).len() > 1).and_then(|f| adapter(files, table, &schema)?.rewrite(f).ok());
+    if let Some(filter) = filter {
+        let counted = ParquetFileMetrics::new(0, "", &ExecutionPlanMetricsSet::new()); // (its own: the scan's count what it prunes itself)
+        access = PagePruningAccessPlanFilter::new(&filter, schema.clone()).prune_plan_with_page_index(access, &schema, meta.file_metadata().schema_descr(), meta, &counted);
+    }
+    let (mut out, mut base) = (vec![], 0);
+    for (group, access) in meta.row_groups().iter().zip(access.inner()) {
+        let rows = group.num_rows().max(0) as usize;
+        match access {
+            RowGroupAccess::Skip => {}
+            RowGroupAccess::Scan => out.push(base..base + rows),
+            RowGroupAccess::Selection(s) => out.extend(chosen_rows(s, base)),
+        }
+        base += rows;
+    }
+    match file.extension::<ParquetRowSelection>() {
+        Some(s) => super::both(&out, &chosen_rows(s.selection(), 0)),
+        None => out,
+    }
+}
+
+/// The rows a selection takes, the first of its own being row `base`.
+fn chosen_rows(s: &RowSelection, mut base: usize) -> Vec<Range<usize>> {
+    let mut out = vec![];
+    for r in s.iter() {
+        if !r.skip {
+            out.push(base..base + r.row_count);
+        }
+        base += r.row_count;
+    }
+    out
+}
+
+/// How the scan `files` reads a file of columns `file` as its table's (`table`).
+fn adapter(files: &FileScanConfig, table: &SchemaRef, file: &SchemaRef) -> Option<Arc<dyn PhysicalExprAdapter>> {
+    let default: Arc<dyn PhysicalExprAdapterFactory> = Arc::new(DefaultPhysicalExprAdapterFactory);
+    files.expr_adapter_factory.clone().unwrap_or(default).create(table.clone(), file.clone()).ok()
 }
 
 /// The name of the file's column that the table's column `column` is, as the scan's adapter reads it (a lake's files name a renamed
@@ -297,9 +347,7 @@ async fn words_in_file(scan: &DataSourceExec, ctx: &Arc<TaskContext>, file: &Par
 /// `same_type` says whether the values do.)
 fn file_column(files: &FileScanConfig, table: &SchemaRef, file: &Schema, column: &str) -> Option<String> {
     let index = table.index_of(column).ok()?;
-    let default: Arc<dyn PhysicalExprAdapterFactory> = Arc::new(DefaultPhysicalExprAdapterFactory);
-    let adapter = files.expr_adapter_factory.clone().unwrap_or(default);
-    let found = adapter.create(table.clone(), Arc::new(file.clone())).ok()?.rewrite(Arc::new(Column::new(column, index))).ok()?;
+    let found = adapter(files, table, &Arc::new(file.clone()))?.rewrite(Arc::new(Column::new(column, index))).ok()?;
     let read = found.downcast_ref::<CastExpr>().map_or(&found, |c| c.expr());
     Some(read.downcast_ref::<Column>()?.name().to_string())
 }
@@ -864,12 +912,8 @@ fn put(w: &mut SerializedFileWriter<Vec<u8>>, bytes: &[u8]) -> Result<(u64, u64)
 
 impl TableWriter for Writer {
     fn write(&mut self, b: &RecordBatch) -> Result<()> {
-        if let Some(f) = &mut self.w {
-            for x in &mut self.words {
-                x.add(std::slice::from_ref(b))?;
-            }
-            f.write(std::slice::from_ref(b), 1)?;
-            return self.put_lists();
+        if self.w.is_some() {
+            return self.write_apart(std::slice::from_ref(b), 1);
         }
         // (the lists of the rows that wait are the file's too)
         for x in &mut self.words {
@@ -948,7 +992,8 @@ pub fn word_lists(md: &ParquetMetaData, column: &str, bytes: u64) -> Option<List
         }
         Some(out)
     };
-    Some(Listed { rows: md.file_metadata().num_rows().max(0) as usize, segments: ranges(&placed.segments)?, common: ranges(&placed.common).filter(|c| c.windows(2).all(|c| c[0].end == c[1].start))? })
+    let rows = md.file_metadata().num_rows().max(0) as usize;
+    Some(Listed { rows, left: vec![0..rows], segments: ranges(&placed.segments)?, common: ranges(&placed.common).filter(|c| c.windows(2).all(|c| c[0].end == c[1].start))? })
 }
 
 /// A footer's statistics (`manifest::from_footer`, `manifest::sizes`, `manifest::split_offsets`).
@@ -1862,7 +1907,7 @@ mod tests {
             Ok(word_lists(&md, "s", bytes.len() as u64))
         };
         let good = r#"{"v":1,"columns":{"s":{"segments":[[4,10]],"common":[[14,3]]}}}"#;
-        assert_eq!(check(Some(good))?, Some(Listed { rows: 100, segments: vec![4..14], common: vec![14..17] }), "a good key reads");
+        assert_eq!(check(Some(good))?, Some(Listed { rows: 100, segments: vec![4..14], common: vec![14..17], left: vec![0..100] }), "a good key reads");
         assert_eq!(check(None)?, None, "no key");
         for key in [
             "not json",
