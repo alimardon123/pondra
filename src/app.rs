@@ -573,7 +573,7 @@ impl App {
                     Some(f) => Box::pin(f.plan(&ctx)).await,
                     None => None,
                 };
-                let (state, logical) = match kept {
+                let (mut state, logical) = match kept {
                     Some(kept) => kept,
                     None => {
                         let df = crate::engine::sql_from(&ctx, query, parse.get(), params).await?; // (from its parse, handed down or made for what it names)
@@ -587,6 +587,7 @@ impl App {
                         (state, logical)
                     }
                 };
+                crate::slices::keep_order(&mut state, &logical); // (a sent table's query, planned over one partition and run over slices: `slices.rs`)
                 crate::query::mark("optimized plan");
                 let plan = state.query_planner().create_physical_plan(&logical, &state).await?;
                 crate::query::mark("physical plan");

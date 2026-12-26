@@ -127,7 +127,7 @@ fn shared(files: &FileScanConfig, config: &ConfigOptions) -> Option<Vec<FileGrou
     // (each row group's rows and bytes; a file whose entry doesn't list them, or that is read in part, is one piece)
     let mut pieces = vec![];
     for f in all() {
-        match f.extension::<crate::scan::RangesOfRows>().map(|r| r.0.as_slice()) {
+        match f.extension::<crate::scan::RangesOfRows>().map(|r| r.starts.as_slice()) {
             Some(starts) if starts.len() > 1 && f.range.is_none() => {
                 let ends = starts[1..].iter().copied().chain([f.object_meta.size]);
                 pieces.extend(starts.iter().zip(ends).map(|(from, to)| f.clone().with_range(*from as i64, to as i64)).map(|piece| (piece, rows_of(f) / starts.len())));
@@ -279,7 +279,7 @@ mod tests {
         use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
         let starts: Vec<u64> = (0..groups).map(|g| 4 + g * (30 << 10)).collect();
         let stats = datafusion::common::Statistics { num_rows: datafusion::common::stats::Precision::Exact(rows), ..datafusion::common::Statistics::new_unknown(&schema()) };
-        let file = PartitionedFile::new("a.parquet", bytes).with_statistics(Arc::new(stats)).with_extension(crate::scan::RangesOfRows(starts.clone()));
+        let file = PartitionedFile::new("a.parquet", bytes).with_statistics(Arc::new(stats)).with_extension(crate::scan::RangesOfRows { starts: starts.clone(), words: vec![] });
         let mut config = scan(vec![vec![file]]);
         change(&mut config);
         let mut options = ConfigOptions::default();
@@ -336,7 +336,7 @@ mod tests {
             key: path.to_str().unwrap().trim_start_matches('/').to_string(), size: bytes.len() as u64, rows: ROWS as u64, partition: vec![],
             deleted: Some(Arc::new((0..ROWS as u64).step_by(3).collect())), range: None, only: None, bytes: None,
             stats: Arc::new(Statistics { num_rows: Precision::Inexact(ROWS as usize), ..Statistics::new_unknown(&of(0).schema()) }),
-            modified: None, format: &crate::file_formats::parquet::PARQUET, groups: crate::manifest::split_offsets(&footer),
+            modified: None, format: &crate::file_formats::parquet::PARQUET, groups: crate::manifest::split_offsets(&footer), words: vec![],
         };
         assert_eq!(file.groups.len(), 8);
         let table = Arc::new(crate::scan::Files { store: ObjectStoreUrl::local_filesystem(), file_schema: of(0).schema(), partition: vec![], files: vec![file], adapter: None, row: Some(crate::file_formats::place("place")) });

@@ -35,6 +35,7 @@ m. "a Node program that ends without close() closes its node (the cleanup hook):
 n. "Bun: connect() answers SQL" (Bun, when it is installed)
 o. "the library defines its ABI, and needs only glibc and libgcc by version: nothing of a host binds to it" (Linux, nm)
 p. "a node in a library prints nothing while all goes well, every statement slow (slow_ms=1)" (Linux and macOS)
+q. "rows over a table in the caller's memory (pyarrow, pandas and numpy): the same both ways, in process and over HTTP, and the values the table's; its memory freed after each statement; a change of the array changes no row; a closed connection refused"
 r. "a public bucket is read with no keys here, any other refuses at once, and keys set later are used; a lake whose bucket refuses the
    keys refuses connect() at once" (a bucket's stand-in on this machine)
 
@@ -455,6 +456,142 @@ def child_fork():
     return {"child": os.waitstatus_to_exitcode(status), "parent": parent}
 
 
+def child_rows():
+    """Rows over the caller's memory, as the node reads them where they lie: the same both ways (in process and over HTTP), the table's
+    values, nothing of the caller's memory kept after a statement, no stored row changed by a change of the array, a closed connection refused."""
+    import datetime, decimal, gc, weakref
+    import numpy as np
+    import pandas
+    import pyarrow as pa
+    import pondra
+    from pondra import inprocess
+
+    class Owner: pass  # (a class, so that it can have a weakref: it holds the array, and the table's buffer holds it)
+
+    def borrowed(n):  # a table of n int64 over a numpy array's memory: the buffer's base is the owner
+        owner = Owner()
+        owner.a = np.arange(1, n + 1, dtype=np.int64)
+        buf = pa.foreign_buffer(owner.a.ctypes.data, owner.a.nbytes, base=owner)
+        return owner, pa.table({"x": pa.Array.from_buffers(pa.int64(), n, [None, buf])})
+
+    def gone(ref):  # the seconds until the owner is freed (gc, polled for 5 s), or None
+        return wait_until(lambda: gc.collect() >= 0 and ref() is None, 5)
+
+    def rows(t):  # (in their order: a table sent with its statement gives its rows in the order it has them)
+        return list(map(repr, t.to_pylist()))
+
+    base = pa.table({  # (a column of each type; the three rows are repeated for the long table)
+        "i8": pa.array([-128, 0, 127], pa.int8()), "u8": pa.array([0, 1, 255], pa.uint8()), "i16": pa.array([-32768, 0, 32767], pa.int16()), "u16": pa.array([0, 1, 65535], pa.uint16()),
+        "i32": pa.array([-2**31, 0, 2**31 - 1], pa.int32()), "u32": pa.array([0, 1, 2**32 - 1], pa.uint32()), "i64": pa.array([-2**63, 0, 2**63 - 1], pa.int64()),
+        "u64": pa.array([0, 1, 2**64 - 1], pa.uint64()), "f32": pa.array([1.5, float("nan"), None], pa.float32()), "f64": pa.array([0.25, float("nan"), None]),
+        "flag": pa.array([True, None, False]), "text": pa.array(["a", None, "é漢"]), "large": pa.array(["a", None, "é漢"], pa.large_string()),
+        "bin": pa.array([b"\x00\x01", None, b"\xff"]), "day": pa.array([datetime.date(2020, 1, 1), None, datetime.date(1999, 12, 31)], pa.date32()),
+        "us": pa.array([1_600_000_000_123_456, None, 0], pa.timestamp("us")), "ns": pa.array([1_600_000_000_123_456_789, None, 0], pa.timestamp("ns")),
+        "zoned": pa.array([1_600_000_000_123_456, None, 0], pa.timestamp("us", tz="Europe/Paris")),
+        "clock": pa.array([datetime.time(1, 2, 3), None, datetime.time(23, 59, 59, 999999)], pa.time64("us")),
+        "money": pa.array([decimal.Decimal("1.2345"), None, decimal.Decimal("-9999999999999999.9999")], pa.decimal128(20, 4)),
+        "list": pa.array([[1, 2], None, []], pa.list_(pa.int64())), "dict": pa.array(["p", None, "q"]).dictionary_encode(),
+        "struct": pa.array([{"a": 1, "b": "x"}, None, {"a": None, "b": None}], pa.struct([("a", pa.int32()), ("b", pa.string())])),
+        **({"view": pa.array(["x", None, "ü"], pa.string_view())} if hasattr(pa, "string_view") else {}),
+    })
+
+    def variants(n):  # the table of n rows, each by name, as it is passed (take has no kernel for string_view: it goes by string)
+        idx = pa.array(np.arange(n) % 3)
+        big = pa.table({c: base[c].cast(pa.string()).take(idx).cast(pa.string_view()) if base[c].type == pa.string_view() else base[c].take(idx) for c in base.column_names})
+        labels = [("p", "q", None)[i % 3] for i in range(n)]
+        return {"wide": big, "empty": base.schema.empty_table(), "slice": big.slice(1, n - 2),
+                "chunks": pa.concat_tables([big.slice(k * n // 20, max(1, n // 20)) for k in range(20)]), "batch": big.combine_chunks().to_batches()[0],
+                "frame": pandas.DataFrame({"cat": pandas.Categorical(labels), "text": pandas.Series(labels, dtype="string")})}
+
+    con = pondra.connect()
+    http = pondra.connect(con.url, con.owner)  # (the reference: the same node over HTTP)
+    differ = []
+    for n in (3, 20000):  # (an answer under 1 MB is an Arrow stream's bytes in process too)
+        for name, t0 in variants(n).items():
+            inside, outside = (db.sql("SELECT * FROM t0", t0=t0).to_arrow() for db in (con, http))
+            source = pa.Table.from_batches([t0]) if name == "batch" else pa.Table.from_pandas(t0) if name == "frame" else t0
+            if not (inside.schema.equals(outside.schema) and rows(inside) == rows(outside) == rows(source)):
+                differ.append(f"{name} of {n} rows")
+    x, shuffled = np.arange(300_000), []  # (the statements whose rows came in another order than the table's)
+    for batches in (1, 7):
+        t0 = pa.Table.from_batches([pa.record_batch({"x": part}) for part in np.array_split(x, batches)])
+        for sql, right in (("SELECT x * 2 AS y FROM t0", x * 2), ("SELECT x AS y FROM t0 WHERE x % 3 <> 0", x[x % 3 != 0]),
+                           ("SELECT x + 1 AS y FROM t0 WHERE x >= 270000 LIMIT 9000 OFFSET 10", x[270_010:279_010] + 1)):
+            shuffled += [f"{sql} of {batches}" for db in (con, http) if not np.array_equal(db.sql(sql, t0=t0).to_arrow()["y"].to_numpy(), right)]
+    SIMPLE = [("count and sum", "SELECT count(*) AS n, sum(x) AS s FROM t0"), ("SELECT *", "SELECT * FROM t0"),
+              ("CREATE TABLE AS", "CREATE TABLE k{} AS SELECT * FROM t0"), ("INSERT", "INSERT INTO ins SELECT * FROM t0"),
+              ("CREATE TEMP TABLE AS", "CREATE TEMP TABLE tt{} AS SELECT * FROM t0"), ("a failing statement", "SELECT nope FROM t0")]
+    con.sql("CREATE TABLE ins (x BIGINT)")
+    cases, sums, kept = [], [], []  # (n, statement, error, seconds until freed); (label, n, rows, total); the answers, held too
+    for n in (5, 300000):
+        for idx, (name, sql) in enumerate(SIMPLE):
+            owner, t0 = borrowed(n)
+            ref, out, error = weakref.ref(owner), None, None
+            try:
+                out = con.sql(sql.format(f"{idx}_{n}"), t0=t0)
+                out = out.to_arrow() if hasattr(out, "to_arrow") else out
+            except RuntimeError as e:
+                out, error = None, str(e)  # (a Frame that failed is dropped too)
+            if error is None and name == "count and sum":
+                sums.append((f"{n} rows, {name}", n, out["n"][0].as_py(), out["s"][0].as_py()))
+            elif error is None and name == "SELECT *":
+                sums.append((f"{n} rows, {name}", n, out.num_rows, sum(out.column("x").to_pylist())))
+            kept.append(out)
+            del owner, t0, out
+            cases.append((n, name, error, gone(ref)))
+        for name, first in (("INSERT in a transaction, before COMMIT", "INSERT INTO ins SELECT * FROM t0"),
+                            ("a cursor, before FETCH", f"DECLARE cu_{n} CURSOR FOR SELECT * FROM t0")):
+            owner, t0 = borrowed(n)
+            ref = weakref.ref(owner)
+            con.sql("BEGIN")
+            con.sql(first, t0=t0)
+            del owner, t0
+            cases.append((n, name, None, gone(ref)))
+            if name.startswith("a cursor"):
+                fetched = con.sql(f"FETCH ALL FROM cu_{n}").to_arrow()
+                sums.append((f"{n} rows, cursor", n, fetched.num_rows, sum(fetched.column("x").to_pylist())))
+            con.sql("COMMIT")
+    class Half(Exception): pass
+
+    def half(body):  # (a reader that stops after one piece, as Ctrl-C does)
+        body._next(inprocess._batch)
+        raise Half
+
+    owner, t0 = borrowed(1_000_000)
+    ref, whole, inprocess._Body.table = weakref.ref(owner), inprocess._Body.table, half
+    try:
+        con.sql("SELECT * FROM t0", t0=t0).to_arrow()
+    except Half:
+        pass
+    inprocess._Body.table = whole
+    del owner, t0
+    cases.append((1_000_000, "SELECT *, let go after a piece", None, gone(ref)))
+    changed = []  # (n, [SELECT *, cursor, CTAS and temporary table read back after a[:] = -1: their sums])
+    for n in (5, 300000):
+        owner, t0 = borrowed(n)
+        con.sql(f"CREATE TABLE c_{n} AS SELECT * FROM t0", t0=t0)
+        con.sql(f"CREATE TEMP TABLE tt_{n} AS SELECT * FROM t0", t0=t0)
+        selected = con.sql("SELECT * FROM t0", t0=t0).to_arrow()
+        con.sql("BEGIN")
+        con.sql(f"DECLARE cu_{n} CURSOR FOR SELECT * FROM t0", t0=t0)
+        owner.a[:] = -1
+        fetched = con.sql(f"FETCH ALL FROM cu_{n}").to_arrow()
+        con.sql("COMMIT")
+        stored = [con.sql(f"SELECT sum(x) AS s FROM {name}_{n}").rows()[0]["s"] for name in ("c", "tt")]
+        changed.append((n, [sum(selected.column("x").to_pylist()), sum(fetched.column("x").to_pylist()), *stored]))
+        del owner, t0, selected, fetched
+    owner, t0 = borrowed(5)
+    ref = weakref.ref(owner)
+    con.close()
+    try:
+        con.sql("SELECT * FROM t0", t0=t0).to_arrow()
+        closed = None
+    except Exception as e:
+        closed = [type(e).__name__, isinstance(e, RuntimeError), str(e)]
+    del owner, t0
+    return {"differ": differ, "shuffled": shuffled, "cases": cases, "sums": sums, "changed": changed, "closed": [closed, gone(ref)]}
+
+
 def child_tls():
     """What the library asks of the loader (ELF64, little-endian). DF_STATIC_TLS puts its thread-locals in
     the block glibc keeps for the program's own, which has room for a kilobyte or two: a dlopen then fails
@@ -553,7 +690,7 @@ def child_bench_pandas_duckdb():
 CHILDREN = {
     "sql": child_sql, "reopen": child_reopen, "second": child_second, "misspelt": child_misspelt, "buckets": child_buckets,
     "changed": child_changed, "cycles": child_cycles, "fork": child_fork, "calls": child_calls,
-    "tls": child_tls, "quiet": child_quiet,
+    "tls": child_tls, "quiet": child_quiet, "rows": child_rows,
     "bench_open": child_bench_open, "bench_local": child_bench_local, "bench_duckdb": child_bench_duckdb,
     "bench_pandas_open": child_bench_pandas_open, "bench_pandas_local": child_bench_pandas_local,
     "bench_pandas_duckdb": child_bench_pandas_duckdb,
@@ -677,6 +814,19 @@ def judge_calls(f):
         f"…and its work on the node (no query running {'after ' + format(f['stopped'], '.1f') + ' s' if f['stopped'] is not None else 'never'}); the node answers after: {f['after']}"
 
 
+def judge_rows(f):
+    right = lambda n: n * (n + 1) // 2
+    yield not f["differ"], f"every type's rows, a slice, 20 batches, no rows, a RecordBatch and a pandas DataFrame, small and large: the table's own, and types and names, as over HTTP; differ: {f['differ'] or 'none'}"
+    yield not f["shuffled"], f"a sum, a filter and a LIMIT over a table of one batch and of seven, in process and over HTTP: in the table's order; not: {f['shuffled'] or 'none'}"
+    kept = [f"{name} of {n} rows ({error or 'answered'})" for n, name, error, freed in f["cases"] if freed is None or ("nope" in (error or "")) != (name == "a failing statement")]
+    yield not kept, f"nothing of the caller's memory kept after {len(f['cases'])} statements; kept, or answered wrongly: {kept or 'none'}"
+    wrong = [label for label, n, rows, total in f["sums"] if (rows, total) != (n, right(n))]
+    yield not wrong, f"the rows of {len(f['sums'])} of them right; wrong: {wrong or 'none'}"
+    yield all(s == right(n) for n, got in f["changed"] for s in got), f"the caller's array changed after: its answer, cursor, table and temporary table as they were ({f['changed']})"
+    closed, freed = f["closed"]
+    yield closed is not None and closed[1] and freed is not None, f"after close(): refused, its memory let go ({closed})"
+
+
 def judge_js_calls(f):
     yield f["live"] == [2, 3], f"JavaScript, with fetch refused: a live query and again after an INSERT: {f['live']} ([2, 3])"
     yield f["watched"] == 4, f"a watch: the row committed after it started: {f['watched']} (4)"
@@ -773,6 +923,7 @@ DIRECT = {"symbols": library_symbols}  # (checks read in this process, with no c
 CHECKS = [  # (child, label, judge)
     ("sql", "pondra.connect() with no path: SQL, a frame, pandas in and out, a file here, a live query; its lake in memory, nothing on disk", judge_sql),
     ("calls", "every call through the library, none over the port: a live query, a watch, a big answer; Ctrl-C stops a long query and its work", judge_calls),
+    ("rows", "rows over a table in the caller's memory: the same both ways, the values the table's; its memory freed after each statement; a change of the array changes no row; a closed connection refused", judge_rows),
     ("reopen", "a lake opened, written, closed and opened again in this process: its rows, and a materialized view kept on the change after the open", judge_reopen),
     ("second", "connect() while a node is open here: the same lake another connection, another lake (or memory) a node beside; local() and open() warn", judge_second),
     ("misspelt", "a misspelt setting is refused naming the nearest; settings= SETs the session's, one SET refuses refused", judge_misspelt),
@@ -795,7 +946,8 @@ NO_NODE, NO_BUN = RUNTIMES["node"] is None, RUNTIMES["bun"] is None
 SKIP_IF = {"cycles": (not LINUX, "needs Linux's /proc"), "quiet": (os.name == "nt", "reads the process's standard error by its descriptor"), "fork": (not FORK, "needs fork (Linux or macOS)"), "tls": (not LINUX, "glibc's loader"),
            "js_sql": (NO_NODE, "needs node"), "js_calls": (NO_NODE, "needs node"), "js_reopen": (NO_NODE, "needs node"), "js_exit": (NO_NODE, "needs node"), "js_end": (NO_NODE, "needs node"),
            "js_cycles": (NO_NODE or not LINUX, "needs node and Linux's /proc"), "js_bun": (NO_BUN, "needs Bun (bun.sh, or ~/.bun/bin/bun)"),
-           "symbols": (not LINUX or shutil.which("nm") is None, "needs Linux and nm")}
+           "symbols": (not LINUX or shutil.which("nm") is None, "needs Linux and nm"),
+           "rows": (not (has("pyarrow") and has("pandas") and has("numpy")), "needs pyarrow, pandas and numpy")}
 BENCH = [  # (child, what it is, the modules it needs)
     ("bench_open", "pondra.connect()", []),
     ("bench_local", "a node beside (local())", []),
