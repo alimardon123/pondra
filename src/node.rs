@@ -8071,11 +8071,11 @@ mod tests {
             let e = in_session(&app, "txn-1", "COMMIT").await.expect_err("a row came");
             assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
             // (a change of a row it gave the value waits for its end, as Postgres's does for the ALTER: ADR-173)
-            for (other, left) in [("UPDATE t SET c = 70 WHERE id = 2", "2"), ("DELETE FROM t WHERE id = 3", "1")] {
+            for (other, before, left) in [("UPDATE t SET c = 70 WHERE id = 2", "1", "2"), ("DELETE FROM t WHERE id = 3", "2", "1")] {
                 steps(&["BEGIN", "ALTER TABLE t ADD COLUMN e INT NOT NULL DEFAULT 9"]).await;
                 let ends = async {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    assert_eq!(run("SELECT count(*) FROM t WHERE c = 70 OR id = 3").await, "1", "{other}: it waits");
+                    assert_eq!(run("SELECT count(*) FROM t WHERE c = 70 OR id = 3").await, before, "{other}: it waits");
                     in_session(&app, "txn-1", "ROLLBACK").await.unwrap();
                 };
                 tokio::join!(run(other), ends);
