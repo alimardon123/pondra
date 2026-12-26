@@ -20,7 +20,7 @@ round is complete.
 ## Where Pondra stands
 
 0.90 is the release this page speaks of: rounds 17 to 36 and the redesign (the one before is 0.33.0; 0.34.0 and 0.80.0 were
-never published). It goes out as 0.90.2: 0.90.0 and 0.90.1 were built and not published, and what is dated 12-24 was measured on 0.90.0.
+never published). It goes out as 0.90.3: 0.90.0 to 0.90.2 were built and not published, and what is dated 12-24 was measured on 0.90.0.
 One binary is a streaming store, a lakehouse and a SQL engine: exactly-once ingest from eight doors,
 Parquet in your bucket, SQL spread over any number of nodes, flows of views, windows and as-of
 joins, other engines reading and writing its tables, users and grants, TLS, transactions, a
