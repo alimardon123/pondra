@@ -15236,6 +15236,52 @@ mod tests {
         .await
     }
 
+    /// A key lookup answers in every format what its plan answers, byte for byte: each type's column, one that is never null, a row of
+    /// nulls, a few columns under other names, no row and a few keys, from the log and from the lake's files.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_lookup_answers_in_every_format_as_its_plan_does() {
+        use futures::TryStreamExt;
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let write = |sql: &'static str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            write("CREATE TABLE every (id BIGINT PRIMARY KEY, must VARCHAR NOT NULL, flag BOOLEAN, small SMALLINT, r REAL, d DOUBLE, n DECIMAL(12, 3), t TEXT, day DATE, at TIMESTAMP, \
+                   zoned TIMESTAMPTZ, clock TIME, u UUID, b BYTEA, i INTERVAL, a INET, j JSON, jb JSONB, l BIGINT[], s STRUCT(x INT, y VARCHAR))").await.unwrap();
+            write("INSERT INTO every VALUES (1, 'é, \"q\"', true, 7, 1.5, 0.1, 12.345, 'text', '2024-02-29', '2024-02-29 01:02:03.5', '2024-02-29 01:02:03+02', '04:05:06', \
+                   'c0ffee00-0000-4000-8000-000000000001', '\\x01ff', '1 day 2 hours', '10.0.0.1', '{\"b\": 1, \"a\": 2}', '{\"b\": 1, \"a\": 2}', [1, NULL, 3], {'x': 1, 'y': 'z'})").await.unwrap();
+            write("INSERT INTO every (id, must) VALUES (2, '')").await.unwrap();
+            let asked = |sql: String, format: &'static str, rows: Option<usize>| {
+                let (app, node) = (&app, node.clone());
+                async move {
+                    let req = crate::routines::Request { sql: sql.clone(), ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let answer = crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some(format), rows }).await.unwrap_or_else(|e| panic!("{format}: {sql}: {e:#}"));
+                    let parts: Vec<bytes::Bytes> = answer.expect("an answer whole").encoded().try_collect().await.unwrap();
+                    parts.concat()
+                }
+            };
+            for stage in ["in the log", "in files"] {
+                for sql in ["SELECT * FROM every WHERE id = 1", "SELECT * FROM every WHERE id = 2", "SELECT j, must AS m, id, n AS \"N\" FROM every WHERE id = 1", "SELECT * FROM every WHERE id = 3",
+                            "SELECT id, t, u FROM every WHERE id IN (1, 2)"] {
+                    let scope = &node.scope;
+                    assert!(crate::statement::lookup(&app.lake, sql, &Default::default(), scope).await.unwrap().is_some(), "{sql}: a lookup");
+                    for (format, rows) in [("json", None), ("arrow", None), ("typed", None), ("typed", Some(50)), ("csv", None), ("tsv", None), ("ndjson", None), ("table", None), ("agent", None), ("parquet", None)] {
+                        let (got, want) = (asked(sql.into(), format, rows).await, asked(format!("{sql} AND true"), format, rows).await);
+                        if format == "arrow" {
+                            let schema = |b: &[u8]| datafusion::arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(b.to_vec()), None).unwrap().schema();
+                            assert_eq!(schema(&got), schema(&want), "{stage}: {sql}: the columns");
+                        }
+                        assert!(got == want, "{stage}: {format}: {sql}:\n{}\nplanned:\n{}", String::from_utf8_lossy(&got), String::from_utf8_lossy(&want));
+                    }
+                }
+                crate::write::on_node(&app, crate::write::parse("CHECKPOINT").unwrap(), None, &node).await.unwrap();
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// In a transaction a key lookup sent with its key as a parameter is read by its text as it was sent, not by one text a value: its
     /// answer is the transaction's own version of the row, else its snapshot's, also where the row changed since (planned, the value
     /// written in). A statement that lacks a value fails the transaction, as any does.
