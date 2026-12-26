@@ -228,13 +228,20 @@ impl<'a> Around<'a> {
 
 /// A plan's table as the lake names it, when it is in the session's own catalog (this lake). One read as it was (`t AT (…)`)
 /// is that table, whose columns' tags are today's. Files read as a table (`ext:…`) are none of the lake's: they hold no tag to
-/// follow, and a table loaded from a new file each hour would list every one of them.
+/// follow, and a table loaded from a new file each hour would list every one of them. Nor is one of the session's own (12-11 audit L8).
 fn local(r: &TableReference, catalog: &CatalogOptions) -> Option<String> {
     if let Some(then) = past(r) {
-        return if then.query.is_some() { None } else { local(&TableReference::from(then.table.as_str()), catalog) };
+        // (one of the session's own is never read as it was)
+        return if then.query.is_some() { None } else { lakes(&TableReference::from(then.table.as_str()), catalog) };
     }
+    if crate::temp::meant(r).is_some() { None } else { lakes(r, catalog) }
+}
+
+/// `r` as the lake names it, whatever the session has.
+fn lakes(r: &TableReference, catalog: &CatalogOptions) -> Option<String> {
     let r = r.clone().resolve(&catalog.default_catalog, &catalog.default_schema);
-    (r.catalog.as_ref() == catalog.default_catalog.as_str() && !crate::ext_names::is(&r.table)).then(|| crate::text::join(&r.schema, &r.table))
+    let schema = if *r.schema == *crate::text::TEMP_FIRST { crate::text::PUBLIC } else { &r.schema }; // (beside one of those: `temp::first`)
+    (r.catalog.as_ref() == catalog.default_catalog.as_str() && !crate::ext_names::is(&r.table)).then(|| crate::text::join(schema, &r.table))
 }
 
 /// What a plan's table says of the past read it stands for, when it is one.
@@ -248,13 +255,8 @@ fn past(r: &TableReference) -> Option<crate::past_names::Spec> {
 /// lake's (`inherited`).
 pub(crate) async fn of_query(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Vec<(String, Sources)>> {
     let (ctx, df) = crate::ddl::plan_of(lake, sql, scope).await?;
-    let catalog = ctx.state().config().options().catalog.clone();
     let names = df.schema().fields().iter().map(|f| f.name().clone());
-    // (the session's temporary tables are planned over the lake's of their names (`temp::register`), so a column read from
-    // one names a lake table it never read: left out, as a temporary table is none of the lake's. 12-11 audit L8)
-    let temps: Vec<String> = crate::temp::listed().0.into_iter().filter_map(|(n, _)| local(&TableReference::bare(n), &catalog)).collect();
-    let lakes = |s: Sources| s.into_iter().filter(|(o, _)| !temps.contains(o)).collect::<Sources>();
-    Ok(names.zip(origins(&ctx, df.logical_plan()).await.into_iter().map(lakes)).collect())
+    Ok(names.zip(origins(&ctx, df.logical_plan()).await).collect())
 }
 
 /// What a write fills its target's columns from: a query, and the target's columns its own go to, by place (none: the
@@ -569,7 +571,7 @@ pub(crate) async fn inherited(lake: &Lake) -> Result<HashMap<(String, String), B
             // (as a reader of the view plans it: its macros and functions read, by the lake's names whatever this session's path)
             let node = &crate::auth::Principal::node().scope;
             let columns = async { of_query(lake, &crate::routines::expand_stored(lake, &sql, node).await?, node).await };
-            match Box::pin(PLANNING.scope((), columns)).await {
+            match Box::pin(PLANNING.scope((), crate::set::of_node(columns))).await {
                 Ok(columns) => edges.extend(columns.into_iter().map(|(column, sources)| ((name.clone(), column), sources))),
                 Err(e) => eprintln!("column lineage: {name}'s query doesn't plan now, so its columns take no tags: {e:#}"), // (nor can it be read)
             }

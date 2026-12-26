@@ -435,15 +435,16 @@ pub(crate) fn spelled(sql: &str) -> String {
 #[cfg(feature = "lake")]
 pub(crate) fn same(old: &str, new: &str) -> bool { old == new || unnamed(old).is_some_and(|old| unnamed(new) == Some(old)) }
 
-/// `sql`, a query's text, without the names that `named` gives its columns, at whichever door it did. None: no plain query.
+/// `sql`, a query's text, its names read in lower case (`text::folded`), without those that `named` gives its columns, at
+/// whichever door it did. None: no plain query.
 #[cfg(feature = "lake")]
 fn unnamed(sql: &str) -> Option<String> {
-    let mut stmts = crate::parsed::generic(sql).ok()?;
+    let mut stmts = crate::parsed::generic(crate::text::folded(sql).as_deref().unwrap_or(sql)).ok()?;
     let [Statement::Query(q)] = stmts.as_mut_slice() else { return None };
     let bare = |items: &mut Vec<SelectItem>| for item in items {
         if let SelectItem::ExprWithAlias { expr, alias } = item {
             let numbered = |k: &str| k.is_empty() || k.strip_prefix('_').is_some_and(|k| k.bytes().all(|b| b.is_ascii_digit()));
-            let given = |name: String| alias.quote_style == Some('"') && alias.value.strip_prefix(&name).is_some_and(numbered);
+            let given = |name: String| alias.quote_style == Some('"') && alias.value.get(..name.len()).is_some_and(|k| k.eq_ignore_ascii_case(&name)) && numbered(&alias.value[name.len()..]);
             if given(crate::text::print(expr)) || given(crate::pg_names::colname(expr)) {
                 *item = SelectItem::UnnamedExpr(expr.clone());
             }
@@ -655,6 +656,7 @@ mod tests {
         for (a, b) in [(old, here), (here, old), (old, postgres), (here, postgres), (here, here)] {
             assert!(same(a, b), "{a} | {b}");
         }
+        assert!(same("SELECT K, Sum(V) FROM t GROUP BY K", "SELECT k, sum(v) AS \"Sum(V)\" FROM t GROUP BY k"));
         for other in ["SELECT k, sum(v) AS total, 1 + 1, 1 + 1 FROM t GROUP BY k", "SELECT k, sum(v), 1 + 1, 1 + 2 FROM t GROUP BY k", "SELECT k, sum(v), 1 + 1, 1 + 1 FROM t WHERE v > 0 GROUP BY k"] {
             assert!(!same(here, other), "{other}");
         }

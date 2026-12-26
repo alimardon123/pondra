@@ -109,11 +109,11 @@ fn from(s: &Select, said: &Said) -> bool {
 pub(crate) fn of_a_table(sql: &str) -> bool { sql.contains(".*") }
 
 /// Writes each `t.*` that names a table of its select's FROM by a part of its name, or by more than the FROM has, with the name
-/// the FROM has: `orders.*` of `sales.orders`, `public.orders.*` of `orders`. `here`: the database and the schema that a name
-/// without them is in. A name that two tables have is refused, as Postgres refuses it; one that none has is left for the plan to refuse.
-pub(crate) fn in_full(stmt: &mut Statement, here: [&str; 2]) -> Result<()> {
+/// the FROM has: `orders.*` of `sales.orders`, `public.orders.*` of `orders`. `here`: the database that a name without one is in,
+/// and the schema that a table's name alone is (`temp::schema_of`). A name that two tables have is refused, as Postgres refuses it; one that none has is left for the plan to refuse.
+pub(crate) fn in_full(stmt: &mut Statement, here: (&str, &dyn Fn(&str) -> &'static str)) -> Result<()> {
     struct Stars<'a> {
-        here: [&'a str; 2],
+        here: (&'a str, &'a dyn Fn(&str) -> &'static str),
         froms: Vec<Named>,
     }
     impl Stars<'_> {
@@ -122,7 +122,11 @@ pub(crate) fn in_full(stmt: &mut Statement, here: [&str; 2]) -> Result<()> {
             if from.called.contains(&parts) {
                 return ControlFlow::Continue(());
             }
-            let whole = |name: &[String]| [&self.here[..2usize.saturating_sub(name.len().saturating_sub(1))], &name.iter().map(String::as_str).collect::<Vec<_>>()[..]].concat().join("\0");
+            let whole = |name: &[String]| match name {
+                [table] => [self.here.0, (self.here.1)(table), table].join("\0"),
+                [schema, table] => [self.here.0, schema, table].join("\0"),
+                _ => name.join("\0"),
+            };
             let is = |name: &[String]| if name.len() > parts.len() { name.ends_with(&parts) } else { whole(name) == whole(&parts) };
             let mut found = from.tables.iter().filter(|(name, _)| is(name));
             if let Some((_, name)) = found.next() {
@@ -256,11 +260,11 @@ mod tests {
             ("SELECT \"Orders\".* FROM sales.orders", "SELECT \"Orders\".* FROM sales.orders"),
         ] {
             let mut stmt = crate::parsed::once(sql).unwrap().remove(0);
-            super::in_full(&mut stmt, ["lake", "public"]).unwrap();
+            super::in_full(&mut stmt, ("lake", &|_| "public")).unwrap();
             assert_eq!(crate::text::sql(&stmt), want, "{sql}");
         }
         let two = "SELECT orders.* FROM sales.orders JOIN hr.orders ON sales.orders.a = hr.orders.a";
-        let refused = super::in_full(&mut crate::parsed::once(two).unwrap()[0], ["lake", "public"]).unwrap_err();
+        let refused = super::in_full(&mut crate::parsed::once(two).unwrap()[0], ("lake", &|_| "public")).unwrap_err();
         assert_eq!((crate::codes::of(&refused), refused.to_string().as_str()), ("42P09", "table reference \"orders\" is ambiguous"));
     }
 }

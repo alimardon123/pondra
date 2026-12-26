@@ -127,10 +127,10 @@ pub fn parsed(c: &ArrayRef, field: &Field) -> Option<anyhow::Result<ArrayRef>> {
     text.then(|| parse(&datafusion::arrow::compute::cast(c, &DataType::Utf8)?))
 }
 
-/// Each of `fields` of a type whose storage isn't its text (INET), by name and that type's name: what a table made from
-/// a query's columns holds them as (`CREATE TABLE … AS`, a materialized view's table), so it keeps their type.
+/// Each of `fields` of one of these types, by name and that type's name: what a table made from a query's columns holds them as
+/// (`CREATE TABLE … AS`, a materialized view's table), so it keeps their type: a view's `max(doc)` of a jsonb goes on by value.
 pub fn held_in(fields: &datafusion::arrow::datatypes::Fields) -> impl Iterator<Item = (String, String)> + '_ {
-    fields.iter().filter_map(|f| of(f).filter(|t| t.parse.is_some()).map(|t| (f.name().clone(), t.name.to_string())))
+    fields.iter().filter_map(|f| of(f).filter(|t| t.parse.is_some() || f.data_type().is_string()).map(|t| (f.name().clone(), t.name.to_string())))
 }
 
 /// How a column of `field` shows in a text answer (`answer::Shown`), where that isn't as it is: a type's own text where its

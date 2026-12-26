@@ -183,7 +183,7 @@ pub fn of(check: &str, base: &SessionContext) -> Result<Option<Whole>> {
         ControlFlow::Continue(())
     });
     let sql = format!("SELECT true AS {KEY}, (({}) IS NOT FALSE) AS {HOLDS} FROM {SOURCE} GROUP BY {KEY}", crate::text::print(&e));
-    let split = match crate::finish::split(&sql, &[KEY.to_string(), HOLDS.to_string()], &aggregates(base), false) {
+    let split = match crate::finish::split(&sql, &[KEY.to_string(), HOLDS.to_string()], &aggregates(base), false, &|_| None) {
         Ok(Some(s)) => s,
         Ok(None) => bail!("EXPECT ({check}): its aggregates couldn't be split into running totals"),
         Err(e) => return Err(crate::codes::coded("0A000", format!("EXPECT ({check}): {e:#}"))),
