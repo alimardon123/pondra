@@ -4906,6 +4906,7 @@ fn gives(meta: &TableMeta, stmt: &Stmt, columns: &[String]) -> bool {
 /// took away is free (`ByKey::kept`), as a plain INSERT's statement asks, and COMMIT checks them again (`write_changes`). Its
 /// new keys are its locks by now (`write_keys`), so a key another writer committed while it waited is held.
 async fn moved_keys(lake: &Lake, name: &str, stored: &TableMeta, old: &[RecordBatch], new: &[RecordBatch], in_txn: bool) -> Result<()> {
+    crate::change::moved_in_order(name, stored, old, new)?;
     let key: Vec<String> = stored.key.iter().map(|c| stored.name_of(c).to_string()).collect(); // (SQL's names)
     let parts = new.iter().filter(|b| b.num_rows() > 0).map(|b| columns_of(b, &key)).collect::<Result<Vec<RecordBatch>>>()?;
     let Some(schema) = parts.first().map(|b| b.schema()) else { return Ok(()) };

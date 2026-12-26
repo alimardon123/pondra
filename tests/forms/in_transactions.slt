@@ -262,3 +262,48 @@ SELECT id, m, n FROM it_d ORDER BY id
 
 statement ok
 DROP TABLE it_d
+
+# A row moved to another's key, where SEQUENCE BY has that one the newer: the table went on showing the other row twice and
+# the moved one nowhere. Refused, in a transaction and outside one; a move that sets the order too goes through, and an
+# event that comes late moves no row.
+statement ok
+CREATE TABLE it_m (id INT PRIMARY KEY, m TEXT, n INT) SEQUENCE BY n
+
+statement ok
+INSERT INTO it_m VALUES (1, 'a', 5), (2, 'b', 8)
+
+statement error 0A000 set n in the same UPDATE
+UPDATE it_m SET id = id + 1
+
+statement ok
+BEGIN
+
+statement error 0A000 set n in the same UPDATE
+UPDATE it_m SET id = 3 - id
+
+statement ok
+ROLLBACK
+
+query ITI
+SELECT * FROM it_m ORDER BY id
+----
+1 a 5
+2 b 8
+
+statement ok
+UPDATE it_m SET id = id + 1, n = n + 10
+
+statement ok
+UPDATE it_m SET id = 9 WHERE id = 3
+
+statement ok
+INSERT INTO it_m VALUES (2, 'late', 1) ON CONFLICT (id) DO UPDATE SET id = excluded.id, m = excluded.m, n = excluded.n
+
+query ITI
+SELECT * FROM it_m ORDER BY id
+----
+2 a 15
+9 b 18
+
+statement ok
+DROP TABLE it_m
