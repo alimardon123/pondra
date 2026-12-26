@@ -1355,7 +1355,7 @@ async fn shared_body(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Re
     {
         for (t, meta) in &s.whole {
             let meta = Arc::new(sys(meta.clone()));
-            let mut inner = crate::query::named(&ctx, crate::query::table_view_once(lake, &ctx, t, meta.clone(), Some(s.upto), scope).await?, &meta, deleted)?;
+            let mut inner = crate::query::named(crate::query::table_view_once(lake, &ctx, t, meta.clone(), Some(s.upto), scope).await?, &meta, deleted)?;
             if let Some(h) = &meta.history {
                 inner = crate::views::history_view(&ctx, inner, h, sys_cols).await?; // (as `session_for` reads it)
             }
@@ -1411,7 +1411,7 @@ async fn shared_body(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Re
         // (a range's column is a stored name, as the files and the slice's scan know it: `ranges::named`)
         let meta = Arc::new({ let mut entry = (*base).clone(); entry.files = p.files.clone(); entry.tiered = after; entry.purges = purges; entry });
         let pruned = Pruned { lake: lake.arc(), name: p.table.clone(), meta: meta.clone(), facts, manifests: Some(p.manifests.clone()), upto: Some(upto), at: Some(s.upto), share, range: p.range.clone(), own: Default::default(), scope: scope.clone(), deleted: None, splits: (!p.splits.is_empty()).then(|| p.splits.clone()), logged };
-        let table = crate::query::named(&ctx, Arc::new(pruned), &meta, deleted)?;
+        let table = crate::query::named(Arc::new(pruned), &meta, deleted)?;
         ctx.deregister_table(table_ref(&p.table))?;
         ctx.register_table(table_ref(&p.table), table)?;
     }
@@ -1807,7 +1807,7 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
 /// The columns and files a write's members wrote (`write_last`), from their last step's replies (`exchange_step`): every
 /// member's columns alike, as a split INSERT's (`insert`).
 fn written(lake: &Lake, last: Last, table: &str) -> Result<crate::write::Written> {
-    gathered(lake, table, last.iter().map(|(reply, _)| Ok(serde_json::from_str::<crate::write::Written>(answered(reply).1)?)).collect())
+    gathered(lake, table, last.iter().map(|(reply, _)| Ok(crate::from_json::read::<crate::write::Written>(answered(reply).1)?)).collect())
 }
 
 /// What step `step`'s joins make of what the steps below sent them (`skew::adapt`), counted: joins gone broadcast after
@@ -1841,7 +1841,7 @@ fn merged_keys<'a>(job: &Job, f: &crate::join_filters::Join, keys: impl Iterator
     let cap = job.ctx.state().config_options().optimizer.hash_join_inlist_pushdown_max_size;
     let mut merged: Option<crate::join_filters::Keys> = None;
     for k in keys {
-        let Some(sent) = serde_json::from_str::<Option<crate::join_filters::Sent>>(k).ok().flatten() else { return Ok(None) };
+        let Some(sent) = crate::from_json::read::<Option<crate::join_filters::Sent>>(k).ok().flatten() else { return Ok(None) };
         let Some(one) = crate::join_filters::Keys::from_sent(&sent, &types, cap)? else { return Ok(None) };
         match merged.as_mut() {
             Some(m) => m.merge(one)?,
@@ -4205,7 +4205,7 @@ fn named(stmts: &[datafusion::sql::sqlparser::ast::Statement]) -> Vec<String> {
         tables: Vec<String>,
         ctes: std::collections::HashSet<String>,
     }
-    fn name(i: &Ident) -> String { if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() } } // (as SQL resolves it)
+    fn name(i: &Ident) -> String { crate::text::ident(i) } // (as SQL resolves it)
     impl Visitor for Names {
         type Break = ();
         fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {

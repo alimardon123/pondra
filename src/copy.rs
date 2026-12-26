@@ -724,7 +724,7 @@ async fn plan(lake: &Lake, from: &Source, options: &BTreeMap<String, String>, sc
             (None, Source::Query(q)) => {
                 let lit = format!("'{}'", spec.urls[0].replace('\'', "''"));
                 ensure!(q.matches(&lit).count() == 1, crate::codes::coded("0A000", format!("COPY INTO (SELECT …): the file reference {lit} must appear once, as written")));
-                q.replacen(&lit, &format!("'{}'", crate::ext_names::as_url(&url).replace('\'', "''")), 1)
+                q.replacen(&lit, &format!("'{}'", crate::scan::as_url(&url).replace('\'', "''")), 1)
             }
             (None, Source::Path(_)) => unreachable!("a path has its reader"),
         };
@@ -754,7 +754,7 @@ fn reader_query(format: &str, file: &str, reader: &BTreeMap<String, String>, typ
         true => String::new(),
         false => format!(", types => {{{}}}", types.iter().map(|(c, t)| format!("'{}': '{t}'", c.replace('\'', "''"))).collect::<Vec<_>>().join(", ")),
     };
-    format!("SELECT * FROM read_{format}('{}'{args}{types})", crate::ext_names::as_url(file).replace('\'', "''"))
+    format!("SELECT * FROM read_{format}('{}'{args}{types})", crate::scan::as_url(file).replace('\'', "''"))
 }
 
 /// The type a CSV column is read as, when it isn't the one its file's sample gave: the table's, so that each value is read as
@@ -911,7 +911,7 @@ async fn line_of(lake: &Lake, file: &str, dialect: Dialect, columns: Vec<usize>,
     if value.is_empty() {
         return None; // (an empty value is read as null, never refused)
     }
-    let (store, path) = crate::ext::store(lake, &crate::ext_names::as_url(file), scope).await.ok()?;
+    let (store, path) = crate::ext::store(lake, &crate::scan::as_url(file), scope).await.ok()?;
     let mut chunks = object_store_df::ObjectStoreExt::get(&store, &path).await.ok()?.into_stream();
     let mut cells = Cells::new(dialect, columns, value);
     let (mut head, mut checked) = (Vec::new(), false);
@@ -1193,7 +1193,7 @@ fn ld_key(folder: &str, file: &str) -> String {
 fn job_of(load: &Load) -> String { format!("load:{}", serde_json::to_string(load).expect("a load")) }
 
 /// The load a job names, if it is one (`adopt::file` records it).
-pub fn load_of(job: &str) -> Option<Load> { serde_json::from_str(job.strip_prefix("load:")?).ok() }
+pub fn load_of(job: &str) -> Option<Load> { crate::from_json::read(job.strip_prefix("load:")?).ok() }
 
 /// Leader, for the commit that records a file's rows (`adopt::file` puts these into its `Filing`):
 /// the file's record, and the job mark of the version it replaces, which goes with it. A retry of

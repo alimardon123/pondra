@@ -1,16 +1,19 @@
 //! Indexes as objects (round 34). `CREATE INDEX` is kept in the catalog (`ix/{schema.name}`) and
 //! is an object like any other: listed in `pondra.objects`, `pg_indexes` and `pg_class`, shown by
-//! `SHOW CREATE INDEX`, described by `COMMENT ON INDEX`, renamed and dropped. Nothing is built for
-//! one yet, and its notice says so: every file already carries its columns' ranges, which a filter
-//! skips files and row groups by, and `CLUSTER BY` orders a table's rows so those ranges are
-//! narrow, the work a B-tree does elsewhere. So a schema copied from Postgres, an ORM's migrations
-//! or dbt's indexes run as they are. Vector and text indexes (`USING hnsw | ivfflat | bm25`) are
-//! refused by name until ADR-051's phase 2.
+//! `SHOW CREATE INDEX`, described by `COMMENT ON INDEX`, renamed and dropped. An index is also part
+//! of each data file written while it exists (ADR-137): a plain column of text, whole numbers,
+//! decimals or binary gets a Parquet Bloom filter, so `c = …` skips row groups (`built`, read as a
+//! file begins). A column whose ranges already serve (dates, times, floats, booleans), an expression,
+//! JSON and the other methods build nothing, and the notice says so by name. A schema copied from
+//! Postgres, an ORM's migrations or dbt's indexes run as they are. Vector and text indexes
+//! (`USING hnsw | ivfflat | bm25`) are refused by name until ADR-051's phase 2.
 //!
 //! As in Postgres, an index is in its table's schema and shares names with tables, views and
 //! sequences; it names its columns by their stored names (a renamed column is followed, ADR-022)
 //! and goes with its table, or with a column it names (`follow`, from `ddl::apply`).
 use crate::store::{json, table_key, Lake, TableMeta};
+use crate::file_formats::{parquet::blooms_for, Indexed};
+use datafusion::arrow::datatypes::{DataType, Field};
 use crate::write::Stmt;
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::ast;
@@ -29,8 +32,6 @@ pub(crate) async fn unread(lake: &Lake, name: &str, scope: &crate::rights::Scope
     let meta = lake.cat.meta(&table_key(&i.table)).await?;
     Ok(i.names_hidden(meta.as_deref(), |c| !these.contains(c)))
 }
-
-const NOTICE: &str = "nothing is built for it: every file keeps its columns' ranges, which filters skip files and row groups by, and CLUSTER BY orders a table's rows to keep them narrow";
 
 /// An index as the catalog keeps it: its expressions over stored column names, quoted.
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -53,7 +54,35 @@ pub struct Index {
     pub made_by: Option<String>,
 }
 
+/// What an index builds for one of its keys (`Index::builds`): a Bloom filter in each file, that column's word lists, or
+/// nothing, with the reason in a notice.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Builds {
+    Bloom,
+    Words,
+    Nothing(&'static str),
+}
+
 impl Index {
+    /// What it builds for `key`, whose column is `field` (None: the key is an expression, not a column). A table's schema
+    /// marks its JSON (`pg_json_make::is_json_field`), which is text here and built for no way yet. A btree, hash or no
+    /// method gives a Bloom filter where the type allows (`blooms_for`); gin or gist over text with no operator class or
+    /// the trigram one gives word lists (a later piece writes them).
+    pub(crate) fn builds(&self, key: &Key, field: Option<&Field>) -> Builds {
+        let Some(f) = field else { return Builds::Nothing("an expression isn't a column") };
+        if crate::pg_json_make::is_json_field(f) {
+            return Builds::Nothing("JSON isn't built for yet");
+        }
+        let text = matches!(f.data_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
+        match self.using.as_deref().unwrap_or("btree").to_lowercase().as_str() {
+            "none" | "btree" | "hash" | "art" if blooms_for(f.data_type()) => Builds::Bloom,
+            "none" | "btree" | "hash" | "art" => Builds::Nothing("its ranges already skip by it"),
+            "gin" | "gist" if text && trigram(&key.rest) => Builds::Words,
+            "gin" | "gist" => Builds::Nothing("gin or gist builds word lists for a text column with gin_trgm_ops or gist_trgm_ops only"),
+            _ => Builds::Nothing("this USING method isn't built yet"),
+        }
+    }
+
     /// The stored columns it names: its keys' expressions', its predicate's and its include.
     pub(crate) fn columns(&self) -> Vec<String> { self.keys.iter().flat_map(|k| columns(&k.expr)).chain(self.predicate.iter().flat_map(|p| columns(p))).chain(self.include.iter().cloned()).collect() }
 
@@ -120,7 +149,7 @@ pub(crate) fn read(w: &mut crate::words::Words) -> Result<Stmt> {
             w.done()?;
             Ok(Change::Rename { name, to, if_exists })
         })();
-        return Ok(renamed.map_or_else(|_| Stmt::Invalid("ALTER INDEX [IF EXISTS] name RENAME TO new_name (an index has nothing else to change: nothing is built for it)".into()), ddl));
+        return Ok(renamed.map_or_else(|_| Stmt::Invalid("ALTER INDEX [IF EXISTS] name RENAME TO new_name (an index has nothing else to change)".into()), ddl));
     }
     let dropped = (|| -> Result<Change> {
         let if_exists = if_exists(w)?;
@@ -181,7 +210,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             Ok(match made(lake, &meta, c, &BTreeSet::new(), &BTreeSet::new()).await? {
                 Ok((name, index)) => {
                     lake.cat.commit(vec![(key(&name), json(&index))], &[]).await?;
-                    answer_made(&name, &table)
+                    answer_made(&name, &index, &meta)
                 }
                 Err(name) => answer_exists(&name),
             })
@@ -194,7 +223,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             let own = lake.cat.get::<Index>(&key(&name)).await?.is_some_and(|i| i.made_by.is_some() && i.made_by == index.made_by);
             ensure!(own || !taken(lake, &name).await?, "relation \"{name}\" already exists");
             lake.cat.commit(vec![(key(&name), json(&index))], &[]).await?;
-            Ok(answer_made(&name, &index.table))
+            Ok(answer_made(&name, &index, &meta))
         }
         Change::Rename { name, to, if_exists } => {
             let Some((name, index)) = find(lake, &name).await? else {
@@ -304,9 +333,75 @@ pub(crate) async fn made(lake: &Lake, meta: &TableMeta, c: Change, held: &BTreeS
     Ok(Ok((name, Index { object_id: Default::default(), table, keys: kept, using, include, predicate, with, made_by: None })))
 }
 
-/// What a `CREATE INDEX` answers once it is kept, `apply`'s and a transaction's (`txn::index_kept`).
-pub(crate) fn answer_made(name: &str, table: &str) -> Value {
-    j!({"index": name, "on": table, "notice": format!("index {name} on {table} is kept as an object; {NOTICE}")})
+/// What a `CREATE INDEX` answers once it is kept, `apply`'s and a transaction's (`txn::index_kept`): what each file written
+/// from now on carries for it, said per key (`built_said`).
+pub(crate) fn answer_made(name: &str, index: &Index, meta: &TableMeta) -> Value {
+    j!({"index": name, "on": index.table, "notice": format!("index {name} on {} is kept as an object; {}", index.table, built_said(index, meta))})
+}
+
+/// The notice's part on what the index builds, a sentence per key, `;`-joined. A key column that is one of the table's keys
+/// has a filter already (a keyed table's files carry one for each key), and says so.
+fn built_said(i: &Index, meta: &TableMeta) -> String {
+    let schema = meta.typed_schema().ok();
+    let said: Vec<String> = i.keys.iter().map(|key| {
+        let column = plain(&key.expr);
+        let sql = column.as_deref().map_or(key.expr.clone(), |c| meta.name_of(c).to_string());
+        let field = column.as_deref().and_then(|c| schema.as_ref()?.field_with_name(c).ok());
+        match i.builds(key, field) {
+            Builds::Bloom if column.as_ref().is_some_and(|c| meta.key.contains(c)) => format!("{sql} is one of {}'s keys, whose files carry a filter for it already", i.table),
+            Builds::Bloom => format!("each file written from now on has a Bloom filter for {sql}, which {sql} = … skips row groups by"),
+            Builds::Words => format!("nothing is built for {sql} yet: its word lists come in a later release"),
+            Builds::Nothing(why) => format!("nothing is built for {sql}: {why}"),
+        }
+    }).collect();
+    said.join("; ")
+}
+
+/// Is an operator class one the word lists are built for (none, or the trigram ones)? As written, in any case.
+fn trigram(rest: &str) -> bool { matches!(rest.trim().to_lowercase().as_str(), "" | "gin_trgm_ops" | "gist_trgm_ops") }
+
+/// The Bloom filters and word lists the files begun now carry for table `table`: what its indexes build (`Index::builds`) on
+/// each plain column they name, read from the index objects' records (`ddl::indexes_on`), so a file begun after a CREATE
+/// INDEX has them. Read once per file begun, never per batch. A hidden table has none, and a missing record only means none.
+pub(crate) async fn built(lake: &Lake, table: &str) -> Result<Indexed> {
+    let mut out = Indexed::default();
+    if crate::sys::hidden(table) {
+        return Ok(out);
+    }
+    let indexes = on(lake, table).await?;
+    if indexes.is_empty() {
+        return Ok(out);
+    }
+    let Some(meta) = lake.cat.get::<TableMeta>(&table_key(table)).await? else { return Ok(out) };
+    let schema = meta.typed_schema()?;
+    for i in indexes {
+        for key in &i.keys {
+            let Some(column) = plain(&key.expr) else { continue };
+            match i.builds(key, schema.field_with_name(&column).ok()) {
+                Builds::Bloom => out.blooms.push(column),
+                Builds::Words => out.words.push(column),
+                Builds::Nothing(_) => {}
+            }
+        }
+    }
+    for v in [&mut out.blooms, &mut out.words] {
+        v.sort();
+        v.dedup();
+    }
+    Ok(out)
+}
+
+/// The indexes on table `table`: by the records that name them (`ddl::indexes_on`), or, in a lake a guest leads (`pondra
+/// sql`), which keeps no records, from every index.
+async fn on(lake: &Lake, table: &str) -> Result<Vec<Index>> {
+    if lake.node.life.one_off() && !lake.cat.records_kept() {
+        return Ok(crate::records::Of::<Index>::new("ix/").all(&lake.cat).await?.into_iter().map(|(_, i)| i).filter(|i| i.table == table).collect());
+    }
+    let mut out = vec![];
+    for k in crate::ddl::indexes_on(lake, table).await? {
+        out.extend(lake.cat.get::<Index>(&k).await?);
+    }
+    Ok(out)
 }
 
 /// What a `CREATE INDEX IF NOT EXISTS` answers for a name an index has.
@@ -481,6 +576,47 @@ pub(crate) async fn followed(lake: &Lake, moves: &[(&str, Option<&str>)], entrie
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What each (USING, operator class as written, column's type) builds, one of `bloom`, `words`, `nothing`: a Bloom filter
+    /// where the type allows and the method is btree, hash or none; word lists for gin or gist over text with the trigram
+    /// class or none; nothing else, a JSON column and an expression included.
+    #[test]
+    fn what_an_index_builds() {
+        use datafusion::arrow::datatypes::{DataType, Field};
+        let index = |using: Option<&str>| Index { object_id: Default::default(), table: "t".into(), keys: vec![], using: using.map(str::to_string), include: vec![], predicate: None, with: vec![], made_by: None };
+        let label = |b: Builds| match b {
+            Builds::Bloom => "bloom",
+            Builds::Words => "words",
+            Builds::Nothing(_) => "nothing",
+        };
+        let json = Field::new("j", DataType::Utf8, true).with_metadata(std::iter::once((crate::pg_functions::MARK.to_string(), "json".to_string())).collect());
+        let field = |t: DataType| Field::new("c", t, true);
+        let cases = [
+            (None, "", field(DataType::Int64), "bloom"),
+            (Some("btree"), "", field(DataType::Utf8), "bloom"),
+            (Some("hash"), "", field(DataType::Decimal128(10, 2)), "bloom"),
+            (Some("btree"), "", field(DataType::Binary), "bloom"),
+            (Some("btree"), "", field(DataType::UInt32), "bloom"),
+            (None, "", field(DataType::Date32), "nothing"),
+            (None, "", field(DataType::Float64), "nothing"),
+            (None, "", field(DataType::Boolean), "nothing"),
+            (None, "", field(DataType::Int16), "nothing"),
+            (Some("brin"), "", field(DataType::Int64), "nothing"),
+            (Some("gin"), "", field(DataType::Utf8), "words"),
+            (Some("gin"), " gin_trgm_ops", field(DataType::Utf8), "words"),
+            (Some("gist"), " gist_trgm_ops", field(DataType::LargeUtf8), "words"),
+            (Some("gin"), " jsonb_path_ops", field(DataType::Utf8), "nothing"),
+            (Some("gin"), "", field(DataType::Int64), "nothing"),
+            (Some("gin"), " gin_trgm_ops DESC", field(DataType::Utf8), "nothing"),
+            (None, "", json, "nothing"),
+        ];
+        for (using, rest, f, want) in cases {
+            let key = Key { expr: "c".into(), rest: rest.into() };
+            assert_eq!(label(index(using).builds(&key, Some(&f))), want, "{using:?} {rest:?} {:?}", f.data_type());
+        }
+        let expr = Key { expr: "lower(c)".into(), rest: String::new() };
+        assert_eq!(label(index(None).builds(&expr, None)), "nothing", "an expression builds nothing");
+    }
 
     #[tokio::test]
     async fn a_made_index_is_named_as_postgres_names_it_unless_a_name_is_taken() -> Result<()> {
