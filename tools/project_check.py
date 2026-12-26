@@ -27,6 +27,9 @@
 - `CALL plan(…)` and `CALL apply(…)` on a project kept in the workspace; `pondra.applies`;
 - the Python and JavaScript clients' `plan` and `apply` of a folder on this machine: the same files, the same plan;
 - `pondra switch NAME`: a branch that exists is checked out with its database made; one that doesn't is refused;
+- approval (ADR-135): prod waits for an approval (exit 3, nothing made); an APPLY holder can't approve, an APPROVE holder can't
+  apply; the approved plan runs and its record names the approver; a superuser without APPROVE is refused; a new change needs a
+  new approval; a spent plan is refused; a dirty tree on a protected database is refused (commit first);
 - the developer's day: `pondra ci init`: the workflow, prod protected, ci and ci_prod made with their grants and
   fresh tokens, GitHub's secrets and prod environment set through gh (a stand-in that logs its calls), the tokens
   rotated by a second run, and the same with no gh.
@@ -883,6 +886,59 @@ def project_check(bin, work, port, checks):
     except (OSError, ValueError):
         saved = None
     checks["pondra login with no URL: signed in to the project's server"] = f"signed in to {base}" in login_out and saved == root_token
+
+    # Approval (ADR-135): prod waits for an approval. The first apply prints the plan and exits 3 with nothing made; an APPLY
+    # holder can't approve it; an APPROVE holder can't apply it; the approved plan runs as it was made, and its record names
+    # the approver. Then a new change needs a new approval, and a spent plan can't be applied again.
+    q("prod", "ALTER DATABASE prod SET (approval = true)")
+    for user, right in [("reviewer", "APPROVE"), ("releaser", "APPLY")]:
+        q("prod", f"CREATE USER IF NOT EXISTS {user}")
+        q("prod", f"GRANT {right} ON DATABASE prod TO {user}")
+    tokens = {u: q("prod", f"CREATE TOKEN approval_{u} FOR USER {u}")["token"] for u in ["reviewer", "releaser"]}
+    write("objects/sales/waits.sql", "CREATE VIEW sales.waits AS SELECT count(*) AS n FROM sales.orders;\n")
+    subprocess.run(["git", "add", "-A"], cwd=proj, env=env, check=True)
+    subprocess.run(["git", "commit", "-qm", "a view that waits for an approval"], cwd=proj, env=env, check=True)
+    first = subprocess.run([bin, "apply", "prod"], cwd=proj, env=env, capture_output=True, text=True, timeout=300)
+    found = re.search(r"waiting for approval: plan (\w+)", first.stdout)
+    pid = found.group(1) if found else ""
+    checks["pondra apply prod on an approval database: exit 3, the plan's steps printed, the approval named, nothing made"] = \
+        first.returncode == 3 and pid != "" and "sales.waits" in first.stdout and "pondra approve" in first.stdout \
+        and refused("prod", "SELECT * FROM sales.waits") != ""
+    if not checks["pondra apply prod on an approval database: exit 3, the plan's steps printed, the approval named, nothing made"]:
+        checks["(approval wait)"] = [first.returncode, first.stdout[-800:], first.stderr[-400:]]
+
+    def as_(tok):
+        signed["Authorization"] = f"Bearer {tok}"
+
+    try:
+        as_(tokens["releaser"])
+        checks["an APPLY holder can't approve the plan (refused: permission denied)"] = "permission denied" in refused("prod", f"CALL approve('{pid}')")
+        as_(tokens["reviewer"])
+        checks["an APPROVE holder can't apply the plan (refused: permission denied)"] = "permission denied" in refused("prod", f"CALL apply(plan => '{pid}')")
+        q("prod", f"CALL approve('{pid}', note => 'checked the view')")
+        q("prod", f"CALL approve('{pid}', note => 'checked the view')")  # (approved already: unchanged, not an error)
+        as_(tokens["releaser"])
+        q("prod", f"CALL apply(plan => '{pid}')")
+    finally:
+        as_(root_token)
+    checks["the approved plan applied: the view made, its record names the approver"] = \
+        rows("prod", "SELECT n FROM sales.waits") == [(20,)] and rows("prod", "SELECT approved_by FROM pondra.applies ORDER BY id DESC LIMIT 1") == [("reviewer",)]
+    as_(root_token)
+    checks["a superuser without APPROVE is refused approving (refused: permission denied)"] = "permission denied" in refused("prod", f"CALL approve('{pid}')")
+    checks["a spent plan can't be applied again"] = refused("prod", f"CALL apply(plan => '{pid}')") != ""
+    write("objects/sales/waits2.sql", "CREATE VIEW sales.waits2 AS SELECT 1 AS one;\n")
+    subprocess.run(["git", "add", "-A"], cwd=proj, env=env, check=True)
+    subprocess.run(["git", "commit", "-qm", "another view that waits"], cwd=proj, env=env, check=True)
+    second = subprocess.run([bin, "apply", "prod"], cwd=proj, env=env, capture_output=True, text=True, timeout=300)
+    again = re.search(r"waiting for approval: plan (\w+)", second.stdout)
+    checks["a new change needs a new approval: exit 3 with a new plan id"] = second.returncode == 3 and again is not None and again.group(1) != pid
+    write("objects/sales/waits3.sql", "CREATE VIEW sales.waits3 AS SELECT 2 AS two;\n")
+    subprocess.run(["git", "add", "-A"], cwd=proj, env=env, check=True)
+    subprocess.run(["git", "commit", "-qm", "a change after the wait"], cwd=proj, env=env, check=True)
+    write("objects/sales/dirty.sql", "CREATE VIEW sales.dirty AS SELECT 3 AS three;\n")
+    dirty = subprocess.run([bin, "apply", "prod"], cwd=proj, env=env, capture_output=True, text=True, timeout=300)
+    checks["a dirty tree on a protected database is refused: commit first"] = dirty.returncode != 0 and "commit first" in dirty.stdout + dirty.stderr
+    os.remove(os.path.join(proj, "objects", "sales", "dirty.sql"))
 
     server.terminate()
     server.wait(10)
