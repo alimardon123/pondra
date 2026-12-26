@@ -902,7 +902,7 @@ def layout_b_check(bin, work, port):
     server and prints what to run there; run as printed (with a read-only key of prod's bucket), dev attaches prod
     READ_ONLY, and the next `pondra ci init` makes dev's CI user. Then the branches are made on dev from prod with
     that user's token. Proves: dev reads prod's bucket through the read-only key only (the gates count what reached
-    them); a branch made on dev is prod's rows and no file of prod's; ci_prod applies to prod; the dev token is
+    them); a branch made on dev is prod's rows and no file of prod's; ci_prod_sales applies to prod; the dev token is
     refused on prod."""
     from project_check import FAKE_GH, put  # (the stand-in for gh that project_check uses, and its file writer)
     prod_url, dev_url = f"http://127.0.0.1:{port + 40}", f"http://127.0.0.1:{port + 41}"
@@ -959,7 +959,7 @@ def layout_b_check(bin, work, port):
         link = next((s for s in printed if s.startswith("CREATE SECRET prod_link")), "")
         location = re.search(r"ATTACH '([^']+)'", attach)
         checks["pondra ci init on a dev server that doesn't attach prod: the statements to run there are printed, and no ci user is made there"] = \
-            len(printed) == 3 and f"• {dev_url} doesn't attach prod yet" in first and "ci on " not in first
+            len(printed) == 3 and f"• {dev_url} doesn't attach prod yet" in first and "ci_pr_sales on " not in first
 
         # Run as printed, with prod's read-only key and the read-only gate's endpoint in prod_read (across_check's prod_ro).
         read = f"CREATE SECRET prod_read (TYPE s3, KEY_ID 'test', SECRET 'test', REGION 'us-east-1', ENDPOINT '{ro_url}', URL_STYLE 'path', SCOPE '{location.group(1)}')" if location else ""
@@ -973,11 +973,11 @@ def layout_b_check(bin, work, port):
         checks["the statements printed for dev's server run there as printed (prod_read with the read-only key and endpoint filled in)"] = ran and bool(location)
 
         _, again = cli("ci", "init")
-        dev_tok = gh_given(gh_log, "secret", "set", "PONDRA_DEV_TOKEN")
-        checks["pondra ci init again: dev's server attaches prod, so ci is made there, and its token is PONDRA_DEV_TOKEN in gh"] = \
-            f"ci on {dev_url}" in again and bool(dev_tok) and dev_tok.startswith("pt_")
+        dev_tok = gh_given(gh_log, "secret", "set", "PONDRA_DEV_TOKEN_SALES")
+        checks["pondra ci init again: dev's server attaches prod, so ci_pr_sales is made there, and its token is PONDRA_DEV_TOKEN_SALES in gh"] = \
+            f"ci_pr_sales on {dev_url}" in again and bool(dev_tok) and dev_tok.startswith("pt_")
         granted = [(g, p.upper(), k, n) for g, p, k, n in rows(dev, "SELECT grantee, privilege, on_kind, on_name FROM pondra.grants")]
-        checks["ci holds CLONE on prod on dev's server, where prod is attached (pondra.grants)"] = ("ci", "CLONE", "database", "prod") in granted
+        checks["ci_pr_sales holds CLONE on prod on dev's server, where prod is attached (pondra.grants)"] = ("ci_pr_sales", "CLONE", "database", "prod") in granted
 
         # A pull request adds a view. Its branch is made on dev from prod with ci's token: prod's rows, and no file of
         # prod's bucket copied. (prod's rows go into its files first: a branch takes the log rows not yet in a file
@@ -996,10 +996,10 @@ def layout_b_check(bin, work, port):
             diff_code == 0 and "- `+` objects/sales/big.sql" in diffed and "Objects: prod can't" not in diffed or diffed[-800:]
 
         # prod: ci_prod applies the merged files; the dev token is refused there.
-        prod_tok = gh_given(gh_log, "secret", "set", "PONDRA_PROD_TOKEN", "--env", "prod")
+        prod_tok = gh_given(gh_log, "secret", "set", "PONDRA_PROD_TOKEN", "--env", "sales-prod")
         applied, _ = cli("apply", "prod", token=prod_tok, ok=None)
         big = rows(prod, "SELECT id FROM sales.big ORDER BY id", "prod")
-        checks["with PONDRA_PROD_TOKEN (ci_prod), pondra apply prod adds the view, which reads prod's rows"] = applied == 0 and big == [(2,)]
+        checks["with PONDRA_PROD_TOKEN (ci_prod_sales), pondra apply prod adds the view, which reads prod's rows"] = applied == 0 and big == [(2,)]
         refused, _ = cli("apply", "prod", token=dev_tok, ok=None)
         checks["with the dev token, pondra apply prod is refused"] = refused != 0
 
