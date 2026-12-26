@@ -321,7 +321,7 @@ fn own_values(s: &Statement) -> usize {
 fn output_names(q: &mut ast::Query) -> bool {
     let sorted: Vec<String> = match q.order_by.as_ref().map(|o| &o.kind) {
         Some(ast::OrderByKind::Expressions(all)) => all.iter().filter_map(|o| match &o.expr {
-            Expr::CompoundIdentifier(ids) => ids.last().map(|i| if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() }),
+            Expr::CompoundIdentifier(ids) => ids.last().map(ident),
             _ => None,
         }).collect(),
         _ => vec![],
@@ -572,12 +572,11 @@ fn casts_apart(q: &mut ast::Query) -> bool {
 }
 
 fn select_names(body: &mut ast::SetExpr, sorted: &[String]) -> bool {
-    fn plain(i: &ast::Ident) -> String { if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() } }
     // (a column's qualifier, if written, and name)
     fn column(e: &Expr) -> Option<(Option<String>, String)> {
         match e {
-            Expr::Identifier(i) => Some((None, plain(i))),
-            Expr::CompoundIdentifier(ids) if ids.len() > 1 => Some((Some(plain(&ids[ids.len() - 2])), plain(&ids[ids.len() - 1]))),
+            Expr::Identifier(i) => Some((None, ident(i))),
+            Expr::CompoundIdentifier(ids) if ids.len() > 1 => Some((Some(ident(&ids[ids.len() - 2])), ident(&ids[ids.len() - 1]))),
             _ => None,
         }
     }
@@ -591,7 +590,7 @@ fn select_names(body: &mut ast::SetExpr, sorted: &[String]) -> bool {
     fn inner(q: &ast::Query) -> String {
         match &*q.body {
             ast::SetExpr::Select(s) if s.projection.len() == 1 => match &s.projection[0] {
-                ast::SelectItem::ExprWithAlias { alias, .. } => plain(alias),
+                ast::SelectItem::ExprWithAlias { alias, .. } => ident(alias),
                 ast::SelectItem::UnnamedExpr(e) => column(e).map(|c| c.1).unwrap_or_else(|| said(e)),
                 _ => String::new(),
             },
@@ -610,7 +609,7 @@ fn select_names(body: &mut ast::SetExpr, sorted: &[String]) -> bool {
             let starred = |q: &Option<String>, n: &String| stars.iter().any(|(of, without)| (of.is_none() || of == q) && !without.contains(n));
             let named = |i: &ast::SelectItem| match i {
                 UnnamedExpr(e) => column(e).map(|c| c.1).or_else(|| cast(e)),
-                ExprWithAlias { alias, .. } => Some(plain(alias)),
+                ExprWithAlias { alias, .. } => Some(ident(alias)),
                 _ => None,
             };
             let mut names: Vec<Option<String>> = s.projection.iter().map(named).collect();
