@@ -232,6 +232,7 @@ async fn entry(kept: Kept, typed: bool, cores: Option<&Semaphore>) -> Result<(By
         rows,
         bytes: kept.bytes.len() as u64,
         sizes: crate::manifest::sizes(&kept.footer),
+        split_offsets: crate::manifest::split_offsets(&kept.footer),
         stats,
         bounds,
         nulls: Some(seen.nulls()),
@@ -586,7 +587,7 @@ mod tests {
     }
 
     /// The entry a written file of these rows gets, and the same entry read back from the bytes of a copy of it:
-    /// ranges, NULLs and sketches equal, rows and bytes as the file's.
+    /// ranges, NULLs, sketches and row groups' starts equal, rows and bytes as the file's.
     #[tokio::test]
     async fn a_kept_files_entry_is_a_written_files() {
         let schema = Arc::new(Schema::new(vec![
@@ -630,6 +631,7 @@ mod tests {
             assert_eq!((got.stats, got.bounds), crate::bounds::kept(&want.0, false), "ranges {on}");
             assert_eq!(got.nulls.as_ref(), Some(&want.1), "NULLs {on}");
             assert_eq!(got.sketch, want.2, "sketches {on}");
+            assert_eq!(got.split_offsets, (0..3).map(|g| footer.row_group(g).column(0).byte_range().0).collect::<Vec<_>>(), "where its row groups start");
         }
     }
 

@@ -2116,23 +2116,15 @@ impl VisitorMut for Friendly {
 
 fn or_break(r: Result<()>) -> ControlFlow<anyhow::Error> { r.map_or_else(ControlFlow::Break, ControlFlow::Continue) }
 
-/// Two items of a SELECT list named alike where one of them is named with AS (`SELECT 1 AS a, 2 AS a`, `SELECT x, 1 AS x`):
+/// Two items of a SELECT list named alike where one of them is no bare column (`SELECT 1 AS a, 2 AS a`, `SELECT x, 1 AS x`):
 /// Postgres and Spark answer both columns, where DataFusion refuses the list. The later one gets a name of its own, the
 /// next free `a_1`, `a_2`…, as DataFusion names a second bare `x` itself. The Postgres port still sends Postgres's names,
 /// read from the statement as written (`pg_names`); a reference to the name is refused (`names_twice`), as Postgres's is.
 pub(crate) fn distinct_aliases(s: &mut Select) {
-    let names: Vec<Option<(String, bool)>> = s
-        .projection
-        .iter()
-        .map(|i| match i {
-            SelectItem::ExprWithAlias { alias, .. } => Some((ident(alias), true)),
-            SelectItem::UnnamedExpr(Expr::Identifier(id)) => Some((ident(id), false)),
-            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(ids)) => ids.last().map(|id| (ident(id), false)),
-            _ => None,
-        })
-        .collect();
+    let bare = |i: &SelectItem| matches!(i, SelectItem::UnnamedExpr(Expr::Identifier(_) | Expr::CompoundIdentifier(_)));
+    let names: Vec<Option<(String, bool)>> = s.projection.iter().map(|i| item_name(i).map(|(name, _)| (name, !bare(i)))).collect();
     let mut taken: HashSet<String> = names.iter().flatten().map(|(n, _)| n.clone()).collect();
-    let mut seen: HashMap<String, bool> = HashMap::new(); // (each name so far: whether one of its items has an AS)
+    let mut seen: HashMap<String, bool> = HashMap::new(); // (each name so far: whether one of its items is no bare column)
     for (item, name) in s.projection.iter_mut().zip(names) {
         let Some((name, aliased)) = name else { continue };
         let Some(before) = seen.get_mut(&name) else {
@@ -2222,19 +2214,21 @@ pub(crate) fn made_twice(q: &Query) -> Result<()> { twice_seen(q, &[]).first().m
 
 fn given_twice(name: &str) -> anyhow::Error { crate::codes::coded("42701", format!("column \"{name}\" specified more than once")).into() }
 
-/// A SELECT item's output name, as `distinct_aliases` reads it: its AS, or a bare column's name (the last part); a quoted
-/// name as written, any other in lower case. None for any other item (`*`, an expression, which the planner names).
-fn item_name(i: &SelectItem) -> Option<(String, &Expr)> {
+/// A SELECT item's output name, as `distinct_aliases` reads it: its AS, a bare column's name (the last part), or a subquery's
+/// column's (`sort_names::named_within`); a quoted name as written, any other in lower case. None for any other item (`*`, an
+/// expression, which the planner names).
+pub(crate) fn item_name(i: &SelectItem) -> Option<(String, &Expr)> {
     match i {
         SelectItem::ExprWithAlias { alias, expr } => Some((ident(alias), expr)),
         SelectItem::UnnamedExpr(e @ Expr::Identifier(id)) => Some((ident(id), e)),
         SelectItem::UnnamedExpr(e @ Expr::CompoundIdentifier(ids)) => ids.last().map(|id| (ident(id), e)),
+        SelectItem::UnnamedExpr(e) => crate::sort_names::named_within(e).map(|name| (name, e)),
         _ => None,
     }
 }
 
 /// The SELECT a query's columns are named by: its own, or a set operation's leftmost.
-fn naming_select(q: &Query) -> Option<&Select> {
+pub(crate) fn naming_select(q: &Query) -> Option<&Select> {
     let mut body = q.body.as_ref();
     loop {
         match body {
@@ -3361,7 +3355,8 @@ pub(crate) fn limits_percent(q: &Query) -> bool {
 /// DuckDB's `LIMIT 25%` (`LIMIT pondra_limit_percent(25)` from the hook `respelled`), a share from 0% to 100% (22003 past it,
 /// as DuckDB): of the query's n rows, in its order and
 /// past its OFFSET k, the first `floor(n * 25 / 100)`. The query is numbered by its ORDER BY's keys, read as its answer's
-/// columns (`ORDER BY 2` the second's name, `t.x` the column x), and counted, beside its own rows:
+/// columns (`ORDER BY 2` the second's name; one the answer doesn't have is selected beside it and left out at the end,
+/// `sort_names::keys`), and counted, beside its own rows:
 /// `SELECT * EXCLUDE (__pondra_n, __pondra_c) FROM (SELECT *, row_number() OVER (ORDER BY keys) AS __pondra_n, count(*)
 /// OVER () AS __pondra_c FROM (query) …) … WHERE __pondra_n > k AND __pondra_n <= k + floor(__pondra_c * 25 / 100.0)`.
 fn limit_percent_of(q: &mut Query) -> Result<()> {
@@ -3374,6 +3369,11 @@ fn limit_percent_of(q: &mut Query) -> Result<()> {
     let (share, k) = (share.to_string(), offset.as_ref().map_or_else(|| "0".to_string(), |o| o.value.to_string()));
     // (a NULL share is no rows, as the share's sum makes it)
     ensure!(share.eq_ignore_ascii_case("null") || share.parse::<f64>().is_ok_and(|p| (0.0..=100.0).contains(&p)), crate::codes::coded("22003", format!("LIMIT {share}%: a share of the rows is from 0% to 100%")));
+    let mut hidden = None;
+    if let Some((kind, more)) = crate::sort_names::keys(q, None, false) {
+        q.order_by = Some(OrderBy { kind, interpolate: None });
+        hidden = if more.is_empty() { None } else { crate::sort_names::hide(q, more) };
+    }
     let keys = match q.order_by.take() {
         Some(OrderBy { kind: OrderByKind::Expressions(es), .. }) => es,
         Some(_) => bail!(crate::codes::coded("0A000", "LIMIT …%: ORDER BY ALL over * names no column here; order by the columns' names")),
@@ -3393,6 +3393,9 @@ fn limit_percent_of(q: &mut Query) -> Result<()> {
     let template = format!("SELECT * EXCLUDE (__pondra_n, __pondra_c) FROM (SELECT *, row_number() OVER () AS __pondra_n, count(*) OVER () AS __pondra_c FROM (SELECT 1) AS __pondra_q) AS __pondra_r WHERE __pondra_n > {k} AND __pondra_n <= {k} + floor(__pondra_c * {share} / 100.0) ORDER BY __pondra_n");
     let Statement::Query(mut w) = crate::parsed::once(&template)?.remove(0) else { unreachable!("a query") };
     let SetExpr::Select(outer) = &mut *w.body else { unreachable!("a select") };
+    if let (SelectItem::Wildcard(WildcardAdditionalOptions { opt_exclude: Some(ExcludeSelectItem::Multiple(own)), .. }), Some(ExcludeSelectItem::Multiple(more))) = (&mut outer.projection[0], hidden) {
+        own.extend(more);
+    }
     let TableFactor::Derived { subquery: numbered, .. } = &mut outer.from[0].relation else { unreachable!("a derived table") };
     let SetExpr::Select(inner) = &mut *numbered.body else { unreachable!("a select") };
     if let SelectItem::ExprWithAlias { expr: Expr::Function(Function { over: Some(WindowType::WindowSpec(spec)), .. }), .. } = &mut inner.projection[1] {
@@ -4892,7 +4895,8 @@ fn unnested(item: &SelectItem) -> Option<&Expr> {
     }
 }
 
-fn has_columns(s: &Select) -> bool {
+/// Has a select's list or WHERE a `COLUMNS(…)`?
+pub(crate) fn has_columns(s: &Select) -> bool {
     let found = |e: &Expr| crate::walk::visit_expressions(e, |e| match columns_call(e) {
         Some(_) => ControlFlow::Break(()),
         None => ControlFlow::Continue(()),
@@ -5936,7 +5940,7 @@ mod tests {
             Ok(q.to_string())
         };
         let s = shared("SELECT id, t.name AS n FROM t ORDER BY 2 DESC, t.id LIMIT pondra_limit_percent(25) OFFSET 2").unwrap();
-        for part in ["SELECT * EXCLUDE (__pondra_n, __pondra_c) FROM (SELECT *, row_number() OVER (ORDER BY n DESC, id) AS __pondra_n, count(*) OVER () AS __pondra_c FROM (SELECT id, t.name AS n FROM t) AS __pondra_q) AS __pondra_r", "WHERE __pondra_n > 2 AND __pondra_n <= 2 + FLOOR(__pondra_c * 25 / 100.0) ORDER BY __pondra_n"] {
+        for part in ["SELECT * EXCLUDE (__pondra_n, __pondra_c, __pondra_order_0) FROM (SELECT *, row_number() OVER (ORDER BY n DESC, __pondra_order_0) AS __pondra_n, count(*) OVER () AS __pondra_c FROM (SELECT id, t.name AS n, t.id AS __pondra_order_0 FROM t) AS __pondra_q) AS __pondra_r", "WHERE __pondra_n > 2 AND __pondra_n <= 2 + FLOOR(__pondra_c * 25 / 100.0) ORDER BY __pondra_n"] {
             assert!(s.contains(part) && !s.contains("LIMIT"), "{s}");
         }
         let s = shared("WITH w AS (SELECT 1 AS id) SELECT id FROM w UNION ALL SELECT 2 LIMIT pondra_limit_percent(50)").unwrap();

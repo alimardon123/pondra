@@ -33,13 +33,22 @@ use datafusion::logical_expr::{lit, when, BinaryExpr, Expr, ExprFunctionExt, Exp
 use crate::optimize::{expr_seen, expr_up, exprs_seen};
 use crate::outer_rows::{loose, used, volatile, Outer};
 
-/// What each hidden column of a statement's plan is numbered by.
-pub(crate) type Names = Cell<usize>;
+/// What a statement's plan is written with.
+pub(crate) struct Names {
+    /// What each hidden column is numbered by.
+    given: Cell<usize>,
+    /// Whether it has a recursive query, each of whose rounds reads its rows again: none are held there (`named_once::held`).
+    pub rounds: bool,
+}
+
+impl Names {
+    pub fn of(plan: &LogicalPlan) -> Names { Names { given: Cell::new(0), rounds: crate::optimize::any_step(plan, &mut |p| matches!(p, LogicalPlan::RecursiveQuery(_))) } }
+}
 
 /// A name no other column of the statement has.
 pub(crate) fn name(names: &Names, of: &str) -> String {
-    names.set(names.get() + 1);
-    format!("__{of}_{}", names.get())
+    names.given.set(names.given.get() + 1);
+    format!("__{of}_{}", names.given.get())
 }
 
 /// The outer rows a subquery runs for.
