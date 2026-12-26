@@ -165,6 +165,12 @@ not running totals. A view of them is **kept by key**: after each commit, the gr
 touched are worked out again from the table, and only those. Nothing is held in memory, and a
 write costs a read of its own groups' rows, not of the table.
 
+A view whose other columns are counts, sums of whole numbers or decimals, minimums or maximums reads
+less: for each `count(DISTINCT …)`, only the table's rows of the values a commit brought, to tell which
+are new to their group. So a day's unique visitors stay current for about what the new rows cost,
+however many the day already has. With a `count(*)` beside them, and no minimum or maximum, deleted and
+changed rows are taken back the same way.
+
 ```sql
 -- Per page: distinct users, and the typical amount
 CREATE MATERIALIZED VIEW reach AS

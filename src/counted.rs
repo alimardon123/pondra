@@ -26,7 +26,15 @@ use std::sync::Arc;
 
 /// A run is kept from the rows that came where they are at most one in as many of its table's: finding their pairs reads a pair's
 /// columns of the table for each expression counted, where working their groups out reads the groups' rows once.
-pub(crate) const FEW: u64 = 8;
+const FEW: u64 = 8;
+
+/// A table of fewer rows has its groups worked out as before: that is one small query, and this is two for each expression counted.
+const LEAST: u64 = if cfg!(test) { 0 } else { 1_000_000 };
+
+/// Is a view of a table of `rows` rows better kept from the `moved` ones that came and went than its groups worked out?
+pub(crate) fn pays(moved: u64, rows: u64) -> bool {
+    rows >= LEAST && moved.saturating_mul(FEW) <= rows
+}
 
 /// What a view that counts distinct values is kept from.
 pub(crate) struct Counted {

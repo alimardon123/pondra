@@ -2938,9 +2938,9 @@ async fn added(lake: &Lake, v: &View, r: &Rerun, done: u64, now: u64) -> Result<
 
 /// A run's counts of distinct values kept from the change (`counted.rs`): what the rows commits (done, now] added and took away come
 /// to in each group. None when the view is another, when its rows aren't exactly its last run's (`exact_mark`), when so many moved that
-/// its groups are as well worked out from the table (`counted::FEW`), or when rows went that it can't take back.
+/// its groups are as well worked out from the table (`counted::pays`), or when rows went that it can't take back.
 async fn counted(lake: &Lake, view: &str, v: &View, r: &Rerun, done: u64, now: u64, change: &Change) -> Result<Option<Work>> {
-    if r.counted == Some(false) || r.full.is_some() || (change.wrote + change.took).saturating_mul(crate::counted::FEW) > change.tables {
+    if r.counted == Some(false) || r.full.is_some() || !crate::counted::pays(change.wrote + change.took, change.tables) {
         return Ok(None);
     }
     if lake.cat.get::<u64>(&producer_key(&exact_mark(crate::views::job_id(view, v)))).await? != Some(done) {

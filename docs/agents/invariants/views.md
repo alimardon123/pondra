@@ -219,3 +219,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    slot (`run_step`: what comes while it waits is another step's), and ends no earlier than the
    commit that was the newest as it began: a REFRESH waits for the last step, and only that one marks a tick. A row deleted or
    replaced since, or its changes no longer whole: one go. `cargo test --lib first_rows_far_behind_are_taken_in_steps`
+611. **Counts of distinct values are kept from a change only on rows that are exactly their table's as of the last run** (`counted`,
+   `rerun::exact_mark`, ADR-145). Such a view's every run, by key and whole too, reads its table as of its commit (`session_as_of`) and
+   marks that commit with its own; a run whose last mark isn't its last run's works its groups out from the table. What came and what went
+   are read a commit at a time where any row went, so one that came and went between two runs is in both.
+   `counts_of_distinct_values_are_kept_from_what_came`.
