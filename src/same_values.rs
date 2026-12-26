@@ -195,7 +195,7 @@ mod tests {
     /// A value worked out in each side of a union is the one worked out over it; one that a side has otherwise isn't.
     #[test]
     fn a_unions_sides_are_told_apart() {
-        let sum = || (col("a") * col("b") + lit(2)).alias("c");
+        let sum = || (col("a") * col("b") + lit(2i64)).alias("c");
         let of = |t: &str, by: i64| table(t).project([(col("a") * col("b") + lit(by)).alias("c"), col("b")]).unwrap();
         let union = |l: LogicalPlanBuilder, r: LogicalPlanBuilder| l.union(r.build().unwrap()).unwrap();
         let over = union(table("t"), table("u")).project([sum(), col("b")]).unwrap().build().unwrap();
