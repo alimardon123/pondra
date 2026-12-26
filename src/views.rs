@@ -595,7 +595,7 @@ pub fn options(kv: &std::collections::BTreeMap<String, String>) -> Result<Option
     ensure!(join.as_ref().is_none_or(|j| j.within_secs.is_none() || !j.time.is_empty()), coded("22023", "within_secs needs time = '…': the column (or one per table) it bounds"));
     let sessions = kv.get("session").map(|t| Ok::<_, anyhow::Error>(Sessions { time: t.clone(), gap_secs: num("gap_secs", 1800)?, lateness_secs, keys: vec![], idle_secs })).transpose()?;
     let expect: Vec<Expect> = match kv.get("expect") {
-        Some(e) => serde_json::from_str(e).context("expect: a JSON list of {\"name\", \"check\", \"on\": \"keep\" | \"drop\" | \"fail\"}")?,
+        Some(e) => crate::from_json::read(e).context("expect: a JSON list of {\"name\", \"check\", \"on\": \"keep\" | \"drop\" | \"fail\"}")?,
         None => vec![],
     };
     let scd = scd_key(kv)?;
@@ -4284,7 +4284,7 @@ async fn whole_holds(lake: &Lake, table: &str, e: &Expect, upto: Option<u64>, sc
     // (the table under the name its rule's partial query reads, its columns as SQL names them: no session of the query's own,
     // whose planning reads pondra.checks)
     let Some(rows) = lake.cat.meta(&table_key(table)).await? else { return Ok(None) };
-    ctx.register_table(whole::SOURCE, crate::query::named(&ctx, crate::query::table_view(lake, &ctx, table, &rows, false, upto, scope).await?, &rows, false)?)?;
+    ctx.register_table(whole::SOURCE, crate::query::named(crate::query::table_view(lake, &ctx, table, &rows, false, upto, scope).await?, &rows, false)?)?;
     let sql = format!("SELECT (({}) IS NOT FALSE) AS {} FROM {}", e.check, whole::HOLDS, whole::SOURCE);
     let got = crate::engine::sql(&ctx, &sql).await?.collect().await?;
     Ok(first(&got, whole::HOLDS).and_then(|h| h.as_boolean_opt().filter(|h| h.is_valid(0)).map(|h| h.value(0))))

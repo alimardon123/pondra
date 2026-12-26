@@ -900,7 +900,7 @@ pub fn carried(c: &ast::CreateTable) -> Result<(Vec<crate::rules::Expect>, Vec<(
         _ => None,
     }) {
         Some(j) => {
-            let c: Carried = serde_json::from_str(&j).context("a CREATE TABLE's checks")?;
+            let c: Carried = crate::from_json::read(&j).context("a CREATE TABLE's checks")?;
             Ok((c.expect, c.links))
         }
         None => Ok((vec![], vec![])),
@@ -951,7 +951,7 @@ impl<'a> Words<'a> {
     /// Token `i` as a name: unquoted in lower case, quoted as written.
     pub(crate) fn name(&self, i: usize) -> Option<String> {
         match self.token(i) {
-            Some(datafusion::sql::sqlparser::tokenizer::Token::Word(w)) if w.quote_style.is_none() => Some(w.value.to_lowercase()),
+            Some(datafusion::sql::sqlparser::tokenizer::Token::Word(w)) if w.quote_style.is_none() => Some(w.value.to_ascii_lowercase()),
             Some(datafusion::sql::sqlparser::tokenizer::Token::Word(w)) => Some(w.value.clone()),
             _ => None,
         }

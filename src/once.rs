@@ -231,7 +231,7 @@ fn named(e: &ast::Expr) -> Vec<String> {
 }
 
 /// An unquoted name as SQL means it (lower case); a quoted one as written.
-fn name(i: &ast::Ident) -> String { if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() } }
+fn name(i: &ast::Ident) -> String { crate::text::ident(i) }
 
 /// `INTERVAL '30 minutes'`, in seconds.
 fn interval(e: &ast::Expr) -> Result<u64> {
@@ -614,7 +614,7 @@ pub(crate) async fn opened(lake: &Lake, view: &str, upto: Option<u64>) -> Result
     let ctx = crate::query::session_for(lake, "", "", None, &node).await?;
     let meta: Arc<TableMeta> = Arc::new(lake.cat.get(&table_key(view)).await?.with_context(|| format!("no table {view}"))?);
     let open = crate::query::table_view_once(lake, &ctx, view, meta.clone(), upto, &node).await?;
-    ctx.register_table("__open", crate::query::named(&ctx, open, &meta, false)?)?;
+    ctx.register_table("__open", crate::query::named(open, &meta, false)?)?;
     Ok((ctx, meta))
 }
 

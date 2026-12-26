@@ -18,8 +18,8 @@ use std::collections::BTreeMap;
 
 /// The database's identity (`Identity`): bound by its first apply, never changed; a clone never copies it (`make`); `applies::bind` binds it.
 pub(crate) const IDENTITY: &str = "z/identity";
-/// The environment every branch sends (`project::section`; `applies::bind`): a branch's own database is `dev`'s.
-pub(crate) const BRANCH_ENV: &str = "dev";
+/// The environment every branch sends (`project::section`; `applies::bind`): a branch's own database takes `[branch]`.
+pub(crate) const BRANCH_ENV: &str = "branch";
 
 /// Which environment a database is, and the ones it may never be. Its id is random and made with the record.
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -29,12 +29,15 @@ pub(crate) struct Identity {
     pub(crate) env: Option<String>,
     #[serde(default)]
     pub(crate) not: Vec<String>,
+    /// The first project that applied to it: several may share a database, so this names none out (`applies::bind`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) project: Option<String>,
     pub(crate) at_ms: u64,
     pub(crate) by: String,
 }
 
 impl Identity {
-    /// A clone's identity: a new id and no environment yet; it is never its base's environment or the base's name, except `dev`.
+    /// A clone's identity: a new id and no environment yet; it is never its base's environment or the base's name, except `branch`.
     pub(crate) fn of_clone(base: Option<Identity>, base_name: &str, by: &str, now: u64) -> Identity {
         let mut not = base.as_ref().map(|b| b.not.clone()).unwrap_or_default();
         let base_env = base.as_ref().and_then(|b| b.env.clone());
@@ -43,7 +46,7 @@ impl Identity {
                 not.push(name);
             }
         }
-        Identity { id: uuid::Uuid::new_v4().simple().to_string(), env: None, not, at_ms: now, by: by.into() }
+        Identity { id: uuid::Uuid::new_v4().simple().to_string(), env: None, not, project: None, at_ms: now, by: by.into() }
     }
 }
 

@@ -77,6 +77,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           collations.rs (COLLATE: taken where it names the order text has, else a notice or a refusal by name);
            range_join.rs (a join by a comparison, whose rows are looked up and not compared one by one);
           headings.rs (an answer's columns with no name, and those of a table made of a query, are headed as they were written);
+          dotted_keys.rs (`payload.userId`, a key of a JSON column or a STRUCT's field read by a dot: put in quotes as it is written, and what it is named by);
           folded.rs (a name written without quotes is read in lower case, before a pass compares it: `text::folded`);
           star_names.rs (an item named as a column a `*` beside it gives: named apart once the planner refuses it);
           twins.rs (`orders` and `staging.orders` in one statement with no alias: each is given its own before a column's table is looked for);
@@ -86,7 +87,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           window_frames.rs (where each row's frame starts and ends, and the aggregate over it);
           decimal_text.rs (a column of DECIMALs written as text in one buffer);
           moment_text.rs (a column of dates, timestamps or times written as text in one buffer, for every door);
-          sets_once.rs (a ROLLUP's few groups found once, by all its keys, and those grouped by each set: invariant 579);
+          sets_once.rs (a ROLLUP's rows looked up once, by all its keys, and each set among a finer one's groups: invariant 579);
           moment_format.rs (strftime's codes and to_char's templates read once: a column written and texts read a digit at a time);
           or_ranges.rs (an OR of ranges of one column that meet as one range: invariant 438);
           in_turn.rs (a filter's conditions in turn, each on the rows the ones before it kept: invariant 480);

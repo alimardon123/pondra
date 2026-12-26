@@ -403,7 +403,7 @@ pub async fn insert_staged(app: &App, name: &str, job: &str, body: &str, who: &P
         return Err(crate::codes::coded("22023", "a staged INSERT's job is letters, digits and hyphens, 64 at most")); // (invalid_parameter_value)
     }
     crate::rights::may(who, crate::rights::Action::Insert, crate::rights::Object::Table(name))?; // (its INSERT grant, as SQL's)
-    let Staged { columns, files, placed } = serde_json::from_str(body)?;
+    let Staged { columns, files, placed } = crate::from_json::read(body)?;
     if files > crate::write::STAGED_FILES_MOST {
         return Err(crate::codes::coded("54000", format!("a staged INSERT takes {} files at most, and this one says {files}", crate::write::STAGED_FILES_MOST)));
     }

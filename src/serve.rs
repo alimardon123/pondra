@@ -12,7 +12,6 @@ use datafusion::arrow::buffer::BooleanBuffer;
 use datafusion::arrow::compute::kernels::cmp::{eq, lt_eq};
 use datafusion::arrow::compute::{cast, interleave_record_batch, lexsort_to_indices, nullif, take_record_batch, SortColumn, SortOptions};
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
-use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::logical_expr::Operator;
 use crate::file_formats::{BlockIndex, Stored};
 use datafusion::scalar::ScalarValue;
@@ -2241,7 +2240,7 @@ async fn rows_at(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, fo
 
 /// A file where it is, read through the store DataFusion uses for it.
 fn stored(lake: &Lake, f: &DataFile) -> Result<Stored> {
-    let url = ListingTableUrl::parse(lake.full(&f.path))?;
+    let url = crate::scan::listed(&lake.full(&f.path))?;
     Ok(Stored { store: lake.object_store(&url)?, path: url.prefix().clone(), bytes: f.bytes })
 }
 
