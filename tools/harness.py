@@ -10264,6 +10264,7 @@ def followers():
     q("CREATE MATERIALIZED VIEW per_g AS SELECT g, count(*) AS n, sum(amount) AS total FROM ev GROUP BY g")
     q("CREATE MATERIALIZED VIEW big AS SELECT id, g, amount FROM ev WHERE amount >= 500")
     q("INSERT INTO ev SELECT value, 'g' || (value % 3), value * 1.0 FROM generate_series(0, 99)")  # (through the log)
+    q("CHECKPOINT")  # (a file before PyIceberg reads the table: rows that become one between its read and its DELETE refuse it)
     n = 20_000 if A.s3 else 100_000
     rows = lambda lo, hi: pa.table({"id": pa.array(range(lo, hi), pa.int64()), "g": [f"g{i % 3}" for i in range(lo, hi)], "amount": pa.array([float(i) for i in range(lo, hi)])})
     until(lambda: _try(lambda: cat.load_table("default.ev")) is not None, True, 30)
