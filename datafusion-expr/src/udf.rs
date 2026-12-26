@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! [`ScalarUDF`]: Scalar User Defined Functions
 
@@ -86,7 +87,8 @@ pub struct ScalarUDF {
 
 impl PartialEq for ScalarUDF {
     fn eq(&self, other: &Self) -> bool {
-        self.inner.as_ref().dyn_eq(other.inner.as_ref() as &dyn Any)
+        Arc::ptr_eq(&self.inner, &other.inner)
+            || self.inner.as_ref().dyn_eq(other.inner.as_ref() as &dyn Any)
     }
 }
 

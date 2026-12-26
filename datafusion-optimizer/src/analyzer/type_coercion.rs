@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! Optimizer rule for type validation and coercion
 
@@ -117,6 +118,11 @@ fn analyze_internal(
     external_schema: &DFSchema,
     plan: LogicalPlan,
 ) -> Result<Transformed<LogicalPlan>> {
+    // (a table's scan has no other expressions)
+    if matches!(&plan, LogicalPlan::TableScan(ts) if ts.filters.is_empty()) {
+        return Ok(Transformed::no(plan));
+    }
+
     // get schema representing all available input fields. This is used for data type
     // resolution only, so order does not matter here
     let mut schema = merge_schema(&plan.inputs());

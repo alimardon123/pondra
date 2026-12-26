@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! [`EliminateCrossJoin`] converts `CROSS JOIN` to `INNER JOIN` if join predicates are available.
 use crate::{OptimizerConfig, OptimizerRule};
@@ -21,7 +22,7 @@ use std::sync::Arc;
 
 use crate::join_key_set::JoinKeySet;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{NullEquality, Result};
+use datafusion_common::{DFSchemaRef, NullEquality, Result};
 use datafusion_expr::expr::{BinaryExpr, Expr};
 use datafusion_expr::logical_plan::{
     Filter, Join, JoinConstraint, JoinType, LogicalPlan, Projection,
@@ -252,18 +253,29 @@ fn rewrite_children(
     config: &dyn OptimizerConfig,
 ) -> Result<Transformed<LogicalPlan>> {
     // Process uncorrelated subqueries in expressions, then direct children.
-    let transformed_plan = plan
-        .map_uncorrelated_subqueries(|input| optimizer.rewrite(input, config))?
-        .transform_sibling(|plan| {
-            plan.map_children(|input| optimizer.rewrite(input, config))
-        })?;
+    let plan =
+        plan.map_uncorrelated_subqueries(|input| optimizer.rewrite(input, config))?;
+    let schemas = |plan: &LogicalPlan| -> Vec<DFSchemaRef> {
+        let inputs = plan.inputs().into_iter();
+        inputs.map(|input| Arc::clone(input.schema())).collect()
+    };
+    let before = (!plan.transformed).then(|| schemas(&plan.data));
+    let transformed_plan = plan.transform_sibling(|plan| {
+        plan.map_children(|input| optimizer.rewrite(input, config))
+    })?;
 
-    // recompute schema if the plan was transformed
-    if transformed_plan.transformed {
-        transformed_plan.map_data(|plan| plan.recompute_schema())
-    } else {
-        Ok(transformed_plan)
+    // recompute schema if the plan was transformed: over inputs that give the columns they
+    // gave, it is the one the plan has
+    if transformed_plan.transformed
+        && before.is_none_or(|before| before != schemas(&transformed_plan.data))
+    {
+        return transformed_plan.map_data(|plan| plan.recompute_schema());
     }
+    debug_assert_eq!(
+        transformed_plan.data.schema(),
+        transformed_plan.data.clone().recompute_schema()?.schema()
+    );
+    Ok(transformed_plan)
 }
 
 /// Recursively accumulate possible_join_keys and inputs from inner joins

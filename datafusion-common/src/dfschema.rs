@@ -19,15 +19,15 @@
 //! DFSchema is an extended schema struct that DataFusion uses to provide support for
 //! fields with optional relation names.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::hash::Hash;
 use std::sync::{Arc, LazyLock};
 
 use crate::error::{_plan_err, _schema_err, DataFusionError, Result};
 use crate::{
-    Column, FunctionalDependencies, SchemaError, TableReference, field_not_found,
-    unqualified_field_not_found,
+    Column, FunctionalDependencies, HashSet, SchemaError, TableReference,
+    field_not_found, unqualified_field_not_found,
 };
 
 use arrow::compute::can_cast_types;
@@ -240,8 +240,8 @@ impl DFSchema {
 
     /// Check if the schema have some fields with the same name
     pub fn check_names(&self) -> Result<()> {
-        let mut qualified_names = BTreeSet::new();
-        let mut unqualified_names = BTreeSet::new();
+        let mut qualified_names = HashSet::with_capacity(self.inner.fields().len());
+        let mut unqualified_names = HashSet::new();
 
         for (field, qualifier) in self.inner.fields().iter().zip(&self.field_qualifiers) {
             if let Some(qualifier) = qualifier {
@@ -258,12 +258,16 @@ impl DFSchema {
             }
         }
 
-        for (qualifier, name) in qualified_names {
-            if unqualified_names.contains(name) {
-                return _schema_err!(SchemaError::AmbiguousReference {
-                    field: Box::new(Column::new(Some(qualifier.clone()), name))
-                });
-            }
+        if unqualified_names.is_empty() {
+            return Ok(());
+        }
+        // (the first of them by name, whatever order the set has)
+        let both =
+            |(_, name): &(&TableReference, &String)| unqualified_names.contains(name);
+        if let Some((qualifier, name)) = qualified_names.into_iter().filter(both).min() {
+            return _schema_err!(SchemaError::AmbiguousReference {
+                field: Box::new(Column::new(Some(qualifier.clone()), name))
+            });
         }
         Ok(())
     }
@@ -329,6 +333,19 @@ impl DFSchema {
             return;
         }
 
+        // (into a schema of no fields go the other's as they are)
+        if self.inner.fields.is_empty() {
+            let mut inner = Arc::clone(&other_schema.inner);
+            if !self.inner.metadata.is_empty() {
+                let mut metadata = self.inner.metadata.clone();
+                metadata.extend(other_schema.inner.metadata.clone());
+                inner = Arc::new(inner.as_ref().clone().with_metadata(metadata));
+            }
+            self.inner = inner;
+            self.field_qualifiers = other_schema.field_qualifiers.clone();
+            return;
+        }
+
         let self_fields: HashSet<(Option<&TableReference>, &FieldRef)> =
             self.iter().collect();
         let self_unqualified_names: HashSet<&str> = self
@@ -352,6 +369,7 @@ impl DFSchema {
                 qualifiers.push(qualifier.cloned());
             }
         }
+        drop((self_fields, self_unqualified_names));
         let mut metadata = self.inner.metadata.clone();
         metadata.extend(other_schema.inner.metadata.clone());
 

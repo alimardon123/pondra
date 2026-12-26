@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! [`OptimizeProjections`] identifies and eliminates unused columns
 
@@ -142,6 +143,8 @@ fn optimize_projections(
         LogicalPlan::Aggregate(aggregate) => {
             // Split parent requirements to GROUP BY and aggregate sections:
             let n_group_exprs = aggregate.group_expr_len()?;
+            let n_exprs = (aggregate.group_expr.len(), aggregate.aggr_expr.len());
+            let input_schema = Arc::clone(aggregate.input.schema());
             // Offset aggregate indices so that they point to valid indices at
             // `aggregate.aggr_expr`:
             let (group_by_reqs, aggregate_reqs) = indices.split_off(n_group_exprs);
@@ -215,13 +218,28 @@ fn optimize_projections(
             })?
             .map_data(|aggregate_input| {
                 // Create a new aggregate plan with the updated input and only the
-                // absolutely necessary fields:
-                Aggregate::try_new(
-                    Arc::new(aggregate_input),
+                // absolutely necessary fields (all of them, over columns as they were, are
+                // what the aggregate's schema says already):
+                let input = Arc::new(aggregate_input);
+                let same = (new_group_bys.len(), new_aggr_expr.len()) == n_exprs
+                    && gives_as_before(input.schema(), &input_schema);
+                if !same {
+                    return Aggregate::try_new(input, new_group_bys, new_aggr_expr)
+                        .map(LogicalPlan::Aggregate);
+                }
+                let schema = aggregate.schema;
+                let aggregate = Aggregate::try_new_with_schema(
+                    input,
                     new_group_bys,
                     new_aggr_expr,
+                    schema,
                 )
-                .map(LogicalPlan::Aggregate)
+                .map(LogicalPlan::Aggregate)?;
+                debug_assert_eq!(
+                    aggregate.schema(),
+                    aggregate.clone().recompute_schema()?.schema()
+                );
+                Ok(aggregate)
             })?
             .transform_data(|plan| optimize_subqueries(plan, config));
         }
@@ -476,6 +494,14 @@ fn optimize_projections(
     } else {
         Ok(transformed_plan)
     }
+}
+
+/// Whether each column of `after`, what is left of `before` without the columns nobody
+/// asks for, is the one it was there (in the order they had).
+fn gives_as_before(after: &DFSchema, before: &DFSchema) -> bool {
+    let mut had = before.iter();
+    after.metadata() == before.metadata()
+        && after.iter().all(|column| had.any(|had| had == column))
 }
 
 /// Optimizes uncorrelated subquery plans embedded in expressions of the given

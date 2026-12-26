@@ -879,12 +879,22 @@ pub fn exprlist_to_fields<'a>(
 /// .project(vec![col("c1"), col("SUM(c2)")?
 /// ```
 pub fn columnize_expr(e: Expr, input: &LogicalPlan) -> Result<Expr> {
-    let output_exprs = match input.columnized_output_exprs() {
-        Ok(exprs) if !exprs.is_empty() => exprs,
-        _ => return Ok(e),
-    };
-    let exprs_map: HashMap<&Expr, Column> = output_exprs.into_iter().collect();
-    e.transform_down(|node: Expr| match exprs_map.get(&node) {
+    columnize_by(e, &output_columns(input))
+}
+
+/// The expressions `input` works out, and the column each of them is: what [`columnize_expr`]
+/// goes by, made once for many expressions over one input.
+pub(crate) fn output_columns(input: &LogicalPlan) -> HashMap<&Expr, Column> {
+    let exprs = input.columnized_output_exprs().unwrap_or_default();
+    exprs.into_iter().collect()
+}
+
+/// `e` with each expression in it that is one of `columns`' replaced by its column.
+pub(crate) fn columnize_by(e: Expr, columns: &HashMap<&Expr, Column>) -> Result<Expr> {
+    if columns.is_empty() {
+        return Ok(e);
+    }
+    e.transform_down(|node: Expr| match columns.get(&node) {
         Some(column) => Ok(Transformed::new(
             Expr::Column(column.clone()),
             true,
